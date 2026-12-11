@@ -33,8 +33,7 @@ import {
   type SessionReadOnlySnapshot,
 } from "../src/daemon-session-registry.js";
 import { ContextHandler } from "../src/ipc.js";
-import { DaemonService } from "../src/daemon-api.js";
-import { fixture } from "./helpers.js";
+import { startHarness } from "./daemon-mcp-harness.js";
 import { HubClient } from "../src/hub-client.js";
 import { HubError } from "@ipab/hub-protocol";
 import { accountIdentity } from "../src/identity.js";
@@ -2132,11 +2131,8 @@ describe(
       "launches built-in system-console offline via DaemonService SessionRegistry and enforces least-privilege console IPC (TC-13, TC-14 & TC-20)",
       { timeout: 30_000 },
       async () => {
-        const work = await fixture();
-        const service = await DaemonService.create({
-          stateDir: work.stateDir,
-          env: { ...process.env },
-        });
+        const harness = await startHarness();
+        const { service } = harness;
         try {
           await service.sessionRegistry.init();
           const started = await service.sessionRegistry.execSession({
@@ -2149,7 +2145,7 @@ describe(
           expect(
             started.views.some((v) => v.uri === "ui://ipab/system-console"),
           ).toBe(true);
-          expect(started.session.webUrl).toMatch(/^http:\/\/127\.0\.0\.1:/);
+          expect(started.session.webUrl).toBeNull();
 
           // Call console_overview and console_storage through the real SessionRegistry MCP bridge
           const overviewCall = await service.sessionRegistry.callTool(
@@ -2183,14 +2179,25 @@ describe(
           expect(viewHtml.viewUri).toBe("ui://ipab/system-console");
           expect(viewHtml.html).toContain("IPAB System Console");
 
-          // Verify independent loopback Web UI frame responds without exposing Daemon Bearer token
+          const hostPath = service.sessionRegistry.getSessionBrowserHostPath(
+            started.session.sessionId,
+          );
+          if (!hostPath) throw new Error("Missing Daemon browser host");
+          const hostUrl = new URL(hostPath, harness.mcpEndpoint.url);
+          const hostResponse = await fetch(hostUrl);
+          expect(hostResponse.status).toBe(200);
+          const framePath = /<iframe[^>]+src="([^"]+)"/.exec(
+            await hostResponse.text(),
+          )?.[1];
+          if (!framePath) throw new Error("Missing browser-host App View");
           const webFrame = await fetch(
-            new URL("/frame/index.html", started.session.webUrl!),
+            new URL(framePath.replaceAll("&amp;", "&"), hostUrl),
           );
           expect(webFrame.status).toBe(200);
           const webHtml = await webFrame.text();
           expect(webHtml).toContain("IPAB System Console");
-          expect(webHtml).toContain('id="console-state"');
+          expect(webHtml).toContain("console_overview");
+          expect(webHtml).not.toContain(harness.mcpEndpoint.token);
 
           // Close cleanly via verified close path
           const closed = await service.sessionRegistry.closeSessionVerified({
@@ -2200,8 +2207,7 @@ describe(
           expect(closed.status).toBe("completed");
           expect(closed.processExited).toBe(true);
         } finally {
-          await service.close();
-          await work.cleanup();
+          await harness.close();
         }
       },
     );

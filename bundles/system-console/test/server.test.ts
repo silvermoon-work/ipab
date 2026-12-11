@@ -1,7 +1,8 @@
+import type { IpabChannel, JsonRpcMessage, VfsNode } from "@ipab/app-sdk";
+import { IPAB_MCP_CHANNEL_NAME } from "@ipab/mcp-apps-sdk";
 import { describe, expect, it, vi } from "vitest";
 import {
   createConsoleService,
-  createWebHandlers,
   formatOverviewSummary,
   loadConsoleConfig,
   startSystemConsole,
@@ -17,6 +18,103 @@ import {
   shortCid,
   type OverviewResponse,
 } from "../src/shared/model.js";
+
+function createPairedChannels(): {
+  appChannel: IpabChannel;
+  hostChannel: IpabChannel;
+} {
+  let closed = false;
+  const appMessageListeners = new Set<(message: JsonRpcMessage) => void>();
+  const hostMessageListeners = new Set<(message: JsonRpcMessage) => void>();
+  const appCloseListeners = new Set<(reason?: string) => void>();
+  const hostCloseListeners = new Set<(reason?: string) => void>();
+
+  const closeBoth = (reason?: string) => {
+    if (closed) return;
+    closed = true;
+    for (const listener of [...appCloseListeners]) listener(reason);
+    for (const listener of [...hostCloseListeners]) listener(reason);
+  };
+
+  const appChannel: IpabChannel = {
+    channelId: "ch-console-1",
+    name: IPAB_MCP_CHANNEL_NAME,
+    get closed() {
+      return closed;
+    },
+    send(message) {
+      queueMicrotask(() => {
+        if (!closed) {
+          for (const listener of [...hostMessageListeners]) listener(message);
+        }
+      });
+      return Promise.resolve();
+    },
+    onMessage(listener) {
+      appMessageListeners.add(listener);
+      return () => {
+        appMessageListeners.delete(listener);
+      };
+    },
+    onClose(listener) {
+      appCloseListeners.add(listener);
+      return () => {
+        appCloseListeners.delete(listener);
+      };
+    },
+    close(reason) {
+      closeBoth(reason);
+      return Promise.resolve();
+    },
+  };
+
+  const hostChannel: IpabChannel = {
+    channelId: "ch-console-1",
+    name: IPAB_MCP_CHANNEL_NAME,
+    get closed() {
+      return closed;
+    },
+    send(message) {
+      queueMicrotask(() => {
+        if (!closed) {
+          for (const listener of [...appMessageListeners]) listener(message);
+        }
+      });
+      return Promise.resolve();
+    },
+    onMessage(listener) {
+      hostMessageListeners.add(listener);
+      return () => {
+        hostMessageListeners.delete(listener);
+      };
+    },
+    onClose(listener) {
+      hostCloseListeners.add(listener);
+      return () => {
+        hostCloseListeners.delete(listener);
+      };
+    },
+    close(reason) {
+      closeBoth(reason);
+      return Promise.resolve();
+    },
+  };
+
+  return { appChannel, hostChannel };
+}
+
+function makeFileNode(cid: string, bytes: Uint8Array): VfsNode {
+  return {
+    type: "file",
+    cid,
+    content: new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(bytes);
+        controller.close();
+      },
+    }),
+  };
+}
 
 function sampleOverview(): OverviewResponse {
   return {
@@ -328,76 +426,64 @@ describe("System Console model and server handlers", { tags: ["unit"] }, () => {
   it("rejects missing host systemConsole port", () => {
     expect(() =>
       requireSystemConsolePort({
+        abiVersion: 1,
         appCid: "bafkreiapp",
-        readFile: () => Promise.reject(new Error("unused")),
+        capabilities: new Set(["channels"]),
+        get: () => Promise.reject(new Error("unused")),
+        put: () => Promise.reject(new Error("unused")),
+        openChannel: () => Promise.reject(new Error("unused")),
       }),
     ).toThrow(/context\.systemConsole/);
   });
 });
 
 describe(
-  "System Console shared web handlers & config bootstrap (mock)",
+  "System Console service & config bootstrap (mock)",
   { tags: ["mock"] },
   () => {
-    it("validates and dispatches every typed Web handler through the shared service", async () => {
+    it("dispatches every domain operation through the shared console service", async () => {
       const port = makeMockPort();
       const service = createConsoleService(port);
-      const handlers = createWebHandlers(service);
-      const call = {
-        signal: new AbortController().signal,
-        emit() {},
-      };
+      const signal = new AbortController().signal;
 
-      expect(await handlers.overview!.invoke({}, call)).toMatchObject({
+      expect(await service.overview(signal)).toMatchObject({
         generation: "gen-1",
       });
-      expect(await handlers.runs!.invoke(null, call)).toMatchObject({
+      expect(
+        await service.runs({ scope: "active", limit: 10 }, signal),
+      ).toMatchObject({
         scope: "active",
       });
-      expect(
-        await handlers.runs!.invoke({ scope: "active", limit: 10 }, call),
-      ).toMatchObject({ scope: "active" });
-      expect(
-        await handlers.session!.invoke({ sessionId: "s1" }, call),
-      ).toMatchObject({ session: { sessionId: "s1" } });
-      expect(await handlers.connections!.invoke({}, call)).toMatchObject({
+      expect(await service.session({ sessionId: "s1" }, signal)).toMatchObject({
+        session: { sessionId: "s1" },
+      });
+      expect(await service.connections({}, signal)).toMatchObject({
         items: [],
       });
-      expect(await handlers.storage!.invoke({}, call)).toMatchObject({
+      expect(await service.storage({}, signal)).toMatchObject({
         completeness: "complete",
       });
-      expect(await handlers.diagnostics!.invoke({}, call)).toMatchObject({
+      expect(await service.diagnostics({}, signal)).toMatchObject({
         totalRetained: 0,
       });
       expect(
-        await handlers.log!.invoke({ runId: "r1", stream: "stdout" }, call),
+        await service.log({ runId: "r1", stream: "stdout" }, signal),
       ).toMatchObject({ runId: "r1" });
-      expect(await handlers.refresh!.invoke({}, call)).toMatchObject({
+      expect(await service.refresh({}, signal)).toMatchObject({
         refreshed: 1,
       });
       expect(
-        await handlers.closePreview!.invoke(
-          { sessionId: "s1", action: "save" },
-          call,
-        ),
+        await service.closePreview({ sessionId: "s1", action: "save" }, signal),
       ).toMatchObject({ ticket: "t-1" });
       expect(
-        await handlers.closeCommit!.invoke(
+        await service.closeCommit(
           { ticket: "t-1", expectedControlVersion: "cv-1", confirmed: true },
-          call,
+          signal,
         ),
       ).toMatchObject({ status: "completed", savedConfirmed: true });
       expect(
-        await handlers.closeStatus!.invoke({ operationId: "op-1" }, call),
+        await service.closeStatus({ operationId: "op-1" }, signal),
       ).toMatchObject({ operation: { operationId: "op-1" } });
-
-      // Reject unconfirmed close commit
-      await expect(
-        handlers.closeCommit!.invoke(
-          { ticket: "t-1", expectedControlVersion: "cv-1", confirmed: false },
-          call,
-        ),
-      ).rejects.toThrow();
     });
 
     it("loads and hashes static Console config resource without user business input (TC-12)", async () => {
@@ -409,20 +495,17 @@ describe(
         }),
       );
       const context: SystemConsoleHostContext = {
+        abiVersion: 1,
         appCid: "bafkreiappcid",
-        readFile: (_root, path) => {
+        capabilities: new Set(["channels"]),
+        get: (_root, path) => {
           if (path !== "resources/console-config.json") {
-            return Promise.reject(new Error(`Missing ${path}`));
+            return Promise.reject(new Error(`Missing ${String(path)}`));
           }
-          return Promise.resolve(
-            new ReadableStream<Uint8Array>({
-              start(controller) {
-                controller.enqueue(configBytes);
-                controller.close();
-              },
-            }),
-          );
+          return Promise.resolve(makeFileNode("bafkreiconfig", configBytes));
         },
+        put: () => Promise.reject(new Error("unused")),
+        openChannel: () => Promise.reject(new Error("unused")),
         systemConsole: makeMockPort(),
       };
       const loaded = await loadConsoleConfig(context);
@@ -434,7 +517,6 @@ describe(
       aborted.abort(new Error("cancelled"));
       await expect(
         startSystemConsole(context, {
-          openBrowser: false,
           signal: aborted.signal,
         }),
       ).rejects.toThrow();
@@ -443,7 +525,7 @@ describe(
 );
 
 describe("System Console entrypoint (mock)", { tags: ["mock"] }, () => {
-  it("starts console with --no-open flag from global ipab context", async () => {
+  it("starts console from global ipab context", async () => {
     vi.resetModules();
     const prevArgv = [...process.argv];
     const prevExitCode = process.exitCode;
@@ -451,8 +533,12 @@ describe("System Console entrypoint (mock)", { tags: ["mock"] }, () => {
     try {
       process.argv = ["node", "app.cjs", "--no-open"];
       (globalThis as Record<string, unknown>).ipab = {
+        abiVersion: 1,
         appCid: "bafkreiapp",
-        readFile: () => Promise.reject(new Error("expected-stop")),
+        capabilities: new Set(["channels"]),
+        get: () => Promise.reject(new Error("expected-stop")),
+        put: () => Promise.reject(new Error("unused")),
+        openChannel: () => Promise.reject(new Error("unused")),
       };
       await import("../src/server/main.js");
       await vi.waitFor(() => {
@@ -469,10 +555,10 @@ describe("System Console entrypoint (mock)", { tags: ["mock"] }, () => {
 });
 
 describe(
-  "System Console live Web + MCP server (release-e2e)",
+  "System Console live MCP server over ipab.mcp channel (release-e2e)",
   { tags: ["release-e2e"] },
   () => {
-    it("serves SSR Web UI and all 11 MCP tools plus ui://ipab/system-console over loopback (TC-12 & TC-14)", async () => {
+    it("serves all 11 MCP tools plus ui://ipab/system-console over ipab.mcp channel (TC-10 & TC-12)", async () => {
       const configBytes = new TextEncoder().encode(
         JSON.stringify({
           schemaVersion: 1,
@@ -480,103 +566,73 @@ describe(
           defaultTab: "overview",
         }),
       );
-      const htmlTemplate = new TextEncoder().encode(
-        '<!doctype html><html><body><div id="console"><!--ipab:console--></div><!--ipab:state--></body></html>',
-      );
       const mcpHtml = new TextEncoder().encode(
         "<!doctype html><html><body><div id='console'>MCP</div></body></html>",
       );
       const port = makeMockPort();
+      const { appChannel, hostChannel } = createPairedChannels();
+      const openChannel = vi.fn(() => Promise.resolve(appChannel));
       const context: SystemConsoleHostContext = {
+        abiVersion: 1,
         appCid: "bafybeigppzkbrmf56wujffnqkzq3xyxknyvx6hxbxcwd4eylyuovh4k2cm",
-        readFile: (_root, path) => {
+        capabilities: new Set(["channels"]),
+        get: (_root, path) => {
           const map: Record<string, Uint8Array> = {
             "resources/console-config.json": configBytes,
-            "resources/web/index.html": htmlTemplate,
             "resources/mcp/console.html": mcpHtml,
           };
-          const bytes = map[path];
+          const bytes = path ? map[path] : undefined;
           if (!bytes)
-            return Promise.reject(new Error(`Missing resource: ${path}`));
-          return Promise.resolve(
-            new ReadableStream<Uint8Array>({
-              start(controller) {
-                controller.enqueue(bytes);
-                controller.close();
-              },
-            }),
-          );
+            return Promise.reject(
+              new Error(`Missing resource: ${String(path)}`),
+            );
+          return Promise.resolve(makeFileNode("bafkreiresource", bytes));
         },
+        put: () => Promise.reject(new Error("unused")),
+        openChannel,
         systemConsole: port,
       };
 
-      const controller = new AbortController();
-      let descriptorLine = "";
-      const origWrite = process.stdout.write.bind(process.stdout);
-      const spyWrite = vi
-        .spyOn(process.stdout, "write")
-        .mockImplementation((chunk: string | Uint8Array) => {
-          const text =
-            typeof chunk === "string" ? chunk : new TextDecoder().decode(chunk);
-          if (text.includes('"interfaces"')) descriptorLine += text;
-          return true;
-        });
+      const pendingRpc = new Map<
+        number,
+        (msg: Record<string, unknown>) => void
+      >();
+      const unsubHost = hostChannel.onMessage((message) => {
+        const id = message["id"];
+        if (typeof id === "number" && pendingRpc.has(id)) {
+          const resolve = pendingRpc.get(id)!;
+          pendingRpc.delete(id);
+          resolve(message);
+        }
+      });
 
+      const mcpRequest = (method: string, params: unknown, id: number) =>
+        new Promise<{ result?: Record<string, unknown>; error?: unknown }>(
+          (resolve) => {
+            pendingRpc.set(id, (msg) => {
+              resolve(msg);
+            });
+            void hostChannel.send({ jsonrpc: "2.0", id, method, params });
+          },
+        );
+
+      const controller = new AbortController();
       const serverTask = startSystemConsole(context, {
-        openBrowser: false,
         signal: controller.signal,
       }).catch(() => {});
 
       try {
         await vi.waitFor(
           () => {
-            expect(descriptorLine).toContain('"mcp"');
+            expect(openChannel).toHaveBeenCalledWith(
+              IPAB_MCP_CHANNEL_NAME,
+              expect.anything(),
+            );
           },
           { timeout: 10_000 },
         );
-        const descriptor = JSON.parse(
-          descriptorLine.trim().split("\n")[0]!,
-        ) as {
-          interfaces: { web: { url: string }; mcp: { url: string } };
-        };
-        const webUrl = descriptor.interfaces.web.url;
-        const mcpUrl = descriptor.interfaces.mcp.url;
 
-        // 1. Verify opaque sandbox shell at webUrl and SSR frame at /frame/index.html
-        const shellRes = await fetch(webUrl);
-        expect(shellRes.status).toBe(200);
-        const shellHtml = await shellRes.text();
-        expect(shellHtml).toContain('sandbox="allow-scripts allow-forms"');
-        expect(shellHtml).toContain('src="/frame/index.html"');
-
-        const frameRes = await fetch(new URL("/frame/index.html", webUrl));
-        expect(frameRes.status).toBe(200);
-        const webHtml = await frameRes.text();
-        expect(webHtml).toContain("IPAB System Console");
-        expect(webHtml).toContain('id="console-state"');
-
-        // 2. Helper to call MCP Streamable HTTP JSON-RPC
-        const mcpPost = async (method: string, params: unknown, id: number) => {
-          const res = await fetch(mcpUrl, {
-            method: "POST",
-            headers: {
-              "content-type": "application/json",
-              accept: "application/json, text/event-stream",
-            },
-            body: JSON.stringify({ jsonrpc: "2.0", id, method, params }),
-          });
-          expect(res.status).toBe(200);
-          const raw = await res.text();
-          const jsonLine = raw
-            .split("\n")
-            .find((l) => l.startsWith("data: "))
-            ?.slice("data: ".length);
-          return JSON.parse(jsonLine ?? raw) as {
-            result?: Record<string, unknown>;
-          };
-        };
-
-        const init = await mcpPost(
+        const init = await mcpRequest(
           "initialize",
           {
             protocolVersion: "2025-03-26",
@@ -587,7 +643,12 @@ describe(
         );
         expect(init.result).toBeTruthy();
 
-        const resRead = await mcpPost(
+        await hostChannel.send({
+          jsonrpc: "2.0",
+          method: "notifications/initialized",
+        });
+
+        const resRead = await mcpRequest(
           "resources/read",
           { uri: "ui://ipab/system-console" },
           2,
@@ -617,7 +678,7 @@ describe(
         ];
         let rpcId = 10;
         for (const [name, args] of toolCalls) {
-          const res = await mcpPost(
+          const res = await mcpRequest(
             "tools/call",
             { name, arguments: args },
             rpcId++,
@@ -626,16 +687,20 @@ describe(
           expect(res.result?.structuredContent).toBeTruthy();
         }
 
-        // Verify degraded SSR when overview throws + non-ok log tool text
-        vi.mocked(port.query).mockRejectedValueOnce("non-error-busy");
-        const degradedFrame = await fetch(new URL("/frame/index.html", webUrl));
-        expect(degradedFrame.status).toBe(200);
-        expect(await degradedFrame.text()).toContain("non-error-busy");
-        vi.mocked(port.query).mockRejectedValueOnce(new Error("daemon busy"));
-        const degradedFrame2 = await fetch(
-          new URL("/frame/index.html", webUrl),
+        // Reject unconfirmed close commit via schema validation
+        const unconfirmed = await mcpRequest(
+          "tools/call",
+          {
+            name: "console_close_commit",
+            arguments: {
+              ticket: "t-1",
+              expectedControlVersion: "cv-1",
+              confirmed: false,
+            },
+          },
+          rpcId++,
         );
-        expect(await degradedFrame2.text()).toContain("daemon busy");
+        expect(unconfirmed.error ?? unconfirmed.result?.isError).toBeTruthy();
 
         vi.mocked(port.query).mockResolvedValueOnce({
           snapshotVersion: 99,
@@ -652,7 +717,7 @@ describe(
             error: null,
           },
         });
-        const missingLog = await mcpPost(
+        const missingLog = await mcpRequest(
           "tools/call",
           { name: "console_log", arguments: { runId: "r1", stream: "stderr" } },
           rpcId++,
@@ -674,7 +739,7 @@ describe(
             error: null,
           },
         });
-        const emptyLog = await mcpPost(
+        const emptyLog = await mcpRequest(
           "tools/call",
           { name: "console_log", arguments: { runId: "r1", stream: "stdout" } },
           rpcId++,
@@ -709,7 +774,7 @@ describe(
           },
           recentOperations: [],
         });
-        const unknownRevSession = await mcpPost(
+        const unknownRevSession = await mcpRequest(
           "tools/call",
           { name: "console_session", arguments: { sessionId: "s-unknown" } },
           rpcId++,
@@ -718,8 +783,7 @@ describe(
           "revision=unknown",
         );
       } finally {
-        spyWrite.mockImplementation(origWrite);
-        spyWrite.mockRestore();
+        unsubHost();
         controller.abort();
         await serverTask;
       }

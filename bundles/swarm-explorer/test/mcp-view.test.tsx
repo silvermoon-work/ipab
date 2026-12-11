@@ -36,12 +36,12 @@ beforeEach(() => {
   clientClosed = false;
   client = {
     hostContext: { theme: "dark" },
-    toolMap: {},
+    hostCapabilities: {},
     get closed() {
       return clientClosed;
     },
-    resolveToolName: (name) => name,
     callTool,
+    readResource: vi.fn(),
     close: () => {
       clientClosed = true;
       close();
@@ -49,6 +49,7 @@ beforeEach(() => {
     updateModelContext,
     scheduleModelContext,
     sendMessage: vi.fn(),
+    notifySizeChanged: vi.fn(),
     startPolling: vi.fn(),
   };
   vi.mocked(connectMcpAppView).mockResolvedValue(client);

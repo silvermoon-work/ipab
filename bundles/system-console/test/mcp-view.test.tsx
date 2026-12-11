@@ -103,14 +103,15 @@ describe("MCP Console viewport bootstrap (mock)", { tags: ["mock"] }, () => {
       teardownCb = opts.onTeardown;
       return Promise.resolve({
         hostContext: { theme: "dark" },
-        toolMap: {},
+        hostCapabilities: {},
         closed: false,
-        resolveToolName: (name) => name,
         callTool,
+        readResource: vi.fn(),
         close,
         updateModelContext: vi.fn(),
         scheduleModelContext: vi.fn(),
         sendMessage: vi.fn(),
+        notifySizeChanged: vi.fn(),
         startPolling: vi.fn(),
       });
     });
@@ -168,14 +169,15 @@ describe("MCP Console viewport bootstrap (mock)", { tags: ["mock"] }, () => {
     await act(async () => {
       resolveConnect({
         hostContext: { theme: "light" },
-        toolMap: {},
+        hostCapabilities: {},
         closed: false,
-        resolveToolName: (name) => name,
         callTool: vi.fn(),
+        readResource: vi.fn(),
         close: lateClose,
         updateModelContext: vi.fn(),
         scheduleModelContext: vi.fn(),
         sendMessage: vi.fn(),
+        notifySizeChanged: vi.fn(),
         startPolling: vi.fn(),
       });
       await Promise.resolve();

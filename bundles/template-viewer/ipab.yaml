@@ -1,6 +1,6 @@
 entry: app.cjs
 resources:
-  - web
+  - mcp
 supportedSchemas:
   - schemas/template.json
 build:
@@ -10,5 +10,5 @@ build:
     - config: tsconfig.server.json
       entry: src/server/main.ts
     - config: tsconfig.web.json
-      entry: src/web/main.ts
+      entry: src/web/mcp-view.tsx
 app: {}

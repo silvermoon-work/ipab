@@ -3,18 +3,8 @@ import {
   type BundleManifest,
   type BundleType,
 } from "@ipab/bundle/data";
-import type { RunWebAppOptions } from "@ipab/web-app-sdk";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { OpenSession } from "./session.js";
-
-export type OpenWebInterface = Pick<
-  RunWebAppOptions,
-  | "frontendRoot"
-  | "handlers"
-  | "readResource"
-  | "renderFrontend"
-  | "openBrowser"
->;
 
 /** Name a shared parser instance for an editor's unified runtime model. */
 export function defineModel<T>(parser: OpenParser<T>): OpenParser<T> {
@@ -139,7 +129,6 @@ export interface OpenEditor {
   readonly model: OpenParser<unknown>;
   readonly formats: readonly OpenFormat[];
   readonly actions: Readonly<Record<string, OpenAction>>;
-  readonly web?: (session: OpenSession) => OpenWebInterface;
   readonly mcp?: (session: OpenSession) => McpServer;
 }
 export interface Editor<
@@ -159,9 +148,6 @@ export function defineEditor<
   readonly formats: readonly Format<NoInfer<Model>>[];
   readonly actions: Actions &
     Readonly<Record<string, Action<NoInfer<Model>, unknown, unknown>>>;
-  readonly web?: (
-    session: OpenSession<NoInfer<Model>, Actions>,
-  ) => OpenWebInterface;
   readonly mcp?: (session: OpenSession<NoInfer<Model>, Actions>) => McpServer;
 }): Editor<Model, Actions> {
   if (!definition.id.trim()) throw new Error("Editor id must not be empty");
@@ -178,12 +164,6 @@ export function defineEditor<
     model: definition.model,
     formats: Object.freeze([...definition.formats]),
     actions: Object.freeze({ ...definition.actions }),
-    ...(definition.web
-      ? {
-          web: (session: OpenSession) =>
-            definition.web!(session as OpenSession<Model, Actions>),
-        }
-      : {}),
     ...(definition.mcp
       ? {
           mcp: (session: OpenSession) =>

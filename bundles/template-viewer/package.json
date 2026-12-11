@@ -17,16 +17,16 @@
   },
   "dependencies": {
     "@ipab/bundle": "workspace:*",
-    "@ipab/bundle-viewer-sdk": "workspace:*",
-    "ignore": "catalog:",
+    "@ipab/open-sdk": "workspace:*",
     "liquidjs": "catalog:",
-    "multiformats": "catalog:",
     "react": "catalog:",
-    "react-dom": "catalog:"
+    "react-dom": "catalog:",
+    "zod": "catalog:"
   },
   "devDependencies": {
     "@ipab/bundle-builder": "workspace:*",
     "@ipab/cli": "workspace:*",
+    "@modelcontextprotocol/sdk": "catalog:",
     "@types/node": "catalog:",
     "@types/react": "catalog:",
     "@types/react-dom": "catalog:",
@@ -34,7 +34,6 @@
     "esbuild": "catalog:",
     "jsdom": "catalog:",
     "typescript": "catalog:",
-    "vite": "catalog:",
     "vitest": "catalog:"
   }
 }

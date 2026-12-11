@@ -4,10 +4,7 @@ import {
   parseGreetingRequest,
 } from "../shared/protocol.js";
 
-declare const ipab: Parameters<typeof runWebApp>[0]["context"];
-
 void runWebApp({
-  context: ipab,
   frontendRoot: "resources/web",
   handlers: {
     greet: defineWebAppMethod({

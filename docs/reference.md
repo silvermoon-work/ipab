@@ -628,7 +628,7 @@ ipab templates render ipab://work/templates/custom custom-app --param enabled=tr
 模板是 **Content Bundle 数据**，不是可执行 App Bundle。`node` 是默认短选择器，
 通过所选 Swarm 根 State Bundle entry 声明的 templatePath 解析；
 旧 v2/v3/v4 State 仍使用准确类型 Meta Name `ipab`，不隐式迁移。
-创建 Swarm 的首个 HEAD 包含全部四个仓库默认模板，包内 CAR 仅用于初始化，
+创建 Swarm 的首个 HEAD 包含全部仓库默认模板（`node`、`web-app`），包内 CAR 仅用于初始化，
 不是运行时 builtin lookup 或 fallback。目录、自足单根 CAR、可用准确 CID
 无需 Swarm；IPAB URI 沿用显式域优先规则。
 缺失／无效 Meta 对依赖操作报错，升级不自动改写已有 Swarm。
@@ -703,15 +703,14 @@ Bundle，包含 Vite + 原生 TypeScript 前端、自包含 Node 后端和
 短选择器与目录／CAR／CID 使用相同校验及展开协议，
 `templateCid` 报告准确内容身份。
 Web App 模板的所有来源均须显式提供 `webAppDependency`，例如已发布
-`0.1.0-rc.2` 或本地开发时的 `file:...`，不隐式引用 CLI 所安装版本。
-Check／Bundle Viewer 的私有 SDK 参数也须显式提供本地依赖路径。
+`0.1.0-rc.0` 或本地开发时的 `file:...`，不隐式引用 CLI 所安装版本。
 
 ```powershell
 ipab templates render web-app dashboard `
-  --param 'webAppDependency=file:D:/Code/ipab/packages/web-app'
+  --param 'webAppDependency=file:D:/Code/ipab/packages/web-app-sdk'
 ipab bundle build .\templates\web-app --no-import
 ipab templates render .\templates\web-app\dist\bundle.car dashboard `
-  --param 'webAppDependency=file:D:/Code/ipab/packages/web-app'
+  --param 'webAppDependency=file:D:/Code/ipab/packages/web-app-sdk'
 ```
 
 模板 CAR 只包含模板数据和项目文件，不包含构建后的 Web App、框架依赖或自己的
@@ -828,7 +827,7 @@ ipab exec <返回的App CID> --no-open
 运行不需要 Vite dev server 或 node_modules。前端与后端分开构建、通过框架通信；
 IPAB 仍只执行 Node 入口，不新增 Browser profile。框架不解释 Viewer／Task 业务。
 框架 API、请求校验及页面生命周期见
-[Web App framework](../packages/web-app/README.md)。
+[Web App SDK](../packages/web-app-sdk/README.md)。
 
 项目准备工具默认使用当前项目，
 默认 Node 策略读取以下数据配置，不加载 JS 配置、npm lifecycle hooks 或用户插件；

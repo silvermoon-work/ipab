@@ -2,7 +2,6 @@
 import { act } from "react";
 import type { Root } from "react-dom/client";
 import { afterEach, describe, expect, test, vi } from "vitest";
-import { MCP_APP_CONFIG_ELEMENT_ID } from "@ipab/open-sdk/mcp-apps/view";
 import { extractCaseSnapshot, mountMcpCaseView } from "../src/web/mcp-view.js";
 import { testcase } from "./prepare.test.js";
 
@@ -143,17 +142,9 @@ describe(
     tags: ["unit"],
   },
   () => {
-    test("loads via mapped session_state, shows read-only badge, and emits debounced focus contexts", async () => {
+    test("loads via session_state, shows read-only badge, and emits debounced focus contexts", async () => {
       vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
       vi.useFakeTimers();
-
-      const configScript = document.createElement("script");
-      configScript.id = MCP_APP_CONFIG_ELEMENT_ID;
-      configScript.type = "application/json";
-      configScript.textContent = JSON.stringify({
-        toolMap: { session_state: "s2__session_state" },
-      });
-      document.body.append(configScript);
 
       const container = document.createElement("div");
       document.body.append(container);
@@ -169,14 +160,14 @@ describe(
 
       await flushMicrotasks();
 
-      // Handshake + mapped session_state call
+      // Handshake + direct session_state call (zero toolMap)
       expect(posted.some((msg) => msg.method === "ui/initialize")).toBe(true);
       expect(
         posted.some((msg) => msg.method === "ui/notifications/initialized"),
       ).toBe(true);
       const toolCalls = posted.filter((msg) => msg.method === "tools/call");
       expect(toolCalls).toHaveLength(1);
-      expect(toolCalls[0]!.params?.["name"]).toBe("s2__session_state");
+      expect(toolCalls[0]!.params?.["name"]).toBe("session_state");
 
       // Read-only UI check: shared CaseViewer rendered, explicit read-only banner, no write controls
       expect(container.textContent).toContain("只读查看模式");

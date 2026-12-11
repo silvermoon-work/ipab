@@ -6,6 +6,16 @@ import { join, resolve } from "node:path";
 import { CID } from "multiformats/cid";
 import { ContentBundleError, openBundle } from "@ipab/bundle";
 import {
+  IPAB_CHANNEL_DEFAULT_MAX_FRAME_BYTES,
+  type JsonRpcMessage,
+} from "@ipab/app-sdk";
+import {
+  IPAB_CHANNEL_PRE_LISTENER_BUFFER,
+  isValidChannelName,
+  validateChannelPayload,
+  type KernelChannelEndpoint,
+} from "@ipab/app-sdk/protocol";
+import {
   ContentError,
   IpfsStore,
   type StoreConfiguration,
@@ -21,6 +31,7 @@ import {
   snapshotLocalBundle,
 } from "./authoring.js";
 import { builtinContent, resolveReservedBuiltinApp } from "./builtins.js";
+import { openBrowserSessionUrl } from "./daemon.js";
 import { ExplorerHost } from "./explorer-host.js";
 import { HubClient } from "./hub-client.js";
 import { accountIdentity } from "./identity.js";
@@ -29,7 +40,10 @@ import {
   SystemConsoleHost,
   type ActiveRunSnapshot,
 } from "./system-console.js";
-import type { OpenSessionMetadataReportInput } from "./daemon-session-registry.js";
+import {
+  IPAB_MCP_CHANNEL_NAME,
+  type OpenSessionMetadataReportInput,
+} from "./daemon-session-registry.js";
 type BuiltinContent = Awaited<ReturnType<typeof builtinContent>>;
 import {
   configKey,
@@ -179,6 +193,211 @@ export interface DaemonServiceOptions {
   inProcessMutex?: InProcessKeyedMutex;
 }
 
+interface BridgedRunChannel {
+  readonly channelId: string;
+  readonly name: string;
+  readonly maxFrameBytes: number;
+  sessionId: string;
+  readonly endpoint: KernelChannelEndpoint;
+  deliverInbound(payload: JsonRpcMessage): void;
+  closeFromRemote(reason?: string): void;
+  attachStream(response: ServerResponse, signal: AbortSignal): Promise<void>;
+}
+
+function createBridgedRunChannel(options: {
+  readonly channelId: string;
+  readonly name: string;
+  readonly maxFrameBytes: number;
+}): BridgedRunChannel {
+  const { channelId, name, maxFrameBytes } = options;
+  let closed = false;
+  const messageListeners = new Set<(payload: JsonRpcMessage) => void>();
+  const closeListeners = new Set<(reason?: string) => void>();
+  const inboundBuffer: JsonRpcMessage[] = [];
+  const outboundBuffer: string[] = [];
+  let streamResponse: ServerResponse | null = null;
+  let resolveStreamDone: (() => void) | null = null;
+
+  const writeOutbound = (frame: Record<string, unknown>) => {
+    const line = `${JSON.stringify(frame)}\n`;
+    if (streamResponse && !streamResponse.writableEnded) {
+      streamResponse.write(line);
+    } else {
+      outboundBuffer.push(line);
+    }
+  };
+
+  const closeLocal = (reason: string | undefined, notifyRemote: boolean) => {
+    if (closed) return;
+    closed = true;
+    inboundBuffer.length = 0;
+    if (notifyRemote) {
+      writeOutbound({
+        version: 1,
+        kind: "channel.close",
+        channelId,
+        ...(reason !== undefined ? { reason } : {}),
+      });
+    }
+    const listeners = [...closeListeners];
+    closeListeners.clear();
+    messageListeners.clear();
+    for (const listener of listeners) {
+      try {
+        listener(reason);
+      } catch {
+        // Ignore listener error during close.
+      }
+    }
+    if (streamResponse && !streamResponse.writableEnded) {
+      streamResponse.end();
+    }
+    streamResponse = null;
+    const done = resolveStreamDone;
+    resolveStreamDone = null;
+    done?.();
+  };
+
+  const isClosed = () => closed;
+  const endpoint: KernelChannelEndpoint = {
+    get channelId() {
+      return channelId;
+    },
+    get name() {
+      return name;
+    },
+    get closed() {
+      return closed;
+    },
+    send(payload: JsonRpcMessage): Promise<void> {
+      if (closed) {
+        return Promise.reject(
+          new HostError(
+            `Channel "${name}" is closed.`,
+            1,
+            "CHANNEL_CLOSED",
+            "execution",
+          ),
+        );
+      }
+      validateChannelPayload(payload, maxFrameBytes);
+      writeOutbound({
+        version: 1,
+        kind: "channel.message",
+        channelId,
+        payload,
+      });
+      return Promise.resolve();
+    },
+    onMessage(listener: (payload: JsonRpcMessage) => void): () => void {
+      if (closed) return () => {};
+      messageListeners.add(listener);
+      if (inboundBuffer.length > 0) {
+        const queued = inboundBuffer.splice(0);
+        for (const msg of queued) {
+          if (isClosed()) break;
+          try {
+            listener(msg);
+          } catch {
+            // Ignore listener errors.
+          }
+        }
+      }
+      return () => {
+        messageListeners.delete(listener);
+      };
+    },
+    onClose(listener: (reason?: string) => void): () => void {
+      if (closed) {
+        queueMicrotask(() => {
+          try {
+            listener("Channel closed.");
+          } catch {
+            // Ignore.
+          }
+        });
+        return () => {};
+      }
+      closeListeners.add(listener);
+      return () => {
+        closeListeners.delete(listener);
+      };
+    },
+    close(reason?: string): Promise<void> {
+      closeLocal(reason, true);
+      return Promise.resolve();
+    },
+  };
+
+  return {
+    channelId,
+    name,
+    maxFrameBytes,
+    sessionId: "",
+    endpoint,
+    deliverInbound(payload: JsonRpcMessage) {
+      if (closed) return;
+      if (messageListeners.size === 0) {
+        if (inboundBuffer.length >= IPAB_CHANNEL_PRE_LISTENER_BUFFER) {
+          closeLocal("Channel inbound buffer overflow.", true);
+          return;
+        }
+        inboundBuffer.push(payload);
+        return;
+      }
+      for (const listener of [...messageListeners]) {
+        try {
+          listener(payload);
+        } catch {
+          // Ignore listener errors.
+        }
+      }
+    },
+    closeFromRemote(reason?: string) {
+      closeLocal(reason, false);
+    },
+    attachStream(response: ServerResponse, signal: AbortSignal): Promise<void> {
+      response.writeHead(200, {
+        "content-type": "application/x-ndjson; charset=utf-8",
+        "cache-control": "no-store",
+        "x-content-type-options": "nosniff",
+      });
+      response.flushHeaders();
+      if (closed) {
+        for (const line of outboundBuffer.splice(0)) {
+          response.write(line);
+        }
+        response.end();
+        return Promise.resolve();
+      }
+      streamResponse = response;
+      for (const line of outboundBuffer.splice(0)) {
+        if (response.writableEnded) break;
+        response.write(line);
+      }
+      return new Promise<void>((resolve) => {
+        resolveStreamDone = resolve;
+        const onAbort = () => {
+          if (streamResponse === response) {
+            streamResponse = null;
+          }
+          if (!response.writableEnded) {
+            response.end();
+          }
+          const done = resolveStreamDone;
+          resolveStreamDone = null;
+          done?.();
+        };
+        if (signal.aborted) {
+          onAbort();
+          return;
+        }
+        signal.addEventListener("abort", onAbort, { once: true });
+      });
+    },
+  };
+}
+
 interface ActiveRunSession {
   id: string;
   record: RunRecord;
@@ -186,6 +405,8 @@ interface ActiveRunSession {
   output: OutputSpace;
   handler: ContextHandler;
   contextServer?: ContextServer;
+  channels?: Map<string, BridgedRunChannel>;
+  channelSequence?: number;
   controller: AbortController;
   directory: string;
   entryPath: string;
@@ -428,6 +649,7 @@ export class DaemonService {
   readonly mutex: InProcessKeyedMutex;
   readonly builtins: BuiltinContent;
   readonly sessionRegistry: SessionRegistry;
+  private daemonPort: number | null = null;
   readonly systemConsole: SystemConsoleHost;
 
   private sharedStore: IpfsStore | undefined;
@@ -476,6 +698,10 @@ export class DaemonService {
       stateDir,
       env,
       runHost: this.createSessionRunHost(),
+      getDaemonPort: () => this.daemonPort,
+      openBrowserUrl: (url) => {
+        openBrowserSessionUrl(url, this.env);
+      },
       onDiagnostic: (text) => {
         this.diagnostic?.(text);
       },
@@ -664,6 +890,10 @@ export class DaemonService {
     return this.activeRuns.size > 0;
   }
 
+  setDaemonPort(port: number): void {
+    this.daemonPort = port;
+  }
+
   hasActiveWork(): boolean {
     return this.hasActiveRuns() || this.sessionRegistry.hasActiveWork();
   }
@@ -794,8 +1024,13 @@ export class DaemonService {
     const pathname = parsedUrl.pathname;
 
     const isFsCatStream = method === "POST" && pathname === "/v1/swarms/fs/cat";
+    const channelStreamMatch =
+      method === "GET"
+        ? /^\/v1\/runs\/([^/]+)\/channels\/([^/]+)\/stream$/.exec(pathname)
+        : null;
+    const isChannelStream = channelStreamMatch !== null;
     let route: ReturnType<DaemonService["matchRoute"]> | undefined;
-    if (!isFsCatStream) {
+    if (!isFsCatStream && !isChannelStream) {
       try {
         route = this.matchRoute(method, pathname);
       } catch (cause) {
@@ -863,6 +1098,18 @@ export class DaemonService {
         typeof body.swarm === "string" && body.swarm.trim()
           ? body.swarm.trim()
           : (route?.swarmParam ?? null);
+
+      if (isChannelStream) {
+        const runId = decodePathSegment(channelStreamMatch[1]!);
+        const channelId = decodePathSegment(channelStreamMatch[2]!);
+        await this.handleRunChannelStream(
+          runId,
+          channelId,
+          response,
+          controller.signal,
+        );
+        return true;
+      }
 
       if (isFsCatStream) {
         await this.telemetry.runWithContext(
@@ -1375,6 +1622,38 @@ export class DaemonService {
           };
         }
       }
+      if (parts.length === 3 && method === "POST" && parts[1] === "channels") {
+        const runId = decodePathSegment(parts[0]!);
+        const action = parts[2];
+        if (action === "open") {
+          return {
+            pattern: "/v1/runs/:runId/channels/open",
+            params: { runId },
+            handler: ({ body }) => this.handleRunChannelOpen(runId, body),
+          };
+        }
+      }
+      if (parts.length === 4 && method === "POST" && parts[1] === "channels") {
+        const runId = decodePathSegment(parts[0]!);
+        const channelId = decodePathSegment(parts[2]!);
+        const action = parts[3];
+        if (action === "message") {
+          return {
+            pattern: "/v1/runs/:runId/channels/:channelId/message",
+            params: { runId, channelId },
+            handler: ({ body }) =>
+              this.handleRunChannelMessage(runId, channelId, body),
+          };
+        }
+        if (action === "close") {
+          return {
+            pattern: "/v1/runs/:runId/channels/:channelId/close",
+            params: { runId, channelId },
+            handler: ({ body }) =>
+              this.handleRunChannelClose(runId, channelId, body),
+          };
+        }
+      }
     }
 
     // 4. /v1/host/*
@@ -1536,6 +1815,60 @@ export class DaemonService {
         },
       };
     }
+    if (method === "POST" && pathname === "/v1/sessions/open") {
+      return {
+        pattern: "/v1/sessions/open",
+        params: {},
+        handler: async ({ body }) => {
+          const target = requireString(body, "target");
+          const swarm = optionalString(body, "swarm");
+          const app = optionalString(body, "app");
+          const openBrowser = optionalBoolean(body, "openBrowser");
+          const refresh = optionalBoolean(body, "refresh");
+          const opened = await this.sessionRegistry.openSession({
+            target,
+            ...(swarm !== undefined ? { swarm } : {}),
+            ...(app !== undefined ? { app } : {}),
+            ...(openBrowser !== undefined ? { openBrowser } : {}),
+            ...(refresh !== undefined ? { refresh } : {}),
+          });
+          return {
+            ...opened,
+            browserHostPath: this.sessionRegistry.getSessionBrowserHostPath(
+              opened.session.sessionId,
+            ),
+          };
+        },
+      };
+    }
+    if (method === "POST" && pathname === "/v1/sessions/exec") {
+      return {
+        pattern: "/v1/sessions/exec",
+        params: {},
+        handler: async ({ body }) => {
+          const app = requireString(body, "app");
+          const swarm = optionalString(body, "swarm");
+          const openBrowser = optionalBoolean(body, "openBrowser");
+          const refresh = optionalBoolean(body, "refresh");
+          const argv = Array.isArray(body.argv)
+            ? body.argv.map((item) => String(item))
+            : undefined;
+          const opened = await this.sessionRegistry.execSession({
+            app,
+            ...(argv !== undefined ? { argv } : {}),
+            ...(swarm !== undefined ? { swarm } : {}),
+            ...(openBrowser !== undefined ? { openBrowser } : {}),
+            ...(refresh !== undefined ? { refresh } : {}),
+          });
+          return {
+            ...opened,
+            browserHostPath: this.sessionRegistry.getSessionBrowserHostPath(
+              opened.session.sessionId,
+            ),
+          };
+        },
+      };
+    }
     if (method === "POST" && pathname === "/v1/sessions/register") {
       return {
         pattern: "/v1/sessions/register",
@@ -1583,6 +1916,33 @@ export class DaemonService {
           params: { id },
           handler: () => this.sessionRegistry.inspectSession(id),
         };
+      }
+      if (parts.length === 2 && method === "GET") {
+        const id = decodePathSegment(parts[0]!);
+        const sub = parts[1];
+        if (!id) return null;
+        if (sub === "ui-url") {
+          return {
+            pattern: "/v1/sessions/:id/ui-url",
+            params: { id },
+            handler: () => {
+              const snapshot =
+                this.sessionRegistry.getSessionBrowserSnapshot(id);
+              if (!snapshot) {
+                throw new HostError(
+                  `Session "${id}" not found.`,
+                  1,
+                  "SESSION_NOT_FOUND",
+                  "daemon",
+                );
+              }
+              return {
+                sessionId: id,
+                path: this.sessionRegistry.getSessionBrowserHostPath(id),
+              };
+            },
+          };
+        }
       }
       if (parts.length === 2 && method === "POST") {
         const id = decodePathSegment(parts[0]!);
@@ -3081,6 +3441,7 @@ export class DaemonService {
     }
     const raw = optionalBoolean(body, "raw") ?? false;
     const refresh = optionalBoolean(body, "refresh");
+    const enableChannels = optionalBoolean(body, "enableChannels") ?? false;
 
     const swarm = optionalString(body, "swarm");
     const rawTarget = optionalString(body, "target");
@@ -3414,7 +3775,7 @@ export class DaemonService {
           explorer.handle(request, reqSignal),
         ...(consoleHandlers !== undefined ? { consoleHandlers } : {}),
         reportOpenSession,
-        enableChannels: false,
+        enableChannels,
       });
 
       const record: RunRecord = {
@@ -3515,6 +3876,214 @@ export class DaemonService {
       combinedSignal.throwIfAborted();
     }
     return { result: encodeIpcValue(result) };
+  }
+
+  private async handleRunChannelOpen(
+    runId: string,
+    body: Record<string, unknown>,
+  ): Promise<{
+    readonly channelId: string;
+    readonly maxFrameBytes: number;
+    readonly sessionId: string;
+    readonly browserHostPath: string | null;
+  }> {
+    const session = this.activeRuns.get(runId);
+    if (!session || session.finished) {
+      throw new HostError(
+        `Active run "${runId}" not found.`,
+        1,
+        "NOT_FOUND",
+        "execution",
+      );
+    }
+    if (session.phase === "prepared") {
+      session.phase = "running";
+    }
+    if (!session.handler.enableChannels) {
+      throw new HostError(
+        "Channels are not supported in this execution mode.",
+        1,
+        "CHANNEL_UNSUPPORTED",
+        "execution",
+      );
+    }
+    const name = requireString(body, "name");
+    if (!isValidChannelName(name)) {
+      throw new HostError(
+        `Invalid channel name: ${name}.`,
+        1,
+        "INVALID_CHANNEL_NAME",
+        "execution",
+      );
+    }
+    if (name !== IPAB_MCP_CHANNEL_NAME) {
+      throw new HostError(
+        `Channel "${name}" is not supported by this host.`,
+        1,
+        "CHANNEL_NOT_FOUND",
+        "execution",
+      );
+    }
+    session.channels ??= new Map();
+    for (const existing of session.channels.values()) {
+      if (existing.name === name && !existing.endpoint.closed) {
+        throw new HostError(
+          `Channel "${name}" is already open for this run.`,
+          1,
+          "CHANNEL_ALREADY_OPEN",
+          "execution",
+        );
+      }
+    }
+    const seq = (session.channelSequence ?? 0) + 1;
+    session.channelSequence = seq;
+    const channelId = `ch-${String(seq)}`;
+    const maxFrameBytes = IPAB_CHANNEL_DEFAULT_MAX_FRAME_BYTES;
+    const channel = createBridgedRunChannel({
+      channelId,
+      name,
+      maxFrameBytes,
+    });
+    session.channels.set(channelId, channel);
+
+    const metadata =
+      body.metadata &&
+      typeof body.metadata === "object" &&
+      !Array.isArray(body.metadata)
+        ? (body.metadata as Record<string, unknown>)
+        : undefined;
+    const target = optionalString(body, "target");
+    const pid = optionalNumber(body, "pid");
+    if (pid !== undefined) {
+      session.pid = pid;
+    }
+    const readOnly = optionalBoolean(body, "readOnly");
+
+    try {
+      const registered = await this.sessionRegistry.registerCliChannelSession({
+        mode: session.record.origin,
+        runId,
+        channelEndpoint: channel.endpoint,
+        metadata,
+        target: target ?? session.inputCid ?? null,
+        bundleCid: session.inputCid ?? null,
+        appCid: session.record.appCid,
+        pid: pid ?? session.pid ?? null,
+        readOnly: readOnly ?? session.record.origin === "exec",
+      });
+      channel.sessionId = registered.session.sessionId;
+      return {
+        channelId,
+        maxFrameBytes,
+        sessionId: registered.session.sessionId,
+        browserHostPath: registered.browserHostPath,
+      };
+    } catch (cause) {
+      channel.closeFromRemote("Session registration failed.");
+      session.channels.delete(channelId);
+      throw cause;
+    }
+  }
+
+  private async handleRunChannelStream(
+    runId: string,
+    channelId: string,
+    response: ServerResponse,
+    signal: AbortSignal,
+  ): Promise<void> {
+    const session = this.activeRuns.get(runId);
+    const channel =
+      session && !session.finished
+        ? session.channels?.get(channelId)
+        : undefined;
+    if (!channel) {
+      const { status, payload } = errorToPayload(
+        new HostError(
+          `Active channel "${channelId}" not found for run "${runId}".`,
+          1,
+          "NOT_FOUND",
+          "execution",
+        ),
+      );
+      response.writeHead(status, {
+        "content-type": "application/json; charset=utf-8",
+        "cache-control": "no-store",
+        "x-content-type-options": "nosniff",
+      });
+      response.end(JSON.stringify(payload));
+      return;
+    }
+    const combinedSignal = AbortSignal.any([
+      signal,
+      session!.controller.signal,
+    ]);
+    if (channel.sessionId) {
+      queueMicrotask(() => {
+        void this.sessionRegistry
+          .ensureSessionReady(channel.sessionId)
+          .catch(() => {});
+      });
+    }
+    await channel.attachStream(response, combinedSignal);
+    if (!session!.finished && signal.aborted) {
+      channel.closeFromRemote("CLI channel stream disconnected.");
+      if (channel.sessionId) {
+        await this.sessionRegistry
+          .unregisterCliSession(channel.sessionId, {
+            crashed: true,
+            error: "CLI channel stream disconnected.",
+          })
+          .catch(() => {});
+      }
+    }
+  }
+
+  private handleRunChannelMessage(
+    runId: string,
+    channelId: string,
+    body: Record<string, unknown>,
+  ): { readonly ok: true } {
+    const session = this.activeRuns.get(runId);
+    const channel =
+      session && !session.finished
+        ? session.channels?.get(channelId)
+        : undefined;
+    if (!channel) {
+      throw new HostError(
+        `Active channel "${channelId}" not found for run "${runId}".`,
+        1,
+        "NOT_FOUND",
+        "execution",
+      );
+    }
+    try {
+      validateChannelPayload(body.payload, channel.maxFrameBytes);
+    } catch (cause) {
+      channel.closeFromRemote("Invalid channel payload.");
+      throw new HostError(
+        message(cause),
+        1,
+        "INVALID_CHANNEL_PAYLOAD",
+        "execution",
+      );
+    }
+    channel.deliverInbound(body.payload as JsonRpcMessage);
+    return { ok: true };
+  }
+
+  private handleRunChannelClose(
+    runId: string,
+    channelId: string,
+    body: Record<string, unknown>,
+  ): { readonly ok: true } {
+    const session = this.activeRuns.get(runId);
+    const channel = session?.channels?.get(channelId);
+    if (channel) {
+      const reason = optionalString(body, "reason");
+      channel.closeFromRemote(reason);
+      session?.channels?.delete(channelId);
+    }
+    return { ok: true };
   }
 
   private async handleRunFinish(
@@ -3662,6 +4231,12 @@ export class DaemonService {
     const { record, owner, handler } = session;
     session.phase = "finalizing";
     try {
+      if (session.channels) {
+        for (const channel of session.channels.values()) {
+          channel.closeFromRemote("Run ended.");
+        }
+        session.channels.clear();
+      }
       if (session.contextServer) {
         try {
           await session.contextServer.close();

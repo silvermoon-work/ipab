@@ -125,7 +125,12 @@ async function typecheck(
         "false",
         "--listFiles",
       ],
-      { cwd: root, signal: options.signal, stdio: ["ignore", "pipe", "pipe"] },
+      {
+        cwd: root,
+        signal: options.signal,
+        stdio: ["ignore", "pipe", "pipe"],
+        windowsHide: true,
+      },
     );
     let diagnostic = "";
     let included = false;

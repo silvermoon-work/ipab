@@ -1,8 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { LOCAL_SWARM_ALIAS, LOCAL_SWARM_URL } from "../src/config.js";
-import { serveDaemon } from "../src/daemon.js";
+import { daemonClientEndpoint, serveDaemon } from "../src/daemon.js";
+import { DaemonClient } from "../src/daemon-client.js";
 import { swarmDaemon } from "../src/swarm.js";
-import type { DaemonStatusSnapshot } from "../src/daemon-ui.js";
+import { emptySyncState, type DaemonStatusSnapshot } from "../src/daemon-ui.js";
 import {
   createLocalWorkflowEnv,
   type LocalWorkflowEnv,
@@ -102,4 +103,136 @@ describe("swarmDaemon lifecycle on local Swarm", { tags: ["unit"] }, () => {
     );
     expect(getStatus?.().swarms[0]?.sync.status).toBe("error");
   });
+
+  it(
+    "gracefully shuts down during an in-flight synchronization and releases its daemon lease",
+    { tags: ["release-e2e"] },
+    async () => {
+      const close = vi.fn<() => Promise<void>>().mockResolvedValue();
+      const context = { ...wf.context };
+      delete context.state;
+      let shutdown: (() => void) | undefined;
+      await swarmDaemon(
+        {
+          ...context,
+          syncInterval: 0,
+          daemonReady: (_status, onListen, options) => {
+            shutdown = options?.onShutdown;
+            onListen?.({ port: 12345, url: "http://127.0.0.1:12345/" });
+            expect(options?.hasActiveWork?.()).toBe(false);
+            return Promise.resolve(close);
+          },
+        },
+        new AbortController().signal,
+        () => {
+          if (!shutdown) throw new Error("Missing daemon shutdown callback");
+          setImmediate(shutdown);
+          return new Promise<void>(() => {});
+        },
+      );
+      expect(close).toHaveBeenCalledOnce();
+      await swarmDaemon(
+        {
+          ...wf.context,
+          daemonReady: (_status, _onListen, options) => {
+            options?.onShutdown?.();
+            return Promise.resolve(close);
+          },
+        },
+        new AbortController().signal,
+      );
+      expect(close).toHaveBeenCalledTimes(2);
+    },
+  );
+
+  it.each([new Error("sync aborted"), "sync aborted"])(
+    "aborts pending synchronization and closes readiness for cancellation reason %s",
+    { tags: ["release-e2e"] },
+    async (reason) => {
+      const controller = new AbortController();
+      const close = vi.fn<() => Promise<void>>().mockResolvedValue();
+      await expect(
+        swarmDaemon(
+          {
+            ...wf.context,
+            syncInterval: 0,
+            daemonReady: () => Promise.resolve(close),
+          },
+          controller.signal,
+          () => {
+            setImmediate(() => {
+              controller.abort(reason);
+            });
+            return new Promise<void>(() => {});
+          },
+        ),
+      ).rejects.toBe(reason);
+      expect(close).toHaveBeenCalledOnce();
+      expect(wf.state.runs()).toEqual([]);
+    },
+  );
+
+  it(
+    "wakes synchronization after registry changes rather than waiting for the default interval",
+    { tags: ["release-e2e"], timeout: 20_000 },
+    async () => {
+      const controller = new AbortController();
+      let getStatus: (() => DaemonStatusSnapshot) | undefined;
+      const synchronize = vi.fn(() => Promise.resolve(emptySyncState()));
+      const completion = swarmDaemon(
+        {
+          ...wf.context,
+          fetch,
+          daemonReady: (status, onListen, extra) => {
+            getStatus = status;
+            return serveDaemon(wf.stateDir, {
+              port: 0,
+              env: wf.env,
+              ...(status ? { status } : {}),
+              ...(onListen ? { onListen } : {}),
+              ...extra,
+            });
+          },
+        },
+        controller.signal,
+        synchronize,
+      ).then(
+        () => null,
+        (error: unknown) => error,
+      );
+      try {
+        const endpoint = await vi.waitFor(
+          async () => {
+            const found = await daemonClientEndpoint(wf.stateDir);
+            expect(found).not.toBeNull();
+            return found!;
+          },
+          { timeout: 10_000 },
+        );
+        const client = new DaemonClient({
+          stateDir: wf.stateDir,
+          endpoint,
+          autoStart: false,
+        });
+        expect(synchronize).not.toHaveBeenCalled();
+        const url =
+          "https://scope.example/v1/1111111111111111/2222222222222222";
+        await client.swarms.set({ alias: "wake-test", url });
+        await vi.waitFor(() => {
+          expect(synchronize).toHaveBeenCalledTimes(1);
+          expect(getStatus?.().swarms[0]?.sync.status).toBe("ok");
+        });
+        await client.swarms.remove({ swarm: "wake-test" });
+        await vi.waitFor(() => {
+          expect(synchronize).toHaveBeenCalledTimes(2);
+        });
+        expect(getStatus?.().syncInterval).toBe(60);
+        await client.request("POST", "/v1/daemon/shutdown", {});
+        expect(await completion).toBeNull();
+      } finally {
+        controller.abort();
+        await completion;
+      }
+    },
+  );
 });

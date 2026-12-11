@@ -121,7 +121,7 @@ async function stopDaemonInStateDir(statePath) {
 }
 
 const names = JSON.parse(await readFile("smoke-packages.json", "utf8"));
-assert.equal(names.length, 11);
+assert.equal(names.length, 10);
 for (const name of names) {
   const pkg = JSON.parse(
     await readFile(join("node_modules", name, "package.json"), "utf8"),

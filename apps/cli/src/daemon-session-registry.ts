@@ -3,6 +3,7 @@ import {
   type ChildProcess,
   type SpawnOptions,
 } from "node:child_process";
+import { randomBytes, timingSafeEqual } from "node:crypto";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { IpabAbiError } from "@ipab/app-sdk";
@@ -67,6 +68,24 @@ export interface AppToolSpec {
   readonly inputSchema: Record<string, unknown>;
   readonly annotations?: ToolAnnotations;
   readonly visibility: readonly string[];
+  readonly uiResourceUri?: string;
+}
+
+export interface SessionBrowserSnapshot {
+  readonly sessionId: string;
+  readonly mode: SessionMode;
+  readonly status: SessionStatus;
+  readonly target: string | null;
+  readonly bundleCid: string | null;
+  readonly appCid: string | null;
+  readonly webUrl: string | null;
+  readonly viewUri: string | null;
+  readonly preferredViewUri: string | null;
+  readonly views: readonly AppViewSpec[];
+  readonly saved?: boolean;
+  readonly outputCid?: string | null;
+  readonly error?: string | null;
+  readonly updatedAt: string;
 }
 
 export interface AppToolInlineSummary {
@@ -228,6 +247,19 @@ export interface RegisterCliSessionParams {
   readonly revision?: number | null;
 }
 
+export interface RegisterCliChannelSessionParams {
+  readonly sessionId?: string;
+  readonly mode: SessionMode;
+  readonly runId: string;
+  readonly channelEndpoint: KernelChannelEndpoint;
+  readonly metadata?: Readonly<Record<string, unknown>> | undefined;
+  readonly target?: string | null;
+  readonly bundleCid?: string | null;
+  readonly appCid?: string | null;
+  readonly pid?: number | null;
+  readonly readOnly?: boolean;
+}
+
 export interface HeartbeatCliSessionParams {
   readonly revision?: number | null;
   readonly checkpoint?: {
@@ -371,6 +403,8 @@ export interface SessionRegistryOptions {
   ) => Promise<DownstreamMcpClient>;
   readonly isProcessAlive?: (pid: number) => boolean;
   readonly onDiagnostic?: (text: string) => void;
+  readonly getDaemonPort?: () => number | null;
+  readonly openBrowserUrl?: (url: string) => void;
 }
 
 export class SessionRegistryError extends HostError {
@@ -419,6 +453,7 @@ interface PersistedSessionsFile {
 
 interface InternalSession {
   readonly sessionId: string;
+  readonly uiToken: string;
   readonly mode: SessionMode;
   readonly origin: SessionOrigin;
   status: SessionStatus;
@@ -755,6 +790,7 @@ function extractToolVisibility(tool: Tool): readonly string[] {
 }
 
 function toAppToolSpec(tool: Tool): AppToolSpec {
+  const uiResourceUri = extractToolResourceUri(tool);
   return {
     name: tool.name,
     description: tool.description ?? "",
@@ -763,6 +799,7 @@ function toAppToolSpec(tool: Tool): AppToolSpec {
       : { type: "object", properties: {} },
     ...(tool.annotations ? { annotations: tool.annotations } : {}),
     visibility: extractToolVisibility(tool),
+    ...(uiResourceUri ? { uiResourceUri } : {}),
   };
 }
 
@@ -1285,6 +1322,7 @@ function startInProcessManagedApp(
         stdio: ["ignore", "pipe", "pipe", "ipc"],
         serialization: "advanced",
         shell: false,
+        windowsHide: true,
       },
     );
   } catch (error) {
@@ -1549,6 +1587,8 @@ export class SessionRegistry {
   ) => Promise<DownstreamMcpClient>;
   private readonly isProcessAlive: (pid: number) => boolean;
   private readonly onDiagnostic: (text: string) => void;
+  private readonly getDaemonPort: (() => number | null) | undefined;
+  private readonly openBrowserUrlFn: ((url: string) => void) | undefined;
 
   private readonly sessions = new Map<string, InternalSession>();
   private pendingSessionStarts = 0;
@@ -1576,6 +1616,8 @@ export class SessionRegistry {
       defaultCreateDownstreamClientFromChannel;
     this.isProcessAlive = options.isProcessAlive ?? defaultIsProcessAlive;
     this.onDiagnostic = options.onDiagnostic ?? (() => {});
+    this.getDaemonPort = options.getDaemonPort;
+    this.openBrowserUrlFn = options.openBrowserUrl;
   }
 
   /**
@@ -1659,6 +1701,7 @@ export class SessionRegistry {
 
       const session: InternalSession = {
         sessionId: item.sessionId,
+        uiToken: randomBytes(32).toString("hex"),
         mode,
         origin,
         status: nextStatus,
@@ -1896,6 +1939,64 @@ export class SessionRegistry {
     return s ? this.toReadOnlySnapshot(s) : null;
   }
 
+  verifySessionUiToken(sessionId: string, candidate: string): boolean {
+    const session = this.sessions.get(sessionId);
+    if (!session || !candidate) return false;
+    const a = Buffer.from(candidate, "utf8");
+    const b = Buffer.from(session.uiToken, "utf8");
+    if (a.length !== b.length) return false;
+    return timingSafeEqual(a, b);
+  }
+
+  getSessionUiToken(sessionId: string): string | null {
+    return this.sessions.get(sessionId)?.uiToken ?? null;
+  }
+
+  getSessionBrowserHostPath(sessionId: string): string | null {
+    const session = this.sessions.get(sessionId);
+    if (!session) return null;
+    if (
+      !session.channelEndpoint &&
+      !session.mcpUrl &&
+      session.views.length === 0
+    ) {
+      return null;
+    }
+    return `/ui/sessions/${encodeURIComponent(session.sessionId)}?token=${session.uiToken}`;
+  }
+
+  getPreferredViewUri(sessionId: string): string | null {
+    const session = this.sessions.get(sessionId);
+    if (!session) return null;
+    const toolViewUri =
+      session.allTools.find((t) => t.uiResourceUri !== undefined)
+        ?.uiResourceUri ?? null;
+    return toolViewUri ?? session.viewUri ?? session.views[0]?.uri ?? null;
+  }
+
+  getSessionBrowserSnapshot(sessionId: string): SessionBrowserSnapshot | null {
+    const session = this.sessions.get(sessionId);
+    if (!session) return null;
+    return {
+      sessionId: session.sessionId,
+      mode: session.mode,
+      status: session.status,
+      target: session.target,
+      bundleCid: session.bundleCid,
+      appCid: session.appCid,
+      webUrl: session.webUrl,
+      viewUri: session.viewUri,
+      preferredViewUri: this.getPreferredViewUri(sessionId),
+      views: [...session.views],
+      ...(session.saved !== undefined ? { saved: session.saved } : {}),
+      ...(session.outputCid !== undefined
+        ? { outputCid: session.outputCid }
+        : {}),
+      ...(session.error !== undefined ? { error: session.error } : {}),
+      updatedAt: session.updatedAt,
+    };
+  }
+
   /** Accept typed SDK metadata bound strictly to the caller's own runId. */
   reportOpenSessionMetadata(
     runId: string,
@@ -2097,7 +2198,10 @@ export class SessionRegistry {
           }
           session.views = [...viewsMap.values()];
           session.declaredResources = declaredResources;
-          session.viewUri = session.views[0]?.uri ?? null;
+          const primaryToolViewUri =
+            session.allTools.find((t) => t.uiResourceUri !== undefined)
+              ?.uiResourceUri ?? null;
+          session.viewUri = primaryToolViewUri ?? session.views[0]?.uri ?? null;
           session.readOnly = inferReadOnly(session.allTools, session.mode);
           session.toolsLoaded = true;
         }
@@ -2169,6 +2273,7 @@ export class SessionRegistry {
 
     const session: InternalSession = {
       sessionId,
+      uiToken: randomBytes(32).toString("hex"),
       mode,
       origin: "daemon",
       status: "starting",
@@ -2272,6 +2377,25 @@ export class SessionRegistry {
       session.status = "active";
       session.updatedAt = new Date().toISOString();
       await this.persist();
+
+      if (
+        meta.openBrowser === true &&
+        !session.webUrl &&
+        (session.channelEndpoint || session.mcpUrl)
+      ) {
+        const hostPath = this.getSessionBrowserHostPath(session.sessionId);
+        const daemonPort = this.getDaemonPort?.() ?? null;
+        if (hostPath && daemonPort && daemonPort > 0) {
+          const browserUrl = `http://127.0.0.1:${daemonPort}${hostPath}`;
+          try {
+            this.openBrowserUrlFn?.(browserUrl);
+          } catch (cause) {
+            this.onDiagnostic(
+              `[session][${sessionId}] Failed to open browser host URL: ${formatError(cause)}`,
+            );
+          }
+        }
+      }
 
       return {
         session: this.toSummary(session),
@@ -2439,6 +2563,7 @@ export class SessionRegistry {
 
     const session: InternalSession = {
       sessionId,
+      uiToken: randomBytes(32).toString("hex"),
       mode: params.mode,
       origin: "cli",
       status: "active",
@@ -2476,6 +2601,77 @@ export class SessionRegistry {
     return this.toSummary(session);
   }
 
+  async registerCliChannelSession(
+    params: RegisterCliChannelSessionParams,
+  ): Promise<{
+    readonly session: SessionSummary;
+    readonly browserHostPath: string | null;
+  }> {
+    this.enforceCapacity();
+    const sessionId =
+      params.sessionId && params.sessionId.trim().length > 0
+        ? params.sessionId.trim()
+        : this.allocateSessionId();
+    const now = new Date().toISOString();
+    const hasOpenV1Lifecycle =
+      isRecord(params.metadata) &&
+      isRecord(params.metadata.lifecycle) &&
+      params.metadata.lifecycle.kind === "open-v1";
+
+    const session: InternalSession = {
+      sessionId,
+      uiToken: randomBytes(32).toString("hex"),
+      mode: params.mode,
+      origin: "cli",
+      status: "active",
+      target: params.target ?? null,
+      swarm: null,
+      bundleCid: params.bundleCid ?? null,
+      appCid: params.appCid ?? null,
+      runId: params.runId,
+      readOnly: params.readOnly ?? params.mode === "exec",
+      webUrl: null,
+      mcpUrl: null,
+      channelEndpoint: params.channelEndpoint,
+      viewUri: null,
+      pid: params.pid ?? null,
+      revision: null,
+      checkpoints: [],
+      openedAt: now,
+      updatedAt: now,
+      allTools: [],
+      views: [],
+      declaredResources: new Set<string>(),
+      supportsOpenSave: params.mode === "open" || hasOpenV1Lifecycle,
+      toolsLoaded: false,
+      attachedViewports: new Set<string>(),
+      cliCloseWaiters: [],
+    };
+    session.unsubChannelClose = params.channelEndpoint.onClose(() => {
+      if (session.status === "active" || session.status === "detached") {
+        session.channelEndpoint = undefined;
+        const client = session.downstreamClient;
+        session.downstreamClient = undefined;
+        void client?.close().catch(() => {});
+      }
+    });
+    this.sessions.set(sessionId, session);
+    await this.persist();
+    return {
+      session: this.toSummary(session),
+      browserHostPath: this.getSessionBrowserHostPath(sessionId),
+    };
+  }
+
+  async ensureSessionReady(sessionId: string): Promise<void> {
+    const session = this.sessions.get(sessionId);
+    if (!session) return;
+    if (session.status !== "active" && session.status !== "detached") return;
+    if (session.toolsLoaded) return;
+    if (!session.channelEndpoint && !session.mcpUrl) return;
+    await this.ensureDownstreamConnected(session);
+  }
+
   async heartbeatCliSession(
     sessionId: string,
     params: HeartbeatCliSessionParams = {},
@@ -2509,9 +2705,14 @@ export class SessionRegistry {
     params: UnregisterCliSessionParams = {},
   ): Promise<SessionSummary> {
     const session = this.requireSession(sessionId);
+    session.unsubChannelClose?.();
+    session.unsubChannelClose = undefined;
+    const channelEndpoint = session.channelEndpoint;
+    session.channelEndpoint = undefined;
     const client = session.downstreamClient;
     session.downstreamClient = undefined;
     await client?.close().catch(() => {});
+    await channelEndpoint?.close("CLI session ended.").catch(() => {});
 
     session.updatedAt = new Date().toISOString();
     if (params.crashed) {

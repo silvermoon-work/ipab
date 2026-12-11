@@ -1,10 +1,10 @@
 # Project Guidelines
 
-2026-12-11 核心仓 npm 交付包扩展为 11 个与自托管 Hub 拆包边界：新增共享协议
+2026-12-11 核心仓 npm 交付包为 10 个与自托管 Hub 拆包边界：新增共享协议
 与路径级 UnixFS 包 `@ipab/hub-protocol`（`packages/hub-protocol`，导出 `.` 与
 `./unixfs`）以及独立无头自托管 Hub 服务端 `@ipab/hub`（`apps/hub`，可执行命令
-`ipab-hub init` / `ipab-hub serve`），与既有 9 包共同构成核心仓 11 个 npm 交付
-项（见 `docs/release-roadmap.md`、`scripts/package-smoke.mjs` 与
+`ipab-hub init` / `ipab-hub serve`），与 Phase 3 收敛后的 8 包共同构成核心仓
+10 个 npm 交付项（见 `docs/release-roadmap.md`、`scripts/package-smoke.mjs` 与
 `.github/workflows/publish-npm.yaml`）。`@ipab/cli` 运行期仅依赖
 `@ipab/hub-protocol` 而不依赖 `@ipab/hub`（仅在 `devDependencies` 引用
 `@ipab/hub`
@@ -12,17 +12,20 @@
 `ipab hub init|serve` 返回退出码 `2` 的
 迁移引导；`@ipab/hub` 与 `@ipab/hub-protocol` 保持最小依赖，不包含客户端/构建
 宿主重依赖（`@modelcontextprotocol/sdk`、`esbuild`、`react`、`vite` 等），且
-`ipab-hub serve` 运行期永不读取 Owner 私钥、不挂载 Web UI。此条优先于下文旧 9
+`ipab-hub serve` 运行期永不读取 Owner 私钥、不挂载 Web UI。此条优先于下文旧 8
 包、7 包与 5 包交付清单的历史记录。
 
-2026-12-10 核心仓 npm 交付包扩展为 9 个：新增 Layer 0 内核 ABI 包
-`@ipab/app-sdk`（`packages/app-sdk`）与 Layer 1 零端口 MCP Apps SDK 包
-`@ipab/mcp-apps-sdk`（`packages/mcp-apps-sdk`），与既有 7 包（`@ipab/ipfs-store`、
-`@ipab/bundle`、`@ipab/bundle-builder`、`@ipab/web-app-sdk`、
-`@ipab/bundle-viewer-sdk`、`@ipab/open-sdk`、`@ipab/cli`）共同构成核心仓 9 个
-npm 交付项（见 `docs/release-roadmap.md`、`scripts/package-smoke.mjs` 与
-`.github/workflows/publish-npm.yaml`）。此条优先于下文旧 7 包与 5 包交付清单的
-历史记录。
+2026-12-10 Phase 3 SDK 分层收口与 8 包交付清单：核心仓 npm 交付包收敛为 **8
+个**——内核与 CLI（`@ipab/ipfs-store`、`@ipab/bundle`、`@ipab/bundle-builder`、
+`@ipab/cli`）与 App SDK（Layer 0 `@ipab/app-sdk`、Layer 1
+`@ipab/mcp-apps-sdk`、Layer 2 纯单轨 `@ipab/open-sdk`、独立本地 Web App SDK
+`@ipab/web-app-sdk`）。`@ipab/open-sdk` 彻底移除双轨 Web UI、回环 HTTP `/mcp`
+与 `stdout OpenDescriptor`，统一经 `openChannel("ipab.mcp")` 承载；CLI
+`ipab open` 通过 Daemon 本地浏览器伪 Agent Host（`daemon-browser-host.ts`）渲染
+同一套 `ui://` View。下线并移除 `@ipab/bundle-viewer-sdk` 与
+`templates/bundle-viewer`；`apps/cli` 内置 seed 模板收敛为 `node` 与 `web-app`
+（见 `docs/release-roadmap.md`、`scripts/package-smoke.mjs` 与
+`.github/workflows/publish-npm.yaml`）。此条优先于下文历史记录。
 
 2026-12-06 核心仓瘦身、独立生态拆仓与 `-sdk` 交付包统一：将领域扩展与上层生态
 拆至 3 个独立 Public 仓库（`silvermoon-work/silvermoon` 承接 Check 生态与

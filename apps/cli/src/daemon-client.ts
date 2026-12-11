@@ -1030,6 +1030,7 @@ export class DaemonClient {
         raw?: boolean | undefined;
         refresh?: boolean | undefined;
         inputSchema?: string | undefined;
+        enableChannels?: boolean | undefined;
       },
       options?: DaemonRequestOptions,
     ) => this.request<PreparedRun>("POST", "/v1/runs/prepare", params, options),
@@ -1047,6 +1048,206 @@ export class DaemonClient {
         options,
       );
       return decodeIpcValue(response.result);
+    },
+
+    channelOpen: (
+      runId: string,
+      params: {
+        name: string;
+        metadata?: Record<string, unknown> | undefined;
+        target?: string | null | undefined;
+        pid?: number | null | undefined;
+        readOnly?: boolean | undefined;
+      },
+      options?: DaemonRequestOptions,
+    ) =>
+      this.request<{
+        channelId: string;
+        maxFrameBytes: number;
+        sessionId: string;
+        browserHostPath: string | null;
+      }>(
+        "POST",
+        `/v1/runs/${encodeURIComponent(runId)}/channels/open`,
+        params,
+        options,
+      ),
+
+    channelMessage: (
+      runId: string,
+      channelId: string,
+      payload: unknown,
+      options?: DaemonRequestOptions,
+    ) =>
+      this.request<{ ok: true }>(
+        "POST",
+        `/v1/runs/${encodeURIComponent(runId)}/channels/${encodeURIComponent(channelId)}/message`,
+        { payload },
+        options,
+      ),
+
+    channelClose: (
+      runId: string,
+      channelId: string,
+      reason?: string,
+      options?: DaemonRequestOptions,
+    ) =>
+      this.request<{ ok: true }>(
+        "POST",
+        `/v1/runs/${encodeURIComponent(runId)}/channels/${encodeURIComponent(channelId)}/close`,
+        reason !== undefined ? { reason } : {},
+        options,
+      ),
+
+    channelStream: async (
+      runId: string,
+      channelId: string,
+      options: {
+        onFrame: (frame: unknown) => void;
+        onClose?: () => void;
+        signal?: AbortSignal;
+      },
+    ): Promise<{ close(): void; done: Promise<void> }> => {
+      const endpoint = await this.resolveEndpoint();
+      const path = `/v1/runs/${encodeURIComponent(runId)}/channels/${encodeURIComponent(channelId)}/stream`;
+      const headers: Record<string, string> = {
+        authorization: `Bearer ${endpoint.token}`,
+        accept: "application/x-ndjson",
+      };
+      return new Promise((accept, reject) => {
+        let headerSettled = false;
+        let resolveDone!: () => void;
+        const done = new Promise<void>((res) => {
+          resolveDone = res;
+        });
+        let closed = false;
+
+        const req = httpRequest(
+          {
+            host: "127.0.0.1",
+            port: endpoint.port,
+            path,
+            method: "GET",
+            headers,
+          },
+          (res) => {
+            const status = res.statusCode ?? 0;
+            if (status < 200 || status >= 300) {
+              const chunks: Buffer[] = [];
+              res.on("data", (chunk: Buffer) => chunks.push(chunk));
+              res.on("end", () => {
+                const text = Buffer.concat(chunks).toString("utf8");
+                let parsed: unknown;
+                try {
+                  parsed = text ? (JSON.parse(text) as unknown) : undefined;
+                } catch {
+                  parsed = undefined;
+                }
+                if (!headerSettled) {
+                  headerSettled = true;
+                  reject(toHostError(parsed, status));
+                }
+                resolveDone();
+              });
+              return;
+            }
+
+            if (!headerSettled) {
+              headerSettled = true;
+              accept({
+                close: () => {
+                  if (closed) return;
+                  closed = true;
+                  req.destroy();
+                },
+                done,
+              });
+            }
+
+            const decoder = new TextDecoder("utf-8");
+            let buffer = "";
+            const processLine = (line: string) => {
+              const trimmed = line.trim();
+              if (!trimmed) return;
+              try {
+                const parsed: unknown = JSON.parse(trimmed);
+                options.onFrame(parsed);
+              } catch {
+                // Ignore malformed frame.
+              }
+            };
+            res.on("data", (chunk: Buffer) => {
+              buffer += decoder.decode(chunk, { stream: true });
+              for (;;) {
+                const nl = buffer.indexOf("\n");
+                if (nl === -1) break;
+                const line = buffer.slice(0, nl);
+                buffer = buffer.slice(nl + 1);
+                processLine(line);
+              }
+            });
+            res.on("end", () => {
+              buffer += decoder.decode();
+              if (buffer.trim()) processLine(buffer);
+              if (!closed) {
+                closed = true;
+                options.onClose?.();
+              }
+              resolveDone();
+            });
+            res.on("error", () => {
+              if (!closed) {
+                closed = true;
+                options.onClose?.();
+              }
+              resolveDone();
+            });
+          },
+        );
+
+        const onAbort = () => {
+          if (closed) return;
+          closed = true;
+          req.destroy();
+          if (!headerSettled) {
+            headerSettled = true;
+            reject(
+              new HostError(
+                "Channel stream cancelled.",
+                130,
+                "CANCELLED",
+                "daemon",
+              ),
+            );
+          }
+          resolveDone();
+        };
+        if (options.signal?.aborted) {
+          onAbort();
+          return;
+        }
+        options.signal?.addEventListener("abort", onAbort, { once: true });
+
+        req.on("error", (cause) => {
+          options.signal?.removeEventListener("abort", onAbort);
+          if (!headerSettled) {
+            headerSettled = true;
+            reject(
+              new HostError(
+                `Failed to open channel stream: ${cause.message}`,
+                1,
+                "DAEMON_UNAVAILABLE",
+                "daemon",
+              ),
+            );
+          } else if (!closed) {
+            closed = true;
+            options.onClose?.();
+          }
+          resolveDone();
+        });
+        req.end();
+      });
     },
 
     finish: (
@@ -1243,6 +1444,48 @@ export class DaemonClient {
       }>(
         "GET",
         `/v1/sessions/${encodeURIComponent(sessionId)}`,
+        undefined,
+        options,
+      ),
+
+    open: (
+      params: {
+        target: string;
+        swarm?: string;
+        app?: string;
+        openBrowser?: boolean;
+        refresh?: boolean;
+      },
+      options?: DaemonRequestOptions,
+    ) =>
+      this.request<{
+        session: SessionSummary;
+        tools: Array<{ name: string; description: string }>;
+        views: AppViewSpec[];
+        browserHostPath: string | null;
+      }>("POST", "/v1/sessions/open", params, options),
+
+    exec: (
+      params: {
+        app: string;
+        argv?: readonly string[];
+        swarm?: string;
+        openBrowser?: boolean;
+        refresh?: boolean;
+      },
+      options?: DaemonRequestOptions,
+    ) =>
+      this.request<{
+        session: SessionSummary;
+        tools: Array<{ name: string; description: string }>;
+        views: AppViewSpec[];
+        browserHostPath: string | null;
+      }>("POST", "/v1/sessions/exec", params, options),
+
+    uiUrl: (sessionId: string, options?: DaemonRequestOptions) =>
+      this.request<{ sessionId: string; path: string | null }>(
+        "GET",
+        `/v1/sessions/${encodeURIComponent(sessionId)}/ui-url`,
         undefined,
         options,
       ),

@@ -1,4 +1,4 @@
-import type { WebAppContext } from "@ipab/web-app-sdk";
+import type { IpabAppContext } from "@ipab/app-sdk";
 
 export interface SystemConsoleHostPort {
   query(
@@ -23,13 +23,7 @@ export interface SystemConsoleHostPort {
   ): Promise<unknown>;
 }
 
-export interface SystemConsoleHostContext extends WebAppContext {
-  readFile(
-    this: void,
-    rootCid: string,
-    path: string,
-    options?: { signal?: AbortSignal },
-  ): Promise<ReadableStream<Uint8Array>>;
+export interface SystemConsoleHostContext extends IpabAppContext {
   systemConsole?: SystemConsoleHostPort;
 }
 

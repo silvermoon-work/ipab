@@ -30,6 +30,7 @@ import type { PreparedRun } from "../src/daemon-client.js";
 import { daemonClientEndpoint, serveDaemon } from "../src/daemon.js";
 import { DaemonMcpServer } from "../src/daemon-mcp.js";
 import { DaemonTelemetry } from "../src/daemon-telemetry.js";
+import { createDaemonBrowserHostHandler } from "../src/daemon-browser-host.js";
 import {
   SessionRegistry,
   type DownstreamMcpClient,
@@ -512,6 +513,7 @@ export async function startHarness(
     apiHandler: createDaemonApiHandler(service),
     mcpHandler: (request, response) =>
       mcpServer.handleHttpRequest(request, response),
+    browserHostHandler: createDaemonBrowserHostHandler(registry),
     hasActiveWork: () =>
       service.hasActiveWork() || mcpServer.hasActiveViewports(),
     status: () => ({

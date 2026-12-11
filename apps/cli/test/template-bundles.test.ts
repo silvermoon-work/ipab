@@ -177,7 +177,7 @@ describe("Data-only Template Bundles", { tags: ["release-e2e"] }, () => {
     expect(expected.files.has(".bundle.yaml")).toBe(true);
   });
   it("ships both templates as deterministic CARs identical to their source directories", async () => {
-    for (const selector of ["node", "web-app", "bundle-viewer"] as const) {
+    for (const selector of ["node", "web-app"] as const) {
       const source = fileURLToPath(
         new URL(`../../../templates/${selector}/`, import.meta.url),
       );
@@ -198,11 +198,7 @@ describe("Data-only Template Bundles", { tags: ["release-e2e"] }, () => {
           ),
         ).toEqual(Buffer.from(bytes));
         const parameters =
-          selector === "web-app"
-            ? ["webAppDependency=0.1.0-rc.0"]
-            : selector === "bundle-viewer"
-              ? ["bundleViewerDependency=workspace:*"]
-              : [];
+          selector === "web-app" ? ["webAppDependency=0.1.0-rc.0"] : [];
         expect(
           await renderTemplate(bundled.tree, "offline-demo", { parameters }),
         ).toEqual(

@@ -265,6 +265,7 @@ export async function runPrebuild(
         stdio: ["ignore", "pipe", "pipe"],
         shell: false,
         detached: process.platform !== "win32",
+        windowsHide: true,
       },
     );
     let failure: Error | undefined;

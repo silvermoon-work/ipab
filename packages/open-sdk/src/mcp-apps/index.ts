@@ -1,9 +1,28 @@
-import { safePath } from "@ipab/bundle/data";
-import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import type {
-  CallToolResult,
-  ToolAnnotations,
-} from "@modelcontextprotocol/sdk/types.js";
+import { getAppContext, type IpabAppContext } from "@ipab/app-sdk";
+import {
+  createAppAssetReader as createLayer1AppAssetReader,
+  createMcpAppServer as createLayer1McpAppServer,
+  hasMcpAppsUiCapability,
+  IPAB_MCP_CHANNEL_NAME,
+  MAX_MCP_APP_ASSET_BYTES,
+  MCP_APPS_EXTENSION_ID,
+  MCP_APPS_MIME_TYPE,
+  MCP_APPS_PROTOCOL_VERSION,
+  normalizeCsp,
+  type CreateMcpAppServerOptions,
+  type McpAppCsp,
+  type McpAppDefinition as Layer1McpAppDefinition,
+  type McpAppPermissions,
+  type McpAppToolBinding as Layer1McpAppToolBinding,
+  type McpAppToolResult,
+  type McpAppViewDefinition as Layer1McpAppViewDefinition,
+  type McpAppViewRenderContext,
+  type McpAppVisibility,
+  type NormalizedMcpAppCsp,
+  type ReadAppAsset,
+} from "@ipab/mcp-apps-sdk";
+import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import type { ToolAnnotations } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
 import type {
   AppAction,
@@ -12,40 +31,26 @@ import type {
   OpenAction,
   OpenAppDefinition,
 } from "../declarations.js";
-import { readOpenFile, type OpenHostContext } from "../host.js";
 import { runOpenApp, type RunOpenAppOptions } from "../run.js";
 import type { OpenSession, SessionFor } from "../session.js";
 
-export const MCP_APPS_PROTOCOL_VERSION = "2026-01-26" as const;
-export const MCP_APPS_EXTENSION_ID = "io.modelcontextprotocol/ui" as const;
-export const MCP_APPS_MIME_TYPE = "text/html;profile=mcp-app" as const;
-export const MAX_MCP_APP_ASSET_BYTES = 2 * 1024 * 1024;
-
-export type McpAppVisibility = "model" | "app";
-
-export interface McpAppCsp {
-  readonly connectDomains?: readonly string[];
-  readonly resourceDomains?: readonly string[];
-  readonly frameDomains?: readonly string[];
-  readonly baseUriDomains?: readonly string[];
-}
-
-export interface NormalizedMcpAppCsp {
-  readonly connectDomains: readonly string[];
-  readonly resourceDomains: readonly string[];
-  readonly frameDomains: readonly string[];
-  readonly baseUriDomains: readonly string[];
-}
-
-export type ReadAppAsset = (
-  path: string,
-  options?: { readonly signal?: AbortSignal },
-) => Promise<Uint8Array>;
-
-export interface McpAppViewRenderContext {
-  readonly readAppAsset?: ReadAppAsset;
-  readonly signal?: AbortSignal;
-}
+export {
+  hasMcpAppsUiCapability,
+  IPAB_MCP_CHANNEL_NAME,
+  MAX_MCP_APP_ASSET_BYTES,
+  MCP_APPS_EXTENSION_ID,
+  MCP_APPS_MIME_TYPE,
+  MCP_APPS_PROTOCOL_VERSION,
+  normalizeCsp,
+  type CreateMcpAppServerOptions,
+  type McpAppCsp,
+  type McpAppPermissions,
+  type McpAppToolResult,
+  type McpAppViewRenderContext,
+  type McpAppVisibility,
+  type NormalizedMcpAppCsp,
+  type ReadAppAsset,
+};
 
 export interface McpAppViewDefinition<Model = unknown> {
   readonly resourceUri: `ui://${string}`;
@@ -53,17 +58,12 @@ export interface McpAppViewDefinition<Model = unknown> {
   readonly description?: string;
   readonly csp?: McpAppCsp;
   readonly prefersBorder?: boolean;
+  readonly domain?: string;
+  readonly permissions?: McpAppPermissions;
   readonly renderHtml: (
     session: OpenSession<Model>,
     context: McpAppViewRenderContext,
   ) => string | Promise<string>;
-}
-
-export interface McpAppToolResult {
-  readonly content: CallToolResult["content"];
-  readonly structuredContent?: Record<string, unknown>;
-  readonly isError?: boolean;
-  readonly _meta?: Record<string, unknown>;
 }
 
 export interface McpAppToolBinding<
@@ -109,10 +109,6 @@ export interface McpAppDefinition<
   ) => void;
 }
 
-export interface CreateMcpAppServerOptions {
-  readonly readAppAsset?: ReadAppAsset;
-}
-
 export interface RunMcpAppOptions<
   App extends OpenAppDefinition = OpenAppDefinition,
 > extends Omit<RunOpenAppOptions<App>, "mcp"> {
@@ -148,19 +144,6 @@ function validateUiResourceUri(uri: string): void {
       `Invalid MCP App view resourceUri "${uri}": must include a non-empty host/path after "ui://"`,
     );
   }
-}
-
-function dedupeDomains(domains?: readonly string[]): readonly string[] {
-  return Object.freeze([...new Set(domains ?? [])]);
-}
-
-export function normalizeCsp(csp?: McpAppCsp): NormalizedMcpAppCsp {
-  return Object.freeze({
-    connectDomains: dedupeDomains(csp?.connectDomains),
-    resourceDomains: dedupeDomains(csp?.resourceDomains),
-    frameDomains: dedupeDomains(csp?.frameDomains),
-    baseUriDomains: dedupeDomains(csp?.baseUriDomains),
-  });
 }
 
 export function defineMcpApp<
@@ -201,6 +184,9 @@ export function defineMcpApp<
       Object.freeze({
         ...view,
         ...(view.csp ? { csp: normalizeCsp(view.csp) } : {}),
+        ...(view.permissions
+          ? { permissions: Object.freeze({ ...view.permissions }) }
+          : {}),
       }),
     );
   }
@@ -248,56 +234,14 @@ export function defineMcpApp<
   });
 }
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return value !== null && typeof value === "object" && !Array.isArray(value);
-}
-
-export function hasMcpAppsUiCapability(capabilities: unknown): boolean {
-  if (!isRecord(capabilities)) return false;
-  const extensions = capabilities["extensions"];
-  if (!isRecord(extensions)) return false;
-  const uiExtension = extensions[MCP_APPS_EXTENSION_ID];
-  if (!isRecord(uiExtension)) return false;
-  const mimeTypes = uiExtension["mimeTypes"];
-  return Array.isArray(mimeTypes) && mimeTypes.includes(MCP_APPS_MIME_TYPE);
-}
-
 export function createAppAssetReader(
-  context: Pick<OpenHostContext, "appCid" | "readFile">,
+  context: Pick<IpabAppContext, "appCid" | "get">,
+  options?: { readonly maxBytes?: number },
 ): ReadAppAsset {
-  return async (path, options) => {
-    const validated = safePath(path);
-    options?.signal?.throwIfAborted();
-    const stream = await context.readFile(
-      context.appCid,
-      validated,
-      options?.signal ? { signal: options.signal } : {},
-    );
-    return readOpenFile(stream, MAX_MCP_APP_ASSET_BYTES, options?.signal);
-  };
+  return createLayer1AppAssetReader(context as IpabAppContext, options);
 }
 
-function buildToolMeta(tool: {
-  readonly viewUri?: `ui://${string}` | undefined;
-  readonly visibility?: readonly McpAppVisibility[] | undefined;
-}): Record<string, unknown> | undefined {
-  const uiMeta: Record<string, unknown> = {};
-  if (tool.viewUri !== undefined) {
-    uiMeta["resourceUri"] = tool.viewUri;
-  }
-  if (tool.visibility !== undefined) {
-    uiMeta["visibility"] = [...tool.visibility];
-  }
-  if (Object.keys(uiMeta).length === 0) {
-    return undefined;
-  }
-  return {
-    ui: uiMeta,
-    ...(tool.viewUri !== undefined ? { "ui/resourceUri": tool.viewUri } : {}),
-  };
-}
-
-function formatErrorResult(error: unknown): CallToolResult {
+function formatErrorResult(error: unknown): McpAppToolResult {
   const message =
     error instanceof Error ? error.message : "MCP App tool execution failed";
   return {
@@ -316,92 +260,56 @@ export function createMcpAppServer<
   session: OpenSession<Model, Actions>,
   options: CreateMcpAppServerOptions = {},
 ): McpServer {
-  const server = new McpServer(definition.serverInfo);
-
-  for (const view of definition.views) {
-    const csp = normalizeCsp(view.csp);
-    const prefersBorder = view.prefersBorder ?? true;
-    server.registerResource(
-      view.name,
-      view.resourceUri,
-      {
-        mimeType: MCP_APPS_MIME_TYPE,
-        ...(view.description !== undefined
-          ? { description: view.description }
-          : {}),
-      },
-      async (_uri, extra) => {
-        const renderContext: McpAppViewRenderContext = {
-          ...(options.readAppAsset
-            ? { readAppAsset: options.readAppAsset }
-            : {}),
-          signal: extra.signal,
-        };
-        const html = await view.renderHtml(session, renderContext);
-        return {
-          contents: [
-            {
-              uri: view.resourceUri,
-              mimeType: MCP_APPS_MIME_TYPE,
-              text: html,
-              _meta: {
-                ui: {
-                  csp,
-                  prefersBorder,
-                },
-              },
-            },
-          ],
-        };
-      },
-    );
-  }
+  const adaptedViews: Layer1McpAppViewDefinition[] = definition.views.map(
+    (view) => ({
+      resourceUri: view.resourceUri,
+      name: view.name,
+      ...(view.description !== undefined
+        ? { description: view.description }
+        : {}),
+      ...(view.csp !== undefined ? { csp: view.csp } : {}),
+      prefersBorder: view.prefersBorder ?? true,
+      ...(view.domain !== undefined ? { domain: view.domain } : {}),
+      ...(view.permissions !== undefined
+        ? { permissions: view.permissions }
+        : {}),
+      renderHtml: (context) => view.renderHtml(session, context),
+    }),
+  );
 
   const registeredTools = new Set<string>();
+  const adaptedTools: Layer1McpAppToolBinding[] = [];
 
   for (const tool of definition.tools) {
     registeredTools.add(tool.name);
-    const _meta = buildToolMeta(tool);
-    server.registerTool(
-      tool.name,
-      {
-        description: tool.description,
-        inputSchema: tool.inputSchema,
-        ...(tool.outputSchema ? { outputSchema: tool.outputSchema } : {}),
-        ...(tool.annotations ? { annotations: tool.annotations } : {}),
-        ...(_meta ? { _meta } : {}),
-      },
-      async (input, extra) => {
-        const result = await tool.handler(input, {
+    adaptedTools.push({
+      name: tool.name,
+      description: tool.description,
+      inputSchema: tool.inputSchema,
+      ...(tool.outputSchema ? { outputSchema: tool.outputSchema } : {}),
+      ...(tool.visibility ? { visibility: tool.visibility } : {}),
+      ...(tool.viewUri !== undefined ? { viewUri: tool.viewUri } : {}),
+      ...(tool.annotations ? { annotations: tool.annotations } : {}),
+      handler: (input, context) =>
+        tool.handler(input, {
           session,
-          signal: extra.signal,
-        });
-        return {
-          content: result.content,
-          ...(result.structuredContent !== undefined
-            ? { structuredContent: result.structuredContent }
-            : {}),
-          ...(result.isError !== undefined ? { isError: result.isError } : {}),
-          ...(result._meta !== undefined ? { _meta: result._meta } : {}),
-        };
-      },
-    );
+          ...(context.signal ? { signal: context.signal } : {}),
+        }),
+    });
   }
 
   const stateToolName =
     definition.lifecycleTools?.stateToolName ?? "session_state";
   if (!registeredTools.has(stateToolName)) {
     registeredTools.add(stateToolName);
-    server.registerTool(
-      stateToolName,
-      {
-        description:
-          "Read the current IPAB Open session snapshot, revision, and bundle metadata.",
-        inputSchema: emptyInputSchema,
-        annotations: { readOnlyHint: true },
-        _meta: { ui: { visibility: ["app"] } },
-      },
-      () => {
+    adaptedTools.push({
+      name: stateToolName,
+      description:
+        "Read the current IPAB Open session snapshot, revision, and bundle metadata.",
+      inputSchema: emptyInputSchema,
+      visibility: ["app"],
+      annotations: { readOnlyHint: true },
+      handler: () => {
         const snapshot = session.snapshot();
         const payload = {
           model: snapshot.model,
@@ -421,7 +329,7 @@ export function createMcpAppServer<
           structuredContent: payload,
         };
       },
-    );
+    });
   }
 
   const exposeWriteLifecycle =
@@ -431,17 +339,17 @@ export function createMcpAppServer<
   if (exposeWriteLifecycle) {
     if (!registeredTools.has("checkpoint")) {
       registeredTools.add("checkpoint");
-      server.registerTool(
-        "checkpoint",
-        {
-          description:
-            "Save an immutable intermediate checkpoint Bundle CID while keeping the session open.",
-          inputSchema: emptyInputSchema,
-          _meta: { ui: { visibility: ["model", "app"] } },
-        },
-        async (_input, extra) => {
+      adaptedTools.push({
+        name: "checkpoint",
+        description:
+          "Save an immutable intermediate checkpoint Bundle CID while keeping the session open.",
+        inputSchema: emptyInputSchema,
+        visibility: ["model", "app"],
+        handler: async (_input, context) => {
           try {
-            const saved = await session.checkpoint({ signal: extra.signal });
+            const saved = await session.checkpoint(
+              context.signal ? { signal: context.signal } : {},
+            );
             const payload = {
               bundleCid: saved.bundleCid,
               revision: saved.revision,
@@ -460,22 +368,22 @@ export function createMcpAppServer<
             return formatErrorResult(error);
           }
         },
-      );
+      });
     }
 
     if (!registeredTools.has("finish")) {
       registeredTools.add("finish");
-      server.registerTool(
-        "finish",
-        {
-          description:
-            "Save the final Bundle CID, submit it as the authoritative session result, and close the session.",
-          inputSchema: emptyInputSchema,
-          _meta: { ui: { visibility: ["model", "app"] } },
-        },
-        async (_input, extra) => {
+      adaptedTools.push({
+        name: "finish",
+        description:
+          "Save the final Bundle CID, submit it as the authoritative session result, and close the session.",
+        inputSchema: emptyInputSchema,
+        visibility: ["model", "app"],
+        handler: async (_input, context) => {
           try {
-            const outcome = await session.finish({ signal: extra.signal });
+            const outcome = await session.finish(
+              context.signal ? { signal: context.signal } : {},
+            );
             const payload: Record<string, unknown> = { ...outcome };
             const summary =
               outcome.status === "finished"
@@ -489,20 +397,18 @@ export function createMcpAppServer<
             return formatErrorResult(error);
           }
         },
-      );
+      });
     }
 
     if (!registeredTools.has("cancel")) {
       registeredTools.add("cancel");
-      server.registerTool(
-        "cancel",
-        {
-          description:
-            "Cancel the current IPAB Open session without submitting a final Bundle result.",
-          inputSchema: emptyInputSchema,
-          _meta: { ui: { visibility: ["model", "app"] } },
-        },
-        async () => {
+      adaptedTools.push({
+        name: "cancel",
+        description:
+          "Cancel the current IPAB Open session without submitting a final Bundle result.",
+        inputSchema: emptyInputSchema,
+        visibility: ["model", "app"],
+        handler: async () => {
           try {
             const outcome = await session.cancel();
             const payload: Record<string, unknown> = { ...outcome };
@@ -519,22 +425,36 @@ export function createMcpAppServer<
             return formatErrorResult(error);
           }
         },
-      );
+      });
     }
   }
 
-  definition.resources?.(server, session);
-  return server;
+  const layer1Definition: Layer1McpAppDefinition = {
+    serverInfo: definition.serverInfo,
+    views: adaptedViews,
+    tools: adaptedTools,
+    ...(definition.resources
+      ? {
+          resources: (server) => {
+            definition.resources!(server, session);
+          },
+        }
+      : {}),
+  };
+
+  return createLayer1McpAppServer(layer1Definition, options);
 }
 
 export async function runMcpApp<App extends OpenAppDefinition>(
   options: RunMcpAppOptions<App>,
 ) {
   const { mcpApp, ...openOptions } = options;
-  const readAppAsset = createAppAssetReader(options.context);
   return runOpenApp({
     ...openOptions,
     mcp: (session) => {
+      const resolvedContext =
+        openOptions.context ?? getAppContext({ minAbiVersion: 1 });
+      const readAppAsset = createAppAssetReader(resolvedContext);
       const definition =
         typeof mcpApp === "function" ? mcpApp(session) : mcpApp;
       return createMcpAppServer(definition, session, { readAppAsset });

@@ -17,24 +17,19 @@ afterEach(() => {
 
 describe("declarative Open Note startup", { tags: ["mock"] }, () => {
   it("passes one pure App definition and MCP Apps definition to the runner", async () => {
-    const context = { appCid: "app" };
-    vi.stubGlobal("ipab", context);
     vi.mocked(runMcpApp).mockResolvedValue({
       closed: Promise.resolve(),
     } as never);
     await import("../src/main.js");
     expect(runMcpApp).toHaveBeenCalledWith({
-      context,
       app: noteApp,
       mcpApp: noteMcpApp,
     });
-    expect(noteApp.editors[0].web).toBeTypeOf("function");
     expect(noteApp.editors[0].mcp).toBeTypeOf("function");
   });
   it.each([new Error("startup failed"), "not an Error"])(
     "reports startup failure only on stderr (%j)",
     async (failure) => {
-      vi.stubGlobal("ipab", { appCid: "app" });
       vi.mocked(runMcpApp).mockRejectedValue(failure);
       const error = vi.spyOn(console, "error").mockImplementation(() => {});
       await import("../src/main.js");

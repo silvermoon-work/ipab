@@ -439,4 +439,84 @@ describe("doctor command", { tags: ["mock"] }, () => {
       vi.unstubAllGlobals();
     }
   });
+
+  it("blocks state snapshot when a non-empty rollback journal is present and rejects missing schema tables", async () => {
+    await healthy();
+    const stateFile = join(state, "state.sqlite");
+    await writeFile(`${stateFile}-journal`, "active-rollback-journal");
+    const blocked = await doctorDevice(state, { HOME: home }, options());
+    expect(blocked.checks.find((c) => c.id === "state")?.status).toBe(
+      "blocked",
+    );
+    expect(blocked.checks.find((c) => c.id === "swarm-registry")?.status).toBe(
+      "not-checked",
+    );
+
+    await rm(`${stateFile}-journal`, { force: true });
+    const db = new DatabaseSync(stateFile);
+    try {
+      db.exec("CREATE TABLE unrelated (id INTEGER PRIMARY KEY)");
+    } finally {
+      db.close();
+    }
+    const invalidSchema = await doctorDevice(state, { HOME: home }, options());
+    expect(invalidSchema.checks.find((c) => c.id === "state")?.status).toBe(
+      "invalid",
+    );
+  });
+
+  it("flags invalid swarm registry entries and missing HOME directory", async () => {
+    await healthy();
+    const stateFile = join(state, "state.sqlite");
+    const writeStateDb = (sql: string) => {
+      const db = new DatabaseSync(stateFile);
+      try {
+        db.exec("DROP TABLE IF EXISTS config; DROP TABLE IF EXISTS swarms;");
+        db.exec(
+          "CREATE TABLE config (key TEXT PRIMARY KEY, value TEXT NOT NULL);",
+        );
+        db.exec("CREATE TABLE swarms (cid TEXT PRIMARY KEY, alias TEXT);");
+        db.exec(sql);
+      } finally {
+        db.close();
+      }
+    };
+
+    const url1 = "https://hub.example/v1/0123456789abcdef/0123456789abcdef";
+    const url2 = "https://hub.example/v1/0123456789abcdef/fedcba9876543210";
+
+    // Reserved local alias
+    writeStateDb(
+      `INSERT INTO swarms (cid, alias) VALUES ('${url1}', 'local');`,
+    );
+    let report = await doctorDevice(state, { HOME: home }, options());
+    expect(report.checks.find((c) => c.id === "swarm-registry")?.status).toBe(
+      "invalid",
+    );
+
+    // Duplicate alias across two swarms
+    writeStateDb(
+      `INSERT INTO swarms (cid, alias) VALUES ('${url1}', 'team'), ('${url2}', 'team');`,
+    );
+    report = await doctorDevice(state, { HOME: home }, options());
+    expect(report.checks.find((c) => c.id === "swarm-registry")?.status).toBe(
+      "invalid",
+    );
+
+    // Unregistered swarm.default
+    writeStateDb(
+      `INSERT INTO config (key, value) VALUES ('swarm.default', '"${url1}"');`,
+    );
+    report = await doctorDevice(state, { HOME: home }, options());
+    expect(report.checks.find((c) => c.id === "swarm-registry")?.status).toBe(
+      "invalid",
+    );
+
+    // Missing HOME directory
+    const missingHome = join(root, "does-not-exist-home");
+    report = await doctorDevice(state, { HOME: missingHome }, options());
+    expect(report.checks.find((c) => c.id === "identity")?.status).toBe(
+      "invalid",
+    );
+  });
 });

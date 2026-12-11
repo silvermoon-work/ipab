@@ -225,4 +225,160 @@ describe("on-demand daemon lifecycle", { tags: ["release-e2e"] }, () => {
       "already in use",
     );
   });
+
+  it("validates browser session URLs, suppresses browser launch in test/headless env, and spawns when enabled", async () => {
+    const { openBrowserSessionUrl } = await import("../src/daemon.js");
+    expect(() => {
+      openBrowserSessionUrl("https://evil.example/ui/sessions/s1");
+    }).toThrow("non-loopback");
+    expect(() => {
+      openBrowserSessionUrl("http://127.0.0.1:4321/other");
+    }).toThrow("non-loopback");
+
+    openBrowserSessionUrl("http://127.0.0.1:4321/ui/sessions/s1", {
+      IPAB_NO_OPEN_BROWSER: "1",
+    });
+    openBrowserSessionUrl("http://localhost:4321/ui/sessions/s1?token=abcdef", {
+      VITEST: "true",
+    });
+    expect(mocks.spawn).not.toHaveBeenCalled();
+
+    const fakeChild = Object.assign(new EventEmitter(), { unref: vi.fn() });
+    mocks.spawn.mockReturnValueOnce(
+      fakeChild as unknown as ChildProcess.ChildProcess,
+    );
+    openBrowserSessionUrl("http://127.0.0.1:4321/ui/sessions/s1", {});
+    expect(mocks.spawn).toHaveBeenCalledOnce();
+    expect(fakeChild.unref).toHaveBeenCalledOnce();
+  });
+
+  it("covers browser host, /v1, /mcp routing, token redaction, and idle shutdown", async () => {
+    let endpointInfo: { port: number; token: string } | undefined;
+    let activeWork = true;
+    const onShutdown = vi.fn();
+
+    close = await serveDaemon(stateDir, {
+      publishEndpoint: false,
+      env: { IPAB_DAEMON_IDLE_TIMEOUT_MS: "40" },
+      hasActiveWork: () => activeWork,
+      onShutdown,
+      onEndpoint: (info) => {
+        endpointInfo = { port: info.port, token: info.token };
+      },
+    });
+    expect(endpointInfo).toBeDefined();
+    const { port, token } = endpointInfo!;
+    const base = `http://127.0.0.1:${port}`;
+    const authHeaders = { authorization: `Bearer ${token}` };
+
+    // publishEndpoint: false should not write endpoint.json.
+    expect(
+      await readPrivate(join(stateDir, "swarm-daemon"), "endpoint.json"),
+    ).toBeUndefined();
+
+    // Unmounted browser host, /v1, and /mcp handlers return explicit 404/403/405.
+    expect((await fetch(`${base}/ui/sessions/s1`)).status).toBe(404);
+    expect((await fetch(`${base}/v1/store`)).status).toBe(403);
+    expect(
+      (
+        await fetch(`${base}/v1/store`, {
+          headers: { ...authHeaders, origin: "https://evil.example" },
+        })
+      ).status,
+    ).toBe(403);
+    expect(
+      (await fetch(`${base}/v1/store`, { headers: authHeaders })).status,
+    ).toBe(404);
+    expect(
+      (
+        await fetch(`${base}/v1/daemon/shutdown`, {
+          method: "GET",
+          headers: authHeaders,
+        })
+      ).status,
+    ).toBe(405);
+    expect((await fetch(`${base}/mcp`)).status).toBe(403);
+    expect((await fetch(`${base}/mcp`, { headers: authHeaders })).status).toBe(
+      404,
+    );
+
+    // While activeWork is true, idle timer reschedules rather than shutting down.
+    await new Promise((resolveTimer) => setTimeout(resolveTimer, 70));
+    expect(onShutdown).not.toHaveBeenCalled();
+
+    // Once idle, onShutdown fires.
+    activeWork = false;
+    await new Promise((resolveTimer) => setTimeout(resolveTimer, 90));
+    expect(onShutdown).toHaveBeenCalledOnce();
+    await close();
+    close = undefined;
+
+    // Mounted handlers returning false, throwing Error (with token), and throwing non-Error after headersSent.
+    let mode: "unhandled" | "error" | "after-headers" = "unhandled";
+    const handler = (
+      _req: unknown,
+      res: {
+        writeHead: (code: number) => void;
+        write: (chunk: string) => void;
+      },
+    ) => {
+      if (mode === "unhandled") return false;
+      if (mode === "error") throw new Error(`leaked ${token2} secret`);
+      res.writeHead(200);
+      res.write("partial");
+      const nonError: unknown = "non-error-after-headers";
+      throw nonError as Error;
+    };
+    let port2 = 0;
+    let token2 = "";
+    const shutdown2 = vi.fn();
+    close = await serveDaemon(stateDir, {
+      publishEndpoint: false,
+      env: { IPAB_DAEMON_IDLE_TIMEOUT_MS: "invalid" },
+      onShutdown: shutdown2,
+      onEndpoint: (info) => {
+        port2 = info.port;
+        token2 = info.token;
+      },
+      browserHostHandler: handler,
+      apiHandler: handler,
+      mcpHandler: handler,
+    });
+    const base2 = `http://127.0.0.1:${port2}`;
+    const auth2 = { authorization: `Bearer ${token2}` };
+
+    expect((await fetch(`${base2}/ui/sessions/s1`)).status).toBe(404);
+    expect(
+      (await fetch(`${base2}/v1/unknown`, { headers: auth2 })).status,
+    ).toBe(404);
+
+    mode = "error";
+    const uiErr = await fetch(`${base2}/ui/sessions/s1`);
+    expect(uiErr.status).toBe(500);
+    expect(await uiErr.text()).toContain("[redacted]");
+    const apiErr = await fetch(`${base2}/v1/boom`, { headers: auth2 });
+    expect(apiErr.status).toBe(500);
+    expect(await apiErr.text()).toContain("[redacted]");
+    const mcpErr = await fetch(`${base2}/mcp`, { headers: auth2 });
+    expect(mcpErr.status).toBe(500);
+    expect(await mcpErr.text()).toContain("[redacted]");
+
+    mode = "after-headers";
+    expect(await (await fetch(`${base2}/ui/sessions/s1`)).text()).toBe(
+      "partial",
+    );
+    expect(
+      await (await fetch(`${base2}/v1/partial`, { headers: auth2 })).text(),
+    ).toBe("partial");
+    expect(await (await fetch(`${base2}/mcp`, { headers: auth2 })).text()).toBe(
+      "partial",
+    );
+
+    const shutRes = await fetch(`${base2}/v1/daemon/shutdown`, {
+      method: "POST",
+      headers: auth2,
+    });
+    expect(shutRes.status).toBe(200);
+    expect(shutdown2).toHaveBeenCalledOnce();
+  });
 });

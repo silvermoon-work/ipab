@@ -625,6 +625,12 @@ CAR，不导入 Store；App 源码快照排除自身 .turbo／coverage。
   不按快慢挑选。混合文件逐用例分类，不为提速删断言、加 skip 或提高 timeout。
   发布前 `pnpm check-release` 独立执行全部静态检查、未过滤的完整 test-coverage
   及四项 90% 门槛、包检查和真实安装 smoke。门禁详情见 CONTRIBUTING.md。
+  远端 Release validation 在三个 Node 环境中分别以独立 runner 执行 `cli`、
+  `workspace`、`testlab` 三个互斥且穷尽的包分组：CLI 与 Testlab 各自执行完整
+  覆盖率／E2E，其余成员由 workspace 执行完整覆盖率并承担全部静态检查及安装
+  smoke；只有 Testlab 分组准备 Docker。保留每个 Node 的全部用例和每包门槛，
+  九个组合全部成功才通过聚合门禁，不依赖其他 workflow 或旧 SHA 的成功。
+  不提高单 runner 内的测试并发，本地 check-release 的完整范围和执行方式不变。
 - 当前设备的 registry 由设备配置决定，不在仓库中写镜像或凭据。
 - Cloudflare Worker 成员保留 `wrangler.toml`／DO 迁移与空的管理公钥占位，
   不提交个人域名、线上实例地址或 `.dev.vars`／`.keys` 私钥材料。

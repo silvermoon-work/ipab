@@ -2000,8 +2000,217 @@ describe(
         handlerNoCaps.handle("unknownOp", {}, sig),
       ).rejects.toThrow();
 
+      // ContextHandler getOpenTarget & saveOpenTarget branches
+      expect(await handlerNoCaps.handle("getOpenTarget", null, sig)).toBeNull();
+      await expect(
+        handlerNoCaps.handle(
+          "saveOpenTarget",
+          { cid: "bafy-2", expectCid: "bafy-1" },
+          sig,
+        ),
+      ).rejects.toThrow("writable open target");
+
+      const handlerWithTarget = new ContextHandler({
+        store: work.store,
+        owner,
+        output: new OutputSpace(work.store, owner),
+        getOpenTarget: () =>
+          Promise.resolve({
+            uri: "ipab://local/t",
+            writable: true,
+            baseCid: "bafy-1",
+          }),
+        saveOpenTarget: ({ cid, expectCid }) =>
+          Promise.resolve({
+            status: "saved",
+            uri: "ipab://local/t",
+            cid,
+            previousCid: expectCid,
+          }),
+      });
+      expect(
+        await handlerWithTarget.handle("getOpenTarget", null, sig),
+      ).toEqual({
+        uri: "ipab://local/t",
+        writable: true,
+        baseCid: "bafy-1",
+      });
+      await expect(
+        handlerWithTarget.handle(
+          "saveOpenTarget",
+          { cid: "", expectCid: "bafy-1" },
+          sig,
+        ),
+      ).rejects.toThrow("non-empty cid and expectCid");
+      await expect(
+        handlerWithTarget.handle(
+          "saveOpenTarget",
+          { cid: "bafy-2", expectCid: "" },
+          sig,
+        ),
+      ).rejects.toThrow("non-empty cid and expectCid");
+      expect(
+        await handlerWithTarget.handle(
+          "saveOpenTarget",
+          { cid: "bafy-2", expectCid: "bafy-1" },
+          sig,
+        ),
+      ).toEqual({
+        status: "saved",
+        uri: "ipab://local/t",
+        cid: "bafy-2",
+        previousCid: "bafy-1",
+      });
+      await handlerWithTarget.close();
+
       await handlerNoCaps.close();
       await handlerWithCh.close();
+    });
+
+    it("covers createContext getOpenTarget and saveOpenTarget response validation and error mapping", async () => {
+      let nextReply: { result?: unknown; error?: string; errorCode?: string } =
+        { result: null };
+      const emitter = new EventEmitter();
+      const port: Port = {
+        connected: true,
+        send(frame: unknown) {
+          const req = frame as Request;
+          queueMicrotask(() => {
+            if (nextReply.error !== undefined) {
+              emitter.emit("message", {
+                version: IPAB_ABI_VERSION,
+                id: req.id,
+                error: nextReply.error,
+                ...(nextReply.errorCode !== undefined
+                  ? { errorCode: nextReply.errorCode }
+                  : {}),
+              });
+            } else {
+              emitter.emit("message", {
+                version: IPAB_ABI_VERSION,
+                id: req.id,
+                result: nextReply.result,
+              });
+            }
+          });
+          return true;
+        },
+        on(
+          event: "message" | "disconnect",
+          listener: (...args: never[]) => void,
+        ) {
+          emitter.on(event, listener);
+          return this;
+        },
+        off(
+          event: "message" | "disconnect",
+          listener: (...args: never[]) => void,
+        ) {
+          emitter.off(event, listener);
+          return this;
+        },
+      };
+
+      const { context } = createContext(port);
+
+      // getOpenTarget: null, invalid non-object, array, missing fields, valid descriptor
+      nextReply = { result: null };
+      expect(await context.getOpenTarget!()).toBeNull();
+
+      for (const bad of [
+        "str",
+        [1],
+        { uri: 1, writable: true, baseCid: "c" },
+      ]) {
+        nextReply = { result: bad };
+        await expect(context.getOpenTarget!()).rejects.toThrow(
+          "Invalid getOpenTarget response",
+        );
+      }
+
+      nextReply = {
+        result: { uri: "ipab://local/a", writable: true, baseCid: "bafy-1" },
+      };
+      expect(await context.getOpenTarget!()).toEqual({
+        uri: "ipab://local/a",
+        writable: true,
+        baseCid: "bafy-1",
+      });
+
+      // saveOpenTarget: empty params, rpc error mapping, invalid responses, saved, conflict (string & null remoteCid)
+      await expect(
+        context.saveOpenTarget!({ cid: "", expectCid: "bafy-1" }),
+      ).rejects.toThrow("requires non-empty cid and expectCid");
+      await expect(
+        context.saveOpenTarget!({ cid: "bafy-2", expectCid: "" }),
+      ).rejects.toThrow("requires non-empty cid and expectCid");
+
+      nextReply = { error: "target denied", errorCode: "CAPABILITY_DENIED" };
+      await expect(
+        context.saveOpenTarget!({ cid: "bafy-2", expectCid: "bafy-1" }),
+      ).rejects.toMatchObject({ code: "OPERATION_FAILED" });
+
+      for (const bad of [null, "bad", [1], { status: "unknown" }]) {
+        nextReply = { result: bad };
+        await expect(
+          context.saveOpenTarget!({ cid: "bafy-2", expectCid: "bafy-1" }),
+        ).rejects.toThrow("Invalid saveOpenTarget response");
+      }
+
+      nextReply = {
+        result: {
+          status: "saved",
+          uri: "ipab://local/a",
+          cid: "bafy-2",
+          previousCid: "bafy-1",
+        },
+      };
+      expect(
+        await context.saveOpenTarget!({ cid: "bafy-2", expectCid: "bafy-1" }),
+      ).toEqual({
+        status: "saved",
+        uri: "ipab://local/a",
+        cid: "bafy-2",
+        previousCid: "bafy-1",
+      });
+
+      nextReply = {
+        result: {
+          status: "conflict",
+          uri: "ipab://local/a",
+          baseCid: "bafy-1",
+          localCid: "bafy-2",
+          remoteCid: "bafy-3",
+        },
+      };
+      expect(
+        await context.saveOpenTarget!({ cid: "bafy-2", expectCid: "bafy-1" }),
+      ).toEqual({
+        status: "conflict",
+        uri: "ipab://local/a",
+        baseCid: "bafy-1",
+        localCid: "bafy-2",
+        remoteCid: "bafy-3",
+      });
+
+      nextReply = {
+        result: {
+          status: "conflict",
+          uri: "ipab://local/a",
+          baseCid: "bafy-1",
+          localCid: "bafy-2",
+          remoteCid: null,
+        },
+      };
+      expect(
+        await context.saveOpenTarget!({ cid: "bafy-2", expectCid: "bafy-1" }),
+      ).toEqual({
+        status: "conflict",
+        uri: "ipab://local/a",
+        baseCid: "bafy-1",
+        localCid: "bafy-2",
+        remoteCid: null,
+      });
     });
   },
 );

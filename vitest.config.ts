@@ -1,9 +1,16 @@
 import { fileURLToPath } from "node:url";
 import { defineConfig } from "vitest/config";
 
+function configuredMaxWorkers(): number {
+  const raw = process.env.VITEST_MAX_WORKERS?.trim();
+  if (!raw) return 2;
+  const parsed = Number(raw);
+  return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : 2;
+}
+
 export default defineConfig({
   test: {
-    maxWorkers: 2,
+    maxWorkers: configuredMaxWorkers(),
     setupFiles: [fileURLToPath(new URL("./vitest.setup.ts", import.meta.url))],
     tags: [
       {

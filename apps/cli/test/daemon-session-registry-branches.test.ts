@@ -2332,5 +2332,127 @@ describe(
       cliOnClose?.();
       await reg.shutdown();
     });
+
+    it("covers lifecycle status helpers, disconnectSession, and reconcileCliRun attribution branches", async () => {
+      const {
+        isSessionTerminal,
+        isSessionUnavailable,
+        isExternalInterruption,
+        isSessionStatus,
+      } = await import("../src/daemon-session-registry.js");
+
+      expect(isSessionTerminal("finished")).toBe(true);
+      expect(isSessionTerminal("interrupted")).toBe(true);
+      expect(isSessionTerminal("crashed")).toBe(true);
+      expect(isSessionTerminal("active")).toBe(false);
+
+      expect(isSessionUnavailable("disconnected")).toBe(true);
+      expect(isSessionUnavailable("closing")).toBe(true);
+      expect(isSessionUnavailable("active")).toBe(false);
+
+      expect(isExternalInterruption(3221225786, null)).toBe(true);
+      expect(isExternalInterruption(-1073741510, null)).toBe(true);
+      expect(isExternalInterruption(null, "SIGTERM")).toBe(true);
+      expect(isExternalInterruption(null, "SIGSEGV")).toBe(false);
+      expect(isExternalInterruption(1, null)).toBe(false);
+
+      expect(isSessionStatus("active")).toBe(true);
+      expect(isSessionStatus("disconnected")).toBe(true);
+      expect(isSessionStatus("bogus")).toBe(false);
+      expect(isSessionStatus(123)).toBe(false);
+
+      const dir = await makeTempDir("reconcile-cli-run");
+      const reg = new SessionRegistry({
+        stateDir: dir,
+        graceMs: 100,
+        resolveTarget: (x) => Promise.resolve(x),
+      });
+      const mkChannel = (id: string) => ({
+        channelId: id,
+        name: "ipab.mcp" as const,
+        closed: false,
+        send: () => Promise.resolve(),
+        onMessage: () => () => {},
+        onClose: () => () => {},
+        close: () => Promise.resolve(),
+      });
+      const mkRecord = (
+        id: string,
+        status: "succeeded" | "failed" | "cancelled",
+        appExitCode: number | null,
+        errMsg?: string,
+      ) => ({
+        id,
+        origin: "open" as const,
+        appCid: FAKE_APP_CID,
+        argv: [FAKE_BUNDLE_CID],
+        startedAt: new Date().toISOString(),
+        endedAt: new Date().toISOString(),
+        status,
+        outputCid: status === "succeeded" ? FAKE_BUNDLE_CID : null,
+        appExitCode,
+        error: errMsg
+          ? { phase: "execution", code: "ERROR", message: errMsg }
+          : null,
+        retention: { owned: false, state: "none" as const },
+      });
+
+      // 1. disconnectSession on active session -> disconnected
+      await reg.registerCliChannelSession({
+        sessionId: "s-disc",
+        runId: "r-disc",
+        mode: "open",
+        channelEndpoint: mkChannel("ch-disc"),
+      });
+      await reg.disconnectSession("s-disc", "stream closed");
+      expect(reg.snapshotSession("s-disc")?.status).toBe("disconnected");
+
+      // 2. reconcileCliRun -> succeeded (finished) + disconnectSession no-op on terminal
+      await reg.reconcileCliRun(mkRecord("r-disc", "succeeded", 0));
+      expect(reg.snapshotSession("s-disc")?.status).toBe("finished");
+      await reg.disconnectSession("s-disc", "ignored after terminal");
+      expect(reg.snapshotSession("s-disc")?.status).toBe("finished");
+
+      // 3. reconcileCliRun -> daemon shutdown cancelled
+      await reg.registerCliChannelSession({
+        sessionId: "s-shut",
+        runId: "r-shut",
+        mode: "open",
+        channelEndpoint: mkChannel("ch-shut"),
+      });
+      await reg.reconcileCliRun(
+        mkRecord("r-shut", "cancelled", null, "Daemon shutting down."),
+        { signal: "SIGTERM", cancelled: true },
+      );
+      expect(reg.snapshotSession("s-shut")?.status).toBe("finished");
+
+      // 4. reconcileCliRun -> external interruption (Ctrl+C / SIGTERM)
+      await reg.registerCliChannelSession({
+        sessionId: "s-int",
+        runId: "r-int",
+        mode: "open",
+        channelEndpoint: mkChannel("ch-int"),
+      });
+      await reg.reconcileCliRun(mkRecord("r-int", "cancelled", null), {
+        signal: "SIGINT",
+        cancelled: false,
+      });
+      expect(reg.snapshotSession("s-int")?.status).toBe("interrupted");
+
+      // 5. reconcileCliRun -> application crash (failed / SIGSEGV)
+      await reg.registerCliChannelSession({
+        sessionId: "s-crash",
+        runId: "r-crash",
+        mode: "open",
+        channelEndpoint: mkChannel("ch-crash"),
+      });
+      await reg.reconcileCliRun(
+        mkRecord("r-crash", "failed", 1, "uncaught exception"),
+        { signal: "SIGSEGV", cancelled: false },
+      );
+      expect(reg.snapshotSession("s-crash")?.status).toBe("crashed");
+
+      await reg.shutdown();
+    });
   },
 );

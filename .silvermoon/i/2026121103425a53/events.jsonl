@@ -4,3 +4,5 @@
 {"at":"2026-12-11T04:03:29.662Z","authority":"user","object":"requirements","revision":"72c6a5b0cd6112891fe83f2cae7e4f0590acd692","type":"accept","upstream":null}
 {"at":"2026-12-11T04:14:55.159Z","object":"research-scope","revision":"4ba33e719690340985988d3d10a2b0b7db92141f","type":"submit","upstream":"72c6a5b0cd6112891fe83f2cae7e4f0590acd692"}
 {"at":"2026-12-11T04:14:56.159Z","authority":"user","object":"research-scope","revision":"4ba33e719690340985988d3d10a2b0b7db92141f","type":"accept","upstream":"72c6a5b0cd6112891fe83f2cae7e4f0590acd692"}
+{"at":"2026-12-11T04:57:41.534Z","object":"technical-spec","revision":"19c24af1b67b4b3157342d2ff1169313898decc2","type":"submit","upstream":"4ba33e719690340985988d3d10a2b0b7db92141f"}
+{"at":"2026-12-11T04:57:42.534Z","authority":"user","object":"technical-spec","revision":"19c24af1b67b4b3157342d2ff1169313898decc2","type":"accept","upstream":"4ba33e719690340985988d3d10a2b0b7db92141f"}

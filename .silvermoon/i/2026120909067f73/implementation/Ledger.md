@@ -73,11 +73,15 @@
   - `packages/bundle-viewer-sdk/test/*`（随包下线删除）
   - `bundles/open-note/test/browser.test.ts`、`bundles/swarm-explorer/test/bootstrap.test.tsx`、`bundles/system-console/test/bootstrap.test.tsx`（旧双轨 Web
     UI 测试）
-- **提交 commit**：`7b1a5b4`（核心实现与迁移）、`a998b00`（全仓文档同步）
+- **提交 commit**：`7b1a5b4`（核心实现与迁移）、`a998b00`（全仓文档同步）、`f6d090a`（CLI
+  `ipab open` / `ipab exec` 接线 `ipab.mcp` 与 Browser
+  Host）、`28645e6`（Browser Host 独立 `/view`
+  端点隔离 CSP 修复）、`0cdfb7a`（非交互 `spawn` 补齐 `windowsHide: true`）
 
 ## 验证记录（验了哪些东西）
 
-以下验证均基于包含 `7b1a5b4` 与 `a998b00` 全部改动的代码实测通过：
+以下验证均基于包含 `7b1a5b4`、`a998b00`、`f6d090a`、`28645e6` 与 `0cdfb7a`
+全部改动的代码实测通过：
 
 - `pnpm install`：`Scope: all 27 workspace projects`，`Already up to date`
 - `pnpm check`：**PASS（exit code 0）**

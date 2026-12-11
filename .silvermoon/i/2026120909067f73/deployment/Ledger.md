@@ -2,8 +2,8 @@
 
 ## 部署内容（部署了哪些东西）
 
-- **目标分支与提交**：`main` 分支（实现 commit `7b1a5b4`、文档同步 commit
-  `a998b00`）。
+- **目标分支与提交**：`main`
+  分支（实现与修复 commit：`7b1a5b4`、`a998b00`、`f6d090a`、`28645e6`、`0cdfb7a`）。
 - **交付范围**：
   - 仓库内完整三层 App SDK Hierarchy（Layer 0 `@ipab/app-sdk`、Layer 1
     `@ipab/mcp-apps-sdk`、Layer 2 纯单轨 `@ipab/open-sdk`）与独立本地 Web App
@@ -33,7 +33,13 @@
      转发、关页保活与 MCP Host 共享会话）；
    - `bundles/swarm-explorer`（63/63，含 2 个真实 Daemon `/v1/sessions/exec` +
      Browser Host `release-e2e`）与 `bundles/system-console`（12/12，含
-     `release-e2e`）实测通过。
+     `release-e2e`）实测通过；
+   - 真实本地 Demo 端到端验收通过：在独立临时目录 `D:\Temp\ipab-phase3-demos`
+     构建并发布 `demo-open-memo` /
+     `demo-memo-doc`、`demo-mcp-counter`、`demo-web-clock`
+     至本机 `local` Swarm，实测 `ipab open`、`ipab exec` 浏览器交互与 IPAB MCP
+     嵌入式 UI（零端口 `ipab.mcp`、独立 `/view` CSP 隔离、无 Windows
+     控制台弹窗）均通过用户实测验收。
 
 ## 用户验收指引
 

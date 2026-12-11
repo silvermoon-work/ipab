@@ -1,12 +1,14 @@
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { prepareApp } from "@ipab/cli/devtools";
 import { build } from "esbuild";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
-const work = mkdtempSync(join(root, ".ipab-open-build-"));
+const cache = join(root, ".cache");
+mkdirSync(cache, { recursive: true });
+const work = mkdtempSync(join(cache, "ipab-open-build-"));
 try {
   const definition = join(work, "definition.mjs");
   await build({

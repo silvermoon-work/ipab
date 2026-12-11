@@ -347,6 +347,35 @@ describe(
             expect(inspected.cid).toBe(plainCid);
             expect(inspected.title).toBe("Plain Note");
 
+            // Invalid allowNetwork value, status with allowNetwork, and local-only source guard
+            await expect(
+              host.handle(
+                { operation: "inspect", cid: plainCid, allowNetwork: false },
+                signal,
+              ),
+            ).rejects.toThrow("Invalid Explorer network authorization");
+            await expect(
+              host.handle(
+                { operation: "status", cid: plainCid, allowNetwork: true },
+                signal,
+              ),
+            ).rejects.toThrow("Availability queries are local-only");
+            await expect(
+              host.handle(
+                {
+                  operation: "inspect",
+                  cid: plainCid,
+                  source: {
+                    url: "https://hub.example",
+                    owner: "A".repeat(43),
+                  },
+                },
+                signal,
+              ),
+            ).rejects.toThrow(
+              "Local-only reads do not accept a network source",
+            );
+
             // Unobserved valid Hub source rejected before check
             const validOwner = (await accountIdentity(isolatedEnv, true))
               .publicKey;

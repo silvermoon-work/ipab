@@ -1,0 +1,5 @@
+{"at":"2026-12-12T02:14:37.322Z","eventSchemaCid":"bafkreigevpzjuqsea7flnod4thcpkazyq26uzjurq6dxpj6jsotxpgw46e","idea":"2026121202149c3f","language":"zh-CN","type":"created"}
+{"alias":"mcp-apps-esm-viewer","at":"2026-12-12T02:14:37.323Z","type":"setAlias"}
+{"at":"2026-12-12T05:46:10.001Z","mode":"delegated","object":"research-scope","type":"setCheckpointAcceptance"}
+{"at":"2026-12-12T05:46:10.002Z","mode":"delegated","object":"technical-spec","type":"setCheckpointAcceptance"}
+{"at":"2026-12-12T05:46:10.003Z","mode":"delegated","object":"test-scope","type":"setCheckpointAcceptance"}

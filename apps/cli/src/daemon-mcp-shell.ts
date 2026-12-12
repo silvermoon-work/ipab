@@ -257,6 +257,7 @@ export function createSessionHostController(
       serverTools: {},
       serverResources: {},
     };
+    let embeddedViewsForbidden = false;
     if (outerHostCapabilities !== null) {
       for (const key of [
         "message",
@@ -268,7 +269,17 @@ export function createSessionHostController(
           caps[key] = outerHostCapabilities[key];
         }
       }
+      const outerEmbeddedViews = outerHostCapabilities.embeddedViews;
+      if (
+        outerEmbeddedViews === false ||
+        (isRecord(outerEmbeddedViews) && outerEmbeddedViews.srcdoc === false)
+      ) {
+        embeddedViewsForbidden = true;
+      }
     }
+    caps.embeddedViews = embeddedViewsForbidden
+      ? { srcdoc: false }
+      : { srcdoc: true, nestedLevel: 2 };
     return caps;
   };
 
@@ -1069,12 +1080,20 @@ html,body{margin:0;padding:0;width:100%;height:100%;overflow:hidden;background:t
   }
   function computeInnerCaps(){
     var caps = { serverTools: {}, serverResources: {} };
+    var embeddedViewsForbidden = false;
     if (outerHostCapabilities !== null) {
       var keys = ["message", "updateModelContext", "openLinks", "sizeChanged"];
       for (var i = 0; i < keys.length; i++) {
         if (isOuterCapAllowed(keys[i])) caps[keys[i]] = outerHostCapabilities[keys[i]];
       }
+      var outerEmbedded = outerHostCapabilities.embeddedViews;
+      if (outerEmbedded === false || (isRecord(outerEmbedded) && outerEmbedded.srcdoc === false)) {
+        embeddedViewsForbidden = true;
+      }
     }
+    caps.embeddedViews = embeddedViewsForbidden
+      ? { srcdoc: false }
+      : { srcdoc: true, nestedLevel: 2 };
     return caps;
   }
   function unwrapToolResult(params){

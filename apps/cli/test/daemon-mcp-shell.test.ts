@@ -1674,3 +1674,158 @@ describe("TC-39: rendered shell fallback", { tags: ["unit"] }, () => {
     }
   });
 });
+
+describe(
+  "embeddedViews capability propagation in controller and inline HTML shell",
+  { tags: ["unit"] },
+  () => {
+    it.each([
+      {
+        label: "outer host sets embeddedViews: false",
+        outerCaps: { embeddedViews: false },
+        expected: { srcdoc: false },
+      },
+      {
+        label: "outer host sets embeddedViews: { srcdoc: false }",
+        outerCaps: { embeddedViews: { srcdoc: false } },
+        expected: { srcdoc: false },
+      },
+      {
+        label: "outer host omits embeddedViews",
+        outerCaps: {},
+        expected: { srcdoc: true, nestedLevel: 2 },
+      },
+      {
+        label: "outer host sets embeddedViews: { srcdoc: true }",
+        outerCaps: { embeddedViews: { srcdoc: true } },
+        expected: { srcdoc: true, nestedLevel: 2 },
+      },
+      {
+        label: "outer host omits hostCapabilities entirely",
+        outerCaps: undefined,
+        expected: { srcdoc: true, nestedLevel: 2 },
+      },
+    ])(
+      "propagates $expected when $label (TS controller + inline HTML shell)",
+      async ({ outerCaps, expected }) => {
+        // 1. TS controller
+        const host = create((request) => {
+          if (request.method === "ui/initialize") {
+            return {
+              protocolVersion: MCP_APPS_PROTOCOL_VERSION,
+              hostContext: {},
+              ...(outerCaps !== undefined
+                ? { hostCapabilities: outerCaps }
+                : {}),
+            };
+          }
+          return {};
+        });
+        await controller!.start();
+        controller!.handleMessage(
+          {
+            jsonrpc: "2.0",
+            id: "inner-init",
+            method: "ui/initialize",
+            params: { protocolVersion: MCP_APPS_PROTOCOL_VERSION },
+          },
+          host.innerFrame.contentWindow,
+        );
+        expect(host.resultFor("inner-init").hostCapabilities).toMatchObject({
+          embeddedViews: expected,
+        });
+        controller!.dispose();
+        controller = undefined;
+
+        // 2. Inline HTML shell script
+        const listeners = new Map<
+          string,
+          (event: { data?: unknown; source?: unknown }) => void
+        >();
+        const innerPosted: Array<Record<string, unknown>> = [];
+        const innerWin = {
+          postMessage: (msg: unknown) => {
+            innerPosted.push(msg as Record<string, unknown>);
+          },
+        };
+        const frame = {
+          contentWindow: innerWin,
+          addEventListener: vi.fn(),
+          srcdoc: "",
+        };
+        const elements: Record<string, unknown> = {
+          "ipab-app-frame": frame,
+          "ipab-shell-status": { className: "", textContent: "" },
+          "ipab-shell-fallback": { hidden: true },
+          "ipab-shell-fallback-hint": { hidden: true },
+          "ipab-shell-web": {
+            hidden: true,
+            href: "",
+            removeAttribute: vi.fn(),
+          },
+          "ipab-shell-web-url": { hidden: true, textContent: "" },
+        };
+        const dispatch = (data: unknown, source: unknown) =>
+          listeners.get("message")?.({ data, source });
+        const parent = {
+          postMessage: (request: { id?: number; method?: string }) => {
+            if (
+              request.method === "ui/initialize" &&
+              request.id !== undefined
+            ) {
+              void Promise.resolve().then(() =>
+                dispatch(
+                  {
+                    jsonrpc: "2.0",
+                    id: request.id,
+                    result: {
+                      protocolVersion: MCP_APPS_PROTOCOL_VERSION,
+                      hostContext: {},
+                      ...(outerCaps !== undefined
+                        ? { hostCapabilities: outerCaps }
+                        : {}),
+                    },
+                  },
+                  parent,
+                ),
+              );
+            }
+          },
+        };
+        const html = renderSessionHostShellHtml();
+        const script = /<script>([\s\S]*?)<\/script>/.exec(html)?.[1];
+        expect(script).toBeTruthy();
+        runInNewContext(script!, {
+          window: {
+            parent,
+            addEventListener: (
+              name: string,
+              handler: (event: { data?: unknown; source?: unknown }) => void,
+            ) => listeners.set(name, handler),
+          },
+          document: { getElementById: (id: string) => elements[id] },
+          URL,
+          setTimeout,
+          clearTimeout,
+        });
+        await Promise.resolve();
+        await Promise.resolve();
+        dispatch(
+          {
+            jsonrpc: "2.0",
+            id: "shell-inner-init",
+            method: "ui/initialize",
+            params: { protocolVersion: MCP_APPS_PROTOCOL_VERSION },
+          },
+          innerWin,
+        );
+        const reply = innerPosted.find((m) => m.id === "shell-inner-init");
+        expect(reply?.result).toMatchObject({
+          hostCapabilities: {
+            embeddedViews: expected,
+          },
+        });
+      },
+    );
+  },
+);

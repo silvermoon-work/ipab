@@ -1532,6 +1532,7 @@ function startInProcessManagedApp(
       await Promise.allSettled([...ipcTasks]);
       let exitCode = code ?? (cancellation || (signal ? 143 : 1));
       let outputCid: string | null = null;
+      let runCancelled = cancellation !== 0;
       let runErrorMessage: string | null = fatalError
         ? formatError(fatalError)
         : null;
@@ -1543,6 +1544,7 @@ function startInProcessManagedApp(
           });
           exitCode = cancelled.exitCode;
           outputCid = null;
+          runCancelled = true;
           runErrorMessage = cancelled.record.error?.message ?? runErrorMessage;
         } else {
           const finished = await runHost.finishRun(prepared.runId, {
@@ -1553,6 +1555,9 @@ function startInProcessManagedApp(
           });
           exitCode = finished.exitCode;
           outputCid = finished.record.outputCid ?? null;
+          if (finished.record.status === "cancelled") {
+            runCancelled = true;
+          }
           runErrorMessage = finished.record.error?.message ?? runErrorMessage;
         }
       } catch (finishError) {
@@ -1564,7 +1569,7 @@ function startInProcessManagedApp(
         code,
         signal,
         exitCode,
-        cancelled: cancellation !== 0,
+        cancelled: runCancelled,
         outputCid,
         error: runErrorMessage,
       });

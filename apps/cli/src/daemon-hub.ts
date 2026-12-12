@@ -16,6 +16,7 @@ import {
   type HubSnapshot,
 } from "@ipab/hub-protocol";
 import { IpfsStore } from "@ipab/ipfs-store";
+import { appSchemaCid } from "./app-definition.js";
 import { LOCAL_SWARM_ALIAS, LOCAL_SWARM_URL } from "./config.js";
 import {
   listHubHealthObservations,
@@ -44,6 +45,7 @@ import {
   type HubSwarmEntry,
 } from "./hub-store.js";
 import { accountIdentity } from "./identity.js";
+import { createAssociation, exactCid, type Association } from "./state.js";
 import { normalizeSwarmFsPath } from "./swarm-fs-path.js";
 import type { InProcessKeyedMutex } from "./swarm.js";
 import {
@@ -66,18 +68,46 @@ export function wrapHubError(cause: unknown): never {
   if (cause instanceof HubError) {
     if (cause.status === 409 && cause.code === "PATH_CONFLICT") {
       const details = cause.details ?? {};
-      const conflicts = Array.isArray(details.conflicts)
-        ? (details.conflicts as Array<{
-            path: string;
-            expectedCid: string | null;
-            actualCid: string | null;
-          }>)
+      const rawConflicts = Array.isArray(details.conflicts)
+        ? (details.conflicts as Array<Record<string, unknown>>)
         : [];
+      const conflicts = rawConflicts.map((c) => {
+        const path = typeof c.path === "string" ? c.path : "";
+        const expectedCid =
+          typeof c.expectedCid === "string" ? c.expectedCid : null;
+        const actualCid = typeof c.actualCid === "string" ? c.actualCid : null;
+        const baseCid =
+          c.baseCid !== undefined
+            ? typeof c.baseCid === "string"
+              ? c.baseCid
+              : null
+            : expectedCid;
+        const oursCid =
+          c.oursCid !== undefined
+            ? typeof c.oursCid === "string"
+              ? c.oursCid
+              : null
+            : null;
+        const theirsCid =
+          c.theirsCid !== undefined
+            ? typeof c.theirsCid === "string"
+              ? c.theirsCid
+              : null
+            : actualCid;
+        return {
+          path,
+          expectedCid,
+          actualCid,
+          baseCid,
+          oursCid,
+          theirsCid,
+        };
+      });
       const summary = conflicts
-        .map(
-          (c) =>
-            `${c.path} (expected=${c.expectedCid ?? "null"}, actual=${c.actualCid ?? "null"})`,
-        )
+        .map((c) => {
+          const oursPart = c.oursCid !== null ? `, ours=${c.oursCid}` : "";
+          return `${c.path} (expected=${c.expectedCid ?? "null"}${oursPart}, actual=${c.actualCid ?? "null"})`;
+        })
         .join("; ");
       const seqText =
         typeof details.seq === "number" || typeof details.seq === "string"
@@ -87,12 +117,27 @@ export function wrapHubError(cause: unknown): never {
         typeof details.headCid === "string"
           ? ` Latest headCid=${details.headCid} (seq=${seqText}).`
           : "";
+      const single = conflicts.length === 1 ? conflicts[0] : undefined;
+      const enrichedDetails: Record<string, unknown> = {
+        ...details,
+        conflicts,
+        ...(single
+          ? {
+              path: single.path,
+              expectedCid: single.expectedCid,
+              actualCid: single.actualCid,
+              baseCid: single.baseCid,
+              oursCid: single.oursCid,
+              theirsCid: single.theirsCid,
+            }
+          : {}),
+      };
       throw new HostError(
         `PATH_CONFLICT: ${cause.message}${summary ? ` [${summary}]` : ""}${headInfo}`,
         3,
         "PATH_CONFLICT",
         "hub",
-        cause.details,
+        enrichedDetails,
       );
     }
     throw new HostError(
@@ -1696,6 +1741,7 @@ export class DaemonHubManager {
         const result = await client.setPathCid(params.path, target, {
           ...(params.expect !== undefined ? { expect: params.expect } : {}),
           ...(params.replace !== undefined ? { replace: params.replace } : {}),
+          ...(params.sourceStore ? { sourceStore: params.sourceStore } : {}),
           ...(params.signal ? { signal: params.signal } : {}),
         });
         return {
@@ -1749,6 +1795,7 @@ export class DaemonHubManager {
       readonly path: string;
       readonly source: string;
       readonly expect?: string | null;
+      readonly sourceStore?: IpfsStore;
       readonly signal?: AbortSignal;
     },
   ): Promise<{
@@ -1768,6 +1815,7 @@ export class DaemonHubManager {
         const client = await this.createClient(entry, "daemon-hub");
         const result = await client.publishSource(params.path, params.source, {
           ...(params.expect !== undefined ? { expect: params.expect } : {}),
+          ...(params.sourceStore ? { sourceStore: params.sourceStore } : {}),
           ...(params.signal ? { signal: params.signal } : {}),
         });
         return {
@@ -1985,6 +2033,208 @@ export class DaemonHubManager {
     } catch (cause) {
       wrapHubError(cause);
     }
+  }
+
+  private async resolveRegistryPath(
+    ref: string,
+    options?: { readonly refresh?: boolean; readonly signal?: AbortSignal },
+  ): Promise<{ readonly entry: HubSwarmEntry; readonly registryPath: string }> {
+    const entry = await this.requireEntry(ref);
+    const statusResult = await this.status(entry.alias, options);
+    const registryPath = statusResult.meta?.registryPath ?? "ipab/registry";
+    return { entry, registryPath };
+  }
+
+  async listBindings(
+    ref: string,
+    options?: { readonly refresh?: boolean; readonly signal?: AbortSignal },
+  ): Promise<{ readonly items: Association[]; readonly alias: string }> {
+    const { entry, registryPath } = await this.resolveRegistryPath(
+      ref,
+      options,
+    );
+    try {
+      const listed = await this.fsLs(entry.alias, {
+        path: registryPath,
+        ...(options?.refresh !== undefined ? { refresh: options.refresh } : {}),
+        ...(options?.signal ? { signal: options.signal } : {}),
+      });
+      const items: Association[] = [];
+      for (const item of listed.entries) {
+        let canonicalSchema: string;
+        try {
+          canonicalSchema = exactCid(item.name, true);
+        } catch {
+          continue;
+        }
+        if (canonicalSchema !== item.name) continue;
+        items.push(createAssociation(canonicalSchema, item.cid, ["%"]));
+      }
+      items.sort((left, right) =>
+        left.schemaCid.localeCompare(right.schemaCid),
+      );
+      return { items, alias: entry.alias };
+    } catch (cause) {
+      if (cause instanceof HostError && cause.code === "NOT_FOUND") {
+        return { items: [], alias: entry.alias };
+      }
+      throw cause;
+    }
+  }
+
+  async resolveBinding(
+    ref: string,
+    schemaCid: string,
+    options?: { readonly refresh?: boolean; readonly signal?: AbortSignal },
+  ): Promise<Association | undefined> {
+    const canonicalSchema = exactCid(schemaCid, true);
+    const { entry, registryPath } = await this.resolveRegistryPath(
+      ref,
+      options,
+    );
+    const bindingPath = `${registryPath}/${canonicalSchema}`;
+    try {
+      const resolved = await this.resolvePath(
+        entry.alias,
+        bindingPath,
+        options,
+      );
+      return createAssociation(canonicalSchema, resolved.cid, ["%"]);
+    } catch (cause) {
+      if (cause instanceof HostError && cause.code === "NOT_FOUND") {
+        return undefined;
+      }
+      throw cause;
+    }
+  }
+
+  async setBinding(
+    ref: string,
+    params: {
+      readonly schemaCid: string;
+      readonly appCid: string;
+      readonly argv?: readonly string[];
+      readonly replace?: boolean;
+      readonly sourceStore?: IpfsStore;
+      readonly signal?: AbortSignal;
+    },
+  ): Promise<Association> {
+    const canonicalSchema = exactCid(params.schemaCid, true);
+    const canonicalApp = exactCid(params.appCid);
+    const association = createAssociation(canonicalSchema, canonicalApp, [
+      ...(params.argv ?? ["%"]),
+    ]);
+    const { entry, registryPath } = await this.resolveRegistryPath(ref, {
+      ...(params.signal ? { signal: params.signal } : {}),
+    });
+
+    // Validate that appCid points to an App Bundle (using local store if available, else Hub).
+    let validated = false;
+    if (
+      params.sourceStore &&
+      (await storeHasBlock(params.sourceStore, canonicalApp, params.signal))
+    ) {
+      const app = await openBundle(CID.parse(canonicalApp), {
+        resolveCid: (cid, req) =>
+          params.sourceStore!.block.get(
+            cid.toString(),
+            req.signal ? { signal: req.signal } : undefined,
+          ),
+        ...(params.signal ? { signal: params.signal } : {}),
+      });
+      if (app.schemaKey !== appSchemaCid.toString()) {
+        throw new HostError(
+          "Registry Names must directly reference an App Bundle CID, not an Artifact or another content type.",
+        );
+      }
+      validated = true;
+    }
+    if (!validated) {
+      const client = await this.createClient(entry, "daemon-hub");
+      const { store: hubStore } = client.createHubStore();
+      try {
+        const app = await openBundle(CID.parse(canonicalApp), {
+          resolveCid: (cid, req) =>
+            hubStore.block.get(
+              cid.toString(),
+              req.signal ? { signal: req.signal } : undefined,
+            ),
+          ...(params.signal ? { signal: params.signal } : {}),
+        });
+        if (app.schemaKey !== appSchemaCid.toString()) {
+          throw new HostError(
+            "Registry Names must directly reference an App Bundle CID, not an Artifact or another content type.",
+          );
+        }
+      } catch (cause) {
+        if (cause instanceof HostError) throw cause;
+        wrapHubError(cause);
+      } finally {
+        await hubStore.close();
+      }
+    }
+
+    const bindingPath = `${registryPath}/${canonicalSchema}`;
+    let existingCid: string | null = null;
+    try {
+      const existing = await this.resolvePath(entry.alias, bindingPath, {
+        ...(params.signal ? { signal: params.signal } : {}),
+      });
+      existingCid = existing.cid;
+    } catch (cause) {
+      if (!(cause instanceof HostError && cause.code === "NOT_FOUND")) {
+        throw cause;
+      }
+    }
+    if (existingCid === canonicalApp) {
+      return association;
+    }
+    if (existingCid && !params.replace) {
+      throw new HostError("Schema has another association; use --replace.");
+    }
+
+    await this.fsSet(entry.alias, {
+      path: bindingPath,
+      cid: canonicalApp,
+      expect: existingCid,
+      ...(params.sourceStore ? { sourceStore: params.sourceStore } : {}),
+      ...(params.signal ? { signal: params.signal } : {}),
+    });
+    return association;
+  }
+
+  async removeBinding(
+    ref: string,
+    params: {
+      readonly schemaCid: string;
+      readonly signal?: AbortSignal;
+    },
+  ): Promise<{ readonly removed: string }> {
+    const canonicalSchema = exactCid(params.schemaCid, true);
+    const { entry, registryPath } = await this.resolveRegistryPath(ref, {
+      ...(params.signal ? { signal: params.signal } : {}),
+    });
+    const bindingPath = `${registryPath}/${canonicalSchema}`;
+    let existingCid: string;
+    try {
+      const existing = await this.resolvePath(entry.alias, bindingPath, {
+        ...(params.signal ? { signal: params.signal } : {}),
+      });
+      existingCid = existing.cid;
+    } catch (cause) {
+      if (cause instanceof HostError && cause.code === "NOT_FOUND") {
+        throw new HostError(
+          "No association exists for this Schema. Run ipab binding list --swarm URL_OR_ALIAS.",
+        );
+      }
+      throw cause;
+    }
+    await this.fsRm(entry.alias, {
+      path: bindingPath,
+      expect: existingCid,
+      ...(params.signal ? { signal: params.signal } : {}),
+    });
+    return { removed: canonicalSchema };
   }
 
   async probe(

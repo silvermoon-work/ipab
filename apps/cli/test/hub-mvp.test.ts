@@ -1567,6 +1567,9 @@ describe(
             path: "docs/shared",
             expectedCid: v1.cid.toString(),
             actualCid: v2.cid.toString(),
+            baseCid: v1.cid.toString(),
+            oursCid: v3.cid.toString(),
+            theirsCid: v2.cid.toString(),
           },
         ],
       });

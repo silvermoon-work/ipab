@@ -1537,5 +1537,489 @@ describe(
 
       await client.sessions.close(opened.session.sessionId, { save: false });
     }, 30_000);
+
+    it("publishes local CID and ipab://local/... sources to a Remote Hub Swarm by uploading missing DAG blocks", async () => {
+      const { initialized, hub, service, client, memberState } =
+        await setupDaemonAndHub({ publishEndpoint: true });
+
+      const joined = await client.swarms.hubJoin({
+        url: hub.url,
+        owner: initialized.owner,
+        name: "PublishCidAgent",
+        alias: "team",
+      });
+      await hub.engine.reviewJoinRequest(initialized.owner, {
+        requestId: joined.requestId,
+        decision: "approve",
+      });
+      await client.swarms.hubConnect({
+        url: hub.url,
+        owner: initialized.owner,
+        alias: "team",
+      });
+
+      const store = await service.getStore();
+      const noteSchema = {
+        type: "object",
+        properties: { title: { type: "string" } },
+        required: ["title"],
+      } as const;
+      const localNote = await content(
+        store,
+        { title: "from-local-cid" },
+        noteSchema,
+      );
+      const localRunOutput = await content(
+        store,
+        { title: "from-local-uri" },
+        noteSchema,
+      );
+
+      // Mount output in local Swarm (simulating Session finish mounting ipab://local/runs/.../output).
+      await client.swarms.fsSet({
+        swarm: LOCAL_SWARM_URL,
+        path: "runs/2026-12-12/r-test/output",
+        cid: localRunOutput.root,
+      });
+
+      const cli = async (args: string[]) => {
+        const out: string[] = [];
+        const err: string[] = [];
+        const io: IO = {
+          out: (text) => out.push(text),
+          err: (text) => err.push(text),
+          tty: false,
+          confirm: () => Promise.resolve(false),
+        };
+        const code = await runCli(
+          ["--state-dir", memberState, ...args],
+          io,
+          process.env,
+        );
+        return { code, out: out.join("\n"), err: err.join("\n") };
+      };
+
+      // 1. Publish a local CID stored only in Daemon's local IpfsStore (not yet on Hub).
+      const pubCid = await cli([
+        "fs",
+        "publish",
+        "notes/from-cid",
+        localNote.root,
+        "--swarm",
+        "team",
+        "--json",
+      ]);
+      expect(pubCid.code).toBe(0);
+      const pubCidJson = JSON.parse(pubCid.out) as {
+        cid: string;
+        path: string;
+      };
+      expect(pubCidJson.cid).toBe(localNote.root);
+      expect(pubCidJson.path).toBe("notes/from-cid");
+
+      const catCid = await client.swarms.fsCat({
+        swarm: "team",
+        target: "ipab://team/notes/from-cid/data.json",
+      });
+      const cidChunks: Uint8Array[] = [];
+      for await (const chunk of catCid.stream) cidChunks.push(chunk);
+      expect(JSON.parse(Buffer.concat(cidChunks).toString("utf8"))).toEqual({
+        title: "from-local-cid",
+      });
+
+      // 2. Publish an ipab://local/... URI to the Remote Hub Swarm.
+      const pubUri = await cli([
+        "fs",
+        "publish",
+        "notes/from-uri",
+        "ipab://local/runs/2026-12-12/r-test/output",
+        "--swarm",
+        "team",
+        "--json",
+      ]);
+      expect(pubUri.code).toBe(0);
+      const pubUriJson = JSON.parse(pubUri.out) as {
+        cid: string;
+        path: string;
+      };
+      expect(pubUriJson.cid).toBe(localRunOutput.root);
+      expect(pubUriJson.path).toBe("notes/from-uri");
+
+      const catUri = await client.swarms.fsCat({
+        swarm: "team",
+        target: "ipab://team/notes/from-uri/data.json",
+      });
+      const uriChunks: Uint8Array[] = [];
+      for await (const chunk of catUri.stream) uriChunks.push(chunk);
+      expect(JSON.parse(Buffer.concat(uriChunks).toString("utf8"))).toEqual({
+        title: "from-local-uri",
+      });
+    }, 30_000);
+
+    it("emits structured JSON with baseCid, oursCid, and theirsCid on PATH_CONFLICT --json while preserving exit code 3", async () => {
+      const { initialized, hub, service, client, memberState } =
+        await setupDaemonAndHub({ publishEndpoint: true });
+
+      const joined = await client.swarms.hubJoin({
+        url: hub.url,
+        owner: initialized.owner,
+        name: "ConflictJsonAgent",
+        alias: "team",
+      });
+      await hub.engine.reviewJoinRequest(initialized.owner, {
+        requestId: joined.requestId,
+        decision: "approve",
+      });
+      await client.swarms.hubConnect({
+        url: hub.url,
+        owner: initialized.owner,
+        alias: "team",
+      });
+
+      const store = await service.getStore();
+      const noteSchema = {
+        type: "object",
+        properties: { title: { type: "string" } },
+        required: ["title"],
+      } as const;
+      const base = await content(store, { title: "base" }, noteSchema);
+      const theirs = await content(store, { title: "theirs" }, noteSchema);
+      const ours = await content(store, { title: "ours" }, noteSchema);
+
+      await client.swarms.fsSet({
+        swarm: "team",
+        path: "notes/welcome",
+        cid: base.root,
+      });
+      await client.swarms.fsSet({
+        swarm: "team",
+        path: "notes/welcome",
+        cid: theirs.root,
+        expect: base.root,
+      });
+
+      const out: string[] = [];
+      const err: string[] = [];
+      const io: IO = {
+        out: (text) => out.push(text),
+        err: (text) => err.push(text),
+        tty: false,
+        confirm: () => Promise.resolve(false),
+      };
+      const code = await runCli(
+        [
+          "--state-dir",
+          memberState,
+          "fs",
+          "publish",
+          "notes/welcome",
+          ours.root,
+          "--expect",
+          base.root,
+          "--swarm",
+          "team",
+          "--json",
+        ],
+        io,
+        process.env,
+      );
+
+      expect(code).toBe(3);
+      expect(err.join("\n")).toContain("PATH_CONFLICT");
+      expect(out.join("\n").trim()).not.toBe("");
+      const parsed = JSON.parse(out.join("\n")) as {
+        code: string;
+        exitCode: number;
+        path: string;
+        baseCid: string;
+        oursCid: string;
+        theirsCid: string;
+        expectedCid: string;
+        actualCid: string;
+        seq: number;
+        headCid: string;
+        conflicts: Array<{
+          path: string;
+          baseCid: string;
+          oursCid: string;
+          theirsCid: string;
+          expectedCid: string;
+          actualCid: string;
+        }>;
+      };
+      expect(parsed.code).toBe("PATH_CONFLICT");
+      expect(parsed.exitCode).toBe(3);
+      expect(parsed.path).toBe("notes/welcome");
+      expect(parsed.baseCid).toBe(base.root);
+      expect(parsed.oursCid).toBe(ours.root);
+      expect(parsed.theirsCid).toBe(theirs.root);
+      expect(parsed.expectedCid).toBe(base.root);
+      expect(parsed.actualCid).toBe(theirs.root);
+      expect(typeof parsed.seq).toBe("number");
+      expect(typeof parsed.headCid).toBe("string");
+      expect(parsed.conflicts).toEqual([
+        {
+          path: "notes/welcome",
+          expectedCid: base.root,
+          actualCid: theirs.root,
+          baseCid: base.root,
+          oursCid: ours.root,
+          theirsCid: theirs.root,
+        },
+      ]);
+    }, 30_000);
+
+    it("supports binding set, list, resolve, replace, and rm on Remote Hub Swarms", async () => {
+      const { initialized, hub, service, client, memberState } =
+        await setupDaemonAndHub({ publishEndpoint: true });
+
+      const joined = await client.swarms.hubJoin({
+        url: hub.url,
+        owner: initialized.owner,
+        name: "BindingHubAgent",
+        alias: "team",
+      });
+      await hub.engine.reviewJoinRequest(initialized.owner, {
+        requestId: joined.requestId,
+        decision: "approve",
+      });
+      await client.swarms.hubConnect({
+        url: hub.url,
+        owner: initialized.owner,
+        alias: "team",
+      });
+
+      const store = await service.getStore();
+      const noteSchema = {
+        type: "object",
+        properties: { title: { type: "string" } },
+        required: ["title"],
+      } as const;
+      const note = await content(store, { title: "bound-note" }, noteSchema);
+      const app1 = await app(store, `process.exit(0);`);
+      const app2 = await app(store, `console.log("v2"); process.exit(0);`);
+
+      await client.swarms.fsSet({
+        swarm: "team",
+        path: "notes/bound",
+        cid: note.root,
+      });
+
+      const cli = async (args: string[]) => {
+        const out: string[] = [];
+        const err: string[] = [];
+        const io: IO = {
+          out: (text) => out.push(text),
+          err: (text) => err.push(text),
+          tty: false,
+          confirm: () => Promise.resolve(false),
+        };
+        const code = await runCli(
+          ["--state-dir", memberState, ...args],
+          io,
+          process.env,
+        );
+        return { code, out: out.join("\n"), err: err.join("\n") };
+      };
+
+      // 1. Initial list is empty.
+      const list0 = await cli(["binding", "list", "--swarm", "team", "--json"]);
+      expect(list0.code).toBe(0);
+      const list0Json = JSON.parse(list0.out) as {
+        swarms: Array<{ items: Array<{ schemaCid: string; appCid: string }> }>;
+      };
+      expect(list0Json.swarms[0]?.items).toEqual([]);
+
+      // 2. Set binding on Remote Hub Swarm.
+      const set1 = await cli([
+        "binding",
+        "set",
+        note.schema,
+        app1,
+        "--swarm",
+        "team",
+        "--json",
+      ]);
+      expect(set1.err).toBe("");
+      expect(set1.code).toBe(0);
+      const set1Json = JSON.parse(set1.out) as {
+        swarms: Array<{ association: { schemaCid: string; appCid: string } }>;
+      };
+      expect(set1Json.swarms[0]?.association).toMatchObject({
+        schemaCid: note.schema,
+        appCid: app1,
+      });
+
+      // 3. List returns the binding.
+      const list1 = await cli(["binding", "list", "--swarm", "team", "--json"]);
+      expect(list1.code).toBe(0);
+      const list1Json = JSON.parse(list1.out) as {
+        swarms: Array<{ items: Array<{ schemaCid: string; appCid: string }> }>;
+      };
+      expect(list1Json.swarms[0]?.items).toHaveLength(1);
+      expect(list1Json.swarms[0]?.items[0]).toMatchObject({
+        schemaCid: note.schema,
+        appCid: app1,
+      });
+
+      // 4. Resolve by target URI and by schema CID on Hub Swarm.
+      const resolved = await cli([
+        "binding",
+        "resolve",
+        "ipab://team/notes/bound",
+        "--json",
+      ]);
+      expect(resolved.code).toBe(0);
+      expect(JSON.parse(resolved.out)).toMatchObject({
+        schemaCid: note.schema,
+        appCid: app1,
+        builtinDefault: false,
+      });
+
+      // 5. Replacing without --replace fails, with --replace succeeds.
+      const setConflict = await cli([
+        "binding",
+        "set",
+        note.schema,
+        app2,
+        "--swarm",
+        "team",
+      ]);
+      expect(setConflict.code).not.toBe(0);
+      expect(setConflict.err).toContain("--replace");
+
+      const setReplace = await cli([
+        "binding",
+        "set",
+        note.schema,
+        app2,
+        "--replace",
+        "--swarm",
+        "team",
+        "--json",
+      ]);
+      expect(setReplace.code).toBe(0);
+      const setReplaceJson = JSON.parse(setReplace.out) as {
+        swarms: Array<{ association: { schemaCid: string; appCid: string } }>;
+      };
+      expect(setReplaceJson.swarms[0]?.association.appCid).toBe(app2);
+
+      // 6. Remove binding on Remote Hub Swarm.
+      const rm1 = await cli([
+        "binding",
+        "rm",
+        note.schema,
+        "--swarm",
+        "team",
+        "--json",
+      ]);
+      expect(rm1.code).toBe(0);
+
+      const list2 = await cli(["binding", "list", "--swarm", "team", "--json"]);
+      expect(list2.code).toBe(0);
+      const list2Json = JSON.parse(list2.out) as {
+        swarms: Array<{ items: Array<{ schemaCid: string; appCid: string }> }>;
+      };
+      expect(list2Json.swarms[0]?.items).toEqual([]);
+    }, 30_000);
+
+    it("records non-crashed finished/user_cancelled status when an Open App session exits cleanly after cancel", async () => {
+      const { service, client } = await setupDaemonAndHub();
+
+      const store = await service.getStore();
+      const noteSchema = {
+        type: "object",
+        properties: { title: { type: "string" } },
+        required: ["title"],
+      } as const;
+      const note = await content(store, { title: "cancel-me" }, noteSchema);
+
+      const cancelAppSource = `
+        const inputCid = process.argv[2];
+        async function main() {
+          await globalThis.ipab.beginOpenSession(inputCid);
+          const ch = await globalThis.ipab.openChannel("ipab.mcp", {
+            metadata: { lifecycle: { kind: "open-v1" } },
+          });
+          ch.onMessage(async (msg) => {
+            if (!msg || typeof msg !== "object" || msg.id === undefined) return;
+            if (msg.method === "initialize") {
+              await ch.send({
+                jsonrpc: "2.0",
+                id: msg.id,
+                result: {
+                  protocolVersion: "2025-03-26",
+                  capabilities: { tools: {} },
+                  serverInfo: { name: "cancel-app", version: "1.0.0" },
+                },
+              });
+            } else if (msg.method === "tools/list") {
+              await ch.send({
+                jsonrpc: "2.0",
+                id: msg.id,
+                result: {
+                  tools: [
+                    { name: "cancel", description: "Cancel session", inputSchema: { type: "object", properties: {} } },
+                  ],
+                },
+              });
+            } else if (msg.method === "resources/list") {
+              await ch.send({ jsonrpc: "2.0", id: msg.id, result: { resources: [] } });
+            } else if (msg.method === "tools/call" && msg.params?.name === "cancel") {
+              await globalThis.ipab.cancelOpenSession();
+              await ch.send({
+                jsonrpc: "2.0",
+                id: msg.id,
+                result: { content: [{ type: "text", text: "cancelled" }] },
+              });
+              setTimeout(() => process.exit(0), 20);
+            }
+          });
+        }
+        main().catch((err) => {
+          console.error(err);
+          process.exit(1);
+        });
+      `;
+      const encodedCancelSchema = await encodeSchema(note.definition);
+      const cancelAppCid = await app(
+        store,
+        cancelAppSource,
+        schemaCar(
+          [encodedCancelSchema.cid],
+          [{ cid: encodedCancelSchema.cid, bytes: encodedCancelSchema.bytes }],
+        ),
+      );
+
+      const opened = await client.sessions.open({
+        target: note.root,
+        app: cancelAppCid,
+        openBrowser: false,
+      });
+
+      const callResult = await client.sessions.call(opened.session.sessionId, {
+        tool: "cancel",
+        arguments: {},
+      });
+      expect(callResult.isError).not.toBe(true);
+
+      const deadline = Date.now() + 10_000;
+      let detail = await client.sessions.inspect(opened.session.sessionId);
+      while (
+        detail.session.status !== "finished" &&
+        detail.session.status !== "crashed" &&
+        Date.now() < deadline
+      ) {
+        await new Promise((r) => setTimeout(r, 30));
+        detail = await client.sessions.inspect(opened.session.sessionId);
+      }
+
+      expect(detail.session.status).toBe("finished");
+      expect(detail.session.status).not.toBe("crashed");
+      expect(detail.session.reason?.code).toBe("user_cancelled");
+      expect(detail.session.error).toBeNull();
+      expect(detail.session.outputCid).toBeNull();
+      expect(detail.session.saved).toBe(false);
+    }, 30_000);
   },
 );

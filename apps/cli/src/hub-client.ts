@@ -192,6 +192,27 @@ async function hasCachedBlock(
   }
 }
 
+async function hasStoreBlock(
+  store: IpfsStore,
+  cidV1: string,
+  signal?: AbortSignal,
+): Promise<boolean> {
+  try {
+    await store.block.get(cidV1, signal ? { signal } : undefined);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function tryParseCidV1(input: string): string | undefined {
+  try {
+    return CID.parse(input).toV1().toString();
+  } catch {
+    return undefined;
+  }
+}
+
 export function createHubBlockClient(
   client: HubClient,
   cacheDir?: string,
@@ -1030,12 +1051,76 @@ export class HubClient {
   ): Promise<HubHeadReceipt> {
     const firstPath =
       ops.length > 0 && typeof ops[0]?.path === "string" ? ops[0].path : null;
-    return this.observeMutation("fs.mutate", firstPath, () =>
-      this.requestJson<HubHeadReceipt>("POST", "/v1/fs/mutate", {
-        idempotencyKey,
-        ops,
-      }),
-    );
+    try {
+      return await this.observeMutation("fs.mutate", firstPath, () =>
+        this.requestJson<HubHeadReceipt>("POST", "/v1/fs/mutate", {
+          idempotencyKey,
+          ops,
+        }),
+      );
+    } catch (cause) {
+      if (
+        cause instanceof HubError &&
+        cause.status === 409 &&
+        cause.code === "PATH_CONFLICT"
+      ) {
+        const details = cause.details ?? {};
+        const opsByPath = new Map<string, HubFsMutationOp>();
+        for (const op of ops) {
+          opsByPath.set(op.path, op);
+        }
+        const rawConflicts = Array.isArray(details.conflicts)
+          ? (details.conflicts as Array<Record<string, unknown>>)
+          : [];
+        const enrichedConflicts = rawConflicts.map((entry) => {
+          const path = typeof entry.path === "string" ? entry.path : "";
+          const matchingOp = opsByPath.get(path);
+          const expectedCid =
+            typeof entry.expectedCid === "string" ? entry.expectedCid : null;
+          const actualCid =
+            typeof entry.actualCid === "string" ? entry.actualCid : null;
+          const baseCid =
+            entry.baseCid !== undefined
+              ? typeof entry.baseCid === "string"
+                ? entry.baseCid
+                : null
+              : expectedCid;
+          const oursCid =
+            entry.oursCid !== undefined
+              ? typeof entry.oursCid === "string"
+                ? entry.oursCid
+                : null
+              : matchingOp?.op === "set"
+                ? matchingOp.targetCid
+                : null;
+          const theirsCid =
+            entry.theirsCid !== undefined
+              ? typeof entry.theirsCid === "string"
+                ? entry.theirsCid
+                : null
+              : actualCid;
+          return {
+            path,
+            expectedCid,
+            actualCid,
+            baseCid,
+            oursCid,
+            theirsCid,
+          };
+        });
+        throw new HubError(
+          cause.status,
+          cause.code,
+          cause.message,
+          {
+            ...details,
+            conflicts: enrichedConflicts,
+          },
+          cause.retryAfterSeconds,
+        );
+      }
+      throw cause;
+    }
   }
 
   async ls(
@@ -1519,6 +1604,7 @@ export class HubClient {
     options?: {
       expect?: string | null;
       idempotencyKey?: string;
+      sourceStore?: IpfsStore;
       signal?: AbortSignal;
     },
   ): Promise<{
@@ -1556,10 +1642,22 @@ export class HubClient {
         expectedCid = current ? current.toV1().toString() : null;
       }
 
-      targetCid = await publicationSource(sourcePath, store);
-      upload = await this.uploadDag(store, targetCid, {
-        ...(options?.signal ? { signal: options.signal } : {}),
-      });
+      const parsedCid = tryParseCidV1(sourcePath);
+      if (
+        parsedCid &&
+        options?.sourceStore &&
+        (await hasStoreBlock(options.sourceStore, parsedCid, options.signal))
+      ) {
+        targetCid = parsedCid;
+        upload = await this.uploadDag(options.sourceStore, targetCid, {
+          ...(options.signal ? { signal: options.signal } : {}),
+        });
+      } else {
+        targetCid = await publicationSource(sourcePath, store);
+        upload = await this.uploadDag(store, targetCid, {
+          ...(options?.signal ? { signal: options.signal } : {}),
+        });
+      }
     } finally {
       await store.close();
     }
@@ -1593,6 +1691,7 @@ export class HubClient {
       expect?: string | null;
       replace?: boolean;
       idempotencyKey?: string;
+      sourceStore?: IpfsStore;
       signal?: AbortSignal;
     },
   ): Promise<{
@@ -1630,11 +1729,23 @@ export class HubClient {
         expectedCid = null;
       }
       if (rawCidOrSource.source !== undefined) {
-        const built = await publicationSource(rawCidOrSource.source, store);
-        targetCid = CID.parse(built).toV1().toString();
-        await this.uploadDag(store, targetCid, {
-          ...(options?.signal ? { signal: options.signal } : {}),
-        });
+        const parsedCid = tryParseCidV1(rawCidOrSource.source);
+        if (
+          parsedCid &&
+          options?.sourceStore &&
+          (await hasStoreBlock(options.sourceStore, parsedCid, options.signal))
+        ) {
+          targetCid = parsedCid;
+          await this.uploadDag(options.sourceStore, targetCid, {
+            ...(options.signal ? { signal: options.signal } : {}),
+          });
+        } else {
+          const built = await publicationSource(rawCidOrSource.source, store);
+          targetCid = CID.parse(built).toV1().toString();
+          await this.uploadDag(store, targetCid, {
+            ...(options?.signal ? { signal: options.signal } : {}),
+          });
+        }
       } else {
         targetCid = CID.parse(rawCidOrSource.cid!).toV1().toString();
         if (await hasCachedBlock(this.cacheDir, targetCid)) {

@@ -1322,6 +1322,9 @@ export class HubEngine {
               path: normalizedPath,
               expectedCid: op.expectedCid,
               actualCid,
+              baseCid: op.expectedCid,
+              oursCid: op.op === "set" ? op.targetCid : null,
+              theirsCid: actualCid,
             });
           } else if (op.op === "delete" && actualCid === null) {
             missingDeletes.push(normalizedPath);

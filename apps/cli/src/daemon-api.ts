@@ -150,7 +150,13 @@ import {
   type SwarmContext,
 } from "./swarm.js";
 import { loadApp, OutputSpace, validatedBundle } from "./space.js";
-import { createAssociation, exactCid, State, type RunRecord } from "./state.js";
+import {
+  createAssociation,
+  exactCid,
+  State,
+  type Association,
+  type RunRecord,
+} from "./state.js";
 import { manageSkills, syncDaemonSkills } from "./skills.js";
 import { inspectTemplate } from "./templates.js";
 import { templateOutputTree } from "./template-presentation.js";
@@ -2948,7 +2954,22 @@ export class DaemonService {
         schemaCid = bundle.schemaKey;
       }
 
-      if (resolvedSwarm.kind !== "hub") {
+      if (resolvedSwarm.kind === "hub") {
+        const association = await this.hubManager.resolveBinding(
+          resolvedSwarm.entry.alias,
+          schemaCid,
+          { refresh, ...(signal ? { signal } : {}) },
+        );
+        if (association) {
+          return {
+            target,
+            schemaCid,
+            appCid: association.appCid,
+            source: resolvedSwarm.entry.url,
+            builtinDefault: false,
+          };
+        }
+      } else {
         const association = await swarmAssociation(
           ctx,
           url,
@@ -3692,7 +3713,22 @@ export class DaemonService {
     try {
       if (kind !== "fs") {
         const swarm = requireSwarmParam(body);
-        const url = this.state.resolveSwarm(swarm);
+        const resolvedSwarmTarget = await this.resolveTargetSwarm(swarm);
+        if (resolvedSwarmTarget.kind === "hub") {
+          if (kind === "register") {
+            return await this.hubManager.listBindings(
+              resolvedSwarmTarget.entry.alias,
+              { ...(refresh !== undefined ? { refresh } : {}) },
+            );
+          }
+          throw new HostError(
+            `Operation "${kind}" listing is not supported on Remote Hub Swarms yet.`,
+            1,
+            "UNSUPPORTED_OPERATION",
+            "hub",
+          );
+        }
+        const url = resolvedSwarmTarget.url;
         if (kind === "templates") {
           const items = await swarmTemplates(ctx, url);
           const alias =
@@ -3970,6 +4006,76 @@ export class DaemonService {
     }
   }
 
+  private async resolvePublishSourceUri(
+    source: string,
+    defaultSwarm: string,
+    diagnostic: (text: string, progress?: boolean) => void,
+    signal: AbortSignal,
+  ): Promise<string> {
+    const named = parseNameReference(source);
+    if (!named) return source;
+    const sourceSwarmRef = named.swarm ?? defaultSwarm;
+    const sourceSwarm = await this.resolveTargetSwarm(sourceSwarmRef);
+    if (sourceSwarm.kind === "hub") {
+      const resolved = await this.hubManager.resolvePath(
+        sourceSwarm.entry.alias,
+        named.name,
+        { signal },
+      );
+      const store = await this.getStore();
+      await this.hubManager.bridgeCidToStore(
+        sourceSwarm.entry,
+        resolved.cid,
+        store,
+        { signal },
+      );
+      return resolved.cid;
+    }
+    return await this.withSwarmContext(async (ctx) => {
+      try {
+        const resolved = await resolveReference(
+          ctx,
+          source,
+          sourceSwarm.url,
+          (localRef) => this.state.resolve(localRef),
+          false,
+          "local-first",
+        );
+        return resolved.cid;
+      } catch {
+        const rawResolved = await resolveReference(
+          ctx,
+          source,
+          sourceSwarm.url,
+          (localRef) => this.state.resolve(localRef),
+          true,
+          "local-first",
+        );
+        return rawResolved.cid;
+      }
+    }, diagnostic);
+  }
+
+  private async resolveBindingAppCid(
+    appRaw: string,
+    defaultSwarmRef: string,
+    diagnostic: (text: string, progress?: boolean) => void,
+    signal: AbortSignal,
+    localAppCid?: string,
+  ): Promise<string> {
+    if (localAppCid) return localAppCid;
+    const named = parseNameReference(appRaw);
+    if (named) {
+      return await this.resolvePublishSourceUri(
+        appRaw,
+        defaultSwarmRef,
+        diagnostic,
+        signal,
+      );
+    }
+    return this.state.resolve(appRaw);
+  }
+
   private async handleSwarmFsSet(
     body: Record<string, unknown>,
     diagnostic: (text: string, progress?: boolean) => void,
@@ -4023,12 +4129,20 @@ export class DaemonService {
         const rawName = requireString(body, "name");
         const named = parseNameReference(rawName);
         const targetPath = named ? named.name : rawName;
-        const source = requireString(body, "source");
+        const rawSource = requireString(body, "source");
+        const source = await this.resolvePublishSourceUri(
+          rawSource,
+          swarm,
+          diagnostic,
+          signal,
+        );
         const expect = optionalString(body, "expect");
+        const sourceStore = await this.getStore();
         return await this.hubManager.publish(hubAlias, {
           path: targetPath,
           source,
           ...(expect !== undefined ? { expect } : {}),
+          sourceStore,
           signal,
         });
       }
@@ -4039,18 +4153,25 @@ export class DaemonService {
         if (expect !== undefined && replace) {
           syntax("Options expect and replace are mutually exclusive.");
         }
+        const sourceStore = await this.getStore();
         if (Object.hasOwn(body, "source")) {
-          const source = requireString(body, "source");
+          const rawSource = requireString(body, "source");
+          const source = await this.resolvePublishSourceUri(
+            rawSource,
+            swarm,
+            diagnostic,
+            signal,
+          );
           return await this.hubManager.fsSet(hubAlias, {
             path,
             source,
             ...(expect !== undefined ? { expect: exactCid(expect) } : {}),
             ...(replace !== undefined ? { replace } : {}),
+            sourceStore,
             signal,
           });
         }
         const cid = exactCid(requireString(body, "cid"));
-        const sourceStore = await this.getStore();
         return await this.hubManager.fsSet(hubAlias, {
           path,
           cid,
@@ -4059,6 +4180,111 @@ export class DaemonService {
           sourceStore,
           signal,
         });
+      }
+      if (kind === "register") {
+        const schemaRaw = requireString(body, "schema");
+        const appRaw = requireString(body, "app");
+        const argv = optionalStringArray(body, "argv") ?? ["%"];
+        const replace = optionalBoolean(body, "replace") ?? false;
+        const batchSwarms = optionalStringArray(body, "swarms");
+        const schema = this.state.resolve(schemaAlias(schemaRaw), true);
+        const localApp = !parseNameReference(appRaw)
+          ? await resolveLocalBundleInput(appRaw)
+          : undefined;
+        let owner: Ownership | undefined;
+        const sourceStore = await this.getStore();
+        try {
+          let localAppCid: string | undefined;
+          if (localApp) {
+            const session = `register:${randomUUID()}`;
+            owner = await Ownership.create(
+              this.state,
+              sourceStore,
+              `register:${randomUUID()}`,
+              session,
+            );
+            localAppCid = await snapshotLocalBundle(localApp, owner, session, {
+              diagnostic: (text) => {
+                diagnostic(text);
+              },
+            });
+          }
+          if (batchSwarms && batchSwarms.length > 0) {
+            const associations: unknown[] = [];
+            const completed: string[] = [];
+            for (const targetRef of batchSwarms) {
+              const target = await this.resolveTargetSwarm(targetRef);
+              const label =
+                target.kind === "hub" ? target.entry.url : target.url;
+              try {
+                const appCid = await this.resolveBindingAppCid(
+                  appRaw,
+                  targetRef,
+                  diagnostic,
+                  signal,
+                  localAppCid,
+                );
+                if (target.kind === "hub") {
+                  const association = await this.hubManager.setBinding(
+                    target.entry.alias,
+                    {
+                      schemaCid: schema,
+                      appCid,
+                      argv,
+                      replace,
+                      sourceStore,
+                      signal,
+                    },
+                  );
+                  associations.push(association);
+                } else {
+                  const ctx = await this.createSwarmContext(diagnostic);
+                  try {
+                    const association = await this.mutex.run(
+                      `swarm-fs:${target.url}`,
+                      () =>
+                        setSwarmAssociation(
+                          ctx,
+                          target.url,
+                          createAssociation(schema, appCid, argv),
+                          replace,
+                        ),
+                    );
+                    associations.push(association);
+                  } finally {
+                    await this.finishSwarmContext(ctx);
+                  }
+                }
+                completed.push(label);
+              } catch (cause) {
+                throw new HostError(
+                  `Registry operation failed for ${label}: ${message(cause)}. Completed Swarms: ${completed.length ? completed.join(", ") : "(none)"}. Multiple Swarm edits are not atomic.`,
+                  cause instanceof HostError ? cause.exitCode : 1,
+                  cause instanceof HostError ? cause.code : "REGISTRY_FAILED",
+                  "publication",
+                );
+              }
+            }
+            return { associations };
+          }
+          const appCid = await this.resolveBindingAppCid(
+            appRaw,
+            swarm,
+            diagnostic,
+            signal,
+            localAppCid,
+          );
+          return await this.hubManager.setBinding(hubAlias, {
+            schemaCid: schema,
+            appCid,
+            argv,
+            replace,
+            sourceStore,
+            signal,
+          });
+        } finally {
+          await owner?.release();
+        }
       }
       throw new HostError(
         `Operation "${kind}" is not supported on Remote Hub Swarms yet.`,
@@ -4072,7 +4298,13 @@ export class DaemonService {
 
     if (kind === "publish") {
       const name = requireString(body, "name");
-      const source = requireString(body, "source");
+      const rawSource = requireString(body, "source");
+      const source = await this.resolvePublishSourceUri(
+        rawSource,
+        url,
+        diagnostic,
+        signal,
+      );
       const expect = optionalString(body, "expect");
       return this.mutex.run(`swarm-fs:${url}`, () =>
         this.withSwarmContext(async (ctx) => {
@@ -4107,21 +4339,20 @@ export class DaemonService {
       const batchSwarms = optionalStringArray(body, "swarms");
       const schema = this.state.resolve(schemaAlias(schemaRaw), true);
       if (batchSwarms && batchSwarms.length > 0) {
-        const targets = batchSwarms.map((ref) => this.state.resolveSwarm(ref));
         const localApp = !parseNameReference(appRaw)
           ? await resolveLocalBundleInput(appRaw)
           : undefined;
         let owner: Ownership | undefined;
         const associations: unknown[] = [];
         const completed: string[] = [];
+        const sourceStore = await this.getStore();
         try {
           let localAppCid: string | undefined;
           if (localApp) {
-            const store = await this.getStore();
             const session = `register:${randomUUID()}`;
             owner = await Ownership.create(
               this.state,
-              store,
+              sourceStore,
               `register:${randomUUID()}`,
               session,
             );
@@ -4131,39 +4362,57 @@ export class DaemonService {
               },
             });
           }
-          for (const targetUrl of targets) {
-            const ctx = await this.createSwarmContext(diagnostic);
+          for (const targetRef of batchSwarms) {
+            const target = await this.resolveTargetSwarm(targetRef);
+            const targetLabel =
+              target.kind === "hub" ? target.entry.url : target.url;
             try {
-              const appCid =
-                localAppCid ??
-                (parseNameReference(appRaw)
-                  ? (
-                      await resolveReference(ctx, appRaw, targetUrl, (ref) =>
-                        this.state.resolve(ref),
-                      )
-                    ).cid
-                  : this.state.resolve(appRaw));
-              const association = await this.mutex.run(
-                `swarm-fs:${targetUrl}`,
-                () =>
-                  setSwarmAssociation(
-                    ctx,
-                    targetUrl,
-                    createAssociation(schema, appCid, argv),
-                    replace,
-                  ),
+              const appCid = await this.resolveBindingAppCid(
+                appRaw,
+                targetRef,
+                diagnostic,
+                signal,
+                localAppCid,
               );
-              associations.push(association);
-              completed.push(targetUrl);
+              if (target.kind === "hub") {
+                const association = await this.hubManager.setBinding(
+                  target.entry.alias,
+                  {
+                    schemaCid: schema,
+                    appCid,
+                    argv,
+                    replace,
+                    sourceStore,
+                    signal,
+                  },
+                );
+                associations.push(association);
+              } else {
+                const ctx = await this.createSwarmContext(diagnostic);
+                try {
+                  const association = await this.mutex.run(
+                    `swarm-fs:${target.url}`,
+                    () =>
+                      setSwarmAssociation(
+                        ctx,
+                        target.url,
+                        createAssociation(schema, appCid, argv),
+                        replace,
+                      ),
+                  );
+                  associations.push(association);
+                } finally {
+                  await this.finishSwarmContext(ctx);
+                }
+              }
+              completed.push(targetLabel);
             } catch (cause) {
               throw new HostError(
-                `Registry operation failed for ${targetUrl}: ${message(cause)}. Completed Swarms: ${completed.length ? completed.join(", ") : "(none)"}. Multiple Swarm edits are not atomic.`,
+                `Registry operation failed for ${targetLabel}: ${message(cause)}. Completed Swarms: ${completed.length ? completed.join(", ") : "(none)"}. Multiple Swarm edits are not atomic.`,
                 cause instanceof HostError ? cause.exitCode : 1,
                 cause instanceof HostError ? cause.code : "REGISTRY_FAILED",
                 "publication",
               );
-            } finally {
-              await this.finishSwarmContext(ctx);
             }
           }
           return { associations };
@@ -4355,6 +4604,14 @@ export class DaemonService {
           path,
           ...(expect !== undefined ? { expect: exactCid(expect) } : {}),
         });
+      }
+      if (kind === "register") {
+        const schemaRaw = requireString(body, "schema");
+        const schema = this.state.resolve(schemaAlias(schemaRaw), true);
+        return await this.hubManager.removeBinding(
+          resolvedSwarmTarget.entry.alias,
+          { schemaCid: schema },
+        );
       }
       throw new HostError(
         `Operation "${kind}" removal is not supported on Remote Hub Swarms yet.`,
@@ -4877,20 +5134,36 @@ export class DaemonService {
             throw new HostError(
               "Open requires a selected Swarm unless the exact local content type has a built-in App. Select a Swarm or an explicit App.",
             );
-          const association =
-            resolvedSwarmTarget.kind === "hub"
-              ? await swarmAssociation(
-                  swarmCtx,
-                  LOCAL_SWARM_URL,
-                  inputSchema,
-                  "local-first",
-                )
-              : await swarmAssociation(
-                  swarmCtx,
-                  registrySwarm,
-                  inputSchema,
-                  "local-first",
-                );
+          let association: Association | undefined;
+          if (resolvedSwarmTarget.kind === "hub") {
+            association = await this.hubManager.resolveBinding(
+              resolvedSwarmTarget.entry.alias,
+              inputSchema,
+              { signal },
+            );
+            if (association) {
+              await this.hubManager.bridgeCidToStore(
+                resolvedSwarmTarget.entry,
+                association.appCid,
+                swarmCtx.store,
+                { signal },
+              );
+            } else {
+              association = await swarmAssociation(
+                swarmCtx,
+                LOCAL_SWARM_URL,
+                inputSchema,
+                "local-first",
+              );
+            }
+          } else {
+            association = await swarmAssociation(
+              swarmCtx,
+              registrySwarm,
+              inputSchema,
+              "local-first",
+            );
+          }
           if (!association) {
             throw new HostError(
               `No App registered for Schema ${inputSchema} in Swarm ${registrySwarm}. Use ipab register set ${inputSchema} APP_CID --swarm ${registrySwarm} or ipab exec.`,
@@ -6333,20 +6606,36 @@ export class DaemonService {
       }
 
       if (!appCid) {
-        const association =
-          resolvedSwarmTarget?.kind === "hub"
-            ? await swarmAssociation(
-                swarmCtx,
-                LOCAL_SWARM_URL,
-                inputSchema,
-                "local-first",
-              )
-            : await swarmAssociation(
-                swarmCtx,
-                registrySwarm,
-                inputSchema,
-                "local-first",
-              );
+        let association: Association | undefined;
+        if (resolvedSwarmTarget?.kind === "hub") {
+          association = await this.hubManager.resolveBinding(
+            resolvedSwarmTarget.entry.alias,
+            inputSchema,
+            { signal },
+          );
+          if (association) {
+            await this.hubManager.bridgeCidToStore(
+              resolvedSwarmTarget.entry,
+              association.appCid,
+              swarmCtx.store,
+              { signal },
+            );
+          } else {
+            association = await swarmAssociation(
+              swarmCtx,
+              LOCAL_SWARM_URL,
+              inputSchema,
+              "local-first",
+            );
+          }
+        } else {
+          association = await swarmAssociation(
+            swarmCtx,
+            registrySwarm,
+            inputSchema,
+            "local-first",
+          );
+        }
         if (!association) {
           throw new HostError(
             `No App registered for Schema ${inputSchema} in Swarm ${registrySwarm}. Use ipab register set ${inputSchema} APP_CID --swarm ${registrySwarm} or ipab exec.`,

@@ -156,6 +156,9 @@ export interface HubPathConflict {
   path: string;
   expectedCid: string | null;
   actualCid: string | null;
+  baseCid?: string | null;
+  oursCid?: string | null;
+  theirsCid?: string | null;
 }
 
 export interface HubBlock {

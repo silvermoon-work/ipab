@@ -1015,8 +1015,10 @@ async function performCli(
 ): Promise<number> {
   let cliHandle: CliClientHandle | undefined;
   let daemonStore: IpfsStore | undefined;
+  let jsonOutput = false;
   try {
     const parsed = parse(argv);
+    jsonOutput = Boolean(parsed.flags.json);
     if (parsed.help) {
       io.out(help(parsed.path));
       return 0;
@@ -3816,6 +3818,60 @@ async function performCli(
     return 0;
   } catch (error) {
     if (error instanceof HostError) {
+      if (jsonOutput && error.code === "PATH_CONFLICT") {
+        const details = error.details ?? {};
+        const conflicts = Array.isArray(details.conflicts)
+          ? (details.conflicts as Array<Record<string, unknown>>)
+          : [];
+        const single = conflicts.length === 1 ? conflicts[0] : undefined;
+        const payload: Record<string, unknown> = {
+          error: error.message,
+          code: error.code,
+          exitCode: error.exitCode,
+          phase: error.phase,
+          ...(typeof details.path === "string"
+            ? { path: details.path }
+            : typeof single?.path === "string"
+              ? { path: single.path }
+              : {}),
+          ...(details.baseCid !== undefined
+            ? { baseCid: details.baseCid }
+            : single?.baseCid !== undefined
+              ? { baseCid: single.baseCid }
+              : single?.expectedCid !== undefined
+                ? { baseCid: single.expectedCid }
+                : {}),
+          ...(details.oursCid !== undefined
+            ? { oursCid: details.oursCid }
+            : single?.oursCid !== undefined
+              ? { oursCid: single.oursCid }
+              : {}),
+          ...(details.theirsCid !== undefined
+            ? { theirsCid: details.theirsCid }
+            : single?.theirsCid !== undefined
+              ? { theirsCid: single.theirsCid }
+              : single?.actualCid !== undefined
+                ? { theirsCid: single.actualCid }
+                : {}),
+          ...(details.expectedCid !== undefined
+            ? { expectedCid: details.expectedCid }
+            : single?.expectedCid !== undefined
+              ? { expectedCid: single.expectedCid }
+              : {}),
+          ...(details.actualCid !== undefined
+            ? { actualCid: details.actualCid }
+            : single?.actualCid !== undefined
+              ? { actualCid: single.actualCid }
+              : {}),
+          ...(details.seq !== undefined ? { seq: details.seq } : {}),
+          ...(details.headCid !== undefined
+            ? { headCid: details.headCid }
+            : {}),
+          ...(conflicts.length > 0 ? { conflicts } : {}),
+          ...(error.details !== undefined ? { details: error.details } : {}),
+        };
+        io.out(JSON.stringify(payload));
+      }
       io.err(`Error: ${error.message}`);
       return error.exitCode;
     }

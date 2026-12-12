@@ -1,15 +1,18 @@
-# 部署与用户验收指引（Ledger — 草稿）
+# 部署与用户验收记录（Ledger）
 
-> **当前状态：待用户实测验收，`consensus` 未接受。**
+> **当前状态：已由用户（@wewei）实测验收通过（`consensus` /
+> `authority: "user"`）。**
 >
-> 本阶段保持 `consensus` 默认策略，未追加 `deployment` 的 `submit` / `accept`
-> 事件；npm 发包与合并至 `main`
-> 分支均尚未执行，需等待用户实测验收并给出明确授权后再推进。
+> - **验收日期**：`2026-12-12`
+> - **已验证分支 / 提交**：`agents/esm-viewer-native-support-implementation` @
+>   `cd43228f`
+> - **后续授权边界**：合并至 `main` 分支与 npm
+>   发包仍需另行明确授权，本阶段闭环不执行合并、PR 或发包操作。
 
 ## 部署内容（本地验收环境）
 
-- **交付 commit**：`e9630fbf9c2d036c11d7d82c898e4e94f6261251`（本地分支
-  `agents/esm-viewer-native-support-implementation`，未推送远端、未合并至
+- **交付 commit**：`e9630fbf9c2d036c11d7d82c898e4e94f6261251`（验收基线 commit
+  `cd43228f`，分支 `agents/esm-viewer-native-support-implementation`；未合并至
   `main`、未发布 npm 包）
 - **一键启动本地实测 Demo**（首次运行前请确保根目录已执行 `pnpm build`）：
 
@@ -64,5 +67,7 @@ node examples/embedded-view-demo/run-demo.mjs
    - 点击 **Test Path Traversal**：探测 `../secret.txt` 与
      `%2e%2e%2fsecret.txt`，确认均返回 `DENIED`。
 
-> 验收完成后如需发包或合并
-> `main`，请另行明确授权；本记录当前仅作实测验收引导，未记录 `deployment` 接受。
+> **用户验收结论**：用户（@wewei）已于 `2026-12-12` 在
+> `agents/esm-viewer-native-support-implementation` @ `cd43228f`
+> 上亲手完成本地 Demo 实测并明确确认验收通过（`consensus` /
+> `authority: "user"`）。合并至 `main` 与 npm 发包仍保持独立明确授权边界。

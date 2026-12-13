@@ -1191,5 +1191,185 @@ describe(
       expect(rt.current.meta.status).toBe("aborted");
       handle.dispose();
     });
+
+    it("covers bootEditorView invalid/error tool responses, checkpoint save without target, and options forwarding", async () => {
+      interface SimpleModel {
+        readonly v: number;
+      }
+      let sessionStateReject = true;
+      let saveMode: "error" | "invalid" | "checkpoint" = "error";
+
+      function respondFromHost(data: unknown) {
+        domGlobals.window.dispatchEvent(
+          new domGlobals.MessageEvent("message", {
+            data,
+            source: domGlobals.window.parent,
+          }),
+        );
+      }
+
+      vi.spyOn(domGlobals.window.parent, "postMessage").mockImplementation(
+        (rawMessage: unknown) => {
+          const msg = rawMessage as Record<string, unknown>;
+          const id = msg["id"];
+          const method = msg["method"];
+          if (method === "ui/initialize") {
+            queueMicrotask(() => {
+              respondFromHost({
+                jsonrpc: "2.0",
+                id,
+                result: { hostContext: {}, hostCapabilities: {} },
+              });
+            });
+            return;
+          }
+          if (method === "tools/call") {
+            const params = msg["params"] as { name: string };
+            queueMicrotask(() => {
+              if (params.name === "session_state") {
+                if (sessionStateReject) {
+                  respondFromHost({
+                    jsonrpc: "2.0",
+                    id,
+                    error: { code: -32000, message: "rpc-init-fail" },
+                  });
+                } else {
+                  respondFromHost({
+                    jsonrpc: "2.0",
+                    id,
+                    result: {
+                      structuredContent: {
+                        model: { v: 1 },
+                        meta: {
+                          revision: 0,
+                          confirmedCid: "cid-0",
+                          dirty: true,
+                          readOnly: false,
+                          status: "open",
+                          target: null,
+                          pendingDraft: {
+                            baseCid: "cid-0",
+                            draftCid: "cid-draft",
+                            remoteCid: "cid-0",
+                            updatedAt: "2026-12-13T00:00:00Z",
+                          },
+                        },
+                      },
+                    },
+                  });
+                }
+              } else if (params.name === "bad_op") {
+                respondFromHost({
+                  jsonrpc: "2.0",
+                  id,
+                  result: { structuredContent: { notState: true } },
+                });
+              } else if (params.name === "plain_query") {
+                respondFromHost({
+                  jsonrpc: "2.0",
+                  id,
+                  result: {
+                    content: [{ type: "text", text: "plain-text-answer" }],
+                  },
+                });
+              } else if (params.name === "save") {
+                if (saveMode === "error") {
+                  respondFromHost({
+                    jsonrpc: "2.0",
+                    id,
+                    result: { isError: true, content: [] },
+                  });
+                } else if (saveMode === "invalid") {
+                  respondFromHost({
+                    jsonrpc: "2.0",
+                    id,
+                    result: { structuredContent: { missingStatus: true } },
+                  });
+                } else {
+                  respondFromHost({
+                    jsonrpc: "2.0",
+                    id,
+                    result: {
+                      isError: false,
+                      structuredContent: {
+                        status: "saved",
+                        bundleCid: "cid-cp-1",
+                        revision: 1,
+                        uri: null,
+                      },
+                    },
+                  });
+                }
+              } else if (params.name === "close") {
+                respondFromHost({
+                  jsonrpc: "2.0",
+                  id,
+                  result: { isError: true, content: [] },
+                });
+              }
+            });
+          }
+        },
+      );
+
+      await expect(
+        bootEditorView<SimpleModel>({
+          appInfo: { name: "v", version: "1.0.0" },
+          container: { textContent: "" },
+          mount: () => {},
+        }),
+      ).rejects.toThrow("rpc-init-fail");
+
+      sessionStateReject = false;
+      let rt!: EditorViewRuntime<SimpleModel>;
+      const handle = await bootEditorView<SimpleModel>({
+        appInfo: { name: "v", version: "1.0.0" },
+        container: { textContent: "" },
+        window: domGlobals.window as unknown as NonNullable<
+          Parameters<typeof bootEditorView>[0]["window"]
+        >,
+        document: domGlobals.document,
+        targetOrigin: "*",
+        requestTimeoutMs: 5_000,
+        debounceMs: 10,
+        fallbackPollIntervalMs: 10_000,
+        mount: (_el, runtime) => {
+          rt = runtime;
+        },
+      });
+
+      await expect(rt.query("plain_query", "non-object-arg")).resolves.toBe(
+        "plain-text-answer",
+      );
+      await expect(rt.apply("bad_op", "non-object-arg")).rejects.toThrow(
+        "Invalid state payload",
+      );
+
+      saveMode = "error";
+      await expect(rt.save()).rejects.toThrow("Save failed");
+      saveMode = "invalid";
+      await expect(rt.save()).rejects.toThrow("Invalid save result payload");
+      saveMode = "checkpoint";
+      const cp = await rt.save();
+      expect(cp.status).toBe("saved");
+      expect(rt.current.meta.confirmedCid).toBe("cid-cp-1");
+      expect(rt.current.meta.target).toBeNull();
+
+      await expect(rt.close()).rejects.toThrow("Close failed");
+
+      respondFromHost({
+        jsonrpc: "2.0",
+        method: OPEN_SESSION_UPDATED_NOTIFICATION,
+        params: {
+          sessionId: "s-end-2",
+          eventSeq: 1,
+          status: "finished",
+          revision: 1,
+          targetBaseCid: null,
+        },
+      });
+      expect(rt.current.meta.status).toBe("closed");
+      handle.dispose();
+    });
   },
 );

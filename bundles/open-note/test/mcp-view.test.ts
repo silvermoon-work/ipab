@@ -54,19 +54,24 @@ function createHostHarness() {
           });
           return;
         }
-        try {
-          const result = handler(args);
-          dispatchFromHost({ jsonrpc: "2.0", id, result });
-        } catch (error) {
-          dispatchFromHost({
-            jsonrpc: "2.0",
-            id,
-            error: {
-              code: -32000,
-              message: error instanceof Error ? error.message : "Tool failed",
+        void Promise.resolve()
+          .then(() => handler(args))
+          .then(
+            (result) => {
+              dispatchFromHost({ jsonrpc: "2.0", id, result });
             },
-          });
-        }
+            (error: unknown) => {
+              dispatchFromHost({
+                jsonrpc: "2.0",
+                id,
+                error: {
+                  code: -32000,
+                  message:
+                    error instanceof Error ? error.message : "Tool failed",
+                },
+              });
+            },
+          );
       });
     }
   });
@@ -94,7 +99,7 @@ function createHostHarness() {
   };
 }
 
-async function flushMicrotasks(count = 10): Promise<void> {
+async function flushMicrotasks(count = 30): Promise<void> {
   for (let i = 0; i < count; i++) {
     await Promise.resolve();
   }
@@ -112,7 +117,7 @@ describe("open-note bootEditorView UI", { tags: ["unit"] }, () => {
     vi.restoreAllMocks();
   });
 
-  it("renders revision/dirty/confirmedCid, Save Checkpoint button, block preview, and local draft conflict resolution", async () => {
+  it("automatically syncs edits with only Save, surfaces update failures, and preserves local conflicts", async () => {
     const host = createHostHarness();
     const initialCid =
       "bafyreifualoac4ddlzl63jlfstz4xsq75cai5t6ywu3j3khhyukoccmybm";
@@ -195,13 +200,14 @@ describe("open-note bootEditorView UI", { tags: ["unit"] }, () => {
     expect(root.querySelector("#checkpoint")).toBeNull();
     expect(root.querySelector("#finish")).toBeNull();
     expect(root.querySelector("#cancel")).toBeNull();
+    expect(root.querySelector("#apply")).toBeNull();
 
     // Initial state hydrated from bootEditorView.
     expect(titleEl.value).toBe("Spec Note");
     expect(revisionEl.textContent).toBe("rev 0");
     expect(dirtyBadgeEl.textContent).toBe("clean");
     expect(confirmedCidEl.textContent).toContain(initialCid);
-    expect(saveBtn.textContent).toBe("Save Checkpoint");
+    expect(saveBtn.textContent).toBe("Save");
     expect(saveBtn.hidden).toBe(false);
 
     // Markdown blocks rendered and selectable.
@@ -217,15 +223,14 @@ describe("open-note bootEditorView UI", { tags: ["unit"] }, () => {
         .getAttribute("aria-pressed"),
     ).toBe("true");
 
-    // Local edit + Apply updates revision and dirty badge.
+    // Editing immediately marks dirty and updates the shared session.
     titleEl.value = "Updated Title";
     textEl.value = "Updated Body";
     root
       .querySelector<HTMLFormElement>("#note-form")!
       .dispatchEvent(new Event("input", { bubbles: true }));
     expect(view.draft.dirty).toBe(true);
-
-    root.querySelector<HTMLButtonElement>("#apply")!.click();
+    expect(dirtyBadgeEl.textContent).toBe("dirty");
     await flushMicrotasks();
 
     expect(revisionEl.textContent).toBe("rev 1");
@@ -241,12 +246,20 @@ describe("open-note bootEditorView UI", { tags: ["unit"] }, () => {
       "bafy-checkpoint-cid",
     );
 
-    // Local dirty edit + remote session-updated -> conflict banner preserves local draft.
+    host.toolHandlers.set("update_note", () => {
+      throw new Error("Update unavailable");
+    });
     titleEl.value = "Local Draft";
     root
       .querySelector<HTMLFormElement>("#note-form")!
       .dispatchEvent(new Event("input", { bubbles: true }));
+    await flushMicrotasks();
+    expect(root.querySelector("#status")!.textContent).toContain(
+      "Update unavailable",
+    );
+    expect(view.draft.dirty).toBe(true);
 
+    // A failed local update remains recoverable when a remote revision arrives.
     remoteState = {
       model: { title: "Remote v2", text: "Remote body" },
       meta: { ...remoteState.meta, revision: 2, dirty: true },
@@ -288,9 +301,6 @@ describe("open-note bootEditorView UI", { tags: ["unit"] }, () => {
       },
     });
     await flushMicrotasks();
-    expect(root.querySelector<HTMLButtonElement>("#apply")!.disabled).toBe(
-      true,
-    );
     expect(saveBtn.disabled).toBe(true);
     expect(titleEl.readOnly).toBe(true);
 
@@ -401,7 +411,7 @@ describe("open-note bootEditorView UI", { tags: ["unit"] }, () => {
       "#save-conflict-banner",
     )!;
 
-    expect(saveBtn.textContent).toBe("Save to Target");
+    expect(saveBtn.textContent).toBe("Save");
     expect(pendingDraftBannerEl.classList.contains("visible")).toBe(true);
     expect(pendingDraftBannerEl.textContent).toContain("bafy-draft-cid");
 
@@ -441,21 +451,31 @@ describe("open-note bootEditorView UI", { tags: ["unit"] }, () => {
   it("classifies session-ended errors and hides Save in read-only mode", async () => {
     expect(isSessionEndedError(new Error("Unknown tool: save"))).toBe(true);
     expect(isSessionEndedError(new Error("Open session is closed"))).toBe(true);
+    expect(isSessionEndedError("Open session is aborted")).toBe(true);
     expect(isSessionEndedError(new Error("network timeout"))).toBe(false);
     expect(isSessionEndedError(null)).toBe(false);
 
     const host = createHostHarness();
     host.toolHandlers.set("session_state", () => ({
       structuredContent: {
-        model: { title: "RO Note", text: "Read-only body" },
+        model: { title: "RO Note", text: "# Heading\n\nRead-only body" },
         meta: {
           revision: 0,
           confirmedCid: "bafy-ro",
           dirty: false,
           readOnly: true,
           status: "open",
-          target: null,
-          pendingDraft: null,
+          target: {
+            uri: "ipab://local/demo/ro-note",
+            writable: false,
+            baseCid: "bafy-ro",
+          },
+          pendingDraft: {
+            baseCid: "bafy-ro-old",
+            draftCid: "bafy-ro-draft",
+            remoteCid: "bafy-ro",
+            updatedAt: "2026-12-13T10:00:00.000Z",
+          },
         },
       },
     }));
@@ -467,12 +487,308 @@ describe("open-note bootEditorView UI", { tags: ["unit"] }, () => {
     expect(root.querySelector<HTMLElement>("#mode-badge")!.textContent).toBe(
       "read-only",
     );
+    expect(
+      root.querySelector<HTMLElement>("#target-badge")!.textContent,
+    ).toContain("(read-only)");
+    expect(
+      root.querySelector<HTMLElement>("#pending-draft-message")!.textContent,
+    ).toContain("远端已从 bafy-ro-old 更新为 bafy-ro");
     expect(root.querySelector<HTMLButtonElement>("#save")!.hidden).toBe(true);
-    expect(root.querySelector<HTMLButtonElement>("#apply")!.disabled).toBe(
-      true,
-    );
     expect(root.querySelector<HTMLInputElement>("#title")!.readOnly).toBe(true);
+    // Input events in read-only mode are ignored
+    root
+      .querySelector<HTMLFormElement>("#note-form")!
+      .dispatchEvent(new Event("input", { bubbles: true }));
 
+    // Toggle block selection on and back off.
+    const blockBtn = () =>
+      root.querySelector<HTMLButtonElement>(".block-item")!;
+    blockBtn().click();
+    expect(blockBtn().getAttribute("aria-pressed")).toBe("true");
+    blockBtn().click();
+    expect(blockBtn().getAttribute("aria-pressed")).toBe("false");
+
+    view.dispose();
+  });
+
+  it("covers form submit, unchanged save, keep-local/dismiss conflict, use-remote save conflict, discard draft, and action errors", async () => {
+    const host = createHostHarness();
+    const targetUri = "ipab://local/demo/note-extra";
+    let remoteState: OpenSessionViewState<NoteModel> = {
+      model: { title: "Extra Note", text: "Line 1" },
+      meta: {
+        revision: 0,
+        confirmedCid: "bafy-extra-0",
+        dirty: false,
+        readOnly: false,
+        status: "open",
+        target: { uri: targetUri, writable: true, baseCid: "bafy-extra-0" },
+        pendingDraft: {
+          baseCid: "bafy-extra-0",
+          draftCid: "bafy-extra-draft",
+          remoteCid: "bafy-extra-0",
+          updatedAt: "2026-12-13T10:00:00.000Z",
+        },
+      },
+    };
+    let saveMode: "unchanged" | "conflict" | "error" | "ended" = "unchanged";
+
+    host.toolHandlers.set("session_state", () => ({
+      structuredContent: remoteState,
+    }));
+    host.toolHandlers.set("discard_draft", () => {
+      remoteState = {
+        ...remoteState,
+        meta: { ...remoteState.meta, pendingDraft: null },
+      };
+      return { structuredContent: remoteState };
+    });
+    host.toolHandlers.set("update_note", (args) => {
+      remoteState = {
+        model: {
+          title: String(args["title"]),
+          text: String(args["text"]),
+        },
+        meta: {
+          ...remoteState.meta,
+          revision: remoteState.meta.revision + 1,
+          dirty: true,
+        },
+      };
+      return { structuredContent: remoteState };
+    });
+    host.toolHandlers.set("save", () => {
+      if (saveMode === "unchanged") {
+        return {
+          isError: false,
+          structuredContent: {
+            status: "unchanged",
+            bundleCid: "bafy-extra-0",
+            revision: remoteState.meta.revision,
+          },
+        };
+      }
+      if (saveMode === "conflict") {
+        return {
+          isError: false,
+          structuredContent: {
+            status: "conflict",
+            uri: targetUri,
+            baseCid: "bafy-extra-0",
+            localCid: "bafy-local",
+            remoteCid: null,
+            revision: remoteState.meta.revision,
+          },
+        };
+      }
+      if (saveMode === "ended") {
+        throw new Error("Open session is closed");
+      }
+      throw new Error("Save transport failure");
+    });
+
+    const root = document.createElement("div");
+    document.body.appendChild(root);
+    const view = await mountMcpNoteView({
+      root,
+      document,
+      window,
+      updateDebounceMs: 20,
+    });
+    const statusEl = root.querySelector<HTMLElement>("#status")!;
+    const formEl = root.querySelector<HTMLFormElement>("#note-form")!;
+    const titleEl = root.querySelector<HTMLInputElement>("#title")!;
+    const saveBtn = root.querySelector<HTMLButtonElement>("#save")!;
+
+    // 1. Discard pending draft
+    root.querySelector<HTMLButtonElement>("#draft-discard")!.click();
+    await flushMicrotasks();
+    expect(statusEl.textContent).toContain("已丢弃本机未保存草稿");
+
+    // 2. Form submit triggers update_note
+    titleEl.value = "Submitted Title";
+    formEl.dispatchEvent(new Event("input", { bubbles: true }));
+    formEl.dispatchEvent(new Event("submit", { cancelable: true }));
+    await flushMicrotasks();
+    expect(remoteState.model.title).toBe("Submitted Title");
+
+    // 3. Save while dirty auto-applies draft, and handles "unchanged" result
+    titleEl.value = "Dirty Before Save";
+    formEl.dispatchEvent(new Event("input", { bubbles: true }));
+    saveBtn.click();
+    await flushMicrotasks();
+    expect(remoteState.model.title).toBe("Dirty Before Save");
+    expect(statusEl.textContent).toContain("无变更");
+
+    // 4. Failed local auto-sync + remote update -> conflict -> dismiss, then conflict -> keep local
+    let failUpdate = true;
+    const origUpdate = host.toolHandlers.get("update_note")!;
+    host.toolHandlers.set("update_note", (args) => {
+      if (failUpdate) throw new Error("Temporary offline update error");
+      return origUpdate(args);
+    });
+    titleEl.value = "Draft A";
+    formEl.dispatchEvent(new Event("input", { bubbles: true }));
+    await flushMicrotasks();
+    expect(view.draft.dirty).toBe(true);
+
+    remoteState = {
+      model: { title: "Remote A", text: "Line 1" },
+      meta: { ...remoteState.meta, revision: remoteState.meta.revision + 1 },
+    };
+    host.dispatchFromHost({
+      jsonrpc: "2.0",
+      method: "ui/notifications/session-updated",
+      params: {
+        sessionId: "s-extra",
+        eventSeq: 1,
+        status: "open",
+        revision: remoteState.meta.revision,
+        targetBaseCid: "bafy-extra-0",
+      },
+    });
+    await vi.advanceTimersByTimeAsync(25);
+    await flushMicrotasks();
+    // Typing while in conflict state keeps the conflict banner without sending another update
+    titleEl.value = "Draft A";
+    formEl.dispatchEvent(new Event("input", { bubbles: true }));
+    expect(statusEl.textContent).toContain("本地草稿与远端更新冲突");
+    root.querySelector<HTMLButtonElement>("#conflict-dismiss")!.click();
+    expect(statusEl.textContent).toContain("已保留本地草稿");
+
+    remoteState = {
+      model: { title: "Remote B", text: "Line 1" },
+      meta: { ...remoteState.meta, revision: remoteState.meta.revision + 1 },
+    };
+    host.dispatchFromHost({
+      jsonrpc: "2.0",
+      method: "ui/notifications/session-updated",
+      params: {
+        sessionId: "s-extra",
+        eventSeq: 2,
+        status: "open",
+        revision: remoteState.meta.revision,
+        targetBaseCid: "bafy-extra-0",
+      },
+    });
+    await vi.advanceTimersByTimeAsync(25);
+    await flushMicrotasks();
+    failUpdate = false;
+    root.querySelector<HTMLButtonElement>("#conflict-keep-local")!.click();
+    await flushMicrotasks();
+    expect(remoteState.model.title).toBe("Draft A");
+
+    // 5. Save conflict -> use remote
+    saveMode = "conflict";
+    saveBtn.click();
+    await flushMicrotasks();
+    root.querySelector<HTMLButtonElement>("#save-conflict-use-remote")!.click();
+    expect(statusEl.textContent).toContain("保留远端版本");
+
+    // 6. Generic error vs session-ended error in runAction
+    saveMode = "error";
+    saveBtn.click();
+    await flushMicrotasks();
+    expect(statusEl.textContent).toContain("Save transport failure");
+
+    saveMode = "ended";
+    saveBtn.click();
+    await flushMicrotasks();
+    expect(statusEl.textContent).toContain("会话已结束");
+
+    view.dispose();
+  });
+
+  it("preserves newer typing while updates are pending and waits for every edit before Save", async () => {
+    const host = createHostHarness();
+    let remoteState: OpenSessionViewState<NoteModel> = {
+      model: { title: "Initial", text: "Body" },
+      meta: {
+        revision: 0,
+        confirmedCid: "bafy-base-cid",
+        dirty: false,
+        readOnly: false,
+        status: "open",
+        target: null,
+        pendingDraft: null,
+      },
+    };
+    const releaseUpdates: Array<() => void> = [];
+    const savedModels: NoteModel[] = [];
+    host.toolHandlers.set("session_state", () => ({
+      structuredContent: remoteState,
+    }));
+    host.toolHandlers.set(
+      "update_note",
+      (args) =>
+        new Promise((resolve) => {
+          releaseUpdates.push(() => {
+            remoteState = {
+              model: {
+                title: String(args["title"]),
+                text: String(args["text"]),
+              },
+              meta: {
+                ...remoteState.meta,
+                revision: remoteState.meta.revision + 1,
+                dirty: true,
+              },
+            };
+            resolve({ structuredContent: remoteState });
+          });
+        }),
+    );
+    host.toolHandlers.set("save", () => {
+      savedModels.push({ ...remoteState.model });
+      return {
+        structuredContent: {
+          status: "saved",
+          bundleCid: "bafy-saved-cid",
+          revision: remoteState.meta.revision,
+          uri: null,
+        },
+      };
+    });
+
+    const root = document.createElement("div");
+    document.body.appendChild(root);
+    const view = await mountMcpNoteView({ root, document, window });
+    const titleEl = root.querySelector<HTMLInputElement>("#title")!;
+    const textEl = root.querySelector<HTMLTextAreaElement>("#text")!;
+    const formEl = root.querySelector<HTMLFormElement>("#note-form")!;
+    const saveBtn = root.querySelector<HTMLButtonElement>("#save")!;
+
+    titleEl.value = "First edit";
+    formEl.dispatchEvent(new Event("input", { bubbles: true }));
+    titleEl.value = "Latest edit";
+    textEl.value = "Latest body";
+    formEl.dispatchEvent(new Event("input", { bubbles: true }));
+    await flushMicrotasks();
+    expect(releaseUpdates).toHaveLength(2);
+    expect(titleEl.readOnly).toBe(false);
+
+    saveBtn.click();
+    await flushMicrotasks();
+    expect(savedModels).toEqual([]);
+    releaseUpdates[0]!();
+    await flushMicrotasks();
+    expect(titleEl.value).toBe("Latest edit");
+    expect(textEl.value).toBe("Latest body");
+    expect(savedModels).toEqual([]);
+
+    releaseUpdates[1]!();
+    await flushMicrotasks();
+    expect(savedModels).toEqual([
+      { title: "Latest edit", text: "Latest body" },
+    ]);
+    expect(root.querySelector("#revision")!.textContent).toBe("rev 2");
+    expect(root.querySelector("#dirty-badge")!.textContent).toBe("clean");
+    expect(root.querySelector("#confirmed-cid")!.textContent).toContain(
+      "bafy-saved-cid",
+    );
+    expect(root.querySelector("#conflict-banner")!.classList).not.toContain(
+      "visible",
+    );
     view.dispose();
   });
 });

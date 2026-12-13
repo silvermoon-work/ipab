@@ -2035,6 +2035,99 @@ describe(
         "<html>srcdoc-s2</html>",
       ]);
 
+      // Exercise remaining reportCspViolation matching variants & srcdoc frame errors
+      for (const [blockedUri, directive, expectFallback] of [
+        ["", "child-src", true],
+        ["", "default-src", true],
+        [VALID_FRAME_URL, "other-dir", true],
+        ["http://127.0.0.1:62439/other", "other-dir", true],
+        ["http://localhost:62439/other", "other-dir", false],
+        ["not-a-url", "other-dir", false],
+        [undefined, undefined, true],
+        ["https://unrelated.example/x", "img-src", false],
+      ] as ReadonlyArray<
+        readonly [string | undefined, string | undefined, boolean]
+      >) {
+        let localFetches = 0;
+        const r = createDualModeHost((req) => {
+          if (req.method === "ui/initialize") {
+            return {
+              protocolVersion: MCP_APPS_PROTOCOL_VERSION,
+              hostContext: {},
+            };
+          }
+          if (
+            req.method === "tools/call" &&
+            req.params.name === "session_ui_fetch"
+          ) {
+            localFetches++;
+            return rpcResult("<html>fallback</html>");
+          }
+          return {};
+        });
+        const sp = r.ctrl.start();
+        await vi.advanceTimersByTimeAsync(0);
+        await sp;
+        r.ctrl.handleMessage(
+          {
+            jsonrpc: "2.0",
+            method: "ui/notifications/tool-result",
+            params: {
+              structuredContent: {
+                sessionId: "s-csp-var",
+                viewUri: "ui://app/v",
+                frameUrl: VALID_FRAME_URL,
+              },
+            },
+          },
+          r.outer,
+        );
+        r.ctrl.reportCspViolation(blockedUri, directive);
+        await vi.advanceTimersByTimeAsync(0);
+        expect(localFetches > 0).toBe(expectFallback);
+        r.ctrl.dispose();
+        r.ctrl.reportCspViolation(VALID_FRAME_URL, "frame-src");
+        r.ctrl.reportFrameError();
+      }
+
+      // reportCspViolation when not mountingHttp is ignored; reportFrameError during srcdoc triggers degraded fallback
+      const r2 = createDualModeHost((req) => {
+        if (req.method === "ui/initialize") {
+          return {
+            protocolVersion: MCP_APPS_PROTOCOL_VERSION,
+            hostContext: {},
+          };
+        }
+        if (
+          req.method === "tools/call" &&
+          req.params.name === "session_ui_fetch"
+        ) {
+          return rpcResult("<html>srcdoc-only</html>");
+        }
+        return {};
+      });
+      const sp2 = r2.ctrl.start();
+      await vi.advanceTimersByTimeAsync(0);
+      await sp2;
+      r2.ctrl.reportCspViolation(VALID_FRAME_URL, "frame-src");
+      r2.ctrl.handleMessage(
+        {
+          jsonrpc: "2.0",
+          method: "ui/notifications/tool-result",
+          params: {
+            structuredContent: {
+              sessionId: "s-srcdoc-err",
+              viewUri: "ui://app/v",
+            },
+          },
+        },
+        r2.outer,
+      );
+      await vi.advanceTimersByTimeAsync(0);
+      r2.ctrl.reportFrameError();
+      expect(r2.ctrl.getState().mountMode).toBe("idle");
+      r2.ctrl.dispose();
+
       // Also verify inline shell HTML wires window.addEventListener("securitypolicyviolation", ...)
       const html = renderSessionHostShellHtml();
       const scriptMatch = /<script>([\s\S]*?)<\/script>/i.exec(html);

@@ -369,6 +369,10 @@ describe(
         const handle = await mountMcpCaseView(container, {
           window: invalidModelHost.fakeWindow,
           document,
+          targetOrigin: "*",
+          requestTimeoutMs: 5_000,
+          debounceMs: 120,
+          fallbackPollIntervalMs: 3_000,
         });
         disposeView = () => {
           handle.dispose();

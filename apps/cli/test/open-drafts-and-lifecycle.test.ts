@@ -1,6 +1,7 @@
 import { EventEmitter } from "node:events";
 import { createServer, type Server } from "node:http";
-import { mkdir, mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { AddressInfo } from "node:net";
 import { afterEach, describe, expect, it } from "vitest";
@@ -10,6 +11,7 @@ import {
   type Reply,
   type Request,
 } from "../src/context.js";
+import { recordDiagnosticEvent } from "../src/diagnostics-journal.js";
 import { ContextHandler } from "../src/ipc.js";
 import { State } from "../src/state.js";
 import {
@@ -328,6 +330,19 @@ describe(
           updatedAt: "2026-12-13T10:00:00.000Z",
         });
         expect(state.listOpenDrafts()).toHaveLength(1);
+        state.upsertOpenDraft({
+          targetKey: "cid:null-uri",
+          draftPath: ".ipab/drafts/cids/null-uri",
+          targetUri: null,
+          appCid: FAKE_APP_CID,
+          baseCid: FAKE_INPUT_CID,
+          draftCid: FAKE_DRAFT_CID,
+          revision: 0,
+          updatedAt: "2026-12-13T09:00:00.000Z",
+        });
+        expect(state.getOpenDraft("cid:null-uri")?.targetUri).toBeNull();
+        expect(state.listOpenDrafts()).toHaveLength(2);
+        expect(state.deleteOpenDraft("cid:null-uri")).toBe(true);
         expect(state.deleteOpenDraft("uri:ipab://local:docs/note")).toBe(true);
         expect(state.deleteOpenDraft("uri:ipab://local:docs/note")).toBe(false);
         expect(state.getOpenDraft("uri:ipab://local:docs/note")).toBeNull();
@@ -956,6 +971,661 @@ describe(
         "session_suspend",
       ]);
       expect(clearedRunIds).toEqual([]);
+    });
+
+    it("covers daemon_shutdown close, clean/cancel suspend fallback, publishTarget error revert, and CLI-origin close guards", async () => {
+      const workDir = await mkdtemp(join(tmpdir(), "ipab-close-variants-"));
+      tempDirs.push(workDir);
+      const stateDir = join(workDir, "state");
+      await mkdir(stateDir, { recursive: true });
+
+      // 1. Clean session with daemon_shutdown -> invokes "close" (not session_suspend)
+      let activeManaged = makeManagedApp({ outputCid: FAKE_INPUT_CID });
+      let activeClient = makeModernDownstreamClient({
+        onCall: (name) => {
+          if (name === "close") {
+            activeManaged.finish({ outputCid: FAKE_INPUT_CID });
+            return {
+              content: [{ type: "text", text: "closed" }],
+              structuredContent: {
+                status: "closed",
+                bundleCid: FAKE_INPUT_CID,
+              },
+            };
+          }
+          return { content: [{ type: "text", text: "ok" }] };
+        },
+      });
+      let failPublish = false;
+      const baseHost = makeFakeRunHost([], "run-close-variants");
+      const runHost: SessionRunHost = {
+        ...baseHost,
+        publishOutput: () => {
+          if (failPublish) {
+            return Promise.reject(new Error("publish-conflict"));
+          }
+          return Promise.resolve({
+            target: "ipab://local/notes/variant",
+            cid: FAKE_SAVED_CID,
+          });
+        },
+      };
+
+      const reg = new SessionRegistry({
+        stateDir,
+        runHost,
+        graceMs: 120,
+        resolveTarget: (x) => Promise.resolve(x),
+        startManagedApp: () => activeManaged.app,
+        createDownstreamClient: () => Promise.resolve(activeClient.client),
+      });
+
+      const s1 = await reg.openSession({
+        target: "ipab://local/notes/variant",
+        openBrowser: false,
+      });
+      const r1 = await reg.closeSession({
+        sessionId: s1.session.sessionId,
+        reason: "daemon_shutdown",
+      });
+      expect(r1.status).toBe("finished");
+      expect(activeClient.calls.map((c) => c.name)).toEqual(["close"]);
+
+      // 2. Dirty session with publishTarget failure reverts status to detached
+      activeManaged = makeManagedApp({ outputCid: FAKE_SAVED_CID });
+      activeClient = makeModernDownstreamClient({
+        onCall: (name) => {
+          if (name === "close") {
+            activeManaged.finish({ outputCid: FAKE_SAVED_CID });
+            return {
+              content: [{ type: "text", text: "closed" }],
+              structuredContent: {
+                status: "closed",
+                bundleCid: FAKE_SAVED_CID,
+              },
+            };
+          }
+          return { content: [{ type: "text", text: "ok" }] };
+        },
+      });
+      failPublish = true;
+      const s2 = await reg.openSession({
+        target: "ipab://local/notes/variant",
+        openBrowser: false,
+        newSession: true,
+      });
+      await expect(
+        reg.closeSession({
+          sessionId: s2.session.sessionId,
+          publishTarget: "ipab://local/notes/variant",
+        }),
+      ).rejects.toThrow("publish-conflict");
+      expect(reg.getSessionBrowserSnapshot(s2.session.sessionId)?.status).toBe(
+        "detached",
+      );
+
+      // 3. CLI-origin session close: unconfirmed timeout -> SESSION_CLOSE_UNCONFIRMED
+      const cliSession = await reg.registerCliSession({
+        mode: "open",
+        appCid: FAKE_APP_CID,
+        bundleCid: FAKE_INPUT_CID,
+      });
+      await expect(
+        reg.closeSession({
+          sessionId: cliSession.sessionId,
+          save: true,
+        }),
+      ).rejects.toMatchObject({ code: "SESSION_CLOSE_UNCONFIRMED" });
+
+      // 4. CLI-origin session close with save=true exiting without saved output -> SESSION_SAVE_UNCONFIRMED
+      const cliSession2 = await reg.registerCliSession({
+        mode: "open",
+        appCid: FAKE_APP_CID,
+        bundleCid: FAKE_INPUT_CID,
+      });
+      const closing2 = expect(
+        reg.closeSession({
+          sessionId: cliSession2.sessionId,
+          save: true,
+        }),
+      ).rejects.toMatchObject({
+        code: "SESSION_SAVE_UNCONFIRMED",
+      });
+      await new Promise((r) => setTimeout(r, 15));
+      await reg.unregisterCliSession(cliSession2.sessionId, {
+        saved: false,
+        outputCid: null,
+      });
+      await closing2;
+
+      // 5. IPAB_SESSION_IDLE_TIMEOUT_MS env parsing & browser client attach/detach/touch
+      const origEnv = process.env.IPAB_SESSION_IDLE_TIMEOUT_MS;
+      try {
+        process.env.IPAB_SESSION_IDLE_TIMEOUT_MS = "2500";
+        const envRegValid = new SessionRegistry({ stateDir });
+        await envRegValid.shutdown();
+        process.env.IPAB_SESSION_IDLE_TIMEOUT_MS = "not-a-number";
+        const envRegInvalid = new SessionRegistry({ stateDir });
+        await envRegInvalid.shutdown();
+      } finally {
+        if (origEnv === undefined) {
+          delete process.env.IPAB_SESSION_IDLE_TIMEOUT_MS;
+        } else {
+          process.env.IPAB_SESSION_IDLE_TIMEOUT_MS = origEnv;
+        }
+      }
+
+      // attachBrowserClient / detachBrowserClient / touchSessionActivity edge cases
+      reg.attachBrowserClient("missing-session", "c1");
+      await reg.detachBrowserClient("missing-session", "c1");
+      reg.touchSessionActivity("missing-session");
+
+      activeManaged = makeManagedApp({ outputCid: FAKE_INPUT_CID });
+      activeClient = makeModernDownstreamClient({
+        onCall: (name) => {
+          if (name === "cancel") {
+            activeManaged.finish({ outputCid: null });
+          }
+          return { content: [{ type: "text", text: "ok" }] };
+        },
+      });
+      // Replace tools with only "cancel" (no close, no session_suspend) to exercise cancel fallback
+      const cancelOnlyClient = {
+        ...activeClient.client,
+        listTools: () =>
+          Promise.resolve({
+            tools: [
+              {
+                name: "cancel",
+                description: "Cancel legacy session",
+                inputSchema: { type: "object" as const, properties: {} },
+              },
+            ],
+          }),
+      };
+      const regCancel = new SessionRegistry({
+        stateDir,
+        runHost: makeFakeRunHost([], "run-cancel-only"),
+        graceMs: 120,
+        resolveTarget: (x) => Promise.resolve(x),
+        startManagedApp: () => activeManaged.app,
+        createDownstreamClient: () => Promise.resolve(cancelOnlyClient),
+      });
+      const sc = await regCancel.openSession({
+        target: FAKE_INPUT_CID,
+        swarm: "local",
+        openBrowser: false,
+      });
+      const sid = sc.session.sessionId;
+      // Attach and detach browser client -> transitions active -> detached -> active
+      regCancel.attachBrowserClient(sid, "bc-1");
+      await regCancel.detachBrowserClient(sid, "unknown-bc");
+      await regCancel.detachBrowserClient(sid, "bc-1");
+      expect(regCancel.getSessionBrowserSnapshot(sid)?.status).toBe("detached");
+      regCancel.attachBrowserClient(sid, "bc-2");
+      expect(regCancel.getSessionBrowserSnapshot(sid)?.status).toBe("active");
+      regCancel.touchSessionActivity(sid);
+
+      // reportOpenSessionMetadata variants: missing confirmedCid, duplicate checkpoint, closed outcome, stale seq/rev
+      expect(
+        regCancel.reportOpenSessionMetadata("run-cancel-only", {
+          sequence: 1,
+          revision: 1,
+          status: "open",
+          inputCid: FAKE_INPUT_CID,
+          dirty: true,
+          changedFromInput: true,
+          targetBaseCid: FAKE_INPUT_CID,
+          checkpoint: { bundleCid: FAKE_SAVED_CID, revision: 1 },
+        }),
+      ).toBe(true);
+      // Duplicate checkpoint + finished outcome
+      expect(
+        regCancel.reportOpenSessionMetadata("run-cancel-only", {
+          sequence: 2,
+          revision: 2,
+          status: "open",
+          inputCid: FAKE_INPUT_CID,
+          confirmedCid: FAKE_SAVED_CID,
+          dirty: false,
+          changedFromInput: true,
+          checkpoint: { bundleCid: FAKE_SAVED_CID, revision: 1 },
+          outcome: {
+            status: "finished",
+            bundleCid: FAKE_SAVED_CID,
+            revision: 2,
+          },
+        }),
+      ).toBe(true);
+      // Stale sequence and regressed revision rejected
+      expect(
+        regCancel.reportOpenSessionMetadata("run-cancel-only", {
+          sequence: 2,
+          revision: 3,
+          status: "open",
+          inputCid: FAKE_INPUT_CID,
+          dirty: false,
+          changedFromInput: false,
+        }),
+      ).toBe(false);
+      expect(
+        regCancel.reportOpenSessionMetadata("run-cancel-only", {
+          sequence: 3,
+          revision: 1,
+          status: "open",
+          inputCid: FAKE_INPUT_CID,
+          dirty: false,
+          changedFromInput: false,
+        }),
+      ).toBe(false);
+
+      // Close with idle_timeout on cancel-only app invokes cancel fallback
+      const cancelRes = await regCancel.closeSession({
+        sessionId: sid,
+        reason: "idle_timeout",
+      });
+      expect(cancelRes.status).toBe("finished");
+      await regCancel.shutdown();
+
+      // Legacy save: true unconfirmed exit variants (failed, interrupted, missing outputCid)
+      for (const variant of [
+        {
+          code: 1,
+          signal: null,
+          exitCode: 1,
+          outputCid: null,
+          cancelled: false,
+        },
+        {
+          code: null,
+          signal: "SIGTERM" as NodeJS.Signals,
+          exitCode: 143,
+          outputCid: null,
+          cancelled: false,
+        },
+        {
+          code: 0,
+          signal: null,
+          exitCode: 0,
+          outputCid: null,
+          cancelled: false,
+        },
+        {
+          code: 1,
+          signal: null,
+          exitCode: 1,
+          outputCid: null,
+          cancelled: true,
+        },
+      ]) {
+        let resolveLegacyExit!: (exit: typeof variant) => void;
+        const legacyExited = new Promise<typeof variant>((r) => {
+          resolveLegacyExit = r;
+        });
+        const legacyApp: ManagedDaemonApp = {
+          pid: 424243,
+          ready: Promise.resolve({
+            protocol: "ipab-open-v1",
+            version: 1,
+            appCid: FAKE_APP_CID,
+            bundleCid: FAKE_INPUT_CID,
+            interfaces: {
+              mcp: {
+                transport: "streamable-http",
+                url: "http://127.0.0.1:0/mcp",
+              },
+            },
+          }),
+          exited: legacyExited,
+          close: () => {
+            resolveLegacyExit(variant);
+            return Promise.resolve();
+          },
+          kill: () => {
+            resolveLegacyExit(variant);
+            return Promise.resolve();
+          },
+        };
+        const legacyClient = {
+          ...activeClient.client,
+          listTools: () =>
+            Promise.resolve({
+              tools: [
+                {
+                  name: "finish",
+                  description: "Legacy finish",
+                  inputSchema: { type: "object" as const, properties: {} },
+                },
+                {
+                  name: "cancel",
+                  description: "Legacy cancel",
+                  inputSchema: { type: "object" as const, properties: {} },
+                },
+              ],
+            }),
+          callTool: () => {
+            resolveLegacyExit(variant);
+            return Promise.resolve({
+              content: [{ type: "text" as const, text: "done" }],
+            });
+          },
+        };
+        const regLegacy = new SessionRegistry({
+          stateDir,
+          runHost: makeFakeRunHost([], "run-legacy-unconfirmed"),
+          graceMs: 120,
+          resolveTarget: (x) => Promise.resolve(x),
+          startManagedApp: () => legacyApp,
+          createDownstreamClient: () => Promise.resolve(legacyClient),
+        });
+        const sl = await regLegacy.openSession({
+          target: FAKE_INPUT_CID,
+          swarm: "local",
+          openBrowser: false,
+        });
+        await expect(
+          regLegacy.closeSession({
+            sessionId: sl.session.sessionId,
+            save: true,
+          }),
+        ).rejects.toMatchObject({ code: "SESSION_SAVE_UNCONFIRMED" });
+        await regLegacy.shutdown();
+      }
+
+      // CLI-origin session with downstream close tool exits cleanly when unregistered
+      let cliCloseToolCalled = false;
+      const cliDownstream = {
+        ...activeClient.client,
+        callTool: () => {
+          cliCloseToolCalled = true;
+          return Promise.resolve({
+            content: [{ type: "text" as const, text: "closed" }],
+            structuredContent: { status: "closed", bundleCid: FAKE_SAVED_CID },
+          });
+        },
+      };
+      const regCli = new SessionRegistry({
+        stateDir,
+        graceMs: 200,
+        createDownstreamClient: () => Promise.resolve(cliDownstream),
+      });
+      const cliSess = await regCli.registerCliSession({
+        mode: "open",
+        appCid: FAKE_APP_CID,
+        bundleCid: FAKE_INPUT_CID,
+        mcpUrl: "http://127.0.0.1:0/mcp",
+      });
+      await regCli.inspectSession(cliSess.sessionId);
+      const cliClosing = regCli.closeSession({ sessionId: cliSess.sessionId });
+      await new Promise((r) => setTimeout(r, 15));
+      await regCli.unregisterCliSession(cliSess.sessionId, {
+        saved: true,
+        outputCid: FAKE_SAVED_CID,
+      });
+      const cliClosed = await cliClosing;
+      expect(cliCloseToolCalled).toBe(true);
+      expect(cliClosed.outputCid).toBe(FAKE_SAVED_CID);
+      await regCli.shutdown();
+
+      // 6. createContext saveOpenDraft/getOpenDraft/clearOpenDraft validation & malformed-response guards
+      let nextResponse: { value?: unknown; error?: string } = {};
+      const customEmitter = new EventEmitter();
+      const customPort: Port = {
+        send(frame, cb) {
+          cb(null);
+          const req = frame as Request;
+          queueMicrotask(() => {
+            let reply: Reply;
+            if (req.operation === "handshake") {
+              reply = {
+                version: 1,
+                id: req.id,
+                result: {
+                  abiVersion: 1,
+                  appCid: FAKE_APP_CID,
+                  capabilities: ["channels", "open-session"],
+                },
+              };
+            } else if (nextResponse.error !== undefined) {
+              reply = { version: 1, id: req.id, error: nextResponse.error };
+            } else {
+              reply = { version: 1, id: req.id, result: nextResponse.value };
+            }
+            customEmitter.emit("message", reply);
+          });
+        },
+        on(event, listener) {
+          customEmitter.on(event, listener);
+        },
+        off(event, listener) {
+          customEmitter.off(event, listener);
+        },
+      };
+
+      const customCtx = createContext(customPort);
+      await customCtx.initialize();
+      const ctx = customCtx.context;
+
+      // saveOpenDraft argument guards
+      await expect(
+        ctx.saveOpenDraft!({
+          baseCid: "",
+          draftCid: FAKE_DRAFT_CID,
+          revision: 0,
+        }),
+      ).rejects.toThrow("non-empty baseCid");
+      await expect(
+        ctx.saveOpenDraft!({
+          baseCid: FAKE_INPUT_CID,
+          draftCid: "",
+          revision: 0,
+        }),
+      ).rejects.toThrow("non-empty baseCid");
+      await expect(
+        ctx.saveOpenDraft!({
+          baseCid: FAKE_INPUT_CID,
+          draftCid: FAKE_DRAFT_CID,
+          revision: -1,
+        }),
+      ).rejects.toThrow("non-empty baseCid");
+      await expect(
+        ctx.saveOpenDraft!({
+          baseCid: FAKE_INPUT_CID,
+          draftCid: FAKE_DRAFT_CID,
+          revision: 1.5,
+        }),
+      ).rejects.toThrow("non-empty baseCid");
+
+      // saveOpenDraft RPC error & malformed response guards
+      nextResponse = { error: "save-rpc-failed" };
+      await expect(
+        ctx.saveOpenDraft!({
+          baseCid: FAKE_INPUT_CID,
+          draftCid: FAKE_DRAFT_CID,
+          revision: 1,
+        }),
+      ).rejects.toThrow("save-rpc-failed");
+      for (const badVal of [
+        null,
+        [],
+        { status: "bad" },
+        { status: "saved", draftPath: "" },
+      ]) {
+        nextResponse = { value: badVal };
+        await expect(
+          ctx.saveOpenDraft!({
+            baseCid: FAKE_INPUT_CID,
+            draftCid: FAKE_DRAFT_CID,
+            revision: 1,
+          }),
+        ).rejects.toThrow("Invalid saveOpenDraft response");
+      }
+
+      // getOpenDraft RPC error, undefined, and malformed response guards
+      nextResponse = { error: "get-rpc-failed" };
+      await expect(ctx.getOpenDraft!()).rejects.toThrow("get-rpc-failed");
+      nextResponse = { value: undefined };
+      expect(await ctx.getOpenDraft!()).toBeNull();
+      for (const badVal of [
+        "not-object",
+        [],
+        { baseCid: FAKE_INPUT_CID },
+        { baseCid: FAKE_INPUT_CID, draftCid: FAKE_DRAFT_CID },
+        {
+          baseCid: FAKE_INPUT_CID,
+          draftCid: FAKE_DRAFT_CID,
+          remoteCid: FAKE_INPUT_CID,
+        },
+      ]) {
+        nextResponse = { value: badVal };
+        await expect(ctx.getOpenDraft!()).rejects.toThrow(
+          "Invalid getOpenDraft response",
+        );
+      }
+
+      // clearOpenDraft RPC error guard
+      nextResponse = { error: "clear-rpc-failed" };
+      await expect(ctx.clearOpenDraft!()).rejects.toThrow("clear-rpc-failed");
+      customCtx.close();
+
+      // ContextHandler open-draft guards when callbacks are absent or args are invalid
+      const bareHandler = new ContextHandler({
+        store: {} as IpfsStore,
+        owner: {} as Ownership,
+        output: {} as OutputSpace,
+        appCid: FAKE_APP_CID,
+      });
+      const sig = new AbortController().signal;
+      await expect(
+        bareHandler.handle("saveOpenDraft", {}, sig),
+      ).rejects.toThrow("does not support open draft persistence");
+      expect(await bareHandler.handle("getOpenDraft", null, sig)).toBeNull();
+      expect(await bareHandler.handle("clearOpenDraft", null, sig)).toBeNull();
+
+      const validDraftHandler = new ContextHandler({
+        store: {} as IpfsStore,
+        owner: {} as Ownership,
+        output: {} as OutputSpace,
+        appCid: FAKE_APP_CID,
+        saveOpenDraft: () =>
+          Promise.resolve({
+            status: "saved",
+            draftPath: "ipab://local/.ipab/drafts/x",
+          }),
+      });
+      for (const badArgs of [
+        { baseCid: "", draftCid: FAKE_DRAFT_CID, revision: 0 },
+        { baseCid: FAKE_INPUT_CID, draftCid: "", revision: 0 },
+        { baseCid: FAKE_INPUT_CID, draftCid: FAKE_DRAFT_CID, revision: -1 },
+        { baseCid: FAKE_INPUT_CID, draftCid: FAKE_DRAFT_CID, revision: 1.5 },
+      ]) {
+        await expect(
+          validDraftHandler.handle("saveOpenDraft", badArgs, sig),
+        ).rejects.toThrow("non-empty baseCid");
+      }
+
+      // createContext handshake response validation guards
+      for (const badHandshake of [
+        null,
+        { abiVersion: 99, appCid: FAKE_APP_CID, capabilities: [] },
+        { abiVersion: 1, appCid: "", capabilities: [] },
+        { abiVersion: 1, appCid: FAKE_APP_CID, capabilities: "not-array" },
+        { abiVersion: 1, appCid: FAKE_APP_CID, capabilities: [123] },
+      ]) {
+        const em = new EventEmitter();
+        const p: Port = {
+          send(frame, cb) {
+            cb(null);
+            const req = frame as Request;
+            queueMicrotask(() => {
+              em.emit("message", {
+                version: 1,
+                id: req.id,
+                result: badHandshake,
+              });
+            });
+          },
+          on(e, l) {
+            em.on(e, l);
+          },
+          off(e, l) {
+            em.off(e, l);
+          },
+        };
+        const badCtx = createContext(p);
+        await expect(badCtx.initialize()).rejects.toThrow();
+        badCtx.close();
+      }
+
+      // 7. diagnostics-journal oversized entry truncation and write failure diagnostics
+      const longStr = "x".repeat(3000);
+      const big1 = recordDiagnosticEvent(stateDir, {
+        observedAt: new Date().toISOString(),
+        source: "daemon-hub",
+        swarm: {
+          alias: "a",
+          url: "http://127.0.0.1:8787",
+          owner: "o",
+          swarmId: "s",
+        },
+        operation: "fs.mutate",
+        status: "failed",
+        path: `dir/${longStr}`,
+        expectedCid: null,
+        actualCid: null,
+        seq: 1,
+        headCid: null,
+        code: "ERR",
+        message: longStr,
+        mergeEvidence: "explicit",
+      });
+      expect(big1?.mergeEvidence).toBe("explicit");
+      const big2 = recordDiagnosticEvent(stateDir, {
+        observedAt: new Date().toISOString(),
+        source: "daemon-hub",
+        swarm: {
+          alias: null,
+          url: "http://127.0.0.1:8787",
+          owner: "o",
+          swarmId: null,
+        },
+        operation: "fs.mutate",
+        status: "failed",
+        path: null,
+        expectedCid: null,
+        actualCid: null,
+        seq: null,
+        headCid: null,
+        code: null,
+        message: "m".repeat(4000),
+      });
+      expect(big2?.path).toBeNull();
+      const blockerFile = join(workDir, "not-a-dir");
+      await writeFile(blockerFile, "file");
+      const diagMessages: string[] = [];
+      expect(
+        recordDiagnosticEvent(
+          blockerFile,
+          {
+            observedAt: new Date().toISOString(),
+            source: "daemon-hub",
+            swarm: { alias: null, url: null, owner: null, swarmId: null },
+            operation: "fs.mutate",
+            status: "failed",
+            path: null,
+            expectedCid: null,
+            actualCid: null,
+            seq: null,
+            headCid: null,
+            code: null,
+            message: "fail",
+          },
+          { onDiagnostic: (m) => diagMessages.push(m) },
+        ),
+      ).toBeNull();
+      expect(diagMessages.length).toBeGreaterThan(0);
+
+      await reg.shutdown();
     });
   },
 );

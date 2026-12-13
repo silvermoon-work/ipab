@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import { readFileSync } from "node:fs";
 import { act, createElement } from "react";
 import { createRoot, hydrateRoot, type Root } from "react-dom/client";
 import { renderToString } from "react-dom/server";
@@ -183,6 +184,58 @@ function fakeViewerRuntime(
 }
 
 describe("TemplateViewer browser UI", { tags: ["unit"] }, () => {
+  it.each(["light", "dark"] as const)(
+    "applies the %s host palette and updates computed theme styles",
+    async (initialTheme) => {
+      const stylesheet = document.createElement("style");
+      stylesheet.textContent = readFileSync("src/web/style.css", "utf8");
+      document.head.append(stylesheet);
+      try {
+        const container = document.createElement("div");
+        document.body.append(container);
+        const harness = fakeViewerRuntime(fixture, { theme: initialTheme });
+        await act(async () => {
+          disposeView =
+            mountTemplateView(container, harness.runtime) || undefined;
+          await Promise.resolve();
+        });
+
+        const shell = container.querySelector(".mcp-template-shell")!;
+        const palettes = {
+          light: {
+            background: "#f6f7f9",
+            surface: "#ffffff",
+            text: "#161b22",
+          },
+          dark: {
+            background: "#0d1117",
+            surface: "#161b22",
+            text: "#e6edf3",
+          },
+        };
+        for (const theme of [
+          initialTheme,
+          initialTheme === "light" ? "dark" : "light",
+          initialTheme,
+        ] as const) {
+          act(() => {
+            harness.emitHostContext({ theme });
+          });
+          const style = getComputedStyle(shell);
+          // jsdom resolves custom properties but not var() in color values.
+          expect({
+            background: style.getPropertyValue("--tv-bg"),
+            surface: style.getPropertyValue("--tv-surface"),
+            text: style.getPropertyValue("--tv-text"),
+          }).toEqual(palettes[theme]);
+          expect(style.colorScheme).toBe(theme);
+        }
+      } finally {
+        stylesheet.remove();
+      }
+    },
+  );
+
   it("mounts via ViewerViewMount and reacts to state and hostContext updates", async () => {
     const container = document.createElement("div");
     document.body.append(container);

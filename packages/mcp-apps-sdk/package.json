@@ -1,6 +1,6 @@
 {
   "name": "@ipab/mcp-apps-sdk",
-  "version": "0.1.0-rc.0",
+  "version": "0.1.0-rc.1",
   "private": false,
   "description": "Layer 1 zero-port MCP Apps SDK and pure browser view client for IPAB applications.",
   "type": "module",

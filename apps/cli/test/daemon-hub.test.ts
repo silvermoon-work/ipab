@@ -13,10 +13,12 @@ import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/
 import { afterEach, describe, expect, it } from "vitest";
 import { encodeSchema } from "@ipab/bundle";
 import { initHub, startHubServer } from "@ipab/hub";
+import { HubError } from "@ipab/hub-protocol";
 import { runCli, type IO } from "../src/cli.js";
 import { LOCAL_SWARM_URL } from "../src/config.js";
 import { createDaemonApiHandler, DaemonService } from "../src/daemon-api.js";
 import { DaemonClient } from "../src/daemon-client.js";
+import { wrapHubError } from "../src/daemon-hub.js";
 import { createDaemonMcpHandler, DaemonMcpServer } from "../src/daemon-mcp.js";
 import { serveDaemon, type DaemonClientEndpointInfo } from "../src/daemon.js";
 import {
@@ -1876,7 +1878,29 @@ describe(
         builtinDefault: false,
       });
 
-      // 5. Replacing without --replace fails, with --replace succeeds.
+      // 5. Idempotent set with same appCid succeeds, non-App CID fails, and replacing requires --replace.
+      const setSame = await cli([
+        "binding",
+        "set",
+        note.schema,
+        app1,
+        "--swarm",
+        "team",
+        "--json",
+      ]);
+      expect(setSame.code).toBe(0);
+
+      const setNonApp = await cli([
+        "binding",
+        "set",
+        note.schema,
+        note.root,
+        "--swarm",
+        "team",
+      ]);
+      expect(setNonApp.code).not.toBe(0);
+      expect(setNonApp.err).toContain("App Bundle CID");
+
       const setConflict = await cli([
         "binding",
         "set",
@@ -1887,6 +1911,52 @@ describe(
       ]);
       expect(setConflict.code).not.toBe(0);
       expect(setConflict.err).toContain("--replace");
+
+      // Multi-swarm batch binding (--swarm team --swarm local)
+      const setBatch = await cli([
+        "binding",
+        "set",
+        note.schema,
+        app2,
+        "--replace",
+        "--swarm",
+        "team",
+        "--swarm",
+        "local",
+        "--json",
+      ]);
+      expect(setBatch.code).toBe(0);
+
+      // Multi-swarm batch failure (both hub-first and local-first without --replace)
+      const failBatchHubFirst = await cli([
+        "binding",
+        "set",
+        note.schema,
+        app1,
+        "--swarm",
+        "team",
+        "--swarm",
+        "local",
+      ]);
+      expect(failBatchHubFirst.code).not.toBe(0);
+      expect(failBatchHubFirst.err).toContain(
+        "Multiple Swarm edits are not atomic",
+      );
+
+      const failBatchLocalFirst = await cli([
+        "binding",
+        "set",
+        note.schema,
+        app1,
+        "--swarm",
+        "local",
+        "--swarm",
+        "team",
+      ]);
+      expect(failBatchLocalFirst.code).not.toBe(0);
+      expect(failBatchLocalFirst.err).toContain(
+        "Multiple Swarm edits are not atomic",
+      );
 
       const setReplace = await cli([
         "binding",
@@ -1904,7 +1974,7 @@ describe(
       };
       expect(setReplaceJson.swarms[0]?.association.appCid).toBe(app2);
 
-      // 6. Remove binding on Remote Hub Swarm.
+      // 6. Remove binding on Remote Hub Swarm, then repeat rm & resolve (NOT_FOUND paths).
       const rm1 = await cli([
         "binding",
         "rm",
@@ -1914,6 +1984,15 @@ describe(
         "--json",
       ]);
       expect(rm1.code).toBe(0);
+
+      const rmAgain = await cli([
+        "binding",
+        "rm",
+        note.schema,
+        "--swarm",
+        "team",
+      ]);
+      expect(rmAgain.code).not.toBe(0);
 
       const list2 = await cli(["binding", "list", "--swarm", "team", "--json"]);
       expect(list2.code).toBe(0);
@@ -2020,6 +2099,481 @@ describe(
       expect(detail.session.error).toBeNull();
       expect(detail.session.outputCid).toBeNull();
       expect(detail.session.saved).toBe(false);
+    }, 30_000);
+
+    it("covers wrapHubError PATH_CONFLICT enrichment and non-conflict HubError branches", () => {
+      // 1. Multiple conflicts with missing/non-string fields and explicit nulls + string seq + no headCid
+      let caught: unknown;
+      try {
+        wrapHubError(
+          new HubError(409, "PATH_CONFLICT", "conflict", {
+            seq: "12",
+            conflicts: [
+              {
+                path: 42,
+                expectedCid: 99,
+                actualCid: 100,
+                baseCid: 1,
+                oursCid: 2,
+                theirsCid: 3,
+              },
+              {
+                path: "notes/b",
+                expectedCid: "bafy-exp",
+                actualCid: "bafy-act",
+                baseCid: "bafy-base",
+                oursCid: "bafy-ours",
+                theirsCid: "bafy-theirs",
+              },
+            ],
+          }),
+        );
+      } catch (err) {
+        caught = err;
+      }
+      expect(caught).toBeInstanceOf(HostError);
+      expect((caught as HostError).code).toBe("PATH_CONFLICT");
+      expect((caught as HostError).exitCode).toBe(3);
+
+      // 2. Non-array conflicts + missing seq + headCid present
+      caught = undefined;
+      try {
+        wrapHubError(
+          new HubError(409, "PATH_CONFLICT", "conflict", {
+            headCid: "bafy-head",
+            conflicts: "not-an-array",
+          }),
+        );
+      } catch (err) {
+        caught = err;
+      }
+      expect(caught).toBeInstanceOf(HostError);
+      expect((caught as HostError).message).toContain("seq=?");
+
+      // 3. Single conflict with omitted baseCid/oursCid/theirsCid and undefined details
+      caught = undefined;
+      try {
+        wrapHubError(new HubError(409, "PATH_CONFLICT", "conflict"));
+      } catch (err) {
+        caught = err;
+      }
+      expect(caught).toBeInstanceOf(HostError);
+
+      // 4. Non-PATH_CONFLICT HubError and non-HubError pass-through
+      expect(() =>
+        wrapHubError(new HubError(403, "FORBIDDEN", "denied")),
+      ).toThrow(HostError);
+      expect(() =>
+        wrapHubError(new HubError(503, "HUB_UNAVAILABLE", "offline")),
+      ).toThrow(HostError);
+      expect(() => wrapHubError(new Error("raw-boom"))).toThrow("raw-boom");
+    });
+
+    it("records hub-cli diagnostic observations for succeeded, forbidden, and unavailable mutations", async () => {
+      const { initialized, hub, ownerEnv, memberEnv, memberState } =
+        await setupDaemonAndHub({
+          publishEndpoint: false,
+        });
+      const memberId = await accountIdentity(memberEnv, true);
+
+      const runWithEnv = async (args: string[], runEnv: NodeJS.ProcessEnv) => {
+        const out: string[] = [];
+        const err: string[] = [];
+        const io: IO = {
+          out: (t) => out.push(t),
+          err: (t) => err.push(t),
+          tty: false,
+          confirm: () => Promise.resolve(false),
+        };
+        const code = await runCli(
+          ["--state-dir", memberState, ...args],
+          io,
+          runEnv,
+        );
+        return { code, out: out.join("\n"), err: err.join("\n") };
+      };
+
+      // 1. Succeeded mutation via hub-cli (swarm member set as Owner)
+      const ok = await runWithEnv(
+        [
+          "swarm",
+          "member",
+          "set",
+          memberId.publicKey,
+          "--permissions",
+          "read",
+          "--url",
+          hub.url,
+          "--owner",
+          initialized.owner,
+          "--json",
+        ],
+        ownerEnv,
+      );
+      expect(ok.code).toBe(0);
+
+      // 2. Forbidden (403) mutation via hub-cli (non-Owner calling owner-only member set)
+      const denied = await runWithEnv(
+        [
+          "swarm",
+          "member",
+          "set",
+          memberId.publicKey,
+          "--permissions",
+          "read,write",
+          "--url",
+          hub.url,
+          "--owner",
+          initialized.owner,
+        ],
+        memberEnv,
+      );
+      expect(denied.code).not.toBe(0);
+
+      // 3. Unavailable Hub mutation via hub-cli (direct --url pointing to closed port)
+      const dead = await runWithEnv(
+        [
+          "swarm",
+          "member",
+          "set",
+          memberId.publicKey,
+          "--permissions",
+          "read",
+          "--url",
+          "http://127.0.0.1:1",
+          "--owner",
+          initialized.owner,
+        ],
+        ownerEnv,
+      );
+      expect(dead.code).not.toBe(0);
+
+      // 4. Invalid --url without --owner and --url combined with --swarm
+      const missingOwner = await runWithEnv(
+        ["swarm", "member", "list", "--url", hub.url],
+        ownerEnv,
+      );
+      expect(missingOwner.code).toBe(2);
+      const bothUrlAndSwarm = await runWithEnv(
+        [
+          "swarm",
+          "member",
+          "list",
+          "--url",
+          hub.url,
+          "--owner",
+          initialized.owner,
+          "--swarm",
+          "team",
+        ],
+        ownerEnv,
+      );
+      expect(bothUrlAndSwarm.code).toBe(2);
+    }, 30_000);
+
+    it("exercises real DaemonService open-draft IPC handlers (saveOpenDraft guards, getOpenDraft, clearOpenDraft, and Hub-only binding validation)", async () => {
+      const { initialized, hub, service, client } = await setupDaemonAndHub({
+        publishEndpoint: false,
+      });
+      const joined = await client.swarms.hubJoin({
+        url: hub.url,
+        owner: initialized.owner,
+        name: "DraftAgent",
+        alias: "team",
+      });
+      await hub.engine.reviewJoinRequest(initialized.owner, {
+        requestId: joined.requestId,
+        decision: "approve",
+      });
+      await client.swarms.hubConnect({
+        url: hub.url,
+        owner: initialized.owner,
+        alias: "team",
+      });
+
+      const store = await service.getStore();
+      const noteSchema = {
+        type: "object",
+        properties: { title: { type: "string" } },
+        required: ["title"],
+      } as const;
+      const otherSchema = {
+        type: "object",
+        properties: { count: { type: "number" } },
+        required: ["count"],
+      } as const;
+      const note = await content(store, { title: "draft-base" }, noteSchema);
+      const other = await content(store, { count: 7 }, otherSchema);
+      await client.swarms.fsSet({
+        swarm: "local",
+        path: "notes/draft-doc",
+        cid: note.root,
+      });
+
+      const draftProbeAppSource = `
+        const inputCid = process.argv[2];
+        const unknownCid = ${JSON.stringify(other.root)};
+        async function main() {
+          await globalThis.ipab.beginOpenSession(inputCid);
+          // 1. Initially no draft
+          const d0 = await globalThis.ipab.getOpenDraft();
+          if (d0 !== null) throw new Error("expected null initial draft");
+
+          // 2. Invalid CIDs rejected
+          let invalidRejected = false;
+          try {
+            await globalThis.ipab.saveOpenDraft({
+              baseCid: "not-a-cid",
+              draftCid: "not-a-cid",
+              revision: 1,
+            });
+          } catch {
+            invalidRejected = true;
+          }
+          if (!invalidRejected) throw new Error("invalid CID was not rejected");
+
+          // 3. Unknown CID (not opened or derived in this session) rejected
+          let unknownRejected = false;
+          try {
+            await globalThis.ipab.saveOpenDraft({
+              baseCid: inputCid,
+              draftCid: unknownCid,
+              revision: 1,
+            });
+          } catch {
+            unknownRejected = true;
+          }
+          if (!unknownRejected) throw new Error("unknown CID was not rejected");
+
+          // 4. Derive a valid bundle and persist draft
+          const derivedCid = await globalThis.ipab.deriveBundle(inputCid, {
+            "entry.json": Buffer.from(JSON.stringify({ title: "draft-v1" })),
+          });
+          const saved = await globalThis.ipab.saveOpenDraft({
+            baseCid: inputCid,
+            draftCid: derivedCid,
+            revision: 1,
+          });
+          if (saved.status !== "saved") throw new Error("draft save failed");
+
+          // 5. getOpenDraft returns the persisted draft
+          const d1 = await globalThis.ipab.getOpenDraft();
+          if (!d1 || d1.draftCid !== derivedCid) {
+            throw new Error("getOpenDraft mismatch");
+          }
+
+          // 6. reportOpenSession with new confirmedCid + dirty:false auto-clears draft
+          await globalThis.ipab.reportOpenSession({
+            sequence: 1,
+            revision: 1,
+            status: "open",
+            inputCid,
+            confirmedCid: derivedCid,
+            dirty: false,
+            changedFromInput: true,
+          });
+          await new Promise((r) => setTimeout(r, 50));
+
+          // 7. clearOpenDraft on already-cleared target ignores PATH_NOT_FOUND cleanly
+          await globalThis.ipab.clearOpenDraft();
+
+          await globalThis.ipab.submitBundleResult(derivedCid);
+          const ch = await globalThis.ipab.openChannel("ipab.mcp", {
+            metadata: { lifecycle: { kind: "open-v1" } },
+          });
+          ch.onMessage(async (msg) => {
+            if (!msg || typeof msg !== "object" || msg.id === undefined) return;
+            if (msg.method === "initialize") {
+              await ch.send({
+                jsonrpc: "2.0",
+                id: msg.id,
+                result: {
+                  protocolVersion: "2025-03-26",
+                  capabilities: { tools: {} },
+                  serverInfo: { name: "draft-probe", version: "1.0.0" },
+                },
+              });
+            } else if (msg.method === "tools/list") {
+              await ch.send({ jsonrpc: "2.0", id: msg.id, result: { tools: [] } });
+            } else if (msg.method === "resources/list") {
+              await ch.send({ jsonrpc: "2.0", id: msg.id, result: { resources: [] } });
+              setTimeout(() => process.exit(0), 20);
+            }
+          });
+        }
+        main().catch((err) => {
+          console.error(err);
+          process.exit(1);
+        });
+      `;
+      const encodedDraftSchema = await encodeSchema(note.definition);
+      const probeAppCid = await app(
+        store,
+        draftProbeAppSource,
+        schemaCar(
+          [encodedDraftSchema.cid],
+          [{ cid: encodedDraftSchema.cid, bytes: encodedDraftSchema.bytes }],
+        ),
+      );
+
+      // Run against local Swarm target URI
+      const opened = await client.sessions.open({
+        target: "ipab://local/notes/draft-doc",
+        app: probeAppCid,
+        openBrowser: false,
+      });
+      const deadline = Date.now() + 10_000;
+      let detail = await client.sessions.inspect(opened.session.sessionId);
+      while (
+        detail.session.status !== "finished" &&
+        detail.session.status !== "crashed" &&
+        Date.now() < deadline
+      ) {
+        await new Promise((r) => setTimeout(r, 30));
+        detail = await client.sessions.inspect(opened.session.sessionId);
+      }
+      expect(detail.session.status).toBe("finished");
+
+      // Also exercise bare-CID draft target resolution (bundleCid branch in resolveOpenDraftTarget)
+      const openedCid = await client.sessions.open({
+        target: note.root,
+        app: probeAppCid,
+        openBrowser: false,
+        newSession: true,
+      });
+      let detailCid = await client.sessions.inspect(
+        openedCid.session.sessionId,
+      );
+      const deadline2 = Date.now() + 10_000;
+      while (
+        detailCid.session.status !== "finished" &&
+        detailCid.session.status !== "crashed" &&
+        Date.now() < deadline2
+      ) {
+        await new Promise((r) => setTimeout(r, 30));
+        detailCid = await client.sessions.inspect(openedCid.session.sessionId);
+      }
+      expect(detailCid.session.status).toBe("finished");
+
+      // Exercise Hub-only setBinding validation (appCid present on Hub, not in sourceStore)
+      await client.swarms.fsSet({
+        swarm: "team",
+        path: "apps/hub-only",
+        cid: probeAppCid,
+      });
+      await client.swarms.fsSet({
+        swarm: "team",
+        path: "notes/hub-only-note",
+        cid: note.root,
+      });
+      const hubMgr = (
+        service as unknown as {
+          hubManager: {
+            listBindings: (
+              ref: string,
+              opts?: { refresh?: boolean; signal?: AbortSignal },
+            ) => Promise<{ items: unknown[]; alias: string }>;
+            resolveBinding: (
+              ref: string,
+              schemaCid: string,
+              opts?: { refresh?: boolean; signal?: AbortSignal },
+            ) => Promise<unknown>;
+            setBinding: (
+              ref: string,
+              params: {
+                schemaCid: string;
+                appCid: string;
+                replace?: boolean;
+                signal?: AbortSignal;
+              },
+            ) => Promise<unknown>;
+            removeBinding: (
+              ref: string,
+              params: { schemaCid: string; signal?: AbortSignal },
+            ) => Promise<unknown>;
+          };
+        }
+      ).hubManager;
+      const sig = new AbortController().signal;
+      await expect(
+        hubMgr.setBinding("team", {
+          schemaCid: note.schema,
+          appCid: note.root,
+          signal: sig,
+        }),
+      ).rejects.toThrow("App Bundle CID");
+      const bound = await hubMgr.setBinding("team", {
+        schemaCid: note.schema,
+        appCid: probeAppCid,
+        signal: sig,
+      });
+      expect(bound).toMatchObject({
+        schemaCid: note.schema,
+        appCid: probeAppCid,
+      });
+      await client.swarms.fsSet({
+        swarm: "team",
+        path: ".ipab/bindings/not-a-cid-entry",
+        cid: note.root,
+      });
+      const listed = await hubMgr.listBindings("team", {
+        refresh: true,
+        signal: sig,
+      });
+      expect(listed.items).toHaveLength(1);
+      expect(
+        await hubMgr.resolveBinding("team", note.schema, {
+          refresh: true,
+          signal: sig,
+        }),
+      ).toMatchObject({ schemaCid: note.schema, appCid: probeAppCid });
+      await hubMgr.removeBinding("team", {
+        schemaCid: note.schema,
+        signal: sig,
+      });
+      expect(
+        await hubMgr.resolveBinding("team", note.schema, {
+          refresh: true,
+          signal: sig,
+        }),
+      ).toBeUndefined();
+
+      // Also exercise local directory snapshot draft target resolution (normalizeLocalPathForDraft)
+      const localDocDir = await mkdtemp(join(tmpdir(), "ipab-local-draft-"));
+      cleanups.push(() => rm(localDocDir, { recursive: true, force: true }));
+      await writeFile(
+        join(localDocDir, ".bundle.yaml"),
+        "title: Local\ndescription: Local\nentry: entry.json\ntype: type.json\n",
+      );
+      await writeFile(
+        join(localDocDir, "type.json"),
+        JSON.stringify(note.definition),
+      );
+      await writeFile(
+        join(localDocDir, "entry.json"),
+        JSON.stringify({ title: "local-draft" }),
+      );
+      const openedLocal = await client.sessions.open({
+        target: localDocDir,
+        app: probeAppCid,
+        openBrowser: false,
+        newSession: true,
+      });
+      let detailLocal = await client.sessions.inspect(
+        openedLocal.session.sessionId,
+      );
+      const deadline3 = Date.now() + 10_000;
+      while (
+        detailLocal.session.status !== "finished" &&
+        detailLocal.session.status !== "crashed" &&
+        Date.now() < deadline3
+      ) {
+        await new Promise((r) => setTimeout(r, 30));
+        detailLocal = await client.sessions.inspect(
+          openedLocal.session.sessionId,
+        );
+      }
+      expect(detailLocal.session.status).toBe("finished");
     }, 30_000);
   },
 );

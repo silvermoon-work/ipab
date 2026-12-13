@@ -28,8 +28,15 @@ import { createDaemonMcpHandler, DaemonMcpServer } from "../src/daemon-mcp.js";
 import { MCP_APPS_MIME_TYPE } from "../src/daemon-mcp-shell.js";
 import {
   createKernelChannelTransport,
+  SessionRegistry,
   type ManagedDaemonApp,
 } from "../src/daemon-session-registry.js";
+import {
+  buildStaticAssetCsp,
+  handleStaticAssetRequest,
+  mimeTypeForAssetPath,
+  normalizeRelativeAssetPath,
+} from "../src/daemon-static-assets.js";
 import { serveDaemon, type DaemonClientEndpointInfo } from "../src/daemon.js";
 import { encodeUnixfsDirectory } from "../src/unixfs-tree.js";
 import { FAKE_BUNDLE_CID } from "./daemon-mcp-harness.js";
@@ -744,7 +751,7 @@ describe(
                 {
                   uri: "ui://app-a/main",
                   name: "Main",
-                  assetEntry: "main.html",
+                  assetEntry: "resources/mcp/main.html",
                   html: "<!doctype html><body>app-a-main</body>",
                 },
                 {
@@ -818,6 +825,14 @@ describe(
         `http://127.0.0.1:${String(port)}/ui/r/${appAMcpCid}/main.html`,
       );
       expect("webUrl" in scOpenA).toBe(true);
+      const mainFrame = await sendRawHttp({
+        port,
+        method: "GET",
+        path: new URL(scOpenA.frameUrl!).pathname,
+        headers: { host: `127.0.0.1:${String(port)}` },
+      });
+      expect(mainFrame.status).toBe(200);
+      expect(mainFrame.body).toContain("app-a-main");
 
       const viewADetail = await client.callTool({
         name: "session_view",
@@ -1916,6 +1931,338 @@ describe(
       expect(registry.resolveViewFramePath(registered.sessionId)).toBe(
         `/ui/r/${assetsCid}/viewer.html`,
       );
+    });
+
+    it("normalizes bundle-relative resources/mcp/ assetEntry prefixes onto /ui/r/<assetsBundleCid>/", async () => {
+      const h = await startStaticAssetHarness();
+      const mcpDir = await putUnixfsTree(h.store, {
+        "viewer.html": "<!doctype html><body>PREFIXED-VIEWER</body>",
+      });
+      const resDir = await encodeUnixfsDirectory([
+        { Name: "mcp", Hash: mcpDir.cid, Tsize: mcpDir.bytesLength },
+      ]);
+      await h.store.put(resDir.cid, resDir.bytes);
+      const appDir = await encodeUnixfsDirectory([
+        {
+          Name: "resources",
+          Hash: resDir.cid,
+          Tsize: resDir.bytes.byteLength,
+        },
+      ]);
+      await h.store.put(appDir.cid, appDir.bytes);
+      const appCid = appDir.cid.toV1().toString();
+      const assetsCid = mcpDir.cid.toV1().toString();
+
+      h.installMockAppQueue(
+        new Map([
+          [
+            appCid,
+            () =>
+              createMockChannelApp([
+                {
+                  uri: "ui://prefixed/viewer",
+                  name: "Viewer",
+                  assetEntry: "resources/mcp/viewer.html",
+                  html: "<!doctype html><body>INLINE-FALLBACK</body>",
+                },
+              ]),
+          ],
+        ]),
+      );
+
+      const opened = await h.service.sessionRegistry.execSession({
+        app: appCid,
+      });
+      const framePath = h.service.sessionRegistry.resolveViewFramePath(
+        opened.session.sessionId,
+        "ui://prefixed/viewer",
+      );
+      expect(framePath).toBe(`/ui/r/${assetsCid}/viewer.html`);
+
+      const assetRes = await sendRawHttp({
+        port: h.endpoint.port,
+        method: "GET",
+        path: framePath!,
+        headers: { host: `127.0.0.1:${String(h.endpoint.port)}` },
+      });
+      expect(assetRes.status).toBe(200);
+      expect(assetRes.body).toContain("PREFIXED-VIEWER");
+    });
+
+    it("covers static asset path/MIME/CSP helpers and handleStaticAssetRequest edge branches", async () => {
+      // normalizeRelativeAssetPath guards
+      expect(normalizeRelativeAssetPath("")).toBeNull();
+      expect(normalizeRelativeAssetPath(123)).toBeNull();
+      expect(normalizeRelativeAssetPath("a\x00b")).toBeNull();
+      expect(normalizeRelativeAssetPath("a\\b.html")).toBeNull();
+      expect(normalizeRelativeAssetPath("/abs.html")).toBeNull();
+      expect(normalizeRelativeAssetPath("a/../b.html")).toBeNull();
+      expect(normalizeRelativeAssetPath("././")).toBeNull();
+      expect(normalizeRelativeAssetPath("./sub//index.html")).toBe(
+        "sub/index.html",
+      );
+
+      // mimeTypeForAssetPath guards
+      expect(mimeTypeForAssetPath("LICENSE")).toBe("application/octet-stream");
+      expect(mimeTypeForAssetPath("dir/.hidden")).toBe(
+        "application/octet-stream",
+      );
+      expect(mimeTypeForAssetPath("file.unknownext")).toBe(
+        "application/octet-stream",
+      );
+      expect(mimeTypeForAssetPath("dir/app.wasm")).toBe("application/wasm");
+
+      // buildStaticAssetCsp guards
+      expect(buildStaticAssetCsp(undefined)).toContain("connect-src 'none'");
+      expect(buildStaticAssetCsp(4321, "localhost:4321")).toContain(
+        "http://localhost:4321",
+      );
+      expect(buildStaticAssetCsp(4321, "127.0.0.1:4321")).toContain(
+        "http://127.0.0.1:4321",
+      );
+
+      // Direct handleStaticAssetRequest edge cases with mock IncomingMessage / ServerResponse
+      const tempDir = await mkdtemp(join(TEST_WORK_ROOT, "static-unit-"));
+      try {
+        const reg = new SessionRegistry({ stateDir: tempDir });
+        const invoke = async (req: {
+          url?: string;
+          method?: string;
+          headers?: Record<string, string>;
+          localPort?: number;
+        }) => {
+          let statusCode = 0;
+          let headers: Record<string, string> = {};
+          let body = "";
+          const res = {
+            writeHead(code: number, hdrs?: Record<string, string>) {
+              statusCode = code;
+              headers = hdrs ?? {};
+              return res;
+            },
+            end(chunk?: string | Uint8Array) {
+              if (chunk !== undefined) {
+                body =
+                  typeof chunk === "string"
+                    ? chunk
+                    : Buffer.from(chunk).toString("utf8");
+              }
+              return res;
+            },
+          };
+          const handled = await handleStaticAssetRequest(
+            {
+              url: req.url,
+              method: req.method,
+              headers: req.headers ?? {},
+              socket: { localPort: req.localPort },
+            } as unknown as Parameters<typeof handleStaticAssetRequest>[0],
+            res as unknown as Parameters<typeof handleStaticAssetRequest>[1],
+            reg,
+            { getPort: () => req.localPort ?? null },
+          );
+          return { handled, statusCode, headers, body };
+        };
+
+        expect((await invoke({ url: "/other/path" })).handled).toBe(false);
+        expect((await invoke({})).handled).toBe(false);
+        expect(
+          (
+            await invoke({
+              url: "/ui/r/",
+              method: "GET",
+              headers: {},
+              localPort: 8080,
+            })
+          ).statusCode,
+        ).toBe(403);
+        expect(
+          (
+            await invoke({
+              url: "/ui/r/",
+              headers: { host: "127.0.0.1:8080" },
+              localPort: 8080,
+            })
+          ).statusCode,
+        ).toBe(404);
+        expect(
+          (
+            await invoke({
+              url: "/ui/r//a.html",
+              headers: { host: "127.0.0.1:8080" },
+              localPort: 8080,
+            })
+          ).statusCode,
+        ).toBe(404);
+        expect(
+          (
+            await invoke({
+              url: "/ui/r/%E0%A4%A/a.html",
+              headers: { host: "127.0.0.1:8080" },
+              localPort: 8080,
+            })
+          ).statusCode,
+        ).toBe(404);
+        expect(
+          (
+            await invoke({
+              url: "/ui/r/not-a-valid-cid/a.html",
+              headers: { host: "127.0.0.1:8080" },
+              localPort: 8080,
+            })
+          ).statusCode,
+        ).toBe(404);
+
+        // Active CID with bad trailing-slash percent encoding -> 400
+        const regWithActive = new SessionRegistry({
+          stateDir: tempDir,
+          runHost: {
+            resolveAppAssetsBundle: () =>
+              Promise.resolve({
+                assetsBundleCid: FAKE_BUNDLE_CID,
+                htmlEntries: ["index.html"],
+              }),
+            readAssetBundleFile: () => Promise.resolve({ kind: "not-found" }),
+            resolveOpenTarget: () => Promise.reject(new Error("unused")),
+            prepareRun: () => Promise.reject(new Error("unused")),
+            runIpc: () => Promise.reject(new Error("unused")),
+            finishRun: () => Promise.reject(new Error("unused")),
+            cancelRun: () => Promise.reject(new Error("unused")),
+          },
+        });
+        const regSession = await regWithActive.registerCliSession({
+          mode: "exec",
+          appCid: FAKE_BUNDLE_CID,
+        });
+        await regWithActive.ensureSessionReady(regSession.sessionId);
+        expect(regWithActive.hasActiveAssetBundleCid("invalid-cid")).toBe(
+          false,
+        );
+        expect(
+          await regWithActive.readActiveAssetBundleFile(
+            "invalid-cid",
+            "index.html",
+          ),
+        ).toEqual({ kind: "not-found" });
+        expect(
+          regWithActive.resolveViewFramePath("missing-session"),
+        ).toBeNull();
+        expect(
+          regWithActive.resolveViewFrameUrl(regSession.sessionId),
+        ).toBeNull();
+
+        const invokeActive = async (url: string) => {
+          let statusCode = 0;
+          const res = {
+            writeHead(code: number) {
+              statusCode = code;
+              return res;
+            },
+            end() {
+              return res;
+            },
+          };
+          await handleStaticAssetRequest(
+            {
+              url,
+              method: "GET",
+              headers: { host: "127.0.0.1:8080" },
+              socket: { localPort: 8080 },
+            } as unknown as Parameters<typeof handleStaticAssetRequest>[0],
+            res as unknown as Parameters<typeof handleStaticAssetRequest>[1],
+            regWithActive,
+            { getPort: () => 8080 },
+          );
+          return statusCode;
+        };
+        expect(
+          await invokeActive(`/ui/r/${FAKE_BUNDLE_CID}/bad%E0%A4%A/`),
+        ).toBe(400);
+        expect(await invokeActive(`/ui/r/${FAKE_BUNDLE_CID}/bad%E0%A4%A`)).toBe(
+          400,
+        );
+        expect(await invokeActive(`/ui/r/${FAKE_BUNDLE_CID}`)).toBe(307);
+
+        // No readAssetBundleFile on runHost -> returns not-found
+        expect(
+          await reg.readActiveAssetBundleFile(FAKE_BUNDLE_CID, "index.html"),
+        ).toEqual({ kind: "not-found" });
+
+        // Exercise DaemonService's real resolveAppAssetsBundleFromStore & readAssetBundleFileFromStore branches
+        const h2 = await startStaticAssetHarness();
+        const regAny = h2.service.sessionRegistry as unknown as {
+          runHost: {
+            resolveAppAssetsBundle: (appCid: string) => Promise<{
+              assetsBundleCid: string;
+              htmlEntries: string[];
+            } | null>;
+            readAssetBundleFile: (
+              cid: string,
+              relPath: string,
+              opts?: { maxBytes?: number; signal?: AbortSignal },
+            ) => Promise<{ kind: string; bytes?: Uint8Array }>;
+          };
+        };
+        expect(
+          await regAny.runHost.resolveAppAssetsBundle("bad-cid"),
+        ).toBeNull();
+        // resources/mcp is a file (not a directory) -> null
+        const fileMcpApp = await putUnixfsTree(h2.store, {
+          resources: { mcp: "not-a-dir" },
+        });
+        expect(
+          await regAny.runHost.resolveAppAssetsBundle(
+            fileMcpApp.cid.toV1().toString(),
+          ),
+        ).toBeNull();
+        // Nested directory with html + non-html files
+        const nestedApp = await putUnixfsTree(h2.store, {
+          resources: {
+            mcp: {
+              "index.html": "<html>root</html>",
+              "style.css": "body{}",
+              sub: {
+                "nested.html": "<html>nested-body-content</html>",
+              },
+            },
+          },
+        });
+        const resolvedNested = await regAny.runHost.resolveAppAssetsBundle(
+          nestedApp.cid.toV1().toString(),
+        );
+        expect(resolvedNested?.htmlEntries).toEqual([
+          "index.html",
+          "sub/nested.html",
+        ]);
+        const nestedCid = resolvedNested!.assetsBundleCid;
+        expect(
+          await regAny.runHost.readAssetBundleFile("bad-cid", "index.html"),
+        ).toEqual({ kind: "not-found" });
+        expect(
+          await regAny.runHost.readAssetBundleFile(nestedCid, "../escape"),
+        ).toEqual({ kind: "not-found" });
+        expect(
+          await regAny.runHost.readAssetBundleFile(nestedCid, "sub"),
+        ).toEqual({ kind: "directory" });
+        expect(
+          await regAny.runHost.readAssetBundleFile(
+            nestedCid,
+            "sub/nested.html",
+            {
+              maxBytes: 4,
+            },
+          ),
+        ).toMatchObject({ kind: "too-large" });
+        const abortCtrl = new AbortController();
+        abortCtrl.abort(new Error("aborted-read"));
+        await expect(
+          regAny.runHost.readAssetBundleFile(nestedCid, "index.html", {
+            signal: abortCtrl.signal,
+          }),
+        ).rejects.toThrow();
+      } finally {
+        await rm(tempDir, { recursive: true, force: true });
+      }
     });
   },
 );

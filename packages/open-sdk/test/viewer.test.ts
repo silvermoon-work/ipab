@@ -1,7 +1,10 @@
 import { describe, expect, expectTypeOf, it, vi } from "vitest";
 import { z } from "zod";
 import type { IpabChannel, JsonRpcMessage, VfsNode } from "@ipab/app-sdk";
-import { createIpabChannelTransport } from "@ipab/mcp-apps-sdk";
+import {
+  createEmbeddedViewRegistry,
+  createIpabChannelTransport,
+} from "@ipab/mcp-apps-sdk";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import * as editorEntry from "../src/editor/index.js";
 import * as rootEntry from "../src/index.js";
@@ -471,5 +474,35 @@ describe("runViewer read-only lifecycle", { tags: ["unit"] }, () => {
     expect(outcome).toEqual({ status: "aborted" });
     expect(host.submitted).toEqual([]);
     expect(host.cancelled).toHaveBeenCalled();
+  });
+
+  it("supports argv, metadata, embeddedViews, signal, and onDiagnostic options in runViewer", async () => {
+    const { serverChannel, clientChannel } = createChannelPair();
+    const host = createMockHostContext(serverChannel);
+    const controller = new AbortController();
+    const diagnostics: string[] = [];
+
+    const running = runViewer({
+      viewer: docViewer,
+      argv: [BUNDLE_CID],
+      context: host.context,
+      metadata: { viewerMode: "strict" },
+      embeddedViews: {
+        registry: createEmbeddedViewRegistry([]),
+      },
+      signal: controller.signal,
+      onDiagnostic: (msg) => diagnostics.push(msg),
+    });
+
+    const client = new Client({ name: "viewer-opts-client", version: "1.0.0" });
+    await client.connect(createIpabChannelTransport(clientChannel));
+    const { tools } = await client.listTools();
+    expect(tools.map((t) => t.name)).toContain("ipab_embedded_view_load");
+
+    await client.callTool({ name: "close", arguments: {} });
+    const outcome = await running;
+    expect(outcome).toEqual({ status: "closed", bundleCid: BUNDLE_CID });
+    expect(diagnostics).toEqual([]);
+    await client.close();
   });
 });

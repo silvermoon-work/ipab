@@ -319,5 +319,173 @@ describe(
       expect(fix.saveOpenTarget).not.toHaveBeenCalled();
       expect(fix.session.confirmedCid).toBe("bafy-cp-1");
     });
+
+    it("covers save unchanged via identical derived CID, missing saveOpenTarget guard, and draft restore/discard guards", async () => {
+      const typeCid = (await encodeSchema(noteType)).cid.toString();
+      const baseBytes = toBytes({ title: "v0", body: "hello" });
+
+      const makeOpen =
+        (
+          extra?: Readonly<
+            Record<string, { typeCid: string; bytes: Uint8Array }>
+          >,
+        ) =>
+        (cid: string) => {
+          const entry = extra?.[cid];
+          const bytes = entry?.bytes ?? baseBytes;
+          const resolvedTypeCid = entry?.typeCid ?? typeCid;
+          return Promise.resolve({
+            cid,
+            typeCid: resolvedTypeCid,
+            type: noteType,
+            manifest: {
+              title: "Note",
+              description: "Note",
+              entry: "entry.json",
+              type: "type.json",
+            },
+            files: ["entry.json", "type.json"],
+            readFile: () =>
+              Promise.resolve(
+                new ReadableStream<Uint8Array>({
+                  start(c) {
+                    c.enqueue(bytes);
+                    c.close();
+                  },
+                }),
+              ),
+            listDir: () => Promise.resolve([]),
+          });
+        };
+
+      // 1. Writable target without saveOpenTarget throws explicitly
+      const missingTargetSaveStorage: OpenStorage = {
+        open: makeOpen(),
+        save: () => Promise.resolve(INPUT_CID),
+        submit: vi.fn(() => Promise.resolve()),
+        getOpenTarget: () =>
+          Promise.resolve({
+            uri: "ipab://local/notes/no-save",
+            writable: true,
+            baseCid: INPUT_CID,
+          }),
+      };
+      const s1 = await createOpenSession({
+        editor: noteEditor,
+        bundleCid: INPUT_CID,
+        storage: missingTargetSaveStorage,
+      });
+      await expect(s1.save()).rejects.toThrow(
+        "does not support saving to target",
+      );
+      await expect(s1.restoreDraft()).rejects.toThrow("No pending draft");
+
+      // 2. Derived CID identical to confirmedCid/effectiveExpectCid returns unchanged (target & local)
+      const sameCidBytes = new Map<string, Uint8Array>([
+        [INPUT_CID, baseBytes],
+      ]);
+      const openFromMap = (cid: string) =>
+        makeOpen({
+          [cid]: { typeCid, bytes: sameCidBytes.get(cid) ?? baseBytes },
+        })(cid);
+      const sameCidStorage: OpenStorage = {
+        open: openFromMap,
+        save: ({ files }) => {
+          sameCidBytes.set(INPUT_CID, files["entry.json"]!);
+          return Promise.resolve(INPUT_CID);
+        },
+        submit: vi.fn(() => Promise.resolve()),
+        getOpenTarget: () =>
+          Promise.resolve({
+            uri: "ipab://local/notes/same-cid",
+            writable: true,
+            baseCid: INPUT_CID,
+          }),
+        saveOpenTarget: vi.fn(),
+      };
+      const s2 = await createOpenSession({
+        editor: noteEditor,
+        bundleCid: INPUT_CID,
+        storage: sameCidStorage,
+      });
+      await s2.apply("set_title", { title: "v1-same-cid" });
+      expect(await s2.save()).toEqual({
+        status: "unchanged",
+        bundleCid: INPUT_CID,
+        revision: 1,
+        uri: "ipab://local/notes/same-cid",
+      });
+
+      const localBytes = new Map<string, Uint8Array>([[INPUT_CID, baseBytes]]);
+      const localSameCidStorage: OpenStorage = {
+        open: (cid) =>
+          makeOpen({
+            [cid]: { typeCid, bytes: localBytes.get(cid) ?? baseBytes },
+          })(cid),
+        save: ({ files }) => {
+          localBytes.set(INPUT_CID, files["entry.json"]!);
+          return Promise.resolve(INPUT_CID);
+        },
+        submit: vi.fn(() => Promise.resolve()),
+      };
+      const s3 = await createOpenSession({
+        editor: noteEditor,
+        bundleCid: INPUT_CID,
+        storage: localSameCidStorage,
+      });
+      await s3.apply("set_title", { title: "v1-local-same" });
+      expect(await s3.save()).toEqual({
+        status: "unchanged",
+        bundleCid: INPUT_CID,
+        revision: 1,
+        uri: null,
+      });
+
+      // 3. Read-only session rejects restoreDraft; mismatched draft type throws; discardDraft works without clearOpenDraft
+      const roDraftStorage: OpenStorage = {
+        open: makeOpen(),
+        save: () => Promise.resolve(INPUT_CID),
+        submit: vi.fn(() => Promise.resolve()),
+        getOpenDraft: () =>
+          Promise.resolve({
+            baseCid: INPUT_CID,
+            draftCid: REMOTE_CID,
+            remoteCid: INPUT_CID,
+            updatedAt: "2026-12-13T00:00:00Z",
+          }),
+      };
+      const sRo = await createOpenSession({
+        editor: noteEditor,
+        bundleCid: INPUT_CID,
+        storage: roDraftStorage,
+        readOnly: true,
+      });
+      await expect(sRo.restoreDraft()).rejects.toThrow("Read-only session");
+      const afterDiscard = await sRo.discardDraft();
+      expect(afterDiscard.meta.pendingDraft).toBeNull();
+
+      const badDraftStorage: OpenStorage = {
+        open: makeOpen({
+          [REMOTE_CID]: { typeCid: "bafy-wrong-type", bytes: baseBytes },
+        }),
+        save: () => Promise.resolve(INPUT_CID),
+        submit: vi.fn(() => Promise.resolve()),
+        getOpenDraft: () =>
+          Promise.resolve({
+            baseCid: INPUT_CID,
+            draftCid: REMOTE_CID,
+            remoteCid: INPUT_CID,
+            updatedAt: "2026-12-13T00:00:00Z",
+          }),
+      };
+      const sBad = await createOpenSession({
+        editor: noteEditor,
+        bundleCid: INPUT_CID,
+        storage: badDraftStorage,
+      });
+      await expect(sBad.restoreDraft()).rejects.toThrow(
+        "Draft Bundle must match the original exact type",
+      );
+    });
   },
 );

@@ -1,6 +1,6 @@
 # @ipab/mcp-apps-sdk
 
-`0.1.0-rc.0` is prepared for the `rc` channel. Node >=22.20.0 is required.
+`0.1.0-rc.1` is prepared for the `rc` channel. Node >=22.20.0 is required.
 
 Layer 1 zero-port MCP Apps SDK and pure browser view client for IPAB
 applications. Built on top of Layer 0 [`@ipab/app-sdk`](../app-sdk/README.md),
@@ -21,6 +21,12 @@ pnpm add @ipab/mcp-apps-sdk @ipab/app-sdk
 
 Runtime dependencies include `@ipab/app-sdk`, `@modelcontextprotocol/sdk`, and
 `zod`.
+
+For static View hosting, set `assetEntry` to the HTML path inside the App
+Bundle, such as `resources/mcp/viewer.html`. The Daemon serves only the
+`resources/mcp` subtree at `/ui/r/<assetsBundleCid>/` and removes that prefix
+when resolving the frame URL. Older entries relative to that subtree remain
+supported.
 
 ## Exports
 

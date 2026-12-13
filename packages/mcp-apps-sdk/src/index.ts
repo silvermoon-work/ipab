@@ -1,5 +1,24 @@
 export { createAppAssetReader, normalizeAssetPath } from "./assets.js";
 export {
+  createEmbeddedViewRegistry,
+  createEmbeddedViewTool,
+  DEFAULT_EMBEDDED_VIEW_TOOL_NAME,
+  DEFAULT_MAX_EMBEDDED_VIEW_BYTES,
+  EMBEDDED_VIEW_CHILD_CSP,
+  EMBEDDED_VIEW_PROTOCOL,
+  injectEmbeddedViewCsp,
+  MAX_EMBEDDED_VIEW_BYTES_CAP,
+  normalizeEmbeddedViewEntry,
+  validateEmbeddedViewCid,
+  wrapEmbeddedViewModule,
+  type CreateEmbeddedViewToolOptions,
+  type EmbeddedViewEntry,
+  type EmbeddedViewMode,
+  type EmbeddedViewRegistry,
+  type EmbeddedViewRegistryOptions,
+  type NormalizedEmbeddedViewEntry,
+} from "./embedded-view.js";
+export {
   createMcpAppServer,
   defineMcpApp,
   hasMcpAppsUiCapability,

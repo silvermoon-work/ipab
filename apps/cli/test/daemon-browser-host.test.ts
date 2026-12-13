@@ -19,6 +19,7 @@ import { createDaemonApiHandler, DaemonService } from "../src/daemon-api.js";
 import {
   buildAppViewCsp,
   createDaemonBrowserHostHandler,
+  renderBrowserHostHtml,
   UI_RPC_HEADER_NAME,
   UI_SESSION_COOKIE_NAME,
 } from "../src/daemon-browser-host.js";
@@ -1497,6 +1498,7 @@ describe("Daemon Browser Host (Phase 3 TC-05, TC-06, TC-07)", () => {
           serverResources: {},
           updateModelContext: {},
           sizeChanged: {},
+          embeddedViews: { srcdoc: true },
         },
         hostContext: { theme: "light", displayMode: "fullscreen" },
       },
@@ -1914,3 +1916,89 @@ describe("Daemon Browser Host (Phase 3 TC-05, TC-06, TC-07)", () => {
     expect(savedPage.body).toContain(FAKE_BUNDLE_CID);
   });
 });
+
+describe(
+  "Daemon Browser Host embeddedViews capability and strict CSP",
+  { tags: ["unit"] },
+  () => {
+    it("advertises hostCapabilities.embeddedViews = { srcdoc: true } without loosening CSP or sandbox", () => {
+      const defaultCsp = buildAppViewCsp(undefined);
+      expect(defaultCsp).toContain("frame-src 'none'");
+      expect(defaultCsp).toContain("connect-src 'none'");
+      expect(defaultCsp).not.toContain("unsafe-eval");
+      expect(defaultCsp).not.toMatch(/script-src[^;]*blob:/);
+      expect(defaultCsp).not.toMatch(/frame-src[^;]*blob:/);
+
+      const html = renderBrowserHostHtml({
+        sessionId: "sess-embedded",
+        nonce: "test-nonce",
+        viewToken: "test-view-token",
+        mode: "exec",
+        status: "active",
+        target: null,
+        views: [{ uri: "ui://demo/main", name: "Main" }],
+        activeViewUri: "ui://demo/main",
+      });
+      expect(html).toContain('sandbox="allow-scripts allow-forms"');
+      expect(html).not.toContain("allow-same-origin");
+
+      const script = /<script nonce="test-nonce">([\s\S]*?)<\/script>/.exec(
+        html,
+      )?.[1];
+      expect(script).toBeTruthy();
+
+      const posted: unknown[] = [];
+      const listeners: Array<(event: unknown) => void> = [];
+      const frameMock = {
+        contentWindow: {
+          postMessage(msg: unknown) {
+            posted.push(msg);
+          },
+        },
+        style: { minHeight: "" },
+      };
+      runInNewContext(script!, {
+        URL,
+        Date,
+        setInterval: () => 1,
+        clearInterval: () => {},
+        HTMLButtonElement: class {},
+        document: {
+          visibilityState: "visible",
+          getElementById: (id: string) =>
+            id === "app-frame" ? frameMock : null,
+        },
+        fetch: vi.fn(),
+        window: {
+          location: { href: "http://127.0.0.1:4100/ui/sessions/sess-embedded" },
+          history: { replaceState: vi.fn() },
+          matchMedia: () => ({ matches: false }),
+          addEventListener(type: string, fn: (event: unknown) => void) {
+            if (type === "message") listeners.push(fn);
+          },
+        },
+      });
+
+      expect(listeners).toHaveLength(1);
+      listeners[0]!({
+        source: frameMock.contentWindow,
+        data: {
+          jsonrpc: "2.0",
+          id: 42,
+          method: "ui/initialize",
+          params: { protocolVersion: MCP_APPS_PROTOCOL_VERSION },
+        },
+      });
+      expect(posted).toHaveLength(1);
+      expect(posted[0]).toMatchObject({
+        jsonrpc: "2.0",
+        id: 42,
+        result: {
+          hostCapabilities: {
+            embeddedViews: { srcdoc: true },
+          },
+        },
+      });
+    });
+  },
+);

@@ -1,15 +1,31 @@
 import { getAppContext, type IpabAppContext } from "@ipab/app-sdk";
 import {
   createAppAssetReader as createLayer1AppAssetReader,
+  createEmbeddedViewRegistry,
+  createEmbeddedViewTool as createLayer1EmbeddedViewTool,
   createMcpAppServer as createLayer1McpAppServer,
+  DEFAULT_EMBEDDED_VIEW_TOOL_NAME,
+  DEFAULT_MAX_EMBEDDED_VIEW_BYTES,
+  EMBEDDED_VIEW_CHILD_CSP,
+  EMBEDDED_VIEW_PROTOCOL,
   hasMcpAppsUiCapability,
+  injectEmbeddedViewCsp,
   IPAB_MCP_CHANNEL_NAME,
+  MAX_EMBEDDED_VIEW_BYTES_CAP,
   MAX_MCP_APP_ASSET_BYTES,
   MCP_APPS_EXTENSION_ID,
   MCP_APPS_MIME_TYPE,
   MCP_APPS_PROTOCOL_VERSION,
   normalizeCsp,
+  normalizeEmbeddedViewEntry,
+  validateEmbeddedViewCid,
+  wrapEmbeddedViewModule,
+  type CreateEmbeddedViewToolOptions,
   type CreateMcpAppServerOptions,
+  type EmbeddedViewEntry,
+  type EmbeddedViewMode,
+  type EmbeddedViewRegistry,
+  type EmbeddedViewRegistryOptions,
   type McpAppCsp,
   type McpAppDefinition as Layer1McpAppDefinition,
   type McpAppPermissions,
@@ -18,6 +34,7 @@ import {
   type McpAppViewDefinition as Layer1McpAppViewDefinition,
   type McpAppViewRenderContext,
   type McpAppVisibility,
+  type NormalizedEmbeddedViewEntry,
   type NormalizedMcpAppCsp,
   type ReadAppAsset,
 } from "@ipab/mcp-apps-sdk";
@@ -35,19 +52,35 @@ import { runOpenApp, type RunOpenAppOptions } from "../run.js";
 import type { OpenSession, SessionFor } from "../session.js";
 
 export {
+  createEmbeddedViewRegistry,
+  DEFAULT_EMBEDDED_VIEW_TOOL_NAME,
+  DEFAULT_MAX_EMBEDDED_VIEW_BYTES,
+  EMBEDDED_VIEW_CHILD_CSP,
+  EMBEDDED_VIEW_PROTOCOL,
   hasMcpAppsUiCapability,
+  injectEmbeddedViewCsp,
   IPAB_MCP_CHANNEL_NAME,
+  MAX_EMBEDDED_VIEW_BYTES_CAP,
   MAX_MCP_APP_ASSET_BYTES,
   MCP_APPS_EXTENSION_ID,
   MCP_APPS_MIME_TYPE,
   MCP_APPS_PROTOCOL_VERSION,
   normalizeCsp,
+  normalizeEmbeddedViewEntry,
+  validateEmbeddedViewCid,
+  wrapEmbeddedViewModule,
+  type CreateEmbeddedViewToolOptions,
   type CreateMcpAppServerOptions,
+  type EmbeddedViewEntry,
+  type EmbeddedViewMode,
+  type EmbeddedViewRegistry,
+  type EmbeddedViewRegistryOptions,
   type McpAppCsp,
   type McpAppPermissions,
   type McpAppToolResult,
   type McpAppViewRenderContext,
   type McpAppVisibility,
+  type NormalizedEmbeddedViewEntry,
   type NormalizedMcpAppCsp,
   type ReadAppAsset,
 };
@@ -239,6 +272,33 @@ export function createAppAssetReader(
   options?: { readonly maxBytes?: number },
 ): ReadAppAsset {
   return createLayer1AppAssetReader(context as IpabAppContext, options);
+}
+
+export function createEmbeddedViewTool<
+  Model = unknown,
+  Actions extends Readonly<Record<string, OpenAction>> = Readonly<
+    Record<string, OpenAction>
+  >,
+>(options: CreateEmbeddedViewToolOptions): McpAppToolBinding<Model, Actions> {
+  const layer1Tool = createLayer1EmbeddedViewTool(options);
+  return {
+    name: layer1Tool.name,
+    description: layer1Tool.description,
+    inputSchema: layer1Tool.inputSchema,
+    ...(layer1Tool.outputSchema
+      ? { outputSchema: layer1Tool.outputSchema }
+      : {}),
+    ...(layer1Tool.visibility ? { visibility: layer1Tool.visibility } : {}),
+    ...(layer1Tool.viewUri !== undefined
+      ? { viewUri: layer1Tool.viewUri }
+      : {}),
+    ...(layer1Tool.annotations ? { annotations: layer1Tool.annotations } : {}),
+    handler: (input, context) =>
+      layer1Tool.handler(
+        input,
+        context.signal ? { signal: context.signal } : {},
+      ),
+  };
 }
 
 function formatErrorResult(error: unknown): McpAppToolResult {

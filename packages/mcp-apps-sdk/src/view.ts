@@ -1,3 +1,30 @@
+export {
+  connectEmbeddedView,
+  createEmbeddedViewHost,
+  detectEmbeddedViewSupport,
+  EMBEDDED_VIEW_PROTOCOL,
+  type ConnectEmbeddedViewOptions,
+  type CreateEmbeddedViewHostOptions,
+  type EmbeddedViewChildDocumentLike,
+  type EmbeddedViewChildErrorEventLike,
+  type EmbeddedViewChildRejectionEventLike,
+  type EmbeddedViewChildWindowLike,
+  type EmbeddedViewClient,
+  type EmbeddedViewContainerLike,
+  type EmbeddedViewDocumentLike,
+  type EmbeddedViewHost,
+  type EmbeddedViewHostState,
+  type EmbeddedViewHostStatus,
+  type EmbeddedViewIframeContentWindowLike,
+  type EmbeddedViewIframeLike,
+  type EmbeddedViewMountParams,
+  type EmbeddedViewResizeObserverLike,
+  type EmbeddedViewStyleLike,
+  type EmbeddedViewSupportResult,
+  type EmbeddedViewSupportStatus,
+  type EmbeddedViewWindowLike,
+} from "./embedded-view-host.js";
+
 export const MCP_APPS_PROTOCOL_VERSION = "2026-01-26" as const;
 
 export interface McpAppInfo {

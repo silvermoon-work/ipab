@@ -649,7 +649,8 @@ export function renderBrowserHostHtml(params: BrowserHostPageParams): string {
                 serverTools: {},
                 serverResources: {},
                 updateModelContext: {},
-                sizeChanged: {}
+                sizeChanged: {},
+                embeddedViews: { srcdoc: true }
               },
               hostContext: {
                 theme: detectTheme(),

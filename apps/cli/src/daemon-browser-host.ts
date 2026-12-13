@@ -793,7 +793,7 @@ export function renderBrowserHostHtml(params: BrowserHostPageParams): string {
         }
       }
 
-      if (closeBtn) {
+      if (closeBtn && typeof closeBtn.addEventListener === "function") {
         closeBtn.addEventListener("click", function () {
           if (closingInFlight || isTerminalState(currentStatus)) return;
           if (currentDirty && !config.readOnly && closeModalEl) {
@@ -803,18 +803,18 @@ export function renderBrowserHostHtml(params: BrowserHostPageParams): string {
           }
         });
       }
-      if (closeCancelBtn) {
+      if (closeCancelBtn && typeof closeCancelBtn.addEventListener === "function") {
         closeCancelBtn.addEventListener("click", function () {
           if (closeModalEl) closeModalEl.classList.remove("visible");
         });
       }
-      if (closeDiscardBtn) {
+      if (closeDiscardBtn && typeof closeDiscardBtn.addEventListener === "function") {
         closeDiscardBtn.addEventListener("click", function () {
           if (closeModalEl) closeModalEl.classList.remove("visible");
           void performHostClose();
         });
       }
-      if (closeSaveBtn) {
+      if (closeSaveBtn && typeof closeSaveBtn.addEventListener === "function") {
         closeSaveBtn.addEventListener("click", async function () {
           if (closingInFlight) return;
           if (closeModalEl) closeModalEl.classList.remove("visible");
@@ -851,7 +851,7 @@ export function renderBrowserHostHtml(params: BrowserHostPageParams): string {
         });
       }
 
-      if (restoreDraftBtn) {
+      if (restoreDraftBtn && typeof restoreDraftBtn.addEventListener === "function") {
         restoreDraftBtn.addEventListener("click", async function () {
           restoreDraftBtn.disabled = true;
           try {
@@ -872,7 +872,7 @@ export function renderBrowserHostHtml(params: BrowserHostPageParams): string {
         });
       }
 
-      if (discardDraftBtn) {
+      if (discardDraftBtn && typeof discardDraftBtn.addEventListener === "function") {
         discardDraftBtn.addEventListener("click", async function () {
           discardDraftBtn.disabled = true;
           try {

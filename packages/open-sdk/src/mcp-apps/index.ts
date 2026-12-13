@@ -106,6 +106,28 @@ function formatErrorResult(error: unknown): McpAppToolResult {
   };
 }
 
+export interface OpenEmbeddedViewsOptions {
+  readonly registry: EmbeddedViewRegistry;
+  readonly context?: Pick<IpabAppContext, "get">;
+  readonly toolName?: string;
+  readonly maxBytes?: number;
+}
+
+export type OpenEmbeddedViewsConfig =
+  EmbeddedViewRegistry | OpenEmbeddedViewsOptions;
+
+export interface CreateEditorMcpServerOptions extends CreateMcpAppServerOptions {
+  readonly embeddedViews?: OpenEmbeddedViewsConfig;
+}
+
+export type CreateViewerMcpServerOptions = CreateEditorMcpServerOptions;
+
+function normalizeEmbeddedViewsOptions(
+  config: OpenEmbeddedViewsConfig,
+): OpenEmbeddedViewsOptions {
+  return "registry" in config ? config : { registry: config };
+}
+
 export function createAppAssetReader(
   context: Pick<IpabAppContext, "appCid" | "get">,
   options?: { readonly maxBytes?: number },
@@ -132,13 +154,16 @@ function buildViewerMeta<Model>(
 function buildOpenMcpServer<Model>(
   definition: EditorDefinition<Model>,
   session: OpenSession<Model>,
-  options: CreateMcpAppServerOptions,
+  options: CreateEditorMcpServerOptions,
   mode: "viewer" | "editor",
 ): McpServer {
+  const { embeddedViews, ...layer1Options } = options;
+
   const views: Layer1McpAppViewDefinition[] = (definition.views ?? []).map(
     (view) => ({
       resourceUri: view.resourceUri,
       name: view.name,
+      assetEntry: view.entry,
       ...(view.description !== undefined
         ? { description: view.description }
         : {}),
@@ -384,13 +409,34 @@ function buildOpenMcpServer<Model>(
     }
   }
 
+  if (embeddedViews !== undefined) {
+    const resolved = normalizeEmbeddedViewsOptions(embeddedViews);
+    if (!resolved.context) {
+      throw new Error(
+        "embeddedViews.context is required when registering embedded views on an MCP server.",
+      );
+    }
+    tools.push(
+      createEmbeddedViewTool({
+        context: resolved.context,
+        registry: resolved.registry,
+        ...(resolved.toolName !== undefined
+          ? { toolName: resolved.toolName }
+          : {}),
+        ...(resolved.maxBytes !== undefined
+          ? { maxBytes: resolved.maxBytes }
+          : {}),
+      }),
+    );
+  }
+
   const layer1Definition: Layer1McpAppDefinition = {
     serverInfo: { name: definition.name, version: definition.version },
     views,
     tools,
   };
 
-  return createLayer1McpAppServer(layer1Definition, options);
+  return createLayer1McpAppServer(layer1Definition, layer1Options);
 }
 
 /**
@@ -403,7 +449,7 @@ function buildOpenMcpServer<Model>(
 export function createViewerMcpServer<Model>(
   viewer: ViewerDefinition<Model>,
   session: OpenSession<Model>,
-  options: CreateMcpAppServerOptions = {},
+  options: CreateViewerMcpServerOptions = {},
 ): McpServer {
   return buildOpenMcpServer(viewer, session, options, "viewer");
 }
@@ -419,7 +465,7 @@ export function createViewerMcpServer<Model>(
 export function createEditorMcpServer<Model>(
   editor: EditorDefinition<Model>,
   session: OpenSession<Model>,
-  options: CreateMcpAppServerOptions = {},
+  options: CreateEditorMcpServerOptions = {},
 ): McpServer {
   return buildOpenMcpServer(editor, session, options, "editor");
 }

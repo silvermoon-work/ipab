@@ -6,19 +6,15 @@ import { z } from "zod";
 import {
   createHostStorage,
   createOpenSession,
-  defineAction,
   defineEditor,
-  defineFormat,
-  defineOpenApp,
   type OpenHostContext,
 } from "../src/index.js";
 import {
+  createEditorMcpServer,
   createEmbeddedViewRegistry,
   createEmbeddedViewTool,
-  createMcpAppServer,
   DEFAULT_EMBEDDED_VIEW_TOOL_NAME,
   DEFAULT_MAX_EMBEDDED_VIEW_BYTES,
-  defineMcpApp,
   EMBEDDED_VIEW_CHILD_CSP,
   EMBEDDED_VIEW_PROTOCOL,
   injectEmbeddedViewCsp,
@@ -56,6 +52,7 @@ describe("@ipab/open-sdk embedded view integration", { tags: ["unit"] }, () => {
     expect(DEFAULT_MAX_EMBEDDED_VIEW_BYTES).toBe(512 * 1024);
     expect(MAX_EMBEDDED_VIEW_BYTES_CAP).toBe(768 * 1024);
     expect(EMBEDDED_VIEW_CHILD_CSP).toContain("connect-src 'none'");
+    expect(typeof createEmbeddedViewTool).toBe("function");
     expect(typeof injectEmbeddedViewCsp).toBe("function");
     expect(typeof wrapEmbeddedViewModule).toBe("function");
     expect(typeof validateEmbeddedViewCid).toBe("function");
@@ -64,41 +61,43 @@ describe("@ipab/open-sdk embedded view integration", { tags: ["unit"] }, () => {
     expect(typeof connectEmbeddedView).toBe("function");
   });
 
-  it("wires createEmbeddedViewTool into defineMcpApp + createMcpAppServer and isolates lifecycle", async () => {
+  it("wires embeddedViews into defineEditor + createEditorMcpServer, exposes _meta.ui.assetEntry, and isolates lifecycle", async () => {
     const modelSchema = z.object({ title: z.string() });
     const noteType = { contentType: "application/json" };
-    const format = defineFormat({
-      model: modelSchema,
-      type: noteType,
-      async load(bundle) {
-        const stream = await bundle.readFile("entry.json");
-        const chunks: Uint8Array[] = [];
-        for await (const chunk of stream) chunks.push(chunk);
-        return JSON.parse(Buffer.concat(chunks).toString("utf8")) as {
-          title: string;
-        };
-      },
-      save: (value) => ({
-        "entry.json": Buffer.from(JSON.stringify(value)),
-      }),
-    });
 
-    const app = defineOpenApp({
-      editors: [
-        defineEditor({
-          id: "note",
-          model: modelSchema,
-          formats: [format],
-          actions: {
-            read: defineAction({
-              kind: "read",
-              model: modelSchema,
-              input: z.object({}).strict(),
-              output: modelSchema,
-              run: ({ model }) => model,
-            }),
+    const editor = defineEditor({
+      name: "embedded-view-test",
+      version: "1.0.0",
+      model: modelSchema,
+      codecs: [
+        {
+          type: noteType,
+          async load(bundle) {
+            const stream = await bundle.readFile("entry.json");
+            const chunks: Uint8Array[] = [];
+            for await (const chunk of stream) chunks.push(chunk);
+            return JSON.parse(Buffer.concat(chunks).toString("utf8")) as {
+              title: string;
+            };
           },
-        }),
+          save: (value) => ({
+            "entry.json": Buffer.from(JSON.stringify(value)),
+          }),
+        },
+      ],
+      queries: {
+        read: {
+          description: "Read current model",
+          input: z.object({}).strict(),
+          execute: (model) => model,
+        },
+      },
+      views: [
+        {
+          resourceUri: "ui://embedded-view-test/main",
+          name: "main",
+          entry: "resources/mcp/main.html",
+        },
       ],
     });
 
@@ -162,41 +161,44 @@ describe("@ipab/open-sdk embedded view integration", { tags: ["unit"] }, () => {
 
     const storage = createHostStorage(hostContext);
     const session = await createOpenSession({
-      app,
+      editor,
       storage,
       bundleCid: BUNDLE_CID,
     });
 
-    const finishSpy = vi.spyOn(session, "finish");
-    const cancelSpy = vi.spyOn(session, "cancel");
+    const closeSpy = vi.spyOn(session, "close");
+    const abortSpy = vi.spyOn(session, "abort");
 
     const registry = createEmbeddedViewRegistry([
       { cid: VIEWER_CID, entry: "viewer.mjs" },
     ]);
 
-    const mcpDef = defineMcpApp({
-      serverInfo: { name: "embedded-view-test", version: "1.0.0" },
-      views: [
-        {
-          resourceUri: "ui://embedded-view-test/main",
-          name: "main",
-          renderHtml: () => "<html><body>container</body></html>",
-        },
-      ],
-      tools: [
-        createEmbeddedViewTool({
-          context: hostContext,
-          registry,
-        }),
-      ],
+    const server = createEditorMcpServer(editor, session, {
+      readAppAsset: () =>
+        Promise.resolve(
+          new TextEncoder().encode("<html><body>container</body></html>"),
+        ),
+      embeddedViews: {
+        context: hostContext,
+        registry,
+      },
     });
-
-    const server = createMcpAppServer(mcpDef, session);
     const [clientTransport, serverTransport] =
       InMemoryTransport.createLinkedPair();
     await server.connect(serverTransport);
     const mcpClient = new Client({ name: "test-client", version: "1.0.0" });
     await mcpClient.connect(clientTransport);
+
+    // Verify view.entry is propagated to resource _meta.ui.assetEntry
+    const listedResources = await mcpClient.listResources();
+    const mainResource = listedResources.resources.find(
+      (r) => r.uri === "ui://embedded-view-test/main",
+    );
+    expect(mainResource).toBeDefined();
+    expect(
+      (mainResource?._meta as { ui?: { assetEntry?: string } } | undefined)?.ui
+        ?.assetEntry,
+    ).toBe("resources/mcp/main.html");
 
     const loaded = await mcpClient.callTool({
       name: DEFAULT_EMBEDDED_VIEW_TOOL_NAME,
@@ -207,7 +209,7 @@ describe("@ipab/open-sdk embedded view integration", { tags: ["unit"] }, () => {
     expect(sc["protocol"]).toBe(EMBEDDED_VIEW_PROTOCOL);
     expect(sc["html"]).toContain('<script type="module">');
 
-    // Now exercise createEmbeddedViewHost error + unmount + dispose and ensure session finish/cancel are NEVER called
+    // Now exercise createEmbeddedViewHost error + unmount + dispose and ensure session close/abort are NEVER called
     const listeners = new Set<(e: McpAppMessageEventLike) => void>();
     const win: EmbeddedViewWindowLike = {
       addEventListener(_t, l) {
@@ -256,8 +258,8 @@ describe("@ipab/open-sdk embedded view integration", { tags: ["unit"] }, () => {
     viewHost.unmount();
     viewHost.dispose();
 
-    expect(finishSpy).not.toHaveBeenCalled();
-    expect(cancelSpy).not.toHaveBeenCalled();
+    expect(closeSpy).not.toHaveBeenCalled();
+    expect(abortSpy).not.toHaveBeenCalled();
     expect(session.status).toBe("open");
 
     await mcpClient.close();

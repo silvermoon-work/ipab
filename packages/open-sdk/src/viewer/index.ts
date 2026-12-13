@@ -12,7 +12,13 @@ export {
   type ViewerViewDeclaration,
 } from "../declarations.js";
 export { readOpenFile, type OpenHostContext } from "../host.js";
-export { parseOpenInput, runViewer, type RunViewerOptions } from "../run.js";
+export {
+  parseOpenInput,
+  runViewer,
+  type OpenEmbeddedViewsConfig,
+  type OpenEmbeddedViewsOptions,
+  type RunViewerOptions,
+} from "../run.js";
 export type {
   OpenSessionStatus,
   ViewerBundleInfo,

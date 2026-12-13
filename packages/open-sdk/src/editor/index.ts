@@ -26,7 +26,13 @@ export {
   type OpenTargetHostInfo,
   type OpenTargetHostSaveResult,
 } from "../host.js";
-export { parseOpenInput, runEditor, type RunEditorOptions } from "../run.js";
+export {
+  parseOpenInput,
+  runEditor,
+  type OpenEmbeddedViewsConfig,
+  type OpenEmbeddedViewsOptions,
+  type RunEditorOptions,
+} from "../run.js";
 export {
   createOpenSession,
   type CreateOpenSessionOptions,

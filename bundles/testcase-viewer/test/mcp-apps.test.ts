@@ -235,6 +235,7 @@ describe(
             text: expect.stringContaining("ipab-mcp-viewer") as unknown,
             _meta: {
               ui: {
+                assetEntry: "resources/mcp/viewer.html",
                 csp: {
                   connectDomains: [],
                   resourceDomains: [],

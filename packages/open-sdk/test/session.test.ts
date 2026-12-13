@@ -1,4 +1,4 @@
-﻿import { describe, expect, it, vi } from "vitest";
+﻿import { describe, expect, expectTypeOf, it, vi } from "vitest";
 import { z } from "zod";
 import { encodeSchema, type BundleType } from "@ipab/bundle";
 import {
@@ -7,11 +7,18 @@ import {
   type BundleCodec,
   type EditorDefinition,
   type OpenFilePatch,
+  type ViewerQuery,
+  type EditorOperator,
+  type OperatorApplyResult,
+  type CallToolResult,
 } from "../src/declarations.js";
+import { imageInput, imageResult, pixel } from "./tool-fixtures.js";
 import {
   createOpenSession,
   type OpenPendingDraft,
   type OpenStorage,
+  type OpenSession,
+  type OpenSessionApplyResult,
 } from "../src/session.js";
 
 const initialCid =
@@ -107,7 +114,11 @@ async function createFixture(
         summary: {
           description: "Read counter summary",
           input: z.object({}).strict(),
-          execute: (model) => `${model.label}:${String(model.count)}`,
+          execute: (model) => ({
+            content: [
+              { type: "text", text: `${model.label}:${String(model.count)}` },
+            ],
+          }),
         },
       },
       operators: {
@@ -115,22 +126,20 @@ async function createFixture(
           description: "Increment counter",
           input: z.object({ amount: z.number().int() }).strict(),
           apply: (prev, input) => ({
-            ...prev,
-            count: prev.count + input.amount,
+            model: { ...prev, count: prev.count + input.amount },
           }),
         },
         rename: {
           description: "Rename label",
           input: z.object({ label: z.string() }).strict(),
           apply: (prev, input) => ({
-            ...prev,
-            label: input.label,
+            model: { ...prev, label: input.label },
           }),
         },
         bad_output: {
           description: "Return invalid model",
           input: z.object({}).strict(),
-          apply: () => ({ count: -5, label: "bad" }),
+          apply: () => ({ model: { count: -5, label: "bad" } }),
         },
       },
     });
@@ -220,6 +229,410 @@ async function createFixture(
   };
 }
 
+describe("multimodal IO contracts", { tags: ["unit"] }, () => {
+  it("TC-01: exposes exact native Query and Operator contracts", () => {
+    expectTypeOf<
+      ReturnType<ViewerQuery<CounterModel>["execute"]>
+    >().toEqualTypeOf<CallToolResult | Promise<CallToolResult>>();
+    expectTypeOf<
+      Parameters<ViewerQuery<CounterModel, { image: string }>["execute"]>
+    >().toEqualTypeOf<
+      [
+        Readonly<CounterModel>,
+        { image: string },
+        { readonly signal?: AbortSignal },
+      ]
+    >();
+    expectTypeOf<
+      ReturnType<EditorOperator<CounterModel>["apply"]>
+    >().toEqualTypeOf<
+      | OperatorApplyResult<CounterModel>
+      | Promise<OperatorApplyResult<CounterModel>>
+    >();
+    expectTypeOf<
+      ReturnType<OpenSession<CounterModel>["query"]>
+    >().toEqualTypeOf<Promise<CallToolResult>>();
+    expectTypeOf<
+      ReturnType<OpenSession<CounterModel>["apply"]>
+    >().toEqualTypeOf<Promise<OpenSessionApplyResult<CounterModel>>>();
+    // @ts-expect-error Query has no legacy business Output generic.
+    expectTypeOf<ViewerQuery<CounterModel, never, string>>();
+    const invalidQuery: ViewerQuery<CounterModel> = {
+      description: "legacy",
+      input: z.object({}),
+      // @ts-expect-error An arbitrary business object is not a native result.
+      execute: () => ({ title: "legacy" }),
+    };
+    const invalidOperator: EditorOperator<CounterModel> = {
+      description: "legacy",
+      input: z.object({}),
+      // @ts-expect-error A bare model is not an Operator envelope.
+      apply: () => initialModel,
+    };
+    expect(invalidQuery).toBeDefined();
+    expect(invalidOperator).toBeDefined();
+  });
+
+  it("TC-02/03/10: preserves PNG and full native results, isolates values, and keeps save explicit", async () => {
+    const raw = imageResult();
+    const editor = defineEditor({
+      name: "image-editor",
+      version: "1",
+      model: modelSchema,
+      codecs: [makeCodec()],
+      queries: {
+        inspect: {
+          description: "Inspect",
+          input: imageInput,
+          execute: (_model, input) => Promise.resolve(imageResult(input.image)),
+        },
+      },
+      operators: {
+        annotate: {
+          description: "Annotate",
+          input: imageInput,
+          apply: (prev, input) => ({
+            model: { ...prev, label: input.title },
+            result: raw,
+          }),
+        },
+      },
+    });
+    const { session, save } = await createFixture({
+      editor,
+      value: { ...initialModel, label: "private-state-sentinel" },
+    });
+    const args = { image: structuredClone(pixel), title: "red" };
+    const queried = await session.query("inspect", args);
+    expect(queried).toEqual(raw);
+    expect(Buffer.from(pixel.data, "base64")).toHaveLength(69);
+    const pending = session.apply("annotate", args);
+    args.title = "mutated";
+    const outcome = await pending;
+    expect(outcome.state.model.label).toBe("red");
+    expect(outcome.result).toEqual(raw);
+    raw.content.length = 0;
+    expect(outcome.result.content.map((block) => block.type)).toEqual([
+      "text",
+      "image",
+      "text",
+      "resource_link",
+    ]);
+    expect(JSON.stringify(outcome.result)).not.toContain(
+      "private-state-sentinel",
+    );
+    expect(save).not.toHaveBeenCalled();
+    await session.save();
+    expect(save).toHaveBeenCalledOnce();
+    await session.close();
+  });
+
+  it.each([
+    ["missing content", {}],
+    ["non-array content", { content: "text" }],
+    [
+      "invalid block",
+      {
+        content: [
+          {
+            type: "image",
+            data: "data:image/png;base64,abc",
+            mimeType: "image/png",
+          },
+        ],
+      },
+    ],
+    ["NaN", { content: [], structuredContent: { value: NaN } }],
+    ["Infinity", { content: [], _meta: { value: Infinity } }],
+    ["undefined", { content: [], _meta: { value: undefined } }],
+    ["function", { content: [], _meta: { value: () => 1 } }],
+    ["symbol", { content: [], _meta: { value: Symbol("value") } }],
+    ["symbol key", { content: [], [Symbol("key")]: 1 }],
+    ["bigint", { content: [], _meta: { value: 1n } }],
+    ["sparse array", { content: [], _meta: { value: new Array<unknown>(1) } }],
+    ["Date", { content: [], _meta: { value: new Date(0) } }],
+    ["Map", { content: [], _meta: { value: new Map() } }],
+    ["typed array", { content: [], _meta: { value: new Uint8Array(1) } }],
+    ["reserved call", { content: [], _meta: { "io.ipab/session-call": {} } }],
+    [
+      "reserved view",
+      { content: [], _meta: { "io.ipab/session-view": { version: 1 } } },
+    ],
+  ])(
+    "TC-04: rejects %s before mutation in Query and Operator",
+    async (_label, invalid) => {
+      // Deliberately simulate a handler receiving an unchecked native result.
+      const output = invalid as CallToolResult;
+      const editor = defineEditor({
+        name: "invalid-result",
+        version: "1",
+        model: modelSchema,
+        codecs: [makeCodec()],
+        queries: {
+          invalid: {
+            description: "Invalid",
+            input: z.object({}),
+            execute: () => output,
+          },
+        },
+        operators: {
+          invalid_write: {
+            description: "Invalid",
+            input: z.object({}),
+            apply: () => ({
+              model: { count: 1, label: "candidate" },
+              result: output,
+            }),
+          },
+        },
+      });
+      const { session } = await createFixture({ editor });
+      const publish = vi.fn();
+      session.subscribe(publish);
+      await expect(session.query("invalid", {})).rejects.toThrow();
+      await expect(session.apply("invalid_write", {})).rejects.toThrow();
+      expect(session.model).toEqual(initialModel);
+      expect(session.revision).toBe(0);
+      expect(publish).not.toHaveBeenCalled();
+      await session.abort();
+    },
+  );
+
+  it("TC-04: never invokes accessors/toJSON, rejects cycles and bare models, preserves native errors", async () => {
+    const accessor = vi.fn(() => pixel.data);
+    const toJSON = vi.fn(() => ({}));
+    const cyclic: Record<string, unknown> = {};
+    cyclic["self"] = cyclic;
+    let output: unknown = { content: [], _meta: cyclic };
+    let queryOutput: unknown = imageResult();
+    const editor = defineEditor({
+      name: "untrusted",
+      version: "1",
+      model: modelSchema,
+      codecs: [makeCodec()],
+      queries: {
+        read: {
+          description: "Read",
+          input: z.object({}),
+          execute: () => queryOutput as CallToolResult,
+        },
+      },
+      operators: {
+        change: {
+          description: "Change",
+          input: z.object({}),
+          apply: () => output as OperatorApplyResult<CounterModel>,
+        },
+      },
+    });
+    const { session } = await createFixture({ editor });
+    for (const args of [
+      cyclic,
+      {
+        get image() {
+          return accessor();
+        },
+      },
+      { toJSON },
+    ]) {
+      await expect(session.query("read", args)).rejects.toThrow();
+      await expect(session.apply("change", args)).rejects.toThrow();
+    }
+    for (const result of [
+      { content: [], _meta: cyclic },
+      {
+        content: [],
+        _meta: {
+          get value() {
+            return accessor();
+          },
+        },
+      },
+      { content: [], _meta: { toJSON } },
+    ]) {
+      queryOutput = result;
+      await expect(session.query("read", {})).rejects.toThrow();
+      output = { model: { count: 1, label: "candidate" }, result };
+      await expect(session.apply("change", {})).rejects.toThrow();
+    }
+    output = { count: 1, label: "bare" };
+    await expect(session.apply("change", {})).rejects.toThrow(
+      "{ model, result? }",
+    );
+    expect(accessor).not.toHaveBeenCalled();
+    expect(toJSON).not.toHaveBeenCalled();
+    const errorResult = { ...imageResult(), isError: true };
+    queryOutput = errorResult;
+    expect(await session.query("read", {})).toEqual(errorResult);
+    output = { model: { count: 1, label: "candidate" }, result: errorResult };
+    expect(await session.apply("change", {})).toEqual({
+      state: session.state(),
+      result: errorResult,
+    });
+    expect(session.revision).toBe(0);
+    output = { model: { count: -1, label: "bad" }, result: errorResult };
+    await expect(session.apply("change", {})).rejects.toThrow();
+    output = { model: { count: 1, label: "valid" } };
+    expect((await session.apply("change", {})).result).toEqual({ content: [] });
+    expect(session.revision).toBe(1);
+    await session.abort();
+  });
+
+  it.each(["arguments", "result", "metadata"] as const)(
+    "TC-05: enforces exact UTF-8 768 KiB budget for %s",
+    async (location) => {
+      const bytes = (value: unknown) =>
+        Buffer.byteLength(JSON.stringify(value), "utf8");
+      const base =
+        location === "arguments"
+          ? {
+              images: [pixel, pixel],
+              text: "多字节",
+              _meta: { label: "输入" },
+              pad: "",
+            }
+          : {
+              ...imageResult(),
+              ...(location === "metadata"
+                ? { _meta: { pad: "", label: "多字节" } }
+                : { pad: "", label: "多字节" }),
+            };
+      const target =
+        location === "metadata" && "_meta" in base ? base._meta : base;
+      if (!target) throw new Error("Missing test metadata");
+      const padded = {
+        ...base,
+        ...(location === "metadata"
+          ? { _meta: { ...target, pad: "x".repeat(786_432 - bytes(base)) } }
+          : { pad: "x".repeat(786_432 - bytes(base)) }),
+      };
+      expect(bytes(padded)).toBe(786_432);
+      let value: unknown = location === "arguments" ? { content: [] } : padded;
+      const handler = vi.fn(() => value as CallToolResult);
+      const editor = defineEditor({
+        name: "budget",
+        version: "1",
+        model: modelSchema,
+        codecs: [makeCodec()],
+        queries: {
+          inspect: {
+            description: "Inspect",
+            input: z.looseObject({}),
+            execute: handler,
+          },
+        },
+        operators: {
+          change: {
+            description: "Change",
+            input: z.looseObject({}),
+            apply: () => ({
+              model: { count: 1, label: "candidate" },
+              result: handler(),
+            }),
+          },
+        },
+      });
+      const { session } = await createFixture({ editor });
+      const args = location === "arguments" ? padded : {};
+      await session.query("inspect", args);
+      if (location === "arguments") {
+        await session.query("inspect", {
+          items: Array<string>(23_000).fill("x".repeat(31)),
+        });
+      }
+      const over =
+        location === "metadata"
+          ? {
+              ...padded,
+              _meta: {
+                ...padded._meta,
+                pad: `${"pad" in padded._meta! ? String(padded._meta.pad) : ""}x`,
+              },
+            }
+          : { ...padded, pad: `${"pad" in padded ? String(padded.pad) : ""}x` };
+      expect(bytes(over)).toBe(786_433);
+      if (location !== "arguments") value = over;
+      const count = handler.mock.calls.length;
+      await expect(
+        session.query("inspect", location === "arguments" ? over : {}),
+      ).rejects.toThrow("768 KiB");
+      await expect(
+        session.apply("change", location === "arguments" ? over : {}),
+      ).rejects.toThrow("768 KiB");
+      if (location === "arguments")
+        expect(handler).toHaveBeenCalledTimes(count);
+      expect(session.revision).toBe(0);
+      if (location !== "arguments") value = padded;
+      await session.apply("change", args);
+      expect(session.revision).toBe(1);
+      await session.abort();
+    },
+  );
+
+  it.each(["queued", "handler", "lifetime"] as const)(
+    "TC-04/10: cancellation during %s never commits and accepted work drains before close",
+    async (when) => {
+      const gate = deferred();
+      const started = deferred();
+      const signal = new AbortController();
+      let calls = 0;
+      const editor = defineEditor({
+        name: "cancel",
+        version: "1",
+        model: modelSchema,
+        codecs: [makeCodec()],
+        operators: {
+          change: {
+            description: "Change",
+            input: z.object({}),
+            apply: async (prev) => {
+              calls++;
+              started.resolve();
+              await gate.promise;
+              return {
+                model: { ...prev, count: prev.count + 1 },
+                result: imageResult(),
+              };
+            },
+          },
+        },
+      });
+      const { session } = await createFixture({
+        editor,
+        ...(when === "lifetime" ? { signal: signal.signal } : {}),
+      });
+      const first = session.apply(
+        "change",
+        {},
+        when === "handler" ? signal.signal : undefined,
+      );
+      await started.promise;
+      const second = session.apply(
+        "change",
+        {},
+        when === "queued" ? signal.signal : undefined,
+      );
+      const results = Promise.allSettled([first, second]);
+      signal.abort();
+      const close = when === "lifetime" ? session.closed : session.close();
+      await expect(session.apply("change", {})).rejects.toThrow();
+      gate.resolve();
+      const settled = await results;
+      await close;
+      if (when === "lifetime") {
+        expect(settled.every((item) => item.status === "rejected")).toBe(true);
+        expect(session.revision).toBe(0);
+      } else {
+        expect(
+          settled.filter((item) => item.status === "rejected"),
+        ).toHaveLength(1);
+        expect(session.revision).toBe(1);
+      }
+      expect(calls).toBe(when === "handler" ? 2 : 1);
+    },
+  );
+});
+
 describe("defineEditor and supportedTypes", { tags: ["unit"] }, () => {
   it("validates declarations and derives unique exact Schema CIDs", async () => {
     const codecA = makeCodec({ type: counterType });
@@ -241,7 +654,7 @@ describe("defineEditor and supportedTypes", { tags: ["unit"] }, () => {
           description: "Show",
           input: z.object({}).strict(),
           viewUri: "ui://multi/main",
-          execute: (m) => m,
+          execute: (m) => ({ content: [], structuredContent: { ...m } }),
         },
       },
     });
@@ -290,7 +703,7 @@ describe("defineEditor and supportedTypes", { tags: ["unit"] }, () => {
           save: {
             description: "reserved",
             input: z.object({}),
-            execute: (m) => m,
+            execute: (m) => ({ content: [], structuredContent: { ...m } }),
           },
         },
       }),
@@ -306,14 +719,14 @@ describe("defineEditor and supportedTypes", { tags: ["unit"] }, () => {
           dup_tool: {
             description: "q",
             input: z.object({}),
-            execute: (m) => m,
+            execute: (m) => ({ content: [], structuredContent: { ...m } }),
           },
         },
         operators: {
           dup_tool: {
             description: "op",
             input: z.object({}),
-            apply: (m) => m,
+            apply: (m) => ({ model: m }),
           },
         },
       }),
@@ -330,7 +743,7 @@ describe("defineEditor and supportedTypes", { tags: ["unit"] }, () => {
             description: "q",
             input: z.object({}),
             viewUri: "ui://missing/view",
-            execute: (m) => m,
+            execute: (m) => ({ content: [], structuredContent: { ...m } }),
           },
         },
       }),
@@ -426,7 +839,11 @@ describe("defineEditor and supportedTypes", { tags: ["unit"] }, () => {
         model: modelSchema,
         codecs: [codecA],
         queries: {
-          " ": { description: "q", input: z.object({}), execute: (m) => m },
+          " ": {
+            description: "q",
+            input: z.object({}),
+            execute: (m) => ({ content: [], structuredContent: { ...m } }),
+          },
         },
       }),
     ).toThrow("query name");
@@ -438,7 +855,11 @@ describe("defineEditor and supportedTypes", { tags: ["unit"] }, () => {
         model: modelSchema,
         codecs: [codecA],
         operators: {
-          " ": { description: "o", input: z.object({}), apply: (m) => m },
+          " ": {
+            description: "o",
+            input: z.object({}),
+            apply: (m) => ({ model: m }),
+          },
         },
       }),
     ).toThrow("operator name");
@@ -450,7 +871,11 @@ describe("defineEditor and supportedTypes", { tags: ["unit"] }, () => {
         model: modelSchema,
         codecs: [codecA],
         operators: {
-          close: { description: "o", input: z.object({}), apply: (m) => m },
+          close: {
+            description: "o",
+            input: z.object({}),
+            apply: (m) => ({ model: m }),
+          },
         },
       }),
     ).toThrow("reserved");
@@ -475,7 +900,7 @@ describe(
             input: z.object({}).strict(),
             execute: (model) => {
               (model as CounterModel).count = 999;
-              return { seen: model.count };
+              return { content: [], structuredContent: { seen: model.count } };
             },
           },
         },
@@ -487,7 +912,7 @@ describe(
               order.push(`start:${String(input.amount)}`);
               await gate.promise;
               order.push(`end:${String(input.amount)}`);
-              return { ...prev, count: prev.count + input.amount };
+              return { model: { ...prev, count: prev.count + input.amount } };
             },
           },
           fast_add: {
@@ -495,13 +920,13 @@ describe(
             input: z.object({ amount: z.number().int() }).strict(),
             apply: (prev, input) => {
               order.push(`fast:${String(input.amount)}`);
-              return { ...prev, count: prev.count + input.amount };
+              return { model: { ...prev, count: prev.count + input.amount } };
             },
           },
           invalid: {
             description: "Invalid",
             input: z.object({}).strict(),
-            apply: () => ({ count: -1, label: "bad" }),
+            apply: () => ({ model: { count: -1, label: "bad" } }),
           },
         },
       });
@@ -519,7 +944,7 @@ describe(
 
       // Query does not mutate model or revision
       const peeked = await session.query("peek", {});
-      expect(peeked).toEqual({ seen: 999 });
+      expect(peeked).toEqual({ content: [], structuredContent: { seen: 999 } });
       expect(session.model.count).toBe(0);
       expect(session.revision).toBe(0);
       expect(session.dirty).toBe(false);
@@ -530,10 +955,10 @@ describe(
       gate.resolve();
       const [s1, s2] = await Promise.all([p1, p2]);
       expect(order).toEqual(["start:2", "end:2", "fast:3"]);
-      expect(s1.meta.revision).toBe(1);
-      expect(s2.meta.revision).toBe(2);
-      expect(s2.model.count).toBe(5);
-      expect(s2.meta.dirty).toBe(true);
+      expect(s1.state.meta.revision).toBe(1);
+      expect(s2.state.meta.revision).toBe(2);
+      expect(s2.state.model.count).toBe(5);
+      expect(s2.state.meta.dirty).toBe(true);
       expect(save).not.toHaveBeenCalled();
 
       // Invalid operator output is rejected and leaves state intact
@@ -552,7 +977,7 @@ describe(
           summary: {
             description: "Summary",
             input: z.object({}).strict(),
-            execute: (m) => m.label,
+            execute: (m) => ({ content: [{ type: "text", text: m.label }] }),
           },
         },
         operators: {
@@ -560,8 +985,7 @@ describe(
             description: "Inc",
             input: z.object({ amount: z.number().int() }).strict(),
             apply: (prev, input) => ({
-              ...prev,
-              count: prev.count + input.amount,
+              model: { ...prev, count: prev.count + input.amount },
             }),
           },
         },
@@ -569,7 +993,9 @@ describe(
 
       const { session } = await createFixture({ editor: roEditor });
       expect(session.readOnly).toBe(true);
-      expect(await session.query("summary", {})).toBe("original");
+      expect(await session.query("summary", {})).toEqual({
+        content: [{ type: "text", text: "original" }],
+      });
       await expect(session.apply("increment", { amount: 1 })).rejects.toThrow(
         "Read-only",
       );
@@ -736,7 +1162,7 @@ describe(
           inc: {
             description: "Inc",
             input: z.object({}).strict(),
-            apply: (prev) => ({ ...prev, count: prev.count + 1 }),
+            apply: (prev) => ({ model: { ...prev, count: prev.count + 1 } }),
           },
         },
       });
@@ -759,7 +1185,7 @@ describe(
           inc: {
             description: "Inc",
             input: z.object({}).strict(),
-            apply: (prev) => ({ ...prev, count: prev.count + 1 }),
+            apply: (prev) => ({ model: { ...prev, count: prev.count + 1 } }),
           },
         },
       });

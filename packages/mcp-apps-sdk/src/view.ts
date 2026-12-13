@@ -43,13 +43,7 @@ export interface McpAppHostCapabilities {
   readonly [key: string]: unknown;
 }
 
-export interface McpAppToolCallResult {
-  readonly content?: readonly Record<string, unknown>[];
-  readonly structuredContent?: Record<string, unknown>;
-  readonly isError?: boolean;
-  readonly _meta?: Record<string, unknown>;
-  readonly [key: string]: unknown;
-}
+export type McpAppToolCallResult = CallToolResult;
 
 export interface McpAppReadResourceResult {
   readonly contents?: readonly Record<string, unknown>[];
@@ -373,7 +367,10 @@ export async function connectMcpAppView(
       },
       callOptions?.timeoutMs,
     );
-    return isRecord(result) ? result : {};
+    if (!isRecord(result) || !Array.isArray(result["content"])) {
+      throw new Error("Invalid native tool result returned by host");
+    }
+    return result as McpAppToolCallResult;
   }
 
   async function readResource(
@@ -614,3 +611,4 @@ export async function connectMcpAppView(
     },
   };
 }
+import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";

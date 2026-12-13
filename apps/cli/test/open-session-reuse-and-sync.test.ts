@@ -804,12 +804,14 @@ describe(
         );
         await startPromise;
 
-        // Mount session via tool-result
+        // Built-in session results explicitly authorize Shell routing.
         controller.handleMessage(
           {
             jsonrpc: "2.0",
             method: "ui/notifications/tool-result",
             params: {
+              content: [],
+              _meta: { "io.ipab/session-view": { version: 1 } },
               structuredContent: {
                 sessionId: "s1",
                 viewUri: "ui://note/editor",
@@ -824,11 +826,13 @@ describe(
             (m.params as { name?: string } | undefined)?.name ===
               "session_ui_fetch",
         )!;
+        expect(fetchReq).toBeDefined();
         controller.handleMessage(
           {
             jsonrpc: "2.0",
             id: fetchReq.id,
             result: {
+              content: [],
               structuredContent: {
                 html: "<html></html>",
                 viewUri: "ui://note/editor",
@@ -859,6 +863,7 @@ describe(
             jsonrpc: "2.0",
             id: waitReq!.id,
             result: {
+              content: [],
               structuredContent: {
                 sessionId: "s1",
                 eventSeq: 5,

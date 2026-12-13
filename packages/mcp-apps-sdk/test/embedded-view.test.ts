@@ -894,6 +894,7 @@ describe(
       const p2 = host.mount({ cid: VALID_CID, entry: "second.html" });
 
       resolveSecond({
+        content: [],
         structuredContent: {
           protocol: EMBEDDED_VIEW_PROTOCOL,
           cid: VALID_CID,
@@ -906,6 +907,7 @@ describe(
 
       // Stale first response resolves later and must be ignored
       resolveFirst({
+        content: [],
         structuredContent: {
           protocol: EMBEDDED_VIEW_PROTOCOL,
           cid: VALID_CID,
@@ -1209,6 +1211,7 @@ describe(
       expect(unknownCallTool).toHaveBeenCalledTimes(1);
 
       resolveLoad({
+        content: [],
         structuredContent: {
           protocol: EMBEDDED_VIEW_PROTOCOL,
           cid: VALID_CID,
@@ -1231,6 +1234,7 @@ describe(
         step += 1;
         if (step === 1) {
           return Promise.resolve({
+            content: [],
             structuredContent: {
               protocol: EMBEDDED_VIEW_PROTOCOL,
               cid: VALID_CID,

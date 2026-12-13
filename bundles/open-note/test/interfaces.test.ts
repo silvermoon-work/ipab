@@ -262,7 +262,10 @@ describe("single-track Note MCP Editor interface", { tags: ["mock"] }, () => {
 
         const first = { title: `<&"'`, text: "<script>secret</script>" };
         expect(
-          (await client.callTool({ name: "update_note", arguments: first }))
+          await client.callTool({ name: "update_note", arguments: first }),
+        ).toEqual({ content: [] });
+        expect(
+          (await client.callTool({ name: "session_state", arguments: {} }))
             .structuredContent,
         ).toMatchObject({
           model: first,
@@ -275,7 +278,10 @@ describe("single-track Note MCP Editor interface", { tags: ["mock"] }, () => {
 
         const next = { title: "Agent edit", text: "Shared model" };
         expect(
-          (await client.callTool({ name: "update_note", arguments: next }))
+          await client.callTool({ name: "update_note", arguments: next }),
+        ).toEqual({ content: [] });
+        expect(
+          (await client.callTool({ name: "session_state", arguments: {} }))
             .structuredContent,
         ).toMatchObject({
           model: next,
@@ -425,7 +431,11 @@ describe("single-track Note MCP Editor interface", { tags: ["mock"] }, () => {
             text: "# Section\n\nBody 1",
           },
         });
-        expect(firstUpdate.structuredContent).toMatchObject({
+        expect(firstUpdate).toEqual({ content: [] });
+        expect(
+          (await client.callTool({ name: "session_state", arguments: {} }))
+            .structuredContent,
+        ).toMatchObject({
           model: { title: "Channel Edit 1", text: "# Section\n\nBody 1" },
           meta: { revision: 1, dirty: true, confirmedCid: cid },
         });
@@ -438,7 +448,11 @@ describe("single-track Note MCP Editor interface", { tags: ["mock"] }, () => {
             text: "# Section\n\nBody 2",
           },
         });
-        expect(secondUpdate.structuredContent).toMatchObject({
+        expect(secondUpdate).toEqual({ content: [] });
+        expect(
+          (await client.callTool({ name: "session_state", arguments: {} }))
+            .structuredContent,
+        ).toMatchObject({
           model: { title: "Channel Edit 2", text: "# Section\n\nBody 2" },
           meta: { revision: 2, dirty: true, confirmedCid: cid },
         });

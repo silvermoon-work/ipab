@@ -304,9 +304,10 @@ describe("MCP Console viewport bootstrap (mock)", { tags: ["mock"] }, () => {
 
   it("forwards swarms() and refresh({ identityKeys }) via createMcpConsoleClient (TC-04)", async () => {
     const { createMcpConsoleClient } = await import("../src/web/mcp-view.js");
-    const callTool = vi.fn((name: string, args: Record<string, unknown>) => {
+    const callTool = vi.fn<McpAppViewClient["callTool"]>((name, args = {}) => {
       if (name === "console_swarms") {
         return Promise.resolve({
+          content: [],
           structuredContent: {
             snapshotVersion: 1,
             sampledAt: "2026-12-08T01:00:00.000Z",
@@ -323,6 +324,7 @@ describe("MCP Console viewport bootstrap (mock)", { tags: ["mock"] }, () => {
         });
       }
       return Promise.resolve({
+        content: [],
         structuredContent: {
           sampledAt: "2026-12-08T01:00:00.000Z",
           refreshed: 1,
@@ -347,9 +349,10 @@ describe("MCP Console viewport bootstrap (mock)", { tags: ["mock"] }, () => {
 
   it("forwards profile, fsLs, fsStat, fsSearch and propagates isError failures (TC-07)", async () => {
     const { createMcpConsoleClient } = await import("../src/web/mcp-view.js");
-    const callTool = vi.fn((name: string, args: Record<string, unknown>) => {
+    const callTool = vi.fn<McpAppViewClient["callTool"]>((name, args = {}) => {
       if (name === "console_profile") {
         return Promise.resolve({
+          content: [],
           structuredContent: {
             snapshotVersion: 1,
             sampledAt: "2026-12-08T01:00:00.000Z",
@@ -359,6 +362,7 @@ describe("MCP Console viewport bootstrap (mock)", { tags: ["mock"] }, () => {
       }
       if (name === "console_fs_ls") {
         return Promise.resolve({
+          content: [],
           structuredContent: {
             snapshotVersion: 2,
             sampledAt: "2026-12-08T01:00:00.000Z",
@@ -377,6 +381,7 @@ describe("MCP Console viewport bootstrap (mock)", { tags: ["mock"] }, () => {
       }
       if (name === "console_fs_stat") {
         return Promise.resolve({
+          content: [],
           structuredContent: {
             snapshotVersion: 3,
             sampledAt: "2026-12-08T01:00:00.000Z",
@@ -407,6 +412,7 @@ describe("MCP Console viewport bootstrap (mock)", { tags: ["mock"] }, () => {
           });
         }
         return Promise.resolve({
+          content: [],
           structuredContent: {
             snapshotVersion: 4,
             sampledAt: "2026-12-08T01:00:00.000Z",

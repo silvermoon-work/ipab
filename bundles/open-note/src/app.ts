@@ -125,11 +125,7 @@ export interface ShowNoteOutput {
   readonly summary: string;
 }
 
-export const showNoteQuery: EditorQuery<
-  NoteModel,
-  Record<string, never>,
-  ShowNoteOutput
-> = {
+export const showNoteQuery: EditorQuery<NoteModel, Record<string, never>> = {
   description:
     "Show the shared note in the interactive Open Note view and return a plain-text summary with Markdown blocks.",
   input: emptyInputSchema,
@@ -151,26 +147,27 @@ export const showNoteQuery: EditorQuery<
       "Content:",
       model.text,
     ].join("\n");
-    return { model, blocks, summary };
+    return {
+      content: [{ type: "text", text: summary }],
+      structuredContent: { model, blocks, summary },
+    };
   },
 };
 
-export const readEntryQuery: EditorQuery<
-  NoteModel,
-  Record<string, never>,
-  NoteModel
-> = {
+export const readEntryQuery: EditorQuery<NoteModel, Record<string, never>> = {
   description:
     "Read the current shared note. No other CID or path is accessible.",
   input: emptyInputSchema,
-  execute: (model) => model,
+  execute: (model) => ({ content: [], structuredContent: { ...model } }),
 };
 
 export const updateNoteOperator: EditorOperator<NoteModel, NoteModel> = {
   description:
     "Replace the shared validated note model in memory. Does not persist until save.",
   input: noteSchema,
-  apply: (_prev, input) => ({ title: input.title, text: input.text }),
+  apply: (_prev, input) => ({
+    model: { title: input.title, text: input.text },
+  }),
 };
 
 export const noteEditor = defineEditor<NoteModel>({

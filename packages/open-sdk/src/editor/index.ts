@@ -1,4 +1,8 @@
 export {
+  ImageContentSchema,
+  type CallToolResult,
+  type ImageContent,
+  type OperatorApplyResult,
   defineEditor,
   supportedTypes,
   type BundleCodec,
@@ -44,6 +48,7 @@ export {
   type OpenSessionOutcome,
   type OpenSessionReport,
   type OpenSessionState,
+  type OpenSessionApplyResult,
   type OpenSessionStatus,
   type OpenStorage,
   type OpenTargetInfo,

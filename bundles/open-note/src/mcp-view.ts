@@ -342,7 +342,9 @@ export function createNoteViewMount(options?: {
       const version = editVersion;
       pendingModels.add(model);
       try {
-        const next = await runtime.apply("update_note", model);
+        const result = await runtime.apply("update_note", model);
+        if (result.isError) throw new Error("Note update failed");
+        const next = runtime.current;
         if (disposed || version !== editVersion) return;
         draft.accept(next.model, next.meta.revision);
         syncFormFromDraft(next);
@@ -447,7 +449,9 @@ export function createNoteViewMount(options?: {
 
     draftRestoreBtn.addEventListener("click", () => {
       void runAction(async () => {
-        const restored = await runtime.apply("restore_draft", {});
+        const result = await runtime.apply("restore_draft", {});
+        if (result.isError) throw new Error("Draft restore failed");
+        const restored = runtime.current;
         draft.accept(restored.model, restored.meta.revision);
         syncFormFromDraft(restored);
         statusEl.textContent = `已恢复本机草稿（rev ${String(restored.meta.revision)}），请点击 Save 确认保存。`;
@@ -456,7 +460,9 @@ export function createNoteViewMount(options?: {
 
     draftDiscardBtn.addEventListener("click", () => {
       void runAction(async () => {
-        const next = await runtime.apply("discard_draft", {});
+        const result = await runtime.apply("discard_draft", {});
+        if (result.isError) throw new Error("Draft discard failed");
+        const next = runtime.current;
         renderMeta(next);
         updateControlsDisabled(next);
         statusEl.textContent = "已丢弃本机未保存草稿。";

@@ -69,10 +69,11 @@ export const mountDocumentView: EditorViewMount<DocumentModel, HTMLElement> = (
 
   applyBtn.addEventListener("click", () => {
     runAction("Applying changes", async () => {
-      await runtime.apply("update_document", {
+      const result = await runtime.apply("update_document", {
         title: titleInput.value,
         text: textInput.value,
       });
+      if (result.isError) throw new Error("Document update failed.");
       statusEl.textContent = "Document updated in session memory.";
     });
   });

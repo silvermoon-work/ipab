@@ -4,6 +4,7 @@ import {
   bootEditorView,
   MCP_APPS_PROTOCOL_VERSION,
   McpAppRpcError,
+  OpenViewSyncError,
   OPEN_SESSION_UPDATED_NOTIFICATION,
   connectMcpAppView,
   subscribeOpenSessionUpdates,
@@ -14,6 +15,7 @@ import {
   type McpAppViewClient,
   type OpenSessionViewState,
 } from "../src/mcp-apps/view.js";
+import { imageResult } from "./tool-fixtures.js";
 
 interface JsdomDocument {
   readonly visibilityState: string;
@@ -50,14 +52,14 @@ interface SentMessage {
 
 function setupHostHarness() {
   const sent: SentMessage[] = [];
-  vi.spyOn(domGlobals.window.parent, "postMessage").mockImplementation(
-    (message: unknown, targetOrigin?: unknown) => {
+  const postMessage = vi
+    .spyOn(domGlobals.window.parent, "postMessage")
+    .mockImplementation((message: unknown, targetOrigin?: unknown) => {
       sent.push({
         message: message as Record<string, unknown>,
         targetOrigin: typeof targetOrigin === "string" ? targetOrigin : "",
       });
-    },
-  );
+    });
 
   function sendFromHost(
     data: unknown,
@@ -74,10 +76,273 @@ function setupHostHarness() {
     return entry.message;
   }
 
-  return { sent, sendFromHost, lastSent };
+  return { sent, sendFromHost, lastSent, postMessage };
 }
 
 const activeClients = new Set<McpAppViewClient>();
+
+async function nativeRuntimeHarness() {
+  const host = setupHostHarness();
+  const requests: Record<string, unknown>[] = [];
+  const waiting: Array<(request: Record<string, unknown>) => void> = [];
+  const toolNames: string[] = [];
+  host.postMessage.mockImplementation((raw: unknown) => {
+    const request = raw as Record<string, unknown>;
+    if (request["method"] === "ui/initialize") {
+      queueMicrotask(() => {
+        host.sendFromHost({
+          jsonrpc: "2.0",
+          id: request["id"],
+          result: { hostContext: {}, hostCapabilities: {} },
+        });
+      });
+    } else if (request["method"] === "tools/call") {
+      const params = request["params"] as { name: string };
+      toolNames.push(params.name);
+      const waiter = waiting.shift();
+      if (waiter) waiter(request);
+      else requests.push(request);
+    }
+  });
+  const take = (): Promise<Record<string, unknown>> => {
+    const request = requests.shift();
+    return request
+      ? Promise.resolve(request)
+      : new Promise((resolve) => waiting.push(resolve));
+  };
+  const reply = (
+    request: Record<string, unknown>,
+    result: McpAppToolCallResult,
+  ) => {
+    host.sendFromHost({ jsonrpc: "2.0", id: request["id"], result });
+  };
+  const state = (
+    title: string,
+    revision: number,
+    saved = false,
+  ): McpAppToolCallResult => ({
+    content: [],
+    structuredContent: {
+      model: { title },
+      meta: {
+        revision,
+        confirmedCid: saved ? "cid-saved" : "cid-0",
+        dirty: !saved,
+        readOnly: false,
+        status: "open",
+        target: {
+          uri: "ipab://local/test",
+          writable: true,
+          baseCid: saved ? "cid-saved" : "cid-0",
+        },
+        pendingDraft: null,
+      },
+    },
+  });
+  let runtime!: EditorViewRuntime<{ title: string }>;
+  const starting = bootEditorView<{ title: string }>({
+    appInfo: { name: "native-view", version: "1" },
+    container: { textContent: "" },
+    debounceMs: 0,
+    mount: (_container, value) => {
+      runtime = value;
+    },
+  });
+  reply(await take(), state("A", 0));
+  const handle = await starting;
+  const event = (eventSeq: number, status = "active") => {
+    host.sendFromHost({
+      jsonrpc: "2.0",
+      method: OPEN_SESSION_UPDATED_NOTIFICATION,
+      params: {
+        sessionId: "s1",
+        eventSeq,
+        status,
+        revision: eventSeq,
+        targetBaseCid: "cid-0",
+      },
+    });
+  };
+  return { ...host, take, reply, state, runtime, handle, toolNames, event };
+}
+
+describe(
+  "native browser results and ordered synchronization",
+  { tags: ["mock"] },
+  () => {
+    it("TC-01/06: returns full results and native errors, refreshes only known state, including draft actions", async () => {
+      const h = await nativeRuntimeHarness();
+      try {
+        const raw = imageResult();
+        const query = h.runtime.query("inspect");
+        const queryRequest = await h.take();
+        expect(queryRequest["params"]).toEqual({
+          name: "inspect",
+          arguments: {},
+        });
+        h.reply(queryRequest, raw);
+        expect(await query).toEqual(raw);
+        expect(h.runtime.current.model.title).toBe("A");
+        for (const name of ["annotate", "restore_draft", "discard_draft"]) {
+          let settled = false;
+          const applying = h.runtime.apply(name, {}).then((result) => {
+            settled = true;
+            return result;
+          });
+          h.reply(await h.take(), raw);
+          const refresh = await h.take();
+          expect(refresh["params"]).toEqual({
+            name: "session_state",
+            arguments: {},
+          });
+          expect(settled).toBe(false);
+          h.reply(refresh, h.state("authoritative", 1));
+          expect(await applying).toEqual(raw);
+          expect(h.runtime.current.model.title).toBe("authoritative");
+        }
+        for (const call of [
+          () => h.runtime.query("failed"),
+          () => h.runtime.apply("failed", {}),
+        ]) {
+          const pending = call();
+          h.reply(await h.take(), { ...raw, isError: true });
+          expect(await pending).toEqual({ ...raw, isError: true });
+        }
+        for (const invalid of [null, [], "argument"]) {
+          // @ts-expect-error TC-01/02: explicit invalid roots cannot be converted to {}.
+          await expect(h.runtime.query("inspect", invalid)).rejects.toThrow(
+            "plain JSON object",
+          );
+          // @ts-expect-error TC-01/02: apply requires a JSON object too.
+          await expect(h.runtime.apply("annotate", invalid)).rejects.toThrow(
+            "plain JSON object",
+          );
+        }
+        expect(h.toolNames.filter((name) => name === "failed")).toHaveLength(2);
+      } finally {
+        h.handle.dispose();
+      }
+    });
+
+    it.each(["transport", "protocol", "invalid"] as const)(
+      "TC-08: retains committed result and cause after %s refresh failure without write replay",
+      async (failure) => {
+        const h = await nativeRuntimeHarness();
+        try {
+          const raw = imageResult();
+          const applying = h.runtime.apply("annotate", {});
+          h.reply(await h.take(), raw);
+          const refresh = await h.take();
+          const rejected =
+            expect(applying).rejects.toBeInstanceOf(OpenViewSyncError);
+          if (failure === "transport") {
+            h.sendFromHost({
+              jsonrpc: "2.0",
+              id: refresh["id"],
+              error: { code: -32000, message: "state unavailable" },
+            });
+          } else {
+            h.reply(
+              refresh,
+              failure === "protocol"
+                ? { content: [], isError: true }
+                : { content: [], structuredContent: { invalid: true } },
+            );
+          }
+          await rejected;
+          const error: unknown = await applying.catch(
+            (cause: unknown) => cause,
+          );
+          if (!(error instanceof OpenViewSyncError))
+            throw new Error("Missing sync error");
+          expect(error.result).toEqual(raw);
+          expect(error.cause).toBeInstanceOf(Error);
+          expect(error.message).not.toContain("iVBOR");
+          expect(h.runtime.current.model.title).toBe("A");
+          expect(
+            h.toolNames.filter((name) => name === "annotate"),
+          ).toHaveLength(1);
+          const next = h.runtime.apply("new-write", {});
+          h.reply(await h.take(), { content: [] });
+          h.reply(await h.take(), h.state("B", 2));
+          await next;
+          expect(h.runtime.current.model.title).toBe("B");
+        } finally {
+          h.handle.dispose();
+        }
+      },
+    );
+
+    it("TC-07: serializes old event reads, apply plus fresh read, and same-revision save metadata", async () => {
+      const h = await nativeRuntimeHarness();
+      try {
+        h.event(1);
+        const stale = await h.take();
+        const applying = h.runtime.apply("annotate", {});
+        const saving = h.runtime.save();
+        expect(h.toolNames).toEqual(["session_state", "session_state"]);
+        h.reply(stale, h.state("old-event", 1));
+        const operator = await h.take();
+        expect(operator["params"]).toMatchObject({ name: "annotate" });
+        h.reply(operator, imageResult());
+        const fresh = await h.take();
+        expect(fresh["params"]).toMatchObject({ name: "session_state" });
+        expect(h.toolNames).not.toContain("save");
+        h.reply(fresh, h.state("B", 2));
+        await applying;
+        const save = await h.take();
+        h.reply(save, {
+          content: [],
+          structuredContent: {
+            status: "saved",
+            revision: 2,
+            bundleCid: "cid-saved",
+            uri: "ipab://local/test",
+          },
+        });
+        await saving;
+        expect(h.runtime.current).toMatchObject({
+          model: { title: "B" },
+          meta: {
+            revision: 2,
+            dirty: false,
+            confirmedCid: "cid-saved",
+            target: { baseCid: "cid-saved" },
+          },
+        });
+        h.event(3);
+        const afterSave = await h.take();
+        h.reply(afterSave, h.state("B", 2, true));
+        await Promise.resolve();
+        expect(h.runtime.current.meta.confirmedCid).toBe("cid-saved");
+      } finally {
+        h.handle.dispose();
+      }
+    });
+
+    it.each(["terminal", "dispose"] as const)(
+      "TC-07: ignores late open fetch after %s",
+      async (end) => {
+        const h = await nativeRuntimeHarness();
+        const changed = vi.fn();
+        h.runtime.subscribe(changed);
+        h.event(1);
+        const refresh = await h.take();
+        if (end === "terminal") h.event(2, "finished");
+        else h.handle.dispose();
+        const before = changed.mock.calls.length;
+        h.reply(refresh, h.state("late-open", 1));
+        await Promise.resolve();
+        await Promise.resolve();
+        expect(h.runtime.current.model.title).toBe("A");
+        expect(changed).toHaveBeenCalledTimes(before);
+        if (end === "terminal")
+          expect(h.runtime.current.meta.status).toBe("closed");
+        h.handle.dispose();
+      },
+    );
+  },
+);
 
 async function handshake(
   harness: ReturnType<typeof setupHostHarness>,
@@ -143,9 +408,12 @@ describe(
       harness.sendFromHost({
         jsonrpc: "2.0",
         id: toolReq["id"],
-        result: { structuredContent: { revision: 2 } },
+        result: { content: [], structuredContent: { revision: 2 } },
       });
-      expect(await toolPromise).toEqual({ structuredContent: { revision: 2 } });
+      expect(await toolPromise).toEqual({
+        content: [],
+        structuredContent: { revision: 2 },
+      });
 
       // readResource (Layer 1 capability)
       const resPromise = client.readResource("ui://test/view");
@@ -210,6 +478,7 @@ describe(
       const harness = setupHostHarness();
 
       let currentState: McpAppToolCallResult = {
+        content: [],
         structuredContent: {
           model: { text: "v0" },
           revision: 0,
@@ -246,6 +515,7 @@ describe(
 
       // Step 2: burst notifications (revision 1 and revision 2) coalesce into one session_state fetch
       currentState = {
+        content: [],
         structuredContent: {
           model: { text: "v2" },
           revision: 2,
@@ -305,6 +575,7 @@ describe(
       localDraft = "local draft";
       dirty = true;
       currentState = {
+        content: [],
         structuredContent: {
           model: { text: "v3-remote" },
           revision: 3,
@@ -339,6 +610,7 @@ describe(
       // Step 5: targetBaseCid change alone (same revision) triggers sync
       dirty = false;
       currentState = {
+        content: [],
         structuredContent: {
           model: { text: "v3-remote" },
           revision: 3,
@@ -412,6 +684,7 @@ describe(
       let rev = 0;
       const callTool = vi.fn(() =>
         Promise.resolve<McpAppToolCallResult>({
+          content: [],
           structuredContent: { revision: rev, target: null },
         }),
       );
@@ -494,6 +767,7 @@ describe(
           return Promise.reject(new Error("fetch failed"));
         }
         return Promise.resolve<McpAppToolCallResult>({
+          content: [],
           structuredContent: {
             revision: 5,
             target: { baseCid: "cid-5" },
@@ -591,6 +865,7 @@ describe(
       });
       // Stale eventSeq <= knownEventSeq after first resolves will be ignored
       resolveFirst?.({
+        content: [],
         structuredContent: {
           revision: 1,
           target: { baseCid: "cid-1" },
@@ -832,13 +1107,14 @@ describe(
                 respondFromHost({
                   jsonrpc: "2.0",
                   id,
-                  result: { structuredContent: serverState },
+                  result: { content: [], structuredContent: serverState },
                 });
               } else if (params.name === "read_summary") {
                 respondFromHost({
                   jsonrpc: "2.0",
                   id,
                   result: {
+                    content: [],
                     structuredContent: {
                       summary: `Summary: ${serverState.model.title}`,
                     },
@@ -858,7 +1134,7 @@ describe(
                 respondFromHost({
                   jsonrpc: "2.0",
                   id,
-                  result: { structuredContent: serverState },
+                  result: { content: [] },
                 });
               } else if (params.name === "save") {
                 serverState = {
@@ -876,6 +1152,7 @@ describe(
                   jsonrpc: "2.0",
                   id,
                   result: {
+                    content: [],
                     isError: false,
                     structuredContent: {
                       status: "saved",
@@ -894,6 +1171,7 @@ describe(
                   jsonrpc: "2.0",
                   id,
                   result: {
+                    content: [],
                     structuredContent: {
                       status: "closed",
                       bundleCid: serverState.meta.confirmedCid,
@@ -947,18 +1225,16 @@ describe(
       });
 
       // Step 3: query
-      const summary = await capturedRuntime.query<{ summary: string }>(
-        "read_summary",
-        {},
-      );
-      expect(summary).toEqual({ summary: "Summary: v0" });
+      const summary = await capturedRuntime.query("read_summary", {});
+      expect(summary.structuredContent).toEqual({ summary: "Summary: v0" });
       expect(capturedRuntime.current.meta.revision).toBe(0);
 
       // Step 4: apply operator
       const applied = await capturedRuntime.apply("set_title", { title: "v2" });
-      expect(applied.model.title).toBe("v2");
-      expect(applied.meta.revision).toBe(1);
-      expect(applied.meta.dirty).toBe(true);
+      expect(applied).toEqual({ content: [] });
+      expect(capturedRuntime.current.model.title).toBe("v2");
+      expect(capturedRuntime.current.meta.revision).toBe(1);
+      expect(capturedRuntime.current.meta.dirty).toBe(true);
       expect(container.textContent).toBe("v2@1");
 
       // Step 5: external remote update notification
@@ -1068,7 +1344,7 @@ describe(
                   respondFromHost({
                     jsonrpc: "2.0",
                     id,
-                    result: { structuredContent: { wrong: true } },
+                    result: { content: [], structuredContent: { wrong: true } },
                   });
                 } else {
                   respondFromHost({
@@ -1115,6 +1391,7 @@ describe(
                   jsonrpc: "2.0",
                   id,
                   result: {
+                    content: [],
                     isError: false,
                     structuredContent: {
                       status: "conflict",
@@ -1169,10 +1446,14 @@ describe(
           rt = runtime;
         },
       });
-      await expect(rt.query("fail_query")).rejects.toThrow("query-boom");
-      await expect(rt.apply("fail_op", {})).rejects.toThrow(
-        'Operator "fail_op"',
-      );
+      await expect(rt.query("fail_query")).resolves.toEqual({
+        isError: true,
+        content: [{ type: "text", text: "query-boom" }],
+      });
+      await expect(rt.apply("fail_op", {})).resolves.toEqual({
+        isError: true,
+        content: [],
+      });
       const conflict = await rt.save({ expectCid: "cid-0" });
       expect(conflict.status).toBe("conflict");
       expect(rt.current.meta.dirty).toBe(true);
@@ -1238,6 +1519,7 @@ describe(
                     jsonrpc: "2.0",
                     id,
                     result: {
+                      content: [],
                       structuredContent: {
                         model: { v: 1 },
                         meta: {
@@ -1262,7 +1544,10 @@ describe(
                 respondFromHost({
                   jsonrpc: "2.0",
                   id,
-                  result: { structuredContent: { notState: true } },
+                  result: {
+                    content: [],
+                    structuredContent: { notState: true },
+                  },
                 });
               } else if (params.name === "plain_query") {
                 respondFromHost({
@@ -1283,13 +1568,17 @@ describe(
                   respondFromHost({
                     jsonrpc: "2.0",
                     id,
-                    result: { structuredContent: { missingStatus: true } },
+                    result: {
+                      content: [],
+                      structuredContent: { missingStatus: true },
+                    },
                   });
                 } else {
                   respondFromHost({
                     jsonrpc: "2.0",
                     id,
                     result: {
+                      content: [],
                       isError: false,
                       structuredContent: {
                         status: "saved",
@@ -1338,12 +1627,17 @@ describe(
         },
       });
 
-      await expect(rt.query("plain_query", "non-object-arg")).resolves.toBe(
-        "plain-text-answer",
+      // @ts-expect-error TC-01: non-object arguments are rejected, not silently replaced.
+      await expect(rt.query("plain_query", "non-object-arg")).rejects.toThrow(
+        "plain JSON object",
       );
+      // @ts-expect-error TC-01: apply requires an arguments object.
       await expect(rt.apply("bad_op", "non-object-arg")).rejects.toThrow(
-        "Invalid state payload",
+        "plain JSON object",
       );
+      await expect(rt.query("plain_query", {})).resolves.toEqual({
+        content: [{ type: "text", text: "plain-text-answer" }],
+      });
 
       saveMode = "error";
       await expect(rt.save()).rejects.toThrow("Save failed");

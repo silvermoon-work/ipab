@@ -3,6 +3,8 @@ export {
   connectMcpAppView,
   MCP_APPS_PROTOCOL_VERSION,
   McpAppRpcError,
+  type CallToolResult,
+  type ImageContent,
   type BootViewerViewOptions,
   type ConnectMcpAppViewOptions,
   type McpAppDocumentLike,

@@ -57,13 +57,13 @@ App authors choose between two explicit tiers in `@ipab/open-sdk`:
   and the in-memory `Model`. Multiple Codecs in one Editor share the same
   `Model` validator, never a global mutable model instance. A Codec without
   `save` is read-only.
-- **Query (`EditorQuery<Model, Input, Output>` /
-  `ViewerQuery<Model, Input, Output>`)**: read-only content slice or projection
-  `(Model, Input) → Output` (automatically registered as a read-only MCP tool,
-  optionally bound to a `viewUri`).
+- **Query (`EditorQuery<Model, Input>` / `ViewerQuery<Model, Input>`)**:
+  read-only `(Model, Input) → CallToolResult` (automatically registered as a
+  read-only MCP tool, optionally bound to a `viewUri`).
 - **Operator (`EditorOperator<Model, Input>`)**: pure write state transition
-  `(PrevModel, Input) → NextModel` (automatically serialized through the session
-  queue and exposed only when the session is writable).
+  `(PrevModel, Input) → { model: NextModel, result?: CallToolResult }`
+  (automatically serialized through the session queue and exposed only when the
+  session is writable).
 - **View (`EditorViewDeclaration` / `ViewerViewDeclaration`)**: declares an
   offline self-contained `ui://` HTML entry asset inside the App Bundle. In the
   browser, Editor Views boot via `bootEditorView({ appInfo, container, mount })`
@@ -86,6 +86,49 @@ session lifecycle: an isolated working `model`, a monotonic in-memory `revision`
 lazily readable. Queries receive isolated read snapshots; Operators execute in
 acceptance order on isolated state and are runtime-validated before commit.
 Failed or cancelled writes do not leak partial model changes.
+
+### Native multimodal input/output
+
+Query results and Operator `result` are complete native MCP results: explicit
+`content` arrays (including actual image blocks), optional `structuredContent`,
+`isError`, annotations and block/result `_meta` are preserved without automatic
+JSON-text wrapping or Model injection. Omitted Operator results become
+`{ content: [] }`. A valid `isError: true` result resolves intact and does not
+commit its candidate. Invalid Model/result, non-JSON data, budget errors, and
+precommit cancellation do not commit; validation precedes mutation.
+
+Image inputs use native `ImageContentSchema` nested in ordinary JSON arguments.
+The SDK neither invents an incoming content channel nor downloads image URIs or
+decodes media. Arguments and entire native results each have a fixed 768 KiB
+(786,432-byte) UTF-8 JSON budget, including metadata and all image copies; the
+existing 1 MiB whole-channel-message cap remains authoritative. Results require
+explicit `content`; accessors, custom `toJSON`, cycles, non-finite numbers and
+other non-JSON values are rejected rather than silently serialized.
+
+This is a breaking author API change, not heuristic compatibility: remove
+Query's third generic, explicitly choose native content/structured fields, and
+return an Operator envelope instead of a bare Model. Node apply now returns
+`{ state, result }`. Browser query/apply return the full native result; use
+`runtime.current` for state after successful apply. Browser apply performs a
+separate app-only `session_state` read before resolving and orders this read
+with local writes/save. Postcommit refresh failure is `OpenViewSyncError` with
+the original `result` and `cause`; it does not replay the write or imply
+rollback.
+
+Daemon domain forwarding adds only the reserved versioned
+`_meta["io.ipab/session-call"] = { version: 1, sessionId, tool }`. Known
+open/exec/view system results use
+`_meta["io.ipab/session-view"] = { version: 1 }`. Both keys are reserved against
+application spoofing; Shell controllers and inline scripts recognize exact
+versions instead of guessing from business `sessionId`, `model`, `result` or
+`content` fields. App-only state visibility is unchanged. Business metadata is
+not promoted into text or model context.
+
+See the
+[SDK examples and executable local protocol fixture](../packages/open-sdk/README.md#native-tool-results-and-image-arguments).
+Actual Host attachment mapping, image rendering and model vision require
+separate manual verification on a capable Host/model. Protocol tests do not
+establish visual understanding or the user's final Deployment consensus.
 
 `runEditor` automatically registers declared Views, Queries, Operators (when
 writable), and built-in session lifecycle tools on the zero-port `ipab.mcp`

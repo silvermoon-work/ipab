@@ -53,14 +53,14 @@ const noteEditor = defineEditor({
     get_text: {
       description: "Get note text",
       input: z.object({}).strict(),
-      execute: (m) => ({ text: m.text }),
+      execute: (m) => ({ content: [], structuredContent: { text: m.text } }),
     },
   },
   operators: {
     set_text: {
       description: "Set note text",
       input: z.object({ text: z.string() }).strict(),
-      apply: (_prev, input) => ({ text: input.text }),
+      apply: (_prev, input) => ({ model: { text: input.text } }),
     },
   },
 });

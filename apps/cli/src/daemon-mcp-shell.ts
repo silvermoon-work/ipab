@@ -146,10 +146,22 @@ function extractSessionTarget(params: Record<string, unknown>): {
   readonly sessionId: string | null;
   readonly viewUri: string | null;
   readonly frameUrl: string | null;
+  readonly webUrl: string | null;
 } {
-  const source = isRecord(params.structuredContent)
-    ? params.structuredContent
-    : params;
+  const meta = isRecord(params._meta) ? params._meta : {};
+  const call = meta["io.ipab/session-call"];
+  const system = meta["io.ipab/session-view"];
+  const source =
+    isRecord(call) &&
+    call.version === 1 &&
+    typeof call.sessionId === "string" &&
+    typeof call.tool === "string"
+      ? call
+      : isRecord(system) && system.version === 1
+        ? isRecord(params.structuredContent)
+          ? params.structuredContent
+          : params
+        : {};
   const sessionId =
     typeof source.sessionId === "string" && source.sessionId.trim().length > 0
       ? source.sessionId.trim()
@@ -159,7 +171,7 @@ function extractSessionTarget(params: Record<string, unknown>): {
       ? source.viewUri.trim()
       : null;
   const frameUrl = extractFrameUrl(source);
-  return { sessionId, viewUri, frameUrl };
+  return { sessionId, viewUri, frameUrl, webUrl: extractWebUrl(source) };
 }
 
 function extractHtmlFromFetchResult(result: unknown): string | null {
@@ -185,53 +197,6 @@ function extractHtmlFromFetchResult(result: unknown): string | null {
     }
   }
   return null;
-}
-
-function unwrapToolResultParams(
-  params: Record<string, unknown>,
-): Record<string, unknown> {
-  if (
-    isRecord(params.structuredContent) &&
-    typeof params.structuredContent.sessionId === "string" &&
-    typeof params.structuredContent.tool === "string" &&
-    "result" in params.structuredContent
-  ) {
-    const inner = params.structuredContent.result;
-    const isErr =
-      params.structuredContent.isError === true || params.isError === true;
-    if (isRecord(inner)) {
-      if (
-        "content" in inner ||
-        "structuredContent" in inner ||
-        "isError" in inner ||
-        "_meta" in inner
-      ) {
-        return { ...inner };
-      }
-      return {
-        ...(Array.isArray(params.content) ? { content: params.content } : {}),
-        structuredContent: inner,
-        ...(isErr ? { isError: true } : {}),
-        ...(isRecord(params._meta) ? { _meta: params._meta } : {}),
-      };
-    }
-    if (Array.isArray(inner)) {
-      return {
-        content: inner,
-        ...(isErr ? { isError: true } : {}),
-      };
-    }
-  }
-  if (
-    typeof params.sessionId === "string" &&
-    typeof params.tool === "string" &&
-    "result" in params
-  ) {
-    const inner = params.result;
-    if (isRecord(inner)) return { ...inner };
-    if (Array.isArray(inner)) return { content: inner };
-  }
-  return params;
 }
 
 function extractRpcErrorMessage(result: unknown, fallback: string): string {
@@ -754,7 +719,7 @@ export function createSessionHostController(
 
     if (method === "ui/notifications/tool-result") {
       const target = extractSessionTarget(params);
-      const unwrapped = unwrapToolResultParams(params);
+      const unwrapped = params;
       if (!target.sessionId) {
         if (mounted && innerInitialized) {
           postToInner({
@@ -788,11 +753,7 @@ export function createSessionHostController(
       mountSessionView(
         target.sessionId,
         target.viewUri,
-        extractWebUrl(
-          isRecord(params.structuredContent)
-            ? params.structuredContent
-            : params,
-        ),
+        target.webUrl,
         target.frameUrl,
       );
     }
@@ -1259,33 +1220,6 @@ html,body{margin:0;padding:0;width:100%;height:100%;overflow:hidden;background:t
       : { srcdoc: true, nestedLevel: 2 };
     return caps;
   }
-  function unwrapToolResult(params){
-    if (isRecord(params.structuredContent) && typeof params.structuredContent.sessionId === "string" && typeof params.structuredContent.tool === "string" && ("result" in params.structuredContent)) {
-      var inner = params.structuredContent.result;
-      var isErr = params.structuredContent.isError === true || params.isError === true;
-      if (isRecord(inner)) {
-        if (("content" in inner) || ("structuredContent" in inner) || ("isError" in inner) || ("_meta" in inner)) {
-          return Object.assign({}, inner);
-        }
-        var wrapped = { structuredContent: inner };
-        if (Array.isArray(params.content)) wrapped.content = params.content;
-        if (isErr) wrapped.isError = true;
-        if (isRecord(params._meta)) wrapped._meta = params._meta;
-        return wrapped;
-      }
-      if (Array.isArray(inner)) {
-        var arrRes = { content: inner };
-        if (isErr) arrRes.isError = true;
-        return arrRes;
-      }
-    }
-    if (typeof params.sessionId === "string" && typeof params.tool === "string" && ("result" in params)) {
-      var direct = params.result;
-      if (isRecord(direct)) return Object.assign({}, direct);
-      if (Array.isArray(direct)) return { content: direct };
-    }
-    return params;
-  }
   function extractErrMsg(res, fallback){
     if (!isRecord(res)) return fallback;
     if (isRecord(res.structuredContent) && isRecord(res.structuredContent.error) && typeof res.structuredContent.error.message === "string") {
@@ -1384,7 +1318,11 @@ html,body{margin:0;padding:0;width:100%;height:100%;overflow:hidden;background:t
     });
   }
   function extractTarget(params){
-    var src = isRecord(params.structuredContent) ? params.structuredContent : params;
+    var meta = isRecord(params._meta) ? params._meta : {};
+    var call = meta["io.ipab/session-call"];
+    var system = meta["io.ipab/session-view"];
+    var src = isRecord(call) && call.version === 1 && typeof call.sessionId === "string" && typeof call.tool === "string"
+      ? call : isRecord(system) && system.version === 1 ? (isRecord(params.structuredContent) ? params.structuredContent : params) : {};
     var sid = typeof src.sessionId === "string" && src.sessionId.trim() ? src.sessionId.trim() : null;
     var uri = typeof src.viewUri === "string" && src.viewUri.trim() ? src.viewUri.trim() : null;
     return { sessionId: sid, viewUri: uri, webUrl: webUrlFrom(src), frameUrl: frameUrlFrom(src) };
@@ -1584,7 +1522,7 @@ html,body{margin:0;padding:0;width:100%;height:100%;overflow:hidden;background:t
       }
       if (method === "ui/notifications/tool-result") {
         var target = extractTarget(params);
-        var unwrapped = unwrapToolResult(params);
+        var unwrapped = params;
         if (!target.sessionId) {
           if (mounted && innerInitialized) postInner({ jsonrpc: "2.0", method: method, params: unwrapped });
           else pendingToolResult = unwrapped;

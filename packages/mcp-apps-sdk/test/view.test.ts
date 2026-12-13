@@ -1,6 +1,7 @@
 import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { ModuleKind, transpileModule } from "typescript";
 import {
   connectMcpAppView,
   MCP_APPS_PROTOCOL_VERSION,
@@ -122,15 +123,18 @@ describe(
   "TC-04: pure browser view client handshake, tool/resource calls, and teardown",
   { tags: ["unit"] },
   () => {
-    it("contains zero node:* or server SDK imports in src/view.ts", async () => {
+    it("emits zero node:* or server SDK runtime imports from src/view.ts", async () => {
       const source = await readFile(
         resolve(packageRoot, "src/view.ts"),
         "utf8",
       );
-      expect(source).not.toMatch(/from\s+["']node:/);
-      expect(source).not.toMatch(/from\s+["']@ipab\//);
-      expect(source).not.toMatch(/from\s+["']@modelcontextprotocol\//);
-      expect(source).not.toMatch(/from\s+["']zod["']/);
+      const runtime = transpileModule(source, {
+        compilerOptions: { module: ModuleKind.ESNext },
+      }).outputText;
+      expect(runtime).not.toMatch(/from\s+["']node:/);
+      expect(runtime).not.toMatch(/from\s+["']@ipab\//);
+      expect(runtime).not.toMatch(/from\s+["']@modelcontextprotocol\//);
+      expect(runtime).not.toMatch(/from\s+["']zod["']/);
     });
 
     it("throws when browser window is unavailable", async () => {
@@ -360,7 +364,9 @@ describe(
           if (pollCount === 2) {
             return { error: { code: -32000, message: "transient" } };
           }
-          return { result: { structuredContent: { count: pollCount } } };
+          return {
+            result: { content: [], structuredContent: { count: pollCount } },
+          };
         }
         return undefined;
       });
@@ -498,8 +504,10 @@ describe(
       expect(client.hostContext).toEqual({});
       expect(client.hostCapabilities).toEqual({});
 
-      // Non-record results normalize to {}
-      expect(await client.callTool("scalar")).toEqual({});
+      // Tool results require native content; resource behavior is unchanged.
+      await expect(client.callTool("scalar")).rejects.toThrow(
+        "Invalid native tool result",
+      );
       expect(await client.readResource("ui://demo/scalar")).toEqual({});
 
       // Malformed / unknown messages from parent are ignored without throwing

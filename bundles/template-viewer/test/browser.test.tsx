@@ -318,6 +318,7 @@ describe("TemplateViewer browser UI", { tags: ["unit"] }, () => {
               jsonrpc: "2.0",
               id: rpc["id"],
               result: {
+                content: [],
                 structuredContent: {
                   model: fixture,
                   meta: {

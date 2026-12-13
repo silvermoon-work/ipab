@@ -1223,10 +1223,14 @@ function displayVal(value: unknown, fallback = ""): string {
 function okResult(
   summary: string,
   structuredContent: Record<string, unknown>,
+  sessionView = false,
 ): CallToolResult {
   return {
     content: [{ type: "text", text: summary }],
     structuredContent,
+    ...(sessionView
+      ? { _meta: { "io.ipab/session-view": { version: 1 } } }
+      : {}),
   };
 }
 
@@ -1715,6 +1719,7 @@ export class DaemonMcpServer {
         return okResult(
           `Opened session ${s.sessionId}${opened.reused ? " (reused)" : ""} for ${target} (${s.readOnly ? "read-only" : "editable"}). Tools: ${toolNames}.${s.webUrl ? ` Web UI: ${s.webUrl}` : ""}`,
           payload,
+          true,
         );
       }
       case "session_exec": {
@@ -1754,6 +1759,7 @@ export class DaemonMcpServer {
         return okResult(
           `Started exec session ${s.sessionId} (${s.appCid ?? app}). Tools: ${toolNames}.${s.webUrl ? ` Web UI: ${s.webUrl}` : ""}`,
           payload,
+          true,
         );
       }
       case "session_list": {
@@ -1827,21 +1833,23 @@ export class DaemonMcpServer {
           caller: "model",
         });
         const downstream = called.result;
-        const textParts = downstream.content
-          .filter((c): c is { type: "text"; text: string } => c.type === "text")
-          .map((c) => c.text);
-        const summary =
-          textParts.join("\n") ||
-          `Called ${tool} on session ${sessionId}${downstream.isError ? " (error)" : ""}.`;
+        if (
+          downstream._meta &&
+          ["io.ipab/session-call", "io.ipab/session-view"].some((key) =>
+            Object.hasOwn(downstream._meta!, key),
+          )
+        ) {
+          throw new SessionRegistryError(
+            "VALIDATION_ERROR",
+            "Reserved result session routing metadata is already present.",
+          );
+        }
         return {
-          content: [{ type: "text", text: summary }],
-          structuredContent: {
-            sessionId,
-            tool,
-            result: downstream.structuredContent ?? downstream.content,
-            ...(downstream.isError ? { isError: true } : {}),
+          ...downstream,
+          _meta: {
+            ...downstream._meta,
+            "io.ipab/session-call": { version: 1, sessionId, tool },
           },
-          ...(downstream.isError ? { isError: true } : {}),
         };
       }
       case "session_view": {
@@ -1858,15 +1866,19 @@ export class DaemonMcpServer {
             viewed.sessionId,
             viewed.viewUri ?? undefined,
           );
-        return okResult(viewed.summary, {
-          sessionId: viewed.sessionId,
-          mode: viewed.mode,
-          status: viewed.status,
-          webUrl: viewed.webUrl,
-          viewUri: viewed.viewUri,
-          ...(frameUrl ? { frameUrl } : {}),
-          summary: viewed.summary,
-        });
+        return okResult(
+          viewed.summary,
+          {
+            sessionId: viewed.sessionId,
+            mode: viewed.mode,
+            status: viewed.status,
+            webUrl: viewed.webUrl,
+            viewUri: viewed.viewUri,
+            ...(frameUrl ? { frameUrl } : {}),
+            summary: viewed.summary,
+          },
+          true,
+        );
       }
       case "session_close": {
         const sessionId = strArg(args, "sessionId", true);
@@ -1939,16 +1951,7 @@ export class DaemonMcpServer {
           caller: "app",
         });
         const downstream = called.result;
-        return {
-          content: downstream.content,
-          ...(downstream.structuredContent !== undefined
-            ? { structuredContent: downstream.structuredContent }
-            : {}),
-          ...(downstream.isError ? { isError: true } : {}),
-          ...(downstream._meta !== undefined
-            ? { _meta: downstream._meta }
-            : {}),
-        };
+        return downstream;
       }
       case "session_ui_read_resource": {
         const sessionId = strArg(args, "sessionId", true);

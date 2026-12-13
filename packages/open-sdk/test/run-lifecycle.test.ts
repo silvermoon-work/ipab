@@ -50,7 +50,7 @@ function createNoteEditor(options: { readonly failLoad?: boolean } = {}) {
       set_text: {
         description: "Set text",
         input: z.object({ text: z.string() }).strict(),
-        apply: (_prev, input) => ({ text: input.text }),
+        apply: (_prev, input) => ({ model: { text: input.text } }),
       },
     },
   });

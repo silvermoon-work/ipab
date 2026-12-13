@@ -1,4 +1,5 @@
 export {
+  ImageContentSchema,
   defineViewer,
   supportedTypes,
   type BundleTypeDefinition,
@@ -10,6 +11,8 @@ export {
   type ViewerDefinition,
   type ViewerQuery,
   type ViewerViewDeclaration,
+  type CallToolResult,
+  type ImageContent,
 } from "../declarations.js";
 export { readOpenFile, type OpenHostContext } from "../host.js";
 export {

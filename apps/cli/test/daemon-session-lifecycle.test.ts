@@ -266,9 +266,16 @@ describe(
         },
       });
       expect(called.isError, textOf(called)).toBeFalsy();
+      expect(called).toMatchObject({
+        content: [{ type: "text", text: "edited" }],
+        structuredContent: { revision: 3, text: "hello" },
+        _meta: {
+          "io.ipab/session-call": { version: 1, sessionId, tool: "edit_note" },
+        },
+      });
       expect(
-        (called.structuredContent as { result?: unknown }).result,
-      ).toMatchObject({ revision: 3 });
+        (await current.registry.inspectSession(sessionId)).session.revision,
+      ).toBe(3);
 
       const checkpointed = await client.callTool({
         name: "session_call",
@@ -279,6 +286,11 @@ describe(
         },
       });
       expect(checkpointed.isError, textOf(checkpointed)).toBeFalsy();
+      expect(checkpointed.structuredContent).toMatchObject({
+        bundleCid: FAKE_BUNDLE_CID,
+        revision: 2,
+        title: "v1",
+      });
 
       const inspected = await client.callTool({
         name: "session_inspect",

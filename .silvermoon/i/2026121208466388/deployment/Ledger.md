@@ -371,3 +371,77 @@ node apps/cli/dist/main.js daemon stop --json
 node apps/cli/dist/main.js daemon status --json
 Remove-Item -Recurse -Force $env:IPAB_STATE_DIR
 ```
+
+## 5. 本机交互验收记录（2026-12-13）
+
+### 5.1 环境与修复基线
+
+- `main` 已快进至 `598a9981ccd1063d95446ac868780c32d51a00fd`。
+  本轮验收包含尚未提交的本地修复，不代表原始提交独立通过全部验收。
+- Node `26.14.0`、pnpm `12.29.0`；冻结安装、`pnpm link-cli`
+  全仓 19 包构建及最终根 `pnpm check` 通过。
+- 使用既有默认状态目录 `~/.local/share/ipab`，未清空原有数据。
+  Daemon PID `9765`、端口 `52478`，保留
+  `IPAB_SESSION_IDLE_TIMEOUT_MS=15000` 供继续验收。
+- 本轮修复：Host 将 App 相对 `assetEntry` 转换为静态资源子树相对路径；
+  Open Note 移除 Apply、统一 Save、自动同步内存脏态并等待在途编辑后保存；
+  Browser Host 关闭前等待在途 View 调用；
+  Template Viewer 正确响应 Host 深浅主题并保留独立页面的系统主题回退。
+- 最终 Open Note App：
+  `bafybeiawigtc4zwq3anljnibpfay6rwfisuuuc6urjetiwvjj66owyrrme`。
+  主题修复后的 Template Viewer App：
+  `bafybeig37amwgewl5odh6ugrlvgxkay53rugqpdqf6rzzsem5p5l43xq6i`。
+
+### 5.2 用户操作与独立核对
+
+- 初始 `inputCid`：
+  `bafybeievheah5axp3xon4co7rflcbm2x2nlw7jeuxuo77lcksx67hlnydm`。
+- 用户在 `s37` 编辑并 Save：`rev=7`、`dirty=false`，
+  `confirmedCid` 与 `fs stat` 一致，记录 `savedCid1`：
+  `bafybeigigpgj2qbsn5v5uyjl2b5mmhmfhdywj776ubv66kahnvmix3ynoq`。
+- `s37` 再次脏改后由用户确认三选一并 Discard & Close：
+  Session、Run 输出与路径 CID 均严格等于 `savedCid1`，脏改未落盘。
+- 新会话 `s43` 只编辑、从未 Save 后 Discard & Close：
+  `saved=false`，Session/Run `outputCid === inputCid === savedCid1`。
+- `s44` 用户制造脏态后直接关闭页面；断开最后 Browser SSE 后
+  约 `15.018` 秒以 `idle_timeout` 结束。Session/Run 输出与原路径仍为
+  `savedCid1`；对称草稿挂载于
+  `ipab://local/.ipab/drafts/swarms/local/docs/demo-note`。
+- `s46` 用户 Restore Draft 后核对内容正确、`rev=1`、`dirty=true`、
+  `confirmedCid=savedCid1`；用户 Save 后 `dirty=false`，原路径更新为
+  `savedCid2`，对称草稿路径自动删除：
+  `bafybeiguxi67l4qdkd3m77x4bxqof5yy7blzocunahdypq573xreax7bua`。
+- 用户确认 Console `s36` 各面板正常，Explorer `s41` 浏览与选中正常；
+  Testcase Viewer `s38` 只读、主题和 MCP App 焦点同步正常；
+  新 Template Viewer `s47` 预览、只读与主题切换正常。
+  两个 Viewer 均无 Save/写回入口，内容 CID 未变。
+
+### 5.3 明确边界与环境保留
+
+- MCP Apps 焦点上下文可进入对话。Browser Host 页面内选中与详情正常，
+  但其 `ui/update-model-context` 目前仅缓存并确认，没有桥接到 MCP 对话。
+  HTTP 200 不代表 Agent 已收到上下文；此跨 Host 能力未作为已实现项验收。
+- Template Viewer 尚未实现焦点上下文上报，本轮经范围确认仅修主题，
+  不新增该功能，也不宣称模板焦点同步通过。
+- 已清理本轮专用预检挂载及其草稿；保留正式 demo 内容、活跃验收会话、
+  Daemon 和未提交修复，未执行发布、提交或推送。
+- 本轮使用默认状态目录，**不可套用上一节临时目录删除命令**。
+  结束短超时测试后如需恢复常规空闲时间，应先确认没有未保存会话，
+  再不带该超时环境变量重启 Daemon。
+
+### 5.4 本轮用户 Confirm 与提交收口
+
+- 用户在完成逐项手动验收后明确要求“帮我在 Idea Confirm 验收通过”，并要求
+  按 Silvermoon 规则推进到底；另行明确授权普通提交并推送至 `origin/main`。
+- 第 5.1、5.3 节的“未提交”描述为交互验收当时的状态；上述补充修复现已提交于
+  `94ce0bcdc31688218cc9209da5948a87dac002f9`，并在包含该 commit 的
+  工作区再次执行根 `pnpm check` 通过。
+- 本轮 deployment 接受来源为用户本人，使用 `authority=user`；
+  历史 delegated 策略与历史事件完整保留，不把用户接受改记为 Agent 自验。
+- 为本轮更新后的 implementation/deployment 真实文件夹 tree 追加匹配的
+  submit/accept 元组；implementation 的 delegate 接受以前述已提交版本验证
+  为依据，deployment 的 user 接受以前述用户实际操作和明确 Confirm 为依据。
+- 第 5.3 节的两项能力边界继续有效，不因 Confirm 而标记为已实现。
+  最终完成状态仍须以材料与事件普通同步至 primary 后的
+  `silvermoon check-idea 2026121208466388 --json` 结果为准；
+  不发布 npm、不强推、不停止或清空保留的验收环境。

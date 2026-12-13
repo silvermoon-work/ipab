@@ -30,10 +30,15 @@ lifecycle boilerplate):
   `@ipab/open-sdk/editor/view` and mounts `EditorViewMount<NoteModel>`,
   displaying `meta.revision`, `meta.dirty`, `meta.confirmedCid`, and
   `meta.target`, rendering Markdown blocks, preserving dirty local drafts on
-  remote updates, providing a unified **Save** button (`Save to Target` /
-  `Save Checkpoint`) with inline CAS conflict resolution
-  (`runtime.save({ expectCid: remoteCid })`), and surfacing `meta.pendingDraft`
-  restore/discard banners when a local Hot Exit draft exists.
+  remote updates, automatically synchronizing edits to the in-memory session
+  without persisting them, and providing a single **Save** button with inline
+  CAS conflict resolution (`runtime.save({ expectCid: remoteCid })`), and
+  surfacing `meta.pendingDraft` restore/discard banners when a local Hot Exit
+  draft exists. Save waits for pending edits before confirming a Checkpoint;
+  typing does not require an Apply action. Synchronization errors retain the
+  local draft and appear in the status message. Browser Host Close Session waits
+  for pending View tool calls before deciding whether to show the
+  unsaved-changes dialog.
 
 ## Build
 

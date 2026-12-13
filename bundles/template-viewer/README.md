@@ -19,6 +19,8 @@ canonical type CID
 - **Local folder preview**: open a local template directory via
   `ipab open <folder>` which snapshots the directory to a content CID and opens
   the MCP App View in the Daemon Browser Host or connected MCP Host.
+- **Theme adaptation**: follows explicit MCP Host light/dark theme changes, with
+  system color preference as the standalone viewer fallback.
 - **Rendered export**: packages rendered output into an uncompressed `.zip`
   archive or single file for browser download. (When running inside IPAB's
   sandboxed iframe where browser downloads are restricted, use the copyable

@@ -2888,11 +2888,9 @@ export class SessionRegistry {
 
     let entryPath: string | null = null;
     if (view?.assetEntry !== undefined) {
-      const normalized = normalizeRelativeAssetPath(view.assetEntry);
-      if (normalized !== null) {
-        entryPath = normalized.startsWith("resources/mcp/")
-          ? normalized.slice("resources/mcp/".length)
-          : normalized;
+      entryPath = normalizeRelativeAssetPath(view.assetEntry);
+      if (entryPath?.startsWith("resources/mcp/")) {
+        entryPath = entryPath.slice("resources/mcp/".length);
       }
     }
     if (entryPath === null && session.views.length <= 1) {

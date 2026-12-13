@@ -677,6 +677,7 @@ export function renderBrowserHostHtml(params: BrowserHostPageParams): string {
       let pollTimer = null;
       let eventSource = null;
       let lastEventSeq = -1;
+      const pendingToolCalls = new Set();
 
       function isTerminalState(st) {
         return st === "finished" || st === "crashed" || st === "interrupted" || st === "disconnected";
@@ -793,12 +794,29 @@ export function renderBrowserHostHtml(params: BrowserHostPageParams): string {
       }
 
       if (closeBtn && typeof closeBtn.addEventListener === "function") {
-        closeBtn.addEventListener("click", function () {
+        closeBtn.addEventListener("click", async function () {
           if (closingInFlight || isTerminalState(currentStatus)) return;
+          closingInFlight = true;
+          syncHeaderState();
+          try {
+            const results = await Promise.all(pendingToolCalls);
+            if (results.some(function (rpc) {
+              return rpc && (rpc.error || (rpc.result && rpc.result.isError));
+            })) {
+              showBanner("A pending App operation failed. Resolve the error before closing.", true);
+              return;
+            }
+          } catch (err) {
+            showBanner("Failed to finish pending App operations: " + (err && err.message ? err.message : String(err)), true);
+            return;
+          } finally {
+            closingInFlight = false;
+            syncHeaderState();
+          }
           if (currentDirty && !config.readOnly && closeModalEl) {
             closeModalEl.classList.add("visible");
           } else {
-            void performHostClose();
+            await performHostClose();
           }
         });
       }
@@ -1009,9 +1027,20 @@ export function renderBrowserHostHtml(params: BrowserHostPageParams): string {
         }
 
         if (method === "tools/call" || method === "resources/read") {
-          void callDaemonRpc(id, method, params).then(
-            function (rpcRes) { postToFrame(rpcRes); },
+          const call = callDaemonRpc(id, method, params);
+          if (method === "tools/call") pendingToolCalls.add(call);
+          void call.then(
+            function (rpcRes) {
+              pendingToolCalls.delete(call);
+              const meta = rpcRes && rpcRes.result && rpcRes.result.structuredContent && rpcRes.result.structuredContent.meta;
+              if (meta && typeof meta.dirty === "boolean") {
+                currentDirty = meta.dirty;
+                syncHeaderState();
+              }
+              postToFrame(rpcRes);
+            },
             function (err) {
+              pendingToolCalls.delete(call);
               postToFrame({
                 jsonrpc: "2.0",
                 id: id,

@@ -1,8 +1,10 @@
 import {
   connectMcpAppView,
   type McpAppDocumentLike,
+  type McpAppHostContext,
   type McpAppInfo,
   type McpAppMessageEventLike,
+  type McpAppModelContextParams,
   type McpAppToolCallResult,
   type McpAppViewClient,
   type McpAppWindowLike,
@@ -87,7 +89,15 @@ export type EditorViewContainer = ViewerViewContainer;
 /** Read-only Viewer runtime exposed to Browser Views (strictly excludes apply and save). */
 export interface ViewerViewRuntime<Model, State = ViewerViewState<Model>> {
   readonly current: State;
+  readonly hostContext: McpAppHostContext;
   subscribe(listener: (state: State) => void): () => void;
+  subscribeHostContext(
+    listener: (context: McpAppHostContext) => void,
+  ): () => void;
+  scheduleModelContext(
+    params: McpAppModelContextParams | null,
+    options?: { readonly debounceMs?: number },
+  ): Promise<void>;
   query<Output = unknown>(name: string, input?: unknown): Promise<Output>;
   close(): Promise<void>;
 }
@@ -640,6 +650,10 @@ export function subscribeOpenSessionUpdates<State = McpAppToolCallResult>(
 export async function bootEditorView<Model, Container = EditorViewContainer>(
   options: BootEditorViewOptions<Model, Container>,
 ): Promise<{ dispose(): void }> {
+  const hostContextListeners = new Set<(context: McpAppHostContext) => void>();
+  let currentHostContext: McpAppHostContext = {};
+  let disposed = false;
+
   const client = await connectMcpAppView({
     appInfo: options.appInfo,
     ...(options.window ? { window: options.window } : {}),
@@ -650,7 +664,19 @@ export async function bootEditorView<Model, Container = EditorViewContainer>(
     ...(options.requestTimeoutMs !== undefined
       ? { requestTimeoutMs: options.requestTimeoutMs }
       : {}),
+    onHostContextChanged(context) {
+      currentHostContext = { ...currentHostContext, ...context };
+      if (disposed) return;
+      for (const listener of [...hostContextListeners]) {
+        try {
+          listener(currentHostContext);
+        } catch {
+          /* View listener errors must not break host context updates. */
+        }
+      }
+    },
   });
+  currentHostContext = { ...client.hostContext };
 
   let initialResult: McpAppToolCallResult;
   try {
@@ -678,7 +704,6 @@ export async function bootEditorView<Model, Container = EditorViewContainer>(
 
   let currentState: OpenSessionViewState<Model> = initialState;
   const listeners = new Set<(state: OpenSessionViewState<Model>) => void>();
-  let disposed = false;
 
   function notifyListeners(): void {
     for (const listener of [...listeners]) {
@@ -745,6 +770,9 @@ export async function bootEditorView<Model, Container = EditorViewContainer>(
     get current() {
       return currentState;
     },
+    get hostContext() {
+      return currentHostContext;
+    },
     subscribe(listener) {
       if (disposed) {
         return () => {};
@@ -753,6 +781,21 @@ export async function bootEditorView<Model, Container = EditorViewContainer>(
       return () => {
         listeners.delete(listener);
       };
+    },
+    subscribeHostContext(listener) {
+      if (disposed) {
+        return () => {};
+      }
+      hostContextListeners.add(listener);
+      return () => {
+        hostContextListeners.delete(listener);
+      };
+    },
+    scheduleModelContext(params, scheduleOptions) {
+      if (disposed || client.closed) {
+        return Promise.resolve();
+      }
+      return client.scheduleModelContext(params, scheduleOptions);
     },
     async query<Output = unknown>(
       name: string,
@@ -842,6 +885,7 @@ export async function bootEditorView<Model, Container = EditorViewContainer>(
     disposed = true;
     subscription.unsubscribe();
     listeners.clear();
+    hostContextListeners.clear();
     client.close();
     throw error;
   }
@@ -852,6 +896,7 @@ export async function bootEditorView<Model, Container = EditorViewContainer>(
       disposed = true;
       subscription.unsubscribe();
       listeners.clear();
+      hostContextListeners.clear();
       try {
         unmount?.();
       } finally {
@@ -904,7 +949,7 @@ function toViewerViewState<Model>(
 /**
  * Browser entrypoint for read-only Viewer Views: reuses `bootEditorView` handshake and
  * incremental subscription while exposing a strictly narrowed `ViewerViewRuntime`
- * (only `current`, `subscribe`, `query`, and `close`).
+ * (read-only state, host context, focus model context, query, and close; never apply or save).
  */
 export async function bootViewerView<Model, Container = ViewerViewContainer>(
   options: BootViewerViewOptions<Model, Container>,
@@ -931,10 +976,19 @@ export async function bootViewerView<Model, Container = ViewerViewContainer>(
         get current() {
           return toViewerViewState(editorRuntime.current);
         },
+        get hostContext() {
+          return editorRuntime.hostContext;
+        },
         subscribe(listener) {
           return editorRuntime.subscribe((next) => {
             listener(toViewerViewState(next));
           });
+        },
+        subscribeHostContext(listener) {
+          return editorRuntime.subscribeHostContext(listener);
+        },
+        scheduleModelContext(params, scheduleOptions) {
+          return editorRuntime.scheduleModelContext(params, scheduleOptions);
         },
         query<Output = unknown>(name: string, input?: unknown) {
           return editorRuntime.query<Output>(name, input);

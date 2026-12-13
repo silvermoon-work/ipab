@@ -106,12 +106,18 @@ describe(
       expect(typeof mcpAppsViewEntry.bootEditorView).toBe("function");
     });
 
-    it("narrows ViewerViewRuntime strictly to { current, subscribe, query, close } and ViewerSessionMeta to { status, bundle }", async () => {
+    it("narrows ViewerViewRuntime strictly to read-only members and ViewerSessionMeta to { status, bundle }", async () => {
       type Model = { readonly title: string };
 
       // Static type boundaries
       expectTypeOf<keyof ViewerViewRuntime<Model>>().toEqualTypeOf<
-        "current" | "subscribe" | "query" | "close"
+        | "current"
+        | "hostContext"
+        | "subscribe"
+        | "subscribeHostContext"
+        | "scheduleModelContext"
+        | "query"
+        | "close"
       >();
       expectTypeOf<keyof ViewerSessionMeta>().toEqualTypeOf<
         "status" | "bundle"
@@ -125,6 +131,7 @@ describe(
       const container = { textContent: null as string | null };
       let capturedRuntime: ViewerViewRuntime<Model> | undefined;
       const observed: ViewerViewState<Model>[] = [];
+      const observedHostContexts: Array<{ readonly theme?: string }> = [];
       const cleanup = vi.fn();
 
       const mount: ViewerViewMount<Model> = (el, runtime) => {
@@ -134,8 +141,12 @@ describe(
           observed.push(next);
           el.textContent = `${next.model.title}:${next.meta.status}`;
         });
+        const unsubHost = runtime.subscribeHostContext((context) => {
+          observedHostContexts.push(context);
+        });
         return () => {
           unsub();
+          unsubHost();
           cleanup();
         };
       };
@@ -192,11 +203,40 @@ describe(
       expect(Object.keys(runtime).sort()).toEqual([
         "close",
         "current",
+        "hostContext",
         "query",
+        "scheduleModelContext",
         "subscribe",
+        "subscribeHostContext",
       ]);
       expect("apply" in runtime).toBe(false);
       expect("save" in runtime).toBe(false);
+
+      // Host context initial value & updates
+      expect(runtime.hostContext).toEqual({ theme: "light" });
+      harness.sendFromHost({
+        jsonrpc: "2.0",
+        method: "ui/notifications/host-context-changed",
+        params: { theme: "dark" },
+      });
+      expect(runtime.hostContext).toEqual({ theme: "dark" });
+      expect(observedHostContexts).toEqual([{ theme: "dark" }]);
+
+      // Focus model context sync through narrowed runtime
+      const contextPromise = runtime.scheduleModelContext(
+        { content: [{ type: "text", text: "focus: section-1" }] },
+        { debounceMs: 0 },
+      );
+      await vi.waitFor(() => {
+        expect(harness.lastSent()["method"]).toBe("ui/update-model-context");
+      });
+      const contextReq = harness.lastSent();
+      harness.sendFromHost({
+        jsonrpc: "2.0",
+        id: contextReq["id"],
+        result: {},
+      });
+      await contextPromise;
 
       // Meta key boundary: strictly { status, bundle }
       expect(runtime.current).toEqual({
@@ -247,6 +287,14 @@ describe(
 
       handle.dispose();
       expect(cleanup).toHaveBeenCalledTimes(1);
+
+      // Post-dispose scheduleModelContext is a silent no-op
+      const sentBefore = harness.sent.length;
+      await runtime.scheduleModelContext(
+        { content: [{ type: "text", text: "ignored" }] },
+        { debounceMs: 0 },
+      );
+      expect(harness.sent.length).toBe(sentBefore);
     });
   },
 );

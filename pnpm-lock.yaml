@@ -606,9 +606,6 @@ importers:
       '@ipab/mcp-apps-sdk':
         specifier: workspace:*
         version: link:../../packages/mcp-apps-sdk
-      '@ipab/open-sdk':
-        specifier: workspace:*
-        version: link:../../packages/open-sdk
       '@ipld/dag-cbor':
         specifier: 'catalog:'
         version: 10.0.2
@@ -673,9 +670,6 @@ importers:
       '@ipab/mcp-apps-sdk':
         specifier: workspace:*
         version: link:../../packages/mcp-apps-sdk
-      '@ipab/open-sdk':
-        specifier: workspace:*
-        version: link:../../packages/open-sdk
       multiformats:
         specifier: 'catalog:'
         version: 14.0.5

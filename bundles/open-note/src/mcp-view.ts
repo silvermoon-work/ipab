@@ -4,7 +4,7 @@ import {
   type EditorViewRuntime,
   type OpenSaveResult,
   type OpenSessionViewState,
-} from "@ipab/open-sdk/mcp-apps/view";
+} from "@ipab/open-sdk/editor/view";
 import { NoteDraft } from "./browser-state.js";
 import { parseMarkdownBlocks, type MarkdownBlock } from "./markdown-blocks.js";
 import type { NoteModel } from "./model.js";

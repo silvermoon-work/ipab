@@ -4,7 +4,7 @@ import {
   type BundleCodec,
   type EditorOperator,
   type EditorQuery,
-} from "@ipab/open-sdk";
+} from "@ipab/open-sdk/editor";
 import { z } from "zod";
 import documentType from "../../schemas/document.json" with { type: "json" };
 import {
@@ -13,7 +13,7 @@ import {
   type DocumentModel,
 } from "../shared/model.js";
 
-export { supportedTypes } from "@ipab/open-sdk";
+export { supportedTypes } from "@ipab/open-sdk/editor";
 
 const MAX_DOCUMENT_BYTES = 1024 * 1024;
 const emptyInputSchema = z.object({}).strict();

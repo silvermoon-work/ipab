@@ -239,6 +239,7 @@ export async function startSystemConsole(
         description:
           "Unified IPAB System Console for Runtime, Sessions, Connections, Storage, and Conflict Diagnostics.",
         prefersBorder: true,
+        assetEntry: "resources/mcp/console.html",
         async renderHtml({ signal }) {
           return new TextDecoder("utf-8", { fatal: true }).decode(
             await readAsset("resources/mcp/console.html", optSignal(signal)),

@@ -709,6 +709,12 @@ describe(
           2,
         );
         expect(JSON.stringify(resRead.result)).toContain("MCP");
+        const readResult = resRead.result as {
+          contents: Array<{ _meta?: { ui?: { assetEntry?: string } } }>;
+        };
+        expect(readResult.contents[0]?._meta?.ui?.assetEntry).toBe(
+          "resources/mcp/console.html",
+        );
 
         // Call all 11 domain tools
         const toolCalls: Array<[string, Record<string, unknown>]> = [

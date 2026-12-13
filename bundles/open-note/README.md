@@ -17,16 +17,17 @@ CID (`confirmedCid`, or `inputCid` if never saved)—never unsaved dirty edits.
 
 ## Minimal Editor architecture (`Codec + Query + Operator + View`)
 
-Open Note runs on the minimal `@ipab/open-sdk` and `@ipab/open-sdk/mcp-apps`
-stack over the zero-port `openChannel("ipab.mcp")` channel (no loopback HTTP
-`/mcp` server, no `OpenDescriptor` on stdout, and no lifecycle boilerplate):
+Open Note runs on the minimal `@ipab/open-sdk/editor` and
+`@ipab/open-sdk/editor/view` stack over the zero-port `openChannel("ipab.mcp")`
+channel (no loopback HTTP `/mcp` server, no `OpenDescriptor` on stdout, and no
+lifecycle boilerplate):
 
 - **Server**: `src/app.ts` declares
   `noteEditor = defineEditor<NoteModel>({ name, version, model, codecs: [noteV1, noteV2], queries: { show_note, read_entry }, operators: { update_note }, views: [{ resourceUri, name, description, entry }] })`.
   `src/main.ts` starts it in one line:
   `await runEditor({ editor: noteEditor })`.
 - **View**: `src/mcp-view.ts` boots via `bootEditorView` from
-  `@ipab/open-sdk/mcp-apps/view` and mounts `EditorViewMount<NoteModel>`,
+  `@ipab/open-sdk/editor/view` and mounts `EditorViewMount<NoteModel>`,
   displaying `meta.revision`, `meta.dirty`, `meta.confirmedCid`, and
   `meta.target`, rendering Markdown blocks, preserving dirty local drafts on
   remote updates, providing a unified **Save** button (`Save to Target` /

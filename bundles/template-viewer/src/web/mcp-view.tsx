@@ -1,11 +1,12 @@
-import { createElement, useCallback, useEffect, useRef, useState } from "react";
-import { createRoot, type Root } from "react-dom/client";
+import { createElement, useEffect, useState } from "react";
+import { createRoot } from "react-dom/client";
 import {
-  connectMcpAppView,
-  type ConnectMcpAppViewOptions,
+  bootViewerView,
+  type BootViewerViewOptions,
   type McpAppHostContext,
-  type McpAppViewClient,
-} from "@ipab/open-sdk/mcp-apps/view";
+  type ViewerViewMount,
+  type ViewerViewRuntime,
+} from "@ipab/open-sdk/viewer/view";
 import {
   isTemplateBundleViewData,
   type TemplateBundleViewData,
@@ -15,102 +16,61 @@ import { viewer } from "../shared/viewer.js";
 const APP_NAME = "ipab-template-viewer";
 const APP_VERSION = "0.0.0";
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return value !== null && typeof value === "object" && !Array.isArray(value);
+function resolveTheme(context: McpAppHostContext, fallback: string): string {
+  return typeof context.theme === "string" && context.theme.length > 0
+    ? context.theme
+    : fallback;
 }
 
-export function extractTemplateData(
-  payload: unknown,
-): TemplateBundleViewData | null {
-  if (!isRecord(payload)) return null;
-  const source = isRecord(payload["structuredContent"])
-    ? payload["structuredContent"]
-    : payload;
-  if (isTemplateBundleViewData(source["model"])) {
-    return source["model"];
-  }
-  if (isTemplateBundleViewData(source)) {
-    return source;
-  }
-  return null;
+function renderStartupError(container: HTMLElement, message: string): void {
+  const doc = container.ownerDocument;
+  const shell = doc.createElement("div");
+  shell.className = "mcp-template-shell";
+  shell.setAttribute("data-theme", "light");
+  const alert = doc.createElement("p");
+  alert.className = "tv-render-error";
+  alert.setAttribute("role", "alert");
+  alert.textContent = message;
+  shell.append(alert);
+  container.replaceChildren(shell);
 }
 
 export interface McpTemplateAppProps {
-  readonly connect?: (
-    options: ConnectMcpAppViewOptions,
-  ) => Promise<McpAppViewClient>;
-  readonly window?: ConnectMcpAppViewOptions["window"];
-  readonly document?: ConnectMcpAppViewOptions["document"];
+  readonly runtime: ViewerViewRuntime<TemplateBundleViewData>;
 }
 
-export function McpTemplateApp({
-  connect = connectMcpAppView,
-  window: win,
-  document: doc,
-}: McpTemplateAppProps) {
-  const [data, setData] = useState<TemplateBundleViewData | null>(null);
-  const [theme, setTheme] = useState<string>("light");
-  const [error, setError] = useState<string>("");
-  const dataRef = useRef<TemplateBundleViewData | null>(null);
-
-  const applyData = useCallback((next: TemplateBundleViewData) => {
-    dataRef.current = next;
-    setData(next);
-    setError("");
-  }, []);
+export function McpTemplateApp({ runtime }: McpTemplateAppProps) {
+  const [data, setData] = useState<TemplateBundleViewData | null>(() =>
+    isTemplateBundleViewData(runtime.current.model)
+      ? runtime.current.model
+      : null,
+  );
+  const [error, setError] = useState<string>(() =>
+    isTemplateBundleViewData(runtime.current.model)
+      ? ""
+      : "Invalid template viewer payload.",
+  );
+  const [theme, setTheme] = useState<string>(() =>
+    resolveTheme(runtime.hostContext, "light"),
+  );
 
   useEffect(() => {
-    let disposed = false;
-    let activeClient: McpAppViewClient | null = null;
-
-    const applyTheme = (context: McpAppHostContext) => {
-      if (typeof context.theme === "string" && context.theme.length > 0) {
-        setTheme(context.theme);
+    const unsubState = runtime.subscribe((next) => {
+      if (isTemplateBundleViewData(next.model)) {
+        setData(next.model);
+        setError("");
+      } else {
+        setError("Invalid template viewer payload.");
       }
-    };
-
-    void connect({
-      appInfo: { name: APP_NAME, version: APP_VERSION },
-      ...(win ? { window: win } : {}),
-      ...(doc ? { document: doc } : {}),
-      onToolResult(params) {
-        const parsed = extractTemplateData(params);
-        if (parsed) applyData(parsed);
-      },
-      onHostContextChanged(context) {
-        applyTheme(context);
-      },
-    })
-      .then(async (client) => {
-        if (disposed) {
-          client.close();
-          return;
-        }
-        activeClient = client;
-        applyTheme(client.hostContext);
-        if (!dataRef.current) {
-          const result = await client.callTool("session_state", {});
-          const parsed = extractTemplateData(result);
-          if (parsed) {
-            applyData(parsed);
-          } else {
-            setError("Invalid template viewer payload.");
-          }
-        }
-      })
-      .catch((reason: unknown) => {
-        setError(
-          reason instanceof Error
-            ? reason.message
-            : "Template viewer startup failed.",
-        );
-      });
-
+    });
+    const unsubHost = runtime.subscribeHostContext((context) => {
+      setTheme((prev) => resolveTheme(context, prev));
+    });
     return () => {
-      disposed = true;
-      activeClient?.close();
+      unsubState();
+      unsubHost();
     };
-  }, [applyData, connect, doc, win]);
+  }, [runtime]);
 
   return (
     <div className="mcp-template-shell" data-theme={theme}>
@@ -130,18 +90,72 @@ export function McpTemplateApp({
   );
 }
 
-export function mountMcpTemplateView(
-  container: HTMLElement,
-  props: McpTemplateAppProps = {},
-): Root {
+export const mountTemplateView: ViewerViewMount<
+  TemplateBundleViewData,
+  HTMLElement
+> = (container, runtime) => {
   const root = createRoot(container);
-  root.render(createElement(McpTemplateApp, props));
-  return root;
+  root.render(createElement(McpTemplateApp, { runtime }));
+  return () => {
+    root.unmount();
+  };
+};
+
+export interface MountMcpTemplateViewOptions {
+  readonly boot?: typeof bootViewerView;
+  readonly window?: BootViewerViewOptions<
+    TemplateBundleViewData,
+    HTMLElement
+  >["window"];
+  readonly document?: BootViewerViewOptions<
+    TemplateBundleViewData,
+    HTMLElement
+  >["document"];
+  readonly targetOrigin?: string;
+  readonly requestTimeoutMs?: number;
+  readonly debounceMs?: number;
+  readonly fallbackPollIntervalMs?: number;
+}
+
+export async function mountMcpTemplateView(
+  container: HTMLElement,
+  options: MountMcpTemplateViewOptions = {},
+): Promise<{ dispose(): void }> {
+  const boot = options.boot ?? bootViewerView;
+  try {
+    return await boot<TemplateBundleViewData, HTMLElement>({
+      appInfo: { name: APP_NAME, version: APP_VERSION },
+      container,
+      mount: mountTemplateView,
+      ...(options.window ? { window: options.window } : {}),
+      ...(options.document ? { document: options.document } : {}),
+      ...(options.targetOrigin !== undefined
+        ? { targetOrigin: options.targetOrigin }
+        : {}),
+      ...(options.requestTimeoutMs !== undefined
+        ? { requestTimeoutMs: options.requestTimeoutMs }
+        : {}),
+      ...(options.debounceMs !== undefined
+        ? { debounceMs: options.debounceMs }
+        : {}),
+      ...(options.fallbackPollIntervalMs !== undefined
+        ? { fallbackPollIntervalMs: options.fallbackPollIntervalMs }
+        : {}),
+    });
+  } catch (reason: unknown) {
+    renderStartupError(
+      container,
+      reason instanceof Error
+        ? reason.message
+        : "Template viewer startup failed.",
+    );
+    throw reason;
+  }
 }
 
 if (typeof document !== "undefined") {
   const host = document.getElementById("ipab-mcp-viewer");
   if (host) {
-    mountMcpTemplateView(host);
+    void mountMcpTemplateView(host).catch(() => {});
   }
 }

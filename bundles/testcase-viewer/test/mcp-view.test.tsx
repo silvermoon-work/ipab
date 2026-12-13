@@ -1,8 +1,11 @@
 // @vitest-environment jsdom
 import { act } from "react";
-import type { Root } from "react-dom/client";
 import { afterEach, describe, expect, test, vi } from "vitest";
-import { extractCaseSnapshot, mountMcpCaseView } from "../src/web/mcp-view.js";
+import {
+  isCaseViewData,
+  mountCaseView,
+  mountMcpCaseView,
+} from "../src/web/mcp-view.js";
 import { testcase } from "./prepare.test.js";
 
 interface PostedMessage {
@@ -16,13 +19,13 @@ const SAMPLE_CID =
   "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi";
 const SAMPLE_SOURCE = "export function same() { return true; }";
 
-let root: Root | undefined;
+let disposeView: (() => void) | undefined;
 
 afterEach(() => {
   act(() => {
-    root?.unmount();
+    disposeView?.();
   });
-  root = undefined;
+  disposeView = undefined;
   document.body.replaceChildren();
   vi.useRealTimers();
   vi.restoreAllMocks();
@@ -31,7 +34,6 @@ afterEach(() => {
 
 function setupHostMock(
   options: {
-    readonly pushInitialToolResult?: boolean;
     readonly statePayload?: Record<string, unknown>;
   } = {},
 ) {
@@ -52,21 +54,6 @@ function setupHostMock(
               hostContext: { theme: "light" },
             },
           });
-          if (options.pushInitialToolResult) {
-            dispatchFromHost({
-              jsonrpc: "2.0",
-              method: "ui/notifications/tool-result",
-              params: {
-                structuredContent: {
-                  bundleCid: SAMPLE_CID,
-                  revision: 0,
-                  readOnly: true,
-                  testcase: testcase(),
-                  assertionSource: SAMPLE_SOURCE,
-                },
-              },
-            });
-          }
         });
       } else if (rpc.method === "tools/call" && rpc.id !== undefined) {
         queueMicrotask(() => {
@@ -79,10 +66,13 @@ function setupHostMock(
                   testcase: testcase(),
                   assertionSource: SAMPLE_SOURCE,
                 },
-                revision: 0,
-                readOnly: true,
-                status: "open",
-                bundle: { cid: SAMPLE_CID },
+                meta: {
+                  status: "open",
+                  bundle: {
+                    cid: SAMPLE_CID,
+                    typeCid: "bafytestcase",
+                  },
+                },
               },
             },
           });
@@ -128,21 +118,13 @@ function setupHostMock(
   return { posted, fakeWindow, dispatchFromHost };
 }
 
-async function flushMicrotasks(): Promise<void> {
-  await act(async () => {
-    await Promise.resolve();
-    await Promise.resolve();
-    await Promise.resolve();
-  });
-}
-
 describe(
   "TC-24: testcase-viewer MCP Apps view read-only mode & focus context",
   {
     tags: ["unit"],
   },
   () => {
-    test("loads via session_state, shows read-only badge, and emits debounced focus contexts", async () => {
+    test("boots via bootViewerView, shows read-only badge, and emits debounced focus contexts", async () => {
       vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
       vi.useFakeTimers();
 
@@ -151,14 +133,16 @@ describe(
 
       const { posted, fakeWindow, dispatchFromHost } = setupHostMock();
 
-      act(() => {
-        root = mountMcpCaseView(container, {
+      await act(async () => {
+        const handle = await mountMcpCaseView(container, {
           window: fakeWindow,
           document,
         });
+        disposeView = () => {
+          handle.dispose();
+        };
+        await Promise.resolve();
       });
-
-      await flushMicrotasks();
 
       // Handshake + direct session_state call (zero toolMap)
       expect(posted.some((msg) => msg.method === "ui/initialize")).toBe(true);
@@ -203,6 +187,7 @@ describe(
       expect(contextRequests()).toHaveLength(1);
       expect(contextRequests()[0]!.id).toEqual(expect.any(Number));
       expect(lastContextText()).toContain("[IPAB Focus Context]");
+      expect(lastContextText()).toContain(`bundleCid: ${SAMPLE_CID}`);
       expect(lastContextText()).toContain("readOnly: true");
       expect(lastContextText()).toContain("selectionKind: topology");
       expect(lastContextText()).toContain("selectionId: topology-client-a");
@@ -367,115 +352,125 @@ describe(
       );
     });
 
-    test("accepts initial ui/notifications/tool-result and handles errors and edge cases", async () => {
+    test("handles invalid models, boot errors, and direct ViewerViewMount updates", async () => {
       vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
-      vi.useFakeTimers();
 
       const container = document.createElement("div");
       document.body.append(container);
-      const { posted, fakeWindow } = setupHostMock({
-        pushInitialToolResult: true,
-      });
 
-      act(() => {
-        root = mountMcpCaseView(container, {
-          window: fakeWindow,
+      // Invalid model inside valid { model, meta } envelope
+      const invalidModelHost = setupHostMock({
+        statePayload: {
+          model: { broken: true },
+          meta: { status: "open", bundle: { cid: SAMPLE_CID, typeCid: "" } },
+        },
+      });
+      await act(async () => {
+        const handle = await mountMcpCaseView(container, {
+          window: invalidModelHost.fakeWindow,
           document,
         });
+        disposeView = () => {
+          handle.dispose();
+        };
+        await Promise.resolve();
       });
-      await flushMicrotasks();
-
-      expect(container.textContent).toContain("Native shell case");
-      expect(posted.filter((msg) => msg.method === "tools/call")).toHaveLength(
-        0,
-      );
-
-      // Invalid state payload from session_state
-      act(() => {
-        root?.unmount();
-      });
-      const invalidHost = setupHostMock({ statePayload: { broken: true } });
-      act(() => {
-        root = mountMcpCaseView(container, {
-          window: invalidHost.fakeWindow,
-          document,
-        });
-      });
-      await flushMicrotasks();
       expect(container.querySelector('[role="alert"]')?.textContent).toContain(
         "无法解析测试用例快照",
       );
+      act(() => {
+        disposeView?.();
+        disposeView = undefined;
+      });
 
-      // Connection failures (Error and non-Error)
-      act(() => {
-        root?.unmount();
-      });
-      act(() => {
-        root = mountMcpCaseView(container, {
-          connect: () => Promise.reject(new Error("Handshake rejected")),
-        });
-      });
-      await flushMicrotasks();
+      // Boot failure (Error and non-Error)
+      await expect(
+        mountMcpCaseView(container, {
+          boot: () => Promise.reject(new Error("Handshake rejected")),
+        }),
+      ).rejects.toThrow("Handshake rejected");
       expect(container.querySelector('[role="alert"]')?.textContent).toContain(
         "Handshake rejected",
       );
 
-      act(() => {
-        root?.unmount();
-      });
-      act(() => {
-        root = mountMcpCaseView(container, {
-          connect: () => {
-            const fail: (reason: unknown) => Promise<never> = (reason) =>
-              new Promise((_resolve, reject) => {
-                // eslint-disable-next-line @typescript-eslint/prefer-promise-reject-errors
-                reject(reason);
-              });
-            return fail("non-error");
-          },
-        });
-      });
-      await flushMicrotasks();
+      await expect(
+        mountMcpCaseView(container, {
+          boot: () =>
+            new Promise((_resolve, reject) => {
+              // eslint-disable-next-line @typescript-eslint/prefer-promise-reject-errors
+              reject("non-error");
+            }),
+        }),
+      ).rejects.toBe("non-error");
       expect(container.querySelector('[role="alert"]')?.textContent).toContain(
         "MCP App 视图初始化失败",
       );
 
-      // Unmount before connect resolves closes the late client
-      const closeSpy = vi.fn();
-      let resolveLate!: (client: never) => void;
-      const latePromise = new Promise<never>((resolve) => {
-        resolveLate = resolve;
+      // Direct mountCaseView subscription update
+      const stateListeners = new Set<
+        (next: {
+          readonly model: {
+            testcase: ReturnType<typeof testcase>;
+            assertionSource: string;
+          };
+          readonly meta: {
+            readonly status: "open";
+            readonly bundle: { readonly cid: string; readonly typeCid: string };
+          };
+        }) => void
+      >();
+      await act(async () => {
+        disposeView =
+          mountCaseView(container, {
+            current: {
+              model: { testcase: testcase(), assertionSource: SAMPLE_SOURCE },
+              meta: {
+                status: "open",
+                bundle: { cid: SAMPLE_CID, typeCid: "" },
+              },
+            },
+            hostContext: { theme: "dark" },
+            subscribe(listener) {
+              stateListeners.add(listener);
+              return () => {
+                stateListeners.delete(listener);
+              };
+            },
+            subscribeHostContext: () => () => {},
+            scheduleModelContext: vi.fn().mockResolvedValue(undefined),
+            query: vi.fn(),
+            close: vi.fn().mockResolvedValue(undefined),
+          }) || undefined;
+        await Promise.resolve();
       });
+      expect(
+        container.querySelector(".mcp-case-shell")?.getAttribute("data-theme"),
+      ).toBe("dark");
       act(() => {
-        root?.unmount();
+        for (const listener of stateListeners) {
+          listener({
+            model: {
+              testcase: { ...testcase(), title: "Updated case title" },
+              assertionSource: SAMPLE_SOURCE,
+            },
+            meta: {
+              status: "open",
+              bundle: { cid: SAMPLE_CID, typeCid: "" },
+            },
+          });
+        }
       });
-      act(() => {
-        root = mountMcpCaseView(container, {
-          connect: () => latePromise,
-        });
-      });
-      act(() => {
-        root?.unmount();
-      });
-      root = undefined;
-      resolveLate({ close: closeSpy } as never);
-      await flushMicrotasks();
-      expect(closeSpy).toHaveBeenCalledTimes(1);
+      expect(container.textContent).toContain("Updated case title");
 
-      // extractCaseSnapshot edge cases
-      expect(extractCaseSnapshot(null)).toBeNull();
-      expect(extractCaseSnapshot({ unrelated: true })).toBeNull();
+      // isCaseViewData edge cases
+      expect(isCaseViewData(null)).toBe(false);
+      expect(isCaseViewData({ unrelated: true })).toBe(false);
       expect(
-        extractCaseSnapshot({
-          model: { testcase: testcase(), assertionSource: SAMPLE_SOURCE },
-        }),
-      ).toMatchObject({ bundleCid: "", revision: 0 });
-      expect(
-        extractCaseSnapshot({
+        isCaseViewData({
           testcase: testcase(),
           assertionSource: SAMPLE_SOURCE,
         }),
-      ).toMatchObject({ bundleCid: "", revision: 0 });
+      ).toBe(true);
     });
   },
 );

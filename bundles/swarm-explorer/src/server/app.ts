@@ -85,6 +85,7 @@ async function serveExplorer(
         name: "explorer",
         description: "Read-only fixed Swarm snapshot browser",
         prefersBorder: true,
+        assetEntry: "resources/mcp/viewer.html",
         async renderHtml({ signal }) {
           return new TextDecoder("utf-8", { fatal: true }).decode(
             await readAsset(

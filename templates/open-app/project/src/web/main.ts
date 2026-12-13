@@ -2,7 +2,7 @@ import {
   bootEditorView,
   type EditorViewMount,
   type OpenSessionViewState,
-} from "@ipab/open-sdk/mcp-apps/view";
+} from "@ipab/open-sdk/editor/view";
 import type { DocumentModel } from "../shared/model.js";
 
 export const mountDocumentView: EditorViewMount<DocumentModel, HTMLElement> = (

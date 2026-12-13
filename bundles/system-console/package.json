@@ -19,7 +19,6 @@
     "@ipab/app-sdk": "workspace:*",
     "@ipab/bundle": "workspace:*",
     "@ipab/mcp-apps-sdk": "workspace:*",
-    "@ipab/open-sdk": "workspace:*",
     "multiformats": "catalog:",
     "react": "catalog:",
     "react-dom": "catalog:",

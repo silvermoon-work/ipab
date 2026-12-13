@@ -4,20 +4,22 @@ import { createRoot, hydrateRoot, type Root } from "react-dom/client";
 import { renderToString } from "react-dom/server";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type {
-  ConnectMcpAppViewOptions,
-  McpAppViewClient,
-} from "@ipab/open-sdk/mcp-apps/view";
+  McpAppHostContext,
+  ViewerViewRuntime,
+  ViewerViewState,
+} from "@ipab/open-sdk/viewer/view";
 import {
   canonicalTemplateSchemaCid,
   type TemplateBundleViewData,
 } from "../src/shared/model.js";
 import { viewer } from "../src/shared/viewer.js";
 import {
-  extractTemplateData,
   mountMcpTemplateView,
+  mountTemplateView,
 } from "../src/web/mcp-view.js";
 
 let root: Root | undefined;
+let disposeView: (() => void) | undefined;
 
 beforeEach(() => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
@@ -25,9 +27,11 @@ beforeEach(() => {
 
 afterEach(async () => {
   await act(async () => {
+    disposeView?.();
     root?.unmount();
     await Promise.resolve();
   });
+  disposeView = undefined;
   root = undefined;
   document.body.replaceChildren();
   vi.restoreAllMocks();
@@ -113,55 +117,104 @@ function findButton(label: string): HTMLButtonElement {
   return match;
 }
 
-function viewClient() {
+function fakeViewerRuntime(
+  initialModel: TemplateBundleViewData,
+  initialHostContext: McpAppHostContext = {},
+) {
+  let state: ViewerViewState<TemplateBundleViewData> = {
+    model: initialModel,
+    meta: {
+      status: "open",
+      bundle: {
+        cid: initialModel.cid ?? "bafytemplate",
+        typeCid: initialModel.schemaCid,
+        title: initialModel.title,
+      },
+    },
+  };
+  let hostContext: McpAppHostContext = { ...initialHostContext };
+  const stateListeners = new Set<
+    (next: ViewerViewState<TemplateBundleViewData>) => void
+  >();
+  const hostListeners = new Set<(next: McpAppHostContext) => void>();
+
+  const runtime: ViewerViewRuntime<TemplateBundleViewData> = {
+    get current() {
+      return state;
+    },
+    get hostContext() {
+      return hostContext;
+    },
+    subscribe(listener) {
+      stateListeners.add(listener);
+      return () => {
+        stateListeners.delete(listener);
+      };
+    },
+    subscribeHostContext(listener) {
+      hostListeners.add(listener);
+      return () => {
+        hostListeners.delete(listener);
+      };
+    },
+    scheduleModelContext: vi.fn().mockResolvedValue(undefined),
+    query: vi.fn(),
+    close: vi.fn().mockResolvedValue(undefined),
+  };
+
   return {
-    hostContext: {},
-    hostCapabilities: {},
-    closed: false,
-    callTool: vi.fn<McpAppViewClient["callTool"]>(),
-    readResource: vi.fn<McpAppViewClient["readResource"]>(),
-    close: vi.fn(),
-    updateModelContext: vi.fn(),
-    scheduleModelContext: vi.fn(),
-    sendMessage: vi.fn(),
-    notifySizeChanged: vi.fn(),
-    startPolling: vi.fn(),
+    runtime,
+    emitState(nextModel: unknown) {
+      state = {
+        ...state,
+        model: nextModel as TemplateBundleViewData,
+      };
+      for (const listener of [...stateListeners]) {
+        listener(state);
+      }
+    },
+    emitHostContext(next: McpAppHostContext) {
+      hostContext = { ...hostContext, ...next };
+      for (const listener of [...hostListeners]) {
+        listener(hostContext);
+      }
+    },
   };
 }
 
 describe("TemplateViewer browser UI", { tags: ["unit"] }, () => {
-  it("uses a tool notification arriving during handshake without fetching stale session state", async () => {
+  it("mounts via ViewerViewMount and reacts to state and hostContext updates", async () => {
     const container = document.createElement("div");
     document.body.append(container);
-    const client = viewClient();
-    let callbacks: ConnectMcpAppViewOptions | undefined;
+    const harness = fakeViewerRuntime(fixture, { theme: "light" });
+
     await act(async () => {
-      root = mountMcpTemplateView(container, {
-        connect(options) {
-          callbacks = options;
-          options.onToolResult?.({ structuredContent: { model: fixture } });
-          return Promise.resolve(client);
-        },
-      });
+      disposeView = mountTemplateView(container, harness.runtime) || undefined;
       await Promise.resolve();
     });
-    expect(client.callTool).not.toHaveBeenCalled();
     expect(container.querySelector(".tv-title")?.textContent).toBe(
       fixture.title,
     );
+    expect(
+      container.querySelector("[data-theme]")?.getAttribute("data-theme"),
+    ).toBe("light");
+
     act(() => {
-      callbacks?.onToolResult?.({ structuredContent: {} });
-      callbacks?.onHostContextChanged?.({ theme: "" });
+      harness.emitState({});
+      harness.emitHostContext({ theme: "" });
     });
-    expect(container.querySelector(".tv-title")?.textContent).toBe(
-      fixture.title,
+    expect(container.querySelector('[role="alert"]')?.textContent).toContain(
+      "Invalid template viewer payload.",
     );
+    expect(
+      container.querySelector("[data-theme]")?.getAttribute("data-theme"),
+    ).toBe("light");
+
     act(() => {
-      callbacks?.onToolResult?.({
-        structuredContent: { model: { ...fixture, title: "Updated template" } },
-      });
-      callbacks?.onHostContextChanged?.({ theme: "dark" });
+      harness.emitState({ ...fixture, title: "Updated template" });
+      harness.emitHostContext({ theme: "dark" });
     });
+    expect(container.querySelector('[role="alert"]')).toBeNull();
     expect(container.querySelector(".tv-title")?.textContent).toBe(
       "Updated template",
     );
@@ -170,28 +223,102 @@ describe("TemplateViewer browser UI", { tags: ["unit"] }, () => {
     ).toBe("dark");
   });
 
-  it("closes a handshake that completes after unmount without requesting session state", async () => {
+  it("handles invalid initial model and boots via bootViewerView handshake", async () => {
     const container = document.createElement("div");
     document.body.append(container);
-    const client = viewClient();
-    let connected!: (client: McpAppViewClient) => void;
+    const invalidHarness = fakeViewerRuntime({} as TemplateBundleViewData);
     await act(async () => {
-      root = mountMcpTemplateView(container, {
-        connect: () =>
-          new Promise<McpAppViewClient>((resolve) => {
-            connected = resolve;
-          }),
+      disposeView =
+        mountTemplateView(container, invalidHarness.runtime) || undefined;
+      await Promise.resolve();
+    });
+    expect(container.querySelector('[role="alert"]')?.textContent).toContain(
+      "Invalid template viewer payload.",
+    );
+    await act(async () => {
+      disposeView?.();
+      disposeView = undefined;
+      await Promise.resolve();
+    });
+
+    // Full bootViewerView protocol handshake with fake host window
+    const listeners = new Set<(event: MessageEvent) => void>();
+    const posted: Array<Record<string, unknown>> = [];
+    const parentTarget = {
+      postMessage(message: unknown) {
+        const rpc = message as Record<string, unknown>;
+        posted.push(rpc);
+        if (rpc["method"] === "ui/initialize") {
+          queueMicrotask(() => {
+            dispatch({
+              jsonrpc: "2.0",
+              id: rpc["id"],
+              result: {
+                protocolVersion: "2026-01-26",
+                hostContext: { theme: "dark" },
+              },
+            });
+          });
+        } else if (rpc["method"] === "tools/call") {
+          queueMicrotask(() => {
+            dispatch({
+              jsonrpc: "2.0",
+              id: rpc["id"],
+              result: {
+                structuredContent: {
+                  model: fixture,
+                  meta: {
+                    status: "open",
+                    bundle: {
+                      cid: "bafytemplate",
+                      typeCid: canonicalTemplateSchemaCid,
+                      title: fixture.title,
+                    },
+                  },
+                },
+              },
+            });
+          });
+        }
+      },
+    };
+    function dispatch(data: unknown) {
+      const event = { data, source: parentTarget } as unknown as MessageEvent;
+      for (const listener of [...listeners]) listener(event);
+    }
+    const fakeWindow = {
+      parent: parentTarget,
+      addEventListener(
+        _type: "message",
+        listener: (event: MessageEvent) => void,
+      ) {
+        listeners.add(listener);
+      },
+      removeEventListener(
+        _type: "message",
+        listener: (event: MessageEvent) => void,
+      ) {
+        listeners.delete(listener);
+      },
+    };
+
+    await act(async () => {
+      const handle = await mountMcpTemplateView(container, {
+        window: fakeWindow,
+        document,
       });
+      disposeView = () => {
+        handle.dispose();
+      };
       await Promise.resolve();
     });
-    await act(async () => {
-      root?.unmount();
-      root = undefined;
-      connected(client);
-      await Promise.resolve();
-    });
-    expect(client.close).toHaveBeenCalledExactlyOnceWith();
-    expect(client.callTool).not.toHaveBeenCalled();
+    expect(posted.some((m) => m["method"] === "ui/initialize")).toBe(true);
+    expect(container.querySelector(".tv-title")?.textContent).toBe(
+      fixture.title,
+    );
+    expect(
+      container.querySelector("[data-theme]")?.getAttribute("data-theme"),
+    ).toBe("dark");
   });
 
   it("hydrates SSR output cleanly and live-renders parameter changes", async () => {
@@ -615,47 +742,28 @@ describe("TemplateViewer browser UI", { tags: ["unit"] }, () => {
     ).toContain("src/app/index.ts");
   });
 
-  it("mounts McpTemplateApp over connectMcpAppView and handles tool results and errors", async () => {
+  it("renders startup errors when bootViewerView rejects", async () => {
     const container = document.createElement("div");
     document.body.append(container);
 
-    const close = vi.fn();
-    const callTool = vi.fn().mockResolvedValue({
-      structuredContent: { model: fixture },
-    });
-    await act(async () => {
-      root = mountMcpTemplateView(container, {
-        connect: (options) => {
-          options.onHostContextChanged?.({ theme: "dark" });
-          return Promise.resolve({
-            hostContext: { theme: "light" },
-            callTool,
-            close,
-          } as never);
-        },
-      });
-      await Promise.resolve();
-      await Promise.resolve();
-    });
-    expect(callTool).toHaveBeenCalledWith("session_state", {});
-    expect(container.querySelector(".tv-title")?.textContent).toBe(
-      "Demo Project Template",
-    );
-
-    // Error handling
-    await act(async () => {
-      root?.unmount();
-      root = mountMcpTemplateView(container, {
-        connect: () => Promise.reject(new Error("boom")),
-      });
-      await Promise.resolve();
-      await Promise.resolve();
-    });
+    await expect(
+      mountMcpTemplateView(container, {
+        boot: () => Promise.reject(new Error("boom")),
+      }),
+    ).rejects.toThrow("boom");
     expect(container.querySelector('[role="alert"]')?.textContent).toBe("boom");
 
-    expect(extractTemplateData(null)).toBeNull();
-    expect(extractTemplateData({ structuredContent: fixture })).toEqual(
-      fixture,
+    await expect(
+      mountMcpTemplateView(container, {
+        boot: () =>
+          new Promise((_resolve, reject) => {
+            // eslint-disable-next-line @typescript-eslint/prefer-promise-reject-errors
+            reject("non-error");
+          }),
+      }),
+    ).rejects.toBe("non-error");
+    expect(container.querySelector('[role="alert"]')?.textContent).toBe(
+      "Template viewer startup failed.",
     );
   });
 });

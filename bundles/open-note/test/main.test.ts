@@ -1,10 +1,10 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { runEditor } from "@ipab/open-sdk";
-import type * as OpenSdk from "@ipab/open-sdk";
+import { runEditor } from "@ipab/open-sdk/editor";
+import type * as OpenSdkEditor from "@ipab/open-sdk/editor";
 import { noteEditor } from "../src/app.js";
 
-vi.mock("@ipab/open-sdk", async (original) => ({
-  ...(await original<typeof OpenSdk>()),
+vi.mock("@ipab/open-sdk/editor", async (original) => ({
+  ...(await original<typeof OpenSdkEditor>()),
   runEditor: vi.fn(),
 }));
 afterEach(() => {

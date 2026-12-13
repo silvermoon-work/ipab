@@ -3,7 +3,7 @@ import {
   type BundleCodec,
   type EditorOperator,
   type EditorQuery,
-} from "@ipab/open-sdk";
+} from "@ipab/open-sdk/editor";
 import { z } from "zod";
 import v1 from "../schemas/note.json" with { type: "json" };
 import v2 from "../schemas/note-v2.json" with { type: "json" };
@@ -15,7 +15,7 @@ import {
   type NoteModel,
 } from "./model.js";
 
-export { supportedTypes } from "@ipab/open-sdk";
+export { supportedTypes } from "@ipab/open-sdk/editor";
 export {
   NOTE_EDITOR_ASSET_PATH,
   NOTE_EDITOR_VIEW_URI,

@@ -1,5 +1,5 @@
 import { parseData } from "@ipab/bundle/data";
-import { readOpenFile, type OpenBundleReader } from "@ipab/open-sdk";
+import { readOpenFile, type OpenBundleReader } from "@ipab/open-sdk/viewer";
 import {
   assertUniqueOutputPaths,
   canonicalTemplateSchemaCid,

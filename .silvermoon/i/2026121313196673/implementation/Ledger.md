@@ -1,23 +1,57 @@
-# 实现记录（Ledger）
+# 实现记录（Ledger）：US-01 File Explorer、Spotlight Search 与三栏 Header
 
-> 本文件是 `implementation`
-> 阶段的主入口台账模板（非机器强制），用于记录“做了哪些东西、验了哪些东西”，可按需调整或在本目录增设支撑文档。默认
-> `delegated`：在记录接受前，Agent 必须实际验证包含相关 commit 的本地测试或
-> CI 通过；Check 不会校验测试执行结果或提交绑定。
+> **Idea ID**：`2026121313196673`
+>
+> **实现提交**：`65b5998`（`feat(console): implement US-01 File Explorer, Spotlight search and 3-column header`）
+>
+> **基线说明**：基线已合并已验收的 US-02 提交 `9826052`。
 
 ## 实现内容（做了哪些东西）
 
-<!-- 简述实际交付的代码／配置改动与对应 commit。 -->
+- **宿主层（`apps/cli`）**：
+  - `apps/cli/src/system-console-fs.ts`（新增）：实现 Console 文件浏览器与 Spotlight 搜索相关的只读文件系统查询与辅助能力。
+  - `apps/cli/src/system-console.ts`：扩展 `SystemConsoleHost`
+    查询与端口能力以支撑 US-01 文件浏览、检查与搜索。
+  - `apps/cli/src/daemon-hub.ts`、`apps/cli/src/daemon-api.ts`：接入与转发新增宿主能力。
+- **Console 服务端与共享契约（`bundles/system-console`）**：
+  - `bundles/system-console/package.json`、`pnpm-lock.yaml`：复用 workspace
+    `catalog` 中的 `radix-ui` 与 `lucide-react` 依赖。
+  - `bundles/system-console/src/server/app.ts`、`bundles/system-console/src/shared/model.ts`、`bundles/system-console/src/web/mcp-view.tsx`、`bundles/system-console/scripts/ipab-prebuild.mjs`：扩展服务端工具注册、共享协议类型、MCP 视图客户端与预构建脚本。
+- **Console 前端与样式（`bundles/system-console`）**：
+  - 更新 `bundles/system-console/src/shared/ConsoleApp.tsx` 与
+    `bundles/system-console/src/web/style.css`。
+  - 新增
+    `bundles/system-console/src/shared/clipboard.ts`、`CopyContentLinkAction.tsx`、`TopBar.tsx`、`SwarmProfileMenu.tsx`、`GlobalSystemView.tsx`、`FileExplorerView.tsx`、`FileInspector.tsx`、`SpotlightSearchModal.tsx`，交付三栏 Header、Swarm
+    Profile 菜单、全局系统视图、File Explorer、File
+    Inspector 与 Spotlight 搜索弹窗。
 
 ## 测试用例变更记录
 
-<!-- 明确记录新增、修改或删除了哪些测试用例，以及各自提交到了哪个 commit（不要写入 events.jsonl）。 -->
-
-- 新增：
-- 修改：
-- 删除：
-- 提交 commit：
+- 新增与扩展（覆盖 `TC-01`–`TC-21` 及 US-02 回归）：
+  - `apps/cli/test/system-console.test.ts`：覆盖 `TC-01`–`TC-05`。
+  - `bundles/system-console/test/server.test.ts`：覆盖 `TC-06`。
+  - `bundles/system-console/test/mcp-view.test.tsx`：覆盖 `TC-07`。
+  - `bundles/system-console/test/console.test.tsx`：覆盖 `TC-08`–`TC-21`
+    及 US-02 回归测试。
+- 删除：无。
+- 提交 commit：`65b5998`
 
 ## 验证记录（验了哪些东西）
 
-<!-- 记录包含上述 commit 的真实本地测试或 CI 运行命令与通过结果。 -->
+- `pnpm --filter @ipab/cli build && pnpm --filter @ipab/system-console build && pnpm --filter @ipab/cli build`：PASSED（产出
+  `console.html` `878K`、`bundles/system-console/dist/app.car` `2.7M`、嵌入
+  `apps/cli/dist/builtins/app.console.car` `2.7M`）。
+- `pnpm --filter @ipab/system-console test`：PASSED（3 files / 37 tests
+  passed）。
+- `pnpm --filter @ipab/system-console test-coverage`：PASSED（Statements
+  `93.62%`、Branches `90.07%`、Functions `98.27%`、Lines `95.79%`，四项均
+  `>= 90%`）。
+- `pnpm --filter @ipab/cli test -- test/system-console.test.ts`：PASSED（86
+  files / 1139 passed，1 skipped）。
+- `pnpm build`（19 packages）：PASSED。
+- `pnpm check-static`（31 tasks）：PASSED。
+- `pnpm lint`（20 packages，`--max-warnings=0`）：PASSED。
+- `pnpm test-ci`（38 tasks）：PASSED。
+- `npx prettier --check bundles/system-console apps/cli`：PASSED。
+- 备注：`pnpm format-check` 仅提示 `.silvermoon/`
+  下既有文档的 Prettier 排版差异，所有业务源码与测试格式检查已 100% 通过。

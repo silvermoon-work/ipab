@@ -137,10 +137,12 @@ function makeManagedApp(
 function makeModernDownstreamClient(
   options: {
     onCall?: (name: string, args: Record<string, unknown>) => CallToolResult;
+    extraTools?: Tool[];
   } = {},
 ) {
   const calls: Array<{ name: string; args: Record<string, unknown> }> = [];
   const tools: Tool[] = [
+    ...(options.extraTools ?? []),
     {
       name: "session_state",
       description: "Read state",
@@ -731,6 +733,229 @@ describe(
         outputCid: FAKE_INPUT_CID,
       });
       expect(downstream.calls.map((c) => c.name)).toEqual(["close"]);
+    });
+
+    it("TC-12: auto-reclaims never-attached open sessions (no browser SSE or viewport) after callTool dirty edit + idleTimeoutMs and persists local symmetric draft", async () => {
+      const baseDir = await makeTempDir();
+      const stateDir = join(baseDir, "state");
+      const state = new State(stateDir);
+      const clearedRunIds: string[] = [];
+      const managed = makeManagedApp({ outputCid: FAKE_INPUT_CID });
+      let registry!: SessionRegistry;
+
+      const downstream = makeModernDownstreamClient({
+        extraTools: [
+          {
+            name: "edit",
+            description: "Edit document content",
+            inputSchema: {
+              type: "object",
+              properties: { content: { type: "string" } },
+              required: ["content"],
+            },
+            _meta: { ui: { visibility: ["model", "app"] } },
+          },
+        ],
+        onCall: (name) => {
+          if (name === "edit") {
+            registry.reportOpenSessionMetadata("run-never-attached-1", {
+              sequence: 1,
+              revision: 1,
+              status: "open",
+              inputCid: FAKE_INPUT_CID,
+              confirmedCid: FAKE_INPUT_CID,
+              dirty: true,
+              changedFromInput: true,
+            });
+            return {
+              content: [{ type: "text", text: "edited" }],
+              structuredContent: {
+                revision: 1,
+                dirty: true,
+              },
+            };
+          }
+          if (name === "session_suspend") {
+            state.upsertOpenDraft({
+              targetKey: "uri:ipab://local:docs/note",
+              draftPath: ".ipab/drafts/swarms/local/docs/note",
+              targetUri: "ipab://local/docs/note",
+              appCid: FAKE_APP_CID,
+              baseCid: FAKE_INPUT_CID,
+              draftCid: FAKE_DRAFT_CID,
+              revision: 1,
+              updatedAt: new Date().toISOString(),
+            });
+            managed.finish({ outputCid: FAKE_INPUT_CID, exitCode: 0 });
+            return {
+              content: [{ type: "text", text: "suspended" }],
+              structuredContent: {
+                status: "closed",
+                bundleCid: FAKE_INPUT_CID,
+                revision: 1,
+              },
+            };
+          }
+          return {
+            content: [{ type: "text", text: "ok" }],
+          };
+        },
+      });
+
+      try {
+        registry = new SessionRegistry({
+          stateDir,
+          idleTimeoutMs: 120,
+          graceMs: 300,
+          runHost: makeFakeRunHost(clearedRunIds, "run-never-attached-1"),
+          resolveTarget: (x) => Promise.resolve(x),
+          startManagedApp: () => managed.app,
+          createDownstreamClient: () => Promise.resolve(downstream.client),
+        });
+
+        // Open without viewportId and without Browser SSE (simulating `ipab open --no-open`)
+        const opened = await registry.openSession({
+          target: FAKE_INPUT_CID,
+          swarm: "local",
+          openBrowser: false,
+        });
+        const sessionId = opened.session.sessionId;
+        expect(registry.getSessionBrowserSnapshot(sessionId)?.status).toBe(
+          "active",
+        );
+
+        // Wait half the idle window, then callTool to produce a dirty edit; this must refresh the timer
+        await new Promise((resolve) => setTimeout(resolve, 60));
+        await registry.callTool(sessionId, "edit", { content: "dirty draft" });
+        expect(registry.getSessionBrowserSnapshot(sessionId)?.status).toBe(
+          "active",
+        );
+        expect(registry.getSessionBrowserSnapshot(sessionId)?.dirty).toBe(true);
+
+        // Wait past idleTimeoutMs with no further activity -> passive suspend & local draft persisted
+        const exitResult = await Promise.race([
+          registry.waitForSessionExit(sessionId),
+          new Promise<never>((_, reject) => {
+            setTimeout(() => {
+              reject(new Error("Timed out waiting for idle reclaim"));
+            }, 1000);
+          }),
+        ]);
+        expect(exitResult.status).toBe("finished");
+
+        const finalSnapshot = registry.getSessionBrowserSnapshot(sessionId);
+        expect(finalSnapshot?.status).toBe("finished");
+        expect(finalSnapshot?.reason?.code).toBe("idle_timeout");
+        expect(downstream.calls.map((c) => c.name)).toEqual([
+          "edit",
+          "session_suspend",
+        ]);
+        expect(clearedRunIds).toEqual([]);
+
+        const persistedDraft = state.getOpenDraft("uri:ipab://local:docs/note");
+        expect(persistedDraft).not.toBeNull();
+        expect(persistedDraft?.draftCid).toBe(FAKE_DRAFT_CID);
+        expect(persistedDraft?.draftPath).toBe(
+          ".ipab/drafts/swarms/local/docs/note",
+        );
+      } finally {
+        state.close();
+      }
+    });
+
+    it("TC-13: re-arms idle timer when a detached open session is reactivated by callTool without any attached viewport or browser client", async () => {
+      const stateDir = await makeTempDir();
+      const clearedRunIds: string[] = [];
+      const managed = makeManagedApp({ outputCid: FAKE_INPUT_CID });
+
+      const downstream = makeModernDownstreamClient({
+        extraTools: [
+          {
+            name: "edit",
+            description: "Edit document content",
+            inputSchema: {
+              type: "object",
+              properties: { content: { type: "string" } },
+              required: ["content"],
+            },
+            _meta: { ui: { visibility: ["model", "app"] } },
+          },
+        ],
+        onCall: (name) => {
+          if (name === "edit") {
+            registry.reportOpenSessionMetadata("run-detached-calltool-1", {
+              sequence: 1,
+              revision: 1,
+              status: "open",
+              inputCid: FAKE_INPUT_CID,
+              confirmedCid: FAKE_INPUT_CID,
+              dirty: true,
+              changedFromInput: true,
+            });
+            return { content: [{ type: "text", text: "edited" }] };
+          }
+          if (name === "session_suspend") {
+            managed.finish({ outputCid: FAKE_INPUT_CID, exitCode: 0 });
+            return {
+              content: [{ type: "text", text: "suspended" }],
+              structuredContent: {
+                status: "closed",
+                bundleCid: FAKE_INPUT_CID,
+                revision: 1,
+              },
+            };
+          }
+          return { content: [{ type: "text", text: "ok" }] };
+        },
+      });
+
+      const registry = new SessionRegistry({
+        stateDir,
+        idleTimeoutMs: 100,
+        graceMs: 300,
+        runHost: makeFakeRunHost(clearedRunIds, "run-detached-calltool-1"),
+        resolveTarget: (x) => Promise.resolve(x),
+        startManagedApp: () => managed.app,
+        createDownstreamClient: () => Promise.resolve(downstream.client),
+      });
+
+      const opened = await registry.openSession(
+        { target: FAKE_INPUT_CID, swarm: "local" },
+        "vp-detach-1",
+      );
+      const sessionId = opened.session.sessionId;
+      await registry.onViewportDisconnected("vp-detach-1");
+      expect(registry.getSessionBrowserSnapshot(sessionId)?.status).toBe(
+        "detached",
+      );
+
+      // callTool without viewportId reactivates detached -> active, and must re-arm idle timer
+      await registry.callTool(sessionId, "edit", { content: "after-detach" });
+      expect(registry.getSessionBrowserSnapshot(sessionId)?.status).toBe(
+        "active",
+      );
+
+      const exitResult = await Promise.race([
+        registry.waitForSessionExit(sessionId),
+        new Promise<never>((_, reject) => {
+          setTimeout(() => {
+            reject(
+              new Error(
+                "Timed out waiting for detached->active session idle reclaim",
+              ),
+            );
+          }, 1000);
+        }),
+      ]);
+      expect(exitResult.status).toBe("finished");
+      expect(registry.getSessionBrowserSnapshot(sessionId)?.reason?.code).toBe(
+        "idle_timeout",
+      );
+      expect(downstream.calls.map((c) => c.name)).toEqual([
+        "edit",
+        "session_suspend",
+      ]);
+      expect(clearedRunIds).toEqual([]);
     });
   },
 );

@@ -2363,28 +2363,38 @@ export class SessionRegistry {
     }
   }
 
+  private hasAttachedClients(session: InternalSession): boolean {
+    return (
+      session.attachedViewports.size > 0 ||
+      session.attachedBrowserClients.size > 0
+    );
+  }
+
+  private isIdleTimeoutEligible(session: InternalSession): boolean {
+    return (
+      session.origin === "daemon" &&
+      !this.hasAttachedClients(session) &&
+      (session.status === "detached" ||
+        (session.mode === "open" && session.status === "active"))
+    );
+  }
+
+  private idleBaselineMs(session: InternalSession): number {
+    const parsedOpenedAt = Date.parse(session.openedAt);
+    const createdAt = Number.isFinite(parsedOpenedAt) ? parsedOpenedAt : 0;
+    return Math.max(session.detachedAt ?? 0, session.lastActivityAt, createdAt);
+  }
+
   private scheduleIdleTimer(session: InternalSession): void {
     this.clearIdleTimer(session);
     if (this.shuttingDown || this.idleTimeoutMs <= 0) return;
-    if (session.origin !== "daemon" || session.status !== "detached") return;
-    const baseline = Math.max(
-      session.detachedAt ?? Date.now(),
-      session.lastActivityAt,
-    );
+    if (!this.isIdleTimeoutEligible(session)) return;
+    const baseline = this.idleBaselineMs(session);
     const remaining = Math.max(0, this.idleTimeoutMs - (Date.now() - baseline));
     const timer = setTimeout(() => {
       session.idleTimer = undefined;
-      if (this.shuttingDown || session.status !== "detached") return;
-      if (
-        session.attachedViewports.size > 0 ||
-        session.attachedBrowserClients.size > 0
-      ) {
-        return;
-      }
-      const latestBaseline = Math.max(
-        session.detachedAt ?? 0,
-        session.lastActivityAt,
-      );
+      if (this.shuttingDown || !this.isIdleTimeoutEligible(session)) return;
+      const latestBaseline = this.idleBaselineMs(session);
       if (Date.now() - latestBaseline < this.idleTimeoutMs) {
         this.scheduleIdleTimer(session);
         return;
@@ -2405,13 +2415,18 @@ export class SessionRegistry {
 
   private activateSession(session: InternalSession): boolean {
     session.lastActivityAt = Date.now();
-    this.clearIdleTimer(session);
     session.detachedAt = null;
+    let reactivated = false;
     if (session.status === "detached") {
       session.status = "active";
-      return true;
+      reactivated = true;
     }
-    return false;
+    if (this.hasAttachedClients(session)) {
+      this.clearIdleTimer(session);
+    } else {
+      this.scheduleIdleTimer(session);
+    }
+    return reactivated;
   }
 
   private maybeTransitionToDetached(session: InternalSession): boolean {
@@ -3691,7 +3706,11 @@ export class SessionRegistry {
 
       await this.ensureAppAssetsBundleResolved(session);
       session.status = "active";
+      session.lastActivityAt = Date.now();
       session.updatedAt = new Date().toISOString();
+      if (!this.hasAttachedClients(session)) {
+        this.scheduleIdleTimer(session);
+      }
       await this.persist();
       this.emitSessionState(session);
 
@@ -4250,7 +4269,7 @@ export class SessionRegistry {
     const session = this.sessions.get(sessionId);
     if (!session) return;
     session.lastActivityAt = Date.now();
-    if (session.status === "detached") {
+    if (!this.hasAttachedClients(session)) {
       this.scheduleIdleTimer(session);
     }
   }
@@ -4303,11 +4322,11 @@ export class SessionRegistry {
     }
 
     let changed = false;
-    if (this.activateSession(session)) {
-      changed = true;
-    }
     if (viewportId) {
       session.attachedViewports.add(viewportId);
+    }
+    if (this.activateSession(session)) {
+      changed = true;
     }
     session.updatedAt = new Date().toISOString();
     if (changed) {
@@ -4501,11 +4520,11 @@ export class SessionRegistry {
 
     // 1. Detached -> active auto-activation
     let statusChanged = false;
-    if (this.activateSession(session)) {
-      statusChanged = true;
-    }
     if (options.viewportId) {
       session.attachedViewports.add(options.viewportId);
+    }
+    if (this.activateSession(session)) {
+      statusChanged = true;
     }
     session.updatedAt = new Date().toISOString();
 
@@ -4555,6 +4574,10 @@ export class SessionRegistry {
     );
 
     this.syncObservationsFromResult(session, toolName, result);
+    session.lastActivityAt = Date.now();
+    if (!this.hasAttachedClients(session)) {
+      this.scheduleIdleTimer(session);
+    }
     session.updatedAt = new Date().toISOString();
     if (
       statusChanged ||

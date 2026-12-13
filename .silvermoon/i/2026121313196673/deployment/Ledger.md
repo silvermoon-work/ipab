@@ -2,15 +2,17 @@
 
 > **Idea ID**：`2026121313196673`
 >
-> **实现提交**：`5960c5919be1df3297f5f3ec67fd483476638d20`
+> **最终验收提交**：`c9c8f68`（含实现 `65b5998` 及验收反馈精修
+> `38e78df`、`b6347fa`、`04cfe59`、`c9c8f68`）
 >
 > **CLI 版本 / 环境**：`@ipab/cli@0.1.0-rc.22` · Node `v26.14.0` ·
 > macOS（独立 worktree
 > `/Users/weiwei/Code/ipab.worktrees/us-01-requirements-discussion-setup`）
 >
-> **阶段状态**：**待用户最终共识验收**（策略为
-> `consensus`，Agent 已完成隔离环境真实自测，待用户亲手体验并明确验收后再记录
-> `accept`）
+> **阶段状态**：**用户已通过本机真实 MCP
+> Apps（`ui://ipab/system-console`，Session `s52`，最终内置 App CID
+> `bafybeifprvnm3wunmsplabsi45d5sh4qtq2vtbf7fxjnervdm2furhtjq4`）亲手体验并明确验收通过，授权直接推送至
+> `origin/main`。**
 
 ## 部署内容（部署了哪些东西）
 

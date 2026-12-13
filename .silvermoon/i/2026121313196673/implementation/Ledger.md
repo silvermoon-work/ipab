@@ -4,6 +4,11 @@
 >
 > **实现提交**：`65b5998`（`feat(console): implement US-01 File Explorer, Spotlight search and 3-column header`）
 >
+> **验收反馈精修提交**：`38e78df`（蓝白/深灰蓝配色、Mac
+> Finder 紧凑单行列表与 Inspector、顶栏去 Tab 并将 `Sessions`
+> 归入下拉、点选 Swarm 自动刷新）、`b6347fa`（全屏固定无缝整窗与面板内滚动）、`04cfe59`（`apps/cli/src/mcp-bridge.ts`
+> `ECONNREFUSED` 透明重连 + 单测）、`c9c8f68`（Mac Finder 风格 Glyph Icon 按钮）
+>
 > **基线说明**：基线已合并已验收的 US-02 提交 `9826052`。
 
 ## 实现内容（做了哪些东西）

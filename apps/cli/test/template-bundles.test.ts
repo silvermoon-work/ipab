@@ -660,13 +660,13 @@ describe("Template rendering", { tags: ["unit"] }, () => {
     },
     {
       selector: "mcp-app" as const,
-      parameters: ["mcpAppsSdkDependency=0.1.0-rc.0"],
-      expectedCli: "0.1.0-rc.21",
+      parameters: ["mcpAppsSdkDependency=0.1.0-rc.1"],
+      expectedCli: "0.1.0-rc.22",
     },
     {
       selector: "open-app" as const,
-      parameters: ["openSdkDependency=0.1.0-rc.3"],
-      expectedCli: "0.1.0-rc.21",
+      parameters: ["openSdkDependency=0.1.0-rc.4"],
+      expectedCli: "0.1.0-rc.22",
     },
   ])(
     "renders a $selector project with its local build tools and only esbuild install scripts approved",
@@ -704,8 +704,8 @@ describe("Template rendering", { tags: ["unit"] }, () => {
     );
     const mcpFiles = await renderTemplate(mcpSeed.tree, "mcp-demo", {
       parameters: [
-        "mcpAppsSdkDependency=0.1.0-rc.0",
-        "cliDependency=0.1.0-rc.21",
+        "mcpAppsSdkDependency=0.1.0-rc.1",
+        "cliDependency=0.1.0-rc.22",
         "description=Zero-port MCP App",
       ],
     });
@@ -713,10 +713,10 @@ describe("Template rendering", { tags: ["unit"] }, () => {
       name: "mcp-demo",
       description: "Zero-port MCP App",
       dependencies: {
-        "@ipab/mcp-apps-sdk": "0.1.0-rc.0",
+        "@ipab/mcp-apps-sdk": "0.1.0-rc.1",
       },
       devDependencies: {
-        "@ipab/cli": "0.1.0-rc.21",
+        "@ipab/cli": "0.1.0-rc.22",
       },
     });
     expect(mcpFiles.has("ipab.yaml")).toBe(true);
@@ -729,8 +729,8 @@ describe("Template rendering", { tags: ["unit"] }, () => {
     ).rejects.toThrow("openSdkDependency");
     const openFiles = await renderTemplate(openSeed.tree, "open-demo", {
       parameters: [
-        "openSdkDependency=0.1.0-rc.3",
-        "cliDependency=0.1.0-rc.21",
+        "openSdkDependency=0.1.0-rc.4",
+        "cliDependency=0.1.0-rc.22",
         "description=Editable Open App",
       ],
     });
@@ -738,10 +738,10 @@ describe("Template rendering", { tags: ["unit"] }, () => {
       name: "open-demo",
       description: "Editable Open App",
       dependencies: {
-        "@ipab/open-sdk": "0.1.0-rc.3",
+        "@ipab/open-sdk": "0.1.0-rc.4",
       },
       devDependencies: {
-        "@ipab/cli": "0.1.0-rc.21",
+        "@ipab/cli": "0.1.0-rc.22",
       },
     });
     expect(openFiles.has("ipab.yaml")).toBe(true);

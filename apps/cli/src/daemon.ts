@@ -438,7 +438,7 @@ export async function serveDaemon(
       return;
     }
 
-    if (pathname.startsWith("/ui/sessions/")) {
+    if (pathname.startsWith("/ui/sessions/") || pathname.startsWith("/ui/r/")) {
       if (!options.browserHostHandler) {
         response
           .writeHead(404, {

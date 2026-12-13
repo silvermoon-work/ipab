@@ -48,11 +48,17 @@ import {
   isSessionTerminal,
   type OpenSessionMetadataReportInput,
   type PreparedOpenTarget,
+  type ReadAssetBundleFileResult,
+  type ResolvedAppAssetsBundle,
   type ResolvedOpenTarget,
   type SessionDetail,
   type SessionStatus,
   type SessionStatusReason,
 } from "./daemon-session-registry.js";
+import {
+  DEFAULT_MAX_STATIC_ASSET_BYTES,
+  normalizeRelativeAssetPath,
+} from "./daemon-static-assets.js";
 import type { OpenTargetDescriptor, SaveOpenTargetResult } from "./context.js";
 type BuiltinContent = Awaited<ReturnType<typeof builtinContent>>;
 import {
@@ -6814,11 +6820,138 @@ export class DaemonService {
     }
   }
 
+  private async resolveAppAssetsBundleFromStore(
+    appCid: string,
+  ): Promise<ResolvedAppAssetsBundle | null> {
+    let canonicalAppCid: string;
+    try {
+      canonicalAppCid = CID.parse(appCid).toV1().toString();
+    } catch {
+      return null;
+    }
+    const store = await this.getStore();
+    let mcpDir: Awaited<ReturnType<IpfsStore["read"]>>;
+    try {
+      mcpDir = await store.read(`${canonicalAppCid}/resources/mcp`);
+    } catch {
+      return null;
+    }
+    if (mcpDir.type !== "directory") {
+      return null;
+    }
+    const assetsBundleCid = mcpDir.cid.toV1().toString();
+    const htmlEntries: string[] = [];
+    const maxDepth = 16;
+    const maxEntries = 4096;
+    let visitedEntries = 0;
+
+    const walk = async (
+      dirNode: Extract<
+        Awaited<ReturnType<IpfsStore["read"]>>,
+        { type: "directory" }
+      >,
+      prefix: string,
+      depth: number,
+    ): Promise<void> => {
+      if (depth > maxDepth) return;
+      for await (const entry of dirNode.entries()) {
+        if (++visitedEntries > maxEntries) return;
+        if (
+          !entry.name ||
+          entry.name === "." ||
+          entry.name === ".." ||
+          entry.name.includes("/") ||
+          entry.name.includes("\\")
+        ) {
+          continue;
+        }
+        const relPath = prefix ? `${prefix}/${entry.name}` : entry.name;
+        let child: Awaited<ReturnType<IpfsStore["read"]>>;
+        try {
+          child = await store.read(entry.cid);
+        } catch {
+          continue;
+        }
+        if (child.type === "directory") {
+          await walk(child, relPath, depth + 1);
+        } else if (entry.name.toLowerCase().endsWith(".html")) {
+          htmlEntries.push(relPath);
+        }
+      }
+    };
+
+    await walk(mcpDir, "", 0);
+    htmlEntries.sort();
+    return { assetsBundleCid, htmlEntries };
+  }
+
+  private async readAssetBundleFileFromStore(
+    assetsBundleCid: string,
+    relativePath: string,
+    options?: { readonly maxBytes?: number; readonly signal?: AbortSignal },
+  ): Promise<ReadAssetBundleFileResult> {
+    let canonicalCid: string;
+    try {
+      canonicalCid = CID.parse(assetsBundleCid).toV1().toString();
+    } catch {
+      return { kind: "not-found" };
+    }
+    const normalizedPath = normalizeRelativeAssetPath(relativePath);
+    if (!normalizedPath) {
+      return { kind: "not-found" };
+    }
+    const maxBytes = options?.maxBytes ?? DEFAULT_MAX_STATIC_ASSET_BYTES;
+    const readOptions = options?.signal ? { signal: options.signal } : {};
+    const store = await this.getStore();
+    let node: Awaited<ReturnType<IpfsStore["read"]>>;
+    try {
+      node = await store.read(`${canonicalCid}/${normalizedPath}`, readOptions);
+    } catch (cause) {
+      if (options?.signal?.aborted) {
+        throw cause;
+      }
+      return { kind: "not-found" };
+    }
+    if (node.type === "directory") {
+      return { kind: "directory" };
+    }
+    if ("size" in node && typeof node.size === "bigint") {
+      if (node.size > BigInt(maxBytes)) {
+        return { kind: "too-large", maxBytes };
+      }
+    }
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    for await (const chunk of node.content(readOptions)) {
+      options?.signal?.throwIfAborted();
+      total += chunk.byteLength;
+      if (total > maxBytes) {
+        return { kind: "too-large", maxBytes };
+      }
+      chunks.push(chunk);
+    }
+    const bytes = new Uint8Array(total);
+    let offset = 0;
+    for (const chunk of chunks) {
+      bytes.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+    return { kind: "file", bytes };
+  }
+
   private createSessionRunHost(): SessionRunHost {
     const noopDiagnostic = (text: string) => {
       this.diagnostic?.(text);
     };
     return {
+      resolveAppAssetsBundle: (appCid) =>
+        this.resolveAppAssetsBundleFromStore(appCid),
+      readAssetBundleFile: (assetsBundleCid, relativePath, options) =>
+        this.readAssetBundleFileFromStore(
+          assetsBundleCid,
+          relativePath,
+          options,
+        ),
       resolveOpenTarget: (params) => this.resolveOpenTargetForReuse(params),
       prepareRun: async (params) => {
         const controller = new AbortController();

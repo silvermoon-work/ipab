@@ -13,7 +13,7 @@ export interface SessionHostCsp {
 export const SESSION_HOST_CSP: SessionHostCsp = Object.freeze({
   connectDomains: Object.freeze([]),
   resourceDomains: Object.freeze([]),
-  frameDomains: Object.freeze([]),
+  frameDomains: Object.freeze(["http://127.0.0.1:*"]),
   baseUriDomains: Object.freeze([]),
 });
 
@@ -23,14 +23,19 @@ export interface PostMessageTargetLike {
 
 export interface SessionHostInnerFrameLike {
   readonly contentWindow: PostMessageTargetLike | null;
+  setSrc?(url: string): void;
   setSrcdoc(html: string): void;
 }
+
+export type SessionHostMountMode = "idle" | "http" | "srcdoc";
 
 export interface SessionHostState {
   readonly initialized: boolean;
   readonly sessionId: string | null;
   readonly viewUri: string | null;
   readonly mounted: boolean;
+  readonly mountMode: SessionHostMountMode;
+  readonly httpFrameBlocked: boolean;
   readonly hostContext: Readonly<Record<string, unknown>>;
 }
 
@@ -47,6 +52,7 @@ export interface SessionHostControllerOptions {
   readonly requestTimeoutMs?: number;
   readonly teardownTimeoutMs?: number;
   readonly mountTimeoutMs?: number;
+  readonly httpFallbackTimeoutMs?: number;
   readonly onStatus?: (status: string) => void;
   readonly onError?: (message: string) => void;
   readonly onFallback?: (state: SessionHostFallbackState) => void;
@@ -57,6 +63,7 @@ export interface SessionHostController {
   handleMessage(data: unknown, source: unknown): void;
   getState(): SessionHostState;
   reportFrameError(): void;
+  reportCspViolation(blockedUri?: string, directive?: string): void;
   dispose(): void;
 }
 
@@ -110,9 +117,35 @@ function extractWebUrl(source: unknown): string | null {
   }
 }
 
+function extractFrameUrl(source: unknown): string | null {
+  if (!isRecord(source) || typeof source.frameUrl !== "string") return null;
+  try {
+    const url = new URL(source.frameUrl);
+    return url.protocol === "http:" &&
+      url.hostname === "127.0.0.1" &&
+      !url.username &&
+      !url.password &&
+      url.pathname.startsWith("/ui/r/")
+      ? url.href
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+function isLoopbackHttpUri(uri: string): boolean {
+  try {
+    const parsed = new URL(uri);
+    return parsed.protocol === "http:" && parsed.hostname === "127.0.0.1";
+  } catch {
+    return false;
+  }
+}
+
 function extractSessionTarget(params: Record<string, unknown>): {
   readonly sessionId: string | null;
   readonly viewUri: string | null;
+  readonly frameUrl: string | null;
 } {
   const source = isRecord(params.structuredContent)
     ? params.structuredContent
@@ -125,7 +158,8 @@ function extractSessionTarget(params: Record<string, unknown>): {
     typeof source.viewUri === "string" && source.viewUri.trim().length > 0
       ? source.viewUri.trim()
       : null;
-  return { sessionId, viewUri };
+  const frameUrl = extractFrameUrl(source);
+  return { sessionId, viewUri, frameUrl };
 }
 
 function extractHtmlFromFetchResult(result: unknown): string | null {
@@ -226,6 +260,7 @@ export function createSessionHostController(
   const requestTimeoutMs = options.requestTimeoutMs ?? 30_000;
   const teardownTimeoutMs = options.teardownTimeoutMs ?? 1_500;
   const mountTimeoutMs = options.mountTimeoutMs ?? 10_000;
+  const httpFallbackTimeoutMs = options.httpFallbackTimeoutMs ?? 2_500;
 
   let initialized = false;
   let disposed = false;
@@ -233,7 +268,11 @@ export function createSessionHostController(
   let currentSessionId: string | null = null;
   let currentViewUri: string | null = null;
   let currentWebUrl: string | null = null;
+  let currentFrameUrl: string | null = null;
   let mounted = false;
+  let mountMode: SessionHostMountMode = "idle";
+  let httpFrameBlocked = false;
+  let mountingHttp = false;
   let innerInitialized = false;
   let mountGeneration = 0;
   let lastWaitEventSeq = 0;
@@ -242,6 +281,7 @@ export function createSessionHostController(
   let pendingToolInput: Record<string, unknown> | null = null;
   let pendingToolResult: Record<string, unknown> | null = null;
   let mountTimer: ReturnType<typeof setTimeout> | undefined;
+  let httpFallbackTimer: ReturnType<typeof setTimeout> | undefined;
 
   const isOuterCapabilityAllowed = (capName: string): boolean => {
     if (outerHostCapabilities === null) return true;
@@ -276,6 +316,10 @@ export function createSessionHostController(
     clearTimeout(mountTimer);
     mountTimer = undefined;
   };
+  const clearHttpFallbackTimer = (): void => {
+    clearTimeout(httpFallbackTimer);
+    httpFallbackTimer = undefined;
+  };
   const updateFallback = (webUrl: string | null, degraded: boolean): void => {
     currentWebUrl = webUrl;
     options.onFallback?.({
@@ -293,12 +337,39 @@ export function createSessionHostController(
   };
   const reportFrameError = (): void => {
     if (disposed) return;
+    if (mountingHttp) {
+      fallbackFromHttp(mountGeneration);
+      return;
+    }
     clearMountTimer();
+    clearHttpFallbackTimer();
     mounted = false;
+    mountMode = "idle";
     options.onError?.(
       "Embedded App UI is unavailable. Open the Web UI or use session_call to continue.",
     );
     updateFallback(currentWebUrl, true);
+  };
+  const reportCspViolation = (
+    blockedUri?: string,
+    directive?: string,
+  ): void => {
+    if (disposed || !mountingHttp) return;
+    const dir = (directive ?? "").toLowerCase();
+    const uri = blockedUri ?? "";
+    const matchesDirective =
+      dir.includes("frame-src") ||
+      dir.includes("child-src") ||
+      dir.includes("default-src");
+    const matchesUri =
+      uri.length > 0 &&
+      ((currentFrameUrl !== null &&
+        (currentFrameUrl.startsWith(uri) || uri.startsWith(currentFrameUrl))) ||
+        isLoopbackHttpUri(uri));
+    if (matchesDirective || matchesUri || (dir === "" && uri === "")) {
+      httpFrameBlocked = true;
+      fallbackFromHttp(mountGeneration);
+    }
   };
 
   const pendingOuter = new Map<string | number, PendingOuterRequest>();
@@ -440,16 +511,28 @@ export function createSessionHostController(
     postToInner({ jsonrpc: "2.0", id, ...payload });
   };
 
-  const mountSessionView = async (
+  const mountSrcdocView = async (
     sessionId: string,
     viewUri: string | null,
     webUrl: string | null,
   ): Promise<void> => {
     clearMountTimer();
+    clearHttpFallbackTimer();
+    const wasHttp = mountMode === "http" || mountingHttp;
+    mountingHttp = false;
+    currentFrameUrl = null;
+    if (wasHttp && typeof options.innerFrame.setSrc === "function") {
+      try {
+        options.innerFrame.setSrc("about:blank");
+      } catch {
+        // Ignore neutralization errors before srcdoc fallback.
+      }
+    }
     const generation = ++mountGeneration;
     currentSessionId = sessionId;
     currentViewUri = viewUri;
     mounted = false;
+    mountMode = "idle";
     innerInitialized = false;
     options.onStatus?.(`Loading session ${sessionId}...`);
     updateFallback(webUrl, false);
@@ -490,14 +573,20 @@ export function createSessionHostController(
           ? result.structuredContent.viewUri
           : viewUri;
       try {
-        mountTimer = setTimeout(reportFrameError, mountTimeoutMs);
+        mountTimer = setTimeout(() => {
+          if (generation === mountGeneration) {
+            reportFrameError();
+          }
+        }, mountTimeoutMs);
         options.innerFrame.setSrcdoc(html);
         currentSessionId = sessionId;
         currentViewUri = resolvedViewUri;
         mounted = true;
+        mountMode = "srcdoc";
       } catch {
         currentSessionId = null;
         currentViewUri = null;
+        mountMode = "idle";
         reportFrameError();
       }
     } catch (cause) {
@@ -512,6 +601,62 @@ export function createSessionHostController(
       options.onError?.(msg);
       updateFallback(currentWebUrl, true);
     }
+  };
+
+  function fallbackFromHttp(generation: number): void {
+    if (
+      disposed ||
+      !mountingHttp ||
+      generation !== mountGeneration ||
+      !currentSessionId
+    ) {
+      return;
+    }
+    clearHttpFallbackTimer();
+    mountingHttp = false;
+    const sessionId = currentSessionId;
+    const viewUri = currentViewUri;
+    const webUrl = currentWebUrl;
+    void mountSrcdocView(sessionId, viewUri, webUrl);
+  }
+
+  const mountSessionView = (
+    sessionId: string,
+    viewUri: string | null,
+    webUrl: string | null,
+    frameUrl: string | null,
+  ): void => {
+    if (
+      frameUrl !== null &&
+      !httpFrameBlocked &&
+      typeof options.innerFrame.setSrc === "function"
+    ) {
+      clearMountTimer();
+      clearHttpFallbackTimer();
+      const generation = ++mountGeneration;
+      currentSessionId = sessionId;
+      currentViewUri = viewUri;
+      currentFrameUrl = frameUrl;
+      mounted = false;
+      innerInitialized = false;
+      mountingHttp = true;
+      mountMode = "http";
+      options.onStatus?.(`Loading session ${sessionId}...`);
+      updateFallback(webUrl, false);
+      try {
+        httpFallbackTimer = setTimeout(() => {
+          fallbackFromHttp(generation);
+        }, httpFallbackTimeoutMs);
+        options.innerFrame.setSrc(frameUrl);
+        mounted = true;
+      } catch {
+        clearHttpFallbackTimer();
+        mountingHttp = false;
+        void mountSrcdocView(sessionId, viewUri, webUrl);
+      }
+      return;
+    }
+    void mountSrcdocView(sessionId, viewUri, webUrl);
   };
 
   const handleOuterMessage = (data: Record<string, unknown>): void => {
@@ -629,7 +774,7 @@ export function createSessionHostController(
         return;
       }
       pendingToolResult = unwrapped;
-      void mountSessionView(
+      mountSessionView(
         target.sessionId,
         target.viewUri,
         extractWebUrl(
@@ -637,6 +782,7 @@ export function createSessionHostController(
             ? params.structuredContent
             : params,
         ),
+        target.frameUrl,
       );
     }
   };
@@ -665,7 +811,9 @@ export function createSessionHostController(
     if (!hasId) {
       if (method === "ui/notifications/initialized" && mounted) {
         innerInitialized = true;
+        mountingHttp = false;
         clearMountTimer();
+        clearHttpFallbackTimer();
         options.onStatus?.(`Connected to session ${currentSessionId ?? ""}`);
         hideFallback();
         if (pendingToolInput !== null) {
@@ -708,6 +856,7 @@ export function createSessionHostController(
     if (typeof innerId !== "number" && typeof innerId !== "string") return;
 
     if (method === "ui/initialize") {
+      if (!mounted) return;
       if (
         typeof params.protocolVersion !== "string" ||
         params.protocolVersion !== MCP_APPS_PROTOCOL_VERSION
@@ -719,6 +868,10 @@ export function createSessionHostController(
           },
         });
         return;
+      }
+      if (mountingHttp) {
+        mountingHttp = false;
+        clearHttpFallbackTimer();
       }
       replyToInner(innerId, {
         result: {
@@ -946,7 +1099,9 @@ export function createSessionHostController(
   const dispose = (): void => {
     if (disposed) return;
     disposed = true;
+    mountingHttp = false;
     clearMountTimer();
+    clearHttpFallbackTimer();
     for (const [, entry] of pendingOuter) {
       clearTimeout(entry.timer);
       entry.reject(new ShellRpcError(-32000, "Session host shell disposed."));
@@ -999,18 +1154,21 @@ export function createSessionHostController(
         sessionId: currentSessionId,
         viewUri: currentViewUri,
         mounted,
+        mountMode,
+        httpFrameBlocked,
         hostContext: { ...cachedHostContext },
       };
     },
 
     reportFrameError,
+    reportCspViolation,
     dispose,
   };
 }
 
 /**
  * Render the static HTML shell for `ui://ipab/session-host`.
- * Zero external network dependencies (strict CSP with empty connect/resource/frame/baseUri domains).
+ * Zero external network dependencies (strict CSP allowing only loopback `http://127.0.0.1:*` in `frameDomains`).
  */
 export function renderSessionHostShellHtml(): string {
   return `<!doctype html>
@@ -1045,10 +1203,15 @@ html,body{margin:0;padding:0;width:100%;height:100%;overflow:hidden;background:t
   var webLink = document.getElementById("ipab-shell-web");
   var webUrlEl = document.getElementById("ipab-shell-web-url");
   var mountTimer;
+  var httpFallbackTimer;
   var currentWebUrl = null;
+  var currentFrameUrl = null;
   var currentSessionId = null;
   var currentViewUri = null;
   var mounted = false;
+  var mountMode = "idle";
+  var mountingHttp = false;
+  var httpFrameBlocked = false;
   var innerInitialized = false;
   var mountGeneration = 0;
   var disposed = false;
@@ -1118,6 +1281,19 @@ html,body{margin:0;padding:0;width:100%;height:100%;overflow:hidden;background:t
       return url.protocol === "http:" && url.hostname === "127.0.0.1" && !url.username && !url.password ? url.href : null;
     } catch (_) { return null; }
   }
+  function frameUrlFrom(src){
+    if (!isRecord(src) || typeof src.frameUrl !== "string") return null;
+    try {
+      var url = new URL(src.frameUrl);
+      return url.protocol === "http:" && url.hostname === "127.0.0.1" && !url.username && !url.password && url.pathname.indexOf("/ui/r/") === 0 ? url.href : null;
+    } catch (_) { return null; }
+  }
+  function isLoopbackUri(uri){
+    try {
+      var u = new URL(uri);
+      return u.protocol === "http:" && u.hostname === "127.0.0.1";
+    } catch (_) { return false; }
+  }
   function showFallback(url, degraded){
     currentWebUrl = url;
     var isDegraded = Boolean(degraded);
@@ -1131,14 +1307,37 @@ html,body{margin:0;padding:0;width:100%;height:100%;overflow:hidden;background:t
     }
     fallbackEl.hidden = !(isDegraded || url);
   }
+  function fallbackFromHttp(gen){
+    if (disposed || !mountingHttp || gen !== mountGeneration || !currentSessionId) return;
+    clearTimeout(httpFallbackTimer);
+    mountingHttp = false;
+    mountSrcdoc(currentSessionId, currentViewUri, currentWebUrl);
+  }
   function frameFailed(){
     if (disposed) return;
+    if (mountingHttp) {
+      fallbackFromHttp(mountGeneration);
+      return;
+    }
     clearTimeout(mountTimer);
+    clearTimeout(httpFallbackTimer);
     mounted = false;
+    mountMode = "idle";
     setStatus("Embedded App UI is unavailable. Open the Web UI or use session_call to continue.", true);
     showFallback(currentWebUrl, true);
   }
   frame.addEventListener("error", frameFailed);
+  window.addEventListener("securitypolicyviolation", function(ev){
+    if (disposed || !mountingHttp) return;
+    var dir = ev && typeof ev.effectiveDirective === "string" ? ev.effectiveDirective.toLowerCase() : (ev && typeof ev.violatedDirective === "string" ? ev.violatedDirective.toLowerCase() : "");
+    var uri = ev && typeof ev.blockedURI === "string" ? ev.blockedURI : "";
+    var matchesDir = dir.indexOf("frame-src") !== -1 || dir.indexOf("child-src") !== -1 || dir.indexOf("default-src") !== -1;
+    var matchesUri = uri.length > 0 && ((currentFrameUrl && (currentFrameUrl.indexOf(uri) === 0 || uri.indexOf(currentFrameUrl) === 0)) || isLoopbackUri(uri));
+    if (matchesDir || matchesUri || (dir === "" && uri === "")) {
+      httpFrameBlocked = true;
+      fallbackFromHttp(mountGeneration);
+    }
+  });
   function setStatus(text, isErr){
     if (!statusEl) return;
     if (!text) { statusEl.className = "hidden"; statusEl.textContent = ""; return; }
@@ -1169,7 +1368,7 @@ html,body{margin:0;padding:0;width:100%;height:100%;overflow:hidden;background:t
     var src = isRecord(params.structuredContent) ? params.structuredContent : params;
     var sid = typeof src.sessionId === "string" && src.sessionId.trim() ? src.sessionId.trim() : null;
     var uri = typeof src.viewUri === "string" && src.viewUri.trim() ? src.viewUri.trim() : null;
-    return { sessionId: sid, viewUri: uri, webUrl: webUrlFrom(src) };
+    return { sessionId: sid, viewUri: uri, webUrl: webUrlFrom(src), frameUrl: frameUrlFrom(src) };
   }
   function extractHtml(result){
     if (!isRecord(result)) return null;
@@ -1183,12 +1382,23 @@ html,body{margin:0;padding:0;width:100%;height:100%;overflow:hidden;background:t
     }
     return null;
   }
-  function mountSession(sessionId, viewUri, webUrl){
+  function mountSrcdoc(sessionId, viewUri, webUrl){
     clearTimeout(mountTimer);
+    clearTimeout(httpFallbackTimer);
+    var wasHttp = mountMode === "http" || mountingHttp;
+    mountingHttp = false;
+    currentFrameUrl = null;
+    if (wasHttp) {
+      try {
+        if (typeof frame.removeAttribute === "function") frame.removeAttribute("srcdoc");
+        frame.src = "about:blank";
+      } catch (_) {}
+    }
     var gen = ++mountGeneration;
     currentSessionId = sessionId;
     currentViewUri = viewUri;
     mounted = false;
+    mountMode = "idle";
     innerInitialized = false;
     setStatus("Loading session " + sessionId + "...", false);
     showFallback(webUrl, false);
@@ -1211,14 +1421,17 @@ html,body{margin:0;padding:0;width:100%;height:100%;overflow:hidden;background:t
       showFallback(resolvedWebUrl, false);
       var resolvedViewUri = (isRecord(res) && isRecord(res.structuredContent) && typeof res.structuredContent.viewUri === "string") ? res.structuredContent.viewUri : viewUri;
       try {
-        mountTimer = setTimeout(frameFailed, 10000);
+        mountTimer = setTimeout(function(){ if (gen === mountGeneration) frameFailed(); }, 10000);
+        if (typeof frame.removeAttribute === "function") frame.removeAttribute("src");
         frame.srcdoc = html;
         currentSessionId = sessionId;
         currentViewUri = resolvedViewUri;
         mounted = true;
+        mountMode = "srcdoc";
       } catch (err) {
         currentSessionId = null;
         currentViewUri = null;
+        mountMode = "idle";
         frameFailed();
       }
     }, function(err){
@@ -1226,6 +1439,34 @@ html,body{margin:0;padding:0;width:100%;height:100%;overflow:hidden;background:t
       setStatus((err && err.message) ? err.message : String(err), true);
       showFallback(currentWebUrl, true);
     });
+  }
+  function mountSession(sessionId, viewUri, webUrl, frameUrl){
+    if (frameUrl && !httpFrameBlocked) {
+      clearTimeout(mountTimer);
+      clearTimeout(httpFallbackTimer);
+      var gen = ++mountGeneration;
+      currentSessionId = sessionId;
+      currentViewUri = viewUri;
+      currentFrameUrl = frameUrl;
+      mounted = false;
+      innerInitialized = false;
+      mountingHttp = true;
+      mountMode = "http";
+      setStatus("Loading session " + sessionId + "...", false);
+      showFallback(webUrl, false);
+      try {
+        httpFallbackTimer = setTimeout(function(){ fallbackFromHttp(gen); }, 2500);
+        if (typeof frame.removeAttribute === "function") frame.removeAttribute("srcdoc");
+        frame.src = frameUrl;
+        mounted = true;
+      } catch (err) {
+        clearTimeout(httpFallbackTimer);
+        mountingHttp = false;
+        mountSrcdoc(sessionId, viewUri, webUrl);
+      }
+      return;
+    }
+    mountSrcdoc(sessionId, viewUri, webUrl);
   }
   function startSessionWaitLoop(boundSessionId, boundGen){
     var lastSeq = 0;
@@ -1269,7 +1510,9 @@ html,body{margin:0;padding:0;width:100%;height:100%;overflow:hidden;background:t
   function cleanup(){
     if (disposed) return;
     disposed = true;
+    mountingHttp = false;
     clearTimeout(mountTimer);
+    clearTimeout(httpFallbackTimer);
     pendingOuter.forEach(function(entry){ clearTimeout(entry.timer); entry.reject({ code: -32000, message: "Disposed" }); });
     pendingOuter.clear();
     pendingTeardowns.forEach(function(entry){ clearTimeout(entry.timer); });
@@ -1335,7 +1578,7 @@ html,body{margin:0;padding:0;width:100%;height:100%;overflow:hidden;background:t
           return;
         }
         pendingToolResult = unwrapped;
-        mountSession(target.sessionId, target.viewUri, target.webUrl);
+        mountSession(target.sessionId, target.viewUri, target.webUrl, target.frameUrl);
       }
       return;
     }
@@ -1354,7 +1597,9 @@ html,body{margin:0;padding:0;width:100%;height:100%;overflow:hidden;background:t
       if (!hasId) {
         if (method === "ui/notifications/initialized" && mounted) {
           innerInitialized = true;
+          mountingHttp = false;
           clearTimeout(mountTimer);
+          clearTimeout(httpFallbackTimer);
           setStatus("", false);
           fallbackEl.hidden = true;
           if (fallbackHint) fallbackHint.hidden = true;
@@ -1382,6 +1627,7 @@ html,body{margin:0;padding:0;width:100%;height:100%;overflow:hidden;background:t
       var innerId = data.id;
       var innerParams = isRecord(data.params) ? data.params : {};
       if (method === "ui/initialize") {
+        if (!mounted) return;
         if (typeof innerParams.protocolVersion !== "string" || innerParams.protocolVersion !== PROTOCOL_VERSION) {
           postInner({
             jsonrpc: "2.0",
@@ -1389,6 +1635,10 @@ html,body{margin:0;padding:0;width:100%;height:100%;overflow:hidden;background:t
             error: { code: -32602, message: "Unsupported or missing MCP Apps protocolVersion (expected " + PROTOCOL_VERSION + ")." }
           });
           return;
+        }
+        if (mounted && mountingHttp) {
+          mountingHttp = false;
+          clearTimeout(httpFallbackTimer);
         }
         postInner({
           jsonrpc: "2.0",

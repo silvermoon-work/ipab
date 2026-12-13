@@ -44,6 +44,7 @@ export interface McpAppViewDefinition {
   readonly resourceUri: `ui://${string}`;
   readonly name: string;
   readonly description?: string;
+  readonly assetEntry?: string;
   readonly csp?: McpAppCsp;
   readonly prefersBorder?: boolean;
   readonly domain?: string;

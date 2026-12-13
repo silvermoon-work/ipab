@@ -1,0 +1,1921 @@
+import { randomUUID } from "node:crypto";
+import { mkdir, mkdtemp, rm } from "node:fs/promises";
+import { request as httpRequest } from "node:http";
+import { join, resolve } from "node:path";
+import { runInNewContext } from "node:vm";
+import type { JsonRpcMessage } from "@ipab/app-sdk";
+import type { KernelChannelEndpoint } from "@ipab/app-sdk/protocol";
+import { IpfsStore } from "@ipab/ipfs-store";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import { Server } from "@modelcontextprotocol/sdk/server/index.js";
+import {
+  CallToolRequestSchema,
+  ListResourcesRequestSchema,
+  ListToolsRequestSchema,
+  ReadResourceRequestSchema,
+} from "@modelcontextprotocol/sdk/types.js";
+import { CID } from "multiformats/cid";
+import { sha256 } from "multiformats/hashes/sha2";
+import { afterEach, describe, expect, it } from "vitest";
+import { createDaemonApiHandler, DaemonService } from "../src/daemon-api.js";
+import {
+  createDaemonBrowserHostHandler,
+  UI_RPC_HEADER_NAME,
+  UI_SESSION_COOKIE_NAME,
+} from "../src/daemon-browser-host.js";
+import { createDaemonMcpHandler, DaemonMcpServer } from "../src/daemon-mcp.js";
+import { MCP_APPS_MIME_TYPE } from "../src/daemon-mcp-shell.js";
+import {
+  createKernelChannelTransport,
+  type ManagedDaemonApp,
+} from "../src/daemon-session-registry.js";
+import { serveDaemon, type DaemonClientEndpointInfo } from "../src/daemon.js";
+import { encodeUnixfsDirectory } from "../src/unixfs-tree.js";
+import { FAKE_BUNDLE_CID } from "./daemon-mcp-harness.js";
+
+const TEST_WORK_ROOT = resolve(import.meta.dirname, "..", ".test-work");
+
+interface UnixfsTree {
+  readonly [name: string]: string | Uint8Array | UnixfsTree;
+}
+
+async function putUnixfsTree(
+  store: IpfsStore,
+  tree: UnixfsTree,
+): Promise<{ readonly cid: CID; readonly bytesLength: number }> {
+  const links: Array<{ Name: string; Hash: CID; Tsize: number }> = [];
+  for (const [name, value] of Object.entries(tree)) {
+    if (typeof value === "string" || value instanceof Uint8Array) {
+      const bytes =
+        typeof value === "string" ? new TextEncoder().encode(value) : value;
+      const cid = CID.createV1(0x55, await sha256.digest(bytes));
+      await store.put(cid, bytes);
+      links.push({ Name: name, Hash: cid, Tsize: bytes.byteLength });
+    } else {
+      const child = await putUnixfsTree(store, value);
+      links.push({ Name: name, Hash: child.cid, Tsize: child.bytesLength });
+    }
+  }
+  const encoded = await encodeUnixfsDirectory(links);
+  await store.put(encoded.cid, encoded.bytes);
+  return { cid: encoded.cid, bytesLength: encoded.bytes.byteLength };
+}
+
+function createInMemoryChannelPair(name = "ipab.mcp"): {
+  readonly serverSide: KernelChannelEndpoint;
+  readonly clientSide: KernelChannelEndpoint;
+} {
+  let closed = false;
+  const serverMsg = new Set<(m: JsonRpcMessage) => void>();
+  const clientMsg = new Set<(m: JsonRpcMessage) => void>();
+  const serverClose = new Set<(r?: string) => void>();
+  const clientClose = new Set<(r?: string) => void>();
+
+  const closeBoth = (reason?: string) => {
+    if (closed) return;
+    closed = true;
+    for (const fn of [...serverClose]) fn(reason);
+    for (const fn of [...clientClose]) fn(reason);
+    serverMsg.clear();
+    clientMsg.clear();
+    serverClose.clear();
+    clientClose.clear();
+  };
+
+  const makeSide = (
+    myMsg: Set<(m: JsonRpcMessage) => void>,
+    peerMsg: Set<(m: JsonRpcMessage) => void>,
+    myClose: Set<(r?: string) => void>,
+  ): KernelChannelEndpoint => ({
+    channelId: `ch-${randomUUID()}`,
+    name,
+    get closed() {
+      return closed;
+    },
+    send(payload) {
+      if (closed) return Promise.reject(new Error("Channel closed"));
+      const cloned = structuredClone(payload);
+      queueMicrotask(() => {
+        if (closed) return;
+        for (const fn of [...peerMsg]) fn(cloned);
+      });
+      return Promise.resolve();
+    },
+    onMessage(listener) {
+      if (closed) return () => {};
+      myMsg.add(listener);
+      return () => {
+        myMsg.delete(listener);
+      };
+    },
+    onClose(listener) {
+      if (closed) return () => {};
+      myClose.add(listener);
+      return () => {
+        myClose.delete(listener);
+      };
+    },
+    close(reason) {
+      closeBoth(reason);
+      return Promise.resolve();
+    },
+  });
+
+  return {
+    serverSide: makeSide(serverMsg, clientMsg, serverClose),
+    clientSide: makeSide(clientMsg, serverMsg, clientClose),
+  };
+}
+
+interface RawHttpResult {
+  readonly status: number;
+  readonly headers: Record<string, string | string[] | undefined>;
+  readonly bodyBytes: Buffer;
+  readonly body: string;
+}
+
+function sendRawHttp(options: {
+  readonly port: number;
+  readonly method: string;
+  readonly path: string;
+  readonly headers?: Record<string, string>;
+  readonly body?: string;
+}): Promise<RawHttpResult> {
+  return new Promise((resolvePromise, reject) => {
+    const req = httpRequest(
+      {
+        host: "127.0.0.1",
+        port: options.port,
+        method: options.method,
+        path: options.path,
+        headers: options.headers,
+      },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on("data", (chunk: Buffer) => chunks.push(chunk));
+        res.on("end", () => {
+          const bodyBytes = Buffer.concat(chunks);
+          resolvePromise({
+            status: res.statusCode ?? 0,
+            headers: res.headers,
+            bodyBytes,
+            body: bodyBytes.toString("utf8"),
+          });
+        });
+        res.on("error", reject);
+      },
+    );
+    req.on("error", reject);
+    if (options.body !== undefined) {
+      req.write(options.body);
+    }
+    req.end();
+  });
+}
+
+function extractCookieValue(
+  setCookie: string | string[] | undefined,
+  name: string,
+): string | null {
+  const list = Array.isArray(setCookie)
+    ? setCookie
+    : setCookie
+      ? [setCookie]
+      : [];
+  for (const header of list) {
+    const first = header.split(";")[0]?.trim() ?? "";
+    const eq = first.indexOf("=");
+    if (eq > 0 && first.slice(0, eq) === name) {
+      return first.slice(eq + 1);
+    }
+  }
+  return null;
+}
+
+interface MockViewDef {
+  readonly uri: string;
+  readonly name: string;
+  readonly html: string;
+  readonly assetEntry?: string;
+}
+
+interface MockAppInstance {
+  readonly managed: ManagedDaemonApp;
+  triggerExit(exit: {
+    readonly code: number | null;
+    readonly signal: NodeJS.Signals | null;
+    readonly exitCode: number;
+    readonly cancelled: boolean;
+  }): void;
+}
+
+async function createMockChannelApp(
+  views: readonly MockViewDef[],
+): Promise<MockAppInstance> {
+  const pair = createInMemoryChannelPair("ipab.mcp");
+  let resolveExit!: (exit: {
+    readonly code: number | null;
+    readonly signal: NodeJS.Signals | null;
+    readonly exitCode: number;
+    readonly cancelled: boolean;
+    readonly outputCid: string | null;
+  }) => void;
+  let settled = false;
+  const exited = new Promise<{
+    readonly code: number | null;
+    readonly signal: NodeJS.Signals | null;
+    readonly exitCode: number;
+    readonly cancelled: boolean;
+    readonly outputCid: string | null;
+  }>((res) => {
+    resolveExit = (exit) => {
+      if (settled) return;
+      settled = true;
+      res(exit);
+    };
+  });
+
+  const server = new Server(
+    { name: "static-assets-test-app", version: "1.0.0" },
+    { capabilities: { tools: {}, resources: {} } },
+  );
+
+  server.setRequestHandler(ListToolsRequestSchema, () => ({
+    tools: [
+      {
+        name: "ping",
+        description: "Ping test tool",
+        inputSchema: { type: "object", properties: {} },
+        annotations: { readOnlyHint: true },
+        ...(views[0] ? { _meta: { ui: { resourceUri: views[0].uri } } } : {}),
+      },
+    ],
+  }));
+
+  server.setRequestHandler(ListResourcesRequestSchema, () => ({
+    resources: views.map((v) => ({
+      uri: v.uri,
+      name: v.name,
+      mimeType: MCP_APPS_MIME_TYPE,
+      ...(v.assetEntry !== undefined
+        ? { _meta: { ui: { assetEntry: v.assetEntry } } }
+        : {}),
+    })),
+  }));
+
+  server.setRequestHandler(ReadResourceRequestSchema, (req) => {
+    const view = views.find((v) => v.uri === req.params.uri);
+    if (!view) {
+      throw new Error(`Unknown view: ${req.params.uri}`);
+    }
+    return {
+      contents: [
+        {
+          uri: view.uri,
+          mimeType: MCP_APPS_MIME_TYPE,
+          text: view.html,
+          _meta: {
+            ui: {
+              csp: {
+                connectDomains: [],
+                resourceDomains: [],
+                frameDomains: [],
+                baseUriDomains: [],
+              },
+              ...(view.assetEntry !== undefined
+                ? { assetEntry: view.assetEntry }
+                : {}),
+            },
+          },
+        },
+      ],
+    };
+  });
+
+  server.setRequestHandler(CallToolRequestSchema, () => ({
+    content: [{ type: "text", text: "pong" }],
+    structuredContent: { ok: true },
+  }));
+
+  await server.connect(createKernelChannelTransport(pair.serverSide));
+
+  const managed: ManagedDaemonApp = {
+    pid: process.pid,
+    ready: Promise.resolve({
+      kind: "channel",
+      endpoint: pair.clientSide,
+    }),
+    exited,
+    async close(opts) {
+      await pair.clientSide.close("closed");
+      await server.close().catch(() => {});
+      resolveExit({
+        code: opts?.cancel ? 130 : 0,
+        signal: null,
+        exitCode: opts?.cancel ? 130 : 0,
+        cancelled: Boolean(opts?.cancel),
+        outputCid: null,
+      });
+    },
+    async kill() {
+      await pair.clientSide.close("killed");
+      await server.close().catch(() => {});
+      resolveExit({
+        code: null,
+        signal: "SIGKILL",
+        exitCode: 137,
+        cancelled: false,
+        outputCid: null,
+      });
+    },
+  };
+
+  return {
+    managed,
+    triggerExit(exit) {
+      void pair.clientSide.close("exited");
+      void server.close().catch(() => {});
+      resolveExit({ ...exit, outputCid: null });
+    },
+  };
+}
+
+interface StaticAssetTestHarness {
+  readonly stateDir: string;
+  readonly store: IpfsStore;
+  readonly service: DaemonService;
+  readonly mcpServer: DaemonMcpServer;
+  readonly endpoint: DaemonClientEndpointInfo;
+  connectMcpClient(name?: string): Promise<Client>;
+  installMockAppQueue(
+    apps: ReadonlyMap<string, () => Promise<MockAppInstance>>,
+  ): void;
+  close(): Promise<void>;
+}
+
+const activeHarnesses: StaticAssetTestHarness[] = [];
+
+async function startStaticAssetHarness(options?: {
+  readonly maxStaticAssetBytes?: number;
+}): Promise<StaticAssetTestHarness> {
+  await mkdir(TEST_WORK_ROOT, { recursive: true });
+  const workDir = await mkdtemp(join(TEST_WORK_ROOT, "static-assets-"));
+  const stateDir = join(workDir, "state");
+  const store = new IpfsStore({ dataDir: join(workDir, "store") });
+  const service = await DaemonService.create({
+    stateDir,
+    store,
+    env: { ...process.env, IPAB_NO_OPEN_BROWSER: "1" },
+  });
+  const mcpServer = new DaemonMcpServer({
+    backend: service.createMcpBackend(),
+  });
+
+  let endpoint: DaemonClientEndpointInfo | undefined;
+  const closeDaemon = await serveDaemon(stateDir, {
+    port: 0,
+    onEndpoint: (info) => {
+      endpoint = info;
+      service.setDaemonPort(info.port);
+    },
+    apiHandler: createDaemonApiHandler(service),
+    mcpHandler: createDaemonMcpHandler(mcpServer),
+    browserHostHandler: createDaemonBrowserHostHandler(
+      service.sessionRegistry,
+      {
+        ...(options?.maxStaticAssetBytes !== undefined
+          ? { maxStaticAssetBytes: options.maxStaticAssetBytes }
+          : {}),
+      },
+    ),
+  });
+
+  if (!endpoint) {
+    await closeDaemon();
+    await service.close();
+    await store.close();
+    throw new Error("Daemon endpoint was not emitted.");
+  }
+
+  const clients: Client[] = [];
+  let runSeq = 0;
+
+  const harness: StaticAssetTestHarness = {
+    stateDir,
+    store,
+    service,
+    mcpServer,
+    endpoint,
+    async connectMcpClient(name = "tc-client") {
+      const client = new Client({ name, version: "1.0.0" });
+      const transport = new StreamableHTTPClientTransport(
+        new URL(`http://127.0.0.1:${String(endpoint!.port)}/mcp`),
+        {
+          requestInit: {
+            headers: {
+              authorization: `Bearer ${endpoint!.token}`,
+            },
+          },
+        },
+      );
+      await client.connect(transport);
+      clients.push(client);
+      return client;
+    },
+    installMockAppQueue(apps) {
+      const regAny = service.sessionRegistry as unknown as {
+        runHost: {
+          resolveAppAssetsBundle?: (appCid: string) => Promise<unknown>;
+          readAssetBundleFile?: (
+            cid: string,
+            relPath: string,
+            opts?: { maxBytes?: number; signal?: AbortSignal },
+          ) => Promise<unknown>;
+          resolveOpenTarget?: (params: {
+            target: string;
+            appCid?: string;
+          }) => Promise<unknown>;
+          prepareRun: (params: {
+            origin: "open" | "exec";
+            target?: string;
+            appCid?: string;
+          }) => Promise<unknown>;
+          runIpc: () => Promise<unknown>;
+          finishRun: () => Promise<unknown>;
+          cancelRun: () => Promise<unknown>;
+        };
+        startManagedAppFn?: (prepared: { appCid: string }) => ManagedDaemonApp;
+        isProcessAlive: () => boolean;
+      };
+      const origResolve = regAny.runHost.resolveAppAssetsBundle;
+      const origRead = regAny.runHost.readAssetBundleFile;
+      const createdByApp = new Map<string, MockAppInstance[]>();
+
+      regAny.isProcessAlive = () => true;
+      regAny.runHost = {
+        ...(origResolve ? { resolveAppAssetsBundle: origResolve } : {}),
+        ...(origRead ? { readAssetBundleFile: origRead } : {}),
+        resolveOpenTarget: (params) => {
+          const appCid = params.appCid ?? [...apps.keys()][0]!;
+          return Promise.resolve({
+            reuseKey: `reuse:${params.target}:${appCid}`,
+            kind: "cid",
+            targetLabel: params.target,
+            normalizedTarget: params.target,
+            bundleCid: FAKE_BUNDLE_CID,
+            appCid,
+            swarmUrl: null,
+            openTarget: null,
+          });
+        },
+        prepareRun: async (params) => {
+          const appCid = params.appCid ?? [...apps.keys()][0]!;
+          const factory = apps.get(appCid);
+          if (!factory) {
+            throw new Error(`No mock app registered for appCid=${appCid}`);
+          }
+          const instance = await factory();
+          const queue = createdByApp.get(appCid) ?? [];
+          queue.push(instance);
+          createdByApp.set(appCid, queue);
+          return {
+            runId: `run-${++runSeq}`,
+            origin: params.origin,
+            entryPath: "app.cjs",
+            argv: [],
+            appCid,
+            targetCid: params.origin === "open" ? FAKE_BUNDLE_CID : null,
+            logConfig: { enabled: false, stateDir, runId: `run-${runSeq}` },
+          };
+        },
+        runIpc: () => Promise.resolve(null),
+        finishRun: () =>
+          Promise.resolve({ exitCode: 0, record: { outputCid: null } }),
+        cancelRun: () =>
+          Promise.resolve({ exitCode: 130, record: { outputCid: null } }),
+      };
+      regAny.startManagedAppFn = (prepared) => {
+        const queue = createdByApp.get(prepared.appCid);
+        const instance = queue?.shift();
+        if (!instance) {
+          throw new Error(
+            `No prepared mock app instance for ${prepared.appCid}`,
+          );
+        }
+        return instance.managed;
+      };
+    },
+    async close() {
+      for (const client of clients) {
+        await client.close().catch(() => {});
+      }
+      await mcpServer.close().catch(() => {});
+      await closeDaemon().catch(() => {});
+      await service.close().catch(() => {});
+      await store.close().catch(() => {});
+      await rm(workDir, { recursive: true, force: true }).catch(() => {});
+    },
+  };
+
+  activeHarnesses.push(harness);
+  return harness;
+}
+
+afterEach(async () => {
+  while (activeHarnesses.length > 0) {
+    const h = activeHarnesses.pop()!;
+    await h.close();
+  }
+});
+
+describe(
+  "TC-02..TC-08: Daemon Assets Bundle CID static hosting and Browser Host alignment",
+  { tags: ["mock"] },
+  () => {
+    it("TC-02: derives assetsBundleCids from resources/mcp, keeps active/detached exposed, handles concurrent sessions, and releases on terminal states", async () => {
+      const h = await startStaticAssetHarness();
+      const mcpDir = await putUnixfsTree(h.store, {
+        "viewer.html": "<!doctype html><html><body>viewer</body></html>",
+      });
+      const resourcesDir = await encodeUnixfsDirectory([
+        { Name: "mcp", Hash: mcpDir.cid, Tsize: mcpDir.bytesLength },
+      ]);
+      await h.store.put(resourcesDir.cid, resourcesDir.bytes);
+      const appCjsBytes = new TextEncoder().encode("module.exports = {};");
+      const appCjsCid = CID.createV1(0x55, await sha256.digest(appCjsBytes));
+      await h.store.put(appCjsCid, appCjsBytes);
+      const ipabYamlBytes = new TextEncoder().encode("name: test-app\n");
+      const ipabYamlCid = CID.createV1(
+        0x55,
+        await sha256.digest(ipabYamlBytes),
+      );
+      await h.store.put(ipabYamlCid, ipabYamlBytes);
+      const appRoot = await encodeUnixfsDirectory([
+        { Name: "app.cjs", Hash: appCjsCid, Tsize: appCjsBytes.byteLength },
+        {
+          Name: "ipab.yaml",
+          Hash: ipabYamlCid,
+          Tsize: ipabYamlBytes.byteLength,
+        },
+        {
+          Name: "resources",
+          Hash: resourcesDir.cid,
+          Tsize: resourcesDir.bytes.byteLength,
+        },
+      ]);
+      await h.store.put(appRoot.cid, appRoot.bytes);
+
+      const appCid = appRoot.cid.toV1().toString();
+      const assetsBundleCid = mcpDir.cid.toV1().toString();
+
+      const instances: MockAppInstance[] = [];
+      h.installMockAppQueue(
+        new Map([
+          [
+            appCid,
+            async () => {
+              const inst = await createMockChannelApp([
+                {
+                  uri: "ui://tc02/main",
+                  name: "Main",
+                  html: "<!doctype html><body>viewer</body>",
+                },
+              ]);
+              instances.push(inst);
+              return inst;
+            },
+          ],
+        ]),
+      );
+
+      const registry = h.service.sessionRegistry;
+
+      // 1. Start S1 -> active
+      const s1Res = await registry.execSession({ app: appCid }, "vp-1");
+      const s1Id = s1Res.session.sessionId;
+      expect(s1Res.session.status).toBe("active");
+      expect(s1Res.session.assetsBundleCids).toEqual([assetsBundleCid]);
+      expect(s1Res.session.assetsBundleCids).not.toContain(appCid);
+      expect(registry.hasActiveAssetBundleCid(assetsBundleCid)).toBe(true);
+      expect(registry.hasActiveAssetBundleCid(appCid)).toBe(false);
+
+      // 2. Detach S1 -> still exposed
+      await registry.onViewportDisconnected("vp-1");
+      expect(registry.snapshotSession(s1Id)?.status).toBe("detached");
+      expect(registry.hasActiveAssetBundleCid(assetsBundleCid)).toBe(true);
+
+      // 3. Start S2 on same appCid, then gracefully close S1 -> S2 keeps CID exposed
+      const s2Res = await registry.execSession({ app: appCid }, "vp-2");
+      const s2Id = s2Res.session.sessionId;
+      await registry.closeSession({ sessionId: s1Id });
+      expect(registry.snapshotSession(s1Id)?.status).toBe("finished");
+      expect(registry.hasActiveAssetBundleCid(assetsBundleCid)).toBe(true);
+
+      // 4a. Gracefully close last active session (finished) -> false
+      await registry.closeSession({ sessionId: s2Id });
+      expect(registry.snapshotSession(s2Id)?.status).toBe("finished");
+      expect(registry.hasActiveAssetBundleCid(assetsBundleCid)).toBe(false);
+
+      // 4b. Interrupt via killSession (interrupted) -> false
+      const s3Res = await registry.execSession({ app: appCid }, "vp-3");
+      expect(registry.hasActiveAssetBundleCid(assetsBundleCid)).toBe(true);
+      await registry.killSession(s3Res.session.sessionId);
+      expect(registry.snapshotSession(s3Res.session.sessionId)?.status).toBe(
+        "interrupted",
+      );
+      expect(registry.hasActiveAssetBundleCid(assetsBundleCid)).toBe(false);
+
+      // 4c. Crash via unexpected non-zero exit (crashed) -> false
+      const s4Res = await registry.execSession({ app: appCid }, "vp-4");
+      expect(registry.hasActiveAssetBundleCid(assetsBundleCid)).toBe(true);
+      const s4Inst = instances.at(-1)!;
+      s4Inst.triggerExit({
+        code: 1,
+        signal: null,
+        exitCode: 1,
+        cancelled: false,
+      });
+      await registry.waitForSessionExit(s4Res.session.sessionId);
+      expect(registry.snapshotSession(s4Res.session.sessionId)?.status).toBe(
+        "crashed",
+      );
+      expect(registry.hasActiveAssetBundleCid(assetsBundleCid)).toBe(false);
+    });
+
+    it("TC-03: resolves assetEntry and single-HTML fallback and emits frameUrl on session_open/exec/view/ui_fetch", async () => {
+      const h = await startStaticAssetHarness();
+      const port = h.endpoint.port;
+
+      // App A: explicit multi-view with main.html & detail.html
+      const appAMcp = await putUnixfsTree(h.store, {
+        "main.html": "<!doctype html><body>app-a-main</body>",
+        "detail.html": "<!doctype html><body>app-a-detail</body>",
+      });
+      const appARoot = await putUnixfsTree(h.store, {
+        "app.cjs": "module.exports = {};",
+      });
+      // Build full appA with resources/mcp properly linked
+      const appARes = await encodeUnixfsDirectory([
+        { Name: "mcp", Hash: appAMcp.cid, Tsize: appAMcp.bytesLength },
+      ]);
+      await h.store.put(appARes.cid, appARes.bytes);
+      const appA = await encodeUnixfsDirectory([
+        {
+          Name: "resources",
+          Hash: appARes.cid,
+          Tsize: appARes.bytes.byteLength,
+        },
+      ]);
+      await h.store.put(appA.cid, appA.bytes);
+      void appARoot;
+
+      // App B: index.html without explicit assetEntry
+      const appBMcp = await putUnixfsTree(h.store, {
+        "index.html": "<!doctype html><body>app-b-index</body>",
+        "extra.html": "<!doctype html><body>app-b-extra</body>",
+      });
+      const appBRes = await encodeUnixfsDirectory([
+        { Name: "mcp", Hash: appBMcp.cid, Tsize: appBMcp.bytesLength },
+      ]);
+      await h.store.put(appBRes.cid, appBRes.bytes);
+      const appB = await encodeUnixfsDirectory([
+        {
+          Name: "resources",
+          Hash: appBRes.cid,
+          Tsize: appBRes.bytes.byteLength,
+        },
+      ]);
+      await h.store.put(appB.cid, appB.bytes);
+
+      // App C: sole non-index HTML viewer.html without explicit assetEntry
+      const appCMcp = await putUnixfsTree(h.store, {
+        "viewer.html": "<!doctype html><body>app-c-viewer</body>",
+      });
+      const appCRes = await encodeUnixfsDirectory([
+        { Name: "mcp", Hash: appCMcp.cid, Tsize: appCMcp.bytesLength },
+      ]);
+      await h.store.put(appCRes.cid, appCRes.bytes);
+      const appC = await encodeUnixfsDirectory([
+        {
+          Name: "resources",
+          Hash: appCRes.cid,
+          Tsize: appCRes.bytes.byteLength,
+        },
+      ]);
+      await h.store.put(appC.cid, appC.bytes);
+
+      // App D1: no resources/mcp directory; App D2: multiple HTML files without index.html or assetEntry
+      const appD1 = await putUnixfsTree(h.store, {
+        "app.cjs": "module.exports = {};",
+      });
+      const appD2Mcp = await putUnixfsTree(h.store, {
+        "a.html": "<!doctype html><body>a</body>",
+        "b.html": "<!doctype html><body>b</body>",
+      });
+      const appD2Res = await encodeUnixfsDirectory([
+        { Name: "mcp", Hash: appD2Mcp.cid, Tsize: appD2Mcp.bytesLength },
+      ]);
+      await h.store.put(appD2Res.cid, appD2Res.bytes);
+      const appD2 = await encodeUnixfsDirectory([
+        {
+          Name: "resources",
+          Hash: appD2Res.cid,
+          Tsize: appD2Res.bytes.byteLength,
+        },
+      ]);
+      await h.store.put(appD2.cid, appD2.bytes);
+
+      const appACid = appA.cid.toV1().toString();
+      const appAMcpCid = appAMcp.cid.toV1().toString();
+      const appBCid = appB.cid.toV1().toString();
+      const appBMcpCid = appBMcp.cid.toV1().toString();
+      const appCCid = appC.cid.toV1().toString();
+      const appCMcpCid = appCMcp.cid.toV1().toString();
+      const appD1Cid = appD1.cid.toV1().toString();
+      const appD2Cid = appD2.cid.toV1().toString();
+
+      h.installMockAppQueue(
+        new Map([
+          [
+            appACid,
+            () =>
+              createMockChannelApp([
+                {
+                  uri: "ui://app-a/main",
+                  name: "Main",
+                  assetEntry: "main.html",
+                  html: "<!doctype html><body>app-a-main</body>",
+                },
+                {
+                  uri: "ui://app-a/detail",
+                  name: "Detail",
+                  assetEntry: "detail.html",
+                  html: "<!doctype html><body>app-a-detail</body>",
+                },
+              ]),
+          ],
+          [
+            appBCid,
+            () =>
+              createMockChannelApp([
+                {
+                  uri: "ui://app-b/main",
+                  name: "Index",
+                  html: "<!doctype html><body>app-b-index</body>",
+                },
+              ]),
+          ],
+          [
+            appCCid,
+            () =>
+              createMockChannelApp([
+                {
+                  uri: "ui://app-c/main",
+                  name: "Viewer",
+                  html: "<!doctype html><body>app-c-viewer</body>",
+                },
+              ]),
+          ],
+          [
+            appD1Cid,
+            () =>
+              createMockChannelApp([
+                {
+                  uri: "ui://app-d1/main",
+                  name: "InlineOnly",
+                  html: "<!doctype html><body>inline-d1</body>",
+                },
+              ]),
+          ],
+          [
+            appD2Cid,
+            () =>
+              createMockChannelApp([
+                {
+                  uri: "ui://app-d2/main",
+                  name: "Ambiguous",
+                  html: "<!doctype html><body>inline-d2</body>",
+                },
+              ]),
+          ],
+        ]),
+      );
+
+      const client = await h.connectMcpClient("tc03");
+
+      // App A via session_open + session_view + session_ui_fetch
+      const openA = await client.callTool({
+        name: "session_open",
+        arguments: { target: FAKE_BUNDLE_CID, app: appACid },
+      });
+      const scOpenA = openA.structuredContent as {
+        sessionId: string;
+        frameUrl?: string;
+        webUrl?: string | null;
+      };
+      expect(scOpenA.frameUrl).toBe(
+        `http://127.0.0.1:${String(port)}/ui/r/${appAMcpCid}/main.html`,
+      );
+      expect("webUrl" in scOpenA).toBe(true);
+
+      const viewADetail = await client.callTool({
+        name: "session_view",
+        arguments: {
+          sessionId: scOpenA.sessionId,
+          viewUri: "ui://app-a/detail",
+        },
+      });
+      expect(
+        (viewADetail.structuredContent as { frameUrl?: string }).frameUrl,
+      ).toBe(`http://127.0.0.1:${String(port)}/ui/r/${appAMcpCid}/detail.html`);
+
+      const fetchADetail = await client.callTool({
+        name: "session_ui_fetch",
+        arguments: {
+          sessionId: scOpenA.sessionId,
+          viewUri: "ui://app-a/detail",
+        },
+      });
+      expect(fetchADetail.structuredContent).toMatchObject({
+        frameUrl: `http://127.0.0.1:${String(port)}/ui/r/${appAMcpCid}/detail.html`,
+        mimeType: MCP_APPS_MIME_TYPE,
+      });
+
+      // App B (index.html auto-resolved)
+      const execB = await client.callTool({
+        name: "session_exec",
+        arguments: { app: appBCid },
+      });
+      const scB = execB.structuredContent as {
+        sessionId: string;
+        frameUrl?: string;
+      };
+      expect(scB.frameUrl).toBe(
+        `http://127.0.0.1:${String(port)}/ui/r/${appBMcpCid}/index.html`,
+      );
+      const fetchB = await client.callTool({
+        name: "session_ui_fetch",
+        arguments: { sessionId: scB.sessionId },
+      });
+      expect((fetchB.structuredContent as { frameUrl?: string }).frameUrl).toBe(
+        `http://127.0.0.1:${String(port)}/ui/r/${appBMcpCid}/index.html`,
+      );
+
+      // App C (sole viewer.html auto-resolved)
+      const execC = await client.callTool({
+        name: "session_exec",
+        arguments: { app: appCCid },
+      });
+      const scC = execC.structuredContent as {
+        sessionId: string;
+        frameUrl?: string;
+      };
+      expect(scC.frameUrl).toBe(
+        `http://127.0.0.1:${String(port)}/ui/r/${appCMcpCid}/viewer.html`,
+      );
+      const viewC = await client.callTool({
+        name: "session_view",
+        arguments: { sessionId: scC.sessionId },
+      });
+      expect((viewC.structuredContent as { frameUrl?: string }).frameUrl).toBe(
+        `http://127.0.0.1:${String(port)}/ui/r/${appCMcpCid}/viewer.html`,
+      );
+
+      // App D1 (no resources/mcp) & App D2 (ambiguous multiple HTML without assetEntry)
+      for (const [appCid, expectedHtml] of [
+        [appD1Cid, "inline-d1"],
+        [appD2Cid, "inline-d2"],
+      ] as const) {
+        const execD = await client.callTool({
+          name: "session_exec",
+          arguments: { app: appCid },
+        });
+        const scD = execD.structuredContent as {
+          sessionId: string;
+          frameUrl?: string;
+        };
+        expect(scD.frameUrl).toBeUndefined();
+
+        const viewD = await client.callTool({
+          name: "session_view",
+          arguments: { sessionId: scD.sessionId },
+        });
+        expect(
+          (viewD.structuredContent as { frameUrl?: string }).frameUrl,
+        ).toBeUndefined();
+
+        const fetchD = await client.callTool({
+          name: "session_ui_fetch",
+          arguments: { sessionId: scD.sessionId },
+        });
+        const scFetchD = fetchD.structuredContent as {
+          frameUrl?: string;
+          html: string;
+        };
+        expect(scFetchD.frameUrl).toBeUndefined();
+        expect(scFetchD.html).toContain(expectedHtml);
+      }
+    });
+
+    it("TC-04: serves directory root index.html, relative sub-resources with exact MIME types, HEAD with empty body, and 404 for missing entries", async () => {
+      const h = await startStaticAssetHarness();
+      const port = h.endpoint.port;
+      const hostHeader = `127.0.0.1:${String(port)}`;
+
+      const wasmBytes = new Uint8Array([
+        0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+      ]);
+      const binBytes = new Uint8Array([0xde, 0xad, 0xbe, 0xef]);
+
+      const mcpDir1 = await putUnixfsTree(h.store, {
+        "index.html": "<!doctype html><body>root-index</body>",
+        "viewer.html": "<!doctype html><body>viewer-page</body>",
+        assets: {
+          "main.js": "export const x = 1;",
+          "chunk.mjs": "export const y = 2;",
+          "main.js.map": '{"version":3}',
+          "raw.bin": binBytes,
+        },
+        styles: { "app.css": "body { color: red; }" },
+        pkg: { "core.wasm": wasmBytes },
+        icons: { "logo.svg": "<svg></svg>" },
+        data: { "config.json": '{"ok":true}' },
+      });
+      const resDir1 = await encodeUnixfsDirectory([
+        { Name: "mcp", Hash: mcpDir1.cid, Tsize: mcpDir1.bytesLength },
+      ]);
+      await h.store.put(resDir1.cid, resDir1.bytes);
+      const app1 = await encodeUnixfsDirectory([
+        {
+          Name: "resources",
+          Hash: resDir1.cid,
+          Tsize: resDir1.bytes.byteLength,
+        },
+      ]);
+      await h.store.put(app1.cid, app1.bytes);
+
+      // Bundle without index.html
+      const mcpDir2 = await putUnixfsTree(h.store, {
+        "viewer.html": "<!doctype html><body>no-index</body>",
+      });
+      const resDir2 = await encodeUnixfsDirectory([
+        { Name: "mcp", Hash: mcpDir2.cid, Tsize: mcpDir2.bytesLength },
+      ]);
+      await h.store.put(resDir2.cid, resDir2.bytes);
+      const app2 = await encodeUnixfsDirectory([
+        {
+          Name: "resources",
+          Hash: resDir2.cid,
+          Tsize: resDir2.bytes.byteLength,
+        },
+      ]);
+      await h.store.put(app2.cid, app2.bytes);
+
+      const app1Cid = app1.cid.toV1().toString();
+      const assetsCid1 = mcpDir1.cid.toV1().toString();
+      const app2Cid = app2.cid.toV1().toString();
+      const assetsCid2 = mcpDir2.cid.toV1().toString();
+
+      h.installMockAppQueue(
+        new Map([
+          [
+            app1Cid,
+            () =>
+              createMockChannelApp([
+                { uri: "ui://t4/1", name: "One", html: "<html>1</html>" },
+              ]),
+          ],
+          [
+            app2Cid,
+            () =>
+              createMockChannelApp([
+                { uri: "ui://t4/2", name: "Two", html: "<html>2</html>" },
+              ]),
+          ],
+        ]),
+      );
+
+      await h.service.sessionRegistry.execSession({ app: app1Cid });
+      await h.service.sessionRegistry.execSession({ app: app2Cid });
+
+      const rootRes = await sendRawHttp({
+        port,
+        method: "GET",
+        path: `/ui/r/${assetsCid1}/`,
+        headers: { host: hostHeader },
+      });
+      expect(rootRes.status).toBe(200);
+      expect(rootRes.body).toBe("<!doctype html><body>root-index</body>");
+      expect(rootRes.headers["content-type"]).toBe("text/html; charset=utf-8");
+
+      const expectations: Array<
+        readonly [string, string, string | Uint8Array]
+      > = [
+        [
+          "viewer.html",
+          "text/html; charset=utf-8",
+          "<!doctype html><body>viewer-page</body>",
+        ],
+        [
+          "assets/main.js",
+          "text/javascript; charset=utf-8",
+          "export const x = 1;",
+        ],
+        [
+          "assets/chunk.mjs",
+          "text/javascript; charset=utf-8",
+          "export const y = 2;",
+        ],
+        ["styles/app.css", "text/css; charset=utf-8", "body { color: red; }"],
+        ["pkg/core.wasm", "application/wasm", wasmBytes],
+        ["icons/logo.svg", "image/svg+xml", "<svg></svg>"],
+        ["data/config.json", "application/json; charset=utf-8", '{"ok":true}'],
+        [
+          "assets/main.js.map",
+          "application/json; charset=utf-8",
+          '{"version":3}',
+        ],
+        ["assets/raw.bin", "application/octet-stream", binBytes],
+      ];
+
+      for (const [relPath, expectedMime, expectedContent] of expectations) {
+        const res = await sendRawHttp({
+          port,
+          method: "GET",
+          path: `/ui/r/${assetsCid1}/${relPath}`,
+          headers: { host: hostHeader },
+        });
+        expect(res.status, relPath).toBe(200);
+        expect(res.headers["content-type"], relPath).toBe(expectedMime);
+        if (typeof expectedContent === "string") {
+          expect(res.body, relPath).toBe(expectedContent);
+        } else {
+          expect(new Uint8Array(res.bodyBytes), relPath).toEqual(
+            expectedContent,
+          );
+        }
+      }
+
+      // HEAD requests match GET headers with 0-length body
+      for (const subPath of ["/", "/assets/main.js"]) {
+        const getRes = await sendRawHttp({
+          port,
+          method: "GET",
+          path: `/ui/r/${assetsCid1}${subPath}`,
+          headers: { host: hostHeader },
+        });
+        const headRes = await sendRawHttp({
+          port,
+          method: "HEAD",
+          path: `/ui/r/${assetsCid1}${subPath}`,
+          headers: { host: hostHeader },
+        });
+        expect(headRes.status).toBe(200);
+        expect(headRes.bodyBytes.byteLength).toBe(0);
+        expect(headRes.headers["content-type"]).toBe(
+          getRes.headers["content-type"],
+        );
+        expect(headRes.headers["cache-control"]).toBe(
+          getRes.headers["cache-control"],
+        );
+        expect(headRes.headers["content-security-policy"]).toBe(
+          getRes.headers["content-security-policy"],
+        );
+        expect(headRes.headers["access-control-allow-origin"]).toBe(
+          getRes.headers["access-control-allow-origin"],
+        );
+      }
+
+      // Missing file & bundle without index.html return 404
+      const missingRes = await sendRawHttp({
+        port,
+        method: "GET",
+        path: `/ui/r/${assetsCid1}/missing.js`,
+        headers: { host: hostHeader },
+      });
+      expect(missingRes.status).toBe(404);
+
+      const noIndexRes = await sendRawHttp({
+        port,
+        method: "GET",
+        path: `/ui/r/${assetsCid2}/`,
+        headers: { host: hostHeader },
+      });
+      expect(noIndexRes.status).toBe(404);
+    });
+
+    it("TC-05: enforces OPTIONS CORS preflight, 405 on write methods, immutable cache, and strict loopback CSP", async () => {
+      const h = await startStaticAssetHarness();
+      const port = h.endpoint.port;
+      const hostHeader = `127.0.0.1:${String(port)}`;
+      const expectedOrigin = `http://127.0.0.1:${String(port)}`;
+
+      const mcpDir = await putUnixfsTree(h.store, {
+        "index.html": "<!doctype html><body>ok</body>",
+        assets: { "main.js": "export default 1;" },
+      });
+      const resDir = await encodeUnixfsDirectory([
+        { Name: "mcp", Hash: mcpDir.cid, Tsize: mcpDir.bytesLength },
+      ]);
+      await h.store.put(resDir.cid, resDir.bytes);
+      const app = await encodeUnixfsDirectory([
+        { Name: "resources", Hash: resDir.cid, Tsize: resDir.bytes.byteLength },
+      ]);
+      await h.store.put(app.cid, app.bytes);
+
+      const appCid = app.cid.toV1().toString();
+      const assetsCid = mcpDir.cid.toV1().toString();
+
+      h.installMockAppQueue(
+        new Map([
+          [
+            appCid,
+            () =>
+              createMockChannelApp([
+                { uri: "ui://t5/main", name: "Main", html: "<html>ok</html>" },
+              ]),
+          ],
+        ]),
+      );
+      await h.service.sessionRegistry.execSession({ app: appCid });
+
+      // 1. OPTIONS preflight with Origin: null
+      const optRes = await sendRawHttp({
+        port,
+        method: "OPTIONS",
+        path: `/ui/r/${assetsCid}/assets/main.js`,
+        headers: {
+          host: hostHeader,
+          origin: "null",
+          "access-control-request-method": "GET",
+        },
+      });
+      expect(optRes.status).toBe(204);
+      expect(optRes.headers["access-control-allow-origin"]).toBe("*");
+      expect(optRes.headers["access-control-allow-methods"]).toBe(
+        "GET, HEAD, OPTIONS",
+      );
+      expect(
+        optRes.headers["access-control-allow-credentials"],
+      ).toBeUndefined();
+
+      // 2. Write methods -> 405 with Allow: GET, HEAD, OPTIONS
+      for (const method of ["POST", "PUT", "DELETE", "PATCH"]) {
+        const res = await sendRawHttp({
+          port,
+          method,
+          path: `/ui/r/${assetsCid}/index.html`,
+          headers: { host: hostHeader },
+        });
+        expect(res.status, method).toBe(405);
+        expect(res.headers.allow, method).toBe("GET, HEAD, OPTIONS");
+      }
+
+      // 3. GET security & caching headers
+      for (const subPath of ["/index.html", "/assets/main.js"]) {
+        const res = await sendRawHttp({
+          port,
+          method: "GET",
+          path: `/ui/r/${assetsCid}${subPath}`,
+          headers: { host: hostHeader, origin: "null" },
+        });
+        expect(res.status).toBe(200);
+        expect(res.headers["cache-control"]).toBe(
+          "private, max-age=31536000, immutable",
+        );
+        expect(res.headers["referrer-policy"]).toBe("no-referrer");
+        expect(res.headers["x-content-type-options"]).toBe("nosniff");
+        expect(res.headers["access-control-allow-origin"]).toBe("*");
+        expect(res.headers["access-control-allow-credentials"]).toBeUndefined();
+        expect(res.headers["x-frame-options"]).toBeUndefined();
+
+        const csp = String(res.headers["content-security-policy"] ?? "");
+        expect(csp).not.toContain("frame-ancestors");
+        expect(csp).not.toContain("'unsafe-eval'");
+        expect(csp).toContain("default-src 'none'");
+        expect(csp).toContain(
+          `script-src 'unsafe-inline' 'wasm-unsafe-eval' ${expectedOrigin}`,
+        );
+        expect(csp).toContain(`style-src 'unsafe-inline' ${expectedOrigin}`);
+        expect(csp).toContain(`img-src data: blob: ${expectedOrigin}`);
+        expect(csp).toContain(`font-src data: ${expectedOrigin}`);
+        expect(csp).toContain(`media-src data: blob: ${expectedOrigin}`);
+        expect(csp).toContain(`worker-src blob: ${expectedOrigin}`);
+        expect(csp).toContain(`connect-src ${expectedOrigin}`);
+        expect(csp).toContain("frame-src 'none'");
+        expect(csp).toContain("object-src 'none'");
+        expect(csp).toContain("base-uri 'none'");
+        expect(csp).toContain("form-action 'none'");
+      }
+    });
+
+    it("TC-06: blocks undeclared/invalid CIDs, directory listing, traversal, invalid Host, oversized files, and post-close access", async () => {
+      const h = await startStaticAssetHarness({ maxStaticAssetBytes: 1024 });
+      const port = h.endpoint.port;
+      const hostHeader = `127.0.0.1:${String(port)}`;
+
+      const mcpDir = await putUnixfsTree(h.store, {
+        "index.html": "<!doctype html><body>ok</body>",
+        "oversized.bin": new Uint8Array(2048).fill(0x41),
+        assets: { "main.js": "export const a = 1;" },
+      });
+      const resDir = await encodeUnixfsDirectory([
+        { Name: "mcp", Hash: mcpDir.cid, Tsize: mcpDir.bytesLength },
+      ]);
+      await h.store.put(resDir.cid, resDir.bytes);
+      const appCjsBytes = new TextEncoder().encode("secret-server-code");
+      const appCjsCid = CID.createV1(0x55, await sha256.digest(appCjsBytes));
+      await h.store.put(appCjsCid, appCjsBytes);
+      const ipabYamlBytes = new TextEncoder().encode("name: secret-app\n");
+      const ipabYamlCid = CID.createV1(
+        0x55,
+        await sha256.digest(ipabYamlBytes),
+      );
+      await h.store.put(ipabYamlCid, ipabYamlBytes);
+      const app = await encodeUnixfsDirectory([
+        { Name: "app.cjs", Hash: appCjsCid, Tsize: appCjsBytes.byteLength },
+        {
+          Name: "ipab.yaml",
+          Hash: ipabYamlCid,
+          Tsize: ipabYamlBytes.byteLength,
+        },
+        { Name: "resources", Hash: resDir.cid, Tsize: resDir.bytes.byteLength },
+      ]);
+      await h.store.put(app.cid, app.bytes);
+
+      const userDoc = await putUnixfsTree(h.store, {
+        "secret.txt": "private-user-secret",
+      });
+
+      const appCid = app.cid.toV1().toString();
+      const assetsCid = mcpDir.cid.toV1().toString();
+      const userDocCid = userDoc.cid.toV1().toString();
+      const undeclaredCid = CID.createV1(
+        0x55,
+        await sha256.digest(new TextEncoder().encode("undeclared")),
+      ).toString();
+
+      h.installMockAppQueue(
+        new Map([
+          [
+            appCid,
+            () =>
+              createMockChannelApp([
+                { uri: "ui://t6/main", name: "Main", html: "<html>ok</html>" },
+              ]),
+          ],
+        ]),
+      );
+      const sessionRes = await h.service.sessionRegistry.execSession({
+        app: appCid,
+      });
+
+      // 1. Whitelist isolation
+      for (const blockedPath of [
+        `/ui/r/${undeclaredCid}/index.html`,
+        `/ui/r/not-a-valid-cid/index.html`,
+        `/ui/r/${appCid}/app.cjs`,
+        `/ui/r/${appCid}/ipab.yaml`,
+        `/ui/r/${userDocCid}/secret.txt`,
+      ]) {
+        const res = await sendRawHttp({
+          port,
+          method: "GET",
+          path: blockedPath,
+          headers: { host: hostHeader },
+        });
+        expect(res.status, blockedPath).toBe(404);
+        expect(res.body).not.toContain("secret");
+      }
+
+      // 2. Directory listing forbidden
+      for (const dirPath of [
+        `/ui/r/${assetsCid}/assets`,
+        `/ui/r/${assetsCid}/assets/`,
+      ]) {
+        const res = await sendRawHttp({
+          port,
+          method: "GET",
+          path: dirPath,
+          headers: { host: hostHeader },
+        });
+        expect(res.status, dirPath).toBe(404);
+        expect(res.body).not.toContain("main.js");
+      }
+
+      // 3. Traversal, encoded separators, backslashes, NUL, invalid percent encoding
+      for (const badPath of [
+        `/ui/r/${assetsCid}/../app.cjs`,
+        `/ui/r/${assetsCid}/assets%2f..%2f..%2fapp.cjs`,
+        `/ui/r/${assetsCid}/assets%5cmain.js`,
+        `/ui/r/${assetsCid}/assets\\main.js`,
+        `/ui/r/${assetsCid}/index.html%00.js`,
+        `/ui/r/${assetsCid}/%E0%A4%A`,
+      ]) {
+        const res = await sendRawHttp({
+          port,
+          method: "GET",
+          path: badPath,
+          headers: { host: hostHeader },
+        });
+        expect([400, 404], badPath).toContain(res.status);
+        expect(res.body).not.toContain("secret");
+      }
+
+      // 4. Invalid Host header -> 403
+      const badHostRes = await sendRawHttp({
+        port,
+        method: "GET",
+        path: `/ui/r/${assetsCid}/index.html`,
+        headers: { host: "evil.example:1234" },
+      });
+      expect(badHostRes.status).toBe(403);
+
+      // 5. Oversized file -> 413
+      const oversizedRes = await sendRawHttp({
+        port,
+        method: "GET",
+        path: `/ui/r/${assetsCid}/oversized.bin`,
+        headers: { host: hostHeader },
+      });
+      expect(oversizedRes.status).toBe(413);
+
+      // 6. Close session -> previously accessible path returns 404 immediately
+      const beforeClose = await sendRawHttp({
+        port,
+        method: "GET",
+        path: `/ui/r/${assetsCid}/index.html`,
+        headers: { host: hostHeader },
+      });
+      expect(beforeClose.status).toBe(200);
+
+      await h.service.sessionRegistry.closeSession({
+        sessionId: sessionRes.session.sessionId,
+      });
+
+      const afterClose = await sendRawHttp({
+        port,
+        method: "GET",
+        path: `/ui/r/${assetsCid}/index.html`,
+        headers: { host: hostHeader },
+      });
+      expect(afterClose.status).toBe(404);
+    });
+
+    it("TC-07: browser pseudo-host mounts /ui/r/:assetsBundleCid/ and switches tabs between multi-view entries", async () => {
+      const h = await startStaticAssetHarness();
+      const port = h.endpoint.port;
+      const hostHeader = `127.0.0.1:${String(port)}`;
+
+      const mcpDir = await putUnixfsTree(h.store, {
+        "main.html": "<!doctype html><body>MULTI-MAIN</body>",
+        "detail.html": "<!doctype html><body>MULTI-DETAIL</body>",
+      });
+      const resDir = await encodeUnixfsDirectory([
+        { Name: "mcp", Hash: mcpDir.cid, Tsize: mcpDir.bytesLength },
+      ]);
+      await h.store.put(resDir.cid, resDir.bytes);
+      const app = await encodeUnixfsDirectory([
+        { Name: "resources", Hash: resDir.cid, Tsize: resDir.bytes.byteLength },
+      ]);
+      await h.store.put(app.cid, app.bytes);
+
+      const appCid = app.cid.toV1().toString();
+      const assetsCid = mcpDir.cid.toV1().toString();
+
+      h.installMockAppQueue(
+        new Map([
+          [
+            appCid,
+            () =>
+              createMockChannelApp([
+                {
+                  uri: "ui://multi/main",
+                  name: "Main",
+                  assetEntry: "main.html",
+                  html: "<!doctype html><body>MULTI-MAIN</body>",
+                },
+                {
+                  uri: "ui://multi/detail",
+                  name: "Detail",
+                  assetEntry: "detail.html",
+                  html: "<!doctype html><body>MULTI-DETAIL</body>",
+                },
+              ]),
+          ],
+        ]),
+      );
+
+      const sessionRes = await h.service.sessionRegistry.execSession({
+        app: appCid,
+      });
+      const sessionId = sessionRes.session.sessionId;
+      const token = h.service.sessionRegistry.getSessionUiToken(sessionId)!;
+
+      // 1. Load outer Browser Host page
+      const pageRes = await sendRawHttp({
+        port,
+        method: "GET",
+        path: `/ui/sessions/${sessionId}?token=${token}`,
+        headers: { host: hostHeader },
+      });
+      expect(pageRes.status).toBe(200);
+      expect(
+        extractCookieValue(
+          pageRes.headers["set-cookie"],
+          UI_SESSION_COOKIE_NAME,
+        ),
+      ).toBe(token);
+
+      // 2. Check <iframe id="app-frame"> sandbox and initial src
+      const iframeMatch = /<iframe\s+id="app-frame"[^>]*>/i.exec(pageRes.body);
+      expect(iframeMatch).not.toBeNull();
+      const iframeTag = iframeMatch![0];
+      expect(iframeTag).toContain('sandbox="allow-scripts allow-forms"');
+      expect(iframeTag).not.toContain("allow-same-origin");
+
+      const expectedMainPath = `/ui/r/${assetsCid}/main.html`;
+      const expectedDetailPath = `/ui/r/${assetsCid}/detail.html`;
+      expect(iframeTag).toContain(`src="${expectedMainPath}"`);
+      expect(iframeTag).not.toContain(`/ui/sessions/${sessionId}/view`);
+
+      // 3. Execute inline script in VM sandbox to verify clicking secondary tab switches frame.src
+      const scriptMatch = /<script nonce="[^"]+">([\s\S]*?)<\/script>/i.exec(
+        pageRes.body,
+      );
+      expect(scriptMatch).not.toBeNull();
+
+      class FakeButton {
+        private readonly attrs: Record<string, string>;
+        readonly classList = {
+          active: false,
+          toggle: (_name: string, force?: boolean) => {
+            this.classList.active = Boolean(force);
+          },
+        };
+        constructor(uri: string) {
+          this.attrs = { "data-view-uri": uri };
+        }
+        getAttribute(name: string): string | null {
+          return this.attrs[name] ?? null;
+        }
+      }
+
+      const mainBtn = new FakeButton("ui://multi/main");
+      const detailBtn = new FakeButton("ui://multi/detail");
+      let tabsClickHandler: ((ev: { target: unknown }) => void) | undefined;
+      const frameObj = {
+        src: expectedMainPath,
+        style: { minHeight: "" },
+        contentWindow: { postMessage: () => {} },
+      };
+      const tabsEl = {
+        addEventListener(type: string, fn: (ev: { target: unknown }) => void) {
+          if (type === "click") tabsClickHandler = fn;
+        },
+        querySelectorAll: () => [mainBtn, detailBtn],
+      };
+
+      runInNewContext(scriptMatch![1]!, {
+        URL,
+        HTMLButtonElement: FakeButton,
+        window: {
+          location: {
+            href: `http://127.0.0.1:${String(port)}/ui/sessions/${sessionId}?token=${token}`,
+          },
+          history: { replaceState: () => {} },
+          matchMedia: () => ({ matches: false }),
+          addEventListener: () => {},
+        },
+        document: {
+          visibilityState: "hidden",
+          getElementById(id: string) {
+            if (id === "app-frame") return frameObj;
+            if (id === "view-tabs") return tabsEl;
+            return {
+              textContent: "",
+              classList: { add: () => {}, toggle: () => {} },
+            };
+          },
+        },
+        setInterval: () => 0,
+        clearInterval: () => {},
+        fetch: () =>
+          Promise.resolve({
+            ok: false,
+            status: 500,
+            json: () => Promise.resolve({}),
+          }),
+      });
+
+      expect(tabsClickHandler).toBeDefined();
+      tabsClickHandler!({ target: detailBtn });
+      expect(frameObj.src).toBe(expectedDetailPath);
+      expect(detailBtn.classList.active).toBe(true);
+      expect(mainBtn.classList.active).toBe(false);
+
+      // 4. Fetch frame.src without Cookie and with Origin: null -> 200
+      const mainRes = await sendRawHttp({
+        port,
+        method: "GET",
+        path: expectedMainPath,
+        headers: { host: hostHeader, origin: "null" },
+      });
+      expect(mainRes.status).toBe(200);
+      expect(mainRes.body).toContain("MULTI-MAIN");
+
+      const detailRes = await sendRawHttp({
+        port,
+        method: "GET",
+        path: expectedDetailPath,
+        headers: { host: hostHeader, origin: "null" },
+      });
+      expect(detailRes.status).toBe(200);
+      expect(detailRes.body).toContain("MULTI-DETAIL");
+    });
+
+    it("TC-08: falls back to legacy /view when no assetsBundleCid exists and preserves control-plane Cookie/Origin/Header guards", async () => {
+      const h = await startStaticAssetHarness();
+      const port = h.endpoint.port;
+      const hostHeader = `127.0.0.1:${String(port)}`;
+      const originHeader = `http://127.0.0.1:${String(port)}`;
+
+      // Legacy app without resources/mcp
+      const legacyApp = await putUnixfsTree(h.store, {
+        "app.cjs": "module.exports = {};",
+      });
+      // Static app with resources/mcp
+      const staticMcp = await putUnixfsTree(h.store, {
+        "index.html": "<!doctype html><body>STATIC-OK</body>",
+      });
+      const staticRes = await encodeUnixfsDirectory([
+        { Name: "mcp", Hash: staticMcp.cid, Tsize: staticMcp.bytesLength },
+      ]);
+      await h.store.put(staticRes.cid, staticRes.bytes);
+      const staticApp = await encodeUnixfsDirectory([
+        {
+          Name: "resources",
+          Hash: staticRes.cid,
+          Tsize: staticRes.bytes.byteLength,
+        },
+      ]);
+      await h.store.put(staticApp.cid, staticApp.bytes);
+
+      const legacyAppCid = legacyApp.cid.toV1().toString();
+      const staticAppCid = staticApp.cid.toV1().toString();
+
+      h.installMockAppQueue(
+        new Map([
+          [
+            legacyAppCid,
+            () =>
+              createMockChannelApp([
+                {
+                  uri: "ui://legacy/main",
+                  name: "Legacy",
+                  html: "<!doctype html><body>LEGACY-VIEW-HTML</body>",
+                },
+              ]),
+          ],
+          [
+            staticAppCid,
+            () =>
+              createMockChannelApp([
+                {
+                  uri: "ui://static/main",
+                  name: "Static",
+                  html: "<!doctype html><body>STATIC-OK</body>",
+                },
+              ]),
+          ],
+        ]),
+      );
+
+      const legacySession = await h.service.sessionRegistry.execSession({
+        app: legacyAppCid,
+      });
+      const staticSession = await h.service.sessionRegistry.execSession({
+        app: staticAppCid,
+      });
+
+      const legacyId = legacySession.session.sessionId;
+      const legacyToken =
+        h.service.sessionRegistry.getSessionUiToken(legacyId)!;
+
+      // 1. Legacy session falls back to /ui/sessions/:id/view?... and serves 200
+      const legacyPage = await sendRawHttp({
+        port,
+        method: "GET",
+        path: `/ui/sessions/${legacyId}?token=${legacyToken}`,
+        headers: { host: hostHeader },
+      });
+      expect(legacyPage.status).toBe(200);
+      const srcMatch = /<iframe\s+id="app-frame"[^>]*\ssrc="([^"]+)"/i.exec(
+        legacyPage.body,
+      );
+      expect(srcMatch).not.toBeNull();
+      const legacyViewSrc = srcMatch![1]!.replaceAll("&amp;", "&");
+      expect(legacyViewSrc).toContain(`/ui/sessions/${legacyId}/view?`);
+
+      const legacyViewRes = await sendRawHttp({
+        port,
+        method: "GET",
+        path: legacyViewSrc,
+        headers: { host: hostHeader },
+      });
+      expect(legacyViewRes.status).toBe(200);
+      expect(legacyViewRes.body).toContain("LEGACY-VIEW-HTML");
+
+      // 2. Control-plane access matrix on S_static
+      const staticId = staticSession.session.sessionId;
+      const staticToken =
+        h.service.sessionRegistry.getSessionUiToken(staticId)!;
+      const rpcBody = JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: { name: "ping", arguments: {} },
+      });
+
+      // 2a. Sandboxed iframe perspective: no Cookie, Origin: null -> rejected (403)
+      const nullOriginRpc = await sendRawHttp({
+        port,
+        method: "POST",
+        path: `/ui/sessions/${staticId}/rpc`,
+        headers: {
+          host: hostHeader,
+          origin: "null",
+          "content-type": "application/json",
+        },
+        body: rpcBody,
+      });
+      expect([401, 403]).toContain(nullOriginRpc.status);
+
+      const nullOriginEvents = await sendRawHttp({
+        port,
+        method: "GET",
+        path: `/ui/sessions/${staticId}/events`,
+        headers: { host: hostHeader, origin: "null" },
+      });
+      expect([401, 403]).toContain(nullOriginEvents.status);
+
+      // 2b. No Cookie, no Origin -> 401 on /events, 403 on /rpc
+      const noCookieEvents = await sendRawHttp({
+        port,
+        method: "GET",
+        path: `/ui/sessions/${staticId}/events`,
+        headers: { host: hostHeader },
+      });
+      expect(noCookieEvents.status).toBe(401);
+
+      // 2c. Valid Cookie, missing both X-IPAB-UI-RPC and Origin -> 403
+      const missingRpcHeader = await sendRawHttp({
+        port,
+        method: "POST",
+        path: `/ui/sessions/${staticId}/rpc`,
+        headers: {
+          host: hostHeader,
+          cookie: `${UI_SESSION_COOKIE_NAME}=${staticToken}`,
+          "content-type": "application/json",
+        },
+        body: rpcBody,
+      });
+      expect(missingRpcHeader.status).toBe(403);
+
+      // 2d. Valid Cookie + evil Origin -> 403
+      const evilOriginRpc = await sendRawHttp({
+        port,
+        method: "POST",
+        path: `/ui/sessions/${staticId}/rpc`,
+        headers: {
+          host: hostHeader,
+          origin: "https://evil.example",
+          cookie: `${UI_SESSION_COOKIE_NAME}=${staticToken}`,
+          [UI_RPC_HEADER_NAME]: "1",
+          "content-type": "application/json",
+        },
+        body: rpcBody,
+      });
+      expect(evilOriginRpc.status).toBe(403);
+
+      // 2e. Valid Cookie + X-IPAB-UI-RPC: 1 + loopback Origin -> 200
+      const okRpc = await sendRawHttp({
+        port,
+        method: "POST",
+        path: `/ui/sessions/${staticId}/rpc`,
+        headers: {
+          host: hostHeader,
+          origin: originHeader,
+          cookie: `${UI_SESSION_COOKIE_NAME}=${staticToken}`,
+          [UI_RPC_HEADER_NAME]: "1",
+          "content-type": "application/json",
+        },
+        body: rpcBody,
+      });
+      expect(okRpc.status).toBe(200);
+      expect(JSON.parse(okRpc.body)).toMatchObject({
+        jsonrpc: "2.0",
+        id: 1,
+        result: { structuredContent: { ok: true } },
+      });
+
+      // Valid Cookie + loopback Origin on /events -> 200 text/event-stream
+      const sseStatus = await new Promise<{
+        status: number;
+        contentType: string;
+        chunk: string;
+      }>((resolveSse, rejectSse) => {
+        const req = httpRequest(
+          {
+            host: "127.0.0.1",
+            port,
+            method: "GET",
+            path: `/ui/sessions/${staticId}/events`,
+            headers: {
+              host: hostHeader,
+              origin: originHeader,
+              cookie: `${UI_SESSION_COOKIE_NAME}=${staticToken}`,
+            },
+          },
+          (res) => {
+            res.once("data", (buf: Buffer) => {
+              const result = {
+                status: res.statusCode ?? 0,
+                contentType: String(res.headers["content-type"] ?? ""),
+                chunk: buf.toString("utf8"),
+              };
+              req.destroy();
+              resolveSse(result);
+            });
+            res.on("error", () => {});
+          },
+        );
+        req.on("error", (err) => {
+          if (!req.destroyed) rejectSse(err);
+        });
+        req.end();
+      });
+      expect(sseStatus.status).toBe(200);
+      expect(sseStatus.contentType).toContain("text/event-stream");
+      expect(sseStatus.chunk).toContain("event: session_state");
+    });
+
+    it("regression: multi-view sessions return null framePath for views without assetEntry and fall back to legacy /view", async () => {
+      const h = await startStaticAssetHarness();
+      const port = h.endpoint.port;
+      const hostHeader = `127.0.0.1:${String(port)}`;
+
+      // Include index.html in resources/mcp so single-view fallback WOULD have picked it if not guarded!
+      const mcpDir = await putUnixfsTree(h.store, {
+        "index.html": "<!doctype html><body>WRONG-INDEX</body>",
+        "main.html": "<!doctype html><body>MAIN-VIEW-STATIC</body>",
+      });
+      const resDir = await encodeUnixfsDirectory([
+        { Name: "mcp", Hash: mcpDir.cid, Tsize: mcpDir.bytesLength },
+      ]);
+      await h.store.put(resDir.cid, resDir.bytes);
+      const app = await encodeUnixfsDirectory([
+        { Name: "resources", Hash: resDir.cid, Tsize: resDir.bytes.byteLength },
+      ]);
+      await h.store.put(app.cid, app.bytes);
+
+      const appCid = app.cid.toV1().toString();
+      const assetsCid = mcpDir.cid.toV1().toString();
+
+      h.installMockAppQueue(
+        new Map([
+          [
+            appCid,
+            () =>
+              createMockChannelApp([
+                {
+                  uri: "ui://mv/declared",
+                  name: "Declared",
+                  assetEntry: "main.html",
+                  html: "<!doctype html><body>MAIN-VIEW-STATIC</body>",
+                },
+                {
+                  uri: "ui://mv/undeclared",
+                  name: "Undeclared",
+                  html: "<!doctype html><body>UNDECLARED-LEGACY-HTML</body>",
+                },
+              ]),
+          ],
+        ]),
+      );
+
+      const sessionRes = await h.service.sessionRegistry.execSession({
+        app: appCid,
+      });
+      const sessionId = sessionRes.session.sessionId;
+      const registry = h.service.sessionRegistry;
+
+      // View A (declared assetEntry) resolves to /ui/r/<cid>/main.html
+      expect(registry.resolveViewFramePath(sessionId, "ui://mv/declared")).toBe(
+        `/ui/r/${assetsCid}/main.html`,
+      );
+      // View B (missing assetEntry in a multi-view app) MUST return null, NOT /ui/r/<cid>/index.html
+      expect(
+        registry.resolveViewFramePath(sessionId, "ui://mv/undeclared"),
+      ).toBeNull();
+
+      // Browser Host page links view A to /ui/r/... and view B falls back to legacy /view
+      const token = registry.getSessionUiToken(sessionId)!;
+      const pageRes = await sendRawHttp({
+        port,
+        method: "GET",
+        path: `/ui/sessions/${sessionId}?token=${token}&view=${encodeURIComponent("ui://mv/undeclared")}`,
+        headers: { host: hostHeader },
+      });
+      expect(pageRes.status).toBe(200);
+      const srcMatch = /<iframe\s+id="app-frame"[^>]*\ssrc="([^"]+)"/i.exec(
+        pageRes.body,
+      );
+      expect(srcMatch).not.toBeNull();
+      const viewBSrc = srcMatch![1]!.replaceAll("&amp;", "&");
+      expect(viewBSrc).toContain(`/ui/sessions/${sessionId}/view?`);
+      expect(viewBSrc).not.toContain("/ui/r/");
+
+      const legacyViewRes = await sendRawHttp({
+        port,
+        method: "GET",
+        path: viewBSrc,
+        headers: { host: hostHeader },
+      });
+      expect(legacyViewRes.status).toBe(200);
+      expect(legacyViewRes.body).toContain("UNDECLARED-LEGACY-HTML");
+    });
+
+    it("regression: coalesces concurrent assetsBundle resolution and retries after transient errors", async () => {
+      const h = await startStaticAssetHarness();
+      const mcpDir = await putUnixfsTree(h.store, {
+        "viewer.html": "<!doctype html><body>ok</body>",
+      });
+      const resDir = await encodeUnixfsDirectory([
+        { Name: "mcp", Hash: mcpDir.cid, Tsize: mcpDir.bytesLength },
+      ]);
+      await h.store.put(resDir.cid, resDir.bytes);
+      const app = await encodeUnixfsDirectory([
+        { Name: "resources", Hash: resDir.cid, Tsize: resDir.bytes.byteLength },
+      ]);
+      await h.store.put(app.cid, app.bytes);
+
+      const appCid = app.cid.toV1().toString();
+      const assetsCid = mcpDir.cid.toV1().toString();
+
+      const registry = h.service.sessionRegistry;
+      const regAny = registry as unknown as {
+        runHost: {
+          resolveAppAssetsBundle?: (cid: string) => Promise<{
+            assetsBundleCid: string;
+            htmlEntries: string[];
+          } | null>;
+        };
+      };
+
+      // 1. Transient error on first attempt MUST NOT be cached; retry must succeed
+      let calls = 0;
+      let releaseConcurrent!: () => void;
+      const gate = new Promise<void>((res) => {
+        releaseConcurrent = res;
+      });
+      const origResolve = regAny.runHost.resolveAppAssetsBundle!;
+      regAny.runHost.resolveAppAssetsBundle = async (cid: string) => {
+        calls++;
+        if (calls === 1) {
+          throw new Error("transient store busy");
+        }
+        if (calls === 2) {
+          await gate;
+        }
+        return await origResolve(cid);
+      };
+
+      const registered = await registry.registerCliSession({
+        mode: "exec",
+        appCid,
+      });
+      // First attempt threw -> not yet resolved, NOT cached as permanently absent
+      expect(calls).toBe(1);
+      expect(registry.hasActiveAssetBundleCid(assetsCid)).toBe(false);
+
+      // 2. Two concurrent callers trigger a single retry and BOTH await its completion
+      const p1 = registry.ensureSessionReady(registered.sessionId);
+      const p2 = registry.ensureSessionReady(registered.sessionId);
+      // Still only 1 in-flight retry call (calls === 2)
+      expect(calls).toBe(2);
+      releaseConcurrent();
+      await Promise.all([p1, p2]);
+
+      expect(calls).toBe(2);
+      expect(registry.hasActiveAssetBundleCid(assetsCid)).toBe(true);
+      expect(
+        registry.snapshotSession(registered.sessionId)?.assetsBundleCids,
+      ).toEqual([assetsCid]);
+      expect(registry.resolveViewFramePath(registered.sessionId)).toBe(
+        `/ui/r/${assetsCid}/viewer.html`,
+      );
+    });
+  },
+);

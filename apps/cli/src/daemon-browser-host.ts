@@ -10,6 +10,10 @@ import {
   type SessionStateEvent,
   type SessionStatus,
 } from "./daemon-session-registry.js";
+import {
+  handleStaticAssetRequest,
+  STATIC_ASSET_ROUTE_PREFIX,
+} from "./daemon-static-assets.js";
 
 export const UI_SESSION_COOKIE_NAME = "ipab_ui_session" as const;
 export const UI_RPC_HEADER_NAME = "x-ipab-ui-rpc" as const;
@@ -18,6 +22,7 @@ export const DEFAULT_BROWSER_HOST_MAX_RPC_BODY_BYTES = 16 * 1024 * 1024;
 export interface DaemonBrowserHostOptions {
   readonly getPort?: () => number | null;
   readonly maxRpcBodyBytes?: number;
+  readonly maxStaticAssetBytes?: number;
 }
 
 export interface BrowserHostPageParams {
@@ -29,6 +34,7 @@ export interface BrowserHostPageParams {
   readonly target: string | null;
   readonly views: readonly AppViewSpec[];
   readonly activeViewUri: string | null;
+  readonly viewFramePaths?: Readonly<Record<string, string | null>>;
   readonly prefersBorder?: boolean;
   readonly saved?: boolean;
   readonly outputCid?: string | null;
@@ -300,9 +306,13 @@ export function renderBrowserHostHtml(params: BrowserHostPageParams): string {
             ? `Session finished (saved: ${params.outputCid}).`
             : "Session finished."
     : "";
+  const activeFramePath = params.activeViewUri
+    ? (params.viewFramePaths?.[params.activeViewUri] ?? null)
+    : null;
   const initialFrameSrc =
     !isTerminal && params.activeViewUri
-      ? `${viewUrl}?uri=${encodeURIComponent(params.activeViewUri)}&viewToken=${encodeURIComponent(params.viewToken)}`
+      ? (activeFramePath ??
+        `${viewUrl}?uri=${encodeURIComponent(params.activeViewUri)}&viewToken=${encodeURIComponent(params.viewToken)}`)
       : "about:blank";
 
   const bootstrap = {
@@ -315,11 +325,15 @@ export function renderBrowserHostHtml(params: BrowserHostPageParams): string {
     viewUrl,
     viewToken: params.viewToken,
     protocolVersion: MCP_APPS_PROTOCOL_VERSION,
-    views: params.views.map((v) => ({
-      uri: v.uri,
-      name: v.name,
-      ...(v.description ? { description: v.description } : {}),
-    })),
+    views: params.views.map((v) => {
+      const framePath = params.viewFramePaths?.[v.uri] ?? null;
+      return {
+        uri: v.uri,
+        name: v.name,
+        ...(v.description ? { description: v.description } : {}),
+        ...(framePath ? { framePath } : {}),
+      };
+    }),
     activeViewUri: params.activeViewUri,
   };
 
@@ -696,12 +710,17 @@ export function renderBrowserHostHtml(params: BrowserHostPageParams): string {
           const uri = target.getAttribute("data-view-uri");
           if (!uri) return;
           if (frame) {
+            const matchedView = Array.isArray(config.views)
+              ? config.views.find(function (v) { return v && v.uri === uri; })
+              : null;
             frame.src =
-              config.viewUrl +
-              "?uri=" +
-              encodeURIComponent(uri) +
-              "&viewToken=" +
-              encodeURIComponent(config.viewToken);
+              matchedView && typeof matchedView.framePath === "string"
+                ? matchedView.framePath
+                : config.viewUrl +
+                  "?uri=" +
+                  encodeURIComponent(uri) +
+                  "&viewToken=" +
+                  encodeURIComponent(config.viewToken);
           }
           for (const btn of tabsEl.querySelectorAll(".view-tab")) {
             btn.classList.toggle("active", btn.getAttribute("data-view-uri") === uri);
@@ -807,6 +826,13 @@ export function createDaemonBrowserHostHandler(
     response: ServerResponse,
   ): Promise<boolean> => {
     const rawUrl = request.url ?? "/";
+    const rawPathname = rawUrl.split(/[?#]/, 1)[0] ?? "/";
+    if (rawPathname.startsWith(STATIC_ASSET_ROUTE_PREFIX)) {
+      return await handleStaticAssetRequest(request, response, registry, {
+        getPort: options.getPort,
+        maxBytes: options.maxStaticAssetBytes,
+      });
+    }
     const parsedUrl = new URL(rawUrl, "http://127.0.0.1");
     const pathname = parsedUrl.pathname;
     if (!pathname.startsWith("/ui/sessions/")) {
@@ -934,6 +960,19 @@ export function createDaemonBrowserHostHandler(
 
       const freshSnapshot =
         registry.getSessionBrowserSnapshot(sessionId) ?? snapshot;
+      const viewFramePaths: Record<string, string | null> = {};
+      for (const view of freshSnapshot.views) {
+        viewFramePaths[view.uri] = registry.resolveViewFramePath(
+          sessionId,
+          view.uri,
+        );
+      }
+      if (activeViewUri && !(activeViewUri in viewFramePaths)) {
+        viewFramePaths[activeViewUri] = registry.resolveViewFramePath(
+          sessionId,
+          activeViewUri,
+        );
+      }
       const viewToken = getOrCreateViewToken(sessionId);
       const html = renderBrowserHostHtml({
         sessionId,
@@ -944,6 +983,7 @@ export function createDaemonBrowserHostHandler(
         target: freshSnapshot.target,
         views: freshSnapshot.views,
         activeViewUri,
+        viewFramePaths,
         prefersBorder,
         ...(freshSnapshot.saved !== undefined
           ? { saved: freshSnapshot.saved }

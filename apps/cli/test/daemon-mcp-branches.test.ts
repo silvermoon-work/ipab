@@ -265,6 +265,7 @@ function createStubBackend(overrides?: {
         html: "<html>ok</html>",
       });
     }),
+    resolveViewFrameUrl: vi.fn(() => null),
     counts: vi.fn(() => ({
       activeSessions: 1,
       detachedSessions: 2,

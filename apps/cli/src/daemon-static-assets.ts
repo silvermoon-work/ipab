@@ -1,0 +1,297 @@
+import type { IncomingMessage, ServerResponse } from "node:http";
+import { CID } from "multiformats/cid";
+import type { SessionRegistry } from "./daemon-session-registry.js";
+
+export const STATIC_ASSET_ROUTE_PREFIX = "/ui/r/" as const;
+export const DEFAULT_MAX_STATIC_ASSET_BYTES = 64 * 1024 * 1024;
+
+// eslint-disable-next-line no-control-regex -- Intentional validation against ASCII control chars and NUL.
+const CONTROL_CHAR_PATTERN = /[\x00-\x1f\x7f]/;
+const FORBIDDEN_RAW_PATH_PATTERN = /\\|%5c|%2f|%00/i;
+
+const MIME_BY_EXTENSION: Readonly<Record<string, string>> = Object.freeze({
+  ".html": "text/html; charset=utf-8",
+  ".js": "text/javascript; charset=utf-8",
+  ".mjs": "text/javascript; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".json": "application/json; charset=utf-8",
+  ".map": "application/json; charset=utf-8",
+  ".wasm": "application/wasm",
+  ".svg": "image/svg+xml",
+  ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".webp": "image/webp",
+  ".gif": "image/gif",
+  ".ico": "image/x-icon",
+  ".woff2": "font/woff2",
+  ".woff": "font/woff",
+  ".ttf": "font/ttf",
+  ".otf": "font/otf",
+});
+
+export interface StaticAssetsHandlerOptions {
+  readonly getPort?: (() => number | null) | undefined;
+  readonly maxBytes?: number | undefined;
+}
+
+export function normalizeRelativeAssetPath(value: unknown): string | null {
+  if (typeof value !== "string" || value.trim().length === 0) {
+    return null;
+  }
+  if (CONTROL_CHAR_PATTERN.test(value)) {
+    return null;
+  }
+  if (value.includes("\\") || value.startsWith("/")) {
+    return null;
+  }
+  const segments: string[] = [];
+  for (const segment of value.split("/")) {
+    if (segment === "" || segment === ".") {
+      continue;
+    }
+    if (segment === "..") {
+      return null;
+    }
+    segments.push(segment);
+  }
+  return segments.length > 0 ? segments.join("/") : null;
+}
+
+export function mimeTypeForAssetPath(relPath: string): string {
+  const slashIdx = relPath.lastIndexOf("/");
+  const fileName = slashIdx >= 0 ? relPath.slice(slashIdx + 1) : relPath;
+  const dotIdx = fileName.lastIndexOf(".");
+  if (dotIdx <= 0) {
+    return "application/octet-stream";
+  }
+  const ext = fileName.slice(dotIdx).toLowerCase();
+  return MIME_BY_EXTENSION[ext] ?? "application/octet-stream";
+}
+
+export function buildStaticAssetCsp(
+  port: number | undefined,
+  hostHeader?: string,
+): string {
+  const normalizedHost = hostHeader?.toLowerCase() ?? "";
+  const origin =
+    port && port > 0
+      ? normalizedHost === `localhost:${String(port)}`
+        ? `http://localhost:${String(port)}`
+        : `http://127.0.0.1:${String(port)}`
+      : "'none'";
+  return (
+    `default-src 'none'; ` +
+    `script-src 'unsafe-inline' 'wasm-unsafe-eval' ${origin}; ` +
+    `style-src 'unsafe-inline' ${origin}; ` +
+    `img-src data: blob: ${origin}; ` +
+    `font-src data: ${origin}; ` +
+    `media-src data: blob: ${origin}; ` +
+    `worker-src blob: ${origin}; ` +
+    `connect-src ${origin}; ` +
+    `frame-src 'none'; ` +
+    `object-src 'none'; ` +
+    `base-uri 'none'; ` +
+    `form-action 'none'`
+  );
+}
+
+function allowedLoopbackHost(
+  host: string | undefined,
+  port: number | undefined,
+): boolean {
+  if (!host || !port || port <= 0) return false;
+  const normalized = host.toLowerCase();
+  return (
+    normalized === `127.0.0.1:${String(port)}` ||
+    normalized === `localhost:${String(port)}`
+  );
+}
+
+function writePlain(
+  response: ServerResponse,
+  statusCode: number,
+  body: string,
+  extraHeaders: Record<string, string> = {},
+): void {
+  response
+    .writeHead(statusCode, {
+      "content-type": "text/plain; charset=utf-8",
+      "cache-control": "no-store",
+      "referrer-policy": "no-referrer",
+      "x-content-type-options": "nosniff",
+      ...extraHeaders,
+    })
+    .end(body);
+}
+
+function decodeAndValidateSegments(
+  rawSegments: readonly string[],
+): string[] | null {
+  const decodedSegments: string[] = [];
+  for (const rawSegment of rawSegments) {
+    let decoded: string;
+    try {
+      decoded = decodeURIComponent(rawSegment);
+    } catch {
+      return null;
+    }
+    if (
+      decoded.length === 0 ||
+      decoded === "." ||
+      decoded === ".." ||
+      decoded.includes("/") ||
+      decoded.includes("\\") ||
+      CONTROL_CHAR_PATTERN.test(decoded)
+    ) {
+      return null;
+    }
+    decodedSegments.push(decoded);
+  }
+  return decodedSegments;
+}
+
+export async function handleStaticAssetRequest(
+  request: IncomingMessage,
+  response: ServerResponse,
+  registry: SessionRegistry,
+  options: StaticAssetsHandlerOptions = {},
+): Promise<boolean> {
+  const rawUrl = request.url ?? "/";
+  const rawPathname = rawUrl.split(/[?#]/, 1)[0] ?? "/";
+  if (!rawPathname.startsWith(STATIC_ASSET_ROUTE_PREFIX)) {
+    return false;
+  }
+
+  const method = request.method ?? "GET";
+  if (method !== "GET" && method !== "HEAD" && method !== "OPTIONS") {
+    writePlain(response, 405, "Method Not Allowed", {
+      allow: "GET, HEAD, OPTIONS",
+    });
+    return true;
+  }
+
+  const port = options.getPort?.() ?? request.socket.localPort;
+  if (!allowedLoopbackHost(request.headers.host, port)) {
+    writePlain(response, 403, "Forbidden: invalid Host header.");
+    return true;
+  }
+
+  if (method === "OPTIONS") {
+    response
+      .writeHead(204, {
+        "access-control-allow-origin": "*",
+        "access-control-allow-methods": "GET, HEAD, OPTIONS",
+        "access-control-allow-headers": "*",
+        "cache-control": "no-store",
+        "referrer-policy": "no-referrer",
+        "x-content-type-options": "nosniff",
+      })
+      .end();
+    return true;
+  }
+
+  const rest = rawPathname.slice(STATIC_ASSET_ROUTE_PREFIX.length);
+  if (rest.length === 0) {
+    writePlain(response, 404, "Not Found");
+    return true;
+  }
+
+  const slashIdx = rest.indexOf("/");
+  const rawCid = slashIdx === -1 ? rest : rest.slice(0, slashIdx);
+  const rawRel = slashIdx === -1 ? null : rest.slice(slashIdx + 1);
+
+  if (rawCid.length === 0) {
+    writePlain(response, 404, "Not Found");
+    return true;
+  }
+
+  let decodedCid: string;
+  try {
+    decodedCid = decodeURIComponent(rawCid);
+  } catch {
+    writePlain(response, 404, "Not Found");
+    return true;
+  }
+
+  let canonicalCid: string;
+  try {
+    canonicalCid = CID.parse(decodedCid).toV1().toString();
+  } catch {
+    writePlain(response, 404, "Not Found");
+    return true;
+  }
+
+  if (!registry.hasActiveAssetBundleCid(canonicalCid)) {
+    writePlain(response, 404, "Not Found");
+    return true;
+  }
+
+  if (rawRel === null) {
+    response
+      .writeHead(307, {
+        location: `${STATIC_ASSET_ROUTE_PREFIX}${encodeURIComponent(canonicalCid)}/`,
+        "cache-control": "no-store",
+        "referrer-policy": "no-referrer",
+        "x-content-type-options": "nosniff",
+      })
+      .end();
+    return true;
+  }
+
+  let relPath: string;
+  if (rawRel === "") {
+    relPath = "index.html";
+  } else {
+    if (FORBIDDEN_RAW_PATH_PATTERN.test(rawRel)) {
+      writePlain(response, 400, "Bad Request");
+      return true;
+    }
+    if (rawRel.endsWith("/")) {
+      const prefixSegments = rawRel.slice(0, -1).split("/");
+      if (decodeAndValidateSegments(prefixSegments) === null) {
+        writePlain(response, 400, "Bad Request");
+        return true;
+      }
+      writePlain(response, 404, "Not Found");
+      return true;
+    }
+    const decodedSegments = decodeAndValidateSegments(rawRel.split("/"));
+    if (decodedSegments === null || decodedSegments.length === 0) {
+      writePlain(response, 400, "Bad Request");
+      return true;
+    }
+    relPath = decodedSegments.join("/");
+  }
+
+  const maxBytes = options.maxBytes ?? DEFAULT_MAX_STATIC_ASSET_BYTES;
+  const result = await registry.readActiveAssetBundleFile(
+    canonicalCid,
+    relPath,
+    { maxBytes },
+  );
+
+  if (result.kind === "not-found" || result.kind === "directory") {
+    writePlain(response, 404, "Not Found");
+    return true;
+  }
+  if (result.kind === "too-large") {
+    writePlain(response, 413, "Payload Too Large");
+    return true;
+  }
+
+  const headers: Record<string, string> = {
+    "content-type": mimeTypeForAssetPath(relPath),
+    "content-length": String(result.bytes.byteLength),
+    "cache-control": "private, max-age=31536000, immutable",
+    "referrer-policy": "no-referrer",
+    "x-content-type-options": "nosniff",
+    "access-control-allow-origin": "*",
+    "access-control-allow-methods": "GET, HEAD, OPTIONS",
+    "content-security-policy": buildStaticAssetCsp(port, request.headers.host),
+  };
+
+  response.writeHead(200, headers);
+  response.end(method === "HEAD" ? undefined : result.bytes);
+  return true;
+}

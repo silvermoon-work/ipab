@@ -541,3 +541,154 @@ describe(
     });
   },
 );
+
+describe(
+  "TC-01: assetEntry declaration validation and _meta.ui.assetEntry output",
+  { tags: ["unit"] },
+  () => {
+    it("normalizes valid assetEntry paths, rejects invalid ones, and exposes _meta.ui.assetEntry in resources/list and resources/read", async () => {
+      const invalidEntries = [
+        "",
+        "   ",
+        "/viewer.html",
+        "../app.cjs",
+        "sub\\viewer.html",
+        "viewer\u0000.html",
+      ];
+
+      for (const badEntry of invalidEntries) {
+        expect(
+          () =>
+            defineMcpApp({
+              serverInfo: { name: "bad-asset-entry", version: "1.0.0" },
+              views: [
+                {
+                  resourceUri: "ui://demo/bad",
+                  name: "Bad",
+                  assetEntry: badEntry,
+                  renderHtml: () => "<html>bad</html>",
+                },
+              ],
+              tools: [],
+            }),
+          `expected assetEntry ${JSON.stringify(badEntry)} to be rejected`,
+        ).toThrow();
+      }
+
+      const app = defineMcpApp({
+        serverInfo: { name: "asset-entry-demo", version: "1.0.0" },
+        views: [
+          {
+            resourceUri: "ui://demo/viewer",
+            name: "Viewer",
+            assetEntry: "viewer.html",
+            prefersBorder: true,
+            renderHtml: () => "<html>viewer</html>",
+          },
+          {
+            resourceUri: "ui://demo/nested",
+            name: "Nested",
+            assetEntry: "./sub/index.html",
+            renderHtml: () => "<html>nested</html>",
+          },
+          {
+            resourceUri: "ui://demo/legacy",
+            name: "Legacy",
+            prefersBorder: false,
+            renderHtml: () => "<html>legacy</html>",
+          },
+        ],
+        tools: [],
+      });
+
+      expect(app.views[0]?.assetEntry).toBe("viewer.html");
+      expect(app.views[1]?.assetEntry).toBe("sub/index.html");
+      expect(app.views[2]?.assetEntry).toBeUndefined();
+
+      const server = createMcpAppServer(app);
+      const [clientTransport, serverTransport] =
+        InMemoryTransport.createLinkedPair();
+      const client = new Client({ name: "tc01-client", version: "1.0.0" });
+
+      await server.connect(serverTransport);
+      await client.connect(clientTransport);
+
+      try {
+        const listed = await client.listResources();
+        const byUri = new Map(listed.resources.map((r) => [r.uri, r]));
+
+        expect(byUri.get("ui://demo/viewer")?._meta).toEqual({
+          ui: { assetEntry: "viewer.html" },
+        });
+        expect(byUri.get("ui://demo/nested")?._meta).toEqual({
+          ui: { assetEntry: "sub/index.html" },
+        });
+        expect(byUri.get("ui://demo/legacy")?._meta).toBeUndefined();
+
+        const viewerRead = await client.readResource({
+          uri: "ui://demo/viewer",
+        });
+        expect(viewerRead.contents[0]).toEqual({
+          uri: "ui://demo/viewer",
+          mimeType: MCP_APPS_MIME_TYPE,
+          text: "<html>viewer</html>",
+          _meta: {
+            ui: {
+              csp: {
+                connectDomains: [],
+                resourceDomains: [],
+                frameDomains: [],
+                baseUriDomains: [],
+              },
+              prefersBorder: true,
+              assetEntry: "viewer.html",
+            },
+          },
+        });
+
+        const nestedRead = await client.readResource({
+          uri: "ui://demo/nested",
+        });
+        expect(nestedRead.contents[0]).toEqual({
+          uri: "ui://demo/nested",
+          mimeType: MCP_APPS_MIME_TYPE,
+          text: "<html>nested</html>",
+          _meta: {
+            ui: {
+              csp: {
+                connectDomains: [],
+                resourceDomains: [],
+                frameDomains: [],
+                baseUriDomains: [],
+              },
+              assetEntry: "sub/index.html",
+            },
+          },
+        });
+
+        const legacyRead = await client.readResource({
+          uri: "ui://demo/legacy",
+        });
+        expect(legacyRead.contents[0]).toEqual({
+          uri: "ui://demo/legacy",
+          mimeType: MCP_APPS_MIME_TYPE,
+          text: "<html>legacy</html>",
+          _meta: {
+            ui: {
+              csp: {
+                connectDomains: [],
+                resourceDomains: [],
+                frameDomains: [],
+                baseUriDomains: [],
+              },
+              prefersBorder: false,
+            },
+          },
+        });
+      } finally {
+        await client.close();
+        await server.close();
+      }
+    });
+  },
+);

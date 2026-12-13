@@ -1691,6 +1691,10 @@ export class DaemonMcpServer {
           viewportId,
         );
         const s = opened.session;
+        const frameUrl = registry.resolveViewFrameUrl(
+          s.sessionId,
+          s.viewUri ?? undefined,
+        );
         const toolNames =
           opened.tools.map((t) => t.name).join(", ") || "(none)";
         const payload: Record<string, unknown> = {
@@ -1704,6 +1708,7 @@ export class DaemonMcpServer {
           readOnly: s.readOnly,
           webUrl: s.webUrl,
           viewUri: s.viewUri,
+          ...(frameUrl ? { frameUrl } : {}),
           tools: opened.tools,
         };
         return okResult(
@@ -1728,6 +1733,10 @@ export class DaemonMcpServer {
           viewportId,
         );
         const s = launched.session;
+        const frameUrl = registry.resolveViewFrameUrl(
+          s.sessionId,
+          s.viewUri ?? undefined,
+        );
         const toolNames =
           launched.tools.map((t) => t.name).join(", ") || "(none)";
         const payload: Record<string, unknown> = {
@@ -1738,6 +1747,7 @@ export class DaemonMcpServer {
           readOnly: s.readOnly,
           webUrl: s.webUrl,
           viewUri: s.viewUri,
+          ...(frameUrl ? { frameUrl } : {}),
           tools: launched.tools,
         };
         return okResult(
@@ -1841,12 +1851,19 @@ export class DaemonMcpServer {
           viewUri,
           viewportId,
         );
+        const frameUrl =
+          viewed.frameUrl ??
+          registry.resolveViewFrameUrl(
+            viewed.sessionId,
+            viewed.viewUri ?? undefined,
+          );
         return okResult(viewed.summary, {
           sessionId: viewed.sessionId,
           mode: viewed.mode,
           status: viewed.status,
           webUrl: viewed.webUrl,
           viewUri: viewed.viewUri,
+          ...(frameUrl ? { frameUrl } : {}),
           summary: viewed.summary,
         });
       }
@@ -1892,12 +1909,16 @@ export class DaemonMcpServer {
         const sessionId = strArg(args, "sessionId", true);
         const viewUri = strArg(args, "viewUri");
         const fetched = await registry.fetchViewHtml(sessionId, viewUri);
+        const frameUrl =
+          fetched.frameUrl ??
+          registry.resolveViewFrameUrl(fetched.sessionId, fetched.viewUri);
         return {
           content: [{ type: "text", text: fetched.html }],
           structuredContent: {
             sessionId: fetched.sessionId,
             viewUri: fetched.viewUri,
             webUrl: fetched.webUrl,
+            ...(frameUrl ? { frameUrl } : {}),
             mimeType: fetched.mimeType,
             html: fetched.html,
             ...(fetched.meta !== undefined ? { meta: fetched.meta } : {}),

@@ -4,7 +4,7 @@ import {
   type OpenChannelOptions,
 } from "@ipab/app-sdk";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import { createAppAssetReader } from "./assets.js";
+import { createAppAssetReader, normalizeAssetPath } from "./assets.js";
 import { createIpabChannelTransport } from "./transport.js";
 import {
   IPAB_MCP_CHANNEL_NAME,
@@ -127,9 +127,16 @@ export function defineMcpApp(definition: McpAppDefinition): McpAppDefinition {
     }
     viewNames.add(view.name);
     viewUris.add(view.resourceUri);
+    const normalizedAssetEntry =
+      view.assetEntry !== undefined
+        ? normalizeAssetPath(view.assetEntry)
+        : undefined;
     frozenViews.push(
       Object.freeze({
         ...view,
+        ...(normalizedAssetEntry !== undefined
+          ? { assetEntry: normalizedAssetEntry }
+          : {}),
         ...(view.csp ? { csp: normalizeCsp(view.csp) } : {}),
         ...(view.permissions
           ? { permissions: Object.freeze({ ...view.permissions }) }
@@ -199,6 +206,10 @@ export function createMcpAppServer(
 
   for (const view of definition.views) {
     const csp = normalizeCsp(view.csp);
+    const normalizedAssetEntry =
+      view.assetEntry !== undefined
+        ? normalizeAssetPath(view.assetEntry)
+        : undefined;
     const uiMeta: Record<string, unknown> = {
       csp,
       ...(view.prefersBorder !== undefined
@@ -207,6 +218,9 @@ export function createMcpAppServer(
       ...(view.domain !== undefined ? { domain: view.domain } : {}),
       ...(view.permissions !== undefined
         ? { permissions: { ...view.permissions } }
+        : {}),
+      ...(normalizedAssetEntry !== undefined
+        ? { assetEntry: normalizedAssetEntry }
         : {}),
     };
 
@@ -217,6 +231,9 @@ export function createMcpAppServer(
         mimeType: MCP_APPS_MIME_TYPE,
         ...(view.description !== undefined
           ? { description: view.description }
+          : {}),
+        ...(normalizedAssetEntry !== undefined
+          ? { _meta: { ui: { assetEntry: normalizedAssetEntry } } }
           : {}),
       },
       async (_uri, extra) => {

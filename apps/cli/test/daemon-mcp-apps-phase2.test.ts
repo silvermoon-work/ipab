@@ -1291,7 +1291,15 @@ describe(
                   mimeType: MCP_APPS_MIME_TYPE,
                   text: "<!doctype html><body>tc10</body>",
                   _meta: {
-                    ui: { csp: SESSION_HOST_CSP, prefersBorder: true },
+                    ui: {
+                      csp: {
+                        connectDomains: [],
+                        resourceDomains: [],
+                        frameDomains: [],
+                        baseUriDomains: [],
+                      },
+                      prefersBorder: true,
+                    },
                   },
                 },
               ],
@@ -1516,7 +1524,17 @@ describe(
       > = {
         "ui://csp/offline": {
           html: "<!doctype html><body>offline ok</body>",
-          meta: { ui: { csp: SESSION_HOST_CSP, prefersBorder: true } },
+          meta: {
+            ui: {
+              csp: {
+                connectDomains: [],
+                resourceDomains: [],
+                frameDomains: [],
+                baseUriDomains: [],
+              },
+              prefersBorder: true,
+            },
+          },
         },
         "ui://csp/external-connect": {
           html: "<!doctype html><body>net</body>",
@@ -1600,11 +1618,11 @@ describe(
         ).structuredContent as { sessionId: string }
       ).sessionId;
 
-      // SESSION_HOST_CSP remains strictly empty
+      // SESSION_HOST_CSP permits only loopback HTTP frameDomains; all other domains remain strictly empty
       expect(SESSION_HOST_CSP).toEqual({
         connectDomains: [],
         resourceDomains: [],
-        frameDomains: [],
+        frameDomains: ["http://127.0.0.1:*"],
         baseUriDomains: [],
       });
 

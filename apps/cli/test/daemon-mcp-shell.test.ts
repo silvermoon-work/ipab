@@ -180,10 +180,13 @@ describe(
         expect(meta.ui?.visibility, name).toEqual(["app"]);
       }
 
-      // All CSP lists are empty, so the frame can never reach the network.
-      for (const value of Object.values(SESSION_HOST_CSP)) {
-        expect(value).toEqual([]);
-      }
+      // Only loopback HTTP frameDomains is allowed; connect/resource/baseUri remain strictly empty.
+      expect(SESSION_HOST_CSP).toEqual({
+        connectDomains: [],
+        resourceDomains: [],
+        frameDomains: ["http://127.0.0.1:*"],
+        baseUriDomains: [],
+      });
       const html = renderSessionHostShellHtml();
       expect(html).toContain(MCP_APPS_PROTOCOL_VERSION);
       expect(html).not.toMatch(/https?:\/\//);
@@ -1246,7 +1249,10 @@ describe("TC-39: rendered shell fallback", { tags: ["unit"] }, () => {
           hostCapabilities: { sizeChanged: true },
         };
       }
-      if (req.method === "tools/call" && req.params.name === "session_ui_get") {
+      if (
+        req.method === "tools/call" &&
+        req.params.name === "session_ui_fetch"
+      ) {
         return {
           structuredContent: {
             html: "<html><body>ok</body></html>",
@@ -1283,24 +1289,21 @@ describe("TC-39: rendered shell fallback", { tags: ["unit"] }, () => {
     const innerSrc = innerFrame.contentWindow;
     const outerSrc = host.outer;
 
-    // Inner ui/initialize with invalid protocolVersion -> -32602 error
+    // Inner ui/initialize before any session is mounted is ignored (guards stale dying iframes)
     controller.handleMessage(
       {
         jsonrpc: "2.0",
-        id: "init-bad",
+        id: "init-early",
         method: "ui/initialize",
-        params: { protocolVersion: "1999-01-01" },
+        params: { protocolVersion: MCP_APPS_PROTOCOL_VERSION },
       },
       innerSrc,
     );
     expect(
       host.recorded.some(
-        (r) =>
-          r.origin === "inner" &&
-          r.message.id === "init-bad" &&
-          (r.message.error as { code?: number } | undefined)?.code === -32602,
+        (r) => r.origin === "inner" && r.message.id === "init-early",
       ),
-    ).toBe(true);
+    ).toBe(false);
 
     // Inner tools/call before any session is mounted -> -32000 error
     controller.handleMessage(
@@ -1375,6 +1378,24 @@ describe("TC-39: rendered shell fallback", { tags: ["unit"] }, () => {
       outerSrc,
     );
     await vi.advanceTimersByTimeAsync(0);
+    // Inner ui/initialize with invalid protocolVersion while mounted -> -32602 error
+    controller.handleMessage(
+      {
+        jsonrpc: "2.0",
+        id: "init-bad",
+        method: "ui/initialize",
+        params: { protocolVersion: "1999-01-01" },
+      },
+      innerSrc,
+    );
+    expect(
+      host.recorded.some(
+        (r) =>
+          r.origin === "inner" &&
+          r.message.id === "init-bad" &&
+          (r.message.error as { code?: number } | undefined)?.code === -32602,
+      ),
+    ).toBe(true);
     controller.handleMessage(
       {
         jsonrpc: "2.0",
@@ -1674,3 +1695,1095 @@ describe("TC-39: rendered shell fallback", { tags: ["unit"] }, () => {
     }
   });
 });
+
+describe(
+  "TC-09..TC-12: Dual-mode HTTP iframe mounting, automatic srcdoc fallback, and full-protocol bridge",
+  { tags: ["unit"] },
+  () => {
+    const VALID_FRAME_URL =
+      "http://127.0.0.1:62439/ui/r/bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi/viewer.html";
+    const SECOND_FRAME_URL =
+      "http://127.0.0.1:62439/ui/r/bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi/detail.html";
+
+    function createDualModeHost(
+      router: (request: {
+        readonly id: string | number;
+        readonly method: string;
+        readonly params: Record<string, unknown>;
+      }) => unknown,
+      options?: {
+        readonly manualOuterResponses?: boolean;
+        readonly httpFallbackTimeoutMs?: number;
+        readonly mountTimeoutMs?: number;
+        readonly onFallback?: (state: SessionHostFallbackState) => void;
+        readonly onError?: (msg: string) => void;
+      },
+    ) {
+      const recorded: Recorded[] = [];
+      const srcs: string[] = [];
+      const srcdocs: string[] = [];
+      const outerRequests: Array<{
+        readonly id: string | number;
+        readonly method: string;
+        readonly params: Record<string, unknown>;
+      }> = [];
+
+      const innerWindow: PostMessageTargetLike = {
+        postMessage(message: unknown) {
+          recorded.push({
+            origin: "inner",
+            message: message as Record<string, unknown>,
+          });
+        },
+      };
+
+      const innerFrame: SessionHostInnerFrameLike = {
+        contentWindow: innerWindow,
+        setSrc(url: string) {
+          srcs.push(url);
+        },
+        setSrcdoc(html: string) {
+          srcdocs.push(html);
+        },
+      };
+
+      const outer: PostMessageTargetLike = {
+        postMessage(message: unknown) {
+          const rec = message as Record<string, unknown>;
+          recorded.push({ origin: "outer", message: rec });
+          if (typeof rec.method !== "string" || rec.id === undefined) return;
+          const req = {
+            id: rec.id as string | number,
+            method: rec.method,
+            params: (rec.params ?? {}) as Record<string, unknown>,
+          };
+          outerRequests.push(req);
+          if (options?.manualOuterResponses) return;
+          queueMicrotask(() => {
+            const result = router(req);
+            if (result === undefined) return;
+            if (result instanceof Error) {
+              controller?.handleMessage(
+                {
+                  jsonrpc: "2.0",
+                  id: req.id,
+                  error: { code: -32000, message: result.message },
+                },
+                outer,
+              );
+              return;
+            }
+            controller?.handleMessage(
+              { jsonrpc: "2.0", id: req.id, result },
+              outer,
+            );
+          });
+        },
+      };
+
+      controller = createSessionHostController({
+        outerParent: outer,
+        innerFrame,
+        requestTimeoutMs: 5_000,
+        teardownTimeoutMs: 200,
+        ...(options?.httpFallbackTimeoutMs !== undefined
+          ? { httpFallbackTimeoutMs: options.httpFallbackTimeoutMs }
+          : {}),
+        ...(options?.mountTimeoutMs !== undefined
+          ? { mountTimeoutMs: options.mountTimeoutMs }
+          : {}),
+        ...(options?.onFallback ? { onFallback: options.onFallback } : {}),
+        ...(options?.onError ? { onError: options.onError } : {}),
+      });
+
+      return {
+        recorded,
+        srcs,
+        srcdocs,
+        outerRequests,
+        outer,
+        innerWindow,
+        innerFrame,
+        ctrl: controller,
+      };
+    }
+
+    it("TC-09: declares loopback-only SESSION_HOST_CSP, mounts HTTP iframe with zero session_ui_fetch calls, and rejects unsafe frameUrls", async () => {
+      vi.useFakeTimers();
+
+      // 1. Check SESSION_HOST_CSP and shell HTML iframe sandbox
+      expect(SESSION_HOST_CSP).toEqual({
+        connectDomains: [],
+        resourceDomains: [],
+        frameDomains: ["http://127.0.0.1:*"],
+        baseUriDomains: [],
+      });
+      const html = renderSessionHostShellHtml();
+      const iframeMatch = /<iframe\s+id="ipab-app-frame"[^>]*>/i.exec(html);
+      expect(iframeMatch).not.toBeNull();
+      expect(iframeMatch![0]).toContain('sandbox="allow-scripts allow-forms"');
+      expect(iframeMatch![0]).not.toContain("allow-same-origin");
+
+      // Also verify ui://ipab/session-host resource _meta.ui.csp via MCP server
+      harness = await startHarness({ startupTimeoutMs: 2_000 });
+      const mcpClient = await harness.connectClient({ name: "tc09" });
+      const resRead = await mcpClient.readResource({ uri: SESSION_HOST_URI });
+      expect(
+        (resRead.contents[0]?._meta as { ui?: { csp?: unknown } } | undefined)
+          ?.ui?.csp,
+      ).toEqual(SESSION_HOST_CSP);
+
+      // 2. HTTP primary path with zero session_ui_fetch calls
+      let fetchCalls = 0;
+      const rig = createDualModeHost((req) => {
+        if (req.method === "ui/initialize") {
+          return {
+            protocolVersion: MCP_APPS_PROTOCOL_VERSION,
+            hostContext: { theme: "dark" },
+          };
+        }
+        if (
+          req.method === "tools/call" &&
+          req.params.name === "session_ui_fetch"
+        ) {
+          fetchCalls++;
+          return rpcResult("<html>srcdoc-fallback</html>");
+        }
+        return {};
+      });
+
+      const startP = rig.ctrl.start();
+      await vi.advanceTimersByTimeAsync(0);
+      await startP;
+
+      rig.ctrl.handleMessage(
+        {
+          jsonrpc: "2.0",
+          method: "ui/notifications/tool-input",
+          params: { arguments: { file: "a.md" } },
+        },
+        rig.outer,
+      );
+      rig.ctrl.handleMessage(
+        {
+          jsonrpc: "2.0",
+          method: "ui/notifications/tool-result",
+          params: {
+            structuredContent: {
+              sessionId: "s1",
+              viewUri: "ui://app/viewer",
+              frameUrl: VALID_FRAME_URL,
+            },
+          },
+        },
+        rig.outer,
+      );
+
+      expect(rig.srcs).toEqual([VALID_FRAME_URL]);
+      expect(rig.srcdocs).toEqual([]);
+      expect(fetchCalls).toBe(0);
+      expect(rig.ctrl.getState().mounted).toBe(true);
+      expect(rig.ctrl.getState().mountMode).toBe("http");
+
+      // 3. Inner sends ui/initialize + ui/notifications/initialized within timeout
+      rig.ctrl.handleMessage(
+        {
+          jsonrpc: "2.0",
+          id: 1,
+          method: "ui/initialize",
+          params: { protocolVersion: MCP_APPS_PROTOCOL_VERSION },
+        },
+        rig.innerWindow,
+      );
+      // Advance well past 2500ms -> fallback timer must have been cleared by ui/initialize
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(fetchCalls).toBe(0);
+      expect(rig.srcdocs).toEqual([]);
+
+      rig.ctrl.handleMessage(
+        { jsonrpc: "2.0", method: "ui/notifications/initialized" },
+        rig.innerWindow,
+      );
+      const innerMethods = rig.recorded
+        .filter(
+          (r) => r.origin === "inner" && typeof r.message.method === "string",
+        )
+        .map((r) => r.message.method);
+      expect(innerMethods).toContain("ui/notifications/tool-input");
+      expect(innerMethods).toContain("ui/notifications/tool-result");
+
+      // 4. Reject non-loopback or non-/ui/r/ frameUrls -> falls back to session_ui_fetch + srcdoc
+      for (const [sid, badUrl] of [
+        ["s-evil", "https://evil.example/a.html"],
+        ["s-ctrl", "http://127.0.0.1:62439/ui/sessions/s1"],
+        ["s-creds", "http://user:pass@127.0.0.1:62439/ui/r/cid/a.html"],
+      ] as const) {
+        const prevFetchCount = fetchCalls;
+        rig.ctrl.handleMessage(
+          {
+            jsonrpc: "2.0",
+            method: "ui/notifications/tool-result",
+            params: {
+              structuredContent: {
+                sessionId: sid,
+                viewUri: "ui://app/v",
+                frameUrl: badUrl,
+              },
+            },
+          },
+          rig.outer,
+        );
+        await vi.advanceTimersByTimeAsync(0);
+        expect(rig.srcs, badUrl).not.toContain(badUrl);
+        expect(fetchCalls, badUrl).toBe(prevFetchCount + 1);
+      }
+    });
+
+    it("TC-10: falls back immediately on securitypolicyviolation and remembers httpFrameBlocked for subsequent mounts", async () => {
+      vi.useFakeTimers();
+
+      let fetchCalls = 0;
+      const rig = createDualModeHost((req) => {
+        if (req.method === "ui/initialize") {
+          return {
+            protocolVersion: MCP_APPS_PROTOCOL_VERSION,
+            hostContext: {},
+          };
+        }
+        if (
+          req.method === "tools/call" &&
+          req.params.name === "session_ui_fetch"
+        ) {
+          fetchCalls++;
+          const args = req.params.arguments as { sessionId?: string };
+          return rpcResult(`<html>srcdoc-${args.sessionId ?? ""}</html>`);
+        }
+        return {};
+      });
+
+      const startP = rig.ctrl.start();
+      await vi.advanceTimersByTimeAsync(0);
+      await startP;
+
+      // 1. Mount s1 via HTTP iframe
+      rig.ctrl.handleMessage(
+        {
+          jsonrpc: "2.0",
+          method: "ui/notifications/tool-result",
+          params: {
+            structuredContent: {
+              sessionId: "s1",
+              viewUri: "ui://app/v1",
+              frameUrl: VALID_FRAME_URL,
+            },
+          },
+        },
+        rig.outer,
+      );
+      expect(rig.srcs).toEqual([VALID_FRAME_URL]);
+      expect(fetchCalls).toBe(0);
+
+      // 2. After only 50ms (< 2500ms), CSP securitypolicyviolation fires
+      await vi.advanceTimersByTimeAsync(50);
+      rig.ctrl.reportCspViolation(VALID_FRAME_URL, "frame-src");
+      await vi.advanceTimersByTimeAsync(0);
+
+      expect(fetchCalls).toBe(1);
+      expect(rig.srcdocs).toEqual(["<html>srcdoc-s1</html>"]);
+      expect(rig.ctrl.getState().httpFrameBlocked).toBe(true);
+      expect(rig.ctrl.getState().mountMode).toBe("srcdoc");
+
+      // 3. Fallback srcdoc inner completes handshake
+      rig.ctrl.handleMessage(
+        {
+          jsonrpc: "2.0",
+          id: 10,
+          method: "ui/initialize",
+          params: { protocolVersion: MCP_APPS_PROTOCOL_VERSION },
+        },
+        rig.innerWindow,
+      );
+      rig.ctrl.handleMessage(
+        { jsonrpc: "2.0", method: "ui/notifications/initialized" },
+        rig.innerWindow,
+      );
+      expect(rig.ctrl.getState().mounted).toBe(true);
+
+      // 4. Subsequent mount s2 with valid frameUrl skips HTTP and goes directly to session_ui_fetch + srcdoc
+      rig.ctrl.handleMessage(
+        {
+          jsonrpc: "2.0",
+          method: "ui/notifications/tool-result",
+          params: {
+            structuredContent: {
+              sessionId: "s2",
+              viewUri: "ui://app/v2",
+              frameUrl: SECOND_FRAME_URL,
+            },
+          },
+        },
+        rig.outer,
+      );
+      await vi.advanceTimersByTimeAsync(0);
+      expect(rig.srcs).toEqual([VALID_FRAME_URL, "about:blank"]); // Neutralized once, never retried HTTP for s2!
+      expect(fetchCalls).toBe(2);
+      expect(rig.srcdocs).toEqual([
+        "<html>srcdoc-s1</html>",
+        "<html>srcdoc-s2</html>",
+      ]);
+
+      // Also verify inline shell HTML wires window.addEventListener("securitypolicyviolation", ...)
+      const html = renderSessionHostShellHtml();
+      const scriptMatch = /<script>([\s\S]*?)<\/script>/i.exec(html);
+      expect(scriptMatch).not.toBeNull();
+      const windowListeners = new Map<string, (ev: unknown) => void>();
+      const frameRemovedAttrs: string[] = [];
+      const inlineFrame = {
+        src: "",
+        srcdoc: "",
+        contentWindow: { postMessage: () => {} },
+        addEventListener: () => {},
+        removeAttribute(attr: string) {
+          frameRemovedAttrs.push(attr);
+        },
+      };
+      const inlineOuterCalls: Array<Record<string, unknown>> = [];
+      const inlineParent = {
+        postMessage(msg: unknown) {
+          const rec = msg as Record<string, unknown>;
+          inlineOuterCalls.push(rec);
+          if (rec.method === "ui/initialize" && rec.id !== undefined) {
+            queueMicrotask(() => {
+              windowListeners.get("message")?.({
+                source: inlineParent,
+                data: {
+                  jsonrpc: "2.0",
+                  id: rec.id,
+                  result: { hostContext: {} },
+                },
+              });
+            });
+          } else if (
+            rec.method === "tools/call" &&
+            (rec.params as { name?: string } | undefined)?.name ===
+              "session_ui_fetch"
+          ) {
+            queueMicrotask(() => {
+              windowListeners.get("message")?.({
+                source: inlineParent,
+                data: {
+                  jsonrpc: "2.0",
+                  id: rec.id,
+                  result: {
+                    structuredContent: {
+                      html: "<html>inline-fallback</html>",
+                      viewUri: "ui://app/v1",
+                    },
+                  },
+                },
+              });
+            });
+          }
+        },
+      };
+      runInNewContext(scriptMatch![1]!, {
+        URL,
+        Map,
+        Promise,
+        setTimeout,
+        clearTimeout,
+        window: {
+          parent: inlineParent,
+          addEventListener(type: string, fn: (ev: unknown) => void) {
+            windowListeners.set(type, fn);
+          },
+        },
+        document: {
+          getElementById(id: string) {
+            if (id === "ipab-app-frame") return inlineFrame;
+            return {
+              hidden: false,
+              className: "",
+              textContent: "",
+              href: "",
+              removeAttribute: () => {},
+            };
+          },
+        },
+      });
+      await vi.advanceTimersByTimeAsync(0);
+      windowListeners.get("message")?.({
+        source: inlineParent,
+        data: {
+          jsonrpc: "2.0",
+          method: "ui/notifications/tool-result",
+          params: {
+            structuredContent: {
+              sessionId: "s-inline",
+              viewUri: "ui://app/v1",
+              frameUrl: VALID_FRAME_URL,
+            },
+          },
+        },
+      });
+      expect(inlineFrame.src).toBe(VALID_FRAME_URL);
+      expect(frameRemovedAttrs).toContain("srcdoc");
+
+      windowListeners.get("securitypolicyviolation")?.({
+        effectiveDirective: "frame-src",
+        blockedURI: VALID_FRAME_URL,
+      });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(frameRemovedAttrs).toContain("src");
+      expect(inlineFrame.srcdoc).toBe("<html>inline-fallback</html>");
+    });
+
+    it("TC-11: falls back at 2500ms timeout preserving pending initial messages, guards mountGeneration, and degrades on double failure", async () => {
+      vi.useFakeTimers();
+
+      const fallbacks: SessionHostFallbackState[] = [];
+      const errors: string[] = [];
+      let fetchShouldFail = false;
+
+      const rig = createDualModeHost(
+        (req) => {
+          if (req.method === "ui/initialize") {
+            return {
+              protocolVersion: MCP_APPS_PROTOCOL_VERSION,
+              hostContext: {},
+            };
+          }
+          if (
+            req.method === "tools/call" &&
+            req.params.name === "session_ui_fetch"
+          ) {
+            if (fetchShouldFail) {
+              return new Error("fetch failed");
+            }
+            return {
+              content: [{ type: "text", text: "<html>timeout-srcdoc</html>" }],
+              structuredContent: {
+                html: "<html>timeout-srcdoc</html>",
+                sessionId: "s1",
+                viewUri: "ui://app/v1",
+                webUrl: "http://127.0.0.1:62439/ui/sessions/s1?token=abc",
+              },
+            };
+          }
+          return {};
+        },
+        {
+          httpFallbackTimeoutMs: 2_500,
+          mountTimeoutMs: 10_000,
+          onFallback: (fb) => fallbacks.push(fb),
+          onError: (msg) => errors.push(msg),
+        },
+      );
+
+      const startP = rig.ctrl.start();
+      await vi.advanceTimersByTimeAsync(0);
+      await startP;
+
+      // 1. Deliver tool-input then tool-result with frameUrl + webUrl
+      rig.ctrl.handleMessage(
+        {
+          jsonrpc: "2.0",
+          method: "ui/notifications/tool-input",
+          params: { arguments: { path: "note.md" } },
+        },
+        rig.outer,
+      );
+      rig.ctrl.handleMessage(
+        {
+          jsonrpc: "2.0",
+          method: "ui/notifications/tool-result",
+          params: {
+            structuredContent: {
+              sessionId: "s1",
+              viewUri: "ui://app/v1",
+              frameUrl: VALID_FRAME_URL,
+              webUrl: "http://127.0.0.1:62439/ui/sessions/s1?token=abc",
+            },
+          },
+        },
+        rig.outer,
+      );
+      expect(rig.srcs).toEqual([VALID_FRAME_URL]);
+
+      // 2. At 2499ms -> still in HTTP mode, no fallback yet
+      await vi.advanceTimersByTimeAsync(2_499);
+      expect(rig.srcdocs).toEqual([]);
+      expect(rig.ctrl.getState().mountMode).toBe("http");
+
+      // At 2500ms -> triggers srcdoc fallback
+      await vi.advanceTimersByTimeAsync(1);
+      expect(rig.srcdocs).toEqual(["<html>timeout-srcdoc</html>"]);
+      expect(rig.ctrl.getState().mountMode).toBe("srcdoc");
+
+      // 3. srcdoc inner initializes -> pendingToolInput & pendingToolResult replayed once in order
+      rig.ctrl.handleMessage(
+        {
+          jsonrpc: "2.0",
+          id: 1,
+          method: "ui/initialize",
+          params: { protocolVersion: MCP_APPS_PROTOCOL_VERSION },
+        },
+        rig.innerWindow,
+      );
+      rig.ctrl.handleMessage(
+        { jsonrpc: "2.0", method: "ui/notifications/initialized" },
+        rig.innerWindow,
+      );
+
+      const replayed = rig.recorded
+        .filter(
+          (r) =>
+            r.origin === "inner" &&
+            (r.message.method === "ui/notifications/tool-input" ||
+              r.message.method === "ui/notifications/tool-result"),
+        )
+        .map((r) => r.message.method);
+      expect(replayed).toEqual([
+        "ui/notifications/tool-input",
+        "ui/notifications/tool-result",
+      ]);
+
+      // 4. mountGeneration cross-talk guard (manual response control)
+      rig.ctrl.dispose();
+      const manualFallbacks: SessionHostFallbackState[] = [];
+      const manual = createDualModeHost(() => undefined, {
+        manualOuterResponses: true,
+        httpFallbackTimeoutMs: 2_500,
+        mountTimeoutMs: 10_000,
+        onFallback: (fb) => manualFallbacks.push(fb),
+      });
+      const mStart = manual.ctrl.start();
+      const initReq = manual.outerRequests.find(
+        (r) => r.method === "ui/initialize",
+      )!;
+      manual.ctrl.handleMessage(
+        { jsonrpc: "2.0", id: initReq.id, result: { hostContext: {} } },
+        manual.outer,
+      );
+      await mStart;
+
+      // Start G1 (HTTP) -> timeout at 2500ms -> starts slow session_ui_fetch #1
+      manual.ctrl.handleMessage(
+        {
+          jsonrpc: "2.0",
+          method: "ui/notifications/tool-result",
+          params: {
+            structuredContent: {
+              sessionId: "g1",
+              viewUri: "ui://app/g1",
+              frameUrl: VALID_FRAME_URL,
+            },
+          },
+        },
+        manual.outer,
+      );
+      await vi.advanceTimersByTimeAsync(2_500);
+      const g1FetchReq = manual.outerRequests.find(
+        (r) =>
+          r.method === "tools/call" && r.params.name === "session_ui_fetch",
+      )!;
+      expect(g1FetchReq).toBeDefined();
+
+      // Immediately start G2 while G1's session_ui_fetch is still pending
+      manual.ctrl.handleMessage(
+        {
+          jsonrpc: "2.0",
+          method: "ui/notifications/tool-result",
+          params: {
+            structuredContent: {
+              sessionId: "g2",
+              viewUri: "ui://app/g2",
+              frameUrl: SECOND_FRAME_URL,
+            },
+          },
+        },
+        manual.outer,
+      );
+      expect(manual.srcs).toEqual([
+        VALID_FRAME_URL,
+        "about:blank",
+        SECOND_FRAME_URL,
+      ]);
+      expect(manual.ctrl.getState().sessionId).toBe("g2");
+
+      // Now G1's slow session_ui_fetch resolves late -> MUST be ignored!
+      manual.ctrl.handleMessage(
+        {
+          jsonrpc: "2.0",
+          id: g1FetchReq.id,
+          result: rpcResult("<html>stale-g1</html>"),
+        },
+        manual.outer,
+      );
+      await vi.advanceTimersByTimeAsync(0);
+      expect(manual.srcdocs).toEqual([]);
+      expect(manual.ctrl.getState().sessionId).toBe("g2");
+      expect(manual.ctrl.getState().mountMode).toBe("http");
+
+      // 5. Double failure: HTTP times out at 2500ms, then srcdoc times out at 10000ms -> degraded fallback with webUrl
+      manual.ctrl.dispose();
+      fallbacks.length = 0;
+      errors.length = 0;
+      fetchShouldFail = false;
+
+      const dbl = createDualModeHost(
+        (req) => {
+          if (req.method === "ui/initialize") {
+            return {
+              protocolVersion: MCP_APPS_PROTOCOL_VERSION,
+              hostContext: {},
+            };
+          }
+          if (
+            req.method === "tools/call" &&
+            req.params.name === "session_ui_fetch"
+          ) {
+            return {
+              content: [{ type: "text", text: "<html>stuck-srcdoc</html>" }],
+              structuredContent: {
+                html: "<html>stuck-srcdoc</html>",
+                sessionId: "s-dbl",
+                viewUri: "ui://app/dbl",
+                webUrl: "http://127.0.0.1:62439/ui/sessions/s-dbl?token=xyz",
+              },
+            };
+          }
+          return {};
+        },
+        {
+          httpFallbackTimeoutMs: 2_500,
+          mountTimeoutMs: 10_000,
+          onFallback: (fb) => fallbacks.push(fb),
+          onError: (msg) => errors.push(msg),
+        },
+      );
+      const dblStart = dbl.ctrl.start();
+      await vi.advanceTimersByTimeAsync(0);
+      await dblStart;
+
+      dbl.ctrl.handleMessage(
+        {
+          jsonrpc: "2.0",
+          method: "ui/notifications/tool-result",
+          params: {
+            structuredContent: {
+              sessionId: "s-dbl",
+              viewUri: "ui://app/dbl",
+              frameUrl: VALID_FRAME_URL,
+              webUrl: "http://127.0.0.1:62439/ui/sessions/s-dbl?token=xyz",
+            },
+          },
+        },
+        dbl.outer,
+      );
+      // HTTP times out at 2500ms -> srcdoc loads
+      await vi.advanceTimersByTimeAsync(2_500);
+      expect(dbl.srcdocs).toEqual(["<html>stuck-srcdoc</html>"]);
+      expect(fallbacks.at(-1)?.degraded).toBe(false);
+
+      // srcdoc never initializes -> 10000ms mountTimer triggers degraded fallback with webUrl
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(dbl.ctrl.getState().mounted).toBe(false);
+      expect(errors.length).toBeGreaterThan(0);
+      expect(fallbacks.at(-1)).toEqual({
+        visible: true,
+        webUrl: "http://127.0.0.1:62439/ui/sessions/s-dbl?token=xyz",
+        degraded: true,
+      });
+    });
+
+    it("TC-12: bridges full bidirectional MCP postMessage protocol identically in HTTP primary and srcdoc fallback modes", async () => {
+      vi.useFakeTimers();
+
+      for (const mode of ["http", "srcdoc"] as const) {
+        const rig = createDualModeHost((req) => {
+          if (req.method === "ui/initialize") {
+            return {
+              protocolVersion: MCP_APPS_PROTOCOL_VERSION,
+              hostContext: { theme: "light" },
+              hostCapabilities: {
+                message: {},
+                updateModelContext: {},
+                openLinks: {},
+                sizeChanged: {},
+              },
+            };
+          }
+          if (req.method === "tools/call") {
+            const toolName = req.params.name;
+            if (toolName === "session_ui_fetch") {
+              return rpcResult("<html>srcdoc-mode</html>");
+            }
+            if (toolName === "session_ui_call") {
+              return {
+                content: [{ type: "text", text: "tool-ok" }],
+                structuredContent: { echoed: req.params.arguments },
+              };
+            }
+            if (toolName === "session_ui_read_resource") {
+              return {
+                content: [{ type: "text", text: "ok" }],
+                structuredContent: {
+                  contents: [
+                    {
+                      uri: "ui://app/data.json",
+                      mimeType: "application/json",
+                      text: '{"v":1}',
+                    },
+                  ],
+                },
+              };
+            }
+            if (toolName === "session_ui_wait") {
+              return undefined;
+            }
+          }
+          if (req.method === "ui/update-model-context")
+            return { updated: true };
+          if (req.method === "ui/message") return { sent: true };
+          if (req.method === "ui/open-link") return { opened: true };
+          return {};
+        });
+
+        const startP = rig.ctrl.start();
+        await vi.advanceTimersByTimeAsync(0);
+        await startP;
+
+        rig.ctrl.handleMessage(
+          {
+            jsonrpc: "2.0",
+            method: "ui/notifications/tool-result",
+            params: {
+              structuredContent: {
+                sessionId: `sess-${mode}`,
+                viewUri: "ui://app/main",
+                ...(mode === "http" ? { frameUrl: VALID_FRAME_URL } : {}),
+              },
+            },
+          },
+          rig.outer,
+        );
+        await vi.advanceTimersByTimeAsync(0);
+        expect(rig.ctrl.getState().mountMode).toBe(mode);
+
+        // Inner handshake
+        rig.ctrl.handleMessage(
+          {
+            jsonrpc: "2.0",
+            id: "init",
+            method: "ui/initialize",
+            params: { protocolVersion: MCP_APPS_PROTOCOL_VERSION },
+          },
+          rig.innerWindow,
+        );
+        rig.ctrl.handleMessage(
+          { jsonrpc: "2.0", method: "ui/notifications/initialized" },
+          rig.innerWindow,
+        );
+
+        // 1. tools/call -> session_ui_call & resources/read -> session_ui_read_resource
+        rig.ctrl.handleMessage(
+          {
+            jsonrpc: "2.0",
+            id: "c1",
+            method: "tools/call",
+            params: { name: "save_note", arguments: { body: "hi" } },
+          },
+          rig.innerWindow,
+        );
+        rig.ctrl.handleMessage(
+          {
+            jsonrpc: "2.0",
+            id: "r1",
+            method: "resources/read",
+            params: { uri: "ui://app/data.json" },
+          },
+          rig.innerWindow,
+        );
+        // 2. ui/update-model-context, ui/message, ui/open-link
+        rig.ctrl.handleMessage(
+          {
+            jsonrpc: "2.0",
+            id: "ctx1",
+            method: "ui/update-model-context",
+            params: { content: [{ type: "text", text: "ctx" }] },
+          },
+          rig.innerWindow,
+        );
+        rig.ctrl.handleMessage(
+          {
+            jsonrpc: "2.0",
+            id: "msg1",
+            method: "ui/message",
+            params: { role: "user", content: [{ type: "text", text: "go" }] },
+          },
+          rig.innerWindow,
+        );
+        rig.ctrl.handleMessage(
+          {
+            jsonrpc: "2.0",
+            id: "lnk1",
+            method: "ui/open-link",
+            params: { url: "https://example.com" },
+          },
+          rig.innerWindow,
+        );
+        // 3. ui/notifications/size-changed
+        rig.ctrl.handleMessage(
+          {
+            jsonrpc: "2.0",
+            method: "ui/notifications/size-changed",
+            params: { width: 800, height: 600 },
+          },
+          rig.innerWindow,
+        );
+        // 4. Outer host-context-changed -> updates hostContext & forwards to inner
+        rig.ctrl.handleMessage(
+          {
+            jsonrpc: "2.0",
+            method: "ui/notifications/host-context-changed",
+            params: { theme: "dark", styles: { fontSize: "14px" } },
+          },
+          rig.outer,
+        );
+
+        await vi.advanceTimersByTimeAsync(0);
+
+        // Verify outer calls & inner replies
+        expect(
+          rig.outerRequests.some(
+            (r) =>
+              r.method === "tools/call" &&
+              r.params.name === "session_ui_call" &&
+              (r.params.arguments as { tool?: string }).tool === "save_note",
+          ),
+          mode,
+        ).toBe(true);
+        expect(
+          rig.outerRequests.some(
+            (r) =>
+              r.method === "tools/call" &&
+              r.params.name === "session_ui_read_resource" &&
+              (r.params.arguments as { uri?: string }).uri ===
+                "ui://app/data.json",
+          ),
+          mode,
+        ).toBe(true);
+
+        const innerReply = (id: string) =>
+          rig.recorded.find((r) => r.origin === "inner" && r.message.id === id)
+            ?.message.result;
+
+        expect(innerReply("c1"), mode).toMatchObject({
+          structuredContent: {
+            echoed: {
+              sessionId: `sess-${mode}`,
+              tool: "save_note",
+              arguments: { body: "hi" },
+            },
+          },
+        });
+        expect(innerReply("r1"), mode).toEqual({
+          contents: [
+            {
+              uri: "ui://app/data.json",
+              mimeType: "application/json",
+              text: '{"v":1}',
+            },
+          ],
+        });
+        expect(innerReply("ctx1"), mode).toEqual({ updated: true });
+        expect(innerReply("msg1"), mode).toEqual({ sent: true });
+        expect(innerReply("lnk1"), mode).toEqual({ opened: true });
+
+        expect(
+          rig.recorded.some(
+            (r) =>
+              r.origin === "outer" &&
+              r.message.method === "ui/notifications/size-changed",
+          ),
+          mode,
+        ).toBe(true);
+        expect(rig.ctrl.getState().hostContext, mode).toMatchObject({
+          theme: "dark",
+          styles: { fontSize: "14px" },
+        });
+        expect(
+          rig.recorded.some(
+            (r) =>
+              r.origin === "inner" &&
+              r.message.method === "ui/notifications/host-context-changed",
+          ),
+          mode,
+        ).toBe(true);
+
+        // 5. Outer ui/resource-teardown -> forwards to inner, inner acks -> outer gets {}
+        rig.ctrl.handleMessage(
+          {
+            jsonrpc: "2.0",
+            id: "td-outer",
+            method: "ui/resource-teardown",
+            params: {},
+          },
+          rig.outer,
+        );
+        const innerTd = rig.recorded.find(
+          (r) =>
+            r.origin === "inner" && r.message.method === "ui/resource-teardown",
+        );
+        expect(innerTd, mode).toBeDefined();
+
+        rig.ctrl.handleMessage(
+          { jsonrpc: "2.0", id: innerTd!.message.id, result: {} },
+          rig.innerWindow,
+        );
+        expect(
+          rig.recorded.some(
+            (r) =>
+              r.origin === "outer" &&
+              r.message.id === "td-outer" &&
+              r.message.result !== undefined,
+          ),
+          mode,
+        ).toBe(true);
+      }
+    });
+
+    it("regression: neutralizes dying HTTP iframe on fallback and ignores late ui/initialize while session_ui_fetch is in flight", async () => {
+      vi.useFakeTimers();
+
+      const manual = createDualModeHost(() => undefined, {
+        manualOuterResponses: true,
+        httpFallbackTimeoutMs: 2_500,
+      });
+
+      const startP = manual.ctrl.start();
+      const initReq = manual.outerRequests.find(
+        (r) => r.method === "ui/initialize",
+      )!;
+      manual.ctrl.handleMessage(
+        { jsonrpc: "2.0", id: initReq.id, result: { hostContext: {} } },
+        manual.outer,
+      );
+      await startP;
+
+      // Queue initial tool-input and tool-result with frameUrl
+      manual.ctrl.handleMessage(
+        {
+          jsonrpc: "2.0",
+          method: "ui/notifications/tool-input",
+          params: { arguments: { doc: "important" } },
+        },
+        manual.outer,
+      );
+      manual.ctrl.handleMessage(
+        {
+          jsonrpc: "2.0",
+          method: "ui/notifications/tool-result",
+          params: {
+            structuredContent: {
+              sessionId: "s-stale",
+              viewUri: "ui://app/v1",
+              frameUrl: VALID_FRAME_URL,
+            },
+          },
+        },
+        manual.outer,
+      );
+      expect(manual.srcs).toEqual([VALID_FRAME_URL]);
+
+      // Timeout triggers fallback -> immediately neutralizes dying HTTP iframe with about:blank BEFORE session_ui_fetch resolves
+      await vi.advanceTimersByTimeAsync(2_500);
+      expect(manual.srcs).toEqual([VALID_FRAME_URL, "about:blank"]);
+      expect(manual.ctrl.getState().mounted).toBe(false);
+
+      const fetchReq = manual.outerRequests.find(
+        (r) =>
+          r.method === "tools/call" && r.params.name === "session_ui_fetch",
+      )!;
+      expect(fetchReq).toBeDefined();
+
+      // Late handshake from the dying HTTP iframe arrives while session_ui_fetch is still pending -> MUST be ignored
+      manual.ctrl.handleMessage(
+        {
+          jsonrpc: "2.0",
+          id: "late-http-init",
+          method: "ui/initialize",
+          params: { protocolVersion: MCP_APPS_PROTOCOL_VERSION },
+        },
+        manual.innerWindow,
+      );
+      manual.ctrl.handleMessage(
+        { jsonrpc: "2.0", method: "ui/notifications/initialized" },
+        manual.innerWindow,
+      );
+
+      expect(
+        manual.recorded.some(
+          (r) => r.origin === "inner" && r.message.id === "late-http-init",
+        ),
+      ).toBe(false);
+      expect(
+        manual.recorded.some(
+          (r) =>
+            r.origin === "inner" &&
+            (r.message.method === "ui/notifications/tool-input" ||
+              r.message.method === "ui/notifications/tool-result"),
+        ),
+      ).toBe(false);
+
+      // Now session_ui_fetch resolves and the real srcdoc iframe initializes -> pending messages replay cleanly once!
+      manual.ctrl.handleMessage(
+        {
+          jsonrpc: "2.0",
+          id: fetchReq.id,
+          result: rpcResult("<html>real-srcdoc</html>"),
+        },
+        manual.outer,
+      );
+      await vi.advanceTimersByTimeAsync(0);
+      expect(manual.srcdocs).toEqual(["<html>real-srcdoc</html>"]);
+      expect(manual.ctrl.getState().mounted).toBe(true);
+
+      manual.ctrl.handleMessage(
+        {
+          jsonrpc: "2.0",
+          id: "real-srcdoc-init",
+          method: "ui/initialize",
+          params: { protocolVersion: MCP_APPS_PROTOCOL_VERSION },
+        },
+        manual.innerWindow,
+      );
+      manual.ctrl.handleMessage(
+        { jsonrpc: "2.0", method: "ui/notifications/initialized" },
+        manual.innerWindow,
+      );
+
+      expect(
+        manual.recorded.some(
+          (r) =>
+            r.origin === "inner" &&
+            r.message.id === "real-srcdoc-init" &&
+            r.message.result !== undefined,
+        ),
+      ).toBe(true);
+      const replayed = manual.recorded
+        .filter(
+          (r) =>
+            r.origin === "inner" &&
+            (r.message.method === "ui/notifications/tool-input" ||
+              r.message.method === "ui/notifications/tool-result"),
+        )
+        .map((r) => r.message.method);
+      expect(replayed).toEqual([
+        "ui/notifications/tool-input",
+        "ui/notifications/tool-result",
+      ]);
+    });
+  },
+);

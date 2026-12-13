@@ -23,6 +23,7 @@ import {
   type Tool,
   type ToolAnnotations,
 } from "@modelcontextprotocol/sdk/types.js";
+import { CID } from "multiformats/cid";
 import {
   DEFAULT_MANAGED_APP_GRACE_MS,
   MAX_OPEN_DESCRIPTOR_LINE_BYTES,
@@ -34,6 +35,10 @@ import {
   MCP_APPS_EXTENSION_ID,
   MCP_APPS_MIME_TYPE,
 } from "./daemon-mcp-shell.js";
+import {
+  normalizeRelativeAssetPath,
+  STATIC_ASSET_ROUTE_PREFIX,
+} from "./daemon-static-assets.js";
 import { isBuiltinReference, parseBuiltinUri } from "./builtin-uri.js";
 import { HostError } from "./host-error.js";
 import { killProcessTree } from "./process-kill.js";
@@ -235,6 +240,7 @@ export interface AppViewSpec {
   readonly name: string;
   readonly description?: string;
   readonly mimeType?: string;
+  readonly assetEntry?: string;
 }
 
 export interface SessionSummary {
@@ -245,6 +251,7 @@ export interface SessionSummary {
   readonly target: string | null;
   readonly bundleCid: string | null;
   readonly appCid: string | null;
+  readonly assetsBundleCids?: readonly string[];
   readonly runId: string | null;
   readonly readOnly: boolean;
   readonly webUrl: string | null;
@@ -388,6 +395,7 @@ export interface SessionViewResult {
   readonly status: SessionStatus;
   readonly webUrl: string | null;
   readonly viewUri: string | null;
+  readonly frameUrl?: string | null;
   readonly summary: string;
 }
 
@@ -395,6 +403,7 @@ export interface SessionFetchViewResult {
   readonly sessionId: string;
   readonly webUrl: string | null;
   readonly viewUri: string;
+  readonly frameUrl?: string | null;
   readonly mimeType: string;
   readonly html: string;
   readonly meta?: Record<string, unknown>;
@@ -522,7 +531,26 @@ export interface ManagedDaemonApp {
   kill?(reason?: string): Promise<void>;
 }
 
+export interface ResolvedAppAssetsBundle {
+  readonly assetsBundleCid: string;
+  readonly htmlEntries: readonly string[];
+}
+
+export type ReadAssetBundleFileResult =
+  | { readonly kind: "file"; readonly bytes: Uint8Array }
+  | { readonly kind: "not-found" }
+  | { readonly kind: "directory" }
+  | { readonly kind: "too-large"; readonly maxBytes: number };
+
 export interface SessionRunHost {
+  resolveAppAssetsBundle?(
+    appCid: string,
+  ): Promise<ResolvedAppAssetsBundle | null>;
+  readAssetBundleFile?(
+    assetsBundleCid: string,
+    relativePath: string,
+    options?: { readonly maxBytes?: number; readonly signal?: AbortSignal },
+  ): Promise<ReadAssetBundleFileResult>;
   resolveOpenTarget?(params: {
     readonly target: string;
     readonly swarm?: string;
@@ -667,6 +695,12 @@ interface InternalSession {
   swarm: string | null;
   bundleCid: string | null;
   appCid: string | null;
+  assetsBundleCids: string[];
+  primaryAssetsBundleCid: string | null;
+  assetsHtmlEntries: string[];
+  assetsBundleResolvedForAppCid: string | null;
+  assetsBundleResolvePromise?: Promise<void> | undefined;
+  assetsBundleResolvingAppCid?: string | null | undefined;
   runId: string | null;
   readOnly: boolean;
   webUrl: string | null;
@@ -711,6 +745,14 @@ interface InternalSession {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function canonicalizeCid(value: string): string | null {
+  try {
+    return CID.parse(value).toV1().toString();
+  } catch {
+    return null;
+  }
 }
 
 function formatError(cause: unknown): string {
@@ -2106,6 +2148,10 @@ export class SessionRegistry {
         swarm: null,
         bundleCid: typeof item.bundleCid === "string" ? item.bundleCid : null,
         appCid: typeof item.appCid === "string" ? item.appCid : null,
+        assetsBundleCids: [],
+        primaryAssetsBundleCid: null,
+        assetsHtmlEntries: [],
+        assetsBundleResolvedForAppCid: null,
         runId: typeof item.runId === "string" ? item.runId : null,
         readOnly: typeof item.readOnly === "boolean" ? item.readOnly : false,
         webUrl: typeof item.webUrl === "string" ? item.webUrl : null,
@@ -2408,6 +2454,7 @@ export class SessionRegistry {
       target: s.target,
       bundleCid: s.bundleCid,
       appCid: s.appCid,
+      assetsBundleCids: [...s.assetsBundleCids],
       runId: s.runId,
       readOnly: s.readOnly,
       webUrl: s.webUrl,
@@ -2530,6 +2577,169 @@ export class SessionRegistry {
       ...(session.reason ? { reason: session.reason } : {}),
       ...(session.endedAt !== undefined ? { endedAt: session.endedAt } : {}),
     };
+  }
+
+  private async ensureAppAssetsBundleResolved(
+    session: InternalSession,
+  ): Promise<void> {
+    if (!this.runHost?.resolveAppAssetsBundle) return;
+
+    for (;;) {
+      const appCidToResolve = session.appCid;
+      if (!appCidToResolve) {
+        session.assetsBundleCids = [];
+        session.primaryAssetsBundleCid = null;
+        session.assetsHtmlEntries = [];
+        session.assetsBundleResolvedForAppCid = null;
+        return;
+      }
+
+      if (session.assetsBundleResolvedForAppCid === appCidToResolve) {
+        return;
+      }
+
+      if (
+        session.assetsBundleResolvePromise &&
+        session.assetsBundleResolvingAppCid === appCidToResolve
+      ) {
+        try {
+          await session.assetsBundleResolvePromise;
+        } catch {
+          return;
+        }
+        if (session.appCid === appCidToResolve) {
+          return;
+        }
+        continue;
+      }
+
+      if (
+        session.assetsBundleResolvedForAppCid !== null &&
+        session.assetsBundleResolvedForAppCid !== appCidToResolve
+      ) {
+        session.assetsBundleCids = [];
+        session.primaryAssetsBundleCid = null;
+        session.assetsHtmlEntries = [];
+        session.assetsBundleResolvedForAppCid = null;
+      }
+
+      const runHost = this.runHost;
+      const task = (async (): Promise<void> => {
+        const resolved = await runHost.resolveAppAssetsBundle!(appCidToResolve);
+        if (session.appCid !== appCidToResolve) {
+          return;
+        }
+        if (!resolved) {
+          session.assetsBundleCids = [];
+          session.primaryAssetsBundleCid = null;
+          session.assetsHtmlEntries = [];
+          session.assetsBundleResolvedForAppCid = appCidToResolve;
+          return;
+        }
+        const canonical = canonicalizeCid(resolved.assetsBundleCid);
+        if (!canonical) {
+          session.assetsBundleCids = [];
+          session.primaryAssetsBundleCid = null;
+          session.assetsHtmlEntries = [];
+          session.assetsBundleResolvedForAppCid = appCidToResolve;
+          return;
+        }
+        session.primaryAssetsBundleCid = canonical;
+        session.assetsBundleCids = [canonical];
+        session.assetsHtmlEntries = [...resolved.htmlEntries];
+        session.assetsBundleResolvedForAppCid = appCidToResolve;
+      })();
+
+      session.assetsBundleResolvePromise = task;
+      session.assetsBundleResolvingAppCid = appCidToResolve;
+
+      try {
+        await task;
+      } catch {
+        return;
+      } finally {
+        if (session.assetsBundleResolvePromise === task) {
+          session.assetsBundleResolvePromise = undefined;
+          session.assetsBundleResolvingAppCid = null;
+        }
+      }
+
+      if (session.appCid === appCidToResolve) {
+        return;
+      }
+    }
+  }
+
+  hasActiveAssetBundleCid(cid: string): boolean {
+    const canonical = canonicalizeCid(cid);
+    if (!canonical) return false;
+    for (const s of this.sessions.values()) {
+      if (s.status !== "active" && s.status !== "detached") continue;
+      if (s.assetsBundleCids.includes(canonical)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  async readActiveAssetBundleFile(
+    cid: string,
+    relativePath: string,
+    options?: { readonly maxBytes?: number; readonly signal?: AbortSignal },
+  ): Promise<ReadAssetBundleFileResult> {
+    const canonical = canonicalizeCid(cid);
+    if (!canonical || !this.hasActiveAssetBundleCid(canonical)) {
+      return { kind: "not-found" };
+    }
+    if (!this.runHost?.readAssetBundleFile) {
+      return { kind: "not-found" };
+    }
+    return await this.runHost.readAssetBundleFile(
+      canonical,
+      relativePath,
+      options,
+    );
+  }
+
+  resolveViewFramePath(sessionId: string, viewUri?: string): string | null {
+    const session = this.sessions.get(sessionId);
+    if (!session) return null;
+    if (session.status !== "active" && session.status !== "detached") {
+      return null;
+    }
+    if (!session.primaryAssetsBundleCid) return null;
+
+    const effectiveViewUri = viewUri ?? this.getPreferredViewUri(sessionId);
+    const view = effectiveViewUri
+      ? session.views.find((v) => v.uri === effectiveViewUri)
+      : undefined;
+
+    let entryPath: string | null = null;
+    if (view?.assetEntry !== undefined) {
+      entryPath = normalizeRelativeAssetPath(view.assetEntry);
+    }
+    if (entryPath === null && session.views.length <= 1) {
+      if (session.assetsHtmlEntries.includes("index.html")) {
+        entryPath = "index.html";
+      } else if (session.assetsHtmlEntries.length === 1) {
+        entryPath = normalizeRelativeAssetPath(session.assetsHtmlEntries[0]);
+      }
+    }
+    if (entryPath === null) return null;
+
+    const encodedEntry = entryPath
+      .split("/")
+      .map((seg) => encodeURIComponent(seg))
+      .join("/");
+    return `${STATIC_ASSET_ROUTE_PREFIX}${encodeURIComponent(session.primaryAssetsBundleCid)}/${encodedEntry}`;
+  }
+
+  resolveViewFrameUrl(sessionId: string, viewUri?: string): string | null {
+    const framePath = this.resolveViewFramePath(sessionId, viewUri);
+    if (!framePath) return null;
+    const port = this.getDaemonPort?.() ?? null;
+    if (!port || port <= 0) return null;
+    return `http://127.0.0.1:${String(port)}${framePath}`;
   }
 
   /** Accept typed SDK metadata bound strictly to the caller's own runId. */
@@ -2884,6 +3094,11 @@ export class SessionRegistry {
           for (const r of resourcesRes.resources) {
             declaredResources.add(r.uri);
             if (r.uri.startsWith("ui://")) {
+              const rawAssetEntry =
+                isRecord(r._meta) && isRecord(r._meta.ui)
+                  ? r._meta.ui.assetEntry
+                  : undefined;
+              const assetEntry = normalizeRelativeAssetPath(rawAssetEntry);
               viewsMap.set(r.uri, {
                 uri: r.uri,
                 name: r.name,
@@ -2891,6 +3106,7 @@ export class SessionRegistry {
                   ? { description: r.description }
                   : {}),
                 ...(r.mimeType !== undefined ? { mimeType: r.mimeType } : {}),
+                ...(assetEntry !== null ? { assetEntry } : {}),
               });
             }
           }
@@ -2916,6 +3132,7 @@ export class SessionRegistry {
           session.readOnly = inferReadOnly(session.allTools, session.mode);
           session.toolsLoaded = true;
         }
+        await this.ensureAppAssetsBundleResolved(session);
         session.downstreamClient = client;
         return client;
       } catch (cause) {
@@ -3024,6 +3241,7 @@ export class SessionRegistry {
       await this.persist();
       this.emitSessionState(session);
     }
+    await this.ensureAppAssetsBundleResolved(session);
     if (options.openBrowser === true) {
       this.maybeOpenBrowserForSession(session);
     }
@@ -3068,6 +3286,10 @@ export class SessionRegistry {
       swarm: meta.swarm,
       bundleCid: prepared.targetCid ?? null,
       appCid: prepared.appCid,
+      assetsBundleCids: [],
+      primaryAssetsBundleCid: null,
+      assetsHtmlEntries: [],
+      assetsBundleResolvedForAppCid: null,
       runId: prepared.runId,
       readOnly: false,
       webUrl: null,
@@ -3269,6 +3491,7 @@ export class SessionRegistry {
         }
       }
 
+      await this.ensureAppAssetsBundleResolved(session);
       session.status = "active";
       session.updatedAt = new Date().toISOString();
       await this.persist();
@@ -3540,6 +3763,10 @@ export class SessionRegistry {
       swarm: null,
       bundleCid: params.bundleCid ?? null,
       appCid: params.appCid ?? null,
+      assetsBundleCids: [],
+      primaryAssetsBundleCid: null,
+      assetsHtmlEntries: [],
+      assetsBundleResolvedForAppCid: null,
       runId: params.runId ?? null,
       readOnly: params.readOnly ?? params.mode === "exec",
       webUrl: params.webUrl ?? null,
@@ -3572,6 +3799,7 @@ export class SessionRegistry {
         );
       });
     }
+    await this.ensureAppAssetsBundleResolved(session);
     await this.persist();
     return this.toSummary(session);
   }
@@ -3603,6 +3831,10 @@ export class SessionRegistry {
       swarm: null,
       bundleCid: params.bundleCid ?? null,
       appCid: params.appCid ?? null,
+      assetsBundleCids: [],
+      primaryAssetsBundleCid: null,
+      assetsHtmlEntries: [],
+      assetsBundleResolvedForAppCid: null,
       runId: params.runId,
       readOnly: params.readOnly ?? params.mode === "exec",
       webUrl: null,
@@ -3640,6 +3872,7 @@ export class SessionRegistry {
     });
     this.sessions.set(sessionId, session);
     session.owned = true;
+    await this.ensureAppAssetsBundleResolved(session);
     await this.persist();
     return {
       session: this.toSummary(session),
@@ -3651,6 +3884,7 @@ export class SessionRegistry {
     const session = this.sessions.get(sessionId);
     if (!session) return;
     if (session.status !== "active" && session.status !== "detached") return;
+    await this.ensureAppAssetsBundleResolved(session);
     if (session.toolsLoaded) return;
     if (!session.channelEndpoint && !session.mcpUrl) return;
     await this.ensureDownstreamConnected(session);
@@ -3843,6 +4077,11 @@ export class SessionRegistry {
       this.emitSessionState(session);
     }
 
+    await this.ensureAppAssetsBundleResolved(session);
+    const frameUrl = this.resolveViewFrameUrl(
+      session.sessionId,
+      resolvedViewUri ?? undefined,
+    );
     const summary = `Session ${session.sessionId} (${session.mode}, ${session.status})${session.webUrl ? ` — Web UI: ${session.webUrl}` : ""}`;
     return {
       sessionId: session.sessionId,
@@ -3850,6 +4089,7 @@ export class SessionRegistry {
       status: session.status,
       webUrl: session.webUrl,
       viewUri: resolvedViewUri,
+      ...(frameUrl ? { frameUrl } : {}),
       summary,
     };
   }
@@ -3937,10 +4177,27 @@ export class SessionRegistry {
 
     validateOfflineViewMeta(sessionId, resolvedUri, meta);
 
+    const rawAssetEntry =
+      meta && isRecord(meta.ui) ? meta.ui.assetEntry : undefined;
+    const normalizedAssetEntry = normalizeRelativeAssetPath(rawAssetEntry);
+    if (normalizedAssetEntry !== null) {
+      const idx = session.views.findIndex((v) => v.uri === resolvedUri);
+      if (idx >= 0 && session.views[idx]!.assetEntry === undefined) {
+        session.views[idx] = {
+          ...session.views[idx]!,
+          assetEntry: normalizedAssetEntry,
+        };
+      }
+    }
+
+    await this.ensureAppAssetsBundleResolved(session);
+    const frameUrl = this.resolveViewFrameUrl(sessionId, resolvedUri);
+
     return {
       sessionId,
       viewUri: resolvedUri,
       webUrl: session.webUrl,
+      ...(frameUrl ? { frameUrl } : {}),
       mimeType: htmlEntry.mimeType ?? MCP_APPS_MIME_TYPE,
       html: htmlEntry.text,
       ...(meta !== undefined ? { meta } : {}),

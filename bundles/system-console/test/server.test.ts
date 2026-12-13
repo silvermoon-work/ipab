@@ -192,6 +192,45 @@ function makeMockPort(): SystemConsoleHostPort {
         operationId?: string;
       };
       if (obj.kind === "overview") return Promise.resolve(sampleOverview());
+      if (obj.kind === "swarms") {
+        return Promise.resolve({
+          snapshotVersion: 1,
+          sampledAt: "2026-12-08T01:00:00.000Z",
+          observedAt: "2026-12-08T01:00:00.000Z",
+          items: [
+            {
+              identityKey: "local:builtin",
+              transport: "local",
+              alias: "local",
+              displayName: "local",
+              disambiguator: "本机空间",
+              url: null,
+              owner: null,
+              swarmId: "local",
+              availability: "available",
+              reachability: "not-applicable",
+              trust: "not-applicable",
+              read: "ok",
+              write: "ok",
+              lastSeq: null,
+              lastHeadCid: null,
+              observedAt: "2026-12-08T01:00:00.000Z",
+              lastSuccessAt: null,
+              lastFailureAt: null,
+              stale: false,
+              errorCode: null,
+              errorMessage: null,
+            },
+          ],
+          defaultResolution: {
+            status: "resolved",
+            source: "config",
+            rawValue: "local",
+            identityKey: "local:builtin",
+            reason: null,
+          },
+        });
+      }
       if (obj.kind === "runs") {
         return Promise.resolve({
           snapshotVersion: 2,
@@ -504,6 +543,9 @@ describe(
       expect(await service.overview(signal)).toMatchObject({
         generation: "gen-1",
       });
+      expect(await service.swarms(signal)).toMatchObject({
+        defaultResolution: { status: "resolved", identityKey: "local:builtin" },
+      });
       expect(
         await service.runs({ scope: "active", limit: 10 }, signal),
       ).toMatchObject({
@@ -713,12 +755,22 @@ describe(
           contents: Array<{ _meta?: { ui?: { assetEntry?: string } } }>;
         };
         expect(readResult.contents[0]?._meta?.ui?.assetEntry).toBe(
-          "resources/mcp/console.html",
+          "console.html",
         );
 
-        // Call all 11 domain tools
+        // Verify registered tool list contains console_swarms & console_refresh without write-config tools (TC-04)
+        const toolsList = await mcpRequest("tools/list", {}, 3);
+        const toolNames = (
+          (toolsList.result?.tools as Array<{ name: string }> | undefined) ?? []
+        ).map((t) => t.name);
+        expect(toolNames).toContain("console_swarms");
+        expect(toolNames).toContain("console_refresh");
+        expect(toolNames).not.toContain("console_set_default_swarm");
+
+        // Call all 12 domain tools
         const toolCalls: Array<[string, Record<string, unknown>]> = [
           ["console_overview", {}],
+          ["console_swarms", {}],
           ["console_runs", { scope: "active" }],
           ["console_session", { sessionId: "s1" }],
           ["console_connections", {}],
@@ -726,6 +778,11 @@ describe(
           ["console_diagnostics", {}],
           ["console_log", { runId: "r1", stream: "stdout" }],
           ["console_refresh", {}],
+          [
+            "console_refresh",
+            { identityKeys: ["hub:https://hub.example:owner1:swarm1"] },
+          ],
+          ["console_refresh", { targets: ["team"] }],
           ["console_close_preview", { sessionId: "s1", action: "save" }],
           [
             "console_close_commit",
@@ -747,6 +804,30 @@ describe(
           expect(res.result?.isError).not.toBe(true);
           expect(res.result?.structuredContent).toBeTruthy();
         }
+
+        // Reject unknown/write params on console_swarms and invalid identityKeys on console_refresh (TC-04)
+        const invalidSwarms = await mcpRequest(
+          "tools/call",
+          { name: "console_swarms", arguments: { setDefault: "team" } },
+          rpcId++,
+        );
+        expect(
+          invalidSwarms.error ?? invalidSwarms.result?.isError,
+        ).toBeTruthy();
+
+        const invalidRefresh = await mcpRequest(
+          "tools/call",
+          {
+            name: "console_refresh",
+            arguments: {
+              identityKeys: Array.from({ length: 65 }, (_, i) => `hub:${i}`),
+            },
+          },
+          rpcId++,
+        );
+        expect(
+          invalidRefresh.error ?? invalidRefresh.result?.isError,
+        ).toBeTruthy();
 
         // Reject unconfirmed close commit via schema validation
         const unconfirmed = await mcpRequest(

@@ -37,7 +37,10 @@ import { openBrowserSessionUrl } from "./daemon.js";
 import { ExplorerHost } from "./explorer-host.js";
 import { exportFsTarget } from "./fs-export.js";
 import { DaemonHubManager } from "./daemon-hub.js";
-import type { HubSwarmEntry } from "./hub-store.js";
+import {
+  readRawDefaultHubSwarmAlias,
+  type HubSwarmEntry,
+} from "./hub-store.js";
 import {
   createConsoleGrant,
   SystemConsoleHost,
@@ -899,6 +902,13 @@ export class DaemonService {
         this.sessionRegistry.closeSessionVerified(params),
       listSwarms: () => this.state.allSwarms(),
       listHubSwarms: () => this.hubManager.list(),
+      getDefaultSwarmConfig: () => {
+        const value = this.state.config({ includeSecrets: false })[
+          "swarm.default"
+        ];
+        return typeof value === "string" ? value : null;
+      },
+      readRawDefaultHubAlias: () => readRawDefaultHubSwarmAlias(stateDir),
       probeHub: (entry, signal) => this.hubManager.probe(entry, signal),
       observeStorage: async (signal) => {
         const s = await this.getStore();

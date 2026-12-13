@@ -342,9 +342,90 @@ body {
 }
 
 button:focus-visible,
-a:focus-visible {
+a:focus-visible,
+select:focus-visible {
   outline: 2px solid var(--focus);
   outline-offset: 2px;
+}
+
+.swarm-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  padding: 10px 14px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+}
+
+.swarm-bar-label {
+  font-size: 13px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.swarm-select {
+  min-width: 0;
+  max-width: 100%;
+  flex: 1 1 220px;
+  padding: 6px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface-alt);
+  color: var(--ink);
+  font-size: 13px;
+  text-overflow: ellipsis;
+}
+
+.swarm-scope-badge {
+  background: var(--ok-bg);
+  color: var(--ok-ink);
+}
+
+.global-scope-badge {
+  background: var(--surface-alt);
+  color: var(--muted);
+  border: 1px solid var(--border);
+}
+
+.notice-banner {
+  padding: 10px 14px;
+  border-radius: var(--radius);
+  border: 1px solid var(--warn);
+  background: var(--warn-bg);
+  color: var(--ink);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.alert-banner-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.swarm-scope-panel {
+  border-left: 3px solid var(--accent);
+}
+
+.swarm-detail-value {
+  overflow-wrap: anywhere;
+}
+
+.row-selected {
+  background: var(--surface-alt);
+}
+
+.scope-note {
+  margin: 0 0 10px;
+  font-size: 12px;
+  color: var(--muted);
 }
 
 .alert-banner,

@@ -18,6 +18,7 @@ import type {
   RunsResponse,
   SessionDetailResponse,
   StorageResponse,
+  SwarmsResponse,
 } from "../shared/model.js";
 
 function extractStructured<T>(result: unknown): T {
@@ -47,6 +48,8 @@ export function createMcpConsoleClient(
       extractStructured<OverviewResponse>(
         await callTool("console_overview", {}),
       ),
+    swarms: async () =>
+      extractStructured<SwarmsResponse>(await callTool("console_swarms", {})),
     runs: async (input) =>
       extractStructured<RunsResponse>(
         await callTool("console_runs", { ...input }),

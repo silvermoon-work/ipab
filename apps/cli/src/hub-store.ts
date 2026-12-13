@@ -244,6 +244,14 @@ export async function getDefaultHubSwarmAlias(
     : null;
 }
 
+export async function readRawDefaultHubSwarmAlias(
+  stateDir: string,
+): Promise<string | null> {
+  const file = await readStoreFile(stateDir);
+  const trimmed = file.defaultAlias?.trim();
+  return trimmed ? trimmed : null;
+}
+
 export async function setDefaultHubSwarmAlias(
   stateDir: string,
   alias: string | null,

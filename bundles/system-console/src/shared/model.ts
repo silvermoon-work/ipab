@@ -202,6 +202,52 @@ export interface ConnectionEntry {
   readonly errorMessage: string | null;
 }
 
+export type SwarmAvailability =
+  | "available"
+  | "stale"
+  | "unobserved"
+  | "offline"
+  | "unauthorized"
+  | "error"
+  | "unsupported";
+
+export interface SwarmCatalogEntry extends ConnectionEntry {
+  readonly displayName: string;
+  readonly disambiguator: string;
+  readonly availability: SwarmAvailability;
+}
+
+export type DefaultSwarmResolution =
+  | {
+      readonly status: "resolved";
+      readonly source: "config" | "legacy-hub-default";
+      readonly rawValue: string;
+      readonly identityKey: string;
+      readonly reason: null;
+    }
+  | {
+      readonly status: "unset";
+      readonly source: "none";
+      readonly rawValue: null;
+      readonly identityKey: "local:builtin";
+      readonly reason: string;
+    }
+  | {
+      readonly status: "invalid";
+      readonly source: "config" | "legacy-hub-default";
+      readonly rawValue: string;
+      readonly identityKey: null;
+      readonly reason: string;
+    };
+
+export interface SwarmsResponse {
+  readonly snapshotVersion: number;
+  readonly sampledAt: string;
+  readonly observedAt: string | null;
+  readonly items: readonly SwarmCatalogEntry[];
+  readonly defaultResolution: DefaultSwarmResolution;
+}
+
 export interface ConnectionsResponse {
   readonly snapshotVersion: number;
   readonly sampledAt: string;
@@ -351,6 +397,7 @@ export interface RefreshResponse {
 /** Shared transport-neutral port used by both Web UI and MCP App View. */
 export interface ConsoleClientPort {
   overview(this: void, signal?: AbortSignal): Promise<OverviewResponse>;
+  swarms(this: void, signal?: AbortSignal): Promise<SwarmsResponse>;
   runs(
     this: void,
     input: {
@@ -392,7 +439,7 @@ export interface ConsoleClientPort {
   ): Promise<LogPageResponse>;
   refresh(
     this: void,
-    input?: { targets?: string[] },
+    input?: { targets?: string[]; identityKeys?: string[] },
     signal?: AbortSignal,
   ): Promise<RefreshResponse>;
   closePreview(
@@ -422,6 +469,7 @@ export interface ConsoleClientPort {
 export interface InitialConsoleBootstrap {
   readonly config: ConsoleConfig;
   readonly overview: OverviewResponse | null;
+  readonly swarms?: SwarmsResponse | null;
   readonly error: string | null;
 }
 

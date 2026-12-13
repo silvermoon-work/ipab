@@ -7,6 +7,7 @@ import type { DatabaseSync } from "node:sqlite";
 import type { StoreRetentionObservation } from "@ipab/ipfs-store";
 import { CID } from "multiformats/cid";
 import { HostError } from "./host-error.js";
+import { LOCAL_SWARM_URL } from "./config.js";
 import {
   listHubHealthObservations,
   queryDiagnosticEvents,
@@ -14,7 +15,11 @@ import {
   type DiagnosticCursor,
   type HubHealthObservation,
 } from "./diagnostics-journal.js";
-import { listHubSwarms, type HubSwarmEntry } from "./hub-store.js";
+import {
+  listHubSwarms,
+  readRawDefaultHubSwarmAlias,
+  type HubSwarmEntry,
+} from "./hub-store.js";
 import {
   LOG_PAGE_MAX_BYTES,
   readRedactedLogPage,
@@ -138,6 +143,52 @@ export interface ConsoleConnectionEntry {
   readonly errorMessage: string | null;
 }
 
+export type SwarmAvailability =
+  | "available"
+  | "stale"
+  | "unobserved"
+  | "offline"
+  | "unauthorized"
+  | "error"
+  | "unsupported";
+
+export interface SwarmCatalogEntry extends ConsoleConnectionEntry {
+  readonly displayName: string;
+  readonly disambiguator: string;
+  readonly availability: SwarmAvailability;
+}
+
+export type DefaultSwarmResolution =
+  | {
+      readonly status: "resolved";
+      readonly source: "config" | "legacy-hub-default";
+      readonly rawValue: string;
+      readonly identityKey: string;
+      readonly reason: null;
+    }
+  | {
+      readonly status: "unset";
+      readonly source: "none";
+      readonly rawValue: null;
+      readonly identityKey: "local:builtin";
+      readonly reason: string;
+    }
+  | {
+      readonly status: "invalid";
+      readonly source: "config" | "legacy-hub-default";
+      readonly rawValue: string;
+      readonly identityKey: null;
+      readonly reason: string;
+    };
+
+export interface SwarmsResponse {
+  readonly snapshotVersion: number;
+  readonly sampledAt: string;
+  readonly observedAt: string | null;
+  readonly items: readonly SwarmCatalogEntry[];
+  readonly defaultResolution: DefaultSwarmResolution;
+}
+
 export type OwnerCategory =
   "pin" | "run-history" | "active-run" | "daemon-sync" | "builtin" | "unknown";
 
@@ -256,6 +307,8 @@ export interface SystemConsolePorts {
   }) => Promise<VerifiedSessionCloseResult>;
   readonly listSwarms: () => readonly RegisteredSwarm[];
   readonly listHubSwarms?: () => Promise<readonly HubSwarmEntry[]>;
+  readonly getDefaultSwarmConfig?: () => string | null | undefined;
+  readonly readRawDefaultHubAlias?: () => Promise<string | null>;
   readonly probeHub?: (
     entry: HubSwarmEntry,
     signal: AbortSignal,
@@ -291,6 +344,7 @@ export const CONSOLE_MAX_OPERATIONS = 200;
 
 const ALLOWED_QUERY_KINDS = new Set([
   "overview",
+  "swarms",
   "runs",
   "session",
   "connections",
@@ -611,6 +665,217 @@ export function createConsoleGrant(params: {
     ),
     generation: params.generation,
   });
+}
+
+function classifySwarmAvailability(
+  entry: ConsoleConnectionEntry,
+): SwarmAvailability {
+  if (entry.transport === "local") return "available";
+  if (entry.transport === "legacy") return "unsupported";
+  if (entry.observedAt === null) return "unobserved";
+  if (entry.reachability === "error") return "offline";
+  if (
+    entry.trust === "denied" ||
+    entry.read === "denied" ||
+    entry.trust === "error"
+  ) {
+    return "unauthorized";
+  }
+  if (entry.read === "error") return "error";
+  if (entry.stale) return "stale";
+  if (
+    entry.reachability === "ok" &&
+    entry.trust === "ok" &&
+    entry.read === "ok"
+  ) {
+    return "available";
+  }
+  if (
+    entry.reachability === "unknown" &&
+    entry.trust === "unknown" &&
+    entry.read === "unknown"
+  ) {
+    return "unobserved";
+  }
+  return "error";
+}
+
+function shortenToken(value: string, head = 8, tail = 4): string {
+  if (value.length <= head + tail + 2) return value;
+  return `${value.slice(0, head)}…${value.slice(-tail)}`;
+}
+
+function formatUrlDisplay(url: string | null): string | null {
+  if (!url) return null;
+  try {
+    const parsed = new URL(url);
+    const trimmedPath = parsed.pathname.replace(/\/+$/, "");
+    return trimmedPath ? `${parsed.host}${trimmedPath}` : parsed.host;
+  } catch {
+    return url;
+  }
+}
+
+function normalizeComparableUrl(value: string): string | null {
+  try {
+    const parsed = new URL(value);
+    const trimmedPath = parsed.pathname.replace(/\/+$/, "");
+    return `${parsed.origin}${trimmedPath}`;
+  } catch {
+    return null;
+  }
+}
+
+function toSwarmCatalogEntry(entry: ConsoleConnectionEntry): SwarmCatalogEntry {
+  const availability = classifySwarmAvailability(entry);
+  if (entry.transport === "local") {
+    return {
+      ...entry,
+      displayName: "local",
+      disambiguator: "本机空间",
+      availability,
+    };
+  }
+  if (entry.transport === "hub") {
+    const displayName =
+      entry.alias ?? formatUrlDisplay(entry.url) ?? entry.identityKey;
+    const ownerPart = entry.owner ? shortenToken(entry.owner) : "unknown-owner";
+    const idPart = entry.swarmId ? ` · ${shortenToken(entry.swarmId)}` : "";
+    const disambiguator = `${entry.url ?? entry.identityKey} (${ownerPart}${idPart})`;
+    return {
+      ...entry,
+      displayName,
+      disambiguator,
+      availability,
+    };
+  }
+  const displayName = entry.alias ?? formatUrlDisplay(entry.url) ?? "(unnamed)";
+  const disambiguator = entry.url ?? entry.identityKey;
+  return {
+    ...entry,
+    displayName,
+    disambiguator,
+    availability,
+  };
+}
+
+function resolveDefaultSwarm(
+  items: readonly SwarmCatalogEntry[],
+  source: "config" | "legacy-hub-default",
+  rawValue: string,
+): DefaultSwarmResolution {
+  if (
+    source === "config" &&
+    (rawValue === "local" || rawValue === LOCAL_SWARM_URL)
+  ) {
+    const localEntry = items.find(
+      (item) => item.identityKey === "local:builtin",
+    );
+    if (localEntry) {
+      return {
+        status: "resolved",
+        source,
+        rawValue,
+        identityKey: localEntry.identityKey,
+        reason: null,
+      };
+    }
+    return {
+      status: "invalid",
+      source,
+      rawValue,
+      identityKey: null,
+      reason: `Default Swarm "${rawValue}" could not resolve to local:builtin.`,
+    };
+  }
+
+  if (source === "legacy-hub-default") {
+    const hubMatches = items.filter(
+      (item) => item.transport === "hub" && item.alias === rawValue,
+    );
+    if (hubMatches.length === 1) {
+      return {
+        status: "resolved",
+        source,
+        rawValue,
+        identityKey: hubMatches[0]!.identityKey,
+        reason: null,
+      };
+    }
+    if (hubMatches.length > 1) {
+      return {
+        status: "invalid",
+        source,
+        rawValue,
+        identityKey: null,
+        reason: `AMBIGUOUS_DEFAULT: Legacy Hub defaultAlias "${rawValue}" matches multiple Hub Swarms.`,
+      };
+    }
+    return {
+      status: "invalid",
+      source,
+      rawValue,
+      identityKey: null,
+      reason: `Legacy Hub defaultAlias "${rawValue}" does not match any registered Hub Swarm.`,
+    };
+  }
+
+  const normalizedRawUrl = normalizeComparableUrl(rawValue);
+  if (normalizedRawUrl) {
+    const urlMatches = items.filter(
+      (item) =>
+        item.url !== null &&
+        normalizeComparableUrl(item.url) === normalizedRawUrl,
+    );
+    if (urlMatches.length === 1) {
+      return {
+        status: "resolved",
+        source,
+        rawValue,
+        identityKey: urlMatches[0]!.identityKey,
+        reason: null,
+      };
+    }
+    if (urlMatches.length > 1) {
+      return {
+        status: "invalid",
+        source,
+        rawValue,
+        identityKey: null,
+        reason: `AMBIGUOUS_DEFAULT: Default Swarm URL "${rawValue}" matches multiple registered Swarms (${urlMatches.map((m) => m.identityKey).join(", ")}).`,
+      };
+    }
+  }
+
+  const exactMatches = items.filter(
+    (item) => item.alias === rawValue || item.swarmId === rawValue,
+  );
+  if (exactMatches.length === 1) {
+    return {
+      status: "resolved",
+      source,
+      rawValue,
+      identityKey: exactMatches[0]!.identityKey,
+      reason: null,
+    };
+  }
+  if (exactMatches.length > 1) {
+    return {
+      status: "invalid",
+      source,
+      rawValue,
+      identityKey: null,
+      reason: `AMBIGUOUS_DEFAULT: Default Swarm "${rawValue}" matches multiple registered Swarms (${exactMatches.map((m) => m.identityKey).join(", ")}).`,
+    };
+  }
+
+  return {
+    status: "invalid",
+    source,
+    rawValue,
+    identityKey: null,
+    reason: `Default Swarm "${rawValue}" does not match any registered Swarm.`,
+  };
 }
 
 export class SystemConsoleHost {
@@ -1131,6 +1396,73 @@ export class SystemConsoleHost {
         };
       }
 
+      if (kind === "swarms") {
+        assertAllowedKeys(req, ["kind"], "swarms query");
+        try {
+          const conn = await this.buildConnections(sampledMs);
+          const items = conn.items.map(toSwarmCatalogEntry);
+          const rawConfig = this.ports.getDefaultSwarmConfig
+            ? this.ports.getDefaultSwarmConfig()
+            : undefined;
+          const configValue =
+            typeof rawConfig === "string" && rawConfig.trim().length > 0
+              ? rawConfig.trim()
+              : null;
+
+          let defaultResolution: DefaultSwarmResolution;
+          if (configValue !== null) {
+            defaultResolution = resolveDefaultSwarm(
+              items,
+              "config",
+              configValue,
+            );
+          } else {
+            const rawLegacy = this.ports.readRawDefaultHubAlias
+              ? await this.ports.readRawDefaultHubAlias()
+              : this.ports.listHubSwarms
+                ? null
+                : await readRawDefaultHubSwarmAlias(this.ports.stateDir);
+            const legacyValue =
+              typeof rawLegacy === "string" && rawLegacy.trim().length > 0
+                ? rawLegacy.trim()
+                : null;
+            if (legacyValue !== null) {
+              defaultResolution = resolveDefaultSwarm(
+                items,
+                "legacy-hub-default",
+                legacyValue,
+              );
+            } else {
+              defaultResolution = {
+                status: "unset",
+                source: "none",
+                rawValue: null,
+                identityKey: "local:builtin",
+                reason:
+                  "CLI default Swarm is not set; defaulting viewport to local.",
+              };
+            }
+          }
+
+          const response: SwarmsResponse = {
+            snapshotVersion,
+            sampledAt,
+            observedAt: conn.observedAt,
+            items,
+            defaultResolution,
+          };
+          return response;
+        } catch (error) {
+          if (error instanceof HostError && error.code.startsWith("CONSOLE_")) {
+            throw error;
+          }
+          throw consoleError(
+            "CONSOLE_UNAVAILABLE",
+            `Failed to read Swarm registry: ${error instanceof Error ? error.message : String(error)}`,
+          );
+        }
+      }
+
       if (kind === "runs") {
         assertAllowedKeys(
           req,
@@ -1528,17 +1860,33 @@ export class SystemConsoleHost {
       rawRequest === undefined || rawRequest === null
         ? {}
         : asPlainObject(rawRequest, "console refresh");
-    assertAllowedKeys(req, ["targets"], "console refresh");
+    assertAllowedKeys(req, ["targets", "identityKeys"], "console refresh");
+    const isNonEmptyString = (item: unknown): item is string =>
+      typeof item === "string" && item.trim().length > 0;
     const targetAliases =
       req.targets === undefined
         ? null
         : Array.isArray(req.targets) &&
-            req.targets.every((item) => typeof item === "string")
-          ? new Set(req.targets)
+            req.targets.length <= 64 &&
+            req.targets.every(isNonEmptyString)
+          ? new Set(req.targets.map((item) => item.trim()))
           : (() => {
               throw consoleError(
                 "CONSOLE_INVALID_ARGUMENT",
-                'Field "targets" must be an array of strings.',
+                'Field "targets" must be an array of up to 64 non-empty strings.',
+              );
+            })();
+    const targetIdentityKeys =
+      req.identityKeys === undefined
+        ? null
+        : Array.isArray(req.identityKeys) &&
+            req.identityKeys.length <= 64 &&
+            req.identityKeys.every(isNonEmptyString)
+          ? new Set(req.identityKeys.map((item) => item.trim()))
+          : (() => {
+              throw consoleError(
+                "CONSOLE_INVALID_ARGUMENT",
+                'Field "identityKeys" must be an array of up to 64 non-empty strings.',
               );
             })();
 
@@ -1547,9 +1895,22 @@ export class SystemConsoleHost {
       const hubs = this.ports.listHubSwarms
         ? await this.ports.listHubSwarms()
         : await listHubSwarms(this.ports.stateDir);
-      const selected = targetAliases
-        ? hubs.filter((entry) => targetAliases.has(entry.alias))
-        : hubs;
+      const selected = hubs.filter((entry) => {
+        const entryIdentityKey = `hub:${entry.url}:${entry.owner}:${entry.swarmId ?? "pending"}`;
+        if (targetIdentityKeys && targetAliases) {
+          return (
+            targetIdentityKeys.has(entryIdentityKey) ||
+            targetAliases.has(entry.alias)
+          );
+        }
+        if (targetIdentityKeys) {
+          return targetIdentityKeys.has(entryIdentityKey);
+        }
+        if (targetAliases) {
+          return targetAliases.has(entry.alias);
+        }
+        return true;
+      });
       const existingHealth =
         this.ports.listHubHealth?.(this.ports.stateDir) ??
         listHubHealthObservations(this.ports.stateDir);

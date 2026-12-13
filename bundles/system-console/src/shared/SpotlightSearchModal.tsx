@@ -7,7 +7,7 @@ import {
   type KeyboardEvent,
 } from "react";
 import { Dialog } from "radix-ui";
-import { AlertTriangle, CornerDownLeft, Search, X } from "lucide-react";
+import { AlertTriangle, LocateFixed, RefreshCw, Search, X } from "lucide-react";
 import {
   entryDisplayName,
   entryKindLabel,
@@ -278,13 +278,14 @@ export function SpotlightSearchModal({
               </Dialog.Title>
               <button
                 type="button"
-                className="btn btn-ghost btn-sm"
+                className="icon-btn"
                 aria-label="关闭搜索"
+                title="关闭搜索"
                 onClick={() => {
                   onOpenChange(false);
                 }}
               >
-                <X size={14} aria-hidden="true" />
+                <X size={15} aria-hidden="true" />
               </button>
             </div>
             <Dialog.Description className="spotlight-scope-desc">
@@ -316,13 +317,15 @@ export function SpotlightSearchModal({
               {query.length > 0 && (
                 <button
                   type="button"
-                  className="btn btn-ghost btn-sm"
+                  className="icon-btn icon-btn-sm"
+                  aria-label="清空搜索词"
+                  title="清空搜索词"
                   onClick={() => {
                     handleQueryChange("");
                     inputRef.current?.focus();
                   }}
                 >
-                  清空
+                  <X size={14} aria-hidden="true" />
                 </button>
               )}
             </div>
@@ -342,12 +345,14 @@ export function SpotlightSearchModal({
                 </span>
                 <button
                   type="button"
-                  className="btn btn-primary btn-sm"
+                  className="icon-btn icon-btn-primary"
+                  aria-label="重试"
+                  title="重试"
                   onClick={() => {
                     executeSearch(trimmedQuery);
                   }}
                 >
-                  重试
+                  <RefreshCw size={14} aria-hidden="true" />
                 </button>
               </div>
             ) : loading && matches.length === 0 ? (
@@ -364,13 +369,15 @@ export function SpotlightSearchModal({
                 </p>
                 <button
                   type="button"
-                  className="btn btn-sm"
+                  className="icon-btn"
+                  aria-label="清空关键词"
+                  title="清空关键词"
                   onClick={() => {
                     handleQueryChange("");
                     inputRef.current?.focus();
                   }}
                 >
-                  清空关键词
+                  <X size={14} aria-hidden="true" />
                 </button>
               </div>
             ) : (
@@ -513,18 +520,15 @@ export function SpotlightSearchModal({
                       />
                       <button
                         type="button"
-                        className="btn btn-sm"
+                        className="icon-btn"
+                        aria-label="定位到所在目录"
+                        title="定位到所在目录"
                         onClick={() => {
                           onOpenChange(false);
                           onLocate(activeEntry);
                         }}
                       >
-                        <CornerDownLeft
-                          size={13}
-                          aria-hidden="true"
-                          className="btn-icon"
-                        />
-                        <span>定位到所在目录</span>
+                        <LocateFixed size={15} aria-hidden="true" />
                       </button>
                     </div>
                   </div>

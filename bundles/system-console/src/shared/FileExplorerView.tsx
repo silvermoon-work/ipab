@@ -6,7 +6,7 @@ import {
   useState,
   type KeyboardEvent,
 } from "react";
-import { ArrowLeft, ChevronRight } from "lucide-react";
+import { ChevronLeft, ChevronRight, RefreshCw } from "lucide-react";
 import {
   entryDisplayName,
   parentDirPath,
@@ -536,11 +536,13 @@ export function FileExplorerView({
           {swarmCtx.selectionState === "catalog-error" ? (
             <button
               type="button"
-              className="btn btn-primary"
+              className="icon-btn icon-btn-primary"
+              aria-label="重试加载目录"
+              title="重试加载目录"
               disabled={!hasClient || swarmCtx.busy}
               onClick={() => void swarmCtx.reloadCatalog()}
             >
-              重试加载目录
+              <RefreshCw size={14} aria-hidden="true" />
             </button>
           ) : (
             <>
@@ -554,11 +556,13 @@ export function FileExplorerView({
               {selectedSwarm?.transport === "hub" && (
                 <button
                   type="button"
-                  className="btn"
+                  className="icon-btn"
+                  aria-label={swarmCtx.busy ? "探测中…" : "重试探测"}
+                  title={swarmCtx.busy ? "探测中…" : "重试探测"}
                   disabled={!hasClient || swarmCtx.busy}
                   onClick={() => void swarmCtx.retrySelectedSwarm()}
                 >
-                  {swarmCtx.busy ? "探测中…" : "重试探测"}
+                  <RefreshCw size={14} aria-hidden="true" />
                 </button>
               )}
             </>
@@ -612,13 +616,14 @@ export function FileExplorerView({
       <div className="explorer-pathbar">
         <button
           type="button"
-          className="btn btn-ghost btn-sm"
+          className="icon-btn"
+          aria-label="返回上级"
+          title="返回上级"
           disabled={!canGoUp}
           onClick={goUp}
           data-testid="explorer-up-btn"
         >
-          <ArrowLeft size={14} aria-hidden="true" className="btn-icon" />
-          <span>返回上级</span>
+          <ChevronLeft size={16} aria-hidden="true" />
         </button>
 
         <nav className="explorer-breadcrumbs" aria-label="目录路径">
@@ -687,10 +692,12 @@ export function FileExplorerView({
                 </span>
                 <button
                   type="button"
-                  className="btn btn-primary btn-sm"
+                  className="icon-btn icon-btn-primary"
+                  aria-label="重试"
+                  title="重试"
                   onClick={explorer.retryLs}
                 >
-                  重试
+                  <RefreshCw size={14} aria-hidden="true" />
                 </button>
               </div>
             ) : !explorer.listLoading &&
@@ -701,10 +708,12 @@ export function FileExplorerView({
                 {canGoUp && (
                   <button
                     type="button"
-                    className="btn btn-ghost btn-sm"
+                    className="icon-btn"
+                    aria-label="返回上级"
+                    title="返回上级"
                     onClick={goUp}
                   >
-                    返回上级
+                    <ChevronLeft size={16} aria-hidden="true" />
                   </button>
                 )}
               </div>
@@ -771,6 +780,7 @@ export function FileExplorerView({
                             className="finder-row-enter"
                             data-testid="finder-row-enter"
                             aria-label={`进入 ${displayName}`}
+                            title={`进入 ${displayName}`}
                             onClick={(event) => {
                               event.stopPropagation();
                               explorer.navigate(entry.path);

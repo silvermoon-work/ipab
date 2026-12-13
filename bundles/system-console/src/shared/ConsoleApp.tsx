@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { RefreshCw, X } from "lucide-react";
 import {
   isGlobalConsoleTab,
   safeLoopbackHref,
@@ -400,11 +401,13 @@ function ConsoleAppInner({
             </span>
             <button
               type="button"
-              className="btn btn-primary"
+              className="icon-btn icon-btn-primary"
+              aria-label="重试加载目录"
+              title="重试加载目录"
               disabled={!client || swarmCtx.busy}
               onClick={() => void swarmCtx.reloadCatalog()}
             >
-              重试加载目录
+              <RefreshCw size={14} aria-hidden="true" />
             </button>
           </div>
         )}
@@ -443,10 +446,12 @@ function ConsoleAppInner({
               </span>
               <button
                 type="button"
-                className="btn btn-ghost"
+                className="icon-btn"
+                aria-label="关闭提示"
+                title="关闭提示"
                 onClick={swarmCtx.dismissNotice}
               >
-                关闭提示
+                <X size={14} aria-hidden="true" />
               </button>
             </div>
           )}
@@ -458,10 +463,12 @@ function ConsoleAppInner({
               <span>{swarmCtx.selectionNotice}</span>
               <button
                 type="button"
-                className="btn btn-ghost"
+                className="icon-btn"
+                aria-label="关闭提示"
+                title="关闭提示"
                 onClick={swarmCtx.dismissNotice}
               >
-                关闭提示
+                <X size={14} aria-hidden="true" />
               </button>
             </div>
           )}
@@ -494,12 +501,14 @@ function ConsoleAppInner({
               </span>
               <button
                 type="button"
-                className="btn btn-ghost"
+                className="icon-btn"
+                aria-label="Dismiss"
+                title="Dismiss"
                 onClick={() => {
                   setLastCloseOp(null);
                 }}
               >
-                Dismiss
+                <X size={14} aria-hidden="true" />
               </button>
             </div>
             <p className="op-detail">
@@ -733,12 +742,14 @@ function ConsoleAppInner({
                       <h3>Session {selectedSession.session.sessionId}</h3>
                       <button
                         type="button"
-                        className="btn btn-ghost"
+                        className="icon-btn"
+                        aria-label="Close panel"
+                        title="Close panel"
                         onClick={() => {
                           setSelectedSession(null);
                         }}
                       >
-                        Close panel
+                        <X size={14} aria-hidden="true" />
                       </button>
                     </header>
                     <p className="mono">
@@ -856,12 +867,14 @@ function ConsoleAppInner({
                         )}
                         <button
                           type="button"
-                          className="btn btn-ghost"
+                          className="icon-btn"
+                          aria-label="Close logs"
+                          title="Close logs"
                           onClick={() => {
                             setSelectedLog(null);
                           }}
                         >
-                          Close logs
+                          <X size={14} aria-hidden="true" />
                         </button>
                       </div>
                     </header>

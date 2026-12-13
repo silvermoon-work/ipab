@@ -1,12 +1,13 @@
 import { useEffect } from "react";
 import {
   AlertTriangle,
-  ArrowLeft,
+  ChevronLeft,
   FileText,
   Folder,
   FolderOpen,
   HelpCircle,
   Package,
+  RefreshCw,
 } from "lucide-react";
 import {
   entryDisplayName,
@@ -140,11 +141,12 @@ export function FileInspector({
         <div className="inspector-narrow-bar">
           <button
             type="button"
-            className="btn btn-ghost btn-sm"
+            className="icon-btn"
+            aria-label="返回列表"
+            title="返回列表"
             onClick={onCloseNarrow}
           >
-            <ArrowLeft size={14} aria-hidden="true" className="btn-icon" />
-            <span>返回列表</span>
+            <ChevronLeft size={16} aria-hidden="true" />
           </button>
         </div>
       )}
@@ -196,13 +198,14 @@ export function FileInspector({
         {effectiveEntry.kind === "bundle" && effectiveEntry.available && (
           <button
             type="button"
-            className="btn"
+            className="icon-btn"
+            aria-label="进入内部文件"
+            title="进入内部文件"
             onClick={() => {
               onEnterBundle(effectiveEntry.path);
             }}
           >
-            <FolderOpen size={14} aria-hidden="true" className="btn-icon" />
-            <span>进入内部文件</span>
+            <FolderOpen size={15} aria-hidden="true" />
           </button>
         )}
       </div>
@@ -227,10 +230,12 @@ export function FileInspector({
           </span>
           <button
             type="button"
-            className="btn btn-ghost btn-sm"
+            className="icon-btn"
+            aria-label="重试"
+            title="重试"
             onClick={onRetryStat}
           >
-            重试
+            <RefreshCw size={14} aria-hidden="true" />
           </button>
         </div>
       )}

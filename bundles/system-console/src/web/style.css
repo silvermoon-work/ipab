@@ -385,6 +385,55 @@ tr[tabindex="0"]:focus-visible {
   font-size: 12px;
 }
 
+.icon-btn {
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--muted);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  cursor: pointer;
+  transition:
+    background-color 120ms ease,
+    color 120ms ease,
+    transform 80ms ease;
+}
+
+.icon-btn:hover:not(:disabled) {
+  background: var(--surface-alt);
+  color: var(--ink);
+}
+
+.icon-btn:active:not(:disabled) {
+  transform: scale(0.94);
+}
+
+.icon-btn:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+.icon-btn-sm {
+  width: 24px;
+  height: 24px;
+  border-radius: 5px;
+}
+
+.icon-btn-primary {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.icon-btn-primary:hover:not(:disabled) {
+  background: var(--accent);
+  color: var(--accent-ink);
+}
+
 .btn-icon,
 .badge-icon,
 .entry-icon {
@@ -1162,23 +1211,24 @@ tr[tabindex="0"]:focus-visible {
 
 .inspector-actions {
   display: flex;
-  flex-direction: column;
-  gap: 6px;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
 }
 
-.inspector-actions .btn {
-  justify-content: center;
-  width: 100%;
+.spotlight-preview .inspector-actions {
+  justify-content: flex-start;
 }
 
 /* Copy Content Link */
 .copy-link-block {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
+  display: contents;
 }
 
 .copy-status {
+  flex: 1 0 100%;
+  width: 100%;
   font-size: 12px;
   padding: 6px 8px;
   border-radius: var(--radius);
@@ -1210,6 +1260,8 @@ tr[tabindex="0"]:focus-visible {
 }
 
 .copy-unavailable-hint {
+  flex: 1 0 100%;
+  width: 100%;
   margin: 0;
   font-size: 11px;
   color: var(--warn);

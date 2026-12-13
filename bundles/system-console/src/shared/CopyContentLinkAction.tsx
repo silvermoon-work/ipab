@@ -71,16 +71,17 @@ export function CopyContentLinkAction({
     <div className="copy-link-block">
       <button
         type="button"
-        className={compact ? "btn btn-primary btn-sm" : "btn btn-primary"}
+        className="icon-btn icon-btn-primary"
+        aria-label="复制 CID 内容链接"
+        title="复制 CID 内容链接"
         disabled={!link}
         onClick={() => void handleCopy()}
       >
         {state.kind === "copied" ? (
-          <Check size={14} aria-hidden="true" className="btn-icon" />
+          <Check size={compact ? 14 : 15} aria-hidden="true" />
         ) : (
-          <Copy size={14} aria-hidden="true" className="btn-icon" />
+          <Copy size={compact ? 14 : 15} aria-hidden="true" />
         )}
-        <span>复制 CID 内容链接</span>
       </button>
 
       {state.kind === "copied" && (

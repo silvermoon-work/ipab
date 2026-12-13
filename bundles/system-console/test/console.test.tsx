@@ -23,6 +23,10 @@ function setReactInputValue(el: HTMLInputElement, val: string): void {
   el.dispatchEvent(new Event("input", { bubbles: true }));
 }
 
+function buttonLabel(button: Element): string {
+  return (button.getAttribute("aria-label") ?? button.textContent).trim();
+}
+
 function openSwarmProfileMenu(container: HTMLElement): void {
   const trigger = container.querySelector<HTMLButtonElement>(
     '[data-testid="swarm-profile-trigger"]',
@@ -659,7 +663,7 @@ describe("System Console UI & dual adapters (mock)", { tags: ["mock"] }, () => {
       expect(container.textContent).toContain("savedConfirmed=true");
       await act(async () => {
         buttons()
-          .find((b) => b.textContent === "Dismiss")!
+          .find((b) => buttonLabel(b) === "Dismiss")!
           .click();
         await Promise.resolve();
       });
@@ -670,7 +674,7 @@ describe("System Console UI & dual adapters (mock)", { tags: ["mock"] }, () => {
       expect(container.textContent).toContain("reach:not-applicable");
       await act(async () => {
         buttons()
-          .find((b) => b.textContent === "Probe Hubs")!
+          .find((b) => buttonLabel(b) === "Probe Hubs")!
           .click();
         await Promise.resolve();
       });
@@ -699,7 +703,7 @@ describe("System Console UI & dual adapters (mock)", { tags: ["mock"] }, () => {
       );
       await act(async () => {
         buttons()
-          .find((b) => b.textContent === "Refresh")!
+          .find((b) => buttonLabel(b) === "Refresh")!
           .click();
         await Promise.resolve();
       });
@@ -894,7 +898,7 @@ describe("System Console UI & dual adapters (mock)", { tags: ["mock"] }, () => {
       expect(container.textContent).toContain("log failed");
       await act(async () => {
         buttons()
-          .find((b) => b.textContent === "Close logs")!
+          .find((b) => buttonLabel(b) === "Close logs")!
           .click();
         await Promise.resolve();
       });
@@ -971,7 +975,7 @@ describe("System Console UI & dual adapters (mock)", { tags: ["mock"] }, () => {
 
       await act(async () => {
         buttons()
-          .find((b) => b.textContent === "Close panel")!
+          .find((b) => buttonLabel(b) === "Close panel")!
           .click();
         await Promise.resolve();
       });
@@ -1027,7 +1031,7 @@ describe("System Console UI & dual adapters (mock)", { tags: ["mock"] }, () => {
       );
       await act(async () => {
         buttons()
-          .find((b) => b.textContent === "Probe Hubs")!
+          .find((b) => buttonLabel(b) === "Probe Hubs")!
           .click();
         await Promise.resolve();
       });
@@ -1710,7 +1714,7 @@ describe(
           "CLI default Swarm is not set.",
         );
         const dismissNoticeBtn = [...c1.querySelectorAll("button")].find((b) =>
-          b.textContent.includes("关闭提示"),
+          buttonLabel(b).includes("关闭提示"),
         )!;
         await act(async () => {
           dismissNoticeBtn.click();
@@ -1794,7 +1798,7 @@ describe(
         expect(c3.textContent).toContain("registry corrupt");
         expect(getSwarmProfileTriggerText(c3)).toContain("未选择空间");
         const retryBtn = [...c3.querySelectorAll("button")].find((b) =>
-          b.textContent.includes("重试加载目录"),
+          buttonLabel(b).includes("重试加载目录"),
         )!;
         await act(async () => {
           retryBtn.click();
@@ -1869,7 +1873,7 @@ describe(
             }),
           );
           const refreshBtn = [...vp1.querySelectorAll("button")].find(
-            (b) => b.textContent === "Refresh",
+            (b) => buttonLabel(b) === "Refresh",
           )!;
           await act(async () => {
             refreshBtn.click();
@@ -2376,7 +2380,7 @@ describe(
         );
         const refreshBtn = () =>
           [...container.querySelectorAll("button")].find(
-            (b) => b.textContent === "Refresh",
+            (b) => buttonLabel(b) === "Refresh",
           )!;
         await act(async () => {
           refreshBtn().click();
@@ -2787,7 +2791,7 @@ describe(
         // Return to Files via "返回 Files" -> preserves projects/alpha & design-kit selection
         await act(async () => {
           [...container.querySelectorAll("button")]
-            .find((b) => b.textContent.includes("返回 Files"))!
+            .find((b) => buttonLabel(b).includes("返回 Files"))!
             .click();
           await flush();
         });
@@ -3110,12 +3114,12 @@ describe(
         expect(inspectorText).toContain("Personal markdown notes");
         expect(inspectorText).toContain("bafynotesappcid1234567890");
 
-        // Enter via Inspector "进入内部文件" button
+        // Enter via Inspector "进入内部文件" icon button
         const viewInternalBtn = [
           ...container.querySelectorAll<HTMLButtonElement>(
             '[data-testid="file-inspector"] button',
           ),
-        ].find((b) => b.textContent.includes("进入内部文件"))!;
+        ].find((b) => buttonLabel(b).includes("进入内部文件"))!;
         await act(async () => {
           viewInternalBtn.click();
           await flush();
@@ -3234,15 +3238,16 @@ describe(
         expect(inspector.textContent).toContain("Complete guide");
         expect(inspector.textContent).toContain("bafyguide1");
         expect(inspector.textContent).toContain("ipfs://bafyguide1");
-        expect(inspector.textContent).toContain("复制 CID 内容链接");
-        expect(inspector.textContent).toContain("进入内部文件");
+        const inspectorBtnLabels = () =>
+          [...inspector.querySelectorAll("button")].map((b) => buttonLabel(b));
+        expect(inspectorBtnLabels()).toContain("复制 CID 内容链接");
+        expect(inspectorBtnLabels()).toContain("进入内部文件");
 
         // Strictly no non-goal buttons
-        const btnTexts = [...inspector.querySelectorAll("button")].map(
-          (b) => b.textContent,
-        );
         for (const forbidden of ["打开应用", "编辑", "发布", "删除"]) {
-          expect(btnTexts.some((t) => t.includes(forbidden))).toBe(false);
+          expect(inspectorBtnLabels().some((t) => t.includes(forbidden))).toBe(
+            false,
+          );
         }
 
         // Select plain file -> no "进入内部文件"
@@ -3254,7 +3259,7 @@ describe(
           ).click();
           await flush();
         });
-        expect(inspector.textContent).not.toContain("进入内部文件");
+        expect(inspectorBtnLabels()).not.toContain("进入内部文件");
 
         // Narrow viewport <= 760px -> drawer with "返回列表" & Escape
         Object.defineProperty(window, "innerWidth", {
@@ -3265,7 +3270,7 @@ describe(
           window.dispatchEvent(new Event("resize"));
           await flush();
         });
-        expect(inspector.textContent).toContain("返回列表");
+        expect(inspectorBtnLabels()).toContain("返回列表");
         await act(async () => {
           window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
           await flush();
@@ -3465,7 +3470,7 @@ describe(
         // Copy CID link directly inside Spotlight
         const copyBtn = [
           ...preview().querySelectorAll<HTMLButtonElement>("button"),
-        ].find((b) => b.textContent.includes("复制 CID 内容链接"))!;
+        ].find((b) => buttonLabel(b).includes("复制 CID 内容链接"))!;
         await act(async () => {
           copyBtn.click();
           await flush();
@@ -3517,7 +3522,7 @@ describe(
           ...document.querySelectorAll<HTMLButtonElement>(
             '[data-testid="spotlight-preview"] button',
           ),
-        ].find((b) => b.textContent.includes("定位到所在目录"))!;
+        ].find((b) => buttonLabel(b).includes("定位到所在目录"))!;
         await act(async () => {
           locateBtn.click();
           await flush();
@@ -3622,7 +3627,7 @@ describe(
           ...container.querySelectorAll<HTMLButtonElement>(
             '[data-testid="file-inspector"] button',
           ),
-        ].find((b) => b.textContent.includes("复制 CID 内容链接"))!;
+        ].find((b) => buttonLabel(b).includes("复制 CID 内容链接"))!;
         await act(async () => {
           copyBtn.click();
           await flush();
@@ -3722,7 +3727,7 @@ describe(
 
         // Retry fsLs -> loads truncated page 1 (TC-19)
         const retryLsBtn = [...container.querySelectorAll("button")].find(
-          (b) => b.textContent === "重试",
+          (b) => buttonLabel(b) === "重试",
         )!;
         await act(async () => {
           retryLsBtn.click();
@@ -3767,7 +3772,7 @@ describe(
         expect(inspector.textContent).toContain("stat failed");
         expect(inspector.textContent).toContain("记录存在 · 内容暂不可用");
         const retryStatBtn = [...inspector.querySelectorAll("button")].find(
-          (b) => b.textContent === "重试",
+          (b) => buttonLabel(b) === "重试",
         )!;
         await act(async () => {
           retryStatBtn.click();
@@ -3874,7 +3879,7 @@ describe(
 
         // Retry search -> truncated + unavailable preview (TC-19 & TC-20)
         const retrySearchBtn = [...modal.querySelectorAll("button")].find(
-          (b) => b.textContent === "重试",
+          (b) => buttonLabel(b) === "重试",
         )!;
         await act(async () => {
           retrySearchBtn.click();
@@ -3905,7 +3910,7 @@ describe(
         ).toContain("没有匹配结果");
         expect(modal.textContent).not.toContain("此目录没有内容");
         const clearBtn = [...modal.querySelectorAll("button")].find(
-          (b) => b.textContent === "清空关键词",
+          (b) => buttonLabel(b) === "清空关键词",
         )!;
         await act(async () => {
           clearBtn.click();
@@ -4373,7 +4378,7 @@ describe(
           await flush();
         });
         const inlineClear = [...modal.querySelectorAll("button")].find(
-          (b) => b.textContent === "清空",
+          (b) => buttonLabel(b) === "清空搜索词",
         )!;
         await act(async () => {
           inlineClear.click();
@@ -4407,7 +4412,7 @@ describe(
         await selectSwarmViaMenu(container, "hub:offline");
         expect(container.textContent).toContain("connect refused");
         const retryProbeBtn = [...container.querySelectorAll("button")].find(
-          (b) => b.textContent.includes("重试探测"),
+          (b) => buttonLabel(b).includes("重试探测"),
         )!;
         await act(async () => {
           retryProbeBtn.click();
@@ -4568,7 +4573,7 @@ describe(
           ...container.querySelectorAll<HTMLButtonElement>(
             ".explorer-blocked button",
           ),
-        ].find((b) => b.textContent.includes("重试加载目录"))!;
+        ].find((b) => buttonLabel(b).includes("重试加载目录"))!;
         await act(async () => {
           retryCatBtn.click();
           await flush();
@@ -4597,7 +4602,7 @@ describe(
         )!;
         expect(inspector.textContent).toContain("无可用 CID");
         const backBtn = [...inspector.querySelectorAll("button")].find((b) =>
-          b.textContent.includes("返回列表"),
+          buttonLabel(b).includes("返回列表"),
         )!;
         await act(async () => {
           backBtn.click();

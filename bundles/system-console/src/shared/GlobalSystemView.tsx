@@ -1,5 +1,5 @@
 import type { ReactNode } from "react";
-import { ArrowLeft } from "lucide-react";
+import { ChevronLeft, RefreshCw } from "lucide-react";
 import {
   formatBytes,
   shortCid,
@@ -95,11 +95,12 @@ export function GlobalSystemView({
           <div className="badge-row">
             <button
               type="button"
-              className="btn btn-ghost btn-sm"
+              className="icon-btn"
+              aria-label="返回 Files"
+              title="返回 Files"
               onClick={onBackToFiles}
             >
-              <ArrowLeft size={14} aria-hidden="true" className="btn-icon" />
-              <span>返回 Files</span>
+              <ChevronLeft size={16} aria-hidden="true" />
             </button>
             <span className="badge global-scope-badge">
               本机全局范围（不受当前 Swarm 过滤）
@@ -114,15 +115,25 @@ export function GlobalSystemView({
           <div className="bar-actions">
             <button
               type="button"
-              className="btn btn-primary btn-sm"
+              className="icon-btn icon-btn-primary"
+              aria-label={
+                busy
+                  ? "Refreshing…"
+                  : tab === "connections"
+                    ? "Probe Hubs"
+                    : "Refresh"
+              }
+              title={
+                busy
+                  ? "Refreshing…"
+                  : tab === "connections"
+                    ? "Probe Hubs"
+                    : "Refresh"
+              }
               disabled={!hasClient || busy}
               onClick={onManualRefresh}
             >
-              {busy
-                ? "Refreshing…"
-                : tab === "connections"
-                  ? "Probe Hubs"
-                  : "Refresh"}
+              <RefreshCw size={14} aria-hidden="true" />
             </button>
           </div>
         </div>

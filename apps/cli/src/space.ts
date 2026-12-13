@@ -14,7 +14,12 @@ import { appDescription, appSchemaCid } from "./app-definition.js";
 import { readSupportedSchemas } from "./supported-schemas.js";
 export { appSchema, appSchemaCid } from "./app-definition.js";
 import { CHUNK_BYTES, relativePath } from "./space-path.js";
-export { CHUNK_BYTES, relativePath } from "./space-path.js";
+export {
+  CHUNK_BYTES,
+  EMPTY_UNIXFS_DIRECTORY_CID,
+  relativePath,
+  visibleOutputCid,
+} from "./space-path.js";
 export const OUTPUT_BYTES = 64 * 1024 * 1024;
 export const MAX_PATHS = 4096;
 

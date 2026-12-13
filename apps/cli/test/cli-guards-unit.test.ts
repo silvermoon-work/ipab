@@ -18,9 +18,11 @@ import { appTemplate, renderTemplate } from "../src/app-templates.js";
 import { builtinTemplateSchema } from "../src/template-definition.js";
 import {
   CHUNK_BYTES,
+  EMPTY_UNIXFS_DIRECTORY_CID,
   MAX_PATHS,
   OutputSpace,
   deriveBundle,
+  visibleOutputCid,
 } from "../src/space.js";
 import { Ownership } from "../src/history.js";
 import { State } from "../src/state.js";
@@ -324,6 +326,15 @@ describe(
       await expect(emptyOpen.finalize()).rejects.toThrow(
         "without submitting a Bundle result",
       );
+
+      // Ordinary empty OutputSpace produces the canonical empty UnixFS directory CID
+      // which visibleOutputCid hides for display while preserving real output CIDs.
+      const emptySpace = new OutputSpace(store, owner, "s-empty-space");
+      const emptyDirCid = await emptySpace.finalize();
+      expect(emptyDirCid).toBe(EMPTY_UNIXFS_DIRECTORY_CID);
+      expect(visibleOutputCid(emptyDirCid)).toBeNull();
+      expect(visibleOutputCid(null)).toBeNull();
+      expect(visibleOutputCid(cid)).toBe(cid);
     });
   },
 );

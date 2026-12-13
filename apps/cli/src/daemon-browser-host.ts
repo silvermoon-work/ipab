@@ -15,6 +15,7 @@ import {
   handleStaticAssetRequest,
   STATIC_ASSET_ROUTE_PREFIX,
 } from "./daemon-static-assets.js";
+import { EMPTY_UNIXFS_DIRECTORY_CID, visibleOutputCid } from "./space-path.js";
 
 export const UI_SESSION_COOKIE_NAME = "ipab_ui_session" as const;
 export const UI_RPC_HEADER_NAME = "x-ipab-ui-rpc" as const;
@@ -301,6 +302,7 @@ export function renderBrowserHostHtml(params: BrowserHostPageParams): string {
   const frameClass = params.prefersBorder ? "app-frame bordered" : "app-frame";
   const isTerminal =
     isSessionTerminal(params.status) || params.status === "disconnected";
+  const displayOutputCid = visibleOutputCid(params.outputCid);
   const initialBannerText = isTerminal
     ? params.status === "disconnected"
       ? "Session connection lost; the App may still be running. Inspect the session before cleanup."
@@ -308,11 +310,9 @@ export function renderBrowserHostHtml(params: BrowserHostPageParams): string {
         ? "Session interrupted; App failure was not confirmed."
         : params.status === "crashed"
           ? `Session ended with error: ${params.error ?? "App process exited unexpectedly."}`
-          : params.saved && params.outputCid
-            ? `Session finished (saved: ${params.outputCid}).`
-            : params.outputCid
-              ? `Session finished (output: ${params.outputCid}).`
-              : "Session finished."
+          : displayOutputCid
+            ? `Session finished (outputCid: ${displayOutputCid}).`
+            : "Session finished."
     : "";
   const activeFramePath = params.activeViewUri
     ? (params.viewFramePaths?.[params.activeViewUri] ?? null)
@@ -341,6 +341,7 @@ export function renderBrowserHostHtml(params: BrowserHostPageParams): string {
     closeUrl,
     viewUrl,
     viewToken: params.viewToken,
+    emptyOutputCid: EMPTY_UNIXFS_DIRECTORY_CID,
     protocolVersion: MCP_APPS_PROTOCOL_VERSION,
     views: params.views.map((v) => {
       const framePath = params.viewFramePaths?.[v.uri] ?? null;
@@ -752,10 +753,8 @@ export function renderBrowserHostHtml(params: BrowserHostPageParams): string {
           showBanner("Session interrupted; App failure was not confirmed.", false);
         } else if (payload.status === "crashed") {
           showBanner("Session ended with error: " + (payload.error || "App process exited unexpectedly."), true);
-        } else if (payload.saved && payload.outputCid) {
-          showBanner("Session finished (saved: " + payload.outputCid + ").", false);
-        } else if (payload.outputCid) {
-          showBanner("Session finished (output: " + payload.outputCid + ").", false);
+        } else if (payload.outputCid && payload.outputCid !== config.emptyOutputCid) {
+          showBanner("Session finished (outputCid: " + payload.outputCid + ").", false);
         } else {
           showBanner("Session finished.", false);
         }

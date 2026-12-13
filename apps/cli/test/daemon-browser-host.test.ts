@@ -34,6 +34,7 @@ import {
 import { serveDaemon, type DaemonClientEndpointInfo } from "../src/daemon.js";
 import { runDaemonOpenSession } from "../src/cli-daemon.js";
 import { LOCAL_SWARM_URL } from "../src/config.js";
+import { EMPTY_UNIXFS_DIRECTORY_CID } from "../src/space-path.js";
 import { FAKE_APP_CID, FAKE_BUNDLE_CID } from "./daemon-mcp-harness.js";
 
 function createInMemoryChannelPair(name = "ipab.mcp"): {
@@ -1928,6 +1929,40 @@ describe(
       expect(defaultCsp).not.toContain("unsafe-eval");
       expect(defaultCsp).not.toMatch(/script-src[^;]*blob:/);
       expect(defaultCsp).not.toMatch(/frame-src[^;]*blob:/);
+
+      const finishedEmptyHtml = renderBrowserHostHtml({
+        sessionId: "sess-empty",
+        nonce: "test-nonce",
+        viewToken: "test-view-token",
+        mode: "exec",
+        status: "finished",
+        target: null,
+        views: [],
+        activeViewUri: null,
+        saved: false,
+        outputCid: EMPTY_UNIXFS_DIRECTORY_CID,
+      });
+      expect(finishedEmptyHtml).toContain(
+        '<div id="status-banner" class="status-banner visible" role="status">Session finished.</div>',
+      );
+      expect(finishedEmptyHtml).not.toContain("(saved:");
+
+      const finishedOutputHtml = renderBrowserHostHtml({
+        sessionId: "sess-output",
+        nonce: "test-nonce",
+        viewToken: "test-view-token",
+        mode: "exec",
+        status: "finished",
+        target: null,
+        views: [],
+        activeViewUri: null,
+        saved: false,
+        outputCid: FAKE_BUNDLE_CID,
+      });
+      expect(finishedOutputHtml).toContain(
+        `<div id="status-banner" class="status-banner visible" role="status">Session finished (outputCid: ${FAKE_BUNDLE_CID}).</div>`,
+      );
+      expect(finishedOutputHtml).not.toContain("(saved:");
 
       const html = renderBrowserHostHtml({
         sessionId: "sess-embedded",

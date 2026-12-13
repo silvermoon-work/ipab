@@ -21,6 +21,7 @@ import {
   type SessionRegistry,
 } from "../src/daemon-session-registry.js";
 import { HostError } from "../src/host-error.js";
+import { EMPTY_UNIXFS_DIRECTORY_CID } from "../src/space-path.js";
 
 const activeControllers: SessionHostController[] = [];
 const activeClosers: Array<() => Promise<void>> = [];
@@ -1543,8 +1544,44 @@ describe("daemon-mcp dispatchTool branch coverage", { tags: ["unit"] }, () => {
     const closed = await server.dispatchTool("session_close", {
       sessionId: "s-ro",
     });
-    expect((closed.content[0] as { text: string }).text).toContain(
-      "outputCid=none",
+    expect((closed.content[0] as { text: string }).text).toBe(
+      "Closed session s-ro.",
+    );
+
+    vi.spyOn(
+      emptyStub.backend.sessionRegistry,
+      "closeSession",
+    ).mockResolvedValueOnce({
+      sessionId: "s-exec-empty",
+      status: "finished",
+      saved: false,
+      outputCid: EMPTY_UNIXFS_DIRECTORY_CID,
+    });
+    const closedEmptyExec = await server.dispatchTool("session_close", {
+      sessionId: "s-exec-empty",
+    });
+    expect((closedEmptyExec.content[0] as { text: string }).text).toBe(
+      "Closed session s-exec-empty.",
+    );
+    expect(closedEmptyExec.structuredContent).toMatchObject({
+      sessionId: "s-exec-empty",
+      outputCid: EMPTY_UNIXFS_DIRECTORY_CID,
+    });
+
+    vi.spyOn(
+      emptyStub.backend.sessionRegistry,
+      "closeSession",
+    ).mockResolvedValueOnce({
+      sessionId: "s-exec-out",
+      status: "finished",
+      saved: false,
+      outputCid: "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi",
+    });
+    const closedWithOutput = await server.dispatchTool("session_close", {
+      sessionId: "s-exec-out",
+    });
+    expect((closedWithOutput.content[0] as { text: string }).text).toBe(
+      "Closed session s-exec-out (outputCid=bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi).",
     );
 
     // Non-array fallbacks & displayVal(number)

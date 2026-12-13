@@ -27,6 +27,7 @@ import {
   type SessionStatus,
 } from "./daemon-session-registry.js";
 import { HostError } from "./host-error.js";
+import { visibleOutputCid } from "./space-path.js";
 
 export const MAX_MCP_BODY_BYTES = 16 * 1024 * 1024;
 
@@ -1876,8 +1877,11 @@ export class DaemonMcpServer {
           ...(save !== undefined ? { save } : {}),
           ...(publishTarget !== undefined ? { publishTarget } : {}),
         });
+        const displayOutputCid = visibleOutputCid(closed.outputCid);
         return okResult(
-          `Closed session ${closed.sessionId} (saved=${String(closed.saved)}, outputCid=${closed.outputCid ?? "none"}).`,
+          displayOutputCid
+            ? `Closed session ${closed.sessionId} (outputCid=${displayOutputCid}).`
+            : `Closed session ${closed.sessionId}.`,
           {
             sessionId: closed.sessionId,
             status: closed.status,

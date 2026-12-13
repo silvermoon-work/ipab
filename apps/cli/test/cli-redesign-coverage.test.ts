@@ -2094,7 +2094,8 @@ describe(
             "--discard",
           ]);
           expect(closeRes.code, closeRes.err).toBe(0);
-          expect(closeRes.out).toContain("Closed session");
+          expect(closeRes.out.trim()).toBe(`Closed session ${sid}.`);
+          expect(closeRes.out).not.toContain("saved:");
 
           const killAgain = await cli(harness.stateDir, [
             "session",

@@ -28,6 +28,7 @@ import {
 } from "./config.js";
 import { getDefaultHubSwarmAlias } from "./hub-store.js";
 import { HostError, object, syntax } from "./host-error.js";
+import { visibleOutputCid } from "./space-path.js";
 import { exactCid, State, type Association, type RunRecord } from "./state.js";
 import type {
   inspectSwarmStatus,
@@ -3476,11 +3477,12 @@ async function performCli(
           ...(save !== undefined ? { save } : {}),
           ...(publishTarget !== undefined ? { publishTarget } : {}),
         });
+        const displayOutputCid = visibleOutputCid(result.outputCid);
         emit(
           result,
-          result.outputCid
-            ? `Closed session ${result.sessionId} (saved: ${String(result.saved)}, outputCid: ${result.outputCid}).`
-            : `Closed session ${result.sessionId} (saved: ${String(result.saved)}).`,
+          displayOutputCid
+            ? `Closed session ${result.sessionId} (outputCid: ${displayOutputCid}).`
+            : `Closed session ${result.sessionId}.`,
         );
         break;
       }
@@ -3731,10 +3733,11 @@ async function performCli(
             io.err(`Error: ${waited.error}`);
             return waited.exitCode;
           }
+          const displayOutputCid = visibleOutputCid(waited.outputCid);
           emit(
             finalPayload,
-            waited.outputCid
-              ? `Session ${waited.sessionId} ${waited.status} (outputCid: ${waited.outputCid}).`
+            displayOutputCid
+              ? `Session ${waited.sessionId} ${waited.status} (outputCid: ${displayOutputCid}).`
               : `Session ${waited.sessionId} ${waited.status}.`,
           );
           return waited.exitCode;
@@ -3803,10 +3806,11 @@ async function performCli(
           io.err(`Error: ${waited.error}`);
           return waited.exitCode;
         }
+        const displayOutputCid = visibleOutputCid(waited.outputCid);
         emit(
           finalPayload,
-          waited.outputCid
-            ? `Session ${waited.sessionId} ${waited.status} (outputCid: ${waited.outputCid}).`
+          displayOutputCid
+            ? `Session ${waited.sessionId} ${waited.status} (outputCid: ${displayOutputCid}).`
             : `Session ${waited.sessionId} ${waited.status}.`,
         );
         return waited.exitCode;

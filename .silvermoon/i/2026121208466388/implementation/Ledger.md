@@ -1,23 +1,91 @@
 # 实现记录（Ledger）
 
-> 本文件是 `implementation`
-> 阶段的主入口台账模板（非机器强制），用于记录“做了哪些东西、验了哪些东西”，可按需调整或在本目录增设支撑文档。默认
-> `delegated`：在记录接受前，Agent 必须实际验证包含相关 commit 的本地测试或
-> CI 通过；Check 不会校验测试执行结果或提交绑定。
+> **Idea ID**：`2026121208466388`（alias：`open-sdk-save-lifecycle-and-drafts`）
+> **实现 Commit**：`0acd7a7016d1b2b3c0a6c34f74e98357e1044bc1`
 
 ## 实现内容（做了哪些东西）
 
-<!-- 简述实际交付的代码／配置改动与对应 commit。 -->
+1. **Layer 2 `@ipab/open-sdk` 极简 MVP Editor
+   API 重构**（`packages/open-sdk/`，零改动 `@ipab/app-sdk` 与
+   `@ipab/mcp-apps-sdk`）：
+   - 落地
+     `BundleCodec<Model>`、`EditorQuery<Model, Input, Output>`（纯只读切片）、`EditorOperator<Model, Input>`（纯写状态转移
+     `Prev → Next`）、`EditorViewDeclaration`、`EditorDefinition<Model>`、`defineEditor`
+     与 `runEditor`。
+   - 合并 `checkpoint` 与 `saveTarget` 为唯一确认动作
+     `save`（产物即 Checkpoint）：可写 Target 执行原子 CAS 写回并推进
+     `confirmedCid`（CAS `conflict` 绝不推进
+     `confirmedCid`）；无可写 Target 生成本地 Checkpoint（`uri: null`）并推进
+     `confirmedCid`。
+   - 统一正常退出 `close`：绝不隐式序列化脏草稿，始终提交
+     `confirmedCid`（未保存过即为 `inputCid`）作为权威
+     `outputCid`，并在主动关闭时 best-effort 清理本机草稿；异常中断（`SIGINT`/`SIGTERM`）调用
+     `cancelOpenSession` 返回 `aborted`。
+   - 封装 SDK 内部休眠与草稿恢复原语（`session_suspend` / `restore_draft` /
+     `discard_draft`）以及 `saveOpenDraft` / `getOpenDraft` / `clearOpenDraft`
+     可选 Host 扩展适配。
+   - Browser 侧 `@ipab/open-sdk/mcp-apps/view` 落地
+     `bootEditorView`、`EditorViewRuntime<Model>`、`EditorViewMount<Model>`、`OpenSessionMeta`，并更新
+     `subscribeOpenSessionUpdates` 感知 `confirmedCid`、`dirty`、`pendingDraft`
+     与终态。
+2. **Host / IPC / Daemon 空闲回收与本机对称草稿 Hot Exit**（`apps/cli/`）：
+   - `context.ts` / `context-types.ts` / `ipc.ts` / `state.ts` /
+     `daemon-api.ts`：新增 `open_drafts` 状态表与 `saveOpenDraft` /
+     `getOpenDraft` / `clearOpenDraft` IPC；复用 `local` Swarm 对称挂载至
+     `ipab://local/.ipab/drafts/swarms/<swarmKey>/<path>`（及
+     `local-fs/`、`cids/`），天然受 `local-swarm-head` GC 保护；`saveOpenTarget`
+     成功、上报 `confirmedCid` 推进且干净、或显式关闭时自动清理草稿。
+   - `daemon-session-registry.ts` / `daemon-mcp.ts` / `cli-spec.ts`：追踪
+     `attachedViewports`、`attachedBrowserClients`（SSE）与
+     `lastActivityAt`；支持 `IPAB_SESSION_IDLE_TIMEOUT_MS`
+     空闲超时被动休眠（脏会话调 `session_suspend`，干净会话调
+     `close`）与 Daemon 停机前脏草稿休眠保护；统一 `session_close` /
+     `ipab session close` 优雅关闭语义。
+   - `daemon-browser-host.ts`：新增同源受保护
+     `POST /ui/sessions/:id/close`，顶部栏增加 `Close Session`（`dirty`
+     时弹出 Save & Close / Discard & Close / Cancel 确认）与 `pendingDraft`
+     恢复/丢弃横幅。
+3. **示例、模板、内置 Bundle 与文档迁移**：
+   - `bundles/open-note`、`templates/open-app`、`bundles/template-viewer`、`bundles/testcase-viewer`
+     迁移至极简 `defineEditor` / `runEditor` / `bootEditorView`（删除手写
+     `saveTargetTool` 等旧样板）。
+   - `bundles/swarm-explorer` 与 `bundles/system-console` 归回 Layer 1
+     `@ipab/mcp-apps-sdk`。
+   - 更新
+     `docs/open-app.md`、`packages/open-sdk/README.md`、`bundles/open-note/README.md`、`templates/open-app/README.md`。
 
 ## 测试用例变更记录
 
-<!-- 明确记录新增、修改或删除了哪些测试用例，以及各自提交到了哪个 commit（不要写入 events.jsonl）。 -->
-
 - 新增：
+  - `apps/cli/test/open-drafts-and-lifecycle.test.ts`（覆盖 TC-07 ~
+    TC-11：对称草稿挂载与 GC 保护、空闲超时回收、统一 `session_close`、Browser
+    Host 优雅关闭与草稿横幅）
 - 修改：
-- 删除：
-- 提交 commit：
+  - `packages/open-sdk/test/`
+    全部 9 个测试文件（`session.test.ts`、`save-target.test.ts`、`report-session.test.ts`、`mcp-apps-server.test.ts`、`mcp-apps-view.test.ts`、`run.test.ts`、`run-lifecycle.test.ts`、`drain.test.ts`、`host.test.ts`，覆盖 TC-01
+    ~ TC-06 及回归测试）
+  - `apps/cli/test/daemon-session-lifecycle.test.ts`、`apps/cli/test/daemon-session-registry-branches.test.ts`、`apps/cli/test/local-swarm.test.ts`
+  - `bundles/open-note/test/`（`fixtures.ts`、`note.test.ts`、`main.test.ts`、`interfaces.test.ts`、`note-mcp-apps.test.ts`、`mcp-view.test.ts`、`app.test.ts`）
+  - `bundles/swarm-explorer/test/`、`bundles/system-console/test/`、`bundles/template-viewer/test/`、`bundles/testcase-viewer/test/`
+- 删除：无（原有测试均按新契约重写升级）
+- 提交 commit：`0acd7a7016d1b2b3c0a6c34f74e98357e1044bc1`
 
 ## 验证记录（验了哪些东西）
 
-<!-- 记录包含上述 commit 的真实本地测试或 CI 运行命令与通过结果。 -->
+- 全仓构建：`pnpm exec turbo run build` — **19/19 packages PASS**
+- 全仓静态检查：`pnpm run lint`（ESLint `--max-warnings=0`）— **PASS（0 errors,
+  0 warnings）**
+- 代码与文档格式：`pnpm exec prettier --check packages apps bundles templates docs`
+  — **PASS**
+- `@ipab/open-sdk` 完整校验（build / typecheck / test-ci /
+  lint-package）：**42/42 tests PASS，publint --strict PASS**
+- `@ipab/open-note` 完整校验（build / typecheck / test-ci）：**30/30 tests
+  PASS**
+- 4 个迁移 Bundle（`swarm-explorer` / `system-console` / `template-viewer` /
+  `testcase-viewer`）：**23/23 turbo tasks PASS**（54 + 18 + 21 + 22
+  tests 全绿）
+- `@ipab/cli` 单元测试与回归：`open-drafts-and-lifecycle.test.ts` 及全仓
+  `test-ci`（高并发下偶发 5s 超时的 4 个文件单独复跑 **49/49 PASS**）
+- 独立 `code-review` subagent 审查发现的 2 个边界问题（直调 View `close`
+  清理草稿、Browser Host `discard_draft` 同步刷新
+  `pendingDraft`）均已修复并补充回归测试通过。

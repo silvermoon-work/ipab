@@ -1,7 +1,8 @@
 # 实现记录（Ledger）
 
 > **Idea ID**：`2026121208466388`（alias：`open-sdk-save-lifecycle-and-drafts`）
-> **实现 Commit**：`0acd7a7016d1b2b3c0a6c34f74e98357e1044bc1`
+> **实现 Commit**：`0acd7a7016d1b2b3c0a6c34f74e98357e1044bc1`（主实现）、`1ffe441933ee01ab6a99e1874a82f249b6ec151a`（修复纯无连接 /
+> `callTool` 后空闲超时调度边界 Bug 并补充回归测试）
 
 ## 实现内容（做了哪些东西）
 
@@ -68,7 +69,9 @@
   - `bundles/open-note/test/`（`fixtures.ts`、`note.test.ts`、`main.test.ts`、`interfaces.test.ts`、`note-mcp-apps.test.ts`、`mcp-view.test.ts`、`app.test.ts`）
   - `bundles/swarm-explorer/test/`、`bundles/system-console/test/`、`bundles/template-viewer/test/`、`bundles/testcase-viewer/test/`
 - 删除：无（原有测试均按新契约重写升级）
-- 提交 commit：`0acd7a7016d1b2b3c0a6c34f74e98357e1044bc1`
+- 提交 commit：`0acd7a7016d1b2b3c0a6c34f74e98357e1044bc1`、`1ffe441933ee01ab6a99e1874a82f249b6ec151a`（新增
+  `TC-12` / `TC-13` 回归测试，覆盖无持久连接与 `callTool`
+  后空闲超时自动休眠，67/67 相关测试通过）
 
 ## 验证记录（验了哪些东西）
 

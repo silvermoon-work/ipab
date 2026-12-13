@@ -17,6 +17,10 @@ import {
   type ClosePreviewResponse,
   type ConnectionsResponse,
   type ConsoleConfig,
+  type ConsoleFsListResponse,
+  type ConsoleFsSearchResponse,
+  type ConsoleFsStatResponse,
+  type ConsoleProfileResponse,
   type DiagnosticsResponse,
   type LogPageResponse,
   type OverviewResponse,
@@ -88,6 +92,29 @@ const closeStatusInput = z
     operationId: z.string().min(1).max(128),
   })
   .strict();
+const fsLsInput = z
+  .object({
+    identityKey: z.string().min(1).max(512),
+    path: z.string().max(4096).optional(),
+    limit: z.number().int().min(1).max(200).optional(),
+    cursor: z.string().min(1).max(512).optional(),
+  })
+  .strict();
+const fsStatInput = z
+  .object({
+    identityKey: z.string().min(1).max(512),
+    path: z.string().min(1).max(4096),
+  })
+  .strict();
+const fsSearchInput = z
+  .object({
+    identityKey: z.string().min(1).max(512),
+    q: z.string().min(1).max(256),
+    entryKind: z.enum(["all", "bundle", "dir", "file"]).optional(),
+    limit: z.number().int().min(1).max(100).optional(),
+    offset: z.number().int().min(0).max(1_000_000).optional(),
+  })
+  .strict();
 
 export async function loadConsoleConfig(
   context: SystemConsoleHostContext,
@@ -123,6 +150,26 @@ export function createConsoleService(port: SystemConsoleHostPort) {
         { kind: "swarms" },
         optSignal(signal),
       ) as Promise<SwarmsResponse>,
+    profile: (signal?: AbortSignal) =>
+      port.query(
+        { kind: "profile" },
+        optSignal(signal),
+      ) as Promise<ConsoleProfileResponse>,
+    fsLs: (input: z.infer<typeof fsLsInput>, signal?: AbortSignal) =>
+      port.query(
+        { kind: "fsLs", ...input },
+        optSignal(signal),
+      ) as Promise<ConsoleFsListResponse>,
+    fsStat: (input: z.infer<typeof fsStatInput>, signal?: AbortSignal) =>
+      port.query(
+        { kind: "fsStat", ...input },
+        optSignal(signal),
+      ) as Promise<ConsoleFsStatResponse>,
+    fsSearch: (input: z.infer<typeof fsSearchInput>, signal?: AbortSignal) =>
+      port.query(
+        { kind: "fsSearch", ...input },
+        optSignal(signal),
+      ) as Promise<ConsoleFsSearchResponse>,
     runs: (input: z.infer<typeof runsInput>, signal?: AbortSignal) =>
       port.query(
         { kind: "runs", ...input },
@@ -302,6 +349,116 @@ export async function startSystemConsole(
               {
                 type: "text",
                 text: `Swarms: ${data.items.length} registered (default=${data.defaultResolution.status}).`,
+              },
+            ],
+            structuredContent: data as unknown as Record<string, unknown>,
+          };
+        },
+      },
+      {
+        name: "console_profile",
+        description:
+          "Read the current local account profile display name without exposing secrets. Read-only.",
+        inputSchema: emptyInput,
+        viewUri: CONSOLE_VIEW_URI,
+        visibility: ["model", "app"],
+        annotations: {
+          readOnlyHint: true,
+          destructiveHint: false,
+          idempotentHint: true,
+          openWorldHint: false,
+        },
+        async handler(input, { signal }) {
+          emptyInput.parse(optObj(input));
+          const data = await service.profile(signal);
+          return {
+            content: [
+              {
+                type: "text",
+                text: data.displayName
+                  ? `Profile: ${data.displayName}`
+                  : "Profile: (unnamed)",
+              },
+            ],
+            structuredContent: data as unknown as Record<string, unknown>,
+          };
+        },
+      },
+      {
+        name: "console_fs_ls",
+        description:
+          "List one directory level inside a registered Swarm by identityKey (on-demand, non-recursive). Read-only.",
+        inputSchema: fsLsInput,
+        viewUri: CONSOLE_VIEW_URI,
+        visibility: ["model", "app"],
+        annotations: {
+          readOnlyHint: true,
+          destructiveHint: false,
+          idempotentHint: true,
+          openWorldHint: false,
+        },
+        async handler(input, { signal }) {
+          const parsed = fsLsInput.parse(input);
+          const data = await service.fsLs(parsed, signal);
+          return {
+            content: [
+              {
+                type: "text",
+                text: `Swarm ${data.identityKey} /${data.path}: ${data.entries.length} entry(ies)${data.truncated ? " (truncated)" : ""}.`,
+              },
+            ],
+            structuredContent: data as unknown as Record<string, unknown>,
+          };
+        },
+      },
+      {
+        name: "console_fs_stat",
+        description:
+          "Inspect metadata and CID details for one path inside a registered Swarm. Read-only.",
+        inputSchema: fsStatInput,
+        viewUri: CONSOLE_VIEW_URI,
+        visibility: ["model", "app"],
+        annotations: {
+          readOnlyHint: true,
+          destructiveHint: false,
+          idempotentHint: true,
+          openWorldHint: false,
+        },
+        async handler(input, { signal }) {
+          const parsed = fsStatInput.parse(input);
+          const data = await service.fsStat(parsed, signal);
+          return {
+            content: [
+              {
+                type: "text",
+                text: `Stat ${data.entry.path} (${data.entry.kind}, available=${String(data.entry.available)}).`,
+              },
+            ],
+            structuredContent: data as unknown as Record<string, unknown>,
+          };
+        },
+      },
+      {
+        name: "console_fs_search",
+        description:
+          "Search names, paths, and Bundle metadata across an entire registered Swarm (does not search file body text). Read-only.",
+        inputSchema: fsSearchInput,
+        viewUri: CONSOLE_VIEW_URI,
+        visibility: ["model", "app"],
+        annotations: {
+          readOnlyHint: true,
+          destructiveHint: false,
+          idempotentHint: true,
+          openWorldHint: false,
+        },
+        async handler(input, { signal }) {
+          const parsed = fsSearchInput.parse(input);
+          const data = await service.fsSearch(parsed, signal);
+          return {
+            content: [
+              {
+                type: "text",
+                text: `Search "${data.query}" in ${data.identityKey}: ${data.matches.length}/${data.total} match(es)${data.hasMore ? " (more available)" : ""}.`,
               },
             ],
             structuredContent: data as unknown as Record<string, unknown>,

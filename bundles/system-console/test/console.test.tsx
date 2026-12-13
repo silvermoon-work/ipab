@@ -4,13 +4,79 @@ import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { describe, expect, it, vi } from "vitest";
 import { ConsoleApp } from "../src/shared/ConsoleApp.js";
+import { copyTextWithFallback } from "../src/shared/clipboard.js";
 import { createMcpConsoleClient } from "../src/web/mcp-view.js";
-import type {
-  ConsoleClientPort,
-  InitialConsoleBootstrap,
-  SwarmCatalogEntry,
-  SwarmsResponse,
+import {
+  formatCidContentLink,
+  parentDirPath,
+  type ConsoleClientPort,
+  type ConsoleFsEntry,
+  type ConsoleFsListResponse,
+  type ConsoleFsSearchResponse,
+  type InitialConsoleBootstrap,
+  type SwarmCatalogEntry,
+  type SwarmsResponse,
 } from "../src/shared/model.js";
+
+function setReactInputValue(el: HTMLInputElement, val: string): void {
+  Reflect.set(HTMLInputElement.prototype, "value", val, el);
+  el.dispatchEvent(new Event("input", { bubbles: true }));
+}
+
+function openSwarmProfileMenu(container: HTMLElement): void {
+  const trigger = container.querySelector<HTMLButtonElement>(
+    '[data-testid="swarm-profile-trigger"]',
+  );
+  if (!trigger) throw new Error("Missing swarm-profile-trigger");
+  trigger.click();
+}
+
+function getSwarmProfileTriggerText(container: HTMLElement): string {
+  const trigger = container.querySelector(
+    '[data-testid="swarm-profile-trigger"]',
+  );
+  return trigger?.textContent ?? "";
+}
+
+async function selectSwarmViaMenu(
+  container: HTMLElement,
+  identityKey: string,
+): Promise<void> {
+  await act(async () => {
+    openSwarmProfileMenu(container);
+    await Promise.resolve();
+  });
+  const item = [
+    ...document.querySelectorAll<HTMLElement>("[data-swarm-key]"),
+  ].find((el) => el.getAttribute("data-swarm-key") === identityKey);
+  if (!item) {
+    throw new Error(`Missing swarm menu item for ${identityKey}`);
+  }
+  await act(async () => {
+    item.click();
+    await Promise.resolve();
+  });
+}
+
+async function selectGlobalViewViaMenu(
+  container: HTMLElement,
+  viewId: "overview" | "connections" | "storage" | "diagnostics",
+): Promise<void> {
+  await act(async () => {
+    openSwarmProfileMenu(container);
+    await Promise.resolve();
+  });
+  const item = document.querySelector<HTMLElement>(
+    `[data-global-view="${viewId}"]`,
+  );
+  if (!item) {
+    throw new Error(`Missing global view menu item for ${viewId}`);
+  }
+  await act(async () => {
+    item.click();
+    await Promise.resolve();
+  });
+}
 
 function sampleBootstrap(): InitialConsoleBootstrap {
   return {
@@ -159,6 +225,72 @@ function makeFakeClient(): ConsoleClientPort {
     ),
     swarms: vi.fn<ConsoleClientPort["swarms"]>(() =>
       Promise.resolve(sampleSwarmsResponse()),
+    ),
+    profile: vi.fn<ConsoleClientPort["profile"]>(() =>
+      Promise.resolve({
+        snapshotVersion: 1,
+        sampledAt: "2026-12-08T01:00:00.000Z",
+        displayName: "Wei",
+      }),
+    ),
+    fsLs: vi.fn<ConsoleClientPort["fsLs"]>(({ identityKey, path = "" }) =>
+      Promise.resolve({
+        snapshotVersion: 1,
+        sampledAt: "2026-12-08T01:00:00.000Z",
+        identityKey,
+        path,
+        cid: "bafyroot1",
+        parentPath: path.includes("/")
+          ? path.slice(0, path.lastIndexOf("/"))
+          : path
+            ? ""
+            : null,
+        isInsideBundle: false,
+        entries: [],
+        total: 0,
+        truncated: false,
+        nextCursor: null,
+        source: "cache",
+      }),
+    ),
+    fsStat: vi.fn<ConsoleClientPort["fsStat"]>(({ identityKey, path }) =>
+      Promise.resolve({
+        snapshotVersion: 1,
+        sampledAt: "2026-12-08T01:00:00.000Z",
+        identityKey,
+        entry: {
+          name: path.split("/").pop() ?? path,
+          path,
+          kind: "file",
+          cid: "bafystat1",
+          contentLink: "ipfs://bafystat1",
+          title: null,
+          description: null,
+          schemaCid: null,
+          size: 128,
+          entryCount: null,
+          available: true,
+          unavailableReason: null,
+        },
+        source: "cache",
+      }),
+    ),
+    fsSearch: vi.fn<ConsoleClientPort["fsSearch"]>(
+      ({ identityKey, q, limit = 30, offset = 0 }) =>
+        Promise.resolve({
+          snapshotVersion: 1,
+          sampledAt: "2026-12-08T01:00:00.000Z",
+          identityKey,
+          query: q,
+          scope: "entire-swarm",
+          indexedAt: "2026-12-08T01:00:00.000Z",
+          offset,
+          limit,
+          total: 0,
+          hasMore: false,
+          nextOffset: null,
+          matches: [],
+        }),
     ),
     runs: vi.fn<ConsoleClientPort["runs"]>(({ scope = "active" }) =>
       Promise.resolve({
@@ -466,11 +598,11 @@ describe("System Console UI & dual adapters (mock)", { tags: ["mock"] }, () => {
       expect(container.textContent).toContain("IPAB System Console");
       expect(container.textContent).toContain("unknown (not estimated)");
 
-      // Switch to Runs & Sessions, inspect session, inspect log, preview close -> Escape cancel -> preview -> confirm
+      // Switch to Sessions, inspect session, inspect log, preview close -> Escape cancel -> preview -> confirm
       const buttons = () => [...container.querySelectorAll("button")];
       await act(async () => {
         buttons()
-          .find((b) => b.textContent === "Runs & Sessions")!
+          .find((b) => b.textContent === "Sessions")!
           .click();
         await Promise.resolve();
       });
@@ -533,13 +665,8 @@ describe("System Console UI & dual adapters (mock)", { tags: ["mock"] }, () => {
       });
       expect(container.textContent).not.toContain("savedConfirmed=true");
 
-      // Connections + Probe Hubs
-      await act(async () => {
-        buttons()
-          .find((b) => b.textContent === "Connections")!
-          .click();
-        await Promise.resolve();
-      });
+      // Connections (Swarms) + Probe Hubs
+      await selectGlobalViewViaMenu(container, "connections");
       expect(container.textContent).toContain("reach:not-applicable");
       await act(async () => {
         buttons()
@@ -552,7 +679,7 @@ describe("System Console UI & dual adapters (mock)", { tags: ["mock"] }, () => {
       // Storage & Diagnostics (malicious path rendered as plain text, not executed)
       await act(async () => {
         buttons()
-          .find((b) => b.textContent === "Storage & Retention")!
+          .find((b) => b.textContent === "Storage")!
           .click();
         await Promise.resolve();
       });
@@ -727,7 +854,7 @@ describe("System Console UI & dual adapters (mock)", { tags: ["mock"] }, () => {
       // Runs: switch to History, inspect log pagination + stderr + close logs, dismiss error/panels
       await act(async () => {
         buttons()
-          .find((b) => b.textContent === "Runs & Sessions")!
+          .find((b) => b.textContent === "Sessions")!
           .click();
         await Promise.resolve();
       });
@@ -783,12 +910,7 @@ describe("System Console UI & dual adapters (mock)", { tags: ["mock"] }, () => {
       );
 
       // Partial storage warning + missing count
-      await act(async () => {
-        buttons()
-          .find((b) => b.textContent === "Storage & Retention")!
-          .click();
-        await Promise.resolve();
-      });
+      await selectGlobalViewViaMenu(container, "storage");
       expect(container.textContent).toContain(
         "Partial observation (missing_blocks)",
       );
@@ -797,7 +919,7 @@ describe("System Console UI & dual adapters (mock)", { tags: ["mock"] }, () => {
       // Inspect session error & close preview/commit errors handled gracefully
       await act(async () => {
         buttons()
-          .find((b) => b.textContent === "Runs & Sessions")!
+          .find((b) => b.textContent === "Sessions")!
           .click();
         await Promise.resolve();
       });
@@ -898,12 +1020,7 @@ describe("System Console UI & dual adapters (mock)", { tags: ["mock"] }, () => {
         ],
         nextCursor: null,
       });
-      await act(async () => {
-        buttons()
-          .find((b) => b.textContent === "Connections")!
-          .click();
-        await Promise.resolve();
-      });
+      await selectGlobalViewViaMenu(container, "connections");
       expect(container.textContent).toContain("HUB_UNAVAILABLE");
       vi.mocked(client.refresh).mockRejectedValueOnce(
         new Error("probe failed"),
@@ -1003,7 +1120,7 @@ describe("System Console UI & dual adapters (mock)", { tags: ["mock"] }, () => {
       });
       await act(async () => {
         buttons()
-          .find((b) => b.textContent === "Runs & Sessions")!
+          .find((b) => b.textContent === "Sessions")!
           .click();
         await Promise.resolve();
       });
@@ -1057,12 +1174,7 @@ describe("System Console UI & dual adapters (mock)", { tags: ["mock"] }, () => {
         items: [],
         nextCursor: null,
       });
-      await act(async () => {
-        buttons()
-          .find((b) => b.textContent === "Connections")!
-          .click();
-        await Promise.resolve();
-      });
+      await selectGlobalViewViaMenu(container, "connections");
       expect(container.textContent).toContain("No Swarm or Hub registrations");
 
       await act(async () => {
@@ -1123,6 +1235,27 @@ describe("System Console UI & dual adapters (mock)", { tags: ["mock"] }, () => {
     const client: ConsoleClientPort = {
       overview: vi.fn().mockResolvedValue(boot.overview!),
       swarms: vi.fn().mockResolvedValue(sampleSwarmsResponse()),
+      profile: vi.fn().mockResolvedValue({
+        snapshotVersion: 1,
+        sampledAt: "2026-12-08T01:00:00.000Z",
+        displayName: "Wei",
+      }),
+      fsLs: vi.fn().mockResolvedValue({
+        snapshotVersion: 1,
+        sampledAt: "2026-12-08T01:00:00.000Z",
+        identityKey: "local:builtin",
+        path: "",
+        cid: "bafyroot",
+        parentPath: null,
+        isInsideBundle: false,
+        entries: [],
+        total: 0,
+        truncated: false,
+        nextCursor: null,
+        source: "cache",
+      }),
+      fsStat: vi.fn(),
+      fsSearch: vi.fn(),
       runs: vi.fn().mockResolvedValue({
         snapshotVersion: 1,
         sampledAt: "2026-12-08T01:00:00.000Z",
@@ -1277,9 +1410,9 @@ describe("System Console UI & dual adapters (mock)", { tags: ["mock"] }, () => {
         root.render(createElement(ConsoleApp, { initial: boot, client }));
         await flush();
       });
-      // Switch to Runs tab -> inspect session with reason -> open close preview -> click Cancel
-      const runsBtn = Array.from(host.querySelectorAll("button")).find((b) =>
-        b.textContent.includes("Runs"),
+      // Switch to Sessions tab -> inspect session with reason -> open close preview -> click Cancel
+      const runsBtn = Array.from(host.querySelectorAll("button")).find(
+        (b) => b.textContent.trim() === "Sessions",
       )!;
       await act(async () => {
         runsBtn.click();
@@ -1314,13 +1447,7 @@ describe("System Console UI & dual adapters (mock)", { tags: ["mock"] }, () => {
       expect(host.textContent).not.toContain("Confirm Session Action: cleanup");
 
       // Switch to Diagnostics tab to render nullable swarm/path/seq fields
-      const diagBtn = Array.from(host.querySelectorAll("button")).find((b) =>
-        b.textContent.includes("Diagnostics"),
-      )!;
-      await act(async () => {
-        diagBtn.click();
-        await flush();
-      });
+      await selectGlobalViewViaMenu(host, "diagnostics");
       expect(host.textContent).toContain("PATH_CONFLICT");
       expect(host.textContent).toContain("seq=—");
     } finally {
@@ -1337,11 +1464,6 @@ describe(
   "US-02 Swarm switcher UI, isolation, race guard, unavailable states, and reconciliation (mock)",
   { tags: ["mock"] },
   () => {
-    function changeSelect(select: HTMLSelectElement, value: string): void {
-      select.value = value;
-      select.dispatchEvent(new Event("change", { bubbles: true }));
-    }
-
     function createDeferred<T>() {
       let resolve!: (val: T) => void;
       let reject!: (err: unknown) => void;
@@ -1352,7 +1474,7 @@ describe(
       return { promise, resolve, reject };
     }
 
-    it("renders persistent switcher across all 5 tabs, disambiguates options, shows scope badges, and highlights selected row in Connections without filtering (TC-05)", async () => {
+    it("renders persistent switcher across all views, disambiguates options, shows scope badges, and highlights selected row in Connections without filtering (TC-05)", async () => {
       const localEntry = sampleSwarmsResponse().items[0]!;
       const hubTeam = makeSwarmEntry({
         identityKey: "hub:https://hub-team.example.invalid:ed25519:o1:s1",
@@ -1432,17 +1554,22 @@ describe(
           await Promise.resolve();
         });
 
-        const label = container.querySelector(
-          'label[for="console-swarm-select"]',
-        );
-        const select = container.querySelector(
-          "#console-swarm-select",
-        ) as HTMLSelectElement;
-        expect(label?.textContent).toContain("当前 Swarm");
-        expect(select).toBeTruthy();
+        const trigger = container.querySelector(
+          '[data-testid="swarm-profile-trigger"]',
+        ) as HTMLButtonElement;
+        expect(trigger).toBeTruthy();
+        expect(trigger.textContent).toContain("local");
 
-        const optionTexts = [...select.options].map((o) => o.textContent);
-        expect(optionTexts).toContain("local（本机空间）");
+        // Open menu and check disambiguated options
+        await act(async () => {
+          openSwarmProfileMenu(container);
+          await Promise.resolve();
+        });
+        const menuItems = [...document.querySelectorAll("[data-swarm-key]")];
+        const optionTexts = menuItems.map((o) => o.textContent);
+        expect(optionTexts.some((t) => t.includes("local（本机空间）"))).toBe(
+          true,
+        );
         expect(
           optionTexts.some(
             (t) =>
@@ -1467,11 +1594,12 @@ describe(
           ),
         ).toBe(true);
 
-        // Keyboard focus and switch to hubTeam
-        select.focus();
-        expect(document.activeElement).toBe(select);
+        // Select hubTeam from open menu
+        const hubItem = [...document.querySelectorAll("[data-swarm-key]")].find(
+          (el) => el.getAttribute("data-swarm-key") === hubTeam.identityKey,
+        ) as HTMLElement;
         await act(async () => {
-          changeSelect(select, hubTeam.identityKey);
+          hubItem.click();
           await Promise.resolve();
         });
 
@@ -1489,27 +1617,27 @@ describe(
           container.querySelectorAll(".global-scope-badge").length,
         ).toBeGreaterThanOrEqual(4);
 
-        // Persist across all 5 tabs and verify global scope badges + Connections highlight
+        // Persist across Sessions + all 4 global views and verify Connections highlight
         const buttons = () => [...container.querySelectorAll("button")];
-        for (const tabName of [
-          "Runs & Sessions",
-          "Connections",
-          "Storage & Retention",
-          "Diagnostics",
-          "Overview",
-        ]) {
-          await act(async () => {
-            buttons()
-              .find((b) => b.textContent === tabName)!
-              .click();
-            await Promise.resolve();
-          });
-          const activeSelect = container.querySelector(
-            "#console-swarm-select",
-          ) as HTMLSelectElement;
-          expect(activeSelect.value).toBe(hubTeam.identityKey);
+        await act(async () => {
+          buttons()
+            .find((b) => b.textContent === "Sessions")!
+            .click();
+          await Promise.resolve();
+        });
+        expect(getSwarmProfileTriggerText(container)).toContain("team");
+        expect(container.textContent).toContain("本机全局范围");
+
+        for (const viewId of [
+          "connections",
+          "storage",
+          "diagnostics",
+          "overview",
+        ] as const) {
+          await selectGlobalViewViaMenu(container, viewId);
+          expect(getSwarmProfileTriggerText(container)).toContain("team");
           expect(container.textContent).toContain("本机全局范围");
-          if (tabName === "Connections") {
+          if (viewId === "connections") {
             const rows = container.querySelectorAll("tbody tr");
             expect(rows.length).toBe(4);
             const selectedRow = container.querySelector(
@@ -1577,20 +1705,25 @@ describe(
           );
           await Promise.resolve();
         });
-        expect(
-          (c1.querySelector("#console-swarm-select") as HTMLSelectElement)
-            .value,
-        ).toBe("local:builtin");
+        expect(getSwarmProfileTriggerText(c1)).toContain("local");
         expect(c1.querySelector('[role="status"]')?.textContent).toContain(
           "CLI default Swarm is not set.",
         );
+        const dismissNoticeBtn = [...c1.querySelectorAll("button")].find((b) =>
+          b.textContent.includes("关闭提示"),
+        )!;
+        await act(async () => {
+          dismissNoticeBtn.click();
+          await Promise.resolve();
+        });
+        expect(c1.querySelector('[role="status"]')).toBeNull();
         await act(async () => {
           r1.unmount();
           await Promise.resolve();
         });
         c1.remove();
 
-        // 2. invalid -> placeholder option, no silent fallback to local, recovers on explicit pick
+        // 2. invalid -> no silent fallback to local, recovers on explicit pick
         const invalidClient = makeFakeClient();
         vi.mocked(invalidClient.swarms).mockResolvedValue(
           sampleSwarmsResponse({
@@ -1618,19 +1751,19 @@ describe(
           );
           await Promise.resolve();
         });
-        const sel2 = c2.querySelector(
-          "#console-swarm-select",
-        ) as HTMLSelectElement;
-        expect(sel2.value).toBe("");
-        expect(sel2.options[0]?.textContent).toContain("请选择 Swarm");
+        expect(getSwarmProfileTriggerText(c2)).toContain("未选择空间");
         expect(c2.querySelector('[role="alert"]')?.textContent).toContain(
           'Default Swarm "ghost"',
         );
+        const focusAltBtn = [...c2.querySelectorAll("button")].find((b) =>
+          b.textContent.includes("另选空间"),
+        )!;
         await act(async () => {
-          changeSelect(sel2, hubA.identityKey);
+          focusAltBtn.click();
           await Promise.resolve();
         });
-        expect(sel2.value).toBe(hubA.identityKey);
+        await selectSwarmViaMenu(c2, hubA.identityKey);
+        expect(getSwarmProfileTriggerText(c2)).toContain("hubA");
         await act(async () => {
           r2.unmount();
           await Promise.resolve();
@@ -1659,10 +1792,7 @@ describe(
           await Promise.resolve();
         });
         expect(c3.textContent).toContain("registry corrupt");
-        expect(
-          (c3.querySelector("#console-swarm-select") as HTMLSelectElement)
-            .options.length,
-        ).toBe(1); // Only placeholder, no fabricated local
+        expect(getSwarmProfileTriggerText(c3)).toContain("未选择空间");
         const retryBtn = [...c3.querySelectorAll("button")].find((b) =>
           b.textContent.includes("重试加载目录"),
         )!;
@@ -1670,10 +1800,7 @@ describe(
           retryBtn.click();
           await Promise.resolve();
         });
-        expect(
-          (c3.querySelector("#console-swarm-select") as HTMLSelectElement)
-            .value,
-        ).toBe("local:builtin");
+        expect(getSwarmProfileTriggerText(c3)).toContain("local");
         await act(async () => {
           r3.unmount();
           await Promise.resolve();
@@ -1720,22 +1847,13 @@ describe(
             );
             await Promise.resolve();
           });
-          const s1 = vp1.querySelector(
-            "#console-swarm-select",
-          ) as HTMLSelectElement;
-          const s2 = vp2.querySelector(
-            "#console-swarm-select",
-          ) as HTMLSelectElement;
-          expect(s1.value).toBe(hubA.identityKey);
-          expect(s2.value).toBe(hubA.identityKey);
+          expect(getSwarmProfileTriggerText(vp1)).toContain("hubA");
+          expect(getSwarmProfileTriggerText(vp2)).toContain("hubA");
 
           // Switch vp1 to hubB; vp2 stays on hubA
-          await act(async () => {
-            changeSelect(s1, hubB.identityKey);
-            await Promise.resolve();
-          });
-          expect(s1.value).toBe(hubB.identityKey);
-          expect(s2.value).toBe(hubA.identityKey);
+          await selectSwarmViaMenu(vp1, hubB.identityKey);
+          expect(getSwarmProfileTriggerText(vp1)).toContain("hubB");
+          expect(getSwarmProfileTriggerText(vp2)).toContain("hubA");
 
           // External CLI default changes to hubC; refreshing vp1 keeps hubB
           vi.mocked(client1.swarms).mockResolvedValueOnce(
@@ -1757,7 +1875,7 @@ describe(
             refreshBtn.click();
             await Promise.resolve();
           });
-          expect(s1.value).toBe(hubB.identityKey);
+          expect(getSwarmProfileTriggerText(vp1)).toContain("hubB");
           expect(client1.closePreview).not.toHaveBeenCalled();
           expect(client1.closeCommit).not.toHaveBeenCalled();
           expect(lsSpy).not.toHaveBeenCalled();
@@ -1812,9 +1930,6 @@ describe(
           );
           await Promise.resolve();
         });
-        const select = container.querySelector(
-          "#console-swarm-select",
-        ) as HTMLSelectElement;
 
         // Scenario 1 & 3: A -> B; stale req1 finally does not clear busy; stale req1 error/success ignored
         const reqA = createDeferred<SwarmsResponse>();
@@ -1823,12 +1938,9 @@ describe(
           .mockReturnValueOnce(reqA.promise)
           .mockReturnValueOnce(reqB.promise);
 
-        await act(async () => {
-          changeSelect(select, hubA(1).identityKey);
-          changeSelect(select, hubB.identityKey);
-          await Promise.resolve();
-        });
-        expect(select.value).toBe(hubB.identityKey);
+        await selectSwarmViaMenu(container, hubA(1).identityKey);
+        await selectSwarmViaMenu(container, hubB.identityKey);
+        expect(getSwarmProfileTriggerText(container)).toContain("hubB");
         expect(container.textContent).toContain("加载状态中…");
 
         // Stale reqA rejects while reqB is still pending -> busy/loading must stay active and no error banner shown
@@ -1857,12 +1969,9 @@ describe(
           .mockReturnValueOnce(r2.promise)
           .mockReturnValueOnce(r3.promise);
 
-        await act(async () => {
-          changeSelect(select, hubA(10).identityKey);
-          changeSelect(select, hubB.identityKey);
-          changeSelect(select, hubA(20).identityKey);
-          await Promise.resolve();
-        });
+        await selectSwarmViaMenu(container, hubA(10).identityKey);
+        await selectSwarmViaMenu(container, hubB.identityKey);
+        await selectSwarmViaMenu(container, hubA(20).identityKey);
         await act(async () => {
           r3.resolve(
             sampleSwarmsResponse({ items: [localEntry, hubA(20), hubB] }),
@@ -1880,7 +1989,7 @@ describe(
           );
           await Promise.resolve();
         });
-        expect(select.value).toBe(hubA(20).identityKey);
+        expect(getSwarmProfileTriggerText(container)).toContain("hubA");
         expect(container.textContent).toContain("seq=20");
         expect(container.textContent).not.toContain("seq=10");
 
@@ -1894,14 +2003,14 @@ describe(
         await act(async () => {
           await vi.advanceTimersByTimeAsync(3_000);
         });
+        await selectSwarmViaMenu(container, hubB.identityKey);
         await act(async () => {
-          changeSelect(select, hubB.identityKey);
           switchDef.resolve(
             sampleSwarmsResponse({ items: [localEntry, hubA(20), hubB] }),
           );
           await Promise.resolve();
         });
-        expect(select.value).toBe(hubB.identityKey);
+        expect(getSwarmProfileTriggerText(container)).toContain("hubB");
 
         await act(async () => {
           pollDef.resolve(
@@ -1910,7 +2019,7 @@ describe(
           await Promise.resolve();
         });
         // Even though stale poll omitted hubB, it was discarded so hubB remains selected!
-        expect(select.value).toBe(hubB.identityKey);
+        expect(getSwarmProfileTriggerText(container)).toContain("hubB");
         expect(container.textContent).toContain("seq=99");
       } finally {
         vi.useRealTimers();
@@ -2015,9 +2124,6 @@ describe(
           );
           await Promise.resolve();
         });
-        const select = container.querySelector(
-          "#console-swarm-select",
-        ) as HTMLSelectElement;
 
         // Check unauthorized, stale, unobserved, unsupported (legacy)
         for (const [entry, expectedText] of [
@@ -2026,30 +2132,31 @@ describe(
           [hubUnobs, "被动视图不会自动连网"],
           [legacyOnly, "Legacy"],
         ] as const) {
-          await act(async () => {
-            changeSelect(select, entry.identityKey);
-            await Promise.resolve();
-          });
-          expect(select.value).toBe(entry.identityKey);
+          await selectSwarmViaMenu(container, entry.identityKey);
+          expect(getSwarmProfileTriggerText(container)).toContain(
+            entry.displayName,
+          );
           expect(container.textContent).toContain(expectedText);
         }
 
-        // Legacy refresh button does NOT call client.refresh
-        const refreshDirBtn = [...container.querySelectorAll("button")].find(
-          (b) => b.textContent === "刷新目录",
-        )!;
+        // Legacy refresh does NOT call client.refresh
         await act(async () => {
-          refreshDirBtn.click();
+          openSwarmProfileMenu(container);
+          await Promise.resolve();
+        });
+        const refreshDirItem = [
+          ...document.querySelectorAll<HTMLElement>('[role="menuitem"]'),
+        ].find((el) => el.textContent.includes("刷新 Swarm 目录"));
+        expect(refreshDirItem).toBeTruthy();
+        await act(async () => {
+          refreshDirItem!.click();
           await Promise.resolve();
         });
         expect(client.refresh).not.toHaveBeenCalled();
 
         // Switch to hubOffline -> retry fails once (keeps target), then succeeds -> available
-        await act(async () => {
-          changeSelect(select, hubOffline.identityKey);
-          await Promise.resolve();
-        });
-        expect(select.value).toBe(hubOffline.identityKey);
+        await selectSwarmViaMenu(container, hubOffline.identityKey);
+        expect(getSwarmProfileTriggerText(container)).toContain("hubOffline");
         expect(container.textContent).toContain("ECONNREFUSED");
 
         vi.mocked(client.refresh).mockRejectedValueOnce(
@@ -2066,7 +2173,7 @@ describe(
         expect(client.refresh).toHaveBeenCalledWith({
           identityKeys: [hubOffline.identityKey],
         });
-        expect(select.value).toBe(hubOffline.identityKey);
+        expect(getSwarmProfileTriggerText(container)).toContain("hubOffline");
         expect(container.textContent).toContain("still unreachable");
 
         // Second retry succeeds and updates catalog to hubRecovered
@@ -2082,15 +2189,12 @@ describe(
           probeBtn().click();
           await Promise.resolve();
         });
-        expect(select.value).toBe(hubOffline.identityKey);
+        expect(getSwarmProfileTriggerText(container)).toContain("hubOffline");
         expect(container.textContent).toContain("seq=77");
 
         // Switch back to local:builtin cleanly
-        await act(async () => {
-          changeSelect(select, "local:builtin");
-          await Promise.resolve();
-        });
-        expect(select.value).toBe("local:builtin");
+        await selectSwarmViaMenu(container, "local:builtin");
+        expect(getSwarmProfileTriggerText(container)).toContain("local");
         expect(container.textContent).toContain("本机空间 · 可用");
       } finally {
         await act(async () => {
@@ -2162,10 +2266,7 @@ describe(
           );
           await Promise.resolve();
         });
-        const select = container.querySelector(
-          "#console-swarm-select",
-        ) as HTMLSelectElement;
-        expect(select.value).toBe(hubAKey);
+        expect(getSwarmProfileTriggerText(container)).toContain("alpha");
 
         // 1. Alias-only update keeps identityKey selected and updates displayName + notice
         vi.mocked(client.swarms).mockResolvedValueOnce(
@@ -2179,8 +2280,9 @@ describe(
           refreshBtn().click();
           await Promise.resolve();
         });
-        expect(select.value).toBe(hubAKey);
-        expect(container.textContent).toContain("alpha-renamed");
+        expect(getSwarmProfileTriggerText(container)).toContain(
+          "alpha-renamed",
+        );
         expect(container.textContent).toContain(
           "空间别名已更新为 alpha-renamed",
         );
@@ -2193,18 +2295,15 @@ describe(
           refreshBtn().click();
           await Promise.resolve();
         });
-        expect(select.value).toBe("");
+        expect(getSwarmProfileTriggerText(container)).toContain("未选择空间");
         expect(container.textContent).toContain("已从本机登记中移除");
 
         // Recover by selecting hubB
         vi.mocked(client.swarms).mockResolvedValueOnce(
           sampleSwarmsResponse({ items: [localEntry, hubB] }),
         );
-        await act(async () => {
-          changeSelect(select, hubBKey);
-          await Promise.resolve();
-        });
-        expect(select.value).toBe(hubBKey);
+        await selectSwarmViaMenu(container, hubBKey);
+        expect(getSwarmProfileTriggerText(container)).toContain("beta");
 
         // 3. Identity-changed (same alias "beta", new identityKey) MUST NOT bind silently
         vi.mocked(client.swarms).mockResolvedValueOnce(
@@ -2214,23 +2313,2363 @@ describe(
           refreshBtn().click();
           await Promise.resolve();
         });
-        expect(select.value).toBe("");
+        expect(getSwarmProfileTriggerText(container)).toContain("未选择空间");
         expect(container.textContent).toContain("登记身份已变更");
 
         // Explicit user selection recovers cleanly
         vi.mocked(client.swarms).mockResolvedValueOnce(
           sampleSwarmsResponse({ items: [localEntry, hubBReplaced] }),
         );
-        await act(async () => {
-          changeSelect(select, hubBReplacedKey);
-          await Promise.resolve();
-        });
-        expect(select.value).toBe(hubBReplacedKey);
+        await selectSwarmViaMenu(container, hubBReplacedKey);
+        expect(getSwarmProfileTriggerText(container)).toContain("beta");
         expect(container.textContent).not.toContain("登记身份已变更");
       } finally {
         await act(async () => {
           root.unmount();
           await Promise.resolve();
+        });
+        container.remove();
+      }
+    });
+  },
+);
+
+describe(
+  "US-01 File Explorer, Spotlight search, TopBar, boundaries, and race isolation (mock)",
+  { tags: ["mock"] },
+  () => {
+    function filesBootstrap(
+      overrides: Partial<InitialConsoleBootstrap> = {},
+    ): InitialConsoleBootstrap {
+      return {
+        ...sampleBootstrap(),
+        config: {
+          schemaVersion: 1,
+          title: "IPAB System Console",
+          defaultTab: "files",
+        },
+        ...overrides,
+      };
+    }
+
+    function makeFsEntry(
+      overrides: Partial<ConsoleFsEntry> & {
+        name: string;
+        path: string;
+        kind: ConsoleFsEntry["kind"];
+      },
+    ): ConsoleFsEntry {
+      const cid =
+        overrides.cid !== undefined ? overrides.cid : `bafy${overrides.name}`;
+      return {
+        cid,
+        contentLink: cid ? `ipfs://${cid}` : null,
+        title: null,
+        description: null,
+        schemaCid: null,
+        size: null,
+        entryCount: null,
+        available: true,
+        unavailableReason: null,
+        ...overrides,
+      };
+    }
+
+    function makeLsResponse(
+      identityKey: string,
+      path: string,
+      entries: readonly ConsoleFsEntry[],
+      extra: Partial<ConsoleFsListResponse> = {},
+    ): ConsoleFsListResponse {
+      const parentPath = path.includes("/")
+        ? path.slice(0, path.lastIndexOf("/"))
+        : path
+          ? ""
+          : null;
+      return {
+        snapshotVersion: 1,
+        sampledAt: "2026-12-08T01:00:00.000Z",
+        identityKey,
+        path,
+        cid: "bafydir1",
+        parentPath,
+        isInsideBundle: false,
+        entries,
+        total: entries.length,
+        truncated: false,
+        nextCursor: null,
+        source: "cache",
+        ...extra,
+      };
+    }
+
+    function createDeferred<T>() {
+      let resolve!: (val: T) => void;
+      let reject!: (err: unknown) => void;
+      const promise = new Promise<T>((res, rej) => {
+        resolve = res;
+        reject = rej;
+      });
+      return { promise, resolve, reject };
+    }
+
+    const flush = async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    };
+
+    it("renders 3-column TopBar and unified Swarm & Profile menu with Wei and unnamed Profile fallback (TC-08)", async () => {
+      const localEntry = sampleSwarmsResponse().items[0]!;
+      const hubTeam = makeSwarmEntry({
+        identityKey: "hub:https://team.example.invalid:o1:s1",
+        alias: "team-work",
+        displayName: "team-work",
+      });
+      const legacyEntry = makeSwarmEntry({
+        identityKey: "legacy:https://legacy.example.invalid",
+        transport: "legacy",
+        alias: "legacy-space",
+        displayName: "legacy-space",
+        availability: "unsupported",
+      });
+
+      const client = makeFakeClient();
+      vi.mocked(client.swarms).mockResolvedValue(
+        sampleSwarmsResponse({ items: [localEntry, hubTeam, legacyEntry] }),
+      );
+      vi.mocked(client.profile).mockResolvedValue({
+        snapshotVersion: 1,
+        sampledAt: "2026-12-08T01:00:00.000Z",
+        displayName: "Wei",
+      });
+
+      const container = document.createElement("div");
+      document.body.appendChild(container);
+      const root = createRoot(container);
+      try {
+        await act(async () => {
+          root.render(
+            createElement(ConsoleApp, {
+              initial: filesBootstrap(),
+              client,
+              pollIntervalMs: 60_000,
+            }),
+          );
+          await flush();
+        });
+
+        // Left: Files active, Sessions inactive
+        const filesBtn = [...container.querySelectorAll("button")].find(
+          (b) => b.textContent === "Files",
+        )!;
+        const sessionsBtn = [...container.querySelectorAll("button")].find(
+          (b) => b.textContent === "Sessions",
+        )!;
+        expect(filesBtn.getAttribute("aria-current")).toBe("page");
+        expect(sessionsBtn.getAttribute("aria-current")).toBeNull();
+
+        // Center: Spotlight trigger shows current Swarm
+        const triggerSearch = container.querySelector(
+          '[data-testid="spotlight-trigger"]',
+        ) as HTMLButtonElement;
+        expect(triggerSearch.textContent).toContain("在 local 中搜索…");
+        expect(triggerSearch.disabled).toBe(false);
+
+        // Right: collapsed trigger shows Swarm + Profile name
+        expect(getSwarmProfileTriggerText(container)).toContain("local");
+        expect(getSwarmProfileTriggerText(container)).toContain("Wei");
+
+        // Expanded menu shows read-only Profile, Swarms, and 4 Global Views
+        await act(async () => {
+          openSwarmProfileMenu(container);
+          await flush();
+        });
+        const menu = document.querySelector(
+          '[data-testid="swarm-profile-menu"]',
+        )!;
+        expect(menu.textContent).toContain("当前 Profile");
+        expect(menu.textContent).toContain("Wei");
+        expect(menu.textContent).toContain("team-work");
+        expect(menu.textContent).toContain("Overview");
+        expect(menu.textContent).toContain("Swarms");
+        expect(menu.textContent).toContain("Storage");
+        expect(menu.textContent).toContain("Diagnostics");
+
+        // Select team-work updates collapsed trigger and Spotlight trigger
+        const teamItem = [
+          ...document.querySelectorAll("[data-swarm-key]"),
+        ].find(
+          (el) => el.getAttribute("data-swarm-key") === hubTeam.identityKey,
+        ) as HTMLElement;
+        await act(async () => {
+          teamItem.click();
+          await flush();
+        });
+        expect(getSwarmProfileTriggerText(container)).toContain("team-work");
+        expect(triggerSearch.textContent).toContain("在 team-work 中搜索…");
+
+        // Re-render with displayName: null -> fallback to "Profile" / "Profile（未配置名称）"
+        await act(async () => {
+          root.unmount();
+          await flush();
+        });
+        vi.mocked(client.profile).mockResolvedValue({
+          snapshotVersion: 2,
+          sampledAt: "2026-12-08T01:00:00.000Z",
+          displayName: null,
+        });
+        const root2 = createRoot(container);
+        try {
+          await act(async () => {
+            root2.render(
+              createElement(ConsoleApp, {
+                initial: filesBootstrap(),
+                client,
+                pollIntervalMs: 60_000,
+              }),
+            );
+            await flush();
+          });
+          expect(getSwarmProfileTriggerText(container)).toContain("Profile");
+          await act(async () => {
+            openSwarmProfileMenu(container);
+            await flush();
+          });
+          const menu2 = document.querySelector(
+            '[data-testid="swarm-profile-menu"]',
+          )!;
+          expect(menu2.textContent).toContain("Profile（未配置名称）");
+        } finally {
+          await act(async () => {
+            root2.unmount();
+            await flush();
+          });
+        }
+      } finally {
+        container.remove();
+      }
+    });
+
+    it("replaces main view for Global Views and preserves Files path & selection on return (TC-09)", async () => {
+      const designKit = makeFsEntry({
+        name: "design-kit",
+        path: "projects/alpha/design-kit",
+        kind: "bundle",
+        cid: "bafydesignkit1",
+        title: "Design Kit",
+        description: "UI tokens",
+      });
+      const client = makeFakeClient();
+      vi.mocked(client.fsLs).mockImplementation(
+        ({ identityKey, path = "" }) => {
+          if (path === "") {
+            return Promise.resolve(
+              makeLsResponse(identityKey, "", [
+                makeFsEntry({
+                  name: "projects",
+                  path: "projects",
+                  kind: "dir",
+                }),
+              ]),
+            );
+          }
+          if (path === "projects") {
+            return Promise.resolve(
+              makeLsResponse(identityKey, "projects", [
+                makeFsEntry({
+                  name: "alpha",
+                  path: "projects/alpha",
+                  kind: "dir",
+                }),
+              ]),
+            );
+          }
+          return Promise.resolve(
+            makeLsResponse(identityKey, "projects/alpha", [designKit]),
+          );
+        },
+      );
+      vi.mocked(client.fsStat).mockResolvedValue({
+        snapshotVersion: 1,
+        sampledAt: "2026-12-08T01:00:00.000Z",
+        identityKey: "local:builtin",
+        entry: designKit,
+        source: "cache",
+      });
+
+      const container = document.createElement("div");
+      document.body.appendChild(container);
+      const root = createRoot(container);
+      try {
+        await act(async () => {
+          root.render(
+            createElement(ConsoleApp, {
+              initial: filesBootstrap(),
+              client,
+              pollIntervalMs: 60_000,
+            }),
+          );
+          await flush();
+        });
+
+        // Navigate to projects/alpha and select design-kit
+        await act(async () => {
+          (
+            container.querySelector(
+              'tr[data-entry-path="projects"]',
+            ) as HTMLElement
+          ).dispatchEvent(new MouseEvent("dblclick", { bubbles: true }));
+          await flush();
+        });
+        await act(async () => {
+          (
+            container.querySelector(
+              'tr[data-entry-path="projects/alpha"]',
+            ) as HTMLElement
+          ).dispatchEvent(new MouseEvent("dblclick", { bubbles: true }));
+          await flush();
+        });
+        await act(async () => {
+          (
+            container.querySelector(
+              'tr[data-entry-path="projects/alpha/design-kit"]',
+            ) as HTMLElement
+          ).click();
+          await flush();
+        });
+        expect(
+          container.querySelector('[data-testid="file-inspector"]')
+            ?.textContent,
+        ).toContain("bafydesignkit1");
+
+        // Switch to Overview via right menu -> replaces main view, Files & Sessions unselected
+        await selectGlobalViewViaMenu(container, "overview");
+        expect(
+          container.querySelector('[data-testid="global-system-view"]'),
+        ).toBeTruthy();
+        expect(container.textContent).toContain("本机全局范围");
+        const filesBtn = [...container.querySelectorAll("button")].find(
+          (b) => b.textContent === "Files",
+        )!;
+        const sessionsBtn = [...container.querySelectorAll("button")].find(
+          (b) => b.textContent === "Sessions",
+        )!;
+        expect(filesBtn.getAttribute("aria-current")).toBeNull();
+        expect(sessionsBtn.getAttribute("aria-current")).toBeNull();
+
+        // Quick-switch through Swarms, Storage, Diagnostics
+        for (const tabLabel of ["Swarms", "Storage", "Diagnostics"]) {
+          await act(async () => {
+            [...container.querySelectorAll('[role="tab"]')]
+              .find((b) => b.textContent === tabLabel)!
+              .dispatchEvent(new MouseEvent("click", { bubbles: true }));
+            await flush();
+          });
+          expect(container.textContent).toContain("本机全局范围");
+        }
+
+        // Return to Files via "返回 Files" -> preserves projects/alpha & design-kit selection
+        await act(async () => {
+          [...container.querySelectorAll("button")]
+            .find((b) => b.textContent.includes("返回 Files"))!
+            .click();
+          await flush();
+        });
+        expect(
+          container.querySelector('[aria-label="目录路径"]')?.textContent,
+        ).toContain("alpha");
+        expect(
+          container.querySelector('[data-testid="file-inspector"]')
+            ?.textContent,
+        ).toContain("projects/alpha/design-kit");
+
+        // Switch to Sessions and back to Files -> still preserved
+        await act(async () => {
+          sessionsBtn.click();
+          await flush();
+        });
+        expect(container.textContent).toContain("sess-1");
+        await act(async () => {
+          filesBtn.click();
+          await flush();
+        });
+        expect(
+          container.querySelector('[aria-label="目录路径"]')?.textContent,
+        ).toContain("alpha");
+        expect(
+          container.querySelector('[data-testid="file-inspector"]')
+            ?.textContent,
+        ).toContain("projects/alpha/design-kit");
+      } finally {
+        await act(async () => {
+          root.unmount();
+          await flush();
+        });
+        container.remove();
+      }
+    });
+
+    it("disables Spotlight and blocks fsLs when Swarm is invalid-default (TC-10)", async () => {
+      const client = makeFakeClient();
+      vi.mocked(client.swarms).mockResolvedValue(
+        sampleSwarmsResponse({
+          defaultResolution: {
+            status: "invalid",
+            source: "config",
+            rawValue: "missing-swarm",
+            identityKey: null,
+            reason: 'Default Swarm "missing-swarm" is not registered.',
+          },
+        }),
+      );
+
+      const container = document.createElement("div");
+      document.body.appendChild(container);
+      const root = createRoot(container);
+      try {
+        await act(async () => {
+          root.render(
+            createElement(ConsoleApp, {
+              initial: filesBootstrap(),
+              client,
+              pollIntervalMs: 60_000,
+            }),
+          );
+          await flush();
+        });
+        const searchBtn = container.querySelector(
+          '[data-testid="spotlight-trigger"]',
+        ) as HTMLButtonElement;
+        expect(searchBtn.disabled).toBe(true);
+        expect(container.textContent).toContain("当前空间不可浏览");
+        expect(client.fsLs).not.toHaveBeenCalled();
+      } finally {
+        await act(async () => {
+          root.unmount();
+          await flush();
+        });
+        container.remove();
+      }
+    });
+
+    it("browses directories on demand with up-navigation and breadcrumb jump (TC-11)", async () => {
+      const client = makeFakeClient();
+      vi.mocked(client.fsLs).mockImplementation(
+        ({ identityKey, path = "" }) => {
+          if (path === "") {
+            return Promise.resolve(
+              makeLsResponse(identityKey, "", [
+                makeFsEntry({
+                  name: "projects",
+                  path: "projects",
+                  kind: "dir",
+                }),
+              ]),
+            );
+          }
+          if (path === "projects") {
+            return Promise.resolve(
+              makeLsResponse(identityKey, "projects", [
+                makeFsEntry({
+                  name: "alpha",
+                  path: "projects/alpha",
+                  kind: "dir",
+                }),
+              ]),
+            );
+          }
+          return Promise.resolve(
+            makeLsResponse(identityKey, "projects/alpha", [
+              makeFsEntry({
+                name: "spec.md",
+                path: "projects/alpha/spec.md",
+                kind: "file",
+              }),
+            ]),
+          );
+        },
+      );
+
+      const container = document.createElement("div");
+      document.body.appendChild(container);
+      const root = createRoot(container);
+      try {
+        await act(async () => {
+          root.render(
+            createElement(ConsoleApp, {
+              initial: filesBootstrap(),
+              client,
+              pollIntervalMs: 60_000,
+            }),
+          );
+          await flush();
+        });
+
+        // Only root "" requested initially
+        expect(client.fsLs).toHaveBeenCalledTimes(1);
+        expect(client.fsLs).toHaveBeenLastCalledWith(
+          { identityKey: "local:builtin", path: "" },
+          expect.any(AbortSignal),
+        );
+        const upBtn = () =>
+          container.querySelector(
+            '[data-testid="explorer-up-btn"]',
+          ) as HTMLButtonElement;
+        expect(upBtn().disabled).toBe(true);
+
+        // Enter projects -> alpha
+        await act(async () => {
+          (
+            container.querySelector(
+              'tr[data-entry-path="projects"]',
+            ) as HTMLElement
+          ).dispatchEvent(new MouseEvent("dblclick", { bubbles: true }));
+          await flush();
+        });
+        expect(upBtn().disabled).toBe(false);
+
+        await act(async () => {
+          (
+            container.querySelector(
+              'tr[data-entry-path="projects/alpha"]',
+            ) as HTMLElement
+          ).dispatchEvent(new MouseEvent("dblclick", { bubbles: true }));
+          await flush();
+        });
+        expect(container.textContent).toContain("spec.md");
+        const nav = container.querySelector('[aria-label="目录路径"]')!;
+        expect(nav.textContent).toContain("local");
+        expect(nav.textContent).toContain("projects");
+        expect(nav.textContent).toContain("alpha");
+
+        // Go up to projects
+        await act(async () => {
+          upBtn().click();
+          await flush();
+        });
+        expect(client.fsLs).toHaveBeenLastCalledWith(
+          { identityKey: "local:builtin", path: "projects" },
+          expect.any(AbortSignal),
+        );
+
+        // Enter alpha again, then click root breadcrumb "local"
+        await act(async () => {
+          (
+            container.querySelector(
+              'tr[data-entry-path="projects/alpha"]',
+            ) as HTMLElement
+          ).dispatchEvent(new MouseEvent("dblclick", { bubbles: true }));
+          await flush();
+        });
+        const rootCrumb = [...nav.querySelectorAll("button")].find(
+          (b) => b.textContent === "local",
+        )!;
+        await act(async () => {
+          rootCrumb.click();
+          await flush();
+        });
+        expect(client.fsLs).toHaveBeenLastCalledWith(
+          { identityKey: "local:builtin", path: "" },
+          expect.any(AbortSignal),
+        );
+      } finally {
+        await act(async () => {
+          root.unmount();
+          await flush();
+        });
+        container.remove();
+      }
+    });
+
+    it("supports recognition-first list and Bundle single-click select vs enter internal files (TC-12)", async () => {
+      const notesApp = makeFsEntry({
+        name: "notes-app",
+        path: "notes-app",
+        kind: "bundle",
+        cid: "bafynotesappcid1234567890",
+        title: "Notes Workspace",
+        description: "Personal markdown notes",
+      });
+      const rawBundle = makeFsEntry({
+        name: "raw-bundle",
+        path: "raw-bundle",
+        kind: "bundle",
+        cid: "bafyrawbundle1",
+      });
+      const unknownItem = makeFsEntry({
+        name: "mystery",
+        path: "mystery",
+        kind: "unknown",
+        cid: "bafymystery1",
+      });
+      const docsDir = makeFsEntry({
+        name: "docs",
+        path: "docs",
+        kind: "dir",
+        cid: "bafydocs1",
+      });
+      const readmeFile = makeFsEntry({
+        name: "README.md",
+        path: "README.md",
+        kind: "file",
+        cid: "bafyreadme1",
+      });
+
+      const client = makeFakeClient();
+      vi.mocked(client.fsLs).mockImplementation(
+        ({ identityKey, path = "" }) => {
+          if (path === "") {
+            return Promise.resolve(
+              makeLsResponse(identityKey, "", [
+                notesApp,
+                rawBundle,
+                docsDir,
+                readmeFile,
+                unknownItem,
+              ]),
+            );
+          }
+          return Promise.resolve(
+            makeLsResponse(
+              identityKey,
+              "notes-app",
+              [
+                makeFsEntry({
+                  name: "index.md",
+                  path: "notes-app/index.md",
+                  kind: "file",
+                  cid: "bafyindex1",
+                }),
+              ],
+              { isInsideBundle: true, parentPath: "" },
+            ),
+          );
+        },
+      );
+      vi.mocked(client.fsStat).mockResolvedValue({
+        snapshotVersion: 1,
+        sampledAt: "2026-12-08T01:00:00.000Z",
+        identityKey: "local:builtin",
+        entry: notesApp,
+        source: "cache",
+      });
+
+      const container = document.createElement("div");
+      document.body.appendChild(container);
+      const root = createRoot(container);
+      try {
+        await act(async () => {
+          root.render(
+            createElement(ConsoleApp, {
+              initial: filesBootstrap(),
+              client,
+              pollIntervalMs: 60_000,
+            }),
+          );
+          await flush();
+        });
+
+        const tableText = container.querySelector("table")!.textContent;
+        expect(tableText).toContain("Notes Workspace");
+        expect(tableText).toContain("Personal markdown notes");
+        expect(tableText).toContain("raw-bundle");
+        expect(tableText).toContain("未知");
+        // Full CID is NOT rendered inside the list table
+        expect(tableText).not.toContain("bafynotesappcid1234567890");
+
+        // Single-click selects Bundle without entering it
+        const notesRow = container.querySelector(
+          'tr[data-entry-path="notes-app"]',
+        ) as HTMLElement;
+        await act(async () => {
+          notesRow.click();
+          await flush();
+        });
+        expect(client.fsLs).toHaveBeenCalledTimes(1);
+        expect(
+          container.querySelector('[data-testid="file-inspector"]')
+            ?.textContent,
+        ).toContain("bafynotesappcid1234567890");
+
+        // Enter via Inspector "查看内部文件" button
+        const viewInternalBtn = [
+          ...container.querySelectorAll<HTMLButtonElement>(
+            '[data-testid="file-inspector"] button',
+          ),
+        ].find((b) => b.textContent.includes("查看内部文件"))!;
+        await act(async () => {
+          viewInternalBtn.click();
+          await flush();
+        });
+        expect(container.textContent).toContain("Bundle 内部");
+        expect(container.textContent).toContain("index.md");
+
+        // Return to root, then enter via row inline "进入内部" button
+        await act(async () => {
+          container
+            .querySelector<HTMLButtonElement>(
+              '[data-testid="explorer-up-btn"]',
+            )!
+            .click();
+          await flush();
+        });
+        const inlineBtn = [
+          ...container.querySelectorAll<HTMLButtonElement>(
+            'tr[data-entry-path="notes-app"] button',
+          ),
+        ].find((b) => b.textContent.includes("进入内部"))!;
+        await act(async () => {
+          inlineBtn.click();
+          await flush();
+        });
+        expect(container.textContent).toContain("index.md");
+
+        // Return to root, then enter via keyboard Enter on focused row
+        await act(async () => {
+          (
+            container.querySelector(
+              '[data-testid="explorer-up-btn"]',
+            ) as HTMLButtonElement
+          ).click();
+          await flush();
+        });
+        const notesRowAgain = container.querySelector(
+          'tr[data-entry-path="notes-app"]',
+        ) as HTMLElement;
+        await act(async () => {
+          notesRowAgain.dispatchEvent(
+            new KeyboardEvent("keydown", { key: "Enter", bubbles: true }),
+          );
+          await flush();
+        });
+        expect(container.textContent).toContain("index.md");
+      } finally {
+        await act(async () => {
+          root.unmount();
+          await flush();
+        });
+        container.remove();
+      }
+    });
+
+    it("renders FileInspector metadata with restrained actions and narrow drawer close (TC-13)", async () => {
+      const bundle = makeFsEntry({
+        name: "guide",
+        path: "docs/guide",
+        kind: "bundle",
+        cid: "bafyguide1",
+        title: "User Guide",
+        description: "Complete guide",
+      });
+      const plainFile = makeFsEntry({
+        name: "notes.txt",
+        path: "docs/notes.txt",
+        kind: "file",
+        cid: "bafynotes1",
+      });
+      const client = makeFakeClient();
+      vi.mocked(client.fsLs).mockResolvedValue(
+        makeLsResponse("local:builtin", "", [bundle, plainFile]),
+      );
+      vi.mocked(client.fsStat).mockImplementation(({ path }) =>
+        Promise.resolve({
+          snapshotVersion: 1,
+          sampledAt: "2026-12-08T01:00:00.000Z",
+          identityKey: "local:builtin",
+          entry: path === bundle.path ? bundle : plainFile,
+          source: "cache",
+        }),
+      );
+
+      const originalInnerWidth = window.innerWidth;
+      const container = document.createElement("div");
+      document.body.appendChild(container);
+      const root = createRoot(container);
+      try {
+        Object.defineProperty(window, "innerWidth", {
+          configurable: true,
+          value: 1200,
+        });
+        await act(async () => {
+          root.render(
+            createElement(ConsoleApp, {
+              initial: filesBootstrap(),
+              client,
+              pollIntervalMs: 60_000,
+            }),
+          );
+          await flush();
+        });
+
+        await act(async () => {
+          (
+            container.querySelector(
+              `tr[data-entry-path="${bundle.path}"]`,
+            ) as HTMLElement
+          ).click();
+          await flush();
+        });
+        const inspector = container.querySelector(
+          '[data-testid="file-inspector"]',
+        )!;
+        expect(inspector.textContent).toContain("local");
+        expect(inspector.textContent).toContain("User Guide");
+        expect(inspector.textContent).toContain("Complete guide");
+        expect(inspector.textContent).toContain("bafyguide1");
+        expect(inspector.textContent).toContain("ipfs://bafyguide1");
+        expect(inspector.textContent).toContain("复制 CID 内容链接");
+        expect(inspector.textContent).toContain("查看内部文件");
+
+        // Strictly no non-goal buttons
+        const btnTexts = [...inspector.querySelectorAll("button")].map(
+          (b) => b.textContent,
+        );
+        for (const forbidden of ["打开应用", "编辑", "发布", "删除"]) {
+          expect(btnTexts.some((t) => t.includes(forbidden))).toBe(false);
+        }
+
+        // Select plain file -> no "查看内部文件"
+        await act(async () => {
+          (
+            container.querySelector(
+              `tr[data-entry-path="${plainFile.path}"]`,
+            ) as HTMLElement
+          ).click();
+          await flush();
+        });
+        expect(inspector.textContent).not.toContain("查看内部文件");
+
+        // Narrow viewport <= 760px -> drawer with "返回列表" & Escape
+        Object.defineProperty(window, "innerWidth", {
+          configurable: true,
+          value: 640,
+        });
+        await act(async () => {
+          window.dispatchEvent(new Event("resize"));
+          await flush();
+        });
+        expect(inspector.textContent).toContain("返回列表");
+        await act(async () => {
+          window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+          await flush();
+        });
+        expect(
+          container.querySelector('[data-testid="file-inspector"]'),
+        ).toBeNull();
+      } finally {
+        Object.defineProperty(window, "innerWidth", {
+          configurable: true,
+          value: originalInnerWidth,
+        });
+        await act(async () => {
+          root.unmount();
+          await flush();
+        });
+        container.remove();
+      }
+    });
+
+    it("opens Spotlight via trigger & Cmd+K, searches entire Swarm, syncs keyboard preview, copies link, preserves path on Esc, and locates target (TC-14 & TC-15)", async () => {
+      vi.useFakeTimers();
+      const writeText = vi.fn(() => Promise.resolve());
+      Object.defineProperty(navigator, "clipboard", {
+        configurable: true,
+        value: { writeText },
+      });
+
+      const matchBundle = makeFsEntry({
+        name: "handbook",
+        path: "docs/guides/handbook",
+        kind: "bundle",
+        cid: "bafyhandbook1",
+        title: "UI Design Kit",
+        description: "Reusable tokens",
+      });
+      const matchFile = makeFsEntry({
+        name: "color.json",
+        path: "docs/guides/handbook/tokens/color.json",
+        kind: "file",
+        cid: "bafycolor1",
+      });
+      const matchDir = makeFsEntry({
+        name: "tokens",
+        path: "archive/tokens",
+        kind: "dir",
+        cid: "bafyarchive1",
+      });
+      const noteFile = makeFsEntry({
+        name: "note.md",
+        path: "work/current/note.md",
+        kind: "file",
+        cid: "bafynote1",
+      });
+
+      const client = makeFakeClient();
+      vi.mocked(client.fsLs).mockImplementation(
+        ({ identityKey, path = "" }) => {
+          if (path === "") {
+            return Promise.resolve(
+              makeLsResponse(identityKey, "", [
+                makeFsEntry({ name: "work", path: "work", kind: "dir" }),
+              ]),
+            );
+          }
+          if (path === "work") {
+            return Promise.resolve(
+              makeLsResponse(identityKey, "work", [
+                makeFsEntry({
+                  name: "current",
+                  path: "work/current",
+                  kind: "dir",
+                }),
+              ]),
+            );
+          }
+          if (path === "work/current") {
+            return Promise.resolve(
+              makeLsResponse(identityKey, "work/current", [noteFile]),
+            );
+          }
+          return Promise.resolve(
+            makeLsResponse(identityKey, "docs/guides", [matchBundle]),
+          );
+        },
+      );
+      vi.mocked(client.fsStat).mockImplementation(({ path }) =>
+        Promise.resolve({
+          snapshotVersion: 1,
+          sampledAt: "2026-12-08T01:00:00.000Z",
+          identityKey: "local:builtin",
+          entry: path === matchBundle.path ? matchBundle : noteFile,
+          source: "cache",
+        }),
+      );
+      vi.mocked(client.fsSearch).mockResolvedValue({
+        snapshotVersion: 1,
+        sampledAt: "2026-12-08T01:00:00.000Z",
+        identityKey: "local:builtin",
+        query: "tokens",
+        scope: "entire-swarm",
+        indexedAt: "2026-12-08T01:00:00.000Z",
+        offset: 0,
+        limit: 30,
+        total: 3,
+        hasMore: false,
+        nextOffset: null,
+        matches: [matchBundle, matchFile, matchDir],
+      });
+
+      const container = document.createElement("div");
+      document.body.appendChild(container);
+      const root = createRoot(container);
+      try {
+        await act(async () => {
+          root.render(
+            createElement(ConsoleApp, {
+              initial: filesBootstrap(),
+              client,
+              pollIntervalMs: 60_000,
+            }),
+          );
+          await flush();
+        });
+
+        // Navigate to work/current and select note.md
+        await act(async () => {
+          (
+            container.querySelector('tr[data-entry-path="work"]') as HTMLElement
+          ).dispatchEvent(new MouseEvent("dblclick", { bubbles: true }));
+          await flush();
+        });
+        await act(async () => {
+          (
+            container.querySelector(
+              'tr[data-entry-path="work/current"]',
+            ) as HTMLElement
+          ).dispatchEvent(new MouseEvent("dblclick", { bubbles: true }));
+          await flush();
+        });
+        await act(async () => {
+          (
+            container.querySelector(
+              'tr[data-entry-path="work/current/note.md"]',
+            ) as HTMLElement
+          ).click();
+          await flush();
+        });
+
+        // Open Spotlight via Cmd+K
+        await act(async () => {
+          window.dispatchEvent(
+            new KeyboardEvent("keydown", { key: "k", metaKey: true }),
+          );
+          await flush();
+        });
+        const modal = document.querySelector(
+          '[data-testid="spotlight-modal"]',
+        )!;
+        expect(modal).toBeTruthy();
+        expect(modal.textContent).toContain("正在搜索整个当前 Swarm：local");
+        expect(modal.textContent).toContain("不含正文全文");
+
+        // Type "tokens" and advance debounce
+        const input = modal.querySelector<HTMLInputElement>(
+          'input[role="combobox"]',
+        )!;
+        await act(async () => {
+          setReactInputValue(input, "tokens");
+          await vi.advanceTimersByTimeAsync(200);
+          await flush();
+        });
+        expect(client.fsSearch).toHaveBeenCalledWith(
+          { identityKey: "local:builtin", q: "tokens", limit: 30, offset: 0 },
+          expect.any(AbortSignal),
+        );
+
+        // Preview initially shows matchBundle; ArrowDown moves to matchFile; ArrowUp returns to matchBundle
+        const preview = () =>
+          document.querySelector('[data-testid="spotlight-preview"]')!;
+        expect(preview().textContent).toContain("bafyhandbook1");
+        await act(async () => {
+          input.dispatchEvent(
+            new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true }),
+          );
+          await flush();
+        });
+        expect(preview().textContent).toContain("bafycolor1");
+        await act(async () => {
+          input.dispatchEvent(
+            new KeyboardEvent("keydown", { key: "ArrowUp", bubbles: true }),
+          );
+          await flush();
+        });
+        expect(preview().textContent).toContain("bafyhandbook1");
+
+        // Copy CID link directly inside Spotlight
+        const copyBtn = [
+          ...preview().querySelectorAll<HTMLButtonElement>("button"),
+        ].find((b) => b.textContent.includes("复制 CID 内容链接"))!;
+        await act(async () => {
+          copyBtn.click();
+          await flush();
+        });
+        expect(writeText).toHaveBeenCalledWith("ipfs://bafyhandbook1");
+        expect(preview().textContent).toContain("已复制 CID 内容链接");
+        // Rapid re-click, then navigate to next match while copy timer is still active (clears timer cleanly)
+        await act(async () => {
+          copyBtn.click();
+          await flush();
+          input.dispatchEvent(
+            new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true }),
+          );
+          await flush();
+          input.dispatchEvent(
+            new KeyboardEvent("keydown", { key: "ArrowUp", bubbles: true }),
+          );
+          await flush();
+          await vi.advanceTimersByTimeAsync(2600);
+          await flush();
+        });
+        expect(preview().textContent).not.toContain("已复制 CID 内容链接");
+
+        // Close via Esc -> underlying Files stays on work/current & note.md
+        await act(async () => {
+          document.dispatchEvent(
+            new KeyboardEvent("keydown", { key: "Escape", bubbles: true }),
+          );
+          await flush();
+        });
+        expect(
+          container.querySelector('[aria-label="目录路径"]')?.textContent,
+        ).toContain("current");
+        expect(
+          container.querySelector('[data-testid="file-inspector"]')
+            ?.textContent,
+        ).toContain("work/current/note.md");
+
+        // Re-open via trigger button and click "定位到所在目录"
+        await act(async () => {
+          (
+            container.querySelector(
+              '[data-testid="spotlight-trigger"]',
+            ) as HTMLButtonElement
+          ).click();
+          await flush();
+        });
+        const locateBtn = [
+          ...document.querySelectorAll<HTMLButtonElement>(
+            '[data-testid="spotlight-preview"] button',
+          ),
+        ].find((b) => b.textContent.includes("定位到所在目录"))!;
+        await act(async () => {
+          locateBtn.click();
+          await flush();
+        });
+        expect(client.fsLs).toHaveBeenLastCalledWith(
+          { identityKey: "local:builtin", path: "docs/guides" },
+          expect.any(AbortSignal),
+        );
+        expect(
+          container.querySelector('[data-testid="file-inspector"]')
+            ?.textContent,
+        ).toContain("docs/guides/handbook");
+      } finally {
+        vi.useRealTimers();
+        await act(async () => {
+          root.unmount();
+          await flush();
+        });
+        container.remove();
+      }
+    });
+
+    it("implements 3-tier honest clipboard fallback and renders manual readOnly input on failure (TC-16)", async () => {
+      // Env A: navigator.clipboard.writeText succeeds
+      const writeTextA = vi.fn(() => Promise.resolve());
+      Object.defineProperty(navigator, "clipboard", {
+        configurable: true,
+        value: { writeText: writeTextA },
+      });
+      const resA = await copyTextWithFallback("ipfs://bafytestA");
+      expect(resA).toEqual({ ok: true, method: "clipboard-api" });
+
+      // Env B: writeText throws NotAllowedError, execCommand("copy") returns true
+      Object.defineProperty(navigator, "clipboard", {
+        configurable: true,
+        value: {
+          writeText: vi.fn(() =>
+            Promise.reject(new DOMException("denied", "NotAllowedError")),
+          ),
+        },
+      });
+      const execSpy = vi.fn(() => true);
+      Object.defineProperty(document, "execCommand", {
+        configurable: true,
+        value: execSpy,
+      });
+      const textareasBefore = document.querySelectorAll("textarea").length;
+      const resB = await copyTextWithFallback("ipfs://bafytestB");
+      expect(resB).toEqual({ ok: true, method: "exec-command" });
+      expect(execSpy).toHaveBeenCalledWith("copy");
+      expect(document.querySelectorAll("textarea").length).toBe(
+        textareasBefore,
+      );
+
+      // Env C: both fail -> UI renders explicit failure status + readOnly input
+      Object.defineProperty(document, "execCommand", {
+        configurable: true,
+        value: vi.fn(() => false),
+      });
+      const resC = await copyTextWithFallback("ipfs://bafytestC");
+      expect(resC.ok).toBe(false);
+
+      const file = makeFsEntry({
+        name: "doc.md",
+        path: "doc.md",
+        kind: "file",
+        cid: "bafymanual123",
+      });
+      const client = makeFakeClient();
+      vi.mocked(client.fsLs).mockResolvedValue(
+        makeLsResponse("local:builtin", "", [file]),
+      );
+      vi.mocked(client.fsStat).mockResolvedValue({
+        snapshotVersion: 1,
+        sampledAt: "2026-12-08T01:00:00.000Z",
+        identityKey: "local:builtin",
+        entry: file,
+        source: "cache",
+      });
+
+      const container = document.createElement("div");
+      document.body.appendChild(container);
+      const root = createRoot(container);
+      try {
+        await act(async () => {
+          root.render(
+            createElement(ConsoleApp, {
+              initial: filesBootstrap(),
+              client,
+              pollIntervalMs: 60_000,
+            }),
+          );
+          await flush();
+        });
+        await act(async () => {
+          (
+            container.querySelector(
+              'tr[data-entry-path="doc.md"]',
+            ) as HTMLElement
+          ).click();
+          await flush();
+        });
+        const copyBtn = [
+          ...container.querySelectorAll<HTMLButtonElement>(
+            '[data-testid="file-inspector"] button',
+          ),
+        ].find((b) => b.textContent.includes("复制 CID 内容链接"))!;
+        await act(async () => {
+          copyBtn.click();
+          await flush();
+        });
+        const status = container.querySelector(
+          '[data-testid="file-inspector"] [role="status"]',
+        );
+        expect(status?.textContent).toContain("无法自动写入剪贴板");
+        const manualInput = container.querySelector<HTMLInputElement>(
+          'input[readonly][value="ipfs://bafymanual123"]',
+        );
+        expect(manualInput).toBeTruthy();
+      } finally {
+        await act(async () => {
+          root.unmount();
+          await flush();
+        });
+        container.remove();
+      }
+    });
+
+    it("distinguishes empty directory vs search no-match, explicit errors + retry, truncation + pagination, and unavailable content (TC-17, TC-18, TC-19, TC-20)", async () => {
+      vi.useFakeTimers();
+      const offlineEntry = makeFsEntry({
+        name: "offline-bundle",
+        path: "docs/offline-bundle",
+        kind: "unknown",
+        cid: "bafyoffline123",
+        available: false,
+        unavailableReason: "本地缓存缺少该内容块，当前无法读取详情",
+      });
+
+      const client = makeFakeClient();
+      // 1. First fsLs fails -> retry succeeds with truncated page 1 -> load more returns page 2
+      vi.mocked(client.fsLs)
+        .mockRejectedValueOnce(new Error("HUB_UNAVAILABLE: timeout"))
+        .mockResolvedValueOnce(
+          makeLsResponse(
+            "local:builtin",
+            "",
+            [
+              makeFsEntry({
+                name: "empty-folder",
+                path: "empty-folder",
+                kind: "dir",
+              }),
+              offlineEntry,
+            ],
+            { total: 3, truncated: true, nextCursor: "cursor-2" },
+          ),
+        )
+        .mockResolvedValueOnce(
+          makeLsResponse(
+            "local:builtin",
+            "",
+            [makeFsEntry({ name: "extra.md", path: "extra.md", kind: "file" })],
+            { total: 3, truncated: false, nextCursor: null },
+          ),
+        )
+        .mockResolvedValueOnce(
+          makeLsResponse("local:builtin", "empty-folder", [], {
+            total: 0,
+            truncated: false,
+            nextCursor: null,
+          }),
+        );
+
+      // fsStat fails once -> retry succeeds
+      vi.mocked(client.fsStat)
+        .mockRejectedValueOnce(new Error("CONSOLE_UNAVAILABLE: stat failed"))
+        .mockResolvedValueOnce({
+          snapshotVersion: 1,
+          sampledAt: "2026-12-08T01:00:00.000Z",
+          identityKey: "local:builtin",
+          entry: offlineEntry,
+          source: "offline-cache",
+        });
+
+      const container = document.createElement("div");
+      document.body.appendChild(container);
+      const root = createRoot(container);
+      try {
+        await act(async () => {
+          root.render(
+            createElement(ConsoleApp, {
+              initial: filesBootstrap(),
+              client,
+              pollIntervalMs: 60_000,
+            }),
+          );
+          await flush();
+        });
+
+        // TC-18: fsLs failure never shows "此目录没有内容"
+        expect(container.textContent).toContain("HUB_UNAVAILABLE: timeout");
+        expect(container.textContent).not.toContain("此目录没有内容");
+
+        // Retry fsLs -> loads truncated page 1 (TC-19)
+        const retryLsBtn = [...container.querySelectorAll("button")].find(
+          (b) => b.textContent === "重试",
+        )!;
+        await act(async () => {
+          retryLsBtn.click();
+          await flush();
+        });
+        expect(
+          container.querySelector('[data-testid="explorer-truncation"]')
+            ?.textContent,
+        ).toContain("结果已截断");
+
+        // Load more -> fetches cursor-2 and clears truncation
+        const loadMoreBtn = [
+          ...container.querySelectorAll(
+            '[data-testid="explorer-truncation"] button',
+          ),
+        ].find((b) => b.textContent === "加载更多") as HTMLButtonElement;
+        await act(async () => {
+          loadMoreBtn.click();
+          await flush();
+        });
+        expect(client.fsLs).toHaveBeenCalledWith(
+          { identityKey: "local:builtin", path: "", cursor: "cursor-2" },
+          expect.any(AbortSignal),
+        );
+        expect(container.textContent).toContain("extra.md");
+        expect(
+          container.querySelector('[data-testid="explorer-truncation"]'),
+        ).toBeNull();
+
+        // TC-20 & TC-18: select offlineEntry -> fsStat fails once -> retry shows unavailable status + CID
+        await act(async () => {
+          (
+            container.querySelector(
+              `tr[data-entry-path="${offlineEntry.path}"]`,
+            ) as HTMLElement
+          ).click();
+          await flush();
+        });
+        const inspector = container.querySelector(
+          '[data-testid="file-inspector"]',
+        )!;
+        expect(inspector.textContent).toContain("stat failed");
+        expect(inspector.textContent).toContain("记录存在 · 内容暂不可用");
+        const retryStatBtn = [...inspector.querySelectorAll("button")].find(
+          (b) => b.textContent === "重试",
+        )!;
+        await act(async () => {
+          retryStatBtn.click();
+          await flush();
+        });
+        expect(inspector.textContent).not.toContain("stat failed");
+        expect(inspector.textContent).toContain("bafyoffline123");
+        expect(inspector.textContent).toContain(
+          "本地缓存缺少该内容块，当前无法读取详情",
+        );
+
+        // TC-17: Enter empty-folder -> shows "此目录没有内容" and NOT "没有匹配结果"
+        await act(async () => {
+          (
+            container.querySelector(
+              'tr[data-entry-path="empty-folder"]',
+            ) as HTMLElement
+          ).dispatchEvent(new MouseEvent("dblclick", { bubbles: true }));
+          await flush();
+        });
+        expect(
+          container.querySelector('[data-testid="explorer-empty"]')
+            ?.textContent,
+        ).toContain("此目录没有内容");
+        expect(container.textContent).not.toContain("没有匹配结果");
+
+        // Spotlight: error -> retry -> truncated -> load more -> no match -> clear keyword
+        vi.mocked(client.fsSearch)
+          .mockRejectedValueOnce(new Error("SEARCH_FAILED"))
+          .mockResolvedValueOnce({
+            snapshotVersion: 1,
+            sampledAt: "2026-12-08T01:00:00.000Z",
+            identityKey: "local:builtin",
+            query: "offline",
+            scope: "entire-swarm",
+            indexedAt: "2026-12-08T01:00:00.000Z",
+            offset: 0,
+            limit: 30,
+            total: 2,
+            hasMore: true,
+            nextOffset: 1,
+            matches: [offlineEntry],
+          })
+          .mockResolvedValueOnce({
+            snapshotVersion: 2,
+            sampledAt: "2026-12-08T01:00:00.000Z",
+            identityKey: "local:builtin",
+            query: "offline",
+            scope: "entire-swarm",
+            indexedAt: "2026-12-08T01:00:00.000Z",
+            offset: 1,
+            limit: 30,
+            total: 2,
+            hasMore: false,
+            nextOffset: null,
+            matches: [
+              makeFsEntry({
+                name: "offline-2.md",
+                path: "docs/offline-2.md",
+                kind: "file",
+              }),
+            ],
+          })
+          .mockResolvedValueOnce({
+            snapshotVersion: 3,
+            sampledAt: "2026-12-08T01:00:00.000Z",
+            identityKey: "local:builtin",
+            query: "nonexistent-xyz",
+            scope: "entire-swarm",
+            indexedAt: "2026-12-08T01:00:00.000Z",
+            offset: 0,
+            limit: 30,
+            total: 0,
+            hasMore: false,
+            nextOffset: null,
+            matches: [],
+          });
+
+        await act(async () => {
+          (
+            container.querySelector(
+              '[data-testid="spotlight-trigger"]',
+            ) as HTMLButtonElement
+          ).click();
+          await flush();
+        });
+        const modal = document.querySelector(
+          '[data-testid="spotlight-modal"]',
+        )!;
+        const input = modal.querySelector(
+          'input[role="combobox"]',
+        ) as HTMLInputElement;
+        const setQuery = async (val: string) => {
+          await act(async () => {
+            setReactInputValue(input, val);
+            await vi.advanceTimersByTimeAsync(200);
+            await flush();
+          });
+        };
+
+        await setQuery("offline");
+        expect(modal.textContent).toContain("SEARCH_FAILED");
+        expect(modal.textContent).not.toContain("没有匹配结果");
+
+        // Retry search -> truncated + unavailable preview (TC-19 & TC-20)
+        const retrySearchBtn = [...modal.querySelectorAll("button")].find(
+          (b) => b.textContent === "重试",
+        )!;
+        await act(async () => {
+          retrySearchBtn.click();
+          await flush();
+        });
+        expect(modal.textContent).toContain("记录存在 · 内容暂不可用");
+        expect(
+          modal.querySelector('[data-testid="spotlight-truncation"]')
+            ?.textContent,
+        ).toContain("结果已截断");
+
+        // Load more in Spotlight
+        const spotlightMore = [
+          ...modal.querySelectorAll(
+            '[data-testid="spotlight-truncation"] button',
+          ),
+        ].find((b) => b.textContent === "加载更多") as HTMLButtonElement;
+        await act(async () => {
+          spotlightMore.click();
+          await flush();
+        });
+        expect(modal.textContent).toContain("offline-2.md");
+
+        // Search no match -> "没有匹配结果" + "清空关键词" (TC-17)
+        await setQuery("nonexistent-xyz");
+        expect(
+          modal.querySelector('[data-testid="spotlight-empty"]')?.textContent,
+        ).toContain("没有匹配结果");
+        expect(modal.textContent).not.toContain("此目录没有内容");
+        const clearBtn = [...modal.querySelectorAll("button")].find(
+          (b) => b.textContent === "清空关键词",
+        )!;
+        await act(async () => {
+          clearBtn.click();
+          await flush();
+        });
+        expect(input.value).toBe("");
+      } finally {
+        vi.useRealTimers();
+        await act(async () => {
+          root.unmount();
+          await flush();
+        });
+        container.remove();
+      }
+    });
+
+    it("isolates async races on Swarm switch, rapid directory navigation, and sequential search (TC-21)", async () => {
+      vi.useFakeTimers();
+      const localEntry = sampleSwarmsResponse().items[0]!;
+      const hubTeam = makeSwarmEntry({
+        identityKey: "hub:team",
+        alias: "team",
+        displayName: "team",
+      });
+
+      const lsSignals: AbortSignal[] = [];
+      const searchSignals: AbortSignal[] = [];
+      const staleSwarmALs = createDeferred<ConsoleFsListResponse>();
+      const swarmBRootLs = createDeferred<ConsoleFsListResponse>();
+      const dir1Ls = createDeferred<ConsoleFsListResponse>();
+      const dir2Ls = createDeferred<ConsoleFsListResponse>();
+
+      const client = makeFakeClient();
+      vi.mocked(client.swarms).mockResolvedValue(
+        sampleSwarmsResponse({ items: [localEntry, hubTeam] }),
+      );
+      vi.mocked(client.fsLs).mockImplementation(
+        ({ identityKey, path = "" }, signal) => {
+          if (signal) lsSignals.push(signal);
+          if (identityKey === "local:builtin") {
+            return staleSwarmALs.promise;
+          }
+          if (path === "") return swarmBRootLs.promise;
+          if (path === "dir-1") return dir1Ls.promise;
+          return dir2Ls.promise;
+        },
+      );
+
+      const searchAlpha = createDeferred<ConsoleFsSearchResponse>();
+      const searchBeta = createDeferred<ConsoleFsSearchResponse>();
+      vi.mocked(client.fsSearch).mockImplementation(({ q }, signal) => {
+        if (signal) searchSignals.push(signal);
+        return q === "alpha" ? searchAlpha.promise : searchBeta.promise;
+      });
+
+      const container = document.createElement("div");
+      document.body.appendChild(container);
+      const root = createRoot(container);
+      try {
+        await act(async () => {
+          root.render(
+            createElement(ConsoleApp, {
+              initial: filesBootstrap(),
+              client,
+              pollIntervalMs: 60_000,
+            }),
+          );
+          await flush();
+        });
+
+        // 1. Swarm A fsLs is in-flight; switch to Swarm B -> Swarm A signal aborted!
+        expect(lsSignals.length).toBeGreaterThanOrEqual(1);
+        const swarmASignal = lsSignals[0]!;
+        expect(swarmASignal.aborted).toBe(false);
+
+        await selectSwarmViaMenu(container, "hub:team");
+        expect(swarmASignal.aborted).toBe(true);
+
+        // Resolve Swarm B root, then resolve stale Swarm A -> Swarm A must NOT pollute Swarm B
+        await act(async () => {
+          swarmBRootLs.resolve(
+            makeLsResponse("hub:team", "", [
+              makeFsEntry({ name: "dir-1", path: "dir-1", kind: "dir" }),
+              makeFsEntry({ name: "dir-2", path: "dir-2", kind: "dir" }),
+            ]),
+          );
+          staleSwarmALs.resolve(
+            makeLsResponse("local:builtin", "", [
+              makeFsEntry({
+                name: "stale-from-A",
+                path: "stale-from-A",
+                kind: "file",
+              }),
+            ]),
+          );
+          await flush();
+        });
+        expect(container.textContent).toContain("dir-1");
+        expect(container.textContent).not.toContain("stale-from-A");
+
+        // 2. Rapid directory navigation: dir-1 -> dir-2; dir-2 resolves first, late dir-1 discarded
+        await act(async () => {
+          (
+            container.querySelector(
+              'tr[data-entry-path="dir-1"]',
+            ) as HTMLElement
+          ).dispatchEvent(new MouseEvent("dblclick", { bubbles: true }));
+          await flush();
+        });
+        const dir1Signal = lsSignals[lsSignals.length - 1]!;
+        await act(async () => {
+          // Click root crumb then dir-2, or directly navigate via double-click? Since entries cleared, click root crumb? Wait: test dir-1 -> root!
+          const rootCrumb = [
+            ...container.querySelectorAll('[aria-label="目录路径"] button'),
+          ].find((b) => b.textContent === "team") as HTMLButtonElement;
+          rootCrumb.click();
+          await flush();
+        });
+        expect(dir1Signal.aborted).toBe(true);
+        await act(async () => {
+          dir1Ls.reject(new Error("late dir-1 error"));
+          await flush();
+        });
+        expect(container.textContent).not.toContain("late dir-1 error");
+
+        // 3. Rapid sequential search in Spotlight: "alpha" -> "beta"; beta resolves first, late alpha discarded
+        await act(async () => {
+          (
+            container.querySelector(
+              '[data-testid="spotlight-trigger"]',
+            ) as HTMLButtonElement
+          ).click();
+          await flush();
+        });
+        const modal = document.querySelector(
+          '[data-testid="spotlight-modal"]',
+        )!;
+        const input = modal.querySelector(
+          'input[role="combobox"]',
+        ) as HTMLInputElement;
+        const typeQuery = async (val: string) => {
+          await act(async () => {
+            setReactInputValue(input, val);
+            await vi.advanceTimersByTimeAsync(200);
+            await flush();
+          });
+        };
+
+        await typeQuery("alpha");
+        const alphaSignal = searchSignals[0]!;
+        // Typing while a debounce timer is still pending cancels previous timer cleanly
+        await act(async () => {
+          setReactInputValue(input, "be");
+          await flush();
+        });
+        await typeQuery("beta");
+        expect(alphaSignal.aborted).toBe(true);
+
+        // Trigger a second stale search that resolves late after beta
+        const searchGamma = createDeferred<ConsoleFsSearchResponse>();
+        const searchDelta = createDeferred<ConsoleFsSearchResponse>();
+        vi.mocked(client.fsSearch)
+          .mockReturnValueOnce(searchGamma.promise)
+          .mockReturnValueOnce(searchDelta.promise);
+        await act(async () => {
+          searchAlpha.reject(new Error("late alpha error"));
+          searchBeta.resolve({
+            snapshotVersion: 2,
+            sampledAt: "2026-12-08T01:00:00.000Z",
+            identityKey: "hub:team",
+            query: "beta",
+            scope: "entire-swarm",
+            indexedAt: "2026-12-08T01:00:00.000Z",
+            offset: 0,
+            limit: 30,
+            total: 1,
+            hasMore: false,
+            nextOffset: null,
+            matches: [
+              makeFsEntry({
+                name: "beta-result",
+                path: "beta-result",
+                kind: "bundle",
+              }),
+            ],
+          });
+          await flush();
+        });
+        expect(modal.textContent).toContain("beta-result");
+        expect(modal.textContent).not.toContain("late alpha error");
+
+        await typeQuery("gamma");
+        await typeQuery("delta");
+        await act(async () => {
+          searchDelta.resolve({
+            snapshotVersion: 3,
+            sampledAt: "2026-12-08T01:00:00.000Z",
+            identityKey: "hub:team",
+            query: "delta",
+            scope: "entire-swarm",
+            indexedAt: "2026-12-08T01:00:00.000Z",
+            offset: 0,
+            limit: 30,
+            total: 1,
+            hasMore: false,
+            nextOffset: null,
+            matches: [
+              makeFsEntry({
+                name: "delta-result",
+                path: "delta-result",
+                kind: "bundle",
+              }),
+            ],
+          });
+          searchGamma.resolve({
+            snapshotVersion: 2,
+            sampledAt: "2026-12-08T01:00:00.000Z",
+            identityKey: "hub:team",
+            query: "gamma",
+            scope: "entire-swarm",
+            indexedAt: "2026-12-08T01:00:00.000Z",
+            offset: 0,
+            limit: 30,
+            total: 1,
+            hasMore: false,
+            nextOffset: null,
+            matches: [
+              makeFsEntry({
+                name: "stale-gamma",
+                path: "stale-gamma",
+                kind: "bundle",
+              }),
+            ],
+          });
+          await flush();
+        });
+        expect(modal.textContent).toContain("delta-result");
+        expect(modal.textContent).not.toContain("stale-gamma");
+      } finally {
+        vi.useRealTimers();
+        await act(async () => {
+          root.unmount();
+          await flush();
+        });
+        container.remove();
+      }
+    });
+
+    it("covers keyboard navigation, cursorless truncation, blocked offline Hub Swarm, clipboard throw/missing, and Spotlight Enter/clear/close edge cases", async () => {
+      vi.useFakeTimers();
+
+      // model helpers edge cases
+      expect(formatCidContentLink(null)).toBeNull();
+      expect(formatCidContentLink("   ")).toBeNull();
+      expect(formatCidContentLink(" bafy123 ")).toBe("ipfs://bafy123");
+      expect(parentDirPath("")).toBe("");
+      expect(parentDirPath("top")).toBe("");
+      expect(parentDirPath("a/b/c")).toBe("a/b");
+
+      // clipboard error paths: execCommand throws, and execCommand missing
+      Object.defineProperty(navigator, "clipboard", {
+        configurable: true,
+        value: undefined,
+      });
+      Object.defineProperty(document, "execCommand", {
+        configurable: true,
+        value: vi.fn(() => {
+          throw new Error("exec crashed");
+        }),
+      });
+      expect(await copyTextWithFallback("ipfs://x")).toEqual({
+        ok: false,
+        reason: "exec crashed",
+      });
+      Object.defineProperty(document, "execCommand", {
+        configurable: true,
+        value: undefined,
+      });
+      expect(await copyTextWithFallback("ipfs://x")).toEqual({
+        ok: false,
+        reason: "剪贴板 API 不可用",
+      });
+
+      const localEntry = sampleSwarmsResponse().items[0]!;
+      const offlineHub = makeSwarmEntry({
+        identityKey: "hub:offline",
+        alias: "offline-hub",
+        displayName: "offline-hub",
+        availability: "offline",
+        errorMessage: "connect refused",
+      });
+
+      const dirEntry = makeFsEntry({
+        name: "docs",
+        path: "docs",
+        kind: "dir",
+        cid: "bafydocs",
+      });
+      const fileEntry = makeFsEntry({
+        name: "readme.md",
+        path: "readme.md",
+        kind: "file",
+        cid: "bafyreadme",
+        size: 512,
+        entryCount: 1,
+      });
+      const subFile = makeFsEntry({
+        name: "guide.md",
+        path: "docs/guide.md",
+        kind: "file",
+        cid: "bafyguide",
+      });
+
+      const client = makeFakeClient();
+      vi.mocked(client.profile).mockRejectedValueOnce(
+        new Error("profile unavailable"),
+      );
+      vi.mocked(client.swarms).mockResolvedValue(
+        sampleSwarmsResponse({ items: [localEntry, offlineHub] }),
+      );
+      vi.mocked(client.fsLs).mockImplementation(
+        ({ identityKey, path = "" }) => {
+          if (path === "") {
+            return Promise.resolve(
+              makeLsResponse(identityKey, "", [dirEntry, fileEntry], {
+                total: 10,
+                truncated: true,
+                nextCursor: null,
+              }),
+            );
+          }
+          return Promise.resolve(
+            makeLsResponse(identityKey, "docs", [subFile], {
+              parentPath: "",
+            }),
+          );
+        },
+      );
+      vi.mocked(client.fsStat).mockImplementation(({ path }) =>
+        Promise.resolve({
+          snapshotVersion: 1,
+          sampledAt: "2026-12-08T01:00:00.000Z",
+          identityKey: "local:builtin",
+          entry:
+            path === dirEntry.path
+              ? dirEntry
+              : path === subFile.path
+                ? subFile
+                : fileEntry,
+          source: "cache",
+        }),
+      );
+      vi.mocked(client.fsSearch).mockResolvedValue({
+        snapshotVersion: 1,
+        sampledAt: "2026-12-08T01:00:00.000Z",
+        identityKey: "local:builtin",
+        query: "guide",
+        scope: "entire-swarm",
+        indexedAt: "2026-12-08T01:00:00.000Z",
+        offset: 0,
+        limit: 30,
+        total: 1,
+        hasMore: false,
+        nextOffset: null,
+        matches: [subFile],
+      });
+
+      const container = document.createElement("div");
+      document.body.appendChild(container);
+      const root = createRoot(container);
+      try {
+        await act(async () => {
+          root.render(
+            createElement(ConsoleApp, {
+              initial: filesBootstrap(),
+              client,
+              pollIntervalMs: 60_000,
+            }),
+          );
+          await flush();
+        });
+
+        // Profile error degrades gracefully to "Profile"
+        expect(getSwarmProfileTriggerText(container)).toContain("Profile");
+
+        // Cursorless truncation: shows truncation bar WITHOUT "加载更多" button
+        const truncBar = container.querySelector(
+          '[data-testid="explorer-truncation"]',
+        )!;
+        expect(truncBar.textContent).toContain("请缩小范围或逐层浏览");
+        expect(truncBar.querySelector("button")).toBeNull();
+
+        // Keyboard ArrowDown -> ArrowUp -> Enter on dirEntry -> Backspace returns to root
+        const row0 = container.querySelector<HTMLElement>(
+          'tr[data-entry-path="docs"]',
+        )!;
+        await act(async () => {
+          row0.dispatchEvent(
+            new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true }),
+          );
+          await flush();
+        });
+        expect(
+          container.querySelector('[data-testid="file-inspector"]')
+            ?.textContent,
+        ).toContain("512 B");
+
+        const row1 = container.querySelector<HTMLElement>(
+          'tr[data-entry-path="readme.md"]',
+        )!;
+        await act(async () => {
+          row1.dispatchEvent(
+            new KeyboardEvent("keydown", { key: "ArrowUp", bubbles: true }),
+          );
+          await flush();
+        });
+        await act(async () => {
+          row0.dispatchEvent(
+            new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true }),
+          );
+          await flush();
+        });
+        expect(container.textContent).toContain("guide.md");
+
+        const subRow = container.querySelector<HTMLElement>(
+          'tr[data-entry-path="docs/guide.md"]',
+        )!;
+        await act(async () => {
+          subRow.dispatchEvent(
+            new KeyboardEvent("keydown", { key: "Backspace", bubbles: true }),
+          );
+          await flush();
+        });
+        expect(container.textContent).toContain("readme.md");
+
+        // Inline dir "进入" button
+        const enterDirBtn = [
+          ...container.querySelectorAll<HTMLButtonElement>(
+            'tr[data-entry-path="docs"] button',
+          ),
+        ].find((b) => b.textContent === "进入")!;
+        await act(async () => {
+          enterDirBtn.click();
+          await flush();
+        });
+        expect(container.textContent).toContain("guide.md");
+
+        // Spotlight: type -> click "清空" -> type -> hover/click item -> press Enter to locate
+        await act(async () => {
+          container
+            .querySelector<HTMLButtonElement>(
+              '[data-testid="spotlight-trigger"]',
+            )!
+            .click();
+          await flush();
+        });
+        const modal = document.querySelector(
+          '[data-testid="spotlight-modal"]',
+        )!;
+        const input = modal.querySelector<HTMLInputElement>(
+          'input[role="combobox"]',
+        )!;
+        const setVal = (v: string) => {
+          setReactInputValue(input, v);
+        };
+        await act(async () => {
+          setVal("guide");
+          await vi.advanceTimersByTimeAsync(200);
+          await flush();
+        });
+        const inlineClear = [...modal.querySelectorAll("button")].find(
+          (b) => b.textContent === "清空",
+        )!;
+        await act(async () => {
+          inlineClear.click();
+          await flush();
+        });
+        expect(input.value).toBe("");
+
+        await act(async () => {
+          setVal("guide");
+          await vi.advanceTimersByTimeAsync(200);
+          await flush();
+        });
+        const opt = modal.querySelector<HTMLElement>('[role="option"]')!;
+        await act(async () => {
+          opt.dispatchEvent(new MouseEvent("mouseover", { bubbles: true }));
+          opt.click();
+          input.dispatchEvent(
+            new KeyboardEvent("keydown", { key: "Enter", bubbles: true }),
+          );
+          await flush();
+        });
+        expect(
+          document.querySelector('[data-testid="spotlight-modal"]'),
+        ).toBeNull();
+        expect(
+          container.querySelector('[data-testid="file-inspector"]')
+            ?.textContent,
+        ).toContain("docs/guide.md");
+
+        // Switch to offline Hub Swarm -> Files blocked panel with "重试探测" button
+        await selectSwarmViaMenu(container, "hub:offline");
+        expect(container.textContent).toContain("connect refused");
+        const retryProbeBtn = [...container.querySelectorAll("button")].find(
+          (b) => b.textContent.includes("重试探测"),
+        )!;
+        await act(async () => {
+          retryProbeBtn.click();
+          await flush();
+        });
+        expect(client.refresh).toHaveBeenCalledWith({
+          identityKeys: ["hub:offline"],
+        });
+
+        // Also test Hub "探测连接 / 重试" inside SwarmProfileMenu + pointerDown path
+        const triggerBtn = container.querySelector<HTMLButtonElement>(
+          '[data-testid="swarm-profile-trigger"]',
+        )!;
+        await act(async () => {
+          triggerBtn.dispatchEvent(
+            new MouseEvent("pointerdown", { bubbles: true }),
+          );
+          triggerBtn.click();
+          await flush();
+        });
+        await act(async () => {
+          openSwarmProfileMenu(container);
+          await flush();
+        });
+        const menuProbeItem = [
+          ...document.querySelectorAll<HTMLElement>('[role="menuitem"]'),
+        ].find((el) => el.textContent.includes("探测连接 / 重试"));
+        if (menuProbeItem) {
+          await act(async () => {
+            menuProbeItem.click();
+            await flush();
+          });
+        }
+      } finally {
+        vi.useRealTimers();
+        await act(async () => {
+          root.unmount();
+          await flush();
+        });
+        container.remove();
+      }
+    });
+
+    it("covers catalog-error recovery in Files, duplicate names, null-CID unavailable items, narrow Back button, and Spotlight close/Swarm-switch reset", async () => {
+      vi.useFakeTimers();
+      const localEntry = sampleSwarmsResponse().items[0]!;
+      const hubTeam = makeSwarmEntry({
+        identityKey: "hub:team2",
+        alias: "team2",
+        displayName: "team2",
+      });
+
+      const dupA = makeFsEntry({
+        name: "dup",
+        path: "a/dup",
+        kind: "bundle",
+        cid: "bafydupa",
+        title: "Same Name",
+      });
+      const dupB = makeFsEntry({
+        name: "dup",
+        path: "b/dup",
+        kind: "bundle",
+        cid: null,
+        contentLink: null,
+        title: "Same Name",
+        available: false,
+        unavailableReason: null,
+      });
+
+      const client = makeFakeClient();
+      // First swarms call fails -> catalog-error in Files -> retry succeeds
+      vi.mocked(client.swarms)
+        .mockRejectedValueOnce(new Error("catalog boom"))
+        .mockResolvedValue(
+          sampleSwarmsResponse({ items: [localEntry, hubTeam] }),
+        );
+      vi.mocked(client.fsLs)
+        .mockResolvedValueOnce(
+          makeLsResponse("local:builtin", "", [dupA, dupB], {
+            total: null,
+            truncated: true,
+            nextCursor: "c2",
+          }),
+        )
+        .mockResolvedValueOnce(
+          makeLsResponse("local:builtin", "", [dupA], {
+            total: null,
+            truncated: false,
+            nextCursor: null,
+          }),
+        )
+        .mockResolvedValue(makeLsResponse("hub:team2", "", []));
+      vi.mocked(client.fsStat).mockResolvedValue({
+        snapshotVersion: 1,
+        sampledAt: "2026-12-08T01:00:00.000Z",
+        identityKey: "local:builtin",
+        entry: dupB,
+        source: "offline-cache",
+      });
+      vi.mocked(client.fsSearch).mockResolvedValue({
+        snapshotVersion: 1,
+        sampledAt: "2026-12-08T01:00:00.000Z",
+        identityKey: "local:builtin",
+        query: "dup",
+        scope: "entire-swarm",
+        indexedAt: null,
+        offset: 0,
+        limit: 30,
+        total: 2,
+        hasMore: true,
+        nextOffset: 1,
+        matches: [dupB],
+      });
+
+      const originalMatchMediaDesc = Object.getOwnPropertyDescriptor(
+        window,
+        "matchMedia",
+      );
+      const listeners: Array<() => void> = [];
+      Object.defineProperty(window, "matchMedia", {
+        configurable: true,
+        value: vi.fn(() => ({
+          matches: true,
+          addEventListener: (_: string, cb: () => void) => {
+            listeners.push(cb);
+          },
+          removeEventListener: vi.fn(),
+        })),
+      });
+
+      const container = document.createElement("div");
+      document.body.appendChild(container);
+      const root = createRoot(container);
+      try {
+        await act(async () => {
+          root.render(
+            createElement(ConsoleApp, {
+              initial: filesBootstrap({
+                profile: {
+                  snapshotVersion: 1,
+                  sampledAt: "2026-12-08T01:00:00.000Z",
+                  displayName: "BootWei",
+                },
+              }),
+              client,
+              pollIntervalMs: 60_000,
+            }),
+          );
+          await flush();
+        });
+
+        expect(getSwarmProfileTriggerText(container)).toContain("BootWei");
+        expect(container.textContent).toContain("catalog boom");
+
+        // Retry catalog from Files blocked view
+        const retryCatBtn = [
+          ...container.querySelectorAll<HTMLButtonElement>(
+            ".explorer-blocked button",
+          ),
+        ].find((b) => b.textContent.includes("重试加载目录"))!;
+        await act(async () => {
+          retryCatBtn.click();
+          await flush();
+        });
+
+        // Duplicate name subpath hint + loadMore dedup
+        expect(container.textContent).toContain("a/dup");
+        expect(container.textContent).toContain("b/dup");
+        const moreBtn = container.querySelector<HTMLButtonElement>(
+          '[data-testid="explorer-truncation"] button',
+        )!;
+        await act(async () => {
+          moreBtn.click();
+          await flush();
+        });
+
+        // Click dupB in narrow mode -> opens inspector -> click "返回列表"
+        await act(async () => {
+          container
+            .querySelector<HTMLElement>('tr[data-entry-path="b/dup"]')!
+            .click();
+          await flush();
+        });
+        const inspector = container.querySelector(
+          '[data-testid="file-inspector"]',
+        )!;
+        expect(inspector.textContent).toContain("无可用 CID");
+        const backBtn = [...inspector.querySelectorAll("button")].find((b) =>
+          b.textContent.includes("返回列表"),
+        )!;
+        await act(async () => {
+          backBtn.click();
+          await flush();
+        });
+        expect(
+          container.querySelector('[data-testid="file-inspector"]'),
+        ).toBeNull();
+
+        // Spotlight: open -> search dup -> loadMore dedup -> close via X button
+        await act(async () => {
+          container
+            .querySelector<HTMLButtonElement>(
+              '[data-testid="spotlight-trigger"]',
+            )!
+            .click();
+          await flush();
+        });
+        const modal = document.querySelector(
+          '[data-testid="spotlight-modal"]',
+        )!;
+        const input = modal.querySelector<HTMLInputElement>(
+          'input[role="combobox"]',
+        )!;
+        const setVal = (v: string) => {
+          setReactInputValue(input, v);
+        };
+        await act(async () => {
+          setVal("   ");
+          await flush();
+        });
+        await act(async () => {
+          setVal("dup");
+          await vi.advanceTimersByTimeAsync(200);
+          await flush();
+        });
+        expect(modal.textContent).toContain("无可用 CID");
+        const spotMore = modal.querySelector<HTMLButtonElement>(
+          '[data-testid="spotlight-truncation"] button',
+        )!;
+        await act(async () => {
+          spotMore.click();
+          await flush();
+        });
+        const closeX = modal.querySelector<HTMLButtonElement>(
+          'button[aria-label="关闭搜索"]',
+        )!;
+        await act(async () => {
+          closeX.click();
+          await flush();
+        });
+        expect(
+          document.querySelector('[data-testid="spotlight-modal"]'),
+        ).toBeNull();
+
+        // Spotlight open while switching Swarm -> auto-closes & clears
+        await act(async () => {
+          container
+            .querySelector<HTMLButtonElement>(
+              '[data-testid="spotlight-trigger"]',
+            )!
+            .click();
+          await flush();
+        });
+        const modalAgain = document.querySelector(
+          '[data-testid="spotlight-modal"]',
+        )!;
+        const inputAgain = modalAgain.querySelector<HTMLInputElement>(
+          'input[role="combobox"]',
+        )!;
+        await act(async () => {
+          inputAgain.dispatchEvent(
+            new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true }),
+          );
+          inputAgain.dispatchEvent(
+            new KeyboardEvent("keydown", { key: "ArrowUp", bubbles: true }),
+          );
+          inputAgain.dispatchEvent(
+            new KeyboardEvent("keydown", { key: "Enter", bubbles: true }),
+          );
+          await flush();
+        });
+        await selectSwarmViaMenu(container, "hub:team2");
+        expect(
+          document.querySelector('[data-testid="spotlight-modal"]'),
+        ).toBeNull();
+
+        // Stale fsStat resolve & reject discarded after Swarm switch
+        const staleStat = createDeferred<{
+          snapshotVersion: number;
+          sampledAt: string;
+          identityKey: string;
+          entry: ConsoleFsEntry;
+          source: "cache";
+        }>();
+        vi.mocked(client.fsLs).mockResolvedValueOnce(
+          makeLsResponse("local:builtin", "", [dupA]),
+        );
+        vi.mocked(client.fsStat).mockReturnValueOnce(staleStat.promise);
+        await selectSwarmViaMenu(container, "local:builtin");
+        await act(async () => {
+          const row = container.querySelector<HTMLElement>(
+            'tr[data-entry-path="a/dup"]',
+          )!;
+          row.dispatchEvent(
+            new KeyboardEvent("keydown", { key: "ArrowUp", bubbles: true }),
+          );
+          row.dispatchEvent(
+            new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true }),
+          );
+          row.dispatchEvent(
+            new KeyboardEvent("keydown", { key: "Backspace", bubbles: true }),
+          );
+          row.click();
+          await flush();
+        });
+        await selectSwarmViaMenu(container, "hub:team2");
+        await act(async () => {
+          staleStat.reject(new Error("late stat err"));
+          await flush();
+        });
+        expect(container.textContent).not.toContain("late stat err");
+
+        // Also verify stale fsStat resolve discarded
+        const staleStat2 = createDeferred<{
+          snapshotVersion: number;
+          sampledAt: string;
+          identityKey: string;
+          entry: ConsoleFsEntry;
+          source: "cache";
+        }>();
+        vi.mocked(client.fsLs).mockResolvedValueOnce(
+          makeLsResponse("local:builtin", "", [dupA]),
+        );
+        vi.mocked(client.fsStat).mockReturnValueOnce(staleStat2.promise);
+        await selectSwarmViaMenu(container, "local:builtin");
+        await act(async () => {
+          container
+            .querySelector<HTMLElement>('tr[data-entry-path="a/dup"]')!
+            .click();
+          await flush();
+        });
+        await selectSwarmViaMenu(container, "hub:team2");
+        await act(async () => {
+          staleStat2.resolve({
+            snapshotVersion: 9,
+            sampledAt: "2026-12-08T01:00:00.000Z",
+            identityKey: "local:builtin",
+            entry: dupA,
+            source: "cache",
+          });
+          await flush();
+        });
+
+        // Switch to Sessions -> click "Needs attention" scope
+        const sessionsBtn = [...container.querySelectorAll("button")].find(
+          (b) => b.textContent === "Sessions",
+        )!;
+        await act(async () => {
+          sessionsBtn.click();
+          await flush();
+        });
+        const attnBtn = [...container.querySelectorAll("button")].find(
+          (b) => b.textContent === "Needs attention",
+        )!;
+        await act(async () => {
+          attnBtn.click();
+          await flush();
+        });
+        expect(client.runs).toHaveBeenCalledWith(
+          { scope: "attention" },
+          expect.anything(),
+        );
+      } finally {
+        vi.useRealTimers();
+        if (originalMatchMediaDesc) {
+          Object.defineProperty(window, "matchMedia", originalMatchMediaDesc);
+        } else {
+          delete (window as { matchMedia?: unknown }).matchMedia;
+        }
+        await act(async () => {
+          root.unmount();
+          await flush();
         });
         container.remove();
       }

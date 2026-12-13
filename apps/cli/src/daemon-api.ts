@@ -36,16 +36,29 @@ import { isBuiltinReference, parseBuiltinUri } from "./builtin-uri.js";
 import { openBrowserSessionUrl } from "./daemon.js";
 import { ExplorerHost } from "./explorer-host.js";
 import { exportFsTarget } from "./fs-export.js";
-import { DaemonHubManager } from "./daemon-hub.js";
+import { DaemonHubManager, HUB_ROOT_METADATA_FILES } from "./daemon-hub.js";
 import {
   readRawDefaultHubSwarmAlias,
   type HubSwarmEntry,
 } from "./hub-store.js";
 import {
+  consoleError,
   createConsoleGrant,
   SystemConsoleHost,
   type ActiveRunSnapshot,
+  type ConsoleFsListPayload,
+  type ConsoleFsSearchPayload,
+  type ConsoleFsStatPayload,
+  type SwarmCatalogEntry,
 } from "./system-console.js";
+import {
+  listLegacyConsoleFs,
+  listV7ConsoleFs,
+  searchLegacyConsoleFs,
+  searchV7ConsoleFs,
+  statLegacyConsoleFs,
+  statV7ConsoleFs,
+} from "./system-console-fs.js";
 import {
   IPAB_MCP_CHANNEL_NAME,
   isSessionTerminal,
@@ -128,12 +141,15 @@ import {
 } from "./swarm-fs-core.js";
 import {
   commitSwarmPaths,
+  isV7Snapshot,
   listDirectCidPath,
   listSwarmFsPath,
+  readSwarmFsSnapshot,
   removeSwarmFsPath,
   setSwarmFsPath,
   statDirectCidPath,
   statSwarmFsPath,
+  v7RootSkipFiles,
 } from "./swarm-fs.js";
 import type { UnixfsMutation } from "./unixfs-tree.js";
 import {
@@ -924,6 +940,10 @@ export class DaemonService {
           totalBlockBytes,
         };
       },
+      getProfile: (signal) => this.consoleGetProfile(signal),
+      fsLs: (params, signal) => this.consoleFsLs(params, signal),
+      fsStat: (params, signal) => this.consoleFsStat(params, signal),
+      fsSearch: (params, signal) => this.consoleFsSearch(params, signal),
     });
   }
 
@@ -1150,6 +1170,234 @@ export class DaemonService {
         await ctx.store.close();
       }
     }
+  }
+
+  private async resolveHubEntryForConsoleTarget(
+    target: SwarmCatalogEntry,
+  ): Promise<HubSwarmEntry> {
+    const hubs = await this.hubManager.list();
+    const exact = hubs.find(
+      (hub) =>
+        `hub:${hub.url}:${hub.owner}:${hub.swarmId ?? "pending"}` ===
+        target.identityKey,
+    );
+    if (exact) return exact;
+    const byUrlOwner = hubs.find(
+      (hub) => hub.url === target.url && hub.owner === target.owner,
+    );
+    if (byUrlOwner) return byUrlOwner;
+    throw consoleError(
+      "CONSOLE_STALE_TARGET",
+      `Hub Swarm "${target.identityKey}" is no longer registered.`,
+    );
+  }
+
+  private async consoleGetProfile(
+    signal: AbortSignal,
+  ): Promise<{ readonly displayName: string | null }> {
+    signal.throwIfAborted();
+    const profile = await this.withSwarmContext(
+      (ctx) => accountProfile(ctx),
+      undefined,
+      { includeSecrets: false },
+    );
+    const trimmed = typeof profile.name === "string" ? profile.name.trim() : "";
+    return { displayName: trimmed.length > 0 ? trimmed : null };
+  }
+
+  private async consoleFsLs(
+    params: {
+      readonly target: SwarmCatalogEntry;
+      readonly path: string;
+      readonly limit: number;
+      readonly cursor?: string;
+    },
+    signal: AbortSignal,
+  ): Promise<ConsoleFsListPayload> {
+    const { target, path, limit, cursor } = params;
+    if (target.transport === "hub") {
+      const hubEntry = await this.resolveHubEntryForConsoleTarget(target);
+      return this.hubManager.withVerifiedFsStore(
+        hubEntry,
+        signal,
+        ({ store, fsRootCid, source }) =>
+          listV7ConsoleFs({
+            store,
+            fsRootCid,
+            path,
+            limit,
+            ...(cursor !== undefined ? { cursor } : {}),
+            skipRootFiles: HUB_ROOT_METADATA_FILES,
+            source,
+            signal,
+          }),
+      );
+    }
+
+    const configUrl =
+      target.transport === "local" ? LOCAL_SWARM_URL : target.url;
+    if (!configUrl) {
+      throw consoleError(
+        "CONSOLE_STALE_TARGET",
+        `Swarm "${target.identityKey}" has no resolvable URL.`,
+      );
+    }
+    return this.withSwarmContext(async (ctx) => {
+      const snapCtx = await readSwarmFsSnapshot(ctx, configUrl, {
+        mode: "local-first",
+      });
+      if (isV7Snapshot(snapCtx.snapshot) && snapCtx.snapshot.stateBundle) {
+        return listV7ConsoleFs({
+          store: ctx.store,
+          fsRootCid: CID.parse(snapCtx.snapshot.stateBundle.cid),
+          path,
+          limit,
+          ...(cursor !== undefined ? { cursor } : {}),
+          skipRootFiles: v7RootSkipFiles(snapCtx.snapshot),
+          source: snapCtx.source,
+          signal,
+        });
+      }
+      return listLegacyConsoleFs({
+        store: ctx.store,
+        rootCid: snapCtx.rootCid,
+        names: snapCtx.snapshot.names,
+        path,
+        limit,
+        ...(cursor !== undefined ? { cursor } : {}),
+        source: snapCtx.source,
+        signal,
+      });
+    });
+  }
+
+  private async consoleFsStat(
+    params: {
+      readonly target: SwarmCatalogEntry;
+      readonly path: string;
+    },
+    signal: AbortSignal,
+  ): Promise<ConsoleFsStatPayload> {
+    const { target, path } = params;
+    if (target.transport === "hub") {
+      const hubEntry = await this.resolveHubEntryForConsoleTarget(target);
+      return this.hubManager.withVerifiedFsStore(
+        hubEntry,
+        signal,
+        ({ store, fsRootCid, source }) =>
+          statV7ConsoleFs({
+            store,
+            fsRootCid,
+            path,
+            skipRootFiles: HUB_ROOT_METADATA_FILES,
+            source,
+            signal,
+          }),
+      );
+    }
+
+    const configUrl =
+      target.transport === "local" ? LOCAL_SWARM_URL : target.url;
+    if (!configUrl) {
+      throw consoleError(
+        "CONSOLE_STALE_TARGET",
+        `Swarm "${target.identityKey}" has no resolvable URL.`,
+      );
+    }
+    return this.withSwarmContext(async (ctx) => {
+      const snapCtx = await readSwarmFsSnapshot(ctx, configUrl, {
+        mode: "local-first",
+      });
+      if (isV7Snapshot(snapCtx.snapshot) && snapCtx.snapshot.stateBundle) {
+        return statV7ConsoleFs({
+          store: ctx.store,
+          fsRootCid: CID.parse(snapCtx.snapshot.stateBundle.cid),
+          path,
+          skipRootFiles: v7RootSkipFiles(snapCtx.snapshot),
+          source: snapCtx.source,
+          signal,
+        });
+      }
+      return statLegacyConsoleFs({
+        store: ctx.store,
+        rootCid: snapCtx.rootCid,
+        names: snapCtx.snapshot.names,
+        path,
+        source: snapCtx.source,
+        signal,
+      });
+    });
+  }
+
+  private async consoleFsSearch(
+    params: {
+      readonly target: SwarmCatalogEntry;
+      readonly q: string;
+      readonly kind: "all" | "bundle" | "dir" | "file";
+      readonly limit: number;
+      readonly offset: number;
+    },
+    signal: AbortSignal,
+  ): Promise<ConsoleFsSearchPayload> {
+    const { target, q, kind, limit, offset } = params;
+    if (target.transport === "hub") {
+      const hubEntry = await this.resolveHubEntryForConsoleTarget(target);
+      return this.hubManager.withVerifiedFsStore(
+        hubEntry,
+        signal,
+        ({ store, fsRootCid }) =>
+          searchV7ConsoleFs({
+            state: this.state,
+            store,
+            indexKey: target.identityKey,
+            fsRootCid,
+            skipRootFiles: HUB_ROOT_METADATA_FILES,
+            q,
+            kind,
+            limit,
+            offset,
+            signal,
+          }),
+      );
+    }
+
+    const configUrl =
+      target.transport === "local" ? LOCAL_SWARM_URL : target.url;
+    if (!configUrl) {
+      throw consoleError(
+        "CONSOLE_STALE_TARGET",
+        `Swarm "${target.identityKey}" has no resolvable URL.`,
+      );
+    }
+    return this.withSwarmContext(async (ctx) => {
+      const snapCtx = await readSwarmFsSnapshot(ctx, configUrl, {
+        mode: "local-first",
+      });
+      if (isV7Snapshot(snapCtx.snapshot) && snapCtx.snapshot.stateBundle) {
+        return searchV7ConsoleFs({
+          state: this.state,
+          store: ctx.store,
+          indexKey: configUrl,
+          fsRootCid: CID.parse(snapCtx.snapshot.stateBundle.cid),
+          skipRootFiles: v7RootSkipFiles(snapCtx.snapshot),
+          q,
+          kind,
+          limit,
+          offset,
+          signal,
+        });
+      }
+      return searchLegacyConsoleFs({
+        store: ctx.store,
+        names: snapCtx.snapshot.names,
+        verifiedAt: snapCtx.verifiedAt,
+        q,
+        kind,
+        limit,
+        offset,
+        signal,
+      });
+    });
   }
 
   private async withSwarmContext<T>(

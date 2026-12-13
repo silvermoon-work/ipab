@@ -92,3 +92,51 @@
 - 独立 `code-review` subagent 审查发现的 2 个边界问题（直调 View `close`
   清理草稿、Browser Host `discard_draft` 同步刷新
   `pendingDraft`）均已修复并补充回归测试通过。
+
+## 本机交互验收补充修复（2026-12-13）
+
+### 实现与提交
+
+- 补充实现 commit：
+  `94ce0bcdc31688218cc9209da5948a87dac002f9`。
+  基于 `main` 的 `598a9981`，修复真实验收发现的问题，未改变消费者最低环境、
+  依赖、发布范围或既有事件历史。
+- 静态 View：将 App 根相对的 `resources/mcp/...` 入口转换为已定位资源子树
+  下的相对路径，保留旧子树相对入口，修复 MCP App 与 Browser Host 的 404。
+- Open Note：移除 Apply，统一为 Save；输入自动同步到内存会话并更新
+  dirty/revision；保留在途更新期间的新输入、显式展示同步错误，
+  Save 等待在途编辑完成后再确认，不自动持久化输入。
+- Browser Host：Close Session 等待在途 View 工具调用后判断 dirty，
+  防止输入后立即关闭跳过确认框；在途操作失败时明确报错，不伪装关闭成功。
+- Template Viewer：响应显式 Host 深浅主题，实际背景、文字和原生控件配色随之
+  更新；独立运行时保留系统主题偏好回退。不新增模板焦点上报或跨 Host 桥接。
+
+### TEST CASES 变更
+
+- 修改 `apps/cli/test/daemon-static-assets.test.ts`：使用真实 App 根相对
+  `assetEntry` 并断言生成的静态 frame 路径实际 HTTP 200、内容正确。
+  修复前已复现 TC-03 失败。
+- 新增 `apps/cli/test/daemon-browser-host.test.ts` 内的参数化回归：
+  先前干净会话关闭时等待在途 View 编辑；成功脏改后显示确认框，
+  失败时不关闭且显示错误。
+- 修改并扩展 `bundles/open-note/test/mcp-view.test.ts`：
+  只保留 Save、自动 dirty/revision、同步失败保留本地草稿、远端冲突保护，
+  以及连续输入与延迟更新期间立即 Save 的正确顺序和最新内容保留。
+  测试 Host 支持异步工具回复。修复前相关验收测试已失败。
+- 新增 `bundles/template-viewer/test/browser.test.tsx` 内的主题回归：
+  两种初始主题双向切换，核对计算后的配色变量与 `color-scheme`，
+  而非仅断言 `data-theme` 属性。
+- 未删除 TEST CASES，未削弱测试、超时、覆盖率或静态检查门槛。
+
+### 已提交版本的验证
+
+- 在包含上述准确 commit 的工作区执行 `pnpm check`：通过；
+  包含格式、19 包构建、类型、交付包检查、全仓 lint 与日常 unit/mock。
+  该结果不冒充完整覆盖率或发布前 `check-release`。
+- 开发期相关 Host 定向测试 55 项通过；关闭竞态、静态 View 与草稿生命周期
+  组合测试 36 项通过；Open Note UI/草稿状态定向测试 6 项通过；
+  Template Viewer 定向测试 23 项及类型、lint、格式、构建通过。
+- 真实构建 Bundle 的 Browser Host 主题切换改变了计算后的实际颜色；
+  用户确认新 Template Viewer 的预览、只读与主题正常。
+- 用户逐项操作与 Session/Run/FS CID、Hot Exit、草稿清理的独立核对，
+  详见 [部署记录第 5 节](../deployment/Ledger.md#5-本机交互验收记录2026-12-13)。

@@ -428,3 +428,20 @@ Remove-Item -Recurse -Force $env:IPAB_STATE_DIR
 - 本轮使用默认状态目录，**不可套用上一节临时目录删除命令**。
   结束短超时测试后如需恢复常规空闲时间，应先确认没有未保存会话，
   再不带该超时环境变量重启 Daemon。
+
+### 5.4 本轮用户 Confirm 与提交收口
+
+- 用户在完成逐项手动验收后明确要求“帮我在 Idea Confirm 验收通过”，并要求
+  按 Silvermoon 规则推进到底；另行明确授权普通提交并推送至 `origin/main`。
+- 第 5.1、5.3 节的“未提交”描述为交互验收当时的状态；上述补充修复现已提交于
+  `94ce0bcdc31688218cc9209da5948a87dac002f9`，并在包含该 commit 的
+  工作区再次执行根 `pnpm check` 通过。
+- 本轮 deployment 接受来源为用户本人，使用 `authority=user`；
+  历史 delegated 策略与历史事件完整保留，不把用户接受改记为 Agent 自验。
+- 为本轮更新后的 implementation/deployment 真实文件夹 tree 追加匹配的
+  submit/accept 元组；implementation 的 delegate 接受以前述已提交版本验证
+  为依据，deployment 的 user 接受以前述用户实际操作和明确 Confirm 为依据。
+- 第 5.3 节的两项能力边界继续有效，不因 Confirm 而标记为已实现。
+  最终完成状态仍须以材料与事件普通同步至 primary 后的
+  `silvermoon check-idea 2026121208466388 --json` 结果为准；
+  不发布 npm、不强推、不停止或清空保留的验收环境。

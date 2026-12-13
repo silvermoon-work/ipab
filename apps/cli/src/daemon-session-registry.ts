@@ -2889,6 +2889,9 @@ export class SessionRegistry {
     let entryPath: string | null = null;
     if (view?.assetEntry !== undefined) {
       entryPath = normalizeRelativeAssetPath(view.assetEntry);
+      if (entryPath?.startsWith("resources/mcp/")) {
+        entryPath = entryPath.slice("resources/mcp/".length);
+      }
     }
     if (entryPath === null && session.views.length <= 1) {
       if (session.assetsHtmlEntries.includes("index.html")) {

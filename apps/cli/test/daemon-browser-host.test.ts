@@ -555,6 +555,111 @@ afterEach(async () => {
 });
 
 describe("Daemon Browser Host (Phase 3 TC-05, TC-06, TC-07)", () => {
+  it.each(["dirty", "failed"])(
+    "waits for pending View edits before closing a previously clean session (%s)",
+    { tags: ["unit"] },
+    async (outcome) => {
+      const html = renderBrowserHostHtml({
+        sessionId: "s1",
+        nonce: "test-nonce",
+        viewToken: "test-view-token",
+        mode: "open",
+        status: "active",
+        target: "ipab://local/docs/note",
+        views: [],
+        activeViewUri: null,
+        readOnly: false,
+        dirty: false,
+      });
+      const script = /<script nonce="test-nonce">([\s\S]*?)<\/script>/.exec(
+        html,
+      )![1]!;
+      let clickClose!: () => Promise<void>;
+      let receiveMessage!: (event: unknown) => void;
+      let resolveUpdate!: (value: unknown) => void;
+      const update = new Promise((resolve) => {
+        resolveUpdate = resolve;
+      });
+      const modal = {
+        classList: { add: vi.fn(), remove: vi.fn() },
+      };
+      const closeButton = {
+        style: {},
+        disabled: false,
+        addEventListener(_type: string, listener: () => Promise<void>) {
+          clickClose = listener;
+        },
+      };
+      const banner = {
+        textContent: "",
+        classList: { add: vi.fn(), toggle: vi.fn() },
+      };
+      const frame = {
+        contentWindow: { postMessage: vi.fn() },
+      };
+      const elements: Record<string, unknown> = {
+        "app-frame": frame,
+        "close-session-btn": closeButton,
+        "close-confirm-modal": modal,
+        "status-banner": banner,
+      };
+      const fetch = vi.fn((url: string) =>
+        url.endsWith("/rpc")
+          ? update
+          : Promise.resolve({
+              ok: true,
+              json: () => Promise.resolve({ status: "finished" }),
+            }),
+      );
+      runInNewContext(script, {
+        URL,
+        setInterval: () => 1,
+        clearInterval() {},
+        fetch,
+        document: {
+          getElementById: (id: string) => elements[id] ?? null,
+        },
+        window: {
+          location: { href: "http://127.0.0.1/ui/sessions/s1" },
+          history: { replaceState() {} },
+          addEventListener(type: string, listener: (event: unknown) => void) {
+            if (type === "message") receiveMessage = listener;
+          },
+        },
+      });
+      receiveMessage({
+        source: frame.contentWindow,
+        data: {
+          jsonrpc: "2.0",
+          id: 1,
+          method: "tools/call",
+          params: { name: "update_note", arguments: { title: "Unsaved" } },
+        },
+      });
+      const closing = clickClose();
+      expect(closeButton.disabled).toBe(true);
+      expect(fetch).toHaveBeenCalledTimes(1);
+      resolveUpdate({
+        ok: true,
+        json: () =>
+          Promise.resolve(
+            outcome === "dirty"
+              ? { result: { structuredContent: { meta: { dirty: true } } } }
+              : { error: { code: -32000, message: "Update failed" } },
+          ),
+      });
+      await closing;
+      expect(fetch).toHaveBeenCalledTimes(1);
+      expect(closeButton.disabled).toBe(false);
+      if (outcome === "dirty") {
+        expect(modal.classList.add).toHaveBeenCalledWith("visible");
+      } else {
+        expect(modal.classList.add).not.toHaveBeenCalled();
+        expect(banner.textContent).toContain("pending App operation failed");
+      }
+    },
+  );
+
   it.each(["disconnected", "interrupted"] as const)(
     "returns a nonzero CLI result and an honest browser banner for %s sessions",
     async (status) => {

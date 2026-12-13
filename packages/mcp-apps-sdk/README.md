@@ -22,6 +22,12 @@ pnpm add @ipab/mcp-apps-sdk @ipab/app-sdk
 Runtime dependencies include `@ipab/app-sdk`, `@modelcontextprotocol/sdk`, and
 `zod`.
 
+For static View hosting, set `assetEntry` to the HTML path inside the App
+Bundle, such as `resources/mcp/viewer.html`. The Daemon serves only the
+`resources/mcp` subtree at `/ui/r/<assetsBundleCid>/` and removes that prefix
+when resolving the frame URL. Older entries relative to that subtree remain
+supported.
+
 ## Exports
 
 - `@ipab/mcp-apps-sdk`: server-side MCP Apps SDK (`defineMcpApp`,

@@ -54,19 +54,24 @@ function createHostHarness() {
           });
           return;
         }
-        try {
-          const result = handler(args);
-          dispatchFromHost({ jsonrpc: "2.0", id, result });
-        } catch (error) {
-          dispatchFromHost({
-            jsonrpc: "2.0",
-            id,
-            error: {
-              code: -32000,
-              message: error instanceof Error ? error.message : "Tool failed",
+        void Promise.resolve()
+          .then(() => handler(args))
+          .then(
+            (result) => {
+              dispatchFromHost({ jsonrpc: "2.0", id, result });
             },
-          });
-        }
+            (error: unknown) => {
+              dispatchFromHost({
+                jsonrpc: "2.0",
+                id,
+                error: {
+                  code: -32000,
+                  message:
+                    error instanceof Error ? error.message : "Tool failed",
+                },
+              });
+            },
+          );
       });
     }
   });
@@ -94,7 +99,7 @@ function createHostHarness() {
   };
 }
 
-async function flushMicrotasks(count = 10): Promise<void> {
+async function flushMicrotasks(count = 30): Promise<void> {
   for (let i = 0; i < count; i++) {
     await Promise.resolve();
   }
@@ -112,7 +117,7 @@ describe("open-note bootEditorView UI", { tags: ["unit"] }, () => {
     vi.restoreAllMocks();
   });
 
-  it("renders revision/dirty/confirmedCid, Save Checkpoint button, block preview, and local draft conflict resolution", async () => {
+  it("automatically syncs edits with only Save, surfaces update failures, and preserves local conflicts", async () => {
     const host = createHostHarness();
     const initialCid =
       "bafyreifualoac4ddlzl63jlfstz4xsq75cai5t6ywu3j3khhyukoccmybm";
@@ -195,13 +200,14 @@ describe("open-note bootEditorView UI", { tags: ["unit"] }, () => {
     expect(root.querySelector("#checkpoint")).toBeNull();
     expect(root.querySelector("#finish")).toBeNull();
     expect(root.querySelector("#cancel")).toBeNull();
+    expect(root.querySelector("#apply")).toBeNull();
 
     // Initial state hydrated from bootEditorView.
     expect(titleEl.value).toBe("Spec Note");
     expect(revisionEl.textContent).toBe("rev 0");
     expect(dirtyBadgeEl.textContent).toBe("clean");
     expect(confirmedCidEl.textContent).toContain(initialCid);
-    expect(saveBtn.textContent).toBe("Save Checkpoint");
+    expect(saveBtn.textContent).toBe("Save");
     expect(saveBtn.hidden).toBe(false);
 
     // Markdown blocks rendered and selectable.
@@ -217,15 +223,14 @@ describe("open-note bootEditorView UI", { tags: ["unit"] }, () => {
         .getAttribute("aria-pressed"),
     ).toBe("true");
 
-    // Local edit + Apply updates revision and dirty badge.
+    // Editing immediately marks dirty and updates the shared session.
     titleEl.value = "Updated Title";
     textEl.value = "Updated Body";
     root
       .querySelector<HTMLFormElement>("#note-form")!
       .dispatchEvent(new Event("input", { bubbles: true }));
     expect(view.draft.dirty).toBe(true);
-
-    root.querySelector<HTMLButtonElement>("#apply")!.click();
+    expect(dirtyBadgeEl.textContent).toBe("dirty");
     await flushMicrotasks();
 
     expect(revisionEl.textContent).toBe("rev 1");
@@ -241,12 +246,20 @@ describe("open-note bootEditorView UI", { tags: ["unit"] }, () => {
       "bafy-checkpoint-cid",
     );
 
-    // Local dirty edit + remote session-updated -> conflict banner preserves local draft.
+    host.toolHandlers.set("update_note", () => {
+      throw new Error("Update unavailable");
+    });
     titleEl.value = "Local Draft";
     root
       .querySelector<HTMLFormElement>("#note-form")!
       .dispatchEvent(new Event("input", { bubbles: true }));
+    await flushMicrotasks();
+    expect(root.querySelector("#status")!.textContent).toContain(
+      "Update unavailable",
+    );
+    expect(view.draft.dirty).toBe(true);
 
+    // A failed local update remains recoverable when a remote revision arrives.
     remoteState = {
       model: { title: "Remote v2", text: "Remote body" },
       meta: { ...remoteState.meta, revision: 2, dirty: true },
@@ -288,9 +301,6 @@ describe("open-note bootEditorView UI", { tags: ["unit"] }, () => {
       },
     });
     await flushMicrotasks();
-    expect(root.querySelector<HTMLButtonElement>("#apply")!.disabled).toBe(
-      true,
-    );
     expect(saveBtn.disabled).toBe(true);
     expect(titleEl.readOnly).toBe(true);
 
@@ -401,7 +411,7 @@ describe("open-note bootEditorView UI", { tags: ["unit"] }, () => {
       "#save-conflict-banner",
     )!;
 
-    expect(saveBtn.textContent).toBe("Save to Target");
+    expect(saveBtn.textContent).toBe("Save");
     expect(pendingDraftBannerEl.classList.contains("visible")).toBe(true);
     expect(pendingDraftBannerEl.textContent).toContain("bafy-draft-cid");
 
@@ -468,11 +478,101 @@ describe("open-note bootEditorView UI", { tags: ["unit"] }, () => {
       "read-only",
     );
     expect(root.querySelector<HTMLButtonElement>("#save")!.hidden).toBe(true);
-    expect(root.querySelector<HTMLButtonElement>("#apply")!.disabled).toBe(
-      true,
-    );
     expect(root.querySelector<HTMLInputElement>("#title")!.readOnly).toBe(true);
 
+    view.dispose();
+  });
+
+  it("preserves newer typing while updates are pending and waits for every edit before Save", async () => {
+    const host = createHostHarness();
+    let remoteState: OpenSessionViewState<NoteModel> = {
+      model: { title: "Initial", text: "Body" },
+      meta: {
+        revision: 0,
+        confirmedCid: "bafy-base-cid",
+        dirty: false,
+        readOnly: false,
+        status: "open",
+        target: null,
+        pendingDraft: null,
+      },
+    };
+    const releaseUpdates: Array<() => void> = [];
+    const savedModels: NoteModel[] = [];
+    host.toolHandlers.set("session_state", () => ({
+      structuredContent: remoteState,
+    }));
+    host.toolHandlers.set(
+      "update_note",
+      (args) =>
+        new Promise((resolve) => {
+          releaseUpdates.push(() => {
+            remoteState = {
+              model: {
+                title: String(args["title"]),
+                text: String(args["text"]),
+              },
+              meta: {
+                ...remoteState.meta,
+                revision: remoteState.meta.revision + 1,
+                dirty: true,
+              },
+            };
+            resolve({ structuredContent: remoteState });
+          });
+        }),
+    );
+    host.toolHandlers.set("save", () => {
+      savedModels.push({ ...remoteState.model });
+      return {
+        structuredContent: {
+          status: "saved",
+          bundleCid: "bafy-saved-cid",
+          revision: remoteState.meta.revision,
+          uri: null,
+        },
+      };
+    });
+
+    const root = document.createElement("div");
+    document.body.appendChild(root);
+    const view = await mountMcpNoteView({ root, document, window });
+    const titleEl = root.querySelector<HTMLInputElement>("#title")!;
+    const textEl = root.querySelector<HTMLTextAreaElement>("#text")!;
+    const formEl = root.querySelector<HTMLFormElement>("#note-form")!;
+    const saveBtn = root.querySelector<HTMLButtonElement>("#save")!;
+
+    titleEl.value = "First edit";
+    formEl.dispatchEvent(new Event("input", { bubbles: true }));
+    titleEl.value = "Latest edit";
+    textEl.value = "Latest body";
+    formEl.dispatchEvent(new Event("input", { bubbles: true }));
+    await flushMicrotasks();
+    expect(releaseUpdates).toHaveLength(2);
+    expect(titleEl.readOnly).toBe(false);
+
+    saveBtn.click();
+    await flushMicrotasks();
+    expect(savedModels).toEqual([]);
+    releaseUpdates[0]!();
+    await flushMicrotasks();
+    expect(titleEl.value).toBe("Latest edit");
+    expect(textEl.value).toBe("Latest body");
+    expect(savedModels).toEqual([]);
+
+    releaseUpdates[1]!();
+    await flushMicrotasks();
+    expect(savedModels).toEqual([
+      { title: "Latest edit", text: "Latest body" },
+    ]);
+    expect(root.querySelector("#revision")!.textContent).toBe("rev 2");
+    expect(root.querySelector("#dirty-badge")!.textContent).toBe("clean");
+    expect(root.querySelector("#confirmed-cid")!.textContent).toContain(
+      "bafy-saved-cid",
+    );
+    expect(root.querySelector("#conflict-banner")!.classList).not.toContain(
+      "visible",
+    );
     view.dispose();
   });
 });

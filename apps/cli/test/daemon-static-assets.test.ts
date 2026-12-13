@@ -744,7 +744,7 @@ describe(
                 {
                   uri: "ui://app-a/main",
                   name: "Main",
-                  assetEntry: "main.html",
+                  assetEntry: "resources/mcp/main.html",
                   html: "<!doctype html><body>app-a-main</body>",
                 },
                 {
@@ -818,6 +818,14 @@ describe(
         `http://127.0.0.1:${String(port)}/ui/r/${appAMcpCid}/main.html`,
       );
       expect("webUrl" in scOpenA).toBe(true);
+      const mainFrame = await sendRawHttp({
+        port,
+        method: "GET",
+        path: new URL(scOpenA.frameUrl!).pathname,
+        headers: { host: `127.0.0.1:${String(port)}` },
+      });
+      expect(mainFrame.status).toBe(200);
+      expect(mainFrame.body).toContain("app-a-main");
 
       const viewADetail = await client.callTool({
         name: "session_view",

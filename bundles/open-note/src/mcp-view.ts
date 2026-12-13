@@ -99,8 +99,7 @@ export function createNoteViewMount(options?: {
       <label for="text">正文 (Markdown)</label>
       <textarea id="text" name="text"></textarea>
       <div class="actions">
-        <button type="button" id="apply" class="primary">Apply</button>
-        <button type="button" id="save">Save Checkpoint</button>
+        <button type="button" id="save" class="primary">Save</button>
       </div>
     </form>
   </section>
@@ -152,13 +151,15 @@ export function createNoteViewMount(options?: {
     const formEl = container.querySelector<HTMLFormElement>("#note-form")!;
     const titleEl = container.querySelector<HTMLInputElement>("#title")!;
     const textEl = container.querySelector<HTMLTextAreaElement>("#text")!;
-    const applyBtn = container.querySelector<HTMLButtonElement>("#apply")!;
     const saveBtn = container.querySelector<HTMLButtonElement>("#save")!;
     const statusEl = container.querySelector<HTMLElement>("#status")!;
 
     let saveConflict: SaveConflictState | null = null;
     let busy = false;
     let disposed = false;
+    let editVersion = 0;
+    const pendingModels = new Set<NoteModel>();
+    const pendingUpdates = new Set<Promise<void>>();
     let selectedBlockId: string | null = null;
     let currentBlocks: readonly MarkdownBlock[] = [];
 
@@ -169,13 +170,11 @@ export function createNoteViewMount(options?: {
     function renderMeta(state: OpenSessionViewState<NoteModel>): void {
       const { meta } = state;
       revisionEl.textContent = `rev ${String(meta.revision)}`;
-      dirtyBadgeEl.textContent = meta.dirty ? "dirty" : "clean";
+      dirtyBadgeEl.textContent = meta.dirty || draft.dirty ? "dirty" : "clean";
       modeBadgeEl.textContent = meta.readOnly ? "read-only" : "read-write";
       confirmedCidEl.textContent = `confirmed: ${meta.confirmedCid}`;
 
       saveBtn.hidden = meta.readOnly;
-      saveBtn.textContent =
-        meta.target?.writable === true ? "Save to Target" : "Save Checkpoint";
 
       if (meta.target !== null) {
         targetBadgeEl.hidden = false;
@@ -225,7 +224,6 @@ export function createNoteViewMount(options?: {
     ): void {
       const terminated = isTerminated(state);
       const writeDisabled = terminated || state.meta.readOnly || busy;
-      applyBtn.disabled = writeDisabled;
       saveBtn.disabled = writeDisabled;
       keepLocalBtn.disabled = writeDisabled;
       acceptRemoteBtn.disabled = terminated || busy;
@@ -296,7 +294,12 @@ export function createNoteViewMount(options?: {
     }
 
     function applySessionState(state: OpenSessionViewState<NoteModel>): void {
-      const updated = draft.receive(state.model, state.meta.revision);
+      const ownUpdate = [...pendingModels].some(
+        (model) =>
+          model.title === state.model.title && model.text === state.model.text,
+      );
+      const updated =
+        !ownUpdate && draft.receive(state.model, state.meta.revision);
       if (updated) {
         syncFormFromDraft(state);
       } else {
@@ -315,28 +318,38 @@ export function createNoteViewMount(options?: {
       busy = true;
       updateControlsDisabled(runtime.current);
       try {
+        await Promise.all(pendingUpdates);
         await operation();
       } catch (error) {
-        if (isSessionEndedError(error)) {
-          statusEl.textContent = SESSION_ENDED_MESSAGE;
-        } else {
-          statusEl.textContent =
-            error instanceof Error ? error.message : "操作失败";
-        }
+        showError(error);
       } finally {
         busy = false;
         updateControlsDisabled(runtime.current);
       }
     }
 
+    function showError(error: unknown): void {
+      if (disposed) return;
+      statusEl.textContent = isSessionEndedError(error)
+        ? SESSION_ENDED_MESSAGE
+        : error instanceof Error
+          ? error.message
+          : "操作失败";
+    }
+
     async function submitUpdate(): Promise<void> {
-      const next = await runtime.apply("update_note", {
-        title: draft.value.title,
-        text: draft.value.text,
-      });
-      draft.accept(next.model, next.meta.revision);
-      syncFormFromDraft(next);
-      statusEl.textContent = `已应用至共享会话（rev ${String(next.meta.revision)}）。`;
+      const model = { ...draft.value };
+      const version = editVersion;
+      pendingModels.add(model);
+      try {
+        const next = await runtime.apply("update_note", model);
+        if (disposed || version !== editVersion) return;
+        draft.accept(next.model, next.meta.revision);
+        syncFormFromDraft(next);
+        statusEl.textContent = `未保存更改（rev ${String(next.meta.revision)}），请点击 Save 确认保存。`;
+      } finally {
+        pendingModels.delete(model);
+      }
     }
 
     async function submitSave(expectCid?: string): Promise<void> {
@@ -360,25 +373,38 @@ export function createNoteViewMount(options?: {
       if (result.status === "saved") {
         statusEl.textContent = result.uri
           ? `已保存至 ${result.uri}（${result.bundleCid}）。`
-          : `Checkpoint 已保存（${result.bundleCid}）。`;
+          : `已保存（${result.bundleCid}）。`;
       } else {
         statusEl.textContent = `无变更（${result.bundleCid}）。`;
       }
     }
 
     formEl.addEventListener("input", () => {
+      if (busy || disposed || runtime.current.meta.readOnly) return;
+      editVersion++;
       draft.edit({ title: titleEl.value, text: textEl.value });
+      renderMeta(runtime.current);
       renderBlocks();
-      statusEl.textContent = "本地未提交草稿（尚未同步至共享会话）。";
+      if (draft.conflict) {
+        statusEl.textContent =
+          "本地草稿与远端更新冲突，请先选择保留本地或重新加载。";
+        return;
+      }
+      statusEl.textContent = "正在同步未保存更改至共享会话。";
+      const update = submitUpdate();
+      pendingUpdates.add(update);
+      void update.then(
+        () => pendingUpdates.delete(update),
+        (error: unknown) => {
+          pendingUpdates.delete(update);
+          showError(error);
+        },
+      );
     });
 
     formEl.addEventListener("submit", (event) => {
       event.preventDefault();
-      void runAction(() => submitUpdate());
-    });
-
-    applyBtn.addEventListener("click", () => {
-      void runAction(() => submitUpdate());
+      void runAction(() => submitSave());
     });
 
     keepLocalBtn.addEventListener("click", () => {
@@ -390,6 +416,7 @@ export function createNoteViewMount(options?: {
 
     acceptRemoteBtn.addEventListener("click", () => {
       if (draft.resolveAcceptRemote()) {
+        editVersion++;
         syncFormFromDraft(runtime.current);
         statusEl.textContent = `已放弃本地草稿并重新加载 rev ${String(draft.revision)}。`;
       }

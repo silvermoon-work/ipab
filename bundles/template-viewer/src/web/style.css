@@ -1,5 +1,6 @@
-:root {
-  color-scheme: light dark;
+:root,
+.mcp-template-shell[data-theme="light"] {
+  color-scheme: light;
   --tv-bg: #f6f7f9;
   --tv-surface: #ffffff;
   --tv-surface-alt: #f0f2f6;
@@ -22,6 +23,7 @@
 
 @media (prefers-color-scheme: dark) {
   :root {
+    color-scheme: dark;
     --tv-bg: #0d1117;
     --tv-surface: #161b22;
     --tv-surface-alt: #1f2630;
@@ -39,6 +41,32 @@
     --tv-warn: #fbbf24;
     --tv-warn-soft: #422c0c;
   }
+}
+
+.mcp-template-shell[data-theme="dark"] {
+  color-scheme: dark;
+  --tv-bg: #0d1117;
+  --tv-surface: #161b22;
+  --tv-surface-alt: #1f2630;
+  --tv-border: #30363d;
+  --tv-text: #e6edf3;
+  --tv-muted: #8b949e;
+  --tv-accent: #60a5fa;
+  --tv-accent-soft: #1e3a5f;
+  --tv-liquid: #c4b5fd;
+  --tv-liquid-soft: #2e1f47;
+  --tv-live: #34d399;
+  --tv-live-soft: #133b2e;
+  --tv-error: #f87171;
+  --tv-error-soft: #451a1a;
+  --tv-warn: #fbbf24;
+  --tv-warn-soft: #422c0c;
+}
+
+.mcp-template-shell {
+  min-height: 100vh;
+  background: var(--tv-bg);
+  color: var(--tv-text);
 }
 
 * {

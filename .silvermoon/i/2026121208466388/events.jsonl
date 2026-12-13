@@ -1,2 +1,5 @@
 {"at":"2026-12-12T08:46:17.339Z","eventSchemaCid":"bafkreigevpzjuqsea7flnod4thcpkazyq26uzjurq6dxpj6jsotxpgw46e","idea":"2026121208466388","language":"zh-CN","type":"created"}
 {"alias":"open-sdk-save-lifecycle-and-drafts","at":"2026-12-12T08:47:00.000Z","type":"setAlias"}
+{"at":"2026-12-13T01:25:00.000Z","object":"requirements","revision":"97d44b6be40f89faed4815f07b5f7a75b169e677","type":"submit","upstream":null}
+{"at":"2026-12-13T01:25:01.000Z","authority":"user","object":"requirements","revision":"97d44b6be40f89faed4815f07b5f7a75b169e677","type":"accept","upstream":null}
+{"at":"2026-12-13T01:25:02.000Z","object":"research-scope","revision":"fea4ed1a72118f23d1061bf4c3d6d92c63692d2d","type":"submit","upstream":"97d44b6be40f89faed4815f07b5f7a75b169e677"}

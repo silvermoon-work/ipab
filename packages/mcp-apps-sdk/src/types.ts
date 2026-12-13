@@ -10,6 +10,7 @@ export const MCP_APPS_PROTOCOL_VERSION = "2026-01-26" as const;
 export const MCP_APPS_EXTENSION_ID = "io.modelcontextprotocol/ui" as const;
 export const MCP_APPS_MIME_TYPE = "text/html;profile=mcp-app" as const;
 export const IPAB_MCP_CHANNEL_NAME = "ipab.mcp" as const;
+export const DEFAULT_MCP_APP_ASSET_ROOT = "resources/mcp" as const;
 export const MAX_MCP_APP_ASSET_BYTES = 2 * 1024 * 1024;
 
 export type McpAppVisibility = "model" | "app";
@@ -44,12 +45,13 @@ export interface McpAppViewDefinition {
   readonly resourceUri: `ui://${string}`;
   readonly name: string;
   readonly description?: string;
+  readonly assetRoot?: string;
   readonly assetEntry?: string;
   readonly csp?: McpAppCsp;
   readonly prefersBorder?: boolean;
   readonly domain?: string;
   readonly permissions?: McpAppPermissions;
-  readonly renderHtml: (
+  readonly renderHtml?: (
     context: McpAppViewRenderContext,
   ) => string | Promise<string>;
 }
@@ -85,6 +87,7 @@ export interface McpAppResourceRegistrationContext {
 
 export interface McpAppDefinition {
   readonly serverInfo: { readonly name: string; readonly version: string };
+  readonly assetRoot?: string;
   readonly views: readonly McpAppViewDefinition[];
   readonly tools: readonly McpAppToolBinding[];
   readonly resources?: (

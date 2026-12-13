@@ -66,6 +66,8 @@ export const docViewer = defineViewer({
     {
       name: "viewer",
       resourceUri: "ui://example/viewer.html",
+      // Optional assetRoot overrides the default "resources/mcp" static asset root
+      // (can also be set at the top level of defineViewer / defineEditor).
       entry: "resources/mcp/viewer.html",
     },
   ],

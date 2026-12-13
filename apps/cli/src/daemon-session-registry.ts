@@ -40,6 +40,8 @@ import {
   MCP_APPS_MIME_TYPE,
 } from "./daemon-mcp-shell.js";
 import {
+  DEFAULT_APP_ASSET_ROOT,
+  normalizeAssetRootPath,
   normalizeRelativeAssetPath,
   STATIC_ASSET_ROUTE_PREFIX,
 } from "./daemon-static-assets.js";
@@ -251,6 +253,7 @@ export interface AppViewSpec {
   readonly name: string;
   readonly description?: string;
   readonly mimeType?: string;
+  readonly assetRoot?: string;
   readonly assetEntry?: string;
 }
 
@@ -576,6 +579,7 @@ export type ReadAssetBundleFileResult =
 export interface SessionRunHost {
   resolveAppAssetsBundle?(
     appCid: string,
+    assetRoot?: string,
   ): Promise<ResolvedAppAssetsBundle | null>;
   readAssetBundleFile?(
     assetsBundleCid: string,
@@ -730,10 +734,12 @@ interface InternalSession {
   appCid: string | null;
   assetsBundleCids: string[];
   primaryAssetsBundleCid: string | null;
-  assetsHtmlEntries: string[];
+  resolvedAssetBundles: Map<string, ResolvedAppAssetsBundle>;
+  assetsBundleResolvedRoots: Set<string>;
+  invalidAssetRootViewUris: Set<string>;
   assetsBundleResolvedForAppCid: string | null;
   assetsBundleResolvePromise?: Promise<void> | undefined;
-  assetsBundleResolvingAppCid?: string | null | undefined;
+  assetsBundleResolvingKey?: string | null | undefined;
   runId: string | null;
   readOnly: boolean;
   webUrl: string | null;
@@ -2217,7 +2223,9 @@ export class SessionRegistry {
         appCid: typeof item.appCid === "string" ? item.appCid : null,
         assetsBundleCids: [],
         primaryAssetsBundleCid: null,
-        assetsHtmlEntries: [],
+        resolvedAssetBundles: new Map(),
+        assetsBundleResolvedRoots: new Set(),
+        invalidAssetRootViewUris: new Set(),
         assetsBundleResolvedForAppCid: null,
         runId: typeof item.runId === "string" ? item.runId : null,
         readOnly: typeof item.readOnly === "boolean" ? item.readOnly : false,
@@ -2353,7 +2361,10 @@ export class SessionRegistry {
     } else if (status === "closing") {
       this.clearIdleTimer(session);
     }
-    if (isSessionTerminal(status)) session.owned = false;
+    if (isSessionTerminal(status)) {
+      session.owned = false;
+      this.resetSessionAssetBundles(session);
+    }
   }
 
   private clearIdleTimer(session: InternalSession): void {
@@ -2751,79 +2762,179 @@ export class SessionRegistry {
     };
   }
 
+  private resetSessionAssetBundles(session: InternalSession): void {
+    session.assetsBundleCids = [];
+    session.primaryAssetsBundleCid = null;
+    session.resolvedAssetBundles.clear();
+    session.assetsBundleResolvedRoots.clear();
+    session.assetsBundleResolvedForAppCid = null;
+  }
+
+  private getRequiredAssetRoots(session: InternalSession): string[] {
+    if (session.views.length === 0) {
+      return [DEFAULT_APP_ASSET_ROOT];
+    }
+    const roots = new Set<string>();
+    for (const view of session.views) {
+      if (session.invalidAssetRootViewUris.has(view.uri)) {
+        continue;
+      }
+      const root =
+        view.assetRoot !== undefined
+          ? normalizeAssetRootPath(view.assetRoot)
+          : DEFAULT_APP_ASSET_ROOT;
+      if (root !== null) {
+        roots.add(root);
+      }
+    }
+    return [...roots];
+  }
+
+  private syncSessionAssetBundleSummary(
+    session: InternalSession,
+    requiredRoots: readonly string[],
+  ): void {
+    const uniqueCids: string[] = [];
+    const seen = new Set<string>();
+    for (const root of requiredRoots) {
+      const bundle = session.resolvedAssetBundles.get(root);
+      if (bundle && !seen.has(bundle.assetsBundleCid)) {
+        seen.add(bundle.assetsBundleCid);
+        uniqueCids.push(bundle.assetsBundleCid);
+      }
+    }
+    session.assetsBundleCids = uniqueCids;
+
+    const preferredUri = this.getPreferredViewUri(session.sessionId);
+    const preferredView = preferredUri
+      ? session.views.find((v) => v.uri === preferredUri)
+      : session.views[0];
+    const preferredRoot =
+      preferredView && !session.invalidAssetRootViewUris.has(preferredView.uri)
+        ? (preferredView.assetRoot ?? DEFAULT_APP_ASSET_ROOT)
+        : DEFAULT_APP_ASSET_ROOT;
+    session.primaryAssetsBundleCid =
+      session.resolvedAssetBundles.get(preferredRoot)?.assetsBundleCid ??
+      session.resolvedAssetBundles.get(DEFAULT_APP_ASSET_ROOT)
+        ?.assetsBundleCid ??
+      uniqueCids[0] ??
+      null;
+  }
+
   private async ensureAppAssetsBundleResolved(
     session: InternalSession,
   ): Promise<void> {
     if (!this.runHost?.resolveAppAssetsBundle) return;
 
     for (;;) {
+      if (isSessionTerminal(session.status)) {
+        this.resetSessionAssetBundles(session);
+        return;
+      }
+
       const appCidToResolve = session.appCid;
       if (!appCidToResolve) {
-        session.assetsBundleCids = [];
-        session.primaryAssetsBundleCid = null;
-        session.assetsHtmlEntries = [];
-        session.assetsBundleResolvedForAppCid = null;
+        this.resetSessionAssetBundles(session);
         return;
-      }
-
-      if (session.assetsBundleResolvedForAppCid === appCidToResolve) {
-        return;
-      }
-
-      if (
-        session.assetsBundleResolvePromise &&
-        session.assetsBundleResolvingAppCid === appCidToResolve
-      ) {
-        try {
-          await session.assetsBundleResolvePromise;
-        } catch {
-          return;
-        }
-        if (session.appCid === appCidToResolve) {
-          return;
-        }
-        continue;
       }
 
       if (
         session.assetsBundleResolvedForAppCid !== null &&
         session.assetsBundleResolvedForAppCid !== appCidToResolve
       ) {
-        session.assetsBundleCids = [];
-        session.primaryAssetsBundleCid = null;
-        session.assetsHtmlEntries = [];
-        session.assetsBundleResolvedForAppCid = null;
+        this.resetSessionAssetBundles(session);
+      }
+
+      const requiredRoots = this.getRequiredAssetRoots(session);
+      const missingRoots = requiredRoots.filter(
+        (root) => !session.assetsBundleResolvedRoots.has(root),
+      );
+
+      if (missingRoots.length === 0) {
+        session.assetsBundleResolvedForAppCid = appCidToResolve;
+        this.syncSessionAssetBundleSummary(session, requiredRoots);
+        return;
+      }
+
+      const resolveKey = `${appCidToResolve}::${missingRoots.join(",")}`;
+      if (
+        session.assetsBundleResolvePromise &&
+        session.assetsBundleResolvingKey === resolveKey
+      ) {
+        try {
+          await session.assetsBundleResolvePromise;
+        } catch {
+          return;
+        }
+        if (
+          session.appCid === appCidToResolve &&
+          !isSessionTerminal(session.status)
+        ) {
+          const updatedRoots = this.getRequiredAssetRoots(session);
+          const stillMissing = updatedRoots.filter(
+            (root) => !session.assetsBundleResolvedRoots.has(root),
+          );
+          if (stillMissing.length === 0) {
+            this.syncSessionAssetBundleSummary(session, updatedRoots);
+            return;
+          }
+        }
+        continue;
+      }
+
+      if (session.assetsBundleResolvePromise) {
+        try {
+          await session.assetsBundleResolvePromise;
+        } catch {
+          // Re-evaluate after previous in-flight resolution finishes.
+        }
+        continue;
       }
 
       const runHost = this.runHost;
+      const rootsToFetch = [...missingRoots];
       const task = (async (): Promise<void> => {
-        const resolved = await runHost.resolveAppAssetsBundle!(appCidToResolve);
-        if (session.appCid !== appCidToResolve) {
+        const results = await Promise.all(
+          rootsToFetch.map(async (root) => {
+            const resolved = await runHost.resolveAppAssetsBundle!(
+              appCidToResolve,
+              root,
+            );
+            return { root, resolved };
+          }),
+        );
+        if (
+          session.appCid !== appCidToResolve ||
+          isSessionTerminal(session.status)
+        ) {
+          if (isSessionTerminal(session.status)) {
+            this.resetSessionAssetBundles(session);
+          }
           return;
         }
-        if (!resolved) {
-          session.assetsBundleCids = [];
-          session.primaryAssetsBundleCid = null;
-          session.assetsHtmlEntries = [];
-          session.assetsBundleResolvedForAppCid = appCidToResolve;
-          return;
-        }
-        const canonical = canonicalizeCid(resolved.assetsBundleCid);
-        if (!canonical) {
-          session.assetsBundleCids = [];
-          session.primaryAssetsBundleCid = null;
-          session.assetsHtmlEntries = [];
-          session.assetsBundleResolvedForAppCid = appCidToResolve;
-          return;
-        }
-        session.primaryAssetsBundleCid = canonical;
-        session.assetsBundleCids = [canonical];
-        session.assetsHtmlEntries = [...resolved.htmlEntries];
         session.assetsBundleResolvedForAppCid = appCidToResolve;
+        for (const { root, resolved } of results) {
+          session.assetsBundleResolvedRoots.add(root);
+          if (!resolved) {
+            session.resolvedAssetBundles.delete(root);
+            continue;
+          }
+          const canonical = canonicalizeCid(resolved.assetsBundleCid);
+          if (!canonical) {
+            session.resolvedAssetBundles.delete(root);
+            continue;
+          }
+          session.resolvedAssetBundles.set(root, {
+            assetsBundleCid: canonical,
+            htmlEntries: [...resolved.htmlEntries],
+          });
+        }
+        const currentRequired = this.getRequiredAssetRoots(session);
+        this.syncSessionAssetBundleSummary(session, currentRequired);
       })();
 
       session.assetsBundleResolvePromise = task;
-      session.assetsBundleResolvingAppCid = appCidToResolve;
+      session.assetsBundleResolvingKey = resolveKey;
 
       try {
         await task;
@@ -2832,12 +2943,22 @@ export class SessionRegistry {
       } finally {
         if (session.assetsBundleResolvePromise === task) {
           session.assetsBundleResolvePromise = undefined;
-          session.assetsBundleResolvingAppCid = null;
+          session.assetsBundleResolvingKey = null;
         }
       }
 
-      if (session.appCid === appCidToResolve) {
-        return;
+      if (
+        session.appCid === appCidToResolve &&
+        !isSessionTerminal(session.status)
+      ) {
+        const updatedRoots = this.getRequiredAssetRoots(session);
+        const stillMissing = updatedRoots.filter(
+          (root) => !session.assetsBundleResolvedRoots.has(root),
+        );
+        if (stillMissing.length === 0) {
+          this.syncSessionAssetBundleSummary(session, updatedRoots);
+          return;
+        }
       }
     }
   }
@@ -2879,25 +3000,42 @@ export class SessionRegistry {
     if (session.status !== "active" && session.status !== "detached") {
       return null;
     }
-    if (!session.primaryAssetsBundleCid) return null;
 
     const effectiveViewUri = viewUri ?? this.getPreferredViewUri(sessionId);
     const view = effectiveViewUri
       ? session.views.find((v) => v.uri === effectiveViewUri)
       : undefined;
 
+    if (view && session.invalidAssetRootViewUris.has(view.uri)) {
+      return null;
+    }
+
+    const effectiveRoot =
+      view?.assetRoot !== undefined
+        ? normalizeAssetRootPath(view.assetRoot)
+        : DEFAULT_APP_ASSET_ROOT;
+    if (!effectiveRoot) return null;
+
+    const resolvedBundle = session.resolvedAssetBundles.get(effectiveRoot);
+    if (!resolvedBundle) return null;
+
     let entryPath: string | null = null;
     if (view?.assetEntry !== undefined) {
       entryPath = normalizeRelativeAssetPath(view.assetEntry);
-      if (entryPath?.startsWith("resources/mcp/")) {
-        entryPath = entryPath.slice("resources/mcp/".length);
+      if (entryPath !== null) {
+        const rootPrefix = `${effectiveRoot}/`;
+        if (entryPath.startsWith(rootPrefix)) {
+          entryPath = entryPath.slice(rootPrefix.length);
+        } else if (entryPath.startsWith("resources/")) {
+          return null;
+        }
       }
     }
     if (entryPath === null && session.views.length <= 1) {
-      if (session.assetsHtmlEntries.includes("index.html")) {
+      if (resolvedBundle.htmlEntries.includes("index.html")) {
         entryPath = "index.html";
-      } else if (session.assetsHtmlEntries.length === 1) {
-        entryPath = normalizeRelativeAssetPath(session.assetsHtmlEntries[0]);
+      } else if (resolvedBundle.htmlEntries.length === 1) {
+        entryPath = normalizeRelativeAssetPath(resolvedBundle.htmlEntries[0]);
       }
     }
     if (entryPath === null) return null;
@@ -2906,7 +3044,7 @@ export class SessionRegistry {
       .split("/")
       .map((seg) => encodeURIComponent(seg))
       .join("/");
-    return `${STATIC_ASSET_ROUTE_PREFIX}${encodeURIComponent(session.primaryAssetsBundleCid)}/${encodedEntry}`;
+    return `${STATIC_ASSET_ROUTE_PREFIX}${encodeURIComponent(resolvedBundle.assetsBundleCid)}/${encodedEntry}`;
   }
 
   resolveViewFrameUrl(sessionId: string, viewUri?: string): string | null {
@@ -3302,14 +3440,21 @@ export class SessionRegistry {
           session.allTools = toolsRes.tools.map(toAppToolSpec);
           const viewsMap = new Map<string, AppViewSpec>();
           const declaredResources = new Set<string>();
+          const invalidAssetRootViewUris = new Set<string>();
           for (const r of resourcesRes.resources) {
             declaredResources.add(r.uri);
             if (r.uri.startsWith("ui://")) {
-              const rawAssetEntry =
+              const uiMeta =
                 isRecord(r._meta) && isRecord(r._meta.ui)
-                  ? r._meta.ui.assetEntry
+                  ? r._meta.ui
                   : undefined;
+              const rawAssetEntry = uiMeta?.assetEntry;
               const assetEntry = normalizeRelativeAssetPath(rawAssetEntry);
+              const rawAssetRoot = uiMeta?.assetRoot;
+              const assetRoot = normalizeAssetRootPath(rawAssetRoot);
+              if (rawAssetRoot !== undefined && assetRoot === null) {
+                invalidAssetRootViewUris.add(r.uri);
+              }
               viewsMap.set(r.uri, {
                 uri: r.uri,
                 name: r.name,
@@ -3317,6 +3462,7 @@ export class SessionRegistry {
                   ? { description: r.description }
                   : {}),
                 ...(r.mimeType !== undefined ? { mimeType: r.mimeType } : {}),
+                ...(assetRoot !== null ? { assetRoot } : {}),
                 ...(assetEntry !== null ? { assetEntry } : {}),
               });
             }
@@ -3335,6 +3481,7 @@ export class SessionRegistry {
             }
           }
           session.views = [...viewsMap.values()];
+          session.invalidAssetRootViewUris = invalidAssetRootViewUris;
           session.declaredResources = declaredResources;
           const primaryToolViewUri =
             session.allTools.find((t) => t.uiResourceUri !== undefined)
@@ -3498,7 +3645,9 @@ export class SessionRegistry {
       appCid: prepared.appCid,
       assetsBundleCids: [],
       primaryAssetsBundleCid: null,
-      assetsHtmlEntries: [],
+      resolvedAssetBundles: new Map(),
+      assetsBundleResolvedRoots: new Set(),
+      invalidAssetRootViewUris: new Set(),
       assetsBundleResolvedForAppCid: null,
       runId: prepared.runId,
       readOnly: false,
@@ -3985,7 +4134,9 @@ export class SessionRegistry {
       appCid: params.appCid ?? null,
       assetsBundleCids: [],
       primaryAssetsBundleCid: null,
-      assetsHtmlEntries: [],
+      resolvedAssetBundles: new Map(),
+      assetsBundleResolvedRoots: new Set(),
+      invalidAssetRootViewUris: new Set(),
       assetsBundleResolvedForAppCid: null,
       runId: params.runId ?? null,
       readOnly: params.readOnly ?? params.mode === "exec",
@@ -4059,7 +4210,9 @@ export class SessionRegistry {
       appCid: params.appCid ?? null,
       assetsBundleCids: [],
       primaryAssetsBundleCid: null,
-      assetsHtmlEntries: [],
+      resolvedAssetBundles: new Map(),
+      assetsBundleResolvedRoots: new Set(),
+      invalidAssetRootViewUris: new Set(),
       assetsBundleResolvedForAppCid: null,
       runId: params.runId,
       readOnly: params.readOnly ?? params.mode === "exec",
@@ -4437,16 +4590,40 @@ export class SessionRegistry {
 
     validateOfflineViewMeta(sessionId, resolvedUri, meta);
 
-    const rawAssetEntry =
-      meta && isRecord(meta.ui) ? meta.ui.assetEntry : undefined;
+    const uiMeta = meta && isRecord(meta.ui) ? meta.ui : undefined;
+    const rawAssetEntry = uiMeta?.assetEntry;
     const normalizedAssetEntry = normalizeRelativeAssetPath(rawAssetEntry);
-    if (normalizedAssetEntry !== null) {
+    const rawAssetRoot = uiMeta?.assetRoot;
+    const normalizedAssetRoot = normalizeAssetRootPath(rawAssetRoot);
+    if (rawAssetRoot !== undefined && normalizedAssetRoot === null) {
+      session.invalidAssetRootViewUris.add(resolvedUri);
+    }
+    if (normalizedAssetEntry !== null || normalizedAssetRoot !== null) {
       const idx = session.views.findIndex((v) => v.uri === resolvedUri);
-      if (idx >= 0 && session.views[idx]!.assetEntry === undefined) {
-        session.views[idx] = {
-          ...session.views[idx]!,
-          assetEntry: normalizedAssetEntry,
-        };
+      if (idx >= 0) {
+        const existing = session.views[idx]!;
+        const nextAssetEntry =
+          existing.assetEntry === undefined && normalizedAssetEntry !== null
+            ? normalizedAssetEntry
+            : existing.assetEntry;
+        const nextAssetRoot =
+          existing.assetRoot === undefined && normalizedAssetRoot !== null
+            ? normalizedAssetRoot
+            : existing.assetRoot;
+        if (
+          nextAssetEntry !== existing.assetEntry ||
+          nextAssetRoot !== existing.assetRoot
+        ) {
+          session.views[idx] = {
+            ...existing,
+            ...(nextAssetRoot !== undefined
+              ? { assetRoot: nextAssetRoot }
+              : {}),
+            ...(nextAssetEntry !== undefined
+              ? { assetEntry: nextAssetEntry }
+              : {}),
+          };
+        }
       }
     }
 

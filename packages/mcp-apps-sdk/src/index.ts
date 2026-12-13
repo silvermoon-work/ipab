@@ -1,4 +1,8 @@
-export { createAppAssetReader, normalizeAssetPath } from "./assets.js";
+export {
+  createAppAssetReader,
+  normalizeAssetPath,
+  normalizeAssetRoot,
+} from "./assets.js";
 export {
   createEmbeddedViewRegistry,
   createEmbeddedViewTool,
@@ -27,6 +31,7 @@ export {
 } from "./server.js";
 export { createIpabChannelTransport } from "./transport.js";
 export {
+  DEFAULT_MCP_APP_ASSET_ROOT,
   IPAB_MCP_CHANNEL_NAME,
   MAX_MCP_APP_ASSET_BYTES,
   MCP_APPS_EXTENSION_ID,

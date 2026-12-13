@@ -59,7 +59,9 @@ import {
   type SessionStatusReason,
 } from "./daemon-session-registry.js";
 import {
+  DEFAULT_APP_ASSET_ROOT,
   DEFAULT_MAX_STATIC_ASSET_BYTES,
+  normalizeAssetRootPath,
   normalizeRelativeAssetPath,
 } from "./daemon-static-assets.js";
 import type {
@@ -7054,6 +7056,7 @@ export class DaemonService {
 
   private async resolveAppAssetsBundleFromStore(
     appCid: string,
+    assetRoot?: string,
   ): Promise<ResolvedAppAssetsBundle | null> {
     let canonicalAppCid: string;
     try {
@@ -7061,10 +7064,16 @@ export class DaemonService {
     } catch {
       return null;
     }
+    const normalizedRoot = normalizeAssetRootPath(
+      assetRoot ?? DEFAULT_APP_ASSET_ROOT,
+    );
+    if (!normalizedRoot) {
+      return null;
+    }
     const store = await this.getStore();
     let mcpDir: Awaited<ReturnType<IpfsStore["read"]>>;
     try {
-      mcpDir = await store.read(`${canonicalAppCid}/resources/mcp`);
+      mcpDir = await store.read(`${canonicalAppCid}/${normalizedRoot}`);
     } catch {
       return null;
     }
@@ -7176,8 +7185,8 @@ export class DaemonService {
       this.diagnostic?.(text);
     };
     return {
-      resolveAppAssetsBundle: (appCid) =>
-        this.resolveAppAssetsBundleFromStore(appCid),
+      resolveAppAssetsBundle: (appCid, assetRoot) =>
+        this.resolveAppAssetsBundleFromStore(appCid, assetRoot),
       readAssetBundleFile: (assetsBundleCid, relativePath, options) =>
         this.readAssetBundleFileFromStore(
           assetsBundleCid,

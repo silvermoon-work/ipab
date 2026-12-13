@@ -22,18 +22,26 @@ pnpm add @ipab/mcp-apps-sdk @ipab/app-sdk
 Runtime dependencies include `@ipab/app-sdk`, `@modelcontextprotocol/sdk`, and
 `zod`.
 
-For static View hosting, set `assetEntry` to the HTML path inside the App
-Bundle, such as `resources/mcp/viewer.html`. The Daemon serves only the
-`resources/mcp` subtree at `/ui/r/<assetsBundleCid>/` and removes that prefix
-when resolving the frame URL. Older entries relative to that subtree remain
-supported.
+For static View hosting, set `assetEntry` to the HTML path inside the App Bundle
+(such as `resources/mcp/viewer.html`) or relative to the view's `assetRoot`
+(such as `viewer.html`). By default, the Daemon serves the `resources/mcp`
+subtree (`DEFAULT_MCP_APP_ASSET_ROOT`) at `/ui/r/<assetsBundleCid>/` and strips
+that prefix when resolving the frame URL. Apps can override this directory per
+app or per view via `assetRoot` (any non-hidden subdirectory under `resources/`,
+validated with `normalizeAssetRoot`).
+
+`renderHtml` is optional when `assetEntry` is provided: the default
+implementation reads `assetEntry` (joining `assetRoot ?? "resources/mcp"` when
+not already prefixed with `resources/`) via `readAppAsset` and decodes it as
+UTF-8. Provide a custom `renderHtml` to override or generate HTML dynamically.
 
 ## Exports
 
 - `@ipab/mcp-apps-sdk`: server-side MCP Apps SDK (`defineMcpApp`,
   `createMcpAppServer`, `startMcpApp`, `createAppAssetReader`,
-  `normalizeAssetPath`, `createIpabChannelTransport`, `hasMcpAppsUiCapability`,
-  `normalizeCsp`) and protocol constants (`MCP_APPS_PROTOCOL_VERSION`,
+  `normalizeAssetPath`, `normalizeAssetRoot`, `createIpabChannelTransport`,
+  `hasMcpAppsUiCapability`, `normalizeCsp`) and protocol constants
+  (`DEFAULT_MCP_APP_ASSET_ROOT`, `MCP_APPS_PROTOCOL_VERSION`,
   `MCP_APPS_EXTENSION_ID`, `MCP_APPS_MIME_TYPE`, `IPAB_MCP_CHANNEL_NAME`,
   `MAX_MCP_APP_ASSET_BYTES`).
 - `@ipab/mcp-apps-sdk/view`: zero-dependency browser view client

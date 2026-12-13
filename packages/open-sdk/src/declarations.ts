@@ -3,6 +3,7 @@ import {
   type BundleManifest,
   type BundleType,
 } from "@ipab/bundle/data";
+import { normalizeAssetPath, normalizeAssetRoot } from "@ipab/mcp-apps-sdk";
 
 /** Alias for exact Bundle Type definition from @ipab/bundle/data. */
 export type BundleTypeDefinition = BundleType;
@@ -85,6 +86,8 @@ export interface ViewerViewDeclaration {
   readonly resourceUri: `ui://${string}`;
   readonly name: string;
   readonly description?: string;
+  /** Optional static asset root subdirectory under "resources/" (defaults to "resources/mcp"). */
+  readonly assetRoot?: string;
   /** Path inside the App Bundle to the self-contained HTML entry (e.g. "resources/mcp/viewer.html"). */
   readonly entry: string;
 }
@@ -95,6 +98,8 @@ export type EditorViewDeclaration = ViewerViewDeclaration;
 export interface ViewerDefinition<Model> {
   readonly name: string;
   readonly version: string;
+  /** Optional default static asset root subdirectory under "resources/" for views. */
+  readonly assetRoot?: string;
   /** In-memory model runtime validator. */
   readonly model: SchemaParser<Model>;
   /** One or more exact read-only Bundle codecs sharing the same in-memory Model. */
@@ -110,6 +115,8 @@ export interface ViewerDefinition<Model> {
 export interface EditorDefinition<Model> {
   readonly name: string;
   readonly version: string;
+  /** Optional default static asset root subdirectory under "resources/" for views. */
+  readonly assetRoot?: string;
   /** In-memory model runtime validator. */
   readonly model: SchemaParser<Model>;
   /** One or more exact Bundle codecs sharing the same in-memory Model. */
@@ -155,6 +162,7 @@ function validateUiResourceUri(uri: string): void {
 function validateViews(
   views: readonly ViewerViewDeclaration[] | undefined,
   label: "Viewer" | "Editor",
+  normalizedAppAssetRoot: string | undefined,
 ): {
   readonly viewUris: Set<string>;
   readonly frozenViews: readonly ViewerViewDeclaration[];
@@ -182,9 +190,33 @@ function validateViews(
           `Duplicate ${label.toLowerCase()} view resourceUri: ${view.resourceUri}`,
         );
       }
+      const normalizedViewAssetRoot =
+        view.assetRoot !== undefined
+          ? normalizeAssetRoot(view.assetRoot)
+          : undefined;
+      const effectiveAssetRoot =
+        normalizedViewAssetRoot ?? normalizedAppAssetRoot;
+      if (effectiveAssetRoot !== undefined) {
+        const normalizedEntry = normalizeAssetPath(view.entry);
+        if (
+          normalizedEntry.startsWith("resources/") &&
+          !normalizedEntry.startsWith(`${effectiveAssetRoot}/`)
+        ) {
+          throw new Error(
+            `${label} view "${view.name}" entry "${normalizedEntry}" must be inside assetRoot "${effectiveAssetRoot}/".`,
+          );
+        }
+      }
       viewNames.add(view.name);
       viewUris.add(view.resourceUri);
-      frozenViews.push(Object.freeze({ ...view }));
+      frozenViews.push(
+        Object.freeze({
+          ...view,
+          ...(normalizedViewAssetRoot !== undefined
+            ? { assetRoot: normalizedViewAssetRoot }
+            : {}),
+        }),
+      );
     }
   }
 
@@ -239,6 +271,7 @@ export function defineViewer<
 >(definition: {
   readonly name: string;
   readonly version: string;
+  readonly assetRoot?: string;
   readonly model: SchemaParser<Model>;
   readonly codecs: readonly [
     ViewerCodec<NoInfer<Model>>,
@@ -263,6 +296,11 @@ export function defineViewer<
     throw new Error("Viewer must declare at least one codec");
   }
 
+  const normalizedAppAssetRoot =
+    definition.assetRoot !== undefined
+      ? normalizeAssetRoot(definition.assetRoot)
+      : undefined;
+
   const frozenCodecs = definition.codecs.map((codec) =>
     Object.freeze({
       type: structuredClone(codec.type),
@@ -270,7 +308,11 @@ export function defineViewer<
     }),
   ) as unknown as readonly [ViewerCodec<Model>, ...ViewerCodec<Model>[]];
 
-  const { viewUris, frozenViews } = validateViews(definition.views, "Viewer");
+  const { viewUris, frozenViews } = validateViews(
+    definition.views,
+    "Viewer",
+    normalizedAppAssetRoot,
+  );
   const { frozenQueries } = validateQueries(
     definition.queries,
     viewUris,
@@ -280,6 +322,9 @@ export function defineViewer<
   return Object.freeze({
     name: definition.name,
     version: definition.version,
+    ...(normalizedAppAssetRoot !== undefined
+      ? { assetRoot: normalizedAppAssetRoot }
+      : {}),
     model: definition.model,
     codecs: Object.freeze(frozenCodecs),
     ...(definition.queries ? { queries: Object.freeze(frozenQueries) } : {}),
@@ -297,6 +342,7 @@ export function defineEditor<
 >(definition: {
   readonly name: string;
   readonly version: string;
+  readonly assetRoot?: string;
   readonly model: SchemaParser<Model>;
   readonly codecs: readonly [
     BundleCodec<NoInfer<Model>>,
@@ -327,6 +373,11 @@ export function defineEditor<
     throw new Error("Editor must declare at least one codec");
   }
 
+  const normalizedAppAssetRoot =
+    definition.assetRoot !== undefined
+      ? normalizeAssetRoot(definition.assetRoot)
+      : undefined;
+
   const frozenCodecs = definition.codecs.map((codec) =>
     Object.freeze({
       type: structuredClone(codec.type),
@@ -335,7 +386,11 @@ export function defineEditor<
     }),
   ) as unknown as readonly [BundleCodec<Model>, ...BundleCodec<Model>[]];
 
-  const { viewUris, frozenViews } = validateViews(definition.views, "Editor");
+  const { viewUris, frozenViews } = validateViews(
+    definition.views,
+    "Editor",
+    normalizedAppAssetRoot,
+  );
   const { usedToolNames, frozenQueries } = validateQueries(
     definition.queries,
     viewUris,
@@ -371,6 +426,9 @@ export function defineEditor<
   return Object.freeze({
     name: definition.name,
     version: definition.version,
+    ...(normalizedAppAssetRoot !== undefined
+      ? { assetRoot: normalizedAppAssetRoot }
+      : {}),
     model: definition.model,
     codecs: Object.freeze(frozenCodecs),
     ...(definition.queries ? { queries: Object.freeze(frozenQueries) } : {}),

@@ -1,6 +1,6 @@
 import { EventEmitter } from "node:events";
 import { createServer, type Server } from "node:http";
-import { mkdir, mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { AddressInfo } from "node:net";
@@ -11,6 +11,7 @@ import {
   type Reply,
   type Request,
 } from "../src/context.js";
+import { recordDiagnosticEvent } from "../src/diagnostics-journal.js";
 import { ContextHandler } from "../src/ipc.js";
 import { State } from "../src/state.js";
 import {
@@ -329,6 +330,19 @@ describe(
           updatedAt: "2026-12-13T10:00:00.000Z",
         });
         expect(state.listOpenDrafts()).toHaveLength(1);
+        state.upsertOpenDraft({
+          targetKey: "cid:null-uri",
+          draftPath: ".ipab/drafts/cids/null-uri",
+          targetUri: null,
+          appCid: FAKE_APP_CID,
+          baseCid: FAKE_INPUT_CID,
+          draftCid: FAKE_DRAFT_CID,
+          revision: 0,
+          updatedAt: "2026-12-13T09:00:00.000Z",
+        });
+        expect(state.getOpenDraft("cid:null-uri")?.targetUri).toBeNull();
+        expect(state.listOpenDrafts()).toHaveLength(2);
+        expect(state.deleteOpenDraft("cid:null-uri")).toBe(true);
         expect(state.deleteOpenDraft("uri:ipab://local:docs/note")).toBe(true);
         expect(state.deleteOpenDraft("uri:ipab://local:docs/note")).toBe(false);
         expect(state.getOpenDraft("uri:ipab://local:docs/note")).toBeNull();
@@ -1352,6 +1366,195 @@ describe(
       expect(cliCloseToolCalled).toBe(true);
       expect(cliClosed.outputCid).toBe(FAKE_SAVED_CID);
       await regCli.shutdown();
+
+      // 6. createContext saveOpenDraft/getOpenDraft/clearOpenDraft validation & malformed-response guards
+      let nextResponse: { value?: unknown; error?: string } = {};
+      const customEmitter = new EventEmitter();
+      const customPort: Port = {
+        send(frame, cb) {
+          cb(null);
+          const req = frame as Request;
+          queueMicrotask(() => {
+            let reply: Reply;
+            if (req.operation === "handshake") {
+              reply = {
+                version: 1,
+                id: req.id,
+                result: {
+                  abiVersion: 1,
+                  appCid: FAKE_APP_CID,
+                  capabilities: ["channels", "open-session"],
+                },
+              };
+            } else if (nextResponse.error !== undefined) {
+              reply = { version: 1, id: req.id, error: nextResponse.error };
+            } else {
+              reply = { version: 1, id: req.id, result: nextResponse.value };
+            }
+            customEmitter.emit("message", reply);
+          });
+        },
+        on(event, listener) {
+          customEmitter.on(event, listener);
+        },
+        off(event, listener) {
+          customEmitter.off(event, listener);
+        },
+      };
+
+      const customCtx = createContext(customPort);
+      await customCtx.initialize();
+      const ctx = customCtx.context;
+
+      // saveOpenDraft argument guards
+      await expect(
+        ctx.saveOpenDraft!({
+          baseCid: "",
+          draftCid: FAKE_DRAFT_CID,
+          revision: 0,
+        }),
+      ).rejects.toThrow("non-empty baseCid");
+      await expect(
+        ctx.saveOpenDraft!({
+          baseCid: FAKE_INPUT_CID,
+          draftCid: "",
+          revision: 0,
+        }),
+      ).rejects.toThrow("non-empty baseCid");
+      await expect(
+        ctx.saveOpenDraft!({
+          baseCid: FAKE_INPUT_CID,
+          draftCid: FAKE_DRAFT_CID,
+          revision: -1,
+        }),
+      ).rejects.toThrow("non-empty baseCid");
+      await expect(
+        ctx.saveOpenDraft!({
+          baseCid: FAKE_INPUT_CID,
+          draftCid: FAKE_DRAFT_CID,
+          revision: 1.5,
+        }),
+      ).rejects.toThrow("non-empty baseCid");
+
+      // saveOpenDraft RPC error & malformed response guards
+      nextResponse = { error: "save-rpc-failed" };
+      await expect(
+        ctx.saveOpenDraft!({
+          baseCid: FAKE_INPUT_CID,
+          draftCid: FAKE_DRAFT_CID,
+          revision: 1,
+        }),
+      ).rejects.toThrow("save-rpc-failed");
+      for (const badVal of [
+        null,
+        [],
+        { status: "bad" },
+        { status: "saved", draftPath: "" },
+      ]) {
+        nextResponse = { value: badVal };
+        await expect(
+          ctx.saveOpenDraft!({
+            baseCid: FAKE_INPUT_CID,
+            draftCid: FAKE_DRAFT_CID,
+            revision: 1,
+          }),
+        ).rejects.toThrow("Invalid saveOpenDraft response");
+      }
+
+      // getOpenDraft RPC error, undefined, and malformed response guards
+      nextResponse = { error: "get-rpc-failed" };
+      await expect(ctx.getOpenDraft!()).rejects.toThrow("get-rpc-failed");
+      nextResponse = { value: undefined };
+      expect(await ctx.getOpenDraft!()).toBeNull();
+      for (const badVal of [
+        "not-object",
+        [],
+        { baseCid: FAKE_INPUT_CID },
+        { baseCid: FAKE_INPUT_CID, draftCid: FAKE_DRAFT_CID },
+        {
+          baseCid: FAKE_INPUT_CID,
+          draftCid: FAKE_DRAFT_CID,
+          remoteCid: FAKE_INPUT_CID,
+        },
+      ]) {
+        nextResponse = { value: badVal };
+        await expect(ctx.getOpenDraft!()).rejects.toThrow(
+          "Invalid getOpenDraft response",
+        );
+      }
+
+      // clearOpenDraft RPC error guard
+      nextResponse = { error: "clear-rpc-failed" };
+      await expect(ctx.clearOpenDraft!()).rejects.toThrow("clear-rpc-failed");
+      customCtx.close();
+
+      // 7. diagnostics-journal oversized entry truncation and write failure diagnostics
+      const longStr = "x".repeat(3000);
+      const big1 = recordDiagnosticEvent(stateDir, {
+        observedAt: new Date().toISOString(),
+        source: "daemon-hub",
+        swarm: {
+          alias: "a",
+          url: "http://127.0.0.1:8787",
+          owner: "o",
+          swarmId: "s",
+        },
+        operation: "fs.mutate",
+        status: "failed",
+        path: `dir/${longStr}`,
+        expectedCid: null,
+        actualCid: null,
+        seq: 1,
+        headCid: null,
+        code: "ERR",
+        message: longStr,
+        mergeEvidence: "explicit",
+      });
+      expect(big1?.mergeEvidence).toBe("explicit");
+      const big2 = recordDiagnosticEvent(stateDir, {
+        observedAt: new Date().toISOString(),
+        source: "daemon-hub",
+        swarm: {
+          alias: null,
+          url: "http://127.0.0.1:8787",
+          owner: "o",
+          swarmId: null,
+        },
+        operation: "fs.mutate",
+        status: "failed",
+        path: null,
+        expectedCid: null,
+        actualCid: null,
+        seq: null,
+        headCid: null,
+        code: null,
+        message: "m".repeat(4000),
+      });
+      expect(big2?.path).toBeNull();
+      const blockerFile = join(workDir, "not-a-dir");
+      await writeFile(blockerFile, "file");
+      const diagMessages: string[] = [];
+      expect(
+        recordDiagnosticEvent(
+          blockerFile,
+          {
+            observedAt: new Date().toISOString(),
+            source: "daemon-hub",
+            swarm: { alias: null, url: null, owner: null, swarmId: null },
+            operation: "fs.mutate",
+            status: "failed",
+            path: null,
+            expectedCid: null,
+            actualCid: null,
+            seq: null,
+            headCid: null,
+            code: null,
+            message: "fail",
+          },
+          { onDiagnostic: (m) => diagMessages.push(m) },
+        ),
+      ).toBeNull();
+      expect(diagMessages.length).toBeGreaterThan(0);
 
       await reg.shutdown();
     });

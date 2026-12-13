@@ -6,6 +6,7 @@ import {
   createMcpAppServer as createLayer1McpAppServer,
   DEFAULT_EMBEDDED_VIEW_TOOL_NAME,
   DEFAULT_MAX_EMBEDDED_VIEW_BYTES,
+  DEFAULT_MCP_APP_ASSET_ROOT,
   EMBEDDED_VIEW_CHILD_CSP,
   EMBEDDED_VIEW_PROTOCOL,
   hasMcpAppsUiCapability,
@@ -16,6 +17,7 @@ import {
   MCP_APPS_EXTENSION_ID,
   MCP_APPS_MIME_TYPE,
   MCP_APPS_PROTOCOL_VERSION,
+  normalizeAssetRoot,
   normalizeCsp,
   normalizeEmbeddedViewEntry,
   validateEmbeddedViewCid,
@@ -52,6 +54,7 @@ export {
   createEmbeddedViewTool,
   DEFAULT_EMBEDDED_VIEW_TOOL_NAME,
   DEFAULT_MAX_EMBEDDED_VIEW_BYTES,
+  DEFAULT_MCP_APP_ASSET_ROOT,
   EMBEDDED_VIEW_CHILD_CSP,
   EMBEDDED_VIEW_PROTOCOL,
   hasMcpAppsUiCapability,
@@ -62,6 +65,7 @@ export {
   MCP_APPS_EXTENSION_ID,
   MCP_APPS_MIME_TYPE,
   MCP_APPS_PROTOCOL_VERSION,
+  normalizeAssetRoot,
   normalizeCsp,
   normalizeEmbeddedViewEntry,
   validateEmbeddedViewCid,
@@ -164,22 +168,11 @@ function buildOpenMcpServer<Model>(
       resourceUri: view.resourceUri,
       name: view.name,
       assetEntry: view.entry,
+      ...(view.assetRoot !== undefined ? { assetRoot: view.assetRoot } : {}),
       ...(view.description !== undefined
         ? { description: view.description }
         : {}),
       prefersBorder: true,
-      renderHtml: async ({ readAppAsset, signal }) => {
-        if (!readAppAsset) {
-          throw new Error(
-            `App asset reader is required to render view "${view.entry}"`,
-          );
-        }
-        const bytes = await readAppAsset(
-          view.entry,
-          signal ? { signal } : undefined,
-        );
-        return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
-      },
     }),
   );
 
@@ -432,6 +425,9 @@ function buildOpenMcpServer<Model>(
 
   const layer1Definition: Layer1McpAppDefinition = {
     serverInfo: { name: definition.name, version: definition.version },
+    ...(definition.assetRoot !== undefined
+      ? { assetRoot: definition.assetRoot }
+      : {}),
     views,
     tools,
   };

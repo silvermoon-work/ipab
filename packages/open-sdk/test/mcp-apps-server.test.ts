@@ -5,12 +5,16 @@ import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { encodeSchema, type BundleType } from "@ipab/bundle";
 import {
   defineEditor,
+  defineViewer,
   type BundleCodec,
   type OpenFilePatch,
 } from "../src/declarations.js";
 import {
   createEditorMcpServer,
+  createViewerMcpServer,
+  DEFAULT_MCP_APP_ASSET_ROOT,
   MCP_APPS_MIME_TYPE,
+  normalizeAssetRoot,
 } from "../src/mcp-apps/index.js";
 import {
   createOpenSession,
@@ -587,6 +591,163 @@ describe(
           arguments: {},
         });
         expect(suspErr.isError).toBe(true);
+      } finally {
+        await client.close();
+        await server.close();
+      }
+    });
+
+    it("validates assetRoot in defineViewer/defineEditor and propagates _meta.ui.assetRoot", async () => {
+      expect(DEFAULT_MCP_APP_ASSET_ROOT).toBe("resources/mcp");
+      expect(normalizeAssetRoot("./resources/ui/")).toBe("resources/ui");
+
+      const baseCodec: BundleCodec<{ title: string }> = {
+        type: noteType,
+        load: () => ({ title: "ok" }),
+      };
+
+      // Invalid assetRoot rejected in defineViewer and defineEditor
+      expect(() =>
+        defineViewer({
+          name: "bad-viewer",
+          version: "1.0.0",
+          assetRoot: "resources",
+          model: noteModel,
+          codecs: [baseCodec],
+        }),
+      ).toThrow(/assetRoot/);
+
+      expect(() =>
+        defineEditor({
+          name: "bad-editor",
+          version: "1.0.0",
+          model: noteModel,
+          codecs: [baseCodec],
+          views: [
+            {
+              name: "v",
+              resourceUri: "ui://bad/v",
+              assetRoot: "resources/.hidden",
+              entry: "index.html",
+            },
+          ],
+        }),
+      ).toThrow(/hidden/);
+
+      // Mismatched entry outside assetRoot rejected
+      expect(() =>
+        defineViewer({
+          name: "mismatch-viewer",
+          version: "1.0.0",
+          assetRoot: "resources/ui",
+          model: noteModel,
+          codecs: [baseCodec],
+          views: [
+            {
+              name: "v",
+              resourceUri: "ui://mismatch/v",
+              entry: "resources/mcp/view.html",
+            },
+          ],
+        }),
+      ).toThrow(/must be inside assetRoot/);
+
+      const viewer = defineViewer({
+        name: "custom-root-viewer",
+        version: "1.0.0",
+        assetRoot: "./resources/ui/",
+        model: noteModel,
+        codecs: [baseCodec],
+        views: [
+          {
+            name: "main",
+            resourceUri: "ui://custom/main",
+            entry: "resources/ui/main.html",
+          },
+          {
+            name: "admin",
+            resourceUri: "ui://custom/admin",
+            assetRoot: "resources/admin",
+            entry: "panel.html",
+          },
+        ],
+      });
+      expect(viewer.assetRoot).toBe("resources/ui");
+      expect(viewer.views?.[0]?.assetRoot).toBeUndefined();
+      expect(viewer.views?.[1]?.assetRoot).toBe("resources/admin");
+
+      const typeCid = (await encodeSchema(noteType)).cid.toString();
+      const storage: OpenStorage = {
+        open: (cid) =>
+          Promise.resolve({
+            cid,
+            typeCid,
+            type: noteType,
+            manifest: {
+              title: "Custom",
+              description: "",
+              entry: "entry.json",
+              type: "type.json",
+            },
+            files: [".bundle.yaml", "type.json", "entry.json"],
+            readFile: () =>
+              Promise.resolve(ReadableStream.from([toBytes({ title: "hi" })])),
+          }),
+        save: () => Promise.resolve(INPUT_CID),
+        submit: () => Promise.resolve(),
+      };
+      const session = await createOpenSession({
+        editor: viewer,
+        bundleCid: INPUT_CID,
+        storage,
+      });
+      const server = createViewerMcpServer(viewer, session, {
+        readAppAsset: (p) =>
+          Promise.resolve(new TextEncoder().encode(`<html>${p}</html>`)),
+      });
+      const [ct, st] = InMemoryTransport.createLinkedPair();
+      const client = new Client({ name: "root-open-client", version: "1.0.0" });
+      await Promise.all([server.connect(st), client.connect(ct)]);
+
+      try {
+        const listed = await client.listResources();
+        const byUri = new Map(listed.resources.map((r) => [r.uri, r]));
+        expect(byUri.get("ui://custom/main")?._meta).toEqual({
+          ui: {
+            assetRoot: "resources/ui",
+            assetEntry: "resources/ui/main.html",
+          },
+        });
+        expect(byUri.get("ui://custom/admin")?._meta).toEqual({
+          ui: {
+            assetRoot: "resources/admin",
+            assetEntry: "panel.html",
+          },
+        });
+
+        const mainRead = await client.readResource({ uri: "ui://custom/main" });
+        expect(mainRead.contents[0]).toMatchObject({
+          text: "<html>resources/ui/main.html</html>",
+          _meta: {
+            ui: {
+              assetRoot: "resources/ui",
+              assetEntry: "resources/ui/main.html",
+            },
+          },
+        });
+
+        const adminRead = await client.readResource({
+          uri: "ui://custom/admin",
+        });
+        expect(adminRead.contents[0]).toMatchObject({
+          text: "<html>resources/admin/panel.html</html>",
+          _meta: {
+            ui: {
+              assetRoot: "resources/admin",
+              assetEntry: "panel.html",
+            },
+          },
+        });
       } finally {
         await client.close();
         await server.close();

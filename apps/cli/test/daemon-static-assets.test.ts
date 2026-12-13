@@ -35,6 +35,7 @@ import {
   buildStaticAssetCsp,
   handleStaticAssetRequest,
   mimeTypeForAssetPath,
+  normalizeAssetRootPath,
   normalizeRelativeAssetPath,
 } from "../src/daemon-static-assets.js";
 import { serveDaemon, type DaemonClientEndpointInfo } from "../src/daemon.js";
@@ -204,7 +205,9 @@ interface MockViewDef {
   readonly uri: string;
   readonly name: string;
   readonly html: string;
+  readonly assetRoot?: string;
   readonly assetEntry?: string;
+  readonly omitFromListMeta?: boolean;
 }
 
 interface MockAppInstance {
@@ -261,14 +264,22 @@ async function createMockChannelApp(
   }));
 
   server.setRequestHandler(ListResourcesRequestSchema, () => ({
-    resources: views.map((v) => ({
-      uri: v.uri,
-      name: v.name,
-      mimeType: MCP_APPS_MIME_TYPE,
-      ...(v.assetEntry !== undefined
-        ? { _meta: { ui: { assetEntry: v.assetEntry } } }
-        : {}),
-    })),
+    resources: views.map((v) => {
+      const uiMeta: Record<string, unknown> = {
+        ...(!v.omitFromListMeta && v.assetRoot !== undefined
+          ? { assetRoot: v.assetRoot }
+          : {}),
+        ...(!v.omitFromListMeta && v.assetEntry !== undefined
+          ? { assetEntry: v.assetEntry }
+          : {}),
+      };
+      return {
+        uri: v.uri,
+        name: v.name,
+        mimeType: MCP_APPS_MIME_TYPE,
+        ...(Object.keys(uiMeta).length > 0 ? { _meta: { ui: uiMeta } } : {}),
+      };
+    }),
   }));
 
   server.setRequestHandler(ReadResourceRequestSchema, (req) => {
@@ -290,6 +301,9 @@ async function createMockChannelApp(
                 frameDomains: [],
                 baseUriDomains: [],
               },
+              ...(view.assetRoot !== undefined
+                ? { assetRoot: view.assetRoot }
+                : {}),
               ...(view.assetEntry !== undefined
                 ? { assetEntry: view.assetEntry }
                 : {}),
@@ -2263,6 +2277,283 @@ describe(
       } finally {
         await rm(tempDir, { recursive: true, force: true });
       }
+    });
+
+    it("supports custom per-view assetRoot, multi-root authorization/revocation, entry prefix stripping, and defense-in-depth rejection", async () => {
+      // 1. Unit checks for normalizeAssetRootPath
+      expect(normalizeAssetRootPath("resources/mcp")).toBe("resources/mcp");
+      expect(normalizeAssetRootPath("./resources/ui/")).toBe("resources/ui");
+      expect(normalizeAssetRootPath("resources/web/app")).toBe(
+        "resources/web/app",
+      );
+      for (const bad of [
+        null,
+        undefined,
+        123,
+        "",
+        "   ",
+        ".",
+        "resources",
+        "resources/",
+        "resources/.",
+        "web/ui",
+        "../resources/ui",
+        "resources/../app.cjs",
+        "resources/.hidden",
+        "resources/ui/.secret",
+        "/resources/ui",
+        "resources\\ui",
+        "resources/ui\0",
+      ]) {
+        expect(
+          normalizeAssetRootPath(bad),
+          `expected ${JSON.stringify(bad)} to be rejected`,
+        ).toBeNull();
+      }
+
+      const h = await startStaticAssetHarness();
+      const port = h.endpoint.port;
+      const hostHeader = `127.0.0.1:${String(port)}`;
+
+      // Build an app bundle with resources/ui, resources/admin, resources/mcp, resources/.hidden, and resources/app.cjs
+      const uiDir = await putUnixfsTree(h.store, {
+        "index.html": "<!doctype html><body>CUSTOM-UI-INDEX</body>",
+        "viewer.html": "<!doctype html><body>CUSTOM-UI-VIEWER</body>",
+      });
+      const adminDir = await putUnixfsTree(h.store, {
+        "panel.html": "<!doctype html><body>ADMIN-PANEL</body>",
+      });
+      const mcpDir = await putUnixfsTree(h.store, {
+        "legacy.html": "<!doctype html><body>MCP-LEGACY</body>",
+      });
+      const hiddenDir = await putUnixfsTree(h.store, {
+        "secret.html": "<!doctype html><body>HIDDEN-SECRET</body>",
+      });
+      const appCjsBytes = new TextEncoder().encode("module.exports = {};");
+      const appCjsCid = CID.createV1(0x55, await sha256.digest(appCjsBytes));
+      await h.store.put(appCjsCid, appCjsBytes);
+
+      const resDir = await encodeUnixfsDirectory([
+        { Name: "ui", Hash: uiDir.cid, Tsize: uiDir.bytesLength },
+        { Name: "admin", Hash: adminDir.cid, Tsize: adminDir.bytesLength },
+        { Name: "mcp", Hash: mcpDir.cid, Tsize: mcpDir.bytesLength },
+        { Name: ".hidden", Hash: hiddenDir.cid, Tsize: hiddenDir.bytesLength },
+        { Name: "app.cjs", Hash: appCjsCid, Tsize: appCjsBytes.byteLength },
+      ]);
+      await h.store.put(resDir.cid, resDir.bytes);
+      const appDir = await encodeUnixfsDirectory([
+        { Name: "resources", Hash: resDir.cid, Tsize: resDir.bytes.byteLength },
+      ]);
+      await h.store.put(appDir.cid, appDir.bytes);
+
+      const appCid = appDir.cid.toV1().toString();
+      const uiCid = uiDir.cid.toV1().toString();
+      const adminCid = adminDir.cid.toV1().toString();
+      const mcpCid = mcpDir.cid.toV1().toString();
+      const resCid = resDir.cid.toV1().toString();
+      const hiddenCid = hiddenDir.cid.toV1().toString();
+
+      // 2. Direct defense-in-depth check on resolveAppAssetsBundleFromStore
+      const regAny = h.service.sessionRegistry as unknown as {
+        runHost: {
+          resolveAppAssetsBundle: (
+            cid: string,
+            assetRoot?: string,
+          ) => Promise<{
+            assetsBundleCid: string;
+            htmlEntries: string[];
+          } | null>;
+        };
+      };
+      expect(
+        await regAny.runHost.resolveAppAssetsBundle(appCid, "resources"),
+      ).toBeNull();
+      expect(
+        await regAny.runHost.resolveAppAssetsBundle(appCid, "../"),
+      ).toBeNull();
+      expect(
+        await regAny.runHost.resolveAppAssetsBundle(
+          appCid,
+          "resources/.hidden",
+        ),
+      ).toBeNull();
+      expect(
+        await regAny.runHost.resolveAppAssetsBundle(appCid, "resources/ui"),
+      ).toEqual({
+        assetsBundleCid: uiCid,
+        htmlEntries: ["index.html", "viewer.html"],
+      });
+
+      // 3. Multi-view app with distinct custom assetRoots (resources/ui, resources/admin, default resources/mcp) + mismatched entry
+      const app2Dir = await encodeUnixfsDirectory([
+        { Name: "resources", Hash: resDir.cid, Tsize: resDir.bytes.byteLength },
+        { Name: "marker", Hash: appCjsCid, Tsize: appCjsBytes.byteLength },
+      ]);
+      await h.store.put(app2Dir.cid, app2Dir.bytes);
+      const app2Cid = app2Dir.cid.toV1().toString();
+
+      // App 3: lazy assetRoot only returned in resources/read (omitted from resources/list)
+      const app3Dir = await encodeUnixfsDirectory([
+        { Name: "resources", Hash: resDir.cid, Tsize: resDir.bytes.byteLength },
+        { Name: "marker3", Hash: appCjsCid, Tsize: appCjsBytes.byteLength },
+      ]);
+      await h.store.put(app3Dir.cid, app3Dir.bytes);
+      const app3Cid = app3Dir.cid.toV1().toString();
+
+      h.installMockAppQueue(
+        new Map([
+          [
+            appCid,
+            () =>
+              createMockChannelApp([
+                {
+                  uri: "ui://multi-root/ui-prefixed",
+                  name: "UiPrefixed",
+                  assetRoot: "resources/ui",
+                  assetEntry: "resources/ui/viewer.html",
+                  html: "<!doctype html><body>CUSTOM-UI-VIEWER</body>",
+                },
+                {
+                  uri: "ui://multi-root/admin",
+                  name: "Admin",
+                  assetRoot: "resources/admin",
+                  assetEntry: "panel.html",
+                  html: "<!doctype html><body>ADMIN-PANEL</body>",
+                },
+                {
+                  uri: "ui://multi-root/default",
+                  name: "Default",
+                  assetEntry: "resources/mcp/legacy.html",
+                  html: "<!doctype html><body>MCP-LEGACY</body>",
+                },
+                {
+                  uri: "ui://multi-root/mismatched",
+                  name: "Mismatched",
+                  assetRoot: "resources/ui",
+                  assetEntry: "resources/mcp/legacy.html",
+                  html: "<!doctype html><body>MISMATCHED</body>",
+                },
+              ]),
+          ],
+          [
+            app2Cid,
+            () =>
+              createMockChannelApp([
+                {
+                  uri: "ui://evil/root",
+                  name: "EvilRoot",
+                  assetRoot: "resources",
+                  assetEntry: "resources/app.cjs",
+                  html: "<!doctype html><body>evil</body>",
+                },
+                {
+                  uri: "ui://evil/hidden",
+                  name: "EvilHidden",
+                  assetRoot: "resources/.hidden",
+                  assetEntry: "secret.html",
+                  html: "<!doctype html><body>evil-hidden</body>",
+                },
+              ]),
+          ],
+          [
+            app3Cid,
+            () =>
+              createMockChannelApp([
+                {
+                  uri: "ui://lazy/ui",
+                  name: "LazyUi",
+                  assetRoot: "resources/ui",
+                  assetEntry: "resources/ui/viewer.html",
+                  omitFromListMeta: true,
+                  html: "<!doctype html><body>CUSTOM-UI-VIEWER</body>",
+                },
+              ]),
+          ],
+        ]),
+      );
+
+      const registry = h.service.sessionRegistry;
+
+      const s1 = await registry.execSession({ app: appCid });
+      const s1Id = s1.session.sessionId;
+      expect(s1.session.assetsBundleCids).toEqual([uiCid, adminCid, mcpCid]);
+      expect(registry.hasActiveAssetBundleCid(uiCid)).toBe(true);
+      expect(registry.hasActiveAssetBundleCid(adminCid)).toBe(true);
+      expect(registry.hasActiveAssetBundleCid(mcpCid)).toBe(true);
+      expect(registry.hasActiveAssetBundleCid(resCid)).toBe(false);
+      expect(registry.hasActiveAssetBundleCid(hiddenCid)).toBe(false);
+
+      // Prefix stripping against custom assetRoot, relative entry, default root, and mismatch rejection
+      expect(
+        registry.resolveViewFramePath(s1Id, "ui://multi-root/ui-prefixed"),
+      ).toBe(`/ui/r/${uiCid}/viewer.html`);
+      expect(registry.resolveViewFramePath(s1Id, "ui://multi-root/admin")).toBe(
+        `/ui/r/${adminCid}/panel.html`,
+      );
+      expect(
+        registry.resolveViewFramePath(s1Id, "ui://multi-root/default"),
+      ).toBe(`/ui/r/${mcpCid}/legacy.html`);
+      expect(
+        registry.resolveViewFramePath(s1Id, "ui://multi-root/mismatched"),
+      ).toBeNull();
+
+      const uiAssetRes = await sendRawHttp({
+        port,
+        method: "GET",
+        path: `/ui/r/${uiCid}/viewer.html`,
+        headers: { host: hostHeader },
+      });
+      expect(uiAssetRes.status).toBe(200);
+      expect(uiAssetRes.body).toContain("CUSTOM-UI-VIEWER");
+
+      const adminAssetRes = await sendRawHttp({
+        port,
+        method: "GET",
+        path: `/ui/r/${adminCid}/panel.html`,
+        headers: { host: hostHeader },
+      });
+      expect(adminAssetRes.status).toBe(200);
+      expect(adminAssetRes.body).toContain("ADMIN-PANEL");
+
+      // Closing session revokes ALL custom assetRoot CIDs
+      await registry.closeSession({ sessionId: s1Id });
+      expect(registry.hasActiveAssetBundleCid(uiCid)).toBe(false);
+      expect(registry.hasActiveAssetBundleCid(adminCid)).toBe(false);
+      expect(registry.hasActiveAssetBundleCid(mcpCid)).toBe(false);
+
+      const revokedUiRes = await sendRawHttp({
+        port,
+        method: "GET",
+        path: `/ui/r/${uiCid}/viewer.html`,
+        headers: { host: hostHeader },
+      });
+      expect(revokedUiRes.status).toBe(404);
+
+      // 4. Malicious app declaring invalid assetRoot values -> no CIDs exposed and no frameUrl
+      const sEvil = await registry.execSession({ app: app2Cid });
+      const sEvilId = sEvil.session.sessionId;
+      expect(sEvil.session.assetsBundleCids).toEqual([]);
+      expect(registry.hasActiveAssetBundleCid(resCid)).toBe(false);
+      expect(registry.hasActiveAssetBundleCid(hiddenCid)).toBe(false);
+      expect(registry.hasActiveAssetBundleCid(app2Cid)).toBe(false);
+      expect(
+        registry.resolveViewFramePath(sEvilId, "ui://evil/root"),
+      ).toBeNull();
+      expect(
+        registry.resolveViewFramePath(sEvilId, "ui://evil/hidden"),
+      ).toBeNull();
+      await registry.closeSession({ sessionId: sEvilId });
+
+      // 5. Lazy assetRoot discovered via fetchViewHtml (resources/read)
+      const sLazy = await registry.execSession({ app: app3Cid });
+      const sLazyId = sLazy.session.sessionId;
+      const fetched = await registry.fetchViewHtml(sLazyId, "ui://lazy/ui");
+      expect(fetched.frameUrl).toBe(
+        `http://127.0.0.1:${String(port)}/ui/r/${uiCid}/viewer.html`,
+      );
+      expect(registry.hasActiveAssetBundleCid(uiCid)).toBe(true);
+      await registry.closeSession({ sessionId: sLazyId });
+      expect(registry.hasActiveAssetBundleCid(uiCid)).toBe(false);
     });
   },
 );

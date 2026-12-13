@@ -2035,5 +2035,139 @@ describe(
         },
       });
     });
+
+    it("enforces method/origin/cookie and error-status mapping on POST /ui/sessions/:id/close", async () => {
+      activeHarness = await startBrowserHostHarness();
+      const { endpoint, service } = activeHarness;
+      const registry = service.sessionRegistry;
+      const app = await createChannelMcpApp();
+      activeHarness.queueApp(app);
+      const opened = await registry.openSession({
+        target: FAKE_BUNDLE_CID,
+        swarm: LOCAL_SWARM_URL,
+        openBrowser: false,
+      });
+      const sessionId = opened.session.sessionId;
+      const token = registry.getSessionUiToken(sessionId)!;
+      const hostHeader = `127.0.0.1:${String(endpoint.port)}`;
+      const closePath = `/ui/sessions/${sessionId}/close`;
+
+      // 405 wrong method
+      const r405 = await sendRawHttp({
+        port: endpoint.port,
+        method: "GET",
+        path: closePath,
+        headers: { host: hostHeader },
+      });
+      expect(r405.status).toBe(405);
+
+      // 403 missing Origin and X-IPAB-UI-RPC header
+      const r403 = await sendRawHttp({
+        port: endpoint.port,
+        method: "POST",
+        path: closePath,
+        headers: { host: hostHeader },
+      });
+      expect(r403.status).toBe(403);
+
+      // 401 missing/invalid cookie
+      const r401 = await sendRawHttp({
+        port: endpoint.port,
+        method: "POST",
+        path: closePath,
+        headers: { host: hostHeader, [UI_RPC_HEADER_NAME]: "1" },
+      });
+      expect(r401.status).toBe(401);
+
+      // Error status mappings: 404, 400, 409, 500 (Error and non-Error)
+      const closeSpy = vi.spyOn(registry, "closeSession");
+      closeSpy.mockRejectedValueOnce(
+        new SessionRegistryError("SESSION_NOT_FOUND", "missing"),
+      );
+      expect(
+        (
+          await sendRawHttp({
+            port: endpoint.port,
+            method: "POST",
+            path: closePath,
+            headers: {
+              host: hostHeader,
+              [UI_RPC_HEADER_NAME]: "1",
+              cookie: `${UI_SESSION_COOKIE_NAME}=${token}`,
+            },
+          })
+        ).status,
+      ).toBe(404);
+
+      closeSpy.mockRejectedValueOnce(
+        new SessionRegistryError("VALIDATION_ERROR", "invalid"),
+      );
+      expect(
+        (
+          await sendRawHttp({
+            port: endpoint.port,
+            method: "POST",
+            path: closePath,
+            headers: {
+              host: hostHeader,
+              origin: `http://${hostHeader}`,
+              cookie: `${UI_SESSION_COOKIE_NAME}=${token}`,
+            },
+          })
+        ).status,
+      ).toBe(400);
+
+      closeSpy.mockRejectedValueOnce(
+        new SessionRegistryError("SESSION_CLOSED", "already closed"),
+      );
+      expect(
+        (
+          await sendRawHttp({
+            port: endpoint.port,
+            method: "POST",
+            path: closePath,
+            headers: {
+              host: hostHeader,
+              [UI_RPC_HEADER_NAME]: "1",
+              cookie: `${UI_SESSION_COOKIE_NAME}=${token}`,
+            },
+          })
+        ).status,
+      ).toBe(409);
+
+      closeSpy.mockRejectedValueOnce(new Error("unexpected-close-err"));
+      expect(
+        (
+          await sendRawHttp({
+            port: endpoint.port,
+            method: "POST",
+            path: closePath,
+            headers: {
+              host: hostHeader,
+              [UI_RPC_HEADER_NAME]: "1",
+              cookie: `${UI_SESSION_COOKIE_NAME}=${token}`,
+            },
+          })
+        ).status,
+      ).toBe(500);
+
+      closeSpy.mockRejectedValueOnce("string-close-err");
+      expect(
+        (
+          await sendRawHttp({
+            port: endpoint.port,
+            method: "POST",
+            path: closePath,
+            headers: {
+              host: hostHeader,
+              [UI_RPC_HEADER_NAME]: "1",
+              cookie: `${UI_SESSION_COOKIE_NAME}=${token}`,
+            },
+          })
+        ).status,
+      ).toBe(500);
+
+      closeSpy.mockRestore();
+    });
   },
 );

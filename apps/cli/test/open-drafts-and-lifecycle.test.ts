@@ -1,6 +1,7 @@
 import { EventEmitter } from "node:events";
 import { createServer, type Server } from "node:http";
 import { mkdir, mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { AddressInfo } from "node:net";
 import { afterEach, describe, expect, it } from "vitest";
@@ -956,6 +957,263 @@ describe(
         "session_suspend",
       ]);
       expect(clearedRunIds).toEqual([]);
+    });
+
+    it("covers daemon_shutdown close, clean/cancel suspend fallback, publishTarget error revert, and CLI-origin close guards", async () => {
+      const workDir = await mkdtemp(join(tmpdir(), "ipab-close-variants-"));
+      tempDirs.push(workDir);
+      const stateDir = join(workDir, "state");
+      await mkdir(stateDir, { recursive: true });
+
+      // 1. Clean session with daemon_shutdown -> invokes "close" (not session_suspend)
+      let activeManaged = makeManagedApp({ outputCid: FAKE_INPUT_CID });
+      let activeClient = makeModernDownstreamClient({
+        onCall: (name) => {
+          if (name === "close") {
+            activeManaged.finish({ outputCid: FAKE_INPUT_CID });
+            return {
+              content: [{ type: "text", text: "closed" }],
+              structuredContent: {
+                status: "closed",
+                bundleCid: FAKE_INPUT_CID,
+              },
+            };
+          }
+          return { content: [{ type: "text", text: "ok" }] };
+        },
+      });
+      let failPublish = false;
+      const baseHost = makeFakeRunHost([], "run-close-variants");
+      const runHost: SessionRunHost = {
+        ...baseHost,
+        publishOutput: () => {
+          if (failPublish) {
+            return Promise.reject(new Error("publish-conflict"));
+          }
+          return Promise.resolve({
+            target: "ipab://local/notes/variant",
+            cid: FAKE_SAVED_CID,
+          });
+        },
+      };
+
+      const reg = new SessionRegistry({
+        stateDir,
+        runHost,
+        graceMs: 120,
+        resolveTarget: (x) => Promise.resolve(x),
+        startManagedApp: () => activeManaged.app,
+        createDownstreamClient: () => Promise.resolve(activeClient.client),
+      });
+
+      const s1 = await reg.openSession({
+        target: "ipab://local/notes/variant",
+        openBrowser: false,
+      });
+      const r1 = await reg.closeSession({
+        sessionId: s1.session.sessionId,
+        reason: "daemon_shutdown",
+      });
+      expect(r1.status).toBe("finished");
+      expect(activeClient.calls.map((c) => c.name)).toEqual(["close"]);
+
+      // 2. Dirty session with publishTarget failure reverts status to detached
+      activeManaged = makeManagedApp({ outputCid: FAKE_SAVED_CID });
+      activeClient = makeModernDownstreamClient({
+        onCall: (name) => {
+          if (name === "close") {
+            activeManaged.finish({ outputCid: FAKE_SAVED_CID });
+            return {
+              content: [{ type: "text", text: "closed" }],
+              structuredContent: {
+                status: "closed",
+                bundleCid: FAKE_SAVED_CID,
+              },
+            };
+          }
+          return { content: [{ type: "text", text: "ok" }] };
+        },
+      });
+      failPublish = true;
+      const s2 = await reg.openSession({
+        target: "ipab://local/notes/variant",
+        openBrowser: false,
+        newSession: true,
+      });
+      await expect(
+        reg.closeSession({
+          sessionId: s2.session.sessionId,
+          publishTarget: "ipab://local/notes/variant",
+        }),
+      ).rejects.toThrow("publish-conflict");
+      expect(reg.getSessionBrowserSnapshot(s2.session.sessionId)?.status).toBe(
+        "detached",
+      );
+
+      // 3. CLI-origin session close: unconfirmed timeout -> SESSION_CLOSE_UNCONFIRMED
+      const cliSession = await reg.registerCliSession({
+        mode: "open",
+        appCid: FAKE_APP_CID,
+        bundleCid: FAKE_INPUT_CID,
+      });
+      await expect(
+        reg.closeSession({
+          sessionId: cliSession.sessionId,
+          save: true,
+        }),
+      ).rejects.toMatchObject({ code: "SESSION_CLOSE_UNCONFIRMED" });
+
+      // 4. CLI-origin session close with save=true exiting without saved output -> SESSION_SAVE_UNCONFIRMED
+      const cliSession2 = await reg.registerCliSession({
+        mode: "open",
+        appCid: FAKE_APP_CID,
+        bundleCid: FAKE_INPUT_CID,
+      });
+      const closing2 = expect(
+        reg.closeSession({
+          sessionId: cliSession2.sessionId,
+          save: true,
+        }),
+      ).rejects.toMatchObject({
+        code: "SESSION_SAVE_UNCONFIRMED",
+      });
+      await new Promise((r) => setTimeout(r, 15));
+      await reg.unregisterCliSession(cliSession2.sessionId, {
+        saved: false,
+        outputCid: null,
+      });
+      await closing2;
+
+      // 5. IPAB_SESSION_IDLE_TIMEOUT_MS env parsing & browser client attach/detach/touch
+      const origEnv = process.env.IPAB_SESSION_IDLE_TIMEOUT_MS;
+      try {
+        process.env.IPAB_SESSION_IDLE_TIMEOUT_MS = "2500";
+        const envRegValid = new SessionRegistry({ stateDir });
+        await envRegValid.shutdown();
+        process.env.IPAB_SESSION_IDLE_TIMEOUT_MS = "not-a-number";
+        const envRegInvalid = new SessionRegistry({ stateDir });
+        await envRegInvalid.shutdown();
+      } finally {
+        if (origEnv === undefined) {
+          delete process.env.IPAB_SESSION_IDLE_TIMEOUT_MS;
+        } else {
+          process.env.IPAB_SESSION_IDLE_TIMEOUT_MS = origEnv;
+        }
+      }
+
+      // attachBrowserClient / detachBrowserClient / touchSessionActivity edge cases
+      reg.attachBrowserClient("missing-session", "c1");
+      await reg.detachBrowserClient("missing-session", "c1");
+      reg.touchSessionActivity("missing-session");
+
+      activeManaged = makeManagedApp({ outputCid: FAKE_INPUT_CID });
+      activeClient = makeModernDownstreamClient({
+        onCall: (name) => {
+          if (name === "cancel") {
+            activeManaged.finish({ outputCid: null });
+          }
+          return { content: [{ type: "text", text: "ok" }] };
+        },
+      });
+      // Replace tools with only "cancel" (no close, no session_suspend) to exercise cancel fallback
+      const cancelOnlyClient = {
+        ...activeClient.client,
+        listTools: () =>
+          Promise.resolve({
+            tools: [
+              {
+                name: "cancel",
+                description: "Cancel legacy session",
+                inputSchema: { type: "object" as const, properties: {} },
+              },
+            ],
+          }),
+      };
+      const regCancel = new SessionRegistry({
+        stateDir,
+        runHost: makeFakeRunHost([], "run-cancel-only"),
+        graceMs: 120,
+        resolveTarget: (x) => Promise.resolve(x),
+        startManagedApp: () => activeManaged.app,
+        createDownstreamClient: () => Promise.resolve(cancelOnlyClient),
+      });
+      const sc = await regCancel.openSession({
+        target: FAKE_INPUT_CID,
+        swarm: "local",
+        openBrowser: false,
+      });
+      const sid = sc.session.sessionId;
+      // Attach and detach browser client -> transitions active -> detached -> active
+      regCancel.attachBrowserClient(sid, "bc-1");
+      await regCancel.detachBrowserClient(sid, "unknown-bc");
+      await regCancel.detachBrowserClient(sid, "bc-1");
+      expect(regCancel.getSessionBrowserSnapshot(sid)?.status).toBe("detached");
+      regCancel.attachBrowserClient(sid, "bc-2");
+      expect(regCancel.getSessionBrowserSnapshot(sid)?.status).toBe("active");
+      regCancel.touchSessionActivity(sid);
+
+      // reportOpenSessionMetadata variants: missing confirmedCid, duplicate checkpoint, closed outcome, stale seq/rev
+      expect(
+        regCancel.reportOpenSessionMetadata("run-cancel-only", {
+          sequence: 1,
+          revision: 1,
+          status: "open",
+          inputCid: FAKE_INPUT_CID,
+          dirty: true,
+          changedFromInput: true,
+          targetBaseCid: FAKE_INPUT_CID,
+          checkpoint: { bundleCid: FAKE_SAVED_CID, revision: 1 },
+        }),
+      ).toBe(true);
+      // Duplicate checkpoint + finished outcome
+      expect(
+        regCancel.reportOpenSessionMetadata("run-cancel-only", {
+          sequence: 2,
+          revision: 2,
+          status: "open",
+          inputCid: FAKE_INPUT_CID,
+          confirmedCid: FAKE_SAVED_CID,
+          dirty: false,
+          changedFromInput: true,
+          checkpoint: { bundleCid: FAKE_SAVED_CID, revision: 1 },
+          outcome: {
+            status: "finished",
+            bundleCid: FAKE_SAVED_CID,
+            revision: 2,
+          },
+        }),
+      ).toBe(true);
+      // Stale sequence and regressed revision rejected
+      expect(
+        regCancel.reportOpenSessionMetadata("run-cancel-only", {
+          sequence: 2,
+          revision: 3,
+          status: "open",
+          inputCid: FAKE_INPUT_CID,
+          dirty: false,
+          changedFromInput: false,
+        }),
+      ).toBe(false);
+      expect(
+        regCancel.reportOpenSessionMetadata("run-cancel-only", {
+          sequence: 3,
+          revision: 1,
+          status: "open",
+          inputCid: FAKE_INPUT_CID,
+          dirty: false,
+          changedFromInput: false,
+        }),
+      ).toBe(false);
+
+      // Close with idle_timeout on cancel-only app invokes cancel fallback
+      const cancelRes = await regCancel.closeSession({
+        sessionId: sid,
+        reason: "idle_timeout",
+      });
+      expect(cancelRes.status).toBe("finished");
+      await regCancel.shutdown();
+
+      await reg.shutdown();
     });
   },
 );

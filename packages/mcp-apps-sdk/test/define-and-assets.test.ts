@@ -8,6 +8,7 @@ import { z } from "zod";
 import {
   createAppAssetReader,
   createMcpAppServer,
+  DEFAULT_MCP_APP_ASSET_ROOT,
   defineMcpApp,
   hasMcpAppsUiCapability,
   IPAB_MCP_CHANNEL_NAME,
@@ -16,6 +17,7 @@ import {
   MCP_APPS_MIME_TYPE,
   MCP_APPS_PROTOCOL_VERSION,
   normalizeAssetPath,
+  normalizeAssetRoot,
   normalizeCsp,
 } from "../src/index.js";
 
@@ -688,6 +690,270 @@ describe(
       } finally {
         await client.close();
         await server.close();
+      }
+    });
+  },
+);
+
+describe(
+  "Configurable assetRoot and optional renderHtml default",
+  { tags: ["unit"] },
+  () => {
+    it("normalizes valid assetRoot subdirectories under resources/ and rejects unsafe or non-subdirectory roots", () => {
+      expect(DEFAULT_MCP_APP_ASSET_ROOT).toBe("resources/mcp");
+      expect(normalizeAssetRoot("resources/mcp")).toBe("resources/mcp");
+      expect(normalizeAssetRoot("resources/ui")).toBe("resources/ui");
+      expect(normalizeAssetRoot("./resources/web/app/")).toBe(
+        "resources/web/app",
+      );
+      expect(normalizeAssetRoot("resources/./ui")).toBe("resources/ui");
+
+      for (const badRoot of [
+        "",
+        "   ",
+        ".",
+        "./",
+        "resources",
+        "resources/",
+        "resources/.",
+        "web",
+        "web/ui",
+        "/resources/mcp",
+        "resources/.hidden",
+        "resources/ui/.secret",
+        "resources/../app.cjs",
+        "resources\\mcp",
+        "resources/mcp\0",
+        "resources/mcp\n",
+      ]) {
+        expect(
+          () => normalizeAssetRoot(badRoot),
+          `expected assetRoot ${JSON.stringify(badRoot)} to be rejected`,
+        ).toThrow();
+      }
+    });
+
+    it("normalizes app-level and view-level assetRoot, enforces precedence and entry confinement, and emits _meta.ui.assetRoot only when set", async () => {
+      // Mismatched bundle-relative assetEntry outside effective assetRoot -> rejected in both defineMcpApp and createMcpAppServer
+      const mismatchedDef = {
+        serverInfo: { name: "mismatch-app", version: "1.0.0" },
+        assetRoot: "resources/ui",
+        views: [
+          {
+            resourceUri: "ui://demo/bad" as const,
+            name: "Bad",
+            assetEntry: "resources/mcp/index.html",
+            renderHtml: () => "<html>bad</html>",
+          },
+        ],
+        tools: [],
+      };
+      expect(() => defineMcpApp(mismatchedDef)).toThrow(/must be inside/);
+      expect(() => createMcpAppServer(mismatchedDef)).toThrow(/must be inside/);
+
+      // View-level assetRoot overrides app-level assetRoot
+      const app = defineMcpApp({
+        serverInfo: { name: "asset-root-demo", version: "1.0.0" },
+        assetRoot: "./resources/ui/",
+        views: [
+          {
+            resourceUri: "ui://demo/inherited",
+            name: "Inherited",
+            assetEntry: "resources/ui/main.html",
+            renderHtml: () => "<html>inherited</html>",
+          },
+          {
+            resourceUri: "ui://demo/override",
+            name: "Override",
+            assetRoot: "resources/admin/panel",
+            assetEntry: "index.html",
+            renderHtml: () => "<html>override</html>",
+          },
+        ],
+        tools: [],
+      });
+
+      expect(app.assetRoot).toBe("resources/ui");
+      expect(app.views[0]?.assetRoot).toBeUndefined();
+      expect(app.views[1]?.assetRoot).toBe("resources/admin/panel");
+
+      const server = createMcpAppServer(app);
+      const [clientTransport, serverTransport] =
+        InMemoryTransport.createLinkedPair();
+      const client = new Client({ name: "root-client", version: "1.0.0" });
+
+      await server.connect(serverTransport);
+      await client.connect(clientTransport);
+
+      try {
+        const listed = await client.listResources();
+        const byUri = new Map(listed.resources.map((r) => [r.uri, r]));
+        expect(byUri.get("ui://demo/inherited")?._meta).toEqual({
+          ui: {
+            assetRoot: "resources/ui",
+            assetEntry: "resources/ui/main.html",
+          },
+        });
+        expect(byUri.get("ui://demo/override")?._meta).toEqual({
+          ui: {
+            assetRoot: "resources/admin/panel",
+            assetEntry: "index.html",
+          },
+        });
+
+        const inheritedRead = await client.readResource({
+          uri: "ui://demo/inherited",
+        });
+        expect(inheritedRead.contents[0]?._meta).toEqual({
+          ui: {
+            csp: {
+              connectDomains: [],
+              resourceDomains: [],
+              frameDomains: [],
+              baseUriDomains: [],
+            },
+            assetRoot: "resources/ui",
+            assetEntry: "resources/ui/main.html",
+          },
+        });
+
+        const overrideRead = await client.readResource({
+          uri: "ui://demo/override",
+        });
+        expect(overrideRead.contents[0]?._meta).toEqual({
+          ui: {
+            csp: {
+              connectDomains: [],
+              resourceDomains: [],
+              frameDomains: [],
+              baseUriDomains: [],
+            },
+            assetRoot: "resources/admin/panel",
+            assetEntry: "index.html",
+          },
+        });
+      } finally {
+        await client.close();
+        await server.close();
+      }
+    });
+
+    it("provides default renderHtml reading assetEntry, requires renderHtml or assetEntry, and allows custom renderHtml override", async () => {
+      // Neither renderHtml nor assetEntry -> rejected with view name
+      const emptyViewDef = {
+        serverInfo: { name: "empty-view", version: "1.0.0" },
+        views: [
+          {
+            resourceUri: "ui://demo/empty" as const,
+            name: "EmptyView",
+          },
+        ],
+        tools: [],
+      };
+      expect(() => defineMcpApp(emptyViewDef)).toThrow(/EmptyView/);
+      expect(() => createMcpAppServer(emptyViewDef)).toThrow(/EmptyView/);
+
+      const enc = new TextEncoder();
+      const { ctx, getMock } = createMockContext({
+        "resources/mcp/default-rel.html": enc.encode(
+          "<html>default-rel</html>",
+        ),
+        "resources/ui/custom-rel.html": enc.encode("<html>custom-rel</html>"),
+        "resources/ui/bundle-rel.html": enc.encode("<html>bundle-rel</html>"),
+      });
+      const readAppAsset = createAppAssetReader(ctx);
+
+      const app = defineMcpApp({
+        serverInfo: { name: "default-render", version: "1.0.0" },
+        views: [
+          {
+            resourceUri: "ui://demo/default-rel",
+            name: "DefaultRel",
+            assetEntry: "default-rel.html",
+          },
+          {
+            resourceUri: "ui://demo/custom-rel",
+            name: "CustomRel",
+            assetRoot: "resources/ui",
+            assetEntry: "custom-rel.html",
+          },
+          {
+            resourceUri: "ui://demo/bundle-rel",
+            name: "BundleRel",
+            assetRoot: "resources/ui",
+            assetEntry: "resources/ui/bundle-rel.html",
+          },
+          {
+            resourceUri: "ui://demo/custom-fn",
+            name: "CustomFn",
+            assetEntry: "default-rel.html",
+            renderHtml: () => "<html>custom-override</html>",
+          },
+        ],
+        tools: [],
+      });
+
+      const server = createMcpAppServer(app, { readAppAsset });
+      const [ct, st] = InMemoryTransport.createLinkedPair();
+      const client = new Client({ name: "render-client", version: "1.0.0" });
+      await server.connect(st);
+      await client.connect(ct);
+
+      try {
+        const r1 = await client.readResource({ uri: "ui://demo/default-rel" });
+        expect(r1.contents[0]).toMatchObject({
+          text: "<html>default-rel</html>",
+        });
+
+        const r2 = await client.readResource({ uri: "ui://demo/custom-rel" });
+        expect(r2.contents[0]).toMatchObject({
+          text: "<html>custom-rel</html>",
+        });
+
+        const r3 = await client.readResource({ uri: "ui://demo/bundle-rel" });
+        expect(r3.contents[0]).toMatchObject({
+          text: "<html>bundle-rel</html>",
+        });
+
+        const r4 = await client.readResource({ uri: "ui://demo/custom-fn" });
+        expect(r4.contents[0]).toMatchObject({
+          text: "<html>custom-override</html>",
+        });
+
+        expect(getMock).toHaveBeenCalledTimes(3);
+        const calledPaths = getMock.mock.calls.map(
+          (call: readonly unknown[]) => call[1],
+        );
+        expect(calledPaths).toEqual([
+          "resources/mcp/default-rel.html",
+          "resources/ui/custom-rel.html",
+          "resources/ui/bundle-rel.html",
+        ]);
+        for (const call of getMock.mock
+          .calls as readonly (readonly unknown[])[]) {
+          expect(call[0]).toBe(ctx.appCid);
+          expect(
+            (call[2] as { signal?: unknown } | undefined)?.signal,
+          ).toBeInstanceOf(AbortSignal);
+        }
+      } finally {
+        await client.close();
+        await server.close();
+      }
+
+      // Missing readAppAsset throws clear error on readResource
+      const serverNoReader = createMcpAppServer(app);
+      const [ct2, st2] = InMemoryTransport.createLinkedPair();
+      const client2 = new Client({ name: "no-reader", version: "1.0.0" });
+      await serverNoReader.connect(st2);
+      await client2.connect(ct2);
+      try {
+        await expect(
+          client2.readResource({ uri: "ui://demo/default-rel" }),
+        ).rejects.toThrow(/App asset reader is required/);
+      } finally {
+        await client2.close();
+        await serverNoReader.close();
       }
     });
   },

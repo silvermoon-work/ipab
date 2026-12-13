@@ -4,9 +4,14 @@ import {
   type OpenChannelOptions,
 } from "@ipab/app-sdk";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import { createAppAssetReader, normalizeAssetPath } from "./assets.js";
+import {
+  createAppAssetReader,
+  normalizeAssetPath,
+  normalizeAssetRoot,
+} from "./assets.js";
 import { createIpabChannelTransport } from "./transport.js";
 import {
+  DEFAULT_MCP_APP_ASSET_ROOT,
   IPAB_MCP_CHANNEL_NAME,
   MCP_APPS_EXTENSION_ID,
   MCP_APPS_MIME_TYPE,
@@ -100,6 +105,48 @@ export function hasMcpAppsUiCapability(capabilities: unknown): boolean {
   return Array.isArray(mimeTypes) && mimeTypes.includes(MCP_APPS_MIME_TYPE);
 }
 
+function resolveViewAssetConfig(
+  view: McpAppViewDefinition,
+  normalizedAppAssetRoot: string | undefined,
+): {
+  readonly normalizedViewAssetRoot: string | undefined;
+  readonly effectiveAssetRoot: string | undefined;
+  readonly normalizedAssetEntry: string | undefined;
+} {
+  const normalizedViewAssetRoot =
+    view.assetRoot !== undefined
+      ? normalizeAssetRoot(view.assetRoot)
+      : undefined;
+  const effectiveAssetRoot = normalizedViewAssetRoot ?? normalizedAppAssetRoot;
+  const normalizedAssetEntry =
+    view.assetEntry !== undefined
+      ? normalizeAssetPath(view.assetEntry)
+      : undefined;
+
+  if (view.renderHtml === undefined && normalizedAssetEntry === undefined) {
+    throw new Error(
+      `MCP App view "${view.name}" must specify either "renderHtml" or "assetEntry".`,
+    );
+  }
+
+  if (
+    normalizedAssetEntry !== undefined &&
+    effectiveAssetRoot !== undefined &&
+    normalizedAssetEntry.startsWith("resources/") &&
+    !normalizedAssetEntry.startsWith(`${effectiveAssetRoot}/`)
+  ) {
+    throw new Error(
+      `MCP App view "${view.name}" assetEntry "${normalizedAssetEntry}" must be inside assetRoot "${effectiveAssetRoot}/".`,
+    );
+  }
+
+  return {
+    normalizedViewAssetRoot,
+    effectiveAssetRoot,
+    normalizedAssetEntry,
+  };
+}
+
 export function defineMcpApp(definition: McpAppDefinition): McpAppDefinition {
   if (!definition.serverInfo.name.trim()) {
     throw new Error("MCP App serverInfo.name must not be empty");
@@ -107,6 +154,11 @@ export function defineMcpApp(definition: McpAppDefinition): McpAppDefinition {
   if (!definition.serverInfo.version.trim()) {
     throw new Error("MCP App serverInfo.version must not be empty");
   }
+
+  const normalizedAppAssetRoot =
+    definition.assetRoot !== undefined
+      ? normalizeAssetRoot(definition.assetRoot)
+      : undefined;
 
   const viewNames = new Set<string>();
   const viewUris = new Set<string>();
@@ -127,13 +179,14 @@ export function defineMcpApp(definition: McpAppDefinition): McpAppDefinition {
     }
     viewNames.add(view.name);
     viewUris.add(view.resourceUri);
-    const normalizedAssetEntry =
-      view.assetEntry !== undefined
-        ? normalizeAssetPath(view.assetEntry)
-        : undefined;
+    const { normalizedViewAssetRoot, normalizedAssetEntry } =
+      resolveViewAssetConfig(view, normalizedAppAssetRoot);
     frozenViews.push(
       Object.freeze({
         ...view,
+        ...(normalizedViewAssetRoot !== undefined
+          ? { assetRoot: normalizedViewAssetRoot }
+          : {}),
         ...(normalizedAssetEntry !== undefined
           ? { assetEntry: normalizedAssetEntry }
           : {}),
@@ -178,6 +231,9 @@ export function defineMcpApp(definition: McpAppDefinition): McpAppDefinition {
 
   return Object.freeze({
     serverInfo: Object.freeze({ ...definition.serverInfo }),
+    ...(normalizedAppAssetRoot !== undefined
+      ? { assetRoot: normalizedAppAssetRoot }
+      : {}),
     views: Object.freeze(frozenViews),
     tools: Object.freeze(frozenTools),
     ...(definition.resources ? { resources: definition.resources } : {}),
@@ -203,13 +259,17 @@ export function createMcpAppServer(
   options: CreateMcpAppServerOptions = {},
 ): McpServer {
   const server = new McpServer(definition.serverInfo);
+  const normalizedAppAssetRoot =
+    definition.assetRoot !== undefined
+      ? normalizeAssetRoot(definition.assetRoot)
+      : undefined;
 
   for (const view of definition.views) {
     const csp = normalizeCsp(view.csp);
-    const normalizedAssetEntry =
-      view.assetEntry !== undefined
-        ? normalizeAssetPath(view.assetEntry)
-        : undefined;
+    const { effectiveAssetRoot, normalizedAssetEntry } = resolveViewAssetConfig(
+      view,
+      normalizedAppAssetRoot,
+    );
     const uiMeta: Record<string, unknown> = {
       csp,
       ...(view.prefersBorder !== undefined
@@ -219,10 +279,22 @@ export function createMcpAppServer(
       ...(view.permissions !== undefined
         ? { permissions: { ...view.permissions } }
         : {}),
+      ...(effectiveAssetRoot !== undefined
+        ? { assetRoot: effectiveAssetRoot }
+        : {}),
       ...(normalizedAssetEntry !== undefined
         ? { assetEntry: normalizedAssetEntry }
         : {}),
     };
+    const listUiMeta: Record<string, unknown> = {
+      ...(effectiveAssetRoot !== undefined
+        ? { assetRoot: effectiveAssetRoot }
+        : {}),
+      ...(normalizedAssetEntry !== undefined
+        ? { assetEntry: normalizedAssetEntry }
+        : {}),
+    };
+    const hasListUiMeta = Object.keys(listUiMeta).length > 0;
 
     server.registerResource(
       view.name,
@@ -232,18 +304,33 @@ export function createMcpAppServer(
         ...(view.description !== undefined
           ? { description: view.description }
           : {}),
-        ...(normalizedAssetEntry !== undefined
-          ? { _meta: { ui: { assetEntry: normalizedAssetEntry } } }
-          : {}),
+        ...(hasListUiMeta ? { _meta: { ui: listUiMeta } } : {}),
       },
       async (_uri, extra) => {
-        const renderContext: McpAppViewRenderContext = {
-          ...(options.readAppAsset
-            ? { readAppAsset: options.readAppAsset }
-            : {}),
-          signal: extra.signal,
-        };
-        const html = await view.renderHtml(renderContext);
+        let html: string;
+        if (view.renderHtml !== undefined) {
+          const renderContext: McpAppViewRenderContext = {
+            ...(options.readAppAsset
+              ? { readAppAsset: options.readAppAsset }
+              : {}),
+            signal: extra.signal,
+          };
+          html = await view.renderHtml(renderContext);
+        } else {
+          const assetEntry = normalizedAssetEntry!;
+          const bundleAssetPath = assetEntry.startsWith("resources/")
+            ? assetEntry
+            : `${effectiveAssetRoot ?? DEFAULT_MCP_APP_ASSET_ROOT}/${assetEntry}`;
+          if (!options.readAppAsset) {
+            throw new Error(
+              `App asset reader is required to render view "${view.name}" from assetEntry "${bundleAssetPath}".`,
+            );
+          }
+          const bytes = await options.readAppAsset(bundleAssetPath, {
+            signal: extra.signal,
+          });
+          html = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+        }
         return {
           contents: [
             {

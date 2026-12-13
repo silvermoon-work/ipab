@@ -3,6 +3,7 @@ import { CID } from "multiformats/cid";
 import type { SessionRegistry } from "./daemon-session-registry.js";
 
 export const STATIC_ASSET_ROUTE_PREFIX = "/ui/r/" as const;
+export const DEFAULT_APP_ASSET_ROOT = "resources/mcp" as const;
 export const DEFAULT_MAX_STATIC_ASSET_BYTES = 64 * 1024 * 1024;
 
 // eslint-disable-next-line no-control-regex -- Intentional validation against ASCII control chars and NUL.
@@ -56,6 +57,21 @@ export function normalizeRelativeAssetPath(value: unknown): string | null {
     segments.push(segment);
   }
   return segments.length > 0 ? segments.join("/") : null;
+}
+
+export function normalizeAssetRootPath(value: unknown): string | null {
+  const normalized = normalizeRelativeAssetPath(value);
+  if (normalized === null) {
+    return null;
+  }
+  const segments = normalized.split("/");
+  if (segments.length < 2 || segments[0] !== "resources") {
+    return null;
+  }
+  if (segments.some((segment) => segment.startsWith("."))) {
+    return null;
+  }
+  return normalized;
 }
 
 export function mimeTypeForAssetPath(relPath: string): string {

@@ -1,5 +1,11 @@
 import { readBoundedStream, type IpabAppContext } from "@ipab/app-sdk";
-import { MAX_MCP_APP_ASSET_BYTES, type ReadAppAsset } from "./types.js";
+import {
+  DEFAULT_MCP_APP_ASSET_ROOT,
+  MAX_MCP_APP_ASSET_BYTES,
+  type ReadAppAsset,
+} from "./types.js";
+
+export { DEFAULT_MCP_APP_ASSET_ROOT };
 
 // eslint-disable-next-line no-control-regex -- Intentional validation against ASCII control chars and NUL.
 const CONTROL_CHAR_PATTERN = /[\x00-\x1f\x7f]/;
@@ -44,6 +50,22 @@ export function normalizeAssetPath(path: string): string {
   }
 
   return segments.join("/");
+}
+
+export function normalizeAssetRoot(path: string): string {
+  const normalized = normalizeAssetPath(path);
+  const segments = normalized.split("/");
+  if (segments.length < 2 || segments[0] !== "resources") {
+    throw new Error(
+      `Invalid app assetRoot "${path}": must be a subdirectory under "resources/" (e.g. "${DEFAULT_MCP_APP_ASSET_ROOT}").`,
+    );
+  }
+  if (segments.some((segment) => segment.startsWith("."))) {
+    throw new Error(
+      `Invalid app assetRoot "${path}": hidden path segments starting with "." are not allowed.`,
+    );
+  }
+  return normalized;
 }
 
 export function createAppAssetReader(

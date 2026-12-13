@@ -196,7 +196,7 @@ describe("Explorer server startup", { tags: ["mock"] }, () => {
       ).structuredContent,
     ).toMatchObject({ snapshot: { cid } });
     expect(definition.views[0]!.assetEntry).toBe("resources/mcp/viewer.html");
-    expect(await definition.views[0]!.renderHtml({})).toContain(
+    expect(await definition.views[0]!.renderHtml!({})).toContain(
       "id='explorer'",
     );
 

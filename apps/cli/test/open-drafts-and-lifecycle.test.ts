@@ -1488,6 +1488,75 @@ describe(
       await expect(ctx.clearOpenDraft!()).rejects.toThrow("clear-rpc-failed");
       customCtx.close();
 
+      // ContextHandler open-draft guards when callbacks are absent or args are invalid
+      const bareHandler = new ContextHandler({
+        store: {} as IpfsStore,
+        owner: {} as Ownership,
+        output: {} as OutputSpace,
+        appCid: FAKE_APP_CID,
+      });
+      const sig = new AbortController().signal;
+      await expect(
+        bareHandler.handle("saveOpenDraft", {}, sig),
+      ).rejects.toThrow("does not support open draft persistence");
+      expect(await bareHandler.handle("getOpenDraft", null, sig)).toBeNull();
+      expect(await bareHandler.handle("clearOpenDraft", null, sig)).toBeNull();
+
+      const validDraftHandler = new ContextHandler({
+        store: {} as IpfsStore,
+        owner: {} as Ownership,
+        output: {} as OutputSpace,
+        appCid: FAKE_APP_CID,
+        saveOpenDraft: () =>
+          Promise.resolve({
+            status: "saved",
+            draftPath: "ipab://local/.ipab/drafts/x",
+          }),
+      });
+      for (const badArgs of [
+        { baseCid: "", draftCid: FAKE_DRAFT_CID, revision: 0 },
+        { baseCid: FAKE_INPUT_CID, draftCid: "", revision: 0 },
+        { baseCid: FAKE_INPUT_CID, draftCid: FAKE_DRAFT_CID, revision: -1 },
+        { baseCid: FAKE_INPUT_CID, draftCid: FAKE_DRAFT_CID, revision: 1.5 },
+      ]) {
+        await expect(
+          validDraftHandler.handle("saveOpenDraft", badArgs, sig),
+        ).rejects.toThrow("non-empty baseCid");
+      }
+
+      // createContext handshake response validation guards
+      for (const badHandshake of [
+        null,
+        { abiVersion: 99, appCid: FAKE_APP_CID, capabilities: [] },
+        { abiVersion: 1, appCid: "", capabilities: [] },
+        { abiVersion: 1, appCid: FAKE_APP_CID, capabilities: "not-array" },
+        { abiVersion: 1, appCid: FAKE_APP_CID, capabilities: [123] },
+      ]) {
+        const em = new EventEmitter();
+        const p: Port = {
+          send(frame, cb) {
+            cb(null);
+            const req = frame as Request;
+            queueMicrotask(() => {
+              em.emit("message", {
+                version: 1,
+                id: req.id,
+                result: badHandshake,
+              });
+            });
+          },
+          on(e, l) {
+            em.on(e, l);
+          },
+          off(e, l) {
+            em.off(e, l);
+          },
+        };
+        const badCtx = createContext(p);
+        await expect(badCtx.initialize()).rejects.toThrow();
+        badCtx.close();
+      }
+
       // 7. diagnostics-journal oversized entry truncation and write failure diagnostics
       const longStr = "x".repeat(3000);
       const big1 = recordDiagnosticEvent(stateDir, {

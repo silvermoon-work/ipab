@@ -1927,6 +1927,37 @@ describe(
       ]);
       expect(setBatch.code).toBe(0);
 
+      // Multi-swarm batch failure (both hub-first and local-first without --replace)
+      const failBatchHubFirst = await cli([
+        "binding",
+        "set",
+        note.schema,
+        app1,
+        "--swarm",
+        "team",
+        "--swarm",
+        "local",
+      ]);
+      expect(failBatchHubFirst.code).not.toBe(0);
+      expect(failBatchHubFirst.err).toContain(
+        "Multiple Swarm edits are not atomic",
+      );
+
+      const failBatchLocalFirst = await cli([
+        "binding",
+        "set",
+        note.schema,
+        app1,
+        "--swarm",
+        "local",
+        "--swarm",
+        "team",
+      ]);
+      expect(failBatchLocalFirst.code).not.toBe(0);
+      expect(failBatchLocalFirst.err).toContain(
+        "Multiple Swarm edits are not atomic",
+      );
+
       const setReplace = await cli([
         "binding",
         "set",
@@ -2438,32 +2469,111 @@ describe(
       const hubMgr = (
         service as unknown as {
           hubManager: {
+            listBindings: (
+              ref: string,
+              opts?: { refresh?: boolean; signal?: AbortSignal },
+            ) => Promise<{ items: unknown[]; alias: string }>;
+            resolveBinding: (
+              ref: string,
+              schemaCid: string,
+              opts?: { refresh?: boolean; signal?: AbortSignal },
+            ) => Promise<unknown>;
             setBinding: (
               ref: string,
-              params: { schemaCid: string; appCid: string; replace?: boolean },
+              params: {
+                schemaCid: string;
+                appCid: string;
+                replace?: boolean;
+                signal?: AbortSignal;
+              },
             ) => Promise<unknown>;
             removeBinding: (
               ref: string,
-              params: { schemaCid: string },
+              params: { schemaCid: string; signal?: AbortSignal },
             ) => Promise<unknown>;
           };
         }
       ).hubManager;
+      const sig = new AbortController().signal;
       await expect(
         hubMgr.setBinding("team", {
           schemaCid: note.schema,
           appCid: note.root,
+          signal: sig,
         }),
       ).rejects.toThrow("App Bundle CID");
       const bound = await hubMgr.setBinding("team", {
         schemaCid: note.schema,
         appCid: probeAppCid,
+        signal: sig,
       });
       expect(bound).toMatchObject({
         schemaCid: note.schema,
         appCid: probeAppCid,
       });
-      await hubMgr.removeBinding("team", { schemaCid: note.schema });
+      await client.swarms.fsSet({
+        swarm: "team",
+        path: ".ipab/bindings/not-a-cid-entry",
+        cid: note.root,
+      });
+      const listed = await hubMgr.listBindings("team", {
+        refresh: true,
+        signal: sig,
+      });
+      expect(listed.items).toHaveLength(1);
+      expect(
+        await hubMgr.resolveBinding("team", note.schema, {
+          refresh: true,
+          signal: sig,
+        }),
+      ).toMatchObject({ schemaCid: note.schema, appCid: probeAppCid });
+      await hubMgr.removeBinding("team", {
+        schemaCid: note.schema,
+        signal: sig,
+      });
+      expect(
+        await hubMgr.resolveBinding("team", note.schema, {
+          refresh: true,
+          signal: sig,
+        }),
+      ).toBeUndefined();
+
+      // Also exercise local directory snapshot draft target resolution (normalizeLocalPathForDraft)
+      const localDocDir = await mkdtemp(join(tmpdir(), "ipab-local-draft-"));
+      cleanups.push(() => rm(localDocDir, { recursive: true, force: true }));
+      await writeFile(
+        join(localDocDir, ".bundle.yaml"),
+        "title: Local\ndescription: Local\nentry: entry.json\ntype: type.json\n",
+      );
+      await writeFile(
+        join(localDocDir, "type.json"),
+        JSON.stringify(note.definition),
+      );
+      await writeFile(
+        join(localDocDir, "entry.json"),
+        JSON.stringify({ title: "local-draft" }),
+      );
+      const openedLocal = await client.sessions.open({
+        target: localDocDir,
+        app: probeAppCid,
+        openBrowser: false,
+        newSession: true,
+      });
+      let detailLocal = await client.sessions.inspect(
+        openedLocal.session.sessionId,
+      );
+      const deadline3 = Date.now() + 10_000;
+      while (
+        detailLocal.session.status !== "finished" &&
+        detailLocal.session.status !== "crashed" &&
+        Date.now() < deadline3
+      ) {
+        await new Promise((r) => setTimeout(r, 30));
+        detailLocal = await client.sessions.inspect(
+          openedLocal.session.sessionId,
+        );
+      }
+      expect(detailLocal.session.status).toBe("finished");
     }, 30_000);
   },
 );

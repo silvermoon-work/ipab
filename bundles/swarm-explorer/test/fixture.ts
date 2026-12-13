@@ -94,7 +94,12 @@ export async function explorerFixture() {
         await delay(50);
       }
     }
-    await rm(work, { recursive: true, force: true });
+    await rm(work, {
+      recursive: true,
+      force: true,
+      maxRetries: 10,
+      retryDelay: 100,
+    });
   }
   async function command(values: string[]) {
     const result = await promisify(execFile)(

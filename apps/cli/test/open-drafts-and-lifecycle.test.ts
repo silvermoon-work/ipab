@@ -1213,6 +1213,146 @@ describe(
       expect(cancelRes.status).toBe("finished");
       await regCancel.shutdown();
 
+      // Legacy save: true unconfirmed exit variants (failed, interrupted, missing outputCid)
+      for (const variant of [
+        {
+          code: 1,
+          signal: null,
+          exitCode: 1,
+          outputCid: null,
+          cancelled: false,
+        },
+        {
+          code: null,
+          signal: "SIGTERM" as NodeJS.Signals,
+          exitCode: 143,
+          outputCid: null,
+          cancelled: false,
+        },
+        {
+          code: 0,
+          signal: null,
+          exitCode: 0,
+          outputCid: null,
+          cancelled: false,
+        },
+        {
+          code: 1,
+          signal: null,
+          exitCode: 1,
+          outputCid: null,
+          cancelled: true,
+        },
+      ]) {
+        let resolveLegacyExit!: (exit: typeof variant) => void;
+        const legacyExited = new Promise<typeof variant>((r) => {
+          resolveLegacyExit = r;
+        });
+        const legacyApp: ManagedDaemonApp = {
+          pid: 424243,
+          ready: Promise.resolve({
+            protocol: "ipab-open-v1",
+            version: 1,
+            appCid: FAKE_APP_CID,
+            bundleCid: FAKE_INPUT_CID,
+            interfaces: {
+              mcp: {
+                transport: "streamable-http",
+                url: "http://127.0.0.1:0/mcp",
+              },
+            },
+          }),
+          exited: legacyExited,
+          close: () => {
+            resolveLegacyExit(variant);
+            return Promise.resolve();
+          },
+          kill: () => {
+            resolveLegacyExit(variant);
+            return Promise.resolve();
+          },
+        };
+        const legacyClient = {
+          ...activeClient.client,
+          listTools: () =>
+            Promise.resolve({
+              tools: [
+                {
+                  name: "finish",
+                  description: "Legacy finish",
+                  inputSchema: { type: "object" as const, properties: {} },
+                },
+                {
+                  name: "cancel",
+                  description: "Legacy cancel",
+                  inputSchema: { type: "object" as const, properties: {} },
+                },
+              ],
+            }),
+          callTool: () => {
+            resolveLegacyExit(variant);
+            return Promise.resolve({
+              content: [{ type: "text" as const, text: "done" }],
+            });
+          },
+        };
+        const regLegacy = new SessionRegistry({
+          stateDir,
+          runHost: makeFakeRunHost([], "run-legacy-unconfirmed"),
+          graceMs: 120,
+          resolveTarget: (x) => Promise.resolve(x),
+          startManagedApp: () => legacyApp,
+          createDownstreamClient: () => Promise.resolve(legacyClient),
+        });
+        const sl = await regLegacy.openSession({
+          target: FAKE_INPUT_CID,
+          swarm: "local",
+          openBrowser: false,
+        });
+        await expect(
+          regLegacy.closeSession({
+            sessionId: sl.session.sessionId,
+            save: true,
+          }),
+        ).rejects.toMatchObject({ code: "SESSION_SAVE_UNCONFIRMED" });
+        await regLegacy.shutdown();
+      }
+
+      // CLI-origin session with downstream close tool exits cleanly when unregistered
+      let cliCloseToolCalled = false;
+      const cliDownstream = {
+        ...activeClient.client,
+        callTool: () => {
+          cliCloseToolCalled = true;
+          return Promise.resolve({
+            content: [{ type: "text" as const, text: "closed" }],
+            structuredContent: { status: "closed", bundleCid: FAKE_SAVED_CID },
+          });
+        },
+      };
+      const regCli = new SessionRegistry({
+        stateDir,
+        graceMs: 200,
+        createDownstreamClient: () => Promise.resolve(cliDownstream),
+      });
+      const cliSess = await regCli.registerCliSession({
+        mode: "open",
+        appCid: FAKE_APP_CID,
+        bundleCid: FAKE_INPUT_CID,
+        mcpUrl: "http://127.0.0.1:0/mcp",
+      });
+      await regCli.inspectSession(cliSess.sessionId);
+      const cliClosing = regCli.closeSession({ sessionId: cliSess.sessionId });
+      await new Promise((r) => setTimeout(r, 15));
+      await regCli.unregisterCliSession(cliSess.sessionId, {
+        saved: true,
+        outputCid: FAKE_SAVED_CID,
+      });
+      const cliClosed = await cliClosing;
+      expect(cliCloseToolCalled).toBe(true);
+      expect(cliClosed.outputCid).toBe(FAKE_SAVED_CID);
+      await regCli.shutdown();
+
       await reg.shutdown();
     });
   },

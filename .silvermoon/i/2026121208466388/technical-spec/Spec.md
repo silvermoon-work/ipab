@@ -1,34 +1,125 @@
-# 核心设计：面向 App 实现方的 `@ipab/open-sdk` 新旧 API 对比与迁移方案
+# 核心设计：Editor 极简接口定义与 `@ipab/open-sdk` 目标 API
 
 > **Idea ID**：`2026121208466388`（alias：`open-sdk-save-lifecycle-and-drafts`）
-> **配套补充设计**：[Supplemental.md](./Supplemental.md)（Host/IPC 边界、Daemon `detached` 超时回收、本机私有草稿 Hot Exit、CLI/MCP/UI 退出交互）
+> **配套补充设计**：[Supplemental.md](./Supplemental.md)（Host/IPC 内部休眠与草稿原语、Daemon `detached` 空闲回收、本机 `ipab://local/.ipab/drafts/` 对称草稿存储、CLI/MCP/UI 优雅关闭）
 
-## 用户关注的问题（调研结果）
+## 1. 职责划分
 
-### 问题 1：面向 App 实现方的 `@ipab/open-sdk` 新旧 API 对比与变更设计
-
-#### 1.1 总览：新旧心智与 API 映射表
-
-| 维度 | 旧 API（当前 `0.1.0-rc.3`） | 新 API（目标设计） | 变化说明 |
-| --- | --- | --- | --- |
-| **内存同步水位** | `session.revision` | `session.revision`（不变） | 仍是同 Session 内多界面实时同步与乐观锁的唯一轻量版本号，不落 IPFS Store。 |
-| **已确认版本号** | 无显式字段（仅内部 `savedCid` / `lastSavedRevision`） | `session.confirmedCid: string`、`session.confirmedRevision: number`、`session.dirty: boolean` | 初始 `confirmedCid === bundle.cid`（即 `inputCid`）、`confirmedRevision === 0`、`dirty === false`；每次成功 `save()` 推进。 |
-| **保存 / 确认动词** | 3 个分散方法：`session.save()`（仅派生 CID）、`session.checkpoint()`（落 Store 记 checkpoint）、`session.saveTarget()`（派生 + CAS 写回） | 统一为单一 **`session.save(options?)`**（返回值即 Checkpoint 结果） | 合并 `checkpoint` 与 `saveTarget`：有可写 Target 时派生并 CAS 写回；无可写 Target 时仅本地派生并推进 `confirmedCid`；CAS 冲突时不推进 `confirmedCid`。 |
-| **退出 / 结束动词** | 3 个方法：`session.finish()`（序列化脏草稿并提交 `outputCid`）、`session.cancel()`、`session.close()` | 统一为 **`session.close(options?)`**（正常退出）+ **`session.abort()`**（仅异常/中断内部撤销，不再暴露 `finish` / `cancel`） | 正常 `close()` **绝不对脏草稿隐式序列化**，而是提交 `confirmedCid`（未保存过即为 `inputCid`）作为最终 `outputCid`。 |
-| **会话结束结果** | `OpenSessionOutcome = { status: "finished", bundleCid, revision } \| { status: "cancelled" \| "closed" }` | `OpenSessionOutcome = { status: "closed", bundleCid, revision, saved: boolean } \| { status: "aborted" }` | `status: "closed"` 始终携带权威 `bundleCid === confirmedCid`（`saved` 表示是否至少成功 `save` 过一次）。 |
-| **默认注册的 MCP 生命周期工具** | `session_state`（app-only）、`checkpoint`、`finish`、`cancel`；`save` 由 App 自行 opt-in 注册 | **`session_state`**（app-only）、**`save`**（可写会话默认注册，只读隐藏）、**`close`**（app-only 或可配置） | **移除** `checkpoint`、`finish`、`cancel`；App 不再需要手写 `save` 工具样板代码，也可通过 `lifecycleTools` 覆写/关闭。 |
-| **声明层（`defineApp` / `defineEditor` / `defineFormat` / `defineAction`）** | `defineOpenApp` / `defineEditor` / `defineFormat` / `defineAction` / `defineModel` | **完全不变** | App 业务模型、格式编解码与读写 Action 零破坏性改动。 |
-| **View 侧实时同步** | `subscribeOpenSessionUpdates` 监听 `revision` + `targetBaseCid` | 保持兼容，新增感知 `confirmedCid` / `dirty` 与 `draft`（草稿恢复提示） | 现有 `subscribeOpenSessionUpdates` 调用方平滑兼容。 |
+- **Editor 的职责 = `Codec + Operator + View`**：
+  1. **编解码（Codec）**：`DAG Bundle ↔ 内存 Model` 的双向转换（`load` / `save`）。
+  2. **编辑动作（Operator）**：给定编辑指令，执行内存对象 `PrevModel → NextModel` 的状态转移（读写统一）。
+  3. **交互界面（View）**：挂载到容器节点上，持续消费 `Model + SessionMeta` 自行完成渲染与增量更新，并将用户意图转成领域 `Operator` 或 SDK 标准管理指令（`save` / `close`）。
+- **`@ipab/open-sdk` 的职责**：
+  - 全权接管会话生命周期与状态管理：维护内存 `model` 与同 Session 多端同步水位 `revision`；响应 `save` 信号将当前 `model` 序列化为 Checkpoint DAG（绑定可写 Target 时执行原子 CAS 写回）并推进 `confirmedCid`；正常 `close` 时提交 `confirmedCid`（未保存过即为 `inputCid`）作为最终 `outputCid`；被动空闲超时或 Daemon 停机前自动取最新脏 `revision` 复用同一套 `Codec.save` 落成草稿 DAG 交由本机系统对称挂载，重开时复用 `Codec.load` 载入。
+  - **Editor 完全不感知** `revision` 追踪、Store/DAG 持久化、草稿（Draft）导出与恢复、最终 `outputCid` 提交或进程回收。
 
 ---
 
-#### 1.2 `OpenSession` 核心接口变更（`@ipab/open-sdk`）
+## 2. Editor 极简 TypeScript 接口定义
 
-##### 1) 统一的 `OpenSaveResult`（每次成功 `save()` 产出的节点即 Checkpoint）
+### 2.1 Node 侧：`@ipab/open-sdk`
 
 ```ts
+import type { IpabAppContext } from "@ipab/app-sdk";
+import type { BundleTypeDefinition } from "@ipab/bundle/data";
+import type { McpAppCsp } from "@ipab/mcp-apps-sdk";
+
+export interface SchemaParser<T> {
+  parse(value: unknown): T;
+}
+
+export interface OpenOperationOptions {
+  readonly signal?: AbortSignal;
+}
+
+export interface OpenTargetInfo {
+  readonly uri: string;
+  readonly writable: boolean;
+  readonly baseCid: string;
+}
+
+/** 1. Codec：DAG Bundle ↔ 内存 Model 的双向转换。 */
+export interface BundleCodec<Model> {
+  /** 精确 Bundle Type Schema 定义（用于精确类型匹配与 supportedSchemas 生成）。 */
+  readonly type: BundleTypeDefinition;
+  /** DAG Bundle → 内存 Model */
+  load(
+    bundle: OpenBundleReader,
+    ctx: OpenOperationOptions,
+  ): Promise<Model> | Model;
+  /** 内存 Model → 相对原 Bundle 的字节 Patch；省略则该格式为只读。 */
+  save?(
+    model: Readonly<Model>,
+    ctx: OpenOperationOptions & { readonly bundle: OpenBundleReader },
+  ): Promise<OpenFilePatch> | OpenFilePatch;
+}
+
+/** 2. Operator：内存对象 Prev → Next 的状态转移（读写统一）。 */
+export interface EditorOperator<Model, Input = unknown, Output = unknown> {
+  readonly kind: "read" | "write";
+  readonly description: string;
+  readonly input: SchemaParser<Input>;
+  readonly output?: SchemaParser<Output>;
+  /** 可选：在 MCP Host 中唤起的交互视图 URI。 */
+  readonly viewUri?: `ui://${string}`;
+  /**
+   * 给定不可变当前状态与输入，返回下一状态与输出：
+   * - write：返回 { next, output }，若 next 相对 prev 变化则 SDK 自动递增 revision 并广播同步。
+   * - read：返回 { output }，不修改 model。
+   */
+  apply(
+    prev: Readonly<Model>,
+    input: Input,
+    ctx: OpenOperationOptions,
+  ):
+    | Promise<{ readonly next?: Model; readonly output: Output }>
+    | { readonly next?: Model; readonly output: Output };
+}
+
+/**
+ * 3. View 声明（Node 侧）：声明离线自包含前端入口资产。
+ * 渲染、状态订阅与增量更新完全由浏览器侧挂载的 EditorViewMount 负责。
+ */
+export interface EditorViewDeclaration {
+  readonly resourceUri: `ui://${string}`;
+  readonly name: string;
+  readonly description?: string;
+  /** App Bundle 内打包好的离线自包含前端入口路径（如 "resources/mcp/editor.html"）。 */
+  readonly entry: string;
+  readonly csp?: McpAppCsp;
+  readonly prefersBorder?: boolean;
+}
+
+/** Editor 完整定义 = Model + Codecs + Operators + Views。 */
+export interface EditorDefinition<
+  Model,
+  Operators extends Readonly<Record<string, EditorOperator<Model, any, any>>> =
+    Readonly<Record<string, EditorOperator<Model, any, any>>>,
+> {
+  readonly name: string;
+  readonly version: string;
+  /** 内存对象运行时校验器。 */
+  readonly model: SchemaParser<Model>;
+  /** 支持的一个或多个精确 Bundle 格式（共享同一内存 Model）。 */
+  readonly codecs: readonly [BundleCodec<Model>, ...BundleCodec<Model>[]];
+  /** 领域读写操作（SDK 自动包装为串行事务队列与 MCP Tools）。 */
+  readonly operators: Operators;
+  /** 交互式视图声明（可选；省略则为纯 Agent / Headless Editor）。 */
+  readonly views?: readonly EditorViewDeclaration[];
+  /**
+   * 可选：当 save 遇到远端 CAS 冲突或重开草稿遇到远端变更时的自动三方合并策略。
+   * 返回 null 或未提供时交由 View / Agent 手动解决。
+   */
+  merge?(ctx: {
+    readonly base: Readonly<Model>;
+    readonly local: Readonly<Model>;
+    readonly remote: Readonly<Model>;
+  }): Promise<Model | null> | Model | null;
+}
+
+/** save 信号结果（每次成功产出的不可变内容节点即 Checkpoint）。 */
 export interface OpenSaveOptions extends OpenOperationOptions {
-  /** 仅允许原精确 Type CID；格式迁移仍显式拒绝。 */
+  /** 仅允许原精确 Type CID；格式迁移显式拒绝。 */
   readonly format?: string;
   /** 仅在绑定可写 Target URI 时生效的 CAS 期望 CID；默认使用当前 target.baseCid。 */
   readonly expectCid?: string;
@@ -36,17 +127,15 @@ export interface OpenSaveOptions extends OpenOperationOptions {
 
 export type OpenSaveResult =
   | {
-      /** 成功产出 Checkpoint；若绑定了可写 Target，则已同步 CAS 写回目标 URI。 */
       readonly status: "saved";
       readonly bundleCid: string;
       readonly revision: number;
-      /** 是否写回了绑定的 Swarm Target URI。裸 CID / 本地快照模式下为 false。 */
+      /** 是否同步 CAS 写回绑定的 Swarm Target URI；裸 CID / 本地快照模式下为 false。 */
       readonly targetUpdated: boolean;
       readonly uri: string | null;
       readonly previousCid: string;
     }
   | {
-      /** 当前内存 model 与已确认内容一致，无需重复派生或写回。 */
       readonly status: "unchanged";
       readonly bundleCid: string;
       readonly revision: number;
@@ -54,7 +143,7 @@ export type OpenSaveResult =
       readonly uri: string | null;
     }
   | {
-      /** 仅在绑定可写 Target URI 且远端 CAS 冲突时返回。不视为保存成功，不推进 confirmedCid。 */
+      /** 仅在绑定可写 Target URI 且远端 CAS 冲突时返回；不视为保存成功，不推进 confirmedCid。 */
       readonly status: "conflict";
       readonly uri: string;
       readonly baseCid: string;
@@ -62,183 +151,174 @@ export type OpenSaveResult =
       readonly remoteCid: string | null;
       readonly revision: number;
     };
-```
 
-**关键不变量**：
-- **有可写 Target（`session.target?.writable === true`）**：
-  1. 派生当前 `model` 得到 `localCid`；若 `localCid === effectiveExpectCid` 且未显式指定 `expectCid`，返回 `unchanged`（`confirmedCid` 保持不变）。
-  2. 调用 `storage.saveOpenTarget({ cid: localCid, expectCid })` 执行原子 CAS 写回。
-  3. 仅当写回成功：`target.baseCid = localCid`，`confirmedCid = localCid`，`confirmedRevision = savedRevision`，`dirty` 归为 `false`，返回 `status: "saved", targetUpdated: true`。
-  4. 若发生 CAS `conflict`：**不更新 `confirmedCid`、`confirmedRevision`、`target.baseCid`，也不清除 `dirty`**，返回 `status: "conflict"`（`localCid` 仅作为本次冲突解决的临时候选，由当前执行 owner 保留）。
-- **无可写 Target（裸 CID、本地目录 / `.car` 快照，或只读 Target 路径）**：
-  - 若当前 `format` 本身只读（无 `format.save` 或 `session.readOnly === true`）：拒绝 `save()` 并抛错（与旧行为一致）。
-  - 若 `format` 可写但 `session.target === null`（或 `target.writable === false`）：仅在本地 Store 派生 `localCid`（若与当前 `confirmedCid` 一致则返回 `unchanged`），推进 `confirmedCid = localCid`、`confirmedRevision = savedRevision`，返回 `status: "saved", targetUpdated: false, uri: null`。
+/** 会话结束结果。 */
+export type OpenSessionOutcome =
+  | {
+      readonly status: "closed";
+      /** 最终提交的权威 outputCid：最近一次成功 save 的 Checkpoint CID，未保存过则为 inputCid。 */
+      readonly bundleCid: string;
+      readonly revision: number;
+      readonly saved: boolean;
+    }
+  | {
+      /** SIGINT/SIGTERM 或致命异常导致的中止，不提交 outputCid。 */
+      readonly status: "aborted";
+    };
 
-##### 2) `OpenSession` 接口前后对比
-
-```ts
+/** 底层会话句柄（供高级测试/定制使用，普通 App 直接调用 runEditor）。 */
 export interface OpenSession<
   Model = unknown,
-  Actions extends Readonly<Record<string, OpenAction>> = Readonly<
-    Record<string, OpenAction>
-  >,
+  Operators extends Readonly<Record<string, EditorOperator<Model, any, any>>> =
+    Readonly<Record<string, EditorOperator<Model, any, any>>>,
 > {
-  readonly editor: OpenEditor;
-  readonly format: OpenFormat;
   readonly bundle: OpenBundleReader;
   readonly target: OpenTargetInfo | null;
   readonly model: Model;
   readonly revision: number;
-
-  /** 新增：当前已确认的权威 Checkpoint CID（初始为 bundle.cid，仅在 save() 成功后推进）。 */
   readonly confirmedCid: string;
-  /** 新增：confirmedCid 对应的内存 revision（初始为 0）。 */
   readonly confirmedRevision: number;
-  /** 新增：当前内存 model 是否偏离已确认状态（!isDeepStrictEqual(model, confirmedModel)）。 */
   readonly dirty: boolean;
-
   readonly readOnly: boolean;
-  /** 收敛为：open | closing | closed | aborted（移除 finishing / finished / cancelled）。 */
   readonly status: "open" | "closing" | "closed" | "aborted";
   readonly closed: Promise<OpenSessionOutcome>;
-
-  snapshot(): OpenSnapshot<Model>;
-  invoke<Name extends keyof Actions & string>(
+  snapshot(): { readonly model: Model; readonly revision: number };
+  invoke<Name extends keyof Operators & string>(
     name: Name,
-    input: ActionInput<Actions[Name]>,
+    input: unknown,
     signal?: AbortSignal,
-  ): Promise<ActionOutput<Actions[Name]>>;
-  subscribe(listener: (snapshot: OpenSnapshot<Model>) => void): () => void;
-
-  /** 唯一的显式确认动作（替代旧 save / checkpoint / saveTarget）。 */
+  ): Promise<unknown>;
+  subscribe(
+    listener: (snapshot: { readonly model: Model; readonly revision: number }) => void,
+  ): () => void;
+  /** 唯一显式确认信号：产出 Checkpoint（有可写 Target 则 CAS 写回）并推进 confirmedCid。 */
   save(options?: OpenSaveOptions): Promise<OpenSaveResult>;
-
-  /** 统一的优雅关闭：不序列化未确认脏草稿，直接提交 confirmedCid 作为最终 outputCid 并关闭。 */
-  close(options?: OpenCloseOptions): Promise<OpenSessionOutcome>;
-
-  /**
-   * 仅用于被动空闲超时回收或 Daemon 正常重启前导出本机草稿。
-   * 绝不推进 confirmedCid，绝不写回 Target，也不改变 session.dirty。
-   */
-  exportDraft(options?: OpenOperationOptions): Promise<OpenDraftSnapshot | null>;
+  /** 唯一正常退出信号：提交 confirmedCid（或 inputCid），绝不隐式打包脏草稿。 */
+  close(options?: OpenOperationOptions): Promise<OpenSessionOutcome>;
 }
+
+export function defineEditor<
+  Model,
+  Operators extends Readonly<Record<string, EditorOperator<Model, any, any>>>,
+>(
+  definition: EditorDefinition<Model, Operators>,
+): EditorDefinition<Model, Operators>;
+
+export interface RunEditorOptions<Model> {
+  readonly editor: EditorDefinition<Model>;
+  /** 可选，省略时从 process.argv 解析唯一输入 Bundle CID。 */
+  readonly bundleCid?: string;
+  readonly argv?: readonly string[];
+  readonly context?: IpabAppContext;
+  readonly signal?: AbortSignal;
+  readonly onDiagnostic?: (message: string) => void;
+}
+
+/** SDK 核心运行入口：驱动 Editor 完整生命周期。 */
+export function runEditor<Model>(
+  options: RunEditorOptions<Model>,
+): Promise<OpenSessionOutcome>;
 ```
 
-其中新增类型：
-```ts
-export interface OpenCloseOptions extends OpenOperationOptions {
-  /**
-   * 由宿主在被动空闲超时回收时传入 true：若 session.dirty === true，
-   * 先派生草稿供本机 Hot Exit 保存，再提交 confirmedCid 正常退出；
-   * 用户主动关闭默认为 false（丢弃未保存脏草稿）。
-   */
-  readonly preserveDirtyDraft?: boolean;
-}
+### 2.2 Browser 侧：`@ipab/open-sdk/mcp-apps/view`
 
-export interface OpenDraftSnapshot {
-  readonly draftCid: string;
-  readonly baseCid: string;
+View 是挂载到容器节点上的长生命周期模块，接收持续演进的 `Model + SessionMeta` 状态流，自行决定渲染与增量更新方式（React / Solid / Vue / Canvas / 原生 DOM 均可），并通过 `runtime` 发出领域 `Operator` 与标准管理指令：
+
+```ts
+/** SDK 提供给 View 的只读会话元态。 */
+export interface OpenSessionMeta {
   readonly revision: number;
+  readonly confirmedCid: string;
+  readonly confirmedRevision: number;
+  readonly dirty: boolean;
+  readonly readOnly: boolean;
+  readonly status: "open" | "closing" | "closed" | "aborted";
+  readonly target: OpenTargetInfo | null;
+  readonly bundle: {
+    readonly cid: string;
+    readonly typeCid: string;
+    readonly title?: string;
+    readonly description?: string;
+    readonly entry: string;
+  };
+  /** 重开时检测到本机对称路径草稿时提供恢复/丢弃或三方合并上下文。 */
+  readonly pendingDraft: {
+    readonly baseCid: string;
+    readonly draftCid: string;
+    readonly remoteCid: string;
+    readonly updatedAt: string;
+  } | null;
 }
 
-export type OpenSessionOutcome =
-  | {
-      readonly status: "closed";
-      /** 最终提交的权威输出 CID（最后一次成功 save 的 Checkpoint CID，或 inputCid）。 */
-      readonly bundleCid: string;
-      /** confirmedCid 对应的 revision。 */
-      readonly revision: number;
-      /** 会话期间是否至少成功 save 过一次且结果不同于初始状态。 */
-      readonly saved: boolean;
-      /** 若本次为被动休眠且存在脏草稿，携带导出的草稿 CID（不作为 outputCid）。 */
-      readonly draftCid?: string;
-    }
-  | {
-      /** 进程中断（SIGINT/SIGTERM）或致命异常导致的非正常中止，不提交 outputCid。 */
-      readonly status: "aborted";
-    };
+export interface OpenSessionViewState<Model> {
+  readonly model: Model;
+  readonly meta: OpenSessionMeta;
+}
+
+/** 浏览器侧运行时句柄：持续推送状态流 + 执行领域 Operator + 发出标准管理指令。 */
+export interface EditorViewRuntime<Model> {
+  readonly current: OpenSessionViewState<Model>;
+  subscribe(listener: (state: OpenSessionViewState<Model>) => void): () => void;
+  invoke<Output = unknown>(operator: string, input: unknown): Promise<Output>;
+  save(options?: { readonly expectCid?: string }): Promise<OpenSaveResult>;
+  close(): Promise<void>;
+}
+
+/** 极简 View 定义：接收挂载容器与 Runtime，返回清理函数。 */
+export type EditorViewMount<Model> = (
+  container: HTMLElement,
+  runtime: EditorViewRuntime<Model>,
+) => void | (() => void);
+
+/** 浏览器端引导入口：完成 MCP Apps 握手、拉取初始态、建立增量订阅并挂载 View。 */
+export function bootEditorView<Model>(options: {
+  readonly appInfo: { readonly name: string; readonly version: string };
+  readonly container: HTMLElement;
+  readonly mount: EditorViewMount<Model>;
+  readonly parseModel: (value: unknown) => Model;
+}): Promise<{ dispose(): void }>;
 ```
 
-##### 3) `OpenSessionReport` 与 `OpenStorage` 的变化
+React 接入示例（框架适配保持在核心 SDK 之外或作为薄封装）：
+```tsx
+export const mountNoteView: EditorViewMount<NoteModel> = (container, runtime) => {
+  const root = createRoot(container);
+  root.render(<NoteEditor runtime={runtime} />);
+  return () => root.unmount();
+};
+```
 
-- **`OpenSessionReport`**（上报给 Daemon `SessionRegistry` 的类型化状态）：
-  - `status`: `"open" | "closing" | "closed" | "aborted"`
-  - 新增 `confirmedCid: string`、`confirmedRevision: number`（取代原 `lastSavedRevision` + `checkpoint` 的分裂字段），保留 `dirty: boolean`、`changedFromInput: boolean`、`targetBaseCid: string | null`。
-- **`OpenStorage`**（供 Host 适配与单元测试 mock）：
-  - 移除 `checkpoint(...)` 方法（已与 `save` 合并）。
-  - 保留 `open(...)`、`save({ baseCid, files })`（底层派生 Bundle 原语）、`submit(bundleCid)`（`close()` 时提交 `confirmedCid`）、`reportOpenSession?`、`getOpenTarget?`、`saveOpenTarget?`。
-  - 新增可选 `saveOpenDraft?(draft: { baseCid: string; draftCid: string; revision: number }, options?)`（仅用于被动超时回收时向本机 Host 登记草稿，详见 [Supplemental.md](./Supplemental.md)）。
-- **`runOpenApp(...)` 返回句柄**：
-  - 移除 `finish()` 与 `cancel()`，保留 `session`、`channel`、`closed`、`close(options?)`。
-  - 收到 `SIGINT` / `SIGTERM` 或外部 `signal` 中止时，仍调用 `hostContext.cancelOpenSession()` 返回 `{ status: "aborted" }`，**绝不**把中断当成正常关闭提交 `outputCid`。
+### 2.3 SDK 内置 MCP 生命周期工具
 
----
+`runEditor` 自动在零端口 `ipab.mcp` 信道上注册以下标准工具（不再需要 App 手写样板代码）：
 
-#### 1.3 `@ipab/open-sdk/mcp-apps` 默认生命周期工具变化
-
-在 `createMcpAppServer` 中，SDK 自动注册的生命周期工具发生以下变化：
-
-| 工具名 | 旧行为 | 新行为 | 可见性（`visibility`） |
+| 工具名 | 可见性 | 条件 | 行为 |
 | --- | --- | --- | --- |
-| `session_state` | 返回 `{ model, revision, readOnly, status, target, bundle }` | 新增 **`confirmedCid`、`confirmedRevision`、`dirty`**（以及可选 `draft` 恢复上下文） | `["app"]` |
-| `save` | **未默认注册**（每个 App 自己手写 `saveTargetTool`） | **SDK 默认注册**（当 `!session.readOnly` 且 `lifecycleTools.exposeSave !== false` 时）。入参：`{ expectCid?: string }`。自动适配有/无可写 Target，遇 CAS 冲突返回 `isError: false` + 结构化 `conflict` 载荷。 | `["model", "app"]` |
-| `close` | 无（旧版为 `finish` + `cancel`） | **SDK 默认注册**（当 `lifecycleTools.exposeClose !== false` 时）。入参：`{}`（app 内部或 Agent 可触发优雅关闭，提交 `confirmedCid`）。 | `["app"]`（注：Agent 侧统一走 Daemon 的 `session_close`） |
-| `checkpoint` | 默认注册（可写会话） | **移除** | — |
-| `finish` | 默认注册（可写会话） | **移除** | — |
-| `cancel` | 默认注册（可写会话） | **移除** | — |
-
-`McpAppLifecycleToolsOptions` 对应调整为：
-```ts
-export interface McpAppLifecycleToolsOptions {
-  readonly stateToolName?: string;
-  /** 默认 true（只读会话自动忽略）。为 false 时由 App 自行定制 save 工具。 */
-  readonly exposeSave?: boolean;
-  /** 默认 true。为 false 时不自动注册 app-only close 工具。 */
-  readonly exposeClose?: boolean;
-}
-```
-
-> **为什么把 `save` 从 App opt-in 升级为 SDK 默认注册？**
-> 此前 `checkpoint` / `finish` / `cancel` 是 SDK 默认注册，而 `save` 需要每个 App（如 `open-note`）重复写近 90 行校验与错误包装代码。合并之后，确认保存的唯一标准动作就是 `save`：SDK 统一提供后，所有 Open App 自动获得一致的 `save` 语义（含 CAS 冲突结构化返回和无 Target 降级提示），App 只需专注于自己的领域读写 Action 与冲突解决 UI；如果某个高级 App 需要自定义 `save` 行为，仍可通过声明同名 `save` 工具或设置 `exposeSave: false` 覆写。
+| `session_state` | `["app"]` | 始终注册 | 返回 `{ model, meta }`（即 `OpenSessionViewState<Model>`） |
+| `save` | `["model", "app"]` | `!session.readOnly` | 入参 `{ expectCid?: string }`；调用 `session.save(...)`，CAS 冲突时返回 `isError: false` + 结构化 `conflict` 载荷 |
+| `close` | `["app"]` | 始终注册 | 触发优雅关闭，提交 `confirmedCid`（或 `inputCid`）；Agent 侧统一走 Daemon `session_close` |
 
 ---
 
-#### 1.4 `@ipab/open-sdk/mcp-apps/view` 变更
+## 3. 新旧 API 替换对照
 
-- `OpenSessionUpdatedNotificationParams` 新增可选只读字段：
-  - `confirmedCid?: string`
-  - `dirty?: boolean`
-- `subscribeOpenSessionUpdates`：
-  - `syncState` 兼容现有 `{ revision?, targetBaseCid? }`，新增可选 `confirmedCid?`；
-  - 终止状态判断兼容 `"closed"` 与 `"aborted"`（以及 Daemon 侧的 `"finished"` / `"crashed"`），收到终止事件后立即回调 `onSessionEnded` 切只读快照。
-  - 现有 `onRemoteUpdate` / `onDirtyRemoteUpdate` / `isDirty` 签名保持 100% 向后兼容。
+| 旧 API（移除） | 新 API（目标） |
+| --- | --- |
+| `defineOpenApp` + `defineEditor` + `defineFormat` + `defineAction` + `defineMcpApp` + `runMcpApp` | `defineEditor({ name, version, model, codecs, operators, views, merge? })` + `runEditor({ editor })` |
+| `session.checkpoint()` / `session.saveTarget()` | `session.save({ expectCid?, format?, signal? })` |
+| `session.finish()` / `session.cancel()` | `session.close({ signal? })`（中断中止由 `runEditor` 信号处理内部调用 `cancelOpenSession`） |
+| MCP 默认工具 `checkpoint` / `finish` / `cancel` + App 手写 `save` | SDK 默认工具 `session_state` + `save`（可写时）+ `close` |
+| Node 侧 `renderHtml(session, ctx)` + 前端手写 `connectMcpAppView` / `subscribeOpenSessionUpdates` | Node 侧 `EditorViewDeclaration { resourceUri, entry }` + Browser 侧 `bootEditorView({ container, mount })` |
 
 ---
 
-### 问题 2：App 实现方升级与示例适配（`open-note` 与 `templates/open-app`）
+## 4. 示例与模板目标形态（`bundles/open-note` 与 `templates/open-app`）
 
-#### 2.1 `bundles/open-note` 迁移对比
+- **`bundles/open-note`**：
+  - 服务端：直接用 `defineEditor` 声明 `noteModel`、`codecs: [noteV1, noteV2]`、`operators: { read_entry, update_note }` 与 `views: [{ resourceUri, name, entry }]`，入口文件一行 `await runEditor({ editor: noteEditor })`；彻底删除手写的 `saveTargetTool` 与 `noteMcpApp` 包装。
+  - 前端：通过 `bootEditorView` 挂载 `EditorViewMount<NoteModel>`，根据 `runtime.current.meta` 展示 `revision`、`dirty`、`confirmedCid` 与 `target`，工具栏仅保留 **Save**（有可写 Target 显示 Save to Target，无 Target 显示 Save Checkpoint）与冲突解决交互，关闭由壳层统一提供。
+- **`templates/open-app`**：
+  - 服务端：`defineEditor` + `runEditor`，零生命周期样板代码。
+  - 前端：`bootEditorView` + 简洁的 `EditorViewMount`，提供编辑区、状态栏（`revision` / `dirty` / `confirmedCid`）与 **Save** / **Close** 按钮。
 
-1. **服务端（`bundles/open-note/src/note.ts`）**：
-   - **删除**手写的 `saveTargetTool`（约 85 行样板代码）与 `saveNoteTargetInputSchema`——直接复用 SDK 默认注册的 `save` 工具。
-   - `lifecycleTools` 从 `{ stateToolName: "session_state", exposeWriteLifecycle: true }` 简化为 `{ stateToolName: "session_state" }`（默认即开启 `save` 和 `close`）。
-   - `show_note` 返回的 `structuredContent` 补充 `confirmedCid`、`dirty`，与 `session_state` 保持字段一致。
-   - `bundles/open-note/src/app.ts`（`defineFormat` / `defineAction` / `defineEditor` / `defineOpenApp`）**零改动**。
-2. **前端视图（`bundles/open-note/src/mcp-view.ts`）**：
-   - **工具栏收敛**：移除 `Checkpoint` / `Finish` / `Cancel` 按钮，只保留 **Save** 按钮（有可写 Target 时显示“Save to Target”，无 Target 时显示“Save Checkpoint”，并展示当前 `confirmedCid` 与 `dirty` 徽标）以及依赖壳层提供的 **Close** 按钮。
-   - **冲突解决流程不变**：调用 `save` 返回 `{ status: "conflict", baseCid, localCid, remoteCid }` 时，现有冲突横幅与“使用远端 / 强制覆盖（传 `expectCid: remoteCid`）”逻辑无缝复用，只是提示语更准确（明确本次冲突未更新 Checkpoint）。
-   - **只读与无 Target 场景体验**：
-     - 只读格式（`readOnly === true`）：SDK 不注册 `save`，UI 隐藏 Save 按钮与编辑框，仅保留浏览与关闭。
-     - 无可写 Target（裸 CID / 本地目录快照）：SDK 依然注册 `save`，UI 展示 Save 按钮；点击后产出本地 Checkpoint CID，并在状态栏明确提示“已保存本地 Checkpoint（未写回 Swarm 路径）”，关闭会话后该 CID 即作为本次 Run 的 `outputCid`。
-
-#### 2.2 `templates/open-app` 迁移对比
-
-- **服务端（`templates/open-app/project/src/server/app.ts`）**：无需手工注册任何 `save` / `checkpoint` / `finish` / `cancel` 工具，零额外配置即可开箱获得 `session_state` + `save` + `close`。
-- **前端（`templates/open-app/project/src/web/main.ts`）**：
-  - 将旧模板中的 3 个按钮 `#checkpoint-btn`、`#finish-btn`、`#cancel-btn` 收敛为 1 个 `#save-btn`（调用 `view.callTool("save", {})`）和 1 个 `#close-btn`（若本地 `dirty` 先二次确认，再调用 `view.callTool("close", {})`）。
-  - 接入 `subscribeOpenSessionUpdates` 展示标准多端同步写法，移除旧的 `finish` / `cancel` 模板代码。
-- **迁移成本评估**：
-  - 业务声明层（Model / Format / Action）**0 改动**；
-  - MCP Server 层**净删代码**（删除手写 `save` 工具包装与旧生命周期开关）；
-  - View 层只需把 `checkpoint`/`finish`/`cancel` 按钮替换为 `save`（以及可选的 `close`）。
 

@@ -28,8 +28,50 @@ describe("MCP Console viewport bootstrap (mock)", { tags: ["mock"] }, () => {
     let hostChangeCb: ((ctx: { theme?: string }) => void) | undefined;
     let teardownCb: ((params: Record<string, unknown>) => void) | undefined;
     const close = vi.fn();
-    const callTool = vi.fn<McpAppViewClient["callTool"]>(() =>
-      Promise.resolve({
+    const callTool = vi.fn<McpAppViewClient["callTool"]>((name) => {
+      if (name === "console_swarms") {
+        return Promise.resolve({
+          content: [{ type: "text", text: "Swarms: 1 registered" }],
+          structuredContent: {
+            snapshotVersion: 2,
+            sampledAt: "2026-12-08T01:00:00.000Z",
+            observedAt: "2026-12-08T01:00:00.000Z",
+            items: [
+              {
+                identityKey: "local:builtin",
+                transport: "local",
+                alias: "local",
+                displayName: "local",
+                disambiguator: "本机空间",
+                url: null,
+                owner: null,
+                swarmId: "local",
+                availability: "available",
+                reachability: "not-applicable",
+                trust: "not-applicable",
+                read: "ok",
+                write: "ok",
+                lastSeq: null,
+                lastHeadCid: null,
+                observedAt: "2026-12-08T01:00:00.000Z",
+                lastSuccessAt: null,
+                lastFailureAt: null,
+                stale: false,
+                errorCode: null,
+                errorMessage: null,
+              },
+            ],
+            defaultResolution: {
+              status: "resolved",
+              source: "config",
+              rawValue: "local",
+              identityKey: "local:builtin",
+              reason: null,
+            },
+          },
+        });
+      }
+      return Promise.resolve({
         content: [{ type: "text", text: "ok" }],
         structuredContent: {
           snapshotVersion: 1,
@@ -95,8 +137,8 @@ describe("MCP Console viewport bootstrap (mock)", { tags: ["mock"] }, () => {
             error: null,
           },
         },
-      }),
-    );
+      });
+    });
 
     vi.mocked(connectMcpAppView).mockImplementation((opts) => {
       hostChangeCb = opts.onHostContextChanged;
@@ -230,4 +272,47 @@ describe("MCP Console viewport bootstrap (mock)", { tags: ["mock"] }, () => {
       expect(document.body.textContent).not.toContain("Late overview failure");
     },
   );
+
+  it("forwards swarms() and refresh({ identityKeys }) via createMcpConsoleClient (TC-04)", async () => {
+    const { createMcpConsoleClient } = await import("../src/web/mcp-view.js");
+    const callTool = vi.fn((name: string, args: Record<string, unknown>) => {
+      if (name === "console_swarms") {
+        return Promise.resolve({
+          structuredContent: {
+            snapshotVersion: 1,
+            sampledAt: "2026-12-08T01:00:00.000Z",
+            observedAt: null,
+            items: [],
+            defaultResolution: {
+              status: "unset",
+              source: "none",
+              rawValue: null,
+              identityKey: "local:builtin",
+              reason: "unset",
+            },
+          },
+        });
+      }
+      return Promise.resolve({
+        structuredContent: {
+          sampledAt: "2026-12-08T01:00:00.000Z",
+          refreshed: 1,
+          failed: 0,
+          connections: [],
+          echoArgs: args,
+        },
+      });
+    });
+    const client = createMcpConsoleClient(callTool);
+    const swarmsRes = await client.swarms();
+    expect(swarmsRes.defaultResolution.status).toBe("unset");
+    expect(callTool).toHaveBeenCalledWith("console_swarms", {});
+
+    await client.refresh({
+      identityKeys: ["hub:https://hub.example:owner1:swarm1"],
+    });
+    expect(callTool).toHaveBeenCalledWith("console_refresh", {
+      identityKeys: ["hub:https://hub.example:owner1:swarm1"],
+    });
+  });
 });

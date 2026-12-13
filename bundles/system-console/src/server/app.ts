@@ -24,6 +24,7 @@ import {
   type RunsResponse,
   type SessionDetailResponse,
   type StorageResponse,
+  type SwarmsResponse,
 } from "../shared/model.js";
 import {
   requireSystemConsolePort,
@@ -66,6 +67,7 @@ const logInput = z
 const refreshInput = z
   .object({
     targets: z.array(z.string().min(1).max(128)).max(64).optional(),
+    identityKeys: z.array(z.string().min(1).max(512)).max(64).optional(),
   })
   .strict();
 const closePreviewInput = z
@@ -116,6 +118,11 @@ export function createConsoleService(port: SystemConsoleHostPort) {
         { kind: "overview" },
         optSignal(signal),
       ) as Promise<OverviewResponse>,
+    swarms: (signal?: AbortSignal) =>
+      port.query(
+        { kind: "swarms" },
+        optSignal(signal),
+      ) as Promise<SwarmsResponse>,
     runs: (input: z.infer<typeof runsInput>, signal?: AbortSignal) =>
       port.query(
         { kind: "runs", ...input },
@@ -239,7 +246,7 @@ export async function startSystemConsole(
         description:
           "Unified IPAB System Console for Runtime, Sessions, Connections, Storage, and Conflict Diagnostics.",
         prefersBorder: true,
-        assetEntry: "resources/mcp/console.html",
+        assetEntry: "console.html",
         async renderHtml({ signal }) {
           return new TextDecoder("utf-8", { fatal: true }).decode(
             await readAsset("resources/mcp/console.html", optSignal(signal)),
@@ -271,6 +278,33 @@ export async function startSystemConsole(
               },
             ],
             structuredContent: overview as unknown as Record<string, unknown>,
+          };
+        },
+      },
+      {
+        name: "console_swarms",
+        description:
+          "List local, Hub, and legacy registered Swarms with availability and CLI default resolution. Read-only.",
+        inputSchema: emptyInput,
+        viewUri: CONSOLE_VIEW_URI,
+        visibility: ["model", "app"],
+        annotations: {
+          readOnlyHint: true,
+          destructiveHint: false,
+          idempotentHint: true,
+          openWorldHint: false,
+        },
+        async handler(input, { signal }) {
+          emptyInput.parse(optObj(input));
+          const data = await service.swarms(signal);
+          return {
+            content: [
+              {
+                type: "text",
+                text: `Swarms: ${data.items.length} registered (default=${data.defaultResolution.status}).`,
+              },
+            ],
+            structuredContent: data as unknown as Record<string, unknown>,
           };
         },
       },

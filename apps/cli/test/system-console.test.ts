@@ -16,9 +16,12 @@ import {
   recordHubHealthObservation,
 } from "../src/diagnostics-journal.js";
 import { readRedactedLogPage, redactSensitiveText } from "../src/logs.js";
+import { LOCAL_SWARM_URL } from "../src/config.js";
+import { readRawDefaultHubSwarmAlias } from "../src/hub-store.js";
 import {
   classifyOwner,
   computeControlVersion,
+  CONSOLE_FRESHNESS_MS,
   CONSOLE_MAX_CONCURRENT_QUERIES,
   CONSOLE_MAX_TICKETS_PER_CALLER,
   CONSOLE_TICKET_TTL_MS,
@@ -26,6 +29,7 @@ import {
   SystemConsoleHost,
   type ActiveRunSnapshot,
   type ConsoleGrant,
+  type SwarmsResponse,
   type SystemConsolePorts,
 } from "../src/system-console.js";
 import {
@@ -2978,6 +2982,657 @@ describe(
           sig,
         )
         .catch(() => undefined);
+    });
+  },
+);
+
+describe(
+  "US-02 Swarm catalog, default resolution, and targeted refresh (mock)",
+  { tags: ["mock"] },
+  () => {
+    it("merges local/Hub/legacy swarms without pagination, disambiguates names, classifies all 7 availability states, and never swallows registry errors (TC-01)", async () => {
+      const cCid = await fakeCid("console-current");
+      const grant = createConsoleGrant({
+        runId: "run-console-1",
+        appCid: cCid,
+        currentBuiltinConsoleCid: cCid,
+        generation: "gen-1",
+      })!;
+      const nowMs = Date.parse("2026-12-13T10:00:00.000Z");
+      const freshIso = new Date(nowMs - 5_000).toISOString();
+      const staleIso = new Date(
+        nowMs - CONSOLE_FRESHNESS_MS - 5_000,
+      ).toISOString();
+      const probeHub = vi.fn();
+
+      const healthMap = new Map([
+        [
+          "https://avail.example.invalid\ned25519:owner-avail",
+          {
+            key: "https://avail.example.invalid\ned25519:owner-avail",
+            url: "https://avail.example.invalid",
+            owner: "ed25519:owner-avail",
+            swarmId: "swarm-avail",
+            observedAt: freshIso,
+            reachability: "ok" as const,
+            trust: "ok" as const,
+            read: "ok" as const,
+            write: "unknown" as const,
+            lastSeq: 12,
+            lastHeadCid: "cid-12",
+            lastSuccessAt: freshIso,
+            lastFailureAt: null,
+            errorCode: null,
+            errorMessage: null,
+          },
+        ],
+        [
+          "https://stale.example.invalid\ned25519:owner-stale",
+          {
+            key: "https://stale.example.invalid\ned25519:owner-stale",
+            url: "https://stale.example.invalid",
+            owner: "ed25519:owner-stale",
+            swarmId: "swarm-stale",
+            observedAt: staleIso,
+            reachability: "ok" as const,
+            trust: "ok" as const,
+            read: "ok" as const,
+            write: "unknown" as const,
+            lastSeq: 9,
+            lastHeadCid: "cid-9",
+            lastSuccessAt: staleIso,
+            lastFailureAt: null,
+            errorCode: null,
+            errorMessage: null,
+          },
+        ],
+        [
+          "https://offline.example.invalid\ned25519:owner-offline",
+          {
+            key: "https://offline.example.invalid\ned25519:owner-offline",
+            url: "https://offline.example.invalid",
+            owner: "ed25519:owner-offline",
+            swarmId: "swarm-offline",
+            observedAt: freshIso,
+            reachability: "error" as const,
+            trust: "unknown" as const,
+            read: "unknown" as const,
+            write: "unknown" as const,
+            lastSeq: null,
+            lastHeadCid: null,
+            lastSuccessAt: null,
+            lastFailureAt: freshIso,
+            errorCode: "HUB_UNAVAILABLE",
+            errorMessage: "Connection refused",
+          },
+        ],
+        [
+          "https://unauth.example.invalid\ned25519:owner-unauth",
+          {
+            key: "https://unauth.example.invalid\ned25519:owner-unauth",
+            url: "https://unauth.example.invalid",
+            owner: "ed25519:owner-unauth",
+            swarmId: "swarm-unauth",
+            observedAt: freshIso,
+            reachability: "ok" as const,
+            trust: "denied" as const,
+            read: "denied" as const,
+            write: "unknown" as const,
+            lastSeq: null,
+            lastHeadCid: null,
+            lastSuccessAt: null,
+            lastFailureAt: freshIso,
+            errorCode: "UNAUTHORIZED",
+            errorMessage: "Permission denied",
+          },
+        ],
+        [
+          "https://readerr.example.invalid\ned25519:owner-err",
+          {
+            key: "https://readerr.example.invalid\ned25519:owner-err",
+            url: "https://readerr.example.invalid",
+            owner: "ed25519:owner-err",
+            swarmId: "swarm-err",
+            observedAt: freshIso,
+            reachability: "ok" as const,
+            trust: "ok" as const,
+            read: "error" as const,
+            write: "unknown" as const,
+            lastSeq: null,
+            lastHeadCid: null,
+            lastSuccessAt: null,
+            lastFailureAt: freshIso,
+            errorCode: "PROBE_FAILED",
+            errorMessage: "Unexpected 500",
+          },
+        ],
+      ]);
+
+      // Add >25 entries to verify no pagination truncation
+      const extraHubs = Array.from({ length: 24 }, (_, idx) => ({
+        alias: `extra-${idx}`,
+        url: `https://extra-${idx}.example.invalid`,
+        owner: `ed25519:extra-${idx}`,
+        swarmId: `swarm-extra-${idx}`,
+        knownAuthorityEpoch: 1,
+      }));
+
+      const { host } = makeMockHost(
+        {
+          listSwarms: () => [
+            { cid: LOCAL_SWARM_URL, alias: "local", local: true },
+            {
+              cid: "https://legacy-team.example.invalid",
+              alias: "team",
+              local: false,
+            },
+            {
+              cid: "https://legacy-unnamed.example.invalid",
+              alias: null,
+              local: false,
+            },
+          ],
+          listHubSwarms: () =>
+            Promise.resolve([
+              {
+                alias: "team",
+                url: "https://avail.example.invalid",
+                owner: "ed25519:owner-avail",
+                swarmId: "swarm-avail",
+                knownAuthorityEpoch: 1,
+              },
+              {
+                alias: "hub-stale",
+                url: "https://stale.example.invalid",
+                owner: "ed25519:owner-stale",
+                swarmId: "swarm-stale",
+                knownAuthorityEpoch: 1,
+              },
+              {
+                alias: "hub-unobserved",
+                url: "https://unobs.example.invalid",
+                owner: "ed25519:owner-unobs",
+                swarmId: "swarm-unobs",
+                knownAuthorityEpoch: 1,
+              },
+              {
+                alias: "hub-offline",
+                url: "https://offline.example.invalid",
+                owner: "ed25519:owner-offline",
+                swarmId: "swarm-offline",
+                knownAuthorityEpoch: 1,
+              },
+              {
+                alias: "hub-unauth",
+                url: "https://unauth.example.invalid",
+                owner: "ed25519:owner-unauth",
+                swarmId: "swarm-unauth",
+                knownAuthorityEpoch: 1,
+              },
+              {
+                alias: "hub-err",
+                url: "https://readerr.example.invalid",
+                owner: "ed25519:owner-err",
+                swarmId: "swarm-err",
+                knownAuthorityEpoch: 1,
+              },
+              ...extraHubs,
+            ]),
+          listHubHealth: () => healthMap,
+          probeHub,
+        },
+        { nowRef: { value: nowMs } },
+      );
+
+      const signal = new AbortController().signal;
+      const res = (await host.query(
+        grant,
+        { kind: "swarms" },
+        signal,
+      )) as SwarmsResponse;
+      expect(probeHub).toHaveBeenCalledTimes(0);
+      expect(res.items.length).toBe(3 + 6 + 24);
+
+      const byKey = new Map(res.items.map((i) => [i.identityKey, i]));
+      expect(byKey.get("local:builtin")).toMatchObject({
+        displayName: "local",
+        disambiguator: "本机空间",
+        availability: "available",
+      });
+      expect(
+        byKey.get("legacy:https://legacy-team.example.invalid"),
+      ).toMatchObject({
+        displayName: "team",
+        disambiguator: "https://legacy-team.example.invalid",
+        availability: "unsupported",
+      });
+      expect(
+        byKey.get("legacy:https://legacy-unnamed.example.invalid"),
+      ).toMatchObject({
+        alias: null,
+        displayName: "legacy-unnamed.example.invalid",
+        disambiguator: "https://legacy-unnamed.example.invalid",
+        availability: "unsupported",
+      });
+      expect(
+        byKey.get(
+          "hub:https://avail.example.invalid:ed25519:owner-avail:swarm-avail",
+        ),
+      ).toMatchObject({
+        displayName: "team",
+        availability: "available",
+      });
+      expect(
+        byKey.get(
+          "hub:https://stale.example.invalid:ed25519:owner-stale:swarm-stale",
+        )?.availability,
+      ).toBe("stale");
+      expect(
+        byKey.get(
+          "hub:https://unobs.example.invalid:ed25519:owner-unobs:swarm-unobs",
+        )?.availability,
+      ).toBe("unobserved");
+      expect(
+        byKey.get(
+          "hub:https://offline.example.invalid:ed25519:owner-offline:swarm-offline",
+        )?.availability,
+      ).toBe("offline");
+      expect(
+        byKey.get(
+          "hub:https://unauth.example.invalid:ed25519:owner-unauth:swarm-unauth",
+        )?.availability,
+      ).toBe("unauthorized");
+      expect(
+        byKey.get(
+          "hub:https://readerr.example.invalid:ed25519:owner-err:swarm-err",
+        )?.availability,
+      ).toBe("error");
+
+      // Registry errors MUST propagate as CONSOLE_UNAVAILABLE, never degrade to local-only
+      const failingHosts = [
+        makeMockHost({
+          listSwarms: () => {
+            throw new Error("sqlite locked");
+          },
+        }).host,
+        makeMockHost({
+          listHubSwarms: () => Promise.reject(new Error("hub-swarms corrupt")),
+        }).host,
+        makeMockHost({
+          getDefaultSwarmConfig: () => {
+            throw new Error("config read error");
+          },
+        }).host,
+        makeMockHost({
+          readRawDefaultHubAlias: () =>
+            Promise.reject(new Error("legacy alias read error")),
+        }).host,
+      ];
+      for (const badHost of failingHosts) {
+        await expect(
+          badHost.query(grant, { kind: "swarms" }, signal),
+        ).rejects.toMatchObject({ code: "CONSOLE_UNAVAILABLE" });
+      }
+    });
+
+    it("resolves CLI default Swarm across all 4 states and reads raw defaultAlias from hub-swarms.json (TC-02)", async () => {
+      // 1. Test readRawDefaultHubSwarmAlias on disk
+      const dir = await mkdtemp(join(tmpdir(), "ipab-hub-raw-"));
+      try {
+        expect(await readRawDefaultHubSwarmAlias(dir)).toBeNull();
+        await writeFile(
+          join(dir, "hub-swarms.json"),
+          JSON.stringify({ v: 1, swarms: [] }),
+          "utf8",
+        );
+        expect(await readRawDefaultHubSwarmAlias(dir)).toBeNull();
+        await writeFile(
+          join(dir, "hub-swarms.json"),
+          JSON.stringify({ v: 1, defaultAlias: "ghost-swarm", swarms: [] }),
+          "utf8",
+        );
+        expect(await readRawDefaultHubSwarmAlias(dir)).toBe("ghost-swarm");
+        await writeFile(join(dir, "hub-swarms.json"), "{broken json", "utf8");
+        await expect(readRawDefaultHubSwarmAlias(dir)).rejects.toThrow();
+      } finally {
+        await rm(dir, { recursive: true, force: true });
+      }
+
+      // 2. Test SystemConsoleHost defaultResolution
+      const cCid = await fakeCid("console-current");
+      const grant = createConsoleGrant({
+        runId: "run-console-1",
+        appCid: cCid,
+        currentBuiltinConsoleCid: cCid,
+        generation: "gen-1",
+      })!;
+      const signal = new AbortController().signal;
+
+      const basePorts: Partial<SystemConsolePorts> = {
+        listSwarms: () => [
+          { cid: LOCAL_SWARM_URL, alias: "local", local: true },
+          {
+            cid: "https://legacy-only.example.invalid",
+            alias: "leg",
+            local: false,
+          },
+          { cid: "https://dup.example.invalid", alias: "dup", local: false },
+        ],
+        listHubSwarms: () =>
+          Promise.resolve([
+            {
+              alias: "alpha",
+              url: "https://alpha.example.invalid",
+              owner: "ed25519:ownerA",
+              swarmId: "swarm-alpha-id",
+              knownAuthorityEpoch: 1,
+            },
+            {
+              alias: "dup",
+              url: "https://hub-dup.example.invalid",
+              owner: "ed25519:ownerDup",
+              swarmId: "swarm-dup",
+              knownAuthorityEpoch: 1,
+            },
+            {
+              alias: "same-url-1",
+              url: "https://shared.example.invalid",
+              owner: "ed25519:owner1",
+              swarmId: "swarm-s1",
+              knownAuthorityEpoch: 1,
+            },
+            {
+              alias: "same-url-2",
+              url: "https://shared.example.invalid",
+              owner: "ed25519:owner2",
+              swarmId: "swarm-s2",
+              knownAuthorityEpoch: 1,
+            },
+          ]),
+      };
+
+      // A: local / LOCAL_SWARM_URL
+      for (const val of ["local", LOCAL_SWARM_URL]) {
+        const { host } = makeMockHost({
+          ...basePorts,
+          getDefaultSwarmConfig: () => val,
+        });
+        const r = (await host.query(
+          grant,
+          { kind: "swarms" },
+          signal,
+        )) as SwarmsResponse;
+        expect(r.defaultResolution).toEqual({
+          status: "resolved",
+          source: "config",
+          rawValue: val,
+          identityKey: "local:builtin",
+          reason: null,
+        });
+      }
+
+      // B: unique Hub URL / alias / swarmId / Legacy URL
+      for (const [val, expectedKey] of [
+        [
+          "https://alpha.example.invalid/",
+          "hub:https://alpha.example.invalid:ed25519:ownerA:swarm-alpha-id",
+        ],
+        [
+          "alpha",
+          "hub:https://alpha.example.invalid:ed25519:ownerA:swarm-alpha-id",
+        ],
+        [
+          "swarm-alpha-id",
+          "hub:https://alpha.example.invalid:ed25519:ownerA:swarm-alpha-id",
+        ],
+        [
+          "https://legacy-only.example.invalid",
+          "legacy:https://legacy-only.example.invalid",
+        ],
+      ] as const) {
+        const { host } = makeMockHost({
+          ...basePorts,
+          getDefaultSwarmConfig: () => val,
+          readRawDefaultHubAlias: () => Promise.resolve("should-not-use"),
+        });
+        const r = (await host.query(
+          grant,
+          { kind: "swarms" },
+          signal,
+        )) as SwarmsResponse;
+        expect(r.defaultResolution).toMatchObject({
+          status: "resolved",
+          source: "config",
+          identityKey: expectedKey,
+        });
+      }
+
+      // C: config unset -> fallback to legacy-hub-default
+      {
+        const { host } = makeMockHost({
+          ...basePorts,
+          getDefaultSwarmConfig: () => null,
+          readRawDefaultHubAlias: () => Promise.resolve("alpha"),
+        });
+        const r = (await host.query(
+          grant,
+          { kind: "swarms" },
+          signal,
+        )) as SwarmsResponse;
+        expect(r.defaultResolution).toEqual({
+          status: "resolved",
+          source: "legacy-hub-default",
+          rawValue: "alpha",
+          identityKey:
+            "hub:https://alpha.example.invalid:ed25519:ownerA:swarm-alpha-id",
+          reason: null,
+        });
+      }
+
+      // D: both unset (and omitted optional ports)
+      {
+        const { host } = makeMockHost({ ...basePorts });
+        const r = (await host.query(
+          grant,
+          { kind: "swarms" },
+          signal,
+        )) as SwarmsResponse;
+        expect(r.defaultResolution).toMatchObject({
+          status: "unset",
+          source: "none",
+          rawValue: null,
+          identityKey: "local:builtin",
+        });
+      }
+
+      // E: dangling config & dangling legacy defaultAlias
+      {
+        const { host } = makeMockHost({
+          ...basePorts,
+          getDefaultSwarmConfig: () => "missing-swarm",
+        });
+        const r = (await host.query(
+          grant,
+          { kind: "swarms" },
+          signal,
+        )) as SwarmsResponse;
+        expect(r.defaultResolution).toMatchObject({
+          status: "invalid",
+          source: "config",
+          rawValue: "missing-swarm",
+          identityKey: null,
+        });
+      }
+      {
+        const { host } = makeMockHost({
+          ...basePorts,
+          getDefaultSwarmConfig: () => "",
+          readRawDefaultHubAlias: () => Promise.resolve("missing-hub"),
+        });
+        const r = (await host.query(
+          grant,
+          { kind: "swarms" },
+          signal,
+        )) as SwarmsResponse;
+        expect(r.defaultResolution).toMatchObject({
+          status: "invalid",
+          source: "legacy-hub-default",
+          rawValue: "missing-hub",
+          identityKey: null,
+        });
+      }
+
+      // F: ambiguous alias (hub + legacy) and ambiguous URL (two owners)
+      for (const ambiguousVal of ["dup", "https://shared.example.invalid"]) {
+        const { host } = makeMockHost({
+          ...basePorts,
+          getDefaultSwarmConfig: () => ambiguousVal,
+        });
+        const r = (await host.query(
+          grant,
+          { kind: "swarms" },
+          signal,
+        )) as SwarmsResponse;
+        expect(r.defaultResolution.status).toBe("invalid");
+        expect(r.defaultResolution.identityKey).toBeNull();
+        expect(r.defaultResolution.reason).toContain("AMBIGUOUS_DEFAULT");
+      }
+    });
+
+    it("supports refresh({ identityKeys }), zero-network local/legacy refresh, strict validation, authorization, and secret redaction (TC-03)", async () => {
+      const cCid = await fakeCid("console-current");
+      const otherCid = await fakeCid("other-app");
+      const grant = createConsoleGrant({
+        runId: "run-console-1",
+        appCid: cCid,
+        currentBuiltinConsoleCid: cCid,
+        generation: "gen-1",
+      })!;
+      const probeHub = vi.fn((entry: { alias: string; owner: string }) =>
+        Promise.resolve({
+          swarmId: `sid-${entry.owner}`,
+          seq: 7,
+          headCid: "cid-7",
+          authorityEpoch: 1,
+        }),
+      );
+      const healthStore = new Map();
+      const hubAKey = "hub:https://hub.example.invalid:ed25519:owner1:swarm-1";
+      const hubBKey = "hub:https://hub.example.invalid:ed25519:owner2:swarm-2";
+      const legacyKey = "legacy:https://legacy.example.invalid";
+
+      const { host, activeRunIds } = makeMockHost({
+        listSwarms: () => [
+          { cid: LOCAL_SWARM_URL, alias: "local", local: true },
+          { cid: "https://legacy.example.invalid", alias: "leg", local: false },
+        ],
+        listHubSwarms: () =>
+          Promise.resolve([
+            {
+              alias: "shared-alias",
+              url: "https://hub.example.invalid",
+              owner: "ed25519:owner1",
+              swarmId: "swarm-1",
+              knownAuthorityEpoch: 1,
+            },
+            {
+              alias: "hub-b",
+              url: "https://hub.example.invalid",
+              owner: "ed25519:owner2",
+              swarmId: "swarm-2",
+              knownAuthorityEpoch: 1,
+            },
+          ]),
+        probeHub,
+        listHubHealth: () => healthStore,
+        recordHubHealth: (_dir, obs) => {
+          healthStore.set(obs.key, obs);
+        },
+        knownSecrets: () => ["super-secret-daemon-token-xyz"],
+      });
+      const signal = new AbortController().signal;
+
+      // Targeted identityKeys probes only hubA
+      const r1 = await host.refresh(grant, { identityKeys: [hubAKey] }, signal);
+      expect(r1.refreshed).toBe(1);
+      expect(probeHub).toHaveBeenCalledTimes(1);
+      expect(probeHub).toHaveBeenCalledWith(
+        expect.objectContaining({ owner: "ed25519:owner1" }),
+        expect.anything(),
+      );
+
+      // local:builtin and legacy:* perform zero network probes
+      probeHub.mockClear();
+      const rLocal = await host.refresh(
+        grant,
+        { identityKeys: ["local:builtin"] },
+        signal,
+      );
+      expect(rLocal.refreshed).toBe(0);
+      expect(probeHub).toHaveBeenCalledTimes(0);
+
+      const rLegacy = await host.refresh(
+        grant,
+        { identityKeys: [legacyKey] },
+        signal,
+      );
+      expect(rLegacy.refreshed).toBe(0);
+      expect(probeHub).toHaveBeenCalledTimes(0);
+
+      // Existing targets (alias) remains backward-compatible
+      const rTargets = await host.refresh(
+        grant,
+        { targets: ["hub-b"] },
+        signal,
+      );
+      expect(rTargets.refreshed).toBe(1);
+      expect(probeHub).toHaveBeenCalledWith(
+        expect.objectContaining({ owner: "ed25519:owner2" }),
+        expect.anything(),
+      );
+
+      // Strict validation rejects >64 items, non-strings, unknown fields
+      await expect(
+        host.refresh(
+          grant,
+          { identityKeys: Array.from({ length: 65 }, (_, i) => `hub:${i}`) },
+          signal,
+        ),
+      ).rejects.toMatchObject({ code: "CONSOLE_INVALID_ARGUMENT" });
+      await expect(
+        host.refresh(grant, { identityKeys: [123] }, signal),
+      ).rejects.toMatchObject({ code: "CONSOLE_INVALID_ARGUMENT" });
+      await expect(
+        host.refresh(grant, { identityKeys: [hubBKey], extra: true }, signal),
+      ).rejects.toMatchObject({ code: "CONSOLE_INVALID_ARGUMENT" });
+      await expect(
+        host.query(grant, { kind: "swarms", setDefault: "hub-b" }, signal),
+      ).rejects.toMatchObject({ code: "CONSOLE_INVALID_ARGUMENT" });
+
+      // Response contains no secrets/tokens/auth headers
+      const swarmsJson = JSON.stringify(
+        await host.query(grant, { kind: "swarms" }, signal),
+      );
+      expect(swarmsJson).not.toContain("super-secret-daemon-token-xyz");
+      expect(swarmsJson).not.toContain("Bearer ");
+      expect(swarmsJson).not.toContain("privateKey");
+
+      // Unauthorized / ended run grants rejected
+      expect(
+        createConsoleGrant({
+          runId: "run-console-1",
+          appCid: otherCid,
+          currentBuiltinConsoleCid: cCid,
+          generation: "gen-1",
+        }),
+      ).toBeNull();
+      activeRunIds.delete("run-console-1");
+      await expect(
+        host.query(grant, { kind: "swarms" }, signal),
+      ).rejects.toMatchObject({ code: "CONSOLE_FORBIDDEN" });
+      await expect(
+        host.refresh(grant, { identityKeys: [hubAKey] }, signal),
+      ).rejects.toMatchObject({ code: "CONSOLE_FORBIDDEN" });
     });
   },
 );

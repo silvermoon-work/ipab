@@ -509,7 +509,7 @@ export function FileExplorerView({
 
   if (swarmCtx.selectionState === "loading") {
     return (
-      <section className="panel" aria-label="Files">
+      <section className="explorer-state" aria-label="Files">
         <p className="muted">正在加载当前 Swarm 状态…</p>
       </section>
     );
@@ -517,7 +517,7 @@ export function FileExplorerView({
 
   if (blocked || !selectedSwarm) {
     return (
-      <section className="panel explorer-blocked" aria-label="Files">
+      <section className="explorer-state explorer-blocked" aria-label="Files">
         <header className="panel-head">
           <h2>当前空间不可浏览</h2>
         </header>
@@ -678,7 +678,7 @@ export function FileExplorerView({
         }
       >
         {!showInspectorOverlay && (
-          <div className="explorer-list-pane panel">
+          <div className="explorer-list-pane">
             {explorer.listError ? (
               <div className="alert-banner alert-banner-row" role="alert">
                 <span>

@@ -65,9 +65,16 @@
   box-sizing: border-box;
 }
 
+html,
+body {
+  height: 100%;
+  overflow: hidden;
+  overscroll-behavior: none;
+}
+
 body {
   margin: 0;
-  background: var(--bg);
+  background: var(--surface);
   color: var(--ink);
   font-family:
     "Segoe UI",
@@ -179,11 +186,25 @@ body {
 }
 
 .console-main {
-  padding: 10px 14px;
+  flex: 1 1 auto;
+  min-height: 0;
+  min-width: 0;
+  padding: 0;
+  gap: 0;
   display: flex;
   flex-direction: column;
-  gap: 10px;
-  min-width: 0;
+  overflow: hidden;
+}
+
+.console-main > .alert-banner,
+.console-main > .notice-banner,
+.console-main > .operation-banner {
+  border-radius: 0;
+  border-left: none;
+  border-right: none;
+  border-top: none;
+  padding: 8px 16px;
+  flex-shrink: 0;
 }
 
 .console-bar {
@@ -380,22 +401,27 @@ tr[tabindex="0"]:focus-visible {
 }
 
 .console-app-shell {
+  position: fixed;
+  inset: 0;
   display: flex;
   flex-direction: column;
-  min-height: 100vh;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  background: var(--surface);
 }
 
-/* Three-column TopBar */
+/* Three-column TopBar (Mac Finder seamless title bar) */
 .topbar-3col {
   display: grid;
   grid-template-columns: minmax(0, 1fr) minmax(180px, 360px) minmax(0, 1fr);
   align-items: center;
   gap: 10px;
-  padding: 8px 14px;
-  background: var(--surface);
+  min-height: 44px;
+  padding: 6px 14px;
+  background: var(--surface-alt);
   border-bottom: 1px solid var(--border);
-  position: sticky;
-  top: 0;
+  flex-shrink: 0;
   z-index: 20;
 }
 
@@ -421,7 +447,7 @@ tr[tabindex="0"]:focus-visible {
 }
 
 .topbar-brand-btn:hover {
-  background: var(--surface-alt);
+  background: rgba(128, 128, 128, 0.12);
 }
 
 .topbar-brand-title {
@@ -445,10 +471,10 @@ tr[tabindex="0"]:focus-visible {
   min-width: 0;
   max-width: 360px;
   width: 100%;
-  padding: 5px 11px;
+  padding: 4px 11px;
   border: 1px solid var(--border);
   border-radius: 999px;
-  background: var(--surface-alt);
+  background: var(--surface);
   color: var(--muted);
   font-size: 12.5px;
   cursor: pointer;
@@ -499,10 +525,10 @@ tr[tabindex="0"]:focus-visible {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  padding: 5px 11px;
+  padding: 4px 11px;
   border-radius: 999px;
   border: 1px solid var(--border);
-  background: var(--surface-alt);
+  background: var(--surface);
   color: var(--ink);
   font-size: 13px;
   font-weight: 600;
@@ -646,17 +672,27 @@ tr[tabindex="0"]:focus-visible {
   font-size: 12px;
 }
 
-/* Global System View */
+/* Global System View (seamless full-window) */
 .global-view-root {
+  flex: 1 1 auto;
+  min-height: 0;
   display: flex;
   flex-direction: column;
-  gap: 14px;
+  gap: 0;
+  overflow: hidden;
+  background: var(--surface);
 }
 
 .global-view-header {
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 8px;
+  padding: 8px 16px;
+  background: var(--surface);
+  border: none;
+  border-bottom: 1px solid var(--border);
+  border-radius: 0;
+  flex-shrink: 0;
 }
 
 .global-view-header-top {
@@ -673,11 +709,57 @@ tr[tabindex="0"]:focus-visible {
   gap: 6px;
 }
 
-/* File Explorer (Mac Finder compact layout) */
-.explorer-root {
+.global-view-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 16px 20px 24px;
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 18px;
+}
+
+.global-view-body > .panel {
+  background: transparent;
+  border: none;
+  border-radius: 0;
+  padding: 0 0 18px;
+  border-bottom: 1px solid var(--border);
+}
+
+.global-view-body > .panel:last-child {
+  border-bottom: none;
+  padding-bottom: 0;
+}
+
+.global-view-body > .swarm-scope-panel {
+  border-left: 3px solid var(--accent);
+  padding-left: 14px;
+}
+
+.global-view-body .panel-grid .panel {
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 14px 16px;
+}
+
+/* File Explorer (Mac Finder seamless full-window layout) */
+.explorer-root {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0;
+  overflow: hidden;
+}
+
+.explorer-state {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 20px 24px;
+  background: var(--surface);
 }
 
 .explorer-pathbar {
@@ -685,10 +767,13 @@ tr[tabindex="0"]:focus-visible {
   align-items: center;
   gap: 8px;
   flex-wrap: wrap;
-  padding: 6px 10px;
+  min-height: 34px;
+  padding: 4px 12px;
   background: var(--surface);
-  border: 1px solid var(--border);
-  border-radius: var(--radius);
+  border: none;
+  border-bottom: 1px solid var(--border);
+  border-radius: 0;
+  flex-shrink: 0;
 }
 
 .explorer-breadcrumbs {
@@ -738,10 +823,13 @@ tr[tabindex="0"]:focus-visible {
 }
 
 .explorer-body {
+  flex: 1 1 auto;
+  min-height: 0;
   display: grid;
   grid-template-columns: minmax(0, 1fr) 300px;
-  gap: 10px;
-  align-items: start;
+  gap: 0;
+  align-items: stretch;
+  overflow: hidden;
 }
 
 .explorer-body-narrow {
@@ -750,7 +838,10 @@ tr[tabindex="0"]:focus-visible {
 
 .explorer-list-pane {
   min-width: 0;
-  padding: 6px;
+  min-height: 0;
+  overflow-y: auto;
+  background: var(--surface);
+  padding: 6px 8px;
 }
 
 .finder-list {
@@ -763,8 +854,8 @@ tr[tabindex="0"]:focus-visible {
   display: flex;
   align-items: center;
   gap: 8px;
-  min-height: 32px;
-  padding: 4px 8px;
+  min-height: 30px;
+  padding: 4px 10px;
   border-radius: 6px;
   cursor: pointer;
   user-select: none;
@@ -892,22 +983,29 @@ tr[tabindex="0"]:focus-visible {
   flex-wrap: wrap;
 }
 
-/* File Inspector (Mac Finder style) */
+/* File Inspector (Mac Finder seamless right pane) */
 .inspector-panel {
-  background: var(--surface);
-  border: 1px solid var(--border);
-  border-radius: var(--radius);
-  padding: 12px 14px;
+  background: var(--bg);
+  border: none;
+  border-left: 1px solid var(--border);
+  border-radius: 0;
+  padding: 16px 16px 20px;
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 12px;
   min-width: 0;
+  min-height: 0;
+  overflow-y: auto;
+}
+
+.inspector-panel-narrow {
+  border-left: none;
 }
 
 .inspector-empty {
-  min-height: 140px;
   justify-content: center;
   text-align: center;
+  padding: 24px 20px;
 }
 
 .inspector-narrow-bar {
@@ -979,7 +1077,7 @@ tr[tabindex="0"]:focus-visible {
   display: flex;
   flex-direction: column;
   gap: 4px;
-  padding-top: 4px;
+  padding-top: 12px;
   border-top: 1px solid var(--border);
 }
 
@@ -1505,6 +1603,15 @@ tr[tabindex="0"]:focus-visible {
   }
   .explorer-body {
     grid-template-columns: 1fr;
+  }
+  .inspector-panel {
+    border-left: none;
+  }
+  .global-view-header {
+    padding: 8px 12px;
+  }
+  .global-view-body {
+    padding: 12px 14px 20px;
   }
   .spotlight-split {
     grid-template-columns: 1fr;

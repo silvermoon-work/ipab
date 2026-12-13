@@ -148,6 +148,22 @@ function isReconnectableStatus(status: number): boolean {
   return status === 401 || status === 403 || status === 404;
 }
 
+function isConnectRefusedError(cause: unknown): boolean {
+  if (typeof cause !== "object" || cause === null) return false;
+  const record = cause as {
+    code?: unknown;
+    cause?: unknown;
+    errors?: unknown;
+  };
+  if (record.code === "ECONNREFUSED") {
+    return true;
+  }
+  if (Array.isArray(record.errors) && record.errors.length > 0) {
+    return record.errors.every((item) => isConnectRefusedError(item));
+  }
+  return record.cause ? isConnectRefusedError(record.cause) : false;
+}
+
 function isReconnectableNetworkError(cause: unknown): boolean {
   if (cause instanceof HostError && cause.code === "CANCELLED") {
     return false;
@@ -759,12 +775,16 @@ export class McpStdioProxy {
       return;
     }
 
-    if (!isIdempotentMcpMessage(message)) {
+    // Only allow automatic retry of a non-idempotent write when TCP connect
+    // itself was refused (ECONNREFUSED), proving no bytes reached any Daemon.
+    const neverReachedDaemon =
+      firstResponse === undefined && isConnectRefusedError(firstError);
+    if (!isIdempotentMcpMessage(message) && !neverReachedDaemon) {
       this.writeStdoutMessage(buildDaemonRestartedError(message));
       return;
     }
 
-    // Idempotent request: retry once against the newly established session.
+    // Retry once against the newly established session.
     try {
       const freshEndpoint = await this.ensureEndpoint(false);
       const retryResponse = await this.sendHttpRequest(

@@ -367,6 +367,26 @@ export function SwarmSelectionProvider({
         const response = await client.swarms();
         if (!mountedRef.current || gen !== selectionGenRef.current) return;
         applyCatalogSnapshot(response, "explicit-select", targetKey);
+
+        const matched = response.items.find(
+          (item) => item.identityKey === targetKey,
+        );
+        if (matched?.transport === "hub") {
+          const isStale = () =>
+            !mountedRef.current || gen !== selectionGenRef.current;
+          void (async () => {
+            try {
+              await client.refresh({ identityKeys: [targetKey] });
+              if (isStale()) return;
+              const refreshed = await client.swarms();
+              if (isStale()) return;
+              applyCatalogSnapshot(refreshed, "explicit-select", targetKey);
+            } catch (cause) {
+              if (isStale()) return;
+              setActionError(errorText(cause));
+            }
+          })();
+        }
       } catch (cause) {
         if (!mountedRef.current || gen !== selectionGenRef.current) return;
         setActionError(errorText(cause));

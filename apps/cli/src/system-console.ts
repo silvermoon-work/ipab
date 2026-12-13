@@ -25,6 +25,8 @@ import {
   readRedactedLogPage,
   type RedactedLogPage,
 } from "./logs.js";
+import { MAX_SEARCH_OFFSET, validateSearchQuery } from "./search-index.js";
+import { normalizeSwarmFsPath } from "./swarm-fs-path.js";
 import type {
   SessionReadOnlySnapshot,
   VerifiedSessionCloseResult,
@@ -189,6 +191,78 @@ export interface SwarmsResponse {
   readonly defaultResolution: DefaultSwarmResolution;
 }
 
+export interface ConsoleProfileResponse {
+  readonly snapshotVersion: number;
+  readonly sampledAt: string;
+  readonly displayName: string | null;
+}
+
+export type ConsoleFsEntryKind = "bundle" | "dir" | "file" | "unknown";
+
+export type ConsoleFsSource = "cache" | "network" | "offline-cache";
+
+export interface ConsoleFsEntry {
+  readonly name: string;
+  readonly path: string;
+  readonly kind: ConsoleFsEntryKind;
+  readonly cid: string | null;
+  readonly contentLink: string | null;
+  readonly title: string | null;
+  readonly description: string | null;
+  readonly schemaCid: string | null;
+  readonly size: number | null;
+  readonly entryCount: number | null;
+  readonly available: boolean;
+  readonly unavailableReason: string | null;
+}
+
+export interface ConsoleFsListPayload {
+  readonly path: string;
+  readonly cid: string | null;
+  readonly parentPath: string | null;
+  readonly isInsideBundle: boolean;
+  readonly entries: readonly ConsoleFsEntry[];
+  readonly total: number | null;
+  readonly truncated: boolean;
+  readonly nextCursor: string | null;
+  readonly source: ConsoleFsSource;
+}
+
+export interface ConsoleFsListResponse extends ConsoleFsListPayload {
+  readonly snapshotVersion: number;
+  readonly sampledAt: string;
+  readonly identityKey: string;
+}
+
+export interface ConsoleFsStatPayload {
+  readonly entry: ConsoleFsEntry;
+  readonly source: ConsoleFsSource;
+}
+
+export interface ConsoleFsStatResponse extends ConsoleFsStatPayload {
+  readonly snapshotVersion: number;
+  readonly sampledAt: string;
+  readonly identityKey: string;
+}
+
+export interface ConsoleFsSearchPayload {
+  readonly indexedAt: string | null;
+  readonly total: number;
+  readonly hasMore: boolean;
+  readonly nextOffset: number | null;
+  readonly matches: readonly ConsoleFsEntry[];
+}
+
+export interface ConsoleFsSearchResponse extends ConsoleFsSearchPayload {
+  readonly snapshotVersion: number;
+  readonly sampledAt: string;
+  readonly identityKey: string;
+  readonly query: string;
+  readonly scope: "entire-swarm";
+  readonly offset: number;
+  readonly limit: number;
+}
+
 export type OwnerCategory =
   "pin" | "run-history" | "active-run" | "daemon-sync" | "builtin" | "unknown";
 
@@ -331,6 +405,35 @@ export interface SystemConsolePorts {
   readonly listHubHealth?: typeof listHubHealthObservations;
   readonly recordHubHealth?: typeof recordHubHealthObservation;
   readonly persistOperations?: boolean;
+  readonly getProfile?: (
+    signal: AbortSignal,
+  ) => Promise<{ readonly displayName: string | null }>;
+  readonly fsLs?: (
+    params: {
+      readonly target: SwarmCatalogEntry;
+      readonly path: string;
+      readonly limit: number;
+      readonly cursor?: string;
+    },
+    signal: AbortSignal,
+  ) => Promise<ConsoleFsListPayload>;
+  readonly fsStat?: (
+    params: {
+      readonly target: SwarmCatalogEntry;
+      readonly path: string;
+    },
+    signal: AbortSignal,
+  ) => Promise<ConsoleFsStatPayload>;
+  readonly fsSearch?: (
+    params: {
+      readonly target: SwarmCatalogEntry;
+      readonly q: string;
+      readonly kind: "all" | "bundle" | "dir" | "file";
+      readonly limit: number;
+      readonly offset: number;
+    },
+    signal: AbortSignal,
+  ) => Promise<ConsoleFsSearchPayload>;
 }
 
 export const CONSOLE_MAX_RESPONSE_BYTES = 1024 * 1024;
@@ -341,10 +444,18 @@ export const CONSOLE_FRESHNESS_MS = 60_000;
 export const CONSOLE_REFRESH_CONCURRENCY = 4;
 export const CONSOLE_REFRESH_TIMEOUT_MS = 5_000;
 export const CONSOLE_MAX_OPERATIONS = 200;
+export const CONSOLE_FS_LS_DEFAULT_LIMIT = 100;
+export const CONSOLE_FS_LS_MAX_LIMIT = 200;
+export const CONSOLE_FS_SEARCH_DEFAULT_LIMIT = 30;
+export const CONSOLE_FS_SEARCH_MAX_LIMIT = 100;
 
 const ALLOWED_QUERY_KINDS = new Set([
   "overview",
   "swarms",
+  "profile",
+  "fsLs",
+  "fsStat",
+  "fsSearch",
   "runs",
   "session",
   "connections",
@@ -503,20 +614,88 @@ function assertAllowedKeys(
   }
 }
 
-function parseLimit(value: unknown, defaultValue = 25): number {
+function parseLimit(value: unknown, defaultValue = 25, maxValue = 100): number {
   if (value === undefined) return defaultValue;
   if (
     typeof value !== "number" ||
     !Number.isSafeInteger(value) ||
     value < 1 ||
-    value > 100
+    value > maxValue
   ) {
     throw consoleError(
       "CONSOLE_INVALID_ARGUMENT",
-      'Field "limit" must be an integer between 1 and 100.',
+      `Field "limit" must be an integer between 1 and ${maxValue}.`,
     );
   }
   return value;
+}
+
+function parseOffset(value: unknown): number {
+  if (value === undefined) return 0;
+  if (
+    typeof value !== "number" ||
+    !Number.isSafeInteger(value) ||
+    value < 0 ||
+    value > MAX_SEARCH_OFFSET
+  ) {
+    throw consoleError(
+      "CONSOLE_INVALID_ARGUMENT",
+      `Field "offset" must be an integer between 0 and ${MAX_SEARCH_OFFSET}.`,
+    );
+  }
+  return value;
+}
+
+function parseIdentityKeyArg(value: unknown): string {
+  if (
+    typeof value !== "string" ||
+    value.length === 0 ||
+    value.trim().length === 0 ||
+    value !== value.trim()
+  ) {
+    throw consoleError(
+      "CONSOLE_INVALID_ARGUMENT",
+      'Field "identityKey" must be a non-empty string.',
+    );
+  }
+  return value;
+}
+
+function parseConsoleFsPath(value: unknown, optional: boolean): string {
+  if (value === undefined) {
+    if (optional) return "";
+    throw consoleError(
+      "CONSOLE_INVALID_ARGUMENT",
+      'Field "path" is required and must be a string.',
+    );
+  }
+  if (typeof value !== "string") {
+    throw consoleError(
+      "CONSOLE_INVALID_ARGUMENT",
+      'Field "path" must be a string.',
+    );
+  }
+  try {
+    return normalizeSwarmFsPath(value, {
+      allowRoot: true,
+      allowTrailingSlash: false,
+    }).path;
+  } catch (error) {
+    throw consoleError(
+      "CONSOLE_INVALID_ARGUMENT",
+      error instanceof Error ? error.message : String(error),
+    );
+  }
+}
+
+export function normalizeConsoleFsEntry(entry: ConsoleFsEntry): ConsoleFsEntry {
+  const cid =
+    typeof entry.cid === "string" && entry.cid.length > 0 ? entry.cid : null;
+  return {
+    ...entry,
+    cid,
+    contentLink: cid ? `ipfs://${cid}` : null,
+  };
 }
 
 function encodeCursor(payload: Record<string, unknown>): string {
@@ -915,6 +1094,36 @@ export class SystemConsoleHost {
         "CONSOLE_FORBIDDEN",
         "System Console grant is no longer active because the run has ended.",
       );
+    }
+    const expectedBuiltinCid = this.ports.currentBuiltinConsoleCid();
+    if (!expectedBuiltinCid) {
+      throw consoleError(
+        "CONSOLE_FORBIDDEN",
+        "Built-in System Console CID is unavailable.",
+      );
+    }
+    let normalizedExpected: string | null;
+    try {
+      normalizedExpected = CID.parse(expectedBuiltinCid).toV1().toString();
+    } catch {
+      normalizedExpected = null;
+    }
+    if (normalizedExpected !== null) {
+      let normalizedGrant: string;
+      try {
+        normalizedGrant = CID.parse(grant.appCid).toV1().toString();
+      } catch {
+        throw consoleError(
+          "CONSOLE_FORBIDDEN",
+          "System Console grant contains an invalid appCid.",
+        );
+      }
+      if (normalizedGrant !== normalizedExpected) {
+        throw consoleError(
+          "CONSOLE_FORBIDDEN",
+          "System Console grant appCid does not match the current built-in System Console CID.",
+        );
+      }
     }
     if (!grant.permissions.includes(permission)) {
       throw consoleError(
@@ -1461,6 +1670,208 @@ export class SystemConsoleHost {
             `Failed to read Swarm registry: ${error instanceof Error ? error.message : String(error)}`,
           );
         }
+      }
+
+      if (kind === "profile") {
+        assertAllowedKeys(req, ["kind"], "profile query");
+        let displayName: string | null = null;
+        if (this.ports.getProfile) {
+          const raw = await this.ports.getProfile(signal);
+          const trimmed =
+            typeof raw.displayName === "string" ? raw.displayName.trim() : "";
+          displayName = trimmed.length > 0 ? trimmed : null;
+        }
+        const response: ConsoleProfileResponse = {
+          snapshotVersion,
+          sampledAt,
+          displayName,
+        };
+        return response;
+      }
+
+      if (kind === "fsLs") {
+        assertAllowedKeys(
+          req,
+          ["kind", "identityKey", "path", "limit", "cursor"],
+          "fsLs query",
+        );
+        const identityKey = parseIdentityKeyArg(req.identityKey);
+        const path = parseConsoleFsPath(req.path, true);
+        const limit = parseLimit(
+          req.limit,
+          CONSOLE_FS_LS_DEFAULT_LIMIT,
+          CONSOLE_FS_LS_MAX_LIMIT,
+        );
+        let cursor: string | undefined;
+        if (req.cursor !== undefined && req.cursor !== null) {
+          if (
+            typeof req.cursor !== "string" ||
+            req.cursor.length === 0 ||
+            req.cursor.length > 512
+          ) {
+            throw consoleError(
+              "CONSOLE_INVALID_ARGUMENT",
+              'Field "cursor" must be a non-empty string.',
+            );
+          }
+          cursor = req.cursor;
+        }
+        const conn = await this.buildConnections(sampledMs);
+        const target = conn.items
+          .map(toSwarmCatalogEntry)
+          .find((item) => item.identityKey === identityKey);
+        if (!target) {
+          throw consoleError(
+            "CONSOLE_STALE_TARGET",
+            `Swarm "${identityKey}" is not in the current registered catalog.`,
+          );
+        }
+        if (!this.ports.fsLs) {
+          throw consoleError(
+            "CONSOLE_UNAVAILABLE",
+            "System Console filesystem listing is unavailable.",
+          );
+        }
+        const payload = await this.ports.fsLs(
+          {
+            target,
+            path,
+            limit,
+            ...(cursor !== undefined ? { cursor } : {}),
+          },
+          signal,
+        );
+        const response: ConsoleFsListResponse = {
+          snapshotVersion,
+          sampledAt,
+          identityKey: target.identityKey,
+          path: payload.path,
+          cid: payload.cid,
+          parentPath: payload.parentPath,
+          isInsideBundle: payload.isInsideBundle,
+          entries: payload.entries.map(normalizeConsoleFsEntry),
+          total: payload.total,
+          truncated: payload.truncated,
+          nextCursor: payload.nextCursor,
+          source: payload.source,
+        };
+        return response;
+      }
+
+      if (kind === "fsStat") {
+        assertAllowedKeys(req, ["kind", "identityKey", "path"], "fsStat query");
+        const identityKey = parseIdentityKeyArg(req.identityKey);
+        const path = parseConsoleFsPath(req.path, false);
+        const conn = await this.buildConnections(sampledMs);
+        const target = conn.items
+          .map(toSwarmCatalogEntry)
+          .find((item) => item.identityKey === identityKey);
+        if (!target) {
+          throw consoleError(
+            "CONSOLE_STALE_TARGET",
+            `Swarm "${identityKey}" is not in the current registered catalog.`,
+          );
+        }
+        if (!this.ports.fsStat) {
+          throw consoleError(
+            "CONSOLE_UNAVAILABLE",
+            "System Console filesystem stat is unavailable.",
+          );
+        }
+        const payload = await this.ports.fsStat({ target, path }, signal);
+        const response: ConsoleFsStatResponse = {
+          snapshotVersion,
+          sampledAt,
+          identityKey: target.identityKey,
+          entry: normalizeConsoleFsEntry(payload.entry),
+          source: payload.source,
+        };
+        return response;
+      }
+
+      if (kind === "fsSearch") {
+        assertAllowedKeys(
+          req,
+          ["kind", "identityKey", "q", "entryKind", "limit", "offset"],
+          "fsSearch query",
+        );
+        const identityKey = parseIdentityKeyArg(req.identityKey);
+        if (typeof req.q !== "string") {
+          throw consoleError(
+            "CONSOLE_INVALID_ARGUMENT",
+            'Field "q" must be a non-empty string.',
+          );
+        }
+        let q: string;
+        try {
+          q = validateSearchQuery(req.q);
+        } catch (error) {
+          throw consoleError(
+            "CONSOLE_INVALID_ARGUMENT",
+            error instanceof Error ? error.message : String(error),
+          );
+        }
+        const entryKind =
+          req.entryKind === undefined
+            ? "all"
+            : req.entryKind === "all" ||
+                req.entryKind === "bundle" ||
+                req.entryKind === "dir" ||
+                req.entryKind === "file"
+              ? req.entryKind
+              : (() => {
+                  throw consoleError(
+                    "CONSOLE_INVALID_ARGUMENT",
+                    'Field "entryKind" must be one of "all", "bundle", "dir", "file".',
+                  );
+                })();
+        const limit = parseLimit(
+          req.limit,
+          CONSOLE_FS_SEARCH_DEFAULT_LIMIT,
+          CONSOLE_FS_SEARCH_MAX_LIMIT,
+        );
+        const offset = parseOffset(req.offset);
+        const conn = await this.buildConnections(sampledMs);
+        const target = conn.items
+          .map(toSwarmCatalogEntry)
+          .find((item) => item.identityKey === identityKey);
+        if (!target) {
+          throw consoleError(
+            "CONSOLE_STALE_TARGET",
+            `Swarm "${identityKey}" is not in the current registered catalog.`,
+          );
+        }
+        if (!this.ports.fsSearch) {
+          throw consoleError(
+            "CONSOLE_UNAVAILABLE",
+            "System Console filesystem search is unavailable.",
+          );
+        }
+        const payload = await this.ports.fsSearch(
+          {
+            target,
+            q,
+            kind: entryKind,
+            limit,
+            offset,
+          },
+          signal,
+        );
+        const response: ConsoleFsSearchResponse = {
+          snapshotVersion,
+          sampledAt,
+          identityKey: target.identityKey,
+          query: q,
+          scope: "entire-swarm",
+          indexedAt: payload.indexedAt,
+          offset,
+          limit,
+          total: payload.total,
+          hasMore: payload.hasMore,
+          nextOffset: payload.nextOffset,
+          matches: payload.matches.map(normalizeConsoleFsEntry),
+        };
+        return response;
       }
 
       if (kind === "runs") {

@@ -1,0 +1,4 @@
+{"at":"2026-12-13T16:17:56.509Z","eventSchemaCid":"bafkreigevpzjuqsea7flnod4thcpkazyq26uzjurq6dxpj6jsotxpgw46e","idea":"20261213161724c8","language":"zh-CN","type":"created"}
+{"alias":"open-sdk-multimodal-io","at":"2026-12-13T16:20:20.069Z","type":"setAlias"}
+{"at":"2026-12-13T16:22:09.226Z","mode":"delegated","object":"research-scope","type":"setCheckpointAcceptance"}
+{"at":"2026-12-13T16:22:09.227Z","mode":"delegated","object":"test-scope","type":"setCheckpointAcceptance"}

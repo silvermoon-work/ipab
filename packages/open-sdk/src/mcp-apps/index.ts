@@ -40,8 +40,12 @@ import {
 } from "@ipab/mcp-apps-sdk";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
-import type { EditorDefinition, SchemaParser } from "../declarations.js";
-import type { OpenSession } from "../session.js";
+import type {
+  EditorDefinition,
+  SchemaParser,
+  ViewerDefinition,
+} from "../declarations.js";
+import type { OpenSession, ViewerSessionMeta } from "../session.js";
 
 export {
   createEmbeddedViewRegistry,
@@ -109,20 +113,29 @@ export function createAppAssetReader(
   return createLayer1AppAssetReader(context as IpabAppContext, options);
 }
 
-/**
- * Automatically builds the MCP Server for an EditorDefinition and OpenSession:
- * - Registers declared `views` as `ui://` resources backed by `readAppAsset(view.entry)`
- * - Registers `queries` as read-only tools (`readOnlyHint: true`, `visibility: ["model", "app"]`)
- * - Registers `operators` as write tools (`visibility: ["model", "app"]`) only when `!session.readOnly`
- * - Registers built-in `session_state`, `save` (when writable), `close`, internal `session_suspend`,
- *   and draft recovery tools (`restore_draft` / `discard_draft`) when `session.pendingDraft !== null`.
- */
-export function createEditorMcpServer<Model>(
-  editor: EditorDefinition<Model>,
+function buildViewerMeta<Model>(
   session: OpenSession<Model>,
-  options: CreateMcpAppServerOptions = {},
+): ViewerSessionMeta {
+  const current = session.state();
+  const { cid, typeCid, manifest } = session.bundle;
+  return {
+    status: current.meta.status,
+    bundle: {
+      cid,
+      typeCid,
+      title: manifest.title,
+      description: manifest.description,
+    },
+  };
+}
+
+function buildOpenMcpServer<Model>(
+  definition: EditorDefinition<Model>,
+  session: OpenSession<Model>,
+  options: CreateMcpAppServerOptions,
+  mode: "viewer" | "editor",
 ): McpServer {
-  const views: Layer1McpAppViewDefinition[] = (editor.views ?? []).map(
+  const views: Layer1McpAppViewDefinition[] = (definition.views ?? []).map(
     (view) => ({
       resourceUri: view.resourceUri,
       name: view.name,
@@ -147,7 +160,7 @@ export function createEditorMcpServer<Model>(
 
   const tools: Layer1McpAppToolBinding[] = [];
 
-  for (const [name, queryDef] of Object.entries(editor.queries ?? {})) {
+  for (const [name, queryDef] of Object.entries(definition.queries ?? {})) {
     tools.push({
       name,
       description: queryDef.description,
@@ -170,8 +183,10 @@ export function createEditorMcpServer<Model>(
     });
   }
 
-  if (!session.readOnly) {
-    for (const [name, operatorDef] of Object.entries(editor.operators ?? {})) {
+  if (mode === "editor" && !session.readOnly) {
+    for (const [name, operatorDef] of Object.entries(
+      definition.operators ?? {},
+    )) {
       tools.push({
         name,
         description: operatorDef.description,
@@ -199,16 +214,18 @@ export function createEditorMcpServer<Model>(
   tools.push({
     name: "session_state",
     description:
-      "Read the current IPAB Open session model and session metadata.",
+      mode === "viewer"
+        ? "Read the current IPAB Viewer model and read-only bundle metadata."
+        : "Read the current IPAB Open session model and session metadata.",
     inputSchema: emptyInputSchema,
     visibility: ["app"],
     annotations: { readOnlyHint: true },
     handler: () => {
       const current = session.state();
-      const payload: Record<string, unknown> = {
-        model: current.model,
-        meta: current.meta,
-      };
+      const payload: Record<string, unknown> =
+        mode === "viewer"
+          ? { model: current.model, meta: buildViewerMeta(session) }
+          : { model: current.model, meta: current.meta };
       return {
         content: [{ type: "text", text: JSON.stringify(payload) }],
         structuredContent: payload,
@@ -216,7 +233,7 @@ export function createEditorMcpServer<Model>(
     },
   });
 
-  if (!session.readOnly) {
+  if (mode === "editor" && !session.readOnly) {
     tools.push({
       name: "save",
       description:
@@ -256,7 +273,9 @@ export function createEditorMcpServer<Model>(
   tools.push({
     name: "close",
     description:
-      "Gracefully close the session and submit the last confirmed Checkpoint CID (or inputCid if never saved).",
+      mode === "viewer"
+        ? "Gracefully close the read-only viewer session and submit the original input Bundle CID."
+        : "Gracefully close the session and submit the last confirmed Checkpoint CID (or inputCid if never saved).",
     inputSchema: emptyInputSchema,
     visibility: ["app"],
     handler: async (_input, context) => {
@@ -264,10 +283,15 @@ export function createEditorMcpServer<Model>(
         const outcome = await session.close(
           context.signal ? { signal: context.signal } : {},
         );
-        const payload: Record<string, unknown> = { ...outcome };
+        const payload: Record<string, unknown> =
+          mode === "viewer" && outcome.status === "closed"
+            ? { status: "closed", bundleCid: outcome.bundleCid }
+            : { ...outcome };
         const text =
           outcome.status === "closed"
-            ? `Session closed at revision ${String(outcome.revision)}: ${outcome.bundleCid}`
+            ? mode === "viewer"
+              ? `Session closed: ${outcome.bundleCid}`
+              : `Session closed at revision ${String(outcome.revision)}: ${outcome.bundleCid}`
             : `Session ended with status: ${outcome.status}`;
         return {
           content: [{ type: "text", text }],
@@ -279,48 +303,74 @@ export function createEditorMcpServer<Model>(
     },
   });
 
-  tools.push({
-    name: "session_suspend",
-    description:
-      "Internal host suspend hook: preserve dirty edits as a local draft if supported, then submit confirmedCid and close.",
-    inputSchema: emptyInputSchema,
-    visibility: ["app"],
-    handler: async (_input, context) => {
-      try {
-        const outcome = await session.suspendAndClose(
-          context.signal ? { signal: context.signal } : {},
-        );
-        const payload: Record<string, unknown> = { ...outcome };
-        const text =
-          outcome.status === "closed"
-            ? `Session suspended and closed at revision ${String(outcome.revision)}: ${outcome.bundleCid}`
-            : `Session ended with status: ${outcome.status}`;
-        return {
-          content: [{ type: "text", text }],
-          structuredContent: payload,
-        };
-      } catch (error) {
-        return formatErrorResult(error);
-      }
-    },
-  });
+  if (mode === "editor") {
+    tools.push({
+      name: "session_suspend",
+      description:
+        "Internal host suspend hook: preserve dirty edits as a local draft if supported, then submit confirmedCid and close.",
+      inputSchema: emptyInputSchema,
+      visibility: ["app"],
+      handler: async (_input, context) => {
+        try {
+          const outcome = await session.suspendAndClose(
+            context.signal ? { signal: context.signal } : {},
+          );
+          const payload: Record<string, unknown> = { ...outcome };
+          const text =
+            outcome.status === "closed"
+              ? `Session suspended and closed at revision ${String(outcome.revision)}: ${outcome.bundleCid}`
+              : `Session ended with status: ${outcome.status}`;
+          return {
+            content: [{ type: "text", text }],
+            structuredContent: payload,
+          };
+        } catch (error) {
+          return formatErrorResult(error);
+        }
+      },
+    });
 
-  if (session.pendingDraft !== null) {
-    if (!session.readOnly) {
+    if (session.pendingDraft !== null) {
+      if (!session.readOnly) {
+        tools.push({
+          name: "restore_draft",
+          description:
+            "Restore the pending local draft into memory without advancing confirmedCid.",
+          inputSchema: emptyInputSchema,
+          visibility: ["app"],
+          handler: async (_input, context) => {
+            try {
+              const restored = await session.restoreDraft(
+                context.signal ? { signal: context.signal } : {},
+              );
+              const payload: Record<string, unknown> = {
+                model: restored.model,
+                meta: restored.meta,
+              };
+              return {
+                content: [{ type: "text", text: JSON.stringify(payload) }],
+                structuredContent: payload,
+              };
+            } catch (error) {
+              return formatErrorResult(error);
+            }
+          },
+        });
+      }
+
       tools.push({
-        name: "restore_draft",
-        description:
-          "Restore the pending local draft into memory without advancing confirmedCid.",
+        name: "discard_draft",
+        description: "Discard the pending local draft for this session.",
         inputSchema: emptyInputSchema,
         visibility: ["app"],
         handler: async (_input, context) => {
           try {
-            const restored = await session.restoreDraft(
+            const next = await session.discardDraft(
               context.signal ? { signal: context.signal } : {},
             );
             const payload: Record<string, unknown> = {
-              model: restored.model,
-              meta: restored.meta,
+              model: next.model,
+              meta: next.meta,
             };
             return {
               content: [{ type: "text", text: JSON.stringify(payload) }],
@@ -332,37 +382,44 @@ export function createEditorMcpServer<Model>(
         },
       });
     }
-
-    tools.push({
-      name: "discard_draft",
-      description: "Discard the pending local draft for this session.",
-      inputSchema: emptyInputSchema,
-      visibility: ["app"],
-      handler: async (_input, context) => {
-        try {
-          const next = await session.discardDraft(
-            context.signal ? { signal: context.signal } : {},
-          );
-          const payload: Record<string, unknown> = {
-            model: next.model,
-            meta: next.meta,
-          };
-          return {
-            content: [{ type: "text", text: JSON.stringify(payload) }],
-            structuredContent: payload,
-          };
-        } catch (error) {
-          return formatErrorResult(error);
-        }
-      },
-    });
   }
 
   const layer1Definition: Layer1McpAppDefinition = {
-    serverInfo: { name: editor.name, version: editor.version },
+    serverInfo: { name: definition.name, version: definition.version },
     views,
     tools,
   };
 
   return createLayer1McpAppServer(layer1Definition, options);
+}
+
+/**
+ * Builds the read-only MCP Server for a ViewerDefinition and OpenSession:
+ * - Registers declared `views` as `ui://` resources backed by `readAppAsset(view.entry)`
+ * - Registers `queries` as read-only tools (`readOnlyHint: true`, `visibility: ["model", "app"]`)
+ * - Registers built-in `session_state` (with ViewerSessionMeta) and `close`
+ * - Never registers `operators`, `save`, `session_suspend`, or draft tools.
+ */
+export function createViewerMcpServer<Model>(
+  viewer: ViewerDefinition<Model>,
+  session: OpenSession<Model>,
+  options: CreateMcpAppServerOptions = {},
+): McpServer {
+  return buildOpenMcpServer(viewer, session, options, "viewer");
+}
+
+/**
+ * Automatically builds the MCP Server for an EditorDefinition and OpenSession:
+ * - Registers declared `views` as `ui://` resources backed by `readAppAsset(view.entry)`
+ * - Registers `queries` as read-only tools (`readOnlyHint: true`, `visibility: ["model", "app"]`)
+ * - Registers `operators` as write tools (`visibility: ["model", "app"]`) only when `!session.readOnly`
+ * - Registers built-in `session_state`, `save` (when writable), `close`, internal `session_suspend`,
+ *   and draft recovery tools (`restore_draft` / `discard_draft`) when `session.pendingDraft !== null`.
+ */
+export function createEditorMcpServer<Model>(
+  editor: EditorDefinition<Model>,
+  session: OpenSession<Model>,
+  options: CreateMcpAppServerOptions = {},
+): McpServer {
+  return buildOpenMcpServer(editor, session, options, "editor");
 }

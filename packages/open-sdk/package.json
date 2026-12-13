@@ -30,6 +30,22 @@
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"
     },
+    "./viewer": {
+      "types": "./dist/viewer/index.d.ts",
+      "import": "./dist/viewer/index.js"
+    },
+    "./viewer/view": {
+      "types": "./dist/viewer/view.d.ts",
+      "import": "./dist/viewer/view.js"
+    },
+    "./editor": {
+      "types": "./dist/editor/index.d.ts",
+      "import": "./dist/editor/index.js"
+    },
+    "./editor/view": {
+      "types": "./dist/editor/view.d.ts",
+      "import": "./dist/editor/view.js"
+    },
     "./mcp-apps": {
       "types": "./dist/mcp-apps/index.d.ts",
       "import": "./dist/mcp-apps/index.js"

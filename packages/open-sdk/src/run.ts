@@ -12,19 +12,38 @@ import {
 } from "@ipab/mcp-apps-sdk";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { CID } from "multiformats/cid";
-import { supportedTypes, type EditorDefinition } from "./declarations.js";
+import {
+  supportedTypes,
+  type EditorDefinition,
+  type ViewerDefinition,
+} from "./declarations.js";
 import { createHostStorage } from "./host.js";
 import {
   createAppAssetReader,
   createEditorMcpServer,
+  createViewerMcpServer,
 } from "./mcp-apps/index.js";
 import {
   createOpenSession,
   type OpenSession,
   type OpenSessionOutcome,
+  type OpenStorage,
+  type ViewerSessionOutcome,
 } from "./session.js";
 
 const DEFAULT_DRAIN_TIMEOUT_MS = 5_000;
+
+export interface RunViewerOptions<Model = unknown> {
+  readonly viewer: ViewerDefinition<Model>;
+  /** The sole business input. Omit to parse process.argv instead. */
+  readonly bundleCid?: string;
+  readonly argv?: readonly string[];
+  /** Optional Layer 0 context; defaults to globalThis.ipab via getAppContext(). */
+  readonly context?: IpabAppContext;
+  readonly metadata?: Readonly<Record<string, unknown>>;
+  readonly signal?: AbortSignal;
+  readonly onDiagnostic?: (message: string) => void;
+}
 
 export interface RunEditorOptions<Model = unknown> {
   readonly editor: EditorDefinition<Model>;
@@ -205,10 +224,30 @@ function createDrainingChannel(rawChannel: IpabChannel): DrainingChannel {
   };
 }
 
-/** Standard explicit-result Editor lifecycle over the zero-port ipab.mcp channel. */
-export async function runEditor<Model>(
-  options: RunEditorOptions<Model>,
-): Promise<OpenSessionOutcome> {
+function createReadOnlyViewerStorage(storage: OpenStorage): OpenStorage {
+  return {
+    open: (cid, options) => storage.open(cid, options),
+    save: () => Promise.reject(new Error("Read-only viewer prohibits saving")),
+    submit: (cid, options) => storage.submit(cid, options),
+    ...(storage.reportOpenSession
+      ? {
+          reportOpenSession: (report, options) =>
+            storage.reportOpenSession!(report, options),
+        }
+      : {}),
+  };
+}
+
+async function runOpenLifecycle<Model>(options: {
+  readonly definition: EditorDefinition<Model>;
+  readonly mode: "viewer" | "editor";
+  readonly bundleCid?: string;
+  readonly argv?: readonly string[];
+  readonly context?: IpabAppContext;
+  readonly metadata?: Readonly<Record<string, unknown>>;
+  readonly signal?: AbortSignal;
+  readonly onDiagnostic?: (message: string) => void;
+}): Promise<OpenSessionOutcome> {
   if (options.bundleCid !== undefined && options.argv !== undefined) {
     throw new Error("Provide bundleCid or argv, not both");
   }
@@ -234,7 +273,7 @@ export async function runEditor<Model>(
     );
   }
 
-  const types = await supportedTypes(options.editor);
+  const types = await supportedTypes(options.definition);
   await hostContext.beginOpenSession(input.bundleCid, {
     supportedTypes: types.map((type) => type.typeCid),
     ...(options.signal ? { signal: options.signal } : {}),
@@ -264,10 +303,16 @@ export async function runEditor<Model>(
   };
 
   try {
+    const rawStorage = createHostStorage(hostContext);
+    const storage =
+      options.mode === "viewer"
+        ? createReadOnlyViewerStorage(rawStorage)
+        : rawStorage;
     session = await createOpenSession({
-      editor: options.editor,
+      editor: options.definition,
       bundleCid: input.bundleCid,
-      storage: createHostStorage(hostContext),
+      storage,
+      ...(options.mode === "viewer" ? { readOnly: true } : {}),
       ...(options.signal ? { signal: options.signal } : {}),
       onDiagnostic: diagnostic,
     });
@@ -276,7 +321,10 @@ export async function runEditor<Model>(
     options.signal?.addEventListener("abort", interrupt, { once: true });
 
     const readAppAsset = createAppAssetReader(hostContext);
-    server = createEditorMcpServer(options.editor, session, { readAppAsset });
+    server =
+      options.mode === "viewer"
+        ? createViewerMcpServer(options.definition, session, { readAppAsset })
+        : createEditorMcpServer(options.definition, session, { readAppAsset });
     channel = await hostContext.openChannel(IPAB_MCP_CHANNEL_NAME, {
       ...(options.metadata !== undefined ? { metadata: options.metadata } : {}),
       ...(options.signal ? { signal: options.signal } : {}),
@@ -396,4 +444,48 @@ export async function runEditor<Model>(
     }
     throw error;
   }
+}
+
+/** Standard read-only Viewer lifecycle over the zero-port ipab.mcp channel. */
+export async function runViewer<Model>(
+  options: RunViewerOptions<Model>,
+): Promise<ViewerSessionOutcome> {
+  const outcome = await runOpenLifecycle({
+    definition: options.viewer,
+    mode: "viewer",
+    ...(options.bundleCid !== undefined
+      ? { bundleCid: options.bundleCid }
+      : {}),
+    ...(options.argv !== undefined ? { argv: options.argv } : {}),
+    ...(options.context !== undefined ? { context: options.context } : {}),
+    ...(options.metadata !== undefined ? { metadata: options.metadata } : {}),
+    ...(options.signal !== undefined ? { signal: options.signal } : {}),
+    ...(options.onDiagnostic !== undefined
+      ? { onDiagnostic: options.onDiagnostic }
+      : {}),
+  });
+  if (outcome.status === "closed") {
+    return { status: "closed", bundleCid: outcome.bundleCid };
+  }
+  return { status: "aborted" };
+}
+
+/** Standard explicit-result Editor lifecycle over the zero-port ipab.mcp channel. */
+export async function runEditor<Model>(
+  options: RunEditorOptions<Model>,
+): Promise<OpenSessionOutcome> {
+  return runOpenLifecycle({
+    definition: options.editor,
+    mode: "editor",
+    ...(options.bundleCid !== undefined
+      ? { bundleCid: options.bundleCid }
+      : {}),
+    ...(options.argv !== undefined ? { argv: options.argv } : {}),
+    ...(options.context !== undefined ? { context: options.context } : {}),
+    ...(options.metadata !== undefined ? { metadata: options.metadata } : {}),
+    ...(options.signal !== undefined ? { signal: options.signal } : {}),
+    ...(options.onDiagnostic !== undefined
+      ? { onDiagnostic: options.onDiagnostic }
+      : {}),
+  });
 }

@@ -19,12 +19,12 @@ import {
   IPAB_MCP_CHANNEL_NAME,
   MCP_APPS_MIME_TYPE,
 } from "@ipab/mcp-apps-sdk";
-import { runEditor, type OpenHostContext } from "@ipab/open-sdk";
+import { runViewer, type OpenHostContext } from "@ipab/open-sdk/viewer";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { describe, expect, test } from "vitest";
 import {
   MCP_VIEWER_ASSET_PATH,
-  testcaseEditor,
+  testcaseViewer,
   VIEWER_RESOURCE_URI,
 } from "../src/server/app.js";
 
@@ -261,9 +261,9 @@ describe("built read-only case App CAR", { tags: ["release-e2e"] }, () => {
         },
       };
 
-      const running = runEditor({
+      const running = runViewer({
         context: hostContext,
-        editor: testcaseEditor,
+        viewer: testcaseViewer,
         argv: [caseLoaded.rootCid, "--no-open"],
       });
 
@@ -280,7 +280,6 @@ describe("built read-only case App CAR", { tags: ["release-e2e"] }, () => {
           "read_testcase",
           "session_state",
           "close",
-          "session_suspend",
         ]);
 
         const shown = await client.callTool({

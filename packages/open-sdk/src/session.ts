@@ -49,6 +49,32 @@ export type OpenSaveResult =
       readonly revision: number;
     };
 
+/** Terminal outcome of a read-only Viewer session. */
+export type ViewerSessionOutcome =
+  | {
+      readonly status: "closed";
+      /** The original immutable input Bundle CID submitted on close. */
+      readonly bundleCid: string;
+    }
+  | {
+      /** Aborted via SIGINT/SIGTERM, AbortSignal, or fatal error; no outputCid submitted. */
+      readonly status: "aborted";
+    };
+
+/** Minimal read-only bundle identity exposed to Viewer Views. */
+export interface ViewerBundleInfo {
+  readonly cid: string;
+  readonly typeCid: string;
+  readonly title?: string;
+  readonly description?: string;
+}
+
+/** Read-only session metadata exposed to Viewer Views (excludes dirty, confirmedCid, and pendingDraft). */
+export interface ViewerSessionMeta {
+  readonly status: OpenSessionStatus;
+  readonly bundle: ViewerBundleInfo;
+}
+
 /** Terminal outcome of an Open session. */
 export type OpenSessionOutcome =
   | {

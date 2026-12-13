@@ -30,14 +30,18 @@ export interface OpenOperationOptions {
   readonly signal?: AbortSignal;
 }
 
-/** 1. Codec: bidirectional conversion between a DAG Bundle and an in-memory Model. */
-export interface BundleCodec<Model> {
+/** 1. Read-only Codec: one-way conversion from a DAG Bundle to an in-memory Model. */
+export interface ViewerCodec<Model> {
   /** Exact Bundle Type Schema definition (used for exact matching and supportedTypes). */
   readonly type: BundleTypeDefinition;
   load(
     bundle: OpenBundleReader,
     ctx: { readonly signal?: AbortSignal },
   ): Promise<Model> | Model;
+}
+
+/** 1b. Bidirectional Codec: extends ViewerCodec with optional save serialization. */
+export interface BundleCodec<Model> extends ViewerCodec<Model> {
   /** Omit for read-only formats. */
   save?(
     model: Readonly<Model>,
@@ -45,8 +49,8 @@ export interface BundleCodec<Model> {
   ): Promise<OpenFilePatch> | OpenFilePatch;
 }
 
-/** 2. Query: read-only content slice / projection (never mutates Model; available in read-only sessions). */
-export interface EditorQuery<Model, Input = unknown, Output = unknown> {
+/** 2. Query: read-only content slice / projection (never mutates Model; available in Viewer and Editor sessions). */
+export interface ViewerQuery<Model, Input = unknown, Output = unknown> {
   readonly description: string;
   readonly input: SchemaParser<Input>;
   /** Optional interactive view URI to open in an MCP Host. */
@@ -58,7 +62,14 @@ export interface EditorQuery<Model, Input = unknown, Output = unknown> {
   ): Promise<Output> | Output;
 }
 
-/** 3. Operator: pure write state transition Prev -> Next (only exposed in writable sessions). */
+/** Editor Query: isomorphic to ViewerQuery. */
+export type EditorQuery<Model, Input = unknown, Output = unknown> = ViewerQuery<
+  Model,
+  Input,
+  Output
+>;
+
+/** 3. Operator: pure write state transition Prev -> Next (only exposed in writable Editor sessions). */
 export interface EditorOperator<Model, Input = unknown> {
   readonly description: string;
   readonly input: SchemaParser<Input>;
@@ -70,12 +81,29 @@ export interface EditorOperator<Model, Input = unknown> {
 }
 
 /** 4. View declaration (Node side): declares an offline self-contained frontend entry asset. */
-export interface EditorViewDeclaration {
+export interface ViewerViewDeclaration {
   readonly resourceUri: `ui://${string}`;
   readonly name: string;
   readonly description?: string;
-  /** Path inside the App Bundle to the self-contained HTML entry (e.g. "resources/mcp/editor.html"). */
+  /** Path inside the App Bundle to the self-contained HTML entry (e.g. "resources/mcp/viewer.html"). */
   readonly entry: string;
+}
+
+export type EditorViewDeclaration = ViewerViewDeclaration;
+
+/** Minimal read-only Viewer definition. */
+export interface ViewerDefinition<Model> {
+  readonly name: string;
+  readonly version: string;
+  /** In-memory model runtime validator. */
+  readonly model: SchemaParser<Model>;
+  /** One or more exact read-only Bundle codecs sharing the same in-memory Model. */
+  readonly codecs: readonly [ViewerCodec<Model>, ...ViewerCodec<Model>[]];
+  /** Read-only queries / projections (registered with readOnlyHint: true). */
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  readonly queries?: Readonly<Record<string, ViewerQuery<Model, any, any>>>;
+  /** Optional interactive views (omit for headless / agent-only viewers). */
+  readonly views?: readonly ViewerViewDeclaration[];
 }
 
 /** Minimal Editor definition. */
@@ -122,6 +150,141 @@ function validateUiResourceUri(uri: string): void {
       `Invalid view resourceUri "${uri}": must include a non-empty host/path after "ui://"`,
     );
   }
+}
+
+function validateViews(
+  views: readonly ViewerViewDeclaration[] | undefined,
+  label: "Viewer" | "Editor",
+): {
+  readonly viewUris: Set<string>;
+  readonly frozenViews: readonly ViewerViewDeclaration[];
+} {
+  const viewNames = new Set<string>();
+  const viewUris = new Set<string>();
+  const frozenViews: ViewerViewDeclaration[] = [];
+
+  if (views) {
+    for (const view of views) {
+      if (!view.name.trim()) {
+        throw new Error(`${label} view name must not be empty`);
+      }
+      if (!view.entry.trim()) {
+        throw new Error(`${label} view "${view.name}" entry must not be empty`);
+      }
+      validateUiResourceUri(view.resourceUri);
+      if (viewNames.has(view.name)) {
+        throw new Error(
+          `Duplicate ${label.toLowerCase()} view name: ${view.name}`,
+        );
+      }
+      if (viewUris.has(view.resourceUri)) {
+        throw new Error(
+          `Duplicate ${label.toLowerCase()} view resourceUri: ${view.resourceUri}`,
+        );
+      }
+      viewNames.add(view.name);
+      viewUris.add(view.resourceUri);
+      frozenViews.push(Object.freeze({ ...view }));
+    }
+  }
+
+  return { viewUris, frozenViews };
+}
+
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+type AnyViewerQuery<Model> = ViewerQuery<Model, any, any>;
+
+function validateQueries<Model>(
+  queries: Readonly<Record<string, AnyViewerQuery<Model>>> | undefined,
+  viewUris: ReadonlySet<string>,
+  label: "Viewer" | "Editor",
+): {
+  readonly usedToolNames: Set<string>;
+  readonly frozenQueries: Readonly<Record<string, AnyViewerQuery<Model>>>;
+} {
+  const usedToolNames = new Set<string>();
+  const frozenQueries: Record<string, AnyViewerQuery<Model>> = {};
+  if (queries) {
+    const queryEntries = Object.entries(queries) as [
+      string,
+      ViewerQuery<Model>,
+    ][];
+    for (const [name, query] of queryEntries) {
+      if (!name.trim()) {
+        throw new Error(`${label} query name must not be empty`);
+      }
+      if (RESERVED_TOOL_NAMES.has(name)) {
+        throw new Error(
+          `${label} query name "${name}" is reserved by open-sdk`,
+        );
+      }
+      if (query.viewUri !== undefined) {
+        validateUiResourceUri(query.viewUri);
+        if (!viewUris.has(query.viewUri)) {
+          throw new Error(
+            `${label} query "${name}" references undeclared viewUri: ${query.viewUri}`,
+          );
+        }
+      }
+      usedToolNames.add(name);
+      frozenQueries[name] = Object.freeze({ ...query });
+    }
+  }
+  return { usedToolNames, frozenQueries };
+}
+
+export function defineViewer<
+  Model,
+  QueryInputs extends Readonly<Record<string, unknown>> = Record<never, never>,
+>(definition: {
+  readonly name: string;
+  readonly version: string;
+  readonly model: SchemaParser<Model>;
+  readonly codecs: readonly [
+    ViewerCodec<NoInfer<Model>>,
+    ...ViewerCodec<NoInfer<Model>>[],
+  ];
+  readonly queries?: {
+    readonly [K in keyof QueryInputs]: ViewerQuery<
+      NoInfer<Model>,
+      QueryInputs[K],
+      unknown
+    >;
+  };
+  readonly views?: readonly ViewerViewDeclaration[];
+}): ViewerDefinition<Model> {
+  if (!definition.name.trim()) {
+    throw new Error("Viewer name must not be empty");
+  }
+  if (!definition.version.trim()) {
+    throw new Error("Viewer version must not be empty");
+  }
+  if (definition.codecs.length === 0) {
+    throw new Error("Viewer must declare at least one codec");
+  }
+
+  const frozenCodecs = definition.codecs.map((codec) =>
+    Object.freeze({
+      type: structuredClone(codec.type),
+      load: codec.load.bind(codec),
+    }),
+  ) as unknown as readonly [ViewerCodec<Model>, ...ViewerCodec<Model>[]];
+
+  const { viewUris, frozenViews } = validateViews(definition.views, "Viewer");
+  const { frozenQueries } = validateQueries(
+    definition.queries,
+    viewUris,
+    "Viewer",
+  );
+
+  return Object.freeze({
+    name: definition.name,
+    version: definition.version,
+    model: definition.model,
+    codecs: Object.freeze(frozenCodecs),
+    ...(definition.queries ? { queries: Object.freeze(frozenQueries) } : {}),
+    ...(definition.views ? { views: Object.freeze(frozenViews) } : {}),
+  });
 }
 
 export function defineEditor<
@@ -172,60 +335,12 @@ export function defineEditor<
     }),
   ) as unknown as readonly [BundleCodec<Model>, ...BundleCodec<Model>[]];
 
-  const viewNames = new Set<string>();
-  const viewUris = new Set<string>();
-  const frozenViews: EditorViewDeclaration[] = [];
-
-  if (definition.views) {
-    for (const view of definition.views) {
-      if (!view.name.trim()) {
-        throw new Error("Editor view name must not be empty");
-      }
-      if (!view.entry.trim()) {
-        throw new Error(`Editor view "${view.name}" entry must not be empty`);
-      }
-      validateUiResourceUri(view.resourceUri);
-      if (viewNames.has(view.name)) {
-        throw new Error(`Duplicate editor view name: ${view.name}`);
-      }
-      if (viewUris.has(view.resourceUri)) {
-        throw new Error(
-          `Duplicate editor view resourceUri: ${view.resourceUri}`,
-        );
-      }
-      viewNames.add(view.name);
-      viewUris.add(view.resourceUri);
-      frozenViews.push(Object.freeze({ ...view }));
-    }
-  }
-
-  const usedToolNames = new Set<string>();
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const frozenQueries: Record<string, EditorQuery<Model, any, any>> = {};
-  if (definition.queries) {
-    const queryEntries = Object.entries(definition.queries) as [
-      string,
-      EditorQuery<Model>,
-    ][];
-    for (const [name, query] of queryEntries) {
-      if (!name.trim()) {
-        throw new Error("Editor query name must not be empty");
-      }
-      if (RESERVED_TOOL_NAMES.has(name)) {
-        throw new Error(`Editor query name "${name}" is reserved by open-sdk`);
-      }
-      if (query.viewUri !== undefined) {
-        validateUiResourceUri(query.viewUri);
-        if (!viewUris.has(query.viewUri)) {
-          throw new Error(
-            `Editor query "${name}" references undeclared viewUri: ${query.viewUri}`,
-          );
-        }
-      }
-      usedToolNames.add(name);
-      frozenQueries[name] = Object.freeze({ ...query });
-    }
-  }
+  const { viewUris, frozenViews } = validateViews(definition.views, "Editor");
+  const { usedToolNames, frozenQueries } = validateQueries(
+    definition.queries,
+    viewUris,
+    "Editor",
+  );
 
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const frozenOperators: Record<string, EditorOperator<Model, any>> = {};
@@ -271,13 +386,13 @@ export interface SupportedOpenType {
   readonly type: BundleType;
 }
 
-/** Derive exact Bundle Type CIDs from an EditorDefinition for prepareApp and session dispatch. */
+/** Derive exact Bundle Type CIDs from a ViewerDefinition or EditorDefinition for prepareApp and session dispatch. */
 export async function supportedTypes<Model>(
-  editor: EditorDefinition<Model>,
+  definition: Pick<ViewerDefinition<Model>, "codecs">,
 ): Promise<readonly SupportedOpenType[]> {
   const seen = new Set<string>();
   const result: SupportedOpenType[] = [];
-  for (const codec of editor.codecs) {
+  for (const codec of definition.codecs) {
     const schema = await encodeSchema(codec.type);
     const typeCid = schema.cid.toString();
     if (seen.has(typeCid)) {

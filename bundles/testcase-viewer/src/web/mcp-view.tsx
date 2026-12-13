@@ -42,13 +42,16 @@ export function extractCaseSnapshot(
     : payload;
   if (isCaseViewData(source["model"])) {
     const meta = isRecord(source["meta"]) ? source["meta"] : undefined;
+    const metaBundle = isRecord(meta?.["bundle"]) ? meta["bundle"] : undefined;
     const bundle = isRecord(source["bundle"]) ? source["bundle"] : undefined;
     const bundleCid =
-      typeof meta?.["confirmedCid"] === "string"
-        ? meta["confirmedCid"]
-        : typeof bundle?.["cid"] === "string"
-          ? bundle["cid"]
-          : "";
+      typeof metaBundle?.["cid"] === "string"
+        ? metaBundle["cid"]
+        : typeof meta?.["confirmedCid"] === "string"
+          ? meta["confirmedCid"]
+          : typeof bundle?.["cid"] === "string"
+            ? bundle["cid"]
+            : "";
     const revision =
       typeof meta?.["revision"] === "number"
         ? meta["revision"]

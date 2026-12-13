@@ -1,11 +1,106 @@
 # @ipab/open-sdk
 
 Layer 2 IPAB Open document domain framework built on `@ipab/app-sdk` (Layer 0)
-and `@ipab/mcp-apps-sdk` (Layer 1). Open Editors communicate exclusively over
-the zero-port `ipab.mcp` channel (`context.openChannel("ipab.mcp")`) with no
-local HTTP listener and no `stdout` descriptor protocol.
+and `@ipab/mcp-apps-sdk` (Layer 1). Open Viewers and Editors communicate
+exclusively over the zero-port `ipab.mcp` channel
+(`context.openChannel("ipab.mcp")`) with no local HTTP listener and no `stdout`
+descriptor protocol.
 
-## Author model: `Codec + Query + Operator + View`
+## Two-tier single-package architecture: Viewer / Editor
+
+`@ipab/open-sdk` exposes two explicit subpath tiers in one package so read-only
+Viewers and writable Editors stay cleanly separated at both the type and runtime
+levels while sharing the underlying `ipab.mcp` channel, draining, and MCP Apps
+handshake:
+
+| Subpath                        | Side    | Purpose                                                                                                                                                                                                                                                                                                                      |
+| ------------------------------ | ------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `@ipab/open-sdk/viewer`        | Node    | Read-only Viewer API: `ViewerCodec` (`{ type, load }` only), `ViewerQuery`, `ViewerViewDeclaration`, `ViewerDefinition`, `ViewerSessionOutcome`, `defineViewer`, `runViewer`, `supportedTypes`, `readOpenFile`. Never registers `save`, `operators`, `session_suspend`, or draft tools; `close` submits `inputCid` directly. |
+| `@ipab/open-sdk/viewer/view`   | Browser | Read-only Viewer runtime: `ViewerSessionMeta` (`{ status, bundle }` only, no `dirty`/`confirmedCid`/`pendingDraft`), `ViewerViewState`, `ViewerViewRuntime` (`{ current, subscribe, query, close }` only, no `apply`/`save`), `ViewerViewMount`, `bootViewerView`.                                                           |
+| `@ipab/open-sdk/editor`        | Node    | Writable Editor API: `BundleCodec` (extends `ViewerCodec`), `EditorQuery`, `EditorOperator`, `EditorViewDeclaration`, `EditorDefinition`, `OpenSaveResult`, `OpenSessionOutcome`, `defineEditor`, `runEditor`, `supportedTypes`, `readOpenFile`, plus `createOpenSession` / `createHostStorage`.                             |
+| `@ipab/open-sdk/editor/view`   | Browser | Writable Editor runtime: `OpenSessionMeta`, `OpenSessionViewState`, `EditorViewRuntime` (extends `ViewerViewRuntime` with `apply` and `save`), `EditorViewMount`, `bootEditorView`, `subscribeOpenSessionUpdates`.                                                                                                           |
+| `@ipab/open-sdk` (`.`)         | Node    | Combined root entrypoint exporting both Viewer and Editor Node APIs.                                                                                                                                                                                                                                                         |
+| `@ipab/open-sdk/mcp-apps/view` | Browser | Combined browser entrypoint exporting both `bootViewerView` and `bootEditorView`.                                                                                                                                                                                                                                            |
+
+### Read-only Viewer quick start (`@ipab/open-sdk/viewer` & `@ipab/open-sdk/viewer/view`)
+
+```ts
+import { z } from "zod";
+import {
+  defineViewer,
+  readOpenFile,
+  runViewer,
+  supportedTypes,
+} from "@ipab/open-sdk/viewer";
+
+const docModel = z.object({ title: z.string() }).strict();
+
+export const docViewer = defineViewer({
+  name: "example-viewer",
+  version: "0.1.0",
+  model: docModel,
+  codecs: [
+    {
+      type: { contentType: "application/json" },
+      async load(bundle, { signal }) {
+        const bytes = await readOpenFile(
+          await bundle.readFile(bundle.manifest.entry, { signal }),
+          1024 * 1024,
+          signal,
+        );
+        return docModel.parse(
+          JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes)),
+        );
+      },
+    },
+  ],
+  queries: {
+    read_doc: {
+      description: "Read document summary",
+      input: z.object({}).strict(),
+      viewUri: "ui://example/viewer.html",
+      execute: (model) => ({ title: model.title }),
+    },
+  },
+  views: [
+    {
+      name: "viewer",
+      resourceUri: "ui://example/viewer.html",
+      entry: "resources/mcp/viewer.html",
+    },
+  ],
+});
+
+// await supportedTypes(docViewer);
+const outcome = await runViewer({ viewer: docViewer });
+```
+
+```ts
+import {
+  bootViewerView,
+  type ViewerViewMount,
+} from "@ipab/open-sdk/viewer/view";
+
+const mountViewer: ViewerViewMount<{ title: string }> = (
+  container,
+  runtime,
+) => {
+  const render = () => {
+    const { model, meta } = runtime.current;
+    container.textContent = `${model.title} (${meta.bundle.cid}, ${meta.status})`;
+  };
+  render();
+  return runtime.subscribe(render);
+};
+
+await bootViewerView({
+  appInfo: { name: "example-viewer", version: "0.1.0" },
+  container: document.getElementById("app")!,
+  mount: mountViewer,
+});
+```
+
+## Editor author model: `Codec + Query + Operator + View`
 
 ```ts
 import { z } from "zod";

@@ -1,17 +1,17 @@
 import { parseData } from "@ipab/bundle/data";
 import {
-  defineEditor,
+  defineViewer,
   readOpenFile,
-  type BundleCodec,
-  type EditorQuery,
   type SchemaParser,
-} from "@ipab/open-sdk";
+  type ViewerCodec,
+  type ViewerQuery,
+} from "@ipab/open-sdk/viewer";
 import { testcaseType } from "@ipab/testlab/case";
 import { z } from "zod";
 import type { CaseViewData } from "../shared/model.js";
 import { prepareCase } from "./prepare.js";
 
-export { supportedTypes } from "@ipab/open-sdk";
+export { supportedTypes } from "@ipab/open-sdk/viewer";
 
 export const VIEWER_RESOURCE_URI = "ui://ipab-testcase-viewer/viewer" as const;
 export const MCP_VIEWER_ASSET_PATH = "resources/mcp/viewer.html" as const;
@@ -81,7 +81,7 @@ export const caseViewDataModel: SchemaParser<CaseViewData> = {
 
 const emptyInputSchema = z.object({}).strict();
 
-export const testcaseCodec: BundleCodec<CaseViewData> = {
+export const testcaseCodec: ViewerCodec<CaseViewData> = {
   type: testcaseType,
   async load(bundle, { signal }) {
     const activeSignal = signal ?? new AbortController().signal;
@@ -151,7 +151,7 @@ export function summarizeCase(
   return { text, structuredContent };
 }
 
-export const showTestcaseQuery: EditorQuery<
+export const showTestcaseQuery: ViewerQuery<
   CaseViewData,
   Record<string, never>,
   Record<string, unknown>
@@ -166,7 +166,7 @@ export const showTestcaseQuery: EditorQuery<
   },
 };
 
-export const readTestcaseQuery: EditorQuery<
+export const readTestcaseQuery: ViewerQuery<
   CaseViewData,
   Record<string, never>,
   CaseViewData
@@ -180,7 +180,7 @@ export const readTestcaseQuery: EditorQuery<
   }),
 };
 
-export const testcaseEditor = defineEditor<CaseViewData>({
+export const testcaseViewer = defineViewer<CaseViewData>({
   name: "ipab-testcase-viewer",
   version: "0.0.0",
   model: caseViewDataModel,

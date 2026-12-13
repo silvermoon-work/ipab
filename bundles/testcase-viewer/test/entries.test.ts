@@ -1,11 +1,11 @@
 import { afterEach, describe, expect, test, vi } from "vitest";
-import { runEditor } from "@ipab/open-sdk";
+import { runViewer } from "@ipab/open-sdk/viewer";
 
-vi.mock("@ipab/open-sdk", async (importOriginal) => {
+vi.mock("@ipab/open-sdk/viewer", async (importOriginal) => {
   const actual = await importOriginal<Record<string, unknown>>();
   return {
     ...actual,
-    runEditor: vi.fn(),
+    runViewer: vi.fn(),
   };
 });
 
@@ -17,24 +17,23 @@ afterEach(() => {
 });
 
 describe("single-track MCP App entry point", { tags: ["mock"] }, () => {
-  test("starts runEditor with testcaseEditor", async () => {
+  test("starts runViewer with testcaseViewer", async () => {
     vi.resetModules();
-    vi.mocked(runEditor).mockResolvedValue({
+    vi.mocked(runViewer).mockResolvedValue({
       status: "closed",
       bundleCid: "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi",
-      revision: 0,
     });
-    const { testcaseEditor } = await import("../src/server/app.js");
+    const { testcaseViewer } = await import("../src/server/app.js");
     await import("../src/server/main.js");
-    expect(runEditor).toHaveBeenCalledWith({
-      editor: testcaseEditor,
+    expect(runViewer).toHaveBeenCalledWith({
+      viewer: testcaseViewer,
     });
   });
 
   test("surfaces startup failures and sets exitCode to 1", async () => {
     vi.resetModules();
     const error = vi.spyOn(console, "error").mockImplementation(() => {});
-    vi.mocked(runEditor).mockRejectedValue(new Error("Missing bundle CID"));
+    vi.mocked(runViewer).mockRejectedValue(new Error("Missing bundle CID"));
     await import("../src/server/main.js");
     await vi.waitFor(() => {
       expect(process.exitCode).toBe(1);

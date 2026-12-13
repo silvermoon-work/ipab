@@ -1,0 +1,252 @@
+// @vitest-environment jsdom
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  expectTypeOf,
+  it,
+  vi,
+} from "vitest";
+import * as editorViewEntry from "../src/editor/view.js";
+import type { EditorViewRuntime } from "../src/editor/view.js";
+import * as mcpAppsViewEntry from "../src/mcp-apps/view.js";
+import {
+  bootViewerView,
+  type ViewerSessionMeta,
+  type ViewerViewMount,
+  type ViewerViewRuntime,
+  type ViewerViewState,
+} from "../src/viewer/view.js";
+import * as viewerViewEntry from "../src/viewer/view.js";
+
+interface JsdomDocument {
+  readonly visibilityState: string;
+  addEventListener(type: "visibilitychange", listener: () => void): void;
+  removeEventListener(type: "visibilitychange", listener: () => void): void;
+}
+
+interface JsdomWindow {
+  readonly parent: {
+    postMessage(message: unknown, targetOrigin?: unknown): void;
+  };
+  addEventListener(type: "message", listener: (event: unknown) => void): void;
+  removeEventListener(
+    type: "message",
+    listener: (event: unknown) => void,
+  ): void;
+  dispatchEvent(event: Event): boolean;
+}
+
+const domGlobals = globalThis as unknown as {
+  readonly window: JsdomWindow;
+  readonly document: JsdomDocument;
+  readonly MessageEvent: new (
+    type: string,
+    init: { data: unknown; source?: unknown },
+  ) => Event;
+};
+
+interface SentMessage {
+  readonly message: Record<string, unknown>;
+}
+
+function setupHostHarness() {
+  const sent: SentMessage[] = [];
+  vi.spyOn(domGlobals.window.parent, "postMessage").mockImplementation(
+    (message: unknown) => {
+      sent.push({ message: message as Record<string, unknown> });
+    },
+  );
+
+  function sendFromHost(
+    data: unknown,
+    source: unknown = domGlobals.window.parent,
+  ) {
+    domGlobals.window.dispatchEvent(
+      new domGlobals.MessageEvent("message", { data, source }),
+    );
+  }
+
+  function lastSent(): Record<string, unknown> {
+    const entry = sent[sent.length - 1];
+    if (!entry) throw new Error("No messages sent");
+    return entry.message;
+  }
+
+  return { sent, sendFromHost, lastSent };
+}
+
+beforeEach(() => {
+  Object.defineProperty(domGlobals.document, "visibilityState", {
+    configurable: true,
+    value: "visible",
+  });
+});
+
+afterEach(() => {
+  vi.restoreAllMocks();
+});
+
+describe(
+  "@ipab/open-sdk/viewer/view & bootViewerView",
+  { tags: ["unit"] },
+  () => {
+    it("exports bootViewerView from ./viewer/view and ./mcp-apps/view without editor write APIs in ./viewer/view", () => {
+      expect(typeof viewerViewEntry.bootViewerView).toBe("function");
+      expect("bootEditorView" in viewerViewEntry).toBe(false);
+      expect("subscribeOpenSessionUpdates" in viewerViewEntry).toBe(false);
+
+      expect(typeof editorViewEntry.bootEditorView).toBe("function");
+      expect(typeof editorViewEntry.subscribeOpenSessionUpdates).toBe(
+        "function",
+      );
+
+      expect(typeof mcpAppsViewEntry.bootViewerView).toBe("function");
+      expect(typeof mcpAppsViewEntry.bootEditorView).toBe("function");
+    });
+
+    it("narrows ViewerViewRuntime strictly to { current, subscribe, query, close } and ViewerSessionMeta to { status, bundle }", async () => {
+      type Model = { readonly title: string };
+
+      // Static type boundaries
+      expectTypeOf<keyof ViewerViewRuntime<Model>>().toEqualTypeOf<
+        "current" | "subscribe" | "query" | "close"
+      >();
+      expectTypeOf<keyof ViewerSessionMeta>().toEqualTypeOf<
+        "status" | "bundle"
+      >();
+      expectTypeOf<EditorViewRuntime<Model>>().toMatchTypeOf<{
+        apply: (operator: string, input: unknown) => Promise<unknown>;
+        save: (options?: { readonly expectCid?: string }) => Promise<unknown>;
+      }>();
+
+      const harness = setupHostHarness();
+      const container = { textContent: null as string | null };
+      let capturedRuntime: ViewerViewRuntime<Model> | undefined;
+      const observed: ViewerViewState<Model>[] = [];
+      const cleanup = vi.fn();
+
+      const mount: ViewerViewMount<Model> = (el, runtime) => {
+        capturedRuntime = runtime;
+        el.textContent = `${runtime.current.model.title}:${runtime.current.meta.bundle.cid}`;
+        const unsub = runtime.subscribe((next) => {
+          observed.push(next);
+          el.textContent = `${next.model.title}:${next.meta.status}`;
+        });
+        return () => {
+          unsub();
+          cleanup();
+        };
+      };
+
+      const booting = bootViewerView<Model>({
+        appInfo: { name: "doc-viewer", version: "1.0.0" },
+        container,
+        mount,
+      });
+
+      // Complete ui/initialize handshake
+      const initReq = harness.lastSent();
+      expect(initReq["method"]).toBe("ui/initialize");
+      harness.sendFromHost({
+        jsonrpc: "2.0",
+        id: initReq["id"],
+        result: {
+          hostContext: { theme: "light" },
+          hostCapabilities: {},
+        },
+      });
+
+      // Wait for session_state request
+      await vi.waitFor(() => {
+        expect(harness.lastSent()["method"]).toBe("tools/call");
+      });
+      const stateReq = harness.lastSent();
+      expect((stateReq["params"] as { name: string }).name).toBe(
+        "session_state",
+      );
+      harness.sendFromHost({
+        jsonrpc: "2.0",
+        id: stateReq["id"],
+        result: {
+          structuredContent: {
+            model: { title: "Read-Only Doc" },
+            meta: {
+              status: "open",
+              bundle: {
+                cid: "bafyviewerdoc",
+                typeCid: "bafytypecid",
+                title: "Doc Title",
+              },
+            },
+          },
+        },
+      });
+
+      const handle = await booting;
+      expect(capturedRuntime).toBeDefined();
+      const runtime = capturedRuntime!;
+
+      // Runtime key boundary: strictly no apply or save
+      expect(Object.keys(runtime).sort()).toEqual([
+        "close",
+        "current",
+        "query",
+        "subscribe",
+      ]);
+      expect("apply" in runtime).toBe(false);
+      expect("save" in runtime).toBe(false);
+
+      // Meta key boundary: strictly { status, bundle }
+      expect(runtime.current).toEqual({
+        model: { title: "Read-Only Doc" },
+        meta: {
+          status: "open",
+          bundle: {
+            cid: "bafyviewerdoc",
+            typeCid: "bafytypecid",
+            title: "Doc Title",
+          },
+        },
+      });
+      expect("dirty" in runtime.current.meta).toBe(false);
+      expect("confirmedCid" in runtime.current.meta).toBe(false);
+      expect("pendingDraft" in runtime.current.meta).toBe(false);
+      expect(container.textContent).toBe("Read-Only Doc:bafyviewerdoc");
+
+      // Query works through narrowed runtime
+      const queryPromise = runtime.query<{ readonly ok: boolean }>(
+        "read_doc",
+        {},
+      );
+      const queryReq = harness.lastSent();
+      expect((queryReq["params"] as { name: string }).name).toBe("read_doc");
+      harness.sendFromHost({
+        jsonrpc: "2.0",
+        id: queryReq["id"],
+        result: { structuredContent: { ok: true } },
+      });
+      await expect(queryPromise).resolves.toEqual({ ok: true });
+
+      // Close updates narrowed status to closed
+      const closePromise = runtime.close();
+      const closeReq = harness.lastSent();
+      expect((closeReq["params"] as { name: string }).name).toBe("close");
+      harness.sendFromHost({
+        jsonrpc: "2.0",
+        id: closeReq["id"],
+        result: {
+          structuredContent: { status: "closed", bundleCid: "bafyviewerdoc" },
+        },
+      });
+      await closePromise;
+      expect(observed).toHaveLength(1);
+      expect(observed[0]!.meta.status).toBe("closed");
+      expect(container.textContent).toBe("Read-Only Doc:closed");
+
+      handle.dispose();
+      expect(cleanup).toHaveBeenCalledTimes(1);
+    });
+  },
+);

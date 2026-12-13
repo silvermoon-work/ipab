@@ -8,7 +8,7 @@ import {
   type OpenStorage,
 } from "@ipab/open-sdk";
 import {
-  createEditorMcpServer,
+  createViewerMcpServer,
   MCP_APPS_MIME_TYPE,
   type CreateMcpAppServerOptions,
 } from "@ipab/open-sdk/mcp-apps";
@@ -19,8 +19,9 @@ import { describe, expect, test, vi } from "vitest";
 import {
   MCP_VIEWER_ASSET_PATH,
   summarizeCase,
+  supportedTypes,
   testcaseCodec,
-  testcaseEditor,
+  testcaseViewer,
   VIEWER_RESOURCE_URI,
 } from "../src/server/app.js";
 import type { CaseViewData } from "../src/shared/model.js";
@@ -89,7 +90,7 @@ async function connectMcp(
   session: OpenSession<CaseViewData>,
   options?: CreateMcpAppServerOptions,
 ) {
-  const server = createEditorMcpServer(testcaseEditor, session, options);
+  const server = createViewerMcpServer(testcaseViewer, session, options);
   const client = new Client({
     name: "testcase-viewer-mcp-test",
     version: "1.0.0",
@@ -113,13 +114,16 @@ describe(
     tags: ["unit"],
   },
   () => {
-    test("exposes only read-only tools, ui:// viewer resource, and rejects writes", async () => {
+    test("exposes only read-only viewer tools, ui:// viewer resource, and rejects writes", async () => {
       expect("save" in testcaseCodec).toBe(false);
+      const declaredTypes = await supportedTypes(testcaseViewer);
+      expect(declaredTypes).toHaveLength(1);
       const storage = await createMemoryStorage();
       const session = await createOpenSession({
-        editor: testcaseEditor,
+        editor: testcaseViewer,
         bundleCid: SAMPLE_CID,
         storage,
+        readOnly: true,
       });
       expect(session.readOnly).toBe(true);
 
@@ -142,9 +146,9 @@ describe(
           "read_testcase",
           "session_state",
           "close",
-          "session_suspend",
         ]);
         expect(toolNames).not.toContain("save");
+        expect(toolNames).not.toContain("session_suspend");
         expect(toolNames).not.toContain("checkpoint");
         expect(toolNames).not.toContain("finish");
         expect(toolNames).not.toContain("cancel");
@@ -207,12 +211,18 @@ describe(
         expect(state.isError).not.toBe(true);
         expect(state.structuredContent).toMatchObject({
           meta: {
-            readOnly: true,
-            revision: 0,
             status: "open",
-            confirmedCid: SAMPLE_CID,
+            bundle: {
+              cid: SAMPLE_CID,
+            },
           },
         });
+        const meta = (
+          state.structuredContent as { meta: Record<string, unknown> }
+        ).meta;
+        expect("dirty" in meta).toBe(false);
+        expect("confirmedCid" in meta).toBe(false);
+        expect("pendingDraft" in meta).toBe(false);
 
         const resource = await mcp.client.readResource({
           uri: VIEWER_RESOURCE_URI,
@@ -262,9 +272,10 @@ describe(
       emptyNetCase.topology.networks = {};
       const storage = await createMemoryStorage(emptyNetCase);
       const session = await createOpenSession({
-        editor: testcaseEditor,
+        editor: testcaseViewer,
         bundleCid: SAMPLE_CID,
         storage,
+        readOnly: true,
       });
       const mcp = await connectMcp(session);
       try {

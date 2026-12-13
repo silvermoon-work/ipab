@@ -12,6 +12,9 @@ import type {
   OpenSaveResult,
   OpenSessionMeta,
   OpenSessionState,
+  OpenSessionStatus,
+  ViewerBundleInfo,
+  ViewerSessionMeta,
 } from "../session.js";
 
 export {
@@ -59,22 +62,60 @@ export {
   type McpAppWindowLike,
 } from "@ipab/mcp-apps-sdk/view";
 
-export type { OpenSaveResult, OpenSessionMeta };
+export type {
+  OpenSaveResult,
+  OpenSessionMeta,
+  OpenSessionStatus,
+  ViewerBundleInfo,
+  ViewerSessionMeta,
+};
+
+export interface ViewerViewState<Model> {
+  readonly model: Model;
+  readonly meta: ViewerSessionMeta;
+}
 
 export type OpenSessionViewState<Model> = OpenSessionState<Model>;
 
-export interface EditorViewRuntime<Model> {
-  readonly current: OpenSessionViewState<Model>;
-  subscribe(listener: (state: OpenSessionViewState<Model>) => void): () => void;
+/** Minimal structural DOM container type compatible with browser HTMLElement without requiring DOM lib. */
+export interface ViewerViewContainer {
+  textContent: string | null;
+}
+
+export type EditorViewContainer = ViewerViewContainer;
+
+/** Read-only Viewer runtime exposed to Browser Views (strictly excludes apply and save). */
+export interface ViewerViewRuntime<Model, State = ViewerViewState<Model>> {
+  readonly current: State;
+  subscribe(listener: (state: State) => void): () => void;
   query<Output = unknown>(name: string, input?: unknown): Promise<Output>;
-  apply(operator: string, input: unknown): Promise<OpenSessionViewState<Model>>;
-  save(options?: { readonly expectCid?: string }): Promise<OpenSaveResult>;
   close(): Promise<void>;
 }
 
-/** Minimal structural DOM container type compatible with browser HTMLElement without requiring DOM lib. */
-export interface EditorViewContainer {
-  textContent: string | null;
+/** Writable Editor runtime: superset of ViewerViewRuntime adding apply and save. */
+export interface EditorViewRuntime<Model> extends ViewerViewRuntime<
+  Model,
+  OpenSessionViewState<Model>
+> {
+  apply(operator: string, input: unknown): Promise<OpenSessionViewState<Model>>;
+  save(options?: { readonly expectCid?: string }): Promise<OpenSaveResult>;
+}
+
+export type ViewerViewMount<Model, Container = ViewerViewContainer> = (
+  container: Container,
+  runtime: ViewerViewRuntime<Model>,
+) => void | (() => void);
+
+export interface BootViewerViewOptions<Model, Container = ViewerViewContainer> {
+  readonly appInfo: McpAppInfo;
+  readonly container: Container;
+  readonly mount: ViewerViewMount<Model, Container>;
+  readonly window?: McpAppWindowLike;
+  readonly document?: McpAppDocumentLike;
+  readonly targetOrigin?: string;
+  readonly requestTimeoutMs?: number;
+  readonly debounceMs?: number;
+  readonly fallbackPollIntervalMs?: number;
 }
 
 export type EditorViewMount<Model, Container = EditorViewContainer> = (
@@ -818,4 +859,91 @@ export async function bootEditorView<Model, Container = EditorViewContainer>(
       }
     },
   };
+}
+
+function toViewerSessionMeta(rawMeta: unknown): ViewerSessionMeta {
+  const meta = isRecord(rawMeta) ? rawMeta : {};
+  const status = (
+    typeof meta["status"] === "string" ? meta["status"] : "open"
+  ) as OpenSessionStatus;
+  const rawBundle = isRecord(meta["bundle"]) ? meta["bundle"] : undefined;
+  const cid =
+    typeof rawBundle?.["cid"] === "string"
+      ? rawBundle["cid"]
+      : typeof meta["confirmedCid"] === "string"
+        ? meta["confirmedCid"]
+        : "";
+  const typeCid =
+    typeof rawBundle?.["typeCid"] === "string" ? rawBundle["typeCid"] : "";
+  const title =
+    typeof rawBundle?.["title"] === "string" ? rawBundle["title"] : undefined;
+  const description =
+    typeof rawBundle?.["description"] === "string"
+      ? rawBundle["description"]
+      : undefined;
+  return {
+    status,
+    bundle: {
+      cid,
+      typeCid,
+      ...(title !== undefined ? { title } : {}),
+      ...(description !== undefined ? { description } : {}),
+    },
+  };
+}
+
+function toViewerViewState<Model>(
+  state: OpenSessionViewState<Model>,
+): ViewerViewState<Model> {
+  return {
+    model: state.model,
+    meta: toViewerSessionMeta(state.meta),
+  };
+}
+
+/**
+ * Browser entrypoint for read-only Viewer Views: reuses `bootEditorView` handshake and
+ * incremental subscription while exposing a strictly narrowed `ViewerViewRuntime`
+ * (only `current`, `subscribe`, `query`, and `close`).
+ */
+export async function bootViewerView<Model, Container = ViewerViewContainer>(
+  options: BootViewerViewOptions<Model, Container>,
+): Promise<{ dispose(): void }> {
+  return bootEditorView<Model, Container>({
+    appInfo: options.appInfo,
+    container: options.container,
+    ...(options.window ? { window: options.window } : {}),
+    ...(options.document ? { document: options.document } : {}),
+    ...(options.targetOrigin !== undefined
+      ? { targetOrigin: options.targetOrigin }
+      : {}),
+    ...(options.requestTimeoutMs !== undefined
+      ? { requestTimeoutMs: options.requestTimeoutMs }
+      : {}),
+    ...(options.debounceMs !== undefined
+      ? { debounceMs: options.debounceMs }
+      : {}),
+    ...(options.fallbackPollIntervalMs !== undefined
+      ? { fallbackPollIntervalMs: options.fallbackPollIntervalMs }
+      : {}),
+    mount(container, editorRuntime) {
+      const viewerRuntime: ViewerViewRuntime<Model> = {
+        get current() {
+          return toViewerViewState(editorRuntime.current);
+        },
+        subscribe(listener) {
+          return editorRuntime.subscribe((next) => {
+            listener(toViewerViewState(next));
+          });
+        },
+        query<Output = unknown>(name: string, input?: unknown) {
+          return editorRuntime.query<Output>(name, input);
+        },
+        close() {
+          return editorRuntime.close();
+        },
+      };
+      return options.mount(container, viewerRuntime);
+    },
+  });
 }

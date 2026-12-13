@@ -34,25 +34,41 @@ additional business inputs. Registration stays
 App may support several exact types. No extension, version number or similar
 Schema implies compatibility.
 
-App authors declare a minimal **Editor** via
-`defineEditor<Model>({ name, version, model, codecs, queries?, operators?, views? })`
-and run it with `runEditor({ editor })`:
+App authors choose between two explicit tiers in `@ipab/open-sdk`:
 
-- **Codec (`BundleCodec<Model>`)**: declares an exact Bundle type and `load` /
-  optional `save` conversion between a DAG Bundle and the in-memory `Model`.
-  Multiple Codecs in one Editor share the same `Model` validator, never a global
-  mutable model instance. A Codec without `save` is read-only.
-- **Query (`EditorQuery<Model, Input, Output>`)**: read-only content slice or
-  projection `(Model, Input) → Output` (automatically registered as a read-only
-  MCP tool, optionally bound to a `viewUri`).
+- **Read-only Viewer (`@ipab/open-sdk/viewer` + `@ipab/open-sdk/viewer/view`)**:
+  declare a Viewer via
+  `defineViewer<Model>({ name, version, model, codecs, queries?, views? })` and
+  run it with `runViewer({ viewer })`. `ViewerCodec<Model>` exposes only
+  `{ type, load }` (no `save`). `runViewer` reuses the same `ipab.mcp` channel
+  and draining lifecycle, registers only declared `queries`, `session_state`
+  (returning `ViewerSessionMeta = { status, bundle }`), and `close` (directly
+  submitting `inputCid` without `save`, `operators`, `session_suspend`, or draft
+  tools). Browser Views boot via `bootViewerView` and receive a strictly
+  narrowed `ViewerViewRuntime<Model>` (`{ current, subscribe, query, close }`).
+- **Writable Editor (`@ipab/open-sdk/editor` + `@ipab/open-sdk/editor/view`,
+  also re-exported from `@ipab/open-sdk` and `@ipab/open-sdk/mcp-apps/view`)**:
+  declare an Editor via
+  `defineEditor<Model>({ name, version, model, codecs, queries?, operators?, views? })`
+  and run it with `runEditor({ editor })`:
+
+- **Codec (`BundleCodec<Model>` extending `ViewerCodec<Model>`)**: declares an
+  exact Bundle type and `load` / optional `save` conversion between a DAG Bundle
+  and the in-memory `Model`. Multiple Codecs in one Editor share the same
+  `Model` validator, never a global mutable model instance. A Codec without
+  `save` is read-only.
+- **Query (`EditorQuery<Model, Input, Output>` /
+  `ViewerQuery<Model, Input, Output>`)**: read-only content slice or projection
+  `(Model, Input) → Output` (automatically registered as a read-only MCP tool,
+  optionally bound to a `viewUri`).
 - **Operator (`EditorOperator<Model, Input>`)**: pure write state transition
   `(PrevModel, Input) → NextModel` (automatically serialized through the session
   queue and exposed only when the session is writable).
-- **View (`EditorViewDeclaration`)**: declares an offline self-contained `ui://`
-  HTML entry asset inside the App Bundle. In the browser, Views boot via
-  `bootEditorView({ appInfo, container, mount })` from
-  `@ipab/open-sdk/mcp-apps/view` and receive a live `EditorViewRuntime<Model>`
-  with `current`, `subscribe`, `query`, `apply`, `save`, and `close`.
+- **View (`EditorViewDeclaration` / `ViewerViewDeclaration`)**: declares an
+  offline self-contained `ui://` HTML entry asset inside the App Bundle. In the
+  browser, Editor Views boot via `bootEditorView({ appInfo, container, mount })`
+  and receive `EditorViewRuntime<Model>` (superset of `ViewerViewRuntime<Model>`
+  adding `apply` and `save`).
 
 Each Session loads its own isolated `Model`. Duplicate type matches and
 unsupported input are errors. The App's `supportedSchemas` CAR is generated from

@@ -1,10 +1,10 @@
 import type { BundleType } from "@ipab/bundle/data";
 import {
-  defineEditor,
-  type BundleCodec,
-  type EditorQuery,
+  defineViewer,
   type SchemaParser,
-} from "@ipab/open-sdk";
+  type ViewerCodec,
+  type ViewerQuery,
+} from "@ipab/open-sdk/viewer";
 import { z } from "zod";
 import templateSchema from "../../schemas/template.json" with { type: "json" };
 import {
@@ -14,7 +14,7 @@ import {
 } from "../shared/model.js";
 import { loadTemplateBundle } from "./load.js";
 
-export { supportedTypes } from "@ipab/open-sdk";
+export { supportedTypes } from "@ipab/open-sdk/viewer";
 
 export const VIEWER_RESOURCE_URI = "ui://ipab-template-viewer/viewer" as const;
 export const MCP_VIEWER_ASSET_PATH = "resources/mcp/viewer.html" as const;
@@ -32,7 +32,7 @@ export const templateViewDataModel: SchemaParser<TemplateBundleViewData> = {
 
 const emptyInputSchema = z.object({}).strict();
 
-export const templateCodec: BundleCodec<TemplateBundleViewData> = {
+export const templateCodec: ViewerCodec<TemplateBundleViewData> = {
   type: templateBundleType,
   load: (bundle, ctx) => loadTemplateBundle(bundle, ctx),
 };
@@ -68,7 +68,7 @@ export function summarizeTemplate(
   return { text, structuredContent };
 }
 
-export const showTemplateQuery: EditorQuery<
+export const showTemplateQuery: ViewerQuery<
   TemplateBundleViewData,
   Record<string, never>,
   Record<string, unknown>
@@ -87,7 +87,7 @@ export const showTemplateQuery: EditorQuery<
   },
 };
 
-export const readTemplateQuery: EditorQuery<
+export const readTemplateQuery: ViewerQuery<
   TemplateBundleViewData,
   Record<string, never>,
   { readonly model: TemplateBundleViewData }
@@ -98,7 +98,7 @@ export const readTemplateQuery: EditorQuery<
   execute: (model) => ({ model }),
 };
 
-export const templateEditor = defineEditor<TemplateBundleViewData>({
+export const templateViewer = defineViewer<TemplateBundleViewData>({
   name: "ipab-template-viewer",
   version: "0.0.0",
   model: templateViewDataModel,

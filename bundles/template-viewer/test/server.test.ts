@@ -2,30 +2,31 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { encodeSchema } from "@ipab/bundle/data";
 import {
   createOpenSession,
-  runEditor,
   type OpenBundleReader,
   type OpenStorage,
 } from "@ipab/open-sdk";
 import {
-  createEditorMcpServer,
+  createViewerMcpServer,
   MCP_APPS_MIME_TYPE,
 } from "@ipab/open-sdk/mcp-apps";
+import { runViewer } from "@ipab/open-sdk/viewer";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import {
   MCP_VIEWER_ASSET_PATH,
+  supportedTypes,
   templateBundleType,
   templateCodec,
-  templateEditor,
   templateViewDataModel,
+  templateViewer,
   VIEWER_RESOURCE_URI,
 } from "../src/server/app.js";
 
-vi.mock("@ipab/open-sdk", async (importOriginal) => {
+vi.mock("@ipab/open-sdk/viewer", async (importOriginal) => {
   const actual = await importOriginal<Record<string, unknown>>();
   return {
     ...actual,
-    runEditor: vi.fn(),
+    runViewer: vi.fn(),
   };
 });
 
@@ -51,7 +52,7 @@ const exitCode = process.exitCode;
 afterEach(() => {
   process.exitCode = exitCode;
   vi.restoreAllMocks();
-  vi.mocked(runEditor).mockReset();
+  vi.mocked(runViewer).mockReset();
 });
 
 function streamOf(text: string): ReadableStream<Uint8Array> {
@@ -107,24 +108,23 @@ async function createMemoryStorage(): Promise<OpenStorage> {
 }
 
 describe("Template Viewer MCP App startup", { tags: ["mock"] }, () => {
-  it("starts runEditor with templateEditor", async () => {
+  it("starts runViewer with templateViewer", async () => {
     vi.resetModules();
-    vi.mocked(runEditor).mockResolvedValue({
+    vi.mocked(runViewer).mockResolvedValue({
       status: "closed",
       bundleCid: SAMPLE_CID,
-      revision: 0,
     });
     const fresh = await import("../src/server/app.js");
     await import("../src/server/main.js");
-    expect(runEditor).toHaveBeenCalledWith({
-      editor: fresh.templateEditor,
+    expect(runViewer).toHaveBeenCalledWith({
+      viewer: fresh.templateViewer,
     });
   });
 
   it("reports startup errors and exits with code 1", async () => {
     vi.resetModules();
     const diagnostic = vi.spyOn(console, "error").mockImplementation(() => {});
-    vi.mocked(runEditor).mockRejectedValue(new Error("Missing bundle CID"));
+    vi.mocked(runViewer).mockRejectedValue(new Error("Missing bundle CID"));
     await import("../src/server/main.js");
     await vi.waitFor(() => {
       expect(process.exitCode).toBe(1);
@@ -139,16 +139,19 @@ describe(
   "Template Viewer read-only MCP Apps contract",
   { tags: ["unit"] },
   () => {
-    it("exposes read-only tools, ui:// viewer resource, and rejects writes", async () => {
+    it("exposes read-only viewer tools, ui:// viewer resource, and rejects writes", async () => {
       expect("save" in templateCodec).toBe(false);
       expect(() => templateViewDataModel.parse({ invalid: true })).toThrow(
         "Invalid template viewer payload.",
       );
+      const declaredTypes = await supportedTypes(templateViewer);
+      expect(declaredTypes).toHaveLength(1);
       const storage = await createMemoryStorage();
       const session = await createOpenSession({
-        editor: templateEditor,
+        editor: templateViewer,
         bundleCid: SAMPLE_CID,
         storage,
+        readOnly: true,
       });
       expect(session.readOnly).toBe(true);
 
@@ -161,7 +164,7 @@ describe(
         );
       });
 
-      const server = createEditorMcpServer(templateEditor, session, {
+      const server = createViewerMcpServer(templateViewer, session, {
         readAppAsset,
       });
       const client = new Client({
@@ -179,9 +182,9 @@ describe(
           "read_template",
           "session_state",
           "close",
-          "session_suspend",
         ]);
         expect(tools.map((tool) => tool.name)).not.toContain("save");
+        expect(tools.map((tool) => tool.name)).not.toContain("session_suspend");
 
         const { resources } = await client.listResources();
         expect(resources).toEqual([

@@ -60,7 +60,7 @@ async function selectSwarmViaMenu(
 
 async function selectGlobalViewViaMenu(
   container: HTMLElement,
-  viewId: "overview" | "connections" | "storage" | "diagnostics",
+  viewId: "runs" | "overview" | "connections" | "storage" | "diagnostics",
 ): Promise<void> {
   await act(async () => {
     openSwarmProfileMenu(container);
@@ -595,7 +595,7 @@ describe("System Console UI & dual adapters (mock)", { tags: ["mock"] }, () => {
         );
         await Promise.resolve();
       });
-      expect(container.textContent).toContain("IPAB System Console");
+      expect(container.textContent).toContain("IPAB Console");
       expect(container.textContent).toContain("unknown (not estimated)");
 
       // Switch to Sessions, inspect session, inspect log, preview close -> Escape cancel -> preview -> confirm
@@ -1914,7 +1914,7 @@ describe(
       const initialRes = sampleSwarmsResponse({
         items: [localEntry, hubA(1), hubB],
       });
-      vi.mocked(client.swarms).mockResolvedValueOnce(initialRes);
+      vi.mocked(client.swarms).mockResolvedValue(initialRes);
 
       const container = document.createElement("div");
       document.body.appendChild(container);
@@ -1951,19 +1951,27 @@ describe(
         expect(container.textContent).toContain("加载状态中…");
         expect(container.textContent).not.toContain("stale A failure");
 
-        // Resolve reqB -> shows hubB seq=99
+        // Resolve reqB -> shows hubB seq=99 and auto-refreshes hubB in background
         await act(async () => {
           reqB.resolve(
             sampleSwarmsResponse({ items: [localEntry, hubA(1), hubB] }),
           );
           await Promise.resolve();
+          await Promise.resolve();
+          await Promise.resolve();
         });
         expect(container.textContent).toContain("seq=99");
+        expect(client.refresh).toHaveBeenCalledWith({
+          identityKeys: [hubB.identityKey],
+        });
 
         // Scenario 2: A -> B -> A; stale req1 (seq=10) arrives after req3 (seq=20)
         const r1 = createDeferred<SwarmsResponse>();
         const r2 = createDeferred<SwarmsResponse>();
         const r3 = createDeferred<SwarmsResponse>();
+        vi.mocked(client.swarms).mockResolvedValue(
+          sampleSwarmsResponse({ items: [localEntry, hubA(20), hubB] }),
+        );
         vi.mocked(client.swarms)
           .mockReturnValueOnce(r1.promise)
           .mockReturnValueOnce(r2.promise)
@@ -1976,6 +1984,8 @@ describe(
           r3.resolve(
             sampleSwarmsResponse({ items: [localEntry, hubA(20), hubB] }),
           );
+          await Promise.resolve();
+          await Promise.resolve();
           await Promise.resolve();
         });
         expect(container.textContent).toContain("seq=20");
@@ -2009,6 +2019,8 @@ describe(
             sampleSwarmsResponse({ items: [localEntry, hubA(20), hubB] }),
           );
           await Promise.resolve();
+          await Promise.resolve();
+          await Promise.resolve();
         });
         expect(getSwarmProfileTriggerText(container)).toContain("hubB");
 
@@ -2021,6 +2033,64 @@ describe(
         // Even though stale poll omitted hubB, it was discarded so hubB remains selected!
         expect(getSwarmProfileTriggerText(container)).toContain("hubB");
         expect(container.textContent).toContain("seq=99");
+
+        // Scenario 5: stale background auto-refresh on Hub A resolves/rejects after switching to local -> ignored
+        const staleRefreshA = createDeferred<{
+          sampledAt: string;
+          refreshed: number;
+          failed: number;
+          connections: readonly [];
+        }>();
+        vi.mocked(client.refresh).mockReturnValueOnce(staleRefreshA.promise);
+        await selectSwarmViaMenu(container, hubA(20).identityKey);
+        await selectSwarmViaMenu(container, "local:builtin");
+        await act(async () => {
+          staleRefreshA.resolve({
+            sampledAt: "2026-12-08T01:00:09.000Z",
+            refreshed: 1,
+            failed: 0,
+            connections: [],
+          });
+          await Promise.resolve();
+          await Promise.resolve();
+        });
+        expect(getSwarmProfileTriggerText(container)).toContain("local");
+
+        const staleRefreshErr = createDeferred<{
+          sampledAt: string;
+          refreshed: number;
+          failed: number;
+          connections: readonly [];
+        }>();
+        vi.mocked(client.refresh).mockReturnValueOnce(staleRefreshErr.promise);
+        await selectSwarmViaMenu(container, hubA(20).identityKey);
+        await selectSwarmViaMenu(container, "local:builtin");
+        await act(async () => {
+          staleRefreshErr.reject(new Error("stale refresh boom"));
+          await Promise.resolve();
+          await Promise.resolve();
+        });
+        const stalePostRefreshSwarms = createDeferred<SwarmsResponse>();
+        vi.mocked(client.swarms)
+          .mockResolvedValueOnce(
+            sampleSwarmsResponse({ items: [localEntry, hubA(20), hubB] }),
+          )
+          .mockReturnValueOnce(stalePostRefreshSwarms.promise)
+          .mockResolvedValueOnce(
+            sampleSwarmsResponse({ items: [localEntry, hubA(20), hubB] }),
+          );
+        await selectSwarmViaMenu(container, hubA(20).identityKey);
+        await act(async () => {
+          await Promise.resolve();
+        });
+        await selectSwarmViaMenu(container, "local:builtin");
+        await act(async () => {
+          stalePostRefreshSwarms.resolve(
+            sampleSwarmsResponse({ items: [localEntry, hubA(999), hubB] }),
+          );
+          await Promise.resolve();
+        });
+        expect(getSwarmProfileTriggerText(container)).toContain("local");
       } finally {
         vi.useRealTimers();
         await act(async () => {
@@ -2125,25 +2195,20 @@ describe(
           await Promise.resolve();
         });
 
-        // Check unauthorized, stale, unobserved, unsupported (legacy)
-        for (const [entry, expectedText] of [
-          [hubUnauth, "HUB_UNAUTHORIZED"],
-          [hubStale, "已过期"],
-          [hubUnobs, "被动视图不会自动连网"],
-          [legacyOnly, "Legacy"],
-        ] as const) {
-          await selectSwarmViaMenu(container, entry.identityKey);
-          expect(getSwarmProfileTriggerText(container)).toContain(
-            entry.displayName,
-          );
-          expect(container.textContent).toContain(expectedText);
-        }
-
-        // Legacy refresh does NOT call client.refresh
+        // Legacy does NOT call client.refresh on select or menu refresh
+        await selectSwarmViaMenu(container, legacyOnly.identityKey);
+        expect(getSwarmProfileTriggerText(container)).toContain(
+          legacyOnly.displayName,
+        );
+        expect(container.textContent).toContain("Legacy");
         await act(async () => {
           openSwarmProfileMenu(container);
           await Promise.resolve();
         });
+        const menuText =
+          document.querySelector('[data-testid="swarm-profile-menu"]')
+            ?.textContent ?? "";
+        expect(menuText).not.toContain("观测过期");
         const refreshDirItem = [
           ...document.querySelectorAll<HTMLElement>('[role="menuitem"]'),
         ].find((el) => el.textContent.includes("刷新 Swarm 目录"));
@@ -2154,10 +2219,47 @@ describe(
         });
         expect(client.refresh).not.toHaveBeenCalled();
 
-        // Switch to hubOffline -> retry fails once (keeps target), then succeeds -> available
+        // Check unauthorized, error, stale (no stale badge, auto-refreshes on click), unobserved
+        const hubErr = makeSwarmEntry({
+          identityKey: "hub:https://err.example.invalid:o5:s5",
+          alias: "hubErr",
+          displayName: "hubErr",
+          availability: "error",
+          reachability: "error",
+          errorCode: "PROBE_ERROR",
+          errorMessage: "unexpected probe error",
+        });
+        currentItems = [...currentItems, hubErr];
+        for (const [entry, expectedText] of [
+          [hubUnauth, "HUB_UNAUTHORIZED"],
+          [hubErr, "PROBE_ERROR"],
+          [hubStale, "seq=33"],
+          [hubUnobs, "被动视图不会自动连网"],
+        ] as const) {
+          await selectSwarmViaMenu(container, entry.identityKey);
+          expect(getSwarmProfileTriggerText(container)).toContain(
+            entry.displayName,
+          );
+          expect(container.textContent).toContain(expectedText);
+          expect(container.textContent).not.toContain("观测过期");
+          expect(container.textContent).not.toContain("已过期");
+          expect(client.refresh).toHaveBeenCalledWith({
+            identityKeys: [entry.identityKey],
+          });
+        }
+
+        // Switch to hubOffline -> auto-refresh error is truthfully surfaced, then manual retry succeeds -> available
+        vi.mocked(client.refresh).mockRejectedValueOnce(
+          new Error("auto-refresh unreachable"),
+        );
         await selectSwarmViaMenu(container, hubOffline.identityKey);
+        await act(async () => {
+          await Promise.resolve();
+          await Promise.resolve();
+        });
         expect(getSwarmProfileTriggerText(container)).toContain("hubOffline");
         expect(container.textContent).toContain("ECONNREFUSED");
+        expect(container.textContent).toContain("auto-refresh unreachable");
 
         vi.mocked(client.refresh).mockRejectedValueOnce(
           new Error("still unreachable"),
@@ -2299,14 +2401,18 @@ describe(
         expect(container.textContent).toContain("已从本机登记中移除");
 
         // Recover by selecting hubB
-        vi.mocked(client.swarms).mockResolvedValueOnce(
+        vi.mocked(client.swarms).mockResolvedValue(
           sampleSwarmsResponse({ items: [localEntry, hubB] }),
         );
         await selectSwarmViaMenu(container, hubBKey);
+        await act(async () => {
+          await Promise.resolve();
+          await Promise.resolve();
+        });
         expect(getSwarmProfileTriggerText(container)).toContain("beta");
 
         // 3. Identity-changed (same alias "beta", new identityKey) MUST NOT bind silently
-        vi.mocked(client.swarms).mockResolvedValueOnce(
+        vi.mocked(client.swarms).mockResolvedValue(
           sampleSwarmsResponse({ items: [localEntry, hubBReplaced] }),
         );
         await act(async () => {
@@ -2317,10 +2423,11 @@ describe(
         expect(container.textContent).toContain("登记身份已变更");
 
         // Explicit user selection recovers cleanly
-        vi.mocked(client.swarms).mockResolvedValueOnce(
-          sampleSwarmsResponse({ items: [localEntry, hubBReplaced] }),
-        );
         await selectSwarmViaMenu(container, hubBReplacedKey);
+        await act(async () => {
+          await Promise.resolve();
+          await Promise.resolve();
+        });
         expect(getSwarmProfileTriggerText(container)).toContain("beta");
         expect(container.textContent).not.toContain("登记身份已变更");
       } finally {
@@ -2458,15 +2565,16 @@ describe(
           await flush();
         });
 
-        // Left: Files active, Sessions inactive
-        const filesBtn = [...container.querySelectorAll("button")].find(
-          (b) => b.textContent === "Files",
+        // Left: minimalist clickable IPAB Console brand only (no Files/Sessions tabs in TopBar)
+        const brandBtn = container.querySelector<HTMLButtonElement>(
+          '[data-testid="topbar-brand"]',
         )!;
-        const sessionsBtn = [...container.querySelectorAll("button")].find(
-          (b) => b.textContent === "Sessions",
-        )!;
-        expect(filesBtn.getAttribute("aria-current")).toBe("page");
-        expect(sessionsBtn.getAttribute("aria-current")).toBeNull();
+        expect(brandBtn.textContent).toContain("IPAB Console");
+        const topbarButtons = [
+          ...container.querySelectorAll<HTMLButtonElement>("header button"),
+        ].map((b) => b.textContent);
+        expect(topbarButtons).not.toContain("Files");
+        expect(topbarButtons).not.toContain("Sessions");
 
         // Center: Spotlight trigger shows current Swarm
         const triggerSearch = container.querySelector(
@@ -2479,7 +2587,7 @@ describe(
         expect(getSwarmProfileTriggerText(container)).toContain("local");
         expect(getSwarmProfileTriggerText(container)).toContain("Wei");
 
-        // Expanded menu shows read-only Profile, Swarms, and 4 Global Views
+        // Expanded menu shows read-only Profile, Swarms, and 5 Global Views (Sessions first)
         await act(async () => {
           openSwarmProfileMenu(container);
           await flush();
@@ -2490,6 +2598,17 @@ describe(
         expect(menu.textContent).toContain("当前 Profile");
         expect(menu.textContent).toContain("Wei");
         expect(menu.textContent).toContain("team-work");
+        const globalMenuOrder = [
+          ...menu.querySelectorAll<HTMLElement>("[data-global-view]"),
+        ].map((el) => el.getAttribute("data-global-view"));
+        expect(globalMenuOrder).toEqual([
+          "runs",
+          "overview",
+          "connections",
+          "storage",
+          "diagnostics",
+        ]);
+        expect(menu.textContent).toContain("Sessions");
         expect(menu.textContent).toContain("Overview");
         expect(menu.textContent).toContain("Swarms");
         expect(menu.textContent).toContain("Storage");
@@ -2616,7 +2735,7 @@ describe(
         await act(async () => {
           (
             container.querySelector(
-              'tr[data-entry-path="projects"]',
+              '[data-entry-path="projects"]',
             ) as HTMLElement
           ).dispatchEvent(new MouseEvent("dblclick", { bubbles: true }));
           await flush();
@@ -2624,7 +2743,7 @@ describe(
         await act(async () => {
           (
             container.querySelector(
-              'tr[data-entry-path="projects/alpha"]',
+              '[data-entry-path="projects/alpha"]',
             ) as HTMLElement
           ).dispatchEvent(new MouseEvent("dblclick", { bubbles: true }));
           await flush();
@@ -2632,7 +2751,7 @@ describe(
         await act(async () => {
           (
             container.querySelector(
-              'tr[data-entry-path="projects/alpha/design-kit"]',
+              '[data-entry-path="projects/alpha/design-kit"]',
             ) as HTMLElement
           ).click();
           await flush();
@@ -2642,23 +2761,20 @@ describe(
             ?.textContent,
         ).toContain("bafydesignkit1");
 
-        // Switch to Overview via right menu -> replaces main view, Files & Sessions unselected
+        // Switch to Overview via right menu -> replaces main view
         await selectGlobalViewViaMenu(container, "overview");
         expect(
           container.querySelector('[data-testid="global-system-view"]'),
         ).toBeTruthy();
         expect(container.textContent).toContain("本机全局范围");
-        const filesBtn = [...container.querySelectorAll("button")].find(
-          (b) => b.textContent === "Files",
-        )!;
-        const sessionsBtn = [...container.querySelectorAll("button")].find(
-          (b) => b.textContent === "Sessions",
-        )!;
-        expect(filesBtn.getAttribute("aria-current")).toBeNull();
-        expect(sessionsBtn.getAttribute("aria-current")).toBeNull();
 
-        // Quick-switch through Swarms, Storage, Diagnostics
-        for (const tabLabel of ["Swarms", "Storage", "Diagnostics"]) {
+        // Quick-switch through Sessions, Swarms, Storage, Diagnostics
+        for (const tabLabel of [
+          "Sessions",
+          "Swarms",
+          "Storage",
+          "Diagnostics",
+        ]) {
           await act(async () => {
             [...container.querySelectorAll('[role="tab"]')]
               .find((b) => b.textContent === tabLabel)!
@@ -2683,14 +2799,13 @@ describe(
             ?.textContent,
         ).toContain("projects/alpha/design-kit");
 
-        // Switch to Sessions and back to Files -> still preserved
-        await act(async () => {
-          sessionsBtn.click();
-          await flush();
-        });
+        // Switch to Sessions via right menu and back to Files via TopBar brand click -> still preserved
+        await selectGlobalViewViaMenu(container, "runs");
         expect(container.textContent).toContain("sess-1");
         await act(async () => {
-          filesBtn.click();
+          container
+            .querySelector<HTMLButtonElement>('[data-testid="topbar-brand"]')!
+            .click();
           await flush();
         });
         expect(
@@ -2821,7 +2936,7 @@ describe(
         await act(async () => {
           (
             container.querySelector(
-              'tr[data-entry-path="projects"]',
+              '[data-entry-path="projects"]',
             ) as HTMLElement
           ).dispatchEvent(new MouseEvent("dblclick", { bubbles: true }));
           await flush();
@@ -2831,7 +2946,7 @@ describe(
         await act(async () => {
           (
             container.querySelector(
-              'tr[data-entry-path="projects/alpha"]',
+              '[data-entry-path="projects/alpha"]',
             ) as HTMLElement
           ).dispatchEvent(new MouseEvent("dblclick", { bubbles: true }));
           await flush();
@@ -2856,7 +2971,7 @@ describe(
         await act(async () => {
           (
             container.querySelector(
-              'tr[data-entry-path="projects/alpha"]',
+              '[data-entry-path="projects/alpha"]',
             ) as HTMLElement
           ).dispatchEvent(new MouseEvent("dblclick", { bubbles: true }));
           await flush();
@@ -2969,34 +3084,38 @@ describe(
           await flush();
         });
 
-        const tableText = container.querySelector("table")!.textContent;
-        expect(tableText).toContain("Notes Workspace");
-        expect(tableText).toContain("Personal markdown notes");
-        expect(tableText).toContain("raw-bundle");
-        expect(tableText).toContain("未知");
-        // Full CID is NOT rendered inside the list table
-        expect(tableText).not.toContain("bafynotesappcid1234567890");
+        const listText = container.querySelector(
+          '[data-testid="finder-list"]',
+        )!.textContent;
+        expect(listText).toContain("Notes Workspace");
+        expect(listText).toContain("raw-bundle");
+        expect(listText).toContain("mystery");
+        // Compact Finder list omits description, text action buttons, and full CID
+        expect(listText).not.toContain("Personal markdown notes");
+        expect(listText).not.toContain("进入内部");
+        expect(listText).not.toContain("bafynotesappcid1234567890");
 
-        // Single-click selects Bundle without entering it
+        // Single-click selects Bundle without entering it; description & full CID appear in Inspector
         const notesRow = container.querySelector(
-          'tr[data-entry-path="notes-app"]',
+          '[data-entry-path="notes-app"]',
         ) as HTMLElement;
         await act(async () => {
           notesRow.click();
           await flush();
         });
         expect(client.fsLs).toHaveBeenCalledTimes(1);
-        expect(
-          container.querySelector('[data-testid="file-inspector"]')
-            ?.textContent,
-        ).toContain("bafynotesappcid1234567890");
+        const inspectorText = container.querySelector(
+          '[data-testid="file-inspector"]',
+        )?.textContent;
+        expect(inspectorText).toContain("Personal markdown notes");
+        expect(inspectorText).toContain("bafynotesappcid1234567890");
 
-        // Enter via Inspector "查看内部文件" button
+        // Enter via Inspector "进入内部文件" button
         const viewInternalBtn = [
           ...container.querySelectorAll<HTMLButtonElement>(
             '[data-testid="file-inspector"] button',
           ),
-        ].find((b) => b.textContent.includes("查看内部文件"))!;
+        ].find((b) => b.textContent.includes("进入内部文件"))!;
         await act(async () => {
           viewInternalBtn.click();
           await flush();
@@ -3004,7 +3123,7 @@ describe(
         expect(container.textContent).toContain("Bundle 内部");
         expect(container.textContent).toContain("index.md");
 
-        // Return to root, then enter via row inline "进入内部" button
+        // Return to root, then enter via row chevron button
         await act(async () => {
           container
             .querySelector<HTMLButtonElement>(
@@ -3013,11 +3132,9 @@ describe(
             .click();
           await flush();
         });
-        const inlineBtn = [
-          ...container.querySelectorAll<HTMLButtonElement>(
-            'tr[data-entry-path="notes-app"] button',
-          ),
-        ].find((b) => b.textContent.includes("进入内部"))!;
+        const inlineBtn = container.querySelector<HTMLButtonElement>(
+          '[data-entry-path="notes-app"] [data-testid="finder-row-enter"]',
+        )!;
         await act(async () => {
           inlineBtn.click();
           await flush();
@@ -3034,7 +3151,7 @@ describe(
           await flush();
         });
         const notesRowAgain = container.querySelector(
-          'tr[data-entry-path="notes-app"]',
+          '[data-entry-path="notes-app"]',
         ) as HTMLElement;
         await act(async () => {
           notesRowAgain.dispatchEvent(
@@ -3104,7 +3221,7 @@ describe(
         await act(async () => {
           (
             container.querySelector(
-              `tr[data-entry-path="${bundle.path}"]`,
+              `[data-entry-path="${bundle.path}"]`,
             ) as HTMLElement
           ).click();
           await flush();
@@ -3118,7 +3235,7 @@ describe(
         expect(inspector.textContent).toContain("bafyguide1");
         expect(inspector.textContent).toContain("ipfs://bafyguide1");
         expect(inspector.textContent).toContain("复制 CID 内容链接");
-        expect(inspector.textContent).toContain("查看内部文件");
+        expect(inspector.textContent).toContain("进入内部文件");
 
         // Strictly no non-goal buttons
         const btnTexts = [...inspector.querySelectorAll("button")].map(
@@ -3128,16 +3245,16 @@ describe(
           expect(btnTexts.some((t) => t.includes(forbidden))).toBe(false);
         }
 
-        // Select plain file -> no "查看内部文件"
+        // Select plain file -> no "进入内部文件"
         await act(async () => {
           (
             container.querySelector(
-              `tr[data-entry-path="${plainFile.path}"]`,
+              `[data-entry-path="${plainFile.path}"]`,
             ) as HTMLElement
           ).click();
           await flush();
         });
-        expect(inspector.textContent).not.toContain("查看内部文件");
+        expect(inspector.textContent).not.toContain("进入内部文件");
 
         // Narrow viewport <= 760px -> drawer with "返回列表" & Escape
         Object.defineProperty(window, "innerWidth", {
@@ -3277,14 +3394,14 @@ describe(
         // Navigate to work/current and select note.md
         await act(async () => {
           (
-            container.querySelector('tr[data-entry-path="work"]') as HTMLElement
+            container.querySelector('[data-entry-path="work"]') as HTMLElement
           ).dispatchEvent(new MouseEvent("dblclick", { bubbles: true }));
           await flush();
         });
         await act(async () => {
           (
             container.querySelector(
-              'tr[data-entry-path="work/current"]',
+              '[data-entry-path="work/current"]',
             ) as HTMLElement
           ).dispatchEvent(new MouseEvent("dblclick", { bubbles: true }));
           await flush();
@@ -3292,7 +3409,7 @@ describe(
         await act(async () => {
           (
             container.querySelector(
-              'tr[data-entry-path="work/current/note.md"]',
+              '[data-entry-path="work/current/note.md"]',
             ) as HTMLElement
           ).click();
           await flush();
@@ -3497,9 +3614,7 @@ describe(
         });
         await act(async () => {
           (
-            container.querySelector(
-              'tr[data-entry-path="doc.md"]',
-            ) as HTMLElement
+            container.querySelector('[data-entry-path="doc.md"]') as HTMLElement
           ).click();
           await flush();
         });
@@ -3641,7 +3756,7 @@ describe(
         await act(async () => {
           (
             container.querySelector(
-              `tr[data-entry-path="${offlineEntry.path}"]`,
+              `[data-entry-path="${offlineEntry.path}"]`,
             ) as HTMLElement
           ).click();
           await flush();
@@ -3668,7 +3783,7 @@ describe(
         await act(async () => {
           (
             container.querySelector(
-              'tr[data-entry-path="empty-folder"]',
+              '[data-entry-path="empty-folder"]',
             ) as HTMLElement
           ).dispatchEvent(new MouseEvent("dblclick", { bubbles: true }));
           await flush();
@@ -3894,9 +4009,7 @@ describe(
         // 2. Rapid directory navigation: dir-1 -> dir-2; dir-2 resolves first, late dir-1 discarded
         await act(async () => {
           (
-            container.querySelector(
-              'tr[data-entry-path="dir-1"]',
-            ) as HTMLElement
+            container.querySelector('[data-entry-path="dir-1"]') as HTMLElement
           ).dispatchEvent(new MouseEvent("dblclick", { bubbles: true }));
           await flush();
         });
@@ -4185,7 +4298,7 @@ describe(
 
         // Keyboard ArrowDown -> ArrowUp -> Enter on dirEntry -> Backspace returns to root
         const row0 = container.querySelector<HTMLElement>(
-          'tr[data-entry-path="docs"]',
+          '[data-entry-path="docs"]',
         )!;
         await act(async () => {
           row0.dispatchEvent(
@@ -4199,7 +4312,7 @@ describe(
         ).toContain("512 B");
 
         const row1 = container.querySelector<HTMLElement>(
-          'tr[data-entry-path="readme.md"]',
+          '[data-entry-path="readme.md"]',
         )!;
         await act(async () => {
           row1.dispatchEvent(
@@ -4216,7 +4329,7 @@ describe(
         expect(container.textContent).toContain("guide.md");
 
         const subRow = container.querySelector<HTMLElement>(
-          'tr[data-entry-path="docs/guide.md"]',
+          '[data-entry-path="docs/guide.md"]',
         )!;
         await act(async () => {
           subRow.dispatchEvent(
@@ -4226,12 +4339,10 @@ describe(
         });
         expect(container.textContent).toContain("readme.md");
 
-        // Inline dir "进入" button
-        const enterDirBtn = [
-          ...container.querySelectorAll<HTMLButtonElement>(
-            'tr[data-entry-path="docs"] button',
-          ),
-        ].find((b) => b.textContent === "进入")!;
+        // Inline dir chevron button
+        const enterDirBtn = container.querySelector<HTMLButtonElement>(
+          '[data-entry-path="docs"] [data-testid="finder-row-enter"]',
+        )!;
         await act(async () => {
           enterDirBtn.click();
           await flush();
@@ -4477,7 +4588,7 @@ describe(
         // Click dupB in narrow mode -> opens inspector -> click "返回列表"
         await act(async () => {
           container
-            .querySelector<HTMLElement>('tr[data-entry-path="b/dup"]')!
+            .querySelector<HTMLElement>('[data-entry-path="b/dup"]')!
             .click();
           await flush();
         });
@@ -4589,7 +4700,7 @@ describe(
         await selectSwarmViaMenu(container, "local:builtin");
         await act(async () => {
           const row = container.querySelector<HTMLElement>(
-            'tr[data-entry-path="a/dup"]',
+            '[data-entry-path="a/dup"]',
           )!;
           row.dispatchEvent(
             new KeyboardEvent("keydown", { key: "ArrowUp", bubbles: true }),
@@ -4625,7 +4736,7 @@ describe(
         await selectSwarmViaMenu(container, "local:builtin");
         await act(async () => {
           container
-            .querySelector<HTMLElement>('tr[data-entry-path="a/dup"]')!
+            .querySelector<HTMLElement>('[data-entry-path="a/dup"]')!
             .click();
           await flush();
         });
@@ -4642,13 +4753,7 @@ describe(
         });
 
         // Switch to Sessions -> click "Needs attention" scope
-        const sessionsBtn = [...container.querySelectorAll("button")].find(
-          (b) => b.textContent === "Sessions",
-        )!;
-        await act(async () => {
-          sessionsBtn.click();
-          await flush();
-        });
+        await selectGlobalViewViaMenu(container, "runs");
         const attnBtn = [...container.querySelectorAll("button")].find(
           (b) => b.textContent === "Needs attention",
         )!;

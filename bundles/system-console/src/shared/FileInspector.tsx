@@ -21,21 +21,56 @@ import { CopyContentLinkAction } from "./CopyContentLinkAction.js";
 
 export function EntryKindIcon({
   kind,
+  available = true,
   size = 15,
 }: {
   readonly kind: ConsoleFsEntryKind;
+  readonly available?: boolean;
   readonly size?: number;
 }) {
+  if (!available) {
+    return (
+      <AlertTriangle
+        size={size}
+        aria-hidden="true"
+        className="entry-icon entry-icon-warn"
+      />
+    );
+  }
   if (kind === "bundle") {
-    return <Package size={size} aria-hidden="true" className="entry-icon" />;
+    return (
+      <Package
+        size={size}
+        aria-hidden="true"
+        className="entry-icon entry-icon-bundle"
+      />
+    );
   }
   if (kind === "dir") {
-    return <Folder size={size} aria-hidden="true" className="entry-icon" />;
+    return (
+      <Folder
+        size={size}
+        aria-hidden="true"
+        className="entry-icon entry-icon-dir"
+      />
+    );
   }
   if (kind === "file") {
-    return <FileText size={size} aria-hidden="true" className="entry-icon" />;
+    return (
+      <FileText
+        size={size}
+        aria-hidden="true"
+        className="entry-icon entry-icon-file"
+      />
+    );
   }
-  return <HelpCircle size={size} aria-hidden="true" className="entry-icon" />;
+  return (
+    <HelpCircle
+      size={size}
+      aria-hidden="true"
+      className="entry-icon entry-icon-unknown"
+    />
+  );
 }
 
 export interface FileInspectorProps {
@@ -114,30 +149,63 @@ export function FileInspector({
         </div>
       )}
 
-      <header className="inspector-head">
-        <div className="inspector-title-row">
-          <EntryKindIcon kind={effectiveEntry.kind} size={18} />
+      <header className="inspector-hero">
+        <div className="inspector-hero-icon">
+          <EntryKindIcon
+            kind={effectiveEntry.kind}
+            available={effectiveEntry.available}
+            size={30}
+          />
+        </div>
+        <div className="inspector-hero-text">
           <h3 className="inspector-title">{displayName}</h3>
+          <p className="inspector-subtitle">
+            {entryKindLabel(effectiveEntry.kind)} · {swarmName}
+            {effectiveEntry.kind === "bundle" &&
+              effectiveEntry.title &&
+              effectiveEntry.title !== effectiveEntry.name && (
+                <span className="mono"> ({effectiveEntry.name})</span>
+              )}
+          </p>
         </div>
-        <div className="badge-row">
-          <span className="badge badge-muted">
-            {entryKindLabel(effectiveEntry.kind)}
-          </span>
-          {statLoading && (
-            <span className="badge badge-muted">加载详情中…</span>
-          )}
-          {!effectiveEntry.available && (
-            <span className="badge badge-warn">
-              <AlertTriangle
-                size={12}
-                aria-hidden="true"
-                className="badge-icon"
-              />
-              记录存在 · 内容暂不可用
-            </span>
-          )}
-        </div>
+        {(statLoading || !effectiveEntry.available) && (
+          <div className="badge-row">
+            {statLoading && (
+              <span className="badge badge-muted">加载详情中…</span>
+            )}
+            {!effectiveEntry.available && (
+              <span className="badge badge-warn">
+                <AlertTriangle
+                  size={12}
+                  aria-hidden="true"
+                  className="badge-icon"
+                />
+                记录存在 · 内容暂不可用
+              </span>
+            )}
+          </div>
+        )}
       </header>
+
+      <div className="inspector-actions">
+        <CopyContentLinkAction
+          cid={effectiveEntry.cid}
+          contentLink={effectiveEntry.contentLink}
+          unavailable={!effectiveEntry.available}
+        />
+        {effectiveEntry.kind === "bundle" && effectiveEntry.available && (
+          <button
+            type="button"
+            className="btn"
+            onClick={() => {
+              onEnterBundle(effectiveEntry.path);
+            }}
+          >
+            <FolderOpen size={14} aria-hidden="true" className="btn-icon" />
+            <span>进入内部文件</span>
+          </button>
+        )}
+      </div>
 
       {!effectiveEntry.available && (
         <div className="notice-banner inspector-unavailable" role="status">
@@ -167,91 +235,54 @@ export function FileInspector({
         </div>
       )}
 
-      <dl className="inspector-meta">
-        <div>
-          <dt>所属 Swarm</dt>
-          <dd className="inspector-value">{swarmName}</dd>
-        </div>
-        <div>
-          <dt>名称</dt>
-          <dd className="inspector-value">
-            {displayName}
-            {effectiveEntry.kind === "bundle" &&
-              effectiveEntry.title &&
-              effectiveEntry.title !== effectiveEntry.name && (
-                <span className="muted mono inspector-subname">
-                  {" "}
-                  ({effectiveEntry.name})
-                </span>
+      <div className="inspector-info-section">
+        <div className="inspector-section-label">Information</div>
+        <dl className="inspector-info-list">
+          <div className="inspector-info-row">
+            <dt>所属 Swarm</dt>
+            <dd className="inspector-value">{swarmName}</dd>
+          </div>
+          <div className="inspector-info-row">
+            <dt>路径</dt>
+            <dd className="mono inspector-value">{effectiveEntry.path}</dd>
+          </div>
+          <div className="inspector-info-row">
+            <dt>简介</dt>
+            <dd className="inspector-value">
+              {effectiveEntry.description ? (
+                effectiveEntry.description
+              ) : (
+                <span className="muted">暂无简介</span>
               )}
-          </dd>
-        </div>
-        <div>
-          <dt>类型</dt>
-          <dd className="inspector-value">
-            {entryKindLabel(effectiveEntry.kind)}
-          </dd>
-        </div>
-        <div>
-          <dt>完整路径</dt>
-          <dd className="mono inspector-value">{effectiveEntry.path}</dd>
-        </div>
-        <div>
-          <dt>简介</dt>
-          <dd className="inspector-value">
-            {effectiveEntry.description ? (
-              effectiveEntry.description
-            ) : (
-              <span className="muted">暂无简介</span>
-            )}
-          </dd>
-        </div>
-        <div>
-          <dt>完整 CID</dt>
-          <dd className="mono inspector-value">
-            {effectiveEntry.cid ?? "无可用 CID"}
-          </dd>
-        </div>
-        <div>
-          <dt>内容链接</dt>
-          <dd className="mono inspector-value">{contentLink ?? "—"}</dd>
-        </div>
-        {effectiveEntry.size !== null && (
-          <div>
-            <dt>大小</dt>
-            <dd className="mono inspector-value">
-              {formatBytes(effectiveEntry.size)}
             </dd>
           </div>
-        )}
-        {effectiveEntry.entryCount !== null && (
-          <div>
-            <dt>条目数</dt>
+          {effectiveEntry.size !== null && (
+            <div className="inspector-info-row">
+              <dt>大小</dt>
+              <dd className="mono inspector-value">
+                {formatBytes(effectiveEntry.size)}
+              </dd>
+            </div>
+          )}
+          {effectiveEntry.entryCount !== null && (
+            <div className="inspector-info-row">
+              <dt>条目数</dt>
+              <dd className="mono inspector-value">
+                {effectiveEntry.entryCount}
+              </dd>
+            </div>
+          )}
+          <div className="inspector-info-row inspector-info-row-stack">
+            <dt>完整 CID</dt>
             <dd className="mono inspector-value">
-              {effectiveEntry.entryCount}
+              {effectiveEntry.cid ?? "无可用 CID"}
             </dd>
           </div>
-        )}
-      </dl>
-
-      <div className="inspector-actions">
-        <CopyContentLinkAction
-          cid={effectiveEntry.cid}
-          contentLink={effectiveEntry.contentLink}
-          unavailable={!effectiveEntry.available}
-        />
-        {effectiveEntry.kind === "bundle" && effectiveEntry.available && (
-          <button
-            type="button"
-            className="btn"
-            onClick={() => {
-              onEnterBundle(effectiveEntry.path);
-            }}
-          >
-            <FolderOpen size={14} aria-hidden="true" className="btn-icon" />
-            <span>查看内部文件</span>
-          </button>
-        )}
+          <div className="inspector-info-row inspector-info-row-stack">
+            <dt>内容链接</dt>
+            <dd className="mono inspector-value">{contentLink ?? "—"}</dd>
+          </div>
+        </dl>
       </div>
 
       <p className="footnote">

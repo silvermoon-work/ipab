@@ -376,8 +376,8 @@ function ConsoleAppInner({
       <TopBar
         title={initial.config.title}
         activeTab={tab}
-        onSelectPrimaryTab={(next) => {
-          setTab(next);
+        onSelectFiles={() => {
+          setTab("files");
         }}
         onSelectGlobalView={(next) => {
           setTab(next);
@@ -545,331 +545,340 @@ function ConsoleAppInner({
             busy={busy}
             hasClient={Boolean(client)}
             onManualRefresh={() => void handleManualRefresh()}
-          />
-        )}
-
-        {tab === "runs" && (
-          <section className="panel" aria-label="Runs and Sessions">
-            <header className="panel-head">
-              <div className="badge-row">
-                <h2>Runs &amp; Sessions</h2>
-                <span className="badge global-scope-badge">本机全局范围</span>
-                <span className="mono meta-time">Sampled: {sampledLabel}</span>
-              </div>
-              <div className="row-actions">
-                <div className="segmented" role="group" aria-label="Run scope">
-                  <button
-                    type="button"
-                    className={
-                      runsScope === "active"
-                        ? "btn btn-primary"
-                        : "btn btn-ghost"
-                    }
-                    onClick={() => {
-                      setRunsScope("active");
-                    }}
-                  >
-                    Active
-                  </button>
-                  <button
-                    type="button"
-                    className={
-                      runsScope === "attention"
-                        ? "btn btn-primary"
-                        : "btn btn-ghost"
-                    }
-                    onClick={() => {
-                      setRunsScope("attention");
-                    }}
-                  >
-                    Needs attention
-                  </button>
-                  <button
-                    type="button"
-                    className={
-                      runsScope === "history"
-                        ? "btn btn-primary"
-                        : "btn btn-ghost"
-                    }
-                    onClick={() => {
-                      setRunsScope("history");
-                    }}
-                  >
-                    History
-                  </button>
-                </div>
-                <button
-                  type="button"
-                  className="btn btn-primary"
-                  disabled={!client || busy}
-                  onClick={() => void handleManualRefresh()}
-                >
-                  {busy ? "Refreshing…" : "Refresh"}
-                </button>
-              </div>
-            </header>
-            <p className="scope-note">
-              反映本机 Daemon 全局运行与 Session 记录，不受当前所选 Swarm 过滤。
-            </p>
-            {!runs ? (
-              <p className="muted">Loading runs…</p>
-            ) : runs.items.length === 0 ? (
-              <p className="muted">No {runs.scope} entries recorded.</p>
-            ) : (
-              <div className="table-wrap">
-                <table className="data-table">
-                  <thead>
-                    <tr>
-                      <th>Run / Session</th>
-                      <th>Phase / Status</th>
-                      <th>App / Output CID</th>
-                      <th>Revision / Dirty</th>
-                      <th>Actions</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {runs.items.map((item) => {
-                      const safeUrl = safeLoopbackHref(item.webUrl);
-                      return (
-                        <tr key={item.key}>
-                          <td className="mono">
-                            <div>{item.runId ?? "no-runId"}</div>
-                            <div className="muted">
-                              {item.sessionId ?? "no-session"} ({item.origin})
-                            </div>
-                          </td>
-                          <td>
-                            <span className={badgeTone(item.phase)}>
-                              {item.phase === "session-only"
-                                ? "No Run history"
-                                : item.phase}
-                            </span>
-                            {item.sessionStatus && (
-                              <span className={badgeTone(item.sessionStatus)}>
-                                {item.sessionStatus}
-                              </span>
-                            )}
-                            {item.sessionReason && (
-                              <div
-                                className="muted"
-                                title={`Observed by ${item.sessionReason.source} at ${item.sessionReason.observedAt}`}
-                              >
-                                {item.sessionReason.code}
-                              </div>
-                            )}
-                            {item.sessionStatus === "disconnected" && (
-                              <div className="muted">
-                                Connection lost; App may still be running.
-                              </div>
-                            )}
-                          </td>
-                          <td className="mono">
-                            <div>app: {shortCid(item.appCid)}</div>
-                            <div>
-                              out:{" "}
-                              {item.outputCid
-                                ? shortCid(item.outputCid)
-                                : item.candidateOutputCid
-                                  ? `candidate ${shortCid(item.candidateOutputCid)}`
-                                  : "—"}
-                            </div>
-                          </td>
-                          <td className="mono">
-                            <div>
-                              rev={String(item.revision ?? "unknown")} · cp=
-                              {item.checkpointsCount}
-                            </div>
-                            <div className="muted">
-                              dirty={String(item.dirty ?? "unknown")} ·
-                              submitted={String(item.submitted ?? "unknown")}
-                            </div>
-                          </td>
-                          <td>
-                            <div className="row-actions">
-                              {item.sessionId && (
-                                <button
-                                  type="button"
-                                  className="btn btn-ghost"
-                                  onClick={() =>
-                                    void inspectSession(item.sessionId!)
-                                  }
-                                >
-                                  Inspect
-                                </button>
-                              )}
-                              {item.runId && (
-                                <button
-                                  type="button"
-                                  className="btn btn-ghost"
-                                  onClick={() =>
-                                    void loadLog(item.runId!, "stdout", 0)
-                                  }
-                                >
-                                  Logs
-                                </button>
-                              )}
-                              {safeUrl && (
-                                <a
-                                  className="btn btn-ghost"
-                                  href={safeUrl}
-                                  target="_blank"
-                                  rel="noreferrer"
-                                >
-                                  Web UI
-                                </a>
-                              )}
-                            </div>
-                          </td>
-                        </tr>
-                      );
-                    })}
-                  </tbody>
-                </table>
-              </div>
-            )}
-
-            {selectedSession && (
-              <div className="drawer" aria-label="Session Detail">
+            runsContent={
+              <section className="panel" aria-label="Runs and Sessions">
                 <header className="panel-head">
-                  <h3>Session {selectedSession.session.sessionId}</h3>
-                  <button
-                    type="button"
-                    className="btn btn-ghost"
-                    onClick={() => {
-                      setSelectedSession(null);
-                    }}
-                  >
-                    Close panel
-                  </button>
-                </header>
-                <p className="mono">
-                  status={selectedSession.session.status} · mode=
-                  {selectedSession.session.mode} · origin=
-                  {selectedSession.session.origin} · pid=
-                  {String(selectedSession.session.pid ?? "unknown")} · alive=
-                  {String(selectedSession.session.processAlive ?? "unknown")} ·
-                  source={selectedSession.session.metadataSource}
-                </p>
-                {selectedSession.session.reason && (
-                  <p className="mono">
-                    reason={selectedSession.session.reason.code} · observed by{" "}
-                    {selectedSession.session.reason.source} at{" "}
-                    {selectedSession.session.reason.observedAt} · exit=
-                    {String(
-                      selectedSession.session.reason.exitCode ?? "unknown",
-                    )}{" "}
-                    · signal={selectedSession.session.reason.signal ?? "none"}
-                  </p>
-                )}
-                <div className="row-actions">
-                  {selectedSession.session.allowedCloseActions.map((opt) => (
-                    <button
-                      key={opt.action}
-                      type="button"
-                      className={
-                        opt.action === "discard"
-                          ? "btn btn-danger"
-                          : "btn btn-primary"
-                      }
-                      disabled={busy}
-                      onClick={() =>
-                        void requestClosePreview(
-                          selectedSession.session.sessionId,
-                          opt.action,
-                        )
-                      }
-                    >
-                      {opt.label}
-                    </button>
-                  ))}
-                  {selectedSession.session.allowedCloseActions.length === 0 && (
-                    <span className="muted">
-                      No controlled close actions available for this state.
+                  <div className="badge-row">
+                    <h2>Runs &amp; Sessions</h2>
+                    <span className="badge global-scope-badge">
+                      本机全局范围
                     </span>
-                  )}
-                </div>
-                {selectedSession.session.checkpoints.length > 0 && (
-                  <div className="sub-block">
-                    <h4>
-                      Observed Checkpoints (not final submission or durable pin)
-                    </h4>
-                    <ul className="plain-list mono">
-                      {selectedSession.session.checkpoints.map((cp) => (
-                        <li key={`${cp.bundleCid}:${cp.revision}`}>
-                          rev {cp.revision} · {shortCid(cp.bundleCid)} ·{" "}
-                          {cp.createdAt}
-                        </li>
-                      ))}
-                    </ul>
                   </div>
-                )}
-              </div>
-            )}
-
-            {selectedLog && (
-              <div className="drawer" aria-label="Redacted Run Logs">
-                <header className="panel-head">
-                  <h3>
-                    Log ({selectedLog.runId} · {logStream}) —{" "}
-                    {selectedLog.page.state}
-                  </h3>
                   <div className="row-actions">
-                    <button
-                      type="button"
-                      className="btn btn-ghost"
-                      onClick={() =>
-                        void loadLog(selectedLog.runId, "stdout", 0)
-                      }
+                    <div
+                      className="segmented"
+                      role="group"
+                      aria-label="Run scope"
                     >
-                      stdout
-                    </button>
-                    <button
-                      type="button"
-                      className="btn btn-ghost"
-                      onClick={() =>
-                        void loadLog(selectedLog.runId, "stderr", 0)
-                      }
-                    >
-                      stderr
-                    </button>
-                    {selectedLog.page.nextOffsetBytes !== null && (
                       <button
                         type="button"
-                        className="btn btn-primary"
-                        onClick={() =>
-                          void loadLog(
-                            selectedLog.runId,
-                            logStream,
-                            selectedLog.page.nextOffsetBytes!,
-                          )
+                        className={
+                          runsScope === "active"
+                            ? "btn btn-primary btn-sm"
+                            : "btn btn-ghost btn-sm"
                         }
+                        onClick={() => {
+                          setRunsScope("active");
+                        }}
                       >
-                        Next page
+                        Active
                       </button>
-                    )}
-                    <button
-                      type="button"
-                      className="btn btn-ghost"
-                      onClick={() => {
-                        setSelectedLog(null);
-                      }}
-                    >
-                      Close logs
-                    </button>
+                      <button
+                        type="button"
+                        className={
+                          runsScope === "attention"
+                            ? "btn btn-primary btn-sm"
+                            : "btn btn-ghost btn-sm"
+                        }
+                        onClick={() => {
+                          setRunsScope("attention");
+                        }}
+                      >
+                        Needs attention
+                      </button>
+                      <button
+                        type="button"
+                        className={
+                          runsScope === "history"
+                            ? "btn btn-primary btn-sm"
+                            : "btn btn-ghost btn-sm"
+                        }
+                        onClick={() => {
+                          setRunsScope("history");
+                        }}
+                      >
+                        History
+                      </button>
+                    </div>
                   </div>
                 </header>
-                <p className="footnote">
-                  Known secrets and Bearer patterns are redacted, but raw App
-                  output may still contain sensitive domain data.
+                <p className="scope-note">
+                  反映本机 Daemon 全局运行与 Session 记录，不受当前所选 Swarm
+                  过滤。
                 </p>
-                <pre className="log-box">
-                  {selectedLog.page.state === "ok"
-                    ? selectedLog.page.text || "(empty)"
-                    : `State: ${selectedLog.page.state}${selectedLog.page.error ? ` (${selectedLog.page.error})` : ""}`}
-                </pre>
-              </div>
-            )}
-          </section>
+                {!runs ? (
+                  <p className="muted">Loading runs…</p>
+                ) : runs.items.length === 0 ? (
+                  <p className="muted">No {runs.scope} entries recorded.</p>
+                ) : (
+                  <div className="table-wrap">
+                    <table className="data-table">
+                      <thead>
+                        <tr>
+                          <th>Run / Session</th>
+                          <th>Phase / Status</th>
+                          <th>App / Output CID</th>
+                          <th>Revision / Dirty</th>
+                          <th>Actions</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {runs.items.map((item) => {
+                          const safeUrl = safeLoopbackHref(item.webUrl);
+                          return (
+                            <tr key={item.key}>
+                              <td className="mono">
+                                <div>{item.runId ?? "no-runId"}</div>
+                                <div className="muted">
+                                  {item.sessionId ?? "no-session"} (
+                                  {item.origin})
+                                </div>
+                              </td>
+                              <td>
+                                <span className={badgeTone(item.phase)}>
+                                  {item.phase === "session-only"
+                                    ? "No Run history"
+                                    : item.phase}
+                                </span>
+                                {item.sessionStatus && (
+                                  <span
+                                    className={badgeTone(item.sessionStatus)}
+                                  >
+                                    {item.sessionStatus}
+                                  </span>
+                                )}
+                                {item.sessionReason && (
+                                  <div
+                                    className="muted"
+                                    title={`Observed by ${item.sessionReason.source} at ${item.sessionReason.observedAt}`}
+                                  >
+                                    {item.sessionReason.code}
+                                  </div>
+                                )}
+                                {item.sessionStatus === "disconnected" && (
+                                  <div className="muted">
+                                    Connection lost; App may still be running.
+                                  </div>
+                                )}
+                              </td>
+                              <td className="mono">
+                                <div>app: {shortCid(item.appCid)}</div>
+                                <div>
+                                  out:{" "}
+                                  {item.outputCid
+                                    ? shortCid(item.outputCid)
+                                    : item.candidateOutputCid
+                                      ? `candidate ${shortCid(item.candidateOutputCid)}`
+                                      : "—"}
+                                </div>
+                              </td>
+                              <td className="mono">
+                                <div>
+                                  rev={String(item.revision ?? "unknown")} · cp=
+                                  {item.checkpointsCount}
+                                </div>
+                                <div className="muted">
+                                  dirty={String(item.dirty ?? "unknown")} ·
+                                  submitted=
+                                  {String(item.submitted ?? "unknown")}
+                                </div>
+                              </td>
+                              <td>
+                                <div className="row-actions">
+                                  {item.sessionId && (
+                                    <button
+                                      type="button"
+                                      className="btn btn-ghost"
+                                      onClick={() =>
+                                        void inspectSession(item.sessionId!)
+                                      }
+                                    >
+                                      Inspect
+                                    </button>
+                                  )}
+                                  {item.runId && (
+                                    <button
+                                      type="button"
+                                      className="btn btn-ghost"
+                                      onClick={() =>
+                                        void loadLog(item.runId!, "stdout", 0)
+                                      }
+                                    >
+                                      Logs
+                                    </button>
+                                  )}
+                                  {safeUrl && (
+                                    <a
+                                      className="btn btn-ghost"
+                                      href={safeUrl}
+                                      target="_blank"
+                                      rel="noreferrer"
+                                    >
+                                      Web UI
+                                    </a>
+                                  )}
+                                </div>
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+
+                {selectedSession && (
+                  <div className="drawer" aria-label="Session Detail">
+                    <header className="panel-head">
+                      <h3>Session {selectedSession.session.sessionId}</h3>
+                      <button
+                        type="button"
+                        className="btn btn-ghost"
+                        onClick={() => {
+                          setSelectedSession(null);
+                        }}
+                      >
+                        Close panel
+                      </button>
+                    </header>
+                    <p className="mono">
+                      status={selectedSession.session.status} · mode=
+                      {selectedSession.session.mode} · origin=
+                      {selectedSession.session.origin} · pid=
+                      {String(selectedSession.session.pid ?? "unknown")} ·
+                      alive=
+                      {String(
+                        selectedSession.session.processAlive ?? "unknown",
+                      )}{" "}
+                      · source={selectedSession.session.metadataSource}
+                    </p>
+                    {selectedSession.session.reason && (
+                      <p className="mono">
+                        reason={selectedSession.session.reason.code} · observed
+                        by {selectedSession.session.reason.source} at{" "}
+                        {selectedSession.session.reason.observedAt} · exit=
+                        {String(
+                          selectedSession.session.reason.exitCode ?? "unknown",
+                        )}{" "}
+                        · signal=
+                        {selectedSession.session.reason.signal ?? "none"}
+                      </p>
+                    )}
+                    <div className="row-actions">
+                      {selectedSession.session.allowedCloseActions.map(
+                        (opt) => (
+                          <button
+                            key={opt.action}
+                            type="button"
+                            className={
+                              opt.action === "discard"
+                                ? "btn btn-danger"
+                                : "btn btn-primary"
+                            }
+                            disabled={busy}
+                            onClick={() =>
+                              void requestClosePreview(
+                                selectedSession.session.sessionId,
+                                opt.action,
+                              )
+                            }
+                          >
+                            {opt.label}
+                          </button>
+                        ),
+                      )}
+                      {selectedSession.session.allowedCloseActions.length ===
+                        0 && (
+                        <span className="muted">
+                          No controlled close actions available for this state.
+                        </span>
+                      )}
+                    </div>
+                    {selectedSession.session.checkpoints.length > 0 && (
+                      <div className="sub-block">
+                        <h4>
+                          Observed Checkpoints (not final submission or durable
+                          pin)
+                        </h4>
+                        <ul className="plain-list mono">
+                          {selectedSession.session.checkpoints.map((cp) => (
+                            <li key={`${cp.bundleCid}:${cp.revision}`}>
+                              rev {cp.revision} · {shortCid(cp.bundleCid)} ·{" "}
+                              {cp.createdAt}
+                            </li>
+                          ))}
+                        </ul>
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {selectedLog && (
+                  <div className="drawer" aria-label="Redacted Run Logs">
+                    <header className="panel-head">
+                      <h3>
+                        Log ({selectedLog.runId} · {logStream}) —{" "}
+                        {selectedLog.page.state}
+                      </h3>
+                      <div className="row-actions">
+                        <button
+                          type="button"
+                          className="btn btn-ghost"
+                          onClick={() =>
+                            void loadLog(selectedLog.runId, "stdout", 0)
+                          }
+                        >
+                          stdout
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-ghost"
+                          onClick={() =>
+                            void loadLog(selectedLog.runId, "stderr", 0)
+                          }
+                        >
+                          stderr
+                        </button>
+                        {selectedLog.page.nextOffsetBytes !== null && (
+                          <button
+                            type="button"
+                            className="btn btn-primary"
+                            onClick={() =>
+                              void loadLog(
+                                selectedLog.runId,
+                                logStream,
+                                selectedLog.page.nextOffsetBytes!,
+                              )
+                            }
+                          >
+                            Next page
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          className="btn btn-ghost"
+                          onClick={() => {
+                            setSelectedLog(null);
+                          }}
+                        >
+                          Close logs
+                        </button>
+                      </div>
+                    </header>
+                    <p className="footnote">
+                      Known secrets and Bearer patterns are redacted, but raw
+                      App output may still contain sensitive domain data.
+                    </p>
+                    <pre className="log-box">
+                      {selectedLog.page.state === "ok"
+                        ? selectedLog.page.text || "(empty)"
+                        : `State: ${selectedLog.page.state}${selectedLog.page.error ? ` (${selectedLog.page.error})` : ""}`}
+                    </pre>
+                  </div>
+                )}
+              </section>
+            }
+          />
         )}
       </main>
 

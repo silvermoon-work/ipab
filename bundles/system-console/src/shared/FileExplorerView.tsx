@@ -6,15 +6,9 @@ import {
   useState,
   type KeyboardEvent,
 } from "react";
-import {
-  AlertTriangle,
-  ArrowLeft,
-  ChevronRight,
-  FolderOpen,
-} from "lucide-react";
+import { ArrowLeft, ChevronRight } from "lucide-react";
 import {
   entryDisplayName,
-  entryKindLabel,
   parentDirPath,
   type ConsoleClientPort,
   type ConsoleFsEntry,
@@ -583,7 +577,7 @@ export function FileExplorerView({
   };
 
   const handleRowKeyDown = (
-    event: KeyboardEvent<HTMLTableRowElement>,
+    event: KeyboardEvent<HTMLDivElement>,
     entry: ConsoleFsEntry,
     index: number,
   ) => {
@@ -716,129 +710,78 @@ export function FileExplorerView({
               </div>
             ) : (
               <>
-                <div className="table-wrap">
-                  <table className="data-table explorer-table">
-                    <thead>
-                      <tr>
-                        <th>名称 / 类型</th>
-                        <th>简介</th>
-                        <th>操作</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {explorer.entries.map((entry, index) => {
-                        const displayName = entryDisplayName(entry);
-                        const isSelected =
-                          explorer.selectedEntry?.path === entry.path;
-                        const showPathHint =
-                          duplicateNames.has(displayName) ||
-                          (entry.kind === "bundle" &&
-                            entry.title &&
-                            entry.title !== entry.name);
-                        return (
-                          <tr
-                            key={entry.path}
-                            tabIndex={0}
-                            aria-selected={isSelected}
-                            className={
-                              isSelected
-                                ? "explorer-row row-selected"
-                                : "explorer-row"
-                            }
-                            data-entry-path={entry.path}
-                            data-entry-kind={entry.kind}
-                            onClick={() => {
-                              explorer.selectEntry(entry);
-                            }}
-                            onDoubleClick={() => {
-                              if (
-                                (entry.kind === "bundle" ||
-                                  entry.kind === "dir") &&
-                                entry.available
-                              ) {
-                                explorer.navigate(entry.path);
-                              }
-                            }}
-                            onKeyDown={(event) => {
-                              handleRowKeyDown(event, entry, index);
+                <div
+                  className="finder-list"
+                  role="listbox"
+                  aria-label="文件列表"
+                  data-testid="finder-list"
+                >
+                  {explorer.entries.map((entry, index) => {
+                    const displayName = entryDisplayName(entry);
+                    const isSelected =
+                      explorer.selectedEntry?.path === entry.path;
+                    const canEnter =
+                      (entry.kind === "bundle" || entry.kind === "dir") &&
+                      entry.available;
+                    const showPathHint = duplicateNames.has(displayName);
+                    return (
+                      <div
+                        key={entry.path}
+                        role="option"
+                        tabIndex={0}
+                        aria-selected={isSelected}
+                        className={
+                          isSelected
+                            ? "finder-row finder-row-selected"
+                            : "finder-row"
+                        }
+                        data-entry-path={entry.path}
+                        data-entry-kind={entry.kind}
+                        onClick={() => {
+                          explorer.selectEntry(entry);
+                        }}
+                        onDoubleClick={() => {
+                          if (canEnter) {
+                            explorer.navigate(entry.path);
+                          }
+                        }}
+                        onKeyDown={(event) => {
+                          handleRowKeyDown(event, entry, index);
+                        }}
+                      >
+                        <EntryKindIcon
+                          kind={entry.kind}
+                          available={entry.available}
+                          size={16}
+                        />
+                        <span className="finder-row-name" title={entry.path}>
+                          {displayName}
+                        </span>
+                        {showPathHint && (
+                          <span className="finder-row-dup mono">
+                            {entry.path}
+                          </span>
+                        )}
+                        {!entry.available && (
+                          <span className="finder-row-unavailable">不可用</span>
+                        )}
+                        {canEnter && (
+                          <button
+                            type="button"
+                            className="finder-row-enter"
+                            data-testid="finder-row-enter"
+                            aria-label={`进入 ${displayName}`}
+                            onClick={(event) => {
+                              event.stopPropagation();
+                              explorer.navigate(entry.path);
                             }}
                           >
-                            <td>
-                              <div className="explorer-name-cell">
-                                <EntryKindIcon kind={entry.kind} />
-                                <span className="explorer-name-text">
-                                  {displayName}
-                                </span>
-                                <span className="badge badge-muted">
-                                  {entryKindLabel(entry.kind)}
-                                </span>
-                                {!entry.available && (
-                                  <span className="badge badge-warn">
-                                    <AlertTriangle
-                                      size={11}
-                                      aria-hidden="true"
-                                      className="badge-icon"
-                                    />
-                                    记录存在 · 内容暂不可用
-                                  </span>
-                                )}
-                              </div>
-                              {showPathHint && (
-                                <div className="explorer-subpath mono muted">
-                                  {entry.path}
-                                </div>
-                              )}
-                            </td>
-                            <td className="explorer-desc-cell">
-                              {entry.description ? (
-                                <span className="explorer-desc-text">
-                                  {entry.description}
-                                </span>
-                              ) : !entry.available &&
-                                entry.unavailableReason ? (
-                                <span className="muted explorer-desc-text">
-                                  {entry.unavailableReason}
-                                </span>
-                              ) : (
-                                <span className="muted">—</span>
-                              )}
-                            </td>
-                            <td className="explorer-action-cell">
-                              {entry.kind === "bundle" && entry.available && (
-                                <button
-                                  type="button"
-                                  className="btn btn-ghost btn-sm"
-                                  onClick={(event) => {
-                                    event.stopPropagation();
-                                    explorer.navigate(entry.path);
-                                  }}
-                                >
-                                  <FolderOpen
-                                    size={13}
-                                    aria-hidden="true"
-                                    className="btn-icon"
-                                  />
-                                  <span>进入内部</span>
-                                </button>
-                              )}
-                              {entry.kind === "dir" && entry.available && (
-                                <button
-                                  type="button"
-                                  className="btn btn-ghost btn-sm"
-                                  onClick={(event) => {
-                                    event.stopPropagation();
-                                    explorer.navigate(entry.path);
-                                  }}
-                                >
-                                  <span>进入</span>
-                                </button>
-                              )}
-                            </td>
-                          </tr>
-                        );
-                      })}
-                    </tbody>
-                  </table>
+                            <ChevronRight size={15} aria-hidden="true" />
+                          </button>
+                        )}
+                      </div>
+                    );
+                  })}
                 </div>
 
                 {(explorer.listResponse?.truncated ||

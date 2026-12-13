@@ -7,15 +7,10 @@ export type ConsoleTab =
   "files" | "overview" | "runs" | "connections" | "storage" | "diagnostics";
 
 export type GlobalConsoleTab =
-  "overview" | "connections" | "storage" | "diagnostics";
+  "runs" | "overview" | "connections" | "storage" | "diagnostics";
 
 export function isGlobalConsoleTab(tab: ConsoleTab): tab is GlobalConsoleTab {
-  return (
-    tab === "overview" ||
-    tab === "connections" ||
-    tab === "storage" ||
-    tab === "diagnostics"
-  );
+  return tab !== "files";
 }
 
 export const consoleConfigSchema = z

@@ -7,7 +7,7 @@ import { SwarmProfileMenu } from "./SwarmProfileMenu.js";
 export interface TopBarProps {
   readonly title: string;
   readonly activeTab: ConsoleTab;
-  readonly onSelectPrimaryTab: (tab: "files" | "runs") => void;
+  readonly onSelectFiles: () => void;
   readonly onSelectGlobalView: (tab: GlobalConsoleTab) => void;
   readonly onOpenSpotlight: () => void;
   readonly swarmCtx: SwarmSelectionContextValue;
@@ -19,7 +19,7 @@ export interface TopBarProps {
 export function TopBar({
   title,
   activeTab,
-  onSelectPrimaryTab,
+  onSelectFiles,
   onSelectGlobalView,
   onOpenSpotlight,
   swarmCtx,
@@ -33,42 +33,19 @@ export function TopBar({
   return (
     <header className="topbar-3col" aria-label="Console Top Bar">
       <div className="topbar-left">
-        <div className="topbar-brand">
+        <button
+          type="button"
+          className="topbar-brand-btn"
+          data-testid="topbar-brand"
+          title={title}
+          aria-label={`${title} — 返回 Files`}
+          onClick={onSelectFiles}
+        >
           <span className="brand-mark" aria-hidden="true">
             IC
           </span>
-          <span className="topbar-brand-title">{title}</span>
-        </div>
-        <nav className="topbar-nav" aria-label="主导航">
-          <button
-            type="button"
-            className={
-              activeTab === "files"
-                ? "topbar-nav-btn topbar-nav-btn-active"
-                : "topbar-nav-btn"
-            }
-            aria-current={activeTab === "files" ? "page" : undefined}
-            onClick={() => {
-              onSelectPrimaryTab("files");
-            }}
-          >
-            Files
-          </button>
-          <button
-            type="button"
-            className={
-              activeTab === "runs"
-                ? "topbar-nav-btn topbar-nav-btn-active"
-                : "topbar-nav-btn"
-            }
-            aria-current={activeTab === "runs" ? "page" : undefined}
-            onClick={() => {
-              onSelectPrimaryTab("runs");
-            }}
-          >
-            Sessions
-          </button>
-        </nav>
+          <span className="topbar-brand-title">IPAB Console</span>
+        </button>
       </div>
 
       <div className="topbar-center">

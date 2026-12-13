@@ -1,3 +1,4 @@
+import type { ReactNode } from "react";
 import { ArrowLeft } from "lucide-react";
 import {
   formatBytes,
@@ -67,6 +68,7 @@ export interface GlobalSystemViewProps {
   readonly busy: boolean;
   readonly hasClient: boolean;
   readonly onManualRefresh: () => void;
+  readonly runsContent?: ReactNode;
 }
 
 export function GlobalSystemView({
@@ -84,6 +86,7 @@ export function GlobalSystemView({
   busy,
   hasClient,
   onManualRefresh,
+  runsContent,
 }: GlobalSystemViewProps) {
   return (
     <div className="global-view-root" data-testid="global-system-view">
@@ -150,6 +153,8 @@ export function GlobalSystemView({
         </div>
       </div>
 
+      {tab === "runs" && runsContent}
+
       {tab === "overview" && (
         <>
           <article
@@ -166,16 +171,21 @@ export function GlobalSystemView({
               {swarmCtx.selectionState === "loading" ? (
                 <span className="badge badge-muted">加载状态中…</span>
               ) : swarmCtx.selectedSwarm ? (
-                <span
-                  className={availabilityTone(
-                    swarmCtx.selectedSwarm.availability,
-                  )}
-                >
-                  {availabilityLabel(
+                (() => {
+                  const statusLabel = availabilityLabel(
                     swarmCtx.selectedSwarm.availability,
                     swarmCtx.selectedSwarm.transport,
-                  )}
-                </span>
+                  );
+                  return statusLabel ? (
+                    <span
+                      className={availabilityTone(
+                        swarmCtx.selectedSwarm.availability,
+                      )}
+                    >
+                      {statusLabel}
+                    </span>
+                  ) : null;
+                })()
               ) : (
                 <span className="badge badge-warn">未选择</span>
               )}
@@ -288,20 +298,11 @@ export function GlobalSystemView({
                       <span className={badgeTone(swarmCtx.selectedSwarm.write)}>
                         write:{swarmCtx.selectedSwarm.write}
                       </span>
-                      {swarmCtx.selectedSwarm.availability === "stale" && (
-                        <span className="badge badge-warn">已过期</span>
-                      )}
                     </div>
                     {swarmCtx.selectedSwarm.availability === "unobserved" && (
                       <p className="footnote">
                         被动视图不会自动连网探测远端 Hub；请点击「探测连接 /
                         重试」以执行只读验证。
-                      </p>
-                    )}
-                    {swarmCtx.selectedSwarm.availability === "stale" && (
-                      <p className="footnote">
-                        上次观测结果已过期，以下数据为上次记录；可点击「探测连接
-                        / 重试」刷新。
                       </p>
                     )}
                     {(swarmCtx.selectedSwarm.availability === "offline" ||

@@ -12,11 +12,11 @@ import type { SwarmSelectionContextValue } from "./swarm-context.js";
 export function availabilityLabel(
   availability: SwarmAvailability,
   transport: SwarmCatalogEntry["transport"],
-): string {
+): string | null {
   if (availability === "available") {
     return transport === "local" ? "本机可用" : "已连接";
   }
-  if (availability === "stale") return "观测过期";
+  if (availability === "stale") return null;
   if (availability === "unobserved") return "尚未观测";
   if (availability === "offline") return "离线";
   if (availability === "unauthorized") return "无权限";
@@ -25,8 +25,10 @@ export function availabilityLabel(
 }
 
 export function availabilityTone(availability: SwarmAvailability): string {
-  if (availability === "available") return "badge badge-ok";
-  if (availability === "stale" || availability === "unsupported") {
+  if (availability === "available" || availability === "stale") {
+    return "badge badge-ok";
+  }
+  if (availability === "unsupported") {
     return "badge badge-warn";
   }
   if (
@@ -60,6 +62,7 @@ export const GLOBAL_VIEW_ITEMS: readonly {
   readonly label: string;
   readonly subtitle: string;
 }[] = [
+  { id: "runs", label: "Sessions", subtitle: "运行与会话" },
   { id: "overview", label: "Overview", subtitle: "系统总览" },
   { id: "connections", label: "Swarms", subtitle: "原 Connections" },
   { id: "storage", label: "Storage", subtitle: "本地存储与保留" },
@@ -81,8 +84,10 @@ function statusDotClass(
 ): string {
   if (selectionState === "loading") return "status-dot status-dot-muted";
   if (!availability) return "status-dot status-dot-warn";
-  if (availability === "available") return "status-dot status-dot-ok";
-  if (availability === "stale" || availability === "unsupported") {
+  if (availability === "available" || availability === "stale") {
+    return "status-dot status-dot-ok";
+  }
+  if (availability === "unsupported") {
     return "status-dot status-dot-warn";
   }
   if (
@@ -201,6 +206,10 @@ export function SwarmProfileMenu({
             swarmCtx.catalog.map((entry) => {
               const selected =
                 entry.identityKey === swarmCtx.selectedIdentityKey;
+              const badgeText = availabilityLabel(
+                entry.availability,
+                entry.transport,
+              );
               return (
                 <DropdownMenu.Item
                   key={entry.identityKey}
@@ -225,9 +234,11 @@ export function SwarmProfileMenu({
                       {formatSwarmOptionLabel(entry, duplicateDisplayNames)}
                     </span>
                   </span>
-                  <span className={availabilityTone(entry.availability)}>
-                    {availabilityLabel(entry.availability, entry.transport)}
-                  </span>
+                  {badgeText && (
+                    <span className={availabilityTone(entry.availability)}>
+                      {badgeText}
+                    </span>
+                  )}
                 </DropdownMenu.Item>
               );
             })

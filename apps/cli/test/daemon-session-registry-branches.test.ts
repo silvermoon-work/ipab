@@ -1264,11 +1264,6 @@ describe(
         await reg1.openSession({ target: FAKE_BUNDLE_CID, swarm: "local" })
       ).session.sessionId;
 
-      // Editable open without save throws VALIDATION_ERROR
-      await expect(reg1.closeSession({ sessionId: s1 })).rejects.toMatchObject({
-        code: "VALIDATION_ERROR",
-      });
-
       // Concurrent closeSession calls share closingPromise immediately without duplicate publishOutput
       const close1 = reg1.closeSession({
         sessionId: s1,

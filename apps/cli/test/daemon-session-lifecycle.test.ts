@@ -418,11 +418,11 @@ describe(
 );
 
 describe(
-  "TC-22: editable open sessions require an explicit save",
+  "TC-22: unified graceful session_close without mandatory save flag",
   { tags: ["unit"] },
   () => {
-    it("rejects session_close without save for an editable open session", async () => {
-      const { client, managed } = await boot();
+    it("gracefully closes an editable open session without requiring save: boolean", async () => {
+      const { client } = await boot();
       const opened = await open(client);
       expect(opened.readOnly).toBe(false);
 
@@ -430,12 +430,13 @@ describe(
         name: "session_close",
         arguments: { sessionId: opened.sessionId },
       });
-      expect(closed.isError).toBe(true);
-      const error = errorOf(closed);
-      expect(error.code).toBe("VALIDATION_ERROR");
-      expect(error.message ?? "").toContain("save");
-      // Nothing was closed or terminated by the rejected call.
-      expect(managed[0]?.closeCount).toBe(0);
+      expect(closed.isError, textOf(closed)).toBeFalsy();
+      const body = closed.structuredContent as {
+        status?: string;
+        saved?: boolean;
+      };
+      expect(body.status).toBe("finished");
+      expect(body.saved).toBe(false);
     });
   },
 );

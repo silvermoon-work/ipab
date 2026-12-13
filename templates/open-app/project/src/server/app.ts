@@ -1,12 +1,10 @@
 import {
-  defineAction,
   defineEditor,
-  defineFormat,
-  defineModel,
-  defineOpenApp,
   readOpenFile,
+  type BundleCodec,
+  type EditorOperator,
+  type EditorQuery,
 } from "@ipab/open-sdk";
-import { defineMcpApp } from "@ipab/open-sdk/mcp-apps";
 import { z } from "zod";
 import documentType from "../../schemas/document.json" with { type: "json" };
 import {
@@ -15,16 +13,13 @@ import {
   type DocumentModel,
 } from "../shared/model.js";
 
+export { supportedTypes } from "@ipab/open-sdk";
+
 const MAX_DOCUMENT_BYTES = 1024 * 1024;
 const emptyInputSchema = z.object({}).strict();
 
-const documentModel = defineModel<DocumentModel>({
-  parse: (value) => documentSchema.parse(value),
-});
-
-const documentFormat = defineFormat({
+const documentCodec: BundleCodec<DocumentModel> = {
   type: documentType,
-  model: documentModel,
   async load(bundle, { signal }) {
     const bytes = await readOpenFile(
       await bundle.readFile(bundle.manifest.entry, signal ? { signal } : {}),
@@ -46,126 +41,45 @@ const documentFormat = defineFormat({
     }
     return { [bundle.manifest.entry]: encoded };
   },
-});
+};
 
-const readDocumentAction = defineAction({
-  kind: "read",
-  model: documentModel,
+const readDocumentQuery: EditorQuery<
+  DocumentModel,
+  Record<string, never>,
+  DocumentModel
+> = {
+  description: "Read the current document title and content.",
   input: emptyInputSchema,
-  output: documentSchema,
-  run: ({ model }) => model,
-});
+  viewUri: OPEN_APP_VIEW_URI,
+  execute: (model) => model,
+};
 
-const updateDocumentAction = defineAction({
-  kind: "write",
-  model: documentModel,
+const updateDocumentOperator: EditorOperator<DocumentModel, DocumentModel> = {
+  description: "Update the document title and content in the Open session.",
   input: documentSchema,
-  output: documentSchema,
-  run: ({ model, input }) => {
-    model.title = input.title;
-    model.text = input.text;
-    return model;
+  apply: (_prev, input) => ({
+    title: input.title,
+    text: input.text,
+  }),
+};
+
+export const documentEditor = defineEditor<DocumentModel>({
+  name: "open-app",
+  version: "0.1.0",
+  model: documentSchema,
+  codecs: [documentCodec],
+  queries: {
+    read_document: readDocumentQuery,
   },
-});
-
-const documentEditor = defineEditor({
-  id: "document",
-  model: documentModel,
-  formats: [documentFormat],
-  actions: {
-    read_document: readDocumentAction,
-    update_document: updateDocumentAction,
+  operators: {
+    update_document: updateDocumentOperator,
   },
-});
-
-export const openApp = defineOpenApp({
-  editors: [documentEditor],
-});
-
-function escapeHtml(value: string): string {
-  return value.replace(
-    /[&<>"']/g,
-    (character) =>
-      ({
-        "&": "&amp;",
-        "<": "&lt;",
-        ">": "&gt;",
-        '"': "&quot;",
-        "'": "&#39;",
-      })[character] ?? character,
-  );
-}
-
-export const openMcpApp = defineMcpApp({
-  serverInfo: { name: "open-app", version: "0.1.0" },
   views: [
     {
+      resourceUri: OPEN_APP_VIEW_URI,
       name: "editor-view",
       description: "Editable document view for this IPAB Open App.",
-      resourceUri: OPEN_APP_VIEW_URI,
-      async renderHtml(session, { readAppAsset, signal }) {
-        if (readAppAsset) {
-          const bytes = await readAppAsset(
-            "resources/mcp/editor.html",
-            signal ? { signal } : {},
-          );
-          return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
-        }
-        const model = documentSchema.parse(session.model);
-        return `<!doctype html><html lang="en"><head><meta charset="UTF-8" /><title>${escapeHtml(model.title || "Open App")}</title></head><body><h1>${escapeHtml(model.title || "Open App")}</h1><pre>${escapeHtml(model.text)}</pre></body></html>`;
-      },
-    },
-  ],
-  tools: [
-    {
-      name: "read_document",
-      description: "Read the current document title, content, and revision.",
-      inputSchema: emptyInputSchema,
-      viewUri: OPEN_APP_VIEW_URI,
-      visibility: ["model", "app"],
-      annotations: { readOnlyHint: true },
-      handler: (_input, { session }) => {
-        const snapshot = session.snapshot();
-        const model = documentSchema.parse(snapshot.model);
-        const payload = {
-          model,
-          revision: snapshot.revision,
-          readOnly: session.readOnly,
-          status: session.status,
-        };
-        return {
-          content: [{ type: "text", text: JSON.stringify(payload) }],
-          structuredContent: payload,
-        };
-      },
-    },
-    {
-      name: "update_document",
-      description: "Update the document title and content in the Open session.",
-      inputSchema: documentSchema,
-      viewUri: OPEN_APP_VIEW_URI,
-      visibility: ["model", "app"],
-      async handler(rawInput, { session, signal }) {
-        const input = documentSchema.parse(rawInput);
-        await session.invoke("update_document", input, signal);
-        const snapshot = session.snapshot();
-        const model = documentSchema.parse(snapshot.model);
-        const payload = {
-          model,
-          revision: snapshot.revision,
-          readOnly: session.readOnly,
-          status: session.status,
-        };
-        return {
-          content: [
-            {
-              type: "text",
-              text: `Updated document to revision ${String(snapshot.revision)}.`,
-            },
-          ],
-          structuredContent: payload,
-        };
-      },
+      entry: "resources/mcp/editor.html",
     },
   ],
 });

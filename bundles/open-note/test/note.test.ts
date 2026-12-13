@@ -1,18 +1,19 @@
 import { cid, fixture } from "./fixtures.js";
 import { describe, expect, it, vi } from "vitest";
 import {
-  noteApp,
+  noteEditor,
   noteV1,
   noteV2,
   readBounded,
-  readEntry,
+  readEntryQuery,
+  showNoteQuery,
   supportedTypes,
-  updateNote,
+  updateNoteOperator,
 } from "../src/app.js";
 
-describe("dual exact Note formats", { tags: ["unit"] }, () => {
+describe("dual exact Note codecs", { tags: ["unit"] }, () => {
   it("preserves the original exact v1 type and adds exactly one distinct v2 type", async () => {
-    const types = await supportedTypes(noteApp);
+    const types = await supportedTypes(noteEditor);
     expect(types).toHaveLength(2);
     expect(types[0]!.typeCid).toBe(
       "bafyreibjsgv6lx4gnz75ie5bufxy2akoiuewnwlmvwzopuhkpfr2iwupmi",
@@ -27,15 +28,15 @@ describe("dual exact Note formats", { tags: ["unit"] }, () => {
     "loads v%s into the same model and saves only its entry in the original format",
     async (version) => {
       const { bundle, paths, files } = await fixture(version);
-      const format = version === 1 ? noteV1 : noteV2;
-      const loaded = await format.load(bundle, {});
+      const codec = version === 1 ? noteV1 : noteV2;
+      const loaded = await codec.load(bundle, {});
       expect(loaded).toMatchObject({
         title: expect.stringContaining("Hello, Open") as unknown,
         text: expect.any(String) as unknown,
       });
       expect(paths).toEqual(["note.json"]);
       const updated = { title: "Changed", text: "Body" };
-      const patch = await format.save!(updated, { bundle });
+      const patch = await codec.save!(updated, { bundle });
       expect(Object.keys(patch)).toEqual(["note.json"]);
       expect(JSON.parse(new TextDecoder().decode(patch["note.json"]))).toEqual(
         version === 1
@@ -69,16 +70,16 @@ describe("dual exact Note formats", { tags: ["unit"] }, () => {
   );
   it("rejects prior cancellation before opening entry or saving and cancels a blocked read", async () => {
     const { bundle, paths } = await fixture();
-    for (const format of [noteV1, noteV2]) {
+    for (const codec of [noteV1, noteV2]) {
       await expect(
-        format.load(bundle, { signal: AbortSignal.abort() }),
+        codec.load(bundle, { signal: AbortSignal.abort() }),
       ).rejects.toThrow();
-      await expect(
-        format.save!(
+      expect(() =>
+        codec.save!(
           { title: "a", text: "b" },
           { bundle, signal: AbortSignal.abort() },
         ),
-      ).rejects.toThrow();
+      ).toThrow();
     }
     expect(paths).toEqual([]);
     const cancel = vi.fn();
@@ -103,19 +104,26 @@ describe("dual exact Note formats", { tags: ["unit"] }, () => {
         }),
       ),
     ).toEqual({});
-    await expect(
+    expect(() =>
       noteV1.save!({ title: "", text: "x".repeat(1024 * 1024) }, { bundle }),
-    ).rejects.toThrow("exceeds");
+    ).toThrow("exceeds");
   });
-  it("uses the same model validators and typed read/write Actions", async () => {
-    const draft = { title: "Before", text: "One" };
-    expect(readEntry.kind).toBe("read");
-    expect(updateNote.kind).toBe("write");
-    expect(await readEntry.execute(draft, {})).toEqual(draft);
+  it("exposes pure queries and operators with strict input validation", async () => {
+    const initial = { title: "Before", text: "One" };
+    expect(await readEntryQuery.execute(initial, {}, {})).toEqual(initial);
+    const shown = await showNoteQuery.execute(initial, {}, {});
+    expect(shown.model).toEqual(initial);
+    expect(shown.summary).toContain("# Before");
+    expect(shown.blocks.length).toBeGreaterThanOrEqual(2);
+
     const next = { title: "After", text: "Two" };
-    expect(await updateNote.execute(draft, next)).toEqual(next);
-    expect(draft).toEqual(next);
-    expect(() => updateNote.input.parse({ ...next, path: "secret" })).toThrow();
-    expect(() => readEntry.input.parse({ cid })).toThrow();
+    const updated = await updateNoteOperator.apply(initial, next, {});
+    expect(updated).toEqual(next);
+    expect(initial).toEqual({ title: "Before", text: "One" });
+
+    expect(() =>
+      updateNoteOperator.input.parse({ ...next, path: "secret" }),
+    ).toThrow();
+    expect(() => readEntryQuery.input.parse({ cid })).toThrow();
   });
 });

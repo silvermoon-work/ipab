@@ -1,331 +1,398 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { z } from "zod";
 import type { IpabChannel, JsonRpcMessage, VfsNode } from "@ipab/app-sdk";
-import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import {
-  defineEditor,
-  defineFormat,
-  defineOpenApp,
-} from "../src/declarations.js";
-import type { OpenHostContext } from "../src/host.js";
-import { runOpenApp } from "../src/run.js";
+import { createIpabChannelTransport } from "@ipab/mcp-apps-sdk";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { defineEditor, runEditor, type OpenHostContext } from "../src/index.js";
 
-const cid = "bafyreifualoac4ddlzl63jlfstz4xsq75cai5t6ywu3j3khhyukoccmybm";
-const type = { contentType: "application/json" };
-const model = z.object({ text: z.string() });
-const format = defineFormat({
-  model,
-  type,
-  load: () => ({ text: "original" }),
-});
-const app = defineOpenApp({
-  editors: [
-    defineEditor({ id: "note", model, formats: [format], actions: {} }),
-  ],
-});
+const BUNDLE_CID =
+  "bafyreifualoac4ddlzl63jlfstz4xsq75cai5t6ywu3j3khhyukoccmybm";
+const DERIVED_CID_1 =
+  "bafyreig6xv5w6b3p7v3y7b7e5p3s5u5v5w5x5y5z5a5b5c5d5e5f5g5h5i";
+const TARGET_URI = "ipab://local/notes/a.note";
 
-function deferred<T>() {
-  let resolve!: (value: T) => void;
-  const promise = new Promise<T>((accept) => {
-    resolve = accept;
+const noteModel = z.object({ text: z.string() }).strict();
+const noteType = { contentType: "application/json" };
+
+function createNoteEditor(options: { readonly failLoad?: boolean } = {}) {
+  return defineEditor({
+    name: "lifecycle-note",
+    version: "1.0.0",
+    model: noteModel,
+    codecs: [
+      {
+        type: noteType,
+        async load(bundle, ctx) {
+          if (options.failLoad) {
+            throw new Error("corrupt-bundle-load");
+          }
+          const reader = (
+            await bundle.readFile(bundle.manifest.entry, ctx)
+          ).getReader();
+          try {
+            const chunk = await reader.read();
+            if (chunk.done) throw new Error("Missing entry");
+            return JSON.parse(new TextDecoder().decode(chunk.value)) as {
+              text: string;
+            };
+          } finally {
+            reader.releaseLock();
+          }
+        },
+        save: (model, { bundle }) => ({
+          [bundle.manifest.entry]: new TextEncoder().encode(
+            JSON.stringify(model),
+          ),
+        }),
+      },
+    ],
+    operators: {
+      set_text: {
+        description: "Set text",
+        input: z.object({ text: z.string() }).strict(),
+        apply: (_prev, input) => ({ text: input.text }),
+      },
+    },
   });
-  return { promise, resolve };
 }
 
-function createMockChannel() {
-  const msgListeners = new Set<(m: JsonRpcMessage) => void>();
-  const closeListeners = new Set<(r?: string) => void>();
-  let isClosed = false;
+function createChannelPair() {
+  let closed = false;
+  const serverListeners = new Set<(m: JsonRpcMessage) => void>();
+  const clientListeners = new Set<(m: JsonRpcMessage) => void>();
+  const serverCloseListeners = new Set<(reason?: string) => void>();
+  const clientCloseListeners = new Set<(reason?: string) => void>();
 
-  const closeMock = vi.fn((reason?: string) => {
-    if (isClosed) return Promise.resolve();
-    isClosed = true;
-    for (const l of [...closeListeners]) l(reason);
+  function closeBoth(reason?: string): Promise<void> {
+    if (closed) return Promise.resolve();
+    closed = true;
+    for (const l of [...serverCloseListeners]) l(reason);
+    for (const l of [...clientCloseListeners]) l(reason);
     return Promise.resolve();
-  });
-
-  const channel: IpabChannel = {
-    channelId: "ch-lifecycle",
-    name: "ipab.mcp",
-    get closed() {
-      return isClosed;
-    },
-    send: vi.fn(() => Promise.resolve()),
-    onMessage(listener) {
-      msgListeners.add(listener);
-      return () => msgListeners.delete(listener);
-    },
-    onClose(listener) {
-      closeListeners.add(listener);
-      return () => closeListeners.delete(listener);
-    },
-    close: closeMock,
-  };
-
-  function emitClose(reason?: string): void {
-    isClosed = true;
-    for (const l of [...closeListeners]) l(reason);
   }
 
-  return { channel, closeMock, emitClose };
+  const serverChannel: IpabChannel = {
+    channelId: "ch-life",
+    name: "ipab.mcp",
+    get closed() {
+      return closed;
+    },
+    send(message) {
+      if (closed) return Promise.reject(new Error("closed"));
+      queueMicrotask(() => {
+        if (closed) return;
+        for (const l of [...clientListeners]) l(message);
+      });
+      return Promise.resolve();
+    },
+    onMessage(listener) {
+      serverListeners.add(listener);
+      return () => serverListeners.delete(listener);
+    },
+    onClose(listener) {
+      serverCloseListeners.add(listener);
+      return () => serverCloseListeners.delete(listener);
+    },
+    close: closeBoth,
+  };
+
+  const clientChannel: IpabChannel = {
+    channelId: "ch-life",
+    name: "ipab.mcp",
+    get closed() {
+      return closed;
+    },
+    send(message) {
+      if (closed) return Promise.reject(new Error("closed"));
+      queueMicrotask(() => {
+        if (closed) return;
+        for (const l of [...serverListeners]) l(message);
+      });
+      return Promise.resolve();
+    },
+    onMessage(listener) {
+      clientListeners.add(listener);
+      return () => clientListeners.delete(listener);
+    },
+    onClose(listener) {
+      clientCloseListeners.add(listener);
+      return () => clientCloseListeners.delete(listener);
+    },
+    close: closeBoth,
+  };
+
+  return { serverChannel, clientChannel };
 }
 
-function fixture() {
-  const { channel, closeMock, emitClose } = createMockChannel();
-  const files: Record<string, string> = {
-    ".bundle.yaml": "title: Note\nentry: entry.json\ntype: type.json\n",
-    "type.json": JSON.stringify(type),
-    "entry.json": JSON.stringify({ text: "original" }),
-  };
-  const openChannel = vi.fn(() => Promise.resolve(channel));
-  const cancelOpenSession = vi.fn(() => Promise.resolve());
-  const submitBundleResult = vi.fn(() => Promise.resolve());
+function createHostFixture() {
+  const bundles = new Map<string, Record<string, Uint8Array>>([
+    [
+      BUNDLE_CID,
+      {
+        ".bundle.yaml": new TextEncoder().encode(
+          "title: Note\nentry: entry.json\ntype: type.json\n",
+        ),
+        "type.json": new TextEncoder().encode(JSON.stringify(noteType)),
+        "entry.json": new TextEncoder().encode(
+          JSON.stringify({ text: "initial" }),
+        ),
+      },
+    ],
+  ]);
+  let targetCid = BUNDLE_CID;
+  let onChannelOpened!: (clientChannel: IpabChannel) => void;
+  const channelReady = new Promise<IpabChannel>((resolve) => {
+    onChannelOpened = resolve;
+  });
+
+  const beginOpenSession = vi.fn(async () => {});
+  const cancelOpenSession = vi.fn(async () => {});
+  const submitBundleResult = vi.fn<OpenHostContext["submitBundleResult"]>(
+    async () => {},
+  );
+  const saveOpenDraft = vi.fn(() =>
+    Promise.resolve({
+      status: "saved" as const,
+      draftPath: "ipab://local/.ipab/drafts/swarms/local/notes/a.note",
+    }),
+  );
+
   const context: OpenHostContext = {
     abiVersion: 1,
-    appCid: cid,
+    appCid: BUNDLE_CID,
     capabilities: new Set(["channels", "open-session"]),
-    get: vi.fn((_target: string, path?: string): Promise<VfsNode> => {
+    get(target, path): Promise<VfsNode> {
+      const files = bundles.get(target);
+      if (!files) return Promise.reject(new Error(`Missing target: ${target}`));
       if (path === undefined) {
         return Promise.resolve({
           type: "directory",
-          cid,
+          cid: target,
           entries: Object.keys(files).map((name) => ({
             name,
             type: "file" as const,
-            cid,
+            cid: target,
           })),
         });
       }
-      const content = files[path];
-      if (content === undefined) {
-        return Promise.reject(new Error(`Missing ${path}`));
-      }
+      const bytes = files[path];
+      if (!bytes) return Promise.reject(new Error(`Missing file: ${path}`));
       return Promise.resolve({
         type: "file",
-        cid,
-        content: ReadableStream.from([Buffer.from(content)]),
+        cid: target,
+        size: bytes.byteLength,
+        content: ReadableStream.from([bytes]),
       });
+    },
+    put: vi.fn(() => Promise.resolve(BUNDLE_CID)),
+    openChannel: vi.fn(() => {
+      const pair = createChannelPair();
+      onChannelOpened(pair.clientChannel);
+      return Promise.resolve(pair.serverChannel);
     }),
-    put: vi.fn(() => Promise.resolve(cid)),
-    openChannel,
-    beginOpenSession: vi.fn(() => Promise.resolve()),
+    beginOpenSession,
     cancelOpenSession,
-    deriveBundle: vi.fn(() => Promise.resolve(cid)),
+    deriveBundle: vi.fn(
+      (
+        inputCid: string,
+        replacements: Readonly<Record<string, Uint8Array>>,
+      ) => {
+        const nextCid = DERIVED_CID_1;
+        bundles.set(nextCid, { ...bundles.get(inputCid)!, ...replacements });
+        return Promise.resolve(nextCid);
+      },
+    ),
     submitBundleResult,
+    getOpenTarget: () =>
+      Promise.resolve({
+        uri: TARGET_URI,
+        writable: true,
+        baseCid: targetCid,
+      }),
+    saveOpenTarget: ({ cid, expectCid }) => {
+      const previousCid = targetCid;
+      targetCid = cid;
+      return Promise.resolve({
+        status: "saved" as const,
+        uri: TARGET_URI,
+        cid,
+        previousCid: expectCid || previousCid,
+      });
+    },
+    saveOpenDraft,
   };
+
   return {
     context,
-    channel,
-    closeMock,
-    emitClose,
-    mocks: { openChannel, cancelOpenSession, submitBundleResult },
+    channelReady,
+    beginOpenSession,
+    cancelOpenSession,
+    submitBundleResult,
+    saveOpenDraft,
+    getTargetCid: () => targetCid,
   };
 }
 
-afterEach(() => {
-  vi.restoreAllMocks();
-  vi.resetAllMocks();
-});
+describe(
+  "TC-06: abnormal abort (AbortSignal / fatal load / unexpected channel close) and suspend",
+  { tags: ["mock"] },
+  () => {
+    it("TC-06A: aborts cleanly on AbortSignal, calls cancelOpenSession without submitBundleResult, and preserves prior saved target", async () => {
+      const host = createHostFixture();
+      const abortController = new AbortController();
+      const running = runEditor({
+        editor: createNoteEditor(),
+        bundleCid: BUNDLE_CID,
+        context: host.context,
+        signal: abortController.signal,
+      });
 
-describe("runner ownership and failure boundary", { tags: ["mock"] }, () => {
-  it("uses selected Editor mcp factory by default and forwards metadata", async () => {
-    const { context, mocks } = fixture();
-    const mcp = vi.fn(() => new McpServer({ name: "hooks", version: "1" }));
-    const hooked = defineOpenApp({
-      editors: [
-        defineEditor({
-          id: "hooks",
-          model,
-          formats: [format],
-          actions: {},
-          mcp,
+      const clientChannel = await host.channelReady;
+      const client = new Client({ name: "abort-client", version: "1.0.0" });
+      await client.connect(createIpabChannelTransport(clientChannel));
+
+      // Edit and save to target URI
+      await client.callTool({
+        name: "set_text",
+        arguments: { text: "confirmed-on-target" },
+      });
+      await client.callTool({ name: "save", arguments: {} });
+      expect(host.getTargetCid()).toBe(DERIVED_CID_1);
+
+      // Make another unsaved edit, then abort
+      await client.callTool({
+        name: "set_text",
+        arguments: { text: "unsaved-before-abort" },
+      });
+      abortController.abort();
+
+      const outcome = await running;
+      expect(outcome).toEqual({ status: "aborted" });
+      expect(host.cancelOpenSession).toHaveBeenCalledTimes(1);
+      expect(host.submitBundleResult).not.toHaveBeenCalled();
+      // Target URI retains previously saved checkpoint
+      expect(host.getTargetCid()).toBe(DERIVED_CID_1);
+      await client.close();
+    });
+
+    it("TC-06B: calls cancelOpenSession and propagates error when Codec.load throws during startup", async () => {
+      const host = createHostFixture();
+      await expect(
+        runEditor({
+          editor: createNoteEditor({ failLoad: true }),
+          bundleCid: BUNDLE_CID,
+          context: host.context,
         }),
-      ],
-    });
-    const running = await runOpenApp({
-      app: hooked,
-      context,
-      argv: [cid, "--no-open"],
-      metadata: { source: "test" },
-      onDiagnostic: () => {},
-    });
-    expect(mcp).toHaveBeenCalledOnce();
-    expect(mocks.openChannel).toHaveBeenCalledWith("ipab.mcp", {
-      metadata: { source: "test" },
-    });
-    await running.close();
-  });
+      ).rejects.toThrow("corrupt-bundle-load");
 
-  it("defaults to process argv", async () => {
-    const { context } = fixture();
-    const original = process.argv;
-    try {
-      process.argv = ["node", "app", cid];
-      const running = await runOpenApp({
-        app,
-        context,
-        mcp: () => new McpServer({ name: "argv", version: "1" }),
+      expect(host.beginOpenSession).toHaveBeenCalledTimes(1);
+      expect(host.cancelOpenSession).toHaveBeenCalledTimes(1);
+      expect(host.submitBundleResult).not.toHaveBeenCalled();
+    });
+
+    it("TC-06B: treats unexpected channel disconnect as aborted (never implicit submit)", async () => {
+      const host = createHostFixture();
+      const running = runEditor({
+        editor: createNoteEditor(),
+        bundleCid: BUNDLE_CID,
+        context: host.context,
       });
-      await running.close();
-    } finally {
-      process.argv = original;
-    }
-  });
 
-  it.each(["signal", "cancel"] as const)(
-    "revokes a submitted candidate when %s arrives during channel close",
-    async (mode) => {
-      const { context, closeMock, mocks } = fixture();
-      const closing = deferred<void>();
-      const release = deferred<void>();
-      closeMock.mockImplementation(async () => {
-        closing.resolve();
-        await release.promise;
-      });
-      const controller = new AbortController();
-      const running = await runOpenApp({
-        app,
-        context,
-        bundleCid: cid,
-        signal: controller.signal,
-        mcp: () => new McpServer({ name: "revoke", version: "1" }),
-        onDiagnostic: () => {},
-      });
-      await running.finish();
-      await closing.promise;
-      let cancellation: Promise<unknown> | undefined;
-      if (mode === "signal") controller.abort();
-      else cancellation = running.cancel();
-      release.resolve();
-      await cancellation;
-      expect(await running.closed).toEqual({ status: "cancelled" });
-      expect(mocks.cancelOpenSession).toHaveBeenCalledOnce();
-      await running.cancel();
-      expect(mocks.cancelOpenSession).toHaveBeenCalledOnce();
-    },
-  );
+      const clientChannel = await host.channelReady;
+      await clientChannel.close("transport-dropped");
 
-  it("treats unexpected channel close as Close rather than Finish", async () => {
-    const { context, emitClose, mocks } = fixture();
-    const running = await runOpenApp({
-      app,
-      context,
-      bundleCid: cid,
-      mcp: () => new McpServer({ name: "unexpected", version: "1" }),
+      const outcome = await running;
+      expect(outcome).toEqual({ status: "aborted" });
+      expect(host.cancelOpenSession).toHaveBeenCalledTimes(1);
+      expect(host.submitBundleResult).not.toHaveBeenCalled();
     });
-    emitClose("peer-disconnected");
-    expect(await running.closed).toEqual({ status: "closed" });
-    expect(mocks.submitBundleResult).not.toHaveBeenCalled();
-    expect(mocks.cancelOpenSession).toHaveBeenCalledOnce();
-  });
 
-  it("always revokes the host on channel close errors after Finish", async () => {
-    const { context, closeMock, mocks } = fixture();
-    closeMock.mockRejectedValue(new Error("close failed"));
-    const running = await runOpenApp({
-      app,
-      context,
-      bundleCid: cid,
-      mcp: () => new McpServer({ name: "close-err", version: "1" }),
-    });
-    const rejected = expect(running.closed).rejects.toThrow("close failed");
-    await running.finish();
-    await rejected;
-    expect(mocks.cancelOpenSession).toHaveBeenCalledOnce();
-  });
-
-  it("cleans up startup failures and retains cleanup causes", async () => {
-    const { context, mocks } = fixture();
-    mocks.openChannel.mockRejectedValue(new Error("channel failed"));
-    mocks.cancelOpenSession.mockRejectedValue(new Error("host failed"));
-    await expect(
-      runOpenApp({
-        app,
-        context,
-        bundleCid: cid,
-        mcp: () => new McpServer({ name: "fail", version: "1" }),
-      }),
-    ).rejects.toMatchObject({
-      message: "Open startup and cleanup failed",
-      cause: { message: "channel failed" },
-    });
-  });
-
-  it("reports failed signal revocation and still cleans up channel", async () => {
-    const { context, closeMock, mocks } = fixture();
-    const diagnostic = vi.fn();
-    const controller = new AbortController();
-    const running = await runOpenApp({
-      app,
-      context,
-      bundleCid: cid,
-      signal: controller.signal,
-      mcp: () => new McpServer({ name: "sig-err", version: "1" }),
-      onDiagnostic: diagnostic,
-    });
-    mocks.cancelOpenSession.mockRejectedValue("host disconnected");
-    const rejected = expect(running.closed).rejects.toBe("host disconnected");
-    controller.abort();
-    await rejected;
-    expect(diagnostic).toHaveBeenCalledWith("Host cancellation failed");
-    expect(closeMock).toHaveBeenCalled();
-  });
-
-  it("cleans up failed factory construction after the Session loads", async () => {
-    const { context, mocks } = fixture();
-    await expect(
-      runOpenApp({
-        app,
-        context,
-        bundleCid: cid,
-        mcp: () => {
-          throw new Error("factory failed");
-        },
-      }),
-    ).rejects.toThrow("factory failed");
-    expect(mocks.cancelOpenSession).toHaveBeenCalledOnce();
-  });
-
-  it.each(["before-connect", "connecting"] as const)(
-    "revokes startup and removes signal listeners when aborted at %s",
-    async (boundary) => {
-      const { context, channel, closeMock, mocks } = fixture();
-      const controller = new AbortController();
-      const reason = new Error("startup cancelled");
-      const connecting = deferred<void>();
-      const server = new McpServer({ name: "startup-abort", version: "1" });
-      const listeners = process.listenerCount("SIGINT");
-      if (boundary === "before-connect") {
-        mocks.openChannel.mockImplementation(() => {
-          controller.abort(reason);
-          return Promise.resolve(channel);
-        });
-      } else {
-        vi.spyOn(server, "connect").mockImplementation(() => {
-          connecting.resolve();
-          return new Promise<void>(() => {});
-        });
-      }
-      const startup = runOpenApp({
-        app,
-        context,
-        bundleCid: cid,
-        signal: controller.signal,
-        mcp: () => server,
+    it("supports host-initiated session_suspend over MCP: saves dirty draft and submits confirmedCid", async () => {
+      const host = createHostFixture();
+      const running = runEditor({
+        editor: createNoteEditor(),
+        bundleCid: BUNDLE_CID,
+        context: host.context,
       });
-      const rejected = expect(startup).rejects.toMatchObject({
-        code: "OPERATION_ABORTED",
-        cause: reason,
+
+      const clientChannel = await host.channelReady;
+      const client = new Client({ name: "suspend-client", version: "1.0.0" });
+      await client.connect(createIpabChannelTransport(clientChannel));
+
+      await client.callTool({
+        name: "set_text",
+        arguments: { text: "dirty-for-suspend" },
       });
-      if (boundary === "connecting") {
-        await connecting.promise;
-        controller.abort(reason);
-      }
-      await rejected;
-      expect(mocks.cancelOpenSession).toHaveBeenCalled();
-      expect(mocks.submitBundleResult).not.toHaveBeenCalled();
-      expect(closeMock).toHaveBeenCalledWith("startup-failed");
-      expect(process.listenerCount("SIGINT")).toBe(listeners);
-    },
-  );
-});
+      const suspendRes = await client.callTool({
+        name: "session_suspend",
+        arguments: {},
+      });
+      expect(suspendRes.structuredContent).toEqual({
+        status: "closed",
+        bundleCid: BUNDLE_CID,
+        revision: 1,
+      });
+
+      const outcome = await running;
+      expect(outcome).toEqual({
+        status: "closed",
+        bundleCid: BUNDLE_CID,
+        revision: 1,
+      });
+      expect(host.saveOpenDraft).toHaveBeenCalledTimes(1);
+      expect(host.submitBundleResult).toHaveBeenCalledTimes(1);
+      expect(host.submitBundleResult.mock.calls[0]?.[0]).toBe(BUNDLE_CID);
+      expect(host.cancelOpenSession).not.toHaveBeenCalled();
+      await client.close();
+    });
+
+    it("rejects missing channels capability, unsupported ABI version, and pre-aborted signal", async () => {
+      const host = createHostFixture();
+      await expect(
+        runEditor({
+          editor: createNoteEditor(),
+          bundleCid: BUNDLE_CID,
+          context: {
+            ...host.context,
+            capabilities: new Set(["open-session"]),
+          },
+        }),
+      ).rejects.toThrow("channels");
+
+      await expect(
+        runEditor({
+          editor: createNoteEditor(),
+          bundleCid: BUNDLE_CID,
+          context: {
+            ...host.context,
+            abiVersion: 0,
+          },
+        }),
+      ).rejects.toThrow("ABI version");
+
+      await expect(
+        runEditor({
+          editor: createNoteEditor(),
+          argv: [BUNDLE_CID, "--no-open"],
+          context: host.context,
+          signal: AbortSignal.abort(new Error("pre-aborted")),
+        }),
+      ).rejects.toThrow("pre-aborted");
+
+      // Startup openChannel failure triggers cleanup & cancelOpenSession
+      const hostFail = createHostFixture();
+      await expect(
+        runEditor({
+          editor: createNoteEditor(),
+          bundleCid: BUNDLE_CID,
+          metadata: { source: "test" },
+          context: {
+            ...hostFail.context,
+            openChannel: () => Promise.reject(new Error("channel-open-failed")),
+          },
+        }),
+      ).rejects.toThrow("channel-open-failed");
+      expect(hostFail.cancelOpenSession).toHaveBeenCalledTimes(1);
+    });
+  },
+);

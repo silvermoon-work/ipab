@@ -19,14 +19,12 @@ import {
   IPAB_MCP_CHANNEL_NAME,
   MCP_APPS_MIME_TYPE,
 } from "@ipab/mcp-apps-sdk";
-import type { OpenHostContext } from "@ipab/open-sdk";
-import { runMcpApp } from "@ipab/open-sdk/mcp-apps";
+import { runEditor, type OpenHostContext } from "@ipab/open-sdk";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { describe, expect, test } from "vitest";
 import {
   MCP_VIEWER_ASSET_PATH,
-  testcaseApp,
-  testcaseMcpApp,
+  testcaseEditor,
   VIEWER_RESOURCE_URI,
 } from "../src/server/app.js";
 
@@ -34,6 +32,8 @@ function createInMemoryChannelPair(name: string) {
   let closed = false;
   const leftMessages = new Set<(message: Record<string, unknown>) => void>();
   const rightMessages = new Set<(message: Record<string, unknown>) => void>();
+  const leftQueue: Record<string, unknown>[] = [];
+  const rightQueue: Record<string, unknown>[] = [];
   const leftCloses = new Set<(reason?: string) => void>();
   const rightCloses = new Set<(reason?: string) => void>();
 
@@ -44,6 +44,8 @@ function createInMemoryChannelPair(name: string) {
     for (const listener of [...rightCloses]) listener(reason);
     leftMessages.clear();
     rightMessages.clear();
+    leftQueue.length = 0;
+    rightQueue.length = 0;
     leftCloses.clear();
     rightCloses.clear();
   };
@@ -51,7 +53,9 @@ function createInMemoryChannelPair(name: string) {
   const makeSide = (
     channelId: string,
     myMessages: Set<(message: Record<string, unknown>) => void>,
+    myQueue: Record<string, unknown>[],
     peerMessages: Set<(message: Record<string, unknown>) => void>,
+    peerQueue: Record<string, unknown>[],
     myCloses: Set<(reason?: string) => void>,
   ) => ({
     channelId,
@@ -64,6 +68,10 @@ function createInMemoryChannelPair(name: string) {
       const cloned = structuredClone(message);
       queueMicrotask(() => {
         if (closed) return;
+        if (peerMessages.size === 0) {
+          peerQueue.push(cloned);
+          return;
+        }
         for (const listener of [...peerMessages]) listener(cloned);
       });
       return Promise.resolve();
@@ -71,6 +79,13 @@ function createInMemoryChannelPair(name: string) {
     onMessage(listener: (message: Record<string, unknown>) => void) {
       if (closed) return () => {};
       myMessages.add(listener);
+      if (myQueue.length > 0) {
+        const queued = myQueue.splice(0, myQueue.length);
+        queueMicrotask(() => {
+          if (closed) return;
+          for (const message of queued) listener(message);
+        });
+      }
       return () => {
         myMessages.delete(listener);
       };
@@ -89,8 +104,22 @@ function createInMemoryChannelPair(name: string) {
   });
 
   return {
-    appChannel: makeSide("ch-app", leftMessages, rightMessages, leftCloses),
-    hostChannel: makeSide("ch-host", rightMessages, leftMessages, rightCloses),
+    appChannel: makeSide(
+      "ch-app",
+      leftMessages,
+      leftQueue,
+      rightMessages,
+      rightQueue,
+      leftCloses,
+    ),
+    hostChannel: makeSide(
+      "ch-host",
+      rightMessages,
+      rightQueue,
+      leftMessages,
+      leftQueue,
+      rightCloses,
+    ),
   };
 }
 
@@ -232,10 +261,9 @@ describe("built read-only case App CAR", { tags: ["release-e2e"] }, () => {
         },
       };
 
-      const app = await runMcpApp({
+      const running = runEditor({
         context: hostContext,
-        app: testcaseApp,
-        mcpApp: testcaseMcpApp,
+        editor: testcaseEditor,
         argv: [caseLoaded.rootCid, "--no-open"],
       });
 
@@ -251,6 +279,8 @@ describe("built read-only case App CAR", { tags: ["release-e2e"] }, () => {
           "show_testcase",
           "read_testcase",
           "session_state",
+          "close",
+          "session_suspend",
         ]);
 
         const shown = await client.callTool({
@@ -288,7 +318,8 @@ describe("built read-only case App CAR", { tags: ["release-e2e"] }, () => {
         });
       } finally {
         await client.close();
-        await app.close();
+        await hostChannel.close("test-complete");
+        await running;
       }
     } finally {
       await rm(work, { recursive: true, force: true });

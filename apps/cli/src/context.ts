@@ -28,12 +28,16 @@ import { CHUNK_BYTES, relativePath } from "./space-path.js";
 
 import type {
   BundleInspection,
+  OpenPendingDraftDescriptor,
   OpenTargetDescriptor,
+  SaveOpenDraftResult,
   SaveOpenTargetResult,
 } from "./context-types.js";
 export type {
   BundleInspection,
+  OpenPendingDraftDescriptor,
   OpenTargetDescriptor,
+  SaveOpenDraftResult,
   SaveOpenTargetResult,
 } from "./context-types.js";
 
@@ -82,6 +86,23 @@ export interface AppContext
     params: { readonly cid: string; readonly expectCid: string },
     options?: { readonly signal?: AbortSignal },
   ): Promise<SaveOpenTargetResult>;
+  saveOpenDraft?(
+    this: void,
+    params: {
+      readonly baseCid: string;
+      readonly draftCid: string;
+      readonly revision: number;
+    },
+    options?: { readonly signal?: AbortSignal },
+  ): Promise<SaveOpenDraftResult>;
+  getOpenDraft?(
+    this: void,
+    options?: { readonly signal?: AbortSignal },
+  ): Promise<OpenPendingDraftDescriptor | null>;
+  clearOpenDraft?(
+    this: void,
+    options?: { readonly signal?: AbortSignal },
+  ): Promise<void>;
   /** Opt into explicit Bundle results; exiting without submission cancels the session. */
   beginOpenSession(
     inputCid: string,
@@ -951,6 +972,97 @@ export function createContext(port: Port): {
         "OPERATION_FAILED",
         "Invalid saveOpenTarget response.",
       );
+    },
+    async saveOpenDraft(params, options = {}) {
+      if (
+        typeof params.baseCid !== "string" ||
+        !params.baseCid ||
+        typeof params.draftCid !== "string" ||
+        !params.draftCid ||
+        typeof params.revision !== "number" ||
+        !Number.isSafeInteger(params.revision) ||
+        params.revision < 0
+      ) {
+        throw new IpabAbiError(
+          "OPERATION_FAILED",
+          "saveOpenDraft requires non-empty baseCid, draftCid, and non-negative integer revision.",
+        );
+      }
+      let result: unknown;
+      try {
+        result = await rpc(
+          "saveOpenDraft",
+          {
+            baseCid: params.baseCid,
+            draftCid: params.draftCid,
+            revision: params.revision,
+          },
+          options.signal,
+        );
+      } catch (error) {
+        throw toAbiError(error, options.signal);
+      }
+      if (!result || typeof result !== "object" || Array.isArray(result)) {
+        throw new IpabAbiError(
+          "OPERATION_FAILED",
+          "Invalid saveOpenDraft response.",
+        );
+      }
+      const data = result as Record<string, unknown>;
+      if (
+        data.status === "saved" &&
+        typeof data.draftPath === "string" &&
+        data.draftPath.length > 0
+      ) {
+        return {
+          status: "saved",
+          draftPath: data.draftPath,
+        };
+      }
+      throw new IpabAbiError(
+        "OPERATION_FAILED",
+        "Invalid saveOpenDraft response.",
+      );
+    },
+    async getOpenDraft(options = {}) {
+      let result: unknown;
+      try {
+        result = await rpc("getOpenDraft", null, options.signal);
+      } catch (error) {
+        throw toAbiError(error, options.signal);
+      }
+      if (result === null || result === undefined) return null;
+      if (typeof result !== "object" || Array.isArray(result)) {
+        throw new IpabAbiError(
+          "OPERATION_FAILED",
+          "Invalid getOpenDraft response.",
+        );
+      }
+      const data = result as Record<string, unknown>;
+      if (
+        typeof data.baseCid !== "string" ||
+        typeof data.draftCid !== "string" ||
+        typeof data.remoteCid !== "string" ||
+        typeof data.updatedAt !== "string"
+      ) {
+        throw new IpabAbiError(
+          "OPERATION_FAILED",
+          "Invalid getOpenDraft response.",
+        );
+      }
+      return {
+        baseCid: data.baseCid,
+        draftCid: data.draftCid,
+        remoteCid: data.remoteCid,
+        updatedAt: data.updatedAt,
+      };
+    },
+    async clearOpenDraft(options = {}) {
+      try {
+        await rpc("clearOpenDraft", null, options.signal);
+      } catch (error) {
+        throw toAbiError(error, options.signal);
+      }
     },
     async beginOpenSession(inputCid, options = {}) {
       await rpc(

@@ -1,12 +1,11 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { runMcpApp } from "@ipab/open-sdk/mcp-apps";
-import type * as OpenSdkMcpApps from "@ipab/open-sdk/mcp-apps";
-import { noteApp } from "../src/app.js";
-import { noteMcpApp } from "../src/note.js";
+import { runEditor } from "@ipab/open-sdk";
+import type * as OpenSdk from "@ipab/open-sdk";
+import { noteEditor } from "../src/app.js";
 
-vi.mock("@ipab/open-sdk/mcp-apps", async (original) => ({
-  ...(await original<typeof OpenSdkMcpApps>()),
-  runMcpApp: vi.fn(),
+vi.mock("@ipab/open-sdk", async (original) => ({
+  ...(await original<typeof OpenSdk>()),
+  runEditor: vi.fn(),
 }));
 afterEach(() => {
   process.exitCode = undefined;
@@ -16,21 +15,21 @@ afterEach(() => {
 });
 
 describe("declarative Open Note startup", { tags: ["mock"] }, () => {
-  it("passes one pure App definition and MCP Apps definition to the runner", async () => {
-    vi.mocked(runMcpApp).mockResolvedValue({
-      closed: Promise.resolve(),
-    } as never);
-    await import("../src/main.js");
-    expect(runMcpApp).toHaveBeenCalledWith({
-      app: noteApp,
-      mcpApp: noteMcpApp,
+  it("passes one minimal EditorDefinition to runEditor", async () => {
+    vi.mocked(runEditor).mockResolvedValue({
+      status: "closed",
+      bundleCid: "bafy-test",
+      revision: 0,
     });
-    expect(noteApp.editors[0].mcp).toBeTypeOf("function");
+    await import("../src/main.js");
+    expect(runEditor).toHaveBeenCalledWith({
+      editor: noteEditor,
+    });
   });
   it.each([new Error("startup failed"), "not an Error"])(
     "reports startup failure only on stderr (%j)",
     async (failure) => {
-      vi.mocked(runMcpApp).mockRejectedValue(failure);
+      vi.mocked(runEditor).mockRejectedValue(failure);
       const error = vi.spyOn(console, "error").mockImplementation(() => {});
       await import("../src/main.js");
       await vi.waitFor(() => {

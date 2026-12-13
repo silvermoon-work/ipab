@@ -2,31 +2,30 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { encodeSchema } from "@ipab/bundle/data";
 import {
   createOpenSession,
+  runEditor,
   type OpenBundleReader,
   type OpenStorage,
 } from "@ipab/open-sdk";
 import {
-  createMcpAppServer,
+  createEditorMcpServer,
   MCP_APPS_MIME_TYPE,
-  runMcpApp,
 } from "@ipab/open-sdk/mcp-apps";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import {
   MCP_VIEWER_ASSET_PATH,
-  templateApp,
   templateBundleType,
-  templateFormat,
-  templateMcpApp,
+  templateCodec,
+  templateEditor,
   templateViewDataModel,
   VIEWER_RESOURCE_URI,
 } from "../src/server/app.js";
 
-vi.mock("@ipab/open-sdk/mcp-apps", async (importOriginal) => {
+vi.mock("@ipab/open-sdk", async (importOriginal) => {
   const actual = await importOriginal<Record<string, unknown>>();
   return {
     ...actual,
-    runMcpApp: vi.fn(),
+    runEditor: vi.fn(),
   };
 });
 
@@ -52,7 +51,7 @@ const exitCode = process.exitCode;
 afterEach(() => {
   process.exitCode = exitCode;
   vi.restoreAllMocks();
-  vi.mocked(runMcpApp).mockReset();
+  vi.mocked(runEditor).mockReset();
 });
 
 function streamOf(text: string): ReadableStream<Uint8Array> {
@@ -101,33 +100,31 @@ async function createMemoryStorage(): Promise<OpenStorage> {
     save() {
       return Promise.reject(new Error("Read-only viewer must not save"));
     },
-    checkpoint() {
-      return Promise.reject(new Error("Read-only viewer must not checkpoint"));
-    },
     submit() {
-      return Promise.reject(new Error("Read-only viewer must not submit"));
+      return Promise.resolve();
     },
   };
 }
 
 describe("Template Viewer MCP App startup", { tags: ["mock"] }, () => {
-  it("starts runMcpApp with templateApp and templateMcpApp", async () => {
+  it("starts runEditor with templateEditor", async () => {
     vi.resetModules();
-    vi.mocked(runMcpApp).mockResolvedValue({
-      closed: Promise.resolve({ status: "closed" }),
-    } as never);
+    vi.mocked(runEditor).mockResolvedValue({
+      status: "closed",
+      bundleCid: SAMPLE_CID,
+      revision: 0,
+    });
     const fresh = await import("../src/server/app.js");
     await import("../src/server/main.js");
-    expect(runMcpApp).toHaveBeenCalledWith({
-      app: fresh.templateApp,
-      mcpApp: fresh.templateMcpApp,
+    expect(runEditor).toHaveBeenCalledWith({
+      editor: fresh.templateEditor,
     });
   });
 
   it("reports startup errors and exits with code 1", async () => {
     vi.resetModules();
     const diagnostic = vi.spyOn(console, "error").mockImplementation(() => {});
-    vi.mocked(runMcpApp).mockRejectedValue(new Error("Missing bundle CID"));
+    vi.mocked(runEditor).mockRejectedValue(new Error("Missing bundle CID"));
     await import("../src/server/main.js");
     await vi.waitFor(() => {
       expect(process.exitCode).toBe(1);
@@ -143,13 +140,13 @@ describe(
   { tags: ["unit"] },
   () => {
     it("exposes read-only tools, ui:// viewer resource, and rejects writes", async () => {
-      expect("save" in templateFormat).toBe(false);
+      expect("save" in templateCodec).toBe(false);
       expect(() => templateViewDataModel.parse({ invalid: true })).toThrow(
         "Invalid template viewer payload.",
       );
       const storage = await createMemoryStorage();
       const session = await createOpenSession({
-        app: templateApp,
+        editor: templateEditor,
         bundleCid: SAMPLE_CID,
         storage,
       });
@@ -164,7 +161,7 @@ describe(
         );
       });
 
-      const server = createMcpAppServer(templateMcpApp, session, {
+      const server = createEditorMcpServer(templateEditor, session, {
         readAppAsset,
       });
       const client = new Client({
@@ -181,7 +178,10 @@ describe(
           "show_template",
           "read_template",
           "session_state",
+          "close",
+          "session_suspend",
         ]);
+        expect(tools.map((tool) => tool.name)).not.toContain("save");
 
         const { resources } = await client.listResources();
         expect(resources).toEqual([
@@ -220,23 +220,7 @@ describe(
           mimeType: MCP_APPS_MIME_TYPE,
         });
 
-        // Fallback HTML when readAppAsset is omitted
-        const directServer = templateApp.editors[0].mcp!(session);
-        const directClient = new Client({ name: "fallback", version: "1.0.0" });
-        const [dLeft, dRight] = InMemoryTransport.createLinkedPair();
-        await directServer.connect(dRight);
-        await directClient.connect(dLeft);
-        try {
-          const fallback = await directClient.readResource({
-            uri: VIEWER_RESOURCE_URI,
-          });
-          expect((fallback.contents[0] as { text: string }).text).toContain(
-            'id="ipab-mcp-viewer"',
-          );
-        } finally {
-          await directClient.close();
-          await directServer.close();
-        }
+        await expect(session.save()).rejects.toThrow();
       } finally {
         await client.close();
         await server.close();

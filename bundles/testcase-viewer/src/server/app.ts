@@ -1,13 +1,11 @@
 import { parseData } from "@ipab/bundle/data";
 import {
-  defineAction,
   defineEditor,
-  defineFormat,
-  defineModel,
-  defineOpenApp,
   readOpenFile,
+  type BundleCodec,
+  type EditorQuery,
+  type SchemaParser,
 } from "@ipab/open-sdk";
-import { createMcpAppServer, defineMcpApp } from "@ipab/open-sdk/mcp-apps";
 import { testcaseType } from "@ipab/testlab/case";
 import { z } from "zod";
 import type { CaseViewData } from "../shared/model.js";
@@ -77,15 +75,14 @@ export const caseViewDataSchema = z
   })
   .strict();
 
-export const caseViewDataModel = defineModel<CaseViewData>({
+export const caseViewDataModel: SchemaParser<CaseViewData> = {
   parse: (value) => caseViewDataSchema.parse(value) as CaseViewData,
-});
+};
 
 const emptyInputSchema = z.object({}).strict();
 
-export const testcaseFormat = defineFormat<CaseViewData>({
+export const testcaseCodec: BundleCodec<CaseViewData> = {
   type: testcaseType,
-  model: caseViewDataModel,
   async load(bundle, { signal }) {
     const activeSignal = signal ?? new AbortController().signal;
     activeSignal.throwIfAborted();
@@ -108,15 +105,7 @@ export const testcaseFormat = defineFormat<CaseViewData>({
       }),
     );
   },
-});
-
-export const readCase = defineAction({
-  kind: "read",
-  model: caseViewDataModel,
-  input: emptyInputSchema,
-  output: caseViewDataModel,
-  run: ({ model }) => model,
-});
+};
 
 export function summarizeCase(
   data: CaseViewData,
@@ -162,106 +151,51 @@ export function summarizeCase(
   return { text, structuredContent };
 }
 
-function fallbackMcpViewerHtml(): string {
-  return [
-    "<!doctype html>",
-    '<html lang="zh-CN">',
-    '<head><meta charset="UTF-8"><title>IPAB Test Case Viewer</title></head>',
-    '<body><div id="ipab-mcp-viewer"></div></body>',
-    "</html>",
-  ].join("");
-}
-
-export const testcaseMcpApp = defineMcpApp<
+export const showTestcaseQuery: EditorQuery<
   CaseViewData,
-  { readonly read_case: typeof readCase }
->({
-  serverInfo: { name: "ipab-testcase-viewer", version: "0.0.0" },
+  Record<string, never>,
+  Record<string, unknown>
+> = {
+  description:
+    "Render the read-only Testlab test case viewer and return a concise structured summary.",
+  input: emptyInputSchema,
+  viewUri: VIEWER_RESOURCE_URI,
+  execute(model) {
+    const { text, structuredContent } = summarizeCase(model, "", 0);
+    return { ...structuredContent, summary: text };
+  },
+};
+
+export const readTestcaseQuery: EditorQuery<
+  CaseViewData,
+  Record<string, never>,
+  CaseViewData
+> = {
+  description:
+    "Read the complete validated Testlab test case and inert assertion source without executing code.",
+  input: emptyInputSchema,
+  execute: (model) => ({
+    testcase: model.testcase,
+    assertionSource: model.assertionSource,
+  }),
+};
+
+export const testcaseEditor = defineEditor<CaseViewData>({
+  name: "ipab-testcase-viewer",
+  version: "0.0.0",
+  model: caseViewDataModel,
+  codecs: [testcaseCodec],
+  queries: {
+    show_testcase: showTestcaseQuery,
+    read_testcase: readTestcaseQuery,
+  },
   views: [
     {
       resourceUri: VIEWER_RESOURCE_URI,
       name: "viewer",
       description:
         "Read-only interactive Testlab case viewer showing topology, steps, and inert assertion source.",
-      prefersBorder: true,
-      async renderHtml(_session, context) {
-        if (!context.readAppAsset) {
-          return fallbackMcpViewerHtml();
-        }
-        const bytes = await context.readAppAsset(
-          MCP_VIEWER_ASSET_PATH,
-          context.signal ? { signal: context.signal } : undefined,
-        );
-        return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
-      },
+      entry: MCP_VIEWER_ASSET_PATH,
     },
   ],
-  tools: [
-    {
-      name: "show_testcase",
-      description:
-        "Render the read-only Testlab test case viewer and return a concise structured summary.",
-      inputSchema: emptyInputSchema,
-      visibility: ["model", "app"],
-      viewUri: VIEWER_RESOURCE_URI,
-      annotations: {
-        readOnlyHint: true,
-        destructiveHint: false,
-        idempotentHint: true,
-        openWorldHint: false,
-      },
-      async handler(_input, { session, signal }) {
-        const data = await session.invoke("read_case", {}, signal);
-        const { text, structuredContent } = summarizeCase(
-          data,
-          session.bundle.cid,
-          session.revision,
-        );
-        return {
-          content: [{ type: "text", text }],
-          structuredContent,
-        };
-      },
-    },
-    {
-      name: "read_testcase",
-      description:
-        "Read the complete validated Testlab test case and inert assertion source without executing code.",
-      inputSchema: emptyInputSchema,
-      outputSchema: caseViewDataSchema,
-      visibility: ["model", "app"],
-      annotations: {
-        readOnlyHint: true,
-        destructiveHint: false,
-        idempotentHint: true,
-        openWorldHint: false,
-      },
-      async handler(_input, { session, signal }) {
-        const data = await session.invoke("read_case", {}, signal);
-        return {
-          content: [{ type: "text", text: JSON.stringify(data) }],
-          structuredContent: {
-            testcase: data.testcase,
-            assertionSource: data.assertionSource,
-          },
-        };
-      },
-    },
-  ],
-  lifecycleTools: {
-    stateToolName: "session_state",
-    exposeWriteLifecycle: false,
-  },
-});
-
-export const testcaseEditor = defineEditor({
-  id: "testcase",
-  model: caseViewDataModel,
-  formats: [testcaseFormat],
-  actions: { read_case: readCase },
-  mcp: (session) => createMcpAppServer(testcaseMcpApp, session),
-});
-
-export const testcaseApp = defineOpenApp({
-  editors: [testcaseEditor],
 });

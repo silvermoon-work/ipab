@@ -1,220 +1,185 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { z } from "zod";
-import { encodeSchema, type BundleType } from "@ipab/bundle/data";
+import { encodeSchema, type BundleType } from "@ipab/bundle";
+import { defineEditor, type OpenFilePatch } from "../src/declarations.js";
 import {
-  createHostStorage,
   createOpenSession,
-  defineAction,
-  defineEditor,
-  defineFormat,
-  defineModel,
-  defineOpenApp,
-  type OpenHostContext,
   type OpenSessionReport,
   type OpenStorage,
-} from "../src/index.js";
+} from "../src/session.js";
 
-const docType: BundleType = {
-  contentType: "application/json",
-  schema: {
-    type: "object",
-    required: ["text"],
-    properties: { text: { type: "string" } },
-  },
-};
+const INPUT_CID = "bafyreifualoac4ddlzl63jlfstz4xsq75cai5t6ywu3j3khhyukoccmybm";
 
-const docModel = defineModel<{ text: string }>({
-  parse: (v) => z.object({ text: z.string() }).parse(v),
-});
+const modelSchema = z.object({ count: z.number().int() }).strict();
+const bundleType: BundleType = { contentType: "application/json" };
+const toBytes = (v: unknown) => new TextEncoder().encode(JSON.stringify(v));
 
-const setText = defineAction({
-  kind: "write",
-  model: docModel,
-  input: z.object({ text: z.string() }),
-  output: z.object({ text: z.string() }),
-  run: ({ model, input }) => {
-    model.text = input.text;
-    return { text: model.text };
-  },
-});
-
-const docFormat = defineFormat({
-  type: docType,
-  model: docModel,
-  load: async (bundle) => {
-    const reader = (await bundle.readFile("doc.json")).getReader();
-    const chunks: Uint8Array[] = [];
-    for (;;) {
-      const next = await reader.read();
-      if (next.done) break;
-      chunks.push(next.value);
-    }
-    return JSON.parse(Buffer.concat(chunks).toString("utf8")) as {
-      text: string;
-    };
-  },
-  save: (model) => ({
-    "doc.json": new TextEncoder().encode(JSON.stringify(model)),
-  }),
-});
-
-const docApp = defineOpenApp({
-  editors: [
-    defineEditor({
-      id: "doc",
-      model: docModel,
-      formats: [docFormat],
-      actions: { setText },
-    }),
-  ],
-});
-
-function bytesStream(bytes: Uint8Array): ReadableStream<Uint8Array> {
-  return new ReadableStream({
-    start(controller) {
-      controller.enqueue(bytes);
-      controller.close();
+const editor = defineEditor({
+  name: "report-editor",
+  version: "1.0.0",
+  model: modelSchema,
+  codecs: [
+    {
+      type: bundleType,
+      async load(bundle, ctx) {
+        const reader = (
+          await bundle.readFile(bundle.manifest.entry, ctx)
+        ).getReader();
+        try {
+          const chunk = await reader.read();
+          if (chunk.done) throw new Error("Missing entry");
+          return JSON.parse(new TextDecoder().decode(chunk.value)) as {
+            count: number;
+          };
+        } finally {
+          reader.releaseLock();
+        }
+      },
+      save: (model, { bundle }) => ({
+        [bundle.manifest.entry]: toBytes(model),
+      }),
     },
-  });
-}
+  ],
+  operators: {
+    inc: {
+      description: "Increment",
+      input: z.object({}).strict(),
+      apply: (prev) => ({ count: prev.count + 1 }),
+    },
+  },
+});
 
-describe("OpenSession metadata reporting", { tags: ["mock"] }, () => {
-  it("reports monotonic sequence, dirty/reverted states, checkpoints, and finish outcome without rolling back on report errors", async () => {
-    const typeCid = (await encodeSchema(docType)).cid.toString();
+describe("OpenSessionReport metadata reporting", { tags: ["unit"] }, () => {
+  it("emits ordered reports with confirmedCid, dirty, changedFromInput, status, and terminal outcome", async () => {
+    const typeCid = (await encodeSchema(bundleType)).cid.toString();
     const bundles = new Map<string, Uint8Array>([
-      ["cid-init", new TextEncoder().encode(JSON.stringify({ text: "hello" }))],
+      [INPUT_CID, toBytes({ count: 0 })],
     ]);
-    let derivedSeq = 0;
+    let seq = 0;
     const reports: OpenSessionReport[] = [];
-    const diagnostics: string[] = [];
-    let failNextReport = false;
 
     const storage: OpenStorage = {
       open(cid) {
-        const payload = bundles.get(cid);
-        if (!payload) return Promise.reject(new Error(`Missing ${cid}`));
+        const data = bundles.get(cid);
+        if (!data) return Promise.reject(new Error("Missing"));
         return Promise.resolve({
           cid,
           typeCid,
-          type: docType,
+          type: bundleType,
           manifest: {
-            title: "Doc",
-            description: "Test doc",
-            entry: "doc.json",
-            type: ".bundle-type.yaml",
+            title: "R",
+            description: "",
+            entry: "entry.json",
+            type: "type.json",
           },
-          files: ["doc.json"],
-          readFile: () => Promise.resolve(bytesStream(payload)),
+          files: [".bundle.yaml", "type.json", "entry.json"],
+          readFile: () => Promise.resolve(ReadableStream.from([data])),
         });
       },
-      save({ files }) {
-        const nextCid = `cid-derived-${++derivedSeq}`;
-        bundles.set(nextCid, files["doc.json"]!);
-        return Promise.resolve(nextCid);
+      save({
+        files,
+      }: {
+        readonly baseCid: string;
+        readonly files: OpenFilePatch;
+      }) {
+        const cid = `bafy-r-${String(++seq)}`;
+        bundles.set(cid, files["entry.json"]!);
+        return Promise.resolve(cid);
       },
-      checkpoint: () => Promise.resolve(),
-      submit: () => Promise.resolve(),
+      submit: async () => {},
       reportOpenSession(report) {
-        if (failNextReport) {
-          failNextReport = false;
-          return Promise.reject(new Error("host report channel unavailable"));
-        }
         reports.push(report);
         return Promise.resolve();
       },
     };
 
     const session = await createOpenSession({
-      app: docApp,
-      bundleCid: "cid-init",
+      editor,
+      bundleCid: INPUT_CID,
       storage,
-      onDiagnostic: (msg) => diagnostics.push(msg),
     });
 
-    // Edit -> revert to original -> edit -> checkpoint -> report error during edit -> finish
-    await session.invoke("setText", { text: "edited" });
-    await session.invoke("setText", { text: "hello" });
-    await session.invoke("setText", { text: "saved-v1" });
-    const cp = await session.checkpoint();
-    expect(cp.bundleCid).toBe("cid-derived-1");
+    await session.apply("inc", {});
+    await session.save();
+    await session.apply("inc", {});
+    await session.close();
 
-    failNextReport = true;
-    await session.invoke("setText", { text: "final-v2" });
-    expect(session.model.text).toBe("final-v2");
-
-    const done = await session.finish();
-    expect(done.status).toBe("finished");
-
-    // Verify monotonic sequence and expected state transitions
-    expect(reports.length).toBeGreaterThanOrEqual(6);
-    for (let i = 1; i < reports.length; i++) {
-      expect(reports[i]!.sequence).toBeGreaterThan(reports[i - 1]!.sequence);
-    }
+    expect(reports.length).toBeGreaterThanOrEqual(5);
+    expect(reports.map((r) => r.sequence)).toEqual(
+      reports.map((_, i) => i + 1),
+    );
     expect(reports[0]).toMatchObject({
       revision: 0,
+      status: "open",
+      inputCid: INPUT_CID,
+      confirmedCid: INPUT_CID,
       dirty: false,
       changedFromInput: false,
-      status: "open",
+      targetBaseCid: null,
     });
     expect(reports[1]).toMatchObject({
       revision: 1,
+      status: "open",
+      confirmedCid: INPUT_CID,
       dirty: true,
       changedFromInput: true,
     });
-    // Reverted back to original content: revision=2 yet dirty=false, changedFromInput=false
     expect(reports[2]).toMatchObject({
-      revision: 2,
+      revision: 1,
+      status: "open",
+      confirmedCid: "bafy-r-1",
       dirty: false,
-      changedFromInput: false,
+      changedFromInput: true,
     });
-    const cpReport = reports.find((r) => r.checkpoint !== undefined);
-    expect(cpReport?.checkpoint).toEqual({
-      bundleCid: "cid-derived-1",
-      revision: 3,
+    expect(reports[3]).toMatchObject({
+      revision: 2,
+      status: "open",
+      confirmedCid: "bafy-r-1",
+      dirty: true,
+      changedFromInput: true,
     });
-    expect(cpReport?.dirty).toBe(false);
-    expect(cpReport?.lastSavedRevision).toBe(3);
-
     const finalReport = reports[reports.length - 1]!;
-    expect(finalReport.status).toBe("finished");
-    expect(finalReport.outcome).toMatchObject({
-      status: "finished",
-      bundleCid: "cid-derived-2",
+    expect(finalReport).toMatchObject({
+      revision: 2,
+      status: "closed",
+      confirmedCid: "bafy-r-1",
+      outcome: { status: "closed", bundleCid: "bafy-r-1", revision: 2 },
     });
-    expect(
-      diagnostics.some((d) => d.includes("report channel unavailable")),
-    ).toBe(true);
   });
 
-  it("forwards optional reportOpenSession in createHostStorage when present", async () => {
-    const received: OpenSessionReport[] = [];
-    const context: OpenHostContext = {
-      abiVersion: 1,
-      appCid: "app-cid",
-      capabilities: new Set(["channels", "open-session"]),
-      get: () => Promise.reject(new Error("unused")),
-      put: () => Promise.reject(new Error("unused")),
-      openChannel: () => Promise.reject(new Error("unused")),
-      beginOpenSession: () => Promise.resolve(),
-      cancelOpenSession: () => Promise.resolve(),
-      deriveBundle: () => Promise.resolve("derived"),
-      submitBundleResult: () => Promise.resolve(),
-      reportOpenSession: (report) => {
-        received.push(report as OpenSessionReport);
-        return Promise.resolve();
-      },
+  it("logs diagnostics when reportOpenSession rejects without breaking session operations", async () => {
+    const typeCid = (await encodeSchema(bundleType)).cid.toString();
+    const onDiagnostic = vi.fn();
+    const storage: OpenStorage = {
+      open: (cid) =>
+        Promise.resolve({
+          cid,
+          typeCid,
+          type: bundleType,
+          manifest: {
+            title: "R",
+            description: "",
+            entry: "entry.json",
+            type: "type.json",
+          },
+          files: [".bundle.yaml", "type.json", "entry.json"],
+          readFile: () =>
+            Promise.resolve(ReadableStream.from([toBytes({ count: 0 })])),
+        }),
+      save: () => Promise.resolve(INPUT_CID),
+      submit: async () => {},
+      reportOpenSession: () => Promise.reject(new Error("report-boom")),
     };
-    const storage = createHostStorage(context);
-    expect(typeof storage.reportOpenSession).toBe("function");
-    await storage.reportOpenSession!({
-      sequence: 1,
-      revision: 0,
-      status: "open",
-      inputCid: "cid-init",
-      lastSavedRevision: null,
-      dirty: false,
-      changedFromInput: false,
+
+    const session = await createOpenSession({
+      editor,
+      bundleCid: INPUT_CID,
+      storage,
+      onDiagnostic,
     });
-    expect(received).toHaveLength(1);
+    await session.close();
+    expect(onDiagnostic).toHaveBeenCalledWith(
+      expect.stringContaining("report-boom"),
+    );
   });
 });

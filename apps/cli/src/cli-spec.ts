@@ -563,7 +563,8 @@ export const COMMAND_SPECS: Readonly<Record<string, CommandSpec>> = {
     path: "session close",
     usage:
       "ipab session close SESSION_ID [--save | --discard] [--publish TARGET]",
-    summary: "Gracefully close an active session",
+    summary:
+      "Gracefully close an active session and submit the last confirmed Checkpoint CID",
     booleans: ["save", "discard"],
     values: ["publish"],
     repeatableValues: [],
@@ -572,13 +573,12 @@ export const COMMAND_SPECS: Readonly<Record<string, CommandSpec>> = {
     acceptsJson: true,
     arguments: ["SESSION_ID  Active session ID"],
     options: [
-      "--save            Save session output before closing",
-      "--discard         Close without saving output",
-      "--publish TARGET  Publish saved output to TARGET (implies --save)",
+      "--save            Legacy flag for apps requiring explicit save on close",
+      "--discard         Legacy flag to discard unsaved edits on close",
+      "--publish TARGET  Publish confirmed output CID to TARGET",
     ],
     examples: [
-      "ipab session close s1 --save",
-      "ipab session close s1 --discard",
+      "ipab session close s1",
       "ipab session close s1 --publish ipab://local/docs/updated",
     ],
   },

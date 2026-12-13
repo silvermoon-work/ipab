@@ -7,9 +7,10 @@ import {
 import {
   createOpenSession,
   type OpenBundleReader,
+  type OpenPendingDraft,
   type OpenStorage,
 } from "@ipab/open-sdk";
-import { noteApp } from "../src/app.js";
+import { noteEditor } from "../src/app.js";
 
 export const cid =
   "bafyreifualoac4ddlzl63jlfstz4xsq75cai5t6ywu3j3khhyukoccmybm";
@@ -64,6 +65,11 @@ export interface SessionFixtureOptions {
     readonly writable: boolean;
     readonly baseCid?: string;
   };
+  readonly pendingDraft?: {
+    readonly note: { readonly title: string; readonly text: string };
+    readonly baseCid?: string;
+    readonly updatedAt?: string;
+  };
 }
 
 export async function sessionFixture(
@@ -77,6 +83,35 @@ export async function sessionFixture(
   let remoteCid: string | null = options.target
     ? (options.target.baseCid ?? cid)
     : null;
+  let pendingDraft: OpenPendingDraft | null = null;
+  if (options.pendingDraft) {
+    const draftCid = (
+      await encodeSchema({
+        contentType: "application/json",
+        schema: { const: "pending-draft" },
+      })
+    ).cid.toString();
+    const draftPayload =
+      version === 1
+        ? options.pendingDraft.note
+        : {
+            version: 2,
+            title: options.pendingDraft.note.title,
+            body: { text: options.pendingDraft.note.text },
+          };
+    snapshots.set(draftCid, {
+      ...source.files,
+      "note.json": new TextEncoder().encode(
+        `${JSON.stringify(draftPayload, null, 2)}\n`,
+      ),
+    });
+    pendingDraft = {
+      baseCid: options.pendingDraft.baseCid ?? cid,
+      draftCid,
+      remoteCid: cid,
+      updatedAt: options.pendingDraft.updatedAt ?? "2026-12-13T00:00:00.000Z",
+    };
+  }
   const storage: OpenStorage = {
     async open(root, { signal } = {}) {
       signal?.throwIfAborted();
@@ -97,7 +132,6 @@ export async function sessionFixture(
       snapshots.set(root, { ...snapshots.get(baseCid), ...files });
       return root;
     },
-    checkpoint: () => Promise.resolve(),
     submit(root) {
       submitted.push(root);
       return Promise.resolve();
@@ -135,9 +169,18 @@ export async function sessionFixture(
           },
         }
       : {}),
+    ...(pendingDraft
+      ? {
+          getOpenDraft: () => Promise.resolve(pendingDraft),
+          clearOpenDraft: () => {
+            pendingDraft = null;
+            return Promise.resolve();
+          },
+        }
+      : {}),
   };
   const session = await createOpenSession({
-    app: noteApp,
+    editor: noteEditor,
     bundleCid: cid,
     storage,
     ...(options.readOnly !== undefined ? { readOnly: options.readOnly } : {}),
@@ -152,5 +195,6 @@ export async function sessionFixture(
     setRemoteCid: (next: string | null) => {
       remoteCid = next;
     },
+    getPendingDraft: () => pendingDraft,
   };
 }

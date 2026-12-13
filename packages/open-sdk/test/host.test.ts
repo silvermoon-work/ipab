@@ -119,9 +119,73 @@ describe("narrow Layer 0 host storage", { tags: ["mock"] }, () => {
     const files = { "entry.json": Buffer.from('{"ok":true}') };
     await storage.save({ baseCid: cid, files });
     expect(deriveBundle).toHaveBeenCalledWith(cid, files, {});
-    await storage.checkpoint(cid, { revision: 1 });
     await storage.submit(cid, {});
     expect(submitBundleResult).toHaveBeenCalledWith(cid, {});
+  });
+
+  it("forwards optional target and draft host extension methods when present", async () => {
+    const getOpenTarget = vi.fn(() =>
+      Promise.resolve({
+        uri: "ipab://local/notes/a.note",
+        writable: true,
+        baseCid: cid,
+      }),
+    );
+    const saveOpenTarget = vi.fn(() =>
+      Promise.resolve({
+        status: "saved" as const,
+        uri: "ipab://local/notes/a.note",
+        cid,
+        previousCid: cid,
+      }),
+    );
+    const saveOpenDraft = vi.fn(() =>
+      Promise.resolve({
+        status: "saved" as const,
+        draftPath: "ipab://local/.ipab/drafts/swarms/local/notes/a.note",
+      }),
+    );
+    const getOpenDraft = vi.fn(() =>
+      Promise.resolve({
+        baseCid: cid,
+        draftCid: cid,
+        remoteCid: cid,
+        updatedAt: "2026-12-13T00:00:00.000Z",
+      }),
+    );
+    const clearOpenDraft = vi.fn(async () => {});
+
+    const { context } = fixture();
+    const extended: OpenHostContext = {
+      ...context,
+      getOpenTarget,
+      saveOpenTarget,
+      saveOpenDraft,
+      getOpenDraft,
+      clearOpenDraft,
+    };
+    const storage = createHostStorage(extended);
+
+    expect(await storage.getOpenTarget?.()).toMatchObject({
+      uri: "ipab://local/notes/a.note",
+      writable: true,
+    });
+    expect(
+      await storage.saveOpenTarget?.({ cid, expectCid: cid }),
+    ).toMatchObject({ status: "saved" });
+    expect(
+      await storage.saveOpenDraft?.({
+        baseCid: cid,
+        draftCid: cid,
+        revision: 2,
+      }),
+    ).toEqual({
+      status: "saved",
+      draftPath: "ipab://local/.ipab/drafts/swarms/local/notes/a.note",
+    });
+    expect(await storage.getOpenDraft?.()).toMatchObject({ draftCid: cid });
+    await storage.clearOpenDraft?.();
+    expect(clearOpenDraft).toHaveBeenCalledTimes(1);
   });
 
   it("rejects non-CID targets and non-directory bundle roots", async () => {

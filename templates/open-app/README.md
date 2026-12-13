@@ -1,8 +1,8 @@
 # IPAB Open App Template (`open-app`)
 
 Official project template for Layer 2 single-track editable IPAB Open Apps built
-with `@ipab/open-sdk`, `@ipab/open-sdk/mcp-apps`, and
-`@ipab/open-sdk/mcp-apps/view`.
+with the minimal `@ipab/open-sdk` Editor API (`defineEditor` + `runEditor`) and
+`@ipab/open-sdk/mcp-apps/view` (`bootEditorView` + `EditorViewMount`).
 
 ## Render
 

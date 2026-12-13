@@ -9,14 +9,4 @@ export const documentSchema = z
   })
   .strict();
 
-export const sessionStateSchema = z
-  .object({
-    model: documentSchema,
-    revision: z.number().int().nonnegative(),
-    readOnly: z.boolean(),
-    status: z.string(),
-  })
-  .passthrough();
-
 export type DocumentModel = z.infer<typeof documentSchema>;
-export type SessionStatePayload = z.infer<typeof sessionStateSchema>;

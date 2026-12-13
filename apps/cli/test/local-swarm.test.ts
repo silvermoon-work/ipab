@@ -630,7 +630,7 @@ describe("built-in local Swarm", { tags: ["mock"] }, () => {
   it("opens already-migrated State without write locks via PRAGMA user_version and migrates user_version=0 databases", () => {
     const first = new State(work.stateDir);
     const originalIdentity = first.identity;
-    expect(first.db.prepare("PRAGMA user_version").get()?.user_version).toBe(1);
+    expect(first.db.prepare("PRAGMA user_version").get()?.user_version).toBe(2);
     first.db.exec(
       "CREATE TABLE legacy_user_registrations (schema_cid TEXT PRIMARY KEY, value TEXT NOT NULL); INSERT INTO legacy_user_registrations VALUES ('k', '{}')",
     );
@@ -658,7 +658,7 @@ describe("built-in local Swarm", { tags: ["mock"] }, () => {
       expect(migrated.legacyRegistrationCount).toBe(1);
       expect(
         migrated.db.prepare("PRAGMA user_version").get()?.user_version,
-      ).toBe(1);
+      ).toBe(2);
     } finally {
       migrated.close();
     }

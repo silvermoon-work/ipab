@@ -154,9 +154,8 @@ const html = `<!doctype html>
         <button id="apply-btn" type="button" class="primary" disabled>
           Apply changes
         </button>
-        <button id="checkpoint-btn" type="button" disabled>Checkpoint</button>
-        <button id="finish-btn" type="button" disabled>Finish &amp; Save</button>
-        <button id="cancel-btn" type="button" disabled>Cancel</button>
+        <button id="save-btn" type="button" disabled>Save Checkpoint</button>
+        <button id="close-btn" type="button" disabled>Close</button>
       </div>
       <p id="status" class="status" role="status">Loading document...</p>
     </main>

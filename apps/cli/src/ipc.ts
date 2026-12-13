@@ -27,8 +27,10 @@ import { HostError, message, object } from "./errors.js";
 import {
   requestFrame,
   type BundleInspection,
+  type OpenPendingDraftDescriptor,
   type OpenTargetDescriptor,
   type Reply,
+  type SaveOpenDraftResult,
   type SaveOpenTargetResult,
 } from "./context.js";
 import {
@@ -137,6 +139,18 @@ export interface ContextHandlerOptions {
     params: { readonly cid: string; readonly expectCid: string },
     signal: AbortSignal,
   ) => Promise<SaveOpenTargetResult>;
+  readonly saveOpenDraft?: (
+    params: {
+      readonly baseCid: string;
+      readonly draftCid: string;
+      readonly revision: number;
+    },
+    signal: AbortSignal,
+  ) => Promise<SaveOpenDraftResult>;
+  readonly getOpenDraft?: (
+    signal: AbortSignal,
+  ) => Promise<OpenPendingDraftDescriptor | null>;
+  readonly clearOpenDraft?: (signal: AbortSignal) => Promise<void>;
   readonly onDerivedBundle?: (cid: string) => void;
   readonly enableChannels?: boolean;
   readonly grantedCapabilities?: ReadonlySet<string>;
@@ -168,6 +182,21 @@ export class ContextHandler {
         signal: AbortSignal,
       ) => Promise<SaveOpenTargetResult>)
     | undefined;
+  readonly saveOpenDraft?:
+    | ((
+        params: {
+          readonly baseCid: string;
+          readonly draftCid: string;
+          readonly revision: number;
+        },
+        signal: AbortSignal,
+      ) => Promise<SaveOpenDraftResult>)
+    | undefined;
+  readonly getOpenDraft?:
+    | ((signal: AbortSignal) => Promise<OpenPendingDraftDescriptor | null>)
+    | undefined;
+  readonly clearOpenDraft?:
+    ((signal: AbortSignal) => Promise<void>) | undefined;
   readonly onDerivedBundle?: ((cid: string) => void) | undefined;
   readonly enableChannels: boolean;
   readonly grantedCapabilities: ReadonlySet<string>;
@@ -190,6 +219,9 @@ export class ContextHandler {
     this.reportOpenSession = options.reportOpenSession;
     this.getOpenTarget = options.getOpenTarget;
     this.saveOpenTarget = options.saveOpenTarget;
+    this.saveOpenDraft = options.saveOpenDraft;
+    this.getOpenDraft = options.getOpenDraft;
+    this.clearOpenDraft = options.clearOpenDraft;
     this.onDerivedBundle = options.onDerivedBundle;
     this.enableChannels = options.enableChannels ?? false;
     this.grantedCapabilities = options.grantedCapabilities ?? new Set<string>();
@@ -436,6 +468,46 @@ export class ContextHandler {
         { cid: data.cid, expectCid: data.expectCid },
         signal,
       );
+    }
+    if (operation === "saveOpenDraft") {
+      if (!this.saveOpenDraft) {
+        throw new IpabAbiError(
+          "OPERATION_FAILED",
+          "Current session does not support open draft persistence.",
+        );
+      }
+      const data = object(args, "saveOpenDraft request");
+      if (
+        typeof data.baseCid !== "string" ||
+        !data.baseCid ||
+        typeof data.draftCid !== "string" ||
+        !data.draftCid ||
+        typeof data.revision !== "number" ||
+        !Number.isSafeInteger(data.revision) ||
+        data.revision < 0
+      ) {
+        throw new IpabAbiError(
+          "OPERATION_FAILED",
+          "saveOpenDraft requires non-empty baseCid, draftCid, and non-negative integer revision.",
+        );
+      }
+      return this.saveOpenDraft(
+        {
+          baseCid: data.baseCid,
+          draftCid: data.draftCid,
+          revision: data.revision,
+        },
+        signal,
+      );
+    }
+    if (operation === "getOpenDraft") {
+      if (!this.getOpenDraft) return null;
+      return this.getOpenDraft(signal);
+    }
+    if (operation === "clearOpenDraft") {
+      if (!this.clearOpenDraft) return null;
+      await this.clearOpenDraft(signal);
+      return null;
     }
     if (operation === "readBlock") {
       const data = object(args, "block read request");
@@ -804,6 +876,18 @@ export interface ContextServerOptions {
     params: { readonly cid: string; readonly expectCid: string },
     signal: AbortSignal,
   ) => Promise<SaveOpenTargetResult>;
+  readonly saveOpenDraft?: (
+    params: {
+      readonly baseCid: string;
+      readonly draftCid: string;
+      readonly revision: number;
+    },
+    signal: AbortSignal,
+  ) => Promise<SaveOpenDraftResult>;
+  readonly getOpenDraft?: (
+    signal: AbortSignal,
+  ) => Promise<OpenPendingDraftDescriptor | null>;
+  readonly clearOpenDraft?: (signal: AbortSignal) => Promise<void>;
   readonly onDerivedBundle?: (cid: string) => void;
   readonly channels?: ReadonlyMap<string, KernelChannelHandler>;
   readonly grantedCapabilities?: ReadonlySet<string>;
@@ -884,6 +968,15 @@ export class ContextServer {
         : {}),
       ...(options.saveOpenTarget !== undefined
         ? { saveOpenTarget: options.saveOpenTarget }
+        : {}),
+      ...(options.saveOpenDraft !== undefined
+        ? { saveOpenDraft: options.saveOpenDraft }
+        : {}),
+      ...(options.getOpenDraft !== undefined
+        ? { getOpenDraft: options.getOpenDraft }
+        : {}),
+      ...(options.clearOpenDraft !== undefined
+        ? { clearOpenDraft: options.clearOpenDraft }
         : {}),
       ...(options.onDerivedBundle !== undefined
         ? { onDerivedBundle: options.onDerivedBundle }

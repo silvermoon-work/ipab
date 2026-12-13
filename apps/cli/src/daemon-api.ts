@@ -59,7 +59,12 @@ import {
   DEFAULT_MAX_STATIC_ASSET_BYTES,
   normalizeRelativeAssetPath,
 } from "./daemon-static-assets.js";
-import type { OpenTargetDescriptor, SaveOpenTargetResult } from "./context.js";
+import type {
+  OpenPendingDraftDescriptor,
+  OpenTargetDescriptor,
+  SaveOpenDraftResult,
+  SaveOpenTargetResult,
+} from "./context.js";
 type BuiltinContent = Awaited<ReturnType<typeof builtinContent>>;
 import {
   configKey,
@@ -457,6 +462,65 @@ function canonicalLocalPath(inputPath: string): string {
   return abs.length > 1 && abs.endsWith("/") ? abs.replace(/\/+$/, "") : abs;
 }
 
+interface OpenDraftTarget {
+  readonly targetKey: string;
+  readonly draftPath: string;
+}
+
+function sanitizeDraftSegment(value: string): string {
+  const cleaned = value
+    .replaceAll(":", "_")
+    .replace(/[^A-Za-z0-9._-]+/g, "_")
+    .replace(/^_+|_+$/g, "");
+  if (!cleaned || cleaned === "." || cleaned === "..") return "_";
+  return cleaned;
+}
+
+function normalizeLocalPathForDraft(canonicalAbs: string): string {
+  const segments = canonicalAbs
+    .split(/[/\\]+/)
+    .map((segment) => segment.replaceAll(":", ""))
+    .filter(
+      (segment) => segment.length > 0 && segment !== "." && segment !== "..",
+    )
+    .map((segment) => sanitizeDraftSegment(segment));
+  return segments.length > 0 ? segments.join("/") : "_root";
+}
+
+function resolveOpenDraftTarget(params: {
+  readonly openTarget: PreparedOpenTarget | null;
+  readonly localPath: string | null;
+  readonly bundleCid: string | null;
+}): OpenDraftTarget | null {
+  if (params.openTarget) {
+    const swarmKey = isLocalSwarm(params.openTarget.swarmUrl)
+      ? LOCAL_SWARM_ALIAS
+      : sanitizeDraftSegment(params.openTarget.swarmUrl);
+    const normalizedPath = params.openTarget.path
+      ? params.openTarget.path.replace(/^\/+|\/+$/g, "")
+      : "_root";
+    const draftPath = `.ipab/drafts/swarms/${swarmKey}/${normalizedPath || "_root"}`;
+    const targetKey = `uri:${params.openTarget.swarmUrl}:${params.openTarget.path || "/"}`;
+    return { targetKey, draftPath };
+  }
+  if (params.localPath) {
+    const canonicalAbs = canonicalLocalPath(params.localPath);
+    const normalizedPath = normalizeLocalPathForDraft(canonicalAbs);
+    return {
+      targetKey: `local:${canonicalAbs}`,
+      draftPath: `.ipab/drafts/local-fs/${normalizedPath}`,
+    };
+  }
+  if (params.bundleCid) {
+    const canonicalCid = CID.parse(params.bundleCid).toV1().toString();
+    return {
+      targetKey: `cid:${canonicalCid}`,
+      draftPath: `.ipab/drafts/cids/${canonicalCid}`,
+    };
+  }
+  return null;
+}
+
 function stripIpabUriTrailingSlash(reference: string): string {
   const match = /^(ipab:\/\/[^/]*\/)(.*)$/is.exec(reference);
   if (!match) return reference;
@@ -732,6 +796,7 @@ export class DaemonService {
   private readonly ensureDaemonFn: (() => Promise<void>) | undefined;
   private readonly onSwarmChange: ((url?: string) => void) | undefined;
   private readonly activeRuns = new Map<string, ActiveRunSession>();
+  private readonly runDraftTargets = new Map<string, OpenDraftTarget>();
   private readonly activeRequests = new Map<AbortController, Promise<void>>();
 
   private constructor(
@@ -4905,6 +4970,7 @@ export class DaemonService {
       const explicitAppOverride = Boolean(appCid);
       let resolvedTargetCid: string | undefined;
       let preparedOpenTarget: PreparedOpenTarget | null = null;
+      let resolvedLocalPath: string | null = null;
       const explorer = new ExplorerHost(
         this.state,
         store,
@@ -4920,6 +4986,9 @@ export class DaemonService {
         }
         preparedOpenTarget = preResolved.openTarget;
         localInputUsed = preResolved.kind === "local";
+        if (preResolved.kind === "local") {
+          resolvedLocalPath = preResolved.normalizedTarget;
+        }
         await owner.retain([resolvedTargetCid], signal);
         if (!argv.length) {
           argv = [resolvedTargetCid];
@@ -4971,6 +5040,7 @@ export class DaemonService {
         const registrySwarm = resolvedSwarmTarget?.url;
         if (localInput) {
           localInputUsed = true;
+          resolvedLocalPath = localInput.path;
           resolvedTargetCid = await snapshotLocalBundle(
             localInput,
             owner,
@@ -5390,16 +5460,63 @@ export class DaemonService {
               this.systemConsole.closeCommit(consoleGrant, request, reqSignal),
           }
         : undefined;
+      const draftTarget =
+        origin === "open"
+          ? resolveOpenDraftTarget({
+              openTarget: preparedOpenTarget,
+              localPath: resolvedLocalPath,
+              bundleCid: resolvedTargetCid ?? null,
+            })
+          : null;
+      if (draftTarget) {
+        if (this.runDraftTargets.size > 256) {
+          const oldestKey = this.runDraftTargets.keys().next().value;
+          if (oldestKey !== undefined) this.runDraftTargets.delete(oldestKey);
+        }
+        this.runDraftTargets.set(id, draftTarget);
+      }
+      const clearOpenDraftForTarget = async (): Promise<void> => {
+        if (!draftTarget) return;
+        this.state.deleteOpenDraft(draftTarget.targetKey);
+        try {
+          await this.handleSwarmFsRm(
+            {
+              kind: "fs",
+              swarm: LOCAL_SWARM_ALIAS,
+              path: draftTarget.draftPath,
+            },
+            diagnostic,
+          );
+        } catch (cause) {
+          if (!(
+            cause instanceof HostError && cause.code === "PATH_NOT_FOUND"
+          )) {
+            throw cause;
+          }
+        }
+        this.sessionRegistry.notifyPendingDraft(id, null);
+      };
+
+      let lastReportedConfirmedCid: string | null = resolvedTargetCid
+        ? CID.parse(resolvedTargetCid).toV1().toString()
+        : null;
       const reportOpenSession = (
         report: unknown,
         reqSignal: AbortSignal,
       ): Promise<void> => {
         reqSignal.throwIfAborted();
         if (report && typeof report === "object" && !Array.isArray(report)) {
-          this.sessionRegistry.reportOpenSessionMetadata(
-            id,
-            report as OpenSessionMetadataReportInput,
-          );
+          const parsedReport = report as OpenSessionMetadataReportInput;
+          this.sessionRegistry.reportOpenSessionMetadata(id, parsedReport);
+          if (
+            typeof parsedReport.confirmedCid === "string" &&
+            parsedReport.confirmedCid.length > 0 &&
+            parsedReport.confirmedCid !== lastReportedConfirmedCid &&
+            parsedReport.dirty === false
+          ) {
+            lastReportedConfirmedCid = parsedReport.confirmedCid;
+            void clearOpenDraftForTarget().catch(() => {});
+          }
         }
         return Promise.resolve();
       };
@@ -5466,7 +5583,9 @@ export class DaemonService {
             reqSignal,
           );
           liveOpenTarget.baseCid = canonicalCid;
+          lastReportedConfirmedCid = canonicalCid;
           this.sessionRegistry.notifyOpenTargetSaved(id, canonicalCid);
+          await clearOpenDraftForTarget().catch(() => {});
           return {
             status: "saved",
             uri: liveOpenTarget.uri,
@@ -5556,6 +5675,106 @@ export class DaemonService {
           throw new IpabAbiError("OPERATION_FAILED", message(cause), { cause });
         }
       };
+      const saveOpenDraft = async (
+        params: {
+          readonly baseCid: string;
+          readonly draftCid: string;
+          readonly revision: number;
+        },
+        reqSignal: AbortSignal,
+      ): Promise<SaveOpenDraftResult> => {
+        reqSignal.throwIfAborted();
+        if (!draftTarget) {
+          throw new IpabAbiError(
+            "OPERATION_FAILED",
+            "Current session does not support open draft persistence.",
+          );
+        }
+        let canonicalBaseCid: string;
+        let canonicalDraftCid: string;
+        try {
+          canonicalBaseCid = CID.parse(params.baseCid).toV1().toString();
+          canonicalDraftCid = CID.parse(params.draftCid).toV1().toString();
+        } catch (cause) {
+          throw new IpabAbiError(
+            "OPERATION_FAILED",
+            "saveOpenDraft requires valid canonical CIDs.",
+            { cause },
+          );
+        }
+        if (!knownBundleCids.has(canonicalDraftCid)) {
+          throw new IpabAbiError(
+            "OPERATION_FAILED",
+            `Refusing to save draft CID "${canonicalDraftCid}": CID was not opened or derived in this session.`,
+          );
+        }
+        const validated = await validatedBundle(
+          canonicalDraftCid,
+          store,
+          owner,
+          reqSignal,
+        );
+        if (inputSchema && validated.schemaKey !== inputSchema) {
+          throw new IpabAbiError(
+            "OPERATION_FAILED",
+            `Refusing to save draft CID "${canonicalDraftCid}": schema "${validated.schemaKey}" does not match session schema "${inputSchema}".`,
+          );
+        }
+        await this.handleSwarmFsSet(
+          {
+            kind: "fs",
+            swarm: LOCAL_SWARM_ALIAS,
+            path: draftTarget.draftPath,
+            cid: canonicalDraftCid,
+            replace: true,
+          },
+          diagnostic,
+          reqSignal,
+        );
+        this.state.upsertOpenDraft({
+          targetKey: draftTarget.targetKey,
+          draftPath: draftTarget.draftPath,
+          targetUri: liveOpenTarget?.uri ?? null,
+          appCid: appCid ?? "",
+          baseCid: canonicalBaseCid,
+          draftCid: canonicalDraftCid,
+          revision: params.revision,
+          updatedAt: new Date().toISOString(),
+        });
+        return {
+          status: "saved",
+          draftPath: `ipab://${LOCAL_SWARM_ALIAS}/${draftTarget.draftPath}`,
+        };
+      };
+      const getOpenDraft = async (
+        reqSignal: AbortSignal,
+      ): Promise<OpenPendingDraftDescriptor | null> => {
+        reqSignal.throwIfAborted();
+        if (!draftTarget || !resolvedTargetCid) return null;
+        const record = this.state.getOpenDraft(draftTarget.targetKey);
+        if (!record) return null;
+        try {
+          await store.block.get(record.draftCid, { signal: reqSignal });
+        } catch {
+          return null;
+        }
+        await owner.retain([record.draftCid], reqSignal).catch(() => {});
+        const remoteCid =
+          liveOpenTarget?.baseCid ??
+          CID.parse(resolvedTargetCid).toV1().toString();
+        const pending: OpenPendingDraftDescriptor = {
+          baseCid: record.baseCid,
+          draftCid: record.draftCid,
+          remoteCid,
+          updatedAt: record.updatedAt,
+        };
+        this.sessionRegistry.notifyPendingDraft(id, pending);
+        return pending;
+      };
+      const clearOpenDraft = async (reqSignal: AbortSignal): Promise<void> => {
+        reqSignal.throwIfAborted();
+        await clearOpenDraftForTarget();
+      };
       const onDerivedBundle = (derivedCid: string): void => {
         try {
           knownBundleCids.add(CID.parse(derivedCid).toV1().toString());
@@ -5577,6 +5796,9 @@ export class DaemonService {
         reportOpenSession,
         getOpenTarget,
         saveOpenTarget,
+        saveOpenDraft,
+        getOpenDraft,
+        clearOpenDraft,
         onDerivedBundle,
         enableChannels,
       });
@@ -7033,6 +7255,15 @@ export class DaemonService {
           ...(h.saveOpenTarget !== undefined
             ? { saveOpenTarget: h.saveOpenTarget }
             : {}),
+          ...(h.saveOpenDraft !== undefined
+            ? { saveOpenDraft: h.saveOpenDraft }
+            : {}),
+          ...(h.getOpenDraft !== undefined
+            ? { getOpenDraft: h.getOpenDraft }
+            : {}),
+          ...(h.clearOpenDraft !== undefined
+            ? { clearOpenDraft: h.clearOpenDraft }
+            : {}),
           ...(h.onDerivedBundle !== undefined
             ? { onDerivedBundle: h.onDerivedBundle }
             : {}),
@@ -7097,6 +7328,29 @@ export class DaemonService {
           controller.signal,
         );
         return { target: parsed.targetLabel, cid: outputCid };
+      },
+      clearOpenDraftForRun: async (runId) => {
+        const draftTarget = this.runDraftTargets.get(runId);
+        if (!draftTarget) return;
+        this.runDraftTargets.delete(runId);
+        this.state.deleteOpenDraft(draftTarget.targetKey);
+        try {
+          await this.handleSwarmFsRm(
+            {
+              kind: "fs",
+              swarm: LOCAL_SWARM_ALIAS,
+              path: draftTarget.draftPath,
+            },
+            noopDiagnostic,
+          );
+        } catch (cause) {
+          if (!(
+            cause instanceof HostError && cause.code === "PATH_NOT_FOUND"
+          )) {
+            throw cause;
+          }
+        }
+        this.sessionRegistry.notifyPendingDraft(runId, null);
       },
     };
   }

@@ -20,12 +20,12 @@ try {
     format: "esm",
     target: "node22.15",
   });
-  const { noteApp, supportedTypes } = await import(
+  const { noteEditor, supportedTypes } = await import(
     pathToFileURL(definition).href
   );
   await prepareApp(root, {
     replace: true,
-    supportedTypes: (await supportedTypes(noteApp)).map((item) => item.type),
+    supportedTypes: (await supportedTypes(noteEditor)).map((item) => item.type),
   });
   const cli = fileURLToPath(
     new URL("../../../apps/cli/dist/main.js", import.meta.url),

@@ -1,9 +1,18 @@
-import type {
-  McpAppMessageEventLike,
-  McpAppToolCallResult,
-  McpAppViewClient,
-  McpAppWindowLike,
+import {
+  connectMcpAppView,
+  type McpAppDocumentLike,
+  type McpAppInfo,
+  type McpAppMessageEventLike,
+  type McpAppToolCallResult,
+  type McpAppViewClient,
+  type McpAppWindowLike,
 } from "@ipab/mcp-apps-sdk/view";
+import type {
+  OpenPendingDraft,
+  OpenSaveResult,
+  OpenSessionMeta,
+  OpenSessionState,
+} from "../session.js";
 
 export {
   connectEmbeddedView,
@@ -50,6 +59,41 @@ export {
   type McpAppWindowLike,
 } from "@ipab/mcp-apps-sdk/view";
 
+export type { OpenSaveResult, OpenSessionMeta };
+
+export type OpenSessionViewState<Model> = OpenSessionState<Model>;
+
+export interface EditorViewRuntime<Model> {
+  readonly current: OpenSessionViewState<Model>;
+  subscribe(listener: (state: OpenSessionViewState<Model>) => void): () => void;
+  query<Output = unknown>(name: string, input?: unknown): Promise<Output>;
+  apply(operator: string, input: unknown): Promise<OpenSessionViewState<Model>>;
+  save(options?: { readonly expectCid?: string }): Promise<OpenSaveResult>;
+  close(): Promise<void>;
+}
+
+/** Minimal structural DOM container type compatible with browser HTMLElement without requiring DOM lib. */
+export interface EditorViewContainer {
+  textContent: string | null;
+}
+
+export type EditorViewMount<Model, Container = EditorViewContainer> = (
+  container: Container,
+  runtime: EditorViewRuntime<Model>,
+) => void | (() => void);
+
+export interface BootEditorViewOptions<Model, Container = EditorViewContainer> {
+  readonly appInfo: McpAppInfo;
+  readonly container: Container;
+  readonly mount: EditorViewMount<Model, Container>;
+  readonly window?: McpAppWindowLike;
+  readonly document?: McpAppDocumentLike;
+  readonly targetOrigin?: string;
+  readonly requestTimeoutMs?: number;
+  readonly debounceMs?: number;
+  readonly fallbackPollIntervalMs?: number;
+}
+
 export const OPEN_SESSION_UPDATED_NOTIFICATION =
   "ui/notifications/session-updated" as const;
 
@@ -59,6 +103,9 @@ export interface OpenSessionUpdatedNotificationParams {
   readonly status: string;
   readonly revision: number | null;
   readonly targetBaseCid: string | null;
+  readonly confirmedCid?: string | null;
+  readonly dirty?: boolean;
+  readonly pendingDraft?: OpenPendingDraft | null;
   readonly saved?: boolean;
   readonly outputCid?: string | null;
   readonly error?: string | null;
@@ -72,6 +119,9 @@ export interface SubscribeOpenSessionUpdatesOptions<
   readonly fetchState?: () => Promise<State>;
   readonly initialRevision?: number | null;
   readonly initialTargetBaseCid?: string | null;
+  readonly initialConfirmedCid?: string | null;
+  readonly initialDirty?: boolean | null;
+  readonly initialPendingDraftCid?: string | null;
   readonly initialEventSeq?: number;
   readonly debounceMs?: number;
   readonly fallbackPollIntervalMs?: number;
@@ -95,15 +145,32 @@ export interface OpenSessionUpdateSubscription {
   syncState(known: {
     readonly revision?: number | null;
     readonly targetBaseCid?: string | null;
+    readonly confirmedCid?: string | null;
+    readonly dirty?: boolean | null;
+    readonly pendingDraftCid?: string | null;
   }): void;
   refresh(): Promise<void>;
   unsubscribe(): void;
 }
 
 const DEFAULT_DEBOUNCE_MS = 50;
+const TERMINAL_STATUSES = new Set(["closed", "aborted", "finished", "crashed"]);
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function parsePendingDraft(raw: unknown): OpenPendingDraft | null | undefined {
+  if (raw === null) return null;
+  if (!isRecord(raw) || typeof raw["draftCid"] !== "string") {
+    return undefined;
+  }
+  return {
+    baseCid: typeof raw["baseCid"] === "string" ? raw["baseCid"] : "",
+    draftCid: raw["draftCid"],
+    remoteCid: typeof raw["remoteCid"] === "string" ? raw["remoteCid"] : "",
+    updatedAt: typeof raw["updatedAt"] === "string" ? raw["updatedAt"] : "",
+  };
 }
 
 function parseSessionUpdatedParams(
@@ -131,6 +198,7 @@ function parseSessionUpdatedParams(
   const rawTargetBaseCid = raw["targetBaseCid"];
   const targetBaseCid =
     typeof rawTargetBaseCid === "string" ? rawTargetBaseCid : null;
+  const pendingDraft = parsePendingDraft(raw["pendingDraft"]);
 
   return {
     sessionId,
@@ -138,6 +206,11 @@ function parseSessionUpdatedParams(
     status,
     revision,
     targetBaseCid,
+    ...(typeof raw["confirmedCid"] === "string" || raw["confirmedCid"] === null
+      ? { confirmedCid: raw["confirmedCid"] }
+      : {}),
+    ...(typeof raw["dirty"] === "boolean" ? { dirty: raw["dirty"] } : {}),
+    ...(pendingDraft !== undefined ? { pendingDraft } : {}),
     ...(typeof raw["saved"] === "boolean" ? { saved: raw["saved"] } : {}),
     ...(typeof raw["outputCid"] === "string" || raw["outputCid"] === null
       ? { outputCid: raw["outputCid"] }
@@ -151,11 +224,15 @@ function parseSessionUpdatedParams(
 function extractStateMeta(state: unknown): {
   readonly revision?: number;
   readonly targetBaseCid?: string | null;
+  readonly confirmedCid?: string | null;
+  readonly dirty?: boolean;
+  readonly pendingDraftCid?: string | null;
 } {
   if (!isRecord(state)) return {};
-  const container = isRecord(state["structuredContent"])
+  const root = isRecord(state["structuredContent"])
     ? state["structuredContent"]
     : state;
+  const container = isRecord(root["meta"]) ? root["meta"] : root;
   const revision =
     typeof container["revision"] === "number" &&
     Number.isFinite(container["revision"])
@@ -170,9 +247,71 @@ function extractStateMeta(state: unknown): {
   ) {
     targetBaseCid = container["target"]["baseCid"];
   }
+  const confirmedCid =
+    typeof container["confirmedCid"] === "string" ||
+    container["confirmedCid"] === null
+      ? container["confirmedCid"]
+      : undefined;
+  const dirty =
+    typeof container["dirty"] === "boolean" ? container["dirty"] : undefined;
+  let pendingDraftCid: string | null | undefined;
+  if (container["pendingDraft"] === null) {
+    pendingDraftCid = null;
+  } else if (
+    isRecord(container["pendingDraft"]) &&
+    typeof container["pendingDraft"]["draftCid"] === "string"
+  ) {
+    pendingDraftCid = container["pendingDraft"]["draftCid"];
+  }
   return {
     ...(revision !== undefined ? { revision } : {}),
     ...(targetBaseCid !== undefined ? { targetBaseCid } : {}),
+    ...(confirmedCid !== undefined ? { confirmedCid } : {}),
+    ...(dirty !== undefined ? { dirty } : {}),
+    ...(pendingDraftCid !== undefined ? { pendingDraftCid } : {}),
+  };
+}
+
+function extractToolErrorMessage(
+  result: McpAppToolCallResult,
+  fallback: string,
+): string {
+  const first = result.content?.[0];
+  if (first && typeof first["text"] === "string" && first["text"].length > 0) {
+    return first["text"];
+  }
+  return fallback;
+}
+
+function parseToolPayload(result: McpAppToolCallResult): unknown {
+  if (result.structuredContent !== undefined) {
+    return result.structuredContent;
+  }
+  const first = result.content?.[0];
+  if (first && typeof first["text"] === "string") {
+    try {
+      return JSON.parse(first["text"]) as unknown;
+    } catch {
+      return first["text"];
+    }
+  }
+  return undefined;
+}
+
+function parseViewState<Model>(
+  result: McpAppToolCallResult,
+): OpenSessionViewState<Model> | null {
+  const payload = parseToolPayload(result);
+  if (
+    !isRecord(payload) ||
+    !("model" in payload) ||
+    !isRecord(payload["meta"])
+  ) {
+    return null;
+  }
+  return {
+    model: payload["model"] as Model,
+    meta: payload["meta"] as unknown as OpenSessionMeta,
   };
 }
 
@@ -191,6 +330,10 @@ export function subscribeOpenSessionUpdates<State = McpAppToolCallResult>(
 
   let knownRevision: number | null = options.initialRevision ?? null;
   let knownTargetBaseCid: string | null = options.initialTargetBaseCid ?? null;
+  let knownConfirmedCid: string | null = options.initialConfirmedCid ?? null;
+  let knownDirty: boolean | null = options.initialDirty ?? null;
+  let knownPendingDraftCid: string | null =
+    options.initialPendingDraftCid ?? null;
   let knownEventSeq: number = options.initialEventSeq ?? -1;
   let unsubscribed = false;
   let ended = false;
@@ -250,16 +393,40 @@ export function subscribeOpenSessionUpdates<State = McpAppToolCallResult>(
         : event !== null
           ? event.targetBaseCid
           : knownTargetBaseCid;
+    const nextConfirmedCid =
+      meta.confirmedCid !== undefined
+        ? meta.confirmedCid
+        : event?.confirmedCid !== undefined
+          ? event.confirmedCid
+          : knownConfirmedCid;
+    const nextDirty =
+      meta.dirty !== undefined
+        ? meta.dirty
+        : event?.dirty !== undefined
+          ? event.dirty
+          : knownDirty;
+    const nextPendingDraftCid =
+      meta.pendingDraftCid !== undefined
+        ? meta.pendingDraftCid
+        : event?.pendingDraft !== undefined
+          ? (event.pendingDraft?.draftCid ?? null)
+          : knownPendingDraftCid;
 
     const changed =
       nextRevision !== knownRevision ||
-      nextTargetBaseCid !== knownTargetBaseCid;
+      nextTargetBaseCid !== knownTargetBaseCid ||
+      nextConfirmedCid !== knownConfirmedCid ||
+      nextDirty !== knownDirty ||
+      nextPendingDraftCid !== knownPendingDraftCid;
 
     if (event !== null && event.eventSeq > knownEventSeq) {
       knownEventSeq = event.eventSeq;
     }
     knownRevision = nextRevision;
     knownTargetBaseCid = nextTargetBaseCid;
+    knownConfirmedCid = nextConfirmedCid;
+    knownDirty = nextDirty;
+    knownPendingDraftCid = nextPendingDraftCid;
 
     if (fromFallbackPoll && !changed) {
       return;
@@ -347,7 +514,7 @@ export function subscribeOpenSessionUpdates<State = McpAppToolCallResult>(
     if (!params) return;
     if (knownEventSeq >= 0 && params.eventSeq <= knownEventSeq) return;
 
-    if (params.status === "finished" || params.status === "crashed") {
+    if (TERMINAL_STATUSES.has(params.status)) {
       knownEventSeq = params.eventSeq;
       ended = true;
       clearDebounceTimer();
@@ -359,12 +526,26 @@ export function subscribeOpenSessionUpdates<State = McpAppToolCallResult>(
     }
 
     const targetChanged = params.targetBaseCid !== knownTargetBaseCid;
+    const confirmedChanged =
+      params.confirmedCid !== undefined &&
+      params.confirmedCid !== knownConfirmedCid;
+    const dirtyChanged =
+      params.dirty !== undefined && params.dirty !== knownDirty;
+    const pendingDraftChanged =
+      params.pendingDraft !== undefined &&
+      (params.pendingDraft?.draftCid ?? null) !== knownPendingDraftCid;
     const revisionChanged =
       params.revision !== null
         ? params.revision !== knownRevision
         : params.eventSeq > knownEventSeq;
 
-    if (!revisionChanged && !targetChanged) {
+    if (
+      !revisionChanged &&
+      !targetChanged &&
+      !confirmedChanged &&
+      !dirtyChanged &&
+      !pendingDraftChanged
+    ) {
       knownEventSeq = params.eventSeq;
       return;
     }
@@ -383,6 +564,15 @@ export function subscribeOpenSessionUpdates<State = McpAppToolCallResult>(
       if (known.targetBaseCid !== undefined) {
         knownTargetBaseCid = known.targetBaseCid;
       }
+      if (known.confirmedCid !== undefined) {
+        knownConfirmedCid = known.confirmedCid;
+      }
+      if (known.dirty !== undefined) {
+        knownDirty = known.dirty;
+      }
+      if (known.pendingDraftCid !== undefined) {
+        knownPendingDraftCid = known.pendingDraftCid;
+      }
     },
     refresh() {
       clearDebounceTimer();
@@ -398,6 +588,234 @@ export function subscribeOpenSessionUpdates<State = McpAppToolCallResult>(
       pendingEvent = null;
       needsRefetch = false;
       win?.removeEventListener("message", onMessage);
+    },
+  };
+}
+
+/**
+ * Browser entrypoint: completes the MCP Apps handshake, loads initial `session_state`,
+ * subscribes to incremental session updates, and mounts the View with an `EditorViewRuntime`.
+ */
+export async function bootEditorView<Model, Container = EditorViewContainer>(
+  options: BootEditorViewOptions<Model, Container>,
+): Promise<{ dispose(): void }> {
+  const client = await connectMcpAppView({
+    appInfo: options.appInfo,
+    ...(options.window ? { window: options.window } : {}),
+    ...(options.document ? { document: options.document } : {}),
+    ...(options.targetOrigin !== undefined
+      ? { targetOrigin: options.targetOrigin }
+      : {}),
+    ...(options.requestTimeoutMs !== undefined
+      ? { requestTimeoutMs: options.requestTimeoutMs }
+      : {}),
+  });
+
+  let initialResult: McpAppToolCallResult;
+  try {
+    initialResult = await client.callTool("session_state", {});
+  } catch (error) {
+    client.close();
+    throw error;
+  }
+
+  if (initialResult.isError) {
+    client.close();
+    throw new Error(
+      extractToolErrorMessage(
+        initialResult,
+        "Failed to load initial session_state",
+      ),
+    );
+  }
+
+  const initialState = parseViewState<Model>(initialResult);
+  if (!initialState) {
+    client.close();
+    throw new Error("Invalid session_state payload returned by host");
+  }
+
+  let currentState: OpenSessionViewState<Model> = initialState;
+  const listeners = new Set<(state: OpenSessionViewState<Model>) => void>();
+  let disposed = false;
+
+  function notifyListeners(): void {
+    for (const listener of [...listeners]) {
+      try {
+        listener(currentState);
+      } catch {
+        /* View listener errors must not break runtime updates. */
+      }
+    }
+  }
+
+  function setState(next: OpenSessionViewState<Model>): void {
+    if (disposed) return;
+    currentState = next;
+    subscription.syncState({
+      revision: next.meta.revision,
+      targetBaseCid: next.meta.target?.baseCid ?? null,
+      confirmedCid: next.meta.confirmedCid,
+      dirty: next.meta.dirty,
+      pendingDraftCid: next.meta.pendingDraft?.draftCid ?? null,
+    });
+    notifyListeners();
+  }
+
+  const subscription = subscribeOpenSessionUpdates<McpAppToolCallResult>(
+    client,
+    {
+      initialRevision: initialState.meta.revision,
+      initialTargetBaseCid: initialState.meta.target?.baseCid ?? null,
+      initialConfirmedCid: initialState.meta.confirmedCid,
+      initialDirty: initialState.meta.dirty,
+      initialPendingDraftCid: initialState.meta.pendingDraft?.draftCid ?? null,
+      ...(options.window ? { window: options.window } : {}),
+      ...(options.debounceMs !== undefined
+        ? { debounceMs: options.debounceMs }
+        : {}),
+      ...(options.fallbackPollIntervalMs !== undefined
+        ? { fallbackPollIntervalMs: options.fallbackPollIntervalMs }
+        : {}),
+      onRemoteUpdate(result) {
+        const parsed = parseViewState<Model>(result);
+        if (parsed) {
+          setState(parsed);
+        }
+      },
+      onSessionEnded(event) {
+        if (disposed) return;
+        const nextStatus =
+          event.status === "aborted" || event.status === "crashed"
+            ? "aborted"
+            : "closed";
+        setState({
+          model: currentState.model,
+          meta: {
+            ...currentState.meta,
+            status: nextStatus,
+          },
+        });
+      },
+    },
+  );
+
+  const runtime: EditorViewRuntime<Model> = {
+    get current() {
+      return currentState;
+    },
+    subscribe(listener) {
+      if (disposed) {
+        return () => {};
+      }
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
+    async query<Output = unknown>(
+      name: string,
+      input?: unknown,
+    ): Promise<Output> {
+      const args = isRecord(input) ? input : {};
+      const result = await client.callTool(name, args);
+      if (result.isError) {
+        throw new Error(
+          extractToolErrorMessage(result, `Query "${name}" failed`),
+        );
+      }
+      return parseToolPayload(result) as Output;
+    },
+    async apply(
+      operator: string,
+      input: unknown,
+    ): Promise<OpenSessionViewState<Model>> {
+      const args = isRecord(input) ? input : {};
+      const result = await client.callTool(operator, args);
+      if (result.isError) {
+        throw new Error(
+          extractToolErrorMessage(result, `Operator "${operator}" failed`),
+        );
+      }
+      const next = parseViewState<Model>(result);
+      if (!next) {
+        throw new Error(`Invalid state payload returned by "${operator}"`);
+      }
+      setState(next);
+      return next;
+    },
+    async save(saveOptions) {
+      const args =
+        saveOptions?.expectCid !== undefined
+          ? { expectCid: saveOptions.expectCid }
+          : {};
+      const result = await client.callTool("save", args);
+      if (result.isError) {
+        throw new Error(extractToolErrorMessage(result, "Save failed"));
+      }
+      const payload = parseToolPayload(result);
+      if (!isRecord(payload) || typeof payload["status"] !== "string") {
+        throw new Error("Invalid save result payload");
+      }
+      const saveResult = payload as unknown as OpenSaveResult;
+      if (saveResult.status === "saved") {
+        setState({
+          model: currentState.model,
+          meta: {
+            ...currentState.meta,
+            revision: saveResult.revision,
+            confirmedCid: saveResult.bundleCid,
+            dirty: false,
+            pendingDraft: null,
+            target:
+              currentState.meta.target && saveResult.uri !== null
+                ? {
+                    ...currentState.meta.target,
+                    baseCid: saveResult.bundleCid,
+                  }
+                : currentState.meta.target,
+          },
+        });
+      }
+      return saveResult;
+    },
+    async close() {
+      const result = await client.callTool("close", {});
+      if (result.isError) {
+        throw new Error(extractToolErrorMessage(result, "Close failed"));
+      }
+      setState({
+        model: currentState.model,
+        meta: {
+          ...currentState.meta,
+          status: "closed",
+        },
+      });
+    },
+  };
+
+  let unmount: void | (() => void);
+  try {
+    unmount = options.mount(options.container, runtime);
+  } catch (error) {
+    disposed = true;
+    subscription.unsubscribe();
+    listeners.clear();
+    client.close();
+    throw error;
+  }
+
+  return {
+    dispose() {
+      if (disposed) return;
+      disposed = true;
+      subscription.unsubscribe();
+      listeners.clear();
+      try {
+        unmount?.();
+      } finally {
+        client.close();
+      }
     },
   };
 }

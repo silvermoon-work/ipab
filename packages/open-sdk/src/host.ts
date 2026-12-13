@@ -38,6 +38,20 @@ export type OpenTargetHostSaveResult =
       readonly remoteCid: string | null;
     };
 
+/** Narrow Layer 2 pending draft metadata returned by an open-session host. */
+export interface OpenPendingDraftInfo {
+  readonly baseCid: string;
+  readonly draftCid: string;
+  readonly remoteCid: string;
+  readonly updatedAt: string;
+}
+
+/** Narrow Layer 2 result returned by an open-session host's saveOpenDraft primitive. */
+export interface OpenDraftSaveResult {
+  readonly status: "saved";
+  readonly draftPath: string;
+}
+
 /** Optional Layer 2 extension detected on the open-session host context without modifying @ipab/app-sdk. */
 export interface OpenTargetHostExtension {
   getOpenTarget?(options?: {
@@ -47,6 +61,18 @@ export interface OpenTargetHostExtension {
     params: { readonly cid: string; readonly expectCid: string },
     options?: { readonly signal?: AbortSignal },
   ): Promise<OpenTargetHostSaveResult>;
+  saveOpenDraft?(
+    params: {
+      readonly baseCid: string;
+      readonly draftCid: string;
+      readonly revision: number;
+    },
+    options?: { readonly signal?: AbortSignal },
+  ): Promise<OpenDraftSaveResult>;
+  getOpenDraft?(options?: {
+    readonly signal?: AbortSignal;
+  }): Promise<OpenPendingDraftInfo | null>;
+  clearOpenDraft?(options?: { readonly signal?: AbortSignal }): Promise<void>;
 }
 
 /** Narrow host port built on Layer 0 IpabAppContext and the open-session extension. */
@@ -174,11 +200,6 @@ export function createHostStorage(context: OpenHostContext): OpenStorage {
     },
     save: ({ baseCid, files, signal }) =>
       context.deriveBundle(baseCid, files, signal ? { signal } : {}),
-    // deriveBundle confirms retention before returning. Identity checkpoints use the retained input.
-    checkpoint: (_cid, { signal }) => {
-      signal?.throwIfAborted();
-      return Promise.resolve();
-    },
     submit: (cid, options) => context.submitBundleResult(cid, options),
     ...(context.reportOpenSession
       ? {
@@ -200,6 +221,31 @@ export function createHostStorage(context: OpenHostContext): OpenStorage {
             context.saveOpenTarget!(
               { cid, expectCid },
               signal ? { signal } : undefined,
+            ),
+        }
+      : {}),
+    ...(typeof context.saveOpenDraft === "function"
+      ? {
+          saveOpenDraft: ({ baseCid, draftCid, revision, signal }) =>
+            context.saveOpenDraft!(
+              { baseCid, draftCid, revision },
+              signal ? { signal } : undefined,
+            ),
+        }
+      : {}),
+    ...(typeof context.getOpenDraft === "function"
+      ? {
+          getOpenDraft: (options) =>
+            context.getOpenDraft!(
+              options?.signal ? { signal: options.signal } : undefined,
+            ),
+        }
+      : {}),
+    ...(typeof context.clearOpenDraft === "function"
+      ? {
+          clearOpenDraft: (options) =>
+            context.clearOpenDraft!(
+              options?.signal ? { signal: options.signal } : undefined,
             ),
         }
       : {}),

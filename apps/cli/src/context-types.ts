@@ -30,3 +30,15 @@ export type SaveOpenTargetResult =
       readonly localCid: string;
       readonly remoteCid: string | null;
     };
+
+export interface OpenPendingDraftDescriptor {
+  readonly baseCid: string;
+  readonly draftCid: string;
+  readonly remoteCid: string;
+  readonly updatedAt: string;
+}
+
+export interface SaveOpenDraftResult {
+  readonly status: "saved";
+  readonly draftPath: string;
+}

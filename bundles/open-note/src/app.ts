@@ -1,17 +1,30 @@
 import {
-  defineAction,
   defineEditor,
-  defineFormat,
-  defineOpenApp,
+  type BundleCodec,
+  type EditorOperator,
+  type EditorQuery,
 } from "@ipab/open-sdk";
 import { z } from "zod";
 import v1 from "../schemas/note.json" with { type: "json" };
 import v2 from "../schemas/note-v2.json" with { type: "json" };
+import { parseMarkdownBlocks, type MarkdownBlock } from "./markdown-blocks.js";
+import {
+  NOTE_EDITOR_ASSET_PATH,
+  NOTE_EDITOR_VIEW_URI,
+  noteSchema,
+  type NoteModel,
+} from "./model.js";
 
 export { supportedTypes } from "@ipab/open-sdk";
-import { noteSchema, noteModel, updateNoteInputSchema } from "./model.js";
-import { applyNoteUpdate, noteMcp } from "./note.js";
-export { applyNoteUpdate };
+export {
+  NOTE_EDITOR_ASSET_PATH,
+  NOTE_EDITOR_VIEW_URI,
+  noteSchema,
+  type NoteModel,
+};
+
+const emptyInputSchema = z.object({}).strict();
+
 const v2Schema = z
   .object({
     version: z.literal(2),
@@ -54,6 +67,7 @@ export async function readBounded(
     }
   }
 }
+
 const bytes = (value: unknown) => {
   const encoded = new TextEncoder().encode(
     `${JSON.stringify(value, null, 2)}\n`,
@@ -62,9 +76,9 @@ const bytes = (value: unknown) => {
     throw new Error("Note entry exceeds 1048576 bytes");
   return encoded;
 };
-export const noteV1 = defineFormat({
+
+export const noteV1: BundleCodec<NoteModel> = {
   type: v1,
-  model: noteModel,
   async load(bundle, { signal }) {
     signal?.throwIfAborted();
     return noteSchema.parse(
@@ -78,10 +92,10 @@ export const noteV1 = defineFormat({
     signal?.throwIfAborted();
     return { [bundle.manifest.entry]: bytes(noteSchema.parse(model)) };
   },
-});
-export const noteV2 = defineFormat({
+};
+
+export const noteV2: BundleCodec<NoteModel> = {
   type: v2,
-  model: noteModel,
   async load(bundle, { signal }) {
     signal?.throwIfAborted();
     const note = v2Schema.parse(
@@ -103,30 +117,80 @@ export const noteV2 = defineFormat({
       }),
     };
   },
-});
-export const readEntry = defineAction({
-  kind: "read",
-  model: noteModel,
-  input: z.object({}).strict(),
-  output: noteSchema,
-  run: ({ model }) => model,
-});
-export const updateNote = defineAction({
-  kind: "write",
-  model: noteModel,
-  input: updateNoteInputSchema,
-  output: noteSchema,
-  run: ({ model, input }) => {
-    model.title = input.title;
-    model.text = input.text;
-    return model;
+};
+
+export interface ShowNoteOutput {
+  readonly model: NoteModel;
+  readonly blocks: readonly MarkdownBlock[];
+  readonly summary: string;
+}
+
+export const showNoteQuery: EditorQuery<
+  NoteModel,
+  Record<string, never>,
+  ShowNoteOutput
+> = {
+  description:
+    "Show the shared note in the interactive Open Note view and return a plain-text summary with Markdown blocks.",
+  input: emptyInputSchema,
+  viewUri: NOTE_EDITOR_VIEW_URI,
+  execute(model) {
+    const blocks = parseMarkdownBlocks(model);
+    const blockSummary = blocks
+      .map(
+        (block) =>
+          `- [${block.id}] (${block.kind}) ${block.label}: ${block.excerpt}`,
+      )
+      .join("\n");
+    const summary = [
+      `# ${model.title || "(Untitled)"}`,
+      "",
+      "Blocks:",
+      blockSummary,
+      "",
+      "Content:",
+      model.text,
+    ].join("\n");
+    return { model, blocks, summary };
   },
+};
+
+export const readEntryQuery: EditorQuery<
+  NoteModel,
+  Record<string, never>,
+  NoteModel
+> = {
+  description:
+    "Read the current shared note. No other CID or path is accessible.",
+  input: emptyInputSchema,
+  execute: (model) => model,
+};
+
+export const updateNoteOperator: EditorOperator<NoteModel, NoteModel> = {
+  description:
+    "Replace the shared validated note model in memory. Does not persist until save.",
+  input: noteSchema,
+  apply: (_prev, input) => ({ title: input.title, text: input.text }),
+};
+
+export const noteEditor = defineEditor<NoteModel>({
+  name: "ipab-open-note",
+  version: "0.0.0",
+  model: noteSchema,
+  codecs: [noteV1, noteV2],
+  queries: {
+    show_note: showNoteQuery,
+    read_entry: readEntryQuery,
+  },
+  operators: {
+    update_note: updateNoteOperator,
+  },
+  views: [
+    {
+      resourceUri: NOTE_EDITOR_VIEW_URI,
+      name: "editor",
+      description: "Interactive Open Note editor and Markdown block preview",
+      entry: NOTE_EDITOR_ASSET_PATH,
+    },
+  ],
 });
-export const noteEditor = defineEditor({
-  id: "note",
-  model: noteModel,
-  formats: [noteV1, noteV2],
-  actions: { read_entry: readEntry, update_note: updateNote },
-  mcp: noteMcp,
-});
-export const noteApp = defineOpenApp({ editors: [noteEditor] });

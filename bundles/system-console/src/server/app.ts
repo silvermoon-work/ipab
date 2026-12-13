@@ -1,30 +1,17 @@
 import { IpabAbiError, type IpabAppContext } from "@ipab/app-sdk";
 import { CID } from "multiformats/cid";
 import { sha256 } from "multiformats/hashes/sha2";
-import { encodeSchema } from "@ipab/bundle/data";
-import {
-  createIpabChannelTransport,
-  IPAB_MCP_CHANNEL_NAME,
-} from "@ipab/mcp-apps-sdk";
-import {
-  createOpenSession,
-  defineAction,
-  defineEditor,
-  defineFormat,
-  defineModel,
-  defineOpenApp,
-  type OpenStorage,
-} from "@ipab/open-sdk";
 import {
   createAppAssetReader,
+  createIpabChannelTransport,
   createMcpAppServer,
   defineMcpApp,
-} from "@ipab/open-sdk/mcp-apps";
+  IPAB_MCP_CHANNEL_NAME,
+} from "@ipab/mcp-apps-sdk";
 import { z } from "zod";
 import {
   CONSOLE_VIEW_URI,
   consoleConfigSchema,
-  consoleConfigType,
   formatBytes,
   type CloseOperationResponse,
   type ClosePreviewResponse,
@@ -43,10 +30,6 @@ import {
   type SystemConsoleHostContext,
   type SystemConsoleHostPort,
 } from "./host.js";
-
-const configModel = defineModel<ConsoleConfig>({
-  parse: (value) => consoleConfigSchema.parse(value),
-});
 
 const emptyInput = z.object({}).strict();
 const runsInput = z
@@ -120,48 +103,6 @@ export async function loadConsoleConfig(
   const digest = await sha256.digest(bytes);
   const configCid = CID.createV1(0x55, digest).toString();
   return { config, configCid };
-}
-
-async function createReadOnlyConfigStorage(
-  config: ConsoleConfig,
-  configCid: string,
-): Promise<OpenStorage> {
-  const typeCid = (await encodeSchema(consoleConfigType)).cid.toString();
-  const payload = new TextEncoder().encode(JSON.stringify(config));
-  const rejectReadOnly = () =>
-    Promise.reject(
-      new Error("System Console config session is strictly read-only."),
-    );
-  return {
-    open() {
-      return Promise.resolve({
-        cid: configCid,
-        typeCid,
-        type: consoleConfigType,
-        manifest: {
-          title: config.title,
-          description:
-            "Read-only built-in configuration for IPAB System Console.",
-          entry: "config.json",
-          type: ".bundle-type.yaml",
-        },
-        files: ["config.json"],
-        readFile() {
-          return Promise.resolve(
-            new ReadableStream<Uint8Array>({
-              start(controller) {
-                controller.enqueue(new Uint8Array(payload));
-                controller.close();
-              },
-            }),
-          );
-        },
-      });
-    },
-    save: rejectReadOnly,
-    checkpoint: rejectReadOnly,
-    submit: rejectReadOnly,
-  };
 }
 
 function optSignal(signal?: AbortSignal): { signal?: AbortSignal } {
@@ -285,45 +226,11 @@ export async function startSystemConsole(
 
   const port = requireSystemConsolePort(context);
   const service = createConsoleService(port);
-  const { config, configCid } = await loadConsoleConfig(
-    context,
-    options.signal,
-  );
-
-  const readConfig = defineAction({
-    kind: "read",
-    model: configModel,
-    input: emptyInput,
-    output: consoleConfigSchema,
-    run: ({ model }) => model,
-  });
-  const format = defineFormat({
-    type: consoleConfigType,
-    model: configModel,
-    load: () => config,
-  });
-  const editor = defineEditor({
-    id: "system-console",
-    model: configModel,
-    formats: [format],
-    actions: { readConfig },
-  });
-  const app = defineOpenApp({ editors: [editor] });
-  const storage = await createReadOnlyConfigStorage(config, configCid);
-  const session = await createOpenSession({
-    app,
-    bundleCid: configCid,
-    storage,
-    readOnly: true,
-    ...optSignal(options.signal),
-  });
+  await loadConsoleConfig(context, options.signal);
 
   const readAsset = createAppAssetReader(context);
 
-  const mcp = defineMcpApp<
-    ConsoleConfig,
-    { readonly readConfig: typeof readConfig }
-  >({
+  const mcp = defineMcpApp({
     serverInfo: { name: "ipab-system-console", version: "0.0.0" },
     views: [
       {
@@ -332,7 +239,7 @@ export async function startSystemConsole(
         description:
           "Unified IPAB System Console for Runtime, Sessions, Connections, Storage, and Conflict Diagnostics.",
         prefersBorder: true,
-        async renderHtml(_session, { signal }) {
+        async renderHtml({ signal }) {
           return new TextDecoder("utf-8", { fatal: true }).decode(
             await readAsset("resources/mcp/console.html", optSignal(signal)),
           );
@@ -631,10 +538,9 @@ export async function startSystemConsole(
         },
       },
     ],
-    lifecycleTools: { exposeWriteLifecycle: false },
   });
 
-  const server = createMcpAppServer(mcp, session, { readAppAsset: readAsset });
+  const server = createMcpAppServer(mcp, { readAppAsset: readAsset });
   let channel: Awaited<ReturnType<IpabAppContext["openChannel"]>> | undefined;
   let unsubClose: (() => void) | undefined;
   let onStop: (() => void) | undefined;
@@ -673,7 +579,6 @@ export async function startSystemConsole(
     await Promise.allSettled([
       server.close(),
       channel && !channel.closed ? channel.close("closed") : Promise.resolve(),
-      session.close(),
     ]);
   }
 }

@@ -5,13 +5,13 @@ import type * as ReactDom from "react-dom/client";
 import {
   connectMcpAppView,
   type McpAppViewClient,
-} from "@ipab/open-sdk/mcp-apps/view";
+} from "@ipab/mcp-apps-sdk/view";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Explorer } from "../src/shared/Explorer.js";
 import type { Actions, ExplorerFocus } from "../src/shared/model.js";
 import { cid, other, snapshot } from "./data.js";
 
-vi.mock("@ipab/open-sdk/mcp-apps/view", () => ({ connectMcpAppView: vi.fn() }));
+vi.mock("@ipab/mcp-apps-sdk/view", () => ({ connectMcpAppView: vi.fn() }));
 vi.mock("react-dom/client", async (original) => {
   const actual = await original<typeof ReactDom>();
   return { ...actual, createRoot: vi.fn(actual.createRoot) };

@@ -218,7 +218,18 @@ function enableWal(db: DatabaseSync): void {
   }
 }
 
-const STATE_SCHEMA_VERSION = 1;
+export interface OpenDraftRecord {
+  readonly targetKey: string;
+  readonly draftPath: string;
+  readonly targetUri: string | null;
+  readonly appCid: string;
+  readonly baseCid: string;
+  readonly draftCid: string;
+  readonly revision: number;
+  readonly updatedAt: string;
+}
+
+const STATE_SCHEMA_VERSION = 2;
 
 export class State {
   readonly db: DatabaseSync;
@@ -284,7 +295,8 @@ export class State {
       CREATE INDEX IF NOT EXISTS idx_swarm_search_entries_swarm_schema ON swarm_search_entries (swarm,schema_cid);
       CREATE TABLE IF NOT EXISTS runs (id TEXT PRIMARY KEY, value TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS holds (owner TEXT PRIMARY KEY, value TEXT NOT NULL);
-      CREATE TABLE IF NOT EXISTS local_swarm (id INTEGER PRIMARY KEY CHECK (id = 1), head_cid TEXT NOT NULL, value_cid TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);`);
+      CREATE TABLE IF NOT EXISTS local_swarm (id INTEGER PRIMARY KEY CHECK (id = 1), head_cid TEXT NOT NULL, value_cid TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS open_drafts (target_key TEXT PRIMARY KEY, draft_path TEXT NOT NULL, target_uri TEXT, app_cid TEXT NOT NULL, base_cid TEXT NOT NULL, draft_cid TEXT NOT NULL, revision INTEGER NOT NULL, updated_at TEXT NOT NULL);`);
         this.transaction(() => {
           if (
             this.db
@@ -1064,5 +1076,62 @@ export class State {
   }
   deleteHold(owner: string): void {
     this.db.prepare("DELETE FROM holds WHERE owner=?").run(owner);
+  }
+  getOpenDraft(targetKey: string): OpenDraftRecord | null {
+    const row = this.db
+      .prepare(
+        "SELECT target_key, draft_path, target_uri, app_cid, base_cid, draft_cid, revision, updated_at FROM open_drafts WHERE target_key = ?",
+      )
+      .get(targetKey);
+    if (!row) return null;
+    return {
+      targetKey: String(row.target_key),
+      draftPath: String(row.draft_path),
+      targetUri: typeof row.target_uri === "string" ? row.target_uri : null,
+      appCid: String(row.app_cid),
+      baseCid: String(row.base_cid),
+      draftCid: String(row.draft_cid),
+      revision: Number(row.revision),
+      updatedAt: String(row.updated_at),
+    };
+  }
+  upsertOpenDraft(record: OpenDraftRecord): void {
+    this.db
+      .prepare(
+        "INSERT OR REPLACE INTO open_drafts (target_key, draft_path, target_uri, app_cid, base_cid, draft_cid, revision, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+      )
+      .run(
+        record.targetKey,
+        record.draftPath,
+        record.targetUri,
+        record.appCid,
+        record.baseCid,
+        record.draftCid,
+        record.revision,
+        record.updatedAt,
+      );
+  }
+  deleteOpenDraft(targetKey: string): boolean {
+    const result = this.db
+      .prepare("DELETE FROM open_drafts WHERE target_key = ?")
+      .run(targetKey);
+    return Number(result.changes) > 0;
+  }
+  listOpenDrafts(): OpenDraftRecord[] {
+    const rows = this.db
+      .prepare(
+        "SELECT target_key, draft_path, target_uri, app_cid, base_cid, draft_cid, revision, updated_at FROM open_drafts ORDER BY updated_at DESC, target_key ASC",
+      )
+      .all();
+    return rows.map((row) => ({
+      targetKey: String(row.target_key),
+      draftPath: String(row.draft_path),
+      targetUri: typeof row.target_uri === "string" ? row.target_uri : null,
+      appCid: String(row.app_cid),
+      baseCid: String(row.base_cid),
+      draftCid: String(row.draft_cid),
+      revision: Number(row.revision),
+      updatedAt: String(row.updated_at),
+    }));
   }
 }

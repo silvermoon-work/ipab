@@ -3,10 +3,10 @@ import { act } from "react";
 import {
   connectMcpAppView,
   type McpAppViewClient,
-} from "@ipab/open-sdk/mcp-apps/view";
+} from "@ipab/mcp-apps-sdk/view";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-vi.mock("@ipab/open-sdk/mcp-apps/view", () => ({
+vi.mock("@ipab/mcp-apps-sdk/view", () => ({
   connectMcpAppView: vi.fn(),
 }));
 

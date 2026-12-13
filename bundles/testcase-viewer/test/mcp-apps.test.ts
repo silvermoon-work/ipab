@@ -4,10 +4,11 @@ import { encodeSchema, safePath } from "@ipab/bundle/data";
 import {
   createOpenSession,
   type OpenBundleReader,
+  type OpenSession,
   type OpenStorage,
 } from "@ipab/open-sdk";
 import {
-  createMcpAppServer,
+  createEditorMcpServer,
   MCP_APPS_MIME_TYPE,
   type CreateMcpAppServerOptions,
 } from "@ipab/open-sdk/mcp-apps";
@@ -18,11 +19,11 @@ import { describe, expect, test, vi } from "vitest";
 import {
   MCP_VIEWER_ASSET_PATH,
   summarizeCase,
-  testcaseApp,
-  testcaseFormat,
-  testcaseMcpApp,
+  testcaseCodec,
+  testcaseEditor,
   VIEWER_RESOURCE_URI,
 } from "../src/server/app.js";
+import type { CaseViewData } from "../src/shared/model.js";
 import { testcase } from "./prepare.test.js";
 
 const SAMPLE_CID =
@@ -78,20 +79,17 @@ async function createMemoryStorage(
     save() {
       return Promise.reject(new Error("Read-only viewer must not save"));
     },
-    checkpoint() {
-      return Promise.reject(new Error("Read-only viewer must not checkpoint"));
-    },
     submit() {
-      return Promise.reject(new Error("Read-only viewer must not submit"));
+      return Promise.resolve();
     },
   };
 }
 
 async function connectMcp(
-  session: Awaited<ReturnType<typeof createOpenSession<typeof testcaseApp>>>,
+  session: OpenSession<CaseViewData>,
   options?: CreateMcpAppServerOptions,
 ) {
-  const server = createMcpAppServer(testcaseMcpApp, session, options);
+  const server = createEditorMcpServer(testcaseEditor, session, options);
   const client = new Client({
     name: "testcase-viewer-mcp-test",
     version: "1.0.0",
@@ -116,10 +114,10 @@ describe(
   },
   () => {
     test("exposes only read-only tools, ui:// viewer resource, and rejects writes", async () => {
-      expect("save" in testcaseFormat).toBe(false);
+      expect("save" in testcaseCodec).toBe(false);
       const storage = await createMemoryStorage();
       const session = await createOpenSession({
-        app: testcaseApp,
+        editor: testcaseEditor,
         bundleCid: SAMPLE_CID,
         storage,
       });
@@ -143,7 +141,10 @@ describe(
           "show_testcase",
           "read_testcase",
           "session_state",
+          "close",
+          "session_suspend",
         ]);
+        expect(toolNames).not.toContain("save");
         expect(toolNames).not.toContain("checkpoint");
         expect(toolNames).not.toContain("finish");
         expect(toolNames).not.toContain("cancel");
@@ -184,7 +185,6 @@ describe(
         expect(shownText).toContain("assertions.mjs");
         expect(shown.structuredContent).toMatchObject({
           title: "Native shell case",
-          bundleCid: SAMPLE_CID,
           revision: 0,
           readOnly: true,
           stepCount: 2,
@@ -206,10 +206,12 @@ describe(
         });
         expect(state.isError).not.toBe(true);
         expect(state.structuredContent).toMatchObject({
-          readOnly: true,
-          revision: 0,
-          status: "open",
-          bundle: { cid: SAMPLE_CID },
+          meta: {
+            readOnly: true,
+            revision: 0,
+            status: "open",
+            confirmedCid: SAMPLE_CID,
+          },
         });
 
         const resource = await mcp.client.readResource({
@@ -235,52 +237,44 @@ describe(
           }),
         ]);
 
+        const saveAttempt = await mcp.client.callTool({
+          name: "save",
+          arguments: {},
+        });
+        expect(saveAttempt.isError).toBe(true);
+
         const checkpointAttempt = await mcp.client.callTool({
           name: "checkpoint",
           arguments: {},
         });
         expect(checkpointAttempt.isError).toBe(true);
 
-        const finishAttempt = await mcp.client.callTool({
-          name: "finish",
-          arguments: {},
-        });
-        expect(finishAttempt.isError).toBe(true);
-
-        await expect(
-          session.invoke("update_case" as never, {} as never),
-        ).rejects.toThrow("Unknown action");
-        await expect(session.checkpoint()).rejects.toThrow(
-          "must not checkpoint",
-        );
-        await expect(session.finish()).rejects.toThrow("must not submit");
+        await expect(session.apply("update_case", {})).rejects.toThrow();
+        await expect(session.save()).rejects.toThrow();
       } finally {
         await mcp.close();
         await session.close();
       }
     });
 
-    test("renders fallback HTML when readAppAsset is omitted and summarizes empty networks", async () => {
+    test("requires readAppAsset to render view and summarizes empty networks", async () => {
       const emptyNetCase = testcase();
       emptyNetCase.topology.networks = {};
       const storage = await createMemoryStorage(emptyNetCase);
       const session = await createOpenSession({
-        app: testcaseApp,
+        editor: testcaseEditor,
         bundleCid: SAMPLE_CID,
         storage,
       });
       const mcp = await connectMcp(session);
       try {
-        const resource = await mcp.client.readResource({
-          uri: VIEWER_RESOURCE_URI,
-        });
-        const contents = resource.contents as Array<{ text: string }>;
-        expect(contents[0]!.text).toContain('id="ipab-mcp-viewer"');
+        await expect(
+          mcp.client.readResource({
+            uri: VIEWER_RESOURCE_URI,
+          }),
+        ).rejects.toThrow(/App asset reader is required/);
         const summary = summarizeCase(session.model, SAMPLE_CID, 0);
         expect(summary.text).toContain("0 networks [none]");
-        const directServer = testcaseApp.editors[0].mcp!(session);
-        expect(directServer).toBeDefined();
-        await directServer.close();
       } finally {
         await mcp.close();
         await session.close();

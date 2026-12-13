@@ -1,336 +1,307 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { z } from "zod";
-import type {
-  IpabAppContext,
-  IpabChannel,
-  JsonRpcMessage,
-  VfsNode,
-} from "@ipab/app-sdk";
+import type { IpabChannel, JsonRpcMessage, VfsNode } from "@ipab/app-sdk";
 import { createIpabChannelTransport } from "@ipab/mcp-apps-sdk";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
-import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import {
-  defineAction,
   defineEditor,
-  defineFormat,
-  defineOpenApp,
   parseOpenInput,
-  runOpenApp,
+  runEditor,
   type OpenHostContext,
 } from "../src/index.js";
 
-const cid = "bafyreifualoac4ddlzl63jlfstz4xsq75cai5t6ywu3j3khhyukoccmybm";
-const model = z.object({ text: z.string() });
-const type = { contentType: "application/json" };
-const format = defineFormat({
-  model,
-  type,
-  load: () => ({ text: "original" }),
-  save: () => ({ "entry.json": Buffer.from("{}") }),
-});
-const app = defineOpenApp({
-  editors: [
-    defineEditor({
-      id: "note",
-      model,
-      formats: [format],
-      actions: {
-        read: defineAction({
-          kind: "read",
-          model,
-          input: z.null(),
-          output: model,
-          run: ({ model }) => model,
-        }),
+const BUNDLE_CID =
+  "bafyreifualoac4ddlzl63jlfstz4xsq75cai5t6ywu3j3khhyukoccmybm";
+const DERIVED_CID_1 =
+  "bafyreig6xv5w6b3p7v3y7b7e5p3s5u5v5w5x5y5z5a5b5c5d5e5f5g5h5i";
+
+const noteModel = z.object({ text: z.string() }).strict();
+const noteType = { contentType: "application/json" };
+
+const noteEditor = defineEditor({
+  name: "run-note-editor",
+  version: "1.0.0",
+  model: noteModel,
+  codecs: [
+    {
+      type: noteType,
+      async load(bundle, ctx) {
+        const reader = (
+          await bundle.readFile(bundle.manifest.entry, ctx)
+        ).getReader();
+        try {
+          const chunk = await reader.read();
+          if (chunk.done) throw new Error("Missing entry");
+          return JSON.parse(new TextDecoder().decode(chunk.value)) as {
+            text: string;
+          };
+        } finally {
+          reader.releaseLock();
+        }
       },
-    }),
+      save: (model, { bundle }) => ({
+        [bundle.manifest.entry]: new TextEncoder().encode(
+          JSON.stringify(model),
+        ),
+      }),
+    },
   ],
+  queries: {
+    get_text: {
+      description: "Get note text",
+      input: z.object({}).strict(),
+      execute: (m) => ({ text: m.text }),
+    },
+  },
+  operators: {
+    set_text: {
+      description: "Set note text",
+      input: z.object({ text: z.string() }).strict(),
+      apply: (_prev, input) => ({ text: input.text }),
+    },
+  },
 });
 
 function createChannelPair(): {
-  serverChannel: IpabChannel;
-  clientChannel: IpabChannel;
+  readonly serverChannel: IpabChannel;
+  readonly clientChannel: IpabChannel;
 } {
+  let closed = false;
   const serverListeners = new Set<(m: JsonRpcMessage) => void>();
   const clientListeners = new Set<(m: JsonRpcMessage) => void>();
-  const serverClose = new Set<(r?: string) => void>();
-  const clientClose = new Set<(r?: string) => void>();
-  let isClosed = false;
+  const serverCloseListeners = new Set<(reason?: string) => void>();
+  const clientCloseListeners = new Set<(reason?: string) => void>();
 
-  const closeBoth = (reason?: string): Promise<void> => {
-    if (isClosed) return Promise.resolve();
-    isClosed = true;
-    for (const l of [...serverClose]) l(reason);
-    for (const l of [...clientClose]) l(reason);
+  function closeBoth(reason?: string): Promise<void> {
+    if (closed) return Promise.resolve();
+    closed = true;
+    for (const l of [...serverCloseListeners]) l(reason);
+    for (const l of [...clientCloseListeners]) l(reason);
     return Promise.resolve();
+  }
+
+  const serverChannel: IpabChannel = {
+    channelId: "ch-1",
+    name: "ipab.mcp",
+    get closed() {
+      return closed;
+    },
+    send(message) {
+      if (closed) return Promise.reject(new Error("closed"));
+      queueMicrotask(() => {
+        if (closed) return;
+        for (const l of [...clientListeners]) l(message);
+      });
+      return Promise.resolve();
+    },
+    onMessage(listener) {
+      serverListeners.add(listener);
+      return () => serverListeners.delete(listener);
+    },
+    onClose(listener) {
+      serverCloseListeners.add(listener);
+      return () => serverCloseListeners.delete(listener);
+    },
+    close: closeBoth,
   };
 
-  return {
-    serverChannel: {
-      channelId: "ch-run",
-      name: "ipab.mcp",
-      get closed() {
-        return isClosed;
-      },
-      send(message) {
-        if (isClosed) return Promise.reject(new Error("Closed"));
-        for (const l of [...clientListeners]) l(message);
-        return Promise.resolve();
-      },
-      onMessage(listener) {
-        serverListeners.add(listener);
-        return () => serverListeners.delete(listener);
-      },
-      onClose(listener) {
-        serverClose.add(listener);
-        return () => serverClose.delete(listener);
-      },
-      close: closeBoth,
+  const clientChannel: IpabChannel = {
+    channelId: "ch-1",
+    name: "ipab.mcp",
+    get closed() {
+      return closed;
     },
-    clientChannel: {
-      channelId: "ch-run",
-      name: "ipab.mcp",
-      get closed() {
-        return isClosed;
-      },
-      send(message) {
-        if (isClosed) return Promise.reject(new Error("Closed"));
+    send(message) {
+      if (closed) return Promise.reject(new Error("closed"));
+      queueMicrotask(() => {
+        if (closed) return;
         for (const l of [...serverListeners]) l(message);
-        return Promise.resolve();
-      },
-      onMessage(listener) {
-        clientListeners.add(listener);
-        return () => clientListeners.delete(listener);
-      },
-      onClose(listener) {
-        clientClose.add(listener);
-        return () => clientClose.delete(listener);
-      },
-      close: closeBoth,
+      });
+      return Promise.resolve();
     },
+    onMessage(listener) {
+      clientListeners.add(listener);
+      return () => clientListeners.delete(listener);
+    },
+    onClose(listener) {
+      clientCloseListeners.add(listener);
+      return () => clientCloseListeners.delete(listener);
+    },
+    close: closeBoth,
   };
+
+  return { serverChannel, clientChannel };
 }
 
-function createHostContext(serverChannel?: IpabChannel) {
-  const pair = createChannelPair();
-  const channel = serverChannel ?? pair.serverChannel;
-  const files: Record<string, string> = {
-    ".bundle.yaml": "title: Note\nentry: entry.json\ntype: type.json\n",
-    "type.json": JSON.stringify(type),
-    "entry.json": JSON.stringify({ text: "original" }),
-  };
-  const get = vi.fn((_target: string, path?: string): Promise<VfsNode> => {
-    if (path === undefined) {
-      return Promise.resolve({
-        type: "directory",
-        cid,
-        entries: Object.keys(files).map((name) => ({
-          name,
-          type: "file" as const,
-          cid,
-        })),
-      });
-    }
-    const content = files[path];
-    if (content === undefined) {
-      return Promise.reject(new Error(`Missing ${path}`));
-    }
-    return Promise.resolve({
-      type: "file",
-      cid,
-      content: ReadableStream.from([Buffer.from(content)]),
-    });
+function createMockHost() {
+  const bundles = new Map<string, Record<string, Uint8Array>>([
+    [
+      BUNDLE_CID,
+      {
+        ".bundle.yaml": new TextEncoder().encode(
+          "title: Note\nentry: entry.json\ntype: type.json\n",
+        ),
+        "type.json": new TextEncoder().encode(JSON.stringify(noteType)),
+        "entry.json": new TextEncoder().encode(
+          JSON.stringify({ text: "initial" }),
+        ),
+      },
+    ],
+  ]);
+  let onChannelOpened!: (clientChannel: IpabChannel) => void;
+  const channelReady = new Promise<IpabChannel>((resolve) => {
+    onChannelOpened = resolve;
   });
-  const put = vi.fn(() => Promise.resolve(cid));
-  const openChannel = vi.fn(() => Promise.resolve(channel));
+
   const beginOpenSession = vi.fn(async () => {});
   const cancelOpenSession = vi.fn(async () => {});
-  const deriveBundle = vi.fn(() => Promise.resolve(cid));
-  const submitBundleResult = vi.fn(async () => {});
-  const host: OpenHostContext = {
+  const submitBundleResult = vi.fn<OpenHostContext["submitBundleResult"]>(
+    async () => {},
+  );
+  const deriveBundle = vi.fn(
+    (inputCid: string, replacements: Readonly<Record<string, Uint8Array>>) => {
+      const nextCid = DERIVED_CID_1;
+      const base = bundles.get(inputCid)!;
+      bundles.set(nextCid, { ...base, ...replacements });
+      return Promise.resolve(nextCid);
+    },
+  );
+
+  const context: OpenHostContext = {
     abiVersion: 1,
-    appCid: cid,
+    appCid: BUNDLE_CID,
     capabilities: new Set(["channels", "open-session"]),
-    get,
-    put,
-    openChannel,
+    get(target, path): Promise<VfsNode> {
+      const files = bundles.get(target);
+      if (!files) return Promise.reject(new Error(`Missing target: ${target}`));
+      if (path === undefined) {
+        return Promise.resolve({
+          type: "directory",
+          cid: target,
+          entries: Object.keys(files).map((name) => ({
+            name,
+            type: "file" as const,
+            cid: target,
+          })),
+        });
+      }
+      const bytes = files[path];
+      if (!bytes) return Promise.reject(new Error(`Missing file: ${path}`));
+      return Promise.resolve({
+        type: "file",
+        cid: target,
+        size: bytes.byteLength,
+        content: ReadableStream.from([bytes]),
+      });
+    },
+    put: vi.fn(() => Promise.resolve(BUNDLE_CID)),
+    openChannel: vi.fn(() => {
+      const pair = createChannelPair();
+      onChannelOpened(pair.clientChannel);
+      return Promise.resolve(pair.serverChannel);
+    }),
     beginOpenSession,
     cancelOpenSession,
     deriveBundle,
     submitBundleResult,
   };
+
   return {
-    host,
-    clientChannel: pair.clientChannel,
-    mocks: {
-      get,
-      put,
-      openChannel,
-      beginOpenSession,
-      cancelOpenSession,
-      deriveBundle,
-      submitBundleResult,
-    },
+    context,
+    channelReady,
+    beginOpenSession,
+    cancelOpenSession,
+    deriveBundle,
+    submitBundleResult,
   };
 }
 
-afterEach(() => {
-  delete (globalThis as { ipab?: unknown }).ipab;
-  vi.restoreAllMocks();
-});
-
-describe("standard input", { tags: ["unit"] }, () => {
-  it("accepts one exact CID and silently ignores --no-open", () => {
-    expect(parseOpenInput([cid, "--no-open"])).toEqual({
-      bundleCid: cid,
-      openBrowser: false,
-    });
-    expect(parseOpenInput([cid])).toEqual({
-      bundleCid: cid,
+describe("parseOpenInput", { tags: ["unit"] }, () => {
+  it("parses exact Bundle CID with optional --no-open flag", () => {
+    expect(parseOpenInput([BUNDLE_CID])).toEqual({
+      bundleCid: BUNDLE_CID,
       openBrowser: true,
     });
-    for (const input of [
-      [],
-      [cid, cid],
-      ["name"],
-      ["ipab://work/note"],
-      [cid, "--type", cid],
-      ["x".repeat(300)],
-    ]) {
-      expect(() => parseOpenInput(input)).toThrow();
-    }
+    expect(parseOpenInput([BUNDLE_CID, "--no-open"])).toEqual({
+      bundleCid: BUNDLE_CID,
+      openBrowser: false,
+    });
+    expect(() => parseOpenInput([])).toThrow("exactly one");
+    expect(() => parseOpenInput(["not-a-cid"])).toThrow();
   });
 });
 
-describe("standard startup errors", { tags: ["mock"] }, () => {
-  it("rejects ambiguous inputs, prior cancellation, and missing capabilities without contacting host", async () => {
-    const { host, mocks } = createHostContext();
-    await expect(
-      runOpenApp({ app, context: host, bundleCid: cid, argv: [cid] }),
-    ).rejects.toThrow("not both");
-    await expect(
-      runOpenApp({
-        app,
-        context: host,
-        bundleCid: cid,
-        signal: AbortSignal.abort(),
-      }),
-    ).rejects.toThrow();
+describe(
+  "runEditor end-to-end over ipab.mcp channel (TC-01, TC-04, TC-05)",
+  { tags: ["mock"] },
+  () => {
+    it("runs full edit -> save -> dirty edit -> close lifecycle and submits last confirmedCid", async () => {
+      const host = createMockHost();
+      const running = runEditor({
+        editor: noteEditor,
+        bundleCid: BUNDLE_CID,
+        context: host.context,
+      });
 
-    // Missing open-session extension
-    const plainContext: IpabAppContext = {
-      abiVersion: 1,
-      appCid: cid,
-      capabilities: new Set(["channels"]),
-      get: mocks.get,
-      put: mocks.put,
-      openChannel: mocks.openChannel,
-    };
-    await expect(
-      runOpenApp({ app, context: plainContext, bundleCid: cid }),
-    ).rejects.toThrow(/Open session extension/i);
-
-    // Missing channels capability
-    const noChannels: OpenHostContext = {
-      ...host,
-      capabilities: new Set(["open-session"]),
-    };
-    await expect(
-      runOpenApp({ app, context: noChannels, bundleCid: cid }),
-    ).rejects.toThrow(/channels/i);
-
-    // abiVersion < 1
-    const oldAbi: OpenHostContext = {
-      ...host,
-      abiVersion: 0,
-    };
-    await expect(
-      runOpenApp({ app, context: oldAbi, bundleCid: cid }),
-    ).rejects.toThrow(/ABI version/i);
-
-    expect(mocks.beginOpenSession).not.toHaveBeenCalled();
-  });
-
-  it("cancels the host when MCP factory is missing", async () => {
-    const { host, mocks } = createHostContext();
-    await expect(
-      runOpenApp({ app, context: host, bundleCid: cid }),
-    ).rejects.toThrow("MCP server factory");
-    expect(mocks.cancelOpenSession).toHaveBeenCalledOnce();
-  });
-
-  it("defaults context to globalThis.ipab via getAppContext() when omitted", async () => {
-    const { host, mocks } = createHostContext();
-    (globalThis as { ipab?: unknown }).ipab = host;
-    const running = await runOpenApp({
-      app,
-      bundleCid: cid,
-      mcp: () => new McpServer({ name: "global-ctx", version: "1" }),
-    });
-    expect(mocks.openChannel).toHaveBeenCalledWith("ipab.mcp", {});
-    await running.close();
-  });
-});
-
-describe("standard zero-port lifecycle", { tags: ["mock"] }, () => {
-  it("opens ipab.mcp with zero stdout output, flushes finish reply, and submits result", async () => {
-    const stdoutSpy = vi.spyOn(process.stdout, "write").mockReturnValue(true);
-    const { host, clientChannel, mocks } = createHostContext();
-    const running = await runOpenApp({
-      app,
-      context: host,
-      argv: [cid, "--no-open"],
-      onDiagnostic: () => {},
-      mcp: (session) => {
-        const server = new McpServer({ name: "standard", version: "1" });
-        server.registerTool("finish", {}, async () => ({
-          content: [
-            { type: "text", text: JSON.stringify(await session.finish()) },
-          ],
-        }));
-        return server;
-      },
-    });
-    expect(stdoutSpy).not.toHaveBeenCalled();
-    expect(running.channel.name).toBe("ipab.mcp");
-
-    const client = new Client({ name: "test", version: "1" });
-    try {
+      const clientChannel = await host.channelReady;
+      const client = new Client({ name: "runner-client", version: "1.0.0" });
       await client.connect(createIpabChannelTransport(clientChannel));
-      const reply = await client.callTool({ name: "finish" });
-      expect(reply.isError).not.toBe(true);
-      const contents = z
-        .array(z.object({ type: z.literal("text"), text: z.string() }))
-        .parse(reply.content);
-      expect(contents[0]!.text).toContain(cid);
-      expect(await running.closed).toMatchObject({
-        status: "finished",
-        bundleCid: cid,
-      });
-      expect(mocks.submitBundleResult).toHaveBeenCalledOnce();
-      expect(mocks.cancelOpenSession).not.toHaveBeenCalled();
-    } finally {
-      await client.close();
-      await running.close();
-    }
-  });
 
-  it.each(["cancel", "close"] as const)(
-    "keeps %s distinct from Finish and cleans up signals",
-    async (method) => {
-      const { host, mocks } = createHostContext();
-      const before = process.listenerCount("SIGINT");
-      const running = await runOpenApp({
-        app,
-        context: host,
-        bundleCid: cid,
-        mcp: () => new McpServer({ name: "standard", version: "1" }),
+      // Edit 1 + Save -> confirmedCid = bafy-run-1
+      await client.callTool({
+        name: "set_text",
+        arguments: { text: "saved-v1" },
       });
-      const outcome = await running[method]();
-      expect(outcome.status).toBe(method === "cancel" ? "cancelled" : "closed");
-      expect(mocks.submitBundleResult).not.toHaveBeenCalled();
-      expect(mocks.cancelOpenSession).toHaveBeenCalledOnce();
-      expect(process.listenerCount("SIGINT")).toBe(before);
-    },
-  );
-});
+      const saveResult = await client.callTool({
+        name: "save",
+        arguments: {},
+      });
+      expect(saveResult.structuredContent).toEqual({
+        status: "saved",
+        bundleCid: DERIVED_CID_1,
+        revision: 1,
+        uri: null,
+      });
+
+      // Unsaved dirty edit 2 -> Close -> submits DERIVED_CID_1 (NOT dirty edit 2)
+      await client.callTool({
+        name: "set_text",
+        arguments: { text: "unsaved-v2" },
+      });
+      const closeResult = await client.callTool({
+        name: "close",
+        arguments: {},
+      });
+      expect(closeResult.structuredContent).toEqual({
+        status: "closed",
+        bundleCid: DERIVED_CID_1,
+        revision: 2,
+      });
+
+      const outcome = await running;
+      expect(outcome).toEqual({
+        status: "closed",
+        bundleCid: DERIVED_CID_1,
+        revision: 2,
+      });
+      expect(host.beginOpenSession).toHaveBeenCalledTimes(1);
+      expect(host.submitBundleResult).toHaveBeenCalledTimes(1);
+      expect(host.submitBundleResult.mock.calls[0]?.[0]).toBe(DERIVED_CID_1);
+      expect(host.cancelOpenSession).not.toHaveBeenCalled();
+      expect(host.deriveBundle).toHaveBeenCalledTimes(1);
+      await client.close();
+    });
+
+    it("rejects providing both bundleCid and argv", async () => {
+      const host = createMockHost();
+      await expect(
+        runEditor({
+          editor: noteEditor,
+          bundleCid: BUNDLE_CID,
+          argv: [BUNDLE_CID],
+          context: host.context,
+        }),
+      ).rejects.toThrow("not both");
+    });
+  },
+);

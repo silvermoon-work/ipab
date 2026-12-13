@@ -1,95 +1,60 @@
 import {
-  connectMcpAppView,
-  type McpAppHostContext,
+  bootEditorView,
+  type EditorViewMount,
+  type OpenSessionViewState,
 } from "@ipab/open-sdk/mcp-apps/view";
-import {
-  sessionStateSchema,
-  type SessionStatePayload,
-} from "../shared/model.js";
+import type { DocumentModel } from "../shared/model.js";
 
-const titleInput = document.querySelector<HTMLInputElement>("#doc-title");
-const textInput = document.querySelector<HTMLTextAreaElement>("#doc-text");
-const metaEl = document.querySelector<HTMLElement>("#session-meta");
-const statusEl = document.querySelector<HTMLElement>("#status");
-const applyBtn = document.querySelector<HTMLButtonElement>("#apply-btn");
-const checkpointBtn =
-  document.querySelector<HTMLButtonElement>("#checkpoint-btn");
-const finishBtn = document.querySelector<HTMLButtonElement>("#finish-btn");
-const cancelBtn = document.querySelector<HTMLButtonElement>("#cancel-btn");
+export const mountDocumentView: EditorViewMount<DocumentModel, HTMLElement> = (
+  container,
+  runtime,
+) => {
+  const titleInput = container.querySelector<HTMLInputElement>("#doc-title");
+  const textInput = container.querySelector<HTMLTextAreaElement>("#doc-text");
+  const metaEl = container.querySelector<HTMLElement>("#session-meta");
+  const statusEl = container.querySelector<HTMLElement>("#status");
+  const applyBtn = container.querySelector<HTMLButtonElement>("#apply-btn");
+  const saveBtn = container.querySelector<HTMLButtonElement>("#save-btn");
+  const closeBtn = container.querySelector<HTMLButtonElement>("#close-btn");
 
-let currentState: SessionStatePayload | null = null;
-let busy = false;
-
-function applyTheme(context: McpAppHostContext): void {
-  if (context.theme === "dark" || context.theme === "light") {
-    document.documentElement.dataset["theme"] = context.theme;
-  }
-}
-
-function setControls(): void {
-  const editable =
-    !busy &&
-    currentState !== null &&
-    !currentState.readOnly &&
-    currentState.status === "open";
-  if (titleInput) titleInput.disabled = !editable;
-  if (textInput) textInput.disabled = !editable;
-  if (applyBtn) applyBtn.disabled = !editable;
-  if (checkpointBtn) checkpointBtn.disabled = !editable;
-  if (finishBtn) finishBtn.disabled = !editable;
-  if (cancelBtn) cancelBtn.disabled = !editable;
-}
-
-function renderState(structured: unknown): void {
-  const parsed = sessionStateSchema.safeParse(structured);
-  if (!parsed.success) return;
-  currentState = parsed.data;
-  if (titleInput) titleInput.value = parsed.data.model.title;
-  if (textInput) textInput.value = parsed.data.model.text;
-  if (metaEl) {
-    const mode = parsed.data.readOnly ? "read-only" : "editable";
-    metaEl.textContent = `Rev ${String(parsed.data.revision)} · ${parsed.data.status} · ${mode}`;
-  }
-  setControls();
-}
-
-void (async () => {
   if (
     !titleInput ||
     !textInput ||
     !metaEl ||
     !statusEl ||
     !applyBtn ||
-    !checkpointBtn ||
-    !finishBtn ||
-    !cancelBtn
+    !saveBtn ||
+    !closeBtn
   ) {
     return;
   }
 
-  const view = await connectMcpAppView({
-    appInfo: { name: "open-app-view", version: "0.1.0" },
-    onHostContextChanged(context) {
-      applyTheme(context);
-    },
-    onToolResult(params) {
-      renderState(params["structuredContent"]);
-    },
-  });
+  let busy = false;
 
-  applyTheme(view.hostContext);
+  function render(state: OpenSessionViewState<DocumentModel>): void {
+    const { model, meta } = state;
+    titleInput!.value = model.title;
+    textInput!.value = model.text;
 
-  const refresh = async () => {
-    const res = await view.callTool("session_state", {});
-    renderState(res.structuredContent);
-    statusEl.textContent = "Ready.";
-  };
+    const mode = meta.readOnly ? "read-only" : "editable";
+    const dirtyLabel = meta.dirty ? "dirty" : "clean";
+    metaEl!.textContent = `Rev ${String(meta.revision)} · ${dirtyLabel} · ${meta.status} · ${mode} · confirmed ${meta.confirmedCid}`;
 
-  await refresh();
+    const isOpen = meta.status === "open";
+    const editable = !busy && !meta.readOnly && isOpen;
+    titleInput!.disabled = !editable;
+    textInput!.disabled = !editable;
+    applyBtn!.disabled = !editable;
+    saveBtn!.hidden = meta.readOnly;
+    saveBtn!.disabled = !editable;
+    saveBtn!.textContent =
+      meta.target?.writable === true ? "Save to Target" : "Save Checkpoint";
+    closeBtn!.disabled = busy || !isOpen;
+  }
 
   const runAction = (label: string, action: () => Promise<void>) => {
     busy = true;
-    setControls();
+    render(runtime.current);
     statusEl.textContent = `${label}...`;
     void action()
       .catch((error: unknown) => {
@@ -98,80 +63,98 @@ void (async () => {
       })
       .finally(() => {
         busy = false;
-        setControls();
+        render(runtime.current);
       });
   };
 
   applyBtn.addEventListener("click", () => {
     runAction("Applying changes", async () => {
-      const res = await view.callTool("update_document", {
+      await runtime.apply("update_document", {
         title: titleInput.value,
         text: textInput.value,
       });
-      renderState(res.structuredContent);
-      if (res.structuredContent) {
-        void view
-          .scheduleModelContext({
-            content: [
-              { type: "text", text: JSON.stringify(res.structuredContent) },
-            ],
-            structuredContent: res.structuredContent,
-          })
-          .catch(() => {});
+      statusEl.textContent = "Document updated in session memory.";
+    });
+  });
+
+  saveBtn.addEventListener("click", () => {
+    runAction("Saving", async () => {
+      const result = await runtime.save();
+      if (result.status === "saved") {
+        statusEl.textContent = result.uri
+          ? `Saved to ${result.uri}: ${result.bundleCid}`
+          : `Checkpoint saved: ${result.bundleCid}`;
+        return;
       }
-      statusEl.textContent = "Document updated.";
-    });
-  });
-
-  checkpointBtn.addEventListener("click", () => {
-    runAction("Creating checkpoint", async () => {
-      const res = await view.callTool("checkpoint", {});
-      const cid =
-        typeof res.structuredContent?.["bundleCid"] === "string"
-          ? res.structuredContent["bundleCid"]
-          : "";
-      statusEl.textContent = cid
-        ? `Checkpoint saved: ${cid}`
-        : "Checkpoint saved.";
-    });
-  });
-
-  finishBtn.addEventListener("click", () => {
-    runAction("Finishing session", async () => {
-      const res = await view.callTool("finish", {});
-      if (currentState) {
-        currentState = { ...currentState, status: "finished" };
+      if (result.status === "unchanged") {
+        statusEl.textContent = `No changes to save (${result.bundleCid}).`;
+        return;
       }
-      const cid =
-        typeof res.structuredContent?.["bundleCid"] === "string"
-          ? res.structuredContent["bundleCid"]
-          : "";
-      statusEl.textContent = cid
-        ? `Session finished: ${cid}`
-        : "Session finished.";
-    });
-  });
-
-  cancelBtn.addEventListener("click", () => {
-    runAction("Cancelling session", async () => {
-      await view.callTool("cancel", {});
-      if (currentState) {
-        currentState = { ...currentState, status: "cancelled" };
+      if (
+        result.remoteCid !== null &&
+        window.confirm(
+          `Remote target changed (${result.remoteCid}). Overwrite remote with your local version?`,
+        )
+      ) {
+        const forced = await runtime.save({ expectCid: result.remoteCid });
+        statusEl.textContent =
+          forced.status === "saved"
+            ? `Saved to ${result.uri}: ${forced.bundleCid}`
+            : `Save status: ${forced.status}`;
+      } else {
+        statusEl.textContent = `Save conflict on ${result.uri} (remote: ${result.remoteCid ?? "missing"}).`;
       }
-      statusEl.textContent = "Session cancelled.";
     });
   });
 
-  window.addEventListener(
-    "pagehide",
-    () => {
-      view.close();
-    },
-    { once: true },
-  );
-})().catch((error: unknown) => {
-  if (statusEl) {
-    statusEl.textContent =
-      error instanceof Error ? error.message : "Could not connect to host.";
-  }
-});
+  closeBtn.addEventListener("click", () => {
+    if (
+      runtime.current.meta.dirty &&
+      !window.confirm(
+        "You have unsaved changes that will not be committed. Close session anyway?",
+      )
+    ) {
+      return;
+    }
+    runAction("Closing session", async () => {
+      await runtime.close();
+      statusEl.textContent = `Session closed (confirmed: ${runtime.current.meta.confirmedCid}).`;
+    });
+  });
+
+  const unsubscribe = runtime.subscribe((state) => {
+    render(state);
+  });
+
+  render(runtime.current);
+  statusEl.textContent = "Ready.";
+
+  return () => {
+    unsubscribe();
+  };
+};
+
+const container = document.querySelector<HTMLElement>("#open-app");
+if (container) {
+  void bootEditorView<DocumentModel, HTMLElement>({
+    appInfo: { name: "open-app-view", version: "0.1.0" },
+    container,
+    mount: mountDocumentView,
+  })
+    .then((handle) => {
+      window.addEventListener(
+        "pagehide",
+        () => {
+          handle.dispose();
+        },
+        { once: true },
+      );
+    })
+    .catch((error: unknown) => {
+      const statusEl = container.querySelector<HTMLElement>("#status");
+      if (statusEl) {
+        statusEl.textContent =
+          error instanceof Error ? error.message : "Could not connect to host.";
+      }
+    });
+}

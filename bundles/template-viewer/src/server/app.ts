@@ -1,12 +1,10 @@
 import type { BundleType } from "@ipab/bundle/data";
 import {
-  defineAction,
   defineEditor,
-  defineFormat,
-  defineModel,
-  defineOpenApp,
+  type BundleCodec,
+  type EditorQuery,
+  type SchemaParser,
 } from "@ipab/open-sdk";
-import { createMcpAppServer, defineMcpApp } from "@ipab/open-sdk/mcp-apps";
 import { z } from "zod";
 import templateSchema from "../../schemas/template.json" with { type: "json" };
 import {
@@ -23,30 +21,21 @@ export const MCP_VIEWER_ASSET_PATH = "resources/mcp/viewer.html" as const;
 
 export const templateBundleType: BundleType = templateSchema;
 
-export const templateViewDataModel = defineModel<TemplateBundleViewData>({
+export const templateViewDataModel: SchemaParser<TemplateBundleViewData> = {
   parse(value) {
     if (!isTemplateBundleViewData(value)) {
       throw new Error("Invalid template viewer payload.");
     }
     return value;
   },
-});
+};
 
 const emptyInputSchema = z.object({}).strict();
 
-export const templateFormat = defineFormat<TemplateBundleViewData>({
+export const templateCodec: BundleCodec<TemplateBundleViewData> = {
   type: templateBundleType,
-  model: templateViewDataModel,
-  load: (bundle, options) => loadTemplateBundle(bundle, options),
-});
-
-export const readTemplate = defineAction({
-  kind: "read",
-  model: templateViewDataModel,
-  input: emptyInputSchema,
-  output: templateViewDataModel,
-  run: ({ model }) => model,
-});
+  load: (bundle, ctx) => loadTemplateBundle(bundle, ctx),
+};
 
 export function summarizeTemplate(
   data: TemplateBundleViewData,
@@ -79,102 +68,52 @@ export function summarizeTemplate(
   return { text, structuredContent };
 }
 
-function fallbackMcpViewerHtml(): string {
-  return [
-    "<!doctype html>",
-    '<html lang="en">',
-    '<head><meta charset="UTF-8"><title>IPAB Template Viewer</title></head>',
-    '<body><div id="ipab-mcp-viewer"></div></body>',
-    "</html>",
-  ].join("");
-}
-
-export const templateMcpApp = defineMcpApp<
+export const showTemplateQuery: EditorQuery<
   TemplateBundleViewData,
-  { readonly read_template: typeof readTemplate }
->({
-  serverInfo: { name: "ipab-template-viewer", version: "0.0.0" },
+  Record<string, never>,
+  Record<string, unknown>
+> = {
+  description:
+    "Render the read-only IPAB Project Template viewer and return a concise structured summary.",
+  input: emptyInputSchema,
+  viewUri: VIEWER_RESOURCE_URI,
+  execute(model) {
+    const { text, structuredContent } = summarizeTemplate(
+      model,
+      model.cid ?? "",
+      0,
+    );
+    return { ...structuredContent, summary: text };
+  },
+};
+
+export const readTemplateQuery: EditorQuery<
+  TemplateBundleViewData,
+  Record<string, never>,
+  { readonly model: TemplateBundleViewData }
+> = {
+  description:
+    "Read the validated Project Template definition and project files.",
+  input: emptyInputSchema,
+  execute: (model) => ({ model }),
+};
+
+export const templateEditor = defineEditor<TemplateBundleViewData>({
+  name: "ipab-template-viewer",
+  version: "0.0.0",
+  model: templateViewDataModel,
+  codecs: [templateCodec],
+  queries: {
+    show_template: showTemplateQuery,
+    read_template: readTemplateQuery,
+  },
   views: [
     {
       resourceUri: VIEWER_RESOURCE_URI,
       name: "viewer",
       description:
         "Read-only interactive IPAB Project Template viewer with live Liquid preview.",
-      prefersBorder: true,
-      async renderHtml(_session, context) {
-        if (!context.readAppAsset) {
-          return fallbackMcpViewerHtml();
-        }
-        const bytes = await context.readAppAsset(
-          MCP_VIEWER_ASSET_PATH,
-          context.signal ? { signal: context.signal } : undefined,
-        );
-        return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
-      },
+      entry: MCP_VIEWER_ASSET_PATH,
     },
   ],
-  tools: [
-    {
-      name: "show_template",
-      description:
-        "Render the read-only IPAB Project Template viewer and return a concise structured summary.",
-      inputSchema: emptyInputSchema,
-      visibility: ["model", "app"],
-      viewUri: VIEWER_RESOURCE_URI,
-      annotations: {
-        readOnlyHint: true,
-        destructiveHint: false,
-        idempotentHint: true,
-        openWorldHint: false,
-      },
-      async handler(_input, { session, signal }) {
-        const data = await session.invoke("read_template", {}, signal);
-        const { text, structuredContent } = summarizeTemplate(
-          data,
-          session.bundle.cid,
-          session.revision,
-        );
-        return {
-          content: [{ type: "text", text }],
-          structuredContent,
-        };
-      },
-    },
-    {
-      name: "read_template",
-      description:
-        "Read the validated Project Template definition and project files.",
-      inputSchema: emptyInputSchema,
-      visibility: ["model", "app"],
-      annotations: {
-        readOnlyHint: true,
-        destructiveHint: false,
-        idempotentHint: true,
-        openWorldHint: false,
-      },
-      async handler(_input, { session, signal }) {
-        const data = await session.invoke("read_template", {}, signal);
-        return {
-          content: [{ type: "text", text: JSON.stringify(data) }],
-          structuredContent: { model: data },
-        };
-      },
-    },
-  ],
-  lifecycleTools: {
-    stateToolName: "session_state",
-    exposeWriteLifecycle: false,
-  },
-});
-
-export const templateEditor = defineEditor({
-  id: "template",
-  model: templateViewDataModel,
-  formats: [templateFormat],
-  actions: { read_template: readTemplate },
-  mcp: (session) => createMcpAppServer(templateMcpApp, session),
-});
-
-export const templateApp = defineOpenApp({
-  editors: [templateEditor],
 });

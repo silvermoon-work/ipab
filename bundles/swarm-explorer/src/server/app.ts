@@ -1,41 +1,17 @@
 import { IpabAbiError, type IpabAppContext } from "@ipab/app-sdk";
 import {
-  encodeSchema,
-  parseBundleManifest,
-  parseBundleType,
-} from "@ipab/bundle/data";
-import {
-  createIpabChannelTransport,
-  IPAB_MCP_CHANNEL_NAME,
-} from "@ipab/mcp-apps-sdk";
-import {
-  createOpenSession,
-  defineAction,
-  defineEditor,
-  defineFormat,
-  defineModel,
-  defineOpenApp,
-  readOpenFile,
-  type OpenStorage,
-} from "@ipab/open-sdk";
-import {
   createAppAssetReader,
+  createIpabChannelTransport,
   createMcpAppServer,
   defineMcpApp,
-} from "@ipab/open-sdk/mcp-apps";
-import {
-  legacySwarmStateType,
-  previousSwarmStateType,
-  swarmRootType,
-  swarmStateType,
-} from "@ipab/bundle/swarm-state/contract";
+  IPAB_MCP_CHANNEL_NAME,
+} from "@ipab/mcp-apps-sdk";
 import { z } from "zod";
-import { parseSnapshot, type Snapshot } from "../shared/model.js";
+import { parseSnapshot } from "../shared/model.js";
 import { explorerMethods, loadSnapshot } from "./explorer.js";
 import { localExplorerContext, type ExplorerHostContext } from "./host.js";
 
 export const EXPLORER_VIEW = "ui://ipab-swarm-explorer/viewer";
-const model = defineModel<Snapshot>({ parse: parseSnapshot });
 const request = z
   .object({
     method: z.enum(["state", "list", "inspect", "check", "view", "hub"]),
@@ -89,74 +65,11 @@ async function serveExplorer(
   const local = localExplorerContext(context);
   const initial = await loadSnapshot(local, cid, lifetimeSignal);
   const methods = explorerMethods(local, initial, context);
-  const explore = defineAction({
-    kind: "read",
-    model,
-    input: request,
-    output: z.unknown(),
-    run: ({ input, signal }) =>
-      methods[input.method].invoke(input.input, {
-        signal: signal ?? lifetimeSignal,
-        emit() {},
-      }),
-  });
-  const formats = [
-    swarmRootType,
-    swarmStateType,
-    previousSwarmStateType,
-    legacySwarmStateType,
-  ].map((type) => defineFormat({ type, model, load: () => initial }));
-  const editor = defineEditor({
-    id: "swarm-explorer",
-    model,
-    formats,
-    actions: { explore },
-  });
-  const app = defineOpenApp({ editors: [editor] });
-  const rejectReadOnly = () =>
-    Promise.reject(new Error("Swarm Explorer session is strictly read-only."));
-  const storage: OpenStorage = {
-    async open(targetCid, openOptions = {}) {
-      const bundle = await local.inspectBundle(targetCid, openOptions);
-      const readFile = (
-        path: string,
-        readOptions: { signal?: AbortSignal } = {},
-      ) => local.readFile(targetCid, path, readOptions);
-      const manifest = parseBundleManifest(
-        await readOpenFile(
-          await readFile(".bundle.yaml", openOptions),
-          64 * 1024,
-          openOptions.signal,
-        ),
-      );
-      const type = parseBundleType(
-        await readOpenFile(
-          await readFile(manifest.type, openOptions),
-          1024 * 1024,
-          openOptions.signal,
-        ),
-      );
-      const typeCid = (await encodeSchema(type)).cid.toString();
-      return {
-        cid: targetCid,
-        manifest,
-        type,
-        typeCid,
-        files: bundle.files,
-        readFile,
-      };
-    },
-    save: rejectReadOnly,
-    checkpoint: rejectReadOnly,
-    submit: rejectReadOnly,
-  };
-  const session = await createOpenSession({
-    app,
-    bundleCid: cid,
-    storage,
-    readOnly: true,
-    signal: lifetimeSignal,
-  });
+  const invokeMethod = (input: z.infer<typeof request>, signal?: AbortSignal) =>
+    methods[input.method].invoke(input.input, {
+      signal: signal ?? lifetimeSignal,
+      emit() {},
+    });
   const readAsset = createAppAssetReader(context);
   const requests = new Map<string | symbol, AbortController>();
   const cancelled = new Map<string, number>();
@@ -164,7 +77,7 @@ async function serveExplorer(
     for (const [id, expires] of cancelled)
       if (expires <= Date.now()) cancelled.delete(id);
   }
-  const mcp = defineMcpApp<Snapshot, { readonly explore: typeof explore }>({
+  const mcp = defineMcpApp({
     serverInfo: { name: "ipab-swarm-explorer", version: "0.0.0" },
     views: [
       {
@@ -172,7 +85,7 @@ async function serveExplorer(
         name: "explorer",
         description: "Read-only fixed Swarm snapshot browser",
         prefersBorder: true,
-        async renderHtml(_session, { signal }) {
+        async renderHtml({ signal }) {
           return new TextDecoder("utf-8", { fatal: true }).decode(
             await readAsset(
               "resources/mcp/viewer.html",
@@ -195,9 +108,8 @@ async function serveExplorer(
           idempotentHint: true,
           openWorldHint: false,
         },
-        async handler(_input, { session: active, signal }) {
-          const result = await active.invoke(
-            "explore",
+        async handler(_input, { signal }) {
+          const result = await invokeMethod(
             { method: "state", input: null },
             signal,
           );
@@ -226,7 +138,7 @@ async function serveExplorer(
           idempotentHint: false,
           openWorldHint: true,
         },
-        async handler(input, { session: active, signal }) {
+        async handler(input, { signal }) {
           const parsed = request.parse(input);
           pruneCancelled();
           if (parsed.requestId && cancelled.delete(parsed.requestId))
@@ -243,8 +155,7 @@ async function serveExplorer(
           requests.set(key, controller);
           let result: unknown;
           try {
-            result = await active.invoke(
-              "explore",
+            result = await invokeMethod(
               parsed,
               signal
                 ? AbortSignal.any([signal, controller.signal])
@@ -253,8 +164,7 @@ async function serveExplorer(
           } finally {
             requests.delete(key);
           }
-          const state = await active.invoke(
-            "explore",
+          const state = await invokeMethod(
             { method: "state", input: null },
             signal,
           );
@@ -310,10 +220,9 @@ async function serveExplorer(
         },
       },
     ],
-    lifecycleTools: { exposeWriteLifecycle: false },
   });
 
-  const server = createMcpAppServer(mcp, session, { readAppAsset: readAsset });
+  const server = createMcpAppServer(mcp, { readAppAsset: readAsset });
   let channel: Awaited<ReturnType<IpabAppContext["openChannel"]>> | undefined;
   let unsubClose: (() => void) | undefined;
   let onStop: (() => void) | undefined;
@@ -351,7 +260,6 @@ async function serveExplorer(
     await Promise.allSettled([
       server.close(),
       channel && !channel.closed ? channel.close("closed") : Promise.resolve(),
-      session.close(),
     ]);
   }
 }

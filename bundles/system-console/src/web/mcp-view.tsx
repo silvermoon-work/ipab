@@ -3,7 +3,7 @@ import { createRoot } from "react-dom/client";
 import {
   connectMcpAppView,
   type McpAppViewClient,
-} from "@ipab/open-sdk/mcp-apps/view";
+} from "@ipab/mcp-apps-sdk/view";
 import { ConsoleApp } from "../shared/ConsoleApp.js";
 import type {
   CloseOperationResponse,

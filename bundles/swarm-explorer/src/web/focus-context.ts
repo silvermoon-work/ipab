@@ -1,4 +1,4 @@
-import type { McpAppModelContextParams } from "@ipab/open-sdk/mcp-apps/view";
+import type { McpAppModelContextParams } from "@ipab/mcp-apps-sdk/view";
 import type { ExplorerFocus } from "../shared/model.js";
 
 export function formatExplorerFocusContext(

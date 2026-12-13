@@ -1,7 +1,6 @@
 import type { IpabChannel, JsonRpcMessage, VfsNode } from "@ipab/app-sdk";
-import { IPAB_MCP_CHANNEL_NAME } from "@ipab/mcp-apps-sdk";
-import { createMcpAppServer } from "@ipab/open-sdk/mcp-apps";
-import type * as McpApps from "@ipab/open-sdk/mcp-apps";
+import { createMcpAppServer, IPAB_MCP_CHANNEL_NAME } from "@ipab/mcp-apps-sdk";
+import type * as McpAppsSdk from "@ipab/mcp-apps-sdk";
 import {
   afterEach,
   beforeAll,
@@ -21,8 +20,8 @@ import { record, text } from "../src/shared/model.js";
 import type { ExplorerContext } from "../src/server/explorer.js";
 import { cid, snapshot } from "./data.js";
 
-vi.mock("@ipab/open-sdk/mcp-apps", async (original) => {
-  const actual = await original<typeof McpApps>();
+vi.mock("@ipab/mcp-apps-sdk", async (original) => {
+  const actual = await original<typeof McpAppsSdk>();
   return { ...actual, createMcpAppServer: vi.fn(actual.createMcpAppServer) };
 });
 
@@ -180,10 +179,10 @@ describe("Explorer server startup", { tags: ["mock"] }, () => {
       expect(createMcpAppServer).toHaveBeenCalled();
     });
 
-    const [definition, session] = vi.mocked(createMcpAppServer).mock.lastCall!;
+    const [definition] = vi.mocked(createMcpAppServer).mock.lastCall!;
     const tool = (name: string) =>
       definition.tools.find((item) => item.name === name)!;
-    const call = { session, signal: new AbortController().signal };
+    const call = { signal: new AbortController().signal };
 
     expect(
       (await tool("show_explorer").handler({}, call)).structuredContent,
@@ -192,11 +191,11 @@ describe("Explorer server startup", { tags: ["mock"] }, () => {
       (
         await tool("explorer_action").handler(
           { method: "state", input: null },
-          { session },
+          {},
         )
       ).structuredContent,
     ).toMatchObject({ snapshot: { cid } });
-    expect(await definition.views[0]!.renderHtml(session, {})).toContain(
+    expect(await definition.views[0]!.renderHtml({})).toContain(
       "id='explorer'",
     );
 
@@ -242,7 +241,7 @@ describe("Explorer server startup", { tags: ["mock"] }, () => {
     await tool("explorer_cancel").handler({ requestId: "active" }, call);
     await rejected;
     expect(pendingSignal?.aborted).toBe(true);
-    expect(session.status).toBe("open");
+    expect(channel.closed).toBe(false);
 
     channel.triggerClose("done");
     await running;

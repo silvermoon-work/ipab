@@ -29,7 +29,11 @@ import {
   MAX_OPEN_DESCRIPTOR_LINE_BYTES,
   resolveLocalPathIfPresent,
 } from "./cli-daemon.js";
-import { requestFrame, type Reply } from "./context.js";
+import {
+  requestFrame,
+  type OpenPendingDraftDescriptor,
+  type Reply,
+} from "./context.js";
 import type { PreparedOpenTargetInfo, PreparedRun } from "./daemon-client.js";
 import {
   MCP_APPS_EXTENSION_ID,
@@ -80,6 +84,7 @@ export const DEFAULT_MAX_MANAGED_SESSIONS = 8;
 export const DEFAULT_STARTUP_TIMEOUT_MS = 15_000;
 export const DEFAULT_DOWNSTREAM_TIMEOUT_MS = 30_000;
 export const DEFAULT_CLOSE_GRACE_MS = DEFAULT_MANAGED_APP_GRACE_MS;
+export const DEFAULT_SESSION_IDLE_TIMEOUT_MS = 10 * 60 * 1000;
 export const SESSIONS_PERSIST_FILE = "sessions.json";
 
 export type SessionMode = "open" | "exec";
@@ -98,6 +103,7 @@ export interface SessionStatusReason {
   readonly code:
     | "completed"
     | "user_cancelled"
+    | "idle_timeout"
     | "daemon_shutdown"
     | "channel_disconnected"
     | "daemon_restart_lost_process"
@@ -165,6 +171,7 @@ export function isSessionStatus(value: unknown): value is SessionStatus {
 const REASON_CODES: readonly SessionStatusReason["code"][] = [
   "completed",
   "user_cancelled",
+  "idle_timeout",
   "daemon_shutdown",
   "channel_disconnected",
   "daemon_restart_lost_process",
@@ -216,6 +223,10 @@ export interface SessionBrowserSnapshot {
   readonly target: string | null;
   readonly bundleCid: string | null;
   readonly appCid: string | null;
+  readonly readOnly: boolean;
+  readonly confirmedCid: string | null;
+  readonly dirty: boolean;
+  readonly pendingDraft: OpenPendingDraftDescriptor | null;
   readonly webUrl: string | null;
   readonly viewUri: string | null;
   readonly preferredViewUri: string | null;
@@ -271,12 +282,21 @@ export interface SessionSummary {
 export interface SessionSdkMetadata {
   readonly sequence: number;
   readonly revision: number;
-  readonly status: "open" | "finishing" | "finished" | "cancelled" | "closed";
+  readonly status:
+    | "open"
+    | "finishing"
+    | "finished"
+    | "cancelled"
+    | "closing"
+    | "closed"
+    | "aborted";
   readonly inputCid: string;
+  readonly confirmedCid?: string;
   readonly lastSavedRevision: number | null;
   readonly dirty: boolean;
   readonly changedFromInput: boolean;
-  readonly outcomeStatus: "finished" | "cancelled" | "closed" | null;
+  readonly outcomeStatus:
+    "finished" | "cancelled" | "closed" | "aborted" | null;
   readonly receivedAt: string;
 }
 
@@ -308,6 +328,9 @@ export interface SessionStateEvent {
   readonly eventSeq: number;
   readonly status: SessionStatus;
   readonly revision: number | null;
+  readonly confirmedCid: string | null;
+  readonly dirty: boolean;
+  readonly pendingDraft: OpenPendingDraftDescriptor | null;
   readonly targetBaseCid: string | null;
   readonly saved: boolean;
   readonly outputCid: string | null;
@@ -329,9 +352,17 @@ export interface SessionWaitResult {
 export interface OpenSessionMetadataReportInput {
   readonly sequence: number;
   readonly revision: number;
-  readonly status: "open" | "finishing" | "finished" | "cancelled" | "closed";
+  readonly status:
+    | "open"
+    | "finishing"
+    | "finished"
+    | "cancelled"
+    | "closing"
+    | "closed"
+    | "aborted";
   readonly inputCid: string;
-  readonly lastSavedRevision: number | null;
+  readonly confirmedCid?: string;
+  readonly lastSavedRevision?: number | null;
   readonly dirty: boolean;
   readonly changedFromInput: boolean;
   readonly targetBaseCid?: string | null;
@@ -341,11 +372,11 @@ export interface OpenSessionMetadataReportInput {
   };
   readonly outcome?:
     | {
-        readonly status: "finished";
+        readonly status: "finished" | "closed";
         readonly bundleCid: string;
         readonly revision: number;
       }
-    | { readonly status: "cancelled" | "closed" };
+    | { readonly status: "cancelled" | "closed" | "aborted" };
 }
 
 export interface VerifiedSessionCloseResult {
@@ -605,6 +636,7 @@ export interface SessionRunHost {
     swarm?: string,
     options?: { readonly expectCid?: string },
   ): Promise<{ readonly target: string; readonly cid: string }>;
+  clearOpenDraftForRun?(runId: string): Promise<void>;
 }
 
 export interface SessionRegistryOptions {
@@ -614,6 +646,7 @@ export interface SessionRegistryOptions {
   readonly startupTimeoutMs?: number;
   readonly downstreamTimeoutMs?: number;
   readonly graceMs?: number;
+  readonly idleTimeoutMs?: number;
   readonly runHost?: SessionRunHost;
   readonly resolveTarget?: (input: string) => Promise<string>;
   readonly startManagedApp?: (
@@ -724,6 +757,13 @@ interface InternalSession {
   supportsOpenSave: boolean;
   toolsLoaded: boolean;
   attachedViewports: Set<string>;
+  attachedBrowserClients: Set<string>;
+  lastActivityAt: number;
+  detachedAt: number | null;
+  idleTimer?: NodeJS.Timeout | undefined;
+  confirmedCid: string | null;
+  dirty: boolean;
+  pendingDraft: OpenPendingDraftDescriptor | null;
   managedApp?: ManagedDaemonApp | undefined;
   channelEndpoint?: KernelChannelEndpoint | undefined;
   unsubChannelClose?: (() => void) | undefined;
@@ -776,6 +816,25 @@ function parseMaxSessions(
     if (Number.isSafeInteger(parsed) && parsed > 0) return parsed;
   }
   return DEFAULT_MAX_MANAGED_SESSIONS;
+}
+
+function parseIdleTimeoutMs(
+  explicit: number | undefined,
+  env: NodeJS.ProcessEnv,
+): number {
+  if (
+    explicit !== undefined &&
+    Number.isSafeInteger(explicit) &&
+    explicit >= 0
+  ) {
+    return explicit;
+  }
+  const raw = env.IPAB_SESSION_IDLE_TIMEOUT_MS?.trim();
+  if (raw !== undefined && raw.length > 0) {
+    const parsed = Number(raw);
+    if (Number.isSafeInteger(parsed) && parsed >= 0) return parsed;
+  }
+  return DEFAULT_SESSION_IDLE_TIMEOUT_MS;
 }
 
 export function defaultIsProcessAlive(pid: number): boolean {
@@ -1135,7 +1194,10 @@ function inferReadOnly(
     );
   }
   const hasWriteLifecycle = tools.some(
-    (tool) => tool.name === "checkpoint" || tool.name === "finish",
+    (tool) =>
+      tool.name === "save" ||
+      tool.name === "checkpoint" ||
+      tool.name === "finish",
   );
   if (hasWriteLifecycle) return false;
   const hasWritableHint = tools.some(
@@ -1905,6 +1967,7 @@ export class SessionRegistry {
   private readonly startupTimeoutMs: number;
   private readonly downstreamTimeoutMs: number;
   private readonly graceMs: number;
+  private readonly idleTimeoutMs: number;
   private readonly runHost: SessionRunHost | undefined;
   private readonly resolveTarget: (input: string) => Promise<string>;
   private readonly startManagedAppFn:
@@ -1962,6 +2025,10 @@ export class SessionRegistry {
     this.downstreamTimeoutMs =
       options.downstreamTimeoutMs ?? DEFAULT_DOWNSTREAM_TIMEOUT_MS;
     this.graceMs = options.graceMs ?? DEFAULT_CLOSE_GRACE_MS;
+    this.idleTimeoutMs = parseIdleTimeoutMs(
+      options.idleTimeoutMs,
+      options.env ?? process.env,
+    );
     this.runHost = options.runHost;
     this.resolveTarget = options.resolveTarget ?? resolveLocalPathIfPresent;
     this.startManagedAppFn = options.startManagedApp;
@@ -2173,6 +2240,13 @@ export class SessionRegistry {
         supportsOpenSave: mode === "open",
         toolsLoaded: false,
         attachedViewports: new Set<string>(),
+        attachedBrowserClients: new Set<string>(),
+        lastActivityAt: Date.now(),
+        detachedAt: null,
+        confirmedCid:
+          typeof item.bundleCid === "string" ? item.bundleCid : null,
+        dirty: false,
+        pendingDraft: null,
         cliCloseWaiters: [],
         reuseKey: null,
         targetBaseCid: null,
@@ -2273,9 +2347,88 @@ export class SessionRegistry {
     };
     session.error = error;
     if (isSessionTerminal(status) || status === "disconnected") {
+      this.clearIdleTimer(session);
+      session.detachedAt = null;
       session.exitCode = status === "finished" ? 0 : exit?.code || 1;
+    } else if (status === "closing") {
+      this.clearIdleTimer(session);
     }
     if (isSessionTerminal(status)) session.owned = false;
+  }
+
+  private clearIdleTimer(session: InternalSession): void {
+    if (session.idleTimer !== undefined) {
+      clearTimeout(session.idleTimer);
+      session.idleTimer = undefined;
+    }
+  }
+
+  private scheduleIdleTimer(session: InternalSession): void {
+    this.clearIdleTimer(session);
+    if (this.shuttingDown || this.idleTimeoutMs <= 0) return;
+    if (session.origin !== "daemon" || session.status !== "detached") return;
+    const baseline = Math.max(
+      session.detachedAt ?? Date.now(),
+      session.lastActivityAt,
+    );
+    const remaining = Math.max(0, this.idleTimeoutMs - (Date.now() - baseline));
+    const timer = setTimeout(() => {
+      session.idleTimer = undefined;
+      if (this.shuttingDown || session.status !== "detached") return;
+      if (
+        session.attachedViewports.size > 0 ||
+        session.attachedBrowserClients.size > 0
+      ) {
+        return;
+      }
+      const latestBaseline = Math.max(
+        session.detachedAt ?? 0,
+        session.lastActivityAt,
+      );
+      if (Date.now() - latestBaseline < this.idleTimeoutMs) {
+        this.scheduleIdleTimer(session);
+        return;
+      }
+      void this.closeSession({
+        sessionId: session.sessionId,
+        reason: "idle_timeout",
+        suspendDirtyDraft: true,
+      }).catch((cause: unknown) => {
+        this.onDiagnostic(
+          `[session][${session.sessionId}] Idle timeout close failed: ${formatError(cause)}`,
+        );
+      });
+    }, remaining);
+    timer.unref();
+    session.idleTimer = timer;
+  }
+
+  private activateSession(session: InternalSession): boolean {
+    session.lastActivityAt = Date.now();
+    this.clearIdleTimer(session);
+    session.detachedAt = null;
+    if (session.status === "detached") {
+      session.status = "active";
+      return true;
+    }
+    return false;
+  }
+
+  private maybeTransitionToDetached(session: InternalSession): boolean {
+    if (
+      session.origin === "daemon" &&
+      session.status === "active" &&
+      session.attachedViewports.size === 0 &&
+      session.attachedBrowserClients.size === 0
+    ) {
+      session.status = "detached";
+      session.detachedAt = Date.now();
+      session.updatedAt = new Date().toISOString();
+      this.scheduleIdleTimer(session);
+      this.emitSessionState(session);
+      return true;
+    }
+    return false;
   }
 
   async disconnectSession(sessionId: string, reason: string): Promise<void> {
@@ -2564,6 +2717,10 @@ export class SessionRegistry {
       target: session.target,
       bundleCid: session.bundleCid,
       appCid: session.appCid,
+      readOnly: session.readOnly,
+      confirmedCid: session.confirmedCid ?? session.bundleCid,
+      dirty: session.dirty,
+      pendingDraft: session.pendingDraft,
       webUrl: session.webUrl,
       viewUri: session.viewUri,
       preferredViewUri: this.getPreferredViewUri(sessionId),
@@ -2769,12 +2926,17 @@ export class SessionRegistry {
       if (report.revision < previous.revision) return false;
     }
     const receivedAt = new Date().toISOString();
+    const resolvedConfirmedCid =
+      typeof report.confirmedCid === "string" && report.confirmedCid.length > 0
+        ? report.confirmedCid
+        : (target.confirmedCid ?? report.inputCid);
     target.sdkMetadata = {
       sequence: report.sequence,
       revision: report.revision,
       status: report.status,
       inputCid: report.inputCid,
-      lastSavedRevision: report.lastSavedRevision,
+      confirmedCid: resolvedConfirmedCid,
+      lastSavedRevision: report.lastSavedRevision ?? null,
       dirty: report.dirty,
       changedFromInput: report.changedFromInput,
       outcomeStatus: report.outcome?.status ?? null,
@@ -2782,6 +2944,8 @@ export class SessionRegistry {
     };
     target.metadataSource = "sdk-report";
     target.revision = report.revision;
+    target.confirmedCid = resolvedConfirmedCid;
+    target.dirty = Boolean(report.dirty);
     if (report.checkpoint) {
       const exists = target.checkpoints.some(
         (cp) =>
@@ -2796,8 +2960,16 @@ export class SessionRegistry {
         });
       }
     }
-    if (report.outcome?.status === "finished") {
+    if (
+      (report.outcome?.status === "finished" ||
+        report.outcome?.status === "closed") &&
+      "bundleCid" in report.outcome &&
+      typeof report.outcome.bundleCid === "string"
+    ) {
       target.candidateOutputCid = report.outcome.bundleCid;
+      target.confirmedCid = report.outcome.bundleCid;
+    } else if (resolvedConfirmedCid) {
+      target.candidateOutputCid = resolvedConfirmedCid;
     }
     if (report.targetBaseCid !== undefined) {
       target.targetBaseCid = report.targetBaseCid;
@@ -2807,11 +2979,29 @@ export class SessionRegistry {
     return true;
   }
 
-  /** Update live targetBaseCid after a successful host saveOpenTarget and broadcast. */
+  /** Update live targetBaseCid and confirmedCid after a successful host saveOpenTarget and broadcast. */
   notifyOpenTargetSaved(runId: string, newCid: string): boolean {
     for (const candidate of this.sessions.values()) {
       if (candidate.runId === runId) {
         candidate.targetBaseCid = newCid;
+        candidate.confirmedCid = newCid;
+        candidate.pendingDraft = null;
+        candidate.updatedAt = new Date().toISOString();
+        this.emitSessionState(candidate);
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /** Update live pendingDraft metadata for a session bound to runId and broadcast. */
+  notifyPendingDraft(
+    runId: string,
+    draft: OpenPendingDraftDescriptor | null,
+  ): boolean {
+    for (const candidate of this.sessions.values()) {
+      if (candidate.runId === runId) {
+        candidate.pendingDraft = draft;
         candidate.updatedAt = new Date().toISOString();
         this.emitSessionState(candidate);
         return true;
@@ -2826,6 +3016,9 @@ export class SessionRegistry {
       eventSeq: s.eventSeq,
       status: s.status,
       revision: s.revision,
+      confirmedCid: s.confirmedCid ?? s.bundleCid,
+      dirty: s.dirty,
+      pendingDraft: s.pendingDraft,
       targetBaseCid: s.targetBaseCid,
       saved: Boolean(s.saved),
       outputCid: s.outputCid ?? null,
@@ -3232,8 +3425,7 @@ export class SessionRegistry {
     if (options.viewportId) {
       session.attachedViewports.add(options.viewportId);
     }
-    if (session.status === "detached") {
-      session.status = "active";
+    if (this.activateSession(session)) {
       changed = true;
     }
     session.updatedAt = new Date().toISOString();
@@ -3306,6 +3498,12 @@ export class SessionRegistry {
       supportsOpenSave: mode === "open",
       toolsLoaded: false,
       attachedViewports: new Set(meta.viewportId ? [meta.viewportId] : []),
+      attachedBrowserClients: new Set<string>(),
+      lastActivityAt: Date.now(),
+      detachedAt: null,
+      confirmedCid: prepared.targetCid ?? null,
+      dirty: false,
+      pendingDraft: null,
       cliCloseWaiters: [],
       reuseKey: meta.reuseKey ?? null,
       targetBaseCid:
@@ -3783,6 +3981,12 @@ export class SessionRegistry {
       supportsOpenSave: params.mode === "open",
       toolsLoaded: false,
       attachedViewports: new Set<string>(),
+      attachedBrowserClients: new Set<string>(),
+      lastActivityAt: Date.now(),
+      detachedAt: null,
+      confirmedCid: params.bundleCid ?? null,
+      dirty: false,
+      pendingDraft: null,
       cliCloseWaiters: [],
       reuseKey: null,
       targetBaseCid: null,
@@ -3852,6 +4056,12 @@ export class SessionRegistry {
       supportsOpenSave: params.mode === "open" || hasOpenV1Lifecycle,
       toolsLoaded: false,
       attachedViewports: new Set<string>(),
+      attachedBrowserClients: new Set<string>(),
+      lastActivityAt: Date.now(),
+      detachedAt: null,
+      confirmedCid: params.bundleCid ?? null,
+      dirty: false,
+      pendingDraft: null,
       cliCloseWaiters: [],
       reuseKey: null,
       targetBaseCid: null,
@@ -4006,23 +4216,52 @@ export class SessionRegistry {
     const session = this.sessions.get(sessionId);
     if (!session) return;
     session.attachedViewports.add(viewportId);
+    if (this.activateSession(session)) {
+      session.updatedAt = new Date().toISOString();
+      this.emitSessionState(session);
+      void this.persist();
+    }
+  }
+
+  attachBrowserClient(sessionId: string, clientId: string): void {
+    const session = this.sessions.get(sessionId);
+    if (!session) return;
+    session.attachedBrowserClients.add(clientId);
+    if (this.activateSession(session)) {
+      session.updatedAt = new Date().toISOString();
+      this.emitSessionState(session);
+      void this.persist();
+    }
+  }
+
+  async detachBrowserClient(
+    sessionId: string,
+    clientId: string,
+  ): Promise<void> {
+    const session = this.sessions.get(sessionId);
+    if (!session) return;
+    if (!session.attachedBrowserClients.delete(clientId)) return;
+    if (this.maybeTransitionToDetached(session)) {
+      await this.persist();
+    }
+  }
+
+  touchSessionActivity(sessionId: string): void {
+    const session = this.sessions.get(sessionId);
+    if (!session) return;
+    session.lastActivityAt = Date.now();
+    if (session.status === "detached") {
+      this.scheduleIdleTimer(session);
+    }
   }
 
   async onViewportDisconnected(viewportId: string): Promise<void> {
     let changed = false;
-    const now = new Date().toISOString();
     for (const session of this.sessions.values()) {
       if (!session.attachedViewports.has(viewportId)) continue;
       session.attachedViewports.delete(viewportId);
-      if (
-        session.origin === "daemon" &&
-        session.status === "active" &&
-        session.attachedViewports.size === 0
-      ) {
-        session.status = "detached";
-        session.updatedAt = now;
+      if (this.maybeTransitionToDetached(session)) {
         changed = true;
-        this.emitSessionState(session);
       }
     }
     if (changed) {
@@ -4064,8 +4303,7 @@ export class SessionRegistry {
     }
 
     let changed = false;
-    if (session.status === "detached") {
-      session.status = "active";
+    if (this.activateSession(session)) {
       changed = true;
     }
     if (viewportId) {
@@ -4263,8 +4501,7 @@ export class SessionRegistry {
 
     // 1. Detached -> active auto-activation
     let statusChanged = false;
-    if (session.status === "detached") {
-      session.status = "active";
+    if (this.activateSession(session)) {
       statusChanged = true;
     }
     if (options.viewportId) {
@@ -4377,6 +4614,8 @@ export class SessionRegistry {
     readonly sessionId: string;
     readonly save?: boolean;
     readonly publishTarget?: string;
+    readonly reason?: "user_close" | "idle_timeout" | "daemon_shutdown";
+    readonly suspendDirtyDraft?: boolean;
   }): Promise<SessionCloseResult> {
     const session = this.requireSession(params.sessionId);
 
@@ -4410,6 +4649,7 @@ export class SessionRegistry {
           "Session PID still appears alive without verified control; refusing cleanup.",
         );
       }
+      this.clearIdleTimer(session);
       const client = session.downstreamClient;
       session.downstreamClient = undefined;
       await client?.close().catch(() => {});
@@ -4447,26 +4687,29 @@ export class SessionRegistry {
       );
     }
 
-    // Editable open session requires explicit save: boolean
-    if (
-      session.mode === "open" &&
-      !session.readOnly &&
-      typeof params.save !== "boolean"
-    ) {
-      throw new SessionRegistryError(
-        "VALIDATION_ERROR",
-        `Editable open session "${session.sessionId}" requires an explicit "save" boolean (true to save changes, false to discard).`,
-        { sessionId: session.sessionId, mode: session.mode, readOnly: false },
-        2,
-      );
-    }
+    const suspendDirtyDraft = params.suspendDirtyDraft === true;
+    const hasCloseTool = session.allTools.some((t) => t.name === "close");
+    const hasSuspendTool = session.allTools.some(
+      (t) => t.name === "session_suspend",
+    );
+    const hasFinishTool = session.allTools.some((t) => t.name === "finish");
+    const hasCancelTool = session.allTools.some((t) => t.name === "cancel");
+    const isModernCloseModel = hasCloseTool || hasSuspendTool;
+    const explicitLegacySave = params.save === true;
+    const explicitLegacyDiscard = params.save === false && !isModernCloseModel;
 
-    const effectiveSave =
-      typeof params.save === "boolean" ? params.save : false;
-
+    this.clearIdleTimer(session);
+    session.detachedAt = null;
     session.status = "closing";
     session.reason = {
-      code: effectiveSave ? "completed" : "user_cancelled",
+      code:
+        params.reason === "idle_timeout"
+          ? "idle_timeout"
+          : params.reason === "daemon_shutdown"
+            ? "daemon_shutdown"
+            : explicitLegacyDiscard
+              ? "user_cancelled"
+              : "completed",
       source: "daemon",
       observedAt: new Date().toISOString(),
     };
@@ -4477,42 +4720,67 @@ export class SessionRegistry {
         await this.persist();
         this.emitSessionState(session);
         let outputCid: string | null =
-          session.outputCid ?? session.candidateOutputCid ?? null;
+          session.outputCid ??
+          session.candidateOutputCid ??
+          (isModernCloseModel
+            ? (session.confirmedCid ?? session.bundleCid)
+            : null);
         let published: {
           readonly target: string;
           readonly cid: string;
         } | null = null;
         if (session.origin === "daemon") {
-          // Trigger downstream finish/cancel tool if available so open-sdk submits/cancels cleanly
-          if (session.downstreamClient && !session.readOnly) {
-            const lifecycleTool = effectiveSave ? "finish" : "cancel";
-            const hasLifecycleTool = session.allTools.some(
-              (t) => t.name === lifecycleTool,
-            );
-            if (hasLifecycleTool) {
-              try {
-                const res = await withTimeout(
-                  (signal) =>
-                    session.downstreamClient!.callTool(
-                      { name: lifecycleTool, arguments: {} },
-                      { signal, timeoutMs: this.downstreamTimeoutMs },
-                    ),
-                  this.downstreamTimeoutMs,
-                  `Downstream ${lifecycleTool} for session ${session.sessionId}`,
-                );
-                if (
-                  effectiveSave &&
-                  !res.isError &&
-                  isRecord(res.structuredContent) &&
-                  typeof res.structuredContent.bundleCid === "string"
-                ) {
-                  outputCid = res.structuredContent.bundleCid;
-                }
-              } catch (cause) {
-                this.onDiagnostic(
-                  `[session][${session.sessionId}] Downstream ${lifecycleTool} error: ${formatError(cause)}`,
-                );
+          let lifecycleTool: string | null = null;
+          if (session.downstreamClient) {
+            if (suspendDirtyDraft) {
+              if (
+                (session.dirty || session.sdkMetadata?.dirty) &&
+                !session.readOnly &&
+                hasSuspendTool
+              ) {
+                lifecycleTool = "session_suspend";
+              } else if (hasCloseTool) {
+                lifecycleTool = "close";
+              } else if (hasCancelTool && !session.readOnly) {
+                lifecycleTool = "cancel";
               }
+            } else if (isModernCloseModel) {
+              if (hasCloseTool) {
+                lifecycleTool = "close";
+              }
+            } else if (!session.readOnly) {
+              if (explicitLegacySave && hasFinishTool) {
+                lifecycleTool = "finish";
+              } else if (hasCancelTool) {
+                lifecycleTool = "cancel";
+              }
+            }
+          }
+
+          let lifecycleInvoked = false;
+          if (session.downstreamClient && lifecycleTool !== null) {
+            lifecycleInvoked = true;
+            try {
+              const res = await withTimeout(
+                (signal) =>
+                  session.downstreamClient!.callTool(
+                    { name: lifecycleTool, arguments: {} },
+                    { signal, timeoutMs: this.downstreamTimeoutMs },
+                  ),
+                this.downstreamTimeoutMs,
+                `Downstream ${lifecycleTool} for session ${session.sessionId}`,
+              );
+              if (
+                !res.isError &&
+                isRecord(res.structuredContent) &&
+                typeof res.structuredContent.bundleCid === "string"
+              ) {
+                outputCid = res.structuredContent.bundleCid;
+              }
+            } catch (cause) {
+              this.onDiagnostic(
+                `[session][${session.sessionId}] Downstream ${lifecycleTool} error: ${formatError(cause)}`,
+              );
             }
           }
 
@@ -4524,10 +4792,15 @@ export class SessionRegistry {
           await client?.close().catch(() => {});
 
           if (session.managedApp) {
+            const shouldWaitForGracefulExit =
+              lifecycleInvoked || explicitLegacySave || isModernCloseModel;
             const shouldCancel =
-              session.supportsOpenSave && !effectiveSave && !session.readOnly;
+              session.supportsOpenSave &&
+              !session.readOnly &&
+              (explicitLegacyDiscard ||
+                (!isModernCloseModel && !explicitLegacySave));
             let exit: ManagedDaemonAppExit | undefined;
-            if (effectiveSave) {
+            if (shouldWaitForGracefulExit) {
               exit = await new Promise<ManagedDaemonAppExit | undefined>(
                 (resolveWait) => {
                   let settled = false;
@@ -4560,21 +4833,30 @@ export class SessionRegistry {
             if (!exit) {
               await session.managedApp.close({
                 cancel: shouldCancel,
-                reason: effectiveSave
-                  ? "Session closed with save."
-                  : "Session closed without saving.",
+                reason:
+                  params.reason === "idle_timeout"
+                    ? "Session closed after idle timeout."
+                    : explicitLegacySave
+                      ? "Session closed with save."
+                      : "Session closed gracefully.",
               });
               exit = await session.managedApp.exited;
             }
-            if (effectiveSave || session.mode === "exec") {
+            if (explicitLegacyDiscard) {
+              outputCid = null;
+            } else if (
+              isModernCloseModel ||
+              explicitLegacySave ||
+              session.mode === "exec"
+            ) {
               outputCid = exit.outputCid ?? outputCid;
             } else {
-              outputCid = null;
+              outputCid = exit.outputCid ?? null;
             }
             session.managedApp = undefined;
             session.exitCode = exit.exitCode;
             if (
-              effectiveSave &&
+              explicitLegacySave &&
               (exit.exitCode !== 0 || exit.cancelled || !exit.outputCid)
             ) {
               const interrupted = isExternalInterruption(
@@ -4610,16 +4892,20 @@ export class SessionRegistry {
         } else {
           // origin === "cli"
           session.pendingCloseRequest = {
-            save: effectiveSave,
+            save: explicitLegacySave,
             ...(params.publishTarget !== undefined
               ? { publishTarget: params.publishTarget }
               : {}),
             requestedAt: new Date().toISOString(),
           };
 
-          // Best-effort trigger downstream finish/cancel tool if connected
+          // Best-effort trigger downstream close/finish/cancel tool if connected
           if (session.downstreamClient) {
-            const lifecycleTool = effectiveSave ? "finish" : "cancel";
+            const lifecycleTool = hasCloseTool
+              ? "close"
+              : explicitLegacySave
+                ? "finish"
+                : "cancel";
             const hasLifecycleTool = session.allTools.some(
               (t) => t.name === lifecycleTool,
             );
@@ -4635,7 +4921,6 @@ export class SessionRegistry {
                   `CLI downstream ${lifecycleTool} for session ${session.sessionId}`,
                 );
                 if (
-                  effectiveSave &&
                   !res.isError &&
                   isRecord(res.structuredContent) &&
                   typeof res.structuredContent.bundleCid === "string"
@@ -4688,7 +4973,7 @@ export class SessionRegistry {
               "CLI has not confirmed process exit. Inspect the session before retrying or cleanup.",
             );
           }
-          if (effectiveSave && (!session.saved || !session.outputCid)) {
+          if (explicitLegacySave && (!session.saved || !session.outputCid)) {
             throw new SessionRegistryError(
               "SESSION_SAVE_UNCONFIRMED",
               "CLI exited without confirming saved output; no save was reported.",
@@ -4696,8 +4981,20 @@ export class SessionRegistry {
           }
         }
 
+        // Explicit user/agent close cleans up any stale local draft for this session's target.
         if (
-          effectiveSave &&
+          !suspendDirtyDraft &&
+          session.runId &&
+          this.runHost?.clearOpenDraftForRun
+        ) {
+          await this.runHost
+            .clearOpenDraftForRun(session.runId)
+            .catch(() => {});
+          session.pendingDraft = null;
+        }
+
+        if (
+          (explicitLegacySave || isModernCloseModel) &&
           params.publishTarget &&
           outputCid &&
           this.runHost?.publishOutput
@@ -4733,22 +5030,41 @@ export class SessionRegistry {
             session.saved = false;
             session.published = null;
             session.status = "detached";
+            session.detachedAt = Date.now();
             session.error = formatError(cause);
             session.updatedAt = new Date().toISOString();
             session.closingPromise = undefined;
+            this.scheduleIdleTimer(session);
             await this.persist();
             this.emitSessionState(session);
             throw cause;
           }
         }
 
+        const finalOutputCid = explicitLegacyDiscard
+          ? null
+          : isModernCloseModel
+            ? (outputCid ?? session.confirmedCid ?? session.bundleCid)
+            : explicitLegacySave || session.mode === "exec"
+              ? outputCid
+              : null;
+        const finalSaved = explicitLegacyDiscard
+          ? false
+          : isModernCloseModel
+            ? Boolean(
+                finalOutputCid &&
+                session.bundleCid &&
+                finalOutputCid !== session.bundleCid,
+              )
+            : explicitLegacySave;
+
         session.status = "finished";
         session.error = null;
         session.endedAt = new Date().toISOString();
-        session.saved = effectiveSave;
+        session.saved = finalSaved;
+        session.dirty = false;
         session.exitCode = 0;
-        session.outputCid =
-          effectiveSave || session.mode === "exec" ? outputCid : null;
+        session.outputCid = finalOutputCid;
         session.published = published;
         session.updatedAt = new Date().toISOString();
         await this.persist();
@@ -5368,6 +5684,7 @@ export class SessionRegistry {
       }
     }
     const runId = session.runId;
+    this.clearIdleTimer(session);
     this.sessions.delete(sessionId);
     await this.persist();
     return { removed: true, runId };
@@ -5375,12 +5692,51 @@ export class SessionRegistry {
 
   async shutdown(): Promise<void> {
     this.shuttingDown = true;
+    const dirtyToSuspend: InternalSession[] = [];
     for (const session of this.sessions.values()) {
+      this.clearIdleTimer(session);
       if (!isSessionTerminal(session.status) && session.managedApp) {
+        if (
+          session.origin === "daemon" &&
+          session.mode === "open" &&
+          !session.readOnly &&
+          (session.dirty || session.sdkMetadata?.dirty) &&
+          session.downstreamClient &&
+          session.allTools.some((t) => t.name === "session_suspend")
+        ) {
+          dirtyToSuspend.push(session);
+        }
         this.setStatus(session, "closing", "daemon_shutdown", "daemon");
       }
     }
     await this.persist();
+
+    // Best-effort suspend dirty open sessions so drafts are persisted before process teardown.
+    if (dirtyToSuspend.length > 0) {
+      const suspendTimeoutMs = Math.min(this.graceMs, 5_000);
+      await Promise.allSettled(
+        dirtyToSuspend.map(async (session) => {
+          const client = session.downstreamClient;
+          if (!client) return;
+          try {
+            await withTimeout(
+              (signal) =>
+                client.callTool(
+                  { name: "session_suspend", arguments: {} },
+                  { signal, timeoutMs: suspendTimeoutMs },
+                ),
+              suspendTimeoutMs,
+              `Shutdown session_suspend for session ${session.sessionId}`,
+            );
+          } catch (cause) {
+            this.onDiagnostic(
+              `[session][${session.sessionId}] Shutdown session_suspend failed: ${formatError(cause)}`,
+            );
+          }
+        }),
+      );
+    }
+
     const tasks: Promise<void>[] = [];
     for (const session of this.sessions.values()) {
       session.unsubChannelClose?.();
@@ -5394,21 +5750,37 @@ export class SessionRegistry {
       if (session.origin === "daemon" && session.managedApp) {
         const app = session.managedApp;
         session.managedApp = undefined;
+        const wasSuspended = dirtyToSuspend.includes(session);
         tasks.push(
-          app
-            .close({ cancel: true, reason: "Daemon shutting down." })
-            .catch((cause: unknown) => {
-              this.setStatus(
-                session,
-                "disconnected",
-                "daemon_shutdown",
-                "daemon",
-                formatError(cause),
-              );
-              this.onDiagnostic(
-                `[session][${session.sessionId}] Shutdown not confirmed: ${formatError(cause)}`,
-              );
-            }),
+          (async () => {
+            if (wasSuspended) {
+              const exited = await Promise.race([
+                app.exited.then(() => true),
+                new Promise<boolean>((resolve) => {
+                  const t = setTimeout(
+                    () => {
+                      resolve(false);
+                    },
+                    Math.min(this.graceMs, 2_000),
+                  );
+                  t.unref();
+                }),
+              ]);
+              if (exited) return;
+            }
+            await app.close({ cancel: true, reason: "Daemon shutting down." });
+          })().catch((cause: unknown) => {
+            this.setStatus(
+              session,
+              "disconnected",
+              "daemon_shutdown",
+              "daemon",
+              formatError(cause),
+            );
+            this.onDiagnostic(
+              `[session][${session.sessionId}] Shutdown not confirmed: ${formatError(cause)}`,
+            );
+          }),
         );
       }
     }

@@ -41,11 +41,24 @@ export function extractCaseSnapshot(
     ? payload["structuredContent"]
     : payload;
   if (isCaseViewData(source["model"])) {
+    const meta = isRecord(source["meta"]) ? source["meta"] : undefined;
     const bundle = isRecord(source["bundle"]) ? source["bundle"] : undefined;
+    const bundleCid =
+      typeof meta?.["confirmedCid"] === "string"
+        ? meta["confirmedCid"]
+        : typeof bundle?.["cid"] === "string"
+          ? bundle["cid"]
+          : "";
+    const revision =
+      typeof meta?.["revision"] === "number"
+        ? meta["revision"]
+        : typeof source["revision"] === "number"
+          ? source["revision"]
+          : 0;
     return {
       data: source["model"],
-      bundleCid: typeof bundle?.["cid"] === "string" ? bundle["cid"] : "",
-      revision: typeof source["revision"] === "number" ? source["revision"] : 0,
+      bundleCid,
+      revision,
     };
   }
   if (isCaseViewData(source)) {

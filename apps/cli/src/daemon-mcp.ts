@@ -751,7 +751,7 @@ export const DAEMON_STATIC_TOOLS: readonly Tool[] = [
   {
     name: "session_close",
     description:
-      "Explicitly close a Session (editable open sessions require explicit save: true | false).",
+      "Gracefully close a Session and submit the last confirmed Checkpoint CID (or inputCid if never saved). To save pending edits, call the session's save tool before closing.",
     inputSchema: {
       type: "object",
       properties: {
@@ -759,7 +759,7 @@ export const DAEMON_STATIC_TOOLS: readonly Tool[] = [
         save: {
           type: "boolean",
           description:
-            "Whether to save final changes (required for editable open sessions).",
+            "Optional legacy flag; session_close gracefully closes and submits the last confirmed Checkpoint CID.",
         },
         publishTarget: {
           type: "string",

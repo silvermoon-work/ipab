@@ -17,8 +17,11 @@ import { ContextServer } from "../../../apps/cli/src/ipc.js";
 import { OutputSpace } from "../../../apps/cli/src/space.js";
 import { State } from "../../../apps/cli/src/state.js";
 import { cli, fixture } from "../../../apps/cli/test/helpers.js";
-import { noteApp, supportedTypes } from "../src/app.js";
-import { NOTE_EDITOR_VIEW_URI } from "../src/note.js";
+import {
+  NOTE_EDITOR_VIEW_URI,
+  noteEditor,
+  supportedTypes,
+} from "../src/app.js";
 
 const CHILD_JS = fileURLToPath(
   new URL("../../../apps/cli/dist/child.js", import.meta.url),
@@ -170,7 +173,7 @@ describe(
           });
 
           const appSupportedTypes = new Set(
-            (await supportedTypes(noteApp)).map((item) => item.typeCid),
+            (await supportedTypes(noteEditor)).map((item) => item.typeCid),
           );
           const fatal = vi.fn();
           server = new ContextServer({
@@ -194,15 +197,13 @@ describe(
             "read_entry",
             "update_note",
             "session_state",
-            "checkpoint",
-            "finish",
-            "cancel",
+            "save",
+            "close",
+            "session_suspend",
           ]);
           const resources = (await client.listResources()).resources;
           expect(resources.map((resource) => resource.name)).toEqual([
             "editor",
-            "metadata",
-            "entry",
           ]);
 
           const editorHtml = await client.readResource({
@@ -229,31 +230,15 @@ describe(
             (
               await client.callTool({
                 name: "update_note",
-                arguments: { ...first, expectedRevision: 0 },
+                arguments: first,
               })
             ).structuredContent,
-          ).toEqual({ status: "updated", model: first, revision: 1 });
-
-          // Stale expectedRevision -> conflict
-          expect(
-            (
-              await client.callTool({
-                name: "update_note",
-                arguments: {
-                  title: "Stale",
-                  text: "Should conflict",
-                  expectedRevision: 0,
-                },
-              })
-            ).structuredContent,
-          ).toEqual({
-            status: "conflict",
+          ).toMatchObject({
             model: first,
-            revision: 1,
-            expectedRevision: 0,
+            meta: { revision: 1, dirty: true },
           });
 
-          // Retry with updated revision -> rev 1 -> 2
+          // Update 2 (rev 1 -> 2)
           const changed = {
             title: "Shared edit",
             text: "<script>not executable</script>",
@@ -262,21 +247,24 @@ describe(
             (
               await client.callTool({
                 name: "update_note",
-                arguments: { ...changed, expectedRevision: 1 },
+                arguments: changed,
               })
             ).structuredContent,
-          ).toEqual({ status: "updated", model: changed, revision: 2 });
+          ).toMatchObject({
+            model: changed,
+            meta: { revision: 2, dirty: true },
+          });
 
-          // Checkpoint
-          const checkpoint = await client.callTool({
-            name: "checkpoint",
+          // Save checkpoint
+          const saved = await client.callTool({
+            name: "save",
             arguments: {},
           });
-          expect(checkpoint.isError).not.toBe(true);
+          expect(saved.isError).toBe(false);
 
-          // Finish
+          // Close (submits confirmedCid)
           const finalReply = await client.callTool({
-            name: "finish",
+            name: "close",
             arguments: {},
           });
           expect(finalReply.isError).not.toBe(true);
@@ -323,7 +311,7 @@ describe(
       60000,
     );
 
-    it("cancels cleanly over openChannel(ipab.mcp) without submitting a Bundle result", async () => {
+    it("closes cleanly over openChannel(ipab.mcp) without save by submitting inputCid", async () => {
       const work = await fixture();
       const config = join(work.root, "store.json");
       await writeFile(config, JSON.stringify(work.store.configuration));
@@ -414,7 +402,7 @@ describe(
         });
 
         const appSupportedTypes = new Set(
-          (await supportedTypes(noteApp)).map((item) => item.typeCid),
+          (await supportedTypes(noteEditor)).map((item) => item.typeCid),
         );
         const fatal = vi.fn();
         server = new ContextServer({
@@ -433,18 +421,18 @@ describe(
 
         await client.callTool({
           name: "update_note",
-          arguments: { title: "Discarded", text: "Will be cancelled" },
+          arguments: { title: "Discarded", text: "Will not be saved" },
         });
-        const cancelled = await client.callTool({
-          name: "cancel",
+        const closed = await client.callTool({
+          name: "close",
           arguments: {},
         });
-        expect(cancelled.isError).not.toBe(true);
+        expect(closed.isError).not.toBe(true);
 
         const exitCode = await exitPromise;
         expect(exitCode, stderr).toBe(0);
         expect(fatal).not.toHaveBeenCalled();
-        await expect(output.finalize()).rejects.toThrow("cancelled");
+        expect(await output.finalize()).toBe(bundleCid);
       } finally {
         await client.close();
         await server?.close();

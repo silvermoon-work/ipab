@@ -1,12 +1,9 @@
-import { runMcpApp } from "@ipab/open-sdk/mcp-apps";
-import { templateApp, templateMcpApp } from "./app.js";
+import { runEditor } from "@ipab/open-sdk";
+import { templateEditor } from "./app.js";
 
-void runMcpApp({
-  app: templateApp,
-  mcpApp: templateMcpApp,
-})
-  .then((app) => app.closed)
-  .catch((error: unknown) => {
-    console.error(error);
-    process.exitCode = 1;
-  });
+void runEditor({
+  editor: templateEditor,
+}).catch((error: unknown) => {
+  console.error(error);
+  process.exitCode = 1;
+});

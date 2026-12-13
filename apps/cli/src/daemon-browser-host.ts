@@ -1,5 +1,6 @@
 import { randomBytes, timingSafeEqual } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
+import type { OpenPendingDraftDescriptor } from "./context.js";
 import type { DaemonApiHandler } from "./daemon.js";
 import { MCP_APPS_PROTOCOL_VERSION } from "./daemon-mcp-shell.js";
 import {
@@ -35,6 +36,10 @@ export interface BrowserHostPageParams {
   readonly views: readonly AppViewSpec[];
   readonly activeViewUri: string | null;
   readonly viewFramePaths?: Readonly<Record<string, string | null>>;
+  readonly readOnly?: boolean;
+  readonly confirmedCid?: string | null;
+  readonly dirty?: boolean;
+  readonly pendingDraft?: OpenPendingDraftDescriptor | null;
   readonly prefersBorder?: boolean;
   readonly saved?: boolean;
   readonly outputCid?: string | null;
@@ -291,6 +296,7 @@ export function renderBrowserHostHtml(params: BrowserHostPageParams): string {
   const rpcUrl = `/ui/sessions/${encodedId}/rpc`;
   const statusUrl = `/ui/sessions/${encodedId}/status`;
   const eventsUrl = `/ui/sessions/${encodedId}/events`;
+  const closeUrl = `/ui/sessions/${encodedId}/close`;
   const viewUrl = `/ui/sessions/${encodedId}/view`;
   const frameClass = params.prefersBorder ? "app-frame bordered" : "app-frame";
   const isTerminal =
@@ -304,7 +310,9 @@ export function renderBrowserHostHtml(params: BrowserHostPageParams): string {
           ? `Session ended with error: ${params.error ?? "App process exited unexpectedly."}`
           : params.saved && params.outputCid
             ? `Session finished (saved: ${params.outputCid}).`
-            : "Session finished."
+            : params.outputCid
+              ? `Session finished (output: ${params.outputCid}).`
+              : "Session finished."
     : "";
   const activeFramePath = params.activeViewUri
     ? (params.viewFramePaths?.[params.activeViewUri] ?? null)
@@ -315,13 +323,22 @@ export function renderBrowserHostHtml(params: BrowserHostPageParams): string {
         `${viewUrl}?uri=${encodeURIComponent(params.activeViewUri)}&viewToken=${encodeURIComponent(params.viewToken)}`)
       : "about:blank";
 
+  const initialConfirmedCid = params.confirmedCid ?? null;
+  const initialDirty = Boolean(params.dirty);
+  const initialPendingDraft = params.pendingDraft ?? null;
+
   const bootstrap = {
     sessionId: params.sessionId,
     mode: params.mode,
     status: params.status,
+    readOnly: Boolean(params.readOnly),
+    confirmedCid: initialConfirmedCid,
+    dirty: initialDirty,
+    pendingDraft: initialPendingDraft,
     rpcUrl,
     statusUrl,
     eventsUrl,
+    closeUrl,
     viewUrl,
     viewToken: params.viewToken,
     protocolVersion: MCP_APPS_PROTOCOL_VERSION,
@@ -458,6 +475,102 @@ export function renderBrowserHostHtml(params: BrowserHostPageParams): string {
       background: var(--error-bg);
       color: var(--error-fg);
     }
+    .host-actions {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-shrink: 0;
+    }
+    .host-pill {
+      display: inline-flex;
+      align-items: center;
+      padding: 2px 8px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      font-size: 11px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      color: var(--muted);
+    }
+    .host-pill.dirty {
+      border-color: #d97706;
+      color: #b45309;
+      font-weight: 600;
+    }
+    .host-btn {
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--fg);
+      border-radius: 6px;
+      padding: 4px 10px;
+      font-size: 12px;
+      cursor: pointer;
+    }
+    .host-btn.primary {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: #ffffff;
+    }
+    .host-btn.danger {
+      border-color: #dc2626;
+      color: #dc2626;
+    }
+    .host-btn:disabled {
+      opacity: 0.5;
+      cursor: not-allowed;
+    }
+    .draft-banner {
+      display: none;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 8px 14px;
+      font-size: 13px;
+      background: var(--banner-bg);
+      color: var(--banner-fg);
+      border-bottom: 1px solid var(--border);
+    }
+    .draft-banner.visible { display: flex; }
+    .draft-actions {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-shrink: 0;
+    }
+    .modal-backdrop {
+      display: none;
+      position: fixed;
+      inset: 0;
+      background: rgba(0, 0, 0, 0.45);
+      align-items: center;
+      justify-content: center;
+      z-index: 1000;
+    }
+    .modal-backdrop.visible { display: flex; }
+    .modal-card {
+      width: min(440px, calc(100% - 32px));
+      background: var(--surface);
+      color: var(--fg);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 18px;
+      box-shadow: 0 12px 32px rgba(0, 0, 0, 0.25);
+    }
+    .modal-card h2 {
+      margin: 0 0 8px 0;
+      font-size: 16px;
+    }
+    .modal-card p {
+      margin: 0 0 16px 0;
+      font-size: 13px;
+      color: var(--muted);
+      line-height: 1.5;
+    }
+    .modal-actions {
+      display: flex;
+      justify-content: flex-end;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
     .frame-wrap {
       flex: 1 1 auto;
       display: flex;
@@ -487,12 +600,41 @@ export function renderBrowserHostHtml(params: BrowserHostPageParams): string {
         <span class="host-session-id" title="${escapeHtmlAttr(params.sessionId)}">${escapeHtmlText(params.target || params.sessionId)}</span>
       </div>
       ${viewTabsHtml}
-      <span id="host-status" class="host-session-id">${escapeHtmlText(params.status)}</span>
+      <div class="host-actions">
+        <span id="host-dirty" class="host-pill dirty"${initialDirty && !isTerminal ? "" : ' style="display:none"'}>Unsaved</span>
+        <span id="host-confirmed-cid" class="host-pill" title="${escapeHtmlAttr(initialConfirmedCid ?? "")}"${initialConfirmedCid ? "" : ' style="display:none"'}>${escapeHtmlText(initialConfirmedCid ? initialConfirmedCid.slice(0, 12) + "..." : "")}</span>
+        <span id="host-status" class="host-session-id">${escapeHtmlText(params.status)}</span>
+        <button type="button" id="close-session-btn" class="host-btn"${isTerminal ? ' style="display:none"' : ""}>Close Session</button>
+      </div>
     </header>
+    <div id="draft-banner" class="draft-banner${initialPendingDraft && !isTerminal ? " visible" : ""}" role="region" aria-label="Pending local draft">
+      <span id="draft-banner-text">${escapeHtmlText(
+        initialPendingDraft
+          ? initialPendingDraft.remoteCid !== initialPendingDraft.baseCid
+            ? `A local draft from ${initialPendingDraft.updatedAt} is available, and the remote target has changed.`
+            : `A local draft from ${initialPendingDraft.updatedAt} is available for this target.`
+          : "",
+      )}</span>
+      <div class="draft-actions">
+        ${params.readOnly ? "" : '<button type="button" id="restore-draft-btn" class="host-btn primary">Restore Draft</button>'}
+        <button type="button" id="discard-draft-btn" class="host-btn">Discard Draft</button>
+      </div>
+    </div>
     <div id="status-banner" class="status-banner${isTerminal ? " visible" : ""}${params.status === "crashed" ? " error" : ""}" role="status">${escapeHtmlText(initialBannerText)}</div>
     <main class="frame-wrap">
       <iframe id="app-frame" class="${frameClass}" sandbox="allow-scripts allow-forms" src="${escapeHtmlAttr(initialFrameSrc)}"></iframe>
     </main>
+    <div id="close-confirm-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="close-confirm-title">
+      <div class="modal-card">
+        <h2 id="close-confirm-title">Unsaved Changes</h2>
+        <p>This session has unsaved edits. Save a confirmed checkpoint before closing, or discard unsaved changes and close.</p>
+        <div class="modal-actions">
+          <button type="button" id="close-cancel-btn" class="host-btn">Cancel</button>
+          <button type="button" id="close-discard-btn" class="host-btn danger">Discard &amp; Close</button>
+          <button type="button" id="close-save-btn" class="host-btn primary">Save &amp; Close</button>
+        </div>
+      </div>
+    </div>
   </div>
   <script nonce="${escapeHtmlAttr(params.nonce)}">
     (function () {
@@ -512,12 +654,65 @@ export function renderBrowserHostHtml(params: BrowserHostPageParams): string {
 
       const frame = document.getElementById("app-frame");
       const statusEl = document.getElementById("host-status");
+      const dirtyEl = document.getElementById("host-dirty");
+      const confirmedCidEl = document.getElementById("host-confirmed-cid");
+      const closeBtn = document.getElementById("close-session-btn");
+      const draftBannerEl = document.getElementById("draft-banner");
+      const draftBannerTextEl = document.getElementById("draft-banner-text");
+      const restoreDraftBtn = document.getElementById("restore-draft-btn");
+      const discardDraftBtn = document.getElementById("discard-draft-btn");
+      const closeModalEl = document.getElementById("close-confirm-modal");
+      const closeSaveBtn = document.getElementById("close-save-btn");
+      const closeDiscardBtn = document.getElementById("close-discard-btn");
+      const closeCancelBtn = document.getElementById("close-cancel-btn");
       const bannerEl = document.getElementById("status-banner");
       const tabsEl = document.getElementById("view-tabs");
       let currentStatus = config.status;
+      let currentDirty = Boolean(config.dirty);
+      let currentConfirmedCid = config.confirmedCid || null;
+      let currentPendingDraft = config.pendingDraft || null;
+      let closingInFlight = false;
+      let rpcSeq = 1;
       let pollTimer = null;
       let eventSource = null;
       let lastEventSeq = -1;
+
+      function isTerminalState(st) {
+        return st === "finished" || st === "crashed" || st === "interrupted" || st === "disconnected";
+      }
+
+      function syncHeaderState() {
+        const terminal = isTerminalState(currentStatus);
+        if (dirtyEl) {
+          dirtyEl.style.display = currentDirty && !terminal ? "" : "none";
+        }
+        if (confirmedCidEl) {
+          if (currentConfirmedCid) {
+            confirmedCidEl.textContent = currentConfirmedCid.slice(0, 12) + "...";
+            confirmedCidEl.title = currentConfirmedCid;
+            confirmedCidEl.style.display = "";
+          } else {
+            confirmedCidEl.style.display = "none";
+          }
+        }
+        if (closeBtn) {
+          closeBtn.style.display = terminal ? "none" : "";
+          closeBtn.disabled = closingInFlight;
+        }
+        if (draftBannerEl) {
+          if (currentPendingDraft && !terminal) {
+            if (draftBannerTextEl) {
+              draftBannerTextEl.textContent =
+                currentPendingDraft.remoteCid !== currentPendingDraft.baseCid
+                  ? "A local draft from " + currentPendingDraft.updatedAt + " is available, and the remote target has changed."
+                  : "A local draft from " + currentPendingDraft.updatedAt + " is available for this target.";
+            }
+            draftBannerEl.classList.add("visible");
+          } else {
+            draftBannerEl.classList.remove("visible");
+          }
+        }
+      }
 
       function closeEventSource() {
         if (eventSource) {
@@ -541,7 +736,11 @@ export function renderBrowserHostHtml(params: BrowserHostPageParams): string {
 
       function handleTerminalStatus(payload) {
         currentStatus = payload.status;
+        currentDirty = false;
+        currentPendingDraft = null;
         if (statusEl) statusEl.textContent = payload.status;
+        if (closeModalEl) closeModalEl.classList.remove("visible");
+        syncHeaderState();
         if (payload.status !== "disconnected") closeEventSource();
         if (pollTimer !== null && payload.status !== "disconnected") {
           clearInterval(pollTimer);
@@ -555,9 +754,142 @@ export function renderBrowserHostHtml(params: BrowserHostPageParams): string {
           showBanner("Session ended with error: " + (payload.error || "App process exited unexpectedly."), true);
         } else if (payload.saved && payload.outputCid) {
           showBanner("Session finished (saved: " + payload.outputCid + ").", false);
+        } else if (payload.outputCid) {
+          showBanner("Session finished (output: " + payload.outputCid + ").", false);
         } else {
           showBanner("Session finished.", false);
         }
+      }
+
+      async function performHostClose() {
+        if (closingInFlight || isTerminalState(currentStatus)) return;
+        closingInFlight = true;
+        syncHeaderState();
+        try {
+          const res = await fetch(config.closeUrl, {
+            method: "POST",
+            credentials: "same-origin",
+            headers: {
+              "content-type": "application/json",
+              "${UI_RPC_HEADER_NAME}": "1"
+            },
+            body: "{}"
+          });
+          const payload = await res.json().catch(function () { return null; });
+          if (!res.ok) {
+            showBanner((payload && payload.error) || ("Failed to close session (" + res.status + ")."), true);
+            return;
+          }
+          handleTerminalStatus({
+            status: (payload && payload.status) || "finished",
+            saved: Boolean(payload && payload.saved),
+            outputCid: (payload && payload.outputCid) || null
+          });
+        } catch (err) {
+          showBanner("Failed to close session: " + (err && err.message ? err.message : String(err)), true);
+        } finally {
+          closingInFlight = false;
+          syncHeaderState();
+        }
+      }
+
+      if (closeBtn) {
+        closeBtn.addEventListener("click", function () {
+          if (closingInFlight || isTerminalState(currentStatus)) return;
+          if (currentDirty && !config.readOnly && closeModalEl) {
+            closeModalEl.classList.add("visible");
+          } else {
+            void performHostClose();
+          }
+        });
+      }
+      if (closeCancelBtn) {
+        closeCancelBtn.addEventListener("click", function () {
+          if (closeModalEl) closeModalEl.classList.remove("visible");
+        });
+      }
+      if (closeDiscardBtn) {
+        closeDiscardBtn.addEventListener("click", function () {
+          if (closeModalEl) closeModalEl.classList.remove("visible");
+          void performHostClose();
+        });
+      }
+      if (closeSaveBtn) {
+        closeSaveBtn.addEventListener("click", async function () {
+          if (closingInFlight) return;
+          if (closeModalEl) closeModalEl.classList.remove("visible");
+          closingInFlight = true;
+          syncHeaderState();
+          try {
+            const rpcRes = await callDaemonRpc("host-save-" + String(rpcSeq++), "tools/call", {
+              name: "save",
+              arguments: {}
+            });
+            if (rpcRes && rpcRes.error) {
+              showBanner("Save failed: " + (rpcRes.error.message || "unknown error"), true);
+              return;
+            }
+            const toolResult = rpcRes && rpcRes.result;
+            const structured = toolResult && toolResult.structuredContent;
+            if (toolResult && toolResult.isError) {
+              const firstText = Array.isArray(toolResult.content) && toolResult.content[0] && toolResult.content[0].text;
+              showBanner("Save failed: " + (firstText || "save tool returned an error"), true);
+              return;
+            }
+            if (structured && structured.status === "conflict") {
+              showBanner("Save conflict detected on " + (structured.uri || "target") + ". Resolve the conflict before closing.", true);
+              return;
+            }
+            closingInFlight = false;
+            await performHostClose();
+          } catch (err) {
+            showBanner("Save failed: " + (err && err.message ? err.message : String(err)), true);
+          } finally {
+            closingInFlight = false;
+            syncHeaderState();
+          }
+        });
+      }
+
+      if (restoreDraftBtn) {
+        restoreDraftBtn.addEventListener("click", async function () {
+          restoreDraftBtn.disabled = true;
+          try {
+            const rpcRes = await callDaemonRpc("host-restore-draft-" + String(rpcSeq++), "tools/call", {
+              name: "restore_draft",
+              arguments: {}
+            });
+            if (rpcRes && !rpcRes.error && !(rpcRes.result && rpcRes.result.isError)) {
+              currentPendingDraft = null;
+              currentDirty = true;
+              syncHeaderState();
+            } else {
+              showBanner("Failed to restore local draft.", true);
+            }
+          } finally {
+            restoreDraftBtn.disabled = false;
+          }
+        });
+      }
+
+      if (discardDraftBtn) {
+        discardDraftBtn.addEventListener("click", async function () {
+          discardDraftBtn.disabled = true;
+          try {
+            const rpcRes = await callDaemonRpc("host-discard-draft-" + String(rpcSeq++), "tools/call", {
+              name: "discard_draft",
+              arguments: {}
+            });
+            if (rpcRes && !rpcRes.error && !(rpcRes.result && rpcRes.result.isError)) {
+              currentPendingDraft = null;
+              syncHeaderState();
+            } else {
+              showBanner("Failed to discard local draft.", true);
+            }
+          } finally {
+            discardDraftBtn.disabled = false;
+          }
+        });
       }
 
       function postToFrame(message) {
@@ -741,6 +1073,15 @@ export function renderBrowserHostHtml(params: BrowserHostPageParams): string {
           const payload = await res.json();
           if (payload && (payload.status === "finished" || payload.status === "crashed" || payload.status === "interrupted" || payload.status === "disconnected")) {
             handleTerminalStatus(payload);
+          } else if (payload) {
+            if (typeof payload.dirty === "boolean") currentDirty = payload.dirty;
+            if (typeof payload.confirmedCid === "string" || payload.confirmedCid === null) {
+              currentConfirmedCid = payload.confirmedCid;
+            }
+            if (payload.pendingDraft !== undefined) {
+              currentPendingDraft = payload.pendingDraft;
+            }
+            syncHeaderState();
           }
         } catch (_err) {
           // Transient poll failure; retry on next interval.
@@ -753,11 +1094,19 @@ export function renderBrowserHostHtml(params: BrowserHostPageParams): string {
           if (ev.eventSeq <= lastEventSeq) return;
           lastEventSeq = ev.eventSeq;
         }
+        if (typeof ev.dirty === "boolean") currentDirty = ev.dirty;
+        if (typeof ev.confirmedCid === "string" || ev.confirmedCid === null) {
+          currentConfirmedCid = ev.confirmedCid;
+        }
+        if (ev.pendingDraft !== undefined) {
+          currentPendingDraft = ev.pendingDraft;
+        }
         if (ev.status === "finished" || ev.status === "crashed" || ev.status === "interrupted" || ev.status === "disconnected") {
           handleTerminalStatus(ev);
         } else if (typeof ev.status === "string") {
           currentStatus = ev.status;
           if (statusEl) statusEl.textContent = ev.status;
+          syncHeaderState();
         }
         postToFrame({
           jsonrpc: "2.0",
@@ -767,6 +1116,9 @@ export function renderBrowserHostHtml(params: BrowserHostPageParams): string {
             eventSeq: typeof ev.eventSeq === "number" ? ev.eventSeq : 0,
             status: ev.status || currentStatus,
             revision: typeof ev.revision === "number" ? ev.revision : null,
+            confirmedCid: typeof ev.confirmedCid === "string" ? ev.confirmedCid : null,
+            dirty: Boolean(ev.dirty),
+            pendingDraft: ev.pendingDraft || null,
             targetBaseCid: typeof ev.targetBaseCid === "string" ? ev.targetBaseCid : null,
             saved: Boolean(ev.saved),
             outputCid: typeof ev.outputCid === "string" ? ev.outputCid : null,
@@ -868,7 +1220,8 @@ export function createDaemonBrowserHostHandler(
       subRoute !== "rpc" &&
       subRoute !== "status" &&
       subRoute !== "view" &&
-      subRoute !== "events"
+      subRoute !== "events" &&
+      subRoute !== "close"
     ) {
       writeText(response, 404, "Not Found");
       return true;
@@ -985,6 +1338,10 @@ export function createDaemonBrowserHostHandler(
         views: freshSnapshot.views,
         activeViewUri,
         viewFramePaths,
+        readOnly: freshSnapshot.readOnly,
+        confirmedCid: freshSnapshot.confirmedCid,
+        dirty: freshSnapshot.dirty,
+        pendingDraft: freshSnapshot.pendingDraft,
         prefersBorder,
         ...(freshSnapshot.saved !== undefined
           ? { saved: freshSnapshot.saved }
@@ -1113,6 +1470,10 @@ export function createDaemonBrowserHostHandler(
         sessionId: snapshot.sessionId,
         mode: snapshot.mode,
         status: snapshot.status,
+        readOnly: snapshot.readOnly,
+        confirmedCid: snapshot.confirmedCid,
+        dirty: snapshot.dirty,
+        pendingDraft: snapshot.pendingDraft,
         viewUri: snapshot.viewUri,
         preferredViewUri: snapshot.preferredViewUri,
         views: snapshot.views,
@@ -1121,6 +1482,58 @@ export function createDaemonBrowserHostHandler(
         error: snapshot.error ?? null,
         updatedAt: snapshot.updatedAt,
       });
+      return true;
+    }
+
+    // 2a. POST /ui/sessions/:sessionId/close (same-origin graceful close)
+    if (subRoute === "close") {
+      if (request.method !== "POST") {
+        writeText(response, 405, "Method Not Allowed", { allow: "POST" });
+        return true;
+      }
+      const hasOrigin = request.headers.origin !== undefined;
+      const hasRpcHeader = request.headers[UI_RPC_HEADER_NAME] === "1";
+      if (!hasOrigin && !hasRpcHeader) {
+        writeJson(response, 403, {
+          error: `Forbidden: missing Origin or ${UI_RPC_HEADER_NAME} header.`,
+        });
+        return true;
+      }
+      if (
+        cookieToken === undefined ||
+        !registry.verifySessionUiToken(sessionId, cookieToken)
+      ) {
+        writeJson(response, 401, {
+          error: "Unauthorized: invalid or missing UI session cookie.",
+        });
+        return true;
+      }
+      try {
+        const closed = await registry.closeSession({ sessionId });
+        writeJson(response, 200, {
+          sessionId: closed.sessionId,
+          status: closed.status,
+          saved: closed.saved,
+          outputCid: closed.outputCid,
+        });
+      } catch (cause) {
+        if (cause instanceof SessionRegistryError) {
+          const statusCode =
+            cause.code === "SESSION_NOT_FOUND"
+              ? 404
+              : cause.code === "VALIDATION_ERROR"
+                ? 400
+                : 409;
+          writeJson(response, statusCode, {
+            error: cause.message,
+            code: cause.code,
+          });
+        } else {
+          writeJson(response, 500, {
+            error: cause instanceof Error ? cause.message : String(cause),
+          });
+        }
+      }
       return true;
     }
 
@@ -1165,6 +1578,9 @@ export function createDaemonBrowserHostHandler(
         }
       }
 
+      const browserClientId = `browser:${randomBytes(8).toString("hex")}`;
+      registry.attachBrowserClient(sessionId, browserClientId);
+
       let closed = false;
       let keepalive: NodeJS.Timeout | undefined;
       let unsubscribe: (() => void) | undefined;
@@ -1177,6 +1593,7 @@ export function createDaemonBrowserHostHandler(
         }
         unsubscribe?.();
         unsubscribe = undefined;
+        void registry.detachBrowserClient(sessionId, browserClientId);
       };
 
       unsubscribe = registry.subscribeSessionEvents(sessionId, (ev) => {
@@ -1248,6 +1665,8 @@ export function createDaemonBrowserHostHandler(
       });
       return true;
     }
+
+    registry.touchSessionActivity(sessionId);
 
     let rawBody: string;
     try {

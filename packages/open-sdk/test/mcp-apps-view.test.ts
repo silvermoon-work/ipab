@@ -1,14 +1,18 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
+  bootEditorView,
   MCP_APPS_PROTOCOL_VERSION,
   McpAppRpcError,
   OPEN_SESSION_UPDATED_NOTIFICATION,
   connectMcpAppView,
   subscribeOpenSessionUpdates,
   type ConnectMcpAppViewOptions,
+  type EditorViewMount,
+  type EditorViewRuntime,
   type McpAppToolCallResult,
   type McpAppViewClient,
+  type OpenSessionViewState,
 } from "../src/mcp-apps/view.js";
 
 interface JsdomDocument {
@@ -669,6 +673,523 @@ describe(
       flatSub.unsubscribe();
       await vi.advanceTimersByTimeAsync(50);
       expect(onFlatUpdate).toHaveBeenCalledTimes(3);
+    });
+
+    it("triggers onRemoteUpdate when only pendingDraft transitions from non-null to null", async () => {
+      vi.useFakeTimers();
+      const harness = setupHostHarness();
+      const onRemoteUpdate = vi.fn();
+      const draftState: McpAppToolCallResult = {
+        content: [{ type: "text", text: "ok" }],
+        structuredContent: {
+          model: { count: 1 },
+          meta: {
+            revision: 0,
+            confirmedCid: "bafy-base",
+            dirty: false,
+            readOnly: false,
+            status: "open",
+            target: {
+              uri: "ipab://s/n",
+              baseCid: "bafy-base",
+              readOnly: false,
+            },
+            pendingDraft: null,
+          },
+        },
+      };
+      const callTool = vi.fn(() => Promise.resolve(draftState));
+      const mockClient = {
+        callTool,
+        closed: false,
+      };
+
+      const sub = subscribeOpenSessionUpdates(mockClient, {
+        initialRevision: 0,
+        initialTargetBaseCid: "bafy-base",
+        initialConfirmedCid: "bafy-base",
+        initialDirty: false,
+        initialPendingDraftCid: "bafy-draft-1",
+        initialEventSeq: 1,
+        debounceMs: 20,
+        onRemoteUpdate,
+      });
+
+      // Only pendingDraft changes from non-null to null; revision/targetBaseCid/confirmedCid/dirty are unchanged
+      harness.sendFromHost({
+        jsonrpc: "2.0",
+        method: OPEN_SESSION_UPDATED_NOTIFICATION,
+        params: {
+          sessionId: "s-draft",
+          eventSeq: 2,
+          status: "active",
+          revision: 0,
+          targetBaseCid: "bafy-base",
+          confirmedCid: "bafy-base",
+          dirty: false,
+          pendingDraft: null,
+        },
+      });
+
+      await vi.advanceTimersByTimeAsync(30);
+      expect(callTool).toHaveBeenCalledTimes(1);
+      expect(callTool).toHaveBeenCalledWith("session_state", {});
+      expect(onRemoteUpdate).toHaveBeenCalledTimes(1);
+      expect(onRemoteUpdate.mock.calls[0]?.[0]).toEqual(draftState);
+      expect(onRemoteUpdate.mock.calls[0]?.[1]).toMatchObject({
+        sessionId: "s-draft",
+        eventSeq: 2,
+        pendingDraft: null,
+      });
+
+      // Subsequent identical notification with pendingDraft: null should be deduplicated
+      harness.sendFromHost({
+        jsonrpc: "2.0",
+        method: OPEN_SESSION_UPDATED_NOTIFICATION,
+        params: {
+          sessionId: "s-draft",
+          eventSeq: 3,
+          status: "active",
+          revision: 0,
+          targetBaseCid: "bafy-base",
+          confirmedCid: "bafy-base",
+          dirty: false,
+          pendingDraft: null,
+        },
+      });
+
+      await vi.advanceTimersByTimeAsync(30);
+      expect(callTool).toHaveBeenCalledTimes(1);
+      expect(onRemoteUpdate).toHaveBeenCalledTimes(1);
+
+      sub.unsubscribe();
+    });
+  },
+);
+
+describe(
+  "TC-02: bootEditorView / EditorViewRuntime / EditorViewMount lifecycle",
+  { tags: ["unit"] },
+  () => {
+    it("completes handshake, loads session_state, mounts view, handles query/apply/remote updates/save/close, and cleans up on dispose", async () => {
+      interface TestModel {
+        readonly title: string;
+      }
+
+      let serverState: OpenSessionViewState<TestModel> = {
+        model: { title: "v0" },
+        meta: {
+          revision: 0,
+          confirmedCid: "cid-0",
+          dirty: false,
+          readOnly: false,
+          status: "open",
+          target: {
+            uri: "ipab://local/notes/a.note",
+            writable: true,
+            baseCid: "cid-0",
+          },
+          pendingDraft: null,
+        },
+      };
+
+      const sent: Record<string, unknown>[] = [];
+      function respondFromHost(data: unknown) {
+        domGlobals.window.dispatchEvent(
+          new domGlobals.MessageEvent("message", {
+            data,
+            source: domGlobals.window.parent,
+          }),
+        );
+      }
+
+      vi.spyOn(domGlobals.window.parent, "postMessage").mockImplementation(
+        (rawMessage: unknown) => {
+          const msg = rawMessage as Record<string, unknown>;
+          sent.push(msg);
+          const id = msg["id"];
+          const method = msg["method"];
+          if (method === "ui/initialize") {
+            queueMicrotask(() => {
+              respondFromHost({
+                jsonrpc: "2.0",
+                id,
+                result: {
+                  hostContext: { theme: "light" },
+                  hostCapabilities: {},
+                },
+              });
+            });
+            return;
+          }
+          if (method === "tools/call") {
+            const params = msg["params"] as {
+              name: string;
+              arguments?: Record<string, unknown>;
+            };
+            queueMicrotask(() => {
+              if (params.name === "session_state") {
+                respondFromHost({
+                  jsonrpc: "2.0",
+                  id,
+                  result: { structuredContent: serverState },
+                });
+              } else if (params.name === "read_summary") {
+                respondFromHost({
+                  jsonrpc: "2.0",
+                  id,
+                  result: {
+                    structuredContent: {
+                      summary: `Summary: ${serverState.model.title}`,
+                    },
+                  },
+                });
+              } else if (params.name === "set_title") {
+                const rawTitle = params.arguments?.["title"];
+                const title = typeof rawTitle === "string" ? rawTitle : "";
+                serverState = {
+                  model: { title },
+                  meta: {
+                    ...serverState.meta,
+                    revision: serverState.meta.revision + 1,
+                    dirty: true,
+                  },
+                };
+                respondFromHost({
+                  jsonrpc: "2.0",
+                  id,
+                  result: { structuredContent: serverState },
+                });
+              } else if (params.name === "save") {
+                serverState = {
+                  model: serverState.model,
+                  meta: {
+                    ...serverState.meta,
+                    confirmedCid: "cid-saved-1",
+                    dirty: false,
+                    target: serverState.meta.target
+                      ? { ...serverState.meta.target, baseCid: "cid-saved-1" }
+                      : null,
+                  },
+                };
+                respondFromHost({
+                  jsonrpc: "2.0",
+                  id,
+                  result: {
+                    isError: false,
+                    structuredContent: {
+                      status: "saved",
+                      bundleCid: "cid-saved-1",
+                      revision: serverState.meta.revision,
+                      uri: "ipab://local/notes/a.note",
+                    },
+                  },
+                });
+              } else if (params.name === "close") {
+                serverState = {
+                  model: serverState.model,
+                  meta: { ...serverState.meta, status: "closed" },
+                };
+                respondFromHost({
+                  jsonrpc: "2.0",
+                  id,
+                  result: {
+                    structuredContent: {
+                      status: "closed",
+                      bundleCid: serverState.meta.confirmedCid,
+                      revision: serverState.meta.revision,
+                    },
+                  },
+                });
+              }
+            });
+          }
+        },
+      );
+
+      const container = { textContent: "" };
+      const cleanupSpy = vi.fn();
+      const observedStates: OpenSessionViewState<TestModel>[] = [];
+      let capturedRuntime!: EditorViewRuntime<TestModel>;
+
+      const mount: EditorViewMount<TestModel, typeof container> = (
+        el,
+        runtime,
+      ) => {
+        capturedRuntime = runtime;
+        el.textContent = `${runtime.current.model.title}@${String(runtime.current.meta.revision)}`;
+        const unsub = runtime.subscribe((state) => {
+          observedStates.push(state);
+          el.textContent = `${state.model.title}@${String(state.meta.revision)}`;
+        });
+        return () => {
+          unsub();
+          cleanupSpy();
+        };
+      };
+
+      const handle = await bootEditorView<TestModel, typeof container>({
+        appInfo: { name: "note-view", version: "1.0.0" },
+        container,
+        mount,
+        debounceMs: 0,
+      });
+
+      // Step 2: initial state
+      expect(container.textContent).toBe("v0@0");
+      expect(capturedRuntime.current.meta).toMatchObject({
+        revision: 0,
+        confirmedCid: "cid-0",
+        dirty: false,
+        readOnly: false,
+        status: "open",
+        pendingDraft: null,
+      });
+
+      // Step 3: query
+      const summary = await capturedRuntime.query<{ summary: string }>(
+        "read_summary",
+        {},
+      );
+      expect(summary).toEqual({ summary: "Summary: v0" });
+      expect(capturedRuntime.current.meta.revision).toBe(0);
+
+      // Step 4: apply operator
+      const applied = await capturedRuntime.apply("set_title", { title: "v2" });
+      expect(applied.model.title).toBe("v2");
+      expect(applied.meta.revision).toBe(1);
+      expect(applied.meta.dirty).toBe(true);
+      expect(container.textContent).toBe("v2@1");
+
+      // Step 5: external remote update notification
+      serverState = {
+        model: { title: "v3-agent" },
+        meta: {
+          ...serverState.meta,
+          revision: 2,
+          dirty: true,
+        },
+      };
+      respondFromHost({
+        jsonrpc: "2.0",
+        method: OPEN_SESSION_UPDATED_NOTIFICATION,
+        params: {
+          sessionId: "s-view",
+          eventSeq: 1,
+          status: "active",
+          revision: 2,
+          targetBaseCid: "cid-0",
+        },
+      });
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      expect(capturedRuntime.current.model.title).toBe("v3-agent");
+      expect(capturedRuntime.current.meta.revision).toBe(2);
+      expect(container.textContent).toBe("v3-agent@2");
+
+      // Step 6: save and close
+      const saveRes = await capturedRuntime.save();
+      expect(saveRes).toEqual({
+        status: "saved",
+        bundleCid: "cid-saved-1",
+        revision: 2,
+        uri: "ipab://local/notes/a.note",
+      });
+      expect(capturedRuntime.current.meta.confirmedCid).toBe("cid-saved-1");
+      expect(capturedRuntime.current.meta.dirty).toBe(false);
+
+      await capturedRuntime.close();
+      expect(capturedRuntime.current.meta.status).toBe("closed");
+
+      // Step 7: dispose cleans up mount and stops listening
+      const countBeforeDispose = observedStates.length;
+      handle.dispose();
+      handle.dispose();
+      expect(cleanupSpy).toHaveBeenCalledTimes(1);
+
+      respondFromHost({
+        jsonrpc: "2.0",
+        method: OPEN_SESSION_UPDATED_NOTIFICATION,
+        params: {
+          sessionId: "s-view",
+          eventSeq: 2,
+          status: "active",
+          revision: 99,
+          targetBaseCid: "cid-saved-1",
+        },
+      });
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      expect(observedStates.length).toBe(countBeforeDispose);
+    });
+
+    it("handles bootEditorView error paths, conflict save, and remote session-ended notifications", async () => {
+      interface SimpleModel {
+        readonly v: number;
+      }
+      let mode: "ok" | "init-error" | "init-invalid" = "ok";
+
+      function respondFromHost(data: unknown) {
+        domGlobals.window.dispatchEvent(
+          new domGlobals.MessageEvent("message", {
+            data,
+            source: domGlobals.window.parent,
+          }),
+        );
+      }
+
+      vi.spyOn(domGlobals.window.parent, "postMessage").mockImplementation(
+        (rawMessage: unknown) => {
+          const msg = rawMessage as Record<string, unknown>;
+          const id = msg["id"];
+          const method = msg["method"];
+          if (method === "ui/initialize") {
+            queueMicrotask(() => {
+              respondFromHost({
+                jsonrpc: "2.0",
+                id,
+                result: { hostContext: {}, hostCapabilities: {} },
+              });
+            });
+            return;
+          }
+          if (method === "tools/call") {
+            const params = msg["params"] as { name: string };
+            queueMicrotask(() => {
+              if (params.name === "session_state") {
+                if (mode === "init-error") {
+                  respondFromHost({
+                    jsonrpc: "2.0",
+                    id,
+                    result: {
+                      isError: true,
+                      content: [{ type: "text", text: "init-boom" }],
+                    },
+                  });
+                } else if (mode === "init-invalid") {
+                  respondFromHost({
+                    jsonrpc: "2.0",
+                    id,
+                    result: { structuredContent: { wrong: true } },
+                  });
+                } else {
+                  respondFromHost({
+                    jsonrpc: "2.0",
+                    id,
+                    result: {
+                      content: [
+                        {
+                          type: "text",
+                          text: JSON.stringify({
+                            model: { v: 1 },
+                            meta: {
+                              revision: 0,
+                              confirmedCid: "cid-0",
+                              dirty: true,
+                              readOnly: false,
+                              status: "open",
+                              target: null,
+                              pendingDraft: null,
+                            },
+                          }),
+                        },
+                      ],
+                    },
+                  });
+                }
+              } else if (params.name === "fail_query") {
+                respondFromHost({
+                  jsonrpc: "2.0",
+                  id,
+                  result: {
+                    isError: true,
+                    content: [{ type: "text", text: "query-boom" }],
+                  },
+                });
+              } else if (params.name === "fail_op") {
+                respondFromHost({
+                  jsonrpc: "2.0",
+                  id,
+                  result: { isError: true, content: [] },
+                });
+              } else if (params.name === "save") {
+                respondFromHost({
+                  jsonrpc: "2.0",
+                  id,
+                  result: {
+                    isError: false,
+                    structuredContent: {
+                      status: "conflict",
+                      uri: "ipab://local/a",
+                      baseCid: "cid-0",
+                      localCid: "cid-1",
+                      remoteCid: "cid-r",
+                      revision: 0,
+                    },
+                  },
+                });
+              }
+            });
+          }
+        },
+      );
+
+      mode = "init-error";
+      await expect(
+        bootEditorView<SimpleModel>({
+          appInfo: { name: "v", version: "1.0.0" },
+          container: { textContent: "" },
+          mount: () => {},
+        }),
+      ).rejects.toThrow("init-boom");
+
+      mode = "init-invalid";
+      await expect(
+        bootEditorView<SimpleModel>({
+          appInfo: { name: "v", version: "1.0.0" },
+          container: { textContent: "" },
+          mount: () => {},
+        }),
+      ).rejects.toThrow("Invalid session_state");
+
+      mode = "ok";
+      await expect(
+        bootEditorView<SimpleModel>({
+          appInfo: { name: "v", version: "1.0.0" },
+          container: { textContent: "" },
+          mount: () => {
+            throw new Error("mount-boom");
+          },
+        }),
+      ).rejects.toThrow("mount-boom");
+
+      let rt!: EditorViewRuntime<SimpleModel>;
+      const handle = await bootEditorView<SimpleModel>({
+        appInfo: { name: "v", version: "1.0.0" },
+        container: { textContent: "" },
+        mount: (_el, runtime) => {
+          rt = runtime;
+        },
+      });
+      await expect(rt.query("fail_query")).rejects.toThrow("query-boom");
+      await expect(rt.apply("fail_op", {})).rejects.toThrow(
+        'Operator "fail_op"',
+      );
+      const conflict = await rt.save({ expectCid: "cid-0" });
+      expect(conflict.status).toBe("conflict");
+      expect(rt.current.meta.dirty).toBe(true);
+
+      respondFromHost({
+        jsonrpc: "2.0",
+        method: OPEN_SESSION_UPDATED_NOTIFICATION,
+        params: {
+          sessionId: "s-end",
+          eventSeq: 1,
+          status: "aborted",
+          revision: 0,
+          targetBaseCid: null,
+        },
+      });
+      expect(rt.current.meta.status).toBe("aborted");
+      handle.dispose();
     });
   },
 );

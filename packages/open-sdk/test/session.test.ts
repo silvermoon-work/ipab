@@ -1,34 +1,32 @@
-import { describe, expect, expectTypeOf, it, vi } from "vitest";
+﻿import { describe, expect, it, vi } from "vitest";
 import { z } from "zod";
-import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { encodeSchema, type BundleType } from "@ipab/bundle";
 import {
-  defineAction,
   defineEditor,
-  defineFormat,
-  defineModel,
-  defineOpenApp,
   supportedTypes,
-  type OpenAction,
+  type BundleCodec,
+  type EditorDefinition,
   type OpenFilePatch,
-  type OpenFormat,
 } from "../src/declarations.js";
 import {
   createOpenSession,
-  type OpenSession,
+  type OpenPendingDraft,
   type OpenStorage,
-  type SessionFor,
 } from "../src/session.js";
 
 const initialCid =
   "bafyreifualoac4ddlzl63jlfstz4xsq75cai5t6ywu3j3khhyukoccmybm";
-const modelParser = defineModel(
-  z.object({ count: z.number().int().min(0), label: z.string() }).strict(),
-);
-type Model = ReturnType<typeof modelParser.parse>;
-const initial: Model = { count: 0, label: "original" };
-const inputParser = z.object({ amount: z.number().int() }).strict();
-const type: BundleType = {
+const draftCidFixture =
+  "bafyreig6xv5w6b3p7v3y7b7e5p3s5u5v5w5x5y5z5a5b5c5d5e5f5g5h5i";
+
+const modelSchema = z
+  .object({ count: z.number().int().min(0), label: z.string() })
+  .strict();
+type CounterModel = z.infer<typeof modelSchema>;
+
+const initialModel: CounterModel = { count: 0, label: "original" };
+
+const counterType: BundleType = {
   contentType: "application/json",
   schema: {
     type: "object",
@@ -37,8 +35,10 @@ const type: BundleType = {
     additionalProperties: false,
   },
 };
-const bytes = (value: unknown) =>
+
+const toBytes = (value: unknown) =>
   new TextEncoder().encode(JSON.stringify(value));
+
 function deferred() {
   let resolve!: () => void;
   const promise = new Promise<void>((done) => {
@@ -46,788 +46,818 @@ function deferred() {
   });
   return { promise, resolve };
 }
-const increment = defineAction({
-  kind: "write",
-  model: modelParser,
-  input: inputParser,
-  output: modelParser,
-  run({ model, input }) {
-    model.count += input.amount;
-    return model;
-  },
-});
-const read = defineAction({
-  kind: "read",
-  model: modelParser,
-  input: z.object({}).strict(),
-  output: modelParser,
-  run: ({ model }) => model,
-});
-function formatFor(definition: BundleType = type) {
-  return defineFormat({
-    type: definition,
-    model: modelParser,
-    async load(bundle, options) {
+
+function makeCodec(
+  options: {
+    readonly type?: BundleType;
+    readonly writable?: boolean;
+    readonly save?: BundleCodec<CounterModel>["save"];
+  } = {},
+): BundleCodec<CounterModel> {
+  const codecType = options.type ?? counterType;
+  const base: BundleCodec<CounterModel> = {
+    type: codecType,
+    async load(bundle, ctx) {
       const reader = (
-        await bundle.readFile(bundle.manifest.entry, options)
+        await bundle.readFile(bundle.manifest.entry, ctx)
       ).getReader();
       try {
         const chunk = await reader.read();
         if (chunk.done) throw new Error("Missing entry");
-        return JSON.parse(new TextDecoder().decode(chunk.value)) as Model;
+        return JSON.parse(
+          new TextDecoder().decode(chunk.value),
+        ) as CounterModel;
       } finally {
         reader.releaseLock();
       }
     },
-    save(model, { bundle }) {
-      return { [bundle.manifest.entry]: bytes(model) };
-    },
-  });
+    ...(options.writable !== false
+      ? {
+          save:
+            options.save ??
+            ((model, { bundle }) => ({
+              [bundle.manifest.entry]: toBytes(model),
+            })),
+        }
+      : {}),
+  };
+  return base;
 }
-const jsonFormat = formatFor();
-async function fixture(
+
+async function createFixture(
   options: {
-    actions?: Record<string, OpenAction>;
-    format?: OpenFormat;
-    readOnly?: boolean;
-    signal?: AbortSignal;
-    value?: unknown;
+    readonly editor?: EditorDefinition<CounterModel>;
+    readonly readOnly?: boolean;
+    readonly signal?: AbortSignal;
+    readonly value?: unknown;
+    readonly pendingDraft?: OpenPendingDraft | null;
+    readonly draftValue?: CounterModel;
+    readonly withDraftHost?: boolean;
   } = {},
 ) {
-  const selectedFormat = options.format ?? jsonFormat;
-  const editor = defineEditor({
-    id: "counter",
-    model: modelParser,
-    formats: [selectedFormat as typeof jsonFormat],
-    actions: { increment, read, ...options.actions },
-  });
-  const app = defineOpenApp({ editors: [editor] });
-  const snapshots = new Map<string, Record<string, Uint8Array>>([
-    [
-      initialCid,
-      {
-        "entry.json": bytes(options.value ?? initial),
-        "asset.bin": new Uint8Array([0, 1, 255]),
+  const typeCid = (await encodeSchema(counterType)).cid.toString();
+  const editor =
+    options.editor ??
+    defineEditor({
+      name: "counter-editor",
+      version: "1.0.0",
+      model: modelSchema,
+      codecs: [makeCodec()],
+      queries: {
+        summary: {
+          description: "Read counter summary",
+          input: z.object({}).strict(),
+          execute: (model) => `${model.label}:${String(model.count)}`,
+        },
       },
-    ],
-  ]);
-  const paths: string[] = [];
-  const save = vi.fn<OpenStorage["save"]>(async ({ baseCid, files }) => {
-    const cid = (
-      await encodeSchema({
-        contentType: "application/json",
-        schema: { const: snapshots.size },
-      })
-    ).cid.toString();
-    snapshots.set(cid, { ...snapshots.get(baseCid), ...files });
-    return cid;
-  });
-  const checkpoint = vi.fn<OpenStorage["checkpoint"]>(() => Promise.resolve());
-  const submit = vi.fn<OpenStorage["submit"]>(() => Promise.resolve());
-  const open = vi.fn<OpenStorage["open"]>(async (cid) => {
-    const files = snapshots.get(cid);
-    if (!files) throw new Error("Missing Bundle");
-    return {
-      cid,
-      type: selectedFormat.type,
-      typeCid: (await encodeSchema(selectedFormat.type)).cid.toString(),
-      manifest: {
-        title: "Counter",
-        description: "",
-        entry: "entry.json",
-        type: ".bundle-type.yaml",
-      },
-      files: Object.keys(files),
-      readFile(path) {
-        paths.push(path);
-        const value = files[path];
-        if (!value) return Promise.reject(new Error("Missing file"));
-        return Promise.resolve(
-          new ReadableStream<Uint8Array>({
-            start(controller) {
-              controller.enqueue(new Uint8Array(value));
-              controller.close();
-            },
+      operators: {
+        increment: {
+          description: "Increment counter",
+          input: z.object({ amount: z.number().int() }).strict(),
+          apply: (prev, input) => ({
+            ...prev,
+            count: prev.count + input.amount,
           }),
-        );
+        },
+        rename: {
+          description: "Rename label",
+          input: z.object({ label: z.string() }).strict(),
+          apply: (prev, input) => ({
+            ...prev,
+            label: input.label,
+          }),
+        },
+        bad_output: {
+          description: "Return invalid model",
+          input: z.object({}).strict(),
+          apply: () => ({ count: -5, label: "bad" }),
+        },
       },
-    };
-  });
-  const storage: OpenStorage = { open, save, checkpoint, submit };
+    });
+
+  const bundles = new Map<string, Uint8Array>([
+    [initialCid, toBytes(options.value ?? initialModel)],
+  ]);
+  if (options.pendingDraft) {
+    bundles.set(
+      options.pendingDraft.draftCid,
+      toBytes(options.draftValue ?? { count: 42, label: "from-draft" }),
+    );
+  }
+  let derivedSeq = 0;
+
+  const save = vi.fn(
+    ({
+      files,
+    }: {
+      readonly baseCid: string;
+      readonly files: OpenFilePatch;
+    }) => {
+      const nextCid = `bafy-derived-${String(++derivedSeq)}`;
+      bundles.set(nextCid, files["entry.json"]!);
+      return Promise.resolve(nextCid);
+    },
+  );
+  const submit = vi.fn<OpenStorage["submit"]>(async () => {});
+  const saveOpenDraft = vi.fn<NonNullable<OpenStorage["saveOpenDraft"]>>(() =>
+    Promise.resolve({
+      status: "saved" as const,
+      draftPath: "ipab://local/.ipab/drafts/cids/test",
+    }),
+  );
+  const clearOpenDraft = vi.fn(async () => {});
+
+  const storage: OpenStorage = {
+    open(bundleCid) {
+      const data = bundles.get(bundleCid);
+      if (!data) {
+        return Promise.reject(new Error(`Missing bundle: ${bundleCid}`));
+      }
+      return Promise.resolve({
+        cid: bundleCid,
+        typeCid,
+        type: counterType,
+        manifest: {
+          title: "Counter",
+          description: "",
+          entry: "entry.json",
+          type: "type.json",
+        },
+        files: [".bundle.yaml", "type.json", "entry.json"],
+        readFile(path) {
+          if (path !== "entry.json") {
+            return Promise.reject(new Error(`Missing file: ${path}`));
+          }
+          return Promise.resolve(ReadableStream.from([data]));
+        },
+      });
+    },
+    save,
+    submit,
+    ...(options.pendingDraft !== undefined
+      ? { getOpenDraft: () => Promise.resolve(options.pendingDraft ?? null) }
+      : {}),
+    ...(options.withDraftHost ? { saveOpenDraft, clearOpenDraft } : {}),
+  };
+
   const session = await createOpenSession({
-    app,
+    editor,
     bundleCid: initialCid,
     storage,
     ...(options.readOnly !== undefined ? { readOnly: options.readOnly } : {}),
     ...(options.signal ? { signal: options.signal } : {}),
   });
+
   return {
-    session: session as OpenSession<
-      Model,
-      typeof editor.actions & Record<string, OpenAction>
-    >,
-    app,
     editor,
     storage,
-    open,
+    session,
     save,
-    checkpoint,
     submit,
-    snapshots,
-    paths,
+    saveOpenDraft,
+    clearOpenDraft,
+    bundles,
   };
 }
 
-describe("Open declarations", { tags: ["unit"] }, () => {
-  it("preserves typed editor MCP factory while erasing heterogeneous runtime models", async () => {
-    const f = await fixture();
-    const server = new McpServer({ name: "counter", version: "1" });
-    const mcp = vi.fn(
-      (session: OpenSession<Model, { increment: typeof increment }>) => {
-        expectTypeOf(session.model.count).toEqualTypeOf<number>();
-        expect(session.model).toEqual(initial);
-        return server;
-      },
-    );
+describe("defineEditor and supportedTypes", { tags: ["unit"] }, () => {
+  it("validates declarations and derives unique exact Schema CIDs", async () => {
+    const codecA = makeCodec({ type: counterType });
+    const codecB = makeCodec({ type: { contentType: "text/plain" } });
     const editor = defineEditor({
-      id: "interfaces",
-      model: modelParser,
-      formats: [jsonFormat],
-      actions: { increment },
-      mcp,
-    });
-    expect(editor.mcp!(f.session)).toBe(server);
-    expect(mcp).toHaveBeenCalledExactlyOnceWith(f.session);
-    await server.close();
-    await f.session.close();
-  });
-  it("derives exact identities from MIME plus full type, distinguishing absent schema and true", async () => {
-    const formats = [
-      formatFor({ contentType: "text/plain" }),
-      formatFor({ contentType: "text/plain", schema: true }),
-      formatFor({ contentType: "text/markdown" }),
-    ];
-    const app = defineOpenApp({
-      editors: [
-        defineEditor({ id: "text", model: modelParser, formats, actions: {} }),
+      name: "multi-codec",
+      version: "1.0.0",
+      model: modelSchema,
+      codecs: [codecA, codecB],
+      views: [
+        {
+          name: "main",
+          resourceUri: "ui://multi/main",
+          entry: "resources/mcp/main.html",
+        },
       ],
+      queries: {
+        show: {
+          description: "Show",
+          input: z.object({}).strict(),
+          viewUri: "ui://multi/main",
+          execute: (m) => m,
+        },
+      },
     });
-    const types = await supportedTypes(app);
-    expect(new Set(types.map((item) => item.typeCid)).size).toBe(3);
-    for (let index = 0; index < formats.length; index++)
-      expect(types[index]?.typeCid).toBe(
-        (await encodeSchema(formats[index]!.type)).cid.toString(),
+
+    const types = await supportedTypes(editor);
+    expect(types).toHaveLength(2);
+    expect(types[0]!.typeCid).not.toBe(types[1]!.typeCid);
+
+    // Duplicate exact type across codecs is rejected
+    const dupEditor = defineEditor({
+      name: "dup",
+      version: "1.0.0",
+      model: modelSchema,
+      codecs: [codecA, makeCodec({ type: counterType })],
+    });
+    await expect(supportedTypes(dupEditor)).rejects.toThrow(
+      "Duplicate exact type",
+    );
+
+    // Validation errors
+    expect(() =>
+      defineEditor({
+        name: " ",
+        version: "1.0.0",
+        model: modelSchema,
+        codecs: [codecA],
+      }),
+    ).toThrow("Editor name must not be empty");
+
+    expect(() =>
+      defineEditor({
+        name: "x",
+        version: "",
+        model: modelSchema,
+        codecs: [codecA],
+      }),
+    ).toThrow("Editor version must not be empty");
+
+    expect(() =>
+      defineEditor({
+        name: "x",
+        version: "1.0.0",
+        model: modelSchema,
+        codecs: [codecA],
+        queries: {
+          save: {
+            description: "reserved",
+            input: z.object({}),
+            execute: (m) => m,
+          },
+        },
+      }),
+    ).toThrow("reserved");
+
+    expect(() =>
+      defineEditor({
+        name: "x",
+        version: "1.0.0",
+        model: modelSchema,
+        codecs: [codecA],
+        queries: {
+          dup_tool: {
+            description: "q",
+            input: z.object({}),
+            execute: (m) => m,
+          },
+        },
+        operators: {
+          dup_tool: {
+            description: "op",
+            input: z.object({}),
+            apply: (m) => m,
+          },
+        },
+      }),
+    ).toThrow("collides");
+
+    expect(() =>
+      defineEditor({
+        name: "x",
+        version: "1.0.0",
+        model: modelSchema,
+        codecs: [codecA],
+        queries: {
+          q: {
+            description: "q",
+            input: z.object({}),
+            viewUri: "ui://missing/view",
+            execute: (m) => m,
+          },
+        },
+      }),
+    ).toThrow("undeclared viewUri");
+
+    // View & operator validation edge cases
+    expect(() =>
+      defineEditor({
+        name: "x",
+        version: "1.0.0",
+        model: modelSchema,
+        codecs: [codecA],
+        views: [{ name: " ", resourceUri: "ui://a/b", entry: "a.html" }],
+      }),
+    ).toThrow("view name");
+
+    expect(() =>
+      defineEditor({
+        name: "x",
+        version: "1.0.0",
+        model: modelSchema,
+        codecs: [codecA],
+        views: [{ name: "v", resourceUri: "ui://a/b", entry: " " }],
+      }),
+    ).toThrow("entry");
+
+    expect(() =>
+      defineEditor({
+        name: "x",
+        version: "1.0.0",
+        model: modelSchema,
+        codecs: [codecA],
+        views: [
+          {
+            name: "v",
+            resourceUri: "https://bad" as `ui://${string}`,
+            entry: "a.html",
+          },
+        ],
+      }),
+    ).toThrow('must start with "ui://"');
+
+    expect(() =>
+      defineEditor({
+        name: "x",
+        version: "1.0.0",
+        model: modelSchema,
+        codecs: [codecA],
+        views: [{ name: "v", resourceUri: "ui://bad uri", entry: "a.html" }],
+      }),
+    ).toThrow("whitespace");
+
+    expect(() =>
+      defineEditor({
+        name: "x",
+        version: "1.0.0",
+        model: modelSchema,
+        codecs: [codecA],
+        views: [{ name: "v", resourceUri: "ui:///slash", entry: "a.html" }],
+      }),
+    ).toThrow("host/path");
+
+    expect(() =>
+      defineEditor({
+        name: "x",
+        version: "1.0.0",
+        model: modelSchema,
+        codecs: [codecA],
+        views: [
+          { name: "v1", resourceUri: "ui://a/1", entry: "a.html" },
+          { name: "v1", resourceUri: "ui://a/2", entry: "b.html" },
+        ],
+      }),
+    ).toThrow("Duplicate editor view name");
+
+    expect(() =>
+      defineEditor({
+        name: "x",
+        version: "1.0.0",
+        model: modelSchema,
+        codecs: [codecA],
+        views: [
+          { name: "v1", resourceUri: "ui://a/1", entry: "a.html" },
+          { name: "v2", resourceUri: "ui://a/1", entry: "b.html" },
+        ],
+      }),
+    ).toThrow("Duplicate editor view resourceUri");
+
+    expect(() =>
+      defineEditor({
+        name: "x",
+        version: "1.0.0",
+        model: modelSchema,
+        codecs: [codecA],
+        queries: {
+          " ": { description: "q", input: z.object({}), execute: (m) => m },
+        },
+      }),
+    ).toThrow("query name");
+
+    expect(() =>
+      defineEditor({
+        name: "x",
+        version: "1.0.0",
+        model: modelSchema,
+        codecs: [codecA],
+        operators: {
+          " ": { description: "o", input: z.object({}), apply: (m) => m },
+        },
+      }),
+    ).toThrow("operator name");
+
+    expect(() =>
+      defineEditor({
+        name: "x",
+        version: "1.0.0",
+        model: modelSchema,
+        codecs: [codecA],
+        operators: {
+          close: { description: "o", input: z.object({}), apply: (m) => m },
+        },
+      }),
+    ).toThrow("reserved");
+  });
+});
+
+describe(
+  "OpenSession state machine (TC-01, TC-04, TC-05)",
+  { tags: ["unit"] },
+  () => {
+    it("runs queries on isolated copies, linearizes concurrent operators, and rolls back invalid outputs", async () => {
+      const gate = deferred();
+      const order: string[] = [];
+      const editor = defineEditor({
+        name: "serial-test",
+        version: "1.0.0",
+        model: modelSchema,
+        codecs: [makeCodec()],
+        queries: {
+          peek: {
+            description: "Peek",
+            input: z.object({}).strict(),
+            execute: (model) => {
+              (model as CounterModel).count = 999;
+              return { seen: model.count };
+            },
+          },
+        },
+        operators: {
+          slow_add: {
+            description: "Slow add",
+            input: z.object({ amount: z.number().int() }).strict(),
+            apply: async (prev, input) => {
+              order.push(`start:${String(input.amount)}`);
+              await gate.promise;
+              order.push(`end:${String(input.amount)}`);
+              return { ...prev, count: prev.count + input.amount };
+            },
+          },
+          fast_add: {
+            description: "Fast add",
+            input: z.object({ amount: z.number().int() }).strict(),
+            apply: (prev, input) => {
+              order.push(`fast:${String(input.amount)}`);
+              return { ...prev, count: prev.count + input.amount };
+            },
+          },
+          invalid: {
+            description: "Invalid",
+            input: z.object({}).strict(),
+            apply: () => ({ count: -1, label: "bad" }),
+          },
+        },
+      });
+
+      const { session, save } = await createFixture({ editor });
+      expect(session.state().meta).toEqual({
+        revision: 0,
+        confirmedCid: initialCid,
+        dirty: false,
+        readOnly: false,
+        status: "open",
+        target: null,
+        pendingDraft: null,
+      });
+
+      // Query does not mutate model or revision
+      const peeked = await session.query("peek", {});
+      expect(peeked).toEqual({ seen: 999 });
+      expect(session.model.count).toBe(0);
+      expect(session.revision).toBe(0);
+      expect(session.dirty).toBe(false);
+
+      // Concurrent operators execute serially
+      const p1 = session.apply("slow_add", { amount: 2 });
+      const p2 = session.apply("fast_add", { amount: 3 });
+      gate.resolve();
+      const [s1, s2] = await Promise.all([p1, p2]);
+      expect(order).toEqual(["start:2", "end:2", "fast:3"]);
+      expect(s1.meta.revision).toBe(1);
+      expect(s2.meta.revision).toBe(2);
+      expect(s2.model.count).toBe(5);
+      expect(s2.meta.dirty).toBe(true);
+      expect(save).not.toHaveBeenCalled();
+
+      // Invalid operator output is rejected and leaves state intact
+      await expect(session.apply("invalid", {})).rejects.toThrow();
+      expect(session.model.count).toBe(5);
+      expect(session.revision).toBe(2);
+    });
+
+    it("enforces read-only codec restrictions", async () => {
+      const roEditor = defineEditor({
+        name: "ro-editor",
+        version: "1.0.0",
+        model: modelSchema,
+        codecs: [makeCodec({ writable: false })],
+        queries: {
+          summary: {
+            description: "Summary",
+            input: z.object({}).strict(),
+            execute: (m) => m.label,
+          },
+        },
+        operators: {
+          increment: {
+            description: "Inc",
+            input: z.object({ amount: z.number().int() }).strict(),
+            apply: (prev, input) => ({
+              ...prev,
+              count: prev.count + input.amount,
+            }),
+          },
+        },
+      });
+
+      const { session } = await createFixture({ editor: roEditor });
+      expect(session.readOnly).toBe(true);
+      expect(await session.query("summary", {})).toBe("original");
+      await expect(session.apply("increment", { amount: 1 })).rejects.toThrow(
+        "Read-only",
       );
-  });
+      await expect(session.save()).rejects.toThrow("Read-only");
+    });
 
-  it("rejects duplicate editor IDs and duplicate exact types within and across editors", async () => {
-    const editor = defineEditor({
-      id: "a",
-      model: modelParser,
-      formats: [jsonFormat],
-      actions: {},
-    });
-    expect(() => defineOpenApp({ editors: [] })).toThrow("at least one");
-    expect(() => defineOpenApp({ editors: [editor, editor] })).toThrow(
-      "Duplicate editor",
-    );
-    expect(() =>
-      defineEditor({
-        id: " ",
-        model: modelParser,
-        formats: [jsonFormat],
-        actions: {},
-      }),
-    ).toThrow("empty");
-    expect(() =>
-      defineEditor({ id: "a", model: modelParser, formats: [], actions: {} }),
-    ).toThrow("at least one");
-    const other = defineEditor({
-      id: "b",
-      model: modelParser,
-      formats: [formatFor(structuredClone(type))],
-      actions: {},
-    });
-    await expect(
-      supportedTypes(defineOpenApp({ editors: [editor, other] })),
-    ).rejects.toThrow("Duplicate exact type");
-    const duplicate = defineEditor({
-      id: "duplicate",
-      model: modelParser,
-      formats: [jsonFormat, jsonFormat],
-      actions: {},
-    });
-    await expect(
-      supportedTypes(defineOpenApp({ editors: [duplicate] })),
-    ).rejects.toThrow("Duplicate exact type");
-  });
-
-  it("requires one identical model parser for every format and action", () => {
-    const otherParser = z.object({ count: z.number(), label: z.string() });
-    const other = defineFormat({
-      type,
-      model: otherParser,
-      load: () => initial,
-    });
-    expect(() =>
-      defineEditor({
-        id: "bad",
-        model: modelParser,
-        formats: [other],
-        actions: {},
-      }),
-    ).toThrow("same model parser");
-    const otherAction = defineAction({
-      kind: "read",
-      model: otherParser,
-      input: z.unknown(),
-      output: z.unknown(),
-      run: () => null,
-    });
-    expect(() =>
-      defineEditor({
-        id: "bad",
-        model: modelParser,
-        formats: [jsonFormat],
-        actions: { otherAction },
-      }),
-    ).toThrow("same model parser");
-  });
-
-  it("keeps heterogeneous editor action argument/output types without any", () => {
-    const text = defineModel(z.object({ text: z.string() }));
-    const textFormat = defineFormat({
-      type: { contentType: "text/plain" },
-      model: text,
-      load: () => ({ text: "" }),
-    });
-    const textAction = defineAction({
-      kind: "read",
-      model: text,
-      input: z.string(),
-      output: z.string(),
-      run: ({ input }) => input,
-    });
-    const counter = defineEditor({
-      id: "counter",
-      model: modelParser,
-      formats: [jsonFormat],
-      actions: { increment },
-    });
-    const textEditor = defineEditor({
-      id: "text",
-      model: text,
-      formats: [textFormat],
-      actions: { text: textAction },
-    });
-    const app = defineOpenApp({ editors: [counter, textEditor] });
-    expect(app.editors).toHaveLength(2);
-    function check(session: SessionFor<typeof app>) {
-      expectTypeOf(session.invoke("increment", { amount: 1 })).toEqualTypeOf<
-        Promise<Model>
-      >();
-      expectTypeOf(session.invoke("text", "value")).toEqualTypeOf<
-        Promise<string>
-      >();
-      // @ts-expect-error unknown action names are rejected at compile time
-      void session.invoke("missing", {});
-      // @ts-expect-error action-specific input types are retained
-      void session.invoke("text", 42);
-    }
-    expect(check).toBeTypeOf("function");
-  });
-});
-
-describe("Open session", { tags: ["mock"] }, () => {
-  it("loads lazily and validates the loaded model and exact input type", async () => {
-    const f = await fixture();
-    expect(f.paths).toEqual(["entry.json"]);
-    expect(f.session.model).toEqual(initial);
-    expect(f.session.bundle.manifest.entry).toBe("entry.json");
-    const exposedType = f.session.bundle.type;
-    Reflect.set(exposedType, "contentType", "image/png");
-    expect(f.session.bundle.type).toEqual(type);
-    await expect(
-      fixture({ value: { count: "wrong", label: "x" } }),
-    ).rejects.toThrow();
-    const bundle = await f.storage.open(initialCid, {});
-    await expect(
-      createOpenSession({
-        app: f.app,
-        bundleCid: initialCid,
-        storage: {
-          ...f.storage,
-          open: () => Promise.resolve({ ...bundle, cid: "other" }),
-        },
-      }),
-    ).rejects.toThrow("different input");
-    await expect(
-      createOpenSession({
-        app: f.app,
-        bundleCid: initialCid,
-        storage: {
-          ...f.storage,
-          open: () => Promise.resolve({ ...bundle, typeCid: "wrong" }),
-        },
-      }),
-    ).rejects.toThrow("full definition");
-    const unknownType = { contentType: "image/png" };
-    await expect(
-      createOpenSession({
-        app: f.app,
-        bundleCid: initialCid,
-        storage: {
-          ...f.storage,
-          open: async () => ({
-            ...bundle,
-            type: unknownType,
-            typeCid: (await encodeSchema(unknownType)).cid.toString(),
-          }),
-        },
-      }),
-    ).rejects.toThrow("Unsupported exact type");
-  });
-
-  it("clones inputs, drafts, outputs, model getters and per-subscriber snapshots", async () => {
-    const f = await fixture();
-    const first = vi.fn((snapshot: { model: Model; revision: number }) => {
-      snapshot.model.count = 999;
-      throw new Error("bad observer");
-    });
-    const seen: number[] = [];
-    const unsubscribe = f.session.subscribe(first);
-    f.session.subscribe((snapshot) => seen.push(snapshot.model.count));
-    const input = { amount: 1 };
-    const running = f.session.invoke("increment", input);
-    input.amount = 100;
-    const output = await running;
-    output.count = 888;
-    f.session.model.count = 777;
-    f.session.snapshot().model.count = 666;
-    expect(f.session.model.count).toBe(1);
-    expect(f.session.revision).toBe(1);
-    expect(seen).toEqual([1]);
-    unsubscribe();
-    await f.session.invoke("increment", { amount: 1 });
-    expect(first).toHaveBeenCalledTimes(1);
-    expect(seen).toEqual([1, 2]);
-  });
-
-  it("isolates read mutations and atomically rejects failed actions, invalid outputs and invalid model drafts", async () => {
-    let captured: Model | undefined;
-    const badRead = defineAction({
-      kind: "read",
-      model: modelParser,
-      input: z.unknown(),
-      output: modelParser,
-      run: ({ model }) => {
-        model.count = 123;
-        return model;
-      },
-    });
-    const failed = defineAction({
-      kind: "write",
-      model: modelParser,
-      input: z.unknown(),
-      output: modelParser,
-      run: ({ model }) => {
-        model.count = 4;
-        throw new Error("action failed");
-      },
-    });
-    const badOutput = defineAction({
-      kind: "write",
-      model: modelParser,
-      input: z.unknown(),
-      output: z.number().min(0),
-      run: ({ model }) => {
-        model.count = 5;
-        return -1;
-      },
-    });
-    const capture = defineAction({
-      kind: "write",
-      model: modelParser,
-      input: z.unknown(),
-      output: modelParser,
-      run: ({ model }) => {
-        captured = model;
-        model.count = 6;
-        return model;
-      },
-    });
-    const badDraft = defineAction({
-      kind: "write",
-      model: modelParser,
-      input: z.unknown(),
-      output: z.boolean(),
-      run({ model }) {
-        model.count = -1;
-        return true;
-      },
-    });
-    const f = await fixture({
-      actions: { badRead, failed, badOutput, badDraft, capture },
-    });
-    expect(await f.session.invoke("badRead", {})).toEqual({
-      count: 123,
-      label: "original",
-    });
-    expect(f.session.model).toEqual(initial);
-    await expect(f.session.invoke("failed", {})).rejects.toThrow(
-      "action failed",
-    );
-    await expect(f.session.invoke("badOutput", {})).rejects.toThrow();
-    await expect(f.session.invoke("badDraft", {})).rejects.toThrow();
-    await expect(
-      f.session.invoke("increment", { amount: -1 }),
-    ).rejects.toThrow();
-    await expect(
-      (f.session as OpenSession).invoke("increment", { amount: "bad" }),
-    ).rejects.toThrow();
-    await expect(
-      (f.session as OpenSession).invoke("toString", {}),
-    ).rejects.toThrow("Unknown action");
-    expect(f.session.revision).toBe(0);
-    await f.session.invoke("capture", {});
-    captured!.count = 999;
-    expect(f.session.model.count).toBe(6);
-    await f.session.invoke("increment", { amount: 0 });
-    expect(f.session.revision).toBe(1);
-  });
-
-  it("executes accepted writes in order and saves a consistent queued revision", async () => {
-    const entered = deferred();
-    const release = deferred();
-    const slow = defineAction({
-      kind: "write",
-      model: modelParser,
-      input: z.unknown(),
-      output: modelParser,
-      async run({ model }) {
-        entered.resolve();
-        await release.promise;
-        model.count++;
-        return model;
-      },
-    });
-    const f = await fixture({ actions: { slow } });
-    const first = f.session.invoke("slow", {});
-    await entered.promise;
-    const saved = f.session.save();
-    const second = f.session.invoke("increment", { amount: 2 });
-    release.resolve();
-    await first;
-    const result = await saved;
-    expect(result.revision).toBe(1);
-    expect(
-      JSON.parse(
-        new TextDecoder().decode(
-          f.snapshots.get(result.bundleCid)?.["entry.json"],
-        ),
-      ) as unknown,
-    ).toEqual({ count: 1, label: "original" });
-    await second;
-    expect(f.session.model.count).toBe(3);
-    expect(f.session.revision).toBe(2);
-    expect(f.save).toHaveBeenCalledTimes(1);
-    expect(f.snapshots.get(result.bundleCid)?.["asset.bin"]).toEqual(
-      new Uint8Array([0, 1, 255]),
-    );
-  });
-
-  it("rejects writes for explicit read-only sessions and formats without serializers", async () => {
-    for (const f of [
-      await fixture({ readOnly: true }),
-      await fixture({
-        format: defineFormat({ type, model: modelParser, load: () => initial }),
-      }),
-    ]) {
-      expect(f.session.readOnly).toBe(true);
-      await expect(
-        f.session.invoke("increment", { amount: 1 }),
-      ).rejects.toThrow("Read-only");
-      expect(await f.session.invoke("read", {})).toEqual(initial);
-      expect(await f.session.save()).toEqual({
+    it("TC-05: close() submits confirmedCid without implicitly serializing dirty edits", async () => {
+      // Sub-case A: never saved, no edits
+      const fixA = await createFixture();
+      const outcomeA = await fixA.session.close();
+      expect(outcomeA).toEqual({
+        status: "closed",
         bundleCid: initialCid,
         revision: 0,
       });
-      expect(await f.session.finish()).toEqual({
-        status: "finished",
+      expect(fixA.submit).toHaveBeenCalledTimes(1);
+      expect(fixA.submit.mock.calls[0]?.[0]).toBe(initialCid);
+      expect(fixA.save).not.toHaveBeenCalled();
+
+      // Sub-case B: never saved, dirty edits -> submits inputCid without calling codec.save/deriveBundle
+      const fixB = await createFixture();
+      await fixB.session.apply("increment", { amount: 1 });
+      await fixB.session.apply("increment", { amount: 2 });
+      expect(fixB.session.dirty).toBe(true);
+      const outcomeB = await fixB.session.close();
+      expect(outcomeB).toEqual({
+        status: "closed",
         bundleCid: initialCid,
-        revision: 0,
+        revision: 2,
       });
-      expect(f.save).not.toHaveBeenCalled();
-    }
-  });
+      expect(fixB.save).not.toHaveBeenCalled();
+      expect(fixB.submit).toHaveBeenCalledTimes(1);
+      expect(fixB.submit.mock.calls[0]?.[0]).toBe(initialCid);
 
-  it("returns identity for unchanged and reverted models, caches successful saves, and confirms retention", async () => {
-    const f = await fixture();
-    expect(await f.session.checkpoint()).toEqual({
-      bundleCid: initialCid,
-      revision: 0,
+      // Sub-case C: multiple saves then dirty edit -> submits last confirmedCid
+      const fixC = await createFixture();
+      await fixC.session.apply("increment", { amount: 1 });
+      const cp1 = await fixC.session.save();
+      expect(cp1.status).toBe("saved");
+      await fixC.session.apply("increment", { amount: 1 });
+      const cp2 = await fixC.session.save();
+      expect(cp2.status).toBe("saved");
+      if (cp2.status !== "saved") throw new Error("expected saved");
+      await fixC.session.apply("increment", { amount: 1 });
+      expect(fixC.session.dirty).toBe(true);
+      const outcomeC = await fixC.session.close();
+      expect(outcomeC).toEqual({
+        status: "closed",
+        bundleCid: cp2.bundleCid,
+        revision: 3,
+      });
+      expect(fixC.submit).toHaveBeenCalledTimes(1);
+      expect(fixC.submit.mock.calls[0]?.[0]).toBe(cp2.bundleCid);
     });
-    expect(f.checkpoint).toHaveBeenCalledWith(
-      initialCid,
-      expect.objectContaining({ revision: 0 }),
-    );
-    expect(f.save).not.toHaveBeenCalled();
-    await f.session.invoke("increment", { amount: 1 });
-    const saved = await f.session.save();
-    expect(await f.session.save()).toEqual(saved);
-    expect(f.save).toHaveBeenCalledTimes(1);
-    await f.session.invoke("increment", { amount: -1 });
-    expect(await f.session.save()).toEqual({
-      bundleCid: initialCid,
-      revision: 2,
-    });
-    expect(f.save).toHaveBeenCalledTimes(1);
-    f.checkpoint.mockRejectedValueOnce(new Error("retention failed"));
-    await expect(f.session.checkpoint()).rejects.toThrow("retention failed");
-    expect(await f.session.checkpoint()).toEqual({
-      bundleCid: initialCid,
-      revision: 2,
-    });
-  });
 
-  it("keeps working state after failed save and retries rather than caching failure", async () => {
-    const f = await fixture();
-    await f.session.invoke("increment", { amount: 1 });
-    f.save.mockRejectedValueOnce(new Error("disk full"));
-    await expect(f.session.save()).rejects.toThrow("disk full");
-    expect(f.session.model.count).toBe(1);
-    expect(f.session.revision).toBe(1);
-    expect((await f.session.save()).bundleCid).not.toBe(initialCid);
-    expect(f.save).toHaveBeenCalledTimes(2);
-  });
+    it("supports internal suspendAndClose (dirty draft export), restoreDraft, and discardDraft", async () => {
+      // 1. suspendAndClose on dirty session exports draft and still submits confirmedCid
+      const fix1 = await createFixture({ withDraftHost: true });
+      await fix1.session.apply("increment", { amount: 5 });
+      const outcome = await fix1.session.suspendAndClose();
+      expect(outcome).toEqual({
+        status: "closed",
+        bundleCid: initialCid,
+        revision: 1,
+      });
+      expect(fix1.saveOpenDraft).toHaveBeenCalledTimes(1);
+      expect(fix1.saveOpenDraft.mock.calls[0]?.[0]).toMatchObject({
+        baseCid: initialCid,
+        draftCid: "bafy-derived-1",
+        revision: 1,
+      });
+      expect(fix1.submit).toHaveBeenCalledTimes(1);
+      expect(fix1.submit.mock.calls[0]?.[0]).toBe(initialCid);
 
-  it("rejects migration, metadata edits and lossy serialization without losing working changes", async () => {
-    const lossy = defineFormat({
-      type,
-      model: modelParser,
-      load: async (bundle, options) =>
-        modelParser.parse(await jsonFormat.load(bundle, options)),
-      save(model, { bundle }) {
-        return {
-          [bundle.manifest.entry]: bytes({ ...model, label: "original" }),
-        };
-      },
-    });
-    const setLabel = defineAction({
-      kind: "write",
-      model: modelParser,
-      input: z.string(),
-      output: modelParser,
-      run({ model, input }) {
-        model.label = input;
-        return model;
-      },
-    });
-    const f = await fixture({ format: lossy, actions: { setLabel } });
-    await expect(f.session.save({ format: "other" })).rejects.toThrow(
-      "migration",
-    );
-    await f.session.invoke("setLabel", "changed");
-    await expect(f.session.finish()).rejects.toThrow("cannot preserve");
-    expect(f.session.status).toBe("open");
-    expect(f.session.model.label).toBe("changed");
-    expect(f.submit).not.toHaveBeenCalled();
-    await f.session.invoke("setLabel", "original");
-    expect(await f.session.finish()).toEqual({
-      status: "finished",
-      bundleCid: initialCid,
-      revision: 2,
-    });
-    for (const path of [".bundle.yaml", ".bundle-type.yaml", "../escape"]) {
-      const malicious = {
-        ...jsonFormat,
-        save: () => Promise.resolve({ [path]: bytes("bad") }),
+      // 2. suspendAndClose on clean session does NOT export draft
+      const fix2 = await createFixture({ withDraftHost: true });
+      await fix2.session.suspendAndClose();
+      expect(fix2.saveOpenDraft).not.toHaveBeenCalled();
+      expect(fix2.submit).toHaveBeenCalledTimes(1);
+      expect(fix2.submit.mock.calls[0]?.[0]).toBe(initialCid);
+
+      // 3. restoreDraft loads pendingDraft via codec.load, keeps confirmedCid === inputCid, sets dirty === true
+      const pendingDraft: OpenPendingDraft = {
+        baseCid: initialCid,
+        draftCid: draftCidFixture,
+        remoteCid: initialCid,
+        updatedAt: "2026-12-13T00:00:00.000Z",
       };
-      const bad = await fixture({ format: malicious });
-      await bad.session.invoke("increment", { amount: 1 });
-      await expect(bad.session.save()).rejects.toThrow();
-      expect(bad.save).not.toHaveBeenCalled();
-    }
-  });
-
-  it("stops new writes at Finish, drains accepted actions, saves and commits exactly once", async () => {
-    const entered = deferred();
-    const release = deferred();
-    const slow = defineAction({
-      kind: "write",
-      model: modelParser,
-      input: z.unknown(),
-      output: modelParser,
-      async run({ model }) {
-        entered.resolve();
-        await release.promise;
-        model.count++;
-        return model;
-      },
-    });
-    const f = await fixture({ actions: { slow } });
-    const pending = f.session.invoke("slow", {});
-    await entered.promise;
-    const next = f.session.invoke("increment", { amount: 2 });
-    const finishing = f.session.finish();
-    expect(f.session.status).toBe("finishing");
-    await expect(f.session.invoke("increment", { amount: 5 })).rejects.toThrow(
-      "finishing",
-    );
-    expect(f.submit).not.toHaveBeenCalled();
-    const same = f.session.finish();
-    expect(same).toBe(finishing);
-    release.resolve();
-    await Promise.all([pending, next]);
-    const result = await finishing;
-    expect(result.status).toBe("finished");
-    if (result.status !== "finished") throw new Error("Expected Finish");
-    expect(result.bundleCid).toBeTypeOf("string");
-    expect(result.revision).toBe(2);
-    expect(await f.session.closed).toEqual(result);
-    expect(await f.session.finish()).toEqual(result);
-    expect(f.submit).toHaveBeenCalledTimes(1);
-    expect(f.save).toHaveBeenCalledTimes(1);
-  });
-
-  it("retries failed host submission without reserializing an already saved snapshot", async () => {
-    const f = await fixture();
-    await f.session.invoke("increment", { amount: 1 });
-    f.submit.mockRejectedValueOnce(new Error("host failed"));
-    await expect(f.session.finish()).rejects.toThrow("host failed");
-    expect(f.session.status).toBe("open");
-    expect(f.session.model.count).toBe(1);
-    expect((await f.session.finish()).status).toBe("finished");
-    expect(f.save).toHaveBeenCalledTimes(1);
-    expect(f.submit).toHaveBeenCalledTimes(2);
-  });
-
-  it("cancels accepted actions without committing their drafts and distinguishes Close", async () => {
-    const entered = deferred();
-    const release = deferred();
-    const slow = defineAction({
-      kind: "write",
-      model: modelParser,
-      input: z.unknown(),
-      output: modelParser,
-      async run({ model }) {
-        entered.resolve();
-        await release.promise;
-        model.count = 100;
-        return model;
-      },
-    });
-    const f = await fixture({ actions: { slow } });
-    const running = f.session.invoke("slow", {});
-    await entered.promise;
-    const queued = f.session.invoke("increment", { amount: 1 });
-    const rejectedRunning = expect(running).rejects.toThrow("cancelled");
-    const rejectedQueued = expect(queued).rejects.toThrow("cancelled");
-    const cancelled = f.session.cancel();
-    expect(f.session.cancel()).toBe(cancelled);
-    await expect(f.session.finish()).rejects.toThrow("cancelled");
-    release.resolve();
-    await Promise.all([rejectedRunning, rejectedQueued]);
-    expect(await cancelled).toEqual({ status: "cancelled" });
-    expect(await f.session.closed).toEqual({ status: "cancelled" });
-    expect(f.session.model).toEqual(initial);
-    expect(f.submit).not.toHaveBeenCalled();
-    await expect(f.session.finish()).rejects.toThrow("cancelled");
-    const other = await fixture();
-    expect(await other.session.close()).toEqual({ status: "closed" });
-    expect(await other.session.cancel()).toEqual({ status: "closed" });
-    expect(other.save).not.toHaveBeenCalled();
-    expect(other.submit).not.toHaveBeenCalled();
-  });
-
-  it.each(["cancel", "close", "abort"] as const)(
-    "%s during delayed host submit never reports Finish success",
-    async (end) => {
-      const entered = deferred();
-      const release = deferred();
-      const controller = new AbortController();
-      const f = await fixture({ signal: controller.signal });
-      f.submit.mockImplementationOnce(async () => {
-        entered.resolve();
-        await release.promise;
+      const fix3 = await createFixture({
+        pendingDraft,
+        draftValue: { count: 99, label: "restored" },
+        withDraftHost: true,
       });
-      const finishing = f.session.finish();
-      const rejected = expect(finishing).rejects.toThrow();
-      await entered.promise;
-      const ending =
-        end === "abort"
-          ? (controller.abort(new Error("external abort")), f.session.closed)
-          : f.session[end]();
-      release.resolve();
-      await rejected;
-      expect(await ending).toEqual({
-        status: end === "close" ? "closed" : "cancelled",
-      });
-      expect(await f.session.closed).toEqual({
-        status: end === "close" ? "closed" : "cancelled",
-      });
-    },
-  );
+      expect(fix3.session.pendingDraft).toEqual(pendingDraft);
+      const restored = await fix3.session.restoreDraft();
+      expect(restored.model).toEqual({ count: 99, label: "restored" });
+      expect(restored.meta.revision).toBe(1);
+      expect(restored.meta.confirmedCid).toBe(initialCid);
+      expect(restored.meta.dirty).toBe(true);
+      expect(restored.meta.pendingDraft).toBeNull();
 
-  it("honors operation cancellation before queued work and after asynchronous callbacks", async () => {
-    await expect(
-      fixture({ signal: AbortSignal.abort(new Error("already aborted")) }),
-    ).rejects.toThrow("already aborted");
-    const f = await fixture();
-    await expect(
-      f.session.invoke("increment", { amount: 1 }, AbortSignal.abort()),
-    ).rejects.toThrow();
-    await expect(
-      f.session.save({ signal: AbortSignal.abort() }),
-    ).rejects.toThrow();
-    expect(f.session.model).toEqual(initial);
-    const entered = deferred();
-    const release = deferred();
-    const slow = defineAction({
-      kind: "write",
-      model: modelParser,
-      input: z.unknown(),
-      output: modelParser,
-      async run({ model }) {
-        entered.resolve();
-        await release.promise;
-        model.count = 4;
-        return model;
-      },
-    });
-    const next = await fixture({ actions: { slow } });
-    const controller = new AbortController();
-    const pending = next.session.invoke("slow", {}, controller.signal);
-    const rejection = expect(pending).rejects.toThrow("operation abort");
-    await entered.promise;
-    controller.abort(new Error("operation abort"));
-    release.resolve();
-    await rejection;
-    expect(next.session.model).toEqual(initial);
-    await next.session.invoke("increment", { amount: 1 });
-    expect(next.session.model.count).toBe(1);
-  });
+      // 4. discardDraft clears pendingDraft and invokes clearOpenDraft
+      const fix4 = await createFixture({
+        pendingDraft,
+        withDraftHost: true,
+      });
+      const afterDiscard = await fix4.session.discardDraft();
+      expect(afterDiscard.meta.pendingDraft).toBeNull();
+      expect(afterDiscard.meta.dirty).toBe(false);
+      expect(fix4.clearOpenDraft).toHaveBeenCalledTimes(1);
 
-  it("rejects wrong derived types and non-byte patches, keeping save retryable", async () => {
-    const f = await fixture();
-    await f.session.invoke("increment", { amount: 1 });
-    const actualOpen = f.open.getMockImplementation()!;
-    f.open.mockImplementationOnce(async (cid, options) => ({
-      ...(await actualOpen(cid, options)),
-      typeCid: "wrong",
-    }));
-    await expect(f.session.save()).rejects.toThrow("original exact type");
-    expect((await f.session.save()).revision).toBe(1);
-    const bad = await fixture({
-      format: {
-        ...jsonFormat,
-        save: () =>
-          Promise.resolve({
-            "entry.json": "wrong",
-          } as unknown as OpenFilePatch),
-      },
+      // 5. close() (non-suspend) clears local draft before submitting confirmedCid,
+      //    while suspendAndClose() preserves/saves draft without calling clearOpenDraft()
+      const fix5 = await createFixture({
+        pendingDraft,
+        withDraftHost: true,
+      });
+      expect(fix5.session.pendingDraft).toEqual(pendingDraft);
+      const closeOutcome = await fix5.session.close();
+      expect(closeOutcome).toEqual({
+        status: "closed",
+        bundleCid: initialCid,
+        revision: 0,
+      });
+      expect(fix5.clearOpenDraft).toHaveBeenCalledTimes(1);
+      expect(fix5.saveOpenDraft).not.toHaveBeenCalled();
+      expect(fix5.session.pendingDraft).toBeNull();
+      expect(fix5.submit).toHaveBeenCalledTimes(1);
+      expect(fix5.submit.mock.calls[0]?.[0]).toBe(initialCid);
+
+      // Best-effort clearOpenDraft failure during close() must not block normal close
+      const fix6 = await createFixture({
+        pendingDraft,
+        withDraftHost: true,
+      });
+      fix6.clearOpenDraft.mockRejectedValueOnce(new Error("disk busy"));
+      const closeAfterFailure = await fix6.session.close();
+      expect(closeAfterFailure).toEqual({
+        status: "closed",
+        bundleCid: initialCid,
+        revision: 0,
+      });
+      expect(fix6.clearOpenDraft).toHaveBeenCalledTimes(1);
+      expect(fix6.submit).toHaveBeenCalledTimes(1);
+
+      // suspendAndClose() must NOT invoke clearOpenDraft()
+      expect(fix1.clearOpenDraft).not.toHaveBeenCalled();
+      expect(fix2.clearOpenDraft).not.toHaveBeenCalled();
     });
-    await bad.session.invoke("increment", { amount: 1 });
-    await expect(bad.session.save()).rejects.toThrow("byte file patches");
-  });
-});
+
+    it("rejects codec save attempts that overwrite manifest/type or fail roundtrip", async () => {
+      const badPatchEditor = defineEditor({
+        name: "bad-patch",
+        version: "1.0.0",
+        model: modelSchema,
+        codecs: [
+          makeCodec({
+            save: () => ({
+              ".bundle.yaml": new TextEncoder().encode("hijack"),
+            }),
+          }),
+        ],
+        operators: {
+          inc: {
+            description: "Inc",
+            input: z.object({}).strict(),
+            apply: (prev) => ({ ...prev, count: prev.count + 1 }),
+          },
+        },
+      });
+      const fix1 = await createFixture({ editor: badPatchEditor });
+      await fix1.session.apply("inc", {});
+      await expect(fix1.session.save()).rejects.toThrow("Bundle metadata");
+
+      const lossyEditor = defineEditor({
+        name: "lossy",
+        version: "1.0.0",
+        model: modelSchema,
+        codecs: [
+          makeCodec({
+            save: (_model, { bundle }) => ({
+              [bundle.manifest.entry]: toBytes({ count: 0, label: "lost" }),
+            }),
+          }),
+        ],
+        operators: {
+          inc: {
+            description: "Inc",
+            input: z.object({}).strict(),
+            apply: (prev) => ({ ...prev, count: prev.count + 1 }),
+          },
+        },
+      });
+      const fix2 = await createFixture({ editor: lossyEditor });
+      await fix2.session.apply("inc", {});
+      await expect(fix2.session.save()).rejects.toThrow("cannot preserve");
+    });
+
+    it("handles session edge cases: unknown query/operator, subscriber isolation, idempotent close/abort, and startup validation", async () => {
+      const fix = await createFixture();
+      const badListener = vi.fn(() => {
+        throw new Error("listener-err");
+      });
+      const goodListener = vi.fn();
+      const unsubBad = fix.session.subscribe(badListener);
+      fix.session.subscribe(goodListener);
+
+      await fix.session.apply("increment", { amount: 1 });
+      expect(badListener).toHaveBeenCalledTimes(1);
+      expect(goodListener).toHaveBeenCalledTimes(1);
+      unsubBad();
+
+      // No-op operator (same model) does not increment revision
+      await fix.session.apply("increment", { amount: 0 });
+      expect(fix.session.revision).toBe(1);
+
+      await expect(fix.session.query("nope", {})).rejects.toThrow(
+        "Unknown query",
+      );
+      await expect(fix.session.apply("nope", {})).rejects.toThrow(
+        "Unknown operator",
+      );
+      await expect(fix.session.restoreDraft()).rejects.toThrow(
+        "No pending draft",
+      );
+
+      // Idempotent close
+      const [c1, c2] = await Promise.all([
+        fix.session.close(),
+        fix.session.close(),
+      ]);
+      expect(c1).toEqual(c2);
+      expect(await fix.session.close()).toEqual(c1);
+      await expect(fix.session.query("summary", {})).rejects.toThrow("closed");
+
+      // Abort and idempotent abort
+      const fixAbort = await createFixture();
+      const a1 = await fixAbort.session.abort();
+      expect(a1).toEqual({ status: "aborted" });
+      expect(await fixAbort.session.abort()).toEqual({ status: "aborted" });
+      await expect(fixAbort.session.close()).rejects.toThrow("aborted");
+
+      // Submit error is retryable (returns to open)
+      const fixRetry = await createFixture();
+      fixRetry.submit.mockRejectedValueOnce(new Error("transient-submit"));
+      await expect(fixRetry.session.close()).rejects.toThrow(
+        "transient-submit",
+      );
+      expect(fixRetry.session.status).toBe("open");
+      expect((await fixRetry.session.close()).status).toBe("closed");
+
+      // Startup validation errors
+      const bundle = await fix.storage.open(initialCid, {});
+      await expect(
+        createOpenSession({
+          editor: fix.editor,
+          bundleCid: initialCid,
+          storage: {
+            ...fix.storage,
+            open: () => Promise.resolve({ ...bundle, cid: "other" }),
+          },
+        }),
+      ).rejects.toThrow("different input");
+      await expect(
+        createOpenSession({
+          editor: fix.editor,
+          bundleCid: initialCid,
+          storage: {
+            ...fix.storage,
+            open: () => Promise.resolve({ ...bundle, typeCid: "wrong" }),
+          },
+        }),
+      ).rejects.toThrow("full definition");
+      const unknownType = { contentType: "image/png" };
+      await expect(
+        createOpenSession({
+          editor: fix.editor,
+          bundleCid: initialCid,
+          storage: {
+            ...fix.storage,
+            open: async () => ({
+              ...bundle,
+              type: unknownType,
+              typeCid: (await encodeSchema(unknownType)).cid.toString(),
+            }),
+          },
+        }),
+      ).rejects.toThrow("Unsupported exact type");
+    });
+  },
+);

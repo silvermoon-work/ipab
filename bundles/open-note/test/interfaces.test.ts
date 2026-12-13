@@ -1,23 +1,24 @@
 import { encodeSchema } from "@ipab/bundle/data";
-import { createOpenSession, type OpenHostContext } from "@ipab/open-sdk";
 import {
+  createOpenSession,
+  runEditor,
+  type OpenHostContext,
+} from "@ipab/open-sdk";
+import {
+  createEditorMcpServer,
   IPAB_MCP_CHANNEL_NAME,
   MCP_APPS_MIME_TYPE,
-  runMcpApp,
 } from "@ipab/open-sdk/mcp-apps";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
 import type { JSONRPCMessage } from "@modelcontextprotocol/sdk/types.js";
 import { describe, expect, it, vi } from "vitest";
-import { applyNoteUpdate, noteApp } from "../src/app.js";
 import {
   NOTE_EDITOR_ASSET_PATH,
   NOTE_EDITOR_VIEW_URI,
-  metadata,
-  noteMcp,
-  noteMcpApp,
-} from "../src/note.js";
+  noteEditor,
+} from "../src/app.js";
 import { cid, fixture, sessionFixture } from "./fixtures.js";
 
 type HostChannel = Awaited<ReturnType<OpenHostContext["openChannel"]>>;
@@ -210,13 +211,22 @@ async function createMockHostContext(version = 1) {
   };
 }
 
-describe("single-track Note MCP App interface", { tags: ["mock"] }, () => {
+describe("single-track Note MCP Editor interface", { tags: ["mock"] }, () => {
   it.each([1, 2])(
-    "validates inputs, exposes resources, and preserves original v%s format",
+    "validates inputs, exposes view resource, and preserves original v%s format on save + close",
     async (version) => {
       const { session, saves, submitted, snapshots } =
         await sessionFixture(version);
-      const server = noteMcp(session);
+      const readAppAsset = vi.fn(() =>
+        Promise.resolve(
+          new TextEncoder().encode(
+            '<!doctype html><html><body><div id="open-note-root"></div></body></html>',
+          ),
+        ),
+      );
+      const server = createEditorMcpServer(noteEditor, session, {
+        readAppAsset,
+      });
       const client = new Client({ name: "test", version: "1" });
       const [clientTransport, serverTransport] =
         InMemoryTransport.createLinkedPair();
@@ -224,14 +234,7 @@ describe("single-track Note MCP App interface", { tags: ["mock"] }, () => {
         await server.connect(serverTransport);
         await client.connect(clientTransport);
         const resources = (await client.listResources()).resources;
-        expect(resources.map((resource) => resource.name)).toEqual([
-          "editor",
-          "metadata",
-          "entry",
-        ]);
-        expect(
-          (await client.readResource({ uri: resources[1]!.uri })).contents[0],
-        ).toMatchObject({ text: JSON.stringify(metadata(session)) });
+        expect(resources.map((resource) => resource.name)).toEqual(["editor"]);
         expect(
           (
             await client.callTool({
@@ -261,7 +264,10 @@ describe("single-track Note MCP App interface", { tags: ["mock"] }, () => {
         expect(
           (await client.callTool({ name: "update_note", arguments: first }))
             .structuredContent,
-        ).toEqual({ status: "updated", model: first, revision: 1 });
+        ).toMatchObject({
+          model: first,
+          meta: { revision: 1, dirty: true, confirmedCid: cid },
+        });
         expect(
           (await client.callTool({ name: "read_entry", arguments: {} }))
             .structuredContent,
@@ -271,16 +277,16 @@ describe("single-track Note MCP App interface", { tags: ["mock"] }, () => {
         expect(
           (await client.callTool({ name: "update_note", arguments: next }))
             .structuredContent,
-        ).toEqual({ status: "updated", model: next, revision: 2 });
-        expect(
-          (await client.readResource({ uri: resources[2]!.uri })).contents[0],
-        ).toMatchObject({ text: JSON.stringify(next) });
+        ).toMatchObject({
+          model: next,
+          meta: { revision: 2, dirty: true, confirmedCid: cid },
+        });
 
-        const checkpoint = await client.callTool({
-          name: "checkpoint",
+        const saved = await client.callTool({
+          name: "save",
           arguments: {},
         });
-        expect(checkpoint.isError).not.toBe(true);
+        expect(saved.isError).toBe(false);
         expect(saves).toHaveLength(1);
         expect(Object.keys(saves[0]!)).toEqual(["note.json"]);
         const decoded = JSON.parse(
@@ -292,54 +298,64 @@ describe("single-track Note MCP App interface", { tags: ["mock"] }, () => {
             : { version: 2, title: next.title, body: { text: next.text } },
         );
 
-        const finished = await client.callTool({
-          name: "finish",
+        const closed = await client.callTool({
+          name: "close",
           arguments: {},
         });
-        expect(finished.isError).not.toBe(true);
+        expect(closed.isError).not.toBe(true);
         expect(submitted).toHaveLength(1);
+        expect(submitted[0]).toBe(
+          (saved.structuredContent as Record<string, unknown>)["bundleCid"],
+        );
         expect(snapshots.get(submitted[0]!)!["companion.txt"]).toEqual(
           snapshots.get(cid)!["companion.txt"],
         );
       } finally {
         await client.close();
         await server.close();
-        await session.close();
+        await session.abort();
       }
     },
   );
 
-  it("forwards cancellation to Actions/save and supports MCP cancel", async () => {
+  it("forwards cancellation to apply/save and never submits unsaved dirty edits on close", async () => {
     const { session } = await sessionFixture();
     const aborted = AbortSignal.abort();
     await expect(
-      applyNoteUpdate(session, { title: "ignored", text: "ignored" }, aborted),
+      session.apply(
+        "update_note",
+        { title: "ignored", text: "ignored" },
+        aborted,
+      ),
     ).rejects.toThrow();
-    await expect(session.checkpoint({ signal: aborted })).rejects.toThrow();
-    await expect(session.finish({ signal: aborted })).rejects.toThrow();
-    await session.finish();
+    await expect(session.save({ signal: aborted })).rejects.toThrow();
+    await session.close();
 
     const second = await sessionFixture();
-    const server = noteMcp(second.session);
-    const client = new Client({ name: "cancel", version: "1" });
+    const server = createEditorMcpServer(noteEditor, second.session);
+    const client = new Client({ name: "close-dirty", version: "1" });
     const [left, right] = InMemoryTransport.createLinkedPair();
     try {
       await server.connect(right);
       await client.connect(left);
-      expect(
-        (await client.callTool({ name: "cancel", arguments: {} })).isError,
-      ).not.toBe(true);
-      expect(second.submitted).toHaveLength(0);
+      await client.callTool({
+        name: "update_note",
+        arguments: { title: "Dirty", text: "never saved" },
+      });
+      const closed = await client.callTool({ name: "close", arguments: {} });
+      expect(closed.isError).not.toBe(true);
+      // Unsaved edits are never submitted; outputCid equals inputCid.
+      expect(second.submitted).toEqual([cid]);
     } finally {
       await client.close();
       await server.close();
-      await second.session.close();
+      await second.session.abort();
     }
   });
 
   it("refuses an undeclared exact type before entry loading", async () => {
     const { storage, session } = await sessionFixture();
-    await session.close();
+    await session.abort();
     const open = storage.open.bind(storage);
     const wrong = {
       ...storage,
@@ -349,17 +365,16 @@ describe("single-track Note MCP App interface", { tags: ["mock"] }, () => {
       }),
     };
     await expect(
-      createOpenSession({ app: noteApp, bundleCid: cid, storage: wrong }),
+      createOpenSession({ editor: noteEditor, bundleCid: cid, storage: wrong }),
     ).rejects.toThrow();
   });
 
   it.each([1, 2])(
-    "runs full openChannel(ipab.mcp) lifecycle for v%s: read, update, conflict retry, checkpoint, finish (TC-09)",
+    "runs full openChannel(ipab.mcp) lifecycle for v%s: read, update, save, close",
     async (version) => {
       const host = await createMockHostContext(version);
-      const running = await runMcpApp({
-        app: noteApp,
-        mcpApp: noteMcpApp,
+      const runningPromise = runEditor({
+        editor: noteEditor,
         context: host.context,
         bundleCid: cid,
       });
@@ -368,10 +383,12 @@ describe("single-track Note MCP App interface", { tags: ["mock"] }, () => {
         version: "1",
       });
       try {
-        expect(host.openChannel).toHaveBeenCalledWith(
-          IPAB_MCP_CHANNEL_NAME,
-          expect.any(Object),
-        );
+        await vi.waitFor(() => {
+          expect(host.openChannel).toHaveBeenCalledWith(
+            IPAB_MCP_CHANNEL_NAME,
+            expect.any(Object),
+          );
+        });
         expect(host.beginOpenSession).toHaveBeenCalledWith(
           cid,
           expect.objectContaining({
@@ -406,69 +423,49 @@ describe("single-track Note MCP App interface", { tags: ["mock"] }, () => {
           arguments: {
             title: "Channel Edit 1",
             text: "# Section\n\nBody 1",
-            expectedRevision: 0,
           },
         });
-        expect(firstUpdate.structuredContent).toEqual({
-          status: "updated",
+        expect(firstUpdate.structuredContent).toMatchObject({
           model: { title: "Channel Edit 1", text: "# Section\n\nBody 1" },
-          revision: 1,
+          meta: { revision: 1, dirty: true, confirmedCid: cid },
         });
 
-        // 3. Optimistic concurrency conflict (stale expectedRevision: 0)
-        const conflict = await client.callTool({
-          name: "update_note",
-          arguments: {
-            title: "Stale Edit",
-            text: "should conflict",
-            expectedRevision: 0,
-          },
-        });
-        expect(conflict.isError).not.toBe(true);
-        expect(conflict.structuredContent).toEqual({
-          status: "conflict",
-          model: { title: "Channel Edit 1", text: "# Section\n\nBody 1" },
-          revision: 1,
-          expectedRevision: 0,
-        });
-
-        // 4. Retry with latest expectedRevision: 1 (rev 1 -> 2)
-        const retried = await client.callTool({
+        // 3. Second update (rev 1 -> 2)
+        const secondUpdate = await client.callTool({
           name: "update_note",
           arguments: {
             title: "Channel Edit 2",
             text: "# Section\n\nBody 2",
-            expectedRevision: 1,
           },
         });
-        expect(retried.structuredContent).toEqual({
-          status: "updated",
+        expect(secondUpdate.structuredContent).toMatchObject({
           model: { title: "Channel Edit 2", text: "# Section\n\nBody 2" },
-          revision: 2,
+          meta: { revision: 2, dirty: true, confirmedCid: cid },
         });
 
-        // 5. Checkpoint (keeps session open)
-        const cp = await client.callTool({
-          name: "checkpoint",
+        // 4. Save checkpoint (advances confirmedCid, clears dirty, keeps session open)
+        const saved = await client.callTool({
+          name: "save",
           arguments: {},
         });
-        expect(cp.isError).not.toBe(true);
-        expect(cp.structuredContent).toMatchObject({
+        expect(saved.isError).toBe(false);
+        expect(saved.structuredContent).toMatchObject({
+          status: "saved",
           bundleCid: expect.any(String) as unknown,
           revision: 2,
-          status: "open",
+          uri: null,
         });
 
-        // 6. Finish (submits final bundle & closes channel)
-        const fin = await client.callTool({
-          name: "finish",
+        // 5. Close (submits confirmedCid & closes channel)
+        const closed = await client.callTool({
+          name: "close",
           arguments: {},
         });
-        expect(fin.isError).not.toBe(true);
+        expect(closed.isError).not.toBe(true);
 
-        const outcome = await running.closed;
+        const outcome = await runningPromise;
         expect(outcome).toMatchObject({
-          status: "finished",
+          status: "closed",
           revision: 2,
         });
         expect(host.submitBundleResult).toHaveBeenCalledTimes(1);
@@ -497,33 +494,40 @@ describe("single-track Note MCP App interface", { tags: ["mock"] }, () => {
     },
   );
 
-  it("cancels over openChannel(ipab.mcp) without submitting a final Bundle (TC-09)", async () => {
+  it("closes without save over openChannel(ipab.mcp) by submitting inputCid and discarding unsaved edits", async () => {
     const host = await createMockHostContext(1);
-    const running = await runMcpApp({
-      app: noteApp,
-      mcpApp: noteMcpApp,
+    const runningPromise = runEditor({
+      editor: noteEditor,
       context: host.context,
       bundleCid: cid,
     });
     const client = new Client({
-      name: "open-note-cancel-channel-test",
+      name: "open-note-close-unsaved-test",
       version: "1",
     });
     try {
+      await vi.waitFor(() => {
+        expect(host.openChannel).toHaveBeenCalled();
+      });
       await client.connect(createClientTransport(host.clientChannel));
       await client.callTool({
         name: "update_note",
         arguments: { title: "Unsaved", text: "discard me" },
       });
-      const cancelled = await client.callTool({
-        name: "cancel",
+      const closed = await client.callTool({
+        name: "close",
         arguments: {},
       });
-      expect(cancelled.isError).not.toBe(true);
-      const outcome = await running.closed;
-      expect(outcome).toEqual({ status: "cancelled" });
-      expect(host.cancelOpenSession).toHaveBeenCalled();
-      expect(host.submitBundleResult).not.toHaveBeenCalled();
+      expect(closed.isError).not.toBe(true);
+      const outcome = await runningPromise;
+      expect(outcome).toEqual({
+        status: "closed",
+        bundleCid: cid,
+        revision: 1,
+      });
+      expect(host.submitted).toEqual([cid]);
+      expect(host.submitBundleResult).toHaveBeenCalledTimes(1);
+      expect(host.cancelOpenSession).not.toHaveBeenCalled();
     } finally {
       await client.close();
     }

@@ -1,462 +1,323 @@
 import { describe, expect, it, vi } from "vitest";
 import { z } from "zod";
-import { encodeSchema, type BundleType } from "@ipab/bundle/data";
-import { Client } from "@modelcontextprotocol/sdk/client/index.js";
-import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+import { encodeSchema, type BundleType } from "@ipab/bundle";
+import { defineEditor, type OpenFilePatch } from "../src/declarations.js";
 import {
-  createHostStorage,
   createOpenSession,
-  defineAction,
-  defineEditor,
-  defineFormat,
-  defineModel,
-  defineOpenApp,
-  type OpenHostContext,
-  type OpenSessionReport,
   type OpenStorage,
-  type OpenTargetHostSaveResult,
   type OpenTargetInfo,
-} from "../src/index.js";
-import { createMcpAppServer, defineMcpApp } from "../src/mcp-apps/index.js";
+} from "../src/session.js";
 
-const docType: BundleType = {
+const INPUT_CID = "bafyreifualoac4ddlzl63jlfstz4xsq75cai5t6ywu3j3khhyukoccmybm";
+const REMOTE_CID =
+  "bafyreig6xv5w6b3p7v3y7b7e5p3s5u5v5w5x5y5z5a5b5c5d5e5f5g5h5i";
+
+const noteModel = z.object({ title: z.string(), body: z.string() }).strict();
+type Note = z.infer<typeof noteModel>;
+
+const noteType: BundleType = {
   contentType: "application/json",
   schema: {
     type: "object",
-    required: ["text"],
-    properties: { text: { type: "string" } },
+    required: ["title", "body"],
+    properties: { title: { type: "string" }, body: { type: "string" } },
+    additionalProperties: false,
   },
 };
 
-const docModel = defineModel<{ text: string }>({
-  parse: (v) => z.object({ text: z.string() }).parse(v),
-});
+const toBytes = (v: unknown) => new TextEncoder().encode(JSON.stringify(v));
 
-const setText = defineAction({
-  kind: "write",
-  model: docModel,
-  input: z.object({ text: z.string() }),
-  output: z.object({ text: z.string() }),
-  run: ({ model, input }) => {
-    model.text = input.text;
-    return { text: model.text };
-  },
-});
-
-const docFormat = defineFormat({
-  type: docType,
-  model: docModel,
-  load: async (bundle) => {
-    const reader = (await bundle.readFile("doc.json")).getReader();
-    const chunks: Uint8Array[] = [];
-    for (;;) {
-      const next = await reader.read();
-      if (next.done) break;
-      chunks.push(next.value);
-    }
-    return JSON.parse(Buffer.concat(chunks).toString("utf8")) as {
-      text: string;
-    };
-  },
-  save: (model) => ({
-    "doc.json": new TextEncoder().encode(JSON.stringify(model)),
-  }),
-});
-
-const docApp = defineOpenApp({
-  editors: [
-    defineEditor({
-      id: "doc",
-      model: docModel,
-      formats: [docFormat],
-      actions: { setText },
-    }),
-  ],
-});
-
-function bytesStream(bytes: Uint8Array): ReadableStream<Uint8Array> {
-  return new ReadableStream({
-    start(controller) {
-      controller.enqueue(bytes);
-      controller.close();
+const noteEditor = defineEditor({
+  name: "note-editor",
+  version: "1.0.0",
+  model: noteModel,
+  codecs: [
+    {
+      type: noteType,
+      async load(bundle, ctx) {
+        const reader = (
+          await bundle.readFile(bundle.manifest.entry, ctx)
+        ).getReader();
+        try {
+          const chunk = await reader.read();
+          if (chunk.done) throw new Error("Missing entry");
+          return JSON.parse(new TextDecoder().decode(chunk.value)) as Note;
+        } finally {
+          reader.releaseLock();
+        }
+      },
+      save(model, { bundle }) {
+        return { [bundle.manifest.entry]: toBytes(model) };
+      },
     },
-  });
-}
+  ],
+  operators: {
+    set_title: {
+      description: "Update title",
+      input: z.object({ title: z.string() }).strict(),
+      apply: (prev, input) => ({ ...prev, title: input.title }),
+    },
+  },
+});
 
 async function createTargetFixture(options: {
   readonly target: OpenTargetInfo | null;
-  readonly readOnly?: boolean;
+  readonly remoteCid?: string | null;
 }) {
-  const typeCid = (await encodeSchema(docType)).cid.toString();
-  const baseCid = "cid-base-0";
+  const typeCid = (await encodeSchema(noteType)).cid.toString();
   const bundles = new Map<string, Uint8Array>([
-    [baseCid, new TextEncoder().encode(JSON.stringify({ text: "initial" }))],
+    [INPUT_CID, toBytes({ title: "v0", body: "hello" })],
   ]);
-  let derivedSeq = 0;
-  let remoteHeadCid = options.target?.baseCid ?? baseCid;
-  const reports: OpenSessionReport[] = [];
+  let seq = 0;
+  let currentRemoteCid: string | null = options.remoteCid ?? INPUT_CID;
 
-  const saveOpenTarget = vi.fn<NonNullable<OpenStorage["saveOpenTarget"]>>(
-    ({ cid, expectCid }) => {
-      if (!options.target) {
-        return Promise.reject(new Error("No target"));
-      }
-      if (expectCid !== remoteHeadCid) {
-        const conflict: OpenTargetHostSaveResult = {
-          status: "conflict",
-          uri: options.target.uri,
-          baseCid: expectCid,
-          localCid: cid,
-          remoteCid: remoteHeadCid,
-        };
-        return Promise.resolve(conflict);
-      }
-      const previousCid = remoteHeadCid;
-      remoteHeadCid = cid;
-      const saved: OpenTargetHostSaveResult = {
-        status: "saved",
-        uri: options.target.uri,
-        cid,
-        previousCid,
-      };
-      return Promise.resolve(saved);
+  const derive = vi.fn(
+    ({
+      files,
+    }: {
+      readonly baseCid: string;
+      readonly files: OpenFilePatch;
+    }) => {
+      const nextCid = `bafy-cp-${String(++seq)}`;
+      bundles.set(nextCid, files["entry.json"]!);
+      return Promise.resolve(nextCid);
     },
   );
 
-  const storage: OpenStorage = {
-    open(cid) {
-      const payload = bundles.get(cid);
-      if (!payload) return Promise.reject(new Error(`Missing ${cid}`));
+  const saveOpenTarget = vi.fn(
+    ({
+      cid,
+      expectCid,
+    }: {
+      readonly cid: string;
+      readonly expectCid: string;
+    }) => {
+      const uri = options.target?.uri ?? "ipab://local/notes/a.note";
+      if (currentRemoteCid !== expectCid) {
+        return Promise.resolve({
+          status: "conflict" as const,
+          uri,
+          baseCid: expectCid,
+          localCid: cid,
+          remoteCid: currentRemoteCid,
+        });
+      }
+      const previousCid = currentRemoteCid;
+      currentRemoteCid = cid;
       return Promise.resolve({
+        status: "saved" as const,
+        uri,
         cid,
-        typeCid,
-        type: docType,
-        manifest: {
-          title: "Doc",
-          description: "Test doc",
-          entry: "doc.json",
-          type: ".bundle-type.yaml",
-        },
-        files: ["doc.json"],
-        readFile: () => Promise.resolve(bytesStream(payload)),
+        previousCid,
       });
     },
-    save({ files }) {
-      const nextCid = `cid-local-${String(++derivedSeq)}`;
-      bundles.set(nextCid, files["doc.json"]!);
-      return Promise.resolve(nextCid);
+  );
+
+  const submit = vi.fn<OpenStorage["submit"]>(async () => {});
+
+  const storage: OpenStorage = {
+    open(bundleCid) {
+      const data = bundles.get(bundleCid);
+      if (!data) return Promise.reject(new Error(`Missing ${bundleCid}`));
+      return Promise.resolve({
+        cid: bundleCid,
+        typeCid,
+        type: noteType,
+        manifest: {
+          title: "Note",
+          description: "",
+          entry: "entry.json",
+          type: "type.json",
+        },
+        files: [".bundle.yaml", "type.json", "entry.json"],
+        readFile: () => Promise.resolve(ReadableStream.from([data])),
+      });
     },
-    checkpoint: () => Promise.resolve(),
-    submit: () => Promise.resolve(),
-    reportOpenSession(report) {
-      reports.push(report);
-      return Promise.resolve();
-    },
+    save: derive,
+    submit,
     getOpenTarget: () => Promise.resolve(options.target),
     saveOpenTarget,
   };
 
   const session = await createOpenSession({
-    app: docApp,
-    bundleCid: baseCid,
+    editor: noteEditor,
+    bundleCid: INPUT_CID,
     storage,
-    ...(options.readOnly !== undefined ? { readOnly: options.readOnly } : {}),
   });
-
-  const mcpDef = defineMcpApp({
-    serverInfo: { name: "doc-test", version: "1.0.0" },
-    views: [],
-    tools: [
-      {
-        name: "set_text",
-        description: "Update document text",
-        inputSchema: z.object({ text: z.string() }),
-        handler: async (input, { session: s }) => {
-          const parsed = input as { text: string };
-          const next = (await s.invoke("setText", parsed)) as { text: string };
-          return {
-            content: [{ type: "text", text: next.text }],
-            structuredContent: next,
-          };
-        },
-      },
-    ],
-  });
-
-  const server = createMcpAppServer(mcpDef, session);
-  const [clientTransport, serverTransport] =
-    InMemoryTransport.createLinkedPair();
-  await server.connect(serverTransport);
-  const client = new Client({ name: "test-client", version: "1.0.0" });
-  await client.connect(clientTransport);
 
   return {
-    baseCid,
     session,
-    server,
-    client,
-    reports,
+    derive,
     saveOpenTarget,
-    setRemoteHead(cid: string) {
-      remoteHeadCid = cid;
-    },
-    async teardown() {
-      await client.close();
-      await server.close();
+    submit,
+    setRemoteCid(cid: string | null) {
+      currentRemoteCid = cid;
     },
   };
 }
 
 describe(
-  "TC-15: OpenSession saveTarget lifecycle, repeated saves, conflict, and opt-in boundary",
-  { tags: ["mock"] },
+  "TC-03: writable Target URI save (Checkpoint) CAS write-back and conflict",
+  { tags: ["unit"] },
   () => {
-    it("exposes session_state.target without auto-registering save, supports repeated saves, CAS conflict retry, and keeps checkpoint/finish free of target writes", async () => {
-      const target: OpenTargetInfo = {
-        uri: "ipab://local/demo/doc",
-        writable: true,
-        baseCid: "cid-base-0",
-      };
-      const fx = await createTargetFixture({ target });
-      try {
-        // Step 1: tools/list does NOT include SDK auto-registered "save"; session_state includes target
-        const listed = await fx.client.listTools();
-        const toolNames = listed.tools.map((t) => t.name);
-        expect(toolNames).not.toContain("save");
-        expect(toolNames).toContain("session_state");
-
-        const stateRes = await fx.client.callTool({
-          name: "session_state",
-          arguments: {},
-        });
-        expect(stateRes.structuredContent).toMatchObject({
-          revision: 0,
-          status: "open",
-          target: {
-            uri: "ipab://local/demo/doc",
-            writable: true,
-            baseCid: "cid-base-0",
-          },
-        });
-
-        // Step 2: unchanged saveTarget skips Swarm write
-        const unchanged = await fx.session.saveTarget();
-        expect(unchanged).toEqual({
-          status: "unchanged",
-          uri: "ipab://local/demo/doc",
-          bundleCid: "cid-base-0",
-          revision: 0,
-        });
-        expect(fx.saveOpenTarget).not.toHaveBeenCalled();
-
-        // Step 3: first write + saveTarget updates baseCid and keeps session open
-        const observer = vi.fn();
-        const unsub = fx.session.subscribe(observer);
-        await fx.session.invoke("setText", { text: "v1" });
-        const save1 = await fx.session.saveTarget();
-        expect(save1).toEqual({
-          status: "saved",
-          uri: "ipab://local/demo/doc",
-          bundleCid: "cid-local-1",
-          previousCid: "cid-base-0",
-          revision: 1,
-        });
-        expect(fx.session.status).toBe("open");
-        expect(fx.session.target).toEqual({
-          uri: "ipab://local/demo/doc",
-          writable: true,
-          baseCid: "cid-local-1",
-        });
-        expect(fx.saveOpenTarget).toHaveBeenCalledTimes(1);
-        expect(fx.saveOpenTarget).toHaveBeenLastCalledWith(
-          expect.objectContaining({
-            cid: "cid-local-1",
-            expectCid: "cid-base-0",
-          }),
-        );
-        expect(observer).toHaveBeenCalledTimes(2); // invoke + saveTarget publish
-        unsub();
-
-        // Step 4: second write + saveTarget automatically uses expectCid = cid-local-1
-        await fx.session.invoke("setText", { text: "v2" });
-        const save2 = await fx.session.saveTarget();
-        expect(save2).toEqual({
-          status: "saved",
-          uri: "ipab://local/demo/doc",
-          bundleCid: "cid-local-2",
-          previousCid: "cid-local-1",
-          revision: 2,
-        });
-        expect(fx.session.status).toBe("open");
-        expect(fx.session.target?.baseCid).toBe("cid-local-2");
-        expect(fx.saveOpenTarget).toHaveBeenLastCalledWith(
-          expect.objectContaining({
-            cid: "cid-local-2",
-            expectCid: "cid-local-1",
-          }),
-        );
-
-        // Step 5: remote concurrent change causes conflict; session stays open and baseCid is not overwritten
-        fx.setRemoteHead("cid-remote-99");
-        await fx.session.invoke("setText", { text: "v3" });
-        const conflict = await fx.session.saveTarget();
-        expect(conflict).toEqual({
-          status: "conflict",
-          uri: "ipab://local/demo/doc",
-          baseCid: "cid-local-2",
-          localCid: "cid-local-3",
-          remoteCid: "cid-remote-99",
-          revision: 3,
-        });
-        expect(fx.session.status).toBe("open");
-        expect(fx.session.target?.baseCid).toBe("cid-local-2");
-
-        // Retry with explicit expectCid = remoteCid succeeds
-        const resolved = await fx.session.saveTarget({
-          expectCid: "cid-remote-99",
-        });
-        expect(resolved).toEqual({
-          status: "saved",
-          uri: "ipab://local/demo/doc",
-          bundleCid: "cid-local-3",
-          previousCid: "cid-remote-99",
-          revision: 3,
-        });
-        expect(fx.session.target?.baseCid).toBe("cid-local-3");
-
-        // Step 6: checkpoint() and finish() never call saveOpenTarget
-        const saveCallsBeforeLifecycle = fx.saveOpenTarget.mock.calls.length;
-        await fx.session.invoke("setText", { text: "v4-unsaved" });
-        const cp = await fx.session.checkpoint();
-        expect(cp.bundleCid).toBe("cid-local-4");
-        const done = await fx.session.finish();
-        expect(done).toMatchObject({
-          status: "finished",
-          bundleCid: "cid-local-4",
-          revision: 4,
-        });
-        expect(fx.saveOpenTarget).toHaveBeenCalledTimes(
-          saveCallsBeforeLifecycle,
-        );
-
-        // Verify reportOpenSession carried updated targetBaseCid
-        expect(fx.reports.some((r) => r.targetBaseCid === "cid-local-3")).toBe(
-          true,
-        );
-      } finally {
-        await fx.teardown();
-      }
-    });
-
-    it("returns target: null and rejects saveTarget when opened without a target URI or when read-only", async () => {
-      const bareFx = await createTargetFixture({ target: null });
-      try {
-        const stateRes = await bareFx.client.callTool({
-          name: "session_state",
-          arguments: {},
-        });
-        expect(stateRes.structuredContent).toMatchObject({ target: null });
-        expect(bareFx.session.target).toBeNull();
-        await expect(bareFx.session.saveTarget()).rejects.toThrow(
-          "no target URI",
-        );
-      } finally {
-        await bareFx.teardown();
-      }
-
-      const roTargetFx = await createTargetFixture({
-        target: {
-          uri: "ipab://ro/demo/doc",
-          writable: false,
-          baseCid: "cid-base-0",
-        },
-      });
-      try {
-        expect(roTargetFx.session.target?.writable).toBe(false);
-        await expect(roTargetFx.session.saveTarget()).rejects.toThrow(
-          "not writable",
-        );
-      } finally {
-        await roTargetFx.teardown();
-      }
-
-      const roSessionFx = await createTargetFixture({
-        target: {
-          uri: "ipab://local/demo/doc",
-          writable: true,
-          baseCid: "cid-base-0",
-        },
-        readOnly: true,
-      });
-      try {
-        await expect(roSessionFx.session.saveTarget()).rejects.toThrow(
-          "Read-only session",
-        );
-      } finally {
-        await roSessionFx.teardown();
-      }
-    });
-
-    it("feature-detects optional getOpenTarget and saveOpenTarget in createHostStorage", async () => {
-      const baseContext: OpenHostContext = {
-        abiVersion: 1,
-        appCid: "app-cid",
-        capabilities: new Set(["channels", "open-session"]),
-        get: () => Promise.reject(new Error("unused")),
-        put: () => Promise.reject(new Error("unused")),
-        openChannel: () => Promise.reject(new Error("unused")),
-        beginOpenSession: () => Promise.resolve(),
-        cancelOpenSession: () => Promise.resolve(),
-        deriveBundle: () => Promise.resolve("derived"),
-        submitBundleResult: () => Promise.resolve(),
-      };
-
-      const withoutTarget = createHostStorage(baseContext);
-      expect("getOpenTarget" in withoutTarget).toBe(false);
-      expect("saveOpenTarget" in withoutTarget).toBe(false);
-
-      const getOpenTarget = vi.fn(() =>
-        Promise.resolve({
-          uri: "ipab://local/demo/doc",
-          writable: true,
-          baseCid: "cid-1",
-        }),
-      );
-      const saveOpenTarget = vi.fn(() =>
-        Promise.resolve<OpenTargetHostSaveResult>({
-          status: "saved",
-          uri: "ipab://local/demo/doc",
-          cid: "cid-2",
-          previousCid: "cid-1",
-        }),
-      );
-      const withTarget = createHostStorage({
-        ...baseContext,
-        getOpenTarget,
-        saveOpenTarget,
+    it("saves via CAS, rejects conflict without advancing confirmedCid, and succeeds on retry with expectCid", async () => {
+      const targetUri = "ipab://local/notes/a.note";
+      const fix = await createTargetFixture({
+        target: { uri: targetUri, writable: true, baseCid: INPUT_CID },
       });
 
-      expect(await withTarget.getOpenTarget?.()).toEqual({
-        uri: "ipab://local/demo/doc",
-        writable: true,
-        baseCid: "cid-1",
+      // Unchanged before any edit
+      expect(await fix.session.save()).toEqual({
+        status: "unchanged",
+        bundleCid: INPUT_CID,
+        revision: 0,
+        uri: targetUri,
       });
-      expect(
-        await withTarget.saveOpenTarget?.({
-          cid: "cid-2",
-          expectCid: "cid-1",
-        }),
-      ).toEqual({
+      expect(fix.derive).not.toHaveBeenCalled();
+      expect(fix.saveOpenTarget).not.toHaveBeenCalled();
+
+      // Edit -> save succeeds
+      await fix.session.apply("set_title", { title: "v1" });
+      expect(fix.session.dirty).toBe(true);
+      const res1 = await fix.session.save();
+      expect(res1).toEqual({
         status: "saved",
-        uri: "ipab://local/demo/doc",
-        cid: "cid-2",
-        previousCid: "cid-1",
+        bundleCid: "bafy-cp-1",
+        revision: 1,
+        uri: targetUri,
       });
-      expect(getOpenTarget).toHaveBeenCalledTimes(1);
-      expect(saveOpenTarget).toHaveBeenCalledWith(
-        { cid: "cid-2", expectCid: "cid-1" },
-        undefined,
-      );
+      expect(fix.session.confirmedCid).toBe("bafy-cp-1");
+      expect(fix.session.dirty).toBe(false);
+      expect(fix.session.target?.baseCid).toBe("bafy-cp-1");
+
+      // Edit again -> remote concurrently updates -> conflict
+      await fix.session.apply("set_title", { title: "v2" });
+      fix.setRemoteCid(REMOTE_CID);
+      const conflict = await fix.session.save();
+      expect(conflict).toEqual({
+        status: "conflict",
+        uri: targetUri,
+        baseCid: "bafy-cp-1",
+        localCid: "bafy-cp-2",
+        remoteCid: REMOTE_CID,
+        revision: 2,
+      });
+      // confirmedCid, target.baseCid, and dirty MUST NOT advance on conflict
+      expect(fix.session.confirmedCid).toBe("bafy-cp-1");
+      expect(fix.session.target?.baseCid).toBe("bafy-cp-1");
+      expect(fix.session.dirty).toBe(true);
+
+      // Retry with expectCid: REMOTE_CID succeeds
+      const res2 = await fix.session.save({ expectCid: REMOTE_CID });
+      expect(res2).toEqual({
+        status: "saved",
+        bundleCid: "bafy-cp-3",
+        revision: 2,
+        uri: targetUri,
+      });
+      expect(fix.session.confirmedCid).toBe("bafy-cp-3");
+      expect(fix.session.dirty).toBe(false);
+      expect(fix.session.target?.baseCid).toBe("bafy-cp-3");
+    });
+
+    it("TC-05D: closing after a save conflict submits the prior confirmedCid (or inputCid if never saved)", async () => {
+      const targetUri = "ipab://local/notes/a.note";
+      // First save conflicts -> close submits inputCid
+      const fix1 = await createTargetFixture({
+        target: { uri: targetUri, writable: true, baseCid: INPUT_CID },
+      });
+      await fix1.session.apply("set_title", { title: "v1" });
+      fix1.setRemoteCid(REMOTE_CID);
+      expect((await fix1.session.save()).status).toBe("conflict");
+      const out1 = await fix1.session.close();
+      expect(out1).toEqual({
+        status: "closed",
+        bundleCid: INPUT_CID,
+        revision: 1,
+      });
+      expect(fix1.submit).toHaveBeenCalledTimes(1);
+      expect(fix1.submit.mock.calls[0]?.[0]).toBe(INPUT_CID);
+
+      // Second save conflicts -> close submits cp1
+      const fix2 = await createTargetFixture({
+        target: { uri: targetUri, writable: true, baseCid: INPUT_CID },
+      });
+      await fix2.session.apply("set_title", { title: "v1" });
+      const cp1 = await fix2.session.save();
+      expect(cp1.status).toBe("saved");
+      if (cp1.status !== "saved") throw new Error("expected saved");
+      await fix2.session.apply("set_title", { title: "v2" });
+      fix2.setRemoteCid(REMOTE_CID);
+      expect((await fix2.session.save()).status).toBe("conflict");
+      const out2 = await fix2.session.close();
+      expect(out2).toEqual({
+        status: "closed",
+        bundleCid: cp1.bundleCid,
+        revision: 2,
+      });
+      expect(fix2.submit).toHaveBeenCalledTimes(1);
+      expect(fix2.submit.mock.calls[0]?.[0]).toBe(cp1.bundleCid);
+    });
+  },
+);
+
+describe(
+  "TC-04: local Checkpoint without writable Target URI and unchanged idempotency",
+  { tags: ["unit"] },
+  () => {
+    it("produces local Checkpoint with uri: null for bare CID (target === null) and is idempotent when clean", async () => {
+      const fix = await createTargetFixture({ target: null });
+
+      // Clean save -> unchanged, no deriveBundle or saveOpenTarget
+      expect(await fix.session.save()).toEqual({
+        status: "unchanged",
+        bundleCid: INPUT_CID,
+        revision: 0,
+        uri: null,
+      });
+      expect(fix.derive).not.toHaveBeenCalled();
+      expect(fix.saveOpenTarget).not.toHaveBeenCalled();
+
+      // Dirty save -> local Checkpoint, uri: null
+      await fix.session.apply("set_title", { title: "local-v1" });
+      expect(await fix.session.save()).toEqual({
+        status: "saved",
+        bundleCid: "bafy-cp-1",
+        revision: 1,
+        uri: null,
+      });
+      expect(fix.derive).toHaveBeenCalledTimes(1);
+      expect(fix.saveOpenTarget).not.toHaveBeenCalled();
+      expect(fix.session.confirmedCid).toBe("bafy-cp-1");
+      expect(fix.session.dirty).toBe(false);
+
+      // Repeat save while clean -> unchanged, no extra deriveBundle
+      expect(await fix.session.save()).toEqual({
+        status: "unchanged",
+        bundleCid: "bafy-cp-1",
+        revision: 1,
+        uri: null,
+      });
+      expect(fix.derive).toHaveBeenCalledTimes(1);
+    });
+
+    it("produces local Checkpoint with uri: null for read-only target (writable: false) and never calls saveOpenTarget", async () => {
+      const fix = await createTargetFixture({
+        target: {
+          uri: "file:///local-fixture/note",
+          writable: false,
+          baseCid: INPUT_CID,
+        },
+      });
+      await fix.session.apply("set_title", { title: "local-ro-target" });
+      expect(await fix.session.save()).toEqual({
+        status: "saved",
+        bundleCid: "bafy-cp-1",
+        revision: 1,
+        uri: null,
+      });
+      expect(fix.saveOpenTarget).not.toHaveBeenCalled();
+      expect(fix.session.confirmedCid).toBe("bafy-cp-1");
     });
   },
 );

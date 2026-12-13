@@ -3,7 +3,7 @@ import { createRoot } from "react-dom/client";
 import {
   connectMcpAppView,
   type McpAppViewClient,
-} from "@ipab/open-sdk/mcp-apps/view";
+} from "@ipab/mcp-apps-sdk/view";
 import { Explorer } from "../shared/Explorer.js";
 import {
   parseSnapshot,

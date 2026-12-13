@@ -18,12 +18,12 @@ try {
     format: "esm",
     target: "node22.20",
   });
-  const { testcaseApp, supportedTypes } = await import(
+  const { testcaseEditor, supportedTypes } = await import(
     pathToFileURL(definition).href
   );
   await prepareApp(root, {
     replace: true,
-    supportedTypes: (await supportedTypes(testcaseApp)).map(
+    supportedTypes: (await supportedTypes(testcaseEditor)).map(
       (item) => item.type,
     ),
   });

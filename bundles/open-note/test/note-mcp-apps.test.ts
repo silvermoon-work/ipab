@@ -1,28 +1,26 @@
 import { readFile, stat } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import { safePath } from "@ipab/bundle/data";
-import { createOpenSession } from "@ipab/open-sdk";
 import {
+  createEditorMcpServer,
   MAX_MCP_APP_ASSET_BYTES,
   MCP_APPS_MIME_TYPE,
 } from "@ipab/open-sdk/mcp-apps";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { describe, expect, it, vi } from "vitest";
-import { noteApp } from "../src/app.js";
 import {
   NOTE_EDITOR_ASSET_PATH,
   NOTE_EDITOR_VIEW_URI,
-  applyNoteUpdate,
-  noteMcp,
-} from "../src/note.js";
+  noteEditor,
+} from "../src/app.js";
 import { cid, sessionFixture } from "./fixtures.js";
 
 async function connectMcp(
   session: Awaited<ReturnType<typeof sessionFixture>>["session"],
-  options?: Parameters<typeof noteMcp>[1],
+  options?: Parameters<typeof createEditorMcpServer>[2],
 ) {
-  const server = noteMcp(session, options);
+  const server = createEditorMcpServer(noteEditor, session, options);
   const client = new Client({ name: "open-note-mcp-test", version: "1.0.0" });
   const [left, right] = InMemoryTransport.createLinkedPair();
   await server.connect(right);
@@ -38,147 +36,10 @@ async function connectMcp(
 }
 
 describe(
-  "update_note atomic expectedRevision conflict protection (TC-19)",
+  "open-note MCP Apps server tools, lifecycle & draft recovery",
   { tags: ["unit"] },
   () => {
-    it("matches baseline, rejects stale expectedRevision, allows force, and serializes concurrent writes", async () => {
-      const { session } = await sessionFixture(1);
-      const mcp = await connectMcp(session);
-      try {
-        // Advance to revision 1 with { title: "Init", text: "v1" }.
-        const init = await mcp.client.callTool({
-          name: "update_note",
-          arguments: { title: "Init", text: "v1" },
-        });
-        expect(init.structuredContent).toEqual({
-          status: "updated",
-          model: { title: "Init", text: "v1" },
-          revision: 1,
-        });
-
-        // Step 1: matching expectedRevision succeeds and increments to 2.
-        const matched = await mcp.client.callTool({
-          name: "update_note",
-          arguments: { title: "Init", text: "v2", expectedRevision: 1 },
-        });
-        expect(matched.isError).not.toBe(true);
-        expect(matched.structuredContent).toEqual({
-          status: "updated",
-          model: { title: "Init", text: "v2" },
-          revision: 2,
-        });
-        expect(session.revision).toBe(2);
-
-        // Step 2: stale expectedRevision without force returns structured conflict without mutating session.
-        const stale = await mcp.client.callTool({
-          name: "update_note",
-          arguments: {
-            title: "Stale",
-            text: "local-draft",
-            expectedRevision: 1,
-          },
-        });
-        expect(stale.isError).not.toBe(true);
-        expect(stale.structuredContent).toEqual({
-          status: "conflict",
-          model: { title: "Init", text: "v2" },
-          revision: 2,
-          expectedRevision: 1,
-        });
-        expect(session.revision).toBe(2);
-        expect(session.model).toEqual({ title: "Init", text: "v2" });
-
-        // Step 3: explicit force: true overrides stale expectedRevision and increments to 3.
-        const forced = await mcp.client.callTool({
-          name: "update_note",
-          arguments: {
-            title: "Forced",
-            text: "local-draft",
-            expectedRevision: 1,
-            force: true,
-          },
-        });
-        expect(forced.isError).not.toBe(true);
-        expect(forced.structuredContent).toEqual({
-          status: "updated",
-          model: { title: "Forced", text: "local-draft" },
-          revision: 3,
-        });
-        expect(session.revision).toBe(3);
-
-        // Step 4: concurrent Promise.all with same expectedRevision: 3 -> exactly 1 updated, 1 conflict.
-        const [first, second] = await Promise.all([
-          mcp.client.callTool({
-            name: "update_note",
-            arguments: {
-              title: "Concurrent A",
-              text: "body-a",
-              expectedRevision: 3,
-            },
-          }),
-          mcp.client.callTool({
-            name: "update_note",
-            arguments: {
-              title: "Concurrent B",
-              text: "body-b",
-              expectedRevision: 3,
-            },
-          }),
-        ]);
-        const results = [
-          first.structuredContent as Record<string, unknown>,
-          second.structuredContent as Record<string, unknown>,
-        ];
-        const updated = results.filter((r) => r["status"] === "updated");
-        const conflicts = results.filter((r) => r["status"] === "conflict");
-        expect(updated).toHaveLength(1);
-        expect(conflicts).toHaveLength(1);
-        expect(updated[0]).toMatchObject({
-          status: "updated",
-          revision: 4,
-        });
-        expect(conflicts[0]).toEqual({
-          status: "conflict",
-          model: updated[0]!["model"],
-          revision: 4,
-          expectedRevision: 3,
-        });
-        expect(session.revision).toBe(4);
-      } finally {
-        await mcp.close();
-        await session.close();
-      }
-    });
-
-    it("rejects applyNoteUpdate when session is read-only or closed", async () => {
-      const { storage, session } = await sessionFixture(1);
-      await session.close();
-      await expect(
-        applyNoteUpdate(session, { title: "Closed", text: "x" }),
-      ).rejects.toThrow("closed");
-
-      const readOnlySession = await createOpenSession({
-        app: noteApp,
-        bundleCid: cid,
-        storage,
-        readOnly: true,
-      });
-      try {
-        await expect(
-          applyNoteUpdate(readOnlySession, { title: "RO", text: "x" }),
-        ).rejects.toThrow("Read-only");
-      } finally {
-        await readOnlySession.close();
-      }
-    });
-  },
-);
-
-describe(
-  "open-note MCP Apps server tools, lifecycle & fallback (TC-20)",
-  { tags: ["unit"] },
-  () => {
-    it("declares MCP Apps view, tool visibility metadata, plain-text fallback, checkpoint and finish", async () => {
+    it("registers queries, operators, view resource, and built-in save/close tools", async () => {
       const { session, submitted, snapshots } = await sessionFixture(1);
       const readAppAsset = vi.fn(() =>
         Promise.resolve(
@@ -195,9 +56,9 @@ describe(
           "read_entry",
           "update_note",
           "session_state",
-          "checkpoint",
-          "finish",
-          "cancel",
+          "save",
+          "close",
+          "session_suspend",
         ]);
 
         const byName = new Map(tools.map((t) => [t.name, t]));
@@ -217,14 +78,12 @@ describe(
         expect(byName.get("session_state")?._meta).toEqual({
           ui: { visibility: ["app"] },
         });
-        expect(
-          (
-            byName.get("session_state")?._meta as Record<
-              string,
-              Record<string, unknown>
-            >
-          )["ui"]?.["resourceUri"],
-        ).toBeUndefined();
+        expect(byName.get("save")?._meta).toEqual({
+          ui: { visibility: ["model", "app"] },
+        });
+        expect(byName.get("close")?._meta).toEqual({
+          ui: { visibility: ["app"] },
+        });
 
         const { resources } = await mcp.client.listResources();
         const editorRes = resources.find((r) => r.uri === NOTE_EDITOR_VIEW_URI);
@@ -256,23 +115,14 @@ describe(
           },
         });
 
-        // show_note returns self-sufficient plain text + structuredContent.
+        // show_note returns model, blocks, and summary.
         const shown = await mcp.client.callTool({
           name: "show_note",
           arguments: {},
         });
-        const shownText = (
-          shown.content as Array<{ type: string; text?: string }>
-        )[0]?.text;
-        expect(shownText).toContain("Hello, Open");
-        expect(shownText).toContain("Revision: 0");
-        expect(shownText).toContain("Blocks:");
-        expect(shownText).toContain("[title]");
         expect(shown.structuredContent).toMatchObject({
-          revision: 0,
-          readOnly: false,
-          status: "open",
-          bundle: { cid },
+          model: { title: expect.stringContaining("Hello, Open") as unknown },
+          summary: expect.stringContaining("Blocks:") as unknown,
         });
 
         const readEntry = await mcp.client.callTool({
@@ -289,44 +139,57 @@ describe(
           arguments: {},
         });
         expect(state.structuredContent).toMatchObject({
-          revision: 0,
-          readOnly: false,
-          status: "open",
-          bundle: { cid },
+          meta: {
+            revision: 0,
+            confirmedCid: cid,
+            dirty: false,
+            readOnly: false,
+            status: "open",
+            target: null,
+            pendingDraft: null,
+          },
         });
 
-        // Update + checkpoint keeps session open.
+        // Update + save advances confirmedCid and clears dirty while keeping session open.
         await mcp.client.callTool({
           name: "update_note",
           arguments: { title: "Updated", text: "# Heading\n\nBody" },
         });
-        const cp = await mcp.client.callTool({
-          name: "checkpoint",
+        const saved = await mcp.client.callTool({
+          name: "save",
           arguments: {},
         });
-        expect(cp.isError).not.toBe(true);
-        expect(cp.structuredContent).toMatchObject({
+        expect(saved.isError).toBe(false);
+        expect(saved.structuredContent).toMatchObject({
+          status: "saved",
           bundleCid: expect.any(String) as unknown,
           revision: 1,
-          status: "open",
+          uri: null,
         });
+        const savedCid = (saved.structuredContent as Record<string, unknown>)[
+          "bundleCid"
+        ] as string;
 
-        const stateAfterCp = await mcp.client.callTool({
+        const stateAfterSave = await mcp.client.callTool({
           name: "session_state",
           arguments: {},
         });
-        expect(stateAfterCp.structuredContent).toMatchObject({
-          status: "open",
-          revision: 1,
+        expect(stateAfterSave.structuredContent).toMatchObject({
+          meta: {
+            status: "open",
+            revision: 1,
+            confirmedCid: savedCid,
+            dirty: false,
+          },
         });
 
-        // Finish commits final Bundle CID containing "Updated".
-        const fin = await mcp.client.callTool({
-          name: "finish",
+        // Close submits confirmedCid containing "Updated".
+        const closed = await mcp.client.callTool({
+          name: "close",
           arguments: {},
         });
-        expect(fin.isError).not.toBe(true);
-        expect(submitted).toHaveLength(1);
+        expect(closed.isError).not.toBe(true);
+        expect(submitted).toEqual([savedCid]);
         const savedNote = JSON.parse(
           new TextDecoder().decode(snapshots.get(submitted[0]!)!["note.json"]),
         ) as { title: string; text: string };
@@ -334,93 +197,29 @@ describe(
           title: "Updated",
           text: "# Heading\n\nBody",
         });
-        expect(session.status).toBe("finished");
+        expect(session.status).toBe("closed");
       } finally {
         await mcp.close();
-        await session.close();
+        await session.abort();
       }
     });
 
-    it("cancels a second session without submitting a final result and renders fallback HTML without readAppAsset", async () => {
-      const { session, submitted } = await sessionFixture(1);
-      const mcp = await connectMcp(session);
-      try {
-        const fallback = await mcp.client.readResource({
-          uri: NOTE_EDITOR_VIEW_URI,
-        });
-        expect((fallback.contents[0] as { text?: string }).text).toContain(
-          "open-note-root",
-        );
-
-        await mcp.client.callTool({
-          name: "update_note",
-          arguments: { title: "", text: "" },
-        });
-        const untitled = await mcp.client.callTool({
-          name: "show_note",
-          arguments: {},
-        });
-        expect(
-          (untitled.content as Array<{ type: string; text?: string }>)[0]?.text,
-        ).toContain("# (Untitled)");
-        const untitledHtml = await mcp.client.readResource({
-          uri: NOTE_EDITOR_VIEW_URI,
-        });
-        expect((untitledHtml.contents[0] as { text?: string }).text).toContain(
-          "Open Note",
-        );
-
-        await mcp.client.callTool({
-          name: "update_note",
-          arguments: { title: "Discarded", text: "never submitted" },
-        });
-        const cancelled = await mcp.client.callTool({
-          name: "cancel",
-          arguments: {},
-        });
-        expect(cancelled.isError).not.toBe(true);
-        expect(session.status).toBe("cancelled");
-        expect(submitted).toHaveLength(0);
-      } finally {
-        await mcp.close();
-        await session.close();
-      }
-    });
-  },
-);
-
-describe(
-  "open-note opt-in save tool, target exposure & CAS conflict (TC-16)",
-  { tags: ["unit"] },
-  () => {
-    it("registers opt-in save tool for writable URI targets, supports repeated saves, and returns isError:false on CAS conflict", async () => {
+    it("supports writable Swarm URI target CAS save and conflict recovery with isError:false", async () => {
       const targetUri = "ipab://local/demo/note-doc";
       const { session, setRemoteCid } = await sessionFixture(1, {
         target: { uri: targetUri, writable: true, baseCid: cid },
       });
       const mcp = await connectMcp(session);
       try {
-        const { tools } = await mcp.client.listTools();
-        const saveTool = tools.find((tool) => tool.name === "save");
-        expect(saveTool).toBeDefined();
-        expect(saveTool?._meta).toEqual({
-          ui: { visibility: ["model", "app"] },
-        });
-
-        // session_state and show_note expose target metadata.
+        // session_state exposes target metadata.
         const state = await mcp.client.callTool({
           name: "session_state",
           arguments: {},
         });
         expect(state.structuredContent).toMatchObject({
-          target: { uri: targetUri, writable: true, baseCid: cid },
-        });
-        const shown = await mcp.client.callTool({
-          name: "show_note",
-          arguments: {},
-        });
-        expect(shown.structuredContent).toMatchObject({
-          target: { uri: targetUri, writable: true, baseCid: cid },
+          meta: {
+            target: { uri: targetUri, writable: true, baseCid: cid },
+          },
         });
 
         // Unchanged save returns status: "unchanged" with isError: false.
@@ -436,7 +235,7 @@ describe(
           revision: 0,
         });
 
-        // Edit and save: returns saved, updates baseCid, keeps session open.
+        // Edit and save: returns saved, updates confirmedCid & target.baseCid, keeps session open.
         await mcp.client.callTool({
           name: "update_note",
           arguments: { title: "Saved v1", text: "First saved body" },
@@ -453,12 +252,12 @@ describe(
         expect(firstPayload).toMatchObject({
           status: "saved",
           uri: targetUri,
-          previousCid: cid,
           revision: 1,
         });
         const savedCid1 = firstPayload["bundleCid"] as string;
         expect(savedCid1).not.toBe(cid);
         expect(session.status).toBe("open");
+        expect(session.confirmedCid).toBe(savedCid1);
         expect(session.target?.baseCid).toBe(savedCid1);
 
         // Simulate external concurrent update to target URI.
@@ -486,8 +285,9 @@ describe(
           remoteCid: externalRemoteCid,
           revision: 2,
         });
-        const localCid = conflictPayload["localCid"] as string;
-        expect(typeof localCid).toBe("string");
+        // Conflict must not advance confirmedCid.
+        expect(session.confirmedCid).toBe(savedCid1);
+        expect(session.dirty).toBe(true);
         expect(session.status).toBe("open");
 
         // Resolve conflict by explicitly overwriting with expectCid: remoteCid.
@@ -499,45 +299,21 @@ describe(
         expect(overwrite.structuredContent).toMatchObject({
           status: "saved",
           uri: targetUri,
-          previousCid: externalRemoteCid,
           revision: 2,
         });
-        expect(session.target?.baseCid).toBe(
-          (overwrite.structuredContent as Record<string, unknown>)["bundleCid"],
-        );
+        const savedCid2 = (
+          overwrite.structuredContent as Record<string, unknown>
+        )["bundleCid"] as string;
+        expect(session.confirmedCid).toBe(savedCid2);
+        expect(session.target?.baseCid).toBe(savedCid2);
+        expect(session.dirty).toBe(false);
       } finally {
         await mcp.close();
-        await session.close();
+        await session.abort();
       }
     });
 
-    it("omits save tool for non-writable targets, bare CID sessions, and read-only sessions", async () => {
-      const bare = await sessionFixture(1);
-      const bareMcp = await connectMcp(bare.session);
-      try {
-        const { tools } = await bareMcp.client.listTools();
-        expect(tools.some((tool) => tool.name === "save")).toBe(false);
-      } finally {
-        await bareMcp.close();
-        await bare.session.close();
-      }
-
-      const nonWritable = await sessionFixture(1, {
-        target: {
-          uri: "ipab://remote/readonly/note",
-          writable: false,
-          baseCid: cid,
-        },
-      });
-      const nonWritableMcp = await connectMcp(nonWritable.session);
-      try {
-        const { tools } = await nonWritableMcp.client.listTools();
-        expect(tools.some((tool) => tool.name === "save")).toBe(false);
-      } finally {
-        await nonWritableMcp.close();
-        await nonWritable.session.close();
-      }
-
+    it("omits write operators and save tool for read-only sessions", async () => {
       const readOnly = await sessionFixture(1, {
         readOnly: true,
         target: {
@@ -549,10 +325,48 @@ describe(
       const readOnlyMcp = await connectMcp(readOnly.session);
       try {
         const { tools } = await readOnlyMcp.client.listTools();
-        expect(tools.some((tool) => tool.name === "save")).toBe(false);
+        const names = tools.map((tool) => tool.name);
+        expect(names).not.toContain("update_note");
+        expect(names).not.toContain("save");
+        expect(names).toContain("show_note");
+        expect(names).toContain("read_entry");
+        expect(names).toContain("session_state");
+        expect(names).toContain("close");
       } finally {
         await readOnlyMcp.close();
-        await readOnly.session.close();
+        await readOnly.session.abort();
+      }
+    });
+
+    it("exposes restore_draft and discard_draft when pendingDraft is present", async () => {
+      const { session } = await sessionFixture(1, {
+        pendingDraft: {
+          note: { title: "Recovered Draft", text: "Unsaved body" },
+        },
+      });
+      const mcp = await connectMcp(session);
+      try {
+        const { tools } = await mcp.client.listTools();
+        const names = tools.map((tool) => tool.name);
+        expect(names).toContain("restore_draft");
+        expect(names).toContain("discard_draft");
+
+        const restored = await mcp.client.callTool({
+          name: "restore_draft",
+          arguments: {},
+        });
+        expect(restored.isError).not.toBe(true);
+        expect(restored.structuredContent).toMatchObject({
+          model: { title: "Recovered Draft", text: "Unsaved body" },
+          meta: {
+            confirmedCid: cid,
+            dirty: true,
+            pendingDraft: null,
+          },
+        });
+      } finally {
+        await mcp.close();
+        await session.abort();
       }
     });
   },

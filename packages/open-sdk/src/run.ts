@@ -12,26 +12,30 @@ import {
 } from "@ipab/mcp-apps-sdk";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { CID } from "multiformats/cid";
-import { supportedTypes, type OpenAppDefinition } from "./declarations.js";
+import { supportedTypes, type EditorDefinition } from "./declarations.js";
 import { createHostStorage } from "./host.js";
-import { createOpenSession, type SessionFor } from "./session.js";
+import {
+  createAppAssetReader,
+  createEditorMcpServer,
+} from "./mcp-apps/index.js";
+import {
+  createOpenSession,
+  type OpenSession,
+  type OpenSessionOutcome,
+} from "./session.js";
 
 const DEFAULT_DRAIN_TIMEOUT_MS = 5_000;
 
-export interface RunOpenAppOptions<
-  App extends OpenAppDefinition = OpenAppDefinition,
-> {
-  app: App;
+export interface RunEditorOptions<Model = unknown> {
+  readonly editor: EditorDefinition<Model>;
+  /** The sole business input. Omit to parse process.argv instead. */
+  readonly bundleCid?: string;
+  readonly argv?: readonly string[];
   /** Optional Layer 0 context; defaults to globalThis.ipab via getAppContext(). */
-  context?: IpabAppContext;
-  /** The only business input. Omit to parse argv instead. */
-  bundleCid?: string;
-  argv?: readonly string[];
-  /** Defaults to the selected Editor's MCP server factory. */
-  mcp?: (session: SessionFor<App>) => McpServer;
-  metadata?: Readonly<Record<string, unknown>>;
-  signal?: AbortSignal;
-  onDiagnostic?: (message: string) => void;
+  readonly context?: IpabAppContext;
+  readonly metadata?: Readonly<Record<string, unknown>>;
+  readonly signal?: AbortSignal;
+  readonly onDiagnostic?: (message: string) => void;
 }
 
 export function parseOpenInput(argv: readonly string[]): {
@@ -86,8 +90,8 @@ interface DrainingChannel {
 
 /**
  * Wraps an IpabChannel to track in-flight JSON-RPC requests and pending sends,
- * ensuring terminal tool responses (such as finish/cancel) are flushed before
- * the channel closes.
+ * ensuring terminal tool responses (such as close/session_suspend) are flushed
+ * before the channel closes.
  */
 function createDrainingChannel(rawChannel: IpabChannel): DrainingChannel {
   const inFlightIds = new Set<string | number>();
@@ -201,10 +205,10 @@ function createDrainingChannel(rawChannel: IpabChannel): DrainingChannel {
   };
 }
 
-/** Standard explicit-result Open lifecycle over the zero-port ipab.mcp channel. */
-export async function runOpenApp<App extends OpenAppDefinition>(
-  options: RunOpenAppOptions<App>,
-) {
+/** Standard explicit-result Editor lifecycle over the zero-port ipab.mcp channel. */
+export async function runEditor<Model>(
+  options: RunEditorOptions<Model>,
+): Promise<OpenSessionOutcome> {
   if (options.bundleCid !== undefined && options.argv !== undefined) {
     throw new Error("Provide bundleCid or argv, not both");
   }
@@ -230,13 +234,13 @@ export async function runOpenApp<App extends OpenAppDefinition>(
     );
   }
 
-  const types = await supportedTypes(options.app);
+  const types = await supportedTypes(options.editor);
   await hostContext.beginOpenSession(input.bundleCid, {
     supportedTypes: types.map((type) => type.typeCid),
     ...(options.signal ? { signal: options.signal } : {}),
   });
 
-  let session: SessionFor<App> | undefined;
+  let session: OpenSession<Model> | undefined;
   let server: McpServer | undefined;
   let channel: IpabChannel | undefined;
   let draining: DrainingChannel | undefined;
@@ -246,23 +250,22 @@ export async function runOpenApp<App extends OpenAppDefinition>(
 
   const interrupt = () => {
     // Even a signal during post-submit reply draining must revoke host success.
-    interruption ??= hostContext.cancelOpenSession();
+    const activeInterruption = (interruption ??=
+      hostContext.cancelOpenSession());
     interruptController.abort();
-    void interruption.catch((error: unknown) => {
+    void activeInterruption.catch((error: unknown) => {
       diagnostic(
         error instanceof Error ? error.message : "Host cancellation failed",
       );
     });
-    void session?.cancel().catch((error: unknown) => {
-      diagnostic(
-        error instanceof Error ? error.message : "Open cancellation failed",
-      );
+    void session?.abort().catch((error: unknown) => {
+      diagnostic(error instanceof Error ? error.message : "Open abort failed");
     });
   };
 
   try {
     session = await createOpenSession({
-      app: options.app,
+      editor: options.editor,
       bundleCid: input.bundleCid,
       storage: createHostStorage(hostContext),
       ...(options.signal ? { signal: options.signal } : {}),
@@ -272,12 +275,8 @@ export async function runOpenApp<App extends OpenAppDefinition>(
     process.on("SIGTERM", interrupt);
     options.signal?.addEventListener("abort", interrupt, { once: true });
 
-    const mcpFactory = options.mcp ?? session.editor.mcp;
-    if (!mcpFactory) {
-      throw new Error("Open requires an MCP server factory");
-    }
-
-    server = mcpFactory(session);
+    const readAppAsset = createAppAssetReader(hostContext);
+    server = createEditorMcpServer(options.editor, session, { readAppAsset });
     channel = await hostContext.openChannel(IPAB_MCP_CHANNEL_NAME, {
       ...(options.metadata !== undefined ? { metadata: options.metadata } : {}),
       ...(options.signal ? { signal: options.signal } : {}),
@@ -288,7 +287,7 @@ export async function runOpenApp<App extends OpenAppDefinition>(
     if (options.signal?.aborted) {
       throw new IpabAbiError(
         "OPERATION_ABORTED",
-        "Open app startup was aborted before MCP transport connect.",
+        "Editor startup was aborted before MCP transport connect.",
         { cause: options.signal.reason },
       );
     }
@@ -302,7 +301,7 @@ export async function runOpenApp<App extends OpenAppDefinition>(
             reject(
               new IpabAbiError(
                 "OPERATION_ABORTED",
-                "Open app startup was aborted while connecting MCP transport.",
+                "Editor startup was aborted while connecting MCP transport.",
                 { cause: options.signal!.reason },
               ),
             );
@@ -326,81 +325,61 @@ export async function runOpenApp<App extends OpenAppDefinition>(
     const activeChannel = channel;
     const activeDraining = draining;
 
-    // Unexpected channel close is Close, never implicit Finish.
+    // Unexpected channel disconnect is an abort, never an implicit close/submit.
     const unsubChannelClose = activeChannel.onClose(() => {
-      void active.close().catch((error: unknown) => {
+      void active.abort().catch((error: unknown) => {
         diagnostic(
-          error instanceof Error ? error.message : "Open close failed",
+          error instanceof Error ? error.message : "Open abort failed",
         );
       });
     });
     if (activeChannel.closed) {
-      void active.close().catch((error: unknown) => {
+      void active.abort().catch((error: unknown) => {
         diagnostic(
-          error instanceof Error ? error.message : "Open close failed",
+          error instanceof Error ? error.message : "Open abort failed",
         );
       });
     }
 
-    let settled = false;
-    const closed = (async () => {
+    try {
       const outcome = await active.closed;
       try {
+        if (outcome.status !== "closed") {
+          await (interruption ?? hostContext.cancelOpenSession());
+        }
+      } finally {
+        unsubChannelClose();
+        await activeDraining.drain({ signal: interruptController.signal });
+        activeDraining.setCloseReason(outcome.status);
         try {
-          if (outcome.status !== "finished") {
-            await (interruption ?? hostContext.cancelOpenSession());
+          await activeServer.close();
+          if (!activeChannel.closed) {
+            await activeChannel.close(outcome.status);
           }
         } finally {
-          unsubChannelClose();
-          await activeDraining.drain({ signal: interruptController.signal });
-          activeDraining.setCloseReason(outcome.status);
-          try {
-            await activeServer.close();
-            if (!activeChannel.closed) {
-              await activeChannel.close(outcome.status);
-            }
-          } finally {
-            activeDraining.dispose();
-          }
+          activeDraining.dispose();
         }
-        if (interruption) {
-          await interruption;
-          return { status: "cancelled" as const };
-        }
-        return outcome;
-      } catch (error) {
-        await hostContext.cancelOpenSession();
-        throw error;
-      } finally {
-        settled = true;
-        process.removeListener("SIGINT", interrupt);
-        process.removeListener("SIGTERM", interrupt);
-        options.signal?.removeEventListener("abort", interrupt);
       }
-    })();
-
-    return {
-      session: active,
-      channel: activeChannel,
-      closed,
-      async close() {
-        await active.close();
-        return closed;
-      },
-      async cancel() {
-        if (!settled) interrupt();
-        await active.cancel();
-        return closed;
-      },
-      finish: () => active.finish(),
-    };
+      if (interruption) {
+        await interruption;
+        return { status: "aborted" };
+      }
+      return outcome;
+    } catch (error) {
+      await hostContext.cancelOpenSession();
+      throw error;
+    } finally {
+      process.removeListener("SIGINT", interrupt);
+      process.removeListener("SIGTERM", interrupt);
+      options.signal?.removeEventListener("abort", interrupt);
+    }
   } catch (error) {
     process.removeListener("SIGINT", interrupt);
     process.removeListener("SIGTERM", interrupt);
     options.signal?.removeEventListener("abort", interrupt);
     draining?.dispose();
     const cleanup = await Promise.allSettled([
-      session?.close(),
+      session?.abort(),
       server?.close(),
       channel && !channel.closed ? channel.close("startup-failed") : undefined,
       hostContext.cancelOpenSession(),

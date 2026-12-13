@@ -1,7 +1,10 @@
 import { describe, expect, it, vi } from "vitest";
 import { z } from "zod";
 import type { IpabChannel, JsonRpcMessage, VfsNode } from "@ipab/app-sdk";
-import { createIpabChannelTransport } from "@ipab/mcp-apps-sdk";
+import {
+  createEmbeddedViewRegistry,
+  createIpabChannelTransport,
+} from "@ipab/mcp-apps-sdk";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import {
   defineEditor,
@@ -227,6 +230,7 @@ describe("parseOpenInput", { tags: ["unit"] }, () => {
       openBrowser: false,
     });
     expect(() => parseOpenInput([])).toThrow("exactly one");
+    expect(() => parseOpenInput([""])).toThrow("valid content Bundle CID");
     expect(() => parseOpenInput(["not-a-cid"])).toThrow();
   });
 });
@@ -302,6 +306,151 @@ describe(
           context: host.context,
         }),
       ).rejects.toThrow("not both");
+    });
+
+    it("forwards argv, metadata, bare embeddedViews registry, signal, and onDiagnostic in runEditor", async () => {
+      const host = createMockHost();
+      const controller = new AbortController();
+      const diagnostics: string[] = [];
+
+      const running = runEditor({
+        editor: noteEditor,
+        argv: [BUNDLE_CID, "--no-open"],
+        context: host.context,
+        metadata: { source: "test" },
+        embeddedViews: createEmbeddedViewRegistry([]),
+        signal: controller.signal,
+        onDiagnostic: (msg) => diagnostics.push(msg),
+      });
+
+      const clientChannel = await host.channelReady;
+      const client = new Client({ name: "runner-opts", version: "1.0.0" });
+      await client.connect(createIpabChannelTransport(clientChannel));
+
+      const tools = await client.listTools();
+      expect(tools.tools.map((t) => t.name)).toContain(
+        "ipab_embedded_view_load",
+      );
+
+      // Save with no changes -> unchanged branch in MCP save tool
+      const unchangedSave = await client.callTool({
+        name: "save",
+        arguments: {},
+      });
+      expect(unchangedSave.structuredContent).toEqual({
+        status: "unchanged",
+        bundleCid: BUNDLE_CID,
+        revision: 0,
+        uri: null,
+      });
+
+      // Trigger abort via signal -> interrupt cancels session and returns aborted
+      controller.abort(new Error("user cancelled"));
+      const outcome = await running;
+      expect(outcome).toEqual({ status: "aborted" });
+      expect(host.cancelOpenSession).toHaveBeenCalled();
+      expect(diagnostics).toEqual([]);
+      await client.close();
+    });
+
+    it("handles session_suspend MCP tool and reports errors cleanly for invalid/post-close tool calls", async () => {
+      const host = createMockHost();
+      const running = runEditor({
+        editor: noteEditor,
+        bundleCid: BUNDLE_CID,
+        context: host.context,
+      });
+
+      const clientChannel = await host.channelReady;
+      const client = new Client({ name: "runner-suspend", version: "1.0.0" });
+      await client.connect(createIpabChannelTransport(clientChannel));
+
+      // Invalid operator input -> MCP error payload
+      const badOp = await client.callTool({
+        name: "set_text",
+        arguments: { text: 123 },
+      });
+      expect(badOp.isError).toBe(true);
+
+      // Invalid save input -> MCP error payload
+      const badSave = await client.callTool({
+        name: "save",
+        arguments: { expectCid: "" },
+      });
+      expect(badSave.isError).toBe(true);
+
+      // Valid expectCid exercises save expectCid forwarding branch
+      const explicitSave = await client.callTool({
+        name: "save",
+        arguments: { expectCid: BUNDLE_CID },
+      });
+      expect(explicitSave.isError).not.toBe(true);
+
+      // session_suspend cleanly closes and submits confirmedCid
+      const suspended = await client.callTool({
+        name: "session_suspend",
+        arguments: {},
+      });
+      expect(suspended.isError).not.toBe(true);
+      expect(suspended.structuredContent).toEqual({
+        status: "closed",
+        bundleCid: BUNDLE_CID,
+        revision: 0,
+      });
+
+      const outcome = await running;
+      expect(outcome).toEqual({
+        status: "closed",
+        bundleCid: BUNDLE_CID,
+        revision: 0,
+      });
+      await client.close();
+    });
+
+    it("throws AggregateError when startup aborts before connect and cleanup fails", async () => {
+      const controller = new AbortController();
+      const host = createMockHost();
+      const failingContext = {
+        ...host.context,
+        openChannel: vi.fn(async () => {
+          const ch = await host.context.openChannel("ipab.mcp");
+          controller.abort(new Error("aborted-before-connect"));
+          return ch;
+        }),
+        cancelOpenSession: vi.fn(() =>
+          Promise.reject(new Error("cancel-cleanup-failed")),
+        ),
+      };
+
+      await expect(
+        runEditor({
+          editor: noteEditor,
+          bundleCid: BUNDLE_CID,
+          context: failingContext,
+          signal: controller.signal,
+          onDiagnostic: () => {},
+        }),
+      ).rejects.toThrow("Open startup and cleanup failed");
+    });
+
+    it("aborts immediately when channel is already closed right after connect", async () => {
+      const host = createMockHost();
+      const preClosedContext = {
+        ...host.context,
+        openChannel: vi.fn(async () => {
+          const ch = await host.context.openChannel("ipab.mcp");
+          await ch.close("pre-closed");
+          return ch;
+        }),
+      };
+
+      const outcome = await runEditor({
+        editor: noteEditor,
+        bundleCid: BUNDLE_CID,
+        context: preClosedContext,
+        onDiagnostic: () => {},
+      });
+      expect(outcome).toEqual({ status: "aborted" });
     });
   },
 );

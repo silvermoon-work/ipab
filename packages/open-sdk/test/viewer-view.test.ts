@@ -296,5 +296,90 @@ describe(
       );
       expect(harness.sent.length).toBe(sentBefore);
     });
+
+    it("forwards all bootViewerView options and normalizes fallback viewer meta fields", async () => {
+      type Model = { readonly title: string };
+      const harness = setupHostHarness();
+      const container = { textContent: null as string | null };
+      let capturedRuntime!: ViewerViewRuntime<Model>;
+
+      const booting = bootViewerView<Model>({
+        appInfo: { name: "doc-viewer-opts", version: "1.0.0" },
+        container,
+        window: domGlobals.window as unknown as NonNullable<
+          Parameters<typeof bootViewerView>[0]["window"]
+        >,
+        document: domGlobals.document,
+        targetOrigin: "*",
+        requestTimeoutMs: 5_000,
+        debounceMs: 25,
+        fallbackPollIntervalMs: 10_000,
+        mount(_el, runtime) {
+          capturedRuntime = runtime;
+          runtime.subscribe(() => {
+            throw new Error("listener error isolated");
+          });
+          runtime.subscribeHostContext(() => {
+            throw new Error("host context listener error isolated");
+          });
+        },
+      });
+
+      const initReq = harness.lastSent();
+      harness.sendFromHost({
+        jsonrpc: "2.0",
+        id: initReq["id"],
+        result: { hostContext: { theme: "light" }, hostCapabilities: {} },
+      });
+
+      await vi.waitFor(() => {
+        expect(harness.lastSent()["method"]).toBe("tools/call");
+      });
+      const stateReq = harness.lastSent();
+      harness.sendFromHost({
+        jsonrpc: "2.0",
+        id: stateReq["id"],
+        result: {
+          structuredContent: {
+            model: { title: "With Desc" },
+            meta: {
+              status: 123,
+              confirmedCid: "bafy-fallback-cid",
+              bundle: {
+                description: "Full description",
+              },
+            },
+          },
+        },
+      });
+
+      const handle = await booting;
+      expect(capturedRuntime.current.meta).toEqual({
+        status: "open",
+        bundle: {
+          cid: "bafy-fallback-cid",
+          typeCid: "",
+          description: "Full description",
+        },
+      });
+
+      // Host context error in listener does not break delivery
+      expect(() => {
+        harness.sendFromHost({
+          jsonrpc: "2.0",
+          method: "ui/notifications/host-context-changed",
+          params: { theme: "dark" },
+        });
+      }).not.toThrow();
+
+      // Dispose and verify post-dispose subscribe/subscribeHostContext return no-op unsubscribers
+      handle.dispose();
+      const unsubA = capturedRuntime.subscribe(() => {});
+      const unsubB = capturedRuntime.subscribeHostContext(() => {});
+      expect(() => {
+        unsubA();
+        unsubB();
+      }).not.toThrow();
+    });
   },
 );

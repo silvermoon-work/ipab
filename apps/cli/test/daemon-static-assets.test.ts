@@ -1917,5 +1917,61 @@ describe(
         `/ui/r/${assetsCid}/viewer.html`,
       );
     });
+
+    it("normalizes bundle-relative resources/mcp/ assetEntry prefixes onto /ui/r/<assetsBundleCid>/", async () => {
+      const h = await startStaticAssetHarness();
+      const mcpDir = await putUnixfsTree(h.store, {
+        "viewer.html": "<!doctype html><body>PREFIXED-VIEWER</body>",
+      });
+      const resDir = await encodeUnixfsDirectory([
+        { Name: "mcp", Hash: mcpDir.cid, Tsize: mcpDir.bytesLength },
+      ]);
+      await h.store.put(resDir.cid, resDir.bytes);
+      const appDir = await encodeUnixfsDirectory([
+        {
+          Name: "resources",
+          Hash: resDir.cid,
+          Tsize: resDir.bytes.byteLength,
+        },
+      ]);
+      await h.store.put(appDir.cid, appDir.bytes);
+      const appCid = appDir.cid.toV1().toString();
+      const assetsCid = mcpDir.cid.toV1().toString();
+
+      h.installMockAppQueue(
+        new Map([
+          [
+            appCid,
+            () =>
+              createMockChannelApp([
+                {
+                  uri: "ui://prefixed/viewer",
+                  name: "Viewer",
+                  assetEntry: "resources/mcp/viewer.html",
+                  html: "<!doctype html><body>INLINE-FALLBACK</body>",
+                },
+              ]),
+          ],
+        ]),
+      );
+
+      const opened = await h.service.sessionRegistry.execSession({
+        app: appCid,
+      });
+      const framePath = h.service.sessionRegistry.resolveViewFramePath(
+        opened.session.sessionId,
+        "ui://prefixed/viewer",
+      );
+      expect(framePath).toBe(`/ui/r/${assetsCid}/viewer.html`);
+
+      const assetRes = await sendRawHttp({
+        port: h.endpoint.port,
+        method: "GET",
+        path: framePath!,
+        headers: { host: `127.0.0.1:${String(h.endpoint.port)}` },
+      });
+      expect(assetRes.status).toBe(200);
+      expect(assetRes.body).toContain("PREFIXED-VIEWER");
+    });
   },
 );

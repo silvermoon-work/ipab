@@ -441,21 +441,31 @@ describe("open-note bootEditorView UI", { tags: ["unit"] }, () => {
   it("classifies session-ended errors and hides Save in read-only mode", async () => {
     expect(isSessionEndedError(new Error("Unknown tool: save"))).toBe(true);
     expect(isSessionEndedError(new Error("Open session is closed"))).toBe(true);
+    expect(isSessionEndedError("Open session is aborted")).toBe(true);
     expect(isSessionEndedError(new Error("network timeout"))).toBe(false);
     expect(isSessionEndedError(null)).toBe(false);
 
     const host = createHostHarness();
     host.toolHandlers.set("session_state", () => ({
       structuredContent: {
-        model: { title: "RO Note", text: "Read-only body" },
+        model: { title: "RO Note", text: "# Heading\n\nRead-only body" },
         meta: {
           revision: 0,
           confirmedCid: "bafy-ro",
           dirty: false,
           readOnly: true,
           status: "open",
-          target: null,
-          pendingDraft: null,
+          target: {
+            uri: "ipab://local/demo/ro-note",
+            writable: false,
+            baseCid: "bafy-ro",
+          },
+          pendingDraft: {
+            baseCid: "bafy-ro-old",
+            draftCid: "bafy-ro-draft",
+            remoteCid: "bafy-ro",
+            updatedAt: "2026-12-13T10:00:00.000Z",
+          },
         },
       },
     }));
@@ -467,11 +477,194 @@ describe("open-note bootEditorView UI", { tags: ["unit"] }, () => {
     expect(root.querySelector<HTMLElement>("#mode-badge")!.textContent).toBe(
       "read-only",
     );
+    expect(
+      root.querySelector<HTMLElement>("#target-badge")!.textContent,
+    ).toContain("(read-only)");
+    expect(
+      root.querySelector<HTMLElement>("#pending-draft-message")!.textContent,
+    ).toContain("远端已从 bafy-ro-old 更新为 bafy-ro");
     expect(root.querySelector<HTMLButtonElement>("#save")!.hidden).toBe(true);
     expect(root.querySelector<HTMLButtonElement>("#apply")!.disabled).toBe(
       true,
     );
     expect(root.querySelector<HTMLInputElement>("#title")!.readOnly).toBe(true);
+
+    // Toggle block selection on and back off.
+    const blockBtn = () =>
+      root.querySelector<HTMLButtonElement>(".block-item")!;
+    blockBtn().click();
+    expect(blockBtn().getAttribute("aria-pressed")).toBe("true");
+    blockBtn().click();
+    expect(blockBtn().getAttribute("aria-pressed")).toBe("false");
+
+    view.dispose();
+  });
+
+  it("covers form submit, unchanged save, keep-local/dismiss conflict, use-remote save conflict, discard draft, and action errors", async () => {
+    const host = createHostHarness();
+    const targetUri = "ipab://local/demo/note-extra";
+    let remoteState: OpenSessionViewState<NoteModel> = {
+      model: { title: "Extra Note", text: "Line 1" },
+      meta: {
+        revision: 0,
+        confirmedCid: "bafy-extra-0",
+        dirty: false,
+        readOnly: false,
+        status: "open",
+        target: { uri: targetUri, writable: true, baseCid: "bafy-extra-0" },
+        pendingDraft: {
+          baseCid: "bafy-extra-0",
+          draftCid: "bafy-extra-draft",
+          remoteCid: "bafy-extra-0",
+          updatedAt: "2026-12-13T10:00:00.000Z",
+        },
+      },
+    };
+    let saveMode: "unchanged" | "conflict" | "error" | "ended" = "unchanged";
+
+    host.toolHandlers.set("session_state", () => ({
+      structuredContent: remoteState,
+    }));
+    host.toolHandlers.set("discard_draft", () => {
+      remoteState = {
+        ...remoteState,
+        meta: { ...remoteState.meta, pendingDraft: null },
+      };
+      return { structuredContent: remoteState };
+    });
+    host.toolHandlers.set("update_note", (args) => {
+      remoteState = {
+        model: {
+          title: String(args["title"]),
+          text: String(args["text"]),
+        },
+        meta: {
+          ...remoteState.meta,
+          revision: remoteState.meta.revision + 1,
+          dirty: true,
+        },
+      };
+      return { structuredContent: remoteState };
+    });
+    host.toolHandlers.set("save", () => {
+      if (saveMode === "unchanged") {
+        return {
+          isError: false,
+          structuredContent: {
+            status: "unchanged",
+            bundleCid: "bafy-extra-0",
+            revision: remoteState.meta.revision,
+          },
+        };
+      }
+      if (saveMode === "conflict") {
+        return {
+          isError: false,
+          structuredContent: {
+            status: "conflict",
+            uri: targetUri,
+            baseCid: "bafy-extra-0",
+            localCid: "bafy-local",
+            remoteCid: null,
+            revision: remoteState.meta.revision,
+          },
+        };
+      }
+      if (saveMode === "ended") {
+        throw new Error("Open session is closed");
+      }
+      throw new Error("Save transport failure");
+    });
+
+    const root = document.createElement("div");
+    document.body.appendChild(root);
+    const view = await mountMcpNoteView({ root, document, window });
+    const statusEl = root.querySelector<HTMLElement>("#status")!;
+    const formEl = root.querySelector<HTMLFormElement>("#note-form")!;
+    const titleEl = root.querySelector<HTMLInputElement>("#title")!;
+    const saveBtn = root.querySelector<HTMLButtonElement>("#save")!;
+
+    // 1. Discard pending draft
+    root.querySelector<HTMLButtonElement>("#draft-discard")!.click();
+    await flushMicrotasks();
+    expect(statusEl.textContent).toContain("已丢弃本机未保存草稿");
+
+    // 2. Form submit triggers update_note
+    titleEl.value = "Submitted Title";
+    formEl.dispatchEvent(new Event("input", { bubbles: true }));
+    formEl.dispatchEvent(new Event("submit", { cancelable: true }));
+    await flushMicrotasks();
+    expect(remoteState.model.title).toBe("Submitted Title");
+
+    // 3. Save while dirty auto-applies draft, and handles "unchanged" result
+    titleEl.value = "Dirty Before Save";
+    formEl.dispatchEvent(new Event("input", { bubbles: true }));
+    saveBtn.click();
+    await flushMicrotasks();
+    expect(remoteState.model.title).toBe("Dirty Before Save");
+    expect(statusEl.textContent).toContain("无变更");
+
+    // 4. Local conflict -> dismiss, then local conflict -> keep local
+    titleEl.value = "Draft A";
+    formEl.dispatchEvent(new Event("input", { bubbles: true }));
+    remoteState = {
+      model: { title: "Remote A", text: "Line 1" },
+      meta: { ...remoteState.meta, revision: remoteState.meta.revision + 1 },
+    };
+    host.dispatchFromHost({
+      jsonrpc: "2.0",
+      method: "ui/notifications/session-updated",
+      params: {
+        sessionId: "s-extra",
+        eventSeq: 1,
+        status: "open",
+        revision: remoteState.meta.revision,
+        targetBaseCid: "bafy-extra-0",
+      },
+    });
+    await vi.advanceTimersByTimeAsync(150);
+    await flushMicrotasks();
+    root.querySelector<HTMLButtonElement>("#conflict-dismiss")!.click();
+    expect(statusEl.textContent).toContain("已保留本地草稿");
+
+    remoteState = {
+      model: { title: "Remote B", text: "Line 1" },
+      meta: { ...remoteState.meta, revision: remoteState.meta.revision + 1 },
+    };
+    host.dispatchFromHost({
+      jsonrpc: "2.0",
+      method: "ui/notifications/session-updated",
+      params: {
+        sessionId: "s-extra",
+        eventSeq: 2,
+        status: "open",
+        revision: remoteState.meta.revision,
+        targetBaseCid: "bafy-extra-0",
+      },
+    });
+    await vi.advanceTimersByTimeAsync(150);
+    await flushMicrotasks();
+    root.querySelector<HTMLButtonElement>("#conflict-keep-local")!.click();
+    await flushMicrotasks();
+    expect(remoteState.model.title).toBe("Draft A");
+
+    // 5. Save conflict -> use remote
+    saveMode = "conflict";
+    saveBtn.click();
+    await flushMicrotasks();
+    root.querySelector<HTMLButtonElement>("#save-conflict-use-remote")!.click();
+    expect(statusEl.textContent).toContain("保留远端版本");
+
+    // 6. Generic error vs session-ended error in runAction
+    saveMode = "error";
+    saveBtn.click();
+    await flushMicrotasks();
+    expect(statusEl.textContent).toContain("Save transport failure");
+
+    saveMode = "ended";
+    saveBtn.click();
+    await flushMicrotasks();
+    expect(statusEl.textContent).toContain("会话已结束");
 
     view.dispose();
   });

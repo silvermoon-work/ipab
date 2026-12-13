@@ -262,6 +262,33 @@ describe("@ipab/open-sdk embedded view integration", { tags: ["unit"] }, () => {
     expect(abortSpy).not.toHaveBeenCalled();
     expect(session.status).toBe("open");
 
+    // Passing embeddedViews without context must throw
+    expect(() =>
+      createEditorMcpServer(editor, session, {
+        embeddedViews: registry,
+      }),
+    ).toThrow("embeddedViews.context is required");
+
+    // Custom toolName & maxBytes are forwarded cleanly
+    const customServer = createEditorMcpServer(editor, session, {
+      embeddedViews: {
+        context: hostContext,
+        registry,
+        toolName: "custom_embedded_load",
+        maxBytes: 64 * 1024,
+      },
+    });
+    const [customClientT, customServerT] = InMemoryTransport.createLinkedPair();
+    await customServer.connect(customServerT);
+    const customClient = new Client({ name: "custom-ev", version: "1.0.0" });
+    await customClient.connect(customClientT);
+    const customTools = await customClient.listTools();
+    expect(customTools.tools.map((t) => t.name)).toContain(
+      "custom_embedded_load",
+    );
+    await customClient.close();
+    await customServer.close();
+
     await mcpClient.close();
     await server.close();
   });

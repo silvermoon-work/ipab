@@ -8,3 +8,12 @@
 {"at":"2026-12-14T03:49:43.492Z","object":"technical-spec","revision":"7692f23d66072ac19f9696ec7291978543b41681","type":"submit","upstream":"24ae09750c6f2b72b2a2c30272a2ca745359f5d8"}
 {"at":"2026-12-14T04:18:21.556Z","object":"technical-spec","revision":"8602de894700fb78f9dcc5fd67a82b3a6ed1db37","type":"submit","upstream":"24ae09750c6f2b72b2a2c30272a2ca745359f5d8"}
 {"at":"2026-12-14T06:18:34.017Z","object":"technical-spec","revision":"7ecfc4741e9807d0fb7045e311b6daa86360e797","type":"submit","upstream":"24ae09750c6f2b72b2a2c30272a2ca745359f5d8"}
+{"at":"2026-12-14T06:37:28.984Z","authority":"user","object":"technical-spec","revision":"7ecfc4741e9807d0fb7045e311b6daa86360e797","type":"accept","upstream":"24ae09750c6f2b72b2a2c30272a2ca745359f5d8"}
+{"at":"2026-12-14T06:37:28.994Z","mode":"delegated","object":"test-scope","type":"setCheckpointAcceptance"}
+{"at":"2026-12-14T06:38:11.955Z","object":"test-scope","revision":"66921f13b7728905e91e4671f43b96dcea058b25","type":"submit","upstream":"7ecfc4741e9807d0fb7045e311b6daa86360e797"}
+{"at":"2026-12-14T06:38:11.965Z","authority":"delegate","object":"test-scope","revision":"66921f13b7728905e91e4671f43b96dcea058b25","type":"accept","upstream":"7ecfc4741e9807d0fb7045e311b6daa86360e797"}
+{"at":"2026-12-14T06:49:10.290Z","object":"test-spec","revision":"d031cda2bd3da60f72b0b2184476c6ae1b34a530","type":"submit","upstream":"66921f13b7728905e91e4671f43b96dcea058b25"}
+{"at":"2026-12-14T06:49:10.300Z","authority":"delegate","object":"test-spec","revision":"d031cda2bd3da60f72b0b2184476c6ae1b34a530","type":"accept","upstream":"66921f13b7728905e91e4671f43b96dcea058b25"}
+{"at":"2026-12-14T08:39:42.462Z","object":"implementation","revision":"ce051ce68d2cf710f74bc5f50347440e03c56f7f","type":"submit","upstream":"d031cda2bd3da60f72b0b2184476c6ae1b34a530"}
+{"at":"2026-12-14T08:39:42.472Z","authority":"delegate","object":"implementation","revision":"ce051ce68d2cf710f74bc5f50347440e03c56f7f","type":"accept","upstream":"d031cda2bd3da60f72b0b2184476c6ae1b34a530"}
+{"at":"2026-12-14T09:12:12.508Z","object":"deployment","revision":"5ca30d32926a5d0565748e983ae5dde764f3d6aa","type":"submit","upstream":"ce051ce68d2cf710f74bc5f50347440e03c56f7f"}

@@ -5,6 +5,11 @@ import { dirname, join } from "node:path";
 import type * as sqlite from "node:sqlite";
 import type { DatabaseSync } from "node:sqlite";
 import type { StoreRetentionObservation } from "@ipab/ipfs-store";
+import type {
+  BundleCardLayout,
+  CardPreviewDegradedReason,
+  SafeThumbnailMimeType,
+} from "@ipab/bundle";
 import { CID } from "multiformats/cid";
 import type { BuiltinAppEntry } from "./builtins.js";
 import { HostError } from "./host-error.js";
@@ -310,6 +315,24 @@ export type ConsoleFsEntryKind = "bundle" | "dir" | "file" | "unknown";
 
 export type ConsoleFsSource = "cache" | "network" | "offline-cache";
 
+export interface ConsoleCardPreviewThumbnail {
+  readonly mimeType: SafeThumbnailMimeType;
+  readonly bytes: number;
+  readonly alt: string;
+  readonly width: number | null;
+  readonly height: number | null;
+  readonly url: string;
+}
+
+export interface ConsoleCardPreview {
+  readonly title: string;
+  readonly description: string;
+  readonly layout: BundleCardLayout;
+  readonly thumbnail: ConsoleCardPreviewThumbnail | null;
+  readonly source: "preview-file" | "manifest-fallback";
+  readonly degradedReason: CardPreviewDegradedReason | null;
+}
+
 export interface ConsoleFsEntry {
   readonly name: string;
   readonly path: string;
@@ -323,6 +346,7 @@ export interface ConsoleFsEntry {
   readonly entryCount: number | null;
   readonly available: boolean;
   readonly unavailableReason: string | null;
+  readonly cardPreview?: ConsoleCardPreview | null;
 }
 
 export interface ConsoleFsListPayload {
@@ -614,6 +638,7 @@ export interface SystemConsolePorts {
       readonly path: string;
       readonly limit: number;
       readonly cursor?: string;
+      readonly scopeId?: string;
     },
     signal: AbortSignal,
   ) => Promise<ConsoleFsListPayload>;
@@ -621,6 +646,7 @@ export interface SystemConsolePorts {
     params: {
       readonly target: SwarmCatalogEntry;
       readonly path: string;
+      readonly scopeId?: string;
     },
     signal: AbortSignal,
   ) => Promise<ConsoleFsStatPayload>;
@@ -631,6 +657,7 @@ export interface SystemConsolePorts {
       readonly kind: "all" | "bundle" | "dir" | "file";
       readonly limit: number;
       readonly offset: number;
+      readonly scopeId?: string;
     },
     signal: AbortSignal,
   ) => Promise<ConsoleFsSearchPayload>;
@@ -895,6 +922,7 @@ export function normalizeConsoleFsEntry(entry: ConsoleFsEntry): ConsoleFsEntry {
     ...entry,
     cid,
     contentLink: cid ? `ipfs://${cid}` : null,
+    cardPreview: entry.cardPreview ?? null,
   };
 }
 
@@ -2256,6 +2284,7 @@ export class SystemConsoleHost {
             path,
             limit,
             ...(cursor !== undefined ? { cursor } : {}),
+            scopeId: caller.runId,
           },
           signal,
         );
@@ -2296,7 +2325,10 @@ export class SystemConsoleHost {
             "System Console filesystem stat is unavailable.",
           );
         }
-        const payload = await this.ports.fsStat({ target, path }, signal);
+        const payload = await this.ports.fsStat(
+          { target, path, scopeId: caller.runId },
+          signal,
+        );
         const response: ConsoleFsStatResponse = {
           snapshotVersion,
           sampledAt,
@@ -2372,6 +2404,7 @@ export class SystemConsoleHost {
             kind: entryKind,
             limit,
             offset,
+            scopeId: caller.runId,
           },
           signal,
         );

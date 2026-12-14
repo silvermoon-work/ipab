@@ -44,7 +44,7 @@ function errorText(cause: unknown): string {
 
 export const POLL_INTERVAL_MS = 3_000;
 
-interface ConsoleAppProps {
+export interface ConsoleAppProps {
   readonly initial: InitialConsoleBootstrap;
   readonly client?: ConsoleClientPort;
   readonly pollIntervalMs?: number;

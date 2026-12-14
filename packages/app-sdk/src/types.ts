@@ -73,7 +73,10 @@ export interface IpabOpenSessionExtension {
   deriveBundle(
     inputCid: string,
     replacements: Readonly<Record<string, Uint8Array>>,
-    options?: { readonly signal?: AbortSignal },
+    options?: {
+      readonly signal?: AbortSignal;
+      readonly previewPath?: string;
+    },
   ): Promise<string>;
   submitBundleResult(
     cid: string,

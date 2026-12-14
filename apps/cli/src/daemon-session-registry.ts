@@ -712,6 +712,10 @@ export interface SessionRegistryOptions {
     target: string,
     swarm: string | null,
   ) => Promise<boolean> | boolean;
+  readonly onSessionScopeReleased?: (
+    sessionId: string,
+    runId: string | null,
+  ) => void;
 }
 
 export class SessionRegistryError extends HostError {
@@ -2084,6 +2088,8 @@ export class SessionRegistry implements EmbedRegistryHost {
         swarm: string | null,
       ) => Promise<boolean> | boolean)
     | undefined;
+  private readonly onSessionScopeReleased:
+    ((sessionId: string, runId: string | null) => void) | undefined;
   private shuttingDown = false;
 
   private readonly sessions = new Map<string, InternalSession>();
@@ -2134,6 +2140,7 @@ export class SessionRegistry implements EmbedRegistryHost {
     this.getBuiltinConsoleCidFn = options.getBuiltinConsoleCid;
     this.isRunEmbedCapableFn = options.isRunEmbedCapable;
     this.canRunReadEmbedTargetFn = options.canRunReadEmbedTarget;
+    this.onSessionScopeReleased = options.onSessionScopeReleased;
     this.embedManager = new EmbedSessionManager(this, options.embedLimits);
   }
 
@@ -2460,6 +2467,7 @@ export class SessionRegistry implements EmbedRegistryHost {
     if (isSessionTerminal(status)) {
       session.owned = false;
       this.resetSessionAssetBundles(session);
+      this.releaseSessionScope(session);
     }
     if (isSessionTerminal(status) || status === "closing") {
       if (session.embeddedViewports.size > 0) {
@@ -2493,6 +2501,10 @@ export class SessionRegistry implements EmbedRegistryHost {
     if (session.ephemeralLifecycle.kind !== "managed") {
       session.ephemeralLifecycle = { kind: "managed" };
     }
+  }
+
+  private releaseSessionScope(session: InternalSession): void {
+    this.onSessionScopeReleased?.(session.sessionId, session.runId);
   }
 
   private clearIdleTimer(session: InternalSession): void {
@@ -4130,6 +4142,7 @@ export class SessionRegistry implements EmbedRegistryHost {
           })
           .catch(() => {});
       }
+      this.releaseSessionScope(session);
       this.sessions.delete(sessionId);
       await this.persist();
       throw cause;
@@ -5122,6 +5135,7 @@ export class SessionRegistry implements EmbedRegistryHost {
       session.saved = false;
       session.outputCid = null;
       session.updatedAt = new Date().toISOString();
+      this.releaseSessionScope(session);
       await this.persist();
       this.emitSessionState(session);
       return {
@@ -5542,6 +5556,7 @@ export class SessionRegistry implements EmbedRegistryHost {
         session.published = published;
         session.updatedAt = new Date().toISOString();
         this.resetSessionAssetBundles(session);
+        this.releaseSessionScope(session);
         await this.persist();
         this.emitSessionState(session);
 
@@ -5635,6 +5650,7 @@ export class SessionRegistry implements EmbedRegistryHost {
       session.saved = false;
       session.outputCid = null;
       session.updatedAt = new Date().toISOString();
+      this.releaseSessionScope(session);
       await this.persist();
       return {
         sessionId: session.sessionId,
@@ -5946,6 +5962,7 @@ export class SessionRegistry implements EmbedRegistryHost {
       session.outputCid = committedCid;
       session.updatedAt = new Date().toISOString();
       this.resetSessionAssetBundles(session);
+      this.releaseSessionScope(session);
       await this.persist();
       this.emitSessionState(session);
       return {
@@ -6200,6 +6217,7 @@ export class SessionRegistry implements EmbedRegistryHost {
     }
     const runId = session.runId;
     this.clearIdleTimer(session);
+    this.releaseSessionScope(session);
     this.sessions.delete(sessionId);
     await this.persist();
     return { removed: true, runId };
@@ -6211,6 +6229,7 @@ export class SessionRegistry implements EmbedRegistryHost {
     for (const session of this.sessions.values()) {
       this.clearIdleTimer(session);
       this.clearEphemeralGraceTimer(session);
+      this.releaseSessionScope(session);
       if (!isSessionTerminal(session.status) && session.managedApp) {
         if (
           session.origin === "daemon" &&

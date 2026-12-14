@@ -6,7 +6,13 @@ import {
   useState,
   type KeyboardEvent,
 } from "react";
-import { ChevronLeft, ChevronRight, RefreshCw } from "lucide-react";
+import {
+  ChevronLeft,
+  ChevronRight,
+  LayoutGrid,
+  List,
+  RefreshCw,
+} from "lucide-react";
 import type {
   EmbedLimitsConfig,
   EmbedSessionTargetRequest,
@@ -26,6 +32,7 @@ import type {
   SelectionState,
   SwarmSelectionContextValue,
 } from "./swarm-context.js";
+import { ArtifactCard } from "./ArtifactCard.js";
 import { EmbeddedSessionFrame } from "./EmbeddedSessionFrame.js";
 import { EntryKindIcon, FileInspector } from "./FileInspector.js";
 
@@ -498,6 +505,8 @@ function useIsNarrowViewport(breakpointPx = 760): boolean {
   return narrow;
 }
 
+export type FileExplorerViewMode = "list" | "cards";
+
 export interface FileExplorerViewProps {
   readonly swarmCtx: SwarmSelectionContextValue;
   readonly explorer: FileExplorerState;
@@ -520,6 +529,7 @@ export function FileExplorerView({
   embedLimits,
 }: FileExplorerViewProps) {
   const isNarrow = useIsNarrowViewport(760);
+  const [viewMode, setViewMode] = useState<FileExplorerViewMode>("list");
   const selectedSwarm = swarmCtx.selectedSwarm;
   const blocked = isSwarmFsBlocked(selectedSwarm, swarmCtx.selectionState);
 
@@ -736,6 +746,22 @@ export function FileExplorerView({
     }
   };
 
+  const handleCardActivate = (entry: ConsoleFsEntry) => {
+    if (entry.kind === "dir" && entry.available) {
+      explorer.navigate(entry.path);
+      return;
+    }
+    if (
+      entry.kind === "bundle" &&
+      entry.available &&
+      (embedClient || onOpenEmbeddedBundle)
+    ) {
+      openEmbeddedBundle(entry);
+      return;
+    }
+    selectRowEntry(entry);
+  };
+
   const showInspectorOverlay = isNarrow && explorer.selectedEntry !== null;
 
   return (
@@ -801,6 +827,45 @@ export function FileExplorerView({
           {explorer.listLoading && (
             <span className="badge badge-muted">加载中…</span>
           )}
+          <div
+            className="view-mode-toggle"
+            role="group"
+            aria-label="视图切换"
+            data-testid="explorer-view-mode-toggle"
+          >
+            <button
+              type="button"
+              className={
+                viewMode === "list"
+                  ? "view-mode-btn view-mode-btn-active"
+                  : "view-mode-btn"
+              }
+              aria-pressed={viewMode === "list"}
+              data-view-mode="list"
+              onClick={() => {
+                setViewMode("list");
+              }}
+            >
+              <List size={14} aria-hidden="true" />
+              <span>列表</span>
+            </button>
+            <button
+              type="button"
+              className={
+                viewMode === "cards"
+                  ? "view-mode-btn view-mode-btn-active"
+                  : "view-mode-btn"
+              }
+              aria-pressed={viewMode === "cards"}
+              data-view-mode="cards"
+              onClick={() => {
+                setViewMode("cards");
+              }}
+            >
+              <LayoutGrid size={14} aria-hidden="true" />
+              <span>卡片</span>
+            </button>
+          </div>
         </div>
       </div>
 
@@ -850,86 +915,110 @@ export function FileExplorerView({
               </div>
             ) : (
               <>
-                <div
-                  className="finder-list"
-                  role="listbox"
-                  aria-label="文件列表"
-                  data-testid="finder-list"
-                >
-                  {explorer.entries.map((entry, index) => {
-                    const displayName = entryDisplayName(entry);
-                    const isSelected =
-                      explorer.selectedEntry?.path === entry.path;
-                    const canEnter =
-                      (entry.kind === "bundle" || entry.kind === "dir") &&
-                      entry.available;
-                    const showPathHint = duplicateNames.has(displayName);
-                    return (
-                      <div
+                {viewMode === "cards" ? (
+                  <div
+                    className="artifact-card-grid"
+                    role="listbox"
+                    aria-label="卡片视图"
+                    data-testid="artifact-card-grid"
+                  >
+                    {explorer.entries.map((entry) => (
+                      <ArtifactCard
                         key={entry.path}
-                        role="option"
-                        tabIndex={0}
-                        aria-selected={isSelected}
-                        className={
-                          isSelected
-                            ? "finder-row finder-row-selected"
-                            : "finder-row"
-                        }
-                        data-entry-path={entry.path}
-                        data-entry-kind={entry.kind}
-                        onClick={() => {
-                          selectRowEntry(entry);
-                        }}
-                        onDoubleClick={() => {
-                          if (
-                            entry.kind === "bundle" &&
-                            entry.available &&
-                            embedClient
-                          ) {
-                            openEmbeddedBundle(entry);
-                          } else if (canEnter) {
-                            explorer.navigate(entry.path);
+                        entry={entry}
+                        selected={explorer.selectedEntry?.path === entry.path}
+                        showPathHint={duplicateNames.has(
+                          entryDisplayName(entry),
+                        )}
+                        onSelect={selectRowEntry}
+                        onActivate={handleCardActivate}
+                      />
+                    ))}
+                  </div>
+                ) : (
+                  <div
+                    className="finder-list"
+                    role="listbox"
+                    aria-label="文件列表"
+                    data-testid="finder-list"
+                  >
+                    {explorer.entries.map((entry, index) => {
+                      const displayName = entryDisplayName(entry);
+                      const isSelected =
+                        explorer.selectedEntry?.path === entry.path;
+                      const canEnter =
+                        (entry.kind === "bundle" || entry.kind === "dir") &&
+                        entry.available;
+                      const showPathHint = duplicateNames.has(displayName);
+                      return (
+                        <div
+                          key={entry.path}
+                          role="option"
+                          tabIndex={0}
+                          aria-selected={isSelected}
+                          className={
+                            isSelected
+                              ? "finder-row finder-row-selected"
+                              : "finder-row"
                           }
-                        }}
-                        onKeyDown={(event) => {
-                          handleRowKeyDown(event, entry, index);
-                        }}
-                      >
-                        <EntryKindIcon
-                          kind={entry.kind}
-                          available={entry.available}
-                          size={16}
-                        />
-                        <span className="finder-row-name" title={entry.path}>
-                          {displayName}
-                        </span>
-                        {showPathHint && (
-                          <span className="finder-row-dup mono">
-                            {entry.path}
-                          </span>
-                        )}
-                        {!entry.available && (
-                          <span className="finder-row-unavailable">不可用</span>
-                        )}
-                        {canEnter && (
-                          <button
-                            type="button"
-                            className="finder-row-enter"
-                            data-testid="finder-row-enter"
-                            aria-label={`进入 ${displayName}`}
-                            title={`进入 ${displayName}`}
-                            onClick={(event) => {
-                              event.stopPropagation();
+                          data-entry-path={entry.path}
+                          data-entry-kind={entry.kind}
+                          onClick={() => {
+                            selectRowEntry(entry);
+                          }}
+                          onDoubleClick={() => {
+                            if (
+                              entry.kind === "bundle" &&
+                              entry.available &&
+                              embedClient
+                            ) {
+                              openEmbeddedBundle(entry);
+                            } else if (canEnter) {
                               explorer.navigate(entry.path);
-                            }}
-                          >
-                            <ChevronRight size={15} aria-hidden="true" />
-                          </button>
-                        )}
-                      </div>
-                    );
-                  })}
-                </div>
+                            }
+                          }}
+                          onKeyDown={(event) => {
+                            handleRowKeyDown(event, entry, index);
+                          }}
+                        >
+                          <EntryKindIcon
+                            kind={entry.kind}
+                            available={entry.available}
+                            size={16}
+                          />
+                          <span className="finder-row-name" title={entry.path}>
+                            {displayName}
+                          </span>
+                          {showPathHint && (
+                            <span className="finder-row-dup mono">
+                              {entry.path}
+                            </span>
+                          )}
+                          {!entry.available && (
+                            <span className="finder-row-unavailable">
+                              不可用
+                            </span>
+                          )}
+                          {canEnter && (
+                            <button
+                              type="button"
+                              className="finder-row-enter"
+                              data-testid="finder-row-enter"
+                              aria-label={`进入 ${displayName}`}
+                              title={`进入 ${displayName}`}
+                              onClick={(event) => {
+                                event.stopPropagation();
+                                explorer.navigate(entry.path);
+                              }}
+                            >
+                              <ChevronRight size={15} aria-hidden="true" />
+                            </button>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
 
                 {(explorer.listResponse?.truncated ||
                   explorer.listResponse?.nextCursor) && (

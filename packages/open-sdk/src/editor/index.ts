@@ -4,6 +4,7 @@ export {
   type ImageContent,
   type OperatorApplyResult,
   defineEditor,
+  isOpenSavePatch,
   supportedTypes,
   type BundleCodec,
   type BundleTypeDefinition,
@@ -14,12 +15,17 @@ export {
   type OpenBundleReader,
   type OpenFilePatch,
   type OpenOperationOptions,
+  type OpenSavePatch,
   type SchemaParser,
   type SupportedOpenType,
   type ViewerCodec,
   type ViewerQuery,
   type ViewerViewDeclaration,
 } from "../declarations.js";
+export {
+  createCardPreviewPatch,
+  type CardPreviewPatchInput,
+} from "../preview.js";
 export {
   createHostStorage,
   readOpenFile,

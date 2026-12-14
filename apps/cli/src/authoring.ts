@@ -29,7 +29,9 @@ import {
   openBundle,
   openSchema,
   parseBundleManifest,
+  parseBundlePreview,
   parseBundleType,
+  validateBundleThumbnailPath,
   ContentBundleError,
 } from "@ipab/bundle";
 import type {
@@ -117,6 +119,33 @@ async function definitionAt(path: string, options: AuthoringOptions) {
     await localFile(path, bundleLimits.parsingBytes, options),
   );
 }
+async function protectedPreviewPaths(
+  tree: Awaited<ReturnType<typeof filesystemTree>>,
+  manifest: BundleManifest | undefined,
+  options: AuthoringOptions,
+): Promise<string[]> {
+  if (!manifest?.preview) return [];
+  const paths = [manifest.preview];
+  try {
+    const previewBytes = await readBytes(
+      tree,
+      manifest.preview,
+      bundleLimits.previewManifestBytes,
+      options,
+    );
+    const preview = parseBundlePreview(
+      previewBytes,
+      bundleLimits.previewManifestBytes,
+    );
+    if (preview.thumbnail) {
+      paths.push(validateBundleThumbnailPath(preview.thumbnail.path, manifest));
+    }
+  } catch (cause) {
+    if (options.signal?.aborted) throw cause;
+    // Missing or malformed preview manifests are reported with exact diagnostics by openBundle/encodeBundleCar.
+  }
+  return paths;
+}
 export async function selectedTree(
   root: string,
   output: string | undefined,
@@ -163,8 +192,26 @@ export async function selectedTree(
         pathKey(path).startsWith(`${pathKey(outputDir)}/`)),
     ) ||
     matcher.ignores(directory ? `${path}/` : path);
-  for (const required of [".bundle.yaml", definition.entry, definition.type])
-    if (excluded(required, false))
+  const isExcludedWithAncestors = (filePath: string): boolean => {
+    if (excluded(filePath, false)) return true;
+    const parts = filePath.split("/");
+    for (let i = 1; i < parts.length; i++) {
+      if (excluded(parts.slice(0, i).join("/"), true)) return true;
+    }
+    return false;
+  };
+  const previewPaths = await protectedPreviewPaths(
+    original,
+    definition,
+    options,
+  );
+  for (const required of [
+    ".bundle.yaml",
+    definition.entry,
+    definition.type,
+    ...previewPaths,
+  ])
+    if (isExcludedWithAncestors(required))
       throw new HostError(
         `Required bundle file is excluded: ${required}. Fix .bundle-ignore or choose an output outside the entry tree.`,
       );
@@ -617,6 +664,14 @@ export async function buildBundle(
     ? join(root, manifest?.type ?? ".bundle-type.yaml")
     : path;
   const definition = await definitionAt(definitionPath, options);
+  const previewProtectedPaths =
+    stat.isDirectory() && manifest?.preview
+      ? await protectedPreviewPaths(
+          await filesystemTree(root),
+          manifest,
+          options,
+        )
+      : [];
   if (
     [
       definitionPath,
@@ -626,12 +681,15 @@ export async function buildBundle(
         ? [
             resolve(root, ...manifest.entry.split("/")),
             resolve(root, ...manifest.type.split("/")),
+            ...previewProtectedPaths.map((item) =>
+              resolve(root, ...item.split("/")),
+            ),
           ]
         : []),
     ].some((input) => pathKey(output) === pathKey(input))
   )
     throw new HostError(
-      "Output cannot overwrite a bundle definition, ignore file or entry, even with --replace.",
+      "Output cannot overwrite a bundle definition, ignore file, entry, or declared preview file, even with --replace.",
     );
   await outputAvailable(output, Boolean(options.replace));
   const encoded = options.schemaOnly

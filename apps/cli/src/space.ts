@@ -4,7 +4,13 @@ import * as dagPb from "@ipld/dag-pb";
 import { CID } from "multiformats/cid";
 import { sha256 } from "multiformats/hashes/sha2";
 import type { IpfsStore } from "@ipab/ipfs-store";
-import { openBundle, type ContentBundle } from "@ipab/bundle";
+import {
+  normalizeBundleManifest,
+  openBundle,
+  safePath,
+  type ContentBundle,
+} from "@ipab/bundle";
+import { stringify as stringifyYaml } from "yaml";
 import { isSwarmRootSchema } from "./swarm-meta.js";
 import { HostError, message, object } from "./errors.js";
 import { Ownership } from "./history.js";
@@ -146,21 +152,63 @@ export async function loadApp(
   };
 }
 
+export interface DeriveBundleOptions {
+  readonly signal?: AbortSignal;
+  readonly previewPath?: string;
+}
+
+function pathsConflict(left: string, right: string): boolean {
+  const a = left.toLowerCase();
+  const b = right.toLowerCase();
+  return a === b || a.startsWith(`${b}/`) || b.startsWith(`${a}/`);
+}
+
+function encodeDerivedManifestYaml(manifest: {
+  readonly title: string;
+  readonly description: string;
+  readonly entry: string;
+  readonly type: string;
+  readonly preview: string;
+}): Uint8Array {
+  const serialized = stringifyYaml({
+    title: manifest.title,
+    ...(manifest.description.length > 0
+      ? { description: manifest.description }
+      : {}),
+    entry: manifest.entry,
+    type: manifest.type,
+    preview: manifest.preview,
+  });
+  return new TextEncoder().encode(
+    serialized.endsWith("\n") ? serialized : `${serialized}\n`,
+  );
+}
+
 /** Checkpoints are owned by the execution, not pins; only the final result is handed to history. */
 export async function deriveBundle(
   inputCid: string,
   replacements: unknown,
   store: IpfsStore,
   owner: Ownership,
-  signal?: AbortSignal,
+  signalOrOptions?: AbortSignal | DeriveBundleOptions,
 ): Promise<string> {
+  const signal =
+    signalOrOptions instanceof AbortSignal
+      ? signalOrOptions
+      : signalOrOptions?.signal;
+  const rawPreviewPath =
+    signalOrOptions instanceof AbortSignal
+      ? undefined
+      : signalOrOptions?.previewPath;
   signal?.throwIfAborted();
-  const changes = Object.entries(object(replacements, "Bundle replacements"));
+  const replacementRecord = object(replacements, "Bundle replacements");
+  const changes = Object.entries(replacementRecord);
   if (changes.length > MAX_PATHS)
     throw new HostError("Bundle replacement path limit exceeded.");
   let total = 0;
   for (const [path, value] of changes) {
     relativePath(path);
+    safePath(path);
     if (!(value instanceof Uint8Array))
       throw new HostError("Bundle replacements must contain byte arrays.");
     total += value.byteLength;
@@ -169,6 +217,61 @@ export async function deriveBundle(
   }
   const input = CID.parse(inputCid).toV1().toString();
   const original = await validatedBundle(input, store, owner, signal);
+  for (const [path] of changes) {
+    if (
+      pathsConflict(path, ".bundle.yaml") ||
+      pathsConflict(path, original.manifest.type)
+    ) {
+      throw new HostError(
+        "Bundle replacements cannot modify .bundle.yaml or the type definition (must preserve the input's exact type CID).",
+      );
+    }
+  }
+
+  let updatedManifestBytes: Uint8Array | undefined;
+  if (rawPreviewPath !== undefined) {
+    if (typeof rawPreviewPath !== "string" || !rawPreviewPath.trim()) {
+      throw new HostError(
+        "Bundle derivation previewPath must be a non-empty string.",
+      );
+    }
+    const normalizedPreviewPath = safePath(rawPreviewPath);
+    relativePath(normalizedPreviewPath);
+    for (const reserved of [
+      ".bundle.yaml",
+      ".bundle-ignore",
+      original.manifest.entry,
+      original.manifest.type,
+    ]) {
+      if (pathsConflict(normalizedPreviewPath, reserved)) {
+        throw new HostError(
+          `Bundle derivation previewPath "${normalizedPreviewPath}" conflicts with "${reserved}".`,
+        );
+      }
+    }
+    if (
+      !Object.prototype.hasOwnProperty.call(
+        replacementRecord,
+        normalizedPreviewPath,
+      )
+    ) {
+      throw new HostError(
+        `Bundle derivation previewPath "${normalizedPreviewPath}" must be provided in replacements.`,
+      );
+    }
+    const updatedManifest = normalizeBundleManifest({
+      title: original.manifest.title,
+      description: original.manifest.description,
+      entry: original.manifest.entry,
+      type: original.manifest.type,
+      preview: normalizedPreviewPath,
+    });
+    updatedManifestBytes = encodeDerivedManifestYaml({
+      ...updatedManifest,
+      preview: normalizedPreviewPath,
+    });
+  }
+
   const id = randomUUID();
   const session = `ipab-derive:${owner.state.identity}:${id}`;
   const temporary = await Ownership.create(
@@ -180,6 +283,9 @@ export async function deriveBundle(
   try {
     const output = new OutputSpace(store, temporary, session, signal);
     const replaced = new Set(changes.map(([path]) => path));
+    if (updatedManifestBytes !== undefined) {
+      replaced.add(".bundle.yaml");
+    }
     for (const path of original.files) {
       signal?.throwIfAborted();
       if (replaced.has(path)) continue;
@@ -189,8 +295,13 @@ export async function deriveBundle(
       );
       await output.link(path, file.cid.toString(), signal);
     }
-    for (const [path, value] of changes) {
-      const content = value as Uint8Array;
+    const writes: Array<readonly [string, Uint8Array]> = changes.map(
+      ([path, value]) => [path, value as Uint8Array] as const,
+    );
+    if (updatedManifestBytes !== undefined) {
+      writes.push([".bundle.yaml", updatedManifestBytes]);
+    }
+    for (const [path, content] of writes) {
       const chunks = async function* () {
         for (let offset = 0; offset < content.length; offset += CHUNK_BYTES) {
           signal?.throwIfAborted();

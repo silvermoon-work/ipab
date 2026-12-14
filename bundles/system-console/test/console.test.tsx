@@ -9764,16 +9764,10 @@ describe(
         });
         expect(container.querySelector(".operation-banner")).toBeNull();
 
-        // Switch to Connections (Swarms) tab and trigger manual refresh (success + error)
-        const connTab = [...container.querySelectorAll('[role="tab"]')].find(
-          (el) => el.textContent.trim() === "Swarms",
-        ) as HTMLElement;
-        await act(async () => {
-          connTab.click();
-          await flush();
-        });
+        // Switch to System Settings -> Connections and trigger manual refresh (success + error)
+        await openSystemSettingsViaMenu(container, "connections");
         const refreshBtn = container.querySelector<HTMLButtonElement>(
-          '[aria-label="Probe Hubs"]',
+          '[data-testid="connections-probe-all"]',
         )!;
         await act(async () => {
           refreshBtn.click();

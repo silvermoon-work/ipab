@@ -30,6 +30,10 @@ pnpm check
 权威 sessionId／revision。协商退出 Session 的后续 change 不纳入本轮，
 留至下一版 CLI RC。Store、Web App SDK、Hub Protocol 与 Hub 复用已发布版本。
 
+候选后续经确认纳入 main `a2d49d96a68c28a0932b1a23fbbe474770986913`
+中的 Console 顶栏、Sessions 与系统设置改版。发布前补齐新增功能的行为回归，
+保持原有四项 90% 覆盖率门槛；完整 Release validation 通过前不将候选推至 main。
+
 发布顺序为 App SDK、Bundle → Builder、MCP Apps SDK → Open SDK、CLI。
 旧 CLI 无法完整承载上述新能力，旧 Bundle 解析器也会拒绝新增的 `preview` 字段；
 消费者应配套升级。准确发布提交仍须通过日常 CI 和完整 Release validation，

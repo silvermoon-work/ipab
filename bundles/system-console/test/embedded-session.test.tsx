@@ -907,6 +907,34 @@ describe(
             details: { schemaCid: "bafy_schema" },
           },
         });
+        for (const [index, cause] of [
+          new Error("Host disconnected"),
+          "Host disconnected",
+          { code: " ", details: [] },
+        ].entries()) {
+          vi.mocked(port.embedOpen).mockRejectedValueOnce(cause);
+          const failure = await rpc(
+            "tools/call",
+            {
+              name: "console_embed_open",
+              arguments: { kind: "session", sessionId: "s-child" },
+            },
+            20 + index,
+          );
+          const message =
+            cause instanceof Error ? cause.message : String(cause);
+          expect(failure.result).toMatchObject({
+            isError: true,
+            content: [{ type: "text", text: message }],
+            structuredContent: { message, error: { message } },
+          });
+          expect(failure.result?.["structuredContent"]).not.toHaveProperty(
+            "code",
+          );
+          expect(failure.result?.["structuredContent"]).not.toHaveProperty(
+            "details",
+          );
+        }
 
         // Verify createMcpConsoleClient propagates ConsoleToolError with code
         const mcpClient = createMcpConsoleClient(async (name, args) => {
@@ -1914,6 +1942,468 @@ describe(
         ...overrides,
       };
     }
+
+    it.each([
+      {
+        policy: "discard" as const,
+        label: "丢弃修改并关闭",
+        errorLabel: "丢弃修改并关闭失败",
+      },
+      {
+        policy: "keep-detached" as const,
+        label: "保留在后台",
+        errorLabel: "保留在后台失败",
+      },
+    ])(
+      "preserves the dirty session when $policy fails and lets the user cancel",
+      async ({ policy, label, errorLabel }) => {
+        const handle = makeMcpHandle({ attachMode: "ephemeral_spawn" });
+        const client = makeStandaloneEmbedClient({
+          embedOpen: vi.fn(() => Promise.resolve(handle)),
+          embedDetach: vi.fn(() =>
+            Promise.reject(new Error("Host disconnected")),
+          ),
+        });
+        const onCloseRequest = vi.fn();
+        const onCancelCloseConfirm = vi.fn();
+        const container = document.createElement("div");
+        document.body.appendChild(container);
+        const root = createRoot(container);
+        const props = {
+          request: {
+            kind: "target" as const,
+            target: "ipab://local/dirty",
+          },
+          client,
+          onCloseRequest,
+          onCancelCloseConfirm,
+          initialOpenMetadata: {
+            supportsOpenSave: true,
+            dirty: true,
+            confirmedCid: "bafy_confirmed",
+          },
+        };
+        try {
+          await act(async () => {
+            root.render(
+              createElement(EmbeddedSessionFrame, {
+                ...props,
+                confirmCloseRequested: true,
+              }),
+            );
+            await flush();
+          });
+          const choice = [...container.querySelectorAll("button")].find(
+            (button) => button.textContent.trim() === label,
+          )!;
+          await act(async () => {
+            choice.click();
+            await flush();
+          });
+          expect(client.embedDetach).toHaveBeenCalledWith({
+            embedId: handle.embedId,
+            dirtyPolicy: policy,
+            graceMs: 0,
+          });
+          expect(
+            container.querySelector('[data-testid="embed-dirty-error"]')
+              ?.textContent,
+          ).toContain(errorLabel);
+          expect(onCloseRequest).not.toHaveBeenCalled();
+          expect(
+            container.querySelector('[data-testid="embed-iframe"]'),
+          ).toBeTruthy();
+          const cancel = [...container.querySelectorAll("button")].find(
+            (button) => button.textContent.trim() === "取消",
+          )!;
+          await act(async () => {
+            cancel.click();
+            root.render(
+              createElement(EmbeddedSessionFrame, {
+                ...props,
+                confirmCloseRequested: false,
+              }),
+            );
+            await flush();
+          });
+          expect(onCancelCloseConfirm).toHaveBeenCalledOnce();
+          expect(
+            container.querySelector('[data-testid="embed-dirty-confirm"]'),
+          ).toBeNull();
+          expect(client.embedDetach).toHaveBeenCalledOnce();
+        } finally {
+          await act(async () => {
+            root.unmount();
+            await flush();
+          });
+          container.remove();
+        }
+      },
+    );
+
+    it.each([
+      {
+        cause: new Error("EMBED_NO_UI: headless session"),
+        testId: "embed-error-no-ui",
+        message: "无可视化 UI",
+      },
+      {
+        cause: "EMBED_FORBIDDEN: host denied access",
+        testId: "embed-error-EMBED_FORBIDDEN",
+        message: "host denied access",
+      },
+      {
+        cause: new Error("Host disconnected"),
+        testId: "embed-error-EMBED_SESSION_UNAVAILABLE",
+        message: "Host disconnected",
+      },
+    ])(
+      "reports unavailable embedded sessions honestly: $testId",
+      async ({ cause, testId, message }) => {
+        const onViewLogs = vi.fn();
+        const client = makeStandaloneEmbedClient({
+          embedOpen: vi.fn(() => Promise.reject(cause)),
+        });
+        const container = document.createElement("div");
+        document.body.appendChild(container);
+        const root = createRoot(container);
+        try {
+          await act(async () => {
+            root.render(
+              createElement(EmbeddedSessionFrame, {
+                request: { kind: "session", sessionId: "s-unavailable" },
+                client,
+                onViewLogs,
+              }),
+            );
+            await flush();
+          });
+          const card = container.querySelector(`[data-testid="${testId}"]`)!;
+          expect(card.textContent).toContain(message);
+          expect(
+            container.querySelector('[data-testid="embed-iframe"]'),
+          ).toBeNull();
+          if (testId === "embed-error-no-ui") {
+            await act(async () => {
+              card.querySelector("button")!.click();
+              await flush();
+            });
+            expect(onViewLogs).toHaveBeenCalledOnce();
+          } else {
+            await act(async () => {
+              card.querySelector("button")!.click();
+              await flush();
+            });
+            expect(client.embedOpen).toHaveBeenCalledTimes(2);
+          }
+        } finally {
+          act(() => root.unmount());
+          container.remove();
+        }
+      },
+    );
+
+    it("keeps fullscreen local and copies only the safe fallback Web UI URL", async () => {
+      vi.useFakeTimers();
+      const writeText = vi.fn(() => Promise.resolve());
+      vi.stubGlobal("navigator", { clipboard: { writeText } });
+      const webUrl = "http://127.0.0.1:41234/ui/sessions/s-web";
+      const client = makeStandaloneEmbedClient({
+        embedOpen: vi.fn<ConsoleEmbedClientPort["embedOpen"]>(() =>
+          Promise.resolve({
+            embedId: "emb_web_actions",
+            childSessionId: "s-web",
+            attachMode: "attach",
+            status: "active",
+            readOnly: false,
+            uiKind: "web-app",
+            webUrl,
+          }),
+        ),
+      });
+      const onOpenExternal = vi.fn();
+      const container = document.createElement("div");
+      document.body.appendChild(container);
+      const root = createRoot(container);
+      try {
+        await act(async () => {
+          root.render(
+            createElement(EmbeddedSessionFrame, {
+              request: { kind: "target", target: "ipab://local/web" },
+              client,
+              onOpenExternal,
+            }),
+          );
+          await flush();
+        });
+        const frame = container.querySelector("section")!;
+        await act(async () => {
+          container
+            .querySelector<HTMLButtonElement>('[aria-label="全屏展开"]')!
+            .click();
+          await flush();
+        });
+        expect(frame.classList.contains("embed-frame-fullscreen")).toBe(true);
+        await act(async () => {
+          window.dispatchEvent(new KeyboardEvent("keydown", { key: "a" }));
+          await flush();
+        });
+        expect(frame.classList.contains("embed-frame-fullscreen")).toBe(true);
+        await act(async () => {
+          window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+          await flush();
+        });
+        expect(frame.classList.contains("embed-frame-fullscreen")).toBe(false);
+        for (const link of container.querySelectorAll("a")) {
+          link.addEventListener("click", (event) => event.preventDefault());
+          await act(async () => {
+            link.click();
+            await flush();
+          });
+        }
+        expect(onOpenExternal).toHaveBeenCalledTimes(2);
+        expect(onOpenExternal).toHaveBeenCalledWith(webUrl);
+        const copy = [...container.querySelectorAll("button")].find((button) =>
+          button.textContent.includes("复制链接"),
+        )!;
+        for (let count = 0; count < 2; count++) {
+          await act(async () => {
+            copy.click();
+            await flush();
+          });
+          expect(copy.textContent).toContain("已复制链接");
+        }
+        expect(writeText).toHaveBeenCalledTimes(2);
+        expect(writeText).toHaveBeenCalledWith(webUrl);
+        writeText.mockRejectedValueOnce(new Error("Clipboard unavailable"));
+        await act(async () => {
+          copy.click();
+          await flush();
+        });
+        expect(copy.textContent).not.toContain("已复制链接");
+        await act(async () => {
+          vi.advanceTimersByTime(2200);
+          await flush();
+        });
+        expect(copy.textContent).not.toContain("已复制链接");
+        expect(client.embedOpen).toHaveBeenCalledOnce();
+      } finally {
+        act(() => root.unmount());
+        container.remove();
+      }
+    });
+
+    it("does not apply an old dirty-close failure to a newly opened child session", async () => {
+      let rejectDetach: ((cause: Error) => void) | undefined;
+      const oldHandle = makeMcpHandle({
+        embedId: "emb_old_dirty",
+        attachMode: "ephemeral_spawn",
+      });
+      const newHandle = makeMcpHandle({
+        embedId: "emb_new_clean",
+        childSessionId: "s-new",
+      });
+      const client = makeStandaloneEmbedClient({
+        embedOpen: vi
+          .fn<ConsoleEmbedClientPort["embedOpen"]>()
+          .mockResolvedValueOnce(oldHandle)
+          .mockResolvedValueOnce(newHandle),
+        embedDetach: vi
+          .fn<ConsoleEmbedClientPort["embedDetach"]>()
+          .mockImplementationOnce(
+            () =>
+              new Promise((_resolve, reject) => {
+                rejectDetach = reject;
+              }),
+          )
+          .mockImplementation((request) =>
+            Promise.resolve({
+              embedId: request.embedId,
+              childSessionId: "s-new",
+              outcome: { kind: "detached" },
+            }),
+          ),
+      });
+      const onCloseRequest = vi.fn();
+      const container = document.createElement("div");
+      document.body.appendChild(container);
+      const root = createRoot(container);
+      try {
+        await act(async () => {
+          root.render(
+            createElement(EmbeddedSessionFrame, {
+              request: { kind: "target", target: "ipab://local/old" },
+              client,
+              onCloseRequest,
+              confirmCloseRequested: true,
+              initialOpenMetadata: {
+                supportsOpenSave: true,
+                dirty: true,
+                confirmedCid: "bafy_old",
+              },
+            }),
+          );
+          await flush();
+        });
+        const discard = [...container.querySelectorAll("button")].find(
+          (button) => button.textContent.trim() === "丢弃修改并关闭",
+        )!;
+        await act(async () => {
+          discard.click();
+          await flush();
+        });
+        expect(discard.disabled).toBe(true);
+        expect(discard.textContent).toBe("正在关闭…");
+        await act(async () => {
+          root.render(
+            createElement(EmbeddedSessionFrame, {
+              request: { kind: "session", sessionId: "s-new" },
+              client,
+              onCloseRequest,
+            }),
+          );
+          await flush();
+          rejectDetach?.(new Error("Old child disconnected"));
+          await flush();
+        });
+        expect(container.textContent).toContain("Session s-new");
+        expect(container.textContent).not.toContain("Old child disconnected");
+        expect(
+          container.querySelector('[data-testid="embed-dirty-confirm"]'),
+        ).toBeNull();
+        expect(container.querySelector("iframe")).toBeTruthy();
+        expect(onCloseRequest).not.toHaveBeenCalled();
+      } finally {
+        await act(async () => {
+          root.unmount();
+          await flush();
+        });
+        container.remove();
+      }
+    });
+
+    it("reports bridge failures locally and replaces a revoked child frame with an explicit error", async () => {
+      const handle = makeMcpHandle();
+      const eventQueue = createEventQueue();
+      const client = makeStandaloneEmbedClient({
+        embedOpen: vi.fn(() => Promise.resolve(handle)),
+        embedEvents: vi.fn<ConsoleEmbedClientPort["embedEvents"]>(
+          (request, signal) => eventQueue.poll(request, signal),
+        ),
+        embedRpc: vi.fn(() =>
+          Promise.reject(new Error("Child transport disconnected")),
+        ),
+      });
+      const onReady = vi.fn();
+      const onSnapshot = vi.fn();
+      const onStatusChanged = vi.fn();
+      const container = document.createElement("div");
+      document.body.appendChild(container);
+      const root = createRoot(container);
+      try {
+        await act(async () => {
+          root.render(
+            createElement(EmbeddedSessionFrame, {
+              request: { kind: "session", sessionId: handle.childSessionId },
+              client,
+              onReady,
+              onSnapshot,
+              onStatusChanged,
+            }),
+          );
+          await flush();
+        });
+        const iframe = container.querySelector("iframe")!;
+        const childWindow = { postMessage: vi.fn() };
+        Object.defineProperty(iframe, "contentWindow", {
+          configurable: true,
+          value: childWindow,
+        });
+        await act(async () => {
+          iframe.dispatchEvent(new Event("load"));
+          window.dispatchEvent(
+            new MessageEvent("message", {
+              source: childWindow as unknown as Window,
+              data: {
+                jsonrpc: "2.0",
+                id: 1,
+                method: "ui/initialize",
+                params: { protocolVersion: "2026-01-26" },
+              },
+            }),
+          );
+          await flush();
+        });
+        expect(onReady).toHaveBeenCalledOnce();
+        const snapshot = makeSnapshot({ dirty: true });
+        await act(async () => {
+          eventQueue.push(handle.embedId, {
+            embedId: handle.embedId,
+            seq: 1,
+            snapshot,
+            events: [{ kind: "session-state", seq: 1, status: "active" }],
+          });
+          await flush();
+        });
+        expect(onSnapshot).toHaveBeenCalledWith(snapshot);
+        expect(onStatusChanged).toHaveBeenCalledWith(snapshot);
+        expect(
+          container.querySelector('[data-testid="embed-dirty-badge"]')
+            ?.textContent,
+        ).toBe("Unsaved");
+        await act(async () => {
+          window.dispatchEvent(
+            new MessageEvent("message", {
+              source: childWindow as unknown as Window,
+              data: {
+                jsonrpc: "2.0",
+                id: 2,
+                method: "tools/call",
+                params: { name: "read_document", arguments: {} },
+              },
+            }),
+          );
+          await flush();
+        });
+        expect(
+          container.querySelector(".embed-inline-notice")?.textContent,
+        ).toContain("Child transport disconnected");
+        expect(container.querySelector("iframe")).toBeTruthy();
+        await act(async () => {
+          container
+            .querySelector<HTMLButtonElement>('[aria-label="关闭提示"]')!
+            .click();
+          await flush();
+        });
+        expect(container.querySelector(".embed-inline-notice")).toBeNull();
+        await act(async () => {
+          eventQueue.push(handle.embedId, {
+            embedId: handle.embedId,
+            seq: 2,
+            snapshot,
+            events: [
+              {
+                kind: "embed-revoked",
+                seq: 2,
+                reason: "Parent no longer has access",
+              },
+            ],
+          });
+          await flush();
+        });
+        expect(
+          container.querySelector('[data-testid="embed-error-EMBED_REVOKED"]')
+            ?.textContent,
+        ).toContain("Parent no longer has access");
+        expect(container.querySelector("iframe")).toBeNull();
+      } finally {
+        await act(async () => {
+          root.unmount();
+          await flush();
+        });
+        container.remove();
+      }
+    });
 
     it("renders blocked-by-host-csp card with Web UI link and Copy link", async () => {
       const handle = makeMcpHandle();

@@ -818,7 +818,7 @@ describe(
   "System Console live MCP server over ipab.mcp channel (release-e2e)",
   { tags: ["release-e2e"] },
   () => {
-    it("serves all 11 MCP tools plus ui://ipab/system-console over ipab.mcp channel (TC-10 & TC-12)", async () => {
+    it("serves the domain and embedded-session MCP tools plus ui://ipab/system-console over ipab.mcp channel (TC-10 & TC-12)", async () => {
       const configBytes = new TextEncoder().encode(
         JSON.stringify({
           schemaVersion: 1,
@@ -936,7 +936,6 @@ describe(
               }>
             | undefined) ?? [];
         const toolNames = tools.map((t) => t.name);
-        // TC-08: Strictly 16 built-in MCP tools with zero additions, removals, or renames
         expect(toolNames).toEqual([
           "console_overview",
           "console_swarms",
@@ -954,8 +953,12 @@ describe(
           "console_close_preview",
           "console_close_commit",
           "console_close_status",
+          "console_embed_open",
+          "console_embed_detach",
+          "console_embed_rpc",
+          "console_embed_events",
         ]);
-        expect(toolNames).toHaveLength(16);
+        expect(toolNames).toHaveLength(20);
         expect(toolNames).not.toContain("console_set_default_swarm");
 
         for (const us01Tool of [
@@ -974,7 +977,7 @@ describe(
           });
         }
 
-        // Call all 16 domain tools
+        const embedId = "emb_00000000000000000000000000000001";
         const toolCalls: Array<[string, Record<string, unknown>]> = [
           ["console_overview", {}],
           ["console_swarms", {}],
@@ -1020,6 +1023,16 @@ describe(
             },
           ],
           ["console_close_status", { operationId: "op-1" }],
+          ["console_embed_open", { kind: "session", sessionId: "s2" }],
+          [
+            "console_embed_rpc",
+            {
+              embedId,
+              payload: { jsonrpc: "2.0", id: 1, method: "tools/list" },
+            },
+          ],
+          ["console_embed_events", { embedId, afterSeq: 0 }],
+          ["console_embed_detach", { embedId }],
         ];
         let rpcId = 10;
         for (const [name, args] of toolCalls) {
@@ -1031,6 +1044,25 @@ describe(
           expect(res.result?.isError).not.toBe(true);
           expect(res.result?.structuredContent).toBeTruthy();
         }
+        expect(port.embedOpen).toHaveBeenCalledWith(
+          { kind: "session", sessionId: "s2" },
+          expect.anything(),
+        );
+        expect(port.embedRpc).toHaveBeenCalledWith(
+          {
+            embedId,
+            payload: { jsonrpc: "2.0", id: 1, method: "tools/list" },
+          },
+          expect.anything(),
+        );
+        expect(port.embedEvents).toHaveBeenCalledWith(
+          { embedId, afterSeq: 0 },
+          expect.anything(),
+        );
+        expect(port.embedDetach).toHaveBeenCalledWith(
+          { embedId },
+          expect.anything(),
+        );
 
         // Cover unnamed profile, truncated ls, and hasMore search text summaries
         // TC-05: console_runs rejects invalid scope and forwards omitted scope as "active"

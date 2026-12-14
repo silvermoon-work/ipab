@@ -1,0 +1,939 @@
+import { afterEach, describe, expect, it, vi } from "vitest";
+import {
+  createEmbedKernelChannelHandler,
+  EmbedSessionManager,
+  type EmbedHostSessionRecord,
+  type EmbedRegistryHost,
+  type EmbedLimitsConfig,
+} from "../src/daemon-embed-session.js";
+import type {
+  SessionBrowserSnapshot,
+  SessionStateEvent,
+} from "../src/daemon-session-registry.js";
+import type { JsonRpcMessage } from "@ipab/app-sdk";
+import type { KernelChannelEndpoint } from "@ipab/app-sdk/protocol";
+import { HostError } from "../src/host-error.js";
+
+function fixture(limits?: Partial<EmbedLimitsConfig>) {
+  const records = new Map<string, EmbedHostSessionRecord>();
+  const listeners = new Map<string, (event: SessionStateEvent) => void>();
+  const patch = (id: string, changes: Partial<EmbedHostSessionRecord>) => {
+    records.set(id, { ...records.get(id)!, ...changes });
+  };
+  for (const sessionId of ["parent", "child"]) {
+    records.set(sessionId, {
+      sessionId,
+      appCid: `${sessionId}-app`,
+      mode: "open",
+      origin: "daemon",
+      status: "active",
+      webUrl: null,
+      readOnly: false,
+      supportsOpenSave: true,
+      dirty: false,
+      sdkDirty: false,
+      views: [{ uri: "ui://note", name: "Note" }],
+      allTools: [
+        {
+          name: "save",
+          description: "Save",
+          inputSchema: {},
+          visibility: ["app"],
+        },
+      ],
+      embeddedViewports: new Map(),
+      childEmbedIds: new Set(),
+      ephemeralLifecycle: { kind: "managed" },
+      embedDepth: 0,
+      eventSeq: 0,
+    });
+  }
+  const host = {
+    getEmbedSessionRecord: vi.fn((id: string) => records.get(id) ?? null),
+    getDaemonPort: vi.fn((): number | null => null),
+    getBuiltinConsoleCid: vi.fn((): string | null => null),
+    isConsoleSession: vi.fn(() => false),
+    hasActiveSessionClients: vi.fn(() => false),
+    effectiveEmbedDepth: vi.fn(
+      (id: string) => records.get(id)?.embedDepth ?? 0,
+    ),
+    getSessionBrowserSnapshot: vi.fn(
+      (id: string): SessionBrowserSnapshot | null => {
+        const rec = records.get(id);
+        return rec
+          ? {
+              sessionId: id,
+              mode: rec.mode,
+              status: rec.status,
+              target: null,
+              bundleCid: null,
+              appCid: rec.appCid,
+              readOnly: rec.readOnly,
+              confirmedCid: null,
+              dirty: rec.dirty,
+              pendingDraft: null,
+              webUrl: rec.webUrl,
+              viewUri: null,
+              preferredViewUri: null,
+              views: rec.views,
+              updatedAt: "2026-12-14T00:00:00.000Z",
+            }
+          : null;
+      },
+    ),
+    getSessionBrowserHostPath: vi.fn((): string | null => null),
+    getPreferredViewUri: vi.fn((): string | null => null),
+    resolveViewFramePath: vi.fn((): string | null => "/ui/r/app/index.html"),
+    registerInlineAssetHtml: vi.fn(() =>
+      Promise.resolve("/ui/r/app/index.html"),
+    ),
+    ensureSessionReady: vi.fn(() => Promise.resolve()),
+    fetchViewHtml: vi.fn<EmbedRegistryHost["fetchViewHtml"]>(() =>
+      Promise.resolve({
+        sessionId: "child",
+        webUrl: null,
+        viewUri: "ui://note",
+        mimeType: "text/html",
+        html: "<html>Note</html>",
+      }),
+    ),
+    callTool: vi.fn<EmbedRegistryHost["callTool"]>(() =>
+      Promise.resolve({ result: { content: [] } }),
+    ),
+    readSessionResource: vi.fn<EmbedRegistryHost["readSessionResource"]>(() =>
+      Promise.resolve({ contents: [] }),
+    ),
+    inspectSession: vi.fn(() => Promise.resolve({ tools: [], views: [] })),
+    subscribeSessionEvents: vi.fn(
+      (id: string, listener: (event: SessionStateEvent) => void) => {
+        listeners.set(id, listener);
+        return () => {
+          listeners.delete(id);
+        };
+      },
+    ),
+    activateSessionForEmbed: vi.fn(() => Promise.resolve()),
+    onEmbeddedViewportDetached: vi.fn(() => Promise.resolve()),
+    setSessionEphemeralLifecycle: vi.fn<
+      EmbedRegistryHost["setSessionEphemeralLifecycle"]
+    >((id, ephemeralLifecycle) => {
+      patch(id, { ephemeralLifecycle });
+    }),
+    setSessionEmbedDepth: vi.fn<EmbedRegistryHost["setSessionEmbedDepth"]>(
+      (id, embedDepth) => {
+        patch(id, { embedDepth });
+      },
+    ),
+    resolveOpenTargetForEmbed: vi.fn<
+      EmbedRegistryHost["resolveOpenTargetForEmbed"]
+    >(() =>
+      Promise.resolve({
+        reuseKey: "note",
+        kind: "cid",
+        targetLabel: "note",
+        normalizedTarget: "note",
+        bundleCid: "note",
+        appCid: "child-app",
+        swarmUrl: null,
+        openTarget: null,
+      }),
+    ),
+    findReusableSessionForEmbed: vi.fn((): string | null => null),
+    getInFlightOpenForEmbed: vi.fn<
+      EmbedRegistryHost["getInFlightOpenForEmbed"]
+    >(() => null),
+    spawnOpenTargetForEmbed: vi.fn(() => {
+      patch("child", {
+        ephemeralLifecycle: {
+          kind: "ephemeral-active",
+          ownerSessionId: "parent",
+        },
+      });
+      return Promise.resolve("child");
+    }),
+    closeSessionForEmbed: vi.fn((id: string) => {
+      patch(id, { status: "finished" });
+      return Promise.resolve();
+    }),
+    persistSessionState: vi.fn(() => Promise.resolve()),
+  } satisfies EmbedRegistryHost;
+  const manager = new EmbedSessionManager(host, limits);
+  const attach = () =>
+    manager.openEmbed(
+      "parent",
+      { kind: "session", sessionId: "child" },
+      { kind: "privileged-console" },
+    );
+  const spawn = () =>
+    manager.openEmbed(
+      "parent",
+      { kind: "target", target: "note" },
+      { kind: "privileged-console" },
+    );
+  const emit = (changes: Partial<EmbedHostSessionRecord> = {}) => {
+    const seq = records.get("child")!.eventSeq + 1;
+    patch("child", { ...changes, eventSeq: seq });
+    listeners.get("child")?.({
+      sessionId: "child",
+      eventSeq: seq,
+      status: records.get("child")!.status,
+      revision: 1,
+      confirmedCid: null,
+      dirty: false,
+      pendingDraft: null,
+      targetBaseCid: null,
+      saved: false,
+      outputCid: null,
+      error: null,
+      updatedAt: "2026-12-14T00:00:00.000Z",
+    });
+  };
+  return { records, patch, host, manager, attach, spawn, emit };
+}
+
+afterEach(() => {
+  vi.useRealTimers();
+});
+
+describe(
+  "embedded session asynchronous boundaries",
+  { tags: ["unit", "mock"] },
+  () => {
+    it("supports JSON-RPC and legacy channel envelopes and isolates per-request failures", async () => {
+      const f = fixture();
+      let receive: (message: JsonRpcMessage) => void = () => {};
+      let closeChannel: (reason?: string) => void = () => {};
+      let closed = false;
+      let deliver: (message: JsonRpcMessage) => void = () => {};
+      const send = vi.fn((message: JsonRpcMessage) => {
+        deliver(message);
+        return Promise.resolve();
+      });
+      const endpoint: KernelChannelEndpoint = {
+        channelId: "embed-channel",
+        name: "ipab.embed/v1",
+        get closed() {
+          return closed;
+        },
+        send,
+        onMessage: (listener) => {
+          receive = listener;
+          return () => {};
+        },
+        onClose: (listener) => {
+          closeChannel = listener;
+          return () => {};
+        },
+        close: () => {
+          closed = true;
+          closeChannel();
+          return Promise.resolve();
+        },
+      };
+      const handler = createEmbedKernelChannelHandler({
+        manager: f.manager,
+        callerSessionId: "parent",
+        canReadTarget: () => true,
+      });
+      await handler.onOpen(endpoint, {
+        appCid: "parent-app",
+        signal: new AbortController().signal,
+      });
+      const request = (message: JsonRpcMessage) => {
+        const response = new Promise<JsonRpcMessage>((resolve) => {
+          deliver = resolve;
+        });
+        receive(message);
+        return response;
+      };
+      receive(null as unknown as JsonRpcMessage);
+      expect(send).not.toHaveBeenCalled();
+      expect(
+        await request({
+          jsonrpc: "2.0",
+          id: "invalid-open",
+          method: "open",
+          params: null,
+        }),
+      ).toMatchObject({ error: { data: { errorCode: "VALIDATION_ERROR" } } });
+      const opened = await request({
+        jsonrpc: "2.0",
+        id: "open",
+        method: "open",
+        params: { kind: "target", target: "note" },
+      });
+      expect(opened).toMatchObject({
+        jsonrpc: "2.0",
+        id: "open",
+        result: { childSessionId: "child" },
+      });
+      const { embedId } = opened.result as { embedId: string };
+      expect(
+        await request({
+          jsonrpc: "2.0",
+          id: 2,
+          method: "rpc",
+          params: {
+            embedId,
+            payload: { jsonrpc: "2.0", id: 3, method: "tools/list" },
+          },
+        }),
+      ).toMatchObject({ result: { payload: { result: { tools: [] } } } });
+      expect(
+        await request({
+          id: 4,
+          op: "events",
+          request: { embedId, afterSeq: 0, timeoutMs: 0 },
+        }),
+      ).toMatchObject({
+        id: 4,
+        ok: true,
+        result: { snapshot: { sessionId: "child" } },
+      });
+      expect(
+        await request({
+          jsonrpc: "2.0",
+          id: 5,
+          method: "detach",
+          params: { embedId, graceMs: 0 },
+        }),
+      ).toMatchObject({ result: { outcome: { kind: "closed" } } });
+      expect(
+        await request({
+          jsonrpc: "2.0",
+          id: 6,
+          method: "events",
+          params: { embedId },
+        }),
+      ).toMatchObject({
+        error: { code: -32000, data: { errorCode: "EMBED_REVOKED" } },
+      });
+      expect(await request({ jsonrpc: "2.0", method: 7 })).toMatchObject({
+        id: null,
+        error: { data: { errorCode: "VALIDATION_ERROR", op: "" } },
+      });
+      expect(await request({ op: 7 })).toMatchObject({
+        id: null,
+        ok: false,
+        error: { code: "VALIDATION_ERROR" },
+      });
+      f.patch("child", { status: "active" });
+      for (const cause of [
+        new Error("resolver unavailable"),
+        "resolver unavailable",
+      ]) {
+        f.host.resolveOpenTargetForEmbed.mockRejectedValueOnce(cause);
+        expect(
+          await request({
+            id: 8,
+            op: "open",
+            request: { kind: "target", target: "note" },
+          }),
+        ).toMatchObject({
+          ok: false,
+          error: { code: "OPERATION_FAILED", message: "resolver unavailable" },
+        });
+      }
+      const next = await request({
+        id: 9,
+        op: "open",
+        request: { kind: "target", target: "note" },
+      });
+      const nextEmbedId = (next.result as { embedId: string }).embedId;
+      receive({
+        id: 10,
+        op: "events",
+        request: { embedId: nextEmbedId, afterSeq: 0, timeoutMs: 1000 },
+      });
+      closed = true;
+      closeChannel();
+      await vi.waitFor(() => {
+        expect(f.manager.getActiveAttachmentCount()).toBe(0);
+      });
+      expect(send.mock.calls.map(([m]) => m.id)).not.toContain(10);
+    });
+
+    it.each([
+      "missing-parent",
+      "missing-child",
+      "finished-child",
+      "headless-view",
+      "unknown-view",
+      "missing-frame",
+    ] as const)(
+      "rejects %s without registering a partial attachment",
+      async (scenario) => {
+        const f = fixture();
+        if (scenario === "missing-parent") f.records.delete("parent");
+        if (scenario === "missing-child") f.records.delete("child");
+        if (scenario === "finished-child")
+          f.patch("child", { status: "finished" });
+        if (scenario === "headless-view") f.patch("child", { views: [] });
+        if (scenario === "missing-frame")
+          f.host.resolveViewFramePath.mockReturnValue(null);
+        const viewUri =
+          scenario === "unknown-view" ? "ui://missing" : "ui://note";
+        await expect(
+          f.manager.openEmbed(
+            "parent",
+            { kind: "session", sessionId: "child", viewUri },
+            { kind: "privileged-console" },
+          ),
+        ).rejects.toBeInstanceOf(HostError);
+        expect(f.manager.getActiveAttachmentCount()).toBe(0);
+        expect(f.host.activateSessionForEmbed).not.toHaveBeenCalled();
+      },
+    );
+
+    it.each(["deleted", "finished", "activation-failed"] as const)(
+      "cleans up an attach when readiness changes to %s",
+      async (scenario) => {
+        const f = fixture();
+        if (scenario === "activation-failed") {
+          f.host.activateSessionForEmbed.mockRejectedValueOnce(
+            new Error("cannot activate"),
+          );
+        } else {
+          f.host.ensureSessionReady.mockImplementationOnce(() => {
+            if (scenario === "deleted") f.records.delete("child");
+            else f.patch("child", { status: "finished" });
+            return Promise.resolve();
+          });
+        }
+        await expect(f.attach()).rejects.toThrow();
+        expect(f.manager.getActiveAttachmentCount()).toBe(0);
+        expect(f.records.get("parent")!.childEmbedIds.size).toBe(0);
+        expect(f.records.get("child")?.embeddedViewports.size ?? 0).toBe(0);
+      },
+    );
+
+    it.each([
+      "parent-during-auth",
+      "parent-during-resolve",
+      "parent-during-spawn",
+      "missing-spawn",
+    ] as const)(
+      "does not leak an ephemeral child after %s",
+      async (scenario) => {
+        const f = fixture();
+        if (scenario === "parent-during-resolve") {
+          f.host.resolveOpenTargetForEmbed.mockImplementationOnce(() => {
+            f.records.delete("parent");
+            return Promise.resolve(null);
+          });
+        }
+        if (
+          scenario === "parent-during-spawn" ||
+          scenario === "missing-spawn"
+        ) {
+          f.host.spawnOpenTargetForEmbed.mockImplementationOnce(() => {
+            f.patch("child", {
+              ephemeralLifecycle: {
+                kind: "ephemeral-active",
+                ownerSessionId: "parent",
+              },
+            });
+            f.records.delete(scenario === "missing-spawn" ? "child" : "parent");
+            return Promise.resolve("child");
+          });
+        }
+        await expect(
+          f.manager.openEmbed(
+            "parent",
+            { kind: "target", target: "note" },
+            scenario === "parent-during-auth"
+              ? {
+                  kind: "scoped-app",
+                  canReadTarget: () => {
+                    f.records.delete("parent");
+                    return true;
+                  },
+                }
+              : { kind: "privileged-console" },
+          ),
+        ).rejects.toBeInstanceOf(HostError);
+        expect(f.manager.getActiveAttachmentCount()).toBe(0);
+        if (scenario === "parent-during-spawn") {
+          expect(f.host.closeSessionForEmbed).toHaveBeenCalledWith(
+            "child",
+            "embed_parent_cleanup",
+          );
+        }
+      },
+    );
+
+    it("falls back from stale reusable and in-flight sessions to a new child", async () => {
+      const f = fixture();
+      f.host.findReusableSessionForEmbed.mockReturnValue("gone");
+      f.host.getInFlightOpenForEmbed.mockReturnValue({
+        promise: Promise.resolve("also-gone"),
+        ownerSessionId: null,
+      });
+      const handle = await f.spawn();
+      expect(handle.childSessionId).toBe("child");
+      expect(f.host.spawnOpenTargetForEmbed).toHaveBeenCalledOnce();
+      expect(handle).toMatchObject({
+        uiKind: "mcp-app",
+        frameUrl: "/ui/r/app/index.html",
+        webUrl: "/ui/sessions/child",
+      });
+      await f.manager.detachEmbed("parent", {
+        embedId: handle.embedId,
+        graceMs: 0,
+      });
+    });
+
+    it("rejects a resolved Console app before spawning even when the target is indirect", async () => {
+      const f = fixture();
+      f.patch("parent", { appCid: "builtin://console" });
+      f.host.resolveOpenTargetForEmbed.mockResolvedValueOnce({
+        reuseKey: "console",
+        kind: "cid",
+        targetLabel: "console",
+        normalizedTarget: "console",
+        bundleCid: "console",
+        appCid: "builtin://console",
+        swarmUrl: null,
+        openTarget: null,
+      });
+      await expect(f.spawn()).rejects.toMatchObject({
+        code: "EMBED_SELF_APP_FORBIDDEN",
+      });
+      expect(f.host.spawnOpenTargetForEmbed).not.toHaveBeenCalled();
+    });
+
+    it("bounds discrete events, reports view changes, and wakes a waiting poll on revocation", async () => {
+      const f = fixture({ maxDiscreteEventsPerEmbed: 2 });
+      const h = await f.attach();
+      f.emit();
+      f.emit({ views: [{ uri: "ui://new-view", name: "New" }] });
+      const batch = await f.manager.pollEmbedEvents("parent", {
+        embedId: h.embedId,
+        afterSeq: 0,
+        timeoutMs: 0,
+      });
+      expect(batch.events.map((e) => e.kind)).toEqual([
+        "session-state",
+        "views-changed",
+      ]);
+      expect(batch.events[1]).toMatchObject({ viewUris: ["ui://new-view"] });
+      const pending = f.manager.pollEmbedEvents("parent", {
+        embedId: h.embedId,
+        afterSeq: batch.seq,
+        timeoutMs: 1000,
+      });
+      const closer = vi.fn(() => {
+        throw new Error("socket already closed");
+      });
+      f.manager.registerEmbedSseCloser(h.embedId, closer);
+      f.manager.revokeAllForChild("child", "child-lost");
+      expect((await pending).events).toContainEqual(
+        expect.objectContaining({
+          kind: "embed-revoked",
+          reason: "child-lost",
+        }),
+      );
+      expect(closer).toHaveBeenCalledOnce();
+      expect(f.manager.getActiveAttachmentCount()).toBe(0);
+    });
+
+    it("returns current snapshots on caller abort and poll expiry without revoking the attachment", async () => {
+      vi.useFakeTimers();
+      const f = fixture();
+      const h = await f.attach();
+      const controller = new AbortController();
+      controller.abort();
+      expect(
+        (
+          await f.manager.pollEmbedEvents(
+            "parent",
+            {
+              embedId: h.embedId,
+              afterSeq: 0,
+              timeoutMs: 1000,
+            },
+            controller.signal,
+          )
+        ).snapshot.sessionId,
+      ).toBe("child");
+      const pending = f.manager.pollEmbedEvents("parent", {
+        embedId: h.embedId,
+        afterSeq: 0,
+        timeoutMs: 10,
+      });
+      await vi.advanceTimersByTimeAsync(10);
+      expect((await pending).events).toEqual([]);
+      const liveController = new AbortController();
+      const cancelled = f.manager.pollEmbedEvents(
+        "parent",
+        {
+          embedId: h.embedId,
+          afterSeq: 0,
+          timeoutMs: 1000,
+        },
+        liveController.signal,
+      );
+      liveController.abort();
+      expect((await cancelled).seq).toBe(0);
+      expect(f.manager.getAttachment(h.embedId)).toBeDefined();
+      await f.manager.detachEmbed("parent", { embedId: h.embedId });
+    });
+
+    it.each([
+      new HostError("save rejected", 1, "SAVE_FAILED"),
+      new Error("save rejected"),
+      "save rejected",
+    ])(
+      "preserves dirty ephemeral work when saving throws %s",
+      async (cause) => {
+        const f = fixture();
+        const h = await f.spawn();
+        f.patch("child", {
+          dirty: true,
+          allTools: [
+            {
+              name: "open_save",
+              description: "Save",
+              inputSchema: {},
+              visibility: ["app"],
+            },
+          ],
+        });
+        f.host.callTool.mockRejectedValueOnce(cause);
+        await expect(
+          f.manager.detachEmbed("parent", {
+            embedId: h.embedId,
+            dirtyPolicy: "save",
+            graceMs: 0,
+          }),
+        ).rejects.toThrow(/save rejected/);
+        expect(f.records.get("child")!.ephemeralLifecycle.kind).toBe("managed");
+        expect(f.host.closeSessionForEmbed).not.toHaveBeenCalled();
+        expect(f.host.callTool).toHaveBeenCalledWith(
+          "child",
+          "open_save",
+          {},
+          { caller: "app" },
+        );
+      },
+    );
+
+    it("keeps a dirty child detached when a save tool reports an error without text", async () => {
+      const f = fixture();
+      const h = await f.spawn();
+      f.patch("child", { sdkDirty: true });
+      f.host.callTool.mockResolvedValueOnce({
+        result: { isError: true, content: [] },
+      });
+      await expect(
+        f.manager.detachEmbed("parent", {
+          embedId: h.embedId,
+          dirtyPolicy: "save",
+          graceMs: 0,
+        }),
+      ).rejects.toThrow(/returned an error/);
+      expect(f.host.closeSessionForEmbed).not.toHaveBeenCalled();
+      expect(f.records.get("child")!.ephemeralLifecycle.kind).toBe("managed");
+    });
+
+    it("fails closed when a scoped token outlives its parent, child, or allowed nesting", async () => {
+      for (const change of [
+        "parent-lost",
+        "child-lost",
+        "parent-closed",
+        "child-closed",
+        "console-recursion",
+        "depth",
+      ] as const) {
+        const f = fixture();
+        const h = await f.attach();
+        if (h.uiKind !== "mcp-app") throw new Error("Expected MCP view");
+        const token = new URL(
+          h.embedShellUrl,
+          "http://127.0.0.1",
+        ).searchParams.get("embedToken")!;
+        expect(f.manager.verifyEmbedToken("child", token).ok).toBe(true);
+        if (change === "parent-lost") f.records.delete("parent");
+        if (change === "child-lost") f.records.delete("child");
+        if (change === "parent-closed")
+          f.patch("parent", { status: "finished" });
+        if (change === "child-closed") f.patch("child", { status: "finished" });
+        if (change === "console-recursion")
+          f.host.isConsoleSession.mockReturnValue(true);
+        if (change === "depth") f.patch("child", { embedDepth: 2 });
+        expect(f.manager.verifyEmbedToken("child", token)).toMatchObject({
+          ok: false,
+          code:
+            change === "console-recursion" || change === "depth"
+              ? "EMBED_NESTING_FORBIDDEN"
+              : "EMBED_REVOKED",
+        });
+        f.manager.revokeAllForChild("child", "cleanup");
+      }
+      const f = fixture();
+      for (const token of [null, undefined, "", " "]) {
+        expect(f.manager.verifyEmbedToken("child", token).ok).toBe(false);
+      }
+      f.patch("parent", { appCid: null });
+      f.patch("child", { views: [], appCid: null });
+      const headless = await f.attach();
+      expect(
+        f.manager.verifyEmbedToken("child", "not-a-surface-token").ok,
+      ).toBe(false);
+      await expect(
+        f.manager.handleEmbedRpc("parent", {
+          embedId: headless.embedId,
+          payload: { jsonrpc: "2.0", id: 1, method: "tools/list" },
+        }),
+      ).rejects.toMatchObject({ code: "EMBED_FORBIDDEN" });
+      await f.manager.detachEmbed("parent", { embedId: headless.embedId });
+      f.manager.registerEmbedSseCloser(headless.embedId, () => {})();
+    });
+
+    it("revokes token access when a child's existing subtree exceeds the live depth budget", async () => {
+      const f = fixture({ maxEmbedDepth: 2 });
+      const h = await f.attach();
+      if (h.uiKind !== "mcp-app") throw new Error("Expected MCP view");
+      const token = new URL(
+        h.embedShellUrl,
+        "http://127.0.0.1",
+      ).searchParams.get("embedToken")!;
+      f.records.set("grandchild", {
+        ...f.records.get("child")!,
+        sessionId: "grandchild",
+        childEmbedIds: new Set(),
+        embeddedViewports: new Map(),
+      });
+      f.patch("child", { embedDepth: 1 });
+      await f.manager.openEmbed(
+        "child",
+        { kind: "session", sessionId: "grandchild" },
+        { kind: "privileged-console" },
+      );
+      f.patch("child", { embedDepth: 2 });
+      expect(f.manager.verifyEmbedToken("child", token)).toMatchObject({
+        ok: false,
+        code: "EMBED_NESTING_FORBIDDEN",
+      });
+      await f.manager.detachAllForParent("child");
+      await f.manager.detachAllForParent("parent");
+    });
+
+    it.each([
+      "parent-lost",
+      "parent-closed",
+      "child-lost",
+      "child-closed",
+    ] as const)(
+      "revalidates attachment registration after view loading races with %s",
+      async (change) => {
+        const f = fixture();
+        const fetch = f.host.fetchViewHtml.getMockImplementation()!;
+        f.host.fetchViewHtml.mockImplementationOnce(() => {
+          if (change === "parent-lost") f.records.delete("parent");
+          if (change === "parent-closed")
+            f.patch("parent", { status: "finished" });
+          if (change === "child-lost") f.records.delete("child");
+          if (change === "child-closed")
+            f.patch("child", { status: "finished" });
+          return fetch("child");
+        });
+        await expect(f.attach()).rejects.toBeInstanceOf(HostError);
+        expect(f.manager.getActiveAttachmentCount()).toBe(0);
+      },
+    );
+
+    it("does not spawn twice when its own in-flight Open resolves to an available child", async () => {
+      const f = fixture();
+      f.host.getInFlightOpenForEmbed.mockReturnValue({
+        promise: Promise.resolve("child"),
+        ownerSessionId: "parent",
+      });
+      const handle = await f.spawn();
+      expect(handle.attachMode).toBe("attach");
+      expect(f.host.spawnOpenTargetForEmbed).not.toHaveBeenCalled();
+      await f.manager.detachEmbed("parent", { embedId: handle.embedId });
+      f.host.getInFlightOpenForEmbed.mockReturnValue({
+        promise: Promise.resolve("child"),
+        ownerSessionId: "other-parent",
+      });
+      const shared = await f.spawn();
+      expect(f.records.get("child")!.ephemeralLifecycle.kind).toBe("managed");
+      await f.manager.detachEmbed("parent", { embedId: shared.embedId });
+      f.host.getInFlightOpenForEmbed.mockImplementationOnce(() => ({
+        promise: Promise.resolve().then(() => {
+          f.records.delete("parent");
+          return "child";
+        }),
+        ownerSessionId: "parent",
+      }));
+      await expect(f.spawn()).rejects.toMatchObject({
+        code: "SESSION_NOT_FOUND",
+      });
+    });
+
+    it.each([
+      "child-lost",
+      "child-closed",
+      "promoted",
+      "other-owner",
+      "external-client",
+    ] as const)(
+      "does not close ephemeral work after grace cleanup observes %s",
+      async (change) => {
+        vi.useFakeTimers();
+        const f = fixture();
+        const handle = await f.spawn();
+        await f.manager.detachEmbed("parent", {
+          embedId: handle.embedId,
+          graceMs: 20,
+        });
+        if (change === "child-lost") f.records.delete("child");
+        if (change === "child-closed") f.patch("child", { status: "finished" });
+        if (change === "promoted")
+          f.patch("child", { ephemeralLifecycle: { kind: "managed" } });
+        if (change === "other-owner")
+          f.patch("child", {
+            ephemeralLifecycle: {
+              kind: "ephemeral-active",
+              ownerSessionId: "another-parent",
+            },
+          });
+        if (change === "external-client")
+          f.host.hasActiveSessionClients.mockReturnValue(true);
+        await vi.advanceTimersByTimeAsync(20);
+        expect(f.host.closeSessionForEmbed).not.toHaveBeenCalled();
+      },
+    );
+
+    it("stops forwarding RPC and reports a lost snapshot after a child disappears", async () => {
+      const f = fixture();
+      const h = await f.attach();
+      f.records.delete("child");
+      await expect(
+        f.manager.handleEmbedRpc("parent", {
+          embedId: h.embedId,
+          payload: { jsonrpc: "2.0", id: 1, method: "tools/list" },
+        }),
+      ).rejects.toMatchObject({ code: "EMBED_REVOKED" });
+      await expect(
+        f.manager.pollEmbedEvents("parent", {
+          embedId: h.embedId,
+          timeoutMs: 0,
+        }),
+      ).rejects.toMatchObject({ code: "EMBED_REVOKED" });
+      expect(f.host.inspectSession).not.toHaveBeenCalled();
+      expect(
+        await f.manager.detachEmbed("parent", { embedId: h.embedId }),
+      ).toMatchObject({ outcome: { kind: "detached" } });
+    });
+
+    it("wakes event polls on fresh state, but waits through older state until the child becomes terminal", async () => {
+      const f = fixture();
+      const h = await f.attach();
+      const fresh = f.manager.pollEmbedEvents("parent", {
+        embedId: h.embedId,
+        afterSeq: 0,
+        timeoutMs: 1000,
+      });
+      f.emit();
+      expect((await fresh).seq).toBe(1);
+      const controller = new AbortController();
+      const future = f.manager.pollEmbedEvents(
+        "parent",
+        { embedId: h.embedId, afterSeq: 100, timeoutMs: 1000 },
+        controller.signal,
+      );
+      f.emit();
+      f.emit({ status: "finished" });
+      expect((await future).snapshot.status).toBe("finished");
+      await f.manager.detachEmbed("parent", { embedId: h.embedId });
+    });
+
+    it("promotes a directly attached ephemeral child owned by another parent and cleans up orphaned parent handles", async () => {
+      const f = fixture();
+      f.patch("parent", { appCid: " " });
+      f.patch("child", {
+        ephemeralLifecycle: {
+          kind: "ephemeral-active",
+          ownerSessionId: "other-parent",
+        },
+      });
+      const h = await f.attach();
+      expect(f.records.get("child")!.ephemeralLifecycle.kind).toBe("managed");
+      f.records.delete("parent");
+      await f.manager.detachAllForParent("parent");
+      expect(f.manager.getAttachment(h.embedId)).toBeUndefined();
+      expect(f.host.closeSessionForEmbed).not.toHaveBeenCalled();
+    });
+
+    it("resolves view metadata after lazy frame loading and rejects an attach at the depth limit", async () => {
+      const f = fixture();
+      f.host.resolveViewFramePath.mockReturnValueOnce(null);
+      f.host.fetchViewHtml.mockResolvedValueOnce({
+        sessionId: "child",
+        webUrl: null,
+        viewUri: "ui://note",
+        mimeType: "text/html",
+        html: "<html>Note</html>",
+        meta: { ui: { prefersBorder: true } },
+      });
+      const h = await f.attach();
+      expect(h).toMatchObject({ uiKind: "mcp-app", prefersBorder: true });
+      await f.manager.detachEmbed("parent", { embedId: h.embedId });
+      f.patch("parent", { embedDepth: 1 });
+      await expect(f.attach()).rejects.toMatchObject({
+        code: "EMBED_MAX_DEPTH_EXCEEDED",
+      });
+    });
+
+    it("keeps duplicate view attachments independent when composing a shared child subtree", async () => {
+      const f = fixture({ maxEmbedDepth: 3 });
+      const first = await f.attach();
+      const second = await f.attach();
+      f.records.set("outer", {
+        ...f.records.get("parent")!,
+        sessionId: "outer",
+        childEmbedIds: new Set(),
+        embeddedViewports: new Map(),
+      });
+      const outer = await f.manager.openEmbed(
+        "outer",
+        {
+          kind: "session",
+          sessionId: "parent",
+        },
+        { kind: "privileged-console" },
+      );
+      f.records.set("leaf", {
+        ...f.records.get("child")!,
+        sessionId: "leaf",
+        childEmbedIds: new Set(),
+        embeddedViewports: new Map(),
+      });
+      const leaf = await f.manager.openEmbed(
+        "child",
+        {
+          kind: "session",
+          sessionId: "leaf",
+        },
+        { kind: "privileged-console" },
+      );
+      await f.manager.detachEmbed("parent", { embedId: first.embedId });
+      expect(f.manager.getAttachment(second.embedId)).toBeDefined();
+      expect(f.records.get("child")!.embeddedViewports.size).toBe(1);
+      f.records.delete("outer");
+      const leafToken =
+        leaf.uiKind === "mcp-app"
+          ? new URL(leaf.embedShellUrl, "http://127.0.0.1").searchParams.get(
+              "embedToken",
+            )
+          : null;
+      expect(f.manager.verifyEmbedToken("leaf", leafToken).ok).toBe(true);
+      await f.manager.detachAllForParent("child");
+      await f.manager.detachAllForParent("parent");
+      await f.manager.detachAllForParent("outer");
+      expect(f.manager.getAttachment(outer.embedId)).toBeUndefined();
+    });
+  },
+);

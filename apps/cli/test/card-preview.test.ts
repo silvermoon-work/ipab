@@ -30,6 +30,7 @@ import { createDaemonApiHandler, DaemonService } from "../src/daemon-api.js";
 import { createDaemonBrowserHostHandler } from "../src/daemon-browser-host.js";
 import {
   BundleCardPreviewCache,
+  buildPreviewThumbnailUrl,
   handlePreviewThumbnailRequest,
   PREVIEW_THUMBNAIL_ROUTE_PREFIX,
   PreviewThumbnailRegistry,
@@ -233,6 +234,137 @@ describe(
   "Wave 3: Artifact Bundle Card Preview (CLI & Daemon)",
   { tags: ["unit"] },
   () => {
+    it.each([0, -1, 0.5, Number.POSITIVE_INFINITY])(
+      "rejects unsafe preview cache and authorization capacities (%s)",
+      (capacity) => {
+        expect(() => new BundleCardPreviewCache(capacity)).toThrow(RangeError);
+        expect(() => new PreviewThumbnailRegistry(capacity)).toThrow(
+          RangeError,
+        );
+      },
+    );
+
+    it("keeps batch preview ordering and duplicate results stable across cache hits, misses, and transient failures", async () => {
+      const dir = await makeTempDir("batch-cache-");
+      const store = new IpfsStore({ dataDir: dir });
+      try {
+        const first = await putUnixfsFiles(store, {
+          ".bundle.yaml":
+            'title: "First"\nentry: "doc.json"\ntype: ".bundle-type.yaml"\n',
+          ".bundle-type.yaml": "contentType: application/json\n",
+          "doc.json": "{}",
+        });
+        const second = await putUnixfsFiles(store, {
+          ".bundle.yaml":
+            'title: "Second"\nentry: "doc.json"\ntype: ".bundle-type.yaml"\n',
+          ".bundle-type.yaml": "contentType: application/json\n",
+          "doc.json": "{}",
+        });
+        const missing = CID.createV1(
+          first.code,
+          await sha256.digest(UTF8.encode("unavailable-batch-card")),
+        );
+        const cache = new BundleCardPreviewCache(2);
+        const reads: string[] = [];
+        const options = {
+          resolveCid: (cid: CID) => {
+            reads.push(cid.toString());
+            return store.block.get(cid.toString());
+          },
+        };
+        await cache.getOrRead(first, options);
+        reads.length = 0;
+        const result = await cache.getOrReadBatch(
+          [first, second, second, missing, first],
+          options,
+        );
+        expect(result.map((item) => item.cid)).toEqual(
+          [first, second, second, missing, first].map((cid) => cid.toString()),
+        );
+        expect(result[0]).toBe(result[4]);
+        expect(result[1]).toBe(result[2]);
+        expect(result[1]).toMatchObject({
+          ok: true,
+          preview: { title: "Second" },
+        });
+        expect(reads).not.toContain(first.toString());
+        expect(reads.filter((cid) => cid === second.toString())).toHaveLength(
+          1,
+        );
+        expect(cache.has(missing.toString())).toBe(false);
+        reads.length = 0;
+        await cache.getOrReadBatch([first, second], options);
+        expect(reads).toEqual([]);
+        await cache.getOrReadBatch([missing], options);
+        expect(reads).toContain(missing.toString());
+
+        expect(
+          await cache.getOrReadBatch([], { ...options, mode: "strict" }),
+        ).toEqual([]);
+        reads.length = 0;
+        await cache.getOrReadBatch([first], { ...options, mode: "strict" });
+        expect(reads).toContain(first.toString());
+        reads.length = 0;
+        await cache.getOrRead(first, { ...options, mode: "strict" });
+        expect(reads).toContain(first.toString());
+        expect(cache.delete("invalid")).toBe(false);
+        expect(cache.get("invalid")).toBeUndefined();
+        expect(cache.has("invalid")).toBe(false);
+        expect(cache.delete(first.toString())).toBe(true);
+        reads.length = 0;
+        await cache.getOrRead(first, options);
+        expect(reads).toContain(first.toString());
+        cache.clear();
+        reads.length = 0;
+        await Promise.all([
+          cache.getOrRead(first, options),
+          cache.getOrRead(first, options),
+        ]);
+        expect(cache.size).toBe(1);
+        expect(cache.get(first.toString())?.title).toBe("First");
+      } finally {
+        await store.close();
+      }
+    });
+
+    it("evicts least recently authorized thumbnails without revoking another active scope", async () => {
+      const cids = await Promise.all(
+        ["first", "second", "third"].map(async (label) =>
+          CID.createV1(
+            raw.code,
+            await sha256.digest(UTF8.encode(label)),
+          ).toString(),
+        ),
+      );
+      const [first, second, third] = cids as [string, string, string];
+      const registry = new PreviewThumbnailRegistry(2);
+      expect(() => registry.authorize("", first)).toThrow(TypeError);
+      registry.authorize("console-a", first);
+      registry.authorize("console-a", second);
+      registry.authorize("console-b", second);
+      registry.authorize("console-a", first);
+      registry.authorize("console-a", third);
+      expect(registry.scopeSize("console-a")).toBe(2);
+      expect(registry.isAuthorized(second)).toBe(true);
+      registry.revokeScope("console-b");
+      expect(registry.isAuthorized(second)).toBe(false);
+      expect(registry.isAuthorized(first)).toBe(true);
+      expect(registry.isAuthorized(third)).toBe(true);
+      registry.revokeScope("already-gone");
+      registry.clear();
+      expect(cids.map((cid) => registry.isAuthorized(cid))).toEqual([
+        false,
+        false,
+        false,
+      ]);
+      expect(registry.isAuthorized("invalid")).toBe(false);
+      expect(registry.scopeSize("console-a")).toBe(0);
+      expect(buildPreviewThumbnailUrl(undefined, first)).toBe("");
+      expect(buildPreviewThumbnailUrl("http://127.0.0.1:41234/", first)).toBe(
+        `http://127.0.0.1:41234${PREVIEW_THUMBNAIL_ROUTE_PREFIX}${first}`,
+      );
+    });
+
     it("TC-C15: protects manifest.preview and thumbnail.path from .bundle-ignore and --output overwrite without hardcoding .bundle-preview.yaml", async () => {
       const dir = await makeTempDir("tc-c15-");
       const src = join(dir, "bundle");
@@ -634,6 +766,7 @@ describe(
       const store = new IpfsStore({ dataDir: join(dir, "store") });
       const registry = new PreviewThumbnailRegistry();
       let serverPort = 0;
+      let maxThumbnailBytes: number | undefined;
 
       const resolveCid = (cid: CID, opts?: { signal?: AbortSignal }) =>
         store.block.get(cid.toV1().toString(), opts);
@@ -643,6 +776,9 @@ describe(
           registry,
           resolveCid,
           getPort: () => serverPort,
+          ...(maxThumbnailBytes !== undefined
+            ? { limits: { previewThumbnailBytes: maxThumbnailBytes } }
+            : {}),
         }).then((handled) => {
           if (!handled && !res.headersSent) {
             res.writeHead(404).end();
@@ -746,6 +882,30 @@ describe(
         expect(notModRes.headers["cache-control"]).toBe(
           "private, max-age=31536000, immutable",
         );
+        for (const [condition, status] of [
+          ['"another-card"', 200],
+          [`"another-card", W/"${pngCid}"`, 304],
+          ["*", 304],
+        ] as const) {
+          const conditional = await sendRawHttp({
+            port: serverPort,
+            method: "GET",
+            path: `${PREVIEW_THUMBNAIL_ROUTE_PREFIX}${pngCid}`,
+            headers: {
+              host: `127.0.0.1:${String(serverPort)}`,
+              "if-none-match": condition,
+            },
+          });
+          expect(conditional.status).toBe(status);
+          if (status === 304) expect(conditional.body.byteLength).toBe(0);
+        }
+        const controlCid = await sendRawHttp({
+          port: serverPort,
+          method: "GET",
+          path: `${PREVIEW_THUMBNAIL_ROUTE_PREFIX}%01${pngCid}`,
+          headers: { host: `127.0.0.1:${String(serverPort)}` },
+        });
+        expect(controlCid.status).toBe(400);
 
         // HEAD returns headers + empty body
         const headRes = await sendRawHttp({
@@ -757,6 +917,23 @@ describe(
         expect(headRes.status).toBe(200);
         expect(headRes.body.byteLength).toBe(0);
         expect(headRes.headers["content-type"]).toBe("image/png");
+        maxThumbnailBytes = 16;
+        const limited = await sendRawHttp({
+          port: serverPort,
+          method: "GET",
+          path: `${PREVIEW_THUMBNAIL_ROUTE_PREFIX}${pngCid}`,
+          headers: { host: `127.0.0.1:${String(serverPort)}` },
+        });
+        expect(limited.status).toBe(413);
+        assertPreviewErrorHeaders(limited.headers);
+        maxThumbnailBytes = undefined;
+        const unrelated = await sendRawHttp({
+          port: serverPort,
+          method: "GET",
+          path: "/not-a-preview",
+          headers: { host: `127.0.0.1:${String(serverPort)}` },
+        });
+        expect(unrelated.status).toBe(404);
 
         // OPTIONS returns 204
         const optRes = await sendRawHttp({
@@ -1168,6 +1345,70 @@ describe(
           }),
         });
         expect(tooManyTargets.status).toBe(400);
+
+        for (const targets of [null, [], [false], [" "], ["x".repeat(2049)]]) {
+          const invalid = await sendRawHttp({
+            port,
+            method: "POST",
+            path: "/v1/bundles/card-previews",
+            headers: {
+              host: `127.0.0.1:${String(port)}`,
+              authorization: `Bearer ${token}`,
+              "content-type": "application/json",
+            },
+            body: JSON.stringify({ targets }),
+          });
+          expect(invalid.status).toBe(400);
+        }
+
+        const container = await encodeUnixfsDirectory([
+          { Name: "card", Hash: CID.parse(bundleACid), Tsize: 0 },
+        ]);
+        await store.put(container.cid, container.bytes);
+        const nestedTarget = `ipfs://${container.cid.toString()}/card`;
+        const mixed = await sendRawHttp({
+          port,
+          method: "POST",
+          path: "/v1/bundles/card-previews",
+          headers: {
+            host: `127.0.0.1:${String(port)}`,
+            authorization: `Bearer ${token}`,
+            "content-type": "application/json",
+          },
+          body: JSON.stringify({
+            targets: [
+              "ipfs://not-a-cid",
+              "ipab://local/cards/missing",
+              nestedTarget,
+              bundleBCid,
+            ],
+          }),
+        });
+        expect(mixed.status).toBe(200);
+        const mixedBody = JSON.parse(mixed.body.toString("utf8")) as {
+          items: Array<{
+            target: string;
+            ok: boolean;
+            cid: string | null;
+            cardPreview: { title: string } | null;
+          }>;
+        };
+        expect(mixedBody.items.map((item) => item.ok)).toEqual([
+          false,
+          false,
+          true,
+          true,
+        ]);
+        expect(mixedBody.items[0]).toMatchObject({
+          target: "ipfs://not-a-cid",
+          cid: null,
+          cardPreview: null,
+        });
+        expect(mixedBody.items[2]).toMatchObject({
+          target: nestedTarget,
+          cid: bundleACid,
+          cardPreview: { title: "Preview A" },
+        });
 
         // 2. Valid batch query + thumbnail authorization + no base64 inlining
         const batchRes = await sendRawHttp({
@@ -1600,6 +1841,17 @@ describe(
 
         // Scope release clears authorizations
         previewRegistry.revokeScope(scopeId);
+        const unscoped = await statV7ConsoleFs({
+          store,
+          fsRootCid: rootDir.cid,
+          path: "artifacts/custom-preview",
+          skipRootFiles: new Set(),
+          source: "cache",
+        });
+        expect(unscoped.entry.cardPreview?.thumbnail?.url).toBe("");
+        expect(previewRegistry.isAuthorized(customPreviewCid.toString())).toBe(
+          false,
+        );
         expect(previewRegistry.isAuthorized(customPreviewCid.toString())).toBe(
           false,
         );

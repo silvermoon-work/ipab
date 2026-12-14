@@ -20,7 +20,7 @@ import {
 } from "@modelcontextprotocol/sdk/types.js";
 import { CID } from "multiformats/cid";
 import { sha256 } from "multiformats/hashes/sha2";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   createDaemonBrowserHostHandler,
   UI_RPC_HEADER_NAME,
@@ -350,13 +350,15 @@ describe("daemon-embed-http (TC-E16..TC-E20)", () => {
   const cleanups: Array<() => Promise<void>> = [];
 
   afterEach(async () => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
     while (cleanups.length > 0) {
       const fn = cleanups.pop()!;
       await fn().catch(() => {});
     }
   });
 
-  async function setupHttpFixture(prefix: string) {
+  async function setupHttpFixture(prefix: string, maxRpcBodyBytes?: number) {
     await mkdir(TEST_WORK_ROOT, { recursive: true });
     const dir = await mkdtemp(join(TEST_WORK_ROOT, `${prefix}-`));
     cleanups.push(() => rm(dir, { recursive: true, force: true }));
@@ -449,6 +451,7 @@ describe("daemon-embed-http (TC-E16..TC-E20)", () => {
 
     const browserHost = createDaemonBrowserHostHandler(registry, {
       getPort: () => daemonPort,
+      ...(maxRpcBodyBytes !== undefined ? { maxRpcBodyBytes } : {}),
     });
     const httpServer = createServer((req, res) => {
       void Promise.resolve(browserHost(req, res)).then((handled) => {
@@ -712,6 +715,153 @@ describe("daemon-embed-http (TC-E16..TC-E20)", () => {
     });
     expect(replacedUrl).toBe(shellUrl.pathname);
     expect(replacedUrl).not.toContain("embedToken");
+  });
+
+  it("validates embed HTTP methods and RPC envelopes before dispatch and recovers a missing frame mapping", async () => {
+    const fx = await setupHttpFixture("embed-http-boundaries", 1024);
+    const { registry, port } = fx;
+    const parent = (await registry.execSession({ app: fx.consoleAppCid }))
+      .session;
+    const child = (await registry.execSession({ app: fx.childAppCid })).session;
+    const handle = await registry.embedManager.openEmbed(
+      parent.sessionId,
+      { kind: "session", sessionId: child.sessionId },
+      { kind: "privileged-console" },
+    );
+    expect(handle.uiKind).toBe("mcp-app");
+    if (handle.uiKind !== "mcp-app") throw new Error("Expected MCP view");
+    const shell = new URL(handle.embedShellUrl);
+    const token = shell.searchParams.get("embedToken")!;
+    const headers = {
+      host: `127.0.0.1:${String(port)}`,
+      [EMBED_TOKEN_HEADER_NAME]: token,
+      [UI_RPC_HEADER_NAME]: "1",
+    };
+    const head = await sendRawHttp({
+      port,
+      method: "HEAD",
+      path: shell.pathname,
+      headers,
+    });
+    expect(head.status).toBe(200);
+    expect(head.body).toBe("");
+    for (const [method, suffix, status] of [
+      ["POST", "", 405],
+      ["POST", "/events", 405],
+      ["GET", "/rpc", 405],
+      ["GET", "/unknown", 404],
+    ] as const) {
+      const response = await sendRawHttp({
+        port,
+        method,
+        path: `${shell.pathname}${suffix}`,
+        headers,
+      });
+      expect(response.status).toBe(status);
+    }
+    for (const [body, code] of [
+      ["{", -32700],
+      ["null", -32600],
+      [JSON.stringify({ jsonrpc: "1.0", method: "tools/list" }), -32600],
+      [JSON.stringify({ jsonrpc: "2.0", method: 7 }), -32600],
+    ] as const) {
+      const response = await sendRawHttp({
+        port,
+        method: "POST",
+        path: `${shell.pathname}/rpc`,
+        headers,
+        body,
+      });
+      expect(response.status).toBe(400);
+      expect(JSON.parse(response.body)).toMatchObject({ error: { code } });
+    }
+    const oversized = await sendRawHttp({
+      port,
+      method: "POST",
+      path: `${shell.pathname}/rpc`,
+      headers,
+      body: "x".repeat(1025),
+    });
+    expect(oversized.status).toBe(413);
+    const discovery = await sendRawHttp({
+      port,
+      method: "POST",
+      path: `${shell.pathname}/rpc`,
+      headers,
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        method: "tools/list",
+        params: [],
+      }),
+    });
+    expect(discovery.status).toBe(200);
+    expect(JSON.parse(discovery.body)).toHaveProperty("id", null);
+    expect(JSON.parse(discovery.body)).toHaveProperty("result.tools");
+
+    const framePath = vi.spyOn(registry, "resolveViewFramePath");
+    framePath.mockReturnValueOnce(null);
+    const recovered = await sendRawHttp({
+      port,
+      method: "GET",
+      path: shell.pathname,
+      headers,
+    });
+    expect(recovered.status).toBe(200);
+    expect(recovered.body).toContain(`/ui/r/${fx.childAssetsCid}/index.html`);
+    framePath.mockReturnValue(null);
+    const unavailable = await sendRawHttp({
+      port,
+      method: "GET",
+      path: shell.pathname,
+      headers,
+    });
+    expect(unavailable.status).toBe(422);
+    expect(unavailable.body).toContain("EMBED_NO_UI");
+    framePath.mockRestore();
+    const snapshot = vi
+      .spyOn(registry, "getSessionBrowserSnapshot")
+      .mockReturnValueOnce(null);
+    const lost = await sendRawHttp({
+      port,
+      method: "GET",
+      path: shell.pathname,
+      headers,
+    });
+    expect(lost.status).toBe(403);
+    snapshot.mockRestore();
+    const events = await openSseConnection({
+      port,
+      path: `${shell.pathname}/events?embedToken=${encodeURIComponent(token)}&afterSeq=-1`,
+      headers: { host: headers.host },
+    });
+    expect(events.status).toBe(200);
+    await events.waitForText("session_state");
+    events.abort();
+    const currentSnapshot = registry.getSessionBrowserSnapshot(
+      child.sessionId,
+    )!;
+    const terminalSnapshot = vi
+      .spyOn(registry, "getSessionBrowserSnapshot")
+      .mockReturnValue({ ...currentSnapshot, status: "finished" });
+    const terminalEvents = await openSseConnection({
+      port,
+      path: `${shell.pathname}/events`,
+      headers,
+    });
+    expect(await terminalEvents.ended).toContain('"status":"finished"');
+    terminalSnapshot.mockRestore();
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+    const idleEvents = await openSseConnection({
+      port,
+      path: `${shell.pathname}/events`,
+      headers,
+    });
+    await idleEvents.waitForText("session_state");
+    await vi.advanceTimersByTimeAsync(15_000);
+    await idleEvents.waitForText(": keepalive");
+    idleEvents.abort();
+    await idleEvents.ended;
+    vi.useRealTimers();
   });
 
   it("TC-E19: enforces single-scope embedToken path isolation, SHA-256 storage, sliding TTL refresh, and immediate SSE revocation on detach", async () => {

@@ -1,0 +1,6 @@
+{"at":"2026-12-14T08:15:46.431Z","eventSchemaCid":"bafkreigevpzjuqsea7flnod4thcpkazyq26uzjurq6dxpj6jsotxpgw46e","idea":"202612140815732f","language":"zh-CN","type":"created"}
+{"alias":"console-us07-safe-close-and-cleanup","at":"2026-12-14T08:16:40.537Z","type":"setAlias"}
+{"at":"2026-12-14T08:16:40.538Z","mode":"delegated","object":"requirements","type":"setCheckpointAcceptance"}
+{"at":"2026-12-14T08:16:40.539Z","mode":"delegated","object":"research-scope","type":"setCheckpointAcceptance"}
+{"at":"2026-12-14T08:16:40.540Z","mode":"delegated","object":"technical-spec","type":"setCheckpointAcceptance"}
+{"at":"2026-12-14T08:16:40.541Z","mode":"delegated","object":"test-scope","type":"setCheckpointAcceptance"}

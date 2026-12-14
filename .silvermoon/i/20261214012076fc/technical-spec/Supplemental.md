@@ -12,18 +12,21 @@
 
 #### 1.1 结论摘要
 
-本方案与既有单文件 `srcdoc` `EmbeddedView`（`2026121202149c3f`）及
-`packages/web-app-sdk`
-保持**完全独立、零修改、零破坏性变更**的并行边界；所有嵌入式 Session 桥接能力以全新的独立模块与导出符号加入到
+既有单文件 `srcdoc`
+`EmbeddedView`（`2026121202149c3f`，`packages/mcp-apps-sdk/src/embedded-view.ts`
+与 `embedded-view-host.ts`）通过 JSDoc 显式标记
+**`@deprecated`**（引导新调用方使用基于 HTTP(S) URL 的 Embedded App
+Session），同时完整保留其既有运行时行为、协议、CSP 与测试以确保向后兼容、零破坏性变更；`packages/web-app-sdk`
+保持完全原样不动；所有嵌入式 Session 桥接能力以全新的独立模块与导出符号加入到
 `@ipab/mcp-apps-sdk`。
 
 #### 1.2 三套机制的清晰职责边界
 
-| 机制 / 模块                                                                                      | 目标场景                                            | 资产来源与通信模型                                                                                          | 本次改动策略                                                     |
-| ------------------------------------------------------------------------------------------------ | --------------------------------------------------- | ----------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------- |
-| `packages/mcp-apps-sdk/src/embedded-view.ts` & `embedded-view-host.ts` (`ipab.embedded-view/v1`) | 单文件纯前端自包含 HTML/Module 片段（无独立子进程） | 父 App 通过 `ipab_embedded_view_load` 读取单文件并注入 `srcdoc` + 静态 CSP                                  | **100% 保持原样不动**（协议、CSP、Registry、Demo、测试均零改动） |
-| `packages/web-app-sdk/src/host.ts` (`ipab:connect` + `MessageChannel` + `ipab:port`)             | 使用 `web-app-sdk` 的独立 Web App 宿主页            | 独立 HTTP 宿主页监听 `ipab:connect` 并移交 `MessageChannel` 端口                                            | **100% 保持原样不动**                                            |
-| 新增 `packages/mcp-apps-sdk/src/embedded-session-host.ts`（Embedded App Session Bridge）         | 完整运行中的多文件 MCP App Session 嵌入             | 子 iframe 直连 `/ui/r/<assetsBundleCid>/`（或单文件 `srcdoc` 回退）+ 经父鉴权通道中继标准 MCP Apps JSON-RPC | **全新独立导出**，供 System Console 及未来容器 App 复用          |
+| 机制 / 模块                                                                                      | 目标场景                                            | 资产来源与通信模型                                                                                                                                                                                       | 本次改动策略                                                                                                                                          |
+| ------------------------------------------------------------------------------------------------ | --------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `packages/mcp-apps-sdk/src/embedded-view.ts` & `embedded-view-host.ts` (`ipab.embedded-view/v1`) | 单文件纯前端自包含 HTML/Module 片段（无独立子进程） | 父 App 通过 `ipab_embedded_view_load` 读取单文件并注入 `srcdoc` + 静态 CSP                                                                                                                               | **通过 JSDoc 显式标记 `@deprecated`**（引导迁移至基于 HTTP(S) URL 的 Embedded App Session），同时保留既有运行时行为、协议、CSP 与测试，向后兼容零回归 |
+| `packages/web-app-sdk/src/host.ts` (`ipab:connect` + `MessageChannel` + `ipab:port`)             | 使用 `web-app-sdk` 的独立 Web App 宿主页            | 独立 HTTP 宿主页监听 `ipab:connect` 并移交 `MessageChannel` 端口                                                                                                                                         | **100% 保持原样不动**                                                                                                                                 |
+| 新增 `packages/mcp-apps-sdk/src/embedded-session-host.ts`（Embedded App Session Bridge）         | 完整运行中的多文件 MCP App Session 嵌入             | 子 iframe 统一经 HTTP(S) URL 直连 `/ui/r/<assetsBundleCid>/<entry>`（无多文件资产目录的旧式内联 HTML 视图由 Daemon 物化为只读 `/ui/r/<viewHtmlCid>/index.html`）+ 经父鉴权通道中继标准 MCP Apps JSON-RPC | **全新独立导出**，供 System Console 及未来容器 App 复用                                                                                               |
 
 #### 1.3 `@ipab/mcp-apps-sdk` 新增导出清单
 
@@ -42,9 +45,9 @@
   - `normalizeEmbedSessionOpenRequest`、`resolveEmbedSizingPolicy`、`resolveEmbedControlParams`、`resolveEmbedDetachRequest`、`resolveEmbedEventsRequest`、`resolveEmbedLimitsConfig`。
   - 默认常量：`DEFAULT_EMBED_AUTO_HEIGHT_SIZING`、`DEFAULT_EMBED_CONTROL_PARAMS`、`DEFAULT_EMBED_LIMITS_CONFIG`。
 - 类型导出：
-  - 入口与句柄：`EmbedAttachMode`、`EmbedUiKind`、`EmbedErrorCode`、`EmbedSessionOpenSpec`、`EmbedSessionAttachSpec`、`EmbedSessionTargetSpec`、`EmbedSessionOpenRequest`、`EmbedSessionHandle`、`EmbedSessionHandleBase`、`EmbedMcpAppMountSource`、`EmbedMcpAppSessionHandle`、`EmbedWebAppSessionHandle`、`EmbedHeadlessSessionHandle`。
+  - 入口与句柄：`EmbedAttachMode`、`EmbedUiKind`、`EmbedErrorCode`、`EmbedSessionOpenSpec`、`EmbedSessionAttachSpec`、`EmbedSessionTargetSpec`、`EmbedSessionOpenRequest`、`EmbedSessionHandle`、`EmbedSessionHandleBase`、`EmbedMcpAppSessionHandle`、`EmbedWebAppSessionHandle`、`EmbedHeadlessSessionHandle`。
   - 控制与协议：`EmbedWidthPolicy`、`EmbedFixedSizingPolicy`、`EmbedAutoHeightSizingPolicy`、`EmbedSizingPolicy`、`EmbedSizingPolicyInput`、`EmbedDisplayMode`、`EmbedTheme`、`EmbedControlParams`、`EmbedControlParamsInput`、`EmbedContainerDimensions`、`EmbeddedContainerDimensionsWire`、`McpAppIpabHostExtension`、`EmbeddedHostContextPayload`、`EmbedShellParentMessage`、`EmbedShellChildMessage`。
-  - 生命周期与状态机：`EmbedDetachDirtyPolicy`、`EmbedDetachSpec`、`EmbedDetachRequest`、`EmbedDetachOutcome`、`EmbedDetachResult`、`EmbedEventsSpec`、`EmbedEventsRequest`、`EmbedControlEvent`、`EmbedEventsResponse`、`EmbedRpcRequest`、`EmbedRpcResponse`、`EmbedFetchHtmlResponse`、`EmbedLimitsConfig`、`EmbedDegradedReason`、`EmbeddedSessionFrameState`、`EmbeddedSessionHostBridge`、`EmbeddedSessionTransport`。
+  - 生命周期与状态机：`EmbedDetachDirtyPolicy`、`EmbedDetachSpec`、`EmbedDetachRequest`、`EmbedDetachOutcome`、`EmbedDetachResult`、`EmbedEventsSpec`、`EmbedEventsRequest`、`EmbedControlEvent`、`EmbedEventsResponse`、`EmbedRpcRequest`、`EmbedRpcResponse`、`EmbedLimitsConfig`、`EmbedDegradedReason`、`EmbeddedSessionFrameState`、`EmbeddedSessionHostBridge`、`EmbeddedSessionTransport`。
 - 轻量视图辅助器：供 System Console（React 组件
   `<EmbeddedSessionFrame>`）与未来非 React 容器 App 共享同一协议实现，消除重复的状态机逻辑。
 
@@ -118,15 +121,16 @@ B 分别遵循「零 URL 凭证」与「单作用域短生命周期内存凭证�
 
 #### 3.2 Surface A（应用内沙箱桥接）鉴权模型
 
-- **无独立 URL Token**：子 iframe 仅加载纯只读静态资产
-  `/ui/r/<childAssetsCid>/<entry>`，URL 中不包含任何秘密令牌；对应
+- **无独立 URL Token**：子 iframe 统一加载纯只读静态资产
+  `/ui/r/<childAssetsCid>/<entry>`（或针对无多文件资产目录的内联 HTML 视图由 Daemon 物化的
+  `/ui/r/<viewHtmlCid>/index.html`），URL 中不包含任何秘密令牌；对应
   `EmbedAttachment.surfaceToken` 恒为
   `{ kind: "none" }`，因此不存在浏览器历史、Referer 或日志泄漏风险。
 - **句柄绑定**：`embedId` 格式为 `emb_<32hex>`（由
   `randomBytes(16).toString("hex")`
   生成），本身仅在**已通过 IPC/MCP 通道鉴权的父会话上下文**下生效。
 - **每次调用强校验**：Daemon 对所有
-  `embed_rpc`、`embed_events`、`embed_fetch_html`、`embed_detach`
+  `embed_rpc`、`embed_events`、`embed_detach`
   调用均同时校验：
   1. `embedId` 在活跃 `EmbedAttachment` 表中存在且未吊销；
   2. `attachment.parentSessionId === authenticatedCallerSessionId`；
@@ -161,12 +165,12 @@ JSON-RPC 误喂给 `web-app-sdk` iframe，也不会对无默认 Open App 的普�
 
 #### 4.2 四类目标的统一分派与前端反馈
 
-| 目标类型                             | 后端判定条件                                                                                          | `openEmbed` 行为与返回值（判别联合分支）                                                                                                                                                                                  | `<EmbeddedSessionFrame>` 前端呈现（`EmbeddedSessionFrameState`）                                                                                                                    |
-| ------------------------------------ | ----------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **1. 标准 MCP App**                  | `session.views.length > 0`（存在 `ui://` 资源）                                                       | 正常附着/Spawn，返回 `uiKind: "mcp-app"` 分支：必含 `viewUri`、`mountSource`（`{ kind: "http-assets", frameUrl, singleFileFallbackAvailable }` 或 `{ kind: "srcdoc-only" }`）、`embedShellUrl`、`webUrl`、`prefersBorder` | 按 `mountSource.kind` 进入 `mounting-http` 或 `mounting-srcdoc`，挂载 `<iframe sandbox="allow-scripts allow-forms">` + `createEmbeddedSessionHostBridge`                            |
-| **2. `web-app-sdk` 应用**            | `session.views.length === 0` 且 `session.webUrl !== null` 且检测到 Web App 宿主入口（非 MCP `ui://`） | 返回 `uiKind: "web-app"` 分支：仅含基础字段与必填 `webUrl`（不存在 `viewUri` / `mountSource` / `embedShellUrl`，**绝不向其发送 MCP JSON-RPC**）                                                                           | 进入 `degraded({ kind: "web-app-only", webUrl })` 呈现「Web App 独立视图」提示卡：说明该应用使用 Web App 协议，提供一键「在 Daemon Web UI 中打开」（`webUrl`）                      |
-| **3. 无 UI 的 Headless / CLI App**   | 运行中 Session 的 `views.length === 0` 且无 `webUrl`                                                  | Attach 路径返回 `uiKind: "none"` 分支（仅含基础字段，无任何 URL/视图属性；显式要求视图时返回 `EMBED_NO_UI`），不尝试挂载 iframe                                                                                           | 进入 `degraded({ kind: "no-ui" })` 呈现清晰空态：「该 Session 为无界面后台/工具应用，无可视化 UI」（Console 中可直接跳转到工具清单与运行日志抽屉）                                  |
-| **4. 未绑定 Open App 的普通 Bundle** | `kind: "target"` 时 `runHost.resolveOpenTarget` 无法解析默认 Open App 且 `spec.appCid === null`       | **前置拦截，不 Spawn 任何进程**，直接返回结构化错误 `EMBED_NO_APP_BOUND`（附目标 `schemaCid` 若存在）                                                                                                                     | 进入 `error(code = "EMBED_NO_APP_BOUND")`：`FileInspector` 展示可操作引导：「该 Bundle 尚未绑定默认打开应用，可点击『进入内部文件』浏览内容，或通过 `ipab app associate` 绑定应用」 |
+| 目标类型                             | 后端判定条件                                                                                          | `openEmbed` 行为与返回值（判别联合分支）                                                                                                                                                                                                                                   | `<EmbeddedSessionFrame>` 前端呈现（`EmbeddedSessionFrameState`）                                                                                                                    |
+| ------------------------------------ | ----------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **1. 标准 MCP App**                  | `session.views.length > 0`（存在 `ui://` 资源）                                                       | 正常附着/Spawn，返回 `uiKind: "mcp-app"` 分支：必含 `viewUri`、必填 `frameUrl`（多文件资产包直连 `/ui/r/<childAssetsCid>/<entry>`；无多文件资产目录的旧式内联 HTML 视图由 Daemon 物化为只读 `/ui/r/<viewHtmlCid>/index.html`）、`embedShellUrl`、`webUrl`、`prefersBorder` | 统一进入 `mounting-http`，挂载 `<iframe sandbox="allow-scripts allow-forms" src={handle.frameUrl}>` + `createEmbeddedSessionHostBridge`                                             |
+| **2. `web-app-sdk` 应用**            | `session.views.length === 0` 且 `session.webUrl !== null` 且检测到 Web App 宿主入口（非 MCP `ui://`） | 返回 `uiKind: "web-app"` 分支：仅含基础字段与必填 `webUrl`（不存在 `viewUri` / `frameUrl` / `embedShellUrl`，**绝不向其发送 MCP JSON-RPC**）                                                                                                                               | 进入 `degraded({ kind: "web-app-only", webUrl })` 呈现「Web App 独立视图」提示卡：说明该应用使用 Web App 协议，提供一键「在 Daemon Web UI 中打开」（`webUrl`）                      |
+| **3. 无 UI 的 Headless / CLI App**   | 运行中 Session 的 `views.length === 0` 且无 `webUrl`                                                  | Attach 路径返回 `uiKind: "none"` 分支（仅含基础字段，无任何 URL/视图属性；显式要求视图时返回 `EMBED_NO_UI`），不尝试挂载 iframe                                                                                                                                            | 进入 `degraded({ kind: "no-ui" })` 呈现清晰空态：「该 Session 为无界面后台/工具应用，无可视化 UI」（Console 中可直接跳转到工具清单与运行日志抽屉）                                  |
+| **4. 未绑定 Open App 的普通 Bundle** | `kind: "target"` 时 `runHost.resolveOpenTarget` 无法解析默认 Open App 且 `spec.appCid === null`       | **前置拦截，不 Spawn 任何进程**，直接返回结构化错误 `EMBED_NO_APP_BOUND`（附目标 `schemaCid` 若存在）                                                                                                                                                                      | 进入 `error(code = "EMBED_NO_APP_BOUND")`：`FileInspector` 展示可操作引导：「该 Bundle 尚未绑定默认打开应用，可点击『进入内部文件』浏览内容，或通过 `ipab app associate` 绑定应用」 |
 
 > **关键约束**：对第 2 类与第 3 类，如果是 `kind: "target"`
 > 临时 Spawn 之后才发现 `uiKind === "none"`（即 App

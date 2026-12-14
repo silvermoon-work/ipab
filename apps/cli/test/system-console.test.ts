@@ -5864,6 +5864,7 @@ describe(
           status: "interrupted" as const,
           pid: 4101,
           killed: true,
+          processExited: true,
           reason: null,
         });
       });
@@ -6617,6 +6618,7 @@ describe(
               status: "interrupted",
               pid: 12345,
               killed: true,
+              processExited: true,
               reason: null,
             }),
           inspectLocalOutputPath: () =>
@@ -7022,6 +7024,7 @@ describe(
             status: "interrupted" as const,
             pid: 5555,
             killed: true,
+            processExited: true,
             reason: null,
           }),
         );

@@ -452,7 +452,7 @@ export function createContext(port: Port): {
           try {
             decision = await handler(request);
           } catch (error) {
-            if (isCancelled() || isContextClosed()) {
+            if (isAborted() || isCancelled() || isContextClosed()) {
               return;
             }
             const errMsg =
@@ -518,7 +518,7 @@ export function createContext(port: Port): {
           try {
             await finalize();
           } catch (error) {
-            if (isCancelled() || isContextClosed()) {
+            if (isAborted() || isCancelled() || isContextClosed()) {
               return;
             }
             const errMsg =
@@ -554,7 +554,7 @@ export function createContext(port: Port): {
         if (activeShutdown === state) {
           activeShutdown = undefined;
         }
-        if (response && !isCancelled() && !isContextClosed()) {
+        if (response && !isAborted() && !isCancelled() && !isContextClosed()) {
           sendShutdownResponse(response, true);
         } else {
           releaseShutdownRef();

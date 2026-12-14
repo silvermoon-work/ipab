@@ -1416,5 +1416,54 @@ describe(
         harness.client.close();
       }
     });
+
+    it("suppresses HANDLER_ERROR and FINALIZE_FAILED responses when timeoutTimer aborts Phase A or Phase B", async () => {
+      const harness = createMockShutdownHarness();
+      try {
+        await harness.client.initialize();
+        // Phase A: handler throws when request.signal aborts on graceMs timeout
+        const unsubA = harness.client.context.onShutdownRequest(
+          (request) =>
+            new Promise((_resolve, reject) => {
+              request.signal.addEventListener(
+                "abort",
+                () => {
+                  reject(
+                    request.signal.reason instanceof Error
+                      ? request.signal.reason
+                      : new Error("aborted on timeout"),
+                  );
+                },
+                { once: true },
+              );
+            }),
+        );
+        harness.emitRequest("req-timeout-phase-a", { graceMs: 25 });
+        await new Promise((resolve) => setTimeout(resolve, 70));
+        expect(harness.shutdownResponses).toEqual([]);
+        unsubA();
+
+        // Phase B: finalize throws when request.signal aborts on graceMs timeout
+        const unsubB = harness.client.context.onShutdownRequest((request) => ({
+          accepted: true,
+          finalize: () =>
+            new Promise<void>((_resolve, reject) => {
+              request.signal.addEventListener(
+                "abort",
+                () => {
+                  reject(new Error("finalize aborted on timeout"));
+                },
+                { once: true },
+              );
+            }),
+        }));
+        harness.emitRequest("req-timeout-phase-b", { graceMs: 25 });
+        await new Promise((resolve) => setTimeout(resolve, 70));
+        expect(harness.shutdownResponses).toEqual([]);
+        unsubB();
+      } finally {
+        harness.client.close();
+      }
+    });
   },
 );

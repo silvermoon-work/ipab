@@ -13,6 +13,7 @@ import {
   startInProcessManagedApp,
   type ManagedDaemonApp,
   type ManagedDaemonAppExit,
+  type ManagedDaemonAppShutdownParams,
   type SessionRunHost,
 } from "../src/daemon-session-registry.js";
 import { createConsoleGrant } from "../src/system-console.js";
@@ -415,7 +416,8 @@ describe(
           appCid: FAKE_APP_CID,
           entryPath: join(dir, "app.cjs"),
           argv: [],
-          logConfig: { enabled: false, stateDir: dir, runId: "run-tc06" },
+          supportedSchemas: [],
+          logConfig: { enabled: false },
         },
         {
           sessionId: "s-tc06",
@@ -1579,6 +1581,379 @@ describe(
       expect(reg.snapshotSession(modernDead.sessionId)?.status).toBe(
         "disconnected",
       );
+    });
+
+    it("handles CLI-origin Category A1/B legacy fallback acks without Phase 2 stall or stuck closing", async () => {
+      const stateDir = await makeTempDir("cli-legacy-cat-a1-b");
+      const reg = new SessionRegistry({
+        stateDir,
+        shutdownNegotiationTimeoutMs: 500,
+        graceMs: 3_000,
+        isProcessAlive: () => true,
+      });
+
+      // Category A1: CLI sends rejected with LEGACY_APP_NO_SHUTDOWN_HANDLER
+      const sA1 = await reg.registerCliSession({
+        mode: "open",
+        pid: 58001,
+        capabilities: ["shutdown-negotiation"],
+      });
+      const pA1 = reg.requestGracefulShutdown(sA1.sessionId);
+      await new Promise((r) => setTimeout(r, 10));
+      const hbA1 = await reg.heartbeatCliSession(sA1.sessionId);
+      await reg.heartbeatCliSession(sA1.sessionId, {
+        shutdownAck: {
+          requestId: hbA1.closeRequest!.requestId,
+          decision: "rejected",
+          code: "LEGACY_APP_NO_SHUTDOWN_HANDLER",
+          reason: "legacy open app has no shutdown handler",
+        },
+      });
+      const resA1 = await pA1;
+      expect(resA1.negotiation).toMatchObject({
+        outcome: "rejected",
+        decision: "rejected",
+        appCode: "LEGACY_APP_NO_SHUTDOWN_HANDLER",
+        usedLegacyFallback: true,
+        timeoutPhase: null,
+      });
+      expect(reg.snapshotSession(sA1.sessionId)?.status).not.toBe("closing");
+
+      // Category B: CLI sends unhandled with LEGACY_NON_MCP_NO_CHANNEL -> immediate timed_out (zero 3s stall!)
+      const sB = await reg.registerCliSession({
+        mode: "exec",
+        pid: 58002,
+        capabilities: ["shutdown-negotiation"],
+      });
+      const startedAt = Date.now();
+      const pB = reg.requestGracefulShutdown(sB.sessionId);
+      await new Promise((r) => setTimeout(r, 10));
+      const hbB = await reg.heartbeatCliSession(sB.sessionId);
+      await reg.heartbeatCliSession(sB.sessionId, {
+        shutdownAck: {
+          requestId: hbB.closeRequest!.requestId,
+          decision: "unhandled",
+          code: "LEGACY_NON_MCP_NO_CHANNEL",
+          reason: "legacy non-mcp app has no safe channel",
+        },
+      });
+      const resB = await pB;
+      const elapsedMs = Date.now() - startedAt;
+      expect(elapsedMs).toBeLessThan(1_000);
+      expect(resB.negotiation).toMatchObject({
+        outcome: "timed_out",
+        decision: "unhandled",
+        timeoutPhase: "negotiation_response",
+        usedLegacyFallback: true,
+        appCode: "LEGACY_APP_NO_SHUTDOWN_HANDLER",
+        appReason: "legacy non-mcp app has no safe channel",
+      });
+      expect(reg.snapshotSession(sB.sessionId)?.status).not.toBe("closing");
+      expect(
+        (await reg.heartbeatCliSession(sB.sessionId)).closeRequest,
+      ).toBeNull();
+    });
+
+    it("reconcileCliRun transitions cancelled (non-shutdown) to interrupted and unregisterCliSession backfills authoritative outcome", async () => {
+      const stateDir = await makeTempDir("cli-reconcile-backfill");
+      const outCid = await fakeCid("cli-backfill-out");
+      const reg = new SessionRegistry({
+        stateDir,
+        shutdownNegotiationTimeoutMs: 200,
+        graceMs: 200,
+        isProcessAlive: () => true,
+      });
+
+      const s = await reg.registerCliSession({
+        mode: "open",
+        runId: "run-cli-cancel",
+        pid: 58101,
+        capabilities: ["shutdown-negotiation"],
+      });
+      const closePromise = reg.requestGracefulShutdown(s.sessionId);
+      await new Promise((r) => setTimeout(r, 10));
+      const hb = await reg.heartbeatCliSession(s.sessionId);
+      await reg.heartbeatCliSession(s.sessionId, {
+        shutdownAck: {
+          requestId: hb.closeRequest!.requestId,
+          decision: "accepted",
+        },
+      });
+
+      // reconcileCliRun arrives first with cancelled status and null appExitCode
+      await reg.reconcileCliRun({
+        id: "run-cli-cancel",
+        origin: "open",
+        appCid: FAKE_APP_CID,
+        argv: [FAKE_BUNDLE_CID],
+        startedAt: new Date().toISOString(),
+        endedAt: new Date().toISOString(),
+        status: "cancelled",
+        outputCid: null,
+        outputPath: null,
+        appExitCode: null,
+        error: {
+          phase: "run",
+          code: "CANCELLED",
+          message: "User cancelled run.",
+        },
+        retention: { owned: false, state: "none" },
+      });
+
+      const res = await closePromise;
+      expect(res.status).toBe("interrupted");
+      expect(res.negotiation.outcome).toBe("exited_abnormally");
+
+      // Authoritative unregisterCliSession arrives right after and backfills exitCode, signal, outputCid
+      await reg.unregisterCliSession(s.sessionId, {
+        exitCode: 130,
+        signal: "SIGINT",
+        cancelled: true,
+        outputCid: outCid,
+        saved: false,
+      });
+      const snap = reg.snapshotSession(s.sessionId);
+      expect(snap?.status).toBe("interrupted");
+      expect(snap?.outputCid).toBe(outCid);
+      expect(snap?.reason?.exitCode).toBe(130);
+      expect(snap?.reason?.signal).toBe("SIGINT");
+    });
+
+    it("reports failed finishRun commits (code: 0, exitCode: 1) as crashed / exited_abnormally", async () => {
+      const stateDir = await makeTempDir("finishrun-fail-exitcode");
+      let resolveExit!: (e: ManagedDaemonAppExit) => void;
+      const endpoint = createMockChannelEndpoint();
+      const reg = new SessionRegistry({
+        stateDir,
+        shutdownNegotiationTimeoutMs: 100,
+        graceMs: 100,
+        runHost: new FakeSessionRunHost(),
+        createDownstreamClientFromChannel: () =>
+          Promise.resolve(new FakeDownstreamApp().asClient()),
+        startManagedApp: (): ManagedDaemonApp => ({
+          pid: 58201,
+          ready: Promise.resolve({ kind: "channel", endpoint }),
+          exited: new Promise((r) => {
+            resolveExit = r;
+          }),
+          requestShutdown: (params) => {
+            queueMicrotask(() => {
+              resolveExit({
+                code: 0,
+                signal: null,
+                exitCode: 1,
+                cancelled: false,
+                outputCid: null,
+                error: "finishRun commit failed",
+              });
+            });
+            return Promise.resolve({
+              version: 1,
+              kind: "lifecycle.shutdown.response",
+              requestId: params.requestId,
+              decision: "accepted",
+            });
+          },
+          close: () => Promise.resolve(),
+          kill: () => Promise.resolve(),
+        }),
+      });
+      const opened = await reg.openSession({ target: FAKE_BUNDLE_CID }, "vp-1");
+      const res = await reg.requestGracefulShutdown(opened.session.sessionId);
+      expect(res.status).toBe("crashed");
+      expect(res.negotiation).toMatchObject({
+        outcome: "exited_abnormally",
+        exitCode: 1,
+        signal: null,
+      });
+    });
+
+    it("eliminates starting race by awaiting startupPromise before negotiating and guards launchDaemonSession status", async () => {
+      const stateDir = await makeTempDir("startup-promise-race");
+      let releaseDownstream!: () => void;
+      const downstreamGate = new Promise<void>((r) => {
+        releaseDownstream = r;
+      });
+      let downstreamResolved = false;
+      let requestShutdownSawDownstreamResolved = false;
+      let resolveExit!: (e: ManagedDaemonAppExit) => void;
+      const endpoint = createMockChannelEndpoint();
+
+      const reg = new SessionRegistry({
+        stateDir,
+        startupTimeoutMs: 5_000,
+        shutdownNegotiationTimeoutMs: 500,
+        graceMs: 200,
+        runHost: new FakeSessionRunHost(),
+        createDownstreamClientFromChannel: async () => {
+          await downstreamGate;
+          downstreamResolved = true;
+          return new FakeDownstreamApp().asClient();
+        },
+        startManagedApp: (): ManagedDaemonApp => ({
+          pid: 58301,
+          ready: Promise.resolve({ kind: "channel", endpoint }),
+          exited: new Promise((r) => {
+            resolveExit = r;
+          }),
+          requestShutdown: (params) => {
+            requestShutdownSawDownstreamResolved = downstreamResolved;
+            queueMicrotask(() => {
+              resolveExit({
+                code: 0,
+                signal: null,
+                exitCode: 0,
+                cancelled: false,
+                outputCid: null,
+              });
+            });
+            return Promise.resolve({
+              version: 1,
+              kind: "lifecycle.shutdown.response",
+              requestId: params.requestId,
+              decision: "accepted",
+            });
+          },
+          close: () => Promise.resolve(),
+          kill: () => Promise.resolve(),
+        }),
+      });
+
+      const openPromise = reg.openSession({ target: FAKE_BUNDLE_CID }, "vp-st");
+      await new Promise((r) => setTimeout(r, 15));
+      const sid = reg.listSessions()[0]!.sessionId;
+      expect(reg.snapshotSession(sid)?.status).toBe("starting");
+
+      // Initiate close while app.ready is ALREADY resolved, but downstream is still connecting
+      const closePromise = reg.requestGracefulShutdown(sid);
+      await new Promise((r) => setTimeout(r, 20));
+      // Must NOT have started Phase 1 before startupPromise settled
+      expect(requestShutdownSawDownstreamResolved).toBe(false);
+      expect(reg.snapshotSession(sid)?.status).toBe("starting");
+
+      releaseDownstream();
+      await openPromise;
+      const closeRes = await closePromise;
+      expect(requestShutdownSawDownstreamResolved).toBe(true);
+      expect(closeRes.status).toBe("finished");
+      expect(closeRes.negotiation.outcome).toBe("exited_gracefully");
+      expect(reg.snapshotSession(sid)?.status).toBe("finished");
+    });
+
+    it("re-invoking requestGracefulShutdown on an already-closing session skips Phase 1 and never restores running status", async () => {
+      const stateDir = await makeTempDir("reinvoke-closing-phase2");
+      let resolveExit!: (e: ManagedDaemonAppExit) => void;
+      const requestShutdownSpy = vi.fn(
+        (params: ManagedDaemonAppShutdownParams) =>
+          Promise.resolve({
+            version: 1 as const,
+            kind: "lifecycle.shutdown.response" as const,
+            requestId: params.requestId,
+            decision: "accepted" as const,
+          }),
+      );
+      const endpoint = createMockChannelEndpoint();
+      const reg = new SessionRegistry({
+        stateDir,
+        shutdownNegotiationTimeoutMs: 100,
+        graceMs: 40,
+        runHost: new FakeSessionRunHost(),
+        isProcessAlive: () => true,
+        createDownstreamClientFromChannel: () =>
+          Promise.resolve(new FakeDownstreamApp().asClient()),
+        startManagedApp: (): ManagedDaemonApp => ({
+          pid: 58401,
+          ready: Promise.resolve({ kind: "channel", endpoint }),
+          exited: new Promise((r) => {
+            resolveExit = r;
+          }),
+          requestShutdown: requestShutdownSpy,
+          close: () => Promise.resolve(),
+          kill: () => Promise.resolve(),
+        }),
+      });
+
+      // 1. Daemon-origin: first close accepts Phase 1 then times out in Phase 2
+      const opened = await reg.openSession({ target: FAKE_BUNDLE_CID }, "vp-c");
+      const sid = opened.session.sessionId;
+      const first = await reg.requestGracefulShutdown(sid);
+      expect(first.status).toBe("closing");
+      expect(first.negotiation).toMatchObject({
+        outcome: "timed_out",
+        timeoutPhase: "process_exit",
+      });
+      expect(requestShutdownSpy).toHaveBeenCalledTimes(1);
+
+      // Second call while still closing: skips Phase 1, stays closing, times out in Phase 2
+      const second = await reg.requestGracefulShutdown(sid);
+      expect(second.status).toBe("closing");
+      expect(second.negotiation).toMatchObject({
+        outcome: "timed_out",
+        timeoutPhase: "process_exit",
+      });
+      expect(requestShutdownSpy).toHaveBeenCalledTimes(1);
+      expect(reg.snapshotSession(sid)?.status).toBe("closing");
+
+      // Third call while child exits during Phase 2 -> completes gracefully without re-sending Phase 1
+      const thirdPromise = reg.requestGracefulShutdown(sid);
+      setTimeout(() => {
+        resolveExit({
+          code: 0,
+          signal: null,
+          exitCode: 0,
+          cancelled: false,
+          outputCid: null,
+        });
+      }, 10);
+      const third = await thirdPromise;
+      expect(third.status).toBe("finished");
+      expect(third.negotiation.outcome).toBe("exited_gracefully");
+      expect(requestShutdownSpy).toHaveBeenCalledTimes(1);
+
+      // 2. CLI-origin: Phase 2 timeout followed by re-invocation does NOT re-send pendingCloseRequest
+      const cliSess = await reg.registerCliSession({
+        mode: "open",
+        pid: 58402,
+        capabilities: ["shutdown-negotiation"],
+      });
+      const cliFirstP = reg.requestGracefulShutdown(cliSess.sessionId);
+      await new Promise((r) => setTimeout(r, 10));
+      const cliHb1 = await reg.heartbeatCliSession(cliSess.sessionId);
+      await reg.heartbeatCliSession(cliSess.sessionId, {
+        shutdownAck: {
+          requestId: cliHb1.closeRequest!.requestId,
+          decision: "accepted",
+        },
+      });
+      const cliFirst = await cliFirstP;
+      expect(cliFirst.status).toBe("closing");
+      expect(cliFirst.negotiation).toMatchObject({
+        outcome: "timed_out",
+        timeoutPhase: "process_exit",
+      });
+
+      const cliSecondP = reg.requestGracefulShutdown(cliSess.sessionId);
+      await new Promise((r) => setTimeout(r, 10));
+      expect(
+        (await reg.heartbeatCliSession(cliSess.sessionId)).closeRequest,
+      ).toBeNull();
+      const cliSecond = await cliSecondP;
+      expect(cliSecond.status).toBe("closing");
+      expect(cliSecond.negotiation).toMatchObject({
+        outcome: "timed_out",
+        timeoutPhase: "process_exit",
+      });
+
+      const cliThirdP = reg.requestGracefulShutdown(cliSess.sessionId);
+      setTimeout(() => {
+        void reg.unregisterCliSession(cliSess.sessionId, {
+          exitCode: 0,
+          signal: null,
+        });
+      }, 10);
+      const cliThird = await cliThirdP;
+      expect(cliThird.status).toBe("finished");
+      expect(cliThird.negotiation.outcome).toBe("exited_gracefully");
     });
   },
 );

@@ -121,6 +121,7 @@ describe(
               "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi",
             entryPath: join(root, "app.cjs"),
             argv: [],
+            supportedSchemas: [],
             logConfig: { enabled: true, stateDir: root, runId: "run-order" },
           },
           {

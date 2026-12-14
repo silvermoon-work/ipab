@@ -943,7 +943,9 @@ describe("daemon-embed-session (TC-E01..TC-E15)", () => {
       isProcessAlive: () => true,
       startManagedApp: (prepared) => mocksByApp.get(prepared.appCid)!.managed,
     });
-    cleanups.push(() => registry.shutdown());
+    cleanups.push(async () => {
+      await registry.shutdown();
+    });
 
     const browserHost = createDaemonBrowserHostHandler(registry, {
       getPort: () => daemonPort,
@@ -1126,7 +1128,9 @@ describe("daemon-embed-session (TC-E01..TC-E15)", () => {
       isProcessAlive: () => true,
       startManagedApp: () => prebuilt[mockIdx++]!,
     });
-    cleanups.push(() => registry.shutdown());
+    cleanups.push(async () => {
+      await registry.shutdown();
+    });
 
     const consoleSession = (await registry.execSession({ app: consoleCid }))
       .session;
@@ -1352,7 +1356,9 @@ describe("daemon-embed-session (TC-E01..TC-E15)", () => {
           : headlessSpawnMock.managed;
       },
     });
-    cleanups.push(() => registry.shutdown());
+    cleanups.push(async () => {
+      await registry.shutdown();
+    });
 
     const consoleSession = (await registry.execSession({ app: consoleCid }))
       .session;
@@ -1463,7 +1469,9 @@ describe("daemon-embed-session (TC-E01..TC-E15)", () => {
       startManagedApp: (prepared) =>
         prepared.appCid === consoleCid ? consoleMock.managed : extMock.managed,
     });
-    cleanups.push(() => registry.shutdown());
+    cleanups.push(async () => {
+      await registry.shutdown();
+    });
 
     const consoleSession = (await registry.execSession({ app: consoleCid }))
       .session;
@@ -1575,7 +1583,9 @@ describe("daemon-embed-session (TC-E01..TC-E15)", () => {
       startManagedApp: (prepared) =>
         prepared.appCid === consoleCid ? consoleMock.managed : noteMock.managed,
     });
-    cleanups.push(() => registry.shutdown());
+    cleanups.push(async () => {
+      await registry.shutdown();
+    });
 
     const consoleSession = (await registry.execSession({ app: consoleCid }))
       .session;
@@ -1698,7 +1708,9 @@ describe("daemon-embed-session (TC-E01..TC-E15)", () => {
       },
       startManagedApp: () => queue[idx++]!,
     });
-    cleanups.push(() => registry.shutdown());
+    cleanups.push(async () => {
+      await registry.shutdown();
+    });
 
     const pClose = (await registry.execSession({ app: consoleCid })).session;
     const pCrash = (await registry.execSession({ app: consoleCid })).session;
@@ -1812,7 +1824,9 @@ describe("daemon-embed-session (TC-E01..TC-E15)", () => {
       },
       startManagedApp: () => mocks[idx++]!,
     });
-    cleanups.push(() => registry.shutdown());
+    cleanups.push(async () => {
+      await registry.shutdown();
+    });
 
     const parentA = (await registry.execSession({ app: consoleCid })).session;
     const parentB = (await registry.execSession({ app: consoleCid })).session;
@@ -1960,7 +1974,9 @@ describe("daemon-embed-session (TC-E01..TC-E15)", () => {
       },
       startManagedApp: () => queue[idx++]!,
     });
-    cleanups.push(() => registry.shutdown());
+    cleanups.push(async () => {
+      await registry.shutdown();
+    });
 
     const consoleSession = (await registry.execSession({ app: consoleCid }))
       .session;
@@ -2121,7 +2137,9 @@ describe("daemon-embed-session (TC-E01..TC-E15)", () => {
       },
       startManagedApp: () => mocks[idx++]!,
     });
-    cleanups.push(() => registry.shutdown());
+    cleanups.push(async () => {
+      await registry.shutdown();
+    });
 
     const containerSession = (await registry.execSession({ app: containerCid }))
       .session;
@@ -2272,7 +2290,9 @@ describe("daemon-embed-session (TC-E01..TC-E15)", () => {
       },
       startManagedApp: () => queue[idx++]!,
     });
-    cleanups.push(() => registry.shutdown());
+    cleanups.push(async () => {
+      await registry.shutdown();
+    });
 
     const parentA = (await registry.execSession({ app: consoleCid })).session;
     const parentB = (await registry.execSession({ app: consoleCid })).session;
@@ -2383,7 +2403,9 @@ describe("daemon-embed-session (TC-E01..TC-E15)", () => {
         },
         startManagedApp: () => mocks[idx++]!,
       });
-      cleanups.push(() => reg.shutdown());
+      cleanups.push(async () => {
+        await reg.shutdown();
+      });
       return reg;
     };
 
@@ -2527,7 +2549,9 @@ describe("daemon-embed-session (TC-E01..TC-E15)", () => {
       },
       startManagedApp: () => mocksA[idxA++]!,
     });
-    cleanups.push(() => regA.shutdown());
+    cleanups.push(async () => {
+      await regA.shutdown();
+    });
 
     const parentA = (await regA.execSession({ app: consoleCid })).session;
     const s1 = (await regA.execSession({ app: appCid })).session;
@@ -2619,7 +2643,9 @@ describe("daemon-embed-session (TC-E01..TC-E15)", () => {
       },
       startManagedApp: () => mocksB[idxB++]!,
     });
-    cleanups.push(() => regB.shutdown());
+    cleanups.push(async () => {
+      await regB.shutdown();
+    });
 
     const parentB = (await regB.execSession({ app: consoleCid })).session;
     await regB.embedManager.openEmbed(
@@ -2676,7 +2702,9 @@ describe("daemon-embed-session (TC-E01..TC-E15)", () => {
       startManagedApp: (prepared) =>
         prepared.appCid === consoleCid ? consoleMock.managed : noteMock.managed,
     });
-    cleanups.push(() => registry.shutdown());
+    cleanups.push(async () => {
+      await registry.shutdown();
+    });
 
     const consoleSession = (await registry.execSession({ app: consoleCid }))
       .session;
@@ -2880,7 +2908,9 @@ describe("daemon-embed-session (TC-E01..TC-E15)", () => {
       startManagedApp: (prepared) =>
         prepared.appCid === consoleCid ? consoleMock.managed : noteMock.managed,
     });
-    cleanups.push(() => registry.shutdown());
+    cleanups.push(async () => {
+      await registry.shutdown();
+    });
 
     const parent = (await registry.execSession({ app: consoleCid })).session;
     const child = (
@@ -2962,7 +2992,9 @@ describe("daemon-embed-session (TC-E01..TC-E15)", () => {
       startManagedApp: (prepared) =>
         prepared.appCid === consoleCid ? consoleMock.managed : noteMock.managed,
     });
-    cleanups.push(() => registry.shutdown());
+    cleanups.push(async () => {
+      await registry.shutdown();
+    });
 
     const parent = (await registry.execSession({ app: consoleCid })).session;
     const child = (
@@ -3040,7 +3072,9 @@ describe("daemon-embed-session (TC-E01..TC-E15)", () => {
         return noteMocks[noteIdx++]!.managed;
       },
     });
-    cleanups.push(() => registry.shutdown());
+    cleanups.push(async () => {
+      await registry.shutdown();
+    });
 
     const parent = (await registry.execSession({ app: consoleCid })).session;
 
@@ -3209,7 +3243,9 @@ describe("daemon-embed-session (TC-E01..TC-E15)", () => {
         return timeoutApp.managed;
       },
     });
-    cleanups.push(() => registry.shutdown({ force: true }));
+    cleanups.push(async () => {
+      await registry.shutdown({ force: true });
+    });
 
     const parent = (await registry.execSession({ app: consoleCid })).session;
 
@@ -3328,7 +3364,9 @@ describe("daemon-embed-session (TC-E01..TC-E15)", () => {
         return noteMocks[noteIdx++]!.managed;
       },
     });
-    cleanups.push(() => registry.shutdown());
+    cleanups.push(async () => {
+      await registry.shutdown();
+    });
 
     const parent = (await registry.execSession({ app: consoleCid })).session;
     const child = (
@@ -3447,7 +3485,9 @@ describe("daemon-embed-session (TC-E01..TC-E15)", () => {
         return childMockA.managed;
       },
     });
-    cleanups.push(() => registry.shutdown());
+    cleanups.push(async () => {
+      await registry.shutdown();
+    });
 
     // Case A: Parent closes while ephemeral child spawn is in flight -> rejects & cleans up orphan child
     const parentA = (await registry.execSession({ app: consoleCid })).session;
@@ -3522,7 +3562,9 @@ describe("daemon-embed-session (TC-E01..TC-E15)", () => {
         return quotaChildMocks[quotaIdx++]!.managed;
       },
     });
-    cleanups.push(() => registry2.shutdown());
+    cleanups.push(async () => {
+      await registry2.shutdown();
+    });
 
     const parentB = (await registry2.execSession({ app: consoleCid })).session;
     const p1 = registry2.embedManager.openEmbed(

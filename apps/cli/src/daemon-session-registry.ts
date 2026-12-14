@@ -922,7 +922,16 @@ interface InternalSession {
       }
     | undefined;
   cliCloseWaiters: Array<() => void>;
+  startupPromise?: Promise<void> | undefined;
   closingPromise?: Promise<SessionCloseResult> | undefined;
+  closingNegotiationMeta?:
+    | {
+        readonly decision: "accepted" | "unhandled";
+        readonly appReason: string | null;
+        readonly appCode: string | null;
+        readonly usedLegacyFallback: boolean;
+      }
+    | undefined;
   sdkMetadata?: SessionSdkMetadata | undefined;
   candidateOutputCid?: string | null | undefined;
   metadataSource?: "sdk-report" | "mcp-tool" | "none" | undefined;
@@ -936,6 +945,16 @@ interface InternalSession {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function isGracefulManagedExit(exit: ManagedDaemonAppExit): boolean {
+  return (
+    exit.code === 0 && exit.exitCode === 0 && !exit.signal && !exit.cancelled
+  );
+}
+
+function effectiveManagedExitCode(exit: ManagedDaemonAppExit): number | null {
+  return exit.code === 0 && exit.exitCode !== 0 ? exit.exitCode : exit.code;
 }
 
 function canonicalizeCid(value: string): string | null {
@@ -2699,6 +2718,7 @@ export class SessionRegistry implements EmbedRegistryHost {
     }
     if (isSessionTerminal(status)) {
       session.owned = false;
+      session.closingNegotiationMeta = undefined;
       this.resetSessionAssetBundles(session);
       this.releaseSessionScope(session);
       if (session.embeddedViewports.size > 0) {
@@ -2898,13 +2918,17 @@ export class SessionRegistry implements EmbedRegistryHost {
         !shutdown &&
         !observation?.cancelled &&
         isExternalInterruption(record.appExitCode, observation?.signal ?? null);
-      this.setStatus(
-        session,
+      const nextStatus: SessionStatus =
         failed && !interrupted
           ? "crashed"
-          : interrupted
+          : interrupted || (cancelled && !shutdown)
             ? "interrupted"
-            : "finished",
+            : "finished";
+      const signal = observation?.signal ?? null;
+      const isCancelled = cancelled || observation?.cancelled === true;
+      this.setStatus(
+        session,
+        nextStatus,
         shutdown
           ? "daemon_shutdown"
           : interrupted
@@ -2915,11 +2939,25 @@ export class SessionRegistry implements EmbedRegistryHost {
                 ? "user_cancelled"
                 : "completed",
         "cli_ack",
-        failed || interrupted
-          ? (record.error?.message ?? "App execution failed.")
+        failed || interrupted || (cancelled && !shutdown)
+          ? (record.error?.message ??
+              (cancelled && !shutdown
+                ? "CLI session cancelled."
+                : "App execution failed."))
           : null,
-        { code: record.appExitCode, signal: observation?.signal ?? null },
+        { code: record.appExitCode, signal },
       );
+      if (record.appExitCode !== null) {
+        session.exitCode = record.appExitCode;
+      }
+      session.cliUnregisterOutcome = {
+        exitCode: record.appExitCode ?? null,
+        signal,
+        cancelled: isCancelled,
+        crashed: nextStatus === "crashed",
+        outputCid: record.outputCid ?? null,
+        error: record.error?.message ?? null,
+      };
       session.outputCid = record.outputCid;
       session.saved = Boolean(record.outputCid);
       changed.push(session);
@@ -4181,6 +4219,12 @@ export class SessionRegistry implements EmbedRegistryHost {
       exitCode: null,
       exitWaiters: new Set(),
     };
+    let resolveStartup!: () => void;
+    const startupPromise = new Promise<void>((resolve) => {
+      resolveStartup = resolve;
+    });
+    session.startupPromise = startupPromise;
+
     releaseReservedSlot?.();
     this.sessions.set(sessionId, session);
     await this.persist();
@@ -4215,51 +4259,54 @@ export class SessionRegistry implements EmbedRegistryHost {
       if ("kind" in readyResult && readyResult.kind === "exited") {
         // Non-MCP batch exec App finished before opening an MCP channel.
         const exit = await managedApp.exited;
-        session.exitCode = exit.exitCode;
-        session.outputCid = exit.outputCid ?? null;
-        session.saved = false;
-        if (exit.cancelled) {
-          this.setStatus(
-            session,
-            "finished",
-            "user_cancelled",
-            "daemon",
-            null,
-            exit,
-          );
-        } else if (exit.exitCode === 0 && !exit.signal) {
-          this.setStatus(
-            session,
-            "finished",
-            "completed",
-            "app_exit",
-            null,
-            exit,
-          );
-        } else if (isExternalInterruption(exit.code, exit.signal)) {
-          this.setStatus(
-            session,
-            "interrupted",
-            "external_interrupt",
-            "app_exit",
-            exit.error ?? "App execution was interrupted.",
-            exit,
-          );
-        } else {
-          this.setStatus(
-            session,
-            "crashed",
-            "app_error",
-            "app_exit",
-            exit.error ??
-              `App process exited with code ${String(exit.exitCode)}${exit.signal ? ` (signal=${exit.signal})` : ""}.`,
-            exit,
-          );
+        session.settledExit = exit;
+        if (!isSessionTerminal(session.status)) {
+          session.exitCode = exit.exitCode;
+          session.outputCid = exit.outputCid ?? null;
+          session.saved = false;
+          if (exit.cancelled) {
+            this.setStatus(
+              session,
+              "finished",
+              "user_cancelled",
+              "daemon",
+              null,
+              exit,
+            );
+          } else if (isGracefulManagedExit(exit)) {
+            this.setStatus(
+              session,
+              "finished",
+              "completed",
+              "app_exit",
+              null,
+              exit,
+            );
+          } else if (isExternalInterruption(exit.code, exit.signal)) {
+            this.setStatus(
+              session,
+              "interrupted",
+              "external_interrupt",
+              "app_exit",
+              exit.error ?? "App execution was interrupted.",
+              exit,
+            );
+          } else {
+            this.setStatus(
+              session,
+              "crashed",
+              "app_error",
+              "app_exit",
+              exit.error ??
+                `App process exited with code ${String(exit.exitCode)}${exit.signal ? ` (signal=${exit.signal})` : ""}.`,
+              { code: effectiveManagedExitCode(exit), signal: exit.signal },
+            );
+          }
+          session.exitCode = exit.exitCode;
+          session.updatedAt = new Date().toISOString();
+          await this.persist();
+          this.emitSessionState(session);
         }
-        session.exitCode = exit.exitCode;
-        session.updatedAt = new Date().toISOString();
-        await this.persist();
-        this.emitSessionState(session);
         return {
           session: this.toSummary(session),
           tools: [],
@@ -4304,14 +4351,18 @@ export class SessionRegistry implements EmbedRegistryHost {
       }
 
       await this.ensureAppAssetsBundleResolved(session);
-      session.status = "active";
-      session.lastActivityAt = Date.now();
-      session.updatedAt = new Date().toISOString();
-      if (!this.hasAttachedClients(session)) {
-        this.scheduleIdleTimer(session);
+      if (session.settledExit && !isSessionTerminal(session.status)) {
+        this.applyManagedAppExit(session, session.settledExit);
+      } else if (session.status === "starting" && !session.killedByUser) {
+        session.status = "active";
+        session.lastActivityAt = Date.now();
+        session.updatedAt = new Date().toISOString();
+        if (!this.hasAttachedClients(session)) {
+          this.scheduleIdleTimer(session);
+        }
+        await this.persist();
+        this.emitSessionState(session);
       }
-      await this.persist();
-      this.emitSessionState(session);
 
       if (meta.openBrowser === true && !session.webUrl) {
         this.maybeOpenBrowserForSession(session);
@@ -4323,28 +4374,37 @@ export class SessionRegistry implements EmbedRegistryHost {
         views: [...session.views],
       };
     } catch (cause) {
-      session.unsubChannelClose?.();
-      session.unsubChannelClose = undefined;
-      session.channelEndpoint = undefined;
-      const client = session.downstreamClient;
-      session.downstreamClient = undefined;
-      await client?.close().catch(() => {});
-      if (managedApp) {
-        await managedApp
-          .close({ cancel: true, reason: formatError(cause) })
-          .catch(() => {});
-      } else if (this.runHost) {
-        await this.runHost
-          .cancelRun(prepared.runId, {
-            exitCode: 1,
-            reason: formatError(cause),
-          })
-          .catch(() => {});
+      const takenOverByCloseOrKill =
+        session.closingPromise !== undefined ||
+        session.killedByUser === true ||
+        session.status !== "starting";
+      if (!takenOverByCloseOrKill) {
+        session.unsubChannelClose?.();
+        session.unsubChannelClose = undefined;
+        session.channelEndpoint = undefined;
+        const client = session.downstreamClient;
+        session.downstreamClient = undefined;
+        await client?.close().catch(() => {});
+        if (managedApp) {
+          await managedApp
+            .close({ cancel: true, reason: formatError(cause) })
+            .catch(() => {});
+        } else if (this.runHost) {
+          await this.runHost
+            .cancelRun(prepared.runId, {
+              exitCode: 1,
+              reason: formatError(cause),
+            })
+            .catch(() => {});
+        }
+        this.releaseSessionScope(session);
+        this.sessions.delete(sessionId);
+        await this.persist();
       }
-      this.releaseSessionScope(session);
-      this.sessions.delete(sessionId);
-      await this.persist();
       throw cause;
+    } finally {
+      session.startupPromise = undefined;
+      resolveStartup();
     }
   }
 
@@ -4766,7 +4826,11 @@ export class SessionRegistry implements EmbedRegistryHost {
       session.pendingCloseRequest?.requestId === params.shutdownAck.requestId
     ) {
       session.cliShutdownAck = params.shutdownAck;
-      if (params.shutdownAck.decision === "rejected") {
+      if (
+        params.shutdownAck.decision === "rejected" ||
+        (params.shutdownAck.decision === "unhandled" &&
+          params.shutdownAck.code === "LEGACY_NON_MCP_NO_CHANNEL")
+      ) {
         session.pendingCloseRequest = undefined;
       }
       const ackWaiters = session.cliAckWaiters.splice(0);
@@ -4790,7 +4854,101 @@ export class SessionRegistry implements EmbedRegistryHost {
     params: UnregisterCliSessionParams = {},
   ): Promise<SessionSummary> {
     const session = this.requireSession(sessionId);
-    if (isSessionTerminal(session.status)) return this.toSummary(session);
+    if (isSessionTerminal(session.status)) {
+      let updated = false;
+      const existing = session.cliUnregisterOutcome;
+      const nextExitCode =
+        params.exitCode !== undefined && params.exitCode !== null
+          ? params.exitCode
+          : (existing?.exitCode ?? session.exitCode);
+      const nextSignal =
+        params.signal !== undefined && params.signal !== null
+          ? params.signal
+          : (existing?.signal ?? session.reason?.signal ?? null);
+      const nextCancelled =
+        params.cancelled !== undefined
+          ? params.cancelled === true
+          : (existing?.cancelled ?? false);
+      const nextCrashed =
+        params.crashed !== undefined
+          ? params.crashed === true
+          : (existing?.crashed ?? session.status === "crashed");
+      const nextOutputCid =
+        params.outputCid !== undefined && params.outputCid !== null
+          ? params.outputCid
+          : (existing?.outputCid ?? session.outputCid ?? null);
+      const nextError =
+        params.error !== undefined && params.error !== null
+          ? params.error
+          : (existing?.error ?? session.error ?? null);
+
+      if (
+        params.exitCode !== undefined &&
+        params.exitCode !== null &&
+        session.exitCode !== params.exitCode
+      ) {
+        session.exitCode = params.exitCode;
+        updated = true;
+      }
+      if (
+        params.outputCid !== undefined &&
+        params.outputCid !== null &&
+        !session.outputCid
+      ) {
+        session.outputCid = params.outputCid;
+        if (params.saved !== undefined) {
+          session.saved = params.saved;
+        }
+        updated = true;
+      }
+      if (
+        !existing ||
+        existing.exitCode !== nextExitCode ||
+        existing.signal !== nextSignal ||
+        existing.cancelled !== nextCancelled ||
+        existing.crashed !== nextCrashed ||
+        existing.outputCid !== nextOutputCid ||
+        existing.error !== nextError
+      ) {
+        session.cliUnregisterOutcome = {
+          exitCode: nextExitCode,
+          signal: nextSignal,
+          cancelled: nextCancelled,
+          crashed: nextCrashed,
+          outputCid: nextOutputCid,
+          error: nextError,
+        };
+        updated = true;
+      }
+      if (
+        session.reason &&
+        ((params.exitCode !== undefined &&
+          params.exitCode !== null &&
+          (session.reason.exitCode === undefined ||
+            session.reason.exitCode === null)) ||
+          (params.signal !== undefined &&
+            params.signal !== null &&
+            (session.reason.signal === undefined ||
+              session.reason.signal === null)))
+      ) {
+        session.reason = {
+          ...session.reason,
+          ...(params.exitCode !== undefined && params.exitCode !== null
+            ? { exitCode: params.exitCode }
+            : {}),
+          ...(params.signal !== undefined && params.signal !== null
+            ? { signal: params.signal }
+            : {}),
+        };
+        updated = true;
+      }
+      if (updated) {
+        session.updatedAt = new Date().toISOString();
+        await this.persist();
+        this.emitSessionState(session);
+      }
+      return this.toSummary(session);
+    }
     session.unsubChannelClose?.();
     session.unsubChannelClose = undefined;
     const channelEndpoint = session.channelEndpoint;
@@ -5394,7 +5552,7 @@ export class SessionRegistry implements EmbedRegistryHost {
       );
       session.saved = false;
       session.outputCid = null;
-    } else if (exit.code === 0 && !exit.signal && !exit.cancelled) {
+    } else if (isGracefulManagedExit(exit)) {
       const closeReason = options?.closeReason;
       const reasonCode: SessionStatusReason["code"] = closeReason
         ? this.mapShutdownReasonToStatusCode(closeReason)
@@ -5444,8 +5602,8 @@ export class SessionRegistry implements EmbedRegistryHost {
         exit.code === 0 ? "app_error" : "app_exit_nonzero",
         "app_exit",
         exit.error ??
-          `App process exited unexpectedly (code=${String(exit.code)}, signal=${String(exit.signal)}).`,
-        exit,
+          `App process exited unexpectedly (code=${String(effectiveManagedExitCode(exit))}, signal=${String(exit.signal)}).`,
+        { code: effectiveManagedExitCode(exit), signal: exit.signal },
       );
       session.saved = false;
       session.outputCid = null;
@@ -5614,10 +5772,11 @@ export class SessionRegistry implements EmbedRegistryHost {
       Math.max(IPAB_SHUTDOWN_GRACE_MIN_MS, negotiationTimeoutMs),
     );
 
-    // Startup guard: wait for readiness before negotiating so booting apps are never misclassified as unhandled.
+    // Startup guard: wait for launchDaemonSession startupPromise (including downstream + asset setup)
+    // before negotiating so booting apps are never raced or misclassified.
     if (session.status === "starting") {
-      const app = session.managedApp;
-      if (!app) {
+      const startup = session.startupPromise;
+      if (!startup) {
         return {
           sessionId: session.sessionId,
           status: session.status,
@@ -5638,11 +5797,7 @@ export class SessionRegistry implements EmbedRegistryHost {
       }
       let startTimer: NodeJS.Timeout | undefined;
       const startWait = await Promise.race([
-        app.ready.then(
-          () => ({ kind: "ready" as const }),
-          () => ({ kind: "failed" as const }),
-        ),
-        app.exited.then((exit) => ({ kind: "exited" as const, exit })),
+        startup.then(() => ({ kind: "settled" as const })),
         new Promise<{ kind: "timeout" }>((resolve) => {
           startTimer = setTimeout(() => {
             resolve({ kind: "timeout" });
@@ -5652,44 +5807,17 @@ export class SessionRegistry implements EmbedRegistryHost {
       ]);
       if (startTimer) clearTimeout(startTimer);
 
-      if (startWait.kind === "exited") {
-        session.settledExit = startWait.exit;
-        this.applyManagedAppExit(session, startWait.exit, {
-          closeReason: reason,
-        });
-        const graceful =
-          !session.killedByUser &&
-          startWait.exit.code === 0 &&
-          !startWait.exit.signal &&
-          !startWait.exit.cancelled;
-        const published = graceful
-          ? await this.publishSessionOutputIfRequested(
-              session,
-              options.publishTarget,
-            )
-          : null;
+      const statusAfterStartup: SessionStatus = (
+        session as { status: SessionStatus }
+      ).status;
+      if (
+        startWait.kind === "timeout" ||
+        statusAfterStartup === "starting" ||
+        !this.sessions.has(session.sessionId)
+      ) {
         return {
           sessionId: session.sessionId,
-          status: session.status,
-          saved: session.saved ?? false,
-          outputCid: session.outputCid ?? null,
-          negotiation: {
-            outcome: graceful ? "exited_gracefully" : "exited_abnormally",
-            decision: graceful ? "accepted" : "no_response",
-            appReason: null,
-            appCode: null,
-            timeoutPhase: null,
-            usedLegacyFallback: false,
-            exitCode: startWait.exit.code,
-            signal: startWait.exit.signal,
-          },
-          ...(published ? { published } : {}),
-        };
-      }
-      if (startWait.kind !== "ready") {
-        return {
-          sessionId: session.sessionId,
-          status: session.status,
+          status: statusAfterStartup,
           saved: false,
           outputCid: null,
           negotiation: {
@@ -5705,31 +5833,43 @@ export class SessionRegistry implements EmbedRegistryHost {
           },
         };
       }
-      // Re-check terminal state if the app finished immediately after ready.
-      const statusAfterReady: SessionStatus = (
-        session as { status: SessionStatus }
-      ).status;
-      if (isSessionTerminal(statusAfterReady)) {
+      if (isSessionTerminal(statusAfterStartup)) {
+        const settled = session.settledExit;
+        const graceful =
+          !session.killedByUser &&
+          statusAfterStartup === "finished" &&
+          (!settled || isGracefulManagedExit(settled));
+        const published = graceful
+          ? await this.publishSessionOutputIfRequested(
+              session,
+              options.publishTarget,
+            )
+          : null;
         return {
           sessionId: session.sessionId,
-          status: statusAfterReady,
+          status: statusAfterStartup,
           saved: session.saved ?? false,
           outputCid: session.outputCid ?? null,
           negotiation: {
-            outcome:
-              statusAfterReady === "finished"
-                ? "exited_gracefully"
-                : "exited_abnormally",
-            decision:
-              statusAfterReady === "finished" ? "accepted" : "no_response",
+            outcome: graceful ? "exited_gracefully" : "exited_abnormally",
+            decision: graceful ? "accepted" : "no_response",
             appReason: null,
             appCode: null,
             timeoutPhase: null,
             usedLegacyFallback: false,
-            exitCode: session.exitCode,
-            signal: session.reason?.signal ?? null,
+            exitCode: settled
+              ? effectiveManagedExitCode(settled)
+              : session.exitCode,
+            signal: settled?.signal ?? session.reason?.signal ?? null,
           },
+          ...(published ? { published } : {}),
         };
+      }
+      const closingAfterStartup = (
+        session as { closingPromise?: Promise<SessionCloseResult> }
+      ).closingPromise;
+      if (closingAfterStartup) {
+        return closingAfterStartup;
       }
     }
 
@@ -5757,6 +5897,7 @@ export class SessionRegistry implements EmbedRegistryHost {
       };
     }
 
+    const alreadyInPhase2Closing = session.status === "closing";
     const requestId = randomUUID();
     const requestedAt = new Date().toISOString();
     const controller = new AbortController();
@@ -5765,11 +5906,13 @@ export class SessionRegistry implements EmbedRegistryHost {
     this.clearEphemeralGraceTimer(session);
     session.detachedAt = null;
     session.status = "closing";
-    session.reason = {
-      code: this.mapShutdownReasonToStatusCode(reason),
-      source: "daemon",
-      observedAt: requestedAt,
-    };
+    if (!alreadyInPhase2Closing || !session.reason) {
+      session.reason = {
+        code: this.mapShutdownReasonToStatusCode(reason),
+        source: "daemon",
+        observedAt: requestedAt,
+      };
+    }
     session.updatedAt = requestedAt;
     session.activeShutdownController = controller;
     session.activeShutdownRequestId = requestId;
@@ -5840,11 +5983,7 @@ export class SessionRegistry implements EmbedRegistryHost {
     ): Promise<SessionCloseResult> => {
       session.settledExit = exit;
       this.applyManagedAppExit(session, exit, { closeReason: reason });
-      const graceful =
-        !session.killedByUser &&
-        exit.code === 0 &&
-        !exit.signal &&
-        !exit.cancelled;
+      const graceful = !session.killedByUser && isGracefulManagedExit(exit);
       const published = graceful
         ? await this.publishSessionOutputIfRequested(
             session,
@@ -5863,7 +6002,7 @@ export class SessionRegistry implements EmbedRegistryHost {
           appCode: meta.appCode,
           timeoutPhase: null,
           usedLegacyFallback: meta.usedLegacyFallback,
-          exitCode: exit.code,
+          exitCode: effectiveManagedExitCode(exit),
           signal: exit.signal,
         },
         ...(published ? { published } : {}),
@@ -5880,16 +6019,45 @@ export class SessionRegistry implements EmbedRegistryHost {
           const getSettledExit = (): ManagedDaemonAppExit | undefined =>
             session.settledExit;
           const app = session.managedApp;
+          const existingPhase2Meta = session.closingNegotiationMeta ?? {
+            decision: "accepted" as const,
+            appReason: null,
+            appCode: null,
+            usedLegacyFallback: false,
+          };
           const alreadySettled = getSettledExit();
           if (alreadySettled) {
-            return finalizeDaemonExit(alreadySettled, {
-              decision: "accepted",
-              appReason: null,
-              appCode: null,
-              usedLegacyFallback: false,
-            });
+            return finalizeDaemonExit(
+              alreadySettled,
+              alreadyInPhase2Closing
+                ? existingPhase2Meta
+                : {
+                    decision: "accepted",
+                    appReason: null,
+                    appCode: null,
+                    usedLegacyFallback: false,
+                  },
+            );
           }
           if (!app) {
+            if (alreadyInPhase2Closing) {
+              return {
+                sessionId: session.sessionId,
+                status: session.status,
+                saved: false,
+                outputCid: null,
+                negotiation: {
+                  outcome: "timed_out",
+                  decision: existingPhase2Meta.decision,
+                  appReason: existingPhase2Meta.appReason,
+                  appCode: existingPhase2Meta.appCode,
+                  timeoutPhase: "process_exit",
+                  usedLegacyFallback: existingPhase2Meta.usedLegacyFallback,
+                  exitCode: null,
+                  signal: null,
+                },
+              };
+            }
             await restoreRunningStatus();
             return {
               sessionId: session.sessionId,
@@ -5910,197 +6078,175 @@ export class SessionRegistry implements EmbedRegistryHost {
             };
           }
 
-          // Phase 1: Send ShutdownRequestFrame and race response vs proactive exit vs timeout vs kill preemption.
           let decision: "accepted" | "rejected" | "unhandled" | "no_response" =
-            "unhandled";
-          let appReason: string | null = null;
-          let appCode: string | null = null;
-          let usedLegacyFallback = false;
+            alreadyInPhase2Closing ? existingPhase2Meta.decision : "unhandled";
+          let appReason: string | null = alreadyInPhase2Closing
+            ? existingPhase2Meta.appReason
+            : null;
+          let appCode: string | null = alreadyInPhase2Closing
+            ? existingPhase2Meta.appCode
+            : null;
+          let usedLegacyFallback = alreadyInPhase2Closing
+            ? existingPhase2Meta.usedLegacyFallback
+            : false;
 
-          if (typeof app.requestShutdown === "function") {
-            let p1Timer: NodeJS.Timeout | undefined;
-            const responsePromise = app
-              .requestShutdown({
-                requestId,
-                reason,
-                graceMs: frameGraceMs,
-                requestedAt,
-                signal: controller.signal,
-              })
-              .then(
-                (frame) => ({ kind: "response" as const, frame }),
-                () => ({ kind: "response" as const, frame: null }),
-              );
-            const exitPromise = app.exited.then((exit) => ({
-              kind: "exit" as const,
-              exit,
-            }));
-            const timeoutPromise = new Promise<{ readonly kind: "timeout" }>(
-              (resolve) => {
-                p1Timer = setTimeout(() => {
-                  resolve({ kind: "timeout" });
-                }, negotiationTimeoutMs);
-                p1Timer.unref();
-              },
-            );
-            const p1 = await Promise.race([
-              responsePromise,
-              exitPromise,
-              timeoutPromise,
-              makeAbortPromise(),
-            ]);
-            if (p1Timer) clearTimeout(p1Timer);
-
-            if (p1.kind === "aborted" || session.killedByUser) {
-              const latestExit = getSettledExit();
-              return {
-                sessionId: session.sessionId,
-                status: session.status,
-                saved: false,
-                outputCid: null,
-                negotiation: {
-                  outcome: "exited_abnormally",
-                  decision: "no_response",
-                  appReason: "Shutdown preempted by explicit Force Kill.",
-                  appCode: "KILLED_BY_USER",
-                  timeoutPhase: null,
-                  usedLegacyFallback: false,
-                  exitCode: latestExit?.code ?? null,
-                  signal:
-                    latestExit?.signal ??
-                    (session.status === "interrupted" ? "SIGKILL" : null),
+          if (!alreadyInPhase2Closing) {
+            // Phase 1: Send ShutdownRequestFrame and race response vs proactive exit vs timeout vs kill preemption.
+            if (typeof app.requestShutdown === "function") {
+              let p1Timer: NodeJS.Timeout | undefined;
+              const responsePromise = app
+                .requestShutdown({
+                  requestId,
+                  reason,
+                  graceMs: frameGraceMs,
+                  requestedAt,
+                  signal: controller.signal,
+                })
+                .then(
+                  (frame) => ({ kind: "response" as const, frame }),
+                  () => ({ kind: "response" as const, frame: null }),
+                );
+              const exitPromise = app.exited.then((exit) => ({
+                kind: "exit" as const,
+                exit,
+              }));
+              const timeoutPromise = new Promise<{ readonly kind: "timeout" }>(
+                (resolve) => {
+                  p1Timer = setTimeout(() => {
+                    resolve({ kind: "timeout" });
+                  }, negotiationTimeoutMs);
+                  p1Timer.unref();
                 },
-              };
-            }
+              );
+              const p1 = await Promise.race([
+                responsePromise,
+                exitPromise,
+                timeoutPromise,
+                makeAbortPromise(),
+              ]);
+              if (p1Timer) clearTimeout(p1Timer);
 
-            if (p1.kind === "exit") {
-              return finalizeDaemonExit(p1.exit, {
-                decision:
-                  p1.exit.code === 0 && !p1.exit.signal && !p1.exit.cancelled
+              if (p1.kind === "aborted" || session.killedByUser) {
+                const latestExit = getSettledExit();
+                return {
+                  sessionId: session.sessionId,
+                  status: session.status,
+                  saved: false,
+                  outputCid: null,
+                  negotiation: {
+                    outcome: "exited_abnormally",
+                    decision: "no_response",
+                    appReason: "Shutdown preempted by explicit Force Kill.",
+                    appCode: "KILLED_BY_USER",
+                    timeoutPhase: null,
+                    usedLegacyFallback: false,
+                    exitCode: latestExit
+                      ? effectiveManagedExitCode(latestExit)
+                      : null,
+                    signal:
+                      latestExit?.signal ??
+                      (session.status === "interrupted" ? "SIGKILL" : null),
+                  },
+                };
+              }
+
+              if (p1.kind === "exit") {
+                return finalizeDaemonExit(p1.exit, {
+                  decision: isGracefulManagedExit(p1.exit)
                     ? "accepted"
                     : "no_response",
-                appReason: null,
-                appCode: null,
-                usedLegacyFallback: false,
-              });
-            }
-
-            if (p1.kind === "timeout") {
-              app.cancelShutdown?.(requestId);
-              const lateExit = getSettledExit();
-              if (lateExit) {
-                return finalizeDaemonExit(lateExit, {
-                  decision:
-                    lateExit.code === 0 &&
-                    !lateExit.signal &&
-                    !lateExit.cancelled
-                      ? "accepted"
-                      : "no_response",
                   appReason: null,
                   appCode: null,
                   usedLegacyFallback: false,
                 });
               }
-              await restoreRunningStatus();
-              return {
-                sessionId: session.sessionId,
-                status: session.status,
-                saved: false,
-                outputCid: null,
-                negotiation: {
-                  outcome: "timed_out",
-                  decision: "no_response",
-                  appReason:
-                    "应用未在协商宽限期内响应退出请求；宿主未自动升级为强制终止，进程可能仍在运行。",
-                  appCode: "NEGOTIATION_TIMEOUT",
-                  timeoutPhase: "negotiation_response",
-                  usedLegacyFallback: false,
-                  exitCode: null,
-                  signal: null,
-                },
-              };
-            }
 
-            // p1.kind === "response"
-            if (p1.frame === null) {
-              // IPC may have disconnected slightly before child "close" resolved app.exited.
-              let settleTimer: NodeJS.Timeout | undefined;
-              const settledNow = getSettledExit();
-              const quickExit = await Promise.race([
-                settledNow ? Promise.resolve(settledNow) : app.exited,
-                new Promise<undefined>((resolve) => {
-                  settleTimer = setTimeout(() => {
-                    resolve(undefined);
-                  }, 50);
-                  settleTimer.unref();
-                }),
-              ]);
-              if (settleTimer) clearTimeout(settleTimer);
-              if (quickExit) {
-                return finalizeDaemonExit(quickExit, {
-                  decision:
-                    quickExit.code === 0 &&
-                    !quickExit.signal &&
-                    !quickExit.cancelled
+              if (p1.kind === "timeout") {
+                app.cancelShutdown?.(requestId);
+                const lateExit = getSettledExit();
+                if (lateExit) {
+                  return finalizeDaemonExit(lateExit, {
+                    decision: isGracefulManagedExit(lateExit)
                       ? "accepted"
                       : "no_response",
-                  appReason: null,
-                  appCode: null,
-                  usedLegacyFallback: false,
-                });
+                    appReason: null,
+                    appCode: null,
+                    usedLegacyFallback: false,
+                  });
+                }
+                await restoreRunningStatus();
+                return {
+                  sessionId: session.sessionId,
+                  status: session.status,
+                  saved: false,
+                  outputCid: null,
+                  negotiation: {
+                    outcome: "timed_out",
+                    decision: "no_response",
+                    appReason:
+                      "应用未在协商宽限期内响应退出请求；宿主未自动升级为强制终止，进程可能仍在运行。",
+                    appCode: "NEGOTIATION_TIMEOUT",
+                    timeoutPhase: "negotiation_response",
+                    usedLegacyFallback: false,
+                    exitCode: null,
+                    signal: null,
+                  },
+                };
               }
-              await restoreRunningStatus();
-              return {
-                sessionId: session.sessionId,
-                status: session.status,
-                saved: false,
-                outputCid: null,
-                negotiation: {
-                  outcome: "timed_out",
-                  decision: "no_response",
-                  appReason: "未收到应用协商退出响应；宿主未自动强制终止。",
-                  appCode: "NO_SHUTDOWN_RESPONSE",
-                  timeoutPhase: "negotiation_response",
-                  usedLegacyFallback: false,
-                  exitCode: null,
-                  signal: null,
-                },
-              };
+
+              // p1.kind === "response"
+              if (p1.frame === null) {
+                // IPC may have disconnected slightly before child "close" resolved app.exited.
+                let settleTimer: NodeJS.Timeout | undefined;
+                const settledNow = getSettledExit();
+                const quickExit = await Promise.race([
+                  settledNow ? Promise.resolve(settledNow) : app.exited,
+                  new Promise<undefined>((resolve) => {
+                    settleTimer = setTimeout(() => {
+                      resolve(undefined);
+                    }, 50);
+                    settleTimer.unref();
+                  }),
+                ]);
+                if (settleTimer) clearTimeout(settleTimer);
+                if (quickExit) {
+                  return finalizeDaemonExit(quickExit, {
+                    decision: isGracefulManagedExit(quickExit)
+                      ? "accepted"
+                      : "no_response",
+                    appReason: null,
+                    appCode: null,
+                    usedLegacyFallback: false,
+                  });
+                }
+                await restoreRunningStatus();
+                return {
+                  sessionId: session.sessionId,
+                  status: session.status,
+                  saved: false,
+                  outputCid: null,
+                  negotiation: {
+                    outcome: "timed_out",
+                    decision: "no_response",
+                    appReason: "未收到应用协商退出响应；宿主未自动强制终止。",
+                    appCode: "NO_SHUTDOWN_RESPONSE",
+                    timeoutPhase: "negotiation_response",
+                    usedLegacyFallback: false,
+                    exitCode: null,
+                    signal: null,
+                  },
+                };
+              }
+
+              decision = p1.frame.decision;
+              appReason = p1.frame.reason ?? null;
+              appCode = p1.frame.code ?? null;
+            } else {
+              // Mock or legacy ManagedDaemonApp without requestShutdown: treat as unhandled.
+              decision = "unhandled";
             }
 
-            decision = p1.frame.decision;
-            appReason = p1.frame.reason ?? null;
-            appCode = p1.frame.code ?? null;
-          } else {
-            // Mock or legacy ManagedDaemonApp without requestShutdown: treat as unhandled.
-            decision = "unhandled";
-          }
-
-          if (decision === "rejected") {
-            await restoreRunningStatus();
-            return {
-              sessionId: session.sessionId,
-              status: session.status,
-              saved: false,
-              outputCid: null,
-              negotiation: {
-                outcome: "rejected",
-                decision: "rejected",
-                appReason: appReason ?? "应用拒绝退出。",
-                appCode,
-                timeoutPhase: null,
-                usedLegacyFallback: false,
-                exitCode: null,
-                signal: null,
-              },
-            };
-          }
-
-          if (decision === "unhandled") {
-            usedLegacyFallback = true;
-            const openSessionActivated = Boolean(app.hasActivatedOpenSession);
-            // Category A1: Legacy Open session with activated open-session — NEVER close ipab.mcp!
-            if (openSessionActivated) {
+            if (decision === "rejected") {
               await restoreRunningStatus();
               return {
                 sessionId: session.sessionId,
@@ -6109,63 +6255,91 @@ export class SessionRegistry implements EmbedRegistryHost {
                 outputCid: null,
                 negotiation: {
                   outcome: "rejected",
-                  decision: "unhandled",
-                  appReason:
-                    "该存量 Open 应用未注册协商退出处理器，直接断开通道可能导致未保存编辑丢失；请回到应用内手动关闭，或显式执行「强制终止」。",
-                  appCode: "LEGACY_APP_NO_SHUTDOWN_HANDLER",
+                  decision: "rejected",
+                  appReason: appReason ?? "应用拒绝退出。",
+                  appCode,
                   timeoutPhase: null,
-                  usedLegacyFallback: true,
+                  usedLegacyFallback: false,
                   exitCode: null,
                   signal: null,
                 },
               };
             }
-            // Category A2: Stateless/ordinary legacy MCP App with ipab.mcp channel.
-            const channelEndpoint = session.channelEndpoint;
-            if (channelEndpoint) {
-              await teardownEmbedsAndDownstream();
-              session.channelEndpoint = undefined;
-              if (typeof app.fallbackCloseChannel === "function") {
-                await app
-                  .fallbackCloseChannel("graceful_shutdown_fallback")
-                  .catch(() => {});
+
+            if (decision === "unhandled") {
+              usedLegacyFallback = true;
+              const openSessionActivated = Boolean(app.hasActivatedOpenSession);
+              // Category A1: Legacy Open session with activated open-session — NEVER close ipab.mcp!
+              if (openSessionActivated) {
+                await restoreRunningStatus();
+                return {
+                  sessionId: session.sessionId,
+                  status: session.status,
+                  saved: false,
+                  outputCid: null,
+                  negotiation: {
+                    outcome: "rejected",
+                    decision: "unhandled",
+                    appReason:
+                      "该存量 Open 应用未注册协商退出处理器，直接断开通道可能导致未保存编辑丢失；请回到应用内手动关闭，或显式执行「强制终止」。",
+                    appCode: "LEGACY_APP_NO_SHUTDOWN_HANDLER",
+                    timeoutPhase: null,
+                    usedLegacyFallback: true,
+                    exitCode: null,
+                    signal: null,
+                  },
+                };
+              }
+              // Category A2: Stateless/ordinary legacy MCP App with ipab.mcp channel.
+              const channelEndpoint = session.channelEndpoint;
+              if (channelEndpoint) {
+                await teardownEmbedsAndDownstream();
+                session.channelEndpoint = undefined;
+                if (typeof app.fallbackCloseChannel === "function") {
+                  await app
+                    .fallbackCloseChannel("graceful_shutdown_fallback")
+                    .catch(() => {});
+                } else {
+                  await channelEndpoint
+                    .close("graceful_shutdown_fallback")
+                    .catch(() => {});
+                }
               } else {
-                await channelEndpoint
-                  .close("graceful_shutdown_fallback")
-                  .catch(() => {});
+                // Category B: Non-MCP / exec / legacy Web App without ipab.mcp channel.
+                // Never blindly send SIGTERM or SIGKILL on either Windows or POSIX.
+                await restoreRunningStatus();
+                return {
+                  sessionId: session.sessionId,
+                  status: session.status,
+                  saved: false,
+                  outputCid: null,
+                  negotiation: {
+                    outcome: "timed_out",
+                    decision: "unhandled",
+                    appReason:
+                      "该存量应用未注册协商退出处理器且无安全关闭通道，进程仍在运行；请手动结束或显式执行「强制终止」。",
+                    appCode: "LEGACY_APP_NO_SHUTDOWN_HANDLER",
+                    timeoutPhase: "negotiation_response",
+                    usedLegacyFallback: true,
+                    exitCode: null,
+                    signal: null,
+                  },
+                };
               }
             } else {
-              // Category B: Non-MCP / exec / legacy Web App without ipab.mcp channel.
-              // Never blindly send SIGTERM or SIGKILL on either Windows or POSIX.
-              await restoreRunningStatus();
-              return {
-                sessionId: session.sessionId,
-                status: session.status,
-                saved: false,
-                outputCid: null,
-                negotiation: {
-                  outcome: "timed_out",
-                  decision: "unhandled",
-                  appReason:
-                    "该存量应用未注册协商退出处理器且无安全关闭通道，进程仍在运行；请手动结束或显式执行「强制终止」。",
-                  appCode: "LEGACY_APP_NO_SHUTDOWN_HANDLER",
-                  timeoutPhase: "negotiation_response",
-                  usedLegacyFallback: true,
-                  exitCode: null,
-                  signal: null,
-                },
-              };
+              // decision === "accepted": teardown embeds & downstream strictly AFTER acceptance.
+              await teardownEmbedsAndDownstream();
             }
-          } else {
-            // decision === "accepted": teardown embeds & downstream strictly AFTER acceptance.
-            await teardownEmbedsAndDownstream();
           }
+
+          const phase2Decision: "accepted" | "unhandled" =
+            decision === "unhandled" ? "unhandled" : "accepted";
 
           // Phase 2: Wait for managedApp.exited within exitGraceMs (NEVER Force Kill on timeout).
           const preP2Exit = getSettledExit();
           if (preP2Exit) {
             return finalizeDaemonExit(preP2Exit, {
-              decision: decision === "unhandled" ? "unhandled" : "accepted",
+              decision: phase2Decision,
               appReason,
               appCode,
               usedLegacyFallback,
@@ -6194,12 +6368,14 @@ export class SessionRegistry implements EmbedRegistryHost {
               outputCid: null,
               negotiation: {
                 outcome: "exited_abnormally",
-                decision: decision === "unhandled" ? "unhandled" : "accepted",
+                decision: phase2Decision,
                 appReason,
                 appCode,
                 timeoutPhase: null,
                 usedLegacyFallback,
-                exitCode: latestExit?.code ?? null,
+                exitCode: latestExit
+                  ? effectiveManagedExitCode(latestExit)
+                  : null,
                 signal:
                   latestExit?.signal ??
                   (session.status === "interrupted" ? "SIGKILL" : null),
@@ -6209,7 +6385,7 @@ export class SessionRegistry implements EmbedRegistryHost {
 
           if (p2.kind === "exit") {
             return finalizeDaemonExit(p2.exit, {
-              decision: decision === "unhandled" ? "unhandled" : "accepted",
+              decision: phase2Decision,
               appReason,
               appCode,
               usedLegacyFallback,
@@ -6220,13 +6396,19 @@ export class SessionRegistry implements EmbedRegistryHost {
           const boundaryExit = getSettledExit();
           if (boundaryExit) {
             return finalizeDaemonExit(boundaryExit, {
-              decision: decision === "unhandled" ? "unhandled" : "accepted",
+              decision: phase2Decision,
               appReason,
               appCode,
               usedLegacyFallback,
             });
           }
 
+          session.closingNegotiationMeta = {
+            decision: phase2Decision,
+            appReason,
+            appCode,
+            usedLegacyFallback,
+          };
           session.updatedAt = new Date().toISOString();
           await this.persist();
           this.emitSessionState(session);
@@ -6237,7 +6419,7 @@ export class SessionRegistry implements EmbedRegistryHost {
             outputCid: null,
             negotiation: {
               outcome: "timed_out",
-              decision: decision === "unhandled" ? "unhandled" : "accepted",
+              decision: phase2Decision,
               appReason,
               appCode,
               timeoutPhase: "process_exit",
@@ -6249,17 +6431,6 @@ export class SessionRegistry implements EmbedRegistryHost {
         }
 
         // Branch B: CLI-origin with "shutdown-negotiation" capability.
-        session.cliShutdownAck = undefined;
-        session.cliUnregisterOutcome = undefined;
-        session.pendingCancelRequestId = undefined;
-        session.pendingCloseRequest = {
-          requestId,
-          reason,
-          graceMs: frameGraceMs,
-          requestedAt,
-        };
-        await this.persist();
-
         const buildCliTerminalResult = async (meta: {
           readonly decision: "accepted" | "unhandled" | "no_response";
           readonly appReason: string | null;
@@ -6294,152 +6465,217 @@ export class SessionRegistry implements EmbedRegistryHost {
           };
         };
 
-        // CLI Phase 1: Wait for heartbeat shutdownAck or unregister.
-        let cliP1Timer: NodeJS.Timeout | undefined;
-        const cliP1 = await new Promise<
-          | { readonly kind: "ack"; readonly ack: SessionShutdownAckInput }
-          | { readonly kind: "terminal" }
-          | { readonly kind: "timeout" }
-          | { readonly kind: "aborted" }
-        >((resolve) => {
-          if (isSessionTerminal(session.status)) {
-            resolve({ kind: "terminal" });
-            return;
-          }
-          if (session.cliShutdownAck?.requestId === requestId) {
-            resolve({ kind: "ack", ack: session.cliShutdownAck });
-            return;
-          }
-          if (controller.signal.aborted) {
-            resolve({ kind: "aborted" });
-            return;
-          }
-          let done = false;
-          const finish = (
-            val:
-              | { readonly kind: "ack"; readonly ack: SessionShutdownAckInput }
-              | { readonly kind: "terminal" }
-              | { readonly kind: "timeout" }
-              | { readonly kind: "aborted" },
-          ) => {
-            if (done) return;
-            done = true;
-            if (cliP1Timer) clearTimeout(cliP1Timer);
-            controller.signal.removeEventListener("abort", onAbort);
-            resolve(val);
-          };
-          const onAbort = () => {
-            finish({ kind: "aborted" });
-          };
-          controller.signal.addEventListener("abort", onAbort, { once: true });
-          session.cliAckWaiters.push((ack) => {
-            if (ack.requestId === requestId) {
-              finish({ kind: "ack", ack });
-            }
-          });
-          session.cliCloseWaiters.push(() => {
-            finish({ kind: "terminal" });
-          });
-          cliP1Timer = setTimeout(() => {
-            finish({ kind: "timeout" });
-          }, negotiationTimeoutMs);
-          cliP1Timer.unref();
-        });
+        let cliPhase2Meta: {
+          readonly decision: "accepted" | "unhandled";
+          readonly appReason: string | null;
+          readonly appCode: string | null;
+          readonly usedLegacyFallback: boolean;
+        };
 
-        if (cliP1.kind === "aborted" || session.killedByUser) {
-          session.pendingCloseRequest = undefined;
-          session.pendingCancelRequestId = requestId;
-          return {
-            sessionId: session.sessionId,
-            status: session.status,
-            saved: false,
-            outputCid: null,
-            negotiation: {
-              outcome: "exited_abnormally",
-              decision: "no_response",
-              appReason: "Shutdown preempted by explicit Force Kill.",
-              appCode: "KILLED_BY_USER",
-              timeoutPhase: null,
-              usedLegacyFallback: false,
-              exitCode: session.exitCode,
-              signal: session.reason?.signal ?? "SIGKILL",
-            },
-          };
-        }
-
-        if (cliP1.kind === "terminal") {
-          session.pendingCloseRequest = undefined;
-          return buildCliTerminalResult({
-            decision:
-              session.status === "finished" ? "accepted" : "no_response",
+        if (alreadyInPhase2Closing) {
+          cliPhase2Meta = session.closingNegotiationMeta ?? {
+            decision: "accepted",
             appReason: null,
             appCode: null,
             usedLegacyFallback: false,
+          };
+        } else {
+          session.cliShutdownAck = undefined;
+          session.cliUnregisterOutcome = undefined;
+          session.pendingCancelRequestId = undefined;
+          session.pendingCloseRequest = {
+            requestId,
+            reason,
+            graceMs: frameGraceMs,
+            requestedAt,
+          };
+          await this.persist();
+
+          // CLI Phase 1: Wait for heartbeat shutdownAck or unregister.
+          let cliP1Timer: NodeJS.Timeout | undefined;
+          const cliP1 = await new Promise<
+            | { readonly kind: "ack"; readonly ack: SessionShutdownAckInput }
+            | { readonly kind: "terminal" }
+            | { readonly kind: "timeout" }
+            | { readonly kind: "aborted" }
+          >((resolve) => {
+            if (isSessionTerminal(session.status)) {
+              resolve({ kind: "terminal" });
+              return;
+            }
+            if (session.cliShutdownAck?.requestId === requestId) {
+              resolve({ kind: "ack", ack: session.cliShutdownAck });
+              return;
+            }
+            if (controller.signal.aborted) {
+              resolve({ kind: "aborted" });
+              return;
+            }
+            let done = false;
+            const finish = (
+              val:
+                | {
+                    readonly kind: "ack";
+                    readonly ack: SessionShutdownAckInput;
+                  }
+                | { readonly kind: "terminal" }
+                | { readonly kind: "timeout" }
+                | { readonly kind: "aborted" },
+            ) => {
+              if (done) return;
+              done = true;
+              if (cliP1Timer) clearTimeout(cliP1Timer);
+              controller.signal.removeEventListener("abort", onAbort);
+              resolve(val);
+            };
+            const onAbort = () => {
+              finish({ kind: "aborted" });
+            };
+            controller.signal.addEventListener("abort", onAbort, {
+              once: true,
+            });
+            session.cliAckWaiters.push((ack) => {
+              if (ack.requestId === requestId) {
+                finish({ kind: "ack", ack });
+              }
+            });
+            session.cliCloseWaiters.push(() => {
+              finish({ kind: "terminal" });
+            });
+            cliP1Timer = setTimeout(() => {
+              finish({ kind: "timeout" });
+            }, negotiationTimeoutMs);
+            cliP1Timer.unref();
           });
-        }
 
-        if (cliP1.kind === "timeout") {
-          session.pendingCloseRequest = undefined;
-          session.pendingCancelRequestId = requestId;
-          if (session.pid !== null && !this.isProcessAlive(session.pid)) {
-            this.setStatus(
-              session,
-              "disconnected",
-              "channel_disconnected",
-              "daemon",
-              "CLI process is no longer alive after shutdown negotiation timeout.",
-            );
-            await this.persist();
-            this.emitSessionState(session);
-          } else {
-            await restoreRunningStatus();
+          if (cliP1.kind === "aborted" || session.killedByUser) {
+            session.pendingCloseRequest = undefined;
+            session.pendingCancelRequestId = requestId;
+            return {
+              sessionId: session.sessionId,
+              status: session.status,
+              saved: false,
+              outputCid: null,
+              negotiation: {
+                outcome: "exited_abnormally",
+                decision: "no_response",
+                appReason: "Shutdown preempted by explicit Force Kill.",
+                appCode: "KILLED_BY_USER",
+                timeoutPhase: null,
+                usedLegacyFallback: false,
+                exitCode: session.exitCode,
+                signal: session.reason?.signal ?? "SIGKILL",
+              },
+            };
           }
-          return {
-            sessionId: session.sessionId,
-            status: session.status,
-            saved: false,
-            outputCid: null,
-            negotiation: {
-              outcome: "timed_out",
-              decision: "no_response",
-              appReason:
-                "CLI 会话未在协商宽限期内响应退出请求；宿主未自动强制终止，请检查对应终端进程后重试或显式执行「强制终止」。",
-              appCode: "CLI_NEGOTIATION_TIMEOUT",
-              timeoutPhase: "negotiation_response",
+
+          if (cliP1.kind === "terminal") {
+            session.pendingCloseRequest = undefined;
+            return buildCliTerminalResult({
+              decision:
+                session.status === "finished" ? "accepted" : "no_response",
+              appReason: null,
+              appCode: null,
               usedLegacyFallback: false,
-              exitCode: null,
-              signal: null,
-            },
+            });
+          }
+
+          if (cliP1.kind === "timeout") {
+            session.pendingCloseRequest = undefined;
+            session.pendingCancelRequestId = requestId;
+            if (session.pid !== null && !this.isProcessAlive(session.pid)) {
+              this.setStatus(
+                session,
+                "disconnected",
+                "channel_disconnected",
+                "daemon",
+                "CLI process is no longer alive after shutdown negotiation timeout.",
+              );
+              await this.persist();
+              this.emitSessionState(session);
+            } else {
+              await restoreRunningStatus();
+            }
+            return {
+              sessionId: session.sessionId,
+              status: session.status,
+              saved: false,
+              outputCid: null,
+              negotiation: {
+                outcome: "timed_out",
+                decision: "no_response",
+                appReason:
+                  "CLI 会话未在协商宽限期内响应退出请求；宿主未自动强制终止，请检查对应终端进程后重试或显式执行「强制终止」。",
+                appCode: "CLI_NEGOTIATION_TIMEOUT",
+                timeoutPhase: "negotiation_response",
+                usedLegacyFallback: false,
+                exitCode: null,
+                signal: null,
+              },
+            };
+          }
+
+          const ack = cliP1.ack;
+          session.pendingCloseRequest = undefined;
+          if (ack.decision === "rejected") {
+            const isLegacyFallbackRejection =
+              ack.code === "LEGACY_APP_NO_SHUTDOWN_HANDLER";
+            await restoreRunningStatus();
+            return {
+              sessionId: session.sessionId,
+              status: session.status,
+              saved: false,
+              outputCid: null,
+              negotiation: {
+                outcome: "rejected",
+                decision: "rejected",
+                appReason: ack.reason ?? "应用拒绝退出。",
+                appCode: ack.code ?? null,
+                timeoutPhase: null,
+                usedLegacyFallback: isLegacyFallbackRejection,
+                exitCode: null,
+                signal: null,
+              },
+            };
+          }
+
+          // Category B: CLI did not close the non-MCP child (no ipab.mcp channel) — restore running status immediately.
+          if (
+            ack.decision === "unhandled" &&
+            ack.code === "LEGACY_NON_MCP_NO_CHANNEL"
+          ) {
+            await restoreRunningStatus();
+            return {
+              sessionId: session.sessionId,
+              status: session.status,
+              saved: false,
+              outputCid: null,
+              negotiation: {
+                outcome: "timed_out",
+                decision: "unhandled",
+                appReason:
+                  ack.reason ??
+                  "该存量应用未注册协商退出处理器且无安全关闭通道，进程仍在运行；请手动结束或显式执行「强制终止」。",
+                appCode: "LEGACY_APP_NO_SHUTDOWN_HANDLER",
+                timeoutPhase: "negotiation_response",
+                usedLegacyFallback: true,
+                exitCode: null,
+                signal: null,
+              },
+            };
+          }
+
+          // ack.decision === "accepted" or Category A2 "unhandled"
+          if (ack.decision === "accepted") {
+            await teardownEmbedsAndDownstream();
+          }
+          cliPhase2Meta = {
+            decision: ack.decision,
+            appReason: ack.reason ?? null,
+            appCode: ack.code ?? null,
+            usedLegacyFallback: ack.decision === "unhandled",
           };
         }
-
-        const ack = cliP1.ack;
-        session.pendingCloseRequest = undefined;
-        if (ack.decision === "rejected") {
-          await restoreRunningStatus();
-          return {
-            sessionId: session.sessionId,
-            status: session.status,
-            saved: false,
-            outputCid: null,
-            negotiation: {
-              outcome: "rejected",
-              decision: "rejected",
-              appReason: ack.reason ?? "应用拒绝退出。",
-              appCode: ack.code ?? null,
-              timeoutPhase: null,
-              usedLegacyFallback: false,
-              exitCode: null,
-              signal: null,
-            },
-          };
-        }
-
-        // ack.decision === "accepted" or "unhandled"
-        if (ack.decision === "accepted") {
-          await teardownEmbedsAndDownstream();
-        }
-        const usedLegacyFallback = ack.decision === "unhandled";
 
         // CLI Phase 2: Wait for unregister with authoritative exit evidence.
         if (!isSessionTerminal(session.status)) {
@@ -6473,14 +6709,33 @@ export class SessionRegistry implements EmbedRegistryHost {
         }
 
         if (isSessionTerminal(session.status)) {
-          return buildCliTerminalResult({
-            decision: ack.decision,
-            appReason: ack.reason ?? null,
-            appCode: ack.code ?? null,
-            usedLegacyFallback,
-          });
+          return buildCliTerminalResult(cliPhase2Meta);
         }
 
+        if (controller.signal.aborted || session.killedByUser) {
+          return {
+            sessionId: session.sessionId,
+            status: session.status,
+            saved: false,
+            outputCid: null,
+            negotiation: {
+              outcome: "exited_abnormally",
+              decision: cliPhase2Meta.decision,
+              appReason: cliPhase2Meta.appReason,
+              appCode: cliPhase2Meta.appCode,
+              timeoutPhase: null,
+              usedLegacyFallback: cliPhase2Meta.usedLegacyFallback,
+              exitCode:
+                session.cliUnregisterOutcome?.exitCode ?? session.exitCode,
+              signal:
+                session.cliUnregisterOutcome?.signal ??
+                session.reason?.signal ??
+                (session.status === "interrupted" ? "SIGKILL" : null),
+            },
+          };
+        }
+
+        session.closingNegotiationMeta = cliPhase2Meta;
         session.updatedAt = new Date().toISOString();
         await this.persist();
         this.emitSessionState(session);
@@ -6491,11 +6746,11 @@ export class SessionRegistry implements EmbedRegistryHost {
           outputCid: null,
           negotiation: {
             outcome: "timed_out",
-            decision: ack.decision,
-            appReason: ack.reason ?? null,
-            appCode: ack.code ?? null,
+            decision: cliPhase2Meta.decision,
+            appReason: cliPhase2Meta.appReason,
+            appCode: cliPhase2Meta.appCode,
             timeoutPhase: "process_exit",
-            usedLegacyFallback,
+            usedLegacyFallback: cliPhase2Meta.usedLegacyFallback,
             exitCode: null,
             signal: null,
           },

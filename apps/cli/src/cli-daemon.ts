@@ -603,6 +603,73 @@ export async function runPreparedApp(
     if (!sid) return;
     void requestChildShutdown(closeReq).then((response) => {
       if (!response || sessionUnregistered || ipcClosed) return;
+      if (response.decision === "unhandled") {
+        // Safe legacy fallback matching Daemon-origin categories A1 / A2 / B (ZERO SIGKILL / SIGTERM).
+        if (openSessionActivated) {
+          // Category A1: Legacy Open app — never close ipab.mcp or send signals.
+          void client.sessions
+            .heartbeat(sid, {
+              shutdownAck: {
+                requestId: response.requestId,
+                decision: "rejected",
+                code: "LEGACY_APP_NO_SHUTDOWN_HANDLER",
+                reason:
+                  "该存量 Open 应用未注册协商退出处理器，直接断开通道可能导致未保存编辑丢失；请回到应用内手动关闭，或显式执行「强制终止」。",
+              },
+            })
+            .catch(() => {});
+          return;
+        }
+        const mcpChannel = mcpChannelId
+          ? activeChannels.get(mcpChannelId)
+          : undefined;
+        if (mcpChannelId && mcpChannel && !mcpChannel.closed) {
+          // Category A2: Stateless legacy MCP app — ack unhandled and close ipab.mcp channel safely.
+          void client.sessions
+            .heartbeat(sid, {
+              shutdownAck: {
+                requestId: response.requestId,
+                decision: "unhandled",
+                ...(response.reason !== undefined
+                  ? { reason: response.reason }
+                  : {}),
+                ...(response.code !== undefined ? { code: response.code } : {}),
+              },
+            })
+            .catch(() => {});
+          mcpChannel.closed = true;
+          mcpChannel.closeStream();
+          activeChannels.delete(mcpChannelId);
+          sendToChild({
+            version: 1,
+            kind: "channel.close",
+            channelId: mcpChannelId,
+            reason: "graceful_shutdown_fallback",
+          });
+          void client.runs
+            .channelClose(
+              prepared.runId,
+              mcpChannelId,
+              "graceful_shutdown_fallback",
+            )
+            .catch(() => {});
+          return;
+        }
+        // Category B (no ipab.mcp channel): never send SIGTERM or SIGKILL on Windows or POSIX;
+        // notify Daemon immediately that CLI did not close the child so Daemon restores running status.
+        void client.sessions
+          .heartbeat(sid, {
+            shutdownAck: {
+              requestId: response.requestId,
+              decision: "unhandled",
+              code: "LEGACY_NON_MCP_NO_CHANNEL",
+              reason:
+                "该存量应用未注册协商退出处理器且无安全关闭通道，进程仍在运行；请手动结束或显式执行「强制终止」。",
+            },
+          })
+          .catch(() => {});
+        return;
+      }
       void client.sessions
         .heartbeat(sid, {
           shutdownAck: {
@@ -615,36 +682,6 @@ export async function runPreparedApp(
           },
         })
         .catch(() => {});
-      if (response.decision === "unhandled") {
-        // Safe legacy fallback matching Daemon-origin categories A1 / A2 / B (ZERO SIGKILL / SIGTERM).
-        if (openSessionActivated) {
-          // Category A1: Legacy Open app — never close ipab.mcp or send signals.
-          return;
-        }
-        if (mcpChannelId) {
-          // Category A2: Stateless legacy MCP app — close ipab.mcp channel safely.
-          const ch = activeChannels.get(mcpChannelId);
-          if (ch && !ch.closed) {
-            ch.closed = true;
-            ch.closeStream();
-            activeChannels.delete(mcpChannelId);
-            sendToChild({
-              version: 1,
-              kind: "channel.close",
-              channelId: mcpChannelId,
-              reason: "graceful_shutdown_fallback",
-            });
-            void client.runs
-              .channelClose(
-                prepared.runId,
-                mcpChannelId,
-                "graceful_shutdown_fallback",
-              )
-              .catch(() => {});
-          }
-        }
-        // Category B (no ipab.mcp channel): never send SIGTERM or SIGKILL on Windows or POSIX.
-      }
     });
   };
 

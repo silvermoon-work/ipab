@@ -199,7 +199,9 @@ describe("owned legacy App startup failures", { tags: ["unit"] }, () => {
         startupTimeoutMs: 5_000,
         graceMs: 50,
       });
-      cleanups.push(() => registry.shutdown());
+      cleanups.push(async () => {
+        await registry.shutdown();
+      });
       await expect(registry.execSession({ app: FAKE_APP_CID })).rejects.toThrow(
         message,
       );

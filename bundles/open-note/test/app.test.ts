@@ -226,13 +226,15 @@ describe(
 
           // Update 1 (rev 0 -> 1)
           const first = { title: "First edit", text: "Body one" };
+          const firstReply = await client.callTool({
+            name: "update_note",
+            arguments: first,
+          });
+          expect(firstReply.isError).not.toBe(true);
+          expect(firstReply.content).toEqual([]);
           expect(
-            (
-              await client.callTool({
-                name: "update_note",
-                arguments: first,
-              })
-            ).structuredContent,
+            (await client.callTool({ name: "session_state", arguments: {} }))
+              .structuredContent,
           ).toMatchObject({
             model: first,
             meta: { revision: 1, dirty: true },
@@ -243,13 +245,15 @@ describe(
             title: "Shared edit",
             text: "<script>not executable</script>",
           };
+          const secondReply = await client.callTool({
+            name: "update_note",
+            arguments: changed,
+          });
+          expect(secondReply.isError).not.toBe(true);
+          expect(secondReply.content).toEqual([]);
           expect(
-            (
-              await client.callTool({
-                name: "update_note",
-                arguments: changed,
-              })
-            ).structuredContent,
+            (await client.callTool({ name: "session_state", arguments: {} }))
+              .structuredContent,
           ).toMatchObject({
             model: changed,
             meta: { revision: 2, dirty: true },

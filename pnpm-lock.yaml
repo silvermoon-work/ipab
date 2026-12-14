@@ -459,6 +459,9 @@ importers:
       '@ipab/hub':
         specifier: workspace:*
         version: link:../hub
+      '@ipab/mcp-apps-sdk':
+        specifier: workspace:*
+        version: link:../../packages/mcp-apps-sdk
       '@types/node':
         specifier: 'catalog:'
         version: 26.6.6

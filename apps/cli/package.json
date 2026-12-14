@@ -73,6 +73,7 @@
   },
   "devDependencies": {
     "@ipab/hub": "workspace:*",
+    "@ipab/mcp-apps-sdk": "workspace:*",
     "@types/node": "catalog:",
     "@vitest/coverage-v8": "catalog:",
     "typescript": "catalog:",

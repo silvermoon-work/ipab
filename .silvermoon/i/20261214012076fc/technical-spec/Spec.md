@@ -50,7 +50,7 @@ A，如 `builtin://console` 或授权容器 App）以无重复外层 Chrome 的�
 │  ┌────────────────────────────────────────────────────────────────────────────┐  │
 │  │ EmbedSessionManager + SessionRegistry (apps/cli/src/daemon-session-...)    │  │
 │  │  • Attach-or-Spawn 统一解析 (reuseKey + inFlightOpenByKey 并发合并)         │  │
-│  │  • 环路检测 + 最大深度 MAX_EMBED_DEPTH = 1 + 内置自嵌套拦截                  │  │
+│  │  • 环路检测 + 最大深度 maxEmbedDepth = 1 + 内置自嵌套拦截                  │  │
 │  │  • EmbedAttachment 表 (Attach 仅 detach / Ephemeral 宽限回收 + 外部升级)    │  │
 │  │  • 动态资产 CSP: 仅对已注册可嵌入父会话放行 frame-src <origin>/ui/r/         │  │
 │  └──────────────────┬───────────────────────────────────┬─────────────────────┘  │
@@ -78,8 +78,34 @@ A，如 `builtin://console` 或授权容器 App）以无重复外层 Chrome 的�
 4. **生命周期确定性**：Attach 既有外部 Session 绝不因父面板关闭而终止目标 Session；临时 Spawn 的子 Session 在无外部客户端附着时确定性回收，且一旦有外部客户端附着自动升级为普通受管 Session，脏编辑状态受本地草稿/显式确认保护。
 5. **最小权限与防套娃**：`SessionRegistry`、静态资产 CSP 与 HTTP `/embed`
    路由三层纵深拦截循环嵌套与超深嵌套（默认
-   `MAX_EMBED_DEPTH = 1`）；普通容器 App 无法按任意 `sessionId`
+   `maxEmbedDepth = 1`）；普通容器 App 无法按任意 `sessionId`
    Attach 或列举全局会话。
+
+### 类型建模约定（Data Modeling Conventions）
+
+本文档与 [Supplemental.md](./Supplemental.md) 中的所有 TypeScript
+类型定义严格遵守以下两条建模约定，`test-spec` 与 `implementation`
+阶段必须一以贯之：
+
+1. **规范结构全必填，边界输入按需 `Partial`（Required Canonical Structs +
+   Partial Boundary Inputs）**：
+   - 凡在概念上存在默认值的字段，在规范领域类型、配置结构与运行时状态结构（如
+     `EmbedSessionOpenSpec`、`EmbedControlParams`、`EmbedDetachSpec`、`EmbedEventsSpec`、`EmbedLimitsConfig`、`StaticAssetCspPolicy`、`EmbeddedHostContextPayload`）中一律建模为**必填字段**（禁用
+     `?:`）。
+   - 对外 API 与协议边界入参通过「显式必填判别/标识键 +
+     `Partial<Omit<...>>`」表达可选覆盖，并在入口边界经由纯函数（`normalizeEmbedSessionOpenRequest`、`resolveEmbedControlParams`、`resolveEmbedDetachRequest`、`resolveEmbedEventsRequest`、`resolveEmbedLimitsConfig`、`resolveStaticAssetCspPolicy`）一次性展开为规范全必填结构，下游内部逻辑绝不散落重复的
+     `?? default` 判空。
+   - **唯一例外**：不受我方控制的外部第三方线协议接收类型（即
+     `packages/mcp-apps-sdk/src/view.ts` 中用于承接任意第三方 MCP Host 载荷的
+     `McpAppHostContext` / `McpAppContainerDimensions`）以及为保持与既有
+     `bundles/system-console/src/server/host.ts` 签名约定一致的
+     `SystemConsoleHostPort` 方法尾参 `options?: { signal?: AbortSignal }`。
+2. **可辨识联合消除非法状态（Discriminated Unions）**：
+   - 凡字段的存在性、可空性或语义取决于模式、类型、挂载载体、阶段或生命周期（如
+     `kind`、`uiKind`、`mode`、`type`、`phase`），一律建模为可辨识联合（如
+     `EmbedSessionOpenSpec`、`EmbedSessionHandle`、`EmbedMcpAppMountSource`、`EmbedWidthPolicy`、`EmbedSizingPolicy`、`EmbedContainerDimensions`、`EmbedShellParentMessage`、`EmbedShellChildMessage`、`EmbedSurfaceTokenState`、`EphemeralSessionLifecycle`、`EmbeddedSessionFrameState`、`EmbedDegradedReason`）。
+   - 严禁使用平面可选/可空字段包（optional/nullable
+     bag）表达条件依赖，从编译期彻底杜绝非法状态组合。
 
 ---
 
@@ -89,8 +115,11 @@ A，如 `builtin://console` 或授权容器 App）以无重复外层 Chrome 的�
 
 #### 1.1 结论摘要
 
-父容器通过统一的可辨识联合类型 `EmbedSessionOpenRequest`
-发起嵌入请求，分为显式 Attach（`kind: "session"`）与目标 Attach-or-Spawn（`kind: "target"`）两个分支，并统一返回结构化的
+父容器通过统一的可辨识联合边界入参 `EmbedSessionOpenRequest`
+发起嵌入请求，分为显式 Attach（`kind: "session"`）与目标
+Attach-or-Spawn（`kind: "target"`）两个分支；入口处经纯函数
+`normalizeEmbedSessionOpenRequest` 一次性展开为全必填的规范规格
+`EmbedSessionOpenSpec`，并统一返回按 `uiKind` 分支判别的结构化
 `EmbedSessionHandle`。显式 `sessionId` Attach 在 `SessionRegistry`
 中建模为独立操作路径，不重载既有的
 `openSession`，以保持权限边界、参数语义与错误码清晰正交。
@@ -105,64 +134,123 @@ A，如 `builtin://console` 或授权容器 App）以无重复外层 Chrome 的�
 export type EmbedAttachMode = "attach" | "ephemeral_spawn";
 export type EmbedUiKind = "mcp-app" | "web-app" | "none";
 
-export type EmbedSessionOpenRequest =
-  | {
-      /** Attach 模式：直接附着到既有运行中/已分离 Session（需系统特权 "embed-session"） */
-      readonly kind: "session";
-      readonly sessionId: string;
-      readonly viewUri?: string;
-      readonly readOnly?: boolean;
-    }
-  | {
-      /** Attach-or-Spawn 模式：按目标 Bundle/URI 自动查找可复用 Session 或 Spawn 新 Session */
-      readonly kind: "target";
-      /** Bundle CID、ipab://<swarm>/<path>、ipfs://<CID> 或本地路径（受调用方作用域约束） */
-      readonly target: string;
-      readonly swarm?: string;
-      /** 可选显式覆盖 TID 默认绑定的 App CID 或 builtin:// URI */
-      readonly appCid?: string;
-      /** true 时强制新建独立临时子 Session，跳过 findReusableSession 与 inFlightOpenByKey 合并 */
-      readonly newSession?: boolean;
-      readonly viewUri?: string;
-      readonly readOnly?: boolean;
-    };
+/** 规范化后的显式 Attach 规格（零可选字段） */
+export interface EmbedSessionAttachSpec {
+  /** Attach 模式：直接附着到既有运行中/已分离 Session（需系统特权 "embed-session"） */
+  readonly kind: "session";
+  readonly sessionId: string;
+  /** 显式指定的 ui:// 视图 URI；null 表示使用目标默认主视图 */
+  readonly viewUri: string | null;
+  readonly readOnly: boolean;
+}
 
-export interface EmbedSessionHandle {
+/** 规范化后的 Attach-or-Spawn 目标规格（零可选字段） */
+export interface EmbedSessionTargetSpec {
+  /** Attach-or-Spawn 模式：按目标 Bundle/URI 自动查找可复用 Session 或 Spawn 新 Session */
+  readonly kind: "target";
+  /** Bundle CID、ipab://<swarm>/<path>、ipfs://<CID> 或本地路径（受调用方作用域约束） */
+  readonly target: string;
+  /** 显式 Swarm 选择器；null 表示按默认/URI 解析 */
+  readonly swarm: string | null;
+  /** 显式覆盖 TID 默认绑定的 App CID 或 builtin:// URI；null 表示使用默认绑定 */
+  readonly appCid: string | null;
+  /** true 时强制新建独立临时子 Session，跳过 findReusableSession 与 inFlightOpenByKey 合并 */
+  readonly newSession: boolean;
+  /** 显式指定的 ui:// 视图 URI；null 表示使用目标默认主视图 */
+  readonly viewUri: string | null;
+  readonly readOnly: boolean;
+}
+
+/** 规范化后的嵌入打开规格（所有默认值已在边界展开） */
+export type EmbedSessionOpenSpec =
+  EmbedSessionAttachSpec | EmbedSessionTargetSpec;
+
+/** 边界入参：仅必选判别键与目标标识，其余具备默认值的字段通过 Partial 选填 */
+export type EmbedSessionAttachRequest = {
+  readonly kind: "session";
+  readonly sessionId: string;
+} & Partial<Omit<EmbedSessionAttachSpec, "kind" | "sessionId">>;
+
+export type EmbedSessionTargetRequest = {
+  readonly kind: "target";
+  readonly target: string;
+} & Partial<Omit<EmbedSessionTargetSpec, "kind" | "target">>;
+
+export type EmbedSessionOpenRequest =
+  EmbedSessionAttachRequest | EmbedSessionTargetRequest;
+
+/**
+ * 入口纯规范化函数：
+ * - kind === "session"：viewUri 默认 null，readOnly 默认 false
+ * - kind === "target"：swarm/appCid/viewUri 默认 null，newSession/readOnly 默认 false
+ */
+export declare function normalizeEmbedSessionOpenRequest(
+  request: EmbedSessionOpenRequest,
+): EmbedSessionOpenSpec;
+
+/** 所有 uiKind 共享的嵌入句柄基础字段 */
+export interface EmbedSessionHandleBase {
   /** 本次嵌入附着的全局唯一句柄，格式 emb_<32hex>（128-bit 随机熵） */
   readonly embedId: string;
   /** 目标子 Session ID（例如 s4） */
   readonly childSessionId: string;
   /** 本次打开的生命周期归属模式 */
   readonly attachMode: EmbedAttachMode;
-  /** 目标 Session 的 UI 协议类型分类 */
-  readonly uiKind: EmbedUiKind;
-  /** 选中的 ui:// 视图 URI（uiKind === "mcp-app" 时非空，否则为 null） */
-  readonly viewUri: string | null;
-  /**
-   * Surface A 主路径直连静态资产入口：
-   * http://127.0.0.1:<port>/ui/r/<childAssetsCid>/<entry>
-   * 当子视图无多文件资产包或 uiKind !== "mcp-app" 时为 null。
-   */
-  readonly frameUrl: string | null;
-  /**
-   * Surface B 同源无 Chrome 嵌入壳 URL：
-   * http://127.0.0.1:<port>/ui/sessions/<childSessionId>/embed?embedToken=<token>
-   * 仅在目标支持嵌入视图且调用方有同源宿主场景时返回，否则为 null。
-   */
-  readonly embedShellUrl: string | null;
-  /** 目标 Session 的独立 Daemon Web UI URL（用于「独立窗口打开」与受限宿主降级） */
-  readonly webUrl: string | null;
   /** 打开瞬间的目标 Session 生命周期状态 */
   readonly status: SessionStatus;
-  /** 来自视图 _meta.ui.prefersBorder 的边框偏好 */
-  readonly prefersBorder: boolean;
-  /** 当目标视图为自包含单文件 HTML 时为 true，受限 MCP Host 可自动降级为 srcdoc */
-  readonly singleFileFallbackAvailable: boolean;
   /** 当前已知的脏状态与已确认 Checkpoint，用于父容器状态栏初始渲染 */
   readonly dirty: boolean;
   readonly confirmedCid: string | null;
   readonly readOnly: boolean;
 }
+
+/** MCP App 视图的挂载载体判别联合（消除平面的 nullable frameUrl + 独立 fallback 布尔包） */
+export type EmbedMcpAppMountSource =
+  | {
+      /** Surface A 主路径直连静态多文件资产包 */
+      readonly kind: "http-assets";
+      /** http://127.0.0.1:<port>/ui/r/<childAssetsCid>/<entry> */
+      readonly frameUrl: string;
+      /** 当目标视图同时存在自包含单文件 HTML 时为 true，受限 MCP Host 可自动降级为 srcdoc */
+      readonly singleFileFallbackAvailable: boolean;
+    }
+  | {
+      /** 无多文件资产包，仅通过 embed_fetch_html 以单文件 srcdoc 挂载 */
+      readonly kind: "srcdoc-only";
+    };
+
+export type EmbedMcpAppSessionHandle = EmbedSessionHandleBase & {
+  readonly uiKind: "mcp-app";
+  /** 选中的 ui:// 视图 URI */
+  readonly viewUri: string;
+  /** 确定性的视图挂载载体 */
+  readonly mountSource: EmbedMcpAppMountSource;
+  /**
+   * Surface B 同源无 Chrome 嵌入壳 URL：
+   * http://127.0.0.1:<port>/ui/sessions/<childSessionId>/embed?embedToken=<token>
+   */
+  readonly embedShellUrl: string;
+  /** 目标 Session 的独立 Daemon Web UI URL（用于「独立窗口打开」与受限宿主降级） */
+  readonly webUrl: string;
+  /** 来自视图 _meta.ui.prefersBorder 的边框偏好 */
+  readonly prefersBorder: boolean;
+};
+
+export type EmbedWebAppSessionHandle = EmbedSessionHandleBase & {
+  readonly uiKind: "web-app";
+  /** 目标 Web App Session 的独立 Daemon Web UI URL */
+  readonly webUrl: string;
+};
+
+export type EmbedHeadlessSessionHandle = EmbedSessionHandleBase & {
+  readonly uiKind: "none";
+};
+
+/** 按 uiKind 判别的嵌入会话句柄（无条件可空字段） */
+export type EmbedSessionHandle =
+  | EmbedMcpAppSessionHandle
+  | EmbedWebAppSessionHandle
+  | EmbedHeadlessSessionHandle;
 ```
 
 #### 1.3 两类模式的解析流程与既有复用逻辑对齐
@@ -170,19 +258,21 @@ export interface EmbedSessionHandle {
 | 分支              | 前置权限校验                                                                  | 目标解析与查找路径                                                                                                                                                                           | `attachMode` 判定                                                     |
 | ----------------- | ----------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------- |
 | `kind: "session"` | 必须持有系统特权 `"embed-session"`（普通容器 App 直接返回 `EMBED_FORBIDDEN`） | 直接从 `SessionRegistry.sessions.get(sessionId)` 读取；拒绝不存在（`SESSION_NOT_FOUND`）、已终态/不可用（`EMBED_SESSION_UNAVAILABLE`）或非 UI 会话（返回 `uiKind: "none"` 或 `EMBED_NO_UI`） | 恒为 `"attach"`                                                       |
-| `kind: "target"`  | 特权 Console 校验目标可读；普通 App 校验目标在调用方授权作用域内              | 复用现有 `runHost.resolveOpenTarget({ target, swarm, appCid })` 得到规范化 `reuseKey` 与解析后的 `appCid`；若无绑定 App 且未传 `appCid`，返回 `EMBED_NO_APP_BOUND`（不创建进程）             | 命中已有可复用 Session → `"attach"`；新启动进程 → `"ephemeral_spawn"` |
+| `kind: "target"`  | 特权 Console 校验目标可读；普通 App 校验目标在调用方授权作用域内              | 复用现有 `runHost.resolveOpenTarget({ target, swarm, appCid })` 得到规范化 `reuseKey` 与解析后的 `appCid`；若无绑定 App 且 `appCid === null`，返回 `EMBED_NO_APP_BOUND`（不创建进程）        | 命中已有可复用 Session → `"attach"`；新启动进程 → `"ephemeral_spawn"` |
 
-针对 `kind: "target"` 的详细步骤（完全对齐
+入口处首先调用
+`const spec = normalizeEmbedSessionOpenRequest(request)`，随后针对
+`spec.kind === "target"` 执行如下步骤（完全对齐
 `apps/cli/src/daemon-session-registry.ts:3903` 的 `openSession` 语义）：
 
-1. **目标与 App 预解析**：调用 `resolveTarget(params.target)` 与
+1. **目标与 App 预解析**：调用 `resolveTarget(spec.target)` 与
    `runHost.resolveOpenTarget(...)`，解析 Bundle TID Schema 默认 Open
-   App（或显式 `appCid`），生成与 `session_open` 完全一致的
+   App（或显式 `spec.appCid`），生成与 `session_open` 完全一致的
    `reuseKey`（例如规范化后的 `(swarm, path, appCid)` 或 `(cid, appCid)`）。
 2. **前置环路与深度校验**：在查找复用与 Spawn 之前，校验父会话
-   `embedDepth < maxEmbedDepth` 且目标 `appCid`
+   `embedDepth < limits.maxEmbedDepth` 且目标 `appCid`
    不触发自嵌套黑名单（详见问题 6）。
-3. **复用查找与并发合并（当 `newSession !== true` 且 `reuseKey !== null`）**：
+3. **复用查找与并发合并（当 `!spec.newSession && reuseKey !== null`）**：
    - 先调用 `this.findReusableSession(reuseKey)`（仅匹配
      `mode === "open"`、`status ∈ {"active", "detached"}`
      且进程存活的会话）。命中则直接对目标会话执行 **Attach**
@@ -190,48 +280,71 @@ export interface EmbedSessionHandle {
      `ensureAppAssetsBundleResolved(existing)`。
    - 未直接命中但 `this.inFlightOpenByKey.get(reuseKey)`
      存在并发开启任务时，等待该 Promise 完成后附着到结果会话：
-     - 若该在途任务由**同一父会话**为同一嵌入触发且原标记为临时子会话，合并附着仍保持
-       `ephemeralOwnerSessionId = parentSessionId`；
+     - 若该在途任务由**同一父会话**为同一嵌入触发且原生命周期处于
+       `ephemeralLifecycle = { kind: "ephemeral-active", ownerSessionId: parentSessionId }`，合并附着仍保持该归属状态；
      - 若该在途任务由**外部客户端或另一父会话**触发，附着方获得
-       `attachMode = "attach"`，并清除目标会话的临时归属标记（升级为普通受管会话，详见问题 4）。
-4. **按需临时 Spawn（未命中复用或 `newSession === true`）**：
+       `attachMode = "attach"`，并将目标会话升级为
+       `ephemeralLifecycle = { kind: "managed" }`（详见问题 4）。
+4. **按需临时 Spawn（未命中复用或 `spec.newSession === true`）**：
    - 经 `reserveCapacitySlot()` 占槽后，走现有
      `runHost.prepareRun({ origin: "open", ... })` 与
-     `launchDaemonSession("open", prepared, { ..., ephemeralOwnerSessionId: parentSessionId })`
+     `launchDaemonSession("open", prepared, { ..., ephemeralLifecycle: { kind: "ephemeral-active", ownerSessionId: parentSessionId } })`
      启动新受管会话；
    - 登记 `EmbedAttachment`（`attachMode = "ephemeral_spawn"`）；
-   - 等待 `ensureSessionReady` 与 `ensureAppAssetsBundleResolved` 完成，生成
-     `frameUrl`、`embedShellUrl`、`webUrl` 与 `singleFileFallbackAvailable`。
+   - 等待 `ensureSessionReady` 与 `ensureAppAssetsBundleResolved` 完成，按运行时
+     UI 分类构造对应分支的 `EmbedSessionHandle`（对于
+     `uiKind: "mcp-app"`，明确填充
+     `mountSource: { kind: "http-assets", frameUrl, singleFileFallbackAvailable }`
+     或 `{ kind: "srcdoc-only" }`，以及 `embedShellUrl` 与 `webUrl`）。
 
 #### 1.4 为什么显式 `sessionId` Attach 不重载 `openSession`
 
 1. **权限正交**：`openSession` 的核心能力是「按内容引用打开应用」，而按
    `sessionId` 附着涉及全局会话句柄的直接寻址，仅特权系统 App 允许；拆分为独立的
-   `attachSessionForEmbed(parentSessionId, req)` 与
-   `openTargetForEmbed(parentSessionId, req)` 两个内部方法（由
-   `EmbedSessionManager.openEmbed` 统一分派），可避免把特权判断渗入通用的
+   `attachSessionForEmbed(parentSessionId, spec)` 与
+   `openTargetForEmbed(parentSessionId, spec)` 两个内部方法（由
+   `EmbedSessionManager.openEmbed`
+   统一规范化并分派），可避免把特权判断渗入通用的
    `openSession` 路径。
 2. **模式覆盖更广**：`findReusableSession` 仅匹配 `mode === "open"`
    的会话，但 System Console 在 Active Sessions 面板中需要支持 Attach 到
    `mode === "exec"` 的运行中独立 App
    Session（只要不是自身/非法的递归目标）。独立 Attach 路径天然支持 `open` 与
    `exec` 两类运行中会话。
-3. **生命周期不变量清晰**：`openSession` 默认把新会话视作独立受管会话，而
-   `openTargetForEmbed` 仅在确实执行了新 Spawn 时才写入
-   `ephemeralOwnerSessionId`，复用已有会话时绝不篡改原会话的归属关系。
+3. **生命周期不变量清晰**：`openSession` 默认把新会话初始化为
+   `ephemeralLifecycle = { kind: "managed" }`，而 `openTargetForEmbed`
+   仅在确实执行了新 Spawn 时才写入
+   `{ kind: "ephemeral-active", ownerSessionId: parentSessionId }`，复用已有会话时绝不篡改原会话的归属关系。
 
 #### 1.5 统一错误码表
+
+```ts
+export type EmbedErrorCode =
+  | "EMBED_FORBIDDEN"
+  | "EMBED_CYCLE_DETECTED"
+  | "EMBED_MAX_DEPTH_EXCEEDED"
+  | "EMBED_SELF_APP_FORBIDDEN"
+  | "EMBED_NESTING_FORBIDDEN"
+  | "EMBED_REVOKED"
+  | "EMBED_NO_APP_BOUND"
+  | "EMBED_NO_UI"
+  | "EMBED_SESSION_UNAVAILABLE"
+  | "EMBED_QUOTA_EXCEEDED"
+  | "EMBED_READ_ONLY";
+```
 
 | 错误码                      | HTTP / RPC 语义 | 触发条件                                                                    |
 | --------------------------- | --------------- | --------------------------------------------------------------------------- |
 | `EMBED_FORBIDDEN`           | 403             | 无 `"embed-session"` 权限却传 `kind: "session"`，或跨父会话访问 `embedId`   |
 | `EMBED_CYCLE_DETECTED`      | 409 / 403       | `parentSessionId === childSessionId` 或目标为父会话祖先                     |
-| `EMBED_MAX_DEPTH_EXCEEDED`  | 403             | `parent.embedDepth >= maxEmbedDepth` 或目标自身已嵌入子会话                 |
+| `EMBED_MAX_DEPTH_EXCEEDED`  | 403             | `parent.embedDepth >= limits.maxEmbedDepth` 或目标自身已嵌入子会话          |
 | `EMBED_SELF_APP_FORBIDDEN`  | 403             | `builtin://console` 试图嵌入另一 `builtin://console` 实例                   |
+| `EMBED_NESTING_FORBIDDEN`   | 403             | Surface B `/embed` 二次校验发现嵌套深度或环路不变量不再成立                 |
+| `EMBED_REVOKED`             | 403 / 410       | `embedId` 或 Surface B `embedToken` 已解绑、过期或父/子会话已关闭           |
 | `EMBED_NO_APP_BOUND`        | 404             | 目标 Bundle 的 TID Schema 未绑定默认 App 且未指定 `appCid`                  |
 | `EMBED_NO_UI`               | 422             | 目标 Session 为无 UI 的 CLI/Headless App（`views.length === 0`）            |
 | `EMBED_SESSION_UNAVAILABLE` | 409             | 目标 Session 已 `finished`/`crashed`/`interrupted`/`closing`/`disconnected` |
-| `EMBED_QUOTA_EXCEEDED`      | 429             | 单父会话同时打开的嵌入数超过 `maxEmbedsPerParent`（默认 4）                 |
+| `EMBED_QUOTA_EXCEEDED`      | 429             | 单父会话同时打开的嵌入数超过 `limits.maxEmbedsPerParent`（默认 4）          |
 | `EMBED_READ_ONLY`           | 403             | 嵌入附着处于 `readOnly: true` 时子 App 调用了被禁止的写/保存工具            |
 
 ---
@@ -350,15 +463,37 @@ Surface B 强制响应头：
 
 #### 2.3 路由与文件改动落点
 
-- `apps/cli/src/daemon-static-assets.ts`：扩展
-  `buildStaticAssetCsp(port, hostHeader, canonicalCid, { allowEmbedFrames })`，依据
+- `apps/cli/src/daemon-static-assets.ts`：定义全必填的 `StaticAssetCspPolicy`
+  与边界解析函数 `resolveStaticAssetCspPolicy`，扩展
+  `buildStaticAssetCsp(port, hostHeader, canonicalCid, policy)`，依据
   `registry.isEmbedCapableAssetBundleCid(canonicalCid)` 按需放行
-  `frame-src ${origin}/ui/r/`。
+  `frame-src ${origin}/ui/r/` 并调整 `cache-control`：
+
+  ```ts
+  export interface StaticAssetCspPolicy {
+    readonly allowEmbedFrames: boolean;
+    readonly cacheControl: string;
+  }
+
+  export const DEFAULT_STATIC_ASSET_CSP_POLICY: StaticAssetCspPolicy = {
+    allowEmbedFrames: false,
+    cacheControl: "public, max-age=31536000, immutable",
+  };
+
+  /**
+   * 边界规范化：allowEmbedFrames 默认为 false；
+   * 当 allowEmbedFrames 为 true 且未显式覆盖 cacheControl 时，强制默认 "private, no-cache"。
+   */
+  export declare function resolveStaticAssetCspPolicy(
+    input?: Partial<StaticAssetCspPolicy>,
+  ): StaticAssetCspPolicy;
+  ```
+
 - `apps/cli/src/daemon-browser-host.ts`：新增 `renderEmbedHostHtml(...)` 及
   `/ui/sessions/:sessionId/embed`、`.../embed/events`、`.../embed/rpc`
   路由处理。
 - `apps/cli/src/daemon-embed-session.ts`（新建）：封装
-  `EmbedSessionManager`（`openEmbed`、`detachEmbed`、`handleEmbedRpc`、`pollEmbedEvents`、`fetchEmbedHtml`、`verifyEmbedToken`）。
+  `EmbedSessionManager`（`openEmbed`、`detachEmbed`、`handleEmbedRpc`、`pollEmbedEvents`、`fetchEmbedHtml`、`verifyEmbedToken`）以及全部边界规范化函数。
 
 ---
 
@@ -366,45 +501,94 @@ Surface B 强制响应头：
 
 #### 3.1 结论摘要
 
-父容器只需传入极简、强类型的
-`EmbedControlParams`（尺寸/自适应高度策略、`displayMode`、`theme`、`readOnly`）。由新增的
-`@ipab/mcp-apps-sdk` 桥接器 `createEmbeddedSessionHostBridge`（Surface A）和
-`/embed` 壳脚本（Surface B）统一投影为标准 MCP Apps `hostContext`（含
-`containerDimensions`），并在不要求子 App 修改任何业务协议的前提下完成尺寸回传、防抖防震荡、就绪通知与局部故障隔离。
+父容器在调用边界可传入精简的 `EmbedControlParamsInput`（支持按需 `Partial`
+覆盖尺寸策略、`displayMode`、`theme`、`readOnly`），在入口处由纯函数
+`resolveEmbedControlParams` 一次性展开为 100% 必填的规范结构
+`EmbedControlParams`。新增的 `@ipab/mcp-apps-sdk` 桥接器
+`createEmbeddedSessionHostBridge`（Surface A）和 `/embed` 壳脚本（Surface
+B）将其投影为全必填的 `EmbeddedHostContextPayload`（并满足标准 MCP Apps
+`McpAppHostContext`
+线协议），在不要求子 App 修改任何业务协议的前提下完成尺寸回传、防抖防震荡、就绪通知与局部故障隔离。
 
-#### 3.2 `EmbedControlParams` 类型定义
+#### 3.2 `EmbedWidthPolicy`、`EmbedSizingPolicy` 与 `EmbedControlParams` 类型定义
 
 ```ts
+export type EmbedWidthPolicy =
+  { readonly kind: "fill" } | { readonly kind: "fixed"; readonly px: number };
+
+export interface EmbedFixedSizingPolicy {
+  readonly mode: "fixed";
+  readonly width: EmbedWidthPolicy;
+  /** 固定高度（px），必须为有限正整数 */
+  readonly height: number;
+}
+
+export interface EmbedAutoHeightSizingPolicy {
+  readonly mode: "auto-height";
+  readonly width: EmbedWidthPolicy;
+  /** 最小高度（px），默认 120 */
+  readonly minHeight: number;
+  /** 最大高度（px），默认 4096（上限由 EmbedLimitsConfig.maxAutoHeightPx 封顶为 8192） */
+  readonly maxHeight: number;
+  /** 首次渲染前的初始占位高度（px），默认 320 */
+  readonly initialHeight: number;
+}
+
+/** 规范化后的尺寸策略判别联合（零可选字段） */
 export type EmbedSizingPolicy =
-  | {
-      readonly mode: "fixed";
-      /** 省略时宽度填满父容器 100% */
-      readonly width?: number;
-      /** 固定高度（px），必须为有限正整数 */
-      readonly height: number;
-    }
-  | {
-      readonly mode: "auto-height";
-      /** 最小高度（px），默认 120 */
-      readonly minHeight?: number;
-      /** 最大高度（px），默认 4096 */
-      readonly maxHeight?: number;
-      /** 首次渲染前的初始占位高度（px），默认 320 */
-      readonly initialHeight?: number;
-    };
+  EmbedFixedSizingPolicy | EmbedAutoHeightSizingPolicy;
+
+/** 边界尺寸输入：仅要求 mode（以及 fixed 模式的 height），其余默认项按需 Partial 覆盖 */
+export type EmbedSizingPolicyInput =
+  | ({ readonly mode: "fixed"; readonly height: number } & Partial<
+      Omit<EmbedFixedSizingPolicy, "mode" | "height">
+    >)
+  | ({ readonly mode: "auto-height" } & Partial<
+      Omit<EmbedAutoHeightSizingPolicy, "mode">
+    >);
 
 export type EmbedDisplayMode = "inline" | "pip" | "fullscreen";
 export type EmbedTheme = "light" | "dark" | "system";
 
+/** 规范化后的完整控制参数（100% 必填，供桥接器与状态机内部持有） */
 export interface EmbedControlParams {
   readonly sizing: EmbedSizingPolicy;
-  /** 默认 "inline" */
-  readonly displayMode?: EmbedDisplayMode;
-  /** 默认继承父容器解析后的主题（"light" | "dark" | "system"） */
-  readonly theme?: EmbedTheme;
-  /** 可选只读提示（同时在 Daemon 侧执行写操作保护） */
-  readonly readOnly?: boolean;
+  readonly displayMode: EmbedDisplayMode;
+  readonly theme: EmbedTheme;
+  readonly readOnly: boolean;
 }
+
+/** 调用方边界控制参数输入 */
+export type EmbedControlParamsInput = Omit<
+  Partial<EmbedControlParams>,
+  "sizing"
+> & {
+  readonly sizing?: EmbedSizingPolicyInput;
+};
+
+export const DEFAULT_EMBED_AUTO_HEIGHT_SIZING: EmbedAutoHeightSizingPolicy = {
+  mode: "auto-height",
+  width: { kind: "fill" },
+  minHeight: 120,
+  maxHeight: 4096,
+  initialHeight: 320,
+};
+
+export const DEFAULT_EMBED_CONTROL_PARAMS: EmbedControlParams = {
+  sizing: DEFAULT_EMBED_AUTO_HEIGHT_SIZING,
+  displayMode: "inline",
+  theme: "system",
+  readOnly: false,
+};
+
+/** 边界一次性规范化函数：缺省项严格按 DEFAULT_EMBED_CONTROL_PARAMS 展开 */
+export declare function resolveEmbedSizingPolicy(
+  input?: EmbedSizingPolicyInput,
+): EmbedSizingPolicy;
+
+export declare function resolveEmbedControlParams(
+  input?: EmbedControlParamsInput,
+): EmbedControlParams;
 ```
 
 #### 3.3 向标准 MCP Apps `hostContext` 的投影规则
@@ -416,22 +600,50 @@ export interface EmbedControlParams {
 `theme?: string`、`displayMode?: string`、`styles?: Record<string, unknown>` 及
 `[key: string]: unknown`）。
 
-本设计将其投影结构标准化（并在 `packages/mcp-apps-sdk/src/view.ts`
-中显式补充可选类型字段，完全向后兼容）：
+本设计严格区分**我方构造下发的规范全必填载荷**（`EmbedContainerDimensions` /
+`EmbeddedHostContextPayload`）与**外部第三方 MCP Host
+线协议接收类型**（`McpAppHostContext` / `McpAppContainerDimensions`）：
 
 ```ts
+/** 内部规范容器尺寸判别联合（由 EmbedSizingPolicy + 实测宽度生成） */
+export type EmbedContainerDimensions =
+  | {
+      readonly mode: "fixed";
+      readonly width: number;
+      readonly height: number;
+    }
+  | {
+      readonly mode: "auto-height";
+      readonly width: number;
+      readonly maxHeight: number;
+    };
+
+/** 投影到 MCP Apps 线协议的容器尺寸（不泄漏内部 mode 字段，且分支字段全必填） */
+export type EmbeddedContainerDimensionsWire =
+  | { readonly width: number; readonly height: number }
+  | { readonly width: number; readonly maxHeight: number };
+
+/** IPAB 扩展宿主提示：embedded 与 readOnly 均为必填，杜绝歧义省略 */
+export interface McpAppIpabHostExtension {
+  readonly embedded: true;
+  readonly readOnly: boolean;
+}
+
+/** 本桥接器构造并下发的完整 hostContext 载荷（100% 必填，结构上可赋值给 McpAppHostContext） */
+export interface EmbeddedHostContextPayload {
+  readonly theme: "light" | "dark";
+  readonly displayMode: EmbedDisplayMode;
+  readonly containerDimensions: EmbeddedContainerDimensionsWire;
+  readonly ipab: McpAppIpabHostExtension;
+}
+
+/** 外部第三方 MCP Host 线协议接收类型（受第三方协议约束，保留可选属性，向后兼容） */
 export interface McpAppContainerDimensions {
   readonly width?: number;
   readonly height?: number;
   readonly maxHeight?: number;
 }
 
-export interface McpAppIpabHostExtension {
-  readonly embedded: true;
-  readonly readOnly?: boolean;
-}
-
-// 扩展 McpAppHostContext（纯增量可选字段）
 export interface McpAppHostContext {
   readonly theme?: string;
   readonly displayMode?: string;
@@ -442,27 +654,35 @@ export interface McpAppHostContext {
 }
 ```
 
-具体投影映射规则：
+具体投影映射规则（输入为已规范化的 `params: EmbedControlParams` 与实测容器宽度
+`measuredWidth`）：
 
-1. **`theme`**：当 `controlParams.theme === "system"` 时，由父桥接器按
+1. **`theme`**：当 `params.theme === "system"` 时，由父桥接器按
    `window.matchMedia("(prefers-color-scheme: dark)")` 解析为具体 `"dark"` 或
-   `"light"` 传入（并在系统主题切换时推送变更）。
-2. **`displayMode`**：默认 `"inline"`；父容器切换全屏/画中画时更新并推送。
-3. **`containerDimensions`**：
-   - `sizing.mode === "fixed"`：`{ width: measuredWidth, height: sizing.height }`；
-   - `sizing.mode === "auto-height"`：`{ width: measuredWidth, maxHeight: sizing.maxHeight ?? 4096 }`（不锁死
-     `height`，告知子 App 按内容自适应并在 `maxHeight` 内排版）。
-   - 父容器通过 `ResizeObserver` 监测容器宽度变化，宽度变化 ≥
-     2px 时防抖 60ms 推送更新。
-4. **`ipab`
-   提示对象**：`{ embedded: true, ...(readOnly !== undefined ? { readOnly } : {}) }`。未适配的既有子 App 自动忽略未知键，无任何兼容性风险（只读态服务端强制保护见
+   `"light"` 填入
+   `EmbeddedHostContextPayload.theme`（并在系统主题切换时推送变更）。
+2. **`displayMode`**：直接透传规范化后的 `params.displayMode`（默认
+   `"inline"`）；父容器切换全屏/画中画时更新并推送。
+3. **`containerDimensions`**：先构造判别联合
+   `EmbedContainerDimensions`，再按模式精确投影为
+   `EmbeddedContainerDimensionsWire`：
+   - `params.sizing.mode === "fixed"`：`dims = { mode: "fixed", width, height: params.sizing.height }`
+     → 线协议投影 `{ width, height }`（不附带 `maxHeight`）；
+   - `params.sizing.mode === "auto-height"`：`dims = { mode: "auto-height", width, maxHeight: params.sizing.maxHeight }`
+     → 线协议投影 `{ width, maxHeight }`（不锁死 `height`，从类型与协议源头切断
+     `height → containerDimensions → size-changed` 震荡闭环）。
+   - 其中 `width` 在 `sizing.width.kind === "fixed"` 时取 `sizing.width.px`，在
+     `sizing.width.kind === "fill"` 时取 `ResizeObserver` 实测的父容器宽度（变化
+     ≥ 2px 时防抖 60ms 推送更新）。
+4. **`ipab` 提示对象**：恒定下发完整的
+   `{ embedded: true, readOnly: params.readOnly }`。未适配的既有子 App 自动忽略未知键，无任何兼容性风险（只读态服务端强制保护见
    [Supplemental.md](./Supplemental.md) 补充问题 2）。
 5. **双向推送时机**：
    - 子 iframe 发送 `ui/initialize` 请求时，桥接器立即返回上述完整
-     `hostContext`、`hostInfo: { name: "ipab-embedded-session-host", version: "0.1.0" }`、`protocolVersion: MCP_APPS_PROTOCOL_VERSION`
+     `EmbeddedHostContextPayload`、`hostInfo: { name: "ipab-embedded-session-host", version: "0.1.0" }`、`protocolVersion: MCP_APPS_PROTOCOL_VERSION`
      及 `hostCapabilities`；
-   - 父容器后续动态变更
-     `controlParams`（主题、尺寸、displayMode、readOnly）时，桥接器执行浅 diff，仅在至少一个字段实际变化时发送标准通知
+   - 父容器后续动态变更控制参数时，先经 `resolveEmbedControlParams`
+     规范化并执行浅 diff，仅在至少一个字段实际变化时发送标准通知
      `ui/notifications/host-context-changed`。
 
 #### 3.4 子到父信号桥接与尺寸防震荡保护
@@ -478,8 +698,9 @@ export interface McpAppHostContext {
 
 1. **数值合法性校验**：仅接受
    `typeof height === "number" && Number.isFinite(height) && height > 0`；非法/NaN/Infinity/负值静默丢弃。
-2. **区间裁剪（Clamp）**：强制裁剪到 `[minHeight, maxHeight]`（默认
-   `[120, 4096]`，上限硬封顶 `8192` px 防止恶意子 App 撑爆布局）。
+2. **区间裁剪（Clamp）**：强制裁剪到
+   `[sizing.minHeight, Math.min(sizing.maxHeight, limits.maxAutoHeightPx)]`（默认
+   `[120, 4096]`，硬封顶 `8192` px 防止恶意子 App 撑爆布局）。
 3. **死区阈值与防抖**：若
    `Math.abs(clampedHeight - lastAppliedHeight) < 2`，直接忽略，消除亚像素四舍五入引发的来回跳动；连续上报采用 50ms 合并防抖（`requestAnimationFrame`
    / timer 节流），且回写高度后不再因为自身高度变化反向触发
@@ -491,20 +712,66 @@ export interface McpAppHostContext {
 
 对于通过 Surface
 B（`GET /ui/sessions/:sessionId/embed`）嵌入的同源宿主，`/embed`
-壳同时支持标准同源 `postMessage` 信封（校验
+壳同时支持严格可辨识联合的同源 `postMessage` 信封（强制校验
 `event.origin === window.location.origin`）：
 
-- 父 → 壳：`{ protocol: "ipab:embed/v1", type: "control", embedId, params: Partial<EmbedControlParams> }`
-- 壳 → 父：`{ protocol: "ipab:embed/v1", type: "ready" | "size-changed" | "status-changed" | "error" | "closed", embedId, payload }`
+```ts
+export type EmbedShellParentMessage = {
+  readonly protocol: "ipab:embed/v1";
+  readonly type: "control";
+  readonly embedId: string;
+  readonly params: EmbedControlParamsInput;
+};
+
+export type EmbedShellChildMessage =
+  | {
+      readonly protocol: "ipab:embed/v1";
+      readonly type: "ready";
+      readonly embedId: string;
+      readonly childSessionId: string;
+      readonly viewUri: string;
+    }
+  | {
+      readonly protocol: "ipab:embed/v1";
+      readonly type: "size-changed";
+      readonly embedId: string;
+      readonly width: number;
+      readonly height: number;
+    }
+  | {
+      readonly protocol: "ipab:embed/v1";
+      readonly type: "status-changed";
+      readonly embedId: string;
+      readonly snapshot: SessionBrowserSnapshot;
+    }
+  | {
+      readonly protocol: "ipab:embed/v1";
+      readonly type: "error";
+      readonly embedId: string;
+      readonly code: EmbedErrorCode;
+      readonly message: string;
+    }
+  | {
+      readonly protocol: "ipab:embed/v1";
+      readonly type: "closed";
+      readonly embedId: string;
+      readonly childSessionId: string;
+      readonly status: SessionStatus;
+      readonly reason: SessionStatusReason | null;
+    };
+```
 
 #### 3.6 超时与故障隔离默认值
 
-- **HTTP 静态帧加载超时**：`3,000 ms`（超过未触发 iframe `load`
-  或子握手启动时，进入降级检测/单文件 `srcdoc` 回退，见问题 8）；
+以下默认超时统一收归 `DEFAULT_EMBED_LIMITS_CONFIG`（详见 6.3 节）：
+
+- **HTTP 静态帧加载超时**（`httpMountTimeoutMs`）：`3,000 ms`（超过未触发
+  iframe `load` 或子握手启动时，进入降级检测/单文件 `srcdoc` 回退，见问题 8）；
 - **MCP Apps `ui/initialize`
-  握手超时**：`8,000 ms`（iframe 已加载但子脚本卡死/抛错未发 `ui/initialize`
-  时，标记 `init-timeout` 并呈现局部重试按钮与「在 Daemon Web
-  UI 中打开」链接）；
+  握手超时**（`initHandshakeTimeoutMs`）：`8,000 ms`（iframe
+  已加载但子脚本卡死/抛错未发 `ui/initialize` 时，标记 `init-timeout`
+  并呈现局部重试按钮与「在
+  Daemon Web UI 中打开」链接）；
 - **父 App 零连带故障**：子 iframe 的脚本异常、RPC 错误或后端进程崩溃（`crashed`）全部收敛在
   `<EmbeddedSessionFrame>` 组件内部状态机，父 App（如 System
   Console）的导航、列表与其它面板保持完全响应。
@@ -517,15 +784,26 @@ B（`GET /ui/sessions/:sessionId/embed`）嵌入的同源宿主，`/embed`
 
 在 `SessionRegistry` 中将嵌入式视口建模为与
 `attachedViewports`、`attachedBrowserClients` 平级的一等活跃客户端集合
-`embeddedViewports`，并通过 `ephemeralOwnerSessionId`
-精确表达临时子 Session 的归属与「外部客户端附着自动升级」语义，从而保证 Attach 绝不误杀外部会话、临时 Spawn 确定性回收、且脏编辑绝不被静默丢弃。
+`embeddedViewports`，并通过判别联合 `EphemeralSessionLifecycle`
+精确表达「普通受管 / 临时活跃 / 宽限回收挂起」三态与「外部客户端附着自动升级」语义，彻底消除零散可选字段的非法组合，从而保证 Attach 绝不误杀外部会话、临时 Spawn 确定性回收、且脏编辑绝不被静默丢弃。
 
-#### 4.2 `SessionRegistry` 数据结构扩展
+#### 4.2 `SessionRegistry` 数据结构与 Detach 契约扩展
 
 在 `apps/cli/src/daemon-session-registry.ts`（`InternalSession`
-位于第 725 行附近）新增：
+位于第 725 行附近）与 `apps/cli/src/daemon-embed-session.ts` 新增：
 
 ```ts
+/** Surface 凭证状态判别联合（替代可选 tokenHash?） */
+export type EmbedSurfaceTokenState =
+  | { readonly kind: "none" }
+  | {
+      readonly kind: "scoped-token";
+      /** 仅 Surface B 使用：单作用域 embedToken 的 SHA-256 哈希 */
+      readonly tokenHash: string;
+      /** 滑动过期时间戳（ms epoch） */
+      readonly expiresAtMs: number;
+    };
+
 export interface EmbedAttachment {
   readonly embedId: string;
   readonly parentSessionId: string;
@@ -535,26 +813,73 @@ export interface EmbedAttachment {
   readonly readOnly: boolean;
   readonly createdAt: string;
   lastActivityAt: number;
-  /** 仅 Surface B 使用：单作用域 embedToken 的 SHA-256 哈希 */
-  readonly tokenHash?: string;
+  /** Surface A 恒为 { kind: "none" }；Surface B 为 { kind: "scoped-token", ... } */
+  surfaceToken: EmbedSurfaceTokenState;
 }
 
-// InternalSession 增量字段
+/** 临时子 Session 生命周期判别联合（替代 ownerSessionId + 可选 timer 组合） */
+export type EphemeralSessionLifecycle =
+  | {
+      /** 普通受管会话（或已被外部客户端附着升级） */
+      readonly kind: "managed";
+    }
+  | {
+      /** 由该父 Session 临时 Spawn 且尚未被任何外部客户端附着 */
+      readonly kind: "ephemeral-active";
+      readonly ownerSessionId: string;
+    }
+  | {
+      /** 父嵌入已卸载，宽限回收定时器运行中 */
+      readonly kind: "ephemeral-grace-pending";
+      readonly ownerSessionId: string;
+      readonly timer: NodeJS.Timeout;
+      readonly deadlineMs: number;
+    };
+
+// InternalSession 增量字段（全必填）
 interface InternalSession {
   // ...既有字段...
   /** 当前指向本 Session 作为子视图的嵌入式附着集合（非空时阻止 idleTimer 触发） */
   embeddedViewports: Map<string, EmbedAttachment>;
   /** 本 Session 作为父容器持有的所有活跃 embedId（父关闭/崩溃时级联清理） */
   childEmbedIds: Set<string>;
-  /**
-   * 非 null 表示本 Session 由该父 Session 临时 Spawn 且尚未被任何外部客户端附着。
-   * 一旦有外部 viewport/browser/非归属 embed 附着，立即清空为 null（升级为普通受管会话）。
-   */
-  ephemeralOwnerSessionId: string | null;
-  /** 临时子 Session 卸载后的宽限回收定时器（默认 1,500 ms） */
-  ephemeralCleanupTimer?: NodeJS.Timeout | undefined;
+  /** 临时子 Session 生命周期状态机（默认 { kind: "managed" }） */
+  ephemeralLifecycle: EphemeralSessionLifecycle;
   /** 嵌入嵌套深度：根 Session 为 0，子 Session 为 parent.embedDepth + 1 */
   embedDepth: number;
+}
+
+export type EmbedDetachDirtyPolicy = "keep-detached" | "save" | "discard";
+
+/** 规范化后的 Detach 规格（全必填） */
+export interface EmbedDetachSpec {
+  readonly embedId: string;
+  /** 仅当临时子会话处于 dirty === true 且无其他活跃客户端时生效；默认 "keep-detached" */
+  readonly dirtyPolicy: EmbedDetachDirtyPolicy;
+  /** 宽限回收延迟（ms）；默认 EmbedLimitsConfig.ephemeralCleanupGraceMs（1_500），父退出级联清理为 0 */
+  readonly graceMs: number;
+}
+
+/** Detach 边界入参 */
+export type EmbedDetachRequest = {
+  readonly embedId: string;
+} & Partial<Omit<EmbedDetachSpec, "embedId">>;
+
+export declare function resolveEmbedDetachRequest(
+  request: EmbedDetachRequest,
+  limits: EmbedLimitsConfig,
+): EmbedDetachSpec;
+
+export type EmbedDetachOutcome =
+  | { readonly kind: "detached" }
+  | { readonly kind: "grace-scheduled"; readonly deadlineMs: number }
+  | { readonly kind: "closed"; readonly confirmedCid: string | null }
+  | { readonly kind: "kept-dirty-detached" };
+
+export interface EmbedDetachResult {
+  readonly embedId: string;
+  readonly childSessionId: string;
+  readonly outcome: EmbedDetachOutcome;
 }
 ```
 
@@ -579,38 +904,56 @@ function hasActiveClients(session: InternalSession): boolean {
     ──▶ child.embeddedViewports.set(embedId, att)
         parent.childEmbedIds.add(embedId)
         取消 child.idleTimer；若 child.status === "detached" 则 activateSession(child)
-        (若 child 原有 ephemeralOwnerSessionId !== parentSessionId → 清空升级为普通会话)
-  detachEmbed(embedId) / 父面板卸载 / 父 Session 退出
+        若 child.ephemeralLifecycle.kind === "ephemeral-grace-pending"：
+          • 若 ownerSessionId === parentSessionId：clearTimeout(timer)，切回 { kind: "ephemeral-active", ownerSessionId }
+          • 若 ownerSessionId !== parentSessionId：clearTimeout(timer)，升级为 { kind: "managed" }
+        若 child.ephemeralLifecycle.kind === "ephemeral-active" && ownerSessionId !== parentSessionId：
+          ──▶ 升级为 { kind: "managed" }
+  detachEmbed(req) / 父面板卸载 / 父 Session 退出
     ──▶ 删除 child.embeddedViewports[embedId] 与 parent.childEmbedIds[embedId]
-        绝不调用 closeSession / killSession！
+        绝不调用 closeSession / killSession！（返回 outcome: { kind: "detached" }）
         若 !hasActiveClients(child) && child.origin === "daemon"
           ──▶ 状态转回 "detached"，重新启动常规 idleTimer（默认 10 分钟）
 
 [临时 Spawn 模式: attachMode = "ephemeral_spawn"]
   openEmbed(kind="target" 新 Spawn)
-    ──▶ child.ephemeralOwnerSessionId = parentSessionId
+    ──▶ child.ephemeralLifecycle = { kind: "ephemeral-active", ownerSessionId: parentSessionId }
         child.embeddedViewports.set(embedId, att)
         parent.childEmbedIds.add(embedId)
   【外部升级钩子】任意时刻发生以下任一事件：
     • attachViewport(childId, externalViewportId)
     • attachBrowserClient(childId, browserClientId)（如用户点「独立窗口打开」）
     • 另一父会话对 childId 发起 Attach
-    ──▶ child.ephemeralOwnerSessionId = null（永久升级为普通受管会话）
-        取消 child.ephemeralCleanupTimer（若有）
-  detachEmbed(embedId)（面板卸载/切换目标）
+    ──▶ 若 child.ephemeralLifecycle.kind === "ephemeral-grace-pending"，先 clearTimeout(timer)
+        child.ephemeralLifecycle = { kind: "managed" }（永久升级为普通受管会话）
+  detachEmbed(req)（经 resolveEmbedDetachRequest 展开为 { embedId, dirtyPolicy, graceMs }）
     ──▶ 删除 embedId 记录
-        若 child.ephemeralOwnerSessionId === parentSessionId && !hasActiveClients(child)：
-          • 面板卸载/切换：启动宽限计时器 EPHEMERAL_CLEANUP_GRACE_MS = 1_500 ms
-            （若 1.5s 内父会话重新附着到同一 child，取消计时器避免重复启停进程）
-          • 父会话本身 closing / finished / crashed / interrupted：grace = 0，立即触发回收
-  【回收执行（宽限到期或 grace=0）】
-    ──▶ 再次检查 child.ephemeralOwnerSessionId === parentSessionId && !hasActiveClients(child)
-        • 若 !child.dirty：调用优雅关闭 closeSession({ sessionId: childId, reason: "embed_parent_cleanup" })
-        • 若 child.dirty === true（脏编辑保护）：
+        若 child.ephemeralLifecycle.kind === "ephemeral-active"
+          && child.ephemeralLifecycle.ownerSessionId === parentSessionId
+          && !hasActiveClients(child)：
+          • graceMs > 0（面板卸载/切换，默认 limits.ephemeralCleanupGraceMs = 1_500 ms）：
+            启动定时器，切换状态为
+            child.ephemeralLifecycle = { kind: "ephemeral-grace-pending", ownerSessionId: parentSessionId, timer, deadlineMs }
+            （若宽限期内同父会话重新附着，clearTimeout 并切回 ephemeral-active，避免重复启停进程）
+          • graceMs === 0（父会话本身 closing / finished / crashed / interrupted）：
+            立即触发下述回收执行
+  【回收执行（宽限到期或 graceMs === 0）】
+    ──▶ 再次确认 child.ephemeralLifecycle.kind !== "managed"
+        && child.ephemeralLifecycle.ownerSessionId === parentSessionId
+        && !hasActiveClients(child)
+        • 若 !child.dirty || dirtyPolicy === "discard"：
+            调用优雅关闭 closeSession({ sessionId: childId, reason: "embed_parent_cleanup" })
+            （outcome: { kind: "closed", confirmedCid }）
+        • 若 child.dirty === true && dirtyPolicy === "save"：
+            先触发保存工具确认 Checkpoint，成功后优雅关闭
+        • 若 child.dirty === true && dirtyPolicy === "keep-detached"（默认脏编辑保护）：
             1. 绝不静默丢弃用户未保存修改！
             2. 若目标存在已有 local draft 机制（pendingDraft），确保草稿元数据保留；
-            3. 将子会话升级保留为 `detached`（记录 `ephemeralOwnerSessionId = null`），并向父容器广播状态提示「该临时会话含未保存修改，已保留在后台（可前往 Active Sessions 保存或丢弃）」；
-            4. 当用户在父面板内主动点击关闭/切换且当前子会话 `dirty === true` 时，面板顶部提供显式「保存并关闭 / 丢弃未保存修改 / 保留在后台」选择（对应传入 `detachEmbed(embedId, { dirtyPolicy: "save" | "discard" | "keep-detached" })`）。
+            3. 将子会话升级保留为 detached（child.ephemeralLifecycle = { kind: "managed" }），
+               返回 outcome: { kind: "kept-dirty-detached" }，并向父容器广播状态提示
+               「该临时会话含未保存修改，已保留在后台（可前往 Active Sessions 保存或丢弃）」；
+            4. 当用户在父面板内主动点击关闭/切换且当前子会话 dirty === true 时，面板顶部提供显式
+               「保存并关闭 / 丢弃未保存修改 / 保留在后台」选择（对应传入 dirtyPolicy）。
 ```
 
 #### 4.4 `SessionStatusReason` 与持久化补充
@@ -619,12 +962,15 @@ function hasActiveClients(session: InternalSession): boolean {
   `"embed_parent_cleanup"`（`source: "daemon"`），便于在 System
   Console 历史记录与诊断日志中清晰区分「父容器卸载回收」与普通 `idle_timeout` /
   `user_cancelled`。
-- `embeddedViewports` 为运行时瞬态附着关系，不持久化到
+- `embeddedViewports` 与
+  `ephemeralLifecycle`（除可派生的只读观测字段外）为运行时瞬态状态，不持久化到
   `sessions.json`；Daemon 重启恢复会话表时按既有逻辑重探进程存活状态，无孤儿
   `embedId` 残留。
 - `SessionReadOnlySnapshot`（供 Console 展示）新增只读观测字段
   `embeddedViewportCount: number` 与
-  `ephemeralOwnerSessionId: string | null`，便于运维排查。
+  `ephemeralOwnerSessionId: string | null`（由
+  `ephemeralLifecycle`
+  纯函数派生：`kind === "managed" ? null : ephemeralLifecycle.ownerSessionId`），便于运维排查。
 
 ---
 
@@ -660,7 +1006,73 @@ KernelChannel）**，彻底杜绝普通 App 枚举或劫持无关全局 Active S
    `"embed-session"`，普通外部 App 永远无法获取 `ConsoleGrant`。
 2. **`ContextConsoleHandlers` 与 `SystemConsoleHostPort`
    扩展**（`apps/cli/src/ipc.ts:95`、`bundles/system-console/src/server/host.ts:3`）：
+
+   > 注：`SystemConsoleHostPort` 各方法的尾参
+   > `options?: { signal?: AbortSignal }` 严格沿用
+   > `bundles/system-console/src/server/host.ts`
+   > 既有宿主端口签名约定；事件轮询与 RPC
+   > 载荷类型本身继续遵循「规范全必填 + 边界 `Partial`」规则。
+
    ```ts
+   export interface EmbedRpcRequest {
+     readonly embedId: string;
+     readonly payload: JsonRpcRequest;
+   }
+
+   export interface EmbedRpcResponse {
+     readonly embedId: string;
+     readonly payload: JsonRpcResponse;
+   }
+
+   /** 规范化后的事件长轮询规格（全必填） */
+   export interface EmbedEventsSpec {
+     readonly embedId: string;
+     readonly afterSeq: number;
+     readonly timeoutMs: number;
+   }
+
+   /** 事件长轮询边界入参（afterSeq 默认 0，timeoutMs 默认 EmbedLimitsConfig.eventPollTimeoutMs） */
+   export type EmbedEventsRequest = {
+     readonly embedId: string;
+   } & Partial<Omit<EmbedEventsSpec, "embedId">>;
+
+   export declare function resolveEmbedEventsRequest(
+     request: EmbedEventsRequest,
+     limits: EmbedLimitsConfig,
+   ): EmbedEventsSpec;
+
+   export type EmbedControlEvent =
+     | {
+         readonly kind: "session-state";
+         readonly seq: number;
+         readonly status: SessionStatus;
+         readonly dirty: boolean;
+         readonly confirmedCid: string | null;
+       }
+     | {
+         readonly kind: "views-changed";
+         readonly seq: number;
+         readonly viewUris: ReadonlyArray<string>;
+       }
+     | {
+         readonly kind: "embed-revoked";
+         readonly seq: number;
+         readonly reason: string;
+       };
+
+   export interface EmbedEventsResponse {
+     readonly embedId: string;
+     readonly seq: number;
+     readonly snapshot: SessionBrowserSnapshot;
+     readonly events: ReadonlyArray<EmbedControlEvent>;
+   }
+
+   export interface EmbedFetchHtmlResponse {
+     readonly embedId: string;
+     readonly viewUri: string;
+     readonly html: string;
+   }
+
    export interface SystemConsoleHostPort {
      // 既有方法保持不变
      query(
@@ -711,6 +1123,7 @@ KernelChannel）**，彻底杜绝普通 App 枚举或劫持无关全局 Active S
      ): Promise<EmbedFetchHtmlResponse>;
    }
    ```
+
 3. **System Console MCP
    App-Only 工具**（`bundles/system-console/src/server/app.ts`）：
    注册 5 个
@@ -772,7 +1185,7 @@ System Console 作为首个真实 UI 消费端落地，后续第三方容器 App
 
 通过 **SessionRegistry 有向图与深度校验 + 静态资产 CSP 门禁 + HTTP `/embed`
 二次校验** 三层纵深防御，将默认最大嵌套深度强制锁定为
-`MAX_EMBED_DEPTH = 1`（深度 0 的根 App 可嵌入深度 1 的子 App，深度 1 的子 App 禁止再嵌入任何子 App），彻底杜绝直接自嵌套、间接环路与多层套娃。
+`DEFAULT_EMBED_LIMITS_CONFIG.maxEmbedDepth = 1`（深度 0 的根 App 可嵌入深度 1 的子 App，深度 1 的子 App 禁止再嵌入任何子 App），彻底杜绝直接自嵌套、间接环路与多层套娃。
 
 #### 6.2 三层纵深防御规则
 
@@ -785,9 +1198,9 @@ System Console 作为首个真实 UI 消费端落地，后续第三方容器 App
 
 1. **直接自嵌套拦截**：若解析出的
    `childSessionId === parentSessionId`，立即拒绝并返回 `EMBED_CYCLE_DETECTED`。
-2. **深度上限拦截**：默认
-   `DEFAULT_MAX_EMBED_DEPTH = 1`（可通过受控配置项调整但默认恒为 `1`）。若
-   `parent.embedDepth >= maxEmbedDepth`，立即拒绝并返回
+2. **深度上限拦截**：默认 `limits.maxEmbedDepth = 1`（见 6.3 节
+   `DEFAULT_EMBED_LIMITS_CONFIG`）。若
+   `parent.embedDepth >= limits.maxEmbedDepth`，立即拒绝并返回
    `EMBED_MAX_DEPTH_EXCEEDED`。
 3. **内置系统 App 自递归拦截**：若父会话为 `builtin://console`（按规范化
    `appCid` 或内置 URI 识别）且目标解析出的
@@ -799,7 +1212,7 @@ System Console 作为首个真实 UI 消费端落地，后续第三方容器 App
 5. **子树高度校验（Attach 已有复合会话防超深）**：当 Attach 到一个已经存在的
    `childSession` 时，递归计算 `subtreeHeight(childSession)`（若
    `child.childEmbedIds.size === 0` 则高度为 `0`）。若
-   `parent.embedDepth + 1 + subtreeHeight(childSession) > maxEmbedDepth`（在
+   `parent.embedDepth + 1 + subtreeHeight(childSession) > limits.maxEmbedDepth`（在
    `maxEmbedDepth = 1` 下等价于 **`child.childEmbedIds.size > 0`
    即拒绝**），拒绝并返回 `EMBED_MAX_DEPTH_EXCEEDED`。
 6. **深度写入与恢复**：
@@ -815,7 +1228,7 @@ System Console 作为首个真实 UI 消费端落地，后续第三方容器 App
 
 - `session.status === "active" || session.status === "detached"`；
 - 会话持有 `"embed-session"` 权限或 `"session.embed"` 能力；
-- `effectiveEmbedDepth(session) < maxEmbedDepth`。
+- `effectiveEmbedDepth(session) < limits.maxEmbedDepth`。
 
 因此，所有深度 ≥ 1 的子 App 资产即便被恶意代码手动插入
 `<iframe>`，浏览器也会在渲染前就被响应头
@@ -828,6 +1241,51 @@ System Console 作为首个真实 UI 消费端落地，后续第三方容器 App
 `manager.verifyEmbedToken(sessionId, token)` 重新核对对应 `EmbedAttachment`
 仍处于活跃态、父子会话均未关闭且深度/环路不变量成立；任一条件不满足直接返回
 `403 Forbidden`（错误码 `EMBED_NESTING_FORBIDDEN` 或 `EMBED_REVOKED`）。
+
+#### 6.3 统一配额与超时限制配置（`EmbedLimitsConfig`）
+
+为消除散落的魔法常量与可选配置项，`EmbedSessionManager` 与
+`<EmbeddedSessionFrame>` 共用全必填的规范配置 `EmbedLimitsConfig`，边界处经
+`resolveEmbedLimitsConfig` 一次性展开默认值：
+
+```ts
+export interface EmbedLimitsConfig {
+  /** 最大嵌入嵌套深度（默认 1） */
+  readonly maxEmbedDepth: number;
+  /** 单父会话同时允许的最大活跃嵌入数（默认 4） */
+  readonly maxEmbedsPerParent: number;
+  /** 临时子会话卸载后的宽限回收时间（ms，默认 1_500） */
+  readonly ephemeralCleanupGraceMs: number;
+  /** Surface A 静态帧加载超时（ms，默认 3_000） */
+  readonly httpMountTimeoutMs: number;
+  /** MCP Apps ui/initialize 握手超时（ms，默认 8_000） */
+  readonly initHandshakeTimeoutMs: number;
+  /** embed_events 长轮询默认超时（ms，默认 20_000） */
+  readonly eventPollTimeoutMs: number;
+  /** 单 embedId 离散控制事件队列上限（默认 32） */
+  readonly maxDiscreteEventsPerEmbed: number;
+  /** Surface B 作用域 embedToken 滑动过期时间（ms，默认 900_000 = 15 分钟） */
+  readonly surfaceTokenTtlMs: number;
+  /** 自适应高度硬封顶上限（px，默认 8_192） */
+  readonly maxAutoHeightPx: number;
+}
+
+export const DEFAULT_EMBED_LIMITS_CONFIG: EmbedLimitsConfig = {
+  maxEmbedDepth: 1,
+  maxEmbedsPerParent: 4,
+  ephemeralCleanupGraceMs: 1_500,
+  httpMountTimeoutMs: 3_000,
+  initHandshakeTimeoutMs: 8_000,
+  eventPollTimeoutMs: 20_000,
+  maxDiscreteEventsPerEmbed: 32,
+  surfaceTokenTtlMs: 900_000,
+  maxAutoHeightPx: 8_192,
+};
+
+export declare function resolveEmbedLimitsConfig(
+  input?: Partial<EmbedLimitsConfig>,
+): EmbedLimitsConfig;
+```
 
 ---
 
@@ -855,8 +1313,9 @@ Sessions 详情抽屉** 与 **Files / Bundles 详情面板（`FileInspector`）*
    - 明确展示模式徽章：`已附着 · 关闭面板不终止原会话`；
    - 实时展示从 `console_embed_events` 接收的 `status`、`dirty`（`Unsaved`
      标签）与最新 `confirmedCid`；
-   - 提供显式工具按钮：「刷新」、「独立窗口打开」（打开
-     `handle.webUrl`）与「全屏展开」（切换 `displayMode: "fullscreen"`）。
+   - 提供显式工具按钮：「刷新」、「独立窗口打开」（当
+     `handle.uiKind !== "none"` 时打开 `handle.webUrl`）与「全屏展开」（切换
+     `displayMode: "fullscreen"`）。
 4. **多视口实时同步**：外部 Agent（`session_call`）或独立浏览器标签页修改该 Session 时，`console_embed_events`
    推送最新 `SessionStateEvent`，一方面更新抽屉头部的 `dirty` / `confirmedCid` /
    `checkpoints`，另一方面将同步通知送入子 iframe，使嵌入式视图实时反映外部变化。
@@ -909,66 +1368,156 @@ Sessions 详情抽屉** 与 **Files / Bundles 详情面板（`FileInspector`）*
 事件与分段超时计时器精确区分「宿主 CSP 阻断」与「加载/握手超时」，并在单文件视图可用时优先自动降级为
 `srcdoc`，否则呈现清晰的降级提示与 Daemon Web UI 引导。
 
-#### 8.2 诊断状态机与证据分级
+#### 8.2 诊断状态机、类型定义与证据分级
 
-`<EmbeddedSessionFrame>` 在挂载
-`frameUrl`（`http://127.0.0.1:<port>/ui/r/...`）时运行以下确定性状态机：
+`<EmbeddedSessionFrame>` 与 `createEmbeddedSessionHostBridge`
+使用严格可辨识联合 `EmbeddedSessionFrameState`
+建模整个挂载与降级生命周期（零可选字段包）：
+
+```ts
+export type EmbedDegradedReason =
+  | {
+      readonly kind: "blocked-by-host-csp";
+      readonly violatedDirective: string;
+      readonly blockedUri: string;
+    }
+  | {
+      readonly kind: "mount-timeout";
+      readonly elapsedMs: number;
+    }
+  | {
+      readonly kind: "init-timeout";
+      readonly elapsedMs: number;
+    }
+  | {
+      readonly kind: "web-app-only";
+      readonly webUrl: string;
+    }
+  | {
+      readonly kind: "no-ui";
+    }
+  | {
+      readonly kind: "child-crashed";
+      readonly status: SessionStatus;
+      readonly reason: SessionStatusReason | null;
+    };
+
+export type EmbeddedSessionFrameState =
+  | {
+      readonly phase: "opening";
+      readonly generation: number;
+    }
+  | {
+      readonly phase: "mounting-http";
+      readonly generation: number;
+      readonly handle: EmbedMcpAppSessionHandle;
+      readonly frameUrl: string;
+    }
+  | {
+      readonly phase: "mounting-srcdoc";
+      readonly generation: number;
+      readonly handle: EmbedMcpAppSessionHandle;
+      readonly fallbackFrom:
+        "srcdoc-only" | "blocked-by-host-csp" | "mount-timeout";
+    }
+  | {
+      readonly phase: "initializing";
+      readonly generation: number;
+      readonly handle: EmbedMcpAppSessionHandle;
+      readonly mountKind: "http-assets" | "srcdoc";
+    }
+  | {
+      readonly phase: "ready";
+      readonly generation: number;
+      readonly handle: EmbedMcpAppSessionHandle;
+      readonly mountKind: "http-assets" | "srcdoc";
+      readonly appliedHeightPx: number;
+    }
+  | {
+      readonly phase: "degraded";
+      readonly generation: number;
+      readonly handle: EmbedSessionHandle;
+      readonly reason: EmbedDegradedReason;
+    }
+  | {
+      readonly phase: "error";
+      readonly generation: number;
+      readonly code: EmbedErrorCode;
+      readonly message: string;
+      readonly handle: EmbedSessionHandle | null;
+    };
+```
+
+基于 `handle.uiKind` 与 `handle.mountSource` 的确定性状态转移如下：
 
 ```text
   [opening] (调用 embed_open)
       │
       ▼ 成功拿到 handle
-  ┌───┴────────────────────────────────────────┐
-  │ uiKind !== "mcp-app" 或 frameUrl === null  │
-  │   • singleFileFallbackAvailable === true ──┼──▶ [mounting-srcdoc]
-  │   • 否则 ──────────────────────────────────┼──▶ [unsupported / fallback-web]
-  └────────────────────────────────────────────┘
-      │ frameUrl 存在
+  ┌───┴───────────────────────────────────────────────────────────────┐
+  │ handle.uiKind === "web-app"                                       │
+  │   ──▶ [degraded({ kind: "web-app-only", webUrl: handle.webUrl })] │
+  │ handle.uiKind === "none"                                          │
+  │   ──▶ [degraded({ kind: "no-ui" })]                               │
+  │ handle.uiKind === "mcp-app" && handle.mountSource.kind === "srcdoc-only"
+  │   ──▶ [mounting-srcdoc(fallbackFrom = "srcdoc-only")]             │
+  └───────────────────────────────────────────────────────────────────┘
+      │ handle.uiKind === "mcp-app" && handle.mountSource.kind === "http-assets"
       ▼
-  [mounting-http]  (启动 httpMountTimer = 3,000 ms；注册 securitypolicyviolation 监听)
+  [mounting-http]  (启动 httpMountTimer = limits.httpMountTimeoutMs；监听 securitypolicyviolation)
       │
       ├── 收到 securitypolicyviolation 且匹配 (frame-src | child-src | default-src)
-      │   且 blockedURI 命中 frameUrl 或 127.0.0.1/localhost
-      │     ──▶ 记录诊断原因 diagnostic = "blocked-by-host-csp"
-      │         • 若 singleFileFallbackAvailable === true ──▶ 自动切至 [mounting-srcdoc]
-      │         • 若 singleFileFallbackAvailable === false ──▶ [degraded(blocked-by-host-csp)]
+      │   且 blockedURI 命中 mountSource.frameUrl 或 127.0.0.1/localhost
+      │     ──▶ 捕获 blocked-by-host-csp 证据
+      │         • 若 mountSource.singleFileFallbackAvailable === true
+      │             ──▶ 自动切至 [mounting-srcdoc(fallbackFrom = "blocked-by-host-csp")]
+      │         • 若 mountSource.singleFileFallbackAvailable === false
+      │             ──▶ [degraded({ kind: "blocked-by-host-csp", violatedDirective, blockedUri })]
       │
       ├── iframe 触发 load 或收到首个来自子 iframe 的 JSON-RPC 消息
-      │     ──▶ 清除 httpMountTimer，进入 [initializing] (启动 initTimer = 8,000 ms)
+      │     ──▶ 清除 httpMountTimer，进入 [initializing(mountKind = "http-assets")]
+      │         (启动 initTimer = limits.initHandshakeTimeoutMs)
       │           • 收到 ui/initialize + 完成响应 ──▶ 清除 initTimer，进入 [ready]
-      │           • initTimer 到期 ──▶ [degraded(init-timeout)]
+      │           • initTimer 到期 ──▶ [degraded({ kind: "init-timeout", elapsedMs })]
       │
-      └── httpMountTimer (3,000 ms) 到期且未观察到 CSP 违规事件
-            ──▶ 记录诊断原因 diagnostic = "mount-timeout"
+      └── httpMountTimer 到期且未观察到 CSP 违规事件
+            ──▶ 捕获 mount-timeout 证据
                 （严禁在无 CSP 违规证据时武断声称「被宿主 CSP 拦截」！）
-                • 若 singleFileFallbackAvailable === true ──▶ 尝试 [mounting-srcdoc]
-                • 若 singleFileFallbackAvailable === false ──▶ [degraded(mount-timeout)]
+                • 若 mountSource.singleFileFallbackAvailable === true
+                    ──▶ 尝试 [mounting-srcdoc(fallbackFrom = "mount-timeout")]
+                • 若 mountSource.singleFileFallbackAvailable === false
+                    ──▶ [degraded({ kind: "mount-timeout", elapsedMs })]
 ```
 
 #### 8.3 单文件 `srcdoc` 自动回退路径
 
-- 判定 `singleFileFallbackAvailable`（在 `EmbedSessionManager.openEmbed`
-  中计算）：仅当目标视图存在自包含单文件 HTML（即
-  `fetchViewHtml(sessionId, viewUri)` 成功且未依赖多文件 `/ui/r/`
-  相对子资源，或无多文件 `assetsBundleCid`）时为
-  `true`；多文件 Bundle（如包含相对路径 `./assets/*.js` 的 React/Vite 应用）为
-  `false`。
+- 判定 `handle.mountSource`（在 `EmbedSessionManager.openEmbed`
+  中针对 `uiKind === "mcp-app"` 计算）：
+  - 当子视图拥有多文件静态资产包时，构造
+    `{ kind: "http-assets", frameUrl, singleFileFallbackAvailable }`，其中仅当目标视图同时存在自包含单文件 HTML（即
+    `fetchViewHtml(sessionId, viewUri)` 成功且未依赖多文件 `/ui/r/`
+    相对子资源）时 `singleFileFallbackAvailable` 为 `true`（多文件 React/Vite
+    应用为 `false`）；
+  - 当子视图无多文件 `assetsBundleCid`、仅提供单文件 HTML 时，构造
+    `{ kind: "srcdoc-only" }`，直接进入 `mounting-srcdoc`。
 - 回退执行：前端调用 `embed_fetch_html({ embedId })`（Surface
   A 经父通道获取完整单文件 HTML 并已注入最小化内联 CSP），将子 iframe 清理 `src`
-  后写入 `srcdoc`，并复用同一 `createEmbeddedSessionHostBridge` 完成
-  `ui/initialize` 与后续全部 RPC 桥接。
+  后写入 `srcdoc`，进入 `initializing(mountKind = "srcdoc")`，并复用同一
+  `createEmbeddedSessionHostBridge` 完成 `ui/initialize` 与后续全部 RPC 桥接。
 
 #### 8.4 降级卡片 UI 与用户引导规范
 
 当无法在当前宿主内完成内联渲染时，`<EmbeddedSessionFrame>`
-渲染统一的局部降级卡片（不破坏父 App 页面）：
+按 `EmbedDegradedReason["kind"]` 渲染统一的局部降级卡片（不破坏父 App 页面）：
 
-| 诊断码                | 展示文案要点                                                                                             | 提供操作                                                    |
-| --------------------- | -------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------- |
-| `blocked-by-host-csp` | 明确提示「当前 MCP 宿主的安全策略阻止加载本地多文件应用帧（`127.0.0.1`），请前往 Daemon Web UI 打开」。  | 「在 Daemon Web UI 中打开」（`handle.webUrl`）+「复制链接」 |
-| `mount-timeout`       | 客观提示「应用视图在 3 秒内未完成加载（可能受宿主网络限制或应用启动较慢）」，**不**声称必然为 CSP 拦截。 | 「重试嵌入」+「在 Daemon Web UI 中打开」+「复制链接」       |
-| `init-timeout`        | 提示「应用静态资源已加载，但未在 8 秒内完成 MCP Apps 协议握手」。                                        | 「重试嵌入」+「在 Daemon Web UI 中打开」                    |
-| `child-crashed`       | 提示「子应用进程已异常退出（附 `reason.code` / `exitCode`）」。                                          | 「重新打开」（仅 target 模式）+「查看日志」（Console 内）   |
+| 诊断码（`reason.kind`） | 展示文案要点                                                                                             | 提供操作                                                    |
+| ----------------------- | -------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------- |
+| `blocked-by-host-csp`   | 明确提示「当前 MCP 宿主的安全策略阻止加载本地多文件应用帧（`127.0.0.1`），请前往 Daemon Web UI 打开」。  | 「在 Daemon Web UI 中打开」（`handle.webUrl`）+「复制链接」 |
+| `mount-timeout`         | 客观提示「应用视图在 3 秒内未完成加载（可能受宿主网络限制或应用启动较慢）」，**不**声称必然为 CSP 拦截。 | 「重试嵌入」+「在 Daemon Web UI 中打开」+「复制链接」       |
+| `init-timeout`          | 提示「应用静态资源已加载，但未在 8 秒内完成 MCP Apps 协议握手」。                                        | 「重试嵌入」+「在 Daemon Web UI 中打开」                    |
+| `web-app-only`          | 提示「该应用使用独立 Web App 协议，请在新窗口打开完整视图」。                                            | 「在 Daemon Web UI 中打开」（`reason.webUrl`）+「复制链接」 |
+| `no-ui`                 | 提示「该 Session 为无界面后台/工具应用，无可视化 UI」。                                                  | 「查看工具与日志」（Console 内）                            |
+| `child-crashed`         | 提示「子应用进程已异常退出（附 `reason.code` / `exitCode`）」。                                          | 「重新打开」（仅 target 模式）+「查看日志」（Console 内）   |
 
 > **关键约束**：绝不读取或匹配
 > `hostInfo.name`（如硬编码判断某款 IDE/桌面客户端名称）来预判是否降级；一切降级决策均以实测的
@@ -978,15 +1527,15 @@ Sessions 详情抽屉** 与 **Files / Bundles 详情面板（`FileInspector`）*
 
 ## 实现文件改动清单（供 `implementation` 阶段对齐）
 
-| 模块 / 文件                                                                                     | 改动类型  | 核心职责                                                                                                                                                                        |
-| ----------------------------------------------------------------------------------------------- | --------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `apps/cli/src/daemon-embed-session.ts`                                                          | 新建      | `EmbedSessionManager`、统一契约、错误码、环路/深度图校验、单作用域 `embedToken` 管理                                                                                            |
-| `apps/cli/src/daemon-session-registry.ts`                                                       | 修改      | `InternalSession` 扩展（`embeddedViewports`、`childEmbedIds`、`ephemeralOwnerSessionId`、`embedDepth`）、空闲计时器适配、外部升级钩子、宽限回收、`isEmbedCapableAssetBundleCid` |
-| `apps/cli/src/daemon-static-assets.ts`                                                          | 修改      | `buildStaticAssetCsp` 按 `isEmbedCapableAssetBundleCid` 精确放行 `frame-src ${origin}/ui/r/` 及缓存头调整                                                                       |
-| `apps/cli/src/daemon-browser-host.ts`                                                           | 修改      | Surface B 路由 `GET /ui/sessions/:id/embed`、`.../embed/events`、`.../embed/rpc` 与无 Chrome 壳模板                                                                             |
-| `apps/cli/src/system-console.ts`                                                                | 修改      | `ConsolePermission` 增加 `"embed-session"`，对接 `EmbedSessionManager`                                                                                                          |
-| `apps/cli/src/ipc.ts` & `apps/cli/src/daemon-api.ts`                                            | 修改      | `ContextConsoleHandlers` 扩展 embed 方法；注册 `"ipab.embed/v1"` KernelChannel（`requiredCapability: "session.embed"`）                                                         |
-| `packages/mcp-apps-sdk/src/view.ts` & `embedded-session-host.ts`                                | 修改/新建 | 增量扩展 `McpAppHostContext`；导出 `createEmbeddedSessionHostBridge` 及相关类型                                                                                                 |
-| `bundles/system-console/src/server/host.ts` & `app.ts`                                          | 修改      | `SystemConsoleHostPort` 与 5 个 `console_embed_*` App-Only 工具                                                                                                                 |
-| `bundles/system-console/src/shared/EmbeddedSessionFrame.tsx`                                    | 新建      | 统一嵌入式渲染组件（控制参数、防震荡自适应高度、CSP/超时降级、脏编辑关闭确认）                                                                                                  |
-| `bundles/system-console/src/shared/ConsoleApp.tsx`、`FileExplorerView.tsx`、`FileInspector.tsx` | 修改      | Active Sessions 详情抽屉与 Bundle 详情面板接入 `<EmbeddedSessionFrame>`                                                                                                         |
+| 模块 / 文件                                                                                     | 改动类型  | 核心职责                                                                                                                                                                                                                                                    |
+| ----------------------------------------------------------------------------------------------- | --------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `apps/cli/src/daemon-embed-session.ts`                                                          | 新建      | `EmbedSessionManager`、全必填规范契约与 `Partial` 边界规范化函数（`normalizeEmbedSessionOpenRequest`、`resolveEmbedDetachRequest`、`resolveEmbedEventsRequest`、`resolveEmbedLimitsConfig`）、错误码、环路/深度校验、单作用域 `EmbedSurfaceTokenState` 管理 |
+| `apps/cli/src/daemon-session-registry.ts`                                                       | 修改      | `InternalSession` 扩展（`embeddedViewports`、`childEmbedIds`、`ephemeralLifecycle: EphemeralSessionLifecycle`、`embedDepth`）、空闲计时器适配、外部升级钩子、宽限回收、`isEmbedCapableAssetBundleCid`                                                       |
+| `apps/cli/src/daemon-static-assets.ts`                                                          | 修改      | `StaticAssetCspPolicy`、`resolveStaticAssetCspPolicy`、`buildStaticAssetCsp` 按 `isEmbedCapableAssetBundleCid` 精确放行 `frame-src ${origin}/ui/r/` 及缓存头调整                                                                                            |
+| `apps/cli/src/daemon-browser-host.ts`                                                           | 修改      | Surface B 路由 `GET /ui/sessions/:id/embed`、`.../embed/events`、`.../embed/rpc`、`ipab:embed/v1` 严格消息信封与无 Chrome 壳模板                                                                                                                            |
+| `apps/cli/src/system-console.ts`                                                                | 修改      | `ConsolePermission` 增加 `"embed-session"`，对接 `EmbedSessionManager`                                                                                                                                                                                      |
+| `apps/cli/src/ipc.ts` & `apps/cli/src/daemon-api.ts`                                            | 修改      | `ContextConsoleHandlers` 扩展 embed 方法；注册 `"ipab.embed/v1"` KernelChannel（`requiredCapability: "session.embed"`）                                                                                                                                     |
+| `packages/mcp-apps-sdk/src/view.ts` & `embedded-session-host.ts`                                | 修改/新建 | 增量扩展 `McpAppHostContext`；导出 `EmbedControlParams` / `resolveEmbedControlParams` / `EmbeddedHostContextPayload` / `EmbeddedSessionFrameState` / `createEmbeddedSessionHostBridge`                                                                      |
+| `bundles/system-console/src/server/host.ts` & `app.ts`                                          | 修改      | `SystemConsoleHostPort` 与 5 个 `console_embed_*` App-Only 工具                                                                                                                                                                                             |
+| `bundles/system-console/src/shared/EmbeddedSessionFrame.tsx`                                    | 新建      | 统一嵌入式渲染组件（基于 `EmbeddedSessionFrameState`、防震荡自适应高度、CSP/超时降级、脏编辑关闭确认）                                                                                                                                                      |
+| `bundles/system-console/src/shared/ConsoleApp.tsx`、`FileExplorerView.tsx`、`FileInspector.tsx` | 修改      | Active Sessions 详情抽屉与 Bundle 详情面板接入 `<EmbeddedSessionFrame>`                                                                                                                                                                                     |

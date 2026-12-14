@@ -75,10 +75,11 @@
      `fs_stat`/`fs_get` 的可选 `cardPreview`、支持 Remote Hub `hub-cache`
      预览与缩略图解析；
    - `apps/cli/src/system-console.ts`、`system-console-fs.ts`：`ConsoleFsEntry`
-     内联 `cardPreview` 并注册会话缩略图授权；浏览 Bundle 内部目录时基于
-     `.bundle.yaml` 动态隐藏
-     `{".bundle.yaml", manifest.type, manifest.preview?}`，不硬编码
-     `.bundle-preview.yaml`。
+     内联 `cardPreview` 并注册会话缩略图授权；迭代提交 `a75d68fa` 移除了
+     `readBundleHiddenInternalPaths` 与 `hiddenInternalPaths` 过滤逻辑，使进入
+     Bundle 内部目录（`isInsideBundle`）时透明展示
+     `.bundle.yaml`、`manifest.type`、`manifest.preview`
+     等全部真实内部文件，不再为过滤隐藏文件额外读取 `.bundle.yaml`。
 
 ## 测试用例变更记录
 
@@ -115,9 +116,15 @@
   - `apps/cli/test/daemon-static-assets.test.ts`：更新并补充 `img-src` 放行
     `/ui/preview/thumbnail/`（含 `127.0.0.1` 与
     `localhost`）且其他 CSP 指令不变的断言。
+  - `apps/cli/test/card-preview.test.ts`、`apps/cli/test/system-console-fs.test.ts`、`apps/cli/test/system-console.test.ts`（commit
+    `a75d68fa`）：更新 `TC-C22` 及 `listV7ConsoleFs`/`fsLs` 内部目录断言，验证
+    `isInsideBundle` 时透明展示
+    `.bundle.yaml`、`manifest.type`、`manifest.preview` 及未引用
+    `.bundle-preview.yaml`
+    等全部真实内部文件，同时普通目录浏览仍按单卡片渲染且不隐式加载未引用文件。
 - **删除**：无。
 - **提交 commits**：`9977ae1d`、`3fcb76d8`、`f9775d25`、`75b238a1`、`3f8b8591`、`8b123f7b`（merge
-  `origin/main`）、`c4ca5fa9`、`f92fafc3`、`abff71f6`。
+  `origin/main`）、`c4ca5fa9`、`f92fafc3`、`abff71f6`、`a75d68fa`（Bundle 内部文件透明展示迭代）。
 
 ## 验证记录（验了哪些东西）
 
@@ -153,3 +160,10 @@
      warnings）；
    - `test-ci`（38/38 tasks，含 `@ipab/cli` 全部单测与 mock 测试及 `swarm-list`
      冷路径守卫）：PASS（退出码 0）。
+4. **迭代提交 `a75d68fa` 后真实本地验证**：
+   - 靶向单测
+     `pnpm exec vitest run --root apps/cli --config "$(pwd)/vitest.config.ts" test/card-preview.test.ts test/system-console-fs.test.ts test/system-console.test.ts`：3/3 文件、58/58 用例 PASS（退出码 0）。
+   - 根仓全量门禁 `pnpm check`（含
+     `format-check`、`build`、`lint-package`、`typecheck`、`lint`、`test-ci`）：38/38
+     Turbo 任务 PASS，其中 `@ipab/cli:test-ci` 78 passed | 14 skipped（92
+     files）、786 passed | 412 skipped（1198 tests），退出码 0。

@@ -44,9 +44,18 @@ import {
   type ConsoleFsStatResponse,
   type ConsoleGrant,
   type ConsoleProfileResponse,
+  type RunsResponse,
+  type SessionDetailResponse,
   type SwarmsResponse,
   type SystemConsolePorts,
 } from "../src/system-console.js";
+import {
+  formatLaunchArgsPreview,
+  LOCAL_BUNDLE_META_CACHE_MAX_ENTRIES,
+  LOCAL_BUNDLE_META_MISSING_TTL_MS,
+  LocalBundleMetaResolver,
+  redactLaunchArgs,
+} from "../src/system-console-sessions.js";
 import {
   listV7ConsoleFs,
   searchLegacyConsoleFs,
@@ -78,6 +87,10 @@ function sampleSession(
     origin: "daemon",
     status: "active",
     target: "cid-target",
+    swarm: null,
+    confirmedCid: null,
+    pendingDraft: null,
+    targetBaseCid: null,
     bundleCid: "cid-input",
     appCid: "cid-editor",
     runId: "run-editor-1",
@@ -4597,6 +4610,813 @@ describe(
           code: "CONSOLE_FORBIDDEN",
         });
       }
+    });
+  },
+);
+
+describe(
+  "US-04 System Console session overview host contracts (TC-01 to TC-04)",
+  { tags: ["unit"] },
+  () => {
+    it("TC-01: resolves local bundle metadata strictly offline with bounded LRU cache and missing-block TTL", async () => {
+      const dir = await mkdtemp(join(tmpdir(), "ipab-us04-tc01-"));
+      const store = new IpfsStore({ dataDir: dir });
+      try {
+        const cCid = await fakeCid("console-us04-tc01");
+        const builtinEditorCid = await fakeCid("builtin-editor-app");
+        const builtinSchemaCid = await fakeCid("builtin-editor-schema");
+        const indexFile = await putRawFile(store, "# Q4 Document\n");
+        const entryExtra = [
+          { name: "index.md", cid: indexFile.cid, tsize: indexFile.tsize },
+        ];
+
+        const inputBundle = await putTestBundle(store, {
+          title: "Q4 规划文档",
+          description: "2026 Q4 规划",
+          extraEntries: entryExtra,
+        });
+        const outputBundle = await putTestBundle(store, {
+          title: "Q4 规划文档（已更新）",
+          description: "更新后版本",
+          extraEntries: entryExtra,
+        });
+        const execAppBundle = await putTestBundle(store, {
+          title: "文档构建工具",
+          description: "CLI 构建工具",
+          extraEntries: entryExtra,
+        });
+        const candidateBundle = await putTestBundle(store, {
+          title: "候选输出草稿",
+          description: "候选版本",
+          extraEntries: entryExtra,
+        });
+        const corruptedBundle = await putTestBundle(store, {
+          title: "损坏清单",
+          description: "缺少 manifest 块",
+          omitManifestBlock: true,
+          extraEntries: entryExtra,
+        });
+        const missingAppCid = await fakeCid("missing-app-block");
+        const initiallyMissingOutputBundle = await putTestBundle(store, {
+          title: "延迟导入的成果",
+          description: "稍后导入本机",
+          extraEntries: entryExtra,
+        });
+        const initiallyMissingOutCid = initiallyMissingOutputBundle.cid
+          .toV1()
+          .toString();
+
+        // Hide the initially missing output root block until step 3.
+        let revealMissingOutput = false;
+        const getLocalBlockCalls: string[] = [];
+        const probeHub = vi.fn(() => {
+          throw new Error("Network probe must never be invoked during runs!");
+        });
+
+        const nowRef = { value: Date.parse("2026-12-14T10:00:00.000Z") };
+        const grant = createConsoleGrant({
+          runId: "run-console-1",
+          appCid: cCid,
+          currentBuiltinConsoleCid: cCid,
+          generation: "gen-1",
+        })!;
+        const signal = new AbortController().signal;
+
+        const { host } = makeMockHost(
+          {
+            currentBuiltinConsoleCid: () => cCid,
+            probeHub,
+            builtinApps: () => [
+              {
+                name: "editor",
+                uri: "builtin://editor",
+                cid: builtinEditorCid,
+                owner: "builtin://editor",
+                title: "内置文档编辑器",
+                schemaCid: builtinSchemaCid,
+              },
+            ],
+            getLocalBlock: async (cid, opts) => {
+              getLocalBlockCalls.push(cid);
+              if (!revealMissingOutput && cid === initiallyMissingOutCid) {
+                throw new Error("Block not found locally");
+              }
+              return store.block.get(cid, opts);
+            },
+          },
+          {
+            nowRef,
+            activeRuns: [
+              {
+                id: "run-open-1",
+                origin: "open",
+                appCid: builtinEditorCid,
+                inputCid: inputBundle.cid.toV1().toString(),
+                startedAt: "2026-12-14T10:00:00.000Z",
+                phase: "running",
+                pid: 1001,
+                historyEnabled: true,
+                retainEnabled: true,
+                logEnabled: true,
+                historyWriteError: null,
+                argv: [],
+                openTarget: null,
+              },
+              {
+                id: "run-exec-1",
+                origin: "exec",
+                appCid: execAppBundle.cid.toV1().toString(),
+                inputCid: null,
+                startedAt: "2026-12-14T09:59:00.000Z",
+                phase: "running",
+                pid: 1002,
+                historyEnabled: true,
+                retainEnabled: false,
+                logEnabled: true,
+                historyWriteError: null,
+                argv: ["--input", "report.md"],
+                openTarget: null,
+              },
+            ],
+            sessions: [
+              sampleSession({
+                sessionId: "sess-open-1",
+                runId: "run-open-1",
+                appCid: builtinEditorCid,
+                bundleCid: inputBundle.cid.toV1().toString(),
+                outputCid: outputBundle.cid.toV1().toString(),
+                candidateOutputCid: candidateBundle.cid.toV1().toString(),
+                sdkMetadata: {
+                  sequence: 1,
+                  revision: 2,
+                  status: "open",
+                  inputCid: inputBundle.cid.toV1().toString(),
+                  lastSavedRevision: 1,
+                  dirty: false,
+                  changedFromInput: true,
+                  outcomeStatus: null,
+                  receivedAt: "2026-12-14T10:00:05.000Z",
+                },
+              }),
+            ],
+            history: [
+              {
+                id: "run-missing-1",
+                origin: "open",
+                appCid: missingAppCid,
+                argv: [],
+                startedAt: "2026-12-14T09:50:00.000Z",
+                endedAt: "2026-12-14T09:55:00.000Z",
+                status: "succeeded",
+                outputCid: initiallyMissingOutCid,
+                appExitCode: 0,
+                error: null,
+                log: "complete",
+                retention: { owned: false, state: "none" },
+              },
+              {
+                id: "run-corrupt-1",
+                origin: "exec",
+                appCid: corruptedBundle.cid.toV1().toString(),
+                argv: [],
+                startedAt: "2026-12-14T09:40:00.000Z",
+                endedAt: "2026-12-14T09:45:00.000Z",
+                status: "succeeded",
+                outputCid: null,
+                appExitCode: 0,
+                error: null,
+                log: "complete",
+                retention: { owned: false, state: "none" },
+              },
+            ],
+          },
+        );
+
+        // 1. Initial query
+        const res1 = (await host.query(
+          grant,
+          { kind: "runs", scope: "all" },
+          signal,
+        )) as RunsResponse;
+
+        const openEntry = res1.items.find((e) => e.runId === "run-open-1")!;
+        expect(openEntry.appTitle).toBe("内置文档编辑器");
+        expect(openEntry.contentTitle).toBe("Q4 规划文档");
+        expect(openEntry.outputTitle).toBe("Q4 规划文档（已更新）");
+        expect(openEntry.outputAvailable).toBe(true);
+        expect(openEntry.candidateOutputTitle).toBe("候选输出草稿");
+        expect(openEntry.candidateOutputAvailable).toBe(true);
+
+        const execEntry = res1.items.find((e) => e.runId === "run-exec-1")!;
+        expect(execEntry.appTitle).toBe("文档构建工具");
+        expect(execEntry.contentTitle).toBeNull();
+
+        const missingEntry = res1.items.find(
+          (e) => e.runId === "run-missing-1",
+        )!;
+        expect(missingEntry.appTitle).toBeNull();
+        expect(missingEntry.outputTitle).toBeNull();
+        expect(missingEntry.outputAvailable).toBe(false);
+
+        const corruptEntry = res1.items.find(
+          (e) => e.runId === "run-corrupt-1",
+        )!;
+        expect(corruptEntry.appTitle).toBeNull();
+
+        expect(probeHub).not.toHaveBeenCalled();
+
+        // 2. Immediate repeat query hits LRU cache for both hits and TTL-cached misses
+        const callsAfterFirst = getLocalBlockCalls.length;
+        await host.query(grant, { kind: "runs", scope: "all" }, signal);
+        expect(getLocalBlockCalls.length).toBe(callsAfterFirst);
+
+        // 3. Advance clock past 60_000 ms TTL and reveal missing output block
+        nowRef.value += LOCAL_BUNDLE_META_MISSING_TTL_MS + 1;
+        revealMissingOutput = true;
+        const res3 = (await host.query(
+          grant,
+          { kind: "runs", scope: "all" },
+          signal,
+        )) as RunsResponse;
+        const recovered = res3.items.find((e) => e.runId === "run-missing-1")!;
+        expect(recovered.outputAvailable).toBe(true);
+        expect(recovered.outputTitle).toBe("延迟导入的成果");
+        expect(probeHub).not.toHaveBeenCalled();
+
+        // 4. Verify bounded LRU capacity <= 256
+        const resolver = new LocalBundleMetaResolver({
+          getLocalBlock: () => Promise.reject(new Error("missing")),
+          now: () => nowRef.value,
+        });
+        const manyCids: string[] = [];
+        for (let i = 0; i < LOCAL_BUNDLE_META_CACHE_MAX_ENTRIES + 20; i++) {
+          manyCids.push(await fakeCid(`lru-cap-${i}`));
+        }
+        await resolver.resolveMany(manyCids, signal);
+        expect(resolver.size).toBeLessThanOrEqual(
+          LOCAL_BUNDLE_META_CACHE_MAX_ENTRIES,
+        );
+      } finally {
+        await store.close();
+        await rm(dir, { recursive: true, force: true });
+      }
+    });
+
+    it("TC-02: redacts all sensitive launch arg patterns and distinguishes empty args from unrecorded args", async () => {
+      const longSensitiveToken = `prefix-token-${"x".repeat(2100)}`;
+      const knownSecrets = ["MY_DAEMON_SECRET_999"];
+      const rawArgv = [
+        "--token",
+        "tok_live_123",
+        "--api-key",
+        "sk-abc",
+        "--password",
+        "p@ss",
+        "-p",
+        "secret-p",
+        "--cookie",
+        "sid=xyz",
+        "--passphrase",
+        "phrase1",
+        "--private-key",
+        "pem-body",
+        "--api-key=sk-inline",
+        "API_TOKEN=env-secret",
+        "--auth:custom-secret",
+        "--cookie=a=1",
+        "--header",
+        "Authorization: Bearer eyJhbGciOi...",
+        "https://alice:s3cr3t@example.com/repo",
+        "https://ghp_tokenonly@github.com/org/repo",
+        "prefix-MY_DAEMON_SECRET_999-suffix",
+        longSensitiveToken,
+        "--output",
+        "my report 2026.md",
+        "--token",
+        "--",
+        "literal-arg",
+      ];
+
+      const redacted = redactLaunchArgs(rawArgv, knownSecrets);
+      expect(redacted).toEqual([
+        "--token",
+        "[REDACTED]",
+        "--api-key",
+        "[REDACTED]",
+        "--password",
+        "[REDACTED]",
+        "-p",
+        "[REDACTED]",
+        "--cookie",
+        "[REDACTED]",
+        "--passphrase",
+        "[REDACTED]",
+        "--private-key",
+        "[REDACTED]",
+        "--api-key=[REDACTED]",
+        "API_TOKEN=[REDACTED]",
+        "--auth:[REDACTED]",
+        "--cookie=[REDACTED]",
+        "--header",
+        "Authorization: Bearer [REDACTED]",
+        "https://[REDACTED]@example.com/repo",
+        "https://[REDACTED]@github.com/org/repo",
+        "prefix-[REDACTED]-suffix",
+        "[REDACTED_LONG_SENSITIVE_LINE]",
+        "--output",
+        "my report 2026.md",
+        "--token",
+        "--",
+        "literal-arg",
+      ]);
+
+      const preview = formatLaunchArgsPreview(redacted);
+      expect(preview).toContain('--output "my report 2026.md"');
+      for (const secret of [
+        "tok_live_123",
+        "sk-abc",
+        "p@ss",
+        "secret-p",
+        "sid=xyz",
+        "phrase1",
+        "pem-body",
+        "sk-inline",
+        "env-secret",
+        "custom-secret",
+        "eyJhbGciOi...",
+        "s3cr3t",
+        "ghp_tokenonly",
+        "MY_DAEMON_SECRET_999",
+      ]) {
+        expect(redacted.join(" ")).not.toContain(secret);
+        expect(preview).not.toContain(secret);
+      }
+
+      // Host query distinguishing [] vs null vs redacted args
+      const cCid = await fakeCid("console-us04-tc02");
+      const grant = createConsoleGrant({
+        runId: "run-console-1",
+        appCid: cCid,
+        currentBuiltinConsoleCid: cCid,
+        generation: "gen-1",
+      })!;
+      const signal = new AbortController().signal;
+
+      const { host } = makeMockHost(
+        {
+          currentBuiltinConsoleCid: () => cCid,
+          knownSecrets: () => knownSecrets,
+        },
+        {
+          activeRuns: [
+            {
+              id: "run-empty-args",
+              origin: "exec",
+              appCid: cCid,
+              inputCid: null,
+              startedAt: "2026-12-14T10:02:00.000Z",
+              phase: "running",
+              pid: 2001,
+              historyEnabled: true,
+              retainEnabled: false,
+              logEnabled: true,
+              historyWriteError: null,
+              argv: [],
+              openTarget: null,
+            },
+            {
+              id: "run-secret-args",
+              origin: "exec",
+              appCid: cCid,
+              inputCid: null,
+              startedAt: "2026-12-14T10:01:00.000Z",
+              phase: "running",
+              pid: 2002,
+              historyEnabled: true,
+              retainEnabled: false,
+              logEnabled: true,
+              historyWriteError: null,
+              argv: [
+                "--token",
+                "tok_live_123",
+                "--output",
+                "my report 2026.md",
+              ],
+              openTarget: null,
+            },
+          ],
+          sessions: [
+            sampleSession({
+              sessionId: "sess-only-no-argv",
+              runId: null,
+              status: "active",
+            }),
+          ],
+        },
+      );
+
+      const res = (await host.query(
+        grant,
+        { kind: "runs", scope: "all" },
+        signal,
+      )) as RunsResponse;
+
+      const emptyEntry = res.items.find((e) => e.runId === "run-empty-args")!;
+      expect(emptyEntry.launchArgs).toEqual([]);
+      expect(emptyEntry.launchArgsText).toBe("");
+
+      const secretEntry = res.items.find((e) => e.runId === "run-secret-args")!;
+      expect(secretEntry.launchArgs).toEqual([
+        "--token",
+        "[REDACTED]",
+        "--output",
+        "my report 2026.md",
+      ]);
+      expect(secretEntry.launchArgsText).toBe(
+        '--token [REDACTED] --output "my report 2026.md"',
+      );
+      expect(secretEntry.launchArgsText).not.toContain("tok_live_123");
+
+      const sessOnly = res.items.find(
+        (e) => e.key === "session:sess-only-no-argv",
+      )!;
+      expect(sessOnly.launchArgs).toBeNull();
+      expect(sessOnly.launchArgsText).toBeNull();
+    });
+
+    it("TC-03: supports multi-scope queries, deduplication, finalizing supersede, sample counts, missing timestamp ordering, and pagination", async () => {
+      const cCid = await fakeCid("console-us04-tc03");
+      const grant = createConsoleGrant({
+        runId: "run-console-1",
+        appCid: cCid,
+        currentBuiltinConsoleCid: cCid,
+        generation: "gen-1",
+      })!;
+      const signal = new AbortController().signal;
+
+      const history: RunRecord[] = [
+        {
+          id: "run-fin-1",
+          origin: "open",
+          appCid: cCid,
+          argv: [],
+          startedAt: "2026-12-14T10:00:00.000Z",
+          endedAt: "2026-12-14T10:05:00.000Z",
+          status: "succeeded",
+          outputCid: "cid-fin-out",
+          appExitCode: 0,
+          error: null,
+          log: "complete",
+          retention: { owned: false, state: "retained" },
+        },
+        {
+          id: "run-hist-ok",
+          origin: "exec",
+          appCid: cCid,
+          argv: [],
+          startedAt: "2026-12-14T09:35:00.000Z",
+          endedAt: "2026-12-14T09:40:00.000Z",
+          status: "succeeded",
+          outputCid: null,
+          appExitCode: 0,
+          error: null,
+          log: "complete",
+          retention: { owned: false, state: "none" },
+        },
+        {
+          id: "run-hist-fail",
+          origin: "exec",
+          appCid: cCid,
+          argv: [],
+          startedAt: "2026-12-14T09:25:00.000Z",
+          endedAt: "2026-12-14T09:30:00.000Z",
+          status: "failed",
+          outputCid: null,
+          appExitCode: 1,
+          error: { phase: "run", code: "APP_FAILED", message: "boom" },
+          log: "complete",
+          retention: { owned: false, state: "none" },
+        },
+        {
+          id: "run-hist-older",
+          origin: "exec",
+          appCid: cCid,
+          argv: [],
+          startedAt: "2026-12-14T09:00:00.000Z",
+          endedAt: "2026-12-14T09:05:00.000Z",
+          status: "succeeded",
+          outputCid: null,
+          appExitCode: 0,
+          error: null,
+          log: "complete",
+          retention: { owned: false, state: "none" },
+        },
+      ];
+
+      const { host } = makeMockHost(
+        {
+          currentBuiltinConsoleCid: () => cCid,
+        },
+        {
+          activeRuns: [
+            {
+              id: "run-active-1",
+              origin: "open",
+              appCid: cCid,
+              inputCid: null,
+              startedAt: "2026-12-14T10:00:00.000Z",
+              phase: "running",
+              pid: 3001,
+              historyEnabled: true,
+              retainEnabled: true,
+              logEnabled: true,
+              historyWriteError: null,
+              argv: [],
+              openTarget: null,
+            },
+            {
+              id: "run-fin-1",
+              origin: "open",
+              appCid: cCid,
+              inputCid: null,
+              startedAt: "2026-12-14T10:00:00.000Z",
+              phase: "finalizing",
+              pid: 3002,
+              historyEnabled: true,
+              retainEnabled: true,
+              logEnabled: true,
+              historyWriteError: null,
+              argv: [],
+              openTarget: null,
+            },
+          ],
+          sessions: [
+            sampleSession({
+              sessionId: "sess-1",
+              runId: "run-active-1",
+              status: "active",
+              openedAt: "2026-12-14T10:00:00.000Z",
+            }),
+            sampleSession({
+              sessionId: "sess-disc",
+              runId: null,
+              status: "disconnected",
+              openedAt: "2026-12-14T09:50:00.000Z",
+            }),
+            sampleSession({
+              sessionId: "sess-no-ts",
+              runId: null,
+              status: "crashed",
+              openedAt: "",
+            }),
+          ],
+          history,
+        },
+      );
+
+      const allPage1 = (await host.query(
+        grant,
+        { kind: "runs", scope: "all", limit: 3 },
+        signal,
+      )) as RunsResponse;
+
+      // Deduplication & ordering: non-terminal first (desc, missing ts last), then terminal history (desc)
+      expect(allPage1.items.map((e) => e.key)).toEqual([
+        "run:run-active-1",
+        "session:sess-disc",
+        "session:sess-no-ts",
+        "history:run-fin-1",
+        "history:run-hist-ok",
+        "history:run-hist-fail",
+      ]);
+      // Missing timestamp is never fabricated as Date.now()
+      const noTs = allPage1.items.find((e) => e.key === "session:sess-no-ts")!;
+      expect(noTs.startedAt).toBeNull();
+      // Overlapping counts: run-hist-fail counts in both attention and history
+      expect(allPage1.counts).toEqual({
+        all: 6,
+        active: 1,
+        attention: 3,
+        history: 3,
+        scope: "loaded-sample",
+      });
+      expect(allPage1.counts.all).toBeLessThan(
+        allPage1.counts.active +
+          allPage1.counts.attention +
+          allPage1.counts.history,
+      );
+      expect(allPage1.historyLimited).toBe(true);
+      expect(allPage1.nextCursor).toBeTruthy();
+
+      // Paginate next history page with cursor without duplicates
+      const allPage2 = (await host.query(
+        grant,
+        { kind: "runs", scope: "all", limit: 3, cursor: allPage1.nextCursor },
+        signal,
+      )) as RunsResponse;
+      expect(allPage2.items.map((e) => e.key)).toEqual([
+        "history:run-hist-older",
+      ]);
+      expect(allPage2.nextCursor).toBeNull();
+      expect(allPage2.historyLimited).toBe(false);
+
+      // Active scope
+      const activeRes = (await host.query(
+        grant,
+        { kind: "runs", scope: "active", limit: 10 },
+        signal,
+      )) as RunsResponse;
+      expect(activeRes.items.map((e) => e.key)).toEqual(["run:run-active-1"]);
+
+      // Attention scope includes abnormal sessions + failed history
+      const attentionRes = (await host.query(
+        grant,
+        { kind: "runs", scope: "attention", limit: 10 },
+        signal,
+      )) as RunsResponse;
+      expect(attentionRes.items.map((e) => e.key)).toEqual([
+        "session:sess-disc",
+        "session:sess-no-ts",
+        "history:run-hist-fail",
+      ]);
+
+      // History scope
+      const historyRes = (await host.query(
+        grant,
+        { kind: "runs", scope: "history", limit: 3 },
+        signal,
+      )) as RunsResponse;
+      expect(historyRes.items.map((e) => e.key)).toEqual([
+        "history:run-fin-1",
+        "history:run-hist-ok",
+        "history:run-hist-fail",
+      ]);
+      expect(historyRes.historyLimited).toBe(true);
+      expect(historyRes.nextCursor).toBeTruthy();
+    });
+
+    it("TC-04: passes through real source, confirmed save, pending draft, and published facts without fabricating defaults", async () => {
+      const cCid = await fakeCid("console-us04-tc04");
+      const grant = createConsoleGrant({
+        runId: "run-console-1",
+        appCid: cCid,
+        currentBuiltinConsoleCid: cCid,
+        generation: "gen-1",
+      })!;
+      const signal = new AbortController().signal;
+
+      const { host } = makeMockHost(
+        {
+          currentBuiltinConsoleCid: () => cCid,
+          listSwarms: () => [{ cid: "local", alias: "local", local: true }],
+          listHubSwarms: () =>
+            Promise.resolve([
+              {
+                alias: "team-notes",
+                url: "https://team-notes.example.invalid",
+                owner: "ed25519:owner-team",
+                knownAuthorityEpoch: 1,
+              },
+            ]),
+        },
+        {
+          activeRuns: [
+            {
+              id: "run-entry-a",
+              origin: "open",
+              appCid: cCid,
+              inputCid: "bafyinit",
+              startedAt: "2026-12-14T10:15:00.000Z",
+              phase: "running",
+              pid: 4001,
+              historyEnabled: true,
+              retainEnabled: true,
+              logEnabled: true,
+              historyWriteError: null,
+              argv: [],
+              openTarget: {
+                uri: "ipab://team-notes/docs/plan.md",
+                swarmUrl: "https://team-notes.example.invalid",
+                path: "/docs/plan.md",
+                writable: true,
+                initialCid: "bafyinit",
+              },
+            },
+          ],
+          sessions: [
+            sampleSession({
+              sessionId: "sess-entry-a",
+              runId: "run-entry-a",
+              target: "ipab://team-notes/docs/plan.md",
+              swarm: "team-notes",
+              confirmedCid: "bafyconf",
+              pendingDraft: {
+                baseCid: "bafyconf",
+                draftCid: "bafydraft",
+                updatedAt: "2026-12-14T10:12:00.000Z",
+              },
+              sdkMetadata: {
+                sequence: 4,
+                revision: 3,
+                status: "open",
+                inputCid: "bafyinit",
+                confirmedCid: "bafyconf",
+                lastSavedRevision: 3,
+                dirty: false,
+                changedFromInput: true,
+                outcomeStatus: null,
+                receivedAt: "2026-12-14T10:12:00.000Z",
+              },
+            }),
+            sampleSession({
+              sessionId: "sess-entry-b",
+              runId: null,
+              target: "ipab://local/releases/v1",
+              swarm: "local",
+              published: {
+                target: "ipab://local/releases/v1",
+                cid: "bafypub",
+              },
+              openedAt: "2026-12-14T10:10:00.000Z",
+            }),
+            sampleSession({
+              sessionId: "sess-entry-c",
+              runId: null,
+              target: null,
+              swarm: null,
+              outputCid: "bafyout",
+              published: null,
+              confirmedCid: null,
+              pendingDraft: null,
+              sdkMetadata: null,
+              openedAt: "2026-12-14T10:05:00.000Z",
+            }),
+          ],
+        },
+      );
+
+      const res = (await host.query(
+        grant,
+        { kind: "runs", scope: "all" },
+        signal,
+      )) as RunsResponse;
+
+      // Entry A
+      const entryA = res.items.find((e) => e.runId === "run-entry-a")!;
+      expect(entryA.sourceTarget).toBe("ipab://team-notes/docs/plan.md");
+      expect(entryA.sourceSwarm).toBe("team-notes");
+      expect(entryA.sourcePath).toBe("/docs/plan.md");
+      expect(entryA.confirmedCid).toBe("bafyconf");
+      expect(entryA.lastSavedRevision).toBe(3);
+      expect(entryA.hasPendingDraft).toBe(true);
+      expect(entryA.pendingDraft).toEqual({
+        baseCid: "bafyconf",
+        draftCid: "bafydraft",
+        updatedAt: "2026-12-14T10:12:00.000Z",
+      });
+      // openTarget.writable === true must NOT fabricate published
+      expect(entryA.published).toBeNull();
+
+      // Entry B
+      const entryB = res.items.find((e) => e.key === "session:sess-entry-b")!;
+      expect(entryB.published).toEqual({
+        target: "ipab://local/releases/v1",
+        cid: "bafypub",
+      });
+
+      // Entry C: unknown source must stay null (never default to "local")
+      const entryC = res.items.find((e) => e.key === "session:sess-entry-c")!;
+      expect(entryC.sourceTarget).toBeNull();
+      expect(entryC.sourceSwarm).toBeNull();
+      expect(entryC.sourcePath).toBeNull();
+      expect(entryC.outputCid).toBe("bafyout");
+      expect(entryC.published).toBeNull();
+      expect(entryC.hasPendingDraft).toBe(false);
+      expect(entryC.pendingDraft).toBeNull();
+
+      // Session detail query also returns enriched fields
+      const detailA = (await host.query(
+        grant,
+        { kind: "session", sessionId: "sess-entry-a" },
+        signal,
+      )) as SessionDetailResponse;
+      expect(detailA.session.mcpUrl).toBeNull();
+      expect(detailA.session.sourceTarget).toBe(
+        "ipab://team-notes/docs/plan.md",
+      );
+      expect(detailA.session.sourceSwarm).toBe("team-notes");
+      expect(detailA.session.sourcePath).toBe("/docs/plan.md");
+      expect(detailA.session.confirmedCid).toBe("bafyconf");
+      expect(detailA.session.lastSavedRevision).toBe(3);
+      expect(detailA.session.hasPendingDraft).toBe(true);
+      expect(detailA.session.pendingDraft).toEqual({
+        baseCid: "bafyconf",
+        draftCid: "bafydraft",
+        updatedAt: "2026-12-14T10:12:00.000Z",
+      });
+      expect(detailA.session.published).toBeNull();
+      expect(detailA.session.launchArgs).toEqual([]);
+      expect(detailA.session.launchArgsText).toBe("");
     });
   },
 );

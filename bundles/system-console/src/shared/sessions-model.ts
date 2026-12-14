@@ -1,5 +1,8 @@
 import {
   shortCid,
+  type CloseOperationResponse,
+  type ConsoleCloseAction,
+  type OutputGuardAssessment,
   type RunEntry,
   type RunScope,
   type RunsSampleCounts,
@@ -494,5 +497,321 @@ export function retentionStateLabel(state: string | null | undefined): string {
       return "无本机长期保留";
     default:
       return "保留状态未知";
+  }
+}
+
+export function isNormalCloseAction(action: ConsoleCloseAction): boolean {
+  return (
+    action === "save" ||
+    action === "discard" ||
+    action === "close" ||
+    action === "cleanup"
+  );
+}
+
+export function isForceOrCleanupAction(action: ConsoleCloseAction): boolean {
+  return (
+    action === "kill" || action === "remove" || action === "remove-with-output"
+  );
+}
+
+export function isDangerousCloseAction(action: ConsoleCloseAction): boolean {
+  return (
+    action === "discard" || action === "kill" || action === "remove-with-output"
+  );
+}
+
+export function closeActionDefaultLabel(action: ConsoleCloseAction): string {
+  switch (action) {
+    case "save":
+      return "先保存再关闭";
+    case "discard":
+      return "放弃草稿关闭";
+    case "close":
+      return "正常关闭";
+    case "cleanup":
+      return "归档残留记录";
+    case "kill":
+      return "强制终止";
+    case "remove":
+      return "仅移除记录";
+    case "remove-with-output":
+      return "移除记录并删除输出";
+  }
+}
+
+export function closeActionModalTitle(action: ConsoleCloseAction): string {
+  switch (action) {
+    case "save":
+      return "确认：先保存再关闭";
+    case "discard":
+      return "确认：放弃草稿关闭";
+    case "close":
+      return "确认：正常关闭";
+    case "cleanup":
+      return "确认：归档残留记录";
+    case "kill":
+      return "确认：强制终止会话";
+    case "remove":
+      return "确认：仅移除记录";
+    case "remove-with-output":
+      return "确认：移除记录并删除输出";
+  }
+}
+
+export function closeActionConfirmButtonLabel(
+  action: ConsoleCloseAction,
+): string {
+  switch (action) {
+    case "save":
+      return "确认先保存再关闭";
+    case "discard":
+      return "确认放弃草稿关闭";
+    case "close":
+      return "确认正常关闭";
+    case "cleanup":
+      return "确认归档残留记录";
+    case "kill":
+      return "确认强制终止";
+    case "remove":
+      return "确认仅移除记录";
+    case "remove-with-output":
+      return "确认删除输出";
+  }
+}
+
+export function closeActionDefaultConsequence(
+  action: ConsoleCloseAction,
+): string {
+  switch (action) {
+    case "save":
+      return "先显式触发保存并等待宿主确认成功后，再正常关闭会话；若保存失败将保留草稿且不强制关闭。";
+    case "discard":
+      return "显式丢弃当前未保存修改与本机恢复草稿，随后关闭会话（不可撤销）。";
+    case "close":
+      return "正常关闭当前会话并核验进程退出，仅提交已确认结果，不隐式触发保存或修改源路径。";
+    case "cleanup":
+      return "归档已退出进程的异常残留会话记录，不发送进程终止信号。";
+    case "kill":
+      return "强制终止底层进程树，不保存当前草稿、不产出本次正常确认输出，会话状态变为 interrupted；此前已保存的 Swarm Target 内容不受影响。";
+    case "remove":
+      return "仅移除本机历史记录、日志与内部 retention，严格保留 local Swarm 上的输出文件与内容。";
+    case "remove-with-output":
+      return "在通过路径/CID 一致性与跨会话引用守卫校验后，先删除 local Swarm 上的输出路径，再移除本机历史记录（不可撤销）。";
+  }
+}
+
+export function outputGuardStatusLabel(
+  status: OutputGuardAssessment["status"],
+): string {
+  switch (status) {
+    case "safe":
+      return "守卫校验通过";
+    case "protected":
+      return "存在跨会话或历史引用（已保护）";
+    case "modified":
+      return "输出内容已变更（已拦截）";
+    case "missing":
+      return "输出路径不存在（已拦截）";
+  }
+}
+
+export function extractConsoleErrorCode(cause: unknown): string | null {
+  if (cause && typeof cause === "object" && "code" in cause) {
+    const code = (cause as { code?: unknown }).code;
+    if (typeof code === "string" && code.startsWith("CONSOLE_")) {
+      return code;
+    }
+  }
+  const message = cause instanceof Error ? cause.message : String(cause);
+  if (message.includes("CONSOLE_STALE_TARGET")) return "CONSOLE_STALE_TARGET";
+  if (message.includes("CONSOLE_CONFIRMATION_EXPIRED")) {
+    return "CONSOLE_CONFIRMATION_EXPIRED";
+  }
+  if (message.includes("CONSOLE_FORBIDDEN")) return "CONSOLE_FORBIDDEN";
+  return null;
+}
+
+export interface CloseFactRow {
+  readonly label: string;
+  readonly detail: string;
+  readonly tone: StatusTone;
+}
+
+export interface CloseCleanupFactRow extends CloseFactRow {
+  readonly blockingRefs: readonly string[];
+  readonly suggestRemoveOnly: boolean;
+}
+
+export function closeOperationStatusLabel(
+  status: CloseOperationResponse["status"],
+): { readonly label: string; readonly tone: StatusTone } {
+  switch (status) {
+    case "completed":
+      return { label: "已完成", tone: "success" };
+    case "failed":
+      return { label: "操作失败", tone: "danger" };
+    case "uncertain":
+      return { label: "结果未确认", tone: "warning" };
+    case "closing":
+      return { label: "执行中", tone: "info" };
+  }
+}
+
+export function describeSaveConfirmationFact(
+  op: CloseOperationResponse,
+): CloseFactRow {
+  if (!op.saveRequested) {
+    return {
+      label: "未执行保存",
+      detail: "本次操作未请求保存",
+      tone: "neutral",
+    };
+  }
+  if (op.savedConfirmed) {
+    return {
+      label: "已确认保存",
+      detail: op.outputCid
+        ? `已确认输出 ${shortCid(op.outputCid)}`
+        : "宿主已确认保存完成",
+      tone: "success",
+    };
+  }
+  if (op.status === "uncertain") {
+    return {
+      label: "保存未确认",
+      detail: op.error ?? "等待保存确认超时或连接中断，尚未获得宿主确认",
+      tone: "warning",
+    };
+  }
+  return {
+    label: "保存未确认 / 失败",
+    detail: op.error ?? "保存未能确认成功，未隐式关闭或放弃草稿",
+    tone: "danger",
+  };
+}
+
+export function describeProcessExitFact(
+  op: CloseOperationResponse,
+): CloseFactRow {
+  if (op.action === "remove" || op.action === "remove-with-output") {
+    return {
+      label: "目标已是终态（无存活进程）",
+      detail: "终态清理操作不涉及存活进程终止",
+      tone: "neutral",
+    };
+  }
+  if (op.action === "kill" && op.processExited) {
+    return {
+      label: "进程已强制终止",
+      detail: "已确认底层进程退出（状态迁移为 interrupted）",
+      tone: "success",
+    };
+  }
+  if (op.processExited) {
+    return {
+      label: "已确认进程退出",
+      detail: "底层进程已确认退出",
+      tone: "success",
+    };
+  }
+  if (op.status === "uncertain") {
+    return {
+      label: "进程退出未确认",
+      detail: "尚未确认底层进程是否退出，请刷新核验状态",
+      tone: "warning",
+    };
+  }
+  return {
+    label: "进程仍存活 / 尚未确认退出",
+    detail: "底层进程尚未确认退出",
+    tone: "danger",
+  };
+}
+
+export function describeCleanupFact(
+  op: CloseOperationResponse,
+): CloseCleanupFactRow {
+  const isCleanupAction =
+    op.action === "remove" ||
+    op.action === "remove-with-output" ||
+    op.recordRemoved !== undefined ||
+    op.outputCleanup !== undefined;
+
+  if (!isCleanupAction) {
+    return {
+      label: "未请求清理",
+      detail: "本机记录与 local Swarm 输出保持原状",
+      tone: "neutral",
+      blockingRefs: [],
+      suggestRemoveOnly: false,
+    };
+  }
+
+  const recordPart =
+    op.recordRemoved === true
+      ? "本机历史与内部 retention 已移除"
+      : op.recordRemoved === false
+        ? "本机记录未移除"
+        : "本机记录清理状态未知";
+
+  const cleanup = op.outputCleanup;
+  if (!cleanup) {
+    return {
+      label: recordPart,
+      detail:
+        op.status === "uncertain"
+          ? "连接中断或状态未确认，请刷新核验记录与输出状态"
+          : recordPart,
+      tone:
+        op.status === "uncertain"
+          ? "warning"
+          : op.recordRemoved
+            ? "success"
+            : "danger",
+      blockingRefs: [],
+      suggestRemoveOnly: false,
+    };
+  }
+
+  const pathSuffix = cleanup.path ? `（${cleanup.path}）` : "";
+
+  switch (cleanup.status) {
+    case "not-requested":
+      return {
+        label: `${recordPart} · local Swarm 输出已保留`,
+        detail: `${recordPart}；local Swarm 输出已保留${pathSuffix}`,
+        tone: op.recordRemoved ? "success" : "warning",
+        blockingRefs: [],
+        suggestRemoveOnly: false,
+      };
+    case "deleted":
+      return {
+        label: op.recordRemoved
+          ? "本机记录与 local Swarm 输出均已删除"
+          : "local Swarm 输出已删除，但本机记录未移除",
+        detail: `${recordPart}；local Swarm 输出已删除${pathSuffix}`,
+        tone: op.recordRemoved ? "success" : "danger",
+        blockingRefs: [],
+        suggestRemoveOnly: false,
+      };
+    case "missing":
+    case "modified":
+    case "protected":
+      return {
+        label: `守卫已拦截（${cleanup.status}）· ${recordPart}`,
+        detail: `${cleanup.reason ?? "输出未通过安全守卫校验，已拒绝删除。"} 建议改用「仅移除记录」。`,
+        tone: "danger",
+        blockingRefs: cleanup.blockingRefs ?? [],
+        suggestRemoveOnly: true,
+      };
+    case "failed":
+      return {
+        label: `输出删除失败 · ${recordPart}`,
+        detail: cleanup.reason ?? "删除 local Swarm 输出失败，请检查原因后重试",
+        tone: "danger",
+        blockingRefs: cleanup.blockingRefs ?? [],
+        suggestRemoveOnly: false,
+      };
   }
 }

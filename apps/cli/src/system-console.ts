@@ -40,9 +40,11 @@ import {
   redactLaunchArgs,
   type LocalBundleMeta,
 } from "./system-console-sessions.js";
-import type {
-  SessionReadOnlySnapshot,
-  VerifiedSessionCloseResult,
+import {
+  isSessionTerminal,
+  type SessionKillResult,
+  type SessionReadOnlySnapshot,
+  type VerifiedSessionCloseResult,
 } from "./daemon-session-registry.js";
 import type { RegisteredSwarm, RunRecord } from "./state.js";
 
@@ -130,6 +132,9 @@ export interface ConsoleRunEntry {
   readonly launchArgs: readonly string[] | null;
   readonly launchArgsText: string | null;
   readonly outputCid: string | null;
+  readonly outputPath?: string | null;
+  readonly targetKind?: "session" | "history";
+  readonly outputGuard?: OutputGuardAssessment | null;
   readonly outputTitle: string | null;
   readonly outputSchemaCid: string | null;
   readonly outputAvailable: boolean | null;
@@ -219,6 +224,9 @@ export interface SessionDetailResponse {
     readonly pendingDraft: ConsolePendingDraft | null;
     readonly published: ConsolePublishedRecord | null;
     readonly outputTitle: string | null;
+    readonly outputPath?: string | null;
+    readonly targetKind?: "session" | "history";
+    readonly outputGuard?: OutputGuardAssessment | null;
     readonly outputSchemaCid: string | null;
     readonly outputAvailable: boolean | null;
     readonly candidateOutputTitle: string | null;
@@ -423,8 +431,60 @@ export interface ConsoleStorageView {
   readonly nextCursor: string | null;
 }
 
+export type ConsoleCloseAction =
+  | "save"
+  | "discard"
+  | "close"
+  | "cleanup"
+  | "kill"
+  | "remove"
+  | "remove-with-output";
+
+export type OutputCleanupStatus =
+  "not-requested" | "deleted" | "missing" | "modified" | "protected" | "failed";
+
+export interface OutputGuardAssessment {
+  readonly eligible: boolean;
+  readonly status: "safe" | "missing" | "modified" | "protected";
+  readonly path: string | null;
+  readonly expectedCid: string | null;
+  readonly actualCid: string | null;
+  readonly reason: string | null;
+  readonly blockingRefs: readonly string[];
+}
+
+export interface OutputCleanupResult {
+  readonly requested: boolean;
+  readonly status: OutputCleanupStatus;
+  readonly path: string | null;
+  readonly reason: string | null;
+  readonly blockingRefs?: readonly string[];
+}
+
+export interface ControlVersionInput {
+  readonly targetKind: "session" | "history";
+  readonly sessionId: string;
+  readonly runId: string | null;
+  readonly origin: string;
+  readonly mode: string;
+  readonly status: string;
+  readonly readOnly: boolean;
+  readonly pid: number | null;
+  readonly processAlive: boolean | null;
+  readonly revision: number | null;
+  readonly dirty: boolean | null;
+  readonly hasPendingDraft: boolean;
+  readonly pendingDraftCid: string | null;
+  readonly outcomeStatus: string | null;
+  readonly confirmedCid: string | null;
+  readonly outputCid: string | null;
+  readonly outputPath: string | null;
+  readonly localOutputActualCid: string | null;
+  readonly retentionState: string | null;
+}
+
 export interface CloseActionOption {
-  readonly action: "save" | "discard" | "close" | "cleanup";
+  readonly action: ConsoleCloseAction;
   readonly label: string;
   readonly consequence: string;
 }
@@ -450,13 +510,14 @@ export interface ConsoleClosePreviewResult {
   };
   readonly allowedActions: readonly CloseActionOption[];
   readonly warnings: readonly string[];
+  readonly outputGuard?: OutputGuardAssessment | null;
 }
 
 export interface CloseOperationRecord {
   readonly operationId: string;
   readonly sessionId: string;
   readonly runId: string | null;
-  readonly action: "save" | "discard" | "close" | "cleanup";
+  readonly action: ConsoleCloseAction;
   readonly status: "closing" | "completed" | "failed" | "uncertain";
   readonly saveRequested: boolean;
   readonly savedConfirmed: boolean;
@@ -469,6 +530,8 @@ export interface CloseOperationRecord {
   readonly updatedAt: string;
   readonly generation: string;
   readonly error: string | null;
+  readonly recordRemoved?: boolean;
+  readonly outputCleanup?: OutputCleanupResult;
 }
 
 interface CloseTicket {
@@ -476,10 +539,23 @@ interface CloseTicket {
   readonly callerRunId: string;
   readonly callerAppCid: string;
   readonly generation: string;
-  readonly sessionId: string;
-  readonly action: "save" | "discard" | "close" | "cleanup";
+  readonly targetId: string;
+  readonly targetKind: "session" | "history";
+  readonly action: ConsoleCloseAction;
   readonly controlVersion: string;
   readonly expiresAtMs: number;
+}
+
+interface ResolvedControlTarget {
+  readonly targetKind: "session" | "history";
+  readonly sessionId: string;
+  readonly runId: string | null;
+  readonly session: SessionReadOnlySnapshot;
+  readonly activeRun: ActiveRunSnapshot | null;
+  readonly historyRun: RunRecord | null;
+  readonly outputCid: string | null;
+  readonly outputPath: string | null;
+  readonly retentionState: string | null;
 }
 
 export interface SystemConsolePorts {
@@ -504,6 +580,24 @@ export interface SystemConsolePorts {
     readonly action: "save" | "discard" | "close" | "cleanup";
     readonly waitTimeoutMs?: number;
   }) => Promise<VerifiedSessionCloseResult>;
+  readonly killSession?: (sessionId: string) => Promise<SessionKillResult>;
+  readonly hasActiveRetentionHold?: (runId: string) => boolean;
+  readonly inspectLocalOutputPath?: (
+    outputPath: string,
+    signal?: AbortSignal,
+  ) => Promise<{ readonly exists: boolean; readonly cid: string | null }>;
+  readonly removeSessionAndHistory?: (params: {
+    readonly sessionId: string | null;
+    readonly runId: string | null;
+    readonly deleteOutput: boolean;
+    readonly expectedOutputPath: string | null;
+    readonly expectedOutputCid: string | null;
+    readonly assertGuards: () => Promise<OutputGuardAssessment>;
+  }) => Promise<{
+    readonly recordRemoved: boolean;
+    readonly outputCleanup: OutputCleanupResult;
+    readonly error: string | null;
+  }>;
   readonly listSwarms: () => readonly RegisteredSwarm[];
   readonly listHubSwarms?: () => Promise<readonly HubSwarmEntry[]>;
   readonly getDefaultSwarmConfig?: () => string | null | undefined;
@@ -909,23 +1003,63 @@ export function classifyOwner(ownerId: string): {
   return { category: "unknown", lifecycle: "unknown" };
 }
 
+function normalizeCidV1(cid: string): string {
+  try {
+    return CID.parse(cid).toV1().toString();
+  } catch {
+    return cid;
+  }
+}
+
 export function computeControlVersion(
-  session: SessionReadOnlySnapshot,
+  input: ControlVersionInput | SessionReadOnlySnapshot,
 ): string {
-  // Intentionally excludes attachedViewports and updatedAt/polling timestamps.
+  // Intentionally excludes attachedViewports, updatedAt, sampledAt, and metadataObservedAt.
+  const normalized: ControlVersionInput =
+    "targetKind" in input
+      ? input
+      : {
+          targetKind: "session",
+          sessionId: input.sessionId,
+          runId: input.runId,
+          origin: input.origin,
+          mode: input.mode,
+          status: input.status,
+          readOnly: input.readOnly,
+          pid: input.pid,
+          processAlive: input.processAlive,
+          revision: input.revision,
+          dirty: input.sdkMetadata?.dirty ?? input.dirty ?? null,
+          hasPendingDraft: Boolean(input.pendingDraft),
+          pendingDraftCid: input.pendingDraft?.draftCid ?? null,
+          outcomeStatus: input.sdkMetadata?.outcomeStatus ?? null,
+          confirmedCid:
+            input.confirmedCid ?? input.sdkMetadata?.confirmedCid ?? null,
+          outputCid: input.outputCid ?? null,
+          outputPath: null,
+          localOutputActualCid: null,
+          retentionState: null,
+        };
   const payload = JSON.stringify({
-    sessionId: session.sessionId,
-    runId: session.runId,
-    origin: session.origin,
-    mode: session.mode,
-    status: session.status,
-    readOnly: session.readOnly,
-    pid: session.pid,
-    processAlive: session.processAlive,
-    revision: session.revision,
-    dirty: session.sdkMetadata?.dirty ?? null,
-    outcomeStatus: session.sdkMetadata?.outcomeStatus ?? null,
-    outputCid: session.outputCid ?? null,
+    targetKind: normalized.targetKind,
+    sessionId: normalized.sessionId,
+    runId: normalized.runId,
+    origin: normalized.origin,
+    mode: normalized.mode,
+    status: normalized.status,
+    readOnly: normalized.readOnly,
+    pid: normalized.pid,
+    processAlive: normalized.processAlive,
+    revision: normalized.revision,
+    dirty: normalized.dirty,
+    hasPendingDraft: normalized.hasPendingDraft,
+    pendingDraftCid: normalized.pendingDraftCid,
+    outcomeStatus: normalized.outcomeStatus,
+    confirmedCid: normalized.confirmedCid,
+    outputCid: normalized.outputCid,
+    outputPath: normalized.outputPath,
+    localOutputActualCid: normalized.localOutputActualCid,
+    retentionState: normalized.retentionState,
   });
   return createHash("sha256").update(payload).digest("hex").slice(0, 16);
 }
@@ -1476,6 +1610,8 @@ export class SystemConsoleHost {
         launchArgs,
         launchArgsText,
         outputCid,
+        outputPath: null,
+        targetKind: "session",
         outputTitle: null,
         outputSchemaCid: null,
         outputAvailable: null,
@@ -1549,6 +1685,8 @@ export class SystemConsoleHost {
         launchArgs,
         launchArgsText,
         outputCid,
+        outputPath: historyRec?.outputPath ?? null,
+        targetKind: "session",
         outputTitle: null,
         outputSchemaCid: null,
         outputAvailable: null,
@@ -1633,6 +1771,8 @@ export class SystemConsoleHost {
         launchArgs,
         launchArgsText,
         outputCid,
+        outputPath: rec.outputPath ?? null,
+        targetKind: linked ? "session" : "history",
         outputTitle: null,
         outputSchemaCid: null,
         outputAvailable: null,
@@ -2393,22 +2533,30 @@ export class SystemConsoleHost {
             'Field "sessionId" is required.',
           );
         }
-        const session = this.ports.getSession(req.sessionId.trim());
-        if (!session) {
+        const target = this.resolveControlTarget(req.sessionId.trim());
+        if (!target) {
           throw consoleError(
             "CONSOLE_INVALID_ARGUMENT",
             `Session "${req.sessionId}" not found.`,
           );
         }
-        const allowedActions = this.allowedCloseActions(session);
-        const activeRun = session.runId
-          ? (this.ports
-              .listActiveRuns()
-              .find((run) => run.id === session.runId) ?? null)
-          : null;
-        const historyRun = session.runId
-          ? this.ports.getHistoryRun(session.runId)
-          : null;
+        const { session, activeRun, historyRun } = target;
+        const isSelf = this.isSelfTarget(target, caller.runId);
+        const allowedActions = this.allowedCloseActions(target, isSelf);
+        const localOutputActualCid = await this.readLocalOutputActualCid(
+          target.outputPath,
+          signal,
+        );
+        const controlVersion = computeControlVersion(
+          this.toControlVersionInput(target, localOutputActualCid),
+        );
+        const outputGuard =
+          !isSelf &&
+          this.isTerminalDeadTarget(target) &&
+          target.outputPath &&
+          target.outputCid
+            ? await this.assessOutputGuard(target, signal)
+            : null;
         const swarmAliasByUrl = await this.buildSwarmAliasByUrl();
         const source = parseSourceTarget({
           openTarget: activeRun?.openTarget ?? null,
@@ -2424,7 +2572,7 @@ export class SystemConsoleHost {
           activeRun?.inputCid ??
           sdk?.inputCid ??
           (session.mode === "open" ? session.bundleCid : null);
-        const outputCid = session.outputCid ?? historyRun?.outputCid ?? null;
+        const outputCid = target.outputCid;
         const candidateOutputCid = session.candidateOutputCid ?? null;
         const metaByCid = await this.bundleMetaResolver.resolveMany(
           [session.appCid, inputCid, outputCid, candidateOutputCid],
@@ -2448,8 +2596,8 @@ export class SystemConsoleHost {
             // Never expose raw mcpUrl or internal transport secrets to browser/console views.
             mcpUrl: null,
             webUrl: isSafeLoopbackUrl(session.webUrl),
-            controlVersion: computeControlVersion(session),
-            isSelf: session.runId === caller.runId,
+            controlVersion,
+            isSelf,
             allowedCloseActions: allowedActions,
             appTitle: appMeta?.title ?? null,
             contentTitle: inputCid ? (inputMeta?.title ?? null) : null,
@@ -2463,6 +2611,9 @@ export class SystemConsoleHost {
             hasPendingDraft: Boolean(pendingDraft),
             pendingDraft,
             published: session.published ?? null,
+            outputPath: target.outputPath,
+            targetKind: target.targetKind,
+            outputGuard,
             outputTitle: outputCid ? (outputMeta?.title ?? null) : null,
             outputSchemaCid: outputCid ? (outputMeta?.schemaCid ?? null) : null,
             outputAvailable: outputCid
@@ -2477,7 +2628,11 @@ export class SystemConsoleHost {
           },
           recentOperations: this.operations
             .list()
-            .filter((op) => op.sessionId === session.sessionId)
+            .filter(
+              (op) =>
+                op.sessionId === target.sessionId ||
+                (target.runId !== null && op.runId === target.runId),
+            )
             .slice(0, 10),
         };
         return response;
@@ -2895,70 +3050,519 @@ export class SystemConsoleHost {
     });
   }
 
+  private resolveControlTarget(targetId: string): ResolvedControlTarget | null {
+    const directSession =
+      this.ports.getSession(targetId) ??
+      this.ports.listSessions().find((s) => s.runId === targetId) ??
+      null;
+    if (directSession) {
+      const activeRun = directSession.runId
+        ? (this.ports
+            .listActiveRuns()
+            .find((run) => run.id === directSession.runId) ?? null)
+        : null;
+      const historyRun = directSession.runId
+        ? this.ports.getHistoryRun(directSession.runId)
+        : null;
+      const outputCid =
+        directSession.outputCid ?? historyRun?.outputCid ?? null;
+      const outputPath = historyRun?.outputPath ?? null;
+      const retentionState = historyRun
+        ? historyRun.retention.state
+        : activeRun
+          ? activeRun.retainEnabled
+            ? "active-execution"
+            : "none"
+          : null;
+      return {
+        targetKind: "session",
+        sessionId: directSession.sessionId,
+        runId: directSession.runId,
+        session: directSession,
+        activeRun,
+        historyRun,
+        outputCid,
+        outputPath,
+        retentionState,
+      };
+    }
+
+    const historyRun = this.ports.getHistoryRun(targetId);
+    if (!historyRun) return null;
+    const mappedStatus: SessionReadOnlySnapshot["status"] =
+      historyRun.status === "succeeded"
+        ? "finished"
+        : historyRun.status === "cancelled"
+          ? "interrupted"
+          : "crashed";
+    const syntheticSession: SessionReadOnlySnapshot = {
+      sessionId: historyRun.id,
+      mode: historyRun.origin,
+      origin: "daemon",
+      status: mappedStatus,
+      target: null,
+      swarm: null,
+      confirmedCid: historyRun.outputCid,
+      pendingDraft: null,
+      targetBaseCid: null,
+      bundleCid: null,
+      appCid: historyRun.appCid,
+      runId: historyRun.id,
+      readOnly: historyRun.origin === "exec",
+      webUrl: null,
+      mcpUrl: null,
+      viewUri: null,
+      pid: null,
+      revision: null,
+      checkpointsCount: 0,
+      checkpoints: [],
+      attachedViewports: [],
+      dirty: false,
+      openedAt: historyRun.startedAt,
+      updatedAt: historyRun.endedAt,
+      endedAt: historyRun.endedAt,
+      saved: historyRun.status === "succeeded" && Boolean(historyRun.outputCid),
+      outputCid: historyRun.outputCid,
+      error: historyRun.error?.message ?? null,
+      metadataSource: "none",
+      sdkMetadata: null,
+      candidateOutputCid: null,
+      hasFinishTool: false,
+      hasCancelTool: false,
+      processAlive: false,
+    };
+    return {
+      targetKind: "history",
+      sessionId: historyRun.id,
+      runId: historyRun.id,
+      session: syntheticSession,
+      activeRun: null,
+      historyRun,
+      outputCid: historyRun.outputCid ?? null,
+      outputPath: historyRun.outputPath ?? null,
+      retentionState: historyRun.retention.state,
+    };
+  }
+
+  private isSelfTarget(
+    target: ResolvedControlTarget,
+    callerRunId: string,
+  ): boolean {
+    if (target.runId === callerRunId || target.sessionId === callerRunId) {
+      return true;
+    }
+    const selfSessionId =
+      this.ports.listSessions().find((s) => s.runId === callerRunId)
+        ?.sessionId ?? null;
+    return selfSessionId !== null && target.sessionId === selfSessionId;
+  }
+
+  private isTerminalDeadTarget(target: ResolvedControlTarget): boolean {
+    const { status, processAlive } = target.session;
+    return (
+      (status === "finished" ||
+        status === "crashed" ||
+        status === "interrupted") &&
+      processAlive !== true
+    );
+  }
+
+  private async readLocalOutputActualCid(
+    outputPath: string | null,
+    signal?: AbortSignal,
+  ): Promise<string | null> {
+    if (!outputPath || !this.ports.inspectLocalOutputPath) return null;
+    let normalizedPath: string;
+    try {
+      normalizedPath = normalizeSwarmFsPath(outputPath, {
+        allowRoot: false,
+        allowTrailingSlash: false,
+      }).path;
+    } catch {
+      return null;
+    }
+    try {
+      const inspected = await this.ports.inspectLocalOutputPath(
+        normalizedPath,
+        signal,
+      );
+      return inspected.exists && inspected.cid
+        ? normalizeCidV1(inspected.cid)
+        : null;
+    } catch {
+      return null;
+    }
+  }
+
+  private toControlVersionInput(
+    target: ResolvedControlTarget,
+    localOutputActualCid: string | null,
+  ): ControlVersionInput {
+    const { session } = target;
+    if (target.targetKind === "history") {
+      return {
+        targetKind: "history",
+        sessionId: target.sessionId,
+        runId: target.runId,
+        origin: session.origin,
+        mode: session.mode,
+        status: session.status,
+        readOnly: session.readOnly,
+        pid: null,
+        processAlive: false,
+        revision: null,
+        dirty: false,
+        hasPendingDraft: false,
+        pendingDraftCid: null,
+        outcomeStatus: null,
+        confirmedCid: target.outputCid,
+        outputCid: target.outputCid,
+        outputPath: target.outputPath,
+        localOutputActualCid,
+        retentionState: target.retentionState,
+      };
+    }
+    return {
+      targetKind: "session",
+      sessionId: session.sessionId,
+      runId: session.runId,
+      origin: session.origin,
+      mode: session.mode,
+      status: session.status,
+      readOnly: session.readOnly,
+      pid: session.pid,
+      processAlive: session.processAlive,
+      revision: session.revision,
+      dirty: session.sdkMetadata?.dirty ?? session.dirty ?? null,
+      hasPendingDraft: Boolean(session.pendingDraft),
+      pendingDraftCid: session.pendingDraft?.draftCid ?? null,
+      outcomeStatus: session.sdkMetadata?.outcomeStatus ?? null,
+      confirmedCid:
+        session.confirmedCid ?? session.sdkMetadata?.confirmedCid ?? null,
+      outputCid: target.outputCid,
+      outputPath: target.outputPath,
+      localOutputActualCid,
+      retentionState: target.retentionState,
+    };
+  }
+
   private allowedCloseActions(
-    session: SessionReadOnlySnapshot,
+    target: ResolvedControlTarget,
+    isSelf: boolean,
   ): readonly CloseActionOption[] {
-    if (session.status === "finished") return [];
-    if (
-      session.status === "crashed" ||
-      session.status === "interrupted" ||
-      session.status === "disconnected"
-    ) {
-      if (session.pid !== null && session.processAlive === true) return [];
-      return [
-        {
+    if (isSelf) return [];
+    const { session } = target;
+    const status = session.status;
+    const processAlive = session.processAlive === true;
+    const isRunning =
+      status === "starting" || status === "active" || status === "detached";
+    const isClosing = status === "closing";
+    const isAbnormal =
+      status === "crashed" ||
+      status === "interrupted" ||
+      status === "disconnected";
+    const hasPendingDraft = Boolean(session.pendingDraft);
+    const isDirty = Boolean(
+      session.sdkMetadata?.dirty || session.dirty || hasPendingDraft,
+    );
+
+    const actions: CloseActionOption[] = [];
+
+    if (isRunning) {
+      if (session.mode === "open" && !session.readOnly && isDirty) {
+        actions.push(
+          {
+            action: "save",
+            label: "Finish & Save",
+            consequence:
+              "Requests downstream Finish, waits for verified process exit and committed output CID. Never publishes automatically.",
+          },
+          {
+            action: "discard",
+            label: "Discard & Close",
+            consequence:
+              "Cancels the session and discards unsaved edits and local drafts without committing a final output Bundle.",
+          },
+        );
+      } else {
+        actions.push({
+          action: "close",
+          label: "Close session",
+          consequence:
+            "Gracefully closes the clean, read-only, or exec session and commits only already-confirmed output without triggering save.",
+        });
+      }
+      actions.push({
+        action: "kill",
+        label: "Force Kill",
+        consequence:
+          "Forcefully terminates the process tree without saving unsaved drafts or producing a normal confirmed output; status becomes interrupted while previously saved Swarm Target content remains intact.",
+      });
+      return actions;
+    }
+
+    if (isClosing) {
+      actions.push({
+        action: "kill",
+        label: "Force Kill",
+        consequence:
+          "Forcefully terminates the stuck closing process tree without saving unsaved drafts; status becomes interrupted while previously saved Swarm Target content remains intact.",
+      });
+      return actions;
+    }
+
+    if (isAbnormal) {
+      if (session.pid !== null && processAlive) {
+        actions.push({
+          action: "kill",
+          label: "Force Kill",
+          consequence:
+            "Forcefully terminates the remaining live process tree without saving unsaved drafts; status becomes interrupted while previously saved Swarm Target content remains intact.",
+        });
+        return actions;
+      }
+      if (target.targetKind === "session") {
+        actions.push({
           action: "cleanup",
           label: "Archive inactive record",
           consequence:
             "Archives the record only after its PID is no longer alive, without deleting checkpoints, killing processes or publishing outputs.",
-        },
-      ];
+        });
+      }
     }
-    if (session.mode === "open" && !session.readOnly) {
-      return [
-        {
-          action: "save",
-          label: "Finish & Save",
+
+    if (this.isTerminalDeadTarget(target)) {
+      const hasActiveHold = target.runId
+        ? (this.ports.hasActiveRetentionHold?.(target.runId) ?? false)
+        : false;
+      if (!hasActiveHold) {
+        actions.push({
+          action: "remove",
+          label: "Remove record",
           consequence:
-            "Requests downstream Finish, waits for verified process exit and committed output CID. Never publishes automatically.",
-        },
-        {
-          action: "discard",
-          label: "Discard & Close",
-          consequence:
-            "Cancels the session and discards unsaved edits without committing a final output Bundle.",
-        },
-      ];
+            "Removes the local session/history record, internal retention hold, and logs while preserving the local Swarm output path.",
+        });
+        if (target.outputPath && target.outputCid) {
+          actions.push({
+            action: "remove-with-output",
+            label: "Remove record & delete output",
+            consequence:
+              "Verifies path/CID consistency and cross-session references, unmounts the local Swarm output path, and removes the local record.",
+          });
+        }
+      }
     }
-    return [
-      {
-        action: "close",
-        label: "Close session",
-        consequence:
-          "Explicitly shuts down the read-only / exec session and verifies process exit.",
-      },
-    ];
+
+    return actions;
   }
 
-  closePreview(
+  private async assessOutputGuard(
+    target: ResolvedControlTarget,
+    signal?: AbortSignal,
+  ): Promise<OutputGuardAssessment> {
+    const rawPath = target.outputPath;
+    const rawExpectedCid = target.outputCid;
+    if (!rawPath || !rawExpectedCid) {
+      return {
+        eligible: false,
+        status: "missing",
+        path: rawPath,
+        expectedCid: rawExpectedCid,
+        actualCid: null,
+        reason: "local Swarm 中未找到对应输出路径（可能已被移动或删除）。",
+        blockingRefs: [],
+      };
+    }
+
+    let normalizedPath: string;
+    try {
+      normalizedPath = normalizeSwarmFsPath(rawPath, {
+        allowRoot: false,
+        allowTrailingSlash: false,
+      }).path;
+    } catch {
+      return {
+        eligible: false,
+        status: "missing",
+        path: rawPath,
+        expectedCid: rawExpectedCid,
+        actualCid: null,
+        reason: "输出路径格式无效，无法在 local Swarm 中定位。",
+        blockingRefs: [],
+      };
+    }
+
+    const normalizedExpected = normalizeCidV1(rawExpectedCid);
+
+    // Guard 1: path existence & CID consistency
+    const inspected = this.ports.inspectLocalOutputPath
+      ? await this.ports.inspectLocalOutputPath(normalizedPath, signal)
+      : { exists: false, cid: null };
+
+    if (!inspected.exists || !inspected.cid) {
+      return {
+        eligible: false,
+        status: "missing",
+        path: rawPath,
+        expectedCid: rawExpectedCid,
+        actualCid: null,
+        reason: "local Swarm 中未找到对应输出路径（可能已被移动或删除）。",
+        blockingRefs: [],
+      };
+    }
+
+    const normalizedActual = normalizeCidV1(inspected.cid);
+    if (normalizedActual !== normalizedExpected) {
+      return {
+        eligible: false,
+        status: "modified",
+        path: rawPath,
+        expectedCid: rawExpectedCid,
+        actualCid: inspected.cid,
+        reason:
+          "该输出路径当前内容 CID 与历史记录不一致，可能已被后续编辑或覆盖。",
+        blockingRefs: [],
+      };
+    }
+
+    // Guard 2: cross-session & undeleted history reference check
+    const refs = new Set<string>();
+    const activeRuns = this.ports.listActiveRuns();
+    const activeRunById = new Map(activeRuns.map((r) => [r.id, r]));
+    const seenActiveRunIds = new Set<string>();
+
+    const normalizeOptionalPath = (
+      p: string | null | undefined,
+    ): string | null => {
+      if (!p) return null;
+      try {
+        return normalizeSwarmFsPath(p, {
+          allowRoot: false,
+          allowTrailingSlash: false,
+        }).path;
+      } catch {
+        return null;
+      }
+    };
+
+    for (const s of this.ports.listSessions()) {
+      if (
+        s.sessionId === target.sessionId ||
+        (target.runId !== null && s.runId === target.runId)
+      ) {
+        if (s.runId) seenActiveRunIds.add(s.runId);
+        continue;
+      }
+      if (isSessionTerminal(s.status) && s.processAlive !== true) {
+        continue;
+      }
+      const activeRun = s.runId ? activeRunById.get(s.runId) : undefined;
+      if (s.runId) seenActiveRunIds.add(s.runId);
+      const inputCid =
+        activeRun?.inputCid ?? s.sdkMetadata?.inputCid ?? s.bundleCid;
+      if (inputCid && normalizeCidV1(inputCid) === normalizedExpected) {
+        refs.add(`active-session:${s.sessionId} (inputCid)`);
+      }
+      if (s.outputCid && normalizeCidV1(s.outputCid) === normalizedExpected) {
+        refs.add(`active-session:${s.sessionId} (outputCid)`);
+      }
+      const confirmedCid =
+        s.confirmedCid ?? s.sdkMetadata?.confirmedCid ?? null;
+      if (confirmedCid && normalizeCidV1(confirmedCid) === normalizedExpected) {
+        refs.add(`active-session:${s.sessionId} (confirmedCid)`);
+      }
+      if (
+        s.candidateOutputCid &&
+        normalizeCidV1(s.candidateOutputCid) === normalizedExpected
+      ) {
+        refs.add(`active-session:${s.sessionId} (candidateOutputCid)`);
+      }
+      const openTarget = activeRun?.openTarget ?? null;
+      if (openTarget && openTarget.swarmUrl === LOCAL_SWARM_URL) {
+        if (normalizeOptionalPath(openTarget.path) === normalizedPath) {
+          refs.add(`active-session:${s.sessionId} (openTarget.path)`);
+        }
+        if (
+          openTarget.initialCid &&
+          normalizeCidV1(openTarget.initialCid) === normalizedExpected
+        ) {
+          refs.add(`active-session:${s.sessionId} (openTarget.initialCid)`);
+        }
+      }
+    }
+
+    for (const run of activeRuns) {
+      if (run.id === target.runId || seenActiveRunIds.has(run.id)) continue;
+      if (run.inputCid && normalizeCidV1(run.inputCid) === normalizedExpected) {
+        refs.add(`active-run:${run.id} (inputCid)`);
+      }
+      const openTarget = run.openTarget ?? null;
+      if (openTarget && openTarget.swarmUrl === LOCAL_SWARM_URL) {
+        if (normalizeOptionalPath(openTarget.path) === normalizedPath) {
+          refs.add(`active-run:${run.id} (openTarget.path)`);
+        }
+        if (
+          openTarget.initialCid &&
+          normalizeCidV1(openTarget.initialCid) === normalizedExpected
+        ) {
+          refs.add(`active-run:${run.id} (openTarget.initialCid)`);
+        }
+      }
+    }
+
+    // Scan undeleted history runs across pages
+    let beforeId: string | undefined;
+    for (let page = 0; page < 20; page++) {
+      const historyPage = this.ports.listHistoryRuns(200, beforeId);
+      for (const rec of historyPage.items) {
+        if (rec.id === target.runId) continue;
+        if (normalizeOptionalPath(rec.outputPath) === normalizedPath) {
+          refs.add(`history-run:${rec.id} (outputPath)`);
+        }
+        if (
+          rec.outputCid &&
+          normalizeCidV1(rec.outputCid) === normalizedExpected
+        ) {
+          refs.add(`history-run:${rec.id} (outputCid)`);
+        }
+      }
+      if (!historyPage.nextBefore || historyPage.items.length === 0) break;
+      beforeId = historyPage.nextBefore;
+    }
+
+    const allRefs = [...refs];
+    if (allRefs.length > 0) {
+      const cappedRefs = allRefs.slice(0, 10);
+      return {
+        eligible: false,
+        status: "protected",
+        path: rawPath,
+        expectedCid: rawExpectedCid,
+        actualCid: inspected.cid,
+        reason:
+          allRefs.length > 10
+            ? `该输出路径或内容仍被其他活跃会话或未删除历史记录引用（共 ${allRefs.length} 处，已展示前 10 处），已拒绝静默删除。建议改用「仅移除记录」。`
+            : "该输出路径或内容仍被其他活跃会话或未删除历史记录引用，已拒绝静默删除。建议改用「仅移除记录」。",
+        blockingRefs: cappedRefs,
+      };
+    }
+
+    return {
+      eligible: true,
+      status: "safe",
+      path: rawPath,
+      expectedCid: rawExpectedCid,
+      actualCid: inspected.cid,
+      reason: null,
+      blockingRefs: [],
+    };
+  }
+
+  async closePreview(
     grant: ConsoleGrant | null | undefined,
     rawRequest: unknown,
     signal: AbortSignal,
   ): Promise<ConsoleClosePreviewResult> {
-    try {
-      return Promise.resolve(this.closePreviewSync(grant, rawRequest, signal));
-    } catch (error) {
-      return Promise.reject(
-        error instanceof Error ? error : new Error(String(error)),
-      );
-    }
-  }
-
-  private closePreviewSync(
-    grant: ConsoleGrant | null | undefined,
-    rawRequest: unknown,
-    signal: AbortSignal,
-  ): ConsoleClosePreviewResult {
     const caller = this.assertAuthorized(grant, "close-session");
     signal.throwIfAborted();
     const req = asPlainObject(rawRequest, "close preview");
@@ -2973,25 +3577,35 @@ export class SystemConsoleHost {
       req.action !== "save" &&
       req.action !== "discard" &&
       req.action !== "close" &&
-      req.action !== "cleanup"
+      req.action !== "cleanup" &&
+      req.action !== "kill" &&
+      req.action !== "remove" &&
+      req.action !== "remove-with-output"
     ) {
       throw consoleError(
         "CONSOLE_INVALID_ARGUMENT",
-        'Field "action" must be "save", "discard", "close", or "cleanup".',
+        'Field "action" must be "save", "discard", "close", "cleanup", "kill", "remove", or "remove-with-output".',
       );
     }
-    const session = this.ports.getSession(req.sessionId.trim());
-    if (!session) {
+    const target = this.resolveControlTarget(req.sessionId.trim());
+    if (!target) {
       throw consoleError(
         "CONSOLE_INVALID_ARGUMENT",
         `Session "${req.sessionId}" not found.`,
       );
     }
-    const allowed = this.allowedCloseActions(session);
+    const isSelf = this.isSelfTarget(target, caller.runId);
+    if (isSelf) {
+      throw consoleError(
+        "CONSOLE_FORBIDDEN",
+        "System Console cannot close, kill, or remove its own session.",
+      );
+    }
+    const allowed = this.allowedCloseActions(target, false);
     if (!allowed.some((option) => option.action === req.action)) {
       throw consoleError(
         "CONSOLE_INVALID_ARGUMENT",
-        `Action "${req.action}" is not allowed for session "${session.sessionId}" in status "${session.status}".`,
+        `Action "${req.action}" is not allowed for session "${target.sessionId}" in status "${target.session.status}".`,
       );
     }
 
@@ -3007,7 +3621,18 @@ export class SystemConsoleHost {
       );
     }
 
-    const controlVersion = computeControlVersion(session);
+    const localOutputActualCid = await this.readLocalOutputActualCid(
+      target.outputPath,
+      signal,
+    );
+    const controlVersion = computeControlVersion(
+      this.toControlVersionInput(target, localOutputActualCid),
+    );
+    const outputGuard =
+      req.action === "remove-with-output"
+        ? await this.assessOutputGuard(target, signal)
+        : null;
+
     const ticketId = randomBytes(18).toString("base64url");
     const expiresAtMs = this.now() + CONSOLE_TICKET_TTL_MS;
     this.tickets.set(ticketId, {
@@ -3015,25 +3640,41 @@ export class SystemConsoleHost {
       callerRunId: caller.runId,
       callerAppCid: caller.appCid,
       generation: this.ports.generation,
-      sessionId: session.sessionId,
+      targetId: target.sessionId,
+      targetKind: target.targetKind,
       action: req.action,
       controlVersion,
       expiresAtMs,
     });
 
+    const { session } = target;
     const warnings: string[] = [];
-    if (session.revision === null) {
+    if (target.targetKind === "session" && session.revision === null) {
       warnings.push(
         "Session revision is unknown; cross-operation edits cannot be atomically guaranteed.",
       );
     }
-    if (session.sdkMetadata?.dirty) {
-      warnings.push("Session currently reports unsaved in-memory edits.");
-    }
-    if (session.runId === caller.runId) {
+    if (session.sdkMetadata?.dirty || session.dirty || session.pendingDraft) {
       warnings.push(
-        "This target is the System Console itself; shutdown will drain after returning the operationId.",
+        "Session currently reports unsaved edits or a pending draft.",
       );
+    }
+    if (req.action === "kill") {
+      warnings.push(
+        "强制终止将直接结束进程树、不保存当前未保存草稿、不产出本次正常确认输出，会话状态将变为 interrupted；此前已成功保存的内容不受影响。如需保留草稿，请改用「先保存再关闭」。",
+      );
+    } else if (req.action === "remove") {
+      warnings.push(
+        "仅移除本机记录、内部 retention 与日志，local Swarm 中的输出内容将被完整保留。",
+      );
+    } else if (req.action === "remove-with-output") {
+      if (outputGuard && !outputGuard.eligible && outputGuard.reason) {
+        warnings.push(outputGuard.reason);
+      } else {
+        warnings.push(
+          "将先在 local Swarm 中卸载对应输出路径，再移除本机历史记录与日志。",
+        );
+      }
     }
     warnings.push(
       "Closing never publishes to a Swarm or modifies independent pins.",
@@ -3044,8 +3685,8 @@ export class SystemConsoleHost {
       expiresAt: new Date(expiresAtMs).toISOString(),
       controlVersion,
       target: {
-        sessionId: session.sessionId,
-        runId: session.runId,
+        sessionId: target.sessionId,
+        runId: target.runId,
         appCid: session.appCid,
         origin: session.origin,
         mode: session.mode,
@@ -3054,14 +3695,15 @@ export class SystemConsoleHost {
         pid: session.pid,
         processAlive: session.processAlive,
         revision: session.revision,
-        dirty: session.sdkMetadata?.dirty ?? null,
+        dirty: session.sdkMetadata?.dirty ?? session.dirty ?? null,
         submitted: session.sdkMetadata
           ? session.sdkMetadata.outcomeStatus === "finished"
           : null,
-        isSelf: session.runId === caller.runId,
+        isSelf: false,
       },
       allowedActions: allowed,
       warnings,
+      ...(outputGuard !== null ? { outputGuard } : {}),
     };
   }
 
@@ -3130,14 +3772,26 @@ export class SystemConsoleHost {
     // Consume ticket atomically before executing any close side effect.
     this.tickets.delete(req.ticket);
 
-    const session = this.ports.getSession(ticket.sessionId);
-    if (!session) {
+    const target = this.resolveControlTarget(ticket.targetId);
+    if (!target) {
       throw consoleError(
         "CONSOLE_STALE_TARGET",
-        `Target session "${ticket.sessionId}" no longer exists.`,
+        `Target session "${ticket.targetId}" no longer exists.`,
       );
     }
-    const latestControlVersion = computeControlVersion(session);
+    if (this.isSelfTarget(target, caller.runId)) {
+      throw consoleError(
+        "CONSOLE_FORBIDDEN",
+        "System Console cannot close, kill, or remove its own session.",
+      );
+    }
+    const localOutputActualCid = await this.readLocalOutputActualCid(
+      target.outputPath,
+      signal,
+    );
+    const latestControlVersion = computeControlVersion(
+      this.toControlVersionInput(target, localOutputActualCid),
+    );
     if (
       req.expectedControlVersion !== ticket.controlVersion ||
       latestControlVersion !== ticket.controlVersion
@@ -3148,12 +3802,13 @@ export class SystemConsoleHost {
       );
     }
 
+    const { session } = target;
     const operationId = randomUUID();
     const requestedAt = this.sampledIso();
     const initialOp: CloseOperationRecord = {
       operationId,
-      sessionId: session.sessionId,
-      runId: session.runId,
+      sessionId: target.sessionId,
+      runId: target.runId,
       action: ticket.action,
       status: "closing",
       saveRequested: ticket.action === "save",
@@ -3169,49 +3824,161 @@ export class SystemConsoleHost {
     };
     this.operations.save(initialOp);
 
-    const runClose = async (): Promise<CloseOperationRecord> => {
-      const outcome = await this.ports.closeSessionVerified({
-        sessionId: session.sessionId,
-        action: ticket.action,
-      });
-      const historyRec = session.runId
-        ? this.ports.getHistoryRun(session.runId)
-        : null;
-      const historyState: CloseOperationRecord["historyState"] = historyRec
-        ? "committed"
-        : outcome.processExited
-          ? "unknown"
-          : "pending";
-      const finalOp: CloseOperationRecord = {
-        ...initialOp,
-        status: outcome.status,
-        savedConfirmed: outcome.savedConfirmed,
-        outputCid: outcome.outputCid ?? historyRec?.outputCid ?? null,
-        candidateOutputCid: outcome.candidateOutputCid,
-        processExited: outcome.processExited,
-        historyState,
-        updatedAt: this.sampledIso(),
-        error: outcome.error,
-      };
-      this.operations.save(finalOp);
-      return finalOp;
-    };
-
-    // Self-close: return accepted operationId first, then close asynchronously so IPC does not deadlock.
-    if (session.runId === caller.runId) {
-      setImmediate(() => {
-        void runClose().catch((error: unknown) => {
-          this.operations.save({
-            ...initialOp,
-            status: "failed",
-            updatedAt: this.sampledIso(),
-            error: error instanceof Error ? error.message : String(error),
-          });
-        });
-      });
-      return initialOp;
+    if (ticket.action === "kill") {
+      if (!this.ports.killSession) {
+        const failedOp: CloseOperationRecord = {
+          ...initialOp,
+          status: "failed",
+          updatedAt: this.sampledIso(),
+          error: "Kill session port is not available on this host.",
+        };
+        this.operations.save(failedOp);
+        return failedOp;
+      }
+      try {
+        await this.ports.killSession(target.sessionId);
+        const latest = this.ports.getSession(target.sessionId);
+        const stillAlive = latest !== null && latest.processAlive === true;
+        const historyRec = target.runId
+          ? this.ports.getHistoryRun(target.runId)
+          : null;
+        const finalOp: CloseOperationRecord = {
+          ...initialOp,
+          status: stillAlive ? "uncertain" : "completed",
+          savedConfirmed: false,
+          outputCid: null,
+          processExited: !stillAlive,
+          historyState: historyRec
+            ? "committed"
+            : stillAlive
+              ? "pending"
+              : "unknown",
+          updatedAt: this.sampledIso(),
+          error: stillAlive
+            ? "已发送强制终止信号，但底层进程仍显示存活，请刷新状态核验。"
+            : null,
+        };
+        this.operations.save(finalOp);
+        return finalOp;
+      } catch (error) {
+        const failedOp: CloseOperationRecord = {
+          ...initialOp,
+          status: "failed",
+          savedConfirmed: false,
+          outputCid: null,
+          processExited: false,
+          historyState: "unknown",
+          updatedAt: this.sampledIso(),
+          error: error instanceof Error ? error.message : String(error),
+        };
+        this.operations.save(failedOp);
+        return failedOp;
+      }
     }
 
-    return runClose();
+    if (ticket.action === "remove" || ticket.action === "remove-with-output") {
+      const deleteOutput = ticket.action === "remove-with-output";
+      if (!this.ports.removeSessionAndHistory) {
+        const failedOp: CloseOperationRecord = {
+          ...initialOp,
+          status: "failed",
+          processExited: true,
+          recordRemoved: false,
+          outputCleanup: {
+            requested: deleteOutput,
+            status: deleteOutput ? "failed" : "not-requested",
+            path: target.outputPath,
+            reason: deleteOutput
+              ? "Remove port is not available on this host."
+              : null,
+          },
+          historyState: "unknown",
+          updatedAt: this.sampledIso(),
+          error: "Remove port is not available on this host.",
+        };
+        this.operations.save(failedOp);
+        return failedOp;
+      }
+      try {
+        const res = await this.ports.removeSessionAndHistory({
+          sessionId: target.targetKind === "session" ? target.sessionId : null,
+          runId: target.runId,
+          deleteOutput,
+          expectedOutputPath: target.outputPath,
+          expectedOutputCid: target.outputCid,
+          assertGuards: () => this.assessOutputGuard(target, signal),
+        });
+        const succeeded = deleteOutput
+          ? res.recordRemoved &&
+            res.outputCleanup.status === "deleted" &&
+            !res.error
+          : res.recordRemoved && !res.error;
+        const finalOp: CloseOperationRecord = {
+          ...initialOp,
+          status: succeeded ? "completed" : "failed",
+          savedConfirmed: false,
+          outputCid: null,
+          processExited: true,
+          recordRemoved: res.recordRemoved,
+          outputCleanup: res.outputCleanup,
+          historyState: res.recordRemoved ? "committed" : "failed",
+          updatedAt: this.sampledIso(),
+          error:
+            res.error ??
+            (deleteOutput && res.outputCleanup.status !== "deleted"
+              ? res.outputCleanup.reason
+              : null),
+        };
+        this.operations.save(finalOp);
+        return finalOp;
+      } catch (error) {
+        const errMsg = error instanceof Error ? error.message : String(error);
+        const failedOp: CloseOperationRecord = {
+          ...initialOp,
+          status: "failed",
+          savedConfirmed: false,
+          outputCid: null,
+          processExited: true,
+          recordRemoved: false,
+          outputCleanup: {
+            requested: deleteOutput,
+            status: deleteOutput ? "failed" : "not-requested",
+            path: target.outputPath,
+            reason: deleteOutput ? errMsg : null,
+          },
+          historyState: "failed",
+          updatedAt: this.sampledIso(),
+          error: errMsg,
+        };
+        this.operations.save(failedOp);
+        return failedOp;
+      }
+    }
+
+    const outcome = await this.ports.closeSessionVerified({
+      sessionId: target.sessionId,
+      action: ticket.action,
+    });
+    const historyRec = target.runId
+      ? this.ports.getHistoryRun(target.runId)
+      : null;
+    const historyState: CloseOperationRecord["historyState"] = historyRec
+      ? "committed"
+      : outcome.processExited
+        ? "unknown"
+        : "pending";
+    const finalOp: CloseOperationRecord = {
+      ...initialOp,
+      status: outcome.status,
+      savedConfirmed: outcome.savedConfirmed,
+      outputCid: outcome.outputCid ?? historyRec?.outputCid ?? null,
+      candidateOutputCid: outcome.candidateOutputCid,
+      processExited: outcome.processExited,
+      historyState,
+      updatedAt: this.sampledIso(),
+      error: outcome.error,
+    };
+    this.operations.save(finalOp);
+    return finalOp;
   }
 }

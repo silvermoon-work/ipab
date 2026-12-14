@@ -282,7 +282,7 @@ export function SessionsView({
           <div
             className="segmented sessions-scope-tabs"
             role="tablist"
-            aria-label="Sessions 视角"
+            aria-label="会话视角"
           >
             {SCOPE_TABS.map((tabItem) => (
               <button
@@ -307,36 +307,50 @@ export function SessionsView({
             ))}
           </div>
 
-          <div className="sessions-local-search">
-            <Search
-              size={14}
-              aria-hidden="true"
-              className="sessions-search-icon"
-            />
-            <input
-              type="search"
-              className="sessions-search-input"
-              value={query}
-              onChange={(event) => {
-                setQuery(event.target.value);
-              }}
-              aria-label="仅筛选已载入的本机 Sessions（全部空间）"
-              placeholder="筛选已载入的本机 Sessions（应用、内容、来源、参数…）"
-              data-testid="sessions-local-search"
-            />
-            {query.length > 0 && (
-              <button
-                type="button"
-                className="icon-btn"
-                aria-label="清空本地筛选"
-                title="清空本地筛选"
-                onClick={() => {
-                  setQuery("");
+          <div className="sessions-toolbar-right">
+            <div className="sessions-local-search">
+              <Search
+                size={14}
+                aria-hidden="true"
+                className="sessions-search-icon"
+              />
+              <input
+                type="search"
+                className="sessions-search-input"
+                value={query}
+                onChange={(event) => {
+                  setQuery(event.target.value);
                 }}
-              >
-                <X size={13} aria-hidden="true" />
-              </button>
-            )}
+                aria-label="仅筛选已载入的本机会话（全部空间）"
+                placeholder="筛选已载入会话…"
+                data-testid="sessions-local-search"
+              />
+              {query.length > 0 && (
+                <button
+                  type="button"
+                  className="icon-btn"
+                  aria-label="清空本地筛选"
+                  title="清空本地筛选"
+                  onClick={() => {
+                    setQuery("");
+                  }}
+                >
+                  <X size={13} aria-hidden="true" />
+                </button>
+              )}
+            </div>
+
+            <button
+              type="button"
+              className="btn btn-ghost btn-sm sessions-refresh-btn"
+              data-testid="sessions-refresh-btn"
+              aria-label="刷新会话列表"
+              disabled={busy || loading}
+              onClick={onRetryRuns}
+            >
+              <RefreshCw size={13} aria-hidden="true" />
+              <span>刷新</span>
+            </button>
           </div>
         </div>
       </header>

@@ -31,12 +31,17 @@ import { createMcpConsoleClient } from "../src/web/mcp-view.js";
 import {
   formatCidContentLink,
   parentDirPath,
+  type ConnectionsResponse,
   type ConsoleClientPort,
   type ConsoleFsEntry,
   type ConsoleFsListResponse,
   type ConsoleFsSearchResponse,
+  type DiagnosticsResponse,
   type InitialConsoleBootstrap,
+  type OverviewResponse,
   type RunEntry,
+  type RunsResponse,
+  type StorageResponse,
   type SwarmCatalogEntry,
   type SwarmsResponse,
 } from "../src/shared/model.js";
@@ -85,24 +90,65 @@ async function selectSwarmViaMenu(
   });
 }
 
-async function selectGlobalViewViaMenu(
+async function selectWorkspaceTab(
   container: HTMLElement,
-  viewId: "runs" | "overview" | "connections" | "storage" | "diagnostics",
+  workspace: "files" | "runs",
+): Promise<void> {
+  const btn = container.querySelector<HTMLButtonElement>(
+    `[data-testid="workspace-tab-${workspace}"]`,
+  );
+  if (!btn) {
+    throw new Error(`Missing workspace tab button for ${workspace}`);
+  }
+  await act(async () => {
+    btn.click();
+    await Promise.resolve();
+  });
+}
+
+async function openSystemSettingsViaMenu(
+  container: HTMLElement,
+  section?: "connections" | "storage" | "diagnostics" | "profile",
 ): Promise<void> {
   await act(async () => {
     openSwarmProfileMenu(container);
     await Promise.resolve();
   });
-  const item = document.querySelector<HTMLElement>(
-    `[data-global-view="${viewId}"]`,
+  if (section === "profile") {
+    const profileItem = document.querySelector<HTMLElement>(
+      '[data-testid="menu-open-profile"]',
+    );
+    if (!profileItem) {
+      throw new Error("Missing menu-open-profile item");
+    }
+    await act(async () => {
+      profileItem.click();
+      await Promise.resolve();
+    });
+    return;
+  }
+  const settingsItem = document.querySelector<HTMLElement>(
+    '[data-testid="menu-open-system-settings"]',
   );
-  if (!item) {
-    throw new Error(`Missing global view menu item for ${viewId}`);
+  if (!settingsItem) {
+    throw new Error("Missing menu-open-system-settings item");
   }
   await act(async () => {
-    item.click();
+    settingsItem.click();
     await Promise.resolve();
   });
+  if (section) {
+    const navBtn = container.querySelector<HTMLButtonElement>(
+      `[data-testid="system-nav-${section}"]`,
+    );
+    if (!navBtn) {
+      throw new Error(`Missing system-nav-${section} button`);
+    }
+    await act(async () => {
+      navBtn.click();
+      await Promise.resolve();
+    });
+  }
 }
 
 function sampleBootstrap(): InitialConsoleBootstrap {
@@ -623,16 +669,26 @@ describe("System Console UI & dual adapters (mock)", { tags: ["mock"] }, () => {
         await Promise.resolve();
       });
       expect(container.textContent).toContain("IPAB Console");
-      expect(container.textContent).toContain("unknown (not estimated)");
+      // defaultTab: "overview" automatically falls back to "空间与连接"
+      expect(
+        container.querySelector('[data-testid="global-system-view"]'),
+      ).toBeTruthy();
+      expect(
+        container
+          .querySelector('[data-testid="system-nav-connections"]')
+          ?.getAttribute("aria-selected"),
+      ).toBe("true");
+      expect(container.textContent).toContain("空间与连接");
 
-      // Switch to Sessions, select row (auto-inspects session), inspect log, preview close -> Escape cancel -> preview -> confirm
+      // Switch to Sessions via top bar segmented control, select row, inspect log, preview close -> Escape cancel -> preview -> confirm
       const buttons = () => [...container.querySelectorAll("button")];
-      await act(async () => {
-        buttons()
-          .find((b) => b.textContent === "Sessions")!
-          .click();
-        await Promise.resolve();
-      });
+      await selectWorkspaceTab(container, "runs");
+      expect(
+        container.querySelector('[data-testid="global-system-view"]'),
+      ).toBeNull();
+      expect(
+        container.querySelector('[data-testid="sessions-view"]'),
+      ).toBeTruthy();
       await act(async () => {
         container
           .querySelector<HTMLButtonElement>('[data-session-key="run:r1"]')!
@@ -690,12 +746,15 @@ describe("System Console UI & dual adapters (mock)", { tags: ["mock"] }, () => {
       });
       expect(container.textContent).not.toContain("savedConfirmed=true");
 
-      // Connections (Swarms) + Probe Hubs
-      await selectGlobalViewViaMenu(container, "connections");
-      expect(container.textContent).toContain("reach:not-applicable");
+      // Connections (空间与连接) + Probe All
+      await openSystemSettingsViaMenu(container, "connections");
+      expect(container.textContent).toContain("空间与连接");
+      expect(container.textContent).toContain("本机");
       await act(async () => {
-        buttons()
-          .find((b) => buttonLabel(b) === "Probe Hubs")!
+        container
+          .querySelector<HTMLButtonElement>(
+            '[data-testid="connections-probe-all"]',
+          )!
           .click();
         await Promise.resolve();
       });
@@ -703,15 +762,19 @@ describe("System Console UI & dual adapters (mock)", { tags: ["mock"] }, () => {
 
       // Storage & Diagnostics (malicious path rendered as plain text, not executed)
       await act(async () => {
-        buttons()
-          .find((b) => b.textContent === "Storage")!
+        container
+          .querySelector<HTMLButtonElement>(
+            '[data-testid="system-nav-storage"]',
+          )!
           .click();
         await Promise.resolve();
       });
-      expect(container.textContent).toContain("unknown (null)");
+      expect(container.textContent).toContain("未估算");
       await act(async () => {
-        buttons()
-          .find((b) => b.textContent === "Diagnostics")!
+        container
+          .querySelector<HTMLButtonElement>(
+            '[data-testid="system-nav-diagnostics"]',
+          )!
           .click();
         await Promise.resolve();
       });
@@ -724,12 +787,12 @@ describe("System Console UI & dual adapters (mock)", { tags: ["mock"] }, () => {
       );
       await act(async () => {
         buttons()
-          .find((b) => buttonLabel(b) === "Refresh")!
+          .find((b) => buttonLabel(b) === "刷新")!
           .click();
         await Promise.resolve();
       });
       expect(container.textContent).toContain("daemon temporarily unavailable");
-      expect(container.textContent).toContain("Showing last known (stale)");
+      expect(container.textContent).toContain("显示上次观测结果");
       expect(container.textContent).toContain("/docs/<script>bad</script>");
 
       // Unmount only tears down UI; never invokes closePreview/closeCommit
@@ -847,23 +910,23 @@ describe("System Console UI & dual adapters (mock)", { tags: ["mock"] }, () => {
       });
       const buttons = () => [...container.querySelectorAll("button")];
 
-      // Polling advances while visible, pauses while hidden, resumes on visible
-      const beforePoll = vi.mocked(client.overview).mock.calls.length;
+      // Polling advances while visible, pauses while hidden, resumes on visible (defaultTab: "overview" -> "connections")
+      const beforePoll = vi.mocked(client.connections).mock.calls.length;
       await act(async () => {
         await vi.advanceTimersByTimeAsync(3100);
       });
-      expect(vi.mocked(client.overview).mock.calls.length).toBeGreaterThan(
+      expect(vi.mocked(client.connections).mock.calls.length).toBeGreaterThan(
         beforePoll,
       );
       Object.defineProperty(document, "visibilityState", {
         configurable: true,
         value: "hidden",
       });
-      const hiddenCount = vi.mocked(client.overview).mock.calls.length;
+      const hiddenCount = vi.mocked(client.connections).mock.calls.length;
       await act(async () => {
         await vi.advanceTimersByTimeAsync(6200);
       });
-      expect(vi.mocked(client.overview).mock.calls.length).toBe(hiddenCount);
+      expect(vi.mocked(client.connections).mock.calls.length).toBe(hiddenCount);
       Object.defineProperty(document, "visibilityState", {
         configurable: true,
         value: "visible",
@@ -872,17 +935,12 @@ describe("System Console UI & dual adapters (mock)", { tags: ["mock"] }, () => {
         document.dispatchEvent(new Event("visibilitychange"));
         await Promise.resolve();
       });
-      expect(vi.mocked(client.overview).mock.calls.length).toBeGreaterThan(
+      expect(vi.mocked(client.connections).mock.calls.length).toBeGreaterThan(
         hiddenCount,
       );
 
       // Runs: select row, inspect log pagination + stderr + close logs, switch scope tab
-      await act(async () => {
-        buttons()
-          .find((b) => b.textContent === "Sessions")!
-          .click();
-        await Promise.resolve();
-      });
+      await selectWorkspaceTab(container, "runs");
       await act(async () => {
         container
           .querySelector<HTMLButtonElement>('[data-session-key="run:r1"]')!
@@ -941,19 +999,13 @@ describe("System Console UI & dual adapters (mock)", { tags: ["mock"] }, () => {
       );
 
       // Partial storage warning + missing count
-      await selectGlobalViewViaMenu(container, "storage");
-      expect(container.textContent).toContain(
-        "Partial observation (missing_blocks)",
-      );
-      expect(container.textContent).toContain("missing (1)");
+      await openSystemSettingsViaMenu(container, "storage");
+      expect(container.textContent).toContain("部分观测");
+      expect(container.textContent).toContain("missing_blocks");
+      expect(container.textContent).toContain("缺失 1 块");
 
       // Inspect session error & close preview/commit errors handled gracefully
-      await act(async () => {
-        buttons()
-          .find((b) => b.textContent === "Sessions")!
-          .click();
-        await Promise.resolve();
-      });
+      await selectWorkspaceTab(container, "runs");
       await act(async () => {
         buttons()
           .find((b) => b.textContent.includes("全部"))!
@@ -1017,8 +1069,10 @@ describe("System Console UI & dual adapters (mock)", { tags: ["mock"] }, () => {
         nextCursor: null,
       });
       await act(async () => {
-        buttons()
-          .find((b) => buttonLabel(b) === "Refresh")!
+        container
+          .querySelector<HTMLButtonElement>(
+            '[data-testid="sessions-refresh-btn"]',
+          )!
           .click();
         await Promise.resolve();
       });
@@ -1052,14 +1106,16 @@ describe("System Console UI & dual adapters (mock)", { tags: ["mock"] }, () => {
         ],
         nextCursor: null,
       });
-      await selectGlobalViewViaMenu(container, "connections");
+      await openSystemSettingsViaMenu(container, "connections");
       expect(container.textContent).toContain("HUB_UNAVAILABLE");
       vi.mocked(client.refresh).mockRejectedValueOnce(
         new Error("probe failed"),
       );
       await act(async () => {
-        buttons()
-          .find((b) => buttonLabel(b) === "Probe Hubs")!
+        container
+          .querySelector<HTMLButtonElement>(
+            '[data-testid="connections-probe-all"]',
+          )!
           .click();
         await Promise.resolve();
       });
@@ -1074,12 +1130,16 @@ describe("System Console UI & dual adapters (mock)", { tags: ["mock"] }, () => {
         nextCursor: null,
       });
       await act(async () => {
-        buttons()
-          .find((b) => b.textContent === "Diagnostics")!
+        container
+          .querySelector<HTMLButtonElement>(
+            '[data-testid="system-nav-diagnostics"]',
+          )!
           .click();
         await Promise.resolve();
       });
-      expect(container.textContent).toContain("No write or conflict events");
+      expect(container.textContent).toContain(
+        "观测起点以来暂无写入冲突或同步异常记录。",
+      );
 
       // Inspect session with no allowedCloseActions + run with committed outputCid & no session
       vi.mocked(client.runs).mockResolvedValueOnce({
@@ -1150,12 +1210,7 @@ describe("System Console UI & dual adapters (mock)", { tags: ["mock"] }, () => {
         ],
         nextCursor: null,
       });
-      await act(async () => {
-        buttons()
-          .find((b) => b.textContent === "Sessions")!
-          .click();
-        await Promise.resolve();
-      });
+      await selectWorkspaceTab(container, "runs");
       vi.mocked(client.session).mockResolvedValueOnce({
         snapshotVersion: 13,
         sampledAt: "2026-12-08T01:00:10.000Z",
@@ -1200,8 +1255,8 @@ describe("System Console UI & dual adapters (mock)", { tags: ["mock"] }, () => {
         items: [],
         nextCursor: null,
       });
-      await selectGlobalViewViaMenu(container, "connections");
-      expect(container.textContent).toContain("No Swarm or Hub registrations");
+      await openSystemSettingsViaMenu(container, "connections");
+      expect(container.textContent).toContain("暂未发现已登记的空间或连接。");
 
       await act(async () => {
         root.unmount();
@@ -1436,11 +1491,8 @@ describe("System Console UI & dual adapters (mock)", { tags: ["mock"] }, () => {
         await flush();
       });
       // Switch to Sessions tab -> inspect session with reason -> open close preview -> click Cancel
-      const runsBtn = Array.from(host.querySelectorAll("button")).find(
-        (b) => b.textContent.trim() === "Sessions",
-      )!;
+      await selectWorkspaceTab(host, "runs");
       await act(async () => {
-        runsBtn.click();
         await flush();
       });
       const sessionRow = host.querySelector<HTMLButtonElement>(
@@ -1471,9 +1523,14 @@ describe("System Console UI & dual adapters (mock)", { tags: ["mock"] }, () => {
       expect(host.textContent).not.toContain("确认：归档残留记录");
 
       // Switch to Diagnostics tab to render nullable swarm/path/seq fields
-      await selectGlobalViewViaMenu(host, "diagnostics");
+      await openSystemSettingsViaMenu(host, "diagnostics");
       expect(host.textContent).toContain("PATH_CONFLICT");
-      expect(host.textContent).toContain("seq=—");
+      expect(host.textContent).toContain("（未记录路径）");
+      expect(host.textContent).toContain("本机 / 未知空间");
+      expect(
+        host.querySelector('[data-testid="diagnostic-tech-details"]')
+          ?.textContent,
+      ).toContain("—");
     } finally {
       await act(async () => {
         root.unmount();
@@ -1627,48 +1684,36 @@ describe(
           await Promise.resolve();
         });
 
-        const scopePanel = container.querySelector(
-          '[aria-label="Current Swarm Scope"]',
-        );
-        expect(scopePanel?.textContent).toContain("当前 Swarm 作用域");
-        expect(scopePanel?.textContent).toContain("seq=42");
-        expect(scopePanel?.textContent).toContain(
-          "https://hub-team.example.invalid",
-        );
-
-        // Overview global cards have 本机全局范围 badges
-        expect(
-          container.querySelectorAll(".global-scope-badge").length,
-        ).toBeGreaterThanOrEqual(4);
-
-        // Persist across Sessions + all 4 global views and verify Connections highlight
-        const buttons = () => [...container.querySelectorAll("button")];
-        await act(async () => {
-          buttons()
-            .find((b) => b.textContent === "Sessions")!
-            .click();
-          await Promise.resolve();
-        });
+        // DefaultTab "overview" renders System Settings -> Connections; hubTeam is highlighted without filtering
         expect(getSwarmProfileTriggerText(container)).toContain("team");
-        expect(container.textContent).toContain("本机全局范围");
+        expect(container.textContent).toContain("本机全局设置");
 
-        for (const viewId of [
+        // Persist across Sessions + all 4 system settings sections and verify Connections highlight
+        await selectWorkspaceTab(container, "runs");
+        expect(getSwarmProfileTriggerText(container)).toContain("team");
+        expect(
+          container.querySelector('[data-testid="global-system-view"]'),
+        ).toBeNull();
+
+        for (const sectionId of [
           "connections",
           "storage",
           "diagnostics",
-          "overview",
+          "profile",
         ] as const) {
-          await selectGlobalViewViaMenu(container, viewId);
+          await openSystemSettingsViaMenu(container, sectionId);
           expect(getSwarmProfileTriggerText(container)).toContain("team");
-          expect(container.textContent).toContain("本机全局范围");
-          if (viewId === "connections") {
-            const rows = container.querySelectorAll("tbody tr");
-            expect(rows.length).toBe(4);
-            const selectedRow = container.querySelector(
-              "tbody tr.row-selected",
+          expect(container.textContent).toContain("本机全局设置");
+          if (sectionId === "connections") {
+            const listItems = container.querySelectorAll(
+              "[data-connection-key]",
             );
-            expect(selectedRow?.textContent).toContain("当前选中");
-            expect(selectedRow?.textContent).toContain(
+            expect(listItems.length).toBe(4);
+            const selectedItem = container.querySelector(
+              `[data-connection-key="${hubTeam.identityKey}"]`,
+            );
+            expect(selectedItem?.textContent).toContain("当前浏览");
+            expect(container.textContent).toContain(
               "https://hub-team.example.invalid",
             );
           }
@@ -1892,8 +1937,8 @@ describe(
               },
             }),
           );
-          const refreshBtn = [...vp1.querySelectorAll("button")].find(
-            (b) => buttonLabel(b) === "Refresh",
+          const refreshBtn = vp1.querySelector<HTMLButtonElement>(
+            '[data-testid="connections-probe-all"]',
           )!;
           await act(async () => {
             refreshBtn.click();
@@ -1923,8 +1968,8 @@ describe(
       const hubA = (seq: number) =>
         makeSwarmEntry({
           identityKey: "hub:https://a.example.invalid:o1:s1",
-          alias: "hubA",
-          displayName: "hubA",
+          alias: `hubA-s${seq}`,
+          displayName: `hubA-s${seq}`,
           lastSeq: seq,
         });
       const hubB = makeSwarmEntry({
@@ -1965,17 +2010,15 @@ describe(
         await selectSwarmViaMenu(container, hubA(1).identityKey);
         await selectSwarmViaMenu(container, hubB.identityKey);
         expect(getSwarmProfileTriggerText(container)).toContain("hubB");
-        expect(container.textContent).toContain("加载状态中…");
 
-        // Stale reqA rejects while reqB is still pending -> busy/loading must stay active and no error banner shown
+        // Stale reqA rejects while reqB is still pending -> no error banner shown
         await act(async () => {
           reqA.reject(new Error("stale A failure"));
           await Promise.resolve();
         });
-        expect(container.textContent).toContain("加载状态中…");
         expect(container.textContent).not.toContain("stale A failure");
 
-        // Resolve reqB -> shows hubB seq=99 and auto-refreshes hubB in background
+        // Resolve reqB -> shows hubB and auto-refreshes hubB in background
         await act(async () => {
           reqB.resolve(
             sampleSwarmsResponse({ items: [localEntry, hubA(1), hubB] }),
@@ -1984,7 +2027,7 @@ describe(
           await Promise.resolve();
           await Promise.resolve();
         });
-        expect(container.textContent).toContain("seq=99");
+        expect(getSwarmProfileTriggerText(container)).toContain("hubB");
         expect(client.refresh).toHaveBeenCalledWith({
           identityKeys: [hubB.identityKey],
         });
@@ -2012,7 +2055,7 @@ describe(
           await Promise.resolve();
           await Promise.resolve();
         });
-        expect(container.textContent).toContain("seq=20");
+        expect(getSwarmProfileTriggerText(container)).toContain("hubA-s20");
 
         await act(async () => {
           r2.resolve(
@@ -2023,9 +2066,8 @@ describe(
           );
           await Promise.resolve();
         });
-        expect(getSwarmProfileTriggerText(container)).toContain("hubA");
-        expect(container.textContent).toContain("seq=20");
-        expect(container.textContent).not.toContain("seq=10");
+        expect(getSwarmProfileTriggerText(container)).toContain("hubA-s20");
+        expect(getSwarmProfileTriggerText(container)).not.toContain("hubA-s10");
 
         // Scenario 4: background poll starts, user switches to B before poll resolves, stale poll discarded
         const pollDef = createDeferred<SwarmsResponse>();
@@ -2056,7 +2098,6 @@ describe(
         });
         // Even though stale poll omitted hubB, it was discarded so hubB remains selected!
         expect(getSwarmProfileTriggerText(container)).toContain("hubB");
-        expect(container.textContent).toContain("seq=99");
 
         // Scenario 5: stale background auto-refresh on Hub A resolves/rejects after switching to local -> ignored
         const staleRefreshA = createDeferred<{
@@ -2211,7 +2252,14 @@ describe(
         await act(async () => {
           root.render(
             createElement(ConsoleApp, {
-              initial: sampleBootstrap(),
+              initial: {
+                ...sampleBootstrap(),
+                config: {
+                  schemaVersion: 1,
+                  title: "IPAB System Console",
+                  defaultTab: "files",
+                },
+              },
               client,
               pollIntervalMs: 60_000,
             }),
@@ -2224,7 +2272,6 @@ describe(
         expect(getSwarmProfileTriggerText(container)).toContain(
           legacyOnly.displayName,
         );
-        expect(container.textContent).toContain("Legacy");
         await act(async () => {
           openSwarmProfileMenu(container);
           await Promise.resolve();
@@ -2232,10 +2279,11 @@ describe(
         const menuText =
           document.querySelector('[data-testid="swarm-profile-menu"]')
             ?.textContent ?? "";
+        expect(menuText).toContain("暂不支持");
         expect(menuText).not.toContain("观测过期");
         const refreshDirItem = [
           ...document.querySelectorAll<HTMLElement>('[role="menuitem"]'),
-        ].find((el) => el.textContent.includes("刷新 Swarm 目录"));
+        ].find((el) => el.textContent.includes("刷新空间目录"));
         expect(refreshDirItem).toBeTruthy();
         await act(async () => {
           refreshDirItem!.click();
@@ -2255,10 +2303,10 @@ describe(
         });
         currentItems = [...currentItems, hubErr];
         for (const [entry, expectedText] of [
-          [hubUnauth, "HUB_UNAUTHORIZED"],
-          [hubErr, "PROBE_ERROR"],
-          [hubStale, "seq=33"],
-          [hubUnobs, "被动视图不会自动连网"],
+          [hubUnauth, "unauthorized"],
+          [hubErr, "unexpected probe error"],
+          [hubStale, "hubStale"],
+          [hubUnobs, "hubUnobs"],
         ] as const) {
           await selectSwarmViaMenu(container, entry.identityKey);
           expect(getSwarmProfileTriggerText(container)).toContain(
@@ -2282,7 +2330,7 @@ describe(
           await Promise.resolve();
         });
         expect(getSwarmProfileTriggerText(container)).toContain("hubOffline");
-        expect(container.textContent).toContain("ECONNREFUSED");
+        expect(container.textContent).toContain("offline");
         expect(container.textContent).toContain("auto-refresh unreachable");
 
         vi.mocked(client.refresh).mockRejectedValueOnce(
@@ -2290,7 +2338,7 @@ describe(
         );
         const probeBtn = () =>
           [...container.querySelectorAll("button")].find((b) =>
-            b.textContent.includes("探测连接 / 重试"),
+            buttonLabel(b).includes("重试探测"),
           )!;
         await act(async () => {
           probeBtn().click();
@@ -2316,12 +2364,11 @@ describe(
           await Promise.resolve();
         });
         expect(getSwarmProfileTriggerText(container)).toContain("hubOffline");
-        expect(container.textContent).toContain("seq=77");
+        expect(container.textContent).not.toContain("暂无法浏览目录");
 
         // Switch back to local:builtin cleanly
         await selectSwarmViaMenu(container, "local:builtin");
         expect(getSwarmProfileTriggerText(container)).toContain("local");
-        expect(container.textContent).toContain("本机空间 · 可用");
       } finally {
         await act(async () => {
           root.unmount();
@@ -2399,8 +2446,8 @@ describe(
           sampleSwarmsResponse({ items: [localEntry, hubARenamed, hubB] }),
         );
         const refreshBtn = () =>
-          [...container.querySelectorAll("button")].find(
-            (b) => buttonLabel(b) === "Refresh",
+          container.querySelector<HTMLButtonElement>(
+            '[data-testid="connections-probe-all"]',
           )!;
         await act(async () => {
           refreshBtn().click();
@@ -2589,16 +2636,21 @@ describe(
           await flush();
         });
 
-        // Left: minimalist clickable IPAB Console brand only (no Files/Sessions tabs in TopBar)
+        // Left: IPAB Console brand + primary workspace segmented control (文件 | 会话)
         const brandBtn = container.querySelector<HTMLButtonElement>(
           '[data-testid="topbar-brand"]',
         )!;
         expect(brandBtn.textContent).toContain("IPAB Console");
-        const topbarButtons = [
-          ...container.querySelectorAll<HTMLButtonElement>("header button"),
-        ].map((b) => b.textContent);
-        expect(topbarButtons).not.toContain("Files");
-        expect(topbarButtons).not.toContain("Sessions");
+        const filesTab = container.querySelector<HTMLButtonElement>(
+          '[data-testid="workspace-tab-files"]',
+        )!;
+        const runsTab = container.querySelector<HTMLButtonElement>(
+          '[data-testid="workspace-tab-runs"]',
+        )!;
+        expect(filesTab.textContent).toBe("文件");
+        expect(filesTab.getAttribute("aria-selected")).toBe("true");
+        expect(runsTab.textContent).toContain("会话");
+        expect(runsTab.getAttribute("aria-selected")).toBe("false");
 
         // Center: Spotlight trigger shows current Swarm
         const triggerSearch = container.querySelector(
@@ -2611,7 +2663,7 @@ describe(
         expect(getSwarmProfileTriggerText(container)).toContain("local");
         expect(getSwarmProfileTriggerText(container)).toContain("Wei");
 
-        // Expanded menu shows read-only Profile, Swarms, and 5 Global Views (Sessions first)
+        // Expanded menu shows 3 slimmed sections: 当前身份, 切换空间, 系统管理… (no legacy [data-global-view])
         await act(async () => {
           openSwarmProfileMenu(container);
           await flush();
@@ -2619,24 +2671,18 @@ describe(
         const menu = document.querySelector(
           '[data-testid="swarm-profile-menu"]',
         )!;
-        expect(menu.textContent).toContain("当前 Profile");
+        expect(menu.textContent).toContain("当前身份");
         expect(menu.textContent).toContain("Wei");
+        expect(menu.textContent).toContain("切换空间（仅当前视口）");
         expect(menu.textContent).toContain("team-work");
-        const globalMenuOrder = [
-          ...menu.querySelectorAll<HTMLElement>("[data-global-view]"),
-        ].map((el) => el.getAttribute("data-global-view"));
-        expect(globalMenuOrder).toEqual([
-          "runs",
-          "overview",
-          "connections",
-          "storage",
-          "diagnostics",
-        ]);
-        expect(menu.textContent).toContain("Sessions");
-        expect(menu.textContent).toContain("Overview");
-        expect(menu.textContent).toContain("Swarms");
-        expect(menu.textContent).toContain("Storage");
-        expect(menu.textContent).toContain("Diagnostics");
+        expect(menu.textContent).toContain("系统管理…");
+        expect(menu.querySelectorAll("[data-global-view]")).toHaveLength(0);
+        expect(
+          menu.querySelector('[data-testid="menu-open-profile"]'),
+        ).toBeTruthy();
+        expect(
+          menu.querySelector('[data-testid="menu-open-system-settings"]'),
+        ).toBeTruthy();
 
         // Select team-work updates collapsed trigger and Spotlight trigger
         const teamItem = [
@@ -2651,7 +2697,7 @@ describe(
         expect(getSwarmProfileTriggerText(container)).toContain("team-work");
         expect(triggerSearch.textContent).toContain("在 team-work 中搜索…");
 
-        // Re-render with displayName: null -> fallback to "Profile" / "Profile（未配置名称）"
+        // Re-render with displayName: null -> fallback to "Profile" / "未配置名称"
         await act(async () => {
           root.unmount();
           await flush();
@@ -2681,7 +2727,7 @@ describe(
           const menu2 = document.querySelector(
             '[data-testid="swarm-profile-menu"]',
           )!;
-          expect(menu2.textContent).toContain("Profile（未配置名称）");
+          expect(menu2.textContent).toContain("未配置名称");
         } finally {
           await act(async () => {
             root2.unmount();
@@ -2785,33 +2831,37 @@ describe(
             ?.textContent,
         ).toContain("bafydesignkit1");
 
-        // Switch to Overview via right menu -> replaces main view
-        await selectGlobalViewViaMenu(container, "overview");
+        // Open System Settings via right menu -> replaces main view
+        await openSystemSettingsViaMenu(container, "connections");
         expect(
           container.querySelector('[data-testid="global-system-view"]'),
         ).toBeTruthy();
-        expect(container.textContent).toContain("本机全局范围");
+        expect(container.textContent).toContain("本机全局设置");
 
-        // Quick-switch through Sessions, Swarms, Storage, Diagnostics
-        for (const tabLabel of [
-          "Sessions",
-          "Swarms",
-          "Storage",
-          "Diagnostics",
-        ]) {
+        // Quick-switch through all 4 Chinese system settings sections
+        for (const sectionId of [
+          "storage",
+          "diagnostics",
+          "profile",
+          "connections",
+        ] as const) {
           await act(async () => {
-            [...container.querySelectorAll('[role="tab"]')]
-              .find((b) => b.textContent === tabLabel)!
-              .dispatchEvent(new MouseEvent("click", { bubbles: true }));
+            container
+              .querySelector<HTMLButtonElement>(
+                `[data-testid="system-nav-${sectionId}"]`,
+              )!
+              .click();
             await flush();
           });
-          expect(container.textContent).toContain("本机全局范围");
+          expect(container.textContent).toContain("本机全局设置");
         }
 
-        // Return to Files via "返回 Files" -> preserves projects/alpha & design-kit selection
+        // Return to Files via "← 返回工作区" -> preserves projects/alpha & design-kit selection
         await act(async () => {
-          [...container.querySelectorAll("button")]
-            .find((b) => buttonLabel(b).includes("返回 Files"))!
+          container
+            .querySelector<HTMLButtonElement>(
+              '[data-testid="system-settings-back"]',
+            )!
             .click();
           await flush();
         });
@@ -2823,8 +2873,8 @@ describe(
             ?.textContent,
         ).toContain("projects/alpha/design-kit");
 
-        // Switch to Sessions via right menu and back to Files via TopBar brand click -> still preserved
-        await selectGlobalViewViaMenu(container, "runs");
+        // Switch to Sessions via topbar segmented control and back to Files via TopBar brand click -> still preserved
+        await selectWorkspaceTab(container, "runs");
         expect(
           container.querySelector('[data-session-key="run:r1"]'),
         ).toBeTruthy();
@@ -4780,7 +4830,7 @@ describe(
         });
 
         // Switch to Sessions -> click "需关注" scope
-        await selectGlobalViewViaMenu(container, "runs");
+        await selectWorkspaceTab(container, "runs");
         const attnBtn = [...container.querySelectorAll("button")].find((b) =>
           b.textContent.includes("需关注"),
         )!;
@@ -8294,6 +8344,1615 @@ describe(
           await Promise.resolve();
         });
         container.remove();
+      }
+    });
+  },
+);
+
+describe(
+  "UX-01 TopBar navigation, unshelled SessionsView, and System Settings UI (TC-01 ~ TC-13)",
+  { tags: ["mock"] },
+  () => {
+    const flush = async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    };
+
+    const makeActiveRun = (id: string): RunEntry => ({
+      key: `run:${id}`,
+      runId: id,
+      sessionId: `s-${id}`,
+      origin: "daemon",
+      appCid: "bafyapp",
+      appTitle: `App ${id}`,
+      contentTitle: null,
+      inputCid: null,
+      outputCid: null,
+      candidateOutputCid: null,
+      phase: "running",
+      sessionStatus: "active",
+      readOnly: false,
+      startedAt: "2026-12-14T02:00:00.000Z",
+      endedAt: null,
+      revision: 1,
+      dirty: false,
+      submitted: false,
+      changedFromInput: false,
+      checkpointsCount: 0,
+      metadataSource: "sdk-report",
+      metadataObservedAt: "2026-12-14T02:00:00.000Z",
+      webUrl: null,
+      viewUri: null,
+      pid: 100,
+      processAlive: true,
+      historyEnabled: true,
+      logState: "ok",
+      retentionState: "protected",
+      error: null,
+    });
+
+    it("supports TopBar segmented switching, keyboard ArrowLeft/ArrowRight, brand return, and active sessions badge (TC-01, TC-02, TC-05)", async () => {
+      const client = makeFakeClient();
+      vi.mocked(client.runs).mockResolvedValueOnce({
+        snapshotVersion: 2,
+        sampledAt: "2026-12-14T02:00:00.000Z",
+        scope: "all",
+        items: [],
+        nextCursor: null,
+      });
+
+      const zeroOverview = sampleBootstrap().overview!;
+      const initial: InitialConsoleBootstrap = {
+        ...sampleBootstrap(),
+        config: {
+          schemaVersion: 1,
+          title: "IPAB System Console",
+          defaultTab: "files",
+        },
+        overview: {
+          ...zeroOverview,
+          runs: {
+            ...zeroOverview.runs,
+            value: {
+              ...zeroOverview.runs.value!,
+              activeCount: 0,
+            },
+          },
+        },
+      };
+
+      const container = document.createElement("div");
+      document.body.appendChild(container);
+      const root = createRoot(container);
+      try {
+        await act(async () => {
+          root.render(
+            createElement(ConsoleApp, {
+              initial,
+              client,
+              pollIntervalMs: 60_000,
+            }),
+          );
+          await flush();
+        });
+
+        // activeSessionsCount === 0 -> no badge rendered
+        expect(
+          container.querySelector('[data-testid="workspace-runs-badge"]'),
+        ).toBeNull();
+
+        const filesTab = container.querySelector<HTMLButtonElement>(
+          '[data-testid="workspace-tab-files"]',
+        )!;
+        const runsTab = container.querySelector<HTMLButtonElement>(
+          '[data-testid="workspace-tab-runs"]',
+        )!;
+
+        // Non-arrow key is ignored
+        await act(async () => {
+          filesTab.dispatchEvent(
+            new KeyboardEvent("keydown", { key: "Enter", bubbles: true }),
+          );
+          await flush();
+        });
+        expect(filesTab.getAttribute("aria-selected")).toBe("true");
+
+        // ArrowRight switches from 文件 -> 会话 and focuses runsTab; unshelled SessionsView renders without global-system-view
+        await act(async () => {
+          filesTab.dispatchEvent(
+            new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true }),
+          );
+          await flush();
+        });
+        expect(runsTab.getAttribute("aria-selected")).toBe("true");
+        expect(document.activeElement).toBe(runsTab);
+        expect(
+          container.querySelector('[data-testid="sessions-view"]'),
+        ).toBeTruthy();
+        expect(
+          container.querySelector('[data-testid="global-system-view"]'),
+        ).toBeNull();
+        expect(
+          container.querySelector('[data-testid="workspace-runs-badge"]'),
+        ).toBeNull();
+
+        // Refresh button loads 2 active runs -> badge appears with "2"
+        vi.mocked(client.runs).mockResolvedValueOnce({
+          snapshotVersion: 3,
+          sampledAt: "2026-12-14T02:01:00.000Z",
+          scope: "all",
+          items: [makeActiveRun("a1"), makeActiveRun("a2")],
+          nextCursor: null,
+        });
+        await act(async () => {
+          container
+            .querySelector<HTMLButtonElement>(
+              '[data-testid="sessions-refresh-btn"]',
+            )!
+            .click();
+          await flush();
+        });
+        expect(
+          container.querySelector('[data-testid="workspace-runs-badge"]')
+            ?.textContent,
+        ).toBe("2");
+
+        // ArrowLeft switches back to 文件 and focuses filesTab
+        await act(async () => {
+          runsTab.dispatchEvent(
+            new KeyboardEvent("keydown", { key: "ArrowLeft", bubbles: true }),
+          );
+          await flush();
+        });
+        expect(filesTab.getAttribute("aria-selected")).toBe("true");
+        expect(document.activeElement).toBe(filesTab);
+
+        // Clicking workspace-tab-files directly also keeps files active
+        await selectWorkspaceTab(container, "runs");
+        await selectWorkspaceTab(container, "files");
+        expect(filesTab.getAttribute("aria-selected")).toBe("true");
+      } finally {
+        await act(async () => {
+          root.unmount();
+          await flush();
+        });
+        container.remove();
+      }
+
+      // Overview fallback when runs not yet loaded: activeCount: 3 renders badge "3"
+      const container2 = document.createElement("div");
+      document.body.appendChild(container2);
+      const root2 = createRoot(container2);
+      try {
+        await act(async () => {
+          root2.render(
+            createElement(ConsoleApp, {
+              initial: {
+                ...initial,
+                overview: {
+                  ...zeroOverview,
+                  runs: {
+                    ...zeroOverview.runs,
+                    value: {
+                      ...zeroOverview.runs.value!,
+                      activeCount: 3,
+                    },
+                  },
+                },
+              },
+              client,
+              pollIntervalMs: 60_000,
+            }),
+          );
+          await flush();
+        });
+        expect(
+          container2.querySelector('[data-testid="workspace-runs-badge"]')
+            ?.textContent,
+        ).toBe("3");
+      } finally {
+        await act(async () => {
+          root2.unmount();
+          await flush();
+        });
+        container2.remove();
+      }
+    });
+
+    it("preserves lastWorkspace on ← 返回工作区, remembers lastSystemSection, supports keyboard nav, and renders sidebar overview badges (TC-04, TC-07, TC-08)", async () => {
+      const client = makeFakeClient();
+      const baseOv = sampleBootstrap().overview!;
+      const initial: InitialConsoleBootstrap = {
+        ...sampleBootstrap(),
+        config: {
+          schemaVersion: 1,
+          title: "IPAB System Console",
+          defaultTab: "runs",
+        },
+        overview: {
+          ...baseOv,
+          connections: {
+            ...baseOv.connections,
+            value: { total: 4, stale: 1, unhealthy: 1 },
+          },
+          diagnostics: {
+            ...baseOv.diagnostics,
+            value: {
+              totalRetained: 3,
+              recentConflicts: 2,
+              coverageStart: "2026-12-14T00:00:00.000Z",
+            },
+          },
+        },
+      };
+
+      const container = document.createElement("div");
+      document.body.appendChild(container);
+      const root = createRoot(container);
+      try {
+        await act(async () => {
+          root.render(
+            createElement(ConsoleApp, {
+              initial,
+              client,
+              pollIntervalMs: 60_000,
+            }),
+          );
+          await flush();
+        });
+
+        // Enter System Settings from 会话 -> ← 返回工作区 returns to 会话
+        await openSystemSettingsViaMenu(container, "storage");
+        const backBtn = container.querySelector<HTMLButtonElement>(
+          '[data-testid="system-settings-back"]',
+        )!;
+        expect(backBtn.getAttribute("aria-label")).toBe("返回会话工作区");
+        expect(
+          container.querySelector('[data-testid="system-nav-diagnostics"]')
+            ?.textContent,
+        ).toContain("2");
+
+        // Keyboard navigation in System Settings sidebar: ArrowDown, ArrowUp, ArrowRight, ArrowLeft, ignored key
+        const storageNav = container.querySelector<HTMLButtonElement>(
+          '[data-testid="system-nav-storage"]',
+        )!;
+        await act(async () => {
+          storageNav.dispatchEvent(
+            new KeyboardEvent("keydown", { key: "Tab", bubbles: true }),
+          );
+          await flush();
+        });
+        expect(storageNav.getAttribute("aria-selected")).toBe("true");
+
+        await act(async () => {
+          storageNav.dispatchEvent(
+            new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true }),
+          );
+          await flush();
+        });
+        const diagNav = container.querySelector<HTMLButtonElement>(
+          '[data-testid="system-nav-diagnostics"]',
+        )!;
+        expect(diagNav.getAttribute("aria-selected")).toBe("true");
+        expect(document.activeElement).toBe(diagNav);
+
+        await act(async () => {
+          diagNav.dispatchEvent(
+            new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true }),
+          );
+          await flush();
+        });
+        const profileNav = container.querySelector<HTMLButtonElement>(
+          '[data-testid="system-nav-profile"]',
+        )!;
+        expect(profileNav.getAttribute("aria-selected")).toBe("true");
+
+        await act(async () => {
+          profileNav.dispatchEvent(
+            new KeyboardEvent("keydown", { key: "ArrowLeft", bubbles: true }),
+          );
+          await flush();
+        });
+        expect(diagNav.getAttribute("aria-selected")).toBe("true");
+
+        await act(async () => {
+          diagNav.dispatchEvent(
+            new KeyboardEvent("keydown", { key: "ArrowUp", bubbles: true }),
+          );
+          await flush();
+        });
+        expect(storageNav.getAttribute("aria-selected")).toBe("true");
+
+        // Click ← 返回工作区 -> returns to 会话
+        await act(async () => {
+          backBtn.click();
+          await flush();
+        });
+        expect(
+          container.querySelector('[data-testid="sessions-view"]'),
+        ).toBeTruthy();
+
+        // Reopen System Settings via menu-open-system-settings (no explicit section) -> restores lastSystemSection ("storage")
+        await openSystemSettingsViaMenu(container);
+        expect(
+          container
+            .querySelector('[data-testid="system-nav-storage"]')
+            ?.getAttribute("aria-selected"),
+        ).toBe("true");
+
+        // Switch to 文件 via brand click, enter System Settings via menu-open-profile, and return to 文件
+        await act(async () => {
+          container
+            .querySelector<HTMLButtonElement>('[data-testid="topbar-brand"]')!
+            .click();
+          await flush();
+        });
+        await openSystemSettingsViaMenu(container, "profile");
+        expect(
+          container.querySelector('[data-testid="profile-section"]'),
+        ).toBeTruthy();
+        expect(
+          container
+            .querySelector('[data-testid="system-settings-back"]')
+            ?.getAttribute("aria-label"),
+        ).toBe("返回文件工作区");
+        await act(async () => {
+          container
+            .querySelector<HTMLButtonElement>(
+              '[data-testid="system-settings-back"]',
+            )!
+            .click();
+          await flush();
+        });
+        expect(
+          container
+            .querySelector('[data-testid="workspace-tab-files"]')
+            ?.getAttribute("aria-selected"),
+        ).toBe("true");
+      } finally {
+        await act(async () => {
+          root.unmount();
+          await flush();
+        });
+        container.remove();
+      }
+    });
+
+    it("covers ConnectionsSection multi-type list, single-connection probe, error handling, and technical details (TC-09)", async () => {
+      const client = makeFakeClient();
+      const pendingConn = new Promise<never>(() => {});
+      vi.mocked(client.connections).mockReturnValueOnce(pendingConn);
+
+      const container = document.createElement("div");
+      document.body.appendChild(container);
+      const root = createRoot(container);
+      try {
+        // Loading state when connections is null
+        await act(async () => {
+          root.render(
+            createElement(ConsoleApp, {
+              initial: {
+                ...sampleBootstrap(),
+                config: {
+                  schemaVersion: 1,
+                  title: "IPAB System Console",
+                  defaultTab: "connections",
+                },
+              },
+              client,
+              pollIntervalMs: 60_000,
+            }),
+          );
+          await flush();
+        });
+        expect(container.textContent).toContain("正在加载空间与连接…");
+      } finally {
+        await act(async () => {
+          root.unmount();
+          await flush();
+        });
+      }
+
+      // Rich multi-type connections + single-connection probe + error
+      const hubOkKey = "hub:https://ok.example:o1:s1";
+      const hubUnobsKey = "hub:https://unobs.example:o2:s2";
+      const hubOfflineKey = "hub:https://off.example:o3:s3";
+      const hubDeniedKey = "hub:https://denied.example:o4:s4";
+      const legacyKey = "legacy:https://leg.example";
+      vi.mocked(client.connections).mockResolvedValue({
+        snapshotVersion: 2,
+        sampledAt: "2026-12-14T03:00:00.000Z",
+        observedAt: "2026-12-14T03:00:00.000Z",
+        items: [
+          {
+            identityKey: "local:builtin",
+            transport: "local",
+            alias: "local",
+            url: null,
+            owner: null,
+            swarmId: "local",
+            reachability: "ok",
+            trust: "ok",
+            read: "ok",
+            write: "ok",
+            lastSeq: 1,
+            lastHeadCid: "bafylocal",
+            observedAt: "2026-12-14T03:00:00.000Z",
+            lastSuccessAt: "2026-12-14T03:00:00.000Z",
+            lastFailureAt: null,
+            stale: false,
+            errorCode: null,
+            errorMessage: null,
+          },
+          {
+            identityKey: hubOkKey,
+            transport: "hub",
+            alias: "prod-hub",
+            url: "https://ok.example",
+            owner: "ed25519:o1",
+            swarmId: "s1",
+            reachability: "ok",
+            trust: "ok",
+            read: "ok",
+            write: "ok",
+            lastSeq: 42,
+            lastHeadCid: "bafyhead42",
+            observedAt: "2026-12-14T03:00:00.000Z",
+            lastSuccessAt: "2026-12-14T03:00:00.000Z",
+            lastFailureAt: null,
+            stale: true,
+            errorCode: null,
+            errorMessage: null,
+          },
+          {
+            identityKey: hubUnobsKey,
+            transport: "hub",
+            alias: null,
+            url: "https://unobs.example",
+            owner: "ed25519:o2",
+            swarmId: "s2",
+            reachability: "unobserved",
+            trust: "unobserved",
+            read: "unobserved",
+            write: "unobserved",
+            lastSeq: null,
+            lastHeadCid: null,
+            observedAt: null,
+            lastSuccessAt: null,
+            lastFailureAt: null,
+            stale: false,
+            errorCode: null,
+            errorMessage: null,
+          },
+          {
+            identityKey: hubOfflineKey,
+            transport: "hub",
+            alias: "offline-hub",
+            url: "https://off.example",
+            owner: "ed25519:o3",
+            swarmId: "s3",
+            reachability: "offline",
+            trust: "unobserved",
+            read: "unobserved",
+            write: "unobserved",
+            lastSeq: null,
+            lastHeadCid: null,
+            observedAt: "2026-12-14T02:50:00.000Z",
+            lastSuccessAt: null,
+            lastFailureAt: "2026-12-14T02:50:00.000Z",
+            stale: true,
+            errorCode: "ECONNREFUSED",
+            errorMessage: "dial refused",
+          },
+          {
+            identityKey: hubDeniedKey,
+            transport: "hub",
+            alias: "denied-hub",
+            url: "https://denied.example",
+            owner: "ed25519:o4",
+            swarmId: "s4",
+            reachability: "ok",
+            trust: "ok",
+            read: "denied",
+            write: "denied",
+            lastSeq: null,
+            lastHeadCid: null,
+            observedAt: "2026-12-14T02:55:00.000Z",
+            lastSuccessAt: null,
+            lastFailureAt: "2026-12-14T02:55:00.000Z",
+            stale: false,
+            errorCode: null,
+            errorMessage: "forbidden",
+          },
+          {
+            identityKey: legacyKey,
+            transport: "legacy",
+            alias: "old-space",
+            url: "https://leg.example",
+            owner: null,
+            swarmId: null,
+            reachability: "unsupported",
+            trust: "unsupported",
+            read: "unsupported",
+            write: "unsupported",
+            lastSeq: null,
+            lastHeadCid: null,
+            observedAt: null,
+            lastSuccessAt: null,
+            lastFailureAt: null,
+            stale: false,
+            errorCode: null,
+            errorMessage: null,
+          },
+        ],
+        nextCursor: null,
+      });
+
+      const root2 = createRoot(container);
+      try {
+        await act(async () => {
+          root2.render(
+            createElement(ConsoleApp, {
+              initial: {
+                ...sampleBootstrap(),
+                config: {
+                  schemaVersion: 1,
+                  title: "IPAB System Console",
+                  defaultTab: "connections",
+                },
+              },
+              client,
+              pollIntervalMs: 60_000,
+            }),
+          );
+          await flush();
+        });
+
+        // local has 当前浏览 badge; unnamed hub renders (未命名)
+        expect(container.textContent).toContain("当前浏览");
+        expect(container.textContent).toContain("(未命名)");
+        expect(container.textContent).toContain("Legacy");
+
+        // Select offline-hub -> shows 离线, ECONNREFUSED, dial refused, 重试 button
+        await act(async () => {
+          container
+            .querySelector<HTMLButtonElement>(
+              `[data-connection-key="${hubOfflineKey}"]`,
+            )!
+            .click();
+          await flush();
+        });
+        expect(container.textContent).toContain("ECONNREFUSED");
+        expect(container.textContent).toContain("dial refused");
+        expect(container.textContent).toContain("缓存可能过期");
+
+        // Single-connection probe succeeds and updates item + appends newly discovered connection
+        const newKey = "hub:https://new.example:o5:s5";
+        vi.mocked(client.refresh).mockResolvedValueOnce({
+          sampledAt: "2026-12-14T03:05:00.000Z",
+          refreshed: 1,
+          failed: 0,
+          connections: [
+            {
+              identityKey: hubOfflineKey,
+              transport: "hub",
+              alias: "offline-hub",
+              url: "https://off.example",
+              owner: "ed25519:o3",
+              swarmId: "s3",
+              reachability: "ok",
+              trust: "ok",
+              read: "ok",
+              write: "ok",
+              lastSeq: 12,
+              lastHeadCid: "bafyrecovered",
+              observedAt: "2026-12-14T03:05:00.000Z",
+              lastSuccessAt: "2026-12-14T03:05:00.000Z",
+              lastFailureAt: null,
+              stale: false,
+              errorCode: null,
+              errorMessage: null,
+            },
+            {
+              identityKey: newKey,
+              transport: "hub",
+              alias: "new-hub",
+              url: "https://new.example",
+              owner: "ed25519:o5",
+              swarmId: "s5",
+              reachability: "ok",
+              trust: "ok",
+              read: "ok",
+              write: "ok",
+              lastSeq: 1,
+              lastHeadCid: "bafynew",
+              observedAt: "2026-12-14T03:05:00.000Z",
+              lastSuccessAt: "2026-12-14T03:05:00.000Z",
+              lastFailureAt: null,
+              stale: false,
+              errorCode: null,
+              errorMessage: null,
+            },
+          ],
+        });
+        await act(async () => {
+          container
+            .querySelector<HTMLButtonElement>(
+              '[data-testid="connection-probe-one"]',
+            )!
+            .click();
+          await flush();
+        });
+        expect(client.refresh).toHaveBeenCalledWith({
+          identityKeys: [hubOfflineKey],
+        });
+        expect(container.textContent).toContain("bafyrecovered");
+        expect(container.textContent).toContain("new-hub");
+
+        // Single-connection probe failure surfaces error banner
+        vi.mocked(client.refresh).mockRejectedValueOnce(
+          new Error("single probe timeout"),
+        );
+        await act(async () => {
+          container
+            .querySelector<HTMLButtonElement>(
+              '[data-testid="connection-probe-one"]',
+            )!
+            .click();
+          await flush();
+        });
+        expect(container.textContent).toContain("single probe timeout");
+
+        // Select denied-hub -> error fallback PROBE_FAILED & 无权限
+        await act(async () => {
+          container
+            .querySelector<HTMLButtonElement>(
+              `[data-connection-key="${hubDeniedKey}"]`,
+            )!
+            .click();
+          await flush();
+        });
+        expect(container.textContent).toContain("PROBE_FAILED");
+        expect(container.textContent).toContain("无权限");
+      } finally {
+        await act(async () => {
+          root2.unmount();
+          await flush();
+        });
+        container.remove();
+      }
+    });
+
+    it("covers StorageSection zero-cache vs non-zero ratio bar, category labels, partial observation, and tech details (TC-10)", async () => {
+      const client = makeFakeClient();
+      vi.mocked(client.storage)
+        .mockResolvedValueOnce({
+          snapshotVersion: 1,
+          sampledAt: "2026-12-14T04:00:00.000Z",
+          observedAt: "2026-12-14T04:00:00.000Z",
+          completeness: "complete",
+          storage: {
+            cachedBytes: 0,
+            pinnedBytes: 0,
+            protectedBytes: 0,
+            reclaimableBytes: null,
+            reclaimableNote: "not estimated",
+            overlapNote: "dedup note",
+            complete: true,
+            incompleteReason: null,
+            tempProtection: {
+              intentRoots: 0,
+              directIntentRoots: 0,
+              stagedBlocks: 0,
+              uniqueLocalBytes: 0,
+            },
+            hostBuiltin: {
+              count: 1,
+              names: ["console"],
+              totalBlockBytes: 512,
+              note: "builtin car note",
+            },
+            owners: [],
+            truncated: false,
+            nextCursor: null,
+          },
+        })
+        .mockResolvedValueOnce({
+          snapshotVersion: 2,
+          sampledAt: "2026-12-14T04:01:00.000Z",
+          observedAt: "2026-12-14T04:01:00.000Z",
+          completeness: "partial",
+          storage: {
+            cachedBytes: 1000,
+            pinnedBytes: 400,
+            protectedBytes: 600,
+            reclaimableBytes: null,
+            reclaimableNote: "reclaimable policy",
+            overlapNote: "overlap policy",
+            complete: false,
+            incompleteReason: null,
+            tempProtection: {
+              intentRoots: 2,
+              directIntentRoots: 0,
+              stagedBlocks: 3,
+              uniqueLocalBytes: 200,
+            },
+            hostBuiltin: {
+              count: 2,
+              names: ["console", "notes"],
+              totalBlockBytes: 2048,
+              note: "separate accounting",
+            },
+            owners: [
+              {
+                ownerId: "pin:1",
+                category: "pin",
+                lifecycle: "permanent",
+                recursiveRoots: ["bafypin1"],
+                directRoots: [],
+                uniqueLocalBytes: 300,
+                complete: true,
+                missingBlocks: [],
+              },
+              {
+                ownerId: "hist:1",
+                category: "history",
+                lifecycle: "retained",
+                recursiveRoots: [],
+                directRoots: ["bafyhist1"],
+                uniqueLocalBytes: 150,
+                complete: true,
+                missingBlocks: [],
+              },
+              {
+                ownerId: "sess:1",
+                category: "session",
+                lifecycle: "active",
+                recursiveRoots: ["bafysess1"],
+                directRoots: [],
+                uniqueLocalBytes: 100,
+                complete: false,
+                missingBlocks: ["bafymiss1"],
+              },
+              {
+                ownerId: "sync:1",
+                category: "sync",
+                lifecycle: "cached",
+                recursiveRoots: [],
+                directRoots: [],
+                uniqueLocalBytes: 50,
+                complete: true,
+                missingBlocks: [],
+              },
+              {
+                ownerId: "other:1",
+                category: "custom-cat",
+                lifecycle: "ephemeral",
+                recursiveRoots: [],
+                directRoots: [],
+                uniqueLocalBytes: 25,
+                complete: true,
+                missingBlocks: [],
+              },
+            ],
+            truncated: false,
+            nextCursor: null,
+          },
+        });
+
+      const container = document.createElement("div");
+      document.body.appendChild(container);
+      const root = createRoot(container);
+      try {
+        await act(async () => {
+          root.render(
+            createElement(ConsoleApp, {
+              initial: {
+                ...sampleBootstrap(),
+                config: {
+                  schemaVersion: 1,
+                  title: "IPAB System Console",
+                  defaultTab: "storage",
+                },
+              },
+              client,
+              pollIntervalMs: 60_000,
+            }),
+          );
+          await flush();
+        });
+
+        // cachedBytes === 0 branch
+        expect(
+          container.querySelector('[data-testid="storage-ratio-bar"]')
+            ?.textContent,
+        ).toContain("当前无本地缓存块");
+        expect(container.textContent).toContain("完整观测");
+        expect(container.textContent).toContain("未估算");
+
+        // Refresh -> cachedBytes > 0, partial observation, all category mappings, tech details
+        const refreshBtn = [...container.querySelectorAll("button")].find(
+          (b) => buttonLabel(b) === "刷新",
+        )!;
+        await act(async () => {
+          refreshBtn.click();
+          await flush();
+        });
+
+        const ratioBar = container.querySelector(
+          '[data-testid="storage-ratio-bar"]',
+        )!;
+        expect(ratioBar.textContent).toContain("60.0%");
+        expect(ratioBar.textContent).toContain("20.0%");
+        expect(container.textContent).toContain("未提供详细原因");
+        expect(container.textContent).toContain("固定 Pin");
+        expect(container.textContent).toContain("运行历史");
+        expect(container.textContent).toContain("活跃会话");
+        expect(container.textContent).toContain("同步缓存");
+        expect(container.textContent).toContain("custom-cat");
+        expect(container.textContent).toContain("缺失 1 块");
+
+        const details = container.querySelector<HTMLDetailsElement>(
+          '[data-testid="storage-tech-details"]',
+        )!;
+        details.open = true;
+        expect(details.textContent).toContain("overlap policy");
+        expect(details.textContent).toContain("reclaimable policy");
+        expect(details.textContent).toContain("bafypin1");
+        expect(details.textContent).toContain("bafyhist1");
+        expect(details.textContent).toContain("bafymiss1");
+      } finally {
+        await act(async () => {
+          root.unmount();
+          await flush();
+        });
+        container.remove();
+      }
+    });
+
+    it("covers DiagnosticsSection status variants, swarm fallback chain, and mergeEvidence (TC-11)", async () => {
+      const client = makeFakeClient();
+      vi.mocked(client.diagnostics).mockResolvedValue({
+        snapshotVersion: 3,
+        sampledAt: "2026-12-14T05:00:00.000Z",
+        coverageStart: "2026-12-14T00:00:00.000Z",
+        totalRetained: 3,
+        items: [
+          {
+            schemaVersion: 1,
+            eventId: "ev-conflict",
+            observedAt: "2026-12-14T04:50:00.000Z",
+            source: "cli",
+            operation: "fs.set",
+            status: "conflict",
+            code: "PATH_CONFLICT",
+            swarm: {
+              alias: null,
+              url: "https://hub-url.example",
+              owner: null,
+              swarmId: "sw-1",
+            },
+            path: "/a.md",
+            expectedCid: "bafyexp",
+            actualCid: "bafyact",
+            seq: 9,
+            headCid: "bafyhead",
+            mergeEvidence: "explicit",
+            message: null,
+          },
+          {
+            schemaVersion: 1,
+            eventId: "ev-failed",
+            observedAt: "2026-12-14T04:55:00.000Z",
+            source: "mcp",
+            operation: "swarm.sync",
+            status: "failed",
+            code: "SYNC_ERR",
+            swarm: {
+              alias: null,
+              url: null,
+              owner: null,
+              swarmId: "sw-only-id",
+            },
+            path: "/b.md",
+            expectedCid: null,
+            actualCid: null,
+            seq: null,
+            headCid: null,
+            mergeEvidence: "unknown",
+            message: null,
+          },
+          {
+            schemaVersion: 1,
+            eventId: "ev-ok",
+            observedAt: "2026-12-14T04:59:00.000Z",
+            source: "daemon",
+            operation: "fs.set",
+            status: "succeeded",
+            code: null,
+            swarm: {
+              alias: "team-alias",
+              url: null,
+              owner: null,
+              swarmId: null,
+            },
+            path: "/c.md",
+            expectedCid: null,
+            actualCid: null,
+            seq: 10,
+            headCid: "bafyok",
+            mergeEvidence: "unknown",
+            message: null,
+          },
+        ],
+        nextCursor: null,
+      });
+
+      const container = document.createElement("div");
+      document.body.appendChild(container);
+      const root = createRoot(container);
+      try {
+        await act(async () => {
+          root.render(
+            createElement(ConsoleApp, {
+              initial: {
+                ...sampleBootstrap(),
+                config: {
+                  schemaVersion: 1,
+                  title: "IPAB System Console",
+                  defaultTab: "diagnostics",
+                },
+              },
+              client,
+              pollIntervalMs: 60_000,
+            }),
+          );
+          await flush();
+        });
+
+        expect(container.textContent).toContain("冲突");
+        expect(container.textContent).toContain("失败");
+        expect(container.textContent).toContain("已同步");
+        expect(container.textContent).toContain("https://hub-url.example");
+        expect(container.textContent).toContain("sw-only-id");
+        expect(container.textContent).toContain("team-alias");
+        expect(container.textContent).toContain("未发生静默覆盖");
+        expect(container.textContent).toContain("未能完成");
+        expect(container.textContent).toContain("已确认完成");
+
+        const detailsList = container.querySelectorAll<HTMLDetailsElement>(
+          '[data-testid="diagnostic-tech-details"]',
+        );
+        expect(detailsList).toHaveLength(3);
+        expect(detailsList[0]!.textContent).toContain("已明确记录");
+        expect(detailsList[1]!.textContent).toContain("未知");
+      } finally {
+        await act(async () => {
+          root.unmount();
+          await flush();
+        });
+        container.remove();
+      }
+    });
+
+    it("covers ProfileSection 4 states (loading, ready named, ready unnamed, error + retry) and narrow <= 760px layout without fake forms (TC-12, TC-13)", async () => {
+      const originalMatchMedia = Object.getOwnPropertyDescriptor(
+        window,
+        "matchMedia",
+      );
+      Object.defineProperty(window, "matchMedia", {
+        configurable: true,
+        value: vi.fn((query: string) => ({
+          matches: query.includes("760px"),
+          media: query,
+          addEventListener: vi.fn(),
+          removeEventListener: vi.fn(),
+        })),
+      });
+
+      let resolveFirst!: (val: {
+        snapshotVersion: number;
+        sampledAt: string;
+        displayName: string | null;
+      }) => void;
+      const firstPromise = new Promise<{
+        snapshotVersion: number;
+        sampledAt: string;
+        displayName: string | null;
+      }>((resolve) => {
+        resolveFirst = resolve;
+      });
+
+      const client = makeFakeClient();
+      vi.mocked(client.profile)
+        .mockReturnValueOnce(firstPromise)
+        .mockRejectedValueOnce(new Error("profile store unreadable"))
+        .mockResolvedValueOnce({
+          snapshotVersion: 3,
+          sampledAt: "2026-12-14T06:02:00.000Z",
+          displayName: "   ",
+        });
+
+      const container = document.createElement("div");
+      document.body.appendChild(container);
+      const root = createRoot(container);
+      try {
+        await act(async () => {
+          root.render(
+            createElement(ConsoleApp, {
+              initial: {
+                config: {
+                  schemaVersion: 1,
+                  title: "IPAB System Console",
+                  defaultTab: "profile",
+                },
+                overview: sampleBootstrap().overview,
+                error: null,
+              },
+              client,
+              pollIntervalMs: 60_000,
+            }),
+          );
+          await flush();
+        });
+
+        const profileSection = () =>
+          container.querySelector('[data-testid="profile-section"]')!;
+
+        // 1. loading state
+        expect(profileSection().textContent).toContain("读取中…");
+        expect(
+          profileSection().querySelectorAll("input, textarea"),
+        ).toHaveLength(0);
+        expect(profileSection().textContent).not.toContain("保存");
+
+        // 2. ready (configured name)
+        await act(async () => {
+          resolveFirst({
+            snapshotVersion: 1,
+            sampledAt: "2026-12-14T06:00:00.000Z",
+            displayName: "Wei",
+          });
+          await flush();
+        });
+        expect(profileSection().textContent).toContain("Wei");
+        expect(profileSection().textContent).toContain("已配置");
+        expect(profileSection().textContent).toContain(
+          "2026-12-14T06:00:00.000Z",
+        );
+
+        // 3. error state via 重新读取 -> then retry recovers to ready (unnamed)
+        const reloadBtn = [...profileSection().querySelectorAll("button")].find(
+          (b) => buttonLabel(b) === "重新读取",
+        )!;
+        await act(async () => {
+          reloadBtn.click();
+          await flush();
+        });
+        expect(profileSection().textContent).toContain("读取失败");
+        expect(profileSection().textContent).toContain(
+          "profile store unreadable",
+        );
+
+        const retryBtn = [...profileSection().querySelectorAll("button")].find(
+          (b) => buttonLabel(b) === "重试",
+        )!;
+        await act(async () => {
+          retryBtn.click();
+          await flush();
+        });
+        expect(profileSection().textContent).toContain("未配置名称");
+        expect(profileSection().textContent).toContain("未配置");
+
+        // Narrow viewport (<= 760px): all 4 system-nav-* items remain interactive
+        await act(async () => {
+          container
+            .querySelector<HTMLButtonElement>(
+              '[data-testid="system-nav-connections"]',
+            )!
+            .click();
+          await flush();
+        });
+        expect(container.textContent).toContain("空间与连接");
+      } finally {
+        if (originalMatchMedia) {
+          Object.defineProperty(window, "matchMedia", originalMatchMedia);
+        } else {
+          delete (window as { matchMedia?: unknown }).matchMedia;
+        }
+        await act(async () => {
+          root.unmount();
+          await flush();
+        });
+        container.remove();
+      }
+    });
+
+    it("covers read-only no-client bootstrap, overview null fetch, connection error-only/unknown layer status, and stale SessionsView timestamp", async () => {
+      // 1. No-client bootstrap with profile: null and initial error
+      const host1 = document.createElement("div");
+      document.body.appendChild(host1);
+      const root1 = createRoot(host1);
+      try {
+        await act(async () => {
+          root1.render(
+            createElement(ConsoleApp, {
+              initial: {
+                config: {
+                  schemaVersion: 1,
+                  title: "IPAB System Console",
+                  defaultTab: "profile",
+                },
+                overview: null,
+                profile: null,
+                error: "bootstrap notice",
+              },
+              pollIntervalMs: 60_000,
+            }),
+          );
+          await flush();
+        });
+        expect(host1.textContent).toContain("bootstrap notice");
+        expect(host1.textContent).toContain("未配置名称");
+        // Cmd+K with no valid swarm is safely ignored
+        await act(async () => {
+          window.dispatchEvent(
+            new KeyboardEvent("keydown", {
+              key: "k",
+              metaKey: true,
+              bubbles: true,
+            }),
+          );
+          await flush();
+        });
+        expect(
+          document.querySelector('[data-testid="spotlight-modal"]'),
+        ).toBeNull();
+      } finally {
+        await act(async () => {
+          root1.unmount();
+          await flush();
+        });
+        host1.remove();
+      }
+
+      // 2. Client bootstrap with overview: null -> fetches overview for badge, non-Error throw, connection error/unknown layer, stale runs
+      const client = makeFakeClient();
+      const baseOv = sampleBootstrap().overview!;
+      vi.mocked(client.overview).mockResolvedValueOnce({
+        ...baseOv,
+        runs: {
+          ...baseOv.runs,
+          value: { ...baseOv.runs.value!, activeCount: 4 },
+        },
+      });
+      vi.mocked(client.connections).mockResolvedValueOnce({
+        snapshotVersion: 5,
+        sampledAt: "2026-12-14T07:00:00.000Z",
+        observedAt: "2026-12-14T07:00:00.000Z",
+        items: [
+          {
+            identityKey: "hub:https://err-only.example:o9:s9",
+            transport: "hub",
+            alias: "err-hub",
+            url: "https://err-only.example",
+            owner: "ed25519:o9",
+            swarmId: "s9",
+            reachability: "error",
+            trust: "custom-layer-state",
+            read: "error",
+            write: "error",
+            lastSeq: null,
+            lastHeadCid: null,
+            observedAt: "2026-12-14T07:00:00.000Z",
+            lastSuccessAt: null,
+            lastFailureAt: "2026-12-14T07:00:00.000Z",
+            stale: false,
+            errorCode: "TLS_HANDSHAKE_FAILED",
+            errorMessage: null,
+          },
+        ],
+        nextCursor: null,
+      });
+      vi.mocked(client.runs).mockResolvedValueOnce({
+        snapshotVersion: 5,
+        sampledAt: "2020-01-01T00:00:00.000Z",
+        scope: "active",
+        items: [
+          {
+            ...makeActiveRun("no-id"),
+            key: "run:no-id",
+            runId: null,
+            sessionId: null,
+          },
+        ],
+        nextCursor: null,
+      });
+
+      const host2 = document.createElement("div");
+      document.body.appendChild(host2);
+      const root2 = createRoot(host2);
+      try {
+        await act(async () => {
+          root2.render(
+            createElement(ConsoleApp, {
+              initial: {
+                config: {
+                  schemaVersion: 1,
+                  title: "IPAB System Console",
+                  defaultTab: "connections",
+                },
+                overview: null,
+                profile: {
+                  snapshotVersion: 1,
+                  sampledAt: "",
+                  displayName: "Alice",
+                },
+                error: null,
+              },
+              client,
+              pollIntervalMs: 60_000,
+              embedLimits: { maxEmbedsPerParent: 2 },
+            }),
+          );
+          await flush();
+        });
+
+        // Overview fetched asynchronously -> badge shows 4
+        expect(
+          host2.querySelector('[data-testid="workspace-runs-badge"]')
+            ?.textContent,
+        ).toBe("4");
+        // Connection with reachability: "error", unknown trust state, and errorCode without errorMessage
+        expect(host2.textContent).toContain("异常");
+        expect(host2.textContent).toContain("custom-layer-state");
+        expect(host2.textContent).toContain("TLS_HANDSHAKE_FAILED");
+
+        // Non-Error string rejection in refresh exercises errorText(String(cause))
+        vi.mocked(client.refresh).mockRejectedValueOnce("plain string failure");
+        await act(async () => {
+          host2
+            .querySelector<HTMLButtonElement>(
+              '[data-testid="connections-probe-all"]',
+            )!
+            .click();
+          await flush();
+        });
+        expect(host2.textContent).toContain("plain string failure");
+
+        // Switch to profile with empty sampledAt -> renders without sampledAt suffix
+        await act(async () => {
+          host2
+            .querySelector<HTMLButtonElement>(
+              '[data-testid="system-nav-profile"]',
+            )!
+            .click();
+          await flush();
+        });
+        expect(host2.textContent).toContain("Alice");
+
+        // Switch to runs -> stale sampledAt shows stale banner, selecting entry with null sessionId & runId clears detail
+        await selectWorkspaceTab(host2, "runs");
+        expect(
+          host2.querySelector('[data-testid="sessions-stale-banner"]'),
+        ).toBeTruthy();
+        await act(async () => {
+          host2
+            .querySelector<HTMLButtonElement>('[data-session-key="run:no-id"]')!
+            .click();
+          await flush();
+        });
+        // Dispatch resize to exercise SessionsView viewport listener
+        await act(async () => {
+          window.dispatchEvent(new Event("resize"));
+          await flush();
+        });
+      } finally {
+        await act(async () => {
+          root2.unmount();
+          await flush();
+        });
+        host2.remove();
+      }
+    });
+
+    it("guards state updates when unmounting while profile, overview, tab loads, or probes are in-flight", async () => {
+      const defer = <T,>() => {
+        let resolve!: (v: T) => void;
+        let reject!: (e: unknown) => void;
+        const promise = new Promise<T>((res, rej) => {
+          resolve = res;
+          reject = rej;
+        });
+        return { promise, resolve, reject };
+      };
+
+      // Case A: unmount while overview, profile, connections, and probe-all are in-flight, then resolve/reject them
+      const ovDef = defer<OverviewResponse>();
+      const profDef = defer<{
+        snapshotVersion: number;
+        sampledAt: string;
+        displayName: string | null;
+      }>();
+      const connDef = defer<ConnectionsResponse>();
+      const refreshDef = defer<{
+        sampledAt: string;
+        refreshed: number;
+        failed: number;
+        connections: readonly [];
+      }>();
+      const clientA = makeFakeClient();
+      vi.mocked(clientA.overview).mockReturnValueOnce(ovDef.promise);
+      vi.mocked(clientA.profile).mockReturnValueOnce(profDef.promise);
+      vi.mocked(clientA.connections).mockReturnValueOnce(connDef.promise);
+      vi.mocked(clientA.refresh).mockReturnValueOnce(refreshDef.promise);
+
+      const hostA = document.createElement("div");
+      document.body.appendChild(hostA);
+      const rootA = createRoot(hostA);
+      try {
+        await act(async () => {
+          rootA.render(
+            createElement(ConsoleApp, {
+              initial: {
+                config: {
+                  schemaVersion: 1,
+                  title: "IPAB System Console",
+                  defaultTab: "connections",
+                },
+                overview: null,
+                error: null,
+              },
+              client: clientA,
+              pollIntervalMs: 60_000,
+            }),
+          );
+          await flush();
+        });
+        // Trigger visibilitychange while hidden (no-op branch)
+        Object.defineProperty(document, "visibilityState", {
+          configurable: true,
+          value: "hidden",
+        });
+        await act(async () => {
+          document.dispatchEvent(new Event("visibilitychange"));
+          await flush();
+        });
+        Object.defineProperty(document, "visibilityState", {
+          configurable: true,
+          value: "visible",
+        });
+        // Click probe-all while connections is still null, then unmount before it settles
+        act(() => {
+          hostA
+            .querySelector<HTMLButtonElement>(
+              '[data-testid="connections-probe-all"]',
+            )!
+            .click();
+        });
+        await act(async () => {
+          rootA.unmount();
+          await flush();
+        });
+        // Settle all in-flight promises after unmount -> must not throw or warn
+        await act(async () => {
+          ovDef.resolve(sampleBootstrap().overview!);
+          profDef.resolve({
+            snapshotVersion: 1,
+            sampledAt: "2026-12-14T08:00:00.000Z",
+            displayName: "Late",
+          });
+          connDef.resolve({
+            snapshotVersion: 1,
+            sampledAt: "2026-12-14T08:00:00.000Z",
+            observedAt: null,
+            items: [],
+            nextCursor: null,
+          });
+          refreshDef.resolve({
+            sampledAt: "2026-12-14T08:00:00.000Z",
+            refreshed: 0,
+            failed: 0,
+            connections: [],
+          });
+          await flush();
+        });
+      } finally {
+        hostA.remove();
+      }
+
+      // Case B: unmount while profile, storage, diagnostics, runs, and probe-all reject after unmount
+      const profErr = defer<{
+        snapshotVersion: number;
+        sampledAt: string;
+        displayName: string | null;
+      }>();
+      const runsDef = defer<RunsResponse>();
+      const storageDef = defer<StorageResponse>();
+      const diagDef = defer<DiagnosticsResponse>();
+      const refreshErr = defer<{
+        sampledAt: string;
+        refreshed: number;
+        failed: number;
+        connections: readonly [];
+      }>();
+
+      for (const [defaultTab, setup] of [
+        [
+          "runs" as const,
+          (c: ConsoleClientPort) => {
+            vi.mocked(c.profile).mockReturnValueOnce(profErr.promise);
+            vi.mocked(c.runs).mockReturnValueOnce(runsDef.promise);
+          },
+        ],
+        [
+          "storage" as const,
+          (c: ConsoleClientPort) => {
+            vi.mocked(c.storage).mockReturnValueOnce(storageDef.promise);
+          },
+        ],
+        [
+          "diagnostics" as const,
+          (c: ConsoleClientPort) => {
+            vi.mocked(c.diagnostics).mockReturnValueOnce(diagDef.promise);
+          },
+        ],
+        [
+          "connections" as const,
+          (c: ConsoleClientPort) => {
+            vi.mocked(c.refresh).mockReturnValueOnce(refreshErr.promise);
+          },
+        ],
+      ] as const) {
+        const c = makeFakeClient();
+        setup(c);
+        const h = document.createElement("div");
+        document.body.appendChild(h);
+        const r = createRoot(h);
+        try {
+          await act(async () => {
+            r.render(
+              createElement(ConsoleApp, {
+                initial: {
+                  config: {
+                    schemaVersion: 1,
+                    title: "IPAB System Console",
+                    defaultTab,
+                  },
+                  overview: sampleBootstrap().overview,
+                  ...(defaultTab === "storage" ? { profile: null } : {}),
+                  error: null,
+                },
+                client: c,
+                pollIntervalMs: 60_000,
+              }),
+            );
+            await flush();
+          });
+          if (defaultTab === "connections") {
+            act(() => {
+              h.querySelector<HTMLButtonElement>(
+                '[data-testid="connections-probe-all"]',
+              )!.click();
+            });
+          }
+          await act(async () => {
+            r.unmount();
+            await flush();
+          });
+        } finally {
+          h.remove();
+        }
+      }
+
+      await act(async () => {
+        profErr.reject(new Error("late profile err"));
+        runsDef.resolve({
+          snapshotVersion: 1,
+          sampledAt: "2026-12-14T08:00:00.000Z",
+          scope: "all",
+          items: [],
+          nextCursor: null,
+        });
+        storageDef.reject(new Error("late storage err"));
+        diagDef.resolve({
+          snapshotVersion: 1,
+          sampledAt: "2026-12-14T08:00:00.000Z",
+          coverageStart: null,
+          totalRetained: 0,
+          items: [],
+          nextCursor: null,
+        });
+        refreshErr.reject(new Error("late refresh err"));
+        await flush();
+      });
+
+      // Case C: unmount while single-connection probe is in-flight (resolve & reject)
+      for (const shouldReject of [false, true]) {
+        const oneDef = defer<{
+          sampledAt: string;
+          refreshed: number;
+          failed: number;
+          connections: readonly [];
+        }>();
+        const c = makeFakeClient();
+        vi.mocked(c.connections).mockResolvedValueOnce({
+          snapshotVersion: 1,
+          sampledAt: "2026-12-14T08:00:00.000Z",
+          observedAt: "2026-12-14T08:00:00.000Z",
+          items: [
+            {
+              identityKey: "hub:https://u.example:o1:s1",
+              transport: "hub",
+              alias: "u-hub",
+              url: "https://u.example",
+              owner: "o1",
+              swarmId: "s1",
+              reachability: "ok",
+              trust: "ok",
+              read: "ok",
+              write: "ok",
+              lastSeq: 1,
+              lastHeadCid: null,
+              observedAt: "2026-12-14T08:00:00.000Z",
+              lastSuccessAt: null,
+              lastFailureAt: null,
+              stale: false,
+              errorCode: null,
+              errorMessage: null,
+            },
+          ],
+          nextCursor: null,
+        });
+        vi.mocked(c.refresh).mockReturnValueOnce(oneDef.promise);
+        const h = document.createElement("div");
+        document.body.appendChild(h);
+        const r = createRoot(h);
+        try {
+          await act(async () => {
+            r.render(
+              createElement(ConsoleApp, {
+                initial: {
+                  config: {
+                    schemaVersion: 1,
+                    title: "IPAB System Console",
+                    defaultTab: "connections",
+                  },
+                  overview: sampleBootstrap().overview,
+                  error: null,
+                },
+                client: c,
+                pollIntervalMs: 60_000,
+              }),
+            );
+            await flush();
+          });
+          act(() => {
+            h.querySelector<HTMLButtonElement>(
+              '[data-testid="connection-probe-one"]',
+            )!.click();
+          });
+          await act(async () => {
+            r.unmount();
+            await flush();
+          });
+          await act(async () => {
+            if (shouldReject) {
+              oneDef.reject(new Error("late single probe err"));
+            } else {
+              oneDef.resolve({
+                sampledAt: "2026-12-14T08:01:00.000Z",
+                refreshed: 0,
+                failed: 0,
+                connections: [],
+              });
+            }
+            await flush();
+          });
+        } finally {
+          h.remove();
+        }
       }
     });
   },

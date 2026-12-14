@@ -14,6 +14,8 @@ import {
 } from "../src/server/host.js";
 import {
   formatBytes,
+  isSystemSettingsSection,
+  normalizeConsoleTab,
   safeLoopbackHref,
   shortCid,
   type OverviewResponse,
@@ -770,7 +772,37 @@ describe(
       };
       const loaded = await loadConsoleConfig(context);
       expect(loaded.config.title).toBe("IPAB System Console");
+      expect(loaded.config.defaultTab).toBe("overview");
       expect(loaded.configCid.startsWith("bafkrei")).toBe(true);
+
+      // UX-01 TC-08: defaultTab: "profile" is also accepted and normalizeConsoleTab maps overview -> connections
+      const profileConfigBytes = new TextEncoder().encode(
+        JSON.stringify({
+          schemaVersion: 1,
+          title: "IPAB System Console",
+          defaultTab: "profile",
+        }),
+      );
+      const profileLoaded = await loadConsoleConfig({
+        ...context,
+        get: (_root, path) =>
+          path === "resources/console-config.json"
+            ? Promise.resolve(
+                makeFileNode("bafkreiconfigprofile", profileConfigBytes),
+              )
+            : Promise.reject(new Error(`Missing ${String(path)}`)),
+      });
+      expect(profileLoaded.config.defaultTab).toBe("profile");
+      expect(normalizeConsoleTab("overview")).toBe("connections");
+      expect(normalizeConsoleTab("files")).toBe("files");
+      expect(normalizeConsoleTab("runs")).toBe("runs");
+      expect(normalizeConsoleTab("profile")).toBe("profile");
+      expect(isSystemSettingsSection("connections")).toBe(true);
+      expect(isSystemSettingsSection("storage")).toBe(true);
+      expect(isSystemSettingsSection("diagnostics")).toBe(true);
+      expect(isSystemSettingsSection("profile")).toBe(true);
+      expect(isSystemSettingsSection("files")).toBe(false);
+      expect(isSystemSettingsSection("runs")).toBe(false);
 
       // Abort immediately before startup completes rejects cleanly without creating outputs
       const aborted = new AbortController();
@@ -936,7 +968,7 @@ describe(
               }>
             | undefined) ?? [];
         const toolNames = tools.map((t) => t.name);
-        // TC-08: Strictly 16 built-in MCP tools with zero additions, removals, or renames
+        // TC-08: Built-in MCP tools (16 domain tools + 4 app-only embed tools) with zero renames or console_set_default_swarm
         expect(toolNames).toEqual([
           "console_overview",
           "console_swarms",
@@ -954,8 +986,12 @@ describe(
           "console_close_preview",
           "console_close_commit",
           "console_close_status",
+          "console_embed_open",
+          "console_embed_detach",
+          "console_embed_rpc",
+          "console_embed_events",
         ]);
-        expect(toolNames).toHaveLength(16);
+        expect(toolNames).toHaveLength(20);
         expect(toolNames).not.toContain("console_set_default_swarm");
 
         for (const us01Tool of [

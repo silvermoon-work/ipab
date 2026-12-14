@@ -891,5 +891,163 @@ describe(
         container.remove();
       }
     });
+
+    it("keeps DOM focus, roving tabIndex, and selectedPath synchronized across consecutive ArrowDown/ArrowUp/Home/End keys in both list and card views", async () => {
+      const entries = [
+        makeEntry({ name: "item-a", path: "item-a", kind: "file" }),
+        makeEntry({ name: "item-b", path: "item-b", kind: "file" }),
+        makeEntry({ name: "item-c", path: "item-c", kind: "file" }),
+        makeEntry({ name: "item-d", path: "item-d", kind: "file" }),
+      ];
+
+      const client = makeClient({ "": entries });
+      const container = document.createElement("div");
+      document.body.appendChild(container);
+      const root = createRoot(container);
+
+      const pressKeyOnActive = async (key: string) => {
+        const active = document.activeElement as HTMLElement | null;
+        expect(active).not.toBeNull();
+        await act(async () => {
+          active!.dispatchEvent(
+            new KeyboardEvent("keydown", {
+              key,
+              bubbles: true,
+              cancelable: true,
+            }),
+          );
+          await flush();
+        });
+      };
+
+      const expectActiveAndSelected = (
+        listSelector: string,
+        expectedPath: string,
+      ) => {
+        const options = [
+          ...container.querySelectorAll<HTMLElement>(
+            `${listSelector} [role="option"]`,
+          ),
+        ];
+        expect(options.length).toBe(4);
+        const expectedEl = options.find(
+          (el) => el.getAttribute("data-entry-path") === expectedPath,
+        );
+        expect(expectedEl).toBeDefined();
+        expect(document.activeElement).toBe(expectedEl);
+        for (const el of options) {
+          const isTarget = el === expectedEl;
+          expect(el.getAttribute("aria-selected")).toBe(
+            isTarget ? "true" : "false",
+          );
+          expect(el.getAttribute("tabindex")).toBe(isTarget ? "0" : "-1");
+        }
+      };
+
+      try {
+        await act(async () => {
+          root.render(
+            createElement(ConsoleApp, {
+              initial: makeFilesBootstrap(),
+              client,
+              pollIntervalMs: 60_000,
+            }),
+          );
+          await flush();
+        });
+
+        // Initial roving tabIndex before selection: first item is 0, rest -1
+        const initialRows = [
+          ...container.querySelectorAll<HTMLElement>(
+            '[data-testid="finder-list"] [role="option"]',
+          ),
+        ];
+        expect(initialRows.map((el) => el.getAttribute("tabindex"))).toEqual([
+          "0",
+          "-1",
+          "-1",
+          "-1",
+        ]);
+
+        // List view: select and focus item-b, then ArrowDown -> ArrowUp returns to item-b (not item-a)
+        const rowB = container.querySelector<HTMLElement>(
+          '[data-testid="finder-list"] [data-entry-path="item-b"]',
+        )!;
+        await act(async () => {
+          rowB.focus();
+          rowB.click();
+          await flush();
+        });
+        expectActiveAndSelected('[data-testid="finder-list"]', "item-b");
+
+        await pressKeyOnActive("ArrowDown");
+        expectActiveAndSelected('[data-testid="finder-list"]', "item-c");
+
+        await pressKeyOnActive("ArrowUp");
+        expectActiveAndSelected('[data-testid="finder-list"]', "item-b");
+
+        // Consecutive ArrowDown moves item-b -> item-c -> item-d and clamps at item-d
+        await pressKeyOnActive("ArrowDown");
+        expectActiveAndSelected('[data-testid="finder-list"]', "item-c");
+
+        await pressKeyOnActive("ArrowDown");
+        expectActiveAndSelected('[data-testid="finder-list"]', "item-d");
+
+        await pressKeyOnActive("ArrowDown");
+        expectActiveAndSelected('[data-testid="finder-list"]', "item-d");
+
+        // Home -> item-a, End -> item-d
+        await pressKeyOnActive("Home");
+        expectActiveAndSelected('[data-testid="finder-list"]', "item-a");
+
+        await pressKeyOnActive("End");
+        expectActiveAndSelected('[data-testid="finder-list"]', "item-d");
+
+        // Card view: switch to cards mode and verify consistent keyboard navigation & focus sync
+        await act(async () => {
+          container
+            .querySelector<HTMLButtonElement>('[data-view-mode="cards"]')!
+            .click();
+          await flush();
+        });
+
+        const cardB = container.querySelector<HTMLElement>(
+          '[data-testid="artifact-card-grid"] [data-entry-path="item-b"]',
+        )!;
+        await act(async () => {
+          cardB.focus();
+          cardB.click();
+          await flush();
+        });
+        expectActiveAndSelected('[data-testid="artifact-card-grid"]', "item-b");
+
+        await pressKeyOnActive("ArrowDown");
+        expectActiveAndSelected('[data-testid="artifact-card-grid"]', "item-c");
+
+        await pressKeyOnActive("ArrowDown");
+        expectActiveAndSelected('[data-testid="artifact-card-grid"]', "item-d");
+
+        await pressKeyOnActive("ArrowUp");
+        expectActiveAndSelected('[data-testid="artifact-card-grid"]', "item-c");
+
+        await pressKeyOnActive("ArrowLeft");
+        expectActiveAndSelected('[data-testid="artifact-card-grid"]', "item-b");
+
+        await pressKeyOnActive("ArrowRight");
+        expectActiveAndSelected('[data-testid="artifact-card-grid"]', "item-c");
+
+        await pressKeyOnActive("Home");
+        expectActiveAndSelected('[data-testid="artifact-card-grid"]', "item-a");
+
+        await pressKeyOnActive("End");
+        expectActiveAndSelected('[data-testid="artifact-card-grid"]', "item-d");
+      } finally {
+        await act(async () => {
+          root.unmount();
+          await flush();
+        });
+        container.remove();
+      }
+    });
   },
 );

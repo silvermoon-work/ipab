@@ -14,6 +14,7 @@ import {
   deriveRuntimeStatus,
   deriveSaveOutputStatus,
   formatExactTimestamp,
+  formatLaunchCommand,
   formatRelativeTime,
   isHistoryEntry,
   matchesRunScope,
@@ -89,16 +90,6 @@ export interface SessionsViewProps {
     sessionId: string,
     action: CloseActionOption["action"],
   ) => void;
-}
-
-function formatArgsPreview(entry: RunEntry): string {
-  if (entry.launchArgs === null || entry.launchArgs === undefined) {
-    return "启动参数未记录";
-  }
-  if (entry.launchArgs.length === 0) {
-    return "无启动参数";
-  }
-  return entry.launchArgsText ?? entry.launchArgs.join(" ");
 }
 
 export function SessionsView({
@@ -419,7 +410,7 @@ export function SessionsView({
                     const primary = sessionPrimaryTitle(item);
                     const secondary = sessionSecondaryContext(item);
                     const disambiguator = disambiguators.get(item.key);
-                    const argsPreview = formatArgsPreview(item);
+                    const commandPreview = formatLaunchCommand(item).preview;
                     const displayTime = formatRelativeTime(
                       isHistoryEntry(item)
                         ? (item.endedAt ?? item.startedAt)
@@ -454,9 +445,13 @@ export function SessionsView({
                               </span>
                             )}
                           </div>
-                          <div className="session-row-context">{secondary}</div>
+                          {secondary && (
+                            <div className="session-row-context">
+                              {secondary}
+                            </div>
+                          )}
                           <div className="session-row-args session-launch-args mono">
-                            {argsPreview}
+                            {commandPreview}
                           </div>
                         </div>
 

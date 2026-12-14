@@ -1,4 +1,9 @@
-import type { RunEntry, RunScope, RunsSampleCounts } from "./model.js";
+import {
+  shortCid,
+  type RunEntry,
+  type RunScope,
+  type RunsSampleCounts,
+} from "./model.js";
 
 export type StatusTone = "success" | "info" | "warning" | "danger" | "neutral";
 
@@ -288,14 +293,84 @@ export function sessionSourceLabel(entry: RunEntry): string | null {
   return target;
 }
 
-export function sessionSecondaryContext(entry: RunEntry): string {
+export function sessionSecondaryContext(entry: RunEntry): string | null {
   const content = entry.contentTitle?.trim() || null;
   const source = sessionSourceLabel(entry);
   if (content && source) return `${content} · ${source}`;
   if (content) return content;
   if (source) return source;
   if (entry.inputCid) return "来源未知";
-  return "直接运行应用";
+  return null;
+}
+
+export interface LaunchCommandDisplay {
+  readonly preview: string;
+  readonly full: string;
+  readonly argsRecorded: boolean;
+}
+
+export function formatLaunchCommand(entry: RunEntry): LaunchCommandDisplay {
+  const isOpen =
+    entry.origin === "open" ||
+    Boolean(entry.sourceTarget || entry.sourcePath || entry.inputCid);
+
+  let basePreview: string;
+  let baseFull: string;
+
+  if (isOpen) {
+    const target = entry.sourceTarget?.trim() || null;
+    const swarm = entry.sourceSwarm?.trim() || null;
+    const rawPath = entry.sourcePath?.trim() || null;
+    const cleanPath = rawPath ? rawPath.replace(/^\/+/, "") : null;
+    const inputCid = entry.inputCid?.trim() || null;
+
+    if (target) {
+      basePreview = `ipab open ${target}`;
+      baseFull = `ipab open ${target}`;
+    } else if (swarm && cleanPath) {
+      basePreview = `ipab open ${swarm}/${cleanPath}`;
+      baseFull = `ipab open ${swarm}/${cleanPath}`;
+    } else if (rawPath) {
+      basePreview = `ipab open ${rawPath}`;
+      baseFull = `ipab open ${rawPath}`;
+    } else if (inputCid) {
+      basePreview = `ipab open ${shortCid(inputCid)}`;
+      baseFull = `ipab open ${inputCid}`;
+    } else {
+      basePreview = "ipab open <target>";
+      baseFull = "ipab open <target>";
+    }
+  } else {
+    const appTitle = entry.appTitle?.trim() || null;
+    const appCid = entry.appCid?.trim() || null;
+
+    if (appTitle === "@ipab/system-console") {
+      basePreview = "ipab exec builtin://console";
+      baseFull = "ipab exec builtin://console";
+    } else if (appTitle) {
+      basePreview = `ipab exec ${appTitle}`;
+      baseFull = `ipab exec ${appTitle}`;
+    } else if (appCid) {
+      basePreview = `ipab exec ${shortCid(appCid)}`;
+      baseFull = `ipab exec ${appCid}`;
+    } else {
+      basePreview = "ipab exec <app>";
+      baseFull = "ipab exec <app>";
+    }
+  }
+
+  const argsRecorded =
+    entry.launchArgs !== null && entry.launchArgs !== undefined;
+  const argsText =
+    argsRecorded && entry.launchArgs.length > 0
+      ? entry.launchArgsText?.trim() || entry.launchArgs.join(" ")
+      : "";
+
+  return {
+    preview: argsText ? `${basePreview} ${argsText}` : basePreview,
+    full: argsText ? `${baseFull} ${argsText}` : baseFull,
+    argsRecorded,
+  };
 }
 
 export function shortSessionIdentifier(entry: RunEntry): string | null {
@@ -311,7 +386,7 @@ export function buildDisambiguatorMap(
   for (const item of items) {
     const signature = [
       sessionPrimaryTitle(item),
-      sessionSecondaryContext(item),
+      sessionSecondaryContext(item) ?? "",
       item.launchArgsText ?? "",
     ].join("\0");
     const bucket = groups.get(signature);

@@ -12,6 +12,7 @@ import {
   deriveRuntimeStatus,
   deriveSaveOutputStatus,
   formatExactTimestamp,
+  formatLaunchCommand,
   formatSessionDuration,
   retentionStateLabel,
   sessionPrimaryTitle,
@@ -87,6 +88,7 @@ export function SessionInspector({
   const saveOutput = deriveSaveOutputStatus(entry);
   const primaryTitle = sessionPrimaryTitle(entry);
   const sourceLabel = sessionSourceLabel(entry);
+  const launchCmd = formatLaunchCommand(entry);
   const duration = formatSessionDuration(entry.startedAt, entry.endedAt);
 
   const effectiveReason = entry.sessionReason ?? matchedDetail?.session.reason;
@@ -159,18 +161,15 @@ export function SessionInspector({
 
         <details className="session-args-disclosure">
           <summary className="session-disclosure-summary">
-            完整启动参数（已脱敏）
+            启动命令（已脱敏）
           </summary>
           <div className="session-disclosure-body">
-            {entry.launchArgs === null || entry.launchArgs === undefined ? (
-              <p className="muted">启动参数未记录</p>
-            ) : entry.launchArgs.length === 0 ? (
-              <p className="muted">无启动参数</p>
-            ) : (
-              <div className="session-args-full mono">
-                {entry.launchArgsText ?? entry.launchArgs.join(" ")}
-              </div>
-            )}
+            <div className="session-args-full mono">{launchCmd.full}</div>
+            {!launchCmd.argsRecorded ? (
+              <p className="muted">启动参数未记录，仅展示已知入口</p>
+            ) : entry.launchArgs && entry.launchArgs.length === 0 ? (
+              <p className="muted">无附加启动参数</p>
+            ) : null}
           </div>
         </details>
       </section>

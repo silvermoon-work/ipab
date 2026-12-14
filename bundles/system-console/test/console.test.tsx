@@ -9,6 +9,7 @@ import {
   deriveRuntimeStatus,
   deriveSaveOutputStatus,
   formatExactTimestamp,
+  formatLaunchCommand,
   formatRelativeTime,
   formatSessionDuration,
   matchesSessionQuery,
@@ -5140,10 +5141,104 @@ describe(
             contentTitle: null,
             sourceSwarm: null,
             sourcePath: null,
+            inputCid: null,
+          }),
+        ),
+      ).toBeNull();
+      expect(
+        sessionSecondaryContext(
+          makeRunEntry({
+            contentTitle: null,
+            sourceSwarm: null,
+            sourcePath: null,
             inputCid: "bafyin",
           }),
         ),
       ).toBe("来源未知");
+
+      // formatLaunchCommand coverage: open vs exec, builtin://console, CID shortening, [] vs null
+      expect(
+        formatLaunchCommand(
+          makeRunEntry({
+            origin: "open",
+            sourceTarget: "ipab://local/diagrams/order-checkout",
+            launchArgs: ["--readonly"],
+            launchArgsText: "--readonly",
+          }),
+        ),
+      ).toEqual({
+        preview: "ipab open ipab://local/diagrams/order-checkout --readonly",
+        full: "ipab open ipab://local/diagrams/order-checkout --readonly",
+        argsRecorded: true,
+      });
+      expect(
+        formatLaunchCommand(
+          makeRunEntry({
+            origin: "open",
+            sourceSwarm: "team-docs",
+            sourcePath: "/notes/release.md",
+            launchArgs: [],
+          }),
+        ),
+      ).toEqual({
+        preview: "ipab open team-docs/notes/release.md",
+        full: "ipab open team-docs/notes/release.md",
+        argsRecorded: true,
+      });
+      expect(
+        formatLaunchCommand(
+          makeRunEntry({
+            origin: "open",
+            sourcePath: "/solo.md",
+            launchArgs: [],
+          }),
+        ).preview,
+      ).toBe("ipab open /solo.md");
+      const openCidCmd = formatLaunchCommand(
+        makeRunEntry({
+          origin: "open",
+          inputCid:
+            "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi",
+          launchArgs: [],
+        }),
+      );
+      expect(openCidCmd.preview).toContain("ipab open bafybeigdy…y55fbzdi");
+      expect(openCidCmd.full).toContain(
+        "ipab open bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi",
+      );
+      expect(
+        formatLaunchCommand(makeRunEntry({ origin: "open", launchArgs: null })),
+      ).toEqual({
+        preview: "ipab open <target>",
+        full: "ipab open <target>",
+        argsRecorded: false,
+      });
+      expect(
+        formatLaunchCommand(
+          makeRunEntry({
+            appTitle: "@ipab/system-console",
+            launchArgs: [],
+          }),
+        ),
+      ).toEqual({
+        preview: "ipab exec builtin://console",
+        full: "ipab exec builtin://console",
+        argsRecorded: true,
+      });
+      expect(
+        formatLaunchCommand(
+          makeRunEntry({
+            appTitle: null,
+            appCid: null,
+            launchArgs: null,
+          }),
+        ),
+      ).toEqual({
+        preview: "ipab exec <app>",
+        full: "ipab exec <app>",
+        argsRecorded: false,
+      });
+
       expect(
         matchesSessionQuery(
           makeRunEntry({ sourceSwarm: "team-docs" }),
@@ -5246,15 +5341,24 @@ describe(
         expect(listText).toContain("Markdown 编辑器");
         expect(listText).toContain("发布说明 · team-docs · /notes/release.md");
         expect(listText).toContain("应用名称未提供");
+        // No "直接运行应用" placeholder in exec rows
+        expect(listText).not.toContain("直接运行应用");
+        expect(
+          listPane.querySelector(
+            '[data-session-key="run:e2"] .session-row-context',
+          ),
+        ).toBeNull();
         // Disambiguator shown for identical rows e2 & e3
         expect(listText).toContain("…ef1234");
         expect(listText).toContain("…543210");
-        // No CID or revision noise in primary list columns
+        // No full CID or revision noise in primary list columns
         expect(listText).not.toContain("bafybeigdy");
-        expect(listText).not.toContain("bafybeihdw");
+        expect(listText).not.toContain(
+          "bafybeihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku",
+        );
         expect(listText).not.toContain("rev=7");
 
-        // TC-08: Single-line args element, no raw title leak, keyboard-expandable <details>
+        // TC-08: Single-line redacted ipab open / ipab exec command, no raw title leak, keyboard-expandable <details>
         const argsEls = [
           ...listPane.querySelectorAll<HTMLElement>(".session-row-args"),
         ];
@@ -5263,9 +5367,12 @@ describe(
           true,
         );
         expect(argsEls[0]?.getAttribute("title")).toBeNull();
+        expect(argsEls[0]?.textContent).toContain(
+          "ipab open team-docs/notes/release.md",
+        );
         expect(argsEls[0]?.textContent).toContain("[REDACTED]");
-        expect(argsEls[1]?.textContent).toBe("无启动参数");
-        expect(argsEls[3]?.textContent).toBe("启动参数未记录");
+        expect(argsEls[1]?.textContent).toBe("ipab exec Markdown 编辑器");
+        expect(argsEls[3]?.textContent).toContain("ipab exec bafybeihdw");
 
         // Select e1 -> expand <details class="session-args-disclosure">
         await act(async () => {
@@ -5295,7 +5402,7 @@ describe(
         expect(
           container.querySelector("details.session-args-disclosure")
             ?.textContent,
-        ).toContain("无启动参数");
+        ).toContain("无附加启动参数");
 
         const row2 = container.querySelector<HTMLButtonElement>(
           '[data-session-key="run:e2"]',
@@ -5309,7 +5416,7 @@ describe(
         expect(
           container.querySelector("details.session-args-disclosure")
             ?.textContent,
-        ).toContain("启动参数未记录");
+        ).toContain("启动参数未记录，仅展示已知入口");
 
         const row4 = container.querySelector<HTMLButtonElement>(
           '[data-session-key="run:e4"]',

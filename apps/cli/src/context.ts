@@ -1,15 +1,20 @@
 import {
   IPAB_ABI_VERSION,
   IPAB_CHANNEL_DEFAULT_MAX_FRAME_BYTES,
+  IPAB_SHUTDOWN_NEGOTIATION_CAPABILITY,
   IpabAbiError,
   type DirEntry,
   type IpabAppContext,
   type IpabChannel,
   type IpabOpenSessionExtension,
   type IpabRawBlockExtension,
+  type IpabShutdownNegotiationExtension,
   type JsonRpcMessage,
   type OpenChannelOptions,
   type OutputContent,
+  type ShutdownDecision,
+  type ShutdownRequest,
+  type ShutdownRequestHandler,
   type VfsNode,
 } from "@ipab/app-sdk";
 import {
@@ -18,10 +23,17 @@ import {
   isChannelCloseFrame,
   isChannelMessageFrame,
   isIpabAbiErrorCode,
+  isShutdownCancelFrame,
+  isShutdownRequestFrame,
   isValidChannelName,
+  sanitizeShutdownCode,
+  sanitizeShutdownReason,
   validateChannelPayload,
   type ChannelCloseFrame,
   type ChannelMessageFrame,
+  type ShutdownCancelFrame,
+  type ShutdownRequestFrame,
+  type ShutdownResponseFrame,
 } from "@ipab/app-sdk/protocol";
 import { IPAB_EMBED_CHANNEL_NAME } from "./daemon-embed-session.js";
 import { HostError } from "./host-error.js";
@@ -86,7 +98,11 @@ export interface SystemConsoleContext {
 }
 
 export interface AppContext
-  extends IpabAppContext, IpabOpenSessionExtension, IpabRawBlockExtension {
+  extends
+    IpabAppContext,
+    IpabOpenSessionExtension,
+    IpabRawBlockExtension,
+    IpabShutdownNegotiationExtension {
   explorerRead?(
     this: void,
     request: unknown,
@@ -182,7 +198,12 @@ export interface Reply {
 }
 export interface Port {
   send(
-    frame: Request | Reply | ChannelMessageFrame | ChannelCloseFrame,
+    frame:
+      | Request
+      | Reply
+      | ChannelMessageFrame
+      | ChannelCloseFrame
+      | ShutdownResponseFrame,
     callback: (error: Error | null) => void,
   ): void;
   on(event: "message", listener: (frame: unknown) => void): void;
@@ -268,6 +289,15 @@ export function createContext(port: Port): {
   const activeChannels = new Map<string, InternalClientChannel>();
   const channelsByName = new Map<string, string>();
   const openingChannelNames = new Set<string>();
+  const shutdownHandlers = new Set<ShutdownRequestHandler>();
+  let activeShutdownCount = 0;
+  let activeShutdown:
+    | {
+        readonly requestId: string;
+        readonly controller: AbortController;
+        cancelled: boolean;
+      }
+    | undefined;
 
   const refPort = () => {
     if (!reffed && !contextClosed) {
@@ -276,15 +306,280 @@ export function createContext(port: Port): {
     }
   };
   const maybeUnrefPort = () => {
-    if (pending.size === 0 && activeChannels.size === 0) {
+    if (
+      pending.size === 0 &&
+      activeChannels.size === 0 &&
+      activeShutdownCount === 0
+    ) {
       reffed = false;
       port.unref?.();
     }
   };
 
+  const releaseShutdownRef = () => {
+    if (contextClosed) return;
+    if (activeShutdownCount > 0) {
+      activeShutdownCount -= 1;
+    }
+    maybeUnrefPort();
+  };
+
+  const sendShutdownResponse = (
+    frame: ShutdownResponseFrame,
+    alreadyRefCounted: boolean,
+  ) => {
+    if (contextClosed) {
+      if (alreadyRefCounted) {
+        releaseShutdownRef();
+      }
+      return;
+    }
+    if (!alreadyRefCounted) {
+      activeShutdownCount += 1;
+      refPort();
+    }
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      releaseShutdownRef();
+    };
+    try {
+      port.send(frame, () => {
+        finish();
+      });
+    } catch {
+      finish();
+    }
+  };
+
+  const handleShutdownCancel = (frame: ShutdownCancelFrame) => {
+    if (!activeShutdown || activeShutdown.requestId !== frame.requestId) {
+      return;
+    }
+    const cancelling = activeShutdown;
+    activeShutdown = undefined;
+    cancelling.cancelled = true;
+    if (!cancelling.controller.signal.aborted) {
+      cancelling.controller.abort(
+        new IpabAbiError(
+          "OPERATION_ABORTED",
+          "Host cancelled shutdown request.",
+        ),
+      );
+    }
+  };
+
+  const handleShutdownRequest = (frame: ShutdownRequestFrame) => {
+    if (contextClosed) return;
+    if (activeShutdown?.requestId === frame.requestId) {
+      return;
+    }
+    if (activeShutdown) {
+      sendShutdownResponse(
+        {
+          version: 1,
+          kind: "lifecycle.shutdown.response",
+          requestId: frame.requestId,
+          decision: "rejected",
+          code: "SHUTDOWN_IN_PROGRESS",
+          reason: "Another shutdown request is already in progress.",
+        },
+        false,
+      );
+      return;
+    }
+    if (shutdownHandlers.size === 0) {
+      sendShutdownResponse(
+        {
+          version: 1,
+          kind: "lifecycle.shutdown.response",
+          requestId: frame.requestId,
+          decision: "unhandled",
+        },
+        false,
+      );
+      return;
+    }
+
+    activeShutdownCount += 1;
+    refPort();
+    const controller = new AbortController();
+    const state = {
+      requestId: frame.requestId,
+      controller,
+      cancelled: false,
+    };
+    activeShutdown = state;
+
+    const timeoutTimer = setTimeout(() => {
+      if (!controller.signal.aborted) {
+        controller.abort(
+          new IpabAbiError(
+            "OPERATION_ABORTED",
+            "Shutdown grace timeout elapsed.",
+          ),
+        );
+      }
+    }, frame.graceMs);
+    timeoutTimer.unref();
+
+    const isContextClosed = () => contextClosed;
+    const isAborted = () => controller.signal.aborted;
+    const isCancelled = () => state.cancelled;
+
+    const request: ShutdownRequest = {
+      requestId: frame.requestId,
+      reason: frame.reason,
+      graceMs: frame.graceMs,
+      requestedAt: frame.requestedAt,
+      signal: controller.signal,
+    };
+    const handlers = [...shutdownHandlers].reverse();
+
+    void (async () => {
+      let response: ShutdownResponseFrame | undefined;
+      try {
+        const finalizers: Array<() => Promise<void> | void> = [];
+        let acceptedReason: string | undefined;
+        let acceptedCode: string | undefined;
+
+        for (const handler of handlers) {
+          if (isAborted() || isContextClosed()) {
+            break;
+          }
+          let decision: ShutdownDecision | void;
+          try {
+            decision = await handler(request);
+          } catch (error) {
+            if (isCancelled() || isContextClosed()) {
+              return;
+            }
+            const errMsg =
+              error instanceof Error ? error.message : String(error);
+            response = {
+              version: 1,
+              kind: "lifecycle.shutdown.response",
+              requestId: frame.requestId,
+              decision: "rejected",
+              code: "HANDLER_ERROR",
+              reason:
+                sanitizeShutdownReason(errMsg) ??
+                "Shutdown handler threw an error.",
+            };
+            return;
+          }
+
+          if (isAborted() || isContextClosed()) {
+            break;
+          }
+
+          if (!decision) {
+            continue;
+          }
+
+          if (!decision.accepted) {
+            const sanitizedCode = sanitizeShutdownCode(decision.code);
+            const sanitizedReason =
+              sanitizeShutdownReason(decision.reason) ??
+              "App declined shutdown request.";
+            response = {
+              version: 1,
+              kind: "lifecycle.shutdown.response",
+              requestId: frame.requestId,
+              decision: "rejected",
+              reason: sanitizedReason,
+              ...(sanitizedCode !== undefined ? { code: sanitizedCode } : {}),
+            };
+            return;
+          }
+
+          const sanitizedReason = sanitizeShutdownReason(decision.reason);
+          const sanitizedCode = sanitizeShutdownCode(decision.code);
+          if (sanitizedReason !== undefined) {
+            acceptedReason = sanitizedReason;
+          }
+          if (sanitizedCode !== undefined) {
+            acceptedCode = sanitizedCode;
+          }
+          if (typeof decision.finalize === "function") {
+            finalizers.push(decision.finalize);
+          }
+        }
+
+        if (isAborted() || isContextClosed()) {
+          return;
+        }
+
+        for (const finalize of finalizers) {
+          if (isAborted() || isContextClosed()) {
+            return;
+          }
+          try {
+            await finalize();
+          } catch (error) {
+            if (isCancelled() || isContextClosed()) {
+              return;
+            }
+            const errMsg =
+              error instanceof Error ? error.message : String(error);
+            response = {
+              version: 1,
+              kind: "lifecycle.shutdown.response",
+              requestId: frame.requestId,
+              decision: "rejected",
+              code: "FINALIZE_FAILED",
+              reason:
+                sanitizeShutdownReason(errMsg) ??
+                "Shutdown finalize callback failed.",
+            };
+            return;
+          }
+        }
+
+        if (isAborted() || isContextClosed()) {
+          return;
+        }
+
+        response = {
+          version: 1,
+          kind: "lifecycle.shutdown.response",
+          requestId: frame.requestId,
+          decision: "accepted",
+          ...(acceptedReason !== undefined ? { reason: acceptedReason } : {}),
+          ...(acceptedCode !== undefined ? { code: acceptedCode } : {}),
+        };
+      } finally {
+        clearTimeout(timeoutTimer);
+        if (activeShutdown === state) {
+          activeShutdown = undefined;
+        }
+        if (response && !isCancelled() && !isContextClosed()) {
+          sendShutdownResponse(response, true);
+        } else {
+          releaseShutdownRef();
+        }
+      }
+    })();
+  };
+
   const close = () => {
     if (contextClosed) return;
     contextClosed = true;
+    if (activeShutdown) {
+      activeShutdown.cancelled = true;
+      if (!activeShutdown.controller.signal.aborted) {
+        activeShutdown.controller.abort(
+          new IpabAbiError(
+            "OPERATION_ABORTED",
+            "IPAB context channel disconnected.",
+          ),
+        );
+      }
+      activeShutdown = undefined;
+    }
+    activeShutdownCount = 0;
+    shutdownHandlers.clear();
     for (const channel of [...activeChannels.values()]) {
       channel.closeLocally("IPAB context channel disconnected.", false);
     }
@@ -301,6 +596,14 @@ export function createContext(port: Port): {
   };
 
   const receive = (value: unknown) => {
+    if (isShutdownRequestFrame(value)) {
+      handleShutdownRequest(value);
+      return;
+    }
+    if (isShutdownCancelFrame(value)) {
+      handleShutdownCancel(value);
+      return;
+    }
     if (isChannelMessageFrame(value)) {
       activeChannels.get(value.channelId)?.deliverMessage(value.payload);
       return;
@@ -1217,6 +1520,16 @@ export function createContext(port: Port): {
         { highWaterMark: 0 },
       );
     },
+    onShutdownRequest(handler: ShutdownRequestHandler): () => void {
+      if (contextClosed) return () => {};
+      shutdownHandlers.add(handler);
+      let disposed = false;
+      return () => {
+        if (disposed) return;
+        disposed = true;
+        shutdownHandlers.delete(handler);
+      };
+    },
     output: {
       writeFile(path, stream, options = {}) {
         return writeStream(path, stream, options.signal);
@@ -1263,6 +1576,7 @@ export function createContext(port: Port): {
     async initialize() {
       const value = await rpc("handshake", {
         clientAbiVersion: IPAB_ABI_VERSION,
+        clientCapabilities: [IPAB_SHUTDOWN_NEGOTIATION_CAPABILITY],
       });
       if (!value || typeof value !== "object") {
         throw new IpabAbiError(

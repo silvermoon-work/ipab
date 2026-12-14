@@ -2,6 +2,19 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { EventEmitter } from "node:events";
 import { execFile, type ChildProcess } from "node:child_process";
 import { promisify } from "node:util";
+import {
+  hasShutdownNegotiation,
+  IPAB_ABI_VERSION,
+  IPAB_SHUTDOWN_NEGOTIATION_CAPABILITY,
+  IPAB_SHUTDOWN_REASON_MAX_CHARS,
+  IpabAbiError,
+} from "@ipab/app-sdk";
+import {
+  isShutdownResponseFrame,
+  type ShutdownCancelFrame,
+  type ShutdownRequestFrame,
+  type ShutdownResponseFrame,
+} from "@ipab/app-sdk/protocol";
 import { IpfsStore } from "@ipab/ipfs-store";
 import {
   createContext,
@@ -899,6 +912,509 @@ describe(
         ReadableStream.from([new TextEncoder().encode("x")]),
       );
       await expect(client.context.submitBundleResult(s)).rejects.toThrow();
+    });
+  },
+);
+
+describe(
+  "Layer 0 graceful shutdown negotiation in child context (TC-03..TC-05)",
+  { tags: ["unit", "mock"] },
+  () => {
+    function createMockShutdownHarness(options?: {
+      readonly holdShutdownResponseCallbacks?: boolean;
+    }) {
+      const inbound = new EventEmitter();
+      const ref = vi.fn();
+      const unref = vi.fn();
+      const handshakeArgs: unknown[] = [];
+      const shutdownResponses: ShutdownResponseFrame[] = [];
+      const heldResponseCallbacks: Array<() => void> = [];
+      let holdCallbacks = options?.holdShutdownResponseCallbacks ?? false;
+
+      const port: Port = {
+        send(frame, callback) {
+          if ("operation" in frame && frame.operation === "handshake") {
+            handshakeArgs.push(frame.args);
+            queueMicrotask(() => {
+              inbound.emit("message", {
+                version: 1,
+                id: frame.id,
+                result: {
+                  abiVersion: IPAB_ABI_VERSION,
+                  appCid: appSchemaCid.toString(),
+                  capabilities: [
+                    "vfs",
+                    "output",
+                    "channels",
+                    IPAB_SHUTDOWN_NEGOTIATION_CAPABILITY,
+                  ],
+                },
+              } satisfies Reply);
+              callback(null);
+            });
+            return;
+          }
+          if (isShutdownResponseFrame(frame)) {
+            shutdownResponses.push(frame);
+            if (holdCallbacks) {
+              heldResponseCallbacks.push(() => {
+                callback(null);
+              });
+            } else {
+              queueMicrotask(() => {
+                callback(null);
+              });
+            }
+            return;
+          }
+          queueMicrotask(() => {
+            callback(null);
+          });
+        },
+        on(event, listener) {
+          inbound.on(event, listener);
+        },
+        off(event, listener) {
+          inbound.off(event, listener);
+        },
+        ref,
+        unref,
+      };
+
+      const client = createContext(port);
+
+      return {
+        client,
+        inbound,
+        ref,
+        unref,
+        handshakeArgs,
+        shutdownResponses,
+        heldResponseCallbacks,
+        setHoldCallbacks(value: boolean) {
+          holdCallbacks = value;
+        },
+        flushResponseCallbacks() {
+          const pending = heldResponseCallbacks.splice(
+            0,
+            heldResponseCallbacks.length,
+          );
+          for (const done of pending) done();
+        },
+        emitRequest(
+          requestId: string,
+          overrides?: Partial<ShutdownRequestFrame>,
+        ) {
+          const frame: ShutdownRequestFrame = {
+            version: 1,
+            kind: "lifecycle.shutdown.request",
+            requestId,
+            reason: "user_close",
+            graceMs: 5000,
+            requestedAt: "2026-12-14T15:00:00.000Z",
+            ...overrides,
+          };
+          inbound.emit("message", frame);
+        },
+        emitCancel(requestId: string) {
+          const frame: ShutdownCancelFrame = {
+            version: 1,
+            kind: "lifecycle.shutdown.cancel",
+            requestId,
+          };
+          inbound.emit("message", frame);
+        },
+      };
+    }
+
+    it("TC-03: replies unhandled immediately when no handlers are registered and guards duplicate/concurrent requestIds", async () => {
+      const harness = createMockShutdownHarness();
+      try {
+        await harness.client.initialize();
+
+        expect(harness.handshakeArgs).toEqual([
+          {
+            clientAbiVersion: IPAB_ABI_VERSION,
+            clientCapabilities: [IPAB_SHUTDOWN_NEGOTIATION_CAPABILITY],
+          },
+        ]);
+        expect(hasShutdownNegotiation(harness.client.context)).toBe(true);
+
+        // Step 1: Zero handlers -> immediate unhandled response without waiting graceMs
+        harness.emitRequest("req-unhandled", { graceMs: 5000 });
+        expect(harness.shutdownResponses).toEqual([
+          {
+            version: 1,
+            kind: "lifecycle.shutdown.response",
+            requestId: "req-unhandled",
+            decision: "unhandled",
+          },
+        ]);
+
+        // Step 2: Register deferred async handler and send req-inflight
+        let releaseInflight!: (value: {
+          readonly accepted: true;
+          readonly code: string;
+        }) => void;
+        const inflightGate = new Promise<{
+          readonly accepted: true;
+          readonly code: string;
+        }>((resolve) => {
+          releaseInflight = resolve;
+        });
+        const handlerSpy = vi.fn(() => inflightGate);
+        const unsubscribe =
+          harness.client.context.onShutdownRequest(handlerSpy);
+
+        harness.emitRequest("req-inflight");
+        await Promise.resolve();
+        expect(handlerSpy).toHaveBeenCalledTimes(1);
+
+        // Step 3a: Duplicate requestId is silently ignored
+        harness.emitRequest("req-inflight");
+        await Promise.resolve();
+        expect(handlerSpy).toHaveBeenCalledTimes(1);
+        expect(harness.shutdownResponses).toHaveLength(1);
+
+        // Step 3b: Concurrent different requestId immediately rejected with SHUTDOWN_IN_PROGRESS
+        harness.emitRequest("req-concurrent");
+        expect(harness.shutdownResponses).toHaveLength(2);
+        expect(harness.shutdownResponses[1]).toEqual({
+          version: 1,
+          kind: "lifecycle.shutdown.response",
+          requestId: "req-concurrent",
+          decision: "rejected",
+          code: "SHUTDOWN_IN_PROGRESS",
+          reason: "Another shutdown request is already in progress.",
+        });
+
+        // Step 4: Release req-inflight -> accepted cleanly
+        releaseInflight({ accepted: true, code: "CLEAN_CLOSE" });
+        await expect.poll(() => harness.shutdownResponses.length).toBe(3);
+        expect(harness.shutdownResponses[2]).toEqual({
+          version: 1,
+          kind: "lifecycle.shutdown.response",
+          requestId: "req-inflight",
+          decision: "accepted",
+          code: "CLEAN_CLOSE",
+        });
+
+        // Unsubscribe is idempotent and restores fast unhandled behavior
+        unsubscribe();
+        unsubscribe();
+        harness.emitRequest("req-after-unsub");
+        expect(harness.shutdownResponses[3]).toEqual({
+          version: 1,
+          kind: "lifecycle.shutdown.response",
+          requestId: "req-after-unsub",
+          decision: "unhandled",
+        });
+      } finally {
+        harness.client.close();
+      }
+    });
+
+    it("TC-04: enforces two-phase LIFO finalize() ordering, veto short-circuit, and error rollback", async () => {
+      // Scenario 1: All accept in LIFO Phase A -> LIFO Phase B
+      {
+        const harness = createMockShutdownHarness();
+        try {
+          await harness.client.initialize();
+          const trace: string[] = [];
+          harness.client.context.onShutdownRequest(() => {
+            trace.push("A1");
+            return {
+              accepted: true,
+              code: "H1_OK",
+              reason: "h1",
+              finalize: () => {
+                trace.push("F1");
+              },
+            };
+          });
+          harness.client.context.onShutdownRequest(() => {
+            trace.push("A2");
+          });
+          harness.client.context.onShutdownRequest(() => {
+            trace.push("A3");
+            return {
+              accepted: true,
+              code: "H3_OK",
+              reason: "h3",
+              finalize: () => {
+                trace.push("F3");
+              },
+            };
+          });
+
+          harness.emitRequest("req-s1");
+          await expect.poll(() => harness.shutdownResponses.length).toBe(1);
+          expect(trace).toEqual(["A3", "A2", "A1", "F3", "F1"]);
+          expect(harness.shutdownResponses[0]).toEqual({
+            version: 1,
+            kind: "lifecycle.shutdown.response",
+            requestId: "req-s1",
+            decision: "accepted",
+            code: "H1_OK",
+            reason: "h1",
+          });
+        } finally {
+          harness.client.close();
+        }
+      }
+
+      // Scenario 2: Phase A rejection short-circuits and runs zero finalize() callbacks
+      {
+        const harness = createMockShutdownHarness();
+        try {
+          await harness.client.initialize();
+          const trace: string[] = [];
+          const f1 = vi.fn(() => {
+            trace.push("F1");
+          });
+          const f3 = vi.fn(() => {
+            trace.push("F3");
+          });
+          const h1 = vi.fn(() => {
+            trace.push("A1");
+            return { accepted: true as const, finalize: f1 };
+          });
+          harness.client.context.onShutdownRequest(h1);
+          harness.client.context.onShutdownRequest(() => {
+            trace.push("A2");
+            return { accepted: false, code: "BUSY", reason: "exporting" };
+          });
+          harness.client.context.onShutdownRequest(() => {
+            trace.push("A3");
+            return { accepted: true, finalize: f3 };
+          });
+
+          harness.emitRequest("req-s2");
+          await expect.poll(() => harness.shutdownResponses.length).toBe(1);
+          expect(trace).toEqual(["A3", "A2"]);
+          expect(h1).not.toHaveBeenCalled();
+          expect(f3).not.toHaveBeenCalled();
+          expect(f1).not.toHaveBeenCalled();
+          expect(harness.shutdownResponses[0]).toEqual({
+            version: 1,
+            kind: "lifecycle.shutdown.response",
+            requestId: "req-s2",
+            decision: "rejected",
+            code: "BUSY",
+            reason: "exporting",
+          });
+        } finally {
+          harness.client.close();
+        }
+      }
+
+      // Scenario 3: Phase A throw short-circuits with HANDLER_ERROR and truncated reason
+      {
+        const harness = createMockShutdownHarness();
+        try {
+          await harness.client.initialize();
+          const f1 = vi.fn();
+          harness.client.context.onShutdownRequest(() => ({
+            accepted: true,
+            finalize: f1,
+          }));
+          harness.client.context.onShutdownRequest(() => {
+            throw new Error(`boom-phase-a:${"x".repeat(2000)}`);
+          });
+
+          harness.emitRequest("req-s3");
+          await expect.poll(() => harness.shutdownResponses.length).toBe(1);
+          expect(f1).not.toHaveBeenCalled();
+          const resp = harness.shutdownResponses[0]!;
+          expect(resp.decision).toBe("rejected");
+          expect(resp.code).toBe("HANDLER_ERROR");
+          expect(resp.reason).toContain("boom-phase-a");
+          expect(resp.reason!.length).toBeLessThanOrEqual(
+            IPAB_SHUTDOWN_REASON_MAX_CHARS,
+          );
+        } finally {
+          harness.client.close();
+        }
+      }
+
+      // Scenario 4: Phase B finalize() throw stops remaining finalizers and reports FINALIZE_FAILED
+      {
+        const harness = createMockShutdownHarness();
+        try {
+          await harness.client.initialize();
+          const f1 = vi.fn();
+          harness.client.context.onShutdownRequest(() => ({
+            accepted: true,
+            finalize: f1,
+          }));
+          harness.client.context.onShutdownRequest(() => ({
+            accepted: true,
+            finalize: () => Promise.reject(new Error("disk full")),
+          }));
+
+          harness.emitRequest("req-s4");
+          await expect.poll(() => harness.shutdownResponses.length).toBe(1);
+          expect(f1).not.toHaveBeenCalled();
+          expect(harness.shutdownResponses[0]).toEqual({
+            version: 1,
+            kind: "lifecycle.shutdown.response",
+            requestId: "req-s4",
+            decision: "rejected",
+            code: "FINALIZE_FAILED",
+            reason: "disk full",
+          });
+        } finally {
+          harness.client.close();
+        }
+      }
+    });
+
+    it("TC-05: honors ShutdownCancelFrame abort fence and protects IPC ref until response flush callback completes", async () => {
+      const harness = createMockShutdownHarness();
+      try {
+        await harness.client.initialize();
+
+        // Step 1: Matching ShutdownCancelFrame aborts signal, skips finalize(), and suppresses late response
+        let entered!: () => void;
+        const handlerEntered = new Promise<void>((resolve) => {
+          entered = resolve;
+        });
+        let releaseHandler!: () => void;
+        const handlerGate = new Promise<void>((resolve) => {
+          releaseHandler = resolve;
+        });
+        let observedSignal: AbortSignal | undefined;
+        const skippedFinalize = vi.fn();
+        const unsubCancelTest = harness.client.context.onShutdownRequest(
+          async (request) => {
+            observedSignal = request.signal;
+            entered();
+            await handlerGate;
+            return {
+              accepted: true,
+              code: "LATE_OK",
+              finalize: skippedFinalize,
+            };
+          },
+        );
+
+        harness.emitRequest("req-cancel");
+        await handlerEntered;
+        expect(observedSignal?.aborted).toBe(false);
+
+        harness.emitCancel("req-cancel");
+        expect(observedSignal?.aborted).toBe(true);
+        expect(observedSignal?.reason).toBeInstanceOf(IpabAbiError);
+        expect((observedSignal?.reason as IpabAbiError).code).toBe(
+          "OPERATION_ABORTED",
+        );
+
+        releaseHandler();
+        await new Promise((resolve) => setTimeout(resolve, 15));
+        expect(skippedFinalize).not.toHaveBeenCalled();
+        expect(harness.shutdownResponses).toHaveLength(0);
+        unsubCancelTest();
+
+        // Subsequent new requestId works normally after cancellation
+        const unsubAfter = harness.client.context.onShutdownRequest(() => ({
+          accepted: true,
+          code: "FRESH_OK",
+        }));
+        harness.emitRequest("req-after-cancel");
+        await expect.poll(() => harness.shutdownResponses.length).toBe(1);
+        expect(harness.shutdownResponses[0]).toEqual({
+          version: 1,
+          kind: "lifecycle.shutdown.response",
+          requestId: "req-after-cancel",
+          decision: "accepted",
+          code: "FRESH_OK",
+        });
+        unsubAfter();
+
+        // Step 2: Non-matching cancel requestId is ignored
+        let activeSignal: AbortSignal | undefined;
+        let enteredActive!: () => void;
+        const activeEntered = new Promise<void>((resolve) => {
+          enteredActive = resolve;
+        });
+        let releaseActive!: () => void;
+        const activeGate = new Promise<void>((resolve) => {
+          releaseActive = resolve;
+        });
+        const unsubActive = harness.client.context.onShutdownRequest(
+          async (request) => {
+            activeSignal = request.signal;
+            enteredActive();
+            await activeGate;
+            return { accepted: true };
+          },
+        );
+
+        harness.emitRequest("req-active");
+        await activeEntered;
+        harness.emitCancel("req-other");
+        expect(activeSignal?.aborted).toBe(false);
+        releaseActive();
+        await expect.poll(() => harness.shutdownResponses.length).toBe(2);
+        expect(harness.shutdownResponses[1]?.requestId).toBe("req-active");
+        expect(harness.shutdownResponses[1]?.decision).toBe("accepted");
+        unsubActive();
+
+        // Step 3: activeShutdownCount prevents port.unref() until port.send flush callback runs
+        harness.setHoldCallbacks(true);
+        const unsubFlush = harness.client.context.onShutdownRequest(() => ({
+          accepted: true,
+          code: "FLUSHED",
+          finalize: () => {},
+        }));
+        harness.ref.mockClear();
+        harness.unref.mockClear();
+
+        harness.emitRequest("req-flush");
+        expect(harness.ref).toHaveBeenCalledTimes(1);
+        await expect.poll(() => harness.heldResponseCallbacks.length).toBe(1);
+        expect(harness.shutdownResponses[2]).toEqual({
+          version: 1,
+          kind: "lifecycle.shutdown.response",
+          requestId: "req-flush",
+          decision: "accepted",
+          code: "FLUSHED",
+        });
+        // Flush callback not invoked yet -> activeShutdownCount > 0 -> unref MUST NOT have been called
+        expect(harness.unref).not.toHaveBeenCalled();
+
+        harness.flushResponseCallbacks();
+        expect(harness.unref).toHaveBeenCalledTimes(1);
+        unsubFlush();
+
+        // Step 4: Disconnect/close during active shutdown aborts signal and suppresses response
+        let disconnectSignal: AbortSignal | undefined;
+        let enteredDisconnect!: () => void;
+        const disconnectEntered = new Promise<void>((resolve) => {
+          enteredDisconnect = resolve;
+        });
+        let releaseDisconnect!: () => void;
+        const disconnectGate = new Promise<void>((resolve) => {
+          releaseDisconnect = resolve;
+        });
+        const finalizeAfterDisconnect = vi.fn();
+        harness.client.context.onShutdownRequest(async (request) => {
+          disconnectSignal = request.signal;
+          enteredDisconnect();
+          await disconnectGate;
+          return { accepted: true, finalize: finalizeAfterDisconnect };
+        });
+        harness.emitRequest("req-disconnect");
+        await disconnectEntered;
+        harness.inbound.emit("disconnect");
+        expect(disconnectSignal?.aborted).toBe(true);
+        releaseDisconnect();
+        await new Promise((resolve) => setTimeout(resolve, 15));
+        expect(finalizeAfterDisconnect).not.toHaveBeenCalled();
+        expect(harness.shutdownResponses).toHaveLength(3);
+      } finally {
+        harness.client.close();
+      }
     });
   },
 );

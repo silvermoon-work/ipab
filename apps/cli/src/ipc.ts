@@ -4,15 +4,20 @@ import { openBundle } from "@ipab/bundle";
 import {
   IPAB_ABI_VERSION,
   IPAB_CHANNEL_DEFAULT_MAX_FRAME_BYTES,
+  IPAB_SHUTDOWN_GRACE_MAX_MS,
+  IPAB_SHUTDOWN_GRACE_MIN_MS,
+  IPAB_SHUTDOWN_NEGOTIATION_CAPABILITY,
   IpabAbiError,
   type DirEntry,
   type JsonRpcMessage,
+  type ShutdownRequestReason,
 } from "@ipab/app-sdk";
 import {
   IPAB_CHANNEL_MAX_IN_FLIGHT,
   IPAB_CHANNEL_PRE_LISTENER_BUFFER,
   isChannelCloseFrame,
   isChannelMessageFrame,
+  isShutdownResponseFrame,
   isValidChannelName,
   validateChannelPayload,
   type ChannelCloseFrame,
@@ -20,6 +25,9 @@ import {
   type KernelChannelEndpoint,
   type KernelChannelHandler,
   type KernelHandshakeResult,
+  type ShutdownCancelFrame,
+  type ShutdownRequestFrame,
+  type ShutdownResponseFrame,
 } from "@ipab/app-sdk/protocol";
 import { IPAB_EMBED_CHANNEL_NAME } from "./daemon-embed-session.js";
 import { isSwarmRootSchema } from "./swarm-meta.js";
@@ -223,6 +231,8 @@ export class ContextHandler {
   private openingReads = 0;
   private sequence = 0;
   private closed = false;
+  private _supportsShutdownNegotiation = false;
+  private _hasActivatedOpenSession = false;
 
   constructor(options: ContextHandlerOptions) {
     this.store = options.store;
@@ -248,12 +258,21 @@ export class ContextHandler {
     return this.reads.size + this.writes.size + this.openingReads;
   }
 
+  get supportsShutdownNegotiation(): boolean {
+    return this._supportsShutdownNegotiation;
+  }
+
+  get hasActivatedOpenSession(): boolean {
+    return this._hasActivatedOpenSession;
+  }
+
   capabilities(): string[] {
     const caps = new Set<string>([
       "vfs",
       "output",
       "open-session",
       "raw-block",
+      IPAB_SHUTDOWN_NEGOTIATION_CAPABILITY,
     ]);
     if (this.enableChannels) caps.add("channels");
     for (const cap of this.grantedCapabilities) caps.add(cap);
@@ -304,6 +323,13 @@ export class ContextHandler {
     if (this.closed) throw new HostError("Context handler is closed.");
     signal.throwIfAborted();
     if (operation === "handshake") {
+      const clientCaps =
+        args && typeof args === "object" && !Array.isArray(args)
+          ? (args as Record<string, unknown>).clientCapabilities
+          : undefined;
+      this._supportsShutdownNegotiation =
+        Array.isArray(clientCaps) &&
+        clientCaps.some((cap) => cap === IPAB_SHUTDOWN_NEGOTIATION_CAPABILITY);
       const result: KernelHandshakeResult = {
         abiVersion: IPAB_ABI_VERSION,
         appCid: this.appCid,
@@ -626,14 +652,15 @@ export class ContextHandler {
             this.output.fail(error);
             throw error;
           }
-          if (operation === "beginOpenSession")
+          if (operation === "beginOpenSession") {
             await this.output.beginOpenSession(
               cid,
               signal,
               this.supportedTypes,
               data.supportedTypes,
             );
-          else {
+            this._hasActivatedOpenSession = true;
+          } else {
             validSubmission = true;
             await this.output.submitBundleResult(cid, signal);
           }
@@ -972,6 +999,14 @@ interface ServerChannelInternal {
   closeLocal(reason?: string, notifyRemote?: boolean): void;
 }
 
+export interface ContextServerShutdownRequestParams {
+  readonly requestId: string;
+  readonly reason: ShutdownRequestReason;
+  readonly graceMs: number;
+  readonly requestedAt?: string;
+  readonly signal?: AbortSignal;
+}
+
 export class ContextServer {
   readonly child: ChildProcess;
   readonly store: IpfsStore;
@@ -995,6 +1030,13 @@ export class ContextServer {
   private readonly activeChannels = new Map<string, ServerChannelInternal>();
   private readonly channelsByName = new Map<string, string>();
   private readonly openingChannelNames = new Set<string>();
+  private pendingShutdown:
+    | {
+        readonly requestId: string;
+        readonly promise: Promise<ShutdownResponseFrame | null>;
+        readonly settle: (response: ShutdownResponseFrame | null) => void;
+      }
+    | undefined;
   private channelSequence = 0;
   readonly handler: ContextHandler;
   private closed = false;
@@ -1060,7 +1102,102 @@ export class ContextServer {
     return this.activeChannels.size;
   }
 
+  get supportsShutdownNegotiation(): boolean {
+    return this.handler.supportsShutdownNegotiation;
+  }
+
+  get hasActivatedOpenSession(): boolean {
+    return this.handler.hasActivatedOpenSession;
+  }
+
+  requestShutdown(
+    params: ContextServerShutdownRequestParams,
+  ): Promise<ShutdownResponseFrame | null> {
+    if (this.closed || !this.child.connected || params.signal?.aborted) {
+      return Promise.resolve(null);
+    }
+    if (this.pendingShutdown?.requestId === params.requestId) {
+      return this.pendingShutdown.promise;
+    }
+    if (this.pendingShutdown) {
+      this.pendingShutdown.settle(null);
+    }
+
+    const rawGraceMs = Number.isFinite(params.graceMs)
+      ? Math.trunc(params.graceMs)
+      : 5_000;
+    const graceMs = Math.min(
+      IPAB_SHUTDOWN_GRACE_MAX_MS,
+      Math.max(IPAB_SHUTDOWN_GRACE_MIN_MS, rawGraceMs),
+    );
+    const frame: ShutdownRequestFrame = {
+      version: 1,
+      kind: "lifecycle.shutdown.request",
+      requestId: params.requestId,
+      reason: params.reason,
+      graceMs,
+      requestedAt: params.requestedAt ?? new Date().toISOString(),
+    };
+
+    let settled = false;
+    let onAbort: (() => void) | undefined;
+    let resolvePromise!: (response: ShutdownResponseFrame | null) => void;
+
+    const settle = (response: ShutdownResponseFrame | null) => {
+      if (settled) return;
+      settled = true;
+      if (params.signal && onAbort) {
+        params.signal.removeEventListener("abort", onAbort);
+      }
+      if (this.pendingShutdown?.requestId === params.requestId) {
+        this.pendingShutdown = undefined;
+      }
+      resolvePromise(response);
+    };
+
+    const promise = new Promise<ShutdownResponseFrame | null>((resolve) => {
+      resolvePromise = resolve;
+    });
+
+    this.pendingShutdown = {
+      requestId: params.requestId,
+      promise,
+      settle,
+    };
+
+    if (params.signal) {
+      onAbort = () => {
+        this.cancelShutdown(params.requestId);
+      };
+      params.signal.addEventListener("abort", onAbort, { once: true });
+    }
+
+    this.sendFrame(frame, (error) => {
+      if (error) {
+        settle(null);
+      }
+    });
+
+    return promise;
+  }
+
+  cancelShutdown(requestId: string): void {
+    if (this.pendingShutdown?.requestId === requestId) {
+      this.pendingShutdown.settle(null);
+    }
+    if (this.closed || !this.child.connected) {
+      return;
+    }
+    const cancelFrame: ShutdownCancelFrame = {
+      version: 1,
+      kind: "lifecycle.shutdown.cancel",
+      requestId,
+    };
+    this.sendFrame(cancelFrame, () => {});
+  }
+
   private onChildGone = (): void => {
+    this.pendingShutdown?.settle(null);
     this.closeAllChannels("IPC channel disconnected.", false);
   };
 
@@ -1073,7 +1210,12 @@ export class ContextServer {
   }
 
   private sendFrame(
-    frame: Reply | ChannelMessageFrame | ChannelCloseFrame,
+    frame:
+      | Reply
+      | ChannelMessageFrame
+      | ChannelCloseFrame
+      | ShutdownRequestFrame
+      | ShutdownCancelFrame,
     callback?: (error: Error | null) => void,
   ): void {
     if (this.child.connected) {
@@ -1380,6 +1522,13 @@ export class ContextServer {
   }
 
   private receive = (frame: unknown): void => {
+    if (isShutdownResponseFrame(frame)) {
+      if (this.closed) return;
+      if (this.pendingShutdown?.requestId === frame.requestId) {
+        this.pendingShutdown.settle(frame);
+      }
+      return;
+    }
     if (isChannelMessageFrame(frame)) {
       if (this.closed) return;
       const channel = this.activeChannels.get(frame.channelId);
@@ -1512,6 +1661,7 @@ export class ContextServer {
     this.child.off("message", this.receive);
     this.child.off("disconnect", this.onChildGone);
     this.child.off("exit", this.onChildGone);
+    this.pendingShutdown?.settle(null);
     for (const request of this.requests.values())
       request.abort(new HostError("App finished."));
     this.closeAllChannels("App finished.", false);

@@ -1,4 +1,93 @@
 export {
+  createEmbeddedSessionHostBridge,
+  type CreateEmbeddedSessionHostBridgeOptions,
+  type EmbeddedSessionBridgeError,
+  type EmbeddedSessionBridgeErrorCode,
+  type EmbeddedSessionClosedEvent,
+  type EmbeddedSessionContainerLike,
+  type EmbeddedSessionDocumentLike,
+  type EmbeddedSessionHostBridge,
+  type EmbeddedSessionIframeContentWindowLike,
+  type EmbeddedSessionIframeLike,
+  type EmbeddedSessionIframeStyleLike,
+  type EmbeddedSessionMediaQueryListLike,
+  type EmbeddedSessionReadyEvent,
+  type EmbeddedSessionResizeObserverConstructorLike,
+  type EmbeddedSessionResizeObserverEntryLike,
+  type EmbeddedSessionResizeObserverLike,
+  type EmbeddedSessionSecurityPolicyViolationEventLike,
+  type EmbeddedSessionSizeChangedEvent,
+  type EmbeddedSessionTransport,
+  type EmbeddedSessionWindowLike,
+} from "./embedded-session-host.js";
+export {
+  DEFAULT_EMBED_AUTO_HEIGHT_SIZING,
+  DEFAULT_EMBED_CONTROL_PARAMS,
+  DEFAULT_EMBED_LIMITS_CONFIG,
+  EMBEDDED_SESSION_HOST_INFO,
+  IPAB_EMBED_CAPABILITY,
+  IPAB_EMBED_CHANNEL_NAME,
+  IPAB_EMBED_SHELL_PROTOCOL,
+  normalizeEmbedSessionOpenRequest,
+  resolveEmbedControlParams,
+  resolveEmbedDetachRequest,
+  resolveEmbedEventsRequest,
+  resolveEmbedLimitsConfig,
+  resolveEmbedSizingPolicy,
+  type EmbedAttachMode,
+  type EmbedAutoHeightSizingPolicy,
+  type EmbedContainerDimensions,
+  type EmbedControlEvent,
+  type EmbedControlParams,
+  type EmbedControlParamsInput,
+  type EmbedDegradedReason,
+  type EmbedDetachDirtyPolicy,
+  type EmbedDetachOutcome,
+  type EmbedDetachRequest,
+  type EmbedDetachResult,
+  type EmbedDetachSpec,
+  type EmbedDisplayMode,
+  type EmbeddedContainerDimensionsWire,
+  type EmbeddedHostContextPayload,
+  type EmbeddedSessionFrameState,
+  type EmbedErrorCode,
+  type EmbedEventsRequest,
+  type EmbedEventsResponse,
+  type EmbedEventsSpec,
+  type EmbedFixedSizingPolicy,
+  type EmbedHeadlessSessionHandle,
+  type EmbedJsonRpcError,
+  type EmbedJsonRpcRequest,
+  type EmbedJsonRpcResponse,
+  type EmbedLimitsConfig,
+  type EmbedMcpAppSessionHandle,
+  type EmbedRpcRequest,
+  type EmbedRpcResponse,
+  type EmbedSessionAttachRequest,
+  type EmbedSessionAttachSpec,
+  type EmbedSessionHandle,
+  type EmbedSessionHandleBase,
+  type EmbedSessionOpenRequest,
+  type EmbedSessionOpenSpec,
+  type EmbedSessionSnapshot,
+  type EmbedSessionStatus,
+  type EmbedSessionStatusReason,
+  type EmbedSessionStatusReasonCode,
+  type EmbedSessionStatusReasonSource,
+  type EmbedSessionTargetRequest,
+  type EmbedSessionTargetSpec,
+  type EmbedSessionViewSpec,
+  type EmbedShellChildMessage,
+  type EmbedShellParentMessage,
+  type EmbedSizingPolicy,
+  type EmbedSizingPolicyInput,
+  type EmbedTheme,
+  type EmbedUiKind,
+  type EmbedWebAppSessionHandle,
+  type EmbedWidthPolicy,
+  type McpAppIpabHostExtension,
+} from "./embedded-session-types.js";
+export {
   connectEmbeddedView,
   createEmbeddedViewHost,
   detectEmbeddedViewSupport,
@@ -24,6 +113,7 @@ export {
   type EmbeddedViewSupportStatus,
   type EmbeddedViewWindowLike,
 } from "./embedded-view-host.js";
+import type { McpAppIpabHostExtension } from "./embedded-session-types.js";
 
 export const MCP_APPS_PROTOCOL_VERSION = "2026-01-26" as const;
 
@@ -32,9 +122,17 @@ export interface McpAppInfo {
   readonly version: string;
 }
 
+export interface McpAppContainerDimensions {
+  readonly width?: number;
+  readonly height?: number;
+  readonly maxHeight?: number;
+}
+
 export interface McpAppHostContext {
   readonly theme?: string;
   readonly displayMode?: string;
+  readonly containerDimensions?: McpAppContainerDimensions;
+  readonly ipab?: McpAppIpabHostExtension;
   readonly styles?: Record<string, unknown>;
   readonly [key: string]: unknown;
 }

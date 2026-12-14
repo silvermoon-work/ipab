@@ -5,6 +5,10 @@ import type {
   McpAppViewClient,
 } from "./view.js";
 
+/**
+ * @deprecated Legacy single-file `srcdoc` EmbeddedView protocol.
+ * Use Embedded App Session over HTTP(S) (`createEmbeddedSessionHostBridge`) instead.
+ */
 export const EMBEDDED_VIEW_PROTOCOL = "ipab.embedded-view/v1" as const;
 
 const DEFAULT_TOOL_NAME = "ipab_embedded_view_load";
@@ -13,17 +17,33 @@ const DEFAULT_MAX_CACHE_ENTRIES = 16;
 const MIN_RESIZE_HEIGHT = 1;
 const MAX_RESIZE_HEIGHT = 10_000;
 
+/**
+ * @deprecated Legacy single-file `srcdoc` EmbeddedView support status.
+ * Use Embedded App Session over HTTP(S) (`createEmbeddedSessionHostBridge`) instead.
+ */
 export type EmbeddedViewSupportStatus = "supported" | "unsupported" | "unknown";
 
+/**
+ * @deprecated Legacy single-file `srcdoc` EmbeddedView support result.
+ * Use Embedded App Session over HTTP(S) (`createEmbeddedSessionHostBridge`) instead.
+ */
 export interface EmbeddedViewSupportResult {
   readonly status: EmbeddedViewSupportStatus;
   readonly reason?: string;
   readonly nestedLevel?: number;
 }
 
+/**
+ * @deprecated Legacy single-file `srcdoc` EmbeddedView host status.
+ * Use Embedded App Session over HTTP(S) (`createEmbeddedSessionHostBridge`) instead.
+ */
 export type EmbeddedViewHostStatus =
   "idle" | "loading" | "mounting" | "ready" | "error" | "unsupported";
 
+/**
+ * @deprecated Legacy single-file `srcdoc` EmbeddedView host state.
+ * Use Embedded App Session over HTTP(S) (`createEmbeddedSessionHostBridge`) instead.
+ */
 export interface EmbeddedViewHostState {
   readonly status: EmbeddedViewHostStatus;
   readonly cid: string | null;
@@ -34,10 +54,12 @@ export interface EmbeddedViewHostState {
   readonly mountSeq: number;
 }
 
+/** @deprecated Legacy single-file `srcdoc` EmbeddedView type. Use `createEmbeddedSessionHostBridge` instead. */
 export interface EmbeddedViewIframeContentWindowLike {
   postMessage(message: unknown, targetOrigin: string): void;
 }
 
+/** @deprecated Legacy single-file `srcdoc` EmbeddedView type. Use `createEmbeddedSessionHostBridge` instead. */
 export interface EmbeddedViewStyleLike {
   width: string;
   height: string;
@@ -45,6 +67,7 @@ export interface EmbeddedViewStyleLike {
   display: string;
 }
 
+/** @deprecated Legacy single-file `srcdoc` EmbeddedView type. Use `createEmbeddedSessionHostBridge` instead. */
 export interface EmbeddedViewIframeLike {
   readonly contentWindow: EmbeddedViewIframeContentWindowLike | null;
   readonly style: EmbeddedViewStyleLike;
@@ -53,14 +76,17 @@ export interface EmbeddedViewIframeLike {
   remove(): void;
 }
 
+/** @deprecated Legacy single-file `srcdoc` EmbeddedView type. Use `createEmbeddedSessionHostBridge` instead. */
 export interface EmbeddedViewContainerLike {
   appendChild(child: EmbeddedViewIframeLike): unknown;
 }
 
+/** @deprecated Legacy single-file `srcdoc` EmbeddedView type. Use `createEmbeddedSessionHostBridge` instead. */
 export interface EmbeddedViewDocumentLike {
   createElement(tagName: "iframe"): EmbeddedViewIframeLike;
 }
 
+/** @deprecated Legacy single-file `srcdoc` EmbeddedView type. Use `createEmbeddedSessionHostBridge` instead. */
 export interface EmbeddedViewWindowLike {
   addEventListener(
     type: "message",
@@ -73,6 +99,10 @@ export interface EmbeddedViewWindowLike {
   readonly crypto?: { readonly randomUUID?: () => string };
 }
 
+/**
+ * @deprecated Legacy single-file `srcdoc` EmbeddedView host options.
+ * Use Embedded App Session over HTTP(S) (`createEmbeddedSessionHostBridge`) instead.
+ */
 export interface CreateEmbeddedViewHostOptions {
   readonly client: Pick<McpAppViewClient, "callTool"> & {
     readonly hostCapabilities?: McpAppHostCapabilities;
@@ -91,12 +121,20 @@ export interface CreateEmbeddedViewHostOptions {
   readonly document?: EmbeddedViewDocumentLike;
 }
 
+/**
+ * @deprecated Legacy single-file `srcdoc` EmbeddedView mount params.
+ * Use Embedded App Session over HTTP(S) (`createEmbeddedSessionHostBridge`) instead.
+ */
 export interface EmbeddedViewMountParams {
   readonly cid: string;
   readonly entry: string;
   readonly payload?: unknown;
 }
 
+/**
+ * @deprecated Legacy single-file `srcdoc` EmbeddedView host.
+ * Use Embedded App Session over HTTP(S) (`createEmbeddedSessionHostBridge`) instead.
+ */
 export interface EmbeddedViewHost {
   readonly state: EmbeddedViewHostState;
   readonly capability: EmbeddedViewSupportResult;
@@ -108,20 +146,24 @@ export interface EmbeddedViewHost {
   dispose(): void;
 }
 
+/** @deprecated Legacy single-file `srcdoc` EmbeddedView type. Use `createEmbeddedSessionHostBridge` instead. */
 export interface EmbeddedViewResizeObserverLike {
   observe(target: unknown): void;
   disconnect(): void;
 }
 
+/** @deprecated Legacy single-file `srcdoc` EmbeddedView type. Use `createEmbeddedSessionHostBridge` instead. */
 export interface EmbeddedViewChildErrorEventLike {
   readonly message?: string;
   readonly error?: unknown;
 }
 
+/** @deprecated Legacy single-file `srcdoc` EmbeddedView type. Use `createEmbeddedSessionHostBridge` instead. */
 export interface EmbeddedViewChildRejectionEventLike {
   readonly reason?: unknown;
 }
 
+/** @deprecated Legacy single-file `srcdoc` EmbeddedView type. Use `createEmbeddedSessionHostBridge` instead. */
 export interface EmbeddedViewChildWindowLike {
   readonly parent: McpAppParentTargetLike;
   addEventListener(
@@ -153,11 +195,16 @@ export interface EmbeddedViewChildWindowLike {
   ) => EmbeddedViewResizeObserverLike;
 }
 
+/** @deprecated Legacy single-file `srcdoc` EmbeddedView type. Use `createEmbeddedSessionHostBridge` instead. */
 export interface EmbeddedViewChildDocumentLike {
   readonly documentElement?: { readonly scrollHeight: number } | null;
   readonly body?: { readonly scrollHeight: number } | null;
 }
 
+/**
+ * @deprecated Legacy single-file `srcdoc` EmbeddedView client options.
+ * Use Embedded App Session over HTTP(S) (`createEmbeddedSessionHostBridge`) instead.
+ */
 export interface ConnectEmbeddedViewOptions {
   readonly onRender: (payload: unknown) => void | Promise<void>;
   readonly onError?: (error: unknown) => void;
@@ -166,6 +213,10 @@ export interface ConnectEmbeddedViewOptions {
   readonly document?: EmbeddedViewChildDocumentLike;
 }
 
+/**
+ * @deprecated Legacy single-file `srcdoc` EmbeddedView client.
+ * Use Embedded App Session over HTTP(S) (`createEmbeddedSessionHostBridge`) instead.
+ */
 export interface EmbeddedViewClient {
   reportHeight(height: number): void;
   reportError(message: string, code?: string): void;
@@ -185,6 +236,10 @@ function makeCacheKey(cid: string, entry: string): string {
   return `${cid}\0${normalizeClientEntry(entry)}`;
 }
 
+/**
+ * @deprecated Legacy single-file `srcdoc` EmbeddedView capability detector.
+ * Use Embedded App Session over HTTP(S) (`createEmbeddedSessionHostBridge`) instead.
+ */
 export function detectEmbeddedViewSupport(
   hostCapabilities?: McpAppHostCapabilities,
 ): EmbeddedViewSupportResult {
@@ -262,6 +317,10 @@ function extractToolErrorMessage(
   return "Failed to load embedded view.";
 }
 
+/**
+ * @deprecated Legacy single-file `srcdoc` EmbeddedView host.
+ * Use Embedded App Session over HTTP(S) (`createEmbeddedSessionHostBridge`) instead.
+ */
 export function createEmbeddedViewHost(
   options: CreateEmbeddedViewHostOptions,
 ): EmbeddedViewHost {
@@ -693,6 +752,10 @@ function formatUnknownError(error: unknown): string {
   return "Embedded view error";
 }
 
+/**
+ * @deprecated Legacy single-file `srcdoc` EmbeddedView child client.
+ * Use Embedded App Session over HTTP(S) (`createEmbeddedSessionHostBridge`) instead.
+ */
 export function connectEmbeddedView(
   options: ConnectEmbeddedViewOptions,
 ): EmbeddedViewClient {

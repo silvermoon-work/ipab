@@ -3,32 +3,76 @@ import { z } from "zod";
 import { normalizeAssetPath } from "./assets.js";
 import type { McpAppToolBinding, McpAppToolResult } from "./types.js";
 
+/**
+ * @deprecated Legacy single-file `srcdoc` EmbeddedView protocol.
+ * Use Embedded App Session over HTTP(S) (`createEmbeddedSessionHostBridge`) instead.
+ */
 export const EMBEDDED_VIEW_PROTOCOL = "ipab.embedded-view/v1" as const;
+
+/**
+ * @deprecated Legacy single-file `srcdoc` EmbeddedView tool name.
+ * Use Embedded App Session over HTTP(S) (`createEmbeddedSessionHostBridge`) instead.
+ */
 export const DEFAULT_EMBEDDED_VIEW_TOOL_NAME =
   "ipab_embedded_view_load" as const;
+
+/**
+ * @deprecated Legacy single-file `srcdoc` EmbeddedView byte limit.
+ * Use Embedded App Session over HTTP(S) (`createEmbeddedSessionHostBridge`) instead.
+ */
 export const DEFAULT_MAX_EMBEDDED_VIEW_BYTES = 512 * 1024;
+
+/**
+ * @deprecated Legacy single-file `srcdoc` EmbeddedView hard byte cap.
+ * Use Embedded App Session over HTTP(S) (`createEmbeddedSessionHostBridge`) instead.
+ */
 export const MAX_EMBEDDED_VIEW_BYTES_CAP = 768 * 1024;
+
+/**
+ * @deprecated Legacy single-file `srcdoc` EmbeddedView child CSP.
+ * Use Embedded App Session over HTTP(S) (`createEmbeddedSessionHostBridge`) instead.
+ */
 export const EMBEDDED_VIEW_CHILD_CSP =
   "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; media-src data: blob:; connect-src 'none'; frame-src 'none'; base-uri 'none'; form-action 'none'" as const;
 
+/**
+ * @deprecated Legacy single-file `srcdoc` EmbeddedView mode.
+ * Use Embedded App Session over HTTP(S) (`createEmbeddedSessionHostBridge`) instead.
+ */
 export type EmbeddedViewMode = "html" | "module";
 
+/**
+ * @deprecated Legacy single-file `srcdoc` EmbeddedView entry.
+ * Use Embedded App Session over HTTP(S) (`createEmbeddedSessionHostBridge`) instead.
+ */
 export interface EmbeddedViewEntry {
   readonly cid: string;
   readonly entry: string;
   readonly mode?: EmbeddedViewMode;
 }
 
+/**
+ * @deprecated Legacy single-file `srcdoc` EmbeddedView normalized entry.
+ * Use Embedded App Session over HTTP(S) (`createEmbeddedSessionHostBridge`) instead.
+ */
 export interface NormalizedEmbeddedViewEntry {
   readonly cid: string;
   readonly entry: string;
   readonly mode: EmbeddedViewMode;
 }
 
+/**
+ * @deprecated Legacy single-file `srcdoc` EmbeddedView registry options.
+ * Use Embedded App Session over HTTP(S) (`createEmbeddedSessionHostBridge`) instead.
+ */
 export interface EmbeddedViewRegistryOptions {
   readonly initialEntries?: readonly EmbeddedViewEntry[];
 }
 
+/**
+ * @deprecated Legacy single-file `srcdoc` EmbeddedView registry.
+ * Use Embedded App Session over HTTP(S) (`createEmbeddedSessionHostBridge`) instead.
+ */
 export interface EmbeddedViewRegistry {
   readonly revoked: boolean;
   allow(entry: EmbeddedViewEntry): NormalizedEmbeddedViewEntry;
@@ -40,6 +84,10 @@ export interface EmbeddedViewRegistry {
   list(): readonly NormalizedEmbeddedViewEntry[];
 }
 
+/**
+ * @deprecated Legacy single-file `srcdoc` EmbeddedView tool options.
+ * Use Embedded App Session over HTTP(S) (`createEmbeddedSessionHostBridge`) instead.
+ */
 export interface CreateEmbeddedViewToolOptions {
   readonly context: Pick<IpabAppContext, "get">;
   readonly registry: EmbeddedViewRegistry;
@@ -62,6 +110,10 @@ const embeddedViewLoadInputSchema = z
   })
   .strict();
 
+/**
+ * @deprecated Legacy single-file `srcdoc` EmbeddedView helper.
+ * Use Embedded App Session over HTTP(S) (`createEmbeddedSessionHostBridge`) instead.
+ */
 export function validateEmbeddedViewCid(cid: string): string {
   if (typeof cid !== "string" || cid.length === 0 || cid.length > 256) {
     throw new Error(
@@ -76,6 +128,10 @@ export function validateEmbeddedViewCid(cid: string): string {
   return cid;
 }
 
+/**
+ * @deprecated Legacy single-file `srcdoc` EmbeddedView helper.
+ * Use Embedded App Session over HTTP(S) (`createEmbeddedSessionHostBridge`) instead.
+ */
 export function normalizeEmbeddedViewEntry(entry: string): string {
   if (typeof entry !== "string") {
     throw new Error("Embedded view entry path must be a non-empty string.");
@@ -102,6 +158,10 @@ function makeRegistryKey(cid: string, normalizedEntry: string): string {
   return `${cid}\0${normalizedEntry}`;
 }
 
+/**
+ * @deprecated Legacy single-file `srcdoc` EmbeddedView registry factory.
+ * Use Embedded App Session over HTTP(S) (`createEmbeddedSessionHostBridge`) instead.
+ */
 export function createEmbeddedViewRegistry(
   options?: EmbeddedViewRegistryOptions | readonly EmbeddedViewEntry[],
 ): EmbeddedViewRegistry {
@@ -209,6 +269,10 @@ function skipPrologTrivia(html: string, start: number): number {
   }
 }
 
+/**
+ * @deprecated Legacy single-file `srcdoc` EmbeddedView CSP injector.
+ * Use Embedded App Session over HTTP(S) (`createEmbeddedSessionHostBridge`) instead.
+ */
 export function injectEmbeddedViewCsp(html: string): string {
   const metaTag = `<meta http-equiv="Content-Security-Policy" content="${EMBEDDED_VIEW_CHILD_CSP}">`;
 
@@ -340,6 +404,10 @@ window.ipabEmbeddedView=Object.freeze({
 })();`;
 }
 
+/**
+ * @deprecated Legacy single-file `srcdoc` EmbeddedView module wrapper.
+ * Use Embedded App Session over HTTP(S) (`createEmbeddedSessionHostBridge`) instead.
+ */
 export function wrapEmbeddedViewModule(source: string): string {
   const escapedSource = escapeInlineScriptSource(source);
   const bootstrap = buildModuleBootstrapScript();
@@ -367,6 +435,10 @@ function errorResult(message: string): McpAppToolResult {
   };
 }
 
+/**
+ * @deprecated Legacy single-file `srcdoc` EmbeddedView MCP tool factory.
+ * Use Embedded App Session over HTTP(S) (`createEmbeddedSessionHostBridge`) instead.
+ */
 export function createEmbeddedViewTool(
   options: CreateEmbeddedViewToolOptions,
 ): McpAppToolBinding {

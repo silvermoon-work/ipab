@@ -5,11 +5,11 @@ import {
   isGlobalConsoleTab,
   shortCid,
   toEmbedClient,
-  type CloseActionOption,
   type CloseOperationResponse,
   type ClosePreviewResponse,
   type ConnectionsResponse,
   type ConsoleClientPort,
+  type ConsoleCloseAction,
   type ConsoleFsEntry,
   type ConsoleTab,
   type DiagnosticsResponse,
@@ -28,7 +28,15 @@ import { FileExplorerView, useFileExplorerState } from "./FileExplorerView.js";
 import { SpotlightSearchModal } from "./SpotlightSearchModal.js";
 import { GlobalSystemView } from "./GlobalSystemView.js";
 import { SessionsView } from "./SessionsView.js";
-import { computeLoadedSampleCounts } from "./sessions-model.js";
+import {
+  CloseConfirmDialog,
+  type CloseCommitErrorState,
+} from "./CloseConfirmDialog.js";
+import {
+  computeLoadedSampleCounts,
+  extractConsoleErrorCode,
+  sessionPrimaryTitle,
+} from "./sessions-model.js";
 
 function errorText(cause: unknown): string {
   return cause instanceof Error ? cause.message : String(cause);
@@ -108,9 +116,12 @@ function ConsoleAppInner({
   const [selectedLog, setSelectedLog] = useState<LogPageResponse | null>(null);
   const [logStream, setLogStream] = useState<"stdout" | "stderr">("stdout");
   const [closePreview, setClosePreview] = useState<{
-    readonly action: "save" | "discard" | "close" | "cleanup";
+    readonly action: ConsoleCloseAction;
     readonly data: ClosePreviewResponse;
+    readonly targetTitle: string | null;
   } | null>(null);
+  const [closeCommitError, setCloseCommitError] =
+    useState<CloseCommitErrorState | null>(null);
   const [lastCloseOp, setLastCloseOp] = useState<CloseOperationResponse | null>(
     null,
   );
@@ -120,6 +131,9 @@ function ConsoleAppInner({
   const mounted = useRef(true);
   const activeAbort = useRef<AbortController | null>(null);
   const inspectSeqRef = useRef(0);
+  const lastActionTriggerRef = useRef<HTMLElement | null>(null);
+  const appShellRef = useRef<HTMLDivElement | null>(null);
+  const [focusRestoreToken, setFocusRestoreToken] = useState(0);
 
   const explorer = useFileExplorerState(
     client,
@@ -257,18 +271,34 @@ function ConsoleAppInner({
     };
   }, [client, tab, pollIntervalMs, loadTab]);
 
+  const restoreFocusAfterModal = useCallback(() => {
+    setFocusRestoreToken((prev) => prev + 1);
+  }, []);
+
   useEffect(() => {
-    if (!closePreview) return;
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
-        setClosePreview(null);
-      }
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => {
-      window.removeEventListener("keydown", onKeyDown);
-    };
-  }, [closePreview]);
+    if (focusRestoreToken === 0 || closePreview !== null) return;
+    const trigger = lastActionTriggerRef.current;
+    if (trigger && trigger.isConnected) {
+      trigger.focus();
+      return;
+    }
+    const root = appShellRef.current;
+    if (!root) return;
+    const fallback =
+      root.querySelector<HTMLElement>(
+        ".sessions-list-pane [data-session-key]",
+      ) ??
+      root.querySelector<HTMLElement>(".sessions-list-pane") ??
+      root.querySelector<HTMLElement>('[aria-label="刷新当前视图"]') ??
+      root.querySelector<HTMLElement>("button");
+    fallback?.focus();
+  }, [focusRestoreToken, closePreview, runs]);
+
+  const dismissCloseModal = useCallback(() => {
+    setClosePreview(null);
+    setCloseCommitError(null);
+    restoreFocusAfterModal();
+  }, [restoreFocusAfterModal]);
 
   const focusSwarmSwitcher = () => {
     swarmMenuTriggerRef.current?.focus();
@@ -327,8 +357,9 @@ function ConsoleAppInner({
     setSelectedRunKey(entry.key);
     setSelectedLog(null);
     setSessionDetailError(null);
-    if (entry.sessionId) {
-      void inspectSession(entry.sessionId);
+    const targetId = entry.sessionId ?? entry.runId;
+    if (targetId) {
+      void inspectSession(targetId);
     } else {
       inspectSeqRef.current += 1;
       setSessionDetailLoading(false);
@@ -346,8 +377,27 @@ function ConsoleAppInner({
 
   const handleRetrySelectedDetail = () => {
     const entry = runs?.items.find((item) => item.key === selectedRunKey);
-    if (entry?.sessionId) {
-      void inspectSession(entry.sessionId);
+    const targetId = entry?.sessionId ?? entry?.runId;
+    if (targetId) {
+      void inspectSession(targetId);
+    }
+  };
+
+  const handleVerifyCloseStatus = async () => {
+    if (!client || busy) return;
+    setBusy(true);
+    try {
+      await loadTab("runs");
+      const entry = runs?.items.find((item) => item.key === selectedRunKey);
+      const targetId =
+        entry?.sessionId ?? entry?.runId ?? lastCloseOp?.sessionId ?? null;
+      if (targetId) {
+        await inspectSession(targetId);
+      }
+    } finally {
+      if (mounted.current) {
+        setBusy(false);
+      }
     }
   };
 
@@ -415,45 +465,102 @@ function ConsoleAppInner({
 
   const requestClosePreview = async (
     sessionId: string,
-    action: CloseActionOption["action"],
+    action: ConsoleCloseAction,
+    triggerEl?: HTMLElement | null,
   ) => {
     if (!client) return;
+    if (triggerEl) {
+      lastActionTriggerRef.current = triggerEl;
+    } else if (!closePreview && document.activeElement instanceof HTMLElement) {
+      lastActionTriggerRef.current = document.activeElement;
+    }
+    const matchedEntry = runs?.items.find(
+      (item) => item.sessionId === sessionId || item.runId === sessionId,
+    );
+    const targetTitle = matchedEntry ? sessionPrimaryTitle(matchedEntry) : null;
     setBusy(true);
+    setCloseCommitError(null);
     try {
       const preview = await client.closePreview({ sessionId, action });
-      setClosePreview({ action, data: preview });
+      if (!mounted.current) return;
+      setClosePreview({ action, data: preview, targetTitle });
       setError(null);
     } catch (cause) {
+      if (!mounted.current) return;
       setError(errorText(cause));
     } finally {
-      setBusy(false);
+      if (mounted.current) {
+        setBusy(false);
+      }
     }
   };
 
   const confirmCloseCommit = async () => {
     if (!client || !closePreview) return;
+    const currentPreview = closePreview;
     setBusy(true);
+    setCloseCommitError(null);
     try {
       let op = await client.closeCommit({
-        ticket: closePreview.data.ticket,
-        expectedControlVersion: closePreview.data.controlVersion,
+        ticket: currentPreview.data.ticket,
+        expectedControlVersion: currentPreview.data.controlVersion,
         confirmed: true,
       });
+      const isMounted = () => mounted.current;
+      if (!isMounted()) return;
       setLastCloseOp(op);
       setClosePreview(null);
       setError(null);
       for (let attempt = 0; attempt < 5 && op.status === "closing"; attempt++) {
         const res = await client.closeStatus(op.operationId);
-        if (!mounted.current) return;
+        if (!isMounted()) return;
         op = res.operation;
         setLastCloseOp(op);
       }
       await loadTab("runs");
+      restoreFocusAfterModal();
     } catch (cause) {
-      setError(errorText(cause));
-      setClosePreview(null);
+      if (!mounted.current) return;
+      const msg = errorText(cause);
+      const code = extractConsoleErrorCode(cause);
+      if (
+        code === "CONSOLE_STALE_TARGET" ||
+        code === "CONSOLE_CONFIRMATION_EXPIRED"
+      ) {
+        setCloseCommitError({ code, message: msg });
+        setError(msg);
+      } else if (code === "CONSOLE_FORBIDDEN") {
+        setError(msg);
+        setClosePreview(null);
+        setCloseCommitError(null);
+        restoreFocusAfterModal();
+      } else {
+        const uncertainOp: CloseOperationResponse = {
+          operationId: `unconfirmed-${String(Date.now())}`,
+          sessionId: currentPreview.data.target.sessionId,
+          runId: currentPreview.data.target.runId,
+          action: currentPreview.action,
+          status: "uncertain",
+          saveRequested: currentPreview.action === "save",
+          savedConfirmed: false,
+          outputCid: null,
+          candidateOutputCid: null,
+          processExited: false,
+          historyState: "unknown",
+          requestedAt: new Date().toISOString(),
+          updatedAt: new Date().toISOString(),
+          error: `提交阶段连接中断，无法确认宿主是否已执行：${msg}。请点击「刷新核验状态」，切勿静默重放。`,
+        };
+        setLastCloseOp(uncertainOp);
+        setError(msg);
+        setClosePreview(null);
+        setCloseCommitError(null);
+        restoreFocusAfterModal();
+      }
     } finally {
-      setBusy(false);
+      if (mounted.current) {
+        setBusy(false);
+      }
     }
   };
 
@@ -462,7 +569,7 @@ function ConsoleAppInner({
       ?.sampledAt ?? "—";
 
   return (
-    <div className="console-app-shell">
+    <div className="console-app-shell" ref={appShellRef}>
       <TopBar
         title={initial.config.title}
         activeTab={tab}
@@ -666,12 +773,15 @@ function ConsoleAppInner({
                   selectedSession={selectedSession}
                   sessionDetailLoading={sessionDetailLoading}
                   sessionDetailError={sessionDetailError}
+                  closeModalOpen={Boolean(closePreview)}
+                  lastCloseOp={lastCloseOp}
                   onRetryRuns={() => void loadTab("runs")}
                   onLoadMore={() => void handleLoadMoreRuns()}
                   onRetryDetail={handleRetrySelectedDetail}
+                  onVerifyStatus={() => void handleVerifyCloseStatus()}
                   onOpenLogs={(runId) => void loadLog(runId, "stdout", 0)}
-                  onRequestClose={(sessionId, action) =>
-                    void requestClosePreview(sessionId, action)
+                  onRequestClose={(sessionId, action, triggerEl) =>
+                    void requestClosePreview(sessionId, action, triggerEl)
                   }
                   embedClient={embedClient}
                   theme={theme}
@@ -762,59 +872,27 @@ function ConsoleAppInner({
       />
 
       {closePreview && (
-        <div
-          className="modal-backdrop"
-          role="dialog"
-          aria-modal="true"
-          aria-labelledby="close-confirm-title"
-        >
-          <div className="modal-card">
-            <h2 id="close-confirm-title">
-              Confirm Session Action: {closePreview.action}
-            </h2>
-            <p className="mono">
-              session={closePreview.data.target.sessionId} · run=
-              {closePreview.data.target.runId ?? "—"} · app=
-              {shortCid(closePreview.data.target.appCid)}
-            </p>
-            <p className="mono">
-              revision={String(closePreview.data.target.revision ?? "unknown")}{" "}
-              · dirty={String(closePreview.data.target.dirty ?? "unknown")} ·
-              controlVersion={closePreview.data.controlVersion}
-            </p>
-            <ul className="plain-list">
-              {closePreview.data.warnings.map((warning) => (
-                <li key={warning}>{warning}</li>
-              ))}
-            </ul>
-            <p className="muted mono">
-              Ticket expires at: {closePreview.data.expiresAt}
-            </p>
-            <div className="row-actions">
-              <button
-                type="button"
-                className="btn btn-ghost"
-                onClick={() => {
-                  setClosePreview(null);
-                }}
-              >
-                Cancel
-              </button>
-              <button
-                type="button"
-                className={
-                  closePreview.action === "discard"
-                    ? "btn btn-danger"
-                    : "btn btn-primary"
-                }
-                disabled={busy}
-                onClick={() => void confirmCloseCommit()}
-              >
-                Confirm {closePreview.action}
-              </button>
-            </div>
-          </div>
-        </div>
+        <CloseConfirmDialog
+          action={closePreview.action}
+          preview={closePreview.data}
+          targetTitle={closePreview.targetTitle}
+          busy={busy}
+          commitError={closeCommitError}
+          onCancel={dismissCloseModal}
+          onConfirm={() => void confirmCloseCommit()}
+          onSwitchAction={(nextAction) =>
+            void requestClosePreview(
+              closePreview.data.target.sessionId,
+              nextAction,
+            )
+          }
+          onRepreview={() =>
+            void requestClosePreview(
+              closePreview.data.target.sessionId,
+              closePreview.action,
+            )
+          }
+        />
       )}
     </div>
   );

@@ -14,7 +14,8 @@ import type {
 import {
   formatCidContentLink,
   shortCid,
-  type CloseActionOption,
+  type CloseOperationResponse,
+  type ConsoleCloseAction,
   type ConsoleEmbedClientPort,
   type RunEntry,
   type SessionDetailResponse,
@@ -25,11 +26,19 @@ import {
   type EmbeddedSessionOpenMetadata,
 } from "./EmbeddedSessionFrame.js";
 import {
+  closeActionDefaultLabel,
+  closeOperationStatusLabel,
   deriveRuntimeStatus,
   deriveSaveOutputStatus,
+  describeCleanupFact,
+  describeProcessExitFact,
+  describeSaveConfirmationFact,
   formatExactTimestamp,
   formatLaunchCommand,
   formatSessionDuration,
+  isDangerousCloseAction,
+  isForceOrCleanupAction,
+  isNormalCloseAction,
   retentionStateLabel,
   sessionPrimaryTitle,
   sessionSourceLabel,
@@ -66,13 +75,17 @@ export interface SessionInspectorProps {
   readonly sampledAt?: string | null;
   readonly busy: boolean;
   readonly isNarrow: boolean;
+  readonly closeModalOpen?: boolean;
+  readonly lastCloseOp?: CloseOperationResponse | null;
   readonly onCloseNarrow?: () => void;
   readonly onClosePanel?: () => void;
   readonly onRetryDetail: () => void;
+  readonly onVerifyStatus?: () => void;
   readonly onOpenLogs: (runId: string) => void;
   readonly onRequestClose: (
     sessionId: string,
-    action: CloseActionOption["action"],
+    action: ConsoleCloseAction,
+    triggerEl?: HTMLElement | null,
   ) => void;
   readonly embedClient?: ConsoleEmbedClientPort | null;
   readonly theme?: EmbedTheme;
@@ -91,9 +104,12 @@ export function SessionInspector({
   sampledAt,
   busy,
   isNarrow,
+  closeModalOpen = false,
+  lastCloseOp = null,
   onCloseNarrow,
   onClosePanel,
   onRetryDetail,
+  onVerifyStatus,
   onOpenLogs,
   onRequestClose,
   embedClient = null,
@@ -105,7 +121,7 @@ export function SessionInspector({
   onLiveSessionSnapshot,
 }: SessionInspectorProps) {
   useEffect(() => {
-    if (!isNarrow || !entry || !onCloseNarrow) return;
+    if (!isNarrow || !entry || !onCloseNarrow || closeModalOpen) return;
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
         onCloseNarrow();
@@ -115,7 +131,7 @@ export function SessionInspector({
     return () => {
       window.removeEventListener("keydown", onKeyDown);
     };
-  }, [isNarrow, entry, onCloseNarrow]);
+  }, [isNarrow, entry, onCloseNarrow, closeModalOpen]);
 
   if (!entry) {
     if (isNarrow) return null;
@@ -133,8 +149,12 @@ export function SessionInspector({
     );
   }
 
+  const targetId = entry.sessionId ?? entry.runId;
   const matchedDetail =
-    detail && entry.sessionId && detail.session.sessionId === entry.sessionId
+    detail &&
+    targetId &&
+    (detail.session.sessionId === targetId ||
+      (entry.runId !== null && detail.session.runId === entry.runId))
       ? detail
       : null;
 
@@ -195,10 +215,35 @@ export function SessionInspector({
     effectiveEntry.confirmedCid ??
     matchedDetail?.session.confirmedCid ??
     null;
+  const effectiveOutputPath =
+    effectiveEntry.outputPath ?? matchedDetail?.session.outputPath ?? null;
 
   const hasSeparateCandidate =
     Boolean(effectiveEntry.candidateOutputCid) &&
     effectiveEntry.candidateOutputCid !== effectiveEntry.outputCid;
+
+  const allowedActions =
+    matchedDetail && !matchedDetail.session.isSelf
+      ? matchedDetail.session.allowedCloseActions
+      : [];
+  const normalActions = allowedActions.filter((opt) =>
+    isNormalCloseAction(opt.action),
+  );
+  const forceAndCleanupActions = allowedActions.filter((opt) =>
+    isForceOrCleanupAction(opt.action),
+  );
+
+  const recentOps: readonly CloseOperationResponse[] =
+    matchedDetail && Array.isArray(matchedDetail.recentOperations)
+      ? matchedDetail.recentOperations
+      : [];
+  const matchedLastOp: CloseOperationResponse | null =
+    lastCloseOp &&
+    targetId &&
+    (lastCloseOp.sessionId === targetId ||
+      (entry.runId !== null && lastCloseOp.runId === entry.runId))
+      ? lastCloseOp
+      : (recentOps[0] ?? null);
 
   return (
     <aside
@@ -557,11 +602,14 @@ export function SessionInspector({
         </dl>
       </section>
 
-      {/* 5. 需要排障时 */}
-      <section className="session-detail-section" aria-label="需要排障时">
-        <div className="inspector-section-label">需要排障时</div>
+      {/* 5. 结束与清理 / 需要排障时 */}
+      <section className="session-detail-section" aria-label="结束与清理">
+        <div className="inspector-section-label">结束与清理</div>
 
-        <div className="row-actions session-troubleshoot-actions">
+        <div
+          className="row-actions session-troubleshoot-actions"
+          data-testid="session-actions-normal"
+        >
           {entry.runId && (
             <button
               type="button"
@@ -578,36 +626,182 @@ export function SessionInspector({
 
           {matchedDetail &&
             !matchedDetail.session.isSelf &&
-            matchedDetail.session.allowedCloseActions.map((opt) => (
+            normalActions.map((opt) => (
               <button
                 key={opt.action}
                 type="button"
                 className={
                   opt.action === "discard"
                     ? "btn btn-danger btn-sm"
-                    : "btn btn-primary btn-sm"
+                    : opt.action === "cleanup"
+                      ? "btn btn-ghost btn-sm"
+                      : "btn btn-primary btn-sm"
                 }
                 disabled={busy}
-                onClick={() => {
-                  onRequestClose(matchedDetail.session.sessionId, opt.action);
+                onClick={(event) => {
+                  onRequestClose(
+                    matchedDetail.session.sessionId,
+                    opt.action,
+                    event.currentTarget,
+                  );
                 }}
               >
-                {opt.label}
+                {opt.label || closeActionDefaultLabel(opt.action)}
               </button>
             ))}
         </div>
 
+        {matchedDetail &&
+          !matchedDetail.session.isSelf &&
+          forceAndCleanupActions.length > 0 && (
+            <>
+              <hr className="session-actions-divider" />
+              <div
+                className="session-actions-group"
+                data-testid="session-actions-force-cleanup"
+              >
+                <div className="session-actions-group-label">强制与清理</div>
+                <div className="row-actions session-troubleshoot-actions">
+                  {forceAndCleanupActions.map((opt) => (
+                    <button
+                      key={opt.action}
+                      type="button"
+                      className={
+                        isDangerousCloseAction(opt.action)
+                          ? "btn btn-danger btn-sm"
+                          : "btn btn-ghost btn-sm"
+                      }
+                      disabled={busy}
+                      onClick={(event) => {
+                        onRequestClose(
+                          matchedDetail.session.sessionId,
+                          opt.action,
+                          event.currentTarget,
+                        );
+                      }}
+                    >
+                      {opt.label || closeActionDefaultLabel(opt.action)}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            </>
+          )}
+
         {matchedDetail?.session.isSelf && (
-          <p className="muted session-self-guard">
-            当前为 System Console 自身会话，已禁用关闭操作以防止自关。
+          <p
+            className="muted session-self-guard"
+            data-testid="session-self-guard"
+          >
+            当前为 System Console 自身会话，已禁用关闭操作以防止自关（不可在当前
+            Console 中关闭、强制终止或清理自身）。
           </p>
         )}
 
         {matchedDetail &&
           !matchedDetail.session.isSelf &&
-          matchedDetail.session.allowedCloseActions.length === 0 && (
+          allowedActions.length === 0 && (
             <p className="muted">当前状态无可用的受控关闭操作。</p>
           )}
+
+        {matchedLastOp &&
+          (() => {
+            const opBadge = closeOperationStatusLabel(matchedLastOp.status);
+            const saveFact = describeSaveConfirmationFact(matchedLastOp);
+            const processFact = describeProcessExitFact(matchedLastOp);
+            const cleanupFact = describeCleanupFact(matchedLastOp);
+            return (
+              <div
+                className="close-result-panel"
+                role="status"
+                aria-label="最近操作结果"
+                data-testid="session-close-result-panel"
+              >
+                <div className="close-result-head">
+                  <strong>最近操作结果</strong>
+                  <span className={toneBadgeClass(opBadge.tone)}>
+                    {opBadge.label}
+                  </span>
+                </div>
+
+                <dl className="close-result-facts">
+                  <div
+                    className="close-result-fact-row"
+                    data-testid="close-fact-save"
+                  >
+                    <dt>保存确认</dt>
+                    <dd>
+                      <span className={toneBadgeClass(saveFact.tone)}>
+                        {saveFact.label}
+                      </span>
+                      <span className="close-result-fact-detail">
+                        {saveFact.detail}
+                      </span>
+                    </dd>
+                  </div>
+
+                  <div
+                    className="close-result-fact-row"
+                    data-testid="close-fact-process"
+                  >
+                    <dt>进程退出</dt>
+                    <dd>
+                      <span className={toneBadgeClass(processFact.tone)}>
+                        {processFact.label}
+                      </span>
+                      <span className="close-result-fact-detail">
+                        {processFact.detail}
+                      </span>
+                    </dd>
+                  </div>
+
+                  <div
+                    className="close-result-fact-row"
+                    data-testid="close-fact-cleanup"
+                  >
+                    <dt>记录与输出清理</dt>
+                    <dd>
+                      <span className={toneBadgeClass(cleanupFact.tone)}>
+                        {cleanupFact.label}
+                      </span>
+                      <span className="close-result-fact-detail">
+                        {cleanupFact.detail}
+                      </span>
+                      {cleanupFact.blockingRefs.length > 0 && (
+                        <ul className="plain-list mono close-result-refs">
+                          {cleanupFact.blockingRefs.map((ref) => (
+                            <li key={ref}>{ref}</li>
+                          ))}
+                        </ul>
+                      )}
+                    </dd>
+                  </div>
+                </dl>
+
+                {matchedLastOp.error && (
+                  <div className="alert-banner close-result-error">
+                    <strong>失败 / 告警原因：</strong>
+                    {matchedLastOp.error}
+                  </div>
+                )}
+
+                {matchedLastOp.status === "uncertain" && onVerifyStatus && (
+                  <div className="row-actions close-result-actions">
+                    <button
+                      type="button"
+                      className="btn btn-primary btn-sm"
+                      disabled={busy}
+                      data-testid="close-result-verify-btn"
+                      onClick={onVerifyStatus}
+                    >
+                      <RefreshCw size={13} aria-hidden="true" />
+                      刷新核验状态
+                    </button>
+                  </div>
+                )}
+              </div>
+            );
+          })()}
 
         {detailLoading && (
           <p className="muted" role="status">
@@ -683,6 +877,14 @@ export function SessionInspector({
                   {entry.outputCid ?? "—"}
                 </dd>
               </div>
+              {effectiveOutputPath && (
+                <div className="inspector-info-row inspector-info-row-stack">
+                  <dt>Output Path</dt>
+                  <dd className="mono inspector-value">
+                    {effectiveOutputPath}
+                  </dd>
+                </div>
+              )}
               {entry.candidateOutputCid && (
                 <div className="inspector-info-row inspector-info-row-stack">
                   <dt>Candidate Output CID</dt>

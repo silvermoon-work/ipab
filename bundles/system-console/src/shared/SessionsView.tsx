@@ -6,7 +6,8 @@ import type {
   EmbedTheme,
 } from "@ipab/mcp-apps-sdk/view";
 import type {
-  CloseActionOption,
+  CloseOperationResponse,
+  ConsoleCloseAction,
   ConsoleEmbedClientPort,
   RunEntry,
   RunScope,
@@ -89,13 +90,17 @@ export interface SessionsViewProps {
   readonly selectedSession: SessionDetailResponse | null;
   readonly sessionDetailLoading: boolean;
   readonly sessionDetailError: string | null;
+  readonly closeModalOpen?: boolean;
+  readonly lastCloseOp?: CloseOperationResponse | null;
   readonly onRetryRuns: () => void;
   readonly onLoadMore: () => void;
   readonly onRetryDetail: () => void;
+  readonly onVerifyStatus?: () => void;
   readonly onOpenLogs: (runId: string) => void;
   readonly onRequestClose: (
     sessionId: string,
-    action: CloseActionOption["action"],
+    action: ConsoleCloseAction,
+    triggerEl?: HTMLElement | null,
   ) => void;
   readonly embedClient?: ConsoleEmbedClientPort | null;
   readonly theme?: EmbedTheme;
@@ -117,9 +122,12 @@ export function SessionsView({
   selectedSession,
   sessionDetailLoading,
   sessionDetailError,
+  closeModalOpen = false,
+  lastCloseOp = null,
   onRetryRuns,
   onLoadMore,
   onRetryDetail,
+  onVerifyStatus,
   onOpenLogs,
   onRequestClose,
   embedClient = null,
@@ -393,6 +401,7 @@ export function SessionsView({
             <div
               className="sessions-list-pane"
               ref={listRef}
+              tabIndex={-1}
               aria-label="Sessions 工作列表"
             >
               {filteredItems.length === 0 ? (
@@ -557,6 +566,8 @@ export function SessionsView({
               sampledAt={runs?.sampledAt ?? null}
               busy={busy}
               isNarrow={isNarrow}
+              closeModalOpen={closeModalOpen}
+              lastCloseOp={lastCloseOp}
               onCloseNarrow={handleCloseNarrow}
               {...(onCloseSelection
                 ? {
@@ -567,6 +578,7 @@ export function SessionsView({
                   }
                 : {})}
               onRetryDetail={onRetryDetail}
+              {...(onVerifyStatus ? { onVerifyStatus } : {})}
               onOpenLogs={onOpenLogs}
               onRequestClose={onRequestClose}
               embedClient={embedClient}

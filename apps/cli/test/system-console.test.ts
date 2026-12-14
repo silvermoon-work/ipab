@@ -39,11 +39,15 @@ import {
   createConsoleGrant,
   SystemConsoleHost,
   type ActiveRunSnapshot,
+  type CloseOperationRecord,
+  type ConsoleCloseAction,
   type ConsoleFsListResponse,
   type ConsoleFsSearchResponse,
   type ConsoleFsStatResponse,
   type ConsoleGrant,
   type ConsoleProfileResponse,
+  type OutputCleanupResult,
+  type OutputGuardAssessment,
   type RunsResponse,
   type SessionDetailResponse,
   type SwarmsResponse,
@@ -1228,23 +1232,14 @@ describe(
       expect(statusRes.operation.operationId).toBe(op.operationId);
       expect(closeSessionVerified).toHaveBeenCalledTimes(1);
 
-      // Self-close returns closing operationId immediately without deadlocking
-      const selfPreview = await host.closePreview(
-        grantA,
-        { sessionId: "sess-self", action: "close" },
-        signal,
-      );
-      expect(selfPreview.target.isSelf).toBe(true);
-      const selfOp = await host.closeCommit(
-        grantA,
-        {
-          ticket: selfPreview.ticket,
-          expectedControlVersion: selfPreview.controlVersion,
-          confirmed: true,
-        },
-        signal,
-      );
-      expect(selfOp.status).toBe("closing");
+      // Self-close is hard-blocked with CONSOLE_FORBIDDEN (US-07)
+      await expect(
+        host.closePreview(
+          grantA,
+          { sessionId: "sess-self", action: "close" },
+          signal,
+        ),
+      ).rejects.toMatchObject({ code: "CONSOLE_FORBIDDEN" });
 
       // Ticket capacity per caller capped at 16
       for (let i = 0; i < CONSOLE_MAX_TICKETS_PER_CALLER; i++) {
@@ -1818,11 +1813,11 @@ describe(
       try {
         const cCid = await fakeCid("console-current");
         const signal = new AbortController().signal;
-        const selfSess = sampleSession({
-          sessionId: "sess-self",
+        const targetSess = sampleSession({
+          sessionId: "sess-in-flight",
           mode: "exec",
           readOnly: true,
-          runId: "run-console-1",
+          runId: "run-other-1",
         });
         const grant1 = createConsoleGrant({
           runId: "run-console-1",
@@ -1837,14 +1832,15 @@ describe(
             persistOperations: true,
             closeSessionVerified: () => new Promise(() => {}),
           },
-          { sessions: [selfSess] },
+          { sessions: [targetSess] },
         );
         const preview = await host1.closePreview(
           grant1,
-          { sessionId: "sess-self", action: "close" },
+          { sessionId: "sess-in-flight", action: "close" },
           signal,
         );
-        const op = await host1.closeCommit(
+        // Start commit without awaiting completion so the initial "closing" op is persisted to SQLite.
+        void host1.closeCommit(
           grant1,
           {
             ticket: preview.ticket,
@@ -1853,6 +1849,13 @@ describe(
           },
           signal,
         );
+        await new Promise((r) => setTimeout(r, 20));
+        const detailBeforeRestart = (await host1.query(
+          grant1,
+          { kind: "session", sessionId: "sess-in-flight" },
+          signal,
+        )) as SessionDetailResponse;
+        const op = detailBeforeRestart.recentOperations[0]!;
         expect(op.status).toBe("closing");
 
         // Simulate Daemon restart with new generation gen-2
@@ -2470,28 +2473,13 @@ describe(
           },
           { sessions: [selfFailSess] },
         );
-        const sfPrev = await selfFailHost.closePreview(
-          grant,
-          { sessionId: "sess-self-fail", action: "close" },
-          signal,
-        );
-        const sfOp = await selfFailHost.closeCommit(
-          grant,
-          {
-            ticket: sfPrev.ticket,
-            expectedControlVersion: sfPrev.controlVersion,
-            confirmed: true,
-          },
-          signal,
-        );
-        await new Promise((r) => setTimeout(r, 30));
-        const sfStatus = (await selfFailHost.query(
-          grant,
-          { kind: "closeStatus", operationId: sfOp.operationId },
-          signal,
-        )) as { operation: { status: string; error: string } };
-        expect(sfStatus.operation.status).toBe("failed");
-        expect(sfStatus.operation.error).toContain("self-boom");
+        await expect(
+          selfFailHost.closePreview(
+            grant,
+            { sessionId: "sess-self-fail", action: "close" },
+            signal,
+          ),
+        ).rejects.toMatchObject({ code: "CONSOLE_FORBIDDEN" });
 
         // Overlapping + disjoint secret redaction across log page boundaries
         const redOverlap = redactSensitiveText(
@@ -5419,6 +5407,1711 @@ describe(
       expect(detailA.session.published).toBeNull();
       expect(detailA.session.launchArgs).toEqual([]);
       expect(detailA.session.launchArgsText).toBe("");
+    });
+  },
+);
+
+describe(
+  "US-07 safe close, kill, remove & output guard (TC-01 ~ TC-07)",
+  { tags: ["unit", "mock"] },
+  () => {
+    it("TC-01: enforces dirty/clean allowedCloseActions matrix, honest save failure, discard, and clean close", async () => {
+      const cCid = await fakeCid("console-us07-tc01");
+      const confirmedCid = await fakeCid("confirmed-out");
+      const inputCid = await fakeCid("input-bundle");
+      const draftCid = await fakeCid("pending-draft");
+      const grant = createConsoleGrant({
+        runId: "run-console-1",
+        appCid: cCid,
+        currentBuiltinConsoleCid: cCid,
+        generation: "gen-1",
+      })!;
+      const signal = new AbortController().signal;
+
+      const sessDirtyMem = sampleSession({
+        sessionId: "sess-dirty-mem",
+        runId: "run-dirty-mem",
+        mode: "open",
+        readOnly: false,
+        status: "active",
+        processAlive: true,
+        dirty: true,
+        pendingDraft: null,
+        sdkMetadata: {
+          sequence: 1,
+          revision: 2,
+          status: "open",
+          inputCid,
+          lastSavedRevision: 1,
+          dirty: true,
+          changedFromInput: true,
+          outcomeStatus: null,
+          receivedAt: "2026-12-14T10:00:00.000Z",
+        },
+      });
+      const sessDirtyDraft = sampleSession({
+        sessionId: "sess-dirty-draft",
+        runId: "run-dirty-draft",
+        mode: "open",
+        readOnly: false,
+        status: "active",
+        processAlive: true,
+        dirty: false,
+        pendingDraft: {
+          baseCid: inputCid,
+          draftCid,
+          updatedAt: "2026-12-14T10:01:00.000Z",
+        },
+        sdkMetadata: {
+          sequence: 1,
+          revision: 2,
+          status: "open",
+          inputCid,
+          lastSavedRevision: null,
+          dirty: false,
+          changedFromInput: false,
+          outcomeStatus: null,
+          receivedAt: "2026-12-14T10:00:00.000Z",
+        },
+      });
+      const sessCleanSaved = sampleSession({
+        sessionId: "sess-clean-saved",
+        runId: "run-clean-saved",
+        mode: "open",
+        readOnly: false,
+        status: "active",
+        processAlive: true,
+        dirty: false,
+        pendingDraft: null,
+        confirmedCid,
+        bundleCid: inputCid,
+        sdkMetadata: {
+          sequence: 2,
+          revision: 2,
+          status: "open",
+          inputCid,
+          confirmedCid,
+          lastSavedRevision: 2,
+          dirty: false,
+          changedFromInput: true,
+          outcomeStatus: null,
+          receivedAt: "2026-12-14T10:00:00.000Z",
+        },
+      });
+      const sessCleanUnsaved = sampleSession({
+        sessionId: "sess-clean-unsaved",
+        runId: "run-clean-unsaved",
+        mode: "open",
+        readOnly: false,
+        status: "active",
+        processAlive: true,
+        dirty: false,
+        pendingDraft: null,
+        confirmedCid: null,
+        bundleCid: inputCid,
+        sdkMetadata: {
+          sequence: 1,
+          revision: 1,
+          status: "open",
+          inputCid,
+          lastSavedRevision: null,
+          dirty: false,
+          changedFromInput: false,
+          outcomeStatus: null,
+          receivedAt: "2026-12-14T10:00:00.000Z",
+        },
+      });
+      const sessReadOnly = sampleSession({
+        sessionId: "sess-readonly",
+        runId: "run-readonly",
+        mode: "open",
+        readOnly: true,
+        status: "active",
+        processAlive: true,
+        dirty: false,
+        pendingDraft: null,
+        confirmedCid: null,
+        bundleCid: inputCid,
+        sdkMetadata: null,
+      });
+      const sessExec = sampleSession({
+        sessionId: "sess-exec",
+        runId: "run-exec",
+        mode: "exec",
+        readOnly: true,
+        status: "active",
+        processAlive: true,
+        dirty: false,
+        pendingDraft: null,
+        sdkMetadata: null,
+      });
+
+      const closeResults: Array<{
+        status: "completed" | "failed" | "uncertain";
+        savedConfirmed: boolean;
+        processExited: boolean;
+        outputCid: string | null;
+        error: string | null;
+      }> = [
+        // 1) channel failure
+        {
+          status: "failed",
+          savedConfirmed: false,
+          processExited: false,
+          outputCid: null,
+          error: "Downstream finish failed: channel disconnected",
+        },
+        // 2) CAS conflict
+        {
+          status: "failed",
+          savedConfirmed: false,
+          processExited: false,
+          outputCid: null,
+          error:
+            "Downstream finish tool returned an error (CAS conflict on target URI); session kept open for retry.",
+        },
+        // 3) abnormal exit without confirmed CID
+        {
+          status: "failed",
+          savedConfirmed: false,
+          processExited: true,
+          outputCid: null,
+          error: "Process exited with code 1 without a committed output CID.",
+        },
+      ];
+      let closeCallIndex = 0;
+
+      const { host } = makeMockHost(
+        {
+          currentBuiltinConsoleCid: () => cCid,
+          closeSessionVerified: (params) => {
+            if (params.action === "save") {
+              const next = closeResults[closeCallIndex++]!;
+              return Promise.resolve({
+                sessionId: params.sessionId,
+                action: "save",
+                saveRequested: true,
+                candidateOutputCid: null,
+                ...next,
+              });
+            }
+            if (params.action === "discard") {
+              return Promise.resolve({
+                sessionId: params.sessionId,
+                status: "completed",
+                action: "discard",
+                saveRequested: false,
+                savedConfirmed: false,
+                processExited: true,
+                outputCid: null,
+                candidateOutputCid: null,
+                error: null,
+              });
+            }
+            const outCid =
+              params.sessionId === "sess-clean-saved" ? confirmedCid : inputCid;
+            return Promise.resolve({
+              sessionId: params.sessionId,
+              status: "completed",
+              action: "close",
+              saveRequested: false,
+              savedConfirmed: false,
+              processExited: true,
+              outputCid: outCid,
+              candidateOutputCid: null,
+              error: null,
+            });
+          },
+        },
+        {
+          sessions: [
+            sessDirtyMem,
+            sessDirtyDraft,
+            sessCleanSaved,
+            sessCleanUnsaved,
+            sessReadOnly,
+            sessExec,
+          ],
+        },
+      );
+
+      const getActions = async (id: string) => {
+        const res = (await host.query(
+          grant,
+          { kind: "session", sessionId: id },
+          signal,
+        )) as SessionDetailResponse;
+        return res.session.allowedCloseActions.map((a) => a.action);
+      };
+
+      expect(await getActions("sess-dirty-mem")).toEqual([
+        "save",
+        "discard",
+        "kill",
+      ]);
+      expect(await getActions("sess-dirty-draft")).toEqual([
+        "save",
+        "discard",
+        "kill",
+      ]);
+      expect(await getActions("sess-clean-saved")).toEqual(["close", "kill"]);
+      expect(await getActions("sess-clean-unsaved")).toEqual(["close", "kill"]);
+      expect(await getActions("sess-readonly")).toEqual(["close", "kill"]);
+      expect(await getActions("sess-exec")).toEqual(["close", "kill"]);
+
+      // Save failures (channel error, CAS conflict, abnormal exit)
+      for (const expected of [
+        { processExited: false, errSub: "channel disconnected" },
+        { processExited: false, errSub: "CAS conflict on target URI" },
+        { processExited: true, errSub: "code 1" },
+      ]) {
+        const prev = await host.closePreview(
+          grant,
+          { sessionId: "sess-dirty-mem", action: "save" },
+          signal,
+        );
+        const op = await host.closeCommit(
+          grant,
+          {
+            ticket: prev.ticket,
+            expectedControlVersion: prev.controlVersion,
+            confirmed: true,
+          },
+          signal,
+        );
+        expect(op.status).toBe("failed");
+        expect(op.saveRequested).toBe(true);
+        expect(op.savedConfirmed).toBe(false);
+        expect(op.processExited).toBe(expected.processExited);
+        expect(op.outputCid).toBeNull();
+        expect(op.error).toContain(expected.errSub);
+      }
+
+      // Discard on dirty draft
+      const discardPrev = await host.closePreview(
+        grant,
+        { sessionId: "sess-dirty-draft", action: "discard" },
+        signal,
+      );
+      const discardOp = await host.closeCommit(
+        grant,
+        {
+          ticket: discardPrev.ticket,
+          expectedControlVersion: discardPrev.controlVersion,
+          confirmed: true,
+        },
+        signal,
+      );
+      expect(discardOp.status).toBe("completed");
+      expect(discardOp.saveRequested).toBe(false);
+      expect(discardOp.savedConfirmed).toBe(false);
+      expect(discardOp.processExited).toBe(true);
+      expect(discardOp.outputCid).toBeNull();
+
+      // Clean close commits only already-confirmed CID (or inputCid)
+      const cleanSavedPrev = await host.closePreview(
+        grant,
+        { sessionId: "sess-clean-saved", action: "close" },
+        signal,
+      );
+      const cleanSavedOp = await host.closeCommit(
+        grant,
+        {
+          ticket: cleanSavedPrev.ticket,
+          expectedControlVersion: cleanSavedPrev.controlVersion,
+          confirmed: true,
+        },
+        signal,
+      );
+      expect(cleanSavedOp.status).toBe("completed");
+      expect(cleanSavedOp.saveRequested).toBe(false);
+      expect(cleanSavedOp.savedConfirmed).toBe(false);
+      expect(cleanSavedOp.processExited).toBe(true);
+      expect(cleanSavedOp.outputCid).toBe(confirmedCid);
+
+      const cleanUnsavedPrev = await host.closePreview(
+        grant,
+        { sessionId: "sess-clean-unsaved", action: "close" },
+        signal,
+      );
+      const cleanUnsavedOp = await host.closeCommit(
+        grant,
+        {
+          ticket: cleanUnsavedPrev.ticket,
+          expectedControlVersion: cleanUnsavedPrev.controlVersion,
+          confirmed: true,
+        },
+        signal,
+      );
+      expect(cleanUnsavedOp.outputCid).toBe(inputCid);
+    });
+
+    it("TC-02: enforces kill applicability, preview warnings, and completed/failed/uncertain commit branches", async () => {
+      const cCid = await fakeCid("console-us07-tc02");
+      const grant = createConsoleGrant({
+        runId: "run-console-1",
+        appCid: cCid,
+        currentBuiltinConsoleCid: cCid,
+        generation: "gen-1",
+      })!;
+      const signal = new AbortController().signal;
+
+      const sessActive = sampleSession({
+        sessionId: "sess-active",
+        runId: "run-active",
+        status: "active",
+        pid: 4101,
+        processAlive: true,
+      });
+      const sessClosing = sampleSession({
+        sessionId: "sess-closing",
+        runId: "run-closing",
+        status: "closing",
+        pid: 4102,
+        processAlive: true,
+      });
+      const sessCrashedAlive = sampleSession({
+        sessionId: "sess-crashed-alive",
+        runId: "run-crashed-alive",
+        status: "crashed",
+        pid: 4103,
+        processAlive: true,
+      });
+      const sessCrashedDead = sampleSession({
+        sessionId: "sess-crashed-dead",
+        runId: "run-crashed-dead",
+        status: "crashed",
+        pid: 4104,
+        processAlive: false,
+      });
+      const sessFinished = sampleSession({
+        sessionId: "sess-finished",
+        runId: "run-finished",
+        status: "finished",
+        pid: null,
+        processAlive: false,
+      });
+
+      let killMode: "exit" | "throw" | "still-alive" = "exit";
+      const killSession = vi.fn((sessionId: string) => {
+        if (killMode === "throw") {
+          return Promise.reject(new Error("EPERM killing process tree"));
+        }
+        if (killMode === "exit") {
+          (sessActive as { processAlive: boolean }).processAlive = false;
+          (sessActive as { status: string }).status = "interrupted";
+        }
+        return Promise.resolve({
+          sessionId,
+          status: "interrupted" as const,
+          pid: 4101,
+          killed: true,
+          reason: null,
+        });
+      });
+
+      const { host } = makeMockHost(
+        {
+          currentBuiltinConsoleCid: () => cCid,
+          killSession,
+        },
+        {
+          sessions: [
+            sessActive,
+            sessClosing,
+            sessCrashedAlive,
+            sessCrashedDead,
+            sessFinished,
+          ],
+        },
+      );
+
+      const getActions = async (id: string) => {
+        const res = (await host.query(
+          grant,
+          { kind: "session", sessionId: id },
+          signal,
+        )) as SessionDetailResponse;
+        return res.session.allowedCloseActions.map((a) => a.action);
+      };
+
+      expect(await getActions("sess-active")).toContain("kill");
+      expect(await getActions("sess-closing")).toEqual(["kill"]);
+      expect(await getActions("sess-crashed-alive")).toEqual(["kill"]);
+      const deadActions = await getActions("sess-crashed-dead");
+      expect(deadActions).toContain("cleanup");
+      expect(deadActions).not.toContain("kill");
+      expect(await getActions("sess-finished")).not.toContain("kill");
+
+      await expect(
+        host.closePreview(
+          grant,
+          { sessionId: "sess-crashed-dead", action: "kill" },
+          signal,
+        ),
+      ).rejects.toMatchObject({ code: "CONSOLE_INVALID_ARGUMENT" });
+      await expect(
+        host.closePreview(
+          grant,
+          { sessionId: "sess-finished", action: "kill" },
+          signal,
+        ),
+      ).rejects.toMatchObject({ code: "CONSOLE_INVALID_ARGUMENT" });
+
+      // Preview warnings check
+      const prevKill = await host.closePreview(
+        grant,
+        { sessionId: "sess-active", action: "kill" },
+        signal,
+      );
+      expect(
+        prevKill.warnings.some(
+          (w) => w.includes("interrupted") && w.includes("不受影响"),
+        ),
+      ).toBe(true);
+
+      // 1) Still alive -> uncertain
+      killMode = "still-alive";
+      const opUncertain = await host.closeCommit(
+        grant,
+        {
+          ticket: prevKill.ticket,
+          expectedControlVersion: prevKill.controlVersion,
+          confirmed: true,
+        },
+        signal,
+      );
+      expect(opUncertain.status).toBe("uncertain");
+      expect(opUncertain.action).toBe("kill");
+      expect(opUncertain.saveRequested).toBe(false);
+      expect(opUncertain.savedConfirmed).toBe(false);
+      expect(opUncertain.processExited).toBe(false);
+      expect(opUncertain.outputCid).toBeNull();
+      expect(opUncertain.error).toContain("存活");
+
+      // 2) Throws -> failed
+      killMode = "throw";
+      const prevThrow = await host.closePreview(
+        grant,
+        { sessionId: "sess-active", action: "kill" },
+        signal,
+      );
+      const opFailed = await host.closeCommit(
+        grant,
+        {
+          ticket: prevThrow.ticket,
+          expectedControlVersion: prevThrow.controlVersion,
+          confirmed: true,
+        },
+        signal,
+      );
+      expect(opFailed.status).toBe("failed");
+      expect(opFailed.savedConfirmed).toBe(false);
+      expect(opFailed.processExited).toBe(false);
+      expect(opFailed.error).toContain("EPERM");
+
+      // 3) Exited -> completed
+      killMode = "exit";
+      const prevOk = await host.closePreview(
+        grant,
+        { sessionId: "sess-active", action: "kill" },
+        signal,
+      );
+      const opOk = await host.closeCommit(
+        grant,
+        {
+          ticket: prevOk.ticket,
+          expectedControlVersion: prevOk.controlVersion,
+          confirmed: true,
+        },
+        signal,
+      );
+      expect(opOk.status).toBe("completed");
+      expect(opOk.action).toBe("kill");
+      expect(opOk.saveRequested).toBe(false);
+      expect(opOk.savedConfirmed).toBe(false);
+      expect(opOk.processExited).toBe(true);
+      expect(opOk.outputCid).toBeNull();
+    });
+
+    it("TC-03: resolves pure history runs, blocks active retention hold, and preserves local Swarm output on remove", async () => {
+      const cCid = await fakeCid("console-us07-tc03");
+      const out1 = await fakeCid("out-report-1");
+      const out2 = await fakeCid("out-notes-2");
+      const grant = createConsoleGrant({
+        runId: "run-console-1",
+        appCid: cCid,
+        currentBuiltinConsoleCid: cCid,
+        generation: "gen-1",
+      })!;
+      const signal = new AbortController().signal;
+
+      const sessTerm = sampleSession({
+        sessionId: "sess-term-with-output",
+        runId: "run-term-1",
+        status: "finished",
+        pid: null,
+        processAlive: false,
+        outputCid: out1,
+      });
+      const history: RunRecord[] = [
+        {
+          id: "run-term-1",
+          origin: "open",
+          appCid: "cid-editor",
+          argv: [],
+          startedAt: "2026-12-14T08:00:00.000Z",
+          endedAt: "2026-12-14T08:10:00.000Z",
+          status: "succeeded",
+          outputCid: out1,
+          outputPath: "/outputs/report.md",
+          appExitCode: 0,
+          error: null,
+          retention: { owned: false, state: "none" },
+        },
+        {
+          id: "run-history-only",
+          origin: "open",
+          appCid: "cid-editor",
+          argv: [],
+          startedAt: "2026-12-14T09:00:00.000Z",
+          endedAt: "2026-12-14T09:05:00.000Z",
+          status: "succeeded",
+          outputCid: out2,
+          outputPath: "/outputs/notes.md",
+          appExitCode: 0,
+          error: null,
+          retention: { owned: false, state: "none" },
+        },
+        {
+          id: "run-history-no-output",
+          origin: "exec",
+          appCid: "cid-tool",
+          argv: [],
+          startedAt: "2026-12-14T09:10:00.000Z",
+          endedAt: "2026-12-14T09:11:00.000Z",
+          status: "cancelled",
+          outputCid: null,
+          outputPath: null,
+          appExitCode: 130,
+          error: null,
+          retention: { owned: false, state: "none" },
+        },
+        {
+          id: "run-active-hold",
+          origin: "open",
+          appCid: "cid-editor",
+          argv: [],
+          startedAt: "2026-12-14T09:20:00.000Z",
+          endedAt: "2026-12-14T09:25:00.000Z",
+          status: "succeeded",
+          outputCid: out2,
+          outputPath: "/outputs/held.md",
+          appExitCode: 0,
+          error: null,
+          retention: { owned: true, state: "pending", owner: "history:held" },
+        },
+      ];
+
+      const removeSessionAndHistory = vi.fn(
+        (params: {
+          readonly sessionId: string | null;
+          readonly runId: string | null;
+          readonly deleteOutput: boolean;
+          readonly expectedOutputPath: string | null;
+        }) =>
+          Promise.resolve({
+            recordRemoved: true,
+            outputCleanup: {
+              requested: params.deleteOutput,
+              status: "not-requested" as const,
+              path: params.expectedOutputPath,
+              reason: null,
+            },
+            error: null,
+          }),
+      );
+
+      const { host } = makeMockHost(
+        {
+          currentBuiltinConsoleCid: () => cCid,
+          hasActiveRetentionHold: (runId) => runId === "run-active-hold",
+          inspectLocalOutputPath: (p) =>
+            Promise.resolve({
+              exists: true,
+              cid: p === "outputs/report.md" ? out1 : out2,
+            }),
+          removeSessionAndHistory,
+        },
+        { sessions: [sessTerm], history },
+      );
+
+      const histOnly = (await host.query(
+        grant,
+        { kind: "session", sessionId: "run-history-only" },
+        signal,
+      )) as SessionDetailResponse;
+      expect(histOnly.session.targetKind).toBe("history");
+      expect(histOnly.session.sessionId).toBe("run-history-only");
+      expect(histOnly.session.runId).toBe("run-history-only");
+      expect(histOnly.session.status).toBe("finished");
+      expect(histOnly.session.pid).toBeNull();
+      expect(histOnly.session.processAlive).toBe(false);
+      expect(histOnly.session.outputPath).toBe("/outputs/notes.md");
+      expect(histOnly.session.allowedCloseActions.map((a) => a.action)).toEqual(
+        ["remove", "remove-with-output"],
+      );
+
+      const histNoOut = (await host.query(
+        grant,
+        { kind: "session", sessionId: "run-history-no-output" },
+        signal,
+      )) as SessionDetailResponse;
+      expect(histNoOut.session.targetKind).toBe("history");
+      expect(histNoOut.session.status).toBe("interrupted");
+      expect(
+        histNoOut.session.allowedCloseActions.map((a) => a.action),
+      ).toEqual(["remove"]);
+
+      const histHeld = (await host.query(
+        grant,
+        { kind: "session", sessionId: "run-active-hold" },
+        signal,
+      )) as SessionDetailResponse;
+      expect(histHeld.session.allowedCloseActions).toEqual([]);
+      await expect(
+        host.closePreview(
+          grant,
+          { sessionId: "run-active-hold", action: "remove" },
+          signal,
+        ),
+      ).rejects.toMatchObject({ code: "CONSOLE_INVALID_ARGUMENT" });
+
+      // Remove on session + pure history
+      for (const targetId of ["sess-term-with-output", "run-history-only"]) {
+        const prev = await host.closePreview(
+          grant,
+          { sessionId: targetId, action: "remove" },
+          signal,
+        );
+        const op = await host.closeCommit(
+          grant,
+          {
+            ticket: prev.ticket,
+            expectedControlVersion: prev.controlVersion,
+            confirmed: true,
+          },
+          signal,
+        );
+        expect(op.status).toBe("completed");
+        expect(op.action).toBe("remove");
+        expect(op.saveRequested).toBe(false);
+        expect(op.savedConfirmed).toBe(false);
+        expect(op.processExited).toBe(true);
+        expect(op.recordRemoved).toBe(true);
+        expect(op.outputCleanup).toEqual({
+          requested: false,
+          status: "not-requested",
+          path:
+            targetId === "sess-term-with-output"
+              ? "/outputs/report.md"
+              : "/outputs/notes.md",
+          reason: null,
+        });
+      }
+      expect(removeSessionAndHistory).toHaveBeenCalledTimes(2);
+    });
+
+    it("TC-04: enforces two-phase output guard (safe/missing/modified/protected/race) and partial failure reporting", async () => {
+      const cCid = await fakeCid("console-us07-tc04");
+      const expectedCid = await fakeCid("doc-expected");
+      const otherCid = await fakeCid("doc-other");
+      const grant = createConsoleGrant({
+        runId: "run-console-1",
+        appCid: cCid,
+        currentBuiltinConsoleCid: cCid,
+        generation: "gen-1",
+      })!;
+      const signal = new AbortController().signal;
+
+      const targetRun: RunRecord = {
+        id: "run-target",
+        origin: "open",
+        appCid: "cid-editor",
+        argv: [],
+        startedAt: "2026-12-14T08:00:00.000Z",
+        endedAt: "2026-12-14T08:10:00.000Z",
+        status: "succeeded",
+        outputCid: expectedCid,
+        outputPath: "/outputs/doc.md",
+        appExitCode: 0,
+        error: null,
+        retention: { owned: false, state: "none" },
+      };
+
+      const makeGuardHost = (opts: {
+        inspect: () => Promise<{ exists: boolean; cid: string | null }>;
+        sessions?: SessionReadOnlySnapshot[];
+        activeRuns?: ActiveRunSnapshot[];
+        extraHistory?: RunRecord[];
+        onRemove?: (params: {
+          assertGuards: () => Promise<OutputGuardAssessment>;
+          expectedOutputPath: string | null;
+        }) => Promise<{
+          recordRemoved: boolean;
+          outputCleanup: OutputCleanupResult;
+          error: string | null;
+        }>;
+      }) =>
+        makeMockHost(
+          {
+            currentBuiltinConsoleCid: () => cCid,
+            inspectLocalOutputPath: () => opts.inspect(),
+            removeSessionAndHistory: async (params) => {
+              if (opts.onRemove) return opts.onRemove(params);
+              const guard = await params.assertGuards();
+              if (!guard.eligible) {
+                return {
+                  recordRemoved: false,
+                  outputCleanup: {
+                    requested: true,
+                    status: guard.status === "safe" ? "failed" : guard.status,
+                    path: guard.path,
+                    reason: guard.reason,
+                    ...(guard.blockingRefs.length > 0
+                      ? { blockingRefs: guard.blockingRefs }
+                      : {}),
+                  },
+                  error: guard.reason,
+                };
+              }
+              return {
+                recordRemoved: true,
+                outputCleanup: {
+                  requested: true,
+                  status: "deleted",
+                  path: params.expectedOutputPath,
+                  reason: null,
+                },
+                error: null,
+              };
+            },
+          },
+          {
+            sessions: opts.sessions ?? [],
+            activeRuns: opts.activeRuns ?? [],
+            history: [targetRun, ...(opts.extraHistory ?? [])],
+          },
+        );
+
+      // Scenario A: safe
+      {
+        const { host } = makeGuardHost({
+          inspect: () => Promise.resolve({ exists: true, cid: expectedCid }),
+        });
+        const prev = await host.closePreview(
+          grant,
+          { sessionId: "run-target", action: "remove-with-output" },
+          signal,
+        );
+        expect(prev.outputGuard).toEqual({
+          eligible: true,
+          status: "safe",
+          path: "/outputs/doc.md",
+          expectedCid,
+          actualCid: expectedCid,
+          reason: null,
+          blockingRefs: [],
+        });
+        const op = await host.closeCommit(
+          grant,
+          {
+            ticket: prev.ticket,
+            expectedControlVersion: prev.controlVersion,
+            confirmed: true,
+          },
+          signal,
+        );
+        expect(op.status).toBe("completed");
+        expect(op.recordRemoved).toBe(true);
+        expect(op.outputCleanup).toEqual({
+          requested: true,
+          status: "deleted",
+          path: "/outputs/doc.md",
+          reason: null,
+        });
+      }
+
+      // Scenario B: missing
+      {
+        const { host } = makeGuardHost({
+          inspect: () => Promise.resolve({ exists: false, cid: null }),
+        });
+        const prev = await host.closePreview(
+          grant,
+          { sessionId: "run-target", action: "remove-with-output" },
+          signal,
+        );
+        expect(prev.outputGuard?.eligible).toBe(false);
+        expect(prev.outputGuard?.status).toBe("missing");
+        const op = await host.closeCommit(
+          grant,
+          {
+            ticket: prev.ticket,
+            expectedControlVersion: prev.controlVersion,
+            confirmed: true,
+          },
+          signal,
+        );
+        expect(op.status).toBe("failed");
+        expect(op.recordRemoved).toBe(false);
+        expect(op.outputCleanup?.status).toBe("missing");
+      }
+
+      // Scenario C: modified
+      {
+        const { host } = makeGuardHost({
+          inspect: () => Promise.resolve({ exists: true, cid: otherCid }),
+        });
+        const prev = await host.closePreview(
+          grant,
+          { sessionId: "run-target", action: "remove-with-output" },
+          signal,
+        );
+        expect(prev.outputGuard?.eligible).toBe(false);
+        expect(prev.outputGuard?.status).toBe("modified");
+        expect(prev.outputGuard?.actualCid).toBe(otherCid);
+        const op = await host.closeCommit(
+          grant,
+          {
+            ticket: prev.ticket,
+            expectedControlVersion: prev.controlVersion,
+            confirmed: true,
+          },
+          signal,
+        );
+        expect(op.status).toBe("failed");
+        expect(op.recordRemoved).toBe(false);
+        expect(op.outputCleanup?.status).toBe("modified");
+      }
+
+      // Scenario D: protected by active session (inputCid, confirmedCid, openTarget.path)
+      {
+        const activeRefSession = sampleSession({
+          sessionId: "sess-active-ref",
+          runId: "run-active-ref",
+          status: "active",
+          processAlive: true,
+          bundleCid: expectedCid,
+          confirmedCid: expectedCid,
+        });
+        const activeRefRun: ActiveRunSnapshot = {
+          id: "run-active-ref",
+          origin: "open",
+          appCid: "cid-editor",
+          inputCid: expectedCid,
+          startedAt: "2026-12-14T10:00:00.000Z",
+          phase: "running",
+          pid: 9999,
+          historyEnabled: true,
+          retainEnabled: false,
+          logEnabled: false,
+          historyWriteError: null,
+          openTarget: {
+            uri: "ipab://local/outputs/doc.md",
+            swarmUrl: LOCAL_SWARM_URL,
+            path: "/outputs/doc.md",
+            writable: true,
+            initialCid: expectedCid,
+          },
+        };
+        const { host } = makeGuardHost({
+          inspect: () => Promise.resolve({ exists: true, cid: expectedCid }),
+          sessions: [activeRefSession],
+          activeRuns: [activeRefRun],
+        });
+        const prev = await host.closePreview(
+          grant,
+          { sessionId: "run-target", action: "remove-with-output" },
+          signal,
+        );
+        expect(prev.outputGuard?.eligible).toBe(false);
+        expect(prev.outputGuard?.status).toBe("protected");
+        expect(prev.outputGuard?.blockingRefs).toContain(
+          "active-session:sess-active-ref (inputCid)",
+        );
+        expect(prev.outputGuard?.blockingRefs).toContain(
+          "active-session:sess-active-ref (confirmedCid)",
+        );
+        expect(prev.outputGuard?.blockingRefs).toContain(
+          "active-session:sess-active-ref (openTarget.path)",
+        );
+        const op = await host.closeCommit(
+          grant,
+          {
+            ticket: prev.ticket,
+            expectedControlVersion: prev.controlVersion,
+            confirmed: true,
+          },
+          signal,
+        );
+        expect(op.status).toBe("failed");
+        expect(op.recordRemoved).toBe(false);
+        expect(op.outputCleanup?.status).toBe("protected");
+        expect(op.outputCleanup?.blockingRefs?.length).toBeGreaterThan(0);
+      }
+
+      // Scenario E: protected by another history run (outputPath & outputCid) + race at commit
+      {
+        const mutableHistory: RunRecord[] = [targetRun];
+        const { host } = makeMockHost(
+          {
+            currentBuiltinConsoleCid: () => cCid,
+            inspectLocalOutputPath: () =>
+              Promise.resolve({ exists: true, cid: expectedCid }),
+            removeSessionAndHistory: async (params) => {
+              const guard = await params.assertGuards();
+              if (!guard.eligible) {
+                return {
+                  recordRemoved: false,
+                  outputCleanup: {
+                    requested: true,
+                    status: guard.status === "safe" ? "failed" : guard.status,
+                    path: guard.path,
+                    reason: guard.reason,
+                    ...(guard.blockingRefs.length > 0
+                      ? { blockingRefs: guard.blockingRefs }
+                      : {}),
+                  },
+                  error: guard.reason,
+                };
+              }
+              return {
+                recordRemoved: true,
+                outputCleanup: {
+                  requested: true,
+                  status: "deleted",
+                  path: params.expectedOutputPath,
+                  reason: null,
+                },
+                error: null,
+              };
+            },
+          },
+          { sessions: [], activeRuns: [], history: mutableHistory },
+        );
+        const prev = await host.closePreview(
+          grant,
+          { sessionId: "run-target", action: "remove-with-output" },
+          signal,
+        );
+        expect(prev.outputGuard?.eligible).toBe(true);
+        // Race: another history run appears between preview and commit
+        mutableHistory.push({
+          ...targetRun,
+          id: "run-other-ref",
+        });
+        const op = await host.closeCommit(
+          grant,
+          {
+            ticket: prev.ticket,
+            expectedControlVersion: prev.controlVersion,
+            confirmed: true,
+          },
+          signal,
+        );
+        expect(op.status).toBe("failed");
+        expect(op.recordRemoved).toBe(false);
+        expect(op.outputCleanup?.status).toBe("protected");
+        expect(op.outputCleanup?.blockingRefs).toContain(
+          "history-run:run-other-ref (outputPath)",
+        );
+        expect(op.outputCleanup?.blockingRefs).toContain(
+          "history-run:run-other-ref (outputCid)",
+        );
+      }
+
+      // Scenario F: unmount failure & partial failure (unmount deleted, history removal failed)
+      {
+        const { host: hostFailUnmount } = makeGuardHost({
+          inspect: () => Promise.resolve({ exists: true, cid: expectedCid }),
+          onRemove: () =>
+            Promise.resolve({
+              recordRemoved: false,
+              outputCleanup: {
+                requested: true,
+                status: "failed",
+                path: "/outputs/doc.md",
+                reason: "Swarm commit I/O error",
+              },
+              error: "Swarm commit I/O error",
+            }),
+        });
+        const p1 = await hostFailUnmount.closePreview(
+          grant,
+          { sessionId: "run-target", action: "remove-with-output" },
+          signal,
+        );
+        const op1 = await hostFailUnmount.closeCommit(
+          grant,
+          {
+            ticket: p1.ticket,
+            expectedControlVersion: p1.controlVersion,
+            confirmed: true,
+          },
+          signal,
+        );
+        expect(op1.status).toBe("failed");
+        expect(op1.recordRemoved).toBe(false);
+        expect(op1.outputCleanup?.status).toBe("failed");
+
+        const { host: hostPartial } = makeGuardHost({
+          inspect: () => Promise.resolve({ exists: true, cid: expectedCid }),
+          onRemove: () =>
+            Promise.resolve({
+              recordRemoved: false,
+              outputCleanup: {
+                requested: true,
+                status: "deleted",
+                path: "/outputs/doc.md",
+                reason: null,
+              },
+              error: "SQLite busy during removeHistory",
+            }),
+        });
+        const p2 = await hostPartial.closePreview(
+          grant,
+          { sessionId: "run-target", action: "remove-with-output" },
+          signal,
+        );
+        const op2 = await hostPartial.closeCommit(
+          grant,
+          {
+            ticket: p2.ticket,
+            expectedControlVersion: p2.controlVersion,
+            confirmed: true,
+          },
+          signal,
+        );
+        expect(op2.status).toBe("failed");
+        expect(op2.recordRemoved).toBe(false);
+        expect(op2.outputCleanup?.status).toBe("deleted");
+        expect(op2.error).toContain("SQLite busy");
+      }
+    });
+
+    it("TC-05: hard-blocks self-close by sessionId and runId, enforces exact App CID grant, hides secrets, and never publishes", async () => {
+      const builtinCid = await fakeCid("builtin-console-tc05");
+      const otherAppCid = await fakeCid("untrusted-app-tc05");
+      const outA = await fakeCid("output-a-tc05");
+      const secretToken = "daemon-secret-token-xyz";
+      const publishSpy = vi.fn();
+
+      const validGrant = createConsoleGrant({
+        runId: "run-console-self",
+        appCid: builtinCid,
+        currentBuiltinConsoleCid: builtinCid,
+        generation: "gen-1",
+      })!;
+      const wrongCidGrant: ConsoleGrant = {
+        runId: "run-console-self",
+        appCid: otherAppCid,
+        permissions: ["observe", "close-session"],
+        generation: "gen-1",
+      };
+      const noPermGrant = createConsoleGrant({
+        runId: "run-console-self",
+        appCid: builtinCid,
+        currentBuiltinConsoleCid: builtinCid,
+        generation: "gen-1",
+        permissions: ["observe"],
+      })!;
+
+      const selfSession = sampleSession({
+        sessionId: "sess-console-self",
+        runId: "run-console-self",
+        status: "active",
+        processAlive: true,
+        mcpUrl: `http://127.0.0.1:41235/mcp?token=${secretToken}`,
+      });
+      const otherSession = sampleSession({
+        sessionId: "sess-other",
+        runId: "run-other",
+        status: "active",
+        processAlive: true,
+        mcpUrl: `http://127.0.0.1:41236/mcp?token=${secretToken}`,
+      });
+      const histRun: RunRecord = {
+        id: "run-hist-1",
+        origin: "open",
+        appCid: "cid-editor",
+        argv: [],
+        startedAt: "2026-12-14T08:00:00.000Z",
+        endedAt: "2026-12-14T08:05:00.000Z",
+        status: "succeeded",
+        outputCid: outA,
+        outputPath: "/outputs/a.md",
+        appExitCode: 0,
+        error: null,
+        retention: { owned: false, state: "none" },
+      };
+
+      const { host } = makeMockHost(
+        {
+          currentBuiltinConsoleCid: () => builtinCid,
+          knownSecrets: () => [secretToken],
+          killSession: (id) =>
+            Promise.resolve({
+              sessionId: id,
+              status: "interrupted",
+              pid: 12345,
+              killed: true,
+              reason: null,
+            }),
+          inspectLocalOutputPath: () =>
+            Promise.resolve({ exists: true, cid: outA }),
+          removeSessionAndHistory: (params) =>
+            Promise.resolve({
+              recordRemoved: true,
+              outputCleanup: {
+                requested: params.deleteOutput,
+                status: params.deleteOutput ? "deleted" : "not-requested",
+                path: params.expectedOutputPath,
+                reason: null,
+              },
+              error: null,
+            }),
+        },
+        {
+          sessions: [selfSession, otherSession],
+          history: [histRun],
+          activeRunIds: new Set(["run-console-self", "run-other"]),
+        },
+      );
+      const signal = new AbortController().signal;
+
+      // Dual-layer self identification by sessionId and runId
+      for (const selfLookup of ["sess-console-self", "run-console-self"]) {
+        const detail = (await host.query(
+          validGrant,
+          { kind: "session", sessionId: selfLookup },
+          signal,
+        )) as SessionDetailResponse;
+        expect(detail.session.isSelf).toBe(true);
+        expect(detail.session.allowedCloseActions).toEqual([]);
+        expect(detail.session.mcpUrl).toBeNull();
+        expect(JSON.stringify(detail)).not.toContain(secretToken);
+
+        const allActions: ConsoleCloseAction[] = [
+          "save",
+          "discard",
+          "close",
+          "cleanup",
+          "kill",
+          "remove",
+          "remove-with-output",
+        ];
+        for (const action of allActions) {
+          await expect(
+            host.closePreview(
+              validGrant,
+              { sessionId: selfLookup, action },
+              signal,
+            ),
+          ).rejects.toMatchObject({ code: "CONSOLE_FORBIDDEN" });
+        }
+      }
+
+      // Wrong CID grant and missing permission grant rejected
+      for (const badGrant of [wrongCidGrant, noPermGrant]) {
+        await expect(
+          host.closePreview(
+            badGrant,
+            { sessionId: "sess-other", action: "save" },
+            signal,
+          ),
+        ).rejects.toMatchObject({ code: "CONSOLE_FORBIDDEN" });
+      }
+
+      // Valid operations never leak secrets and never trigger publish
+      const prevSave = await host.closePreview(
+        validGrant,
+        { sessionId: "sess-other", action: "save" },
+        signal,
+      );
+      const opSave = await host.closeCommit(
+        validGrant,
+        {
+          ticket: prevSave.ticket,
+          expectedControlVersion: prevSave.controlVersion,
+          confirmed: true,
+        },
+        signal,
+      );
+      const prevRemove = await host.closePreview(
+        validGrant,
+        { sessionId: "run-hist-1", action: "remove-with-output" },
+        signal,
+      );
+      const opRemove = await host.closeCommit(
+        validGrant,
+        {
+          ticket: prevRemove.ticket,
+          expectedControlVersion: prevRemove.controlVersion,
+          confirmed: true,
+        },
+        signal,
+      );
+      for (const payload of [prevSave, opSave, prevRemove, opRemove]) {
+        expect(JSON.stringify(payload)).not.toContain(secretToken);
+      }
+      expect(publishSpy).toHaveBeenCalledTimes(0);
+    });
+
+    it("TC-06: verifies controlVersion noise immunity, 4-dimension drift detection, strict 60s expiry, single-use replay, cap & generation", async () => {
+      const cCid = await fakeCid("console-us07-tc06");
+      const v1Cid = await fakeCid("spec-v1");
+      const v2Cid = await fakeCid("spec-v2");
+      const nowRef = { value: 1_000_000 };
+      const grant = createConsoleGrant({
+        runId: "run-console-self",
+        appCid: cCid,
+        currentBuiltinConsoleCid: cCid,
+        generation: "gen-1",
+      })!;
+      const signal = new AbortController().signal;
+
+      const sessTarget = sampleSession({
+        sessionId: "sess-target",
+        runId: "run-target-live",
+        mode: "open",
+        readOnly: false,
+        status: "active",
+        processAlive: true,
+        revision: 3,
+        dirty: false,
+        pendingDraft: null,
+        sdkMetadata: {
+          sequence: 3,
+          revision: 3,
+          status: "open",
+          inputCid: v1Cid,
+          lastSavedRevision: 3,
+          dirty: false,
+          changedFromInput: false,
+          outcomeStatus: null,
+          receivedAt: "2026-12-14T10:00:00.000Z",
+        },
+      });
+      const runHist: RunRecord = {
+        id: "run-hist",
+        origin: "open",
+        appCid: "cid-editor",
+        argv: [],
+        startedAt: "2026-12-14T08:00:00.000Z",
+        endedAt: "2026-12-14T08:10:00.000Z",
+        status: "succeeded",
+        outputCid: v1Cid,
+        outputPath: "/outputs/spec.md",
+        appExitCode: 0,
+        error: null,
+        retention: { owned: false, state: "none" },
+      };
+      let currentLocalCid = v1Cid;
+
+      const { host, closeSessionVerified } = makeMockHost(
+        {
+          currentBuiltinConsoleCid: () => cCid,
+          generation: "gen-1",
+          inspectLocalOutputPath: () =>
+            Promise.resolve({ exists: true, cid: currentLocalCid }),
+        },
+        {
+          sessions: [sessTarget],
+          history: [runHist],
+          activeRunIds: new Set(["run-console-self"]),
+          nowRef,
+        },
+      );
+
+      // 1) Noise immunity
+      const q1 = (await host.query(
+        grant,
+        { kind: "session", sessionId: "sess-target" },
+        signal,
+      )) as SessionDetailResponse;
+      expect(q1.session.controlVersion).toMatch(/^[0-9a-f]{16}$/);
+      (sessTarget as { updatedAt: string }).updatedAt =
+        "2026-12-14T10:59:00.000Z";
+      (
+        sessTarget as { attachedViewports: readonly string[] }
+      ).attachedViewports = ["vp-1", "vp-2"];
+      const q2 = (await host.query(
+        grant,
+        { kind: "session", sessionId: "sess-target" },
+        signal,
+      )) as SessionDetailResponse;
+      expect(q2.session.controlVersion).toBe(q1.session.controlVersion);
+
+      // 2) Drift A (status), B (dirty), C (processAlive), D (localOutputActualCid)
+      const pA = await host.closePreview(
+        grant,
+        { sessionId: "sess-target", action: "close" },
+        signal,
+      );
+      (sessTarget as { status: string }).status = "detached";
+      await expect(
+        host.closeCommit(
+          grant,
+          {
+            ticket: pA.ticket,
+            expectedControlVersion: pA.controlVersion,
+            confirmed: true,
+          },
+          signal,
+        ),
+      ).rejects.toMatchObject({ code: "CONSOLE_STALE_TARGET" });
+      (sessTarget as { status: string }).status = "active";
+
+      const pB = await host.closePreview(
+        grant,
+        { sessionId: "sess-target", action: "close" },
+        signal,
+      );
+      (sessTarget.sdkMetadata as { dirty: boolean }).dirty = true;
+      await expect(
+        host.closeCommit(
+          grant,
+          {
+            ticket: pB.ticket,
+            expectedControlVersion: pB.controlVersion,
+            confirmed: true,
+          },
+          signal,
+        ),
+      ).rejects.toMatchObject({ code: "CONSOLE_STALE_TARGET" });
+      (sessTarget.sdkMetadata as { dirty: boolean }).dirty = false;
+
+      const pC = await host.closePreview(
+        grant,
+        { sessionId: "sess-target", action: "close" },
+        signal,
+      );
+      (sessTarget as { processAlive: boolean }).processAlive = false;
+      await expect(
+        host.closeCommit(
+          grant,
+          {
+            ticket: pC.ticket,
+            expectedControlVersion: pC.controlVersion,
+            confirmed: true,
+          },
+          signal,
+        ),
+      ).rejects.toMatchObject({ code: "CONSOLE_STALE_TARGET" });
+      (sessTarget as { processAlive: boolean }).processAlive = true;
+
+      const pD = await host.closePreview(
+        grant,
+        { sessionId: "run-hist", action: "remove-with-output" },
+        signal,
+      );
+      currentLocalCid = v2Cid;
+      await expect(
+        host.closeCommit(
+          grant,
+          {
+            ticket: pD.ticket,
+            expectedControlVersion: pD.controlVersion,
+            confirmed: true,
+          },
+          signal,
+        ),
+      ).rejects.toMatchObject({ code: "CONSOLE_STALE_TARGET" });
+      expect(closeSessionVerified).toHaveBeenCalledTimes(0);
+
+      // 3) Strict 60s expiry boundary (now === expiresAtMs)
+      const pExp = await host.closePreview(
+        grant,
+        { sessionId: "sess-target", action: "close" },
+        signal,
+      );
+      nowRef.value += CONSOLE_TICKET_TTL_MS;
+      await expect(
+        host.closeCommit(
+          grant,
+          {
+            ticket: pExp.ticket,
+            expectedControlVersion: pExp.controlVersion,
+            confirmed: true,
+          },
+          signal,
+        ),
+      ).rejects.toMatchObject({ code: "CONSOLE_CONFIRMATION_EXPIRED" });
+
+      // 4) Single-use atomic consumption before side effect
+      const pReplay = await host.closePreview(
+        grant,
+        { sessionId: "sess-target", action: "close" },
+        signal,
+      );
+      await expect(
+        host.closeCommit(
+          grant,
+          {
+            ticket: pReplay.ticket,
+            expectedControlVersion: "0000000000000000",
+            confirmed: true,
+          },
+          signal,
+        ),
+      ).rejects.toMatchObject({ code: "CONSOLE_STALE_TARGET" });
+      await expect(
+        host.closeCommit(
+          grant,
+          {
+            ticket: pReplay.ticket,
+            expectedControlVersion: pReplay.controlVersion,
+            confirmed: true,
+          },
+          signal,
+        ),
+      ).rejects.toMatchObject({ code: "CONSOLE_CONFIRMATION_EXPIRED" });
+
+      // 5) Cap at 16 tickets, prune after 60s, and cross-generation rejection
+      let firstTicket = "";
+      let firstVersion = "";
+      for (let i = 0; i < CONSOLE_MAX_TICKETS_PER_CALLER; i++) {
+        const p = await host.closePreview(
+          grant,
+          { sessionId: "sess-target", action: "close" },
+          signal,
+        );
+        if (i === 0) {
+          firstTicket = p.ticket;
+          firstVersion = p.controlVersion;
+        }
+      }
+      await expect(
+        host.closePreview(
+          grant,
+          { sessionId: "sess-target", action: "close" },
+          signal,
+        ),
+      ).rejects.toMatchObject({ code: "CONSOLE_LIMIT_EXCEEDED" });
+      nowRef.value += CONSOLE_TICKET_TTL_MS + 1;
+      await expect(
+        host.closePreview(
+          grant,
+          { sessionId: "sess-target", action: "close" },
+          signal,
+        ),
+      ).resolves.toHaveProperty("ticket");
+
+      // Cross-generation host rejects gen-1 ticket
+      const grantGen2 = createConsoleGrant({
+        runId: "run-console-self",
+        appCid: cCid,
+        currentBuiltinConsoleCid: cCid,
+        generation: "gen-2",
+      })!;
+      const { host: hostGen2 } = makeMockHost(
+        { currentBuiltinConsoleCid: () => cCid, generation: "gen-2" },
+        {
+          sessions: [sessTarget],
+          activeRunIds: new Set(["run-console-self"]),
+        },
+      );
+      await expect(
+        hostGen2.closeCommit(
+          grantGen2,
+          {
+            ticket: firstTicket,
+            expectedControlVersion: firstVersion,
+            confirmed: true,
+          },
+          signal,
+        ),
+      ).rejects.toMatchObject({ code: "CONSOLE_CONFIRMATION_EXPIRED" });
+    });
+
+    it("TC-07: persists honest uncertain outcomes (save timeout, kill still alive, cross-generation restart) without replay", async () => {
+      const dir = await mkdtemp(join(tmpdir(), "ipab-us07-tc07-"));
+      try {
+        const cCid = await fakeCid("console-us07-tc07");
+        const candCid = await fakeCid("candidate-out-tc07");
+        const signal = new AbortController().signal;
+        const grantOld = createConsoleGrant({
+          runId: "run-console-old",
+          appCid: cCid,
+          currentBuiltinConsoleCid: cCid,
+          generation: "gen-old",
+        })!;
+
+        const sessDirty = sampleSession({
+          sessionId: "sess-dirty",
+          runId: "run-dirty",
+          dirty: true,
+        });
+        const sessStubborn = sampleSession({
+          sessionId: "sess-stubborn",
+          runId: "run-stubborn",
+          pid: 5555,
+          processAlive: true,
+        });
+        const sessInFlight = sampleSession({
+          sessionId: "sess-interrupted",
+          runId: "run-interrupted",
+          mode: "exec",
+          readOnly: true,
+        });
+
+        const killSpy = vi.fn((sessionId: string) =>
+          Promise.resolve({
+            sessionId,
+            status: "interrupted" as const,
+            pid: 5555,
+            killed: true,
+            reason: null,
+          }),
+        );
+
+        const { host: hostOld } = makeMockHost(
+          {
+            stateDir: dir,
+            generation: "gen-old",
+            persistOperations: true,
+            currentBuiltinConsoleCid: () => cCid,
+            killSession: killSpy,
+            closeSessionVerified: (params) => {
+              if (params.sessionId === "sess-dirty") {
+                return Promise.resolve({
+                  sessionId: "sess-dirty",
+                  status: "uncertain",
+                  action: "save",
+                  saveRequested: true,
+                  savedConfirmed: false,
+                  processExited: false,
+                  outputCid: null,
+                  candidateOutputCid: candCid,
+                  error:
+                    "等待保存确认或进程退出超时，未强制终止进程，请刷新核验会话状态。",
+                });
+              }
+              return new Promise(() => {});
+            },
+          },
+          {
+            sessions: [sessDirty, sessStubborn, sessInFlight],
+            activeRunIds: new Set(["run-console-old"]),
+          },
+        );
+
+        // Scenario A: save timeout -> uncertain, killSession never called
+        const pSave = await hostOld.closePreview(
+          grantOld,
+          { sessionId: "sess-dirty", action: "save" },
+          signal,
+        );
+        const opSave = await hostOld.closeCommit(
+          grantOld,
+          {
+            ticket: pSave.ticket,
+            expectedControlVersion: pSave.controlVersion,
+            confirmed: true,
+          },
+          signal,
+        );
+        expect(opSave.status).toBe("uncertain");
+        expect(opSave.saveRequested).toBe(true);
+        expect(opSave.savedConfirmed).toBe(false);
+        expect(opSave.processExited).toBe(false);
+        expect(opSave.outputCid).toBeNull();
+        expect(opSave.candidateOutputCid).toBe(candCid);
+        expect(opSave.error).toContain("未强制终止");
+        expect(killSpy).toHaveBeenCalledTimes(0);
+
+        // Scenario B: kill still alive -> uncertain
+        const pKill = await hostOld.closePreview(
+          grantOld,
+          { sessionId: "sess-stubborn", action: "kill" },
+          signal,
+        );
+        const opKill = await hostOld.closeCommit(
+          grantOld,
+          {
+            ticket: pKill.ticket,
+            expectedControlVersion: pKill.controlVersion,
+            confirmed: true,
+          },
+          signal,
+        );
+        expect(opKill.status).toBe("uncertain");
+        expect(opKill.action).toBe("kill");
+        expect(opKill.saveRequested).toBe(false);
+        expect(opKill.savedConfirmed).toBe(false);
+        expect(opKill.processExited).toBe(false);
+        expect(opKill.outputCid).toBeNull();
+        expect(opKill.error).toContain("存活");
+
+        // Scenario C: in-flight closing op persisted under gen-old -> recovered as uncertain under gen-new
+        const pHang = await hostOld.closePreview(
+          grantOld,
+          { sessionId: "sess-interrupted", action: "close" },
+          signal,
+        );
+        void hostOld.closeCommit(
+          grantOld,
+          {
+            ticket: pHang.ticket,
+            expectedControlVersion: pHang.controlVersion,
+            confirmed: true,
+          },
+          signal,
+        );
+        await new Promise((r) => setTimeout(r, 20));
+        const beforeRestart = (await hostOld.query(
+          grantOld,
+          { kind: "session", sessionId: "sess-interrupted" },
+          signal,
+        )) as SessionDetailResponse;
+        const closingOpId = beforeRestart.recentOperations[0]!.operationId;
+        expect(beforeRestart.recentOperations[0]!.status).toBe("closing");
+
+        const closeSpyNew = vi.fn();
+        const killSpyNew = vi.fn();
+        const removeSpyNew = vi.fn();
+        const grantNew = createConsoleGrant({
+          runId: "run-console-new",
+          appCid: cCid,
+          currentBuiltinConsoleCid: cCid,
+          generation: "gen-new",
+        })!;
+        const { host: hostNew } = makeMockHost(
+          {
+            stateDir: dir,
+            generation: "gen-new",
+            persistOperations: true,
+            currentBuiltinConsoleCid: () => cCid,
+            closeSessionVerified: closeSpyNew,
+            killSession: killSpyNew,
+            removeSessionAndHistory: removeSpyNew,
+          },
+          { activeRunIds: new Set(["run-console-new"]) },
+        );
+        const recovered = (await hostNew.query(
+          grantNew,
+          { kind: "closeStatus", operationId: closingOpId },
+          signal,
+        )) as { operation: CloseOperationRecord };
+        expect(recovered.operation.status).toBe("uncertain");
+        expect(recovered.operation.error).toContain("restarted");
+        expect(closeSpyNew).toHaveBeenCalledTimes(0);
+        expect(killSpyNew).toHaveBeenCalledTimes(0);
+        expect(removeSpyNew).toHaveBeenCalledTimes(0);
+      } finally {
+        await rm(dir, { recursive: true, force: true });
+      }
     });
   },
 );

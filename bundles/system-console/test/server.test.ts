@@ -936,8 +936,26 @@ describe(
               }>
             | undefined) ?? [];
         const toolNames = tools.map((t) => t.name);
-        expect(toolNames).toContain("console_swarms");
-        expect(toolNames).toContain("console_refresh");
+        // TC-08: Strictly 16 built-in MCP tools with zero additions, removals, or renames
+        expect(toolNames).toEqual([
+          "console_overview",
+          "console_swarms",
+          "console_profile",
+          "console_fs_ls",
+          "console_fs_stat",
+          "console_fs_search",
+          "console_runs",
+          "console_session",
+          "console_connections",
+          "console_storage",
+          "console_diagnostics",
+          "console_log",
+          "console_refresh",
+          "console_close_preview",
+          "console_close_commit",
+          "console_close_status",
+        ]);
+        expect(toolNames).toHaveLength(16);
         expect(toolNames).not.toContain("console_set_default_swarm");
 
         for (const us01Tool of [
@@ -1173,6 +1191,307 @@ describe(
           rpcId++,
         );
         expect(unconfirmed.error ?? unconfirmed.result?.isError).toBeTruthy();
+
+        // TC-08: All 7 close actions pass validation and forward to port.closePreview; invalid action rejected
+        const allSevenActions = [
+          "save",
+          "discard",
+          "close",
+          "cleanup",
+          "kill",
+          "remove",
+          "remove-with-output",
+        ] as const;
+        for (const action of allSevenActions) {
+          const previewRes = await mcpRequest(
+            "tools/call",
+            {
+              name: "console_close_preview",
+              arguments: { sessionId: "run-history-only", action },
+            },
+            rpcId++,
+          );
+          expect(previewRes.result?.isError).not.toBe(true);
+          expect(port.closePreview).toHaveBeenCalledWith(
+            { sessionId: "run-history-only", action },
+            expect.anything(),
+          );
+        }
+
+        const previewCallsBeforeInvalid = vi.mocked(port.closePreview).mock
+          .calls.length;
+        const invalidActionRes = await mcpRequest(
+          "tools/call",
+          {
+            name: "console_close_preview",
+            arguments: { sessionId: "s1", action: "force-delete" },
+          },
+          rpcId++,
+        );
+        expect(
+          invalidActionRes.error ?? invalidActionRes.result?.isError,
+        ).toBeTruthy();
+        expect(vi.mocked(port.closePreview).mock.calls.length).toBe(
+          previewCallsBeforeInvalid,
+        );
+
+        // TC-08: Pure history runId query via console_session preserves targetKind, outputPath, outputGuard
+        vi.mocked(port.query).mockResolvedValueOnce({
+          snapshotVersion: 50,
+          sampledAt: "2026-12-14T10:00:00.000Z",
+          session: {
+            sessionId: "run-history-only",
+            targetKind: "history",
+            mode: "open",
+            origin: "daemon",
+            status: "finished",
+            runId: "run-history-only",
+            appCid: "cid-a",
+            bundleCid: "cid-b",
+            readOnly: true,
+            webUrl: null,
+            viewUri: null,
+            pid: null,
+            processAlive: false,
+            revision: null,
+            checkpoints: [],
+            attachedViewports: [],
+            metadataSource: "history",
+            sdkMetadata: null,
+            candidateOutputCid: null,
+            outputPath: "/outputs/final.md",
+            outputGuard: {
+              eligible: false,
+              status: "protected",
+              path: "/outputs/final.md",
+              expectedCid: "bafy1",
+              actualCid: "bafy1",
+              reason: "被其他会话引用",
+              blockingRefs: ["active-session:sess-99 (inputCid)"],
+            },
+            controlVersion: "cv-hist-1",
+            isSelf: false,
+            allowedCloseActions: [
+              {
+                action: "remove",
+                label: "仅移除记录",
+                consequence: "保留输出",
+              },
+              {
+                action: "remove-with-output",
+                label: "移除记录并删除输出",
+                consequence: "删除输出并移除记录",
+              },
+            ],
+          },
+          recentOperations: [],
+        });
+        const histRes = await mcpRequest(
+          "tools/call",
+          {
+            name: "console_session",
+            arguments: { sessionId: "run-history-only" },
+          },
+          rpcId++,
+        );
+        expect(histRes.result?.isError).not.toBe(true);
+        expect(histRes.result?.structuredContent).toMatchObject({
+          session: {
+            sessionId: "run-history-only",
+            targetKind: "history",
+            outputPath: "/outputs/final.md",
+            outputGuard: {
+              eligible: false,
+              status: "protected",
+              blockingRefs: ["active-session:sess-99 (inputCid)"],
+            },
+          },
+        });
+        expect(JSON.stringify(histRes.result?.content)).toContain(
+          "targetKind=history",
+        );
+
+        // TC-08: console_close_preview passes through outputGuard & includes guard summary in text
+        vi.mocked(port.closePreview).mockResolvedValueOnce({
+          ticket: "t-guard",
+          expiresAt: "2026-12-14T10:01:00.000Z",
+          controlVersion: "cv-hist-1",
+          target: {
+            sessionId: "run-history-only",
+            targetKind: "history",
+            runId: "run-history-only",
+            appCid: "cid-a",
+            origin: "daemon",
+            mode: "open",
+            status: "finished",
+            readOnly: true,
+            pid: null,
+            processAlive: false,
+            revision: null,
+            dirty: false,
+            submitted: null,
+            isSelf: false,
+            outputPath: "/outputs/final.md",
+          },
+          allowedActions: [],
+          warnings: ["guard blocked"],
+          outputGuard: {
+            eligible: false,
+            status: "protected",
+            path: "/outputs/final.md",
+            expectedCid: "bafy1",
+            actualCid: "bafy1",
+            reason: "引用保护",
+            blockingRefs: ["active-session:sess-99 (inputCid)"],
+          },
+        });
+        const guardedPreviewRes = await mcpRequest(
+          "tools/call",
+          {
+            name: "console_close_preview",
+            arguments: {
+              sessionId: "run-history-only",
+              action: "remove-with-output",
+            },
+          },
+          rpcId++,
+        );
+        expect(guardedPreviewRes.result?.structuredContent).toMatchObject({
+          outputGuard: { eligible: false, status: "protected" },
+        });
+        expect(JSON.stringify(guardedPreviewRes.result?.content)).toContain(
+          "outputGuard=protected",
+        );
+
+        // TC-08: console_close_commit and console_close_status pass through recordRemoved & outputCleanup in structuredContent and text
+        vi.mocked(port.closeCommit).mockResolvedValueOnce({
+          operationId: "op-rm-1",
+          sessionId: "run-history-only",
+          runId: "run-history-only",
+          action: "remove-with-output",
+          status: "completed",
+          saveRequested: false,
+          savedConfirmed: false,
+          outputCid: null,
+          candidateOutputCid: null,
+          processExited: true,
+          historyState: "removed",
+          requestedAt: "2026-12-14T10:00:00.000Z",
+          updatedAt: "2026-12-14T10:00:01.000Z",
+          error: null,
+          recordRemoved: true,
+          outputCleanup: {
+            requested: true,
+            status: "deleted",
+            path: "/outputs/final.md",
+            reason: null,
+          },
+        });
+        const commitRmRes = await mcpRequest(
+          "tools/call",
+          {
+            name: "console_close_commit",
+            arguments: {
+              ticket: "t-rm",
+              expectedControlVersion: "cv-hist-1",
+              confirmed: true,
+            },
+          },
+          rpcId++,
+        );
+        expect(commitRmRes.result?.structuredContent).toMatchObject({
+          recordRemoved: true,
+          outputCleanup: { requested: true, status: "deleted" },
+        });
+        expect(JSON.stringify(commitRmRes.result?.content)).toContain(
+          "recordRemoved=true",
+        );
+        expect(JSON.stringify(commitRmRes.result?.content)).toContain(
+          "outputCleanup=deleted",
+        );
+
+        vi.mocked(port.query).mockResolvedValueOnce({
+          snapshotVersion: 51,
+          sampledAt: "2026-12-14T10:00:02.000Z",
+          operation: {
+            operationId: "op-rm-1",
+            sessionId: "run-history-only",
+            runId: "run-history-only",
+            action: "remove-with-output",
+            status: "completed",
+            saveRequested: false,
+            savedConfirmed: false,
+            outputCid: null,
+            candidateOutputCid: null,
+            processExited: true,
+            historyState: "removed",
+            requestedAt: "2026-12-14T10:00:00.000Z",
+            updatedAt: "2026-12-14T10:00:01.000Z",
+            error: null,
+            recordRemoved: true,
+            outputCleanup: {
+              requested: true,
+              status: "deleted",
+              path: "/outputs/final.md",
+              reason: null,
+            },
+          },
+        });
+        const statusRmRes = await mcpRequest(
+          "tools/call",
+          {
+            name: "console_close_status",
+            arguments: { operationId: "op-rm-1" },
+          },
+          rpcId++,
+        );
+        expect(statusRmRes.result?.structuredContent).toMatchObject({
+          operation: {
+            recordRemoved: true,
+            outputCleanup: { status: "deleted" },
+          },
+        });
+        expect(JSON.stringify(statusRmRes.result?.content)).toContain(
+          "recordRemoved=true",
+        );
+        expect(JSON.stringify(statusRmRes.result?.content)).toContain(
+          "outputCleanup=deleted",
+        );
+
+        // TC-08: Host error codes CONSOLE_STALE_TARGET & CONSOLE_FORBIDDEN propagate cleanly
+        vi.mocked(port.closeCommit).mockRejectedValueOnce(
+          new Error("CONSOLE_STALE_TARGET: controlVersion changed"),
+        );
+        const staleErrRes = await mcpRequest(
+          "tools/call",
+          {
+            name: "console_close_commit",
+            arguments: {
+              ticket: "t-stale",
+              expectedControlVersion: "cv-old",
+              confirmed: true,
+            },
+          },
+          rpcId++,
+        );
+        expect(staleErrRes.error ?? staleErrRes.result?.isError).toBeTruthy();
+        expect(JSON.stringify(staleErrRes)).toContain("CONSOLE_STALE_TARGET");
+
+        vi.mocked(port.closePreview).mockRejectedValueOnce(
+          new Error("CONSOLE_FORBIDDEN: cannot close self"),
+        );
+        const forbiddenErrRes = await mcpRequest(
+          "tools/call",
+          {
+            name: "console_close_preview",
+            arguments: { sessionId: "self-sess", action: "kill" },
+          },
+          rpcId++,
+        );
+        expect(
+          forbiddenErrRes.error ?? forbiddenErrRes.result?.isError,
+        ).toBeTruthy();
+        expect(JSON.stringify(forbiddenErrRes)).toContain("CONSOLE_FORBIDDEN");
 
         vi.mocked(port.query).mockResolvedValueOnce({
           snapshotVersion: 99,

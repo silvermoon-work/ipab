@@ -322,6 +322,7 @@ export interface SessionSdkMetadata {
 export interface SessionReadOnlySnapshot extends SessionDetail {
   readonly swarm: string | null;
   readonly confirmedCid: string | null;
+  readonly dirty?: boolean;
   readonly pendingDraft: {
     readonly baseCid: string;
     readonly draftCid: string;
@@ -846,6 +847,24 @@ function canonicalizeCid(value: string): string | null {
 
 function formatError(cause: unknown): string {
   return cause instanceof Error ? cause.message : String(cause);
+}
+
+function extractToolErrorText(res: {
+  readonly content?: unknown;
+}): string | null {
+  if (!Array.isArray(res.content)) return null;
+  const parts: string[] = [];
+  for (const item of res.content) {
+    if (
+      isRecord(item) &&
+      item.type === "text" &&
+      typeof item.text === "string" &&
+      item.text.trim().length > 0
+    ) {
+      parts.push(item.text.trim());
+    }
+  }
+  return parts.length > 0 ? parts.join("; ") : null;
 }
 
 function parseMaxSessions(
@@ -2781,6 +2800,7 @@ export class SessionRegistry implements EmbedRegistryHost {
       ...this.toDetail(s),
       swarm: s.swarm,
       confirmedCid: s.confirmedCid,
+      dirty: s.dirty,
       pendingDraft: s.pendingDraft
         ? {
             baseCid: s.pendingDraft.baseCid,
@@ -5710,6 +5730,7 @@ export class SessionRegistry implements EmbedRegistryHost {
               `Downstream finish for session ${session.sessionId}`,
             );
             if (res.isError) {
+              const detail = extractToolErrorText(res);
               session.status = previousStatus;
               session.updatedAt = new Date().toISOString();
               await this.persist();
@@ -5722,8 +5743,9 @@ export class SessionRegistry implements EmbedRegistryHost {
                 processExited: false,
                 outputCid: null,
                 candidateOutputCid,
-                error:
-                  "Downstream finish tool returned an error; session kept open for retry.",
+                error: detail
+                  ? `Downstream finish tool returned an error (${detail}); session kept open for retry.`
+                  : "Downstream finish tool returned an error; session kept open for retry.",
               };
             }
             if (
@@ -5896,9 +5918,17 @@ export class SessionRegistry implements EmbedRegistryHost {
       const exit = await session.managedApp.exited;
       session.managedApp = undefined;
       const committedCid =
-        params.action === "close" && session.mode === "exec"
-          ? exit.outputCid
+        params.action === "close"
+          ? session.mode === "exec"
+            ? (exit.outputCid ?? null)
+            : (session.confirmedCid ??
+              session.sdkMetadata?.confirmedCid ??
+              session.bundleCid ??
+              null)
           : null;
+      if (params.action === "discard") {
+        session.pendingDraft = null;
+      }
       session.status = "finished";
       session.owned = false;
       session.error = null;
@@ -5950,6 +5980,7 @@ export class SessionRegistry implements EmbedRegistryHost {
             `CLI downstream ${lifecycleTool} for session ${session.sessionId}`,
           );
           if (saveRequested && res.isError) {
+            const detail = extractToolErrorText(res);
             session.pendingCloseRequest = undefined;
             session.status = previousStatus;
             session.updatedAt = new Date().toISOString();
@@ -5963,8 +5994,9 @@ export class SessionRegistry implements EmbedRegistryHost {
               processExited: false,
               outputCid: null,
               candidateOutputCid,
-              error:
-                "CLI downstream finish tool returned an error; session kept open.",
+              error: detail
+                ? `CLI downstream finish tool returned an error (${detail}); session kept open.`
+                : "CLI downstream finish tool returned an error; session kept open.",
             };
           }
           if (
@@ -6011,7 +6043,14 @@ export class SessionRegistry implements EmbedRegistryHost {
     }
 
     if (isFinishedNow()) {
-      const committedCid = session.outputCid ?? null;
+      const committedCid =
+        session.outputCid ??
+        (params.action === "close" && session.mode === "open"
+          ? (session.confirmedCid ??
+            session.sdkMetadata?.confirmedCid ??
+            session.bundleCid ??
+            null)
+          : null);
       const savedConfirmed =
         saveRequested && Boolean(session.saved && committedCid);
       return {

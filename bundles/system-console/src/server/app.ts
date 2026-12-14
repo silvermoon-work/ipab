@@ -22,7 +22,6 @@ import {
 import { z } from "zod";
 import {
   CONSOLE_VIEW_URI,
-  consoleConfigSchema,
   formatBytes,
   type CloseOperationResponse,
   type ClosePreviewResponse,
@@ -46,6 +45,23 @@ import {
   type SystemConsoleHostContext,
   type SystemConsoleHostPort,
 } from "./host.js";
+
+export const consoleConfigSchema = z
+  .object({
+    schemaVersion: z.literal(1),
+    title: z.string().min(1).max(120),
+    defaultTab: z
+      .enum([
+        "files",
+        "overview",
+        "runs",
+        "connections",
+        "storage",
+        "diagnostics",
+      ])
+      .default("files"),
+  })
+  .strict();
 
 const emptyInput = z.object({}).strict();
 const runsInput = z
@@ -88,7 +104,15 @@ const refreshInput = z
 const closePreviewInput = z
   .object({
     sessionId: z.string().min(1).max(128),
-    action: z.enum(["save", "discard", "close", "cleanup"]),
+    action: z.enum([
+      "save",
+      "discard",
+      "close",
+      "cleanup",
+      "kill",
+      "remove",
+      "remove-with-output",
+    ]),
   })
   .strict();
 const closeCommitInput = z
@@ -633,7 +657,7 @@ export function createSystemConsoleMcpDefinition(
       {
         name: "console_session",
         description:
-          "Inspect one session snapshot, checkpoints, SDK metadata, and allowed close actions. Read-only.",
+          "Inspect one active session or terminal history runId snapshot, checkpoints, SDK metadata, and allowed close/cleanup actions. Read-only.",
         inputSchema: sessionInput,
         viewUri: CONSOLE_VIEW_URI,
         visibility: ["model", "app"],
@@ -646,11 +670,14 @@ export function createSystemConsoleMcpDefinition(
         async handler(input, { signal }) {
           const parsed = sessionInput.parse(input);
           const data = await service.session(parsed, signal);
+          const kindPart = data.session.targetKind
+            ? `, targetKind=${data.session.targetKind}`
+            : "";
           return {
             content: [
               {
                 type: "text",
-                text: `Session ${data.session.sessionId} (${data.session.status}, mode=${data.session.mode}, revision=${String(data.session.revision ?? "unknown")}).`,
+                text: `Session ${data.session.sessionId} (${data.session.status}, mode=${data.session.mode}, revision=${String(data.session.revision ?? "unknown")}${kindPart}).`,
               },
             ],
             structuredContent: data as unknown as Record<string, unknown>,
@@ -792,7 +819,7 @@ export function createSystemConsoleMcpDefinition(
       {
         name: "console_close_preview",
         description:
-          "Step 1 of controlled session close: inspect target consequences and issue a one-use 60s confirmation ticket.",
+          "Step 1 of controlled session close, kill, or history cleanup: inspect target consequences and issue a one-use 60s confirmation ticket.",
         inputSchema: closePreviewInput,
         visibility: ["model", "app"],
         annotations: {
@@ -804,11 +831,14 @@ export function createSystemConsoleMcpDefinition(
         async handler(input, { signal }) {
           const parsed = closePreviewInput.parse(input);
           const data = await service.closePreview(parsed, signal);
+          const guardPart = data.outputGuard
+            ? `, outputGuard=${data.outputGuard.status} (eligible=${String(data.outputGuard.eligible)})`
+            : "";
           return {
             content: [
               {
                 type: "text",
-                text: `Close preview for ${data.target.sessionId} (action=${parsed.action}, controlVersion=${data.controlVersion}, expires=${data.expiresAt}). Confirm with console_close_commit and confirmed=true.`,
+                text: `Close preview for ${data.target.sessionId} (action=${parsed.action}, controlVersion=${data.controlVersion}, expires=${data.expiresAt}${guardPart}). Confirm with console_close_commit and confirmed=true.`,
               },
             ],
             structuredContent: data as unknown as Record<string, unknown>,
@@ -818,7 +848,7 @@ export function createSystemConsoleMcpDefinition(
       {
         name: "console_close_commit",
         description:
-          "Step 2 of controlled session close: consume one-use confirmation ticket with explicit confirmed=true. Never publishes.",
+          "Step 2 of controlled session close, kill, or history cleanup: consume one-use confirmation ticket with explicit confirmed=true. Never publishes.",
         inputSchema: closeCommitInput,
         visibility: ["model", "app"],
         annotations: {
@@ -830,11 +860,20 @@ export function createSystemConsoleMcpDefinition(
         async handler(input, { signal }) {
           const parsed = closeCommitInput.parse(input);
           const data = await service.closeCommit(parsed, signal);
+          const extraParts: string[] = [];
+          if (data.recordRemoved !== undefined) {
+            extraParts.push(`recordRemoved=${String(data.recordRemoved)}`);
+          }
+          if (data.outputCleanup !== undefined) {
+            extraParts.push(`outputCleanup=${data.outputCleanup.status}`);
+          }
+          const extra =
+            extraParts.length > 0 ? `, ${extraParts.join(", ")}` : "";
           return {
             content: [
               {
                 type: "text",
-                text: `Close operation ${data.operationId}: status=${data.status}, savedConfirmed=${String(data.savedConfirmed)}, processExited=${String(data.processExited)}.`,
+                text: `Close operation ${data.operationId}: status=${data.status}, savedConfirmed=${String(data.savedConfirmed)}, processExited=${String(data.processExited)}${extra}.`,
               },
             ],
             structuredContent: data as unknown as Record<string, unknown>,
@@ -856,11 +895,21 @@ export function createSystemConsoleMcpDefinition(
         async handler(input, { signal }) {
           const parsed = closeStatusInput.parse(input);
           const data = await service.closeStatus(parsed, signal);
+          const op = data.operation;
+          const extraParts: string[] = [];
+          if (op.recordRemoved !== undefined) {
+            extraParts.push(`recordRemoved=${String(op.recordRemoved)}`);
+          }
+          if (op.outputCleanup !== undefined) {
+            extraParts.push(`outputCleanup=${op.outputCleanup.status}`);
+          }
+          const extra =
+            extraParts.length > 0 ? `, ${extraParts.join(", ")}` : "";
           return {
             content: [
               {
                 type: "text",
-                text: `Operation ${data.operation.operationId}: status=${data.operation.status}, processExited=${String(data.operation.processExited)}.`,
+                text: `Operation ${op.operationId}: status=${op.status}, processExited=${String(op.processExited)}${extra}.`,
               },
             ],
             structuredContent: data as unknown as Record<string, unknown>,

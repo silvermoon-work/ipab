@@ -23,3 +23,10 @@ pnpm install
 pnpm typecheck
 pnpm build
 ```
+
+## Graceful Shutdown
+
+`startMcpApp` automatically wires IPAB graceful shutdown negotiation and cleanly
+closes the MCP server and `ipab.mcp` channel. Pass an optional
+`onShutdownRequest` callback to `startMcpApp({ mcpApp, onShutdownRequest })` to
+customize shutdown decisions or run extra cleanup before exit.

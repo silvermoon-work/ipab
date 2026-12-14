@@ -1,4 +1,8 @@
-import { IpabAbiError, type IpabAppContext } from "@ipab/app-sdk";
+import {
+  IpabAbiError,
+  registerShutdownHandler,
+  type IpabAppContext,
+} from "@ipab/app-sdk";
 import {
   createAppAssetReader,
   createIpabChannelTransport,
@@ -226,6 +230,7 @@ async function serveExplorer(
   const server = createMcpAppServer(mcp, { readAppAsset: readAsset });
   let channel: Awaited<ReturnType<IpabAppContext["openChannel"]>> | undefined;
   let unsubClose: (() => void) | undefined;
+  let unsubShutdown: (() => void) | undefined;
   let onStop: (() => void) | undefined;
 
   try {
@@ -244,6 +249,17 @@ async function serveExplorer(
       };
       onStop = finish;
       unsubClose = channel!.onClose(finish);
+      unsubShutdown = registerShutdownHandler(context, (request) => ({
+        accepted: true,
+        code: "CLEAN_CLOSE",
+        finalize: () => {
+          if (request.signal.aborted) return;
+          for (const controller of [...requests.values()]) {
+            controller.abort(new Error("Explorer shutting down"));
+          }
+          finish();
+        },
+      }));
       process.on("SIGINT", finish);
       process.on("SIGTERM", finish);
       lifetimeSignal.addEventListener("abort", finish, { once: true });
@@ -252,6 +268,7 @@ async function serveExplorer(
       }
     });
   } finally {
+    unsubShutdown?.();
     if (onStop) {
       process.removeListener("SIGINT", onStop);
       process.removeListener("SIGTERM", onStop);

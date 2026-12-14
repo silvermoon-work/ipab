@@ -62,7 +62,13 @@ const mcpApp = defineMcpApp({
   ],
 });
 
-void startMcpApp({ mcpApp })
+// Graceful shutdown negotiation is wired automatically by startMcpApp.
+// Pass an optional `onShutdownRequest` handler below to customize shutdown
+// decisions or run extra cleanup before the MCP server and channel close.
+void startMcpApp({
+  mcpApp,
+  // onShutdownRequest: (request) => { ... },
+})
   .then((running) => running.closed)
   .catch((error: unknown) => {
     console.error(error);

@@ -4,8 +4,12 @@ import {
   parseGreetingRequest,
 } from "../shared/protocol.js";
 
+// Graceful shutdown negotiation (HTTP request draining and server close) is wired
+// automatically by runWebApp. Pass an optional `onShutdownRequest` handler below
+// to customize shutdown decisions or run extra cleanup before exiting.
 void runWebApp({
   frontendRoot: "resources/web",
+  // onShutdownRequest: (request) => { ... },
   handlers: {
     greet: defineWebAppMethod({
       request: { parse: parseGreetingRequest },

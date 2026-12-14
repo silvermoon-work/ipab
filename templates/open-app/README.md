@@ -25,3 +25,11 @@ pnpm install
 pnpm typecheck
 pnpm build
 ```
+
+## Graceful Shutdown
+
+`runEditor` automatically wires IPAB graceful shutdown negotiation
+(`CLEAN_CLOSE` when clean, Hot Exit local draft suspension with
+`DRAFT_SUSPENDED` when dirty). Pass an optional `onShutdownRequest` callback to
+`runEditor({ editor, onShutdownRequest })` to customize shutdown decisions or
+run extra cleanup before exit.

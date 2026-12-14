@@ -61,6 +61,73 @@
      `console_close_preview(..., "remove-with-output")`，真实命中跨历史引用防误删守卫（`outputGuard.status: "protected"`、`eligible: false`），检测到其他 855 处引用并截断展示前 10 条脱敏
      `blockingRefs`，提示改用「仅移除记录」。
 
+## 跨设备验收前准备指引（供另一台设备 Agent 执行）
+
+若需在另一台设备同步代码后完成本地部署、造测试场景并启动新版 Console 供用户亲手验收，可直接让该设备的 Agent 按以下顺序执行（执行前勿声称用户已接受）：
+
+1. **同步代码与依赖**：
+   - 切换或拉取 `origin/main` 最新代码，确认包含 US-07 实现提交
+     `50ea646005cad806b33df5b81ee30ba1fc235e01` 及本部署台账。
+   - 确认当前使用仓库根目录 `.node-version` 指定的 Node 版本。
+   - 按需执行 `pnpm install --frozen-lockfile`
+     安装或同步依赖（注意：遵循该设备本机既有的 npm/nrm
+     registry 设置，不要强制改写）。
+2. **构建新版内置 Console 与 CLI**：
+   - 严格按以下顺序执行构建（先构建 CLI 依赖、再构建内置 System
+     Console、最后重新打包将新版 Console CAR 内嵌进 CLI）：
+     ```bash
+     pnpm --filter @ipab/cli build
+     pnpm --filter @ipab/system-console build
+     pnpm --filter @ipab/cli build
+     ```
+   - 核对刷新后的 `apps/cli/dist/builtins/app.console.car` 内置 App CID 为
+     `bafybeieoet5o4ns4hikqlrfah6dpbijkp3mf6qlle5gzcllpxqqfdto6kq`。
+3. **链接本地 CLI、重启 Daemon 并绑定 `local` Swarm**：
+   - 链接本地 CLI 并重启 Daemon：
+     ```bash
+     pnpm link-cli
+     ipab daemon restart --json
+     ```
+   - 导入新版内置 Console Bundle：
+     ```bash
+     ipab bundle import apps/cli/dist/builtins/app.console.car --json
+     ```
+   - 将精确 CID 绑定至 `ipab://local/apps/system-console`：
+     - 若已存在旧绑定，先运行
+       `ipab fs stat ipab://local/apps/system-console --json`
+       读取当前旧 CID（`<oldCid>`），再用 CAS 更新：
+       ```bash
+       ipab fs set apps/system-console bafybeieoet5o4ns4hikqlrfah6dpbijkp3mf6qlle5gzcllpxqqfdto6kq --swarm local --expect <oldCid> --json
+       ```
+     - 若为首次绑定（目标路径尚不存在），直接执行：
+       ```bash
+       ipab fs set apps/system-console bafybeieoet5o4ns4hikqlrfah6dpbijkp3mf6qlle5gzcllpxqqfdto6kq --swarm local --json
+       ```
+4. **启动新版 Console（优先 MCP Apps）**：
+   - 调用 `session_exec({ app: "builtin://console", openBrowser: false })`
+     启动新版 Console。
+   - 向用户汇报新启动的会话 ID，并核对返回结果中的 `appCid` 与
+     `bafybeieoet5o4ns4hikqlrfah6dpbijkp3mf6qlle5gzcllpxqqfdto6kq` 一致。
+   - 如需在外部浏览器打开兜底，可再运行 `ipab session view <sessionId>`。
+5. **（可选）快速准备 US-07 验收测试会话**：
+   - 为方便用户亲手体验全部交互，可按需提前构造以下 3 类测试对象：
+     - **脏态可写 Open 会话**：使用 `bundles/open-note` 或任意可写 Open
+       App 打开一条内容并产生未保存修改（保留脏态不提交），用于体验「先保存再关闭 / 放弃草稿关闭 / 取消」三选一流程。
+     - **活跃运行中会话**：额外启动一个 `exec`
+       会话（保持活跃状态），用于体验「正常关闭」或「强制终止 `kill`」确认流。
+     - **带 `local` Swarm 挂载输出的终态历史记录**：确认或运行一个已结束并产出
+       `outputPath`
+       的 Run，用于体验「仅移除记录」与「移除记录并删除输出」及其跨历史引用防误删守卫。
+6. **用户验收通过后的收尾步骤（仅在用户明确表示验收通过后执行）**：
+   - 运行 `silvermoon check-idea 202612140815732f --json`，读取当前真实的
+     `deployment` tree ID 与 `implementation` upstream tree ID，向
+     `.silvermoon/i/202612140815732f/events.jsonl` 追加 `deployment` 的
+     `accept (authority: "user")` 事件。
+   - 将父路线图 `.silvermoon/i/202612131013a974/requirements/Spec.md`
+     中 US-07 的状态更新为 `已交付（用户验收通过）`。
+   - 完成校验、提交并推送到 `origin/main`，最后运行
+     `silvermoon check-idea 202612140815732f` 确认全生命周期校验通过。
+
 ## 用户验收指引
 
 新版 System Console 已作为活跃 **MCP Apps 会话 `s50`** 在本机运行（同时已更新

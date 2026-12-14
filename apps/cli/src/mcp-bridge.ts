@@ -485,6 +485,7 @@ export class McpStdioProxy {
             path: "/mcp",
             method,
             headers,
+            agent: false,
           },
           (res) => {
             const chunks: Buffer[] = [];

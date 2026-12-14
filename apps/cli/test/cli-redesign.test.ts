@@ -48,6 +48,9 @@ describe(
 
     it("I01: exposes exactly 15 top-level entries and bare group invocations return help", () => {
       const rootHelp = help();
+      expect(rootHelp.split("\n")[0]).toBe(
+        "IPAB — InterPlanetary Artifact Bench CLI",
+      );
       const entries = [...rootHelp.matchAll(/^ {2}([a-z]+)\s+/gm)].map(
         (m) => m[1],
       );

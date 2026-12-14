@@ -1,8 +1,8 @@
 # Artifact Bundle
 
 > **历史术语对照**：在仓库较早期的文档与代码中，本概念曾称为 **Content
-> Bundle**（简称 Bundle）。现统一改名为 **Artifact Bundle**，以与项目名称
-> **IPAB（InterPlanetary Artifact Bundle）** 保持一致。
+> Bundle**（简称 Bundle）。现统一使用 **Artifact Bundle** 作为
+> **IPAB（InterPlanetary Artifact Bench）** 中的核心不可变内容载体概念。
 
 ## 定位与定义
 

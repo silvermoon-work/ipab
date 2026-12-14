@@ -767,7 +767,7 @@ export function SessionInspector({
               (matchedDetail
                 ? allowedActions.some((opt) => opt.action === "kill")
                 : Boolean(actionSessionId));
-            const canReturnToApp = Boolean(onFocusLiveView || canEmbedSession);
+            const canReturnToApp = Boolean(canEmbedSession && embedClient);
             const isRecoverableTimeout =
               outcome === "timed_out" &&
               negotiationFact.timeoutPhase === "negotiation_response" &&

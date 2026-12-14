@@ -35,6 +35,7 @@ import {
   formatCidContentLink,
   parentDirPath,
   type ConsoleClientPort,
+  type ConsoleEmbedClientPort,
   type ConsoleFsEntry,
   type ConsoleFsListResponse,
   type ConsoleFsSearchResponse,
@@ -8442,6 +8443,23 @@ describe(
       const onRequestClose = vi.fn();
       const onVerifyStatus = vi.fn();
       const onOpenLogs = vi.fn();
+      const mockEmbedClient: ConsoleEmbedClientPort = {
+        embedOpen: vi.fn(
+          () =>
+            new Promise<never>(() => {
+              // keep in opening phase for inspector button assertions
+            }),
+        ),
+        embedDetach: vi.fn(() =>
+          Promise.resolve({
+            embedId: "emb_tc26",
+            childSessionId: "sess-tc26",
+            outcome: { kind: "detached" as const },
+          }),
+        ),
+        embedRpc: vi.fn(),
+        embedEvents: vi.fn(),
+      };
       const container = document.createElement("div");
       document.body.appendChild(container);
       const root = createRoot(container);
@@ -8466,6 +8484,8 @@ describe(
               onOpenLogs,
               onRequestClose,
               onFocusLiveView,
+              embedClient: mockEmbedClient,
+              embedExpanded: false,
             }),
           );
           await flush();
@@ -8910,6 +8930,818 @@ describe(
           await flush();
         });
         container.remove();
+      }
+    });
+
+    it("omits 回到应用 button for non-embeddable sessions on rejected/timed_out close while keeping 重试关闭 and 强制终止, and renders it when embeddable", async () => {
+      const entry = makeUs07RunEntry({
+        key: "run:non-embed",
+        runId: "run-non-embed",
+        sessionId: "sess-non-embed",
+        appTitle: "非嵌入 exec 会话",
+      });
+      const detail = {
+        snapshotVersion: 1,
+        sampledAt: "2026-12-15T00:00:00.000Z",
+        session: {
+          sessionId: "sess-non-embed",
+          targetKind: "session" as const,
+          mode: "exec",
+          origin: "daemon",
+          status: "active",
+          runId: "run-non-embed",
+          appCid: "bafyapp",
+          bundleCid: null,
+          readOnly: false,
+          webUrl: null,
+          viewUri: null,
+          pid: 702,
+          processAlive: true,
+          revision: 1,
+          checkpoints: [],
+          attachedViewports: [],
+          metadataSource: "sdk-report",
+          sdkMetadata: null,
+          candidateOutputCid: null,
+          controlVersion: "cv-non-embed",
+          isSelf: false,
+          allowedCloseActions: [
+            { action: "close" as const, label: "关闭", consequence: "close" },
+            { action: "kill" as const, label: "强制终止", consequence: "kill" },
+          ],
+        },
+        recentOperations: [],
+      };
+      const rejectedOp: Parameters<typeof describeNegotiationFact>[0] = {
+        operationId: "op-non-embed-rej",
+        sessionId: "sess-non-embed",
+        runId: "run-non-embed",
+        action: "close",
+        status: "rejected",
+        negotiation: {
+          outcome: "rejected",
+          decision: "rejected",
+          appReason: "后台任务正在执行",
+          appCode: "TASK_BUSY",
+          timeoutPhase: null,
+          usedLegacyFallback: false,
+          exitCode: null,
+          signal: null,
+        },
+        outputCid: null,
+        candidateOutputCid: null,
+        processExited: false,
+        historyState: "unchanged",
+        requestedAt: "2026-12-15T00:00:00.000Z",
+        updatedAt: "2026-12-15T00:00:01.000Z",
+        error: "后台任务正在执行",
+      };
+      const timedOutOp: Parameters<typeof describeNegotiationFact>[0] = {
+        operationId: "op-non-embed-timeout",
+        sessionId: "sess-non-embed",
+        runId: "run-non-embed",
+        action: "close",
+        status: "timed_out",
+        negotiation: {
+          outcome: "timed_out",
+          decision: "no_response",
+          appReason: null,
+          appCode: null,
+          timeoutPhase: "negotiation_response",
+          usedLegacyFallback: false,
+          exitCode: null,
+          signal: null,
+        },
+        outputCid: null,
+        candidateOutputCid: null,
+        processExited: false,
+        historyState: "unknown",
+        requestedAt: "2026-12-15T00:00:00.000Z",
+        updatedAt: "2026-12-15T00:00:05.000Z",
+        error: null,
+      };
+      const mockEmbedClient: ConsoleEmbedClientPort = {
+        embedOpen: vi.fn(
+          () =>
+            new Promise<never>(() => {
+              // stay in opening phase
+            }),
+        ),
+        embedDetach: vi.fn(() =>
+          Promise.resolve({
+            embedId: "emb_1",
+            childSessionId: "sess-non-embed",
+            outcome: { kind: "detached" as const },
+          }),
+        ),
+        embedRpc: vi.fn(),
+        embedEvents: vi.fn(),
+      };
+
+      const onFocusLiveView = vi.fn();
+      const onToggleEmbedExpanded = vi.fn();
+      const onRequestClose = vi.fn();
+      const onVerifyStatus = vi.fn();
+      const container = document.createElement("div");
+      document.body.appendChild(container);
+      const root = createRoot(container);
+
+      try {
+        // 1. Non-embeddable (no embedClient) + rejected even when onFocusLiveView is passed
+        await act(async () => {
+          root.render(
+            createElement(SessionInspector, {
+              entry,
+              detail,
+              detailLoading: false,
+              detailError: null,
+              busy: false,
+              isNarrow: false,
+              lastCloseOp: rejectedOp,
+              onRetryDetail: vi.fn(),
+              onVerifyStatus,
+              onOpenLogs: vi.fn(),
+              onRequestClose,
+              onFocusLiveView,
+              embedClient: null,
+            }),
+          );
+          await flush();
+        });
+        expect(
+          container.querySelector(
+            '[data-testid="close-result-return-app-btn"]',
+          ),
+        ).toBeNull();
+        expect(
+          container.querySelector(
+            '[data-testid="close-result-retry-close-btn"]',
+          ),
+        ).toBeTruthy();
+        expect(
+          container.querySelector(
+            '[data-testid="close-result-force-kill-btn"]',
+          ),
+        ).toBeTruthy();
+
+        // 2. Non-embeddable (no embedClient) + recoverable timed_out
+        await act(async () => {
+          root.render(
+            createElement(SessionInspector, {
+              entry,
+              detail,
+              detailLoading: false,
+              detailError: null,
+              busy: false,
+              isNarrow: false,
+              lastCloseOp: timedOutOp,
+              onRetryDetail: vi.fn(),
+              onVerifyStatus,
+              onOpenLogs: vi.fn(),
+              onRequestClose,
+              onFocusLiveView,
+              embedClient: null,
+            }),
+          );
+          await flush();
+        });
+        expect(
+          container.querySelector(
+            '[data-testid="close-result-return-app-btn"]',
+          ),
+        ).toBeNull();
+        expect(
+          container.querySelector('[data-testid="close-result-verify-btn"]'),
+        ).toBeTruthy();
+        expect(
+          container.querySelector(
+            '[data-testid="close-result-retry-close-btn"]',
+          ),
+        ).toBeTruthy();
+        expect(
+          container.querySelector(
+            '[data-testid="close-result-force-kill-btn"]',
+          ),
+        ).toBeTruthy();
+
+        // 3. embedClient present but detail null (canEmbedSession false) + rejected -> still no 回到应用
+        await act(async () => {
+          root.render(
+            createElement(SessionInspector, {
+              entry,
+              detail: null,
+              detailLoading: false,
+              detailError: null,
+              busy: false,
+              isNarrow: false,
+              lastCloseOp: rejectedOp,
+              onRetryDetail: vi.fn(),
+              onOpenLogs: vi.fn(),
+              onRequestClose,
+              onFocusLiveView,
+              embedClient: mockEmbedClient,
+            }),
+          );
+          await flush();
+        });
+        expect(
+          container.querySelector(
+            '[data-testid="close-result-return-app-btn"]',
+          ),
+        ).toBeNull();
+        expect(
+          container.querySelector(
+            '[data-testid="close-result-retry-close-btn"]',
+          ),
+        ).toBeTruthy();
+        expect(
+          container.querySelector(
+            '[data-testid="close-result-force-kill-btn"]',
+          ),
+        ).toBeTruthy();
+
+        // 4. Embeddable session WITH embedClient renders 回到应用; without onFocusLiveView expands collapsed embed
+        await act(async () => {
+          root.render(
+            createElement(SessionInspector, {
+              entry,
+              detail,
+              detailLoading: false,
+              detailError: null,
+              busy: false,
+              isNarrow: false,
+              lastCloseOp: rejectedOp,
+              onRetryDetail: vi.fn(),
+              onOpenLogs: vi.fn(),
+              onRequestClose,
+              embedClient: mockEmbedClient,
+              embedExpanded: false,
+              onToggleEmbedExpanded,
+            }),
+          );
+          await flush();
+        });
+        const returnBtn = container.querySelector<HTMLButtonElement>(
+          '[data-testid="close-result-return-app-btn"]',
+        );
+        expect(returnBtn).toBeTruthy();
+        expect(returnBtn?.textContent).toBe("回到应用");
+        await act(async () => {
+          returnBtn!.click();
+          await flush();
+        });
+        expect(onToggleEmbedExpanded).toHaveBeenCalledTimes(1);
+
+        // 5. When embedExpanded is true and live view section is mounted, 回到应用 scrolls it into view
+        await act(async () => {
+          root.render(
+            createElement(SessionInspector, {
+              entry,
+              detail,
+              detailLoading: false,
+              detailError: null,
+              busy: false,
+              isNarrow: false,
+              lastCloseOp: rejectedOp,
+              onRetryDetail: vi.fn(),
+              onOpenLogs: vi.fn(),
+              onRequestClose,
+              onFocusLiveView,
+              embedClient: mockEmbedClient,
+              embedExpanded: true,
+            }),
+          );
+          await flush();
+        });
+        const embedSection = container.querySelector<HTMLDivElement>(
+          ".session-embed-section",
+        )!;
+        const scrollIntoView = vi.fn();
+        embedSection.scrollIntoView = scrollIntoView;
+        await act(async () => {
+          container
+            .querySelector<HTMLButtonElement>(
+              '[data-testid="close-result-return-app-btn"]',
+            )!
+            .click();
+          await flush();
+        });
+        expect(onFocusLiveView).toHaveBeenCalledTimes(1);
+        expect(scrollIntoView).toHaveBeenCalledWith({
+          behavior: "smooth",
+          block: "nearest",
+        });
+      } finally {
+        await act(async () => {
+          root.unmount();
+          await flush();
+        });
+        container.remove();
+      }
+    });
+
+    it("handles ConsoleApp profile fallback, Ctrl+K Spotlight, runs pagination/errors, log paging, close status polling, commit error codes, and connections refresh", async () => {
+      vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+      const entry1 = makeUs07RunEntry({
+        key: "run:flow-1",
+        runId: "run-flow-1",
+        sessionId: "sess-flow-1",
+        appTitle: "主流程会话",
+        dirty: false,
+      });
+      const entry2 = makeUs07RunEntry({
+        key: "run:flow-2",
+        runId: "run-flow-2",
+        sessionId: "sess-flow-2",
+        appTitle: "第二页会话",
+        phase: "finished",
+        sessionStatus: "finished",
+        processAlive: false,
+        endedAt: "2026-12-15T00:05:00.000Z",
+      });
+      const entryOrphan = makeUs07RunEntry({
+        key: "run:orphan",
+        runId: null,
+        sessionId: null,
+        appTitle: "无 ID 记录",
+        phase: "finished",
+        sessionStatus: null,
+        processAlive: false,
+      });
+
+      const client = makeFakeClient();
+      vi.mocked(client.profile).mockRejectedValueOnce("profile unavailable");
+      vi.mocked(client.runs)
+        .mockRejectedValueOnce("runs network down")
+        .mockResolvedValueOnce({
+          snapshotVersion: 2,
+          sampledAt: "2026-12-15T00:01:00.000Z",
+          scope: "all",
+          items: [entry1, entryOrphan],
+          nextCursor: "cursor-page-2",
+          historyLimited: true,
+        })
+        .mockResolvedValueOnce({
+          snapshotVersion: 3,
+          sampledAt: "2026-12-15T00:02:00.000Z",
+          scope: "all",
+          items: [entry1, entry2],
+          nextCursor: "cursor-page-3",
+          historyLimited: true,
+        })
+        .mockRejectedValueOnce(new Error("load more failed"))
+        .mockResolvedValue({
+          snapshotVersion: 4,
+          sampledAt: "2026-12-15T00:03:00.000Z",
+          scope: "all",
+          items: [entry1, entry2, entryOrphan],
+          nextCursor: null,
+        });
+
+      const sessionDetail = {
+        snapshotVersion: 1,
+        sampledAt: "2026-12-15T00:01:00.000Z",
+        session: {
+          sessionId: "sess-flow-1",
+          targetKind: "session" as const,
+          mode: "open",
+          origin: "daemon",
+          status: "active",
+          runId: "run-flow-1",
+          appCid: "bafyapp",
+          bundleCid: null,
+          readOnly: false,
+          webUrl: null,
+          viewUri: null,
+          pid: 801,
+          processAlive: true,
+          revision: 2,
+          checkpoints: [],
+          attachedViewports: [],
+          metadataSource: "sdk-report",
+          sdkMetadata: null,
+          candidateOutputCid: null,
+          outputPath: null,
+          controlVersion: "cv-flow-1",
+          isSelf: false,
+          allowedCloseActions: [
+            {
+              action: "close" as const,
+              label: "正常关闭",
+              consequence: "关闭",
+            },
+            { action: "kill" as const, label: "强制终止", consequence: "强杀" },
+          ],
+        },
+        recentOperations: [],
+      };
+      vi.mocked(client.session)
+        .mockRejectedValueOnce(new Error("detail fetch timeout"))
+        .mockResolvedValue(sessionDetail);
+
+      vi.mocked(client.log)
+        .mockResolvedValueOnce({
+          snapshotVersion: 1,
+          sampledAt: "2026-12-15T00:01:00.000Z",
+          runId: "run-flow-1",
+          stream: "stdout",
+          page: {
+            state: "ok",
+            text: "",
+            offsetBytes: 0,
+            nextOffsetBytes: 128,
+            totalBytes: 256,
+            truncated: false,
+            error: null,
+          },
+        })
+        .mockResolvedValueOnce({
+          snapshotVersion: 2,
+          sampledAt: "2026-12-15T00:01:02.000Z",
+          runId: "run-flow-1",
+          stream: "stdout",
+          page: {
+            state: "error",
+            text: "",
+            offsetBytes: 128,
+            nextOffsetBytes: null,
+            totalBytes: 256,
+            truncated: false,
+            error: "rotated",
+          },
+        })
+        .mockRejectedValueOnce(new Error("stderr failed"));
+
+      const makePreview = (action: "close" | "kill", ticket: string) => ({
+        ticket,
+        expiresAt: "2026-12-15T00:15:00.000Z",
+        controlVersion: "cv-flow-1",
+        target: {
+          sessionId: "sess-flow-1",
+          runId: "run-flow-1",
+          appCid: "bafyapp",
+          origin: "daemon",
+          mode: "open",
+          status: "active",
+          readOnly: false,
+          pid: 801,
+          processAlive: true,
+          revision: 2,
+          dirty: false,
+          submitted: false,
+          isSelf: false,
+        },
+        allowedActions: [
+          { action: "close" as const, label: "正常关闭", consequence: "关闭" },
+          { action: "kill" as const, label: "强制终止", consequence: "强杀" },
+        ],
+        warnings: [],
+      });
+
+      vi.mocked(client.closePreview)
+        .mockResolvedValueOnce(makePreview("close", "t-close-1"))
+        .mockResolvedValueOnce(makePreview("close", "t-close-2"))
+        .mockResolvedValueOnce(makePreview("close", "t-close-3"))
+        .mockResolvedValueOnce(makePreview("kill", "t-kill-4"));
+
+      const staleErr = Object.assign(new Error("stale target"), {
+        code: "CONSOLE_STALE_TARGET",
+      });
+      const forbiddenErr = Object.assign(new Error("forbidden"), {
+        code: "CONSOLE_FORBIDDEN",
+      });
+
+      vi.mocked(client.closeCommit)
+        .mockRejectedValueOnce(staleErr)
+        .mockRejectedValueOnce(forbiddenErr)
+        .mockResolvedValueOnce({
+          operationId: "op-poll-1",
+          sessionId: "sess-flow-1",
+          runId: "run-flow-1",
+          action: "kill",
+          status: "closing",
+          negotiation: null,
+          outputCid: null,
+          candidateOutputCid: null,
+          processExited: false,
+          historyState: "unknown",
+          requestedAt: "2026-12-15T00:02:00.000Z",
+          updatedAt: "2026-12-15T00:02:00.000Z",
+          error: null,
+        });
+
+      vi.mocked(client.closeStatus).mockResolvedValueOnce({
+        operation: {
+          operationId: "op-poll-1",
+          sessionId: "sess-flow-1",
+          runId: "run-flow-1",
+          action: "kill",
+          status: "timed_out",
+          negotiation: {
+            outcome: "timed_out",
+            decision: "no_response",
+            appReason: "忙于保存",
+            appCode: "SAVE_BUSY",
+            timeoutPhase: "negotiation_response",
+            usedLegacyFallback: false,
+            exitCode: null,
+            signal: null,
+          },
+          outputCid:
+            "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi",
+          candidateOutputCid: null,
+          processExited: false,
+          historyState: "unknown",
+          requestedAt: "2026-12-15T00:02:00.000Z",
+          updatedAt: "2026-12-15T00:02:05.000Z",
+          error: "grace elapsed",
+        },
+      });
+
+      vi.mocked(client.refresh)
+        .mockResolvedValueOnce({
+          sampledAt: "2026-12-15T00:04:00.000Z",
+          refreshed: 1,
+          failed: 0,
+          connections: [],
+        })
+        .mockRejectedValueOnce(new Error("refresh exploded"));
+
+      const initialWithoutProfile: InitialConsoleBootstrap = {
+        ...runsBootstrap(),
+      };
+      delete (initialWithoutProfile as { profile?: unknown }).profile;
+
+      const container = document.createElement("div");
+      document.body.appendChild(container);
+      const root = createRoot(container);
+
+      try {
+        await act(async () => {
+          root.render(
+            createElement(ConsoleApp, {
+              initial: initialWithoutProfile,
+              client,
+            }),
+          );
+          await flush();
+        });
+        expect(client.profile).toHaveBeenCalledTimes(1);
+        expect(container.textContent).toContain("runs network down");
+
+        // Ctrl+K opens and closes Spotlight
+        await act(async () => {
+          window.dispatchEvent(
+            new KeyboardEvent("keydown", { key: "k", ctrlKey: true }),
+          );
+          await flush();
+        });
+        expect(
+          document.body.querySelector('[data-testid="spotlight-modal"]'),
+        ).toBeTruthy();
+        await act(async () => {
+          window.dispatchEvent(
+            new KeyboardEvent("keydown", { key: "k", ctrlKey: true }),
+          );
+          await flush();
+        });
+        expect(
+          document.body.querySelector('[data-testid="spotlight-modal"]'),
+        ).toBeNull();
+
+        // Retry failed runs load
+        const retryRunsBtn = [...container.querySelectorAll("button")].find(
+          (b) => b.textContent.includes("重试"),
+        )!;
+        await act(async () => {
+          retryRunsBtn.click();
+          await flush();
+        });
+        expect(
+          container.querySelector('[data-session-key="run:flow-1"]'),
+        ).toBeTruthy();
+
+        // Load more runs (merges + deduplicates), then trigger load-more error
+        const loadMoreBtn = [...container.querySelectorAll("button")].find(
+          (b) => b.textContent.includes("加载更多历史"),
+        )!;
+        await act(async () => {
+          loadMoreBtn.click();
+          await flush();
+        });
+        expect(
+          container.querySelector('[data-session-key="run:flow-2"]'),
+        ).toBeTruthy();
+        const loadMoreBtn2 = [...container.querySelectorAll("button")].find(
+          (b) => b.textContent.includes("加载更多历史"),
+        )!;
+        await act(async () => {
+          loadMoreBtn2.click();
+          await flush();
+        });
+        expect(container.textContent).toContain("load more failed");
+
+        // Select orphan entry (null sessionId and runId)
+        await act(async () => {
+          container
+            .querySelector<HTMLButtonElement>(
+              '[data-session-key="run:orphan"]',
+            )!
+            .click();
+          await flush();
+        });
+
+        // Select flow-1: first session() fails -> click retry detail button
+        await act(async () => {
+          container
+            .querySelector<HTMLButtonElement>(
+              '[data-session-key="run:flow-1"]',
+            )!
+            .click();
+          await flush();
+        });
+        expect(container.textContent).toContain("detail fetch timeout");
+        await act(async () => {
+          container
+            .querySelector<HTMLButtonElement>('[aria-label="重试加载详情"]')!
+            .click();
+          await flush();
+        });
+        expect(
+          container.querySelector('[data-testid="session-close-trigger"]'),
+        ).toBeTruthy();
+
+        // Logs drawer: open -> empty text -> Next page (unavailable + error) -> stderr rejects -> close logs
+        const logsBtn = [...container.querySelectorAll("button")].find((b) =>
+          b.textContent.includes("Logs"),
+        )!;
+        await act(async () => {
+          logsBtn.click();
+          await flush();
+        });
+        expect(container.querySelector(".log-box")?.textContent).toBe(
+          "(empty)",
+        );
+        const nextLogBtn = [...container.querySelectorAll("button")].find((b) =>
+          b.textContent.includes("Next page"),
+        )!;
+        await act(async () => {
+          nextLogBtn.click();
+          await flush();
+        });
+        expect(container.querySelector(".log-box")?.textContent).toContain(
+          "rotated",
+        );
+        const stderrBtn = [...container.querySelectorAll("button")].find(
+          (b) => b.textContent.trim() === "stderr",
+        )!;
+        await act(async () => {
+          stderrBtn.click();
+          await flush();
+        });
+        expect(container.textContent).toContain("stderr failed");
+        await act(async () => {
+          container
+            .querySelector<HTMLButtonElement>('[aria-label="Close logs"]')!
+            .click();
+          await flush();
+        });
+        expect(container.querySelector(".log-box")).toBeNull();
+
+        // Close commit: CONSOLE_STALE_TARGET keeps dialog open with error
+        await act(async () => {
+          container
+            .querySelector<HTMLButtonElement>(
+              '[data-testid="session-close-trigger"]',
+            )!
+            .click();
+          await flush();
+        });
+        await act(async () => {
+          container
+            .querySelector<HTMLButtonElement>(
+              '[data-testid="close-confirm-submit"]',
+            )!
+            .click();
+          await flush();
+        });
+        expect(
+          container.querySelector('[data-testid="close-confirm-dialog"]'),
+        ).toBeTruthy();
+        expect(container.textContent).toContain("stale target");
+
+        // Close dialog then re-open -> CONSOLE_FORBIDDEN closes dialog
+        await act(async () => {
+          window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+          await flush();
+        });
+        await act(async () => {
+          container
+            .querySelector<HTMLButtonElement>(
+              '[data-testid="session-close-trigger"]',
+            )!
+            .click();
+          await flush();
+        });
+        await act(async () => {
+          container
+            .querySelector<HTMLButtonElement>(
+              '[data-testid="close-confirm-submit"]',
+            )!
+            .click();
+          await flush();
+        });
+        expect(
+          container.querySelector('[data-testid="close-confirm-dialog"]'),
+        ).toBeNull();
+        expect(container.textContent).toContain("forbidden");
+
+        // Re-open close modal, switch action to "kill" inside modal, poll closeStatus -> timed_out banner + verify + dismiss
+        await act(async () => {
+          container
+            .querySelector<HTMLButtonElement>(
+              '[data-testid="session-close-trigger"]',
+            )!
+            .click();
+          await flush();
+        });
+        const killRadio = container.querySelector<HTMLInputElement>(
+          'input[type="radio"][value="kill"]',
+        );
+        if (killRadio) {
+          await act(async () => {
+            killRadio.click();
+            await flush();
+          });
+        }
+        await act(async () => {
+          container
+            .querySelector<HTMLButtonElement>(
+              '[data-testid="close-confirm-submit"]',
+            )!
+            .click();
+          await flush();
+        });
+        expect(client.closeStatus).toHaveBeenCalledWith("op-poll-1");
+        const opBanner = container.querySelector(".operation-banner")!;
+        expect(opBanner.textContent).toContain(
+          "timeoutPhase=negotiation_response",
+        );
+        expect(opBanner.textContent).toContain("appCode=SAVE_BUSY");
+        expect(opBanner.textContent).toContain("appReason=忙于保存");
+        expect(opBanner.textContent).toContain("error=grace elapsed");
+
+        // Click verify status button in SessionInspector
+        const verifyBtn = container.querySelector<HTMLButtonElement>(
+          '[data-testid="close-result-verify-btn"]',
+        )!;
+        const sessionCallsBeforeVerify = vi.mocked(client.session).mock.calls
+          .length;
+        await act(async () => {
+          verifyBtn.click();
+          await flush();
+        });
+        expect(vi.mocked(client.session).mock.calls.length).toBeGreaterThan(
+          sessionCallsBeforeVerify,
+        );
+
+        // Dismiss operation banner
+        await act(async () => {
+          opBanner
+            .querySelector<HTMLButtonElement>('[aria-label="Dismiss"]')!
+            .click();
+          await flush();
+        });
+        expect(container.querySelector(".operation-banner")).toBeNull();
+
+        // Switch to Connections (Swarms) tab and trigger manual refresh (success + error)
+        const connTab = [...container.querySelectorAll('[role="tab"]')].find(
+          (el) => el.textContent.trim() === "Swarms",
+        ) as HTMLElement;
+        await act(async () => {
+          connTab.click();
+          await flush();
+        });
+        const refreshBtn = container.querySelector<HTMLButtonElement>(
+          '[aria-label="Probe Hubs"]',
+        )!;
+        await act(async () => {
+          refreshBtn.click();
+          await flush();
+        });
+        expect(client.refresh).toHaveBeenCalledTimes(1);
+        await act(async () => {
+          refreshBtn.click();
+          await flush();
+        });
+        expect(container.textContent).toContain("refresh exploded");
+      } finally {
+        await act(async () => {
+          root.unmount();
+          await flush();
+        });
+        container.remove();
+        vi.unstubAllGlobals();
       }
     });
   },

@@ -10,6 +10,15 @@ import {
   safePath,
 } from "./parsing.js";
 import {
+  PREVIEW_MANIFEST_DEFAULT_BYTES,
+  PREVIEW_MANIFEST_MAX_BYTES,
+  PREVIEW_THUMBNAIL_DEFAULT_BYTES,
+  PREVIEW_THUMBNAIL_MAX_BYTES,
+  detectSafeThumbnailMime,
+  parseBundlePreviewStructure,
+  validateBundleThumbnailPath,
+} from "./preview-model.js";
+import {
   decodeSchema,
   encodeSchema,
   schemaBlockBytes,
@@ -17,6 +26,7 @@ import {
 } from "./schema.js";
 import type {
   BundleLimits,
+  BundlePreviewMetadata,
   ContentBundle,
   OpenBundleOptions,
   SchemaBlock,
@@ -34,6 +44,8 @@ export const bundleLimits: Readonly<BundleLimits> = Object.freeze({
   manifestBytes: 64 * 1024 * 1024,
   schemaBytes: schemaBlockBytes,
   documentBytes: 8 * 1024 * 1024,
+  previewManifestBytes: PREVIEW_MANIFEST_DEFAULT_BYTES,
+  previewThumbnailBytes: PREVIEW_THUMBNAIL_DEFAULT_BYTES,
   nodes: 100_000,
 });
 export function resolveBundleLimits(
@@ -50,6 +62,16 @@ export function resolveBundleLimits(
         "OPTIONS_INVALID",
         "Limits must be known positive safe integers.",
       );
+  if (limits.previewManifestBytes > PREVIEW_MANIFEST_MAX_BYTES)
+    throw new ContentBundleError(
+      "OPTIONS_INVALID",
+      `previewManifestBytes cannot exceed ${String(PREVIEW_MANIFEST_MAX_BYTES)} bytes.`,
+    );
+  if (limits.previewThumbnailBytes > PREVIEW_THUMBNAIL_MAX_BYTES)
+    throw new ContentBundleError(
+      "OPTIONS_INVALID",
+      `previewThumbnailBytes cannot exceed ${String(PREVIEW_THUMBNAIL_MAX_BYTES)} bytes.`,
+    );
   return limits;
 }
 function contextual(
@@ -372,11 +394,12 @@ async function operation(
       );
     const path = manifest.entry;
     const validation = entryValidation(schema.type);
+    let entryBytes: Uint8Array;
     try {
-      const bytes = await bytesAt(path, limits.documentBytes);
+      entryBytes = await bytesAt(path, limits.documentBytes);
       if (validation.status !== "unsupported") {
         const value = parseData(
-          bytes,
+          entryBytes,
           schema.type.contentType.toLowerCase(),
           limits.nodes,
           limits.jsonDepth,
@@ -391,12 +414,68 @@ async function operation(
     } catch (cause) {
       throw contextual(cause, path, "", [], options.signal);
     }
+    let preview: BundlePreviewMetadata | null = null;
+    if (!shallow && manifest.preview !== undefined) {
+      const previewPath = manifest.preview;
+      if (!files.has(previewPath))
+        throw new ContentBundleError(
+          "REFERENCE_INVALID",
+          "Declared preview manifest file does not exist.",
+          previewPath,
+        );
+      let parsedPreview: BundlePreviewMetadata;
+      try {
+        const previewBytes = await bytesAt(
+          previewPath,
+          limits.previewManifestBytes,
+        );
+        parsedPreview = parseBundlePreviewStructure(
+          previewBytes,
+          limits.previewManifestBytes,
+          charge,
+          previewPath,
+        );
+      } catch (cause) {
+        throw contextual(cause, previewPath, "", [], options.signal);
+      }
+      if (parsedPreview.thumbnail !== undefined) {
+        const thumbPath = validateBundleThumbnailPath(
+          parsedPreview.thumbnail.path,
+          manifest,
+        );
+        if (!files.has(thumbPath))
+          throw new ContentBundleError(
+            "REFERENCE_INVALID",
+            "Declared preview thumbnail file does not exist.",
+            thumbPath,
+          );
+        try {
+          let thumbBytes: Uint8Array;
+          if (thumbPath === path) {
+            if (entryBytes.byteLength > limits.previewThumbnailBytes)
+              throw new ContentBundleError(
+                "LIMIT_EXCEEDED",
+                "Thumbnail exceeds its byte limit.",
+                thumbPath,
+              );
+            thumbBytes = entryBytes;
+          } else {
+            thumbBytes = await bytesAt(thumbPath, limits.previewThumbnailBytes);
+          }
+          detectSafeThumbnailMime(thumbBytes, thumbPath);
+        } catch (cause) {
+          throw contextual(cause, thumbPath, "", [], options.signal);
+        }
+      }
+      preview = parsedPreview;
+    }
     return Object.freeze({
       kind: "content",
       get cid() {
         return CID.decode(Uint8Array.from(cid.bytes));
       },
       manifest,
+      preview,
       schemaKey: schema.cid.toString(),
       schema,
       validation,

@@ -205,35 +205,60 @@ describe(
   "TC-31: MCP closes a CLI session explicitly",
   { tags: ["unit"] },
   () => {
-    it("sends a controlled close request and finishes with the chosen save semantics", async () => {
+    it("sends a controlled close request via Layer 0 negotiation after calling the app's save tool", async () => {
       const { harness: current, app, client } = await boot();
-      const sessionId = await registerCliSession(current);
-      app.addTool({
-        name: "finish",
-        inputSchema: { type: "object" },
-        handler: async () => {
-          await current.registry.unregisterCliSession(sessionId, {
-            saved: true,
-            outputCid: FAKE_BUNDLE_CID,
-          });
-          return { content: [{ type: "text", text: "finished" }] };
-        },
+      const sessionId = await registerCliSession(current, {
+        capabilities: ["shutdown-negotiation"],
       });
 
-      const closed = await client.callTool({
+      // Deprecated save: true is rejected with VALIDATION_ERROR.
+      const rejectedSave = await client.callTool({
         name: "session_close",
-        arguments: { sessionId, save: true, publishTarget: undefined },
+        arguments: { sessionId, save: true },
       });
+      expect(rejectedSave.isError).toBe(true);
+      expect(textOf(rejectedSave)).toContain("VALIDATION_ERROR");
+
+      // Call the app's own save/finish tool before initiating graceful shutdown negotiation.
+      const savedCall = await client.callTool({
+        name: "session_call",
+        arguments: { sessionId, tool: "finish", arguments: {} },
+      });
+      expect(savedCall.isError, textOf(savedCall)).toBeFalsy();
+      expect(app.calls.some((call) => call.name === "finish")).toBe(true);
+
+      const closePromise = client.callTool({
+        name: "session_close",
+        arguments: { sessionId },
+      });
+      // Mock CLI heartbeat loop: observe closeRequest, send shutdownAck, then unregister cleanly.
+      let requestId: string | undefined;
+      for (let attempt = 0; attempt < 40 && !requestId; attempt++) {
+        await new Promise((r) => setTimeout(r, 10));
+        const hb = await current.client.sessions.heartbeat(sessionId);
+        requestId = hb.closeRequest?.requestId;
+      }
+      expect(requestId).toBeTypeOf("string");
+      await current.client.sessions.heartbeat(sessionId, {
+        shutdownAck: { requestId: requestId!, decision: "accepted" },
+      });
+      await current.registry.unregisterCliSession(sessionId, {
+        saved: true,
+        outputCid: FAKE_BUNDLE_CID,
+        exitCode: 0,
+      });
+
+      const closed = await closePromise;
       expect(closed.isError, textOf(closed)).toBeFalsy();
       const body = closed.structuredContent as {
         status?: string;
         saved?: boolean;
         outputCid?: string | null;
+        negotiation?: { outcome?: string; decision?: string };
       };
       expect(body.status).toBe("finished");
       expect(body.saved).toBe(true);
-      // The downstream lifecycle tool was really invoked by the Daemon.
-      expect(app.calls.some((call) => call.name === "finish")).toBe(true);
+      expect(body.negotiation?.outcome).toBe("exited_gracefully");
       expect(current.registry.listSessions()).toHaveLength(0);
     });
   },
@@ -305,9 +330,10 @@ describe(
   { tags: ["unit"] },
   () => {
     it("returns polymorphic session data linked to run ids and supports explicit close", async () => {
-      const { harness: current, app } = await boot();
+      const { harness: current } = await boot();
       const cliSession = await registerCliSession(current, {
         runId: "run-cli-1",
+        capabilities: ["shutdown-negotiation"],
       });
 
       const listed = await current.client.sessions.list({
@@ -330,20 +356,24 @@ describe(
       expect(detail.session.origin).toBe("cli");
       expect(Array.isArray(detail.tools)).toBe(true);
 
-      app.addTool({
-        name: "cancel",
-        inputSchema: { type: "object" },
-        handler: async () => {
-          await current.registry.unregisterCliSession(cliSession, {
-            saved: false,
-            outputCid: null,
-          });
-          return { content: [{ type: "text", text: "cancelled" }] };
-        },
+      const closePromise = current.client.sessions.close(cliSession);
+      let requestId: string | undefined;
+      for (let attempt = 0; attempt < 40 && !requestId; attempt++) {
+        await new Promise((r) => setTimeout(r, 10));
+        const hb = await current.client.sessions.heartbeat(cliSession);
+        requestId = hb.closeRequest?.requestId;
+      }
+      expect(requestId).toBeTypeOf("string");
+      await current.client.sessions.heartbeat(cliSession, {
+        shutdownAck: { requestId: requestId!, decision: "accepted" },
       });
-      const closed = await current.client.sessions.close(cliSession, {
-        save: false,
+      await current.registry.unregisterCliSession(cliSession, {
+        saved: false,
+        outputCid: null,
+        exitCode: 0,
       });
+
+      const closed = await closePromise;
       expect(closed.status).toBe("finished");
       expect((await current.client.sessions.list()).sessions).toHaveLength(0);
 

@@ -328,6 +328,25 @@ async function createMockChannelApp(
       endpoint: pair.clientSide,
     }),
     exited,
+    requestShutdown(params) {
+      queueMicrotask(() => {
+        void pair.clientSide.close("closed");
+        void server.close().catch(() => {});
+        resolveExit({
+          code: 0,
+          signal: null,
+          exitCode: 0,
+          cancelled: false,
+          outputCid: null,
+        });
+      });
+      return Promise.resolve({
+        version: 1,
+        kind: "lifecycle.shutdown.response",
+        requestId: params.requestId,
+        decision: "accepted",
+      });
+    },
     async close(opts) {
       await pair.clientSide.close("closed");
       await server.close().catch(() => {});

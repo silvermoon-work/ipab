@@ -17,9 +17,11 @@ import { State } from "../src/state.js";
 import {
   SessionRegistry,
   type ManagedDaemonApp,
+  type ManagedDaemonAppShutdownParams,
   type SessionRunHost,
   type SessionStateEvent,
 } from "../src/daemon-session-registry.js";
+import type { ShutdownResponseFrame } from "@ipab/app-sdk/protocol";
 import {
   createDaemonBrowserHostHandler,
   renderBrowserHostHtml,
@@ -44,11 +46,15 @@ function makeManagedApp(
   options: {
     outputCid?: string | null;
     autoExitOnCloseTool?: boolean;
+    onShutdownRequest?: (
+      params: ManagedDaemonAppShutdownParams,
+    ) => Promise<ShutdownResponseFrame | null> | ShutdownResponseFrame | null;
   } = {},
 ): {
   app: ManagedDaemonApp;
   finish: (override?: { outputCid?: string | null; exitCode?: number }) => void;
   closeCalls: Array<{ cancel: boolean; reason: string }>;
+  shutdownRequests: ManagedDaemonAppShutdownParams[];
 } {
   let resolveExit!: (exit: {
     code: number | null;
@@ -68,6 +74,7 @@ function makeManagedApp(
   });
   let settled = false;
   const closeCalls: Array<{ cancel: boolean; reason: string }> = [];
+  const shutdownRequests: ManagedDaemonAppShutdownParams[] = [];
   const finish = (override?: {
     outputCid?: string | null;
     exitCode?: number;
@@ -100,6 +107,24 @@ function makeManagedApp(
       },
     }),
     exited,
+    requestShutdown(params) {
+      shutdownRequests.push(params);
+      if (options.onShutdownRequest) {
+        return Promise.resolve(options.onShutdownRequest(params));
+      }
+      queueMicrotask(() => {
+        finish({
+          outputCid: options.outputCid ?? FAKE_INPUT_CID,
+          exitCode: 0,
+        });
+      });
+      return Promise.resolve({
+        version: 1,
+        kind: "lifecycle.shutdown.response",
+        requestId: params.requestId,
+        decision: "accepted",
+      });
+    },
     close: (closeOpts = {}) => {
       closeCalls.push({
         cancel: Boolean(closeOpts.cancel),
@@ -133,7 +158,7 @@ function makeManagedApp(
       return Promise.resolve();
     },
   };
-  return { app, finish, closeCalls };
+  return { app, finish, closeCalls, shutdownRequests };
 }
 
 function makeModernDownstreamClient(
@@ -437,25 +462,11 @@ describe(
       }
     });
 
-    it("TC-08: tracks browser clients alongside viewports and auto-reclaims detached dirty sessions via session_suspend after idleTimeoutMs", async () => {
+    it("TC-08: tracks browser clients alongside viewports and auto-reclaims detached dirty sessions via Layer 0 idle_timeout negotiation", async () => {
       const stateDir = await makeTempDir();
       const clearedRunIds: string[] = [];
       const managed = makeManagedApp({ outputCid: FAKE_INPUT_CID });
-      const downstream = makeModernDownstreamClient({
-        onCall: (name) => {
-          if (name === "session_suspend" || name === "close") {
-            managed.finish({ outputCid: FAKE_INPUT_CID, exitCode: 0 });
-          }
-          return {
-            content: [{ type: "text", text: "suspended" }],
-            structuredContent: {
-              status: "closed",
-              bundleCid: FAKE_INPUT_CID,
-              revision: 1,
-            },
-          };
-        },
-      });
+      const downstream = makeModernDownstreamClient();
 
       const registry = new SessionRegistry({
         stateDir,
@@ -499,36 +510,26 @@ describe(
         "detached",
       );
 
-      // Wait for idle timeout to trigger passive suspend
+      // Wait for idle timeout to trigger Layer 0 graceful shutdown negotiation
       await new Promise((resolve) => setTimeout(resolve, 180));
 
       const finalSnapshot = registry.getSessionBrowserSnapshot(sessionId);
       expect(finalSnapshot?.status).toBe("finished");
       expect(finalSnapshot?.reason?.code).toBe("idle_timeout");
-      expect(downstream.calls.map((c) => c.name)).toEqual(["session_suspend"]);
-      // Passive suspend must NOT clear the saved draft!
+      expect(managed.shutdownRequests.map((r) => r.reason)).toEqual([
+        "idle_timeout",
+      ]);
+      // Host MUST NOT invoke downstream session_suspend or any App business tool.
+      expect(downstream.calls).toEqual([]);
+      // Host MUST NOT blindly clear drafts!
       expect(clearedRunIds).toEqual([]);
     });
 
-    it("TC-09: daemon shutdown suspends dirty open sessions before process teardown", async () => {
+    it("TC-09: daemon shutdown negotiates daemon_shutdown via Layer 0 without calling session_suspend or clearing drafts", async () => {
       const stateDir = await makeTempDir();
       const clearedRunIds: string[] = [];
       const managed = makeManagedApp({ outputCid: FAKE_INPUT_CID });
-      const downstream = makeModernDownstreamClient({
-        onCall: (name) => {
-          if (name === "session_suspend") {
-            managed.finish({ outputCid: FAKE_INPUT_CID, exitCode: 0 });
-          }
-          return {
-            content: [{ type: "text", text: "suspended" }],
-            structuredContent: {
-              status: "closed",
-              bundleCid: FAKE_INPUT_CID,
-              revision: 2,
-            },
-          };
-        },
-      });
+      const downstream = makeModernDownstreamClient();
 
       const registry = new SessionRegistry({
         stateDir,
@@ -552,29 +553,18 @@ describe(
       });
 
       await registry.shutdown();
-      expect(downstream.calls.map((c) => c.name)).toEqual(["session_suspend"]);
+      expect(managed.shutdownRequests.map((r) => r.reason)).toEqual([
+        "daemon_shutdown",
+      ]);
+      expect(downstream.calls).toEqual([]);
       expect(clearedRunIds).toEqual([]);
     });
 
-    it("TC-10: unified graceful closeSession submits confirmedCid without requiring save: boolean and cleans up drafts", async () => {
+    it("TC-10: unified graceful closeSession negotiates user_close via Layer 0 and returns SessionCloseResult with negotiation without clearing drafts", async () => {
       const stateDir = await makeTempDir();
       const clearedRunIds: string[] = [];
       const managed = makeManagedApp({ outputCid: FAKE_SAVED_CID });
-      const downstream = makeModernDownstreamClient({
-        onCall: (name) => {
-          if (name === "close") {
-            managed.finish({ outputCid: FAKE_SAVED_CID, exitCode: 0 });
-          }
-          return {
-            content: [{ type: "text", text: "closed" }],
-            structuredContent: {
-              status: "closed",
-              bundleCid: FAKE_SAVED_CID,
-              revision: 3,
-            },
-          };
-        },
-      });
+      const downstream = makeModernDownstreamClient();
 
       const registry = new SessionRegistry({
         stateDir,
@@ -613,12 +603,25 @@ describe(
         status: "finished",
         saved: true,
         outputCid: FAKE_SAVED_CID,
+        negotiation: {
+          outcome: "exited_gracefully",
+          decision: "accepted",
+          appReason: null,
+          appCode: null,
+          timeoutPhase: null,
+          usedLegacyFallback: false,
+          exitCode: 0,
+          signal: null,
+        },
       });
-      expect(downstream.calls.map((c) => c.name)).toEqual(["close"]);
-      expect(clearedRunIds).toEqual(["run-close-1"]);
+      expect(managed.shutdownRequests.map((r) => r.reason)).toEqual([
+        "user_close",
+      ]);
+      expect(downstream.calls).toEqual([]);
+      expect(clearedRunIds).toEqual([]);
     });
 
-    it("TC-11: Browser Host renders Close Session + Draft Banner and protects POST /ui/sessions/:id/close", async () => {
+    it("TC-11: Browser Host renders unified Close Session + Draft Banner without close-save-btn and protects POST /ui/sessions/:id/close", async () => {
       const html = renderBrowserHostHtml({
         sessionId: "s1",
         nonce: "test-nonce",
@@ -640,9 +643,8 @@ describe(
       });
       expect(html).toContain('id="close-session-btn"');
       expect(html).toContain("Close Session");
-      expect(html).toContain('id="close-save-btn"');
-      expect(html).toContain('id="close-discard-btn"');
-      expect(html).toContain('id="close-cancel-btn"');
+      expect(html).not.toContain('id="close-save-btn"');
+      expect(html).not.toContain('id="close-discard-btn"');
       expect(html).toContain('id="draft-banner"');
       expect(html).toContain('id="restore-draft-btn"');
       expect(html).toContain('id="discard-draft-btn"');
@@ -652,21 +654,7 @@ describe(
       const stateDir = await makeTempDir();
       const clearedRunIds: string[] = [];
       const managed = makeManagedApp({ outputCid: FAKE_INPUT_CID });
-      const downstream = makeModernDownstreamClient({
-        onCall: (name) => {
-          if (name === "close") {
-            managed.finish({ outputCid: FAKE_INPUT_CID, exitCode: 0 });
-          }
-          return {
-            content: [{ type: "text", text: "closed" }],
-            structuredContent: {
-              status: "closed",
-              bundleCid: FAKE_INPUT_CID,
-              revision: 0,
-            },
-          };
-        },
-      });
+      const downstream = makeModernDownstreamClient();
 
       const registry = new SessionRegistry({
         stateDir,
@@ -726,7 +714,7 @@ describe(
       );
       expect(unauthRes.status).toBe(401);
 
-      // 3. Valid POST -> 200 graceful close
+      // 3. Valid POST -> 200 graceful close with negotiation metadata
       const okRes = await fetch(`${baseUrl}/ui/sessions/${sessionId}/close`, {
         method: "POST",
         headers: {
@@ -740,22 +728,54 @@ describe(
         status: string;
         saved: boolean;
         outputCid: string | null;
+        negotiation: { outcome: string; decision: string };
       };
-      expect(body).toEqual({
+      expect(body).toMatchObject({
         sessionId,
         status: "finished",
         saved: false,
         outputCid: FAKE_INPUT_CID,
+        negotiation: {
+          outcome: "exited_gracefully",
+          decision: "accepted",
+        },
       });
-      expect(downstream.calls.map((c) => c.name)).toEqual(["close"]);
+      expect(managed.shutdownRequests.map((r) => r.reason)).toEqual([
+        "user_close",
+      ]);
+      expect(downstream.calls).toEqual([]);
     });
 
-    it("TC-12: auto-reclaims never-attached open sessions (no browser SSE or viewport) after callTool dirty edit + idleTimeoutMs and persists local symmetric draft", async () => {
+    it("TC-12: auto-reclaims never-attached open sessions (no browser SSE or viewport) after callTool dirty edit + idleTimeoutMs via Layer 0 negotiation and preserves local draft", async () => {
       const baseDir = await makeTempDir();
       const stateDir = join(baseDir, "state");
       const state = new State(stateDir);
       const clearedRunIds: string[] = [];
-      const managed = makeManagedApp({ outputCid: FAKE_INPUT_CID });
+      const managed = makeManagedApp({
+        outputCid: FAKE_INPUT_CID,
+        onShutdownRequest: (params) => {
+          // App autonomously persists its own local symmetric draft inside onShutdownRequest
+          state.upsertOpenDraft({
+            targetKey: "uri:ipab://local:docs/note",
+            draftPath: ".ipab/drafts/swarms/local/docs/note",
+            targetUri: "ipab://local/docs/note",
+            appCid: FAKE_APP_CID,
+            baseCid: FAKE_INPUT_CID,
+            draftCid: FAKE_DRAFT_CID,
+            revision: 1,
+            updatedAt: new Date().toISOString(),
+          });
+          queueMicrotask(() => {
+            managed.finish({ outputCid: FAKE_INPUT_CID, exitCode: 0 });
+          });
+          return {
+            version: 1,
+            kind: "lifecycle.shutdown.response",
+            requestId: params.requestId,
+            decision: "accepted",
+          };
+        },
+      });
       let registry!: SessionRegistry;
 
       const downstream = makeModernDownstreamClient({
@@ -787,27 +807,6 @@ describe(
               structuredContent: {
                 revision: 1,
                 dirty: true,
-              },
-            };
-          }
-          if (name === "session_suspend") {
-            state.upsertOpenDraft({
-              targetKey: "uri:ipab://local:docs/note",
-              draftPath: ".ipab/drafts/swarms/local/docs/note",
-              targetUri: "ipab://local/docs/note",
-              appCid: FAKE_APP_CID,
-              baseCid: FAKE_INPUT_CID,
-              draftCid: FAKE_DRAFT_CID,
-              revision: 1,
-              updatedAt: new Date().toISOString(),
-            });
-            managed.finish({ outputCid: FAKE_INPUT_CID, exitCode: 0 });
-            return {
-              content: [{ type: "text", text: "suspended" }],
-              structuredContent: {
-                status: "closed",
-                bundleCid: FAKE_INPUT_CID,
-                revision: 1,
               },
             };
           }
@@ -847,7 +846,7 @@ describe(
         );
         expect(registry.getSessionBrowserSnapshot(sessionId)?.dirty).toBe(true);
 
-        // Wait past idleTimeoutMs with no further activity -> passive suspend & local draft persisted
+        // Wait past idleTimeoutMs with no further activity -> Layer 0 idle_timeout negotiation & draft preserved
         const exitResult = await Promise.race([
           registry.waitForSessionExit(sessionId),
           new Promise<never>((_, reject) => {
@@ -861,9 +860,9 @@ describe(
         const finalSnapshot = registry.getSessionBrowserSnapshot(sessionId);
         expect(finalSnapshot?.status).toBe("finished");
         expect(finalSnapshot?.reason?.code).toBe("idle_timeout");
-        expect(downstream.calls.map((c) => c.name)).toEqual([
-          "edit",
-          "session_suspend",
+        expect(downstream.calls.map((c) => c.name)).toEqual(["edit"]);
+        expect(managed.shutdownRequests.map((r) => r.reason)).toEqual([
+          "idle_timeout",
         ]);
         expect(clearedRunIds).toEqual([]);
 
@@ -908,17 +907,6 @@ describe(
               changedFromInput: true,
             });
             return { content: [{ type: "text", text: "edited" }] };
-          }
-          if (name === "session_suspend") {
-            managed.finish({ outputCid: FAKE_INPUT_CID, exitCode: 0 });
-            return {
-              content: [{ type: "text", text: "suspended" }],
-              structuredContent: {
-                status: "closed",
-                bundleCid: FAKE_INPUT_CID,
-                revision: 1,
-              },
-            };
           }
           return { content: [{ type: "text", text: "ok" }] };
         },
@@ -966,36 +954,22 @@ describe(
       expect(registry.getSessionBrowserSnapshot(sessionId)?.reason?.code).toBe(
         "idle_timeout",
       );
-      expect(downstream.calls.map((c) => c.name)).toEqual([
-        "edit",
-        "session_suspend",
+      expect(downstream.calls.map((c) => c.name)).toEqual(["edit"]);
+      expect(managed.shutdownRequests.map((r) => r.reason)).toEqual([
+        "idle_timeout",
       ]);
       expect(clearedRunIds).toEqual([]);
     });
 
-    it("covers daemon_shutdown close, clean/cancel suspend fallback, publishTarget error revert, and CLI-origin close guards", async () => {
+    it("covers daemon_shutdown close, publishTarget conflict preservation, deprecated save: true validation, and CLI-origin negotiation guards", async () => {
       const workDir = await mkdtemp(join(tmpdir(), "ipab-close-variants-"));
       tempDirs.push(workDir);
       const stateDir = join(workDir, "state");
       await mkdir(stateDir, { recursive: true });
 
-      // 1. Clean session with daemon_shutdown -> invokes "close" (not session_suspend)
+      // 1. Clean session with daemon_shutdown -> negotiates via Layer 0 requestShutdown (zero App tool calls)
       let activeManaged = makeManagedApp({ outputCid: FAKE_INPUT_CID });
-      let activeClient = makeModernDownstreamClient({
-        onCall: (name) => {
-          if (name === "close") {
-            activeManaged.finish({ outputCid: FAKE_INPUT_CID });
-            return {
-              content: [{ type: "text", text: "closed" }],
-              structuredContent: {
-                status: "closed",
-                bundleCid: FAKE_INPUT_CID,
-              },
-            };
-          }
-          return { content: [{ type: "text", text: "ok" }] };
-        },
-      });
+      let activeClient = makeModernDownstreamClient();
       let failPublish = false;
       const baseHost = makeFakeRunHost([], "run-close-variants");
       const runHost: SessionRunHost = {
@@ -1029,25 +1003,15 @@ describe(
         reason: "daemon_shutdown",
       });
       expect(r1.status).toBe("finished");
-      expect(activeClient.calls.map((c) => c.name)).toEqual(["close"]);
+      expect(r1.negotiation.outcome).toBe("exited_gracefully");
+      expect(activeManaged.shutdownRequests.map((r) => r.reason)).toEqual([
+        "daemon_shutdown",
+      ]);
+      expect(activeClient.calls).toEqual([]);
 
-      // 2. Dirty session with publishTarget failure reverts status to detached
+      // 2. publishTarget failure after graceful exit preserves outputCid and leaves status finished (never stuck closing)
       activeManaged = makeManagedApp({ outputCid: FAKE_SAVED_CID });
-      activeClient = makeModernDownstreamClient({
-        onCall: (name) => {
-          if (name === "close") {
-            activeManaged.finish({ outputCid: FAKE_SAVED_CID });
-            return {
-              content: [{ type: "text", text: "closed" }],
-              structuredContent: {
-                status: "closed",
-                bundleCid: FAKE_SAVED_CID,
-              },
-            };
-          }
-          return { content: [{ type: "text", text: "ok" }] };
-        },
-      });
+      activeClient = makeModernDownstreamClient();
       failPublish = true;
       const s2 = await reg.openSession({
         target: "ipab://local/notes/variant",
@@ -1060,11 +1024,11 @@ describe(
           publishTarget: "ipab://local/notes/variant",
         }),
       ).rejects.toThrow("publish-conflict");
-      expect(reg.getSessionBrowserSnapshot(s2.session.sessionId)?.status).toBe(
-        "detached",
-      );
+      const s2Snap = reg.getSessionBrowserSnapshot(s2.session.sessionId);
+      expect(s2Snap?.status).toBe("finished");
+      expect(s2Snap?.outputCid).toBe(FAKE_SAVED_CID);
 
-      // 3. CLI-origin session close: unconfirmed timeout -> SESSION_CLOSE_UNCONFIRMED
+      // 3. Deprecated save: true on closeSession is rejected with VALIDATION_ERROR
       const cliSession = await reg.registerCliSession({
         mode: "open",
         appCid: FAKE_APP_CID,
@@ -1075,28 +1039,18 @@ describe(
           sessionId: cliSession.sessionId,
           save: true,
         }),
-      ).rejects.toMatchObject({ code: "SESSION_CLOSE_UNCONFIRMED" });
+      ).rejects.toMatchObject({ code: "VALIDATION_ERROR" });
 
-      // 4. CLI-origin session close with save=true exiting without saved output -> SESSION_SAVE_UNCONFIRMED
-      const cliSession2 = await reg.registerCliSession({
-        mode: "open",
-        appCid: FAKE_APP_CID,
-        bundleCid: FAKE_INPUT_CID,
+      // 4. Legacy CLI-origin session without shutdown-negotiation capability returns structured rejection
+      const legacyCliRes = await reg.closeSession({
+        sessionId: cliSession.sessionId,
       });
-      const closing2 = expect(
-        reg.closeSession({
-          sessionId: cliSession2.sessionId,
-          save: true,
-        }),
-      ).rejects.toMatchObject({
-        code: "SESSION_SAVE_UNCONFIRMED",
+      expect(legacyCliRes.negotiation).toMatchObject({
+        outcome: "rejected",
+        decision: "unhandled",
+        appCode: "LEGACY_CLI_UNSUPPORTED",
+        usedLegacyFallback: true,
       });
-      await new Promise((r) => setTimeout(r, 15));
-      await reg.unregisterCliSession(cliSession2.sessionId, {
-        saved: false,
-        outputCid: null,
-      });
-      await closing2;
 
       // 5. IPAB_SESSION_IDLE_TIMEOUT_MS env parsing & browser client attach/detach/touch
       const origEnv = process.env.IPAB_SESSION_IDLE_TIMEOUT_MS;
@@ -1121,35 +1075,14 @@ describe(
       reg.touchSessionActivity("missing-session");
 
       activeManaged = makeManagedApp({ outputCid: FAKE_INPUT_CID });
-      activeClient = makeModernDownstreamClient({
-        onCall: (name) => {
-          if (name === "cancel") {
-            activeManaged.finish({ outputCid: null });
-          }
-          return { content: [{ type: "text", text: "ok" }] };
-        },
-      });
-      // Replace tools with only "cancel" (no close, no session_suspend) to exercise cancel fallback
-      const cancelOnlyClient = {
-        ...activeClient.client,
-        listTools: () =>
-          Promise.resolve({
-            tools: [
-              {
-                name: "cancel",
-                description: "Cancel legacy session",
-                inputSchema: { type: "object" as const, properties: {} },
-              },
-            ],
-          }),
-      };
+      activeClient = makeModernDownstreamClient();
       const regCancel = new SessionRegistry({
         stateDir,
         runHost: makeFakeRunHost([], "run-cancel-only"),
         graceMs: 120,
         resolveTarget: (x) => Promise.resolve(x),
         startManagedApp: () => activeManaged.app,
-        createDownstreamClient: () => Promise.resolve(cancelOnlyClient),
+        createDownstreamClient: () => Promise.resolve(activeClient.client),
       });
       const sc = await regCancel.openSession({
         target: FAKE_INPUT_CID,
@@ -1219,15 +1152,19 @@ describe(
         }),
       ).toBe(false);
 
-      // Close with idle_timeout on cancel-only app invokes cancel fallback
+      // Close with idle_timeout negotiates via Layer 0 requestShutdown
       const cancelRes = await regCancel.closeSession({
         sessionId: sid,
         reason: "idle_timeout",
       });
       expect(cancelRes.status).toBe("finished");
+      expect(cancelRes.negotiation.outcome).toBe("exited_gracefully");
+      expect(activeManaged.shutdownRequests.map((r) => r.reason)).toEqual([
+        "idle_timeout",
+      ]);
       await regCancel.shutdown();
 
-      // Legacy save: true unconfirmed exit variants (failed, interrupted, missing outputCid)
+      // Abnormal exit variants during graceful shutdown report exited_abnormally
       for (const variant of [
         {
           code: 1,
@@ -1244,13 +1181,6 @@ describe(
           cancelled: false,
         },
         {
-          code: 0,
-          signal: null,
-          exitCode: 0,
-          outputCid: null,
-          cancelled: false,
-        },
-        {
           code: 1,
           signal: null,
           exitCode: 1,
@@ -1258,11 +1188,11 @@ describe(
           cancelled: true,
         },
       ]) {
-        let resolveLegacyExit!: (exit: typeof variant) => void;
-        const legacyExited = new Promise<typeof variant>((r) => {
-          resolveLegacyExit = r;
+        let resolveAbnormalExit!: (exit: typeof variant) => void;
+        const abnormalExited = new Promise<typeof variant>((r) => {
+          resolveAbnormalExit = r;
         });
-        const legacyApp: ManagedDaemonApp = {
+        const abnormalApp: ManagedDaemonApp = {
           pid: 424243,
           ready: Promise.resolve({
             protocol: "ipab-open-v1",
@@ -1276,63 +1206,48 @@ describe(
               },
             },
           }),
-          exited: legacyExited,
+          exited: abnormalExited,
+          requestShutdown: (params) => {
+            queueMicrotask(() => {
+              resolveAbnormalExit(variant);
+            });
+            return Promise.resolve({
+              version: 1,
+              kind: "lifecycle.shutdown.response",
+              requestId: params.requestId,
+              decision: "accepted",
+            });
+          },
           close: () => {
-            resolveLegacyExit(variant);
+            resolveAbnormalExit(variant);
             return Promise.resolve();
           },
           kill: () => {
-            resolveLegacyExit(variant);
+            resolveAbnormalExit(variant);
             return Promise.resolve();
           },
         };
-        const legacyClient = {
-          ...activeClient.client,
-          listTools: () =>
-            Promise.resolve({
-              tools: [
-                {
-                  name: "finish",
-                  description: "Legacy finish",
-                  inputSchema: { type: "object" as const, properties: {} },
-                },
-                {
-                  name: "cancel",
-                  description: "Legacy cancel",
-                  inputSchema: { type: "object" as const, properties: {} },
-                },
-              ],
-            }),
-          callTool: () => {
-            resolveLegacyExit(variant);
-            return Promise.resolve({
-              content: [{ type: "text" as const, text: "done" }],
-            });
-          },
-        };
-        const regLegacy = new SessionRegistry({
+        const regAbnormal = new SessionRegistry({
           stateDir,
-          runHost: makeFakeRunHost([], "run-legacy-unconfirmed"),
+          runHost: makeFakeRunHost([], "run-abnormal-exit"),
           graceMs: 120,
           resolveTarget: (x) => Promise.resolve(x),
-          startManagedApp: () => legacyApp,
-          createDownstreamClient: () => Promise.resolve(legacyClient),
+          startManagedApp: () => abnormalApp,
+          createDownstreamClient: () => Promise.resolve(activeClient.client),
         });
-        const sl = await regLegacy.openSession({
+        const sl = await regAbnormal.openSession({
           target: FAKE_INPUT_CID,
           swarm: "local",
           openBrowser: false,
         });
-        await expect(
-          regLegacy.closeSession({
-            sessionId: sl.session.sessionId,
-            save: true,
-          }),
-        ).rejects.toMatchObject({ code: "SESSION_SAVE_UNCONFIRMED" });
-        await regLegacy.shutdown();
+        const abnRes = await regAbnormal.closeSession({
+          sessionId: sl.session.sessionId,
+        });
+        expect(abnRes.negotiation.outcome).toBe("exited_abnormally");
+        await regAbnormal.shutdown();
       }
 
-      // CLI-origin session with downstream close tool exits cleanly when unregistered
+      // Modern CLI-origin session negotiates via heartbeat shutdownAck + unregister without calling App tools
       let cliCloseToolCalled = false;
       const cliDownstream = {
         ...activeClient.client,
@@ -1354,17 +1269,29 @@ describe(
         appCid: FAKE_APP_CID,
         bundleCid: FAKE_INPUT_CID,
         mcpUrl: "http://127.0.0.1:0/mcp",
+        capabilities: ["shutdown-negotiation"],
       });
       await regCli.inspectSession(cliSess.sessionId);
       const cliClosing = regCli.closeSession({ sessionId: cliSess.sessionId });
       await new Promise((r) => setTimeout(r, 15));
+      const cliHb = await regCli.heartbeatCliSession(cliSess.sessionId);
+      expect(cliHb.closeRequest?.requestId).toBeTypeOf("string");
+      await regCli.heartbeatCliSession(cliSess.sessionId, {
+        shutdownAck: {
+          requestId: cliHb.closeRequest!.requestId,
+          decision: "accepted",
+        },
+      });
       await regCli.unregisterCliSession(cliSess.sessionId, {
         saved: true,
         outputCid: FAKE_SAVED_CID,
+        exitCode: 0,
       });
       const cliClosed = await cliClosing;
-      expect(cliCloseToolCalled).toBe(true);
+      expect(cliCloseToolCalled).toBe(false);
+      expect(cliClosed.status).toBe("finished");
       expect(cliClosed.outputCid).toBe(FAKE_SAVED_CID);
+      expect(cliClosed.negotiation.outcome).toBe("exited_gracefully");
       await regCli.shutdown();
 
       // 6. createContext saveOpenDraft/getOpenDraft/clearOpenDraft validation & malformed-response guards

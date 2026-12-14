@@ -102,6 +102,23 @@ function createMockOpenAppFixture(options?: {
       pid: 90_000 + launches.length,
       ready,
       exited,
+      requestShutdown(params) {
+        queueMicrotask(() => {
+          resolveExit({
+            code: 0,
+            signal: null,
+            exitCode: 0,
+            cancelled: false,
+            outputCid: prepared.targetCid ?? null,
+          });
+        });
+        return Promise.resolve({
+          version: 1,
+          kind: "lifecycle.shutdown.response",
+          requestId: params.requestId,
+          decision: "accepted",
+        });
+      },
       async close() {
         resolveExit({
           code: 0,

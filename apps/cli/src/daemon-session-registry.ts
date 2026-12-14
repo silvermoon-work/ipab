@@ -953,6 +953,19 @@ function isGracefulManagedExit(exit: ManagedDaemonAppExit): boolean {
   );
 }
 
+function isCleanCancelledManagedExit(exit: ManagedDaemonAppExit): boolean {
+  return (
+    exit.cancelled &&
+    exit.code === 0 &&
+    !exit.signal &&
+    (exit.exitCode === 0 || exit.exitCode === 130)
+  );
+}
+
+function isCleanManagedExit(exit: ManagedDaemonAppExit): boolean {
+  return isGracefulManagedExit(exit) || isCleanCancelledManagedExit(exit);
+}
+
 function effectiveManagedExitCode(exit: ManagedDaemonAppExit): number | null {
   return exit.code === 0 && exit.exitCode !== 0 ? exit.exitCode : exit.code;
 }
@@ -4855,6 +4868,9 @@ export class SessionRegistry implements EmbedRegistryHost {
   ): Promise<SessionSummary> {
     const session = this.requireSession(sessionId);
     if (isSessionTerminal(session.status)) {
+      if (session.origin !== "cli") {
+        return this.toSummary(session);
+      }
       let updated = false;
       const existing = session.cliUnregisterOutcome;
       const nextExitCode =
@@ -5573,14 +5589,28 @@ export class SessionRegistry implements EmbedRegistryHost {
       );
       session.dirty = false;
     } else if (exit.cancelled) {
-      this.setStatus(
-        session,
-        "interrupted",
-        "user_cancelled",
-        "app_exit",
-        exit.error ?? "Session cancelled.",
-        exit,
-      );
+      if (isCleanCancelledManagedExit(exit)) {
+        const closeReason = options?.closeReason;
+        const reasonCode: SessionStatusReason["code"] = closeReason
+          ? this.mapShutdownReasonToStatusCode(closeReason)
+          : "user_cancelled";
+        const source: SessionStatusReason["source"] = closeReason
+          ? "daemon"
+          : "app_exit";
+        this.setStatus(session, "finished", reasonCode, source, null, {
+          code: 0,
+          signal: null,
+        });
+      } else {
+        this.setStatus(
+          session,
+          "interrupted",
+          "user_cancelled",
+          "app_exit",
+          exit.error ?? "Session cancelled.",
+          exit,
+        );
+      }
       session.saved = false;
       session.outputCid = null;
     } else if (isExternalInterruption(exit.code, exit.signal)) {
@@ -5609,7 +5639,10 @@ export class SessionRegistry implements EmbedRegistryHost {
       session.outputCid = null;
     }
 
-    session.exitCode = exit.exitCode;
+    session.exitCode =
+      !session.killedByUser && isCleanCancelledManagedExit(exit)
+        ? 0
+        : exit.exitCode;
     session.updatedAt = new Date().toISOString();
     void this.persist();
     this.emitSessionState(session);
@@ -5838,7 +5871,7 @@ export class SessionRegistry implements EmbedRegistryHost {
         const graceful =
           !session.killedByUser &&
           statusAfterStartup === "finished" &&
-          (!settled || isGracefulManagedExit(settled));
+          (!settled || isCleanManagedExit(settled));
         const published = graceful
           ? await this.publishSessionOutputIfRequested(
               session,
@@ -5983,7 +6016,7 @@ export class SessionRegistry implements EmbedRegistryHost {
     ): Promise<SessionCloseResult> => {
       session.settledExit = exit;
       this.applyManagedAppExit(session, exit, { closeReason: reason });
-      const graceful = !session.killedByUser && isGracefulManagedExit(exit);
+      const graceful = !session.killedByUser && isCleanManagedExit(exit);
       const published = graceful
         ? await this.publishSessionOutputIfRequested(
             session,
@@ -6002,7 +6035,7 @@ export class SessionRegistry implements EmbedRegistryHost {
           appCode: meta.appCode,
           timeoutPhase: null,
           usedLegacyFallback: meta.usedLegacyFallback,
-          exitCode: effectiveManagedExitCode(exit),
+          exitCode: graceful ? 0 : effectiveManagedExitCode(exit),
           signal: exit.signal,
         },
         ...(published ? { published } : {}),
@@ -6152,7 +6185,7 @@ export class SessionRegistry implements EmbedRegistryHost {
 
               if (p1.kind === "exit") {
                 return finalizeDaemonExit(p1.exit, {
-                  decision: isGracefulManagedExit(p1.exit)
+                  decision: isCleanManagedExit(p1.exit)
                     ? "accepted"
                     : "no_response",
                   appReason: null,
@@ -6166,7 +6199,7 @@ export class SessionRegistry implements EmbedRegistryHost {
                 const lateExit = getSettledExit();
                 if (lateExit) {
                   return finalizeDaemonExit(lateExit, {
-                    decision: isGracefulManagedExit(lateExit)
+                    decision: isCleanManagedExit(lateExit)
                       ? "accepted"
                       : "no_response",
                     appReason: null,
@@ -6211,7 +6244,7 @@ export class SessionRegistry implements EmbedRegistryHost {
                 if (settleTimer) clearTimeout(settleTimer);
                 if (quickExit) {
                   return finalizeDaemonExit(quickExit, {
-                    decision: isGracefulManagedExit(quickExit)
+                    decision: isCleanManagedExit(quickExit)
                       ? "accepted"
                       : "no_response",
                     appReason: null,

@@ -4,7 +4,10 @@ import {
   hasAppContext,
   hasOpenExtension,
   hasRawBlockExtension,
+  hasShutdownNegotiation,
+  IPAB_SHUTDOWN_NEGOTIATION_CAPABILITY,
   IpabAbiError,
+  registerShutdownHandler,
   requireOpenExtension,
   requireRawBlockExtension,
 } from "../src/index.js";
@@ -195,6 +198,31 @@ describe(
       expect(legacy.readBlock).toHaveBeenCalledWith(sampleCid, {
         maxBytes: 1024,
       });
+    });
+
+    it("does not expose shutdown-negotiation on ABI 0 adapted contexts", () => {
+      const strayOnShutdown = vi.fn();
+      setGlobalIpab({
+        appCid: sampleCid,
+        readFile: vi.fn(),
+        onShutdownRequest: strayOnShutdown,
+      });
+
+      const adapted = getAppContext();
+      expect(adapted.abiVersion).toBe(0);
+      expect(
+        adapted.capabilities.has(IPAB_SHUTDOWN_NEGOTIATION_CAPABILITY),
+      ).toBe(false);
+      expect(hasShutdownNegotiation(adapted)).toBe(false);
+
+      const dispose = registerShutdownHandler(adapted, () => ({
+        accepted: true,
+      }));
+      expect(strayOnShutdown).not.toHaveBeenCalled();
+      expect(() => {
+        dispose();
+        dispose();
+      }).not.toThrow();
     });
   },
 );

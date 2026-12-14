@@ -1,6 +1,10 @@
 import { describe, expect, it, vi } from "vitest";
 import {
   IPAB_CHANNEL_DEFAULT_MAX_FRAME_BYTES,
+  IPAB_SHUTDOWN_CODE_MAX_CHARS,
+  IPAB_SHUTDOWN_GRACE_MAX_MS,
+  IPAB_SHUTDOWN_GRACE_MIN_MS,
+  IPAB_SHUTDOWN_REASON_MAX_CHARS,
   IpabAbiError,
   readBoundedStream,
 } from "../src/index.js";
@@ -8,11 +12,19 @@ import {
   IPAB_CHANNEL_MAX_IN_FLIGHT,
   IPAB_CHANNEL_NAME_PATTERN,
   IPAB_CHANNEL_PRE_LISTENER_BUFFER,
+  IPAB_SHUTDOWN_CODE_PATTERN,
+  IPAB_SHUTDOWN_REQUEST_ID_MAX_CHARS,
   isChannelCloseFrame,
   isChannelMessageFrame,
   isIpabAbiErrorCode,
   isReservedIpabChannel,
+  isShutdownCancelFrame,
+  isShutdownRequestFrame,
+  isShutdownRequestReason,
+  isShutdownResponseFrame,
   isValidChannelName,
+  sanitizeShutdownCode,
+  sanitizeShutdownReason,
   validateChannelPayload,
 } from "../src/protocol.js";
 
@@ -327,3 +339,251 @@ describe("TC-04: @ipab/app-sdk/protocol utilities", { tags: ["unit"] }, () => {
     }
   });
 });
+
+describe(
+  "TC-01: shutdown negotiation protocol frames, guards, and sanitizers",
+  { tags: ["unit"] },
+  () => {
+    it("exports authoritative shutdown boundary constants", () => {
+      expect(IPAB_SHUTDOWN_REASON_MAX_CHARS).toBe(1024);
+      expect(IPAB_SHUTDOWN_CODE_MAX_CHARS).toBe(64);
+      expect(IPAB_SHUTDOWN_GRACE_MIN_MS).toBe(500);
+      expect(IPAB_SHUTDOWN_GRACE_MAX_MS).toBe(30_000);
+      expect(IPAB_SHUTDOWN_REQUEST_ID_MAX_CHARS).toBe(128);
+      expect(IPAB_SHUTDOWN_CODE_PATTERN).toBeInstanceOf(RegExp);
+    });
+
+    it("accepts all valid ShutdownRequestFrame variants and rejects invalid samples", () => {
+      const reasons = [
+        "user_close",
+        "idle_timeout",
+        "daemon_shutdown",
+        "embed_parent_cleanup",
+        "host_cancel",
+      ] as const;
+
+      for (const reason of reasons) {
+        expect(isShutdownRequestReason(reason)).toBe(true);
+        const minGraceFrame = {
+          version: 1,
+          kind: "lifecycle.shutdown.request",
+          requestId: "req-1",
+          reason,
+          graceMs: 500,
+          requestedAt: "2026-12-14T00:00:00.000Z",
+        };
+        const maxGraceFrame = {
+          version: 1,
+          kind: "lifecycle.shutdown.request",
+          requestId: "r".repeat(128),
+          reason,
+          graceMs: 30_000,
+          requestedAt: "2026-12-14T00:00:00.000Z",
+        };
+        expect(isShutdownRequestFrame(minGraceFrame)).toBe(true);
+        expect(isShutdownRequestFrame(maxGraceFrame)).toBe(true);
+        expect(isShutdownCancelFrame(minGraceFrame)).toBe(false);
+        expect(isShutdownResponseFrame(minGraceFrame)).toBe(false);
+        expect(isChannelMessageFrame(minGraceFrame)).toBe(false);
+        expect(isChannelCloseFrame(minGraceFrame)).toBe(false);
+      }
+
+      expect(isShutdownRequestReason("force_save")).toBe(false);
+      expect(isShutdownRequestReason(42)).toBe(false);
+
+      const base = {
+        version: 1,
+        kind: "lifecycle.shutdown.request",
+        requestId: "req-1",
+        reason: "user_close",
+        graceMs: 5_000,
+        requestedAt: "2026-12-14T00:00:00.000Z",
+      };
+
+      const invalidRequests: unknown[] = [
+        null,
+        undefined,
+        "frame",
+        [],
+        new Date(),
+        { ...base, version: 2 },
+        { ...base, version: "1" },
+        { ...base, kind: "lifecycle.shutdown.cancel" },
+        { ...base, requestId: "" },
+        { ...base, requestId: "   " },
+        { ...base, requestId: "x".repeat(129) },
+        { ...base, requestId: 123 },
+        { ...base, reason: "force_save" },
+        { ...base, reason: "" },
+        { ...base, graceMs: 499 },
+        { ...base, graceMs: 30_001 },
+        { ...base, graceMs: Number.NaN },
+        { ...base, graceMs: Number.POSITIVE_INFINITY },
+        { ...base, graceMs: 1000.5 },
+        { ...base, graceMs: -1 },
+        { ...base, graceMs: "500" },
+        { ...base, requestedAt: "" },
+        { ...base, requestedAt: "   " },
+        { ...base, requestedAt: 1700000000000 },
+        { version: 1, id: 1, operation: "get", args: {} },
+      ];
+
+      for (const sample of invalidRequests) {
+        expect(isShutdownRequestFrame(sample)).toBe(false);
+      }
+    });
+
+    it("accepts valid ShutdownCancelFrame and rejects invalid samples", () => {
+      const validFrames = [
+        {
+          version: 1,
+          kind: "lifecycle.shutdown.cancel",
+          requestId: "req-1",
+        },
+        {
+          version: 1,
+          kind: "lifecycle.shutdown.cancel",
+          requestId: "a".repeat(128),
+        },
+      ];
+
+      for (const frame of validFrames) {
+        expect(isShutdownCancelFrame(frame)).toBe(true);
+        expect(isShutdownRequestFrame(frame)).toBe(false);
+        expect(isShutdownResponseFrame(frame)).toBe(false);
+        expect(isChannelMessageFrame(frame)).toBe(false);
+        expect(isChannelCloseFrame(frame)).toBe(false);
+      }
+
+      const invalidCancels: unknown[] = [
+        null,
+        undefined,
+        [],
+        { version: 2, kind: "lifecycle.shutdown.cancel", requestId: "req-1" },
+        { version: 1, kind: "lifecycle.shutdown.request", requestId: "req-1" },
+        { version: 1, kind: "lifecycle.shutdown.cancel", requestId: "" },
+        { version: 1, kind: "lifecycle.shutdown.cancel", requestId: "   " },
+        {
+          version: 1,
+          kind: "lifecycle.shutdown.cancel",
+          requestId: "x".repeat(129),
+        },
+        { version: 1, kind: "lifecycle.shutdown.cancel", requestId: 42 },
+      ];
+
+      for (const sample of invalidCancels) {
+        expect(isShutdownCancelFrame(sample)).toBe(false);
+      }
+    });
+
+    it("accepts valid ShutdownResponseFrame and rejects invalid samples", () => {
+      const validResponses = [
+        {
+          version: 1,
+          kind: "lifecycle.shutdown.response",
+          requestId: "req-1",
+          decision: "accepted",
+        },
+        {
+          version: 1,
+          kind: "lifecycle.shutdown.response",
+          requestId: "req-1",
+          decision: "accepted",
+          reason: "x".repeat(1024),
+          code: "DRAFT_SUSPENDED.v1-ok",
+        },
+        {
+          version: 1,
+          kind: "lifecycle.shutdown.response",
+          requestId: "req-1",
+          decision: "rejected",
+          reason: "Unsaved changes cannot be stashed.",
+          code: "A".repeat(64),
+        },
+        {
+          version: 1,
+          kind: "lifecycle.shutdown.response",
+          requestId: "req-1",
+          decision: "unhandled",
+        },
+      ];
+
+      for (const frame of validResponses) {
+        expect(isShutdownResponseFrame(frame)).toBe(true);
+        expect(isShutdownRequestFrame(frame)).toBe(false);
+        expect(isShutdownCancelFrame(frame)).toBe(false);
+        expect(isChannelMessageFrame(frame)).toBe(false);
+        expect(isChannelCloseFrame(frame)).toBe(false);
+      }
+
+      const base = {
+        version: 1,
+        kind: "lifecycle.shutdown.response",
+        requestId: "req-1",
+        decision: "rejected",
+      };
+
+      const invalidResponses: unknown[] = [
+        null,
+        undefined,
+        [],
+        { ...base, version: 2 },
+        { ...base, kind: "lifecycle.shutdown.request" },
+        { ...base, requestId: "" },
+        { ...base, requestId: "x".repeat(129) },
+        { ...base, decision: "unknown" },
+        { ...base, decision: 1 },
+        { ...base, reason: 123 },
+        { ...base, reason: "r".repeat(1025) },
+        { ...base, code: 123 },
+        { ...base, code: "" },
+        { ...base, code: "BAD CODE!" },
+        { ...base, code: "a/b" },
+        { ...base, code: "中文_CODE" },
+        { ...base, code: "c".repeat(65) },
+      ];
+
+      for (const sample of invalidResponses) {
+        expect(isShutdownResponseFrame(sample)).toBe(false);
+      }
+    });
+
+    it("sanitizes shutdown reason and code to strictly match protocol constraints", () => {
+      const longReason = `  ${"a".repeat(1200)}  `;
+      const sanitizedReason = sanitizeShutdownReason(longReason);
+      expect(sanitizedReason).toBe("a".repeat(1024));
+      expect(sanitizedReason?.length).toBe(IPAB_SHUTDOWN_REASON_MAX_CHARS);
+
+      expect(sanitizeShutdownReason("  saved draft  ")).toBe("saved draft");
+      expect(sanitizeShutdownReason("   ")).toBeUndefined();
+      expect(sanitizeShutdownReason("")).toBeUndefined();
+      expect(sanitizeShutdownReason(undefined)).toBeUndefined();
+      expect(sanitizeShutdownReason(42)).toBeUndefined();
+
+      const dirtyCode = `BAD CODE!/中文_${"x".repeat(80)}`;
+      const sanitizedCode = sanitizeShutdownCode(dirtyCode);
+      expect(sanitizedCode).toBe(`BADCODE_${"x".repeat(56)}`);
+      expect(sanitizedCode?.length).toBe(IPAB_SHUTDOWN_CODE_MAX_CHARS);
+      expect(IPAB_SHUTDOWN_CODE_PATTERN.test(sanitizedCode!)).toBe(true);
+
+      expect(sanitizeShutdownCode("DRAFT_SUSPENDED.v1-ok")).toBe(
+        "DRAFT_SUSPENDED.v1-ok",
+      );
+      expect(sanitizeShutdownCode("!!! / @@@")).toBeUndefined();
+      expect(sanitizeShutdownCode("")).toBeUndefined();
+      expect(sanitizeShutdownCode(undefined)).toBeUndefined();
+      expect(sanitizeShutdownCode(123)).toBeUndefined();
+
+      expect(
+        isShutdownResponseFrame({
+          version: 1,
+          kind: "lifecycle.shutdown.response",
+          requestId: "req-sanitized",
+          decision: "rejected",
+          reason: sanitizedReason,
+          code: sanitizedCode,
+        }),
+      ).toBe(true);
+    });
+  },
+);

@@ -1,7 +1,26 @@
 import { adaptLegacyAppContext, isLegacyAppContext } from "./legacy-adapter.js";
 import {
+  IPAB_SHUTDOWN_CODE_PATTERN,
+  IPAB_SHUTDOWN_REQUEST_ID_MAX_CHARS,
+  isShutdownCancelFrame,
+  isShutdownRequestFrame,
+  isShutdownRequestReason,
+  isShutdownResponseFrame,
+  sanitizeShutdownCode,
+  sanitizeShutdownReason,
+  type ShutdownCancelFrame,
+  type ShutdownRequestFrame,
+  type ShutdownResponseDecision,
+  type ShutdownResponseFrame,
+} from "./protocol.js";
+import {
   IPAB_ABI_VERSION,
   IPAB_CHANNEL_DEFAULT_MAX_FRAME_BYTES,
+  IPAB_SHUTDOWN_CODE_MAX_CHARS,
+  IPAB_SHUTDOWN_GRACE_MAX_MS,
+  IPAB_SHUTDOWN_GRACE_MIN_MS,
+  IPAB_SHUTDOWN_NEGOTIATION_CAPABILITY,
+  IPAB_SHUTDOWN_REASON_MAX_CHARS,
   IpabAbiError,
   type DirEntry,
   type IpabAbiErrorCode,
@@ -9,13 +28,35 @@ import {
   type IpabChannel,
   type IpabOpenSessionExtension,
   type IpabRawBlockExtension,
+  type IpabShutdownNegotiationExtension,
   type JsonRpcMessage,
   type OpenChannelOptions,
   type OutputContent,
+  type ShutdownDecision,
+  type ShutdownRequest,
+  type ShutdownRequestHandler,
+  type ShutdownRequestReason,
   type VfsNode,
 } from "./types.js";
 
-export { IPAB_ABI_VERSION, IPAB_CHANNEL_DEFAULT_MAX_FRAME_BYTES, IpabAbiError };
+export {
+  IPAB_ABI_VERSION,
+  IPAB_CHANNEL_DEFAULT_MAX_FRAME_BYTES,
+  IPAB_SHUTDOWN_CODE_MAX_CHARS,
+  IPAB_SHUTDOWN_CODE_PATTERN,
+  IPAB_SHUTDOWN_GRACE_MAX_MS,
+  IPAB_SHUTDOWN_GRACE_MIN_MS,
+  IPAB_SHUTDOWN_NEGOTIATION_CAPABILITY,
+  IPAB_SHUTDOWN_REASON_MAX_CHARS,
+  IPAB_SHUTDOWN_REQUEST_ID_MAX_CHARS,
+  IpabAbiError,
+  isShutdownCancelFrame,
+  isShutdownRequestFrame,
+  isShutdownRequestReason,
+  isShutdownResponseFrame,
+  sanitizeShutdownCode,
+  sanitizeShutdownReason,
+};
 
 export type {
   DirEntry,
@@ -24,9 +65,18 @@ export type {
   IpabChannel,
   IpabOpenSessionExtension,
   IpabRawBlockExtension,
+  IpabShutdownNegotiationExtension,
   JsonRpcMessage,
   OpenChannelOptions,
   OutputContent,
+  ShutdownCancelFrame,
+  ShutdownDecision,
+  ShutdownRequest,
+  ShutdownRequestFrame,
+  ShutdownRequestHandler,
+  ShutdownRequestReason,
+  ShutdownResponseDecision,
+  ShutdownResponseFrame,
   VfsNode,
 };
 
@@ -146,6 +196,33 @@ export function requireRawBlockExtension(
     );
   }
   return context;
+}
+
+export function hasShutdownNegotiation(
+  context: IpabAppContext,
+): context is IpabAppContext & IpabShutdownNegotiationExtension {
+  if (!context.capabilities.has(IPAB_SHUTDOWN_NEGOTIATION_CAPABILITY)) {
+    return false;
+  }
+  const candidate =
+    context as unknown as Partial<IpabShutdownNegotiationExtension>;
+  return typeof candidate.onShutdownRequest === "function";
+}
+
+export function registerShutdownHandler(
+  context: IpabAppContext,
+  handler: ShutdownRequestHandler,
+): () => void {
+  if (!hasShutdownNegotiation(context)) {
+    return () => {};
+  }
+  const unsubscribe = context.onShutdownRequest(handler);
+  let disposed = false;
+  return () => {
+    if (disposed) return;
+    disposed = true;
+    unsubscribe();
+  };
 }
 
 async function cancelQuietly(

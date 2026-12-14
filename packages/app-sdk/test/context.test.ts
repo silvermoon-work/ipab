@@ -4,12 +4,17 @@ import {
   hasAppContext,
   hasOpenExtension,
   hasRawBlockExtension,
+  hasShutdownNegotiation,
+  IPAB_SHUTDOWN_NEGOTIATION_CAPABILITY,
   IpabAbiError,
+  registerShutdownHandler,
   requireOpenExtension,
   requireRawBlockExtension,
   type IpabAppContext,
   type IpabOpenSessionExtension,
   type IpabRawBlockExtension,
+  type IpabShutdownNegotiationExtension,
+  type ShutdownRequestHandler,
 } from "../src/index.js";
 
 const originalIpab = globalThis.ipab;
@@ -173,6 +178,67 @@ describe(
       expect(requireOpenExtension(fullCtx)).toBe(fullCtx);
       expect(hasRawBlockExtension(fullCtx)).toBe(true);
       expect(requireRawBlockExtension(fullCtx)).toBe(fullCtx);
+    });
+
+    it("guards shutdown-negotiation extension and wraps dispose idempotently", () => {
+      const handler: ShutdownRequestHandler = () => ({ accepted: true });
+
+      const innerDispose = vi.fn();
+      const onShutdownRequest = vi.fn().mockReturnValue(innerDispose);
+      const shutdownExt: IpabShutdownNegotiationExtension = {
+        onShutdownRequest,
+      };
+      const supportedCtx = createMockV1Context({
+        capabilities: new Set([
+          "vfs",
+          "output",
+          "channels",
+          IPAB_SHUTDOWN_NEGOTIATION_CAPABILITY,
+        ]),
+        ...shutdownExt,
+      });
+
+      expect(hasShutdownNegotiation(supportedCtx)).toBe(true);
+      const dispose = registerShutdownHandler(supportedCtx, handler);
+      expect(onShutdownRequest).toHaveBeenCalledTimes(1);
+      expect(onShutdownRequest).toHaveBeenCalledWith(handler);
+
+      dispose();
+      dispose();
+      expect(innerDispose).toHaveBeenCalledTimes(1);
+
+      // Missing capability without method
+      const legacyHostCtx = createMockV1Context();
+      expect(hasShutdownNegotiation(legacyHostCtx)).toBe(false);
+      const noop1 = registerShutdownHandler(legacyHostCtx, handler);
+      expect(() => {
+        noop1();
+        noop1();
+      }).not.toThrow();
+
+      // Missing capability even when method exists on object
+      const methodWithoutCapSpy = vi.fn();
+      const methodOnlyCtx = createMockV1Context({
+        onShutdownRequest: methodWithoutCapSpy,
+      });
+      expect(hasShutdownNegotiation(methodOnlyCtx)).toBe(false);
+      const noop2 = registerShutdownHandler(methodOnlyCtx, handler);
+      expect(methodWithoutCapSpy).not.toHaveBeenCalled();
+      expect(() => {
+        noop2();
+        noop2();
+      }).not.toThrow();
+
+      // Capability present without method must fail guard
+      const capOnlyCtx = createMockV1Context({
+        capabilities: new Set([IPAB_SHUTDOWN_NEGOTIATION_CAPABILITY]),
+      });
+      expect(hasShutdownNegotiation(capOnlyCtx)).toBe(false);
+      const noop3 = registerShutdownHandler(capOnlyCtx, handler);
+      expect(() => {
+        noop3();
+        noop3();
+      }).not.toThrow();
     });
   },
 );

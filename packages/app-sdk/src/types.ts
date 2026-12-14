@@ -1,6 +1,45 @@
 export const IPAB_ABI_VERSION = 1;
 export const IPAB_CHANNEL_DEFAULT_MAX_FRAME_BYTES = 1_048_576;
 
+export const IPAB_SHUTDOWN_NEGOTIATION_CAPABILITY =
+  "shutdown-negotiation" as const;
+export const IPAB_SHUTDOWN_REASON_MAX_CHARS = 1024;
+export const IPAB_SHUTDOWN_CODE_MAX_CHARS = 64;
+export const IPAB_SHUTDOWN_GRACE_MIN_MS = 500;
+export const IPAB_SHUTDOWN_GRACE_MAX_MS = 30_000;
+
+export type ShutdownRequestReason =
+  | "user_close"
+  | "idle_timeout"
+  | "daemon_shutdown"
+  | "embed_parent_cleanup"
+  | "host_cancel";
+
+export interface ShutdownRequest {
+  readonly requestId: string;
+  readonly reason: ShutdownRequestReason;
+  readonly graceMs: number;
+  readonly requestedAt: string;
+  readonly signal: AbortSignal;
+}
+
+export type ShutdownDecision =
+  | {
+      readonly accepted: true;
+      readonly reason?: string;
+      readonly code?: string;
+      readonly finalize?: () => Promise<void> | void;
+    }
+  | {
+      readonly accepted: false;
+      readonly reason: string;
+      readonly code?: string;
+    };
+
+export type ShutdownRequestHandler = (
+  request: ShutdownRequest,
+) => Promise<ShutdownDecision | void> | ShutdownDecision | void;
+
 export interface DirEntry {
   readonly name: string;
   readonly type: "file" | "directory";
@@ -96,6 +135,10 @@ export interface IpabRawBlockExtension {
       readonly maxBytes?: number;
     },
   ): Promise<Uint8Array>;
+}
+
+export interface IpabShutdownNegotiationExtension {
+  onShutdownRequest(handler: ShutdownRequestHandler): () => void;
 }
 
 export type IpabAbiErrorCode =

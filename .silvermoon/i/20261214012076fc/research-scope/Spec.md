@@ -1,14 +1,24 @@
-# 调研范围
+# 调研范围：可嵌入的子 App Session 渲染（Embedded App Session）
 
-> 本文件是 `research-scope`
-> 阶段的主入口模板（非机器强制），可按需调整或在本目录增设支撑文档。默认
-> `consensus`：只列出需要调研的关键问题列表（不写技术风险、不确定点或调研结论），提交后请用户逐项确认是否关注，并补充用户关注的其他问题。
+> Idea：`20261214012076fc`；alias：`embedded-app-session`。
+> 请逐项确认「用户关注」勾选列（`[x]` 表示核心关注，将写入
+> `technical-spec/Spec.md`；`[ ]` 表示由 Agent 补充调研，将写入
+> `technical-spec/Supplemental.md`），并欢迎补充你关注的其他问题。
 
 ## 待调研关键问题
 
-<!-- 在“用户关注”列标记 [x]（用户关注）或 [ ]（Agent 补充调研），用户可直接勾选或追加新行。 -->
-
-| 用户关注 | 调研问题        |
-| -------- | --------------- |
-| [ ]      | <!-- 问题 1 --> |
-| [ ]      | <!-- 问题 2 --> |
+| 用户关注 | 调研问题                                                                                                                                                                                                                                                                                                                                                                                    |
+| -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| [x]      | **Attach-or-Spawn 统一入口与目标解析模型**：父容器如何通过统一契约按 `sessionId` 直接 Attach，或按 Artifact Bundle（CID / Swarm URI）经 TID 绑定 / 显式 `appCid` 自动查找可复用 Session 或 Spawn 新 Session，以及如何与既有 `findReusableSession` / `newSession` 复用规则对齐？                                                                                                             |
+| [x]      | **Daemon 嵌入式视图模式（Embed Mode）的路由、无 Chrome 壳层与 CSP 隔离架构**：Daemon 如何在既有 `/ui/sessions/:sessionId` 体系下提供无重复外层顶栏与会话 Chrome 的嵌入式视图端点/模式，完整复用 `/ui/r/<assetsBundleCid>/` 静态资产托管与多视口实时同步（SSE），并在保持 `sandbox="allow-scripts allow-forms"`（无 `allow-same-origin`）基线下设计受控 `frame-ancestors` 与作用域绑定鉴权？ |
+| [x]      | **父子控制参数与标准 MCP Apps 协议桥接**：父容器传入的极简控制参数（渲染区域尺寸 / 自适应高度策略、`displayMode`、主题、可选只读态等）如何传递并桥接为标准 MCP Apps `ui/initialize` / `ui/notifications/host-context-changed`（含 `containerDimensions`）与 `ui/notifications/size-changed`，以及子视图加载就绪、超时与崩溃状态如何反馈给父容器而不要求子 App 重写业务协议？                |
+| [x]      | **生命周期与回收语义（Attach vs 临时 Spawn）**：`SessionRegistry` 如何建模嵌入式 viewport 附着与父子归属关系，使 Attach 已有外部 Session 在父 iframe 卸载/切换时仅 detach viewport 不终止原 Session，而父 App 临时 Spawn 且无其他外部客户端附着的子 Session 在父面板卸载、切换或父 Session 关闭/崩溃时能够确定性回收？                                                                      |
+| [x]      | **权限分层与通用容器 App 最小权限契约**：特权系统 App（如通过 `SystemConsoleHostPort` 接入的 System Console）与普通容器 App（如通用 Swarm / 容器 Bundle）在嵌入能力上的权限与接口边界如何划分，确保普通 App 仅能对自身有权访问的目标请求嵌入，无法枚举或接管无关全局 Active Sessions？                                                                                                      |
+| [x]      | **循环嵌套与最大嵌套深度防护**：如何在 Daemon / `SessionRegistry` 层强制识别并阻断自身嵌套（如 Console 嵌入 Console）、间接环路及超过最大深度上限（默认 1 层）的递归嵌入请求？                                                                                                                                                                                                              |
+| [x]      | **System Console 首个消费端交互与并行 Idea 衔接**：System Console 如何在 Active Sessions 与 Bundle 浏览视图中接入嵌入式 Session 渲染面板（覆盖 Attach 已有 Session、点击 Bundle 自动复用/Spawn、多视口状态同步与局部错误隔离），并与并行 Idea `2026121401209187`（`artifact-card-preview` 卡片双击展开）及 `2026121401347cb2`（US-04 Sessions UX）保持清晰边界与衔接？                      |
+| [x]      | **受限外部 MCP Host 降级策略**：当父 App 运行在拦截 `127.0.0.1` HTTP iframe 的外部 MCP Host 中时，如何可靠识别受限环境并呈现清晰的降级状态与 Daemon Web UI 跳转引导？                                                                                                                                                                                                                       |
+| [ ]      | **既有单文件 `EmbeddedView` 与其他 SDK 桥接的向后兼容边界**：本方案与 `packages/mcp-apps-sdk` 单文件 `srcdoc` `EmbeddedView`（`2026121202149c3f`）及 `packages/web-app-sdk` 的职责边界如何界定，以确保既有单文件 `EmbeddedView` 零回归？                                                                                                                                                    |
+| [ ]      | **只读态控制参数在未适配子 App 上的降级约定**：当父容器传入可选只读态参数时，标准 `hostContext` 扩展字段如何约定，以及未显式处理只读态的子 App 如何保持一致且安全的行为？                                                                                                                                                                                                                   |
+| [ ]      | **嵌入式作用域鉴权凭证的签发、刷新与吊销**：嵌入式视图 token 如何避免通过 URL 历史泄漏或跨 Session 复用，以及在 SSE 断线重连、父面板卸载与父 Session 关闭时如何安全刷新或吊销？                                                                                                                                                                                                             |
+| [ ]      | **跨类型目标 App 与非 UI Bundle 兼容处理**：当目标 Bundle 对应标准 MCP App、`web-app-sdk` App、纯无 UI App 或未注册默认 Open App 时，Attach-or-Spawn 与嵌入面板如何统一处理与反馈？                                                                                                                                                                                                         |
+| [ ]      | **快速切换与多面板并发时的竞态与资源保护**：当父容器快速切换目标或同时挂载多个嵌入式视口时，如何处理并发 Open 合并、过期请求取消、临时子 Session 回收宽限期与进程/视口配额？                                                                                                                                                                                                                |

@@ -367,6 +367,7 @@
       }
       .work-copy {
         min-width: 0;
+        flex: 1;
       }
       .work-title {
         font-size: 14px;
@@ -388,6 +389,20 @@
         color: var(--muted);
         margin-top: 3px;
         overflow-wrap: anywhere;
+      }
+      .launch-args {
+        display: block;
+        min-width: 0;
+        max-width: 100%;
+        margin-top: 4px;
+        overflow: hidden;
+        white-space: nowrap;
+        text-overflow: ellipsis;
+        color: var(--muted);
+        font:
+          11px/1.5 "Cascadia Code",
+          Consolas,
+          monospace;
       }
       .state {
         display: flex;
@@ -987,7 +1002,7 @@
           </div>
 
           <div class="column-head" aria-hidden="true">
-            <span>工作 / 应用与来源</span><span>运行状态</span
+            <span>应用 / 内容与启动参数</span><span>运行状态</span
             ><span>保存 / 产出</span><span class="updated">最近观测</span>
           </div>
 
@@ -998,8 +1013,8 @@
                 <path d="M14 2v6h5M8 13h8M8 17h8M8 21h5" />
               </svg>
               <div class="work-copy">
-                <a class="work-title" href="#detail-running">协作架构备忘</a>
-                <p class="work-meta">Note Editor <span>Design Lab</span></p>
+                <a class="work-title" href="#detail-running">Note Editor</a>
+                <p class="work-meta">协作架构备忘 <span>Design Lab</span></p>
                 <p class="source-line">notes/collaboration-architecture</p>
               </div>
             </div>
@@ -1025,10 +1040,10 @@
                 <path d="M14 2v6h5M8 13h8M8 17h8M8 21h5" />
               </svg>
               <div class="work-copy">
-                <a class="work-title" href="#detail-completed"
-                  >会话导航决策记录</a
-                >
-                <p class="work-meta">Note Editor <span>Design Lab</span></p>
+                <a class="work-title" href="#detail-completed">Note Editor</a>
+                <p class="work-meta">
+                  会话导航决策记录 <span>Design Lab</span>
+                </p>
                 <p class="source-line">decisions/session-navigation</p>
               </div>
             </div>
@@ -1058,10 +1073,10 @@
                 <path d="M5 2h14v23H5zM8 8h4v4H8zM13 17h3v3h-3zM10 12v6h3" />
               </svg>
               <div class="work-copy">
-                <a class="work-title" href="#detail-disconnected">权限流转图</a>
-                <p class="work-meta">
-                  Diagram Studio <span>Platform Team</span>
-                </p>
+                <a class="work-title" href="#detail-disconnected"
+                  >Diagram Studio</a
+                >
+                <p class="work-meta">权限流转图 <span>Platform Team</span></p>
                 <p class="source-line">diagrams/permission-flow</p>
               </div>
             </div>
@@ -1085,9 +1100,15 @@
                 <path d="m7 10 3 3-3 3M12 18h5" />
               </svg>
               <div class="work-copy">
-                <a class="work-title" href="#edge-failed">站点资源索引</a>
-                <p class="work-meta">Asset Indexer <span>local</span></p>
-                <p class="source-line">来源未知 · 直接执行应用</p>
+                <a class="work-title" href="#edge-failed">Asset Indexer</a>
+                <p class="work-meta">直接运行应用 <span>local</span></p>
+                <code class="launch-args"
+                  >参数：--input
+                  "D:\Projects\design-system\website\public\assets"
+                  --output-format json --include "**\*.svg,**\*.png" --cache-key
+                  website-assets-production-20261214-component-library-index
+                  --token [已隐藏]</code
+                >
               </div>
             </div>
             <div class="runtime">
@@ -1110,8 +1131,8 @@
                 <path d="M9 13c0-4 7-3 5 1-1 1-2 1-2 3M12 21h.01" />
               </svg>
               <div class="work-copy">
-                <a class="work-title" href="#edge-unknown">未命名工作</a>
-                <p class="work-meta">应用名称未提供</p>
+                <a class="work-title" href="#edge-unknown">应用名称未提供</a>
+                <p class="work-meta">启动参数未记录</p>
                 <p class="source-line">来源未知 · 旧记录</p>
               </div>
             </div>
@@ -1134,8 +1155,10 @@
                 <path d="M5 2h9l5 5v18H5zM14 2v6h5M8 14h8M8 18h8" />
               </svg>
               <div class="work-copy">
-                <a class="work-title" href="#edge-no-history">数据校验报告</a>
-                <p class="work-meta">Validation Reader <span>local</span></p>
+                <a class="work-title" href="#edge-no-history"
+                  >Validation Reader</a
+                >
+                <p class="work-meta">打开内容 <span>local</span></p>
                 <p class="source-line">reports/data-validation</p>
               </div>
             </div>
@@ -1159,7 +1182,8 @@
           <div class="list-bottom">
             <p>先找到工作，再确认运行情况与产出。</p>
             <p class="secondary">
-              名称、应用名和来源路径为提案展示字段，仅在可验证时使用；当前接口不保证提供。技术标识收纳在详情中。
+              App 名称为主，内容名可选，不依赖 Session
+              命名。启动参数先脱敏、再单行省略；完整参数可展开查看。所有名称与参数均为示例，当前接口不保证提供。
             </p>
           </div>
         </section>
@@ -1176,11 +1200,11 @@
             <p class="detail-kind">
               <svg aria-hidden="true" viewBox="0 0 24 24">
                 <path d="M5 2h9l5 5v15H5zM14 2v6h5M8 12h8M8 16h6" /></svg
-              >Note Editor
+              >打开内容 · Design Lab
             </p>
-            <h2>会话导航决策记录</h2>
+            <h2>Note Editor</h2>
             <p class="detail-subtitle">
-              Design Lab / decisions/session-navigation
+              会话导航决策记录 · decisions/session-navigation
             </p>
             <dl class="status-pair">
               <div>
@@ -1286,11 +1310,11 @@
             <p class="detail-kind">
               <svg aria-hidden="true" viewBox="0 0 24 24">
                 <path d="M5 2h9l5 5v15H5zM14 2v6h5M8 12h8M8 16h6" /></svg
-              >Note Editor
+              >打开内容 · Design Lab
             </p>
-            <h2>协作架构备忘</h2>
+            <h2>Note Editor</h2>
             <p class="detail-subtitle">
-              Design Lab / notes/collaboration-architecture
+              协作架构备忘 · notes/collaboration-architecture
             </p>
             <dl class="status-pair">
               <div>
@@ -1362,12 +1386,10 @@
                 <rect x="3" y="3" width="7" height="6" rx="1" />
                 <rect x="14" y="15" width="7" height="6" rx="1" />
                 <path d="M6 9v9h8" /></svg
-              >Diagram Studio
+              >打开内容 · Platform Team
             </p>
-            <h2>权限流转图</h2>
-            <p class="detail-subtitle">
-              Platform Team / diagrams/permission-flow
-            </p>
+            <h2>Diagram Studio</h2>
+            <p class="detail-subtitle">权限流转图 · diagrams/permission-flow</p>
             <dl class="status-pair">
               <div>
                 <dt>运行状态</dt>
@@ -1453,8 +1475,17 @@
         <section id="edge-failed">
           <h3>执行失败，未确认产出</h3>
           <p>
-            站点资源索引在初始化时失败；无成功输出记录。不能从“失败”推断没有任何临时文件。
+            Asset Indexer
+            直接执行时初始化失败；没有打开的内容对象，不虚构工作名称。无成功输出记录，不能从“失败”推断没有任何临时文件。
           </p>
+          <details class="disclosure">
+            <summary>完整启动参数（脱敏示例）</summary>
+            <div class="technical">
+              <pre class="log">
+--input "D:\Projects\design-system\website\public\assets" --output-format json --include "**\*.svg,**\*.png" --cache-key website-assets-production-20261214-component-library-index --token [已隐藏]</pre>
+              <p>参数与数据均为虚构示例，不执行此命令。</p>
+            </div>
+          </details>
           <details class="disclosure">
             <summary>日志与技术详情（虚构）</summary>
             <div class="technical">
@@ -1470,7 +1501,7 @@
           </details>
         </section>
         <section id="edge-unknown">
-          <h3>未命名工作，旧记录不足</h3>
+          <h3>应用名称缺失，旧记录不足</h3>
           <p>
             应用名称未提供，来源未知；视口已分离（detached）不等于进程已结束。保存状态未知，不用灰色“已保存”填补信息缺口。
           </p>

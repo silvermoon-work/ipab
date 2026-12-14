@@ -39,7 +39,7 @@ import {
 const emptyInput = z.object({}).strict();
 const runsInput = z
   .object({
-    scope: z.enum(["active", "attention", "history"]).optional(),
+    scope: z.enum(["all", "active", "attention", "history"]).optional(),
     limit: z.number().int().min(1).max(100).optional(),
     cursor: z.string().min(1).max(512).optional(),
   })
@@ -172,7 +172,7 @@ export function createConsoleService(port: SystemConsoleHostPort) {
       ) as Promise<ConsoleFsSearchResponse>,
     runs: (input: z.infer<typeof runsInput>, signal?: AbortSignal) =>
       port.query(
-        { kind: "runs", ...input },
+        { kind: "runs", ...input, scope: input.scope ?? "active" },
         optSignal(signal),
       ) as Promise<RunsResponse>,
     session: (input: z.infer<typeof sessionInput>, signal?: AbortSignal) =>

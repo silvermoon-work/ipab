@@ -14,8 +14,12 @@
       与 `resolveStaticAssetCspPolicy` 将 `Partial`
       边界入参正确补全为全必填规范结构。
     - `TC-E02`：验证特权父会话按 `kind: "session"` 直接 Attach 到运行中的 `open`
-      / `exec` Active Session，返回 `attachMode: "attach"` 及完整
-      `uiKind: "mcp-app"` 判别句柄。
+      / `exec` Active Session，返回 `attachMode: "attach"`、不含 Open 专用
+      `dirty`/`confirmedCid` 字段的纯粹 `EmbedSessionHandleBase` 及包含必填
+      `frameUrl` 的
+      `uiKind: "mcp-app"`
+      判别句柄（无多文件资产目录的旧式内联 HTML 视图同样物化为只读
+      `/ui/r/<viewHtmlCid>/index.html`）。
     - `TC-E03`：验证按 `kind: "target"` 打开未运行的 Artifact
       Bundle 时按 TID 绑定（或显式
       `appCid`）自动 Spawn 临时子 Session（`attachMode: "ephemeral_spawn"`），再次打开同一目标命中
@@ -39,15 +43,18 @@
     - `TC-E09`：验证临时 Spawn 子 Session 一旦被外部 MCP
       viewport、独立浏览器标签页或另一父会话附着，`ephemeralLifecycle`
       永久升级为 `"managed"`，不再随原父面板关闭被回收。
-    - `TC-E10`：验证含未保存修改（`dirty: true`）的临时子 Session 在默认
-      `dirtyPolicy: "keep-detached"` 下不被静默丢弃而是升级保留为后台
-      `detached`，并分别验证显式 `"save"` 与 `"discard"` 策略生效。
+    - `TC-E10`：验证脏编辑关闭保护仅对满足 `supportsOpenSave && dirty`
+      的 Open 临时子 Session 生效（默认
+      `dirtyPolicy: "keep-detached"` 下不静默丢弃而是升级保留为后台
+      `detached`，显式 `"save"` 与 `"discard"` 策略生效）；无 Open 保存概念的
+      `exec` / 非 Open 临时子 Session 直接干净关闭，且 `EmbedDetachOutcome` 的
+      `{ kind: "closed" }` 不含 `confirmedCid`。
   - **权限隔离、环路与嵌套深度防护**
     - `TC-E11`：验证未授权 `"session.embed"` 的普通 App 打开 `"ipab.embed/v1"`
       KernelChannel 被拒；已授权普通容器 App 调用 `kind: "session"` 恒返回
       `EMBED_FORBIDDEN`，仅允许访问授权作用域内的 `kind: "target"`。
     - `TC-E12`：验证跨父会话使用他人 `embedId` 调用
-      `rpc`/`events`/`fetch_html`/`detach` 一律返回 `EMBED_FORBIDDEN`。
+      `rpc`/`events`/`detach` 一律返回 `EMBED_FORBIDDEN`。
     - `TC-E13`：验证直接自嵌套（`EMBED_CYCLE_DETECTED`）、`builtin://console`
       自递归（`EMBED_SELF_APP_FORBIDDEN`）、祖先环路、超最大深度（默认
       `MAX_EMBED_DEPTH = 1`，`EMBED_MAX_DEPTH_EXCEEDED`）及 Attach 已含子嵌入的会话均被阻断。
@@ -88,25 +95,32 @@
     - `TC-E23`：验证子 iframe 的
       `tools/call`、`resources/read`、`ui/update-model-context` 经 `embed_rpc`
       正确转发与回传，且外部状态变更经 `embed_events` 实时同步到桥接状态。
-    - `TC-E24`：验证基于运行时证据的降级状态机：捕获 `securitypolicyviolation`
-      分类为 `blocked-by-host-csp`，3s 无响应分类为
-      `mount-timeout`（不误报 CSP 拦截），8s 未握手分类为
-      `init-timeout`；支持单文件视图自动回退 `srcdoc` 与局部错误隔离。
-    - `TC-E25`：验证既有单文件 `srcdoc` `EmbeddedView` 与 `packages/web-app-sdk`
-      测试套件零回归。
+    - `TC-E24`：验证纯 HTTP(S) 挂载下基于运行时证据的降级状态机（无 `srcdoc`
+      回退）：捕获 `securitypolicyviolation`
+      直接进入 `degraded(blocked-by-host-csp)`，3s 加载无响应直接进入
+      `degraded(mount-timeout)`（不误报 CSP 拦截），8s 未握手进入
+      `degraded(init-timeout)`，并保持局部错误隔离与「在 Daemon Web
+      UI 中打开」（`webUrl`）引导。
+    - `TC-E25`：验证既有单文件 `srcdoc` `EmbeddedView`（`embedded-view.ts` 与
+      `embedded-view-host.ts`）已通过 JSDoc 显式标记
+      `@deprecated`，同时其既有运行时行为与测试套件以及 `packages/web-app-sdk`
+      测试套件均保持零回归。
 - **System Console 宿主端口与前端嵌入式渲染面板（`bundles/system-console`）**
   - **Console 后端工具与前端双落点集成**
-    - `TC-E26`：验证 Console 服务端注册的 5 个 `console_embed_*` 工具声明为
+    - `TC-E26`：验证 Console 服务端注册的 4 个 `console_embed_*`
+      工具（`open`/`detach`/`rpc`/`events`）声明为
       `visibility: ["app"]` 并正确委托至 `SystemConsoleHostPort`。
     - `TC-E27`：验证 Active
-      Sessions 详情抽屉嵌入运行中 Session 后展示「已附着」徽章、实时同步外部
-      `dirty`/`confirmedCid` 变更，关闭或切换抽屉仅调用 `detach`
+      Sessions 详情抽屉嵌入运行中 Session 后展示「已附着」徽章，仅在目标会话支持 Open 保存时从自身
+      `SessionReadOnlySnapshot` 与 `console_embed_events` 会话快照（而非
+      `EmbedSessionHandle`）派生并实时同步
+      `dirty`/`confirmedCid` 变更；关闭或切换抽屉仅调用 `detach`
       且通过代际号取消过期异步打开。
     - `TC-E28`：验证 Files /
       Bundles 详情面板（`FileInspector`）点击「在面板中打开应用」或触发
       `onOpenEmbeddedBundle`
-      回调时自动 Attach-or-Spawn 嵌入渲染，正确区分复用与临时会话徽章，并在临时会话
-      `dirty: true` 关闭时弹出保存/丢弃/保留后台选择。
+      回调时自动 Attach-or-Spawn 嵌入渲染，正确区分复用与临时会话徽章，并在支持 Open 保存的临时会话
+      `dirty: true`（由会话快照观测）关闭时弹出保存/丢弃/保留后台选择。
     - `TC-E29`：验证受限宿主降级卡片清晰呈现诊断原因、重试按钮与「在 Daemon Web
       UI 中打开」（`webUrl`）引导，且子 App 崩溃或加载失败严格收敛在面板内，不影响 Console 其余页面交互。
 

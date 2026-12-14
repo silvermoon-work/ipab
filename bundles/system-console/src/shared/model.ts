@@ -109,15 +109,53 @@ export interface OverviewResponse {
   }>;
 }
 
+export type RunScope = "all" | "active" | "attention" | "history";
+
+export interface RunsSampleCounts {
+  readonly all: number;
+  readonly active: number;
+  readonly attention: number;
+  readonly history: number;
+  readonly scope: "loaded-sample";
+}
+
+export interface RunPendingDraft {
+  readonly baseCid: string;
+  readonly draftCid: string;
+  readonly updatedAt: string;
+}
+
+export interface RunPublishedInfo {
+  readonly target: string;
+  readonly cid: string;
+}
+
 export interface RunEntry {
   readonly key: string;
   readonly runId: string | null;
   readonly sessionId: string | null;
   readonly origin: string;
   readonly appCid: string | null;
+  readonly appTitle?: string | null;
+  readonly contentTitle?: string | null;
+  readonly sourceTarget?: string | null;
+  readonly sourceSwarm?: string | null;
+  readonly sourcePath?: string | null;
+  readonly launchArgs?: readonly string[] | null;
+  readonly launchArgsText?: string | null;
   readonly inputCid: string | null;
   readonly outputCid: string | null;
+  readonly outputTitle?: string | null;
+  readonly outputSchemaCid?: string | null;
+  readonly outputAvailable?: boolean | null;
   readonly candidateOutputCid: string | null;
+  readonly candidateOutputTitle?: string | null;
+  readonly candidateOutputAvailable?: boolean | null;
+  readonly confirmedCid?: string | null;
+  readonly lastSavedRevision?: number | null;
+  readonly hasPendingDraft?: boolean;
+  readonly pendingDraft?: RunPendingDraft | null;
+  readonly published?: RunPublishedInfo | null;
   readonly phase: string;
   readonly sessionStatus: string | null;
   readonly sessionReason?: {
@@ -150,9 +188,16 @@ export interface RunEntry {
 export interface RunsResponse {
   readonly snapshotVersion: number;
   readonly sampledAt: string;
-  readonly scope: "active" | "attention" | "history";
+  readonly scope: RunScope;
   readonly items: readonly RunEntry[];
   readonly nextCursor: string | null;
+  readonly counts?: RunsSampleCounts;
+  readonly historyLimited?: boolean;
+  readonly coverage?: {
+    readonly daemonManaged: boolean;
+    readonly cliRegistered: boolean;
+    readonly unregisteredOsProcesses: boolean;
+  };
 }
 
 export interface CloseActionOption {
@@ -199,6 +244,11 @@ export interface SessionDetailResponse {
       readonly receivedAt: string;
     } | null;
     readonly candidateOutputCid: string | null;
+    readonly swarm?: string | null;
+    readonly target?: string | null;
+    readonly confirmedCid?: string | null;
+    readonly pendingDraft?: RunPendingDraft | null;
+    readonly published?: RunPublishedInfo | null;
     readonly controlVersion: string;
     readonly isSelf: boolean;
     readonly allowedCloseActions: readonly CloseActionOption[];
@@ -539,7 +589,7 @@ export interface ConsoleClientPort {
   runs(
     this: void,
     input: {
-      scope?: "active" | "attention" | "history";
+      scope?: RunScope;
       limit?: number;
       cursor?: string;
     },

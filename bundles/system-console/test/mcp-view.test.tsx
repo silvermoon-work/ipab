@@ -478,4 +478,111 @@ describe("MCP Console viewport bootstrap (mock)", { tags: ["mock"] }, () => {
       client.fsSearch({ identityKey: "local:builtin", q: "boom" }),
     ).rejects.toThrow("HUB_UNAVAILABLE: offline");
   });
+
+  it("forwards console_runs scope: all and preserves extended US-04 fields (TC-05)", async () => {
+    const { createMcpConsoleClient } = await import("../src/web/mcp-view.js");
+    const callTool = vi.fn<McpAppViewClient["callTool"]>((_name, args = {}) =>
+      Promise.resolve({
+        content: [],
+        structuredContent: {
+          snapshotVersion: 5,
+          sampledAt: "2026-12-14T10:00:00.000Z",
+          scope: args.scope ?? "active",
+          items: [
+            {
+              key: "run:r-all",
+              runId: "r-all",
+              sessionId: "sess-all",
+              origin: "daemon",
+              appCid: "bafyapp1",
+              appTitle: "Markdown 编辑器",
+              contentTitle: "发布说明",
+              sourceSwarm: "team-docs",
+              sourcePath: "/notes/release.md",
+              launchArgs: ["--mode", "edit", "--token", "[REDACTED]"],
+              launchArgsText: "--mode edit --token [REDACTED]",
+              inputCid: "bafyin1",
+              outputCid: "bafyout1",
+              outputTitle: "发布说明 v2",
+              outputAvailable: true,
+              candidateOutputCid: null,
+              confirmedCid: "bafyconf1",
+              lastSavedRevision: 4,
+              hasPendingDraft: true,
+              pendingDraft: {
+                baseCid: "bafybase1",
+                draftCid: "bafydraft1",
+                updatedAt: "2026-12-14T09:55:00.000Z",
+              },
+              published: {
+                target: "ipab://team-docs/notes/release.md",
+                cid: "bafypub1",
+              },
+              phase: "running",
+              sessionStatus: "active",
+              readOnly: false,
+              startedAt: "2026-12-14T09:00:00.000Z",
+              endedAt: null,
+              revision: 4,
+              dirty: false,
+              submitted: false,
+              changedFromInput: true,
+              checkpointsCount: 2,
+              metadataSource: "sdk-report",
+              metadataObservedAt: "2026-12-14T09:59:00.000Z",
+              webUrl: null,
+              viewUri: null,
+              pid: 42,
+              processAlive: true,
+              historyEnabled: true,
+              logState: "enabled",
+              retentionState: "retained",
+              error: null,
+            },
+          ],
+          nextCursor: "cursor-2",
+          counts: {
+            all: 3,
+            active: 1,
+            attention: 1,
+            history: 1,
+            scope: "loaded-sample",
+          },
+          historyLimited: true,
+        },
+      }),
+    );
+
+    const client = createMcpConsoleClient(callTool);
+    const allRes = await client.runs({ scope: "all", limit: 25 });
+    expect(callTool).toHaveBeenCalledWith("console_runs", {
+      scope: "all",
+      limit: 25,
+    });
+    expect(allRes.scope).toBe("all");
+    expect(allRes.counts).toEqual({
+      all: 3,
+      active: 1,
+      attention: 1,
+      history: 1,
+      scope: "loaded-sample",
+    });
+    expect(allRes.historyLimited).toBe(true);
+    expect(allRes.items[0]?.appTitle).toBe("Markdown 编辑器");
+    expect(allRes.items[0]?.launchArgs).toEqual([
+      "--mode",
+      "edit",
+      "--token",
+      "[REDACTED]",
+    ]);
+    expect(allRes.items[0]?.confirmedCid).toBe("bafyconf1");
+    expect(allRes.items[0]?.pendingDraft?.draftCid).toBe("bafydraft1");
+    expect(allRes.items[0]?.published?.target).toBe(
+      "ipab://team-docs/notes/release.md",
+    );
+
+    const activeRes = await client.runs({ scope: "active" });
+    expect(callTool).toHaveBeenCalledWith("console_runs", { scope: "active" });
+    expect(activeRes.scope).toBe("active");
+  });
 });

@@ -11,6 +11,7 @@ import type {
   SafeThumbnailMimeType,
 } from "@ipab/bundle";
 import { CID } from "multiformats/cid";
+import type { BuiltinAppEntry } from "./builtins.js";
 import { HostError } from "./host-error.js";
 import { LOCAL_SWARM_URL } from "./config.js";
 import {
@@ -32,6 +33,13 @@ import {
 } from "./logs.js";
 import { MAX_SEARCH_OFFSET, validateSearchQuery } from "./search-index.js";
 import { normalizeSwarmFsPath } from "./swarm-fs-path.js";
+import {
+  formatLaunchArgsPreview,
+  LocalBundleMetaResolver,
+  parseSourceTarget,
+  redactLaunchArgs,
+  type LocalBundleMeta,
+} from "./system-console-sessions.js";
 import type {
   SessionReadOnlySnapshot,
   VerifiedSessionCloseResult,
@@ -72,6 +80,14 @@ export interface Observation<T> {
   readonly error: { readonly code: string; readonly message: string } | null;
 }
 
+export interface ActiveRunOpenTargetSnapshot {
+  readonly uri: string;
+  readonly swarmUrl: string;
+  readonly path: string;
+  readonly writable: boolean;
+  readonly initialCid: string | null;
+}
+
 export interface ActiveRunSnapshot {
   readonly id: string;
   readonly origin: "exec" | "open";
@@ -84,6 +100,19 @@ export interface ActiveRunSnapshot {
   readonly retainEnabled: boolean;
   readonly logEnabled: boolean;
   readonly historyWriteError: string | null;
+  readonly argv?: readonly string[] | null;
+  readonly openTarget?: ActiveRunOpenTargetSnapshot | null;
+}
+
+export interface ConsolePendingDraft {
+  readonly baseCid: string;
+  readonly draftCid: string;
+  readonly updatedAt: string;
+}
+
+export interface ConsolePublishedRecord {
+  readonly target: string;
+  readonly cid: string;
 }
 
 export interface ConsoleRunEntry {
@@ -92,9 +121,26 @@ export interface ConsoleRunEntry {
   readonly sessionId: string | null;
   readonly origin: "exec" | "open" | "daemon" | "cli" | "unknown";
   readonly appCid: string | null;
+  readonly appTitle: string | null;
   readonly inputCid: string | null;
+  readonly contentTitle: string | null;
+  readonly sourceTarget: string | null;
+  readonly sourceSwarm: string | null;
+  readonly sourcePath: string | null;
+  readonly launchArgs: readonly string[] | null;
+  readonly launchArgsText: string | null;
   readonly outputCid: string | null;
+  readonly outputTitle: string | null;
+  readonly outputSchemaCid: string | null;
+  readonly outputAvailable: boolean | null;
   readonly candidateOutputCid: string | null;
+  readonly candidateOutputTitle: string | null;
+  readonly candidateOutputAvailable: boolean | null;
+  readonly confirmedCid: string | null;
+  readonly lastSavedRevision: number | null;
+  readonly hasPendingDraft: boolean;
+  readonly pendingDraft: ConsolePendingDraft | null;
+  readonly published: ConsolePublishedRecord | null;
   readonly phase:
     | "prepared"
     | "running"
@@ -124,6 +170,61 @@ export interface ConsoleRunEntry {
     "enabled" | "disabled" | "complete" | "incomplete" | "unknown";
   readonly retentionState: string;
   readonly error: string | null;
+}
+
+export type RunsScope = "all" | "active" | "attention" | "history";
+
+export interface RunsSampleCounts {
+  readonly all: number;
+  readonly active: number;
+  readonly attention: number;
+  readonly history: number;
+  readonly scope: "loaded-sample";
+}
+
+export interface RunsResponse {
+  readonly snapshotVersion: number;
+  readonly sampledAt: string;
+  readonly scope: RunsScope;
+  readonly items: readonly ConsoleRunEntry[];
+  readonly nextCursor: string | null;
+  readonly counts: RunsSampleCounts;
+  readonly historyLimited: boolean;
+  readonly coverage?: {
+    readonly daemonManaged: boolean;
+    readonly cliRegistered: boolean;
+    readonly unregisteredOsProcesses: boolean;
+  };
+}
+
+export interface SessionDetailResponse {
+  readonly snapshotVersion: number;
+  readonly sampledAt: string;
+  readonly session: Omit<SessionReadOnlySnapshot, "mcpUrl" | "webUrl"> & {
+    readonly mcpUrl: null;
+    readonly webUrl: string | null;
+    readonly controlVersion: string;
+    readonly isSelf: boolean;
+    readonly allowedCloseActions: readonly CloseActionOption[];
+    readonly appTitle: string | null;
+    readonly contentTitle: string | null;
+    readonly sourceTarget: string | null;
+    readonly sourceSwarm: string | null;
+    readonly sourcePath: string | null;
+    readonly launchArgs: readonly string[] | null;
+    readonly launchArgsText: string | null;
+    readonly confirmedCid: string | null;
+    readonly lastSavedRevision: number | null;
+    readonly hasPendingDraft: boolean;
+    readonly pendingDraft: ConsolePendingDraft | null;
+    readonly published: ConsolePublishedRecord | null;
+    readonly outputTitle: string | null;
+    readonly outputSchemaCid: string | null;
+    readonly outputAvailable: boolean | null;
+    readonly candidateOutputTitle: string | null;
+    readonly candidateOutputAvailable: boolean | null;
+  };
+  readonly recentOperations: readonly CloseOperationRecord[];
 }
 
 export type HealthLevel =
@@ -423,6 +524,11 @@ export interface SystemConsolePorts {
     readonly names: readonly string[];
     readonly totalBlockBytes: number;
   };
+  readonly builtinApps?: () => readonly BuiltinAppEntry[];
+  readonly getLocalBlock?: (
+    cid: string,
+    options?: { readonly signal?: AbortSignal },
+  ) => Promise<Uint8Array>;
   readonly knownSecrets?: () => readonly string[];
   readonly readLogPage?: typeof readRedactedLogPage;
   readonly queryDiagnostics?: typeof queryDiagnosticEvents;
@@ -1085,11 +1191,37 @@ function resolveDefaultSwarm(
   };
 }
 
+function parseSortableTimestamp(ts: string | null | undefined): number {
+  if (!ts) return Number.NEGATIVE_INFINITY;
+  const parsed = Date.parse(ts);
+  return Number.isFinite(parsed) ? parsed : Number.NEGATIVE_INFINITY;
+}
+
+function compareTimestampDesc(
+  aTs: string | null | undefined,
+  bTs: string | null | undefined,
+): number {
+  const aMs = parseSortableTimestamp(aTs);
+  const bMs = parseSortableTimestamp(bTs);
+  if (aMs === bMs) return 0;
+  return bMs - aMs;
+}
+
+function isAttentionEntry(entry: ConsoleRunEntry): boolean {
+  return (
+    entry.sessionStatus === "crashed" ||
+    entry.sessionStatus === "interrupted" ||
+    entry.sessionStatus === "disconnected" ||
+    entry.phase === "failed"
+  );
+}
+
 export class SystemConsoleHost {
   private readonly now: () => number;
   private readonly inFlightByCaller = new Map<string, number>();
   private readonly tickets = new Map<string, CloseTicket>();
   private readonly operations: CloseOperationStore;
+  private readonly bundleMetaResolver: LocalBundleMetaResolver;
   private snapshotVersion = 0;
 
   constructor(private readonly ports: SystemConsolePorts) {
@@ -1099,6 +1231,11 @@ export class SystemConsoleHost {
       ports.persistOperations ?? true,
       ports.generation,
     );
+    this.bundleMetaResolver = new LocalBundleMetaResolver({
+      ...(ports.builtinApps ? { builtinApps: ports.builtinApps } : {}),
+      ...(ports.getLocalBlock ? { getLocalBlock: ports.getLocalBlock } : {}),
+      now: this.now,
+    });
   }
 
   private assertAuthorized(
@@ -1204,23 +1341,102 @@ export class SystemConsoleHost {
     return new Date(this.now()).toISOString();
   }
 
-  private buildCombinedRuns(
-    scope: "active" | "attention" | "history" | "all",
-  ): {
+  private async buildSwarmAliasByUrl(): Promise<ReadonlyMap<string, string>> {
+    const map = new Map<string, string>();
+    map.set(LOCAL_SWARM_URL, "local");
+    map.set("local", "local");
+    for (const swarm of this.ports.listSwarms()) {
+      if (swarm.local || swarm.alias === "local") {
+        map.set(swarm.cid, "local");
+      } else if (swarm.alias) {
+        map.set(swarm.cid, swarm.alias);
+      }
+    }
+    if (this.ports.listHubSwarms) {
+      try {
+        const hubs = await this.ports.listHubSwarms();
+        for (const hub of hubs) {
+          if (hub.url && hub.alias) {
+            map.set(hub.url, hub.alias);
+          }
+        }
+      } catch {
+        // Ignore hub registry read failures when resolving display aliases.
+      }
+    }
+    return map;
+  }
+
+  private redactLaunchArgsOrNull(argv: readonly string[] | null | undefined): {
+    readonly launchArgs: readonly string[] | null;
+    readonly launchArgsText: string | null;
+  } {
+    if (argv === null || argv === undefined) {
+      return { launchArgs: null, launchArgsText: null };
+    }
+    const secrets = this.ports.knownSecrets?.() ?? [];
+    const launchArgs = redactLaunchArgs(argv, secrets);
+    return {
+      launchArgs,
+      launchArgsText: formatLaunchArgsPreview(launchArgs),
+    };
+  }
+
+  private applyBundleMeta(
+    entry: ConsoleRunEntry,
+    metaByCid: ReadonlyMap<string, LocalBundleMeta>,
+  ): ConsoleRunEntry {
+    const appMeta = entry.appCid ? metaByCid.get(entry.appCid) : undefined;
+    const inputMeta = entry.inputCid
+      ? metaByCid.get(entry.inputCid)
+      : undefined;
+    const outputMeta = entry.outputCid
+      ? metaByCid.get(entry.outputCid)
+      : undefined;
+    const candidateMeta = entry.candidateOutputCid
+      ? metaByCid.get(entry.candidateOutputCid)
+      : undefined;
+    return {
+      ...entry,
+      appTitle: appMeta?.title ?? null,
+      contentTitle: entry.inputCid ? (inputMeta?.title ?? null) : null,
+      outputTitle: entry.outputCid ? (outputMeta?.title ?? null) : null,
+      outputSchemaCid: entry.outputCid ? (outputMeta?.schemaCid ?? null) : null,
+      outputAvailable: entry.outputCid
+        ? (outputMeta?.available ?? false)
+        : null,
+      candidateOutputTitle: entry.candidateOutputCid
+        ? (candidateMeta?.title ?? null)
+        : null,
+      candidateOutputAvailable: entry.candidateOutputCid
+        ? (candidateMeta?.available ?? false)
+        : null,
+    };
+  }
+
+  private async buildCombinedRuns(options: {
+    readonly historyLimit: number;
+    readonly beforeId?: string;
+    readonly resolveMetadata: boolean;
+    readonly signal?: AbortSignal;
+  }): Promise<{
+    readonly all: readonly ConsoleRunEntry[];
     readonly active: readonly ConsoleRunEntry[];
     readonly attention: readonly ConsoleRunEntry[];
     readonly history: readonly ConsoleRunEntry[];
-  } {
+    readonly historyPageOrder: readonly ConsoleRunEntry[];
+    readonly counts: RunsSampleCounts;
+    readonly nextHistoryBefore: string | null;
+    readonly historyLimited: boolean;
+  }> {
     const activeRuns = this.ports.listActiveRuns();
     const sessions = this.ports.listSessions();
+    const swarmAliasByUrl = await this.buildSwarmAliasByUrl();
     const sessionByRunId = new Map<string, SessionReadOnlySnapshot>();
-    const unlinkedSessions: SessionReadOnlySnapshot[] = [];
 
     for (const session of sessions) {
       if (session.runId) {
         sessionByRunId.set(session.runId, session);
-      } else {
-        unlinkedSessions.push(session);
       }
     }
 
@@ -1231,20 +1447,51 @@ export class SystemConsoleHost {
       seenRunIds.add(run.id);
       const linked = sessionByRunId.get(run.id);
       const sdk = linked?.sdkMetadata ?? null;
+      const source = parseSourceTarget({
+        openTarget: run.openTarget ?? null,
+        sessionTarget: linked?.target ?? null,
+        sessionSwarm: linked?.swarm ?? null,
+        swarmAliasByUrl,
+      });
+      const { launchArgs, launchArgsText } = this.redactLaunchArgsOrNull(
+        run.argv,
+      );
+      const inputCid = run.inputCid ?? sdk?.inputCid ?? null;
+      const outputCid = linked?.outputCid ?? null;
+      const candidateOutputCid = linked?.candidateOutputCid ?? null;
+      const pendingDraft = linked?.pendingDraft ?? null;
+
       activeEntries.push({
         key: `run:${run.id}`,
         runId: run.id,
         sessionId: linked?.sessionId ?? null,
         origin: run.origin,
         appCid: run.appCid,
-        inputCid: run.inputCid ?? sdk?.inputCid ?? null,
-        outputCid: null,
-        candidateOutputCid: linked?.candidateOutputCid ?? null,
+        appTitle: null,
+        inputCid,
+        contentTitle: null,
+        sourceTarget: source.sourceTarget,
+        sourceSwarm: source.sourceSwarm,
+        sourcePath: source.sourcePath,
+        launchArgs,
+        launchArgsText,
+        outputCid,
+        outputTitle: null,
+        outputSchemaCid: null,
+        outputAvailable: null,
+        candidateOutputCid,
+        candidateOutputTitle: null,
+        candidateOutputAvailable: null,
+        confirmedCid: linked?.confirmedCid ?? sdk?.confirmedCid ?? null,
+        lastSavedRevision: sdk?.lastSavedRevision ?? null,
+        hasPendingDraft: Boolean(pendingDraft),
+        pendingDraft,
+        published: linked?.published ?? null,
         phase: run.phase,
         sessionStatus: linked?.status ?? null,
         ...(linked?.reason ? { sessionReason: linked.reason } : {}),
         readOnly: linked?.readOnly ?? run.origin === "exec",
-        startedAt: run.startedAt,
+        startedAt: run.startedAt || null,
         endedAt: null,
         revision: linked?.revision ?? null,
         dirty: sdk ? sdk.dirty : null,
@@ -1264,7 +1511,7 @@ export class SystemConsoleHost {
       });
     }
 
-    // Sessions whose runId is not in activeRuns (e.g., recovered after restart or finished history not yet fetched)
+    // Sessions whose runId is not in activeRuns (e.g., recovered after restart)
     for (const session of sessions) {
       if (session.runId && seenRunIds.has(session.runId)) continue;
       if (session.status === "finished") continue;
@@ -1272,21 +1519,52 @@ export class SystemConsoleHost {
         ? this.ports.getHistoryRun(session.runId)
         : null;
       const sdk = session.sdkMetadata;
+      const source = parseSourceTarget({
+        openTarget: null,
+        sessionTarget: session.target,
+        sessionSwarm: session.swarm,
+        swarmAliasByUrl,
+      });
+      const { launchArgs, launchArgsText } = this.redactLaunchArgsOrNull(
+        historyRec ? historyRec.argv : null,
+      );
+      const inputCid =
+        sdk?.inputCid ?? (session.mode === "open" ? session.bundleCid : null);
+      const outputCid = historyRec?.outputCid ?? session.outputCid ?? null;
+      const candidateOutputCid = session.candidateOutputCid;
+      const pendingDraft = session.pendingDraft ?? null;
+
       activeEntries.push({
         key: `session:${session.sessionId}`,
         runId: session.runId,
         sessionId: session.sessionId,
         origin: session.origin,
         appCid: session.appCid,
-        inputCid:
-          sdk?.inputCid ?? (session.mode === "open" ? session.bundleCid : null),
-        outputCid: historyRec?.outputCid ?? null,
-        candidateOutputCid: session.candidateOutputCid,
+        appTitle: null,
+        inputCid,
+        contentTitle: null,
+        sourceTarget: source.sourceTarget,
+        sourceSwarm: source.sourceSwarm,
+        sourcePath: source.sourcePath,
+        launchArgs,
+        launchArgsText,
+        outputCid,
+        outputTitle: null,
+        outputSchemaCid: null,
+        outputAvailable: null,
+        candidateOutputCid,
+        candidateOutputTitle: null,
+        candidateOutputAvailable: null,
+        confirmedCid: session.confirmedCid ?? sdk?.confirmedCid ?? null,
+        lastSavedRevision: sdk?.lastSavedRevision ?? null,
+        hasPendingDraft: Boolean(pendingDraft),
+        pendingDraft,
+        published: session.published ?? null,
         phase: historyRec ? historyRec.status : "session-only",
         sessionStatus: session.status,
         ...(session.reason ? { sessionReason: session.reason } : {}),
         readOnly: session.readOnly,
-        startedAt: historyRec?.startedAt ?? session.openedAt,
+        startedAt: historyRec?.startedAt ?? (session.openedAt || null),
         endedAt: session.endedAt ?? historyRec?.endedAt ?? null,
         revision: session.revision,
         dirty: sdk ? sdk.dirty : null,
@@ -1310,63 +1588,154 @@ export class SystemConsoleHost {
       });
     }
 
-    // Unlinked sessions without runId are already included above; ensure dedup if any
-    void unlinkedSessions;
-
+    const historyPage = this.ports.listHistoryRuns(
+      options.historyLimit,
+      options.beforeId,
+    );
     const historyEntries: ConsoleRunEntry[] = [];
-    if (scope === "history" || scope === "all") {
-      const page = this.ports.listHistoryRuns(100);
-      for (const rec of page.items) {
-        // Confirmed terminal history takes precedence if a finalizing runId is already persisted.
-        if (seenRunIds.has(rec.id)) {
-          const idx = activeEntries.findIndex((item) => item.runId === rec.id);
-          if (idx >= 0 && activeEntries[idx]!.phase === "finalizing") {
-            activeEntries.splice(idx, 1);
-          }
+    for (const rec of historyPage.items) {
+      // Confirmed terminal history takes precedence if a finalizing runId is already persisted.
+      if (seenRunIds.has(rec.id)) {
+        const idx = activeEntries.findIndex((item) => item.runId === rec.id);
+        if (idx >= 0 && activeEntries[idx]!.phase === "finalizing") {
+          activeEntries.splice(idx, 1);
         }
-        const linked = sessionByRunId.get(rec.id);
-        const sdk = linked?.sdkMetadata ?? null;
-        historyEntries.push({
-          key: `history:${rec.id}`,
-          runId: rec.id,
-          sessionId: linked?.sessionId ?? null,
-          origin: rec.origin,
-          appCid: rec.appCid,
-          inputCid: sdk?.inputCid ?? null,
-          outputCid: rec.outputCid,
-          candidateOutputCid: linked?.candidateOutputCid ?? null,
-          phase: rec.status,
-          sessionStatus: linked?.status ?? null,
-          readOnly: linked?.readOnly ?? null,
-          startedAt: rec.startedAt,
-          endedAt: rec.endedAt,
-          revision: linked?.revision ?? null,
-          dirty: sdk ? sdk.dirty : null,
-          submitted: Boolean(rec.outputCid && rec.status === "succeeded"),
-          changedFromInput: sdk ? sdk.changedFromInput : null,
-          checkpointsCount: linked?.checkpoints.length ?? 0,
-          metadataSource: linked?.metadataSource ?? "none",
-          metadataObservedAt: sdk?.receivedAt ?? rec.endedAt,
-          webUrl: null,
-          viewUri: linked?.viewUri ?? null,
-          pid: linked?.pid ?? null,
-          processAlive: false,
-          historyEnabled: true,
-          logState: rec.log ?? "disabled",
-          retentionState: rec.retention.state,
-          error: rec.error?.message ?? null,
-        });
       }
+      const linked = sessionByRunId.get(rec.id);
+      const sdk = linked?.sdkMetadata ?? null;
+      const source = parseSourceTarget({
+        openTarget: null,
+        sessionTarget: linked?.target ?? null,
+        sessionSwarm: linked?.swarm ?? null,
+        swarmAliasByUrl,
+      });
+      const { launchArgs, launchArgsText } = this.redactLaunchArgsOrNull(
+        rec.argv,
+      );
+      const inputCid =
+        sdk?.inputCid ?? (linked?.mode === "open" ? linked.bundleCid : null);
+      const outputCid = rec.outputCid;
+      const candidateOutputCid = linked?.candidateOutputCid ?? null;
+      const pendingDraft = linked?.pendingDraft ?? null;
+
+      historyEntries.push({
+        key: `history:${rec.id}`,
+        runId: rec.id,
+        sessionId: linked?.sessionId ?? null,
+        origin: rec.origin,
+        appCid: rec.appCid,
+        appTitle: null,
+        inputCid,
+        contentTitle: null,
+        sourceTarget: source.sourceTarget,
+        sourceSwarm: source.sourceSwarm,
+        sourcePath: source.sourcePath,
+        launchArgs,
+        launchArgsText,
+        outputCid,
+        outputTitle: null,
+        outputSchemaCid: null,
+        outputAvailable: null,
+        candidateOutputCid,
+        candidateOutputTitle: null,
+        candidateOutputAvailable: null,
+        confirmedCid: linked?.confirmedCid ?? sdk?.confirmedCid ?? null,
+        lastSavedRevision: sdk?.lastSavedRevision ?? null,
+        hasPendingDraft: Boolean(pendingDraft),
+        pendingDraft,
+        published: linked?.published ?? null,
+        phase: rec.status,
+        sessionStatus: linked?.status ?? null,
+        ...(linked?.reason ? { sessionReason: linked.reason } : {}),
+        readOnly: linked?.readOnly ?? null,
+        startedAt: rec.startedAt || null,
+        endedAt: rec.endedAt || null,
+        revision: linked?.revision ?? null,
+        dirty: sdk ? sdk.dirty : null,
+        submitted: Boolean(rec.outputCid && rec.status === "succeeded"),
+        changedFromInput: sdk ? sdk.changedFromInput : null,
+        checkpointsCount: linked?.checkpoints.length ?? 0,
+        metadataSource: linked?.metadataSource ?? "none",
+        metadataObservedAt: sdk?.receivedAt ?? rec.endedAt,
+        webUrl: null,
+        viewUri: linked?.viewUri ?? null,
+        pid: linked?.pid ?? null,
+        processAlive: false,
+        historyEnabled: true,
+        logState: rec.log ?? "disabled",
+        retentionState: rec.retention.state,
+        error: rec.error?.message ?? null,
+      });
     }
 
-    const needsAttention = (entry: ConsoleRunEntry) =>
-      entry.sessionStatus === "crashed" ||
-      entry.sessionStatus === "interrupted" ||
-      entry.sessionStatus === "disconnected";
+    let resolvedActive = activeEntries;
+    let resolvedHistory = historyEntries;
+    if (options.resolveMetadata) {
+      const cidsToResolve: Array<string | null> = [];
+      for (const entry of [...activeEntries, ...historyEntries]) {
+        cidsToResolve.push(
+          entry.appCid,
+          entry.inputCid,
+          entry.outputCid,
+          entry.candidateOutputCid,
+        );
+      }
+      const metaByCid = await this.bundleMetaResolver.resolveMany(
+        cidsToResolve,
+        options.signal,
+      );
+      resolvedActive = activeEntries.map((entry) =>
+        this.applyBundleMeta(entry, metaByCid),
+      );
+      resolvedHistory = historyEntries.map((entry) =>
+        this.applyBundleMeta(entry, metaByCid),
+      );
+    }
+
+    const sortedNonTerminal = [...resolvedActive].sort((a, b) =>
+      compareTimestampDesc(a.startedAt, b.startedAt),
+    );
+    const sortedHistory = [...resolvedHistory].sort((a, b) =>
+      compareTimestampDesc(a.endedAt ?? a.startedAt, b.endedAt ?? b.startedAt),
+    );
+
+    const activeGroup = sortedNonTerminal.filter(
+      (entry) => !isAttentionEntry(entry),
+    );
+    const nonTerminalAttention = sortedNonTerminal.filter(isAttentionEntry);
+    const historyAttention = sortedHistory.filter(isAttentionEntry);
+    const attentionGroup = [...nonTerminalAttention, ...historyAttention];
+
+    const allMap = new Map<string, ConsoleRunEntry>();
+    for (const entry of sortedNonTerminal) {
+      allMap.set(entry.key, entry);
+    }
+    for (const entry of sortedHistory) {
+      if (!allMap.has(entry.key)) {
+        allMap.set(entry.key, entry);
+      }
+    }
+    const allGroup = [...allMap.values()];
+
+    const historyLimited =
+      historyPage.nextBefore !== null ||
+      historyPage.items.length >= options.historyLimit;
+
     return {
-      active: activeEntries.filter((entry) => !needsAttention(entry)),
-      attention: activeEntries.filter(needsAttention),
-      history: historyEntries,
+      all: allGroup,
+      active: activeGroup,
+      attention: attentionGroup,
+      history: sortedHistory,
+      historyPageOrder: resolvedHistory,
+      counts: {
+        all: allGroup.length,
+        active: activeGroup.length,
+        attention: attentionGroup.length,
+        history: sortedHistory.length,
+        scope: "loaded-sample",
+      },
+      nextHistoryBefore: historyPage.nextBefore,
+      historyLimited,
     };
   }
 
@@ -1477,7 +1846,11 @@ export class SystemConsoleHost {
 
       if (kind === "overview") {
         assertAllowedKeys(req, ["kind"], "overview query");
-        const runs = this.buildCombinedRuns("all");
+        const runs = await this.buildCombinedRuns({
+          historyLimit: 100,
+          resolveMetadata: false,
+          signal,
+        });
         let connectionsObs: Observation<{
           total: number;
           stale: number;
@@ -1913,17 +2286,18 @@ export class SystemConsoleHost {
           ["kind", "scope", "limit", "cursor"],
           "runs query",
         );
-        const scope =
+        const scope: RunsScope =
           req.scope === undefined
             ? "active"
-            : req.scope === "active" ||
+            : req.scope === "all" ||
+                req.scope === "active" ||
                 req.scope === "history" ||
                 req.scope === "attention"
               ? req.scope
               : (() => {
                   throw consoleError(
                     "CONSOLE_INVALID_ARGUMENT",
-                    'Field "scope" must be "active", "attention" or "history".',
+                    'Field "scope" must be "all", "active", "attention" or "history".',
                   );
                 })();
         const limit = parseLimit(req.limit, 25);
@@ -1933,90 +2307,82 @@ export class SystemConsoleHost {
           this.ports.generation,
         );
         if (scope === "active" || scope === "attention") {
-          const combined = this.buildCombinedRuns(scope)[scope];
+          const combined = await this.buildCombinedRuns({
+            historyLimit: Math.max(limit, 100),
+            resolveMetadata: true,
+            signal,
+          });
+          const list = combined[scope];
           const offset =
             typeof cursor?.offset === "number" && cursor.offset >= 0
               ? cursor.offset
               : 0;
-          const items = combined.slice(offset, offset + limit);
+          const items = list.slice(offset, offset + limit);
           const nextCursor =
-            offset + limit < combined.length
+            offset + limit < list.length
               ? encodeCursor({
                   scope: `runs:${scope}`,
                   generation: this.ports.generation,
                   offset: offset + limit,
                 })
               : null;
-          return {
+          const response: RunsResponse = {
             snapshotVersion,
             sampledAt,
             scope,
             items,
             nextCursor,
+            counts: combined.counts,
+            historyLimited: combined.historyLimited,
             coverage: {
               daemonManaged: true,
               cliRegistered: true,
               unregisteredOsProcesses: false,
             },
           };
+          return response;
         }
+
         const beforeId =
           typeof cursor?.beforeId === "string" ? cursor.beforeId : undefined;
-        const page = this.ports.listHistoryRuns(limit, beforeId);
-        const sessionsByRun = new Map(
-          this.ports
-            .listSessions()
-            .filter((s) => s.runId)
-            .map((s) => [s.runId!, s]),
-        );
-        const items: ConsoleRunEntry[] = page.items.map((rec) => {
-          const linked = sessionsByRun.get(rec.id);
-          const sdk = linked?.sdkMetadata ?? null;
-          return {
-            key: `history:${rec.id}`,
-            runId: rec.id,
-            sessionId: linked?.sessionId ?? null,
-            origin: rec.origin,
-            appCid: rec.appCid,
-            inputCid: sdk?.inputCid ?? null,
-            outputCid: rec.outputCid,
-            candidateOutputCid: linked?.candidateOutputCid ?? null,
-            phase: rec.status,
-            sessionStatus: linked?.status ?? null,
-            ...(linked?.reason ? { sessionReason: linked.reason } : {}),
-            readOnly: linked?.readOnly ?? null,
-            startedAt: rec.startedAt,
-            endedAt: rec.endedAt,
-            revision: linked?.revision ?? null,
-            dirty: sdk ? sdk.dirty : null,
-            submitted: Boolean(rec.outputCid && rec.status === "succeeded"),
-            changedFromInput: sdk ? sdk.changedFromInput : null,
-            checkpointsCount: linked?.checkpoints.length ?? 0,
-            metadataSource: linked?.metadataSource ?? "none",
-            metadataObservedAt: sdk?.receivedAt ?? rec.endedAt,
-            webUrl: null,
-            viewUri: linked?.viewUri ?? null,
-            pid: linked?.pid ?? null,
-            processAlive: false,
-            historyEnabled: true,
-            logState: rec.log ?? "disabled",
-            retentionState: rec.retention.state,
-            error: rec.error?.message ?? null,
-          };
+        const combined = await this.buildCombinedRuns({
+          historyLimit: limit,
+          ...(beforeId !== undefined ? { beforeId } : {}),
+          resolveMetadata: true,
+          signal,
         });
-        return {
+        const items =
+          scope === "all"
+            ? beforeId !== undefined
+              ? combined.history
+              : combined.all
+            : combined.historyPageOrder;
+        const nextCursor = combined.nextHistoryBefore
+          ? encodeCursor({
+              scope: `runs:${scope}`,
+              generation: this.ports.generation,
+              beforeId: combined.nextHistoryBefore,
+            })
+          : null;
+        const response: RunsResponse = {
           snapshotVersion,
           sampledAt,
           scope,
           items,
-          nextCursor: page.nextBefore
-            ? encodeCursor({
-                scope: "runs:history",
-                generation: this.ports.generation,
-                beforeId: page.nextBefore,
-              })
-            : null,
+          nextCursor,
+          counts: combined.counts,
+          historyLimited: combined.historyLimited,
+          ...(scope === "all"
+            ? {
+                coverage: {
+                  daemonManaged: true,
+                  cliRegistered: true,
+                  unregisteredOsProcesses: false,
+                },
+              }
+            : {}),
         };
+        return response;
       }
 
       if (kind === "session") {
@@ -2035,7 +2401,46 @@ export class SystemConsoleHost {
           );
         }
         const allowedActions = this.allowedCloseActions(session);
-        return {
+        const activeRun = session.runId
+          ? (this.ports
+              .listActiveRuns()
+              .find((run) => run.id === session.runId) ?? null)
+          : null;
+        const historyRun = session.runId
+          ? this.ports.getHistoryRun(session.runId)
+          : null;
+        const swarmAliasByUrl = await this.buildSwarmAliasByUrl();
+        const source = parseSourceTarget({
+          openTarget: activeRun?.openTarget ?? null,
+          sessionTarget: session.target,
+          sessionSwarm: session.swarm,
+          swarmAliasByUrl,
+        });
+        const rawArgv = activeRun?.argv ?? historyRun?.argv ?? null;
+        const { launchArgs, launchArgsText } =
+          this.redactLaunchArgsOrNull(rawArgv);
+        const sdk = session.sdkMetadata;
+        const inputCid =
+          activeRun?.inputCid ??
+          sdk?.inputCid ??
+          (session.mode === "open" ? session.bundleCid : null);
+        const outputCid = session.outputCid ?? historyRun?.outputCid ?? null;
+        const candidateOutputCid = session.candidateOutputCid ?? null;
+        const metaByCid = await this.bundleMetaResolver.resolveMany(
+          [session.appCid, inputCid, outputCid, candidateOutputCid],
+          signal,
+        );
+        const appMeta = session.appCid
+          ? metaByCid.get(session.appCid)
+          : undefined;
+        const inputMeta = inputCid ? metaByCid.get(inputCid) : undefined;
+        const outputMeta = outputCid ? metaByCid.get(outputCid) : undefined;
+        const candidateMeta = candidateOutputCid
+          ? metaByCid.get(candidateOutputCid)
+          : undefined;
+        const pendingDraft = session.pendingDraft ?? null;
+
+        const response: SessionDetailResponse = {
           snapshotVersion,
           sampledAt,
           session: {
@@ -2046,12 +2451,36 @@ export class SystemConsoleHost {
             controlVersion: computeControlVersion(session),
             isSelf: session.runId === caller.runId,
             allowedCloseActions: allowedActions,
+            appTitle: appMeta?.title ?? null,
+            contentTitle: inputCid ? (inputMeta?.title ?? null) : null,
+            sourceTarget: source.sourceTarget,
+            sourceSwarm: source.sourceSwarm,
+            sourcePath: source.sourcePath,
+            launchArgs,
+            launchArgsText,
+            confirmedCid: session.confirmedCid ?? sdk?.confirmedCid ?? null,
+            lastSavedRevision: sdk?.lastSavedRevision ?? null,
+            hasPendingDraft: Boolean(pendingDraft),
+            pendingDraft,
+            published: session.published ?? null,
+            outputTitle: outputCid ? (outputMeta?.title ?? null) : null,
+            outputSchemaCid: outputCid ? (outputMeta?.schemaCid ?? null) : null,
+            outputAvailable: outputCid
+              ? (outputMeta?.available ?? false)
+              : null,
+            candidateOutputTitle: candidateOutputCid
+              ? (candidateMeta?.title ?? null)
+              : null,
+            candidateOutputAvailable: candidateOutputCid
+              ? (candidateMeta?.available ?? false)
+              : null,
           },
           recentOperations: this.operations
             .list()
             .filter((op) => op.sessionId === session.sessionId)
             .slice(0, 10),
         };
+        return response;
       }
 
       if (kind === "connections") {

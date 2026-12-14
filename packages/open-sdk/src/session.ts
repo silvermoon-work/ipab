@@ -226,6 +226,8 @@ export interface CreateOpenSessionOptions<Model> {
   readonly editor: EditorDefinition<Model>;
   readonly bundleCid: string;
   readonly storage: OpenStorage;
+  /** Trusted host-managed identity. Omit when unavailable; never synthesize an ID. */
+  readonly sessionId?: string;
   readonly readOnly?: boolean;
   readonly signal?: AbortSignal;
   readonly onDiagnostic?: (message: string) => void;
@@ -236,6 +238,15 @@ export async function createOpenSession<Model>(
   options: CreateOpenSessionOptions<Model>,
 ): Promise<OpenSession<Model>> {
   options.signal?.throwIfAborted();
+  if (
+    options.sessionId !== undefined &&
+    (typeof options.sessionId !== "string" || !options.sessionId.trim())
+  ) {
+    throw new Error(
+      "Open session identity must be a non-empty host session ID",
+    );
+  }
+  const sessionId = options.sessionId ?? null;
   const { editor } = options;
   const types = await supportedTypes(editor);
   const source = await options.storage.open(options.bundleCid, {
@@ -667,9 +678,15 @@ export async function createOpenSession<Model>(
         const copy = structuredClone(
           editor.model.parse(structuredClone(model)),
         );
-        const result: unknown = await queryDef.execute(copy, parsedInput, {
-          signal: activeSignal,
-        });
+        const result: unknown = await queryDef.execute(
+          copy,
+          parsedInput,
+          Object.freeze({
+            signal: activeSignal,
+            sessionId,
+            revision,
+          }),
+        );
         activeSignal.throwIfAborted();
         return cloneToolResult(result);
       });

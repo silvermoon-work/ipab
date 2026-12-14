@@ -1662,6 +1662,14 @@ describe(
         "", // invalid link CID response
         null, // invalid channelOpen response (non-object)
         { channelId: "", maxFrameBytes: 0 }, // invalid channelOpen fields
+        { channelId: "ch-bad", maxFrameBytes: 4096, sessionId: "" },
+        { channelId: "ch-bad", maxFrameBytes: 4096, sessionId: 7 },
+        { channelId: "ch-old", maxFrameBytes: 4096 },
+        {
+          channelId: "ch-managed",
+          maxFrameBytes: 4096,
+          sessionId: "s-authority",
+        },
       ];
       let idx = 0;
       const stubClient = createContext(
@@ -1703,6 +1711,17 @@ describe(
         await expect(
           stubClient.context.openChannel("ipab.bad2"),
         ).rejects.toMatchObject({ code: "OPERATION_FAILED" });
+        await expect(
+          stubClient.context.openChannel("ipab.bad3"),
+        ).rejects.toMatchObject({ code: "OPERATION_FAILED" });
+        await expect(
+          stubClient.context.openChannel("ipab.bad4"),
+        ).rejects.toMatchObject({ code: "OPERATION_FAILED" });
+        const oldChannel = await stubClient.context.openChannel("ipab.old");
+        expect(oldChannel.sessionId).toBeUndefined();
+        const managed = await stubClient.context.openChannel("ipab.managed");
+        expect(managed.sessionId).toBe("s-authority");
+        expect(managed.sessionId).not.toBe(managed.channelId);
       } finally {
         stubClient.close();
       }

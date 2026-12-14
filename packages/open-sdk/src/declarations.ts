@@ -100,6 +100,15 @@ export interface BundleCodec<
   ): Promise<SaveResult> | SaveResult;
 }
 
+/** Captured with the query's model inside the session's serial execution slot. */
+export interface OpenQueryContext {
+  readonly signal?: AbortSignal;
+  /** Host-managed session identity; null for hosts that do not supply it. */
+  readonly sessionId: string | null;
+  /** Authoritative model revision, not a save counter or confirmed Bundle identity. */
+  readonly revision: number;
+}
+
 /** 2. Query: read-only content slice / projection (never mutates Model; available in Viewer and Editor sessions). */
 export interface ViewerQuery<Model, Input = unknown> {
   readonly description: string;
@@ -109,7 +118,7 @@ export interface ViewerQuery<Model, Input = unknown> {
   execute(
     model: Readonly<Model>,
     input: Input,
-    ctx: { readonly signal?: AbortSignal },
+    ctx: OpenQueryContext,
   ): Promise<CallToolResult> | CallToolResult;
 }
 

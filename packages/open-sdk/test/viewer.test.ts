@@ -17,6 +17,7 @@ import {
   type ViewerCodec,
   type ViewerDefinition,
   type ViewerSessionOutcome,
+  type OpenQueryContext,
 } from "../src/viewer/index.js";
 import * as viewerEntry from "../src/viewer/index.js";
 
@@ -51,9 +52,14 @@ const docViewer = defineViewer({
       description: "Read the document",
       input: z.object({}).strict(),
       viewUri: "ui://test-doc-viewer/main",
-      execute: (model) => ({
+      execute: (model, _input, ctx) => ({
         content: [],
-        structuredContent: { title: model.title, length: model.body.length },
+        structuredContent: {
+          title: model.title,
+          length: model.body.length,
+          sessionId: ctx.sessionId,
+          revision: ctx.revision,
+        },
       }),
     },
   },
@@ -67,7 +73,7 @@ const docViewer = defineViewer({
   ],
 });
 
-function createChannelPair(): {
+function createChannelPair(sessionId: string | null = "s-viewer"): {
   readonly serverChannel: IpabChannel;
   readonly clientChannel: IpabChannel;
 } {
@@ -89,6 +95,7 @@ function createChannelPair(): {
 
   const serverChannel: IpabChannel = {
     channelId: "ch-viewer-1",
+    ...(sessionId !== null ? { sessionId } : {}),
     name: "ipab.mcp",
     get closed() {
       return closed;
@@ -374,85 +381,94 @@ describe(
 );
 
 describe("runViewer read-only lifecycle", { tags: ["unit"] }, () => {
-  it("registers only queries, session_state (ViewerSessionMeta), and close; close submits inputCid", async () => {
-    const { serverChannel, clientChannel } = createChannelPair();
-    const host = createMockHostContext(serverChannel);
+  it.each(["s-viewer", null])(
+    "keeps viewer tools read-only and binds query identity %s; close submits inputCid",
+    async (sessionId) => {
+      const { serverChannel, clientChannel } = createChannelPair(sessionId);
+      const host = createMockHostContext(serverChannel);
 
-    const running = runViewer({
-      viewer: docViewer,
-      bundleCid: BUNDLE_CID,
-      context: host.context,
-    });
+      const running = runViewer({
+        viewer: docViewer,
+        bundleCid: BUNDLE_CID,
+        context: host.context,
+      });
 
-    const client = new Client({ name: "viewer-test-client", version: "1.0.0" });
-    await client.connect(createIpabChannelTransport(clientChannel));
+      const client = new Client({
+        name: "viewer-test-client",
+        version: "1.0.0",
+      });
+      await client.connect(createIpabChannelTransport(clientChannel));
 
-    const { tools } = await client.listTools();
-    const toolNames = tools.map((tool) => tool.name);
-    expect(toolNames).toEqual(["read_doc", "session_state", "close"]);
-    expect(toolNames).not.toContain("save");
-    expect(toolNames).not.toContain("session_suspend");
-    expect(toolNames).not.toContain("restore_draft");
-    expect(toolNames).not.toContain("discard_draft");
+      const { tools } = await client.listTools();
+      const toolNames = tools.map((tool) => tool.name);
+      expect(toolNames).toEqual(["read_doc", "session_state", "close"]);
+      expect(toolNames).not.toContain("save");
+      expect(toolNames).not.toContain("session_suspend");
+      expect(toolNames).not.toContain("restore_draft");
+      expect(toolNames).not.toContain("discard_draft");
 
-    // Verify viewer never touches draft or write host primitives
-    expect(host.getOpenDraft).not.toHaveBeenCalled();
-    expect(host.deriveBundle).not.toHaveBeenCalled();
-    expect(host.saveOpenTarget).not.toHaveBeenCalled();
+      // Verify viewer never touches draft or write host primitives
+      expect(host.getOpenDraft).not.toHaveBeenCalled();
+      expect(host.deriveBundle).not.toHaveBeenCalled();
+      expect(host.saveOpenTarget).not.toHaveBeenCalled();
 
-    // Verify session_state returns ViewerSessionMeta without dirty/confirmedCid/pendingDraft
-    const stateResult = await client.callTool({
-      name: "session_state",
-      arguments: {},
-    });
-    expect(stateResult.isError).not.toBe(true);
-    const statePayload = stateResult.structuredContent as {
-      model: DocModel;
-      meta: Record<string, unknown>;
-    };
-    expect(statePayload.model).toEqual({ title: "Hello", body: "World" });
-    expect(statePayload.meta).toMatchObject({
-      status: "open",
-      bundle: {
-        cid: BUNDLE_CID,
-        title: "Sample Doc",
-        description: "Read-only sample",
-      },
-    });
-    expect("dirty" in statePayload.meta).toBe(false);
-    expect("confirmedCid" in statePayload.meta).toBe(false);
-    expect("pendingDraft" in statePayload.meta).toBe(false);
+      // Verify session_state returns ViewerSessionMeta without dirty/confirmedCid/pendingDraft
+      const stateResult = await client.callTool({
+        name: "session_state",
+        arguments: {},
+      });
+      expect(stateResult.isError).not.toBe(true);
+      const statePayload = stateResult.structuredContent as {
+        model: DocModel;
+        meta: Record<string, unknown>;
+      };
+      expect(statePayload.model).toEqual({ title: "Hello", body: "World" });
+      expect(statePayload.meta).toMatchObject({
+        status: "open",
+        bundle: {
+          cid: BUNDLE_CID,
+          title: "Sample Doc",
+          description: "Read-only sample",
+        },
+      });
+      expect("dirty" in statePayload.meta).toBe(false);
+      expect("confirmedCid" in statePayload.meta).toBe(false);
+      expect("pendingDraft" in statePayload.meta).toBe(false);
 
-    // Query works
-    const queryResult = await client.callTool({
-      name: "read_doc",
-      arguments: {},
-    });
-    expect(queryResult.isError).not.toBe(true);
-    expect(queryResult.structuredContent).toEqual({
-      title: "Hello",
-      length: 5,
-    });
+      // Query works
+      const queryResult = await client.callTool({
+        name: "read_doc",
+        arguments: {},
+      });
+      expect(queryResult.isError).not.toBe(true);
+      expect(queryResult.structuredContent).toEqual({
+        title: "Hello",
+        length: 5,
+        sessionId,
+        revision: 0,
+      });
+      expectTypeOf<OpenQueryContext>().toEqualTypeOf<editorEntry.OpenQueryContext>();
 
-    // Close submits inputCid directly and returns ViewerSessionOutcome
-    const closeResult = await client.callTool({
-      name: "close",
-      arguments: {},
-    });
-    expect(closeResult.isError).not.toBe(true);
-    expect(closeResult.structuredContent).toEqual({
-      status: "closed",
-      bundleCid: BUNDLE_CID,
-    });
+      // Close submits inputCid directly and returns ViewerSessionOutcome
+      const closeResult = await client.callTool({
+        name: "close",
+        arguments: {},
+      });
+      expect(closeResult.isError).not.toBe(true);
+      expect(closeResult.structuredContent).toEqual({
+        status: "closed",
+        bundleCid: BUNDLE_CID,
+      });
 
-    const outcome = await running;
-    expectTypeOf(outcome).toEqualTypeOf<ViewerSessionOutcome>();
-    expect(outcome).toEqual({ status: "closed", bundleCid: BUNDLE_CID });
-    expect(host.submitted).toEqual([BUNDLE_CID]);
-    expect(host.clearOpenDraft).not.toHaveBeenCalled();
+      const outcome = await running;
+      expectTypeOf(outcome).toEqualTypeOf<ViewerSessionOutcome>();
+      expect(outcome).toEqual({ status: "closed", bundleCid: BUNDLE_CID });
+      expect(host.submitted).toEqual([BUNDLE_CID]);
+      expect(host.clearOpenDraft).not.toHaveBeenCalled();
 
-    await client.close();
-  });
+      await client.close();
+    },
+  );
 
   it("aborts cleanly on unexpected channel disconnect without submitting", async () => {
     const { serverChannel, clientChannel } = createChannelPair();

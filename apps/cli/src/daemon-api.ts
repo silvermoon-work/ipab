@@ -8301,6 +8301,7 @@ export class DaemonService {
           owner: h.owner,
           output: h.output,
           appCid: h.appCid,
+          sessionId: options.sessionId,
           fatal: options.fatal,
           ...(h.resolveBundleReference !== undefined
             ? { resolveBundleReference: h.resolveBundleReference }

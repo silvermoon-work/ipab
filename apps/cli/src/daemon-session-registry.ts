@@ -24,6 +24,7 @@ import {
   type ToolAnnotations,
 } from "@modelcontextprotocol/sdk/types.js";
 import { CID } from "multiformats/cid";
+import { sha256 } from "multiformats/hashes/sha2";
 import {
   DEFAULT_MANAGED_APP_GRACE_MS,
   MAX_OPEN_DESCRIPTOR_LINE_BYTES,
@@ -35,6 +36,19 @@ import {
   type Reply,
 } from "./context.js";
 import type { PreparedOpenTargetInfo, PreparedRun } from "./daemon-client.js";
+import {
+  BUILTIN_CONSOLE_URI,
+  createEmbedKernelChannelHandler,
+  EmbedSessionError,
+  EmbedSessionManager,
+  IPAB_EMBED_CHANNEL_NAME,
+  type EmbedAttachment,
+  type EmbedHostSessionRecord,
+  type EmbedLimitsConfig,
+  type EmbedRegistryHost,
+  type EmbedSessionTargetSpec,
+  type EphemeralSessionLifecycle,
+} from "./daemon-embed-session.js";
 import {
   MCP_APPS_EXTENSION_ID,
   MCP_APPS_MIME_TYPE,
@@ -106,6 +120,7 @@ export interface SessionStatusReason {
     | "completed"
     | "user_cancelled"
     | "idle_timeout"
+    | "embed_parent_cleanup"
     | "daemon_shutdown"
     | "channel_disconnected"
     | "daemon_restart_lost_process"
@@ -174,6 +189,7 @@ const REASON_CODES: readonly SessionStatusReason["code"][] = [
   "completed",
   "user_cancelled",
   "idle_timeout",
+  "embed_parent_cleanup",
   "daemon_shutdown",
   "channel_disconnected",
   "daemon_restart_lost_process",
@@ -310,6 +326,8 @@ export interface SessionReadOnlySnapshot extends SessionDetail {
   readonly hasFinishTool: boolean;
   readonly hasCancelTool: boolean;
   readonly processAlive: boolean | null;
+  readonly embeddedViewportCount: number;
+  readonly ephemeralOwnerSessionId: string | null;
 }
 
 export type PreparedOpenTarget = PreparedOpenTargetInfo;
@@ -677,6 +695,14 @@ export interface SessionRegistryOptions {
   readonly getDaemonPort?: () => number | null;
   readonly openBrowserUrl?: (url: string) => void;
   readonly getRunRecord?: (runId: string) => RunRecord | undefined;
+  readonly embedLimits?: Partial<EmbedLimitsConfig>;
+  readonly getBuiltinConsoleCid?: () => string | null;
+  readonly isRunEmbedCapable?: (runId: string) => boolean;
+  readonly canRunReadEmbedTarget?: (
+    runId: string,
+    target: string,
+    swarm: string | null,
+  ) => Promise<boolean> | boolean;
 }
 
 export class SessionRegistryError extends HostError {
@@ -735,6 +761,10 @@ interface InternalSession {
   assetsBundleCids: string[];
   primaryAssetsBundleCid: string | null;
   resolvedAssetBundles: Map<string, ResolvedAppAssetsBundle>;
+  inlineAssetViews: Map<
+    string,
+    { readonly cid: string; readonly bytes: Uint8Array }
+  >;
   assetsBundleResolvedRoots: Set<string>;
   invalidAssetRootViewUris: Set<string>;
   assetsBundleResolvedForAppCid: string | null;
@@ -764,6 +794,11 @@ interface InternalSession {
   toolsLoaded: boolean;
   attachedViewports: Set<string>;
   attachedBrowserClients: Set<string>;
+  embeddedViewports: Map<string, EmbedAttachment>;
+  childEmbedIds: Set<string>;
+  ephemeralLifecycle: EphemeralSessionLifecycle;
+  embedDepth: number;
+  embedCapable: boolean;
   lastActivityAt: number;
   detachedAt: number | null;
   idleTimer?: NodeJS.Timeout | undefined;
@@ -1409,6 +1444,7 @@ function startInProcessManagedApp(
     readonly openBrowser?: boolean;
     readonly graceMs: number;
     readonly onDiagnostic: (text: string) => void;
+    readonly extraChannels?: ReadonlyMap<string, KernelChannelHandler>;
     readonly spawnChild?: (
       command: string,
       args: readonly string[],
@@ -1736,6 +1772,13 @@ function startInProcessManagedApp(
         },
       ],
     ]);
+    if (options.extraChannels) {
+      for (const [channelName, channelHandler] of options.extraChannels) {
+        if (!channels.has(channelName)) {
+          channels.set(channelName, channelHandler);
+        }
+      }
+    }
     try {
       contextServer = runHost.attachContextServer!(prepared.runId, child, {
         fatal: (error) => {
@@ -1967,8 +2010,9 @@ function startInProcessManagedApp(
   };
 }
 
-export class SessionRegistry {
+export class SessionRegistry implements EmbedRegistryHost {
   readonly maxSessions: number;
+  readonly embedManager: EmbedSessionManager;
   private readonly stateDir: string;
   private readonly startupTimeoutMs: number;
   private readonly downstreamTimeoutMs: number;
@@ -1999,21 +2043,34 @@ export class SessionRegistry {
   ) => Promise<DownstreamMcpClient>;
   private readonly isProcessAlive: (pid: number) => boolean;
   private readonly onDiagnostic: (text: string) => void;
-  private readonly getDaemonPort: (() => number | null) | undefined;
+  private readonly getDaemonPortFn: (() => number | null) | undefined;
   private readonly openBrowserUrlFn: ((url: string) => void) | undefined;
   private readonly getRunRecord:
     ((runId: string) => RunRecord | undefined) | undefined;
+  private readonly getBuiltinConsoleCidFn: (() => string | null) | undefined;
+  private readonly isRunEmbedCapableFn:
+    ((runId: string) => boolean) | undefined;
+  private readonly canRunReadEmbedTargetFn:
+    | ((
+        runId: string,
+        target: string,
+        swarm: string | null,
+      ) => Promise<boolean> | boolean)
+    | undefined;
   private shuttingDown = false;
 
   private readonly sessions = new Map<string, InternalSession>();
   private readonly inFlightOpenByKey = new Map<
     string,
-    Promise<{
-      readonly session: SessionSummary;
-      readonly tools: AppToolInlineSummary[];
-      readonly views: readonly AppViewSpec[];
-      readonly reused: boolean;
-    }>
+    {
+      readonly promise: Promise<{
+        readonly session: SessionSummary;
+        readonly tools: AppToolInlineSummary[];
+        readonly views: readonly AppViewSpec[];
+        readonly reused: boolean;
+      }>;
+      readonly ownerSessionId: string | null;
+    }
   >();
   private pendingSessionStarts = 0;
   private nextSessionNumber = 1;
@@ -2045,8 +2102,12 @@ export class SessionRegistry {
       defaultCreateDownstreamClientFromChannel;
     this.isProcessAlive = options.isProcessAlive ?? defaultIsProcessAlive;
     this.onDiagnostic = options.onDiagnostic ?? (() => {});
-    this.getDaemonPort = options.getDaemonPort;
+    this.getDaemonPortFn = options.getDaemonPort;
     this.openBrowserUrlFn = options.openBrowserUrl;
+    this.getBuiltinConsoleCidFn = options.getBuiltinConsoleCid;
+    this.isRunEmbedCapableFn = options.isRunEmbedCapable;
+    this.canRunReadEmbedTargetFn = options.canRunReadEmbedTarget;
+    this.embedManager = new EmbedSessionManager(this, options.embedLimits);
   }
 
   /** Restore observations without inferring an App crash from lost control. */
@@ -2224,6 +2285,7 @@ export class SessionRegistry {
         assetsBundleCids: [],
         primaryAssetsBundleCid: null,
         resolvedAssetBundles: new Map(),
+        inlineAssetViews: new Map(),
         assetsBundleResolvedRoots: new Set(),
         invalidAssetRootViewUris: new Set(),
         assetsBundleResolvedForAppCid: null,
@@ -2249,6 +2311,11 @@ export class SessionRegistry {
         toolsLoaded: false,
         attachedViewports: new Set<string>(),
         attachedBrowserClients: new Set<string>(),
+        embeddedViewports: new Map<string, EmbedAttachment>(),
+        childEmbedIds: new Set<string>(),
+        ephemeralLifecycle: { kind: "managed" },
+        embedDepth: 0,
+        embedCapable: false,
         lastActivityAt: Date.now(),
         detachedAt: null,
         confirmedCid:
@@ -2356,14 +2423,48 @@ export class SessionRegistry {
     session.error = error;
     if (isSessionTerminal(status) || status === "disconnected") {
       this.clearIdleTimer(session);
+      this.clearEphemeralGraceTimer(session);
       session.detachedAt = null;
       session.exitCode = status === "finished" ? 0 : exit?.code || 1;
     } else if (status === "closing") {
       this.clearIdleTimer(session);
+      this.clearEphemeralGraceTimer(session);
     }
     if (isSessionTerminal(status)) {
       session.owned = false;
       this.resetSessionAssetBundles(session);
+    }
+    if (isSessionTerminal(status) || status === "closing") {
+      if (session.embeddedViewports.size > 0) {
+        this.embedManager.revokeAllForChild(session.sessionId, status);
+      }
+      if (session.childEmbedIds.size > 0) {
+        void this.embedManager
+          .detachAllForParent(session.sessionId, { graceMs: 0 })
+          .catch((cause: unknown) => {
+            this.onDiagnostic(
+              `[session][${session.sessionId}] Cascade embed cleanup failed: ${formatError(cause)}`,
+            );
+          });
+      }
+    }
+  }
+
+  private clearEphemeralGraceTimer(session: InternalSession): void {
+    if (session.ephemeralLifecycle.kind === "ephemeral-grace-pending") {
+      clearTimeout(session.ephemeralLifecycle.timer);
+      session.ephemeralLifecycle = { kind: "managed" };
+    }
+  }
+
+  promoteEphemeralSession(sessionId: string): void {
+    const session = this.sessions.get(sessionId);
+    if (!session) return;
+    if (session.ephemeralLifecycle.kind === "ephemeral-grace-pending") {
+      clearTimeout(session.ephemeralLifecycle.timer);
+    }
+    if (session.ephemeralLifecycle.kind !== "managed") {
+      session.ephemeralLifecycle = { kind: "managed" };
     }
   }
 
@@ -2377,7 +2478,8 @@ export class SessionRegistry {
   private hasAttachedClients(session: InternalSession): boolean {
     return (
       session.attachedViewports.size > 0 ||
-      session.attachedBrowserClients.size > 0
+      session.attachedBrowserClients.size > 0 ||
+      session.embeddedViewports.size > 0
     );
   }
 
@@ -2444,8 +2546,7 @@ export class SessionRegistry {
     if (
       session.origin === "daemon" &&
       session.status === "active" &&
-      session.attachedViewports.size === 0 &&
-      session.attachedBrowserClients.size === 0
+      !this.hasAttachedClients(session)
     ) {
       session.status = "detached";
       session.detachedAt = Date.now();
@@ -2677,6 +2778,11 @@ export class SessionRegistry {
       hasFinishTool: s.allTools.some((tool) => tool.name === "finish"),
       hasCancelTool: s.allTools.some((tool) => tool.name === "cancel"),
       processAlive,
+      embeddedViewportCount: s.embeddedViewports.size,
+      ephemeralOwnerSessionId:
+        s.ephemeralLifecycle.kind === "managed"
+          ? null
+          : s.ephemeralLifecycle.ownerSessionId,
     };
   }
 
@@ -2766,6 +2872,7 @@ export class SessionRegistry {
     session.assetsBundleCids = [];
     session.primaryAssetsBundleCid = null;
     session.resolvedAssetBundles.clear();
+    session.inlineAssetViews.clear();
     session.assetsBundleResolvedRoots.clear();
     session.assetsBundleResolvedForAppCid = null;
   }
@@ -2971,8 +3078,49 @@ export class SessionRegistry {
       if (s.assetsBundleCids.includes(canonical)) {
         return true;
       }
+      for (const inline of s.inlineAssetViews.values()) {
+        if (inline.cid === canonical) return true;
+      }
     }
     return false;
+  }
+
+  isEmbedCapableAssetBundleCid(cid: string): boolean {
+    const canonical = canonicalizeCid(cid);
+    if (!canonical) return false;
+    const maxDepth = this.embedManager.limits.maxEmbedDepth;
+    for (const s of this.sessions.values()) {
+      if (s.status !== "active" && s.status !== "detached") continue;
+      const matchesBundle =
+        s.assetsBundleCids.includes(canonical) ||
+        [...s.inlineAssetViews.values()].some(
+          (inline) => inline.cid === canonical,
+        );
+      if (!matchesBundle) continue;
+      if (
+        this.isSessionEmbedCapable(s.sessionId) &&
+        this.effectiveEmbedDepth(s.sessionId) < maxDepth
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  async registerInlineAssetHtml(
+    sessionId: string,
+    viewUri: string,
+    html: string,
+  ): Promise<string> {
+    const session = this.requireSession(sessionId);
+    const bytes = new TextEncoder().encode(html);
+    const digest = await sha256.digest(bytes);
+    const cid = CID.createV1(0x55, digest).toString();
+    session.inlineAssetViews.set(viewUri, { cid, bytes });
+    if (!session.assetsBundleCids.includes(cid)) {
+      session.assetsBundleCids.push(cid);
+    }
+    return cid;
   }
 
   async readActiveAssetBundleFile(
@@ -2983,6 +3131,22 @@ export class SessionRegistry {
     const canonical = canonicalizeCid(cid);
     if (!canonical || !this.hasActiveAssetBundleCid(canonical)) {
       return { kind: "not-found" };
+    }
+    for (const s of this.sessions.values()) {
+      if (s.status !== "active" && s.status !== "detached") continue;
+      for (const inline of s.inlineAssetViews.values()) {
+        if (inline.cid !== canonical) continue;
+        if (relativePath !== "index.html") {
+          return { kind: "not-found" };
+        }
+        if (
+          options?.maxBytes !== undefined &&
+          inline.bytes.byteLength > options.maxBytes
+        ) {
+          return { kind: "too-large", maxBytes: options.maxBytes };
+        }
+        return { kind: "file", bytes: inline.bytes };
+      }
     }
     if (!this.runHost?.readAssetBundleFile) {
       return { kind: "not-found" };
@@ -3014,43 +3178,54 @@ export class SessionRegistry {
       view?.assetRoot !== undefined
         ? normalizeAssetRootPath(view.assetRoot)
         : DEFAULT_APP_ASSET_ROOT;
-    if (!effectiveRoot) return null;
-
-    const resolvedBundle = session.resolvedAssetBundles.get(effectiveRoot);
-    if (!resolvedBundle) return null;
-
-    let entryPath: string | null = null;
-    if (view?.assetEntry !== undefined) {
-      entryPath = normalizeRelativeAssetPath(view.assetEntry);
-      if (entryPath !== null) {
-        const rootPrefix = `${effectiveRoot}/`;
-        if (entryPath.startsWith(rootPrefix)) {
-          entryPath = entryPath.slice(rootPrefix.length);
-        } else if (entryPath.startsWith("resources/")) {
-          return null;
+    if (effectiveRoot) {
+      const resolvedBundle = session.resolvedAssetBundles.get(effectiveRoot);
+      if (resolvedBundle) {
+        let entryPath: string | null = null;
+        if (view?.assetEntry !== undefined) {
+          entryPath = normalizeRelativeAssetPath(view.assetEntry);
+          if (entryPath !== null) {
+            const rootPrefix = `${effectiveRoot}/`;
+            if (entryPath.startsWith(rootPrefix)) {
+              entryPath = entryPath.slice(rootPrefix.length);
+            } else if (entryPath.startsWith("resources/")) {
+              entryPath = null;
+            }
+          }
+        }
+        if (entryPath === null && session.views.length <= 1) {
+          if (resolvedBundle.htmlEntries.includes("index.html")) {
+            entryPath = "index.html";
+          } else if (resolvedBundle.htmlEntries.length === 1) {
+            entryPath = normalizeRelativeAssetPath(
+              resolvedBundle.htmlEntries[0],
+            );
+          }
+        }
+        if (entryPath !== null) {
+          const encodedEntry = entryPath
+            .split("/")
+            .map((seg) => encodeURIComponent(seg))
+            .join("/");
+          return `${STATIC_ASSET_ROUTE_PREFIX}${encodeURIComponent(resolvedBundle.assetsBundleCid)}/${encodedEntry}`;
         }
       }
     }
-    if (entryPath === null && session.views.length <= 1) {
-      if (resolvedBundle.htmlEntries.includes("index.html")) {
-        entryPath = "index.html";
-      } else if (resolvedBundle.htmlEntries.length === 1) {
-        entryPath = normalizeRelativeAssetPath(resolvedBundle.htmlEntries[0]);
+
+    if (effectiveViewUri) {
+      const inline = session.inlineAssetViews.get(effectiveViewUri);
+      if (inline) {
+        return `${STATIC_ASSET_ROUTE_PREFIX}${encodeURIComponent(inline.cid)}/index.html`;
       }
     }
-    if (entryPath === null) return null;
 
-    const encodedEntry = entryPath
-      .split("/")
-      .map((seg) => encodeURIComponent(seg))
-      .join("/");
-    return `${STATIC_ASSET_ROUTE_PREFIX}${encodeURIComponent(resolvedBundle.assetsBundleCid)}/${encodedEntry}`;
+    return null;
   }
 
   resolveViewFrameUrl(sessionId: string, viewUri?: string): string | null {
     const framePath = this.resolveViewFramePath(sessionId, viewUri);
     if (!framePath) return null;
-    const port = this.getDaemonPort?.() ?? null;
+    const port = this.getDaemonPortFn?.() ?? null;
     if (!port || port <= 0) return null;
     return `http://127.0.0.1:${String(port)}${framePath}`;
   }
@@ -3528,11 +3703,25 @@ export class SessionRegistry {
         "SessionRegistry is not configured with a runHost.",
       );
     }
+    const embedChannel = createEmbedKernelChannelHandler({
+      manager: this.embedManager,
+      callerSessionId: sessionId,
+      canReadTarget: (target, swarm) => {
+        if (this.canRunReadEmbedTargetFn) {
+          return this.canRunReadEmbedTargetFn(prepared.runId, target, swarm);
+        }
+        return true;
+      },
+    });
+    const extraChannels = new Map<string, KernelChannelHandler>([
+      [IPAB_EMBED_CHANNEL_NAME, embedChannel],
+    ]);
     return startInProcessManagedApp(this.runHost, prepared, {
       sessionId,
       ...(openBrowser !== undefined ? { openBrowser } : {}),
       graceMs: this.graceMs,
       onDiagnostic: this.onDiagnostic,
+      extraChannels,
     });
   }
 
@@ -3549,7 +3738,7 @@ export class SessionRegistry {
     }
     if (session.channelEndpoint || session.mcpUrl) {
       const hostPath = this.getSessionBrowserHostPath(session.sessionId);
-      const daemonPort = this.getDaemonPort?.() ?? null;
+      const daemonPort = this.getDaemonPortFn?.() ?? null;
       if (hostPath && daemonPort && daemonPort > 0) {
         const browserUrl = `http://127.0.0.1:${daemonPort}${hostPath}`;
         try {
@@ -3587,6 +3776,7 @@ export class SessionRegistry {
     readonly reused: true;
   }> {
     let changed = false;
+    this.promoteEphemeralSession(session.sessionId);
     if (options.viewportId) {
       session.attachedViewports.add(options.viewportId);
     }
@@ -3620,6 +3810,8 @@ export class SessionRegistry {
       readonly viewportId?: string;
       readonly reuseKey?: string | null;
       readonly targetBaseCid?: string | null;
+      readonly ephemeralLifecycle?: EphemeralSessionLifecycle;
+      readonly embedDepth?: number;
     },
     releaseReservedSlot?: () => void,
   ): Promise<{
@@ -3646,6 +3838,7 @@ export class SessionRegistry {
       assetsBundleCids: [],
       primaryAssetsBundleCid: null,
       resolvedAssetBundles: new Map(),
+      inlineAssetViews: new Map(),
       assetsBundleResolvedRoots: new Set(),
       invalidAssetRootViewUris: new Set(),
       assetsBundleResolvedForAppCid: null,
@@ -3666,6 +3859,11 @@ export class SessionRegistry {
       toolsLoaded: false,
       attachedViewports: new Set(meta.viewportId ? [meta.viewportId] : []),
       attachedBrowserClients: new Set<string>(),
+      embeddedViewports: new Map<string, EmbedAttachment>(),
+      childEmbedIds: new Set<string>(),
+      ephemeralLifecycle: meta.ephemeralLifecycle ?? { kind: "managed" },
+      embedDepth: meta.embedDepth ?? 0,
+      embedCapable: false,
       lastActivityAt: Date.now(),
       detachedAt: null,
       confirmedCid: prepared.targetCid ?? null,
@@ -3949,7 +4147,7 @@ export class SessionRegistry {
 
       const inFlight = this.inFlightOpenByKey.get(reuseKey);
       if (inFlight) {
-        const created = await inFlight;
+        const created = await inFlight.promise;
         const targetSession = this.sessions.get(created.session.sessionId);
         if (
           targetSession &&
@@ -4024,10 +4222,11 @@ export class SessionRegistry {
     })();
 
     if (!params.newSession && reuseKey !== null) {
-      this.inFlightOpenByKey.set(reuseKey, launchTask);
+      const entry = { promise: launchTask, ownerSessionId: null };
+      this.inFlightOpenByKey.set(reuseKey, entry);
       void launchTask
         .finally(() => {
-          if (this.inFlightOpenByKey.get(reuseKey) === launchTask) {
+          if (this.inFlightOpenByKey.get(reuseKey) === entry) {
             this.inFlightOpenByKey.delete(reuseKey);
           }
         })
@@ -4135,6 +4334,7 @@ export class SessionRegistry {
       assetsBundleCids: [],
       primaryAssetsBundleCid: null,
       resolvedAssetBundles: new Map(),
+      inlineAssetViews: new Map(),
       assetsBundleResolvedRoots: new Set(),
       invalidAssetRootViewUris: new Set(),
       assetsBundleResolvedForAppCid: null,
@@ -4155,6 +4355,11 @@ export class SessionRegistry {
       toolsLoaded: false,
       attachedViewports: new Set<string>(),
       attachedBrowserClients: new Set<string>(),
+      embeddedViewports: new Map<string, EmbedAttachment>(),
+      childEmbedIds: new Set<string>(),
+      ephemeralLifecycle: { kind: "managed" },
+      embedDepth: 0,
+      embedCapable: false,
       lastActivityAt: Date.now(),
       detachedAt: null,
       confirmedCid: params.bundleCid ?? null,
@@ -4211,6 +4416,7 @@ export class SessionRegistry {
       assetsBundleCids: [],
       primaryAssetsBundleCid: null,
       resolvedAssetBundles: new Map(),
+      inlineAssetViews: new Map(),
       assetsBundleResolvedRoots: new Set(),
       invalidAssetRootViewUris: new Set(),
       assetsBundleResolvedForAppCid: null,
@@ -4232,6 +4438,11 @@ export class SessionRegistry {
       toolsLoaded: false,
       attachedViewports: new Set<string>(),
       attachedBrowserClients: new Set<string>(),
+      embeddedViewports: new Map<string, EmbedAttachment>(),
+      childEmbedIds: new Set<string>(),
+      ephemeralLifecycle: { kind: "managed" },
+      embedDepth: 0,
+      embedCapable: false,
       lastActivityAt: Date.now(),
       detachedAt: null,
       confirmedCid: params.bundleCid ?? null,
@@ -4390,6 +4601,7 @@ export class SessionRegistry {
   attachViewport(sessionId: string, viewportId: string): void {
     const session = this.sessions.get(sessionId);
     if (!session) return;
+    this.promoteEphemeralSession(sessionId);
     session.attachedViewports.add(viewportId);
     if (this.activateSession(session)) {
       session.updatedAt = new Date().toISOString();
@@ -4401,6 +4613,7 @@ export class SessionRegistry {
   attachBrowserClient(sessionId: string, clientId: string): void {
     const session = this.sessions.get(sessionId);
     if (!session) return;
+    this.promoteEphemeralSession(sessionId);
     session.attachedBrowserClients.add(clientId);
     if (this.activateSession(session)) {
       session.updatedAt = new Date().toISOString();
@@ -4817,7 +5030,11 @@ export class SessionRegistry {
     readonly sessionId: string;
     readonly save?: boolean;
     readonly publishTarget?: string;
-    readonly reason?: "user_close" | "idle_timeout" | "daemon_shutdown";
+    readonly reason?:
+      | "user_close"
+      | "idle_timeout"
+      | "daemon_shutdown"
+      | "embed_parent_cleanup";
     readonly suspendDirtyDraft?: boolean;
   }): Promise<SessionCloseResult> {
     const session = this.requireSession(params.sessionId);
@@ -4902,6 +5119,7 @@ export class SessionRegistry {
     const explicitLegacyDiscard = params.save === false && !isModernCloseModel;
 
     this.clearIdleTimer(session);
+    this.clearEphemeralGraceTimer(session);
     session.detachedAt = null;
     session.status = "closing";
     session.reason = {
@@ -4910,16 +5128,27 @@ export class SessionRegistry {
           ? "idle_timeout"
           : params.reason === "daemon_shutdown"
             ? "daemon_shutdown"
-            : explicitLegacyDiscard
-              ? "user_cancelled"
-              : "completed",
+            : params.reason === "embed_parent_cleanup"
+              ? "embed_parent_cleanup"
+              : explicitLegacyDiscard
+                ? "user_cancelled"
+                : "completed",
       source: "daemon",
       observedAt: new Date().toISOString(),
     };
     session.updatedAt = new Date().toISOString();
 
+    if (session.embeddedViewports.size > 0) {
+      this.embedManager.revokeAllForChild(session.sessionId, "closing");
+    }
+
     const closeTask = (async (): Promise<SessionCloseResult> => {
       try {
+        if (session.childEmbedIds.size > 0) {
+          await this.embedManager.detachAllForParent(session.sessionId, {
+            graceMs: 0,
+          });
+        }
         await this.persist();
         this.emitSessionState(session);
         let outputCid: string | null =
@@ -5270,6 +5499,7 @@ export class SessionRegistry {
         session.outputCid = finalOutputCid;
         session.published = published;
         session.updatedAt = new Date().toISOString();
+        this.resetSessionAssetBundles(session);
         await this.persist();
         this.emitSessionState(session);
 
@@ -5814,6 +6044,14 @@ export class SessionRegistry {
     session.unsubChannelClose = undefined;
     session.channelEndpoint = undefined;
     session.attachedViewports.clear();
+    if (session.embeddedViewports.size > 0) {
+      this.embedManager.revokeAllForChild(session.sessionId, "killed");
+    }
+    if (session.childEmbedIds.size > 0) {
+      await this.embedManager.detachAllForParent(session.sessionId, {
+        graceMs: 0,
+      });
+    }
 
     const client = session.downstreamClient;
     session.downstreamClient = undefined;
@@ -5898,6 +6136,7 @@ export class SessionRegistry {
     const dirtyToSuspend: InternalSession[] = [];
     for (const session of this.sessions.values()) {
       this.clearIdleTimer(session);
+      this.clearEphemeralGraceTimer(session);
       if (!isSessionTerminal(session.status) && session.managedApp) {
         if (
           session.origin === "daemon" &&
@@ -5988,6 +6227,318 @@ export class SessionRegistry {
       }
     }
     await Promise.allSettled(tasks);
+    await this.persist();
+  }
+
+  // --- Embedded App Session host integration (EmbedRegistryHost) ---
+
+  getDaemonPort(): number | null {
+    return this.getDaemonPortFn?.() ?? null;
+  }
+
+  getBuiltinConsoleCid(): string | null {
+    return this.getBuiltinConsoleCidFn?.() ?? null;
+  }
+
+  getSessionEventSeq(sessionId: string): number {
+    return this.sessions.get(sessionId)?.eventSeq ?? 0;
+  }
+
+  isConsoleSession(sessionId: string): boolean {
+    const session = this.sessions.get(sessionId);
+    if (!session || !session.appCid) return false;
+    if (session.appCid === BUILTIN_CONSOLE_URI) return true;
+    const builtinCid = this.getBuiltinConsoleCid();
+    if (!builtinCid) return false;
+    const normalizedApp = canonicalizeCid(session.appCid) ?? session.appCid;
+    const normalizedBuiltin = canonicalizeCid(builtinCid) ?? builtinCid;
+    return normalizedApp === normalizedBuiltin;
+  }
+
+  isSessionEmbedCapable(sessionId: string): boolean {
+    const session = this.sessions.get(sessionId);
+    if (!session) return false;
+    if (session.embedCapable) return true;
+    if (this.isConsoleSession(sessionId)) return true;
+    if (session.runId && this.isRunEmbedCapableFn?.(session.runId)) {
+      return true;
+    }
+    return false;
+  }
+
+  setSessionEmbedCapable(sessionId: string, capable: boolean): void {
+    const session = this.sessions.get(sessionId);
+    if (!session) return;
+    session.embedCapable = capable;
+  }
+
+  hasActiveSessionClients(sessionId: string): boolean {
+    const session = this.sessions.get(sessionId);
+    return session ? this.hasAttachedClients(session) : false;
+  }
+
+  effectiveEmbedDepth(
+    sessionId: string,
+    visited: Set<string> = new Set(),
+  ): number {
+    if (visited.has(sessionId)) return 0;
+    const session = this.sessions.get(sessionId);
+    if (!session) return 0;
+    if (session.embeddedViewports.size === 0) return 0;
+    visited.add(sessionId);
+    let maxDepth = 0;
+    for (const att of session.embeddedViewports.values()) {
+      const parentDepth = this.effectiveEmbedDepth(
+        att.parentSessionId,
+        new Set(visited),
+      );
+      if (parentDepth + 1 > maxDepth) {
+        maxDepth = parentDepth + 1;
+      }
+    }
+    return maxDepth;
+  }
+
+  getEmbedSessionRecord(sessionId: string): EmbedHostSessionRecord | null {
+    const s = this.sessions.get(sessionId);
+    if (!s) return null;
+    return {
+      sessionId: s.sessionId,
+      mode: s.mode,
+      origin: s.origin,
+      status: s.status,
+      appCid: s.appCid,
+      webUrl: s.webUrl,
+      readOnly: s.readOnly,
+      supportsOpenSave: s.supportsOpenSave,
+      dirty: s.dirty,
+      sdkDirty: Boolean(s.sdkMetadata?.dirty),
+      views: s.views,
+      allTools: s.allTools,
+      embeddedViewports: s.embeddedViewports,
+      childEmbedIds: s.childEmbedIds,
+      ephemeralLifecycle: s.ephemeralLifecycle,
+      embedDepth: s.embedDepth,
+      eventSeq: s.eventSeq,
+    };
+  }
+
+  async activateSessionForEmbed(sessionId: string): Promise<void> {
+    const session = this.sessions.get(sessionId);
+    if (!session) return;
+    const changed = this.activateSession(session);
+    session.updatedAt = new Date().toISOString();
+    await this.ensureAppAssetsBundleResolved(session);
+    if (changed) {
+      await this.persist();
+      this.emitSessionState(session);
+    }
+  }
+
+  async onEmbeddedViewportDetached(sessionId: string): Promise<void> {
+    const session = this.sessions.get(sessionId);
+    if (!session) return;
+    if (this.maybeTransitionToDetached(session)) {
+      await this.persist();
+    }
+  }
+
+  setSessionEphemeralLifecycle(
+    sessionId: string,
+    lifecycle: EphemeralSessionLifecycle,
+  ): void {
+    const session = this.sessions.get(sessionId);
+    if (!session) return;
+    session.ephemeralLifecycle = lifecycle;
+  }
+
+  setSessionEmbedDepth(sessionId: string, depth: number): void {
+    const session = this.sessions.get(sessionId);
+    if (!session) return;
+    session.embedDepth = depth;
+  }
+
+  async resolveOpenTargetForEmbed(
+    spec: EmbedSessionTargetSpec,
+  ): Promise<ResolvedOpenTarget | null> {
+    if (!this.runHost) {
+      throw new SessionRegistryError(
+        "DAEMON_UNAVAILABLE",
+        "SessionRegistry is not configured with a runHost.",
+      );
+    }
+    const resolvedTarget = await this.resolveTarget(spec.target);
+    const resolvedApp =
+      spec.appCid !== null
+        ? isBuiltinReference(spec.appCid)
+          ? spec.appCid
+          : await this.resolveTarget(spec.appCid)
+        : undefined;
+
+    if (!this.runHost.resolveOpenTarget) {
+      return null;
+    }
+
+    try {
+      const preResolved = await this.runHost.resolveOpenTarget({
+        target: resolvedTarget,
+        ...(spec.swarm !== null ? { swarm: spec.swarm } : {}),
+        ...(resolvedApp !== undefined ? { appCid: resolvedApp } : {}),
+      });
+      if (!preResolved.appCid && spec.appCid === null) {
+        throw new EmbedSessionError(
+          "EMBED_NO_APP_BOUND",
+          `Target "${spec.target}" has no bound default Open App.`,
+          {
+            target: spec.target,
+            ...(preResolved.inputSchema !== undefined
+              ? { schemaCid: preResolved.inputSchema }
+              : {}),
+          },
+        );
+      }
+      return preResolved;
+    } catch (cause) {
+      if (cause instanceof EmbedSessionError) {
+        throw cause;
+      }
+      if (
+        cause instanceof HostError &&
+        (cause.code === "NO_ASSOCIATION" || cause.code === "EMBED_NO_APP_BOUND")
+      ) {
+        const schemaMatch = /Schema\s+(\S+)/.exec(cause.message);
+        const schemaCid =
+          typeof cause.details?.schemaCid === "string"
+            ? cause.details.schemaCid
+            : schemaMatch?.[1];
+        throw new EmbedSessionError("EMBED_NO_APP_BOUND", cause.message, {
+          target: spec.target,
+          ...(schemaCid !== undefined ? { schemaCid } : {}),
+        });
+      }
+      throw cause;
+    }
+  }
+
+  findReusableSessionForEmbed(reuseKey: string): string | null {
+    const existing = this.findReusableSession(reuseKey);
+    return existing ? existing.sessionId : null;
+  }
+
+  getInFlightOpenForEmbed(reuseKey: string): {
+    readonly promise: Promise<string>;
+    readonly ownerSessionId: string | null;
+  } | null {
+    const inFlight = this.inFlightOpenByKey.get(reuseKey);
+    if (!inFlight) return null;
+    return {
+      promise: inFlight.promise.then((res) => res.session.sessionId),
+      ownerSessionId: inFlight.ownerSessionId,
+    };
+  }
+
+  async spawnOpenTargetForEmbed(
+    spec: EmbedSessionTargetSpec,
+    preResolved: ResolvedOpenTarget | null,
+    parentSessionId: string,
+    embedDepth: number,
+  ): Promise<string> {
+    if (!this.runHost) {
+      throw new SessionRegistryError(
+        "DAEMON_UNAVAILABLE",
+        "SessionRegistry is not configured with a runHost.",
+      );
+    }
+    const reuseKey = preResolved?.reuseKey ?? null;
+    const launchTask = (async (): Promise<{
+      readonly session: SessionSummary;
+      readonly tools: AppToolInlineSummary[];
+      readonly views: readonly AppViewSpec[];
+      readonly reused: boolean;
+    }> => {
+      const releaseSlot = this.reserveCapacitySlot();
+      let prepared: PreparedRun | undefined;
+      let handedOff = false;
+      try {
+        const resolvedTarget =
+          preResolved?.normalizedTarget ??
+          (await this.resolveTarget(spec.target));
+        const resolvedApp =
+          spec.appCid !== null
+            ? isBuiltinReference(spec.appCid)
+              ? spec.appCid
+              : await this.resolveTarget(spec.appCid)
+            : undefined;
+        prepared = await this.runHost!.prepareRun({
+          origin: "open",
+          target: resolvedTarget,
+          ...(spec.swarm !== null ? { swarm: spec.swarm } : {}),
+          ...(resolvedApp !== undefined ? { appCid: resolvedApp } : {}),
+          ...(preResolved !== null ? { preResolved } : {}),
+          history: true,
+          retain: true,
+        });
+        handedOff = true;
+        const launched = await this.launchDaemonSession(
+          "open",
+          prepared,
+          {
+            target: preResolved?.targetLabel ?? spec.target,
+            swarm: preResolved?.swarmUrl ?? spec.swarm,
+            reuseKey,
+            targetBaseCid:
+              preResolved?.openTarget?.initialCid ??
+              prepared.openTarget?.initialCid ??
+              null,
+            ephemeralLifecycle: {
+              kind: "ephemeral-active",
+              ownerSessionId: parentSessionId,
+            },
+            embedDepth,
+          },
+          releaseSlot,
+        );
+        return { ...launched, reused: false };
+      } catch (cause) {
+        if (prepared && !handedOff) {
+          await this.runHost!.cancelRun(prepared.runId, {
+            exitCode: 1,
+            reason: formatError(cause),
+          }).catch(() => {});
+        }
+        throw cause;
+      } finally {
+        releaseSlot();
+      }
+    })();
+
+    if (!spec.newSession && reuseKey !== null) {
+      const entry = {
+        promise: launchTask,
+        ownerSessionId: parentSessionId,
+      };
+      this.inFlightOpenByKey.set(reuseKey, entry);
+      void launchTask
+        .finally(() => {
+          if (this.inFlightOpenByKey.get(reuseKey) === entry) {
+            this.inFlightOpenByKey.delete(reuseKey);
+          }
+        })
+        .catch(() => {});
+    }
+
+    const result = await launchTask;
+    return result.session.sessionId;
+  }
+
+  async closeSessionForEmbed(
+    sessionId: string,
+    reason: "embed_parent_cleanup",
+  ): Promise<void> {
+    await this.closeSession({ sessionId, reason });
+  }
+
+  async persistSessionState(): Promise<void> {
     await this.persist();
   }
 }

@@ -21,6 +21,7 @@ import {
   type KernelChannelHandler,
   type KernelHandshakeResult,
 } from "@ipab/app-sdk/protocol";
+import { IPAB_EMBED_CHANNEL_NAME } from "./daemon-embed-session.js";
 import { isSwarmRootSchema } from "./swarm-meta.js";
 import { CID } from "multiformats/cid";
 import { HostError, message, object } from "./errors.js";
@@ -107,6 +108,22 @@ export interface ContextConsoleHandlers {
     signal: AbortSignal,
   ) => Promise<unknown>;
   readonly closeCommit: (
+    request: unknown,
+    signal: AbortSignal,
+  ) => Promise<unknown>;
+  readonly embedOpen?: (
+    request: unknown,
+    signal: AbortSignal,
+  ) => Promise<unknown>;
+  readonly embedDetach?: (
+    request: unknown,
+    signal: AbortSignal,
+  ) => Promise<unknown>;
+  readonly embedRpc?: (
+    request: unknown,
+    signal: AbortSignal,
+  ) => Promise<unknown>;
+  readonly embedEvents?: (
     request: unknown,
     signal: AbortSignal,
   ) => Promise<unknown>;
@@ -419,7 +436,11 @@ export class ContextHandler {
       operation === "consoleQuery" ||
       operation === "consoleRefresh" ||
       operation === "consoleClosePreview" ||
-      operation === "consoleCloseCommit"
+      operation === "consoleCloseCommit" ||
+      operation === "consoleEmbedOpen" ||
+      operation === "consoleEmbedDetach" ||
+      operation === "consoleEmbedRpc" ||
+      operation === "consoleEmbedEvents"
     ) {
       if (!this.consoleHandlers)
         throw new HostError(
@@ -434,7 +455,46 @@ export class ContextHandler {
         return this.consoleHandlers.refresh(args, signal);
       if (operation === "consoleClosePreview")
         return this.consoleHandlers.closePreview(args, signal);
-      return this.consoleHandlers.closeCommit(args, signal);
+      if (operation === "consoleCloseCommit")
+        return this.consoleHandlers.closeCommit(args, signal);
+      if (operation === "consoleEmbedOpen") {
+        if (!this.consoleHandlers.embedOpen)
+          throw new HostError(
+            "Caller does not hold System Console embed-session capability.",
+            1,
+            "EMBED_FORBIDDEN",
+            "execution",
+          );
+        return this.consoleHandlers.embedOpen(args, signal);
+      }
+      if (operation === "consoleEmbedDetach") {
+        if (!this.consoleHandlers.embedDetach)
+          throw new HostError(
+            "Caller does not hold System Console embed-session capability.",
+            1,
+            "EMBED_FORBIDDEN",
+            "execution",
+          );
+        return this.consoleHandlers.embedDetach(args, signal);
+      }
+      if (operation === "consoleEmbedRpc") {
+        if (!this.consoleHandlers.embedRpc)
+          throw new HostError(
+            "Caller does not hold System Console embed-session capability.",
+            1,
+            "EMBED_FORBIDDEN",
+            "execution",
+          );
+        return this.consoleHandlers.embedRpc(args, signal);
+      }
+      if (!this.consoleHandlers.embedEvents)
+        throw new HostError(
+          "Caller does not hold System Console embed-session capability.",
+          1,
+          "EMBED_FORBIDDEN",
+          "execution",
+        );
+      return this.consoleHandlers.embedEvents(args, signal);
     }
     if (operation === "reportOpenSession") {
       if (!this.reportOpenSession) return null;
@@ -1235,7 +1295,10 @@ export class ContextServer {
     result: { channelId: string; maxFrameBytes: number };
   }> {
     const data = object(args, "channel open request");
-    if (typeof data.name !== "string" || !isValidChannelName(data.name)) {
+    if (
+      typeof data.name !== "string" ||
+      (!isValidChannelName(data.name) && data.name !== IPAB_EMBED_CHANNEL_NAME)
+    ) {
       throw new IpabAbiError(
         "OPERATION_FAILED",
         `Invalid channel name: ${String(data.name)}.`,

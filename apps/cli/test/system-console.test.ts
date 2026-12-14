@@ -114,6 +114,8 @@ function sampleSession(
     hasFinishTool: true,
     hasCancelTool: true,
     processAlive: true,
+    embeddedViewportCount: 0,
+    ephemeralOwnerSessionId: null,
     ...overrides,
   };
 }

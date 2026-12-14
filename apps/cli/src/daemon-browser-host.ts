@@ -4,6 +4,10 @@ import type { OpenPendingDraftDescriptor } from "./context.js";
 import type { DaemonApiHandler } from "./daemon.js";
 import { MCP_APPS_PROTOCOL_VERSION } from "./daemon-mcp-shell.js";
 import {
+  EMBED_SHELL_PROTOCOL,
+  EMBED_TOKEN_HEADER_NAME,
+} from "./daemon-embed-session.js";
+import {
   SessionRegistryError,
   isSessionTerminal,
   type AppViewSpec,
@@ -1184,6 +1188,338 @@ export function renderBrowserHostHtml(params: BrowserHostPageParams): string {
 </html>`;
 }
 
+export interface EmbedHostPageParams {
+  readonly sessionId: string;
+  readonly embedId: string;
+  readonly nonce: string;
+  readonly embedToken: string;
+  readonly framePath: string;
+  readonly viewUri: string;
+  readonly status: SessionStatus;
+  readonly readOnly: boolean;
+}
+
+export function renderEmbedHostHtml(params: EmbedHostPageParams): string {
+  const encodedId = encodeURIComponent(params.sessionId);
+  const rpcUrl = `/ui/sessions/${encodedId}/embed/rpc`;
+  const eventsUrl = `/ui/sessions/${encodedId}/embed/events`;
+  const bootstrap = {
+    protocol: EMBED_SHELL_PROTOCOL,
+    protocolVersion: MCP_APPS_PROTOCOL_VERSION,
+    sessionId: params.sessionId,
+    embedId: params.embedId,
+    embedToken: params.embedToken,
+    viewUri: params.viewUri,
+    status: params.status,
+    readOnly: params.readOnly,
+    rpcUrl,
+    eventsUrl,
+  };
+
+  return `<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="referrer" content="no-referrer" />
+  <title>IPAB Embedded Session — ${escapeHtmlText(params.sessionId)}</title>
+  <style>
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: transparent;
+    }
+    .app-frame {
+      display: block;
+      width: 100%;
+      height: 100%;
+      border: 0;
+    }
+  </style>
+</head>
+<body>
+  <iframe id="app-frame" class="app-frame" sandbox="allow-scripts allow-forms" src="${escapeHtmlAttr(params.framePath)}"></iframe>
+  <script nonce="${escapeHtmlAttr(params.nonce)}">
+    (function () {
+      const config = ${serializeForInlineScript(bootstrap)};
+      const embedToken = config.embedToken;
+
+      // Strip ?embedToken= from browser address bar / history immediately on load.
+      try {
+        const current = new URL(window.location.href);
+        if (current.searchParams.has("embedToken")) {
+          current.searchParams.delete("embedToken");
+          const clean =
+            current.pathname +
+            (current.searchParams.toString() ? "?" + current.searchParams.toString() : "") +
+            current.hash;
+          window.history.replaceState(null, "", clean);
+        }
+      } catch (_err) {
+        // Ignore history restrictions.
+      }
+
+      const frame = document.getElementById("app-frame");
+      let currentTheme =
+        window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches
+          ? "dark"
+          : "light";
+      let currentDisplayMode = "inline";
+      let currentReadOnly = Boolean(config.readOnly);
+      let eventSource = null;
+
+      function postToFrame(msg) {
+        if (frame && frame.contentWindow) {
+          frame.contentWindow.postMessage(msg, "*");
+        }
+      }
+
+      function postToParent(msg) {
+        if (window.parent && window.parent !== window) {
+          window.parent.postMessage(msg, window.location.origin);
+        }
+      }
+
+      function buildHostContext() {
+        return {
+          theme: currentTheme,
+          displayMode: currentDisplayMode,
+          ipab: {
+            embedded: true,
+            readOnly: currentReadOnly
+          }
+        };
+      }
+
+      async function callEmbedRpc(id, method, params) {
+        const res = await fetch(config.rpcUrl, {
+          method: "POST",
+          credentials: "omit",
+          headers: {
+            "content-type": "application/json",
+            "${UI_RPC_HEADER_NAME}": "1",
+            "${EMBED_TOKEN_HEADER_NAME}": embedToken
+          },
+          body: JSON.stringify({
+            jsonrpc: "2.0",
+            id: id,
+            method: method,
+            params: params || {}
+          })
+        });
+        try {
+          return await res.json();
+        } catch (_err) {
+          return {
+            jsonrpc: "2.0",
+            id: id,
+            error: {
+              code: -32603,
+              message: "Invalid response from Daemon Embed Host (" + res.status + ")."
+            }
+          };
+        }
+      }
+
+      window.addEventListener("message", function (event) {
+        if (window.parent && event.source === window.parent) {
+          if (event.origin !== window.location.origin) return;
+          const msg = event.data;
+          if (!msg || typeof msg !== "object" || msg.protocol !== config.protocol) return;
+          if (msg.type === "control" && msg.embedId === config.embedId && msg.params && typeof msg.params === "object") {
+            if (msg.params.theme === "light" || msg.params.theme === "dark") {
+              currentTheme = msg.params.theme;
+            }
+            if (msg.params.displayMode === "inline" || msg.params.displayMode === "pip" || msg.params.displayMode === "fullscreen") {
+              currentDisplayMode = msg.params.displayMode;
+            }
+            if (typeof msg.params.readOnly === "boolean") {
+              currentReadOnly = msg.params.readOnly || Boolean(config.readOnly);
+            }
+            postToFrame({
+              jsonrpc: "2.0",
+              method: "ui/notifications/host-context-changed",
+              params: buildHostContext()
+            });
+          }
+          return;
+        }
+
+        if (!frame || event.source !== frame.contentWindow) return;
+        const data = event.data;
+        if (!data || typeof data !== "object" || data.jsonrpc !== "2.0") return;
+        const method = data.method;
+        if (typeof method !== "string") return;
+        const hasId = Object.prototype.hasOwnProperty.call(data, "id") && data.id !== undefined;
+        const params = data.params && typeof data.params === "object" ? data.params : {};
+
+        if (!hasId) {
+          if (method === "ui/notifications/initialized") {
+            postToParent({
+              protocol: config.protocol,
+              type: "ready",
+              embedId: config.embedId,
+              childSessionId: config.sessionId,
+              viewUri: config.viewUri
+            });
+            return;
+          }
+          if (method === "ui/notifications/size-changed" || method === "ui/size-changed") {
+            if (typeof params.height === "number" && Number.isFinite(params.height) && params.height > 0) {
+              postToParent({
+                protocol: config.protocol,
+                type: "size-changed",
+                embedId: config.embedId,
+                width: typeof params.width === "number" && Number.isFinite(params.width) ? params.width : window.innerWidth,
+                height: params.height
+              });
+            }
+            return;
+          }
+          return;
+        }
+
+        const id = data.id;
+        if (method === "ui/initialize") {
+          if (params.protocolVersion !== config.protocolVersion) {
+            postToFrame({
+              jsonrpc: "2.0",
+              id: id,
+              error: {
+                code: -32602,
+                message: "Unsupported MCP Apps protocolVersion."
+              }
+            });
+            return;
+          }
+          postToFrame({
+            jsonrpc: "2.0",
+            id: id,
+            result: {
+              protocolVersion: config.protocolVersion,
+              hostInfo: { name: "ipab-embed-host", version: "0.1.0" },
+              hostCapabilities: {
+                serverTools: {},
+                serverResources: {},
+                updateModelContext: {},
+                sizeChanged: {}
+              },
+              hostContext: buildHostContext()
+            }
+          });
+          postToParent({
+            protocol: config.protocol,
+            type: "ready",
+            embedId: config.embedId,
+            childSessionId: config.sessionId,
+            viewUri: config.viewUri
+          });
+          return;
+        }
+
+        if (method === "ui/size-changed") {
+          if (typeof params.height === "number" && Number.isFinite(params.height) && params.height > 0) {
+            postToParent({
+              protocol: config.protocol,
+              type: "size-changed",
+              embedId: config.embedId,
+              width: typeof params.width === "number" && Number.isFinite(params.width) ? params.width : window.innerWidth,
+              height: params.height
+            });
+          }
+          postToFrame({ jsonrpc: "2.0", id: id, result: {} });
+          return;
+        }
+
+        if (method === "tools/call" || method === "resources/read" || method === "ui/update-model-context") {
+          void callEmbedRpc(id, method, params).then(
+            function (rpcRes) { postToFrame(rpcRes); },
+            function (err) {
+              postToFrame({
+                jsonrpc: "2.0",
+                id: id,
+                error: {
+                  code: -32603,
+                  message: err && err.message ? err.message : String(err)
+                }
+              });
+            }
+          );
+          return;
+        }
+
+        postToFrame({
+          jsonrpc: "2.0",
+          id: id,
+          error: {
+            code: -32601,
+            message: "Unsupported host method: " + method
+          }
+        });
+      });
+
+      function closeEventSource() {
+        if (eventSource) {
+          try { eventSource.close(); } catch (_err) {}
+          eventSource = null;
+        }
+      }
+
+      if (typeof EventSource === "function") {
+        try {
+          eventSource = new EventSource(config.eventsUrl + "?embedToken=" + encodeURIComponent(embedToken));
+          eventSource.addEventListener("session_state", function (event) {
+            try {
+              const payload = JSON.parse(event.data);
+              if (payload && payload.snapshot) {
+                postToParent({
+                  protocol: config.protocol,
+                  type: "status-changed",
+                  embedId: config.embedId,
+                  snapshot: payload.snapshot
+                });
+                const st = payload.snapshot.status;
+                if (st === "finished" || st === "crashed" || st === "interrupted") {
+                  closeEventSource();
+                  postToParent({
+                    protocol: config.protocol,
+                    type: "closed",
+                    embedId: config.embedId,
+                    childSessionId: config.sessionId,
+                    status: st,
+                    reason: payload.snapshot.reason || null
+                  });
+                }
+              }
+            } catch (_err) {
+              // Ignore malformed SSE payload.
+            }
+          });
+          eventSource.addEventListener("embed_revoked", function (event) {
+            closeEventSource();
+            postToParent({
+              protocol: config.protocol,
+              type: "error",
+              embedId: config.embedId,
+              code: "EMBED_REVOKED",
+              message: "Embedded session attachment was revoked."
+            });
+          });
+        } catch (_err) {
+          eventSource = null;
+        }
+        window.addEventListener("beforeunload", closeEventSource);
+      }
+    })();
+  </script>
+</body>
+</html>`;
+}
+
 export function createDaemonBrowserHostHandler(
   registry: SessionRegistry,
   options: DaemonBrowserHostOptions = {},
@@ -1231,7 +1567,7 @@ export function createDaemonBrowserHostHandler(
 
     const rest = pathname.slice("/ui/sessions/".length);
     const parts = rest.split("/");
-    if (parts.length === 0 || parts.length > 2) {
+    if (parts.length === 0 || parts.length > 3) {
       writeText(response, 404, "Not Found");
       return true;
     }
@@ -1242,16 +1578,362 @@ export function createDaemonBrowserHostHandler(
       return true;
     }
 
-    const subRoute = parts.length === 2 ? parts[1] : null;
+    const isEmbedRoute = parts.length >= 2 && parts[1] === "embed";
+    const embedSubRoute = isEmbedRoute && parts.length === 3 ? parts[2] : null;
     if (
-      subRoute !== null &&
-      subRoute !== "rpc" &&
-      subRoute !== "status" &&
-      subRoute !== "view" &&
-      subRoute !== "events" &&
-      subRoute !== "close"
+      isEmbedRoute &&
+      embedSubRoute !== null &&
+      embedSubRoute !== "events" &&
+      embedSubRoute !== "rpc"
     ) {
       writeText(response, 404, "Not Found");
+      return true;
+    }
+
+    const subRoute = !isEmbedRoute && parts.length === 2 ? parts[1] : null;
+    if (
+      !isEmbedRoute &&
+      (parts.length > 2 ||
+        (subRoute !== null &&
+          subRoute !== "rpc" &&
+          subRoute !== "status" &&
+          subRoute !== "view" &&
+          subRoute !== "events" &&
+          subRoute !== "close"))
+    ) {
+      writeText(response, 404, "Not Found");
+      return true;
+    }
+
+    // Surface B: /ui/sessions/:sessionId/embed, .../embed/events, .../embed/rpc
+    if (isEmbedRoute) {
+      const headerTokenRaw = request.headers[EMBED_TOKEN_HEADER_NAME];
+      const headerToken =
+        typeof headerTokenRaw === "string" ? headerTokenRaw : null;
+      const queryEmbedToken = parsedUrl.searchParams.get("embedToken");
+
+      // B1. GET /ui/sessions/:sessionId/embed
+      if (embedSubRoute === null) {
+        if (request.method !== "GET" && request.method !== "HEAD") {
+          writeText(response, 405, "Method Not Allowed", {
+            allow: "GET, HEAD",
+          });
+          return true;
+        }
+        const verified = registry.embedManager.verifyEmbedToken(
+          sessionId,
+          queryEmbedToken ?? headerToken,
+        );
+        if (!verified.ok) {
+          writeJson(response, 403, {
+            error: verified.message,
+            code: verified.code,
+          });
+          return true;
+        }
+
+        const att = verified.attachment;
+        const embedSnapshot = registry.getSessionBrowserSnapshot(sessionId);
+        if (!embedSnapshot) {
+          writeJson(response, 403, {
+            error: `Session "${sessionId}" is unavailable.`,
+            code: "EMBED_REVOKED",
+          });
+          return true;
+        }
+
+        const viewUri =
+          att.viewUri ??
+          embedSnapshot.preferredViewUri ??
+          embedSnapshot.views[0]?.uri ??
+          "";
+        let framePath = viewUri
+          ? registry.resolveViewFramePath(sessionId, viewUri)
+          : null;
+        if (framePath === null && viewUri) {
+          try {
+            const fetched = await registry.fetchViewHtml(sessionId, viewUri);
+            framePath = registry.resolveViewFramePath(sessionId, viewUri);
+            if (framePath === null) {
+              await registry.registerInlineAssetHtml(
+                sessionId,
+                viewUri,
+                fetched.html,
+              );
+              framePath = registry.resolveViewFramePath(sessionId, viewUri);
+            }
+          } catch {
+            // Fall through to 422 if view HTML cannot be resolved.
+          }
+        }
+        if (framePath === null) {
+          writeJson(response, 422, {
+            error: `Session "${sessionId}" has no embeddable static MCP App view.`,
+            code: "EMBED_NO_UI",
+          });
+          return true;
+        }
+
+        const nonce = randomBytes(16).toString("base64url");
+        const csp =
+          `default-src 'none'; script-src 'nonce-${nonce}'; style-src 'unsafe-inline'; ` +
+          `connect-src 'self'; frame-src 'self' data: blob:; frame-ancestors 'self'; ` +
+          `base-uri 'none'; form-action 'none'`;
+        const html = renderEmbedHostHtml({
+          sessionId,
+          embedId: att.embedId,
+          nonce,
+          embedToken: (queryEmbedToken ?? headerToken ?? "").trim(),
+          framePath,
+          viewUri,
+          status: embedSnapshot.status,
+          readOnly: att.readOnly,
+        });
+        response.writeHead(200, {
+          "content-type": "text/html; charset=utf-8",
+          "cache-control": "no-store",
+          "referrer-policy": "no-referrer",
+          "x-content-type-options": "nosniff",
+          "x-frame-options": "SAMEORIGIN",
+          "content-security-policy": csp,
+        });
+        response.end(request.method === "HEAD" ? undefined : html);
+        return true;
+      }
+
+      // B2. GET /ui/sessions/:sessionId/embed/events
+      if (embedSubRoute === "events") {
+        if (request.method !== "GET") {
+          writeText(response, 405, "Method Not Allowed", { allow: "GET" });
+          return true;
+        }
+        const verified = registry.embedManager.verifyEmbedToken(
+          sessionId,
+          headerToken ?? queryEmbedToken,
+        );
+        if (!verified.ok) {
+          writeJson(response, 403, {
+            error: verified.message,
+            code: verified.code,
+          });
+          return true;
+        }
+
+        const att = verified.attachment;
+        const lastEventIdHeader = request.headers["last-event-id"];
+        const rawAfterSeq =
+          typeof lastEventIdHeader === "string" &&
+          lastEventIdHeader.trim().length > 0
+            ? lastEventIdHeader.trim()
+            : parsedUrl.searchParams.get("afterSeq");
+        let requestedAfterSeq: number | null = null;
+        if (rawAfterSeq !== null && rawAfterSeq.length > 0) {
+          const parsed = Number(rawAfterSeq);
+          if (Number.isSafeInteger(parsed) && parsed >= 0) {
+            requestedAfterSeq = parsed;
+          }
+        }
+
+        response.writeHead(200, {
+          "content-type": "text/event-stream; charset=utf-8",
+          "cache-control": "no-store",
+          connection: "keep-alive",
+          "x-accel-buffering": "no",
+          "referrer-policy": "no-referrer",
+          "x-content-type-options": "nosniff",
+        });
+        response.flushHeaders();
+
+        const writeEmbedState = (seq: number): void => {
+          if (response.writableEnded || response.destroyed) return;
+          const snap = registry.getSessionBrowserSnapshot(sessionId);
+          if (!snap) return;
+          response.write(
+            `id: ${String(seq)}\nevent: session_state\ndata: ${JSON.stringify({ seq, snapshot: snap })}\n\n`,
+          );
+        };
+
+        const currentSeq = registry.getSessionEventSeq(sessionId);
+        const initialSnap = registry.getSessionBrowserSnapshot(sessionId);
+        if (
+          initialSnap &&
+          (requestedAfterSeq === null || currentSeq > requestedAfterSeq)
+        ) {
+          writeEmbedState(currentSeq);
+          if (isSessionTerminal(initialSnap.status)) {
+            response.end();
+            return true;
+          }
+        }
+
+        let closed = false;
+        let keepalive: NodeJS.Timeout | undefined;
+        let unsubscribe: (() => void) | undefined;
+        let unregisterCloser: (() => void) | undefined;
+
+        const cleanup = (): void => {
+          if (closed) return;
+          closed = true;
+          if (keepalive !== undefined) {
+            clearInterval(keepalive);
+            keepalive = undefined;
+          }
+          unsubscribe?.();
+          unsubscribe = undefined;
+          unregisterCloser?.();
+          unregisterCloser = undefined;
+        };
+
+        unregisterCloser = registry.embedManager.registerEmbedSseCloser(
+          att.embedId,
+          (reason) => {
+            if (!response.writableEnded && !response.destroyed) {
+              response.write(
+                `event: embed_revoked\ndata: ${JSON.stringify({ embedId: att.embedId, reason })}\n\n`,
+              );
+              response.end();
+            }
+            cleanup();
+          },
+        );
+
+        unsubscribe = registry.subscribeSessionEvents(sessionId, (ev) => {
+          writeEmbedState(ev.eventSeq);
+          if (isSessionTerminal(ev.status)) {
+            cleanup();
+            if (!response.writableEnded) response.end();
+          }
+        });
+
+        keepalive = setInterval(() => {
+          if (response.writableEnded || response.destroyed) {
+            cleanup();
+            return;
+          }
+          response.write(": keepalive\n\n");
+        }, 15_000);
+        keepalive.unref();
+
+        request.on("close", cleanup);
+        response.on("close", cleanup);
+        return true;
+      }
+
+      // B3. POST /ui/sessions/:sessionId/embed/rpc
+      if (request.method !== "POST") {
+        writeJson(
+          response,
+          405,
+          {
+            jsonrpc: "2.0",
+            id: null,
+            error: {
+              code: -32600,
+              message: "Method Not Allowed: expected POST.",
+            },
+          },
+          { allow: "POST" },
+        );
+        return true;
+      }
+      if (request.headers[UI_RPC_HEADER_NAME] !== "1") {
+        writeJson(response, 403, {
+          jsonrpc: "2.0",
+          id: null,
+          error: {
+            code: -32000,
+            message: `Forbidden: missing ${UI_RPC_HEADER_NAME} header.`,
+          },
+        });
+        return true;
+      }
+
+      const verified = registry.embedManager.verifyEmbedToken(
+        sessionId,
+        headerToken,
+      );
+      if (!verified.ok) {
+        writeJson(response, 403, {
+          jsonrpc: "2.0",
+          id: null,
+          error: {
+            code: -32000,
+            message: verified.message,
+            data: { errorCode: verified.code },
+          },
+        });
+        return true;
+      }
+
+      let rawBody: string;
+      try {
+        rawBody = await readRequestBody(request, maxRpcBodyBytes);
+      } catch (cause) {
+        if (cause instanceof BodyTooLargeError) {
+          writeJson(response, 413, {
+            jsonrpc: "2.0",
+            id: null,
+            error: { code: -32000, message: cause.message },
+          });
+          return true;
+        }
+        throw cause;
+      }
+
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(rawBody);
+      } catch {
+        writeJson(response, 400, {
+          jsonrpc: "2.0",
+          id: null,
+          error: { code: -32700, message: "Parse error: invalid JSON body." },
+        });
+        return true;
+      }
+
+      if (
+        !isRecord(parsed) ||
+        parsed.jsonrpc !== "2.0" ||
+        typeof parsed.method !== "string"
+      ) {
+        writeJson(response, 400, {
+          jsonrpc: "2.0",
+          id: null,
+          error: {
+            code: -32600,
+            message: "Invalid Request: expected JSON-RPC 2.0 request.",
+          },
+        });
+        return true;
+      }
+
+      const id =
+        typeof parsed.id === "string" || typeof parsed.id === "number"
+          ? parsed.id
+          : null;
+      const rpcParams = isRecord(parsed.params) ? parsed.params : {};
+      try {
+        const rpcRes = await registry.embedManager.handleEmbedRpc(
+          verified.attachment.parentSessionId,
+          {
+            embedId: verified.attachment.embedId,
+            payload: {
+              jsonrpc: "2.0",
+              id,
+              method: parsed.method,
+              params: rpcParams,
+            },
+          },
+        );
+        writeJson(response, 200, rpcRes.payload);
+      } catch (cause) {
+        writeJson(response, 200, {
+          jsonrpc: "2.0",
+          id,
+          error: mapRegistryErrorToJsonRpc(cause),
+        });
+      }
       return true;
     }
 

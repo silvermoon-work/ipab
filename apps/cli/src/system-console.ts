@@ -33,7 +33,7 @@ import type {
 } from "./daemon-session-registry.js";
 import type { RegisteredSwarm, RunRecord } from "./state.js";
 
-export type ConsolePermission = "observe" | "close-session";
+export type ConsolePermission = "observe" | "close-session" | "embed-session";
 
 export interface ConsoleGrant {
   readonly runId: string;
@@ -840,7 +840,8 @@ export function createConsoleGrant(params: {
     runId: params.runId,
     appCid: normalizedApp,
     permissions: Object.freeze(
-      params.permissions ?? (["observe", "close-session"] as const),
+      params.permissions ??
+        (["observe", "close-session", "embed-session"] as const),
     ),
     generation: params.generation,
   });
@@ -1132,6 +1133,10 @@ export class SystemConsoleHost {
       );
     }
     return grant;
+  }
+
+  assertEmbedAuthorized(grant: ConsoleGrant | null | undefined): ConsoleGrant {
+    return this.assertAuthorized(grant, "embed-session");
   }
 
   private async withConcurrencySlot<T>(

@@ -23,6 +23,7 @@ import {
   type ChannelCloseFrame,
   type ChannelMessageFrame,
 } from "@ipab/app-sdk/protocol";
+import { IPAB_EMBED_CHANNEL_NAME } from "./daemon-embed-session.js";
 import { HostError } from "./host-error.js";
 import { CHUNK_BYTES, relativePath } from "./space-path.js";
 
@@ -58,6 +59,26 @@ export interface SystemConsoleContext {
     options?: { signal?: AbortSignal },
   ): Promise<unknown>;
   closeCommit(
+    this: void,
+    request: unknown,
+    options?: { signal?: AbortSignal },
+  ): Promise<unknown>;
+  embedOpen(
+    this: void,
+    request: unknown,
+    options?: { signal?: AbortSignal },
+  ): Promise<unknown>;
+  embedDetach(
+    this: void,
+    request: unknown,
+    options?: { signal?: AbortSignal },
+  ): Promise<unknown>;
+  embedRpc(
+    this: void,
+    request: unknown,
+    options?: { signal?: AbortSignal },
+  ): Promise<unknown>;
+  embedEvents(
     this: void,
     request: unknown,
     options?: { signal?: AbortSignal },
@@ -778,7 +799,10 @@ export function createContext(port: Port): {
       name: string,
       options?: OpenChannelOptions,
     ): Promise<IpabChannel> {
-      if (typeof name !== "string" || !isValidChannelName(name)) {
+      if (
+        typeof name !== "string" ||
+        (!isValidChannelName(name) && name !== IPAB_EMBED_CHANNEL_NAME)
+      ) {
         throw new IpabAbiError(
           "OPERATION_FAILED",
           `Invalid channel name: ${String(name)}.`,
@@ -881,6 +905,14 @@ export function createContext(port: Port): {
         rpc("consoleClosePreview", request, options.signal),
       closeCommit: (request, options = {}) =>
         rpc("consoleCloseCommit", request, options.signal),
+      embedOpen: (request, options = {}) =>
+        rpc("consoleEmbedOpen", request, options.signal),
+      embedDetach: (request, options = {}) =>
+        rpc("consoleEmbedDetach", request, options.signal),
+      embedRpc: (request, options = {}) =>
+        rpc("consoleEmbedRpc", request, options.signal),
+      embedEvents: (request, options = {}) =>
+        rpc("consoleEmbedEvents", request, options.signal),
     },
     async reportOpenSession(report, options = {}) {
       await rpc("reportOpenSession", report, options.signal);

@@ -196,6 +196,15 @@ import { appSchemaCid, schemaAlias } from "./app-definition.js";
 import type { PreparedRun } from "./daemon-client.js";
 import type { DaemonMcpBackend } from "./daemon-mcp.js";
 import {
+  EmbedSessionError,
+  IPAB_EMBED_CAPABILITY,
+  IPAB_EMBED_CHANNEL_NAME,
+  type EmbedDetachRequest,
+  type EmbedEventsRequest,
+  type EmbedRpcRequest,
+  type EmbedSessionOpenRequest,
+} from "./daemon-embed-session.js";
+import {
   SessionRegistry,
   isSessionStatus,
   isExternalInterruption,
@@ -868,6 +877,28 @@ export class DaemonService {
         return row ? this.state.run(runId) : undefined;
       },
       getDaemonPort: () => this.daemonPort,
+      getBuiltinConsoleCid: () => this.builtins.appCids.get("console") ?? null,
+      isRunEmbedCapable: (runId) => {
+        const active = this.activeRuns.get(runId);
+        return Boolean(
+          active?.handler.grantedCapabilities.has(IPAB_EMBED_CAPABILITY),
+        );
+      },
+      canRunReadEmbedTarget: async (runId, target, swarm) => {
+        const active = this.activeRuns.get(runId);
+        if (!active?.handler.resolveBundleReference) return false;
+        const controller = new AbortController();
+        try {
+          await active.handler.resolveBundleReference(
+            target,
+            controller.signal,
+            swarm ?? undefined,
+          );
+          return true;
+        } catch {
+          return false;
+        }
+      },
       openBrowserUrl: (url) => {
         openBrowserSessionUrl(url, this.env);
       },
@@ -5708,6 +5739,17 @@ export class DaemonService {
         currentBuiltinConsoleCid: this.builtins.appCids.get("console") ?? null,
         generation: this.generation,
       });
+      const resolveConsoleParentSessionId = (): string => {
+        const session = this.sessionRegistry.findSessionByRunId(id);
+        if (!session) {
+          throw new EmbedSessionError(
+            "EMBED_SESSION_UNAVAILABLE",
+            `No active System Console session is bound to run "${id}".`,
+            { runId: id },
+          );
+        }
+        return session.sessionId;
+      };
       const consoleHandlers = consoleGrant
         ? {
             query: (request: unknown, reqSignal: AbortSignal) =>
@@ -5718,6 +5760,40 @@ export class DaemonService {
               this.systemConsole.closePreview(consoleGrant, request, reqSignal),
             closeCommit: (request: unknown, reqSignal: AbortSignal) =>
               this.systemConsole.closeCommit(consoleGrant, request, reqSignal),
+            embedOpen: (request: unknown, reqSignal: AbortSignal) => {
+              reqSignal.throwIfAborted();
+              this.systemConsole.assertEmbedAuthorized(consoleGrant);
+              return this.sessionRegistry.embedManager.openEmbed(
+                resolveConsoleParentSessionId(),
+                request as EmbedSessionOpenRequest,
+                { kind: "privileged-console" },
+              );
+            },
+            embedDetach: (request: unknown, reqSignal: AbortSignal) => {
+              reqSignal.throwIfAborted();
+              this.systemConsole.assertEmbedAuthorized(consoleGrant);
+              return this.sessionRegistry.embedManager.detachEmbed(
+                resolveConsoleParentSessionId(),
+                request as EmbedDetachRequest,
+              );
+            },
+            embedRpc: (request: unknown, reqSignal: AbortSignal) => {
+              reqSignal.throwIfAborted();
+              this.systemConsole.assertEmbedAuthorized(consoleGrant);
+              return this.sessionRegistry.embedManager.handleEmbedRpc(
+                resolveConsoleParentSessionId(),
+                request as EmbedRpcRequest,
+              );
+            },
+            embedEvents: (request: unknown, reqSignal: AbortSignal) => {
+              reqSignal.throwIfAborted();
+              this.systemConsole.assertEmbedAuthorized(consoleGrant);
+              return this.sessionRegistry.embedManager.pollEmbedEvents(
+                resolveConsoleParentSessionId(),
+                request as EmbedEventsRequest,
+                reqSignal,
+              );
+            },
           }
         : undefined;
       const draftTarget =
@@ -6196,7 +6272,7 @@ export class DaemonService {
       );
     }
     const name = requireString(body, "name");
-    if (!isValidChannelName(name)) {
+    if (!isValidChannelName(name) && name !== IPAB_EMBED_CHANNEL_NAME) {
       throw new HostError(
         `Invalid channel name: ${name}.`,
         1,

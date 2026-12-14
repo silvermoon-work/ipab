@@ -37,6 +37,37 @@ export interface StaticAssetsHandlerOptions {
   readonly maxBytes?: number | undefined;
 }
 
+export interface StaticAssetCspPolicy {
+  readonly allowEmbedFrames: boolean;
+  readonly cacheControl: string;
+}
+
+export const DEFAULT_STATIC_ASSET_CSP_POLICY: StaticAssetCspPolicy =
+  Object.freeze({
+    allowEmbedFrames: false,
+    cacheControl: "private, max-age=31536000, immutable",
+  });
+
+export const EMBED_CAPABLE_ASSET_CACHE_CONTROL = "private, no-cache" as const;
+
+export function resolveStaticAssetCspPolicy(
+  input?: Partial<StaticAssetCspPolicy>,
+): StaticAssetCspPolicy {
+  const allowEmbedFrames = input?.allowEmbedFrames ?? false;
+  const defaultCacheControl = allowEmbedFrames
+    ? EMBED_CAPABLE_ASSET_CACHE_CONTROL
+    : DEFAULT_STATIC_ASSET_CSP_POLICY.cacheControl;
+  const cacheControl =
+    typeof input?.cacheControl === "string" &&
+    input.cacheControl.trim().length > 0
+      ? input.cacheControl.trim()
+      : defaultCacheControl;
+  return {
+    allowEmbedFrames,
+    cacheControl,
+  };
+}
+
 export function normalizeRelativeAssetPath(value: unknown): string | null {
   if (typeof value !== "string" || value.trim().length === 0) {
     return null;
@@ -101,22 +132,31 @@ export function buildStaticAssetCsp(
   port: number | undefined,
   hostHeader?: string,
   canonicalCid?: string,
+  policyInput?: Partial<StaticAssetCspPolicy>,
 ): string {
+  const policy = resolveStaticAssetCspPolicy(policyInput);
   const safeCid = parseSafeCanonicalCid(canonicalCid);
   const hasValidPort =
     typeof port === "number" &&
     Number.isInteger(port) &&
     port > 0 &&
     port <= 65535;
+  let origin: string | null = null;
   let scopedSource = "'none'";
-  if (hasValidPort && safeCid !== null) {
+  if (hasValidPort) {
     const normalizedHost = hostHeader?.toLowerCase() ?? "";
-    const origin =
+    origin =
       normalizedHost === `localhost:${String(port)}`
         ? `http://localhost:${String(port)}`
         : `http://127.0.0.1:${String(port)}`;
-    scopedSource = `${origin}${STATIC_ASSET_ROUTE_PREFIX}${safeCid}/`;
+    if (safeCid !== null) {
+      scopedSource = `${origin}${STATIC_ASSET_ROUTE_PREFIX}${safeCid}/`;
+    }
   }
+  const frameSrc =
+    policy.allowEmbedFrames && origin !== null
+      ? `${origin}${STATIC_ASSET_ROUTE_PREFIX}`
+      : "'none'";
   return (
     `default-src 'none'; ` +
     `script-src 'unsafe-inline' 'wasm-unsafe-eval' ${scopedSource}; ` +
@@ -126,7 +166,7 @@ export function buildStaticAssetCsp(
     `media-src data: blob: ${scopedSource}; ` +
     `worker-src blob: ${scopedSource}; ` +
     `connect-src ${scopedSource}; ` +
-    `frame-src 'none'; ` +
+    `frame-src ${frameSrc}; ` +
     `object-src 'none'; ` +
     `base-uri 'none'; ` +
     `form-action 'none'`
@@ -317,10 +357,13 @@ export async function handleStaticAssetRequest(
     return true;
   }
 
+  const allowEmbedFrames = registry.isEmbedCapableAssetBundleCid(canonicalCid);
+  const cspPolicy = resolveStaticAssetCspPolicy({ allowEmbedFrames });
+
   const headers: Record<string, string> = {
     "content-type": mimeTypeForAssetPath(relPath),
     "content-length": String(result.bytes.byteLength),
-    "cache-control": "private, max-age=31536000, immutable",
+    "cache-control": cspPolicy.cacheControl,
     "referrer-policy": "no-referrer",
     "x-content-type-options": "nosniff",
     "access-control-allow-origin": "*",
@@ -329,6 +372,7 @@ export async function handleStaticAssetRequest(
       port,
       request.headers.host,
       canonicalCid,
+      cspPolicy,
     ),
   };
 

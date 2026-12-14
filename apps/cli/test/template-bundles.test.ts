@@ -713,12 +713,12 @@ describe("Template rendering", { tags: ["unit"] }, () => {
     {
       selector: "mcp-app" as const,
       parameters: ["mcpAppsSdkDependency=0.1.0-rc.2"],
-      expectedCli: "0.1.0-rc.23",
+      expectedCli: "0.1.0-rc.24",
     },
     {
       selector: "open-app" as const,
       parameters: ["openSdkDependency=0.1.0-rc.5"],
-      expectedCli: "0.1.0-rc.23",
+      expectedCli: "0.1.0-rc.24",
     },
   ])(
     "renders a $selector project with its local build tools and only esbuild install scripts approved",

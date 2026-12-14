@@ -7,13 +7,13 @@ Official project template for Layer 1 zero-port MCP Apps built with
 
 ```sh
 ipab template render mcp-app my-mcp-app \
-  --param mcpAppsSdkDependency=0.1.0-rc.2
+  --param mcpAppsSdkDependency=0.1.0-rc.3
 ```
 
 Optional parameters:
 
 - `description`: Package and bundle description (default `""`).
-- `cliDependency`: `@ipab/cli` devDependency version (default `"0.1.0-rc.23"`).
+- `cliDependency`: `@ipab/cli` devDependency version (default `"0.1.0-rc.24"`).
 
 ## Build
 

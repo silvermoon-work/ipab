@@ -15,6 +15,26 @@ pnpm install
 pnpm check
 ```
 
+### CLI rc.24 与 SDK RC 候选
+
+本轮候选冻结自 main 提交 `4cb2353817681503b79f3eb54c4e8f566ed071c1`，
+在 `release/rc24` 分支准备以下六包；此处不是已发布记录：
+
+- `@ipab/app-sdk`：`0.1.0-rc.1`。
+- `@ipab/bundle`、`@ipab/bundle-builder`：`0.1.0-rc.14`。
+- `@ipab/mcp-apps-sdk`：`0.1.0-rc.3`。
+- `@ipab/open-sdk`：`0.1.0-rc.6`。
+- `@ipab/cli`：`0.1.0-rc.24`。
+
+本轮包含卡片预览、嵌入 App Session、模型上下文单气泡 Markdown，以及查询上下文的
+权威 sessionId／revision。协商退出 Session 的后续 change 不纳入本轮，
+留至下一版 CLI RC。Store、Web App SDK、Hub Protocol 与 Hub 复用已发布版本。
+
+发布顺序为 App SDK、Bundle → Builder、MCP Apps SDK → Open SDK、CLI。
+旧 CLI 无法完整承载上述新能力，旧 Bundle 解析器也会拒绝新增的 `preview` 字段；
+消费者应配套升级。准确发布提交仍须通过日常 CI 和完整 Release validation，
+逐包核对 registry 与依赖资格，并取得准确版本和提交的发布授权后，才可推送发布标签。
+
 ### 推送前检查
 
 本地执行 `pnpm install` 时，根 `prepare` 生命周期自动安装 Git hook，

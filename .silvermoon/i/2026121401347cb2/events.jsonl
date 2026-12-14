@@ -2,3 +2,7 @@
 {"alias":"console-us04-session-overview","at":"2026-12-14T01:35:30.418Z","type":"setAlias"}
 {"at":"2026-12-14T01:52:08.761Z","object":"requirements","revision":"3301cdd4f30cf695574705517c036eee178c39ce","type":"submit","upstream":null}
 {"at":"2026-12-14T02:34:45.641Z","object":"requirements","revision":"25037fc36778e106b351360e0b87f9ddfcc65d83","type":"submit","upstream":null}
+{"at":"2026-12-14T02:55:29.612Z","mode":"delegated","object":"research-scope","type":"setCheckpointAcceptance"}
+{"at":"2026-12-14T02:55:29.613Z","mode":"delegated","object":"technical-spec","type":"setCheckpointAcceptance"}
+{"at":"2026-12-14T02:55:29.614Z","mode":"delegated","object":"test-scope","type":"setCheckpointAcceptance"}
+{"at":"2026-12-14T02:55:29.615Z","authority":"user","object":"requirements","revision":"25037fc36778e106b351360e0b87f9ddfcc65d83","type":"accept","upstream":null}

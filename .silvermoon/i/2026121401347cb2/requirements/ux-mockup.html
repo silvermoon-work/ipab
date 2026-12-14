@@ -1,0 +1,1562 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="light" />
+    <title>Sessions · US-04 需求原型 · IPAB Console</title>
+    <style>
+      :root {
+        --bg: #f5f7fa;
+        --surface: #fff;
+        --line: #dfe5ee;
+        --ink: #111827;
+        --muted: #64748b;
+        --blue: #007aff;
+        --blue-ink: #005fc7;
+        --selection: #e8f2ff;
+        --green: #237347;
+        --amber: #92500a;
+        --red: #b42332;
+      }
+
+      * {
+        box-sizing: border-box;
+      }
+      html {
+        scroll-padding-top: 16px;
+      }
+      body {
+        margin: 0;
+        color: var(--ink);
+        background: var(--bg);
+        font:
+          14px/1.5 "Segoe UI",
+          system-ui,
+          -apple-system,
+          "PingFang SC",
+          sans-serif;
+        -webkit-font-smoothing: antialiased;
+      }
+      a {
+        color: var(--blue-ink);
+        text-decoration: none;
+      }
+      a:hover {
+        text-decoration: underline;
+      }
+      a:focus-visible,
+      summary:focus-visible {
+        outline: 3px solid #2563eb;
+        outline-offset: 3px;
+        border-radius: 4px;
+      }
+      h1,
+      h2,
+      h3,
+      p {
+        margin: 0;
+      }
+      h1 {
+        font-size: 23px;
+        font-weight: 650;
+        letter-spacing: -0.5px;
+      }
+      h2 {
+        font-size: 18px;
+        font-weight: 650;
+        line-height: 1.4;
+      }
+      h3 {
+        font-size: 13px;
+        font-weight: 650;
+      }
+      svg {
+        width: 18px;
+        height: 18px;
+        flex: 0 0 auto;
+        fill: none;
+        stroke: currentColor;
+        stroke-width: 1.6;
+        stroke-linecap: round;
+        stroke-linejoin: round;
+      }
+      small,
+      .secondary {
+        color: var(--muted);
+        font-size: 12px;
+      }
+      .topbar {
+        display: grid;
+        grid-template-columns: 1fr minmax(200px, 360px) 1fr;
+        align-items: center;
+        gap: 20px;
+        min-height: 57px;
+        padding: 10px 24px;
+        background: var(--surface);
+        border-bottom: 1px solid var(--line);
+      }
+      .brand {
+        display: inline-flex;
+        align-items: center;
+        gap: 9px;
+        color: var(--ink);
+        width: fit-content;
+        font-weight: 650;
+      }
+      .brand-mark {
+        display: grid;
+        place-items: center;
+        width: 25px;
+        height: 25px;
+        border-radius: 6px;
+        background: var(--blue);
+        color: white;
+        font-size: 11px;
+      }
+      summary {
+        cursor: pointer;
+      }
+      .chrome-disclosure {
+        position: relative;
+      }
+      .chrome-disclosure > summary {
+        list-style: none;
+      }
+      .chrome-disclosure > summary::-webkit-details-marker {
+        display: none;
+      }
+      .spotlight > summary {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        padding: 5px 10px;
+        border: 1px solid var(--line);
+        border-radius: 6px;
+        background: var(--bg);
+        color: var(--muted);
+        font-size: 12px;
+      }
+      kbd {
+        margin-left: auto;
+        font: inherit;
+        color: #536176;
+      }
+      .profile {
+        justify-self: end;
+      }
+      .profile > summary {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        padding: 5px 0 5px 9px;
+        font-size: 13px;
+      }
+      .dot {
+        width: 6px;
+        height: 6px;
+        border-radius: 50%;
+        display: inline-block;
+        background: var(--green);
+      }
+      .chevron {
+        width: 13px;
+        height: 13px;
+      }
+      .popover {
+        position: absolute;
+        top: calc(100% + 10px);
+        z-index: 4;
+        width: 290px;
+        padding: 16px;
+        border: 1px solid var(--line);
+        border-radius: 8px;
+        background: white;
+        box-shadow: 0 12px 32px #1f344b1a;
+        font-size: 12px;
+      }
+      .profile .popover {
+        right: 0;
+      }
+      .popover p + p {
+        margin-top: 8px;
+      }
+      .menu-title {
+        color: var(--muted);
+        font-size: 11px;
+        margin-bottom: 6px;
+      }
+      .menu-line {
+        display: flex;
+        justify-content: space-between;
+        gap: 12px;
+        padding: 7px 8px;
+        border-radius: 4px;
+      }
+      .menu-selected {
+        color: var(--blue-ink);
+        background: var(--selection);
+      }
+      .menu-rule {
+        border: 0;
+        border-top: 1px solid var(--line);
+        margin: 10px 0;
+      }
+      .prototype-strip {
+        display: flex;
+        justify-content: space-between;
+        gap: 12px;
+        padding: 7px 24px;
+        border-bottom: 1px solid var(--line);
+        font-size: 11px;
+        color: #536176;
+      }
+      .prototype-strip strong {
+        color: #374860;
+        font-weight: 600;
+      }
+      .workspace {
+        position: relative;
+        background: white;
+      }
+      .anchor {
+        position: absolute;
+        top: 0;
+        width: 1px;
+        height: 1px;
+        overflow: hidden;
+      }
+      .page-head {
+        padding: 23px 28px 20px;
+        border-bottom: 1px solid var(--line);
+      }
+      .breadcrumb {
+        color: var(--muted);
+        font-size: 12px;
+        margin-bottom: 9px;
+      }
+      .breadcrumb span {
+        margin: 0 8px;
+        color: #9aa8ba;
+      }
+      .heading-line {
+        display: flex;
+        align-items: baseline;
+        gap: 13px;
+      }
+      .scope-pill {
+        font-size: 11px;
+        color: #4b5e76;
+        border: 1px solid var(--line);
+        border-radius: 4px;
+        padding: 1px 6px;
+      }
+      .scope-copy {
+        margin-top: 6px;
+        color: var(--muted);
+        font-size: 12px;
+      }
+      .split {
+        display: grid;
+        grid-template-columns: minmax(0, 1fr) 366px;
+        min-height: calc(100vh - 220px);
+      }
+      .list-pane {
+        min-width: 0;
+        display: flex;
+        flex-direction: column;
+      }
+      .list-toolbar {
+        padding: 16px 24px 12px;
+        border-bottom: 1px solid var(--line);
+      }
+      .filter-nav {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 4px;
+      }
+      .filter-nav a {
+        display: inline-flex;
+        align-items: center;
+        gap: 8px;
+        padding: 6px 10px;
+        border-radius: 5px;
+        color: #536176;
+        font-size: 12px;
+        white-space: nowrap;
+      }
+      .filter-nav .count {
+        color: inherit;
+        font-variant-numeric: tabular-nums;
+        font-size: 11px;
+        opacity: 0.8;
+      }
+      .workspace:not(:has(.filter-anchor:target)) .filter-all,
+      .workspace:has(#all:target) .filter-all,
+      .workspace:has(#in-progress:target) .filter-progress,
+      .workspace:has(#attention:target) .filter-attention,
+      .workspace:has(#ended:target) .filter-ended {
+        color: var(--blue-ink);
+        background: var(--selection);
+        font-weight: 600;
+      }
+      .local-search {
+        margin-top: 13px;
+      }
+      .local-search > summary {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        padding: 7px 10px;
+        border: 1px solid var(--line);
+        border-radius: 5px;
+        color: var(--muted);
+        font-size: 12px;
+        list-style: none;
+      }
+      .local-search > summary::-webkit-details-marker {
+        display: none;
+      }
+      .local-search svg {
+        width: 15px;
+        height: 15px;
+      }
+      .local-search .search-label {
+        flex: 1;
+      }
+      .local-search p {
+        padding: 10px 2px 0;
+        font-size: 12px;
+        color: var(--muted);
+      }
+      .column-head,
+      .work-row {
+        display: grid;
+        grid-template-columns: minmax(0, 1fr) 112px 146px 72px;
+        column-gap: 14px;
+        align-items: center;
+      }
+      .column-head {
+        padding: 11px 26px;
+        background: #fafbfd;
+        border-bottom: 1px solid var(--line);
+        color: var(--muted);
+        font-size: 11px;
+      }
+      .work-row {
+        min-height: 91px;
+        padding: 16px 26px;
+        border-bottom: 1px solid #e8edf3;
+        position: relative;
+      }
+      .work-row:hover {
+        background: #f7faff;
+      }
+      .work-name {
+        display: flex;
+        align-items: flex-start;
+        gap: 12px;
+        min-width: 0;
+      }
+      .file-icon {
+        color: #6684a9;
+        margin-top: 3px;
+        width: 21px;
+        height: 24px;
+      }
+      .work-copy {
+        min-width: 0;
+      }
+      .work-title {
+        font-size: 14px;
+        font-weight: 600;
+        color: var(--ink);
+        overflow-wrap: anywhere;
+      }
+      .work-meta {
+        color: var(--muted);
+        font-size: 12px;
+        margin-top: 3px;
+        overflow-wrap: anywhere;
+      }
+      .work-meta span {
+        margin-left: 6px;
+      }
+      .source-line {
+        font-size: 11px;
+        color: var(--muted);
+        margin-top: 3px;
+        overflow-wrap: anywhere;
+      }
+      .state {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        font-size: 12px;
+      }
+      .state svg {
+        width: 13px;
+        height: 13px;
+      }
+      .state-caption {
+        font-size: 11px;
+        color: var(--muted);
+        margin-top: 3px;
+      }
+      .running {
+        color: var(--blue-ink);
+      }
+      .warning {
+        color: var(--amber);
+      }
+      .danger {
+        color: var(--red);
+      }
+      .confirmed {
+        color: var(--green);
+      }
+      .when {
+        color: var(--muted);
+        font-size: 12px;
+        text-align: right;
+        white-space: nowrap;
+      }
+      .when small {
+        display: block;
+        font-size: 10px;
+        margin-top: 2px;
+      }
+      .workspace:not(:has(.detail-anchor:target)) .row-completed,
+      .workspace:has(#detail-completed:target) .row-completed,
+      .workspace:has(#detail-running:target) .row-running,
+      .workspace:has(#detail-disconnected:target) .row-disconnected {
+        background: var(--selection);
+        box-shadow: inset 3px 0 0 var(--blue);
+      }
+      .workspace:has(#in-progress:target) .work-row:not(.is-progress),
+      .workspace:has(#attention:target) .work-row:not(.needs-attention),
+      .workspace:has(#ended:target) .work-row:not(.is-ended) {
+        display: none;
+      }
+      .list-foot {
+        display: flex;
+        flex-wrap: wrap;
+        justify-content: space-between;
+        gap: 8px;
+        padding: 13px 26px;
+        color: var(--muted);
+        font-size: 11px;
+      }
+      .list-bottom {
+        margin-top: auto;
+        padding: 22px 26px;
+        color: var(--muted);
+        font-size: 12px;
+      }
+      .list-bottom p + p {
+        margin-top: 5px;
+      }
+      .inspector {
+        border-left: 1px solid var(--line);
+        background: #fbfcfe;
+        min-width: 0;
+      }
+      .inspector-label {
+        padding: 16px 23px;
+        border-bottom: 1px solid var(--line);
+        font-size: 12px;
+        color: var(--muted);
+      }
+      .detail {
+        padding: 24px 23px;
+      }
+      .detail:not(.detail-completed) {
+        display: none;
+      }
+      .workspace:has(#detail-running:target) .detail-completed,
+      .workspace:has(#detail-disconnected:target) .detail-completed {
+        display: none;
+      }
+      .workspace:has(#detail-running:target) .detail-running,
+      .workspace:has(#detail-disconnected:target) .detail-disconnected {
+        display: block;
+      }
+      .detail-kind {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        color: var(--muted);
+        font-size: 12px;
+        margin-bottom: 10px;
+      }
+      .detail-kind svg {
+        color: #6a88ae;
+      }
+      .detail-subtitle {
+        color: var(--muted);
+        font-size: 12px;
+        margin-top: 6px;
+      }
+      .status-pair {
+        display: grid;
+        grid-template-columns: 1fr 1.3fr;
+        gap: 15px;
+        margin: 22px 0;
+      }
+      .status-pair dt {
+        color: var(--muted);
+        font-size: 11px;
+        margin-bottom: 5px;
+      }
+      .status-pair dd {
+        margin: 0;
+        font-size: 12px;
+        font-weight: 600;
+      }
+      .callout {
+        padding: 12px 13px;
+        border-left: 2px solid #79aee5;
+        background: #edf4fc;
+        font-size: 12px;
+        color: #344b67;
+        line-height: 1.7;
+      }
+      .callout.warning-box {
+        border-color: #d2a35c;
+        background: #fbf5e9;
+        color: #77501b;
+      }
+      .detail-section {
+        padding-top: 20px;
+        margin-top: 20px;
+        border-top: 1px solid var(--line);
+      }
+      .detail-section h3 {
+        margin-bottom: 10px;
+      }
+      .properties {
+        margin: 0;
+        font-size: 12px;
+        display: grid;
+        grid-template-columns: 78px minmax(0, 1fr);
+        gap: 9px 10px;
+      }
+      .properties dt {
+        color: var(--muted);
+      }
+      .properties dd {
+        margin: 0;
+        overflow-wrap: anywhere;
+      }
+      .artifact {
+        display: flex;
+        gap: 9px;
+        align-items: flex-start;
+        padding: 10px;
+        border: 1px solid var(--line);
+        border-radius: 5px;
+        background: white;
+      }
+      .artifact svg {
+        color: #6288b2;
+        margin-top: 2px;
+      }
+      .artifact p {
+        font-size: 12px;
+        overflow-wrap: anywhere;
+      }
+      .artifact small {
+        font-size: 11px;
+        display: block;
+        margin-top: 3px;
+      }
+      .quiet-note {
+        color: var(--muted);
+        font-size: 11px;
+        line-height: 1.7;
+        margin-top: 9px;
+      }
+      .disclosure {
+        margin-top: 17px;
+        font-size: 12px;
+      }
+      .disclosure > summary {
+        color: #52657d;
+        padding: 5px 0;
+      }
+      .disclosure > div {
+        margin-top: 8px;
+        padding: 11px;
+        border: 1px solid var(--line);
+        border-radius: 5px;
+        background: white;
+      }
+      .technical {
+        color: #52657d;
+        font-size: 11px;
+        overflow-wrap: anywhere;
+      }
+      .technical p + p {
+        margin-top: 7px;
+      }
+      .log {
+        margin: 0;
+        white-space: pre-wrap;
+        overflow-wrap: anywhere;
+        font:
+          11px/1.8 "Cascadia Code",
+          Consolas,
+          monospace;
+        color: #52657d;
+      }
+      .review-footer {
+        border-top: 1px solid var(--line);
+        background: var(--bg);
+        padding: 14px 28px;
+        color: var(--muted);
+        font-size: 11px;
+        display: flex;
+        justify-content: space-between;
+        flex-wrap: wrap;
+        gap: 8px;
+      }
+      .review-footer nav {
+        display: flex;
+        gap: 15px;
+        flex-wrap: wrap;
+      }
+      .edge-examples {
+        margin: 0;
+        padding: 18px 28px 24px;
+        background: white;
+        border-top: 1px solid var(--line);
+        font-size: 12px;
+      }
+      .edge-examples > summary {
+        color: #52657d;
+      }
+      .edge-grid {
+        display: grid;
+        grid-template-columns: repeat(3, minmax(0, 1fr));
+        gap: 26px;
+        margin-top: 23px;
+      }
+      .edge-grid section {
+        min-width: 0;
+      }
+      .edge-grid h3 {
+        margin-bottom: 8px;
+      }
+      .edge-grid p + p {
+        margin-top: 8px;
+      }
+      .scope-description {
+        margin-top: 22px;
+        border-top: 1px solid var(--line);
+        padding-top: 17px;
+        color: #52657d;
+      }
+      .scope-description p + p {
+        margin-top: 8px;
+      }
+      .workspace:has(.filter-anchor:target) .inspector {
+        display: none;
+      }
+      .workspace:has(.filter-anchor:target) .split {
+        grid-template-columns: minmax(0, 1fr);
+      }
+      .workspace:has(.filter-anchor:target) .list-bottom::before {
+        content: "分组预览 · 选择有详情链接的工作，查看右侧检查器。";
+        display: block;
+        color: #52657d;
+        margin-bottom: 10px;
+      }
+
+      @media (min-width: 761px) {
+        .split {
+          height: calc(100vh - 264px);
+          min-height: 540px;
+        }
+        .list-pane,
+        .inspector {
+          overflow-y: auto;
+        }
+      }
+      @media (min-width: 1320px) {
+        .split {
+          grid-template-columns: minmax(0, 1fr) 390px;
+        }
+        .work-row {
+          min-height: 96px;
+        }
+        .detail {
+          padding: 26px 26px;
+        }
+      }
+      @media (max-width: 1100px) and (min-width: 761px) {
+        .split {
+          grid-template-columns: minmax(0, 1fr) 325px;
+        }
+        .column-head,
+        .work-row {
+          grid-template-columns: minmax(0, 1fr) 88px 112px;
+          column-gap: 10px;
+          padding-left: 20px;
+          padding-right: 20px;
+        }
+        .column-head .updated {
+          display: none;
+        }
+        .when {
+          grid-column: 1 / -1;
+          text-align: left;
+          padding-left: 33px;
+          margin-top: 4px;
+          font-size: 10px;
+        }
+        .when small {
+          display: inline;
+          margin-left: 5px;
+        }
+        .list-toolbar {
+          padding-left: 16px;
+          padding-right: 16px;
+        }
+        .filter-nav a {
+          padding: 5px 7px;
+          gap: 5px;
+        }
+        .detail {
+          padding: 22px 19px;
+        }
+      }
+      @media (max-width: 760px) {
+        .topbar {
+          grid-template-columns: 1fr auto;
+          gap: 12px;
+          padding: 12px 16px;
+        }
+        .spotlight {
+          grid-column: 1 / -1;
+          grid-row: 2;
+        }
+        .profile {
+          grid-column: 2;
+          grid-row: 1;
+        }
+        .profile > summary {
+          font-size: 12px;
+        }
+        .profile-name {
+          display: none;
+        }
+        .popover {
+          width: min(290px, calc(100vw - 32px));
+        }
+        .prototype-strip {
+          padding: 8px 16px;
+          flex-wrap: wrap;
+          gap: 2px;
+        }
+        .page-head {
+          padding: 19px 16px;
+        }
+        .scope-copy {
+          max-width: 40em;
+          line-height: 1.7;
+        }
+        .split {
+          grid-template-columns: minmax(0, 1fr);
+          min-height: auto;
+        }
+        .list-toolbar {
+          padding: 13px 12px;
+        }
+        .filter-nav {
+          gap: 3px;
+        }
+        .filter-nav a {
+          font-size: 11px;
+          padding: 6px 7px;
+          gap: 5px;
+        }
+        .column-head {
+          display: none;
+        }
+        .work-row {
+          grid-template-columns: minmax(0, 1fr) minmax(0, 1.15fr);
+          gap: 8px 12px;
+          padding: 17px 16px;
+        }
+        .work-name {
+          grid-column: 1 / -1;
+        }
+        .work-row > .runtime {
+          padding-left: 33px;
+        }
+        .state {
+          font-size: 12px;
+        }
+        .state-caption {
+          font-size: 10px;
+        }
+        .when {
+          grid-column: 1 / -1;
+          text-align: left;
+          padding-left: 33px;
+          font-size: 11px;
+        }
+        .when small {
+          display: inline;
+          margin-left: 6px;
+          font-size: 10px;
+        }
+        .list-foot {
+          padding: 12px 16px;
+        }
+        .list-bottom {
+          padding: 15px 16px 23px;
+        }
+        .inspector {
+          border-left: 0;
+          border-top: 1px solid var(--line);
+        }
+        .inspector-label {
+          padding-left: 20px;
+        }
+        .detail {
+          padding: 22px 20px;
+        }
+        .review-footer {
+          padding: 16px;
+        }
+        .edge-examples {
+          padding: 18px 16px;
+        }
+        .edge-grid {
+          grid-template-columns: minmax(0, 1fr);
+          gap: 22px;
+        }
+        .workspace:has(#detail-running:target) .list-pane,
+        .workspace:has(#detail-disconnected:target) .list-pane {
+          order: 2;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <header class="topbar" aria-label="Console 顶栏">
+      <a
+        class="brand"
+        href="#files-reference"
+        aria-label="IPAB Console，返回 Files 的入口说明"
+      >
+        <span class="brand-mark" aria-hidden="true">IC</span>
+        <span>IPAB Console</span>
+      </a>
+      <details class="chrome-disclosure spotlight">
+        <summary>
+          <svg aria-hidden="true" viewBox="0 0 24 24">
+            <circle cx="10.5" cy="10.5" r="6.5" />
+            <path d="m16 16 4 4" />
+          </svg>
+          <span>在 Design Lab 中搜索…</span><kbd>⌘K</kbd>
+        </summary>
+        <div class="popover">
+          <p><strong>Spotlight · 当前 Swarm</strong></p>
+          <p>
+            保留现有全局搜索入口；此处属于 Design Lab 的文件搜索，不搜索本机
+            Sessions。
+          </p>
+          <p class="secondary">静态说明，不执行搜索或键盘快捷键。</p>
+        </div>
+      </details>
+      <details class="chrome-disclosure profile">
+        <summary>
+          <span class="dot" aria-hidden="true"></span>
+          <span>Design Lab</span
+          ><span class="profile-name secondary">· Lin（示例）</span>
+          <svg class="chevron" aria-hidden="true" viewBox="0 0 16 16">
+            <path d="m4 6 4 4 4-4" />
+          </svg>
+        </summary>
+        <div class="popover">
+          <p class="menu-title">Swarm 与 Profile · 虚构示例</p>
+          <p>
+            <strong>Lin</strong> <span class="secondary">当前 Profile</span>
+          </p>
+          <hr class="menu-rule" />
+          <p class="menu-title">Swarm（此原型不切换）</p>
+          <div class="menu-line menu-selected">
+            <span>✓ Design Lab</span><span>已连接</span>
+          </div>
+          <div class="menu-line">
+            <span>local</span><span class="secondary">本机空间</span>
+          </div>
+          <hr class="menu-rule" />
+          <p class="menu-title">本机全局视图</p>
+          <a class="menu-line menu-selected" href="#detail-completed"
+            ><span>✓ Sessions</span><span>运行与会话</span></a
+          >
+          <div class="menu-line secondary">
+            <span>Overview</span><span>系统总览</span>
+          </div>
+          <div class="menu-line secondary">
+            <span>Swarms</span><span>共享域</span>
+          </div>
+          <div class="menu-line secondary">
+            <span>Storage</span><span>本地存储</span>
+          </div>
+          <div class="menu-line secondary">
+            <span>Diagnostics</span><span>诊断</span>
+          </div>
+          <p class="quiet-note">
+            Sessions 从此菜单进入；不增加顶栏 Files / Sessions 页签。
+          </p>
+        </div>
+      </details>
+    </header>
+
+    <div class="prototype-strip">
+      <span
+        ><strong>US-04 · 需求评审原型</strong
+        >　所有名称、路径、时间、状态与日志均为虚构 UI 样本</span
+      >
+      <span>静态本机快照示意 · 非真实 Session 数据</span>
+    </div>
+
+    <main class="workspace" id="workspace">
+      <span class="anchor filter-anchor" id="all"></span>
+      <span class="anchor filter-anchor" id="in-progress"></span>
+      <span class="anchor filter-anchor" id="attention"></span>
+      <span class="anchor filter-anchor" id="ended"></span>
+      <span class="anchor detail-anchor" id="detail-completed"></span>
+      <span class="anchor detail-anchor" id="detail-running"></span>
+      <span class="anchor detail-anchor" id="detail-disconnected"></span>
+
+      <header class="page-head">
+        <p class="breadcrumb">本机<span aria-hidden="true">/</span>Sessions</p>
+        <div class="heading-line">
+          <h1>Sessions</h1>
+          <span class="scope-pill">本机全局</span>
+        </div>
+        <p class="scope-copy">
+          查看正在进行、需要关注和已结束的工作。包含本机各 Swarm，不受顶栏
+          Design Lab 选择影响。
+        </p>
+      </header>
+
+      <div class="split">
+        <section class="list-pane" aria-label="Session 工作列表，6 条虚构样本">
+          <div class="list-toolbar">
+            <nav
+              class="filter-nav"
+              aria-label="已载入样本分组，关注与进行中可重叠"
+            >
+              <a class="filter-all" href="#all"
+                >全部 <span class="count">6</span></a
+              >
+              <a class="filter-progress" href="#in-progress"
+                >进行中 <span class="count">3</span></a
+              >
+              <a class="filter-attention" href="#attention"
+                >需要关注 <span class="count">4</span></a
+              >
+              <a class="filter-ended" href="#ended"
+                >已结束 <span class="count">3</span></a
+              >
+            </nav>
+            <details class="local-search">
+              <summary>
+                <svg aria-hidden="true" viewBox="0 0 24 24">
+                  <circle cx="10.5" cy="10.5" r="6.5" />
+                  <path d="m16 16 4 4" />
+                </svg>
+                <span class="search-label"
+                  >搜索本机 Sessions：工作名称、应用、来源…</span
+                >
+                <span class="secondary">提案</span>
+              </summary>
+              <p>
+                拟仅检索已载入的本机 Session 信息，覆盖各 Swarm；与顶栏
+                Spotlight 的 Swarm
+                文件搜索分开。此处无输入或查询功能。名称与来源仅在有可信元数据时显示，否则使用明确的未知占位。
+              </p>
+            </details>
+          </div>
+
+          <div class="column-head" aria-hidden="true">
+            <span>工作 / 应用与来源</span><span>运行状态</span
+            ><span>保存 / 产出</span><span class="updated">最近观测</span>
+          </div>
+
+          <article class="work-row row-running is-progress needs-attention">
+            <div class="work-name">
+              <svg class="file-icon" aria-hidden="true" viewBox="0 0 24 28">
+                <path d="M5 2h9l5 5v18H5z" />
+                <path d="M14 2v6h5M8 13h8M8 17h8M8 21h5" />
+              </svg>
+              <div class="work-copy">
+                <a class="work-title" href="#detail-running">协作架构备忘</a>
+                <p class="work-meta">Note Editor <span>Design Lab</span></p>
+                <p class="source-line">notes/collaboration-architecture</p>
+              </div>
+            </div>
+            <div class="runtime">
+              <p class="state running">
+                <span aria-hidden="true">●</span>运行中
+              </p>
+              <p class="state-caption">连接正常</p>
+            </div>
+            <div>
+              <p class="state warning">有未保存更改</p>
+              <p class="state-caption">上次确认 08:52</p>
+            </div>
+            <time class="when" datetime="2026-12-14T09:00:00+08:00"
+              >刚刚<small>观测</small></time
+            >
+          </article>
+
+          <article class="work-row row-completed is-ended">
+            <div class="work-name">
+              <svg class="file-icon" aria-hidden="true" viewBox="0 0 24 28">
+                <path d="M5 2h9l5 5v18H5z" />
+                <path d="M14 2v6h5M8 13h8M8 17h8M8 21h5" />
+              </svg>
+              <div class="work-copy">
+                <a class="work-title" href="#detail-completed"
+                  >会话导航决策记录</a
+                >
+                <p class="work-meta">Note Editor <span>Design Lab</span></p>
+                <p class="source-line">decisions/session-navigation</p>
+              </div>
+            </div>
+            <div class="runtime">
+              <p class="state">
+                <svg aria-hidden="true" viewBox="0 0 16 16">
+                  <circle cx="8" cy="8" r="6" />
+                  <path d="m5 8 2 2 4-4" /></svg
+                >已完成
+              </p>
+              <p class="state-caption">正常结束</p>
+            </div>
+            <div>
+              <p class="state confirmed">已确认本地产出</p>
+              <p class="state-caption">来源回写未验证</p>
+            </div>
+            <time class="when" datetime="2026-12-14T08:42:00+08:00"
+              >18 分钟前<small>观测</small></time
+            >
+          </article>
+
+          <article
+            class="work-row row-disconnected is-progress needs-attention"
+          >
+            <div class="work-name">
+              <svg class="file-icon" aria-hidden="true" viewBox="0 0 24 28">
+                <path d="M5 2h14v23H5zM8 8h4v4H8zM13 17h3v3h-3zM10 12v6h3" />
+              </svg>
+              <div class="work-copy">
+                <a class="work-title" href="#detail-disconnected">权限流转图</a>
+                <p class="work-meta">
+                  Diagram Studio <span>Platform Team</span>
+                </p>
+                <p class="source-line">diagrams/permission-flow</p>
+              </div>
+            </div>
+            <div class="runtime">
+              <p class="state warning">连接中断</p>
+              <p class="state-caption">进程最近仍存活</p>
+            </div>
+            <div>
+              <p class="state">保存状态未知</p>
+              <p class="state-caption">未取得有效元数据</p>
+            </div>
+            <time class="when" datetime="2026-12-14T08:56:00+08:00"
+              >4 分钟前<small>观测</small></time
+            >
+          </article>
+
+          <article class="work-row is-ended needs-attention">
+            <div class="work-name">
+              <svg class="file-icon" aria-hidden="true" viewBox="0 0 24 28">
+                <rect x="3" y="4" width="18" height="20" rx="2" />
+                <path d="m7 10 3 3-3 3M12 18h5" />
+              </svg>
+              <div class="work-copy">
+                <a class="work-title" href="#edge-failed">站点资源索引</a>
+                <p class="work-meta">Asset Indexer <span>local</span></p>
+                <p class="source-line">来源未知 · 直接执行应用</p>
+              </div>
+            </div>
+            <div class="runtime">
+              <p class="state danger">执行失败</p>
+              <p class="state-caption">未正常完成</p>
+            </div>
+            <div>
+              <p class="state">未确认产出</p>
+              <p class="state-caption">无成功提交记录</p>
+            </div>
+            <time class="when" datetime="2026-12-14T08:31:00+08:00"
+              >29 分钟前<small>观测</small></time
+            >
+          </article>
+
+          <article class="work-row is-progress needs-attention">
+            <div class="work-name">
+              <svg class="file-icon" aria-hidden="true" viewBox="0 0 24 28">
+                <path d="M5 2h9l5 5v18H5zM14 2v6h5" />
+                <path d="M9 13c0-4 7-3 5 1-1 1-2 1-2 3M12 21h.01" />
+              </svg>
+              <div class="work-copy">
+                <a class="work-title" href="#edge-unknown">未命名工作</a>
+                <p class="work-meta">应用名称未提供</p>
+                <p class="source-line">来源未知 · 旧记录</p>
+              </div>
+            </div>
+            <div class="runtime">
+              <p class="state">视口已分离</p>
+              <p class="state-caption">不等于已结束</p>
+            </div>
+            <div>
+              <p class="state">保存状态未知</p>
+              <p class="state-caption">旧版元数据不足</p>
+            </div>
+            <time class="when" datetime="2026-12-14T08:19:00+08:00"
+              >41 分钟前<small>观测</small></time
+            >
+          </article>
+
+          <article class="work-row is-ended">
+            <div class="work-name">
+              <svg class="file-icon" aria-hidden="true" viewBox="0 0 24 28">
+                <path d="M5 2h9l5 5v18H5zM14 2v6h5M8 14h8M8 18h8" />
+              </svg>
+              <div class="work-copy">
+                <a class="work-title" href="#edge-no-history">数据校验报告</a>
+                <p class="work-meta">Validation Reader <span>local</span></p>
+                <p class="source-line">reports/data-validation</p>
+              </div>
+            </div>
+            <div class="runtime">
+              <p class="state">已结束</p>
+              <p class="state-caption">未启用运行历史</p>
+            </div>
+            <div>
+              <p class="state">持久产出未知</p>
+              <p class="state-caption">不能据此承诺保留</p>
+            </div>
+            <time class="when" datetime="2026-12-14T07:48:00+08:00"
+              >1 小时前<small>观测</small></time
+            >
+          </article>
+
+          <div class="list-foot">
+            <span>分组计数仅覆盖这 6 条已载入样本；关注可与其他组重叠。</span
+            ><span>非本机完整记录</span>
+          </div>
+          <div class="list-bottom">
+            <p>先找到工作，再确认运行情况与产出。</p>
+            <p class="secondary">
+              名称、应用名和来源路径为提案展示字段，仅在可验证时使用；当前接口不保证提供。技术标识收纳在详情中。
+            </p>
+          </div>
+        </section>
+
+        <aside class="inspector" aria-label="选中工作的详情">
+          <div class="inspector-label">
+            工作详情 <span class="secondary">· 虚构观测样本</span>
+          </div>
+
+          <section
+            class="detail detail-completed"
+            aria-label="会话导航决策记录详情"
+          >
+            <p class="detail-kind">
+              <svg aria-hidden="true" viewBox="0 0 24 24">
+                <path d="M5 2h9l5 5v15H5zM14 2v6h5M8 12h8M8 16h6" /></svg
+              >Note Editor
+            </p>
+            <h2>会话导航决策记录</h2>
+            <p class="detail-subtitle">
+              Design Lab / decisions/session-navigation
+            </p>
+            <dl class="status-pair">
+              <div>
+                <dt>运行状态</dt>
+                <dd>已完成 · 正常结束</dd>
+              </div>
+              <div>
+                <dt>保存 / 产出</dt>
+                <dd class="confirmed">已确认本地产出</dd>
+              </div>
+            </dl>
+            <div class="callout">
+              本次工作已正常完成，并确认一份本地产出。<strong
+                >未验证它是否回写来源，也不代表已发布到 Swarm。</strong
+              >
+            </div>
+
+            <section class="detail-section">
+              <h3>产出与来源</h3>
+              <dl class="properties">
+                <dt>完成结果</dt>
+                <dd>应用正常提交最终内容</dd>
+                <dt>最后确认</dt>
+                <dd>今天 08:41，本地最终输出记录</dd>
+                <dt>来源</dt>
+                <dd>Design Lab<br />decisions/session-navigation</dd>
+                <dt>来源回写</dt>
+                <dd>未验证</dd>
+                <dt>发布状态</dt>
+                <dd>未知 · 无发布观测</dd>
+              </dl>
+            </section>
+
+            <section class="detail-section">
+              <h3>本次产出 <span class="secondary">1 项样本</span></h3>
+              <div class="artifact">
+                <svg aria-hidden="true" viewBox="0 0 24 24">
+                  <path d="M5 2h9l5 5v15H5zM14 2v6h5M8 12h8M8 16h6" />
+                </svg>
+                <div>
+                  <p>会话导航决策记录</p>
+                  <small>最终 Content Bundle · 本地输出已确认</small>
+                </div>
+              </div>
+              <p class="quiet-note">
+                产出不是发布记录。此原型不下载、不打开应用，也不执行复制；引用说明可在技术详情中选中文字。
+              </p>
+            </section>
+
+            <section class="detail-section">
+              <h3>时间</h3>
+              <dl class="properties">
+                <dt>开始</dt>
+                <dd>今天 08:12</dd>
+                <dt>最后产出</dt>
+                <dd>今天 08:41</dd>
+                <dt>结束</dt>
+                <dd>今天 08:42</dd>
+              </dl>
+            </section>
+
+            <details class="disclosure">
+              <summary>技术详情与精确时间</summary>
+              <div class="technical">
+                <p>以下标识仅用于说明字段，不是有效运行或内容引用。</p>
+                <p>
+                  Session：sample-session-decision<br />Run：sample-run-decision<br />Revision：7；dirty：false；submitted：true
+                </p>
+                <p>CID（示例，完整值在真实实现中提供）</p>
+                <p>
+                  dirty=false
+                  仅表示该次观测未报告脏更改，不单独证明已保存、已回写或已发布。本例本地产出由最终输出记录独立确认。
+                </p>
+                <p>
+                  开始：2026-12-14 08:12:00 +08:00<br />输出：2026-12-14
+                  08:41:00 +08:00<br />结束 / 观测：2026-12-14 08:42:00 +08:00
+                </p>
+                <p>
+                  名称 /
+                  来源：假设已验证的内容元数据与打开来源；最终产出：假设本机 Run
+                  history 记录。当前 RunEntry
+                  无标题或来源路径字段，真实实现须补充可追溯元数据，不从 CID
+                  推断名称。
+                </p>
+              </div>
+            </details>
+            <details class="disclosure">
+              <summary>日志 · 脱敏样本</summary>
+              <div>
+                <pre class="log">
+[08:41:00] 最终内容提交已确认
+[08:42:00] 应用进程正常退出
+以上为虚构日志，不是当前设备记录。</pre>
+                <p class="quiet-note">
+                  沿用现有按 stdout / stderr
+                  分流、脱敏与有界分页的日志语义；此处仅展示静态片段。
+                </p>
+              </div>
+            </details>
+          </section>
+
+          <section class="detail detail-running" aria-label="协作架构备忘详情">
+            <p class="detail-kind">
+              <svg aria-hidden="true" viewBox="0 0 24 24">
+                <path d="M5 2h9l5 5v15H5zM14 2v6h5M8 12h8M8 16h6" /></svg
+              >Note Editor
+            </p>
+            <h2>协作架构备忘</h2>
+            <p class="detail-subtitle">
+              Design Lab / notes/collaboration-architecture
+            </p>
+            <dl class="status-pair">
+              <div>
+                <dt>运行状态</dt>
+                <dd class="running">运行中</dd>
+              </div>
+              <div>
+                <dt>保存 / 产出</dt>
+                <dd class="warning">有未保存更改</dd>
+              </div>
+            </dl>
+            <div class="callout warning-box">
+              最近一次应用元数据报告仍有更改。08:52
+              的检查点不包含后续所有编辑，也不等于最终提交或持久保留。
+            </div>
+            <section class="detail-section">
+              <h3>产出与来源</h3>
+              <dl class="properties">
+                <dt>最近确认</dt>
+                <dd>今天 08:52 · 应用检查点</dd>
+                <dt>之后的更改</dt>
+                <dd>尚未确认保存</dd>
+                <dt>最终产出</dt>
+                <dd>尚无成功提交记录</dd>
+                <dt>来源回写</dt>
+                <dd>未验证</dd>
+                <dt>最近观测</dt>
+                <dd>今天 09:00</dd>
+              </dl>
+            </section>
+            <section class="detail-section">
+              <h3>受控关闭 · 语义说明</h3>
+              <p class="secondary">
+                真实界面仅展示服务端允许的关闭选项；操作前预览后果并确认，保留控制版本校验与冲突处理。关闭视口不等于停止
+                Session。
+              </p>
+              <p class="quiet-note">
+                本原型不提供保存、丢弃、关闭或清理操作，不伪造执行结果。
+              </p>
+            </section>
+            <details class="disclosure">
+              <summary>技术详情与精确时间</summary>
+              <div class="technical">
+                <p>
+                  Session：sample-session-architecture<br />Run：sample-run-architecture<br />Revision：12；最后检查点：10；dirty：true
+                </p>
+                <p>
+                  开始：2026-12-14 08:20:00 +08:00<br />检查点：2026-12-14
+                  08:52:00 +08:00<br />元数据观测：2026-12-14 09:00:00 +08:00
+                </p>
+                <p>
+                  保存信号：假设 SDK 元数据。名称 /
+                  来源为假设已验证的补充元数据。所有值为虚构样本。
+                </p>
+                <p>CID（示例，完整值在真实实现中提供）</p>
+              </div>
+            </details>
+            <p class="quiet-note">
+              <a href="#detail-completed">查看已完成工作示例</a>
+            </p>
+          </section>
+
+          <section
+            class="detail detail-disconnected"
+            aria-label="权限流转图详情"
+          >
+            <p class="detail-kind">
+              <svg aria-hidden="true" viewBox="0 0 24 24">
+                <rect x="3" y="3" width="7" height="6" rx="1" />
+                <rect x="14" y="15" width="7" height="6" rx="1" />
+                <path d="M6 9v9h8" /></svg
+              >Diagram Studio
+            </p>
+            <h2>权限流转图</h2>
+            <p class="detail-subtitle">
+              Platform Team / diagrams/permission-flow
+            </p>
+            <dl class="status-pair">
+              <div>
+                <dt>运行状态</dt>
+                <dd class="warning">连接中断</dd>
+              </div>
+              <div>
+                <dt>保存 / 产出</dt>
+                <dd>未知</dd>
+              </div>
+            </dl>
+            <div class="callout warning-box">
+              连接中断时，应用可能仍在运行。08:56
+              的本机进程观测为存活；这不保证现在仍存活，也不能证明内容已保存。
+            </div>
+            <section class="detail-section">
+              <h3>最后已知信息</h3>
+              <dl class="properties">
+                <dt>进程</dt>
+                <dd>最近观测存活</dd>
+                <dt>保存状态</dt>
+                <dd>未知 · 缺少有效应用元数据</dd>
+                <dt>最后产出</dt>
+                <dd>未确认</dd>
+                <dt>来源回写</dt>
+                <dd>未知</dd>
+                <dt>观测来源</dt>
+                <dd>本机进程探测 / Session 连接状态</dd>
+                <dt>观测时间</dt>
+                <dd>今天 08:56 · 4 分钟前</dd>
+              </dl>
+            </section>
+            <section class="detail-section">
+              <h3>不要把断连当成结束</h3>
+              <p class="secondary">
+                在真实界面中重新观测本机状态后再判断。受控关闭仍以服务端允许选项、后果预览和确认为准；这里不提供强制终止入口。
+              </p>
+            </section>
+            <details class="disclosure">
+              <summary>技术详情与精确时间</summary>
+              <div class="technical">
+                <p>
+                  Session：sample-session-diagram<br />Run：sample-run-diagram<br />status：disconnected；processAlive：true<br />dirty：unknown；revision：unknown
+                </p>
+                <p>
+                  开始：2026-12-14 08:35:00 +08:00<br />最后观测：2026-12-14
+                  08:56:00 +08:00
+                </p>
+                <p>
+                  名称 /
+                  来源：假设已验证的补充元数据；连接与进程信息分别观测。所有值为虚构样本。
+                </p>
+              </div>
+            </details>
+            <details class="disclosure">
+              <summary>日志 · 可用性说明</summary>
+              <div>
+                <p class="secondary">
+                  断连不等于日志必然丢失。真实界面保留本机脱敏日志读取；不可用时展示原因，不将空片段当作没有错误。
+                </p>
+              </div>
+            </details>
+            <p class="quiet-note">
+              <a href="#detail-completed">查看已完成工作示例</a>
+            </p>
+          </section>
+        </aside>
+      </div>
+    </main>
+
+    <footer class="review-footer">
+      <span>US-04 统一“查看”各类 Session；进入 / 恢复不在本轮范围。</span>
+      <nav aria-label="代表性详情状态">
+        <a href="#detail-completed">完成与本地产出</a
+        ><a href="#detail-running">运行与未保存</a
+        ><a href="#detail-disconnected">断连与未知</a
+        ><a href="#edge-cases">边界状态</a>
+      </nav>
+    </footer>
+
+    <details class="edge-examples" id="edge-cases">
+      <summary>边界状态与范围说明 · 展开查看</summary>
+      <div class="edge-grid">
+        <section id="edge-failed">
+          <h3>执行失败，未确认产出</h3>
+          <p>
+            站点资源索引在初始化时失败；无成功输出记录。不能从“失败”推断没有任何临时文件。
+          </p>
+          <details class="disclosure">
+            <summary>日志与技术详情（虚构）</summary>
+            <div class="technical">
+              <p>
+                Run：sample-run-assets；无 Session<br />exitCode：1；error：INPUT_NOT_FOUND<br />观测：2026-12-14
+                08:31:00 +08:00
+              </p>
+              <pre class="log">[stderr] 示例：指定输入不可读取。</pre>
+              <p>
+                真实日志保留脱敏、分流、分页与不可用原因；本例不执行日志请求。
+              </p>
+            </div>
+          </details>
+        </section>
+        <section id="edge-unknown">
+          <h3>未命名工作，旧记录不足</h3>
+          <p>
+            应用名称未提供，来源未知；视口已分离（detached）不等于进程已结束。保存状态未知，不用灰色“已保存”填补信息缺口。
+          </p>
+          <details class="disclosure">
+            <summary>旧记录技术详情（虚构）</summary>
+            <div class="technical">
+              <p>
+                Session：sample-session-legacy；Run：未知<br />status：detached；dirty：unknown<br />观测：2026-12-14
+                08:19:00 +08:00
+              </p>
+              <p>
+                若出现多个同名占位工作，才使用短 Session / Run
+                作为末位消歧信息，不将其作为首要名称。
+              </p>
+            </div>
+          </details>
+        </section>
+        <section id="edge-no-history">
+          <h3>已结束，不保证持久产出</h3>
+          <p>
+            数据校验报告未启用运行历史。可以展示仍可观测的 Session
+            结束记录，不能承诺存在最终输出、持久 Pin 或可恢复记录。
+          </p>
+          <details class="disclosure">
+            <summary>结束记录技术详情（虚构）</summary>
+            <div class="technical">
+              <p>
+                Session：sample-session-validation<br />Run
+                history：无；status：finished<br />dirty：false；最终输出：未知<br />结束
+                / 观测：2026-12-14 07:48:00 +08:00
+              </p>
+              <p>
+                dirty=false 不能替代保存或保留证据；没有历史不等于仍能找回产出。
+              </p>
+            </div>
+          </details>
+        </section>
+        <section>
+          <h3>本机尚无 Session</h3>
+          <p>
+            当前加载范围内没有记录。这里不代表其他机器没有工作，也不提供本轮范围外的应用进入入口。
+          </p>
+          <p class="secondary">
+            空态文案示例：“本机暂无可显示的 Session 记录。”
+          </p>
+        </section>
+        <section>
+          <h3>分组 / 搜索无匹配</h3>
+          <p>
+            已载入记录中没有匹配项。真实实现应允许清除本机搜索条件或切回全部；不能声称搜索了未加载的历史。
+          </p>
+          <p><a href="#all">回到全部样本</a></p>
+        </section>
+        <section>
+          <h3>本机观测失败</h3>
+          <p>
+            无法连接本机
+            Daemon，暂时无法获取状态。真实实现保留最近快照时须标明过期及观测时间；无快照时不显示为“0
+            条”。
+          </p>
+          <p class="secondary">静态错误示例，无自动刷新、重试或连接请求。</p>
+        </section>
+      </div>
+      <div class="scope-description">
+        <p>
+          <strong>范围：</strong>US-04 统一查看 active、attention、ended
+          Sessions，分别呈现运行与保存 / 产出两条轴。US-03 仅保留进入 / 恢复
+          Session，待嵌入式 App View
+          工作落地后再推进；此原型不含嵌入、继续工作或打开 App 功能。
+        </p>
+        <p>
+          <strong>证据边界：</strong>以现有 RunEntry、SessionDetailResponse
+          的运行、元数据、进程、检查点与输出信息为基础；可读标题、应用名和来源路径是待验证的增强，不是当前接口的既有保证。未知即显示未知，检查点、最终输出、来源回写与发布互不替代。
+        </p>
+        <p>
+          <strong>静态交互：</strong>分组链接仅用 CSS 筛选这 6
+          条样本；切换分组时收起详情，再选择具备详情的工作。三种详情由锚点切换，其他记录跳至边界示例。原生折叠面板展示日志、技术信息和范围说明。所有相对时间以虚构快照
+          2026-12-14 09:00 +08:00 为基准，不随时钟更新。
+        </p>
+        <p id="files-reference">
+          <strong>品牌入口：</strong>真实产品中点击 IPAB Console 返回
+          Files。本独立评审文件不实现 Files 路由，此链接仅定位到说明；顶栏 Swarm
+          菜单与 Spotlight 也仅作范围展示。
+        </p>
+        <p><a href="#detail-completed">返回 Sessions 主视图</a></p>
+      </div>
+    </details>
+  </body>
+</html>

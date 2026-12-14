@@ -928,6 +928,16 @@ export class DaemonService {
           retainEnabled: item.retain,
           logEnabled: item.log,
           historyWriteError: item.historyWriteError,
+          argv: item.record.argv,
+          openTarget: item.openTarget
+            ? {
+                uri: item.openTarget.uri,
+                swarmUrl: item.openTarget.swarmUrl,
+                path: item.openTarget.path,
+                writable: item.openTarget.writable,
+                initialCid: item.openTarget.initialCid,
+              }
+            : null,
         })),
       listHistoryRuns: (limit, beforeId) => {
         const page = listHistory(this.state, {}, limit, beforeId);
@@ -972,6 +982,11 @@ export class DaemonService {
           names: [...this.builtins.appCids.keys()].sort(),
           totalBlockBytes,
         };
+      },
+      builtinApps: () => this.builtins.apps,
+      getLocalBlock: async (cid, options) => {
+        const s = await this.getStore();
+        return s.block.get(cid, options);
       },
       getProfile: (signal) => this.consoleGetProfile(signal),
       fsLs: (params, signal) => this.consoleFsLs(params, signal),

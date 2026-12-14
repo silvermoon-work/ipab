@@ -320,6 +320,14 @@ export interface SessionSdkMetadata {
 }
 
 export interface SessionReadOnlySnapshot extends SessionDetail {
+  readonly swarm: string | null;
+  readonly confirmedCid: string | null;
+  readonly pendingDraft: {
+    readonly baseCid: string;
+    readonly draftCid: string;
+    readonly updatedAt: string;
+  } | null;
+  readonly targetBaseCid: string | null;
   readonly metadataSource: "sdk-report" | "mcp-tool" | "none";
   readonly sdkMetadata: SessionSdkMetadata | null;
   readonly candidateOutputCid: string | null;
@@ -2771,6 +2779,16 @@ export class SessionRegistry implements EmbedRegistryHost {
           : this.isProcessAlive(s.pid);
     return {
       ...this.toDetail(s),
+      swarm: s.swarm,
+      confirmedCid: s.confirmedCid,
+      pendingDraft: s.pendingDraft
+        ? {
+            baseCid: s.pendingDraft.baseCid,
+            draftCid: s.pendingDraft.draftCid,
+            updatedAt: s.pendingDraft.updatedAt,
+          }
+        : null,
+      targetBaseCid: s.targetBaseCid,
       metadataSource:
         s.metadataSource ?? (s.revision !== null ? "mcp-tool" : "none"),
       sdkMetadata: s.sdkMetadata ?? null,

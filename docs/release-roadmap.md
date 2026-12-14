@@ -32,11 +32,12 @@ npm 包独立构建与验证，不再引用核心仓源码路径。
 
 总追踪 Idea：`202612061518501a`（`ga-release-roadmap`）。
 
-2026-12-09 状态校准：本总 Idea 的事件仍只有 `created` 与 `setAlias`，
-`requirements` 尚未提交／接受；以下更新仅对齐已发生事实，不推进阶段。
-核心仓当前 RC 发布与准确 SHA 的 CI 证据见
-[README](../README.md#rc19-与-ga-准备现状2026-12-09)；
-M4 尚未整体验收，不能由子 Idea 的接受或自动化检查通过推导为 GA 已完成。
+2026-12-14 状态校准：所有 M0–M3 及 M4 前置架构收口、MCP Apps 宿主与 Open SDK
+统一 `save`/`close` 生命周期 Idea 均已验收并合入
+`origin/main`，`rc.23` 精确基线 `e23eb24d` 已通过 CI 与 Release validation；
+本总 Idea 的 `events.jsonl` 仍处于 `requirements` 待提交／待接受状态，M4 `rc.23`
+零 Kubo 双设备跨机终验与最终 `0.1.0` GA 冻结尚未完成，不能由子 Idea
+的接受或自动化检查通过推导为 GA 已完成。
 
 ### M0：SDK 交付化与前置拆仓（已完成）
 
@@ -117,77 +118,89 @@ Apps，保留 Web 回退）：
 
 ### M4：正式版冻结与零 Kubo 跨设备验收（由 `202612061518501a` / `ga-release-roadmap` 统筹）
 
-**当前状态：放缓 GA 冻结，先完成两项架构瘦身与拆包前置 Idea，再进入最终跨设备验收。**
+**当前状态（2026-12-14）：所有前置架构瘦身、拆包、CLI 重构、MCP
+Apps 宿主升级、Open SDK 统一 `save`/`close` 生命周期与多模态 I/O
+Idea 均已验收合入 `origin/main`（`rc.23` 基线 `e23eb24d`），正式进入 M4 `rc.23`
+零 Kubo 双设备跨机终验与 `0.1.0` GA 冻结阶段。**
 
-2026-12-10 多设备架构专题讨论结论（GA 正式版定型边界）：
+GA 正式版定型边界：
 
-- **核心多设备画像**：聚焦同一个人的 2–3 台设备（面向 Agent
-  Team，每台设备代表一个 Agent），暂不展开多人/多团队治理；
-- **身份模型**：维持“一设备一密钥”（Ed25519），不引入“人”的身份抽象；
-- **离线与 `local`
-  语义**：离线仅支持只读本机已缓存/已 Pin 内容，写入必须在线连 Hub；`exec`/`open`
-  产物始终输出到本机 `ipab://local/runs/<runId>/output`，通过显式 `publish`
-  共享至 Hub Swarm；
-- **并发冲突体验**：保持路径级自动合并 +
-  `PATH_CONFLICT`，补全面向 AI 的 Three-Way Merge 三方 CID（`baseCid` /
-  `oursCid` / `theirsCid`）及 MCP 结构化透传；
-- **新增 GA 前置 Idea（按顺序推进）**：
+- **定位与品牌**：**InterPlanetary Artifact
+  Bench**（面向人与 Agent 共同创作的内容寻址工作台），以不可变 Bundle 为内容载体；
+- **多设备与身份模型**：维持“一设备一密钥”（Ed25519），不引入“人”的身份抽象；离线仅支持只读本机已验证缓存/已 Pin 内容，写入必须在线连 Hub；
+- **Open App 统一 `save`/`close` 生命周期**：取消旧
+  `checkpoint`/`finish`/`cancel` 分裂动词，统一为显式
+  **`save`**（产出不可变 Checkpoint 并推进 `confirmedCid`；有可写 Swarm
+  URI 时直接 CAS 写回远端，冲突不推进 `confirmedCid`）与唯一优雅退出
+  **`close`**（未确认草稿不泄漏为最终 `outputCid`，支持 Detached 空闲回收与 Hot
+  Exit 草稿保护）；本地运行产出仍挂载至
+  `ipab://local/runs/<YYYY-MM-DD>/<runId>/output`，支持直接
+  `fs publish <name> <local-cid-or-ipab-uri>` 发布至远端 Hub；
+- **并发冲突体验**：保持路径级自动合并 + `PATH_CONFLICT`（退出码
+  `3`），提供面向 AI 的 Three-Way Merge 三方 CID（`baseCid` / `oursCid` /
+  `theirsCid`）及 `--json` / MCP 结构化透传；
+- **已完成的 M4 前置 Idea（均已验收并合入 `main`）**：
   1. `2026121014442dc4`（`retire-variables-worker-and-legacy-p2p`）：退役
      `bundles/variables-worker` 并彻底清理 CLI 旧 `pointers.service` / Scope
      Variable / Pivot / managed Kubo 路径；
-  2. `20261210144423ea`（`split-hub-app`，**已完成拆包与交付链路接入**）：将自托管 Hub 服务端拆分为独立无头 App（`@ipab/hub`，`ipab-hub init`
+  2. `20261210144423ea`（`split-hub-app`）：将自托管 Hub 服务端拆分为独立无头 App（`@ipab/hub`，`ipab-hub init`
      / `ipab-hub serve`）与共享协议包（`@ipab/hub-protocol`），`@ipab/cli`
      客户端与 Owner 远程管理命令统一归入
-     `ipab swarm`（`member|request|authority`），核心仓 npm 交付包调整为 10 个。
+     `ipab swarm`，核心仓 npm 交付包定型为 10 个；
+  3. `20261211062292ca`（`daemon-remote-hub-swarms`）：落地 Daemon 远程 Hub
+     Swarms 能力，含 `PATH_CONFLICT` 三方合并 CID 与已验证缓存离线只读回退；
+  4. `2026121109584d8f`（`cli-command-redesign`）：完成 15 顶层入口 OS 命令体系、文档与随包 Skill 对齐；
+  5. `2026121202149c3f`（`mcp-apps-esm-viewer`）与
+     `2026121208140707`（`mcp-shell-http-host`）：落地沙箱嵌入式子视图与 Daemon
+     `/ui/r` 只读静态资源宿主 + 双模式薄壳；
+  6. `2026121208466388`（`open-sdk-save-lifecycle-and-drafts`）：统一 Open SDK
+     Viewer/Editor 子路径、唯一确认动词 `save`、优雅退出 `close` 与 Detached Hot
+     Exit 草稿回收；
+  7. `20261213161724c8`（原生多模态 Query/Operator I/O）与 System
+     Console 交互迭代（`202612131022a7d7` US-02、`2026121313196673`
+     US-01、`2026121401347cb2` US-04）。
 
-核心仓 `bba7bd962244e786a5fec7dd29ad44d815592882`
-已通过 [CI](https://github.com/silvermoon-work/ipab/actions/runs/48152852612) 与
-[完整 Release validation](https://github.com/silvermoon-work/ipab/actions/runs/48152853935)
-三环境及聚合检查（含四项 90% 覆盖率、E2E、七包安装 smoke），并已发布
-CLI rc.19 配套 RC；这不是最新组合的完整跨设备验收证据。
+核心仓 `rc.23` 精确基线 `e23eb24da818b568ed5db174905d77beaa2e7d29` 已通过
+[CI](https://github.com/silvermoon-work/ipab/actions/runs/49227300066) 与
+[完整 Release validation](https://github.com/silvermoon-work/ipab/actions/runs/49227303801)
+全部检查（含四项 90% 覆盖率与 10 包安装 smoke），对应 10 个核心 RC 包组合（仅
+`rc` dist-tag，`latest` 未动）：
+
+- `rc.23`
+  批次：`@ipab/mcp-apps-sdk@0.1.0-rc.2`、`@ipab/open-sdk@0.1.0-rc.5`、`@ipab/cli@0.1.0-rc.23`
+- 复用既有：`@ipab/ipfs-store@0.1.0-rc.9`、`@ipab/bundle@0.1.0-rc.13`、`@ipab/bundle-builder@0.1.0-rc.13`、`@ipab/hub-protocol@0.1.0-rc.1`、`@ipab/hub@0.1.0-rc.1`、`@ipab/app-sdk@0.1.0-rc.0`、`@ipab/web-app-sdk@0.1.0-rc.1`
+
+上述自动化与 RC 发布证据不替代最新组合的完整跨设备实测验收。
 
 - 核心验收闭环：
-  **零 Kubo 设备接入自托管 Hub
-  → 发现 Hub 并按名称定位版本 → 按需拉取并本地校验 CID → 通过 MCP
-  Apps 或 Web 协作编辑 → 路径级乐观锁并发发布（含无冲突自动合并与同路径冲突处理）→ 另一零 Kubo 设备获取并校验。**
-- 同步覆盖异常路径：Hub 离线/不可达、CID 校验失败、同路径并发冲突、保存/Finish
-  失败、Session 取消、Host 不支持 MCP Apps 降级。
-- 三个外部仓库同步升级至正式版核心包并完成跨仓集成验证。
+  **零 Kubo 设备接入独立自托管 Hub（`@ipab/hub@0.1.0-rc.1`）
+  → 发现 Hub 并按名称定位版本 → 按需拉取并本地校验 CID → 远端 Swarm `binding`
+  自动解析打开 + MCP Apps / Web 协作编辑显式 `save`（CAS 写回或本地 Checkpoint +
+  `fs publish`）与优雅 `close` → 路径级乐观锁并发发布（含无冲突自动合并与同路径
+  `PATH_CONFLICT --json` 含
+  `baseCid`/`oursCid`/`theirsCid`）→ 另一零 Kubo 冷缓存设备取回并校验 CID／字节／格式。**
+- 同步覆盖 6 项异常路径：Hub 离线/不可达（已验证缓存只读回退与写拒绝）、CID
+  校验失败（拒收且不缓存）、同路径并发冲突（原子拒绝无部分覆盖）、`save`
+  冲突/失败（不推进 `confirmedCid`、保留编辑状态可重试）、未保存草稿直接
+  `close`（不泄漏为
+  `outputCid` 且不污染远端）、Host 不支持 MCP Apps 降级（纯文本/Web 无损降级）。
+- 三个外部仓库（`silvermoon`、`ipab-slides`、`ipab-incubator`）完成向最新
+  RC 的升级验证，并在正式版（预期
+  `0.1.0`）发布后同步升级至正式版核心包并跑绿 CI。
+- 完成核心仓 `README.md` 正式版定稿与对外发布宣传文案定稿，确保命令示例、自托管
+  Hub 叙事与 10 包生态版图准确一致。
 
 已有证据与剩余边界：
 
-- [`hub-mvp.test.ts`](../apps/cli/test/hub-mvp.test.ts)
-  的 TC08 覆盖按需块拉取／校验及损坏 fetch 注入，
-  TC09／TC10 覆盖不同路径合并／同路径原子冲突，TC11b／TC11c 覆盖真实 CLI
-  join／publish／get；这些均为**单机真实回环 Hub**，不是两台设备实测。
-- [`open-note/test/app.test.ts`](../bundles/open-note/test/app.test.ts)
-  覆盖真实 CAR、
-  IPC、HTTP、MCP 的编辑／Checkpoint／Finish，但没有 Hub 发布；
-  [`daemon-session-lifecycle.test.ts`](../apps/cli/test/daemon-session-lifecycle.test.ts)
-  的 Finish → `publishTarget` 使用 `FakeDownstreamApp`／`FakeSessionRunHost` 与
-  `local`，不能计为真实 Hub 跨设备闭环。
-- [M1 部署台账](../.silvermoon/i/202612060348e87a/deployment/Ledger.md)中的
-  `tuanzi` 跨机证据仅为旧 rc.16 的 join／approve／status／publish／get。
-  [M2 真实 VS Code 验收](../.silvermoon/i/202612061518b5b5/deployment/Ledger.md)与
-  M3 控制面验收各自有效，但不能拼接成 rc.19 完整跨机结果。
-- 尚需在**同一 rc.19 准确 SHA／App CID**
-  下，两台零 Kubo、独立身份、冷缓存设备完成：
-  真实编辑产物 Finish → 并发 publish → 设备 B 取回并核对 CID／字节／格式；
-  同时保留真实离线／损坏／保存失败／取消／非 MCP Apps Host 降级的整链结果。
-- 三外仓当前 `main` 仍主要依赖 CLI rc.16、Bundle rc.11、Store rc.7、Open SDK
-  rc.0；旧依赖 CI 绿不等于本轮新组合验证。正式版版本与发布授权、跨设备整体验收、
-  三外仓升级验收仍需分别完成，不能以 Silvermoon Check 代替真实测试。
-  - 下一轮 RC 组合预演需同步 catalog／lockfile：Store rc.7 → rc.9、
-    Bundle／Builder rc.11 → rc.13、CLI rc.16 → rc.19，Slides／Incubator 的
-    Open SDK rc.0 → rc.2；另两个 SDK 保持 rc.0。
-    `minimumReleaseAgeExclude` 的旧精确条目不能盲目扩为新版本豁免。
-  - 暂未发现既有 SDK 调用签名级破坏，但新宿主的标准 Session／Console 保存关闭集成仍需核验：
-    Slides 的 `slides-app/src/mcp.ts` 仅有 `checkpoint_deck`／`finish_deck`，
-    而核心 `daemon-session-registry.ts` 的 Save 查找准确的 `finish` 名称；
-    Bug Desk 仅有 Web 接口，没有 MCP Finish，不能称为完整 Console 集成；
-    Weekly 已有 `checkpoint`／`finish`／`cancel`，仍须真实复验。
-    这些是新宿主集成缺口，不等于旧功能失效；保留原 Web Finish 边界，
-    不要求所有 App 迁移 MCP Apps，也不将可选 Console 集成新增为 GA 硬门槛。
+- `2026-12-14` 已在 **`rc.23` 精确基线（`@ipab/hub@0.1.0-rc.1` +
+  `@ipab/cli@0.1.0-rc.23` @ `e23eb24d`）**
+  下完成 `office-ubuntu`（独立 Hub + 设备 B）与 Windows（设备 A /
+  Owner）零 Kubo 隔离跨机终验：**5/5 主链路 +
+  6/6 异常路径全部 PASS、零缺陷**，完整命令、CID 与 SHA256 证据已归档至
+  [部署台账](../.silvermoon/i/202612061518501a/deployment/Ledger.md)；
+- 剩余 M4 准入项：`README.md` 与对外宣传文案最终确认、三外仓（`silvermoon` /
+  `ipab-slides` / `ipab-incubator`）升级验证，以及 `0.1.0`
+  正式版冻结与 10 包逐包授权 `latest` 发布。
 
 ### Post-GA（正式版之后）
 

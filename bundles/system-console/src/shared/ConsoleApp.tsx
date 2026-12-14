@@ -1,15 +1,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { RefreshCw, X } from "lucide-react";
-import type {
-  EmbedLimitsConfig,
-  EmbedSessionSnapshot,
-  EmbedTheme,
-} from "@ipab/mcp-apps-sdk/view";
+import type { EmbedLimitsConfig, EmbedTheme } from "@ipab/mcp-apps-sdk/view";
 import {
   isGlobalConsoleTab,
-  safeLoopbackHref,
   shortCid,
   toEmbedClient,
+  type CloseActionOption,
   type CloseOperationResponse,
   type ClosePreviewResponse,
   type ConnectionsResponse,
@@ -20,6 +16,8 @@ import {
   type InitialConsoleBootstrap,
   type LogPageResponse,
   type OverviewResponse,
+  type RunEntry,
+  type RunScope,
   type RunsResponse,
   type SessionDetailResponse,
   type StorageResponse,
@@ -29,32 +27,8 @@ import { TopBar } from "./TopBar.js";
 import { FileExplorerView, useFileExplorerState } from "./FileExplorerView.js";
 import { SpotlightSearchModal } from "./SpotlightSearchModal.js";
 import { GlobalSystemView } from "./GlobalSystemView.js";
-import {
-  EmbeddedSessionFrame,
-  type EmbeddedSessionOpenMetadata,
-} from "./EmbeddedSessionFrame.js";
-
-function deriveOpenMetadataFromDetail(
-  session: SessionDetailResponse["session"],
-): EmbeddedSessionOpenMetadata | null {
-  const supportsOpenSave =
-    session.supportsOpenSave !== undefined
-      ? session.supportsOpenSave
-      : session.mode === "open";
-  if (!supportsOpenSave) {
-    return null;
-  }
-  const latestCheckpointCid =
-    session.checkpoints.length > 0
-      ? session.checkpoints[session.checkpoints.length - 1]!.bundleCid
-      : null;
-  return {
-    supportsOpenSave: true,
-    dirty: session.dirty ?? session.sdkMetadata?.dirty ?? false,
-    confirmedCid:
-      session.confirmedCid ?? latestCheckpointCid ?? session.bundleCid ?? null,
-  };
-}
+import { SessionsView } from "./SessionsView.js";
+import { computeLoadedSampleCounts } from "./sessions-model.js";
 
 function errorText(cause: unknown): string {
   return cause instanceof Error ? cause.message : String(cause);
@@ -71,34 +45,10 @@ interface ConsoleAppProps {
   readonly onOpenEmbeddedBundle?: (entry: ConsoleFsEntry) => void;
 }
 
-function badgeTone(status: string | null | undefined): string {
-  const s = (status ?? "unknown").toLowerCase();
-  if (s === "ok" || s === "active" || s === "succeeded" || s === "completed") {
-    return "badge badge-ok";
-  }
-  if (
-    s === "error" ||
-    s === "denied" ||
-    s === "failed" ||
-    s === "crashed" ||
-    s === "conflict"
-  ) {
-    return "badge badge-danger";
-  }
-  if (
-    s === "detached" ||
-    s === "disconnected" ||
-    s === "interrupted" ||
-    s === "closing" ||
-    s === "finalizing" ||
-    s === "uncertain" ||
-    s === "partial" ||
-    s === "prepared" ||
-    s === "stale"
-  ) {
-    return "badge badge-warn";
-  }
-  return "badge badge-muted";
+function closeOpBadgeTone(status: CloseOperationResponse["status"]): string {
+  if (status === "completed") return "badge badge-ok";
+  if (status === "failed") return "badge badge-danger";
+  return "badge badge-warn";
 }
 
 export function ConsoleApp(props: ConsoleAppProps) {
@@ -133,13 +83,15 @@ function ConsoleAppInner({
   const [profileDisplayName, setProfileDisplayName] = useState<string | null>(
     initial.profile?.displayName ?? null,
   );
-  const [runsScope, setRunsScope] = useState<
-    "active" | "attention" | "history"
-  >("active");
+  const [runsScope, setRunsScope] = useState<RunScope>("all");
   const [overview, setOverview] = useState<OverviewResponse | null>(
     initial.overview,
   );
   const [runs, setRuns] = useState<RunsResponse | null>(null);
+  const [runsLoading, setRunsLoading] = useState(false);
+  const [runsLoadingMore, setRunsLoadingMore] = useState(false);
+  const [runsError, setRunsError] = useState<string | null>(null);
+  const [selectedRunKey, setSelectedRunKey] = useState<string | null>(null);
   const [connections, setConnections] = useState<ConnectionsResponse | null>(
     null,
   );
@@ -149,9 +101,10 @@ function ConsoleAppInner({
   );
   const [selectedSession, setSelectedSession] =
     useState<SessionDetailResponse | null>(null);
-  const [drawerEmbedExpanded, setDrawerEmbedExpanded] = useState(true);
-  const [liveSessionSnapshot, setLiveSessionSnapshot] =
-    useState<EmbedSessionSnapshot | null>(null);
+  const [sessionDetailLoading, setSessionDetailLoading] = useState(false);
+  const [sessionDetailError, setSessionDetailError] = useState<string | null>(
+    null,
+  );
   const [selectedLog, setSelectedLog] = useState<LogPageResponse | null>(null);
   const [logStream, setLogStream] = useState<"stdout" | "stderr">("stdout");
   const [closePreview, setClosePreview] = useState<{
@@ -215,21 +168,21 @@ function ConsoleAppInner({
   }, [swarmCtx.selectedSwarm, swarmCtx.selectionState]);
 
   const loadTab = useCallback(
-    async (
-      targetTab: ConsoleTab,
-      targetScope: "active" | "attention" | "history",
-      signal?: AbortSignal,
-    ) => {
+    async (targetTab: ConsoleTab, signal?: AbortSignal) => {
       if (!client || targetTab === "files") return;
+      if (targetTab === "runs") {
+        setRunsLoading(true);
+      }
       try {
         if (targetTab === "overview") {
           const data = await client.overview(signal);
           if (!mounted.current || signal?.aborted) return;
           setOverview(data);
         } else if (targetTab === "runs") {
-          const data = await client.runs({ scope: targetScope }, signal);
+          const data = await client.runs({ scope: "all" }, signal);
           if (!mounted.current || signal?.aborted) return;
           setRuns(data);
+          setRunsError(null);
         } else if (targetTab === "connections") {
           const data = await client.connections({}, signal);
           if (!mounted.current || signal?.aborted) return;
@@ -247,8 +200,16 @@ function ConsoleAppInner({
         setStaleNotice(false);
       } catch (cause) {
         if (!mounted.current || signal?.aborted) return;
-        setError(errorText(cause));
+        const msg = errorText(cause);
+        if (targetTab === "runs") {
+          setRunsError(msg);
+        }
+        setError(msg);
         setStaleNotice(true);
+      } finally {
+        if (mounted.current && !signal?.aborted && targetTab === "runs") {
+          setRunsLoading(false);
+        }
       }
     },
     [client],
@@ -275,17 +236,17 @@ function ConsoleAppInner({
     const controller = new AbortController();
     activeAbort.current?.abort();
     activeAbort.current = controller;
-    void loadTab(tab, runsScope, controller.signal);
+    void loadTab(tab, controller.signal);
 
     const intervalMs = Math.max(POLL_INTERVAL_MS, pollIntervalMs);
     const timer = setInterval(() => {
       if (document.visibilityState === "hidden") return;
-      void loadTab(tab, runsScope, controller.signal);
+      void loadTab(tab, controller.signal);
     }, intervalMs);
 
     const onVisibility = () => {
       if (document.visibilityState === "visible") {
-        void loadTab(tab, runsScope, controller.signal);
+        void loadTab(tab, controller.signal);
       }
     };
     document.addEventListener("visibilitychange", onVisibility);
@@ -294,7 +255,7 @@ function ConsoleAppInner({
       document.removeEventListener("visibilitychange", onVisibility);
       controller.abort();
     };
-  }, [client, tab, runsScope, pollIntervalMs, loadTab]);
+  }, [client, tab, pollIntervalMs, loadTab]);
 
   useEffect(() => {
     if (!closePreview) return;
@@ -330,7 +291,7 @@ function ConsoleAppInner({
         setError(null);
         setStaleNotice(false);
       } else {
-        await Promise.all([loadTab(tab, runsScope), swarmCtx.reloadCatalog()]);
+        await Promise.all([loadTab(tab), swarmCtx.reloadCatalog()]);
       }
     } catch (cause) {
       setError(errorText(cause));
@@ -343,21 +304,92 @@ function ConsoleAppInner({
   const inspectSession = async (sessionId: string) => {
     if (!client) return;
     const seq = ++inspectSeqRef.current;
-    setBusy(true);
+    setSessionDetailLoading(true);
+    setSessionDetailError(null);
     try {
       const detail = await client.session(sessionId);
       if (!mounted.current || seq !== inspectSeqRef.current) return;
       setSelectedSession(detail);
-      setLiveSessionSnapshot(null);
-      setDrawerEmbedExpanded(true);
-      setSelectedLog(null);
       setError(null);
     } catch (cause) {
       if (!mounted.current || seq !== inspectSeqRef.current) return;
-      setError(errorText(cause));
+      const msg = errorText(cause);
+      setSessionDetailError(msg);
+      setError(msg);
     } finally {
       if (mounted.current && seq === inspectSeqRef.current) {
-        setBusy(false);
+        setSessionDetailLoading(false);
+      }
+    }
+  };
+
+  const handleSelectRunEntry = (entry: RunEntry) => {
+    setSelectedRunKey(entry.key);
+    setSelectedLog(null);
+    setSessionDetailError(null);
+    if (entry.sessionId) {
+      void inspectSession(entry.sessionId);
+    } else {
+      inspectSeqRef.current += 1;
+      setSessionDetailLoading(false);
+      setSelectedSession(null);
+    }
+  };
+
+  const handleClearRunSelection = () => {
+    inspectSeqRef.current += 1;
+    setSelectedRunKey(null);
+    setSelectedSession(null);
+    setSessionDetailLoading(false);
+    setSessionDetailError(null);
+  };
+
+  const handleRetrySelectedDetail = () => {
+    const entry = runs?.items.find((item) => item.key === selectedRunKey);
+    if (entry?.sessionId) {
+      void inspectSession(entry.sessionId);
+    }
+  };
+
+  const handleLoadMoreRuns = async () => {
+    if (!client || !runs?.nextCursor || runsLoadingMore) return;
+    setRunsLoadingMore(true);
+    try {
+      const nextPage = await client.runs({
+        scope: "all",
+        cursor: runs.nextCursor,
+      });
+      if (!mounted.current) return;
+      setRuns((prev) => {
+        if (!prev) return nextPage;
+        const seen = new Set(prev.items.map((item) => item.key));
+        const merged = [...prev.items];
+        for (const item of nextPage.items) {
+          if (!seen.has(item.key)) {
+            seen.add(item.key);
+            merged.push(item);
+          }
+        }
+        return {
+          ...nextPage,
+          scope: "all",
+          items: merged,
+          counts: computeLoadedSampleCounts(merged),
+          historyLimited: Boolean(
+            nextPage.historyLimited || nextPage.nextCursor,
+          ),
+        };
+      });
+      setRunsError(null);
+      setError(null);
+    } catch (cause) {
+      if (!mounted.current) return;
+      const msg = errorText(cause);
+      setRunsError(msg);
+      setError(msg);
+    } finally {
+      if (mounted.current) {
+        setRunsLoadingMore(false);
       }
     }
   };
@@ -383,7 +415,7 @@ function ConsoleAppInner({
 
   const requestClosePreview = async (
     sessionId: string,
-    action: "save" | "discard" | "close" | "cleanup",
+    action: CloseActionOption["action"],
   ) => {
     if (!client) return;
     setBusy(true);
@@ -402,7 +434,7 @@ function ConsoleAppInner({
     if (!client || !closePreview) return;
     setBusy(true);
     try {
-      const op = await client.closeCommit({
+      let op = await client.closeCommit({
         ticket: closePreview.data.ticket,
         expectedControlVersion: closePreview.data.controlVersion,
         confirmed: true,
@@ -410,7 +442,13 @@ function ConsoleAppInner({
       setLastCloseOp(op);
       setClosePreview(null);
       setError(null);
-      await loadTab("runs", runsScope);
+      for (let attempt = 0; attempt < 5 && op.status === "closing"; attempt++) {
+        const res = await client.closeStatus(op.operationId);
+        if (!mounted.current) return;
+        op = res.operation;
+        setLastCloseOp(op);
+      }
+      await loadTab("runs");
     } catch (cause) {
       setError(errorText(cause));
       setClosePreview(null);
@@ -543,7 +581,7 @@ function ConsoleAppInner({
             aria-label="Latest close operation"
           >
             <div className="op-head">
-              <span className={badgeTone(lastCloseOp.status)}>
+              <span className={closeOpBadgeTone(lastCloseOp.status)}>
                 Close {lastCloseOp.action}: {lastCloseOp.status}
               </span>
               <span className="mono">
@@ -610,383 +648,35 @@ function ConsoleAppInner({
             hasClient={Boolean(client)}
             onManualRefresh={() => void handleManualRefresh()}
             runsContent={
-              <section className="panel" aria-label="Runs and Sessions">
-                <header className="panel-head">
-                  <div className="badge-row">
-                    <h2>Runs &amp; Sessions</h2>
-                    <span className="badge global-scope-badge">
-                      本机全局范围
-                    </span>
-                  </div>
-                  <div className="row-actions">
-                    <div
-                      className="segmented"
-                      role="group"
-                      aria-label="Run scope"
-                    >
-                      <button
-                        type="button"
-                        className={
-                          runsScope === "active"
-                            ? "btn btn-primary btn-sm"
-                            : "btn btn-ghost btn-sm"
-                        }
-                        onClick={() => {
-                          setRunsScope("active");
-                        }}
-                      >
-                        Active
-                      </button>
-                      <button
-                        type="button"
-                        className={
-                          runsScope === "attention"
-                            ? "btn btn-primary btn-sm"
-                            : "btn btn-ghost btn-sm"
-                        }
-                        onClick={() => {
-                          setRunsScope("attention");
-                        }}
-                      >
-                        Needs attention
-                      </button>
-                      <button
-                        type="button"
-                        className={
-                          runsScope === "history"
-                            ? "btn btn-primary btn-sm"
-                            : "btn btn-ghost btn-sm"
-                        }
-                        onClick={() => {
-                          setRunsScope("history");
-                        }}
-                      >
-                        History
-                      </button>
-                    </div>
-                  </div>
-                </header>
-                <p className="scope-note">
-                  反映本机 Daemon 全局运行与 Session 记录，不受当前所选 Swarm
-                  过滤。
-                </p>
-                {!runs ? (
-                  <p className="muted">Loading runs…</p>
-                ) : runs.items.length === 0 ? (
-                  <p className="muted">No {runs.scope} entries recorded.</p>
-                ) : (
-                  <div className="table-wrap">
-                    <table className="data-table">
-                      <thead>
-                        <tr>
-                          <th>Run / Session</th>
-                          <th>Phase / Status</th>
-                          <th>App / Output CID</th>
-                          <th>Revision / Dirty</th>
-                          <th>Actions</th>
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {runs.items.map((item) => {
-                          const safeUrl = safeLoopbackHref(item.webUrl);
-                          return (
-                            <tr key={item.key}>
-                              <td className="mono">
-                                <div>{item.runId ?? "no-runId"}</div>
-                                <div className="muted">
-                                  {item.sessionId ?? "no-session"} (
-                                  {item.origin})
-                                </div>
-                              </td>
-                              <td>
-                                <span className={badgeTone(item.phase)}>
-                                  {item.phase === "session-only"
-                                    ? "No Run history"
-                                    : item.phase}
-                                </span>
-                                {item.sessionStatus && (
-                                  <span
-                                    className={badgeTone(item.sessionStatus)}
-                                  >
-                                    {item.sessionStatus}
-                                  </span>
-                                )}
-                                {item.sessionReason && (
-                                  <div
-                                    className="muted"
-                                    title={`Observed by ${item.sessionReason.source} at ${item.sessionReason.observedAt}`}
-                                  >
-                                    {item.sessionReason.code}
-                                  </div>
-                                )}
-                                {item.sessionStatus === "disconnected" && (
-                                  <div className="muted">
-                                    Connection lost; App may still be running.
-                                  </div>
-                                )}
-                              </td>
-                              <td className="mono">
-                                <div>app: {shortCid(item.appCid)}</div>
-                                <div>
-                                  out:{" "}
-                                  {item.outputCid
-                                    ? shortCid(item.outputCid)
-                                    : item.candidateOutputCid
-                                      ? `candidate ${shortCid(item.candidateOutputCid)}`
-                                      : "—"}
-                                </div>
-                              </td>
-                              <td className="mono">
-                                <div>
-                                  rev={String(item.revision ?? "unknown")} · cp=
-                                  {item.checkpointsCount}
-                                </div>
-                                <div className="muted">
-                                  dirty={String(item.dirty ?? "unknown")} ·
-                                  submitted=
-                                  {String(item.submitted ?? "unknown")}
-                                </div>
-                              </td>
-                              <td>
-                                <div className="row-actions">
-                                  {item.sessionId && (
-                                    <button
-                                      type="button"
-                                      className="btn btn-ghost"
-                                      onClick={() =>
-                                        void inspectSession(item.sessionId!)
-                                      }
-                                    >
-                                      Inspect
-                                    </button>
-                                  )}
-                                  {item.runId && (
-                                    <button
-                                      type="button"
-                                      className="btn btn-ghost"
-                                      onClick={() =>
-                                        void loadLog(item.runId!, "stdout", 0)
-                                      }
-                                    >
-                                      Logs
-                                    </button>
-                                  )}
-                                  {safeUrl && (
-                                    <a
-                                      className="btn btn-ghost"
-                                      href={safeUrl}
-                                      target="_blank"
-                                      rel="noreferrer"
-                                    >
-                                      Web UI
-                                    </a>
-                                  )}
-                                </div>
-                              </td>
-                            </tr>
-                          );
-                        })}
-                      </tbody>
-                    </table>
-                  </div>
-                )}
-
-                {selectedSession &&
-                  (() => {
-                    const session = selectedSession.session;
-                    const baseOpenMeta = deriveOpenMetadataFromDetail(session);
-                    const effectiveSessionStatus =
-                      liveSessionSnapshot?.sessionId === session.sessionId
-                        ? liveSessionSnapshot.status
-                        : session.status;
-                    const effectiveDrawerOpenMeta: EmbeddedSessionOpenMetadata | null =
-                      liveSessionSnapshot?.sessionId === session.sessionId
-                        ? liveSessionSnapshot.mode === "open"
-                          ? {
-                              supportsOpenSave: true,
-                              dirty: liveSessionSnapshot.dirty,
-                              confirmedCid: liveSessionSnapshot.confirmedCid,
-                            }
-                          : null
-                        : baseOpenMeta;
-                    const canEmbedSession =
-                      Boolean(embedClient) &&
-                      !session.isSelf &&
-                      (session.status === "active" ||
-                        session.status === "detached");
-
-                    return (
-                      <div className="drawer" aria-label="Session Detail">
-                        <header className="panel-head">
-                          <div className="badge-row">
-                            <h3>Session {session.sessionId}</h3>
-                            <span className={badgeTone(effectiveSessionStatus)}>
-                              {effectiveSessionStatus}
-                            </span>
-                            {effectiveDrawerOpenMeta?.supportsOpenSave &&
-                              effectiveDrawerOpenMeta.dirty && (
-                                <span
-                                  className="badge badge-warn"
-                                  data-testid="drawer-dirty-badge"
-                                >
-                                  Unsaved
-                                </span>
-                              )}
-                            {effectiveDrawerOpenMeta?.supportsOpenSave &&
-                              effectiveDrawerOpenMeta.confirmedCid && (
-                                <span
-                                  className="badge badge-muted mono"
-                                  data-testid="drawer-confirmed-cid"
-                                  title={effectiveDrawerOpenMeta.confirmedCid}
-                                >
-                                  {shortCid(
-                                    effectiveDrawerOpenMeta.confirmedCid,
-                                  )}
-                                </span>
-                              )}
-                          </div>
-                          <div className="row-actions">
-                            {canEmbedSession && (
-                              <button
-                                type="button"
-                                className="btn btn-ghost btn-sm"
-                                onClick={() => {
-                                  setDrawerEmbedExpanded((prev) => !prev);
-                                }}
-                              >
-                                {drawerEmbedExpanded
-                                  ? "收起实时视图"
-                                  : "展开实时视图"}
-                              </button>
-                            )}
-                            <button
-                              type="button"
-                              className="icon-btn"
-                              aria-label="Close panel"
-                              title="Close panel"
-                              onClick={() => {
-                                setSelectedSession(null);
-                                setLiveSessionSnapshot(null);
-                              }}
-                            >
-                              <X size={14} aria-hidden="true" />
-                            </button>
-                          </div>
-                        </header>
-                        <p className="mono">
-                          status={effectiveSessionStatus} · mode={session.mode}{" "}
-                          · origin={session.origin} · pid=
-                          {String(session.pid ?? "unknown")} · alive=
-                          {String(session.processAlive ?? "unknown")} · source=
-                          {session.metadataSource}
-                        </p>
-                        {session.reason && (
-                          <p className="mono">
-                            reason={session.reason.code} · observed by{" "}
-                            {session.reason.source} at{" "}
-                            {session.reason.observedAt} · exit=
-                            {String(session.reason.exitCode ?? "unknown")} ·
-                            signal={session.reason.signal ?? "none"}
-                          </p>
-                        )}
-                        <div className="row-actions">
-                          {session.allowedCloseActions.map((opt) => (
-                            <button
-                              key={opt.action}
-                              type="button"
-                              className={
-                                opt.action === "discard"
-                                  ? "btn btn-danger"
-                                  : "btn btn-primary"
-                              }
-                              disabled={busy}
-                              onClick={() =>
-                                void requestClosePreview(
-                                  session.sessionId,
-                                  opt.action,
-                                )
-                              }
-                            >
-                              {opt.label}
-                            </button>
-                          ))}
-                          {session.allowedCloseActions.length === 0 && (
-                            <span className="muted">
-                              No controlled close actions available for this
-                              state.
-                            </span>
-                          )}
-                        </div>
-                        {session.isSelf && (
-                          <p
-                            className="muted session-self-note"
-                            data-testid="session-self-embed-note"
-                          >
-                            当前正在查看 System Console
-                            自身会话，不支持自嵌套实时视图。
-                          </p>
-                        )}
-                        {canEmbedSession &&
-                          embedClient &&
-                          drawerEmbedExpanded && (
-                            <div className="session-embed-section">
-                              <EmbeddedSessionFrame
-                                request={{
-                                  kind: "session",
-                                  sessionId: session.sessionId,
-                                }}
-                                client={embedClient}
-                                title={`Session ${session.sessionId}`}
-                                controlParams={{
-                                  theme,
-                                  sizing: {
-                                    mode: "auto-height",
-                                    minHeight: 240,
-                                    maxHeight: 680,
-                                    initialHeight: 360,
-                                  },
-                                }}
-                                {...(embedLimits
-                                  ? { limits: embedLimits }
-                                  : {})}
-                                initialOpenMetadata={baseOpenMeta}
-                                onSnapshot={(snapshot) => {
-                                  setLiveSessionSnapshot(snapshot);
-                                }}
-                                {...(session.runId
-                                  ? {
-                                      onViewLogs: () => {
-                                        void loadLog(
-                                          session.runId!,
-                                          "stdout",
-                                          0,
-                                        );
-                                      },
-                                    }
-                                  : {})}
-                                testId="session-detail-embed"
-                              />
-                            </div>
-                          )}
-                        {session.checkpoints.length > 0 && (
-                          <div className="sub-block">
-                            <h4>
-                              Observed Checkpoints (not final submission or
-                              durable pin)
-                            </h4>
-                            <ul className="plain-list mono">
-                              {session.checkpoints.map((cp) => (
-                                <li key={`${cp.bundleCid}:${cp.revision}`}>
-                                  rev {cp.revision} · {shortCid(cp.bundleCid)} ·{" "}
-                                  {cp.createdAt}
-                                </li>
-                              ))}
-                            </ul>
-                          </div>
-                        )}
-                      </div>
-                    );
-                  })()}
+              <div className="sessions-view-wrapper">
+                <SessionsView
+                  runs={runs}
+                  runsScope={runsScope}
+                  onSelectScope={(nextScope) => {
+                    setRunsScope(nextScope);
+                  }}
+                  loading={runsLoading}
+                  loadingMore={runsLoadingMore}
+                  runsError={runsError}
+                  staleNotice={staleNotice}
+                  busy={busy}
+                  selectedKey={selectedRunKey}
+                  onSelectEntry={handleSelectRunEntry}
+                  onCloseSelection={handleClearRunSelection}
+                  selectedSession={selectedSession}
+                  sessionDetailLoading={sessionDetailLoading}
+                  sessionDetailError={sessionDetailError}
+                  onRetryRuns={() => void loadTab("runs")}
+                  onLoadMore={() => void handleLoadMoreRuns()}
+                  onRetryDetail={handleRetrySelectedDetail}
+                  onOpenLogs={(runId) => void loadLog(runId, "stdout", 0)}
+                  onRequestClose={(sessionId, action) =>
+                    void requestClosePreview(sessionId, action)
+                  }
+                  embedClient={embedClient}
+                  theme={theme}
+                  {...(embedLimits ? { embedLimits } : {})}
+                />
 
                 {selectedLog && (
                   <div className="drawer" aria-label="Redacted Run Logs">
@@ -1053,7 +743,7 @@ function ConsoleAppInner({
                     </pre>
                   </div>
                 )}
-              </section>
+              </div>
             }
           />
         )}

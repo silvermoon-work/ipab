@@ -1071,14 +1071,12 @@ describe(
       const root = createRoot(container);
 
       const clickInspect = async (sessionId: string) => {
-        const rows = [...container.querySelectorAll("tbody tr")];
-        const row = rows.find((r) => r.textContent.includes(sessionId));
+        const row = container.querySelector<HTMLButtonElement>(
+          `[data-session-key="run:${sessionId}"]`,
+        );
         if (!row) throw new Error(`Missing row for ${sessionId}`);
-        const btn = [...row.querySelectorAll("button")].find(
-          (b) => b.textContent.trim() === "Inspect",
-        )!;
         await act(async () => {
-          btn.click();
+          row.click();
           await flush();
         });
       };
@@ -1103,7 +1101,7 @@ describe(
         );
 
         const drawer = container.querySelector(
-          '[aria-label="Session Detail"]',
+          '[data-testid="session-inspector"]',
         )!;
         expect(drawer.textContent).toContain("已附着 · 关闭面板不终止原会话");
         expect(drawer.textContent).toContain("刷新");
@@ -1262,7 +1260,7 @@ describe(
         expect(client.closeCommit).not.toHaveBeenCalled();
 
         const execDrawer = container.querySelector(
-          '[aria-label="Session Detail"]',
+          '[data-testid="session-inspector"]',
         )!;
         expect(
           execDrawer.querySelector('[data-testid="embed-dirty-badge"]'),
@@ -2224,11 +2222,11 @@ describe(
           await flush();
         });
 
-        const inspectBtn = [...container.querySelectorAll("button")].find(
-          (b) => b.textContent.trim() === "Inspect",
+        const crashRow = container.querySelector<HTMLButtonElement>(
+          '[data-session-key="run:s-crash"]',
         )!;
         await act(async () => {
-          inspectBtn.click();
+          crashRow.click();
           await flush();
         });
 

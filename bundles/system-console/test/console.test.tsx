@@ -5,6 +5,18 @@ import { createRoot } from "react-dom/client";
 import { describe, expect, it, vi } from "vitest";
 import { ConsoleApp } from "../src/shared/ConsoleApp.js";
 import { copyTextWithFallback } from "../src/shared/clipboard.js";
+import {
+  deriveRuntimeStatus,
+  deriveSaveOutputStatus,
+  formatExactTimestamp,
+  formatLaunchCommand,
+  formatRelativeTime,
+  formatSessionDuration,
+  matchesSessionQuery,
+  retentionStateLabel,
+  sessionPrimaryTitle,
+  sessionSecondaryContext,
+} from "../src/shared/sessions-model.js";
 import { createMcpConsoleClient } from "../src/web/mcp-view.js";
 import {
   formatCidContentLink,
@@ -14,6 +26,7 @@ import {
   type ConsoleFsListResponse,
   type ConsoleFsSearchResponse,
   type InitialConsoleBootstrap,
+  type RunEntry,
   type SwarmCatalogEntry,
   type SwarmsResponse,
 } from "../src/shared/model.js";
@@ -602,7 +615,7 @@ describe("System Console UI & dual adapters (mock)", { tags: ["mock"] }, () => {
       expect(container.textContent).toContain("IPAB Console");
       expect(container.textContent).toContain("unknown (not estimated)");
 
-      // Switch to Sessions, inspect session, inspect log, preview close -> Escape cancel -> preview -> confirm
+      // Switch to Sessions, select row (auto-inspects session), inspect log, preview close -> Escape cancel -> preview -> confirm
       const buttons = () => [...container.querySelectorAll("button")];
       await act(async () => {
         buttons()
@@ -610,23 +623,21 @@ describe("System Console UI & dual adapters (mock)", { tags: ["mock"] }, () => {
           .click();
         await Promise.resolve();
       });
-      expect(container.textContent).toContain("sess-1");
-
       await act(async () => {
-        buttons()
-          .find((b) => b.textContent === "Logs")!
-          .click();
-        await Promise.resolve();
-      });
-      expect(container.textContent).toContain("safe log line [REDACTED]");
-
-      await act(async () => {
-        buttons()
-          .find((b) => b.textContent === "Inspect")!
+        container
+          .querySelector<HTMLButtonElement>('[data-session-key="run:r1"]')!
           .click();
         await Promise.resolve();
       });
       expect(container.textContent).toContain("Finish & Save");
+
+      await act(async () => {
+        buttons()
+          .find((b) => b.textContent.trim() === "Logs")!
+          .click();
+        await Promise.resolve();
+      });
+      expect(container.textContent).toContain("safe log line [REDACTED]");
 
       await act(async () => {
         buttons()
@@ -855,7 +866,7 @@ describe("System Console UI & dual adapters (mock)", { tags: ["mock"] }, () => {
         hiddenCount,
       );
 
-      // Runs: switch to History, inspect log pagination + stderr + close logs, dismiss error/panels
+      // Runs: select row, inspect log pagination + stderr + close logs, switch scope tab
       await act(async () => {
         buttons()
           .find((b) => b.textContent === "Sessions")!
@@ -863,8 +874,14 @@ describe("System Console UI & dual adapters (mock)", { tags: ["mock"] }, () => {
         await Promise.resolve();
       });
       await act(async () => {
+        container
+          .querySelector<HTMLButtonElement>('[data-session-key="run:r1"]')!
+          .click();
+        await Promise.resolve();
+      });
+      await act(async () => {
         buttons()
-          .find((b) => b.textContent === "Logs")!
+          .find((b) => b.textContent.trim() === "Logs")!
           .click();
         await Promise.resolve();
       });
@@ -904,12 +921,12 @@ describe("System Console UI & dual adapters (mock)", { tags: ["mock"] }, () => {
       });
       await act(async () => {
         buttons()
-          .find((b) => b.textContent === "History")!
+          .find((b) => b.textContent.includes("已结束"))!
           .click();
         await Promise.resolve();
       });
       expect(client.runs).toHaveBeenCalledWith(
-        { scope: "history" },
+        { scope: "all" },
         expect.anything(),
       );
 
@@ -927,21 +944,27 @@ describe("System Console UI & dual adapters (mock)", { tags: ["mock"] }, () => {
           .click();
         await Promise.resolve();
       });
+      await act(async () => {
+        buttons()
+          .find((b) => b.textContent.includes("全部"))!
+          .click();
+        await Promise.resolve();
+      });
       vi.mocked(client.session).mockRejectedValueOnce(
         new Error("session gone"),
       );
       await act(async () => {
-        buttons()
-          .find((b) => b.textContent === "Inspect")!
+        container
+          .querySelector<HTMLButtonElement>('[data-session-key="run:r1"]')!
           .click();
         await Promise.resolve();
       });
       expect(container.textContent).toContain("session gone");
 
-      // Inspect valid session -> close panel -> discard cancel via Cancel button
+      // Retry inspect valid session -> discard preview/commit errors handled gracefully
       await act(async () => {
         buttons()
-          .find((b) => b.textContent === "Inspect")!
+          .find((b) => buttonLabel(b) === "重试加载详情")!
           .click();
         await Promise.resolve();
       });
@@ -973,28 +996,21 @@ describe("System Console UI & dual adapters (mock)", { tags: ["mock"] }, () => {
       });
       expect(container.textContent).toContain("ticket stale");
 
-      await act(async () => {
-        buttons()
-          .find((b) => buttonLabel(b) === "Close panel")!
-          .click();
-        await Promise.resolve();
-      });
-
-      // Empty connections / diagnostics / runs views + refresh failure
+      // Empty runs view
       vi.mocked(client.runs).mockResolvedValueOnce({
         snapshotVersion: 9,
         sampledAt: "2026-12-08T01:00:08.000Z",
-        scope: "active",
+        scope: "all",
         items: [],
         nextCursor: null,
       });
       await act(async () => {
         buttons()
-          .find((b) => b.textContent === "Active")!
+          .find((b) => buttonLabel(b) === "Refresh")!
           .click();
         await Promise.resolve();
       });
-      expect(container.textContent).toContain("No active entries recorded");
+      expect(container.textContent).toContain("本机暂无 Session 记录");
 
       vi.mocked(client.connections).mockResolvedValueOnce({
         snapshotVersion: 10,
@@ -1057,7 +1073,7 @@ describe("System Console UI & dual adapters (mock)", { tags: ["mock"] }, () => {
       vi.mocked(client.runs).mockResolvedValueOnce({
         snapshotVersion: 12,
         sampledAt: "2026-12-08T01:00:09.000Z",
-        scope: "history",
+        scope: "all",
         items: [
           {
             key: "history:h1",
@@ -1128,12 +1144,6 @@ describe("System Console UI & dual adapters (mock)", { tags: ["mock"] }, () => {
           .click();
         await Promise.resolve();
       });
-      await act(async () => {
-        buttons()
-          .find((b) => b.textContent === "History")!
-          .click();
-        await Promise.resolve();
-      });
       vi.mocked(client.session).mockResolvedValueOnce({
         snapshotVersion: 13,
         sampledAt: "2026-12-08T01:00:10.000Z",
@@ -1163,12 +1173,12 @@ describe("System Console UI & dual adapters (mock)", { tags: ["mock"] }, () => {
         recentOperations: [],
       });
       await act(async () => {
-        buttons()
-          .find((b) => b.textContent === "Inspect")!
+        container
+          .querySelector<HTMLButtonElement>('[data-session-key="session:s2"]')!
           .click();
         await Promise.resolve();
       });
-      expect(container.textContent).toContain("No controlled close actions");
+      expect(container.textContent).toContain("当前状态无可用的受控关闭操作");
 
       // Empty connections list
       vi.mocked(client.connections).mockResolvedValueOnce({
@@ -1263,11 +1273,10 @@ describe("System Console UI & dual adapters (mock)", { tags: ["mock"] }, () => {
       runs: vi.fn().mockResolvedValue({
         snapshotVersion: 1,
         sampledAt: "2026-12-08T01:00:00.000Z",
-        scope: "attention",
+        scope: "all",
         items: [
           {
-            itemId: "session:s-attn",
-            kind: "session",
+            key: "session:s-attn",
             runId: null,
             sessionId: "s-attn",
             origin: "daemon",
@@ -1275,33 +1284,33 @@ describe("System Console UI & dual adapters (mock)", { tags: ["mock"] }, () => {
             inputCid: null,
             outputCid: null,
             candidateOutputCid: null,
-            status: "crashed",
-            startedAt: "2026-12-08T00:00:00.000Z",
-            endedAt: "2026-12-08T00:05:00.000Z",
-            pid: null,
-            processAlive: null,
-            mode: "open",
-            readOnly: false,
-            dirty: null,
-            revision: null,
-            reason: {
+            phase: "session-only",
+            sessionStatus: "crashed",
+            sessionReason: {
               code: "app_crash",
               source: "daemon_exit",
               observedAt: "2026-12-08T00:05:00.000Z",
               exitCode: 1,
               signal: "SIGKILL",
             },
-            controlVersion: "cv-attn",
-            logAvailable: false,
-            allowedCloseActions: [
-              {
-                action: "cleanup",
-                label: "Cleanup",
-                destructive: false,
-                enabled: true,
-              },
-            ],
-            closeOperation: null,
+            startedAt: "2026-12-08T00:00:00.000Z",
+            endedAt: "2026-12-08T00:05:00.000Z",
+            pid: null,
+            processAlive: null,
+            readOnly: false,
+            dirty: null,
+            submitted: null,
+            changedFromInput: null,
+            checkpointsCount: 0,
+            metadataSource: "registry",
+            metadataObservedAt: "2026-12-08T00:05:00.000Z",
+            webUrl: null,
+            viewUri: null,
+            revision: null,
+            historyEnabled: true,
+            logState: "disabled",
+            retentionState: "none",
+            error: null,
           },
         ],
         nextCursor: null,
@@ -1422,16 +1431,15 @@ describe("System Console UI & dual adapters (mock)", { tags: ["mock"] }, () => {
         runsBtn.click();
         await flush();
       });
-      const inspectBtn = Array.from(host.querySelectorAll("button")).find((b) =>
-        b.textContent.includes("Inspect"),
+      const sessionRow = host.querySelector<HTMLButtonElement>(
+        '[data-session-key="session:s-attn"]',
       )!;
       await act(async () => {
-        inspectBtn.click();
+        sessionRow.click();
         await flush();
       });
-      expect(host.textContent).toContain("reason=app_crash");
-      expect(host.textContent).toContain("exit=unknown");
-      expect(host.textContent).toContain("signal=none");
+      expect(host.textContent).toContain("原因：app_crash");
+      expect(host.textContent).toContain("daemon_exit");
 
       const cleanupBtn = Array.from(host.querySelectorAll("button")).find((b) =>
         b.textContent.includes("Cleanup"),
@@ -2805,7 +2813,9 @@ describe(
 
         // Switch to Sessions via right menu and back to Files via TopBar brand click -> still preserved
         await selectGlobalViewViaMenu(container, "runs");
-        expect(container.textContent).toContain("sess-1");
+        expect(
+          container.querySelector('[data-session-key="run:r1"]'),
+        ).toBeTruthy();
         await act(async () => {
           container
             .querySelector<HTMLButtonElement>('[data-testid="topbar-brand"]')!
@@ -4757,17 +4767,17 @@ describe(
           await flush();
         });
 
-        // Switch to Sessions -> click "Needs attention" scope
+        // Switch to Sessions -> click "需关注" scope
         await selectGlobalViewViaMenu(container, "runs");
-        const attnBtn = [...container.querySelectorAll("button")].find(
-          (b) => b.textContent === "Needs attention",
+        const attnBtn = [...container.querySelectorAll("button")].find((b) =>
+          b.textContent.includes("需关注"),
         )!;
         await act(async () => {
           attnBtn.click();
           await flush();
         });
         expect(client.runs).toHaveBeenCalledWith(
-          { scope: "attention" },
+          { scope: "all" },
           expect.anything(),
         );
       } finally {
@@ -4781,6 +4791,1516 @@ describe(
           root.unmount();
           await flush();
         });
+        container.remove();
+      }
+    });
+  },
+);
+
+describe(
+  "US-04 Sessions overview, dual status axes, redaction, isolation, and narrow viewport (TC-06..TC-12)",
+  { tags: ["mock"] },
+  () => {
+    function makeRunEntry(overrides: Partial<RunEntry> = {}): RunEntry {
+      return {
+        key: "run:r-default",
+        runId: "r-default",
+        sessionId: "sess-default",
+        origin: "daemon",
+        appCid: "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi",
+        appTitle: "Markdown 编辑器",
+        contentTitle: null,
+        sourceTarget: null,
+        sourceSwarm: null,
+        sourcePath: null,
+        launchArgs: [],
+        launchArgsText: "",
+        inputCid: null,
+        outputCid: null,
+        outputTitle: null,
+        outputSchemaCid: null,
+        outputAvailable: null,
+        candidateOutputCid: null,
+        candidateOutputTitle: null,
+        candidateOutputAvailable: null,
+        confirmedCid: null,
+        lastSavedRevision: null,
+        hasPendingDraft: false,
+        pendingDraft: null,
+        published: null,
+        phase: "running",
+        sessionStatus: "active",
+        readOnly: false,
+        startedAt: "2026-12-14T09:00:00.000Z",
+        endedAt: null,
+        revision: 1,
+        dirty: false,
+        submitted: false,
+        changedFromInput: false,
+        checkpointsCount: 0,
+        metadataSource: "sdk-report",
+        metadataObservedAt: "2026-12-14T09:05:00.000Z",
+        webUrl: null,
+        viewUri: null,
+        pid: 1001,
+        processAlive: true,
+        historyEnabled: true,
+        logState: "enabled",
+        retentionState: "active-execution",
+        error: null,
+        ...overrides,
+      };
+    }
+
+    const flush = async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    };
+
+    it("maps dual status axes honestly without conflating runtime, dirty, saved, writeback, or publish (TC-06)", () => {
+      // Runtime axis
+      expect(
+        deriveRuntimeStatus(
+          makeRunEntry({ sessionStatus: "closing", phase: "finalizing" }),
+        ),
+      ).toMatchObject({ kind: "closing", label: "关闭中" });
+
+      const disconnected = deriveRuntimeStatus(
+        makeRunEntry({ sessionStatus: "disconnected" }),
+      );
+      expect(disconnected).toMatchObject({
+        kind: "disconnected",
+        label: "连接中断",
+      });
+      expect(disconnected.sublabel).toContain("不直接代表进程已退出");
+
+      const crashed = deriveRuntimeStatus(
+        makeRunEntry({
+          sessionStatus: "crashed",
+          phase: "failed",
+          sessionReason: {
+            code: "app_crash",
+            source: "daemon",
+            observedAt: "2026-12-14T09:10:00.000Z",
+          },
+        }),
+      );
+      expect(crashed).toMatchObject({
+        kind: "failed",
+        label: "失败 / 崩溃",
+      });
+      expect(crashed.sublabel).toContain("app_crash");
+
+      expect(
+        deriveRuntimeStatus(
+          makeRunEntry({
+            sessionStatus: null,
+            phase: "failed",
+            error: "oom killed",
+          }),
+        ),
+      ).toMatchObject({
+        kind: "failed",
+        sublabel: "oom killed",
+      });
+
+      expect(
+        deriveRuntimeStatus(
+          makeRunEntry({ sessionStatus: "interrupted", phase: "cancelled" }),
+        ),
+      ).toMatchObject({ kind: "interrupted", label: "被中断" });
+
+      const detached = deriveRuntimeStatus(
+        makeRunEntry({ sessionStatus: "detached" }),
+      );
+      expect(detached).toMatchObject({
+        kind: "detached",
+        label: "无人附着",
+      });
+      expect(detached.sublabel).toContain("不等于已结束");
+
+      expect(
+        deriveRuntimeStatus(
+          makeRunEntry({ sessionStatus: "active", phase: "running" }),
+        ),
+      ).toMatchObject({ kind: "running", label: "运行中" });
+
+      const completedNoHistory = deriveRuntimeStatus(
+        makeRunEntry({
+          sessionStatus: "finished",
+          phase: "succeeded",
+          historyEnabled: false,
+        }),
+      );
+      expect(completedNoHistory).toMatchObject({
+        kind: "completed",
+        label: "正常结束",
+      });
+      expect(completedNoHistory.sublabel).toContain("未启用历史");
+
+      expect(
+        deriveRuntimeStatus(
+          makeRunEntry({
+            sessionStatus: null,
+            phase: "session-only",
+            processAlive: false,
+          }),
+        ),
+      ).toMatchObject({ kind: "ended-no-history", label: "已结束（无历史）" });
+
+      expect(
+        deriveRuntimeStatus(
+          makeRunEntry({
+            sessionStatus: null,
+            phase: "unknown-phase",
+            processAlive: null,
+          }),
+        ),
+      ).toMatchObject({ kind: "unknown", label: "状态未知" });
+
+      // Save/output axis
+      const dirtyConfirmed = deriveSaveOutputStatus(
+        makeRunEntry({ dirty: true, confirmedCid: "bafyconf" }),
+      );
+      expect(dirtyConfirmed).toMatchObject({
+        kind: "dirty",
+        label: "有未保存修改",
+      });
+      expect(dirtyConfirmed.sublabel).toContain("确认保存");
+
+      expect(
+        deriveSaveOutputStatus(
+          makeRunEntry({
+            dirty: false,
+            hasPendingDraft: true,
+            confirmedCid: "bafyconf",
+          }),
+        ),
+      ).toMatchObject({
+        kind: "confirmed-with-draft",
+        label: "已确认保存 · 含本机草稿",
+      });
+
+      expect(
+        deriveSaveOutputStatus(
+          makeRunEntry({
+            dirty: false,
+            hasPendingDraft: true,
+            confirmedCid: null,
+            outputCid: null,
+          }),
+        ),
+      ).toMatchObject({ kind: "draft-only", label: "仅有本机恢复草稿" });
+
+      const finishedSameInput = deriveSaveOutputStatus(
+        makeRunEntry({
+          phase: "succeeded",
+          sessionStatus: "finished",
+          dirty: false,
+          outputCid: "bafyout1",
+          changedFromInput: false,
+        }),
+      );
+      expect(finishedSameInput).toMatchObject({
+        kind: "confirmed-local",
+        label: "已确认输出（本机）",
+      });
+      expect(finishedSameInput.sublabel).toContain("与原输入一致");
+      expect(finishedSameInput.label).not.toContain("已发布");
+
+      const finishedMissingBlock = deriveSaveOutputStatus(
+        makeRunEntry({
+          phase: "succeeded",
+          sessionStatus: "finished",
+          dirty: false,
+          outputCid: "bafyout-missing",
+          outputAvailable: false,
+        }),
+      );
+      expect(finishedMissingBlock.sublabel).toContain(
+        "记录存在，但本机内容块当前不可取",
+      );
+
+      expect(
+        deriveSaveOutputStatus(
+          makeRunEntry({
+            sessionStatus: "crashed",
+            phase: "failed",
+            dirty: false,
+            confirmedCid: "bafyconf-prev",
+            outputCid: null,
+          }),
+        ),
+      ).toMatchObject({
+        kind: "confirmed-local",
+        label: "已有确认保存（本机）",
+      });
+
+      expect(
+        deriveSaveOutputStatus(
+          makeRunEntry({
+            phase: "succeeded",
+            sessionStatus: "finished",
+            dirty: false,
+            outputCid: null,
+            confirmedCid: null,
+          }),
+        ),
+      ).toMatchObject({ kind: "no-confirmed-output", label: "无确认输出" });
+
+      const cleanUnsaved = deriveSaveOutputStatus(
+        makeRunEntry({
+          dirty: false,
+          confirmedCid: null,
+          lastSavedRevision: null,
+          outputCid: null,
+        }),
+      );
+      expect(cleanUnsaved).toMatchObject({
+        kind: "never-saved",
+        label: "暂无未保存修改",
+      });
+      expect(cleanUnsaved.label).not.toContain("已保存");
+
+      const unknownDirty = deriveSaveOutputStatus(
+        makeRunEntry({
+          dirty: null,
+          confirmedCid: null,
+          lastSavedRevision: null,
+          outputCid: null,
+          hasPendingDraft: false,
+        }),
+      );
+      expect(unknownDirty).toMatchObject({
+        kind: "unknown",
+        label: "保存状态未知",
+      });
+      expect(unknownDirty.label).not.toContain("已保存");
+
+      // Pure helpers: time, duration, retention, title, query
+      expect(formatRelativeTime(null)).toBe("时间未知");
+      expect(formatRelativeTime("not-a-date")).toBe("时间未知");
+      const baseNow = Date.parse("2026-12-14T10:00:00.000Z");
+      expect(formatRelativeTime("2026-12-14T09:59:40.000Z", baseNow)).toBe(
+        "刚刚",
+      );
+      expect(formatRelativeTime("2026-12-14T09:40:00.000Z", baseNow)).toBe(
+        "20 分钟前",
+      );
+      expect(formatRelativeTime("2026-12-14T07:00:00.000Z", baseNow)).toBe(
+        "3 小时前",
+      );
+      expect(formatRelativeTime("2026-12-10T10:00:00.000Z", baseNow)).toBe(
+        "4 天前",
+      );
+      expect(formatExactTimestamp(null)).toBe("未记录");
+      expect(
+        formatSessionDuration("2026-12-14T10:00:00.000Z", null),
+      ).toBeNull();
+      expect(
+        formatSessionDuration(
+          "2026-12-14T10:00:00.000Z",
+          "2026-12-14T10:25:00.000Z",
+        ),
+      ).toBe("25 分钟");
+      expect(
+        formatSessionDuration(
+          "2026-12-14T10:00:00.000Z",
+          "2026-12-14T11:15:00.000Z",
+        ),
+      ).toBe("1 小时 15 分钟");
+      expect(
+        formatSessionDuration(
+          "2026-12-14T10:00:00.000Z",
+          "2026-12-14T10:00:30.000Z",
+        ),
+      ).toBe("30 秒");
+      expect(
+        formatSessionDuration(
+          "2026-12-14T10:00:00.000Z",
+          "2026-12-14T11:00:00.000Z",
+        ),
+      ).toBe("1 小时");
+      expect(formatRelativeTime("2026-12-15T10:00:00.000Z", baseNow)).not.toBe(
+        "时间未知",
+      );
+      expect(formatRelativeTime("2026-10-01T10:00:00.000Z", baseNow)).not.toBe(
+        "时间未知",
+      );
+      expect(retentionStateLabel("retained")).toBe("已在本机保留");
+      expect(retentionStateLabel("releasing")).toBe("正在释放本机保留");
+      expect(retentionStateLabel("pending")).toBe("保留状态待确认");
+      expect(retentionStateLabel("none")).toBe("无本机长期保留");
+      expect(retentionStateLabel("unknown")).toBe("保留状态未知");
+      expect(sessionPrimaryTitle(makeRunEntry({ appTitle: null }))).toBe(
+        "应用名称未提供",
+      );
+      expect(
+        sessionSecondaryContext(
+          makeRunEntry({
+            contentTitle: null,
+            sourceSwarm: null,
+            sourcePath: null,
+            inputCid: null,
+          }),
+        ),
+      ).toBeNull();
+      expect(
+        sessionSecondaryContext(
+          makeRunEntry({
+            contentTitle: null,
+            sourceSwarm: null,
+            sourcePath: null,
+            inputCid: "bafyin",
+          }),
+        ),
+      ).toBe("来源未知");
+
+      // formatLaunchCommand coverage: open vs exec, builtin://console, CID shortening, [] vs null
+      expect(
+        formatLaunchCommand(
+          makeRunEntry({
+            origin: "open",
+            sourceTarget: "ipab://local/diagrams/order-checkout",
+            launchArgs: ["--readonly"],
+            launchArgsText: "--readonly",
+          }),
+        ),
+      ).toEqual({
+        preview: "ipab open ipab://local/diagrams/order-checkout --readonly",
+        full: "ipab open ipab://local/diagrams/order-checkout --readonly",
+        argsRecorded: true,
+      });
+      expect(
+        formatLaunchCommand(
+          makeRunEntry({
+            origin: "open",
+            sourceSwarm: "team-docs",
+            sourcePath: "/notes/release.md",
+            launchArgs: [],
+          }),
+        ),
+      ).toEqual({
+        preview: "ipab open team-docs/notes/release.md",
+        full: "ipab open team-docs/notes/release.md",
+        argsRecorded: true,
+      });
+      expect(
+        formatLaunchCommand(
+          makeRunEntry({
+            origin: "open",
+            sourcePath: "/solo.md",
+            launchArgs: [],
+          }),
+        ).preview,
+      ).toBe("ipab open /solo.md");
+      const openCidCmd = formatLaunchCommand(
+        makeRunEntry({
+          origin: "open",
+          inputCid:
+            "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi",
+          launchArgs: [],
+        }),
+      );
+      expect(openCidCmd.preview).toContain("ipab open bafybeigdy…y55fbzdi");
+      expect(openCidCmd.full).toContain(
+        "ipab open bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi",
+      );
+      expect(
+        formatLaunchCommand(makeRunEntry({ origin: "open", launchArgs: null })),
+      ).toEqual({
+        preview: "ipab open <target>",
+        full: "ipab open <target>",
+        argsRecorded: false,
+      });
+      expect(
+        formatLaunchCommand(
+          makeRunEntry({
+            appTitle: "@ipab/system-console",
+            launchArgs: [],
+          }),
+        ),
+      ).toEqual({
+        preview: "ipab exec builtin://console",
+        full: "ipab exec builtin://console",
+        argsRecorded: true,
+      });
+      expect(
+        formatLaunchCommand(
+          makeRunEntry({
+            appTitle: null,
+            appCid: null,
+            launchArgs: null,
+          }),
+        ),
+      ).toEqual({
+        preview: "ipab exec <app>",
+        full: "ipab exec <app>",
+        argsRecorded: false,
+      });
+
+      expect(
+        matchesSessionQuery(
+          makeRunEntry({ sourceSwarm: "team-docs" }),
+          "team-docs",
+        ),
+      ).toBe(true);
+    });
+
+    it("identifies sessions by App title, degrades missing title honestly, disambiguates duplicates, and hides CID/revision from primary columns (TC-07 & TC-08)", async () => {
+      const longUnbroken =
+        "/very/long/unbroken/path/without/any/spaces/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.md";
+      const items: RunEntry[] = [
+        makeRunEntry({
+          key: "run:e1",
+          runId: "run-e1",
+          sessionId: "sess-e1",
+          appTitle: "Markdown 编辑器",
+          contentTitle: "发布说明",
+          sourceSwarm: "team-docs",
+          sourcePath: "/notes/release.md",
+          appCid: "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi",
+          revision: 7,
+          checkpointsCount: 3,
+          launchArgs: ["--input", longUnbroken, "--token", "[REDACTED]"],
+          launchArgsText: `--input ${longUnbroken} --token [REDACTED]`,
+        }),
+        makeRunEntry({
+          key: "run:e2",
+          runId: "run-e2",
+          sessionId: "sess-abcdef1234",
+          appTitle: "Markdown 编辑器",
+          contentTitle: null,
+          launchArgs: [],
+          launchArgsText: "",
+          startedAt: "2026-12-14T09:00:00.000Z",
+        }),
+        makeRunEntry({
+          key: "run:e3",
+          runId: "run-e3",
+          sessionId: "sess-9876543210",
+          appTitle: "Markdown 编辑器",
+          contentTitle: null,
+          launchArgs: [],
+          launchArgsText: "",
+          startedAt: "2026-12-14T08:00:00.000Z",
+        }),
+        makeRunEntry({
+          key: "run:e4",
+          runId: "run-e4",
+          sessionId: null,
+          appTitle: null,
+          contentTitle: null,
+          appCid: "bafybeihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku",
+          launchArgs: null,
+          launchArgsText: null,
+        }),
+      ];
+
+      const client = makeFakeClient();
+      vi.mocked(client.runs).mockResolvedValue({
+        snapshotVersion: 10,
+        sampledAt: new Date().toISOString(),
+        scope: "all",
+        items,
+        nextCursor: null,
+        counts: {
+          all: 4,
+          active: 4,
+          attention: 0,
+          history: 0,
+          scope: "loaded-sample",
+        },
+        historyLimited: false,
+      });
+
+      const container = document.createElement("div");
+      document.body.appendChild(container);
+      const root = createRoot(container);
+      try {
+        await act(async () => {
+          root.render(
+            createElement(ConsoleApp, {
+              initial: {
+                ...sampleBootstrap(),
+                config: {
+                  schemaVersion: 1,
+                  title: "IPAB System Console",
+                  defaultTab: "runs",
+                },
+              },
+              client,
+              pollIntervalMs: 60_000,
+            }),
+          );
+          await flush();
+        });
+
+        const listPane = container.querySelector(".sessions-list-pane")!;
+        const listText = listPane.textContent;
+        expect(listText).toContain("Markdown 编辑器");
+        expect(listText).toContain("发布说明 · team-docs · /notes/release.md");
+        expect(listText).toContain("应用名称未提供");
+        // No "直接运行应用" placeholder in exec rows
+        expect(listText).not.toContain("直接运行应用");
+        expect(
+          listPane.querySelector(
+            '[data-session-key="run:e2"] .session-row-context',
+          ),
+        ).toBeNull();
+        // Disambiguator shown for identical rows e2 & e3
+        expect(listText).toContain("…ef1234");
+        expect(listText).toContain("…543210");
+        // No full CID or revision noise in primary list columns
+        expect(listText).not.toContain("bafybeigdy");
+        expect(listText).not.toContain(
+          "bafybeihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku",
+        );
+        expect(listText).not.toContain("rev=7");
+
+        // TC-08: Single-line redacted ipab open / ipab exec command, no raw title leak, keyboard-expandable <details>
+        const argsEls = [
+          ...listPane.querySelectorAll<HTMLElement>(".session-row-args"),
+        ];
+        expect(argsEls.length).toBe(4);
+        expect(argsEls[0]?.classList.contains("session-launch-args")).toBe(
+          true,
+        );
+        expect(argsEls[0]?.getAttribute("title")).toBeNull();
+        expect(argsEls[0]?.textContent).toContain(
+          "ipab open team-docs/notes/release.md",
+        );
+        expect(argsEls[0]?.textContent).toContain("[REDACTED]");
+        expect(argsEls[1]?.textContent).toBe("ipab exec Markdown 编辑器");
+        expect(argsEls[3]?.textContent).toContain("ipab exec bafybeihdw");
+
+        // Select e1 -> expand <details class="session-args-disclosure">
+        await act(async () => {
+          container
+            .querySelector<HTMLButtonElement>('[data-session-key="run:e1"]')!
+            .click();
+          await flush();
+        });
+        const argsDetails = container.querySelector<HTMLDetailsElement>(
+          "details.session-args-disclosure",
+        )!;
+        expect(argsDetails).toBeTruthy();
+        argsDetails.open = true;
+        expect(argsDetails.textContent).toContain(longUnbroken);
+        expect(argsDetails.textContent).toContain("[REDACTED]");
+
+        // ArrowDown -> End -> ArrowUp -> Home keyboard navigation
+        const row1 = container.querySelector<HTMLButtonElement>(
+          '[data-session-key="run:e1"]',
+        )!;
+        await act(async () => {
+          row1.dispatchEvent(
+            new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true }),
+          );
+          await flush();
+        });
+        expect(
+          container.querySelector("details.session-args-disclosure")
+            ?.textContent,
+        ).toContain("无附加启动参数");
+
+        const row2 = container.querySelector<HTMLButtonElement>(
+          '[data-session-key="run:e2"]',
+        )!;
+        await act(async () => {
+          row2.dispatchEvent(
+            new KeyboardEvent("keydown", { key: "End", bubbles: true }),
+          );
+          await flush();
+        });
+        expect(
+          container.querySelector("details.session-args-disclosure")
+            ?.textContent,
+        ).toContain("启动参数未记录，仅展示已知入口");
+
+        const row4 = container.querySelector<HTMLButtonElement>(
+          '[data-session-key="run:e4"]',
+        )!;
+        await act(async () => {
+          row4.dispatchEvent(
+            new KeyboardEvent("keydown", { key: "ArrowUp", bubbles: true }),
+          );
+          await flush();
+        });
+        await act(async () => {
+          row4.dispatchEvent(
+            new KeyboardEvent("keydown", { key: "Home", bubbles: true }),
+          );
+          await flush();
+        });
+        expect(
+          container.querySelector("details.session-args-disclosure")
+            ?.textContent,
+        ).toContain("[REDACTED]");
+      } finally {
+        await act(async () => {
+          root.unmount();
+          await flush();
+        });
+        container.remove();
+      }
+    });
+
+    it("isolates local Sessions filter from TopBar Swarm switching & Spotlight, shows honest loaded-sample counts, and deduplicates loadMore pagination (TC-09)", async () => {
+      const localSwarm = makeSwarmEntry({
+        identityKey: "local:builtin",
+        transport: "local",
+        alias: "local",
+        displayName: "local",
+        disambiguator: "本机空间",
+        url: null,
+        owner: null,
+        swarmId: "local",
+      });
+      const teamSwarm = makeSwarmEntry({
+        identityKey: "hub:team-notes",
+        transport: "hub",
+        alias: "team-notes",
+        displayName: "team-notes",
+        disambiguator: "https://hub.example.invalid",
+      });
+
+      const page1Items: RunEntry[] = [
+        makeRunEntry({
+          key: "run:p1-active",
+          runId: "p1-active",
+          sessionId: "s-p1-1",
+          appTitle: "文档校对",
+          sourceSwarm: "local",
+          phase: "running",
+          sessionStatus: "active",
+        }),
+        makeRunEntry({
+          key: "run:p1-attn",
+          runId: "p1-attn",
+          sessionId: "s-p1-2",
+          appTitle: "演示文稿",
+          sourceSwarm: "team-notes",
+          phase: "running",
+          sessionStatus: "disconnected",
+        }),
+        makeRunEntry({
+          key: "history:p1-hist",
+          runId: "p1-hist",
+          sessionId: null,
+          appTitle: "数据转换",
+          sourceSwarm: null,
+          phase: "succeeded",
+          sessionStatus: "finished",
+          endedAt: "2026-12-14T08:30:00.000Z",
+        }),
+      ];
+      const page2Items: RunEntry[] = [
+        // Duplicate key should be deduplicated
+        page1Items[2]!,
+        makeRunEntry({
+          key: "history:p2-hist",
+          runId: "p2-hist",
+          sessionId: null,
+          appTitle: "归档脚本",
+          sourceSwarm: null,
+          phase: "succeeded",
+          sessionStatus: "finished",
+          endedAt: "2026-12-14T07:00:00.000Z",
+        }),
+      ];
+
+      const client = makeFakeClient();
+      vi.mocked(client.swarms).mockResolvedValue(
+        sampleSwarmsResponse({ items: [localSwarm, teamSwarm] }),
+      );
+      vi.mocked(client.runs).mockImplementation(({ cursor }) => {
+        if (cursor === "cursor-page-2") {
+          return Promise.resolve({
+            snapshotVersion: 11,
+            sampledAt: new Date().toISOString(),
+            scope: "all",
+            items: page2Items,
+            nextCursor: null,
+            historyLimited: false,
+          });
+        }
+        return Promise.resolve({
+          snapshotVersion: 10,
+          sampledAt: new Date().toISOString(),
+          scope: "all",
+          items: page1Items,
+          nextCursor: "cursor-page-2",
+          counts: {
+            all: 3,
+            active: 1,
+            attention: 1,
+            history: 1,
+            scope: "loaded-sample",
+          },
+          historyLimited: true,
+        });
+      });
+
+      const container = document.createElement("div");
+      document.body.appendChild(container);
+      const root = createRoot(container);
+      try {
+        await act(async () => {
+          root.render(
+            createElement(ConsoleApp, {
+              initial: {
+                ...sampleBootstrap(),
+                config: {
+                  schemaVersion: 1,
+                  title: "IPAB System Console",
+                  defaultTab: "runs",
+                },
+              },
+              client,
+              pollIntervalMs: 60_000,
+            }),
+          );
+          await flush();
+        });
+
+        expect(container.textContent).toContain("本机全部空间");
+        expect(container.textContent).toContain("已载入样本");
+        expect(
+          container.querySelector('[data-testid="sessions-history-limited"]'),
+        ).toBeTruthy();
+
+        const tabButtons = () => [
+          ...container.querySelectorAll<HTMLButtonElement>(
+            '.sessions-scope-tabs button[role="tab"]',
+          ),
+        ];
+
+        // Scope tab filtering
+        await act(async () => {
+          tabButtons()
+            .find((b) => b.textContent.includes("进行中"))!
+            .click();
+          await flush();
+        });
+        expect(container.querySelectorAll(".session-row").length).toBe(1);
+        expect(container.textContent).toContain("文档校对");
+
+        await act(async () => {
+          tabButtons()
+            .find((b) => b.textContent.includes("需关注"))!
+            .click();
+          await flush();
+        });
+        expect(container.querySelectorAll(".session-row").length).toBe(1);
+        expect(container.textContent).toContain("演示文稿");
+
+        await act(async () => {
+          tabButtons()
+            .find((b) => b.textContent.includes("已结束"))!
+            .click();
+          await flush();
+        });
+        expect(container.querySelectorAll(".session-row").length).toBe(1);
+        expect(container.textContent).toContain("数据转换");
+
+        await act(async () => {
+          tabButtons()
+            .find((b) => b.textContent.includes("全部"))!
+            .click();
+          await flush();
+        });
+        expect(container.querySelectorAll(".session-row").length).toBe(3);
+
+        // Local search filters loaded sessions without invoking console_fs_search
+        const searchInput = container.querySelector<HTMLInputElement>(
+          '[data-testid="sessions-local-search"]',
+        )!;
+        await act(async () => {
+          setReactInputValue(searchInput, "team-notes");
+          await flush();
+        });
+        expect(container.querySelectorAll(".session-row").length).toBe(1);
+        expect(container.textContent).toContain("演示文稿");
+        expect(client.fsSearch).not.toHaveBeenCalled();
+
+        // No-match shows honest sample message + clear button
+        await act(async () => {
+          setReactInputValue(searchInput, "不存在的关键词");
+          await flush();
+        });
+        expect(
+          container.querySelector('[data-testid="sessions-no-match"]')
+            ?.textContent,
+        ).toContain("当前已载入样本中无匹配项");
+        expect(
+          container.querySelector('[data-testid="sessions-no-match"]')
+            ?.textContent,
+        ).toContain("加载更多历史");
+
+        // Clear via input X button, then re-test no-match "清空筛选" button
+        await act(async () => {
+          container
+            .querySelector<HTMLButtonElement>(
+              'button[aria-label="清空本地筛选"]',
+            )!
+            .click();
+          await flush();
+        });
+        expect(container.querySelectorAll(".session-row").length).toBe(3);
+
+        await act(async () => {
+          setReactInputValue(searchInput, "不存在的关键词");
+          await flush();
+        });
+        await act(async () => {
+          [
+            ...container.querySelectorAll<HTMLButtonElement>(
+              '[data-testid="sessions-no-match"] button',
+            ),
+          ]
+            .find((b) => b.textContent.includes("清空筛选"))!
+            .click();
+          await flush();
+        });
+        expect(container.querySelectorAll(".session-row").length).toBe(3);
+
+        // Switching TopBar Swarm does NOT filter Sessions list
+        const runsCallsBefore = vi.mocked(client.runs).mock.calls.length;
+        await selectSwarmViaMenu(container, "hub:team-notes");
+        expect(container.querySelectorAll(".session-row").length).toBe(3);
+        expect(vi.mocked(client.runs).mock.calls.length).toBe(runsCallsBefore);
+
+        // Load more failure surfaces error cleanly, then retry succeeds and deduplicates by key
+        vi.mocked(client.runs).mockRejectedValueOnce(
+          new Error("history page failed"),
+        );
+        const loadMoreBtn = [
+          ...container.querySelectorAll<HTMLButtonElement>(
+            '[data-testid="sessions-history-limited"] button',
+          ),
+        ].find((b) => b.textContent.includes("加载更多历史"))!;
+        await act(async () => {
+          loadMoreBtn.click();
+          await flush();
+        });
+        expect(container.textContent).toContain("history page failed");
+
+        await act(async () => {
+          loadMoreBtn.click();
+          await flush();
+        });
+        expect(client.runs).toHaveBeenCalledWith({
+          scope: "all",
+          cursor: "cursor-page-2",
+        });
+        expect(container.querySelectorAll(".session-row").length).toBe(4);
+        expect(container.textContent).toContain("归档脚本");
+      } finally {
+        await act(async () => {
+          root.unmount();
+          await flush();
+        });
+        container.remove();
+      }
+    });
+
+    it("renders layered artifacts, honest clipboard copy feedback, missing-block warning, exact duration, and technical disclosure (TC-10)", async () => {
+      const fullItem = makeRunEntry({
+        key: "history:art1",
+        runId: "run-001",
+        sessionId: "sess-001",
+        appTitle: "文档工具",
+        phase: "succeeded",
+        sessionStatus: "finished",
+        outputCid: "bafyoutput001",
+        outputTitle: "年终总结 v2",
+        outputSchemaCid: "bafyschema001",
+        outputAvailable: true,
+        retentionState: "retained",
+        candidateOutputCid: "bafycand001",
+        candidateOutputTitle: "候选草稿",
+        candidateOutputAvailable: false,
+        confirmedCid: "bafyconf001",
+        lastSavedRevision: 4,
+        hasPendingDraft: true,
+        pendingDraft: {
+          baseCid: "bafybase001",
+          draftCid: "bafydraft001",
+          updatedAt: "2026-12-14T10:20:00.000Z",
+        },
+        published: {
+          target: "ipab://team/reports/2026",
+          cid: "bafypub001",
+        },
+        startedAt: "2026-12-14T10:00:00.000Z",
+        endedAt: "2026-12-14T10:25:00.000Z",
+        revision: 5,
+        checkpointsCount: 2,
+      });
+
+      const missingBlockItem = makeRunEntry({
+        key: "history:art2",
+        runId: "run-002",
+        sessionId: null,
+        appTitle: "缺块工具",
+        phase: "succeeded",
+        sessionStatus: "finished",
+        outputCid: "bafymissing002",
+        outputTitle: null,
+        outputAvailable: false,
+        startedAt: "2026-12-14T10:00:00.000Z",
+        endedAt: null,
+      });
+
+      const client = makeFakeClient();
+      vi.mocked(client.runs).mockResolvedValue({
+        snapshotVersion: 20,
+        sampledAt: new Date().toISOString(),
+        scope: "all",
+        items: [fullItem, missingBlockItem],
+        nextCursor: null,
+      });
+
+      const writeText = vi.fn().mockResolvedValue(undefined);
+      const origClipboard = Object.getOwnPropertyDescriptor(
+        navigator,
+        "clipboard",
+      );
+      Object.defineProperty(navigator, "clipboard", {
+        configurable: true,
+        value: { writeText },
+      });
+
+      const container = document.createElement("div");
+      document.body.appendChild(container);
+      const root = createRoot(container);
+      try {
+        await act(async () => {
+          root.render(
+            createElement(ConsoleApp, {
+              initial: {
+                ...sampleBootstrap(),
+                config: {
+                  schemaVersion: 1,
+                  title: "IPAB System Console",
+                  defaultTab: "runs",
+                },
+              },
+              client,
+              pollIntervalMs: 60_000,
+            }),
+          );
+          await flush();
+        });
+
+        // Select fullItem
+        await act(async () => {
+          container
+            .querySelector<HTMLButtonElement>(
+              '[data-session-key="history:art1"]',
+            )!
+            .click();
+          await flush();
+        });
+
+        const inspector = container.querySelector(
+          '[data-testid="session-inspector"]',
+        )!;
+        expect(inspector.textContent).toContain("年终总结 v2");
+        expect(inspector.textContent).toContain("ipfs://bafyoutput001");
+        expect(inspector.textContent).toContain(
+          "候选输出（尚未作为最终成果确认）",
+        );
+        expect(inspector.textContent).toContain(
+          "仅存在本机恢复草稿，本轮不提供恢复或继续编辑操作",
+        );
+        expect(inspector.textContent).toContain("ipab://team/reports/2026");
+        expect(inspector.textContent).toContain(
+          "复制 CID 引用仅提供内容地址，不保证其他设备可获取或本机永久保留",
+        );
+        expect(inspector.textContent).toContain("25 分钟");
+
+        // Clipboard success
+        const copyBtns = [
+          ...inspector.querySelectorAll<HTMLButtonElement>(
+            'button[aria-label="复制 CID 内容链接"]',
+          ),
+        ];
+        await act(async () => {
+          copyBtns[0]!.click();
+          await flush();
+        });
+        expect(writeText).toHaveBeenCalledWith("ipfs://bafyoutput001");
+        expect(inspector.textContent).toContain("已复制 CID 内容链接");
+
+        // Clipboard failure degrades to manual readOnly input
+        writeText.mockRejectedValueOnce(new Error("permission denied"));
+        await act(async () => {
+          copyBtns[0]!.click();
+          await flush();
+        });
+        expect(
+          inspector.querySelector(
+            'input[readonly][value="ipfs://bafyoutput001"]',
+          ),
+        ).toBeTruthy();
+
+        // Technical disclosure contains full IDs & CIDs
+        const techDetails = inspector.querySelector<HTMLDetailsElement>(
+          "details.session-tech-disclosure",
+        )!;
+        techDetails.open = true;
+        expect(techDetails.textContent).toContain("run-001");
+        expect(techDetails.textContent).toContain("sess-001");
+        expect(techDetails.textContent).toContain("bafyoutput001");
+        expect(techDetails.textContent).toContain("rev=5");
+        expect(techDetails.textContent).toContain("cp=2");
+
+        // Select missingBlockItem: warns missing block & omits fake duration
+        await act(async () => {
+          container
+            .querySelector<HTMLButtonElement>(
+              '[data-session-key="history:art2"]',
+            )!
+            .click();
+          await flush();
+        });
+        expect(inspector.textContent).toContain(
+          "记录存在，但本机内容块当前不可取",
+        );
+        expect(inspector.textContent).not.toContain("持续时长");
+      } finally {
+        if (origClipboard) {
+          Object.defineProperty(navigator, "clipboard", origClipboard);
+        } else {
+          delete (navigator as { clipboard?: unknown }).clipboard;
+        }
+        await act(async () => {
+          root.unmount();
+          await flush();
+        });
+        container.remove();
+      }
+    });
+
+    it("enforces self-close guard, polls close_status after close_commit, and omits all non-goal actions (TC-11)", async () => {
+      const targetItem = makeRunEntry({
+        key: "run:target",
+        runId: "run-target",
+        sessionId: "sess-target",
+        appTitle: "目标应用",
+        dirty: true,
+      });
+      const selfItem = makeRunEntry({
+        key: "run:self",
+        runId: "run-self",
+        sessionId: "sess-self",
+        appTitle: "IPAB System Console",
+      });
+
+      const client = makeFakeClient();
+      vi.mocked(client.runs).mockResolvedValue({
+        snapshotVersion: 30,
+        sampledAt: new Date().toISOString(),
+        scope: "all",
+        items: [targetItem, selfItem],
+        nextCursor: null,
+      });
+      vi.mocked(client.session).mockImplementation((sessionId) =>
+        Promise.resolve({
+          snapshotVersion: 31,
+          sampledAt: new Date().toISOString(),
+          session: {
+            sessionId,
+            mode: "open",
+            origin: "daemon",
+            status: "active",
+            runId: sessionId === "sess-self" ? "run-self" : "run-target",
+            appCid: "bafyapp",
+            bundleCid: null,
+            readOnly: false,
+            webUrl: null,
+            viewUri: null,
+            pid: 99,
+            processAlive: true,
+            revision: 2,
+            checkpoints: [],
+            attachedViewports: [],
+            metadataSource: "sdk-report",
+            sdkMetadata: null,
+            candidateOutputCid: null,
+            controlVersion: "4",
+            isSelf: sessionId === "sess-self",
+            allowedCloseActions:
+              sessionId === "sess-self"
+                ? []
+                : [
+                    {
+                      action: "save",
+                      label: "保存并关闭",
+                      consequence: "Save and exit",
+                    },
+                  ],
+          },
+          recentOperations: [],
+        }),
+      );
+      vi.mocked(client.closePreview).mockResolvedValue({
+        ticket: "ticket-4",
+        expiresAt: "2026-12-14T11:00:00.000Z",
+        controlVersion: "4",
+        target: {
+          sessionId: "sess-target",
+          runId: "run-target",
+          appCid: "bafyapp",
+          origin: "daemon",
+          mode: "open",
+          status: "active",
+          readOnly: false,
+          pid: 99,
+          processAlive: true,
+          revision: 2,
+          dirty: true,
+          submitted: false,
+          isSelf: false,
+        },
+        allowedActions: [],
+        warnings: ["Closing never publishes automatically."],
+      });
+      vi.mocked(client.closeCommit).mockResolvedValue({
+        operationId: "op-poll-1",
+        sessionId: "sess-target",
+        runId: "run-target",
+        action: "save",
+        status: "closing",
+        saveRequested: true,
+        savedConfirmed: false,
+        outputCid: null,
+        candidateOutputCid: null,
+        processExited: false,
+        historyState: "pending",
+        requestedAt: "2026-12-14T10:00:00.000Z",
+        updatedAt: "2026-12-14T10:00:01.000Z",
+        error: null,
+      });
+      vi.mocked(client.closeStatus)
+        .mockResolvedValueOnce({
+          operation: {
+            operationId: "op-poll-1",
+            sessionId: "sess-target",
+            runId: "run-target",
+            action: "save",
+            status: "closing",
+            saveRequested: true,
+            savedConfirmed: false,
+            outputCid: null,
+            candidateOutputCid: null,
+            processExited: false,
+            historyState: "pending",
+            requestedAt: "2026-12-14T10:00:00.000Z",
+            updatedAt: "2026-12-14T10:00:02.000Z",
+            error: null,
+          },
+        })
+        .mockResolvedValueOnce({
+          operation: {
+            operationId: "op-poll-1",
+            sessionId: "sess-target",
+            runId: "run-target",
+            action: "save",
+            status: "completed",
+            saveRequested: true,
+            savedConfirmed: true,
+            outputCid: "bafyfinal4",
+            candidateOutputCid: "bafyfinal4",
+            processExited: true,
+            historyState: "committed",
+            requestedAt: "2026-12-14T10:00:00.000Z",
+            updatedAt: "2026-12-14T10:00:03.000Z",
+            error: null,
+          },
+        });
+
+      const container = document.createElement("div");
+      document.body.appendChild(container);
+      const root = createRoot(container);
+      try {
+        await act(async () => {
+          root.render(
+            createElement(ConsoleApp, {
+              initial: {
+                ...sampleBootstrap(),
+                config: {
+                  schemaVersion: 1,
+                  title: "IPAB System Console",
+                  defaultTab: "runs",
+                },
+              },
+              client,
+              pollIntervalMs: 60_000,
+            }),
+          );
+          await flush();
+        });
+
+        // Select targetItem -> preview -> confirm -> closeStatus polled to completed
+        await act(async () => {
+          container
+            .querySelector<HTMLButtonElement>(
+              '[data-session-key="run:target"]',
+            )!
+            .click();
+          await flush();
+        });
+        await act(async () => {
+          [...container.querySelectorAll("button")]
+            .find((b) => b.textContent === "保存并关闭")!
+            .click();
+          await flush();
+        });
+        expect(client.closeCommit).not.toHaveBeenCalled();
+        await act(async () => {
+          [...container.querySelectorAll("button")]
+            .find((b) => b.textContent === "Confirm save")!
+            .click();
+          await flush();
+        });
+        expect(client.closeCommit).toHaveBeenCalledWith({
+          ticket: "ticket-4",
+          expectedControlVersion: "4",
+          confirmed: true,
+        });
+        expect(client.closeStatus).toHaveBeenCalledTimes(2);
+        expect(container.textContent).toContain("Close save: completed");
+
+        // Select selfItem -> self-close guard active
+        await act(async () => {
+          container
+            .querySelector<HTMLButtonElement>('[data-session-key="run:self"]')!
+            .click();
+          await flush();
+        });
+        expect(container.textContent).toContain("已禁用关闭操作以防止自关");
+
+        // Strict non-goal redline: none of the forbidden buttons exist
+        const allActionTexts = [...container.querySelectorAll("button, a")].map(
+          (el) => el.textContent.trim(),
+        );
+        for (const forbidden of [
+          "继续工作",
+          "在此打开 App",
+          "嵌入 App",
+          "强杀",
+          "删除历史",
+          "删除输出",
+          "发布到 Swarm",
+        ]) {
+          expect(allActionTexts.some((t) => t.includes(forbidden))).toBe(false);
+        }
+      } finally {
+        await act(async () => {
+          root.unmount();
+          await flush();
+        });
+        container.remove();
+      }
+    });
+
+    it("handles loading, error retry, stale observation, and narrow single-column list/detail switching without losing selection (TC-12)", async () => {
+      const originalMatchMedia = Object.getOwnPropertyDescriptor(
+        window,
+        "matchMedia",
+      );
+      Object.defineProperty(window, "matchMedia", {
+        configurable: true,
+        value: vi.fn((query: string) => ({
+          matches: query.includes("760px"),
+          media: query,
+          addEventListener: vi.fn(),
+          removeEventListener: vi.fn(),
+        })),
+      });
+
+      let resolvePending!: (val: unknown) => void;
+      const pendingRuns = new Promise((resolve) => {
+        resolvePending = resolve;
+      });
+      const client = makeFakeClient();
+      vi.mocked(client.runs).mockReturnValueOnce(
+        pendingRuns as ReturnType<ConsoleClientPort["runs"]>,
+      );
+
+      const container = document.createElement("div");
+      document.body.appendChild(container);
+      const root = createRoot(container);
+      try {
+        await act(async () => {
+          root.render(
+            createElement(ConsoleApp, {
+              initial: {
+                ...sampleBootstrap(),
+                config: {
+                  schemaVersion: 1,
+                  title: "IPAB System Console",
+                  defaultTab: "runs",
+                },
+              },
+              client,
+              pollIntervalMs: 60_000,
+            }),
+          );
+          await flush();
+        });
+
+        // 1. Loading state (never flashes empty)
+        expect(container.textContent).toContain("正在加载本机 Sessions");
+        expect(
+          container.querySelector('[data-testid="sessions-empty"]'),
+        ).toBeNull();
+
+        // 2. Resolve empty
+        await act(async () => {
+          resolvePending({
+            snapshotVersion: 1,
+            sampledAt: new Date().toISOString(),
+            scope: "all",
+            items: [],
+            nextCursor: null,
+            counts: {
+              all: 0,
+              active: 0,
+              attention: 0,
+              history: 0,
+              scope: "loaded-sample",
+            },
+            historyLimited: false,
+          });
+          await flush();
+        });
+        expect(container.textContent).toContain("本机暂无 Session 记录");
+
+        // 3. Fresh mount with error -> retry recovers with stale timestamp item
+        await act(async () => {
+          root.unmount();
+          await flush();
+        });
+        const root2 = createRoot(container);
+        vi.mocked(client.runs)
+          .mockRejectedValueOnce(new Error("daemon rpc timeout"))
+          .mockResolvedValueOnce({
+            snapshotVersion: 2,
+            sampledAt: "2020-01-01T00:00:00.000Z",
+            scope: "all",
+            items: [
+              makeRunEntry({
+                key: "run:narrow1",
+                runId: "run-narrow1",
+                sessionId: "sess-narrow1",
+                appTitle: "窄屏测试应用",
+                launchArgs: [
+                  "--file",
+                  "/unbroken/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                ],
+                launchArgsText:
+                  "--file /unbroken/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              }),
+            ],
+            nextCursor: null,
+          });
+
+        await act(async () => {
+          root2.render(
+            createElement(ConsoleApp, {
+              initial: {
+                ...sampleBootstrap(),
+                config: {
+                  schemaVersion: 1,
+                  title: "IPAB System Console",
+                  defaultTab: "runs",
+                },
+              },
+              client,
+              pollIntervalMs: 60_000,
+            }),
+          );
+          await flush();
+        });
+
+        // Error never masked as empty
+        expect(
+          container.querySelector('[data-testid="sessions-error-state"]')
+            ?.textContent,
+        ).toContain("daemon rpc timeout");
+
+        // Click retry
+        await act(async () => {
+          container
+            .querySelector<HTMLButtonElement>(
+              '[data-testid="sessions-error-state"] button',
+            )!
+            .click();
+          await flush();
+        });
+
+        // Stale observation banner visible for old sampledAt
+        expect(
+          container.querySelector('[data-testid="sessions-stale-banner"]'),
+        ).toBeTruthy();
+
+        // Narrow mode: click row -> opens single-column inspector -> click "返回列表" -> selection preserved
+        expect(container.querySelector(".sessions-body-narrow")).toBeTruthy();
+        await act(async () => {
+          container
+            .querySelector<HTMLButtonElement>(
+              '[data-session-key="run:narrow1"]',
+            )!
+            .click();
+          await flush();
+        });
+        expect(
+          container.querySelector('[data-testid="session-inspector"]'),
+        ).toBeTruthy();
+        expect(container.querySelector(".sessions-list-pane")).toBeNull();
+
+        await act(async () => {
+          [...container.querySelectorAll("button")]
+            .find((b) => b.textContent.includes("返回列表"))!
+            .click();
+          await flush();
+        });
+        const preservedRow = container.querySelector<HTMLButtonElement>(
+          '[data-session-key="run:narrow1"]',
+        )!;
+        expect(preservedRow.getAttribute("aria-current")).toBe("true");
+        expect(
+          preservedRow.querySelector(".session-row-args.session-launch-args"),
+        ).toBeTruthy();
+
+        // Escape in narrow inspector also returns to list
+        await act(async () => {
+          preservedRow.click();
+          await flush();
+        });
+        expect(
+          container.querySelector('[data-testid="session-inspector"]'),
+        ).toBeTruthy();
+        await act(async () => {
+          window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+          await flush();
+        });
+        expect(container.querySelector(".sessions-list-pane")).toBeTruthy();
+
+        await act(async () => {
+          root2.unmount();
+          await flush();
+        });
+      } finally {
+        if (originalMatchMedia) {
+          Object.defineProperty(window, "matchMedia", originalMatchMedia);
+        } else {
+          delete (window as { matchMedia?: unknown }).matchMedia;
+        }
         container.remove();
       }
     });

@@ -976,7 +976,11 @@ describe(
               offset: 0,
             },
           ],
+          ["console_runs", { scope: "all" }],
           ["console_runs", { scope: "active" }],
+          ["console_runs", { scope: "attention" }],
+          ["console_runs", { scope: "history" }],
+          ["console_runs", {}],
           ["console_session", { sessionId: "s1" }],
           ["console_connections", {}],
           ["console_storage", {}],
@@ -1011,6 +1015,24 @@ describe(
         }
 
         // Cover unnamed profile, truncated ls, and hasMore search text summaries
+        // TC-05: console_runs rejects invalid scope and forwards omitted scope as "active"
+        expect(port.query).toHaveBeenCalledWith(
+          expect.objectContaining({ kind: "runs", scope: "all" }),
+          expect.anything(),
+        );
+        expect(port.query).toHaveBeenCalledWith(
+          expect.objectContaining({ kind: "runs", scope: "active" }),
+          expect.anything(),
+        );
+        const invalidRuns = await mcpRequest(
+          "tools/call",
+          { name: "console_runs", arguments: { scope: "invalid" } },
+          rpcId++,
+        );
+        expect(
+          Boolean(invalidRuns.error) || invalidRuns.result?.isError === true,
+        ).toBe(true);
+
         vi.mocked(port.query).mockResolvedValueOnce({
           snapshotVersion: 2,
           sampledAt: "2026-12-08T01:00:00.000Z",

@@ -14,7 +14,8 @@ import { HostError, object } from "./host-error.js";
 import { protectedPath, secureNew } from "./identity.js";
 import { isProcessAlive } from "./process-kill.js";
 import { type DaemonStatusSnapshot } from "./daemon-ui.js";
-import { PREVIEW_THUMBNAIL_ROUTE_PREFIX } from "./daemon-preview-assets.js";
+
+const PREVIEW_THUMBNAIL_ROUTE_PREFIX = "/ui/preview/thumbnail/" as const;
 import {
   privateDirectory,
   readPrivate,

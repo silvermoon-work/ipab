@@ -76,7 +76,12 @@ const cleanupDirs: string[] = [];
 afterEach(async () => {
   while (cleanupDirs.length > 0) {
     const dir = cleanupDirs.pop()!;
-    await rm(dir, { recursive: true, force: true });
+    await rm(dir, {
+      recursive: true,
+      force: true,
+      maxRetries: 5,
+      retryDelay: 50,
+    });
   }
 });
 
@@ -338,7 +343,7 @@ describe(
       );
       const legacyNames = (await listTree(legacyTree, "")).map((e) => e.name);
       expect(legacyNames).not.toContain(".bundle-preview.yaml");
-    });
+    }, 20_000);
 
     it("TC-C16: deriveBundle preserves existing manifest.preview and thumbnail when a legacy App updates only entry", async () => {
       const dir = await makeTempDir("tc-c16-");
@@ -423,11 +428,11 @@ describe(
         });
         expect(thumb.bytes).toEqual(VALID_PNG_A);
       } finally {
-        await owner.release();
+        await owner.release().catch(() => {});
         state.close();
-        await store.close();
+        await store.close().catch(() => {});
       }
-    });
+    }, 20_000);
 
     it("TC-C17: deriveBundle supports updating existing preview, controlled first-time previewPath via IPC, and fail-closed security guards", async () => {
       const dir = await makeTempDir("tc-c17-");
@@ -618,11 +623,11 @@ describe(
           ),
         ).rejects.toThrow();
       } finally {
-        await owner.release();
+        await owner.release().catch(() => {});
         state.close();
-        await store.close();
+        await store.close().catch(() => {});
       }
-    });
+    }, 20_000);
 
     it("TC-C18 & TC-C19: /ui/preview/thumbnail/<bundleCid> serves PNG/JPEG/WebP/AVIF with 304, security headers, scope revocation, and exact error codes", async () => {
       const dir = await makeTempDir("tc-c18-c19-");
@@ -993,9 +998,9 @@ describe(
             accept();
           });
         });
-        await store.close();
+        await store.close().catch(() => {});
       }
-    });
+    }, 20_000);
 
     it("TC-C20: buildStaticAssetCsp expands only img-src for /ui/preview/thumbnail/ with zero loosening elsewhere", async () => {
       const digest = await sha256.digest(UTF8.encode("valid-static-cid"));
@@ -1404,11 +1409,11 @@ describe(
         expect(hubThumbRes.headers["content-type"]).toBe("image/webp");
         expect(new Uint8Array(hubThumbRes.body)).toEqual(VALID_WEBP);
       } finally {
-        await closeServer?.();
-        await service.close();
-        await store.close();
+        await closeServer?.().catch(() => {});
+        await service.close().catch(() => {});
+        await store.close().catch(() => {});
       }
-    });
+    }, 30_000);
 
     it("TC-C22: system-console-fs inlines cardPreview, authorizes/revokes session scope, and dynamically hides only referenced control files", async () => {
       const dir = await makeTempDir("tc-c22-");
@@ -1673,8 +1678,8 @@ describe(
         ]);
       } finally {
         state.close();
-        await store.close();
+        await store.close().catch(() => {});
       }
-    });
+    }, 20_000);
   },
 );

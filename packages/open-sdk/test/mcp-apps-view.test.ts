@@ -1665,5 +1665,138 @@ describe(
       expect(rt.current.meta.status).toBe("closed");
       handle.dispose();
     });
+
+    it("deduplicates unchanged fallback polls and notifies subscribers only when polled state changes", async () => {
+      vi.useFakeTimers();
+      let handle: { dispose(): void } | undefined;
+      try {
+        interface PollModel {
+          readonly title: string;
+        }
+        let serverState: OpenSessionViewState<PollModel> = {
+          model: { title: "v0" },
+          meta: {
+            revision: 0,
+            confirmedCid: "cid-0",
+            dirty: false,
+            readOnly: false,
+            status: "open",
+            target: {
+              uri: "ipab://local/notes/poll.note",
+              writable: true,
+              baseCid: "cid-0",
+            },
+            pendingDraft: null,
+          },
+        };
+        let stateCallCount = 0;
+
+        function respondFromHost(data: unknown) {
+          domGlobals.window.dispatchEvent(
+            new domGlobals.MessageEvent("message", {
+              data,
+              source: domGlobals.window.parent,
+            }),
+          );
+        }
+
+        vi.spyOn(domGlobals.window.parent, "postMessage").mockImplementation(
+          (rawMessage: unknown) => {
+            const msg = rawMessage as Record<string, unknown>;
+            const id = msg["id"];
+            const method = msg["method"];
+            if (method === "ui/initialize") {
+              queueMicrotask(() => {
+                respondFromHost({
+                  jsonrpc: "2.0",
+                  id,
+                  result: { hostContext: {}, hostCapabilities: {} },
+                });
+              });
+              return;
+            }
+            if (method === "tools/call") {
+              const params = msg["params"] as { name: string };
+              if (params.name === "session_state") {
+                stateCallCount += 1;
+                queueMicrotask(() => {
+                  respondFromHost({
+                    jsonrpc: "2.0",
+                    id,
+                    result: { content: [], structuredContent: serverState },
+                  });
+                });
+              }
+            }
+          },
+        );
+
+        let rt!: EditorViewRuntime<PollModel>;
+        const listener = vi.fn();
+        handle = await bootEditorView<PollModel>({
+          appInfo: { name: "poll-view", version: "1.0.0" },
+          container: { textContent: "" },
+          fallbackPollIntervalMs: 1_000,
+          mount: (_el, runtime) => {
+            rt = runtime;
+            return runtime.subscribe(listener);
+          },
+        });
+        expect(stateCallCount).toBe(1);
+        expect(listener).not.toHaveBeenCalled();
+
+        // Unchanged fallback polls must not notify subscribers
+        await vi.advanceTimersByTimeAsync(1_000);
+        expect(stateCallCount).toBe(2);
+        expect(listener).not.toHaveBeenCalled();
+
+        await vi.advanceTimersByTimeAsync(1_000);
+        expect(stateCallCount).toBe(3);
+        expect(listener).not.toHaveBeenCalled();
+
+        // Changed revision on fallback poll notifies subscribers and updates current
+        serverState = {
+          model: { title: "v1" },
+          meta: {
+            ...serverState.meta,
+            revision: 1,
+            dirty: true,
+          },
+        };
+        await vi.advanceTimersByTimeAsync(1_000);
+        expect(stateCallCount).toBe(4);
+        expect(listener).toHaveBeenCalledTimes(1);
+        expect(rt.current.model.title).toBe("v1");
+        expect(rt.current.meta.revision).toBe(1);
+
+        // Subsequent unchanged poll after change is deduplicated again
+        await vi.advanceTimersByTimeAsync(1_000);
+        expect(stateCallCount).toBe(5);
+        expect(listener).toHaveBeenCalledTimes(1);
+
+        // Same-revision metadata change on fallback poll notifies subscribers
+        serverState = {
+          model: { title: "v1" },
+          meta: {
+            ...serverState.meta,
+            confirmedCid: "cid-1",
+            dirty: false,
+            target: {
+              uri: "ipab://local/notes/poll.note",
+              writable: true,
+              baseCid: "cid-1",
+            },
+          },
+        };
+        await vi.advanceTimersByTimeAsync(1_000);
+        expect(stateCallCount).toBe(6);
+        expect(listener).toHaveBeenCalledTimes(2);
+        expect(rt.current.meta.confirmedCid).toBe("cid-1");
+        expect(rt.current.meta.dirty).toBe(false);
+      } finally {
+        handle?.dispose();
+        vi.useRealTimers();
+      }
+    });
   },
 );

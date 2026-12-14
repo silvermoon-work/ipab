@@ -11,6 +11,12 @@ import {
   type SessionStateEvent,
   type SessionStatus,
 } from "./daemon-session-registry.js";
+import type { ReadBundleThumbnailOptions } from "@ipab/bundle";
+import {
+  handlePreviewThumbnailRequest,
+  PREVIEW_THUMBNAIL_ROUTE_PREFIX,
+  type PreviewThumbnailRegistry,
+} from "./daemon-preview-assets.js";
 import {
   handleStaticAssetRequest,
   STATIC_ASSET_ROUTE_PREFIX,
@@ -25,6 +31,8 @@ export interface DaemonBrowserHostOptions {
   readonly getPort?: () => number | null;
   readonly maxRpcBodyBytes?: number;
   readonly maxStaticAssetBytes?: number;
+  readonly previewRegistry?: PreviewThumbnailRegistry;
+  readonly resolvePreviewCid?: ReadBundleThumbnailOptions["resolveCid"];
 }
 
 export interface BrowserHostPageParams {
@@ -1212,6 +1220,17 @@ export function createDaemonBrowserHostHandler(
       return await handleStaticAssetRequest(request, response, registry, {
         getPort: options.getPort,
         maxBytes: options.maxStaticAssetBytes,
+      });
+    }
+    if (
+      rawPathname.startsWith(PREVIEW_THUMBNAIL_ROUTE_PREFIX) &&
+      options.previewRegistry &&
+      options.resolvePreviewCid
+    ) {
+      return await handlePreviewThumbnailRequest(request, response, {
+        registry: options.previewRegistry,
+        resolveCid: options.resolvePreviewCid,
+        getPort: options.getPort,
       });
     }
     const parsedUrl = new URL(rawUrl, "http://127.0.0.1");

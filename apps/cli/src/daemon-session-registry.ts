@@ -677,6 +677,10 @@ export interface SessionRegistryOptions {
   readonly getDaemonPort?: () => number | null;
   readonly openBrowserUrl?: (url: string) => void;
   readonly getRunRecord?: (runId: string) => RunRecord | undefined;
+  readonly onSessionScopeReleased?: (
+    sessionId: string,
+    runId: string | null,
+  ) => void;
 }
 
 export class SessionRegistryError extends HostError {
@@ -2003,6 +2007,8 @@ export class SessionRegistry {
   private readonly openBrowserUrlFn: ((url: string) => void) | undefined;
   private readonly getRunRecord:
     ((runId: string) => RunRecord | undefined) | undefined;
+  private readonly onSessionScopeReleased:
+    ((sessionId: string, runId: string | null) => void) | undefined;
   private shuttingDown = false;
 
   private readonly sessions = new Map<string, InternalSession>();
@@ -2047,6 +2053,7 @@ export class SessionRegistry {
     this.onDiagnostic = options.onDiagnostic ?? (() => {});
     this.getDaemonPort = options.getDaemonPort;
     this.openBrowserUrlFn = options.openBrowserUrl;
+    this.onSessionScopeReleased = options.onSessionScopeReleased;
   }
 
   /** Restore observations without inferring an App crash from lost control. */
@@ -2364,7 +2371,12 @@ export class SessionRegistry {
     if (isSessionTerminal(status)) {
       session.owned = false;
       this.resetSessionAssetBundles(session);
+      this.releaseSessionScope(session);
     }
+  }
+
+  private releaseSessionScope(session: InternalSession): void {
+    this.onSessionScopeReleased?.(session.sessionId, session.runId);
   }
 
   private clearIdleTimer(session: InternalSession): void {
@@ -3894,6 +3906,7 @@ export class SessionRegistry {
           })
           .catch(() => {});
       }
+      this.releaseSessionScope(session);
       this.sessions.delete(sessionId);
       await this.persist();
       throw cause;
@@ -4863,6 +4876,7 @@ export class SessionRegistry {
       session.saved = false;
       session.outputCid = null;
       session.updatedAt = new Date().toISOString();
+      this.releaseSessionScope(session);
       await this.persist();
       this.emitSessionState(session);
       return {
@@ -5270,6 +5284,7 @@ export class SessionRegistry {
         session.outputCid = finalOutputCid;
         session.published = published;
         session.updatedAt = new Date().toISOString();
+        this.releaseSessionScope(session);
         await this.persist();
         this.emitSessionState(session);
 
@@ -5363,6 +5378,7 @@ export class SessionRegistry {
       session.saved = false;
       session.outputCid = null;
       session.updatedAt = new Date().toISOString();
+      this.releaseSessionScope(session);
       await this.persist();
       return {
         sessionId: session.sessionId,
@@ -5652,6 +5668,7 @@ export class SessionRegistry {
       session.saved = false;
       session.outputCid = committedCid;
       session.updatedAt = new Date().toISOString();
+      this.releaseSessionScope(session);
       await this.persist();
       return {
         sessionId: session.sessionId,
@@ -5888,6 +5905,7 @@ export class SessionRegistry {
     }
     const runId = session.runId;
     this.clearIdleTimer(session);
+    this.releaseSessionScope(session);
     this.sessions.delete(sessionId);
     await this.persist();
     return { removed: true, runId };
@@ -5898,6 +5916,7 @@ export class SessionRegistry {
     const dirtyToSuspend: InternalSession[] = [];
     for (const session of this.sessions.values()) {
       this.clearIdleTimer(session);
+      this.releaseSessionScope(session);
       if (!isSessionTerminal(session.status) && session.managedApp) {
         if (
           session.origin === "daemon" &&

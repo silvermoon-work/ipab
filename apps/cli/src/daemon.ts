@@ -14,6 +14,7 @@ import { HostError, object } from "./host-error.js";
 import { protectedPath, secureNew } from "./identity.js";
 import { isProcessAlive } from "./process-kill.js";
 import { type DaemonStatusSnapshot } from "./daemon-ui.js";
+import { PREVIEW_THUMBNAIL_ROUTE_PREFIX } from "./daemon-preview-assets.js";
 import {
   privateDirectory,
   readPrivate,
@@ -73,6 +74,7 @@ export interface ServeDaemonOptions {
   apiHandler?: DaemonApiHandler;
   mcpHandler?: DaemonApiHandler;
   browserHostHandler?: DaemonApiHandler;
+  previewAssetsHandler?: DaemonApiHandler;
   onShutdown?: () => void;
   hasActiveWork?: () => boolean;
   env?: NodeJS.ProcessEnv;
@@ -438,8 +440,15 @@ export async function serveDaemon(
       return;
     }
 
-    if (pathname.startsWith("/ui/sessions/") || pathname.startsWith("/ui/r/")) {
-      if (!options.browserHostHandler) {
+    if (
+      pathname.startsWith("/ui/sessions/") ||
+      pathname.startsWith("/ui/r/") ||
+      pathname.startsWith(PREVIEW_THUMBNAIL_ROUTE_PREFIX)
+    ) {
+      const handler = pathname.startsWith(PREVIEW_THUMBNAIL_ROUTE_PREFIX)
+        ? (options.previewAssetsHandler ?? options.browserHostHandler)
+        : options.browserHostHandler;
+      if (!handler) {
         response
           .writeHead(404, {
             "content-type": "text/plain; charset=utf-8",
@@ -451,7 +460,7 @@ export async function serveDaemon(
       }
 
       void Promise.resolve()
-        .then(() => options.browserHostHandler!(request, response))
+        .then(() => handler(request, response))
         .then((handled) => {
           if (!handled && !response.headersSent) {
             response

@@ -532,12 +532,19 @@ export class ContextHandler {
       const data = object(args, "Bundle derivation request");
       if (typeof data.inputCid !== "string")
         throw new HostError("Bundle derivation requires an exact input CID.");
+      if (
+        data.previewPath !== undefined &&
+        typeof data.previewPath !== "string"
+      )
+        throw new HostError("Bundle derivation previewPath must be a string.");
       const derived = await deriveBundle(
         data.inputCid,
         data.replacements,
         this.store,
         this.owner,
-        signal,
+        data.previewPath !== undefined
+          ? { signal, previewPath: data.previewPath }
+          : signal,
       );
       this.onDerivedBundle?.(derived);
       return derived;

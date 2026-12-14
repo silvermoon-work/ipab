@@ -1268,7 +1268,9 @@ describe(
           `script-src 'unsafe-inline' 'wasm-unsafe-eval' ${expectedScope};`,
         );
         expect(csp).toContain(`style-src 'unsafe-inline' ${expectedScope};`);
-        expect(csp).toContain(`img-src data: blob: ${expectedScope};`);
+        expect(csp).toContain(
+          `img-src data: blob: ${expectedScope} http://127.0.0.1:${String(port)}/ui/preview/thumbnail/;`,
+        );
         expect(csp).toContain(`font-src data: ${expectedScope};`);
         expect(csp).toContain(`media-src data: blob: ${expectedScope};`);
         expect(csp).toContain(`worker-src blob: ${expectedScope};`);
@@ -2117,7 +2119,7 @@ describe(
         `style-src 'unsafe-inline' ${expectedLocalhostScope};`,
       );
       expect(localhostCsp).toContain(
-        `img-src data: blob: ${expectedLocalhostScope};`,
+        `img-src data: blob: ${expectedLocalhostScope} http://localhost:4321/ui/preview/thumbnail/;`,
       );
       expect(localhostCsp).toContain(
         `font-src data: ${expectedLocalhostScope};`,

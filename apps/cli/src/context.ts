@@ -113,7 +113,7 @@ export interface AppContext
   deriveBundle(
     inputCid: string,
     replacements: Readonly<Record<string, Uint8Array>>,
-    options?: { signal?: AbortSignal },
+    options?: { signal?: AbortSignal; previewPath?: string },
   ): Promise<string>;
   /** Select an existing valid Bundle; only a successful process exit commits it. */
   submitBundleResult(
@@ -1082,7 +1082,13 @@ export function createContext(port: Port): {
     async deriveBundle(inputCid, replacements, options = {}) {
       const result = await rpc(
         "deriveBundle",
-        { inputCid, replacements },
+        {
+          inputCid,
+          replacements,
+          ...(options.previewPath !== undefined
+            ? { previewPath: options.previewPath }
+            : {}),
+        },
         options.signal,
       );
       if (typeof result !== "string" || !result)

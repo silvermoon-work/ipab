@@ -3,6 +3,7 @@ import { CID } from "multiformats/cid";
 import type { SessionRegistry } from "./daemon-session-registry.js";
 
 export const STATIC_ASSET_ROUTE_PREFIX = "/ui/r/" as const;
+const PREVIEW_THUMBNAIL_CSP_PREFIX = "/ui/preview/thumbnail/" as const;
 export const DEFAULT_APP_ASSET_ROOT = "resources/mcp" as const;
 export const DEFAULT_MAX_STATIC_ASSET_BYTES = 64 * 1024 * 1024;
 
@@ -109,6 +110,7 @@ export function buildStaticAssetCsp(
     port > 0 &&
     port <= 65535;
   let scopedSource = "'none'";
+  let imgSources = `data: blob: 'none'`;
   if (hasValidPort && safeCid !== null) {
     const normalizedHost = hostHeader?.toLowerCase() ?? "";
     const origin =
@@ -116,12 +118,13 @@ export function buildStaticAssetCsp(
         ? `http://localhost:${String(port)}`
         : `http://127.0.0.1:${String(port)}`;
     scopedSource = `${origin}${STATIC_ASSET_ROUTE_PREFIX}${safeCid}/`;
+    imgSources = `data: blob: ${scopedSource} ${origin}${PREVIEW_THUMBNAIL_CSP_PREFIX}`;
   }
   return (
     `default-src 'none'; ` +
     `script-src 'unsafe-inline' 'wasm-unsafe-eval' ${scopedSource}; ` +
     `style-src 'unsafe-inline' ${scopedSource}; ` +
-    `img-src data: blob: ${scopedSource}; ` +
+    `img-src ${imgSources}; ` +
     `font-src data: ${scopedSource}; ` +
     `media-src data: blob: ${scopedSource}; ` +
     `worker-src blob: ${scopedSource}; ` +
@@ -133,7 +136,7 @@ export function buildStaticAssetCsp(
   );
 }
 
-function allowedLoopbackHost(
+export function allowedLoopbackHost(
   host: string | undefined,
   port: number | undefined,
 ): boolean {

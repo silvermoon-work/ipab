@@ -1030,6 +1030,11 @@ export async function swarmDaemon(
           mcpHandler: createDaemonMcpHandler(daemonMcpServer),
           browserHostHandler: createDaemonBrowserHostHandler(
             daemonService.sessionRegistry,
+            {
+              previewRegistry: daemonService.previewThumbnailRegistry,
+              resolvePreviewCid: (cid, opts) =>
+                daemonService.resolvePreviewCid(cid, opts),
+            },
           ),
           onShutdown: () => {
             shutdownController.abort(

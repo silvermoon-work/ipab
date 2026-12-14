@@ -106,6 +106,25 @@ const view = await connectMcpAppView({
 
 const result = await view.callTool("greet", { name: "IPAB" });
 await view.updateModelContext({
-  content: [{ type: "text", text: JSON.stringify(result.structuredContent) }],
+  content: [{ type: "text", text: "Greeting result for IPAB" }],
+  structuredContent: result.structuredContent,
 });
 ```
+
+#### Model Context Single-Bubble Markdown Collapse
+
+`updateModelContext` and `scheduleModelContext` automatically collapse `content`
+and `structuredContent` into a single `{ type: "text", text }` Markdown block on
+the `ui/update-model-context` wire payload and omit wire `structuredContent` (so
+hosts like VS Code render one concise attachment bubble instead of an extra
+`UI Data` bubble):
+
+- Non-empty `content` text items are preserved verbatim (without `trim()` or
+  heading prefixes) and joined with `"\n\n"`; strictly empty `""` items are
+  omitted.
+- When `structuredContent` is provided (including `{}`), it is formatted with
+  `JSON.stringify(structuredContent, null, 2)` inside a CommonMark fenced `json`
+  code block whose backtick fence length dynamically expands to avoid premature
+  closure, separated from any preceding text by `"\n\n"`.
+- Passing `null`, `{}`, `{ content: [] }`, or only empty text items sends the
+  clear payload `{ content: [] }` without deduplication suppression.

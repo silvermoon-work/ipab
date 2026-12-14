@@ -1012,15 +1012,23 @@ describe(
         return map;
       };
 
-      for (const [hostHeader, origin] of [
-        ["127.0.0.1:43210", "http://127.0.0.1:43210"],
-        ["localhost:43210", "http://localhost:43210"],
+      for (const [hostHeader, origin, expectedImgPreviewSources] of [
+        [
+          "127.0.0.1:43210",
+          "http://127.0.0.1:43210",
+          "http://127.0.0.1:43210/ui/preview/thumbnail/",
+        ],
+        [
+          "localhost:43210",
+          "http://localhost:43210",
+          "http://localhost:43210/ui/preview/thumbnail/ http://127.0.0.1:43210/ui/preview/thumbnail/",
+        ],
       ] as const) {
         const csp = buildStaticAssetCsp(43210, hostHeader, validCid);
         const directives = parseDirectives(csp);
         const scoped = `${origin}/ui/r/${validCid}/`;
         expect(directives.get("img-src")).toBe(
-          `data: blob: ${scoped} ${origin}/ui/preview/thumbnail/`,
+          `data: blob: ${scoped} ${expectedImgPreviewSources}`,
         );
         expect(directives.get("default-src")).toBe("'none'");
         expect(directives.get("script-src")).toBe(
@@ -1331,6 +1339,70 @@ describe(
         expect(JSON.stringify(lru.get(insertedCids[512]!))).not.toContain(
           "Uint8Array",
         );
+        // 5. Remote Hub Swarm hub-cache fallback: bundle stored ONLY in <stateDir>/hub-cache
+        // (absent from local store) still resolves via POST /v1/bundles/card-previews,
+        // resolvePreviewCid, and GET /ui/preview/thumbnail/<bundleCid>.
+        const hubCacheStore = new IpfsStore({
+          dataDir: service.hubManager.cacheDir,
+        });
+        let hubBundleCid = "";
+        try {
+          hubBundleCid = (
+            await putUnixfsFiles(hubCacheStore, {
+              ".bundle.yaml":
+                'title: "Hub Card"\ndescription: "From hub cache"\nentry: "doc.json"\ntype: ".bundle-type.yaml"\npreview: ".bundle-preview.yaml"\n',
+              ".bundle-type.yaml": "contentType: application/json\n",
+              "doc.json": '{"hub":true}',
+              ".bundle-preview.yaml":
+                'title: "Hub Preview"\nthumbnail:\n  path: assets/hub.webp\n  alt: "Hub"\n',
+              "assets/hub.webp": VALID_WEBP,
+            })
+          ).toString();
+        } finally {
+          await hubCacheStore.close();
+        }
+        await expect(store.block.get(hubBundleCid)).rejects.toThrow();
+
+        const hubBatchRes = await sendRawHttp({
+          port,
+          method: "POST",
+          path: "/v1/bundles/card-previews",
+          headers: {
+            host: `127.0.0.1:${String(port)}`,
+            authorization: `Bearer ${token}`,
+            "content-type": "application/json",
+          },
+          body: JSON.stringify({ targets: [`ipfs://${hubBundleCid}`] }),
+        });
+        expect(hubBatchRes.status).toBe(200);
+        const hubBatch = JSON.parse(hubBatchRes.body.toString("utf8")) as {
+          items: Array<{
+            ok: boolean;
+            cid: string;
+            cardPreview: {
+              title: string;
+              source: string;
+              thumbnail: { url: string; mimeType: string } | null;
+            };
+          }>;
+        };
+        expect(hubBatch.items[0]!.ok).toBe(true);
+        expect(hubBatch.items[0]!.cardPreview.title).toBe("Hub Preview");
+        expect(hubBatch.items[0]!.cardPreview.thumbnail?.mimeType).toBe(
+          "image/webp",
+        );
+        const hubThumbUrl = new URL(
+          hubBatch.items[0]!.cardPreview.thumbnail!.url,
+        );
+        const hubThumbRes = await sendRawHttp({
+          port,
+          method: "GET",
+          path: hubThumbUrl.pathname,
+          headers: { host: `127.0.0.1:${String(port)}` },
+        });
+        expect(hubThumbRes.status).toBe(200);
+        expect(hubThumbRes.headers["content-type"]).toBe("image/webp");
+        expect(new Uint8Array(hubThumbRes.body)).toEqual(VALID_WEBP);
       } finally {
         await closeServer?.();
         await service.close();

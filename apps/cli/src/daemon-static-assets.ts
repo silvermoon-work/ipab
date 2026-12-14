@@ -113,12 +113,15 @@ export function buildStaticAssetCsp(
   let imgSources = `data: blob: 'none'`;
   if (hasValidPort && safeCid !== null) {
     const normalizedHost = hostHeader?.toLowerCase() ?? "";
-    const origin =
-      normalizedHost === `localhost:${String(port)}`
-        ? `http://localhost:${String(port)}`
-        : `http://127.0.0.1:${String(port)}`;
+    const isLocalhost = normalizedHost === `localhost:${String(port)}`;
+    const origin = isLocalhost
+      ? `http://localhost:${String(port)}`
+      : `http://127.0.0.1:${String(port)}`;
     scopedSource = `${origin}${STATIC_ASSET_ROUTE_PREFIX}${safeCid}/`;
-    imgSources = `data: blob: ${scopedSource} ${origin}${PREVIEW_THUMBNAIL_CSP_PREFIX}`;
+    const previewSources = isLocalhost
+      ? `${origin}${PREVIEW_THUMBNAIL_CSP_PREFIX} http://127.0.0.1:${String(port)}${PREVIEW_THUMBNAIL_CSP_PREFIX}`
+      : `${origin}${PREVIEW_THUMBNAIL_CSP_PREFIX}`;
+    imgSources = `data: blob: ${scopedSource} ${previewSources}`;
   }
   return (
     `default-src 'none'; ` +

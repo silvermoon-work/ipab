@@ -862,6 +862,7 @@ export class DaemonService {
   private sharedStore: IpfsStore | undefined;
   private storeInit: Promise<IpfsStore> | undefined;
   private builtinBaseStore: IpfsStore | undefined;
+  private hubCacheStore: IpfsStore | undefined;
   private readonly ownsState: boolean;
   private readonly ownsStore: boolean;
   private readonly customFetch: typeof fetch | undefined;
@@ -1135,7 +1136,50 @@ export class DaemonService {
     cid: CID,
     options?: { signal?: AbortSignal },
   ): Promise<Uint8Array> {
-    return this.resolveCidWithBuiltins(cid, options);
+    return this.resolveCidForPreview(cid, options);
+  }
+
+  private async readHubCacheBlock(
+    cid: CID,
+    options?: { signal?: AbortSignal },
+  ): Promise<Uint8Array | null> {
+    options?.signal?.throwIfAborted();
+    if (!this.hubCacheStore) {
+      try {
+        const stat = await lstat(this.hubManager.cacheDir);
+        if (!stat.isDirectory()) return null;
+      } catch (cause) {
+        if (nodeError(cause, "ENOENT")) return null;
+        return null;
+      }
+      this.hubCacheStore = new IpfsStore({ dataDir: this.hubManager.cacheDir });
+    }
+    try {
+      return await this.hubCacheStore.block.get(cid.toV1().toString(), options);
+    } catch {
+      options?.signal?.throwIfAborted();
+      return null;
+    }
+  }
+
+  private async resolveCidForPreview(
+    cid: CID,
+    options?: { signal?: AbortSignal },
+  ): Promise<Uint8Array> {
+    options?.signal?.throwIfAborted();
+    const builtin = this.builtins.blocks.get(cid.toV1().toString());
+    if (builtin) return builtin.slice();
+    let localError: unknown;
+    try {
+      const activeStore = await this.getStore();
+      return await activeStore.block.get(cid.toString(), options);
+    } catch (cause) {
+      options?.signal?.throwIfAborted();
+      localError = cause;
+    }
+    const cached = await this.readHubCacheBlock(cid, options);
+    if (cached !== null) return cached;
+    throw localError;
   }
 
   private daemonLoopbackOrigin(): string | undefined {
@@ -1188,10 +1232,28 @@ export class DaemonService {
     cid: string,
     signal?: AbortSignal,
     scopeId: string = DAEMON_API_PREVIEW_SCOPE_ID,
+    hubEntry?: HubSwarmEntry,
   ): Promise<DaemonCardPreview> {
     const parsed = CID.parse(cid).toV1();
+    if (hubEntry) {
+      try {
+        const preview = await this.hubManager.withVerifiedFsStore(
+          hubEntry,
+          signal,
+          ({ store }) =>
+            this.cardPreviewCache.getOrRead(parsed, {
+              resolveCid: (key, opts) =>
+                store.block.get(key.toV1().toString(), opts),
+              ...(signal ? { signal } : {}),
+            }),
+        );
+        return this.formatDaemonCardPreview(preview, scopeId);
+      } catch {
+        signal?.throwIfAborted();
+      }
+    }
     const preview = await this.cardPreviewCache.getOrRead(parsed, {
-      resolveCid: (key, opts) => this.resolveCidWithBuiltins(key, opts),
+      resolveCid: (key, opts) => this.resolveCidForPreview(key, opts),
       ...(signal ? { signal } : {}),
     });
     return this.formatDaemonCardPreview(preview, scopeId);
@@ -1216,6 +1278,11 @@ export class DaemonService {
       );
     }
     try {
+      if (this.hubCacheStore) {
+        const hubStore = this.hubCacheStore;
+        this.hubCacheStore = undefined;
+        await hubStore.close().catch(() => {});
+      }
       if (!this.ownsStore && this.builtinBaseStore)
         await this.sharedStore?.close();
       if (this.ownsStore) {
@@ -2891,11 +2958,11 @@ export class DaemonService {
     target: string,
     swarm: string | undefined,
     diagnostic: (text: string, progress?: boolean) => void,
-  ): Promise<CID> {
+  ): Promise<{ readonly cid: CID; readonly hubEntry?: HubSwarmEntry }> {
     const trimmed = target.trim();
     const bareCid = tryParseCid(trimmed);
     if (bareCid) {
-      return CID.parse(bareCid).toV1();
+      return { cid: CID.parse(bareCid).toV1() };
     }
     if (/^ipfs:\/\//i.test(trimmed)) {
       const rest = trimmed.slice("ipfs://".length);
@@ -2909,7 +2976,7 @@ export class DaemonService {
             "validation",
           );
         }
-        return CID.parse(directCid).toV1();
+        return { cid: CID.parse(directCid).toV1() };
       }
       const stat = (await this.handleSwarmFsStat(
         { target: trimmed },
@@ -2923,18 +2990,27 @@ export class DaemonService {
           "execution",
         );
       }
-      return CID.parse(stat.cid).toV1();
+      return { cid: CID.parse(stat.cid).toV1() };
     }
     const defaultSwarm = this.defaultSwarmForMcpTarget(trimmed, swarm, true);
+    const statBody: Record<string, unknown> = {
+      target: trimmed,
+      ...(swarm !== undefined
+        ? { swarm }
+        : defaultSwarm !== undefined
+          ? { swarm: defaultSwarm }
+          : {}),
+    };
+    const resolved = await this.resolveFsReadRequest(statBody, {
+      allowTrailingSlash: true,
+      allowEmpty: true,
+    });
+    const hubEntry =
+      resolved.mode === "swarm" && resolved.target.kind === "hub"
+        ? resolved.target.entry
+        : undefined;
     const stat = (await this.handleSwarmFsStat(
-      {
-        target: trimmed,
-        ...(swarm !== undefined
-          ? { swarm }
-          : defaultSwarm !== undefined
-            ? { swarm: defaultSwarm }
-            : {}),
-      },
+      statBody,
       diagnostic,
     )) as SwarmFsStatResult;
     if (typeof stat.cid !== "string" || !stat.cid) {
@@ -2945,7 +3021,10 @@ export class DaemonService {
         "execution",
       );
     }
-    return CID.parse(stat.cid).toV1();
+    return {
+      cid: CID.parse(stat.cid).toV1(),
+      ...(hubEntry !== undefined ? { hubEntry } : {}),
+    };
   }
 
   private async handleBundleCardPreviews(
@@ -2979,25 +3058,39 @@ export class DaemonService {
     const swarm = optionalString(body, "swarm");
 
     const resolvedEntries: Array<
-      | { readonly ok: true; readonly target: string; readonly cid: CID }
+      | {
+          readonly ok: true;
+          readonly target: string;
+          readonly cid: CID;
+          readonly hubEntry?: HubSwarmEntry;
+        }
       | {
           readonly ok: false;
           readonly target: string;
           readonly error: { readonly code: string; readonly message: string };
         }
     > = [];
-    const cidsToRead: CID[] = [];
+    const localCidsToRead: CID[] = [];
 
     for (const target of targets) {
       signal.throwIfAborted();
       try {
-        const cid = await this.resolveCardPreviewTargetCid(
+        const resolved = await this.resolveCardPreviewTargetCid(
           target,
           swarm,
           diagnostic,
         );
-        resolvedEntries.push({ ok: true, target, cid });
-        cidsToRead.push(cid);
+        resolvedEntries.push({
+          ok: true,
+          target,
+          cid: resolved.cid,
+          ...(resolved.hubEntry !== undefined
+            ? { hubEntry: resolved.hubEntry }
+            : {}),
+        });
+        if (resolved.hubEntry === undefined) {
+          localCidsToRead.push(resolved.cid);
+        }
       } catch (cause) {
         signal.throwIfAborted();
         const code =
@@ -3013,9 +3106,9 @@ export class DaemonService {
     }
 
     const batchResults =
-      cidsToRead.length > 0
-        ? await this.cardPreviewCache.getOrReadBatch(cidsToRead, {
-            resolveCid: (key, opts) => this.resolveCidWithBuiltins(key, opts),
+      localCidsToRead.length > 0
+        ? await this.cardPreviewCache.getOrReadBatch(localCidsToRead, {
+            resolveCid: (key, opts) => this.resolveCidForPreview(key, opts),
             signal,
           })
         : [];
@@ -3031,6 +3124,36 @@ export class DaemonService {
           cardPreview: null,
           error: entry.error,
         });
+        continue;
+      }
+      if (entry.hubEntry !== undefined) {
+        try {
+          const cardPreview = await this.readDaemonCardPreview(
+            entry.cid.toString(),
+            signal,
+            DAEMON_API_PREVIEW_SCOPE_ID,
+            entry.hubEntry,
+          );
+          items.push({
+            target: entry.target,
+            ok: true,
+            cid: entry.cid.toString(),
+            cardPreview,
+          });
+        } catch (cause) {
+          signal.throwIfAborted();
+          const code =
+            cause instanceof HostError || cause instanceof ContentBundleError
+              ? cause.code
+              : "CONTENT_UNAVAILABLE";
+          items.push({
+            target: entry.target,
+            ok: false,
+            cid: entry.cid.toString(),
+            cardPreview: null,
+            error: { code, message: message(cause) },
+          });
+        }
         continue;
       }
       const result = batchResults[batchIndex++]!;
@@ -8269,7 +8392,18 @@ export class DaemonService {
           typeof result.cid === "string"
         ) {
           try {
-            cardPreview = await this.readDaemonCardPreview(result.cid);
+            const hubEntry =
+              typeof result.swarm === "string" &&
+              result.swarm.length > 0 &&
+              !isLocalSwarm(result.swarm)
+                ? await this.hubManager.resolve(result.swarm)
+                : undefined;
+            cardPreview = await this.readDaemonCardPreview(
+              result.cid,
+              undefined,
+              DAEMON_API_PREVIEW_SCOPE_ID,
+              hubEntry,
+            );
             schemaCid = cardPreview.schemaCid;
           } catch {
             try {

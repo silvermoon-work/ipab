@@ -198,8 +198,16 @@ export function createHostStorage(context: OpenHostContext): OpenStorage {
       const typeCid = (await encodeSchema(type)).cid.toString();
       return { cid, manifest, type, typeCid, files, readFile };
     },
-    save: ({ baseCid, files, signal }) =>
-      context.deriveBundle(baseCid, files, signal ? { signal } : {}),
+    save: ({ baseCid, files, signal, previewPath }) =>
+      context.deriveBundle(
+        baseCid,
+        files,
+        previewPath !== undefined
+          ? { ...(signal ? { signal } : {}), previewPath }
+          : signal
+            ? { signal }
+            : {},
+      ),
     submit: (cid, options) => context.submitBundleResult(cid, options),
     ...(context.reportOpenSession
       ? {

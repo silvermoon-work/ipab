@@ -1,6 +1,16 @@
-import { openBundle } from "@ipab/bundle";
+import {
+  bundleLimits,
+  parseBundleManifest,
+  readBundleCardPreview,
+  type BundleCardPreview,
+} from "@ipab/bundle";
 import type { IpfsStore } from "@ipab/ipfs-store";
-import type { CID } from "multiformats/cid";
+import { CID } from "multiformats/cid";
+import {
+  buildPreviewThumbnailUrl,
+  type BundleCardPreviewCache,
+  type PreviewThumbnailRegistry,
+} from "./daemon-preview-assets.js";
 import { HostError } from "./host-error.js";
 import {
   indexV7UnixfsSwarm,
@@ -12,6 +22,7 @@ import type { State } from "./state.js";
 import { inspectBlockMetadata } from "./swarm-fs-core.js";
 import {
   consoleError,
+  type ConsoleCardPreview,
   type ConsoleFsEntry,
   type ConsoleFsListPayload,
   type ConsoleFsSearchPayload,
@@ -24,10 +35,112 @@ import {
   type DecodedUnixfsDirectory,
 } from "./unixfs-tree.js";
 
-const BUNDLE_INTERNAL_HIDDEN_FILES = new Set([
-  ".bundle.yaml",
-  ".bundle-type.yaml",
-]);
+export interface ConsoleFsPreviewContext {
+  readonly previewCache?: BundleCardPreviewCache;
+  readonly previewRegistry?: PreviewThumbnailRegistry;
+  readonly scopeId?: string;
+  readonly baseOrigin?: string;
+}
+
+function formatConsoleCardPreview(
+  preview: BundleCardPreview,
+  previewContext?: ConsoleFsPreviewContext,
+): ConsoleCardPreview {
+  let thumbnail: ConsoleCardPreview["thumbnail"] = null;
+  if (preview.thumbnail !== null) {
+    if (previewContext?.previewRegistry && previewContext.scopeId) {
+      previewContext.previewRegistry.authorize(
+        previewContext.scopeId,
+        preview.cid,
+      );
+    }
+    thumbnail = {
+      mimeType: preview.thumbnail.mimeType,
+      bytes: preview.thumbnail.bytes,
+      alt: preview.thumbnail.alt,
+      width: preview.thumbnail.width,
+      height: preview.thumbnail.height,
+      url: buildPreviewThumbnailUrl(previewContext?.baseOrigin, preview.cid),
+    };
+  }
+  return {
+    title: preview.title,
+    description: preview.description,
+    layout: preview.layout,
+    thumbnail,
+    source: preview.source,
+    degradedReason: preview.degradedReason,
+  };
+}
+
+async function readCardPreviewWithContext(
+  store: IpfsStore,
+  canonicalCid: CID,
+  signal: AbortSignal | undefined,
+  previewContext?: ConsoleFsPreviewContext,
+): Promise<BundleCardPreview> {
+  const options = {
+    resolveCid: (targetCid: CID, opts: { signal?: AbortSignal }) =>
+      store.block.get(targetCid.toV1().toString(), opts),
+    ...(signal ? { signal } : {}),
+  };
+  if (previewContext?.previewCache) {
+    return previewContext.previewCache.getOrRead(canonicalCid, options);
+  }
+  return readBundleCardPreview(canonicalCid, options);
+}
+
+/**
+ * Computes the exact set of Bundle-internal control files to hide while browsing
+ * inside a Bundle directory. Honors the Explicit-Only References Invariant:
+ * only `.bundle.yaml`, `manifest.type`, and an explicitly declared `manifest.preview`
+ * are hidden; unreferenced files (even named `.bundle-preview.yaml`) stay visible.
+ */
+async function readBundleHiddenInternalPaths(
+  store: IpfsStore,
+  bundleRootCid: CID,
+  signal?: AbortSignal,
+): Promise<ReadonlySet<string>> {
+  const hidden = new Set<string>([".bundle.yaml"]);
+  const req = signal ? { signal } : undefined;
+  try {
+    const manifestNode = await store.read(
+      `${bundleRootCid.toV1().toString()}/.bundle.yaml`,
+      req,
+    );
+    if (
+      manifestNode.type === "directory" ||
+      manifestNode.size > BigInt(bundleLimits.manifestBytes)
+    ) {
+      return hidden;
+    }
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    for await (const part of manifestNode.content()) {
+      signal?.throwIfAborted();
+      total += part.byteLength;
+      if (total > bundleLimits.manifestBytes) return hidden;
+      chunks.push(part);
+    }
+    const manifestBytes = new Uint8Array(total);
+    let offset = 0;
+    for (const part of chunks) {
+      manifestBytes.set(part, offset);
+      offset += part.byteLength;
+    }
+    const manifest = parseBundleManifest(
+      manifestBytes,
+      bundleLimits.manifestBytes,
+    );
+    hidden.add(manifest.type);
+    if (manifest.preview !== undefined) {
+      hidden.add(manifest.preview);
+    }
+  } catch {
+    signal?.throwIfAborted();
+  }
+  return hidden;
+}
 
 function pathBasename(path: string): string {
   if (!path) return "";
@@ -94,6 +207,7 @@ export async function inspectConsoleFsEntry(
   path: string,
   cid: CID,
   signal?: AbortSignal,
+  previewContext?: ConsoleFsPreviewContext,
 ): Promise<ConsoleFsEntry> {
   signal?.throwIfAborted();
   const canonical = cid.toV1();
@@ -119,6 +233,7 @@ export async function inspectConsoleFsEntry(
       entryCount: null,
       available: false,
       unavailableReason: "本地缓存缺少该内容块，当前无法读取详情。",
+      cardPreview: null,
     };
   }
 
@@ -126,15 +241,15 @@ export async function inspectConsoleFsEntry(
   if (meta.kind === "directory") {
     if (meta.isBundle) {
       try {
-        const bundle = await openBundle(canonical, {
-          resolveCid: (targetCid, opts) =>
-            store.block.get(targetCid.toV1().toString(), opts),
-          shallow: true,
-          ...(signal ? { signal } : {}),
-        });
-        const title = bundle.manifest.title.trim() || null;
-        const description = bundle.manifest.description.trim() || null;
-        const schemaCid = bundle.schemaKey || null;
+        const preview = await readCardPreviewWithContext(
+          store,
+          canonical,
+          signal,
+          previewContext,
+        );
+        const title = preview.title.trim() || null;
+        const description = preview.description.trim() || null;
+        const schemaCid = preview.schemaCid || null;
         return {
           name,
           path,
@@ -148,6 +263,7 @@ export async function inspectConsoleFsEntry(
           entryCount: meta.entryCount ?? null,
           available: true,
           unavailableReason: null,
+          cardPreview: formatConsoleCardPreview(preview, previewContext),
         };
       } catch {
         signal?.throwIfAborted();
@@ -164,6 +280,7 @@ export async function inspectConsoleFsEntry(
           entryCount: meta.entryCount ?? null,
           available: false,
           unavailableReason: "无法读取 Bundle 清单或元数据块，当前内容不可用。",
+          cardPreview: null,
         };
       }
     }
@@ -180,6 +297,7 @@ export async function inspectConsoleFsEntry(
       entryCount: meta.entryCount ?? null,
       available: true,
       unavailableReason: null,
+      cardPreview: null,
     };
   }
 
@@ -196,6 +314,7 @@ export async function inspectConsoleFsEntry(
     entryCount: null,
     available: true,
     unavailableReason: null,
+    cardPreview: null,
   };
 }
 
@@ -208,6 +327,7 @@ export async function listV7ConsoleFs(params: {
   readonly skipRootFiles: ReadonlySet<string>;
   readonly source: ConsoleFsSource;
   readonly signal?: AbortSignal;
+  readonly previewContext?: ConsoleFsPreviewContext;
 }): Promise<ConsoleFsListPayload> {
   const {
     store,
@@ -218,6 +338,7 @@ export async function listV7ConsoleFs(params: {
     skipRootFiles,
     source,
     signal,
+    previewContext,
   } = params;
   const offset = decodeFsLsCursor(cursor);
   const req = signal ? { signal } : undefined;
@@ -245,6 +366,8 @@ export async function listV7ConsoleFs(params: {
   }
 
   let isInsideBundle = false;
+  let enclosingBundleRootCid: CID | null = null;
+  let bundleRelativeSegments: string[] = [];
   if (path) {
     const segments = path.split("/");
     for (let i = 0; i < segments.length; i++) {
@@ -278,15 +401,32 @@ export async function listV7ConsoleFs(params: {
       }
       if (currentDir.links.has(".bundle.yaml")) {
         isInsideBundle = true;
+        enclosingBundleRootCid = currentCid;
+        bundleRelativeSegments = segments.slice(i + 1);
       }
     }
   }
+
+  const hiddenInternalPaths =
+    isInsideBundle && enclosingBundleRootCid !== null
+      ? await readBundleHiddenInternalPaths(
+          store,
+          enclosingBundleRootCid,
+          signal,
+        )
+      : null;
+  const bundleRelPrefix = bundleRelativeSegments.join("/");
 
   const isRoot = path === "";
   const filteredLinks: Array<[string, CID]> = [];
   for (const [name, link] of currentDir.links) {
     if (isRoot && skipRootFiles.has(name)) continue;
-    if (isInsideBundle && BUNDLE_INTERNAL_HIDDEN_FILES.has(name)) continue;
+    if (hiddenInternalPaths !== null) {
+      const bundleRelPath = bundleRelPrefix
+        ? `${bundleRelPrefix}/${name}`
+        : name;
+      if (hiddenInternalPaths.has(bundleRelPath)) continue;
+    }
     filteredLinks.push([name, link.Hash.toV1()]);
   }
 
@@ -294,7 +434,14 @@ export async function listV7ConsoleFs(params: {
   for (const [name, childCid] of filteredLinks) {
     const childPath = path ? `${path}/${name}` : name;
     inspected.push(
-      await inspectConsoleFsEntry(store, name, childPath, childCid, signal),
+      await inspectConsoleFsEntry(
+        store,
+        name,
+        childPath,
+        childCid,
+        signal,
+        previewContext,
+      ),
     );
   }
   inspected.sort(compareConsoleFsEntries);
@@ -324,8 +471,17 @@ export async function statV7ConsoleFs(params: {
   readonly skipRootFiles: ReadonlySet<string>;
   readonly source: ConsoleFsSource;
   readonly signal?: AbortSignal;
+  readonly previewContext?: ConsoleFsPreviewContext;
 }): Promise<ConsoleFsStatPayload> {
-  const { store, fsRootCid, path, skipRootFiles, source, signal } = params;
+  const {
+    store,
+    fsRootCid,
+    path,
+    skipRootFiles,
+    source,
+    signal,
+    previewContext,
+  } = params;
   signal?.throwIfAborted();
   const rootCanonical = fsRootCid.toV1();
 
@@ -356,6 +512,7 @@ export async function statV7ConsoleFs(params: {
           entryCount: visibleCount,
           available: true,
           unavailableReason: null,
+          cardPreview: null,
         },
         source,
       };
@@ -375,6 +532,7 @@ export async function statV7ConsoleFs(params: {
           entryCount: null,
           available: false,
           unavailableReason: "本地缓存缺少根目录内容块，当前无法读取详情。",
+          cardPreview: null,
         },
         source,
       };
@@ -401,24 +559,55 @@ export async function statV7ConsoleFs(params: {
     path,
     targetCid,
     signal,
+    previewContext,
   );
   return { entry, source };
 }
 
-function searchMatchToConsoleFsEntry(match: SearchIndexMatch): ConsoleFsEntry {
+async function searchMatchToConsoleFsEntry(
+  store: IpfsStore,
+  match: SearchIndexMatch,
+  signal: AbortSignal | undefined,
+  previewContext?: ConsoleFsPreviewContext,
+): Promise<ConsoleFsEntry> {
+  let cardPreview: ConsoleCardPreview | null = null;
+  let title = match.bundle ? match.bundle.title.trim() || null : null;
+  let description = match.bundle
+    ? match.bundle.description.trim() || null
+    : null;
+  let schemaCid = match.bundle?.schemaCid || null;
+
+  if (match.kind === "bundle" && match.cid) {
+    try {
+      const preview = await readCardPreviewWithContext(
+        store,
+        CID.parse(match.cid).toV1(),
+        signal,
+        previewContext,
+      );
+      cardPreview = formatConsoleCardPreview(preview, previewContext);
+      title = preview.title.trim() || title;
+      description = preview.description.trim() || description;
+      schemaCid = preview.schemaCid || schemaCid;
+    } catch {
+      signal?.throwIfAborted();
+    }
+  }
+
   return {
     name: pathBasename(match.path),
     path: match.path,
     kind: match.kind,
     cid: match.cid,
     contentLink: `ipfs://${match.cid}`,
-    title: match.bundle ? match.bundle.title.trim() || null : null,
-    description: match.bundle ? match.bundle.description.trim() || null : null,
-    schemaCid: match.bundle?.schemaCid || null,
+    title,
+    description,
+    schemaCid,
     size: null,
     entryCount: null,
     available: true,
     unavailableReason: null,
+    cardPreview,
   };
 }
 
@@ -433,6 +622,7 @@ export async function searchV7ConsoleFs(params: {
   readonly limit: number;
   readonly offset: number;
   readonly signal?: AbortSignal;
+  readonly previewContext?: ConsoleFsPreviewContext;
 }): Promise<ConsoleFsSearchPayload> {
   const {
     state,
@@ -445,6 +635,7 @@ export async function searchV7ConsoleFs(params: {
     limit,
     offset,
     signal,
+    previewContext,
   } = params;
   try {
     await indexV7UnixfsSwarm(
@@ -475,12 +666,19 @@ export async function searchV7ConsoleFs(params: {
     throw consoleError("CONSOLE_UNAVAILABLE", "Search index is unavailable.");
   }
 
+  const matches: ConsoleFsEntry[] = [];
+  for (const match of result.matches) {
+    matches.push(
+      await searchMatchToConsoleFsEntry(store, match, signal, previewContext),
+    );
+  }
+
   return {
     indexedAt: result.indexedAt,
     total: result.total,
     hasMore: result.hasMore,
     nextOffset: result.nextOffset,
-    matches: result.matches.map(searchMatchToConsoleFsEntry),
+    matches,
   };
 }
 
@@ -493,8 +691,19 @@ export async function listLegacyConsoleFs(params: {
   readonly cursor?: string;
   readonly source: ConsoleFsSource;
   readonly signal?: AbortSignal;
+  readonly previewContext?: ConsoleFsPreviewContext;
 }): Promise<ConsoleFsListPayload> {
-  const { store, rootCid, names, path, limit, cursor, source, signal } = params;
+  const {
+    store,
+    rootCid,
+    names,
+    path,
+    limit,
+    cursor,
+    source,
+    signal,
+    previewContext,
+  } = params;
   const offset = decodeFsLsCursor(cursor);
   const prefix = path ? `${path}/` : "";
   const directLeaves = new Map<string, CID>();
@@ -539,12 +748,20 @@ export async function listLegacyConsoleFs(params: {
       entryCount: count,
       available: true,
       unavailableReason: null,
+      cardPreview: null,
     });
   }
   for (const [seg, cid] of directLeaves) {
     const childPath = path ? `${path}/${seg}` : seg;
     entries.push(
-      await inspectConsoleFsEntry(store, seg, childPath, cid, signal),
+      await inspectConsoleFsEntry(
+        store,
+        seg,
+        childPath,
+        cid,
+        signal,
+        previewContext,
+      ),
     );
   }
   entries.sort(compareConsoleFsEntries);
@@ -574,8 +791,10 @@ export async function statLegacyConsoleFs(params: {
   readonly path: string;
   readonly source: ConsoleFsSource;
   readonly signal?: AbortSignal;
+  readonly previewContext?: ConsoleFsPreviewContext;
 }): Promise<ConsoleFsStatPayload> {
-  const { store, rootCid, names, path, source, signal } = params;
+  const { store, rootCid, names, path, source, signal, previewContext } =
+    params;
   if (!path) {
     return {
       entry: {
@@ -591,6 +810,7 @@ export async function statLegacyConsoleFs(params: {
         entryCount: Object.keys(names).length,
         available: true,
         unavailableReason: null,
+        cardPreview: null,
       },
       source,
     };
@@ -603,6 +823,7 @@ export async function statLegacyConsoleFs(params: {
       path,
       names[path]!,
       signal,
+      previewContext,
     );
     return { entry, source };
   }
@@ -627,6 +848,7 @@ export async function statLegacyConsoleFs(params: {
         entryCount: childCount,
         available: true,
         unavailableReason: null,
+        cardPreview: null,
       },
       source,
     };
@@ -644,8 +866,19 @@ export async function searchLegacyConsoleFs(params: {
   readonly limit: number;
   readonly offset: number;
   readonly signal?: AbortSignal;
+  readonly previewContext?: ConsoleFsPreviewContext;
 }): Promise<ConsoleFsSearchPayload> {
-  const { store, names, verifiedAt, q, kind, limit, offset, signal } = params;
+  const {
+    store,
+    names,
+    verifiedAt,
+    q,
+    kind,
+    limit,
+    offset,
+    signal,
+    previewContext,
+  } = params;
   const qLower = q.toLowerCase();
   const candidates = Object.entries(names)
     .filter(([name]) => name.toLowerCase().includes(qLower))
@@ -659,6 +892,7 @@ export async function searchLegacyConsoleFs(params: {
       name,
       cid,
       signal,
+      previewContext,
     );
     if (kind !== "all" && entry.kind !== kind) continue;
     inspected.push(entry);

@@ -119,6 +119,29 @@ describe("narrow Layer 0 host storage", { tags: ["mock"] }, () => {
     const files = { "entry.json": Buffer.from('{"ok":true}') };
     await storage.save({ baseCid: cid, files });
     expect(deriveBundle).toHaveBeenCalledWith(cid, files, {});
+    const controller = new AbortController();
+    await storage.save({ baseCid: cid, files, signal: controller.signal });
+    expect(deriveBundle).toHaveBeenLastCalledWith(cid, files, {
+      signal: controller.signal,
+    });
+    await storage.save({
+      baseCid: cid,
+      files,
+      previewPath: ".bundle-preview.yaml",
+    });
+    expect(deriveBundle).toHaveBeenLastCalledWith(cid, files, {
+      previewPath: ".bundle-preview.yaml",
+    });
+    await storage.save({
+      baseCid: cid,
+      files,
+      signal: controller.signal,
+      previewPath: "meta/card.yaml",
+    });
+    expect(deriveBundle).toHaveBeenLastCalledWith(cid, files, {
+      signal: controller.signal,
+      previewPath: "meta/card.yaml",
+    });
     await storage.submit(cid, {});
     expect(submitBundleResult).toHaveBeenCalledWith(cid, {});
   });

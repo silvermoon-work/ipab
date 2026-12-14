@@ -330,23 +330,36 @@ export function normalizeBundleManifest(value: unknown): BundleManifest {
   if (
     !record(value) ||
     Object.keys(value).some(
-      (key) => !["title", "description", "entry", "type"].includes(key),
+      (key) =>
+        !["title", "description", "entry", "type", "preview"].includes(key),
     ) ||
     typeof value.title !== "string" ||
     !value.title.trim() ||
     (value.description !== undefined &&
       typeof value.description !== "string") ||
     typeof value.entry !== "string" ||
-    typeof value.type !== "string"
+    typeof value.type !== "string" ||
+    (Object.hasOwn(value, "preview") && typeof value.preview !== "string")
   )
     throw new Error(
-      "Expected title, optional description, entry and type file paths.",
+      "Expected title, optional description, entry, type and optional preview file paths.",
     );
   const entry = safePath(value.entry);
   const type = safePath(value.type);
+  let preview: string | undefined;
+  if (typeof value.preview === "string") {
+    if (!value.preview.trim())
+      throw new ContentBundleError(
+        "PATH_INVALID",
+        "Unsafe bundle-relative path.",
+        value.preview,
+      );
+    preview = safePath(value.preview);
+  }
   const paths = [
     entry.toLowerCase(),
     type.toLowerCase(),
+    ...(preview !== undefined ? [preview.toLowerCase()] : []),
     ".bundle.yaml",
     ".bundle-ignore",
   ];
@@ -365,6 +378,7 @@ export function normalizeBundleManifest(value: unknown): BundleManifest {
     description: value.description ?? "",
     entry,
     type,
+    ...(preview === undefined ? {} : { preview }),
   });
 }
 
@@ -441,7 +455,7 @@ export function parseBundleManifest(
   } catch (cause) {
     if (
       cause instanceof ContentBundleError &&
-      ["LIMIT_EXCEEDED", "ABORTED"].includes(cause.code)
+      ["LIMIT_EXCEEDED", "ABORTED", "PATH_INVALID"].includes(cause.code)
     )
       throw cause;
     throw new ContentBundleError(

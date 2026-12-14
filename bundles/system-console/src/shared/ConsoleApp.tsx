@@ -8,6 +8,7 @@ import {
   type ConnectionsResponse,
   type ConsoleClientPort,
   type ConsoleCloseAction,
+  type ConsoleFsEntry,
   type ConsoleTab,
   type DiagnosticsResponse,
   type InitialConsoleBootstrap,
@@ -41,10 +42,11 @@ function errorText(cause: unknown): string {
 
 export const POLL_INTERVAL_MS = 3_000;
 
-interface ConsoleAppProps {
+export interface ConsoleAppProps {
   readonly initial: InitialConsoleBootstrap;
   readonly client?: ConsoleClientPort;
   readonly pollIntervalMs?: number;
+  readonly onOpenEmbeddedBundle?: (entry: ConsoleFsEntry) => void;
 }
 
 function closeOpBadgeTone(status: CloseOperationResponse["status"]): string {
@@ -73,6 +75,7 @@ function ConsoleAppInner({
   initial,
   client,
   pollIntervalMs = POLL_INTERVAL_MS,
+  onOpenEmbeddedBundle,
 }: ConsoleAppProps) {
   const swarmCtx = useSelectedSwarm();
   const swarmMenuTriggerRef = useRef<HTMLButtonElement | null>(null);
@@ -705,6 +708,7 @@ function ConsoleAppInner({
             explorer={explorer}
             onFocusSwarmSwitcher={focusSwarmSwitcher}
             hasClient={Boolean(client)}
+            {...(onOpenEmbeddedBundle ? { onOpenEmbeddedBundle } : {})}
           />
         )}
 

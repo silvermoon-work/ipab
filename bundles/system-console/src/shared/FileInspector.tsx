@@ -1,4 +1,4 @@
-import { useEffect } from "react";
+import { useEffect, useState } from "react";
 import {
   AlertTriangle,
   ChevronLeft,
@@ -6,6 +6,7 @@ import {
   Folder,
   FolderOpen,
   HelpCircle,
+  Maximize2,
   Package,
   RefreshCw,
 } from "lucide-react";
@@ -82,6 +83,7 @@ export interface FileInspectorProps {
   readonly statError: string | null;
   readonly onRetryStat: () => void;
   readonly onEnterBundle: (path: string) => void;
+  readonly onOpenEmbeddedBundle?: (entry: ConsoleFsEntry) => void;
   readonly isNarrow: boolean;
   readonly onCloseNarrow?: () => void;
 }
@@ -94,9 +96,12 @@ export function FileInspector({
   statError,
   onRetryStat,
   onEnterBundle,
+  onOpenEmbeddedBundle,
   isNarrow,
   onCloseNarrow,
 }: FileInspectorProps) {
+  const [failedPreviewUrl, setFailedPreviewUrl] = useState<string | null>(null);
+
   useEffect(() => {
     if (!isNarrow || !entry || !onCloseNarrow) return;
     const onKeyDown = (event: KeyboardEvent) => {
@@ -128,6 +133,16 @@ export function FileInspector({
   const displayName = entryDisplayName(effectiveEntry);
   const contentLink =
     effectiveEntry.contentLink ?? formatCidContentLink(effectiveEntry.cid);
+  const preview =
+    effectiveEntry.kind === "bundle"
+      ? (effectiveEntry.cardPreview ?? null)
+      : null;
+  const rawPreviewThumb = preview?.thumbnail ?? null;
+  const previewUrl = rawPreviewThumb?.url.trim() ?? "";
+  const activePreviewThumb =
+    rawPreviewThumb && previewUrl.length > 0 && failedPreviewUrl !== previewUrl
+      ? rawPreviewThumb
+      : null;
 
   return (
     <aside
@@ -152,13 +167,33 @@ export function FileInspector({
       )}
 
       <header className="inspector-hero">
-        <div className="inspector-hero-icon">
-          <EntryKindIcon
-            kind={effectiveEntry.kind}
-            available={effectiveEntry.available}
-            size={30}
-          />
-        </div>
+        {activePreviewThumb ? (
+          <div
+            className="inspector-preview-thumb-wrap"
+            data-testid="inspector-preview-thumb"
+          >
+            <img
+              className="inspector-preview-thumb"
+              src={previewUrl}
+              alt={activePreviewThumb.alt.trim() || displayName}
+              width={activePreviewThumb.width ?? undefined}
+              height={activePreviewThumb.height ?? undefined}
+              loading="lazy"
+              decoding="async"
+              onError={() => {
+                setFailedPreviewUrl(previewUrl);
+              }}
+            />
+          </div>
+        ) : (
+          <div className="inspector-hero-icon">
+            <EntryKindIcon
+              kind={effectiveEntry.kind}
+              available={effectiveEntry.available}
+              size={30}
+            />
+          </div>
+        )}
         <div className="inspector-hero-text">
           <h3 className="inspector-title">{displayName}</h3>
           <p className="inspector-subtitle">
@@ -195,6 +230,22 @@ export function FileInspector({
           contentLink={effectiveEntry.contentLink}
           unavailable={!effectiveEntry.available}
         />
+        {effectiveEntry.kind === "bundle" &&
+          effectiveEntry.available &&
+          onOpenEmbeddedBundle && (
+            <button
+              type="button"
+              className="icon-btn icon-btn-primary"
+              data-testid="inspector-open-bundle-btn"
+              aria-label="展开 Bundle"
+              title="展开 Bundle"
+              onClick={() => {
+                onOpenEmbeddedBundle(effectiveEntry);
+              }}
+            >
+              <Maximize2 size={15} aria-hidden="true" />
+            </button>
+          )}
         {effectiveEntry.kind === "bundle" && effectiveEntry.available && (
           <button
             type="button"
@@ -287,6 +338,20 @@ export function FileInspector({
             <dt>内容链接</dt>
             <dd className="mono inspector-value">{contentLink ?? "—"}</dd>
           </div>
+          {preview?.degradedReason && (
+            <div
+              className="inspector-info-row inspector-info-row-stack"
+              data-testid="inspector-preview-degraded"
+            >
+              <dt>预览降级</dt>
+              <dd className="inspector-value inspector-degraded-note">
+                <span>卡片预览已回退为默认展示，不影响正常查看。</span>
+                <span className="mono inspector-degraded-code">
+                  {preview.degradedReason}
+                </span>
+              </dd>
+            </div>
+          )}
         </dl>
       </div>
 

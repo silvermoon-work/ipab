@@ -252,6 +252,11 @@ export async function openCliClient(
         mcpHandler: createDaemonMcpHandler(mcpServer),
         browserHostHandler: createDaemonBrowserHostHandler(
           service.sessionRegistry,
+          {
+            previewRegistry: service.previewThumbnailRegistry,
+            resolvePreviewCid: (cid, opts) =>
+              service.resolvePreviewCid(cid, opts),
+          },
         ),
         hasActiveWork: () =>
           service.hasActiveWork() || mcpServer.hasActiveViewports(),

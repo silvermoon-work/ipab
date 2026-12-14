@@ -1268,7 +1268,9 @@ describe(
           `script-src 'unsafe-inline' 'wasm-unsafe-eval' ${expectedScope};`,
         );
         expect(csp).toContain(`style-src 'unsafe-inline' ${expectedScope};`);
-        expect(csp).toContain(`img-src data: blob: ${expectedScope};`);
+        expect(csp).toContain(
+          `img-src data: blob: ${expectedScope} http://127.0.0.1:${String(port)}/ui/preview/thumbnail/;`,
+        );
         expect(csp).toContain(`font-src data: ${expectedScope};`);
         expect(csp).toContain(`media-src data: blob: ${expectedScope};`);
         expect(csp).toContain(`worker-src blob: ${expectedScope};`);
@@ -1291,12 +1293,21 @@ describe(
         localhostRes.headers["content-security-policy"] ?? "",
       );
       expect(localhostCsp).not.toMatch(bareLocalhostOriginPattern);
-      expect(localhostCsp).not.toContain("127.0.0.1");
       expect(localhostCsp).not.toContain(otherAssetsCid);
+      expect(localhostCsp).toContain(
+        `img-src data: blob: ${expectedLocalhostScope} http://localhost:${String(port)}/ui/preview/thumbnail/ http://127.0.0.1:${String(port)}/ui/preview/thumbnail/;`,
+      );
+      expect(
+        localhostCsp
+          .split(";")
+          .filter((d) => !d.trim().startsWith("img-src"))
+          .join(";"),
+      ).not.toContain("127.0.0.1");
       expect(localhostCsp).toContain(
         `script-src 'unsafe-inline' 'wasm-unsafe-eval' ${expectedLocalhostScope};`,
       );
       expect(localhostCsp).toContain(`connect-src ${expectedLocalhostScope};`);
+      expect(localhostCsp).toContain("frame-src 'none';");
 
       // 5. Cross-CID bundle emits CSP scoped exclusively to its own prefix
       const otherRes = await sendRawHttp({
@@ -2117,8 +2128,12 @@ describe(
         `style-src 'unsafe-inline' ${expectedLocalhostScope};`,
       );
       expect(localhostCsp).toContain(
-        `img-src data: blob: ${expectedLocalhostScope};`,
+        `img-src data: blob: ${expectedLocalhostScope} http://localhost:4321/ui/preview/thumbnail/ http://127.0.0.1:4321/ui/preview/thumbnail/;`,
       );
+      expect(localhostCsp).not.toContain(
+        `script-src 'unsafe-inline' 'wasm-unsafe-eval' ${expectedLocalhostScope} http://localhost:4321/ui/preview/thumbnail/`,
+      );
+      expect(localhostCsp).toContain("frame-src 'none';");
       expect(localhostCsp).toContain(
         `font-src data: ${expectedLocalhostScope};`,
       );

@@ -1032,7 +1032,13 @@ export function renderBrowserHostHtml(params: BrowserHostPageParams): string {
 
         if (method === "tools/call" || method === "resources/read") {
           const call = callDaemonRpc(id, method, params);
-          if (method === "tools/call") pendingToolCalls.add(call);
+          const isLongPollTool =
+            method === "tools/call" &&
+            params &&
+            params.name === "console_embed_events";
+          if (method === "tools/call" && !isLongPollTool) {
+            pendingToolCalls.add(call);
+          }
           void call.then(
             function (rpcRes) {
               pendingToolCalls.delete(call);

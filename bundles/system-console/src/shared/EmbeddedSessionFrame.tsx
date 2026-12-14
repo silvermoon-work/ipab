@@ -44,6 +44,7 @@ const KNOWN_EMBED_ERROR_CODES = new Set<EmbedErrorCode>([
   "EMBED_SESSION_UNAVAILABLE",
   "EMBED_QUOTA_EXCEEDED",
   "EMBED_READ_ONLY",
+  "EMBED_SAVE_FAILED",
 ]);
 
 export interface EmbeddedSessionOpenMetadata {
@@ -151,6 +152,20 @@ function formatCrashReason(
   return parts.join(" · ");
 }
 
+function formatDirtyCloseError(
+  dirtyPolicy: EmbedDetachDirtyPolicy,
+  cause: unknown,
+): string {
+  const detail = errorText(cause);
+  if (dirtyPolicy === "save") {
+    return `保存并关闭失败：${detail}。请重试保存，或选择丢弃修改 / 保留在后台。`;
+  }
+  if (dirtyPolicy === "discard") {
+    return `丢弃修改并关闭失败：${detail}。请重试，或选择保留在后台。`;
+  }
+  return `保留在后台失败：${detail}。请重试。`;
+}
+
 export function EmbeddedSessionFrame({
   request,
   client,
@@ -186,6 +201,9 @@ export function EmbeddedSessionFrame({
   );
   const [showDirtyConfirm, setShowDirtyConfirm] = useState(false);
   const [closingBusy, setClosingBusy] = useState(false);
+  const [closingPolicy, setClosingPolicy] =
+    useState<EmbedDetachDirtyPolicy | null>(null);
+  const [closeError, setCloseError] = useState<string | null>(null);
   const [bridgeNotice, setBridgeNotice] = useState<string | null>(null);
   const [copyFeedback, setCopyFeedback] = useState<"idle" | "copied" | "error">(
     "idle",
@@ -198,6 +216,7 @@ export function EmbeddedSessionFrame({
   const openGenRef = useRef(0);
   const activeHandleRef = useRef<EmbedSessionHandle | null>(null);
   const detachedEmbedIdsRef = useRef<Set<string>>(new Set());
+  const closingBusyRef = useRef(false);
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const requestRef = useRef(request);
@@ -250,10 +269,7 @@ export function EmbeddedSessionFrame({
   }, [fullscreen]);
 
   const detachOnce = useCallback(
-    async (
-      embedId: string,
-      dirtyPolicy?: EmbedDetachDirtyPolicy,
-    ): Promise<void> => {
+    async (embedId: string): Promise<void> => {
       if (detachedEmbedIdsRef.current.has(embedId)) {
         return;
       }
@@ -262,9 +278,7 @@ export function EmbeddedSessionFrame({
         activeHandleRef.current = null;
       }
       try {
-        await client.embedDetach(
-          dirtyPolicy !== undefined ? { embedId, dirtyPolicy } : { embedId },
-        );
+        await client.embedDetach({ embedId });
       } catch {
         // Detach cleanup is best-effort; never crash parent console.
       }
@@ -280,11 +294,14 @@ export function EmbeddedSessionFrame({
     bridgeRef.current?.dispose();
     bridgeRef.current = null;
     activeHandleRef.current = null;
+    closingBusyRef.current = false;
 
     setOpened(null);
     setLiveSnapshot(null);
     setShowDirtyConfirm(false);
     setClosingBusy(false);
+    setClosingPolicy(null);
+    setCloseError(null);
     setBridgeNotice(null);
     setCopyFeedback("idle");
     setFrameState({ phase: "opening", generation: gen });
@@ -500,31 +517,71 @@ export function EmbeddedSessionFrame({
 
   const executeClose = useCallback(
     async (dirtyPolicy?: EmbedDetachDirtyPolicy) => {
-      if (closingBusy) return;
+      if (closingBusyRef.current) return;
+      const gen = openGenRef.current;
+      closingBusyRef.current = true;
       setClosingBusy(true);
-      bridgeRef.current?.dispose();
-      bridgeRef.current = null;
+      setClosingPolicy(dirtyPolicy ?? null);
+      setCloseError(null);
+
       const handle = activeHandleRef.current;
-      if (handle) {
-        await detachOnce(handle.embedId, dirtyPolicy);
+      if (dirtyPolicy !== undefined) {
+        if (handle && !detachedEmbedIdsRef.current.has(handle.embedId)) {
+          try {
+            await client.embedDetach({
+              embedId: handle.embedId,
+              dirtyPolicy,
+              graceMs: 0,
+            });
+          } catch (cause: unknown) {
+            if (!mountedRef.current || gen !== openGenRef.current) {
+              return;
+            }
+            closingBusyRef.current = false;
+            setCloseError(formatDirtyCloseError(dirtyPolicy, cause));
+            setShowDirtyConfirm(true);
+            setClosingPolicy(null);
+            setClosingBusy(false);
+            return;
+          }
+          detachedEmbedIdsRef.current.add(handle.embedId);
+          if (activeHandleRef.current?.embedId === handle.embedId) {
+            activeHandleRef.current = null;
+          }
+        }
+        bridgeRef.current?.dispose();
+        bridgeRef.current = null;
+      } else {
+        bridgeRef.current?.dispose();
+        bridgeRef.current = null;
+        if (handle) {
+          await detachOnce(handle.embedId);
+        }
       }
-      if (!mountedRef.current) return;
+
+      if (!mountedRef.current || gen !== openGenRef.current) return;
+      closingBusyRef.current = false;
       setShowDirtyConfirm(false);
+      setClosingPolicy(null);
       setClosingBusy(false);
       onCloseRequest?.();
     },
-    [closingBusy, detachOnce, onCloseRequest],
+    [client, detachOnce, onCloseRequest],
   );
 
   const handleCloseClick = useCallback(() => {
     if (isDirtyEphemeralOpen) {
+      if (!dirtyBarVisible) {
+        setCloseError(null);
+      }
       setShowDirtyConfirm(true);
       return;
     }
     void executeClose();
-  }, [isDirtyEphemeralOpen, executeClose]);
+  }, [dirtyBarVisible, isDirtyEphemeralOpen, executeClose]);
 
   const handleCancelDirtyConfirm = useCallback(() => {
+    setCloseError(null);
     setShowDirtyConfirm(false);
     onCancelCloseConfirm?.();
   }, [onCancelCloseConfirm]);
@@ -862,6 +919,7 @@ export function EmbeddedSessionFrame({
             className="btn btn-ghost btn-sm"
             aria-label="刷新"
             title="刷新"
+            disabled={closingBusy}
             onClick={handleRetry}
           >
             <RefreshCw size={13} aria-hidden="true" />
@@ -922,7 +980,11 @@ export function EmbeddedSessionFrame({
           data-testid="embed-dirty-confirm"
         >
           <span className="embed-dirty-text">
-            当前临时会话包含未保存修改，关闭前请选择处理方式：
+            {closingPolicy === "save"
+              ? "正在保存修改并关闭临时会话…"
+              : closingBusy
+                ? "正在关闭临时会话…"
+                : "当前临时会话包含未保存修改，关闭前请选择处理方式："}
           </span>
           <div className="row-actions">
             <button
@@ -931,7 +993,7 @@ export function EmbeddedSessionFrame({
               disabled={closingBusy}
               onClick={() => void executeClose("save")}
             >
-              保存并关闭
+              {closingPolicy === "save" ? "正在保存…" : "保存并关闭"}
             </button>
             <button
               type="button"
@@ -939,7 +1001,7 @@ export function EmbeddedSessionFrame({
               disabled={closingBusy}
               onClick={() => void executeClose("discard")}
             >
-              丢弃修改并关闭
+              {closingPolicy === "discard" ? "正在关闭…" : "丢弃修改并关闭"}
             </button>
             <button
               type="button"
@@ -947,7 +1009,7 @@ export function EmbeddedSessionFrame({
               disabled={closingBusy}
               onClick={() => void executeClose("keep-detached")}
             >
-              保留在后台
+              {closingPolicy === "keep-detached" ? "正在保留…" : "保留在后台"}
             </button>
             <button
               type="button"
@@ -958,6 +1020,16 @@ export function EmbeddedSessionFrame({
               取消
             </button>
           </div>
+          {closeError && (
+            <div
+              className="alert-banner"
+              role="alert"
+              data-testid="embed-dirty-error"
+              style={{ flexBasis: "100%" }}
+            >
+              {closeError}
+            </div>
+          )}
         </div>
       )}
 

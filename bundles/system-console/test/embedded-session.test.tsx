@@ -1633,6 +1633,7 @@ describe(
           expect(embedDetach).toHaveBeenCalledWith({
             embedId: expectedEmbedId,
             dirtyPolicy: expectedPolicy,
+            graceMs: 0,
           });
           expect(
             container.querySelector('[data-testid="bundle-embedded-frame"]'),
@@ -1698,6 +1699,166 @@ describe(
         });
         container.remove();
       }
+    });
+
+    it("passes graceMs: 0 on dirty save-and-close, keeps panel open with error on save failure, and lets user pick another option", async () => {
+      const eventQueue = createEventQueue();
+      const handle = makeMcpHandle({
+        embedId: "emb_save_fail",
+        childSessionId: "s-eph-save-fail",
+        attachMode: "ephemeral_spawn",
+      });
+
+      let rejectFirstDetach: ((cause: Error) => void) | null = null;
+      const embedDetach = vi
+        .fn<ConsoleEmbedClientPort["embedDetach"]>()
+        .mockImplementationOnce(
+          () =>
+            new Promise((_resolve, reject) => {
+              rejectFirstDetach = reject;
+            }),
+        )
+        .mockImplementationOnce((req) =>
+          Promise.resolve({
+            embedId: req.embedId,
+            childSessionId: "s-eph-save-fail",
+            outcome: { kind: "detached" as const },
+          }),
+        );
+
+      const client: ConsoleEmbedClientPort = {
+        embedOpen: vi.fn<ConsoleEmbedClientPort["embedOpen"]>(() =>
+          Promise.resolve(handle),
+        ),
+        embedDetach,
+        embedRpc: vi.fn<ConsoleEmbedClientPort["embedRpc"]>((req) =>
+          Promise.resolve({
+            embedId: req.embedId,
+            payload: {
+              jsonrpc: "2.0" as const,
+              id: req.payload.id ?? 1,
+              result: {},
+            },
+          }),
+        ),
+        embedEvents: vi.fn<ConsoleEmbedClientPort["embedEvents"]>(
+          (req, signal) => eventQueue.poll(req, signal),
+        ),
+      };
+
+      const onCloseRequest = vi.fn();
+      const container = document.createElement("div");
+      document.body.appendChild(container);
+      const root = createRoot(container);
+
+      try {
+        await act(async () => {
+          root.render(
+            createElement(EmbeddedSessionFrame, {
+              request: {
+                kind: "target",
+                target: "ipab://local/ephemeral-open",
+              },
+              client,
+              title: "ephemeral-open",
+              onCloseRequest,
+            }),
+          );
+          await flush();
+        });
+
+        await act(async () => {
+          eventQueue.push("emb_save_fail", {
+            embedId: "emb_save_fail",
+            seq: 1,
+            snapshot: makeSnapshot({
+              sessionId: "s-eph-save-fail",
+              mode: "open",
+              dirty: true,
+            }),
+            events: [{ kind: "session-state", seq: 1, status: "active" }],
+          });
+          await flush();
+        });
+
+        const closeBtn = container.querySelector<HTMLButtonElement>(
+          '[aria-label="关闭嵌入面板"]',
+        )!;
+        await act(async () => {
+          closeBtn.click();
+          await flush();
+        });
+
+        const confirmBar = container.querySelector(
+          '[data-testid="embed-dirty-confirm"]',
+        )!;
+        expect(confirmBar).toBeTruthy();
+
+        const saveBtn = [...confirmBar.querySelectorAll("button")].find(
+          (b) => b.textContent.trim() === "保存并关闭",
+        )!;
+        await act(async () => {
+          saveBtn.click();
+          await flush();
+        });
+
+        expect(embedDetach).toHaveBeenCalledTimes(1);
+        expect(embedDetach).toHaveBeenNthCalledWith(1, {
+          embedId: "emb_save_fail",
+          dirtyPolicy: "save",
+          graceMs: 0,
+        });
+        expect(saveBtn.disabled).toBe(true);
+        expect(saveBtn.textContent.trim()).toBe("正在保存…");
+        expect(onCloseRequest).not.toHaveBeenCalled();
+
+        await act(async () => {
+          rejectFirstDetach?.(new Error("CAS conflict: target changed"));
+          await flush();
+        });
+
+        // Confirmation bar remains visible with clear error; session stays open
+        const confirmAfterFail = container.querySelector(
+          '[data-testid="embed-dirty-confirm"]',
+        )!;
+        expect(confirmAfterFail).toBeTruthy();
+        const errorEl = confirmAfterFail.querySelector(
+          '[data-testid="embed-dirty-error"]',
+        )!;
+        expect(errorEl).toBeTruthy();
+        expect(errorEl.textContent).toContain("CAS conflict: target changed");
+        expect(onCloseRequest).not.toHaveBeenCalled();
+        expect(
+          container.querySelector('[data-testid="embed-iframe"]'),
+        ).toBeTruthy();
+
+        // User can now choose another option and complete close cleanly
+        const keepBtn = [...confirmAfterFail.querySelectorAll("button")].find(
+          (b) => b.textContent.trim() === "保留在后台",
+        )!;
+        expect(keepBtn.disabled).toBe(false);
+        await act(async () => {
+          keepBtn.click();
+          await flush();
+        });
+
+        expect(embedDetach).toHaveBeenCalledTimes(2);
+        expect(embedDetach).toHaveBeenNthCalledWith(2, {
+          embedId: "emb_save_fail",
+          dirtyPolicy: "keep-detached",
+          graceMs: 0,
+        });
+        expect(onCloseRequest).toHaveBeenCalledTimes(1);
+      } finally {
+        await act(async () => {
+          root.unmount();
+          await flush();
+        });
+        container.remove();
+      }
+
+      // Already marked detached after clean resolution — unmount must not detach again
+      expect(embedDetach).toHaveBeenCalledTimes(2);
     });
   },
 );

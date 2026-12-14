@@ -204,9 +204,53 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
+type TerminalEventErrorCode = "EMBED_REVOKED" | "EMBED_FORBIDDEN";
+
+function isTerminalEventErrorCode(
+  value: unknown,
+): value is TerminalEventErrorCode {
+  return value === "EMBED_REVOKED" || value === "EMBED_FORBIDDEN";
+}
+
+function extractTerminalEventErrorCode(
+  error: unknown,
+): TerminalEventErrorCode | null {
+  if (isRecord(error)) {
+    if (isTerminalEventErrorCode(error["code"])) {
+      return error["code"];
+    }
+    const data = error["data"];
+    if (isRecord(data) && isTerminalEventErrorCode(data["code"])) {
+      return data["code"];
+    }
+  }
+  const message =
+    error instanceof Error
+      ? error.message
+      : isRecord(error) && typeof error["message"] === "string"
+        ? error["message"]
+        : typeof error === "string"
+          ? error
+          : "";
+  if (message.includes("EMBED_REVOKED")) {
+    return "EMBED_REVOKED";
+  }
+  if (message.includes("EMBED_FORBIDDEN")) {
+    return "EMBED_FORBIDDEN";
+  }
+  return null;
+}
+
 function formatError(error: unknown): string {
   if (error instanceof Error && error.message.length > 0) {
     return error.message;
+  }
+  if (
+    isRecord(error) &&
+    typeof error["message"] === "string" &&
+    error["message"].length > 0
+  ) {
+    return error["message"];
   }
   return "Embedded session bridge error";
 }
@@ -471,7 +515,9 @@ export function createEmbeddedSessionHostBridge(
   let disposed = false;
   let initialized = false;
   let readyEmitted = false;
+  let closedEmitted = false;
   let eventLoopStopped = false;
+  let lastSnapshot: EmbedSessionSnapshot | null = null;
   const isEventLoopStopped = (): boolean =>
     disposed || eventLoopStopped || abortController.signal.aborted;
   let lastSentHostContext: EmbeddedHostContextPayload | null = null;
@@ -968,6 +1014,22 @@ export function createEmbeddedSessionHostBridge(
     }, WIDTH_DEBOUNCE_MS);
   }
 
+  function emitClosed(
+    status: EmbedSessionStatus,
+    reason: EmbedSessionStatusReason | null,
+  ): void {
+    if (closedEmitted) {
+      return;
+    }
+    closedEmitted = true;
+    options.onClosed?.({
+      embedId: mcpHandle.embedId,
+      childSessionId: mcpHandle.childSessionId,
+      status,
+      reason,
+    });
+  }
+
   async function runEventLoop(): Promise<void> {
     let afterSeq = 0;
     while (!isEventLoopStopped()) {
@@ -985,6 +1047,7 @@ export function createEmbeddedSessionHostBridge(
         if (response.seq > afterSeq) {
           afterSeq = response.seq;
         }
+        lastSnapshot = response.snapshot;
         options.onStatusChanged?.(response.snapshot);
 
         const revokedEvent = response.events.find(
@@ -996,12 +1059,10 @@ export function createEmbeddedSessionHostBridge(
             code: "EMBED_REVOKED",
             message: revokedEvent.reason,
           });
-          options.onClosed?.({
-            embedId: mcpHandle.embedId,
-            childSessionId: mcpHandle.childSessionId,
-            status: response.snapshot.status,
-            reason: response.snapshot.reason ?? null,
-          });
+          emitClosed(
+            response.snapshot.status,
+            response.snapshot.reason ?? null,
+          );
           break;
         }
 
@@ -1021,12 +1082,10 @@ export function createEmbeddedSessionHostBridge(
               },
             });
           }
-          options.onClosed?.({
-            embedId: mcpHandle.embedId,
-            childSessionId: mcpHandle.childSessionId,
-            status: response.snapshot.status,
-            reason: response.snapshot.reason ?? null,
-          });
+          emitClosed(
+            response.snapshot.status,
+            response.snapshot.reason ?? null,
+          );
           break;
         }
 
@@ -1046,6 +1105,22 @@ export function createEmbeddedSessionHostBridge(
       } catch (error) {
         if (isEventLoopStopped()) {
           break;
+        }
+        const terminalErrorCode = extractTerminalEventErrorCode(error);
+        if (terminalErrorCode !== null) {
+          clearHttpMountTimer();
+          clearInitHandshakeTimer();
+          stopEventLoop();
+          options.onError?.({
+            code: terminalErrorCode,
+            message: formatError(error),
+            cause: error,
+          });
+          emitClosed(
+            lastSnapshot?.status ?? mcpHandle.status,
+            lastSnapshot?.reason ?? null,
+          );
+          return;
         }
         options.onError?.({
           code: "BRIDGE_EVENTS_ERROR",

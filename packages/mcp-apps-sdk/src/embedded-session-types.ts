@@ -88,7 +88,8 @@ export type EmbedErrorCode =
   | "EMBED_NO_UI"
   | "EMBED_SESSION_UNAVAILABLE"
   | "EMBED_QUOTA_EXCEEDED"
-  | "EMBED_READ_ONLY";
+  | "EMBED_READ_ONLY"
+  | "EMBED_SAVE_FAILED";
 
 export interface EmbedSessionAttachSpec {
   readonly kind: "session";

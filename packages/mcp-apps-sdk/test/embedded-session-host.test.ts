@@ -1421,6 +1421,65 @@ describe(
 
       bridge.dispose();
     });
+
+    it("stops event polling immediately on terminal EMBED_REVOKED and EMBED_FORBIDDEN rejections", async () => {
+      vi.useFakeTimers();
+
+      for (const code of ["EMBED_REVOKED", "EMBED_FORBIDDEN"] as const) {
+        const env = createBridgeEnv();
+        const onError = vi.fn();
+        const onClosed = vi.fn();
+        const handle = makeMcpHandle();
+        const terminalError = Object.assign(
+          new Error(`Terminal embed error: ${code}`),
+          { code },
+        );
+
+        const eventsSpy = vi.fn(() => Promise.reject(terminalError));
+        const bridge = createEmbeddedSessionHostBridge({
+          handle,
+          iframe: env.iframe,
+          container: env.container,
+          transport: {
+            rpc: vi.fn(),
+            events: eventsSpy,
+          },
+          window: env.win,
+          document: env.doc,
+          onError,
+          onClosed,
+        });
+
+        await flushMicrotasks();
+
+        expect(eventsSpy).toHaveBeenCalledTimes(1);
+        expect(onError).toHaveBeenCalledTimes(1);
+        expect(onError).toHaveBeenCalledWith(
+          expect.objectContaining({
+            code,
+            message: `Terminal embed error: ${code}`,
+            cause: terminalError,
+          }),
+        );
+        expect(onClosed).toHaveBeenCalledTimes(1);
+        expect(onClosed).toHaveBeenCalledWith({
+          embedId: handle.embedId,
+          childSessionId: handle.childSessionId,
+          status: handle.status,
+          reason: null,
+        });
+
+        // Verify zero retry calls after advancing timers by 5,000ms.
+        vi.advanceTimersByTime(5_000);
+        await flushMicrotasks();
+
+        expect(eventsSpy).toHaveBeenCalledTimes(1);
+        expect(onError).toHaveBeenCalledTimes(1);
+        expect(onClosed).toHaveBeenCalledTimes(1);
+
+        bridge.dispose();
+      }
+    });
   },
 );
 

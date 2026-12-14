@@ -4670,6 +4670,7 @@ export class SessionRegistry implements EmbedRegistryHost {
         { sessionId, status: session.status },
       );
     }
+    this.promoteEphemeralSession(sessionId);
     if ((session.mcpUrl || session.channelEndpoint) && !session.toolsLoaded) {
       await this.ensureDownstreamConnected(session);
     }
@@ -4912,6 +4913,10 @@ export class SessionRegistry implements EmbedRegistryHost {
     }
 
     // 1. Detached -> active auto-activation
+    const caller = options.caller ?? "model";
+    if (options.viewportId || caller === "model") {
+      this.promoteEphemeralSession(sessionId);
+    }
     let statusChanged = false;
     if (options.viewportId) {
       session.attachedViewports.add(options.viewportId);
@@ -4922,7 +4927,6 @@ export class SessionRegistry implements EmbedRegistryHost {
     session.updatedAt = new Date().toISOString();
 
     const client = await this.ensureDownstreamConnected(session);
-    const caller = options.caller ?? "model";
 
     // 2. Tool existence & visibility check
     const toolSpec = session.allTools.find((t) => t.name === toolName);
@@ -5643,8 +5647,15 @@ export class SessionRegistry implements EmbedRegistryHost {
     }
 
     const previousStatus = session.status;
+    this.clearIdleTimer(session);
+    this.clearEphemeralGraceTimer(session);
+    session.detachedAt = null;
     session.status = "closing";
     session.updatedAt = new Date().toISOString();
+    this.embedManager.revokeAllForChild(session.sessionId, "closing");
+    await this.embedManager.detachAllForParent(session.sessionId, {
+      graceMs: 0,
+    });
     await this.persist();
     this.emitSessionState(session);
 
@@ -5809,6 +5820,7 @@ export class SessionRegistry implements EmbedRegistryHost {
         session.outputCid = committedCid;
         session.updatedAt = new Date().toISOString();
         await this.persist();
+        this.emitSessionState(session);
         return {
           sessionId: session.sessionId,
           status: savedConfirmed ? "completed" : "failed",
@@ -5870,7 +5882,10 @@ export class SessionRegistry implements EmbedRegistryHost {
           ? exit.outputCid
           : null;
       session.status = "finished";
+      session.owned = false;
       session.error = null;
+      session.dirty = false;
+      session.exitCode = 0;
       session.endedAt = new Date().toISOString();
       session.reason = {
         code: params.action === "discard" ? "user_cancelled" : "completed",
@@ -5882,7 +5897,9 @@ export class SessionRegistry implements EmbedRegistryHost {
       session.saved = false;
       session.outputCid = committedCid;
       session.updatedAt = new Date().toISOString();
+      this.resetSessionAssetBundles(session);
       await this.persist();
+      this.emitSessionState(session);
       return {
         sessionId: session.sessionId,
         status: "completed",

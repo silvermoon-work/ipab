@@ -238,6 +238,7 @@ interface MockChannelAppOptions {
     name: string,
     args: Record<string, unknown>,
   ) => {
+    readonly isError?: boolean;
     readonly content: Array<{ readonly type: "text"; readonly text: string }>;
     readonly structuredContent?: Record<string, unknown>;
   };
@@ -2842,5 +2843,705 @@ describe("daemon-embed-session (TC-E01..TC-E15)", () => {
     expect(polled.events.length).toBeLessThanOrEqual(32);
     expect(polled.seq).toBeGreaterThan(startSeq);
     expect(polled.snapshot.sessionId).toBe(child.sessionId);
+  });
+
+  it("Issue #1: pollEmbedEvents delivers embed-revoked cleanly even when afterSeq === child.eventSeq", async () => {
+    const dir = await createWorkDir("issue1-revoked");
+    const consoleCid = await fakeCid("issue1-console");
+    const noteCid = await fakeCid("issue1-note");
+    const consoleMock = await createMockChannelApp();
+    const noteMock = await createMockChannelApp({
+      lifecycle: { kind: "open-v1" },
+    });
+
+    let runSeq = 0;
+    const registry = new SessionRegistry({
+      stateDir: dir,
+      getDaemonPort: () => 45181,
+      getBuiltinConsoleCid: () => consoleCid,
+      isProcessAlive: () => true,
+      runHost: {
+        prepareRun: (params) =>
+          Promise.resolve(
+            makePreparedRun({
+              runId: `run-${String(++runSeq)}`,
+              origin: params.origin,
+              appCid: params.appCid ?? noteCid,
+              dir,
+            }),
+          ),
+        runIpc: () => Promise.resolve(null),
+        finishRun: () => Promise.resolve({ exitCode: 0, record: {} as never }),
+        cancelRun: () => Promise.resolve({ exitCode: 1, record: {} as never }),
+      },
+      startManagedApp: (prepared) =>
+        prepared.appCid === consoleCid ? consoleMock.managed : noteMock.managed,
+    });
+    cleanups.push(() => registry.shutdown());
+
+    const parent = (await registry.execSession({ app: consoleCid })).session;
+    const child = (
+      await registry.openSession({ target: "ipab://local/n1", app: noteCid })
+    ).session;
+    const handle = await registry.embedManager.openEmbed(
+      parent.sessionId,
+      { kind: "session", sessionId: child.sessionId },
+      { kind: "privileged-console" },
+    );
+
+    const exactSeq = registry.getSessionEventSeq(child.sessionId);
+    const inFlightPoll = registry.embedManager.pollEmbedEvents(
+      parent.sessionId,
+      {
+        embedId: handle.embedId,
+        afterSeq: exactSeq,
+        timeoutMs: 10_000,
+      },
+    );
+
+    // Revoke without advancing child.eventSeq (simulating detachEmbed while long-poll is in-flight)
+    await registry.embedManager.detachEmbed(parent.sessionId, {
+      embedId: handle.embedId,
+      graceMs: 0,
+    });
+
+    const pollResult = await inFlightPoll;
+    const revokedEvent = pollResult.events.find(
+      (ev) => ev.kind === "embed-revoked",
+    );
+    expect(revokedEvent).toBeDefined();
+    expect(revokedEvent).toMatchObject({
+      kind: "embed-revoked",
+      reason: "detached",
+    });
+    expect(revokedEvent!.seq).toBeGreaterThan(exactSeq);
+    expect(pollResult.seq).toBeGreaterThanOrEqual(revokedEvent!.seq);
+  });
+
+  it("Issue #2: external viewSession and callTool promote ephemeral embedded sessions and cancel grace timers", async () => {
+    const dir = await createWorkDir("issue2-promote");
+    const consoleCid = await fakeCid("issue2-console");
+    const noteCid = await fakeCid("issue2-note");
+    const consoleMock = await createMockChannelApp();
+    const noteMocks = [
+      await createMockChannelApp({ lifecycle: { kind: "open-v1" } }),
+      await createMockChannelApp({ lifecycle: { kind: "open-v1" } }),
+      await createMockChannelApp({ lifecycle: { kind: "open-v1" } }),
+    ];
+    let noteIdx = 0;
+
+    let runSeq = 0;
+    const registry = new SessionRegistry({
+      stateDir: dir,
+      getDaemonPort: () => 45182,
+      getBuiltinConsoleCid: () => consoleCid,
+      isProcessAlive: () => true,
+      runHost: {
+        prepareRun: (params) =>
+          Promise.resolve(
+            makePreparedRun({
+              runId: `run-${String(++runSeq)}`,
+              origin: params.origin,
+              appCid: params.appCid ?? noteCid,
+              dir,
+            }),
+          ),
+        runIpc: () => Promise.resolve(null),
+        finishRun: () => Promise.resolve({ exitCode: 0, record: {} as never }),
+        cancelRun: () => Promise.resolve({ exitCode: 1, record: {} as never }),
+      },
+      startManagedApp: (prepared) => {
+        if (prepared.appCid === consoleCid) return consoleMock.managed;
+        return noteMocks[noteIdx++]!.managed;
+      },
+    });
+    cleanups.push(() => registry.shutdown());
+
+    const parent = (await registry.execSession({ app: consoleCid })).session;
+
+    // Case A: internal embed RPC (caller: "app", no viewportId) does NOT promote, whereas viewSession DOES
+    const hA = await registry.embedManager.openEmbed(
+      parent.sessionId,
+      {
+        kind: "target",
+        target: "ipab://local/doc-a",
+        appCid: noteCid,
+        newSession: true,
+      },
+      { kind: "privileged-console" },
+    );
+    expect(hA.attachMode).toBe("ephemeral_spawn");
+    await registry.embedManager.handleEmbedRpc(parent.sessionId, {
+      embedId: hA.embedId,
+      payload: {
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: { name: "note_get", arguments: {} },
+      },
+    });
+    expect(
+      registry.getEmbedSessionRecord(hA.childSessionId)?.ephemeralLifecycle
+        .kind,
+    ).toBe("ephemeral-active");
+
+    await registry.embedManager.detachEmbed(parent.sessionId, {
+      embedId: hA.embedId,
+      graceMs: 120,
+    });
+    expect(
+      registry.getEmbedSessionRecord(hA.childSessionId)?.ephemeralLifecycle
+        .kind,
+    ).toBe("ephemeral-grace-pending");
+
+    await registry.viewSession(hA.childSessionId);
+    expect(
+      registry.getEmbedSessionRecord(hA.childSessionId)?.ephemeralLifecycle
+        .kind,
+    ).toBe("managed");
+    await new Promise((r) => setTimeout(r, 180));
+    expect(registry.snapshotSession(hA.childSessionId)?.status).toBe("active");
+
+    // Case B: external callTool with caller: "model" promotes & cancels grace timer
+    const hB = await registry.embedManager.openEmbed(
+      parent.sessionId,
+      {
+        kind: "target",
+        target: "ipab://local/doc-b",
+        appCid: noteCid,
+        newSession: true,
+      },
+      { kind: "privileged-console" },
+    );
+    await registry.embedManager.detachEmbed(parent.sessionId, {
+      embedId: hB.embedId,
+      graceMs: 120,
+    });
+    expect(
+      registry.getEmbedSessionRecord(hB.childSessionId)?.ephemeralLifecycle
+        .kind,
+    ).toBe("ephemeral-grace-pending");
+
+    await registry.callTool(
+      hB.childSessionId,
+      "note_get",
+      {},
+      {
+        caller: "model",
+      },
+    );
+    expect(
+      registry.getEmbedSessionRecord(hB.childSessionId)?.ephemeralLifecycle
+        .kind,
+    ).toBe("managed");
+    await new Promise((r) => setTimeout(r, 180));
+    expect(registry.snapshotSession(hB.childSessionId)?.status).toBe("active");
+
+    // Case C: external callTool with viewportId (even caller: "app") promotes
+    const hC = await registry.embedManager.openEmbed(
+      parent.sessionId,
+      {
+        kind: "target",
+        target: "ipab://local/doc-c",
+        appCid: noteCid,
+        newSession: true,
+      },
+      { kind: "privileged-console" },
+    );
+    await registry.callTool(
+      hC.childSessionId,
+      "note_get",
+      {},
+      { caller: "app", viewportId: "ext-vp-1" },
+    );
+    expect(
+      registry.getEmbedSessionRecord(hC.childSessionId)?.ephemeralLifecycle
+        .kind,
+    ).toBe("managed");
+    const detachC = await registry.embedManager.detachEmbed(parent.sessionId, {
+      embedId: hC.embedId,
+      graceMs: 0,
+    });
+    expect(detachC.outcome.kind).toBe("detached");
+    expect(registry.snapshotSession(hC.childSessionId)?.status).toBe("active");
+  });
+
+  it("Issue #3: dirtyPolicy save preserves edits and promotes to managed when save fails or no save tool exists", async () => {
+    const dir = await createWorkDir("issue3-save-fail");
+    const consoleCid = await fakeCid("issue3-console");
+    const failSaveCid = await fakeCid("issue3-fail-save");
+    const noSaveCid = await fakeCid("issue3-no-save");
+    const consoleMock = await createMockChannelApp();
+    const failSaveAppA = await createMockChannelApp({
+      lifecycle: { kind: "open-v1" },
+      onToolCall: (name) => {
+        if (name === "save" || name === "open_save") {
+          return {
+            isError: true,
+            content: [{ type: "text", text: "disk full while saving" }],
+          };
+        }
+        return { content: [{ type: "text", text: `ok:${name}` }] };
+      },
+    });
+    const noSaveAppB = await createMockChannelApp({
+      lifecycle: { kind: "open-v1" },
+      tools: [
+        {
+          name: "note_get",
+          description: "Read note",
+          annotations: { readOnlyHint: true },
+          uiResourceUri: "ui://app/main",
+        },
+        {
+          name: "close",
+          description: "Close app",
+          annotations: { readOnlyHint: false },
+        },
+      ],
+    });
+    const failSaveAppC = await createMockChannelApp({
+      lifecycle: { kind: "open-v1" },
+      onToolCall: (name) => {
+        if (name === "save" || name === "open_save") {
+          return {
+            isError: true,
+            content: [{ type: "text", text: "disk full while saving" }],
+          };
+        }
+        return { content: [{ type: "text", text: `ok:${name}` }] };
+      },
+    });
+    const failSaveQueue = [failSaveAppA, failSaveAppC];
+    let failIdx = 0;
+
+    let runSeq = 0;
+    const registry = new SessionRegistry({
+      stateDir: dir,
+      getDaemonPort: () => 45183,
+      getBuiltinConsoleCid: () => consoleCid,
+      isProcessAlive: () => true,
+      runHost: {
+        prepareRun: (params) =>
+          Promise.resolve(
+            makePreparedRun({
+              runId: `run-${String(++runSeq)}`,
+              origin: params.origin,
+              appCid: params.appCid ?? failSaveCid,
+              dir,
+            }),
+          ),
+        runIpc: () => Promise.resolve(null),
+        finishRun: () => Promise.resolve({ exitCode: 0, record: {} as never }),
+        cancelRun: () => Promise.resolve({ exitCode: 1, record: {} as never }),
+      },
+      startManagedApp: (prepared) => {
+        if (prepared.appCid === consoleCid) return consoleMock.managed;
+        if (prepared.appCid === noSaveCid) return noSaveAppB.managed;
+        return failSaveQueue[failIdx++]!.managed;
+      },
+    });
+    cleanups.push(() => registry.shutdown());
+
+    const parent = (await registry.execSession({ app: consoleCid })).session;
+    const inputCid = await fakeCid("issue3-input");
+
+    // Case A: save returns isError=true with graceMs=0 -> throws EMBED_SAVE_FAILED & keeps dirty session detached+managed
+    const hA = await registry.embedManager.openEmbed(
+      parent.sessionId,
+      {
+        kind: "target",
+        target: "ipab://local/dirty-a",
+        appCid: failSaveCid,
+        newSession: true,
+      },
+      { kind: "privileged-console" },
+    );
+    registry.reportOpenSessionMetadata(
+      registry.snapshotSession(hA.childSessionId)!.runId!,
+      {
+        sequence: 1,
+        revision: 1,
+        status: "open",
+        inputCid,
+        dirty: true,
+        changedFromInput: true,
+      },
+    );
+    let errA: unknown = null;
+    try {
+      await registry.embedManager.detachEmbed(parent.sessionId, {
+        embedId: hA.embedId,
+        graceMs: 0,
+        dirtyPolicy: "save",
+      });
+    } catch (cause) {
+      errA = cause;
+    }
+    expect(errA).toBeInstanceOf(HostError);
+    expect((errA as HostError).code).toBe("EMBED_SAVE_FAILED");
+    expect((errA as HostError).message).toContain("disk full while saving");
+    expect(registry.snapshotSession(hA.childSessionId)?.status).toBe(
+      "detached",
+    );
+    expect(
+      registry.getEmbedSessionRecord(hA.childSessionId)?.ephemeralLifecycle
+        .kind,
+    ).toBe("managed");
+    expect(failSaveAppA.receivedToolCalls).not.toContain("close");
+
+    // Case B: no save tool available -> throws EMBED_SAVE_FAILED & preserves dirty session as managed+detached
+    const hB = await registry.embedManager.openEmbed(
+      parent.sessionId,
+      {
+        kind: "target",
+        target: "ipab://local/dirty-b",
+        appCid: noSaveCid,
+        newSession: true,
+      },
+      { kind: "privileged-console" },
+    );
+    registry.reportOpenSessionMetadata(
+      registry.snapshotSession(hB.childSessionId)!.runId!,
+      {
+        sequence: 1,
+        revision: 1,
+        status: "open",
+        inputCid,
+        dirty: true,
+        changedFromInput: true,
+      },
+    );
+    let errB: unknown = null;
+    try {
+      await registry.embedManager.detachEmbed(parent.sessionId, {
+        embedId: hB.embedId,
+        graceMs: 0,
+        dirtyPolicy: "save",
+      });
+    } catch (cause) {
+      errB = cause;
+    }
+    expect(errB).toBeInstanceOf(HostError);
+    expect((errB as HostError).code).toBe("EMBED_SAVE_FAILED");
+    expect((errB as HostError).message).toContain("no save tool available");
+    expect(registry.snapshotSession(hB.childSessionId)?.status).toBe(
+      "detached",
+    );
+    expect(
+      registry.getEmbedSessionRecord(hB.childSessionId)?.ephemeralLifecycle
+        .kind,
+    ).toBe("managed");
+    expect(noSaveAppB.receivedToolCalls).not.toContain("close");
+
+    // Case C: save fails inside grace timer callback -> promotes to managed & never closes
+    const hC = await registry.embedManager.openEmbed(
+      parent.sessionId,
+      {
+        kind: "target",
+        target: "ipab://local/dirty-c",
+        appCid: failSaveCid,
+        newSession: true,
+      },
+      { kind: "privileged-console" },
+    );
+    registry.reportOpenSessionMetadata(
+      registry.snapshotSession(hC.childSessionId)!.runId!,
+      {
+        sequence: 1,
+        revision: 1,
+        status: "open",
+        inputCid,
+        dirty: true,
+        changedFromInput: true,
+      },
+    );
+    const resC = await registry.embedManager.detachEmbed(parent.sessionId, {
+      embedId: hC.embedId,
+      graceMs: 40,
+      dirtyPolicy: "save",
+    });
+    expect(resC.outcome.kind).toBe("grace-scheduled");
+    await new Promise((r) => setTimeout(r, 140));
+    expect(registry.snapshotSession(hC.childSessionId)?.status).toBe(
+      "detached",
+    );
+    expect(
+      registry.getEmbedSessionRecord(hC.childSessionId)?.ephemeralLifecycle
+        .kind,
+    ).toBe("managed");
+    expect(failSaveAppC.receivedToolCalls).not.toContain("close");
+  });
+
+  it("Issue #4: closeSessionVerified revokes child embeds, cascade-detaches parent embeds, resets assets, and emits finished state", async () => {
+    const dir = await createWorkDir("issue4-verified-close");
+    const consoleCid = await fakeCid("issue4-console");
+    const noteCid = await fakeCid("issue4-note");
+    const consoleMock = await createMockChannelApp();
+    const noteMocks = [
+      await createMockChannelApp({ lifecycle: { kind: "open-v1" } }),
+      await createMockChannelApp({ lifecycle: { kind: "open-v1" } }),
+    ];
+    let noteIdx = 0;
+
+    let runSeq = 0;
+    const registry = new SessionRegistry({
+      stateDir: dir,
+      getDaemonPort: () => 45184,
+      getBuiltinConsoleCid: () => consoleCid,
+      isProcessAlive: () => true,
+      runHost: {
+        prepareRun: (params) =>
+          Promise.resolve(
+            makePreparedRun({
+              runId: `run-${String(++runSeq)}`,
+              origin: params.origin,
+              appCid: params.appCid ?? noteCid,
+              dir,
+            }),
+          ),
+        runIpc: () => Promise.resolve(null),
+        finishRun: () => Promise.resolve({ exitCode: 0, record: {} as never }),
+        cancelRun: () => Promise.resolve({ exitCode: 1, record: {} as never }),
+      },
+      startManagedApp: (prepared) => {
+        if (prepared.appCid === consoleCid) return consoleMock.managed;
+        return noteMocks[noteIdx++]!.managed;
+      },
+    });
+    cleanups.push(() => registry.shutdown());
+
+    const parent = (await registry.execSession({ app: consoleCid })).session;
+    const child = (
+      await registry.openSession({ target: "ipab://local/v1", app: noteCid })
+    ).session;
+    const hChild = await registry.embedManager.openEmbed(
+      parent.sessionId,
+      { kind: "session", sessionId: child.sessionId },
+      { kind: "privileged-console" },
+    );
+
+    const childStatuses: string[] = [];
+    const unsubChild = registry.subscribeSessionEvents(
+      child.sessionId,
+      (ev) => {
+        childStatuses.push(ev.status);
+      },
+    );
+    const childSeq = registry.getSessionEventSeq(child.sessionId);
+    const pollBeforeDiscard = registry.embedManager.pollEmbedEvents(
+      parent.sessionId,
+      { embedId: hChild.embedId, afterSeq: childSeq, timeoutMs: 10_000 },
+    );
+
+    const discardRes = await registry.closeSessionVerified({
+      sessionId: child.sessionId,
+      action: "discard",
+    });
+    unsubChild();
+    expect(discardRes.status).toBe("completed");
+    expect(registry.embedManager.getAttachment(hChild.embedId)).toBeUndefined();
+    const pollRes = await pollBeforeDiscard;
+    expect(pollRes.events.some((ev) => ev.kind === "embed-revoked")).toBe(true);
+    expect(childStatuses).toContain("closing");
+    expect(childStatuses[childStatuses.length - 1]).toBe("finished");
+
+    // Now spawn an ephemeral child under parent and close parent via closeSessionVerified(action: "close")
+    const hEph = await registry.embedManager.openEmbed(
+      parent.sessionId,
+      {
+        kind: "target",
+        target: "ipab://local/v2",
+        appCid: noteCid,
+        newSession: true,
+      },
+      { kind: "privileged-console" },
+    );
+    const parentStatuses: string[] = [];
+    const unsubParent = registry.subscribeSessionEvents(
+      parent.sessionId,
+      (ev) => {
+        parentStatuses.push(ev.status);
+      },
+    );
+    const closeParentRes = await registry.closeSessionVerified({
+      sessionId: parent.sessionId,
+      action: "close",
+    });
+    unsubParent();
+    expect(closeParentRes.status).toBe("completed");
+    expect(registry.embedManager.getAttachment(hEph.embedId)).toBeUndefined();
+    expect(registry.snapshotSession(hEph.childSessionId)?.status).toBe(
+      "finished",
+    );
+    expect(parentStatuses).toContain("closing");
+    expect(parentStatuses[parentStatuses.length - 1]).toBe("finished");
+  });
+
+  it("Issue #5: guards openEmbed against closing-parent and quota-race TOCTOU without leaking ephemeral children", async () => {
+    const dir = await createWorkDir("issue5-toctou");
+    const consoleCid = await fakeCid("issue5-console");
+    const noteCid = await fakeCid("issue5-note");
+    const consoleMock = await createMockChannelApp();
+    const childMockA = await createMockChannelApp({
+      lifecycle: { kind: "open-v1" },
+    });
+
+    let runSeq = 0;
+    let releaseSpawnGate: (() => void) | null = null;
+    let spawnedChildIdA: string | null = null;
+
+    const registry = new SessionRegistry({
+      stateDir: dir,
+      getDaemonPort: () => 45185,
+      getBuiltinConsoleCid: () => consoleCid,
+      isProcessAlive: () => true,
+      embedLimits: { maxEmbedsPerParent: 1 },
+      runHost: {
+        prepareRun: async (params) => {
+          const runId = `run-${String(++runSeq)}`;
+          if (params.appCid !== consoleCid && releaseSpawnGate === null) {
+            await new Promise<void>((res) => {
+              releaseSpawnGate = res;
+            });
+          }
+          return makePreparedRun({
+            runId,
+            origin: params.origin,
+            appCid: params.appCid ?? noteCid,
+            dir,
+          });
+        },
+        runIpc: () => Promise.resolve(null),
+        finishRun: () => Promise.resolve({ exitCode: 0, record: {} as never }),
+        cancelRun: () => Promise.resolve({ exitCode: 1, record: {} as never }),
+      },
+      startManagedApp: (prepared, opts) => {
+        if (prepared.appCid === consoleCid) return consoleMock.managed;
+        spawnedChildIdA = opts.sessionId;
+        return childMockA.managed;
+      },
+    });
+    cleanups.push(() => registry.shutdown());
+
+    // Case A: Parent closes while ephemeral child spawn is in flight -> rejects & cleans up orphan child
+    const parentA = (await registry.execSession({ app: consoleCid })).session;
+    const racingOpenA = registry.embedManager.openEmbed(
+      parentA.sessionId,
+      {
+        kind: "target",
+        target: "ipab://local/race-close",
+        appCid: noteCid,
+        newSession: true,
+      },
+      { kind: "privileged-console" },
+    );
+
+    // Wait until prepareRun is paused on the gate, then close parentA and release gate
+    await new Promise((r) => setTimeout(r, 30));
+    const closePromise = registry.closeSession({
+      sessionId: parentA.sessionId,
+    });
+    const gateA = releaseSpawnGate as (() => void) | null;
+    releaseSpawnGate = () => {};
+    gateA?.();
+
+    await expect(racingOpenA).rejects.toMatchObject({
+      code: "EMBED_SESSION_UNAVAILABLE",
+    });
+    await closePromise;
+
+    expect(spawnedChildIdA).not.toBeNull();
+    expect(registry.snapshotSession(spawnedChildIdA!)?.status).toBe("finished");
+    expect(registry.embedManager.getActiveAttachmentCount()).toBe(0);
+
+    // Case B: Two concurrent spawns racing on maxEmbedsPerParent=1 -> 1 succeeds, 1 fails with EMBED_QUOTA_EXCEEDED and cleans up its orphan
+    const dir2 = await createWorkDir("issue5-quota");
+    const consoleMock2 = await createMockChannelApp();
+    const quotaChildMocks = [
+      await createMockChannelApp({ lifecycle: { kind: "open-v1" } }),
+      await createMockChannelApp({ lifecycle: { kind: "open-v1" } }),
+    ];
+    let quotaIdx = 0;
+    const quotaSpawnedIds: string[] = [];
+    const gates: Array<() => void> = [];
+
+    const registry2 = new SessionRegistry({
+      stateDir: dir2,
+      getDaemonPort: () => 45186,
+      getBuiltinConsoleCid: () => consoleCid,
+      isProcessAlive: () => true,
+      embedLimits: { maxEmbedsPerParent: 1 },
+      runHost: {
+        prepareRun: async (params) => {
+          const runId = `run-q-${String(++runSeq)}`;
+          if (params.appCid !== consoleCid) {
+            await new Promise<void>((res) => {
+              gates.push(res);
+            });
+          }
+          return makePreparedRun({
+            runId,
+            origin: params.origin,
+            appCid: params.appCid ?? noteCid,
+            dir: dir2,
+          });
+        },
+        runIpc: () => Promise.resolve(null),
+        finishRun: () => Promise.resolve({ exitCode: 0, record: {} as never }),
+        cancelRun: () => Promise.resolve({ exitCode: 1, record: {} as never }),
+      },
+      startManagedApp: (prepared, opts) => {
+        if (prepared.appCid === consoleCid) return consoleMock2.managed;
+        quotaSpawnedIds.push(opts.sessionId);
+        return quotaChildMocks[quotaIdx++]!.managed;
+      },
+    });
+    cleanups.push(() => registry2.shutdown());
+
+    const parentB = (await registry2.execSession({ app: consoleCid })).session;
+    const p1 = registry2.embedManager.openEmbed(
+      parentB.sessionId,
+      {
+        kind: "target",
+        target: "ipab://local/q1",
+        appCid: noteCid,
+        newSession: true,
+      },
+      { kind: "privileged-console" },
+    );
+    const p2 = registry2.embedManager.openEmbed(
+      parentB.sessionId,
+      {
+        kind: "target",
+        target: "ipab://local/q2",
+        appCid: noteCid,
+        newSession: true,
+      },
+      { kind: "privileged-console" },
+    );
+    await new Promise((r) => setTimeout(r, 40));
+    expect(gates).toHaveLength(2);
+    for (const release of gates) release();
+
+    const settled = await Promise.allSettled([p1, p2]);
+    const fulfilled = settled.filter((r) => r.status === "fulfilled");
+    const rejected = settled.filter((r) => r.status === "rejected");
+    expect(fulfilled).toHaveLength(1);
+    expect(rejected).toHaveLength(1);
+    expect((rejected[0] as PromiseRejectedResult).reason).toMatchObject({
+      code: "EMBED_QUOTA_EXCEEDED",
+    });
+
+    const winnerId = (
+      fulfilled[0] as PromiseFulfilledResult<{ childSessionId: string }>
+    ).value.childSessionId;
+    expect(quotaSpawnedIds).toHaveLength(2);
+    expect(registry2.embedManager.getActiveAttachmentCount()).toBe(1);
+    for (const sid of quotaSpawnedIds) {
+      if (sid !== winnerId) {
+        expect(registry2.snapshotSession(sid)?.status).toBe("finished");
+      }
+    }
   });
 });

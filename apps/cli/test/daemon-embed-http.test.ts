@@ -541,7 +541,8 @@ describe("daemon-embed-http (TC-E16..TC-E20)", () => {
       "frame-src 'none';",
     );
 
-    // 3. Active depth-0 embed-capable parent gets exact /ui/r/ prefix & private, no-cache
+    // 3. Active depth-0 embed-capable parent gets BOTH loopback origins in frame-src & private, no-cache
+    const expectedDualFrameSrc = `frame-src http://127.0.0.1:${String(port)}/ui/r/ http://localhost:${String(port)}/ui/r/;`;
     const con127 = await sendRawHttp({
       port,
       method: "GET",
@@ -551,9 +552,7 @@ describe("daemon-embed-http (TC-E16..TC-E20)", () => {
     expect(con127.status).toBe(200);
     expect(con127.headers["cache-control"]).toBe("private, no-cache");
     const con127Csp = String(con127.headers["content-security-policy"] ?? "");
-    expect(con127Csp).toContain(
-      `frame-src http://127.0.0.1:${String(port)}/ui/r/;`,
-    );
+    expect(con127Csp).toContain(expectedDualFrameSrc);
     expect(con127Csp).not.toContain("frame-src *");
     expect(con127Csp).not.toContain("/ui/sessions/");
 
@@ -565,7 +564,7 @@ describe("daemon-embed-http (TC-E16..TC-E20)", () => {
     });
     expect(conLocal.status).toBe(200);
     expect(String(conLocal.headers["content-security-policy"] ?? "")).toContain(
-      `frame-src http://localhost:${String(port)}/ui/r/;`,
+      expectedDualFrameSrc,
     );
 
     // 4. After closing consoleSession, CID is no longer embed-capable and is reclaimed (404)
@@ -1062,5 +1061,150 @@ describe("daemon-embed-http (TC-E16..TC-E20)", () => {
     });
     expect(expiredRes.status).toBe(403);
     expect(expiredRes.body).toContain("EMBED_REVOKED");
+  });
+
+  it("Issue #7: Daemon Web UI close button does not wait on or abort for in-flight console_embed_events long-poll", async () => {
+    const fx = await setupHttpFixture("issue7-close-nonblocking");
+    const { port, registry } = fx;
+    const host = `127.0.0.1:${String(port)}`;
+
+    const consoleSession = (
+      await registry.execSession({ app: fx.consoleAppCid })
+    ).session;
+    const hostPath = registry.getSessionBrowserHostPath(
+      consoleSession.sessionId,
+    )!;
+    const hostPageRes = await sendRawHttp({
+      port,
+      method: "GET",
+      path: hostPath,
+      headers: { host },
+    });
+    expect(hostPageRes.status).toBe(200);
+
+    const scriptMatch = /<script nonce="([^"]+)">([\s\S]*?)<\/script>/.exec(
+      hostPageRes.body,
+    );
+    expect(scriptMatch).not.toBeNull();
+
+    let messageHandler: ((event: unknown) => void) | null = null;
+    let closeClickHandler: (() => Promise<void>) | null = null;
+    let closePostCalled = false;
+    let bannerText = "";
+
+    const frameContentWindow = {
+      postMessage: () => {},
+    };
+    const elements: Record<string, unknown> = {
+      "app-frame": {
+        contentWindow: frameContentWindow,
+        style: {},
+      },
+      "close-session-btn": {
+        style: {},
+        disabled: false,
+        addEventListener: (type: string, fn: () => Promise<void>) => {
+          if (type === "click") closeClickHandler = fn;
+        },
+      },
+      "status-banner": {
+        textContent: "",
+        classList: {
+          add: () => {},
+          remove: () => {},
+          toggle: () => {},
+        },
+        set textContentValue(val: string) {
+          bannerText = val;
+        },
+      },
+      "session-status": { textContent: "active" },
+      "dirty-badge": { style: {} },
+      "confirmed-cid-badge": { style: {}, textContent: "" },
+    };
+    Object.defineProperty(elements["status-banner"], "textContent", {
+      get: () => bannerText,
+      set: (val: string) => {
+        bannerText = val;
+      },
+    });
+
+    const mockFetch = (
+      url: string,
+      init?: { readonly body?: string },
+    ): Promise<{
+      readonly ok: boolean;
+      readonly status: number;
+      json(): Promise<unknown>;
+    }> => {
+      if (url.endsWith("/close")) {
+        closePostCalled = true;
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          json: () =>
+            Promise.resolve({
+              status: "finished",
+              saved: false,
+              outputCid: null,
+            }),
+        });
+      }
+      if (
+        url.endsWith("/rpc") &&
+        init?.body?.includes("console_embed_events")
+      ) {
+        // Never resolves — simulates a 20s long-poll still in-flight when Close Session is clicked
+        return new Promise(() => {});
+      }
+      return Promise.resolve({
+        ok: true,
+        status: 200,
+        json: () => Promise.resolve({ jsonrpc: "2.0", id: 1, result: {} }),
+      });
+    };
+
+    runInNewContext(scriptMatch![2]!, {
+      window: {
+        location: { origin: `http://${host}` },
+        matchMedia: () => ({ matches: false }),
+        addEventListener: (type: string, fn: (event: unknown) => void) => {
+          if (type === "message") messageHandler = fn;
+        },
+      },
+      document: {
+        visibilityState: "hidden",
+        getElementById: (id: string) => elements[id] ?? null,
+      },
+      URL,
+      encodeURIComponent,
+      EventSource: undefined,
+      setInterval: () => 1,
+      clearInterval: () => {},
+      fetch: mockFetch,
+    });
+
+    expect(messageHandler).not.toBeNull();
+    expect(closeClickHandler).not.toBeNull();
+
+    // Start an in-flight console_embed_events long-poll from the iframe
+    messageHandler!({
+      source: frameContentWindow,
+      origin: "null",
+      data: {
+        jsonrpc: "2.0",
+        id: 77,
+        method: "tools/call",
+        params: {
+          name: "console_embed_events",
+          arguments: { embedId: "emb_1" },
+        },
+      },
+    });
+
+    // Clicking Close Session must complete immediately without waiting for console_embed_events
+    await closeClickHandler!();
+    expect(closePostCalled).toBe(true);
+    expect(bannerText).not.toContain("pending App operation failed");
   });
 });

@@ -141,11 +141,10 @@ export function buildStaticAssetCsp(
     Number.isInteger(port) &&
     port > 0 &&
     port <= 65535;
-  let origin: string | null = null;
   let scopedSource = "'none'";
   if (hasValidPort) {
     const normalizedHost = hostHeader?.toLowerCase() ?? "";
-    origin =
+    const origin =
       normalizedHost === `localhost:${String(port)}`
         ? `http://localhost:${String(port)}`
         : `http://127.0.0.1:${String(port)}`;
@@ -154,8 +153,8 @@ export function buildStaticAssetCsp(
     }
   }
   const frameSrc =
-    policy.allowEmbedFrames && origin !== null
-      ? `${origin}${STATIC_ASSET_ROUTE_PREFIX}`
+    policy.allowEmbedFrames && hasValidPort
+      ? `http://127.0.0.1:${String(port)}${STATIC_ASSET_ROUTE_PREFIX} http://localhost:${String(port)}${STATIC_ASSET_ROUTE_PREFIX}`
       : "'none'";
   return (
     `default-src 'none'; ` +

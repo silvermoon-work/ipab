@@ -639,7 +639,7 @@ describe("System Console UI & dual adapters (mock)", { tags: ["mock"] }, () => {
           .click();
         await Promise.resolve();
       });
-      expect(container.textContent).toContain("Finish & Save");
+      expect(container.textContent).toContain("关闭");
 
       await act(async () => {
         buttons()
@@ -651,7 +651,7 @@ describe("System Console UI & dual adapters (mock)", { tags: ["mock"] }, () => {
 
       await act(async () => {
         buttons()
-          .find((b) => b.textContent === "Finish & Save")!
+          .find((b) => b.textContent === "关闭")!
           .click();
         await Promise.resolve();
       });
@@ -668,7 +668,7 @@ describe("System Console UI & dual adapters (mock)", { tags: ["mock"] }, () => {
       // Confirm close invokes closeCommit with confirmed: true
       await act(async () => {
         buttons()
-          .find((b) => b.textContent === "Finish & Save")!
+          .find((b) => b.textContent === "关闭")!
           .click();
         await Promise.resolve();
       });
@@ -983,7 +983,7 @@ describe("System Console UI & dual adapters (mock)", { tags: ["mock"] }, () => {
       );
       await act(async () => {
         buttons()
-          .find((b) => b.textContent === "Discard & Close")!
+          .find((b) => b.textContent === "关闭")!
           .click();
         await Promise.resolve();
       });
@@ -991,7 +991,7 @@ describe("System Console UI & dual adapters (mock)", { tags: ["mock"] }, () => {
 
       await act(async () => {
         buttons()
-          .find((b) => b.textContent === "Discard & Close")!
+          .find((b) => b.textContent === "关闭")!
           .click();
         await Promise.resolve();
       });
@@ -999,8 +999,10 @@ describe("System Console UI & dual adapters (mock)", { tags: ["mock"] }, () => {
         new Error("ticket stale"),
       );
       await act(async () => {
-        buttons()
-          .find((b) => b.textContent === "确认放弃草稿关闭")!
+        container
+          .querySelector<HTMLButtonElement>(
+            '[data-testid="close-confirm-submit"]',
+          )!
           .click();
         await Promise.resolve();
       });
@@ -6065,7 +6067,7 @@ describe(
         });
         await act(async () => {
           [...container.querySelectorAll("button")]
-            .find((b) => b.textContent === "保存并关闭")!
+            .find((b) => b.textContent === "关闭")!
             .click();
           await flush();
         });
@@ -6612,13 +6614,16 @@ describe(
         const normalGroup = container.querySelector(
           '[data-testid="session-actions-normal"]',
         )!;
-        expect(normalGroup.textContent).toContain("先保存再关闭");
-        expect(normalGroup.textContent).toContain("放弃草稿关闭");
+        expect(normalGroup.textContent).toContain("关闭");
+        expect(normalGroup.textContent).not.toContain("先保存再关闭");
+        expect(normalGroup.textContent).not.toContain("放弃草稿关闭");
         expect(normalGroup.textContent).not.toContain("正常关闭");
 
         await act(async () => {
-          [...normalGroup.querySelectorAll("button")]
-            .find((b) => b.textContent === "先保存再关闭")!
+          normalGroup
+            .querySelector<HTMLButtonElement>(
+              '[data-testid="session-close-trigger"]',
+            )!
             .click();
           await flush();
         });
@@ -6626,22 +6631,16 @@ describe(
           container.querySelector('[data-testid="close-dirty-three-way"]'),
         ).toBeTruthy();
         expect(
-          container.querySelector('[data-testid="close-switch-dirty-action"]')
+          container.querySelector('[data-testid="close-switch-dirty-action"]'),
+        ).toBeNull();
+        expect(
+          container.querySelector('[data-testid="close-confirm-save"]')
             ?.textContent,
-        ).toContain("改用放弃草稿关闭");
-
-        await act(async () => {
-          container
-            .querySelector<HTMLButtonElement>(
-              '[data-testid="close-switch-dirty-action"]',
-            )!
-            .click();
-          await flush();
-        });
-        expect(client.closePreview).toHaveBeenCalledWith({
-          sessionId: "sess-dirty",
-          action: "discard",
-        });
+        ).toBe("保存并退出");
+        expect(
+          container.querySelector('[data-testid="close-confirm-discard"]')
+            ?.textContent,
+        ).toBe("放弃改动并退出");
 
         await act(async () => {
           container
@@ -6656,16 +6655,62 @@ describe(
         ).toBeNull();
         expect(client.closeCommit).toHaveBeenCalledTimes(0);
 
+        // Directly choosing "放弃改动并退出" aligns ticket with discard action
         await act(async () => {
-          [...normalGroup.querySelectorAll("button")]
-            .find((b) => b.textContent === "先保存再关闭")!
+          normalGroup
+            .querySelector<HTMLButtonElement>(
+              '[data-testid="session-close-trigger"]',
+            )!
+            .click();
+          await flush();
+        });
+        vi.mocked(client.closeCommit).mockResolvedValueOnce({
+          operationId: "op-discard-1",
+          sessionId: "sess-dirty",
+          runId: "run-dirty",
+          action: "discard",
+          status: "completed",
+          saveRequested: false,
+          savedConfirmed: false,
+          outputCid: null,
+          candidateOutputCid: null,
+          processExited: true,
+          historyState: "aborted",
+          requestedAt: "2026-12-14T10:00:00.000Z",
+          updatedAt: "2026-12-14T10:00:01.000Z",
+          error: null,
+        });
+        await act(async () => {
+          container
+            .querySelector<HTMLButtonElement>(
+              '[data-testid="close-confirm-discard"]',
+            )!
+            .click();
+          await flush();
+        });
+        expect(client.closePreview).toHaveBeenCalledWith({
+          sessionId: "sess-dirty",
+          action: "discard",
+        });
+        expect(client.closeCommit).toHaveBeenCalledWith({
+          ticket: "ticket-discard",
+          expectedControlVersion: "cv-dirty-1",
+          confirmed: true,
+        });
+
+        // Choosing "保存并退出" directly commits with the save ticket
+        await act(async () => {
+          normalGroup
+            .querySelector<HTMLButtonElement>(
+              '[data-testid="session-close-trigger"]',
+            )!
             .click();
           await flush();
         });
         await act(async () => {
           container
             .querySelector<HTMLButtonElement>(
-              '[data-testid="close-confirm-submit"]',
+              '[data-testid="close-confirm-save"]',
             )!
             .click();
           await flush();
@@ -6694,7 +6739,7 @@ describe(
         const cleanNormal = container.querySelector(
           '[data-testid="session-actions-normal"]',
         )!;
-        expect(cleanNormal.textContent).toContain("正常关闭");
+        expect(cleanNormal.textContent).toContain("关闭");
         expect(cleanNormal.textContent).not.toContain("先保存再关闭");
         expect(cleanNormal.textContent).not.toContain("放弃草稿关闭");
         expect(
@@ -7039,7 +7084,7 @@ describe(
         expect(
           container.querySelector('[data-testid="session-actions-normal"]')
             ?.textContent,
-        ).toContain("正常关闭");
+        ).toContain("关闭");
         const forceGroup = container.querySelector(
           '[data-testid="session-actions-force-cleanup"]',
         )!;
@@ -7343,7 +7388,7 @@ describe(
           updatedAt: "2026-12-14T10:01:01.000Z",
           error: null,
         });
-        await triggerAndCommit("先保存再关闭");
+        await triggerAndCommit("关闭");
         const panel1 = container.querySelector(
           '[data-testid="session-close-result-panel"]',
         )!;
@@ -7479,7 +7524,7 @@ describe(
           error:
             "等待保存确认或进程退出超时，未强制终止进程，请刷新核验会话状态。",
         });
-        await triggerAndCommit("先保存再关闭");
+        await triggerAndCommit("关闭");
         const panel4 = container.querySelector(
           '[data-testid="session-close-result-panel"]',
         )!;
@@ -7513,7 +7558,7 @@ describe(
         vi.mocked(client.closeCommit).mockRejectedValueOnce(
           new Error("Network connection lost"),
         );
-        await triggerAndCommit("先保存再关闭");
+        await triggerAndCommit("关闭");
         expect(vi.mocked(client.closeCommit).mock.calls.length).toBe(
           commitsBeforeNet + 1,
         );
@@ -7718,7 +7763,7 @@ describe(
           await flush();
         });
         const saveTrigger = [...container.querySelectorAll("button")].find(
-          (b) => b.textContent === "先保存再关闭",
+          (b) => b.textContent === "关闭",
         )!;
         await act(async () => {
           saveTrigger.click();
@@ -8041,7 +8086,7 @@ describe(
         });
         await act(async () => {
           [...container.querySelectorAll("button")]
-            .find((b) => b.textContent === "正常关闭")!
+            .find((b) => b.textContent === "关闭")!
             .click();
           await flush();
         });
@@ -8061,6 +8106,192 @@ describe(
         await act(async () => {
           root.unmount();
           await flush();
+        });
+        container.remove();
+      }
+    });
+
+    it("restores focus only once after closing modal and never steals focus on subsequent runs polling or unfocused document", async () => {
+      vi.useFakeTimers();
+      let snapshotVersion = 1;
+      const entry = makeUs07RunEntry({
+        key: "run:poll-focus",
+        runId: "run-poll-focus",
+        sessionId: "sess-poll-focus",
+        appTitle: "焦点轮询测试应用",
+        dirty: false,
+      });
+      const client = makeFakeClient();
+      vi.mocked(client.runs).mockImplementation(() =>
+        Promise.resolve({
+          snapshotVersion: snapshotVersion++,
+          sampledAt: new Date().toISOString(),
+          scope: "all",
+          items: [entry],
+          nextCursor: null,
+        }),
+      );
+      vi.mocked(client.session).mockResolvedValue({
+        snapshotVersion: 1,
+        sampledAt: new Date().toISOString(),
+        session: {
+          sessionId: "sess-poll-focus",
+          targetKind: "session",
+          mode: "open",
+          origin: "daemon",
+          status: "active",
+          runId: "run-poll-focus",
+          appCid: "bafyapp",
+          bundleCid: null,
+          readOnly: false,
+          webUrl: null,
+          viewUri: null,
+          pid: 510,
+          processAlive: true,
+          revision: 1,
+          checkpoints: [],
+          attachedViewports: [],
+          metadataSource: "sdk-report",
+          sdkMetadata: null,
+          candidateOutputCid: null,
+          outputPath: null,
+          controlVersion: "cv-poll-1",
+          isSelf: false,
+          allowedCloseActions: [
+            { action: "close", label: "正常关闭", consequence: "关闭会话" },
+          ],
+        },
+        recentOperations: [],
+      });
+      vi.mocked(client.closePreview).mockResolvedValue({
+        ticket: "t-poll-focus",
+        expiresAt: "2026-12-14T10:15:00.000Z",
+        controlVersion: "cv-poll-1",
+        target: {
+          sessionId: "sess-poll-focus",
+          runId: "run-poll-focus",
+          appCid: "bafyapp",
+          origin: "daemon",
+          mode: "open",
+          status: "active",
+          readOnly: false,
+          pid: 510,
+          processAlive: true,
+          revision: 1,
+          dirty: false,
+          submitted: false,
+          isSelf: false,
+        },
+        allowedActions: [],
+        warnings: [],
+      });
+
+      const container = document.createElement("div");
+      document.body.appendChild(container);
+      const root = createRoot(container);
+      const focusSpy = vi.spyOn(HTMLElement.prototype, "focus");
+      const hasFocusSpy = vi.spyOn(document, "hasFocus").mockReturnValue(true);
+
+      try {
+        await act(async () => {
+          root.render(
+            createElement(ConsoleApp, {
+              initial: runsBootstrap(),
+              client,
+              pollIntervalMs: 3_000,
+            }),
+          );
+          await Promise.resolve();
+          await Promise.resolve();
+        });
+
+        await act(async () => {
+          container
+            .querySelector<HTMLButtonElement>(
+              '[data-session-key="run:poll-focus"]',
+            )!
+            .click();
+          await Promise.resolve();
+          await Promise.resolve();
+        });
+
+        const closeTrigger = [...container.querySelectorAll("button")].find(
+          (b) => b.textContent === "关闭",
+        )!;
+        await act(async () => {
+          closeTrigger.click();
+          await Promise.resolve();
+          await Promise.resolve();
+        });
+        expect(
+          container.querySelector('[data-testid="close-confirm-dialog"]'),
+        ).toBeTruthy();
+
+        focusSpy.mockClear();
+        await act(async () => {
+          window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+          await Promise.resolve();
+          await Promise.resolve();
+        });
+        expect(
+          container.querySelector('[data-testid="close-confirm-dialog"]'),
+        ).toBeNull();
+        expect(document.activeElement).toBe(closeTrigger);
+        expect(focusSpy).toHaveBeenCalledTimes(1);
+
+        // Simulate user moving focus elsewhere; subsequent 3s runs polls must NOT call .focus()
+        closeTrigger.blur();
+        focusSpy.mockClear();
+        const runsCallsBeforePoll = vi.mocked(client.runs).mock.calls.length;
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(3_100);
+        });
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(3_100);
+        });
+        expect(vi.mocked(client.runs).mock.calls.length).toBeGreaterThanOrEqual(
+          runsCallsBeforePoll + 2,
+        );
+        expect(focusSpy).not.toHaveBeenCalled();
+        expect(document.activeElement).not.toBe(closeTrigger);
+
+        // When document loses focus before modal dismiss, do not steal focus from host
+        await act(async () => {
+          closeTrigger.click();
+          await Promise.resolve();
+          await Promise.resolve();
+        });
+        expect(
+          container.querySelector('[data-testid="close-confirm-dialog"]'),
+        ).toBeTruthy();
+
+        hasFocusSpy.mockReturnValue(false);
+        window.dispatchEvent(new Event("blur"));
+        focusSpy.mockClear();
+        await act(async () => {
+          window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+          await Promise.resolve();
+          await Promise.resolve();
+        });
+        expect(
+          container.querySelector('[data-testid="close-confirm-dialog"]'),
+        ).toBeNull();
+        expect(focusSpy).not.toHaveBeenCalled();
+
+        // Even after document regains focus and another poll runs, consumed restore must not replay
+        hasFocusSpy.mockReturnValue(true);
+        window.dispatchEvent(new Event("focus"));
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(3_100);
+        });
+        expect(focusSpy).not.toHaveBeenCalled();
+      } finally {
+        focusSpy.mockRestore();
+        hasFocusSpy.mockRestore();
+        vi.useRealTimers();
+        await act(async () => {
+          root.unmount();
+          await Promise.resolve();
         });
         container.remove();
       }

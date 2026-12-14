@@ -5536,6 +5536,28 @@ describe(
         bundleCid: inputCid,
         sdkMetadata: null,
       });
+      const sessDirtySaveOnly = sampleSession({
+        sessionId: "sess-dirty-save-only",
+        runId: "run-dirty-save-only",
+        mode: "open",
+        readOnly: false,
+        status: "active",
+        processAlive: true,
+        dirty: true,
+        hasSaveTool: true,
+        hasFinishTool: false,
+      });
+      const sessDirtyNoSaveCap = sampleSession({
+        sessionId: "sess-dirty-no-save-cap",
+        runId: "run-dirty-no-save-cap",
+        mode: "open",
+        readOnly: false,
+        status: "active",
+        processAlive: true,
+        dirty: true,
+        hasSaveTool: false,
+        hasFinishTool: false,
+      });
       const sessExec = sampleSession({
         sessionId: "sess-exec",
         runId: "run-exec",
@@ -5629,6 +5651,8 @@ describe(
           sessions: [
             sessDirtyMem,
             sessDirtyDraft,
+            sessDirtySaveOnly,
+            sessDirtyNoSaveCap,
             sessCleanSaved,
             sessCleanUnsaved,
             sessReadOnly,
@@ -5656,6 +5680,22 @@ describe(
         "discard",
         "kill",
       ]);
+      expect(await getActions("sess-dirty-save-only")).toEqual([
+        "save",
+        "discard",
+        "kill",
+      ]);
+      expect(await getActions("sess-dirty-no-save-cap")).toEqual([
+        "discard",
+        "kill",
+      ]);
+      await expect(
+        host.closePreview(
+          grant,
+          { sessionId: "sess-dirty-no-save-cap", action: "save" },
+          signal,
+        ),
+      ).rejects.toMatchObject({ code: "CONSOLE_INVALID_ARGUMENT" });
       expect(await getActions("sess-clean-saved")).toEqual(["close", "kill"]);
       expect(await getActions("sess-clean-unsaved")).toEqual(["close", "kill"]);
       expect(await getActions("sess-readonly")).toEqual(["close", "kill"]);

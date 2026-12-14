@@ -332,6 +332,7 @@ export interface SessionReadOnlySnapshot extends SessionDetail {
   readonly metadataSource: "sdk-report" | "mcp-tool" | "none";
   readonly sdkMetadata: SessionSdkMetadata | null;
   readonly candidateOutputCid: string | null;
+  readonly hasSaveTool?: boolean;
   readonly hasFinishTool: boolean;
   readonly hasCancelTool: boolean;
   readonly processAlive: boolean | null;
@@ -2825,6 +2826,7 @@ export class SessionRegistry implements EmbedRegistryHost {
         s.metadataSource ?? (s.revision !== null ? "mcp-tool" : "none"),
       sdkMetadata: s.sdkMetadata ?? null,
       candidateOutputCid: s.candidateOutputCid ?? null,
+      hasSaveTool: s.allTools.some((tool) => tool.name === "save"),
       hasFinishTool: s.allTools.some((tool) => tool.name === "finish"),
       hasCancelTool: s.allTools.some((tool) => tool.name === "cancel"),
       processAlive,
@@ -5717,9 +5719,14 @@ export class SessionRegistry implements EmbedRegistryHost {
 
     if (session.origin === "daemon") {
       if (params.action === "save") {
+        let savedByModernSave = false;
+        let savedBundleCid: string | null = null;
+        let hasCloseTool = false;
         if (session.downstreamClient) {
+          const hasSave = session.allTools.some((t) => t.name === "save");
           const hasFinish = session.allTools.some((t) => t.name === "finish");
-          if (!hasFinish) {
+          hasCloseTool = session.allTools.some((t) => t.name === "close");
+          if (!hasSave && !hasFinish) {
             session.status = previousStatus;
             session.updatedAt = new Date().toISOString();
             await this.persist();
@@ -5732,21 +5739,70 @@ export class SessionRegistry implements EmbedRegistryHost {
               processExited: false,
               outputCid: null,
               candidateOutputCid,
-              error: "Session does not expose a downstream finish tool.",
+              error:
+                "Session does not expose a downstream save or finish tool.",
             };
           }
-          try {
-            const res = await withTimeout(
-              (signal) =>
-                session.downstreamClient!.callTool(
-                  { name: "finish", arguments: {} },
-                  { signal, timeoutMs: waitMs },
-                ),
-              waitMs,
-              `Downstream finish for session ${session.sessionId}`,
-            );
-            if (res.isError) {
-              const detail = extractToolErrorText(res);
+          if (hasSave) {
+            try {
+              const res = await withTimeout(
+                (signal) =>
+                  session.downstreamClient!.callTool(
+                    { name: "save", arguments: {} },
+                    { signal, timeoutMs: waitMs },
+                  ),
+                waitMs,
+                `Downstream save for session ${session.sessionId}`,
+              );
+              const structured = isRecord(res.structuredContent)
+                ? res.structuredContent
+                : null;
+              if (res.isError) {
+                const detail = extractToolErrorText(res);
+                session.status = previousStatus;
+                session.updatedAt = new Date().toISOString();
+                await this.persist();
+                return {
+                  sessionId: session.sessionId,
+                  status: "failed",
+                  action: "save",
+                  saveRequested: true,
+                  savedConfirmed: false,
+                  processExited: false,
+                  outputCid: null,
+                  candidateOutputCid,
+                  error: detail
+                    ? `Downstream save tool returned an error (${detail}); session kept open for retry.`
+                    : "Downstream save tool returned an error; session kept open for retry.",
+                };
+              }
+              if (structured?.status === "conflict") {
+                const detail = extractToolErrorText(res);
+                session.status = previousStatus;
+                session.updatedAt = new Date().toISOString();
+                await this.persist();
+                return {
+                  sessionId: session.sessionId,
+                  status: "failed",
+                  action: "save",
+                  saveRequested: true,
+                  savedConfirmed: false,
+                  processExited: false,
+                  outputCid: null,
+                  candidateOutputCid,
+                  error: detail
+                    ? `Save conflict (${detail}); session kept open so edits are not lost.`
+                    : "Save conflict while writing to bound Swarm target; session kept open so edits are not lost.",
+                };
+              }
+              if (typeof structured?.bundleCid === "string") {
+                savedBundleCid = structured.bundleCid;
+                candidateOutputCid = savedBundleCid;
+                session.candidateOutputCid = savedBundleCid;
+                session.confirmedCid = savedBundleCid;
+              }
+              savedByModernSave = true;
+            } catch (cause) {
               session.status = previousStatus;
               session.updatedAt = new Date().toISOString();
               await this.persist();
@@ -5759,33 +5815,88 @@ export class SessionRegistry implements EmbedRegistryHost {
                 processExited: false,
                 outputCid: null,
                 candidateOutputCid,
-                error: detail
-                  ? `Downstream finish tool returned an error (${detail}); session kept open for retry.`
-                  : "Downstream finish tool returned an error; session kept open for retry.",
+                error: `Downstream save failed: ${formatError(cause)}`,
               };
             }
-            if (
-              isRecord(res.structuredContent) &&
-              typeof res.structuredContent.bundleCid === "string"
-            ) {
-              candidateOutputCid = res.structuredContent.bundleCid;
-              session.candidateOutputCid = candidateOutputCid;
+            if (hasCloseTool) {
+              try {
+                const closeRes = await withTimeout(
+                  (signal) =>
+                    session.downstreamClient!.callTool(
+                      { name: "close", arguments: {} },
+                      { signal, timeoutMs: waitMs },
+                    ),
+                  waitMs,
+                  `Downstream close for session ${session.sessionId}`,
+                );
+                if (
+                  !closeRes.isError &&
+                  isRecord(closeRes.structuredContent) &&
+                  typeof closeRes.structuredContent.bundleCid === "string"
+                ) {
+                  savedBundleCid = closeRes.structuredContent.bundleCid;
+                  candidateOutputCid = savedBundleCid;
+                  session.candidateOutputCid = savedBundleCid;
+                }
+              } catch (cause) {
+                this.onDiagnostic(
+                  `[session][${session.sessionId}] Downstream close after save failed: ${formatError(cause)}`,
+                );
+              }
             }
-          } catch (cause) {
-            session.status = previousStatus;
-            session.updatedAt = new Date().toISOString();
-            await this.persist();
-            return {
-              sessionId: session.sessionId,
-              status: "failed",
-              action: "save",
-              saveRequested: true,
-              savedConfirmed: false,
-              processExited: false,
-              outputCid: null,
-              candidateOutputCid,
-              error: `Downstream finish failed: ${formatError(cause)}`,
-            };
+          } else {
+            try {
+              const res = await withTimeout(
+                (signal) =>
+                  session.downstreamClient!.callTool(
+                    { name: "finish", arguments: {} },
+                    { signal, timeoutMs: waitMs },
+                  ),
+                waitMs,
+                `Downstream finish for session ${session.sessionId}`,
+              );
+              if (res.isError) {
+                const detail = extractToolErrorText(res);
+                session.status = previousStatus;
+                session.updatedAt = new Date().toISOString();
+                await this.persist();
+                return {
+                  sessionId: session.sessionId,
+                  status: "failed",
+                  action: "save",
+                  saveRequested: true,
+                  savedConfirmed: false,
+                  processExited: false,
+                  outputCid: null,
+                  candidateOutputCid,
+                  error: detail
+                    ? `Downstream finish tool returned an error (${detail}); session kept open for retry.`
+                    : "Downstream finish tool returned an error; session kept open for retry.",
+                };
+              }
+              if (
+                isRecord(res.structuredContent) &&
+                typeof res.structuredContent.bundleCid === "string"
+              ) {
+                candidateOutputCid = res.structuredContent.bundleCid;
+                session.candidateOutputCid = candidateOutputCid;
+              }
+            } catch (cause) {
+              session.status = previousStatus;
+              session.updatedAt = new Date().toISOString();
+              await this.persist();
+              return {
+                sessionId: session.sessionId,
+                status: "failed",
+                action: "save",
+                saveRequested: true,
+                savedConfirmed: false,
+                processExited: false,
+                outputCid: null,
+                candidateOutputCid,
+                error: `Downstream finish failed: ${formatError(cause)}`,
+              };
+            }
           }
         }
         if (!session.managedApp) {
@@ -5794,16 +5905,16 @@ export class SessionRegistry implements EmbedRegistryHost {
             status: "uncertain",
             action: "save",
             saveRequested: true,
-            savedConfirmed: false,
+            savedConfirmed: savedByModernSave && Boolean(savedBundleCid),
             processExited: false,
-            outputCid: null,
+            outputCid: savedByModernSave ? savedBundleCid : null,
             candidateOutputCid,
             error:
               "Managed process handle unavailable; cannot confirm process exit.",
           };
         }
-        const exit = await new Promise<ManagedDaemonAppExit | undefined>(
-          (resolveWait) => {
+        const waitForExit = () =>
+          new Promise<ManagedDaemonAppExit | undefined>((resolveWait) => {
             let settled = false;
             const timer = setTimeout(() => {
               if (!settled) {
@@ -5828,8 +5939,30 @@ export class SessionRegistry implements EmbedRegistryHost {
                 }
               },
             );
-          },
-        );
+          });
+        let exit: ManagedDaemonAppExit | undefined;
+        if (savedByModernSave && !hasCloseTool) {
+          const client = session.downstreamClient;
+          session.downstreamClient = undefined;
+          await client?.close().catch(() => {});
+          await session.managedApp.close({
+            cancel: false,
+            reason: "Session saved and closed via System Console.",
+          });
+          exit = await waitForExit();
+        } else {
+          exit = await waitForExit();
+          if (!exit && savedByModernSave) {
+            const client = session.downstreamClient;
+            session.downstreamClient = undefined;
+            await client?.close().catch(() => {});
+            await session.managedApp.close({
+              cancel: false,
+              reason: "Session saved and closed via System Console.",
+            });
+            exit = await waitForExit();
+          }
+        }
         if (!exit) {
           // Do NOT force-kill a saving session on timeout; report uncertain so user data stays safe.
           return {
@@ -5837,19 +5970,23 @@ export class SessionRegistry implements EmbedRegistryHost {
             status: "uncertain",
             action: "save",
             saveRequested: true,
-            savedConfirmed: false,
+            savedConfirmed: savedByModernSave && Boolean(savedBundleCid),
             processExited: false,
-            outputCid: null,
+            outputCid: savedByModernSave ? savedBundleCid : null,
             candidateOutputCid,
-            error:
-              "Timed out waiting for process exit and host finalization after finish request.",
+            error: savedByModernSave
+              ? "Save succeeded, but timed out waiting for process exit."
+              : "Timed out waiting for process exit and host finalization after finish request.",
           };
         }
         const client = session.downstreamClient;
         session.downstreamClient = undefined;
         await client?.close().catch(() => {});
         session.managedApp = undefined;
-        const committedCid = exit.outputCid ?? null;
+        const committedCid =
+          exit.outputCid ??
+          savedBundleCid ??
+          (savedByModernSave ? (session.confirmedCid ?? null) : null);
         const savedConfirmed =
           exit.exitCode === 0 && !exit.cancelled && Boolean(committedCid);
         this.setStatus(
@@ -5874,6 +6011,10 @@ export class SessionRegistry implements EmbedRegistryHost {
         );
         session.saved = savedConfirmed;
         session.outputCid = committedCid;
+        if (savedConfirmed) {
+          session.dirty = false;
+          session.pendingDraft = null;
+        }
         session.updatedAt = new Date().toISOString();
         await this.persist();
         this.emitSessionState(session);

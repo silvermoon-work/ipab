@@ -327,6 +327,129 @@ describe(
       expect(swarmWriteSpy).toHaveBeenCalledTimes(0);
     });
 
+    it("supports modern open-sdk save+close tool contract in closeSessionVerified and keeps session open on CAS conflict", async () => {
+      const stateDir = await makeTempDir();
+      const savedCid = await fakeCid("modern-save-output");
+      let saveMode: "conflict" | "saved" = "conflict";
+      let latestApp: FakeDownstreamApp | undefined;
+      let latestManaged: ReturnType<typeof fakeManagedApp> | undefined;
+
+      const runHost = new FakeSessionRunHost();
+      const registry = new SessionRegistry({
+        stateDir,
+        graceMs: 120,
+        runHost,
+        isProcessAlive: () => true,
+        startManagedApp: () => {
+          latestManaged = fakeManagedApp({
+            pid: 42009,
+            exitCode: 0,
+            outputCid: savedCid,
+          });
+          return latestManaged;
+        },
+        createDownstreamClient: () => {
+          const fakeApp = new FakeDownstreamApp()
+            .addTool({
+              name: "save",
+              handler: () => {
+                if (saveMode === "conflict") {
+                  return Promise.resolve({
+                    isError: false,
+                    content: [
+                      {
+                        type: "text",
+                        text: "Conflict saving to ipab://local/demo/us07-test-note",
+                      },
+                    ],
+                    structuredContent: {
+                      status: "conflict",
+                      uri: "ipab://local/demo/us07-test-note",
+                      baseCid: FAKE_BUNDLE_CID,
+                      remoteCid: "bafyremote",
+                      localCid: savedCid,
+                    },
+                  });
+                }
+                return Promise.resolve({
+                  isError: false,
+                  content: [{ type: "text", text: `Saved: ${savedCid}` }],
+                  structuredContent: {
+                    status: "saved",
+                    revision: 2,
+                    bundleCid: savedCid,
+                  },
+                });
+              },
+            })
+            .addTool({
+              name: "close",
+              handler: () => {
+                queueMicrotask(() => {
+                  void latestManaged?.close();
+                });
+                return Promise.resolve({
+                  isError: false,
+                  content: [{ type: "text", text: `Closed: ${savedCid}` }],
+                  structuredContent: {
+                    status: "closed",
+                    revision: 2,
+                    bundleCid: savedCid,
+                  },
+                });
+              },
+            });
+          latestApp = fakeApp;
+          return Promise.resolve(fakeApp.asClient());
+        },
+      });
+      await registry.init();
+
+      const opened = await registry.openSession({
+        target: FAKE_BUNDLE_CID,
+        app: FAKE_APP_CID,
+      });
+      const initialSnap = registry.snapshotSession(opened.session.sessionId)!;
+      expect(initialSnap.hasSaveTool).toBe(true);
+      expect(initialSnap.hasFinishTool).toBe(false);
+
+      // Conflict keeps session open without calling close
+      saveMode = "conflict";
+      const conflictRes = await registry.closeSessionVerified({
+        sessionId: opened.session.sessionId,
+        action: "save",
+        waitTimeoutMs: 200,
+      });
+      expect(conflictRes.status).toBe("failed");
+      expect(conflictRes.saveRequested).toBe(true);
+      expect(conflictRes.savedConfirmed).toBe(false);
+      expect(conflictRes.processExited).toBe(false);
+      expect(conflictRes.error).toContain("Save conflict");
+      expect(registry.snapshotSession(opened.session.sessionId)?.status).toBe(
+        "active",
+      );
+      expect(latestApp!.calls.map((c) => c.name)).toEqual(["save"]);
+
+      // Successful save invokes save -> close -> confirmed exit
+      latestApp!.calls.length = 0;
+      saveMode = "saved";
+      const savedRes = await registry.closeSessionVerified({
+        sessionId: opened.session.sessionId,
+        action: "save",
+        waitTimeoutMs: 200,
+      });
+      expect(savedRes.status).toBe("completed");
+      expect(savedRes.saveRequested).toBe(true);
+      expect(savedRes.savedConfirmed).toBe(true);
+      expect(savedRes.processExited).toBe(true);
+      expect(savedRes.outputCid).toBe(savedCid);
+      expect(latestApp!.calls.map((c) => c.name)).toEqual(["save", "close"]);
+      const finalSnap = registry.snapshotSession(opened.session.sessionId)!;
+      expect(finalSnap.status).toBe("finished");
+      expect(finalSnap.saved).toBe(true);
+      expect(finalSnap.outputCid).toBe(savedCid);
+    });
+
     it("TC-03 & TC-04: real local Swarm integration for remove (preserves output) and remove-with-output (unmounts before removing record, blocks modified)", async () => {
       const harness = await startHarness();
       cleanups.push(() => harness.close());

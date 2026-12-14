@@ -133,6 +133,10 @@ function ConsoleAppInner({
   const inspectSeqRef = useRef(0);
   const lastActionTriggerRef = useRef<HTMLElement | null>(null);
   const appShellRef = useRef<HTMLDivElement | null>(null);
+  const pendingFocusRestoreRef = useRef<{
+    readonly hadFocusBeforeUnmount: boolean;
+  } | null>(null);
+  const windowBlurredRef = useRef(false);
   const [focusRestoreToken, setFocusRestoreToken] = useState(0);
 
   const explorer = useFileExplorerState(
@@ -271,13 +275,39 @@ function ConsoleAppInner({
     };
   }, [client, tab, pollIntervalMs, loadTab]);
 
-  const restoreFocusAfterModal = useCallback(() => {
-    setFocusRestoreToken((prev) => prev + 1);
+  useEffect(() => {
+    const onBlur = () => {
+      windowBlurredRef.current = true;
+    };
+    const onFocus = () => {
+      windowBlurredRef.current = false;
+    };
+    window.addEventListener("blur", onBlur);
+    window.addEventListener("focus", onFocus);
+    return () => {
+      window.removeEventListener("blur", onBlur);
+      window.removeEventListener("focus", onFocus);
+    };
   }, []);
 
+  const restoreFocusAfterModal = useCallback(
+    (hadFocusBeforeUnmount = document.hasFocus()) => {
+      pendingFocusRestoreRef.current = { hadFocusBeforeUnmount };
+      setFocusRestoreToken((prev) => prev + 1);
+    },
+    [],
+  );
+
   useEffect(() => {
-    if (focusRestoreToken === 0 || closePreview !== null) return;
+    const pending = pendingFocusRestoreRef.current;
+    if (!pending || closePreview !== null) return;
+    pendingFocusRestoreRef.current = null;
     const trigger = lastActionTriggerRef.current;
+    lastActionTriggerRef.current = null;
+    const canRestoreFocus =
+      !windowBlurredRef.current &&
+      (document.hasFocus() || pending.hadFocusBeforeUnmount);
+    if (tab !== "runs" || !canRestoreFocus) return;
     if (trigger && trigger.isConnected) {
       trigger.focus();
       return;
@@ -292,12 +322,13 @@ function ConsoleAppInner({
       root.querySelector<HTMLElement>('[aria-label="刷新当前视图"]') ??
       root.querySelector<HTMLElement>("button");
     fallback?.focus();
-  }, [focusRestoreToken, closePreview, runs]);
+  }, [focusRestoreToken, closePreview, tab]);
 
   const dismissCloseModal = useCallback(() => {
+    const hadFocusBeforeUnmount = document.hasFocus();
     setClosePreview(null);
     setCloseCommitError(null);
-    restoreFocusAfterModal();
+    restoreFocusAfterModal(hadFocusBeforeUnmount);
   }, [restoreFocusAfterModal]);
 
   const focusSwarmSwitcher = () => {
@@ -474,6 +505,8 @@ function ConsoleAppInner({
     } else if (!closePreview && document.activeElement instanceof HTMLElement) {
       lastActionTriggerRef.current = document.activeElement;
     }
+    pendingFocusRestoreRef.current = null;
+    windowBlurredRef.current = false;
     const matchedEntry = runs?.items.find(
       (item) => item.sessionId === sessionId || item.runId === sessionId,
     );
@@ -495,15 +528,27 @@ function ConsoleAppInner({
     }
   };
 
-  const confirmCloseCommit = async () => {
+  const confirmCloseCommit = async (chosenAction?: ConsoleCloseAction) => {
     if (!client || !closePreview) return;
     const currentPreview = closePreview;
+    const targetAction = chosenAction ?? currentPreview.action;
+    const hadFocusAtCommit = document.hasFocus();
     setBusy(true);
     setCloseCommitError(null);
     try {
+      let commitTicket = currentPreview.data.ticket;
+      const expectedControlVersion = currentPreview.data.controlVersion;
+      if (targetAction !== currentPreview.action) {
+        const actionPreview = await client.closePreview({
+          sessionId: currentPreview.data.target.sessionId,
+          action: targetAction,
+        });
+        if (!mounted.current) return;
+        commitTicket = actionPreview.ticket;
+      }
       let op = await client.closeCommit({
-        ticket: currentPreview.data.ticket,
-        expectedControlVersion: currentPreview.data.controlVersion,
+        ticket: commitTicket,
+        expectedControlVersion,
         confirmed: true,
       });
       const isMounted = () => mounted.current;
@@ -518,7 +563,7 @@ function ConsoleAppInner({
         setLastCloseOp(op);
       }
       await loadTab("runs");
-      restoreFocusAfterModal();
+      restoreFocusAfterModal(hadFocusAtCommit);
     } catch (cause) {
       if (!mounted.current) return;
       const msg = errorText(cause);
@@ -533,15 +578,15 @@ function ConsoleAppInner({
         setError(msg);
         setClosePreview(null);
         setCloseCommitError(null);
-        restoreFocusAfterModal();
+        restoreFocusAfterModal(hadFocusAtCommit);
       } else {
         const uncertainOp: CloseOperationResponse = {
           operationId: `unconfirmed-${String(Date.now())}`,
           sessionId: currentPreview.data.target.sessionId,
           runId: currentPreview.data.target.runId,
-          action: currentPreview.action,
+          action: targetAction,
           status: "uncertain",
-          saveRequested: currentPreview.action === "save",
+          saveRequested: targetAction === "save",
           savedConfirmed: false,
           outputCid: null,
           candidateOutputCid: null,
@@ -555,7 +600,7 @@ function ConsoleAppInner({
         setError(msg);
         setClosePreview(null);
         setCloseCommitError(null);
-        restoreFocusAfterModal();
+        restoreFocusAfterModal(hadFocusAtCommit);
       }
     } finally {
       if (mounted.current) {
@@ -879,7 +924,7 @@ function ConsoleAppInner({
           busy={busy}
           commitError={closeCommitError}
           onCancel={dismissCloseModal}
-          onConfirm={() => void confirmCloseCommit()}
+          onConfirm={(chosenAction) => void confirmCloseCommit(chosenAction)}
           onSwitchAction={(nextAction) =>
             void requestClosePreview(
               closePreview.data.target.sessionId,

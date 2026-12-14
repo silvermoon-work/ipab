@@ -3132,6 +3132,7 @@ export class SystemConsoleHost {
       metadataSource: "none",
       sdkMetadata: null,
       candidateOutputCid: null,
+      hasSaveTool: false,
       hasFinishTool: false,
       hasCancelTool: false,
       processAlive: false,
@@ -3277,20 +3278,24 @@ export class SystemConsoleHost {
 
     if (isRunning) {
       if (session.mode === "open" && !session.readOnly && isDirty) {
-        actions.push(
-          {
+        const supportsSaveClose =
+          session.origin === "cli" ||
+          session.hasSaveTool === true ||
+          session.hasFinishTool === true;
+        if (supportsSaveClose) {
+          actions.push({
             action: "save",
             label: "Finish & Save",
             consequence:
-              "Requests downstream Finish, waits for verified process exit and committed output CID. Never publishes automatically.",
-          },
-          {
-            action: "discard",
-            label: "Discard & Close",
-            consequence:
-              "Cancels the session and discards unsaved edits and local drafts without committing a final output Bundle.",
-          },
-        );
+              "Saves current edits as a confirmed Checkpoint CID (and CAS-writes to the bound target when writable), then gracefully closes the session. Never publishes automatically.",
+          });
+        }
+        actions.push({
+          action: "discard",
+          label: "Discard & Close",
+          consequence:
+            "Cancels the session and discards unsaved edits and local drafts without committing a final output Bundle.",
+        });
       } else {
         actions.push({
           action: "close",

@@ -9,7 +9,6 @@ import {
 import {
   closeActionConfirmButtonLabel,
   closeActionDefaultConsequence,
-  closeActionDefaultLabel,
   closeActionModalTitle,
   isDangerousCloseAction,
   outputGuardStatusLabel,
@@ -27,7 +26,7 @@ export interface CloseConfirmDialogProps {
   readonly busy: boolean;
   readonly commitError: CloseCommitErrorState | null;
   readonly onCancel: () => void;
-  readonly onConfirm: () => void;
+  readonly onConfirm: (chosenAction: ConsoleCloseAction) => void;
   readonly onSwitchAction: (nextAction: ConsoleCloseAction) => void;
   readonly onRepreview: () => void;
 }
@@ -72,19 +71,14 @@ export function CloseConfirmDialog({
   const consequence =
     currentOption?.consequence ?? closeActionDefaultConsequence(action);
 
-  const hasDirtySave = allowedActions.some((item) => item.action === "save");
-  const hasDirtyDiscard = allowedActions.some(
+  const saveOption = allowedActions.find((item) => item.action === "save");
+  const discardOption = allowedActions.find(
     (item) => item.action === "discard",
   );
   const showDirtyThreeWay =
     (action === "save" || action === "discard") &&
-    hasDirtySave &&
-    hasDirtyDiscard;
-  const alternativeDirtyAction: ConsoleCloseAction | null = showDirtyThreeWay
-    ? action === "save"
-      ? "discard"
-      : "save"
-    : null;
+    saveOption !== undefined &&
+    discardOption !== undefined;
 
   const outputGuard = preview.outputGuard ?? null;
   const guardBlocked =
@@ -107,7 +101,9 @@ export function CloseConfirmDialog({
       data-testid="close-confirm-dialog"
     >
       <div className="modal-card close-modal-card">
-        <h2 id="close-confirm-title">{closeActionModalTitle(action)}</h2>
+        <h2 id="close-confirm-title">
+          {showDirtyThreeWay ? "关闭会话" : closeActionModalTitle(action)}
+        </h2>
 
         <div className="close-modal-meta">
           {targetTitle && (
@@ -131,21 +127,32 @@ export function CloseConfirmDialog({
           )}
         </div>
 
-        <div className="close-modal-consequence">
-          <strong>操作后果：</strong>
-          <span>{consequence}</span>
-        </div>
-
-        {showDirtyThreeWay && (
+        {showDirtyThreeWay ? (
           <div
             className="notice-banner close-modal-dirty-note"
             role="status"
             data-testid="close-dirty-three-way"
           >
-            <span>
-              当前会话存在未保存修改，请在「先保存再关闭 / 放弃草稿关闭 /
-              取消」中明确选择。
-            </span>
+            <div>
+              <strong>当前会话存在未保存修改，请选择退出方式：</strong>
+              <ul className="plain-list close-modal-warnings">
+                <li>
+                  <strong>保存并退出：</strong>
+                  {saveOption.consequence ||
+                    closeActionDefaultConsequence("save")}
+                </li>
+                <li>
+                  <strong>放弃改动并退出：</strong>
+                  {discardOption.consequence ||
+                    closeActionDefaultConsequence("discard")}
+                </li>
+              </ul>
+            </div>
+          </div>
+        ) : (
+          <div className="close-modal-consequence">
+            <strong>操作后果：</strong>
+            <span>{consequence}</span>
           </div>
         )}
 
@@ -225,24 +232,6 @@ export function CloseConfirmDialog({
             取消
           </button>
 
-          {alternativeDirtyAction && (
-            <button
-              type="button"
-              className={
-                alternativeDirtyAction === "discard"
-                  ? "btn btn-danger"
-                  : "btn btn-ghost"
-              }
-              disabled={busy}
-              data-testid="close-switch-dirty-action"
-              onClick={() => {
-                onSwitchAction(alternativeDirtyAction);
-              }}
-            >
-              改用{closeActionDefaultLabel(alternativeDirtyAction)}
-            </button>
-          )}
-
           {guardBlocked && (
             <button
               type="button"
@@ -270,15 +259,44 @@ export function CloseConfirmDialog({
             </button>
           )}
 
-          <button
-            type="button"
-            className={dangerConfirm ? "btn btn-danger" : "btn btn-primary"}
-            disabled={confirmDisabled}
-            data-testid="close-confirm-submit"
-            onClick={onConfirm}
-          >
-            {closeActionConfirmButtonLabel(action)}
-          </button>
+          {showDirtyThreeWay ? (
+            <>
+              <button
+                type="button"
+                className="btn btn-danger"
+                disabled={confirmDisabled}
+                data-testid="close-confirm-discard"
+                onClick={() => {
+                  onConfirm("discard");
+                }}
+              >
+                放弃改动并退出
+              </button>
+              <button
+                type="button"
+                className="btn btn-primary"
+                disabled={confirmDisabled}
+                data-testid="close-confirm-save"
+                onClick={() => {
+                  onConfirm("save");
+                }}
+              >
+                保存并退出
+              </button>
+            </>
+          ) : (
+            <button
+              type="button"
+              className={dangerConfirm ? "btn btn-danger" : "btn btn-primary"}
+              disabled={confirmDisabled}
+              data-testid="close-confirm-submit"
+              onClick={() => {
+                onConfirm(action);
+              }}
+            >
+              {closeActionConfirmButtonLabel(action)}
+            </button>
+          )}
         </div>
       </div>
     </div>

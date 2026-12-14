@@ -229,6 +229,18 @@ export function SessionInspector({
   const normalActions = allowedActions.filter((opt) =>
     isNormalCloseAction(opt.action),
   );
+  const normalCloseEntryAction: ConsoleCloseAction | null = normalActions.some(
+    (opt) => opt.action === "save",
+  )
+    ? "save"
+    : normalActions.some((opt) => opt.action === "close")
+      ? "close"
+      : normalActions.some((opt) => opt.action === "discard")
+        ? "discard"
+        : null;
+  const cleanupNormalActions = normalActions.filter(
+    (opt) => opt.action === "cleanup",
+  );
   const forceAndCleanupActions = allowedActions.filter((opt) =>
     isForceOrCleanupAction(opt.action),
   );
@@ -626,17 +638,31 @@ export function SessionInspector({
 
           {matchedDetail &&
             !matchedDetail.session.isSelf &&
-            normalActions.map((opt) => (
+            normalCloseEntryAction && (
+              <button
+                type="button"
+                className="btn btn-primary btn-sm"
+                data-testid="session-close-trigger"
+                disabled={busy}
+                onClick={(event) => {
+                  onRequestClose(
+                    matchedDetail.session.sessionId,
+                    normalCloseEntryAction,
+                    event.currentTarget,
+                  );
+                }}
+              >
+                关闭
+              </button>
+            )}
+
+          {matchedDetail &&
+            !matchedDetail.session.isSelf &&
+            cleanupNormalActions.map((opt) => (
               <button
                 key={opt.action}
                 type="button"
-                className={
-                  opt.action === "discard"
-                    ? "btn btn-danger btn-sm"
-                    : opt.action === "cleanup"
-                      ? "btn btn-ghost btn-sm"
-                      : "btn btn-primary btn-sm"
-                }
+                className="btn btn-ghost btn-sm"
                 disabled={busy}
                 onClick={(event) => {
                   onRequestClose(

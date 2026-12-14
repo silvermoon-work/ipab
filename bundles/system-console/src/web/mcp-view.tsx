@@ -2,28 +2,90 @@ import { createElement, useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
 import {
   connectMcpAppView,
+  type EmbedDetachResult,
+  type EmbedEventsResponse,
+  type EmbedRpcResponse,
+  type EmbedSessionHandle,
+  type EmbedTheme,
   type McpAppViewClient,
 } from "@ipab/mcp-apps-sdk/view";
 import { ConsoleApp } from "../shared/ConsoleApp.js";
-import type {
-  CloseOperationResponse,
-  ClosePreviewResponse,
-  ConnectionsResponse,
-  ConsoleClientPort,
-  ConsoleFsListResponse,
-  ConsoleFsSearchResponse,
-  ConsoleFsStatResponse,
-  ConsoleProfileResponse,
-  DiagnosticsResponse,
-  InitialConsoleBootstrap,
-  LogPageResponse,
-  OverviewResponse,
-  RefreshResponse,
-  RunsResponse,
-  SessionDetailResponse,
-  StorageResponse,
-  SwarmsResponse,
+import {
+  ConsoleToolError,
+  type CloseOperationResponse,
+  type ClosePreviewResponse,
+  type ConnectionsResponse,
+  type ConsoleClientPort,
+  type ConsoleFsListResponse,
+  type ConsoleFsSearchResponse,
+  type ConsoleFsStatResponse,
+  type ConsoleProfileResponse,
+  type DiagnosticsResponse,
+  type InitialConsoleBootstrap,
+  type LogPageResponse,
+  type OverviewResponse,
+  type RefreshResponse,
+  type RunsResponse,
+  type SessionDetailResponse,
+  type StorageResponse,
+  type SwarmsResponse,
 } from "../shared/model.js";
+
+function extractToolErrorMeta(
+  structured: unknown,
+  textMessage: string | undefined,
+): {
+  readonly code?: string;
+  readonly message: string;
+  readonly details?: Record<string, unknown>;
+} {
+  let code: string | undefined;
+  let message = textMessage ?? "Console tool returned an error.";
+  let details: Record<string, unknown> | undefined;
+
+  if (
+    structured &&
+    typeof structured === "object" &&
+    !Array.isArray(structured)
+  ) {
+    const rec = structured as Record<string, unknown>;
+    const nested =
+      rec["error"] &&
+      typeof rec["error"] === "object" &&
+      !Array.isArray(rec["error"])
+        ? (rec["error"] as Record<string, unknown>)
+        : null;
+    const rawCode = rec["code"] ?? nested?.["code"];
+    if (typeof rawCode === "string" && rawCode.trim().length > 0) {
+      code = rawCode.trim();
+    }
+    const rawMsg = rec["message"] ?? nested?.["message"];
+    if (typeof rawMsg === "string" && rawMsg.trim().length > 0) {
+      message = rawMsg.trim();
+    }
+    const rawDetails = rec["details"] ?? nested?.["details"];
+    if (
+      rawDetails &&
+      typeof rawDetails === "object" &&
+      !Array.isArray(rawDetails)
+    ) {
+      details = rawDetails as Record<string, unknown>;
+    }
+  }
+
+  if (!code && textMessage) {
+    const match = /^([A-Z][A-Z0-9_]+):\s*(.*)$/.exec(textMessage);
+    if (match?.[1]) {
+      code = match[1];
+    }
+  }
+
+  return {
+    ...(code !== undefined ? { code } : {}),
+    message,
+    ...(details !== undefined ? { details } : {}),
+  };
+}
 
 function extractStructured<T>(result: unknown): T {
   if (!result || typeof result !== "object") {
@@ -36,7 +98,14 @@ function extractStructured<T>(result: unknown): T {
   };
   if (obj.isError) {
     const msg = obj.content?.find((c) => typeof c.text === "string")?.text;
-    throw new Error(msg || "Console tool returned an error.");
+    const meta = extractToolErrorMeta(obj.structuredContent, msg);
+    if (meta.code !== undefined || meta.details !== undefined) {
+      throw new ConsoleToolError(meta.message, {
+        ...(meta.code !== undefined ? { code: meta.code } : {}),
+        ...(meta.details !== undefined ? { details: meta.details } : {}),
+      });
+    }
+    throw new Error(meta.message);
   }
   if (!obj.structuredContent || typeof obj.structuredContent !== "object") {
     throw new Error("Console tool response missing structuredContent.");
@@ -110,11 +179,28 @@ export function createMcpConsoleClient(
       extractStructured<{ readonly operation: CloseOperationResponse }>(
         await callTool("console_close_status", { operationId }),
       ),
+    embedOpen: async (request) =>
+      extractStructured<EmbedSessionHandle>(
+        await callTool("console_embed_open", { ...request }),
+      ),
+    embedDetach: async (request) =>
+      extractStructured<EmbedDetachResult>(
+        await callTool("console_embed_detach", { ...request }),
+      ),
+    embedRpc: async (request) =>
+      extractStructured<EmbedRpcResponse>(
+        await callTool("console_embed_rpc", { ...request }),
+      ),
+    embedEvents: async (request) =>
+      extractStructured<EmbedEventsResponse>(
+        await callTool("console_embed_events", { ...request }),
+      ),
   };
 }
 
 export function McpConsoleRoot() {
   const [client, setClient] = useState<ConsoleClientPort>();
+  const [theme, setTheme] = useState<EmbedTheme>("system");
   const [bootstrap, setBootstrap] = useState<InitialConsoleBootstrap>({
     config: {
       schemaVersion: 1,
@@ -129,9 +215,10 @@ export function McpConsoleRoot() {
     const lifetime = new AbortController();
     const isAborted = () => lifetime.signal.aborted;
     let connected: McpAppViewClient | undefined;
-    const applyTheme = (theme: unknown) => {
-      if (theme === "dark" || theme === "light") {
-        document.documentElement.dataset.theme = theme;
+    const applyTheme = (nextTheme: unknown) => {
+      if (nextTheme === "dark" || nextTheme === "light") {
+        document.documentElement.dataset.theme = nextTheme;
+        setTheme(nextTheme);
       }
     };
     void connectMcpAppView({
@@ -179,6 +266,7 @@ export function McpConsoleRoot() {
 
   return createElement(ConsoleApp, {
     initial: bootstrap,
+    theme,
     ...(client ? { client } : {}),
   });
 }

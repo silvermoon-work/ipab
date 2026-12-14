@@ -1,5 +1,15 @@
 import { z } from "zod";
 import type { BundleType } from "@ipab/bundle/data";
+import type {
+  EmbedDetachRequest,
+  EmbedDetachResult,
+  EmbedEventsRequest,
+  EmbedEventsResponse,
+  EmbedRpcRequest,
+  EmbedRpcResponse,
+  EmbedSessionHandle,
+  EmbedSessionOpenRequest,
+} from "@ipab/mcp-apps-sdk/view";
 
 export const CONSOLE_VIEW_URI = "ui://ipab/system-console";
 
@@ -197,6 +207,11 @@ export interface SessionDetailResponse {
     readonly controlVersion: string;
     readonly isSelf: boolean;
     readonly allowedCloseActions: readonly CloseActionOption[];
+    readonly supportsOpenSave?: boolean;
+    readonly confirmedCid?: string | null;
+    readonly dirty?: boolean | null;
+    readonly embeddedViewportCount?: number;
+    readonly ephemeralOwnerSessionId?: string | null;
     readonly error?: string | null;
   };
   readonly recentOperations: readonly CloseOperationResponse[];
@@ -478,6 +493,51 @@ export interface ConsoleFsSearchResponse {
   readonly matches: readonly ConsoleFsEntry[];
 }
 
+export class ConsoleToolError extends Error {
+  readonly code?: string;
+  readonly details?: Record<string, unknown>;
+
+  constructor(
+    message: string,
+    options?: {
+      readonly code?: string;
+      readonly details?: Record<string, unknown>;
+    },
+  ) {
+    super(message);
+    this.name = "ConsoleToolError";
+    if (options?.code !== undefined) {
+      this.code = options.code;
+    }
+    if (options?.details !== undefined) {
+      this.details = options.details;
+    }
+  }
+}
+
+export interface ConsoleEmbedClientPort {
+  embedOpen(
+    this: void,
+    request: EmbedSessionOpenRequest,
+    signal?: AbortSignal,
+  ): Promise<EmbedSessionHandle>;
+  embedDetach(
+    this: void,
+    request: EmbedDetachRequest,
+    signal?: AbortSignal,
+  ): Promise<EmbedDetachResult>;
+  embedRpc(
+    this: void,
+    request: EmbedRpcRequest,
+    signal?: AbortSignal,
+  ): Promise<EmbedRpcResponse>;
+  embedEvents(
+    this: void,
+    request: EmbedEventsRequest,
+    signal?: AbortSignal,
+  ): Promise<EmbedEventsResponse>;
+}
+
 /** Shared transport-neutral port used by both Web UI and MCP App View. */
 export interface ConsoleClientPort {
   overview(this: void, signal?: AbortSignal): Promise<OverviewResponse>;
@@ -578,6 +638,31 @@ export interface ConsoleClientPort {
     operationId: string,
     signal?: AbortSignal,
   ): Promise<{ readonly operation: CloseOperationResponse }>;
+  embedOpen?: ConsoleEmbedClientPort["embedOpen"];
+  embedDetach?: ConsoleEmbedClientPort["embedDetach"];
+  embedRpc?: ConsoleEmbedClientPort["embedRpc"];
+  embedEvents?: ConsoleEmbedClientPort["embedEvents"];
+}
+
+export function toEmbedClient(
+  client: ConsoleClientPort | undefined,
+): ConsoleEmbedClientPort | null {
+  if (
+    !client ||
+    typeof client.embedOpen !== "function" ||
+    typeof client.embedDetach !== "function" ||
+    typeof client.embedRpc !== "function" ||
+    typeof client.embedEvents !== "function"
+  ) {
+    return null;
+  }
+  const { embedOpen, embedDetach, embedRpc, embedEvents } = client;
+  return {
+    embedOpen,
+    embedDetach,
+    embedRpc,
+    embedEvents,
+  };
 }
 
 export interface InitialConsoleBootstrap {

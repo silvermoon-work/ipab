@@ -21,6 +21,26 @@ export interface SystemConsoleHostPort {
     request: unknown,
     options?: { signal?: AbortSignal },
   ): Promise<unknown>;
+  embedOpen(
+    this: void,
+    request: unknown,
+    options?: { signal?: AbortSignal },
+  ): Promise<unknown>;
+  embedDetach(
+    this: void,
+    request: unknown,
+    options?: { signal?: AbortSignal },
+  ): Promise<unknown>;
+  embedRpc(
+    this: void,
+    request: unknown,
+    options?: { signal?: AbortSignal },
+  ): Promise<unknown>;
+  embedEvents(
+    this: void,
+    request: unknown,
+    options?: { signal?: AbortSignal },
+  ): Promise<unknown>;
 }
 
 export interface SystemConsoleHostContext extends IpabAppContext {
@@ -36,7 +56,11 @@ export function requireSystemConsolePort(
     typeof port.query !== "function" ||
     typeof port.refresh !== "function" ||
     typeof port.closePreview !== "function" ||
-    typeof port.closeCommit !== "function"
+    typeof port.closeCommit !== "function" ||
+    typeof port.embedOpen !== "function" ||
+    typeof port.embedDetach !== "function" ||
+    typeof port.embedRpc !== "function" ||
+    typeof port.embedEvents !== "function"
   ) {
     throw new Error(
       "System Console requires trusted host context.systemConsole capability.",

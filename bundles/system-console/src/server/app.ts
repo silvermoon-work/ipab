@@ -7,6 +7,17 @@ import {
   createMcpAppServer,
   defineMcpApp,
   IPAB_MCP_CHANNEL_NAME,
+  type EmbedDetachRequest,
+  type EmbedDetachResult,
+  type EmbedEventsRequest,
+  type EmbedEventsResponse,
+  type EmbedRpcRequest,
+  type EmbedRpcResponse,
+  type EmbedSessionHandle,
+  type EmbedSessionOpenRequest,
+  type McpAppDefinition,
+  type McpAppToolResult,
+  type ReadAppAsset,
 } from "@ipab/mcp-apps-sdk";
 import { z } from "zod";
 import {
@@ -113,6 +124,75 @@ const fsSearchInput = z
     entryKind: z.enum(["all", "bundle", "dir", "file"]).optional(),
     limit: z.number().int().min(1).max(100).optional(),
     offset: z.number().int().min(0).max(1_000_000).optional(),
+  })
+  .strict();
+
+const embedOpenAttachInput = z
+  .object({
+    kind: z.literal("session"),
+    sessionId: z.string().min(1).max(128),
+    viewUri: z.string().min(1).max(512).nullable().optional(),
+    readOnly: z.boolean().optional(),
+  })
+  .strict();
+
+const embedOpenTargetInput = z
+  .object({
+    kind: z.literal("target"),
+    target: z.string().min(1).max(4096),
+    swarm: z.string().min(1).max(512).nullable().optional(),
+    appCid: z.string().min(1).max(512).nullable().optional(),
+    newSession: z.boolean().optional(),
+    viewUri: z.string().min(1).max(512).nullable().optional(),
+    readOnly: z.boolean().optional(),
+  })
+  .strict();
+
+const embedOpenToolSchema = z
+  .object({
+    kind: z.enum(["session", "target"]),
+    sessionId: z.string().min(1).max(128).optional(),
+    target: z.string().min(1).max(4096).optional(),
+    swarm: z.string().min(1).max(512).nullable().optional(),
+    appCid: z.string().min(1).max(512).nullable().optional(),
+    newSession: z.boolean().optional(),
+    viewUri: z.string().min(1).max(512).nullable().optional(),
+    readOnly: z.boolean().optional(),
+  })
+  .strict();
+
+const embedOpenInput = z.discriminatedUnion("kind", [
+  embedOpenAttachInput,
+  embedOpenTargetInput,
+]);
+
+const embedDetachInput = z
+  .object({
+    embedId: z.string().min(1).max(128),
+    dirtyPolicy: z.enum(["keep-detached", "save", "discard"]).optional(),
+    graceMs: z.number().int().min(0).max(600_000).optional(),
+  })
+  .strict();
+
+const embedRpcInput = z
+  .object({
+    embedId: z.string().min(1).max(128),
+    payload: z
+      .object({
+        jsonrpc: z.literal("2.0"),
+        id: z.union([z.string(), z.number(), z.null()]).optional(),
+        method: z.string().min(1).max(256),
+        params: z.record(z.string(), z.unknown()).optional(),
+      })
+      .strict(),
+  })
+  .strict();
+
+const embedEventsInput = z
+  .object({
+    embedId: z.string().min(1).max(128),
+    afterSeq: z.number().int().min(0).optional(),
+    timeoutMs: z.number().int().min(0).max(120_000).optional(),
   })
   .strict();
 
@@ -226,7 +306,84 @@ export function createConsoleService(port: SystemConsoleHostPort) {
         { kind: "closeStatus", operationId: input.operationId },
         optSignal(signal),
       ) as Promise<{ readonly operation: CloseOperationResponse }>,
+    embedOpen: (request: EmbedSessionOpenRequest, signal?: AbortSignal) =>
+      port.embedOpen(request, optSignal(signal)) as Promise<EmbedSessionHandle>,
+    embedDetach: (request: EmbedDetachRequest, signal?: AbortSignal) =>
+      port.embedDetach(
+        request,
+        optSignal(signal),
+      ) as Promise<EmbedDetachResult>,
+    embedRpc: (request: EmbedRpcRequest, signal?: AbortSignal) =>
+      port.embedRpc(request, optSignal(signal)) as Promise<EmbedRpcResponse>,
+    embedEvents: (request: EmbedEventsRequest, signal?: AbortSignal) =>
+      port.embedEvents(
+        request,
+        optSignal(signal),
+      ) as Promise<EmbedEventsResponse>,
   };
+}
+
+function extractErrorCode(cause: unknown): string | undefined {
+  if (!cause || typeof cause !== "object") return undefined;
+  const record = cause as { code?: unknown };
+  return typeof record.code === "string" && record.code.trim().length > 0
+    ? record.code.trim()
+    : undefined;
+}
+
+function extractErrorDetails(
+  cause: unknown,
+): Record<string, unknown> | undefined {
+  if (!cause || typeof cause !== "object") return undefined;
+  const record = cause as { details?: unknown };
+  if (
+    record.details &&
+    typeof record.details === "object" &&
+    !Array.isArray(record.details)
+  ) {
+    return record.details as Record<string, unknown>;
+  }
+  return undefined;
+}
+
+async function runEmbedTool<T extends object>(
+  action: () => Promise<T>,
+  summarize: (data: T) => string,
+): Promise<McpAppToolResult> {
+  try {
+    const data = await action();
+    return {
+      content: [{ type: "text", text: summarize(data) }],
+      structuredContent: data as unknown as Record<string, unknown>,
+    };
+  } catch (cause) {
+    const code = extractErrorCode(cause);
+    const message =
+      cause instanceof Error && cause.message.length > 0
+        ? cause.message
+        : String(cause);
+    const details = extractErrorDetails(cause);
+    const errorPayload: Record<string, unknown> = {
+      error: {
+        ...(code !== undefined ? { code } : {}),
+        message,
+        ...(details !== undefined ? { details } : {}),
+      },
+      ...(code !== undefined ? { code } : {}),
+      message,
+      ...(details !== undefined ? { details } : {}),
+    };
+    return {
+      isError: true,
+      content: [
+        {
+          type: "text",
+          text: code !== undefined ? `${code}: ${message}` : message,
+        },
+      ],
+      structuredContent: errorPayload,
+    };
+  }
 }
 
 export function formatOverviewSummary(
@@ -261,30 +418,11 @@ function optObj(input: unknown): unknown {
   return input ?? {};
 }
 
-export async function startSystemConsole(
-  context: SystemConsoleHostContext,
-  options: { readonly signal?: AbortSignal } = {},
-): Promise<void> {
-  if (context.abiVersion < 1) {
-    throw new IpabAbiError(
-      "ABI_UNSUPPORTED",
-      `IPAB ABI version ${String(context.abiVersion)} is below required minimum version 1 for System Console.`,
-    );
-  }
-  if (!context.capabilities.has("channels")) {
-    throw new IpabAbiError(
-      "CHANNEL_UNSUPPORTED",
-      'IPAB runtime does not support the "channels" capability required for System Console.',
-    );
-  }
-
-  const port = requireSystemConsolePort(context);
-  const service = createConsoleService(port);
-  await loadConsoleConfig(context, options.signal);
-
-  const readAsset = createAppAssetReader(context);
-
-  const mcp = defineMcpApp({
+export function createSystemConsoleMcpDefinition(
+  service: ReturnType<typeof createConsoleService>,
+  readAsset: ReadAppAsset,
+): McpAppDefinition {
+  return defineMcpApp({
     serverInfo: { name: "ipab-system-console", version: "0.0.0" },
     views: [
       {
@@ -729,8 +867,120 @@ export async function startSystemConsole(
           };
         },
       },
+      {
+        name: "console_embed_open",
+        description:
+          "Attach to an active/detached App Session or open a target Bundle for embedded HTTP(S) rendering inside System Console.",
+        inputSchema: embedOpenToolSchema,
+        viewUri: CONSOLE_VIEW_URI,
+        visibility: ["app"],
+        annotations: {
+          readOnlyHint: false,
+          destructiveHint: false,
+          idempotentHint: false,
+          openWorldHint: false,
+        },
+        async handler(input, { signal }) {
+          const parsed = embedOpenInput.parse(input) as EmbedSessionOpenRequest;
+          return runEmbedTool(
+            () => service.embedOpen(parsed, signal),
+            (handle) =>
+              `Embedded ${handle.childSessionId} (embedId=${handle.embedId}, mode=${handle.attachMode}, uiKind=${handle.uiKind}).`,
+          );
+        },
+      },
+      {
+        name: "console_embed_detach",
+        description:
+          "Detach an active embedded session handle from System Console.",
+        inputSchema: embedDetachInput,
+        viewUri: CONSOLE_VIEW_URI,
+        visibility: ["app"],
+        annotations: {
+          readOnlyHint: false,
+          destructiveHint: false,
+          idempotentHint: true,
+          openWorldHint: false,
+        },
+        async handler(input, { signal }) {
+          const parsed = embedDetachInput.parse(input) as EmbedDetachRequest;
+          return runEmbedTool(
+            () => service.embedDetach(parsed, signal),
+            (result) =>
+              `Detached ${result.embedId} (session=${result.childSessionId}, outcome=${result.outcome.kind}).`,
+          );
+        },
+      },
+      {
+        name: "console_embed_rpc",
+        description:
+          "Relay an MCP Apps JSON-RPC request to an embedded child App Session.",
+        inputSchema: embedRpcInput,
+        viewUri: CONSOLE_VIEW_URI,
+        visibility: ["app"],
+        annotations: {
+          readOnlyHint: false,
+          destructiveHint: false,
+          idempotentHint: false,
+          openWorldHint: false,
+        },
+        async handler(input, { signal }) {
+          const parsed = embedRpcInput.parse(input) as EmbedRpcRequest;
+          return runEmbedTool(
+            () => service.embedRpc(parsed, signal),
+            (res) => `Embed RPC completed for ${res.embedId}.`,
+          );
+        },
+      },
+      {
+        name: "console_embed_events",
+        description:
+          "Poll incremental state events and latest snapshot for an embedded child App Session.",
+        inputSchema: embedEventsInput,
+        viewUri: CONSOLE_VIEW_URI,
+        visibility: ["app"],
+        annotations: {
+          readOnlyHint: true,
+          destructiveHint: false,
+          idempotentHint: true,
+          openWorldHint: false,
+        },
+        async handler(input, { signal }) {
+          const parsed = embedEventsInput.parse(input) as EmbedEventsRequest;
+          return runEmbedTool(
+            () => service.embedEvents(parsed, signal),
+            (res) =>
+              `Embed events ${res.embedId}: seq=${String(res.seq)}, status=${res.snapshot.status}, events=${String(res.events.length)}.`,
+          );
+        },
+      },
     ],
   });
+}
+
+export async function startSystemConsole(
+  context: SystemConsoleHostContext,
+  options: { readonly signal?: AbortSignal } = {},
+): Promise<void> {
+  if (context.abiVersion < 1) {
+    throw new IpabAbiError(
+      "ABI_UNSUPPORTED",
+      `IPAB ABI version ${String(context.abiVersion)} is below required minimum version 1 for System Console.`,
+    );
+  }
+  if (!context.capabilities.has("channels")) {
+    throw new IpabAbiError(
+      "CHANNEL_UNSUPPORTED",
+      'IPAB runtime does not support the "channels" capability required for System Console.',
+    );
+  }
+
+  const port = requireSystemConsolePort(context);
+  const service = createConsoleService(port);
+  await loadConsoleConfig(context, options.signal);
+
+  const readAsset = createAppAssetReader(context);
+  const mcp = createSystemConsoleMcpDefinition(service, readAsset);
 
   const server = createMcpAppServer(mcp, { readAppAsset: readAsset });
   let channel: Awaited<ReturnType<IpabAppContext["openChannel"]>> | undefined;

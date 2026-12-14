@@ -509,6 +509,70 @@ function makeMockPort(): SystemConsoleHostPort {
         error: null,
       }),
     ),
+    embedOpen: vi.fn((req: unknown) => {
+      const obj = req as { kind?: string; sessionId?: string };
+      return Promise.resolve({
+        embedId: "emb_00000000000000000000000000000001",
+        childSessionId: obj.sessionId ?? "s2",
+        attachMode: obj.kind === "session" ? "attach" : "ephemeral_spawn",
+        status: "active",
+        readOnly: false,
+        uiKind: "mcp-app",
+        viewUri: "ui://app/main",
+        frameUrl: "http://127.0.0.1:41234/ui/r/bafyassets/index.html",
+        embedShellUrl:
+          "http://127.0.0.1:41234/ui/sessions/s2/embed?embedToken=tok",
+        webUrl: "http://127.0.0.1:41234/ui/sessions/s2",
+        prefersBorder: false,
+      });
+    }),
+    embedDetach: vi.fn((req: unknown) => {
+      const obj = req as { embedId?: string };
+      return Promise.resolve({
+        embedId: obj.embedId ?? "emb_00000000000000000000000000000001",
+        childSessionId: "s2",
+        outcome: { kind: "detached" },
+      });
+    }),
+    embedRpc: vi.fn((req: unknown) => {
+      const obj = req as {
+        embedId?: string;
+        payload?: { id?: string | number | null };
+      };
+      return Promise.resolve({
+        embedId: obj.embedId ?? "emb_00000000000000000000000000000001",
+        payload: {
+          jsonrpc: "2.0",
+          id: obj.payload?.id ?? 1,
+          result: { ok: true },
+        },
+      });
+    }),
+    embedEvents: vi.fn((req: unknown) => {
+      const obj = req as { embedId?: string; afterSeq?: number };
+      return Promise.resolve({
+        embedId: obj.embedId ?? "emb_00000000000000000000000000000001",
+        seq: (obj.afterSeq ?? 0) + 1,
+        snapshot: {
+          sessionId: "s2",
+          mode: "open",
+          status: "active",
+          target: null,
+          bundleCid: "bafy_v1",
+          appCid: "cid-a",
+          readOnly: false,
+          confirmedCid: "bafy_v1",
+          dirty: false,
+          pendingDraft: null,
+          webUrl: "http://127.0.0.1:41234/ui/sessions/s2",
+          viewUri: "ui://app/main",
+          preferredViewUri: "ui://app/main",
+          views: [],
+          updatedAt: "2026-12-08T01:00:01.000Z",
+        },
+        events: [],
+      });
+    }),
   };
 }
 

@@ -1,13 +1,20 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { RefreshCw, X } from "lucide-react";
+import type {
+  EmbedLimitsConfig,
+  EmbedSessionSnapshot,
+  EmbedTheme,
+} from "@ipab/mcp-apps-sdk/view";
 import {
   isGlobalConsoleTab,
   safeLoopbackHref,
   shortCid,
+  toEmbedClient,
   type CloseOperationResponse,
   type ClosePreviewResponse,
   type ConnectionsResponse,
   type ConsoleClientPort,
+  type ConsoleFsEntry,
   type ConsoleTab,
   type DiagnosticsResponse,
   type InitialConsoleBootstrap,
@@ -22,6 +29,32 @@ import { TopBar } from "./TopBar.js";
 import { FileExplorerView, useFileExplorerState } from "./FileExplorerView.js";
 import { SpotlightSearchModal } from "./SpotlightSearchModal.js";
 import { GlobalSystemView } from "./GlobalSystemView.js";
+import {
+  EmbeddedSessionFrame,
+  type EmbeddedSessionOpenMetadata,
+} from "./EmbeddedSessionFrame.js";
+
+function deriveOpenMetadataFromDetail(
+  session: SessionDetailResponse["session"],
+): EmbeddedSessionOpenMetadata | null {
+  const supportsOpenSave =
+    session.supportsOpenSave !== undefined
+      ? session.supportsOpenSave
+      : session.mode === "open";
+  if (!supportsOpenSave) {
+    return null;
+  }
+  const latestCheckpointCid =
+    session.checkpoints.length > 0
+      ? session.checkpoints[session.checkpoints.length - 1]!.bundleCid
+      : null;
+  return {
+    supportsOpenSave: true,
+    dirty: session.dirty ?? session.sdkMetadata?.dirty ?? false,
+    confirmedCid:
+      session.confirmedCid ?? latestCheckpointCid ?? session.bundleCid ?? null,
+  };
+}
 
 function errorText(cause: unknown): string {
   return cause instanceof Error ? cause.message : String(cause);
@@ -33,6 +66,9 @@ interface ConsoleAppProps {
   readonly initial: InitialConsoleBootstrap;
   readonly client?: ConsoleClientPort;
   readonly pollIntervalMs?: number;
+  readonly theme?: EmbedTheme;
+  readonly embedLimits?: Partial<EmbedLimitsConfig>;
+  readonly onOpenEmbeddedBundle?: (entry: ConsoleFsEntry) => void;
 }
 
 function badgeTone(status: string | null | undefined): string {
@@ -85,8 +121,12 @@ function ConsoleAppInner({
   initial,
   client,
   pollIntervalMs = POLL_INTERVAL_MS,
+  theme = "system",
+  embedLimits,
+  onOpenEmbeddedBundle,
 }: ConsoleAppProps) {
   const swarmCtx = useSelectedSwarm();
+  const embedClient = useMemo(() => toEmbedClient(client), [client]);
   const swarmMenuTriggerRef = useRef<HTMLButtonElement | null>(null);
   const [tab, setTab] = useState<ConsoleTab>(initial.config.defaultTab);
   const [spotlightOpen, setSpotlightOpen] = useState(false);
@@ -109,6 +149,9 @@ function ConsoleAppInner({
   );
   const [selectedSession, setSelectedSession] =
     useState<SessionDetailResponse | null>(null);
+  const [drawerEmbedExpanded, setDrawerEmbedExpanded] = useState(true);
+  const [liveSessionSnapshot, setLiveSessionSnapshot] =
+    useState<EmbedSessionSnapshot | null>(null);
   const [selectedLog, setSelectedLog] = useState<LogPageResponse | null>(null);
   const [logStream, setLogStream] = useState<"stdout" | "stderr">("stdout");
   const [closePreview, setClosePreview] = useState<{
@@ -123,6 +166,7 @@ function ConsoleAppInner({
   const [staleNotice, setStaleNotice] = useState(false);
   const mounted = useRef(true);
   const activeAbort = useRef<AbortController | null>(null);
+  const inspectSeqRef = useRef(0);
 
   const explorer = useFileExplorerState(
     client,
@@ -298,16 +342,23 @@ function ConsoleAppInner({
 
   const inspectSession = async (sessionId: string) => {
     if (!client) return;
+    const seq = ++inspectSeqRef.current;
     setBusy(true);
     try {
       const detail = await client.session(sessionId);
+      if (!mounted.current || seq !== inspectSeqRef.current) return;
       setSelectedSession(detail);
+      setLiveSessionSnapshot(null);
+      setDrawerEmbedExpanded(true);
       setSelectedLog(null);
       setError(null);
     } catch (cause) {
+      if (!mounted.current || seq !== inspectSeqRef.current) return;
       setError(errorText(cause));
     } finally {
-      setBusy(false);
+      if (mounted.current && seq === inspectSeqRef.current) {
+        setBusy(false);
+      }
     }
   };
 
@@ -531,6 +582,10 @@ function ConsoleAppInner({
             explorer={explorer}
             onFocusSwarmSwitcher={focusSwarmSwitcher}
             hasClient={Boolean(client)}
+            embedClient={embedClient}
+            theme={theme}
+            {...(embedLimits ? { embedLimits } : {})}
+            {...(onOpenEmbeddedBundle ? { onOpenEmbeddedBundle } : {})}
           />
         )}
 
@@ -736,93 +791,202 @@ function ConsoleAppInner({
                   </div>
                 )}
 
-                {selectedSession && (
-                  <div className="drawer" aria-label="Session Detail">
-                    <header className="panel-head">
-                      <h3>Session {selectedSession.session.sessionId}</h3>
-                      <button
-                        type="button"
-                        className="icon-btn"
-                        aria-label="Close panel"
-                        title="Close panel"
-                        onClick={() => {
-                          setSelectedSession(null);
-                        }}
-                      >
-                        <X size={14} aria-hidden="true" />
-                      </button>
-                    </header>
-                    <p className="mono">
-                      status={selectedSession.session.status} · mode=
-                      {selectedSession.session.mode} · origin=
-                      {selectedSession.session.origin} · pid=
-                      {String(selectedSession.session.pid ?? "unknown")} ·
-                      alive=
-                      {String(
-                        selectedSession.session.processAlive ?? "unknown",
-                      )}{" "}
-                      · source={selectedSession.session.metadataSource}
-                    </p>
-                    {selectedSession.session.reason && (
-                      <p className="mono">
-                        reason={selectedSession.session.reason.code} · observed
-                        by {selectedSession.session.reason.source} at{" "}
-                        {selectedSession.session.reason.observedAt} · exit=
-                        {String(
-                          selectedSession.session.reason.exitCode ?? "unknown",
-                        )}{" "}
-                        · signal=
-                        {selectedSession.session.reason.signal ?? "none"}
-                      </p>
-                    )}
-                    <div className="row-actions">
-                      {selectedSession.session.allowedCloseActions.map(
-                        (opt) => (
-                          <button
-                            key={opt.action}
-                            type="button"
-                            className={
-                              opt.action === "discard"
-                                ? "btn btn-danger"
-                                : "btn btn-primary"
+                {selectedSession &&
+                  (() => {
+                    const session = selectedSession.session;
+                    const baseOpenMeta = deriveOpenMetadataFromDetail(session);
+                    const effectiveSessionStatus =
+                      liveSessionSnapshot?.sessionId === session.sessionId
+                        ? liveSessionSnapshot.status
+                        : session.status;
+                    const effectiveDrawerOpenMeta: EmbeddedSessionOpenMetadata | null =
+                      liveSessionSnapshot?.sessionId === session.sessionId
+                        ? liveSessionSnapshot.mode === "open"
+                          ? {
+                              supportsOpenSave: true,
+                              dirty: liveSessionSnapshot.dirty,
+                              confirmedCid: liveSessionSnapshot.confirmedCid,
                             }
-                            disabled={busy}
-                            onClick={() =>
-                              void requestClosePreview(
-                                selectedSession.session.sessionId,
-                                opt.action,
-                              )
-                            }
-                          >
-                            {opt.label}
-                          </button>
-                        ),
-                      )}
-                      {selectedSession.session.allowedCloseActions.length ===
-                        0 && (
-                        <span className="muted">
-                          No controlled close actions available for this state.
-                        </span>
-                      )}
-                    </div>
-                    {selectedSession.session.checkpoints.length > 0 && (
-                      <div className="sub-block">
-                        <h4>
-                          Observed Checkpoints (not final submission or durable
-                          pin)
-                        </h4>
-                        <ul className="plain-list mono">
-                          {selectedSession.session.checkpoints.map((cp) => (
-                            <li key={`${cp.bundleCid}:${cp.revision}`}>
-                              rev {cp.revision} · {shortCid(cp.bundleCid)} ·{" "}
-                              {cp.createdAt}
-                            </li>
+                          : null
+                        : baseOpenMeta;
+                    const canEmbedSession =
+                      Boolean(embedClient) &&
+                      !session.isSelf &&
+                      (session.status === "active" ||
+                        session.status === "detached");
+
+                    return (
+                      <div className="drawer" aria-label="Session Detail">
+                        <header className="panel-head">
+                          <div className="badge-row">
+                            <h3>Session {session.sessionId}</h3>
+                            <span className={badgeTone(effectiveSessionStatus)}>
+                              {effectiveSessionStatus}
+                            </span>
+                            {effectiveDrawerOpenMeta?.supportsOpenSave &&
+                              effectiveDrawerOpenMeta.dirty && (
+                                <span
+                                  className="badge badge-warn"
+                                  data-testid="drawer-dirty-badge"
+                                >
+                                  Unsaved
+                                </span>
+                              )}
+                            {effectiveDrawerOpenMeta?.supportsOpenSave &&
+                              effectiveDrawerOpenMeta.confirmedCid && (
+                                <span
+                                  className="badge badge-muted mono"
+                                  data-testid="drawer-confirmed-cid"
+                                  title={effectiveDrawerOpenMeta.confirmedCid}
+                                >
+                                  {shortCid(
+                                    effectiveDrawerOpenMeta.confirmedCid,
+                                  )}
+                                </span>
+                              )}
+                          </div>
+                          <div className="row-actions">
+                            {canEmbedSession && (
+                              <button
+                                type="button"
+                                className="btn btn-ghost btn-sm"
+                                onClick={() => {
+                                  setDrawerEmbedExpanded((prev) => !prev);
+                                }}
+                              >
+                                {drawerEmbedExpanded
+                                  ? "收起实时视图"
+                                  : "展开实时视图"}
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              className="icon-btn"
+                              aria-label="Close panel"
+                              title="Close panel"
+                              onClick={() => {
+                                setSelectedSession(null);
+                                setLiveSessionSnapshot(null);
+                              }}
+                            >
+                              <X size={14} aria-hidden="true" />
+                            </button>
+                          </div>
+                        </header>
+                        <p className="mono">
+                          status={effectiveSessionStatus} · mode={session.mode}{" "}
+                          · origin={session.origin} · pid=
+                          {String(session.pid ?? "unknown")} · alive=
+                          {String(session.processAlive ?? "unknown")} · source=
+                          {session.metadataSource}
+                        </p>
+                        {session.reason && (
+                          <p className="mono">
+                            reason={session.reason.code} · observed by{" "}
+                            {session.reason.source} at{" "}
+                            {session.reason.observedAt} · exit=
+                            {String(session.reason.exitCode ?? "unknown")} ·
+                            signal={session.reason.signal ?? "none"}
+                          </p>
+                        )}
+                        <div className="row-actions">
+                          {session.allowedCloseActions.map((opt) => (
+                            <button
+                              key={opt.action}
+                              type="button"
+                              className={
+                                opt.action === "discard"
+                                  ? "btn btn-danger"
+                                  : "btn btn-primary"
+                              }
+                              disabled={busy}
+                              onClick={() =>
+                                void requestClosePreview(
+                                  session.sessionId,
+                                  opt.action,
+                                )
+                              }
+                            >
+                              {opt.label}
+                            </button>
                           ))}
-                        </ul>
+                          {session.allowedCloseActions.length === 0 && (
+                            <span className="muted">
+                              No controlled close actions available for this
+                              state.
+                            </span>
+                          )}
+                        </div>
+                        {session.isSelf && (
+                          <p
+                            className="muted session-self-note"
+                            data-testid="session-self-embed-note"
+                          >
+                            当前正在查看 System Console
+                            自身会话，不支持自嵌套实时视图。
+                          </p>
+                        )}
+                        {canEmbedSession &&
+                          embedClient &&
+                          drawerEmbedExpanded && (
+                            <div className="session-embed-section">
+                              <EmbeddedSessionFrame
+                                request={{
+                                  kind: "session",
+                                  sessionId: session.sessionId,
+                                }}
+                                client={embedClient}
+                                title={`Session ${session.sessionId}`}
+                                controlParams={{
+                                  theme,
+                                  sizing: {
+                                    mode: "auto-height",
+                                    minHeight: 240,
+                                    maxHeight: 680,
+                                    initialHeight: 360,
+                                  },
+                                }}
+                                {...(embedLimits
+                                  ? { limits: embedLimits }
+                                  : {})}
+                                initialOpenMetadata={baseOpenMeta}
+                                onSnapshot={(snapshot) => {
+                                  setLiveSessionSnapshot(snapshot);
+                                }}
+                                {...(session.runId
+                                  ? {
+                                      onViewLogs: () => {
+                                        void loadLog(
+                                          session.runId!,
+                                          "stdout",
+                                          0,
+                                        );
+                                      },
+                                    }
+                                  : {})}
+                                testId="session-detail-embed"
+                              />
+                            </div>
+                          )}
+                        {session.checkpoints.length > 0 && (
+                          <div className="sub-block">
+                            <h4>
+                              Observed Checkpoints (not final submission or
+                              durable pin)
+                            </h4>
+                            <ul className="plain-list mono">
+                              {session.checkpoints.map((cp) => (
+                                <li key={`${cp.bundleCid}:${cp.revision}`}>
+                                  rev {cp.revision} · {shortCid(cp.bundleCid)} ·{" "}
+                                  {cp.createdAt}
+                                </li>
+                              ))}
+                            </ul>
+                          </div>
+                        )}
                       </div>
-                    )}
-                  </div>
-                )}
+                    );
+                  })()}
 
                 {selectedLog && (
                   <div className="drawer" aria-label="Redacted Run Logs">

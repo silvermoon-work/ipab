@@ -7,10 +7,16 @@ import {
   type KeyboardEvent,
 } from "react";
 import { ChevronLeft, ChevronRight, RefreshCw } from "lucide-react";
+import type {
+  EmbedLimitsConfig,
+  EmbedSessionTargetRequest,
+  EmbedTheme,
+} from "@ipab/mcp-apps-sdk/view";
 import {
   entryDisplayName,
   parentDirPath,
   type ConsoleClientPort,
+  type ConsoleEmbedClientPort,
   type ConsoleFsEntry,
   type ConsoleFsListResponse,
   type ConsoleFsStatResponse,
@@ -20,7 +26,31 @@ import type {
   SelectionState,
   SwarmSelectionContextValue,
 } from "./swarm-context.js";
+import { EmbeddedSessionFrame } from "./EmbeddedSessionFrame.js";
 import { EntryKindIcon, FileInspector } from "./FileInspector.js";
+
+export function buildBundleEmbedRequest(
+  entry: ConsoleFsEntry,
+  swarm: SwarmCatalogEntry,
+): EmbedSessionTargetRequest {
+  const swarmSelector =
+    swarm.transport === "local"
+      ? "local"
+      : (swarm.alias ?? swarm.url ?? swarm.swarmId ?? swarm.displayName);
+  const cleanPath = entry.path.replace(/^\/+/, "");
+  const target =
+    swarm.transport === "local"
+      ? `ipab://local/${cleanPath}`
+      : swarm.alias
+        ? `ipab://${swarm.alias}/${cleanPath}`
+        : (entry.contentLink ??
+          (entry.cid ? `ipfs://${entry.cid}` : `/${cleanPath}`));
+  return {
+    kind: "target",
+    target,
+    swarm: swarmSelector,
+  };
+}
 
 function errorText(cause: unknown): string {
   return cause instanceof Error ? cause.message : String(cause);
@@ -473,6 +503,10 @@ export interface FileExplorerViewProps {
   readonly explorer: FileExplorerState;
   readonly onFocusSwarmSwitcher: () => void;
   readonly hasClient: boolean;
+  readonly embedClient?: ConsoleEmbedClientPort | null;
+  readonly theme?: EmbedTheme;
+  readonly onOpenEmbeddedBundle?: (entry: ConsoleFsEntry) => void;
+  readonly embedLimits?: Partial<EmbedLimitsConfig>;
 }
 
 export function FileExplorerView({
@@ -480,10 +514,103 @@ export function FileExplorerView({
   explorer,
   onFocusSwarmSwitcher,
   hasClient,
+  embedClient = null,
+  theme = "system",
+  onOpenEmbeddedBundle,
+  embedLimits,
 }: FileExplorerViewProps) {
   const isNarrow = useIsNarrowViewport(760);
   const selectedSwarm = swarmCtx.selectedSwarm;
   const blocked = isSwarmFsBlocked(selectedSwarm, swarmCtx.selectionState);
+
+  const [embeddedBundle, setEmbeddedBundle] = useState<ConsoleFsEntry | null>(
+    null,
+  );
+  const [embedDirty, setEmbedDirty] = useState(false);
+  const [pendingAction, setPendingAction] = useState<(() => void) | null>(null);
+
+  useEffect(() => {
+    setEmbeddedBundle(null);
+    setEmbedDirty(false);
+    setPendingAction(null);
+  }, [swarmCtx.selectedIdentityKey, explorer.currentPath]);
+
+  const openEmbeddedBundle = useCallback(
+    (entry: ConsoleFsEntry) => {
+      if (entry.kind !== "bundle" || !entry.available) {
+        return;
+      }
+      onOpenEmbeddedBundle?.(entry);
+      if (!embedClient) {
+        return;
+      }
+      if (embeddedBundle && embeddedBundle.path === entry.path) {
+        if (explorer.selectedEntry?.path !== entry.path) {
+          explorer.selectEntry(entry);
+        }
+        return;
+      }
+      if (embeddedBundle && embedDirty) {
+        setPendingAction(() => () => {
+          if (explorer.selectedEntry?.path !== entry.path) {
+            explorer.selectEntry(entry);
+          }
+          setEmbeddedBundle(entry);
+        });
+        return;
+      }
+      if (explorer.selectedEntry?.path !== entry.path) {
+        explorer.selectEntry(entry);
+      }
+      setEmbeddedBundle(entry);
+    },
+    [embedClient, embeddedBundle, embedDirty, explorer, onOpenEmbeddedBundle],
+  );
+
+  const selectRowEntry = useCallback(
+    (entry: ConsoleFsEntry) => {
+      if (embeddedBundle && embeddedBundle.path !== entry.path) {
+        if (embedDirty) {
+          setPendingAction(() => () => {
+            setEmbeddedBundle(null);
+            explorer.selectEntry(entry);
+          });
+          return;
+        }
+        setEmbeddedBundle(null);
+      }
+      explorer.selectEntry(entry);
+    },
+    [embeddedBundle, embedDirty, explorer],
+  );
+
+  const handleCloseEmbedded = useCallback(() => {
+    setEmbedDirty(false);
+    if (pendingAction) {
+      const next = pendingAction;
+      setPendingAction(null);
+      next();
+    } else {
+      setEmbeddedBundle(null);
+    }
+  }, [pendingAction]);
+
+  const handleCloseNarrow = useCallback(() => {
+    if (embeddedBundle && embedDirty) {
+      setPendingAction(() => () => {
+        setEmbeddedBundle(null);
+        explorer.selectEntry(null);
+      });
+      return;
+    }
+    setEmbeddedBundle(null);
+    explorer.selectEntry(null);
+  }, [embeddedBundle, embedDirty, explorer]);
+
+  const embeddedRequest = useMemo(() => {
+    if (!embeddedBundle || !selectedSwarm) return null;
+    return buildBundleEmbedRequest(embeddedBundle, selectedSwarm);
+  }, [embeddedBundle, selectedSwarm]);
 
   const breadcrumbs = useMemo(() => {
     if (!explorer.currentPath) return [];
@@ -588,11 +715,11 @@ export function FileExplorerView({
     if (event.key === "ArrowDown") {
       event.preventDefault();
       const next = explorer.entries[index + 1];
-      if (next) explorer.selectEntry(next);
+      if (next) selectRowEntry(next);
     } else if (event.key === "ArrowUp") {
       event.preventDefault();
       const prev = explorer.entries[index - 1];
-      if (prev) explorer.selectEntry(prev);
+      if (prev) selectRowEntry(prev);
     } else if (event.key === "Enter" || event.key === "ArrowRight") {
       if (
         (entry.kind === "bundle" || entry.kind === "dir") &&
@@ -679,7 +806,11 @@ export function FileExplorerView({
 
       <div
         className={
-          isNarrow ? "explorer-body explorer-body-narrow" : "explorer-body"
+          isNarrow
+            ? "explorer-body explorer-body-narrow"
+            : embeddedBundle
+              ? "explorer-body explorer-body-embedded"
+              : "explorer-body"
         }
       >
         {!showInspectorOverlay && (
@@ -747,10 +878,16 @@ export function FileExplorerView({
                         data-entry-path={entry.path}
                         data-entry-kind={entry.kind}
                         onClick={() => {
-                          explorer.selectEntry(entry);
+                          selectRowEntry(entry);
                         }}
                         onDoubleClick={() => {
-                          if (canEnter) {
+                          if (
+                            entry.kind === "bundle" &&
+                            entry.available &&
+                            embedClient
+                          ) {
+                            openEmbeddedBundle(entry);
+                          } else if (canEnter) {
                             explorer.navigate(entry.path);
                           }
                         }}
@@ -835,12 +972,48 @@ export function FileExplorerView({
           statError={explorer.statError}
           onRetryStat={explorer.retryStat}
           onEnterBundle={(path) => {
+            setPendingAction(null);
+            setEmbedDirty(false);
+            setEmbeddedBundle(null);
             explorer.navigate(path);
           }}
+          {...(embedClient || onOpenEmbeddedBundle
+            ? { onOpenEmbeddedBundle: openEmbeddedBundle }
+            : {})}
+          isEmbeddedOpen={Boolean(
+            embeddedBundle &&
+            explorer.selectedEntry?.path === embeddedBundle.path,
+          )}
+          embeddedPanel={
+            embeddedBundle && embeddedRequest && embedClient ? (
+              <EmbeddedSessionFrame
+                request={embeddedRequest}
+                client={embedClient}
+                title={entryDisplayName(embeddedBundle)}
+                controlParams={{
+                  theme,
+                  sizing: { mode: "fixed", height: 480 },
+                }}
+                {...(embedLimits ? { limits: embedLimits } : {})}
+                confirmCloseRequested={pendingAction !== null}
+                onCancelCloseConfirm={() => {
+                  setPendingAction(null);
+                }}
+                onDirtyChange={setEmbedDirty}
+                onCloseRequest={handleCloseEmbedded}
+                onBrowseInnerFiles={() => {
+                  const bundlePath = embeddedBundle.path;
+                  setPendingAction(null);
+                  setEmbedDirty(false);
+                  setEmbeddedBundle(null);
+                  explorer.navigate(bundlePath);
+                }}
+                testId="bundle-embedded-frame"
+              />
+            ) : null
+          }
           isNarrow={isNarrow}
-          onCloseNarrow={() => {
-            explorer.selectEntry(null);
-          }}
+          onCloseNarrow={handleCloseNarrow}
         />
       </div>
     </section>

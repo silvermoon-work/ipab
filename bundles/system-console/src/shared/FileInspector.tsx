@@ -1,4 +1,4 @@
-import { useEffect } from "react";
+import { useEffect, type ReactNode } from "react";
 import {
   AlertTriangle,
   ChevronLeft,
@@ -7,6 +7,7 @@ import {
   FolderOpen,
   HelpCircle,
   Package,
+  Play,
   RefreshCw,
 } from "lucide-react";
 import {
@@ -82,6 +83,9 @@ export interface FileInspectorProps {
   readonly statError: string | null;
   readonly onRetryStat: () => void;
   readonly onEnterBundle: (path: string) => void;
+  readonly onOpenEmbeddedBundle?: (entry: ConsoleFsEntry) => void;
+  readonly isEmbeddedOpen?: boolean;
+  readonly embeddedPanel?: ReactNode;
   readonly isNarrow: boolean;
   readonly onCloseNarrow?: () => void;
 }
@@ -94,6 +98,9 @@ export function FileInspector({
   statError,
   onRetryStat,
   onEnterBundle,
+  onOpenEmbeddedBundle,
+  isEmbeddedOpen = false,
+  embeddedPanel,
   isNarrow,
   onCloseNarrow,
 }: FileInspectorProps) {
@@ -132,7 +139,13 @@ export function FileInspector({
   return (
     <aside
       className={
-        isNarrow ? "inspector-panel inspector-panel-narrow" : "inspector-panel"
+        isNarrow
+          ? embeddedPanel
+            ? "inspector-panel inspector-panel-narrow inspector-panel-embedded"
+            : "inspector-panel inspector-panel-narrow"
+          : embeddedPanel
+            ? "inspector-panel inspector-panel-embedded"
+            : "inspector-panel"
       }
       aria-label="对象详情"
       data-testid="file-inspector"
@@ -190,6 +203,22 @@ export function FileInspector({
       </header>
 
       <div className="inspector-actions">
+        {effectiveEntry.kind === "bundle" &&
+          effectiveEntry.available &&
+          onOpenEmbeddedBundle && (
+            <button
+              type="button"
+              className="btn btn-primary btn-sm"
+              data-testid="open-embedded-bundle-btn"
+              disabled={isEmbeddedOpen}
+              onClick={() => {
+                onOpenEmbeddedBundle(effectiveEntry);
+              }}
+            >
+              <Play size={13} aria-hidden="true" />
+              在面板中打开应用
+            </button>
+          )}
         <CopyContentLinkAction
           cid={effectiveEntry.cid}
           contentLink={effectiveEntry.contentLink}
@@ -209,6 +238,15 @@ export function FileInspector({
           </button>
         )}
       </div>
+
+      {embeddedPanel && (
+        <div
+          className="inspector-embed-section"
+          data-testid="file-inspector-embed"
+        >
+          {embeddedPanel}
+        </div>
+      )}
 
       {!effectiveEntry.available && (
         <div className="notice-banner inspector-unavailable" role="status">

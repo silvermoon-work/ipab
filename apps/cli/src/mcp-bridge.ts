@@ -485,6 +485,8 @@ export class McpStdioProxy {
             path: "/mcp",
             method,
             headers,
+            // Avoid pooling stale keep-alive sockets across Daemon restarts so
+            // a dead loopback port deterministically fails with ECONNREFUSED.
             agent: false,
           },
           (res) => {

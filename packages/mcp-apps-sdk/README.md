@@ -1,6 +1,6 @@
 # @ipab/mcp-apps-sdk
 
-`0.1.0-rc.1` is prepared for the `rc` channel. Node >=22.20.0 is required.
+`0.1.0-rc.2` is prepared for the `rc` channel. Node >=22.20.0 is required.
 
 Layer 1 zero-port MCP Apps SDK and pure browser view client for IPAB
 applications. Built on top of Layer 0 [`@ipab/app-sdk`](../app-sdk/README.md),

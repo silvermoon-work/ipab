@@ -87,6 +87,20 @@ lazily readable. Queries receive isolated read snapshots; Operators execute in
 acceptance order on isolated state and are runtime-validated before commit.
 Failed or cancelled writes do not leak partial model changes.
 
+Viewer and Editor queries receive `OpenQueryContext` as their third argument:
+`{ signal?, sessionId: string | null, revision: number }`. The frozen context
+and model copy are captured in the same serial execution slot, held through
+asynchronous query completion. `sessionId` comes from the host-managed channel,
+not the run/channel ID; older hosts expose `null`, never a synthesized ID.
+`revision` identifies the in-memory model, including unsaved edits, and does not
+advance on query or save. Applications requiring authoritative snapshot identity
+must reject `null`, validate their own domain `viewId`, and render from that
+supplied model rather than re-reading mutable state. Delayed results still
+identify the captured revision, not the latest UI state. Cancellation rejects
+the result without advancing revision. See the
+[query context contract](../packages/open-sdk/README.md#authoritative-query-snapshot-context)
+for concurrency, compatibility and consumption details.
+
 ### Native multimodal input/output
 
 Query results and Operator `result` are complete native MCP results: explicit

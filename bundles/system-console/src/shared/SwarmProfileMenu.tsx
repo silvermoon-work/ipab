@@ -1,11 +1,16 @@
 import { useMemo, useRef, useState, type RefObject } from "react";
 import { DropdownMenu } from "radix-ui";
-import { Check, ChevronDown, RefreshCw } from "lucide-react";
+import {
+  Check,
+  ChevronDown,
+  ChevronRight,
+  RefreshCw,
+  Settings,
+} from "lucide-react";
 import type {
-  ConsoleTab,
-  GlobalConsoleTab,
   SwarmAvailability,
   SwarmCatalogEntry,
+  SystemSettingsSection,
 } from "./model.js";
 import type { SwarmSelectionContextValue } from "./swarm-context.js";
 
@@ -14,14 +19,14 @@ export function availabilityLabel(
   transport: SwarmCatalogEntry["transport"],
 ): string | null {
   if (availability === "available") {
-    return transport === "local" ? "本机可用" : "已连接";
+    return transport === "local" ? "本机" : "已连接";
   }
   if (availability === "stale") return null;
-  if (availability === "unobserved") return "尚未观测";
+  if (availability === "unobserved") return "未探测";
   if (availability === "offline") return "离线";
   if (availability === "unauthorized") return "无权限";
   if (availability === "unsupported") return "暂不支持";
-  return "探测异常";
+  return "异常";
 }
 
 export function availabilityTone(availability: SwarmAvailability): string {
@@ -57,23 +62,11 @@ export function formatSwarmOptionLabel(
   return `${entry.displayName} · ${entry.transport}`;
 }
 
-export const GLOBAL_VIEW_ITEMS: readonly {
-  readonly id: GlobalConsoleTab;
-  readonly label: string;
-  readonly subtitle: string;
-}[] = [
-  { id: "runs", label: "Sessions", subtitle: "运行与会话" },
-  { id: "overview", label: "Overview", subtitle: "系统总览" },
-  { id: "connections", label: "Swarms", subtitle: "原 Connections" },
-  { id: "storage", label: "Storage", subtitle: "本地存储与保留" },
-  { id: "diagnostics", label: "Diagnostics", subtitle: "冲突与同步诊断" },
-];
-
 export interface SwarmProfileMenuProps {
   readonly swarmCtx: SwarmSelectionContextValue;
   readonly profileDisplayName: string | null;
-  readonly activeTab: ConsoleTab;
-  readonly onSelectGlobalView: (tab: GlobalConsoleTab) => void;
+  readonly inSystemSettings: boolean;
+  readonly onOpenSystemSettings: (section?: SystemSettingsSection) => void;
   readonly triggerRef?: RefObject<HTMLButtonElement | null>;
   readonly hasClient: boolean;
 }
@@ -103,8 +96,8 @@ function statusDotClass(
 export function SwarmProfileMenu({
   swarmCtx,
   profileDisplayName,
-  activeTab,
-  onSelectGlobalView,
+  inSystemSettings,
+  onOpenSystemSettings,
   triggerRef,
   hasClient,
 }: SwarmProfileMenuProps) {
@@ -129,15 +122,13 @@ export function SwarmProfileMenu({
       ? "加载中…"
       : "未选择空间";
 
-  const collapsedProfileLabel =
+  const trimmedProfileName =
     profileDisplayName && profileDisplayName.trim().length > 0
       ? profileDisplayName.trim()
-      : "Profile";
+      : null;
 
-  const expandedProfileLabel =
-    profileDisplayName && profileDisplayName.trim().length > 0
-      ? profileDisplayName.trim()
-      : "Profile（未配置名称）";
+  const collapsedProfileLabel = trimmedProfileName ?? "Profile";
+  const expandedProfileLabel = trimmedProfileName ?? "未配置名称";
 
   return (
     <DropdownMenu.Root open={open} onOpenChange={setOpen}>
@@ -147,7 +138,7 @@ export function SwarmProfileMenu({
           type="button"
           className="profile-menu-trigger"
           data-testid="swarm-profile-trigger"
-          aria-label="Swarm 与 Profile 菜单"
+          aria-label="空间与身份菜单"
           onPointerDown={() => {
             pointerDownHandledRef.current = true;
           }}
@@ -183,24 +174,37 @@ export function SwarmProfileMenu({
           sideOffset={6}
           data-testid="swarm-profile-menu"
         >
-          <div className="profile-menu-identity">
-            <span className="profile-menu-section-title">当前 Profile</span>
-            <strong className="profile-menu-identity-value">
-              {expandedProfileLabel}
-            </strong>
-          </div>
+          <DropdownMenu.Item
+            className="profile-menu-item profile-menu-identity-item"
+            data-testid="menu-open-profile"
+            onSelect={() => {
+              onOpenSystemSettings("profile");
+            }}
+          >
+            <div className="profile-menu-identity-info">
+              <span className="profile-menu-section-title">当前身份</span>
+              <strong className="profile-menu-identity-value">
+                {expandedProfileLabel}
+              </strong>
+            </div>
+            <ChevronRight
+              size={14}
+              aria-hidden="true"
+              className="profile-menu-chevron"
+            />
+          </DropdownMenu.Item>
 
           <DropdownMenu.Separator className="profile-menu-separator" />
 
           <DropdownMenu.Label className="profile-menu-label">
-            切换 Swarm（仅当前视口）
+            切换空间（仅当前视口）
           </DropdownMenu.Label>
 
           {swarmCtx.catalog.length === 0 ? (
             <div className="profile-menu-empty muted">
               {swarmCtx.selectionState === "catalog-error"
-                ? "Swarm 目录加载失败"
-                : "暂无已登记 Swarm"}
+                ? "空间目录加载失败"
+                : "暂无已登记空间"}
             </div>
           ) : (
             swarmCtx.catalog.map((entry) => {
@@ -265,7 +269,7 @@ export function SwarmProfileMenu({
                     ? "重试加载目录"
                     : swarmCtx.selectedSwarm?.transport === "hub"
                       ? "探测连接 / 重试"
-                      : "刷新 Swarm 目录"}
+                      : "刷新空间目录"}
                 </span>
               </span>
             </DropdownMenu.Item>
@@ -273,35 +277,33 @@ export function SwarmProfileMenu({
 
           <DropdownMenu.Separator className="profile-menu-separator" />
 
-          <DropdownMenu.Label className="profile-menu-label">
-            本机全局视图
-          </DropdownMenu.Label>
-
-          {GLOBAL_VIEW_ITEMS.map((item) => {
-            const active = activeTab === item.id;
-            return (
-              <DropdownMenu.Item
-                key={item.id}
-                className={
-                  active
-                    ? "profile-menu-item profile-menu-item-active"
-                    : "profile-menu-item"
-                }
-                data-global-view={item.id}
-                onSelect={() => {
-                  onSelectGlobalView(item.id);
-                }}
-              >
-                <span className="profile-menu-item-main">
-                  <span className="profile-menu-item-check" aria-hidden="true">
-                    {active ? <Check size={13} /> : null}
-                  </span>
-                  <span>{item.label}</span>
-                </span>
-                <span className="profile-menu-sub">{item.subtitle}</span>
-              </DropdownMenu.Item>
-            );
-          })}
+          <DropdownMenu.Item
+            className={
+              inSystemSettings
+                ? "profile-menu-item profile-menu-item-active"
+                : "profile-menu-item"
+            }
+            data-testid="menu-open-system-settings"
+            onSelect={() => {
+              onOpenSystemSettings();
+            }}
+          >
+            <span className="profile-menu-item-main">
+              <span className="profile-menu-item-check" aria-hidden="true">
+                {inSystemSettings ? (
+                  <Check size={13} />
+                ) : (
+                  <Settings size={13} />
+                )}
+              </span>
+              <span>系统管理…</span>
+            </span>
+            <ChevronRight
+              size={14}
+              aria-hidden="true"
+              className="profile-menu-chevron"
+            />
+          </DropdownMenu.Item>
         </DropdownMenu.Content>
       </DropdownMenu.Portal>
     </DropdownMenu.Root>

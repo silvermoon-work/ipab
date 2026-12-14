@@ -53,7 +53,14 @@ const noteEditor = defineEditor({
     get_text: {
       description: "Get note text",
       input: z.object({}).strict(),
-      execute: (m) => ({ content: [], structuredContent: { text: m.text } }),
+      execute: (m, _input, ctx) => ({
+        content: [],
+        structuredContent: {
+          text: m.text,
+          sessionId: ctx.sessionId,
+          revision: ctx.revision,
+        },
+      }),
     },
   },
   operators: {
@@ -71,6 +78,7 @@ function createChannelPair(): {
 } {
   let closed = false;
   const serverListeners = new Set<(m: JsonRpcMessage) => void>();
+  const pendingServerMessages: JsonRpcMessage[] = [];
   const clientListeners = new Set<(m: JsonRpcMessage) => void>();
   const serverCloseListeners = new Set<(reason?: string) => void>();
   const clientCloseListeners = new Set<(reason?: string) => void>();
@@ -85,6 +93,7 @@ function createChannelPair(): {
 
   const serverChannel: IpabChannel = {
     channelId: "ch-1",
+    sessionId: "s-editor",
     name: "ipab.mcp",
     get closed() {
       return closed;
@@ -99,6 +108,7 @@ function createChannelPair(): {
     },
     onMessage(listener) {
       serverListeners.add(listener);
+      for (const message of pendingServerMessages.splice(0)) listener(message);
       return () => serverListeners.delete(listener);
     },
     onClose(listener) {
@@ -118,6 +128,10 @@ function createChannelPair(): {
       if (closed) return Promise.reject(new Error("closed"));
       queueMicrotask(() => {
         if (closed) return;
+        if (serverListeners.size === 0) {
+          pendingServerMessages.push(message);
+          return;
+        }
         for (const l of [...serverListeners]) l(message);
       });
       return Promise.resolve();
@@ -266,6 +280,10 @@ describe(
         revision: 1,
         uri: null,
       });
+      expect(
+        (await client.callTool({ name: "get_text", arguments: {} }))
+          .structuredContent,
+      ).toEqual({ text: "saved-v1", sessionId: "s-editor", revision: 1 });
 
       // Unsaved dirty edit 2 -> Close -> submits DERIVED_CID_1 (NOT dirty edit 2)
       await client.callTool({

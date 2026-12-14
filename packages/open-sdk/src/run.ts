@@ -175,6 +175,9 @@ function createDrainingChannel(rawChannel: IpabChannel): DrainingChannel {
   });
 
   const wrapped: IpabChannel = {
+    ...(rawChannel.sessionId !== undefined
+      ? { sessionId: rawChannel.sessionId }
+      : {}),
     get channelId() {
       return rawChannel.channelId;
     },
@@ -353,10 +356,17 @@ async function runOpenLifecycle<Model>(options: {
       options.mode === "viewer"
         ? createReadOnlyViewerStorage(rawStorage)
         : rawStorage;
+    channel = await hostContext.openChannel(IPAB_MCP_CHANNEL_NAME, {
+      ...(options.metadata !== undefined ? { metadata: options.metadata } : {}),
+      ...(options.signal ? { signal: options.signal } : {}),
+    });
     session = await createOpenSession({
       editor: options.definition,
       bundleCid: input.bundleCid,
       storage,
+      ...(channel.sessionId !== undefined
+        ? { sessionId: channel.sessionId }
+        : {}),
       ...(options.mode === "viewer" ? { readOnly: true } : {}),
       ...(options.signal ? { signal: options.signal } : {}),
       onDiagnostic: diagnostic,
@@ -383,10 +393,6 @@ async function runOpenLifecycle<Model>(options: {
       options.mode === "viewer"
         ? createViewerMcpServer(options.definition, session, serverOptions)
         : createEditorMcpServer(options.definition, session, serverOptions);
-    channel = await hostContext.openChannel(IPAB_MCP_CHANNEL_NAME, {
-      ...(options.metadata !== undefined ? { metadata: options.metadata } : {}),
-      ...(options.signal ? { signal: options.signal } : {}),
-    });
     draining = createDrainingChannel(channel);
     const transport = createIpabChannelTransport(draining.channel);
 

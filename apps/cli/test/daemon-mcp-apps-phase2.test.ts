@@ -105,7 +105,15 @@ function createNativeImageAppSource(): string {
       type, load: () => ({ title: "initial", privateSentinel: "PRIVATE-NATIVE-IMAGE-SENTINEL" }),
       save: () => ({}),
     }],
-    queries: { inspect_image: { description: "Return the input image", input, viewUri: "ui://native-image/main", execute: (_model, args) => result(args.image, args.title === "native-error") } },
+    queries: {
+      inspect_image: { description: "Return the input image", input, viewUri: "ui://native-image/main", execute: (_model, args) => result(args.image, args.title === "native-error") },
+      snapshot_identity: {
+        description: "Read authoritative snapshot provenance", input: z.object({}).strict(),
+        execute: (model, _input, query) => ({
+          content: [], structuredContent: { sessionId: query.sessionId, revision: query.revision, title: model.title },
+        }),
+      },
+    },
     views: [{ name: "image", resourceUri: "ui://native-image/main", entry: "resources/mcp/image.html" }],
   };
   const definition = viewer ? defineViewer(base) : defineEditor({
@@ -115,8 +123,10 @@ function createNativeImageAppSource(): string {
       reserved_result: { description: "Must not commit", input, apply: (prev, args) => ({ model: { ...prev, title: "SPOOFED" }, result: { ...result(args.image), _meta: { "io.ipab/session-call": { version: 1 } } } }) },
     },
   });
+  const channel = await ctx.openChannel("ipab.mcp");
   const session = await createOpenSession({
     editor: definition, bundleCid: ctx.appCid,
+    sessionId: channel.sessionId,
     storage: {
       open: async (cid) => ({
         cid, typeCid, type,
@@ -129,7 +139,6 @@ function createNativeImageAppSource(): string {
   const server = (viewer ? createViewerMcpServer : createEditorMcpServer)(definition, session, {
     readAppAsset: async () => new TextEncoder().encode("<html><body>Native image fixture</body></html>"),
   });
-  const channel = await ctx.openChannel("ipab.mcp");
   server.registerTool("layer1_reserved", {
     description: "Test a non-Layer2 metadata collision", inputSchema: { key: z.enum(["io.ipab/session-call", "io.ipab/session-view"]) },
   }, async ({ key }) => ({ content: [], _meta: { [key]: { version: 1, source: "author" } } }));
@@ -346,6 +355,16 @@ describe(
         const sessionId = started.structuredContent?.["sessionId"];
         if (typeof sessionId !== "string")
           throw new Error("Missing session ID");
+        const snapshot = () =>
+          client.callTool({
+            name: "session_call",
+            arguments: { sessionId, tool: "snapshot_identity", arguments: {} },
+          });
+        expect((await snapshot()).structuredContent).toEqual({
+          sessionId,
+          revision: 0,
+          title: "initial",
+        });
         const args = { image, title: "annotated" };
         const tools =
           mode === "viewer"
@@ -466,6 +485,11 @@ describe(
             meta: { revision: 1 },
           });
         }
+        expect((await snapshot()).structuredContent).toEqual({
+          sessionId,
+          revision: mode === "viewer" ? 0 : 1,
+          title: mode === "viewer" ? "initial" : "annotated",
+        });
         const inspected = await harness.registry.inspectSession(sessionId);
         expect(inspected.session.mcpUrl).toBeNull();
         await harness.registry.closeSession({ sessionId, save: false });

@@ -265,6 +265,32 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
+function computeBacktickFence(text: string): string {
+  let maxRun = 0;
+  let currentRun = 0;
+  for (let i = 0; i < text.length; i += 1) {
+    if (text.charCodeAt(i) === 96) {
+      currentRun += 1;
+      if (currentRun > maxRun) {
+        maxRun = currentRun;
+      }
+    } else {
+      currentRun = 0;
+    }
+  }
+  return "`".repeat(Math.max(3, maxRun + 1));
+}
+
+function formatJsonCodeBlock(jsonText: string): string {
+  const fence = computeBacktickFence(jsonText);
+  return `${fence}json\n${jsonText}\n${fence}`;
+}
+
+interface NormalizedModelContext {
+  readonly payload: Record<string, unknown>;
+  readonly key: string | null;
+}
+
 interface PendingRequest {
   readonly resolve: (result: unknown) => void;
   readonly reject: (error: Error) => void;
@@ -483,33 +509,46 @@ export async function connectMcpAppView(
     return isRecord(result) ? result : {};
   }
 
-  function normalizeModelContext(params: McpAppModelContextParams | null): {
-    readonly payload: Record<string, unknown>;
-    readonly key: string | null;
-  } {
-    const isEmpty =
-      params === null ||
-      ((params.content === undefined || params.content.length === 0) &&
-        params.structuredContent === undefined);
-    if (isEmpty) {
+  function normalizeModelContext(
+    params: McpAppModelContextParams | null,
+  ): NormalizedModelContext {
+    if (params === null) {
       return { payload: { content: [] }, key: null };
     }
+    const nonEmptyTexts: string[] = [];
+    if (params.content !== undefined) {
+      for (const item of params.content) {
+        if (item.text.length > 0) {
+          nonEmptyTexts.push(item.text);
+        }
+      }
+    }
+    const textPart = nonEmptyTexts.join("\n\n");
+    if (textPart === "" && params.structuredContent === undefined) {
+      return { payload: { content: [] }, key: null };
+    }
+    const jsonPart =
+      params.structuredContent !== undefined
+        ? formatJsonCodeBlock(JSON.stringify(params.structuredContent, null, 2))
+        : "";
+    const text =
+      textPart !== "" && jsonPart !== ""
+        ? `${textPart}\n\n${jsonPart}`
+        : textPart !== ""
+          ? textPart
+          : jsonPart;
     const payload: Record<string, unknown> = {
-      ...(params.content !== undefined ? { content: params.content } : {}),
-      ...(params.structuredContent !== undefined
-        ? { structuredContent: params.structuredContent }
-        : {}),
+      content: [{ type: "text", text }],
     };
     return { payload, key: JSON.stringify(payload) };
   }
 
-  async function sendModelContextNow(
-    params: McpAppModelContextParams | null,
+  async function sendNormalizedModelContextNow(
+    normalized: NormalizedModelContext,
     timeoutMs?: number,
   ): Promise<void> {
-    const { payload, key } = normalizeModelContext(params);
-    await sendRequest("ui/update-model-context", payload, timeoutMs);
-    lastSentContextKey = key;
+    await sendRequest("ui/update-model-context", normalized.payload, timeoutMs);
+    lastSentContextKey = normalized.key;
   }
 
   function settleContextWaiters(
@@ -539,8 +578,21 @@ export async function connectMcpAppView(
     if (isClosed) {
       return Promise.reject(new Error("MCP App view is closed"));
     }
-    const { key } = normalizeModelContext(params);
-    if (key !== null && key === lastSentContextKey && !pendingContext) {
+    let normalized: NormalizedModelContext;
+    try {
+      normalized = normalizeModelContext(params);
+    } catch (error) {
+      return Promise.reject(
+        error instanceof Error
+          ? error
+          : new Error("Failed to normalize model context"),
+      );
+    }
+    if (
+      normalized.key !== null &&
+      normalized.key === lastSentContextKey &&
+      !pendingContext
+    ) {
       return Promise.resolve();
     }
     const debounceMs = scheduleOptions?.debounceMs ?? defaultDebounceMs;
@@ -554,7 +606,10 @@ export async function connectMcpAppView(
       const timer = setTimeout(() => {
         const current = pendingContext!;
         pendingContext = undefined;
-        settleContextWaiters(current.waiters, sendModelContextNow(params));
+        settleContextWaiters(
+          current.waiters,
+          sendNormalizedModelContextNow(normalized),
+        );
       }, debounceMs);
       pendingContext = { timer, waiters };
     });
@@ -569,12 +624,25 @@ export async function connectMcpAppView(
         debounceMs: callOptions.debounceMs,
       });
     }
+    let normalized: NormalizedModelContext;
+    try {
+      normalized = normalizeModelContext(params);
+    } catch (error) {
+      return Promise.reject(
+        error instanceof Error
+          ? error
+          : new Error("Failed to normalize model context"),
+      );
+    }
     const pendingWaiters = pendingContext?.waiters;
     if (pendingContext) {
       clearTimeout(pendingContext.timer);
       pendingContext = undefined;
     }
-    const request = sendModelContextNow(params, callOptions?.timeoutMs);
+    const request = sendNormalizedModelContextNow(
+      normalized,
+      callOptions?.timeoutMs,
+    );
     if (pendingWaiters) {
       settleContextWaiters(pendingWaiters, request);
     }

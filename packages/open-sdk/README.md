@@ -185,6 +185,85 @@ export const noteEditor = defineEditor({
 const outcome = await runEditor({ editor: noteEditor });
 ```
 
+### Authoritative query snapshot context
+
+Both `ViewerQuery.execute` and `EditorQuery.execute` receive the same public,
+read-only context (exported from the root, `/viewer`, and `/editor`):
+
+```ts
+interface OpenQueryContext {
+  readonly signal?: AbortSignal;
+  readonly sessionId: string | null;
+  readonly revision: number;
+}
+```
+
+`runViewer` and `runEditor` automatically use the host-managed session ID from
+`IpabChannel.sessionId`. This is the identity used by the host's session tools,
+not a channel ID, MCP connection ID, run ID, Bundle CID, or generated counter.
+Older hosts and direct `createOpenSession` callers without an identity receive
+`sessionId: null`. A custom trusted host can pass its actual `sessionId` to
+`createOpenSession`; never substitute a consumer-generated identifier.
+
+The frozen context and isolated model copy are captured together **when the
+query reaches its execution slot**, not when it is requested. The existing
+session queue serializes queries, writes, save, draft actions, and close, and
+holds the slot until the asynchronous query finishes. Earlier writes are
+visible; later writes/save cannot overtake the query. A delayed response still
+describes that captured revision, not necessarily the latest UI revision when it
+arrives. Compare identities/revisions before displaying it as current.
+
+Revision starts at zero (and remains zero in a Viewer), advances on accepted
+model-changing writes and successful draft restores (even if restored content is
+equal), and does not advance on query, save, failed/no-op/cancelled writes, or
+save conflicts. It identifies the in-memory model, including unsaved edits; it
+is not a persisted CID or save count. It is local to this SDK session lifetime,
+not a cross-restart version. Managed session IDs are scoped to their host/state
+directory; a resumed SDK runtime starts its revision at zero again. Do not use
+this pair as a durable cross-runtime or cross-host cache key. Cancellation is
+checked before execution and after the callback returns: queued cancelled
+queries never run, and in-flight cancelled results are rejected even if the
+callback ignores its signal. Cancellation does not release the slot early or
+advance revision. Query authors should honor `signal`.
+
+For example, a domain snapshot query can return this exact application-defined
+shape without changing the native MCP result envelope:
+
+```ts
+execute(model, { viewId }, ctx) {
+  if (ctx.sessionId === null) {
+    throw new Error("Snapshot requires a host with managed session identity");
+  }
+  const svg = renderSvg(model, viewId);
+  return {
+    content: [],
+    structuredContent: {
+      sessionId: ctx.sessionId,
+      viewId,
+      revision: ctx.revision,
+      svg,
+    },
+  };
+}
+```
+
+Here `viewId` must be validated and selected from the supplied model/input by
+the application. The SDK cannot infer a domain view ID or the calling browser
+viewport: a session may have several views/clients and queries may be headless.
+Reuse the same geometry/rendering pipeline for UI/SVG/PNG; this context supplies
+provenance, not rendering equivalence or acceptance evidence.
+
+This additive API does not expose Editor operations to Viewers and needs no
+`onSession` lifecycle hook. Existing callbacks ignoring the new fields and older
+channel implementations remain valid. Callers that invoke a query's `execute`
+directly must now supply the full context; standard session dispatch does so. To
+consume after review, release the updated App SDK types, Open SDK and CLI
+through the normal separately authorized release gates, then explicitly update
+the application's SDK dependency and run under a CLI carrying the channel
+identity passthrough. Upgrading only Open SDK on an older CLI yields `null`,
+which identity-required snapshots must reject. No version, dist-tag, consumer,
+or running Daemon is changed by this source update.
+
 ### Native tool results and image arguments
 
 Queries return native MCP `CallToolResult`, not arbitrary business values.

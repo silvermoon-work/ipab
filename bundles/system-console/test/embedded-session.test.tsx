@@ -2427,19 +2427,34 @@ describe(
         expect(crashCard.textContent).toContain("重新打开");
         expect(crashCard.textContent).toContain("查看日志");
 
-        // Console tabs remain 100% responsive despite crashed child app
-        const storageTab = [...container.querySelectorAll('[role="tab"]')].find(
-          (el) => el.textContent.trim() === "Storage",
-        ) as HTMLElement;
+        // Console tabs & system settings navigation remain 100% responsive despite crashed child app
+        const menuTrigger = container.querySelector<HTMLButtonElement>(
+          '[data-testid="swarm-profile-trigger"]',
+        )!;
+        await act(async () => {
+          menuTrigger.click();
+          await flush();
+        });
+        const settingsItem = document.querySelector<HTMLElement>(
+          '[data-testid="menu-open-system-settings"]',
+        )!;
+        await act(async () => {
+          settingsItem.click();
+          await flush();
+        });
+
+        const storageTab = container.querySelector<HTMLButtonElement>(
+          '[data-testid="system-nav-storage"]',
+        )!;
         await act(async () => {
           storageTab.click();
           await flush();
         });
         expect(client.storage).toHaveBeenCalled();
 
-        const diagTab = [...container.querySelectorAll('[role="tab"]')].find(
-          (el) => el.textContent.trim() === "Diagnostics",
-        ) as HTMLElement;
+        const diagTab = container.querySelector<HTMLButtonElement>(
+          '[data-testid="system-nav-diagnostics"]',
+        )!;
         await act(async () => {
           diagTab.click();
           await flush();

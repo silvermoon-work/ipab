@@ -49,3 +49,10 @@ await channel.send({ jsonrpc: "2.0", method: "ping" });
 unsubscribe();
 await channel.close();
 ```
+
+`IpabChannel.sessionId?: string` is the authoritative managed session identity
+when the host supplies it. It is not `channelId`, a run ID, or an MCP connection
+ID. Older/custom hosts may omit it; consumers must treat absence as unavailable,
+not synthesize an identity. The CLI passes through the session ID returned by
+Daemon channel registration; this additive property does not change ABI v1 or
+grant any write capability.

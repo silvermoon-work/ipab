@@ -17,14 +17,37 @@ import type {
 
 export const CONSOLE_VIEW_URI = "ui://ipab/system-console";
 
+export type PrimaryWorkspace = "files" | "runs";
+
+export type SystemSettingsSection =
+  "connections" | "storage" | "diagnostics" | "profile";
+
 export type ConsoleTab =
-  "files" | "overview" | "runs" | "connections" | "storage" | "diagnostics";
+  | "files"
+  | "overview"
+  | "runs"
+  | "connections"
+  | "storage"
+  | "diagnostics"
+  | "profile";
 
-export type GlobalConsoleTab =
-  "runs" | "overview" | "connections" | "storage" | "diagnostics";
+export type NormalizedConsoleTab = Exclude<ConsoleTab, "overview">;
 
-export function isGlobalConsoleTab(tab: ConsoleTab): tab is GlobalConsoleTab {
-  return tab !== "files";
+export type GlobalConsoleTab = SystemSettingsSection;
+
+export function normalizeConsoleTab(tab: ConsoleTab): NormalizedConsoleTab {
+  return tab === "overview" ? "connections" : tab;
+}
+
+export function isSystemSettingsSection(
+  tab: NormalizedConsoleTab,
+): tab is SystemSettingsSection {
+  return (
+    tab === "connections" ||
+    tab === "storage" ||
+    tab === "diagnostics" ||
+    tab === "profile"
+  );
 }
 
 export interface ConsoleConfig {
@@ -51,6 +74,7 @@ export const consoleConfigType: BundleType = {
           "connections",
           "storage",
           "diagnostics",
+          "profile",
         ],
       },
     },
@@ -528,6 +552,26 @@ export interface ConsoleProfileResponse {
   readonly sampledAt: string;
   readonly displayName: string | null;
 }
+
+export type ProfileLoadState =
+  | {
+      readonly status: "loading";
+      readonly displayName: null;
+      readonly sampledAt: null;
+      readonly error: null;
+    }
+  | {
+      readonly status: "ready";
+      readonly displayName: string | null;
+      readonly sampledAt: string | null;
+      readonly error: null;
+    }
+  | {
+      readonly status: "error";
+      readonly displayName: null;
+      readonly sampledAt: null;
+      readonly error: string;
+    };
 
 export type ConsoleFsEntryKind = "bundle" | "dir" | "file" | "unknown";
 

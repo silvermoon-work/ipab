@@ -72,6 +72,8 @@ export interface OpenChannelOptions {
 
 export interface IpabChannel {
   readonly channelId: string;
+  /** Authoritative managed session ID, when supplied by the host. Never the channel ID or run ID. */
+  readonly sessionId?: string;
   readonly name: string;
   readonly closed: boolean;
   send(message: JsonRpcMessage): Promise<void>;

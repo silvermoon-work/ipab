@@ -1008,6 +1008,21 @@ describe("MCP Console viewport bootstrap (mock)", { tags: ["mock"] }, () => {
           },
         });
       }
+      if (name === "console_connections") {
+        return Promise.resolve({
+          content: [],
+          structuredContent: {
+            snapshotVersion: 1,
+            sampledAt: "2026-12-14T00:00:00.000Z",
+            observedAt: "2026-12-14T00:00:00.000Z",
+            items: [],
+            nextCursor: null,
+          },
+        });
+      }
+      if (name === "console_overview") {
+        return Promise.reject(new Error("overview-unused-in-test"));
+      }
       return Promise.resolve({ content: [], structuredContent: {} });
     });
 
@@ -1099,6 +1114,46 @@ describe("MCP Console viewport bootstrap (mock)", { tags: ["mock"] }, () => {
         host.querySelector('[data-testid="session-close-result-panel"]')
           ?.textContent,
       ).toContain("local Swarm 输出已保留");
+
+      // UX-01 TC-13: MCP Apps entry shares identical TopBar segmented switching and System Settings nav
+      expect(
+        host.querySelector('[data-testid="global-system-view"]'),
+      ).toBeNull();
+      await act(async () => {
+        host
+          .querySelector<HTMLButtonElement>(
+            '[data-testid="workspace-tab-files"]',
+          )!
+          .click();
+        await Promise.resolve();
+      });
+      expect(
+        host
+          .querySelector('[data-testid="workspace-tab-files"]')
+          ?.getAttribute("aria-selected"),
+      ).toBe("true");
+      await act(async () => {
+        host
+          .querySelector<HTMLButtonElement>(
+            '[data-testid="swarm-profile-trigger"]',
+          )!
+          .click();
+        await Promise.resolve();
+      });
+      await act(async () => {
+        document
+          .querySelector<HTMLElement>(
+            '[data-testid="menu-open-system-settings"]',
+          )!
+          .click();
+        await Promise.resolve();
+      });
+      expect(
+        host.querySelector('[data-testid="global-system-view"]'),
+      ).toBeTruthy();
+      expect(
+        host.querySelector('[data-testid="system-nav-connections"]'),
+      ).toBeTruthy();
     } finally {
       await act(async () => {
         root.unmount();

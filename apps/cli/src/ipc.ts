@@ -948,6 +948,7 @@ export interface ContextServerOptions {
   readonly output: OutputSpace;
   readonly fatal: (error: Error) => void;
   readonly appCid: string;
+  readonly sessionId?: string;
   readonly resolveBundleReference?: (
     reference: string,
     signal: AbortSignal,
@@ -1038,6 +1039,7 @@ export class ContextServer {
       }
     | undefined;
   private channelSequence = 0;
+  private readonly sessionId: string | undefined;
   readonly handler: ContextHandler;
   private closed = false;
 
@@ -1048,6 +1050,7 @@ export class ContextServer {
     this.output = options.output;
     this.fatal = options.fatal;
     this.appCid = options.appCid;
+    this.sessionId = options.sessionId;
     this.resolveBundleReference = options.resolveBundleReference;
     this.supportedTypes = options.supportedTypes;
     this.channels = options.channels;
@@ -1441,7 +1444,7 @@ export class ContextServer {
     signal: AbortSignal,
   ): Promise<{
     channel: ServerChannelInternal;
-    result: { channelId: string; maxFrameBytes: number };
+    result: { channelId: string; maxFrameBytes: number; sessionId?: string };
   }> {
     const data = object(args, "channel open request");
     if (
@@ -1512,7 +1515,16 @@ export class ContextServer {
         signal.throwIfAborted();
         throw new HostError("Context server is closed.");
       }
-      return { channel, result: { channelId, maxFrameBytes } };
+      return {
+        channel,
+        result: {
+          channelId,
+          maxFrameBytes,
+          ...(this.sessionId !== undefined
+            ? { sessionId: this.sessionId }
+            : {}),
+        },
+      };
     } catch (error) {
       channel.closeLocal("Channel open failed.", false);
       throw error;

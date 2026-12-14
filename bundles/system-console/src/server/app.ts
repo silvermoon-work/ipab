@@ -62,6 +62,7 @@ export const consoleConfigSchema = z
         "connections",
         "storage",
         "diagnostics",
+        "profile",
       ])
       .default("files"),
   })

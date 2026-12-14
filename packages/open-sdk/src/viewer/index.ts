@@ -5,6 +5,7 @@ export {
   type BundleTypeDefinition,
   type OpenBundleReader,
   type OpenOperationOptions,
+  type OpenQueryContext,
   type SchemaParser,
   type SupportedOpenType,
   type ViewerCodec,

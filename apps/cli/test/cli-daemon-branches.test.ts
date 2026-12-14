@@ -1158,6 +1158,7 @@ describe("runPreparedApp", { tags: ["unit"] }, () => {
         assert.equal(rejected.errorCode, "CHANNEL_UNSUPPORTED");
         const result = await rpc(101, "channelOpen", { name: "ipab.mcp", metadata: [] });
         assert.equal(result.result.channelId, "ch-1");
+        assert.equal(result.result.sessionId, "sess-1");
         assert.equal((await firstFrame).payload.method, "initialize");
         process.send({ version: 1, kind: "channel.message", channelId: "unknown", payload: {} });
         process.send({ version: 1, kind: "channel.close", channelId: "unknown" });

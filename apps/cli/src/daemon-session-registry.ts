@@ -720,6 +720,7 @@ export interface SessionRunHost {
     runId: string,
     child: ChildProcess,
     options: {
+      readonly sessionId: string;
       readonly fatal: (error: Error) => void;
       readonly channels?: ReadonlyMap<string, KernelChannelHandler>;
     },
@@ -2040,6 +2041,7 @@ export function startInProcessManagedApp(
     }
     try {
       contextServer = runHost.attachContextServer!(prepared.runId, child, {
+        sessionId: options.sessionId,
         fatal: (error) => {
           terminateChild(false, error);
         },

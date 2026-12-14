@@ -732,6 +732,7 @@ export function createContext(port: Port): {
     channelId: string,
     name: string,
     maxFrameBytes: number,
+    sessionId: string | undefined,
   ): InternalClientChannel => {
     let channelClosed = false;
     let inFlight = 0;
@@ -788,6 +789,7 @@ export function createContext(port: Port): {
     };
 
     const channel: InternalClientChannel = {
+      ...(sessionId !== undefined ? { sessionId } : {}),
       get channelId() {
         return channelId;
       },
@@ -1147,7 +1149,9 @@ export function createContext(port: Port): {
             typeof data.maxFrameBytes !== "number" ||
             !Number.isSafeInteger(data.maxFrameBytes) ||
             data.maxFrameBytes <= 0 ||
-            data.maxFrameBytes > IPAB_CHANNEL_DEFAULT_MAX_FRAME_BYTES
+            data.maxFrameBytes > IPAB_CHANNEL_DEFAULT_MAX_FRAME_BYTES ||
+            (data.sessionId !== undefined &&
+              (typeof data.sessionId !== "string" || !data.sessionId.trim()))
           ) {
             return;
           }
@@ -1155,6 +1159,7 @@ export function createContext(port: Port): {
             data.channelId,
             name,
             data.maxFrameBytes,
+            data.sessionId,
           );
           activeChannels.set(data.channelId, ch);
           channelsByName.set(name, data.channelId);

@@ -8,6 +8,7 @@ import {
   type BundleCodec,
   type EditorDefinition,
   type OpenFilePatch,
+  type OpenQueryContext,
   type ViewerQuery,
   type EditorOperator,
   type OperatorApplyResult,
@@ -103,6 +104,7 @@ async function createFixture(
     readonly pendingDraft?: OpenPendingDraft | null;
     readonly draftValue?: CounterModel;
     readonly withDraftHost?: boolean;
+    readonly sessionId?: string;
   } = {},
 ) {
   const typeCid = (await encodeSchema(counterType)).cid.toString();
@@ -216,6 +218,9 @@ async function createFixture(
     editor,
     bundleCid: initialCid,
     storage,
+    ...(options.sessionId !== undefined
+      ? { sessionId: options.sessionId }
+      : {}),
     ...(options.readOnly !== undefined ? { readOnly: options.readOnly } : {}),
     ...(options.signal ? { signal: options.signal } : {}),
   });
@@ -240,11 +245,7 @@ describe("multimodal IO contracts", { tags: ["unit"] }, () => {
     expectTypeOf<
       Parameters<ViewerQuery<CounterModel, { image: string }>["execute"]>
     >().toEqualTypeOf<
-      [
-        Readonly<CounterModel>,
-        { image: string },
-        { readonly signal?: AbortSignal },
-      ]
+      [Readonly<CounterModel>, { image: string }, OpenQueryContext]
     >();
     expectTypeOf<
       ReturnType<EditorOperator<CounterModel>["apply"]>
@@ -274,6 +275,118 @@ describe("multimodal IO contracts", { tags: ["unit"] }, () => {
     };
     expect(invalidQuery).toBeDefined();
     expect(invalidOperator).toBeDefined();
+  });
+
+  describe("authoritative query context", { tags: ["unit"] }, () => {
+    it("binds host identity and revision to the queued model across async queries, saves and writes", async () => {
+      const base = await createFixture();
+      const entered = deferred();
+      const release = deferred();
+      const contexts: OpenQueryContext[] = [];
+      const editor = defineEditor({
+        ...base.editor,
+        queries: {
+          snapshot: {
+            description: "Capture revision and model together",
+            input: z.object({ wait: z.boolean() }),
+            async execute(model, input, ctx) {
+              contexts.push(ctx);
+              if (input.wait) {
+                entered.resolve();
+                await release.promise;
+              }
+              return {
+                content: [],
+                structuredContent: {
+                  sessionId: ctx.sessionId,
+                  revision: ctx.revision,
+                  count: model.count,
+                },
+              };
+            },
+          },
+        },
+      });
+      const { session, save } = await createFixture({
+        editor,
+        sessionId: "s42",
+      });
+      await session.apply("increment", { amount: 1 });
+      const snapshot = session.query("snapshot", { wait: true });
+      await entered.promise;
+      const saving = session.save();
+      const writing = session.apply("increment", { amount: 1 });
+      const next = session.query("snapshot", { wait: false });
+      expect(save).not.toHaveBeenCalled();
+      expect(session.revision).toBe(1);
+      release.resolve();
+      expect((await snapshot).structuredContent).toEqual({
+        sessionId: "s42",
+        revision: 1,
+        count: 1,
+      });
+      expect(await saving).toMatchObject({ status: "saved", revision: 1 });
+      await writing;
+      expect((await next).structuredContent).toEqual({
+        sessionId: "s42",
+        revision: 2,
+        count: 2,
+      });
+      expect(contexts.map((ctx) => ctx.revision)).toEqual([1, 2]);
+      expect(Object.isFrozen(contexts[0])).toBe(true);
+      expect(contexts[0]?.revision).toBe(1);
+      await Promise.all([session.abort(), base.session.abort()]);
+    });
+
+    it("does not execute queued cancelled queries or return in-flight cancelled snapshots", async () => {
+      const base = await createFixture();
+      const entered = deferred();
+      const release = deferred();
+      const contexts: OpenQueryContext[] = [];
+      const editor = defineEditor({
+        ...base.editor,
+        queries: {
+          snapshot: {
+            description: "Cancellable snapshot",
+            input: z.object({}),
+            async execute(model, _input, ctx) {
+              contexts.push(ctx);
+              if (contexts.length === 1) {
+                entered.resolve();
+                await release.promise;
+              }
+              return {
+                content: [],
+                structuredContent: {
+                  count: model.count,
+                  revision: ctx.revision,
+                },
+              };
+            },
+          },
+        },
+      });
+      const { session } = await createFixture({ editor });
+      const controller = new AbortController();
+      const active = session.query("snapshot", {}, controller.signal);
+      const rejected = expect(active).rejects.toThrow("cancel snapshot");
+      await entered.promise;
+      const queued = session.query("snapshot", {}, controller.signal);
+      const queuedRejected = expect(queued).rejects.toThrow("cancel snapshot");
+      const writing = session.apply("increment", { amount: 1 });
+      controller.abort(new Error("cancel snapshot"));
+      release.resolve();
+      await Promise.all([rejected, queuedRejected, writing]);
+      expect(contexts).toHaveLength(1);
+      expect(contexts[0]?.sessionId).toBeNull();
+      expect(contexts[0]?.signal?.aborted).toBe(true);
+      expect((await session.query("snapshot", {})).structuredContent).toEqual({
+        count: 1,
+        revision: 1,
+      });
+      expect(contexts[1]?.signal?.aborted).toBe(false);
+      await Promise.all([session.abort(), base.session.abort()]);
+    });
   });
 
   it("TC-02/03/10: preserves PNG and full native results, isolates values, and keeps save explicit", async () => {

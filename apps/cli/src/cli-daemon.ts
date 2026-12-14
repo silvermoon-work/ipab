@@ -994,6 +994,7 @@ export async function runPreparedApp(
         }
         return {
           channelId: opened.channelId,
+          sessionId: opened.sessionId,
           maxFrameBytes: opened.maxFrameBytes,
         };
       }

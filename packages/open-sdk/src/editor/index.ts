@@ -15,6 +15,7 @@ export {
   type OpenBundleReader,
   type OpenFilePatch,
   type OpenOperationOptions,
+  type OpenQueryContext,
   type OpenSavePatch,
   type SchemaParser,
   type SupportedOpenType,

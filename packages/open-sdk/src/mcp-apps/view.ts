@@ -764,7 +764,7 @@ export async function bootEditorView<Model, Container = EditorViewContainer>(
     notifyListeners();
   }
 
-  async function refreshState(): Promise<McpAppToolCallResult> {
+  async function fetchViewState(): Promise<OpenSessionViewState<Model>> {
     const result = await client.callTool("session_state", {});
     if (result.isError) {
       throw new Error("Failed to refresh session_state");
@@ -772,11 +772,16 @@ export async function bootEditorView<Model, Container = EditorViewContainer>(
     const next = parseViewState<Model>(result);
     if (!next)
       throw new Error("Invalid session_state payload returned by host");
-    setState(next);
-    return result;
+    return next;
   }
 
-  const subscription = subscribeOpenSessionUpdates<McpAppToolCallResult>(
+  async function refreshState(): Promise<OpenSessionViewState<Model>> {
+    const next = await fetchViewState();
+    setState(next);
+    return next;
+  }
+
+  const subscription = subscribeOpenSessionUpdates<OpenSessionViewState<Model>>(
     client,
     {
       initialRevision: initialState.meta.revision,
@@ -791,8 +796,10 @@ export async function bootEditorView<Model, Container = EditorViewContainer>(
       ...(options.fallbackPollIntervalMs !== undefined
         ? { fallbackPollIntervalMs: options.fallbackPollIntervalMs }
         : {}),
-      fetchState: () => enqueue(refreshState),
-      onRemoteUpdate() {},
+      fetchState: () => enqueue(fetchViewState),
+      onRemoteUpdate(next) {
+        setState(next);
+      },
       onSessionEnded(event) {
         if (disposed) return;
         const nextStatus =

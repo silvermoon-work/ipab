@@ -1,5 +1,6 @@
 ﻿import { describe, expect, expectTypeOf, it, vi } from "vitest";
 import { z } from "zod";
+import { IpabAbiError } from "@ipab/app-sdk";
 import { encodeSchema, type BundleType } from "@ipab/bundle";
 import {
   defineEditor,
@@ -16,6 +17,8 @@ import { imageInput, imageResult, pixel } from "./tool-fixtures.js";
 import {
   createOpenSession,
   type OpenPendingDraft,
+  type OpenSessionShutdownResult,
+  type OpenShutdownNegotiationOutcome,
   type OpenStorage,
   type OpenSession,
   type OpenSessionApplyResult,
@@ -1284,6 +1287,590 @@ describe(
           },
         }),
       ).rejects.toThrow("Unsupported exact type");
+    });
+  },
+);
+
+describe(
+  "OpenSession.negotiateShutdown (TC-07, TC-08, TC-09, TC-10, TC-11)",
+  { tags: ["unit"] },
+  () => {
+    it("TC-07: cleanly closes read-only viewer, clean editor, and preserves unresolved pendingDraft", async () => {
+      expectTypeOf<OpenShutdownNegotiationOutcome>().toEqualTypeOf<OpenSessionShutdownResult>();
+
+      // 1. Read-only Viewer
+      const viewerFix = await createFixture({
+        readOnly: true,
+        withDraftHost: true,
+      });
+      const viewerRes = await viewerFix.session.negotiateShutdown();
+      expect(viewerRes).toEqual({
+        status: "closed",
+        bundleCid: initialCid,
+        revision: 0,
+        draftSuspended: false,
+      });
+      expect(viewerFix.submit).toHaveBeenCalledTimes(1);
+      expect(viewerFix.submit.mock.calls[0]?.[0]).toBe(initialCid);
+      expect(viewerFix.saveOpenDraft).not.toHaveBeenCalled();
+      expect(viewerFix.clearOpenDraft).not.toHaveBeenCalled();
+
+      // 2. Clean Editor after confirmed save()
+      const cleanFix = await createFixture({ withDraftHost: true });
+      await cleanFix.session.apply("increment", { amount: 3 });
+      const saved = await cleanFix.session.save();
+      expect(saved.status).toBe("saved");
+      if (saved.status !== "saved") throw new Error("expected saved");
+      expect(cleanFix.session.dirty).toBe(false);
+      cleanFix.save.mockClear();
+
+      const cleanRes = await cleanFix.session.negotiateShutdown();
+      expect(cleanRes).toEqual({
+        status: "closed",
+        bundleCid: saved.bundleCid,
+        revision: 1,
+        draftSuspended: false,
+      });
+      expect(cleanFix.submit).toHaveBeenCalledTimes(1);
+      expect(cleanFix.submit.mock.calls[0]?.[0]).toBe(saved.bundleCid);
+      expect(cleanFix.save).not.toHaveBeenCalled();
+      expect(cleanFix.saveOpenDraft).not.toHaveBeenCalled();
+      expect(cleanFix.clearOpenDraft).not.toHaveBeenCalled();
+
+      // Idempotent call after already closed
+      expect(await cleanFix.session.negotiateShutdown()).toEqual(cleanRes);
+
+      // 3. Clean Editor with unresolved pendingDraft -> clearOpenDraft strictly 0 calls
+      const pendingDraft: OpenPendingDraft = {
+        baseCid: initialCid,
+        draftCid: draftCidFixture,
+        remoteCid: initialCid,
+        updatedAt: "2026-12-14T15:00:00.000Z",
+      };
+      const pendingFix = await createFixture({
+        pendingDraft,
+        withDraftHost: true,
+      });
+      expect(pendingFix.session.dirty).toBe(false);
+      expect(pendingFix.session.pendingDraft).toEqual(pendingDraft);
+
+      const pendingRes = await pendingFix.session.negotiateShutdown();
+      expect(pendingRes).toEqual({
+        status: "closed",
+        bundleCid: initialCid,
+        revision: 0,
+        draftSuspended: false,
+      });
+      expect(pendingFix.submit).toHaveBeenCalledTimes(1);
+      expect(pendingFix.submit.mock.calls[0]?.[0]).toBe(initialCid);
+      expect(pendingFix.clearOpenDraft).toHaveBeenCalledTimes(0);
+      expect(pendingFix.saveOpenDraft).toHaveBeenCalledTimes(0);
+    });
+
+    it("TC-08: hot-exits dirty editor via saveOpenDraft and submits confirmedCid without touching target", async () => {
+      const typeCid = (await encodeSchema(counterType)).cid.toString();
+      const saveOpenTarget = vi.fn();
+      const saveOpenDraft = vi.fn<NonNullable<OpenStorage["saveOpenDraft"]>>(
+        () =>
+          Promise.resolve({
+            status: "saved" as const,
+            draftPath: "ipab://local/.ipab/drafts/cids/hot-exit",
+          }),
+      );
+      const clearOpenDraft = vi.fn(async () => {});
+      const submit = vi.fn<OpenStorage["submit"]>(async () => {});
+      const bundles = new Map<string, Uint8Array>([
+        [initialCid, toBytes(initialModel)],
+      ]);
+
+      const storage: OpenStorage = {
+        open(bundleCid) {
+          const data = bundles.get(bundleCid);
+          if (!data) return Promise.reject(new Error(`Missing ${bundleCid}`));
+          return Promise.resolve({
+            cid: bundleCid,
+            typeCid,
+            type: counterType,
+            manifest: {
+              title: "Counter",
+              description: "",
+              entry: "entry.json",
+              type: "type.json",
+            },
+            files: [".bundle.yaml", "type.json", "entry.json"],
+            readFile: () => Promise.resolve(ReadableStream.from([data])),
+          });
+        },
+        save({ files }) {
+          bundles.set(draftCidFixture, files["entry.json"]!);
+          return Promise.resolve(draftCidFixture);
+        },
+        submit,
+        getOpenTarget: () =>
+          Promise.resolve({
+            uri: "ipab://local/counters/c.json",
+            writable: true,
+            baseCid: initialCid,
+          }),
+        saveOpenTarget,
+        saveOpenDraft,
+        clearOpenDraft,
+      };
+
+      const editor = defineEditor({
+        name: "hot-exit-editor",
+        version: "1.0.0",
+        model: modelSchema,
+        codecs: [makeCodec()],
+        operators: {
+          increment: {
+            description: "Inc",
+            input: z.object({ amount: z.number().int() }).strict(),
+            apply: (prev, input) => ({
+              model: { ...prev, count: prev.count + input.amount },
+            }),
+          },
+        },
+      });
+
+      const session = await createOpenSession({
+        editor,
+        bundleCid: initialCid,
+        storage,
+      });
+
+      await session.apply("increment", { amount: 7 });
+      expect(session.dirty).toBe(true);
+
+      const res = await session.negotiateShutdown();
+      expect(res).toEqual({
+        status: "closed",
+        bundleCid: initialCid,
+        revision: 1,
+        draftSuspended: true,
+      });
+      expect(saveOpenDraft).toHaveBeenCalledTimes(1);
+      expect(saveOpenDraft.mock.calls[0]?.[0]).toMatchObject({
+        baseCid: initialCid,
+        draftCid: draftCidFixture,
+        revision: 1,
+      });
+      expect(submit).toHaveBeenCalledTimes(1);
+      expect(submit.mock.calls[0]?.[0]).toBe(initialCid);
+      expect(submit.mock.calls[0]?.[0]).not.toBe(draftCidFixture);
+      expect(saveOpenTarget).toHaveBeenCalledTimes(0);
+      expect(clearOpenDraft).toHaveBeenCalledTimes(0);
+      expect(await session.negotiateShutdown()).toEqual(res);
+    });
+
+    it("TC-09: safely rejects and rolls back when draft persistence is missing or fails", async () => {
+      // Scenario 1: storage.saveOpenDraft is undefined
+      const fixNoDraft = await createFixture({ withDraftHost: false });
+      await fixNoDraft.session.apply("increment", { amount: 2 });
+      const resNoDraft = await fixNoDraft.session.negotiateShutdown();
+      expect(resNoDraft).toEqual({
+        status: "rejected",
+        code: "UNSAVED_CHANGES",
+        reason:
+          "存在未保存修改且当前运行环境不支持本机草稿暂存；请回到应用内显式保存或放弃修改后再关闭。",
+      });
+      expect(fixNoDraft.submit).toHaveBeenCalledTimes(0);
+      expect(fixNoDraft.session.status).toBe("open");
+      expect(fixNoDraft.session.dirty).toBe(true);
+      expect(fixNoDraft.session.model.count).toBe(2);
+      await fixNoDraft.session.apply("increment", { amount: 1 });
+      expect(fixNoDraft.session.model.count).toBe(3);
+
+      // Scenario 2: codec.save becomes undefined
+      const mutableCodec: BundleCodec<CounterModel> = {
+        ...makeCodec(),
+      };
+      const mutableEditor: EditorDefinition<CounterModel> = {
+        name: "mutable-codec-editor",
+        version: "1.0.0",
+        model: modelSchema,
+        codecs: [mutableCodec],
+        operators: {
+          increment: {
+            description: "Inc",
+            input: z.object({ amount: z.number().int() }).strict(),
+            apply: (prev, input: { readonly amount: number }) => ({
+              model: { ...prev, count: prev.count + input.amount },
+            }),
+          },
+        },
+      };
+      const fixNoCodecSave = await createFixture({
+        editor: mutableEditor,
+        withDraftHost: true,
+      });
+      await fixNoCodecSave.session.apply("increment", { amount: 4 });
+      Reflect.deleteProperty(mutableCodec, "save");
+      const resNoCodecSave = await fixNoCodecSave.session.negotiateShutdown();
+      expect(resNoCodecSave).toEqual({
+        status: "rejected",
+        code: "UNSAVED_CHANGES",
+        reason:
+          "存在未保存修改且当前运行环境不支持本机草稿暂存；请回到应用内显式保存或放弃修改后再关闭。",
+      });
+      expect(fixNoCodecSave.submit).toHaveBeenCalledTimes(0);
+      expect(fixNoCodecSave.session.status).toBe("open");
+      expect(fixNoCodecSave.session.dirty).toBe(true);
+      await fixNoCodecSave.session.apply("increment", { amount: 1 });
+      expect(fixNoCodecSave.session.model.count).toBe(5);
+
+      // Scenario 3A: storage.saveOpenDraft throws IpabAbiError("OPERATION_FAILED", "draftTarget is null")
+      const fixDraftFail = await createFixture({ withDraftHost: true });
+      await fixDraftFail.session.apply("increment", { amount: 9 });
+      fixDraftFail.saveOpenDraft.mockRejectedValueOnce(
+        new IpabAbiError("OPERATION_FAILED", "draftTarget is null"),
+      );
+      const resDraftFail = await fixDraftFail.session.negotiateShutdown();
+      expect(resDraftFail.status).toBe("rejected");
+      if (resDraftFail.status !== "rejected") {
+        throw new Error("expected rejected");
+      }
+      expect(resDraftFail.code).toBe("DRAFT_SAVE_FAILED");
+      expect(resDraftFail.reason).toContain("draftTarget is null");
+      expect(fixDraftFail.submit).toHaveBeenCalledTimes(0);
+      expect(fixDraftFail.session.status).toBe("open");
+      expect(fixDraftFail.session.dirty).toBe(true);
+      expect(fixDraftFail.session.model.count).toBe(9);
+      await fixDraftFail.session.apply("increment", { amount: 1 });
+      expect(fixDraftFail.session.model.count).toBe(10);
+
+      // Scenario 3B: codec.save throws and non-Error fallback formatting
+      const failingCodecEditor = defineEditor({
+        name: "failing-codec-editor",
+        version: "1.0.0",
+        model: modelSchema,
+        codecs: [
+          makeCodec({
+            save: () => {
+              throw new IpabAbiError("OPERATION_FAILED", "draftTarget is null");
+            },
+          }),
+        ],
+        operators: {
+          increment: {
+            description: "Inc",
+            input: z.object({ amount: z.number().int() }).strict(),
+            apply: (prev, input) => ({
+              model: { ...prev, count: prev.count + input.amount },
+            }),
+          },
+        },
+      });
+      const fixCodecFail = await createFixture({
+        editor: failingCodecEditor,
+        withDraftHost: true,
+      });
+      await fixCodecFail.session.apply("increment", { amount: 3 });
+      const resCodecFail = await fixCodecFail.session.negotiateShutdown();
+      expect(resCodecFail.status).toBe("rejected");
+      if (resCodecFail.status !== "rejected") {
+        throw new Error("expected rejected");
+      }
+      expect(resCodecFail.code).toBe("DRAFT_SAVE_FAILED");
+      expect(resCodecFail.reason).toContain("draftTarget is null");
+      expect(fixCodecFail.submit).toHaveBeenCalledTimes(0);
+      expect(fixCodecFail.session.status).toBe("open");
+      expect(fixCodecFail.session.dirty).toBe(true);
+
+      // Non-Error string & unknown rejection formatting
+      fixDraftFail.saveOpenDraft.mockRejectedValueOnce("disk-readonly");
+      const resStrFail = await fixDraftFail.session.negotiateShutdown();
+      expect(resStrFail).toMatchObject({
+        status: "rejected",
+        code: "DRAFT_SAVE_FAILED",
+      });
+      if (resStrFail.status === "rejected") {
+        expect(resStrFail.reason).toContain("disk-readonly");
+      }
+      fixDraftFail.saveOpenDraft.mockRejectedValueOnce(null);
+      const resNullFail = await fixDraftFail.session.negotiateShutdown();
+      expect(resNullFail).toMatchObject({
+        status: "rejected",
+        code: "DRAFT_SAVE_FAILED",
+      });
+      if (resNullFail.status === "rejected") {
+        expect(resNullFail.reason).toContain("未知错误");
+      }
+    });
+
+    it("TC-10: serializes negotiateShutdown strictly after concurrent apply(), save(), and CAS-conflicting save()", async () => {
+      // Scenario 1: concurrent apply() -> negotiateShutdown() (no TOCTOU loss)
+      const applyGate = deferred();
+      const applyStarted = deferred();
+      const order1: string[] = [];
+      const editor1 = defineEditor({
+        name: "concurrent-apply",
+        version: "1.0.0",
+        model: modelSchema,
+        codecs: [makeCodec()],
+        operators: {
+          slow_edit: {
+            description: "Slow edit",
+            input: z.object({ label: z.string() }).strict(),
+            apply: async (prev, input) => {
+              order1.push("apply:start");
+              applyStarted.resolve();
+              await applyGate.promise;
+              order1.push("apply:end");
+              return { model: { ...prev, label: input.label } };
+            },
+          },
+        },
+      });
+      const fix1 = await createFixture({
+        editor: editor1,
+        withDraftHost: true,
+      });
+      fix1.saveOpenDraft.mockImplementationOnce(() => {
+        order1.push("saveOpenDraft");
+        return Promise.resolve({ status: "saved", draftPath: "draft://1" });
+      });
+      fix1.submit.mockImplementationOnce(() => {
+        order1.push("submit");
+        return Promise.resolve();
+      });
+
+      expect(fix1.session.dirty).toBe(false);
+      const applyPromise = fix1.session.apply("slow_edit", {
+        label: "change-A",
+      });
+      await applyStarted.promise;
+      // Still clean at the instant negotiateShutdown() is called!
+      expect(fix1.session.dirty).toBe(false);
+      const shutdownPromise1 = fix1.session.negotiateShutdown();
+      applyGate.resolve();
+      const [, res1] = await Promise.all([applyPromise, shutdownPromise1]);
+      expect(order1).toEqual([
+        "apply:start",
+        "apply:end",
+        "saveOpenDraft",
+        "submit",
+      ]);
+      expect(res1).toEqual({
+        status: "closed",
+        bundleCid: initialCid,
+        revision: 1,
+        draftSuspended: true,
+      });
+      expect(fix1.saveOpenDraft).toHaveBeenCalledTimes(1);
+      expect(fix1.submit.mock.calls[0]?.[0]).toBe(initialCid);
+
+      // Scenario 2: concurrent save() succeeds -> negotiateShutdown() submits new confirmedCid cleanly
+      const saveGate = deferred();
+      const saveStarted = deferred();
+      const fix2 = await createFixture({ withDraftHost: true });
+      await fix2.session.apply("increment", { amount: 5 });
+      const origSave = fix2.save.getMockImplementation()!;
+      fix2.save.mockImplementationOnce(async (args) => {
+        saveStarted.resolve();
+        await saveGate.promise;
+        return origSave(args);
+      });
+
+      const savePromise2 = fix2.session.save();
+      await saveStarted.promise;
+      const shutdownPromise2 = fix2.session.negotiateShutdown();
+      saveGate.resolve();
+      const [saveRes2, shutdownRes2] = await Promise.all([
+        savePromise2,
+        shutdownPromise2,
+      ]);
+      expect(saveRes2.status).toBe("saved");
+      if (saveRes2.status !== "saved") throw new Error("expected saved");
+      expect(shutdownRes2).toEqual({
+        status: "closed",
+        bundleCid: saveRes2.bundleCid,
+        revision: 1,
+        draftSuspended: false,
+      });
+      expect(fix2.saveOpenDraft).not.toHaveBeenCalled();
+      expect(fix2.submit).toHaveBeenCalledTimes(1);
+      expect(fix2.submit.mock.calls[0]?.[0]).toBe(saveRes2.bundleCid);
+
+      // Scenario 3: concurrent save() CAS conflict / reject -> queue does not deadlock,
+      // negotiateShutdown() suspends conflicting local edit to draft and submits old confirmedCid
+      const typeCid = (await encodeSchema(counterType)).cid.toString();
+      const conflictGate = deferred();
+      const conflictStarted = deferred();
+      const bundles3 = new Map<string, Uint8Array>([
+        [initialCid, toBytes(initialModel)],
+      ]);
+      let seq3 = 0;
+      const saveOpenTarget3 = vi.fn(async () => {
+        conflictStarted.resolve();
+        await conflictGate.promise;
+        throw new Error("CAS conflict: remote advanced");
+      });
+      const saveOpenDraft3 = vi.fn<NonNullable<OpenStorage["saveOpenDraft"]>>(
+        () =>
+          Promise.resolve({
+            status: "saved" as const,
+            draftPath: "draft://cas-conflict",
+          }),
+      );
+      const submit3 = vi.fn<OpenStorage["submit"]>(async () => {});
+      const storage3: OpenStorage = {
+        open(bundleCid) {
+          const data = bundles3.get(bundleCid);
+          if (!data) return Promise.reject(new Error(`Missing ${bundleCid}`));
+          return Promise.resolve({
+            cid: bundleCid,
+            typeCid,
+            type: counterType,
+            manifest: {
+              title: "Counter",
+              description: "",
+              entry: "entry.json",
+              type: "type.json",
+            },
+            files: [".bundle.yaml", "type.json", "entry.json"],
+            readFile: () => Promise.resolve(ReadableStream.from([data])),
+          });
+        },
+        save({ files }) {
+          const nextCid = `bafy-cas-${String(++seq3)}`;
+          bundles3.set(nextCid, files["entry.json"]!);
+          return Promise.resolve(nextCid);
+        },
+        submit: submit3,
+        getOpenTarget: () =>
+          Promise.resolve({
+            uri: "ipab://local/counters/cas.json",
+            writable: true,
+            baseCid: initialCid,
+          }),
+        saveOpenTarget: saveOpenTarget3,
+        saveOpenDraft: saveOpenDraft3,
+      };
+      const session3 = await createOpenSession({
+        editor: fix2.editor,
+        bundleCid: initialCid,
+        storage: storage3,
+      });
+      await session3.apply("rename", { label: "local-conflict" });
+
+      const failingSave = session3.save();
+      await conflictStarted.promise;
+      const shutdownPromise3 = session3.negotiateShutdown();
+      conflictGate.resolve();
+
+      await expect(failingSave).rejects.toThrow("CAS conflict");
+      const shutdownRes3 = await shutdownPromise3;
+      expect(shutdownRes3).toEqual({
+        status: "closed",
+        bundleCid: initialCid,
+        revision: 1,
+        draftSuspended: true,
+      });
+      expect(saveOpenDraft3).toHaveBeenCalledTimes(1);
+      expect(submit3).toHaveBeenCalledTimes(1);
+      expect(submit3.mock.calls[0]?.[0]).toBe(initialCid);
+    });
+
+    it("TC-11: respects signal.aborted fences before submit, handles aborted sessions, and blocks queued post-close apply", async () => {
+      // Pre-aborted signal returns ABORTED immediately without mutating state
+      const fixPre = await createFixture({ withDraftHost: true });
+      const preAc = new AbortController();
+      preAc.abort(new Error("pre-cancelled"));
+      expect(
+        await fixPre.session.negotiateShutdown({ signal: preAc.signal }),
+      ).toMatchObject({ status: "rejected", code: "ABORTED" });
+      expect(fixPre.submit).not.toHaveBeenCalled();
+      expect(fixPre.session.status).toBe("open");
+
+      // Aborted while queued behind an in-flight apply()
+      const gate = deferred();
+      const started = deferred();
+      const slowEditor = defineEditor({
+        name: "slow-abort",
+        version: "1.0.0",
+        model: modelSchema,
+        codecs: [makeCodec()],
+        operators: {
+          slow: {
+            description: "Slow",
+            input: z.object({}).strict(),
+            apply: async (prev) => {
+              started.resolve();
+              await gate.promise;
+              return { model: { ...prev, count: prev.count + 1 } };
+            },
+          },
+        },
+      });
+      const fixQueued = await createFixture({
+        editor: slowEditor,
+        withDraftHost: true,
+      });
+      const inFlight = fixQueued.session.apply("slow", {});
+      await started.promise;
+      const queuedAc = new AbortController();
+      const queuedShutdown = fixQueued.session.negotiateShutdown({
+        signal: queuedAc.signal,
+      });
+      queuedAc.abort(new Error("cancelled while queued"));
+      gate.resolve();
+      await inFlight;
+      expect(await queuedShutdown).toMatchObject({
+        status: "rejected",
+        code: "ABORTED",
+      });
+      expect(fixQueued.saveOpenDraft).not.toHaveBeenCalled();
+      expect(fixQueued.submit).not.toHaveBeenCalled();
+      expect(fixQueued.session.status).toBe("open");
+
+      // Aborted right as saveOpenDraft completes -> submit() MUST NOT be called, status rolls back to open
+      const fixMid = await createFixture({ withDraftHost: true });
+      await fixMid.session.apply("increment", { amount: 2 });
+      const midAc = new AbortController();
+      fixMid.saveOpenDraft.mockImplementationOnce(() => {
+        midAc.abort(new Error("cancelled after saveOpenDraft"));
+        return Promise.resolve({ status: "saved", draftPath: "draft://mid" });
+      });
+      const midRes = await fixMid.session.negotiateShutdown({
+        signal: midAc.signal,
+      });
+      expect(midRes).toMatchObject({ status: "rejected", code: "ABORTED" });
+      expect(fixMid.saveOpenDraft).toHaveBeenCalledTimes(1);
+      expect(fixMid.submit).not.toHaveBeenCalled();
+      expect(fixMid.session.status).toBe("open");
+      expect(fixMid.session.dirty).toBe(true);
+
+      // Aborted during deriveCurrentBundle (codec.save throws AbortError / OPERATION_ABORTED)
+      const fixDeriveAbort = await createFixture({ withDraftHost: true });
+      await fixDeriveAbort.session.apply("increment", { amount: 1 });
+      const deriveAc = new AbortController();
+      fixDeriveAbort.save.mockImplementationOnce(() => {
+        deriveAc.abort();
+        return Promise.reject(
+          new IpabAbiError("OPERATION_ABORTED", "aborted during derive"),
+        );
+      });
+      expect(
+        await fixDeriveAbort.session.negotiateShutdown({
+          signal: deriveAc.signal,
+        }),
+      ).toMatchObject({ status: "rejected", code: "ABORTED" });
+      expect(fixDeriveAbort.session.status).toBe("open");
+
+      // Already aborted session returns ABORTED
+      await fixDeriveAbort.session.abort();
+      expect(await fixDeriveAbort.session.negotiateShutdown()).toMatchObject({
+        status: "rejected",
+        code: "ABORTED",
+      });
+
+      // Operator queued right after negotiateShutdown is rejected once shutdown closes session
+      const fixPost = await createFixture({ withDraftHost: true });
+      const postShutdown = fixPost.session.negotiateShutdown();
+      const postApply = fixPost.session.apply("increment", { amount: 1 });
+      expect((await postShutdown).status).toBe("closed");
+      await expect(postApply).rejects.toThrow("Open session is closed");
     });
   },
 );

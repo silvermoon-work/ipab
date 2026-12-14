@@ -2,6 +2,7 @@ import {
   readBoundedStream,
   type IpabAppContext,
   type IpabOpenSessionExtension,
+  type IpabShutdownNegotiationExtension,
 } from "@ipab/app-sdk";
 import {
   encodeSchema,
@@ -78,7 +79,8 @@ export interface OpenTargetHostExtension {
 /** Narrow host port built on Layer 0 IpabAppContext and the open-session extension. */
 export type OpenHostContext = IpabAppContext &
   IpabOpenSessionExtension &
-  OpenTargetHostExtension;
+  OpenTargetHostExtension &
+  Partial<IpabShutdownNegotiationExtension>;
 
 function assertExactBundleCid(cid: string): void {
   if (typeof cid !== "string" || cid.length === 0 || cid.length > 256) {

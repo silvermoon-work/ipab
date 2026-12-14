@@ -33,6 +33,47 @@ export interface OpenBundleReader {
 
 export type OpenFilePatch = Readonly<Record<string, Uint8Array>>;
 
+export interface OpenSavePatch {
+  readonly files: OpenFilePatch;
+  /** Explicit Bundle-relative path to set as manifest.preview on first-time attachment. */
+  readonly previewPath?: string;
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    return false;
+  }
+  const proto: unknown = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+export function isOpenSavePatch(value: unknown): value is OpenSavePatch {
+  if (!isPlainRecord(value) || !Object.hasOwn(value, "files")) {
+    return false;
+  }
+  if (!isPlainRecord(value.files)) {
+    return false;
+  }
+  for (const key of Object.keys(value)) {
+    if (key !== "files" && key !== "previewPath") {
+      return false;
+    }
+  }
+  if (
+    Object.hasOwn(value, "previewPath") &&
+    value.previewPath !== undefined &&
+    typeof value.previewPath !== "string"
+  ) {
+    return false;
+  }
+  for (const entry of Object.values(value.files)) {
+    if (!(entry instanceof Uint8Array)) {
+      return false;
+    }
+  }
+  return true;
+}
+
 export interface OpenOperationOptions {
   readonly signal?: AbortSignal;
 }
@@ -53,7 +94,7 @@ export interface BundleCodec<Model> extends ViewerCodec<Model> {
   save?(
     model: Readonly<Model>,
     ctx: { readonly bundle: OpenBundleReader; readonly signal?: AbortSignal },
-  ): Promise<OpenFilePatch> | OpenFilePatch;
+  ): Promise<OpenFilePatch | OpenSavePatch> | OpenFilePatch | OpenSavePatch;
 }
 
 /** 2. Query: read-only content slice / projection (never mutates Model; available in Viewer and Editor sessions). */

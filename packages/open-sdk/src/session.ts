@@ -7,6 +7,7 @@ import {
   operatorEnvelope,
 } from "./tool-data.js";
 import {
+  isOpenSavePatch,
   supportedTypes,
   type BundleCodec,
   type EditorDefinition,
@@ -14,6 +15,7 @@ import {
   type OpenFilePatch,
   type OpenOperationOptions,
 } from "./declarations.js";
+import { pathsConflict, validateCardPreviewPath } from "./preview.js";
 import type {
   OpenDraftSaveResult,
   OpenPendingDraftInfo,
@@ -142,6 +144,7 @@ export interface OpenStorage {
     options: OpenOperationOptions & {
       readonly baseCid: string;
       readonly files: OpenFilePatch;
+      readonly previewPath?: string;
     },
   ): Promise<string>;
   /** Authoritative host result submission. */
@@ -449,12 +452,38 @@ export async function createOpenSession<Model>(
     if (!codec.save) {
       throw new Error("Read-only codec has no save serializer");
     }
-    const patch = await codec.save(structuredClone(value), { bundle, signal });
+    const rawPatch: unknown = await codec.save(structuredClone(value), {
+      bundle,
+      signal,
+    });
     signal.throwIfAborted();
+    if (
+      rawPatch === null ||
+      typeof rawPatch !== "object" ||
+      Array.isArray(rawPatch)
+    ) {
+      throw new Error("Codec save must return byte file patches");
+    }
+    let patchFiles: OpenFilePatch;
+    let previewPath: string | undefined;
+    if (isOpenSavePatch(rawPatch)) {
+      patchFiles = rawPatch.files;
+      if (rawPatch.previewPath !== undefined) {
+        previewPath = validateCardPreviewPath(rawPatch.previewPath, [
+          bundle.manifest.entry,
+          bundle.manifest.type,
+        ]);
+      }
+    } else {
+      patchFiles = rawPatch as OpenFilePatch;
+    }
     const files: Record<string, Uint8Array> = {};
-    for (const [path, bytes] of Object.entries(patch)) {
+    for (const [path, bytes] of Object.entries(patchFiles)) {
       safePath(path);
-      if (path === ".bundle.yaml" || path === bundle.manifest.type) {
+      if (
+        pathsConflict(path, ".bundle.yaml") ||
+        pathsConflict(path, bundle.manifest.type)
+      ) {
         throw new Error(
           "Codec save must not replace Bundle metadata or type definition",
         );
@@ -467,10 +496,16 @@ export async function createOpenSession<Model>(
         enumerable: true,
       });
     }
+    if (previewPath !== undefined && !Object.hasOwn(files, previewPath)) {
+      throw new Error(
+        `Codec save with previewPath "${previewPath}" must include "${previewPath}" in files`,
+      );
+    }
     const derivedCid = await options.storage.save({
       baseCid: bundle.cid,
       files,
       signal,
+      ...(previewPath !== undefined ? { previewPath } : {}),
     });
     signal.throwIfAborted();
     const derived = await options.storage.open(derivedCid, { signal });

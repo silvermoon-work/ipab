@@ -171,6 +171,18 @@ describe(
         supportedTypes: ["doc"],
       });
       expect(await openCtx.deriveBundle(sampleCid, {})).toBe("bafyderived");
+      expect(
+        await openCtx.deriveBundle(
+          sampleCid,
+          {},
+          { previewPath: ".bundle-preview.yaml" },
+        ),
+      ).toBe("bafyderived");
+      expect(legacy.deriveBundle).toHaveBeenLastCalledWith(
+        sampleCid,
+        {},
+        { previewPath: ".bundle-preview.yaml" },
+      );
       await openCtx.submitBundleResult("bafyderived");
       await openCtx.cancelOpenSession();
       await openCtx.reportOpenSession?.({ phase: "ready" });

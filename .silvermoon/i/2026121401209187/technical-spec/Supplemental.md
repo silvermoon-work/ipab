@@ -117,17 +117,20 @@
      字段）、`manifest.preview`
      文件与静态缩略图，不会破坏保存流程或误删原有封面。
 2. **支持预览的 App**：
-   - 当原 Bundle 已有 `manifest.preview` 时，调用
-     `createCardPreviewPatch(preview, thumbnailBytes, { previewPath: bundle.manifest.preview })`
+   - 当原 Bundle 已有 `manifest.preview` 时，显式传入
+     `previewPath: bundle.manifest.preview` 调用
+     `createCardPreviewPatch({ previewPath: bundle.manifest.preview, preview, thumbnailBytes })`
      生成标准补丁随入口文件一并返回；
    - 当原 Bundle 尚无 `manifest.preview` 字段、App 希望首次新增预览时，通过
-     `OpenSavePatch` 携带 `previewPath`（默认
-     `.bundle-preview.yaml`），由 Host 侧 `deriveBundle` 在完整保留原有
+     `OpenSavePatch` **显式**指定 `previewPath`（并在 `files`
+     中包含该路径），由 Host 侧 `deriveBundle` 在完整保留原有
      `title`/`description`/`entry`/`type` 的前提下安全写入
-     `manifest.preview`（仍严禁 Codec 直接修改 `.bundle.yaml`）；
-   - **推荐固定缩略图路径约定**（如 `preview/thumbnail.webp` 或
-     `preview/thumbnail.png`）：由于当前 `OpenFilePatch`
-     为覆盖写入语义（不支持文件删除），使用稳定路径可确保每次保存原地替换旧缩略图，不在 Bundle 中残留孤儿历史图片文件。
+     `manifest.preview`（仍严禁 Codec 直接修改
+     `.bundle.yaml`，也不依赖任何隐式默认文件名）；
+   - **作者层路径稳定建议**：由于当前 `OpenFilePatch`
+     为覆盖写入语义（不支持文件删除），若原预览已声明了
+     `thumbnail.path`，建议 App 复用已声明的显式 `thumbnail.path`
+     原地覆盖更新，避免在 Bundle 内残留孤儿历史图片文件。
 3. **保存期强守卫**：
    - 若 App 产出的 `.bundle-preview.yaml` 或缩略图违规（如误写 `.svg`、超过 512
      KiB、路径越界），`createCardPreviewPatch` 在客户端前置报错，同时

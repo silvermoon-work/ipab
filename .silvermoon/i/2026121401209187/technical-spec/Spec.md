@@ -116,15 +116,15 @@ preview: .bundle-preview.yaml # 可选；通常为 .bundle-preview.yaml，存量
      `preview` 与 `entry`、`type`、`.bundle.yaml`、`.bundle-ignore` 冲突；
    - 未提供 `preview` 时，归一化结果不含 `preview` 属性，与存量 `BundleManifest`
      结构完全一致。
-3. **`apps/cli/src/system-console-fs.ts`（动态内部控制文件隐藏，不硬编码魔法名）**：
-   - 遵循显式引用原则，**绝不**将 `".bundle-preview.yaml"` 硬编码进静态的
-     `BUNDLE_INTERNAL_HIDDEN_FILES` 集合；
-   - 当 `isInsideBundle` 为真、浏览 Bundle 内部目录时，依据所属 Bundle 的
-     `.bundle.yaml` 动态构造内部控制路径集合
-     `{ ".bundle.yaml", manifest.type, manifest.preview(若有) }`
-     并按精确路径隐藏（仅 `.bundle.yaml`
-     为固定根入口名），既能隐藏任意自定义路径如
-     `meta/card.yaml`，也不会误藏未被 `manifest.preview` 引用的普通文件。
+3. **`apps/cli/src/system-console-fs.ts`（进入 Bundle 内部目录时透明展示全部真实文件）**：
+   - 普通目录浏览时仍将每个 Bundle 渲染为单个卡片/条目；
+   - 当用户显式进入/展开 Bundle 内部目录（`isInsideBundle`
+     为真）时，**不隐藏任何内部文件**（不维护静态或动态的内部控制文件隐藏集合），将
+     `.bundle.yaml`、`manifest.type`、`manifest.preview`（含
+     `.bundle-preview.yaml` 或自定义路径如
+     `meta/card.yaml`）以及未被引用的普通文件与入口/资源文件全部按真实目录内容透明展示；
+   - `isInsideBundle` 列表路径无需为过滤隐藏文件而额外读取所属 Bundle 的
+     `.bundle.yaml`。
 4. **`wiki/artifact-bundle.md`**：
    - 在「实例描述文件（`.bundle.yaml`）」补充可选 `preview`
      字段说明，并新增「可选声明式卡片预览文件（通常为
@@ -568,6 +568,6 @@ export interface FileExplorerViewProps {
 | `apps/cli/src/daemon-preview-assets.ts`（新增）                                                                       | 实现 `PreviewThumbnailRegistry`（会话/LRU 作用域授权）与 `GET\|HEAD\|OPTIONS /ui/preview/thumbnail/<bundleCid>` 安全缩略图端点                                                                                                                                                                                                                                                  |
 | `apps/cli/src/daemon-static-assets.ts`                                                                                | `buildStaticAssetCsp` 的 `img-src` 精准放行 `${origin}/ui/preview/thumbnail/`                                                                                                                                                                                                                                                                                                   |
 | `apps/cli/src/daemon.ts`、`daemon-api.ts`、`daemon-mcp.ts`                                                            | 挂载 `/ui/preview/thumbnail/<bundleCid>`、新增 `POST /v1/bundles/card-previews` 批量接口、在 `fs_stat`/`fs_get` 附带可选 `cardPreview`                                                                                                                                                                                                                                          |
-| `apps/cli/src/system-console-fs.ts`                                                                                   | 基于 `.bundle.yaml` 动态隐藏 `{".bundle.yaml", manifest.type, manifest.preview}`（不硬编码 `.bundle-preview.yaml`）；`inspectConsoleFsEntry` 用 `readBundleCardPreview` 提取并缓存 `cardPreview` 且注册授权缩略图 CID                                                                                                                                                           |
+| `apps/cli/src/system-console-fs.ts`                                                                                   | 进入 Bundle 内部目录（`isInsideBundle`）时不隐藏任何内部控制文件，透明展示 `.bundle.yaml`、`manifest.type`、`manifest.preview` 等全部真实内部文件；`inspectConsoleFsEntry` 用 `readBundleCardPreview` 提取并缓存 `cardPreview` 且注册授权缩略图 CID                                                                                                                             |
 | `bundles/system-console/src/shared/model.ts`、`ArtifactCard.tsx`（新增）、`FileExplorerView.tsx`、`FileInspector.tsx` | 扩展 `ConsoleFsEntry.cardPreview`，实现纯声明式 `<ArtifactCard>`（只消费显式 `thumbnail.url`）、列表/卡片网格切换、双击触发 `onOpenEmbeddedBundle` 回调及 Inspector 缩略图展示                                                                                                                                                                                                  |
 | `wiki/artifact-bundle.md`                                                                                             | 更新 `.bundle.yaml` 可选 `preview` 字段说明，文档化声明式卡片预览文件规范、显式引用原则、安全边界与 TID 不变量                                                                                                                                                                                                                                                                  |

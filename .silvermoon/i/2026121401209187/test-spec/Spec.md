@@ -70,7 +70,7 @@
     - [TC-C20：`buildStaticAssetCsp` 仅精准扩展 `img-src` 放行 `/ui/preview/thumbnail/` 且其余指令零放宽](./cases/TC-C20.md)
   - **批量查询、缓存与 System Console 文件系统集成**
     - [TC-C21：`POST /v1/bundles/card-previews`、MCP `fs_stat`/`fs_get` 与 `BundleCardPreviewCache` 缓存语义](./cases/TC-C21.md)
-    - [TC-C22：`system-console-fs.ts` 内联 `cardPreview`、会话作用域授权注册与 Bundle 内部动态控制文件隐藏](./cases/TC-C22.md)
+    - [TC-C22：`system-console-fs.ts` 内联 `cardPreview`、会话作用域授权注册与 Bundle 内部文件透明展示](./cases/TC-C22.md)
 - **System Console 声明式卡片渲染与并行 Idea 衔接（`bundles/system-console`）**
   - **高密度卡片网格、降级与双击展开契约**
     - [TC-C23：`FileExplorerView` 列表/卡片切换、数十张 `<ArtifactCard>` 零 iframe 渲染与 `onError` 降级](./cases/TC-C23.md)
@@ -84,4 +84,4 @@
     - [TC-D02：浏览器 DevTools 验证缩略图端点安全响应头、不可变缓存命中与未授权 CID 403 拦截](./cases/TC-D02.md)
   - **CLI 构建反例拦截与展开交互闭环**
     - [TC-D03：真实 `ipab bundle build` 校验合法带预览 Bundle 发布及违规预览/缩略图在构建期拦截](./cases/TC-D03.md)
-    - [TC-D04：System Console 卡片选中查看 `FileInspector`、内部目录动态控制文件隐藏与双击展开衔接闭环](./cases/TC-D04.md)
+    - [TC-D04：System Console 卡片选中查看 `FileInspector`、内部目录透明展示与双击展开衔接闭环](./cases/TC-D04.md)

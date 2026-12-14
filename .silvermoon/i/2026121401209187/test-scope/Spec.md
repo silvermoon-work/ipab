@@ -93,9 +93,8 @@
     - `TC-C22`：验证 `apps/cli/src/system-console-fs.ts` 在
       `console_fs_ls`、`console_fs_stat`、`console_fs_search` 中为 Bundle 内联
       `cardPreview`
-      并注册会话作用域缩略图 CID；同时验证浏览 Bundle 内部目录时基于
-      `.bundle.yaml` 动态隐藏
-      `{".bundle.yaml", manifest.type, manifest.preview}`，不误藏未被引用的
+      并注册会话作用域缩略图 CID；同时验证进入 Bundle 内部目录（`isInsideBundle`）时透明展示全部真实内部文件，不隐藏
+      `.bundle.yaml`、`manifest.type`、`manifest.preview` 及未被引用的
       `.bundle-preview.yaml`。
 - **System Console 声明式卡片渲染与并行 Idea 衔接（`bundles/system-console`）**
   - **高密度卡片网格、降级与双击展开契约**
@@ -128,5 +127,5 @@
       伪装 HTML、超 512 KiB 图片、`..`
       路径穿越），验证合法产物发布后卡片正常显示、违规产物在构建期即被清晰报错拒绝。
     - `TC-D04`：在 System Console 卡片视图中单击卡片查看 `FileInspector`
-      静态缩略图、进入 Bundle 内部目录核对按 `.bundle.yaml`
-      动态隐藏内部控制文件，并验证双击卡片触发完整应用展开衔接入口。
+      静态缩略图、进入 Bundle 内部目录核对全部真实内部文件（含
+      `.bundle.yaml`、`manifest.type`、`manifest.preview`）均透明可见，并验证双击卡片触发完整应用展开衔接入口。

@@ -89,12 +89,15 @@ export interface ViewerCodec<Model> {
 }
 
 /** 1b. Bidirectional Codec: extends ViewerCodec with optional save serialization. */
-export interface BundleCodec<Model> extends ViewerCodec<Model> {
+export interface BundleCodec<
+  Model,
+  SaveResult extends OpenFilePatch | OpenSavePatch = OpenFilePatch,
+> extends ViewerCodec<Model> {
   /** Omit for read-only formats. */
   save?(
     model: Readonly<Model>,
     ctx: { readonly bundle: OpenBundleReader; readonly signal?: AbortSignal },
-  ): Promise<OpenFilePatch | OpenSavePatch> | OpenFilePatch | OpenSavePatch;
+  ): Promise<SaveResult> | SaveResult;
 }
 
 /** 2. Query: read-only content slice / projection (never mutates Model; available in Viewer and Editor sessions). */
@@ -168,7 +171,10 @@ export interface EditorDefinition<Model> {
   /** In-memory model runtime validator. */
   readonly model: SchemaParser<Model>;
   /** One or more exact Bundle codecs sharing the same in-memory Model. */
-  readonly codecs: readonly [BundleCodec<Model>, ...BundleCodec<Model>[]];
+  readonly codecs: readonly [
+    BundleCodec<Model, OpenFilePatch | OpenSavePatch>,
+    ...BundleCodec<Model, OpenFilePatch | OpenSavePatch>[],
+  ];
   /** Read-only queries / projections (registered with readOnlyHint: true). */
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   readonly queries?: Readonly<Record<string, EditorQuery<Model, any>>>;
@@ -392,8 +398,8 @@ export function defineEditor<
   readonly assetRoot?: string;
   readonly model: SchemaParser<Model>;
   readonly codecs: readonly [
-    BundleCodec<NoInfer<Model>>,
-    ...BundleCodec<NoInfer<Model>>[],
+    BundleCodec<NoInfer<Model>, OpenFilePatch | OpenSavePatch>,
+    ...BundleCodec<NoInfer<Model>, OpenFilePatch | OpenSavePatch>[],
   ];
   readonly queries?: {
     readonly [K in keyof QueryInputs]: EditorQuery<
@@ -430,7 +436,10 @@ export function defineEditor<
       load: codec.load.bind(codec),
       ...(codec.save ? { save: codec.save.bind(codec) } : {}),
     }),
-  ) as unknown as readonly [BundleCodec<Model>, ...BundleCodec<Model>[]];
+  ) as unknown as readonly [
+    BundleCodec<Model, OpenFilePatch | OpenSavePatch>,
+    ...BundleCodec<Model, OpenFilePatch | OpenSavePatch>[],
+  ];
 
   const { viewUris, frozenViews } = validateViews(
     definition.views,

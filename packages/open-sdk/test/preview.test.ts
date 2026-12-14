@@ -69,10 +69,12 @@ interface StoredBundle {
 async function createBundleSessionFixture(options: {
   readonly initialManifest: BundleManifest;
   readonly initialFiles: Readonly<Record<string, Uint8Array>>;
-  readonly saveCodec: NonNullable<BundleCodec<NoteModel>["save"]>;
+  readonly saveCodec: NonNullable<
+    BundleCodec<NoteModel, OpenFilePatch | OpenSavePatch>["save"]
+  >;
 }) {
   const typeCid = (await encodeSchema(noteType)).cid.toString();
-  const codec: BundleCodec<NoteModel> = {
+  const codec: BundleCodec<NoteModel, OpenFilePatch | OpenSavePatch> = {
     type: noteType,
     async load(bundle, ctx) {
       const reader = (
@@ -719,7 +721,9 @@ describe(
 
       const badCases: readonly [
         string,
-        NonNullable<BundleCodec<NoteModel>["save"]>,
+        NonNullable<
+          BundleCodec<NoteModel, OpenFilePatch | OpenSavePatch>["save"]
+        >,
         string,
       ][] = [
         [

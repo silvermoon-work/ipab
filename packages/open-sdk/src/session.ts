@@ -14,6 +14,7 @@ import {
   type OpenBundleReader,
   type OpenFilePatch,
   type OpenOperationOptions,
+  type OpenSavePatch,
 } from "./declarations.js";
 import { pathsConflict, validateCardPreviewPath } from "./preview.js";
 import type {
@@ -183,7 +184,7 @@ export interface OpenStorage {
 
 export interface OpenSession<Model = unknown> {
   readonly editor: EditorDefinition<Model>;
-  readonly codec: BundleCodec<Model>;
+  readonly codec: BundleCodec<Model, OpenFilePatch | OpenSavePatch>;
   readonly bundle: OpenBundleReader;
   readonly target: OpenTargetInfo | null;
   readonly pendingDraft: OpenPendingDraft | null;

@@ -1,6 +1,6 @@
 # IPAB Wiki
 
-本目录用于集中定义 **IPAB（InterPlanetary Artifact Bundle）** 项目的核心概念、
+本目录用于集中定义 **IPAB（InterPlanetary Artifact Bench）** 项目的核心概念、
 边界与统一术语，按**每个核心概念一篇文档**的方式持续增量维护。
 
 > 术语口径说明：本 Wiki 以最新确认的统一术语为准。现有历史文档或代码中如仍沿用

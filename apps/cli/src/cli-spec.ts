@@ -1432,7 +1432,7 @@ export function renderHelp(path = ""): string {
       return `${layer.title}:\n${lines.join("\n")}`;
     }).join("\n\n");
     return [
-      "IPAB — Inter-Planetary App Bus CLI",
+      "IPAB — InterPlanetary Artifact Bench CLI",
       "",
       "Usage: ipab [GLOBAL_OPTIONS] COMMAND [ARGS...]",
       "",

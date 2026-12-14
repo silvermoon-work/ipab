@@ -1,9 +1,10 @@
 # IPAB Vision
 
-**InterPlanetary Artifact Bundle**
+**InterPlanetary Artifact Bench**
 
-让人与 Agent 无论身处哪台设备，都能明确地谈论同一份内容，找到理解和操作它的
-方法，并将新的成果可靠地交给下一位参与者。
+面向人与 Agent 共同创作的内容寻址工作台：无论身处哪台设备，都能明确地谈论同
+一份 Artifact（以不可变 Bundle 承载），找到理解和操作它的方法，并将新的成果
+可靠地交给下一位参与者。
 
 本文是以使用场景为中心的愿景草案，不是当前能力清单，也不确定命令、协议或
 具体实现方案。当前用法见 [README](README.md)。

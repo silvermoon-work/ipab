@@ -1,20 +1,22 @@
 # 部署交付与最终用户验收
 
-> **等待用户 consensus，尚未接受。**
-> 前六个阶段已接受；这里只提交本地构建／隔离执行证据及最终验收说明。
-> 没有 npm 发布、生产部署或已完成视觉验收的声明。
+> **已由用户亲手验收并明确接受（consensus）。**
+> 本台账记录本地构建／隔离执行证据、post-review 修复及真实 Host／视觉模型
+> TC-12 实测结果；未发布 npm 包或修改生产环境。
 
 ## 交付版本与环境
 
 - Idea：`20261213161724c8`，别名 `open-sdk-multimodal-io`。
-- 实现基线：`99c12de8682e1d2cd7c324a1950622398663cc7c`，
-  已同步核心仓 `main`；后续本 Idea 提交仅补充台账和阶段事件。
+- 核心实现基线：`99c12de8682e1d2cd7c324a1950622398663cc7c`；
+  独立复审后补充修复：`44ca8481e293dc2d620b00b6d195b9490422c5f4`
+  （恢复 `bootEditorView` 在 `fallbackPollIntervalMs > 0`
+  时未变化轮询的去重并补单元测试）。
 - 本地试验环境：Windows，Node `26.14.0`、pnpm `12.29.0`，
-  当前 worktree 的源码构建及 workspace SDK，不是 registry 已发布版本。
-- 实际执行过隔离的 CLI / Daemon / App 子进程与回环 UI RPC；用例结束后
-  回收自己的 Session、状态目录与服务，没有留下常驻 demo。
-- 未发布 npm 包、替换全局 CLI、切换全局 Node、重启用户 Daemon或修改生产配置。
-  不需要回滚生产环境；如需比较旧行为，使用独立 checkout，不重置共享分支。
+  本 worktree `pnpm link-cli` 链接后的本地 Daemon 与 VS Code Copilot Agents MCP
+  Apps UI。
+- 临时示例 App（Multimodal Canvas Editor）构建在会话临时目录，不污染仓库源码；
+  验收结束后已关闭示例 Session `s38`。
+- 未发布 npm 包或修改生产配置。
 
 ## 先看什么
 
@@ -52,7 +54,29 @@ Operator 的 Model 与工具结果分离；浏览器通过独立状态通道同�
 | 真实 CLI / Daemon 图片通道与模板编译                  | 3 个文件、5 passed / 63 skipped                                           |
 | 双向完整通道 payload                                  | 1,048,576 字节边界可达，超一字节被拒绝                                    |
 | Host 主动初始化、Viewer / Editor PNG、UI RPC 与 Shell | 已由真实 App／通道及对应 Shell 驱动验证，不是把图片对象 JSON 化后匹配文本 |
-| 人类 Host 图片渲染、视觉模型识别                      | **尚未验证，留给用户**                                                    |
+| 人类 Host 图片渲染、视觉模型识别                      | **已由用户亲手验收通过（TC-12）**                                         |
+
+### TC-12 真实 Host 与视觉模型验收记录（2026-12-14）
+
+- **Host 与运行环境**：VS Code Copilot Agents（MCP
+  Apps 原生 UI）+ 本 worktree 链接的本地 IPAB Daemon（`pid 26972`）。
+- **图片输出与盲测识别（Query）**：用户在示例 Session `s38` 的 MCP Apps
+  UI 中将画布改为“纯黑背景 + 浅青色向上正三角形”并点击 Apply；Agent 调用
+  `render_preview({ blind: true })`（文本仅返回
+  `Blind canvas preview rendered.`，无形状／颜色提示与
+  `structuredContent`），直接从原生 `image/png`
+  块准确识别出居中浅青色正三角形、黑色背景与暗青灰边框。
+- **Operator 实时预览（`update_canvas`）**：调用 `update_canvas`
+  修改为绿色圆形后，单次调用完成提交并直接返回更新后的原生 PNG 预览。
+- **图片输入（Browser → App 与 Agent → App）**：
+  - 用户在 `s38` UI 中上传本地图片触发 `stamp_image` Operator，会话 `revision`
+    由 `1` 推进至 `2`（`dirty: true`），Model 元数据更新并回传原生图片块；
+  - Agent 侧通过 `ImageContentSchema` JSON 参数向 `inspect_image`
+    Query 传入 69 字节有效红色 PNG，服务端解码确认
+    `image/png (69 bytes, header: PNG)`
+    并原样返回原生图片块，模型直接观察到红色图块。
+- **用户决定**：用户已明确确认接受本 Idea 的 `deployment`
+  阶段（`authority: "user"`）。
 
 ### 可直接复现的本地协议冒烟
 

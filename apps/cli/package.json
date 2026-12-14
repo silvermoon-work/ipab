@@ -1,6 +1,6 @@
 {
   "name": "@ipab/cli",
-  "version": "0.1.0-rc.22",
+  "version": "0.1.0-rc.23",
   "private": false,
   "description": "Node subprocess IPAB host.",
   "type": "module",
@@ -73,6 +73,7 @@
   },
   "devDependencies": {
     "@ipab/hub": "workspace:*",
+    "@ipab/mcp-apps-sdk": "workspace:*",
     "@types/node": "catalog:",
     "@vitest/coverage-v8": "catalog:",
     "typescript": "catalog:",

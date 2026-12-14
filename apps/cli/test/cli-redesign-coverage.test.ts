@@ -32,6 +32,10 @@ import { filters as historyFilters, listHistory } from "../src/history.js";
 import { HubClient } from "../src/hub-client.js";
 import { State } from "../src/state.js";
 import {
+  createConsoleGrant,
+  type SwarmsResponse,
+} from "../src/system-console.js";
+import {
   deleteUnixfsPath,
   setUnixfsPath,
   walkUnixfsNames,
@@ -2563,6 +2567,88 @@ describe(
           });
           expect(srch).toBeDefined();
 
+          // Exercise DaemonService consoleFsLs / consoleFsStat / consoleFsSearch (local + online hub)
+          const consoleAppCid = service.builtins.appCids.get("console")!;
+          const consoleExec = await service.sessionRegistry.execSession({
+            app: "builtin://console",
+          });
+          try {
+            const consoleGrant = createConsoleGrant({
+              runId: consoleExec.session.runId!,
+              appCid: consoleAppCid,
+              currentBuiltinConsoleCid: consoleAppCid,
+              generation: service.generation,
+            })!;
+            const consoleSig = new AbortController().signal;
+            const consoleSwarms = (await service.systemConsole.query(
+              consoleGrant,
+              { kind: "swarms" },
+              consoleSig,
+            )) as SwarmsResponse;
+            const hubConsoleEntry = consoleSwarms.items.find(
+              (item) => item.transport === "hub",
+            );
+            expect(hubConsoleEntry).toBeDefined();
+            const hubConsoleKey = hubConsoleEntry!.identityKey;
+
+            expect(
+              await service.systemConsole.query(
+                consoleGrant,
+                { kind: "fsLs", identityKey: "local:builtin", path: "" },
+                consoleSig,
+              ),
+            ).toMatchObject({ path: "" });
+            expect(
+              await service.systemConsole.query(
+                consoleGrant,
+                {
+                  kind: "fsStat",
+                  identityKey: "local:builtin",
+                  path: "docs/note",
+                },
+                consoleSig,
+              ),
+            ).toMatchObject({ entry: { path: "docs/note" } });
+            expect(
+              await service.systemConsole.query(
+                consoleGrant,
+                { kind: "fsSearch", identityKey: "local:builtin", q: "note" },
+                consoleSig,
+              ),
+            ).toBeDefined();
+
+            expect(
+              await service.systemConsole.query(
+                consoleGrant,
+                { kind: "fsLs", identityKey: hubConsoleKey, path: "" },
+                consoleSig,
+              ),
+            ).toMatchObject({ path: "" });
+            expect(
+              await service.systemConsole.query(
+                consoleGrant,
+                {
+                  kind: "fsStat",
+                  identityKey: hubConsoleKey,
+                  path: "docs/note",
+                },
+                consoleSig,
+              ),
+            ).toMatchObject({ entry: { path: "docs/note" } });
+            expect(
+              await service.systemConsole.query(
+                consoleGrant,
+                { kind: "fsSearch", identityKey: hubConsoleKey, q: "note" },
+                consoleSig,
+              ),
+            ).toBeDefined();
+          } finally {
+            await service.sessionRegistry.closeSession({
+              sessionId: consoleExec.session.sessionId,
+              save: false,
+            });
+          }
+
           // appList / appAssociate / appResolve (local + hub)
           await mcp.appAssociate({
             action: "set",
@@ -3635,6 +3721,68 @@ describe(
             signal: offSig,
           });
           expect(offLsDag.offline).toBe(true);
+
+          // Offline consoleFsLs / consoleFsStat / consoleFsSearch via withVerifiedFsStore offline-cache fallback
+          const offConsoleAppCid = service.builtins.appCids.get("console")!;
+          const offConsoleExec = await service.sessionRegistry.execSession({
+            app: "builtin://console",
+          });
+          try {
+            const offConsoleGrant = createConsoleGrant({
+              runId: offConsoleExec.session.runId!,
+              appCid: offConsoleAppCid,
+              currentBuiltinConsoleCid: offConsoleAppCid,
+              generation: service.generation,
+            })!;
+            const offSwarms = (await service.systemConsole.query(
+              offConsoleGrant,
+              { kind: "swarms" },
+              offSig,
+            )) as SwarmsResponse;
+            const offHubEntry = offSwarms.items.find(
+              (item) => item.transport === "hub",
+            );
+            if (offHubEntry) {
+              expect(
+                await service.systemConsole.query(
+                  offConsoleGrant,
+                  {
+                    kind: "fsLs",
+                    identityKey: offHubEntry.identityKey,
+                    path: "",
+                  },
+                  offSig,
+                ),
+              ).toMatchObject({ source: "offline-cache" });
+              expect(
+                await service.systemConsole.query(
+                  offConsoleGrant,
+                  {
+                    kind: "fsStat",
+                    identityKey: offHubEntry.identityKey,
+                    path: "dag/node",
+                  },
+                  offSig,
+                ),
+              ).toMatchObject({ source: "offline-cache" });
+              expect(
+                await service.systemConsole.query(
+                  offConsoleGrant,
+                  {
+                    kind: "fsSearch",
+                    identityKey: offHubEntry.identityKey,
+                    q: "node",
+                  },
+                  offSig,
+                ),
+              ).toBeDefined();
+            }
+          } finally {
+            await service.sessionRegistry.closeSession({
+              sessionId: offConsoleExec.session.sessionId,
+              save: false,
+            });
+          }
           // Offline mgr.fsCat on 0-byte file (daemon-hub L1496)
           const offCatEmpty = await mgr
             .fsCat("swp", {

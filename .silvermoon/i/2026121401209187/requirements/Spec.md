@@ -19,8 +19,10 @@ DOM 组件宿主），则会引入严峻的安全净化、框架耦合与样式�
 因此，高密度嵌入场景更合理的架构解法是**彻底禁止自定义代码执行，改由协议规定统一的声明式「可渲染卡片元数据（Card
 Preview Metadata）」**：
 
-- 每个 Artifact Bundle 可声明其展示名称、Description、Caption，以及最关键的静态
-  **Thumbnail（缩略图）** 等纯数据预览信息；
+- 参考成熟的网页链接预览卡片标准（如 **Open Graph Protocol**、**Twitter Cards**
+  与 **oEmbed**），同时保持 IPAB 本地离线自包含，每个 Artifact Bundle
+  可声明其标题（`title`）、描述（`description`）以及最关键的静态缩略图（`thumbnail`，含必要的无障碍/展示属性如
+  `alt`、尺寸或卡片版式提示等）等纯数据预览信息；
 - 任何父 App 都可以零 iframe、零子进程地把任意 Artifact 以统一且轻量的小卡片形式插入自身渲染结果中；
 - 当用户希望查看完整内容或进行深度交互时，通过双击或点击展开，再按需启动对应的完整 App
   Session 并以 `<iframe>` 呈现。
@@ -28,9 +30,12 @@ Preview Metadata）」**：
 ## 目标与预期结果
 
 1. **统一的声明式卡片元数据规范**：
-   - 定义 Artifact
-     Bundle 的标准可渲染卡片元数据契约，覆盖标题（`title`）、描述（`description`）、说明文字（`caption`）以及静态缩略图（`thumbnail`）等核心字段（并在调研阶段明确其载体形态：扩展
-     `.bundle.yaml` 还是独立可选预览元数据文件，确保协议简洁且向后兼容）。
+   - 参考 **Open Graph / Twitter Cards / oEmbed** 等业界卡片元数据标准，定义
+     Artifact
+     Bundle 的标准可渲染卡片元数据契约，核心覆盖标题（`title`）、描述（`description`）与静态缩略图（`thumbnail`），避免语义重叠的冗余文本字段；缩略图附属属性（如
+     `alt`、宽高/比例）与可选展示提示（如卡片版式）以及具体载体形态（扩展
+     `.bundle.yaml`
+     还是独立可选预览元数据文件）在调研与技术规格阶段收敛，确保协议简洁、离线自包含且向后兼容。
 2. **存量 Bundle 零成本兼容与优雅回退**：
    - 不破坏现有 Artifact Bundle 校验规则，也不影响既有 **TID（Type
      Identifier）** 计算与 App 绑定匹配；
@@ -71,7 +76,7 @@ Preview Metadata）」**：
 1. **规范与兼容性**：卡片元数据规范与载体形态明确落地至协议文档与代码实现，存量合法 Artifact
    Bundle 校验与 TID 计算 100% 保持不变。
 2. **批量零子进程读取与渲染**：含完整
-   `title`/`description`/`caption`/`thumbnail` 的 Artifact
+   `title`/`description`/`thumbnail`（及已定义的附属展示属性）的 Artifact
    Bundle 可在不启动任何 App 子进程的前提下被批量解析并安全交付缩略图与文本字段，在单屏展示数十张卡片时无 iframe 爆炸。
 3. **默认回退稳定**：缺失扩展卡片元数据或缩略图的存量 Artifact
    Bundle 可稳定回退输出基于 `.bundle.yaml` 的有效卡片数据结构，不报错、不崩溃。

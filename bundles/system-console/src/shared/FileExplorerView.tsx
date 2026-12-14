@@ -538,6 +538,20 @@ export function FileExplorerView({
   );
   const [embedDirty, setEmbedDirty] = useState(false);
   const [pendingAction, setPendingAction] = useState<(() => void) | null>(null);
+  const listPaneRef = useRef<HTMLDivElement | null>(null);
+
+  const focusEntryByPath = useCallback((path: string) => {
+    const items = listPaneRef.current?.querySelectorAll<HTMLElement>(
+      '[role="option"][data-entry-path]',
+    );
+    if (!items) return;
+    for (const item of items) {
+      if (item.getAttribute("data-entry-path") === path) {
+        item.focus();
+        return;
+      }
+    }
+  }, []);
 
   useEffect(() => {
     setEmbeddedBundle(null);
@@ -578,20 +592,22 @@ export function FileExplorerView({
   );
 
   const selectRowEntry = useCallback(
-    (entry: ConsoleFsEntry) => {
+    (entry: ConsoleFsEntry): boolean => {
       if (embeddedBundle && embeddedBundle.path !== entry.path) {
         if (embedDirty) {
           setPendingAction(() => () => {
             setEmbeddedBundle(null);
             explorer.selectEntry(entry);
+            focusEntryByPath(entry.path);
           });
-          return;
+          return false;
         }
         setEmbeddedBundle(null);
       }
       explorer.selectEntry(entry);
+      return true;
     },
-    [embeddedBundle, embedDirty, explorer],
+    [embeddedBundle, embedDirty, explorer, focusEntryByPath],
   );
 
   const handleCloseEmbedded = useCallback(() => {
@@ -643,6 +659,17 @@ export function FileExplorerView({
     }
     return dups;
   }, [explorer.entries]);
+
+  const activeTabStopPath = useMemo(() => {
+    const selectedPath = explorer.selectedEntry?.path ?? null;
+    if (
+      selectedPath &&
+      explorer.entries.some((entry) => entry.path === selectedPath)
+    ) {
+      return selectedPath;
+    }
+    return explorer.entries[0]?.path ?? null;
+  }, [explorer.entries, explorer.selectedEntry]);
 
   if (swarmCtx.selectionState === "loading") {
     return (
@@ -717,6 +744,14 @@ export function FileExplorerView({
     explorer.navigate(parent);
   };
 
+  const moveSelectionToIndex = (targetIndex: number) => {
+    const target = explorer.entries[targetIndex];
+    if (!target) return;
+    if (selectRowEntry(target)) {
+      focusEntryByPath(target.path);
+    }
+  };
+
   const handleRowKeyDown = (
     event: KeyboardEvent<HTMLDivElement>,
     entry: ConsoleFsEntry,
@@ -724,12 +759,16 @@ export function FileExplorerView({
   ) => {
     if (event.key === "ArrowDown") {
       event.preventDefault();
-      const next = explorer.entries[index + 1];
-      if (next) selectRowEntry(next);
+      moveSelectionToIndex(index + 1);
     } else if (event.key === "ArrowUp") {
       event.preventDefault();
-      const prev = explorer.entries[index - 1];
-      if (prev) selectRowEntry(prev);
+      moveSelectionToIndex(index - 1);
+    } else if (event.key === "Home") {
+      event.preventDefault();
+      moveSelectionToIndex(0);
+    } else if (event.key === "End") {
+      event.preventDefault();
+      moveSelectionToIndex(explorer.entries.length - 1);
     } else if (event.key === "Enter" || event.key === "ArrowRight") {
       if (
         (entry.kind === "bundle" || entry.kind === "dir") &&
@@ -760,6 +799,34 @@ export function FileExplorerView({
       return;
     }
     selectRowEntry(entry);
+  };
+
+  const handleCardKeyDown = (
+    event: KeyboardEvent<HTMLDivElement>,
+    entry: ConsoleFsEntry,
+    index: number,
+  ) => {
+    if (event.key === "ArrowDown" || event.key === "ArrowRight") {
+      event.preventDefault();
+      moveSelectionToIndex(index + 1);
+    } else if (event.key === "ArrowUp" || event.key === "ArrowLeft") {
+      event.preventDefault();
+      moveSelectionToIndex(index - 1);
+    } else if (event.key === "Home") {
+      event.preventDefault();
+      moveSelectionToIndex(0);
+    } else if (event.key === "End") {
+      event.preventDefault();
+      moveSelectionToIndex(explorer.entries.length - 1);
+    } else if (event.key === "Backspace") {
+      if (canGoUp) {
+        event.preventDefault();
+        goUp();
+      }
+    } else if (event.key === "Enter") {
+      event.preventDefault();
+      handleCardActivate(entry);
+    }
   };
 
   const showInspectorOverlay = isNarrow && explorer.selectedEntry !== null;
@@ -879,7 +946,7 @@ export function FileExplorerView({
         }
       >
         {!showInspectorOverlay && (
-          <div className="explorer-list-pane">
+          <div className="explorer-list-pane" ref={listPaneRef}>
             {explorer.listError ? (
               <div className="alert-banner alert-banner-row" role="alert">
                 <span>
@@ -922,16 +989,20 @@ export function FileExplorerView({
                     aria-label="卡片视图"
                     data-testid="artifact-card-grid"
                   >
-                    {explorer.entries.map((entry) => (
+                    {explorer.entries.map((entry, index) => (
                       <ArtifactCard
                         key={entry.path}
                         entry={entry}
                         selected={explorer.selectedEntry?.path === entry.path}
+                        tabIndex={entry.path === activeTabStopPath ? 0 : -1}
                         showPathHint={duplicateNames.has(
                           entryDisplayName(entry),
                         )}
                         onSelect={selectRowEntry}
                         onActivate={handleCardActivate}
+                        onKeyDown={(event) => {
+                          handleCardKeyDown(event, entry, index);
+                        }}
                       />
                     ))}
                   </div>
@@ -954,7 +1025,7 @@ export function FileExplorerView({
                         <div
                           key={entry.path}
                           role="option"
-                          tabIndex={0}
+                          tabIndex={entry.path === activeTabStopPath ? 0 : -1}
                           aria-selected={isSelected}
                           className={
                             isSelected

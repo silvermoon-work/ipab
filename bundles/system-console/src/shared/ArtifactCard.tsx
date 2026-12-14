@@ -21,17 +21,21 @@ function computeCoverAspectRatio(
 export interface ArtifactCardProps {
   readonly entry: ConsoleFsEntry;
   readonly selected: boolean;
+  readonly tabIndex?: number;
   readonly showPathHint?: boolean;
   readonly onSelect: (entry: ConsoleFsEntry) => void;
   readonly onActivate: (entry: ConsoleFsEntry) => void;
+  readonly onKeyDown?: (event: KeyboardEvent<HTMLDivElement>) => void;
 }
 
 export function ArtifactCard({
   entry,
   selected,
+  tabIndex = 0,
   showPathHint = false,
   onSelect,
   onActivate,
+  onKeyDown,
 }: ArtifactCardProps) {
   const [failedUrl, setFailedUrl] = useState<string | null>(null);
 
@@ -57,6 +61,10 @@ export function ArtifactCard({
       : undefined;
 
   const handleKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
+    onKeyDown?.(event);
+    if (event.defaultPrevented) {
+      return;
+    }
     if (event.key === "Enter") {
       event.preventDefault();
       onActivate(entry);
@@ -95,7 +103,7 @@ export function ArtifactCard({
   return (
     <div
       role="option"
-      tabIndex={0}
+      tabIndex={tabIndex}
       aria-selected={selected}
       className={cardClass}
       data-testid="artifact-card"

@@ -1138,7 +1138,7 @@ describe(
       const h = await startStaticAssetHarness();
       const port = h.endpoint.port;
       const hostHeader = `127.0.0.1:${String(port)}`;
-      const expectedOrigin = `http://127.0.0.1:${String(port)}`;
+      const localhostHeader = `localhost:${String(port)}`;
 
       const mcpDir = await putUnixfsTree(h.store, {
         "index.html": "<!doctype html><body>ok</body>",
@@ -1153,8 +1153,35 @@ describe(
       ]);
       await h.store.put(app.cid, app.bytes);
 
+      const otherMcpDir = await putUnixfsTree(h.store, {
+        "index.html": "<!doctype html><body>other</body>",
+      });
+      const otherResDir = await encodeUnixfsDirectory([
+        { Name: "mcp", Hash: otherMcpDir.cid, Tsize: otherMcpDir.bytesLength },
+      ]);
+      await h.store.put(otherResDir.cid, otherResDir.bytes);
+      const otherApp = await encodeUnixfsDirectory([
+        {
+          Name: "resources",
+          Hash: otherResDir.cid,
+          Tsize: otherResDir.bytes.byteLength,
+        },
+      ]);
+      await h.store.put(otherApp.cid, otherApp.bytes);
+
       const appCid = app.cid.toV1().toString();
       const assetsCid = mcpDir.cid.toV1().toString();
+      const otherAppCid = otherApp.cid.toV1().toString();
+      const otherAssetsCid = otherMcpDir.cid.toV1().toString();
+      const expectedScope = `http://127.0.0.1:${String(port)}/ui/r/${assetsCid}/`;
+      const expectedLocalhostScope = `http://localhost:${String(port)}/ui/r/${assetsCid}/`;
+      const expectedOtherScope = `http://127.0.0.1:${String(port)}/ui/r/${otherAssetsCid}/`;
+      const bareLoopbackOriginPattern = new RegExp(
+        `http://127\\.0\\.0\\.1:${String(port)}(?:;|\\s|$)`,
+      );
+      const bareLocalhostOriginPattern = new RegExp(
+        `http://localhost:${String(port)}(?:;|\\s|$)`,
+      );
 
       h.installMockAppQueue(
         new Map([
@@ -1165,9 +1192,21 @@ describe(
                 { uri: "ui://t5/main", name: "Main", html: "<html>ok</html>" },
               ]),
           ],
+          [
+            otherAppCid,
+            () =>
+              createMockChannelApp([
+                {
+                  uri: "ui://t5/other",
+                  name: "Other",
+                  html: "<html>other</html>",
+                },
+              ]),
+          ],
         ]),
       );
       await h.service.sessionRegistry.execSession({ app: appCid });
+      await h.service.sessionRegistry.execSession({ app: otherAppCid });
 
       // 1. OPTIONS preflight with Origin: null
       const optRes = await sendRawHttp({
@@ -1201,7 +1240,7 @@ describe(
         expect(res.headers.allow, method).toBe("GET, HEAD, OPTIONS");
       }
 
-      // 3. GET security & caching headers
+      // 3. GET security & caching headers (127.0.0.1 Host, scoped to own CID prefix)
       for (const subPath of ["/index.html", "/assets/main.js"]) {
         const res = await sendRawHttp({
           port,
@@ -1222,21 +1261,57 @@ describe(
         const csp = String(res.headers["content-security-policy"] ?? "");
         expect(csp).not.toContain("frame-ancestors");
         expect(csp).not.toContain("'unsafe-eval'");
-        expect(csp).toContain("default-src 'none'");
+        expect(csp).not.toMatch(bareLoopbackOriginPattern);
+        expect(csp).not.toContain(otherAssetsCid);
+        expect(csp).toContain("default-src 'none';");
         expect(csp).toContain(
-          `script-src 'unsafe-inline' 'wasm-unsafe-eval' ${expectedOrigin}`,
+          `script-src 'unsafe-inline' 'wasm-unsafe-eval' ${expectedScope};`,
         );
-        expect(csp).toContain(`style-src 'unsafe-inline' ${expectedOrigin}`);
-        expect(csp).toContain(`img-src data: blob: ${expectedOrigin}`);
-        expect(csp).toContain(`font-src data: ${expectedOrigin}`);
-        expect(csp).toContain(`media-src data: blob: ${expectedOrigin}`);
-        expect(csp).toContain(`worker-src blob: ${expectedOrigin}`);
-        expect(csp).toContain(`connect-src ${expectedOrigin}`);
-        expect(csp).toContain("frame-src 'none'");
-        expect(csp).toContain("object-src 'none'");
-        expect(csp).toContain("base-uri 'none'");
+        expect(csp).toContain(`style-src 'unsafe-inline' ${expectedScope};`);
+        expect(csp).toContain(`img-src data: blob: ${expectedScope};`);
+        expect(csp).toContain(`font-src data: ${expectedScope};`);
+        expect(csp).toContain(`media-src data: blob: ${expectedScope};`);
+        expect(csp).toContain(`worker-src blob: ${expectedScope};`);
+        expect(csp).toContain(`connect-src ${expectedScope};`);
+        expect(csp).toContain("frame-src 'none';");
+        expect(csp).toContain("object-src 'none';");
+        expect(csp).toContain("base-uri 'none';");
         expect(csp).toContain("form-action 'none'");
       }
+
+      // 4. GET with localhost Host header scopes CSP to localhost:<port>/ui/r/<canonicalCid>/
+      const localhostRes = await sendRawHttp({
+        port,
+        method: "GET",
+        path: `/ui/r/${assetsCid}/index.html`,
+        headers: { host: localhostHeader, origin: "null" },
+      });
+      expect(localhostRes.status).toBe(200);
+      const localhostCsp = String(
+        localhostRes.headers["content-security-policy"] ?? "",
+      );
+      expect(localhostCsp).not.toMatch(bareLocalhostOriginPattern);
+      expect(localhostCsp).not.toContain("127.0.0.1");
+      expect(localhostCsp).not.toContain(otherAssetsCid);
+      expect(localhostCsp).toContain(
+        `script-src 'unsafe-inline' 'wasm-unsafe-eval' ${expectedLocalhostScope};`,
+      );
+      expect(localhostCsp).toContain(`connect-src ${expectedLocalhostScope};`);
+
+      // 5. Cross-CID bundle emits CSP scoped exclusively to its own prefix
+      const otherRes = await sendRawHttp({
+        port,
+        method: "GET",
+        path: `/ui/r/${otherAssetsCid}/index.html`,
+        headers: { host: hostHeader },
+      });
+      expect(otherRes.status).toBe(200);
+      const otherCsp = String(
+        otherRes.headers["content-security-policy"] ?? "",
+      );
+      expect(otherCsp).not.toMatch(bareLoopbackOriginPattern);
+      expect(otherCsp).not.toContain(assetsCid);
+      expect(otherCsp).toContain(`connect-src ${expectedOtherScope};`);
     });
 
     it("TC-06: blocks undeclared/invalid CIDs, directory listing, traversal, invalid Host, oversized files, and post-close access", async () => {
@@ -2027,13 +2102,74 @@ describe(
       expect(mimeTypeForAssetPath("dir/app.wasm")).toBe("application/wasm");
 
       // buildStaticAssetCsp guards
-      expect(buildStaticAssetCsp(undefined)).toContain("connect-src 'none'");
-      expect(buildStaticAssetCsp(4321, "localhost:4321")).toContain(
-        "http://localhost:4321",
+      const expectedLoopbackScope = `http://127.0.0.1:4321/ui/r/${FAKE_BUNDLE_CID}/`;
+      const expectedLocalhostScope = `http://localhost:4321/ui/r/${FAKE_BUNDLE_CID}/`;
+
+      const localhostCsp = buildStaticAssetCsp(
+        4321,
+        "LOCALHOST:4321",
+        FAKE_BUNDLE_CID,
       );
-      expect(buildStaticAssetCsp(4321, "127.0.0.1:4321")).toContain(
-        "http://127.0.0.1:4321",
+      expect(localhostCsp).toContain(
+        `script-src 'unsafe-inline' 'wasm-unsafe-eval' ${expectedLocalhostScope};`,
       );
+      expect(localhostCsp).toContain(
+        `style-src 'unsafe-inline' ${expectedLocalhostScope};`,
+      );
+      expect(localhostCsp).toContain(
+        `img-src data: blob: ${expectedLocalhostScope};`,
+      );
+      expect(localhostCsp).toContain(
+        `font-src data: ${expectedLocalhostScope};`,
+      );
+      expect(localhostCsp).toContain(
+        `media-src data: blob: ${expectedLocalhostScope};`,
+      );
+      expect(localhostCsp).toContain(
+        `worker-src blob: ${expectedLocalhostScope};`,
+      );
+      expect(localhostCsp).toContain(`connect-src ${expectedLocalhostScope};`);
+      expect(localhostCsp).not.toMatch(/http:\/\/localhost:4321(?:;|\s|$)/);
+
+      const loopbackCsp = buildStaticAssetCsp(
+        4321,
+        "127.0.0.1:4321",
+        FAKE_BUNDLE_CID,
+      );
+      expect(loopbackCsp).toContain(`connect-src ${expectedLoopbackScope};`);
+      expect(loopbackCsp).not.toMatch(/http:\/\/127\.0\.0\.1:4321(?:;|\s|$)/);
+      expect(buildStaticAssetCsp(4321, undefined, FAKE_BUNDLE_CID)).toContain(
+        `connect-src ${expectedLoopbackScope};`,
+      );
+
+      // Invalid/missing port falls back to 'none'
+      for (const badPort of [undefined, 0, -1, 1.5, 65536, Number.NaN]) {
+        const csp = buildStaticAssetCsp(
+          badPort,
+          "127.0.0.1:4321",
+          FAKE_BUNDLE_CID,
+        );
+        expect(csp, String(badPort)).toContain("connect-src 'none';");
+        expect(csp, String(badPort)).not.toContain("http://");
+      }
+
+      // Missing, invalid, or injection-attempt CIDs fall back to 'none'
+      for (const badCid of [
+        undefined,
+        "",
+        "notavalidcid",
+        "../other",
+        `${FAKE_BUNDLE_CID}/sub`,
+        `${FAKE_BUNDLE_CID}; script-src *`,
+        `${FAKE_BUNDLE_CID}\r\nX-Injected: 1`,
+        `${FAKE_BUNDLE_CID} http://evil.example`,
+      ]) {
+        const csp = buildStaticAssetCsp(4321, "127.0.0.1:4321", badCid);
+        expect(csp, String(badCid)).toContain("connect-src 'none';");
+        expect(csp, String(badCid)).not.toContain("http://");
+        expect(csp, String(badCid)).not.toContain("script-src *");
+        expect(csp, String(badCid)).not.toContain("X-Injected");
+      }
 
       // Direct handleStaticAssetRequest edge cases with mock IncomingMessage / ServerResponse
       const tempDir = await mkdtemp(join(TEST_WORK_ROOT, "static-unit-"));

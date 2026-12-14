@@ -432,7 +432,11 @@ describe(
         try {
           stdin.write(initializeLine());
           stdin.write(initializedLine);
-          await waitFor(() => frames.some((frame) => frame.id === 1));
+          await waitFor(
+            () =>
+              frames.some((frame) => frame.id === 1) &&
+              firstUpstream.requests.length >= 2,
+          );
 
           // Simulate `ipab daemon restart`: old port stops listening before
           // the next non-idempotent tool call is sent.

@@ -2020,12 +2020,7 @@ describe("daemon HTTP loopback API and client", { tags: ["unit"] }, () => {
           }, async (input) => ({
             content: [{ type: "text", text: "pong" }, input.image]
           }));
-          const channel = await globalThis.ipab.openChannel("ipab.mcp");
-          channel.onMessage((message) => {
-            if (message.method === "notifications/native-probe") {
-              void channel.send({ jsonrpc: "2.0", method: "notifications/native-ack", params: { bytes: Buffer.byteLength(JSON.stringify(message)) } });
-            }
-          });
+          let channel;
           server.registerTool("emit_probe", {
             description: "Exercise the actual channel frame budget", inputSchema: { bytes: z.number().int() },
           }, async ({ bytes }) => {
@@ -2038,7 +2033,13 @@ describe("daemon HTTP loopback API and client", { tags: ["unit"] }, () => {
               return { content: [], structuredContent: { sent: false, code: error.code } };
             }
           });
+          channel = await globalThis.ipab.openChannel("ipab.mcp");
           await server.connect(createIpabChannelTransport(channel));
+          channel.onMessage((message) => {
+            if (message.method === "notifications/native-probe") {
+              void channel.send({ jsonrpc: "2.0", method: "notifications/native-ack", params: { bytes: Buffer.byteLength(JSON.stringify(message)) } });
+            }
+          });
           ${
             runner === "daemon"
               ? `

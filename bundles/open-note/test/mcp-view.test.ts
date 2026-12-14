@@ -248,6 +248,20 @@ describe("open-note bootEditorView UI", { tags: ["unit"] }, () => {
       "bafy-checkpoint-cid",
     );
 
+    host.toolHandlers.set("update_note", () => ({
+      isError: true,
+      content: [{ type: "text", text: "Rejected note" }],
+    }));
+    titleEl.value = "Rejected Draft";
+    root
+      .querySelector<HTMLFormElement>("#note-form")!
+      .dispatchEvent(new Event("input", { bubbles: true }));
+    await flushMicrotasks();
+    expect(root.querySelector("#status")!.textContent).toContain(
+      "Note update failed",
+    );
+    expect(view.draft.dirty).toBe(true);
+
     host.toolHandlers.set("update_note", () => {
       throw new Error("Update unavailable");
     });

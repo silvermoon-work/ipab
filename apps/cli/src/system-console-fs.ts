@@ -1,9 +1,4 @@
-import {
-  bundleLimits,
-  parseBundleManifest,
-  readBundleCardPreview,
-  type BundleCardPreview,
-} from "@ipab/bundle";
+import { readBundleCardPreview, type BundleCardPreview } from "@ipab/bundle";
 import type { IpfsStore } from "@ipab/ipfs-store";
 import { CID } from "multiformats/cid";
 import {
@@ -88,58 +83,6 @@ async function readCardPreviewWithContext(
     return previewContext.previewCache.getOrRead(canonicalCid, options);
   }
   return readBundleCardPreview(canonicalCid, options);
-}
-
-/**
- * Computes the exact set of Bundle-internal control files to hide while browsing
- * inside a Bundle directory. Honors the Explicit-Only References Invariant:
- * only `.bundle.yaml`, `manifest.type`, and an explicitly declared `manifest.preview`
- * are hidden; unreferenced files (even named `.bundle-preview.yaml`) stay visible.
- */
-async function readBundleHiddenInternalPaths(
-  store: IpfsStore,
-  bundleRootCid: CID,
-  signal?: AbortSignal,
-): Promise<ReadonlySet<string>> {
-  const hidden = new Set<string>([".bundle.yaml"]);
-  const req = signal ? { signal } : undefined;
-  try {
-    const manifestNode = await store.read(
-      `${bundleRootCid.toV1().toString()}/.bundle.yaml`,
-      req,
-    );
-    if (
-      manifestNode.type === "directory" ||
-      manifestNode.size > BigInt(bundleLimits.manifestBytes)
-    ) {
-      return hidden;
-    }
-    const chunks: Uint8Array[] = [];
-    let total = 0;
-    for await (const part of manifestNode.content()) {
-      signal?.throwIfAborted();
-      total += part.byteLength;
-      if (total > bundleLimits.manifestBytes) return hidden;
-      chunks.push(part);
-    }
-    const manifestBytes = new Uint8Array(total);
-    let offset = 0;
-    for (const part of chunks) {
-      manifestBytes.set(part, offset);
-      offset += part.byteLength;
-    }
-    const manifest = parseBundleManifest(
-      manifestBytes,
-      bundleLimits.manifestBytes,
-    );
-    hidden.add(manifest.type);
-    if (manifest.preview !== undefined) {
-      hidden.add(manifest.preview);
-    }
-  } catch {
-    signal?.throwIfAborted();
-  }
-  return hidden;
 }
 
 function pathBasename(path: string): string {
@@ -366,8 +309,6 @@ export async function listV7ConsoleFs(params: {
   }
 
   let isInsideBundle = false;
-  let enclosingBundleRootCid: CID | null = null;
-  let bundleRelativeSegments: string[] = [];
   if (path) {
     const segments = path.split("/");
     for (let i = 0; i < segments.length; i++) {
@@ -401,32 +342,14 @@ export async function listV7ConsoleFs(params: {
       }
       if (currentDir.links.has(".bundle.yaml")) {
         isInsideBundle = true;
-        enclosingBundleRootCid = currentCid;
-        bundleRelativeSegments = segments.slice(i + 1);
       }
     }
   }
-
-  const hiddenInternalPaths =
-    isInsideBundle && enclosingBundleRootCid !== null
-      ? await readBundleHiddenInternalPaths(
-          store,
-          enclosingBundleRootCid,
-          signal,
-        )
-      : null;
-  const bundleRelPrefix = bundleRelativeSegments.join("/");
 
   const isRoot = path === "";
   const filteredLinks: Array<[string, CID]> = [];
   for (const [name, link] of currentDir.links) {
     if (isRoot && skipRootFiles.has(name)) continue;
-    if (hiddenInternalPaths !== null) {
-      const bundleRelPath = bundleRelPrefix
-        ? `${bundleRelPrefix}/${name}`
-        : name;
-      if (hiddenInternalPaths.has(bundleRelPath)) continue;
-    }
     filteredLinks.push([name, link.Hash.toV1()]);
   }
 

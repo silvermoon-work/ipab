@@ -1415,7 +1415,7 @@ describe(
       }
     }, 30_000);
 
-    it("TC-C22: system-console-fs inlines cardPreview, authorizes/revokes session scope, and dynamically hides only referenced control files", async () => {
+    it("TC-C22: system-console-fs inlines cardPreview, authorizes/revokes session scope, and transparently exposes all Bundle internal files", async () => {
       const dir = await makeTempDir("tc-c22-");
       const store = new IpfsStore({ dataDir: join(dir, "store") });
       const state = new State(join(dir, "state"));
@@ -1607,7 +1607,7 @@ describe(
           false,
         );
 
-        // 4. Dynamic hidden internal control files (NO hardcoded .bundle-preview.yaml!)
+        // 4. Inside Bundle: all real internal files (.bundle.yaml, manifest.type, manifest.preview, unreferenced files, entry & assets) are transparently visible
         const customRoot = await listV7ConsoleFs({
           store,
           fsRootCid: rootDir.cid,
@@ -1617,11 +1617,13 @@ describe(
           source: "cache",
         });
         expect(customRoot.isInsideBundle).toBe(true);
-        expect(customRoot.entries.map((e) => e.name)).not.toContain(
+        expect(customRoot.entries.map((e) => e.name)).toEqual([
+          "meta",
+          "preview",
+          "schemas",
           ".bundle.yaml",
-        );
-        expect(customRoot.entries.map((e) => e.name)).toContain("doc.json");
-        expect(customRoot.entries.map((e) => e.name)).toContain("preview");
+          "doc.json",
+        ]);
 
         const customMeta = await listV7ConsoleFs({
           store,
@@ -1632,9 +1634,7 @@ describe(
           source: "cache",
         });
         expect(customMeta.isInsideBundle).toBe(true);
-        expect(customMeta.entries.map((e) => e.name)).not.toContain(
-          "card.yaml",
-        );
+        expect(customMeta.entries.map((e) => e.name)).toEqual(["card.yaml"]);
 
         const customSchemas = await listV7ConsoleFs({
           store,
@@ -1645,9 +1645,7 @@ describe(
           source: "cache",
         });
         expect(customSchemas.isInsideBundle).toBe(true);
-        expect(customSchemas.entries.map((e) => e.name)).not.toContain(
-          "t.yaml",
-        );
+        expect(customSchemas.entries.map((e) => e.name)).toEqual(["t.yaml"]);
 
         const defaultRoot = await listV7ConsoleFs({
           store,
@@ -1659,6 +1657,9 @@ describe(
         });
         expect(defaultRoot.isInsideBundle).toBe(true);
         expect(defaultRoot.entries.map((e) => e.name)).toEqual([
+          ".bundle-preview.yaml",
+          ".bundle-type.yaml",
+          ".bundle.yaml",
           "cover.webp",
           "doc.json",
         ]);
@@ -1674,6 +1675,8 @@ describe(
         expect(unrefRoot.isInsideBundle).toBe(true);
         expect(unrefRoot.entries.map((e) => e.name)).toEqual([
           ".bundle-preview.yaml",
+          ".bundle-type.yaml",
+          ".bundle.yaml",
           "doc.json",
         ]);
       } finally {

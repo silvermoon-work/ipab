@@ -3928,7 +3928,7 @@ describe(
         });
         expect(missingEntry.unavailableReason).toBeTruthy();
 
-        // 2. Inside Bundle: isInsideBundle true, hides .bundle.yaml and .bundle-type.yaml
+        // 2. Inside Bundle: isInsideBundle true, exposes all internal files transparently
         const innerRes = (await host.query(
           grant,
           { kind: "fsLs", identityKey: "local:builtin", path: "notes-app" },
@@ -3938,6 +3938,8 @@ describe(
         expect(innerRes.parentPath).toBe("");
         expect(innerRes.entries.map((e) => e.name)).toEqual([
           "assets",
+          ".bundle-type.yaml",
+          ".bundle.yaml",
           "index.md",
         ]);
 

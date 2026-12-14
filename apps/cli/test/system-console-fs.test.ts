@@ -267,7 +267,7 @@ describe("system-console-fs", { tags: ["unit"] }, () => {
         }),
       ).rejects.toMatchObject({ code: "CONSOLE_INVALID_ARGUMENT" });
 
-      // Listing inside a bundle sets isInsideBundle and hides internal files.
+      // Listing inside a bundle sets isInsideBundle and exposes all internal files.
       const insideBundle = await listV7ConsoleFs({
         store,
         fsRootCid: rootCid,
@@ -279,6 +279,8 @@ describe("system-console-fs", { tags: ["unit"] }, () => {
       expect(insideBundle.isInsideBundle).toBe(true);
       expect(insideBundle.parentPath).toBe("");
       expect(insideBundle.entries.map((entry) => entry.name)).toEqual([
+        ".bundle-type.yaml",
+        ".bundle.yaml",
         "data.json",
       ]);
 

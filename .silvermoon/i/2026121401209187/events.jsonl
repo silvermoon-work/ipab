@@ -8,3 +8,5 @@
 {"at":"2026-12-14T03:49:43.492Z","object":"technical-spec","revision":"7692f23d66072ac19f9696ec7291978543b41681","type":"submit","upstream":"24ae09750c6f2b72b2a2c30272a2ca745359f5d8"}
 {"at":"2026-12-14T04:18:21.556Z","object":"technical-spec","revision":"8602de894700fb78f9dcc5fd67a82b3a6ed1db37","type":"submit","upstream":"24ae09750c6f2b72b2a2c30272a2ca745359f5d8"}
 {"at":"2026-12-14T06:18:34.017Z","object":"technical-spec","revision":"7ecfc4741e9807d0fb7045e311b6daa86360e797","type":"submit","upstream":"24ae09750c6f2b72b2a2c30272a2ca745359f5d8"}
+{"at":"2026-12-14T06:37:28.984Z","authority":"user","object":"technical-spec","revision":"7ecfc4741e9807d0fb7045e311b6daa86360e797","type":"accept","upstream":"24ae09750c6f2b72b2a2c30272a2ca745359f5d8"}
+{"at":"2026-12-14T06:37:28.994Z","mode":"delegated","object":"test-scope","type":"setCheckpointAcceptance"}

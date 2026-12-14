@@ -1,9 +1,12 @@
 // @vitest-environment jsdom
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { createElement } from "react";
 import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { describe, expect, it, vi } from "vitest";
 import { ConsoleApp } from "../src/shared/ConsoleApp.js";
+import { SessionInspector } from "../src/shared/SessionInspector.js";
 import { copyTextWithFallback } from "../src/shared/clipboard.js";
 import {
   closeActionConfirmButtonLabel,
@@ -14,8 +17,8 @@ import {
   deriveRuntimeStatus,
   deriveSaveOutputStatus,
   describeCleanupFact,
+  describeNegotiationFact,
   describeProcessExitFact,
-  describeSaveConfirmationFact,
   extractConsoleErrorCode,
   formatExactTimestamp,
   formatLaunchCommand,
@@ -392,14 +395,14 @@ function makeFakeClient(): ConsoleClientPort {
           isSelf: false,
           allowedCloseActions: [
             {
-              action: "save",
-              label: "Finish & Save",
-              consequence: "Saves and exits.",
+              action: "close",
+              label: "关闭",
+              consequence: "协商关闭会话",
             },
             {
-              action: "discard",
-              label: "Discard & Close",
-              consequence: "Discards edits.",
+              action: "kill",
+              label: "强制终止",
+              consequence: "直接终止进程树",
             },
           ],
         },
@@ -567,10 +570,18 @@ function makeFakeClient(): ConsoleClientPort {
         operationId: "op-99",
         sessionId: "sess-1",
         runId: "r1",
-        action: "save",
+        action: "close",
         status: "completed",
-        saveRequested: true,
-        savedConfirmed: true,
+        negotiation: {
+          outcome: "exited_gracefully",
+          decision: "accepted",
+          appReason: "已暂存本机草稿并优雅退出",
+          appCode: "DRAFT_SUSPENDED",
+          timeoutPhase: null,
+          usedLegacyFallback: false,
+          exitCode: 0,
+          signal: null,
+        },
         outputCid: "bafkreifinal",
         candidateOutputCid: "bafkreifinal",
         processExited: true,
@@ -587,10 +598,18 @@ function makeFakeClient(): ConsoleClientPort {
             operationId,
             sessionId: "sess-1",
             runId: "r1",
-            action: "save",
+            action: "close",
             status: "completed",
-            saveRequested: true,
-            savedConfirmed: true,
+            negotiation: {
+              outcome: "exited_gracefully",
+              decision: "accepted",
+              appReason: "已暂存本机草稿并优雅退出",
+              appCode: "DRAFT_SUSPENDED",
+              timeoutPhase: null,
+              usedLegacyFallback: false,
+              exitCode: 0,
+              signal: null,
+            },
             outputCid: "bafkreifinal",
             candidateOutputCid: "bafkreifinal",
             processExited: true,
@@ -674,21 +693,21 @@ describe("System Console UI & dual adapters (mock)", { tags: ["mock"] }, () => {
       });
       await act(async () => {
         buttons()
-          .find((b) => b.textContent === "确认先保存再关闭")!
+          .find((b) => b.textContent === "确认关闭会话")!
           .click();
         await Promise.resolve();
       });
       expect(client.closeCommit).toHaveBeenCalledWith(
         expect.objectContaining({ confirmed: true, ticket: "ticket-1" }),
       );
-      expect(container.textContent).toContain("savedConfirmed=true");
+      expect(container.textContent).toContain("outcome=exited_gracefully");
       await act(async () => {
         buttons()
           .find((b) => buttonLabel(b) === "Dismiss")!
           .click();
         await Promise.resolve();
       });
-      expect(container.textContent).not.toContain("savedConfirmed=true");
+      expect(container.textContent).not.toContain("outcome=exited_gracefully");
 
       // Connections (Swarms) + Probe Hubs
       await selectGlobalViewViaMenu(container, "connections");
@@ -1226,7 +1245,7 @@ describe("System Console UI & dual adapters (mock)", { tags: ["mock"] }, () => {
     await mcpClient.diagnostics();
     await mcpClient.log({ runId: "r1", stream: "stdout" });
     await mcpClient.refresh();
-    await mcpClient.closePreview({ sessionId: "s1", action: "discard" });
+    await mcpClient.closePreview({ sessionId: "s1", action: "close" });
     await mcpClient.closeCommit({
       ticket: "t1",
       expectedControlVersion: "cv1",
@@ -5949,9 +5968,9 @@ describe(
                 ? []
                 : [
                     {
-                      action: "save",
-                      label: "保存并关闭",
-                      consequence: "Save and exit",
+                      action: "close",
+                      label: "关闭",
+                      consequence: "Negotiate graceful shutdown",
                     },
                   ],
           },
@@ -5984,10 +6003,9 @@ describe(
         operationId: "op-poll-1",
         sessionId: "sess-target",
         runId: "run-target",
-        action: "save",
+        action: "close",
         status: "closing",
-        saveRequested: true,
-        savedConfirmed: false,
+        negotiation: null,
         outputCid: null,
         candidateOutputCid: null,
         processExited: false,
@@ -6002,10 +6020,9 @@ describe(
             operationId: "op-poll-1",
             sessionId: "sess-target",
             runId: "run-target",
-            action: "save",
+            action: "close",
             status: "closing",
-            saveRequested: true,
-            savedConfirmed: false,
+            negotiation: null,
             outputCid: null,
             candidateOutputCid: null,
             processExited: false,
@@ -6020,10 +6037,18 @@ describe(
             operationId: "op-poll-1",
             sessionId: "sess-target",
             runId: "run-target",
-            action: "save",
+            action: "close",
             status: "completed",
-            saveRequested: true,
-            savedConfirmed: true,
+            negotiation: {
+              outcome: "exited_gracefully",
+              decision: "accepted",
+              appReason: "Clean close",
+              appCode: "CLEAN_CLOSE",
+              timeoutPhase: null,
+              usedLegacyFallback: false,
+              exitCode: 0,
+              signal: null,
+            },
             outputCid: "bafyfinal4",
             candidateOutputCid: "bafyfinal4",
             processExited: true,
@@ -6074,7 +6099,7 @@ describe(
         expect(client.closeCommit).not.toHaveBeenCalled();
         await act(async () => {
           [...container.querySelectorAll("button")]
-            .find((b) => b.textContent === "确认先保存再关闭")!
+            .find((b) => b.textContent === "确认关闭会话")!
             .click();
           await flush();
         });
@@ -6084,7 +6109,7 @@ describe(
           confirmed: true,
         });
         expect(client.closeStatus).toHaveBeenCalledTimes(2);
-        expect(container.textContent).toContain("Close save: completed");
+        expect(container.textContent).toContain("Close close: completed");
 
         // Select selfItem -> self-close guard active
         await act(async () => {
@@ -6382,7 +6407,7 @@ describe(
       };
     }
 
-    it("supports dirty 3-way choice, zero-side-effect cancel, honest CAS save failure, clean-state boundary, and self-close guard (TC-09)", async () => {
+    it("converges running actions to OS-level close & kill without dirty 3-way dialog, shows kill danger warning, and keeps self-close guard (TC-25)", async () => {
       const dirtyItem = makeUs07RunEntry({
         key: "run:dirty",
         runId: "run-dirty",
@@ -6391,13 +6416,21 @@ describe(
         dirty: true,
         hasPendingDraft: true,
       });
-      const cleanItem = makeUs07RunEntry({
-        key: "run:clean",
-        runId: "run-clean",
-        sessionId: "sess-clean",
-        appTitle: "干净态编辑器",
+      const viewerItem = makeUs07RunEntry({
+        key: "run:viewer",
+        runId: "run-viewer",
+        sessionId: "sess-viewer",
+        appTitle: "只读查看器",
+        readOnly: true,
         dirty: false,
-        hasPendingDraft: false,
+      });
+      const execItem = makeUs07RunEntry({
+        key: "run:exec",
+        runId: "run-exec",
+        sessionId: "sess-exec",
+        origin: "exec",
+        appTitle: "独立工具进程",
+        dirty: null,
       });
       const selfItem = makeUs07RunEntry({
         key: "run:self",
@@ -6411,74 +6444,27 @@ describe(
         snapshotVersion: 1,
         sampledAt: new Date().toISOString(),
         scope: "all",
-        items: [dirtyItem, cleanItem, selfItem],
+        items: [dirtyItem, viewerItem, execItem, selfItem],
         nextCursor: null,
       });
       vi.mocked(client.session).mockImplementation((sessionId) => {
-        if (sessionId === "sess-dirty") {
+        if (sessionId === "sess-self") {
           return Promise.resolve({
-            snapshotVersion: 2,
+            snapshotVersion: 4,
             sampledAt: new Date().toISOString(),
             session: {
-              sessionId: "sess-dirty",
+              sessionId: "sess-self",
               targetKind: "session",
-              mode: "open",
+              mode: "exec",
               origin: "daemon",
               status: "active",
-              runId: "run-dirty",
-              appCid: "bafyapp",
+              runId: "run-self",
+              appCid: "bafyself",
               bundleCid: null,
-              readOnly: false,
+              readOnly: true,
               webUrl: null,
               viewUri: null,
-              pid: 101,
-              processAlive: true,
-              revision: 4,
-              checkpoints: [],
-              attachedViewports: [],
-              metadataSource: "sdk-report",
-              sdkMetadata: null,
-              candidateOutputCid: null,
-              controlVersion: "cv-dirty-1",
-              isSelf: false,
-              allowedCloseActions: [
-                {
-                  action: "save",
-                  label: "先保存再关闭",
-                  consequence: "先保存确认后再关闭会话",
-                },
-                {
-                  action: "discard",
-                  label: "放弃草稿关闭",
-                  consequence: "丢弃未保存修改并关闭会话",
-                },
-                {
-                  action: "kill",
-                  label: "强制终止",
-                  consequence: "直接终止进程树",
-                },
-              ],
-            },
-            recentOperations: [],
-          });
-        }
-        if (sessionId === "sess-clean") {
-          return Promise.resolve({
-            snapshotVersion: 3,
-            sampledAt: new Date().toISOString(),
-            session: {
-              sessionId: "sess-clean",
-              targetKind: "session",
-              mode: "open",
-              origin: "daemon",
-              status: "active",
-              runId: "run-clean",
-              appCid: "bafyapp",
-              bundleCid: null,
-              readOnly: false,
-              webUrl: null,
-              viewUri: null,
-              pid: 102,
+              pid: 103,
               processAlive: true,
               revision: 1,
               checkpoints: [],
@@ -6486,50 +6472,52 @@ describe(
               metadataSource: "sdk-report",
               sdkMetadata: null,
               candidateOutputCid: null,
-              controlVersion: "cv-clean-1",
-              isSelf: false,
-              allowedCloseActions: [
-                {
-                  action: "close",
-                  label: "正常关闭",
-                  consequence: "仅提交已确认结果，不触发保存",
-                },
-                {
-                  action: "kill",
-                  label: "强制终止",
-                  consequence: "直接终止进程树",
-                },
-              ],
+              controlVersion: "cv-self-1",
+              isSelf: true,
+              allowedCloseActions: [],
             },
             recentOperations: [],
           });
         }
+        const isExec = sessionId === "sess-exec";
+        const isViewer = sessionId === "sess-viewer";
         return Promise.resolve({
-          snapshotVersion: 4,
+          snapshotVersion: 2,
           sampledAt: new Date().toISOString(),
           session: {
-            sessionId: "sess-self",
+            sessionId,
             targetKind: "session",
-            mode: "exec",
+            mode: isExec ? "exec" : "open",
             origin: "daemon",
             status: "active",
-            runId: "run-self",
-            appCid: "bafyself",
+            runId: sessionId.replace("sess-", "run-"),
+            appCid: "bafyapp",
             bundleCid: null,
-            readOnly: true,
+            readOnly: isViewer,
             webUrl: null,
             viewUri: null,
-            pid: 103,
+            pid: 101,
             processAlive: true,
-            revision: 1,
+            revision: 4,
             checkpoints: [],
             attachedViewports: [],
             metadataSource: "sdk-report",
             sdkMetadata: null,
             candidateOutputCid: null,
-            controlVersion: "cv-self-1",
-            isSelf: true,
-            allowedCloseActions: [],
+            controlVersion: `cv-${sessionId}`,
+            isSelf: false,
+            allowedCloseActions: [
+              {
+                action: "close",
+                label: "Close session",
+                consequence: "Negotiate graceful shutdown.",
+              },
+              {
+                action: "kill",
+                label: "Force Kill",
+                consequence: "Forcefully terminate process tree.",
+              },
+            ],
           },
           recentOperations: [],
         });
@@ -6540,11 +6528,11 @@ describe(
           Promise.resolve({
             ticket: `ticket-${action}`,
             expiresAt: "2026-12-14T10:05:00.000Z",
-            controlVersion: "cv-dirty-1",
+            controlVersion: `cv-${sessionId}`,
             target: {
               sessionId,
               targetKind: "session",
-              runId: "run-dirty",
+              runId: sessionId.replace("sess-", "run-"),
               appCid: "bafyapp",
               origin: "daemon",
               mode: "open",
@@ -6553,41 +6541,49 @@ describe(
               pid: 101,
               processAlive: true,
               revision: 4,
-              dirty: true,
+              dirty: sessionId === "sess-dirty",
               submitted: false,
               isSelf: false,
             },
             allowedActions: [
               {
-                action: "save",
-                label: "先保存再关闭",
-                consequence: "先保存确认后再关闭会话",
+                action: "close",
+                label: "Close session",
+                consequence: "Negotiate graceful shutdown.",
               },
               {
-                action: "discard",
-                label: "放弃草稿关闭",
-                consequence: "丢弃未保存修改并关闭会话",
+                action: "kill",
+                label: "Force Kill",
+                consequence: "Forcefully terminate process tree.",
               },
             ],
-            warnings: ["当前会话存在未保存更改"],
+            warnings: [],
           }),
       );
 
       vi.mocked(client.closeCommit).mockResolvedValue({
-        operationId: "op-cas-fail",
+        operationId: "op-rejected-1",
         sessionId: "sess-dirty",
         runId: "run-dirty",
-        action: "save",
-        status: "failed",
-        saveRequested: true,
-        savedConfirmed: false,
+        action: "close",
+        status: "rejected",
+        negotiation: {
+          outcome: "rejected",
+          decision: "rejected",
+          appReason: "存在未保存修改且草稿暂存失败",
+          appCode: "DRAFT_SAVE_FAILED",
+          timeoutPhase: null,
+          usedLegacyFallback: false,
+          exitCode: null,
+          signal: null,
+        },
         outputCid: null,
         candidateOutputCid: null,
         processExited: false,
         historyState: "unchanged",
         requestedAt: "2026-12-14T10:01:00.000Z",
         updatedAt: "2026-12-14T10:01:01.000Z",
-        error: "CAS 写回冲突：目标路径已被其他写入更新",
+        error: "存在未保存修改且草稿暂存失败",
       });
 
       const container = document.createElement("div");
@@ -6605,45 +6601,79 @@ describe(
           await flush();
         });
 
+        // Step 1: Verify dirty Open Editor, Viewer, and Exec running sessions all expose only Logs + 关闭 and 强制终止
+        for (const key of ["run:dirty", "run:viewer", "run:exec"]) {
+          await act(async () => {
+            container
+              .querySelector<HTMLButtonElement>(`[data-session-key="${key}"]`)!
+              .click();
+            await flush();
+          });
+          const normalGroup = container.querySelector(
+            '[data-testid="session-actions-normal"]',
+          )!;
+          const normalButtons = [...normalGroup.querySelectorAll("button")].map(
+            (b) => b.textContent.trim(),
+          );
+          expect(normalButtons).toEqual(["Logs", "关闭"]);
+          const forceGroup = container.querySelector(
+            '[data-testid="session-actions-force-cleanup"]',
+          )!;
+          const forceButtons = [...forceGroup.querySelectorAll("button")].map(
+            (b) => b.textContent.trim(),
+          );
+          expect(forceButtons).toEqual(["强制终止"]);
+          expect(container.textContent).not.toContain("先保存再关闭");
+          expect(container.textContent).not.toContain("放弃草稿关闭");
+          expect(
+            container.querySelector('[data-testid="close-dirty-three-way"]'),
+          ).toBeNull();
+          expect(
+            container.querySelector('[data-testid="close-confirm-save"]'),
+          ).toBeNull();
+          expect(
+            container.querySelector('[data-testid="close-confirm-discard"]'),
+          ).toBeNull();
+        }
+
+        // Step 2: Select dirty session -> click 关闭 -> OS-level confirmation dialog (no 3-way bar)
         await act(async () => {
           container
             .querySelector<HTMLButtonElement>('[data-session-key="run:dirty"]')!
             .click();
           await flush();
         });
-        const normalGroup = container.querySelector(
-          '[data-testid="session-actions-normal"]',
-        )!;
-        expect(normalGroup.textContent).toContain("关闭");
-        expect(normalGroup.textContent).not.toContain("先保存再关闭");
-        expect(normalGroup.textContent).not.toContain("放弃草稿关闭");
-        expect(normalGroup.textContent).not.toContain("正常关闭");
-
         await act(async () => {
-          normalGroup
+          container
             .querySelector<HTMLButtonElement>(
               '[data-testid="session-close-trigger"]',
             )!
             .click();
           await flush();
         });
+        const closeDialog = container.querySelector(
+          '[data-testid="close-confirm-dialog"]',
+        )!;
+        expect(closeDialog).toBeTruthy();
         expect(
-          container.querySelector('[data-testid="close-dirty-three-way"]'),
-        ).toBeTruthy();
+          closeDialog.querySelector("#close-confirm-title")?.textContent,
+        ).toBe("确认：关闭会话（协商退出）");
+        expect(closeDialog.textContent).toContain("由应用自行决定如何安全收尾");
+        expect(closeDialog.textContent).toContain("绝不自动发布");
+        expect(closeDialog.textContent).toContain("自动强杀");
         expect(
-          container.querySelector('[data-testid="close-switch-dirty-action"]'),
+          closeDialog.querySelector('[data-testid="close-dirty-three-way"]'),
         ).toBeNull();
         expect(
-          container.querySelector('[data-testid="close-confirm-save"]')
-            ?.textContent,
-        ).toBe("保存并退出");
+          closeDialog.querySelector('[data-testid="close-confirm-save"]'),
+        ).toBeNull();
         expect(
-          container.querySelector('[data-testid="close-confirm-discard"]')
-            ?.textContent,
-        ).toBe("放弃改动并退出");
+          closeDialog.querySelector('[data-testid="close-confirm-discard"]'),
+        ).toBeNull();
 
+        // Cancel has zero side effects
         await act(async () => {
-          container
+          closeDialog
             .querySelector<HTMLButtonElement>(
               '[data-testid="close-confirm-cancel"]',
             )!
@@ -6655,52 +6685,39 @@ describe(
         ).toBeNull();
         expect(client.closeCommit).toHaveBeenCalledTimes(0);
 
-        // Directly choosing "放弃改动并退出" aligns ticket with discard action
-        await act(async () => {
-          normalGroup
-            .querySelector<HTMLButtonElement>(
-              '[data-testid="session-close-trigger"]',
-            )!
-            .click();
-          await flush();
-        });
-        vi.mocked(client.closeCommit).mockResolvedValueOnce({
-          operationId: "op-discard-1",
-          sessionId: "sess-dirty",
-          runId: "run-dirty",
-          action: "discard",
-          status: "completed",
-          saveRequested: false,
-          savedConfirmed: false,
-          outputCid: null,
-          candidateOutputCid: null,
-          processExited: true,
-          historyState: "aborted",
-          requestedAt: "2026-12-14T10:00:00.000Z",
-          updatedAt: "2026-12-14T10:00:01.000Z",
-          error: null,
-        });
+        // Step 3: Click 强制终止 -> danger warning dialog without old "改用先保存再关闭" copy
         await act(async () => {
           container
             .querySelector<HTMLButtonElement>(
-              '[data-testid="close-confirm-discard"]',
+              '[data-testid="session-actions-force-cleanup"] button',
             )!
             .click();
           await flush();
         });
-        expect(client.closePreview).toHaveBeenCalledWith({
-          sessionId: "sess-dirty",
-          action: "discard",
-        });
-        expect(client.closeCommit).toHaveBeenCalledWith({
-          ticket: "ticket-discard",
-          expectedControlVersion: "cv-dirty-1",
-          confirmed: true,
+        const killDialog = container.querySelector(
+          '[data-testid="close-confirm-dialog"]',
+        )!;
+        expect(
+          killDialog.querySelector("#close-confirm-title")?.textContent,
+        ).toBe("确认：强制终止会话");
+        expect(
+          killDialog.querySelector('[data-testid="close-kill-warning"]'),
+        ).toBeTruthy();
+        expect(killDialog.textContent).toContain("直接终止底层进程树");
+        expect(killDialog.textContent).toContain("未保存改动可能丢失");
+        expect(killDialog.textContent).not.toContain("改用先保存再关闭");
+        await act(async () => {
+          killDialog
+            .querySelector<HTMLButtonElement>(
+              '[data-testid="close-confirm-cancel"]',
+            )!
+            .click();
+          await flush();
         });
 
-        // Choosing "保存并退出" directly commits with the save ticket
+        // Commit close -> rejected outcome rendered honestly in close-fact-negotiation
         await act(async () => {
-          normalGroup
+          container
             .querySelector<HTMLButtonElement>(
               '[data-testid="session-close-trigger"]',
             )!
@@ -6710,7 +6727,7 @@ describe(
         await act(async () => {
           container
             .querySelector<HTMLButtonElement>(
-              '[data-testid="close-confirm-save"]',
+              '[data-testid="close-confirm-submit"]',
             )!
             .click();
           await flush();
@@ -6718,36 +6735,20 @@ describe(
         const resultPanel = container.querySelector(
           '[data-testid="session-close-result-panel"]',
         )!;
-        expect(resultPanel.textContent).toContain("操作失败");
-        expect(resultPanel.textContent).toContain("CAS 写回冲突");
+        expect(resultPanel.textContent).toContain("应用拒绝退出");
         expect(
-          resultPanel.querySelector('[data-testid="close-fact-save"]')
+          resultPanel.querySelector('[data-testid="close-fact-negotiation"]')
             ?.textContent,
-        ).toContain("保存未确认 / 失败");
+        ).toContain("存在未保存修改且草稿暂存失败");
         expect(
           resultPanel.querySelector('[data-testid="close-fact-process"]')
             ?.textContent,
-        ).toContain("进程仍存活 / 尚未确认退出");
-        expect(resultPanel.textContent).not.toContain("已成功关闭");
-
-        await act(async () => {
-          container
-            .querySelector<HTMLButtonElement>('[data-session-key="run:clean"]')!
-            .click();
-          await flush();
-        });
-        const cleanNormal = container.querySelector(
-          '[data-testid="session-actions-normal"]',
-        )!;
-        expect(cleanNormal.textContent).toContain("关闭");
-        expect(cleanNormal.textContent).not.toContain("先保存再关闭");
-        expect(cleanNormal.textContent).not.toContain("放弃草稿关闭");
+        ).toContain("进程仍在运行");
         expect(
-          container.querySelector(
-            '[data-testid="session-actions-force-cleanup"]',
-          )?.textContent,
-        ).toContain("强制终止");
+          resultPanel.querySelector('[data-testid="close-fact-save"]'),
+        ).toBeNull();
 
+        // Step 4: Self session shows self-close guard and zero destructive actions
         await act(async () => {
           container
             .querySelector<HTMLButtonElement>('[data-session-key="run:self"]')!
@@ -6758,6 +6759,9 @@ describe(
           container.querySelector('[data-testid="session-self-guard"]')
             ?.textContent,
         ).toContain("不可在当前 Console 中关闭");
+        expect(
+          container.querySelector('[data-testid="session-close-trigger"]'),
+        ).toBeNull();
         expect(
           container.querySelector(
             '[data-testid="session-actions-force-cleanup"]',
@@ -7295,7 +7299,7 @@ describe(
           controlVersion: "cv-facts-1",
           isSelf: false,
           allowedCloseActions: [
-            { action: "save", label: "先保存再关闭", consequence: "save" },
+            { action: "close", label: "关闭", consequence: "close" },
             { action: "remove", label: "仅移除记录", consequence: "remove" },
             {
               action: "remove-with-output",
@@ -7375,10 +7379,18 @@ describe(
           operationId: "op-1",
           sessionId: "sess-facts",
           runId: "run-facts",
-          action: "save",
+          action: "close",
           status: "completed",
-          saveRequested: true,
-          savedConfirmed: true,
+          negotiation: {
+            outcome: "exited_gracefully",
+            decision: "accepted",
+            appReason: "已暂存本机恢复草稿并安全退出",
+            appCode: "DRAFT_SUSPENDED",
+            timeoutPhase: null,
+            usedLegacyFallback: false,
+            exitCode: 0,
+            signal: null,
+          },
           outputCid:
             "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi",
           candidateOutputCid: null,
@@ -7393,10 +7405,12 @@ describe(
           '[data-testid="session-close-result-panel"]',
         )!;
         expect(
-          panel1.querySelector('[data-testid="close-fact-save"]')?.textContent,
-        ).toContain("已确认保存");
+          panel1.querySelector('[data-testid="close-fact-negotiation"]')
+            ?.textContent,
+        ).toContain("已优雅退出");
         expect(
-          panel1.querySelector('[data-testid="close-fact-save"]')?.textContent,
+          panel1.querySelector('[data-testid="close-fact-negotiation"]')
+            ?.textContent,
         ).toContain("bafybeigdy…y55fbzdi");
         expect(
           panel1.querySelector('[data-testid="close-fact-process"]')
@@ -7409,8 +7423,7 @@ describe(
           runId: "run-facts",
           action: "remove",
           status: "completed",
-          saveRequested: false,
-          savedConfirmed: false,
+          negotiation: null,
           outputCid: null,
           candidateOutputCid: null,
           processExited: true,
@@ -7431,8 +7444,9 @@ describe(
           '[data-testid="session-close-result-panel"]',
         )!;
         expect(
-          panel2.querySelector('[data-testid="close-fact-save"]')?.textContent,
-        ).toContain("未执行保存");
+          panel2.querySelector('[data-testid="close-fact-negotiation"]')
+            ?.textContent,
+        ).toContain("无需协商");
         expect(
           panel2.querySelector('[data-testid="close-fact-process"]')
             ?.textContent,
@@ -7452,8 +7466,7 @@ describe(
           runId: "run-facts",
           action: "remove-with-output",
           status: "completed",
-          saveRequested: false,
-          savedConfirmed: false,
+          negotiation: null,
           outputCid: null,
           candidateOutputCid: null,
           processExited: true,
@@ -7481,8 +7494,7 @@ describe(
           runId: "run-facts",
           action: "remove-with-output",
           status: "failed",
-          saveRequested: false,
-          savedConfirmed: false,
+          negotiation: null,
           outputCid: null,
           candidateOutputCid: null,
           processExited: true,
@@ -7511,10 +7523,9 @@ describe(
           operationId: "op-4",
           sessionId: "sess-facts",
           runId: "run-facts",
-          action: "save",
+          action: "close",
           status: "uncertain",
-          saveRequested: true,
-          savedConfirmed: false,
+          negotiation: null,
           outputCid: null,
           candidateOutputCid: null,
           processExited: false,
@@ -7522,7 +7533,7 @@ describe(
           requestedAt: "2026-12-14T10:04:00.000Z",
           updatedAt: "2026-12-14T10:04:30.000Z",
           error:
-            "等待保存确认或进程退出超时，未强制终止进程，请刷新核验会话状态。",
+            "等待协商确认或进程退出超时，未强制终止进程，请刷新核验会话状态。",
         });
         await triggerAndCommit("关闭");
         const panel4 = container.querySelector(
@@ -7669,14 +7680,14 @@ describe(
                   ]
                 : [
                     {
-                      action: "save",
-                      label: "先保存再关闭",
-                      consequence: "保存并关闭",
+                      action: "close",
+                      label: "关闭",
+                      consequence: "协商关闭",
                     },
                     {
-                      action: "discard",
-                      label: "放弃草稿关闭",
-                      consequence: "放弃草稿",
+                      action: "kill",
+                      label: "强制终止",
+                      consequence: "强制终止",
                     },
                   ],
           },
@@ -7836,8 +7847,6 @@ describe(
 
     it("covers US-07 action copy helpers, error-code extraction, cleanup fact edge cases, and CONSOLE_FORBIDDEN commit dismissal", async () => {
       const actions = [
-        "save",
-        "discard",
         "close",
         "cleanup",
         "kill",
@@ -7868,15 +7877,46 @@ describe(
         label: "执行中",
         tone: "info",
       });
+      expect(closeOperationStatusLabel("rejected")).toEqual({
+        label: "应用拒绝退出",
+        tone: "warning",
+      });
+      expect(closeOperationStatusLabel("timed_out")).toEqual({
+        label: "等待退出超时",
+        tone: "warning",
+      });
+      expect(
+        closeOperationStatusLabel("failed", {
+          outcome: "exited_abnormally",
+          decision: "accepted",
+          appReason: null,
+          appCode: null,
+          timeoutPhase: null,
+          usedLegacyFallback: false,
+          exitCode: 1,
+          signal: null,
+        }),
+      ).toEqual({
+        label: "进程异常退出",
+        tone: "danger",
+      });
 
       const baseOp = {
         operationId: "op-x",
         sessionId: "s-x",
         runId: "r-x",
-        action: "save" as const,
+        action: "close" as const,
         status: "completed" as const,
-        saveRequested: true,
-        savedConfirmed: true,
+        negotiation: {
+          outcome: "exited_gracefully" as const,
+          decision: "accepted" as const,
+          appReason: null,
+          appCode: "CLEAN_CLOSE",
+          timeoutPhase: null,
+          usedLegacyFallback: false,
+          exitCode: 0,
+          signal: null,
+        },
         outputCid: null,
         candidateOutputCid: null,
         processExited: true,
@@ -7885,25 +7925,81 @@ describe(
         updatedAt: "2026-12-14T10:00:01.000Z",
         error: null,
       };
-      expect(describeSaveConfirmationFact(baseOp).detail).toContain(
-        "宿主已确认保存完成",
-      );
+      expect(describeNegotiationFact(baseOp).label).toBe("已优雅退出");
       expect(
-        describeSaveConfirmationFact({
+        describeNegotiationFact({
           ...baseOp,
           status: "uncertain",
-          savedConfirmed: false,
+          negotiation: null,
+          processExited: false,
           error: null,
         }).tone,
       ).toBe("warning");
       expect(
-        describeSaveConfirmationFact({
+        describeNegotiationFact({
           ...baseOp,
           status: "failed",
-          savedConfirmed: false,
+          negotiation: {
+            outcome: "exited_abnormally",
+            decision: "accepted",
+            appReason: null,
+            appCode: null,
+            timeoutPhase: null,
+            usedLegacyFallback: false,
+            exitCode: 2,
+            signal: "SIGABRT",
+          },
           error: null,
         }).tone,
       ).toBe("danger");
+      expect(
+        describeNegotiationFact({
+          ...baseOp,
+          action: "kill",
+          negotiation: null,
+        }).label,
+      ).toContain("强制终止");
+      expect(
+        describeNegotiationFact({
+          ...baseOp,
+          action: "cleanup",
+          negotiation: null,
+        }).label,
+      ).toBe("无需协商");
+      expect(
+        describeNegotiationFact({
+          ...baseOp,
+          status: "closing",
+          negotiation: null,
+          processExited: false,
+        }).label,
+      ).toBe("协商进行中");
+      expect(
+        describeNegotiationFact({
+          ...baseOp,
+          status: "rejected",
+          negotiation: null,
+          processExited: false,
+          error: null,
+        }).label,
+      ).toBe("应用拒绝退出");
+      expect(
+        describeNegotiationFact({
+          ...baseOp,
+          status: "timed_out",
+          negotiation: null,
+          processExited: false,
+          error: null,
+        }).label,
+      ).toBe("等待退出超时（未强杀）");
+      expect(
+        describeProcessExitFact({
+          ...baseOp,
+          status: "closing",
+          negotiation: null,
+          processExited: false,
+        }).label,
+      ).toBe("等待进程退出");
 
       expect(
         describeProcessExitFact({
@@ -8292,6 +8388,526 @@ describe(
         await act(async () => {
           root.unmount();
           await Promise.resolve();
+        });
+        container.remove();
+      }
+    });
+
+    it("renders four-state SessionInspector result panel with exact badges, roles, facts, and follow-up actions (TC-26)", async () => {
+      const entry = makeUs07RunEntry({
+        key: "run:tc26",
+        runId: "run-1",
+        sessionId: "sess-tc26",
+        appTitle: "协商测试应用",
+      });
+
+      const makeDetail = (
+        status: string,
+        actions: readonly ("close" | "kill")[],
+      ) => ({
+        snapshotVersion: 1,
+        sampledAt: "2026-12-15T00:00:00.000Z",
+        session: {
+          sessionId: "sess-tc26",
+          targetKind: "session" as const,
+          mode: "open",
+          origin: "daemon",
+          status,
+          runId: "run-1",
+          appCid: "bafyapp",
+          bundleCid: null,
+          readOnly: false,
+          webUrl: null,
+          viewUri: null,
+          pid: 601,
+          processAlive: status !== "finished" && status !== "crashed",
+          revision: 3,
+          checkpoints: [],
+          attachedViewports: [],
+          metadataSource: "sdk-report",
+          sdkMetadata: null,
+          candidateOutputCid: null,
+          controlVersion: "cv-tc26",
+          isSelf: false,
+          allowedCloseActions: actions.map((action) => ({
+            action,
+            label: action === "close" ? "关闭" : "强制终止",
+            consequence: action,
+          })),
+        },
+        recentOperations: [],
+      });
+
+      const onFocusLiveView = vi.fn();
+      const onRequestClose = vi.fn();
+      const onVerifyStatus = vi.fn();
+      const onOpenLogs = vi.fn();
+      const container = document.createElement("div");
+      document.body.appendChild(container);
+      const root = createRoot(container);
+
+      const renderOp = async (
+        lastCloseOp: Parameters<typeof describeNegotiationFact>[0],
+        detailStatus = "active",
+        actions: readonly ("close" | "kill")[] = ["close", "kill"],
+      ) => {
+        await act(async () => {
+          root.render(
+            createElement(SessionInspector, {
+              entry,
+              detail: makeDetail(detailStatus, actions),
+              detailLoading: false,
+              detailError: null,
+              busy: false,
+              isNarrow: false,
+              lastCloseOp,
+              onRetryDetail: vi.fn(),
+              onVerifyStatus,
+              onOpenLogs,
+              onRequestClose,
+              onFocusLiveView,
+            }),
+          );
+          await flush();
+        });
+      };
+
+      try {
+        // State 1: exited_gracefully with appReason, outputCid, exit=0
+        await renderOp(
+          {
+            operationId: "op-graceful",
+            sessionId: "sess-tc26",
+            runId: "run-1",
+            action: "close",
+            status: "completed",
+            negotiation: {
+              outcome: "exited_gracefully",
+              decision: "accepted",
+              appReason: "已暂存本机恢复草稿并安全退出",
+              appCode: "DRAFT_SUSPENDED",
+              timeoutPhase: null,
+              usedLegacyFallback: false,
+              exitCode: 0,
+              signal: null,
+            },
+            outputCid:
+              "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi",
+            candidateOutputCid: null,
+            processExited: true,
+            historyState: "committed",
+            requestedAt: "2026-12-15T00:00:00.000Z",
+            updatedAt: "2026-12-15T00:00:01.000Z",
+            error: null,
+          },
+          "finished",
+          [],
+        );
+        let panel = container.querySelector(
+          '[data-testid="session-close-result-panel"]',
+        )!;
+        expect(panel.getAttribute("role")).toBe("status");
+        expect(
+          panel.querySelector('[data-testid="close-fact-save"]'),
+        ).toBeNull();
+        expect(
+          panel.querySelector(".close-result-head .badge-ok")?.textContent,
+        ).toBe("已完成");
+        expect(
+          panel.querySelector('[data-testid="close-fact-negotiation"]')
+            ?.textContent,
+        ).toContain("已优雅退出");
+        expect(
+          panel.querySelector('[data-testid="close-fact-negotiation"]')
+            ?.textContent,
+        ).toContain("已暂存本机恢复草稿并安全退出");
+        expect(
+          panel.querySelector('[data-testid="close-fact-output-cid"]')
+            ?.textContent,
+        ).toContain("bafybeigdy…y55fbzdi");
+        expect(
+          panel.querySelector('[data-testid="close-fact-process"]')
+            ?.textContent,
+        ).toContain("exit=0");
+        expect(panel.querySelector(".close-result-actions")).toBeNull();
+
+        // State 1b: exited_gracefully via legacy fallback
+        await renderOp(
+          {
+            operationId: "op-legacy",
+            sessionId: "sess-tc26",
+            runId: "run-1",
+            action: "close",
+            status: "completed",
+            negotiation: {
+              outcome: "exited_gracefully",
+              decision: "unhandled",
+              appReason: null,
+              appCode: null,
+              timeoutPhase: null,
+              usedLegacyFallback: true,
+              exitCode: 0,
+              signal: null,
+            },
+            outputCid: null,
+            candidateOutputCid: null,
+            processExited: true,
+            historyState: "committed",
+            requestedAt: "2026-12-15T00:00:00.000Z",
+            updatedAt: "2026-12-15T00:00:01.000Z",
+            error: null,
+          },
+          "finished",
+          [],
+        );
+        expect(
+          container.querySelector('[data-testid="close-fact-legacy-fallback"]')
+            ?.textContent,
+        ).toContain("兼容模式关闭");
+
+        // State 2: rejected
+        await renderOp({
+          operationId: "op-rejected",
+          sessionId: "sess-tc26",
+          runId: "run-1",
+          action: "close",
+          status: "rejected",
+          negotiation: {
+            outcome: "rejected",
+            decision: "rejected",
+            appReason: "存在未保存修改且草稿暂存失败",
+            appCode: "DRAFT_SAVE_FAILED",
+            timeoutPhase: null,
+            usedLegacyFallback: false,
+            exitCode: null,
+            signal: null,
+          },
+          outputCid: null,
+          candidateOutputCid: null,
+          processExited: false,
+          historyState: "unchanged",
+          requestedAt: "2026-12-15T00:00:00.000Z",
+          updatedAt: "2026-12-15T00:00:01.000Z",
+          error: "存在未保存修改且草稿暂存失败",
+        });
+        panel = container.querySelector(
+          '[data-testid="session-close-result-panel"]',
+        )!;
+        expect(panel.getAttribute("role")).toBe("status");
+        expect(
+          panel.querySelector(".close-result-head .badge-warn")?.textContent,
+        ).toBe("应用拒绝退出");
+        expect(
+          panel.querySelector('[data-testid="close-fact-negotiation"]')
+            ?.textContent,
+        ).toContain("存在未保存修改且草稿暂存失败");
+        expect(
+          panel.querySelector('[data-testid="close-fact-app-code"]')
+            ?.textContent,
+        ).toBe("DRAFT_SAVE_FAILED");
+        expect(
+          panel.querySelector('[data-testid="close-fact-negotiation"]')
+            ?.textContent,
+        ).toContain("会话仍在运行，未丢失数据、未强杀");
+        expect(
+          panel.querySelector('[data-testid="close-fact-process"]')
+            ?.textContent,
+        ).toContain("进程仍在运行");
+
+        panel
+          .querySelector<HTMLButtonElement>(
+            '[data-testid="close-result-return-app-btn"]',
+          )!
+          .click();
+        expect(onFocusLiveView).toHaveBeenCalledTimes(1);
+        panel
+          .querySelector<HTMLButtonElement>(
+            '[data-testid="close-result-retry-close-btn"]',
+          )!
+          .click();
+        expect(onRequestClose).toHaveBeenCalledWith(
+          "sess-tc26",
+          "close",
+          expect.any(HTMLButtonElement),
+        );
+        panel
+          .querySelector<HTMLButtonElement>(
+            '[data-testid="close-result-force-kill-btn"]',
+          )!
+          .click();
+        expect(onRequestClose).toHaveBeenCalledWith(
+          "sess-tc26",
+          "kill",
+          expect.any(HTMLButtonElement),
+        );
+
+        // State 3A: timed_out (negotiation_response, recovered active, close + kill allowed)
+        onFocusLiveView.mockClear();
+        onRequestClose.mockClear();
+        onVerifyStatus.mockClear();
+        await renderOp(
+          {
+            operationId: "op-timeout-resp",
+            sessionId: "sess-tc26",
+            runId: "run-1",
+            action: "close",
+            status: "timed_out",
+            negotiation: {
+              outcome: "timed_out",
+              decision: "no_response",
+              appReason: null,
+              appCode: null,
+              timeoutPhase: "negotiation_response",
+              usedLegacyFallback: false,
+              exitCode: null,
+              signal: null,
+            },
+            outputCid: null,
+            candidateOutputCid: null,
+            processExited: false,
+            historyState: "unknown",
+            requestedAt: "2026-12-15T00:00:00.000Z",
+            updatedAt: "2026-12-15T00:00:05.000Z",
+            error: null,
+          },
+          "active",
+          ["close", "kill"],
+        );
+        panel = container.querySelector(
+          '[data-testid="session-close-result-panel"]',
+        )!;
+        expect(panel.getAttribute("role")).toBe("alert");
+        expect(
+          panel.querySelector(".close-result-head .badge-warn")?.textContent,
+        ).toBe("等待退出超时");
+        expect(
+          panel.querySelector('[data-testid="close-fact-negotiation"]')
+            ?.textContent,
+        ).toContain("未在宽限期内响应协商请求");
+        expect(
+          panel.querySelector('[data-testid="close-fact-negotiation"]')
+            ?.textContent,
+        ).toContain("未自动升级为强制终止");
+        panel
+          .querySelector<HTMLButtonElement>(
+            '[data-testid="close-result-verify-btn"]',
+          )!
+          .click();
+        expect(onVerifyStatus).toHaveBeenCalledTimes(1);
+        panel
+          .querySelector<HTMLButtonElement>(
+            '[data-testid="close-result-return-app-btn"]',
+          )!
+          .click();
+        expect(onFocusLiveView).toHaveBeenCalledTimes(1);
+        panel
+          .querySelector<HTMLButtonElement>(
+            '[data-testid="close-result-retry-close-btn"]',
+          )!
+          .click();
+        expect(onRequestClose).toHaveBeenCalledWith(
+          "sess-tc26",
+          "close",
+          expect.any(HTMLButtonElement),
+        );
+        panel
+          .querySelector<HTMLButtonElement>(
+            '[data-testid="close-result-force-kill-btn"]',
+          )!
+          .click();
+        expect(onRequestClose).toHaveBeenCalledWith(
+          "sess-tc26",
+          "kill",
+          expect.any(HTMLButtonElement),
+        );
+
+        // State 3B: timed_out (process_exit, closing, only kill allowed)
+        await renderOp(
+          {
+            operationId: "op-timeout-exit",
+            sessionId: "sess-tc26",
+            runId: "run-1",
+            action: "close",
+            status: "timed_out",
+            negotiation: {
+              outcome: "timed_out",
+              decision: "accepted",
+              appReason: null,
+              appCode: null,
+              timeoutPhase: "process_exit",
+              usedLegacyFallback: false,
+              exitCode: null,
+              signal: null,
+            },
+            outputCid: null,
+            candidateOutputCid: null,
+            processExited: false,
+            historyState: "unknown",
+            requestedAt: "2026-12-15T00:00:00.000Z",
+            updatedAt: "2026-12-15T00:00:08.000Z",
+            error: null,
+          },
+          "closing",
+          ["kill"],
+        );
+        panel = container.querySelector(
+          '[data-testid="session-close-result-panel"]',
+        )!;
+        expect(panel.getAttribute("role")).toBe("alert");
+        expect(
+          panel.querySelector('[data-testid="close-fact-negotiation"]')
+            ?.textContent,
+        ).toContain("已接受关闭，但进程未在宽限期内退出");
+        expect(
+          panel.querySelector('[data-testid="close-result-verify-btn"]'),
+        ).toBeTruthy();
+        expect(
+          panel.querySelector('[data-testid="close-result-force-kill-btn"]'),
+        ).toBeTruthy();
+        expect(
+          panel.querySelector('[data-testid="close-result-return-app-btn"]'),
+        ).toBeNull();
+        expect(
+          panel.querySelector('[data-testid="close-result-retry-close-btn"]'),
+        ).toBeNull();
+
+        // State 4: exited_abnormally
+        await renderOp(
+          {
+            operationId: "op-abnormal",
+            sessionId: "sess-tc26",
+            runId: "run-1",
+            action: "close",
+            status: "failed",
+            negotiation: {
+              outcome: "exited_abnormally",
+              decision: "accepted",
+              appReason: null,
+              appCode: null,
+              timeoutPhase: null,
+              usedLegacyFallback: false,
+              exitCode: 137,
+              signal: "SIGABRT",
+            },
+            outputCid: null,
+            candidateOutputCid: null,
+            processExited: true,
+            historyState: "committed",
+            requestedAt: "2026-12-15T00:00:00.000Z",
+            updatedAt: "2026-12-15T00:00:02.000Z",
+            error: "Process terminated abnormally",
+          },
+          "crashed",
+          [],
+        );
+        panel = container.querySelector(
+          '[data-testid="session-close-result-panel"]',
+        )!;
+        expect(panel.getAttribute("role")).toBe("alert");
+        expect(
+          panel.querySelector(".close-result-head .badge-danger")?.textContent,
+        ).toBe("进程异常退出");
+        expect(
+          panel.querySelector('[data-testid="close-fact-negotiation"]')
+            ?.textContent,
+        ).toContain("exit=137");
+        expect(
+          panel.querySelector('[data-testid="close-fact-negotiation"]')
+            ?.textContent,
+        ).toContain("signal=SIGABRT");
+        expect(
+          panel.querySelector('[data-testid="close-fact-process"]')
+            ?.textContent,
+        ).toContain("进程异常终止");
+        panel
+          .querySelector<HTMLButtonElement>(
+            '[data-testid="close-result-logs-btn"]',
+          )!
+          .click();
+        expect(onOpenLogs).toHaveBeenCalledWith("run-1");
+      } finally {
+        await act(async () => {
+          root.unmount();
+          await flush();
+        });
+        container.remove();
+      }
+    });
+
+    it("enforces narrow-viewport (<=480px) wrapping & container constraints for 1024-char appReason and long CID (TC-28)", async () => {
+      const stylePath = resolve(process.cwd(), "src/web/style.css");
+      const css = readFileSync(stylePath, "utf-8");
+      expect(css).toContain("max-height: calc(100vh - 32px);");
+      expect(css).toContain("overflow-y: auto;");
+      expect(css).toContain("min-height: 32px;");
+      expect(css).toMatch(/\.close-modal-actions[\s\S]*?flex-wrap:\s*wrap;/);
+      expect(css).toMatch(
+        /\.close-result-fact-detail[\s\S]*?overflow-wrap:\s*anywhere;[\s\S]*?word-break:\s*break-word;/,
+      );
+
+      const longReason = "A".repeat(1024);
+      const longCid =
+        "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi";
+      const entry = makeUs07RunEntry({
+        key: "run:tc28-narrow",
+        runId: "run-narrow",
+        sessionId: "sess-narrow",
+        appTitle: "窄屏折行测试",
+      });
+      const container = document.createElement("div");
+      document.body.appendChild(container);
+      const root = createRoot(container);
+      try {
+        await act(async () => {
+          root.render(
+            createElement(SessionInspector, {
+              entry,
+              detail: null,
+              detailLoading: false,
+              detailError: null,
+              busy: false,
+              isNarrow: true,
+              lastCloseOp: {
+                operationId: "op-long-reason",
+                sessionId: "sess-narrow",
+                runId: "run-narrow",
+                action: "close",
+                status: "rejected",
+                negotiation: {
+                  outcome: "rejected",
+                  decision: "rejected",
+                  appReason: longReason,
+                  appCode: "LONG_REASON_CODE",
+                  timeoutPhase: null,
+                  usedLegacyFallback: false,
+                  exitCode: null,
+                  signal: null,
+                },
+                outputCid: longCid,
+                candidateOutputCid: null,
+                processExited: false,
+                historyState: "unchanged",
+                requestedAt: "2026-12-15T00:00:00.000Z",
+                updatedAt: "2026-12-15T00:00:01.000Z",
+                error: longReason,
+              },
+              onRetryDetail: vi.fn(),
+              onOpenLogs: vi.fn(),
+              onRequestClose: vi.fn(),
+              onFocusLiveView: vi.fn(),
+            }),
+          );
+          await flush();
+        });
+        const negRow = container.querySelector(
+          '[data-testid="close-fact-negotiation"]',
+        )!;
+        expect(negRow.textContent).toContain(longReason);
+        expect(negRow.querySelector(".close-result-fact-detail")).toBeTruthy();
+      } finally {
+        await act(async () => {
+          root.unmount();
+          await flush();
         });
         container.remove();
       }

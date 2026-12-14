@@ -588,6 +588,9 @@ export function SessionsView({
               onToggleEmbedExpanded={() => {
                 setEmbedExpanded((prev) => !prev);
               }}
+              onFocusLiveView={() => {
+                setEmbedExpanded(true);
+              }}
               liveSessionSnapshot={liveSnapshot}
               onLiveSessionSnapshot={setLiveSnapshot}
             />

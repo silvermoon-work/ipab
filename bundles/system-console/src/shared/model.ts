@@ -198,13 +198,21 @@ export interface RunsResponse {
 }
 
 export type ConsoleCloseAction =
-  | "save"
-  | "discard"
-  | "close"
-  | "cleanup"
-  | "kill"
-  | "remove"
-  | "remove-with-output";
+  "close" | "cleanup" | "kill" | "remove" | "remove-with-output";
+
+export type ShutdownNegotiationOutcome =
+  "exited_gracefully" | "rejected" | "timed_out" | "exited_abnormally";
+
+export interface ShutdownNegotiationDetail {
+  readonly outcome: ShutdownNegotiationOutcome;
+  readonly decision: "accepted" | "rejected" | "unhandled" | "no_response";
+  readonly appReason: string | null;
+  readonly appCode: string | null;
+  readonly timeoutPhase: "negotiation_response" | "process_exit" | null;
+  readonly usedLegacyFallback: boolean;
+  readonly exitCode: number | null;
+  readonly signal: string | null;
+}
 
 export type OutputCleanupStatus =
   "not-requested" | "deleted" | "missing" | "modified" | "protected" | "failed";
@@ -490,9 +498,11 @@ export interface CloseOperationResponse {
   readonly sessionId: string;
   readonly runId: string | null;
   readonly action: ConsoleCloseAction;
-  readonly status: "closing" | "completed" | "failed" | "uncertain";
-  readonly saveRequested: boolean;
-  readonly savedConfirmed: boolean;
+  readonly status:
+    "closing" | "completed" | "rejected" | "timed_out" | "failed" | "uncertain";
+  readonly negotiation?: ShutdownNegotiationDetail | null;
+  readonly saveRequested?: boolean;
+  readonly savedConfirmed?: boolean;
   readonly outputCid: string | null;
   readonly candidateOutputCid: string | null;
   readonly processExited: boolean;

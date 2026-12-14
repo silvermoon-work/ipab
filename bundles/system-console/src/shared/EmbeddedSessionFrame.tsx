@@ -60,9 +60,6 @@ export interface EmbeddedSessionFrameProps {
   readonly controlParams?: EmbedControlParamsInput;
   readonly limits?: Partial<EmbedLimitsConfig>;
   readonly initialOpenMetadata?: EmbeddedSessionOpenMetadata | null;
-  readonly confirmCloseRequested?: boolean;
-  readonly onCancelCloseConfirm?: () => void;
-  readonly onDirtyChange?: (isDirtyEphemeralOpen: boolean) => void;
   readonly onReady?: (event: EmbeddedSessionReadyEvent) => void;
   readonly onStatusChanged?: (snapshot: EmbedSessionSnapshot) => void;
   readonly onSnapshot?: (snapshot: EmbedSessionSnapshot) => void;
@@ -152,18 +149,15 @@ function formatCrashReason(
   return parts.join(" · ");
 }
 
-function formatDirtyCloseError(
+function formatDetachError(
   dirtyPolicy: EmbedDetachDirtyPolicy,
   cause: unknown,
 ): string {
   const detail = errorText(cause);
-  if (dirtyPolicy === "save") {
-    return `保存并关闭失败：${detail}。请重试保存，或选择丢弃修改 / 保留在后台。`;
+  if (dirtyPolicy === "keep-detached") {
+    return `保留在后台失败：${detail}。请重试。`;
   }
-  if (dirtyPolicy === "discard") {
-    return `丢弃修改并关闭失败：${detail}。请重试，或选择保留在后台。`;
-  }
-  return `保留在后台失败：${detail}。请重试。`;
+  return `关闭临时会话失败：${detail}。请重试，或选择保留在后台。`;
 }
 
 export function EmbeddedSessionFrame({
@@ -173,9 +167,6 @@ export function EmbeddedSessionFrame({
   controlParams,
   limits,
   initialOpenMetadata = null,
-  confirmCloseRequested = false,
-  onCancelCloseConfirm,
-  onDirtyChange,
   onReady,
   onStatusChanged,
   onSnapshot,
@@ -199,11 +190,13 @@ export function EmbeddedSessionFrame({
   const [liveSnapshot, setLiveSnapshot] = useState<EmbedSessionSnapshot | null>(
     null,
   );
-  const [showDirtyConfirm, setShowDirtyConfirm] = useState(false);
   const [closingBusy, setClosingBusy] = useState(false);
   const [closingPolicy, setClosingPolicy] =
     useState<EmbedDetachDirtyPolicy | null>(null);
   const [closeError, setCloseError] = useState<string | null>(null);
+  const [keptDetachedNotice, setKeptDetachedNotice] = useState<{
+    readonly reason: string | null;
+  } | null>(null);
   const [bridgeNotice, setBridgeNotice] = useState<string | null>(null);
   const [copyFeedback, setCopyFeedback] = useState<"idle" | "copied" | "error">(
     "idle",
@@ -229,8 +222,6 @@ export function EmbeddedSessionFrame({
   onStatusChangedRef.current = onStatusChanged;
   const onSnapshotRef = useRef(onSnapshot);
   onSnapshotRef.current = onSnapshot;
-  const onDirtyChangeRef = useRef(onDirtyChange);
-  onDirtyChangeRef.current = onDirtyChange;
 
   const effectiveControlParams = useMemo<EmbedControlParamsInput>(
     () => ({
@@ -298,10 +289,10 @@ export function EmbeddedSessionFrame({
 
     setOpened(null);
     setLiveSnapshot(null);
-    setShowDirtyConfirm(false);
     setClosingBusy(false);
     setClosingPolicy(null);
     setCloseError(null);
+    setKeptDetachedNotice(null);
     setBridgeNotice(null);
     setCopyFeedback("idle");
     setFrameState({ phase: "opening", generation: gen });
@@ -470,19 +461,6 @@ export function EmbeddedSessionFrame({
   }, [liveSnapshot, initialOpenMetadata]);
 
   const activeHandle: EmbedSessionHandle | null = opened?.handle ?? null;
-  const isDirtyEphemeralOpen =
-    activeHandle !== null &&
-    activeHandle.attachMode === "ephemeral_spawn" &&
-    effectiveOpenMeta !== null &&
-    effectiveOpenMeta.supportsOpenSave &&
-    effectiveOpenMeta.dirty;
-
-  useEffect(() => {
-    onDirtyChangeRef.current?.(isDirtyEphemeralOpen);
-  }, [isDirtyEphemeralOpen]);
-
-  const dirtyBarVisible =
-    isDirtyEphemeralOpen && (showDirtyConfirm || confirmCloseRequested);
 
   const safeWebUrl = useMemo(() => {
     if (
@@ -516,52 +494,72 @@ export function EmbeddedSessionFrame({
   }, [safeWebUrl]);
 
   const executeClose = useCallback(
-    async (dirtyPolicy?: EmbedDetachDirtyPolicy) => {
+    async (explicitPolicy?: EmbedDetachDirtyPolicy) => {
       if (closingBusyRef.current) return;
+      const handle = activeHandleRef.current;
+      if (!handle || detachedEmbedIdsRef.current.has(handle.embedId)) {
+        bridgeRef.current?.dispose();
+        bridgeRef.current = null;
+        onCloseRequest?.();
+        return;
+      }
+
       const gen = openGenRef.current;
+      const isEphemeral = handle.attachMode === "ephemeral_spawn";
+      const effectivePolicy: EmbedDetachDirtyPolicy | undefined =
+        explicitPolicy ?? (isEphemeral ? "negotiate-close" : undefined);
+
       closingBusyRef.current = true;
       setClosingBusy(true);
-      setClosingPolicy(dirtyPolicy ?? null);
+      setClosingPolicy(effectivePolicy ?? null);
       setCloseError(null);
 
-      const handle = activeHandleRef.current;
-      if (dirtyPolicy !== undefined) {
-        if (handle && !detachedEmbedIdsRef.current.has(handle.embedId)) {
-          try {
-            await client.embedDetach({
-              embedId: handle.embedId,
-              dirtyPolicy,
-              graceMs: 0,
-            });
-          } catch (cause: unknown) {
-            if (!mountedRef.current || gen !== openGenRef.current) {
-              return;
-            }
-            closingBusyRef.current = false;
-            setCloseError(formatDirtyCloseError(dirtyPolicy, cause));
-            setShowDirtyConfirm(true);
-            setClosingPolicy(null);
-            setClosingBusy(false);
+      if (effectivePolicy !== undefined) {
+        let detachResult;
+        try {
+          detachResult = await client.embedDetach({
+            embedId: handle.embedId,
+            dirtyPolicy: effectivePolicy,
+            graceMs: 0,
+          });
+        } catch (cause: unknown) {
+          if (!mountedRef.current || gen !== openGenRef.current) {
             return;
           }
-          detachedEmbedIdsRef.current.add(handle.embedId);
-          if (activeHandleRef.current?.embedId === handle.embedId) {
-            activeHandleRef.current = null;
-          }
+          closingBusyRef.current = false;
+          setCloseError(formatDetachError(effectivePolicy, cause));
+          setClosingPolicy(null);
+          setClosingBusy(false);
+          return;
+        }
+        detachedEmbedIdsRef.current.add(handle.embedId);
+        if (activeHandleRef.current?.embedId === handle.embedId) {
+          activeHandleRef.current = null;
         }
         bridgeRef.current?.dispose();
         bridgeRef.current = null;
-      } else {
-        bridgeRef.current?.dispose();
-        bridgeRef.current = null;
-        if (handle) {
-          await detachOnce(handle.embedId);
+
+        if (!mountedRef.current || gen !== openGenRef.current) return;
+        closingBusyRef.current = false;
+        setClosingPolicy(null);
+        setClosingBusy(false);
+
+        if (detachResult.outcome.kind === "kept-dirty-detached") {
+          setKeptDetachedNotice({
+            reason: detachResult.outcome.reason ?? null,
+          });
+          return;
         }
+        onCloseRequest?.();
+        return;
       }
+
+      bridgeRef.current?.dispose();
+      bridgeRef.current = null;
+      await detachOnce(handle.embedId);
 
       if (!mountedRef.current || gen !== openGenRef.current) return;
       closingBusyRef.current = false;
-      setShowDirtyConfirm(false);
       setClosingPolicy(null);
       setClosingBusy(false);
       onCloseRequest?.();
@@ -570,21 +568,8 @@ export function EmbeddedSessionFrame({
   );
 
   const handleCloseClick = useCallback(() => {
-    if (isDirtyEphemeralOpen) {
-      if (!dirtyBarVisible) {
-        setCloseError(null);
-      }
-      setShowDirtyConfirm(true);
-      return;
-    }
     void executeClose();
-  }, [dirtyBarVisible, isDirtyEphemeralOpen, executeClose]);
-
-  const handleCancelDirtyConfirm = useCallback(() => {
-    setCloseError(null);
-    setShowDirtyConfirm(false);
-    onCancelCloseConfirm?.();
-  }, [onCancelCloseConfirm]);
+  }, [executeClose]);
 
   const activeMcpHandle =
     opened?.handle.uiKind === "mcp-app" &&
@@ -957,6 +942,20 @@ export function EmbeddedSessionFrame({
               独立窗口打开
             </a>
           )}
+          {activeHandle?.attachMode === "ephemeral_spawn" &&
+            !keptDetachedNotice && (
+              <button
+                type="button"
+                className="btn btn-ghost btn-sm"
+                aria-label="在后台保持运行（分离）"
+                title="在后台保持运行（分离）"
+                data-testid="embed-keep-background-btn"
+                disabled={closingBusy}
+                onClick={() => void executeClose("keep-detached")}
+              >
+                {closingPolicy === "keep-detached" ? "正在分离…" : "保留在后台"}
+              </button>
+            )}
           {onCloseRequest && (
             <button
               type="button"
@@ -972,64 +971,45 @@ export function EmbeddedSessionFrame({
         </div>
       </header>
 
-      {dirtyBarVisible && (
+      {keptDetachedNotice && (
         <div
-          className="embed-dirty-bar"
-          role="region"
-          aria-label="未保存修改确认"
-          data-testid="embed-dirty-confirm"
+          className="embed-detached-notice"
+          role="status"
+          data-testid="embed-kept-detached-notice"
         >
-          <span className="embed-dirty-text">
-            {closingPolicy === "save"
-              ? "正在保存修改并关闭临时会话…"
-              : closingBusy
-                ? "正在关闭临时会话…"
-                : "当前临时会话包含未保存修改，关闭前请选择处理方式："}
-          </span>
-          <div className="row-actions">
-            <button
-              type="button"
-              className="btn btn-primary btn-sm"
-              disabled={closingBusy}
-              onClick={() => void executeClose("save")}
-            >
-              {closingPolicy === "save" ? "正在保存…" : "保存并关闭"}
-            </button>
-            <button
-              type="button"
-              className="btn btn-danger btn-sm"
-              disabled={closingBusy}
-              onClick={() => void executeClose("discard")}
-            >
-              {closingPolicy === "discard" ? "正在关闭…" : "丢弃修改并关闭"}
-            </button>
-            <button
-              type="button"
-              className="btn btn-ghost btn-sm"
-              disabled={closingBusy}
-              onClick={() => void executeClose("keep-detached")}
-            >
-              {closingPolicy === "keep-detached" ? "正在保留…" : "保留在后台"}
-            </button>
-            <button
-              type="button"
-              className="btn btn-ghost btn-sm"
-              disabled={closingBusy}
-              onClick={handleCancelDirtyConfirm}
-            >
-              取消
-            </button>
+          <div className="embed-detached-notice-body">
+            <strong>会话已转为后台运行</strong>
+            {keptDetachedNotice.reason && (
+              <p className="embed-detached-notice-reason">
+                应用拒绝退出：{keptDetachedNotice.reason}
+              </p>
+            )}
+            <p className="embed-detached-notice-hint">
+              会话已转为后台运行，可在会话列表中继续处理。
+            </p>
           </div>
-          {closeError && (
-            <div
-              className="alert-banner"
-              role="alert"
-              data-testid="embed-dirty-error"
-              style={{ flexBasis: "100%" }}
+          {onCloseRequest && (
+            <button
+              type="button"
+              className="btn btn-ghost btn-sm"
+              data-testid="embed-kept-detached-dismiss"
+              onClick={() => {
+                onCloseRequest();
+              }}
             >
-              {closeError}
-            </div>
+              关闭面板
+            </button>
           )}
+        </div>
+      )}
+
+      {closeError && (
+        <div
+          className="alert-banner embed-close-error"
+          role="alert"
+          data-testid="embed-close-error"
+        >
+          <span>{closeError}</span>
         </div>
       )}
 

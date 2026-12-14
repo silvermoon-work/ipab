@@ -1747,6 +1747,8 @@ tr[tabindex="0"]:focus-visible {
 .op-detail {
   margin: 6px 0 0;
   font-size: 12px;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 .table-wrap {
@@ -1865,12 +1867,10 @@ tr[tabindex="0"]:focus-visible {
   font-size: 13px;
   line-height: 1.5;
   overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
-.close-modal-dirty-note {
-  font-size: 12px;
-}
-
+.close-modal-danger-banner,
 .close-modal-guard,
 .close-modal-commit-error {
   display: flex;
@@ -1890,6 +1890,7 @@ tr[tabindex="0"]:focus-visible {
   margin: 0;
   line-height: 1.45;
   overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 .close-modal-refs {
@@ -1915,6 +1916,11 @@ tr[tabindex="0"]:focus-visible {
   margin-top: 4px;
   justify-content: flex-end;
   flex-wrap: wrap;
+}
+
+.close-modal-actions .btn,
+.close-result-actions .btn {
+  min-height: 32px;
 }
 
 /* Embedded App Session Rendering */
@@ -2012,21 +2018,43 @@ tr[tabindex="0"]:focus-visible {
   flex-wrap: wrap;
 }
 
-.embed-dirty-bar {
+.embed-detached-notice {
   display: flex;
-  align-items: center;
+  align-items: flex-start;
   justify-content: space-between;
-  gap: 8px;
+  gap: 10px;
   flex-wrap: wrap;
-  padding: 8px 12px;
+  padding: 10px 12px;
   background: var(--warn-bg);
   border-bottom: 1px solid var(--warn);
   color: var(--ink);
   font-size: 12px;
+  min-width: 0;
 }
 
-.embed-dirty-text {
-  font-weight: 500;
+.embed-detached-notice-body {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  flex: 1 1 200px;
+}
+
+.embed-detached-notice-reason,
+.embed-detached-notice-hint {
+  margin: 0;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.embed-close-error {
+  margin: 0;
+  border-radius: 0;
+  border-left: 0;
+  border-right: 0;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 .embed-inline-notice {
@@ -2552,10 +2580,34 @@ tr[tabindex="0"]:focus-visible {
   gap: 4px;
   font-size: 12px;
   min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.close-result-fact-badges {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .close-result-fact-detail {
   line-height: 1.45;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  max-width: 100%;
+}
+
+.close-result-output-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  min-width: 0;
+  max-width: 100%;
   overflow-wrap: anywhere;
   word-break: break-word;
 }

@@ -1107,4 +1107,288 @@ describe("MCP Console viewport bootstrap (mock)", { tags: ["mock"] }, () => {
       host.remove();
     }
   });
+
+  it("renders identical OS-level close confirmation and four-state negotiation results in MCP Apps View (TC-28)", async () => {
+    const { createElement } = await import("react");
+    const { createRoot } = await import("react-dom/client");
+    const { ConsoleApp } = await import("../src/shared/ConsoleApp.js");
+    const { createMcpConsoleClient } = await import("../src/web/mcp-view.js");
+
+    const callTool = vi.fn((name: string, args: Record<string, unknown>) => {
+      if (name === "console_swarms") {
+        return Promise.resolve({
+          content: [],
+          structuredContent: {
+            snapshotVersion: 1,
+            sampledAt: "2026-12-15T00:00:00.000Z",
+            observedAt: "2026-12-15T00:00:00.000Z",
+            items: [],
+            defaultResolution: {
+              status: "unset",
+              source: "none",
+              rawValue: null,
+              identityKey: "local:builtin",
+              reason: "unset",
+            },
+          },
+        });
+      }
+      if (name === "console_profile") {
+        return Promise.resolve({
+          content: [],
+          structuredContent: {
+            snapshotVersion: 1,
+            sampledAt: "2026-12-15T00:00:00.000Z",
+            displayName: "Tester",
+          },
+        });
+      }
+      if (name === "console_runs") {
+        return Promise.resolve({
+          content: [],
+          structuredContent: {
+            snapshotVersion: 1,
+            sampledAt: "2026-12-15T00:00:00.000Z",
+            scope: "all",
+            items: [
+              {
+                key: "run:mcp-neg",
+                runId: "run-mcp-neg",
+                sessionId: "sess-mcp-neg",
+                origin: "open",
+                appCid: "bafyapp",
+                appTitle: "Open Note",
+                inputCid: "bafyin",
+                outputCid: null,
+                candidateOutputCid: null,
+                phase: "running",
+                sessionStatus: "active",
+                readOnly: false,
+                startedAt: "2026-12-15T00:00:00.000Z",
+                endedAt: null,
+                revision: 2,
+                dirty: true,
+                submitted: false,
+                changedFromInput: true,
+                checkpointsCount: 0,
+                metadataSource: "sdk-report",
+                metadataObservedAt: "2026-12-15T00:00:00.000Z",
+                webUrl: null,
+                viewUri: null,
+                pid: 888,
+                processAlive: true,
+                historyEnabled: true,
+                logState: "enabled",
+                retentionState: "active-execution",
+                error: null,
+              },
+            ],
+            nextCursor: null,
+          },
+        });
+      }
+      if (name === "console_session") {
+        return Promise.resolve({
+          content: [],
+          structuredContent: {
+            snapshotVersion: 2,
+            sampledAt: "2026-12-15T00:00:00.000Z",
+            session: {
+              sessionId: "sess-mcp-neg",
+              targetKind: "session",
+              mode: "open",
+              origin: "daemon",
+              status: "active",
+              runId: "run-mcp-neg",
+              appCid: "bafyapp",
+              bundleCid: null,
+              readOnly: false,
+              webUrl: null,
+              viewUri: null,
+              pid: 888,
+              processAlive: true,
+              revision: 2,
+              checkpoints: [],
+              attachedViewports: [],
+              metadataSource: "sdk-report",
+              sdkMetadata: null,
+              candidateOutputCid: null,
+              controlVersion: "cv-mcp-neg",
+              isSelf: false,
+              allowedCloseActions: [
+                {
+                  action: "close",
+                  label: "Close session",
+                  consequence: "Negotiate graceful shutdown.",
+                },
+                {
+                  action: "kill",
+                  label: "Force Kill",
+                  consequence: "Forcefully terminate.",
+                },
+              ],
+            },
+            recentOperations: [],
+          },
+        });
+      }
+      if (name === "console_close_preview") {
+        return Promise.resolve({
+          content: [],
+          structuredContent: {
+            ticket: `ticket-${String(args["action"])}`,
+            expiresAt: "2026-12-15T00:01:00.000Z",
+            controlVersion: "cv-mcp-neg",
+            target: {
+              sessionId: "sess-mcp-neg",
+              runId: "run-mcp-neg",
+              appCid: "bafyapp",
+              origin: "daemon",
+              mode: "open",
+              status: "active",
+              readOnly: false,
+              pid: 888,
+              processAlive: true,
+              revision: 2,
+              dirty: true,
+              submitted: false,
+              isSelf: false,
+            },
+            allowedActions: [
+              {
+                action: "close",
+                label: "Close session",
+                consequence: "Negotiate graceful shutdown.",
+              },
+              {
+                action: "kill",
+                label: "Force Kill",
+                consequence: "Forcefully terminate.",
+              },
+            ],
+            warnings: [],
+          },
+        });
+      }
+      if (name === "console_close_commit") {
+        return Promise.resolve({
+          content: [],
+          structuredContent: {
+            operationId: "op-mcp-rejected",
+            sessionId: "sess-mcp-neg",
+            runId: "run-mcp-neg",
+            action: "close",
+            status: "rejected",
+            negotiation: {
+              outcome: "rejected",
+              decision: "rejected",
+              appReason: "MCP View 内嵌编辑暂不可关闭",
+              appCode: "UNSAVED_CHANGES",
+              timeoutPhase: null,
+              usedLegacyFallback: false,
+              exitCode: null,
+              signal: null,
+            },
+            outputCid: null,
+            candidateOutputCid: null,
+            processExited: false,
+            historyState: "unchanged",
+            requestedAt: "2026-12-15T00:00:01.000Z",
+            updatedAt: "2026-12-15T00:00:02.000Z",
+            error: "MCP View 内嵌编辑暂不可关闭",
+          },
+        });
+      }
+      return Promise.resolve({ content: [], structuredContent: {} });
+    });
+
+    const client = createMcpConsoleClient(callTool);
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    const root = createRoot(host);
+    try {
+      await act(async () => {
+        root.render(
+          createElement(ConsoleApp, {
+            initial: {
+              config: {
+                schemaVersion: 1,
+                title: "IPAB System Console",
+                defaultTab: "runs",
+              },
+              overview: null,
+              error: null,
+            },
+            client,
+            pollIntervalMs: 60_000,
+          }),
+        );
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      await vi.waitFor(() => {
+        expect(
+          host.querySelector('[data-session-key="run:mcp-neg"]'),
+        ).toBeTruthy();
+      });
+      await act(async () => {
+        host
+          .querySelector<HTMLButtonElement>('[data-session-key="run:mcp-neg"]')!
+          .click();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      await act(async () => {
+        host
+          .querySelector<HTMLButtonElement>(
+            '[data-testid="session-close-trigger"]',
+          )!
+          .click();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(host.querySelector("#close-confirm-title")?.textContent).toBe(
+        "确认：关闭会话（协商退出）",
+      );
+      expect(
+        host.querySelector('[data-testid="close-dirty-three-way"]'),
+      ).toBeNull();
+
+      await act(async () => {
+        host
+          .querySelector<HTMLButtonElement>(
+            '[data-testid="close-confirm-submit"]',
+          )!
+          .click();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(callTool).toHaveBeenCalledWith("console_close_preview", {
+        sessionId: "sess-mcp-neg",
+        action: "close",
+      });
+      const panel = host.querySelector(
+        '[data-testid="session-close-result-panel"]',
+      )!;
+      expect(panel.getAttribute("role")).toBe("status");
+      expect(
+        panel.querySelector('[data-testid="close-fact-negotiation"]')
+          ?.textContent,
+      ).toContain("MCP View 内嵌编辑暂不可关闭");
+      expect(
+        panel.querySelector('[data-testid="close-result-retry-close-btn"]'),
+      ).toBeTruthy();
+      expect(
+        panel.querySelector('[data-testid="close-result-force-kill-btn"]'),
+      ).toBeTruthy();
+    } finally {
+      await act(async () => {
+        root.unmount();
+        await Promise.resolve();
+      });
+      host.remove();
+    }
+  });
 });

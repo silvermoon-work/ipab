@@ -56,6 +56,7 @@ export interface ConsoleAppProps {
 function closeOpBadgeTone(status: CloseOperationResponse["status"]): string {
   if (status === "completed") return "badge badge-ok";
   if (status === "failed") return "badge badge-danger";
+  if (status === "closing") return "badge badge-info";
   return "badge badge-warn";
 }
 
@@ -586,8 +587,7 @@ function ConsoleAppInner({
           runId: currentPreview.data.target.runId,
           action: targetAction,
           status: "uncertain",
-          saveRequested: targetAction === "save",
-          savedConfirmed: false,
+          negotiation: null,
           outputCid: null,
           candidateOutputCid: null,
           processExited: false,
@@ -753,10 +753,22 @@ function ConsoleAppInner({
               </button>
             </div>
             <p className="op-detail">
-              saveRequested={String(lastCloseOp.saveRequested)} ·
-              savedConfirmed=
-              {String(lastCloseOp.savedConfirmed)} · processExited=
-              {String(lastCloseOp.processExited)} · history=
+              {lastCloseOp.negotiation
+                ? `outcome=${lastCloseOp.negotiation.outcome}${
+                    lastCloseOp.negotiation.timeoutPhase
+                      ? ` · timeoutPhase=${lastCloseOp.negotiation.timeoutPhase}`
+                      : ""
+                  }${
+                    lastCloseOp.negotiation.appCode
+                      ? ` · appCode=${lastCloseOp.negotiation.appCode}`
+                      : ""
+                  }${
+                    lastCloseOp.negotiation.appReason
+                      ? ` · appReason=${lastCloseOp.negotiation.appReason}`
+                      : ""
+                  } · `
+                : ""}
+              processExited={String(lastCloseOp.processExited)} · history=
               {lastCloseOp.historyState}
               {lastCloseOp.outputCid
                 ? ` · output=${shortCid(lastCloseOp.outputCid)}`

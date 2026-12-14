@@ -304,6 +304,8 @@ body {
   border-radius: 4px;
   font-size: 12px;
   font-weight: 600;
+  line-height: 1.3;
+  align-self: center;
 }
 
 .badge-ok {
@@ -331,6 +333,7 @@ body {
 .segmented {
   display: flex;
   flex-wrap: wrap;
+  align-items: center;
   gap: 6px;
 }
 
@@ -1644,24 +1647,10 @@ tr[tabindex="0"]:focus-visible {
 }
 
 .sessions-toolbar {
-  padding: 12px 14px;
+  padding: 8px 12px;
   border-bottom: 1px solid var(--border);
   background: var(--surface);
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
   min-width: 0;
-}
-
-.sessions-toolbar-top {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  min-width: 0;
-}
-
-.sessions-sample-note {
-  font-size: 12px;
 }
 
 .sessions-toolbar-controls {
@@ -1856,6 +1845,14 @@ tr[tabindex="0"]:focus-visible {
 
 .sessions-history-bar {
   margin-top: 10px;
+}
+
+.sessions-status-footer {
+  margin-top: 10px;
+  padding: 6px 4px 2px;
+  border-top: 1px solid var(--border);
+  font-size: 11px;
+  line-height: 1.4;
 }
 
 .sessions-inspector-panel {

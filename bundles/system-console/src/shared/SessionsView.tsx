@@ -241,20 +241,6 @@ export function SessionsView({
       data-testid="sessions-view"
     >
       <header className="sessions-toolbar">
-        <div className="sessions-toolbar-top">
-          <div className="badge-row">
-            <h2>Sessions</h2>
-            <span className="badge global-scope-badge">本机全部空间</span>
-            <span className="muted sessions-sample-note">
-              计数口径：已载入样本
-              {historyLimited ? "（历史受限）" : ""}
-            </span>
-          </div>
-          <p className="scope-note">
-            汇总本机全部空间的运行与历史记录，不受顶栏当前浏览 Swarm 过滤。
-          </p>
-        </div>
-
         <div className="sessions-toolbar-controls">
           <div
             className="segmented sessions-scope-tabs"
@@ -514,6 +500,14 @@ export function SessionsView({
                   )}
                 </div>
               )}
+
+              <footer
+                className="sessions-status-footer muted"
+                data-testid="sessions-status-footer"
+              >
+                本机全部空间 · 计数为已载入样本
+                {historyLimited ? "（历史受限）" : ""}
+              </footer>
             </div>
           )}
 

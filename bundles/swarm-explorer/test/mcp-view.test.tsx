@@ -4,6 +4,7 @@ import { createRoot } from "react-dom/client";
 import type * as ReactDom from "react-dom/client";
 import {
   connectMcpAppView,
+  type McpAppToolCallResult,
   type McpAppViewClient,
 } from "@ipab/mcp-apps-sdk/view";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -30,7 +31,7 @@ beforeEach(() => {
   vi.clearAllMocks();
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   document.body.innerHTML = '<div id="explorer"></div>';
-  callTool.mockResolvedValue({ structuredContent: { snapshot } });
+  callTool.mockResolvedValue({ content: [], structuredContent: { snapshot } });
   updateModelContext.mockResolvedValue(undefined);
   scheduleModelContext.mockResolvedValue(undefined);
   clientClosed = false;
@@ -94,6 +95,7 @@ describe("MCP Explorer viewport", { tags: ["mock"] }, () => {
       schemaCid: cid,
     };
     callTool.mockResolvedValueOnce({
+      content: [],
       structuredContent: { result: inspection },
     });
     expect((await api.inspect("notes/field", signal)).cid).toBe(cid);
@@ -103,22 +105,29 @@ describe("MCP Explorer viewport", { tags: ["mock"] }, () => {
     );
     expect(typeof callTool.mock.lastCall?.[1]?.requestId).toBe("string");
     callTool.mockResolvedValueOnce({
+      content: [],
       structuredContent: { result: { stateCid: other, owner: "owner" } },
     });
     expect((await api.check(signal)).stateCid).toBe(other);
     callTool.mockResolvedValueOnce({
+      content: [],
       structuredContent: { result: JSON.stringify(snapshot) },
     });
     expect((await api.state!(signal)).cid).toBe(cid);
     callTool.mockResolvedValueOnce({
+      content: [],
       structuredContent: { result: JSON.stringify(snapshot) },
     });
     expect((await api.view(cid, signal)).cid).toBe(cid);
     callTool.mockResolvedValueOnce({
+      content: [],
       structuredContent: { result: { cid, path: "", entries: [] } },
     });
     expect((await api.list!("", signal)).entries).toEqual([]);
-    callTool.mockResolvedValueOnce({ structuredContent: { result: "{}" } });
+    callTool.mockResolvedValueOnce({
+      content: [],
+      structuredContent: { result: "{}" },
+    });
     expect(await api.hub!({ operation: "state" }, signal)).toBe("{}");
     const callbacks = vi.mocked(connectMcpAppView).mock.lastCall![0];
     await update(() => {
@@ -126,6 +135,7 @@ describe("MCP Explorer viewport", { tags: ["mock"] }, () => {
       callbacks.onHostContextChanged!({});
       callbacks.onToolResult!({});
       callbacks.onToolResult!({
+        content: [],
         structuredContent: { snapshot: { ...snapshot, cid: other } },
       });
     });
@@ -148,13 +158,13 @@ describe("MCP Explorer viewport", { tags: ["mock"] }, () => {
     await expect(api.inspect("notes/field", signal)).rejects.toThrow(
       "Content is unavailable",
     );
-    callTool.mockResolvedValueOnce({ isError: true });
+    callTool.mockResolvedValueOnce({ content: [], isError: true });
     await expect(api.inspect("notes/field", signal)).rejects.toThrow(
       "Explorer action failed",
     );
     const aborted = AbortSignal.abort();
     await expect(api.inspect("notes/field", aborted)).rejects.toThrow();
-    let finish!: (value: { structuredContent: { result: string } }) => void;
+    let finish!: (value: McpAppToolCallResult) => void;
     callTool.mockImplementationOnce(
       () =>
         new Promise((resolve) => {
@@ -170,7 +180,7 @@ describe("MCP Explorer viewport", { tags: ["mock"] }, () => {
     callTool.mockRejectedValueOnce(new Error("Cancellation refused"));
     await act(async () => {
       controller.abort();
-      finish({ structuredContent: { result: "{}" } });
+      finish({ content: [], structuredContent: { result: "{}" } });
       await cancelled;
     });
     expect(
@@ -206,7 +216,7 @@ describe("MCP Explorer viewport", { tags: ["mock"] }, () => {
   );
   it("cancels work on viewport teardown and ignores late results without ending the Session", async () => {
     await start();
-    let finish!: (value: { structuredContent: { result: string } }) => void;
+    let finish!: (value: McpAppToolCallResult) => void;
     callTool.mockImplementationOnce(
       () =>
         new Promise((resolve) => {
@@ -223,9 +233,10 @@ describe("MCP Explorer viewport", { tags: ["mock"] }, () => {
       callbacks.onTeardown!({});
     });
     await act(async () => {
-      finish({ structuredContent: { result: "[]" } });
+      finish({ content: [], structuredContent: { result: "[]" } });
       await rejected;
       callbacks.onToolResult!({
+        content: [],
         structuredContent: { snapshot: { ...snapshot, cid: other } },
       });
     });

@@ -70,8 +70,7 @@ export function summarizeTemplate(
 
 export const showTemplateQuery: ViewerQuery<
   TemplateBundleViewData,
-  Record<string, never>,
-  Record<string, unknown>
+  Record<string, never>
 > = {
   description:
     "Render the read-only IPAB Project Template viewer and return a concise structured summary.",
@@ -83,19 +82,21 @@ export const showTemplateQuery: ViewerQuery<
       model.cid ?? "",
       0,
     );
-    return { ...structuredContent, summary: text };
+    return {
+      content: [{ type: "text", text }],
+      structuredContent: { ...structuredContent, summary: text },
+    };
   },
 };
 
 export const readTemplateQuery: ViewerQuery<
   TemplateBundleViewData,
-  Record<string, never>,
-  { readonly model: TemplateBundleViewData }
+  Record<string, never>
 > = {
   description:
     "Read the validated Project Template definition and project files.",
   input: emptyInputSchema,
-  execute: (model) => ({ model }),
+  execute: (model) => ({ content: [], structuredContent: { model } }),
 };
 
 export const templateViewer = defineViewer<TemplateBundleViewData>({

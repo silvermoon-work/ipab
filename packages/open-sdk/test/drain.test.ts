@@ -28,7 +28,7 @@ const testEditor = defineEditor({
     update_note: {
       description: "Update note",
       input: z.object({ text: z.string() }).strict(),
-      apply: (_prev, input) => ({ text: input.text }),
+      apply: (_prev, input) => ({ model: { text: input.text } }),
     },
   },
 });

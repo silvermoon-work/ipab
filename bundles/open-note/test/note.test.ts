@@ -110,15 +110,24 @@ describe("dual exact Note codecs", { tags: ["unit"] }, () => {
   });
   it("exposes pure queries and operators with strict input validation", async () => {
     const initial = { title: "Before", text: "One" };
-    expect(await readEntryQuery.execute(initial, {}, {})).toEqual(initial);
+    expect(await readEntryQuery.execute(initial, {}, {})).toEqual({
+      content: [],
+      structuredContent: initial,
+    });
     const shown = await showNoteQuery.execute(initial, {}, {});
-    expect(shown.model).toEqual(initial);
-    expect(shown.summary).toContain("# Before");
-    expect(shown.blocks.length).toBeGreaterThanOrEqual(2);
+    expect(shown.structuredContent).toMatchObject({
+      model: initial,
+      summary: expect.stringContaining("# Before") as unknown,
+    });
+    expect(shown.structuredContent?.["blocks"]).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ id: expect.any(String) as unknown }),
+      ]),
+    );
 
     const next = { title: "After", text: "Two" };
     const updated = await updateNoteOperator.apply(initial, next, {});
-    expect(updated).toEqual(next);
+    expect(updated).toEqual({ model: next });
     expect(initial).toEqual({ title: "Before", text: "One" });
 
     expect(() =>

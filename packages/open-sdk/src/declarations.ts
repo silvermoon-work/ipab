@@ -4,6 +4,12 @@ import {
   type BundleType,
 } from "@ipab/bundle/data";
 import { normalizeAssetPath, normalizeAssetRoot } from "@ipab/mcp-apps-sdk";
+import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
+export { ImageContentSchema } from "@modelcontextprotocol/sdk/types.js";
+export type {
+  CallToolResult,
+  ImageContent,
+} from "@modelcontextprotocol/sdk/types.js";
 
 /** Alias for exact Bundle Type definition from @ipab/bundle/data. */
 export type BundleTypeDefinition = BundleType;
@@ -51,7 +57,7 @@ export interface BundleCodec<Model> extends ViewerCodec<Model> {
 }
 
 /** 2. Query: read-only content slice / projection (never mutates Model; available in Viewer and Editor sessions). */
-export interface ViewerQuery<Model, Input = unknown, Output = unknown> {
+export interface ViewerQuery<Model, Input = unknown> {
   readonly description: string;
   readonly input: SchemaParser<Input>;
   /** Optional interactive view URI to open in an MCP Host. */
@@ -60,15 +66,16 @@ export interface ViewerQuery<Model, Input = unknown, Output = unknown> {
     model: Readonly<Model>,
     input: Input,
     ctx: { readonly signal?: AbortSignal },
-  ): Promise<Output> | Output;
+  ): Promise<CallToolResult> | CallToolResult;
 }
 
 /** Editor Query: isomorphic to ViewerQuery. */
-export type EditorQuery<Model, Input = unknown, Output = unknown> = ViewerQuery<
-  Model,
-  Input,
-  Output
->;
+export type EditorQuery<Model, Input = unknown> = ViewerQuery<Model, Input>;
+
+export interface OperatorApplyResult<Model> {
+  readonly model: Model;
+  readonly result?: CallToolResult;
+}
 
 /** 3. Operator: pure write state transition Prev -> Next (only exposed in writable Editor sessions). */
 export interface EditorOperator<Model, Input = unknown> {
@@ -78,7 +85,7 @@ export interface EditorOperator<Model, Input = unknown> {
     prev: Readonly<Model>,
     input: Input,
     ctx: { readonly signal?: AbortSignal },
-  ): Promise<Model> | Model;
+  ): Promise<OperatorApplyResult<Model>> | OperatorApplyResult<Model>;
 }
 
 /** 4. View declaration (Node side): declares an offline self-contained frontend entry asset. */
@@ -106,7 +113,7 @@ export interface ViewerDefinition<Model> {
   readonly codecs: readonly [ViewerCodec<Model>, ...ViewerCodec<Model>[]];
   /** Read-only queries / projections (registered with readOnlyHint: true). */
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  readonly queries?: Readonly<Record<string, ViewerQuery<Model, any, any>>>;
+  readonly queries?: Readonly<Record<string, ViewerQuery<Model, any>>>;
   /** Optional interactive views (omit for headless / agent-only viewers). */
   readonly views?: readonly ViewerViewDeclaration[];
 }
@@ -123,7 +130,7 @@ export interface EditorDefinition<Model> {
   readonly codecs: readonly [BundleCodec<Model>, ...BundleCodec<Model>[]];
   /** Read-only queries / projections (registered with readOnlyHint: true). */
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  readonly queries?: Readonly<Record<string, EditorQuery<Model, any, any>>>;
+  readonly queries?: Readonly<Record<string, EditorQuery<Model, any>>>;
   /** Write operators (serialized through the session queue; only exposed when writable). */
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   readonly operators?: Readonly<Record<string, EditorOperator<Model, any>>>;
@@ -224,7 +231,7 @@ function validateViews(
 }
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
-type AnyViewerQuery<Model> = ViewerQuery<Model, any, any>;
+type AnyViewerQuery<Model> = ViewerQuery<Model, any>;
 
 function validateQueries<Model>(
   queries: Readonly<Record<string, AnyViewerQuery<Model>>> | undefined,
@@ -280,8 +287,7 @@ export function defineViewer<
   readonly queries?: {
     readonly [K in keyof QueryInputs]: ViewerQuery<
       NoInfer<Model>,
-      QueryInputs[K],
-      unknown
+      QueryInputs[K]
     >;
   };
   readonly views?: readonly ViewerViewDeclaration[];
@@ -351,8 +357,7 @@ export function defineEditor<
   readonly queries?: {
     readonly [K in keyof QueryInputs]: EditorQuery<
       NoInfer<Model>,
-      QueryInputs[K],
-      unknown
+      QueryInputs[K]
     >;
   };
   readonly operators?: {

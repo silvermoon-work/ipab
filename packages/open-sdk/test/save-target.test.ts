@@ -55,7 +55,7 @@ const noteEditor = defineEditor({
     set_title: {
       description: "Update title",
       input: z.object({ title: z.string() }).strict(),
-      apply: (prev, input) => ({ ...prev, title: input.title }),
+      apply: (prev, input) => ({ model: { ...prev, title: input.title } }),
     },
   },
 });

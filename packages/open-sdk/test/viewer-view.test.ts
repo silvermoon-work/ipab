@@ -123,7 +123,10 @@ describe(
         "status" | "bundle"
       >();
       expectTypeOf<EditorViewRuntime<Model>>().toMatchTypeOf<{
-        apply: (operator: string, input: unknown) => Promise<unknown>;
+        apply: (
+          operator: string,
+          input: Record<string, unknown>,
+        ) => Promise<unknown>;
         save: (options?: { readonly expectCid?: string }) => Promise<unknown>;
       }>();
 
@@ -181,6 +184,7 @@ describe(
         jsonrpc: "2.0",
         id: stateReq["id"],
         result: {
+          content: [],
           structuredContent: {
             model: { title: "Read-Only Doc" },
             meta: {
@@ -256,27 +260,29 @@ describe(
       expect(container.textContent).toBe("Read-Only Doc:bafyviewerdoc");
 
       // Query works through narrowed runtime
-      const queryPromise = runtime.query<{ readonly ok: boolean }>(
-        "read_doc",
-        {},
-      );
+      const queryPromise = runtime.query("read_doc", {});
       const queryReq = harness.lastSent();
       expect((queryReq["params"] as { name: string }).name).toBe("read_doc");
       harness.sendFromHost({
         jsonrpc: "2.0",
         id: queryReq["id"],
-        result: { structuredContent: { ok: true } },
+        result: { content: [], structuredContent: { ok: true } },
       });
-      await expect(queryPromise).resolves.toEqual({ ok: true });
+      await expect(queryPromise).resolves.toEqual({
+        content: [],
+        structuredContent: { ok: true },
+      });
 
       // Close updates narrowed status to closed
       const closePromise = runtime.close();
+      await Promise.resolve();
       const closeReq = harness.lastSent();
       expect((closeReq["params"] as { name: string }).name).toBe("close");
       harness.sendFromHost({
         jsonrpc: "2.0",
         id: closeReq["id"],
         result: {
+          content: [],
           structuredContent: { status: "closed", bundleCid: "bafyviewerdoc" },
         },
       });
@@ -340,6 +346,7 @@ describe(
         jsonrpc: "2.0",
         id: stateReq["id"],
         result: {
+          content: [],
           structuredContent: {
             model: { title: "With Desc" },
             meta: {

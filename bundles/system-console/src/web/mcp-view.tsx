@@ -10,6 +10,10 @@ import type {
   ClosePreviewResponse,
   ConnectionsResponse,
   ConsoleClientPort,
+  ConsoleFsListResponse,
+  ConsoleFsSearchResponse,
+  ConsoleFsStatResponse,
+  ConsoleProfileResponse,
   DiagnosticsResponse,
   InitialConsoleBootstrap,
   LogPageResponse,
@@ -50,6 +54,22 @@ export function createMcpConsoleClient(
       ),
     swarms: async () =>
       extractStructured<SwarmsResponse>(await callTool("console_swarms", {})),
+    profile: async () =>
+      extractStructured<ConsoleProfileResponse>(
+        await callTool("console_profile", {}),
+      ),
+    fsLs: async (input) =>
+      extractStructured<ConsoleFsListResponse>(
+        await callTool("console_fs_ls", { ...input }),
+      ),
+    fsStat: async (input) =>
+      extractStructured<ConsoleFsStatResponse>(
+        await callTool("console_fs_stat", { ...input }),
+      ),
+    fsSearch: async (input) =>
+      extractStructured<ConsoleFsSearchResponse>(
+        await callTool("console_fs_search", { ...input }),
+      ),
     runs: async (input) =>
       extractStructured<RunsResponse>(
         await callTool("console_runs", { ...input }),
@@ -99,7 +119,7 @@ export function McpConsoleRoot() {
     config: {
       schemaVersion: 1,
       title: "IPAB System Console",
-      defaultTab: "overview",
+      defaultTab: "files",
     },
     overview: null,
     error: null,

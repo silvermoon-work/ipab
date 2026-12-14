@@ -8,6 +8,7 @@ import {
   defineViewer,
   type BundleCodec,
   type OpenFilePatch,
+  type CallToolResult,
 } from "../src/declarations.js";
 import {
   createEditorMcpServer,
@@ -22,6 +23,7 @@ import {
   type OpenStorage,
   type OpenTargetInfo,
 } from "../src/session.js";
+import { imageInput, imageResult, pixel } from "./tool-fixtures.js";
 
 const INPUT_CID = "bafyreifualoac4ddlzl63jlfstz4xsq75cai5t6ywu3j3khhyukoccmybm";
 const DRAFT_CID = "bafyreig6xv5w6b3p7v3y7b7e5p3s5u5v5w5x5y5z5a5b5c5d5e5f5g5h5i";
@@ -65,14 +67,17 @@ function makeEditor(options: { readonly writable?: boolean } = {}) {
         description: "Read note summary",
         input: z.object({}).strict(),
         viewUri: "ui://note/main",
-        execute: (model) => ({ summary: `Title: ${model.title}` }),
+        execute: (model) => ({
+          content: [{ type: "text", text: `Title: ${model.title}` }],
+          structuredContent: { summary: `Title: ${model.title}` },
+        }),
       },
     },
     operators: {
       set_title: {
         description: "Set note title",
         input: z.object({ title: z.string().min(1) }).strict(),
-        apply: (_prev, input) => ({ title: input.title }),
+        apply: (_prev, input) => ({ model: { title: input.title } }),
       },
     },
     views: [
@@ -92,11 +97,15 @@ async function setupServerClient(
     readonly target?: OpenTargetInfo | null;
     readonly conflictOnSave?: boolean;
     readonly pendingDraft?: OpenPendingDraft | null;
+    readonly definition?: ReturnType<typeof makeEditor>;
+    readonly viewer?: boolean;
   } = {},
 ) {
-  const editor = makeEditor({
-    ...(options.writable !== undefined ? { writable: options.writable } : {}),
-  });
+  const editor =
+    options.definition ??
+    makeEditor({
+      ...(options.writable !== undefined ? { writable: options.writable } : {}),
+    });
   const typeCid = (await encodeSchema(noteType)).cid.toString();
   const bundles = new Map<string, Uint8Array>([
     [INPUT_CID, toBytes({ title: "initial" })],
@@ -171,7 +180,9 @@ async function setupServerClient(
     storage,
   });
 
-  const server = createEditorMcpServer(editor, session, {
+  const server = (
+    options.viewer ? createViewerMcpServer : createEditorMcpServer
+  )(editor, session, {
     readAppAsset: (path) => {
       if (path === "resources/mcp/note.html") {
         return Promise.resolve(
@@ -204,6 +215,168 @@ async function setupServerClient(
     },
   };
 }
+
+describe("native multimodal MCP bindings", { tags: ["mock"] }, () => {
+  it.each(["arguments", "result", "metadata"] as const)(
+    "TC-04/05: enforces the full %s budget over MCP with bounded payload-free errors",
+    async (location) => {
+      const sentinel = "PRIVATE-RAW-TOOL-DATA";
+      const makeValue = (pad: string) =>
+        location === "arguments"
+          ? { images: [pixel, pixel], text: "多字节", sentinel, pad }
+          : location === "result"
+            ? { ...imageResult(), structuredContent: { sentinel, pad } }
+            : { content: [], _meta: { sentinel, pad } };
+      const base = makeValue("");
+      const padding = "x".repeat(
+        786_432 - Buffer.byteLength(JSON.stringify(base)),
+      );
+      const exact = makeValue(padding);
+      const over = makeValue(`${padding}x`);
+      expect(Buffer.byteLength(JSON.stringify(exact))).toBe(786_432);
+      expect(Buffer.byteLength(JSON.stringify(over))).toBe(786_433);
+      let output: unknown = location === "arguments" ? imageResult() : exact;
+      const baseEditor = makeEditor();
+      const definition = defineEditor({
+        ...baseEditor,
+        queries: {
+          inspect: {
+            description: "Budget preview",
+            input: z.object({}),
+            execute: () => output as CallToolResult,
+          },
+        },
+        operators: {
+          change: {
+            description: "Budget write",
+            input: z.object({}),
+            apply: () => ({
+              model: { title: "changed" },
+              result: output as CallToolResult,
+            }),
+          },
+        },
+      });
+      const ctx = await setupServerClient({ definition });
+      try {
+        const args = location === "arguments" ? exact : {};
+        for (const name of ["inspect", "change"]) {
+          expect(
+            (await ctx.client.callTool({ name, arguments: args })).isError,
+          ).toBeFalsy();
+        }
+        expect(ctx.session.revision).toBe(1);
+        if (location !== "arguments") output = over;
+        for (const name of ["inspect", "change"]) {
+          const failure = await ctx.client.callTool({
+            name,
+            arguments: location === "arguments" ? over : {},
+          });
+          expect(failure.isError).toBe(true);
+          const text = JSON.stringify(failure);
+          expect(text).toContain("768 KiB");
+          expect(text.length).toBeLessThan(2200);
+          expect(text).not.toContain(sentinel);
+          expect(text).not.toContain(pixel.data);
+          expect(ctx.session.revision).toBe(1);
+        }
+      } finally {
+        await ctx.cleanup();
+      }
+    },
+  );
+  it.each([false, true])(
+    "TC-02/03/11: advertises and preserves real PNG for viewer=%s",
+    async (viewer) => {
+      const observed: unknown[] = [];
+      const base = makeEditor();
+      const definition = defineEditor({
+        ...base,
+        queries: {
+          inspect_image: {
+            description: "Inspect image",
+            input: imageInput,
+            execute: (_model, input) => {
+              observed.push(input);
+              return imageResult(input.image);
+            },
+          },
+        },
+        operators: {
+          annotate_image: {
+            description: "Annotate image",
+            input: imageInput,
+            apply: (_prev, input) => {
+              observed.push(input);
+              return {
+                model: { title: input.title },
+                result: imageResult(input.image),
+              };
+            },
+          },
+        },
+      });
+      const ctx = await setupServerClient({ definition, viewer });
+      try {
+        const tools = await ctx.client.listTools();
+        const schema = tools.tools.find(
+          (tool) => tool.name === "inspect_image",
+        )?.inputSchema;
+        expect(schema).toMatchObject({
+          type: "object",
+          properties: {
+            image: {
+              type: "object",
+              properties: {
+                type: { const: "image" },
+                data: { type: "string" },
+                mimeType: { type: "string" },
+              },
+            },
+          },
+        });
+        const args = { image: pixel, title: "red" };
+        for (const name of viewer
+          ? ["inspect_image"]
+          : ["inspect_image", "annotate_image"]) {
+          const result = await ctx.client.callTool({ name, arguments: args });
+          expect(result).toEqual(imageResult());
+          expect(JSON.stringify(result)).not.toContain("initial");
+        }
+        expect(observed).toEqual(viewer ? [args] : [args, args]);
+        expect(ctx.session.revision).toBe(viewer ? 0 : 1);
+        expect(
+          (await ctx.client.readResource({ uri: "ui://note/main" }))
+            .contents[0],
+        ).toMatchObject({
+          text: "<html><body>Note View</body></html>",
+        });
+        const before = observed.length;
+        for (const image of [
+          { data: pixel.data, mimeType: "image/png" },
+          { type: "image", mimeType: "image/png" },
+          { type: "image", data: pixel.data },
+          { ...pixel, data: "not base64!!" },
+          { ...pixel, data: `data:image/png;base64,${pixel.data}` },
+          {
+            type: "resource_link",
+            uri: "file:///not-fetched",
+            name: "not-fetched",
+          },
+        ]) {
+          const result = await ctx.client.callTool({
+            name: "inspect_image",
+            arguments: { image, title: "rejected" },
+          });
+          expect(result.isError).toBe(true);
+        }
+        expect(observed).toHaveLength(before);
+      } finally {
+        await ctx.cleanup();
+      }
+    },
+  );
+});
 
 describe(
   "TC-01: createEditorMcpServer auto-registers views, queries, operators, and built-in lifecycle tools",
@@ -287,7 +460,8 @@ describe(
           arguments: { title: "updated" },
         });
         expect(opRes.isError).toBeFalsy();
-        expect(opRes.structuredContent).toMatchObject({
+        expect(opRes).toEqual({ content: [] });
+        expect(ctx.session.state()).toMatchObject({
           model: { title: "updated" },
           meta: { revision: 1, dirty: true, confirmedCid: INPUT_CID },
         });
@@ -490,7 +664,7 @@ describe(
             input: customParser,
             execute: (_m, input) => {
               if (input.fail) throw new Error("query-fail");
-              return undefined;
+              return { content: [] };
             },
           },
         },
@@ -500,7 +674,7 @@ describe(
             input: customParser,
             apply: (prev, input) => {
               if (input.fail) throw new Error("op-fail");
-              return { title: `${prev.title}!` };
+              return { model: { title: `${prev.title}!` } };
             },
           },
         },

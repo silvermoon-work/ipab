@@ -59,7 +59,10 @@ export const docViewer = defineViewer({
       description: "Read document summary",
       input: z.object({}).strict(),
       viewUri: "ui://example/viewer.html",
-      execute: (model) => ({ title: model.title }),
+      execute: (model) => ({
+        content: [],
+        structuredContent: { title: model.title },
+      }),
     },
   },
   views: [
@@ -154,14 +157,16 @@ export const noteEditor = defineEditor({
       description: "Read the current note",
       input: z.object({}).strict(),
       viewUri: "ui://example/view.html",
-      execute: (model) => ({ text: model.text }),
+      execute: (model) => ({
+        content: [{ type: "text", text: model.text }],
+      }),
     },
   },
   operators: {
     set_text: {
       description: "Update the note text",
       input: z.object({ text: z.string() }).strict(),
-      apply: (_prev, input) => ({ text: input.text }),
+      apply: (_prev, input) => ({ model: { text: input.text } }),
     },
   },
   views: [
@@ -179,6 +184,126 @@ export const noteEditor = defineEditor({
 // Runtime entry (context defaults to globalThis.ipab via getAppContext()):
 const outcome = await runEditor({ editor: noteEditor });
 ```
+
+### Native tool results and image arguments
+
+Queries return native MCP `CallToolResult`, not arbitrary business values.
+Operators return `{ model, result? }`; omitted `result` means `{ content: [] }`.
+Both candidate model and complete result are validated **before** mutation. A
+valid `isError: true` result preserves the original state and resolves with the
+complete error result. Invalid/non-JSON/oversized results and precommit
+cancellation never commit. Tool results do not automatically include the Model
+in text, `structuredContent`, or `_meta`, and do not trigger a save.
+
+```ts
+import { z } from "zod";
+import {
+  ImageContentSchema,
+  type EditorOperator,
+  type ViewerQuery,
+} from "@ipab/open-sdk";
+
+const imageArgs = z
+  .object({
+    image: ImageContentSchema,
+    title: z.string(),
+  })
+  .strict();
+type Args = z.infer<typeof imageArgs>;
+type Model = { title: string };
+
+const inspect: ViewerQuery<Model, Args> = {
+  description: "Return an image preview",
+  input: imageArgs,
+  execute: (_model, input) => ({
+    content: [
+      { type: "text", text: "Preview" },
+      input.image,
+      { type: "text", text: "End" },
+    ],
+    _meta: { "example/preview": "original" },
+  }),
+};
+
+const annotate: EditorOperator<Model, Args> = {
+  description: "Update annotation metadata without saving",
+  input: imageArgs,
+  apply: (_prev, input) => ({
+    model: { title: input.title },
+    result: { content: [input.image] },
+  }),
+};
+```
+
+An image is ordinary JSON inside `tools/call.arguments`, for example
+`{ image: { type: "image", data: "<bare-base64>", mimeType: "image/png" }, title: "Preview" }`.
+This is **not** a new incoming MCP content channel. Node root, Viewer and Editor
+entrypoints re-export `ImageContentSchema`, `ImageContent`, and
+`CallToolResult`. The SDK does not extract Host attachments, fetch URIs, decode
+images, validate pixel/MIME correspondence, or understand images on behalf of a
+model. Host attachment mapping, rendering and model vision are separate
+capabilities.
+
+Arguments and the **whole** result each have a fixed 786,432-byte (768 KiB)
+UTF-8 serialized JSON budget, shared by all images, text and metadata. The
+existing 1,048,576-byte complete `ipab.mcp` frame limit still applies. Values
+must be finite, acyclic, plain JSON data: no accessors, custom serialization,
+sparse arrays, `undefined` values or binary objects. `content` must be
+explicitly present, even for structured-only results. Native block order,
+annotations, `_meta`, `structuredContent`, and explicit `isError: false` survive
+forwarding. Business `_meta` stays metadata, not text; do not place secrets in
+tool results.
+
+Migration is explicit:
+
+```ts
+// Node: apply no longer returns the state directly.
+const { state, result: nodeResult } = await session.apply("annotate", args);
+// Browser: query/apply return the FULL native result, without an Output generic.
+const result = await runtime.apply("annotate", args);
+if (!result.isError) render(runtime.current);
+const queried = await runtime.query("inspect", args);
+```
+
+The snippets above illustrate separate Node/browser call sites. In the browser,
+successful apply (including draft restore/discard) refreshes app-only
+`session_state` before resolving; do not infer state from business `model` or
+`meta` fields. Apply-plus-refresh and save are ordered locally. Native
+`isError: true` resolves intact. A postcommit refresh failure rejects
+`OpenViewSyncError` (exported from the Editor browser entrypoint), with the
+complete `result` and refresh `cause`; the SDK never automatically replays
+writes. Transport failure or timeout does not prove a server-side rollback.
+
+Daemon `session_call` forwards native results and adds only
+`_meta["io.ipab/session-call"] = { version: 1, sessionId, tool }`. Built-in
+session open/exec/view results use the distinct versioned `io.ipab/session-view`
+marker. Both result-level keys are reserved: Layer 2 rejects author collisions
+before commit, and the bridge rejects other-source collisions. Shell routing
+uses these markers, never business field heuristics.
+
+### Local protocol demo and manual vision acceptance
+
+After building the CLI and its dependencies, the existing isolated real-process
+fixture is executable without installing a package or restarting your Daemon:
+
+```powershell
+pnpm exec turbo run build --filter=@ipab/cli...
+pnpm --filter @ipab/cli test test\daemon-mcp-apps-phase2.test.ts -t "TC-09: Host-initiated" --tags-filter release-e2e
+```
+
+It uses a genuine 69-byte PNG with actual Open SDK Viewer/Editor handlers and
+Host-initiated zero-port handshake, then exercises Daemon, browser RPC and both
+Shell implementations. It cleans up its sessions and isolated state; it is
+protocol evidence, **not** visual/model acceptance or a persistent demo server.
+For manual integration, render the existing `open-app` template, add the
+`inspect`/`annotate` definitions above to its queries/operators (adapt the
+candidate to its document Model), build the App, and connect your authorized MCP
+Host to an isolated local IPAB trial environment. Supply a real authorized image
+using that Host's supported JSON argument/attachment mapping. Independently
+check handler input, actual rendered image, and a vision model's description
+against ground truth not disclosed in text. Record Host/model versions and the
+tested build. TC-12 remains manual user acceptance; a base64 comparison or a
+non-vision Host cannot establish it.
 
 ### Lifecycle & Confirmation Semantics
 

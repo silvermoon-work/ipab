@@ -360,14 +360,7 @@ export function createMcpAppServer(
       },
       async (input, extra) => {
         const result = await tool.handler(input, { signal: extra.signal });
-        return {
-          content: result.content,
-          ...(result.structuredContent !== undefined
-            ? { structuredContent: result.structuredContent }
-            : {}),
-          ...(result.isError !== undefined ? { isError: result.isError } : {}),
-          ...(result._meta !== undefined ? { _meta: result._meta } : {}),
-        };
+        return result;
       },
     );
   }

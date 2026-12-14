@@ -4,15 +4,29 @@ import type { BundleType } from "@ipab/bundle/data";
 export const CONSOLE_VIEW_URI = "ui://ipab/system-console";
 
 export type ConsoleTab =
-  "overview" | "runs" | "connections" | "storage" | "diagnostics";
+  "files" | "overview" | "runs" | "connections" | "storage" | "diagnostics";
+
+export type GlobalConsoleTab =
+  "runs" | "overview" | "connections" | "storage" | "diagnostics";
+
+export function isGlobalConsoleTab(tab: ConsoleTab): tab is GlobalConsoleTab {
+  return tab !== "files";
+}
 
 export const consoleConfigSchema = z
   .object({
     schemaVersion: z.literal(1),
     title: z.string().min(1).max(120),
     defaultTab: z
-      .enum(["overview", "runs", "connections", "storage", "diagnostics"])
-      .default("overview"),
+      .enum([
+        "files",
+        "overview",
+        "runs",
+        "connections",
+        "storage",
+        "diagnostics",
+      ])
+      .default("files"),
   })
   .strict();
 
@@ -29,7 +43,14 @@ export const consoleConfigType: BundleType = {
       title: { type: "string", minLength: 1, maxLength: 120 },
       defaultTab: {
         type: "string",
-        enum: ["overview", "runs", "connections", "storage", "diagnostics"],
+        enum: [
+          "files",
+          "overview",
+          "runs",
+          "connections",
+          "storage",
+          "diagnostics",
+        ],
       },
     },
   },
@@ -394,10 +415,103 @@ export interface RefreshResponse {
   readonly connections: readonly ConnectionEntry[];
 }
 
+export interface ConsoleProfileResponse {
+  readonly snapshotVersion: number;
+  readonly sampledAt: string;
+  readonly displayName: string | null;
+}
+
+export type ConsoleFsEntryKind = "bundle" | "dir" | "file" | "unknown";
+
+export type ConsoleFsSource = "cache" | "network" | "offline-cache";
+
+export interface ConsoleFsEntry {
+  readonly name: string;
+  readonly path: string;
+  readonly kind: ConsoleFsEntryKind;
+  readonly cid: string | null;
+  readonly contentLink: string | null;
+  readonly title: string | null;
+  readonly description: string | null;
+  readonly schemaCid: string | null;
+  readonly size: number | null;
+  readonly entryCount: number | null;
+  readonly available: boolean;
+  readonly unavailableReason: string | null;
+}
+
+export interface ConsoleFsListResponse {
+  readonly snapshotVersion: number;
+  readonly sampledAt: string;
+  readonly identityKey: string;
+  readonly path: string;
+  readonly cid: string | null;
+  readonly parentPath: string | null;
+  readonly isInsideBundle: boolean;
+  readonly entries: readonly ConsoleFsEntry[];
+  readonly total: number | null;
+  readonly truncated: boolean;
+  readonly nextCursor: string | null;
+  readonly source: ConsoleFsSource;
+}
+
+export interface ConsoleFsStatResponse {
+  readonly snapshotVersion: number;
+  readonly sampledAt: string;
+  readonly identityKey: string;
+  readonly entry: ConsoleFsEntry;
+  readonly source: ConsoleFsSource;
+}
+
+export interface ConsoleFsSearchResponse {
+  readonly snapshotVersion: number;
+  readonly sampledAt: string;
+  readonly identityKey: string;
+  readonly query: string;
+  readonly scope: "entire-swarm";
+  readonly indexedAt: string | null;
+  readonly offset: number;
+  readonly limit: number;
+  readonly total: number;
+  readonly hasMore: boolean;
+  readonly nextOffset: number | null;
+  readonly matches: readonly ConsoleFsEntry[];
+}
+
 /** Shared transport-neutral port used by both Web UI and MCP App View. */
 export interface ConsoleClientPort {
   overview(this: void, signal?: AbortSignal): Promise<OverviewResponse>;
   swarms(this: void, signal?: AbortSignal): Promise<SwarmsResponse>;
+  profile(this: void, signal?: AbortSignal): Promise<ConsoleProfileResponse>;
+  fsLs(
+    this: void,
+    input: {
+      identityKey: string;
+      path?: string;
+      limit?: number;
+      cursor?: string;
+    },
+    signal?: AbortSignal,
+  ): Promise<ConsoleFsListResponse>;
+  fsStat(
+    this: void,
+    input: {
+      identityKey: string;
+      path: string;
+    },
+    signal?: AbortSignal,
+  ): Promise<ConsoleFsStatResponse>;
+  fsSearch(
+    this: void,
+    input: {
+      identityKey: string;
+      q: string;
+      entryKind?: "all" | "bundle" | "dir" | "file";
+      limit?: number;
+      offset?: number;
+    },
+    signal?: AbortSignal,
+  ): Promise<ConsoleFsSearchResponse>;
   runs(
     this: void,
     input: {
@@ -470,7 +584,37 @@ export interface InitialConsoleBootstrap {
   readonly config: ConsoleConfig;
   readonly overview: OverviewResponse | null;
   readonly swarms?: SwarmsResponse | null;
+  readonly profile?: ConsoleProfileResponse | null;
   readonly error: string | null;
+}
+
+export function formatCidContentLink(
+  cid: string | null | undefined,
+): string | null {
+  if (!cid) return null;
+  const trimmed = cid.trim();
+  return trimmed.length > 0 ? `ipfs://${trimmed}` : null;
+}
+
+export function parentDirPath(path: string): string {
+  const trimmed = path.replace(/^\/+|\/+$/g, "");
+  if (!trimmed) return "";
+  const idx = trimmed.lastIndexOf("/");
+  return idx === -1 ? "" : trimmed.slice(0, idx);
+}
+
+export function entryDisplayName(entry: ConsoleFsEntry): string {
+  if (entry.kind === "bundle" && entry.title && entry.title.trim().length > 0) {
+    return entry.title.trim();
+  }
+  return entry.name;
+}
+
+export function entryKindLabel(kind: ConsoleFsEntryKind): string {
+  if (kind === "bundle") return "Bundle";
+  if (kind === "dir") return "目录";
+  if (kind === "file") return "文件";
+  return "未知";
 }
 
 export function formatBytes(bytes: number | null | undefined): string {

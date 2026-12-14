@@ -192,6 +192,105 @@ function makeMockPort(): SystemConsoleHostPort {
         operationId?: string;
       };
       if (obj.kind === "overview") return Promise.resolve(sampleOverview());
+      if (obj.kind === "profile") {
+        return Promise.resolve({
+          snapshotVersion: 1,
+          sampledAt: "2026-12-08T01:00:00.000Z",
+          displayName: "Wei",
+        });
+      }
+      if (obj.kind === "fsLs") {
+        const fsReq = req as { identityKey?: string; path?: string };
+        return Promise.resolve({
+          snapshotVersion: 1,
+          sampledAt: "2026-12-08T01:00:00.000Z",
+          identityKey: fsReq.identityKey ?? "local:builtin",
+          path: fsReq.path ?? "",
+          cid: "bafyroot1",
+          parentPath: null,
+          isInsideBundle: false,
+          entries: [
+            {
+              name: "notes-app",
+              path: "notes-app",
+              kind: "bundle",
+              cid: "bafynotes1",
+              contentLink: "ipfs://bafynotes1",
+              title: "Notes App",
+              description: "Markdown notes bundle",
+              schemaCid: null,
+              size: null,
+              entryCount: 3,
+              available: true,
+              unavailableReason: null,
+            },
+          ],
+          total: 1,
+          truncated: false,
+          nextCursor: null,
+          source: "cache",
+        });
+      }
+      if (obj.kind === "fsStat") {
+        const fsReq = req as { identityKey?: string; path?: string };
+        return Promise.resolve({
+          snapshotVersion: 1,
+          sampledAt: "2026-12-08T01:00:00.000Z",
+          identityKey: fsReq.identityKey ?? "local:builtin",
+          entry: {
+            name: "notes-app",
+            path: fsReq.path ?? "notes-app",
+            kind: "bundle",
+            cid: "bafynotes1",
+            contentLink: "ipfs://bafynotes1",
+            title: "Notes App",
+            description: "Markdown notes bundle",
+            schemaCid: null,
+            size: null,
+            entryCount: 3,
+            available: true,
+            unavailableReason: null,
+          },
+          source: "cache",
+        });
+      }
+      if (obj.kind === "fsSearch") {
+        const fsReq = req as {
+          identityKey?: string;
+          q?: string;
+          limit?: number;
+          offset?: number;
+        };
+        return Promise.resolve({
+          snapshotVersion: 1,
+          sampledAt: "2026-12-08T01:00:00.000Z",
+          identityKey: fsReq.identityKey ?? "local:builtin",
+          query: fsReq.q ?? "",
+          scope: "entire-swarm",
+          indexedAt: "2026-12-08T01:00:00.000Z",
+          offset: fsReq.offset ?? 0,
+          limit: fsReq.limit ?? 30,
+          total: 1,
+          hasMore: false,
+          nextOffset: null,
+          matches: [
+            {
+              name: "notes-app",
+              path: "notes-app",
+              kind: "bundle",
+              cid: "bafynotes1",
+              contentLink: "ipfs://bafynotes1",
+              title: "Notes App",
+              description: "Markdown notes bundle",
+              schemaCid: null,
+              size: null,
+              entryCount: 3,
+              available: true,
+              unavailableReason: null,
+            },
+          ],
+        });
+      }
       if (obj.kind === "swarms") {
         return Promise.resolve({
           snapshotVersion: 1,
@@ -758,19 +857,61 @@ describe(
           "console.html",
         );
 
-        // Verify registered tool list contains console_swarms & console_refresh without write-config tools (TC-04)
+        // Verify registered tool list contains console_swarms, console_refresh, and US-01 read-only FS/profile tools (TC-04 & TC-06)
         const toolsList = await mcpRequest("tools/list", {}, 3);
-        const toolNames = (
-          (toolsList.result?.tools as Array<{ name: string }> | undefined) ?? []
-        ).map((t) => t.name);
+        const tools =
+          (toolsList.result?.tools as
+            | Array<{
+                name: string;
+                annotations?: {
+                  readOnlyHint?: boolean;
+                  destructiveHint?: boolean;
+                  idempotentHint?: boolean;
+                  openWorldHint?: boolean;
+                };
+              }>
+            | undefined) ?? [];
+        const toolNames = tools.map((t) => t.name);
         expect(toolNames).toContain("console_swarms");
         expect(toolNames).toContain("console_refresh");
         expect(toolNames).not.toContain("console_set_default_swarm");
 
-        // Call all 12 domain tools
+        for (const us01Tool of [
+          "console_profile",
+          "console_fs_ls",
+          "console_fs_stat",
+          "console_fs_search",
+        ]) {
+          const found = tools.find((t) => t.name === us01Tool);
+          expect(found, `tool ${us01Tool} should be registered`).toBeTruthy();
+          expect(found?.annotations).toMatchObject({
+            readOnlyHint: true,
+            destructiveHint: false,
+            idempotentHint: true,
+            openWorldHint: false,
+          });
+        }
+
+        // Call all 16 domain tools
         const toolCalls: Array<[string, Record<string, unknown>]> = [
           ["console_overview", {}],
           ["console_swarms", {}],
+          ["console_profile", {}],
+          ["console_fs_ls", { identityKey: "local:builtin", path: "" }],
+          [
+            "console_fs_stat",
+            { identityKey: "local:builtin", path: "notes-app" },
+          ],
+          [
+            "console_fs_search",
+            {
+              identityKey: "local:builtin",
+              q: "notes",
+              entryKind: "bundle",
+              limit: 20,
+              offset: 0,
+            },
+          ],
           ["console_runs", { scope: "active" }],
           ["console_session", { sessionId: "s1" }],
           ["console_connections", {}],
@@ -804,6 +945,109 @@ describe(
           expect(res.result?.isError).not.toBe(true);
           expect(res.result?.structuredContent).toBeTruthy();
         }
+
+        // Cover unnamed profile, truncated ls, and hasMore search text summaries
+        vi.mocked(port.query).mockResolvedValueOnce({
+          snapshotVersion: 2,
+          sampledAt: "2026-12-08T01:00:00.000Z",
+          displayName: null,
+        });
+        const unnamedProf = await mcpRequest(
+          "tools/call",
+          { name: "console_profile", arguments: {} },
+          rpcId++,
+        );
+        expect(JSON.stringify(unnamedProf.result)).toContain("(unnamed)");
+
+        vi.mocked(port.query).mockResolvedValueOnce({
+          snapshotVersion: 2,
+          sampledAt: "2026-12-08T01:00:00.000Z",
+          identityKey: "local:builtin",
+          path: "",
+          cid: "bafyroot1",
+          parentPath: null,
+          isInsideBundle: false,
+          entries: [],
+          total: 5,
+          truncated: true,
+          nextCursor: "c1",
+          source: "cache",
+        });
+        const truncLs = await mcpRequest(
+          "tools/call",
+          {
+            name: "console_fs_ls",
+            arguments: { identityKey: "local:builtin", path: "" },
+          },
+          rpcId++,
+        );
+        expect(JSON.stringify(truncLs.result)).toContain("(truncated)");
+
+        vi.mocked(port.query).mockResolvedValueOnce({
+          snapshotVersion: 2,
+          sampledAt: "2026-12-08T01:00:00.000Z",
+          identityKey: "local:builtin",
+          query: "a",
+          scope: "entire-swarm",
+          indexedAt: null,
+          offset: 0,
+          limit: 10,
+          total: 20,
+          hasMore: true,
+          nextOffset: 10,
+          matches: [],
+        });
+        const moreSearch = await mcpRequest(
+          "tools/call",
+          {
+            name: "console_fs_search",
+            arguments: { identityKey: "local:builtin", q: "a" },
+          },
+          rpcId++,
+        );
+        expect(JSON.stringify(moreSearch.result)).toContain("(more available)");
+
+        // Verify strict Zod schema rejection for TC-06 without forwarding to port.query
+        const queryCallsBeforeInvalid = vi.mocked(port.query).mock.calls.length;
+        const invalidCases: Array<[string, Record<string, unknown>]> = [
+          ["console_profile", { extra: true }],
+          ["console_fs_ls", { path: "" }], // missing identityKey
+          ["console_fs_ls", { identityKey: "local:builtin", limit: 201 }], // limit > 200
+          ["console_fs_ls", { identityKey: "local:builtin", extra: 1 }], // unknown key
+          ["console_fs_stat", { identityKey: "local:builtin" }], // missing path
+          ["console_fs_stat", { identityKey: "local:builtin", path: "" }], // empty path
+          [
+            "console_fs_stat",
+            { identityKey: "local:builtin", path: "a", extra: 1 },
+          ],
+          ["console_fs_search", { identityKey: "local:builtin", q: "" }], // empty q
+          [
+            "console_fs_search",
+            { identityKey: "local:builtin", q: "a", limit: 101 },
+          ], // limit > 100
+          [
+            "console_fs_search",
+            { identityKey: "local:builtin", q: "a", offset: -1 },
+          ], // negative offset
+          [
+            "console_fs_search",
+            { identityKey: "local:builtin", q: "a", unknownField: "x" },
+          ],
+        ];
+        for (const [name, args] of invalidCases) {
+          const invalidRes = await mcpRequest(
+            "tools/call",
+            { name, arguments: args },
+            rpcId++,
+          );
+          expect(
+            invalidRes.error ?? invalidRes.result?.isError,
+            `expected ${name} with ${JSON.stringify(args)} to fail validation`,
+          ).toBeTruthy();
+        }
+        expect(vi.mocked(port.query).mock.calls.length).toBe(
+          queryCallsBeforeInvalid,
+        );
 
         // Reject unknown/write params on console_swarms and invalid identityKeys on console_refresh (TC-04)
         const invalidSwarms = await mcpRequest(

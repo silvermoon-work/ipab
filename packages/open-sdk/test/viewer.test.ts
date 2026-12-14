@@ -51,7 +51,10 @@ const docViewer = defineViewer({
       description: "Read the document",
       input: z.object({}).strict(),
       viewUri: "ui://test-doc-viewer/main",
-      execute: (model) => ({ title: model.title, length: model.body.length }),
+      execute: (model) => ({
+        content: [],
+        structuredContent: { title: model.title, length: model.body.length },
+      }),
     },
   },
   views: [
@@ -344,7 +347,7 @@ describe(
             save: {
               description: "Reserved",
               input: z.object({}).strict(),
-              execute: () => null,
+              execute: () => ({ content: [] }),
             },
           },
         }),
@@ -361,7 +364,7 @@ describe(
               description: "Undeclared view",
               input: z.object({}).strict(),
               viewUri: "ui://missing/view",
-              execute: () => null,
+              execute: () => ({ content: [] }),
             },
           },
         }),

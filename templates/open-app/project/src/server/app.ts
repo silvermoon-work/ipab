@@ -43,23 +43,21 @@ const documentCodec: BundleCodec<DocumentModel> = {
   },
 };
 
-const readDocumentQuery: EditorQuery<
-  DocumentModel,
-  Record<string, never>,
-  DocumentModel
-> = {
+const readDocumentQuery: EditorQuery<DocumentModel, Record<string, never>> = {
   description: "Read the current document title and content.",
   input: emptyInputSchema,
   viewUri: OPEN_APP_VIEW_URI,
-  execute: (model) => model,
+  execute: (model) => ({ content: [], structuredContent: { ...model } }),
 };
 
 const updateDocumentOperator: EditorOperator<DocumentModel, DocumentModel> = {
   description: "Update the document title and content in the Open session.",
   input: documentSchema,
   apply: (_prev, input) => ({
-    title: input.title,
-    text: input.text,
+    model: {
+      title: input.title,
+      text: input.text,
+    },
   }),
 };
 

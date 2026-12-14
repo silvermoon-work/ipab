@@ -1994,25 +1994,50 @@ describe("daemon HTTP loopback API and client", { tags: ["unit"] }, () => {
   });
 
   it.each(["cli", "daemon"] as const)(
-    "connects a real zero-port MCP App through the %s run channel",
-    { timeout: 20_000 },
+    "TC-05/09: connects a real zero-port image MCP App through the %s run channel",
+    { tags: ["release-e2e"], timeout: 20_000 },
     async (runner) => {
       const { client } = await mountDaemon();
       const registry = service!.sessionRegistry;
+      const register = vi.spyOn(registry, "registerCliChannelSession");
+      const png = {
+        type: "image",
+        mimeType: "image/png",
+        data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC",
+      };
       const appCid = await makeAppBundle(
         store!,
         `
         (async () => {
           const { McpServer } = await import(${JSON.stringify(import.meta.resolve("@modelcontextprotocol/sdk/server/mcp.js"))});
           const { createIpabChannelTransport } = await import(${JSON.stringify(new URL("../../../packages/mcp-apps-sdk/dist/index.js", import.meta.url).href)});
+          const { ImageContentSchema } = await import(${JSON.stringify(import.meta.resolve("@modelcontextprotocol/sdk/types.js"))});
+          const { z } = await import(${JSON.stringify(import.meta.resolve("zod"))});
           const server = new McpServer({ name: "channel-fixture", version: "1" });
           server.registerTool("ping", {
-            description: "Read a fixture value", inputSchema: {},
+            description: "Return an image", inputSchema: { image: ImageContentSchema },
             annotations: { readOnlyHint: true }
-          }, async () => ({
-            content: [{ type: "text", text: "pong" }]
+          }, async (input) => ({
+            content: [{ type: "text", text: "pong" }, input.image]
           }));
           const channel = await globalThis.ipab.openChannel("ipab.mcp");
+          channel.onMessage((message) => {
+            if (message.method === "notifications/native-probe") {
+              void channel.send({ jsonrpc: "2.0", method: "notifications/native-ack", params: { bytes: Buffer.byteLength(JSON.stringify(message)) } });
+            }
+          });
+          server.registerTool("emit_probe", {
+            description: "Exercise the actual channel frame budget", inputSchema: { bytes: z.number().int() },
+          }, async ({ bytes }) => {
+            const message = { jsonrpc: "2.0", method: "notifications/native-output", params: { pad: "" } };
+            message.params.pad = "x".repeat(bytes - Buffer.byteLength(JSON.stringify(message)));
+            try {
+              await channel.send(message);
+              return { content: [], structuredContent: { sent: true } };
+            } catch (error) {
+              return { content: [], structuredContent: { sent: false, code: error.code } };
+            }
+          });
           await server.connect(createIpabChannelTransport(channel));
           ${
             runner === "daemon"
@@ -2038,9 +2063,11 @@ describe("daemon HTTP loopback API and client", { tags: ["unit"] }, () => {
           const called = await registry.callTool(
             opened.session.sessionId,
             "ping",
+            { image: png },
           );
           expect(called.result.content).toEqual([
             { type: "text", text: "pong" },
+            png,
           ]);
           expect(opened.session).not.toHaveProperty("mcpUrl");
           expect(
@@ -2078,9 +2105,87 @@ describe("daemon HTTP loopback API and client", { tags: ["unit"] }, () => {
         const sessionId = new URL(url).pathname.split("/").at(-1)!;
         const inspected = await client.sessions.inspect(sessionId);
         expect(inspected.tools.map((tool) => tool.name)).toContain("ping");
-        const called = await registry.callTool(sessionId, "ping");
-        expect(called.result.content).toEqual([{ type: "text", text: "pong" }]);
+        const called = await registry.callTool(sessionId, "ping", {
+          image: png,
+        });
+        expect(called.result.content).toEqual([
+          { type: "text", text: "pong" },
+          png,
+        ]);
         expect(inspected.session.mcpUrl).toBeNull();
+        const endpoint = register.mock.calls[0]?.[0].channelEndpoint;
+        if (!endpoint) throw new Error("Missing actual CLI channel endpoint");
+        const frames: JsonRpcMessage[] = [];
+        const unsubscribe = endpoint.onMessage((message) =>
+          frames.push(message),
+        );
+        try {
+          const message = {
+            jsonrpc: "2.0",
+            method: "notifications/native-probe",
+            params: { pad: "" },
+          };
+          message.params.pad = "x".repeat(
+            1_048_576 - Buffer.byteLength(JSON.stringify(message)),
+          );
+          expect(Buffer.byteLength(JSON.stringify(message))).toBe(1_048_576);
+          await endpoint.send(message);
+          await expect
+            .poll(() =>
+              frames.find(
+                (frame) => frame["method"] === "notifications/native-ack",
+              ),
+            )
+            .toMatchObject({
+              params: { bytes: 1_048_576 },
+            });
+          await expect(async () =>
+            endpoint.send({
+              ...message,
+              params: { pad: `${message.params.pad}x` },
+            }),
+          ).rejects.toMatchObject({ code: "CHANNEL_PAYLOAD_INVALID" });
+          const sent = await registry.callTool(sessionId, "emit_probe", {
+            bytes: 1_048_576,
+          });
+          expect(sent.result.structuredContent).toEqual({ sent: true });
+          await expect
+            .poll(() =>
+              frames.some(
+                (frame) => frame["method"] === "notifications/native-output",
+              ),
+            )
+            .toBe(true);
+          const output = frames.find(
+            (frame) => frame["method"] === "notifications/native-output",
+          );
+          expect(Buffer.byteLength(JSON.stringify(output))).toBe(1_048_576);
+          const count = frames.filter(
+            (frame) => frame["method"] === "notifications/native-output",
+          ).length;
+          const rejected = await registry.callTool(sessionId, "emit_probe", {
+            bytes: 1_048_577,
+          });
+          expect(rejected.result.structuredContent).toEqual({
+            sent: false,
+            code: "CHANNEL_PAYLOAD_INVALID",
+          });
+          expect(
+            frames.filter(
+              (frame) => frame["method"] === "notifications/native-output",
+            ),
+          ).toHaveLength(count);
+          await expect(async () =>
+            endpoint.send({
+              jsonrpc: "2.0",
+              id: "x".repeat(1_048_576),
+              method: "tools/call",
+              params: { name: "ping", arguments: { image: png } },
+            }),
+          ).rejects.toMatchObject({ code: "CHANNEL_PAYLOAD_INVALID" });
+        } finally {
+          unsubscribe();
+        }
       } finally {
         process.emit("SIGTERM");
         expect(await running).toBe(143);
@@ -4070,3 +4175,4 @@ describe("daemon HTTP loopback API and client", { tags: ["unit"] }, () => {
     }
   });
 });
+import type { JsonRpcMessage } from "@ipab/app-sdk";

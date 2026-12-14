@@ -18,6 +18,24 @@ import type {
   ViewerBundleInfo,
   ViewerSessionMeta,
 } from "../session.js";
+import { cloneToolArguments } from "../tool-data.js";
+import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
+export type {
+  CallToolResult,
+  ImageContent,
+} from "@modelcontextprotocol/sdk/types.js";
+
+export class OpenViewSyncError extends Error {
+  readonly result: CallToolResult;
+
+  constructor(result: CallToolResult, cause: unknown) {
+    super("Operator completed, but session state could not be refreshed", {
+      cause,
+    });
+    this.name = "OpenViewSyncError";
+    this.result = result;
+  }
+}
 
 export {
   connectEmbeddedView,
@@ -98,7 +116,7 @@ export interface ViewerViewRuntime<Model, State = ViewerViewState<Model>> {
     params: McpAppModelContextParams | null,
     options?: { readonly debounceMs?: number },
   ): Promise<void>;
-  query<Output = unknown>(name: string, input?: unknown): Promise<Output>;
+  query(name: string, input?: Record<string, unknown>): Promise<CallToolResult>;
   close(): Promise<void>;
 }
 
@@ -107,7 +125,10 @@ export interface EditorViewRuntime<Model> extends ViewerViewRuntime<
   Model,
   OpenSessionViewState<Model>
 > {
-  apply(operator: string, input: unknown): Promise<OpenSessionViewState<Model>>;
+  apply(
+    operator: string,
+    input: Record<string, unknown>,
+  ): Promise<CallToolResult>;
   save(options?: { readonly expectCid?: string }): Promise<OpenSaveResult>;
 }
 
@@ -327,9 +348,9 @@ function extractToolErrorMessage(
   result: McpAppToolCallResult,
   fallback: string,
 ): string {
-  const first = result.content?.[0];
-  if (first && typeof first["text"] === "string" && first["text"].length > 0) {
-    return first["text"];
+  const first = result.content[0];
+  if (first?.type === "text" && first.text.length > 0) {
+    return first.text;
   }
   return fallback;
 }
@@ -338,12 +359,12 @@ function parseToolPayload(result: McpAppToolCallResult): unknown {
   if (result.structuredContent !== undefined) {
     return result.structuredContent;
   }
-  const first = result.content?.[0];
-  if (first && typeof first["text"] === "string") {
+  const first = result.content[0];
+  if (first?.type === "text") {
     try {
-      return JSON.parse(first["text"]) as unknown;
+      return JSON.parse(first.text) as unknown;
     } catch {
-      return first["text"];
+      return first.text;
     }
   }
   return undefined;
@@ -704,6 +725,16 @@ export async function bootEditorView<Model, Container = EditorViewContainer>(
 
   let currentState: OpenSessionViewState<Model> = initialState;
   const listeners = new Set<(state: OpenSessionViewState<Model>) => void>();
+  let operationQueue: Promise<void> = Promise.resolve();
+
+  function enqueue<T>(operation: () => Promise<T>): Promise<T> {
+    const task = operationQueue.then(operation);
+    operationQueue = task.then(
+      () => {},
+      () => {},
+    );
+    return task;
+  }
 
   function notifyListeners(): void {
     for (const listener of [...listeners]) {
@@ -717,6 +748,11 @@ export async function bootEditorView<Model, Container = EditorViewContainer>(
 
   function setState(next: OpenSessionViewState<Model>): void {
     if (disposed) return;
+    if (
+      TERMINAL_STATUSES.has(currentState.meta.status) &&
+      !TERMINAL_STATUSES.has(next.meta.status)
+    )
+      return;
     currentState = next;
     subscription.syncState({
       revision: next.meta.revision,
@@ -726,6 +762,18 @@ export async function bootEditorView<Model, Container = EditorViewContainer>(
       pendingDraftCid: next.meta.pendingDraft?.draftCid ?? null,
     });
     notifyListeners();
+  }
+
+  async function refreshState(): Promise<McpAppToolCallResult> {
+    const result = await client.callTool("session_state", {});
+    if (result.isError) {
+      throw new Error("Failed to refresh session_state");
+    }
+    const next = parseViewState<Model>(result);
+    if (!next)
+      throw new Error("Invalid session_state payload returned by host");
+    setState(next);
+    return result;
   }
 
   const subscription = subscribeOpenSessionUpdates<McpAppToolCallResult>(
@@ -743,12 +791,8 @@ export async function bootEditorView<Model, Container = EditorViewContainer>(
       ...(options.fallbackPollIntervalMs !== undefined
         ? { fallbackPollIntervalMs: options.fallbackPollIntervalMs }
         : {}),
-      onRemoteUpdate(result) {
-        const parsed = parseViewState<Model>(result);
-        if (parsed) {
-          setState(parsed);
-        }
-      },
+      fetchState: () => enqueue(refreshState),
+      onRemoteUpdate() {},
       onSessionEnded(event) {
         if (disposed) return;
         const nextStatus =
@@ -797,83 +841,76 @@ export async function bootEditorView<Model, Container = EditorViewContainer>(
       }
       return client.scheduleModelContext(params, scheduleOptions);
     },
-    async query<Output = unknown>(
-      name: string,
-      input?: unknown,
-    ): Promise<Output> {
-      const args = isRecord(input) ? input : {};
-      const result = await client.callTool(name, args);
-      if (result.isError) {
-        throw new Error(
-          extractToolErrorMessage(result, `Query "${name}" failed`),
-        );
-      }
-      return parseToolPayload(result) as Output;
+    async query(name, input = {}) {
+      return client.callTool(name, cloneToolArguments(input));
     },
     async apply(
       operator: string,
-      input: unknown,
-    ): Promise<OpenSessionViewState<Model>> {
-      const args = isRecord(input) ? input : {};
-      const result = await client.callTool(operator, args);
-      if (result.isError) {
-        throw new Error(
-          extractToolErrorMessage(result, `Operator "${operator}" failed`),
-        );
-      }
-      const next = parseViewState<Model>(result);
-      if (!next) {
-        throw new Error(`Invalid state payload returned by "${operator}"`);
-      }
-      setState(next);
-      return next;
+      input: Record<string, unknown>,
+    ): Promise<CallToolResult> {
+      const args = cloneToolArguments(input);
+      return enqueue(async () => {
+        const result = await client.callTool(operator, args);
+        if (!result.isError) {
+          try {
+            await refreshState();
+          } catch (cause) {
+            throw new OpenViewSyncError(result, cause);
+          }
+        }
+        return result;
+      });
     },
     async save(saveOptions) {
-      const args =
-        saveOptions?.expectCid !== undefined
-          ? { expectCid: saveOptions.expectCid }
-          : {};
-      const result = await client.callTool("save", args);
-      if (result.isError) {
-        throw new Error(extractToolErrorMessage(result, "Save failed"));
-      }
-      const payload = parseToolPayload(result);
-      if (!isRecord(payload) || typeof payload["status"] !== "string") {
-        throw new Error("Invalid save result payload");
-      }
-      const saveResult = payload as unknown as OpenSaveResult;
-      if (saveResult.status === "saved") {
+      return enqueue(async () => {
+        const args =
+          saveOptions?.expectCid !== undefined
+            ? { expectCid: saveOptions.expectCid }
+            : {};
+        const result = await client.callTool("save", args);
+        if (result.isError) {
+          throw new Error(extractToolErrorMessage(result, "Save failed"));
+        }
+        const payload = parseToolPayload(result);
+        if (!isRecord(payload) || typeof payload["status"] !== "string") {
+          throw new Error("Invalid save result payload");
+        }
+        const saveResult = payload as unknown as OpenSaveResult;
+        if (saveResult.status === "saved") {
+          setState({
+            model: currentState.model,
+            meta: {
+              ...currentState.meta,
+              revision: saveResult.revision,
+              confirmedCid: saveResult.bundleCid,
+              dirty: false,
+              pendingDraft: null,
+              target:
+                currentState.meta.target && saveResult.uri !== null
+                  ? {
+                      ...currentState.meta.target,
+                      baseCid: saveResult.bundleCid,
+                    }
+                  : currentState.meta.target,
+            },
+          });
+        }
+        return saveResult;
+      });
+    },
+    async close() {
+      return enqueue(async () => {
+        const result = await client.callTool("close", {});
+        if (result.isError) {
+          throw new Error(extractToolErrorMessage(result, "Close failed"));
+        }
         setState({
           model: currentState.model,
           meta: {
             ...currentState.meta,
-            revision: saveResult.revision,
-            confirmedCid: saveResult.bundleCid,
-            dirty: false,
-            pendingDraft: null,
-            target:
-              currentState.meta.target && saveResult.uri !== null
-                ? {
-                    ...currentState.meta.target,
-                    baseCid: saveResult.bundleCid,
-                  }
-                : currentState.meta.target,
+            status: "closed",
           },
         });
-      }
-      return saveResult;
-    },
-    async close() {
-      const result = await client.callTool("close", {});
-      if (result.isError) {
-        throw new Error(extractToolErrorMessage(result, "Close failed"));
-      }
-      setState({
-        model: currentState.model,
-        meta: {
-          ...currentState.meta,
-          status: "closed",
-        },
       });
     },
   };
@@ -990,8 +1027,8 @@ export async function bootViewerView<Model, Container = ViewerViewContainer>(
         scheduleModelContext(params, scheduleOptions) {
           return editorRuntime.scheduleModelContext(params, scheduleOptions);
         },
-        query<Output = unknown>(name: string, input?: unknown) {
-          return editorRuntime.query<Output>(name, input);
+        query(name, input) {
+          return editorRuntime.query(name, input);
         },
         close() {
           return editorRuntime.close();

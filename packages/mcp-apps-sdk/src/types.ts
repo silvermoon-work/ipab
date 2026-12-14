@@ -56,12 +56,7 @@ export interface McpAppViewDefinition {
   ) => string | Promise<string>;
 }
 
-export interface McpAppToolResult {
-  readonly content: CallToolResult["content"];
-  readonly structuredContent?: Record<string, unknown>;
-  readonly isError?: boolean;
-  readonly _meta?: Record<string, unknown>;
-}
+export type McpAppToolResult = CallToolResult;
 
 export interface McpAppToolContext {
   readonly signal?: AbortSignal;

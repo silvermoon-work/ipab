@@ -1,5 +1,11 @@
 import { isDeepStrictEqual } from "node:util";
 import { encodeSchema, safePath } from "@ipab/bundle/data";
+import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
+import {
+  cloneToolArguments,
+  cloneToolResult,
+  operatorEnvelope,
+} from "./tool-data.js";
 import {
   supportedTypes,
   type BundleCodec,
@@ -104,6 +110,11 @@ export interface OpenSessionState<Model = unknown> {
   readonly meta: OpenSessionMeta;
 }
 
+export interface OpenSessionApplyResult<Model> {
+  readonly state: OpenSessionState<Model>;
+  readonly result: CallToolResult;
+}
+
 export interface OpenSessionReport {
   readonly sequence: number;
   readonly revision: number;
@@ -181,12 +192,16 @@ export interface OpenSession<Model = unknown> {
   readonly status: OpenSessionStatus;
   readonly closed: Promise<OpenSessionOutcome>;
   state(): OpenSessionState<Model>;
-  query(name: string, input: unknown, signal?: AbortSignal): Promise<unknown>;
+  query(
+    name: string,
+    input: unknown,
+    signal?: AbortSignal,
+  ): Promise<CallToolResult>;
   apply(
     name: string,
     input: unknown,
     signal?: AbortSignal,
-  ): Promise<OpenSessionState<Model>>;
+  ): Promise<OpenSessionApplyResult<Model>>;
   subscribe(listener: (state: OpenSessionState<Model>) => void): () => void;
   save(options?: OpenSaveOptions): Promise<OpenSaveResult>;
   close(options?: OpenOperationOptions): Promise<OpenSessionOutcome>;
@@ -607,7 +622,7 @@ export async function createOpenSession<Model>(
       }
       const queryDef = queries[name]!;
       const parsedInput: unknown = structuredClone(
-        queryDef.input.parse(structuredClone(input)),
+        queryDef.input.parse(cloneToolArguments(input)),
       );
       const activeSignal = operationSignal(signal);
       activeSignal.throwIfAborted();
@@ -620,7 +635,7 @@ export async function createOpenSession<Model>(
           signal: activeSignal,
         });
         activeSignal.throwIfAborted();
-        return structuredClone(result);
+        return cloneToolResult(result);
       });
     },
     async apply(name, input, signal) {
@@ -634,7 +649,7 @@ export async function createOpenSession<Model>(
       }
       const operatorDef = operators[name]!;
       const parsedInput: unknown = structuredClone(
-        operatorDef.input.parse(structuredClone(input)),
+        operatorDef.input.parse(cloneToolArguments(input)),
       );
       const activeSignal = operationSignal(signal);
       activeSignal.throwIfAborted();
@@ -643,20 +658,26 @@ export async function createOpenSession<Model>(
         const prev = structuredClone(
           editor.model.parse(structuredClone(model)),
         );
-        const rawNext = await operatorDef.apply(prev, parsedInput, {
-          signal: activeSignal,
-        });
+        const rawNext = operatorEnvelope(
+          await operatorDef.apply(prev, parsedInput, {
+            signal: activeSignal,
+          }),
+        );
         const next = structuredClone(
-          editor.model.parse(structuredClone(rawNext)),
+          editor.model.parse(structuredClone(rawNext.model)),
+        );
+        const result = cloneToolResult(
+          Object.hasOwn(rawNext, "result") ? rawNext.result : { content: [] },
         );
         activeSignal.throwIfAborted();
+        if (result.isError) return { state: state(), result };
         if (!isDeepStrictEqual(model, next)) {
           model = next;
           revision++;
           publish();
           void scheduleReport();
         }
-        return state();
+        return { state: state(), result };
       });
     },
     subscribe(listener) {
@@ -672,7 +693,6 @@ export async function createOpenSession<Model>(
         throw new Error("Read-only session prohibits saving");
       }
       return enqueue(async () => {
-        assertOpen();
         const signal = operationSignal(request.signal);
         signal.throwIfAborted();
         const value = structuredClone(
@@ -787,7 +807,6 @@ export async function createOpenSession<Model>(
         throw new Error("No pending draft to restore");
       }
       return enqueue(async () => {
-        assertOpen();
         if (!currentPendingDraft) {
           throw new Error("No pending draft to restore");
         }
@@ -817,7 +836,6 @@ export async function createOpenSession<Model>(
     async discardDraft(request = {}) {
       assertOpen();
       return enqueue(async () => {
-        assertOpen();
         const signal = operationSignal(request.signal);
         signal.throwIfAborted();
         if (options.storage.clearOpenDraft) {

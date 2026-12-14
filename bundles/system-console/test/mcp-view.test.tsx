@@ -29,6 +29,35 @@ describe("MCP Console viewport bootstrap (mock)", { tags: ["mock"] }, () => {
     let teardownCb: ((params: Record<string, unknown>) => void) | undefined;
     const close = vi.fn();
     const callTool = vi.fn<McpAppViewClient["callTool"]>((name) => {
+      if (name === "console_profile") {
+        return Promise.resolve({
+          content: [{ type: "text", text: "Profile: Wei" }],
+          structuredContent: {
+            snapshotVersion: 3,
+            sampledAt: "2026-12-08T01:00:00.000Z",
+            displayName: "Wei",
+          },
+        });
+      }
+      if (name === "console_fs_ls") {
+        return Promise.resolve({
+          content: [{ type: "text", text: "ls ok" }],
+          structuredContent: {
+            snapshotVersion: 4,
+            sampledAt: "2026-12-08T01:00:00.000Z",
+            identityKey: "local:builtin",
+            path: "",
+            cid: "bafyroot",
+            parentPath: null,
+            isInsideBundle: false,
+            entries: [],
+            total: 0,
+            truncated: false,
+            nextCursor: null,
+            source: "cache",
+          },
+        });
+      }
       if (name === "console_swarms") {
         return Promise.resolve({
           content: [{ type: "text", text: "Swarms: 1 registered" }],
@@ -275,9 +304,10 @@ describe("MCP Console viewport bootstrap (mock)", { tags: ["mock"] }, () => {
 
   it("forwards swarms() and refresh({ identityKeys }) via createMcpConsoleClient (TC-04)", async () => {
     const { createMcpConsoleClient } = await import("../src/web/mcp-view.js");
-    const callTool = vi.fn((name: string, args: Record<string, unknown>) => {
+    const callTool = vi.fn<McpAppViewClient["callTool"]>((name, args = {}) => {
       if (name === "console_swarms") {
         return Promise.resolve({
+          content: [],
           structuredContent: {
             snapshotVersion: 1,
             sampledAt: "2026-12-08T01:00:00.000Z",
@@ -294,6 +324,7 @@ describe("MCP Console viewport bootstrap (mock)", { tags: ["mock"] }, () => {
         });
       }
       return Promise.resolve({
+        content: [],
         structuredContent: {
           sampledAt: "2026-12-08T01:00:00.000Z",
           refreshed: 1,
@@ -314,5 +345,137 @@ describe("MCP Console viewport bootstrap (mock)", { tags: ["mock"] }, () => {
     expect(callTool).toHaveBeenCalledWith("console_refresh", {
       identityKeys: ["hub:https://hub.example:owner1:swarm1"],
     });
+  });
+
+  it("forwards profile, fsLs, fsStat, fsSearch and propagates isError failures (TC-07)", async () => {
+    const { createMcpConsoleClient } = await import("../src/web/mcp-view.js");
+    const callTool = vi.fn<McpAppViewClient["callTool"]>((name, args = {}) => {
+      if (name === "console_profile") {
+        return Promise.resolve({
+          content: [],
+          structuredContent: {
+            snapshotVersion: 1,
+            sampledAt: "2026-12-08T01:00:00.000Z",
+            displayName: "Wei",
+          },
+        });
+      }
+      if (name === "console_fs_ls") {
+        return Promise.resolve({
+          content: [],
+          structuredContent: {
+            snapshotVersion: 2,
+            sampledAt: "2026-12-08T01:00:00.000Z",
+            identityKey: args.identityKey,
+            path: args.path ?? "",
+            cid: "bafyroot",
+            parentPath: null,
+            isInsideBundle: false,
+            entries: [],
+            total: 0,
+            truncated: false,
+            nextCursor: null,
+            source: "cache",
+          },
+        });
+      }
+      if (name === "console_fs_stat") {
+        return Promise.resolve({
+          content: [],
+          structuredContent: {
+            snapshotVersion: 3,
+            sampledAt: "2026-12-08T01:00:00.000Z",
+            identityKey: args.identityKey,
+            entry: {
+              name: "kit",
+              path: String(args.path),
+              kind: "bundle",
+              cid: "bafykit",
+              contentLink: "ipfs://bafykit",
+              title: "Kit",
+              description: "Desc",
+              schemaCid: null,
+              size: null,
+              entryCount: 1,
+              available: true,
+              unavailableReason: null,
+            },
+            source: "cache",
+          },
+        });
+      }
+      if (name === "console_fs_search") {
+        if (args.q === "boom") {
+          return Promise.resolve({
+            isError: true,
+            content: [{ type: "text", text: "HUB_UNAVAILABLE: offline" }],
+          });
+        }
+        return Promise.resolve({
+          content: [],
+          structuredContent: {
+            snapshotVersion: 4,
+            sampledAt: "2026-12-08T01:00:00.000Z",
+            identityKey: args.identityKey,
+            query: String(args.q),
+            scope: "entire-swarm",
+            indexedAt: "2026-12-08T01:00:00.000Z",
+            offset: 0,
+            limit: 30,
+            total: 0,
+            hasMore: false,
+            nextOffset: null,
+            matches: [],
+          },
+        });
+      }
+      return Promise.resolve({
+        isError: true,
+        content: [{ type: "text", text: "unexpected tool" }],
+      });
+    });
+
+    const client = createMcpConsoleClient(callTool);
+    const prof = await client.profile();
+    expect(prof.displayName).toBe("Wei");
+    expect(callTool).toHaveBeenCalledWith("console_profile", {});
+
+    const ls = await client.fsLs({
+      identityKey: "local:builtin",
+      path: "docs",
+      limit: 50,
+    });
+    expect(ls.path).toBe("docs");
+    expect(callTool).toHaveBeenCalledWith("console_fs_ls", {
+      identityKey: "local:builtin",
+      path: "docs",
+      limit: 50,
+    });
+
+    const st = await client.fsStat({
+      identityKey: "local:builtin",
+      path: "docs/kit",
+    });
+    expect(st.entry.cid).toBe("bafykit");
+    expect(callTool).toHaveBeenCalledWith("console_fs_stat", {
+      identityKey: "local:builtin",
+      path: "docs/kit",
+    });
+
+    const search = await client.fsSearch({
+      identityKey: "local:builtin",
+      q: "kit",
+      entryKind: "bundle",
+    });
+    expect(search.scope).toBe("entire-swarm");
+    expect(callTool).toHaveBeenCalledWith("console_fs_search", {
+      identityKey: "local:builtin",
+      q: "kit",
+      entryKind: "bundle",
+    });
+
+    await expect(
+      client.fsSearch({ identityKey: "local:builtin", q: "boom" }),
+    ).rejects.toThrow("HUB_UNAVAILABLE: offline");
   });
 });

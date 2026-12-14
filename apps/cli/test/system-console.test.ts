@@ -1,5 +1,12 @@
 import { randomUUID } from "node:crypto";
-import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
+import {
+  mkdir,
+  mkdtemp,
+  realpath,
+  rm,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { CID } from "multiformats/cid";
@@ -18,6 +25,10 @@ import {
 import { readRedactedLogPage, redactSensitiveText } from "../src/logs.js";
 import { LOCAL_SWARM_URL } from "../src/config.js";
 import { readRawDefaultHubSwarmAlias } from "../src/hub-store.js";
+import { encodeSchema } from "@ipab/bundle";
+import { IpfsStore } from "@ipab/ipfs-store";
+import { encodeUnixfsDirectory } from "@ipab/hub-protocol/unixfs";
+import { MAX_SEARCH_OFFSET } from "../src/search-index.js";
 import {
   classifyOwner,
   computeControlVersion,
@@ -28,10 +39,20 @@ import {
   createConsoleGrant,
   SystemConsoleHost,
   type ActiveRunSnapshot,
+  type ConsoleFsListResponse,
+  type ConsoleFsSearchResponse,
+  type ConsoleFsStatResponse,
   type ConsoleGrant,
+  type ConsoleProfileResponse,
   type SwarmsResponse,
   type SystemConsolePorts,
 } from "../src/system-console.js";
+import {
+  listV7ConsoleFs,
+  searchLegacyConsoleFs,
+  searchV7ConsoleFs,
+  statV7ConsoleFs,
+} from "../src/system-console-fs.js";
 import {
   SessionRegistry,
   type SessionReadOnlySnapshot,
@@ -41,7 +62,7 @@ import { startHarness } from "./daemon-mcp-harness.js";
 import { HubClient } from "../src/hub-client.js";
 import { HubError } from "@ipab/hub-protocol";
 import { accountIdentity } from "../src/identity.js";
-import type { RunRecord } from "../src/state.js";
+import { State, type RunRecord } from "../src/state.js";
 
 async function fakeCid(label: string): Promise<string> {
   const bytes = new TextEncoder().encode(label);
@@ -3633,6 +3654,949 @@ describe(
       await expect(
         host.refresh(grant, { identityKeys: [hubAKey] }, signal),
       ).rejects.toMatchObject({ code: "CONSOLE_FORBIDDEN" });
+    });
+  },
+);
+
+async function putRawFile(
+  store: IpfsStore,
+  content: string,
+): Promise<{ cid: CID; tsize: number }> {
+  const bytes = new TextEncoder().encode(content);
+  const cid = CID.createV1(0x55, await sha256.digest(bytes));
+  await store.put(cid, bytes);
+  return { cid, tsize: bytes.byteLength };
+}
+
+async function putDir(
+  store: IpfsStore,
+  entries: ReadonlyArray<{ name: string; cid: CID; tsize?: number }>,
+): Promise<{ cid: CID; tsize: number }> {
+  const encoded = await encodeUnixfsDirectory(
+    entries.map((entry) => ({
+      Name: entry.name,
+      Hash: entry.cid,
+      Tsize: entry.tsize ?? 0,
+    })),
+  );
+  await store.put(encoded.cid, encoded.bytes);
+  return { cid: encoded.cid, tsize: encoded.tsize };
+}
+
+async function putTestBundle(
+  store: IpfsStore,
+  options: {
+    title: string;
+    description: string;
+    entry?: string;
+    extraEntries?: ReadonlyArray<{ name: string; cid: CID; tsize?: number }>;
+    omitManifestBlock?: boolean;
+  },
+): Promise<{ cid: CID; tsize: number; schemaCid: string }> {
+  const schemaBlock = await encodeSchema({
+    contentType: "text/markdown",
+  });
+  const schemaCid = schemaBlock.cid.toV1();
+  await store.put(schemaCid, schemaBlock.bytes);
+
+  const bundleTypeYaml = `contentType: text/markdown\n`;
+  const typeFile = await putRawFile(store, bundleTypeYaml);
+  const entryName = options.entry ?? "index.md";
+  const manifestYaml = [
+    `title: ${JSON.stringify(options.title)}`,
+    `description: ${JSON.stringify(options.description)}`,
+    `type: .bundle-type.yaml`,
+    `entry: ${entryName}`,
+  ].join("\n");
+  const manifestBytes = new TextEncoder().encode(manifestYaml);
+  const manifestCid = CID.createV1(0x55, await sha256.digest(manifestBytes));
+  if (!options.omitManifestBlock) {
+    await store.put(manifestCid, manifestBytes);
+  }
+  const dir = await putDir(store, [
+    {
+      name: ".bundle.yaml",
+      cid: manifestCid,
+      tsize: manifestBytes.byteLength,
+    },
+    { name: ".bundle-type.yaml", cid: typeFile.cid, tsize: typeFile.tsize },
+    ...(options.extraEntries ?? []),
+  ]);
+  return { cid: dir.cid, tsize: dir.tsize, schemaCid: schemaCid.toString() };
+}
+
+describe(
+  "US-01 System Console host contracts (TC-01 to TC-05)",
+  { tags: ["unit"] },
+  () => {
+    it("TC-01: profile query trims displayName, degrades blank/unconfigured to null, and leaks no secrets", async () => {
+      const cCid = await fakeCid("console-us01-tc01");
+      const grant = createConsoleGrant({
+        runId: "run-console-1",
+        appCid: cCid,
+        currentBuiltinConsoleCid: cCid,
+        generation: "gen-1",
+        permissions: ["observe"],
+      })!;
+      const signal = new AbortController().signal;
+
+      // 1. Trimmed displayName
+      const { host: hostNamed } = makeMockHost({
+        currentBuiltinConsoleCid: () => cCid,
+        getProfile: () =>
+          Promise.resolve({
+            displayName: "  Wei  ",
+            privateKey: "should-never-leak",
+            token: "Bearer super-secret",
+          } as unknown as { displayName: string | null }),
+      });
+      const named = (await hostNamed.query(
+        grant,
+        { kind: "profile" },
+        signal,
+      )) as ConsoleProfileResponse;
+      expect(named.displayName).toBe("Wei");
+      expect(Object.keys(named).sort()).toEqual([
+        "displayName",
+        "sampledAt",
+        "snapshotVersion",
+      ]);
+      const namedJson = JSON.stringify(named);
+      expect(namedJson).not.toContain("should-never-leak");
+      expect(namedJson).not.toContain("Bearer");
+
+      // 2. Empty / whitespace / null -> displayName: null
+      for (const rawName of ["", "   ", null]) {
+        const { host } = makeMockHost({
+          currentBuiltinConsoleCid: () => cCid,
+          getProfile: () => Promise.resolve({ displayName: rawName }),
+        });
+        const res = (await host.query(
+          grant,
+          { kind: "profile" },
+          signal,
+        )) as ConsoleProfileResponse;
+        expect(res.displayName).toBeNull();
+        expect(Object.keys(res).sort()).toEqual([
+          "displayName",
+          "sampledAt",
+          "snapshotVersion",
+        ]);
+      }
+
+      // 3. Uninjected optional getProfile port safely degrades to null
+      const { host: hostUninjected } = makeMockHost({
+        currentBuiltinConsoleCid: () => cCid,
+      });
+      const fallback = (await hostUninjected.query(
+        grant,
+        { kind: "profile" },
+        signal,
+      )) as ConsoleProfileResponse;
+      expect(fallback.displayName).toBeNull();
+    });
+
+    it("TC-02: fsLs lists single layer, extracts Bundle metadata, hides Bundle internals, preserves missing blocks, and paginates", async () => {
+      const tempDir = await mkdtemp(join(tmpdir(), "ipab-us01-tc02-"));
+      const store = new IpfsStore({ dataDir: join(tempDir, "store") });
+      try {
+        const readme = await putRawFile(store, "hello root");
+        const docChild = await putRawFile(store, "nested doc");
+        const docsDir = await putDir(store, [
+          { name: "nested.md", cid: docChild.cid, tsize: docChild.tsize },
+        ]);
+
+        const assetFile = await putRawFile(store, "img");
+        const assetsDir = await putDir(store, [
+          { name: "logo.svg", cid: assetFile.cid, tsize: assetFile.tsize },
+        ]);
+        const indexMd = await putRawFile(store, "# Notes");
+        const notesBundle = await putTestBundle(store, {
+          title: "Notes App",
+          description: "Personal notes workspace",
+          extraEntries: [
+            { name: "assets", cid: assetsDir.cid, tsize: assetsDir.tsize },
+            { name: "index.md", cid: indexMd.cid, tsize: indexMd.tsize },
+          ],
+        });
+
+        // Missing block link (CID never stored)
+        const missingBytes = new TextEncoder().encode("missing-doc-content");
+        const missingCid = CID.createV1(
+          0x55,
+          await sha256.digest(missingBytes),
+        );
+
+        // Big directory for pagination (5 items)
+        const bigFiles = await Promise.all(
+          ["f1.txt", "f2.txt", "f3.txt", "f4.txt", "f5.txt"].map(async (n) => {
+            const f = await putRawFile(store, n);
+            return { name: n, cid: f.cid, tsize: f.tsize };
+          }),
+        );
+        const bigDir = await putDir(store, bigFiles);
+
+        const rootDir = await putDir(store, [
+          { name: "readme.txt", cid: readme.cid, tsize: readme.tsize },
+          { name: "docs", cid: docsDir.cid, tsize: docsDir.tsize },
+          { name: "notes-app", cid: notesBundle.cid, tsize: notesBundle.tsize },
+          {
+            name: "missing-doc",
+            cid: missingCid,
+            tsize: missingBytes.byteLength,
+          },
+          { name: "big-dir", cid: bigDir.cid, tsize: bigDir.tsize },
+        ]);
+
+        const cCid = await fakeCid("console-us01-tc02");
+        const grant = createConsoleGrant({
+          runId: "run-console-1",
+          appCid: cCid,
+          currentBuiltinConsoleCid: cCid,
+          generation: "gen-1",
+          permissions: ["observe"],
+        })!;
+        const signal = new AbortController().signal;
+        const { host } = makeMockHost({
+          currentBuiltinConsoleCid: () => cCid,
+          fsLs: (params, sig) =>
+            listV7ConsoleFs({
+              store,
+              fsRootCid: rootDir.cid,
+              path: params.path,
+              limit: params.limit,
+              ...(params.cursor !== undefined ? { cursor: params.cursor } : {}),
+              skipRootFiles: new Set(),
+              source: "cache",
+              signal: sig,
+            }),
+        });
+
+        // 1. Root listing: single-layer, dirs/bundles before files, Bundle metadata extracted, missing block preserved
+        const rootRes = (await host.query(
+          grant,
+          { kind: "fsLs", identityKey: "local:builtin", path: "" },
+          signal,
+        )) as ConsoleFsListResponse;
+        expect(rootRes.path).toBe("");
+        expect(rootRes.parentPath).toBeNull();
+        expect(rootRes.isInsideBundle).toBe(false);
+        expect(rootRes.truncated).toBe(false);
+        expect(rootRes.entries.map((e) => e.name)).toEqual([
+          "big-dir",
+          "docs",
+          "notes-app",
+          "missing-doc",
+          "readme.txt",
+        ]);
+        // Non-recursive: nested children must not appear
+        expect(
+          rootRes.entries.some(
+            (e) => e.path.includes("/") || e.name === "nested.md",
+          ),
+        ).toBe(false);
+
+        const bundleEntry = rootRes.entries.find(
+          (e) => e.name === "notes-app",
+        )!;
+        expect(bundleEntry).toMatchObject({
+          kind: "bundle",
+          title: "Notes App",
+          description: "Personal notes workspace",
+          schemaCid: notesBundle.schemaCid,
+          cid: notesBundle.cid.toString(),
+          contentLink: `ipfs://${notesBundle.cid.toString()}`,
+          available: true,
+          unavailableReason: null,
+        });
+
+        const missingEntry = rootRes.entries.find(
+          (e) => e.name === "missing-doc",
+        )!;
+        expect(missingEntry).toMatchObject({
+          name: "missing-doc",
+          path: "missing-doc",
+          kind: "unknown",
+          cid: missingCid.toString(),
+          contentLink: `ipfs://${missingCid.toString()}`,
+          title: null,
+          description: null,
+          available: false,
+        });
+        expect(missingEntry.unavailableReason).toBeTruthy();
+
+        // 2. Inside Bundle: isInsideBundle true, hides .bundle.yaml and .bundle-type.yaml
+        const innerRes = (await host.query(
+          grant,
+          { kind: "fsLs", identityKey: "local:builtin", path: "notes-app" },
+          signal,
+        )) as ConsoleFsListResponse;
+        expect(innerRes.isInsideBundle).toBe(true);
+        expect(innerRes.parentPath).toBe("");
+        expect(innerRes.entries.map((e) => e.name)).toEqual([
+          "assets",
+          "index.md",
+        ]);
+
+        // 3. Pagination with limit: 2
+        const page1 = (await host.query(
+          grant,
+          {
+            kind: "fsLs",
+            identityKey: "local:builtin",
+            path: "big-dir",
+            limit: 2,
+          },
+          signal,
+        )) as ConsoleFsListResponse;
+        expect(page1.total).toBe(5);
+        expect(page1.truncated).toBe(true);
+        expect(page1.nextCursor).toBeTruthy();
+        expect(page1.entries.map((e) => e.name)).toEqual(["f1.txt", "f2.txt"]);
+
+        const page2 = (await host.query(
+          grant,
+          {
+            kind: "fsLs",
+            identityKey: "local:builtin",
+            path: "big-dir",
+            limit: 2,
+            cursor: page1.nextCursor!,
+          },
+          signal,
+        )) as ConsoleFsListResponse;
+        expect(page2.truncated).toBe(true);
+        expect(page2.entries.map((e) => e.name)).toEqual(["f3.txt", "f4.txt"]);
+
+        const page3 = (await host.query(
+          grant,
+          {
+            kind: "fsLs",
+            identityKey: "local:builtin",
+            path: "big-dir",
+            limit: 2,
+            cursor: page2.nextCursor!,
+          },
+          signal,
+        )) as ConsoleFsListResponse;
+        expect(page3.truncated).toBe(false);
+        expect(page3.nextCursor).toBeNull();
+        expect(page3.entries.map((e) => e.name)).toEqual(["f5.txt"]);
+      } finally {
+        await store.close();
+        await rm(tempDir, { recursive: true, force: true });
+      }
+    });
+
+    it("TC-03: fsStat returns Bundle/file details, marks unreadable manifest/missing block available:false, and throws PATH_NOT_FOUND for absent paths", async () => {
+      const tempDir = await mkdtemp(join(tmpdir(), "ipab-us01-tc03-"));
+      const store = new IpfsStore({ dataDir: join(tempDir, "store") });
+      try {
+        const readme = await putRawFile(store, "# My Bundle README");
+        const myBundle = await putTestBundle(store, {
+          title: "My Bundle",
+          description: "Complete bundle",
+          entry: "README.md",
+          extraEntries: [
+            { name: "README.md", cid: readme.cid, tsize: readme.tsize },
+          ],
+        });
+        const orphanBundle = await putTestBundle(store, {
+          title: "Orphan",
+          description: "Missing manifest",
+          omitManifestBlock: true,
+        });
+        const appsDir = await putDir(store, [
+          { name: "my-bundle", cid: myBundle.cid, tsize: myBundle.tsize },
+        ]);
+        const docsDir = await putDir(store, [
+          {
+            name: "orphan-bundle",
+            cid: orphanBundle.cid,
+            tsize: orphanBundle.tsize,
+          },
+        ]);
+        const rootDir = await putDir(store, [
+          { name: "apps", cid: appsDir.cid, tsize: appsDir.tsize },
+          { name: "docs", cid: docsDir.cid, tsize: docsDir.tsize },
+        ]);
+
+        const cCid = await fakeCid("console-us01-tc03");
+        const grant = createConsoleGrant({
+          runId: "run-console-1",
+          appCid: cCid,
+          currentBuiltinConsoleCid: cCid,
+          generation: "gen-1",
+          permissions: ["observe"],
+        })!;
+        const signal = new AbortController().signal;
+        const { host } = makeMockHost({
+          currentBuiltinConsoleCid: () => cCid,
+          fsStat: (params, sig) =>
+            statV7ConsoleFs({
+              store,
+              fsRootCid: rootDir.cid,
+              path: params.path,
+              skipRootFiles: new Set(),
+              source: "cache",
+              signal: sig,
+            }),
+        });
+
+        const bundleStat = (await host.query(
+          grant,
+          {
+            kind: "fsStat",
+            identityKey: "local:builtin",
+            path: "apps/my-bundle",
+          },
+          signal,
+        )) as ConsoleFsStatResponse;
+        expect(bundleStat.entry).toMatchObject({
+          name: "my-bundle",
+          path: "apps/my-bundle",
+          kind: "bundle",
+          title: "My Bundle",
+          description: "Complete bundle",
+          schemaCid: myBundle.schemaCid,
+          cid: myBundle.cid.toString(),
+          contentLink: `ipfs://${myBundle.cid.toString()}`,
+          available: true,
+          unavailableReason: null,
+        });
+
+        const fileStat = (await host.query(
+          grant,
+          {
+            kind: "fsStat",
+            identityKey: "local:builtin",
+            path: "apps/my-bundle/README.md",
+          },
+          signal,
+        )) as ConsoleFsStatResponse;
+        expect(fileStat.entry).toMatchObject({
+          name: "README.md",
+          path: "apps/my-bundle/README.md",
+          kind: "file",
+          size: readme.tsize,
+          cid: readme.cid.toString(),
+          contentLink: `ipfs://${readme.cid.toString()}`,
+          title: null,
+          description: null,
+          available: true,
+          unavailableReason: null,
+        });
+
+        const orphanStat = (await host.query(
+          grant,
+          {
+            kind: "fsStat",
+            identityKey: "local:builtin",
+            path: "docs/orphan-bundle",
+          },
+          signal,
+        )) as ConsoleFsStatResponse;
+        expect(orphanStat.entry).toMatchObject({
+          name: "orphan-bundle",
+          path: "docs/orphan-bundle",
+          kind: "bundle",
+          cid: orphanBundle.cid.toString(),
+          contentLink: `ipfs://${orphanBundle.cid.toString()}`,
+          title: null,
+          description: null,
+          available: false,
+        });
+        expect(orphanStat.entry.unavailableReason).toBeTruthy();
+
+        await expect(
+          host.query(
+            grant,
+            {
+              kind: "fsStat",
+              identityKey: "local:builtin",
+              path: "docs/does-not-exist",
+            },
+            signal,
+          ),
+        ).rejects.toMatchObject({ code: "PATH_NOT_FOUND" });
+      } finally {
+        await store.close();
+        await rm(tempDir, { recursive: true, force: true });
+      }
+    });
+
+    it("TC-04: fsSearch searches entire Swarm across local/hub/legacy, paginates with total/hasMore, and errors on offline missing blocks", async () => {
+      const tempDir = await realpath(
+        await mkdtemp(join(tmpdir(), "ipab-us01-tc04-")),
+      );
+      const store = new IpfsStore({ dataDir: join(tempDir, "store") });
+      const stateDir = join(tempDir, "state");
+      const state = new State(stateDir);
+      try {
+        const colorJson = await putRawFile(store, '{"primary":"#000"}');
+        const tokensDir = await putDir(store, [
+          { name: "color.json", cid: colorJson.cid, tsize: colorJson.tsize },
+        ]);
+        const kitIndex = await putRawFile(store, "# UI Design Kit");
+        const designKit = await putTestBundle(store, {
+          title: "UI Design Kit",
+          description: "Reusable tokens",
+          extraEntries: [
+            { name: "index.md", cid: kitIndex.cid, tsize: kitIndex.tsize },
+            { name: "tokens", cid: tokensDir.cid, tsize: tokensDir.tsize },
+          ],
+        });
+        const alphaDir = await putDir(store, [
+          { name: "design-kit", cid: designKit.cid, tsize: designKit.tsize },
+        ]);
+        const projectsDir = await putDir(store, [
+          { name: "alpha", cid: alphaDir.cid, tsize: alphaDir.tsize },
+        ]);
+
+        // 5 matching files for pagination test
+        const batchLinks = await Promise.all(
+          [1, 2, 3, 4, 5].map(async (i) => {
+            const f = await putRawFile(store, `note ${i}`);
+            return { name: `report-${i}.md`, cid: f.cid, tsize: f.tsize };
+          }),
+        );
+        const reportsDir = await putDir(store, batchLinks);
+
+        const localRoot = await putDir(store, [
+          { name: "projects", cid: projectsDir.cid, tsize: projectsDir.tsize },
+          { name: "reports", cid: reportsDir.cid, tsize: reportsDir.tsize },
+        ]);
+
+        // Offline broken hub root pointing to a missing subdirectory block
+        const missingSubDirBytes = new TextEncoder().encode("missing-subdir");
+        const missingSubDirCid = CID.createV1(
+          0x70,
+          await sha256.digest(missingSubDirBytes),
+        );
+        const brokenHubRoot = await putDir(store, [
+          { name: "broken", cid: missingSubDirCid, tsize: 10 },
+        ]);
+
+        const hubOkKey = "hub:https://hub.example:ed25519:owner1:swarm-ok";
+        const hubBrokenKey =
+          "hub:https://hub-offline.example:ed25519:owner2:swarm-broken";
+        const legacyKey = "legacy:https://legacy.example/swarm";
+
+        const cCid = await fakeCid("console-us01-tc04");
+        const grant = createConsoleGrant({
+          runId: "run-console-1",
+          appCid: cCid,
+          currentBuiltinConsoleCid: cCid,
+          generation: "gen-1",
+          permissions: ["observe"],
+        })!;
+        const signal = new AbortController().signal;
+
+        const { host } = makeMockHost({
+          currentBuiltinConsoleCid: () => cCid,
+          listSwarms: () => [
+            { cid: "local", alias: "local", local: true },
+            { cid: "https://legacy.example/swarm", alias: "old-space" },
+          ],
+          listHubSwarms: () =>
+            Promise.resolve([
+              {
+                alias: "team-hub",
+                url: "https://hub.example",
+                owner: "ed25519:owner1",
+                swarmId: "swarm-ok",
+                knownAuthorityEpoch: 1,
+                addedAt: "2026-12-08T00:00:00.000Z",
+              },
+              {
+                alias: "offline-hub",
+                url: "https://hub-offline.example",
+                owner: "ed25519:owner2",
+                swarmId: "swarm-broken",
+                knownAuthorityEpoch: 1,
+                addedAt: "2026-12-08T00:00:00.000Z",
+              },
+            ]),
+          fsSearch: async (params, sig) => {
+            if (params.target.identityKey === "local:builtin") {
+              return searchV7ConsoleFs({
+                state,
+                store,
+                indexKey: LOCAL_SWARM_URL,
+                fsRootCid: localRoot.cid,
+                skipRootFiles: new Set(),
+                q: params.q,
+                kind: params.kind,
+                limit: params.limit,
+                offset: params.offset,
+                signal: sig,
+              });
+            }
+            if (params.target.identityKey === hubOkKey) {
+              return searchV7ConsoleFs({
+                state,
+                store,
+                indexKey: hubOkKey,
+                fsRootCid: localRoot.cid,
+                skipRootFiles: new Set(),
+                q: params.q,
+                kind: params.kind,
+                limit: params.limit,
+                offset: params.offset,
+                signal: sig,
+              });
+            }
+            if (params.target.identityKey === hubBrokenKey) {
+              return searchV7ConsoleFs({
+                state,
+                store,
+                indexKey: hubBrokenKey,
+                fsRootCid: brokenHubRoot.cid,
+                skipRootFiles: new Set(),
+                q: params.q,
+                kind: params.kind,
+                limit: params.limit,
+                offset: params.offset,
+                signal: sig,
+              });
+            }
+            return searchLegacyConsoleFs({
+              store,
+              names: {
+                "legacy/design-kit": designKit.cid,
+                "legacy/tokens/color.json": colorJson.cid,
+              },
+              verifiedAt: "2026-12-08T01:00:00.000Z",
+              q: params.q,
+              kind: params.kind,
+              limit: params.limit,
+              offset: params.offset,
+              signal: sig,
+            });
+          },
+        });
+
+        // 1. Local search by Bundle description ("tokens") and Bundle-internal file ("color.json")
+        const byDesc = (await host.query(
+          grant,
+          {
+            kind: "fsSearch",
+            identityKey: "local:builtin",
+            q: "tokens",
+            limit: 30,
+            offset: 0,
+          },
+          signal,
+        )) as ConsoleFsSearchResponse;
+        expect(byDesc.scope).toBe("entire-swarm");
+        expect(
+          byDesc.matches.some(
+            (m) =>
+              m.path === "projects/alpha/design-kit" &&
+              m.kind === "bundle" &&
+              m.title === "UI Design Kit" &&
+              m.description === "Reusable tokens" &&
+              m.contentLink === `ipfs://${designKit.cid.toString()}`,
+          ),
+        ).toBe(true);
+
+        const byInnerFile = (await host.query(
+          grant,
+          {
+            kind: "fsSearch",
+            identityKey: "local:builtin",
+            q: "color.json",
+          },
+          signal,
+        )) as ConsoleFsSearchResponse;
+        expect(byInnerFile.matches).toHaveLength(1);
+        expect(byInnerFile.matches[0]).toMatchObject({
+          name: "color.json",
+          path: "projects/alpha/design-kit/tokens/color.json",
+          kind: "file",
+          cid: colorJson.cid.toString(),
+          contentLink: `ipfs://${colorJson.cid.toString()}`,
+        });
+
+        // 2. Hub and Legacy spaces both return valid ConsoleFsSearchResponse
+        const hubRes = (await host.query(
+          grant,
+          { kind: "fsSearch", identityKey: hubOkKey, q: "Design Kit" },
+          signal,
+        )) as ConsoleFsSearchResponse;
+        expect(hubRes.scope).toBe("entire-swarm");
+        expect(hubRes.matches[0]?.path).toBe("projects/alpha/design-kit");
+
+        const legacyRes = (await host.query(
+          grant,
+          { kind: "fsSearch", identityKey: legacyKey, q: "design-kit" },
+          signal,
+        )) as ConsoleFsSearchResponse;
+        expect(legacyRes.scope).toBe("entire-swarm");
+        expect(legacyRes.total).toBe(1);
+        expect(legacyRes.matches[0]).toMatchObject({
+          path: "legacy/design-kit",
+          kind: "bundle",
+          title: "UI Design Kit",
+        });
+
+        // 3. Pagination with limit: 2 over 5 matches
+        const p1 = (await host.query(
+          grant,
+          {
+            kind: "fsSearch",
+            identityKey: "local:builtin",
+            q: "report-",
+            limit: 2,
+            offset: 0,
+          },
+          signal,
+        )) as ConsoleFsSearchResponse;
+        expect(p1.total).toBe(5);
+        expect(p1.hasMore).toBe(true);
+        expect(p1.nextOffset).toBe(2);
+        expect(p1.matches).toHaveLength(2);
+
+        const p2 = (await host.query(
+          grant,
+          {
+            kind: "fsSearch",
+            identityKey: "local:builtin",
+            q: "report-",
+            limit: 2,
+            offset: p1.nextOffset!,
+          },
+          signal,
+        )) as ConsoleFsSearchResponse;
+        expect(p2.hasMore).toBe(true);
+        expect(p2.nextOffset).toBe(4);
+
+        const p3 = (await host.query(
+          grant,
+          {
+            kind: "fsSearch",
+            identityKey: "local:builtin",
+            q: "report-",
+            limit: 2,
+            offset: p2.nextOffset!,
+          },
+          signal,
+        )) as ConsoleFsSearchResponse;
+        expect(p3.hasMore).toBe(false);
+        expect(p3.nextOffset).toBeNull();
+        expect(p3.matches).toHaveLength(1);
+
+        // 4. Offline broken Hub throws structured error instead of returning fake empty matches
+        await expect(
+          host.query(
+            grant,
+            { kind: "fsSearch", identityKey: hubBrokenKey, q: "anything" },
+            signal,
+          ),
+        ).rejects.toMatchObject({ code: "CONSOLE_UNAVAILABLE" });
+      } finally {
+        state.close();
+        await store.close();
+        await rm(tempDir, { recursive: true, force: true });
+      }
+    });
+
+    it("TC-05: enforces ConsoleGrant authorization, Swarm identityKey scope, and strict input validation", async () => {
+      const cCid = await fakeCid("console-us01-tc05");
+      const otherCid = await fakeCid("non-console-app-tc05");
+      const grant = createConsoleGrant({
+        runId: "run-console-1",
+        appCid: cCid,
+        currentBuiltinConsoleCid: cCid,
+        generation: "gen-1",
+        permissions: ["observe"],
+      })!;
+      const signal = new AbortController().signal;
+
+      const fsLs = vi.fn();
+      const fsStat = vi.fn();
+      const fsSearch = vi.fn();
+      const getProfile = vi.fn(() => Promise.resolve({ displayName: "Wei" }));
+
+      const { host, activeRunIds } = makeMockHost({
+        currentBuiltinConsoleCid: () => cCid,
+        getProfile,
+        fsLs,
+        fsStat,
+        fsSearch,
+      });
+
+      // 1. Unregistered identityKeys, URLs, disk paths, and ipab:// URIs -> CONSOLE_STALE_TARGET
+      for (const badKey of [
+        "hub:https://evil.example:owner:999",
+        "/etc/passwd",
+        "ipab://unregistered",
+        "https://evil.example/swarm",
+      ]) {
+        await expect(
+          host.query(
+            grant,
+            { kind: "fsLs", identityKey: badKey, path: "" },
+            signal,
+          ),
+        ).rejects.toMatchObject({ code: "CONSOLE_STALE_TARGET" });
+        await expect(
+          host.query(
+            grant,
+            { kind: "fsStat", identityKey: badKey, path: "readme.txt" },
+            signal,
+          ),
+        ).rejects.toMatchObject({ code: "CONSOLE_STALE_TARGET" });
+        await expect(
+          host.query(
+            grant,
+            { kind: "fsSearch", identityKey: badKey, q: "test" },
+            signal,
+          ),
+        ).rejects.toMatchObject({ code: "CONSOLE_STALE_TARGET" });
+      }
+
+      // 2. Path traversal & control chars on fsLs / fsStat
+      for (const badPath of ["../secret", "a/../b", "foo\u0000bar"]) {
+        await expect(
+          host.query(
+            grant,
+            { kind: "fsLs", identityKey: "local:builtin", path: badPath },
+            signal,
+          ),
+        ).rejects.toMatchObject({ code: "CONSOLE_INVALID_ARGUMENT" });
+        await expect(
+          host.query(
+            grant,
+            { kind: "fsStat", identityKey: "local:builtin", path: badPath },
+            signal,
+          ),
+        ).rejects.toMatchObject({ code: "CONSOLE_INVALID_ARGUMENT" });
+      }
+
+      // 3. Invalid q, limit, offset on fsSearch and fsLs
+      for (const badReq of [
+        { kind: "fsLs", identityKey: "local:builtin", path: "", limit: 0 },
+        { kind: "fsLs", identityKey: "local:builtin", path: "", limit: 201 },
+        { kind: "fsSearch", identityKey: "local:builtin", q: "" },
+        {
+          kind: "fsSearch",
+          identityKey: "local:builtin",
+          q: "a".repeat(257),
+        },
+        { kind: "fsSearch", identityKey: "local:builtin", q: "bad\u0007q" },
+        {
+          kind: "fsSearch",
+          identityKey: "local:builtin",
+          q: "ok",
+          limit: 0,
+        },
+        {
+          kind: "fsSearch",
+          identityKey: "local:builtin",
+          q: "ok",
+          limit: 101,
+        },
+        {
+          kind: "fsSearch",
+          identityKey: "local:builtin",
+          q: "ok",
+          offset: -1,
+        },
+        {
+          kind: "fsSearch",
+          identityKey: "local:builtin",
+          q: "ok",
+          offset: MAX_SEARCH_OFFSET + 1,
+        },
+      ]) {
+        await expect(host.query(grant, badReq, signal)).rejects.toMatchObject({
+          code: "CONSOLE_INVALID_ARGUMENT",
+        });
+      }
+
+      // 4. Extra unknown fields rejected on all 4 queries
+      for (const reqWithExtra of [
+        { kind: "profile", extra: true },
+        { kind: "fsLs", identityKey: "local:builtin", path: "", extra: 1 },
+        { kind: "fsStat", identityKey: "local:builtin", path: "", extra: 1 },
+        {
+          kind: "fsSearch",
+          identityKey: "local:builtin",
+          q: "ok",
+          extra: 1,
+        },
+      ]) {
+        await expect(
+          host.query(grant, reqWithExtra, signal),
+        ).rejects.toMatchObject({ code: "CONSOLE_INVALID_ARGUMENT" });
+      }
+
+      // None of the invalid calls should have invoked underlying ports
+      expect(fsLs).not.toHaveBeenCalled();
+      expect(fsStat).not.toHaveBeenCalled();
+      expect(fsSearch).not.toHaveBeenCalled();
+      expect(getProfile).not.toHaveBeenCalled();
+
+      // 5. Uninjected fs ports return CONSOLE_UNAVAILABLE
+      const { host: hostNoFs } = makeMockHost({
+        currentBuiltinConsoleCid: () => cCid,
+      });
+      for (const req of [
+        { kind: "fsLs", identityKey: "local:builtin", path: "" },
+        { kind: "fsStat", identityKey: "local:builtin", path: "" },
+        { kind: "fsSearch", identityKey: "local:builtin", q: "ok" },
+      ]) {
+        await expect(hostNoFs.query(grant, req, signal)).rejects.toMatchObject({
+          code: "CONSOLE_UNAVAILABLE",
+        });
+      }
+
+      // 6. Unauthorized grants: forged non-builtin CID, expired generation, missing observe permission, ended run
+      const forgedCidGrant: ConsoleGrant = {
+        runId: "run-console-1",
+        appCid: otherCid,
+        permissions: ["observe"],
+        generation: "gen-1",
+      };
+      const expiredGenGrant: ConsoleGrant = {
+        runId: "run-console-1",
+        appCid: cCid,
+        permissions: ["observe"],
+        generation: "gen-old",
+      };
+      const noObserveGrant: ConsoleGrant = {
+        runId: "run-console-1",
+        appCid: cCid,
+        permissions: ["close-session"],
+        generation: "gen-1",
+      };
+
+      const allFourQueries = [
+        { kind: "profile" },
+        { kind: "fsLs", identityKey: "local:builtin", path: "" },
+        { kind: "fsStat", identityKey: "local:builtin", path: "" },
+        { kind: "fsSearch", identityKey: "local:builtin", q: "ok" },
+      ];
+      for (const badGrant of [
+        null,
+        forgedCidGrant,
+        expiredGenGrant,
+        noObserveGrant,
+      ]) {
+        for (const req of allFourQueries) {
+          await expect(host.query(badGrant, req, signal)).rejects.toMatchObject(
+            { code: "CONSOLE_FORBIDDEN" },
+          );
+        }
+      }
+
+      activeRunIds.delete("run-console-1");
+      for (const req of allFourQueries) {
+        await expect(host.query(grant, req, signal)).rejects.toMatchObject({
+          code: "CONSOLE_FORBIDDEN",
+        });
+      }
     });
   },
 );

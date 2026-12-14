@@ -479,7 +479,11 @@ describe("daemon-mcp-shell branch coverage", { tags: ["unit"] }, () => {
       {
         jsonrpc: "2.0",
         method: "ui/notifications/tool-result",
-        params: { sessionId: "s-null", webUrl: "not a url" },
+        params: {
+          _meta: { "io.ipab/session-view": { version: 1 } },
+          sessionId: "s-null",
+          webUrl: "not a url",
+        },
       },
       rig.outerParent,
     );
@@ -492,6 +496,7 @@ describe("daemon-mcp-shell branch coverage", { tags: ["unit"] }, () => {
         jsonrpc: "2.0",
         method: "ui/notifications/tool-result",
         params: {
+          _meta: { "io.ipab/session-view": { version: 1 } },
           sessionId: "s-content",
           viewUri: "  ui://v1  ",
           webUrl: "https://example.com/ui",
@@ -508,6 +513,7 @@ describe("daemon-mcp-shell branch coverage", { tags: ["unit"] }, () => {
         jsonrpc: "2.0",
         method: "ui/notifications/tool-result",
         params: {
+          _meta: { "io.ipab/session-view": { version: 1 } },
           sessionId: "s-top",
           webUrl: "http://user:pass@127.0.0.1:8080/ui",
         },
@@ -522,7 +528,10 @@ describe("daemon-mcp-shell branch coverage", { tags: ["unit"] }, () => {
       {
         jsonrpc: "2.0",
         method: "ui/notifications/tool-result",
-        params: { sessionId: "s-err1" },
+        params: {
+          _meta: { "io.ipab/session-view": { version: 1 } },
+          sessionId: "s-err1",
+        },
       },
       rig.outerParent,
     );
@@ -539,7 +548,10 @@ describe("daemon-mcp-shell branch coverage", { tags: ["unit"] }, () => {
       {
         jsonrpc: "2.0",
         method: "ui/notifications/tool-result",
-        params: { sessionId: "s-err2" },
+        params: {
+          _meta: { "io.ipab/session-view": { version: 1 } },
+          sessionId: "s-err2",
+        },
       },
       rig.outerParent,
     );
@@ -557,7 +569,10 @@ describe("daemon-mcp-shell branch coverage", { tags: ["unit"] }, () => {
       {
         jsonrpc: "2.0",
         method: "ui/notifications/tool-result",
-        params: { sessionId: "s-throw" },
+        params: {
+          _meta: { "io.ipab/session-view": { version: 1 } },
+          sessionId: "s-throw",
+        },
       },
       rigA.outerParent,
     );
@@ -576,7 +591,10 @@ describe("daemon-mcp-shell branch coverage", { tags: ["unit"] }, () => {
       {
         jsonrpc: "2.0",
         method: "ui/notifications/tool-result",
-        params: { sessionId: "s-first" },
+        params: {
+          _meta: { "io.ipab/session-view": { version: 1 } },
+          sessionId: "s-first",
+        },
       },
       rigB.outerParent,
     );
@@ -585,7 +603,10 @@ describe("daemon-mcp-shell branch coverage", { tags: ["unit"] }, () => {
       {
         jsonrpc: "2.0",
         method: "ui/notifications/tool-result",
-        params: { sessionId: "s-second" },
+        params: {
+          _meta: { "io.ipab/session-view": { version: 1 } },
+          sessionId: "s-second",
+        },
       },
       rigB.outerParent,
     );
@@ -614,7 +635,10 @@ describe("daemon-mcp-shell branch coverage", { tags: ["unit"] }, () => {
       {
         jsonrpc: "2.0",
         method: "ui/notifications/tool-result",
-        params: { sessionId: "s-disposed" },
+        params: {
+          _meta: { "io.ipab/session-view": { version: 1 } },
+          sessionId: "s-disposed",
+        },
       },
       rigC.outerParent,
     );
@@ -713,7 +737,10 @@ describe("daemon-mcp-shell branch coverage", { tags: ["unit"] }, () => {
       {
         jsonrpc: "2.0",
         method: "ui/notifications/tool-result",
-        params: { structuredContent: { sessionId: "s-live" } },
+        params: {
+          _meta: { "io.ipab/session-view": { version: 1 } },
+          structuredContent: { sessionId: "s-live" },
+        },
       },
       rig.outerParent,
     );
@@ -761,7 +788,10 @@ describe("daemon-mcp-shell branch coverage", { tags: ["unit"] }, () => {
       {
         jsonrpc: "2.0",
         method: "ui/notifications/tool-result",
-        params: { sessionId: "s-live" },
+        params: {
+          _meta: { "io.ipab/session-view": { version: 1 } },
+          sessionId: "s-live",
+        },
       },
       rig.outerParent,
     );
@@ -857,7 +887,10 @@ describe("daemon-mcp-shell branch coverage", { tags: ["unit"] }, () => {
       {
         jsonrpc: "2.0",
         method: "ui/notifications/tool-result",
-        params: { sessionId: "s-td3" },
+        params: {
+          _meta: { "io.ipab/session-view": { version: 1 } },
+          sessionId: "s-td3",
+        },
       },
       rig3.outerParent,
     );
@@ -879,7 +912,7 @@ describe("daemon-mcp-shell branch coverage", { tags: ["unit"] }, () => {
     ).toBeUndefined();
   });
 
-  it("covers resources/read, tool-result unwrapping, and outer capability guards for update-model-context, message, and open-link", async () => {
+  it("covers resources/read, raw tool results, and outer capability guards for update-model-context, message, and open-link", async () => {
     const rig = createShellRig({ teardownTimeoutMs: 50 });
 
     // Start with explicit empty capabilities so updateModelContext/message/openLinks are disallowed
@@ -934,7 +967,10 @@ describe("daemon-mcp-shell branch coverage", { tags: ["unit"] }, () => {
       {
         jsonrpc: "2.0",
         method: "ui/notifications/tool-result",
-        params: { structuredContent: { sessionId: "s-rr" } },
+        params: {
+          _meta: { "io.ipab/session-view": { version: 1 } },
+          structuredContent: { sessionId: "s-rr" },
+        },
       },
       rig.outerParent,
     );
@@ -950,7 +986,7 @@ describe("daemon-mcp-shell branch coverage", { tags: ["unit"] }, () => {
     await Promise.resolve();
     await Promise.resolve();
 
-    // Tool-result unwrapping variants: structuredContent.result (record with content, plain record with isError+_meta, array) and legacy sessionId+tool+result
+    // Business fields are not routing or unwrapping contracts.
     for (const params of [
       {
         structuredContent: {
@@ -1532,7 +1568,13 @@ describe("daemon-mcp dispatchTool branch coverage", { tags: ["unit"] }, () => {
       arguments: "not-a-record",
     });
     expect(called.isError).toBe(true);
-    expect((called.content[0] as { text: string }).text).toContain("(error)");
+    expect(called).toEqual({
+      content: [],
+      isError: true,
+      _meta: {
+        "io.ipab/session-call": { version: 1, sessionId: "s-ro", tool: "fail" },
+      },
+    });
 
     const uiCalled = await server.dispatchTool("session_ui_call", {
       sessionId: "s-ro",

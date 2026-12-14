@@ -261,6 +261,7 @@ describe(
           jsonrpc: "2.0",
           method: "ui/notifications/tool-result",
           params: {
+            _meta: { "io.ipab/session-view": { version: 1 } },
             structuredContent: {
               sessionId: "sess-1",
               viewUri: "ui://fake/view",
@@ -478,7 +479,11 @@ describe(
         {
           jsonrpc: "2.0",
           method: "ui/notifications/tool-result",
-          params: { sessionId: "sess-1", viewUri: "ui://fake/view" },
+          params: {
+            _meta: { "io.ipab/session-view": { version: 1 } },
+            sessionId: "sess-1",
+            viewUri: "ui://fake/view",
+          },
         },
         host.outer,
       );
@@ -520,7 +525,10 @@ describe("TC-37: multi-session closure isolation", { tags: ["unit"] }, () => {
       {
         jsonrpc: "2.0",
         method: "ui/notifications/tool-result",
-        params: { sessionId: "sess-A" },
+        params: {
+          _meta: { "io.ipab/session-view": { version: 1 } },
+          sessionId: "sess-A",
+        },
       },
       first.outer,
     );
@@ -528,7 +536,10 @@ describe("TC-37: multi-session closure isolation", { tags: ["unit"] }, () => {
       {
         jsonrpc: "2.0",
         method: "ui/notifications/tool-result",
-        params: { sessionId: "sess-B" },
+        params: {
+          _meta: { "io.ipab/session-view": { version: 1 } },
+          sessionId: "sess-B",
+        },
       },
       second.outer,
     );
@@ -569,7 +580,11 @@ describe(
           {
             jsonrpc: "2.0",
             method: "ui/notifications/tool-result",
-            params: { sessionId, viewUri },
+            params: {
+              _meta: { "io.ipab/session-view": { version: 1 } },
+              sessionId,
+              viewUri,
+            },
           },
           host.outer,
         );
@@ -656,7 +671,10 @@ describe(
         {
           jsonrpc: "2.0",
           method: "ui/notifications/tool-result",
-          params: { sessionId: structured.sessionId },
+          params: {
+            _meta: { "io.ipab/session-view": { version: 1 } },
+            sessionId: structured.sessionId,
+          },
         },
         host.outer,
       );
@@ -733,6 +751,7 @@ describe(
             jsonrpc: "2.0",
             method: "ui/notifications/tool-result",
             params: {
+              _meta: { "io.ipab/session-view": { version: 1 } },
               structuredContent: {
                 sessionId: "sess-1",
                 viewUri: "ui://fake/view",
@@ -894,7 +913,7 @@ describe(
             params: {
               content: [{ type: "text", text: "announced" }],
               isError: false,
-              _meta: { source: "test" },
+              _meta: { source: "test", "io.ipab/session-view": { version: 1 } },
               structuredContent: {
                 sessionId: `s-${terminalStatus}`,
                 viewUri: "ui://fake/v",
@@ -1093,7 +1112,10 @@ describe("TC-39: rendered shell fallback", { tags: ["unit"] }, () => {
         {
           jsonrpc: "2.0",
           method: "ui/notifications/tool-result",
-          params: { structuredContent: { sessionId, webUrl } },
+          params: {
+            _meta: { "io.ipab/session-view": { version: 1 } },
+            structuredContent: { sessionId, webUrl },
+          },
         },
         parent,
       );
@@ -1360,6 +1382,7 @@ describe("TC-39: rendered shell fallback", { tags: ["unit"] }, () => {
         jsonrpc: "2.0",
         method: "ui/notifications/tool-result",
         params: {
+          _meta: { "io.ipab/session-view": { version: 1 } },
           structuredContent: { sessionId: "s-err", viewUri: "ui://app/main" },
         },
       },
@@ -1375,6 +1398,7 @@ describe("TC-39: rendered shell fallback", { tags: ["unit"] }, () => {
         jsonrpc: "2.0",
         method: "ui/notifications/tool-result",
         params: {
+          _meta: { "io.ipab/session-view": { version: 1 } },
           structuredContent: { sessionId: "s-ok", viewUri: "ui://app/main" },
         },
       },
@@ -1476,7 +1500,7 @@ describe("TC-39: rendered shell fallback", { tags: ["unit"] }, () => {
     ).toBe(true);
   });
 
-  it("covers resources/read, capability forwarding, unwrapToolResultParams shapes, and unknown methods", async () => {
+  it("covers resources/read, capability forwarding, raw business-shaped results, and unknown methods", async () => {
     vi.useFakeTimers();
     let caps: Record<string, unknown> = {};
     let outerMode: "ok" | "isError" | "plain" | "reject" = "ok";
@@ -1487,7 +1511,10 @@ describe("TC-39: rendered shell fallback", { tags: ["unit"] }, () => {
           hostCapabilities: caps,
         };
       }
-      if (req.method === "tools/call" && req.params.name === "session_ui_get") {
+      if (
+        req.method === "tools/call" &&
+        req.params.name === "session_ui_fetch"
+      ) {
         return {
           structuredContent: {
             html: "<html><body>v</body></html>",
@@ -1589,12 +1616,16 @@ describe("TC-39: rendered shell fallback", { tags: ["unit"] }, () => {
         jsonrpc: "2.0",
         method: "ui/notifications/tool-result",
         params: {
+          _meta: { "io.ipab/session-view": { version: 1 } },
           structuredContent: { sessionId: "s-cap", viewUri: "ui://app/v" },
         },
       },
       outerSrc,
     );
     await vi.advanceTimersByTimeAsync(0);
+    await vi.waitFor(() => {
+      expect(controller!.getState().mounted).toBe(true);
+    });
     controller.handleMessage(
       {
         jsonrpc: "2.0",
@@ -1609,7 +1640,7 @@ describe("TC-39: rendered shell fallback", { tags: ["unit"] }, () => {
       innerSrc,
     );
 
-    // Test unwrapToolResultParams shapes via tool-result notifications
+    // Business-shaped fields must remain raw, never treated as old wrappers.
     for (const params of [
       {
         structuredContent: {
@@ -1650,6 +1681,14 @@ describe("TC-39: rendered shell fallback", { tags: ["unit"] }, () => {
         { jsonrpc: "2.0", method: "ui/notifications/tool-result", params },
         outerSrc,
       );
+      expect(
+        host.recorded.filter((entry) => entry.origin === "inner").at(-1)
+          ?.message,
+      ).toEqual({
+        jsonrpc: "2.0",
+        method: "ui/notifications/tool-result",
+        params,
+      });
     }
 
     // resources/read: ok, isError, plain, reject
@@ -1872,6 +1911,7 @@ describe(
           jsonrpc: "2.0",
           method: "ui/notifications/tool-result",
           params: {
+            _meta: { "io.ipab/session-view": { version: 1 } },
             structuredContent: {
               sessionId: "s1",
               viewUri: "ui://app/viewer",
@@ -1927,6 +1967,7 @@ describe(
             jsonrpc: "2.0",
             method: "ui/notifications/tool-result",
             params: {
+              _meta: { "io.ipab/session-view": { version: 1 } },
               structuredContent: {
                 sessionId: sid,
                 viewUri: "ui://app/v",
@@ -1974,6 +2015,7 @@ describe(
           jsonrpc: "2.0",
           method: "ui/notifications/tool-result",
           params: {
+            _meta: { "io.ipab/session-view": { version: 1 } },
             structuredContent: {
               sessionId: "s1",
               viewUri: "ui://app/v1",
@@ -2018,6 +2060,7 @@ describe(
           jsonrpc: "2.0",
           method: "ui/notifications/tool-result",
           params: {
+            _meta: { "io.ipab/session-view": { version: 1 } },
             structuredContent: {
               sessionId: "s2",
               viewUri: "ui://app/v2",
@@ -2073,6 +2116,7 @@ describe(
             jsonrpc: "2.0",
             method: "ui/notifications/tool-result",
             params: {
+              _meta: { "io.ipab/session-view": { version: 1 } },
               structuredContent: {
                 sessionId: "s-csp-var",
                 viewUri: "ui://app/v",
@@ -2115,6 +2159,7 @@ describe(
           jsonrpc: "2.0",
           method: "ui/notifications/tool-result",
           params: {
+            _meta: { "io.ipab/session-view": { version: 1 } },
             structuredContent: {
               sessionId: "s-srcdoc-err",
               viewUri: "ui://app/v",
@@ -2214,6 +2259,7 @@ describe(
           jsonrpc: "2.0",
           method: "ui/notifications/tool-result",
           params: {
+            _meta: { "io.ipab/session-view": { version: 1 } },
             structuredContent: {
               sessionId: "s-inline",
               viewUri: "ui://app/v1",
@@ -2294,6 +2340,7 @@ describe(
           jsonrpc: "2.0",
           method: "ui/notifications/tool-result",
           params: {
+            _meta: { "io.ipab/session-view": { version: 1 } },
             structuredContent: {
               sessionId: "s1",
               viewUri: "ui://app/v1",
@@ -2369,6 +2416,7 @@ describe(
           jsonrpc: "2.0",
           method: "ui/notifications/tool-result",
           params: {
+            _meta: { "io.ipab/session-view": { version: 1 } },
             structuredContent: {
               sessionId: "g1",
               viewUri: "ui://app/g1",
@@ -2391,6 +2439,7 @@ describe(
           jsonrpc: "2.0",
           method: "ui/notifications/tool-result",
           params: {
+            _meta: { "io.ipab/session-view": { version: 1 } },
             structuredContent: {
               sessionId: "g2",
               viewUri: "ui://app/g2",
@@ -2467,6 +2516,7 @@ describe(
           jsonrpc: "2.0",
           method: "ui/notifications/tool-result",
           params: {
+            _meta: { "io.ipab/session-view": { version: 1 } },
             structuredContent: {
               sessionId: "s-dbl",
               viewUri: "ui://app/dbl",
@@ -2555,6 +2605,7 @@ describe(
             jsonrpc: "2.0",
             method: "ui/notifications/tool-result",
             params: {
+              _meta: { "io.ipab/session-view": { version: 1 } },
               structuredContent: {
                 sessionId: `sess-${mode}`,
                 viewUri: "ui://app/main",
@@ -2782,6 +2833,7 @@ describe(
           jsonrpc: "2.0",
           method: "ui/notifications/tool-result",
           params: {
+            _meta: { "io.ipab/session-view": { version: 1 } },
             structuredContent: {
               sessionId: "s-stale",
               viewUri: "ui://app/v1",

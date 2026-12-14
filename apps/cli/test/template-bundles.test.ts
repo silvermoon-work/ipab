@@ -1,5 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { mkdir, readFile, writeFile, rename } from "node:fs/promises";
+import {
+  mkdir,
+  readFile,
+  writeFile,
+  rename,
+  symlink,
+  realpath,
+} from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { execFile } from "node:child_process";
@@ -86,6 +93,51 @@ describe("Data-only Template Bundles", { tags: ["release-e2e"] }, () => {
     vi.unstubAllEnvs();
     await work.cleanup();
   });
+  it(
+    "TC-01: compiles rendered Open App server and browser against current workspace declarations",
+    { timeout: 40_000 },
+    async () => {
+      const source = fileURLToPath(
+        new URL("../../../templates/open-app/", import.meta.url),
+      );
+      const rendered = await appTemplate(source, "native-template", {
+        parameters: ["openSdkDependency=0.1.0-rc.4"],
+      });
+      const project = join(work.root, "native-template");
+      await scaffoldFiles(project, rendered.files);
+      const workspace = fileURLToPath(new URL("../../../", import.meta.url));
+      for (const parts of [
+        ["@ipab", "open-sdk"],
+        ["typescript"],
+        ["zod"],
+        ["@types", "node"],
+      ]) {
+        const dependency = join("node_modules", ...parts);
+        await mkdir(dirname(join(project, dependency)), { recursive: true });
+        await symlink(
+          await realpath(join(workspace, dependency)),
+          join(project, dependency),
+          "junction",
+        );
+      }
+      const compiled = await promisify(execFile)(
+        process.execPath,
+        ["scripts/typecheck.mjs"],
+        {
+          cwd: project,
+          timeout: 30_000,
+        },
+      ).catch((error: unknown) => {
+        if (error instanceof Error && "stdout" in error) {
+          throw new Error(`${error.message}\n${String(error.stdout)}`, {
+            cause: error,
+          });
+        }
+        throw error;
+      });
+      expect(compiled.stderr).toBe("");
+    },
+  );
   it("uses an existing relative template directory offline instead of treating it as a Swarm selector", async () => {
     const directory = join(work.root, "local-template");
     await scaffoldFiles(

@@ -134,7 +134,7 @@ export function McpExplorer() {
                     .map((item: unknown) => text(record(item).text))
                     .join("\n")
                 : "Explorer action failed";
-              throw new Error(message);
+              throw new Error(message || "Explorer action failed");
             }
             return record(result.structuredContent).result;
           } finally {

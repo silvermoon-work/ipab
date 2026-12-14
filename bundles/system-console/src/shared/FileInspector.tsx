@@ -1,0 +1,299 @@
+import { useEffect } from "react";
+import {
+  AlertTriangle,
+  ChevronLeft,
+  FileText,
+  Folder,
+  FolderOpen,
+  HelpCircle,
+  Package,
+  RefreshCw,
+} from "lucide-react";
+import {
+  entryDisplayName,
+  entryKindLabel,
+  formatBytes,
+  formatCidContentLink,
+  type ConsoleFsEntry,
+  type ConsoleFsEntryKind,
+  type ConsoleFsStatResponse,
+} from "./model.js";
+import { CopyContentLinkAction } from "./CopyContentLinkAction.js";
+
+export function EntryKindIcon({
+  kind,
+  available = true,
+  size = 15,
+}: {
+  readonly kind: ConsoleFsEntryKind;
+  readonly available?: boolean;
+  readonly size?: number;
+}) {
+  if (!available) {
+    return (
+      <AlertTriangle
+        size={size}
+        aria-hidden="true"
+        className="entry-icon entry-icon-warn"
+      />
+    );
+  }
+  if (kind === "bundle") {
+    return (
+      <Package
+        size={size}
+        aria-hidden="true"
+        className="entry-icon entry-icon-bundle"
+      />
+    );
+  }
+  if (kind === "dir") {
+    return (
+      <Folder
+        size={size}
+        aria-hidden="true"
+        className="entry-icon entry-icon-dir"
+      />
+    );
+  }
+  if (kind === "file") {
+    return (
+      <FileText
+        size={size}
+        aria-hidden="true"
+        className="entry-icon entry-icon-file"
+      />
+    );
+  }
+  return (
+    <HelpCircle
+      size={size}
+      aria-hidden="true"
+      className="entry-icon entry-icon-unknown"
+    />
+  );
+}
+
+export interface FileInspectorProps {
+  readonly swarmName: string;
+  readonly entry: ConsoleFsEntry | null;
+  readonly statResponse: ConsoleFsStatResponse | null;
+  readonly statLoading: boolean;
+  readonly statError: string | null;
+  readonly onRetryStat: () => void;
+  readonly onEnterBundle: (path: string) => void;
+  readonly isNarrow: boolean;
+  readonly onCloseNarrow?: () => void;
+}
+
+export function FileInspector({
+  swarmName,
+  entry,
+  statResponse,
+  statLoading,
+  statError,
+  onRetryStat,
+  onEnterBundle,
+  isNarrow,
+  onCloseNarrow,
+}: FileInspectorProps) {
+  useEffect(() => {
+    if (!isNarrow || !entry || !onCloseNarrow) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        onCloseNarrow();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [isNarrow, entry, onCloseNarrow]);
+
+  if (!entry) {
+    if (isNarrow) return null;
+    return (
+      <aside className="inspector-panel inspector-empty" aria-label="对象详情">
+        <p className="muted">
+          在左侧列表中单击任意 Bundle、目录或文件以查看基本信息与完整 CID。
+        </p>
+      </aside>
+    );
+  }
+
+  const effectiveEntry =
+    statResponse && statResponse.entry.path === entry.path
+      ? statResponse.entry
+      : entry;
+  const displayName = entryDisplayName(effectiveEntry);
+  const contentLink =
+    effectiveEntry.contentLink ?? formatCidContentLink(effectiveEntry.cid);
+
+  return (
+    <aside
+      className={
+        isNarrow ? "inspector-panel inspector-panel-narrow" : "inspector-panel"
+      }
+      aria-label="对象详情"
+      data-testid="file-inspector"
+    >
+      {isNarrow && onCloseNarrow && (
+        <div className="inspector-narrow-bar">
+          <button
+            type="button"
+            className="icon-btn"
+            aria-label="返回列表"
+            title="返回列表"
+            onClick={onCloseNarrow}
+          >
+            <ChevronLeft size={16} aria-hidden="true" />
+          </button>
+        </div>
+      )}
+
+      <header className="inspector-hero">
+        <div className="inspector-hero-icon">
+          <EntryKindIcon
+            kind={effectiveEntry.kind}
+            available={effectiveEntry.available}
+            size={30}
+          />
+        </div>
+        <div className="inspector-hero-text">
+          <h3 className="inspector-title">{displayName}</h3>
+          <p className="inspector-subtitle">
+            {entryKindLabel(effectiveEntry.kind)} · {swarmName}
+            {effectiveEntry.kind === "bundle" &&
+              effectiveEntry.title &&
+              effectiveEntry.title !== effectiveEntry.name && (
+                <span className="mono"> ({effectiveEntry.name})</span>
+              )}
+          </p>
+        </div>
+        {(statLoading || !effectiveEntry.available) && (
+          <div className="badge-row">
+            {statLoading && (
+              <span className="badge badge-muted">加载详情中…</span>
+            )}
+            {!effectiveEntry.available && (
+              <span className="badge badge-warn">
+                <AlertTriangle
+                  size={12}
+                  aria-hidden="true"
+                  className="badge-icon"
+                />
+                记录存在 · 内容暂不可用
+              </span>
+            )}
+          </div>
+        )}
+      </header>
+
+      <div className="inspector-actions">
+        <CopyContentLinkAction
+          cid={effectiveEntry.cid}
+          contentLink={effectiveEntry.contentLink}
+          unavailable={!effectiveEntry.available}
+        />
+        {effectiveEntry.kind === "bundle" && effectiveEntry.available && (
+          <button
+            type="button"
+            className="icon-btn"
+            aria-label="进入内部文件"
+            title="进入内部文件"
+            onClick={() => {
+              onEnterBundle(effectiveEntry.path);
+            }}
+          >
+            <FolderOpen size={15} aria-hidden="true" />
+          </button>
+        )}
+      </div>
+
+      {!effectiveEntry.available && (
+        <div className="notice-banner inspector-unavailable" role="status">
+          <div>
+            <strong>已找到该名称记录，但当前无法取得其内容。</strong>
+            <p className="inspector-unavailable-reason">
+              {effectiveEntry.unavailableReason ??
+                "本地缓存缺少该内容块或远端暂不可达，无法读取完整内容。"}
+            </p>
+          </div>
+        </div>
+      )}
+
+      {statError && (
+        <div className="alert-banner alert-banner-row" role="alert">
+          <span>
+            <strong>详情读取失败：</strong>
+            {statError}
+          </span>
+          <button
+            type="button"
+            className="icon-btn"
+            aria-label="重试"
+            title="重试"
+            onClick={onRetryStat}
+          >
+            <RefreshCw size={14} aria-hidden="true" />
+          </button>
+        </div>
+      )}
+
+      <div className="inspector-info-section">
+        <div className="inspector-section-label">Information</div>
+        <dl className="inspector-info-list">
+          <div className="inspector-info-row">
+            <dt>所属 Swarm</dt>
+            <dd className="inspector-value">{swarmName}</dd>
+          </div>
+          <div className="inspector-info-row">
+            <dt>路径</dt>
+            <dd className="mono inspector-value">{effectiveEntry.path}</dd>
+          </div>
+          <div className="inspector-info-row">
+            <dt>简介</dt>
+            <dd className="inspector-value">
+              {effectiveEntry.description ? (
+                effectiveEntry.description
+              ) : (
+                <span className="muted">暂无简介</span>
+              )}
+            </dd>
+          </div>
+          {effectiveEntry.size !== null && (
+            <div className="inspector-info-row">
+              <dt>大小</dt>
+              <dd className="mono inspector-value">
+                {formatBytes(effectiveEntry.size)}
+              </dd>
+            </div>
+          )}
+          {effectiveEntry.entryCount !== null && (
+            <div className="inspector-info-row">
+              <dt>条目数</dt>
+              <dd className="mono inspector-value">
+                {effectiveEntry.entryCount}
+              </dd>
+            </div>
+          )}
+          <div className="inspector-info-row inspector-info-row-stack">
+            <dt>完整 CID</dt>
+            <dd className="mono inspector-value">
+              {effectiveEntry.cid ?? "无可用 CID"}
+            </dd>
+          </div>
+          <div className="inspector-info-row inspector-info-row-stack">
+            <dt>内容链接</dt>
+            <dd className="mono inspector-value">{contentLink ?? "—"}</dd>
+          </div>
+        </dl>
+      </div>
+
+      <p className="footnote">
+        CID 标识当前这份确定内容；内容变化后会生成新的
+        CID。复制链接仅传递内容标识，不保证接收方一定具备获取该内容的网络或权限条件。
+      </p>
+    </aside>
+  );
+}

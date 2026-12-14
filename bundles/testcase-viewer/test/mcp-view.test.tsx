@@ -61,6 +61,7 @@ function setupHostMock(
             jsonrpc: "2.0",
             id: rpc.id,
             result: {
+              content: [],
               structuredContent: options.statePayload ?? {
                 model: {
                   testcase: testcase(),

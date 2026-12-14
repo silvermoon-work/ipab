@@ -93,17 +93,18 @@ const saveInputSchema = z
   })
   .strict();
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return value !== null && typeof value === "object" && !Array.isArray(value);
-}
-
 function toToolInputSchema(parser: SchemaParser<unknown>): z.ZodType {
-  return parser instanceof z.ZodType ? parser : z.looseObject({});
+  const schema = parser instanceof z.ZodType ? parser : z.looseObject({});
+  // Advertise the author schema, but preserve raw arguments until the session
+  // checks its budget and parses them. SDK-side parsing could strip fields first.
+  return z.looseObject({}).meta(z.toJSONSchema(schema, { io: "input" }));
 }
 
 function formatErrorResult(error: unknown): McpAppToolResult {
   const message =
-    error instanceof Error ? error.message : "Editor tool execution failed";
+    error instanceof Error && error.name !== "ZodError"
+      ? error.message.slice(0, 2048)
+      : "Tool input or execution validation failed";
   return {
     isError: true,
     content: [{ type: "text", text: message }],
@@ -188,12 +189,7 @@ function buildOpenMcpServer<Model>(
       ...(queryDef.viewUri !== undefined ? { viewUri: queryDef.viewUri } : {}),
       handler: async (input, context) => {
         try {
-          const output = await session.query(name, input, context.signal);
-          const text = output === undefined ? "null" : JSON.stringify(output);
-          return {
-            content: [{ type: "text", text }],
-            ...(isRecord(output) ? { structuredContent: output } : {}),
-          };
+          return await session.query(name, input, context.signal);
         } catch (error) {
           return formatErrorResult(error);
         }
@@ -212,15 +208,8 @@ function buildOpenMcpServer<Model>(
         visibility: ["model", "app"],
         handler: async (input, context) => {
           try {
-            const nextState = await session.apply(name, input, context.signal);
-            const payload: Record<string, unknown> = {
-              model: nextState.model,
-              meta: nextState.meta,
-            };
-            return {
-              content: [{ type: "text", text: JSON.stringify(payload) }],
-              structuredContent: payload,
-            };
+            const outcome = await session.apply(name, input, context.signal);
+            return outcome.result;
           } catch (error) {
             return formatErrorResult(error);
           }

@@ -417,6 +417,51 @@ describe(
         ).toBeLessThanOrEqual(1);
       },
     );
+
+    it(
+      "transparently reconnects and runs a non-idempotent write once when the old Daemon port refuses TCP connect (ECONNREFUSED)",
+      { timeout: 20_000 },
+      async () => {
+        const firstUpstream = await new FakeUpstream().start();
+        const secondUpstream = await new FakeUpstream().start();
+        let activeUpstream = firstUpstream;
+        const { stdin, frames } = proxyFor({
+          resolveEndpoint: () => Promise.resolve(activeUpstream.endpoint()),
+        });
+
+        try {
+          stdin.write(initializeLine());
+          stdin.write(initializedLine);
+          await waitFor(() => frames.some((frame) => frame.id === 1));
+
+          // Simulate `ipab daemon restart`: old port stops listening before
+          // the next non-idempotent tool call is sent.
+          await firstUpstream.stop();
+          activeUpstream = secondUpstream;
+
+          stdin.write(callLine(4, "session_exec"));
+          await waitFor(() => frames.some((frame) => frame.id === 4));
+
+          const payload = frames.find((frame) => frame.id === 4) as {
+            result?: {
+              isError?: boolean;
+              structuredContent?: { ok?: boolean; tool?: string };
+            };
+          };
+          expect(payload.result?.isError).not.toBe(true);
+          expect(payload.result?.structuredContent).toEqual({
+            tool: "session_exec",
+          });
+          expect(
+            secondUpstream.toolCalls.filter((name) => name === "session_exec")
+              .length,
+          ).toBe(1);
+        } finally {
+          await firstUpstream.stop();
+          await secondUpstream.stop();
+        }
+      },
+    );
   },
 );
 

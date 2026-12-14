@@ -44,7 +44,7 @@ const editor = defineEditor({
     inc: {
       description: "Increment",
       input: z.object({}).strict(),
-      apply: (prev) => ({ count: prev.count + 1 }),
+      apply: (prev) => ({ model: { count: prev.count + 1 } }),
     },
   },
 });

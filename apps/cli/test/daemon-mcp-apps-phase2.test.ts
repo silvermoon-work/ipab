@@ -4,11 +4,17 @@ import { runInNewContext } from "node:vm";
 import { afterEach, describe, expect, it } from "vitest";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import {
+  CallToolResultSchema,
+  type CallToolResult,
   CallToolRequestSchema,
   ListResourcesRequestSchema,
   ListToolsRequestSchema,
   ReadResourceRequestSchema,
 } from "@modelcontextprotocol/sdk/types.js";
+import {
+  UI_RPC_HEADER_NAME,
+  UI_SESSION_COOKIE_NAME,
+} from "../src/daemon-browser-host.js";
 import type { JsonRpcMessage } from "@ipab/app-sdk";
 import type { KernelChannelEndpoint } from "@ipab/app-sdk/protocol";
 import {
@@ -49,6 +55,425 @@ const MCP_APPS_SDK_URL = new URL(
 const ZOD_URL = new URL(
   `file:///${fileURLToPath(new URL("../node_modules/zod/index.js", import.meta.url)).replace(/\\/g, "/")}`,
 ).href;
+const OPEN_SDK_URL = new URL(
+  "../../../packages/open-sdk/dist/index.js",
+  import.meta.url,
+).href;
+const OPEN_MCP_URL = new URL(
+  "../../../packages/open-sdk/dist/mcp-apps/index.js",
+  import.meta.url,
+).href;
+const PNG =
+  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
+const image = {
+  type: "image" as const,
+  data: PNG,
+  mimeType: "image/png",
+  annotations: { audience: ["user" as const], priority: 0.5 },
+  _meta: { "example/image": "original" },
+};
+
+function createNativeImageAppSource(): string {
+  return `
+(async () => {
+  const { getAppContext } = await import(${JSON.stringify(APP_SDK_URL)});
+  const { createIpabChannelTransport } = await import(${JSON.stringify(MCP_APPS_SDK_URL)});
+  const { defineEditor, defineViewer, createOpenSession, ImageContentSchema } = await import(${JSON.stringify(OPEN_SDK_URL)});
+  const { createEditorMcpServer, createViewerMcpServer } = await import(${JSON.stringify(OPEN_MCP_URL)});
+  const { z } = await import(${JSON.stringify(ZOD_URL)});
+  const ctx = getAppContext();
+  const viewer = process.argv.includes("viewer");
+  const input = z.object({ image: ImageContentSchema, title: z.string() }).strict();
+  const result = (image, isError = false) => ({
+    content: [
+      { type: "text", text: "Preview", annotations: { audience: ["assistant"] } },
+      image,
+      { type: "text", text: "End", _meta: { "example/block": 1 } },
+    ],
+    structuredContent: { model: "business-only", meta: {}, result: { content: "ordinary" }, sessionId: "not-routing" },
+    _meta: { "example/result": { trace: 1 } },
+    isError,
+  });
+  const modelSchema = z.object({ title: z.string(), privateSentinel: z.string() }).strict();
+  const type = { contentType: "application/json" };
+  const { encodeSchema } = await import(${JSON.stringify(new URL("../../../packages/bundle/dist/data.js", import.meta.url).href)});
+  const typeCid = (await encodeSchema(type)).cid.toString();
+  const base = {
+    name: viewer ? "image-viewer" : "image-editor", version: "1",
+    model: modelSchema,
+    codecs: [{
+      type, load: () => ({ title: "initial", privateSentinel: "PRIVATE-NATIVE-IMAGE-SENTINEL" }),
+      save: () => ({}),
+    }],
+    queries: { inspect_image: { description: "Return the input image", input, viewUri: "ui://native-image/main", execute: (_model, args) => result(args.image, args.title === "native-error") } },
+    views: [{ name: "image", resourceUri: "ui://native-image/main", entry: "resources/mcp/image.html" }],
+  };
+  const definition = viewer ? defineViewer(base) : defineEditor({
+    ...base,
+    operators: {
+      annotate_image: { description: "Annotate image", input, apply: (prev, args) => ({ model: { ...prev, title: args.title }, result: result(args.image, args.title === "native-error") }) },
+      reserved_result: { description: "Must not commit", input, apply: (prev, args) => ({ model: { ...prev, title: "SPOOFED" }, result: { ...result(args.image), _meta: { "io.ipab/session-call": { version: 1 } } } }) },
+    },
+  });
+  const session = await createOpenSession({
+    editor: definition, bundleCid: ctx.appCid,
+    storage: {
+      open: async (cid) => ({
+        cid, typeCid, type,
+        manifest: { title: "Native image fixture", description: "", entry: "entry.json", type: "type.json" },
+        files: ["entry.json"], readFile: async () => ReadableStream.from([]),
+      }),
+      save: async () => ctx.appCid, submit: async () => {},
+    },
+  });
+  const server = (viewer ? createViewerMcpServer : createEditorMcpServer)(definition, session, {
+    readAppAsset: async () => new TextEncoder().encode("<html><body>Native image fixture</body></html>"),
+  });
+  const channel = await ctx.openChannel("ipab.mcp");
+  server.registerTool("layer1_reserved", {
+    description: "Test a non-Layer2 metadata collision", inputSchema: { key: z.enum(["io.ipab/session-call", "io.ipab/session-view"]) },
+  }, async ({ key }) => ({ content: [], _meta: { [key]: { version: 1, source: "author" } } }));
+  await server.connect(createIpabChannelTransport(channel));
+  channel.onClose(() => { void session.abort(); });
+  process.on("SIGTERM", () => { void session.abort(); void server.close(); });
+  await session.closed;
+})().catch((error) => { console.error(error); process.exitCode = 1; });
+`;
+}
+
+async function assertNativeShellForwarding(raw: CallToolResult): Promise<void> {
+  for (const implementation of ["typed", "inline"] as const) {
+    const forwarded: Record<string, unknown>[] = [];
+    const timers = new Set<ReturnType<typeof setTimeout>>();
+    let mounts = 0;
+    let mounted!: () => void;
+    const mount = new Promise<void>((resolve) => {
+      mounted = resolve;
+    });
+    let listener: ((data: unknown, source: unknown) => void) | undefined;
+    let typed: SessionHostController | undefined;
+    const inner = {
+      postMessage: (message: unknown) =>
+        forwarded.push(message as Record<string, unknown>),
+    };
+    const outer = {
+      postMessage(message: unknown) {
+        const request = message as {
+          id?: number | string;
+          method?: string;
+          params?: { name?: string };
+        };
+        if (request.id === undefined) return;
+        if (
+          request.method === "tools/call" &&
+          request.params?.name === "wait_session"
+        )
+          return;
+        queueMicrotask(() =>
+          listener?.(
+            {
+              jsonrpc: "2.0",
+              id: request.id,
+              result:
+                request.method === "ui/initialize"
+                  ? {
+                      protocolVersion: MCP_APPS_PROTOCOL_VERSION,
+                      hostContext: {},
+                      hostCapabilities: {},
+                    }
+                  : {
+                      content: [],
+                      structuredContent: {
+                        html: "<html>image view</html>",
+                        viewUri: "ui://native-image/main",
+                      },
+                    },
+            },
+            outer,
+          ),
+        );
+      },
+    };
+    const setHtml = () => {
+      mounts++;
+      mounted();
+    };
+    if (implementation === "typed") {
+      typed = createSessionHostController({
+        outerParent: outer,
+        innerFrame: { contentWindow: inner, setSrcdoc: setHtml },
+      });
+      listener = (data, source) => typed?.handleMessage(data, source);
+      await typed.start();
+    } else {
+      const frame = {
+        contentWindow: inner,
+        addEventListener() {},
+        set srcdoc(_value: string) {
+          setHtml();
+        },
+      };
+      const element = {
+        hidden: true,
+        textContent: "",
+        className: "",
+        href: "",
+        removeAttribute() {},
+      };
+      const script = /<script>([\s\S]*?)<\/script>/.exec(
+        renderSessionHostShellHtml(),
+      )?.[1];
+      if (!script) throw new Error("Missing inline shell script");
+      runInNewContext(script, {
+        window: {
+          parent: outer,
+          addEventListener(
+            name: string,
+            handler: (event: { data: unknown; source: unknown }) => void,
+          ) {
+            if (name === "message")
+              listener = (data, source) => {
+                handler({ data, source });
+              };
+          },
+        },
+        document: {
+          getElementById: (id: string) =>
+            id === "ipab-app-frame" ? frame : element,
+        },
+        URL,
+        setTimeout(callback: () => void, delay: number) {
+          const timer = setTimeout(callback, delay);
+          timers.add(timer);
+          return timer;
+        },
+        clearTimeout,
+      });
+      await Promise.resolve();
+    }
+    const notify = (params: unknown) =>
+      listener?.(
+        {
+          jsonrpc: "2.0",
+          method: "ui/notifications/tool-result",
+          params,
+        },
+        outer,
+      );
+    try {
+      const business = {
+        ...raw,
+        structuredContent: {
+          sessionId: "spoofed",
+          tool: "spoofed",
+          result: { model: "business", content: [] },
+          viewUri: "ui://spoof/main",
+        },
+      };
+      for (const meta of [
+        { "example/result": true },
+        {
+          "io.ipab/session-call": {
+            version: 2,
+            sessionId: "spoofed",
+            tool: "spoofed",
+          },
+        },
+        { "io.ipab/session-view": { version: 2 } },
+      ])
+        notify({ ...business, _meta: meta });
+      expect(mounts).toBe(0);
+      notify(raw);
+      await mount;
+      expect(mounts).toBe(1);
+      expect(
+        forwarded.filter(
+          (message) => message["method"] === "ui/notifications/tool-result",
+        ),
+      ).toHaveLength(0);
+      listener?.(
+        {
+          jsonrpc: "2.0",
+          id: "native-init",
+          method: "ui/initialize",
+          params: { protocolVersion: MCP_APPS_PROTOCOL_VERSION },
+        },
+        inner,
+      );
+      listener?.(
+        { jsonrpc: "2.0", method: "ui/notifications/initialized" },
+        inner,
+      );
+      expect(forwarded.at(-1)).toMatchObject({
+        method: "ui/notifications/tool-result",
+        params: raw,
+      });
+      notify(business);
+      expect(mounts).toBe(1);
+      expect(forwarded.at(-1)?.["params"]).toEqual(business);
+    } finally {
+      typed?.dispose();
+      for (const timer of timers) clearTimeout(timer);
+    }
+  }
+}
+
+describe(
+  "native multimodal real process channel",
+  { tags: ["release-e2e"] },
+  () => {
+    it.each(["viewer", "editor"] as const)(
+      "TC-09: Host-initiated zero-port %s PNG through Daemon, UI RPC, and raw result metadata",
+      async (mode) => {
+        harness = await startHarness({
+          startupTimeoutMs: 10_000,
+          graceMs: 1_000,
+        });
+        const appCid = await makeAppBundle(
+          harness.store,
+          createNativeImageAppSource(),
+        );
+        const client = await harness.connectClient({
+          name: "native-image-e2e",
+        });
+        const started = CallToolResultSchema.parse(
+          await client.callTool({
+            name: "session_exec",
+            arguments: { app: appCid, argv: [mode] },
+          }),
+        );
+        expect(started.isError, JSON.stringify(started)).toBeFalsy();
+        const sessionId = started.structuredContent?.["sessionId"];
+        if (typeof sessionId !== "string")
+          throw new Error("Missing session ID");
+        const args = { image, title: "annotated" };
+        const tools =
+          mode === "viewer"
+            ? ["inspect_image"]
+            : ["inspect_image", "annotate_image"];
+        for (const tool of tools) {
+          const raw = CallToolResultSchema.parse(
+            await client.callTool({
+              name: "session_call",
+              arguments: { sessionId, tool, arguments: args },
+            }),
+          );
+          expect(raw.isError, JSON.stringify(raw)).toBe(false);
+          expect(raw.content.map((block) => block.type)).toEqual([
+            "text",
+            "image",
+            "text",
+          ]);
+          expect(raw.content[1]).toEqual(image);
+          const returned = raw.content[1];
+          if (returned?.type !== "image")
+            throw new Error("Image block was lost");
+          expect(Buffer.from(returned.data, "base64")).toEqual(
+            Buffer.from(PNG, "base64"),
+          );
+          expect(Buffer.from(returned.data, "base64")).toHaveLength(69);
+          expect(raw._meta).toEqual({
+            "example/result": { trace: 1 },
+            "io.ipab/session-call": { version: 1, sessionId, tool },
+          });
+          expect(raw.structuredContent).toEqual({
+            model: "business-only",
+            meta: {},
+            result: { content: "ordinary" },
+            sessionId: "not-routing",
+          });
+          expect(JSON.stringify(raw)).not.toContain(
+            "PRIVATE-NATIVE-IMAGE-SENTINEL",
+          );
+          const ui = await client.callTool({
+            name: "session_ui_call",
+            arguments: { sessionId, tool, arguments: args },
+          });
+          expect(ui).toEqual({
+            ...raw,
+            _meta: { "example/result": { trace: 1 } },
+          });
+
+          const path = harness.registry.getSessionBrowserHostPath(sessionId);
+          if (!path) throw new Error("Missing browser path");
+          const token = new URL(path, "http://127.0.0.1").searchParams.get(
+            "token",
+          );
+          if (!token) throw new Error("Missing browser token");
+          const browser = await fetch(
+            new URL(`/ui/sessions/${sessionId}/rpc`, harness.mcpEndpoint.url),
+            {
+              method: "POST",
+              headers: {
+                "Content-Type": "application/json",
+                [UI_RPC_HEADER_NAME]: "1",
+                Cookie: `${UI_SESSION_COOKIE_NAME}=${token}`,
+              },
+              body: JSON.stringify({
+                jsonrpc: "2.0",
+                id: 1,
+                method: "tools/call",
+                params: { name: tool, arguments: args },
+              }),
+            },
+          );
+          expect(browser.status).toBe(200);
+          const rpc: unknown = await browser.json();
+          expect(rpc).toMatchObject({ result: ui });
+          await assertNativeShellForwarding(raw);
+          const failed = CallToolResultSchema.parse(
+            await client.callTool({
+              name: "session_call",
+              arguments: {
+                sessionId,
+                tool,
+                arguments: { ...args, title: "native-error" },
+              },
+            }),
+          );
+          expect(failed).toEqual({ ...raw, isError: true });
+          await assertNativeShellForwarding(failed);
+        }
+        const denied = await client.callTool({
+          name: "session_call",
+          arguments: { sessionId, tool: "session_state" },
+        });
+        expect(denied.isError).toBe(true);
+        for (const key of ["io.ipab/session-call", "io.ipab/session-view"]) {
+          const collision = await client.callTool({
+            name: "session_call",
+            arguments: {
+              sessionId,
+              tool: "layer1_reserved",
+              arguments: { key },
+            },
+          });
+          expect(collision.isError).toBe(true);
+          expect(JSON.stringify(collision)).toContain("Reserved result");
+        }
+        if (mode === "editor") {
+          const rejected = await client.callTool({
+            name: "session_call",
+            arguments: { sessionId, tool: "reserved_result", arguments: args },
+          });
+          expect(rejected.isError).toBe(true);
+          const state = await client.callTool({
+            name: "session_ui_call",
+            arguments: { sessionId, tool: "session_state" },
+          });
+          expect(state.structuredContent).toMatchObject({
+            model: { title: "annotated" },
+            meta: { revision: 1 },
+          });
+        }
+        const inspected = await harness.registry.inspectSession(sessionId);
+        expect(inspected.session.mcpUrl).toBeNull();
+        await harness.registry.closeSession({ sessionId, save: false });
+      },
+      30_000,
+    );
+  },
+);
 
 let harness: Harness | undefined;
 let controller: SessionHostController | undefined;
@@ -244,7 +669,7 @@ async function importZeroPortSampleApp(target: Harness): Promise<string> {
 
 describe(
   "TC-05 & TC-12: Daemon ContextServer ipab.mcp zero-port standalone App E2E",
-  { tags: ["mock"] },
+  { tags: ["release-e2e"] },
   () => {
     it("runs a real zero-port non-Open App over ipab.mcp, preserves stdout, keeps HTTP IPC enableChannels=false, and completes full session lifecycle", async () => {
       harness = await startHarness({
@@ -314,9 +739,7 @@ describe(
       });
       expect(incRes.isError).toBeFalsy();
       expect(incRes.structuredContent).toMatchObject({
-        sessionId,
-        tool: "increment",
-        result: { counter: 3 },
+        counter: 3,
       });
 
       const rejectedAppOnly = await client.callTool({
@@ -478,8 +901,8 @@ describe(
         name: "session_call",
         arguments: { sessionId: sB, tool: "get_state" },
       });
-      expect(resA.structuredContent).toMatchObject({ result: { tag: "A" } });
-      expect(resB.structuredContent).toMatchObject({ result: { tag: "B" } });
+      expect(resA.structuredContent).toMatchObject({ tag: "A" });
+      expect(resB.structuredContent).toMatchObject({ tag: "B" });
 
       const viewA = await client.callTool({
         name: "session_ui_fetch",
@@ -524,7 +947,7 @@ describe(
       });
       expect(afterCloseB.isError).toBeFalsy();
       expect(afterCloseB.structuredContent).toMatchObject({
-        result: { tag: "B" },
+        tag: "B",
       });
     });
   },
@@ -786,6 +1209,7 @@ describe(
           jsonrpc: "2.0",
           method: "ui/notifications/tool-result",
           params: {
+            _meta: { "io.ipab/session-view": { version: 1 } },
             structuredContent: { sessionId: "s1", viewUri: "ui://a/v1" },
           },
         },
@@ -1001,14 +1425,14 @@ describe(
           jsonrpc: "2.0",
           method: "ui/notifications/tool-result",
           params: {
-            structuredContent: {
-              sessionId: "s1",
-              viewUri: "ui://app/v1",
-              tool: "search",
-              result: {
-                content: [{ type: "text", text: "found" }],
-                structuredContent: { hits: 2 },
-                _meta: { trace: "r1" },
+            content: [{ type: "text", text: "found" }],
+            structuredContent: { hits: 2 },
+            _meta: {
+              trace: "r1",
+              "io.ipab/session-call": {
+                version: 1,
+                sessionId: "s1",
+                tool: "search",
               },
             },
           },
@@ -1050,11 +1474,18 @@ describe(
         "ui/notifications/tool-input",
         "ui/notifications/tool-result",
       ]);
-      // Verify tool-result was unwrapped cleanly
+      // The complete native tool result is replayed without wrapper heuristics.
       expect(notifications[1]!.params).toEqual({
         content: [{ type: "text", text: "found" }],
         structuredContent: { hits: 2 },
-        _meta: { trace: "r1" },
+        _meta: {
+          trace: "r1",
+          "io.ipab/session-call": {
+            version: 1,
+            sessionId: "s1",
+            tool: "search",
+          },
+        },
       });
 
       // Same (sessionId, viewUri) -> does NOT rebuild srcdoc, forwards unwrapped immediately
@@ -1063,13 +1494,13 @@ describe(
           jsonrpc: "2.0",
           method: "ui/notifications/tool-result",
           params: {
-            structuredContent: {
-              sessionId: "s1",
-              viewUri: "ui://app/v1",
-              tool: "search",
-              result: {
-                content: [{ type: "text", text: "second" }],
-                structuredContent: { hits: 5 },
+            content: [{ type: "text", text: "second" }],
+            structuredContent: { hits: 5 },
+            _meta: {
+              "io.ipab/session-call": {
+                version: 1,
+                sessionId: "s1",
+                tool: "search",
               },
             },
           },
@@ -1091,6 +1522,7 @@ describe(
           jsonrpc: "2.0",
           method: "ui/notifications/tool-result",
           params: {
+            _meta: { "io.ipab/session-view": { version: 1 } },
             structuredContent: { sessionId: "s1", viewUri: "ui://app/v2" },
           },
         },
@@ -1189,7 +1621,10 @@ describe(
         {
           jsonrpc: "2.0",
           method: "ui/notifications/tool-result",
-          params: { structuredContent: { sessionId: "sess-A" } },
+          params: {
+            _meta: { "io.ipab/session-view": { version: 1 } },
+            structuredContent: { sessionId: "sess-A" },
+          },
         },
         outerParent,
       );
@@ -1201,7 +1636,10 @@ describe(
         {
           jsonrpc: "2.0",
           method: "ui/notifications/tool-result",
-          params: { structuredContent: { sessionId: "sess-B" } },
+          params: {
+            _meta: { "io.ipab/session-view": { version: 1 } },
+            structuredContent: { sessionId: "sess-B" },
+          },
         },
         outerParent,
       );
@@ -1408,7 +1846,10 @@ describe(
         {
           jsonrpc: "2.0",
           method: "ui/notifications/tool-result",
-          params: { structuredContent: { sessionId: sA } },
+          params: {
+            _meta: { "io.ipab/session-view": { version: 1 } },
+            structuredContent: { sessionId: sA },
+          },
         },
         outerParent,
       );
@@ -1702,6 +2143,7 @@ describe(
           jsonrpc: "2.0",
           method: "ui/notifications/tool-result",
           params: {
+            _meta: { "io.ipab/session-view": { version: 1 } },
             structuredContent: {
               sessionId,
               viewUri: "ui://csp/external-connect",
@@ -1720,7 +2162,7 @@ describe(
       });
       expect(pingRes.isError).toBeFalsy();
       expect(pingRes.structuredContent).toMatchObject({
-        result: { alive: true },
+        alive: true,
       });
     });
   },

@@ -13,7 +13,7 @@ writeFileSync(
     {
       schemaVersion: 1,
       title: "IPAB System Console",
-      defaultTab: "overview",
+      defaultTab: "files",
     },
     null,
     2,

@@ -139,6 +139,7 @@ describe("open-note bootEditorView UI", { tags: ["unit"] }, () => {
     };
 
     host.toolHandlers.set("session_state", () => ({
+      content: [],
       structuredContent: remoteState,
     }));
     host.toolHandlers.set("update_note", (args) => {
@@ -153,7 +154,7 @@ describe("open-note bootEditorView UI", { tags: ["unit"] }, () => {
           dirty: true,
         },
       };
-      return { structuredContent: remoteState };
+      return { content: [] };
     });
     host.toolHandlers.set("save", () => {
       const nextCid = "bafy-checkpoint-cid";
@@ -166,6 +167,7 @@ describe("open-note bootEditorView UI", { tags: ["unit"] }, () => {
         },
       };
       return {
+        content: [],
         isError: false,
         structuredContent: {
           status: "saved",
@@ -340,6 +342,7 @@ describe("open-note bootEditorView UI", { tags: ["unit"] }, () => {
     let shouldConflict = true;
 
     host.toolHandlers.set("session_state", () => ({
+      content: [],
       structuredContent: remoteState,
     }));
     host.toolHandlers.set("restore_draft", () => {
@@ -352,12 +355,13 @@ describe("open-note bootEditorView UI", { tags: ["unit"] }, () => {
           pendingDraft: null,
         },
       };
-      return { structuredContent: remoteState };
+      return { content: [] };
     });
     host.toolHandlers.set("save", (args) => {
       saveCalls.push(args);
       if (shouldConflict && args["expectCid"] !== remoteCid) {
         return {
+          content: [],
           isError: false,
           structuredContent: {
             status: "conflict",
@@ -384,6 +388,7 @@ describe("open-note bootEditorView UI", { tags: ["unit"] }, () => {
         },
       };
       return {
+        content: [],
         isError: false,
         structuredContent: {
           status: "saved",
@@ -457,6 +462,7 @@ describe("open-note bootEditorView UI", { tags: ["unit"] }, () => {
 
     const host = createHostHarness();
     host.toolHandlers.set("session_state", () => ({
+      content: [],
       structuredContent: {
         model: { title: "RO Note", text: "# Heading\n\nRead-only body" },
         meta: {
@@ -534,6 +540,7 @@ describe("open-note bootEditorView UI", { tags: ["unit"] }, () => {
     let saveMode: "unchanged" | "conflict" | "error" | "ended" = "unchanged";
 
     host.toolHandlers.set("session_state", () => ({
+      content: [],
       structuredContent: remoteState,
     }));
     host.toolHandlers.set("discard_draft", () => {
@@ -541,7 +548,7 @@ describe("open-note bootEditorView UI", { tags: ["unit"] }, () => {
         ...remoteState,
         meta: { ...remoteState.meta, pendingDraft: null },
       };
-      return { structuredContent: remoteState };
+      return { content: [] };
     });
     host.toolHandlers.set("update_note", (args) => {
       remoteState = {
@@ -555,11 +562,12 @@ describe("open-note bootEditorView UI", { tags: ["unit"] }, () => {
           dirty: true,
         },
       };
-      return { structuredContent: remoteState };
+      return { content: [] };
     });
     host.toolHandlers.set("save", () => {
       if (saveMode === "unchanged") {
         return {
+          content: [],
           isError: false,
           structuredContent: {
             status: "unchanged",
@@ -570,6 +578,7 @@ describe("open-note bootEditorView UI", { tags: ["unit"] }, () => {
       }
       if (saveMode === "conflict") {
         return {
+          content: [],
           isError: false,
           structuredContent: {
             status: "conflict",
@@ -716,6 +725,7 @@ describe("open-note bootEditorView UI", { tags: ["unit"] }, () => {
     const releaseUpdates: Array<() => void> = [];
     const savedModels: NoteModel[] = [];
     host.toolHandlers.set("session_state", () => ({
+      content: [],
       structuredContent: remoteState,
     }));
     host.toolHandlers.set(
@@ -734,13 +744,14 @@ describe("open-note bootEditorView UI", { tags: ["unit"] }, () => {
                 dirty: true,
               },
             };
-            resolve({ structuredContent: remoteState });
+            resolve({ content: [] });
           });
         }),
     );
     host.toolHandlers.set("save", () => {
       savedModels.push({ ...remoteState.model });
       return {
+        content: [],
         structuredContent: {
           status: "saved",
           bundleCid: "bafy-saved-cid",
@@ -764,7 +775,7 @@ describe("open-note bootEditorView UI", { tags: ["unit"] }, () => {
     textEl.value = "Latest body";
     formEl.dispatchEvent(new Event("input", { bubbles: true }));
     await flushMicrotasks();
-    expect(releaseUpdates).toHaveLength(2);
+    expect(releaseUpdates).toHaveLength(1);
     expect(titleEl.readOnly).toBe(false);
 
     saveBtn.click();
@@ -772,6 +783,7 @@ describe("open-note bootEditorView UI", { tags: ["unit"] }, () => {
     expect(savedModels).toEqual([]);
     releaseUpdates[0]!();
     await flushMicrotasks();
+    expect(releaseUpdates).toHaveLength(2);
     expect(titleEl.value).toBe("Latest edit");
     expect(textEl.value).toBe("Latest body");
     expect(savedModels).toEqual([]);

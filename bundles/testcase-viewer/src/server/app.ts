@@ -153,8 +153,7 @@ export function summarizeCase(
 
 export const showTestcaseQuery: ViewerQuery<
   CaseViewData,
-  Record<string, never>,
-  Record<string, unknown>
+  Record<string, never>
 > = {
   description:
     "Render the read-only Testlab test case viewer and return a concise structured summary.",
@@ -162,21 +161,26 @@ export const showTestcaseQuery: ViewerQuery<
   viewUri: VIEWER_RESOURCE_URI,
   execute(model) {
     const { text, structuredContent } = summarizeCase(model, "", 0);
-    return { ...structuredContent, summary: text };
+    return {
+      content: [{ type: "text", text }],
+      structuredContent: { ...structuredContent, summary: text },
+    };
   },
 };
 
 export const readTestcaseQuery: ViewerQuery<
   CaseViewData,
-  Record<string, never>,
-  CaseViewData
+  Record<string, never>
 > = {
   description:
     "Read the complete validated Testlab test case and inert assertion source without executing code.",
   input: emptyInputSchema,
   execute: (model) => ({
-    testcase: model.testcase,
-    assertionSource: model.assertionSource,
+    content: [],
+    structuredContent: {
+      testcase: model.testcase,
+      assertionSource: model.assertionSource,
+    },
   }),
 };
 

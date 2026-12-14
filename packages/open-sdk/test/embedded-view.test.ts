@@ -89,7 +89,10 @@ describe("@ipab/open-sdk embedded view integration", { tags: ["unit"] }, () => {
         read: {
           description: "Read current model",
           input: z.object({}).strict(),
-          execute: (model) => model,
+          execute: (model) => ({
+            content: [],
+            structuredContent: { ...model },
+          }),
         },
       },
       views: [
@@ -239,7 +242,7 @@ describe("@ipab/open-sdk embedded view integration", { tags: ["unit"] }, () => {
         hostCapabilities: { embeddedViews: { srcdoc: true } },
         callTool: async (name, args) => {
           const res = await mcpClient.callTool({ name, arguments: args });
-          return res as unknown as Record<string, unknown>;
+          return CallToolResultSchema.parse(res);
         },
       },
       container,
@@ -293,3 +296,4 @@ describe("@ipab/open-sdk embedded view integration", { tags: ["unit"] }, () => {
     await server.close();
   });
 });
+import { CallToolResultSchema } from "@modelcontextprotocol/sdk/types.js";

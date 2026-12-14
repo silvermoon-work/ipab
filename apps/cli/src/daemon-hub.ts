@@ -54,13 +54,14 @@ import {
   resolveUnixfsPath,
 } from "./unixfs-tree.js";
 
-const ROOT_METADATA_FILES = new Set([
+export const HUB_ROOT_METADATA_FILES = new Set([
   ".bundle.yaml",
   ".bundle-type.yaml",
   "entry.json",
   "index.json",
   "data.json",
 ]);
+const ROOT_METADATA_FILES = HUB_ROOT_METADATA_FILES;
 
 const HUB_REGISTRY_LOCK = "hub-registry";
 
@@ -2256,5 +2257,58 @@ export class DaemonHubManager {
         authorityEpoch: verified.authority.authorityEpoch,
       };
     });
+  }
+
+  async withVerifiedFsStore<T>(
+    entry: HubSwarmEntry,
+    signal: AbortSignal | undefined,
+    action: (ctx: {
+      readonly store: IpfsStore;
+      readonly fsRootCid: CID;
+      readonly source: "network" | "offline-cache";
+    }) => Promise<T>,
+  ): Promise<T> {
+    try {
+      return await this.mutex.run(this.cacheLockKey(entry), async () => {
+        const client = await this.createClient(entry, "daemon-hub");
+        try {
+          const verified = await client.fetchVerifiedInfo(
+            signal ? { signal } : undefined,
+          );
+          const fsRootCid = verified.snapshot.fsRootCid.toV1();
+          const { store } = client.createHubStore();
+          try {
+            return await action({ store, fsRootCid, source: "network" });
+          } finally {
+            await store.close();
+          }
+        } catch (cause) {
+          if (isHubUnavailable(cause)) {
+            const offline = await this.openOfflineVerifiedState(entry, signal);
+            if (offline) {
+              try {
+                this.recordOfflineFallbackObservation(
+                  entry,
+                  "console.fs",
+                  offline,
+                  cause,
+                );
+                return await action({
+                  store: offline.store,
+                  fsRootCid: offline.fsRootCid,
+                  source: "offline-cache",
+                });
+              } finally {
+                await offline.store.close();
+              }
+            }
+          }
+          throw cause;
+        }
+      });
+    } catch (cause) {
+      if (cause instanceof HostError) throw cause;
+      wrapHubError(cause);
+    }
   }
 }

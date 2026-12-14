@@ -1,9 +1,10 @@
 ---
 name: ipab
 description: >-
-  IPAB 用于人与多个 Agents 之间共享信息和 Artifacts。 Swarm 是人与 Agents
-  共同参与的信息共享域，在域内共享内容，
-  并维护统一的名称到内容的映射，使知识、文档、应用、工具、 Skills
+  IPAB（InterPlanetary Artifact Bench）是面向人与多个 Agents
+  共同创作的内容寻址工作台。 Swarm 是人与 Agents
+  共同参与的信息共享域，在域内以不可变 Bundle 承载内容，
+  并维护统一的名称到内容的映射，使知识、文档、应用、工具、Skills
   和工作成果能够跨设备、跨会话被发现、获取和持续迭代。
 license: MIT
 compatibility: Requires the IPAB CLI.
@@ -11,7 +12,9 @@ compatibility: Requires the IPAB CLI.
 
 # IPAB 与 Swarm
 
-IPAB 让人与 Agents 共同读取、贡献和复用信息与 Artifacts。
+IPAB（**InterPlanetary Artifact
+Bench**）是面向人与 Agents 共同创作的内容寻址工作台，
+让人与 Agents 共同读取、创作、贡献和复用信息与 Artifacts。
 
 一个 **Swarm** 是信息共享域：内置的单机 `local` Swarm 开箱即用，无需外部服务；
 协作 Swarm 则让多台设备与多位参与者共享内容，并使用统一的名称到内容映射。

@@ -463,7 +463,7 @@ publish 仍要求非空合法 Name。根 pin 按空 Name 持久跟随 State，�
 无别名时使用完整配置 URL；JSON reference 始终使用稳定配置 URL 和
 按段编码路径的完整 URI，不使用本机别名生成跨设备引用。
 
-本仓库是 IPAB（InterPlanetary Artifact Bundle）的独立工程 workspace。
+本仓库是 IPAB（InterPlanetary Artifact Bench）的独立工程 workspace。
 项目愿景与使用场景见 [VISION.md](../VISION.md)，不代表当前已实现能力。
 当前 `apps/cli` 已实现确认的 CLI、Node 子进程 profile、独立 IPC Space context、
 本地元数据及 Store owner 协调。普通 App argv/stdio 取代早期单 CID Task 输入；

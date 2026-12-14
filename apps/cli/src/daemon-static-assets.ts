@@ -9,6 +9,7 @@ export const DEFAULT_MAX_STATIC_ASSET_BYTES = 64 * 1024 * 1024;
 // eslint-disable-next-line no-control-regex -- Intentional validation against ASCII control chars and NUL.
 const CONTROL_CHAR_PATTERN = /[\x00-\x1f\x7f]/;
 const FORBIDDEN_RAW_PATH_PATTERN = /\\|%5c|%2f|%00/i;
+const SAFE_CID_PATTERN = /^[A-Za-z0-9]+$/;
 
 const MIME_BY_EXTENSION: Readonly<Record<string, string>> = Object.freeze({
   ".html": "text/html; charset=utf-8",
@@ -85,26 +86,46 @@ export function mimeTypeForAssetPath(relPath: string): string {
   return MIME_BY_EXTENSION[ext] ?? "application/octet-stream";
 }
 
+function parseSafeCanonicalCid(value: string | undefined): string | null {
+  if (!value || !SAFE_CID_PATTERN.test(value)) {
+    return null;
+  }
+  try {
+    return CID.parse(value).toV1().toString();
+  } catch {
+    return null;
+  }
+}
+
 export function buildStaticAssetCsp(
   port: number | undefined,
   hostHeader?: string,
+  canonicalCid?: string,
 ): string {
-  const normalizedHost = hostHeader?.toLowerCase() ?? "";
-  const origin =
-    port && port > 0
-      ? normalizedHost === `localhost:${String(port)}`
+  const safeCid = parseSafeCanonicalCid(canonicalCid);
+  const hasValidPort =
+    typeof port === "number" &&
+    Number.isInteger(port) &&
+    port > 0 &&
+    port <= 65535;
+  let scopedSource = "'none'";
+  if (hasValidPort && safeCid !== null) {
+    const normalizedHost = hostHeader?.toLowerCase() ?? "";
+    const origin =
+      normalizedHost === `localhost:${String(port)}`
         ? `http://localhost:${String(port)}`
-        : `http://127.0.0.1:${String(port)}`
-      : "'none'";
+        : `http://127.0.0.1:${String(port)}`;
+    scopedSource = `${origin}${STATIC_ASSET_ROUTE_PREFIX}${safeCid}/`;
+  }
   return (
     `default-src 'none'; ` +
-    `script-src 'unsafe-inline' 'wasm-unsafe-eval' ${origin}; ` +
-    `style-src 'unsafe-inline' ${origin}; ` +
-    `img-src data: blob: ${origin}; ` +
-    `font-src data: ${origin}; ` +
-    `media-src data: blob: ${origin}; ` +
-    `worker-src blob: ${origin}; ` +
-    `connect-src ${origin}; ` +
+    `script-src 'unsafe-inline' 'wasm-unsafe-eval' ${scopedSource}; ` +
+    `style-src 'unsafe-inline' ${scopedSource}; ` +
+    `img-src data: blob: ${scopedSource}; ` +
+    `font-src data: ${scopedSource}; ` +
+    `media-src data: blob: ${scopedSource}; ` +
+    `worker-src blob: ${scopedSource}; ` +
+    `connect-src ${scopedSource}; ` +
     `frame-src 'none'; ` +
     `object-src 'none'; ` +
     `base-uri 'none'; ` +
@@ -304,7 +325,11 @@ export async function handleStaticAssetRequest(
     "x-content-type-options": "nosniff",
     "access-control-allow-origin": "*",
     "access-control-allow-methods": "GET, HEAD, OPTIONS",
-    "content-security-policy": buildStaticAssetCsp(port, request.headers.host),
+    "content-security-policy": buildStaticAssetCsp(
+      port,
+      request.headers.host,
+      canonicalCid,
+    ),
   };
 
   response.writeHead(200, headers);

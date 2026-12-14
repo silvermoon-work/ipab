@@ -1,8 +1,8 @@
 # IPAB
 
-**InterPlanetary Artifact Bundle**：面向人与 Agent 的内容寻址协同操作系统
-（Content-Addressed Collaborative OS），通过内容标识符（CID）与共享 Swarm 获取、
-运行、迭代和管理应用与内容。
+**InterPlanetary Artifact Bench**：面向人与 Agent 共同创作的内容寻址工作台
+（Human-Agent Co-Creation Workbench），以不可变 **Bundle** 为内容载体，通过内
+容标识符（CID）与共享 Swarm 发现、打开、协作迭代并交付文档、数据、Skill 与应用。
 
 项目愿景见 [Vision](VISION.md)；正式版规划与仓库拆分见
 [正式版路线图](docs/release-roadmap.md)。

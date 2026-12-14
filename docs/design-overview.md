@@ -414,8 +414,8 @@ callback 在 Store participant mutex 内重新读持久根，不捕获旧数组�
 
 ## 1. 定位与当前状态
 
-IPAB 是 InterPlanetary Application Bundle：以不可变内容包为输入、
-通过应用包处理内容的通用启动器。
+IPAB 是 InterPlanetary Artifact Bench（面向人与 Agent 共同创作的内容寻址工作
+台）：以不可变内容包为输入、通过应用包处理内容的通用启动器与协作环境。
 
 最初讨论源于 ipfsaw 的渲染对象改造，后来扩展为统一的“打开内容包”模型：
 查看文档和执行任务可以由不同 App 实现，不必在宿主中分别维护 Viewer

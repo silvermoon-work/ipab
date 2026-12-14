@@ -1883,22 +1883,93 @@ export class DaemonMcpServer {
       case "session_close": {
         const sessionId = strArg(args, "sessionId", true);
         const save = boolArg(args, "save");
+        if (save === true) {
+          throw new SessionRegistryError(
+            "VALIDATION_ERROR",
+            'The "save: true" option on session_close is no longer supported; call the application\'s own save tool before closing, or omit "save" for graceful shutdown negotiation.',
+            { sessionId },
+            2,
+          );
+        }
         const publishTarget = strArg(args, "publishTarget");
-        const closed = await registry.closeSession({
-          sessionId,
-          ...(save !== undefined ? { save } : {}),
+        const closed = await registry.requestGracefulShutdown(sessionId, {
+          reason: "user_close",
           ...(publishTarget !== undefined ? { publishTarget } : {}),
         });
+        const neg = closed.negotiation;
+        if (neg.outcome === "rejected") {
+          return {
+            isError: true,
+            content: [
+              {
+                type: "text",
+                text: `Session ${closed.sessionId} rejected graceful shutdown: ${neg.appReason ?? "Application declined to close."} (session remains running; use session_kill to force terminate).`,
+              },
+            ],
+            structuredContent: {
+              sessionId: closed.sessionId,
+              status: closed.status,
+              outcome: "rejected",
+              appReason: neg.appReason,
+              appCode: neg.appCode,
+              canForceKill: true,
+              negotiation: neg,
+            },
+          };
+        }
+        if (neg.outcome === "timed_out") {
+          return {
+            isError: true,
+            content: [
+              {
+                type: "text",
+                text: `Session ${closed.sessionId} timed out during graceful shutdown (${neg.timeoutPhase ?? "unknown"}); host did not force kill. Retry or call session_kill to force terminate.`,
+              },
+            ],
+            structuredContent: {
+              sessionId: closed.sessionId,
+              status: closed.status,
+              outcome: "timed_out",
+              timeoutPhase: neg.timeoutPhase,
+              appReason: neg.appReason,
+              appCode: neg.appCode,
+              canForceKill: true,
+              negotiation: neg,
+            },
+          };
+        }
+        if (neg.outcome === "exited_abnormally") {
+          return {
+            isError: true,
+            content: [
+              {
+                type: "text",
+                text: `Session ${closed.sessionId} exited abnormally during shutdown (code=${String(neg.exitCode)}, signal=${String(neg.signal)}).`,
+              },
+            ],
+            structuredContent: {
+              sessionId: closed.sessionId,
+              status: closed.status,
+              outcome: "exited_abnormally",
+              exitCode: neg.exitCode,
+              signal: neg.signal,
+              negotiation: neg,
+            },
+          };
+        }
         const displayOutputCid = visibleOutputCid(closed.outputCid);
+        const reasonSuffix = neg.appReason ? ` — ${neg.appReason}` : "";
         return okResult(
           displayOutputCid
-            ? `Closed session ${closed.sessionId} (outputCid=${displayOutputCid}).`
-            : `Closed session ${closed.sessionId}.`,
+            ? `Closed session ${closed.sessionId} (outputCid=${displayOutputCid})${reasonSuffix}.`
+            : `Closed session ${closed.sessionId}${reasonSuffix}.`,
           {
             sessionId: closed.sessionId,
             status: closed.status,
             saved: closed.saved,
             outputCid: closed.outputCid,
+            outcome: "exited_gracefully",
+            negotiation: neg,
             ...(closed.published !== undefined
               ? { published: closed.published }
               : {}),
@@ -1909,14 +1980,17 @@ export class DaemonMcpServer {
         const sessionId = strArg(args, "sessionId", true);
         const killed = await registry.killSession(sessionId);
         return okResult(
-          killed.killed
-            ? `Killed session ${killed.sessionId} (status=${killed.status}).`
-            : `Session ${killed.sessionId} was already terminated (status=${killed.status}).`,
+          killed.status === "uncertain"
+            ? `Sent force kill to session ${killed.sessionId}, but process exit could not be confirmed (status=uncertain).`
+            : killed.killed
+              ? `Killed session ${killed.sessionId} (status=${killed.status}).`
+              : `Session ${killed.sessionId} was already terminated (status=${killed.status}).`,
           {
             sessionId: killed.sessionId,
             status: killed.status,
             pid: killed.pid,
             killed: killed.killed,
+            processExited: killed.processExited,
             reason: killed.reason,
           },
         );

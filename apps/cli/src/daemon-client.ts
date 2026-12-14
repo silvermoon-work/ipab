@@ -1108,6 +1108,7 @@ export class DaemonClient {
         target?: string | null | undefined;
         pid?: number | null | undefined;
         readOnly?: boolean | undefined;
+        capabilities?: readonly string[] | undefined;
       },
       options?: DaemonRequestOptions,
     ) =>
@@ -1589,6 +1590,7 @@ export class DaemonClient {
         ok: true;
         status: SessionStatus;
         closeRequest: SessionCloseRequestSignal | null;
+        cancelRequestId?: string | null;
       }>(
         "POST",
         `/v1/sessions/${encodeURIComponent(sessionId)}/heartbeat`,
@@ -1700,11 +1702,14 @@ export class DaemonClient {
         swarmsCount: number;
       }>("GET", "/v1/daemon/status", undefined, options),
 
-    shutdown: async (options?: DaemonRequestOptions): Promise<{ ok: true }> => {
+    shutdown: async (
+      options?: DaemonRequestOptions & { readonly force?: boolean },
+    ): Promise<{ ok: true }> => {
+      const body = options?.force === true ? { force: true } : {};
       const result = await this.request<{ ok: true }>(
         "POST",
         "/v1/daemon/shutdown",
-        {},
+        body,
         options,
       );
       this.invalidateEndpoint();

@@ -1024,3 +1024,151 @@ describe(
     });
   },
 );
+
+describe(
+  "TC-20: MCP session_close unified 4-outcome semantics & save:true migration",
+  { tags: ["unit"] },
+  () => {
+    it("returns structured 4-outcome responses and rejects save:true with VALIDATION_ERROR", async () => {
+      harness = await startHarness({ startupTimeoutMs: 2_000, graceMs: 50 });
+      installFakeSessionBackend(harness.registry);
+      const client = await harness.connectClient({ name: "close-client" });
+
+      const opened = await client.callTool({
+        name: "session_open",
+        arguments: {
+          target: "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi",
+        },
+      });
+      expect(opened.isError, textOf(opened)).toBeFalsy();
+      const sessionId = (opened.structuredContent as { sessionId: string })
+        .sessionId;
+
+      // Legacy save:true is rejected with VALIDATION_ERROR migration message.
+      const saveTrue = await client.callTool({
+        name: "session_close",
+        arguments: { sessionId, save: true },
+      });
+      expect(saveTrue.isError).toBe(true);
+      expect(textOf(saveTrue)).toContain("save");
+
+      const spy = vi.spyOn(harness.registry, "requestGracefulShutdown");
+
+      // 1. rejected
+      spy.mockResolvedValueOnce({
+        sessionId,
+        status: "active",
+        saved: false,
+        outputCid: null,
+        negotiation: {
+          outcome: "rejected",
+          decision: "rejected",
+          appReason: "draft save failed: disk full",
+          appCode: "DRAFT_SAVE_FAILED",
+          timeoutPhase: null,
+          usedLegacyFallback: false,
+          exitCode: null,
+          signal: null,
+        },
+      });
+      const rejected = await client.callTool({
+        name: "session_close",
+        arguments: { sessionId },
+      });
+      expect(rejected.isError).toBe(true);
+      expect(rejected.structuredContent).toMatchObject({
+        outcome: "rejected",
+        appReason: "draft save failed: disk full",
+        appCode: "DRAFT_SAVE_FAILED",
+        canForceKill: true,
+      });
+
+      // 2. timed_out
+      spy.mockResolvedValueOnce({
+        sessionId,
+        status: "active",
+        saved: false,
+        outputCid: null,
+        negotiation: {
+          outcome: "timed_out",
+          decision: "no_response",
+          appReason: "no response",
+          appCode: "NEGOTIATION_TIMEOUT",
+          timeoutPhase: "negotiation_response",
+          usedLegacyFallback: false,
+          exitCode: null,
+          signal: null,
+        },
+      });
+      const timedOut = await client.callTool({
+        name: "session_close",
+        arguments: { sessionId, save: false },
+      });
+      expect(timedOut.isError).toBe(true);
+      expect(timedOut.structuredContent).toMatchObject({
+        outcome: "timed_out",
+        timeoutPhase: "negotiation_response",
+        canForceKill: true,
+      });
+
+      // 3. exited_abnormally
+      spy.mockResolvedValueOnce({
+        sessionId,
+        status: "crashed",
+        saved: false,
+        outputCid: null,
+        negotiation: {
+          outcome: "exited_abnormally",
+          decision: "accepted",
+          appReason: null,
+          appCode: null,
+          timeoutPhase: null,
+          usedLegacyFallback: false,
+          exitCode: 2,
+          signal: null,
+        },
+      });
+      const abnormal = await client.callTool({
+        name: "session_close",
+        arguments: { sessionId },
+      });
+      expect(abnormal.isError).toBe(true);
+      expect(abnormal.structuredContent).toMatchObject({
+        outcome: "exited_abnormally",
+        exitCode: 2,
+        signal: null,
+      });
+
+      // 4. exited_gracefully
+      spy.mockResolvedValueOnce({
+        sessionId,
+        status: "finished",
+        saved: true,
+        outputCid:
+          "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi",
+        negotiation: {
+          outcome: "exited_gracefully",
+          decision: "accepted",
+          appReason: "draft suspended",
+          appCode: "DRAFT_SUSPENDED",
+          timeoutPhase: null,
+          usedLegacyFallback: false,
+          exitCode: 0,
+          signal: null,
+        },
+      });
+      const ok = await client.callTool({
+        name: "session_close",
+        arguments: { sessionId },
+      });
+      expect(ok.isError).toBeFalsy();
+      expect(ok.structuredContent).toMatchObject({
+        outcome: "exited_gracefully",
+        status: "finished",
+        outputCid:
+          "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi",
+      });
+      spy.mockRestore();
+    });
+  },
+);

@@ -561,10 +561,9 @@ export const COMMAND_SPECS: Readonly<Record<string, CommandSpec>> = {
   },
   "session close": {
     path: "session close",
-    usage:
-      "ipab session close SESSION_ID [--save | --discard] [--publish TARGET]",
+    usage: "ipab session close SESSION_ID [--publish TARGET]",
     summary:
-      "Gracefully close an active session and submit the last confirmed Checkpoint CID",
+      "Gracefully close an active session via OS-style shutdown negotiation",
     booleans: ["save", "discard"],
     values: ["publish"],
     repeatableValues: [],
@@ -573,9 +572,7 @@ export const COMMAND_SPECS: Readonly<Record<string, CommandSpec>> = {
     acceptsJson: true,
     arguments: ["SESSION_ID  Active session ID"],
     options: [
-      "--save            Legacy flag for apps requiring explicit save on close",
-      "--discard         Legacy flag to discard unsaved edits on close",
-      "--publish TARGET  Publish confirmed output CID to TARGET",
+      "--publish TARGET  Publish confirmed output CID to TARGET after graceful exit",
     ],
     examples: [
       "ipab session close s1",
@@ -1370,15 +1367,18 @@ export const COMMAND_SPECS: Readonly<Record<string, CommandSpec>> = {
   },
   "daemon stop": {
     path: "daemon stop",
-    usage: "ipab daemon stop",
+    usage: "ipab daemon stop [--force]",
     summary: "Gracefully stop the running IPAB daemon",
-    booleans: [],
+    booleans: ["force"],
     values: [],
     repeatableValues: [],
     positionalRange: [0, 0],
     acceptsSwarm: "none",
     acceptsJson: true,
-    examples: ["ipab daemon stop"],
+    options: [
+      "--force  Force daemon shutdown even if active sessions reject or time out graceful shutdown",
+    ],
+    examples: ["ipab daemon stop", "ipab daemon stop --force"],
   },
   "daemon restart": {
     path: "daemon restart",

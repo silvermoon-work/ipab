@@ -9,8 +9,15 @@ import { PassThrough } from "node:stream";
 import { fileURLToPath } from "node:url";
 import {
   IPAB_CHANNEL_PRE_LISTENER_BUFFER,
+  IPAB_SHUTDOWN_GRACE_MAX_MS,
+  IPAB_SHUTDOWN_GRACE_MIN_MS,
+  IPAB_SHUTDOWN_NEGOTIATION_CAPABILITY,
   isChannelCloseFrame,
   isChannelMessageFrame,
+  isShutdownResponseFrame,
+  type ShutdownCancelFrame,
+  type ShutdownRequestFrame,
+  type ShutdownResponseFrame,
 } from "@ipab/app-sdk/protocol";
 import { parseOpenDescriptor, type OpenDescriptor } from "@ipab/bundle/open";
 import { CID } from "multiformats/cid";
@@ -460,23 +467,24 @@ export async function runPreparedApp(
   let registeredSessionId: string | undefined;
   let registerPromise: Promise<void> | undefined;
   let heartbeatInFlight = false;
-  let closeRequestHandled = false;
   let sessionUnregistered = false;
+  let childSupportsShutdownFrames = false;
+  let openSessionActivated = false;
+  let mcpChannelId: string | undefined;
+  const handledCloseRequestIds = new Set<string>();
+  const cancelledCloseRequestIds = new Set<string>();
+  let pendingShutdown:
+    | {
+        readonly requestId: string;
+        readonly promise: Promise<ShutdownResponseFrame | null>;
+        readonly settle: (response: ShutdownResponseFrame | null) => void;
+      }
+    | undefined;
 
   const stopHeartbeat = () => {
     if (heartbeatTimer) {
       clearInterval(heartbeatTimer);
       heartbeatTimer = undefined;
-    }
-  };
-
-  const stopGracefulFinish = () => {
-    if (child && child.exitCode === null && child.signalCode === null) {
-      child.kill("SIGTERM");
-      timer ??= setTimeout(() => {
-        child?.kill("SIGKILL");
-      }, 2000);
-      timer.unref();
     }
   };
 
@@ -496,6 +504,7 @@ export async function runPreparedApp(
   const activeChannels = new Map<
     string,
     {
+      name: string;
       sendChain: Promise<void>;
       closeStream: () => void;
       closed: boolean;
@@ -515,6 +524,130 @@ export async function runPreparedApp(
     activeChannels.clear();
   };
 
+  const requestChildShutdown = (closeReq: {
+    readonly requestId: string;
+    readonly reason: ShutdownRequestFrame["reason"];
+    readonly graceMs: number;
+    readonly requestedAt: string;
+  }): Promise<ShutdownResponseFrame | null> => {
+    if (ipcClosed || !child?.connected) {
+      return Promise.resolve(null);
+    }
+    if (pendingShutdown?.requestId === closeReq.requestId) {
+      return pendingShutdown.promise;
+    }
+    if (pendingShutdown) {
+      pendingShutdown.settle(null);
+    }
+    const rawGraceMs = Number.isFinite(closeReq.graceMs)
+      ? Math.trunc(closeReq.graceMs)
+      : 5_000;
+    const graceMs = Math.min(
+      IPAB_SHUTDOWN_GRACE_MAX_MS,
+      Math.max(IPAB_SHUTDOWN_GRACE_MIN_MS, rawGraceMs),
+    );
+    const frame: ShutdownRequestFrame = {
+      version: 1,
+      kind: "lifecycle.shutdown.request",
+      requestId: closeReq.requestId,
+      reason: closeReq.reason,
+      graceMs,
+      requestedAt: closeReq.requestedAt,
+    };
+    let settled = false;
+    let resolvePromise!: (response: ShutdownResponseFrame | null) => void;
+    const settle = (response: ShutdownResponseFrame | null) => {
+      if (settled) return;
+      settled = true;
+      if (pendingShutdown?.requestId === closeReq.requestId) {
+        pendingShutdown = undefined;
+      }
+      resolvePromise(response);
+    };
+    const promise = new Promise<ShutdownResponseFrame | null>((resolve) => {
+      resolvePromise = resolve;
+    });
+    pendingShutdown = {
+      requestId: closeReq.requestId,
+      promise,
+      settle,
+    };
+    child.send(frame, (error) => {
+      if (error) {
+        settle(null);
+      }
+    });
+    return promise;
+  };
+
+  const cancelChildShutdown = (requestId: string): void => {
+    if (pendingShutdown?.requestId === requestId) {
+      pendingShutdown.settle(null);
+    }
+    if (ipcClosed || !child?.connected) return;
+    const cancelFrame: ShutdownCancelFrame = {
+      version: 1,
+      kind: "lifecycle.shutdown.cancel",
+      requestId,
+    };
+    child.send(cancelFrame, () => {});
+  };
+
+  const handleCloseRequest = (closeReq: {
+    readonly requestId: string;
+    readonly reason: ShutdownRequestFrame["reason"];
+    readonly graceMs: number;
+    readonly requestedAt: string;
+  }) => {
+    const sid = registeredSessionId;
+    if (!sid) return;
+    void requestChildShutdown(closeReq).then((response) => {
+      if (!response || sessionUnregistered || ipcClosed) return;
+      void client.sessions
+        .heartbeat(sid, {
+          shutdownAck: {
+            requestId: response.requestId,
+            decision: response.decision,
+            ...(response.reason !== undefined
+              ? { reason: response.reason }
+              : {}),
+            ...(response.code !== undefined ? { code: response.code } : {}),
+          },
+        })
+        .catch(() => {});
+      if (response.decision === "unhandled") {
+        // Safe legacy fallback matching Daemon-origin categories A1 / A2 / B (ZERO SIGKILL / SIGTERM).
+        if (openSessionActivated) {
+          // Category A1: Legacy Open app — never close ipab.mcp or send signals.
+          return;
+        }
+        if (mcpChannelId) {
+          // Category A2: Stateless legacy MCP app — close ipab.mcp channel safely.
+          const ch = activeChannels.get(mcpChannelId);
+          if (ch && !ch.closed) {
+            ch.closed = true;
+            ch.closeStream();
+            activeChannels.delete(mcpChannelId);
+            sendToChild({
+              version: 1,
+              kind: "channel.close",
+              channelId: mcpChannelId,
+              reason: "graceful_shutdown_fallback",
+            });
+            void client.runs
+              .channelClose(
+                prepared.runId,
+                mcpChannelId,
+                "graceful_shutdown_fallback",
+              )
+              .catch(() => {});
+          }
+        }
+        // Category B (no ipab.mcp channel): never send SIGTERM or SIGKILL on Windows or POSIX.
+      }
+    });
+  };
+
   const startCliSessionHeartbeat = () => {
     if (heartbeatTimer || sessionUnregistered || ipcClosed) return;
     const heartbeatMs =
@@ -532,21 +665,19 @@ export async function runPreparedApp(
       void client.sessions
         .heartbeat(registeredSessionId)
         .then((hb) => {
-          if (hb.closeRequest && !closeRequestHandled) {
-            closeRequestHandled = true;
-            if (hb.closeRequest.save) {
-              stopGracefulFinish();
-            } else {
-              stop(
-                new HostError(
-                  "Session closed without saving.",
-                  130,
-                  "CANCELLED",
-                  "execution",
-                ),
-                130,
-              );
-            }
+          if (
+            hb.cancelRequestId &&
+            !cancelledCloseRequestIds.has(hb.cancelRequestId)
+          ) {
+            cancelledCloseRequestIds.add(hb.cancelRequestId);
+            cancelChildShutdown(hb.cancelRequestId);
+          }
+          if (
+            hb.closeRequest &&
+            !handledCloseRequestIds.has(hb.closeRequest.requestId)
+          ) {
+            handledCloseRequestIds.add(hb.closeRequest.requestId);
+            handleCloseRequest(hb.closeRequest);
           }
         })
         .catch(() => {
@@ -572,6 +703,7 @@ export async function runPreparedApp(
         appCid: descriptor.appCid,
         pid: child?.pid ?? null,
         readOnly: prepared.origin === "exec",
+        capabilities: [IPAB_SHUTDOWN_NEGOTIATION_CAPABILITY],
       })
       .then((summary) => {
         registeredSessionId = summary.sessionId;
@@ -606,10 +738,14 @@ export async function runPreparedApp(
     readonly outputCid?: string | null;
     readonly crashed?: boolean;
     readonly error?: string | null;
+    readonly exitCode?: number | null;
+    readonly signal?: string | null;
+    readonly cancelled?: boolean;
   }) => {
     if (sessionUnregistered) return;
     sessionUnregistered = true;
     stopHeartbeat();
+    pendingShutdown?.settle(null);
     if (registerPromise) {
       await registerPromise.catch(() => {});
     }
@@ -648,6 +784,13 @@ export async function runPreparedApp(
   };
 
   const onMessage = (frame: unknown) => {
+    // Intercept ShutdownResponseFrame BEFORE generic requestFrame() validation.
+    if (isShutdownResponseFrame(frame)) {
+      if (pendingShutdown && pendingShutdown.requestId === frame.requestId) {
+        pendingShutdown.settle(frame);
+      }
+      return;
+    }
     if (isChannelMessageFrame(frame)) {
       if (ipcClosed) return;
       const ch = activeChannels.get(frame.channelId);
@@ -702,6 +845,19 @@ export async function runPreparedApp(
     }
     const controller = new AbortController();
     ipcRequests.set(frame.id, controller);
+    if (
+      frame.operation === "handshake" &&
+      frame.args &&
+      typeof frame.args === "object" &&
+      !Array.isArray(frame.args)
+    ) {
+      const clientCaps = (frame.args as Record<string, unknown>)
+        .clientCapabilities;
+      childSupportsShutdownFrames =
+        Array.isArray(clientCaps) &&
+        clientCaps.some((cap) => cap === IPAB_SHUTDOWN_NEGOTIATION_CAPABILITY);
+      void childSupportsShutdownFrames;
+    }
     let flushChannelFrames: (() => void) | undefined;
     const executeRequest = async (): Promise<unknown> => {
       if (frame.operation === "channelOpen") {
@@ -726,6 +882,7 @@ export async function runPreparedApp(
             target: options.target ?? prepared.targetCid ?? null,
             pid: child?.pid ?? null,
             readOnly: prepared.origin === "exec",
+            capabilities: [IPAB_SHUTDOWN_NEGOTIATION_CAPABILITY],
           },
           { signal: controller.signal },
         );
@@ -753,16 +910,23 @@ export async function runPreparedApp(
                 ch.closed = true;
                 activeChannels.delete(opened.channelId);
               }
+              if (mcpChannelId === opened.channelId) {
+                mcpChannelId = undefined;
+              }
             },
           },
         );
         activeChannels.set(opened.channelId, {
+          name,
           sendChain: Promise.resolve(),
           closeStream: () => {
             stream.close();
           },
           closed: false,
         });
+        if (name === "ipab.mcp") {
+          mcpChannelId = opened.channelId;
+        }
         // The App must register the IPC open reply before receiving channel frames.
         flushChannelFrames = () => {
           channelReady = true;
@@ -821,9 +985,34 @@ export async function runPreparedApp(
         }
         return null;
       }
-      return client.runs.ipc(prepared.runId, frame.operation, frame.args, {
-        signal: controller.signal,
-      });
+      const ipcResult = await client.runs.ipc(
+        prepared.runId,
+        frame.operation,
+        frame.args,
+        {
+          signal: controller.signal,
+        },
+      );
+      if (frame.operation === "beginOpenSession") {
+        openSessionActivated = true;
+      }
+      if (
+        frame.operation === "handshake" &&
+        ipcResult &&
+        typeof ipcResult === "object" &&
+        !Array.isArray(ipcResult) &&
+        Array.isArray((ipcResult as Record<string, unknown>).capabilities)
+      ) {
+        const caps = (ipcResult as Record<string, unknown>)
+          .capabilities as unknown[];
+        if (!caps.includes(IPAB_SHUTDOWN_NEGOTIATION_CAPABILITY)) {
+          return {
+            ...(ipcResult as Record<string, unknown>),
+            capabilities: [...caps, IPAB_SHUTDOWN_NEGOTIATION_CAPABILITY],
+          };
+        }
+      }
+      return ipcResult;
     };
     const task = executeRequest()
       .then(
@@ -994,6 +1183,9 @@ export async function runPreparedApp(
     if (finished.record.status === "failed") {
       await unregisterCliSession({
         crashed: true,
+        exitCode: result.code,
+        signal: result.signal,
+        cancelled: false,
         error:
           finished.record.error?.message ?? "CLI session exited abnormally.",
       });
@@ -1001,11 +1193,17 @@ export async function runPreparedApp(
       await unregisterCliSession({
         saved: false,
         outputCid: null,
+        exitCode: result.code,
+        signal: result.signal,
+        cancelled: true,
       });
     } else {
       await unregisterCliSession({
         saved: Boolean(finished.record.outputCid),
         outputCid: finished.record.outputCid,
+        exitCode: result.code,
+        signal: result.signal,
+        cancelled: false,
       });
     }
 
@@ -1032,8 +1230,13 @@ export async function runPreparedApp(
         .catch(() => null);
       await unregisterCliSession(
         cancellation
-          ? { saved: false, outputCid: null }
-          : { crashed: true, error: message(cause) },
+          ? {
+              saved: false,
+              outputCid: null,
+              exitCode: cancellation,
+              cancelled: true,
+            }
+          : { crashed: true, exitCode: 1, error: message(cause) },
       );
       if (cancelled) return cancelled.exitCode;
     } else {
@@ -1046,8 +1249,13 @@ export async function runPreparedApp(
         .catch(() => {});
       await unregisterCliSession(
         cancellation
-          ? { saved: false, outputCid: null }
-          : { crashed: true, error: message(cause) },
+          ? {
+              saved: false,
+              outputCid: null,
+              exitCode: cancellation,
+              cancelled: true,
+            }
+          : { crashed: true, exitCode: 1, error: message(cause) },
       );
     }
     throw cause;
@@ -1226,6 +1434,9 @@ export function startManagedPreparedApp(
   };
 
   const onMessage = (frame: unknown) => {
+    if (isShutdownResponseFrame(frame)) {
+      return;
+    }
     if (!requestFrame(frame)) {
       terminateChild(false, new HostError("Invalid IPAB context frame."));
       return;

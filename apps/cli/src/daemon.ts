@@ -66,16 +66,25 @@ export type DaemonApiHandler = (
   response: ServerResponse,
 ) => Promise<boolean> | boolean;
 
+export interface DaemonShutdownGateResult {
+  readonly accepted: boolean;
+  readonly statusCode?: number;
+  readonly payload?: unknown;
+}
+
 export interface ServeDaemonOptions {
   port?: number;
   status?: () => DaemonStatusSnapshot;
   onListen?: (info: { port: number; url: string }) => void;
   onEndpoint?: (info: DaemonClientEndpointInfo) => void;
   publishEndpoint?: boolean;
-  apiHandler?: DaemonApiHandler;
+  apiHandler?: DaemonApiHandler & { readonly handlesDaemonShutdown?: boolean };
   mcpHandler?: DaemonApiHandler;
   browserHostHandler?: DaemonApiHandler;
   previewAssetsHandler?: DaemonApiHandler;
+  beforeShutdown?: (options: {
+    readonly force: boolean;
+  }) => Promise<DaemonShutdownGateResult> | DaemonShutdownGateResult;
   onShutdown?: () => void;
   hasActiveWork?: () => boolean;
   env?: NodeJS.ProcessEnv;
@@ -534,6 +543,142 @@ export async function serveDaemon(
             );
           return;
         }
+        if (options.beforeShutdown) {
+          void (async () => {
+            const chunks: Buffer[] = [];
+            for await (const chunk of request) {
+              chunks.push(
+                typeof chunk === "string"
+                  ? Buffer.from(chunk, "utf8")
+                  : (chunk as Buffer),
+              );
+            }
+            let force = false;
+            const rawBody = Buffer.concat(chunks).toString("utf8").trim();
+            if (rawBody.length > 0) {
+              try {
+                const parsed = JSON.parse(rawBody) as {
+                  force?: unknown;
+                } | null;
+                force = parsed?.force === true;
+              } catch {
+                // Ignore malformed optional body.
+              }
+            }
+            const gate = await options.beforeShutdown!({ force });
+            if (!gate.accepted) {
+              response
+                .writeHead(gate.statusCode ?? 409, {
+                  "content-type": "application/json; charset=utf-8",
+                  "cache-control": "no-store",
+                  "x-content-type-options": "nosniff",
+                })
+                .end(
+                  JSON.stringify(
+                    gate.payload ?? {
+                      code: "DAEMON_SHUTDOWN_REJECTED",
+                      message: "Daemon shutdown rejected by active sessions.",
+                      exitCode: 1,
+                      phase: "daemon",
+                    },
+                  ),
+                );
+              return;
+            }
+            shuttingDown = true;
+            clearIdleTimer();
+            response.writeHead(200, {
+              "content-type": "application/json; charset=utf-8",
+              "cache-control": "no-store",
+              "x-content-type-options": "nosniff",
+            });
+            response.end(JSON.stringify({ ok: true }), () => {
+              options.onShutdown?.();
+            });
+          })().catch((cause: unknown) => {
+            const text = (
+              cause instanceof Error ? cause.message : String(cause)
+            )
+              .split(token)
+              .join("[redacted]");
+            if (!response.headersSent) {
+              response
+                .writeHead(500, {
+                  "content-type": "application/json; charset=utf-8",
+                  "cache-control": "no-store",
+                  "x-content-type-options": "nosniff",
+                })
+                .end(
+                  JSON.stringify({
+                    code: "DAEMON_ERROR",
+                    message: text,
+                    exitCode: 1,
+                    phase: "daemon",
+                  }),
+                );
+            } else if (!response.writableEnded) {
+              response.end();
+            }
+          });
+          return;
+        }
+        if (options.apiHandler?.handlesDaemonShutdown === true) {
+          void Promise.resolve()
+            .then(() => options.apiHandler!(request, response))
+            .then((handled) => {
+              if (handled) {
+                const triggerIfAccepted = () => {
+                  if (response.statusCode >= 200 && response.statusCode < 300) {
+                    shuttingDown = true;
+                    clearIdleTimer();
+                    options.onShutdown?.();
+                  }
+                };
+                if (response.writableEnded || response.writableFinished) {
+                  triggerIfAccepted();
+                } else {
+                  response.once("finish", triggerIfAccepted);
+                }
+                return;
+              }
+              shuttingDown = true;
+              clearIdleTimer();
+              response.writeHead(200, {
+                "content-type": "application/json; charset=utf-8",
+                "cache-control": "no-store",
+                "x-content-type-options": "nosniff",
+              });
+              response.end(JSON.stringify({ ok: true }), () => {
+                options.onShutdown?.();
+              });
+            })
+            .catch((cause: unknown) => {
+              const text = (
+                cause instanceof Error ? cause.message : String(cause)
+              )
+                .split(token)
+                .join("[redacted]");
+              if (!response.headersSent) {
+                response
+                  .writeHead(500, {
+                    "content-type": "application/json; charset=utf-8",
+                    "cache-control": "no-store",
+                    "x-content-type-options": "nosniff",
+                  })
+                  .end(
+                    JSON.stringify({
+                      code: "DAEMON_ERROR",
+                      message: text,
+                      exitCode: 1,
+                      phase: "daemon",
+                    }),
+                  );
+              } else if (!response.writableEnded) {
+                response.end();
+              }
+            });
+          return;
+        }
         shuttingDown = true;
         clearIdleTimer();
         response.writeHead(200, {
@@ -905,6 +1050,7 @@ export async function stopDaemon(
   options: {
     readonly ignoreNotRunning?: boolean;
     readonly timeoutMs?: number;
+    readonly force?: boolean;
   } = {},
 ): Promise<DaemonStopResult> {
   const resolved = resolve(stateDir);
@@ -918,14 +1064,15 @@ export async function stopDaemon(
     };
   }
   const baseUrl = info.url.replace(/\/+$/, "");
+  const fetchTimeoutMs = Math.max(10_000, options.timeoutMs ?? 10_000);
   const response = await fetch(`${baseUrl}/v1/daemon/shutdown`, {
     method: "POST",
     headers: {
       authorization: `Bearer ${info.token}`,
       "content-type": "application/json",
     },
-    body: "{}",
-    signal: AbortSignal.timeout(5000),
+    body: JSON.stringify(options.force === true ? { force: true } : {}),
+    signal: AbortSignal.timeout(fetchTimeoutMs),
   }).catch((cause: unknown) => {
     if (options.ignoreNotRunning && !isProcessAlive(info.pid)) return null;
     throw new HostError(
@@ -936,8 +1083,36 @@ export async function stopDaemon(
     );
   });
   if (response && !response.ok) {
+    const errBody = (await response.json().catch(() => null)) as {
+      code?: string;
+      message?: string;
+      details?: Record<string, unknown>;
+      rejectedSessions?: unknown;
+      timedOutSessions?: unknown;
+    } | null;
+    if (
+      response.status === 409 &&
+      errBody?.code === "DAEMON_SHUTDOWN_REJECTED"
+    ) {
+      throw new HostError(
+        errBody.message ??
+          'Daemon shutdown was rejected by active sessions. Resolve them or run "ipab daemon stop --force".',
+        1,
+        "DAEMON_SHUTDOWN_REJECTED",
+        "daemon",
+        errBody.details ?? {
+          ...(errBody.rejectedSessions !== undefined
+            ? { rejectedSessions: errBody.rejectedSessions }
+            : {}),
+          ...(errBody.timedOutSessions !== undefined
+            ? { timedOutSessions: errBody.timedOutSessions }
+            : {}),
+        },
+      );
+    }
     throw new HostError(
-      `Daemon rejected shutdown request (HTTP ${String(response.status)}).`,
+      errBody?.message ??
+        `Daemon rejected shutdown request (HTTP ${String(response.status)}).`,
       1,
       "DAEMON_STOP_FAILED",
       "daemon",

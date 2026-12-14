@@ -637,17 +637,6 @@ export function renderBrowserHostHtml(params: BrowserHostPageParams): string {
     <main class="frame-wrap">
       <iframe id="app-frame" class="${frameClass}" sandbox="allow-scripts allow-forms" src="${escapeHtmlAttr(initialFrameSrc)}"></iframe>
     </main>
-    <div id="close-confirm-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="close-confirm-title">
-      <div class="modal-card">
-        <h2 id="close-confirm-title">Unsaved Changes</h2>
-        <p>This session has unsaved edits. Save a confirmed checkpoint before closing, or discard unsaved changes and close.</p>
-        <div class="modal-actions">
-          <button type="button" id="close-cancel-btn" class="host-btn">Cancel</button>
-          <button type="button" id="close-discard-btn" class="host-btn danger">Discard &amp; Close</button>
-          <button type="button" id="close-save-btn" class="host-btn primary">Save &amp; Close</button>
-        </div>
-      </div>
-    </div>
   </div>
   <script nonce="${escapeHtmlAttr(params.nonce)}">
     (function () {
@@ -674,10 +663,6 @@ export function renderBrowserHostHtml(params: BrowserHostPageParams): string {
       const draftBannerTextEl = document.getElementById("draft-banner-text");
       const restoreDraftBtn = document.getElementById("restore-draft-btn");
       const discardDraftBtn = document.getElementById("discard-draft-btn");
-      const closeModalEl = document.getElementById("close-confirm-modal");
-      const closeSaveBtn = document.getElementById("close-save-btn");
-      const closeDiscardBtn = document.getElementById("close-discard-btn");
-      const closeCancelBtn = document.getElementById("close-cancel-btn");
       const bannerEl = document.getElementById("status-banner");
       const tabsEl = document.getElementById("view-tabs");
       let currentStatus = config.status;
@@ -753,13 +738,13 @@ export function renderBrowserHostHtml(params: BrowserHostPageParams): string {
         currentDirty = false;
         currentPendingDraft = null;
         if (statusEl) statusEl.textContent = payload.status;
-        if (closeModalEl) closeModalEl.classList.remove("visible");
         syncHeaderState();
         if (payload.status !== "disconnected") closeEventSource();
         if (pollTimer !== null && payload.status !== "disconnected") {
           clearInterval(pollTimer);
           pollTimer = null;
         }
+        const appReasonText = payload.negotiation && payload.negotiation.appReason ? payload.negotiation.appReason : "";
         if (payload.status === "disconnected") {
           showBanner("Session connection lost; the App may still be running. Inspect the session before cleanup.", false);
         } else if (payload.status === "interrupted") {
@@ -767,9 +752,17 @@ export function renderBrowserHostHtml(params: BrowserHostPageParams): string {
         } else if (payload.status === "crashed") {
           showBanner("Session ended with error: " + (payload.error || "App process exited unexpectedly."), true);
         } else if (payload.outputCid && payload.outputCid !== config.emptyOutputCid) {
-          showBanner("Session finished (outputCid: " + payload.outputCid + ").", false);
+          showBanner(
+            appReasonText
+              ? "Session finished (outputCid: " + payload.outputCid + ") — " + appReasonText + "."
+              : "Session finished (outputCid: " + payload.outputCid + ").",
+            false,
+          );
         } else {
-          showBanner("Session finished.", false);
+          showBanner(
+            appReasonText ? "Session finished — " + appReasonText + "." : "Session finished.",
+            false,
+          );
         }
       }
 
@@ -789,13 +782,26 @@ export function renderBrowserHostHtml(params: BrowserHostPageParams): string {
           });
           const payload = await res.json().catch(function () { return null; });
           if (!res.ok) {
-            showBanner((payload && payload.error) || ("Failed to close session (" + res.status + ")."), true);
+            const neg = payload && payload.negotiation;
+            if (payload && payload.outcome === "rejected") {
+              showBanner("Application rejected close: " + ((neg && neg.appReason) || payload.error || "Session remains running."), true);
+            } else if (payload && payload.outcome === "timed_out") {
+              showBanner("Close timed out without force killing: " + ((neg && neg.appReason) || payload.error || "Retry or force kill from System Console."), true);
+            } else if (payload && payload.outcome === "exited_abnormally") {
+              handleTerminalStatus({
+                status: (payload && payload.status) || "crashed",
+                error: (payload && payload.error) || "App exited abnormally during shutdown."
+              });
+            } else {
+              showBanner((payload && payload.error) || ("Failed to close session (" + res.status + ")."), true);
+            }
             return;
           }
           handleTerminalStatus({
             status: (payload && payload.status) || "finished",
             saved: Boolean(payload && payload.saved),
-            outputCid: (payload && payload.outputCid) || null
+            outputCid: (payload && payload.outputCid) || null,
+            negotiation: (payload && payload.negotiation) || null
           });
         } catch (err) {
           showBanner("Failed to close session: " + (err && err.message ? err.message : String(err)), true);
@@ -825,58 +831,7 @@ export function renderBrowserHostHtml(params: BrowserHostPageParams): string {
             closingInFlight = false;
             syncHeaderState();
           }
-          if (currentDirty && !config.readOnly && closeModalEl) {
-            closeModalEl.classList.add("visible");
-          } else {
-            await performHostClose();
-          }
-        });
-      }
-      if (closeCancelBtn && typeof closeCancelBtn.addEventListener === "function") {
-        closeCancelBtn.addEventListener("click", function () {
-          if (closeModalEl) closeModalEl.classList.remove("visible");
-        });
-      }
-      if (closeDiscardBtn && typeof closeDiscardBtn.addEventListener === "function") {
-        closeDiscardBtn.addEventListener("click", function () {
-          if (closeModalEl) closeModalEl.classList.remove("visible");
-          void performHostClose();
-        });
-      }
-      if (closeSaveBtn && typeof closeSaveBtn.addEventListener === "function") {
-        closeSaveBtn.addEventListener("click", async function () {
-          if (closingInFlight) return;
-          if (closeModalEl) closeModalEl.classList.remove("visible");
-          closingInFlight = true;
-          syncHeaderState();
-          try {
-            const rpcRes = await callDaemonRpc("host-save-" + String(rpcSeq++), "tools/call", {
-              name: "save",
-              arguments: {}
-            });
-            if (rpcRes && rpcRes.error) {
-              showBanner("Save failed: " + (rpcRes.error.message || "unknown error"), true);
-              return;
-            }
-            const toolResult = rpcRes && rpcRes.result;
-            const structured = toolResult && toolResult.structuredContent;
-            if (toolResult && toolResult.isError) {
-              const firstText = Array.isArray(toolResult.content) && toolResult.content[0] && toolResult.content[0].text;
-              showBanner("Save failed: " + (firstText || "save tool returned an error"), true);
-              return;
-            }
-            if (structured && structured.status === "conflict") {
-              showBanner("Save conflict detected on " + (structured.uri || "target") + ". Resolve the conflict before closing.", true);
-              return;
-            }
-            closingInFlight = false;
-            await performHostClose();
-          } catch (err) {
-            showBanner("Save failed: " + (err && err.message ? err.message : String(err)), true);
-          } finally {
-            closingInFlight = false;
-            syncHeaderState();
-          }
+          await performHostClose();
         });
       }
 
@@ -2244,12 +2199,56 @@ export function createDaemonBrowserHostHandler(
         return true;
       }
       try {
-        const closed = await registry.closeSession({ sessionId });
+        const closed = await registry.requestGracefulShutdown(sessionId, {
+          reason: "user_close",
+        });
+        const neg = closed.negotiation;
+        if (neg.outcome === "rejected") {
+          writeJson(response, 409, {
+            code: "SESSION_CLOSE_REJECTED",
+            error:
+              neg.appReason ??
+              `Session "${sessionId}" rejected graceful shutdown.`,
+            sessionId: closed.sessionId,
+            status: closed.status,
+            outcome: "rejected",
+            negotiation: neg,
+            canForceKill: true,
+          });
+          return true;
+        }
+        if (neg.outcome === "timed_out") {
+          writeJson(response, 409, {
+            code: "SESSION_CLOSE_TIMEOUT",
+            error:
+              neg.appReason ??
+              `Session "${sessionId}" timed out during graceful shutdown (${neg.timeoutPhase ?? "unknown"}); host did not force kill.`,
+            sessionId: closed.sessionId,
+            status: closed.status,
+            outcome: "timed_out",
+            negotiation: neg,
+            canForceKill: true,
+          });
+          return true;
+        }
+        if (neg.outcome === "exited_abnormally") {
+          writeJson(response, 409, {
+            code: "SESSION_EXITED_ABNORMALLY",
+            error: `Session "${sessionId}" exited abnormally during shutdown (code=${String(neg.exitCode)}, signal=${String(neg.signal)}).`,
+            sessionId: closed.sessionId,
+            status: closed.status,
+            outcome: "exited_abnormally",
+            negotiation: neg,
+          });
+          return true;
+        }
         writeJson(response, 200, {
           sessionId: closed.sessionId,
           status: closed.status,
           saved: closed.saved,
           outputCid: closed.outputCid,
+          outcome: "exited_gracefully",
+          negotiation: neg,
         });
       } catch (cause) {
         if (cause instanceof SessionRegistryError) {

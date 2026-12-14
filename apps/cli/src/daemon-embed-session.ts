@@ -19,6 +19,7 @@ import type {
   AppViewSpec,
   ResolvedOpenTarget,
   SessionBrowserSnapshot,
+  SessionCloseResult,
   SessionFetchViewResult,
   SessionStateEvent,
   SessionStatus,
@@ -216,7 +217,7 @@ export const DEFAULT_EMBED_CONTROL_PARAMS: EmbedControlParams = Object.freeze({
   readOnly: false,
 });
 
-export type EmbedDetachDirtyPolicy = "keep-detached" | "save" | "discard";
+export type EmbedDetachDirtyPolicy = "negotiate-close" | "keep-detached";
 
 export interface EmbedDetachSpec {
   readonly embedId: string;
@@ -232,7 +233,7 @@ export type EmbedDetachOutcome =
   | { readonly kind: "detached" }
   | { readonly kind: "grace-scheduled"; readonly deadlineMs: number }
   | { readonly kind: "closed" }
-  | { readonly kind: "kept-dirty-detached" };
+  | { readonly kind: "kept-dirty-detached"; readonly reason?: string };
 
 export interface EmbedDetachResult {
   readonly embedId: string;
@@ -492,7 +493,7 @@ export interface EmbedRegistryHost {
   closeSessionForEmbed(
     sessionId: string,
     reason: "embed_parent_cleanup",
-  ): Promise<void>;
+  ): Promise<SessionCloseResult | void>;
   persistSessionState(): Promise<void>;
 }
 
@@ -675,9 +676,8 @@ export function resolveEmbedSizingPolicy(
 const ALLOWED_DISPLAY_MODES = new Set<string>(["inline", "pip", "fullscreen"]);
 const ALLOWED_THEMES = new Set<string>(["light", "dark", "system"]);
 const ALLOWED_DIRTY_POLICIES = new Set<string>([
+  "negotiate-close",
   "keep-detached",
-  "save",
-  "discard",
 ]);
 
 export function resolveEmbedControlParams(
@@ -778,14 +778,22 @@ export function resolveEmbedDetachRequest(
       2,
     );
   }
-  const dirtyPolicy: unknown = request.dirtyPolicy ?? "keep-detached";
+  const dirtyPolicy: unknown = request.dirtyPolicy ?? "negotiate-close";
+  if (dirtyPolicy === "save" || dirtyPolicy === "discard") {
+    throw new EmbedSessionError(
+      "VALIDATION_ERROR",
+      `dirtyPolicy "${dirtyPolicy}" is no longer supported; use "negotiate-close" to let the child app handle shutdown or "keep-detached" to keep it running in the background.`,
+      undefined,
+      2,
+    );
+  }
   if (
     typeof dirtyPolicy !== "string" ||
     !ALLOWED_DIRTY_POLICIES.has(dirtyPolicy)
   ) {
     throw new EmbedSessionError(
       "VALIDATION_ERROR",
-      `Invalid embed dirtyPolicy "${String(dirtyPolicy)}".`,
+      `Invalid embed dirtyPolicy "${String(dirtyPolicy)}"; expected "negotiate-close" or "keep-detached".`,
       undefined,
       2,
     );
@@ -1847,9 +1855,7 @@ export class EmbedSessionManager {
       clearTimeout(lc.timer);
     }
 
-    const isDirtyOpen =
-      child.supportsOpenSave && (child.dirty || child.sdkDirty);
-    if (isDirtyOpen && dirtyPolicy === "keep-detached") {
+    if (dirtyPolicy === "keep-detached") {
       this.host.setSessionEphemeralLifecycle(childSessionId, {
         kind: "managed",
       });
@@ -1858,73 +1864,27 @@ export class EmbedSessionManager {
       return { kind: "kept-dirty-detached" };
     }
 
-    if (isDirtyOpen && dirtyPolicy === "save") {
-      const preserveDirtyDetached = async (): Promise<void> => {
-        this.host.setSessionEphemeralLifecycle(childSessionId, {
-          kind: "managed",
-        });
-        await this.host.onEmbeddedViewportDetached(childSessionId);
-        await this.host.persistSessionState();
-      };
-      const saveTool = child.allTools.some((t) => t.name === "save")
-        ? "save"
-        : child.allTools.some((t) => t.name === "open_save")
-          ? "open_save"
-          : null;
-      if (saveTool === null) {
-        await preserveDirtyDetached();
-        throw new EmbedSessionError(
-          "EMBED_SAVE_FAILED",
-          `Failed to save dirty embedded session "${childSessionId}" before closing: no save tool available.`,
-          { sessionId: childSessionId },
-        );
-      }
-      let called: {
-        readonly result: CallToolResult;
-        readonly isError?: boolean;
-      };
-      try {
-        called = await this.host.callTool(
-          childSessionId,
-          saveTool,
-          {},
-          { caller: "app" },
-        );
-      } catch (cause) {
-        await preserveDirtyDetached();
-        if (cause instanceof HostError) {
-          throw cause;
-        }
-        throw new EmbedSessionError(
-          "EMBED_SAVE_FAILED",
-          `Failed to save dirty embedded session "${childSessionId}" before closing: ${cause instanceof Error ? cause.message : String(cause)}`,
-          { sessionId: childSessionId, tool: saveTool },
-        );
-      }
-      if (called.isError === true || called.result.isError === true) {
-        await preserveDirtyDetached();
-        const detailText = called.result.content
-          .filter(
-            (item): item is { type: "text"; text: string } =>
-              item.type === "text" && typeof item.text === "string",
-          )
-          .map((item) => item.text)
-          .join(" ")
-          .trim();
-        throw new EmbedSessionError(
-          "EMBED_SAVE_FAILED",
-          detailText.length > 0
-            ? `Failed to save dirty embedded session "${childSessionId}" before closing: ${detailText}`
-            : `Failed to save dirty embedded session "${childSessionId}" before closing (tool "${saveTool}" returned an error).`,
-          { sessionId: childSessionId, tool: saveTool },
-        );
-      }
-    }
-
-    await this.host.closeSessionForEmbed(
+    const closeResult = await this.host.closeSessionForEmbed(
       childSessionId,
       "embed_parent_cleanup",
     );
+    if (
+      closeResult &&
+      (closeResult.negotiation.outcome === "rejected" ||
+        closeResult.negotiation.outcome === "timed_out")
+    ) {
+      this.host.setSessionEphemeralLifecycle(childSessionId, {
+        kind: "managed",
+      });
+      await this.host.onEmbeddedViewportDetached(childSessionId);
+      await this.host.persistSessionState();
+      const reason =
+        closeResult.negotiation.appReason ??
+        (closeResult.negotiation.outcome === "timed_out"
+          ? "Embedded child session did not exit within shutdown grace period; kept running in background."
+          : "Embedded child session rejected shutdown; kept running in background.");
+      return { kind: "kept-dirty-detached", reason };
+    }
     return { kind: "closed" };
   }
 
@@ -2031,7 +1991,7 @@ export class EmbedSessionManager {
     if (embedIds.length === 0) return;
 
     const graceMs = options?.graceMs ?? 0;
-    const dirtyPolicy = options?.dirtyPolicy ?? "keep-detached";
+    const dirtyPolicy = options?.dirtyPolicy ?? "negotiate-close";
     await Promise.allSettled(
       embedIds.map((embedId) =>
         this.detachEmbed(parentSessionId, {

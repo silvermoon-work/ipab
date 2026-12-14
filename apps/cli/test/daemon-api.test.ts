@@ -4175,5 +4175,390 @@ describe("daemon HTTP loopback API and client", { tags: ["unit"] }, () => {
       await closeErr();
     }
   });
+
+  it("TC-18: POST /v1/daemon/shutdown returns HTTP 409 DAEMON_SHUTDOWN_REJECTED when any session rejects, reuses in-flight closingPromise, and allows force:true", async () => {
+    let shutdownFired = 0;
+    const { endpoint } = await mountDaemon({
+      onShutdown: () => {
+        shutdownFired += 1;
+      },
+    });
+    const reg = service!.sessionRegistry;
+
+    // Install deterministic fake managed apps: S1 accepts, S2 rejects (disk full), S3 already closing
+    const s3Requests: number[] = [];
+    let releaseS3!: () => void;
+    let resolveS3Exit!: (exit: {
+      code: number | null;
+      signal: NodeJS.Signals | null;
+      exitCode: number;
+      cancelled: boolean;
+      outputCid: string | null;
+    }) => void;
+    const seenBudgets: number[] = [];
+
+    let appIdx = 0;
+    (reg as unknown as Record<string, unknown>).resolveTarget = (x: string) =>
+      Promise.resolve(x);
+    (reg as unknown as Record<string, unknown>).createDownstreamClientFn = () =>
+      Promise.resolve({
+        listTools: () => Promise.resolve({ tools: [] }),
+        listResources: () => Promise.resolve({ resources: [] }),
+        callTool: () => Promise.resolve({ content: [] }),
+        readResource: () => Promise.resolve({ contents: [] }),
+        close: () => Promise.resolve(),
+      });
+    (reg as unknown as Record<string, unknown>).runHost = {
+      prepareRun: (params: { origin: "open" | "exec"; appCid?: string }) =>
+        Promise.resolve({
+          runId: `run-tc18-${String(++appIdx)}`,
+          origin: params.origin,
+          appCid:
+            params.appCid ??
+            "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi",
+          targetCid:
+            "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi",
+          entryPath: "fake.cjs",
+          argv: [],
+          logConfig: { enabled: false, stateDir, runId: "r" },
+        }),
+      runIpc: () => Promise.resolve(null),
+      finishRun: () =>
+        Promise.resolve({ exitCode: 0, record: { outputCid: null } }),
+      cancelRun: () =>
+        Promise.resolve({ exitCode: 137, record: { outputCid: null } }),
+    };
+
+    let spawnCount = 0;
+    (reg as unknown as Record<string, unknown>).startManagedAppFn = () => {
+      spawnCount += 1;
+      const myIdx = spawnCount;
+      let resolveExit!: (exit: {
+        code: number | null;
+        signal: NodeJS.Signals | null;
+        exitCode: number;
+        cancelled: boolean;
+        outputCid: string | null;
+      }) => void;
+      const exited = new Promise<{
+        code: number | null;
+        signal: NodeJS.Signals | null;
+        exitCode: number;
+        cancelled: boolean;
+        outputCid: string | null;
+      }>((r) => {
+        resolveExit = r;
+        if (myIdx === 3) resolveS3Exit = r;
+      });
+      return {
+        pid: 61000 + myIdx,
+        ready: Promise.resolve({
+          version: 1 as const,
+          appCid: "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi",
+          bundleCid:
+            "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi",
+          interfaces: {
+            mcp: {
+              transport: "streamable-http" as const,
+              url: `http://127.0.0.1:${String(6100 + myIdx)}/mcp`,
+            },
+          },
+        }),
+        exited,
+        requestShutdown: async (params: {
+          requestId: string;
+          graceMs: number;
+        }) => {
+          seenBudgets.push(params.graceMs);
+          if (myIdx === 1) {
+            queueMicrotask(() => {
+              resolveExit({
+                code: 0,
+                signal: null,
+                exitCode: 0,
+                cancelled: false,
+                outputCid: null,
+              });
+            });
+            return {
+              version: 1 as const,
+              kind: "lifecycle.shutdown.response" as const,
+              requestId: params.requestId,
+              decision: "accepted" as const,
+            };
+          }
+          if (myIdx === 2) {
+            return {
+              version: 1 as const,
+              kind: "lifecycle.shutdown.response" as const,
+              requestId: params.requestId,
+              decision: "rejected" as const,
+              code: "DRAFT_SAVE_FAILED",
+              reason: "disk full",
+            };
+          }
+          s3Requests.push(1);
+          await new Promise<void>((r) => {
+            releaseS3 = r;
+          });
+          queueMicrotask(() => {
+            resolveS3Exit({
+              code: 0,
+              signal: null,
+              exitCode: 0,
+              cancelled: false,
+              outputCid: null,
+            });
+          });
+          return {
+            version: 1 as const,
+            kind: "lifecycle.shutdown.response" as const,
+            requestId: params.requestId,
+            decision: "accepted" as const,
+          };
+        },
+        close: () => Promise.resolve(),
+        kill: () => Promise.resolve(),
+      };
+    };
+
+    const s1 = (
+      await reg.openSession({
+        target: "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi",
+        newSession: true,
+      })
+    ).session.sessionId;
+    const s2 = (
+      await reg.openSession({
+        target: "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi",
+        newSession: true,
+      })
+    ).session.sessionId;
+    const s3 = (
+      await reg.openSession({
+        target: "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi",
+        newSession: true,
+      })
+    ).session.sessionId;
+
+    // Put S3 in-flight closing before daemon shutdown
+    const s3CloseP = reg.requestGracefulShutdown(s3, { reason: "user_close" });
+    await new Promise((r) => setTimeout(r, 15));
+    setTimeout(() => {
+      releaseS3();
+    }, 30);
+
+    // 1. Default graceful POST /v1/daemon/shutdown -> HTTP 409 DAEMON_SHUTDOWN_REJECTED!
+    const res409 = await rawRequest({
+      port: endpoint.port,
+      method: "POST",
+      path: "/v1/daemon/shutdown",
+      headers: {
+        host: `127.0.0.1:${endpoint.port}`,
+        authorization: `Bearer ${endpoint.token}`,
+        "content-type": "application/json",
+      },
+      body: "{}",
+    });
+    await s3CloseP;
+    expect(res409.status).toBe(409);
+    const body409 = JSON.parse(res409.body) as {
+      code: string;
+      rejectedSessions: Array<{
+        sessionId: string;
+        appReason: string;
+        appCode: string;
+      }>;
+    };
+    expect(body409.code).toBe("DAEMON_SHUTDOWN_REJECTED");
+    expect(body409.rejectedSessions).toEqual([
+      expect.objectContaining({
+        sessionId: s2,
+        appReason: "disk full",
+        appCode: "DRAFT_SAVE_FAILED",
+      }),
+    ]);
+    // Daemon stayed alive (onShutdown NOT fired), S1 finished, S3 reused its closingPromise (only 1 request!), S2 stayed alive!
+    expect(shutdownFired).toBe(0);
+    expect(s3Requests).toHaveLength(1);
+    expect(seenBudgets.every((ms) => ms <= 5_000)).toBe(true);
+    expect(reg.snapshotSession(s1)?.status).toBe("finished");
+    expect(reg.snapshotSession(s2)?.status).toBe("detached");
+
+    // 2. Explicit { force: true } overrides rejection -> HTTP 200 and fires onShutdown!
+    const resForce = await rawRequest({
+      port: endpoint.port,
+      method: "POST",
+      path: "/v1/daemon/shutdown",
+      headers: {
+        host: `127.0.0.1:${endpoint.port}`,
+        authorization: `Bearer ${endpoint.token}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ force: true }),
+    });
+    expect(resForce.status).toBe(200);
+    expect(shutdownFired).toBe(1);
+  });
+
+  it("TC-20: aligns POST /v1/sessions/:id/close 4-outcome HTTP status codes and CLI --save/--discard/--force validation", async () => {
+    const { endpoint } = await mountDaemon();
+    const { parse } = await import("../src/cli.js");
+
+    // CLI option validation: --save / --discard rejected with VALIDATION_ERROR; daemon stop --force accepted
+    expect(() => parse(["session", "close", "s1", "--save"])).toThrow(
+      /no longer supported/,
+    );
+    expect(() => parse(["session", "close", "s1", "--discard"])).toThrow(
+      /no longer supported/,
+    );
+    const parsedForce = parse(["daemon", "stop", "--force"]);
+    expect(parsedForce.path).toBe("daemon stop");
+    expect(parsedForce.options.force).toBe(true);
+
+    const reg = service!.sessionRegistry;
+    const s = await reg.registerCliSession({
+      mode: "open",
+      capabilities: ["shutdown-negotiation"],
+    });
+    const headers = {
+      host: `127.0.0.1:${endpoint.port}`,
+      authorization: `Bearer ${endpoint.token}`,
+      "content-type": "application/json",
+    };
+
+    // save: true rejected with HTTP 400 VALIDATION_ERROR
+    const saveTrueRes = await rawRequest({
+      port: endpoint.port,
+      method: "POST",
+      path: `/v1/sessions/${s.sessionId}/close`,
+      headers,
+      body: JSON.stringify({ save: true }),
+    });
+    expect(saveTrueRes.status).toBe(400);
+    expect(JSON.parse(saveTrueRes.body)).toMatchObject({
+      code: "VALIDATION_ERROR",
+    });
+
+    const spy = vi.spyOn(reg, "requestGracefulShutdown");
+
+    // 1. rejected -> HTTP 409 SESSION_CLOSE_REJECTED
+    spy.mockResolvedValueOnce({
+      sessionId: s.sessionId,
+      status: "active",
+      saved: false,
+      outputCid: null,
+      negotiation: {
+        outcome: "rejected",
+        decision: "rejected",
+        appReason: "busy saving",
+        appCode: "BUSY",
+        timeoutPhase: null,
+        usedLegacyFallback: false,
+        exitCode: null,
+        signal: null,
+      },
+    });
+    const rRej = await rawRequest({
+      port: endpoint.port,
+      method: "POST",
+      path: `/v1/sessions/${s.sessionId}/close`,
+      headers,
+      body: "{}",
+    });
+    expect(rRej.status).toBe(409);
+    expect(JSON.parse(rRej.body)).toMatchObject({
+      code: "SESSION_CLOSE_REJECTED",
+    });
+
+    // 2. timed_out -> HTTP 409 SESSION_CLOSE_TIMEOUT
+    spy.mockResolvedValueOnce({
+      sessionId: s.sessionId,
+      status: "active",
+      saved: false,
+      outputCid: null,
+      negotiation: {
+        outcome: "timed_out",
+        decision: "no_response",
+        appReason: "no reply",
+        appCode: "NEGOTIATION_TIMEOUT",
+        timeoutPhase: "negotiation_response",
+        usedLegacyFallback: false,
+        exitCode: null,
+        signal: null,
+      },
+    });
+    const rTo = await rawRequest({
+      port: endpoint.port,
+      method: "POST",
+      path: `/v1/sessions/${s.sessionId}/close`,
+      headers,
+      body: JSON.stringify({ save: false }),
+    });
+    expect(rTo.status).toBe(409);
+    expect(JSON.parse(rTo.body)).toMatchObject({
+      code: "SESSION_CLOSE_TIMEOUT",
+    });
+
+    // 3. exited_abnormally -> HTTP 409 SESSION_EXITED_ABNORMALLY
+    spy.mockResolvedValueOnce({
+      sessionId: s.sessionId,
+      status: "crashed",
+      saved: false,
+      outputCid: null,
+      negotiation: {
+        outcome: "exited_abnormally",
+        decision: "accepted",
+        appReason: null,
+        appCode: null,
+        timeoutPhase: null,
+        usedLegacyFallback: false,
+        exitCode: 1,
+        signal: null,
+      },
+    });
+    const rAbn = await rawRequest({
+      port: endpoint.port,
+      method: "POST",
+      path: `/v1/sessions/${s.sessionId}/close`,
+      headers,
+      body: "{}",
+    });
+    expect(rAbn.status).toBe(409);
+    expect(JSON.parse(rAbn.body)).toMatchObject({
+      code: "SESSION_EXITED_ABNORMALLY",
+    });
+
+    // 4. exited_gracefully -> HTTP 200
+    spy.mockResolvedValueOnce({
+      sessionId: s.sessionId,
+      status: "finished",
+      saved: true,
+      outputCid: "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi",
+      negotiation: {
+        outcome: "exited_gracefully",
+        decision: "accepted",
+        appReason: "draft suspended",
+        appCode: "DRAFT_SUSPENDED",
+        timeoutPhase: null,
+        usedLegacyFallback: false,
+        exitCode: 0,
+        signal: null,
+      },
+    });
+    const rOk = await rawRequest({
+      port: endpoint.port,
+      method: "POST",
+      path: `/v1/sessions/${s.sessionId}/close`,
+      headers,
+      body: "{}",
+    });
+    expect(rOk.status).toBe(200);
+    expect(JSON.parse(rOk.body)).toMatchObject({
+      status: "finished",
+      negotiation: { outcome: "exited_gracefully", appCode: "DRAFT_SUSPENDED" },
+    });
+    spy.mockRestore();
+  });
 });
 import type { JsonRpcMessage } from "@ipab/app-sdk";

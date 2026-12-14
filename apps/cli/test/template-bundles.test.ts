@@ -101,7 +101,7 @@ describe("Data-only Template Bundles", { tags: ["release-e2e"] }, () => {
         new URL("../../../templates/open-app/", import.meta.url),
       );
       const rendered = await appTemplate(source, "native-template", {
-        parameters: ["openSdkDependency=0.1.0-rc.4"],
+        parameters: ["openSdkDependency=0.1.0-rc.5"],
       });
       const project = join(work.root, "native-template");
       await scaffoldFiles(project, rendered.files);
@@ -712,13 +712,13 @@ describe("Template rendering", { tags: ["unit"] }, () => {
     },
     {
       selector: "mcp-app" as const,
-      parameters: ["mcpAppsSdkDependency=0.1.0-rc.1"],
-      expectedCli: "0.1.0-rc.22",
+      parameters: ["mcpAppsSdkDependency=0.1.0-rc.2"],
+      expectedCli: "0.1.0-rc.23",
     },
     {
       selector: "open-app" as const,
-      parameters: ["openSdkDependency=0.1.0-rc.4"],
-      expectedCli: "0.1.0-rc.22",
+      parameters: ["openSdkDependency=0.1.0-rc.5"],
+      expectedCli: "0.1.0-rc.23",
     },
   ])(
     "renders a $selector project with its local build tools and only esbuild install scripts approved",
@@ -756,8 +756,8 @@ describe("Template rendering", { tags: ["unit"] }, () => {
     );
     const mcpFiles = await renderTemplate(mcpSeed.tree, "mcp-demo", {
       parameters: [
-        "mcpAppsSdkDependency=0.1.0-rc.1",
-        "cliDependency=0.1.0-rc.22",
+        "mcpAppsSdkDependency=0.1.0-rc.2",
+        "cliDependency=0.1.0-rc.23",
         "description=Zero-port MCP App",
       ],
     });
@@ -765,10 +765,10 @@ describe("Template rendering", { tags: ["unit"] }, () => {
       name: "mcp-demo",
       description: "Zero-port MCP App",
       dependencies: {
-        "@ipab/mcp-apps-sdk": "0.1.0-rc.1",
+        "@ipab/mcp-apps-sdk": "0.1.0-rc.2",
       },
       devDependencies: {
-        "@ipab/cli": "0.1.0-rc.22",
+        "@ipab/cli": "0.1.0-rc.23",
       },
     });
     expect(mcpFiles.has("ipab.yaml")).toBe(true);
@@ -781,8 +781,8 @@ describe("Template rendering", { tags: ["unit"] }, () => {
     ).rejects.toThrow("openSdkDependency");
     const openFiles = await renderTemplate(openSeed.tree, "open-demo", {
       parameters: [
-        "openSdkDependency=0.1.0-rc.4",
-        "cliDependency=0.1.0-rc.22",
+        "openSdkDependency=0.1.0-rc.5",
+        "cliDependency=0.1.0-rc.23",
         "description=Editable Open App",
       ],
     });
@@ -790,10 +790,10 @@ describe("Template rendering", { tags: ["unit"] }, () => {
       name: "open-demo",
       description: "Editable Open App",
       dependencies: {
-        "@ipab/open-sdk": "0.1.0-rc.4",
+        "@ipab/open-sdk": "0.1.0-rc.5",
       },
       devDependencies: {
-        "@ipab/cli": "0.1.0-rc.22",
+        "@ipab/cli": "0.1.0-rc.23",
       },
     });
     expect(openFiles.has("ipab.yaml")).toBe(true);

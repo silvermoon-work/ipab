@@ -1,7 +1,8 @@
 # @ipab/cli
 
-Node subprocess App host and OS-style CLI for IPAB (InterPlanetary Artifact
-Bundle). **Not a sandbox**: only execute Apps you trust.
+Node subprocess App host and CLI for IPAB (InterPlanetary Artifact Bench), a
+content-addressed workbench for human-agent co-creation. **Not a sandbox**: only
+execute Apps you trust.
 
 Node >=22.20.0 is required.
 

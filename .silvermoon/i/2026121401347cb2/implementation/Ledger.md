@@ -4,6 +4,10 @@
 >
 > **实现提交**：`5f23d49ccd7c1cc137dd040541ddac9fcd5a4ef8`（`feat(console,cli): implement unified US-04 Sessions viewing UX`）
 >
+> **验收反馈精修提交**：`9db958a7`（修复 `.badge-row`
+> 纵向拉伸、收拢工具栏为单行并将样本提示移至底部轻状态栏）、`bf5eda6a`（移除
+> `exec` 多余占位行、列表与详情改为脱敏 `ipab exec/open` 命令行）
+>
 > **上游已接受测试规格**：`c3c7b9d51be21121086733b670cda838a737372a`
 >
 > **验证环境**：Windows · Node `v26.14.0` · pnpm `12.29.0`
@@ -64,11 +68,11 @@
 - `vitest run --root apps/cli --config vitest.config.ts test/system-console.test.ts`：PASSED（41/41
   passed）。
 - `pnpm --filter @ipab/system-console test-coverage`：PASSED（3 files / 44 tests
-  passed；Statements `93.66%`、Branches `90.07%`、Functions `98.28%`、Lines
-  `96.36%`，四项均 `>= 90%`）。
+  passed；Statements `93.77%`、Branches `90.38%`、Functions `98.28%`、Lines
+  `96.44%`，四项均 `>= 90%`）。
 - 跨包构建（`@ipab/cli` -> `@ipab/system-console` ->
-  `@ipab/cli`）：PASSED（产出新 App CID
-  `bafybeiegiyimo2ifv3ikw6tyi6flj7uodmwhkj7tljyxofiefsbb4a2rfq` 并刷新
+  `@ipab/cli`）：PASSED（最终验收 App CID
+  `bafybeih7rfo4at5grfiyejtk4rfegdhk3lsjr4pnypqokp5tqq7d3in7de` 并刷新
   `apps/cli/dist/builtins/app.console.car`）。
 - 根 `pnpm check`（`format-check`、`build` 19/19、`lint-package`
   20/20、`typecheck` 31/31、`lint` `--max-warnings=0`、`test-ci`

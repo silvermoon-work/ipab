@@ -2,34 +2,31 @@
 
 > **Idea ID**：`2026121401347cb2`（`console-us04-session-overview`）
 >
-> **实现提交**：`5f23d49ccd7c1cc137dd040541ddac9fcd5a4ef8`
+> **实现提交**：`5f23d49ccd7c1cc137dd040541ddac9fcd5a4ef8`（含验收反馈精修
+> `9db958a7`、`bf5eda6a`）
 >
-> **阶段策略**：`consensus`（仅提交
-> `submit`，待用户亲手操作体验并明确验收后再记录 `accept`）
+> **阶段状态**：**用户已通过本机真实 MCP Apps 会话
+> `s43`（`ui://ipab/system-console`，精确 App CID
+> `bafybeih7rfo4at5grfiyejtk4rfegdhk3lsjr4pnypqokp5tqq7d3in7de`，同时注入
+> `ipab://local/apps/system-console`）亲手体验并明确验收通过。**
 
 ## 部署内容（部署了哪些东西）
 
 - **内置 System Console Bundle 产物（对应 TC-13）**：
-  - 独立 Bundle CAR：`bundles/system-console/dist/app.car`（`2,953,105` 字节 /
-    67 blocks）。
-  - CLI 内置打包 CAR：`apps/cli/dist/builtins/app.console.car`（与
-    `bundles/system-console/dist/app.car`
-    字节一致，SHA-256：`3630F4624A8AD5E07AF3B875CF04269A6BE2E02E8BD8B9E6D30FEDDD9F2EDC48`）。
-  - 运行时精确内置 App
-    CID：`bafybeihkuocv6kgv6ytfdqkvkzpk7pcv2h5pmavvxd6lfmrqoeilplklqq`（Schema
+  - 独立 Bundle CAR：`bundles/system-console/dist/app.car` 与 CLI 内置打包 CAR
+    `apps/cli/dist/builtins/app.console.car`。
+  - 最终验收精确内置 App
+    CID：`bafybeih7rfo4at5grfiyejtk4rfegdhk3lsjr4pnypqokp5tqq7d3in7de`（Schema
     CID：`bafyreifualoac4ddlzl63jlfstz4xsq75cai5t6ywu3j3khhyukoccmybm`，View
     URI：`ui://ipab/system-console`）。
 - **本机 CLI 链接与 Daemon 切换**：
   - 执行 `pnpm link-cli` 将全局 `ipab` 链接至当前 worktree 的 `apps/cli`。
   - 执行 `ipab daemon restart --json`
-    重启本机 Daemon（`pid: 56284`、`port: 64618`、`stateDir: C:\Users\leescott.REDMOND\AppData\Local\ipab`），刷新内置
+    重启本机 Daemon（`pid: 46288`、`port: 49697`、`stateDir: C:\Users\leescott.REDMOND\AppData\Local\ipab`），刷新内置
     `app.console.car` CID 授权。
 - **注入本机 `local` Swarm**：
-  - 执行 `ipab bundle import apps/cli/dist/builtins/app.console.car --json`
-    导入本地存储（67 blocks / `2,953,105` bytes）。
-  - 执行
-    `ipab fs set apps/system-console bafybeihkuocv6kgv6ytfdqkvkzpk7pcv2h5pmavvxd6lfmrqoeilplklqq --swarm local --json`，成功绑定至
-    `ipab://local/apps/system-console`（`headCid: bafyreicmcma2k6cqpm7rskk54ofibdknxbyj2sbu4gcciuossclf22h3rm`，与
+  - 导入 `apps/cli/dist/builtins/app.console.car` 并以 CAS 绑定至
+    `ipab://local/apps/system-console`（`cid: bafybeih7rfo4at5grfiyejtk4rfegdhk3lsjr4pnypqokp5tqq7d3in7de`，`headCid: bafyreifeic7q27fgi462mzfoicn457crv4amzlrzq62aistwpa5f4z5ou4`，与
     `builtin://console` CID 精确一致）。
 - **回滚说明**：
   - 如需恢复主仓库 CLI，在 `D:\Code\ipab` 执行 `pnpm link-cli` 后运行

@@ -5,9 +5,11 @@
 > **Alias**：`console-user-experience-roadmap`
 >
 > **性质与状态**：父 Idea / User Story Backlog；当前为 requirements 草案，
-> 未提交或接受阶段。Iteration 1 的 US-01 / US-02 已交付并获用户验收。
-> Iteration 2 先以 US-04 统一进行中与已结束 Sessions 的查看体验；
-> US-03 的进入 / 继续工作能力后置到 Embed View 改造完成之后。
+> 未提交或接受阶段。Iteration 1 的 US-01 / US-02 已交付并获用户验收；
+> Iteration 2 的 US-04（统一查看）已验收交付，US-03（进入 / 继续 Session）
+> 已由
+> [embedded-app-session（20261214012076fc）](../../20261214012076fc/requirements/Spec.md)
+> 覆盖交付并获用户确认完成。
 
 ## 问题背景
 
@@ -53,25 +55,25 @@
 Iteration 1、2 的主题优先级已经明确；具体 Story 范围仍在各子 Idea 开工前确认。
 Iteration 3 及以后为建议顺序，不是一次性实施承诺。
 
-| Iteration | Story | 用户任务                       | 子 Idea                                                         | 状态                   |
-| --------- | ----- | ------------------------------ | --------------------------------------------------------------- | ---------------------- |
-| 1         | US-01 | 在选定 Swarm 中找到内容        | [2026121313196673](../../2026121313196673/requirements/Spec.md) | 已交付（用户验收通过） |
-| 1         | US-02 | 方便地切换 Swarm               | [202612131022a7d7](../../202612131022a7d7/requirements/Spec.md) | 已交付（用户验收通过） |
-| 2（后置） | US-03 | 进入或继续 Session             | 未创建                                                          | 等待 Embed View 改造   |
-| 2（优先） | US-04 | 查看与理解全部 Sessions        | [2026121401347cb2](../../2026121401347cb2/requirements/Spec.md) | 已交付（用户验收通过） |
-| 3         | US-05 | 用适用应用打开内容             | 未创建                                                          | Backlog                |
-| 3         | US-06 | 打开、导出和再次使用运行成果   | 未创建                                                          | Backlog                |
-| 4         | US-07 | 安全结束工作                   | [202612140815732f](../../202612140815732f/requirements/Spec.md) | 进行中                 |
-| 4         | US-08 | 发布已确认成果                 | 未创建                                                          | Backlog                |
-| 5         | US-09 | 接入新的 Swarm                 | 未创建                                                          | Backlog                |
-| 5         | US-10 | 审核申请和管理成员             | 未创建                                                          | Backlog                |
-| 后续单排  | US-11 | 配置默认打开方式               | 未创建                                                          | Backlog                |
-| 后续单排  | US-12 | 选择模板并生成项目             | 未创建                                                          | Backlog                |
-| 后续单排  | US-13 | 预览并同步 Skills 到本机 Agent | 未创建                                                          | Backlog                |
-| 后续单排  | US-14 | 理解空间占用并清理无引用内容   | 未创建                                                          | Backlog                |
-| 后续单排  | US-15 | 诊断问题并执行明确授权的修复   | 未创建                                                          | Backlog                |
-| 后续单排  | US-16 | 理解和调整有效配置             | 未创建                                                          | Backlog                |
-| 后续单排  | US-17 | 检查、导入和构建 Bundle        | 未创建                                                          | Backlog                |
+| Iteration | Story | 用户任务                       | 子 Idea                                                         | 状态                                                 |
+| --------- | ----- | ------------------------------ | --------------------------------------------------------------- | ---------------------------------------------------- |
+| 1         | US-01 | 在选定 Swarm 中找到内容        | [2026121313196673](../../2026121313196673/requirements/Spec.md) | 已交付（用户验收通过）                               |
+| 1         | US-02 | 方便地切换 Swarm               | [202612131022a7d7](../../202612131022a7d7/requirements/Spec.md) | 已交付（用户验收通过）                               |
+| 2（后置） | US-03 | 进入或继续 Session             | [20261214012076fc](../../20261214012076fc/requirements/Spec.md) | 已交付（由 embedded-app-session 覆盖，用户确认完成） |
+| 2（优先） | US-04 | 查看与理解全部 Sessions        | [2026121401347cb2](../../2026121401347cb2/requirements/Spec.md) | 已交付（用户验收通过）                               |
+| 3         | US-05 | 用适用应用打开内容             | 未创建                                                          | Backlog                                              |
+| 3         | US-06 | 打开、导出和再次使用运行成果   | 未创建                                                          | Backlog                                              |
+| 4         | US-07 | 安全结束工作                   | [202612140815732f](../../202612140815732f/requirements/Spec.md) | 进行中                                               |
+| 4         | US-08 | 发布已确认成果                 | 未创建                                                          | Backlog                                              |
+| 5         | US-09 | 接入新的 Swarm                 | 未创建                                                          | Backlog                                              |
+| 5         | US-10 | 审核申请和管理成员             | 未创建                                                          | Backlog                                              |
+| 后续单排  | US-11 | 配置默认打开方式               | 未创建                                                          | Backlog                                              |
+| 后续单排  | US-12 | 选择模板并生成项目             | 未创建                                                          | Backlog                                              |
+| 后续单排  | US-13 | 预览并同步 Skills 到本机 Agent | 未创建                                                          | Backlog                                              |
+| 后续单排  | US-14 | 理解空间占用并清理无引用内容   | 未创建                                                          | Backlog                                              |
+| 后续单排  | US-15 | 诊断问题并执行明确授权的修复   | 未创建                                                          | Backlog                                              |
+| 后续单排  | US-16 | 理解和调整有效配置             | 未创建                                                          | Backlog                                              |
+| 后续单排  | US-17 | 检查、导入和构建 Bundle        | 未创建                                                          | Backlog                                              |
 
 第一轮建议先做 US-02，再做依赖所选 Swarm 上下文的 US-01。
 US-03 / US-04 的本机会话观测不应被不必要地绑定为内容浏览能力的技术依赖。
@@ -119,11 +121,15 @@ US-04 不以该能力为前置，本轮先交付需求提案与 supportive HTML 
 
 ### Iteration 2：看懂并找回 Sessions
 
-#### US-03：进入或继续 Session（后置）
+#### US-03：进入或继续 Session（已由 `20261214012076fc` 覆盖交付）
 
 作为用户，我希望从已识别的 Session 进入对应应用，以便继续工作。
-本 Story 待 Embed
-View 改造完成后再设计；查看与理解 Sessions 的能力统一归入 US-04。
+查看与理解 Sessions 的能力归入 US-04；本 Story 的进入 / 继续能力已由
+[embedded-app-session（20261214012076fc）](../../20261214012076fc/requirements/Spec.md)
+在 `SessionsView` / `SessionInspector` 中接入 `EmbeddedSessionFrame`
+（纯 HTTP `/ui/r/` 挂载、Attach-only、仅对 `active` / `detached`
+非自身会话开放）
+覆盖交付，并经用户确认标记完成。
 
 验收要点：
 

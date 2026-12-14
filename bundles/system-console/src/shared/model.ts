@@ -1,5 +1,10 @@
 import { z } from "zod";
-import type { BundleType } from "@ipab/bundle/data";
+import type {
+  BundleCardLayout,
+  BundleType,
+  CardPreviewDegradedReason,
+  SafeThumbnailMimeType,
+} from "@ipab/bundle/data";
 
 export const CONSOLE_VIEW_URI = "ui://ipab/system-console";
 
@@ -425,6 +430,24 @@ export type ConsoleFsEntryKind = "bundle" | "dir" | "file" | "unknown";
 
 export type ConsoleFsSource = "cache" | "network" | "offline-cache";
 
+export interface ConsoleCardPreviewThumbnail {
+  readonly mimeType: SafeThumbnailMimeType;
+  readonly bytes: number;
+  readonly alt: string;
+  readonly width: number | null;
+  readonly height: number | null;
+  readonly url: string;
+}
+
+export interface ConsoleCardPreview {
+  readonly title: string;
+  readonly description: string;
+  readonly layout: BundleCardLayout;
+  readonly thumbnail: ConsoleCardPreviewThumbnail | null;
+  readonly source: "preview-file" | "manifest-fallback";
+  readonly degradedReason: CardPreviewDegradedReason | null;
+}
+
 export interface ConsoleFsEntry {
   readonly name: string;
   readonly path: string;
@@ -438,6 +461,7 @@ export interface ConsoleFsEntry {
   readonly entryCount: number | null;
   readonly available: boolean;
   readonly unavailableReason: string | null;
+  readonly cardPreview?: ConsoleCardPreview | null;
 }
 
 export interface ConsoleFsListResponse {

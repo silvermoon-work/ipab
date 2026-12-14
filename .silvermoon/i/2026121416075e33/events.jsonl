@@ -1,0 +1,6 @@
+{"at":"2026-12-14T16:07:21.465Z","eventSchemaCid":"bafkreigevpzjuqsea7flnod4thcpkazyq26uzjurq6dxpj6jsotxpgw46e","idea":"2026121416075e33","language":"zh-CN","type":"created"}
+{"alias":"console-nav-and-system-settings-redesign","at":"2026-12-14T16:08:04.608Z","type":"setAlias"}
+{"at":"2026-12-14T16:08:04.609Z","mode":"delegated","object":"requirements","type":"setCheckpointAcceptance"}
+{"at":"2026-12-14T16:08:04.610Z","mode":"delegated","object":"research-scope","type":"setCheckpointAcceptance"}
+{"at":"2026-12-14T16:08:04.611Z","mode":"delegated","object":"technical-spec","type":"setCheckpointAcceptance"}
+{"at":"2026-12-14T16:08:04.612Z","mode":"delegated","object":"test-scope","type":"setCheckpointAcceptance"}

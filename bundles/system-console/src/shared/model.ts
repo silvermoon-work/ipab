@@ -140,6 +140,7 @@ export interface RunEntry {
   readonly launchArgsText?: string | null;
   readonly inputCid: string | null;
   readonly outputCid: string | null;
+  readonly outputPath?: string | null;
   readonly outputTitle?: string | null;
   readonly outputSchemaCid?: string | null;
   readonly outputAvailable?: boolean | null;
@@ -195,8 +196,38 @@ export interface RunsResponse {
   };
 }
 
+export type ConsoleCloseAction =
+  | "save"
+  | "discard"
+  | "close"
+  | "cleanup"
+  | "kill"
+  | "remove"
+  | "remove-with-output";
+
+export type OutputCleanupStatus =
+  "not-requested" | "deleted" | "missing" | "modified" | "protected" | "failed";
+
+export interface OutputGuardAssessment {
+  readonly eligible: boolean;
+  readonly status: "safe" | "missing" | "modified" | "protected";
+  readonly path: string | null;
+  readonly expectedCid: string | null;
+  readonly actualCid: string | null;
+  readonly reason: string | null;
+  readonly blockingRefs: readonly string[];
+}
+
+export interface OutputCleanupResult {
+  readonly requested: boolean;
+  readonly status: OutputCleanupStatus;
+  readonly path: string | null;
+  readonly reason: string | null;
+  readonly blockingRefs?: readonly string[];
+}
+
 export interface CloseActionOption {
-  readonly action: "save" | "discard" | "close" | "cleanup";
+  readonly action: ConsoleCloseAction;
   readonly label: string;
   readonly consequence: string;
 }
@@ -206,6 +237,7 @@ export interface SessionDetailResponse {
   readonly sampledAt: string;
   readonly session: {
     readonly sessionId: string;
+    readonly targetKind?: "session" | "history";
     readonly mode: string;
     readonly origin: string;
     readonly status: string;
@@ -239,6 +271,8 @@ export interface SessionDetailResponse {
       readonly receivedAt: string;
     } | null;
     readonly candidateOutputCid: string | null;
+    readonly outputPath?: string | null;
+    readonly outputGuard?: OutputGuardAssessment | null;
     readonly swarm?: string | null;
     readonly target?: string | null;
     readonly confirmedCid?: string | null;
@@ -424,6 +458,7 @@ export interface ClosePreviewResponse {
   readonly controlVersion: string;
   readonly target: {
     readonly sessionId: string;
+    readonly targetKind?: "session" | "history";
     readonly runId: string | null;
     readonly appCid: string | null;
     readonly origin: string;
@@ -436,16 +471,20 @@ export interface ClosePreviewResponse {
     readonly dirty: boolean | null;
     readonly submitted: boolean | null;
     readonly isSelf: boolean;
+    readonly outputPath?: string | null;
   };
   readonly allowedActions: readonly CloseActionOption[];
   readonly warnings: readonly string[];
+  readonly outputGuard?: OutputGuardAssessment | null;
 }
+
+export type ClosePreviewResult = ClosePreviewResponse;
 
 export interface CloseOperationResponse {
   readonly operationId: string;
   readonly sessionId: string;
   readonly runId: string | null;
-  readonly action: "save" | "discard" | "close" | "cleanup";
+  readonly action: ConsoleCloseAction;
   readonly status: "closing" | "completed" | "failed" | "uncertain";
   readonly saveRequested: boolean;
   readonly savedConfirmed: boolean;
@@ -456,7 +495,11 @@ export interface CloseOperationResponse {
   readonly requestedAt: string;
   readonly updatedAt: string;
   readonly error: string | null;
+  readonly recordRemoved?: boolean;
+  readonly outputCleanup?: OutputCleanupResult;
 }
+
+export type CloseOperationRecord = CloseOperationResponse;
 
 export interface RefreshResponse {
   readonly sampledAt: string;
@@ -610,7 +653,7 @@ export interface ConsoleClientPort {
     this: void,
     input: {
       sessionId: string;
-      action: "save" | "discard" | "close" | "cleanup";
+      action: ConsoleCloseAction;
     },
     signal?: AbortSignal,
   ): Promise<ClosePreviewResponse>;

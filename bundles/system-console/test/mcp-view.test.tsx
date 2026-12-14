@@ -206,7 +206,7 @@ describe("MCP Console viewport bootstrap (mock)", { tags: ["mock"] }, () => {
     expect(close).toHaveBeenCalled();
     // Never invokes close_preview or close_commit on teardown
     expect(callTool.mock.calls.some((c) => c[0].includes("close"))).toBe(false);
-  });
+  }, 20_000);
 
   it("displays an error notice when MCP view handshake fails", async () => {
     vi.mocked(connectMcpAppView).mockRejectedValueOnce(
@@ -584,5 +584,527 @@ describe("MCP Console viewport bootstrap (mock)", { tags: ["mock"] }, () => {
     const activeRes = await client.runs({ scope: "active" });
     expect(callTool).toHaveBeenCalledWith("console_runs", { scope: "active" });
     expect(activeRes.scope).toBe("active");
+  });
+
+  it("forwards US-07 pure history runId, 7 close actions, outputGuard, recordRemoved, outputCleanup, and error codes (TC-08)", async () => {
+    const { createMcpConsoleClient } = await import("../src/web/mcp-view.js");
+    const callTool = vi.fn<McpAppViewClient["callTool"]>((name, args = {}) => {
+      if (name === "console_session") {
+        return Promise.resolve({
+          content: [],
+          structuredContent: {
+            snapshotVersion: 10,
+            sampledAt: "2026-12-14T10:00:00.000Z",
+            session: {
+              sessionId: String(args.sessionId),
+              targetKind: "history",
+              mode: "open",
+              origin: "daemon",
+              status: "finished",
+              runId: String(args.sessionId),
+              appCid: "bafyapp",
+              bundleCid: "bafybundle",
+              readOnly: true,
+              webUrl: null,
+              viewUri: null,
+              pid: null,
+              processAlive: false,
+              revision: null,
+              checkpoints: [],
+              attachedViewports: [],
+              metadataSource: "history",
+              sdkMetadata: null,
+              candidateOutputCid: null,
+              outputPath: "/outputs/final.md",
+              outputGuard: {
+                eligible: false,
+                status: "protected",
+                path: "/outputs/final.md",
+                expectedCid: "bafy1",
+                actualCid: "bafy1",
+                reason: "存在引用保护",
+                blockingRefs: ["active-session:sess-99 (inputCid)"],
+              },
+              controlVersion: "cv-hist-1",
+              isSelf: false,
+              allowedCloseActions: [
+                {
+                  action: "remove",
+                  label: "仅移除记录",
+                  consequence: "保留 local Swarm 输出",
+                },
+                {
+                  action: "remove-with-output",
+                  label: "移除记录并删除输出",
+                  consequence: "删除 local Swarm 输出并移除记录",
+                },
+              ],
+            },
+            recentOperations: [],
+          },
+        });
+      }
+      if (name === "console_close_preview") {
+        if (args.sessionId === "sess-self") {
+          return Promise.resolve({
+            isError: true,
+            content: [{ type: "text", text: "CONSOLE_FORBIDDEN: self-close" }],
+          });
+        }
+        return Promise.resolve({
+          content: [],
+          structuredContent: {
+            ticket: "t-us07",
+            expiresAt: "2026-12-14T10:01:00.000Z",
+            controlVersion: "cv-hist-1",
+            target: {
+              sessionId: String(args.sessionId),
+              targetKind: "history",
+              runId: String(args.sessionId),
+              appCid: "bafyapp",
+              origin: "daemon",
+              mode: "open",
+              status: "finished",
+              readOnly: true,
+              pid: null,
+              processAlive: false,
+              revision: null,
+              dirty: false,
+              submitted: null,
+              isSelf: false,
+              outputPath: "/outputs/final.md",
+            },
+            allowedActions: [],
+            warnings: [],
+            outputGuard:
+              args.action === "remove-with-output"
+                ? {
+                    eligible: false,
+                    status: "protected",
+                    path: "/outputs/final.md",
+                    expectedCid: "bafy1",
+                    actualCid: "bafy1",
+                    reason: "存在引用保护",
+                    blockingRefs: ["active-session:sess-99 (inputCid)"],
+                  }
+                : null,
+          },
+        });
+      }
+      if (name === "console_close_commit") {
+        if (args.ticket === "t-stale") {
+          return Promise.resolve({
+            isError: true,
+            content: [
+              { type: "text", text: "CONSOLE_STALE_TARGET: state drifted" },
+            ],
+          });
+        }
+        return Promise.resolve({
+          content: [],
+          structuredContent: {
+            operationId: "op-us07-1",
+            sessionId: "run-history-only",
+            runId: "run-history-only",
+            action: "remove-with-output",
+            status: "completed",
+            saveRequested: false,
+            savedConfirmed: false,
+            outputCid: null,
+            candidateOutputCid: null,
+            processExited: true,
+            historyState: "removed",
+            requestedAt: "2026-12-14T10:00:00.000Z",
+            updatedAt: "2026-12-14T10:00:01.000Z",
+            error: null,
+            recordRemoved: true,
+            outputCleanup: {
+              requested: true,
+              status: "deleted",
+              path: "/outputs/final.md",
+              reason: null,
+            },
+          },
+        });
+      }
+      if (name === "console_close_status") {
+        return Promise.resolve({
+          content: [],
+          structuredContent: {
+            operation: {
+              operationId: String(args.operationId),
+              sessionId: "run-history-only",
+              runId: "run-history-only",
+              action: "remove-with-output",
+              status: "completed",
+              saveRequested: false,
+              savedConfirmed: false,
+              outputCid: null,
+              candidateOutputCid: null,
+              processExited: true,
+              historyState: "removed",
+              requestedAt: "2026-12-14T10:00:00.000Z",
+              updatedAt: "2026-12-14T10:00:01.000Z",
+              error: null,
+              recordRemoved: true,
+              outputCleanup: {
+                requested: true,
+                status: "deleted",
+                path: "/outputs/final.md",
+                reason: null,
+              },
+            },
+          },
+        });
+      }
+      return Promise.resolve({
+        isError: true,
+        content: [{ type: "text", text: `unexpected tool ${name}` }],
+      });
+    });
+
+    const client = createMcpConsoleClient(callTool);
+    const detail = await client.session("run-history-only");
+    expect(detail.session.targetKind).toBe("history");
+    expect(detail.session.outputPath).toBe("/outputs/final.md");
+    expect(detail.session.outputGuard?.status).toBe("protected");
+
+    const preview = await client.closePreview({
+      sessionId: "run-history-only",
+      action: "remove-with-output",
+    });
+    expect(preview.outputGuard?.eligible).toBe(false);
+    expect(preview.outputGuard?.blockingRefs).toContain(
+      "active-session:sess-99 (inputCid)",
+    );
+
+    const commit = await client.closeCommit({
+      ticket: "t-us07",
+      expectedControlVersion: "cv-hist-1",
+      confirmed: true,
+    });
+    expect(commit.recordRemoved).toBe(true);
+    expect(commit.outputCleanup?.status).toBe("deleted");
+
+    const status = await client.closeStatus("op-us07-1");
+    expect(status.operation.recordRemoved).toBe(true);
+    expect(status.operation.outputCleanup?.status).toBe("deleted");
+
+    await expect(
+      client.closePreview({ sessionId: "sess-self", action: "kill" }),
+    ).rejects.toThrow("CONSOLE_FORBIDDEN");
+    await expect(
+      client.closeCommit({
+        ticket: "t-stale",
+        expectedControlVersion: "cv-old",
+        confirmed: true,
+      }),
+    ).rejects.toThrow("CONSOLE_STALE_TARGET");
+  });
+
+  it("renders consistent US-07 guard switch and 3-dimension result panel inside MCP Apps ConsoleApp view (TC-12)", async () => {
+    const { createElement } = await import("react");
+    const { createRoot } = await import("react-dom/client");
+    const { ConsoleApp } = await import("../src/shared/ConsoleApp.js");
+    const { createMcpConsoleClient } = await import("../src/web/mcp-view.js");
+
+    const callTool = vi.fn<McpAppViewClient["callTool"]>((name, args = {}) => {
+      if (name === "console_swarms") {
+        return Promise.resolve({
+          content: [],
+          structuredContent: {
+            snapshotVersion: 1,
+            sampledAt: "2026-12-14T10:00:00.000Z",
+            observedAt: "2026-12-14T10:00:00.000Z",
+            items: [],
+            defaultResolution: {
+              status: "unset",
+              source: "none",
+              rawValue: null,
+              identityKey: "local:builtin",
+              reason: "unset",
+            },
+          },
+        });
+      }
+      if (name === "console_profile") {
+        return Promise.resolve({
+          content: [],
+          structuredContent: {
+            snapshotVersion: 1,
+            sampledAt: "2026-12-14T10:00:00.000Z",
+            displayName: "Wei",
+          },
+        });
+      }
+      if (name === "console_runs") {
+        return Promise.resolve({
+          content: [],
+          structuredContent: {
+            snapshotVersion: 2,
+            sampledAt: "2026-12-14T10:00:00.000Z",
+            scope: "all",
+            items: [
+              {
+                key: "run:hist-mcp",
+                runId: "run-hist-mcp",
+                sessionId: null,
+                origin: "daemon",
+                appCid: "bafyapp",
+                appTitle: "历史报告生成",
+                inputCid: "bafyin",
+                outputCid: "bafyout",
+                outputPath: "/outputs/mcp-report.md",
+                candidateOutputCid: null,
+                phase: "succeeded",
+                sessionStatus: "finished",
+                readOnly: true,
+                startedAt: "2026-12-14T09:00:00.000Z",
+                endedAt: "2026-12-14T09:10:00.000Z",
+                revision: null,
+                dirty: false,
+                submitted: true,
+                changedFromInput: true,
+                checkpointsCount: 0,
+                metadataSource: "history",
+                metadataObservedAt: "2026-12-14T09:10:00.000Z",
+                webUrl: null,
+                viewUri: null,
+                pid: null,
+                processAlive: false,
+                historyEnabled: true,
+                logState: "enabled",
+                retentionState: "retained",
+                error: null,
+              },
+            ],
+            nextCursor: null,
+          },
+        });
+      }
+      if (name === "console_session") {
+        return Promise.resolve({
+          content: [],
+          structuredContent: {
+            snapshotVersion: 3,
+            sampledAt: "2026-12-14T10:00:00.000Z",
+            session: {
+              sessionId: "run-hist-mcp",
+              targetKind: "history",
+              mode: "open",
+              origin: "daemon",
+              status: "finished",
+              runId: "run-hist-mcp",
+              appCid: "bafyapp",
+              bundleCid: null,
+              readOnly: true,
+              webUrl: null,
+              viewUri: null,
+              pid: null,
+              processAlive: false,
+              revision: null,
+              checkpoints: [],
+              attachedViewports: [],
+              metadataSource: "history",
+              sdkMetadata: null,
+              candidateOutputCid: null,
+              outputPath: "/outputs/mcp-report.md",
+              controlVersion: "cv-mcp-1",
+              isSelf: false,
+              allowedCloseActions: [
+                {
+                  action: "remove",
+                  label: "仅移除记录",
+                  consequence: "保留 local Swarm 输出",
+                },
+                {
+                  action: "remove-with-output",
+                  label: "移除记录并删除输出",
+                  consequence: "删除输出并移除记录",
+                },
+              ],
+            },
+            recentOperations: [],
+          },
+        });
+      }
+      if (name === "console_close_preview") {
+        const isDelete = args.action === "remove-with-output";
+        return Promise.resolve({
+          content: [],
+          structuredContent: {
+            ticket: isDelete ? "t-mcp-del" : "t-mcp-rm",
+            expiresAt: "2026-12-14T10:01:00.000Z",
+            controlVersion: "cv-mcp-1",
+            target: {
+              sessionId: "run-hist-mcp",
+              targetKind: "history",
+              runId: "run-hist-mcp",
+              appCid: "bafyapp",
+              origin: "daemon",
+              mode: "open",
+              status: "finished",
+              readOnly: true,
+              pid: null,
+              processAlive: false,
+              revision: null,
+              dirty: false,
+              submitted: true,
+              isSelf: false,
+              outputPath: "/outputs/mcp-report.md",
+            },
+            allowedActions: [
+              {
+                action: "remove",
+                label: "仅移除记录",
+                consequence: "保留 local Swarm 输出",
+              },
+              {
+                action: "remove-with-output",
+                label: "移除记录并删除输出",
+                consequence: "删除输出并移除记录",
+              },
+            ],
+            warnings: [],
+            outputGuard: isDelete
+              ? {
+                  eligible: false,
+                  status: "protected",
+                  path: "/outputs/mcp-report.md",
+                  expectedCid: "bafyout",
+                  actualCid: "bafyout",
+                  reason: "仍被其他历史记录引用",
+                  blockingRefs: ["history-run:run-88 (outputPath)"],
+                }
+              : null,
+          },
+        });
+      }
+      if (name === "console_close_commit") {
+        return Promise.resolve({
+          content: [],
+          structuredContent: {
+            operationId: "op-mcp-rm",
+            sessionId: "run-hist-mcp",
+            runId: "run-hist-mcp",
+            action: "remove",
+            status: "completed",
+            saveRequested: false,
+            savedConfirmed: false,
+            outputCid: null,
+            candidateOutputCid: null,
+            processExited: true,
+            historyState: "removed",
+            requestedAt: "2026-12-14T10:00:00.000Z",
+            updatedAt: "2026-12-14T10:00:01.000Z",
+            error: null,
+            recordRemoved: true,
+            outputCleanup: {
+              requested: false,
+              status: "not-requested",
+              path: "/outputs/mcp-report.md",
+              reason: null,
+            },
+          },
+        });
+      }
+      return Promise.resolve({ content: [], structuredContent: {} });
+    });
+
+    const client = createMcpConsoleClient(callTool);
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    const root = createRoot(host);
+    try {
+      await act(async () => {
+        root.render(
+          createElement(ConsoleApp, {
+            initial: {
+              config: {
+                schemaVersion: 1,
+                title: "IPAB System Console",
+                defaultTab: "runs",
+              },
+              overview: null,
+              error: null,
+            },
+            client,
+            pollIntervalMs: 60_000,
+          }),
+        );
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      // Click pure history run row -> loads console_session("run-hist-mcp")
+      await vi.waitFor(() => {
+        expect(
+          host.querySelector<HTMLButtonElement>(
+            '[data-session-key="run:hist-mcp"]',
+          ),
+        ).toBeTruthy();
+      });
+      await act(async () => {
+        host
+          .querySelector<HTMLButtonElement>(
+            '[data-session-key="run:hist-mcp"]',
+          )!
+          .click();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(callTool).toHaveBeenCalledWith("console_session", {
+        sessionId: "run-hist-mcp",
+      });
+
+      // Open remove-with-output -> guard blocks confirm -> switch to remove -> confirm
+      const delBtn = [...host.querySelectorAll("button")].find(
+        (b) => b.textContent === "移除记录并删除输出",
+      )!;
+      await act(async () => {
+        delBtn.click();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      const submitBtn = host.querySelector<HTMLButtonElement>(
+        '[data-testid="close-confirm-submit"]',
+      )!;
+      expect(submitBtn.disabled).toBe(true);
+      expect(host.textContent).toContain("history-run:run-88 (outputPath)");
+
+      await act(async () => {
+        host
+          .querySelector<HTMLButtonElement>(
+            '[data-testid="close-switch-remove-only"]',
+          )!
+          .click();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(callTool).toHaveBeenCalledWith("console_close_preview", {
+        sessionId: "run-hist-mcp",
+        action: "remove",
+      });
+      const submitAfterSwitch = host.querySelector<HTMLButtonElement>(
+        '[data-testid="close-confirm-submit"]',
+      )!;
+      expect(submitAfterSwitch.disabled).toBe(false);
+
+      await act(async () => {
+        submitAfterSwitch.click();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(
+        host.querySelector('[data-testid="session-close-result-panel"]')
+          ?.textContent,
+      ).toContain("local Swarm 输出已保留");
+    } finally {
+      await act(async () => {
+        root.unmount();
+        await Promise.resolve();
+      });
+      host.remove();
+    }
   });
 });

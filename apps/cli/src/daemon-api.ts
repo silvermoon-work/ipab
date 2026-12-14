@@ -49,8 +49,12 @@ import {
   type ConsoleFsListPayload,
   type ConsoleFsSearchPayload,
   type ConsoleFsStatPayload,
+  type OutputCleanupResult,
+  type OutputCleanupStatus,
+  type OutputGuardAssessment,
   type SwarmCatalogEntry,
 } from "./system-console.js";
+import { isProcessAlive } from "./process-kill.js";
 import {
   listLegacyConsoleFs,
   listV7ConsoleFs,
@@ -928,6 +932,13 @@ export class DaemonService {
         this.sessionRegistry.snapshotSession(sessionId),
       closeSessionVerified: (params) =>
         this.sessionRegistry.closeSessionVerified(params),
+      killSession: (sessionId) => this.sessionRegistry.killSession(sessionId),
+      hasActiveRetentionHold: (runId) =>
+        this.consoleHasActiveRetentionHold(runId),
+      inspectLocalOutputPath: (outputPath, signal) =>
+        this.consoleInspectLocalOutputPath(outputPath, signal),
+      removeSessionAndHistory: (params) =>
+        this.consoleRemoveSessionAndHistory(params),
       listSwarms: () => this.state.allSwarms(),
       listHubSwarms: () => this.hubManager.list(),
       getDefaultSwarmConfig: () => {
@@ -1285,6 +1296,262 @@ export class DaemonService {
         source: snapCtx.source,
         signal,
       });
+    });
+  }
+
+  private consoleHasActiveRetentionHold(runId: string): boolean {
+    try {
+      const record = this.state.run(runId);
+      if (!record.retention.owned || !record.retention.owner) return false;
+      const hold = this.state.hold(record.retention.owner);
+      return Boolean(hold && hold.pid !== null && isProcessAlive(hold.pid));
+    } catch {
+      return false;
+    }
+  }
+
+  private async consoleInspectLocalOutputPath(
+    outputPath: string,
+    signal?: AbortSignal,
+  ): Promise<{ readonly exists: boolean; readonly cid: string | null }> {
+    const normalizedPath = normalizeSwarmFsPath(outputPath, {
+      allowRoot: false,
+      allowTrailingSlash: false,
+    }).path;
+    return this.withSwarmContext(async (ctx) => {
+      try {
+        const snapCtx = await readSwarmFsSnapshot(ctx, LOCAL_SWARM_URL, {
+          mode: "local-first",
+        });
+        const statResult =
+          isV7Snapshot(snapCtx.snapshot) && snapCtx.snapshot.stateBundle
+            ? await statV7ConsoleFs({
+                store: ctx.store,
+                fsRootCid: CID.parse(snapCtx.snapshot.stateBundle.cid),
+                path: normalizedPath,
+                skipRootFiles: v7RootSkipFiles(snapCtx.snapshot),
+                source: snapCtx.source,
+                signal: signal ?? new AbortController().signal,
+              })
+            : await statLegacyConsoleFs({
+                store: ctx.store,
+                rootCid: snapCtx.rootCid,
+                names: snapCtx.snapshot.names,
+                path: normalizedPath,
+                source: snapCtx.source,
+                signal: signal ?? new AbortController().signal,
+              });
+        return {
+          exists: true,
+          cid: statResult.entry.cid ?? null,
+        };
+      } catch (error) {
+        if (error instanceof HostError && error.code === "PATH_NOT_FOUND") {
+          return { exists: false, cid: null };
+        }
+        throw error;
+      }
+    });
+  }
+
+  private async consoleRemoveSessionAndHistory(params: {
+    readonly sessionId: string | null;
+    readonly runId: string | null;
+    readonly deleteOutput: boolean;
+    readonly expectedOutputPath: string | null;
+    readonly expectedOutputCid: string | null;
+    readonly assertGuards: () => Promise<OutputGuardAssessment>;
+  }): Promise<{
+    readonly recordRemoved: boolean;
+    readonly outputCleanup: OutputCleanupResult;
+    readonly error: string | null;
+  }> {
+    const removeLocalRecords = async (): Promise<void> => {
+      if (params.sessionId) {
+        await this.sessionRegistry.removeSession(params.sessionId);
+      }
+      if (params.runId) {
+        let hasHistory: boolean;
+        try {
+          this.state.run(params.runId);
+          hasHistory = true;
+        } catch {
+          hasHistory = false;
+        }
+        if (hasHistory) {
+          const store = await this.getStore();
+          await removeHistory(
+            this.state,
+            [params.runId],
+            storeFactoryFor(store),
+          );
+        }
+      }
+    };
+
+    if (!params.deleteOutput) {
+      try {
+        await removeLocalRecords();
+        return {
+          recordRemoved: true,
+          outputCleanup: {
+            requested: false,
+            status: "not-requested",
+            path: params.expectedOutputPath,
+            reason: null,
+          },
+          error: null,
+        };
+      } catch (error) {
+        return {
+          recordRemoved: false,
+          outputCleanup: {
+            requested: false,
+            status: "not-requested",
+            path: params.expectedOutputPath,
+            reason: null,
+          },
+          error: message(error),
+        };
+      }
+    }
+
+    return this.mutex.run(LOCAL_SWARM_URL, async () => {
+      const guard = await params.assertGuards();
+      if (!guard.eligible) {
+        const failedStatus: OutputCleanupStatus =
+          guard.status === "safe" ? "failed" : guard.status;
+        return {
+          recordRemoved: false,
+          outputCleanup: {
+            requested: true,
+            status: failedStatus,
+            path: guard.path,
+            reason: guard.reason,
+            ...(guard.blockingRefs.length > 0
+              ? { blockingRefs: guard.blockingRefs }
+              : {}),
+          },
+          error: guard.reason,
+        };
+      }
+
+      if (!params.expectedOutputPath || !params.expectedOutputCid) {
+        return {
+          recordRemoved: false,
+          outputCleanup: {
+            requested: true,
+            status: "missing",
+            path: params.expectedOutputPath,
+            reason: "local Swarm 中未找到对应输出路径（可能已被移动或删除）。",
+          },
+          error: "local Swarm 中未找到对应输出路径（可能已被移动或删除）。",
+        };
+      }
+
+      const normalizedPath = normalizeSwarmFsPath(params.expectedOutputPath, {
+        allowRoot: false,
+        allowTrailingSlash: false,
+      }).path;
+      const expectedCidV1 = CID.parse(params.expectedOutputCid)
+        .toV1()
+        .toString();
+
+      let unmountOutcome: "deleted" | "missing" | "modified";
+      try {
+        const ctx = await this.createSwarmContext(
+          (text) => {
+            this.diagnostic?.(text);
+          },
+          { includeSecrets: false },
+        );
+        try {
+          const committed = await commitSwarmPaths<{
+            readonly outcome: "deleted" | "missing" | "modified";
+          }>(ctx, LOCAL_SWARM_URL, {
+            allowLegacyNames: false,
+            refreshAfterCommit: true,
+            plan: async (planCtx) => {
+              const bound = await planCtx.resolve(normalizedPath);
+              if (!bound) {
+                return {
+                  kind: "noop",
+                  result: { outcome: "missing" as const },
+                };
+              }
+              if (bound.toV1().toString() !== expectedCidV1) {
+                return {
+                  kind: "noop",
+                  result: { outcome: "modified" as const },
+                };
+              }
+              return {
+                kind: "commit",
+                operations: [{ op: "delete", path: normalizedPath }],
+                recursiveRoots: [],
+                result: { outcome: "deleted" as const },
+              };
+            },
+          });
+          unmountOutcome = committed.result.outcome;
+        } finally {
+          await this.finishSwarmContext(ctx);
+        }
+      } catch (error) {
+        const errMsg = message(error);
+        return {
+          recordRemoved: false,
+          outputCleanup: {
+            requested: true,
+            status: "failed",
+            path: params.expectedOutputPath,
+            reason: errMsg,
+          },
+          error: errMsg,
+        };
+      }
+
+      if (unmountOutcome !== "deleted") {
+        const reason =
+          unmountOutcome === "missing"
+            ? "local Swarm 中未找到对应输出路径（可能已被移动或删除）。"
+            : "该输出路径当前内容 CID 与历史记录不一致，可能已被后续编辑或覆盖。";
+        return {
+          recordRemoved: false,
+          outputCleanup: {
+            requested: true,
+            status: unmountOutcome,
+            path: params.expectedOutputPath,
+            reason,
+          },
+          error: reason,
+        };
+      }
+
+      try {
+        await removeLocalRecords();
+        return {
+          recordRemoved: true,
+          outputCleanup: {
+            requested: true,
+            status: "deleted",
+            path: params.expectedOutputPath,
+            reason: null,
+          },
+          error: null,
+        };
+      } catch (error) {
+        return {
+          recordRemoved: false,
+          outputCleanup: {
+            requested: true,
+            status: "deleted",
+            path: params.expectedOutputPath,
+            reason: null,
+          },
+          error: message(error),
+        };
+      }
     });
   }
 

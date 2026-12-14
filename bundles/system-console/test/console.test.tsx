@@ -6,13 +6,23 @@ import { describe, expect, it, vi } from "vitest";
 import { ConsoleApp } from "../src/shared/ConsoleApp.js";
 import { copyTextWithFallback } from "../src/shared/clipboard.js";
 import {
+  closeActionConfirmButtonLabel,
+  closeActionDefaultConsequence,
+  closeActionDefaultLabel,
+  closeActionModalTitle,
+  closeOperationStatusLabel,
   deriveRuntimeStatus,
   deriveSaveOutputStatus,
+  describeCleanupFact,
+  describeProcessExitFact,
+  describeSaveConfirmationFact,
+  extractConsoleErrorCode,
   formatExactTimestamp,
   formatLaunchCommand,
   formatRelativeTime,
   formatSessionDuration,
   matchesSessionQuery,
+  outputGuardStatusLabel,
   retentionStateLabel,
   sessionPrimaryTitle,
   sessionSecondaryContext,
@@ -664,7 +674,7 @@ describe("System Console UI & dual adapters (mock)", { tags: ["mock"] }, () => {
       });
       await act(async () => {
         buttons()
-          .find((b) => b.textContent === "Confirm save")!
+          .find((b) => b.textContent === "确认先保存再关闭")!
           .click();
         await Promise.resolve();
       });
@@ -990,7 +1000,7 @@ describe("System Console UI & dual adapters (mock)", { tags: ["mock"] }, () => {
       );
       await act(async () => {
         buttons()
-          .find((b) => b.textContent === "Confirm discard")!
+          .find((b) => b.textContent === "确认放弃草稿关闭")!
           .click();
         await Promise.resolve();
       });
@@ -1448,15 +1458,15 @@ describe("System Console UI & dual adapters (mock)", { tags: ["mock"] }, () => {
         cleanupBtn.click();
         await flush();
       });
-      expect(host.textContent).toContain("Confirm Session Action: cleanup");
+      expect(host.textContent).toContain("确认：归档残留记录");
       const cancelModalBtn = Array.from(host.querySelectorAll("button")).find(
-        (b) => b.textContent.trim() === "Cancel",
+        (b) => b.textContent.trim() === "取消",
       )!;
       await act(async () => {
         cancelModalBtn.click();
         await flush();
       });
-      expect(host.textContent).not.toContain("Confirm Session Action: cleanup");
+      expect(host.textContent).not.toContain("确认：归档残留记录");
 
       // Switch to Diagnostics tab to render nullable swarm/path/seq fields
       await selectGlobalViewViaMenu(host, "diagnostics");
@@ -6062,7 +6072,7 @@ describe(
         expect(client.closeCommit).not.toHaveBeenCalled();
         await act(async () => {
           [...container.querySelectorAll("button")]
-            .find((b) => b.textContent === "Confirm save")!
+            .find((b) => b.textContent === "确认先保存再关闭")!
             .click();
           await flush();
         });
@@ -6301,6 +6311,1757 @@ describe(
         } else {
           delete (window as { matchMedia?: unknown }).matchMedia;
         }
+        container.remove();
+      }
+    });
+  },
+);
+
+describe(
+  "US-07 Safe Close, Force Kill & History Cleanup (TC-09 ~ TC-12)",
+  { tags: ["mock"] },
+  () => {
+    async function flush(): Promise<void> {
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    }
+
+    function makeUs07RunEntry(overrides: Partial<RunEntry> = {}): RunEntry {
+      return {
+        key: "run:us07",
+        runId: "run-us07",
+        sessionId: "sess-us07",
+        origin: "daemon",
+        appCid: "bafyappus07",
+        appTitle: "文档编辑器",
+        contentTitle: "草稿文档",
+        sourceTarget: null,
+        sourceSwarm: "local",
+        sourcePath: "/docs/draft.md",
+        launchArgs: [],
+        launchArgsText: "",
+        inputCid: "bafyinus07",
+        outputCid: null,
+        outputPath: null,
+        candidateOutputCid: null,
+        phase: "running",
+        sessionStatus: "active",
+        readOnly: false,
+        startedAt: "2026-12-14T10:00:00.000Z",
+        endedAt: null,
+        revision: 3,
+        dirty: false,
+        submitted: false,
+        changedFromInput: false,
+        checkpointsCount: 0,
+        metadataSource: "sdk-report",
+        metadataObservedAt: "2026-12-14T10:01:00.000Z",
+        webUrl: null,
+        viewUri: null,
+        pid: 1234,
+        processAlive: true,
+        historyEnabled: true,
+        logState: "enabled",
+        retentionState: "active-execution",
+        error: null,
+        ...overrides,
+      };
+    }
+
+    function runsBootstrap(): InitialConsoleBootstrap {
+      return {
+        ...sampleBootstrap(),
+        config: {
+          schemaVersion: 1,
+          title: "IPAB System Console",
+          defaultTab: "runs",
+        },
+      };
+    }
+
+    it("supports dirty 3-way choice, zero-side-effect cancel, honest CAS save failure, clean-state boundary, and self-close guard (TC-09)", async () => {
+      const dirtyItem = makeUs07RunEntry({
+        key: "run:dirty",
+        runId: "run-dirty",
+        sessionId: "sess-dirty",
+        appTitle: "脏态编辑器",
+        dirty: true,
+        hasPendingDraft: true,
+      });
+      const cleanItem = makeUs07RunEntry({
+        key: "run:clean",
+        runId: "run-clean",
+        sessionId: "sess-clean",
+        appTitle: "干净态编辑器",
+        dirty: false,
+        hasPendingDraft: false,
+      });
+      const selfItem = makeUs07RunEntry({
+        key: "run:self",
+        runId: "run-self",
+        sessionId: "sess-self",
+        appTitle: "@ipab/system-console",
+      });
+
+      const client = makeFakeClient();
+      vi.mocked(client.runs).mockResolvedValue({
+        snapshotVersion: 1,
+        sampledAt: new Date().toISOString(),
+        scope: "all",
+        items: [dirtyItem, cleanItem, selfItem],
+        nextCursor: null,
+      });
+      vi.mocked(client.session).mockImplementation((sessionId) => {
+        if (sessionId === "sess-dirty") {
+          return Promise.resolve({
+            snapshotVersion: 2,
+            sampledAt: new Date().toISOString(),
+            session: {
+              sessionId: "sess-dirty",
+              targetKind: "session",
+              mode: "open",
+              origin: "daemon",
+              status: "active",
+              runId: "run-dirty",
+              appCid: "bafyapp",
+              bundleCid: null,
+              readOnly: false,
+              webUrl: null,
+              viewUri: null,
+              pid: 101,
+              processAlive: true,
+              revision: 4,
+              checkpoints: [],
+              attachedViewports: [],
+              metadataSource: "sdk-report",
+              sdkMetadata: null,
+              candidateOutputCid: null,
+              controlVersion: "cv-dirty-1",
+              isSelf: false,
+              allowedCloseActions: [
+                {
+                  action: "save",
+                  label: "先保存再关闭",
+                  consequence: "先保存确认后再关闭会话",
+                },
+                {
+                  action: "discard",
+                  label: "放弃草稿关闭",
+                  consequence: "丢弃未保存修改并关闭会话",
+                },
+                {
+                  action: "kill",
+                  label: "强制终止",
+                  consequence: "直接终止进程树",
+                },
+              ],
+            },
+            recentOperations: [],
+          });
+        }
+        if (sessionId === "sess-clean") {
+          return Promise.resolve({
+            snapshotVersion: 3,
+            sampledAt: new Date().toISOString(),
+            session: {
+              sessionId: "sess-clean",
+              targetKind: "session",
+              mode: "open",
+              origin: "daemon",
+              status: "active",
+              runId: "run-clean",
+              appCid: "bafyapp",
+              bundleCid: null,
+              readOnly: false,
+              webUrl: null,
+              viewUri: null,
+              pid: 102,
+              processAlive: true,
+              revision: 1,
+              checkpoints: [],
+              attachedViewports: [],
+              metadataSource: "sdk-report",
+              sdkMetadata: null,
+              candidateOutputCid: null,
+              controlVersion: "cv-clean-1",
+              isSelf: false,
+              allowedCloseActions: [
+                {
+                  action: "close",
+                  label: "正常关闭",
+                  consequence: "仅提交已确认结果，不触发保存",
+                },
+                {
+                  action: "kill",
+                  label: "强制终止",
+                  consequence: "直接终止进程树",
+                },
+              ],
+            },
+            recentOperations: [],
+          });
+        }
+        return Promise.resolve({
+          snapshotVersion: 4,
+          sampledAt: new Date().toISOString(),
+          session: {
+            sessionId: "sess-self",
+            targetKind: "session",
+            mode: "exec",
+            origin: "daemon",
+            status: "active",
+            runId: "run-self",
+            appCid: "bafyself",
+            bundleCid: null,
+            readOnly: true,
+            webUrl: null,
+            viewUri: null,
+            pid: 103,
+            processAlive: true,
+            revision: 1,
+            checkpoints: [],
+            attachedViewports: [],
+            metadataSource: "sdk-report",
+            sdkMetadata: null,
+            candidateOutputCid: null,
+            controlVersion: "cv-self-1",
+            isSelf: true,
+            allowedCloseActions: [],
+          },
+          recentOperations: [],
+        });
+      });
+
+      vi.mocked(client.closePreview).mockImplementation(
+        ({ sessionId, action }) =>
+          Promise.resolve({
+            ticket: `ticket-${action}`,
+            expiresAt: "2026-12-14T10:05:00.000Z",
+            controlVersion: "cv-dirty-1",
+            target: {
+              sessionId,
+              targetKind: "session",
+              runId: "run-dirty",
+              appCid: "bafyapp",
+              origin: "daemon",
+              mode: "open",
+              status: "active",
+              readOnly: false,
+              pid: 101,
+              processAlive: true,
+              revision: 4,
+              dirty: true,
+              submitted: false,
+              isSelf: false,
+            },
+            allowedActions: [
+              {
+                action: "save",
+                label: "先保存再关闭",
+                consequence: "先保存确认后再关闭会话",
+              },
+              {
+                action: "discard",
+                label: "放弃草稿关闭",
+                consequence: "丢弃未保存修改并关闭会话",
+              },
+            ],
+            warnings: ["当前会话存在未保存更改"],
+          }),
+      );
+
+      vi.mocked(client.closeCommit).mockResolvedValue({
+        operationId: "op-cas-fail",
+        sessionId: "sess-dirty",
+        runId: "run-dirty",
+        action: "save",
+        status: "failed",
+        saveRequested: true,
+        savedConfirmed: false,
+        outputCid: null,
+        candidateOutputCid: null,
+        processExited: false,
+        historyState: "unchanged",
+        requestedAt: "2026-12-14T10:01:00.000Z",
+        updatedAt: "2026-12-14T10:01:01.000Z",
+        error: "CAS 写回冲突：目标路径已被其他写入更新",
+      });
+
+      const container = document.createElement("div");
+      document.body.appendChild(container);
+      const root = createRoot(container);
+      try {
+        await act(async () => {
+          root.render(
+            createElement(ConsoleApp, {
+              initial: runsBootstrap(),
+              client,
+              pollIntervalMs: 60_000,
+            }),
+          );
+          await flush();
+        });
+
+        await act(async () => {
+          container
+            .querySelector<HTMLButtonElement>('[data-session-key="run:dirty"]')!
+            .click();
+          await flush();
+        });
+        const normalGroup = container.querySelector(
+          '[data-testid="session-actions-normal"]',
+        )!;
+        expect(normalGroup.textContent).toContain("先保存再关闭");
+        expect(normalGroup.textContent).toContain("放弃草稿关闭");
+        expect(normalGroup.textContent).not.toContain("正常关闭");
+
+        await act(async () => {
+          [...normalGroup.querySelectorAll("button")]
+            .find((b) => b.textContent === "先保存再关闭")!
+            .click();
+          await flush();
+        });
+        expect(
+          container.querySelector('[data-testid="close-dirty-three-way"]'),
+        ).toBeTruthy();
+        expect(
+          container.querySelector('[data-testid="close-switch-dirty-action"]')
+            ?.textContent,
+        ).toContain("改用放弃草稿关闭");
+
+        await act(async () => {
+          container
+            .querySelector<HTMLButtonElement>(
+              '[data-testid="close-switch-dirty-action"]',
+            )!
+            .click();
+          await flush();
+        });
+        expect(client.closePreview).toHaveBeenCalledWith({
+          sessionId: "sess-dirty",
+          action: "discard",
+        });
+
+        await act(async () => {
+          container
+            .querySelector<HTMLButtonElement>(
+              '[data-testid="close-confirm-cancel"]',
+            )!
+            .click();
+          await flush();
+        });
+        expect(
+          container.querySelector('[data-testid="close-confirm-dialog"]'),
+        ).toBeNull();
+        expect(client.closeCommit).toHaveBeenCalledTimes(0);
+
+        await act(async () => {
+          [...normalGroup.querySelectorAll("button")]
+            .find((b) => b.textContent === "先保存再关闭")!
+            .click();
+          await flush();
+        });
+        await act(async () => {
+          container
+            .querySelector<HTMLButtonElement>(
+              '[data-testid="close-confirm-submit"]',
+            )!
+            .click();
+          await flush();
+        });
+        const resultPanel = container.querySelector(
+          '[data-testid="session-close-result-panel"]',
+        )!;
+        expect(resultPanel.textContent).toContain("操作失败");
+        expect(resultPanel.textContent).toContain("CAS 写回冲突");
+        expect(
+          resultPanel.querySelector('[data-testid="close-fact-save"]')
+            ?.textContent,
+        ).toContain("保存未确认 / 失败");
+        expect(
+          resultPanel.querySelector('[data-testid="close-fact-process"]')
+            ?.textContent,
+        ).toContain("进程仍存活 / 尚未确认退出");
+        expect(resultPanel.textContent).not.toContain("已成功关闭");
+
+        await act(async () => {
+          container
+            .querySelector<HTMLButtonElement>('[data-session-key="run:clean"]')!
+            .click();
+          await flush();
+        });
+        const cleanNormal = container.querySelector(
+          '[data-testid="session-actions-normal"]',
+        )!;
+        expect(cleanNormal.textContent).toContain("正常关闭");
+        expect(cleanNormal.textContent).not.toContain("先保存再关闭");
+        expect(cleanNormal.textContent).not.toContain("放弃草稿关闭");
+        expect(
+          container.querySelector(
+            '[data-testid="session-actions-force-cleanup"]',
+          )?.textContent,
+        ).toContain("强制终止");
+
+        await act(async () => {
+          container
+            .querySelector<HTMLButtonElement>('[data-session-key="run:self"]')!
+            .click();
+          await flush();
+        });
+        expect(
+          container.querySelector('[data-testid="session-self-guard"]')
+            ?.textContent,
+        ).toContain("不可在当前 Console 中关闭");
+        expect(
+          container.querySelector(
+            '[data-testid="session-actions-force-cleanup"]',
+          ),
+        ).toBeNull();
+      } finally {
+        await act(async () => {
+          root.unmount();
+          await flush();
+        });
+        container.remove();
+      }
+    });
+
+    it("groups 4 action categories, handles stale/expired re-preview, and blocks guarded remove-with-output with one-click switch to remove (TC-10)", async () => {
+      const runningItem = makeUs07RunEntry({
+        key: "run:running",
+        runId: "run-running",
+        sessionId: "sess-running",
+        appTitle: "运行中服务",
+      });
+      const crashedDeadItem = makeUs07RunEntry({
+        key: "run:crashed",
+        runId: "run-crashed",
+        sessionId: "sess-crashed-dead",
+        appTitle: "异常残留会话",
+        phase: "failed",
+        sessionStatus: "crashed",
+        processAlive: false,
+      });
+      const historyGuardedItem = makeUs07RunEntry({
+        key: "run:hist-guarded",
+        runId: "run-history-guarded",
+        sessionId: null,
+        appTitle: "纯历史构建记录",
+        phase: "succeeded",
+        sessionStatus: "finished",
+        processAlive: false,
+        pid: null,
+        outputCid: "bafyout1",
+        outputPath: "/outputs/final.md",
+      });
+
+      const client = makeFakeClient();
+      vi.mocked(client.runs).mockResolvedValue({
+        snapshotVersion: 1,
+        sampledAt: new Date().toISOString(),
+        scope: "all",
+        items: [runningItem, crashedDeadItem, historyGuardedItem],
+        nextCursor: null,
+      });
+      vi.mocked(client.session).mockImplementation((targetId) => {
+        if (targetId === "sess-running") {
+          return Promise.resolve({
+            snapshotVersion: 2,
+            sampledAt: new Date().toISOString(),
+            session: {
+              sessionId: "sess-running",
+              targetKind: "session",
+              mode: "open",
+              origin: "daemon",
+              status: "active",
+              runId: "run-running",
+              appCid: "bafyapp",
+              bundleCid: null,
+              readOnly: false,
+              webUrl: null,
+              viewUri: null,
+              pid: 201,
+              processAlive: true,
+              revision: 1,
+              checkpoints: [],
+              attachedViewports: [],
+              metadataSource: "sdk-report",
+              sdkMetadata: null,
+              candidateOutputCid: null,
+              controlVersion: "cv-run-1",
+              isSelf: false,
+              allowedCloseActions: [
+                {
+                  action: "close",
+                  label: "正常关闭",
+                  consequence: "正常关闭会话",
+                },
+                {
+                  action: "kill",
+                  label: "强制终止",
+                  consequence:
+                    "不保存草稿、不产出正常确认输出、状态变为 interrupted",
+                },
+              ],
+            },
+            recentOperations: [],
+          });
+        }
+        if (targetId === "sess-crashed-dead") {
+          return Promise.resolve({
+            snapshotVersion: 3,
+            sampledAt: new Date().toISOString(),
+            session: {
+              sessionId: "sess-crashed-dead",
+              targetKind: "session",
+              mode: "open",
+              origin: "daemon",
+              status: "crashed",
+              runId: "run-crashed",
+              appCid: "bafyapp",
+              bundleCid: null,
+              readOnly: false,
+              webUrl: null,
+              viewUri: null,
+              pid: null,
+              processAlive: false,
+              revision: 1,
+              checkpoints: [],
+              attachedViewports: [],
+              metadataSource: "sdk-report",
+              sdkMetadata: null,
+              candidateOutputCid: null,
+              controlVersion: "cv-crash-1",
+              isSelf: false,
+              allowedCloseActions: [
+                {
+                  action: "cleanup",
+                  label: "归档残留记录",
+                  consequence: "归档异常残留记录",
+                },
+                {
+                  action: "remove",
+                  label: "仅移除记录",
+                  consequence: "保留 local Swarm 输出",
+                },
+              ],
+            },
+            recentOperations: [],
+          });
+        }
+        return Promise.resolve({
+          snapshotVersion: 4,
+          sampledAt: new Date().toISOString(),
+          session: {
+            sessionId: "run-history-guarded",
+            targetKind: "history",
+            mode: "open",
+            origin: "daemon",
+            status: "finished",
+            runId: "run-history-guarded",
+            appCid: "bafyapp",
+            bundleCid: null,
+            readOnly: true,
+            webUrl: null,
+            viewUri: null,
+            pid: null,
+            processAlive: false,
+            revision: null,
+            checkpoints: [],
+            attachedViewports: [],
+            metadataSource: "history",
+            sdkMetadata: null,
+            candidateOutputCid: null,
+            outputPath: "/outputs/final.md",
+            controlVersion: "cv-hist-1",
+            isSelf: false,
+            allowedCloseActions: [
+              {
+                action: "remove",
+                label: "仅移除记录",
+                consequence: "保留 local Swarm 输出",
+              },
+              {
+                action: "remove-with-output",
+                label: "移除记录并删除输出",
+                consequence: "删除输出并移除记录",
+              },
+            ],
+          },
+          recentOperations: [],
+        });
+      });
+
+      let guardVariant: "protected" | "modified" | "missing" = "protected";
+      vi.mocked(client.closePreview).mockImplementation(
+        ({ sessionId, action }) => {
+          if (action === "kill") {
+            return Promise.resolve({
+              ticket: "t-kill",
+              expiresAt: "2026-12-14T10:10:00.000Z",
+              controlVersion: "cv-run-2",
+              target: {
+                sessionId,
+                runId: "run-running",
+                appCid: "bafyapp",
+                origin: "daemon",
+                mode: "open",
+                status: "active",
+                readOnly: false,
+                pid: 201,
+                processAlive: true,
+                revision: 1,
+                dirty: false,
+                submitted: false,
+                isSelf: false,
+              },
+              allowedActions: [
+                {
+                  action: "kill",
+                  label: "强制终止",
+                  consequence:
+                    "不保存草稿、不产出正常确认输出、状态变为 interrupted",
+                },
+              ],
+              warnings: ["强制终止不保存草稿，状态将变为 interrupted"],
+            });
+          }
+          if (action === "remove-with-output") {
+            return Promise.resolve({
+              ticket: `t-del-${guardVariant}`,
+              expiresAt: "2026-12-14T10:10:00.000Z",
+              controlVersion: "cv-hist-1",
+              target: {
+                sessionId,
+                targetKind: "history",
+                runId: "run-history-guarded",
+                appCid: "bafyapp",
+                origin: "daemon",
+                mode: "open",
+                status: "finished",
+                readOnly: true,
+                pid: null,
+                processAlive: false,
+                revision: null,
+                dirty: false,
+                submitted: true,
+                isSelf: false,
+                outputPath: "/outputs/final.md",
+              },
+              allowedActions: [
+                {
+                  action: "remove-with-output",
+                  label: "移除记录并删除输出",
+                  consequence: "删除 local Swarm 输出并移除记录",
+                },
+              ],
+              warnings: [],
+              outputGuard: {
+                eligible: false,
+                status: guardVariant,
+                path: "/outputs/final.md",
+                expectedCid: "bafyout1",
+                actualCid: guardVariant === "missing" ? null : "bafyout2",
+                reason:
+                  guardVariant === "protected"
+                    ? "该输出路径或内容仍被其他活跃会话或未删除历史记录引用，已拒绝静默删除。建议改用「仅移除记录」。"
+                    : guardVariant === "modified"
+                      ? "输出内容 CID 已变更"
+                      : "输出路径不存在",
+                blockingRefs:
+                  guardVariant === "protected"
+                    ? [
+                        "active-session:sess-99 (inputCid)",
+                        "history-run:run-88 (outputPath)",
+                      ]
+                    : [],
+              },
+            });
+          }
+          return Promise.resolve({
+            ticket: "t-rm-only",
+            expiresAt: "2026-12-14T10:10:00.000Z",
+            controlVersion: "cv-hist-1",
+            target: {
+              sessionId,
+              targetKind: "history",
+              runId: "run-history-guarded",
+              appCid: "bafyapp",
+              origin: "daemon",
+              mode: "open",
+              status: "finished",
+              readOnly: true,
+              pid: null,
+              processAlive: false,
+              revision: null,
+              dirty: false,
+              submitted: true,
+              isSelf: false,
+              outputPath: "/outputs/final.md",
+            },
+            allowedActions: [
+              {
+                action: "remove",
+                label: "仅移除记录",
+                consequence: "保留 local Swarm 输出",
+              },
+            ],
+            warnings: [],
+            outputGuard: null,
+          });
+        },
+      );
+
+      const container = document.createElement("div");
+      document.body.appendChild(container);
+      const root = createRoot(container);
+      try {
+        await act(async () => {
+          root.render(
+            createElement(ConsoleApp, {
+              initial: runsBootstrap(),
+              client,
+              pollIntervalMs: 60_000,
+            }),
+          );
+          await flush();
+        });
+
+        await act(async () => {
+          container
+            .querySelector<HTMLButtonElement>(
+              '[data-session-key="run:running"]',
+            )!
+            .click();
+          await flush();
+        });
+        expect(
+          container.querySelector('[data-testid="session-actions-normal"]')
+            ?.textContent,
+        ).toContain("正常关闭");
+        const forceGroup = container.querySelector(
+          '[data-testid="session-actions-force-cleanup"]',
+        )!;
+        expect(forceGroup.textContent).toContain("强制终止");
+        expect(forceGroup.textContent).not.toContain("仅移除记录");
+
+        await act(async () => {
+          [...forceGroup.querySelectorAll("button")]
+            .find((b) => b.textContent === "强制终止")!
+            .click();
+          await flush();
+        });
+        expect(container.textContent).toContain("cv-run-2");
+        expect(container.textContent).toContain("interrupted");
+
+        vi.mocked(client.closeCommit).mockRejectedValueOnce(
+          new Error("CONSOLE_STALE_TARGET: session status drifted"),
+        );
+        await act(async () => {
+          container
+            .querySelector<HTMLButtonElement>(
+              '[data-testid="close-confirm-submit"]',
+            )!
+            .click();
+          await flush();
+        });
+        expect(
+          container.querySelector('[data-testid="close-commit-error-alert"]')
+            ?.textContent,
+        ).toContain("CONSOLE_STALE_TARGET");
+        await act(async () => {
+          container
+            .querySelector<HTMLButtonElement>(
+              '[data-testid="close-repreview-btn"]',
+            )!
+            .click();
+          await flush();
+        });
+        expect(
+          container.querySelector('[data-testid="close-commit-error-alert"]'),
+        ).toBeNull();
+
+        vi.mocked(client.closeCommit).mockRejectedValueOnce(
+          new Error("CONSOLE_CONFIRMATION_EXPIRED: ticket expired"),
+        );
+        await act(async () => {
+          container
+            .querySelector<HTMLButtonElement>(
+              '[data-testid="close-confirm-submit"]',
+            )!
+            .click();
+          await flush();
+        });
+        expect(
+          container.querySelector('[data-testid="close-commit-error-alert"]')
+            ?.textContent,
+        ).toContain("CONSOLE_CONFIRMATION_EXPIRED");
+        await act(async () => {
+          container
+            .querySelector<HTMLButtonElement>(
+              '[data-testid="close-confirm-cancel"]',
+            )!
+            .click();
+          await flush();
+        });
+
+        await act(async () => {
+          container
+            .querySelector<HTMLButtonElement>(
+              '[data-session-key="run:crashed"]',
+            )!
+            .click();
+          await flush();
+        });
+        expect(
+          container.querySelector('[data-testid="session-actions-normal"]')
+            ?.textContent,
+        ).toContain("归档残留记录");
+        expect(
+          container.querySelector(
+            '[data-testid="session-actions-force-cleanup"]',
+          )?.textContent,
+        ).toContain("仅移除记录");
+        expect(
+          container.querySelector(
+            '[data-testid="session-actions-force-cleanup"]',
+          )?.textContent,
+        ).not.toContain("强制终止");
+
+        await act(async () => {
+          container
+            .querySelector<HTMLButtonElement>(
+              '[data-session-key="run:hist-guarded"]',
+            )!
+            .click();
+          await flush();
+        });
+        expect(client.session).toHaveBeenCalledWith("run-history-guarded");
+
+        for (const variant of ["protected", "modified", "missing"] as const) {
+          guardVariant = variant;
+          await act(async () => {
+            [...container.querySelectorAll("button")]
+              .find((b) => b.textContent === "移除记录并删除输出")!
+              .click();
+            await flush();
+          });
+          const alertEl = container.querySelector(
+            '[data-testid="close-output-guard-alert"]',
+          )!;
+          expect(alertEl).toBeTruthy();
+          if (variant === "protected") {
+            expect(alertEl.textContent).toContain(
+              "active-session:sess-99 (inputCid)",
+            );
+            expect(alertEl.textContent).toContain(
+              "history-run:run-88 (outputPath)",
+            );
+          }
+          expect(
+            container.querySelector<HTMLButtonElement>(
+              '[data-testid="close-confirm-submit"]',
+            )!.disabled,
+          ).toBe(true);
+
+          if (variant !== "missing") {
+            await act(async () => {
+              container
+                .querySelector<HTMLButtonElement>(
+                  '[data-testid="close-confirm-cancel"]',
+                )!
+                .click();
+              await flush();
+            });
+          }
+        }
+
+        await act(async () => {
+          container
+            .querySelector<HTMLButtonElement>(
+              '[data-testid="close-switch-remove-only"]',
+            )!
+            .click();
+          await flush();
+        });
+        expect(client.closePreview).toHaveBeenCalledWith({
+          sessionId: "run-history-guarded",
+          action: "remove",
+        });
+        expect(
+          container.querySelector('[data-testid="close-output-guard-alert"]'),
+        ).toBeNull();
+        expect(
+          container.querySelector<HTMLButtonElement>(
+            '[data-testid="close-confirm-submit"]',
+          )!.disabled,
+        ).toBe(false);
+      } finally {
+        await act(async () => {
+          root.unmount();
+          await flush();
+        });
+        container.remove();
+      }
+    });
+
+    it("renders 3-dimension honest result facts for completed, guard-blocked, uncertain, and network-interrupted commits without silent replay (TC-11)", async () => {
+      const item = makeUs07RunEntry({
+        key: "run:facts",
+        runId: "run-facts",
+        sessionId: "sess-facts",
+        appTitle: "结果核验应用",
+        outputPath: "/outputs/a.md",
+      });
+
+      const client = makeFakeClient();
+      vi.mocked(client.runs).mockResolvedValue({
+        snapshotVersion: 1,
+        sampledAt: new Date().toISOString(),
+        scope: "all",
+        items: [item],
+        nextCursor: null,
+      });
+      vi.mocked(client.session).mockResolvedValue({
+        snapshotVersion: 2,
+        sampledAt: new Date().toISOString(),
+        session: {
+          sessionId: "sess-facts",
+          targetKind: "session",
+          mode: "open",
+          origin: "daemon",
+          status: "active",
+          runId: "run-facts",
+          appCid: "bafyapp",
+          bundleCid: null,
+          readOnly: false,
+          webUrl: null,
+          viewUri: null,
+          pid: 301,
+          processAlive: true,
+          revision: 2,
+          checkpoints: [],
+          attachedViewports: [],
+          metadataSource: "sdk-report",
+          sdkMetadata: null,
+          candidateOutputCid: null,
+          outputPath: "/outputs/a.md",
+          controlVersion: "cv-facts-1",
+          isSelf: false,
+          allowedCloseActions: [
+            { action: "save", label: "先保存再关闭", consequence: "save" },
+            { action: "remove", label: "仅移除记录", consequence: "remove" },
+            {
+              action: "remove-with-output",
+              label: "移除记录并删除输出",
+              consequence: "remove-with-output",
+            },
+          ],
+        },
+        recentOperations: [],
+      });
+      vi.mocked(client.closePreview).mockImplementation(
+        ({ sessionId, action }) =>
+          Promise.resolve({
+            ticket: `t-${action}`,
+            expiresAt: "2026-12-14T10:10:00.000Z",
+            controlVersion: "cv-facts-1",
+            target: {
+              sessionId,
+              runId: "run-facts",
+              appCid: "bafyapp",
+              origin: "daemon",
+              mode: "open",
+              status: "active",
+              readOnly: false,
+              pid: 301,
+              processAlive: true,
+              revision: 2,
+              dirty: true,
+              submitted: false,
+              isSelf: false,
+              outputPath: "/outputs/a.md",
+            },
+            allowedActions: [],
+            warnings: [],
+          }),
+      );
+
+      const container = document.createElement("div");
+      document.body.appendChild(container);
+      const root = createRoot(container);
+      try {
+        await act(async () => {
+          root.render(
+            createElement(ConsoleApp, {
+              initial: runsBootstrap(),
+              client,
+              pollIntervalMs: 60_000,
+            }),
+          );
+          await flush();
+        });
+        await act(async () => {
+          container
+            .querySelector<HTMLButtonElement>('[data-session-key="run:facts"]')!
+            .click();
+          await flush();
+        });
+
+        const triggerAndCommit = async (buttonText: string) => {
+          await act(async () => {
+            [...container.querySelectorAll("button")]
+              .find((b) => b.textContent === buttonText)!
+              .click();
+            await flush();
+          });
+          await act(async () => {
+            container
+              .querySelector<HTMLButtonElement>(
+                '[data-testid="close-confirm-submit"]',
+              )!
+              .click();
+            await flush();
+          });
+        };
+
+        vi.mocked(client.closeCommit).mockResolvedValueOnce({
+          operationId: "op-1",
+          sessionId: "sess-facts",
+          runId: "run-facts",
+          action: "save",
+          status: "completed",
+          saveRequested: true,
+          savedConfirmed: true,
+          outputCid:
+            "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi",
+          candidateOutputCid: null,
+          processExited: true,
+          historyState: "committed",
+          requestedAt: "2026-12-14T10:01:00.000Z",
+          updatedAt: "2026-12-14T10:01:01.000Z",
+          error: null,
+        });
+        await triggerAndCommit("先保存再关闭");
+        const panel1 = container.querySelector(
+          '[data-testid="session-close-result-panel"]',
+        )!;
+        expect(
+          panel1.querySelector('[data-testid="close-fact-save"]')?.textContent,
+        ).toContain("已确认保存");
+        expect(
+          panel1.querySelector('[data-testid="close-fact-save"]')?.textContent,
+        ).toContain("bafybeigdy…y55fbzdi");
+        expect(
+          panel1.querySelector('[data-testid="close-fact-process"]')
+            ?.textContent,
+        ).toContain("已确认进程退出");
+
+        vi.mocked(client.closeCommit).mockResolvedValueOnce({
+          operationId: "op-2",
+          sessionId: "sess-facts",
+          runId: "run-facts",
+          action: "remove",
+          status: "completed",
+          saveRequested: false,
+          savedConfirmed: false,
+          outputCid: null,
+          candidateOutputCid: null,
+          processExited: true,
+          historyState: "removed",
+          requestedAt: "2026-12-14T10:02:00.000Z",
+          updatedAt: "2026-12-14T10:02:01.000Z",
+          error: null,
+          recordRemoved: true,
+          outputCleanup: {
+            requested: false,
+            status: "not-requested",
+            path: "/outputs/a.md",
+            reason: null,
+          },
+        });
+        await triggerAndCommit("仅移除记录");
+        const panel2 = container.querySelector(
+          '[data-testid="session-close-result-panel"]',
+        )!;
+        expect(
+          panel2.querySelector('[data-testid="close-fact-save"]')?.textContent,
+        ).toContain("未执行保存");
+        expect(
+          panel2.querySelector('[data-testid="close-fact-process"]')
+            ?.textContent,
+        ).toContain("目标已是终态（无存活进程）");
+        expect(
+          panel2.querySelector('[data-testid="close-fact-cleanup"]')
+            ?.textContent,
+        ).toContain("local Swarm 输出已保留");
+        expect(
+          panel2.querySelector('[data-testid="close-fact-cleanup"]')
+            ?.textContent,
+        ).toContain("/outputs/a.md");
+
+        vi.mocked(client.closeCommit).mockResolvedValueOnce({
+          operationId: "op-3a",
+          sessionId: "sess-facts",
+          runId: "run-facts",
+          action: "remove-with-output",
+          status: "completed",
+          saveRequested: false,
+          savedConfirmed: false,
+          outputCid: null,
+          candidateOutputCid: null,
+          processExited: true,
+          historyState: "removed",
+          requestedAt: "2026-12-14T10:03:00.000Z",
+          updatedAt: "2026-12-14T10:03:01.000Z",
+          error: null,
+          recordRemoved: true,
+          outputCleanup: {
+            requested: true,
+            status: "deleted",
+            path: "/outputs/a.md",
+            reason: null,
+          },
+        });
+        await triggerAndCommit("移除记录并删除输出");
+        expect(
+          container.querySelector('[data-testid="close-fact-cleanup"]')
+            ?.textContent,
+        ).toContain("本机记录与 local Swarm 输出均已删除");
+
+        vi.mocked(client.closeCommit).mockResolvedValueOnce({
+          operationId: "op-3b",
+          sessionId: "sess-facts",
+          runId: "run-facts",
+          action: "remove-with-output",
+          status: "failed",
+          saveRequested: false,
+          savedConfirmed: false,
+          outputCid: null,
+          candidateOutputCid: null,
+          processExited: true,
+          historyState: "retained",
+          requestedAt: "2026-12-14T10:03:02.000Z",
+          updatedAt: "2026-12-14T10:03:03.000Z",
+          error: "输出内容已被覆盖",
+          recordRemoved: false,
+          outputCleanup: {
+            requested: true,
+            status: "modified",
+            path: "/outputs/a.md",
+            reason: "输出内容 CID 与历史记录不一致",
+            blockingRefs: ["history-run:run-99 (outputCid)"],
+          },
+        });
+        await triggerAndCommit("移除记录并删除输出");
+        const cleanupFact3b = container.querySelector(
+          '[data-testid="close-fact-cleanup"]',
+        )!;
+        expect(cleanupFact3b.textContent).toContain("守卫已拦截（modified）");
+        expect(cleanupFact3b.textContent).toContain("本机记录未移除");
+        expect(cleanupFact3b.textContent).toContain("改用「仅移除记录」");
+
+        vi.mocked(client.closeCommit).mockResolvedValueOnce({
+          operationId: "op-4",
+          sessionId: "sess-facts",
+          runId: "run-facts",
+          action: "save",
+          status: "uncertain",
+          saveRequested: true,
+          savedConfirmed: false,
+          outputCid: null,
+          candidateOutputCid: null,
+          processExited: false,
+          historyState: "unknown",
+          requestedAt: "2026-12-14T10:04:00.000Z",
+          updatedAt: "2026-12-14T10:04:30.000Z",
+          error:
+            "等待保存确认或进程退出超时，未强制终止进程，请刷新核验会话状态。",
+        });
+        await triggerAndCommit("先保存再关闭");
+        const panel4 = container.querySelector(
+          '[data-testid="session-close-result-panel"]',
+        )!;
+        expect(panel4.querySelector(".badge-warn")?.textContent).toContain(
+          "结果未确认",
+        );
+        const commitsBeforeVerify = vi.mocked(client.closeCommit).mock.calls
+          .length;
+        const runsBeforeVerify = vi.mocked(client.runs).mock.calls.length;
+        const sessionBeforeVerify = vi.mocked(client.session).mock.calls.length;
+        await act(async () => {
+          container
+            .querySelector<HTMLButtonElement>(
+              '[data-testid="close-result-verify-btn"]',
+            )!
+            .click();
+          await flush();
+        });
+        expect(vi.mocked(client.runs).mock.calls.length).toBeGreaterThan(
+          runsBeforeVerify,
+        );
+        expect(vi.mocked(client.session).mock.calls.length).toBeGreaterThan(
+          sessionBeforeVerify,
+        );
+        expect(vi.mocked(client.closeCommit).mock.calls.length).toBe(
+          commitsBeforeVerify,
+        );
+
+        const commitsBeforeNet = vi.mocked(client.closeCommit).mock.calls
+          .length;
+        vi.mocked(client.closeCommit).mockRejectedValueOnce(
+          new Error("Network connection lost"),
+        );
+        await triggerAndCommit("先保存再关闭");
+        expect(vi.mocked(client.closeCommit).mock.calls.length).toBe(
+          commitsBeforeNet + 1,
+        );
+        const panel5 = container.querySelector(
+          '[data-testid="session-close-result-panel"]',
+        )!;
+        expect(panel5.querySelector(".badge-warn")?.textContent).toContain(
+          "结果未确认",
+        );
+        expect(panel5.textContent).toContain("Network connection lost");
+        expect(
+          panel5.querySelector('[data-testid="close-result-verify-btn"]'),
+        ).toBeTruthy();
+      } finally {
+        await act(async () => {
+          root.unmount();
+          await flush();
+        });
+        container.remove();
+      }
+    });
+
+    it("manages default safe focus, isolates Escape on narrow detail drawer, and falls back focus after record removal (TC-12)", async () => {
+      const originalMatchMedia = Object.getOwnPropertyDescriptor(
+        window,
+        "matchMedia",
+      );
+      Object.defineProperty(window, "matchMedia", {
+        configurable: true,
+        value: vi.fn(() => ({
+          matches: true,
+          addEventListener: vi.fn(),
+          removeEventListener: vi.fn(),
+        })),
+      });
+
+      const dirtyItem = makeUs07RunEntry({
+        key: "run:narrow-dirty",
+        runId: "run-narrow-dirty",
+        sessionId: "sess-narrow-dirty",
+        appTitle: "窄屏脏态应用",
+        dirty: true,
+      });
+      const histLongItem = makeUs07RunEntry({
+        key: "run:narrow-hist",
+        runId: "run-hist-long",
+        sessionId: null,
+        appTitle: "超长路径历史记录",
+        phase: "succeeded",
+        sessionStatus: "finished",
+        processAlive: false,
+        pid: null,
+        outputCid:
+          "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi",
+        outputPath:
+          "/outputs/2026/very-long-nested-folder-name/report-final-v2.md",
+      });
+
+      let currentRuns = [dirtyItem, histLongItem];
+      const client = makeFakeClient();
+      vi.mocked(client.runs).mockImplementation(() =>
+        Promise.resolve({
+          snapshotVersion: 1,
+          sampledAt: new Date().toISOString(),
+          scope: "all",
+          items: currentRuns,
+          nextCursor: null,
+        }),
+      );
+      vi.mocked(client.session).mockImplementation((targetId) =>
+        Promise.resolve({
+          snapshotVersion: 2,
+          sampledAt: new Date().toISOString(),
+          session: {
+            sessionId: targetId,
+            targetKind: targetId === "run-hist-long" ? "history" : "session",
+            mode: "open",
+            origin: "daemon",
+            status: targetId === "run-hist-long" ? "finished" : "active",
+            runId: targetId,
+            appCid: "bafyapp",
+            bundleCid: null,
+            readOnly: targetId === "run-hist-long",
+            webUrl: null,
+            viewUri: null,
+            pid: targetId === "run-hist-long" ? null : 401,
+            processAlive: targetId !== "run-hist-long",
+            revision: targetId === "run-hist-long" ? null : 2,
+            checkpoints: [],
+            attachedViewports: [],
+            metadataSource: "sdk-report",
+            sdkMetadata: null,
+            candidateOutputCid: null,
+            outputPath:
+              targetId === "run-hist-long"
+                ? "/outputs/2026/very-long-nested-folder-name/report-final-v2.md"
+                : null,
+            controlVersion: "cv-n-1",
+            isSelf: false,
+            allowedCloseActions:
+              targetId === "run-hist-long"
+                ? [
+                    {
+                      action: "remove",
+                      label: "仅移除记录",
+                      consequence: "保留输出",
+                    },
+                  ]
+                : [
+                    {
+                      action: "save",
+                      label: "先保存再关闭",
+                      consequence: "保存并关闭",
+                    },
+                    {
+                      action: "discard",
+                      label: "放弃草稿关闭",
+                      consequence: "放弃草稿",
+                    },
+                  ],
+          },
+          recentOperations: [],
+        }),
+      );
+      vi.mocked(client.closePreview).mockImplementation(
+        ({ sessionId, action }) =>
+          Promise.resolve({
+            ticket: `t-${action}`,
+            expiresAt: "2026-12-14T10:15:00.000Z",
+            controlVersion: "cv-n-1",
+            target: {
+              sessionId,
+              runId: sessionId,
+              appCid: "bafyapp",
+              origin: "daemon",
+              mode: "open",
+              status: action === "remove" ? "finished" : "active",
+              readOnly: action === "remove",
+              pid: null,
+              processAlive: action !== "remove",
+              revision: null,
+              dirty: action !== "remove",
+              submitted: null,
+              isSelf: false,
+              outputPath:
+                sessionId === "run-hist-long"
+                  ? "/outputs/2026/very-long-nested-folder-name/report-final-v2.md"
+                  : null,
+            },
+            allowedActions: [],
+            warnings: [],
+          }),
+      );
+      vi.mocked(client.closeCommit).mockImplementation(() => {
+        currentRuns = [dirtyItem];
+        return Promise.resolve({
+          operationId: "op-rm-narrow",
+          sessionId: "run-hist-long",
+          runId: "run-hist-long",
+          action: "remove",
+          status: "completed",
+          saveRequested: false,
+          savedConfirmed: false,
+          outputCid: null,
+          candidateOutputCid: null,
+          processExited: true,
+          historyState: "removed",
+          requestedAt: "2026-12-14T10:15:00.000Z",
+          updatedAt: "2026-12-14T10:15:01.000Z",
+          error: null,
+          recordRemoved: true,
+          outputCleanup: {
+            requested: false,
+            status: "not-requested",
+            path: "/outputs/2026/very-long-nested-folder-name/report-final-v2.md",
+            reason: null,
+          },
+        });
+      });
+
+      const container = document.createElement("div");
+      document.body.appendChild(container);
+      const root = createRoot(container);
+      try {
+        await act(async () => {
+          root.render(
+            createElement(ConsoleApp, {
+              initial: runsBootstrap(),
+              client,
+              pollIntervalMs: 60_000,
+            }),
+          );
+          await flush();
+        });
+
+        await act(async () => {
+          container
+            .querySelector<HTMLButtonElement>(
+              '[data-session-key="run:narrow-dirty"]',
+            )!
+            .click();
+          await flush();
+        });
+        const saveTrigger = [...container.querySelectorAll("button")].find(
+          (b) => b.textContent === "先保存再关闭",
+        )!;
+        await act(async () => {
+          saveTrigger.click();
+          await flush();
+        });
+        const cancelBtn = container.querySelector<HTMLButtonElement>(
+          '[data-testid="close-confirm-cancel"]',
+        )!;
+        expect(document.activeElement).toBe(cancelBtn);
+
+        await act(async () => {
+          window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+          await new Promise((r) => setTimeout(r, 20));
+          await flush();
+        });
+        expect(
+          container.querySelector('[data-testid="close-confirm-dialog"]'),
+        ).toBeNull();
+        expect(
+          container.querySelector('[data-testid="session-inspector"]'),
+        ).toBeTruthy();
+        expect(document.activeElement).toBe(saveTrigger);
+
+        await act(async () => {
+          [...container.querySelectorAll("button")]
+            .find((b) => b.textContent.includes("返回列表"))!
+            .click();
+          await flush();
+        });
+        await act(async () => {
+          container
+            .querySelector<HTMLButtonElement>(
+              '[data-session-key="run:narrow-hist"]',
+            )!
+            .click();
+          await flush();
+        });
+        await act(async () => {
+          [...container.querySelectorAll("button")]
+            .find((b) => b.textContent === "仅移除记录")!
+            .click();
+          await flush();
+        });
+        expect(container.textContent).toContain(
+          "/outputs/2026/very-long-nested-folder-name/report-final-v2.md",
+        );
+        await act(async () => {
+          container
+            .querySelector<HTMLButtonElement>(
+              '[data-testid="close-confirm-submit"]',
+            )!
+            .click();
+          await new Promise((r) => setTimeout(r, 20));
+          await flush();
+        });
+        expect(document.activeElement).not.toBe(document.body);
+      } finally {
+        if (originalMatchMedia) {
+          Object.defineProperty(window, "matchMedia", originalMatchMedia);
+        } else {
+          delete (window as { matchMedia?: unknown }).matchMedia;
+        }
+        await act(async () => {
+          root.unmount();
+          await flush();
+        });
+        container.remove();
+      }
+    });
+
+    it("covers US-07 action copy helpers, error-code extraction, cleanup fact edge cases, and CONSOLE_FORBIDDEN commit dismissal", async () => {
+      const actions = [
+        "save",
+        "discard",
+        "close",
+        "cleanup",
+        "kill",
+        "remove",
+        "remove-with-output",
+      ] as const;
+      for (const action of actions) {
+        expect(closeActionDefaultLabel(action).length).toBeGreaterThan(0);
+        expect(closeActionModalTitle(action)).toContain("确认：");
+        expect(closeActionConfirmButtonLabel(action)).toContain("确认");
+        expect(closeActionDefaultConsequence(action).length).toBeGreaterThan(0);
+      }
+
+      expect(outputGuardStatusLabel("safe")).toContain("通过");
+      expect(outputGuardStatusLabel("protected")).toContain("保护");
+      expect(outputGuardStatusLabel("modified")).toContain("变更");
+      expect(outputGuardStatusLabel("missing")).toContain("不存在");
+
+      expect(extractConsoleErrorCode({ code: "CONSOLE_FORBIDDEN" })).toBe(
+        "CONSOLE_FORBIDDEN",
+      );
+      expect(
+        extractConsoleErrorCode(new Error("CONSOLE_FORBIDDEN: self")),
+      ).toBe("CONSOLE_FORBIDDEN");
+      expect(extractConsoleErrorCode(new Error("other"))).toBeNull();
+
+      expect(closeOperationStatusLabel("closing")).toEqual({
+        label: "执行中",
+        tone: "info",
+      });
+
+      const baseOp = {
+        operationId: "op-x",
+        sessionId: "s-x",
+        runId: "r-x",
+        action: "save" as const,
+        status: "completed" as const,
+        saveRequested: true,
+        savedConfirmed: true,
+        outputCid: null,
+        candidateOutputCid: null,
+        processExited: true,
+        historyState: "committed",
+        requestedAt: "2026-12-14T10:00:00.000Z",
+        updatedAt: "2026-12-14T10:00:01.000Z",
+        error: null,
+      };
+      expect(describeSaveConfirmationFact(baseOp).detail).toContain(
+        "宿主已确认保存完成",
+      );
+      expect(
+        describeSaveConfirmationFact({
+          ...baseOp,
+          status: "uncertain",
+          savedConfirmed: false,
+          error: null,
+        }).tone,
+      ).toBe("warning");
+      expect(
+        describeSaveConfirmationFact({
+          ...baseOp,
+          status: "failed",
+          savedConfirmed: false,
+          error: null,
+        }).tone,
+      ).toBe("danger");
+
+      expect(
+        describeProcessExitFact({
+          ...baseOp,
+          action: "kill",
+          processExited: true,
+        }).label,
+      ).toBe("进程已强制终止");
+
+      // describeCleanupFact edge cases
+      expect(
+        describeCleanupFact({
+          ...baseOp,
+          action: "remove",
+          status: "uncertain",
+        }).tone,
+      ).toBe("warning");
+      expect(
+        describeCleanupFact({
+          ...baseOp,
+          action: "remove",
+          status: "completed",
+          recordRemoved: true,
+        }).tone,
+      ).toBe("success");
+      expect(
+        describeCleanupFact({
+          ...baseOp,
+          action: "remove",
+          status: "failed",
+          recordRemoved: false,
+        }).tone,
+      ).toBe("danger");
+      expect(
+        describeCleanupFact({
+          ...baseOp,
+          action: "remove",
+          status: "failed",
+          recordRemoved: false,
+          outputCleanup: {
+            requested: false,
+            status: "not-requested",
+            path: null,
+            reason: null,
+          },
+        }).tone,
+      ).toBe("warning");
+      expect(
+        describeCleanupFact({
+          ...baseOp,
+          action: "remove-with-output",
+          status: "failed",
+          recordRemoved: false,
+          outputCleanup: {
+            requested: true,
+            status: "deleted",
+            path: "/outputs/x.md",
+            reason: null,
+          },
+        }).label,
+      ).toContain("但本机记录未移除");
+      expect(
+        describeCleanupFact({
+          ...baseOp,
+          action: "remove-with-output",
+          status: "failed",
+          recordRemoved: false,
+          outputCleanup: {
+            requested: true,
+            status: "missing",
+            path: "/outputs/x.md",
+            reason: null,
+          },
+        }).suggestRemoveOnly,
+      ).toBe(true);
+      expect(
+        describeCleanupFact({
+          ...baseOp,
+          action: "remove-with-output",
+          status: "failed",
+          recordRemoved: false,
+          outputCleanup: {
+            requested: true,
+            status: "failed",
+            path: "/outputs/x.md",
+            reason: null,
+          },
+        }).label,
+      ).toContain("输出删除失败");
+
+      // CONSOLE_FORBIDDEN during closeCommit closes modal and shows error
+      const item = makeUs07RunEntry({
+        key: "run:forb",
+        runId: "run-forb",
+        sessionId: "sess-forb",
+      });
+      const client = makeFakeClient();
+      vi.mocked(client.runs).mockResolvedValue({
+        snapshotVersion: 1,
+        sampledAt: new Date().toISOString(),
+        scope: "all",
+        items: [item],
+        nextCursor: null,
+      });
+      vi.mocked(client.session).mockResolvedValue({
+        snapshotVersion: 2,
+        sampledAt: new Date().toISOString(),
+        session: {
+          sessionId: "sess-forb",
+          mode: "open",
+          origin: "daemon",
+          status: "active",
+          runId: "run-forb",
+          appCid: "bafyapp",
+          bundleCid: null,
+          readOnly: false,
+          webUrl: null,
+          viewUri: null,
+          pid: 500,
+          processAlive: true,
+          revision: 1,
+          checkpoints: [],
+          attachedViewports: [],
+          metadataSource: "sdk-report",
+          sdkMetadata: null,
+          candidateOutputCid: null,
+          controlVersion: "cv-f-1",
+          isSelf: false,
+          allowedCloseActions: [
+            { action: "close", label: "正常关闭", consequence: "close" },
+          ],
+        },
+        recentOperations: [],
+      });
+      vi.mocked(client.closePreview).mockResolvedValue({
+        ticket: "t-forb",
+        expiresAt: "2026-12-14T10:20:00.000Z",
+        controlVersion: "cv-f-1",
+        target: {
+          sessionId: "sess-forb",
+          runId: "run-forb",
+          appCid: "bafyapp",
+          origin: "daemon",
+          mode: "open",
+          status: "active",
+          readOnly: false,
+          pid: 500,
+          processAlive: true,
+          revision: 1,
+          dirty: false,
+          submitted: false,
+          isSelf: false,
+        },
+        allowedActions: [],
+        warnings: [],
+      });
+      vi.mocked(client.closeCommit).mockRejectedValueOnce(
+        new Error("CONSOLE_FORBIDDEN: self-close blocked"),
+      );
+
+      const container = document.createElement("div");
+      document.body.appendChild(container);
+      const root = createRoot(container);
+      try {
+        await act(async () => {
+          root.render(
+            createElement(ConsoleApp, {
+              initial: runsBootstrap(),
+              client,
+              pollIntervalMs: 60_000,
+            }),
+          );
+          await flush();
+        });
+        await act(async () => {
+          container
+            .querySelector<HTMLButtonElement>('[data-session-key="run:forb"]')!
+            .click();
+          await flush();
+        });
+        await act(async () => {
+          [...container.querySelectorAll("button")]
+            .find((b) => b.textContent === "正常关闭")!
+            .click();
+          await flush();
+        });
+        await act(async () => {
+          container
+            .querySelector<HTMLButtonElement>(
+              '[data-testid="close-confirm-submit"]',
+            )!
+            .click();
+          await flush();
+        });
+        expect(
+          container.querySelector('[data-testid="close-confirm-dialog"]'),
+        ).toBeNull();
+        expect(container.textContent).toContain("CONSOLE_FORBIDDEN");
+      } finally {
+        await act(async () => {
+          root.unmount();
+          await flush();
+        });
         container.remove();
       }
     });

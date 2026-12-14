@@ -1,4 +1,8 @@
-import type { IpabAppContext, IpabChannel } from "@ipab/app-sdk";
+import type {
+  IpabAppContext,
+  IpabChannel,
+  ShutdownRequestHandler,
+} from "@ipab/app-sdk";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type {
   CallToolResult,
@@ -101,6 +105,7 @@ export interface StartMcpAppOptions {
   readonly metadata?: Readonly<Record<string, unknown>>;
   readonly maxAssetBytes?: number;
   readonly signal?: AbortSignal;
+  readonly onShutdownRequest?: ShutdownRequestHandler;
 }
 
 export interface RunningMcpApp {

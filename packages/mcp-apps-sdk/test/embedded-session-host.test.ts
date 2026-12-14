@@ -1,7 +1,7 @@
 import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { ModuleKind, transpileModule } from "typescript";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, expectTypeOf, it, vi } from "vitest";
 import {
   createEmbeddedSessionHostBridge as createBridgeFromIndex,
   DEFAULT_EMBED_AUTO_HEIGHT_SIZING as INDEX_DEFAULT_AUTO_HEIGHT,
@@ -26,6 +26,7 @@ import {
   resolveEmbedEventsRequest,
   resolveEmbedLimitsConfig,
   resolveEmbedSizingPolicy,
+  type EmbedDetachDirtyPolicy,
   type EmbedEventsResponse,
   type EmbedEventsSpec,
   type EmbedHeadlessSessionHandle,
@@ -601,22 +602,22 @@ describe(
         resolveEmbedDetachRequest({ embedId: "emb_01" }, customLimits),
       ).toEqual({
         embedId: "emb_01",
-        dirtyPolicy: "keep-detached",
+        dirtyPolicy: "negotiate-close",
         graceMs: 2_500,
       });
       expect(
         resolveEmbedDetachRequest(
-          { embedId: "emb_01", dirtyPolicy: "save", graceMs: 0 },
+          { embedId: "emb_01", dirtyPolicy: "keep-detached", graceMs: 0 },
           customLimits,
         ),
       ).toEqual({
         embedId: "emb_01",
-        dirtyPolicy: "save",
+        dirtyPolicy: "keep-detached",
         graceMs: 0,
       });
       expect(resolveEmbedDetachRequest({ embedId: "emb_01" })).toEqual({
         embedId: "emb_01",
-        dirtyPolicy: "keep-detached",
+        dirtyPolicy: "negotiate-close",
         graceMs: 1_500,
       });
 
@@ -1870,6 +1871,81 @@ describe(
           ),
         );
       }
+    });
+  },
+);
+
+describe(
+  "TC-12: EmbedDetachDirtyPolicy decoupling validation",
+  { tags: ["unit"] },
+  () => {
+    it('restricts EmbedDetachDirtyPolicy to "negotiate-close" | "keep-detached" and rejects "save"/"discard"', () => {
+      expectTypeOf<EmbedDetachDirtyPolicy>().toEqualTypeOf<
+        "negotiate-close" | "keep-detached"
+      >();
+
+      expect(resolveEmbedDetachRequest({ embedId: "emb_01" })).toEqual({
+        embedId: "emb_01",
+        dirtyPolicy: "negotiate-close",
+        graceMs: DEFAULT_EMBED_LIMITS_CONFIG.ephemeralCleanupGraceMs,
+      });
+
+      expect(
+        resolveEmbedDetachRequest({
+          embedId: "emb_01",
+          dirtyPolicy: "negotiate-close",
+          graceMs: 0,
+        }),
+      ).toEqual({
+        embedId: "emb_01",
+        dirtyPolicy: "negotiate-close",
+        graceMs: 0,
+      });
+
+      expect(
+        resolveEmbedDetachRequest({
+          embedId: "emb_01",
+          dirtyPolicy: "keep-detached",
+          graceMs: 0,
+        }),
+      ).toEqual({
+        embedId: "emb_01",
+        dirtyPolicy: "keep-detached",
+        graceMs: 0,
+      });
+
+      expect(() =>
+        resolveEmbedDetachRequest({
+          embedId: "emb_01",
+          dirtyPolicy: "save" as unknown as EmbedDetachDirtyPolicy,
+        }),
+      ).toThrow(RangeError);
+      expect(() =>
+        resolveEmbedDetachRequest({
+          embedId: "emb_01",
+          dirtyPolicy: "save" as unknown as EmbedDetachDirtyPolicy,
+        }),
+      ).toThrow(/negotiate-close/);
+
+      expect(() =>
+        resolveEmbedDetachRequest({
+          embedId: "emb_01",
+          dirtyPolicy: "discard" as unknown as EmbedDetachDirtyPolicy,
+        }),
+      ).toThrow(RangeError);
+      expect(() =>
+        resolveEmbedDetachRequest({
+          embedId: "emb_01",
+          dirtyPolicy: "discard" as unknown as EmbedDetachDirtyPolicy,
+        }),
+      ).toThrow(/negotiate-close/);
+
+      expect(() =>
+        resolveEmbedDetachRequest({
+          embedId: "emb_01",
+          dirtyPolicy: "invalid-policy" as unknown as EmbedDetachDirtyPolicy,
+        }),
+      ).toThrow(RangeError);
     });
   },
 );

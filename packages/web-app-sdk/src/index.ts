@@ -5,7 +5,14 @@ import {
   type IncomingMessage,
   type ServerResponse,
 } from "node:http";
-import { getAppContext, type IpabAppContext } from "@ipab/app-sdk";
+import {
+  getAppContext,
+  hasShutdownNegotiation,
+  registerShutdownHandler,
+  type IpabAppContext,
+  type IpabShutdownNegotiationExtension,
+  type ShutdownRequestHandler,
+} from "@ipab/app-sdk";
 import { hostPage } from "./host.js";
 import {
   errorReply,
@@ -22,6 +29,12 @@ import {
   type JsonValue,
 } from "./protocol.js";
 
+export type {
+  ShutdownDecision,
+  ShutdownRequest,
+  ShutdownRequestHandler,
+  ShutdownRequestReason,
+} from "@ipab/app-sdk";
 export type { JsonValue, BackendEvent, JsonLimits } from "./protocol.js";
 export {
   MAX_BYTES,
@@ -170,6 +183,8 @@ export interface RunWebAppOptions {
   handleSignals?: boolean;
   /** Stop admission, flush accepted method replies, then close without cancellation. */
   gracefulSignal?: AbortSignal;
+  /** Optional negotiated shutdown hook; returning `{ accepted: false, reason }` vetoes close. */
+  readonly onShutdownRequest?: ShutdownRequestHandler;
   onListening?: (url: string) => void;
 }
 
@@ -268,27 +283,46 @@ function isIpabAppContext(
   return typeof (context as Partial<IpabAppContext>).get === "function";
 }
 
-function normalizeWebAppContext(
-  context?: WebAppContext | IpabAppContext,
-): WebAppContext {
+function supportsShutdownNegotiation(
+  context: WebAppContext | IpabAppContext,
+): context is IpabAppContext & IpabShutdownNegotiationExtension {
+  const capabilities = (context as { readonly capabilities?: unknown })
+    .capabilities;
+  if (
+    typeof capabilities !== "object" ||
+    capabilities === null ||
+    typeof (capabilities as { readonly has?: unknown }).has !== "function"
+  ) {
+    return false;
+  }
+  return hasShutdownNegotiation(context as IpabAppContext);
+}
+
+function resolveWebAppContext(context?: WebAppContext | IpabAppContext): {
+  readonly context: WebAppContext;
+  readonly rawContext: WebAppContext | IpabAppContext;
+} {
   const resolved: WebAppContext | IpabAppContext = context ?? getAppContext();
   if (isIpabAppContext(resolved)) {
     return {
-      appCid: resolved.appCid,
-      async readFile(rootCid, path, options) {
-        const node = await resolved.get(rootCid, path, options);
-        if (node.type !== "file") {
-          throw new Error(`Expected file at "${path}", got ${node.type}`);
-        }
-        return node.content;
+      rawContext: resolved,
+      context: {
+        appCid: resolved.appCid,
+        async readFile(rootCid, path, options) {
+          const node = await resolved.get(rootCid, path, options);
+          if (node.type !== "file") {
+            throw new Error(`Expected file at "${path}", got ${node.type}`);
+          }
+          return node.content;
+        },
       },
     };
   }
-  return resolved;
+  return { rawContext: resolved, context: resolved };
 }
 
 export async function runWebApp(options: RunWebAppOptions): Promise<void> {
-  const context = normalizeWebAppContext(options.context);
+  const { context, rawContext } = resolveWebAppContext(options.context);
   const root = safePath(options.frontendRoot);
   for (const method of Object.keys(options.handlers)) {
     name(method);
@@ -312,6 +346,8 @@ export async function runWebApp(options: RunWebAppOptions): Promise<void> {
   let host = "";
   let closing = false;
   let draining = false;
+  let drainPromise: Promise<void> | undefined;
+  let unregisterShutdown: (() => void) | undefined;
   const replies = new Set<Promise<void>>();
   let reconnect: ReturnType<typeof setTimeout> | undefined;
   let resolveClosed!: () => void;
@@ -418,7 +454,9 @@ export async function runWebApp(options: RunWebAppOptions): Promise<void> {
     process.removeListener("SIGINT", interrupted);
     process.removeListener("SIGTERM", interrupted);
     options.signal?.removeEventListener("abort", interrupted);
-    options.gracefulSignal?.removeEventListener("abort", drain);
+    options.gracefulSignal?.removeEventListener("abort", onGracefulAbort);
+    unregisterShutdown?.();
+    unregisterShutdown = undefined;
     for (const id of sessions.keys()) drop(id);
     for (const controller of assets) controller.abort();
     server.close((failure) => {
@@ -437,12 +475,18 @@ export async function runWebApp(options: RunWebAppOptions): Promise<void> {
     });
     server.closeAllConnections();
   }
-  function drain() {
-    if (draining || closing) return;
+  function drain(): Promise<void> {
+    if (drainPromise) return drainPromise;
+    if (closing) return closed;
     draining = true;
-    void Promise.all(replies).then(() => {
+    drainPromise = Promise.all(replies).then(() => {
       stop();
+      return closed;
     });
+    return drainPromise;
+  }
+  function onGracefulAbort() {
+    void drain().catch(() => {});
   }
   function interrupted() {
     stop(new DOMException("Web App cancelled", "AbortError"));
@@ -760,8 +804,38 @@ export async function runWebApp(options: RunWebAppOptions): Promise<void> {
     process.on("SIGTERM", interrupted);
   }
   options.signal?.addEventListener("abort", interrupted, { once: true });
-  options.gracefulSignal?.addEventListener("abort", drain, { once: true });
-  if (options.gracefulSignal?.aborted) drain();
+  options.gracefulSignal?.addEventListener("abort", onGracefulAbort, {
+    once: true,
+  });
+  if (supportsShutdownNegotiation(rawContext)) {
+    unregisterShutdown = registerShutdownHandler(
+      rawContext,
+      async (request) => {
+        const customDecision = options.onShutdownRequest
+          ? await options.onShutdownRequest(request)
+          : undefined;
+        if (customDecision && !customDecision.accepted) {
+          return customDecision;
+        }
+        const customFinalize = customDecision?.finalize;
+        const isAborted = () => request.signal.aborted;
+        return {
+          accepted: true,
+          ...(customDecision?.reason !== undefined
+            ? { reason: customDecision.reason }
+            : {}),
+          code: customDecision?.code ?? "CLEAN_CLOSE",
+          finalize: async () => {
+            if (isAborted()) return;
+            await customFinalize?.();
+            if (isAborted()) return;
+            await drain();
+          },
+        };
+      },
+    );
+  }
+  if (options.gracefulSignal?.aborted) onGracefulAbort();
   if (options.signal?.aborted) interrupted();
   else {
     try {

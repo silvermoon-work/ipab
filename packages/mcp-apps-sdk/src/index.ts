@@ -1,3 +1,8 @@
+export type {
+  ShutdownDecision,
+  ShutdownRequest,
+  ShutdownRequestHandler,
+} from "@ipab/app-sdk";
 export {
   createAppAssetReader,
   normalizeAssetPath,

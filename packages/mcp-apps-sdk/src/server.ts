@@ -1,6 +1,7 @@
 import {
   getAppContext,
   IpabAbiError,
+  registerShutdownHandler,
   type OpenChannelOptions,
 } from "@ipab/app-sdk";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
@@ -31,6 +32,10 @@ const DEFAULT_VISIBILITY: readonly McpAppVisibility[] = Object.freeze([
   "model",
   "app",
 ]);
+
+function isAborted(signal: AbortSignal): boolean {
+  return signal.aborted;
+}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
@@ -467,6 +472,13 @@ export async function startMcpApp(
 
   let closePromise: Promise<void> | undefined;
   let unsubChannelClose: (() => void) | undefined;
+  let unsubShutdown: (() => void) | undefined;
+
+  function disposeShutdown(): void {
+    const dispose = unsubShutdown;
+    unsubShutdown = undefined;
+    dispose?.();
+  }
 
   function close(reason?: string): Promise<void> {
     if (closePromise) {
@@ -478,11 +490,12 @@ export async function startMcpApp(
 
     closePromise = (async () => {
       try {
-        await Promise.allSettled([
-          server.close(),
-          channel.closed ? Promise.resolve() : channel.close(reason),
-        ]);
+        await Promise.allSettled([server.close()]);
+        if (!channel.closed) {
+          await Promise.allSettled([channel.close(reason)]);
+        }
       } finally {
+        disposeShutdown();
         resolveClosed();
       }
     })();
@@ -490,9 +503,45 @@ export async function startMcpApp(
     return closePromise;
   }
 
-  unsubChannelClose = channel.onClose(() => {
-    void close();
-  });
+  try {
+    unsubShutdown = registerShutdownHandler(context, async (request) => {
+      let customReason: string | undefined;
+      let customCode: string | undefined;
+      let customFinalize: (() => Promise<void> | void) | undefined;
+
+      if (options.onShutdownRequest) {
+        const decision = await options.onShutdownRequest(request);
+        if (decision !== undefined) {
+          if (!decision.accepted) {
+            return decision;
+          }
+          customReason = decision.reason;
+          customCode = decision.code;
+          customFinalize = decision.finalize;
+        }
+      }
+
+      return {
+        accepted: true,
+        ...(customReason !== undefined ? { reason: customReason } : {}),
+        code: customCode ?? "CLEAN_CLOSE",
+        finalize: async () => {
+          if (isAborted(request.signal)) return;
+          await customFinalize?.();
+          if (isAborted(request.signal)) return;
+          await close("shutdown_negotiation");
+        },
+      };
+    });
+
+    unsubChannelClose = channel.onClose(() => {
+      void close();
+    });
+  } catch (error) {
+    disposeShutdown();
+    await cleanupStartup("startup-failed");
+    throw error;
+  }
 
   if (channel.closed) {
     void close();

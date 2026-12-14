@@ -27,11 +27,12 @@
 #### 8.2 设计结论
 
 1. **最小块读取路径（`readBundleCardPreview`）**：
-   - 存量无预览 Bundle：仅读 **3 个块**（UnixFS 根目录块 + `.bundle.yaml` +
-     `manifest.type`），彻底跳过 `manifest.entry` 读取与 Schema 校验；
-   - 含 `.bundle-preview.yaml` 且带缩略图的 Bundle：仅读 **4 个元数据/首块**（+
-     `.bundle-preview.yaml` + 有界读取缩略图文件验证体积与魔数），单图上限 512
-     KiB。
+   - 存量无 `manifest.preview` 的 Bundle：仅读 **3 个块**（UnixFS 根目录块 +
+     `.bundle.yaml` + `manifest.type`），彻底跳过 `manifest.entry`
+     读取、Schema 校验及预览文件探测；
+   - 已在 `.bundle.yaml` 声明 `preview` 且带缩略图的 Bundle：仅读
+     **4 个元数据/首块**（+ `manifest.preview`
+     指向文件 + 有界读取缩略图文件验证体积与魔数），单图上限 512 KiB。
 2. **批量并发与 CID 去重**：
    - `readBundleCardPreviews(rootCids, { concurrency = 8 })`
      对同一批次内的重复 canonical CID
@@ -112,17 +113,21 @@
 
 1. **未感知预览元数据的存量 App**：
    - 其 `BundleCodec.save()` 仅输出入口文件（如 `note.json`）补丁；
-   - `deriveBundle` 自动保留既有 `.bundle-preview.yaml`
-     与静态缩略图，不会破坏保存流程或误删原有封面。
+   - `deriveBundle` 自动保留既有 `.bundle.yaml`（含 `preview`
+     字段）、`manifest.preview`
+     文件与静态缩略图，不会破坏保存流程或误删原有封面。
 2. **支持预览的 App**：
-   - 调用 `@ipab/open-sdk` 新增的
-     `createCardPreviewPatch(preview, thumbnailBytes)`
-     生成标准补丁并随入口文件一并返回；
+   - 当原 Bundle 已有 `manifest.preview` 时，调用
+     `createCardPreviewPatch(preview, thumbnailBytes, { previewPath: bundle.manifest.preview })`
+     生成标准补丁随入口文件一并返回；
+   - 当原 Bundle 尚无 `manifest.preview` 字段、App 希望首次新增预览时，通过
+     `OpenSavePatch` 携带 `previewPath`（默认
+     `.bundle-preview.yaml`），由 Host 侧 `deriveBundle` 在完整保留原有
+     `title`/`description`/`entry`/`type` 的前提下安全写入
+     `manifest.preview`（仍严禁 Codec 直接修改 `.bundle.yaml`）；
    - **推荐固定缩略图路径约定**（如 `preview/thumbnail.webp` 或
-     `preview/thumbnail.png`）：由于当前
-     `OpenFilePatch`
-     为覆盖写入语义（不支持文件删除），使用稳定路径可确保每次保存原地替换旧缩略图，不在
-     Bundle 中残留孤儿历史图片文件。
+     `preview/thumbnail.png`）：由于当前 `OpenFilePatch`
+     为覆盖写入语义（不支持文件删除），使用稳定路径可确保每次保存原地替换旧缩略图，不在 Bundle 中残留孤儿历史图片文件。
 3. **保存期强守卫**：
    - 若 App 产出的 `.bundle-preview.yaml` 或缩略图违规（如误写 `.svg`、超过 512
      KiB、路径越界），`createCardPreviewPatch` 在客户端前置报错，同时

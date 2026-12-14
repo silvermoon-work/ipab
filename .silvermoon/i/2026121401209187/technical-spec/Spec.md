@@ -14,9 +14,9 @@
 
 ```text
 Artifact Bundle (UnixFS 不可变快照, rootCid)
-├── .bundle.yaml              # 既有实例描述：title, description, entry, type（不改动）
+├── .bundle.yaml              # 实例描述：title, description, entry, type, [新增可选] preview
 ├── .bundle-type.yaml         # 既有纯类型定义：contentType, schema → TID（绝不改动）
-├── .bundle-preview.yaml      # [新增可选] 声明式卡片预览元数据（≤16 KiB, 纯数据 YAML）
+├── .bundle-preview.yaml      # [新增可选] 由 manifest.preview 引用的卡片预览元数据（≤16 KiB, 纯数据 YAML）
 ├── <entry>                   # 入口内容（批量读卡时默认不读取、不校验 entry）
 └── preview/cover.webp        # [新增可选] 静态光栅缩略图（PNG/JPEG/WebP/AVIF, ≤512 KiB）
 
@@ -45,18 +45,18 @@ Artifact Bundle (UnixFS 不可变快照, rootCid)
 
 1. **纯数据零代码执行**：协议层与渲染层绝不接受或执行 JS、WASM、HTML、CSS、SVG
    脚本或外部远程 URL / `data:` URI；缩略图仅允许本地 Bundle 内静态光栅图像。
-2. **存量 100% 向前/向后兼容且 TID 不变**：`.bundle.yaml` 与 `.bundle-type.yaml`
-   既有字段与校验规则保持不变，既有 TID（`schemaKey`）计算不发生任何变化；未提供
-   `.bundle-preview.yaml`
-   的存量 Bundle 与不认识预览元数据的旧版 IPAB 读取器均可无缝互操作。
+2. **存量 100% 向后兼容且 TID 不变**：`.bundle.yaml` 的 `preview`
+   为严格可选字段（存量
+   Bundle 省略即可，CID 与校验结果零变化）；`.bundle-type.yaml` 绝不改动，既有
+   TID（`schemaKey`）计算 100% 保持不变。
 3. **构建期严格拒绝、运行期优雅降级**：打包与 App 保存时对非法
-   `.bundle-preview.yaml`
-   或非法缩略图 fail-closed 报错；只读列表渲染与卡片提取对异常元数据或损坏缩略图安全回退至
+   `manifest.preview`
+   指向文件或非法缩略图 fail-closed 报错；只读列表渲染与卡片提取对异常元数据或损坏缩略图安全回退至
    `.bundle.yaml` 基础信息，永不拖垮容器视图。
 4. **缩略图 HTTP 交付零路径注入面**：Daemon 缩略图端点仅接受
-   `<bundleCid>`，由服务端自行解析
-   `.bundle-preview.yaml`
-   并校验魔数与上限后返回图片字节，外部调用方无法构造任意文件路径读取
+   `<bundleCid>`，由服务端自行沿
+   `.bundle.yaml` 的 `preview`
+   指针解析预览文件并校验魔数与上限后返回图片字节，外部调用方无法构造任意文件路径读取
    Bundle 内其他内容。
 
 ---
@@ -67,36 +67,54 @@ Artifact Bundle (UnixFS 不可变快照, rootCid)
 
 #### 1.1 结论摘要
 
-**选定独立可选控制文件 `.bundle-preview.yaml`（位于 Bundle 根目录）**，不向
-`.bundle.yaml` 追加新字段。
+**选定与 `type: .bundle-type.yaml` 完全对称的显式引用模型**：在 `.bundle.yaml`
+新增可选路径引用字段 `preview`（安全相对路径，默认惯例指向
+`.bundle-preview.yaml`），预览字段正文独立承载于该 YAML 文件中。
+
+```yaml
+# .bundle.yaml
+title: Project Plan
+description: Q2 milestone plan
+entry: plan.json
+type: .bundle-type.yaml
+preview: .bundle-preview.yaml # 可选；通常为 .bundle-preview.yaml，存量 Bundle 省略
+```
 
 #### 1.2 方案对比与代码证据
 
-| 对比维度                 | 方案 A：扩展 `.bundle.yaml` 可选字段                                                                                                                                    | 方案 B（选定）：独立可选文件 `.bundle-preview.yaml`                                                                                        |
-| ------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------ |
-| **旧版读取器向前兼容**   | **破坏**：`packages/bundle/src/parsing.ts:340-374` 中 `normalizeBundleManifest` 严格拒绝任何未知键（`MANIFEST_INVALID`），旧版 CLI/SDK 打开带预览的新 Bundle 会直接报错 | **100% 兼容**：旧版读取器视附加文件为不透明资源（`wiki/artifact-bundle.md`），无视 `.bundle-preview.yaml` 正常打开与校验                   |
-| **存量 Bundle 向后兼容** | 兼容，但 `.bundle.yaml` 职责膨胀                                                                                                                                        | **100% 兼容**：缺省即回退至 `.bundle.yaml`                                                                                                 |
-| **TID 不变量**           | 不影响 `.bundle-type.yaml`                                                                                                                                              | 不影响 `.bundle-type.yaml`，TID 100% 不变                                                                                                  |
-| **Open App 运行期保存**  | **冲突**：`packages/open-sdk/src/session.ts:440-491` 严禁 Codec 补丁修改 `.bundle.yaml`，若放进 `.bundle.yaml` 则 App 无法安全更新自身预览/缩略图                       | **天然契合**：继续严密保护 `.bundle.yaml` 与 `manifest.type`，同时允许 Codec 通过 `OpenFilePatch` 原子写入 `.bundle-preview.yaml` 与缩略图 |
-| **浅层读取开销**         | 无额外块读取                                                                                                                                                            | 根目录链接表无该文件时 **0 次额外块读取**；存在时仅多读 1 个 ≤16 KiB YAML 块                                                               |
+| 对比维度                    | 方案 A：在 `.bundle.yaml` 内联全部预览字段 | 方案 B：隐式根目录 `.bundle-preview.yaml`（不改 `.bundle.yaml`） | 方案 C（选定）：`.bundle.yaml` 可选 `preview` 路径引用 → `.bundle-preview.yaml`                                                                      |
+| --------------------------- | ------------------------------------------ | ---------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **与 IPAB 协议对称性**      | `.bundle.yaml` 职责膨胀，混入展示细节      | 引入“隐式魔法文件名”例外，与 `entry`/`type` 显式索引风格不一致   | **完全一致**：打包进产物的全部运行时协议组件（`entry`、`type`、可选 `preview`）均由 `.bundle.yaml` 显式索引（`.bundle-ignore` 为构建期文件不进产物） |
+| **存量 Bundle 兼容 & TID**  | 兼容，TID 不变                             | 兼容，TID 不变                                                   | **100% 兼容，TID 不变**：存量 Bundle 省略 `preview`，CID 与既有校验零变化                                                                            |
+| **浅层读取探测开销**        | 无额外块读取                               | 存量 Bundle 需额外检查根目录是否存在 `.bundle-preview.yaml`      | **存量 0 探测开销**：读 `.bundle.yaml` 发现无 `preview` 字段即直接返回回退卡片                                                                       |
+| **Open App 运行期更新**     | 每次更新缩略图都要改 `.bundle.yaml`        | 直接补丁 `.bundle-preview.yaml`                                  | 已有 `manifest.preview` 时直接补丁目标文件；首次新增时由 Host `deriveBundle` 受控写入 `manifest.preview`（仍禁止 Codec 任意改 `.bundle.yaml`）       |
+| **GA 前旧版 `rc.*` 二进制** | 旧版报未知键 `MANIFEST_INVALID`            | 旧版忽略 `.bundle-preview.yaml`                                  | 旧版 `rc.*` 打开**带 `preview` 键的新 Bundle** 会报未知键（IPAB 尚处 GA 前 `rc` 阶段，升版即可；优先换取长期清晰的协议一致性）                       |
 
-#### 1.3 控制路径与内部隐藏文件规则更新
+#### 1.3 `.bundle.yaml` 校验与控制路径规则更新
 
-1. **`packages/bundle/src/parsing.ts`（`normalizeBundleManifest`）**：
-   - 将 `.bundle-preview.yaml` 纳入保留控制路径冲突检查集合（与
-     `.bundle.yaml`、`.bundle-ignore`
-     并列，大小写折叠后校验相等与父子前缀重叠），禁止 `manifest.entry` 或
-     `manifest.type`
-     指向 `.bundle-preview.yaml`。
-   - `.bundle.yaml` 本身的允许键集合保持 `title`、`description`、`entry`、`type`
-     不变。
-2. **`apps/cli/src/system-console-fs.ts`（`BUNDLE_INTERNAL_HIDDEN_FILES`）**：
-   - 将 `".bundle-preview.yaml"` 加入 `BUNDLE_INTERNAL_HIDDEN_FILES`（与
-     `.bundle.yaml`、`.bundle-type.yaml`
-     一致），浏览 Bundle 内部文件树时自动隐藏内部控制文件。
-3. **`wiki/artifact-bundle.md`**：
-   - 新增「可选声明式卡片预览元数据（`.bundle-preview.yaml`）」小节，明确其不属于
-     `.bundle-type.yaml`（不影响 TID）、可选且向后兼容。
+1. **`packages/bundle/src/types.ts`（`BundleManifest`）**：
+   - 新增可选字段 `readonly preview?: string;`。
+2. **`packages/bundle/src/parsing.ts`（`normalizeBundleManifest`）**：
+   - 允许键集合从 `{title, description, entry, type}` 扩展为
+     `{title, description, entry, type, preview}`，**继续严格拒绝任何其他未知键**；
+   - 当提供 `preview` 时：必须为 `string`（拒绝 `null` / `undefined`
+     / 非字符串），经
+     `safePath(preview)` 校验；
+   - 保留控制路径与互斥冲突检查集合扩展为
+     `[entry, type, preview(若存在), ".bundle.yaml", ".bundle-ignore"]`（大小写折叠后拒绝相等或父子路径重叠），防止
+     `preview` 与 `entry`、`type`、`.bundle.yaml`、`.bundle-ignore` 冲突；
+   - 未提供 `preview` 时，归一化结果不含 `preview` 属性，与存量 `BundleManifest`
+     结构完全一致。
+3. **`apps/cli/src/system-console-fs.ts`（`BUNDLE_INTERNAL_HIDDEN_FILES`）**：
+   - 将默认惯例文件名 `".bundle-preview.yaml"` 加入
+     `BUNDLE_INTERNAL_HIDDEN_FILES`，并在浏览
+     Bundle 内部目录时一并隐藏当前 Bundle `manifest.type` 与 `manifest.preview`
+     对应的内部控制文件。
+4. **`wiki/artifact-bundle.md`**：
+   - 在「实例描述文件（`.bundle.yaml`）」补充可选 `preview`
+     字段说明，并新增「可选声明式卡片预览文件（通常为
+     `.bundle-preview.yaml`）」小节，明确其不属于
+     `.bundle-type.yaml`（不影响 TID）、可选且向后兼容存量 Bundle。
 
 ---
 
@@ -148,7 +166,7 @@ thumbnail:
 ```
 
 ```ts
-export const PREVIEW_MANIFEST_PATH = ".bundle-preview.yaml" as const;
+export const DEFAULT_PREVIEW_MANIFEST_PATH = ".bundle-preview.yaml" as const;
 
 export type BundleCardLayout = "compact" | "large";
 
@@ -170,6 +188,7 @@ export interface BundlePreviewMetadata {
 }
 
 export type CardPreviewDegradedReason =
+  | "PREVIEW_MANIFEST_MISSING"
   | "PREVIEW_MANIFEST_INVALID"
   | "PREVIEW_MANIFEST_TOO_LARGE"
   | "PREVIEW_UNAVAILABLE"
@@ -237,8 +256,8 @@ export interface BundleCardPreview {
 2. **禁止任何隐藏点路径段**：路径按 `/` 切分后的任一段不得以 `.` 开头（即拒绝
    `.bundle.yaml`、`.bundle-type.yaml`、`.bundle-preview.yaml`、`.bundle-ignore`、`.env`、`assets/.secret.png`
    等全部隐藏/控制文件）。
-3. **禁止与类型文件冲突**：路径（大小写折叠后）不得等于 `manifest.type`
-   或与之形成父子目录重叠。
+3. **禁止与类型文件及预览元数据文件冲突**：路径（大小写折叠后）不得等于
+   `manifest.type` 或 `manifest.preview`（若有），也不得与它们形成父子目录重叠。
 4. **允许复用图片类
    `manifest.entry`**：若某个 Artifact 本身就是一张符合白名单且 ≤512 KiB
    的静态图片（例如 `entry: diagram.png`、`contentType: image/png`），允许
@@ -269,10 +288,11 @@ MiB）。为满足高密度列表单屏数十～上百张卡片的性能目标�
    - 验证根 CID 为 UnixFS 目录，读取 `.bundle.yaml`（`parseBundleManifest`）与
      `manifest.type`（`parseBundleType` + `encodeSchema` 得真实 `schemaCid` /
      `contentType`）；
-   - 探测根目录是否存在 `.bundle-preview.yaml`：
-     - 不存在：直接返回
-       `source: "manifest-fallback"`（**仅 3 次浅层块读取**，跳过 `entry`）；
-     - 存在：解析校验 `.bundle-preview.yaml`（≤16 KiB）；若声明
+   - 检查 `manifest.preview`：
+     - 未声明：直接返回
+       `source: "manifest-fallback"`（**仅 3 次浅层块读取，零额外目录探测，完全跳过
+       `entry`**）；
+     - 已声明：读取并解析 `manifest.preview` 指向的 YAML 文件（≤16 KiB）；若声明
        `thumbnail`，有界读取缩略图字节（≤`previewThumbnailBytes`）并校验路径、尺寸、扩展名与魔数；
    - 支持 `mode: "graceful" | "strict"`（默认 `"graceful"`
      用于运行期渲染，`"strict"` 用于构建期/校验期）。
@@ -280,9 +300,10 @@ MiB）。为满足高密度列表单屏数十～上百张卡片的性能目标�
    - 批量提取接口，内置 **CID 去重**、**有界并发**（默认
      `concurrency: 8`）、保持输入顺序及单条目错误隔离（单条缺块/损坏不影响同批其余卡片）。
 3. **`readBundleThumbnail(rootCid, options)`**：
-   - 按 `rootCid` 读取并严格校验 `.bundle-preview.yaml` 指定的静态缩略图，返回
+   - 按 `rootCid` 读取 `.bundle.yaml` → `manifest.preview`
+     → 严格校验所声明的静态缩略图，返回
      `{ bytes: Uint8Array, mimeType: SafeThumbnailMimeType, path: string, alt: string, width: number | null, height: number | null }`
-     或在无缩略图/校验失败时抛出结构化 `ContentBundleError`（供 Daemon
+     或在未声明/无缩略图/校验失败时抛出结构化 `ContentBundleError`（供 Daemon
      HTTP 端点 fail-closed 映射状态码）。
 
 #### 4.2 Daemon 专用只读缩略图交付端点（不复用运行态 `/ui/r/`）
@@ -360,25 +381,26 @@ Session。因此新增独立的只读缩略图交付模块
 
 ### 问题 5：存量回退与异常安全降级语义
 
-| 场景                                                                           | 构建期 / `openBundle` 严格校验 / `OpenSession.save` | 运行期只读提取 `readBundleCardPreview`（`graceful`）                                                                           | HTTP 端点 `GET /ui/preview/thumbnail/<cid>` |
-| ------------------------------------------------------------------------------ | --------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------- |
-| 存量 Bundle 无 `.bundle-preview.yaml`                                          | **通过**（100% 兼容）                               | 回退 `.bundle.yaml`：`source: "manifest-fallback"`, `thumbnail: null`, `layout: "compact"`, `degradedReason: null`             | `404`（无缩略图，`no-store`）               |
-| `.bundle-preview.yaml` 语法错误 / 未知键 / 非法类型 / 仅填 `width` 缺 `height` | **拒绝**（`MANIFEST_INVALID`）                      | 回退 `.bundle.yaml`：`source: "manifest-fallback"`, `thumbnail: null`, `degradedReason: "PREVIEW_MANIFEST_INVALID"`            | `404`                                       |
-| `.bundle-preview.yaml` 超过 16 KiB                                             | **拒绝**（`LIMIT_EXCEEDED`）                        | 回退 `.bundle.yaml`：`degradedReason: "PREVIEW_MANIFEST_TOO_LARGE"`                                                            | `413`                                       |
-| `thumbnail.path` 含 `..` / 绝对路径 / 隐藏点文件 / 冲突 `manifest.type`        | **拒绝**（`PATH_INVALID`）                          | 保留有效 `title`/`description`，丢弃缩略图：`thumbnail: null`, `layout: "compact"`, `degradedReason: "THUMBNAIL_PATH_INVALID"` | `404`                                       |
-| `thumbnail.path` 目标文件不存在                                                | **拒绝**（`REFERENCE_INVALID`）                     | 保留文本，`thumbnail: null`, `degradedReason: "THUMBNAIL_MISSING"`                                                             | `404`                                       |
-| 缩略图后缀非白名单（如 `.svg` / `.html` / `.gif`）                             | **拒绝**（`CONTENT_INVALID`）                       | 保留文本，`thumbnail: null`, `degradedReason: "THUMBNAIL_MIME_UNSUPPORTED"`                                                    | `415`                                       |
-| 缩略图魔数与后缀不符或含脚本伪装（如 `.png` 实为 HTML/SVG）                    | **拒绝**（`CONTENT_INVALID`）                       | 保留文本，`thumbnail: null`, `degradedReason: "THUMBNAIL_MAGIC_MISMATCH"`                                                      | `415`                                       |
-| 缩略图 0 字节或超过 512 KiB                                                    | **拒绝**（`CONTENT_INVALID` / `LIMIT_EXCEEDED`）    | 保留文本，`thumbnail: null`, `degradedReason: "THUMBNAIL_EMPTY"` / `"THUMBNAIL_TOO_LARGE"`                                     | `413` / `404`                               |
-| 离线缺少 `.bundle-preview.yaml` 或缩略图块（但 `.bundle.yaml` 可读）           | **拒绝**（`CONTENT_UNAVAILABLE`）                   | 保留可用文本，`thumbnail: null`, `degradedReason: "PREVIEW_UNAVAILABLE"` / `"THUMBNAIL_UNAVAILABLE"`                           | `503`（`no-store`）                         |
+| 场景                                                                                          | 构建期 / `openBundle` 严格校验 / `OpenSession.save` | 运行期只读提取 `readBundleCardPreview`（`graceful`）                                                                           | HTTP 端点 `GET /ui/preview/thumbnail/<cid>` |
+| --------------------------------------------------------------------------------------------- | --------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------- |
+| 存量 Bundle 未在 `.bundle.yaml` 声明 `preview`                                                | **通过**（100% 兼容）                               | 回退 `.bundle.yaml`：`source: "manifest-fallback"`, `thumbnail: null`, `layout: "compact"`, `degradedReason: null`             | `404`（无缩略图，`no-store`）               |
+| `manifest.preview` 指向的文件不存在                                                           | **拒绝**（`REFERENCE_INVALID`）                     | 回退 `.bundle.yaml`：`source: "manifest-fallback"`, `thumbnail: null`, `degradedReason: "PREVIEW_MANIFEST_MISSING"`            | `404`                                       |
+| 预览 YAML 语法错误 / 未知键 / 非法类型 / 仅填 `width` 缺 `height`                             | **拒绝**（`MANIFEST_INVALID`）                      | 回退 `.bundle.yaml`：`source: "manifest-fallback"`, `thumbnail: null`, `degradedReason: "PREVIEW_MANIFEST_INVALID"`            | `404`                                       |
+| 预览 YAML 超过 16 KiB                                                                         | **拒绝**（`LIMIT_EXCEEDED`）                        | 回退 `.bundle.yaml`：`degradedReason: "PREVIEW_MANIFEST_TOO_LARGE"`                                                            | `413`                                       |
+| `thumbnail.path` 含 `..` / 绝对路径 / 隐藏点文件 / 冲突 `manifest.type` 或 `manifest.preview` | **拒绝**（`PATH_INVALID`）                          | 保留有效 `title`/`description`，丢弃缩略图：`thumbnail: null`, `layout: "compact"`, `degradedReason: "THUMBNAIL_PATH_INVALID"` | `404`                                       |
+| `thumbnail.path` 目标文件不存在                                                               | **拒绝**（`REFERENCE_INVALID`）                     | 保留文本，`thumbnail: null`, `degradedReason: "THUMBNAIL_MISSING"`                                                             | `404`                                       |
+| 缩略图后缀非白名单（如 `.svg` / `.html` / `.gif`）                                            | **拒绝**（`CONTENT_INVALID`）                       | 保留文本，`thumbnail: null`, `degradedReason: "THUMBNAIL_MIME_UNSUPPORTED"`                                                    | `415`                                       |
+| 缩略图魔数与后缀不符或含脚本伪装（如 `.png` 实为 HTML/SVG）                                   | **拒绝**（`CONTENT_INVALID`）                       | 保留文本，`thumbnail: null`, `degradedReason: "THUMBNAIL_MAGIC_MISMATCH"`                                                      | `415`                                       |
+| 缩略图 0 字节或超过 512 KiB                                                                   | **拒绝**（`CONTENT_INVALID` / `LIMIT_EXCEEDED`）    | 保留文本，`thumbnail: null`, `degradedReason: "THUMBNAIL_EMPTY"` / `"THUMBNAIL_TOO_LARGE"`                                     | `413` / `404`                               |
+| 离线缺少 `manifest.preview` 或缩略图块（但 `.bundle.yaml` 可读）                              | **拒绝**（`CONTENT_UNAVAILABLE`）                   | 保留可用文本，`thumbnail: null`, `degradedReason: "PREVIEW_UNAVAILABLE"` / `"THUMBNAIL_UNAVAILABLE"`                           | `503`（`no-store`）                         |
 
-> 关键点：在 `openBundle(..., { shallow: true })`
-> 默认路径下，若仅校验既有 Bundle 结构，是否校验 `.bundle-preview.yaml`？
+> 关键点：在 `openBundle` 默认路径下如何校验 `manifest.preview`？
 >
 > - **完整校验（`openBundle` 非 shallow 模式与
->   `validateContentBundle`、`encodeBundleCar`、`deriveBundle`）**：当根目录存在
->   `.bundle-preview.yaml` 时自动执行严格预览与缩略图校验，并挂载
->   `bundle.preview: BundlePreviewMetadata | null`；不存在时为
+>   `validateContentBundle`、`encodeBundleCar`、`deriveBundle`）**：当
+>   `.bundle.yaml` 声明了 `preview`
+>   时，必须存在对应文件并自动执行严格预览与缩略图校验，挂载
+>   `bundle.preview: BundlePreviewMetadata | null`；未声明 `preview` 时为
 >   `null`，对存量 Bundle 零影响。
 > - **`shallow: true` 模式**：`openBundle` 保持轻量不强制读取缩略图大块，由专用
 >   `readBundleCardPreview` 承担卡片预览读取与优雅降级。
@@ -447,24 +469,25 @@ export interface FileExplorerViewProps {
 1. **`@ipab/bundle-builder` 辅助 API**：
    - 导出
      `encodePreviewManifest(preview: BundlePreviewMetadata): Uint8Array`：先用
-     `@ipab/bundle`
-     的 `normalizeBundlePreview` 严格校验结构与路径，再序列化为规范 UTF-8
-     YAML（单文档、LF 结尾），供编程式构建直接写入 `memoryTree` / `fileTree`。
+     `@ipab/bundle` 的 `normalizeBundlePreview`
+     严格校验结构与路径，再序列化为规范
+     UTF-8 YAML（单文档、LF 结尾），供编程式构建直接写入 `memoryTree` /
+     `fileTree`。
    - 导出
-     `withBundleCardPreview(tree: ReadonlyFileTree, preview: BundlePreviewMetadata, thumbnailBytes?: Uint8Array): ReadonlyFileTree`：不可变包装辅助函数，向输入树注入
-     `.bundle-preview.yaml`（及可选缩略图字节），并检查是否与已有保留路径冲突。
+     `withBundleCardPreview(tree: ReadonlyFileTree, preview: BundlePreviewMetadata, thumbnailBytes?: Uint8Array, options?: { previewPath?: string }): ReadonlyFileTree`：不可变包装辅助函数，向输入树写入预览文件（默认
+     `DEFAULT_PREVIEW_MANIFEST_PATH = ".bundle-preview.yaml"`）及可选缩略图字节，并同步更新
+     `.bundle.yaml` 中的 `preview` 引用字段（完整保留既有
+     `title`/`description`/`entry`/`type`）。
    - `encodeBundleCar` 内部调用 `openBundle`（非 shallow 模式），自动对
-     `.bundle-preview.yaml`
-     与所引用缩略图执行严格校验；违规（路径穿越、SVG、魔数伪装、超 512
+     `manifest.preview`
+     与所引用缩略图执行严格校验；违规（路径穿越、文件缺失、SVG、魔数伪装、超 512
      KiB 等）直接中止打包并抛出 `ContentBundleError`。
 2. **CLI `apps/cli/src/authoring.ts`（`selectedTree` 与 `buildBundle`）**：
-   - 当源目录存在 `.bundle-preview.yaml` 时：
-     - 解析其声明的 `thumbnail.path`（若存在），在 `selectedTree` 中禁止
-       `.bundle-ignore`
-       误排除 `.bundle-preview.yaml` 或 `thumbnail.path`（与
-       `.bundle.yaml`、`manifest.entry`、`manifest.type`
-       保护策略一致）；
-     - 在 `buildBundle` 中禁止 `--output` 覆盖 `.bundle-preview.yaml` 或
+   - 解析 `.bundle.yaml` 后，若声明了 `manifest.preview`：
+     - 解析其引用的 `thumbnail.path`（若存在），在 `selectedTree` 中禁止
+       `.bundle-ignore` 误排除 `manifest.preview` 或 `thumbnail.path`（与
+       `.bundle.yaml`、`manifest.entry`、`manifest.type` 保护策略完全一致）；
+     - 在 `buildBundle` 中禁止 `--output` 覆盖 `manifest.preview` 或
        `thumbnail.path`（即使指定 `--replace`）。
 
 #### 7.2 `@ipab/open-sdk`（`OpenSession.save` 与 `deriveBundle`）
@@ -474,37 +497,47 @@ export interface FileExplorerViewProps {
    export function createCardPreviewPatch(
      preview: BundlePreviewMetadata,
      thumbnailBytes?: Uint8Array,
+     options?: { readonly previewPath?: string },
    ): OpenFilePatch;
    ```
    - 校验 `preview`（若传 `thumbnailBytes` 同时校验存在
      `preview.thumbnail.path`、字节非空且魔数/后缀匹配允许的静态图片 MIME 白名单与 512
-     KiB 上限），返回可直接合并进 `BundleCodec.save()` 返回值的
-     `OpenFilePatch`（包含 `.bundle-preview.yaml` 及可选
-     `[preview.thumbnail.path]: thumbnailBytes`）。
-2. **`OpenSession.save` 与 `deriveBundle` 兼容闭环**：
+     KiB 上限），返回目标路径为
+     `options?.previewPath ?? DEFAULT_PREVIEW_MANIFEST_PATH` 及可选
+     `[preview.thumbnail.path]: thumbnailBytes` 的 `OpenFilePatch`。
+2. **`OpenSession.save` 与 `deriveBundle` 双场景兼容闭环**：
    - 核查 `packages/open-sdk/src/session.ts:440-491` 与
      `apps/cli/src/space.ts:150-216`：
-     - `.bundle.yaml` 与 `manifest.type` 继续严格禁止被 Codec 补丁改写；
-     - `.bundle-preview.yaml` 与普通缩略图路径允许通过 `OpenFilePatch`
-       原子写入；
-     - `deriveBundle` 派生新 Bundle 后自动执行 `openBundle` 完整校验并验证
-       `schemaKey`（TID）不变，天然保障 App 保存产出的一切预览元数据与缩略图均符合安全边界。
+     - **继续严格禁止 Codec 直接写 `.bundle.yaml` 与
+       `manifest.type`**，彻底杜绝 Codec 意外篡改 `entry`/`type` 或破坏 TID；
+     - **场景 A（原 Bundle 已在 `.bundle.yaml` 声明 `preview`）**：Codec 通过
+       `createCardPreviewPatch(preview, thumbnailBytes, { previewPath: ctx.bundle.manifest.preview })`
+       直接覆盖更新预览文件与缩略图，零 `.bundle.yaml` 变更；
+     - **场景 B（存量 Bundle 原无 `preview` 字段、App 保存时首次附带预览）**：在
+       `OpenSession` / `OpenStorage.save` / `deriveBundle` 扩展可选受控参数
+       `previewPath?: string`（同时允许 `BundleCodec.save` 返回 `OpenFilePatch`
+       或 `{ files: OpenFilePatch; previewPath?: string }`），由 Host 侧
+       `deriveBundle` 在保留原始 `title`/`description`/`entry`/`type`
+       不变的前提下安全写入 `manifest.preview = previewPath` 并与 `files`
+       原子提交；
+     - 派生结束后 `deriveBundle` 自动执行 `openBundle` 完整校验并验证
+       `schemaKey`（TID）不变，保障 App 保存产出的一切预览元数据与缩略图均满足安全边界。
 
 ---
 
 ## 实现文件改动清单（供 `implementation` 阶段对齐）
 
-| 模块 / 文件                                                                                                           | 改动摘要                                                                                                                                                                                                                                                                                                                             |
-| --------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `packages/bundle/src/types.ts`                                                                                        | 新增 `BundleCardLayout`、`SafeThumbnailMimeType`、`BundlePreviewThumbnail`、`BundlePreviewMetadata`、`ResolvedBundleThumbnail`、`BundleCardPreview`、`CardPreviewDegradedReason`；在 `BundleLimits` 新增 `previewManifestBytes`（16 KiB）与 `previewThumbnailBytes`（512 KiB）；`ContentBundle` 新增 `preview: BundlePreviewMetadata | null` |
-| `packages/bundle/src/preview.ts`（新增）                                                                              | 实现 `PREVIEW_MANIFEST_PATH`、`ALLOWED_THUMBNAIL_MIME_TYPES`、`validateBundleThumbnailPath`、`detectSafeThumbnailMime`、`parseBundlePreview`、`normalizeBundlePreview`、`readBundleCardPreview`、`readBundleCardPreviews`、`readBundleThumbnail`                                                                                     |
-| `packages/bundle/src/parsing.ts`、`bundle.ts`、`index.ts`                                                             | `normalizeBundleManifest` 将 `.bundle-preview.yaml` 加入控制路径冲突检查；`openBundle` 非 shallow 模式严格校验可选 `.bundle-preview.yaml` 及缩略图；更新导出                                                                                                                                                                         |
-| `packages/bundle-builder/src/preview.ts`（新增）与 `index.ts`                                                         | 导出 `encodePreviewManifest` 与 `withBundleCardPreview` 辅助函数                                                                                                                                                                                                                                                                     |
-| `packages/open-sdk/src/preview.ts`（新增）与 `index.ts`                                                               | 导出 `createCardPreviewPatch` 供 App Codec 在 `save()` 时原子附带卡片元数据与静态缩略图                                                                                                                                                                                                                                              |
-| `apps/cli/src/authoring.ts`                                                                                           | `selectedTree` / `buildBundle` 保护 `.bundle-preview.yaml` 及引用的 `thumbnail.path` 不被 `.bundle-ignore` 误过滤或被 `--output` 覆盖                                                                                                                                                                                                |
-| `apps/cli/src/daemon-preview-assets.ts`（新增）                                                                       | 实现 `PreviewThumbnailRegistry`（会话/LRU 作用域授权）与 `GET\|HEAD\|OPTIONS /ui/preview/thumbnail/<bundleCid>` 安全缩略图端点                                                                                                                                                                                                       |
-| `apps/cli/src/daemon-static-assets.ts`                                                                                | `buildStaticAssetCsp` 的 `img-src` 精准放行 `${origin}/ui/preview/thumbnail/`                                                                                                                                                                                                                                                        |
-| `apps/cli/src/daemon.ts`、`daemon-api.ts`、`daemon-mcp.ts`                                                            | 挂载 `/ui/preview/thumbnail/<bundleCid>`、新增 `POST /v1/bundles/card-previews` 批量接口、在 `fs_stat`/`fs_get` 附带可选 `cardPreview`                                                                                                                                                                                               |
-| `apps/cli/src/system-console-fs.ts`                                                                                   | `.bundle-preview.yaml` 加入 `BUNDLE_INTERNAL_HIDDEN_FILES`；`inspectConsoleFsEntry` 用 `readBundleCardPreview` 提取并缓存 `cardPreview` 且注册授权缩略图 CID                                                                                                                                                                         |
-| `bundles/system-console/src/shared/model.ts`、`ArtifactCard.tsx`（新增）、`FileExplorerView.tsx`、`FileInspector.tsx` | 扩展 `ConsoleFsEntry.cardPreview`，实现纯声明式 `<ArtifactCard>`、列表/卡片网格切换、双击触发 `onOpenEmbeddedBundle` 回调及 Inspector 缩略图展示                                                                                                                                                                                     |
-| `wiki/artifact-bundle.md`                                                                                             | 文档化可选 `.bundle-preview.yaml` 规范、字段模型、安全边界与 TID 不变量                                                                                                                                                                                                                                                              |
+| 模块 / 文件                                                                                                           | 改动摘要                                                                                                                                                                                                                                                                                                                                                                        |
+| --------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `packages/bundle/src/types.ts`                                                                                        | `BundleManifest` 新增可选 `preview?: string`；新增 `BundleCardLayout`、`SafeThumbnailMimeType`、`BundlePreviewThumbnail`、`BundlePreviewMetadata`、`ResolvedBundleThumbnail`、`BundleCardPreview`、`CardPreviewDegradedReason`；`BundleLimits` 新增 `previewManifestBytes`（16 KiB）与 `previewThumbnailBytes`（512 KiB）；`ContentBundle` 新增 `preview: BundlePreviewMetadata | null` |
+| `packages/bundle/src/preview.ts`（新增）                                                                              | 实现 `DEFAULT_PREVIEW_MANIFEST_PATH`、`ALLOWED_THUMBNAIL_MIME_TYPES`、`validateBundleThumbnailPath`、`detectSafeThumbnailMime`、`parseBundlePreview`、`normalizeBundlePreview`、`readBundleCardPreview`、`readBundleCardPreviews`、`readBundleThumbnail`                                                                                                                        |
+| `packages/bundle/src/parsing.ts`、`bundle.ts`、`index.ts`                                                             | `normalizeBundleManifest` 支持可选 `preview` 字段并纳入控制路径与 `entry`/`type` 互斥冲突检查；`openBundle` 非 shallow 模式严格校验 `manifest.preview` 指向文件及缩略图；更新导出                                                                                                                                                                                               |
+| `packages/bundle-builder/src/preview.ts`（新增）与 `index.ts`                                                         | 导出 `encodePreviewManifest` 与 `withBundleCardPreview`（同步更新 `.bundle.yaml` 的 `preview` 引用）                                                                                                                                                                                                                                                                            |
+| `packages/open-sdk/src/preview.ts`（新增）、`declarations.ts`、`session.ts`、`host.ts`、`index.ts`                    | 导出 `createCardPreviewPatch`；支持场景 A（更新已有 `manifest.preview`）与场景 B（Host 受控写入 `manifest.preview` 而不放开 Codec 任意改 `.bundle.yaml`）                                                                                                                                                                                                                       |
+| `apps/cli/src/space.ts`、`authoring.ts`                                                                               | `deriveBundle` 支持受控 `previewPath` 写入 `.bundle.yaml`；`selectedTree` / `buildBundle` 保护 `manifest.preview` 及引用的 `thumbnail.path` 不被 `.bundle-ignore` 误过滤或被 `--output` 覆盖                                                                                                                                                                                    |
+| `apps/cli/src/daemon-preview-assets.ts`（新增）                                                                       | 实现 `PreviewThumbnailRegistry`（会话/LRU 作用域授权）与 `GET\|HEAD\|OPTIONS /ui/preview/thumbnail/<bundleCid>` 安全缩略图端点                                                                                                                                                                                                                                                  |
+| `apps/cli/src/daemon-static-assets.ts`                                                                                | `buildStaticAssetCsp` 的 `img-src` 精准放行 `${origin}/ui/preview/thumbnail/`                                                                                                                                                                                                                                                                                                   |
+| `apps/cli/src/daemon.ts`、`daemon-api.ts`、`daemon-mcp.ts`                                                            | 挂载 `/ui/preview/thumbnail/<bundleCid>`、新增 `POST /v1/bundles/card-previews` 批量接口、在 `fs_stat`/`fs_get` 附带可选 `cardPreview`                                                                                                                                                                                                                                          |
+| `apps/cli/src/system-console-fs.ts`                                                                                   | 隐藏 `.bundle-preview.yaml` 及当前 `manifest.preview`；`inspectConsoleFsEntry` 用 `readBundleCardPreview` 提取并缓存 `cardPreview` 且注册授权缩略图 CID                                                                                                                                                                                                                         |
+| `bundles/system-console/src/shared/model.ts`、`ArtifactCard.tsx`（新增）、`FileExplorerView.tsx`、`FileInspector.tsx` | 扩展 `ConsoleFsEntry.cardPreview`，实现纯声明式 `<ArtifactCard>`、列表/卡片网格切换、双击触发 `onOpenEmbeddedBundle` 回调及 Inspector 缩略图展示                                                                                                                                                                                                                                |
+| `wiki/artifact-bundle.md`                                                                                             | 更新 `.bundle.yaml` 可选 `preview` 字段说明，文档化声明式卡片预览文件规范、安全边界与 TID 不变量                                                                                                                                                                                                                                                                                |

@@ -11,7 +11,7 @@
 ## 公共测试环境与前置条件
 
 - **自动化测试（`apps/cli`）**：使用项目根目录 `.node-version` 指定 Node 与
-  `pnpm --filter ipab run test`（Vitest + Node 内置
+  `pnpm --filter @ipab/cli run test`（Vitest + Node 内置
   `node:sqlite`）运行；每个用例使用隔离的临时 `stateDir`（独立 `state.sqlite` 与
   `sessions.json`），必要时通过 `State` 构造参数 `wrapDb` 注入故障。
 - **自动化测试（`bundles/system-console`）**：使用

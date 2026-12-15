@@ -49,20 +49,12 @@ import {
 const APP_SDK_URL = new URL(
   `file:///${fileURLToPath(new URL("../../../packages/app-sdk/dist/index.js", import.meta.url)).replace(/\\/g, "/")}`,
 ).href;
-const MCP_APPS_SDK_URL = new URL(
-  `file:///${fileURLToPath(new URL("../../../packages/mcp-apps-sdk/dist/index.js", import.meta.url)).replace(/\\/g, "/")}`,
-).href;
+const MCP_APPS_SDK_URL = import.meta.resolve("@ipab/mcp-apps-sdk");
 const ZOD_URL = new URL(
   `file:///${fileURLToPath(new URL("../node_modules/zod/index.js", import.meta.url)).replace(/\\/g, "/")}`,
 ).href;
-const OPEN_SDK_URL = new URL(
-  "../../../packages/open-sdk/dist/index.js",
-  import.meta.url,
-).href;
-const OPEN_MCP_URL = new URL(
-  "../../../packages/open-sdk/dist/mcp-apps/index.js",
-  import.meta.url,
-).href;
+const OPEN_SDK_URL = import.meta.resolve("@ipab/open-sdk");
+const OPEN_MCP_URL = import.meta.resolve("@ipab/open-sdk/mcp-apps");
 const PNG =
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
 const image = {

@@ -55,9 +55,8 @@ ipab fs publish notes/welcome ./README.md
 ipab fs ls --recursive
 ipab fs stat notes/welcome
 
-# 打开内置系统控制台（System Console）或 Swarm 浏览器（Swarm Explorer）
+# 打开内置系统控制台（System Console）
 ipab exec builtin://console
-ipab exec builtin://swarm-explorer
 ```
 
 ### 3. 接入 AI Agent（MCP Server）
@@ -184,17 +183,28 @@ ipab --swarm work profile --name "Alice (Work)"
 
 ## 核心交付包与生态版图
 
-### 核心仓 npm 交付包（10 个）
+### 核心仓 npm 交付包（7 个内核包）
 
-| 类别             | 包名                                                                             | 定位                                                                           |
-| ---------------- | -------------------------------------------------------------------------------- | ------------------------------------------------------------------------------ |
-| **内核与协议**   | `@ipab/ipfs-store`、`@ipab/bundle`、`@ipab/bundle-builder`、`@ipab/hub-protocol` | 本地内容寻址 Store、Bundle 格式与构建器、Hub 路径级协议                        |
-| **宿主与服务端** | `@ipab/cli`、`@ipab/hub`                                                         | 客户端 CLI / Daemon / MCP Server（`ipab`）与独立无头自托管 Hub（`ipab-hub`）   |
-| **App 标准 SDK** | `@ipab/app-sdk`、`@ipab/mcp-apps-sdk`、`@ipab/open-sdk`、`@ipab/web-app-sdk`     | Layer 0 运行时、Layer 1 MCP Apps、Layer 2 单轨 Open App 与独立本地 Web App SDK |
+| 类别             | 包名                                                                             | 定位                                                                         |
+| ---------------- | -------------------------------------------------------------------------------- | ---------------------------------------------------------------------------- |
+| **内核与协议**   | `@ipab/ipfs-store`、`@ipab/bundle`、`@ipab/bundle-builder`、`@ipab/hub-protocol` | 本地内容寻址 Store、Bundle 格式与构建器、Hub 路径级协议                      |
+| **Layer 0 ABI**  | `@ipab/app-sdk`                                                                  | 最小内核运行期 ABI 类型与通道入口                                            |
+| **宿主与服务端** | `@ipab/cli`、`@ipab/hub`                                                         | 客户端 CLI / Daemon / MCP Server（`ipab`）与独立无头自托管 Hub（`ipab-hub`） |
 
-### 外部独立生态仓库
+### 上层 SDK、官方应用与测试仓
 
-领域扩展与应用生态独立维护，均基于已发布的 `@ipab/*` 核心 npm 包构建：
+- [`silvermoon-work/ipab-sdk`](https://github.com/silvermoon-work/ipab-sdk)：3
+  个上层 App SDK npm 包（Layer 1 `@ipab/mcp-apps-sdk`、Layer 2 纯单轨
+  `@ipab/open-sdk`、独立本地 Web App `@ipab/web-app-sdk`）。
+- [`silvermoon-work/ipab-apps`](https://github.com/silvermoon-work/ipab-apps)：官方
+  Apps 与 Agent Skills（经 GitHub Releases 交付 `app.console.car`、
+  `skill.ipab.car` 等，由核心仓 `apps/cli/builtins.lock.json` 锁定校验）。
+- [`silvermoon-work/ipab-testlab`](https://github.com/silvermoon-work/ipab-testlab)：离线
+  Docker Testlab 与跨设备集成验收环境。
+
+### 外部独立领域生态仓库
+
+领域扩展与应用生态独立维护，均基于已发布的 `@ipab/*` npm 包构建：
 
 - [`silvermoon-work/silvermoon`](https://github.com/silvermoon-work/silvermoon)：通用
   Check 协议、SDK、Viewer、Check 模板与 Silvermoon 工作流 CLI。
@@ -239,11 +249,9 @@ pnpm link-cli
 ipab --version
 ```
 
-- **Monorepo 结构**：`apps/`（`@ipab/cli`、`@ipab/hub`）、`packages/`（核心库、SDK
-  与 `@ipab/testlab`）、`bundles/`（系统控制面与内置
-  Bundle）、`templates/`、`skills/`、`examples/`、`test/`（私有 E2E 测试源码）。
+- **Monorepo 结构**：`apps/`（`@ipab/cli`、`@ipab/hub`）、`packages/`（5 个内核与协议库：`@ipab/app-sdk`、`@ipab/ipfs-store`、`@ipab/bundle`、`@ipab/bundle-builder`、`@ipab/hub-protocol`）、`templates/`、`examples/`。
 - **验证分层**：日常 `pnpm check`／`pnpm check-ci` 执行 unit/mock；发布前只读
-  `pnpm check-release` 执行完整测试、四项 90% 覆盖率与 10 包安装 smoke。详见
+  `pnpm check-release` 执行完整测试、四项 90% 覆盖率与 7 包安装 smoke。详见
   [参与贡献（CONTRIBUTING.md）](CONTRIBUTING.md) ·
   [问题反馈](https://github.com/silvermoon-work/ipab/issues)。
 

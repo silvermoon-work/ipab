@@ -53,7 +53,6 @@
     "@ipld/dag-cbor": "catalog:",
     "@modelcontextprotocol/sdk": "catalog:",
     "liquidjs": "catalog:",
-    "@ipab/web-app-sdk": "workspace:*",
     "esbuild": "catalog:",
     "@ipab/bundle-builder": "workspace:*",
     "@ipld/car": "catalog:",
@@ -73,7 +72,9 @@
   },
   "devDependencies": {
     "@ipab/hub": "workspace:*",
-    "@ipab/mcp-apps-sdk": "workspace:*",
+    "@ipab/mcp-apps-sdk": "catalog:",
+    "@ipab/open-sdk": "catalog:",
+    "@ipab/web-app-sdk": "catalog:",
     "@types/node": "catalog:",
     "@vitest/coverage-v8": "catalog:",
     "typescript": "catalog:",

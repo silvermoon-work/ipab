@@ -19,25 +19,9 @@ if (process.exitCode === 0) {
   const { seedTemplateSource, seedTemplateNames } =
     await import("../dist/template-source.js");
   const { renderTemplate } = await import("../dist/app-templates.js");
-  const framework = JSON.parse(
+  const templateSdkVersions = JSON.parse(
     readFileSync(
-      fileURLToPath(import.meta.resolve("@ipab/web-app-sdk/package.json")),
-      "utf8",
-    ),
-  );
-  const mcpAppsSdk = JSON.parse(
-    readFileSync(
-      fileURLToPath(
-        new URL("../../../packages/mcp-apps-sdk/package.json", import.meta.url),
-      ),
-      "utf8",
-    ),
-  );
-  const openSdk = JSON.parse(
-    readFileSync(
-      fileURLToPath(
-        new URL("../../../packages/open-sdk/package.json", import.meta.url),
-      ),
+      fileURLToPath(new URL("../template-sdk-versions.json", import.meta.url)),
       "utf8",
     ),
   );
@@ -49,13 +33,13 @@ if (process.exitCode === 0) {
   );
   const templateCheckParameters = {
     node: [],
-    "web-app": [`webAppDependency=${framework.version}`],
+    "web-app": [`webAppDependency=${templateSdkVersions["@ipab/web-app-sdk"]}`],
     "mcp-app": [
-      `mcpAppsSdkDependency=${mcpAppsSdk.version}`,
+      `mcpAppsSdkDependency=${templateSdkVersions["@ipab/mcp-apps-sdk"]}`,
       `cliDependency=${cliPkg.version}`,
     ],
     "open-app": [
-      `openSdkDependency=${openSdk.version}`,
+      `openSdkDependency=${templateSdkVersions["@ipab/open-sdk"]}`,
       `cliDependency=${cliPkg.version}`,
     ],
   };

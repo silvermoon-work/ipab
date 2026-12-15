@@ -106,12 +106,16 @@ describe("Data-only Template Bundles", { tags: ["release-e2e"] }, () => {
       const project = join(work.root, "native-template");
       await scaffoldFiles(project, rendered.files);
       const workspace = fileURLToPath(new URL("../../../", import.meta.url));
-      for (const parts of [
-        ["@ipab", "open-sdk"],
-        ["typescript"],
-        ["zod"],
-        ["@types", "node"],
-      ]) {
+      const openSdkDir = dirname(
+        fileURLToPath(import.meta.resolve("@ipab/open-sdk/package.json")),
+      );
+      await mkdir(join(project, "node_modules", "@ipab"), { recursive: true });
+      await symlink(
+        await realpath(openSdkDir),
+        join(project, "node_modules", "@ipab", "open-sdk"),
+        "junction",
+      );
+      for (const parts of [["typescript"], ["zod"], ["@types", "node"]]) {
         const dependency = join("node_modules", ...parts);
         await mkdir(dirname(join(project, dependency)), { recursive: true });
         await symlink(

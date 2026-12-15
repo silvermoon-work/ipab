@@ -2,11 +2,12 @@
   "extends": ["//"],
   "tasks": {
     "build": {
-      "dependsOn": ["^build", "@ipab/open-sdk#build"],
+      "dependsOn": ["^build"],
       "inputs": [
         "$TURBO_DEFAULT$",
         "!test/**",
         "builtins.lock.json",
+        "template-sdk-versions.json",
         "$TURBO_ROOT$/templates/node/**",
         "$TURBO_ROOT$/templates/web-app/**",
         "$TURBO_ROOT$/templates/mcp-app/**",
@@ -20,14 +21,14 @@
       ]
     },
     "test": {
-      "dependsOn": ["build", "@ipab/mcp-apps-sdk#build"],
+      "dependsOn": ["build"],
       "inputs": ["$TURBO_DEFAULT$", "$TURBO_ROOT$/package.json"]
     },
     "test-ci": {
       "inputs": ["$TURBO_DEFAULT$"]
     },
     "test-coverage": {
-      "dependsOn": ["build", "@ipab/mcp-apps-sdk#build"],
+      "dependsOn": ["build"],
       "inputs": ["$TURBO_DEFAULT$", "$TURBO_ROOT$/package.json"]
     }
   }

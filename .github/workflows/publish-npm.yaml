@@ -9,9 +9,6 @@ on:
       - "@ipab/hub@*"
       - "@ipab/hub-protocol@*"
       - "@ipab/ipfs-store@*"
-      - "@ipab/mcp-apps-sdk@*"
-      - "@ipab/open-sdk@*"
-      - "@ipab/web-app-sdk@*"
   workflow_dispatch:
     inputs:
       package:
@@ -25,9 +22,6 @@ on:
           - "@ipab/bundle-builder"
           - "@ipab/hub-protocol"
           - "@ipab/hub"
-          - "@ipab/mcp-apps-sdk"
-          - "@ipab/web-app-sdk"
-          - "@ipab/open-sdk"
           - "@ipab/cli"
       version:
         description: Exact version matching package.json

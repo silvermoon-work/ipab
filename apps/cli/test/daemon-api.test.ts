@@ -2108,7 +2108,7 @@ describe("daemon HTTP loopback API and client", { tags: ["unit"] }, () => {
         `
         (async () => {
           const { McpServer } = await import(${JSON.stringify(import.meta.resolve("@modelcontextprotocol/sdk/server/mcp.js"))});
-          const { createIpabChannelTransport } = await import(${JSON.stringify(new URL("../../../packages/mcp-apps-sdk/dist/index.js", import.meta.url).href)});
+          const { createIpabChannelTransport } = await import(${JSON.stringify(import.meta.resolve("@ipab/mcp-apps-sdk"))});
           const { ImageContentSchema } = await import(${JSON.stringify(import.meta.resolve("@modelcontextprotocol/sdk/types.js"))});
           const { z } = await import(${JSON.stringify(import.meta.resolve("zod"))});
           const server = new McpServer({ name: "channel-fixture", version: "1" });

@@ -10,9 +10,11 @@ allowBuilds:
   esbuild: true
 
 catalog:
+  "@ipab/mcp-apps-sdk": 0.1.0-rc.3
+  "@ipab/open-sdk": 0.1.0-rc.6
+  "@ipab/web-app-sdk": 0.1.0-rc.2
   "@modelcontextprotocol/sdk": 1.32.2
   zod: 4.6.7
-  jsdom: 26.1.0
   liquidjs: 10.30.1
   vite: 8.3.8
   esbuild: 0.28.2
@@ -52,7 +54,12 @@ catalog:
 minimumReleaseAgeExclude:
   - "@eslint/config-array@0.23.6"
   - eslint@10.15.0
+  - "@ipab/mcp-apps-sdk@0.1.0-rc.3"
+  - "@ipab/open-sdk@0.1.0-rc.6"
+  - "@ipab/web-app-sdk@0.1.0-rc.2"
   - "@silvermoon-work/devtool.package-smoke@0.1.0"
   - "@silvermoon-work/devtool.publish-gate@0.2.0"
+  - "@ipab/app-sdk@0.1.0-rc.1"
+  - "@ipab/bundle@0.1.0-rc.14"
 patchedDependencies:
   "@silvermoon-work/devtool.package-smoke@0.1.0": patches/@silvermoon-work__devtool.package-smoke@0.1.0.patch

@@ -86,12 +86,13 @@ check-release 保留全部测试、四项 90% 覆盖率门槛和交付安装 smo
 Open Note 的构建期模块与隔离 CLI 状态生成在已忽略的 `.cache/` 中，完成后清理
 本次临时目录，避免并行格式检查读取生成代码。
 
-远端 Release validation 在每个 Node 环境中将同一验证范围拆为三个独立 runner：
-`cli` 执行 CLI 的完整覆盖率与真实 E2E，`workspace` 执行其余成员
-（不含 Testlab）的完整覆盖率、全部静态／交付包检查及安装 smoke，
+远端 Release validation 在每个 Node 环境中将同一验证范围拆为四个独立 runner：
+`static` 执行全仓库 lint，`cli` 执行 CLI 的完整覆盖率与真实 E2E，
+`workspace`
+执行其余成员（不含 Testlab）的完整覆盖率、格式／类型／交付包检查及安装 smoke，
 `testlab` 显式准备 Docker 镜像并执行 Testlab 的完整覆盖率与真实 E2E。
-三个分组互不重复且覆盖全部测试成员；每个分组内仍串行调度成员，成员最多两个
-Vitest worker，避免在同一 runner 放大并发。三种 Node 环境的九个组合必须全部
+四个分组覆盖完整验证范围；CLI 最多四个 Vitest worker，其余成员最多两个，
+`workspace` 最多并行调度两个成员任务。三种 Node 环境的十二个组合必须全部
 成功，才允许 Release verification (v2) 通过；不因容器内 Node 固定为开发版本
 而删除其他宿主 Node 下的 Testlab 验证。本地 `pnpm check-release` 仍保留原来的
 单机完整串行验证，需要事先显式准备 Docker 镜像。此拆分优先改善等待时间，

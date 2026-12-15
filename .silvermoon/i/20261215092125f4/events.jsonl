@@ -13,3 +13,4 @@
 {"at":"2026-12-15T10:50:05.914Z","object":"test-scope","revision":"7f04f3d0cd58f3622bc9a2257640909acaddbe05","type":"submit","upstream":"1e0cb4bcee4ab7870a670fd4cd43ee471ba5faf8"}
 {"at":"2026-12-15T10:53:37.128Z","authority":"delegate","object":"test-scope","revision":"7f04f3d0cd58f3622bc9a2257640909acaddbe05","type":"accept","upstream":"1e0cb4bcee4ab7870a670fd4cd43ee471ba5faf8"}
 {"at":"2026-12-15T11:02:49.982Z","object":"test-spec","revision":"b8dbd977403181d92725bd04a5851a9b2286ff0b","type":"submit","upstream":"7f04f3d0cd58f3622bc9a2257640909acaddbe05"}
+{"at":"2026-12-15T11:07:49.029Z","authority":"delegate","object":"test-spec","revision":"b8dbd977403181d92725bd04a5851a9b2286ff0b","type":"accept","upstream":"7f04f3d0cd58f3622bc9a2257640909acaddbe05"}

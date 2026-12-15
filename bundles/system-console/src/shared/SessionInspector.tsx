@@ -143,10 +143,7 @@ export function SessionInspector({
         aria-label="Session 详情"
         data-testid="session-inspector-empty"
       >
-        <p className="muted">
-          在左侧列表中选择任意
-          Session，查看运行状态、保存成果、脱敏启动参数与技术详情。
-        </p>
+        <p className="muted">选择左侧会话查看详情。</p>
       </aside>
     );
   }
@@ -576,7 +573,7 @@ export function SessionInspector({
 
         {!effectivePublished && (entry.outputCid || effectiveConfirmedCid) && (
           <p className="muted session-boundary-note">
-            本机已确认保存或输出，未自动推断源路径已写回或已独立发布。
+            已保存在本机，未自动发布。
           </p>
         )}
 
@@ -589,9 +586,7 @@ export function SessionInspector({
           </div>
         </dl>
 
-        <p className="footnote">
-          复制 CID 引用仅提供内容地址，不保证其他设备可获取或本机永久保留。
-        </p>
+        <p className="footnote">仅复制链接，不保证其他设备可访问。</p>
       </section>
 
       {/* 4. 什么时候发生 */}
@@ -724,8 +719,7 @@ export function SessionInspector({
             className="muted session-self-guard"
             data-testid="session-self-guard"
           >
-            当前为 System Console 自身会话，已禁用关闭操作以防止自关（不可在当前
-            Console 中关闭、强制终止或清理自身）。
+            当前为控制台自身，无法在此关闭。
           </p>
         )}
 
@@ -1022,7 +1016,7 @@ export function SessionInspector({
 
         {matchedDetail && matchedDetail.session.checkpoints.length > 0 && (
           <div className="sub-block">
-            <h4>已观测检查点（非最终提交或持久固定）</h4>
+            <h4>临时检查点（未最终保存）</h4>
             <ul className="plain-list mono">
               {matchedDetail.session.checkpoints.map((cp) => (
                 <li key={`${cp.bundleCid}:${cp.revision}`}>

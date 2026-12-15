@@ -1405,7 +1405,7 @@ describe("MCP Console viewport bootstrap (mock)", { tags: ["mock"] }, () => {
         await Promise.resolve();
       });
       expect(host.querySelector("#close-confirm-title")?.textContent).toBe(
-        "确认：关闭会话（协商退出）",
+        "关闭会话",
       );
       expect(
         host.querySelector('[data-testid="close-dirty-three-way"]'),

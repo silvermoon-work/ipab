@@ -123,9 +123,7 @@ export function FileInspector({
     if (isNarrow) return null;
     return (
       <aside className="inspector-panel inspector-empty" aria-label="对象详情">
-        <p className="muted">
-          在左侧列表中单击任意 Bundle、目录或文件以查看基本信息与完整 CID。
-        </p>
+        <p className="muted">选择左侧项目查看详情。</p>
       </aside>
     );
   }
@@ -282,13 +280,7 @@ export function FileInspector({
 
       {!effectiveEntry.available && (
         <div className="notice-banner inspector-unavailable" role="status">
-          <div>
-            <strong>已找到该名称记录，但当前无法取得其内容。</strong>
-            <p className="inspector-unavailable-reason">
-              {effectiveEntry.unavailableReason ??
-                "本地缓存缺少该内容块或远端暂不可达，无法读取完整内容。"}
-            </p>
-          </div>
+          <span>已找到记录，但暂无法读取内容。</span>
         </div>
       )}
 
@@ -374,10 +366,7 @@ export function FileInspector({
         </dl>
       </div>
 
-      <p className="footnote">
-        CID 标识当前这份确定内容；内容变化后会生成新的
-        CID。复制链接仅传递内容标识，不保证接收方一定具备获取该内容的网络或权限条件。
-      </p>
+      <p className="footnote">仅复制内容链接，不保证对方可直接访问。</p>
     </aside>
   );
 }

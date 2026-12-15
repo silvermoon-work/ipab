@@ -289,8 +289,7 @@ export function SpotlightSearchModal({
               </button>
             </div>
             <Dialog.Description className="spotlight-scope-desc">
-              默认搜索整个当前所选 Swarm（匹配名称、路径与已有元数据，覆盖
-              Bundle、普通文件路径与目录，不含正文全文）。
+              按名称与路径搜索，不含正文全文。
             </Dialog.Description>
             <div className="spotlight-input-wrap">
               <Search
@@ -334,8 +333,7 @@ export function SpotlightSearchModal({
           <div className="spotlight-body">
             {!trimmedQuery ? (
               <div className="spotlight-placeholder muted">
-                输入关键词以在整个 {swarmName} 中查找 Bundle、目录或文件路径（按
-                ↑/↓ 选择、Enter 定位、Esc 关闭）。
+                输入关键词搜索 {swarmName}
               </div>
             ) : searchError ? (
               <div className="alert-banner alert-banner-row" role="alert">
@@ -544,8 +542,7 @@ export function SpotlightSearchModal({
               data-testid="spotlight-truncation"
             >
               <span>
-                结果已截断：当前展示前 {matches.length} 项（共 {response.total}{" "}
-                项），未显示全部结果。
+                仅显示前 {matches.length} 项（共 {response.total} 项）。
               </span>
               {response.nextOffset !== null && (
                 <button

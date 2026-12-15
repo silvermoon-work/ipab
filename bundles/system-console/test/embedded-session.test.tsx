@@ -1679,8 +1679,9 @@ describe(
           '[data-testid="embed-error-no-app-bound"]',
         )!;
         expect(unboundCard).toBeTruthy();
-        expect(unboundCard.textContent).toContain("尚未绑定默认应用");
-        expect(unboundCard.textContent).toContain("ipab app associate");
+        expect(unboundCard.textContent).toContain(
+          "未设置默认应用，可查看内部文件。",
+        );
 
         const enterBtn = [...unboundCard.querySelectorAll("button")].find((b) =>
           b.textContent.includes("进入内部文件"),

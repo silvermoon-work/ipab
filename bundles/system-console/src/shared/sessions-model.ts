@@ -534,15 +534,15 @@ export function closeActionDefaultLabel(action: ConsoleCloseAction): string {
 export function closeActionModalTitle(action: ConsoleCloseAction): string {
   switch (action) {
     case "close":
-      return "确认：关闭会话（协商退出）";
+      return "关闭会话";
     case "cleanup":
-      return "确认：归档残留记录";
+      return "归档残留记录";
     case "kill":
-      return "确认：强制终止会话";
+      return "强制终止会话";
     case "remove":
-      return "确认：仅移除记录";
+      return "移除会话记录";
     case "remove-with-output":
-      return "确认：移除记录并删除输出";
+      return "删除记录与输出";
   }
 }
 
@@ -551,15 +551,15 @@ export function closeActionConfirmButtonLabel(
 ): string {
   switch (action) {
     case "close":
-      return "确认关闭会话";
+      return "关闭";
     case "cleanup":
-      return "确认归档残留记录";
+      return "归档记录";
     case "kill":
-      return "确认强制终止";
+      return "强制终止";
     case "remove":
-      return "确认仅移除记录";
+      return "移除记录";
     case "remove-with-output":
-      return "确认删除输出";
+      return "删除输出";
   }
 }
 
@@ -568,15 +568,15 @@ export function closeActionDefaultConsequence(
 ): string {
   switch (action) {
     case "close":
-      return "将向应用发送预先退出通知，由应用自行决定如何安全收尾（例如暂存本机草稿或拒绝关闭）；绝不自动发布，也不会在失败或超时时自动强杀。";
+      return "通知应用安全退出，不会自动发布。";
     case "cleanup":
-      return "归档已退出进程的异常残留会话记录，不发送进程终止信号。";
+      return "归档已结束的残留记录。";
     case "kill":
-      return "将直接终止底层进程树，未保存改动可能丢失，会话状态变为 interrupted；此前已保存的 Swarm Target 内容不受影响。";
+      return "立即结束进程，未保存修改会丢失。已保存内容不受影响。";
     case "remove":
-      return "仅移除本机历史记录、日志与内部 retention，严格保留 local Swarm 上的输出文件与内容。";
+      return "移除本机历史记录与日志，保留输出文件。";
     case "remove-with-output":
-      return "在通过路径/CID 一致性与跨会话引用守卫校验后，先删除 local Swarm 上的输出路径，再移除本机历史记录（不可撤销）。";
+      return "永久删除输出文件与本机记录，不可恢复。";
   }
 }
 

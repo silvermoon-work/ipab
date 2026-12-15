@@ -749,8 +749,10 @@ describe("System Console UI & dual adapters (mock)", { tags: ["mock"] }, () => {
         await Promise.resolve();
       });
       await act(async () => {
-        buttons()
-          .find((b) => b.textContent === "确认关闭会话")!
+        container
+          .querySelector<HTMLButtonElement>(
+            '[data-testid="close-confirm-submit"]',
+          )!
           .click();
         await Promise.resolve();
       });
@@ -1532,7 +1534,9 @@ describe("System Console UI & dual adapters (mock)", { tags: ["mock"] }, () => {
         cleanupBtn.click();
         await flush();
       });
-      expect(host.textContent).toContain("确认：归档残留记录");
+      expect(host.querySelector("#close-confirm-title")?.textContent).toBe(
+        "归档残留记录",
+      );
       const cancelModalBtn = Array.from(host.querySelectorAll("button")).find(
         (b) => b.textContent.trim() === "取消",
       )!;
@@ -1540,7 +1544,9 @@ describe("System Console UI & dual adapters (mock)", { tags: ["mock"] }, () => {
         cancelModalBtn.click();
         await flush();
       });
-      expect(host.textContent).not.toContain("确认：归档残留记录");
+      expect(
+        host.querySelector('[data-testid="close-confirm-dialog"]'),
+      ).toBeNull();
 
       // Switch to Diagnostics tab to render nullable swarm/path/seq fields
       await openSystemSettingsViaMenu(host, "diagnostics");
@@ -3828,7 +3834,7 @@ describe(
         expect(
           container.querySelector('[data-testid="explorer-truncation"]')
             ?.textContent,
-        ).toContain("结果已截断");
+        ).toContain("仅显示前 2 项（共 3 项），请缩小范围。");
 
         // Load more -> fetches cursor-2 and clears truncation
         const loadMoreBtn = [
@@ -3873,7 +3879,7 @@ describe(
         expect(inspector.textContent).not.toContain("stat failed");
         expect(inspector.textContent).toContain("bafyoffline123");
         expect(inspector.textContent).toContain(
-          "本地缓存缺少该内容块，当前无法读取详情",
+          "已找到记录，但暂无法读取内容。",
         );
 
         // TC-17: Enter empty-folder -> shows "此目录没有内容" and NOT "没有匹配结果"
@@ -3981,7 +3987,7 @@ describe(
         expect(
           modal.querySelector('[data-testid="spotlight-truncation"]')
             ?.textContent,
-        ).toContain("结果已截断");
+        ).toContain("仅显示前 1 项（共 2 项）。");
 
         // Load more in Spotlight
         const spotlightMore = [
@@ -4390,7 +4396,9 @@ describe(
         const truncBar = container.querySelector(
           '[data-testid="explorer-truncation"]',
         )!;
-        expect(truncBar.textContent).toContain("请缩小范围或逐层浏览");
+        expect(truncBar.textContent).toContain(
+          "仅显示前 2 项（共 10 项），请缩小范围。",
+        );
         expect(truncBar.querySelector("button")).toBeNull();
 
         // Keyboard ArrowDown -> ArrowUp -> Enter on dirEntry -> Backspace returns to root
@@ -5899,7 +5907,7 @@ describe(
         );
         expect(inspector.textContent).toContain("ipab://team/reports/2026");
         expect(inspector.textContent).toContain(
-          "复制 CID 引用仅提供内容地址，不保证其他设备可获取或本机永久保留",
+          "仅复制链接，不保证其他设备可访问。",
         );
         expect(inspector.textContent).toContain("25 分钟");
 
@@ -6149,8 +6157,10 @@ describe(
         });
         expect(client.closeCommit).not.toHaveBeenCalled();
         await act(async () => {
-          [...container.querySelectorAll("button")]
-            .find((b) => b.textContent === "确认关闭会话")!
+          container
+            .querySelector<HTMLButtonElement>(
+              '[data-testid="close-confirm-submit"]',
+            )!
             .click();
           await flush();
         });
@@ -6169,7 +6179,9 @@ describe(
             .click();
           await flush();
         });
-        expect(container.textContent).toContain("已禁用关闭操作以防止自关");
+        expect(container.textContent).toContain(
+          "当前为控制台自身，无法在此关闭。",
+        );
 
         // Strict non-goal redline: none of the forbidden buttons exist
         const allActionTexts = [...container.querySelectorAll("button, a")].map(
@@ -6708,10 +6720,9 @@ describe(
         expect(closeDialog).toBeTruthy();
         expect(
           closeDialog.querySelector("#close-confirm-title")?.textContent,
-        ).toBe("确认：关闭会话（协商退出）");
-        expect(closeDialog.textContent).toContain("由应用自行决定如何安全收尾");
-        expect(closeDialog.textContent).toContain("绝不自动发布");
-        expect(closeDialog.textContent).toContain("自动强杀");
+        ).toBe("关闭会话");
+        expect(closeDialog.textContent).toContain("通知应用安全退出");
+        expect(closeDialog.textContent).toContain("不会自动发布");
         expect(
           closeDialog.querySelector('[data-testid="close-dirty-three-way"]'),
         ).toBeNull();
@@ -6750,12 +6761,12 @@ describe(
         )!;
         expect(
           killDialog.querySelector("#close-confirm-title")?.textContent,
-        ).toBe("确认：强制终止会话");
+        ).toBe("强制终止会话");
         expect(
           killDialog.querySelector('[data-testid="close-kill-warning"]'),
         ).toBeTruthy();
-        expect(killDialog.textContent).toContain("直接终止底层进程树");
-        expect(killDialog.textContent).toContain("未保存改动可能丢失");
+        expect(killDialog.textContent).toContain("立即结束进程");
+        expect(killDialog.textContent).toContain("未保存修改会丢失");
         expect(killDialog.textContent).not.toContain("改用先保存再关闭");
         await act(async () => {
           killDialog
@@ -6809,7 +6820,7 @@ describe(
         expect(
           container.querySelector('[data-testid="session-self-guard"]')
             ?.textContent,
-        ).toContain("不可在当前 Console 中关闭");
+        ).toContain("当前为控制台自身，无法在此关闭。");
         expect(
           container.querySelector('[data-testid="session-close-trigger"]'),
         ).toBeNull();
@@ -7152,8 +7163,13 @@ describe(
             .click();
           await flush();
         });
-        expect(container.textContent).toContain("cv-run-2");
-        expect(container.textContent).toContain("interrupted");
+        expect(
+          container.querySelector("#close-confirm-title")?.textContent,
+        ).toBe("强制终止会话");
+        expect(
+          container.querySelector('[data-testid="close-kill-warning"]')
+            ?.textContent,
+        ).toContain("立即结束进程，未保存修改会丢失。");
 
         vi.mocked(client.closeCommit).mockRejectedValueOnce(
           new Error("CONSOLE_STALE_TARGET: session status drifted"),
@@ -7169,7 +7185,7 @@ describe(
         expect(
           container.querySelector('[data-testid="close-commit-error-alert"]')
             ?.textContent,
-        ).toContain("CONSOLE_STALE_TARGET");
+        ).toContain("会话状态已变化，请重新预览后再操作。");
         await act(async () => {
           container
             .querySelector<HTMLButtonElement>(
@@ -7196,7 +7212,7 @@ describe(
         expect(
           container.querySelector('[data-testid="close-commit-error-alert"]')
             ?.textContent,
-        ).toContain("CONSOLE_CONFIRMATION_EXPIRED");
+        ).toContain("确认已超时，请重新预览。");
         await act(async () => {
           container
             .querySelector<HTMLButtonElement>(
@@ -7906,8 +7922,8 @@ describe(
       ] as const;
       for (const action of actions) {
         expect(closeActionDefaultLabel(action).length).toBeGreaterThan(0);
-        expect(closeActionModalTitle(action)).toContain("确认：");
-        expect(closeActionConfirmButtonLabel(action)).toContain("确认");
+        expect(closeActionModalTitle(action).length).toBeGreaterThan(0);
+        expect(closeActionConfirmButtonLabel(action).length).toBeGreaterThan(0);
         expect(closeActionDefaultConsequence(action).length).toBeGreaterThan(0);
       }
 
@@ -10627,7 +10643,9 @@ describe(
         )!;
         expect(ratioBar.textContent).toContain("60.0%");
         expect(ratioBar.textContent).toContain("20.0%");
-        expect(container.textContent).toContain("未提供详细原因");
+        expect(container.textContent).toContain(
+          "统计未完成（未知原因），实际占用可能更多。",
+        );
         expect(container.textContent).toContain("固定 Pin");
         expect(container.textContent).toContain("运行历史");
         expect(container.textContent).toContain("活跃会话");

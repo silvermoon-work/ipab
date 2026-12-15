@@ -1,7 +1,6 @@
 import { useEffect, useRef } from "react";
 import { AlertTriangle, RefreshCw } from "lucide-react";
 import {
-  shortCid,
   type CloseActionOption,
   type ClosePreviewResponse,
   type ConsoleCloseAction,
@@ -97,22 +96,12 @@ export function CloseConfirmDialog({
         <h2 id="close-confirm-title">{closeActionModalTitle(action)}</h2>
 
         <div className="close-modal-meta">
-          {targetTitle && (
-            <div className="close-modal-target-title">{targetTitle}</div>
-          )}
-          <p className="mono close-modal-line">
-            session={preview.target.sessionId} · run=
-            {preview.target.runId ?? "—"} · app=
-            {shortCid(preview.target.appCid)}
-          </p>
-          <p className="mono close-modal-line">
-            status={preview.target.status} · pid=
-            {String(preview.target.pid ?? "unknown")} · controlVersion=
-            {preview.controlVersion}
-          </p>
+          <div className="close-modal-target-title">
+            {targetTitle || preview.target.sessionId}
+          </div>
           {displayOutputPath && (
             <p className="mono close-modal-line">
-              outputPath={displayOutputPath}
+              输出路径：{displayOutputPath}
             </p>
           )}
         </div>
@@ -125,15 +114,12 @@ export function CloseConfirmDialog({
           >
             <div className="close-modal-guard-head">
               <AlertTriangle size={15} aria-hidden="true" />
-              <strong>危险操作警告</strong>
+              <strong>注意</strong>
             </div>
             <p className="close-modal-guard-reason">{consequence}</p>
           </div>
         ) : (
-          <div className="close-modal-consequence">
-            <strong>操作后果：</strong>
-            <span>{consequence}</span>
-          </div>
+          <p className="close-modal-consequence">{consequence}</p>
         )}
 
         {guardBlocked && (
@@ -175,16 +161,10 @@ export function CloseConfirmDialog({
             role="alert"
             data-testid="close-commit-error-alert"
           >
-            <div>
-              <strong>
-                {commitError.code === "CONSOLE_STALE_TARGET"
-                  ? "目标状态已漂移（CONSOLE_STALE_TARGET）："
-                  : "确认票据已过期（CONSOLE_CONFIRMATION_EXPIRED）："}
-              </strong>
-              <span>{commitError.message}</span>
-            </div>
             <p className="close-modal-guard-reason">
-              当前确认票据已失效，请重新预览最新状态后再决定是否提交。
+              {commitError.code === "CONSOLE_STALE_TARGET"
+                ? "会话状态已变化，请重新预览后再操作。"
+                : "确认已超时，请重新预览。"}
             </p>
           </div>
         )}
@@ -196,10 +176,6 @@ export function CloseConfirmDialog({
             ))}
           </ul>
         )}
-
-        <p className="muted mono close-modal-line">
-          票据过期时间：{preview.expiresAt}
-        </p>
 
         <div className="row-actions close-modal-actions">
           <button

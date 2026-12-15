@@ -147,9 +147,6 @@ export function ConnectionsSection({
       <header className="settings-section-head">
         <div>
           <h2>空间与连接</h2>
-          <p className="settings-section-desc">
-            管理本机与远端 Hub 空间的连通性、信任校验与读写权限。
-          </p>
         </div>
         <button
           type="button"
@@ -456,9 +453,6 @@ export function StorageSection({
               </span>
             )}
           </div>
-          <p className="settings-section-desc">
-            查看本机内容缓存占用、受保护并集与保留归属分布。
-          </p>
         </div>
         <button
           type="button"
@@ -544,9 +538,8 @@ export function StorageSection({
 
           {!st.complete && (
             <div className="alert-banner" role="alert">
-              <strong>部分观测：</strong>
-              {st.incompleteReason ?? "未提供详细原因"}
-              ——当前显示的字节数为下界，而非完整总计。
+              统计未完成（{st.incompleteReason ?? "未知原因"}
+              ），实际占用可能更多。
             </div>
           )}
 
@@ -665,12 +658,6 @@ export function DiagnosticsSection({
       <header className="settings-section-head">
         <div>
           <h2>同步与诊断</h2>
-          <p className="settings-section-desc">
-            保留 {diagnostics?.totalRetained ?? 0} 条记录 · 观测起点{" "}
-            <span className="mono">
-              {diagnostics?.coverageStart ?? "暂无记录"}
-            </span>
-          </p>
         </div>
         <button
           type="button"
@@ -816,9 +803,6 @@ export function ProfileSection({
       <header className="settings-section-head">
         <div>
           <h2>资料与配置</h2>
-          <p className="settings-section-desc">
-            查看本机账号身份信息与只读配置落点。
-          </p>
         </div>
         <button
           type="button"
@@ -894,15 +878,11 @@ export function ProfileSection({
       <div className="settings-reserved-grid">
         <article className="settings-reserved-card">
           <h3>本机身份资料</h3>
-          <p className="muted">
-            当前只读，后续版本将支持在此编辑本机显示名称与简介。
-          </p>
+          <p className="muted">暂不支持在此编辑。</p>
         </article>
         <article className="settings-reserved-card">
           <h3>有效配置</h3>
-          <p className="muted">
-            预留给 US-16，后续支持查看本机配置来源与当前生效值。
-          </p>
+          <p className="muted">暂不支持在此编辑。</p>
         </article>
       </div>
     </section>

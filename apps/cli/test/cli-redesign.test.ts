@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { spawn } from "node:child_process";
+import * as childProcess from "node:child_process";
 import {
   existsSync,
   lstatSync,
@@ -24,7 +25,7 @@ import {
 } from "../src/builtin-uri.js";
 import { builtinContent, resolveReservedBuiltinApp } from "../src/builtins.js";
 import { DaemonService, createDaemonApiHandler } from "../src/daemon-api.js";
-import { serveDaemon } from "../src/daemon.js";
+import { serveDaemon, stopDaemon } from "../src/daemon.js";
 import { accountIdentity } from "../src/identity.js";
 import { isProcessAlive, killProcessTree } from "../src/process-kill.js";
 import { State } from "../src/state.js";
@@ -39,6 +40,10 @@ import {
   app,
   schemaCar,
 } from "./helpers.js";
+
+vi.mock("node:child_process", async (original) => ({
+  ...(await original<typeof childProcess>()),
+}));
 
 describe(
   "CLI Redesign Unit Contracts (I01–I08, I27, I29–I30, I41)",
@@ -1027,6 +1032,21 @@ describe(
           IPAB_DAEMON_IDLE_TIMEOUT_MS: "30000",
         };
         delete env.VITEST;
+        const daemonExits: Promise<void>[] = [];
+        const spawnChild = spawn;
+        vi.spyOn(childProcess, "spawn").mockImplementation((...args) => {
+          const child = spawnChild(...args);
+          if (Array.isArray(args[1]) && args[1].includes(dState)) {
+            daemonExits.push(
+              new Promise<void>((resolve) => {
+                child.once("close", () => {
+                  resolve();
+                });
+              }),
+            );
+          }
+          return child;
+        });
         try {
           // Not running yet
           const stBefore = await cli(dState, ["daemon", "status"], { env });
@@ -1070,13 +1090,18 @@ describe(
           ).pid;
           expect(pid2).toBeGreaterThan(0);
           expect(pid2).not.toBe(pid1);
+          expect(isProcessAlive(pid1)).toBe(false);
 
           // Stop
           const stopped = await cli(dState, ["daemon", "stop"], { env });
           expect(stopped.code, stopped.err).toBe(0);
           expect(stopped.out).toContain("Stopped daemon");
+          expect(isProcessAlive(pid2)).toBe(false);
+          expect(daemonExits).toHaveLength(2);
         } finally {
-          await cli(dState, ["daemon", "stop"], { env }).catch(() => {});
+          await stopDaemon(dState, { ignoreNotRunning: true });
+          // PID liveness can clear before Windows releases child resources.
+          await Promise.all(daemonExits);
           await rm(dRoot, { recursive: true, force: true });
         }
       },

@@ -17,6 +17,29 @@
 
 ---
 
+## 2026-12-15：I39 Windows SQLite 文件清理竞态
+
+本次报告的准确失败为 `apps/cli/test/cli-redesign.test.ts` 的 I39 Daemon
+完整生命周期测试，在 `rm` 清理 `state.sqlite-shm` 时收到文件系统 `EBUSY`；
+不是执行 SQL 时的 `SQLITE_BUSY`／`SQLITE_LOCKED`。原运行没有保留堆栈或
+占用进程信息，因此不能据此认定原占用者或数据库连接泄漏。
+
+源码中正常的 Daemon 退出会等待请求、Session、Store 和 State 清理；
+`stopDaemon` 则轮询 PID 存活及 endpoint。Windows Node 26.14.0 受控实验中，
+子进程打开 WAL 数据库、不显式关库便退出，父进程在 PID 探测返回已退出后立即
+删除目录，100 次中有 78 次文件系统 `EBUSY`（此前两轮为 83/100、88/100）。
+同轮实验中，显式关库、等待子进程 `close`、使用既有的有界 `rm` 重试，
+三组各 100 次均无删除失败。这证明 PID 已退出不等于父进程已观察到完整的
+子进程关闭，但不等于稳定复现了原 I39。
+
+I39 的清理应保留真实 CLI／Daemon 操作，收集该测试实际启动的 Daemon
+子进程的 `close` Promise，在停止 Daemon 后等待这些 Promise，再删除目录。
+观察 `spawn` 时必须透传到真实实现，不模拟进程或 HTTP 服务；失败不能吞掉。
+测试保持原有时限与 release-e2e 分类，不修改 SQLite 锁策略、协商退出协议、
+覆盖率门槛或测试重试配置。
+
+---
+
 ## 0. 2026-12-07 同步最新主线后的进展复核
 
 2026-12-05 至 2026-12-07 期间，`origin/main`

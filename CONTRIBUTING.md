@@ -288,6 +288,9 @@ CLI 另用隔离状态目录执行 `pin list`，确认不再暴露 seed builtin 
 业务行为由各包现有测试覆盖，不在此重复。
 使用当前设备 registry，关闭 Corepack 联网；临时配置只允许既有 esbuild 构建脚本，
 不修改设备策略、个人 Store 或 CLI 状态，结束后清理本次临时目录。
+既有 package-smoke 补丁将根仓已批准的 `minimumReleaseAgeExclude` 精确例外传入
+隔离消费目录，使当天发布的 registry ABI 可安装；不关闭或降低发布年龄门槛，
+也不扩大例外。缺失／非法例外配置明确失败。
 该 smoke 仅在发布前的默认环境和 Node 兼容矩阵执行，不进入每次 PR/main push。
 通用机制由独立 devtool 包 `@silvermoon-work/devtool.package-smoke` 提供：
 通过真实 pnpm workspace 列表发现非 private 成员、打包、隔离安装及清理，

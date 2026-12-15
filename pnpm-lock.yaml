@@ -308,7 +308,7 @@ catalogs:
       version: 4.6.7
 
 patchedDependencies:
-  '@silvermoon-work/devtool.package-smoke@0.1.0': 4986887c89ef2df74befd05dad6e48c97f3ca8ef9b06b579d2a1a108307d29b7
+  '@silvermoon-work/devtool.package-smoke@0.1.0': e0dbfec55637beeaaea601be21e1aaf59221b0a13375774db904fd66d2213428
 
 importers:
 
@@ -328,7 +328,7 @@ importers:
         version: 0.1.0-rc.2
       '@silvermoon-work/devtool.package-smoke':
         specifier: 0.1.0
-        version: 0.1.0(patch_hash=4986887c89ef2df74befd05dad6e48c97f3ca8ef9b06b579d2a1a108307d29b7)
+        version: 0.1.0(patch_hash=e0dbfec55637beeaaea601be21e1aaf59221b0a13375774db904fd66d2213428)
       '@silvermoon-work/devtool.publish-gate':
         specifier: 0.2.0
         version: 0.2.0
@@ -3602,7 +3602,7 @@ snapshots:
 
   '@rolldown/pluginutils@1.1.1': {}
 
-  '@silvermoon-work/devtool.package-smoke@0.1.0(patch_hash=4986887c89ef2df74befd05dad6e48c97f3ca8ef9b06b579d2a1a108307d29b7)': {}
+  '@silvermoon-work/devtool.package-smoke@0.1.0(patch_hash=e0dbfec55637beeaaea601be21e1aaf59221b0a13375774db904fd66d2213428)': {}
 
   '@silvermoon-work/devtool.publish-gate@0.2.0':
     dependencies:

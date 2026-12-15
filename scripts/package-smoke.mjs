@@ -8,7 +8,7 @@ import {
   rm,
   writeFile,
 } from "node:fs/promises";
-import { join } from "node:path";
+import { join, sep } from "node:path";
 import { tmpdir } from "node:os";
 import { createRequire } from "node:module";
 import { pathToFileURL } from "node:url";
@@ -135,15 +135,25 @@ const cliManifest = JSON.parse(
   await readFile(join("node_modules", "@ipab/cli", "package.json"), "utf8"),
 );
 const cliRequire = createRequire(
-  new URL("./node_modules/@ipab/cli/package.json", import.meta.url),
+  await realpath(join("node_modules", "@ipab/cli", "package.json")),
 );
-const appSdkManifest = JSON.parse(
-  await readFile(cliRequire.resolve("@ipab/app-sdk/package.json"), "utf8"),
+const appSdkManifestUrl = pathToFileURL(
+  cliRequire.resolve("@ipab/app-sdk/package.json"),
 );
+assert.ok(
+  (await realpath(appSdkManifestUrl)).startsWith(
+    `${await realpath("node_modules")}${sep}`,
+  ),
+  "Layer 0 must resolve inside the isolated installed consumer",
+);
+const appSdkManifest = JSON.parse(await readFile(appSdkManifestUrl, "utf8"));
 assert.equal(appSdkManifest.version, cliManifest.dependencies["@ipab/app-sdk"]);
 assert.deepEqual(appSdkManifest.dependencies ?? {}, {});
-await import(pathToFileURL(cliRequire.resolve("@ipab/app-sdk")).href);
-await import(pathToFileURL(cliRequire.resolve("@ipab/app-sdk/protocol")).href);
+for (const subpath of [".", "./protocol"]) {
+  await import(
+    new URL(appSdkManifest.exports[subpath].import, appSdkManifestUrl)
+  );
+}
 for (const name of names) {
   const pkg = JSON.parse(
     await readFile(join("node_modules", name, "package.json"), "utf8"),

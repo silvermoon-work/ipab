@@ -27,6 +27,7 @@ import {
 import { Ownership } from "../src/history.js";
 import { State } from "../src/state.js";
 import { jsonBundle } from "../src/swarm.js";
+import { exportFsTarget } from "../src/fs-export.js";
 import { privateDirectory, writePrivate } from "../src/swarm-files.js";
 import {
   decodeUnixfsDirectory,
@@ -264,6 +265,60 @@ describe(
         "path limit exceeded",
       );
     });
+
+    it(
+      "writes, derives and downloads video content above 64 MiB",
+      { tags: ["release-e2e"], timeout: 60000 },
+      async () => {
+        const size = 65 * 1024 * 1024 + 17;
+        const output = new OutputSpace(store, owner, "large-video");
+        const content = async function* () {
+          let remaining = size;
+          let index = 0;
+          while (remaining) {
+            const chunk = new Uint8Array(Math.min(CHUNK_BYTES, remaining)).fill(
+              index++ % 251,
+            );
+            remaining -= chunk.length;
+            yield await Promise.resolve(chunk);
+          }
+        };
+        await output.write("video.mp4", content());
+        const cid = await output.finalize();
+        const downloaded = await exportFsTarget(store, cid, {
+          output: join(work, "download"),
+          raw: true,
+        });
+        expect(downloaded.bytesWritten).toBe(size);
+        expect(downloaded.filesWritten).toBe(1);
+        const { stat, open } = await import("node:fs/promises");
+        expect(
+          (await stat(join(downloaded.destination, "video.mp4"))).size,
+        ).toBe(size);
+        const handle = await open(
+          join(downloaded.destination, "video.mp4"),
+          "r",
+        );
+        try {
+          const tail = new Uint8Array(17);
+          await handle.read(tail, 0, tail.length, size - tail.length);
+          expect(tail).toEqual(new Uint8Array(17).fill(1040 % 251));
+        } finally {
+          await handle.close();
+        }
+        const original = await jsonBundle(store, noteType, { ok: true });
+        const derived = await deriveBundle(
+          original,
+          {
+            "video.mp4": new Uint8Array(size).fill(7),
+          },
+          store,
+          owner,
+        );
+        expect(derived).not.toBe(original);
+        expect(store.retainedBytes).toBeLessThanOrEqual(16 * 1024 * 1024);
+      },
+    );
 
     it("enforces OutputSpace overlap, chunk size, open-session expectedTypes, and cancel guards", async () => {
       const cid = await jsonBundle(store, noteType, { ok: true });

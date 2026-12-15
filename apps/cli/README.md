@@ -89,8 +89,12 @@ and match the App declaration's entire set, not just the input type.
 `deriveBundle` accepts safe relative file paths and byte-array replacements,
 keeps every untouched file's exact UnixFS CID, validates the resulting Bundle,
 and rejects type changes. Replacements can add files but do not delete files;
-they are limited to 4096 paths and 64 MiB total per call, with normal Bundle
-validation limits also applying. Bytes travel over the existing advanced IPC
+they are limited to 4096 replacement paths per call, without a cumulative
+content-byte ceiling. Bundle validation retains parsing, per-block and depth
+protections but has no default total byte or file-count limit. Ordinary App
+outputs likewise have no cumulative byte or file-count ceiling. Replacement
+arrays still need to fit in the caller's memory; large generated outputs should
+use chunked output writes. Bytes travel over the existing advanced IPC
 serialization, not stdout or a JSON result directory.
 
 Checkpoints are protected against GC by the execution owner until execution

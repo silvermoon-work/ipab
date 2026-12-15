@@ -199,6 +199,113 @@ async function directory() {
 }
 describe("deterministic bounded UnixFS CAR construction", () => {
   it(
+    "streams an opaque entry larger than 64 MiB through a validated CAR",
+    { tags: ["unit"], timeout: 60000 },
+    async () => {
+      const count = 260;
+      const size = 262_144;
+      const input = fileTree(
+        new Map([
+          [
+            ".bundle.yaml",
+            () =>
+              memoryFile(
+                canonicalJson({
+                  title: "Video",
+                  entry: "video.mp4",
+                  type: ".bundle-type.yaml",
+                }),
+              ),
+          ],
+          [
+            ".bundle-type.yaml",
+            () => memoryFile(canonicalJson({ contentType: "video/mp4" })),
+          ],
+          [
+            "video.mp4",
+            () => {
+              let index = 0;
+              return new ReadableStream<Uint8Array>(
+                {
+                  pull(controller) {
+                    if (index === count) controller.close();
+                    else {
+                      const chunk = new Uint8Array(size).fill(index % 251);
+                      new DataView(chunk.buffer).setUint32(0, index++);
+                      controller.enqueue(chunk);
+                    }
+                  },
+                },
+                { highWaterMark: 0 },
+              );
+            },
+          ],
+        ]),
+      );
+      const encoded = await encodeBundleCar(input);
+      try {
+        expect(encoded.retainedBytes).toBeGreaterThan(64 * 1024 * 1024);
+        let payload = 0;
+        const root = encoded.cid;
+        const blocks = new Map<string, Uint8Array>();
+        const iterator = await CarBlockIterator.fromIterable(encoded.stream);
+        for await (const block of iterator) {
+          blocks.set(block.cid.toString(), block.bytes);
+          expect(block.bytes.length).toBeLessThanOrEqual(2 * 1024 * 1024);
+          if (block.cid.code === 0x55 && block.bytes.length === size) {
+            expect(
+              new DataView(
+                block.bytes.buffer,
+                block.bytes.byteOffset,
+                4,
+              ).getUint32(0),
+            ).toBeLessThan(count);
+            payload += block.bytes.length;
+          }
+        }
+        expect(payload).toBe(count * size);
+        expect(encoded.retainedBytes).toBe(0);
+        const bundle = await openBundle(root, {
+          resolveCid: (cid) => {
+            const bytes = blocks.get(cid.toString());
+            if (!bytes) throw new Error("Missing test block.");
+            return Promise.resolve(bytes);
+          },
+        });
+        let streamed = 0;
+        for await (const chunk of await bundle.readFile("video.mp4"))
+          streamed += chunk.length;
+        expect(streamed).toBe(count * size);
+      } finally {
+        await encoded.close();
+      }
+    },
+  );
+  it(
+    "composes nested Bundles whose cumulative file count exceeds 2048",
+    { tags: ["unit"], timeout: 60000 },
+    async () => {
+      const files = new Map(controls);
+      for (const child of ["left", "right"]) {
+        for (const [path, content] of controls)
+          files.set(`${child}/${path}`, content);
+        for (let i = 0; i < 1100; i++)
+          files.set(`${child}/resources/${String(i)}.txt`, text("payload"));
+      }
+      const encoded = await encodeBundleCar(memoryTree(files));
+      try {
+        const decoded = await decode(await consume(encoded.stream));
+        const bundle = await openBundle(decoded.root, decoded);
+        expect(bundle.files).toHaveLength(2209);
+        expect(
+          await consume(await bundle.readFile("right/resources/1099.txt")),
+        ).toEqual(text("payload"));
+      } finally {
+        await encoded.close();
+      }
+    },
+  );
+  it(
     "round-trips a single binary entry and reports unsupported semantic validation",
     { tags: ["unit"] },
     async () => {
@@ -591,18 +698,16 @@ describe("deterministic bounded UnixFS CAR construction", () => {
     },
   );
   it(
-    "charges directory visits as well as entries to the tree work budget",
+    "keeps schema parsing work bounded independently of the file tree",
     { tags: ["unit"] },
     async () => {
       await expect(
         encodeBundleCar(
           memoryTree(new Map([...controls, ["nested/file", text("test")]])),
-          { limits: { nodes: 5 } },
+          { limits: { nodes: 1 } },
         ),
       ).rejects.toMatchObject({
         code: "LIMIT_EXCEEDED",
-        message: "File tree work budget exceeded.",
-        path: "nested",
       });
     },
   );

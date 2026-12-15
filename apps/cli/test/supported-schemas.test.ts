@@ -19,10 +19,7 @@ it(
       buildSupportedSchemas(
         empty,
         new Set(
-          Array.from(
-            { length: bundleLimits.files + 1 },
-            (_, index) => `schemas/${index}.json`,
-          ),
+          Array.from({ length: 2049 }, (_, index) => `schemas/${index}.json`),
         ),
       ),
     ).rejects.toThrow("Too many");
@@ -94,7 +91,7 @@ it(
     await expect(
       readSupportedSchemas(
         ReadableStream.from([
-          new Uint8Array(bundleLimits.bytes + bundleLimits.files * 128 + 1),
+          new Uint8Array(bundleLimits.parsingBytes + 2048 * 128 + 1),
         ]),
       ),
     ).rejects.toMatchObject({ code: "LIMIT_EXCEEDED" });
@@ -107,9 +104,7 @@ it(
     ).rejects.toMatchObject({ code: "LIMIT_EXCEEDED" });
     await expect(
       readSupportedSchemas(
-        ReadableStream.from([
-          schemaCar(Array<CID>(bundleLimits.files + 1).fill(cid), []),
-        ]),
+        ReadableStream.from([schemaCar(Array<CID>(2049).fill(cid), [])]),
       ),
     ).rejects.toThrow("bounded nonempty");
     let cancelled = false;

@@ -54,15 +54,18 @@ or apply application portable-path rules. The node profile is SHA-256 raw/DAG-PB
 regular files and UnixFS directories. Corrupt local blocks fail, never silently
 fetching replacements.
 
-`prepare(cid, { signal? })` verifies the complete linked DAG with unique-block,
-byte and depth limits. Full DAG preparation supports raw, DAG-PB and canonical
-DAG-CBOR and follows genuine IPLD links, not CID-looking strings or objects.
-Unknown codecs, unsupported hashes, missing/corrupt blocks and exceeded budgets
-fail. Structured blocks also have a 64-level/100,000-node inspection limit.
-Shared subgraphs count once for bytes/blocks, but all paths satisfy the depth
-limit. `block.get` and verified `put` support offline block transfer; low-level
-verified SHA-256 blocks are codec-neutral. CAR framing, manifests, path policy
-and DAG grafting remain outside Store.
+`prepare(cid, { signal? })` verifies the complete linked DAG with
+caller-supplied unique-block/byte budgets and a default depth limit. Disk-backed
+Stores have no default aggregate byte/block ceiling and use a bounded 16 MiB
+reader cache. Pin/retain/import/usage/GC traversal does not retain payload bytes
+in memory. Full DAG preparation supports raw, DAG-PB and canonical DAG-CBOR and
+follows genuine IPLD links, not CID-looking strings or objects. Unknown codecs,
+unsupported hashes, missing/corrupt blocks and exceeded budgets fail. Structured
+blocks also have a 64-level/100,000-node inspection limit. Shared subgraphs
+count once for bytes/blocks, but all paths satisfy the depth limit. `block.get`
+and verified `put` support offline block transfer; low-level verified SHA-256
+blocks are codec-neutral. CAR framing, manifests, path policy and DAG grafting
+remain outside Store.
 
 `ContentBlocks` in `./dag` is the bounded in-memory transfer primitive, not
 another application-level acquisition API. `contentLinks(cid, bytes)` is its
@@ -83,9 +86,10 @@ content but does not establish persistent retention by itself.
 budgets/lifetime; closing it never closes its parent.
 `IpfsStore.fromClient(port, limits?, dataDir?)` adapts a caller-owned block
 source, never writing to or closing that source. Without dataDir it uses
-memory-only `ContentBlocks`. Adapters expose `supportsRetention: false` and
-reject coordinated retention, usage and GC. `withLocalSource(port)` creates a
-coordinated local read-through Store with a borrowed source.
+memory-only `ContentBlocks`, with default 256 MiB/16,384-block memory budgets.
+Adapters expose `supportsRetention: false` and reject coordinated retention,
+usage and GC. `withLocalSource(port)` creates a coordinated local read-through
+Store with a borrowed source.
 
 ## Pins, ownership and imports
 

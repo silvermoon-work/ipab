@@ -580,7 +580,7 @@ describe(
         ).rejects.toMatchObject({ code: "LIMIT_EXCEEDED" });
       },
     );
-    it.each([0, -1, 1.2, Number.MAX_SAFE_INTEGER + 1, Infinity])(
+    it.each([0, -1, 1.2, Number.MAX_SAFE_INTEGER + 1, NaN])(
       "rejects invalid limits",
       async (bytes) => {
         const f = await fixture({}, {});

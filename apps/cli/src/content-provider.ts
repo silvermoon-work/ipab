@@ -24,6 +24,8 @@ export async function contentCar(
     if (depth > bundleLimits.depth || blocks.size >= bundleLimits.blocks)
       throw new HostError("Publication DAG exceeds limits.");
     const value = await store.block.get(key, signal ? { signal } : {});
+    if (value.byteLength > bundleLimits.blockBytes)
+      throw new HostError("Publication block exceeds byte limit.");
     total += value.length;
     if (total > bundleLimits.bytes)
       throw new HostError("Publication exceeds byte budget.");
@@ -72,6 +74,8 @@ export async function shallowContentCar(
     if (blocks.size >= bundleLimits.blocks)
       throw new HostError("Publication DAG exceeds limits.");
     const value = await store.block.get(key, signal ? { signal } : {});
+    if (value.byteLength > bundleLimits.blockBytes)
+      throw new HostError("Publication block exceeds byte limit.");
     total += value.length;
     if (total > bundleLimits.bytes)
       throw new HostError("Publication exceeds byte budget.");

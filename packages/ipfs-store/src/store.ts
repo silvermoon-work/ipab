@@ -122,8 +122,8 @@ export class IpfsStore implements IpfsClient, IpfsAccess {
     for (const [key, value] of Object.entries(this.limits))
       if (
         !Object.hasOwn(defaultContentLimits, key) ||
-        !Number.isSafeInteger(value) ||
-        value <= 0
+        (!(value === Infinity && ["bytes", "blocks"].includes(key)) &&
+          (!Number.isSafeInteger(value) || value <= 0))
       )
         throw new Error("Invalid IPFS content capacity.");
     this.retentionBudget = { bytes: 0, limit: this.limits.bytes };
@@ -154,7 +154,10 @@ export class IpfsStore implements IpfsClient, IpfsAccess {
       typeof value.block.get !== "function"
     )
       throw new Error("An IPFS block port is required.");
-    const store = new IpfsStore({ dataDir: dataDir ?? ".", limits });
+    const effective = dataDir
+      ? limits
+      : { bytes: 256 * 1024 * 1024, blocks: 16_384, ...limits };
+    const store = new IpfsStore({ dataDir: dataDir ?? ".", limits: effective });
     store.source = client;
     store.coordinated = false;
     store.backend = dataDir
@@ -231,6 +234,9 @@ export class IpfsStore implements IpfsClient, IpfsAccess {
   private access(options: IpfsReadOptions) {
     return {
       signal: this.signal(options),
+      ...(this.limits.bytes === Infinity && this.limits.blocks === Infinity
+        ? { cacheBytes: 16 * 1024 * 1024 }
+        : {}),
       retainedBlocks: this.retainedBlocks,
       retentionBudget: this.retentionBudget,
       maxBlockBytes: this.limits.blockBytes,
@@ -267,6 +273,7 @@ export class IpfsStore implements IpfsClient, IpfsAccess {
     return {
       prepare: async (root, signal) => {
         await prepareContent(this.backend, root, {
+          cacheBlocks: false,
           signal: signal ?? this.signal({}),
           maxBlockBytes: this.limits.blockBytes,
           maxDagBlocks: this.limits.blocks,
@@ -460,25 +467,28 @@ export class IpfsStore implements IpfsClient, IpfsAccess {
   ): Promise<Map<string, number>> {
     const blocks = new Map<string, number>();
     for (const root of roots) {
-      const retainedBlocks = new Map<string, Uint8Array>();
       await prepareContent(
         {
           block: {
-            get: (value) => backend.readLocalBlock(CID.parse(value), signal),
+            get: async (value) => {
+              const cid = CID.parse(value);
+              const bytes = await backend.readLocalBlock(cid, signal);
+              blocks.set(cid.toV1().toString(), bytes.byteLength);
+              return bytes;
+            },
           },
         },
         root,
         {
           signal,
+          cacheBlocks: false,
           maxBlockBytes: this.limits.blockBytes,
           maxDagBlocks: this.limits.blocks,
           depth: this.limits.depth,
           retentionBudget: { bytes: 0, limit: this.limits.bytes },
-          retainedBlocks,
+          retainedBlocks: new Map(),
         },
       );
-      for (const [key, bytes] of retainedBlocks)
-        blocks.set(key, bytes.byteLength);
     }
     return blocks;
   }

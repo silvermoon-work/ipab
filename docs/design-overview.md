@@ -238,7 +238,8 @@ runtime 不在启动时构造 VFS/CAR。`builtin://schema/node-app.v1`
 没有 open 支持类型。CAR 非空，roots 恰好定义支持的完整 Bundle Schema CIDs：
 每 root 为 CIDv1/DAG-CBOR/SHA-256 的纯类型对象，单 block 最多 1 MiB，
 校验所有 hash、canonical 编码和 Schema。拒绝缺 root、重复 root／record、
-额外 block；复用现有 64 MiB 字节、2048 文件数及 100000 聚合 work／深度预算。
+额外 block；Schema CAR 解析保留 64 MiB 字节、2048 个 Schema 及 100000 聚合
+work／深度预算。这些是类型声明的解析保护，不是 Bundle 内容容量限制。
 上层 build 从显式 schemas/ 非隐藏 .json 文件构建，按实际 CID 去重与排序，
 生成 resources/supported-schemas.car 和 app.json 路径；空源列表（含旧配置省略）
 不写字段／文件，已声明的空 CAR 则拒绝。不允许 app 元数据手工覆盖生成字段。
@@ -362,7 +363,8 @@ advanced byte serialization、pull 和逐 chunk ACK；最多 32 个请求／stre
 ### 输出与结束
 
 输出是运行时没有 root CID 的可写 Space。最多 4096 个不重叠的路径、
-64 MiB 新文件字节；链接 DAG 受 Store blocks/depth/byte budget 约束。
+新文件字节没有固定总量上限；链接 DAG 保留 Store 单块／深度保护和调用者显式
+指定的 blocks/byte budget，不再以默认总字节数或文件数限制 Bundle 容量。
 重复／重叠路径失败，不隐式替换。writeFile 流式导入 UnixFS，每个构造 block
 都经 `stageBlock` 从第一次写入起保护；链接的已有有效 UnixFS 目标及依赖
 先 retain 并 staged，不允许非 UnixFS DAG 伪装成文件。

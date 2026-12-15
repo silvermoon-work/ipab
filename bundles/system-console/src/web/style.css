@@ -1587,7 +1587,17 @@ details.settings-details[open] > summary {
   max-width: 100%;
 }
 
-/* File Inspector Static Thumbnail & Degradation Notice */
+/* File Inspector Static Thumbnail, Snapshots & Degradation Notice */
+.inspector-preview-snapshots-wrap {
+  width: 100%;
+  --ipab-snapshot-fg: var(--text);
+  --ipab-snapshot-muted: var(--muted);
+  --ipab-snapshot-surface: var(--surface-alt);
+  --ipab-snapshot-border: var(--border);
+  --ipab-snapshot-accent: var(--accent, #2563eb);
+  --ipab-snapshot-radius: 8px;
+}
+
 .inspector-preview-thumb-wrap {
   width: 100%;
   aspect-ratio: 16 / 9;

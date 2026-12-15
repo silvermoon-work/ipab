@@ -1,19 +1,23 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 import {
   ContentBundleError,
+  isValidSnapshotId,
   readBundleCardPreview,
   readBundleCardPreviews,
+  readBundleSnapshot,
   readBundleThumbnail,
   type BundleCardPreview,
   type BundleCardPreviewBatchItem,
   type ReadBundleCardPreviewOptions,
   type ReadBundleCardPreviewsOptions,
+  type ReadBundleSnapshotOptions,
   type ReadBundleThumbnailOptions,
 } from "@ipab/bundle";
 import { CID } from "multiformats/cid";
 import { allowedLoopbackHost } from "./daemon-static-assets.js";
 
 export const PREVIEW_THUMBNAIL_ROUTE_PREFIX = "/ui/preview/thumbnail/" as const;
+export const PREVIEW_SNAPSHOT_ROUTE_PREFIX = "/ui/preview/snapshot/" as const;
 export const DEFAULT_MAX_PREVIEW_CIDS_PER_SCOPE = 2_048;
 export const DEFAULT_CARD_PREVIEW_CACHE_ENTRIES = 512;
 export const DAEMON_API_PREVIEW_SCOPE_ID = "daemon-api:global" as const;
@@ -43,6 +47,19 @@ export function buildPreviewThumbnailUrl(
     ? baseOrigin.slice(0, -1)
     : baseOrigin;
   return `${normalizedOrigin}${PREVIEW_THUMBNAIL_ROUTE_PREFIX}${canonicalCid}`;
+}
+
+export function buildPreviewSnapshotUrl(
+  canonicalCid: string,
+  snapshotId: string,
+  baseOrigin?: string,
+): string {
+  const path = `${PREVIEW_SNAPSHOT_ROUTE_PREFIX}${canonicalCid}/${snapshotId}`;
+  if (!baseOrigin) return path;
+  const normalizedOrigin = baseOrigin.endsWith("/")
+    ? baseOrigin.slice(0, -1)
+    : baseOrigin;
+  return `${normalizedOrigin}${path}`;
 }
 
 /**
@@ -267,6 +284,13 @@ export interface PreviewThumbnailHandlerOptions {
   readonly resolveCid: ReadBundleThumbnailOptions["resolveCid"];
   readonly getPort?: (() => number | null) | undefined;
   readonly limits?: ReadBundleThumbnailOptions["limits"];
+}
+
+export interface PreviewSnapshotHandlerOptions {
+  readonly registry: PreviewThumbnailRegistry;
+  readonly resolveCid: ReadBundleSnapshotOptions["resolveCid"];
+  readonly getPort?: (() => number | null) | undefined;
+  readonly limits?: ReadBundleSnapshotOptions["limits"];
 }
 
 function writePreviewError(
@@ -502,6 +526,263 @@ export async function handlePreviewThumbnailRequest(
   } catch (error) {
     if (!response.headersSent) {
       const mapped = mapThumbnailErrorStatus(error);
+      writePreviewError(response, mapped.status, mapped.code, mapped.message);
+    } else if (!response.writableEnded) {
+      response.end();
+    }
+    return true;
+  } finally {
+    request.off("close", onClose);
+  }
+}
+
+function mapSnapshotErrorStatus(error: unknown): {
+  readonly status: number;
+  readonly code: string;
+  readonly message: string;
+} {
+  if (error instanceof ContentBundleError) {
+    switch (error.code) {
+      case "SNAPSHOT_NOT_FOUND":
+      case "REFERENCE_INVALID":
+        return { status: 404, code: error.code, message: error.message };
+      case "LIMIT_EXCEEDED":
+        return { status: 413, code: error.code, message: error.message };
+      case "CONTENT_INVALID":
+      case "MANIFEST_INVALID":
+      case "PATH_INVALID":
+        return { status: 422, code: error.code, message: error.message };
+      case "CONTENT_UNAVAILABLE":
+      case "ABORTED":
+        return { status: 503, code: error.code, message: error.message };
+      default:
+        return { status: 400, code: error.code, message: error.message };
+    }
+  }
+  return {
+    status: 503,
+    code: "CONTENT_UNAVAILABLE",
+    message:
+      error instanceof Error
+        ? error.message
+        : "Cannot read bundle preview snapshot.",
+  };
+}
+
+export async function handlePreviewSnapshotRequest(
+  request: IncomingMessage,
+  response: ServerResponse,
+  options: PreviewSnapshotHandlerOptions,
+): Promise<boolean> {
+  const rawUrl = request.url ?? "/";
+  const rawPathname = rawUrl.split(/[?#]/, 1)[0] ?? "/";
+  if (!rawPathname.startsWith(PREVIEW_SNAPSHOT_ROUTE_PREFIX)) {
+    return false;
+  }
+
+  const port = options.getPort?.() ?? request.socket.localPort;
+  if (!allowedLoopbackHost(request.headers.host, port)) {
+    writePreviewError(
+      response,
+      403,
+      "FORBIDDEN",
+      "Forbidden: invalid Host header.",
+    );
+    return true;
+  }
+
+  const method = request.method ?? "GET";
+  if (method !== "GET" && method !== "HEAD" && method !== "OPTIONS") {
+    writePreviewError(
+      response,
+      405,
+      "METHOD_NOT_ALLOWED",
+      "Method Not Allowed",
+      {
+        allow: "GET, HEAD, OPTIONS",
+      },
+    );
+    return true;
+  }
+
+  if (method === "OPTIONS") {
+    response
+      .writeHead(204, {
+        "access-control-allow-origin": "*",
+        "access-control-allow-methods": "GET, HEAD, OPTIONS",
+        "cache-control": "no-store",
+        "referrer-policy": "no-referrer",
+        "x-content-type-options": "nosniff",
+        "content-security-policy": "default-src 'none'",
+      })
+      .end();
+    return true;
+  }
+
+  const rest = rawPathname.slice(PREVIEW_SNAPSHOT_ROUTE_PREFIX.length);
+  const slashIndex = rest.indexOf("/");
+  if (slashIndex <= 0) {
+    writePreviewError(
+      response,
+      400,
+      "INVALID_SNAPSHOT_ID",
+      "Invalid preview snapshot path.",
+    );
+    return true;
+  }
+
+  const rawCid = rest.slice(0, slashIndex);
+  const rawSnapshotId = rest.slice(slashIndex + 1);
+
+  if (rawCid.length === 0 || FORBIDDEN_RAW_CID_PATTERN.test(rawCid)) {
+    writePreviewError(
+      response,
+      400,
+      "INVALID_CID",
+      "Invalid preview snapshot CID.",
+    );
+    return true;
+  }
+
+  let decodedCid: string;
+  try {
+    decodedCid = decodeURIComponent(rawCid);
+  } catch {
+    writePreviewError(
+      response,
+      400,
+      "INVALID_CID",
+      "Malformed preview snapshot CID.",
+    );
+    return true;
+  }
+
+  if (
+    decodedCid.length === 0 ||
+    decodedCid.includes("/") ||
+    decodedCid.includes("\\") ||
+    CONTROL_CHAR_PATTERN.test(decodedCid)
+  ) {
+    writePreviewError(
+      response,
+      400,
+      "INVALID_CID",
+      "Invalid preview snapshot CID.",
+    );
+    return true;
+  }
+
+  let parsedCid: CID;
+  let canonicalCid: string;
+  try {
+    parsedCid = CID.parse(decodedCid).toV1();
+    canonicalCid = parsedCid.toString();
+  } catch {
+    writePreviewError(
+      response,
+      400,
+      "INVALID_CID",
+      "Invalid preview snapshot CID.",
+    );
+    return true;
+  }
+
+  if (
+    rawSnapshotId.length === 0 ||
+    FORBIDDEN_RAW_CID_PATTERN.test(rawSnapshotId)
+  ) {
+    writePreviewError(
+      response,
+      400,
+      "INVALID_SNAPSHOT_ID",
+      "Invalid preview snapshot ID.",
+    );
+    return true;
+  }
+
+  let decodedSnapshotId: string;
+  try {
+    decodedSnapshotId = decodeURIComponent(rawSnapshotId);
+  } catch {
+    writePreviewError(
+      response,
+      400,
+      "INVALID_SNAPSHOT_ID",
+      "Malformed preview snapshot ID.",
+    );
+    return true;
+  }
+
+  if (
+    CONTROL_CHAR_PATTERN.test(decodedSnapshotId) ||
+    !isValidSnapshotId(decodedSnapshotId)
+  ) {
+    writePreviewError(
+      response,
+      400,
+      "INVALID_SNAPSHOT_ID",
+      "Invalid preview snapshot ID.",
+    );
+    return true;
+  }
+
+  if (!options.registry.isAuthorized(canonicalCid)) {
+    writePreviewError(
+      response,
+      403,
+      "FORBIDDEN",
+      "Preview snapshot CID is not authorized in any active scope.",
+    );
+    return true;
+  }
+
+  const controller = new AbortController();
+  const onClose = () => {
+    if (!response.writableEnded) {
+      controller.abort(new Error("Client disconnected."));
+    }
+  };
+  request.once("close", onClose);
+  try {
+    const snapshot = await readBundleSnapshot(parsedCid, decodedSnapshotId, {
+      resolveCid: options.resolveCid,
+      signal: controller.signal,
+      ...(options.limits ? { limits: options.limits } : {}),
+    });
+
+    const isSvg = snapshot.mimeType === "image/svg+xml";
+    const contentType = isSvg
+      ? "image/svg+xml; charset=utf-8"
+      : snapshot.mimeType;
+    const contentSecurityPolicy = isSvg
+      ? "default-src 'none'; style-src 'unsafe-inline'; sandbox"
+      : "default-src 'none'; sandbox";
+    const etag = `"${canonicalCid}:${decodedSnapshotId}"`;
+    const commonSuccessHeaders: Record<string, string> = {
+      "x-content-type-options": "nosniff",
+      "content-security-policy": contentSecurityPolicy,
+      "cache-control": "private, max-age=31536000, immutable",
+      etag,
+      "referrer-policy": "no-referrer",
+      "cross-origin-resource-policy": "cross-origin",
+      "access-control-allow-origin": "*",
+    };
+
+    if (etagMatches(request.headers["if-none-match"], etag)) {
+      response.writeHead(304, commonSuccessHeaders).end();
+      return true;
+    }
+
+    response.writeHead(200, {
+      "content-type": contentType,
+      "content-length": String(snapshot.bytes.byteLength),
+      ...commonSuccessHeaders,
+    });
+    response.end(method === "HEAD" ? undefined : snapshot.bytes);
+    return true;
+  } catch (error) {
+    if (!response.headersSent) {
+      const mapped = mapSnapshotErrorStatus(error);
       writePreviewError(response, mapped.status, mapped.code, mapped.message);
     } else if (!response.writableEnded) {
       response.end();

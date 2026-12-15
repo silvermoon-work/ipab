@@ -18,6 +18,7 @@
   "dependencies": {
     "@ipab/app-sdk": "workspace:*",
     "@ipab/bundle": "workspace:*",
+    "@ipab/bundle-preview-ui": "workspace:*",
     "@ipab/mcp-apps-sdk": "workspace:*",
     "lucide-react": "catalog:",
     "multiformats": "catalog:",

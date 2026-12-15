@@ -12,13 +12,19 @@ import {
   type BundleCardPreview,
 } from "@ipab/bundle";
 import { listTree } from "@ipab/bundle-builder";
+import { filesystemTree } from "@ipab/bundle-builder/node";
 import { encodeUnixfsDirectory } from "@ipab/hub-protocol/unixfs";
 import { IpfsStore } from "@ipab/ipfs-store";
 import { CID } from "multiformats/cid";
 import * as raw from "multiformats/codecs/raw";
 import { sha256 } from "multiformats/hashes/sha2";
 import { afterEach, describe, expect, it } from "vitest";
-import { buildBundle, readCar, selectedTree } from "../src/authoring.js";
+import {
+  buildBundle,
+  deriveProtectedPreviewPaths,
+  readCar,
+  selectedTree,
+} from "../src/authoring.js";
 import {
   createContext,
   type Port,
@@ -30,8 +36,11 @@ import { createDaemonApiHandler, DaemonService } from "../src/daemon-api.js";
 import { createDaemonBrowserHostHandler } from "../src/daemon-browser-host.js";
 import {
   BundleCardPreviewCache,
+  buildPreviewSnapshotUrl,
   buildPreviewThumbnailUrl,
+  handlePreviewSnapshotRequest,
   handlePreviewThumbnailRequest,
+  PREVIEW_SNAPSHOT_ROUTE_PREFIX,
   PREVIEW_THUMBNAIL_ROUTE_PREFIX,
   PreviewThumbnailRegistry,
 } from "../src/daemon-preview-assets.js";
@@ -1574,6 +1583,7 @@ describe(
             description: "",
             layout: "compact",
             thumbnail: null,
+            snapshots: [],
             source: "manifest-fallback",
             degradedReason: null,
           };
@@ -1781,6 +1791,7 @@ describe(
           description: "Legacy desc",
           layout: "compact",
           thumbnail: null,
+          snapshots: [],
           source: "manifest-fallback",
           degradedReason: null,
         });
@@ -1936,5 +1947,467 @@ describe(
         await store.close().catch(() => {});
       }
     }, 20_000);
+
+    it("enforces scope auth, loopback Host, SVG/raster security headers, ETag/304, HEAD/OPTIONS, and error status mapping on /ui/preview/snapshot/<cid>/<id> (TC-05.1, TC-05.2, TC-05.3)", async () => {
+      const dir = await makeTempDir("preview-snapshot-http-");
+      const store = new IpfsStore({ dataDir: dir });
+      const registry = new PreviewThumbnailRegistry();
+
+      const validSvg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 100"><style>.box { fill: #2563eb; }</style><rect class="box" width="200" height="100"/></svg>`;
+      const unsafeSvg = `<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>`;
+      const oversizePng = new Uint8Array(1024);
+      oversizePng.set(VALID_PNG_A.slice(0, 8), 0);
+
+      const bundleCid = await putUnixfsFiles(store, {
+        ".bundle.yaml": [
+          "title: Architecture Bundle",
+          "entry: doc.json",
+          "type: .bundle-type.yaml",
+          "preview: .bundle-preview.yaml",
+        ].join("\n"),
+        ".bundle-type.yaml": "contentType: application/json\n",
+        "doc.json": JSON.stringify({ ok: true }),
+        ".bundle-preview.yaml": [
+          "title: Architecture Bundle",
+          "snapshots:",
+          "  - id: state-order",
+          "    title: Order State Machine",
+          "    path: preview/state-order.svg",
+          "    alt: Order state transitions",
+          "    width: 1200",
+          "    height: 800",
+          "  - id: slide-01",
+          "    title: Slide 01",
+          "    path: preview/slide-01.png",
+          "    width: 1920",
+          "    height: 1080",
+          "  - id: bad-svg",
+          "    path: preview/bad.svg",
+          "  - id: oversize",
+          "    path: preview/oversize.png",
+        ].join("\n"),
+        "preview/state-order.svg": validSvg,
+        "preview/slide-01.png": VALID_PNG_A,
+        "preview/bad.svg": unsafeSvg,
+        "preview/oversize.png": oversizePng,
+      });
+      const cidStr = bundleCid.toString();
+
+      expect(buildPreviewSnapshotUrl(cidStr, "state-order")).toBe(
+        `${PREVIEW_SNAPSHOT_ROUTE_PREFIX}${cidStr}/state-order`,
+      );
+      expect(
+        buildPreviewSnapshotUrl(
+          cidStr,
+          "state-order",
+          "http://127.0.0.1:41234/",
+        ),
+      ).toBe(
+        `http://127.0.0.1:41234${PREVIEW_SNAPSHOT_ROUTE_PREFIX}${cidStr}/state-order`,
+      );
+
+      let serverPort = 0;
+      const server = createServer((req, res) => {
+        void handlePreviewSnapshotRequest(req, res, {
+          registry,
+          resolveCid: (targetCid, opts) =>
+            store.block.get(targetCid.toV1().toString(), opts),
+          getPort: () => serverPort,
+          limits: {
+            previewSnapshotRasterBytes: 256,
+          },
+        }).then((handled) => {
+          if (!handled && !res.headersSent) {
+            res.writeHead(404).end("not-handled");
+          }
+        });
+      });
+
+      await new Promise<void>((accept) => {
+        server.listen(0, "127.0.0.1", () => {
+          accept();
+        });
+      });
+      const address = server.address();
+      if (!address || typeof address === "string") {
+        throw new Error("Expected numeric listening port.");
+      }
+      serverPort = address.port;
+
+      try {
+        const loopbackHeaders = { host: `127.0.0.1:${String(serverPort)}` };
+
+        // TC-05.1: Unauthorized CID -> 403
+        const unauth = await sendRawHttp({
+          port: serverPort,
+          method: "GET",
+          path: `${PREVIEW_SNAPSHOT_ROUTE_PREFIX}${cidStr}/state-order`,
+          headers: loopbackHeaders,
+        });
+        expect(unauth.status).toBe(403);
+        assertPreviewErrorHeaders(unauth.headers);
+
+        // Authorize scope
+        registry.authorize("scope-1", cidStr);
+
+        // Non-loopback Host -> 403
+        const badHost = await sendRawHttp({
+          port: serverPort,
+          method: "GET",
+          path: `${PREVIEW_SNAPSHOT_ROUTE_PREFIX}${cidStr}/state-order`,
+          headers: { host: "evil.example" },
+        });
+        expect(badHost.status).toBe(403);
+        assertPreviewErrorHeaders(badHost.headers);
+
+        // TC-05.2: Authorized SVG GET -> 200 with SVG CSP & headers
+        const svgGet = await sendRawHttp({
+          port: serverPort,
+          method: "GET",
+          path: `${PREVIEW_SNAPSHOT_ROUTE_PREFIX}${cidStr}/state-order`,
+          headers: loopbackHeaders,
+        });
+        expect(svgGet.status).toBe(200);
+        expect(svgGet.body.toString("utf8")).toBe(validSvg);
+        expect(svgGet.headers["content-type"]).toBe(
+          "image/svg+xml; charset=utf-8",
+        );
+        expect(svgGet.headers["x-content-type-options"]).toBe("nosniff");
+        expect(svgGet.headers["content-security-policy"]).toBe(
+          "default-src 'none'; style-src 'unsafe-inline'; sandbox",
+        );
+        expect(svgGet.headers["cache-control"]).toBe(
+          "private, max-age=31536000, immutable",
+        );
+        expect(svgGet.headers["referrer-policy"]).toBe("no-referrer");
+        expect(svgGet.headers["cross-origin-resource-policy"]).toBe(
+          "cross-origin",
+        );
+        expect(svgGet.headers["access-control-allow-origin"]).toBe("*");
+        const svgEtag = svgGet.headers.etag as string;
+        expect(svgEtag).toBe(`"${cidStr}:state-order"`);
+
+        // If-None-Match -> 304 with empty body
+        const svg304 = await sendRawHttp({
+          port: serverPort,
+          method: "GET",
+          path: `${PREVIEW_SNAPSHOT_ROUTE_PREFIX}${cidStr}/state-order`,
+          headers: { ...loopbackHeaders, "if-none-match": svgEtag },
+        });
+        expect(svg304.status).toBe(304);
+        expect(svg304.body.byteLength).toBe(0);
+        expect(svg304.headers.etag).toBe(svgEtag);
+        expect(svg304.headers["content-security-policy"]).toBe(
+          "default-src 'none'; style-src 'unsafe-inline'; sandbox",
+        );
+
+        // HEAD -> 200 with headers and empty body
+        const svgHead = await sendRawHttp({
+          port: serverPort,
+          method: "HEAD",
+          path: `${PREVIEW_SNAPSHOT_ROUTE_PREFIX}${cidStr}/state-order`,
+          headers: loopbackHeaders,
+        });
+        expect(svgHead.status).toBe(200);
+        expect(svgHead.body.byteLength).toBe(0);
+        expect(svgHead.headers["content-type"]).toBe(
+          "image/svg+xml; charset=utf-8",
+        );
+
+        // OPTIONS -> 204
+        const svgOptions = await sendRawHttp({
+          port: serverPort,
+          method: "OPTIONS",
+          path: `${PREVIEW_SNAPSHOT_ROUTE_PREFIX}${cidStr}/state-order`,
+          headers: loopbackHeaders,
+        });
+        expect(svgOptions.status).toBe(204);
+        expect(svgOptions.headers["access-control-allow-methods"]).toBe(
+          "GET, HEAD, OPTIONS",
+        );
+
+        // Unsupported method -> 405
+        const postRes = await sendRawHttp({
+          port: serverPort,
+          method: "POST",
+          path: `${PREVIEW_SNAPSHOT_ROUTE_PREFIX}${cidStr}/state-order`,
+          headers: loopbackHeaders,
+        });
+        expect(postRes.status).toBe(405);
+        assertPreviewErrorHeaders(postRes.headers);
+
+        // PNG snapshot -> 200 with strict sandbox CSP (no unsafe-inline)
+        const pngGet = await sendRawHttp({
+          port: serverPort,
+          method: "GET",
+          path: `${PREVIEW_SNAPSHOT_ROUTE_PREFIX}${cidStr}/slide-01`,
+          headers: loopbackHeaders,
+        });
+        expect(pngGet.status).toBe(200);
+        expect(new Uint8Array(pngGet.body)).toEqual(VALID_PNG_A);
+        expect(pngGet.headers["content-type"]).toBe("image/png");
+        expect(pngGet.headers["content-security-policy"]).toBe(
+          "default-src 'none'; sandbox",
+        );
+
+        // TC-05.3: Invalid / path-traversal snapshotId -> 400
+        for (const badId of [
+          "../secret",
+          "%2e%2e%2fsecret",
+          "Upper_Case",
+          "bad%00id",
+          "a".repeat(65),
+          "",
+        ]) {
+          const invalidRes = await sendRawHttp({
+            port: serverPort,
+            method: "GET",
+            path: `${PREVIEW_SNAPSHOT_ROUTE_PREFIX}${cidStr}/${badId}`,
+            headers: loopbackHeaders,
+          });
+          expect(invalidRes.status).toBe(400);
+          assertPreviewErrorHeaders(invalidRes.headers);
+        }
+
+        // Missing snapshotId -> 404
+        const missingRes = await sendRawHttp({
+          port: serverPort,
+          method: "GET",
+          path: `${PREVIEW_SNAPSHOT_ROUTE_PREFIX}${cidStr}/missing-view`,
+          headers: loopbackHeaders,
+        });
+        expect(missingRes.status).toBe(404);
+        assertPreviewErrorHeaders(missingRes.headers);
+
+        // Oversize snapshot -> 413
+        const oversizeRes = await sendRawHttp({
+          port: serverPort,
+          method: "GET",
+          path: `${PREVIEW_SNAPSHOT_ROUTE_PREFIX}${cidStr}/oversize`,
+          headers: loopbackHeaders,
+        });
+        expect(oversizeRes.status).toBe(413);
+        assertPreviewErrorHeaders(oversizeRes.headers);
+
+        // Invalid SVG snapshot -> 422
+        const badSvgRes = await sendRawHttp({
+          port: serverPort,
+          method: "GET",
+          path: `${PREVIEW_SNAPSHOT_ROUTE_PREFIX}${cidStr}/bad-svg`,
+          headers: loopbackHeaders,
+        });
+        expect(badSvgRes.status).toBe(422);
+        assertPreviewErrorHeaders(badSvgRes.headers);
+
+        // Revoke scope -> 403 again
+        registry.revokeScope("scope-1");
+        const revokedRes = await sendRawHttp({
+          port: serverPort,
+          method: "GET",
+          path: `${PREVIEW_SNAPSHOT_ROUTE_PREFIX}${cidStr}/state-order`,
+          headers: loopbackHeaders,
+        });
+        expect(revokedRes.status).toBe(403);
+        assertPreviewErrorHeaders(revokedRes.headers);
+      } finally {
+        await new Promise<void>((accept) => {
+          server.close(() => {
+            accept();
+          });
+        });
+        await store.close().catch(() => {});
+      }
+    });
+
+    it("protects snapshots[*].path from .bundle-ignore exclusions and degrades safely on broken preview manifest (TC-06.1)", async () => {
+      const dir = await makeTempDir("authoring-snapshot-protect-");
+      const validSvg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><rect width="100" height="100"/></svg>`;
+      const manifest = {
+        title: "Slides & Diagrams",
+        description: "",
+        entry: "doc.json",
+        type: ".bundle-type.yaml",
+        preview: ".bundle-preview.yaml",
+      };
+
+      await mkdir(join(dir, "preview", "slides"), { recursive: true });
+      await mkdir(join(dir, "preview", "diagrams"), { recursive: true });
+      await writeFile(
+        join(dir, ".bundle.yaml"),
+        [
+          "title: Slides & Diagrams",
+          "entry: doc.json",
+          "type: .bundle-type.yaml",
+          "preview: .bundle-preview.yaml",
+        ].join("\n"),
+      );
+      await writeFile(
+        join(dir, ".bundle-type.yaml"),
+        "contentType: application/json\n",
+      );
+      await writeFile(join(dir, "doc.json"), JSON.stringify({ ok: true }));
+      await writeFile(
+        join(dir, ".bundle-preview.yaml"),
+        [
+          "title: Slides & Diagrams",
+          "thumbnail:",
+          "  path: preview/thumb.png",
+          "snapshots:",
+          "  - id: slide-01",
+          "    path: preview/slides/01.webp",
+          "  - id: state-diagram",
+          "    path: preview/diagrams/state.svg",
+        ].join("\n"),
+      );
+      await writeFile(join(dir, "preview", "thumb.png"), VALID_PNG_A);
+      await writeFile(join(dir, "preview", "slides", "01.webp"), VALID_WEBP);
+      await writeFile(join(dir, "preview", "diagrams", "state.svg"), validSvg);
+
+      const tree = await filesystemTree(dir);
+      const protectedPaths = await deriveProtectedPreviewPaths(tree, manifest);
+      expect(protectedPaths).toEqual([
+        ".bundle-preview.yaml",
+        "preview/thumb.png",
+        "preview/slides/01.webp",
+        "preview/diagrams/state.svg",
+      ]);
+
+      // Ignoring preview/** must be rejected by selectedTree
+      await writeFile(join(dir, ".bundle-ignore"), "preview/**\n");
+      await expect(selectedTree(dir, undefined, undefined, {})).rejects.toThrow(
+        /Required bundle file is excluded/,
+      );
+
+      // Ignoring *.svg must also be rejected because preview/diagrams/state.svg is protected
+      await writeFile(join(dir, ".bundle-ignore"), "*.svg\n");
+      await expect(selectedTree(dir, undefined, undefined, {})).rejects.toThrow(
+        /Required bundle file is excluded: preview\/diagrams\/state\.svg/,
+      );
+
+      // Corrupted preview manifest degrades safely without throwing
+      await writeFile(join(dir, ".bundle-preview.yaml"), ":\n  - [broken");
+      const fallbackPaths = await deriveProtectedPreviewPaths(tree, manifest);
+      expect(fallbackPaths).toEqual([".bundle-preview.yaml"]);
+    });
+
+    it("projects cardPreview.snapshots in system-console-fs, authorizes bundleCid, and reads zero snapshot bytes (TC-06.2)", async () => {
+      const dir = await makeTempDir("console-fs-snapshots-");
+      const store = new IpfsStore({ dataDir: dir });
+      const previewRegistry = new PreviewThumbnailRegistry();
+      const scopeId = "console:snapshots-scope";
+
+      const validSvg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 800"><rect width="1200" height="800"/></svg>`;
+
+      const snapSvg = await putRaw(store, validSvg);
+      const snapWebp = await putRaw(store, VALID_WEBP);
+
+      const snapshotsBundleCid = await putUnixfsFiles(store, {
+        ".bundle.yaml": [
+          "title: Order Domain UML",
+          "entry: doc.json",
+          "type: .bundle-type.yaml",
+          "preview: .bundle-preview.yaml",
+        ].join("\n"),
+        ".bundle-type.yaml": "contentType: application/json\n",
+        "doc.json": JSON.stringify({ ok: true }),
+        ".bundle-preview.yaml": [
+          "title: Order Domain UML",
+          "description: State and sequence views",
+          "layout: large",
+          "snapshots:",
+          "  - id: state-order",
+          "    title: Order State Machine",
+          "    path: preview/state-order.svg",
+          "    alt: Order state flow",
+          "    width: 1200",
+          "    height: 800",
+          "  - id: seq-payment",
+          "    title: Payment Sequence",
+          "    path: preview/seq-payment.webp",
+          "    width: 1440",
+          "    height: 900",
+        ].join("\n"),
+        "preview/state-order.svg": validSvg,
+        "preview/seq-payment.webp": VALID_WEBP,
+      });
+
+      const rootDir = await encodeUnixfsDirectory([
+        { Name: "order-uml", Hash: snapshotsBundleCid, Tsize: 100 },
+      ]);
+      await store.put(rootDir.cid, rootDir.bytes);
+
+      const snapshotBlockCids = new Set([
+        snapSvg.cid.toV1().toString(),
+        snapWebp.cid.toV1().toString(),
+      ]);
+      let snapshotBlockReads = 0;
+      const originalBlockGet = store.block.get.bind(store.block);
+      const countingStore = Object.create(store) as IpfsStore;
+      Object.defineProperty(countingStore, "block", {
+        value: {
+          ...store.block,
+          get: async (cid: string, opts?: { signal?: AbortSignal }) => {
+            if (snapshotBlockCids.has(cid)) {
+              snapshotBlockReads += 1;
+            }
+            return originalBlockGet(cid, opts);
+          },
+        },
+      });
+
+      try {
+        const lsRes = await listV7ConsoleFs({
+          store: countingStore,
+          fsRootCid: rootDir.cid,
+          path: "",
+          limit: 50,
+          skipRootFiles: new Set(),
+          source: "cache",
+          previewContext: {
+            previewRegistry,
+            scopeId,
+          },
+        });
+
+        const entry = lsRes.entries.find((e) => e.name === "order-uml");
+        expect(entry?.cardPreview).toEqual({
+          title: "Order Domain UML",
+          description: "State and sequence views",
+          layout: "large",
+          thumbnail: null,
+          snapshots: [
+            {
+              id: "state-order",
+              title: "Order State Machine",
+              alt: "Order state flow",
+              width: 1200,
+              height: 800,
+              mimeType: "image/svg+xml",
+              url: `/ui/preview/snapshot/${snapshotsBundleCid.toString()}/state-order`,
+            },
+            {
+              id: "seq-payment",
+              title: "Payment Sequence",
+              alt: "Payment Sequence",
+              width: 1440,
+              height: 900,
+              mimeType: "image/webp",
+              url: `/ui/preview/snapshot/${snapshotsBundleCid.toString()}/seq-payment`,
+            },
+          ],
+          source: "preview-file",
+          degradedReason: null,
+        });
+
+        // Scope authorization must succeed even when thumbnail is null and only snapshots exist
+        expect(
+          previewRegistry.isAuthorized(snapshotsBundleCid.toString()),
+        ).toBe(true);
+        // Zero snapshot content blocks read during list projection
+        expect(snapshotBlockReads).toBe(0);
+      } finally {
+        await store.close().catch(() => {});
+      }
+    });
   },
 );

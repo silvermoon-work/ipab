@@ -1,19 +1,25 @@
 import {
+  DEFAULT_MAX_SNAPSHOT_RASTER_BYTES,
+  DEFAULT_MAX_SNAPSHOT_SVG_BYTES,
   detectSafeThumbnailMime,
   normalizeBundlePreview,
   safePath,
+  validateBundleSnapshotPath,
   validateBundleThumbnailPath,
+  validateSnapshotBytes,
   type BundlePreviewMetadata,
 } from "@ipab/bundle/data";
 import type { OpenFilePatch } from "./declarations.js";
 
 const MAX_PREVIEW_THUMBNAIL_BYTES = 524_288;
+const RESERVED_CONTROL_PATHS = [".bundle.yaml", ".bundle-ignore"] as const;
 
 export interface CardPreviewPatchInput {
   /** Required explicit Bundle-relative preview path (e.g. ctx.bundle.manifest.preview); no implicit default filename. */
   readonly previewPath: string;
   readonly preview: BundlePreviewMetadata;
   readonly thumbnailBytes?: Uint8Array;
+  readonly snapshotFiles?: Readonly<Record<string, Uint8Array>>;
 }
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
@@ -118,13 +124,39 @@ function encodePreviewYaml(preview: BundlePreviewMetadata): Uint8Array {
       lines.push(`  height: ${String(preview.thumbnail.height)}`);
     }
   }
+  if (preview.snapshots !== undefined && preview.snapshots.length > 0) {
+    lines.push("snapshots:");
+    for (const snap of preview.snapshots) {
+      lines.push(`  - id: ${yamlString(snap.id)}`);
+      lines.push(`    path: ${yamlString(snap.path)}`);
+      if (snap.title !== undefined) {
+        lines.push(`    title: ${yamlString(snap.title)}`);
+      }
+      if (snap.alt !== undefined) {
+        lines.push(`    alt: ${yamlString(snap.alt)}`);
+      }
+      if (snap.width !== undefined && snap.height !== undefined) {
+        lines.push(`    width: ${String(snap.width)}`);
+        lines.push(`    height: ${String(snap.height)}`);
+      }
+    }
+  }
   const source = lines.length === 0 ? "{}\n" : `${lines.join("\n")}\n`;
   return new TextEncoder().encode(source);
 }
 
+function bytesEqual(left: Uint8Array, right: Uint8Array): boolean {
+  if (left.byteLength !== right.byteLength) return false;
+  for (let i = 0; i < left.byteLength; i++) {
+    if (left[i] !== right[i]) return false;
+  }
+  return true;
+}
+
 /**
  * Create a validated OpenFilePatch for an Artifact Bundle's card preview manifest
- * (and optional static raster thumbnail). Requires an explicit previewPath.
+ * (and optional static raster thumbnail and/or static raster/Safe Static SVG snapshots).
+ * Requires an explicit previewPath.
  */
 export function createCardPreviewPatch(
   input: CardPreviewPatchInput,
@@ -169,6 +201,65 @@ export function createCardPreviewPatch(
     safeThumbnailBytes = new Uint8Array(input.thumbnailBytes);
   }
 
+  const declaredSnapshotPaths = new Set<string>();
+  if (normalized.snapshots !== undefined) {
+    for (const snap of normalized.snapshots) {
+      const snapPath = validateBundleSnapshotPath(snap.path);
+      if (pathsConflict(snapPath, previewPath)) {
+        throw new Error(
+          `Snapshot path "${snapPath}" conflicts with previewPath "${previewPath}"`,
+        );
+      }
+      for (const reserved of RESERVED_CONTROL_PATHS) {
+        if (pathsConflict(snapPath, reserved)) {
+          throw new Error(
+            `Snapshot path "${snapPath}" conflicts with reserved bundle path "${reserved}"`,
+          );
+        }
+      }
+      declaredSnapshotPaths.add(snapPath);
+    }
+  }
+
+  const safeSnapshotFiles = new Map<string, Uint8Array>();
+  if (input.snapshotFiles !== undefined) {
+    if (!isPlainObject(input.snapshotFiles)) {
+      throw new Error("snapshotFiles must be a plain object");
+    }
+    for (const [rawKey, rawBytes] of Object.entries(input.snapshotFiles)) {
+      const snapPath = validateBundleSnapshotPath(rawKey);
+      if (pathsConflict(snapPath, previewPath)) {
+        throw new Error(
+          `Snapshot path "${snapPath}" conflicts with previewPath "${previewPath}"`,
+        );
+      }
+      if (safeSnapshotFiles.has(snapPath)) {
+        throw new Error(`Duplicate snapshotFiles entry for "${snapPath}"`);
+      }
+      if (!declaredSnapshotPaths.has(snapPath)) {
+        throw new Error(
+          `snapshotFiles entry "${snapPath}" is not declared in preview.snapshots`,
+        );
+      }
+      if (!(rawBytes instanceof Uint8Array)) {
+        throw new Error(`snapshotFiles["${snapPath}"] must be a Uint8Array`);
+      }
+      validateSnapshotBytes(rawBytes, snapPath, {
+        maxRasterBytes: DEFAULT_MAX_SNAPSHOT_RASTER_BYTES,
+        maxSvgBytes: DEFAULT_MAX_SNAPSHOT_SVG_BYTES,
+      });
+      if (safeThumbnailBytes !== undefined && thumbnailPath === snapPath) {
+        if (!bytesEqual(safeThumbnailBytes, rawBytes)) {
+          throw new Error(
+            `Conflicting bytes provided in thumbnailBytes and snapshotFiles for "${snapPath}"`,
+          );
+        }
+      } else {
+        safeSnapshotFiles.set(snapPath, new Uint8Array(rawBytes));
+      }
+    }
+  }
+
   const yamlBytes = encodePreviewYaml(normalized);
   const patch: Record<string, Uint8Array> = {};
   Object.defineProperty(patch, previewPath, {
@@ -179,6 +270,13 @@ export function createCardPreviewPatch(
   if (safeThumbnailBytes !== undefined) {
     Object.defineProperty(patch, thumbnailPath!, {
       value: safeThumbnailBytes,
+      enumerable: true,
+      configurable: true,
+    });
+  }
+  for (const [snapPath, snapBytes] of safeSnapshotFiles.entries()) {
+    Object.defineProperty(patch, snapPath, {
+      value: snapBytes,
       enumerable: true,
       configurable: true,
     });

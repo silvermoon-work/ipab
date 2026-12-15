@@ -810,3 +810,247 @@ describe(
     });
   },
 );
+
+const VALID_SVG = encodeUtf8(
+  '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 80"><rect width="120" height="80" fill="#fff"/></svg>',
+);
+const UNSAFE_SCRIPT_SVG = encodeUtf8(
+  '<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>',
+);
+
+describe(
+  "TC-04.3 & TC-04.4: createCardPreviewPatch snapshotFiles",
+  { tags: ["unit"] },
+  () => {
+    it("TC-04.3: atomically produces frozen OpenFilePatch with manifest, thumbnail, and defensively copied snapshotFiles", () => {
+      const mutableThumb = new Uint8Array(VALID_PNG_A);
+      const mutableSvg = new Uint8Array(VALID_SVG);
+      const mutableWebp = new Uint8Array(VALID_WEBP);
+
+      const preview: BundlePreviewMetadata = {
+        title: "Order Domain",
+        layout: "large",
+        thumbnail: {
+          path: "preview/thumb.png",
+          alt: "Thumb",
+          width: 640,
+          height: 360,
+        },
+        snapshots: [
+          {
+            id: "state-order",
+            path: "preview/state.svg",
+            title: "State Machine",
+            alt: "States",
+            width: 1200,
+            height: 800,
+          },
+          {
+            id: "slide-01",
+            path: "preview/slide-01.webp",
+            title: "Slide 1",
+          },
+          {
+            id: "cover-reuse",
+            path: "preview/thumb.png",
+          },
+        ],
+      };
+
+      const patch = createCardPreviewPatch({
+        previewPath: ".bundle-preview.yaml",
+        preview,
+        thumbnailBytes: mutableThumb,
+        snapshotFiles: {
+          "preview/state.svg": mutableSvg,
+          "preview/slide-01.webp": mutableWebp,
+          "preview/thumb.png": new Uint8Array(VALID_PNG_A),
+        },
+      });
+
+      expect(Object.isFrozen(patch)).toBe(true);
+      expect(Object.keys(patch).sort()).toEqual([
+        ".bundle-preview.yaml",
+        "preview/slide-01.webp",
+        "preview/state.svg",
+        "preview/thumb.png",
+      ]);
+
+      // Mutate caller buffers after patch creation
+      mutableThumb.fill(0);
+      mutableSvg.fill(0);
+      mutableWebp.fill(0);
+
+      expect(patch["preview/thumb.png"]).toEqual(VALID_PNG_A);
+      expect(patch["preview/state.svg"]).toEqual(VALID_SVG);
+      expect(patch["preview/slide-01.webp"]).toEqual(VALID_WEBP);
+      expect(parseBundlePreview(patch[".bundle-preview.yaml"]!)).toEqual(
+        preview,
+      );
+
+      // Empty snapshots array is omitted from YAML
+      const emptySnapsPatch = createCardPreviewPatch({
+        previewPath: ".bundle-preview.yaml",
+        preview: { title: "Empty Snaps", snapshots: [] },
+      });
+      const yaml = new TextDecoder().decode(
+        emptySnapsPatch[".bundle-preview.yaml"],
+      );
+      expect(yaml).not.toContain("snapshots:");
+    });
+
+    it("TC-04.4: rejects unsafe SVG, undeclared/conflicting/invalid snapshotFiles, magic mismatch, and oversized payloads", () => {
+      // Non-plain snapshotFiles
+      expect(() =>
+        createCardPreviewPatch({
+          previewPath: ".bundle-preview.yaml",
+          preview: { title: "Bad" },
+          snapshotFiles: [] as unknown as Record<string, Uint8Array>,
+        }),
+      ).toThrow("plain object");
+
+      // Duplicate snapshot id
+      expect(() =>
+        createCardPreviewPatch({
+          previewPath: ".bundle-preview.yaml",
+          preview: {
+            snapshots: [
+              { id: "dup", path: "preview/a.svg" },
+              { id: "dup", path: "preview/b.svg" },
+            ],
+          },
+        }),
+      ).toThrow();
+
+      // Snapshot path conflicts with previewPath
+      expect(() =>
+        createCardPreviewPatch({
+          previewPath: "preview/a.svg",
+          preview: {
+            snapshots: [{ id: "a", path: "preview/a.svg" }],
+          },
+          snapshotFiles: {
+            "preview/a.svg": VALID_SVG,
+          },
+        }),
+      ).toThrow("conflicts with previewPath");
+
+      // Undeclared path in snapshotFiles
+      expect(() =>
+        createCardPreviewPatch({
+          previewPath: ".bundle-preview.yaml",
+          preview: {
+            snapshots: [{ id: "a", path: "preview/a.svg" }],
+          },
+          snapshotFiles: {
+            "preview/a.svg": VALID_SVG,
+            "preview/undeclared.png": VALID_PNG_A,
+          },
+        }),
+      ).toThrow("not declared in preview.snapshots");
+
+      // Non-Uint8Array value in snapshotFiles
+      expect(() =>
+        createCardPreviewPatch({
+          previewPath: ".bundle-preview.yaml",
+          preview: {
+            snapshots: [{ id: "a", path: "preview/a.svg" }],
+          },
+          snapshotFiles: {
+            "preview/a.svg": "bad" as unknown as Uint8Array,
+          },
+        }),
+      ).toThrow("Uint8Array");
+
+      // Empty bytes
+      expect(() =>
+        createCardPreviewPatch({
+          previewPath: ".bundle-preview.yaml",
+          preview: {
+            snapshots: [{ id: "a", path: "preview/a.svg" }],
+          },
+          snapshotFiles: {
+            "preview/a.svg": new Uint8Array(0),
+          },
+        }),
+      ).toThrow();
+
+      // Unsafe SVG with <script>
+      expect(() =>
+        createCardPreviewPatch({
+          previewPath: ".bundle-preview.yaml",
+          preview: {
+            snapshots: [{ id: "a", path: "preview/a.svg" }],
+          },
+          snapshotFiles: {
+            "preview/a.svg": UNSAFE_SCRIPT_SVG,
+          },
+        }),
+      ).toThrow();
+
+      // Extension/magic mismatch
+      expect(() =>
+        createCardPreviewPatch({
+          previewPath: ".bundle-preview.yaml",
+          preview: {
+            snapshots: [{ id: "a", path: "preview/a.webp" }],
+          },
+          snapshotFiles: {
+            "preview/a.webp": VALID_PNG_A,
+          },
+        }),
+      ).toThrow();
+
+      // Oversized SVG (> 512 KiB)
+      const oversizedSvg = encodeUtf8(
+        `<svg xmlns="http://www.w3.org/2000/svg"><desc>${"x".repeat(524_289)}</desc></svg>`,
+      );
+      expect(() =>
+        createCardPreviewPatch({
+          previewPath: ".bundle-preview.yaml",
+          preview: {
+            snapshots: [{ id: "a", path: "preview/a.svg" }],
+          },
+          snapshotFiles: {
+            "preview/a.svg": oversizedSvg,
+          },
+        }),
+      ).toThrow();
+
+      // Oversized raster (> 1 MiB)
+      const oversizedPng = new Uint8Array(1_048_577);
+      oversizedPng.set(VALID_PNG_A, 0);
+      expect(() =>
+        createCardPreviewPatch({
+          previewPath: ".bundle-preview.yaml",
+          preview: {
+            snapshots: [{ id: "a", path: "preview/a.png" }],
+          },
+          snapshotFiles: {
+            "preview/a.png": oversizedPng,
+          },
+        }),
+      ).toThrow();
+
+      // Conflicting bytes between thumbnailBytes and snapshotFiles on shared path
+      expect(() =>
+        createCardPreviewPatch({
+          previewPath: ".bundle-preview.yaml",
+          preview: {
+            thumbnail: {
+              path: "preview/thumb.png",
+              alt: "",
+              width: null,
+              height: null,
+            },
+            snapshots: [{ id: "cover", path: "preview/thumb.png" }],
+          },
+          thumbnailBytes: VALID_PNG_A,
+          snapshotFiles: {
+            "preview/thumb.png": VALID_PNG_B,
+          },
+        }),
+      ).toThrow("Conflicting bytes");
+    });
+  },
+);

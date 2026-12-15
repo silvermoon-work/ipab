@@ -10,13 +10,22 @@ import {
   safePath,
 } from "./parsing.js";
 import {
+  DEFAULT_MAX_PREVIEW_SNAPSHOTS,
+  DEFAULT_MAX_SNAPSHOT_RASTER_BYTES,
+  DEFAULT_MAX_SNAPSHOT_SVG_BYTES,
+  MAX_PREVIEW_SNAPSHOTS,
+  MAX_SNAPSHOT_RASTER_BYTES,
+  MAX_SNAPSHOT_SVG_BYTES,
   PREVIEW_MANIFEST_DEFAULT_BYTES,
   PREVIEW_MANIFEST_MAX_BYTES,
   PREVIEW_THUMBNAIL_DEFAULT_BYTES,
   PREVIEW_THUMBNAIL_MAX_BYTES,
   detectSafeThumbnailMime,
+  detectSnapshotMimeTypeFromPath,
   parseBundlePreviewStructure,
+  validateBundleSnapshotPath,
   validateBundleThumbnailPath,
+  validateSnapshotBytes,
 } from "./preview-model.js";
 import {
   decodeSchema,
@@ -46,6 +55,9 @@ export const bundleLimits: Readonly<BundleLimits> = Object.freeze({
   documentBytes: 8 * 1024 * 1024,
   previewManifestBytes: PREVIEW_MANIFEST_DEFAULT_BYTES,
   previewThumbnailBytes: PREVIEW_THUMBNAIL_DEFAULT_BYTES,
+  previewMaxSnapshots: DEFAULT_MAX_PREVIEW_SNAPSHOTS,
+  previewSnapshotRasterBytes: DEFAULT_MAX_SNAPSHOT_RASTER_BYTES,
+  previewSnapshotSvgBytes: DEFAULT_MAX_SNAPSHOT_SVG_BYTES,
   nodes: 100_000,
 });
 export function resolveBundleLimits(
@@ -71,6 +83,21 @@ export function resolveBundleLimits(
     throw new ContentBundleError(
       "OPTIONS_INVALID",
       `previewThumbnailBytes cannot exceed ${String(PREVIEW_THUMBNAIL_MAX_BYTES)} bytes.`,
+    );
+  if (limits.previewMaxSnapshots > MAX_PREVIEW_SNAPSHOTS)
+    throw new ContentBundleError(
+      "OPTIONS_INVALID",
+      `previewMaxSnapshots cannot exceed ${String(MAX_PREVIEW_SNAPSHOTS)}.`,
+    );
+  if (limits.previewSnapshotRasterBytes > MAX_SNAPSHOT_RASTER_BYTES)
+    throw new ContentBundleError(
+      "OPTIONS_INVALID",
+      `previewSnapshotRasterBytes cannot exceed ${String(MAX_SNAPSHOT_RASTER_BYTES)} bytes.`,
+    );
+  if (limits.previewSnapshotSvgBytes > MAX_SNAPSHOT_SVG_BYTES)
+    throw new ContentBundleError(
+      "OPTIONS_INVALID",
+      `previewSnapshotSvgBytes cannot exceed ${String(MAX_SNAPSHOT_SVG_BYTES)} bytes.`,
     );
   return limits;
 }
@@ -478,6 +505,7 @@ async function operation(
           limits.previewManifestBytes,
           charge,
           previewPath,
+          { maxSnapshots: limits.previewMaxSnapshots, manifest },
         );
       } catch (cause) {
         throw contextual(cause, previewPath, "", [], options.signal);
@@ -509,6 +537,42 @@ async function operation(
           detectSafeThumbnailMime(thumbBytes, thumbPath);
         } catch (cause) {
           throw contextual(cause, thumbPath, "", [], options.signal);
+        }
+      }
+      if (parsedPreview.snapshots !== undefined) {
+        for (const snap of parsedPreview.snapshots) {
+          const snapPath = validateBundleSnapshotPath(snap.path, manifest);
+          if (!files.has(snapPath))
+            throw new ContentBundleError(
+              "REFERENCE_INVALID",
+              "Declared preview snapshot file does not exist.",
+              snapPath,
+            );
+          try {
+            const expectedMime = detectSnapshotMimeTypeFromPath(snapPath);
+            const maxSnapBytes =
+              expectedMime === "image/svg+xml"
+                ? limits.previewSnapshotSvgBytes
+                : limits.previewSnapshotRasterBytes;
+            let snapBytes: Uint8Array;
+            if (snapPath === path && entryBytes !== undefined) {
+              if (entryBytes.byteLength > maxSnapBytes)
+                throw new ContentBundleError(
+                  "LIMIT_EXCEEDED",
+                  "Snapshot exceeds its byte limit.",
+                  snapPath,
+                );
+              snapBytes = entryBytes;
+            } else {
+              snapBytes = await bytesAt(snapPath, maxSnapBytes);
+            }
+            validateSnapshotBytes(snapBytes, snapPath, {
+              maxRasterBytes: limits.previewSnapshotRasterBytes,
+              maxSvgBytes: limits.previewSnapshotSvgBytes,
+            });
+          } catch (cause) {
+            throw contextual(cause, snapPath, "", [], options.signal);
+          }
         }
       }
       preview = parsedPreview;

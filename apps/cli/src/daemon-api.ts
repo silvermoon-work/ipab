@@ -79,6 +79,7 @@ import {
   type SetSessionNoteResult,
 } from "./session-note.js";
 import {
+  buildPreviewSnapshotUrl,
   buildPreviewThumbnailUrl,
   BundleCardPreviewCache,
   DAEMON_API_PREVIEW_SCOPE_ID,
@@ -885,6 +886,17 @@ export interface DaemonCardPreviewThumbnail {
   readonly url: string;
 }
 
+export interface DaemonCardPreviewSnapshot {
+  readonly id: string;
+  readonly path: string;
+  readonly title: string | null;
+  readonly alt: string;
+  readonly width: number | null;
+  readonly height: number | null;
+  readonly mimeType: BundleCardPreview["snapshots"][number]["mimeType"];
+  readonly url: string;
+}
+
 export interface DaemonCardPreview {
   readonly cid: string;
   readonly schemaCid: string;
@@ -893,6 +905,7 @@ export interface DaemonCardPreview {
   readonly description: string;
   readonly layout: BundleCardPreview["layout"];
   readonly thumbnail: DaemonCardPreviewThumbnail | null;
+  readonly snapshots: readonly DaemonCardPreviewSnapshot[];
   readonly source: BundleCardPreview["source"];
   readonly degradedReason: BundleCardPreview["degradedReason"];
 }
@@ -1321,9 +1334,12 @@ export class DaemonService {
     preview: BundleCardPreview,
     scopeId: string = DAEMON_API_PREVIEW_SCOPE_ID,
   ): DaemonCardPreview {
+    const baseOrigin = this.daemonLoopbackOrigin();
+    if (preview.thumbnail !== null || preview.snapshots.length > 0) {
+      this.previewThumbnailRegistry.authorize(scopeId, preview.cid);
+    }
     let thumbnail: DaemonCardPreviewThumbnail | null = null;
     if (preview.thumbnail !== null) {
-      this.previewThumbnailRegistry.authorize(scopeId, preview.cid);
       thumbnail = {
         path: preview.thumbnail.path,
         mimeType: preview.thumbnail.mimeType,
@@ -1331,9 +1347,21 @@ export class DaemonService {
         alt: preview.thumbnail.alt,
         width: preview.thumbnail.width,
         height: preview.thumbnail.height,
-        url: buildPreviewThumbnailUrl(this.daemonLoopbackOrigin(), preview.cid),
+        url: buildPreviewThumbnailUrl(baseOrigin, preview.cid),
       };
     }
+    const snapshots: DaemonCardPreviewSnapshot[] = preview.snapshots.map(
+      (snapshot) => ({
+        id: snapshot.id,
+        path: snapshot.path,
+        title: snapshot.title,
+        alt: snapshot.alt,
+        width: snapshot.width,
+        height: snapshot.height,
+        mimeType: snapshot.mimeType,
+        url: buildPreviewSnapshotUrl(preview.cid, snapshot.id, baseOrigin),
+      }),
+    );
     return {
       cid: preview.cid,
       schemaCid: preview.schemaCid,
@@ -1342,6 +1370,7 @@ export class DaemonService {
       description: preview.description,
       layout: preview.layout,
       thumbnail,
+      snapshots,
       source: preview.source,
       degradedReason: preview.degradedReason,
     };

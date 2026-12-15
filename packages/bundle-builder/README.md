@@ -23,11 +23,13 @@ fresh byte stream and each `list` returns the same directory.
 `memoryTree`, `fileTree`, `memoryFile`, `listTree`, `readBytes`, `streamChunks`
 provide small VFS helpers. `encodePreviewManifest` and `withBundleCardPreview`
 serialize and immutably attach declarative card preview metadata (requiring an
-explicit `previewPath` with no implicit default filename) and optional static
-raster thumbnails while updating `.bundle.yaml`'s `preview` reference.
-`filesystemTree(directory)` from `@ipab/bundle-builder/node` is an explicit
-directory-bound Node adapter that rejects symlinks and nonregular files. Paths
-in the virtual protocol use `/`, not OS separators.
+explicit `previewPath` with no implicit default filename), optional static
+raster thumbnails, and optional multi-view/multi-page `snapshots`
+(`snapshotFiles`, supporting static raster images and Safe Static SVG) while
+updating `.bundle.yaml`'s `preview` reference. `filesystemTree(directory)` from
+`@ipab/bundle-builder/node` is an explicit directory-bound Node adapter that
+rejects symlinks and nonregular files. Paths in the virtual protocol use `/`,
+not OS separators.
 
 The importer is fixed: CIDv1/SHA-256, raw leaves, 256 KiB chunks, balanced
 174-child nodes, small raw file self-roots, no mode/mtime, no directory

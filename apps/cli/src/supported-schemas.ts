@@ -21,7 +21,8 @@ import {
 import { HostError } from "./errors.js";
 
 export const supportedSchemasPath = "resources/supported-schemas.car";
-const carBytes = bundleLimits.bytes + bundleLimits.files * 128;
+const maxSchemas = 2048;
+const carBytes = bundleLimits.parsingBytes + maxSchemas * 128;
 
 function budget(signal?: AbortSignal) {
   let work = 0;
@@ -47,7 +48,7 @@ export async function buildSupportedSchemas(
   options: ReadOptions = {},
 ): Promise<Uint8Array | undefined> {
   if (!paths.size) return undefined;
-  if (paths.size > bundleLimits.files)
+  if (paths.size > maxSchemas)
     throw new HostError("Too many supported Schema source files.");
   const limits = budget(options.signal);
   const blocks = new Map<string, SchemaBlock>();
@@ -115,7 +116,7 @@ export async function readSupportedSchemas(
   try {
     const iterator = await CarBlockIterator.fromIterable(bounded());
     const roots = await iterator.getRoots();
-    if (!roots.length || roots.length > bundleLimits.files)
+    if (!roots.length || roots.length > maxSchemas)
       throw new HostError(
         "Supported Schemas CAR requires a bounded nonempty root list.",
       );

@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { CID } from "multiformats/cid";
 import { bundleLimits, ContentBundleError, openBundle } from "@ipab/bundle";
@@ -81,7 +81,7 @@ describe("getBundle edge cases", { tags: ["mock"] }, () => {
     }
   });
 
-  it("rejects trees exceeding depth limits or byte budgets", async () => {
+  it("preserves tree depth protection while streaming downloads above 64 MiB", async () => {
     const cid = await jsonBundle(store, noteType, { ok: true });
     const rootCid = CID.parse(cid);
     const readSpy = vi.spyOn(store, "read");
@@ -99,17 +99,15 @@ describe("getBundle edge cases", { tags: ["mock"] }, () => {
       "exceeds Bundle limits",
     );
 
-    // File stream exceeding bundleLimits.bytes
     const chunk = new Uint8Array(1024 * 1024);
-    const chunksNeeded = Math.floor(bundleLimits.bytes / chunk.length) + 2;
-    let firstCall = true;
-    readSpy.mockImplementation(() => {
-      if (firstCall) {
-        firstCall = false;
+    const chunksNeeded = 65;
+    const fileCid = CID.createV1(0x55, rootCid.multihash);
+    readSpy.mockImplementation((target) => {
+      if (target.toString() === rootCid.toString()) {
         return Promise.resolve({
           type: "directory",
           entries: async function* () {
-            yield await Promise.resolve({ name: "huge.bin", cid: rootCid });
+            yield await Promise.resolve({ name: "huge.bin", cid: fileCid });
           },
         } as unknown as Awaited<ReturnType<IpfsStore["read"]>>);
       }
@@ -121,8 +119,9 @@ describe("getBundle edge cases", { tags: ["mock"] }, () => {
         },
       } as unknown as Awaited<ReturnType<IpfsStore["read"]>>);
     });
-    await expect(getBundle(store, cid, join(work, "huge"))).rejects.toThrow(
-      "exceeds byte budget",
+    const destination = await getBundle(store, cid, join(work, "huge"));
+    expect((await stat(join(destination, "huge.bin"))).size).toBe(
+      chunksNeeded * chunk.length,
     );
   });
 });

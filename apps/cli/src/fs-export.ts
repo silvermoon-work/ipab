@@ -3,10 +3,10 @@ import {
   lstat,
   mkdir,
   mkdtemp,
+  open,
   readdir,
   realpath,
   rm,
-  writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { bundleLimits } from "@ipab/bundle";
@@ -122,23 +122,32 @@ export async function exportFsTarget(
     }
   }
 
-  let singleFileBytes: Uint8Array | undefined;
+  let singleFileContent: Uint8Array | AsyncIterable<Uint8Array> | undefined;
   let kind: FsExportKind;
-  const files = new Map<string, Uint8Array>();
+  const files = new Map<string, AsyncIterable<Uint8Array>>();
   let totalBytes = 0;
+  async function* track(content: AsyncIterable<Uint8Array>) {
+    for await (const chunk of content) {
+      options.signal?.throwIfAborted();
+      totalBytes += chunk.byteLength;
+      yield chunk;
+    }
+  }
 
   if (exportCid.code === 0x71) {
     kind = "cbor";
-    singleFileBytes = await store.block.get(exportCid.toString(), readOptions);
-    if (singleFileBytes.byteLength > bundleLimits.bytes) {
-      throw new HostError("Download exceeds byte budget.");
-    }
+    singleFileContent = await store.block.get(
+      exportCid.toString(),
+      readOptions,
+    );
+    totalBytes = singleFileContent.byteLength;
   } else if (exportCid.code === 0x55) {
     kind = "raw";
-    singleFileBytes = await store.block.get(exportCid.toString(), readOptions);
-    if (singleFileBytes.byteLength > bundleLimits.bytes) {
-      throw new HostError("Download exceeds byte budget.");
-    }
+    singleFileContent = await store.block.get(
+      exportCid.toString(),
+      readOptions,
+    );
+    totalBytes = singleFileContent.byteLength;
   } else {
     const rootNode = await store.read(exportCid, readOptions);
     if (rootNode.type === "directory") {
@@ -147,7 +156,7 @@ export async function exportFsTarget(
         relPath: string,
         depth: number,
       ): Promise<void> => {
-        if (depth > bundleLimits.depth || files.size > bundleLimits.files) {
+        if (depth > bundleLimits.depth) {
           throw new HostError("Download tree exceeds Bundle limits.");
         }
         const node = await store.read(root, readOptions);
@@ -159,52 +168,30 @@ export async function exportFsTarget(
             await visit(item.cid, nextPath, depth + 1);
           }
         } else {
-          if (files.size >= bundleLimits.files) {
-            throw new HostError("Download tree exceeds file count limit.");
-          }
-          const chunks: Uint8Array[] = [];
-          let size = 0;
-          for await (const chunk of node.content()) {
-            totalBytes += chunk.byteLength;
-            size += chunk.byteLength;
-            if (totalBytes > bundleLimits.bytes) {
-              throw new HostError("Download exceeds byte budget.");
-            }
-            chunks.push(chunk);
-          }
-          const value = new Uint8Array(size);
-          let offset = 0;
-          for (const chunk of chunks) {
-            value.set(chunk, offset);
-            offset += chunk.byteLength;
-          }
-          files.set(relPath, value);
+          files.set(relPath, track(node.content()));
         }
       };
       await visit(exportCid, "", 0);
       kind = files.has(".bundle.yaml") ? "bundle" : "directory";
     } else {
       kind = "file";
-      const chunks: Uint8Array[] = [];
-      let size = 0;
-      for await (const chunk of rootNode.content()) {
-        size += chunk.byteLength;
-        if (size > bundleLimits.bytes) {
-          throw new HostError("Download exceeds byte budget.");
-        }
-        chunks.push(chunk);
-      }
-      const value = new Uint8Array(size);
-      let offset = 0;
-      for (const chunk of chunks) {
-        value.set(chunk, offset);
-        offset += chunk.byteLength;
-      }
-      singleFileBytes = value;
+      singleFileContent = track(rootNode.content());
     }
   }
 
-  if (singleFileBytes !== undefined) {
+  if (singleFileContent !== undefined) {
+    const content = singleFileContent;
+    const write = async (path: string) => {
+      const handle = await open(path, "wx", 0o600);
+      try {
+        await handle.writeFile(content, { signal: options.signal });
+      } catch (cause) {
+        await handle.close();
+        await rm(path);
+        throw cause;
+      }
+      await handle.close();
+    };
     const fileKind = kind as "file" | "raw" | "cbor";
     const fileName = deriveSingleFileName(
       options.sourcePath,
@@ -217,7 +204,7 @@ export async function exportFsTarget(
       );
       const destination = join(tempDir, fileName);
       try {
-        await writeFile(destination, singleFileBytes, { flag: "wx" });
+        await write(destination);
       } catch (cause) {
         await rm(tempDir, { recursive: true, force: true }).catch(() => {});
         throw cause;
@@ -230,7 +217,7 @@ export async function exportFsTarget(
         raw,
         destination,
         filesWritten: 1,
-        bytesWritten: singleFileBytes.byteLength,
+        bytesWritten: totalBytes,
       };
     }
 
@@ -270,7 +257,7 @@ export async function exportFsTarget(
     }
 
     try {
-      await writeFile(destination, singleFileBytes, { flag: "wx" });
+      await write(destination);
     } catch (cause) {
       if (nodeError(cause, "EEXIST")) {
         throw new HostError(
@@ -289,7 +276,7 @@ export async function exportFsTarget(
       raw,
       destination,
       filesWritten: 1,
-      bytesWritten: singleFileBytes.byteLength,
+      bytesWritten: totalBytes,
     };
   }
 
@@ -323,7 +310,7 @@ export async function exportFsTarget(
     const written =
       files.size === 0
         ? (await mkdir(directory, { recursive: true }), directory)
-        : await scaffoldFiles(directory, files);
+        : await scaffoldFiles(directory, files, readOptions);
     return {
       targetCid: targetCid.toString(),
       cid: exportCid.toString(),

@@ -101,8 +101,8 @@ export function validateConfiguration(value: unknown): StoreConfiguration {
     for (const [key, limit] of Object.entries(record.limits))
       if (
         !Object.hasOwn(defaultContentLimits, key) ||
-        !Number.isSafeInteger(limit) ||
-        limit <= 0
+        (!(limit === Infinity && ["bytes", "blocks"].includes(key)) &&
+          (!Number.isSafeInteger(limit) || limit <= 0))
       )
         throw new Error("Invalid IPFS content capacity.");
   }

@@ -719,7 +719,7 @@ export async function buildBundle(
 }
 export async function scaffoldFiles(
   directory: string,
-  files: ReadonlyMap<string, string | Uint8Array>,
+  files: ReadonlyMap<string, string | Uint8Array | AsyncIterable<Uint8Array>>,
   options: AuthoringOptions = {},
 ): Promise<string> {
   const root = resolve(directory);

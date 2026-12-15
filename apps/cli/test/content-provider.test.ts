@@ -95,7 +95,7 @@ describe("CAR content packaging", { tags: ["mock"] }, () => {
     expect(cids).toContain(cborCid.toString());
   });
 
-  it("enforces byte and block budget limits in contentCar and shallowContentCar", async () => {
+  it("enforces per-block byte limits in contentCar and shallowContentCar", async () => {
     const oversized = new Uint8Array(1024);
     const fakeStore = IpfsStore.fromClient({
       block: {
@@ -104,12 +104,12 @@ describe("CAR content packaging", { tags: ["mock"] }, () => {
     });
     const fakeBlock = vi
       .spyOn(fakeStore.block, "get")
-      .mockResolvedValue(new Uint8Array(65 * 1024 * 1024));
+      .mockResolvedValue(new Uint8Array(2 * 1024 * 1024 + 1));
     await expect(contentCar(fakeStore, [root])).rejects.toThrow(
-      "exceeds byte budget",
+      "block exceeds byte limit",
     );
     await expect(shallowContentCar(fakeStore, [root], [])).rejects.toThrow(
-      "exceeds byte budget",
+      "block exceeds byte limit",
     );
     fakeBlock.mockRestore();
     await fakeStore.close();

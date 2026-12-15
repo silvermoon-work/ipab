@@ -1,4 +1,4 @@
-import { ContentError, IpfsStore, openContent } from "@ipab/ipfs-store";
+import { ContentError, openContent, prepareContent } from "@ipab/ipfs-store";
 import type { UnixfsNode } from "@ipab/ipfs-store";
 import { CID } from "multiformats/cid";
 import { ContentBundleError } from "./errors.js";
@@ -33,11 +33,11 @@ import type {
 } from "./types.js";
 
 export const bundleLimits: Readonly<BundleLimits> = Object.freeze({
-  bytes: 64 * 1024 * 1024,
-  blocks: 16_384,
+  bytes: Infinity,
+  blocks: Infinity,
   blockBytes: 2 * 1024 * 1024,
   parsingBytes: 64 * 1024 * 1024,
-  files: 2048,
+  files: Infinity,
   depth: 64,
   jsonDepth: 64,
   validationDepth: 64,
@@ -55,8 +55,8 @@ export function resolveBundleLimits(
   for (const [key, value] of Object.entries(limits))
     if (
       !Object.hasOwn(bundleLimits, key) ||
-      !Number.isSafeInteger(value) ||
-      value <= 0
+      (!(value === Infinity && ["bytes", "blocks", "files"].includes(key)) &&
+        (!Number.isSafeInteger(value) || value <= 0))
     )
       throw new ContentBundleError(
         "OPTIONS_INVALID",
@@ -162,14 +162,17 @@ function reader(
               const cid = CID.parse(value);
               const bytes = await source.resolveCid(cid, options ?? {});
               const key = cid.toV1().toString();
-              if (!seen.has(key)) {
+              if (
+                (Number.isFinite(limits.bytes) ||
+                  Number.isFinite(limits.blocks)) &&
+                !seen.has(key)
+              ) {
                 seen.add(key);
                 bytesRead += bytes.byteLength;
                 if (bytesRead > limits.bytes || seen.size > limits.blocks)
-                  throw new ContentBundleError(
-                    "LIMIT_EXCEEDED",
+                  throw new ContentError(
+                    "capacity_exceeded",
                     "File stream block/byte budget exceeded.",
-                    path,
                   );
               }
               return bytes;
@@ -248,21 +251,38 @@ async function operation(
       "CONTENT_INVALID",
       "Bundle root must be a UnixFS directory CID.",
     );
-  const store = IpfsStore.fromClient(
-    {
-      block: {
-        get: async (value, request) =>
-          options.resolveCid(CID.parse(value), request ?? {}),
+  const seen = new Set<string>();
+  let bytesRead = 0;
+  const source = {
+    block: {
+      get: async (value: string, request: { signal?: AbortSignal } = {}) => {
+        const cid = CID.parse(value);
+        const bytes = await options.resolveCid(cid, request);
+        if (Number.isFinite(limits.bytes) || Number.isFinite(limits.blocks)) {
+          const key = cid.toV1().toString();
+          if (!seen.has(key)) {
+            seen.add(key);
+            bytesRead += bytes.byteLength;
+            if (bytesRead > limits.bytes || seen.size > limits.blocks)
+              throw new ContentError(
+                "capacity_exceeded",
+                "Bundle block/byte budget exceeded.",
+              );
+          }
+        }
+        return bytes;
       },
     },
-    {
-      bytes: limits.bytes,
-      blocks: limits.blocks,
-      blockBytes: limits.blockBytes,
-      depth: limits.depth,
-    },
-  );
-  const request = options.signal ? { signal: options.signal } : {};
+  };
+  const access = {
+    cacheBlocks: false,
+    signal: options.signal ?? new AbortController().signal,
+    retainedBlocks: new Map<string, Uint8Array>(),
+    retentionBudget: { bytes: 0, limit: limits.bytes },
+    maxBlockBytes: limits.blockBytes,
+    maxDagBlocks: limits.blocks,
+    depth: limits.depth,
+  };
   const files = new Set<string>();
   const directories = new Set<string>();
   let parsed = 0,
@@ -285,8 +305,24 @@ async function operation(
   };
   const join = (base: string, path: string) =>
     base ? `${base}/${safePath(path)}` : safePath(path);
-  const read = (path: string) =>
-    store.read(path ? `${cid.toString()}/${path}` : cid, request);
+  const read = async (path: string): Promise<UnixfsNode> => {
+    const node = await openContent(
+      source,
+      path ? `${cid.toString()}/${path}` : cid.toString(),
+      access,
+    );
+    if (
+      node.type !== "directory" &&
+      node.type !== "file" &&
+      node.type !== "raw"
+    )
+      throw new ContentBundleError(
+        "CONTENT_INVALID",
+        "Unsupported UnixFS node.",
+        path,
+      );
+    return node;
+  };
   const shallow = options.shallow === true;
   const bytesAt = async (path: string, maximum: number) => {
     safePath(path);
@@ -309,7 +345,7 @@ async function operation(
     return bytes;
   };
   const index = async (path: string, depth: number): Promise<void> => {
-    charge();
+    options.signal?.throwIfAborted();
     if (depth > limits.depth)
       throw new ContentBundleError(
         "LIMIT_EXCEEDED",
@@ -360,7 +396,7 @@ async function operation(
           "Bundle root must be a UnixFS directory CID.",
         );
     } else {
-      await store.prepare(cid, request);
+      await prepareContent(source, cid.toString(), access);
       await index("", 0);
     }
     const manifest = parseBundleManifest(
@@ -394,10 +430,10 @@ async function operation(
       );
     const path = manifest.entry;
     const validation = entryValidation(schema.type);
-    let entryBytes: Uint8Array;
+    let entryBytes: Uint8Array | undefined;
     try {
-      entryBytes = await bytesAt(path, limits.documentBytes);
       if (validation.status !== "unsupported") {
+        entryBytes = await bytesAt(path, limits.documentBytes);
         const value = parseData(
           entryBytes,
           schema.type.contentType.toLowerCase(),
@@ -410,6 +446,14 @@ async function operation(
             charge,
             depth: limits.validationDepth,
           });
+      } else {
+        const node = await read(path);
+        if (node.type !== "raw" && node.type !== "file")
+          throw new ContentBundleError(
+            "CONTENT_INVALID",
+            "Expected a regular file.",
+            path,
+          );
       }
     } catch (cause) {
       throw contextual(cause, path, "", [], options.signal);
@@ -451,7 +495,7 @@ async function operation(
           );
         try {
           let thumbBytes: Uint8Array;
-          if (thumbPath === path) {
+          if (thumbPath === path && entryBytes !== undefined) {
             if (entryBytes.byteLength > limits.previewThumbnailBytes)
               throw new ContentBundleError(
                 "LIMIT_EXCEEDED",
@@ -484,8 +528,6 @@ async function operation(
     });
   } catch (cause) {
     throw contextual(cause, cid.toString(), "", [], options.signal);
-  } finally {
-    await store.close();
   }
 }
 export async function openBundle(

@@ -12,8 +12,8 @@ import {
   ListToolsRequestSchema,
   ReadResourceRequestSchema,
 } from "@modelcontextprotocol/sdk/types.js";
-import type { JsonRpcMessage } from "@ipab/app-sdk";
-import type { KernelChannelEndpoint } from "@ipab/app-sdk/protocol";
+import type { JsonRpcMessage } from "@ipab/app-protocol";
+import type { KernelChannelEndpoint } from "@ipab/app-protocol/protocol";
 import { IpfsStore } from "@ipab/ipfs-store";
 import { createDaemonApiHandler, DaemonService } from "../src/daemon-api.js";
 import {

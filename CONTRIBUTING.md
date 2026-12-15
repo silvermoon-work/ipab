@@ -1,7 +1,7 @@
 # Contributing
 
-本仓库为 IPAB 核心仓，包含 6 个 npm 交付包（内核、协议与宿主：
-`@ipab/ipfs-store`、`@ipab/bundle`、`@ipab/bundle-builder`、
+本仓库为 IPAB 核心仓，包含 7 个 npm 交付包（内核、协议与宿主：
+`@ipab/app-protocol`、`@ipab/ipfs-store`、`@ipab/bundle`、`@ipab/bundle-builder`、
 `@ipab/hub-protocol`、`@ipab/hub`、`@ipab/cli`）。Layer 0 `@ipab/app-sdk`
 与上层 SDK、开发者 UI 组件共 5 包由
 [`silvermoon-work/ipab-sdk`](https://github.com/silvermoon-work/ipab-sdk)
@@ -18,22 +18,40 @@ pnpm check
 
 ### Layer 0 ABI 跨仓边界与发布交接
 
-CLI／Daemon 的运行期依赖 `@ipab/app-sdk` 通过 catalog 固定为 registry
-已发布的 `0.1.0-rc.1`，根入口和 `/protocol` 均来自安装包，不从另一仓源码或
-`file:`／`link:` 路径读取。SDK 仓的上层包使用同仓 `workspace:*`，Layer 0
-自身仍无运行期依赖。SDK 仓消费 registry CLI／Bundle 作为开发工具不构成
-Layer 0 → CLI 的包级依赖环。新 ABI 必须先经 SDK 仓验证并按授权发布，再显式
-升级核心 catalog／锁文件；本次迁移不改 ABI，也不发布或重发现有版本。
+`@ipab/app-protocol` 是唯一权威 ABI/IPC 契约，候选 `0.1.0-rc.0`，
+零运行期依赖。CLI／Daemon 通过同仓 `workspace:*` 生产依赖协议，SDK 实现
+只作为开发依赖测试旧 App 兼容。SDK 仓的新 `app-sdk` 候选依赖 registry
+协议并从原根入口与 `/protocol` 兼容重导出，context 获取、legacy 适配、
+extension helper 与有界流仍留在 SDK。两仓不使用持久 `file:`／`link:` 或
+相对源码依赖。SDK 开发工具消费核心 CLI／Bundle 不构成协议运行期依赖环。
 
-本仓继续逐包发布其余 6 包；`@ipab/app-sdk` 已从本仓发布标签／输入映射、
-Turbo 交付任务与安装 smoke 的本地 tarball 清单移除。安装 smoke 会额外从
-安装后的 CLI 解析并加载 registry ABI 根入口与 `/protocol`，不把 SDK 仓候选
-源码的验证冒充 registry 新版本验证。
+本仓逐包交付 7 包；`app-sdk` 仍在 SDK 仓的 5 包交付清单。核心 smoke 验证
+7 个安装包、CLI 无 SDK 生产依赖、协议零依赖、两入口共享错误构造器及真实
+校验错误。SDK 的临时安装联调另验证其两入口重导出和同进程 `instanceof`；
+旧版 SDK 内置构造器或独立打包副本不保证与新协议构造器身份相同。
+
+包名调研的 npmx.dev 请求受到 429 限流，不能据此判断可用性；本机配置的
+官方 registry 首次返回明确 404，但随后已读到占位版本 `0.0.0-stage`
+（2026-12-15T15:49:00.764Z）与 `0.0.0`（2026-12-15T15:52:08.207Z），
+`latest` 指向 `0.0.0`。包已存在，目标候选 `0.1.0-rc.0` 仍不可用；
+占位存在不能证明实现可用、Publisher 已配置或本次有发布权限，不覆盖或回退
+使用这些占位。正式发布前仍须重新核实权限与版本资格。SDK 正常 registry
+冻结安装／根检查须等待它存在；允许用真实协议 tarball 在临时环境联调，
+但不能伪造 registry integrity、提交源码链接或把联调报告为正常冻结安装成功。
+
+发布顺序为协议 → 新 App SDK → 按实际依赖需要的上层包／CLI；
+现有其他核心包的新功能发版另行准备，不隐式混入本次契约提取。
+每包都须准确 main SHA 的 main-push CI 与完整 Release 矩阵／聚合检查成功，
+registry 内部依赖可用，再取得准确版本和提交的明确发布授权。
+新增协议 Trusted Publisher 需由 npm 管理员配置为 organization
+`silvermoon-work`、repository `ipab`、workflow `publish-npm.yaml`、
+environment `npm`。
 
 `@ipab/app-sdk` 的 npm Trusted Publisher **仍需在 npm 后台由获授权者调整**：
 GitHub organization `silvermoon-work`、repository `ipab-sdk`、
 workflow 文件名 `publish-npm.yaml`、environment `npm`。应在迁移合入两仓后、
-首次从 SDK 仓发布另行授权的新版本之前，从旧 `ipab` 绑定切换；本次不修改
+首次从 SDK 仓发布另行授权的新版本之前，从旧 `ipab` 绑定切换；协议提取不改变
+这一 App SDK 归属。本次不修改
 npm 账户配置、不发布 npm／CAR、不推发布标签。现有 `0.1.0-rc.1` 保持可用，
 不因迁仓重新发布；未来发布须有 SDK 仓准确 main SHA 的 CI 与完整
 Release validation 成功证据，不能复用旧仓证据。
@@ -42,22 +60,27 @@ Release validation 成功证据，不能复用旧仓证据。
 
 ### 核心 CLI rc.25 候选
 
-候选基于 main `38b91c4ab7cd7eafae5e4e2412a833fc98e73fb1`，逐包顺序为：
+候选已整合 main `e71dd81a1b6ca30ad78bfc829d1b66c33469c24f` 的协议提取，
+在核心仓 7 包交付基线上准备以下 5 包，逐包顺序为：
 
-1. `@ipab/ipfs-store@0.1.0-rc.10`：容量与缓存修复。
-2. `@ipab/bundle@0.1.0-rc.15`：预览快照与 SVG 支持。
-3. `@ipab/bundle-builder@0.1.0-rc.15`：CAR 与预览构建。
-4. `@ipab/cli@0.1.0-rc.25`：Session 身份、便签、嵌入与预览，以及拆仓交付。
+1. `@ipab/app-protocol@0.1.0-rc.0`：权威 ABI/IPC 契约，须先于 CLI 发布。
+2. `@ipab/ipfs-store@0.1.0-rc.10`：容量与缓存修复。
+3. `@ipab/bundle@0.1.0-rc.15`：预览快照与 SVG 支持。
+4. `@ipab/bundle-builder@0.1.0-rc.15`：CAR 与预览构建。
+5. `@ipab/cli@0.1.0-rc.25`：Session 身份、便签、嵌入与预览，以及拆仓交付。
 
 CLI 静态依赖 Bundle 新增的快照导出，不能只发 CLI 并复用 Bundle rc.14。
 内部运行期依赖继续使用 `workspace:*`，打包时解析为上述准确候选版本；
 catalog 与锁文件中的已发布 SDK 传递依赖保留原版本，不替换为尚未发布的候选。
 四个内置 App 模板的 CLI 默认构建版本同步到 rc.25，SDK 版本不变。
-Hub、Hub Protocol 与迁仓后的 App SDK 复用已发布 rc.1，不发布新 SDK，
-不包含独立进行、尚未合入的 protocol 提取。
+Hub、Hub Protocol 继续沿用已发布 rc.1；迁仓后的 App SDK 仅作为开发依赖
+复用已发布 rc.1，本批次不发布新 SDK。CLI 生产依赖同仓协议包，不再依赖 SDK。
+协议占位版本不代表实现已发布；其 npm Trusted Publisher 必须由获授权者在
+npm 后台核实／配置为 `silvermoon-work/ipab`、`publish-npm.yaml`、
+environment `npm`，未确认前阻止协议发布。本次不修改 npm 账户配置。
 
 这只是准备记录，不代表已发布或授权发布。候选必须通过原有四项 90%
-覆盖率、完整 Release validation 与安装 smoke；合并后须重新取得准确 main
+覆盖率、完整 Release validation 与 7 包安装 smoke；合并后须重新取得准确 main
 SHA 的 main-push CI 与完整三环境 Release validation（九个矩阵项和聚合检查）
 成功证据。只有用户明确授权准确版本与冻结 main SHA 后，才可逐包推发布标签，
 通过 Trusted Publishing 发布；每个上游候选须先在 registry 可用再发布下游。
@@ -300,7 +323,7 @@ skillPath 发现（旧 v2/v3/v4 使用 Meta），
 不触碰开发者全局 Skills。
 
 `pnpm build` 后执行 `pnpm test-package-smoke` 只做 npm 交付安装 smoke：
-从 `deliverable.yaml` 发现六个非 private 交付包，分别打包为 tarball，
+从 `deliverable.yaml` 发现七个非 private 交付包，分别打包为 tarball，
 在独立临时消费目录从这些 tarball 安装，加载公开 JS 入口并运行 CLI `--version`。
 CLI 另用隔离状态目录执行 `pin list`，确认不再暴露 seed builtin pins，
 并只读验证安装后的 Skill seed CAR 可加载；

@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
-import type { JsonRpcMessage } from "@ipab/app-sdk";
-import type { KernelChannelEndpoint } from "@ipab/app-sdk/protocol";
+import type { JsonRpcMessage } from "@ipab/app-protocol";
+import type { KernelChannelEndpoint } from "@ipab/app-protocol/protocol";
 import { createKernelChannelTransport } from "../src/daemon-session-registry.js";
 
 function createFakeEndpoint(initiallyClosed = false) {

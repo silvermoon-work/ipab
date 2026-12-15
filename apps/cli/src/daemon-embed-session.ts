@@ -1,9 +1,9 @@
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
-import type { JsonRpcMessage } from "@ipab/app-sdk";
+import type { JsonRpcMessage } from "@ipab/app-protocol";
 import type {
   KernelChannelEndpoint,
   KernelChannelHandler,
-} from "@ipab/app-sdk/protocol";
+} from "@ipab/app-protocol/protocol";
 import type {
   CallToolResult,
   ReadResourceResult,

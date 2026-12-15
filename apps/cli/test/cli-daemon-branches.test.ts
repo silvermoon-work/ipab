@@ -45,7 +45,7 @@ import type { DaemonClient, PreparedRun } from "../src/daemon-client.js";
 import { DaemonMcpServer } from "../src/daemon-mcp.js";
 import { HostError } from "../src/host-error.js";
 import { State } from "../src/state.js";
-import { IPAB_CHANNEL_PRE_LISTENER_BUFFER } from "@ipab/app-sdk/protocol";
+import { IPAB_CHANNEL_PRE_LISTENER_BUFFER } from "@ipab/app-protocol/protocol";
 
 const SAMPLE_CID =
   "bafkreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku";

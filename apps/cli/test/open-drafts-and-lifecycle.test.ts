@@ -21,7 +21,7 @@ import {
   type SessionRunHost,
   type SessionStateEvent,
 } from "../src/daemon-session-registry.js";
-import type { ShutdownResponseFrame } from "@ipab/app-sdk/protocol";
+import type { ShutdownResponseFrame } from "@ipab/app-protocol/protocol";
 import {
   createDaemonBrowserHostHandler,
   renderBrowserHostHtml,

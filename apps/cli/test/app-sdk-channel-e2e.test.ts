@@ -3,7 +3,7 @@ import { spawn } from "node:child_process";
 import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import type { KernelChannelHandler } from "@ipab/app-sdk/protocol";
+import type { KernelChannelHandler } from "@ipab/app-protocol/protocol";
 import { ContextServer } from "../src/ipc.js";
 import { Ownership } from "../src/history.js";
 import { appSchemaCid, OutputSpace } from "../src/space.js";
@@ -54,7 +54,8 @@ describe(
         `
 const sdkUrl = ${JSON.stringify(new URL(`file:///${APP_SDK_ENTRY.replace(/\\/g, "/")}`).href)};
 (async () => {
-  const { getAppContext, IpabAbiError } = await import(sdkUrl);
+  const { getAppContext } = await import(sdkUrl);
+  const { IpabAbiError } = await import(${JSON.stringify(import.meta.resolve("@ipab/app-protocol"))});
   const ctx = getAppContext({ minAbiVersion: 1 });
   let rejectedCode = null;
   try {

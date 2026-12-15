@@ -4,8 +4,8 @@ import { createServer, request as httpRequest } from "node:http";
 import type { AddressInfo } from "node:net";
 import { join, resolve } from "node:path";
 import type { ChildProcess } from "node:child_process";
-import type { JsonRpcMessage } from "@ipab/app-sdk";
-import type { KernelChannelEndpoint } from "@ipab/app-sdk/protocol";
+import type { JsonRpcMessage } from "@ipab/app-protocol";
+import type { KernelChannelEndpoint } from "@ipab/app-protocol/protocol";
 import { IpfsStore } from "@ipab/ipfs-store";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import {

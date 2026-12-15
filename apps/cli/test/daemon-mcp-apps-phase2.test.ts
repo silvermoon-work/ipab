@@ -15,8 +15,8 @@ import {
   UI_RPC_HEADER_NAME,
   UI_SESSION_COOKIE_NAME,
 } from "../src/daemon-browser-host.js";
-import type { JsonRpcMessage } from "@ipab/app-sdk";
-import type { KernelChannelEndpoint } from "@ipab/app-sdk/protocol";
+import type { JsonRpcMessage } from "@ipab/app-protocol";
+import type { KernelChannelEndpoint } from "@ipab/app-protocol/protocol";
 import {
   MCP_APPS_EXTENSION_ID,
   MCP_APPS_MIME_TYPE,

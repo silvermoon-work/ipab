@@ -13,13 +13,13 @@ import {
   IPAB_SHUTDOWN_NEGOTIATION_CAPABILITY,
   IpabAbiError,
   type ShutdownRequestReason,
-} from "@ipab/app-sdk";
+} from "@ipab/app-protocol";
 import {
   isShutdownResponseFrame,
   type ShutdownCancelFrame,
   type ShutdownRequestFrame,
   type ShutdownResponseFrame,
-} from "@ipab/app-sdk/protocol";
+} from "@ipab/app-protocol/protocol";
 import { parseOpenDescriptor, type OpenDescriptor } from "@ipab/bundle/open";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";

@@ -1380,8 +1380,6 @@ describe("runPreparedApp", { tags: ["unit"] }, () => {
         if (req.requestId === "req-accept") {
           return {
             accepted: true,
-            code: "CLEAN_CLOSE",
-            reason: "bye",
             finalize: () => {
               clearInterval(timer);
             },
@@ -1476,8 +1474,6 @@ describe("runPreparedApp", { tags: ["unit"] }, () => {
       {
         requestId: "req-accept",
         decision: "accepted",
-        code: "CLEAN_CLOSE",
-        reason: "bye",
       },
     ]);
     expect(mock.unregisterMock).toHaveBeenCalledWith("sess-1", {
@@ -1967,7 +1963,8 @@ describe("runPreparedApp", { tags: ["unit"] }, () => {
 
     // Category A2: stateless MCP channel (no open-session) -> sends unhandled and closes ipab.mcp channel safely
     const entryA2 = await writeChildScript(`
-      process.on("message", (frame) => {
+      // Send the raw legacy response before the bootstrap's default unhandled response.
+      process.prependListener("message", (frame) => {
         if (!frame || typeof frame !== "object") return;
         if (frame.id === 1) {
           process.send({
@@ -1984,6 +1981,8 @@ describe("runPreparedApp", { tags: ["unit"] }, () => {
             kind: "lifecycle.shutdown.response",
             requestId: frame.requestId,
             decision: "unhandled",
+            code: "LEGACY_STATELESS",
+            reason: "The stateless channel can close.",
           });
           return;
         }
@@ -2037,7 +2036,14 @@ describe("runPreparedApp", { tags: ["unit"] }, () => {
       { heartbeatIntervalMs: 15, openBrowser: false },
     );
     expect(codeA2).toBe(0);
-    expect(acksA2).toEqual([{ requestId: "req-a2", decision: "unhandled" }]);
+    expect(acksA2).toEqual([
+      {
+        requestId: "req-a2",
+        decision: "unhandled",
+        code: "LEGACY_STATELESS",
+        reason: "The stateless channel can close.",
+      },
+    ]);
     expect(mockA2.channelCloseMock).toHaveBeenCalledWith(
       expect.any(String),
       "ch-1",

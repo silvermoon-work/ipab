@@ -505,10 +505,78 @@ describe(
       });
       expect(fakeChild.kill).not.toHaveBeenCalled();
 
+      const requestCount = sentFrames.length;
+      const superseded = managed.requestShutdown!({
+        requestId: "req-superseded",
+        reason: "user_close",
+        graceMs: 2000,
+      });
+      const duplicate = managed.requestShutdown!({
+        requestId: "req-superseded",
+        reason: "user_close",
+        graceMs: 2000,
+      });
+      expect(sentFrames).toHaveLength(requestCount + 1);
+      const controller = new AbortController();
+      const aborted = managed.requestShutdown!({
+        requestId: "req-aborted",
+        reason: "daemon_shutdown",
+        graceMs: Number.NaN,
+        signal: controller.signal,
+      });
+      await expect(superseded).resolves.toBeNull();
+      await expect(duplicate).resolves.toBeNull();
+      controller.abort();
+      await expect(aborted).resolves.toBeNull();
+      expect(sentFrames).toContainEqual({
+        version: 1,
+        kind: "lifecycle.shutdown.cancel",
+        requestId: "req-aborted",
+      });
+      const afterAbort = sentFrames.length;
+      await expect(
+        managed.requestShutdown!({
+          requestId: "req-already-aborted",
+          reason: "user_close",
+          graceMs: 2000,
+          signal: controller.signal,
+        }),
+      ).resolves.toBeNull();
+      fakeChild.connected = false;
+      await expect(
+        managed.requestShutdown!({
+          requestId: "req-disconnected",
+          reason: "user_close",
+          graceMs: 2000,
+        }),
+      ).resolves.toBeNull();
+      managed.cancelShutdown!("req-disconnected");
+      expect(sentFrames).toHaveLength(afterAbort);
+      fakeChild.connected = true;
+      fakeChild.send.mockImplementationOnce((frame, callback) => {
+        sentFrames.push(frame);
+        callback?.(new Error("IPC send failed."));
+        return false;
+      });
+      await expect(
+        managed.requestShutdown!({
+          requestId: "req-send-error",
+          reason: "user_close",
+          graceMs: 2000,
+        }),
+      ).resolves.toBeNull();
+      const pendingAtExit = managed.requestShutdown!({
+        requestId: "req-exit",
+        reason: "user_close",
+        graceMs: 2000,
+      });
+
       // Clean close
       fakeChild.exitCode = 0;
       fakeChild.emit("close", 0, null);
       await managed.exited;
+      await expect(pendingAtExit).resolves.toBeNull();
+      expect(fakeChild.kill).not.toHaveBeenCalled();
     });
 
     it("TC-14: maps all 4 shutdown negotiation outcomes and NEVER silently escalates to Force Kill", async () => {
@@ -1583,6 +1651,473 @@ describe(
       );
     });
 
+    it.each([
+      {
+        reason: "idle_timeout",
+        params: {},
+        status: "finished",
+        reasonCode: "idle_timeout",
+        exitCode: 0,
+      },
+      {
+        reason: "daemon_shutdown",
+        params: { exitCode: 0 },
+        status: "finished",
+        reasonCode: "daemon_shutdown",
+        exitCode: 0,
+      },
+      {
+        reason: "embed_parent_cleanup",
+        params: { exitCode: null },
+        status: "finished",
+        reasonCode: "embed_parent_cleanup",
+        exitCode: 0,
+      },
+      {
+        reason: "user_close",
+        params: { exitCode: 0 },
+        status: "finished",
+        reasonCode: "completed",
+        exitCode: 0,
+      },
+      {
+        reason: "user_close",
+        params: { exitCode: 130, cancelled: true, error: "User cancelled." },
+        status: "interrupted",
+        reasonCode: "user_cancelled",
+        exitCode: 130,
+      },
+      {
+        reason: "user_close",
+        params: { exitCode: 130, signal: "SIGINT" },
+        status: "interrupted",
+        reasonCode: "external_interrupt",
+        exitCode: 130,
+      },
+      {
+        reason: "user_close",
+        params: { exitCode: null, signal: "SIGINT" },
+        status: "interrupted",
+        reasonCode: "external_interrupt",
+        exitCode: 1,
+      },
+      {
+        reason: "user_close",
+        params: { crashed: true, error: "Commit failed." },
+        status: "crashed",
+        reasonCode: "app_error",
+        exitCode: 1,
+      },
+      {
+        reason: "user_close",
+        params: { exitCode: 7 },
+        status: "crashed",
+        reasonCode: "app_exit_nonzero",
+        exitCode: 7,
+      },
+    ] as const)(
+      "reconciles CLI exit before its shutdown acknowledgement: $reason / $reasonCode",
+      async ({ reason, params, status, reasonCode, exitCode }) => {
+        const reg = new SessionRegistry({
+          stateDir: await makeTempDir("cli-exit-before-ack"),
+          shutdownNegotiationTimeoutMs: 1_000,
+          isProcessAlive: () => false,
+        });
+        const session = await reg.registerCliSession({
+          mode: "open",
+          pid: 58301,
+          capabilities: ["shutdown-negotiation"],
+        });
+        const closing = reg.requestGracefulShutdown(session.sessionId, {
+          reason,
+        });
+        await vi.waitFor(async () => {
+          const heartbeat = await reg.heartbeatCliSession(session.sessionId);
+          expect(heartbeat.closeRequest).not.toBeNull();
+        });
+        await reg.unregisterCliSession(session.sessionId, params);
+        const result = await closing;
+        expect(result).toMatchObject({
+          status,
+          saved: false,
+          outputCid: null,
+          negotiation: {
+            outcome:
+              status === "finished" ? "exited_gracefully" : "exited_abnormally",
+            decision: status === "finished" ? "accepted" : "no_response",
+            appReason: null,
+            appCode: null,
+            exitCode,
+            signal: "signal" in params ? params.signal : null,
+          },
+        });
+        expect(reg.snapshotSession(session.sessionId)?.reason?.code).toBe(
+          reasonCode,
+        );
+      },
+    );
+
+    it("backfills delayed CLI exit metadata without duplicating terminal events", async () => {
+      const stateDir = await makeTempDir("cli-terminal-backfill");
+      const outputCid = await fakeCid("late-cli-output");
+      let alive = true;
+      const reg = new SessionRegistry({
+        stateDir,
+        isProcessAlive: () => alive,
+        killProcessTree: () => {
+          alive = false;
+          return { killed: true, method: "pid" };
+        },
+      });
+      const clean = await reg.registerCliSession({ mode: "open" });
+      const crashed = await reg.registerCliSession({ mode: "exec" });
+      await reg.unregisterCliSession(clean.sessionId, { exitCode: 0 });
+      await reg.unregisterCliSession(crashed.sessionId, {
+        crashed: true,
+        error: "Exit acknowledgement pending.",
+      });
+
+      const killed = await reg.registerCliSession({ mode: "exec", pid: 58305 });
+      await reg.killSession(killed.sessionId);
+      await reg.unregisterCliSession(killed.sessionId);
+      await reg.unregisterCliSession(killed.sessionId, {
+        exitCode: 137,
+        signal: "SIGKILL",
+        cancelled: true,
+        crashed: false,
+        error: "Killed by user.",
+      });
+      expect(reg.snapshotSession(killed.sessionId)).toMatchObject({
+        status: "interrupted",
+        reason: { exitCode: 137, signal: "SIGKILL" },
+      });
+      const onState = vi.fn<() => void>();
+      const unsubscribe = reg.subscribeSessionEvents(clean.sessionId, onState);
+      try {
+        expect(
+          await reg.unregisterCliSession(clean.sessionId, {
+            exitCode: 0,
+            signal: null,
+            cancelled: false,
+            crashed: false,
+            error: null,
+            outputCid,
+            saved: true,
+          }),
+        ).toMatchObject({ status: "finished", outputCid });
+        const eventCount = onState.mock.calls.length;
+        await reg.unregisterCliSession(clean.sessionId, {});
+        await reg.unregisterCliSession(clean.sessionId, {
+          exitCode: 0,
+          signal: null,
+          cancelled: false,
+          crashed: false,
+          outputCid,
+          error: null,
+        });
+        expect(onState).toHaveBeenCalledTimes(eventCount);
+        expect(reg.snapshotSession(clean.sessionId)).toMatchObject({
+          status: "finished",
+          saved: true,
+          outputCid,
+        });
+
+        await reg.unregisterCliSession(crashed.sessionId, {
+          exitCode: 9,
+          cancelled: false,
+          crashed: true,
+          error: "App failed.",
+        });
+        await reg.unregisterCliSession(crashed.sessionId, {
+          signal: "SIGTERM",
+        });
+        expect(reg.snapshotSession(crashed.sessionId)).toMatchObject({
+          status: "crashed",
+          reason: { exitCode: 9, signal: "SIGTERM" },
+          outputCid: null,
+        });
+        await reg.unregisterCliSession(crashed.sessionId, {});
+        expect(reg.snapshotSession(crashed.sessionId)?.reason).toMatchObject({
+          exitCode: 9,
+          signal: "SIGTERM",
+        });
+      } finally {
+        unsubscribe();
+      }
+    });
+
+    it("resumes accepted CLI shutdown without a second request and publishes only the authoritative clean exit", async () => {
+      const outputCid = await fakeCid("cli-retried-clean-output");
+      const publishOutput = vi.fn<NonNullable<SessionRunHost["publishOutput"]>>(
+        (target, cid) => Promise.resolve({ target, cid }),
+      );
+      const reg = new SessionRegistry({
+        stateDir: await makeTempDir("cli-phase2-resume"),
+        shutdownNegotiationTimeoutMs: 1_000,
+        graceMs: 10,
+        runHost: Object.assign(new FakeSessionRunHost(), { publishOutput }),
+        isProcessAlive: () => true,
+      });
+      const session = await reg.registerCliSession({
+        mode: "open",
+        pid: 58302,
+        capabilities: ["shutdown-negotiation"],
+      });
+      const closing = reg.requestGracefulShutdown(session.sessionId);
+      const request = await vi.waitFor(async () => {
+        const heartbeat = await reg.heartbeatCliSession(session.sessionId);
+        expect(heartbeat.closeRequest).not.toBeNull();
+        return heartbeat.closeRequest!;
+      });
+      await reg.heartbeatCliSession(session.sessionId, {
+        shutdownAck: {
+          requestId: request.requestId,
+          decision: "accepted",
+          code: "DRAFT_SUSPENDED",
+          reason: "Draft retained.",
+        },
+      });
+      expect(await closing).toMatchObject({
+        status: "closing",
+        negotiation: { outcome: "timed_out", timeoutPhase: "process_exit" },
+      });
+      expect(publishOutput).not.toHaveBeenCalled();
+
+      const resumed = reg.requestGracefulShutdown(session.sessionId, {
+        exitGraceMs: 1_000,
+        publishTarget: "docs/confirmed",
+      });
+      expect(
+        (await reg.heartbeatCliSession(session.sessionId)).closeRequest,
+      ).toBeNull();
+      await reg.unregisterCliSession(session.sessionId, {
+        exitCode: 0,
+        saved: true,
+        outputCid,
+      });
+      expect(await resumed).toMatchObject({
+        status: "finished",
+        saved: true,
+        outputCid,
+        published: { target: "docs/confirmed", cid: outputCid },
+        negotiation: {
+          outcome: "exited_gracefully",
+          decision: "accepted",
+          appCode: "DRAFT_SUSPENDED",
+          appReason: "Draft retained.",
+          exitCode: 0,
+        },
+      });
+      expect(publishOutput).toHaveBeenCalledOnce();
+      expect(
+        await reg.requestGracefulShutdown(session.sessionId),
+      ).toMatchObject({
+        status: "finished",
+        outputCid,
+        published: { target: "docs/confirmed", cid: outputCid },
+      });
+      expect(publishOutput).toHaveBeenCalledOnce();
+      expect(
+        await reg.closeSessionVerified({
+          sessionId: session.sessionId,
+          action: "close",
+        }),
+      ).toMatchObject({ status: "completed", processExited: true, outputCid });
+    });
+
+    it.each(["negotiation_response", "process_exit"] as const)(
+      "allows explicit Force Kill to preempt CLI shutdown during %s",
+      async (phase) => {
+        let alive = true;
+        const killProcessTree = vi.fn(() => {
+          const killed = alive;
+          alive = false;
+          return { killed, method: "pid" as const };
+        });
+        const reg = new SessionRegistry({
+          stateDir: await makeTempDir("cli-shutdown-force-kill"),
+          shutdownNegotiationTimeoutMs: 1_000,
+          graceMs: 1_000,
+          isProcessAlive: () => alive,
+          killProcessTree,
+        });
+        const session = await reg.registerCliSession({
+          mode: "exec",
+          pid: 58303,
+          capabilities: ["shutdown-negotiation"],
+        });
+        const closing = reg.requestGracefulShutdown(session.sessionId);
+        const request = await vi.waitFor(async () => {
+          const heartbeat = await reg.heartbeatCliSession(session.sessionId);
+          expect(heartbeat.closeRequest).not.toBeNull();
+          return heartbeat.closeRequest!;
+        });
+        if (phase === "process_exit") {
+          await reg.heartbeatCliSession(session.sessionId, {
+            shutdownAck: {
+              requestId: request.requestId,
+              decision: "accepted",
+              code: "READY",
+            },
+          });
+          await new Promise<void>((resolve) => setImmediate(resolve));
+        }
+        expect(killProcessTree).not.toHaveBeenCalled();
+        expect(await reg.killSession(session.sessionId)).toMatchObject({
+          killed: true,
+          processExited: true,
+          status: "interrupted",
+        });
+        expect(await closing).toMatchObject({
+          negotiation: {
+            outcome: "exited_abnormally",
+            decision: phase === "process_exit" ? "accepted" : "no_response",
+          },
+        });
+        expect(reg.snapshotSession(session.sessionId)?.status).toBe(
+          "interrupted",
+        );
+        expect(killProcessTree).toHaveBeenCalledOnce();
+      },
+    );
+
+    it.each([
+      "rejected",
+      "negotiation_timeout",
+      "process_exit",
+      "cancelled",
+    ] as const)(
+      "reports verified CLI close honestly after %s",
+      async (outcome) => {
+        const killProcessTree = vi.fn(() => ({
+          killed: true,
+          method: "pid" as const,
+        }));
+        const reg = new SessionRegistry({
+          stateDir: await makeTempDir("verified-cli-outcome"),
+          killProcessTree,
+        });
+        const session = await reg.registerCliSession({
+          mode: "open",
+          pid: 58309,
+          capabilities: ["shutdown-negotiation"],
+        });
+        const closing = reg.closeSessionVerified({
+          sessionId: session.sessionId,
+          action: "close",
+          waitTimeoutMs: 1_000,
+        });
+        const request = await vi.waitFor(
+          async () => {
+            const heartbeat = await reg.heartbeatCliSession(session.sessionId);
+            expect(heartbeat.closeRequest).not.toBeNull();
+            return heartbeat.closeRequest!;
+          },
+          { interval: 1 },
+        );
+        if (outcome === "cancelled") {
+          await reg.unregisterCliSession(session.sessionId, {
+            exitCode: 0,
+            cancelled: true,
+          });
+        } else if (outcome !== "negotiation_timeout") {
+          await reg.heartbeatCliSession(session.sessionId, {
+            shutdownAck: {
+              requestId: request.requestId,
+              decision: outcome === "rejected" ? "rejected" : "accepted",
+            },
+          });
+        }
+        const result = await closing;
+        expect(result).toMatchObject({
+          status:
+            outcome === "cancelled"
+              ? "failed"
+              : outcome === "rejected"
+                ? "rejected"
+                : "timed_out",
+          processExited: outcome === "cancelled",
+          outputCid: null,
+        });
+        if (outcome === "process_exit") {
+          expect(result.negotiation?.timeoutPhase).toBe("process_exit");
+          expect(result.error).toBe(
+            "Application accepted shutdown but did not exit within grace period.",
+          );
+        } else if (outcome === "cancelled") {
+          expect(result.negotiation?.outcome).toBe("exited_abnormally");
+          expect(result.error).toBe("CLI session cancelled.");
+        } else {
+          expect(result.error).toBeTruthy();
+          expect(result.error).toBe(result.negotiation?.appReason);
+        }
+        expect(killProcessTree).not.toHaveBeenCalled();
+      },
+    );
+
+    it("refuses cleanup without a known dead PID and never confuses cleanup with negotiation", async () => {
+      let alive = true;
+      const reg = new SessionRegistry({
+        stateDir: await makeTempDir("verified-cli-cleanup"),
+        isProcessAlive: () => alive,
+      });
+      const known = await reg.registerCliSession({ mode: "open", pid: 58304 });
+      expect(
+        await reg.closeSessionVerified({
+          sessionId: known.sessionId,
+          action: "cleanup",
+        }),
+      ).toMatchObject({ status: "failed", processExited: false });
+      await reg.unregisterCliSession(known.sessionId, { exitCode: 7 });
+      await expect(
+        reg.requestGracefulShutdown(known.sessionId),
+      ).rejects.toThrow(/PID still appears alive/);
+      expect(
+        await reg.closeSessionVerified({
+          sessionId: known.sessionId,
+          action: "close",
+        }),
+      ).toMatchObject({ status: "failed", processExited: false });
+      const liveCleanup = await reg.closeSessionVerified({
+        sessionId: known.sessionId,
+        action: "cleanup",
+      });
+      expect(liveCleanup).toMatchObject({
+        status: "failed",
+        processExited: false,
+      });
+      expect(liveCleanup.error).toContain("still appears alive");
+      const unknown = await reg.registerCliSession({ mode: "open" });
+      await reg.unregisterCliSession(unknown.sessionId, { crashed: true });
+      const unknownCleanup = await reg.closeSessionVerified({
+        sessionId: unknown.sessionId,
+        action: "cleanup",
+      });
+      expect(unknownCleanup).toMatchObject({
+        status: "failed",
+        processExited: false,
+      });
+      expect(unknownCleanup.error).toContain("PID is unknown");
+      alive = false;
+      expect(
+        await reg.closeSessionVerified({
+          sessionId: known.sessionId,
+          action: "cleanup",
+        }),
+      ).toMatchObject({
+        status: "completed",
+        processExited: true,
+        negotiation: null,
+        outputCid: null,
+      });
+      expect(
+        await reg.closeSessionVerified({
+          sessionId: known.sessionId,
+          action: "cleanup",
+        }),
+      ).toMatchObject({ status: "completed", negotiation: null });
+    });
+
     it("handles CLI-origin Category A1/B legacy fallback acks without Phase 2 stall or stuck closing", async () => {
       const stateDir = await makeTempDir("cli-legacy-cat-a1-b");
       const reg = new SessionRegistry({
@@ -1768,6 +2303,281 @@ describe(
       });
     });
 
+    it.each([
+      { exitCode: 0, signal: null, status: "finished" },
+      { exitCode: 7, signal: null, status: "crashed" },
+      { exitCode: 130, signal: "SIGINT", status: "interrupted" },
+    ] as const)(
+      "reports a natural startup exit with code $exitCode without sending shutdown or publishing failed output",
+      async ({ exitCode, signal, status }) => {
+        const outputCid = await fakeCid(`startup-output-${exitCode}`);
+        const publishOutput = vi.fn<
+          NonNullable<SessionRunHost["publishOutput"]>
+        >((target, cid) => Promise.resolve({ target, cid }));
+        let releaseDownstream!: () => void;
+        const downstreamGate = new Promise<void>((resolve) => {
+          releaseDownstream = resolve;
+        });
+        let resolveExit!: (exit: ManagedDaemonAppExit) => void;
+        const requestShutdown = vi.fn(() => Promise.resolve(null));
+        const kill = vi.fn(() => Promise.resolve());
+        const connect = vi.fn(async () => {
+          await downstreamGate;
+          return new FakeDownstreamApp().asClient();
+        });
+        const reg = new SessionRegistry({
+          stateDir: await makeTempDir("startup-natural-exit"),
+          shutdownNegotiationTimeoutMs: 1_000,
+          runHost: Object.assign(new FakeSessionRunHost(), { publishOutput }),
+          createDownstreamClientFromChannel: connect,
+          startManagedApp: (): ManagedDaemonApp => ({
+            pid: 58306,
+            ready: Promise.resolve({
+              kind: "channel",
+              endpoint: createMockChannelEndpoint(),
+            }),
+            exited: new Promise((resolve) => {
+              resolveExit = resolve;
+            }),
+            requestShutdown,
+            close: () => Promise.resolve(),
+            kill,
+          }),
+        });
+        const opening = reg.openSession(
+          { target: FAKE_BUNDLE_CID },
+          "vp-start",
+        );
+        await vi.waitFor(() => {
+          expect(connect).toHaveBeenCalledOnce();
+        });
+        const sessionId = reg.listSessions()[0]!.sessionId;
+        const closing = reg.requestGracefulShutdown(sessionId, {
+          publishTarget: "startup-result",
+        });
+        resolveExit({
+          code: signal === null ? exitCode : null,
+          exitCode,
+          signal,
+          cancelled: false,
+          outputCid,
+        });
+        releaseDownstream();
+        await opening;
+        const result = await closing;
+        expect(result).toMatchObject({
+          status,
+          negotiation: {
+            outcome: exitCode === 0 ? "exited_gracefully" : "exited_abnormally",
+            decision: exitCode === 0 ? "accepted" : "no_response",
+            exitCode: signal === null ? exitCode : null,
+            signal,
+          },
+        });
+        if (exitCode === 0) {
+          expect(publishOutput).toHaveBeenCalledExactlyOnceWith(
+            "startup-result",
+            outputCid,
+            undefined,
+            undefined,
+          );
+          expect(result.published).toEqual({
+            target: "startup-result",
+            cid: outputCid,
+          });
+        } else {
+          expect(publishOutput).not.toHaveBeenCalled();
+          expect(result.published).toBeUndefined();
+        }
+        expect(requestShutdown).not.toHaveBeenCalled();
+        expect(kill).not.toHaveBeenCalled();
+      },
+    );
+
+    it.each([
+      { response: "reject", exitCode: null },
+      { response: "null", exitCode: null },
+      { response: "null", exitCode: 0 },
+      { response: "reject", exitCode: 7 },
+    ] as const)(
+      "reconciles shutdown transport $response with subsequent exit $exitCode instead of force killing",
+      async ({ response, exitCode }) => {
+        let resolveExit!: (exit: ManagedDaemonAppExit) => void;
+        const kill = vi.fn(() => Promise.resolve());
+        const reg = new SessionRegistry({
+          stateDir: await makeTempDir("shutdown-ipc-disconnect"),
+          runHost: new FakeSessionRunHost(),
+          isProcessAlive: () => exitCode === null,
+          createDownstreamClientFromChannel: () =>
+            Promise.resolve(new FakeDownstreamApp().asClient()),
+          startManagedApp: (): ManagedDaemonApp => ({
+            pid: 58307,
+            ready: Promise.resolve({
+              kind: "channel",
+              endpoint: createMockChannelEndpoint(),
+            }),
+            exited: new Promise((resolve) => {
+              resolveExit = resolve;
+            }),
+            requestShutdown: () => {
+              if (exitCode !== null) {
+                setTimeout(() => {
+                  resolveExit({
+                    code: exitCode,
+                    exitCode,
+                    signal: null,
+                    cancelled: false,
+                    outputCid: null,
+                  });
+                }, 1);
+              }
+              return response === "reject"
+                ? Promise.reject(new Error("IPC disconnected."))
+                : Promise.resolve(null);
+            },
+            close: () => Promise.resolve(),
+            kill,
+          }),
+        });
+        const opened = await reg.openSession(
+          { target: FAKE_BUNDLE_CID },
+          "vp-disconnect",
+        );
+        const result = await reg.requestGracefulShutdown(
+          opened.session.sessionId,
+        );
+        expect(result.negotiation).toMatchObject(
+          exitCode === null
+            ? {
+                outcome: "timed_out",
+                decision: "no_response",
+                appCode: "NO_SHUTDOWN_RESPONSE",
+                timeoutPhase: "negotiation_response",
+                exitCode: null,
+              }
+            : {
+                outcome:
+                  exitCode === 0 ? "exited_gracefully" : "exited_abnormally",
+                decision: exitCode === 0 ? "accepted" : "no_response",
+                timeoutPhase: null,
+                exitCode,
+              },
+        );
+        expect(reg.snapshotSession(opened.session.sessionId)?.status).toBe(
+          exitCode === null
+            ? "active"
+            : exitCode === 0
+              ? "finished"
+              : "crashed",
+        );
+        expect(kill).not.toHaveBeenCalled();
+      },
+    );
+
+    it.each([
+      { phase: "negotiation_response", exitDuringCancel: false },
+      { phase: "negotiation_response", exitDuringCancel: true },
+      { phase: "process_exit", exitDuringCancel: false },
+      { phase: "process_exit", exitDuringCancel: true },
+    ] as const)(
+      "handles explicit Force Kill during daemon $phase (exit arrives during cancellation: $exitDuringCancel)",
+      async ({ phase, exitDuringCancel }) => {
+        let alive = true;
+        let resolveExit!: (exit: ManagedDaemonAppExit) => void;
+        const downstream = new FakeDownstreamApp().asClient();
+        const downstreamClose = vi.spyOn(downstream, "close");
+        const requestShutdown = vi.fn<
+          NonNullable<ManagedDaemonApp["requestShutdown"]>
+        >((params) =>
+          phase === "negotiation_response"
+            ? new Promise(() => {})
+            : Promise.resolve({
+                version: 1,
+                kind: "lifecycle.shutdown.response",
+                requestId: params.requestId,
+                decision: "accepted",
+              }),
+        );
+        const kill = vi.fn(() => {
+          alive = false;
+          return Promise.resolve();
+        });
+        const killProcessTree = vi.fn(() => {
+          const killed = alive;
+          alive = false;
+          return { killed, method: "pid" as const };
+        });
+        const reg = new SessionRegistry({
+          stateDir: await makeTempDir("daemon-phase2-force-kill"),
+          runHost: new FakeSessionRunHost(),
+          isProcessAlive: () => alive,
+          killProcessTree,
+          graceMs: 2_000,
+          createDownstreamClientFromChannel: () => Promise.resolve(downstream),
+          startManagedApp: (): ManagedDaemonApp => ({
+            pid: 58308,
+            ready: Promise.resolve({
+              kind: "channel",
+              endpoint: createMockChannelEndpoint(),
+            }),
+            exited: new Promise((resolve) => {
+              resolveExit = resolve;
+            }),
+            requestShutdown,
+            cancelShutdown: () => {
+              if (exitDuringCancel) {
+                alive = false;
+                resolveExit({
+                  code: null,
+                  exitCode: 137,
+                  signal: "SIGKILL",
+                  cancelled: true,
+                  outputCid: null,
+                });
+              }
+            },
+            close: () => Promise.resolve(),
+            kill,
+          }),
+        });
+        const opened = await reg.openSession(
+          { target: FAKE_BUNDLE_CID },
+          "vp-kill",
+        );
+        const closing = reg.requestGracefulShutdown(opened.session.sessionId);
+        await vi.waitFor(() => {
+          expect(requestShutdown).toHaveBeenCalledOnce();
+          if (phase === "process_exit") {
+            expect(downstreamClose).toHaveBeenCalledOnce();
+          }
+        });
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        expect(kill).not.toHaveBeenCalled();
+        expect(killProcessTree).not.toHaveBeenCalled();
+        const killed = await reg.killSession(opened.session.sessionId);
+        expect(killed).toMatchObject({
+          processExited: true,
+          status: "interrupted",
+        });
+        expect((await closing).negotiation).toMatchObject({
+          outcome: "exited_abnormally",
+          decision: phase === "process_exit" ? "accepted" : "no_response",
+        });
+        expect(kill.mock.calls.length + killProcessTree.mock.calls.length).toBe(
+          1,
+        );
+        if (kill.mock.calls.length > 0) {
+          expect(kill).toHaveBeenCalledExactlyOnceWith("Killed by user.");
+        } else {
+          expect(killProcessTree).toHaveBeenCalledExactlyOnceWith(58308);
+          expect(killed.killed).toBe(false);
+        }
+        expect(reg.snapshotSession(opened.session.sessionId)?.status).toBe(
+          "interrupted",
+        );
+      },
+    );
+
     it("eliminates starting race by awaiting startupPromise before negotiating and guards launchDaemonSession status", async () => {
       const stateDir = await makeTempDir("startup-promise-race");
       let releaseDownstream!: () => void;
@@ -1826,6 +2636,7 @@ describe(
 
       // Initiate close while app.ready is ALREADY resolved, but downstream is still connecting
       const closePromise = reg.requestGracefulShutdown(sid);
+      const concurrentClose = reg.requestGracefulShutdown(sid);
       await new Promise((r) => setTimeout(r, 20));
       // Must NOT have started Phase 1 before startupPromise settled
       expect(requestShutdownSawDownstreamResolved).toBe(false);
@@ -1834,6 +2645,7 @@ describe(
       releaseDownstream();
       await openPromise;
       const closeRes = await closePromise;
+      expect(await concurrentClose).toEqual(closeRes);
       expect(requestShutdownSawDownstreamResolved).toBe(true);
       expect(closeRes.status).toBe("finished");
       expect(closeRes.negotiation.outcome).toBe("exited_gracefully");

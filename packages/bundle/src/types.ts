@@ -13,17 +13,27 @@ export interface BundleManifest {
 export type BundleCardLayout = "compact" | "large";
 export type SafeThumbnailMimeType =
   "image/png" | "image/jpeg" | "image/webp" | "image/avif";
+export type SafeSnapshotMimeType = SafeThumbnailMimeType | "image/svg+xml";
 export interface BundlePreviewThumbnail {
   readonly path: string;
   readonly alt: string;
   readonly width: number | null;
   readonly height: number | null;
 }
+export interface BundlePreviewSnapshot {
+  readonly id: string;
+  readonly path: string;
+  readonly title?: string;
+  readonly alt?: string;
+  readonly width?: number;
+  readonly height?: number;
+}
 export interface BundlePreviewMetadata {
   readonly title?: string;
   readonly description?: string;
   readonly layout?: BundleCardLayout;
   readonly thumbnail?: BundlePreviewThumbnail;
+  readonly snapshots?: readonly BundlePreviewSnapshot[];
 }
 export type CardPreviewDegradedReason =
   | "PREVIEW_MANIFEST_MISSING"
@@ -36,7 +46,8 @@ export type CardPreviewDegradedReason =
   | "THUMBNAIL_TOO_LARGE"
   | "THUMBNAIL_MIME_UNSUPPORTED"
   | "THUMBNAIL_MAGIC_MISMATCH"
-  | "THUMBNAIL_UNAVAILABLE";
+  | "THUMBNAIL_UNAVAILABLE"
+  | "SNAPSHOTS_INVALID";
 export interface ResolvedBundleThumbnail {
   readonly path: string;
   readonly mimeType: SafeThumbnailMimeType;
@@ -44,6 +55,15 @@ export interface ResolvedBundleThumbnail {
   readonly alt: string;
   readonly width: number | null;
   readonly height: number | null;
+}
+export interface BundleCardPreviewSnapshot {
+  readonly id: string;
+  readonly path: string;
+  readonly title: string | null;
+  readonly alt: string;
+  readonly width: number | null;
+  readonly height: number | null;
+  readonly mimeType: SafeSnapshotMimeType;
 }
 export interface BundleCardPreview {
   readonly cid: string;
@@ -53,6 +73,7 @@ export interface BundleCardPreview {
   readonly description: string;
   readonly layout: BundleCardLayout;
   readonly thumbnail: ResolvedBundleThumbnail | null;
+  readonly snapshots: readonly BundleCardPreviewSnapshot[];
   readonly source: "preview-file" | "manifest-fallback";
   readonly degradedReason: CardPreviewDegradedReason | null;
 }
@@ -63,6 +84,17 @@ export interface BundleThumbnailData {
   readonly alt: string;
   readonly width: number | null;
   readonly height: number | null;
+}
+export interface BundleSnapshotData {
+  readonly cid: string;
+  readonly id: string;
+  readonly path: string;
+  readonly title: string | null;
+  readonly alt: string;
+  readonly width: number | null;
+  readonly height: number | null;
+  readonly mimeType: SafeSnapshotMimeType;
+  readonly bytes: Uint8Array;
 }
 export interface BundleType {
   readonly contentType: ContentType;
@@ -91,6 +123,9 @@ export interface BundleLimits {
   documentBytes: number;
   previewManifestBytes: number;
   previewThumbnailBytes: number;
+  previewMaxSnapshots: number;
+  previewSnapshotRasterBytes: number;
+  previewSnapshotSvgBytes: number;
   nodes: number;
 }
 export interface OpenBundleOptions {
@@ -125,6 +160,11 @@ export interface ReadBundleThumbnailOptions {
   signal?: AbortSignal;
   limits?: Partial<BundleLimits>;
 }
+export interface ReadBundleSnapshotOptions {
+  resolveCid(cid: CID, options: { signal?: AbortSignal }): Promise<Uint8Array>;
+  signal?: AbortSignal;
+  limits?: Partial<BundleLimits>;
+}
 export interface ContentBundle {
   readonly kind: "content";
   readonly cid: CID;
@@ -152,4 +192,5 @@ export type ContentBundleErrorCode =
   | "CONTENT_UNAVAILABLE"
   | "LIMIT_EXCEEDED"
   | "OPTIONS_INVALID"
-  | "ABORTED";
+  | "ABORTED"
+  | "SNAPSHOT_NOT_FOUND";

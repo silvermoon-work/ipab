@@ -1,17 +1,29 @@
 import { ContentBundleError } from "./errors.js";
 import { parseData, record, safePath } from "./parsing.js";
+import { validateSafeStaticSvg } from "./svg-validator.js";
 import type {
   BundleCardLayout,
+  BundleCardPreviewSnapshot,
   BundleManifest,
   BundlePreviewMetadata,
+  BundlePreviewSnapshot,
   BundlePreviewThumbnail,
+  SafeSnapshotMimeType,
   SafeThumbnailMimeType,
 } from "./types.js";
 
-export const PREVIEW_MANIFEST_DEFAULT_BYTES = 16_384;
-export const PREVIEW_MANIFEST_MAX_BYTES = 65_536;
+export const PREVIEW_MANIFEST_DEFAULT_BYTES = 32_768;
+export const PREVIEW_MANIFEST_MAX_BYTES = 131_072;
 export const PREVIEW_THUMBNAIL_DEFAULT_BYTES = 524_288;
 export const PREVIEW_THUMBNAIL_MAX_BYTES = 2 * 1024 * 1024;
+export const DEFAULT_MAX_PREVIEW_SNAPSHOTS = 64;
+export const MAX_PREVIEW_SNAPSHOTS = 128;
+export const DEFAULT_MAX_SNAPSHOT_RASTER_BYTES = 1_048_576;
+export const MAX_SNAPSHOT_RASTER_BYTES = 4 * 1024 * 1024;
+export const DEFAULT_MAX_SNAPSHOT_SVG_BYTES = 524_288;
+export const MAX_SNAPSHOT_SVG_BYTES = 2 * 1024 * 1024;
+
+export const SNAPSHOT_ID_PATTERN = /^[a-z0-9][a-z0-9._-]{0,63}$/u;
 
 const MAX_TITLE_LENGTH = 200;
 const MAX_DESCRIPTION_LENGTH = 1000;
@@ -24,13 +36,31 @@ const LONE_SURROGATE =
 export const ALLOWED_THUMBNAIL_MIME_TYPES: readonly SafeThumbnailMimeType[] =
   Object.freeze(["image/png", "image/jpeg", "image/webp", "image/avif"]);
 
+export const ALLOWED_SNAPSHOT_MIME_TYPES: readonly SafeSnapshotMimeType[] =
+  Object.freeze([
+    "image/png",
+    "image/jpeg",
+    "image/webp",
+    "image/avif",
+    "image/svg+xml",
+  ]);
+
 const PREVIEW_ALLOWED_KEYS = new Set([
   "title",
   "description",
   "layout",
   "thumbnail",
+  "snapshots",
 ]);
 const THUMBNAIL_ALLOWED_KEYS = new Set(["path", "alt", "width", "height"]);
+const SNAPSHOT_ALLOWED_KEYS = new Set([
+  "id",
+  "path",
+  "title",
+  "alt",
+  "width",
+  "height",
+]);
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   if (!record(value)) return false;
@@ -239,14 +269,277 @@ export function detectSafeThumbnailMime(
   return expectedMime;
 }
 
-/**
- * Validates preview YAML structure without enforcing thumbnail path safety yet,
- * so graceful readers can preserve valid title/description when only thumbnail.path is invalid.
- */
-export function normalizeBundlePreviewStructure(
+export function isValidSnapshotId(value: unknown): value is string {
+  return typeof value === "string" && SNAPSHOT_ID_PATTERN.test(value);
+}
+
+export function detectSnapshotMimeTypeFromPath(
+  path: string,
+): SafeSnapshotMimeType | null {
+  const fileName = path.slice(path.lastIndexOf("/") + 1);
+  const dot = fileName.lastIndexOf(".");
+  if (dot <= 0 || dot === fileName.length - 1) return null;
+  const ext = fileName.slice(dot).toLowerCase();
+  if (ext === ".svg") return "image/svg+xml";
+  return extensionThumbnailMime(path);
+}
+
+export function validateBundleSnapshotPath(
+  path: string,
+  manifest?: Pick<BundleManifest, "type" | "preview">,
+): string {
+  if (typeof path !== "string" || !path.trim())
+    throw new ContentBundleError(
+      "PATH_INVALID",
+      "Unsafe bundle-relative snapshot path.",
+      typeof path === "string" ? path : "",
+    );
+  const normalized = safePath(path);
+  if (normalized.split("/").some((segment) => segment.startsWith(".")))
+    throw new ContentBundleError(
+      "PATH_INVALID",
+      "Snapshot path cannot contain hidden or control path segments.",
+      path,
+    );
+  if (manifest) {
+    const lower = normalized.toLowerCase();
+    const forbidden = [
+      manifest.type.toLowerCase(),
+      ...(manifest.preview !== undefined
+        ? [manifest.preview.toLowerCase()]
+        : []),
+    ];
+    for (const other of forbidden) {
+      if (
+        lower === other ||
+        lower.startsWith(`${other}/`) ||
+        other.startsWith(`${lower}/`)
+      )
+        throw new ContentBundleError(
+          "PATH_INVALID",
+          "Snapshot path conflicts with bundle type or preview manifest path.",
+          path,
+        );
+    }
+  }
+  return normalized;
+}
+
+export function validateSnapshotBytes(
+  bytes: Uint8Array,
+  path: string,
+  limits?: {
+    readonly maxRasterBytes?: number;
+    readonly maxSvgBytes?: number;
+  },
+): SafeSnapshotMimeType {
+  if (!(bytes instanceof Uint8Array) || bytes.byteLength === 0)
+    throw new ContentBundleError(
+      "CONTENT_INVALID",
+      "Snapshot file cannot be empty.",
+      path,
+    );
+  const expectedMime = detectSnapshotMimeTypeFromPath(path);
+  if (expectedMime === null)
+    throw new ContentBundleError(
+      "CONTENT_INVALID",
+      "Unsupported snapshot MIME type.",
+      path,
+    );
+  const maxBytes =
+    expectedMime === "image/svg+xml"
+      ? (limits?.maxSvgBytes ?? DEFAULT_MAX_SNAPSHOT_SVG_BYTES)
+      : (limits?.maxRasterBytes ?? DEFAULT_MAX_SNAPSHOT_RASTER_BYTES);
+  if (bytes.byteLength > maxBytes)
+    throw new ContentBundleError(
+      "LIMIT_EXCEEDED",
+      `Snapshot file exceeds its byte limit of ${String(maxBytes)} bytes.`,
+      path,
+    );
+  if (expectedMime === "image/svg+xml") {
+    const svgResult = validateSafeStaticSvg(bytes);
+    if (!svgResult.ok)
+      throw new ContentBundleError(
+        "CONTENT_INVALID",
+        `${svgResult.code}: ${svgResult.message}`,
+        path,
+      );
+    return expectedMime;
+  }
+  if (!matchesThumbnailMagic(bytes, expectedMime))
+    throw new ContentBundleError(
+      "CONTENT_INVALID",
+      "Snapshot file header does not match its declared static raster image type.",
+      path,
+    );
+  return expectedMime;
+}
+
+export function normalizeBundlePreviewSnapshots(
   value: unknown,
   path = "",
-): BundlePreviewMetadata {
+  maxSnapshots = DEFAULT_MAX_PREVIEW_SNAPSHOTS,
+  manifest?: Pick<BundleManifest, "type" | "preview">,
+): readonly BundlePreviewSnapshot[] {
+  if (!Array.isArray(value))
+    throw new ContentBundleError(
+      "MANIFEST_INVALID",
+      'Preview field "snapshots" must be an array.',
+      path,
+    );
+  if (value.length > maxSnapshots)
+    throw new ContentBundleError(
+      "LIMIT_EXCEEDED",
+      `Preview field "snapshots" exceeds maximum length of ${String(maxSnapshots)} items.`,
+      path,
+    );
+
+  const seenIds = new Set<string>();
+  const normalized: BundlePreviewSnapshot[] = [];
+
+  for (let i = 0; i < value.length; i++) {
+    const raw: unknown = value[i];
+    const itemField = `snapshots[${String(i)}]`;
+    if (!isPlainObject(raw))
+      throw new ContentBundleError(
+        "MANIFEST_INVALID",
+        `Preview "${itemField}" must be an object.`,
+        path,
+      );
+    for (const key of Object.keys(raw)) {
+      if (!SNAPSHOT_ALLOWED_KEYS.has(key))
+        throw new ContentBundleError(
+          "MANIFEST_INVALID",
+          `Unknown preview snapshot field "${key}" in ${itemField}.`,
+          path,
+        );
+    }
+    if (!Object.hasOwn(raw, "id") || !isValidSnapshotId(raw.id))
+      throw new ContentBundleError(
+        "MANIFEST_INVALID",
+        `Preview "${itemField}.id" must match ${SNAPSHOT_ID_PATTERN.source}.`,
+        path,
+      );
+    if (seenIds.has(raw.id))
+      throw new ContentBundleError(
+        "MANIFEST_INVALID",
+        `Duplicate preview snapshot id "${raw.id}".`,
+        path,
+      );
+    seenIds.add(raw.id);
+
+    if (!Object.hasOwn(raw, "path") || typeof raw.path !== "string")
+      throw new ContentBundleError(
+        "MANIFEST_INVALID",
+        `Preview "${itemField}" requires a string "path".`,
+        path,
+      );
+    const snapPath = validateBundleSnapshotPath(raw.path, manifest);
+    if (detectSnapshotMimeTypeFromPath(snapPath) === null)
+      throw new ContentBundleError(
+        "MANIFEST_INVALID",
+        `Unsupported snapshot file extension in "${itemField}.path".`,
+        snapPath,
+      );
+
+    let title: string | undefined;
+    if (Object.hasOwn(raw, "title")) {
+      title = assertValidString(
+        raw.title,
+        `${itemField}.title`,
+        MAX_TITLE_LENGTH,
+        false,
+        path,
+      );
+    }
+
+    let alt: string | undefined;
+    if (Object.hasOwn(raw, "alt")) {
+      alt = assertValidString(
+        raw.alt,
+        `${itemField}.alt`,
+        MAX_ALT_LENGTH,
+        true,
+        path,
+      );
+    }
+
+    const hasWidth = Object.hasOwn(raw, "width");
+    const hasHeight = Object.hasOwn(raw, "height");
+    if (hasWidth !== hasHeight)
+      throw new ContentBundleError(
+        "MANIFEST_INVALID",
+        `Preview "${itemField}" "width" and "height" must either both be provided or both be omitted.`,
+        path,
+      );
+    const width = hasWidth
+      ? assertDimension(raw.width, `${itemField}.width`, path)
+      : undefined;
+    const height = hasHeight
+      ? assertDimension(raw.height, `${itemField}.height`, path)
+      : undefined;
+
+    normalized.push(
+      Object.freeze({
+        id: raw.id,
+        path: snapPath,
+        ...(title === undefined ? {} : { title }),
+        ...(alt === undefined ? {} : { alt }),
+        ...(width === undefined ? {} : { width }),
+        ...(height === undefined ? {} : { height }),
+      }),
+    );
+  }
+
+  return Object.freeze(normalized);
+}
+
+export function toCardPreviewSnapshots(
+  snapshots: readonly BundlePreviewSnapshot[] | undefined,
+): readonly BundleCardPreviewSnapshot[] {
+  if (!snapshots || snapshots.length === 0) return Object.freeze([]);
+  return Object.freeze(
+    snapshots.map((item) => {
+      const mimeType = detectSnapshotMimeTypeFromPath(item.path);
+      if (mimeType === null)
+        throw new ContentBundleError(
+          "MANIFEST_INVALID",
+          `Unsupported snapshot file extension in "${item.path}".`,
+          item.path,
+        );
+      return Object.freeze({
+        id: item.id,
+        path: item.path,
+        title: item.title ?? null,
+        alt:
+          item.alt !== undefined && item.alt.length > 0
+            ? item.alt
+            : (item.title ?? item.id),
+        width: item.width ?? null,
+        height: item.height ?? null,
+        mimeType,
+      });
+    }),
+  );
+}
+
+export interface NormalizeBundlePreviewOptions {
+  readonly maxSnapshots?: number;
+  readonly manifest?: Pick<BundleManifest, "type" | "preview">;
+}
+
+export interface ParsedPreviewStructureResult {
+  readonly preview: BundlePreviewMetadata;
+  readonly snapshotsError: ContentBundleError | null;
+}
+
+function normalizeBundlePreviewCore(
+  value: unknown,
+  path: string,
+  options: NormalizeBundlePreviewOptions & {
+    readonly tolerateInvalidSnapshots?: boolean;
+  } = {},
+): ParsedPreviewStructureResult {
   if (!isPlainObject(value))
     throw new ContentBundleError(
       "MANIFEST_INVALID",
@@ -349,28 +642,75 @@ export function normalizeBundlePreviewStructure(
     });
   }
 
-  return Object.freeze({
+  let snapshots: readonly BundlePreviewSnapshot[] | undefined;
+  let snapshotsError: ContentBundleError | null = null;
+  if (Object.hasOwn(value, "snapshots")) {
+    try {
+      snapshots = normalizeBundlePreviewSnapshots(
+        value.snapshots,
+        path,
+        options.maxSnapshots ?? DEFAULT_MAX_PREVIEW_SNAPSHOTS,
+        options.manifest,
+      );
+    } catch (cause) {
+      if (!options.tolerateInvalidSnapshots) throw cause;
+      snapshotsError =
+        cause instanceof ContentBundleError
+          ? cause
+          : new ContentBundleError(
+              "MANIFEST_INVALID",
+              `Invalid preview snapshots: ${cause instanceof Error ? cause.message : "invalid data"}`,
+              path,
+              "",
+              [],
+              { cause },
+            );
+    }
+  }
+
+  const preview: BundlePreviewMetadata = Object.freeze({
     ...(title === undefined ? {} : { title }),
     ...(description === undefined ? {} : { description }),
     ...(layout === undefined ? {} : { layout }),
     ...(thumbnail === undefined ? {} : { thumbnail }),
+    ...(snapshots === undefined ? {} : { snapshots }),
   });
+
+  return { preview, snapshotsError };
 }
 
-export function normalizeBundlePreview(value: unknown): BundlePreviewMetadata {
-  const structured = normalizeBundlePreviewStructure(value);
+/**
+ * Validates preview YAML structure without enforcing thumbnail path safety yet,
+ * so graceful readers can preserve valid title/description when only thumbnail.path is invalid.
+ */
+export function normalizeBundlePreviewStructure(
+  value: unknown,
+  path = "",
+  options?: NormalizeBundlePreviewOptions,
+): BundlePreviewMetadata {
+  return normalizeBundlePreviewCore(value, path, options).preview;
+}
+
+export function normalizeBundlePreview(
+  value: unknown,
+  options?: NormalizeBundlePreviewOptions,
+): BundlePreviewMetadata {
+  const structured = normalizeBundlePreviewStructure(value, "", options);
   if (structured.thumbnail !== undefined) {
-    validateBundleThumbnailPath(structured.thumbnail.path);
+    validateBundleThumbnailPath(structured.thumbnail.path, options?.manifest);
   }
   return structured;
 }
 
-export function parseBundlePreviewStructure(
+export function parseBundlePreviewStructureWithSnapshots(
   bytes: Uint8Array,
   maximum = PREVIEW_MANIFEST_DEFAULT_BYTES,
   charge: () => void = () => {},
   path = "",
-): BundlePreviewMetadata {
+  options?: NormalizeBundlePreviewOptions & {
+    readonly tolerateInvalidSnapshots?: boolean;
+  },
+): ParsedPreviewStructureResult {
   if (!Number.isSafeInteger(maximum) || maximum <= 0)
     throw new ContentBundleError(
       "OPTIONS_INVALID",
@@ -385,11 +725,16 @@ export function parseBundlePreviewStructure(
     );
   try {
     const value = parseData(bytes, "application/yaml", 100_000, 64, charge);
-    return normalizeBundlePreviewStructure(value, path);
+    return normalizeBundlePreviewCore(value, path, options);
   } catch (cause) {
     if (
       cause instanceof ContentBundleError &&
-      ["LIMIT_EXCEEDED", "ABORTED", "MANIFEST_INVALID"].includes(cause.code)
+      [
+        "LIMIT_EXCEEDED",
+        "ABORTED",
+        "MANIFEST_INVALID",
+        "PATH_INVALID",
+      ].includes(cause.code)
     )
       throw cause;
     throw new ContentBundleError(
@@ -403,14 +748,37 @@ export function parseBundlePreviewStructure(
   }
 }
 
+export function parseBundlePreviewStructure(
+  bytes: Uint8Array,
+  maximum = PREVIEW_MANIFEST_DEFAULT_BYTES,
+  charge: () => void = () => {},
+  path = "",
+  options?: NormalizeBundlePreviewOptions,
+): BundlePreviewMetadata {
+  return parseBundlePreviewStructureWithSnapshots(
+    bytes,
+    maximum,
+    charge,
+    path,
+    options,
+  ).preview;
+}
+
 export function parseBundlePreview(
   bytes: Uint8Array,
   maximum = PREVIEW_MANIFEST_DEFAULT_BYTES,
   charge: () => void = () => {},
+  options?: NormalizeBundlePreviewOptions,
 ): BundlePreviewMetadata {
-  const structured = parseBundlePreviewStructure(bytes, maximum, charge);
+  const structured = parseBundlePreviewStructure(
+    bytes,
+    maximum,
+    charge,
+    "",
+    options,
+  );
   if (structured.thumbnail !== undefined) {
-    validateBundleThumbnailPath(structured.thumbnail.path);
+    validateBundleThumbnailPath(structured.thumbnail.path, options?.manifest);
   }
   return structured;
 }

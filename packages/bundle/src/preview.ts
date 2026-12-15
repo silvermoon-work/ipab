@@ -5,14 +5,33 @@ import { resolveBundleLimits } from "./bundle.js";
 import { ContentBundleError } from "./errors.js";
 import { parseBundleManifest, parseBundleType, safePath } from "./parsing.js";
 import {
+  ALLOWED_SNAPSHOT_MIME_TYPES,
   ALLOWED_THUMBNAIL_MIME_TYPES,
+  DEFAULT_MAX_PREVIEW_SNAPSHOTS,
+  DEFAULT_MAX_SNAPSHOT_RASTER_BYTES,
+  DEFAULT_MAX_SNAPSHOT_SVG_BYTES,
+  MAX_PREVIEW_SNAPSHOTS,
+  MAX_SNAPSHOT_RASTER_BYTES,
+  MAX_SNAPSHOT_SVG_BYTES,
+  PREVIEW_MANIFEST_DEFAULT_BYTES,
+  PREVIEW_MANIFEST_MAX_BYTES,
+  PREVIEW_THUMBNAIL_DEFAULT_BYTES,
+  PREVIEW_THUMBNAIL_MAX_BYTES,
+  SNAPSHOT_ID_PATTERN,
   detectSafeThumbnailMime,
+  detectSnapshotMimeTypeFromPath,
   extensionThumbnailMime,
+  isValidSnapshotId,
   matchesThumbnailMagic,
   normalizeBundlePreview,
+  normalizeBundlePreviewSnapshots,
   parseBundlePreview,
   parseBundlePreviewStructure,
+  parseBundlePreviewStructureWithSnapshots,
+  toCardPreviewSnapshots,
+  validateBundleSnapshotPath,
   validateBundleThumbnailPath,
+  validateSnapshotBytes,
 } from "./preview-model.js";
 import { encodeSchema } from "./schema.js";
 import type {
@@ -20,19 +39,38 @@ import type {
   BundleCardPreviewBatchItem,
   BundleLimits,
   BundleManifest,
+  BundleSnapshotData,
   BundleThumbnailData,
   CardPreviewDegradedReason,
   ReadBundleCardPreviewOptions,
   ReadBundleCardPreviewsOptions,
+  ReadBundleSnapshotOptions,
   ReadBundleThumbnailOptions,
 } from "./types.js";
 
 export {
+  ALLOWED_SNAPSHOT_MIME_TYPES,
   ALLOWED_THUMBNAIL_MIME_TYPES,
+  DEFAULT_MAX_PREVIEW_SNAPSHOTS,
+  DEFAULT_MAX_SNAPSHOT_RASTER_BYTES,
+  DEFAULT_MAX_SNAPSHOT_SVG_BYTES,
+  MAX_PREVIEW_SNAPSHOTS,
+  MAX_SNAPSHOT_RASTER_BYTES,
+  MAX_SNAPSHOT_SVG_BYTES,
+  PREVIEW_MANIFEST_DEFAULT_BYTES,
+  PREVIEW_MANIFEST_MAX_BYTES,
+  PREVIEW_THUMBNAIL_DEFAULT_BYTES,
+  PREVIEW_THUMBNAIL_MAX_BYTES,
+  SNAPSHOT_ID_PATTERN,
   detectSafeThumbnailMime,
+  detectSnapshotMimeTypeFromPath,
+  isValidSnapshotId,
   normalizeBundlePreview,
+  normalizeBundlePreviewSnapshots,
   parseBundlePreview,
+  validateBundleSnapshotPath,
   validateBundleThumbnailPath,
+  validateSnapshotBytes,
 };
 
 const DEFAULT_BATCH_CONCURRENCY = 8;
@@ -392,6 +430,7 @@ export async function readBundleCardPreview(
         description: manifest.description,
         layout: "compact",
         thumbnail: null,
+        snapshots: Object.freeze([]),
         source: "manifest-fallback",
         degradedReason,
       });
@@ -417,13 +456,21 @@ export async function readBundleCardPreview(
     }
 
     let parsedPreview;
+    let snapshotsError: ContentBundleError | null = null;
     try {
-      parsedPreview = parseBundlePreviewStructure(
+      const parsed = parseBundlePreviewStructureWithSnapshots(
         previewFile.bytes,
         ctx.limits.previewManifestBytes,
         ctx.charge,
         previewPath,
+        {
+          maxSnapshots: ctx.limits.previewMaxSnapshots,
+          manifest,
+          tolerateInvalidSnapshots: mode === "graceful",
+        },
       );
+      parsedPreview = parsed.preview;
+      snapshotsError = parsed.snapshotsError;
     } catch (cause) {
       if (
         options.signal?.aborted ||
@@ -437,6 +484,12 @@ export async function readBundleCardPreview(
 
     const title = parsedPreview.title ?? manifest.title;
     const description = parsedPreview.description ?? manifest.description;
+    const snapshots =
+      snapshotsError === null
+        ? toCardPreviewSnapshots(parsedPreview.snapshots)
+        : Object.freeze([]);
+    const snapshotsDegradedReason: CardPreviewDegradedReason | null =
+      snapshotsError === null ? null : "SNAPSHOTS_INVALID";
 
     if (parsedPreview.thumbnail === undefined) {
       return Object.freeze({
@@ -447,8 +500,9 @@ export async function readBundleCardPreview(
         description,
         layout: parsedPreview.layout ?? "compact",
         thumbnail: null,
+        snapshots,
         source: "preview-file",
-        degradedReason: null,
+        degradedReason: snapshotsDegradedReason,
       });
     }
 
@@ -465,6 +519,7 @@ export async function readBundleCardPreview(
         description,
         layout: "compact",
         thumbnail: null,
+        snapshots,
         source: "preview-file",
         degradedReason: reason,
       });
@@ -544,8 +599,9 @@ export async function readBundleCardPreview(
         width: rawThumb.width,
         height: rawThumb.height,
       }),
+      snapshots,
       source: "preview-file",
-      degradedReason: null,
+      degradedReason: snapshotsDegradedReason,
     });
   } catch (cause) {
     throw wrapError(cause, ctx.canonicalCid, options.signal);
@@ -650,11 +706,16 @@ export async function readBundleThumbnail(
     );
     if (!previewFile.ok) throw previewFile.error;
 
-    const parsedPreview = parseBundlePreviewStructure(
+    const { preview: parsedPreview } = parseBundlePreviewStructureWithSnapshots(
       previewFile.bytes,
       ctx.limits.previewManifestBytes,
       ctx.charge,
       previewPath,
+      {
+        maxSnapshots: ctx.limits.previewMaxSnapshots,
+        manifest,
+        tolerateInvalidSnapshots: true,
+      },
     );
     if (parsedPreview.thumbnail === undefined)
       throw new ContentBundleError(
@@ -681,6 +742,93 @@ export async function readBundleThumbnail(
       alt: parsedPreview.thumbnail.alt,
       width: parsedPreview.thumbnail.width,
       height: parsedPreview.thumbnail.height,
+    });
+  } catch (cause) {
+    throw wrapError(cause, ctx.canonicalCid, options.signal);
+  } finally {
+    await ctx.store.close();
+  }
+}
+
+export async function readBundleSnapshot(
+  rootCid: CID,
+  snapshotId: string,
+  options: ReadBundleSnapshotOptions,
+): Promise<BundleSnapshotData> {
+  if (typeof snapshotId !== "string")
+    throw new ContentBundleError(
+      "OPTIONS_INVALID",
+      "Snapshot id must be a string.",
+    );
+  const ctx = createShallowReader(rootCid, options);
+  try {
+    const manifest = await ctx.readManifest();
+    if (manifest.preview === undefined)
+      throw new ContentBundleError(
+        "SNAPSHOT_NOT_FOUND",
+        `Bundle does not declare a preview manifest containing snapshot "${snapshotId}".`,
+        ".bundle.yaml",
+      );
+
+    const previewPath = manifest.preview;
+    const previewFile = await ctx.readOptionalBytes(
+      previewPath,
+      ctx.limits.previewManifestBytes,
+    );
+    if (!previewFile.ok) throw previewFile.error;
+
+    const parsedPreview = parseBundlePreviewStructure(
+      previewFile.bytes,
+      ctx.limits.previewManifestBytes,
+      ctx.charge,
+      previewPath,
+      { maxSnapshots: ctx.limits.previewMaxSnapshots, manifest },
+    );
+
+    const target = parsedPreview.snapshots?.find(
+      (item) => item.id === snapshotId,
+    );
+    if (target === undefined)
+      throw new ContentBundleError(
+        "SNAPSHOT_NOT_FOUND",
+        `Snapshot "${snapshotId}" was not found in preview manifest.`,
+        previewPath,
+      );
+
+    const snapPath = validateBundleSnapshotPath(target.path, manifest);
+    const expectedMime = detectSnapshotMimeTypeFromPath(snapPath);
+    if (expectedMime === null)
+      throw new ContentBundleError(
+        "CONTENT_INVALID",
+        "Unsupported snapshot MIME type.",
+        snapPath,
+      );
+
+    const maxBytes =
+      expectedMime === "image/svg+xml"
+        ? ctx.limits.previewSnapshotSvgBytes
+        : ctx.limits.previewSnapshotRasterBytes;
+    const snapFile = await ctx.readOptionalBytes(snapPath, maxBytes);
+    if (!snapFile.ok) throw snapFile.error;
+
+    const mimeType = validateSnapshotBytes(snapFile.bytes, snapPath, {
+      maxRasterBytes: ctx.limits.previewSnapshotRasterBytes,
+      maxSvgBytes: ctx.limits.previewSnapshotSvgBytes,
+    });
+
+    return Object.freeze({
+      cid: ctx.canonicalCid,
+      id: target.id,
+      path: snapPath,
+      title: target.title ?? null,
+      alt:
+        target.alt !== undefined && target.alt.length > 0
+          ? target.alt
+          : (target.title ?? target.id),
+      width: target.width ?? null,
+      height: target.height ?? null,
+      mimeType,
+      bytes: snapFile.bytes,
     });
   } catch (cause) {
     throw wrapError(cause, ctx.canonicalCid, options.signal);

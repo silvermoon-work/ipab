@@ -10,12 +10,23 @@ import { sha256 } from "multiformats/hashes/sha2";
 import * as bundleExports from "../src/index.js";
 import * as dataExports from "../src/data.js";
 import {
+  ALLOWED_SNAPSHOT_MIME_TYPES,
   ALLOWED_THUMBNAIL_MIME_TYPES,
   ContentBundleError,
+  DEFAULT_MAX_PREVIEW_SNAPSHOTS,
+  DEFAULT_MAX_SNAPSHOT_RASTER_BYTES,
+  DEFAULT_MAX_SNAPSHOT_SVG_BYTES,
+  MAX_PREVIEW_SNAPSHOTS,
+  MAX_SNAPSHOT_RASTER_BYTES,
+  MAX_SNAPSHOT_SVG_BYTES,
+  PREVIEW_MANIFEST_DEFAULT_BYTES,
+  PREVIEW_MANIFEST_MAX_BYTES,
   bundleLimits,
   canonicalJson,
   detectSafeThumbnailMime,
+  detectSnapshotMimeTypeFromPath,
   encodeSchema,
+  isValidSnapshotId,
   normalizeBundleManifest,
   normalizeBundlePreview,
   openBundle,
@@ -23,10 +34,13 @@ import {
   parseBundlePreview,
   readBundleCardPreview,
   readBundleCardPreviews,
+  readBundleSnapshot,
   readBundleThumbnail,
   resolveBundleLimits,
+  validateBundleSnapshotPath,
   validateBundleThumbnailPath,
   validateContentBundle,
+  validateSnapshotBytes,
 } from "../src/index.js";
 import type { BundleManifest, JsonSchema } from "../src/index.js";
 
@@ -992,22 +1006,34 @@ describe(
       }
     });
 
-    it("TC-C09: enforces 16 KiB preview YAML, 0 B / 512 KiB thumbnail limits, and custom BundleLimits bounds", async () => {
-      expect(bundleLimits.previewManifestBytes).toBe(16_384);
+    it("TC-C09: enforces 32 KiB preview YAML, 0 B / 512 KiB thumbnail limits, snapshot limits, and custom BundleLimits bounds", async () => {
+      expect(bundleLimits.previewManifestBytes).toBe(32_768);
       expect(bundleLimits.previewThumbnailBytes).toBe(524_288);
+      expect(bundleLimits.previewMaxSnapshots).toBe(64);
+      expect(bundleLimits.previewSnapshotRasterBytes).toBe(1_048_576);
+      expect(bundleLimits.previewSnapshotSvgBytes).toBe(524_288);
 
       expect(
         resolveBundleLimits({
-          previewManifestBytes: 65_536,
+          previewManifestBytes: 131_072,
           previewThumbnailBytes: 2 * 1024 * 1024,
+          previewMaxSnapshots: 128,
+          previewSnapshotRasterBytes: 4 * 1024 * 1024,
+          previewSnapshotSvgBytes: 2 * 1024 * 1024,
         }),
       ).toMatchObject({
-        previewManifestBytes: 65_536,
+        previewManifestBytes: 131_072,
         previewThumbnailBytes: 2 * 1024 * 1024,
+        previewMaxSnapshots: 128,
+        previewSnapshotRasterBytes: 4 * 1024 * 1024,
+        previewSnapshotSvgBytes: 2 * 1024 * 1024,
       });
       for (const bad of [
-        { previewManifestBytes: 65_537 },
+        { previewManifestBytes: 131_073 },
         { previewThumbnailBytes: 2 * 1024 * 1024 + 1 },
+        { previewMaxSnapshots: 129 },
+        { previewSnapshotRasterBytes: 4 * 1024 * 1024 + 1 },
+        { previewSnapshotSvgBytes: 2 * 1024 * 1024 + 1 },
         { previewManifestBytes: 0 },
         { previewThumbnailBytes: -1 },
         { previewThumbnailBytes: Number.NaN },
@@ -1025,30 +1051,30 @@ describe(
         preview: ".bundle-preview.yaml",
       };
 
-      // Exact 16 KiB preview YAML passes
-      const exact16k = await buildBundleFixture(baseManifest, {
-        ".bundle-preview.yaml": sizedPreviewYaml(16_384),
+      // Exact 32 KiB preview YAML passes
+      const exact32k = await buildBundleFixture(baseManifest, {
+        ".bundle-preview.yaml": sizedPreviewYaml(32_768),
       });
-      expect((await openBundle(exact16k.root, exact16k)).preview?.title).toBe(
+      expect((await openBundle(exact32k.root, exact32k)).preview?.title).toBe(
         "Sized Card",
       );
       expect(
-        (await readBundleCardPreview(exact16k.root, exact16k)).degradedReason,
+        (await readBundleCardPreview(exact32k.root, exact32k)).degradedReason,
       ).toBeNull();
 
-      // 16 KiB + 1 B preview YAML fails strict and degrades graceful
-      const over16k = await buildBundleFixture(baseManifest, {
-        ".bundle-preview.yaml": sizedPreviewYaml(16_385),
+      // 32 KiB + 1 B preview YAML fails strict and degrades graceful
+      const over32k = await buildBundleFixture(baseManifest, {
+        ".bundle-preview.yaml": sizedPreviewYaml(32_769),
       });
-      await expect(openBundle(over16k.root, over16k)).rejects.toMatchObject({
+      await expect(openBundle(over32k.root, over32k)).rejects.toMatchObject({
         code: "LIMIT_EXCEEDED",
       });
       await expect(
-        readBundleThumbnail(over16k.root, over16k),
+        readBundleThumbnail(over32k.root, over32k),
       ).rejects.toMatchObject({ code: "LIMIT_EXCEEDED" });
       expect(
-        await readBundleCardPreview(over16k.root, {
-          ...over16k,
+        await readBundleCardPreview(over32k.root, {
+          ...over32k,
           mode: "graceful",
         }),
       ).toMatchObject({
@@ -1266,7 +1292,7 @@ describe(
         },
         {
           fixture: await buildBundleFixture(base, {
-            ".bundle-preview.yaml": sizedPreviewYaml(16_385),
+            ".bundle-preview.yaml": sizedPreviewYaml(32_769),
           }),
           reason: "PREVIEW_MANIFEST_TOO_LARGE" as const,
           strictCode: "LIMIT_EXCEEDED" as const,
@@ -1832,6 +1858,582 @@ describe(
       expect(() =>
         detectSafeThumbnailMime(null as unknown as Uint8Array, "a.png"),
       ).toThrow(expect.objectContaining({ code: "CONTENT_INVALID" }));
+    });
+  },
+);
+
+const VALID_STATIC_SVG = text(
+  '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 800"><rect width="1200" height="800" fill="#fff"/><text x="20" y="40">Order State</text></svg>',
+);
+const UNSAFE_SCRIPT_SVG = text(
+  '<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>',
+);
+
+describe(
+  "bundle preview snapshots protocol (TC-01 & TC-03)",
+  { tags: ["unit"] },
+  () => {
+    it("TC-01.1: parses mixed raster + SVG snapshots in order, applies defaults/fallbacks, and preserves backward compatibility", async () => {
+      expect(ALLOWED_SNAPSHOT_MIME_TYPES).toEqual([
+        "image/png",
+        "image/jpeg",
+        "image/webp",
+        "image/avif",
+        "image/svg+xml",
+      ]);
+      expect(PREVIEW_MANIFEST_DEFAULT_BYTES).toBe(32_768);
+      expect(PREVIEW_MANIFEST_MAX_BYTES).toBe(131_072);
+      expect(DEFAULT_MAX_PREVIEW_SNAPSHOTS).toBe(64);
+      expect(MAX_PREVIEW_SNAPSHOTS).toBe(128);
+      expect(DEFAULT_MAX_SNAPSHOT_RASTER_BYTES).toBe(1_048_576);
+      expect(MAX_SNAPSHOT_RASTER_BYTES).toBe(4 * 1024 * 1024);
+      expect(DEFAULT_MAX_SNAPSHOT_SVG_BYTES).toBe(524_288);
+      expect(MAX_SNAPSHOT_SVG_BYTES).toBe(2 * 1024 * 1024);
+
+      expect(isValidSnapshotId("state-order.v1_a")).toBe(true);
+      expect(isValidSnapshotId("State-Order")).toBe(false);
+      expect(isValidSnapshotId("-bad")).toBe(false);
+      expect(isValidSnapshotId("a".repeat(65))).toBe(false);
+      expect(detectSnapshotMimeTypeFromPath("preview/a.svg")).toBe(
+        "image/svg+xml",
+      );
+      expect(detectSnapshotMimeTypeFromPath("preview/a.JPG")).toBe(
+        "image/jpeg",
+      );
+      expect(detectSnapshotMimeTypeFromPath("preview/a.gif")).toBeNull();
+
+      const baseManifest = {
+        title: "Order Architecture",
+        description: "Domain design",
+        entry: "note.json",
+        type: ".bundle-type.yaml",
+        preview: ".bundle-preview.yaml",
+      };
+
+      const mixedYaml = text(
+        [
+          "title: Order Domain",
+          "layout: large",
+          "thumbnail:",
+          "  path: preview/thumb.png",
+          "  width: 640",
+          "  height: 360",
+          "snapshots:",
+          "  - id: state-order",
+          "    title: Order State Machine",
+          "    path: preview/state-order.svg",
+          "    alt: Order transitions",
+          "    width: 1200",
+          "    height: 800",
+          "  - id: seq-payment",
+          "    title: Payment Sequence",
+          "    path: preview/seq-payment.png",
+          "  - id: slide-03",
+          "    path: preview/slide-03.webp",
+          "    alt: ''",
+          "  - id: slide-04",
+          "    path: preview/slide-04.jpeg",
+          "  - id: slide-05",
+          "    path: preview/slide-05.avif",
+          "",
+        ].join("\n"),
+      );
+
+      const mixedBundle = await buildBundleFixture(baseManifest, {
+        ".bundle-preview.yaml": mixedYaml,
+        "preview/thumb.png": VALID_PNG,
+        "preview/state-order.svg": VALID_STATIC_SVG,
+        "preview/seq-payment.png": VALID_PNG,
+        "preview/slide-03.webp": VALID_WEBP,
+        "preview/slide-04.jpeg": VALID_JPEG,
+        "preview/slide-05.avif": VALID_AVIF,
+      });
+
+      const card = await readBundleCardPreview(mixedBundle.root, {
+        ...mixedBundle,
+        mode: "strict",
+      });
+      expect(card.degradedReason).toBeNull();
+      expect(card.snapshots).toEqual([
+        {
+          id: "state-order",
+          path: "preview/state-order.svg",
+          title: "Order State Machine",
+          alt: "Order transitions",
+          width: 1200,
+          height: 800,
+          mimeType: "image/svg+xml",
+        },
+        {
+          id: "seq-payment",
+          path: "preview/seq-payment.png",
+          title: "Payment Sequence",
+          alt: "Payment Sequence",
+          width: null,
+          height: null,
+          mimeType: "image/png",
+        },
+        {
+          id: "slide-03",
+          path: "preview/slide-03.webp",
+          title: null,
+          alt: "slide-03",
+          width: null,
+          height: null,
+          mimeType: "image/webp",
+        },
+        {
+          id: "slide-04",
+          path: "preview/slide-04.jpeg",
+          title: null,
+          alt: "slide-04",
+          width: null,
+          height: null,
+          mimeType: "image/jpeg",
+        },
+        {
+          id: "slide-05",
+          path: "preview/slide-05.avif",
+          title: null,
+          alt: "slide-05",
+          width: null,
+          height: null,
+          mimeType: "image/avif",
+        },
+      ]);
+
+      // Empty snapshots array returns snapshots: []
+      const emptySnaps = await buildBundleFixture(baseManifest, {
+        ".bundle-preview.yaml": text("title: Empty\nsnapshots: []\n"),
+      });
+      expect(
+        (
+          await readBundleCardPreview(emptySnaps.root, {
+            ...emptySnaps,
+            mode: "strict",
+          })
+        ).snapshots,
+      ).toEqual([]);
+
+      // Legacy preview manifest without snapshots returns snapshots: []
+      const legacyPreview = await buildBundleFixture(baseManifest, {
+        ".bundle-preview.yaml": text("title: Legacy\n"),
+      });
+      expect(
+        (
+          await readBundleCardPreview(legacyPreview.root, {
+            ...legacyPreview,
+            mode: "strict",
+          })
+        ).snapshots,
+      ).toEqual([]);
+
+      // Full openBundle validates all snapshots strictly
+      const opened = await openBundle(mixedBundle.root, mixedBundle);
+      expect(opened.preview?.snapshots?.length).toBe(5);
+    });
+
+    it("TC-01.2: rejects all invalid snapshots schema cases in strict mode", () => {
+      const manifest = {
+        type: ".bundle-type.yaml",
+        preview: ".bundle-preview.yaml",
+      };
+
+      const invalidObjects: Array<{ input: unknown; code: string }> = [
+        { input: { snapshots: null }, code: "MANIFEST_INVALID" },
+        { input: { snapshots: "not-an-array" }, code: "MANIFEST_INVALID" },
+        { input: { snapshots: [null] }, code: "MANIFEST_INVALID" },
+        {
+          input: {
+            snapshots: [
+              { id: "dup", path: "a.png" },
+              { id: "dup", path: "b.png" },
+            ],
+          },
+          code: "MANIFEST_INVALID",
+        },
+        {
+          input: { snapshots: [{ id: "Upper", path: "a.png" }] },
+          code: "MANIFEST_INVALID",
+        },
+        {
+          input: { snapshots: [{ id: "bad/id", path: "a.png" }] },
+          code: "MANIFEST_INVALID",
+        },
+        {
+          input: { snapshots: [{ id: "bad id", path: "a.png" }] },
+          code: "MANIFEST_INVALID",
+        },
+        {
+          input: { snapshots: [{ id: "a".repeat(65), path: "a.png" }] },
+          code: "MANIFEST_INVALID",
+        },
+        {
+          input: { snapshots: [{ id: "ok", path: "a.png", extra: 1 }] },
+          code: "MANIFEST_INVALID",
+        },
+        {
+          input: { snapshots: [{ id: "ok", path: "a.png", title: null }] },
+          code: "MANIFEST_INVALID",
+        },
+        {
+          input: { snapshots: [{ id: "ok", path: "a.png", title: "   " }] },
+          code: "MANIFEST_INVALID",
+        },
+        {
+          input: {
+            snapshots: [{ id: "ok", path: "a.png", title: "a".repeat(201) }],
+          },
+          code: "MANIFEST_INVALID",
+        },
+        {
+          input: {
+            snapshots: [{ id: "ok", path: "a.png", alt: "a".repeat(257) }],
+          },
+          code: "MANIFEST_INVALID",
+        },
+        {
+          input: { snapshots: [{ id: "ok", path: "../escape.png" }] },
+          code: "PATH_INVALID",
+        },
+        {
+          input: { snapshots: [{ id: "ok", path: ".hidden/a.png" }] },
+          code: "PATH_INVALID",
+        },
+        {
+          input: { snapshots: [{ id: "ok", path: "a.gif" }] },
+          code: "MANIFEST_INVALID",
+        },
+        {
+          input: { snapshots: [{ id: "ok", path: "a.html" }] },
+          code: "MANIFEST_INVALID",
+        },
+        {
+          input: { snapshots: [{ id: "ok", path: "a.png", width: 100 }] },
+          code: "MANIFEST_INVALID",
+        },
+        {
+          input: { snapshots: [{ id: "ok", path: "a.png", height: 100 }] },
+          code: "MANIFEST_INVALID",
+        },
+        {
+          input: {
+            snapshots: [{ id: "ok", path: "a.png", width: 0, height: 100 }],
+          },
+          code: "MANIFEST_INVALID",
+        },
+        {
+          input: {
+            snapshots: [
+              { id: "ok", path: "a.png", width: 16_385, height: 100 },
+            ],
+          },
+          code: "MANIFEST_INVALID",
+        },
+        {
+          input: {
+            snapshots: Array.from({ length: 65 }, (_, i) => ({
+              id: `s-${String(i)}`,
+              path: `p/${String(i)}.png`,
+            })),
+          },
+          code: "LIMIT_EXCEEDED",
+        },
+      ];
+
+      for (const tc of invalidObjects) {
+        expect(() => normalizeBundlePreview(tc.input, { manifest })).toThrow(
+          expect.objectContaining({ code: tc.code }),
+        );
+      }
+
+      // Path conflict with manifest.type / manifest.preview
+      expect(() =>
+        validateBundleSnapshotPath("type.png", {
+          type: "type.png",
+          preview: "preview.yaml",
+        }),
+      ).toThrow(expect.objectContaining({ code: "PATH_INVALID" }));
+      expect(() =>
+        validateBundleSnapshotPath("preview.yaml", {
+          type: ".bundle-type.yaml",
+          preview: "preview.yaml",
+        }),
+      ).toThrow(expect.objectContaining({ code: "PATH_INVALID" }));
+
+      // Custom maxSnapshots respected
+      expect(() =>
+        normalizeBundlePreview(
+          {
+            snapshots: [
+              { id: "s1", path: "a.png" },
+              { id: "s2", path: "b.png" },
+            ],
+          },
+          { maxSnapshots: 1 },
+        ),
+      ).toThrow(expect.objectContaining({ code: "LIMIT_EXCEEDED" }));
+    });
+
+    it("TC-01.3: degrades only snapshots to [] with SNAPSHOTS_INVALID in graceful mode while preserving valid title/description/thumbnail", async () => {
+      const baseManifest = {
+        title: "Base Title",
+        description: "Base Desc",
+        entry: "note.json",
+        type: ".bundle-type.yaml",
+        preview: ".bundle-preview.yaml",
+      };
+
+      const badSnapsWithThumb = await buildBundleFixture(baseManifest, {
+        ".bundle-preview.yaml": text(
+          [
+            "title: Valid Card Title",
+            "description: Valid Card Desc",
+            "thumbnail:",
+            "  path: preview/thumb.png",
+            "  alt: Valid Thumb",
+            "snapshots:",
+            "  - id: dup",
+            "    path: preview/a.svg",
+            "  - id: dup",
+            "    path: preview/b.svg",
+            "",
+          ].join("\n"),
+        ),
+        "preview/thumb.png": VALID_PNG,
+      });
+
+      const graceful = await readBundleCardPreview(
+        badSnapsWithThumb.root,
+        badSnapsWithThumb,
+      );
+      expect(graceful).toMatchObject({
+        title: "Valid Card Title",
+        description: "Valid Card Desc",
+        layout: "large",
+        source: "preview-file",
+        degradedReason: "SNAPSHOTS_INVALID",
+        snapshots: [],
+      });
+      expect(graceful.thumbnail?.path).toBe("preview/thumb.png");
+
+      await expect(
+        readBundleCardPreview(badSnapsWithThumb.root, {
+          ...badSnapsWithThumb,
+          mode: "strict",
+        }),
+      ).rejects.toMatchObject({ code: "MANIFEST_INVALID" });
+
+      // Also works without thumbnail
+      const badSnapsNoThumb = await buildBundleFixture(baseManifest, {
+        ".bundle-preview.yaml": text("title: Text Only\nsnapshots: null\n"),
+      });
+      const gracefulNoThumb = await readBundleCardPreview(
+        badSnapsNoThumb.root,
+        badSnapsNoThumb,
+      );
+      expect(gracefulNoThumb).toMatchObject({
+        title: "Text Only",
+        thumbnail: null,
+        snapshots: [],
+        source: "preview-file",
+        degradedReason: "SNAPSHOTS_INVALID",
+      });
+    });
+
+    it("TC-03.1 & TC-03.2 & TC-03.3: isolates snapshot block reads during card preview and supports on-demand single-file readBundleSnapshot", async () => {
+      const baseManifest = {
+        title: "Order Architecture",
+        description: "Multi-view snapshots",
+        entry: "note.json",
+        type: ".bundle-type.yaml",
+        preview: ".bundle-preview.yaml",
+      };
+
+      const seqPaymentPng = paddedPng(VALID_PNG.byteLength + 16);
+      const missingPng = paddedPng(VALID_PNG.byteLength + 32);
+
+      const fixture = await buildBundleFixture(baseManifest, {
+        ".bundle-preview.yaml": text(
+          [
+            "title: Order Views",
+            "thumbnail:",
+            "  path: preview/thumb.png",
+            "snapshots:",
+            "  - id: state-order",
+            "    title: Order State",
+            "    path: preview/state-order.svg",
+            "    alt: State diagram",
+            "    width: 1200",
+            "    height: 800",
+            "  - id: seq-payment",
+            "    title: Payment Sequence",
+            "    path: preview/seq-payment.png",
+            "  - id: bad-svg",
+            "    path: preview/bad.svg",
+            "  - id: missing-block",
+            "    path: preview/missing.png",
+            "  - id: bad-magic",
+            "    path: preview/fake.png",
+            "  - id: empty-file",
+            "    path: preview/empty.png",
+            "  - id: huge-raster",
+            "    path: preview/huge.png",
+            "  - id: huge-svg",
+            "    path: preview/huge.svg",
+            "",
+          ].join("\n"),
+        ),
+        "preview/thumb.png": VALID_PNG,
+        "preview/state-order.svg": VALID_STATIC_SVG,
+        "preview/seq-payment.png": seqPaymentPng,
+        "preview/bad.svg": UNSAFE_SCRIPT_SVG,
+        "preview/missing.png": missingPng,
+        "preview/fake.png": text("not a png"),
+        "preview/empty.png": new Uint8Array(0),
+        "preview/huge.png": paddedPng(DEFAULT_MAX_SNAPSHOT_RASTER_BYTES + 1),
+        "preview/huge.svg": text(
+          `<svg xmlns="http://www.w3.org/2000/svg"><!-- ${"x".repeat(DEFAULT_MAX_SNAPSHOT_SVG_BYTES)} --></svg>`,
+        ),
+      });
+
+      // Remove the block for missing-block to simulate missing block
+      const missingCid = fixture.fileCids
+        .get("preview/missing.png")!
+        .toString();
+      fixture.blocks.delete(missingCid);
+
+      const snapshotPaths = [
+        "preview/state-order.svg",
+        "preview/seq-payment.png",
+        "preview/bad.svg",
+        "preview/missing.png",
+        "preview/fake.png",
+        "preview/empty.png",
+        "preview/huge.png",
+        "preview/huge.svg",
+      ];
+
+      const countReads = (path: string) => {
+        const cidStr = fixture.fileCids.get(path)!.toString();
+        return fixture.calls.filter((c) => c === cidStr).length;
+      };
+
+      // TC-03.1: readBundleCardPreview reads 0 snapshot file blocks
+      fixture.calls.length = 0;
+      const card = await readBundleCardPreview(fixture.root, fixture);
+      expect(card.snapshots.length).toBe(8);
+      for (const snapPath of snapshotPaths) {
+        expect(countReads(snapPath), snapPath).toBe(0);
+      }
+
+      // TC-03.1: readBundleCardPreviews also reads 0 snapshot file blocks
+      fixture.calls.length = 0;
+      const batch = await readBundleCardPreviews([fixture.root], fixture);
+      expect(batch[0]?.ok).toBe(true);
+      for (const snapPath of snapshotPaths) {
+        expect(countReads(snapPath), snapPath).toBe(0);
+      }
+
+      // TC-03.2: readBundleSnapshot("state-order") reads ONLY preview/state-order.svg
+      fixture.calls.length = 0;
+      const svgSnap = await readBundleSnapshot(
+        fixture.root,
+        "state-order",
+        fixture,
+      );
+      expect(svgSnap).toEqual({
+        cid: fixture.root.toV1().toString(),
+        id: "state-order",
+        path: "preview/state-order.svg",
+        title: "Order State",
+        alt: "State diagram",
+        width: 1200,
+        height: 800,
+        mimeType: "image/svg+xml",
+        bytes: VALID_STATIC_SVG,
+      });
+      expect(countReads("preview/state-order.svg")).toBe(1);
+      for (const other of snapshotPaths.filter(
+        (p) => p !== "preview/state-order.svg",
+      )) {
+        expect(countReads(other), other).toBe(0);
+      }
+
+      // TC-03.2: readBundleSnapshot("seq-payment") reads ONLY preview/seq-payment.png
+      fixture.calls.length = 0;
+      const pngSnap = await readBundleSnapshot(
+        fixture.root,
+        "seq-payment",
+        fixture,
+      );
+      expect(pngSnap.mimeType).toBe("image/png");
+      expect(pngSnap.bytes).toEqual(seqPaymentPng);
+      expect(pngSnap.alt).toBe("Payment Sequence");
+      expect(countReads("preview/seq-payment.png")).toBe(1);
+      expect(countReads("preview/state-order.svg")).toBe(0);
+
+      // TC-03.3: error cases
+      await expect(
+        readBundleSnapshot(fixture.root, "non-existent", fixture),
+      ).rejects.toMatchObject({ code: "SNAPSHOT_NOT_FOUND" });
+
+      await expect(
+        readBundleSnapshot(fixture.root, 123 as unknown as string, fixture),
+      ).rejects.toMatchObject({ code: "OPTIONS_INVALID" });
+
+      await expect(
+        readBundleSnapshot(fixture.root, "bad-svg", fixture),
+      ).rejects.toMatchObject({ code: "CONTENT_INVALID" });
+
+      await expect(
+        readBundleSnapshot(fixture.root, "missing-block", fixture),
+      ).rejects.toMatchObject({ code: "CONTENT_UNAVAILABLE" });
+
+      await expect(
+        readBundleSnapshot(fixture.root, "bad-magic", fixture),
+      ).rejects.toMatchObject({ code: "CONTENT_INVALID" });
+
+      await expect(
+        readBundleSnapshot(fixture.root, "empty-file", fixture),
+      ).rejects.toMatchObject({ code: "CONTENT_INVALID" });
+
+      await expect(
+        readBundleSnapshot(fixture.root, "huge-raster", fixture),
+      ).rejects.toMatchObject({ code: "LIMIT_EXCEEDED" });
+
+      await expect(
+        readBundleSnapshot(fixture.root, "huge-svg", fixture),
+      ).rejects.toMatchObject({ code: "LIMIT_EXCEEDED" });
+
+      // Fault isolation: thumbnail and valid snapshot still work after failures
+      const thumb = await readBundleThumbnail(fixture.root, fixture);
+      expect(thumb.mimeType).toBe("image/png");
+      const svgAgain = await readBundleSnapshot(
+        fixture.root,
+        "state-order",
+        fixture,
+      );
+      expect(svgAgain.bytes).toEqual(VALID_STATIC_SVG);
+
+      // Bundle without preview throws SNAPSHOT_NOT_FOUND
+      const noPreview = await buildBundleFixture({
+        title: "No Preview",
+        entry: "note.json",
+        type: ".bundle-type.yaml",
+      });
+      await expect(
+        readBundleSnapshot(noPreview.root, "state-order", noPreview),
+      ).rejects.toMatchObject({ code: "SNAPSHOT_NOT_FOUND" });
+
+      // validateSnapshotBytes direct helper checks
+      expect(validateSnapshotBytes(VALID_STATIC_SVG, "a.svg")).toBe(
+        "image/svg+xml",
+      );
+      expect(validateSnapshotBytes(VALID_PNG, "a.png")).toBe("image/png");
+      expect(() => validateSnapshotBytes(UNSAFE_SCRIPT_SVG, "a.svg")).toThrow(
+        expect.objectContaining({ code: "CONTENT_INVALID" }),
+      );
     });
   },
 );

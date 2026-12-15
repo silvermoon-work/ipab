@@ -78,48 +78,100 @@ State，本质上都是不同精确类型的 Artifact Bundle。
 
 4. **可选声明式卡片预览文件（由 `manifest.preview` 显式引用，通常为
    `.bundle-preview.yaml`）**
-   用于在列表、卡片网格或检索结果中**免启动子应用、零自定义代码执行**地批量展
-   示卡片标题、摘要与静态缩略图。文件为纯数据单文档 YAML（默认上限 16 KiB，
-   自定义上限 ≤ 64 KiB），仅允许以下字段（严格拒绝任何未知键，如 `caption`）：
+   用于在列表、卡片网格、详情速览或外部文档嵌入中**免启动子应用、零自定义代码执
+   行**地展示卡片标题、摘要、静态缩略图以及多页/多视图静态快照。文件为纯数据单文
+   档 YAML（默认上限 32 KiB，自定义上限 ≤ 128 KiB），仅允许以下字段（严格拒绝任
+   何未知键，如 `caption`）：
    - `title`：可选字符串（`trim()` 后非空，≤ 200 字符）；省略时回退至
      `.bundle.yaml` 的 `title`。
    - `description`：可选字符串（≤ 1000 字符，拒绝 `null`）；省略时回退至
      `.bundle.yaml` 的 `description`。
    - `layout`：可选 `"compact" | "large"`；省略时有有效缩略图解析为
      `"large"`，否则为 `"compact"`。
-   - `thumbnail`：可选对象（拒绝 `null` 与未知键），仅允许：
+   - `thumbnail`：可选对象（拒绝 `null` 与未知键），服务于高密度列表卡片与单图兜
+     底，仅允许：
      - `path`：必填，指向 Bundle 内静态光栅图像的安全相对路径。禁止任何以 `.`
        开头的隐藏/控制路径段，禁止与 `manifest.type` 或 `manifest.preview` 冲
        突；允许图片类 Artifact 直接复用合法的 `manifest.entry` 避免字节重复。
      - `alt`：可选字符串（≤ 256 字符，拒绝 `null`），缺省归一化为 `""`。
      - `width` / `height`：可选正整数（`1..16384`），必须成对同时声明或同时省
        略，缺省归一化为 `null`。
+   - `snapshots`：可选数组（拒绝 `null` 与非数组类型；长度默认上限 64 条，可配
+     置上限 ≤ 128 条；允许空数组 `[]`），服务于详情多页/多视图速览与外部文档按
+     `id` 精确嵌入。数组顺序即为自然展示顺序，单条对象严格仅允许以下键：
+     - `id`：必填，稳定标识符，匹配 `^[a-z0-9][a-z0-9._-]{0,63}$`（1–64 字符），
+       在同一清单内必须唯一。
+     - `path`：必填，指向 Bundle 内静态光栅图像或 Safe Static SVG 的安全相对路
+       径（禁止 `.` 开头隐藏段，禁止与 `manifest.type`/`manifest.preview` 冲突；
+       扩展名必须为 `.png`、`.jpg`、`.jpeg`、`.webp`、`.avif` 或 `.svg`）。
+     - `title`：可选字符串（`trim()` 后非空，1..200 字符，禁止孤立代理项）。
+     - `alt`：可选字符串（0..256 字符，禁止孤立代理项）；省略或为空时投影回退为
+       `title` 或 `id`。
+     - `width` / `height`：可选正整数（`1..16384`），必须成对同时声明或同时省
+       略。
 
    示例：
 
    ```yaml
-   title: Q2 产品里程碑计划
-   description: 覆盖核心交付物、跨设备同步验证与发布窗口安排
+   title: 订单域架构设计
+   description: 包含订单状态机与支付回调时序图
    layout: large
    thumbnail:
      path: preview/cover.webp
-     alt: Q2 里程碑甘特图缩略图
-     width: 1200
-     height: 630
+     alt: 订单域架构缩略图
+     width: 640
+     height: 360
+   snapshots:
+     - id: state-order
+       title: 订单状态机
+       path: preview/state-order.svg
+       alt: 订单从创建、支付到履约的状态流转图
+       width: 1200
+       height: 800
+     - id: seq-payment
+       title: 支付回调时序图
+       path: preview/seq-payment.png
+       width: 1440
+       height: 900
    ```
 
-   **静态缩略图安全边界**：
-   - 仅允许 4 种静态光栅图像 MIME 白名单：`image/png`（`.png`）、
+   **静态缩略图与快照安全边界及体积预算**：
+   - `thumbnail` 仅允许 4 种静态光栅图像 MIME 白名单：`image/png`（`.png`）、
      `image/jpeg`（`.jpg`/`.jpeg`）、`image/webp`（`.webp`）与静态
-     `image/avif`（`.avif`，明确排除动画序列品牌 `avis`）。
-   - 明确拒绝 `image/svg+xml`、`image/gif`、HTML/JS、远程 URL 与 `data:`
-     URI，并强制执行扩展名与文件头魔数双一致校验。
-   - 禁止 0 字节空文件；默认体积上限 512 KiB（自定义上限 ≤ 2 MiB）。
-   - 构建期与完整校验（非 shallow `openBundle` / `validateContentBundle`）对
-     非法预览元数据或缩略图 fail-closed 拒绝；运行期批量卡片提取
-     （`readBundleCardPreview` / `readBundleCardPreviews`）则跳过
-     `manifest.entry` 浅层读取，并在预览或缩略图异常时优雅回退并报告精确降级
-     原因。
+     `image/avif`（`.avif`，明确排除动画序列品牌 `avis`）；明确拒绝
+     `image/svg+xml`、`image/gif`、HTML/JS、远程 URL 与 `data:` URI，并强制执行
+     扩展名与文件头魔数双一致校验。默认体积上限 512 KiB（自定义上限 ≤ 2 MiB）。
+   - `snapshots` 在上述 4 种静态光栅格式之外，额外允许 **Safe Static SVG**
+     （`image/svg+xml`，`.svg`）；单条光栅默认上限 1 MiB（自定义上限 ≤ 4 MiB），
+     单条 SVG 默认上限 512 KiB（自定义上限 ≤ 2 MiB）；禁止 0 字节空文件。
+   - **Safe Static SVG 校验规则**（`validateSafeStaticSvg`）：
+     - 合法 UTF-8 编码（允许可选 BOM，禁止 NUL `\u0000` 及非法控制字符）；
+     - 禁止 `<!DOCTYPE`、`<!ENTITY`、`<!ELEMENT`、`<!ATTLIST`、`<!NOTATION`；
+     - 禁止 XML 处理指令（仅允许首部标准 `<?xml ...?>`）；
+     - 必须有且仅有单个良构闭合的 `<svg>` 根元素，最大嵌套深度 64、最大元素总数
+       10,000；
+     - 严格静态 SVG 元素白名单，明确拒绝 `<script>`、`<foreignObject>`、
+       `<iframe>`、`<object>`、`<embed>`、`<applet>`、`<audio>`、`<video>`、
+       `<canvas>`、`<portal>`、`<handler>`、`<a>`、`<form>`、`<input>`、SMIL 动画
+       （`<animate*>`/`<set>`/`<discard>`）及
+       `<image>`/`<feImage>`/`<font-face-uri>`；
+     - 拒绝所有 `on*` 事件属性（不区分大小写）；
+     - `href` / `xlink:href` 仅允许文档内片段引用
+       `#<id>`，拒绝外链、`javascript:`、
+       `vbscript:`、`data:`、`file:`、`//` 与相对路径；
+     - 属性值、内联 `style="..."` 与 `<style>...</style>`（含其内 CDATA）拒绝
+       `javascript:`、`vbscript:`、`expression(`、`-moz-binding`、`behavior:`、
+       `@import`，且 `url(...)` 仅允许文档内 `url(#...)`。
+   - **按需浅读与降级语义**：
+     - 构建期与完整校验（非 shallow `openBundle` / `validateContentBundle`）对
+       非法预览元数据、缩略图或快照 fail-closed 拒绝；
+     - 运行期批量卡片提取（`readBundleCardPreview` / `readBundleCardPreviews`）
+       跳过 `manifest.entry` 且**绝不读取任何 `snapshots[*].path` 文件块**；若仅
+       `snapshots` 结构非法，在 `graceful` 模式下将 `snapshots` 降级为 `[]` 并记
+       录 `degradedReason: "SNAPSHOTS_INVALID"`，同时保留合法的
+       `title`/`description`/`thumbnail`；
+     - 详情速览与文档嵌入通过 `readBundleSnapshot(rootCid, snapshotId, options)`
+       按需浅读单个目标快照文件块（不存在时抛出 `SNAPSHOT_NOT_FOUND`）。
 
 ## CID 与 TID
 

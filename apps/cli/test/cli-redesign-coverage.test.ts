@@ -1993,11 +1993,12 @@ describe(
             "builtin://console",
           ]);
           expect(bindSetBuiltin.code, bindSetBuiltin.err).toBe(0);
+          const conflictAppCid = await app(work.store, "process.exit(0);");
           const bindSetConflict = await cli(harness.stateDir, [
             "binding",
             "set",
             "builtin://schema/node-app.v1",
-            "builtin://console",
+            conflictAppCid,
           ]);
           expect(bindSetConflict.code).toBe(1);
           const bindBuiltinResolved = await cli(harness.stateDir, [

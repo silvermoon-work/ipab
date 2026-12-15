@@ -2150,12 +2150,13 @@ describe(
           "default-src 'none'; sandbox",
         );
 
-        // TC-05.3: Invalid / path-traversal snapshotId -> 400
+        // TC-05.3: Invalid / path-traversal snapshotId and malformed CIDs -> 400
         for (const badId of [
           "../secret",
           "%2e%2e%2fsecret",
           "Upper_Case",
           "bad%00id",
+          "%E0%A4%A",
           "a".repeat(65),
           "",
         ]) {
@@ -2167,6 +2168,20 @@ describe(
           });
           expect(invalidRes.status).toBe(400);
           assertPreviewErrorHeaders(invalidRes.headers);
+        }
+        for (const badPath of [
+          `${PREVIEW_SNAPSHOT_ROUTE_PREFIX}not-a-valid-cid/state-order`,
+          `${PREVIEW_SNAPSHOT_ROUTE_PREFIX}bad%2Fcid/state-order`,
+          `${PREVIEW_SNAPSHOT_ROUTE_PREFIX}${cidStr}`,
+        ]) {
+          const invalidCidRes = await sendRawHttp({
+            port: serverPort,
+            method: "GET",
+            path: badPath,
+            headers: loopbackHeaders,
+          });
+          expect(invalidCidRes.status).toBe(400);
+          assertPreviewErrorHeaders(invalidCidRes.headers);
         }
 
         // Missing snapshotId -> 404

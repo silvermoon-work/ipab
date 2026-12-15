@@ -10,6 +10,9 @@ import { UnixFS } from "ipfs-unixfs";
 import { importer } from "ipfs-unixfs-importer";
 import { fixedSize } from "ipfs-unixfs-importer/chunker";
 import { balanced } from "ipfs-unixfs-importer/layout";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import {
   ContentBundleError,
   encodeSchema,
@@ -53,7 +56,8 @@ export async function encodeBundleCar(
   const signal = options.signal
     ? AbortSignal.any([options.signal, lifetime.signal])
     : lifetime.signal;
-  const blocks = new Map<string, { cid: CID; bytes: Uint8Array }>();
+  const directory = await mkdtemp(join(tmpdir(), "ipab-bundle-"));
+  const blocks = new Map<string, { cid: CID; length: number }>();
   let retained = 0;
   const put = async (
     cid: CID,
@@ -84,12 +88,13 @@ export async function encodeBundleCar(
         bytes.set(part, offset);
         offset += part.length;
       }
-      blocks.set(key, { cid, bytes });
+      await writeFile(join(directory, key), bytes, { flag: "wx", signal });
+      blocks.set(key, { cid, length });
       retained += length;
     }
     return cid;
   };
-  const get = (cid: CID): Promise<Uint8Array> => {
+  const get = async (cid: CID): Promise<Uint8Array> => {
     signal.throwIfAborted();
     const block = blocks.get(cid.toV1().toString());
     if (!block)
@@ -97,18 +102,18 @@ export async function encodeBundleCar(
         "CONTENT_UNAVAILABLE",
         `Missing block ${cid.toString()}.`,
       );
-    return Promise.resolve(block.bytes);
+    return readFile(join(directory, cid.toV1().toString()), { signal });
   };
-  const close = () => {
+  const close = async () => {
     lifetime.abort(new ContentBundleError("ABORTED", "CAR output closed."));
+    await rm(directory, { recursive: true, force: true });
     blocks.clear();
     retained = 0;
   };
   try {
     const candidates: { path: string; content?: AsyncIterable<Uint8Array> }[] =
       [];
-    let nodes = 0,
-      files = 0,
+    let files = 0,
       total = 0;
     const content = async function* (path: string) {
       for await (const chunk of streamChunks(
@@ -126,12 +131,7 @@ export async function encodeBundleCar(
       }
     };
     const walk = async (path: string, depth: number): Promise<void> => {
-      if (++nodes > limits.nodes)
-        throw new ContentBundleError(
-          "LIMIT_EXCEEDED",
-          "File tree work budget exceeded.",
-          path,
-        );
+      signal.throwIfAborted();
       if (depth > limits.depth)
         throw new ContentBundleError(
           "LIMIT_EXCEEDED",
@@ -139,12 +139,6 @@ export async function encodeBundleCar(
           path,
         );
       for (const entry of await listTree(input, path, { signal })) {
-        if (++nodes > limits.nodes)
-          throw new ContentBundleError(
-            "LIMIT_EXCEEDED",
-            "File tree work budget exceeded.",
-            path,
-          );
         const child = path ? `${path}/${entry.name}` : entry.name;
         if (entry.kind === "directory") {
           candidates.push({ path: child });
@@ -311,7 +305,7 @@ export async function encodeBundleCar(
     }
     const bundle = await openBundle(root, { resolveCid: get, signal, limits });
     await put(bundle.schema.cid, bundle.schema.bytes);
-    const reached = new Map<string, { cid: CID; bytes: Uint8Array }>();
+    const reached = new Map<string, CID>();
     const reach = async (cid: CID, depth: number): Promise<void> => {
       const key = cid.toV1().toString();
       if (reached.has(key)) return;
@@ -321,7 +315,7 @@ export async function encodeBundleCar(
           "CAR DAG depth exceeded.",
         );
       const bytes = await get(cid);
-      reached.set(key, { cid, bytes });
+      reached.set(key, cid);
       if (cid.code === dagPb.code)
         for (const link of dagPb.decode(bytes).Links)
           await reach(link.Hash, depth + 1);
@@ -329,27 +323,28 @@ export async function encodeBundleCar(
     await reach(root, 0);
     await reach(bundle.schema.cid, 0);
     const ordered = [...reached.values()]
-      .filter((block) => !block.cid.equals(root))
+      .filter((cid) => !cid.equals(root))
       .sort((a, b) => {
-        const left = a.cid.bytes,
-          right = b.cid.bytes;
+        const left = a.bytes,
+          right = b.bytes;
         for (let i = 0; i < Math.min(left.length, right.length); i++)
           if (left[i] !== right[i]) return left[i]! - right[i]!;
         return left.length - right.length;
       });
-    ordered.unshift({ cid: root, bytes: await get(root) });
+    ordered.unshift(root);
     const headerSize = headerLength({ roots: [root] });
     async function* output() {
       signal.throwIfAborted();
       yield createWriter(new ArrayBuffer(headerSize), {
         roots: [root!],
       }).close();
-      for (const block of ordered) {
+      for (const cid of ordered) {
         signal.throwIfAborted();
+        const block = { cid, bytes: await get(cid) };
         const record = createWriter(new ArrayBuffer(blockLength(block)), {
           headerSize: 0,
         });
-        record.write({ cid: block.cid, bytes: await get(block.cid) });
+        record.write(block);
         yield record.bytes;
       }
     }
@@ -359,7 +354,7 @@ export async function encodeBundleCar(
       if (!stopped) {
         stopped = true;
         await iterator.return(undefined);
-        close();
+        await close();
       }
     };
     const stream = new ReadableStream<Uint8Array>(
@@ -398,7 +393,7 @@ export async function encodeBundleCar(
       close: release,
     });
   } catch (cause) {
-    close();
+    await close();
     throw cause;
   }
 }

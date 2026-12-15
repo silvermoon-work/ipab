@@ -225,11 +225,19 @@ Future `readFile` streams have independent signals, unchanged bytes and
 backpressure/cancellation. Missing blocks still fail after opening. No permanent
 cache, bundle `close`, or resolver ownership transfer is implied.
 
-Defaults: whole-operation 64 MiB unique blocks/parsing, 16,384 blocks, 2
-MiB/block, 2,048 files, 100,000 work nodes; JSON/tree/validation depths 64; 8
-MiB/entry file. The type block ceiling is 1 MiB. Overrides must be known
-positive safe integers. Errors preserve code, path, pointer, reference chain and
-cause.
+Bundle content has no default total byte, block-count or file-count ceiling,
+including files inside nested Bundle directories. Full validation verifies the
+complete DAG without retaining all payload blocks; `readFile` streams content.
+Opaque entries (including videos and office documents) are not buffered or
+subject to the structured document parsing limit.
+
+Resource protections remain: 2 MiB/block, 64 MiB aggregate parsing, 100,000
+schema/data work nodes, JSON/tree/validation depths 64, 8 MiB per parsed entry,
+and a 1 MiB type block ceiling. `bytes`, `blocks` and `files` default to
+`Infinity`; callers may supply positive safe integers to impose explicit
+operation limits. Only those three budgets accept `Infinity`. Other overrides
+must be known positive safe integers. Errors preserve code, path, pointer,
+reference chain and cause.
 
 ## Breaking change
 

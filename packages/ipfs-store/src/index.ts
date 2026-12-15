@@ -410,6 +410,7 @@ export function withGatewayHints(
 }
 export interface ContentAccessOptions {
   cacheBlocks?: boolean;
+  cacheBytes?: number;
   signal: AbortSignal;
   retainedBlocks: Map<string, Uint8Array>;
   retentionBudget: { bytes: number; limit: number };
@@ -439,6 +440,17 @@ export function contentStore(
       options.signal.throwIfAborted();
       // Another concurrent read may have retained this block during the await.
       if (options.cacheBlocks !== false && !options.retainedBlocks.has(key)) {
+        if (options.cacheBytes !== undefined) {
+          while (
+            options.retainedBlocks.size &&
+            options.retentionBudget.bytes + bytes.byteLength >
+              options.cacheBytes
+          ) {
+            const oldest = options.retainedBlocks.entries().next().value!;
+            options.retainedBlocks.delete(oldest[0]);
+            options.retentionBudget.bytes -= oldest[1].byteLength;
+          }
+        }
         if (
           options.retainedBlocks.size >= options.maxDagBlocks ||
           options.retentionBudget.bytes + bytes.byteLength >
@@ -513,6 +525,7 @@ export async function prepareContent(
   const store = contentStore(client, options);
   const heights = new Map<string, number>();
   const seen = new Set<string>();
+  let total = 0;
   const walk = async (cid: CID, depth: number): Promise<number> => {
     options.signal.throwIfAborted();
     if (depth > (options.depth ?? 64))
@@ -530,6 +543,12 @@ export async function prepareContent(
     const parts: Uint8Array[] = [];
     for await (const part of store.get(cid)) parts.push(part);
     const bytes = Buffer.concat(parts);
+    total += bytes.byteLength;
+    if (total > options.retentionBudget.limit)
+      throw new ContentError(
+        "capacity_exceeded",
+        "IPFS DAG byte capacity exceeded.",
+      );
     let height = 0;
     for (const link of contentLinks(cid, bytes))
       height = Math.max(height, 1 + (await walk(link, depth + 1)));

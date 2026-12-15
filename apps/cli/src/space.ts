@@ -26,7 +26,6 @@ export {
   relativePath,
   visibleOutputCid,
 } from "./space-path.js";
-export const OUTPUT_BYTES = 64 * 1024 * 1024;
 export const MAX_PATHS = 4096;
 
 export async function bytes(
@@ -205,15 +204,11 @@ export async function deriveBundle(
   const changes = Object.entries(replacementRecord);
   if (changes.length > MAX_PATHS)
     throw new HostError("Bundle replacement path limit exceeded.");
-  let total = 0;
   for (const [path, value] of changes) {
     relativePath(path);
     safePath(path);
     if (!(value instanceof Uint8Array))
       throw new HostError("Bundle replacements must contain byte arrays.");
-    total += value.byteLength;
-    if (total > OUTPUT_BYTES)
-      throw new HostError("Bundle replacement byte limit exceeded.");
   }
   const input = CID.parse(inputCid).toV1().toString();
   const original = await validatedBundle(input, store, owner, signal);
@@ -342,7 +337,6 @@ export class OutputSpace {
   private readonly entries = new Map<string, Entry>();
   private readonly claimed = new Set<string>();
   private readonly pending = new Set<string>();
-  private totalBytes = 0;
   private fault: Error | undefined;
   private bundleMode = false;
   private bundleSchema: string | undefined;
@@ -363,8 +357,6 @@ export class OutputSpace {
         "Explicit Bundle results cannot be mixed with output Space writes.",
       );
     relativePath(path);
-    if (this.claimed.size >= MAX_PATHS)
-      throw new HostError("Output path limit exceeded.");
     for (const previous of this.claimed) {
       if (
         previous === path ||
@@ -507,18 +499,12 @@ export class OutputSpace {
       : signal;
     try {
       this.claim(path);
-      const account = (part: Uint8Array) => {
-        this.totalBytes += part.length;
-        if (this.totalBytes > OUTPUT_BYTES)
-          throw new HostError("Output byte limit exceeded.");
-      };
       const checked = async function* () {
         for await (const part of content) {
           if (!(part instanceof Uint8Array) || part.length > CHUNK_BYTES)
             throw new HostError(
               "Output chunks must be byte arrays of at most 65536 bytes.",
             );
-          account(part);
           yield part;
         }
       };

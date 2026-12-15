@@ -16,8 +16,8 @@ export interface ContentLimits {
   depth: number;
 }
 export const defaultContentLimits: Readonly<ContentLimits> = Object.freeze({
-  bytes: 256 * 1024 * 1024,
-  blocks: 16_384,
+  bytes: Infinity,
+  blocks: Infinity,
   blockBytes: 2 * 1024 * 1024,
   depth: 64,
 });
@@ -166,9 +166,17 @@ export class ContentBlocks implements IpfsClient {
     private readonly source?: IpfsClient,
     limits: Partial<ContentLimits> = {},
   ) {
-    this.limits = { ...defaultContentLimits, ...limits };
-    for (const limit of Object.values(this.limits))
-      if (!Number.isSafeInteger(limit) || limit <= 0)
+    this.limits = {
+      ...defaultContentLimits,
+      bytes: 256 * 1024 * 1024,
+      blocks: 16_384,
+      ...limits,
+    };
+    for (const [key, limit] of Object.entries(this.limits))
+      if (
+        !(limit === Infinity && ["bytes", "blocks"].includes(key)) &&
+        (!Number.isSafeInteger(limit) || limit <= 0)
+      )
         throw new Error("Invalid content capacity.");
   }
   readonly block = {

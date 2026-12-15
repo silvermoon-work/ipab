@@ -72,18 +72,16 @@ App——典型流程是向嵌入引擎传入裸不可变 `bundleCid`（及可�
   `frame-src 'none'`。具体声明载体与 Schema 兼容方案（例如保持 `node-app.v1`
   身份兼容的资源/清单方式 vs 显式版本演进）留待 `research-scope` /
   `technical-spec` 权衡论证，不在需求阶段过早锁死实现细节。
-- **显式界定嵌套深度与“可嵌套容器”边界**：当前内核防套娃基线为
-  `maxEmbedDepth = 1`（深度 0 的根 App 可嵌入深度 1 的子 App，深度 1 禁止再嵌入）。当第三方容器 App 作为根会话打开（深度 0）时，嵌入任意子 Open
-  App（深度 1）完全满足基线；但若该容器 App 自身在 System
-  Console 内被嵌入打开（深度 1）或尝试容器嵌套容器（深度 ≥ 2），在
-  `maxEmbedDepth = 1`
-  下将被确定性拒绝并降级为独立窗口打开。本需求需与用户明确共识该边界。
+- **逐层独立授权，不设固定嵌套深度上限**：取消现有 `maxEmbedDepth = 1`
+  对合法嵌套的限制。被嵌入的 App 如需继续嵌入，必须自行申请并获授
+  `session.embed`，不继承父级权限。会话管理、视图桥接、HTTP 嵌入壳和 CSP
+  均不得仅因层数拒绝合法请求；防环、防自嵌入和资源配额仍生效。
 - **审视子 Editor 保存产出的跨会话所有权与归档衔接**：容器 App 嵌入子 Editor（常为
   `ephemeral_spawn`）并捕获子 Editor `save` 产出的新 `bundleCid`
   后，在子会话回收前该 CID 必须可被父 App 稳定读取与保留；此外，父 App 若要将该子 Bundle
   O(1) 零拷贝归档进父 Bundle，涉及 Open Session `deriveBundle` 是否支持
   `{ cid: string }` 硬链条目（当前仅 Layer 0 `output.put` 支持
-  `OutputContent = ReadableStream<Uint8Array> | { cid: string }`），该项将在下文作为显式可选评估项提请用户决策。
+  `OutputContent = ReadableStream<Uint8Array> | { cid: string }`），该扩展另议。
 
 ## 目标与预期结果
 
@@ -106,10 +104,10 @@ App——典型流程是向嵌入引擎传入裸不可变 `bundleCid`（及可�
      `events` 交互并观测子 Editor `save` 产出的新
      `bundleCid`，且在子临时会话宽限回收前可安全衔接读取与保留。
 4. **精确联动父视图静态资源 `frame-src` CSP 放行**：
-   - 获授 `session.embed` 且当前有效嵌套深度未达上限的第三方父 App，其
+   - 任一层获授 `session.embed` 的第三方父 App，其
      `/ui/r/<parentAssetsCid>/` 视图响应自动获得受限于本机回环 `/ui/r/` 前缀的
      `frame-src` 放行与对应缓存头策略；
-   - 未获授权、未声明或已达深度上限的 App 视图继续严格保持
+   - 未获授权或未声明的 App 视图继续严格保持
      `frame-src 'none'`，不扩大无关 App 的浏览器攻击面。
 5. **守住严格安全底线，绝不越权提权**：
    - 普通第三方 App 永远以最小权限的 `scoped-app` 角色运行，与内建
@@ -138,11 +136,27 @@ App——典型流程是向嵌入引擎传入裸不可变 `bundleCid`（及可�
   放行在全路径下生效，并明确多会话共享同一资产 CID 时的安全边界；
 - **文档与自动化测试**：作者开发文档、错误码/排障说明、单元/集成/端到端测试。
 
+### 统一 App 与 System Console 权限命名
+
+权限名按「资源域（可分层）.动作」表达使用意图，使用小写英文和点号。
+授权主体、作用范围和生命周期由宿主裁决，不编码进名称。普通 App 申请
+`session.embed`，仅允许为嵌入按需打开或复用授权目标，不授予独立管理会话的权利。
+不新增 `session.open` 或 `session.spawn` 公开权限。
+
+Console 的四项权限一并规范，建议映射如下，技术规格阶段核定兼容方案：
+
+- `observe` → `daemon.observe`：覆盖 Daemon 运行状态，不限于会话。
+- `close-session` → `session.close`：保留关闭确认流程。
+- `embed-session` → `session.embed`：统一操作名，不合并授权来源或范围。
+- `edit-session-note` → `session.note.edit`：仅编辑会话备注。
+
+不改变运行时功能标识（如 `open-session`、`channels`）、通道名、MCP 工具名
+或 Hub 的 `read` / `write`。不将 Console 专属操作变成普通 App 可申请项。
+
 ### 严格安全底线（不可突破的不变量）
 
 1. **绝不提升为 `privileged-console`**：普通第三方 App 永远无法获取
-   `ConsoleGrant` 或 `"embed-session"` 特权，无法访问 System
-   Console 专属宿主端口。
+   `ConsoleGrant` 或 Console 级嵌入特权，无法访问 System Console 专属宿主端口。
 2. **禁止 `kind: "session"` 与全局会话窥探**：普通第三方 App 通过
    `ipab.embed/v1` 请求 `kind: "session"` 恒返回
    `EMBED_FORBIDDEN`；不能列举、监控、附着、关闭或终止 Daemon 中的其他无关活跃会话。
@@ -153,7 +167,7 @@ App——典型流程是向嵌入引擎传入裸不可变 `bundleCid`（及可�
    ABI**：父 App 不能读取、劫持或代调子 App 的 Layer 0
    `IpabAppContext`（VFS、Output、Save Target 等），仅能通过受控的
    `ipab.embed/v1`（标准 MCP Apps `rpc` 与 `events` 快照）与子 App 协作。
-5. **严格受限于目标可读性与防滥用约束**：只能打开自身有权读取的 Bundle 目标（禁止越权探测任意本地文件系统路径或未授权目标），并强制执行防环（`EMBED_CYCLE_DETECTED`）、防自嵌入、深度上限（`maxEmbedDepth`）、单父配额（`maxEmbedsPerParent`）、全局托管会话上限与
+5. **严格受限于目标可读性与防滥用约束**：只能打开自身有权读取的 Bundle 目标（禁止越权探测任意本地文件系统路径或未授权目标），并强制执行防环（`EMBED_CYCLE_DETECTED`）、防自嵌入、单父配额（`maxEmbedsPerParent`）、全局托管会话上限与
    `readOnly` 写拦截。
 6. **默认拒绝（Fail-Closed）与浏览器隔离基线不变**：未声明或未获授权的普通 App 恒返回
    `CHANNEL_FORBIDDEN` 且父视图恒保持 `frame-src 'none'`；所有 App
@@ -171,40 +185,19 @@ App——典型流程是向嵌入引擎传入裸不可变 `bundleCid`（及可�
 - **不修改具体第三方业务 App（如 `ipab-incubator` 中的
   `@ipab/tower-app`）代码**：本仓库仅提供通用平台能力、契约、SDK/文档与仓库内自动化测试夹具。
 
-### 可选顺带评估项（待 `consensus` 确认边界）
+### 子版本保留与硬链归档的边界
 
-以下两项与容器型 Open App（如
-`@ipab/tower-app`）诉求直接相关，但涉及额外分层或安全基线调整，请用户在
-`requirements` 共识阶段明确是否纳入本 Idea，或拆分为后续独立 Idea：
-
-1. **可选评估项 A：`deriveBundle` 支持 `{ cid: string }` 子树/文件硬链条目**
-   - **背景与价值**：当前 Layer 0 `output.put(path, content)` 已支持
-     `OutputContent = ReadableStream<Uint8Array> | { readonly cid: string }`，但 Open
-     Session 的
-     `deriveBundle`（`apps/cli/src/space.ts`、`@ipab/app-sdk`、`@ipab/open-sdk`
-     `save`）仅接受 `Uint8Array` 替换。若支持 `{ cid: string }`
-     硬链条目，容器型 Open App 在捕获子 Editor `save` 产出的新 `bundleCid`
-     后，可在 `Codec.save`
-     中以 O(1) 零拷贝归档为父 Bundle 的新版本槽位并精确复用原始子 Bundle CID。
-   - **权衡建议**：该能力在架构分层上属于 Open Session / `deriveBundle`
-     ABI 演进（相对独立于 `session.embed` 权限阀门）。建议用户确认：
-     - 选项 A1（推荐解耦）：拆分为紧邻的独立 Idea 推进，保持本 Idea 聚焦权限/通道/CSP 闭环、交付风险更小；
-     - 选项 A2（端到端一站式）：纳入本 Idea 一并设计与实现，使容器型 Open
-       App 的「嵌入编辑 → 捕获新 `bundleCid` →
-       O(1) 归档保存」在单一版本中完整闭环。
-2. **可选评估项 B：嵌套深度上限（`maxEmbedDepth`）定位**
-   - **背景与冲突**：需求方期望外层容器（如 Tower）作为“可嵌套的 Composable
-     Editor Wrapper”，同时用户也可能在 System
-     Console（深度 0）中预览一个容器 App（深度 1）。但当前内核默认
-     `maxEmbedDepth = 1`，会阻断「Console → 容器 App → 子 App」以及「容器 App
-     → 子容器 App → 叶子 App」。
-   - **权衡建议**：建议用户确认：
-     - 选项 B1（推荐首期稳妥）：本 Idea 维持 `maxEmbedDepth = 1`
-       安全基线（仅根级第三方容器 App 可嵌入子 App；当容器 App 本身处于深度 1 时受控拒绝并降级为独立窗口打开），多级嵌套留待后续专题评估；
-     - 选项 B2（有限多层）：允许将默认或可配置深度上限提升至有界小常数（如
-       `2`），并同步评估多会话共享资产 CID 下的 CSP 与资源配额约束。
+本次保证父 App 能取得并保留子 Editor 成功保存的新版本，临时子会话回收后，
+父会话仍能读取已保留的版本。将整个子 Bundle 挂入父 Bundle 目录树属于另一项需求，
+另议；本次不扩展 `deriveBundle` 的字节替换契约以接受 `{ cid: string }`。
 
 ## 验收标准
+
+**权限命名与迁移**：逐项核对 Console 授权签发、校验、对外契约、诊断和文档，
+记录旧名的暴露与持久化情况，并验证迁移或明确拒绝旧名的行为。四项权限改名后，
+既有允许与拒绝结果不变。对同名 `session.embed` 做交叉验证：普通 App
+即使持有该权限也不能按会话 ID 挂载；只有经独立校验的 Console 特权路径可用。
+未知名称、旧名或缺失授权上下文都不得产生额外权限。
 
 1. **能力声明与向后兼容**：
    - 第三方 App 可按规范显式声明请求 `session.embed` 能力，经 `ipab build`
@@ -225,19 +218,21 @@ App——典型流程是向嵌入引擎传入裸不可变 `bundleCid`（及可�
      `bundleCid`，并在父视图卸载/父会话关闭时触发正常的 `detach`
      与临时子会话回收；
    - 子 Editor 在临时会话中 `save` 产出的新 `bundleCid`
-     在归档窗口内可被父 App 稳定读取与保留。
+     可被父 App 取得并保留；临时子会话回收后，父会话仍可读取该版本。
 4. **静态资源 `frame-src` CSP 精确放行与隔离**：
-   - 获授 `session.embed` 且未超过有效深度上限的第三方父 App，其
+   - 验证「Console → 容器 → 子容器 → 编辑器」逐层授权时正常渲染；
+     中间层未获授权时仍能被显示，但不能继续嵌入，也不继承 Console 特权。
+   - 任一层获授 `session.embed` 的第三方父 App，其
      `/ui/r/<parentCid>/` 视图响应头包含仅限本机回环 `/ui/r/` 的 `frame-src`
      与非 `immutable` 缓存头，浏览器侧可通过 `createEmbeddedSessionHostBridge`
      正常加载子 iframe；
-   - 未授权 App 及已达深度上限的子 App 视图响应头严格保持
+   - 任一层未授权 App 的视图响应头严格保持
      `frame-src 'none'`，且任何视图均不包含 `allow-same-origin` 或
      `frame-ancestors *`。
 5. **安全底线负向验证全部通过**：
    - 自动化测试显式验证：获授 `session.embed` 的第三方 App 调用
      `kind: "session"`、越权访问他人
-     `embedId`、打开无权读取的目标、触发环路/自嵌入、超出 `maxEmbedDepth` 或
+     `embedId`、打开无权读取的目标、触发环路/自嵌入、超出
      `maxEmbedsPerParent`、在 `readOnly: true`
      下调用子 App 写工具、尝试访问 Console 特权接口均被确定性拦截并返回对应错误码。
 6. **文档与仓库质量门禁**：

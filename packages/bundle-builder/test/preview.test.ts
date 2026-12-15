@@ -925,3 +925,332 @@ describe(
     });
   },
 );
+
+const VALID_SVG = text(
+  '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 80"><rect width="120" height="80" fill="#fff"/><text x="10" y="40">State</text></svg>',
+);
+const UNSAFE_SCRIPT_SVG = text(
+  '<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>',
+);
+
+describe(
+  "TC-04.1 & TC-04.2: encodePreviewManifest and withBundleCardPreview snapshotFiles",
+  { tags: ["unit"] },
+  () => {
+    it("encodePreviewManifest omits empty snapshots and round-trips populated snapshots cleanly", () => {
+      const withoutSnapshots = encodePreviewManifest({ title: "No Snaps" });
+      const withEmptySnapshots = encodePreviewManifest({
+        title: "No Snaps",
+        snapshots: [],
+      });
+      expect(decodeUtf8(withEmptySnapshots)).toBe(decodeUtf8(withoutSnapshots));
+      expect(decodeUtf8(withEmptySnapshots)).not.toContain("snapshots:");
+
+      const withSnapshots: BundlePreviewMetadata = {
+        title: "Architecture",
+        layout: "large",
+        snapshots: [
+          {
+            id: "state-order",
+            path: "preview/state-order.svg",
+            title: "订单状态机",
+            alt: "状态流转图",
+            width: 1200,
+            height: 800,
+          },
+          {
+            id: "slide-01",
+            path: "preview/slide-01.webp",
+          },
+        ],
+      };
+      const bytes = encodePreviewManifest(withSnapshots);
+      const yaml = decodeUtf8(bytes);
+      expect(yaml).toContain("snapshots:\n");
+      expect(yaml).toContain("  - id: state-order\n");
+      expect(yaml).toContain("    path: preview/state-order.svg\n");
+      expect(parseBundlePreview(bytes)).toEqual(withSnapshots);
+    });
+
+    it("TC-04.1: overlays thumbnail + snapshotFiles (SVG & raster), validates pre-existing tree snapshots, isolates input buffers, and encodes valid CAR", async () => {
+      const baseTree = makeBaseTree({
+        "preview/existing-slide.webp": VALID_WEBP,
+      });
+      const mutableSvg = Uint8Array.from(VALID_SVG);
+      const mutableThumb = Uint8Array.from(VALID_PNG);
+
+      const wrapped = withBundleCardPreview(baseTree, {
+        previewPath: ".bundle-preview.yaml",
+        preview: {
+          title: "UML + Slides",
+          layout: "large",
+          thumbnail: {
+            path: "preview/thumb.png",
+            alt: "Thumb",
+            width: 640,
+            height: 360,
+          },
+          snapshots: [
+            {
+              id: "state-order",
+              path: "preview/state.svg",
+              title: "State Machine",
+              alt: "Order states",
+              width: 1200,
+              height: 800,
+            },
+            {
+              id: "slide-01",
+              path: "preview/existing-slide.webp",
+              title: "Slide 1",
+              width: 1920,
+              height: 1080,
+            },
+            {
+              id: "cover-reuse",
+              path: "preview/thumb.png",
+              title: "Cover",
+            },
+          ],
+        },
+        thumbnailBytes: mutableThumb,
+        snapshotFiles: {
+          "preview/state.svg": mutableSvg,
+          "preview/thumb.png": Uint8Array.from(VALID_PNG),
+        },
+      });
+
+      // Mutate caller buffers to verify defensive copy
+      mutableSvg.fill(0);
+      mutableThumb.fill(0);
+
+      const encoded = await encodeBundleCar(wrapped);
+      const decoded = await decodeCar(await consume(encoded.stream));
+      const bundle = await openBundle(decoded.root, {
+        resolveCid: decoded.resolveCid,
+      });
+
+      expect(bundle.manifest.preview).toBe(".bundle-preview.yaml");
+      expect(bundle.preview?.snapshots).toHaveLength(3);
+      expect(bundle.preview?.snapshots?.[0]?.id).toBe("state-order");
+      expect(bundle.preview?.snapshots?.[1]?.id).toBe("slide-01");
+      expect(bundle.preview?.snapshots?.[2]?.id).toBe("cover-reuse");
+
+      const svgFromBundle = await consume(
+        await bundle.readFile("preview/state.svg"),
+      );
+      expect(svgFromBundle).toEqual(VALID_SVG);
+      const webpFromBundle = await consume(
+        await bundle.readFile("preview/existing-slide.webp"),
+      );
+      expect(webpFromBundle).toEqual(VALID_WEBP);
+
+      const card = await readBundleCardPreview(decoded.root, {
+        resolveCid: decoded.resolveCid,
+        mode: "strict",
+      });
+      expect(card.snapshots).toHaveLength(3);
+      expect(card.snapshots[0]?.mimeType).toBe("image/svg+xml");
+      expect(card.snapshots[1]?.mimeType).toBe("image/webp");
+      expect(card.snapshots[2]?.mimeType).toBe("image/png");
+    });
+
+    it("TC-04.2: strictly rejects invalid snapshotFiles, unsafe SVG, magic mismatch, oversized payloads, undeclared keys, conflicts, and missing/invalid tree snapshots", async () => {
+      const baseTree = makeBaseTree();
+
+      // Non-plain snapshotFiles
+      expectBundleError(
+        () =>
+          withBundleCardPreview(baseTree, {
+            previewPath: ".bundle-preview.yaml",
+            preview: { title: "Card" },
+            snapshotFiles: [] as unknown as Record<string, Uint8Array>,
+          }),
+        "OPTIONS_INVALID",
+      );
+
+      // Undeclared key in snapshotFiles
+      expectBundleError(
+        () =>
+          withBundleCardPreview(baseTree, {
+            previewPath: ".bundle-preview.yaml",
+            preview: {
+              snapshots: [{ id: "s1", path: "preview/s1.svg" }],
+            },
+            snapshotFiles: {
+              "preview/s1.svg": VALID_SVG,
+              "preview/extra.png": VALID_PNG,
+            },
+          }),
+        "MANIFEST_INVALID",
+      );
+
+      // Non-Uint8Array value in snapshotFiles
+      expectBundleError(
+        () =>
+          withBundleCardPreview(baseTree, {
+            previewPath: ".bundle-preview.yaml",
+            preview: {
+              snapshots: [{ id: "s1", path: "preview/s1.svg" }],
+            },
+            snapshotFiles: {
+              "preview/s1.svg": "not-bytes" as unknown as Uint8Array,
+            },
+          }),
+        "CONTENT_INVALID",
+      );
+
+      // Unsafe SVG with <script>
+      expectBundleError(
+        () =>
+          withBundleCardPreview(baseTree, {
+            previewPath: ".bundle-preview.yaml",
+            preview: {
+              snapshots: [{ id: "s1", path: "preview/s1.svg" }],
+            },
+            snapshotFiles: {
+              "preview/s1.svg": UNSAFE_SCRIPT_SVG,
+            },
+          }),
+        "CONTENT_INVALID",
+      );
+
+      // Magic bytes mismatch with extension
+      expectBundleError(
+        () =>
+          withBundleCardPreview(baseTree, {
+            previewPath: ".bundle-preview.yaml",
+            preview: {
+              snapshots: [{ id: "s1", path: "preview/s1.webp" }],
+            },
+            snapshotFiles: {
+              "preview/s1.webp": VALID_PNG,
+            },
+          }),
+        "CONTENT_INVALID",
+      );
+
+      // Oversized SVG (> 512 KiB)
+      const oversizedSvg = text(
+        `<svg xmlns="http://www.w3.org/2000/svg"><desc>${"a".repeat(524_289)}</desc></svg>`,
+      );
+      expectBundleError(
+        () =>
+          withBundleCardPreview(baseTree, {
+            previewPath: ".bundle-preview.yaml",
+            preview: {
+              snapshots: [{ id: "s1", path: "preview/s1.svg" }],
+            },
+            snapshotFiles: {
+              "preview/s1.svg": oversizedSvg,
+            },
+          }),
+        "LIMIT_EXCEEDED",
+      );
+
+      // Oversized raster (> 1 MiB)
+      const oversizedRaster = new Uint8Array(1_048_577);
+      oversizedRaster.set(VALID_PNG, 0);
+      expectBundleError(
+        () =>
+          withBundleCardPreview(baseTree, {
+            previewPath: ".bundle-preview.yaml",
+            preview: {
+              snapshots: [{ id: "s1", path: "preview/s1.png" }],
+            },
+            snapshotFiles: {
+              "preview/s1.png": oversizedRaster,
+            },
+          }),
+        "LIMIT_EXCEEDED",
+      );
+
+      // Snapshot path conflicts with previewPath
+      expectBundleError(
+        () =>
+          withBundleCardPreview(baseTree, {
+            previewPath: "preview/s1.svg",
+            preview: {
+              snapshots: [{ id: "s1", path: "preview/s1.svg" }],
+            },
+            snapshotFiles: {
+              "preview/s1.svg": VALID_SVG,
+            },
+          }),
+        "PATH_INVALID",
+      );
+
+      // Conflicting bytes when thumbnailBytes and snapshotFiles share a path
+      expectBundleError(
+        () =>
+          withBundleCardPreview(baseTree, {
+            previewPath: ".bundle-preview.yaml",
+            preview: {
+              thumbnail: {
+                path: "preview/cover.png",
+                alt: "",
+                width: null,
+                height: null,
+              },
+              snapshots: [{ id: "s1", path: "preview/cover.png" }],
+            },
+            thumbnailBytes: VALID_PNG,
+            snapshotFiles: {
+              "preview/cover.png": Uint8Array.from([...VALID_PNG, 0x00]),
+            },
+          }),
+        "CONTENT_INVALID",
+      );
+
+      // Snapshot not in snapshotFiles and missing from baseTree -> REFERENCE_INVALID
+      const missingSnap = withBundleCardPreview(baseTree, {
+        previewPath: ".bundle-preview.yaml",
+        preview: {
+          snapshots: [{ id: "s1", path: "preview/missing.svg" }],
+        },
+      });
+      await expectBundleErrorAsync(
+        () => encodeBundleCar(missingSnap),
+        "REFERENCE_INVALID",
+      );
+
+      // Snapshot in baseTree with unsafe SVG -> CONTENT_INVALID
+      const unsafeTreeSnap = withBundleCardPreview(
+        makeBaseTree({ "preview/bad.svg": UNSAFE_SCRIPT_SVG }),
+        {
+          previewPath: ".bundle-preview.yaml",
+          preview: {
+            snapshots: [{ id: "s1", path: "preview/bad.svg" }],
+          },
+        },
+      );
+      await expectBundleErrorAsync(
+        () => encodeBundleCar(unsafeTreeSnap),
+        "CONTENT_INVALID",
+      );
+
+      // Snapshot path conflicts with manifest.type -> PATH_INVALID
+      const customTypeTree = makeBaseTree(
+        { "schema/type.png": canonicalJson(TYPE_DEFINITION) },
+        {
+          title: "Custom Type",
+          entry: "note.json",
+          type: "schema/type.png",
+        },
+      );
+      const conflictTypeSnap = withBundleCardPreview(customTypeTree, {
+        previewPath: ".bundle-preview.yaml",
+        preview: {
+          snapshots: [{ id: "s1", path: "schema/type.png" }],
+        },
+        snapshotFiles: {
+          "schema/type.png": VALID_PNG,
+        },
+      });
+      await expectBundleErrorAsync(
+        () => encodeBundleCar(conflictTypeSnap),
+        "PATH_INVALID",
+      );
+    });
+  },
+);

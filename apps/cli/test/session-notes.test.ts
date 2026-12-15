@@ -26,6 +26,7 @@ import { removeHistory } from "../src/history.js";
 import { ContextServer } from "../src/ipc.js";
 import {
   deriveLegacySessionUuid,
+  isSqliteBusyError,
   isUuid,
   normalizeSessionNote,
   normalizeSessionNoteHistoryParams,
@@ -775,6 +776,111 @@ describe(
         code: "INVALID_SESSION_STATE",
       });
       expect(regFail.listSessions()).toHaveLength(0);
+      for (const invalid of [
+        { runId: 7 },
+        { legacySessionId: 7 },
+        { legacySessionIds: "s1" },
+        { legacySessionIds: ["s1", 7] },
+      ]) {
+        const payload = {
+          v: 2,
+          sessions: [{ sessionId: "s1", status: "finished", ...invalid }],
+        };
+        await writePrivate(wfDir, "sessions.json", payload);
+        const invalidRegistry = new SessionRegistry({
+          stateDir: dirWriteFail,
+        });
+        await expect(invalidRegistry.init()).rejects.toMatchObject({
+          code: "INVALID_SESSION_STATE",
+        });
+        expect(invalidRegistry.listSessions()).toHaveLength(0);
+        expect(await readPrivate(wfDir, "sessions.json")).toEqual(payload);
+      }
+    });
+
+    it("does not preserve canonical UUIDs as their own legacy aliases", async () => {
+      for (const identity of [
+        { v: 2, withRunId: false },
+        { v: 2, withRunId: true },
+        { v: 3, withRunId: true },
+      ]) {
+        const sessionId = randomUUID();
+        const stateDir = await makeDir("canonical-session-alias");
+        await writePrivate(
+          await privateDirectory(stateDir, "swarm-daemon"),
+          "sessions.json",
+          {
+            v: identity.v,
+            sessions: [
+              {
+                sessionId,
+                status: "finished",
+                ...(identity.withRunId ? { runId: sessionId } : {}),
+                legacySessionId: sessionId,
+                legacySessionIds: ["", sessionId, "s1"],
+              },
+            ],
+          },
+        );
+        const registry = new SessionRegistry({ stateDir });
+        await registry.init();
+        expect(registry.resolveSessionId(sessionId)).toBe(sessionId);
+        expect(registry.resolveSessionId("s1")).toBe(sessionId);
+        expect(
+          registry.snapshotSession(sessionId)?.legacySessionId,
+        ).toBeUndefined();
+      }
+    });
+
+    it("preserves every legacy alias when duplicate UUID records have equal timestamps", async () => {
+      for (const [first, second, winner] of [
+        ["active", "starting", "active"],
+        ["closing", "detached", "closing"],
+        ["disconnected", "closing", "closing"],
+        ["finished", "active", "finished"],
+      ] as const) {
+        const runId = randomUUID();
+        const stateDir = await makeDir("duplicate-session-rank");
+        await writePrivate(
+          await privateDirectory(stateDir, "swarm-daemon"),
+          "sessions.json",
+          {
+            v: 2,
+            sessions: [first, second].map((status, index) => ({
+              sessionId: `s${String(index + 1)}`,
+              runId,
+              status,
+              target: status,
+              openedAt: "2026-12-01T00:00:00.000Z",
+              updatedAt: "2026-12-01T00:00:00.000Z",
+              legacySessionIds: ["", runId, `old-${String(index)}`],
+            })),
+          },
+        );
+        const registry = new SessionRegistry({
+          stateDir,
+          isProcessAlive: () => false,
+        });
+        await registry.init();
+        expect(
+          registry.listSessions({
+            status: winner === "finished" ? "finished" : "interrupted",
+          }),
+        ).toHaveLength(1);
+        expect(registry.snapshotSession(runId)?.target).toBe(winner);
+        for (const alias of ["s1", "s2", "old-0", "old-1"]) {
+          expect(registry.resolveSessionId(alias)).toBe(runId);
+        }
+        const reloaded = new SessionRegistry({
+          stateDir,
+          isProcessAlive: () => false,
+        });
+        await reloaded.init();
+        expect(reloaded.snapshotSession(runId)?.target).toBe(winner);
+        for (const alias of ["s1", "s2", "old-0", "old-1"]) {
+          expect(reloaded.resolveSessionId(alias)).toBe(runId);
+        }
+      }
     });
 
     // ---- auto-05: legacy sN compat across HTTP, MCP, Console, Embed, and Browser 302 redirect ----
@@ -1262,6 +1368,7 @@ describe(
         "limit=201",
         "limit=1.5",
         "limit=abc",
+        "limit=",
         "beforeSeq=0",
         "beforeSeq=-2",
         "afterSeq=-1",
@@ -1922,6 +2029,12 @@ describe(
       expect(set1.code).toBe(0);
       expect(set1.out).toContain("version: 1");
 
+      const current = await execCli(["session", "note", sA]);
+      expect(current.code).toBe(0);
+      expect(current.out).toContain("Note: 第一行说明\n第二行");
+      expect(current.out).toContain("Note Updated At:");
+      expect(current.out).toContain("Note Version: 1");
+
       // Strict CAS success + stale conflict
       const set2 = await execCli([
         "session",
@@ -1932,6 +2045,9 @@ describe(
         "1",
       ]);
       expect(set2.code).toBe(0);
+      const unchanged = await execCli(["session", "note", sA, "版本一致更新"]);
+      expect(unchanged.code).toBe(0);
+      expect(unchanged.out).toContain("note unchanged (version: 2)");
       const conflict = await execCli([
         "session",
         "note",
@@ -1955,6 +2071,18 @@ describe(
         "2",
       ]);
       expect(cleared.code).toBe(0);
+      const clearedConflict = await execCli([
+        "session",
+        "note",
+        sA,
+        "stale",
+        "--expect-version",
+        "2",
+      ]);
+      expect(clearedConflict.code).toBe(1);
+      expect(clearedConflict.err).toContain(
+        "current version is 3 (current note: (none))",
+      );
       const hist1 = await execCli([
         "session",
         "note",
@@ -1989,6 +2117,30 @@ describe(
         nextCursorSeq: null,
       });
 
+      const defaultHistory = await execCli([
+        "session",
+        "note",
+        sB,
+        "--history",
+      ]);
+      expect(defaultHistory.code).toBe(0);
+      expect(defaultHistory.out).toContain("No note history events.");
+      const ascending = await execCli([
+        "session",
+        "note",
+        sA,
+        "--history",
+        "--order",
+        "asc",
+        "--limit",
+        "1",
+        "--after-seq",
+        "0",
+      ]);
+      expect(ascending.code).toBe(0);
+      expect(ascending.out).toContain("#1");
+      expect(ascending.out).toContain("--after-seq 1");
+
       // Mutually exclusive flags -> exit 2
       for (const badArgs of [
         ["session", "note", sA, "冲突", "--clear"],
@@ -2006,10 +2158,64 @@ describe(
         ],
         ["session", "note", sA, "--limit", "5"],
         ["session", "note", sA, "--expect-version", "0"],
+        ["session", "note", sA, "--history", "--expect-version", "0"],
+        ["session", "note", sA, "--history", "--order", "newest"],
+        ["session", "note", sA, "--history", "--after-seq", "1"],
+        [
+          "session",
+          "note",
+          sA,
+          "--history",
+          "--order",
+          "asc",
+          "--before-seq",
+          "3",
+        ],
+        ...["0", "201", "1.5", "9007199254740992"].map((limit) => [
+          "session",
+          "note",
+          sA,
+          "--history",
+          "--limit",
+          limit,
+        ]),
+        ["session", "note", sA, "--history", "--before-seq", "0"],
+        [
+          "session",
+          "note",
+          sA,
+          "--history",
+          "--order",
+          "asc",
+          "--after-seq",
+          "-1",
+        ],
+        ...["abc", "-1", "9007199254740992"].map((version) => [
+          "session",
+          "note",
+          sA,
+          "--clear",
+          "--expect-version",
+          version,
+        ]),
       ]) {
         const res = await execCli(badArgs);
         expect(res.code).toBe(2);
+        expect(res.out).toBe("");
+        expect(res.err).toContain("Error:");
       }
+      expect((await client.sessions.noteGet(sA)).noteVersion).toBe(3);
+      const missing = await execCli([
+        "session",
+        "note",
+        randomUUID(),
+        "not saved",
+        "--expect-version",
+        "0",
+      ]);
+      expect(missing.code).toBe(1);
+      expect(missing.err).toContain("not found");
+      expect(missing.out).toBe("");
 
       // session list NOTE column & session show separation
       await client.sessions.noteSet(sB, {
@@ -2303,6 +2509,30 @@ describe(
           events: [{ seq: 1, nextNote: "通过 IPC 写入便签" }],
         });
 
+        for (const sessionId of ["", " "]) {
+          await expect(
+            appCtx.systemConsole!.query({
+              kind: "sessionNoteHistory",
+              sessionId,
+            }),
+          ).rejects.toMatchObject({ code: "CONSOLE_INVALID_ARGUMENT" });
+        }
+        for (const paging of [
+          { beforeSeq: 2 },
+          { order: "asc", afterSeq: 0 },
+        ]) {
+          const paged = await appCtx.systemConsole!.query({
+            kind: "sessionNoteHistory",
+            sessionId: sDirty,
+            limit: 1,
+            ...paging,
+          });
+          expect(paged).toMatchObject({
+            totalEvents: 1,
+            events: [{ seq: 1, nextNote: "通过 IPC 写入便签" }],
+          });
+        }
+
         // Conflict error over IPC preserves code AND details!
         await expect(
           appCtx.systemConsole!.setSessionNote({
@@ -2323,6 +2553,30 @@ describe(
         cleanupFull();
         await server.close();
         await owner.release();
+      }
+    });
+
+    it("recognizes SQLite lock variants without retrying unrelated note-write failures", () => {
+      for (const error of [
+        { errcode: 5 },
+        { errcode: 6 },
+        { errcode: 261 },
+        { code: "SQLITE_BUSY" },
+        { code: "SQLITE_LOCKED" },
+        new Error("database is locked"),
+        new Error("SQLITE_BUSY: retry write"),
+      ]) {
+        expect(isSqliteBusyError(error)).toBe(true);
+      }
+      for (const error of [
+        null,
+        undefined,
+        "SQLITE_BUSY",
+        { errcode: 19 },
+        { code: "SQLITE_CONSTRAINT" },
+        new Error("disk I/O error"),
+      ]) {
+        expect(isSqliteBusyError(error)).toBe(false);
       }
     });
 

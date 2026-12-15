@@ -1287,7 +1287,7 @@ describe(
             ".bundle-type.yaml": "contentType: application/json\n",
             "doc.json": '{"a":1}',
             ".bundle-preview.yaml":
-              'title: "Preview A"\nlayout: large\nthumbnail:\n  path: assets/a.png\n  alt: "A"\n',
+              'title: "Preview A"\nlayout: large\nthumbnail:\n  path: assets/a.png\n  alt: "A"\nsnapshots:\n  - id: cover\n    path: assets/a.png\n',
             "assets/a.png": VALID_PNG_A,
           })
         ).toString();
@@ -1445,6 +1445,7 @@ describe(
               source: string;
               title: string;
               thumbnail: { url: string; mimeType: string } | null;
+              snapshots: Array<{ id: string; url: string }>;
             };
           }>;
         };
@@ -1474,6 +1475,27 @@ describe(
         });
         expect(thumbRes.status).toBe(200);
         expect(new Uint8Array(thumbRes.body)).toEqual(VALID_PNG_A);
+
+        expect(parsedBatch.items[0]!.cardPreview.snapshots).toMatchObject([
+          {
+            id: "cover",
+            url: `http://127.0.0.1:${String(port)}${PREVIEW_SNAPSHOT_ROUTE_PREFIX}${bundleACid}/cover`,
+          },
+        ]);
+        const snapshotUrl = new URL(
+          parsedBatch.items[0]!.cardPreview.snapshots[0]!.url,
+        );
+        const snapshotRes = await sendRawHttp({
+          port,
+          method: "GET",
+          path: snapshotUrl.pathname,
+          headers: { host: `127.0.0.1:${String(port)}` },
+        });
+        expect(snapshotRes.status).toBe(200);
+        expect(new Uint8Array(snapshotRes.body)).toEqual(VALID_PNG_A);
+        expect(snapshotRes.headers["content-security-policy"]).toBe(
+          "default-src 'none'; sandbox",
+        );
 
         // 3. MCP fs_stat & fs_get (manifest mode) preserve existing fields and attach cardPreview
         const statA = await backend.fsStat({ target: "ipab://local/cards/a" });
@@ -2005,14 +2027,21 @@ describe(
       ).toBe(
         `http://127.0.0.1:41234${PREVIEW_SNAPSHOT_ROUTE_PREFIX}${cidStr}/state-order`,
       );
+      expect(
+        buildPreviewSnapshotUrl(
+          cidStr,
+          "state-order",
+          "http://127.0.0.1:41234",
+        ),
+      ).toBe(
+        `http://127.0.0.1:41234${PREVIEW_SNAPSHOT_ROUTE_PREFIX}${cidStr}/state-order`,
+      );
 
-      let serverPort = 0;
       const server = createServer((req, res) => {
         void handlePreviewSnapshotRequest(req, res, {
           registry,
           resolveCid: (targetCid, opts) =>
             store.block.get(targetCid.toV1().toString(), opts),
-          getPort: () => serverPort,
           limits: {
             previewSnapshotRasterBytes: 256,
           },
@@ -2032,10 +2061,18 @@ describe(
       if (!address || typeof address === "string") {
         throw new Error("Expected numeric listening port.");
       }
-      serverPort = address.port;
+      const serverPort = address.port;
 
       try {
         const loopbackHeaders = { host: `127.0.0.1:${String(serverPort)}` };
+        const unrelated = await sendRawHttp({
+          port: serverPort,
+          method: "GET",
+          path: "/not-a-preview",
+          headers: loopbackHeaders,
+        });
+        expect(unrelated.status).toBe(404);
+        expect(unrelated.body.toString()).toBe("not-handled");
 
         // TC-05.1: Unauthorized CID -> 403
         const unauth = await sendRawHttp({
@@ -2172,6 +2209,8 @@ describe(
         for (const badPath of [
           `${PREVIEW_SNAPSHOT_ROUTE_PREFIX}not-a-valid-cid/state-order`,
           `${PREVIEW_SNAPSHOT_ROUTE_PREFIX}bad%2Fcid/state-order`,
+          `${PREVIEW_SNAPSHOT_ROUTE_PREFIX}%E0%A4%A/state-order`,
+          `${PREVIEW_SNAPSHOT_ROUTE_PREFIX}%01/state-order`,
           `${PREVIEW_SNAPSHOT_ROUTE_PREFIX}${cidStr}`,
         ]) {
           const invalidCidRes = await sendRawHttp({
@@ -2213,6 +2252,23 @@ describe(
         });
         expect(badSvgRes.status).toBe(422);
         assertPreviewErrorHeaders(badSvgRes.headers);
+
+        const unavailable = CID.createV1(
+          bundleCid.code,
+          await sha256.digest(UTF8.encode("unavailable-snapshot")),
+        ).toString();
+        registry.authorize("scope-1", unavailable);
+        const offline = await sendRawHttp({
+          port: serverPort,
+          method: "GET",
+          path: `${PREVIEW_SNAPSHOT_ROUTE_PREFIX}${unavailable}/state-order`,
+          headers: loopbackHeaders,
+        });
+        expect(offline.status).toBe(503);
+        expect(JSON.parse(offline.body.toString())).toMatchObject({
+          code: "CONTENT_UNAVAILABLE",
+        });
+        assertPreviewErrorHeaders(offline.headers);
 
         // Revoke scope -> 403 again
         registry.revokeScope("scope-1");

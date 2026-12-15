@@ -278,6 +278,41 @@ function makeMockHost(
 }
 
 describe("System Console unit contracts", { tags: ["unit"] }, () => {
+  it("validates note edits and reports unavailable note storage explicitly", async () => {
+    const grant = createConsoleGrant({
+      runId: "run-console-1",
+      appCid: currentConsoleCid,
+      currentBuiltinConsoleCid: currentConsoleCid,
+      generation: "gen-1",
+    })!;
+    const { host } = makeMockHost();
+    const signal = new AbortController().signal;
+    for (const request of [
+      {},
+      { sessionId: " " },
+      { sessionId: "sess-1" },
+      { sessionId: "sess-1", note: null },
+    ]) {
+      await expect(
+        host.setSessionNote(grant, request, signal),
+      ).rejects.toMatchObject({ code: "CONSOLE_INVALID_ARGUMENT" });
+    }
+    await expect(
+      host.setSessionNote(
+        grant,
+        { sessionId: "sess-1", note: null, expectedNoteVersion: 0 },
+        signal,
+      ),
+    ).rejects.toMatchObject({ code: "CONSOLE_UNAVAILABLE" });
+    await expect(
+      host.query(
+        grant,
+        { kind: "sessionNoteHistory", sessionId: "sess-1" },
+        signal,
+      ),
+    ).rejects.toMatchObject({ code: "CONSOLE_UNAVAILABLE" });
+  });
+
   it("rejects malformed paging requests before querying logs or session data", async () => {
     const cid = currentConsoleCid;
     const grant = createConsoleGrant({

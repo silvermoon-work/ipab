@@ -80,6 +80,7 @@ import type {
 } from "./ipc.js";
 import { readPrivate, writePrivate } from "./swarm-files.js";
 import { parseFsReadTarget } from "./swarm-fs-path.js";
+import { deriveLegacySessionUuid, isUuid } from "./session-note.js";
 import type { RunRecord } from "./state.js";
 
 function canonicalizeSwarmTarget(
@@ -288,6 +289,7 @@ export interface AppViewSpec {
 
 export interface SessionSummary {
   readonly sessionId: string;
+  readonly legacySessionId?: string | null;
   readonly mode: SessionMode;
   readonly origin: SessionOrigin;
   readonly status: SessionStatus;
@@ -812,6 +814,8 @@ export class SessionRegistryError extends HostError {
 
 interface PersistedSessionRecord {
   readonly sessionId: string;
+  readonly legacySessionId?: string | null;
+  readonly legacySessionIds?: readonly string[];
   readonly mode: SessionMode;
   readonly origin: SessionOrigin;
   readonly status: SessionStatus;
@@ -836,13 +840,14 @@ interface PersistedSessionRecord {
 }
 
 interface PersistedSessionsFile {
-  readonly v: 2;
-  readonly nextSessionNumber: number;
+  readonly v: 3;
   readonly sessions: readonly PersistedSessionRecord[];
 }
 
 interface InternalSession {
   readonly sessionId: string;
+  legacySessionId?: string | null;
+  legacySessionIds?: string[];
   readonly uiToken: string;
   readonly mode: SessionMode;
   readonly origin: SessionOrigin;
@@ -2354,6 +2359,7 @@ export class SessionRegistry implements EmbedRegistryHost {
   private shuttingDown = false;
 
   private readonly sessions = new Map<string, InternalSession>();
+  private readonly legacyIdToCanonical = new Map<string, string>();
   private readonly inFlightOpenByKey = new Map<
     string,
     {
@@ -2367,7 +2373,6 @@ export class SessionRegistry implements EmbedRegistryHost {
     }
   >();
   private pendingSessionStarts = 0;
-  private nextSessionNumber = 1;
   private persistChain: Promise<void> = Promise.resolve();
 
   constructor(options: SessionRegistryOptions) {
@@ -2421,12 +2426,18 @@ export class SessionRegistry implements EmbedRegistryHost {
       this.onDiagnostic(
         `[session] Cannot restore sessions: ${formatError(cause)}`,
       );
+      if (cause instanceof SyntaxError) {
+        throw new SessionRegistryError(
+          "INVALID_SESSION_STATE",
+          `Invalid persisted session state JSON: ${cause.message}`,
+        );
+      }
       throw cause;
     }
     if (raw === undefined) return;
     if (
       !isRecord(raw) ||
-      (raw.v !== 1 && raw.v !== 2) ||
+      (raw.v !== 1 && raw.v !== 2 && raw.v !== 3) ||
       !Array.isArray(raw.sessions)
     ) {
       throw new SessionRegistryError(
@@ -2434,28 +2445,52 @@ export class SessionRegistry implements EmbedRegistryHost {
         "Invalid or unsupported persisted session state.",
       );
     }
-    if (
-      typeof raw.nextSessionNumber === "number" &&
-      Number.isSafeInteger(raw.nextSessionNumber) &&
-      raw.nextSessionNumber > this.nextSessionNumber
-    ) {
-      this.nextSessionNumber = raw.nextSessionNumber;
-    }
     const now = new Date().toISOString();
-    let changed = false;
+    let changed = raw.v !== 3;
+    const migratedSessions = new Map<
+      string,
+      {
+        readonly session: InternalSession;
+        readonly sourceUpdatedAt: string;
+        readonly sourceStatus: SessionStatus;
+      }
+    >();
+    const migratedLegacyAliases = new Map<string, string>();
+
+    const statusRank = (status: SessionStatus): number => {
+      if (isSessionTerminal(status)) return 3;
+      if (status === "closing" || status === "disconnected") return 2;
+      if (status === "active" || status === "detached") return 1;
+      return 0;
+    };
 
     for (const item of raw.sessions) {
       if (
         !isRecord(item) ||
         typeof item.sessionId !== "string" ||
+        item.sessionId.trim().length === 0 ||
         !isSessionStatus(item.status) ||
-        (item.reason !== undefined && !isStatusReason(item.reason))
+        (item.reason !== undefined && !isStatusReason(item.reason)) ||
+        (item.runId !== undefined &&
+          item.runId !== null &&
+          typeof item.runId !== "string") ||
+        (item.legacySessionId !== undefined &&
+          item.legacySessionId !== null &&
+          typeof item.legacySessionId !== "string") ||
+        (item.legacySessionIds !== undefined &&
+          (!Array.isArray(item.legacySessionIds) ||
+            item.legacySessionIds.some((entry) => typeof entry !== "string")))
       ) {
         throw new SessionRegistryError(
           "INVALID_SESSION_STATE",
           "Invalid persisted session status or reason.",
         );
       }
+      const rawSessionId = item.sessionId.trim();
+      const rawRunId =
+        typeof item.runId === "string" && item.runId.trim().length > 0
+          ? item.runId.trim()
+          : null;
       const mode: SessionMode = item.mode === "exec" ? "exec" : "open";
       const origin: SessionOrigin = item.origin === "cli" ? "cli" : "daemon";
       const persistedStatus = item.status;
@@ -2467,6 +2502,7 @@ export class SessionRegistry implements EmbedRegistryHost {
       let errorMsg: string | null =
         typeof item.error === "string" ? item.error : null;
       let reason = isStatusReason(item.reason) ? item.reason : undefined;
+      let recordChanged = false;
       const legacyLoss =
         raw.v === 1 &&
         persistedStatus === "crashed" &&
@@ -2474,10 +2510,7 @@ export class SessionRegistry implements EmbedRegistryHost {
           "Session process is no longer running after daemon restart." ||
           errorMsg === "Session lost daemon IPC after restart." ||
           errorMsg === "CLI channel stream disconnected.");
-      const run =
-        typeof item.runId === "string"
-          ? this.getRunRecord?.(item.runId)
-          : undefined;
+      const run = rawRunId ? this.getRunRecord?.(rawRunId) : undefined;
       const shutdownIntent = reason?.code === "daemon_shutdown";
       if (
         run &&
@@ -2514,6 +2547,7 @@ export class SessionRegistry implements EmbedRegistryHost {
           run.status === "failed" || externalInterrupt
             ? (run.error?.message ?? errorMsg)
             : null;
+        recordChanged = true;
         changed = true;
       } else if (!isSessionTerminal(persistedStatus) || legacyLoss) {
         nextStatus = alive ? "disconnected" : "interrupted";
@@ -2530,6 +2564,7 @@ export class SessionRegistry implements EmbedRegistryHost {
         errorMsg = alive
           ? "Session control was lost after daemon restart; the process may still be running."
           : "Session was interrupted before its exit could be confirmed.";
+        recordChanged = true;
         changed = true;
       } else if (!reason) {
         reason = {
@@ -2537,11 +2572,12 @@ export class SessionRegistry implements EmbedRegistryHost {
           source: "migration",
           observedAt: now,
         };
+        recordChanged = true;
         changed = true;
       }
       if (legacyLoss)
         this.onDiagnostic(
-          `[session][${item.sessionId}] Migrated legacy crashed record to ${nextStatus}: ${errorMsg ?? "confirmed Run outcome"}`,
+          `[session][${rawSessionId}] Migrated legacy crashed record to ${nextStatus}: ${errorMsg ?? "confirmed Run outcome"}`,
         );
 
       const checkpoints: SessionCheckpoint[] = Array.isArray(item.checkpoints)
@@ -2559,8 +2595,55 @@ export class SessionRegistry implements EmbedRegistryHost {
             }))
         : [];
 
+      const openedAt = typeof item.openedAt === "string" ? item.openedAt : now;
+      const sourceUpdatedAt =
+        typeof item.updatedAt === "string" ? item.updatedAt : now;
+
+      let canonicalId: string;
+      let primaryLegacyId: string | null =
+        typeof item.legacySessionId === "string" &&
+        item.legacySessionId.trim().length > 0
+          ? item.legacySessionId.trim()
+          : null;
+
+      if (raw.v === 3) {
+        canonicalId = rawSessionId;
+        if (primaryLegacyId === canonicalId) primaryLegacyId = null;
+      } else if (rawRunId !== null) {
+        canonicalId = rawRunId;
+        if (rawSessionId !== canonicalId) {
+          primaryLegacyId = rawSessionId;
+        } else if (primaryLegacyId === canonicalId) {
+          primaryLegacyId = null;
+        }
+      } else if (isUuid(rawSessionId)) {
+        canonicalId = rawSessionId;
+        if (primaryLegacyId === canonicalId) primaryLegacyId = null;
+      } else {
+        canonicalId = deriveLegacySessionUuid(
+          rawSessionId,
+          typeof item.openedAt === "string" ? item.openedAt : null,
+        );
+        primaryLegacyId = rawSessionId;
+      }
+
+      const aliasSet = new Set<string>();
+      if (primaryLegacyId && primaryLegacyId !== canonicalId) {
+        aliasSet.add(primaryLegacyId);
+      }
+      if (Array.isArray(item.legacySessionIds)) {
+        for (const extra of item.legacySessionIds as readonly string[]) {
+          const trimmed = extra.trim();
+          if (trimmed && trimmed !== canonicalId) {
+            aliasSet.add(trimmed);
+          }
+        }
+      }
+
       const session: InternalSession = {
-        sessionId: item.sessionId,
+        sessionId: canonicalId,
+        legacySessionId: primaryLegacyId,
+        ...(aliasSet.size > 1 ? { legacySessionIds: [...aliasSet] } : {}),
         uiToken: randomBytes(32).toString("hex"),
         mode,
         origin,
@@ -2588,7 +2671,7 @@ export class SessionRegistry implements EmbedRegistryHost {
         assetsBundleResolvedRoots: new Set(),
         invalidAssetRootViewUris: new Set(),
         assetsBundleResolvedForAppCid: null,
-        runId: typeof item.runId === "string" ? item.runId : null,
+        runId: rawRunId,
         readOnly: typeof item.readOnly === "boolean" ? item.readOnly : false,
         webUrl: typeof item.webUrl === "string" ? item.webUrl : null,
         mcpUrl: typeof item.mcpUrl === "string" ? item.mcpUrl : null,
@@ -2596,12 +2679,8 @@ export class SessionRegistry implements EmbedRegistryHost {
         pid,
         revision: typeof item.revision === "number" ? item.revision : null,
         checkpoints,
-        openedAt: typeof item.openedAt === "string" ? item.openedAt : now,
-        updatedAt: changed
-          ? now
-          : typeof item.updatedAt === "string"
-            ? item.updatedAt
-            : now,
+        openedAt,
+        updatedAt: recordChanged ? now : sourceUpdatedAt,
         error: errorMsg,
         allTools: [],
         views: [],
@@ -2631,27 +2710,104 @@ export class SessionRegistry implements EmbedRegistryHost {
         exitCode: nextStatus === "crashed" ? 1 : null,
         exitWaiters: new Set(),
       };
-      this.sessions.set(session.sessionId, session);
 
-      const numMatch = /^s(\d+)$/.exec(session.sessionId);
-      if (numMatch) {
-        const parsedNum = Number(numMatch[1]);
-        if (parsedNum >= this.nextSessionNumber) {
-          this.nextSessionNumber = parsedNum + 1;
+      const existing = migratedSessions.get(canonicalId);
+      if (existing) {
+        const existingMs = Date.parse(existing.sourceUpdatedAt);
+        const candidateMs = Date.parse(sourceUpdatedAt);
+        const candidateWins =
+          Number.isFinite(existingMs) &&
+          Number.isFinite(candidateMs) &&
+          candidateMs !== existingMs
+            ? candidateMs > existingMs
+            : statusRank(persistedStatus) >= statusRank(existing.sourceStatus);
+
+        const winnerEntry = candidateWins
+          ? { session, sourceUpdatedAt, sourceStatus: persistedStatus }
+          : existing;
+        const loserSession = candidateWins ? existing.session : session;
+        const mergedAliases = new Set<string>();
+        for (const src of [winnerEntry.session, loserSession]) {
+          if (src.legacySessionId && src.legacySessionId !== canonicalId) {
+            mergedAliases.add(src.legacySessionId);
+          }
+          if (src.legacySessionIds) {
+            for (const a of src.legacySessionIds) {
+              if (a && a !== canonicalId) mergedAliases.add(a);
+            }
+          }
+        }
+        winnerEntry.session.legacySessionId =
+          winnerEntry.session.legacySessionId ??
+          loserSession.legacySessionId ??
+          null;
+        if (mergedAliases.size > 1) {
+          winnerEntry.session.legacySessionIds = [...mergedAliases];
+        }
+        migratedSessions.set(canonicalId, winnerEntry);
+        for (const alias of mergedAliases) {
+          migratedLegacyAliases.set(alias, canonicalId);
+        }
+        this.onDiagnostic(
+          `[session][${canonicalId}] Merged duplicate legacy session record during migration.`,
+        );
+        changed = true;
+      } else {
+        migratedSessions.set(canonicalId, {
+          session,
+          sourceUpdatedAt,
+          sourceStatus: persistedStatus,
+        });
+        for (const alias of aliasSet) {
+          migratedLegacyAliases.set(alias, canonicalId);
         }
       }
     }
 
     if (changed) {
-      await this.persist();
+      const payload = this.buildPersistedPayload(
+        [...migratedSessions.values()].map((entry) => entry.session),
+      );
+      try {
+        await writePrivate(
+          join(this.stateDir, "swarm-daemon"),
+          SESSIONS_PERSIST_FILE,
+          payload,
+        );
+      } catch (cause) {
+        this.onDiagnostic(
+          `[session] Failed to persist migrated v3 sessions.json: ${formatError(cause)}`,
+        );
+        throw new SessionRegistryError(
+          "INVALID_SESSION_STATE",
+          `Failed to persist migrated v3 session state: ${formatError(cause)}`,
+        );
+      }
+    }
+
+    this.sessions.clear();
+    this.legacyIdToCanonical.clear();
+    for (const [id, entry] of migratedSessions) {
+      this.sessions.set(id, entry.session);
+    }
+    for (const [alias, canonical] of migratedLegacyAliases) {
+      this.legacyIdToCanonical.set(alias, canonical);
     }
   }
 
-  private persist(): Promise<void> {
+  private buildPersistedPayload(
+    sessions: Iterable<InternalSession>,
+  ): PersistedSessionsFile {
     const records: PersistedSessionRecord[] = [];
-    for (const s of this.sessions.values()) {
+    for (const s of sessions) {
       records.push({
         sessionId: s.sessionId,
+        ...(s.legacySessionId !== undefined
+          ? { legacySessionId: s.legacySessionId }
+          : {}),
+        ...(s.legacySessionIds && s.legacySessionIds.length > 1
+          ? { legacySessionIds: [...s.legacySessionIds] }
+          : {}),
         mode: s.mode,
         origin: s.origin,
         status: s.status,
@@ -2675,11 +2831,14 @@ export class SessionRegistry implements EmbedRegistryHost {
         ...(s.outputCid !== undefined ? { outputCid: s.outputCid } : {}),
       });
     }
-    const payload: PersistedSessionsFile = {
-      v: 2,
-      nextSessionNumber: this.nextSessionNumber,
+    return {
+      v: 3,
       sessions: records,
     };
+  }
+
+  private persist(): Promise<void> {
+    const payload = this.buildPersistedPayload(this.sessions.values());
     this.persistChain = this.persistChain
       .then(() =>
         writePrivate(
@@ -2696,11 +2855,19 @@ export class SessionRegistry implements EmbedRegistryHost {
     return this.persistChain;
   }
 
-  private allocateSessionId(): string {
-    for (;;) {
-      const candidate = `s${this.nextSessionNumber++}`;
-      if (!this.sessions.has(candidate)) return candidate;
+  resolveSessionId(idOrLegacy: string): string | null {
+    if (this.sessions.has(idOrLegacy)) return idOrLegacy;
+    const aliased = this.legacyIdToCanonical.get(idOrLegacy);
+    if (aliased && this.sessions.has(aliased)) return aliased;
+    for (const s of this.sessions.values()) {
+      if (s.runId === idOrLegacy) return s.sessionId;
     }
+    return null;
+  }
+
+  private lookupSession(idOrLegacy: string): InternalSession | undefined {
+    const canonical = this.resolveSessionId(idOrLegacy);
+    return canonical ? this.sessions.get(canonical) : undefined;
   }
 
   private setStatus(
@@ -2762,7 +2929,7 @@ export class SessionRegistry implements EmbedRegistryHost {
   }
 
   promoteEphemeralSession(sessionId: string): void {
-    const session = this.sessions.get(sessionId);
+    const session = this.lookupSession(sessionId);
     if (!session) return;
     if (session.ephemeralLifecycle.kind === "ephemeral-grace-pending") {
       clearTimeout(session.ephemeralLifecycle.timer);
@@ -3073,6 +3240,9 @@ export class SessionRegistry implements EmbedRegistryHost {
   private toSummary(s: InternalSession): SessionSummary {
     return {
       sessionId: s.sessionId,
+      ...(s.legacySessionId !== undefined && s.legacySessionId !== null
+        ? { legacySessionId: s.legacySessionId }
+        : {}),
       mode: s.mode,
       origin: s.origin,
       status: s.status,
@@ -3154,12 +3324,12 @@ export class SessionRegistry implements EmbedRegistryHost {
   }
 
   snapshotSession(sessionId: string): SessionReadOnlySnapshot | null {
-    const s = this.sessions.get(sessionId);
+    const s = this.lookupSession(sessionId);
     return s ? this.toReadOnlySnapshot(s) : null;
   }
 
   verifySessionUiToken(sessionId: string, candidate: string): boolean {
-    const session = this.sessions.get(sessionId);
+    const session = this.lookupSession(sessionId);
     if (!session || !candidate) return false;
     const a = Buffer.from(candidate, "utf8");
     const b = Buffer.from(session.uiToken, "utf8");
@@ -3168,11 +3338,11 @@ export class SessionRegistry implements EmbedRegistryHost {
   }
 
   getSessionUiToken(sessionId: string): string | null {
-    return this.sessions.get(sessionId)?.uiToken ?? null;
+    return this.lookupSession(sessionId)?.uiToken ?? null;
   }
 
   getSessionBrowserHostPath(sessionId: string): string | null {
-    const session = this.sessions.get(sessionId);
+    const session = this.lookupSession(sessionId);
     if (!session) return null;
     if (
       !session.channelEndpoint &&
@@ -3185,7 +3355,7 @@ export class SessionRegistry implements EmbedRegistryHost {
   }
 
   getPreferredViewUri(sessionId: string): string | null {
-    const session = this.sessions.get(sessionId);
+    const session = this.lookupSession(sessionId);
     if (!session) return null;
     const toolViewUri =
       session.allTools.find((t) => t.uiResourceUri !== undefined)
@@ -3194,7 +3364,7 @@ export class SessionRegistry implements EmbedRegistryHost {
   }
 
   getSessionBrowserSnapshot(sessionId: string): SessionBrowserSnapshot | null {
-    const session = this.sessions.get(sessionId);
+    const session = this.lookupSession(sessionId);
     if (!session) return null;
     return {
       sessionId: session.sessionId,
@@ -3209,7 +3379,7 @@ export class SessionRegistry implements EmbedRegistryHost {
       pendingDraft: session.pendingDraft,
       webUrl: session.webUrl,
       viewUri: session.viewUri,
-      preferredViewUri: this.getPreferredViewUri(sessionId),
+      preferredViewUri: this.getPreferredViewUri(session.sessionId),
       views: [...session.views],
       ...(session.saved !== undefined ? { saved: session.saved } : {}),
       ...(session.outputCid !== undefined
@@ -3513,13 +3683,14 @@ export class SessionRegistry implements EmbedRegistryHost {
   }
 
   resolveViewFramePath(sessionId: string, viewUri?: string): string | null {
-    const session = this.sessions.get(sessionId);
+    const session = this.lookupSession(sessionId);
     if (!session) return null;
     if (session.status !== "active" && session.status !== "detached") {
       return null;
     }
 
-    const effectiveViewUri = viewUri ?? this.getPreferredViewUri(sessionId);
+    const effectiveViewUri =
+      viewUri ?? this.getPreferredViewUri(session.sessionId);
     const view = effectiveViewUri
       ? session.views.find((v) => v.uri === effectiveViewUri)
       : undefined;
@@ -3760,7 +3931,7 @@ export class SessionRegistry implements EmbedRegistryHost {
   }
 
   getSessionStateEvent(sessionId: string): SessionStateEvent | null {
-    const s = this.sessions.get(sessionId);
+    const s = this.lookupSession(sessionId);
     return s ? this.buildSessionStateEvent(s) : null;
   }
 
@@ -3874,7 +4045,7 @@ export class SessionRegistry implements EmbedRegistryHost {
   }
 
   private requireSession(sessionId: string): InternalSession {
-    const s = this.sessions.get(sessionId);
+    const s = this.lookupSession(sessionId);
     if (!s) {
       throw new SessionRegistryError(
         "SESSION_NOT_FOUND",
@@ -4176,7 +4347,20 @@ export class SessionRegistry implements EmbedRegistryHost {
     if (!releaseReservedSlot) {
       this.enforceCapacity();
     }
-    const sessionId = this.allocateSessionId();
+    const sessionId = prepared.runId.trim();
+    if (!sessionId) {
+      throw new SessionRegistryError(
+        "VALIDATION_ERROR",
+        "Prepared run is missing a canonical runId.",
+      );
+    }
+    if (this.sessions.has(sessionId)) {
+      throw new SessionRegistryError(
+        "SESSION_ID_CONFLICT",
+        `Session "${sessionId}" already exists in registry.`,
+        { sessionId },
+      );
+    }
     const now = new Date().toISOString();
 
     const session: InternalSession = {
@@ -4639,10 +4823,45 @@ export class SessionRegistry implements EmbedRegistryHost {
     params: RegisterCliSessionParams,
   ): Promise<SessionSummary> {
     this.enforceCapacity();
-    const sessionId =
-      params.sessionId && params.sessionId.trim().length > 0
+    const runId =
+      typeof params.runId === "string" && params.runId.trim().length > 0
+        ? params.runId.trim()
+        : null;
+    const explicitSessionId =
+      typeof params.sessionId === "string" && params.sessionId.trim().length > 0
         ? params.sessionId.trim()
-        : this.allocateSessionId();
+        : null;
+    let sessionId: string;
+    if (runId !== null) {
+      if (explicitSessionId !== null && explicitSessionId !== runId) {
+        throw new SessionRegistryError(
+          "VALIDATION_ERROR",
+          `Explicit sessionId "${explicitSessionId}" does not match runId "${runId}".`,
+          { sessionId: explicitSessionId, runId },
+          2,
+        );
+      }
+      sessionId = runId;
+    } else if (explicitSessionId !== null) {
+      if (!isUuid(explicitSessionId)) {
+        throw new SessionRegistryError(
+          "VALIDATION_ERROR",
+          `Field "sessionId" must be a valid UUID when "runId" is not provided.`,
+          { sessionId: explicitSessionId },
+          2,
+        );
+      }
+      sessionId = explicitSessionId;
+    } else {
+      sessionId = randomUUID();
+    }
+    if (this.sessions.has(sessionId)) {
+      throw new SessionRegistryError(
+        "SESSION_ID_CONFLICT",
+        `Session "${sessionId}" already exists in registry.`,
+        { sessionId },
+      );
+    }
     const now = new Date().toISOString();
 
     const session: InternalSession = {
@@ -4663,7 +4882,7 @@ export class SessionRegistry implements EmbedRegistryHost {
       assetsBundleResolvedRoots: new Set(),
       invalidAssetRootViewUris: new Set(),
       assetsBundleResolvedForAppCid: null,
-      runId: params.runId ?? null,
+      runId,
       readOnly: params.readOnly ?? params.mode === "exec",
       webUrl: params.webUrl ?? null,
       mcpUrl: params.mcpUrl ?? null,
@@ -4719,12 +4938,83 @@ export class SessionRegistry implements EmbedRegistryHost {
     readonly session: SessionSummary;
     readonly browserHostPath: string | null;
   }> {
-    this.enforceCapacity();
-    const sessionId =
-      params.sessionId && params.sessionId.trim().length > 0
+    if (this.shuttingDown) {
+      throw new SessionRegistryError(
+        "DAEMON_SHUTTING_DOWN",
+        "Daemon is shutting down; retry after it restarts.",
+      );
+    }
+    const runId = params.runId.trim();
+    if (!runId) {
+      throw new SessionRegistryError(
+        "VALIDATION_ERROR",
+        'Field "runId" is required for CLI channel session registration.',
+        {},
+        2,
+      );
+    }
+    const explicitSessionId =
+      typeof params.sessionId === "string" && params.sessionId.trim().length > 0
         ? params.sessionId.trim()
-        : this.allocateSessionId();
+        : null;
+    if (explicitSessionId !== null && explicitSessionId !== runId) {
+      throw new SessionRegistryError(
+        "VALIDATION_ERROR",
+        `Explicit sessionId "${explicitSessionId}" does not match runId "${runId}".`,
+        { sessionId: explicitSessionId, runId },
+        2,
+      );
+    }
+    const sessionId = runId;
     const now = new Date().toISOString();
+    const existing = this.sessions.get(sessionId);
+    if (existing) {
+      if (
+        existing.origin === "cli" &&
+        existing.runId === runId &&
+        existing.status === "disconnected" &&
+        (!existing.channelEndpoint || existing.channelEndpoint.closed)
+      ) {
+        if (!existing.owned) {
+          this.enforceCapacity();
+        }
+        existing.unsubChannelClose?.();
+        existing.channelEndpoint = params.channelEndpoint;
+        existing.downstreamClient = undefined;
+        existing.toolsLoaded = false;
+        existing.status = "active";
+        existing.owned = true;
+        delete existing.reason;
+        existing.error = null;
+        existing.exitCode = null;
+        existing.updatedAt = now;
+        existing.unsubChannelClose = params.channelEndpoint.onClose(() => {
+          if (existing.status === "active" || existing.status === "detached") {
+            void this.disconnectSession(
+              sessionId,
+              "CLI channel stream disconnected.",
+            ).catch((cause: unknown) => {
+              this.onDiagnostic(
+                `[session][${sessionId}] ${formatError(cause)}`,
+              );
+            });
+          }
+        });
+        await this.ensureAppAssetsBundleResolved(existing);
+        await this.persist();
+        this.emitSessionState(existing);
+        return {
+          session: this.toSummary(existing),
+          browserHostPath: this.getSessionBrowserHostPath(sessionId),
+        };
+      }
+      throw new SessionRegistryError(
+        "SESSION_ID_CONFLICT",
+        `Session "${sessionId}" already exists in registry.`,
+        { sessionId },
+      );
+    }
+    this.enforceCapacity();
     const hasOpenV1Lifecycle =
       isRecord(params.metadata) &&
       isRecord(params.metadata.lifecycle) &&
@@ -4747,7 +5037,7 @@ export class SessionRegistry implements EmbedRegistryHost {
       assetsBundleResolvedRoots: new Set(),
       invalidAssetRootViewUris: new Set(),
       assetsBundleResolvedForAppCid: null,
-      runId: params.runId,
+      runId,
       readOnly: params.readOnly ?? params.mode === "exec",
       webUrl: null,
       mcpUrl: null,
@@ -4806,7 +5096,7 @@ export class SessionRegistry implements EmbedRegistryHost {
   }
 
   async ensureSessionReady(sessionId: string): Promise<void> {
-    const session = this.sessions.get(sessionId);
+    const session = this.lookupSession(sessionId);
     if (!session) return;
     if (session.status !== "active" && session.status !== "detached") return;
     await this.ensureAppAssetsBundleResolved(session);
@@ -5103,9 +5393,9 @@ export class SessionRegistry implements EmbedRegistryHost {
   }
 
   attachViewport(sessionId: string, viewportId: string): void {
-    const session = this.sessions.get(sessionId);
+    const session = this.lookupSession(sessionId);
     if (!session) return;
-    this.promoteEphemeralSession(sessionId);
+    this.promoteEphemeralSession(session.sessionId);
     session.attachedViewports.add(viewportId);
     if (this.activateSession(session)) {
       session.updatedAt = new Date().toISOString();
@@ -5115,9 +5405,9 @@ export class SessionRegistry implements EmbedRegistryHost {
   }
 
   attachBrowserClient(sessionId: string, clientId: string): void {
-    const session = this.sessions.get(sessionId);
+    const session = this.lookupSession(sessionId);
     if (!session) return;
-    this.promoteEphemeralSession(sessionId);
+    this.promoteEphemeralSession(session.sessionId);
     session.attachedBrowserClients.add(clientId);
     if (this.activateSession(session)) {
       session.updatedAt = new Date().toISOString();
@@ -5130,7 +5420,7 @@ export class SessionRegistry implements EmbedRegistryHost {
     sessionId: string,
     clientId: string,
   ): Promise<void> {
-    const session = this.sessions.get(sessionId);
+    const session = this.lookupSession(sessionId);
     if (!session) return;
     if (!session.attachedBrowserClients.delete(clientId)) return;
     if (this.maybeTransitionToDetached(session)) {
@@ -5139,7 +5429,7 @@ export class SessionRegistry implements EmbedRegistryHost {
   }
 
   touchSessionActivity(sessionId: string): void {
-    const session = this.sessions.get(sessionId);
+    const session = this.lookupSession(sessionId);
     if (!session) return;
     session.lastActivityAt = Date.now();
     if (!this.hasAttachedClients(session)) {
@@ -7019,9 +7309,8 @@ export class SessionRegistry implements EmbedRegistryHost {
   }
 
   getSessionDetail(idOrRunId: string): SessionDetail | undefined {
-    const direct = this.sessions.get(idOrRunId);
-    if (direct) return this.toDetail(direct);
-    return this.findSessionByRunId(idOrRunId);
+    const found = this.lookupSession(idOrRunId);
+    return found ? this.toDetail(found) : undefined;
   }
 
   async killSession(sessionId: string): Promise<SessionKillResult> {
@@ -7140,8 +7429,9 @@ export class SessionRegistry implements EmbedRegistryHost {
   async removeSession(
     sessionId: string,
   ): Promise<{ readonly removed: boolean; readonly runId: string | null }> {
-    const session = this.sessions.get(sessionId);
+    const session = this.lookupSession(sessionId);
     if (!session) return { removed: false, runId: null };
+    const canonicalId = session.sessionId;
     if (!isSessionTerminal(session.status)) {
       if (
         session.status === "disconnected" &&
@@ -7150,20 +7440,25 @@ export class SessionRegistry implements EmbedRegistryHost {
       ) {
         throw new SessionRegistryError(
           "SESSION_PROCESS_ALIVE",
-          `Session "${sessionId}" is disconnected with a live process (pid ${String(session.pid)}). Kill it with "ipab session kill ${sessionId}" before removing.`,
+          `Session "${canonicalId}" is disconnected with a live process (pid ${String(session.pid)}). Kill it with "ipab session kill ${canonicalId}" before removing.`,
         );
       }
       if (session.status !== "disconnected") {
         throw new SessionRegistryError(
           "SESSION_ACTIVE",
-          `Session "${sessionId}" is ${session.status}. Close or kill it before removing.`,
+          `Session "${canonicalId}" is ${session.status}. Close or kill it before removing.`,
         );
       }
     }
     const runId = session.runId;
     this.clearIdleTimer(session);
     this.releaseSessionScope(session);
-    this.sessions.delete(sessionId);
+    this.sessions.delete(canonicalId);
+    for (const [legacy, target] of this.legacyIdToCanonical) {
+      if (target === canonicalId) {
+        this.legacyIdToCanonical.delete(legacy);
+      }
+    }
     await this.persist();
     return { removed: true, runId };
   }
@@ -7350,11 +7645,11 @@ export class SessionRegistry implements EmbedRegistryHost {
   }
 
   getSessionEventSeq(sessionId: string): number {
-    return this.sessions.get(sessionId)?.eventSeq ?? 0;
+    return this.lookupSession(sessionId)?.eventSeq ?? 0;
   }
 
   isConsoleSession(sessionId: string): boolean {
-    const session = this.sessions.get(sessionId);
+    const session = this.lookupSession(sessionId);
     if (!session || !session.appCid) return false;
     if (session.appCid === BUILTIN_CONSOLE_URI) return true;
     const builtinCid = this.getBuiltinConsoleCid();
@@ -7365,10 +7660,10 @@ export class SessionRegistry implements EmbedRegistryHost {
   }
 
   isSessionEmbedCapable(sessionId: string): boolean {
-    const session = this.sessions.get(sessionId);
+    const session = this.lookupSession(sessionId);
     if (!session) return false;
     if (session.embedCapable) return true;
-    if (this.isConsoleSession(sessionId)) return true;
+    if (this.isConsoleSession(session.sessionId)) return true;
     if (session.runId && this.isRunEmbedCapableFn?.(session.runId)) {
       return true;
     }
@@ -7376,13 +7671,13 @@ export class SessionRegistry implements EmbedRegistryHost {
   }
 
   setSessionEmbedCapable(sessionId: string, capable: boolean): void {
-    const session = this.sessions.get(sessionId);
+    const session = this.lookupSession(sessionId);
     if (!session) return;
     session.embedCapable = capable;
   }
 
   hasActiveSessionClients(sessionId: string): boolean {
-    const session = this.sessions.get(sessionId);
+    const session = this.lookupSession(sessionId);
     return session ? this.hasAttachedClients(session) : false;
   }
 
@@ -7390,11 +7685,11 @@ export class SessionRegistry implements EmbedRegistryHost {
     sessionId: string,
     visited: Set<string> = new Set(),
   ): number {
-    if (visited.has(sessionId)) return 0;
-    const session = this.sessions.get(sessionId);
+    const session = this.lookupSession(sessionId);
     if (!session) return 0;
+    if (visited.has(session.sessionId)) return 0;
     if (session.embeddedViewports.size === 0) return 0;
-    visited.add(sessionId);
+    visited.add(session.sessionId);
     let maxDepth = 0;
     for (const att of session.embeddedViewports.values()) {
       const parentDepth = this.effectiveEmbedDepth(
@@ -7409,7 +7704,7 @@ export class SessionRegistry implements EmbedRegistryHost {
   }
 
   getEmbedSessionRecord(sessionId: string): EmbedHostSessionRecord | null {
-    const s = this.sessions.get(sessionId);
+    const s = this.lookupSession(sessionId);
     if (!s) return null;
     return {
       sessionId: s.sessionId,
@@ -7433,7 +7728,7 @@ export class SessionRegistry implements EmbedRegistryHost {
   }
 
   async activateSessionForEmbed(sessionId: string): Promise<void> {
-    const session = this.sessions.get(sessionId);
+    const session = this.lookupSession(sessionId);
     if (!session) return;
     const changed = this.activateSession(session);
     session.updatedAt = new Date().toISOString();
@@ -7445,7 +7740,7 @@ export class SessionRegistry implements EmbedRegistryHost {
   }
 
   async onEmbeddedViewportDetached(sessionId: string): Promise<void> {
-    const session = this.sessions.get(sessionId);
+    const session = this.lookupSession(sessionId);
     if (!session) return;
     if (this.maybeTransitionToDetached(session)) {
       await this.persist();
@@ -7456,13 +7751,13 @@ export class SessionRegistry implements EmbedRegistryHost {
     sessionId: string,
     lifecycle: EphemeralSessionLifecycle,
   ): void {
-    const session = this.sessions.get(sessionId);
+    const session = this.lookupSession(sessionId);
     if (!session) return;
     session.ephemeralLifecycle = lifecycle;
   }
 
   setSessionEmbedDepth(sessionId: string, depth: number): void {
-    const session = this.sessions.get(sessionId);
+    const session = this.lookupSession(sessionId);
     if (!session) return;
     session.embedDepth = depth;
   }

@@ -75,6 +75,11 @@ export interface SystemConsoleContext {
     request: unknown,
     options?: { signal?: AbortSignal },
   ): Promise<unknown>;
+  setSessionNote(
+    this: void,
+    request: unknown,
+    options?: { signal?: AbortSignal },
+  ): Promise<unknown>;
   embedOpen(
     this: void,
     request: unknown,
@@ -195,6 +200,7 @@ export interface Reply {
   result?: unknown;
   error?: string;
   errorCode?: string;
+  errorDetails?: Record<string, unknown>;
 }
 export interface Port {
   send(
@@ -619,6 +625,7 @@ export function createContext(port: Port): {
       result?: unknown;
       error?: unknown;
       errorCode?: unknown;
+      errorDetails?: unknown;
     };
     if (frame.version !== 1 || !Number.isSafeInteger(frame.id)) return;
     const entry = pending.get(frame.id!);
@@ -629,6 +636,12 @@ export function createContext(port: Port): {
       if (isIpabAbiErrorCode(frame.errorCode)) {
         entry.reject(new IpabAbiError(frame.errorCode, frame.error));
       } else {
+        const errorDetails =
+          frame.errorDetails &&
+          typeof frame.errorDetails === "object" &&
+          !Array.isArray(frame.errorDetails)
+            ? (frame.errorDetails as Record<string, unknown>)
+            : undefined;
         entry.reject(
           new HostError(
             frame.error,
@@ -636,6 +649,8 @@ export function createContext(port: Port): {
             typeof frame.errorCode === "string"
               ? frame.errorCode
               : "OPERATION_FAILED",
+            "state",
+            errorDetails,
           ),
         );
       }
@@ -1213,6 +1228,8 @@ export function createContext(port: Port): {
         rpc("consoleClosePreview", request, options.signal),
       closeCommit: (request, options = {}) =>
         rpc("consoleCloseCommit", request, options.signal),
+      setSessionNote: (request, options = {}) =>
+        rpc("consoleSetSessionNote", request, options.signal),
       embedOpen: (request, options = {}) =>
         rpc("consoleEmbedOpen", request, options.signal),
       embedDetach: (request, options = {}) =>

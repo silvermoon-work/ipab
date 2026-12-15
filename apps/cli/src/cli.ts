@@ -3309,8 +3309,17 @@ async function performCli(
         break;
       }
 
-      // ---- session list / show / view / call / close / kill / rm ----
+      // ---- session list / show / note / view / call / close / kill / rm ----
       case "session list": {
+        const formatNoteSummary = (rawNote: unknown): string => {
+          if (typeof rawNote !== "string" || rawNote.length === 0) return "-";
+          const collapsed = rawNote.replace(/\s+/g, " ").trim();
+          if (!collapsed) return "-";
+          const chars = Array.from(collapsed);
+          return chars.length <= 40
+            ? collapsed
+            : `${chars.slice(0, 39).join("")}\u2026`;
+        };
         const page = await client.sessions.list({
           ...(parsed.options.all ? { all: true } : {}),
           ...(typeof parsed.options.status === "string"
@@ -3333,13 +3342,14 @@ async function performCli(
         emit(
           page,
           table(
-            ["SESSION", "MODE", "STATUS", "APP CID", "TARGET"],
+            ["SESSION", "MODE", "STATUS", "APP CID", "TARGET", "NOTE"],
             page.sessions.map((s) => [
               s.sessionId,
               s.mode,
               s.status,
               s.appCid ?? "-",
               s.target ?? "-",
+              formatNoteSummary(s.note),
             ]),
             "No matching sessions.",
           ) +
@@ -3358,6 +3368,7 @@ async function performCli(
           `Mode: ${s.mode}`,
           `Status: ${s.status}`,
           ...(s.reason ? [`Reason: ${s.reason.code}`] : []),
+          ...(s.endedAt ? [`Ended At: ${s.endedAt}`] : []),
           ...(s.pid !== null ? [`PID: ${s.pid}`] : []),
           `App CID: ${s.appCid}`,
           ...(s.target ? [`Target: ${s.target}`] : []),
@@ -3365,6 +3376,16 @@ async function performCli(
           `Revision: ${String(s.revision ?? 0)}`,
           `Checkpoints: ${String(Array.isArray(s.checkpoints) ? s.checkpoints.length : 0)}`,
         ];
+        if (typeof s.note === "string" && s.note.length > 0) {
+          lines.push(
+            "",
+            `Note: ${s.note}`,
+            ...(s.noteUpdatedAt ? [`Note Updated At: ${s.noteUpdatedAt}`] : []),
+            ...(typeof s.noteVersion === "number"
+              ? [`Note Version: ${String(s.noteVersion)}`]
+              : []),
+          );
+        }
         if (detail.views.length > 0) {
           lines.push(
             "",
@@ -3387,6 +3408,205 @@ async function performCli(
           lines.push("", "Run:", runDetails(detail.run));
         }
         emit(detail, lines.join("\n"));
+        break;
+      }
+
+      case "session note": {
+        const sessionId = first!;
+        const noteText =
+          parsed.positional.length >= 2 ? parsed.positional[1] : undefined;
+        const isClear = Boolean(parsed.options.clear);
+        const isHistory = Boolean(parsed.options.history);
+        const expectVersionRaw =
+          typeof parsed.options["expect-version"] === "string"
+            ? parsed.options["expect-version"]
+            : undefined;
+        const limitRaw =
+          typeof parsed.options.limit === "string"
+            ? parsed.options.limit
+            : undefined;
+        const orderRaw =
+          typeof parsed.options.order === "string"
+            ? parsed.options.order
+            : undefined;
+        const beforeSeqRaw =
+          typeof parsed.options["before-seq"] === "string"
+            ? parsed.options["before-seq"]
+            : undefined;
+        const afterSeqRaw =
+          typeof parsed.options["after-seq"] === "string"
+            ? parsed.options["after-seq"]
+            : undefined;
+        const hasHistoryOpts =
+          limitRaw !== undefined ||
+          orderRaw !== undefined ||
+          beforeSeqRaw !== undefined ||
+          afterSeqRaw !== undefined;
+
+        if (noteText !== undefined && isClear) {
+          syntax("Cannot specify both NOTE_TEXT and --clear.");
+        }
+        if (noteText !== undefined && isHistory) {
+          syntax("Cannot specify both NOTE_TEXT and --history.");
+        }
+        if (isClear && isHistory) {
+          syntax("Cannot specify both --clear and --history.");
+        }
+        if (isHistory && expectVersionRaw !== undefined) {
+          syntax("Cannot specify --expect-version with --history.");
+        }
+        if (!isHistory && hasHistoryOpts) {
+          syntax(
+            "Options --limit, --order, --before-seq, and --after-seq require --history.",
+          );
+        }
+        if (
+          noteText === undefined &&
+          !isClear &&
+          expectVersionRaw !== undefined
+        ) {
+          syntax("--expect-version requires NOTE_TEXT or --clear.");
+        }
+
+        const parseStrictIntFlag = (
+          raw: string,
+          flagName: string,
+          min: number,
+          max?: number,
+        ): number => {
+          if (!/^-?\d+$/.test(raw.trim())) {
+            syntax(`Option "${flagName}" must be an integer.`);
+          }
+          const n = Number(raw.trim());
+          if (
+            !Number.isSafeInteger(n) ||
+            n < min ||
+            (max !== undefined && n > max)
+          ) {
+            syntax(
+              max !== undefined
+                ? `Option "${flagName}" must be an integer between ${String(min)} and ${String(max)}.`
+                : `Option "${flagName}" must be an integer >= ${String(min)}.`,
+            );
+          }
+          return n;
+        };
+
+        if (isHistory) {
+          if (beforeSeqRaw !== undefined && afterSeqRaw !== undefined) {
+            syntax("Cannot specify both --before-seq and --after-seq.");
+          }
+          let order: "desc" | "asc" | undefined;
+          if (orderRaw !== undefined) {
+            if (orderRaw !== "desc" && orderRaw !== "asc") {
+              syntax('Option "--order" must be "asc" or "desc".');
+            }
+            order = orderRaw;
+          }
+          const effectiveOrder = order ?? "desc";
+          if (beforeSeqRaw !== undefined && effectiveOrder !== "desc") {
+            syntax('Option "--before-seq" requires --order desc.');
+          }
+          if (afterSeqRaw !== undefined && effectiveOrder !== "asc") {
+            syntax('Option "--after-seq" requires --order asc.');
+          }
+          const limit =
+            limitRaw !== undefined
+              ? parseStrictIntFlag(limitRaw, "--limit", 1, 200)
+              : undefined;
+          const beforeSeq =
+            beforeSeqRaw !== undefined
+              ? parseStrictIntFlag(beforeSeqRaw, "--before-seq", 1)
+              : undefined;
+          const afterSeq =
+            afterSeqRaw !== undefined
+              ? parseStrictIntFlag(afterSeqRaw, "--after-seq", 0)
+              : undefined;
+          const history = await client.sessions.noteHistory(sessionId, {
+            ...(limit !== undefined ? { limit } : {}),
+            ...(order !== undefined ? { order } : {}),
+            ...(beforeSeq !== undefined ? { beforeSeq } : {}),
+            ...(afterSeq !== undefined ? { afterSeq } : {}),
+          });
+          const cursorHint =
+            history.nextCursorSeq !== null
+              ? `\nMore events; use ${history.order === "asc" ? `--after-seq ${String(history.nextCursorSeq)}` : `--before-seq ${String(history.nextCursorSeq)}`}.`
+              : "";
+          emit(
+            history,
+            table(
+              ["SEQ", "TIME", "BEFORE", "AFTER"],
+              history.events.map((ev) => [
+                `#${String(ev.seq)}`,
+                ev.createdAt,
+                ev.previousNote ?? "(none)",
+                ev.nextNote ?? "(none)",
+              ]),
+              "No note history events.",
+            ) + cursorHint,
+          );
+          break;
+        }
+
+        if (noteText === undefined && !isClear) {
+          const current = await client.sessions.noteGet(sessionId);
+          emit(
+            current,
+            current.note === null
+              ? `No note set (version: ${String(current.noteVersion)}).`
+              : [
+                  `Note: ${current.note}`,
+                  `Note Updated At: ${current.noteUpdatedAt ?? "-"}`,
+                  `Note Version: ${String(current.noteVersion)}`,
+                ].join("\n"),
+          );
+          break;
+        }
+
+        const expectedNoteVersion =
+          expectVersionRaw !== undefined
+            ? parseStrictIntFlag(expectVersionRaw, "--expect-version", 0)
+            : (await client.sessions.noteGet(sessionId)).noteVersion;
+
+        try {
+          const updated = await client.sessions.noteSet(sessionId, {
+            note: isClear ? null : noteText!,
+            expectedNoteVersion,
+          });
+          emit(
+            updated,
+            !updated.changed
+              ? `Session ${updated.sessionId} note unchanged (version: ${String(updated.noteVersion)}).`
+              : updated.note === null
+                ? `Cleared note for session ${updated.sessionId} (version: ${String(updated.noteVersion)}).`
+                : `Updated note for session ${updated.sessionId} (version: ${String(updated.noteVersion)}).`,
+          );
+        } catch (cause) {
+          if (
+            cause instanceof HostError &&
+            cause.code === "NOTE_VERSION_CONFLICT"
+          ) {
+            const d = cause.details ?? {};
+            const curVer =
+              typeof d.currentNoteVersion === "number"
+                ? String(d.currentNoteVersion)
+                : "unknown";
+            const curNote =
+              d.currentNote === null
+                ? "(none)"
+                : typeof d.currentNote === "string"
+                  ? JSON.stringify(d.currentNote)
+                  : "unknown";
+            throw new HostError(
+              `NOTE_VERSION_CONFLICT: expected version ${String(expectedNoteVersion)}, current version is ${curVer} (current note: ${curNote}).`,
+              1,
+              "NOTE_VERSION_CONFLICT",
+              "session",
+              cause.details,
+            );
+          }
+          throw cause;
+        }
         break;
       }
 

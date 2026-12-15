@@ -630,35 +630,40 @@ describe("built-in local Swarm", { tags: ["mock"] }, () => {
   it("opens already-migrated State without write locks via PRAGMA user_version and migrates user_version=0 databases", () => {
     const first = new State(work.stateDir);
     const originalIdentity = first.identity;
-    expect(first.db.prepare("PRAGMA user_version").get()?.user_version).toBe(2);
-    first.db.exec(
-      "CREATE TABLE legacy_user_registrations (schema_cid TEXT PRIMARY KEY, value TEXT NOT NULL); INSERT INTO legacy_user_registrations VALUES ('k', '{}')",
-    );
-
-    // Hold an exclusive write lock on first while opening a second State instance.
-    first.db.exec("BEGIN IMMEDIATE");
     try {
-      const fast = new State(work.stateDir);
-      try {
-        expect(fast.identity).toBe(originalIdentity);
-        expect(fast.legacyRegistrationCount).toBe(1);
-      } finally {
-        fast.close();
-      }
-    } finally {
-      first.db.exec("ROLLBACK");
-    }
+      expect(first.db.prepare("PRAGMA user_version").get()?.user_version).toBe(
+        3,
+      );
+      first.db.exec(
+        "CREATE TABLE legacy_user_registrations (schema_cid TEXT PRIMARY KEY, value TEXT NOT NULL); INSERT INTO legacy_user_registrations VALUES ('k', '{}')",
+      );
 
-    // Legacy user_version=0 DB runs full migration and upgrades user_version to 2.
-    first.db.exec("PRAGMA user_version = 0");
-    first.close();
+      // Hold an exclusive write lock on first while opening a second State instance.
+      first.db.exec("BEGIN IMMEDIATE");
+      try {
+        const fast = new State(work.stateDir);
+        try {
+          expect(fast.identity).toBe(originalIdentity);
+          expect(fast.legacyRegistrationCount).toBe(1);
+        } finally {
+          fast.close();
+        }
+      } finally {
+        first.db.exec("ROLLBACK");
+      }
+
+      // Legacy user_version=0 DB runs full migration and upgrades user_version to 3.
+      first.db.exec("PRAGMA user_version = 0");
+    } finally {
+      first.close();
+    }
     const migrated = new State(work.stateDir);
     try {
       expect(migrated.identity).toBe(originalIdentity);
       expect(migrated.legacyRegistrationCount).toBe(1);
       expect(
         migrated.db.prepare("PRAGMA user_version").get()?.user_version,
-      ).toBe(2);
+      ).toBe(3);
     } finally {
       migrated.close();
     }

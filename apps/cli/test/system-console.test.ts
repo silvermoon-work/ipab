@@ -5189,9 +5189,9 @@ describe(
         "run:run-active-1",
         "session:sess-disc",
         "session:sess-no-ts",
-        "history:run-fin-1",
-        "history:run-hist-ok",
-        "history:run-hist-fail",
+        "run:run-fin-1",
+        "run:run-hist-ok",
+        "run:run-hist-fail",
       ]);
       // Missing timestamp is never fabricated as Date.now()
       const noTs = allPage1.items.find((e) => e.key === "session:sess-no-ts")!;
@@ -5218,9 +5218,7 @@ describe(
         { kind: "runs", scope: "all", limit: 3, cursor: allPage1.nextCursor },
         signal,
       )) as RunsResponse;
-      expect(allPage2.items.map((e) => e.key)).toEqual([
-        "history:run-hist-older",
-      ]);
+      expect(allPage2.items.map((e) => e.key)).toEqual(["run:run-hist-older"]);
       expect(allPage2.nextCursor).toBeNull();
       expect(allPage2.historyLimited).toBe(false);
 
@@ -5241,7 +5239,7 @@ describe(
       expect(attentionRes.items.map((e) => e.key)).toEqual([
         "session:sess-disc",
         "session:sess-no-ts",
-        "history:run-hist-fail",
+        "run:run-hist-fail",
       ]);
 
       // History scope
@@ -5251,9 +5249,9 @@ describe(
         signal,
       )) as RunsResponse;
       expect(historyRes.items.map((e) => e.key)).toEqual([
-        "history:run-fin-1",
-        "history:run-hist-ok",
-        "history:run-hist-fail",
+        "run:run-fin-1",
+        "run:run-hist-ok",
+        "run:run-hist-fail",
       ]);
       expect(historyRes.historyLimited).toBe(true);
       expect(historyRes.nextCursor).toBeTruthy();

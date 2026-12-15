@@ -1908,7 +1908,6 @@ describe("daemon HTTP loopback API and client", { tags: ["unit"] }, () => {
     const doc = await makeContentBundle(store!, { value: "checkpoint" });
     const registered = await client.sessions.register({
       mode: "open",
-      sessionId: "http-session",
       runId: "owned-http-run",
       target: "ipab://local/docs/checkpoint",
       appCid: doc.root,

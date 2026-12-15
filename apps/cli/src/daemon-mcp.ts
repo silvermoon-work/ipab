@@ -21,6 +21,13 @@ import {
   renderSessionHostShellHtml,
 } from "./daemon-mcp-shell.js";
 import {
+  DEFAULT_SESSION_NOTE_HISTORY_LIMIT,
+  MAX_SESSION_NOTE_HISTORY_LIMIT,
+  type SessionNoteHistoryOrder,
+  type SessionNoteHistoryResponse,
+  type SetSessionNoteResult,
+} from "./session-note.js";
+import {
   SessionRegistryError,
   isSessionStatus,
   type SessionRegistry,
@@ -134,6 +141,18 @@ export interface DaemonMcpBackend {
     readonly views: readonly unknown[];
     readonly run?: unknown;
   }>;
+  sessionNoteSet?(params: {
+    readonly sessionId: string;
+    readonly note: string | null;
+    readonly expectedNoteVersion: number;
+  }): Promise<SetSessionNoteResult>;
+  sessionNoteHistory?(params: {
+    readonly sessionId: string;
+    readonly limit?: number;
+    readonly order?: SessionNoteHistoryOrder;
+    readonly beforeSeq?: number;
+    readonly afterSeq?: number;
+  }): SessionNoteHistoryResponse | Promise<SessionNoteHistoryResponse>;
 
   // Profile & Host
   profileGet(): Promise<Record<string, unknown>>;
@@ -664,7 +683,7 @@ export const DAEMON_STATIC_TOOLS: readonly Tool[] = [
   {
     name: "session_list",
     description:
-      "List active, detached, disconnected, interrupted and optionally crashed or archived Sessions. Disconnected does not imply process exit; interrupted does not confirm App failure.",
+      "List active, detached, disconnected, interrupted and optionally crashed or archived Sessions (including current note, noteUpdatedAt, and noteVersion). Disconnected does not imply process exit; interrupted does not confirm App failure.",
     inputSchema: {
       type: "object",
       properties: {
@@ -700,13 +719,88 @@ export const DAEMON_STATIC_TOOLS: readonly Tool[] = [
   {
     name: "session_inspect",
     description:
-      "Inspect a Session's (or archived run's) detailed state, checkpoints, views, and full App tool inputSchemas.",
+      "Inspect a Session's (or archived run's) detailed state, current note, checkpoints, views, and full App tool inputSchemas.",
     inputSchema: {
       type: "object",
       properties: {
         sessionId: {
           type: "string",
-          description: "Session ID (e.g. s1) or archived Run ID.",
+          description:
+            "Canonical Run/Session UUID (e.g. 550e8400-e29b-41d4-a716-446655440000); legacy sN IDs are also resolved for compatibility.",
+        },
+      },
+      required: ["sessionId"],
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: true },
+  },
+  {
+    name: "session_note_set",
+    description:
+      "Set, update, or clear (note: null) the free-text handoff note for any retained Session or archived Run record using optimistic locking (expectedNoteVersion).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        sessionId: {
+          type: "string",
+          description:
+            "Canonical Run/Session UUID (legacy sN IDs are also resolved for compatibility).",
+        },
+        note: {
+          type: ["string", "null"],
+          description:
+            "Note text (up to 4096 Unicode characters / 16384 UTF-8 bytes), or null to clear.",
+        },
+        expectedNoteVersion: {
+          type: "integer",
+          minimum: 0,
+          description:
+            "Expected current noteVersion for optimistic locking (0 if no note has ever been written).",
+        },
+      },
+      required: ["sessionId", "note", "expectedNoteVersion"],
+      additionalProperties: false,
+    },
+    annotations: {
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: true,
+    },
+  },
+  {
+    name: "session_note_history",
+    description:
+      "Query the append-only change history of a Session or archived Run note, ordered deterministically by event sequence number.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        sessionId: {
+          type: "string",
+          description:
+            "Canonical Run/Session UUID (legacy sN IDs are also resolved for compatibility).",
+        },
+        limit: {
+          type: "integer",
+          minimum: 1,
+          maximum: MAX_SESSION_NOTE_HISTORY_LIMIT,
+          description: `Maximum number of events to return (default: ${DEFAULT_SESSION_NOTE_HISTORY_LIMIT}, range: 1..${MAX_SESSION_NOTE_HISTORY_LIMIT}).`,
+        },
+        order: {
+          type: "string",
+          enum: ["desc", "asc"],
+          description: 'Sort order by event seq (default: "desc").',
+        },
+        beforeSeq: {
+          type: "integer",
+          minimum: 1,
+          description:
+            'Cursor for order="desc": return events with seq < beforeSeq.',
+        },
+        afterSeq: {
+          type: "integer",
+          minimum: 0,
+          description:
+            'Cursor for order="asc": return events with seq > afterSeq.',
         },
       },
       required: ["sessionId"],
@@ -1286,6 +1380,11 @@ function errResult(cause: unknown): CallToolResult {
       },
     ],
     structuredContent: {
+      code: normalized.code,
+      message: normalized.message,
+      ...(normalized.details !== undefined
+        ? { details: normalized.details }
+        : {}),
       error: errorPayload,
     },
   };
@@ -1822,6 +1921,72 @@ export class DaemonMcpServer {
             tools: detail.tools,
             views: detail.views,
           },
+        );
+      }
+      case "session_note_set": {
+        if (!backend.sessionNoteSet) {
+          throw new HostError(
+            "Session note editing is not available on this MCP backend.",
+            1,
+            "UNSUPPORTED_OPERATION",
+            "session",
+          );
+        }
+        const sessionId = strArg(args, "sessionId", true);
+        if (!Object.hasOwn(args, "note")) {
+          throw new SessionRegistryError(
+            "VALIDATION_ERROR",
+            'Parameter "note" is required (string or null).',
+            { field: "note" },
+            2,
+          );
+        }
+        if (!Object.hasOwn(args, "expectedNoteVersion")) {
+          throw new SessionRegistryError(
+            "VALIDATION_ERROR",
+            'Parameter "expectedNoteVersion" is required.',
+            { field: "expectedNoteVersion" },
+            2,
+          );
+        }
+        const result = await backend.sessionNoteSet({
+          sessionId,
+          note: args.note as string | null,
+          expectedNoteVersion: args.expectedNoteVersion as number,
+        });
+        const actionSummary = !result.changed
+          ? `Session ${result.sessionId} note unchanged (version ${String(result.noteVersion)}).`
+          : result.note === null
+            ? `Cleared note for session ${result.sessionId} (version ${String(result.noteVersion)}).`
+            : `Updated note for session ${result.sessionId} (version ${String(result.noteVersion)}).`;
+        return okResult(actionSummary, { ...result });
+      }
+      case "session_note_history": {
+        if (!backend.sessionNoteHistory) {
+          throw new HostError(
+            "Session note history is not available on this MCP backend.",
+            1,
+            "UNSUPPORTED_OPERATION",
+            "session",
+          );
+        }
+        const sessionId = strArg(args, "sessionId", true);
+        const result = await backend.sessionNoteHistory({
+          sessionId,
+          ...(args.limit !== undefined ? { limit: args.limit as number } : {}),
+          ...(args.order !== undefined
+            ? { order: args.order as SessionNoteHistoryOrder }
+            : {}),
+          ...(args.beforeSeq !== undefined
+            ? { beforeSeq: args.beforeSeq as number }
+            : {}),
+          ...(args.afterSeq !== undefined
+            ? { afterSeq: args.afterSeq as number }
+            : {}),
+        });
+        return okResult(
+          `Session ${result.sessionId} note history: ${String(result.events.length)} of ${String(result.totalEvents)} event(s) (version ${String(result.noteVersion)}).`,
+          { ...result },
         );
       }
       case "session_call": {

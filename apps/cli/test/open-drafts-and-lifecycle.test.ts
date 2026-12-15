@@ -971,9 +971,14 @@ describe(
       let activeManaged = makeManagedApp({ outputCid: FAKE_INPUT_CID });
       let activeClient = makeModernDownstreamClient();
       let failPublish = false;
+      let runSeq = 0;
       const baseHost = makeFakeRunHost([], "run-close-variants");
       const runHost: SessionRunHost = {
         ...baseHost,
+        prepareRun: async (params) => {
+          const prepared = await baseHost.prepareRun(params);
+          return { ...prepared, runId: `run-close-variants-${++runSeq}` };
+        },
         publishOutput: () => {
           if (failPublish) {
             return Promise.reject(new Error("publish-conflict"));

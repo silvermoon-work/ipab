@@ -48,8 +48,16 @@ import {
   type VerifiedSessionCloseResult,
 } from "./daemon-session-registry.js";
 import type { RegisteredSwarm, RunRecord } from "./state.js";
+import {
+  EMPTY_SESSION_NOTE_SNAPSHOT,
+  type SessionNoteHistoryOrder,
+  type SessionNoteHistoryResponse,
+  type SessionNoteSnapshot,
+  type SetSessionNoteResult,
+} from "./session-note.js";
 
-export type ConsolePermission = "observe" | "close-session" | "embed-session";
+export type ConsolePermission =
+  "observe" | "close-session" | "embed-session" | "edit-session-note";
 
 export interface ConsoleGrant {
   readonly runId: string;
@@ -176,6 +184,9 @@ export interface ConsoleRunEntry {
     "enabled" | "disabled" | "complete" | "incomplete" | "unknown";
   readonly retentionState: string;
   readonly error: string | null;
+  readonly note: string | null;
+  readonly noteUpdatedAt: string | null;
+  readonly noteVersion: number;
 }
 
 export type RunsScope = "all" | "active" | "attention" | "history";
@@ -232,6 +243,9 @@ export interface SessionDetailResponse {
     readonly outputAvailable: boolean | null;
     readonly candidateOutputTitle: string | null;
     readonly candidateOutputAvailable: boolean | null;
+    readonly note: string | null;
+    readonly noteUpdatedAt: string | null;
+    readonly noteVersion: number;
   };
   readonly recentOperations: readonly CloseOperationRecord[];
 }
@@ -650,6 +664,22 @@ export interface SystemConsolePorts {
     },
     signal: AbortSignal,
   ) => Promise<ConsoleFsSearchPayload>;
+  readonly getSessionNotes?: (
+    sessionIds?: readonly string[],
+  ) => ReadonlyMap<string, SessionNoteSnapshot>;
+  readonly getSessionNote?: (sessionId: string) => SessionNoteSnapshot;
+  readonly setSessionNote?: (params: {
+    readonly sessionId: string;
+    readonly note: string | null;
+    readonly expectedNoteVersion: number;
+  }) => Promise<SetSessionNoteResult>;
+  readonly getSessionNoteHistory?: (params: {
+    readonly sessionId: string;
+    readonly limit?: number;
+    readonly order?: SessionNoteHistoryOrder;
+    readonly beforeSeq?: number;
+    readonly afterSeq?: number;
+  }) => SessionNoteHistoryResponse | Promise<SessionNoteHistoryResponse>;
 }
 
 export const CONSOLE_MAX_RESPONSE_BYTES = 1024 * 1024;
@@ -674,6 +704,7 @@ const ALLOWED_QUERY_KINDS = new Set([
   "fsSearch",
   "runs",
   "session",
+  "sessionNoteHistory",
   "connections",
   "storage",
   "diagnostics",
@@ -1087,7 +1118,12 @@ export function createConsoleGrant(params: {
     appCid: normalizedApp,
     permissions: Object.freeze(
       params.permissions ??
-        (["observe", "close-session", "embed-session"] as const),
+        ([
+          "observe",
+          "close-session",
+          "embed-session",
+          "edit-session-note",
+        ] as const),
     ),
     generation: params.generation,
   });
@@ -1557,6 +1593,23 @@ export class SystemConsoleHost {
       }
     }
 
+    const historyPage = this.ports.listHistoryRuns(
+      options.historyLimit,
+      options.beforeId,
+    );
+    const noteLookupIds: string[] = [];
+    for (const run of activeRuns) noteLookupIds.push(run.id);
+    for (const session of sessions) {
+      noteLookupIds.push(session.sessionId);
+      if (session.runId) noteLookupIds.push(session.runId);
+    }
+    for (const rec of historyPage.items) noteLookupIds.push(rec.id);
+    const notesById =
+      this.ports.getSessionNotes?.(noteLookupIds) ??
+      new Map<string, SessionNoteSnapshot>();
+    const noteFor = (id: string | null): SessionNoteSnapshot =>
+      (id ? notesById.get(id) : undefined) ?? EMPTY_SESSION_NOTE_SNAPSHOT;
+
     const activeEntries: ConsoleRunEntry[] = [];
     const seenRunIds = new Set<string>();
 
@@ -1577,6 +1630,7 @@ export class SystemConsoleHost {
       const outputCid = linked?.outputCid ?? null;
       const candidateOutputCid = linked?.candidateOutputCid ?? null;
       const pendingDraft = linked?.pendingDraft ?? null;
+      const noteSnap = noteFor(linked?.sessionId ?? run.id);
 
       activeEntries.push({
         key: `run:${run.id}`,
@@ -1627,6 +1681,9 @@ export class SystemConsoleHost {
         logState: run.logEnabled ? "enabled" : "disabled",
         retentionState: run.retainEnabled ? "active-execution" : "none",
         error: run.historyWriteError ?? linked?.error ?? null,
+        note: noteSnap.note,
+        noteUpdatedAt: noteSnap.noteUpdatedAt,
+        noteVersion: noteSnap.noteVersion,
       });
     }
 
@@ -1652,9 +1709,12 @@ export class SystemConsoleHost {
       const outputCid = historyRec?.outputCid ?? session.outputCid ?? null;
       const candidateOutputCid = session.candidateOutputCid;
       const pendingDraft = session.pendingDraft ?? null;
+      const noteSnap = noteFor(session.sessionId);
 
       activeEntries.push({
-        key: `session:${session.sessionId}`,
+        key: session.runId
+          ? `run:${session.runId}`
+          : `session:${session.sessionId}`,
         runId: session.runId,
         sessionId: session.sessionId,
         origin: session.origin,
@@ -1706,13 +1766,12 @@ export class SystemConsoleHost {
         logState: historyRec?.log ?? "unknown",
         retentionState: historyRec ? historyRec.retention.state : "unknown",
         error: historyRec?.error?.message ?? session.error ?? null,
+        note: noteSnap.note,
+        noteUpdatedAt: noteSnap.noteUpdatedAt,
+        noteVersion: noteSnap.noteVersion,
       });
     }
 
-    const historyPage = this.ports.listHistoryRuns(
-      options.historyLimit,
-      options.beforeId,
-    );
     const historyEntries: ConsoleRunEntry[] = [];
     for (const rec of historyPage.items) {
       // Confirmed terminal history takes precedence if a finalizing runId is already persisted.
@@ -1738,9 +1797,10 @@ export class SystemConsoleHost {
       const outputCid = rec.outputCid;
       const candidateOutputCid = linked?.candidateOutputCid ?? null;
       const pendingDraft = linked?.pendingDraft ?? null;
+      const noteSnap = noteFor(linked?.sessionId ?? rec.id);
 
       historyEntries.push({
-        key: `history:${rec.id}`,
+        key: `run:${rec.id}`,
         runId: rec.id,
         sessionId: linked?.sessionId ?? null,
         origin: rec.origin,
@@ -1788,6 +1848,9 @@ export class SystemConsoleHost {
         logState: rec.log ?? "disabled",
         retentionState: rec.retention.state,
         error: rec.error?.message ?? null,
+        note: noteSnap.note,
+        noteUpdatedAt: noteSnap.noteUpdatedAt,
+        noteVersion: noteSnap.noteVersion,
       });
     }
 
@@ -1827,7 +1890,16 @@ export class SystemConsoleHost {
     );
     const nonTerminalAttention = sortedNonTerminal.filter(isAttentionEntry);
     const historyAttention = sortedHistory.filter(isAttentionEntry);
-    const attentionGroup = [...nonTerminalAttention, ...historyAttention];
+    const attentionMap = new Map<string, ConsoleRunEntry>();
+    for (const entry of nonTerminalAttention) {
+      attentionMap.set(entry.key, entry);
+    }
+    for (const entry of historyAttention) {
+      if (!attentionMap.has(entry.key)) {
+        attentionMap.set(entry.key, entry);
+      }
+    }
+    const attentionGroup = [...attentionMap.values()];
 
     const allMap = new Map<string, ConsoleRunEntry>();
     for (const entry of sortedNonTerminal) {
@@ -2570,6 +2642,10 @@ export class SystemConsoleHost {
           ? metaByCid.get(candidateOutputCid)
           : undefined;
         const pendingDraft = session.pendingDraft ?? null;
+        const noteCanonicalId = target.sessionId;
+        const noteSnap =
+          this.ports.getSessionNote?.(noteCanonicalId) ??
+          EMPTY_SESSION_NOTE_SNAPSHOT;
 
         const response: SessionDetailResponse = {
           snapshotVersion,
@@ -2608,6 +2684,9 @@ export class SystemConsoleHost {
             candidateOutputAvailable: candidateOutputCid
               ? (candidateMeta?.available ?? false)
               : null,
+            note: noteSnap.note,
+            noteUpdatedAt: noteSnap.noteUpdatedAt,
+            noteVersion: noteSnap.noteVersion,
           },
           recentOperations: this.operations
             .list()
@@ -2619,6 +2698,39 @@ export class SystemConsoleHost {
             .slice(0, 10),
         };
         return response;
+      }
+
+      if (kind === "sessionNoteHistory") {
+        assertAllowedKeys(
+          req,
+          ["kind", "sessionId", "limit", "order", "beforeSeq", "afterSeq"],
+          "sessionNoteHistory query",
+        );
+        if (typeof req.sessionId !== "string" || !req.sessionId.trim()) {
+          throw consoleError(
+            "CONSOLE_INVALID_ARGUMENT",
+            'Field "sessionId" is required.',
+          );
+        }
+        if (!this.ports.getSessionNoteHistory) {
+          throw consoleError(
+            "CONSOLE_UNAVAILABLE",
+            "Session note history is not available on this host.",
+          );
+        }
+        return await this.ports.getSessionNoteHistory({
+          sessionId: req.sessionId.trim(),
+          ...(req.limit !== undefined ? { limit: req.limit as number } : {}),
+          ...(req.order !== undefined
+            ? { order: req.order as SessionNoteHistoryOrder }
+            : {}),
+          ...(req.beforeSeq !== undefined
+            ? { beforeSeq: req.beforeSeq as number }
+            : {}),
+          ...(req.afterSeq !== undefined
+            ? { afterSeq: req.afterSeq as number }
+            : {}),
+        });
       }
 
       if (kind === "connections") {
@@ -3517,6 +3629,50 @@ export class SystemConsoleHost {
       reason: null,
       blockingRefs: [],
     };
+  }
+
+  async setSessionNote(
+    grant: ConsoleGrant | null | undefined,
+    rawRequest: unknown,
+    signal: AbortSignal,
+  ): Promise<SetSessionNoteResult> {
+    this.assertAuthorized(grant, "edit-session-note");
+    signal.throwIfAborted();
+    const req = asPlainObject(rawRequest, "set session note");
+    assertAllowedKeys(
+      req,
+      ["sessionId", "note", "expectedNoteVersion"],
+      "set session note",
+    );
+    if (typeof req.sessionId !== "string" || !req.sessionId.trim()) {
+      throw consoleError(
+        "CONSOLE_INVALID_ARGUMENT",
+        'Field "sessionId" is required.',
+      );
+    }
+    if (!Object.hasOwn(req, "note")) {
+      throw consoleError(
+        "CONSOLE_INVALID_ARGUMENT",
+        'Field "note" is required (string or null).',
+      );
+    }
+    if (!Object.hasOwn(req, "expectedNoteVersion")) {
+      throw consoleError(
+        "CONSOLE_INVALID_ARGUMENT",
+        'Field "expectedNoteVersion" is required.',
+      );
+    }
+    if (!this.ports.setSessionNote) {
+      throw consoleError(
+        "CONSOLE_UNAVAILABLE",
+        "Session note editing is not available on this host.",
+      );
+    }
+    return await this.ports.setSessionNote({
+      sessionId: req.sessionId.trim(),
+      note: req.note as string | null,
+      expectedNoteVersion: req.expectedNoteVersion as number,
+    });
   }
 
   async closePreview(

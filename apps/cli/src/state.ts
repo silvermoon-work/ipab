@@ -21,6 +21,18 @@ import {
   type ConfigValue,
 } from "./config.js";
 import { HostError, object, syntax } from "./host-error.js";
+import {
+  EMPTY_SESSION_NOTE_SNAPSHOT,
+  isSqliteBusyError,
+  normalizeSessionNote,
+  normalizeSessionNoteHistoryParams,
+  parseExpectedNoteVersion,
+  type SessionNoteEvent,
+  type SessionNoteHistoryParams,
+  type SessionNoteHistoryResponse,
+  type SessionNoteSnapshot,
+  type SetSessionNoteResult,
+} from "./session-note.js";
 import { openStateStorage } from "./state-storage.js";
 
 export interface Association {
@@ -229,7 +241,7 @@ export interface OpenDraftRecord {
   readonly updatedAt: string;
 }
 
-const STATE_SCHEMA_VERSION = 2;
+export const STATE_SCHEMA_VERSION = 3;
 
 export class State {
   readonly db: DatabaseSync;
@@ -296,7 +308,9 @@ export class State {
       CREATE TABLE IF NOT EXISTS runs (id TEXT PRIMARY KEY, value TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS holds (owner TEXT PRIMARY KEY, value TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS local_swarm (id INTEGER PRIMARY KEY CHECK (id = 1), head_cid TEXT NOT NULL, value_cid TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
-      CREATE TABLE IF NOT EXISTS open_drafts (target_key TEXT PRIMARY KEY, draft_path TEXT NOT NULL, target_uri TEXT, app_cid TEXT NOT NULL, base_cid TEXT NOT NULL, draft_cid TEXT NOT NULL, revision INTEGER NOT NULL, updated_at TEXT NOT NULL);`);
+      CREATE TABLE IF NOT EXISTS open_drafts (target_key TEXT PRIMARY KEY, draft_path TEXT NOT NULL, target_uri TEXT, app_cid TEXT NOT NULL, base_cid TEXT NOT NULL, draft_cid TEXT NOT NULL, revision INTEGER NOT NULL, updated_at TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS session_notes (session_id TEXT PRIMARY KEY, note TEXT, updated_at TEXT NOT NULL, version INTEGER NOT NULL CHECK (version >= 1));
+      CREATE TABLE IF NOT EXISTS session_note_events (session_id TEXT NOT NULL, seq INTEGER NOT NULL CHECK (seq >= 1), created_at TEXT NOT NULL, previous_note TEXT, next_note TEXT, PRIMARY KEY (session_id, seq));`);
         this.transaction(() => {
           if (
             this.db
@@ -359,7 +373,11 @@ export class State {
       this.db.exec("COMMIT");
       return result;
     } catch (error) {
-      this.db.exec("ROLLBACK");
+      try {
+        this.db.exec("ROLLBACK");
+      } catch {
+        // Preserve original write failure if rollback also fails on a broken connection.
+      }
       throw error;
     }
   }
@@ -1133,5 +1151,232 @@ export class State {
       revision: Number(row.revision),
       updatedAt: String(row.updated_at),
     }));
+  }
+  getSessionNote(sessionId: string): SessionNoteSnapshot {
+    const row = this.db
+      .prepare(
+        "SELECT note, updated_at, version FROM session_notes WHERE session_id = ?",
+      )
+      .get(sessionId);
+    if (!row) return EMPTY_SESSION_NOTE_SNAPSHOT;
+    return {
+      note: typeof row.note === "string" ? row.note : null,
+      noteUpdatedAt: String(row.updated_at),
+      noteVersion: Number(row.version),
+    };
+  }
+  getSessionNotes(
+    sessionIds?: readonly string[],
+  ): Map<string, SessionNoteSnapshot> {
+    const map = new Map<string, SessionNoteSnapshot>();
+    if (sessionIds === undefined) {
+      const rows = this.db
+        .prepare(
+          "SELECT session_id, note, updated_at, version FROM session_notes",
+        )
+        .all();
+      for (const row of rows) {
+        map.set(String(row.session_id), {
+          note: typeof row.note === "string" ? row.note : null,
+          noteUpdatedAt: String(row.updated_at),
+          noteVersion: Number(row.version),
+        });
+      }
+      return map;
+    }
+    const uniqueIds = [...new Set(sessionIds)];
+    if (uniqueIds.length === 0) return map;
+    const chunkSize = 500;
+    for (let i = 0; i < uniqueIds.length; i += chunkSize) {
+      const chunk = uniqueIds.slice(i, i + chunkSize);
+      const placeholders = chunk.map(() => "?").join(", ");
+      const rows = this.db
+        .prepare(
+          `SELECT session_id, note, updated_at, version FROM session_notes WHERE session_id IN (${placeholders})`,
+        )
+        .all(...chunk);
+      for (const row of rows) {
+        map.set(String(row.session_id), {
+          note: typeof row.note === "string" ? row.note : null,
+          noteUpdatedAt: String(row.updated_at),
+          noteVersion: Number(row.version),
+        });
+      }
+    }
+    return map;
+  }
+  setSessionNote(
+    sessionId: string,
+    rawNote: unknown,
+    rawExpectedNoteVersion: unknown,
+  ): SetSessionNoteResult {
+    const normalizedNote = normalizeSessionNote(rawNote);
+    const expectedNoteVersion = parseExpectedNoteVersion(
+      rawExpectedNoteVersion,
+    );
+    try {
+      return this.transaction(() => {
+        const row = this.db
+          .prepare(
+            "SELECT note, updated_at, version FROM session_notes WHERE session_id = ?",
+          )
+          .get(sessionId);
+        const currentNote =
+          row && typeof row.note === "string" ? row.note : null;
+        const currentUpdatedAt = row ? String(row.updated_at) : null;
+        const currentVersion = row ? Number(row.version) : 0;
+
+        if (currentVersion !== expectedNoteVersion) {
+          throw new HostError(
+            `Session note version conflict for "${sessionId}": expected ${String(expectedNoteVersion)}, current ${String(currentVersion)}.`,
+            1,
+            "NOTE_VERSION_CONFLICT",
+            "session",
+            {
+              sessionId,
+              expectedNoteVersion,
+              currentNoteVersion: currentVersion,
+              currentNote,
+              currentNoteUpdatedAt: currentUpdatedAt,
+            },
+          );
+        }
+
+        if (normalizedNote === currentNote) {
+          return {
+            sessionId,
+            note: currentNote,
+            noteUpdatedAt: currentUpdatedAt,
+            noteVersion: currentVersion,
+            changed: false,
+            event: null,
+          };
+        }
+
+        const nextVersion = currentVersion + 1;
+        const now = new Date().toISOString();
+
+        this.db
+          .prepare(
+            `INSERT INTO session_notes (session_id, note, updated_at, version)
+             VALUES (?, ?, ?, ?)
+             ON CONFLICT(session_id) DO UPDATE SET
+               note = excluded.note,
+               updated_at = excluded.updated_at,
+               version = excluded.version`,
+          )
+          .run(sessionId, normalizedNote, now, nextVersion);
+
+        this.db
+          .prepare(
+            `INSERT INTO session_note_events (session_id, seq, created_at, previous_note, next_note)
+             VALUES (?, ?, ?, ?, ?)`,
+          )
+          .run(sessionId, nextVersion, now, currentNote, normalizedNote);
+
+        const event: SessionNoteEvent = {
+          seq: nextVersion,
+          createdAt: now,
+          previousNote: currentNote,
+          nextNote: normalizedNote,
+        };
+
+        return {
+          sessionId,
+          note: normalizedNote,
+          noteUpdatedAt: now,
+          noteVersion: nextVersion,
+          changed: true,
+          event,
+        };
+      });
+    } catch (cause) {
+      if (cause instanceof HostError) throw cause;
+      const busy = isSqliteBusyError(cause);
+      throw new HostError(
+        `Failed to persist session note: ${cause instanceof Error ? cause.message : String(cause)}`,
+        1,
+        "NOTE_PERSIST_FAILED",
+        "session",
+        {
+          sessionId,
+          ...(busy ? { busy: true } : {}),
+        },
+      );
+    }
+  }
+  listSessionNoteEvents(
+    sessionId: string,
+    params: SessionNoteHistoryParams = {},
+  ): SessionNoteHistoryResponse {
+    const normalized = normalizeSessionNoteHistoryParams(params);
+    const current = this.getSessionNote(sessionId);
+    const countRow = this.db
+      .prepare(
+        "SELECT COUNT(*) AS count FROM session_note_events WHERE session_id = ?",
+      )
+      .get(sessionId);
+    const totalEvents = Number(countRow?.count ?? 0);
+
+    const fetchLimit = normalized.limit + 1;
+    let rawRows: Record<string, unknown>[];
+    if (normalized.order === "desc") {
+      if (normalized.beforeSeq !== undefined) {
+        rawRows = this.db
+          .prepare(
+            "SELECT seq, created_at, previous_note, next_note FROM session_note_events WHERE session_id = ? AND seq < ? ORDER BY seq DESC LIMIT ?",
+          )
+          .all(sessionId, normalized.beforeSeq, fetchLimit);
+      } else {
+        rawRows = this.db
+          .prepare(
+            "SELECT seq, created_at, previous_note, next_note FROM session_note_events WHERE session_id = ? ORDER BY seq DESC LIMIT ?",
+          )
+          .all(sessionId, fetchLimit);
+      }
+    } else if (normalized.afterSeq !== undefined) {
+      rawRows = this.db
+        .prepare(
+          "SELECT seq, created_at, previous_note, next_note FROM session_note_events WHERE session_id = ? AND seq > ? ORDER BY seq ASC LIMIT ?",
+        )
+        .all(sessionId, normalized.afterSeq, fetchLimit);
+    } else {
+      rawRows = this.db
+        .prepare(
+          "SELECT seq, created_at, previous_note, next_note FROM session_note_events WHERE session_id = ? ORDER BY seq ASC LIMIT ?",
+        )
+        .all(sessionId, fetchLimit);
+    }
+
+    const hasMore = rawRows.length > normalized.limit;
+    const sliced = hasMore ? rawRows.slice(0, normalized.limit) : rawRows;
+    const events: SessionNoteEvent[] = sliced.map((row) => ({
+      seq: Number(row.seq),
+      createdAt: String(row.created_at),
+      previousNote:
+        typeof row.previous_note === "string" ? row.previous_note : null,
+      nextNote: typeof row.next_note === "string" ? row.next_note : null,
+    }));
+    const nextCursorSeq =
+      hasMore && events.length > 0 ? events.at(-1)!.seq : null;
+
+    return {
+      sessionId,
+      note: current.note,
+      noteUpdatedAt: current.noteUpdatedAt,
+      noteVersion: current.noteVersion,
+      totalEvents,
+      order: normalized.order,
+      events,
+      nextCursorSeq,
+    };
+  }
+  deleteSessionNotes(sessionId: string): void {
+    this.db
+      .prepare("DELETE FROM session_notes WHERE session_id = ?")
+      .run(sessionId);
+    this.db
+      .prepare("DELETE FROM session_note_events WHERE session_id = ?")
+      .run(sessionId);
   }
 }

@@ -508,15 +508,52 @@ export const COMMAND_SPECS: Readonly<Record<string, CommandSpec>> = {
     path: "session show",
     usage: "ipab session show SESSION_ID",
     summary:
-      "Show detailed status, views, tools, and run metadata for a session",
+      "Show detailed status, current note, views, tools, and run metadata for a session",
     booleans: [],
     values: [],
     repeatableValues: [],
     positionalRange: [1, 1],
     acceptsSwarm: "none",
     acceptsJson: true,
-    arguments: ["SESSION_ID  Session ID (e.g. s1) or archived Run ID"],
-    examples: ["ipab session show s1", "ipab session show s1 --json"],
+    arguments: [
+      "SESSION_ID  Canonical Run/Session UUID (legacy sN IDs are also resolved)",
+    ],
+    examples: [
+      "ipab session show 550e8400-e29b-41d4-a716-446655440000",
+      "ipab session show 550e8400-e29b-41d4-a716-446655440000 --json",
+    ],
+  },
+  "session note": {
+    path: "session note",
+    usage:
+      "ipab session note SESSION_ID [NOTE_TEXT] [--clear] [--expect-version N] | ipab session note SESSION_ID --history [--limit N] [--order asc|desc] [--before-seq SEQ | --after-seq SEQ]",
+    summary:
+      "Read, update, clear, or inspect the change history of a session note",
+    booleans: ["clear", "history"],
+    values: ["expect-version", "limit", "order", "before-seq", "after-seq"],
+    repeatableValues: [],
+    positionalRange: [1, 2],
+    acceptsSwarm: "none",
+    acceptsJson: true,
+    arguments: [
+      "SESSION_ID  Canonical Run/Session UUID (legacy sN IDs are also resolved)",
+      "NOTE_TEXT   Optional note text to set (mutually exclusive with --clear and --history)",
+    ],
+    options: [
+      "--clear              Clear the current session note (sets note to null)",
+      "--expect-version N   Expected current noteVersion for optimistic locking (non-negative integer)",
+      "--history            Show append-only note change history",
+      "--limit N            Maximum history events to return (1..200, default: 50; requires --history)",
+      "--order asc|desc     Sort order by event seq (default: desc; requires --history)",
+      "--before-seq SEQ     Return events with seq < SEQ (only with --order desc; requires --history)",
+      "--after-seq SEQ      Return events with seq > SEQ (only with --order asc; requires --history)",
+    ],
+    examples: [
+      "ipab session note 550e8400-e29b-41d4-a716-446655440000",
+      'ipab session note 550e8400-e29b-41d4-a716-446655440000 "Confirmed output ready for handoff"',
+      "ipab session note 550e8400-e29b-41d4-a716-446655440000 --clear --expect-version 2",
+      "ipab session note 550e8400-e29b-41d4-a716-446655440000 --history --limit 20",
+    ],
   },
   "session view": {
     path: "session view",

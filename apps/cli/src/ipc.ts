@@ -119,6 +119,10 @@ export interface ContextConsoleHandlers {
     request: unknown,
     signal: AbortSignal,
   ) => Promise<unknown>;
+  readonly setSessionNote?: (
+    request: unknown,
+    signal: AbortSignal,
+  ) => Promise<unknown>;
   readonly embedOpen?: (
     request: unknown,
     signal: AbortSignal,
@@ -463,6 +467,7 @@ export class ContextHandler {
       operation === "consoleRefresh" ||
       operation === "consoleClosePreview" ||
       operation === "consoleCloseCommit" ||
+      operation === "consoleSetSessionNote" ||
       operation === "consoleEmbedOpen" ||
       operation === "consoleEmbedDetach" ||
       operation === "consoleEmbedRpc" ||
@@ -483,6 +488,16 @@ export class ContextHandler {
         return this.consoleHandlers.closePreview(args, signal);
       if (operation === "consoleCloseCommit")
         return this.consoleHandlers.closeCommit(args, signal);
+      if (operation === "consoleSetSessionNote") {
+        if (!this.consoleHandlers.setSessionNote)
+          throw new HostError(
+            "Caller does not hold System Console edit-session-note capability.",
+            1,
+            "CONSOLE_FORBIDDEN",
+            "execution",
+          );
+        return this.consoleHandlers.setSessionNote(args, signal);
+      }
       if (operation === "consoleEmbedOpen") {
         if (!this.consoleHandlers.embedOpen)
           throw new HostError(
@@ -1653,11 +1668,16 @@ export class ContextServer {
               : error instanceof HostError
                 ? error.code
                 : undefined;
+          const errorDetails =
+            error instanceof HostError && error.details !== undefined
+              ? error.details
+              : undefined;
           this.reply({
             version: 1,
             id: frame.id,
             error: message(error),
             ...(errorCode ? { errorCode } : {}),
+            ...(errorDetails !== undefined ? { errorDetails } : {}),
           });
         },
       )

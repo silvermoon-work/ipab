@@ -1552,11 +1552,13 @@ export function createDaemonBrowserHostHandler(
       return true;
     }
 
-    const sessionId = decodeSegment(parts[0]!);
-    if (!sessionId) {
+    const rawSessionId = decodeSegment(parts[0]!);
+    if (!rawSessionId) {
       writeText(response, 400, "Invalid session ID.");
       return true;
     }
+    const canonicalSessionId = registry.resolveSessionId(rawSessionId);
+    const sessionId = canonicalSessionId ?? rawSessionId;
 
     const isEmbedRoute = parts.length >= 2 && parts[1] === "embed";
     const embedSubRoute = isEmbedRoute && parts.length === 3 ? parts[2] : null;
@@ -1954,6 +1956,27 @@ export function createDaemonBrowserHostHandler(
         registry.verifySessionUiToken(sessionId, cookieToken);
       if (!verifiedQuery && !verifiedCookie) {
         writeText(response, 401, "Unauthorized: invalid or missing UI token.");
+        return true;
+      }
+      if (rawSessionId !== sessionId) {
+        const redirectParams = new URLSearchParams();
+        if (verifiedQuery) {
+          redirectParams.set("token", queryToken);
+        }
+        const requestedView = parsedUrl.searchParams.get("view");
+        if (requestedView) {
+          redirectParams.set("view", requestedView);
+        }
+        const querySuffix =
+          redirectParams.size > 0 ? `?${redirectParams.toString()}` : "";
+        const location = `/ui/sessions/${encodeURIComponent(sessionId)}${querySuffix}`;
+        response.writeHead(302, {
+          location,
+          "cache-control": "no-store",
+          "referrer-policy": "no-referrer",
+          "x-content-type-options": "nosniff",
+        });
+        response.end();
         return true;
       }
 

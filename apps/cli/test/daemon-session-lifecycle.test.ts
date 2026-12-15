@@ -704,7 +704,9 @@ describe(
       expect(sessions).toHaveLength(1);
       expect(sessions[0]!.status).toBe("interrupted");
       expect(sessions[0]!.reason?.code).toBe("daemon_restart_lost_process");
-      expect(sessions[0]!.sessionId).toBe("s1");
+      expect(sessions[0]!.sessionId).toBe("run-1");
+      expect(sessions[0]!.legacySessionId).toBe("s1");
+      expect(registry.resolveSessionId("s1")).toBe("run-1");
       expect(sessions[0]!.pid).toBe(987654);
       await registry.shutdown();
     });
@@ -803,9 +805,11 @@ describe("Session exit attribution", { tags: ["unit"] }, () => {
     expect(session?.endedAt).toBeTypeOf("string");
     const persisted = await readPrivate<{
       v: number;
+      nextSessionNumber?: number;
       sessions: Array<{ status: string }>;
     }>(join(current.stateDir, "swarm-daemon"), "sessions.json");
-    expect(persisted?.v).toBe(2);
+    expect(persisted?.v).toBe(3);
+    expect(persisted?.nextSessionNumber).toBeUndefined();
     expect(persisted?.sessions[0]?.status).toBe("finished");
     await expect(
       current.registry.execSession({ app: FAKE_BUNDLE_CID }),

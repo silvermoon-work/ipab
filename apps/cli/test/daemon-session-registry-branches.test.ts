@@ -675,15 +675,20 @@ describe(
       await reg.init();
 
       const listed = reg.listSessions();
-      expect(listed.map((s) => `${s.sessionId}:${s.status}`)).toEqual([
+      expect(
+        listed.map((s) => `${s.legacySessionId ?? s.sessionId}:${s.status}`),
+      ).toEqual([
         "s2:disconnected",
         "s3:disconnected",
         "s4:interrupted",
         "s5:disconnected",
         "s20:crashed",
       ]);
+      expect(reg.resolveSessionId("s5")).toBe("run-5");
       expect(
-        reg.listSessions({ includeCrashed: false }).map((s) => s.sessionId),
+        reg
+          .listSessions({ includeCrashed: false })
+          .map((s) => s.legacySessionId ?? s.sessionId),
       ).toEqual(["s2", "s3", "s4", "s5"]);
       expect(reg.counts()).toEqual({
         activeSessions: 0,
@@ -694,9 +699,12 @@ describe(
       });
       expect(reg.hasActiveWork()).toBe(false);
 
-      // Next allocated ID advances past s20
+      // Next registered CLI session without runId receives a canonical UUID
       const next = await reg.registerCliSession({ mode: "exec" });
-      expect(next.sessionId).toBe("s21");
+      expect(next.sessionId).toMatch(
+        /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i,
+      );
+      expect(next.runId).toBeNull();
     });
 
     it("logs a diagnostic if persisting sessions.json fails", async () => {
@@ -922,8 +930,14 @@ describe(
         }),
       });
 
-      // Pre-register "s1" so allocateSessionId must skip it
-      await reg.registerCliSession({ sessionId: " s1 ", mode: "exec" });
+      // Pre-register an explicit UUID CLI session without runId
+      const preUuid = "550e8400-e29b-41d4-a716-446655440099";
+      const preReg = await reg.registerCliSession({
+        sessionId: ` ${preUuid} `,
+        mode: "exec",
+      });
+      expect(preReg.sessionId).toBe(preUuid);
+      expect(preReg.runId).toBeNull();
 
       const opened = await reg.openSession(
         {
@@ -935,7 +949,8 @@ describe(
         },
         "vp-1",
       );
-      expect(opened.session.sessionId).toBe("s2");
+      expect(opened.session.sessionId).toBe(opened.session.runId);
+      expect(opened.session.sessionId).not.toBe(preUuid);
       expect(opened.session.webUrl).toBe("http://127.0.0.1:8080/");
       expect(opened.tools).toEqual([]);
       expect(runHost.prepared[0]).toMatchObject({
@@ -2034,10 +2049,10 @@ describe(
       await new Promise((r) => setTimeout(r, 15));
       expect(reg.snapshotSession(s2.session.sessionId)?.status).toBe("crashed");
 
-      // 3. registerCliChannelSession (explicit + auto sessionId, open-v1 lifecycle, onClose), ensureSessionReady, and heartbeatCliSession
+      // 3. registerCliChannelSession (explicit matching sessionId, open-v1 lifecycle, onClose), ensureSessionReady, and heartbeatCliSession
       let cliOnClose: (() => void) | undefined;
       const cliReg = await reg.registerCliChannelSession({
-        sessionId: "  custom-cli-s1  ",
+        sessionId: "  run-cli-1  ",
         runId: "run-cli-1",
         mode: "exec",
         target: FAKE_BUNDLE_CID,
@@ -2058,20 +2073,20 @@ describe(
           close: () => Promise.resolve(),
         },
       });
-      expect(cliReg.session.sessionId).toBe("custom-cli-s1");
+      expect(cliReg.session.sessionId).toBe("run-cli-1");
       await reg.ensureSessionReady("nonexistent-session");
       await reg.ensureSessionReady(s1.session.sessionId); // finished
-      await reg.ensureSessionReady("custom-cli-s1"); // connects channel
-      await reg.ensureSessionReady("custom-cli-s1"); // already toolsLoaded
+      await reg.ensureSessionReady("run-cli-1"); // connects channel
+      await reg.ensureSessionReady("run-cli-1"); // already toolsLoaded
 
-      const hb = await reg.heartbeatCliSession("custom-cli-s1", {
+      const hb = await reg.heartbeatCliSession("run-cli-1", {
         revision: 3,
         webUrl: "http://127.0.0.1:4444/",
         mcpUrl: "http://127.0.0.1:4445/mcp",
         checkpoint: { bundleCid: FAKE_BUNDLE_CID, revision: 3 },
       });
       expect(hb.ok).toBe(true);
-      expect(reg.snapshotSession("custom-cli-s1")?.revision).toBe(3);
+      expect(reg.snapshotSession("run-cli-1")?.revision).toBe(3);
 
       cliOnClose?.();
       await reg.shutdown();
@@ -2143,23 +2158,21 @@ describe(
 
       // 1. disconnectSession on active session -> disconnected
       await reg.registerCliChannelSession({
-        sessionId: "s-disc",
         runId: "r-disc",
         mode: "open",
         channelEndpoint: mkChannel("ch-disc"),
       });
-      await reg.disconnectSession("s-disc", "stream closed");
-      expect(reg.snapshotSession("s-disc")?.status).toBe("disconnected");
+      await reg.disconnectSession("r-disc", "stream closed");
+      expect(reg.snapshotSession("r-disc")?.status).toBe("disconnected");
 
       // 2. reconcileCliRun -> succeeded (finished) + disconnectSession no-op on terminal
       await reg.reconcileCliRun(mkRecord("r-disc", "succeeded", 0));
-      expect(reg.snapshotSession("s-disc")?.status).toBe("finished");
-      await reg.disconnectSession("s-disc", "ignored after terminal");
-      expect(reg.snapshotSession("s-disc")?.status).toBe("finished");
+      expect(reg.snapshotSession("r-disc")?.status).toBe("finished");
+      await reg.disconnectSession("r-disc", "ignored after terminal");
+      expect(reg.snapshotSession("r-disc")?.status).toBe("finished");
 
       // 3. reconcileCliRun -> daemon shutdown cancelled
       await reg.registerCliChannelSession({
-        sessionId: "s-shut",
         runId: "r-shut",
         mode: "open",
         channelEndpoint: mkChannel("ch-shut"),
@@ -2168,11 +2181,10 @@ describe(
         mkRecord("r-shut", "cancelled", null, "Daemon shutting down."),
         { signal: "SIGTERM", cancelled: true },
       );
-      expect(reg.snapshotSession("s-shut")?.status).toBe("finished");
+      expect(reg.snapshotSession("r-shut")?.status).toBe("finished");
 
       // 4. reconcileCliRun -> external interruption (Ctrl+C / SIGTERM)
       await reg.registerCliChannelSession({
-        sessionId: "s-int",
         runId: "r-int",
         mode: "open",
         channelEndpoint: mkChannel("ch-int"),
@@ -2181,11 +2193,10 @@ describe(
         signal: "SIGINT",
         cancelled: false,
       });
-      expect(reg.snapshotSession("s-int")?.status).toBe("interrupted");
+      expect(reg.snapshotSession("r-int")?.status).toBe("interrupted");
 
       // 5. reconcileCliRun -> application crash (failed / SIGSEGV)
       await reg.registerCliChannelSession({
-        sessionId: "s-crash",
         runId: "r-crash",
         mode: "open",
         channelEndpoint: mkChannel("ch-crash"),
@@ -2194,7 +2205,7 @@ describe(
         mkRecord("r-crash", "failed", 1, "uncaught exception"),
         { signal: "SIGSEGV", cancelled: false },
       );
-      expect(reg.snapshotSession("s-crash")?.status).toBe("crashed");
+      expect(reg.snapshotSession("r-crash")?.status).toBe("crashed");
 
       await reg.shutdown();
     });

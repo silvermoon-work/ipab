@@ -359,11 +359,16 @@ export async function removeHistory(
   state: State,
   ids: readonly string[],
   factory: StoreFactory = createStore,
+  options: {
+    readonly shouldDeleteSessionNotes?: (id: string) => boolean;
+  } = {},
 ): Promise<{
   removed: string[];
   retentionClaimsReleased: true;
   garbageCollectionGuaranteed: false;
 }> {
+  const shouldDeleteSessionNotes =
+    options.shouldDeleteSessionNotes ?? (() => true);
   const removed: string[] = [];
   for (const id of ids) {
     try {
@@ -401,13 +406,21 @@ export async function removeHistory(
           state.transaction(() => {
             state.deleteRun(id);
             state.deleteHold(hold.owner);
+            if (shouldDeleteSessionNotes(id)) {
+              state.deleteSessionNotes(id);
+            }
           });
         } finally {
           await store.close();
         }
       } else {
         if (record.log) await removeLogs(state.directory, id);
-        state.deleteRun(id);
+        state.transaction(() => {
+          state.deleteRun(id);
+          if (shouldDeleteSessionNotes(id)) {
+            state.deleteSessionNotes(id);
+          }
+        });
       }
       removed.push(id);
     } catch (error) {

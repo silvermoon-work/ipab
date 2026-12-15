@@ -246,14 +246,14 @@ describe(
       const visible = namesA.filter(
         (name) => !(APP_ONLY_TOOLS as readonly string[]).includes(name),
       );
-      expect(visible).toHaveLength(39);
+      expect(visible).toHaveLength(41);
       expect(visible.filter((n) => n.startsWith("swarm_"))).toHaveLength(9);
       expect(visible.filter((n) => n.startsWith("fs_"))).toHaveLength(8);
       expect(
         visible.filter(
           (n) => n.startsWith("session_") && !n.startsWith("session_ui_"),
         ),
-      ).toHaveLength(8);
+      ).toHaveLength(10);
       expect(
         visible.filter(
           (n) =>

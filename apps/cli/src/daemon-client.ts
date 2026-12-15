@@ -23,6 +23,13 @@ import type {
 import type { Association } from "./state.js";
 import type { setSwarmSkill, setSwarmTemplate } from "./swarm.js";
 import type {
+  SessionNoteHistoryParams,
+  SessionNoteHistoryResponse,
+  SessionNoteResponse,
+  SessionNoteSnapshot,
+  SetSessionNoteResult,
+} from "./session-note.js";
+import type {
   AppToolSpec,
   AppViewSpec,
   HeartbeatCliSessionParams,
@@ -1504,7 +1511,7 @@ export class DaemonClient {
 
     inspect: (sessionId: string, options?: DaemonRequestOptions) =>
       this.request<{
-        session: SessionDetail;
+        session: SessionDetail & Partial<SessionNoteSnapshot>;
         tools: AppToolSpec[];
         views: AppViewSpec[];
         run?: RunRecord;
@@ -1514,6 +1521,47 @@ export class DaemonClient {
         undefined,
         options,
       ),
+
+    noteGet: (sessionId: string, options?: DaemonRequestOptions) =>
+      this.request<SessionNoteResponse>(
+        "GET",
+        `/v1/sessions/${encodeURIComponent(sessionId)}/note`,
+        undefined,
+        options,
+      ),
+
+    noteSet: (
+      sessionId: string,
+      params: { note: string | null; expectedNoteVersion: number },
+      options?: DaemonRequestOptions,
+    ) =>
+      this.request<SetSessionNoteResult>(
+        "PUT",
+        `/v1/sessions/${encodeURIComponent(sessionId)}/note`,
+        params,
+        options,
+      ),
+
+    noteHistory: (
+      sessionId: string,
+      params: SessionNoteHistoryParams = {},
+      options?: DaemonRequestOptions,
+    ) => {
+      const qs = new URLSearchParams();
+      if (params.limit !== undefined) qs.set("limit", String(params.limit));
+      if (params.order !== undefined) qs.set("order", params.order);
+      if (params.beforeSeq !== undefined)
+        qs.set("beforeSeq", String(params.beforeSeq));
+      if (params.afterSeq !== undefined)
+        qs.set("afterSeq", String(params.afterSeq));
+      const suffix = qs.size ? `?${qs.toString()}` : "";
+      return this.request<SessionNoteHistoryResponse>(
+        "GET",
+        `/v1/sessions/${encodeURIComponent(sessionId)}/note/history${suffix}`,
+        undefined,
+        options,
+      );
+    },
 
     open: (
       params: {

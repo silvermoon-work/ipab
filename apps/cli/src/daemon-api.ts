@@ -69,6 +69,16 @@ import {
   type ConsoleFsPreviewContext,
 } from "./system-console-fs.js";
 import {
+  EMPTY_SESSION_NOTE_SNAPSHOT,
+  normalizeSessionNote,
+  parseExpectedNoteVersion,
+  type SessionNoteHistoryOrder,
+  type SessionNoteHistoryParams,
+  type SessionNoteHistoryResponse,
+  type SessionNoteResponse,
+  type SetSessionNoteResult,
+} from "./session-note.js";
+import {
   buildPreviewThumbnailUrl,
   BundleCardPreviewCache,
   DAEMON_API_PREVIEW_SCOPE_ID,
@@ -751,7 +761,8 @@ function errorToPayload(cause: unknown): {
           : cause.code === "SESSION_CLOSE_REJECTED" ||
               cause.code === "SESSION_CLOSE_TIMEOUT" ||
               cause.code === "SESSION_EXITED_ABNORMALLY" ||
-              cause.code === "DAEMON_SHUTDOWN_REJECTED"
+              cause.code === "DAEMON_SHUTDOWN_REJECTED" ||
+              cause.code === "SESSION_ID_CONFLICT"
             ? 409
             : 400;
     const extraShutdownFields =
@@ -798,16 +809,23 @@ function errorToPayload(cause: unknown): {
                   cause.code === "PATH_CONFLICT" ||
                   cause.code === "ALIAS_CONFLICT" ||
                   cause.code === "INVALID_AUTHORITY_EPOCH" ||
+                  cause.code === "NOTE_VERSION_CONFLICT" ||
                   cause.code === "SESSION_CLOSE_REJECTED" ||
                   cause.code === "SESSION_CLOSE_TIMEOUT" ||
                   cause.code === "SESSION_EXITED_ABNORMALLY" ||
                   cause.code === "DAEMON_SHUTDOWN_REJECTED"
                 ? 409
-                : cause.code === "HUB_UNAVAILABLE"
-                  ? 503
-                  : cause.code === "UNSUPPORTED_OPERATION"
-                    ? 501
-                    : 400;
+                : cause.code === "NOTE_PERSIST_FAILED"
+                  ? cause.details &&
+                    typeof cause.details === "object" &&
+                    cause.details.busy === true
+                    ? 503
+                    : 500
+                  : cause.code === "HUB_UNAVAILABLE"
+                    ? 503
+                    : cause.code === "UNSUPPORTED_OPERATION"
+                      ? 501
+                      : 400;
     const extraShutdownFields =
       cause.code === "DAEMON_SHUTDOWN_REJECTED" &&
       cause.details &&
@@ -923,6 +941,8 @@ export class DaemonService {
   private readonly activeRuns = new Map<string, ActiveRunSession>();
   private readonly runDraftTargets = new Map<string, OpenDraftTarget>();
   private readonly activeRequests = new Map<AbortController, Promise<void>>();
+  private readonly sessionNoteDeleteMutex = new KeyedMutex();
+  private readonly deletingSessionCounts = new Map<string, number>();
 
   private constructor(
     stateDir: string,
@@ -1100,6 +1120,25 @@ export class DaemonService {
       fsLs: (params, signal) => this.consoleFsLs(params, signal),
       fsStat: (params, signal) => this.consoleFsStat(params, signal),
       fsSearch: (params, signal) => this.consoleFsSearch(params, signal),
+      getSessionNotes: (sessionIds) => this.state.getSessionNotes(sessionIds),
+      getSessionNote: (sessionId) => this.state.getSessionNote(sessionId),
+      setSessionNote: (params) =>
+        this.setSessionNote(
+          params.sessionId,
+          params.note,
+          params.expectedNoteVersion,
+        ),
+      getSessionNoteHistory: (params) =>
+        this.getSessionNoteHistory(params.sessionId, {
+          ...(params.limit !== undefined ? { limit: params.limit } : {}),
+          ...(params.order !== undefined ? { order: params.order } : {}),
+          ...(params.beforeSeq !== undefined
+            ? { beforeSeq: params.beforeSeq }
+            : {}),
+          ...(params.afterSeq !== undefined
+            ? { afterSeq: params.afterSeq }
+            : {}),
+        }),
     });
   }
 
@@ -1633,24 +1672,52 @@ export class DaemonService {
     readonly error: string | null;
   }> {
     const removeLocalRecords = async (): Promise<void> => {
-      if (params.sessionId) {
-        await this.sessionRegistry.removeSession(params.sessionId);
+      const canonicalSessionId = params.sessionId
+        ? (this.sessionRegistry.resolveSessionId(params.sessionId) ??
+          params.sessionId)
+        : null;
+      const canonicalId = canonicalSessionId ?? params.runId;
+      let acquired = false;
+      if (canonicalId) {
+        await this.acquireDeleteTombstone(canonicalId);
+        acquired = true;
       }
-      if (params.runId) {
-        let hasHistory: boolean;
-        try {
-          this.state.run(params.runId);
-          hasHistory = true;
-        } catch {
-          hasHistory = false;
+      try {
+        let removedSession = false;
+        if (canonicalSessionId) {
+          const res =
+            await this.sessionRegistry.removeSession(canonicalSessionId);
+          removedSession = res.removed;
         }
-        if (hasHistory) {
-          const store = await this.getStore();
-          await removeHistory(
-            this.state,
-            [params.runId],
-            storeFactoryFor(store),
-          );
+        let hasHistory = false;
+        if (params.runId) {
+          try {
+            this.state.run(params.runId);
+            hasHistory = true;
+          } catch {
+            hasHistory = false;
+          }
+          if (hasHistory) {
+            const store = await this.getStore();
+            await removeHistory(
+              this.state,
+              [params.runId],
+              storeFactoryFor(store),
+              {
+                shouldDeleteSessionNotes: (rid) =>
+                  this.sessionRegistry.resolveSessionId(rid) === null,
+              },
+            );
+          }
+        }
+        if (removedSession && canonicalSessionId && !hasHistory) {
+          this.state.transaction(() => {
+            this.state.deleteSessionNotes(canonicalSessionId);
+          });
+        }
+      } finally {
+        if (acquired && canonicalId) {
+          await this.releaseDeleteTombstone(canonicalId);
         }
       }
     };
@@ -3138,6 +3205,13 @@ export class DaemonService {
         const id = decodePathSegment(parts[0]!);
         const sub = parts[1];
         if (!id) return null;
+        if (sub === "note") {
+          return {
+            pattern: "/v1/sessions/:id/note",
+            params: { id },
+            handler: () => this.getSessionNote(id),
+          };
+        }
         if (sub === "ui-url") {
           return {
             pattern: "/v1/sessions/:id/ui-url",
@@ -3154,8 +3228,10 @@ export class DaemonService {
                 );
               }
               return {
-                sessionId: id,
-                path: this.sessionRegistry.getSessionBrowserHostPath(id),
+                sessionId: snapshot.sessionId,
+                path: this.sessionRegistry.getSessionBrowserHostPath(
+                  snapshot.sessionId,
+                ),
               };
             },
           };
@@ -3166,6 +3242,50 @@ export class DaemonService {
             params: { id },
             handler: ({ signal }) =>
               this.sessionRegistry.waitForSessionExit(id, signal),
+          };
+        }
+      }
+      if (parts.length === 2 && method === "PUT") {
+        const id = decodePathSegment(parts[0]!);
+        const sub = parts[1];
+        if (!id) return null;
+        if (sub === "note") {
+          return {
+            pattern: "/v1/sessions/:id/note",
+            params: { id },
+            handler: ({ body }) =>
+              this.setSessionNote(id, body.note, body.expectedNoteVersion),
+          };
+        }
+      }
+      if (parts.length === 3 && method === "GET") {
+        const id = decodePathSegment(parts[0]!);
+        const sub = parts[1];
+        const leaf = parts[2];
+        if (!id) return null;
+        if (sub === "note" && leaf === "history") {
+          return {
+            pattern: "/v1/sessions/:id/note/history",
+            params: { id },
+            handler: ({ searchParams }) => {
+              const parseIntQuery = (key: string): number | undefined => {
+                const raw = searchParams.get(key);
+                if (raw === null) return undefined;
+                return raw.trim() === "" ? Number.NaN : Number(raw);
+              };
+              const orderRaw = searchParams.get("order");
+              const limit = parseIntQuery("limit");
+              const beforeSeq = parseIntQuery("beforeSeq");
+              const afterSeq = parseIntQuery("afterSeq");
+              return this.getSessionNoteHistory(id, {
+                ...(orderRaw !== null
+                  ? { order: orderRaw as SessionNoteHistoryOrder }
+                  : {}),
+                ...(limit !== undefined ? { limit } : {}),
+                ...(beforeSeq !== undefined ? { beforeSeq } : {}),
+                ...(afterSeq !== undefined ? { afterSeq } : {}),
+              });
+            },
           };
         }
       }
@@ -3389,8 +3509,10 @@ export class DaemonService {
                 args,
                 { caller: "model" },
               );
+              const canonicalId =
+                this.sessionRegistry.resolveSessionId(id) ?? id;
               return {
-                sessionId: id,
+                sessionId: canonicalId,
                 tool,
                 isError: Boolean(called.result.isError),
                 content: called.result.content,
@@ -4438,11 +4560,171 @@ export class DaemonService {
       nextBefore = last ? String(last.sessionId) : null;
     }
 
+    const notesById = this.state.getSessionNotes(
+      filtered.map((item) => String(item.sessionId)),
+    );
+    const projected = filtered.map((item) => {
+      const sid = String(item.sessionId);
+      const noteSnap = notesById.get(sid) ?? EMPTY_SESSION_NOTE_SNAPSHOT;
+      return {
+        ...item,
+        note: noteSnap.note,
+        noteUpdatedAt: noteSnap.noteUpdatedAt,
+        noteVersion: noteSnap.noteVersion,
+      };
+    });
+
     return {
       sessionStatusVersion: 2,
-      sessions: filtered,
+      sessions: projected,
       nextBefore,
     };
+  }
+
+  resolveCanonicalSessionOrRun(id: string): {
+    readonly canonicalId: string;
+    readonly source: "session" | "active-run" | "history-run";
+  } | null {
+    const trimmed = id.trim();
+    if (!trimmed) return null;
+    const fromRegistry = this.sessionRegistry.resolveSessionId(trimmed);
+    if (fromRegistry) {
+      return { canonicalId: fromRegistry, source: "session" };
+    }
+    if (this.activeRuns.has(trimmed)) {
+      return { canonicalId: trimmed, source: "active-run" };
+    }
+    try {
+      const runId = this.state.resolveRunId(trimmed);
+      return { canonicalId: runId, source: "history-run" };
+    } catch (cause) {
+      if (
+        cause instanceof HostError &&
+        cause.message.startsWith("Ambiguous run ID prefix")
+      ) {
+        throw new HostError(
+          cause.message,
+          2,
+          "AMBIGUOUS_SESSION_ID",
+          "session",
+          { sessionId: trimmed },
+        );
+      }
+      return null;
+    }
+  }
+
+  private isSessionDeleting(canonicalId: string): boolean {
+    return (this.deletingSessionCounts.get(canonicalId) ?? 0) > 0;
+  }
+
+  private async acquireDeleteTombstone(canonicalId: string): Promise<void> {
+    await this.sessionNoteDeleteMutex.run(canonicalId, () => {
+      this.deletingSessionCounts.set(
+        canonicalId,
+        (this.deletingSessionCounts.get(canonicalId) ?? 0) + 1,
+      );
+      return Promise.resolve();
+    });
+  }
+
+  private async releaseDeleteTombstone(canonicalId: string): Promise<void> {
+    await this.sessionNoteDeleteMutex.run(canonicalId, () => {
+      const next = (this.deletingSessionCounts.get(canonicalId) ?? 0) - 1;
+      if (next <= 0) {
+        this.deletingSessionCounts.delete(canonicalId);
+      } else {
+        this.deletingSessionCounts.set(canonicalId, next);
+      }
+      return Promise.resolve();
+    });
+  }
+
+  getSessionNote(id: string): SessionNoteResponse {
+    const resolved = this.resolveCanonicalSessionOrRun(id);
+    if (!resolved || this.isSessionDeleting(resolved.canonicalId)) {
+      throw new HostError(
+        `Session "${id}" not found.`,
+        1,
+        "SESSION_NOT_FOUND",
+        "session",
+        { sessionId: id },
+      );
+    }
+    const snap = this.state.getSessionNote(resolved.canonicalId);
+    return {
+      sessionId: resolved.canonicalId,
+      note: snap.note,
+      noteUpdatedAt: snap.noteUpdatedAt,
+      noteVersion: snap.noteVersion,
+    };
+  }
+
+  async setSessionNote(
+    id: string,
+    rawNote: unknown,
+    rawExpectedNoteVersion: unknown,
+  ): Promise<SetSessionNoteResult> {
+    const initial = this.resolveCanonicalSessionOrRun(id);
+    if (!initial || this.isSessionDeleting(initial.canonicalId)) {
+      throw new HostError(
+        `Session "${id}" not found.`,
+        1,
+        "SESSION_NOT_FOUND",
+        "session",
+        { sessionId: id },
+      );
+    }
+    const normalizedNote = normalizeSessionNote(rawNote);
+    const expectedNoteVersion = parseExpectedNoteVersion(
+      rawExpectedNoteVersion,
+    );
+    const canonicalId = initial.canonicalId;
+    return await this.sessionNoteDeleteMutex.run(canonicalId, () => {
+      if (this.isSessionDeleting(canonicalId)) {
+        throw new HostError(
+          `Session "${id}" not found.`,
+          1,
+          "SESSION_NOT_FOUND",
+          "session",
+          { sessionId: id },
+        );
+      }
+      const latest = this.resolveCanonicalSessionOrRun(canonicalId);
+      if (!latest) {
+        throw new HostError(
+          `Session "${id}" not found.`,
+          1,
+          "SESSION_NOT_FOUND",
+          "session",
+          { sessionId: id },
+        );
+      }
+      return Promise.resolve(
+        this.state.setSessionNote(
+          canonicalId,
+          normalizedNote,
+          expectedNoteVersion,
+        ),
+      );
+    });
+  }
+
+  getSessionNoteHistory(
+    id: string,
+    params: SessionNoteHistoryParams = {},
+  ): SessionNoteHistoryResponse {
+    const resolved = this.resolveCanonicalSessionOrRun(id);
+    if (!resolved || this.isSessionDeleting(resolved.canonicalId)) {
+      throw new HostError(
+        `Session "${id}" not found.`,
+        1,
+        "SESSION_NOT_FOUND",
+        "session",
+        { sessionId: id },
+      );
+    }
+    return this.state.listSessionNoteEvents(resolved.canonicalId, params);
   }
 
   async inspectUnifiedSession(id: string): Promise<{
@@ -4464,21 +4746,46 @@ export class DaemonService {
           run = undefined;
         }
       }
+      const noteSnap = this.state.getSessionNote(detail.sessionId);
       return {
         ...inspected,
+        session: {
+          ...inspected.session,
+          note: noteSnap.note,
+          noteUpdatedAt: noteSnap.noteUpdatedAt,
+          noteVersion: noteSnap.noteVersion,
+        },
         ...(run ? { run } : {}),
       };
     }
     try {
       const runId = this.state.resolveRunId(id);
       const run = this.state.run(runId);
+      const noteSnap = this.state.getSessionNote(runId);
       return {
-        session: this.mapRunRecordToUnifiedSession(run),
+        session: {
+          ...this.mapRunRecordToUnifiedSession(run),
+          note: noteSnap.note,
+          noteUpdatedAt: noteSnap.noteUpdatedAt,
+          noteVersion: noteSnap.noteVersion,
+        },
         tools: [],
         views: [],
         run,
       };
-    } catch {
+    } catch (cause) {
+      if (
+        cause instanceof HostError &&
+        cause.message.startsWith("Ambiguous run ID prefix")
+      ) {
+        throw new HostError(
+          cause.message,
+          2,
+          "AMBIGUOUS_SESSION_ID",
+          "session",
+          { sessionId: id },
+        );
+      }
       throw new HostError(
         `Session "${id}" not found.`,
         1,
@@ -4544,61 +4851,85 @@ export class DaemonService {
     const removedSessions: string[] = [];
     const runIdsToRemove: string[] = [];
     const failed: Array<{ readonly id: string; readonly error: string }> = [];
+    const acquiredTombstones: string[] = [];
 
-    for (const id of targetIds) {
-      const detail = this.sessionRegistry.getSessionDetail(id);
-      if (detail) {
-        try {
-          const res = await this.sessionRegistry.removeSession(
-            detail.sessionId,
-          );
-          if (res.removed) {
-            removedSessions.push(detail.sessionId);
-            if (res.runId) runIdsToRemove.push(res.runId);
-          }
-        } catch (cause) {
-          failed.push({ id, error: message(cause) });
-        }
-        continue;
-      }
-      try {
-        const runId = this.state.resolveRunId(id);
-        runIdsToRemove.push(runId);
-      } catch (cause) {
-        failed.push({ id, error: message(cause) });
-      }
-    }
-
-    let removedRuns: string[] = [];
-    let deletedOutputs: string[] = [];
-    const uniqueRunIds = [...new Set(runIdsToRemove)].filter((runId) => {
+    const hasPersistedRun = (runId: string): boolean => {
       try {
         this.state.run(runId);
         return true;
       } catch {
         return false;
       }
-    });
+    };
 
-    if (uniqueRunIds.length > 0) {
-      const runResult = (await this.handleRunsRemove(
-        { ids: uniqueRunIds, deleteOutput },
-        diagnostic,
-      )) as {
-        removed?: string[];
-        unmountedPaths?: string[];
-        failed?: Array<{ id: string; error: string }>;
-      };
-      removedRuns = runResult.removed ?? [];
-      deletedOutputs = runResult.unmountedPaths ?? [];
-      if (runResult.failed) {
-        for (const item of runResult.failed) {
-          failed.push({ id: item.id, error: item.error });
+    try {
+      for (const id of targetIds) {
+        const detail = this.sessionRegistry.getSessionDetail(id);
+        if (detail) {
+          const canonicalId = detail.sessionId;
+          await this.acquireDeleteTombstone(canonicalId);
+          let keepTombstone = false;
+          try {
+            const res = await this.sessionRegistry.removeSession(canonicalId);
+            if (res.removed) {
+              keepTombstone = true;
+              acquiredTombstones.push(canonicalId);
+              removedSessions.push(canonicalId);
+              if (res.runId && hasPersistedRun(res.runId)) {
+                runIdsToRemove.push(res.runId);
+              } else {
+                this.state.transaction(() => {
+                  this.state.deleteSessionNotes(canonicalId);
+                });
+              }
+            }
+          } catch (cause) {
+            failed.push({ id, error: message(cause) });
+          } finally {
+            if (!keepTombstone) {
+              await this.releaseDeleteTombstone(canonicalId);
+            }
+          }
+          continue;
+        }
+        try {
+          const runId = this.state.resolveRunId(id);
+          await this.acquireDeleteTombstone(runId);
+          acquiredTombstones.push(runId);
+          runIdsToRemove.push(runId);
+        } catch (cause) {
+          failed.push({ id, error: message(cause) });
         }
       }
-    }
 
-    return { removedSessions, removedRuns, deletedOutputs, failed };
+      let removedRuns: string[] = [];
+      let deletedOutputs: string[] = [];
+      const uniqueRunIds = [...new Set(runIdsToRemove)].filter(hasPersistedRun);
+
+      if (uniqueRunIds.length > 0) {
+        const runResult = (await this.handleRunsRemove(
+          { ids: uniqueRunIds, deleteOutput },
+          diagnostic,
+        )) as {
+          removed?: string[];
+          unmountedPaths?: string[];
+          failed?: Array<{ id: string; error: string }>;
+        };
+        removedRuns = runResult.removed ?? [];
+        deletedOutputs = runResult.unmountedPaths ?? [];
+        if (runResult.failed) {
+          for (const item of runResult.failed) {
+            failed.push({ id: item.id, error: item.error });
+          }
+        }
+      }
+
+      return { removedSessions, removedRuns, deletedOutputs, failed };
+    } finally {
+      for (const id of acquiredTombstones) {
+        await this.releaseDeleteTombstone(id);
+      }
+    }
   }
 
   // ---- Swarm domain handlers ----
@@ -6653,6 +6984,12 @@ export class DaemonService {
               this.systemConsole.closePreview(consoleGrant, request, reqSignal),
             closeCommit: (request: unknown, reqSignal: AbortSignal) =>
               this.systemConsole.closeCommit(consoleGrant, request, reqSignal),
+            setSessionNote: (request: unknown, reqSignal: AbortSignal) =>
+              this.systemConsole.setSessionNote(
+                consoleGrant,
+                request,
+                reqSignal,
+              ),
             embedOpen: (request: unknown, reqSignal: AbortSignal) => {
               reqSignal.throwIfAborted();
               this.systemConsole.assertEmbedAuthorized(consoleGrant);
@@ -7672,11 +8009,29 @@ export class DaemonService {
       return { ids, mountablePaths };
     }
     const store = await this.getStore();
-    const removedResult = await removeHistory(
-      this.state,
-      ids,
-      storeFactoryFor(store),
-    );
+    const localTombstones: string[] = [];
+    let removedResult: Awaited<ReturnType<typeof removeHistory>>;
+    try {
+      for (const id of ids) {
+        if (this.sessionRegistry.resolveSessionId(id) === null) {
+          await this.acquireDeleteTombstone(id);
+          localTombstones.push(id);
+        }
+      }
+      removedResult = await removeHistory(
+        this.state,
+        ids,
+        storeFactoryFor(store),
+        {
+          shouldDeleteSessionNotes: (rid) =>
+            this.sessionRegistry.resolveSessionId(rid) === null,
+        },
+      );
+    } finally {
+      for (const id of localTombstones) {
+        await this.releaseDeleteTombstone(id);
+      }
+    }
     const unmountedPaths: string[] = [];
     const skippedMountPaths: Array<{
       path: string;
@@ -9282,6 +9637,25 @@ export class DaemonService {
           ...(detail.run !== undefined ? { run: detail.run } : {}),
         };
       },
+
+      sessionNoteSet: (params) =>
+        this.setSessionNote(
+          params.sessionId,
+          params.note,
+          params.expectedNoteVersion,
+        ),
+
+      sessionNoteHistory: (params) =>
+        this.getSessionNoteHistory(params.sessionId, {
+          ...(params.limit !== undefined ? { limit: params.limit } : {}),
+          ...(params.order !== undefined ? { order: params.order } : {}),
+          ...(params.beforeSeq !== undefined
+            ? { beforeSeq: params.beforeSeq }
+            : {}),
+          ...(params.afterSeq !== undefined
+            ? { afterSeq: params.afterSeq }
+            : {}),
+        }),
 
       // ---- 4. Profile ----
       profileGet: async () => {

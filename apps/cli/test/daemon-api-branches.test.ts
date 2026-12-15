@@ -471,7 +471,7 @@ describe("daemon-api /v1/sessions/* HTTP routes", { tags: ["unit"] }, () => {
     expect(trailingEmpty.json.code).toBe("ROUTE_UNHANDLED");
 
     const sample = await content(env.store, { s: 1 });
-    const sessionId = `cli-sess-${randomUUID().slice(0, 8)}`;
+    const sessionId = randomUUID();
     const regFull = await reqJson(
       env.baseUrl,
       "POST",
@@ -479,7 +479,7 @@ describe("daemon-api /v1/sessions/* HTTP routes", { tags: ["unit"] }, () => {
       {
         mode: "exec",
         sessionId,
-        runId: "run-1",
+        runId: sessionId,
         webUrl: "http://127.0.0.1:9992/",
         target: "ipab://local/doc",
         bundleCid: sample.root,

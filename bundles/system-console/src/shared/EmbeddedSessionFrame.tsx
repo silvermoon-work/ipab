@@ -67,6 +67,7 @@ export interface EmbeddedSessionFrameProps {
   readonly onOpenExternal?: (webUrl: string) => void;
   readonly onBrowseInnerFiles?: () => void;
   readonly onViewLogs?: () => void;
+  readonly fallbackWebUrl?: string | null;
   readonly testId?: string;
 }
 
@@ -174,6 +175,7 @@ export function EmbeddedSessionFrame({
   onOpenExternal,
   onBrowseInnerFiles,
   onViewLogs,
+  fallbackWebUrl,
   testId = "embedded-session-frame",
 }: EmbeddedSessionFrameProps) {
   const requestKey = useMemo(() => buildRequestKey(request), [request]);
@@ -469,8 +471,10 @@ export function EmbeddedSessionFrame({
     ) {
       return safeLoopbackHref(frameState.reason.webUrl);
     }
-    return getHandleWebUrl(activeHandle);
-  }, [frameState, activeHandle]);
+    return (
+      getHandleWebUrl(activeHandle) ?? safeLoopbackHref(fallbackWebUrl ?? null)
+    );
+  }, [frameState, activeHandle, fallbackWebUrl]);
 
   const handleRetry = useCallback(() => {
     setRetryCount((prev) => prev + 1);
@@ -828,6 +832,23 @@ export function EmbeddedSessionFrame({
               </button>
             </div>
           )}
+        </div>
+      );
+    }
+
+    if (code === "EMBED_SELF_APP_FORBIDDEN") {
+      return (
+        <div
+          className="embed-degraded-card"
+          role="status"
+          data-testid="embed-error-EMBED_SELF_APP_FORBIDDEN"
+        >
+          <div className="embed-card-head">
+            <AlertTriangle size={16} aria-hidden="true" />
+            <strong>无法嵌套打开</strong>
+          </div>
+          <p className="embed-card-text">不支持在控制台内嵌套打开控制台。</p>
+          {safeWebUrl && renderWebUiActions(false)}
         </div>
       );
     }

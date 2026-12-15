@@ -5,14 +5,15 @@ import type {
   EmbedSessionSnapshot,
   EmbedTheme,
 } from "@ipab/mcp-apps-sdk/view";
-import type {
-  CloseOperationResponse,
-  ConsoleCloseAction,
-  ConsoleEmbedClientPort,
-  RunEntry,
-  RunScope,
-  RunsResponse,
-  SessionDetailResponse,
+import {
+  isConsoleSession,
+  type CloseOperationResponse,
+  type ConsoleCloseAction,
+  type ConsoleEmbedClientPort,
+  type RunEntry,
+  type RunScope,
+  type RunsResponse,
+  type SessionDetailResponse,
 } from "./model.js";
 import { SessionInspector } from "./SessionInspector.js";
 import {
@@ -199,8 +200,11 @@ export function SessionsView({
       : null;
   const canEmbedSelected = Boolean(
     embedClient &&
+    selectedEntry &&
     matchedDetailSession &&
     !matchedDetailSession.isSelf &&
+    !isConsoleSession(selectedEntry) &&
+    !isConsoleSession(matchedDetailSession) &&
     (matchedDetailSession.status === "active" ||
       matchedDetailSession.status === "detached"),
   );

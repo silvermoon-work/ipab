@@ -27,6 +27,7 @@ import { ConsoleApp } from "../src/shared/ConsoleApp.js";
 import { EmbeddedSessionFrame } from "../src/shared/EmbeddedSessionFrame.js";
 import { FileInspector } from "../src/shared/FileInspector.js";
 import {
+  CONSOLE_VIEW_URI,
   ConsoleToolError,
   type ConsoleClientPort,
   type ConsoleEmbedClientPort,
@@ -1309,6 +1310,106 @@ describe(
         });
         expect(embedDetach).toHaveBeenCalledWith({ embedId: "emb_open_1" });
         expect(client.closePreview).not.toHaveBeenCalled();
+      } finally {
+        await act(async () => {
+          root.unmount();
+          await flush();
+        });
+        container.remove();
+      }
+    });
+
+    it("does not auto-embed another active @ipab/system-console session (matched by viewUri or appTitle)", async () => {
+      const embedOpen = vi.fn(() => Promise.resolve(makeMcpHandle()));
+      const detailsById: Record<string, SessionDetailResponse> = {
+        "s-console-uri": makeSessionDetail("s-console-uri", {
+          mode: "exec",
+          isSelf: false,
+          viewUri: CONSOLE_VIEW_URI,
+          supportsOpenSave: false,
+        }),
+        "s-console-title": makeSessionDetail("s-console-title", {
+          mode: "exec",
+          isSelf: false,
+          viewUri: null,
+          supportsOpenSave: false,
+        }),
+      };
+
+      const client = makeBaseClient({
+        runs: vi.fn(() =>
+          Promise.resolve({
+            snapshotVersion: 1,
+            sampledAt: "2026-12-14T01:00:00.000Z",
+            scope: "active" as const,
+            items: [
+              makeRunEntry("s-console-uri", {
+                viewUri: CONSOLE_VIEW_URI,
+                appTitle: "Other Console Instance",
+              }),
+              makeRunEntry("s-console-title", {
+                viewUri: null,
+                appTitle: "@ipab/system-console",
+              }),
+            ],
+            nextCursor: null,
+          }),
+        ),
+        session: vi.fn<ConsoleClientPort["session"]>((id) =>
+          Promise.resolve(detailsById[id]!),
+        ),
+        embedOpen,
+        embedDetach: vi.fn((req: EmbedDetachRequest) =>
+          Promise.resolve({
+            embedId: req.embedId,
+            childSessionId: "s-console-uri",
+            outcome: { kind: "detached" as const },
+          }),
+        ),
+        embedRpc: vi.fn((req: EmbedRpcRequest) =>
+          Promise.resolve({
+            embedId: req.embedId,
+            payload: {
+              jsonrpc: "2.0" as const,
+              id: req.payload.id ?? 1,
+              result: { ok: true },
+            },
+          }),
+        ),
+        embedEvents: vi.fn(() => new Promise<EmbedEventsResponse>(() => {})),
+      });
+
+      const container = document.createElement("div");
+      document.body.appendChild(container);
+      const root = createRoot(container);
+
+      try {
+        await act(async () => {
+          root.render(
+            createElement(ConsoleApp, {
+              initial: makeBootstrap("runs"),
+              client,
+              theme: "light",
+            }),
+          );
+          await flush();
+        });
+
+        for (const sessionId of ["s-console-uri", "s-console-title"]) {
+          const btn = container.querySelector<HTMLButtonElement>(
+            `[data-session-key="run:${sessionId}"]`,
+          );
+          expect(btn).toBeTruthy();
+          await act(async () => {
+            btn!.click();
+            await flush();
+          });
+          expect(
+            container.querySelector('[data-testid="session-embed-frame"]'),
+          ).toBeNull();
+        }
+
+        expect(embedOpen).not.toHaveBeenCalled();
       } finally {
         await act(async () => {
           root.unmount();
@@ -2939,6 +3040,93 @@ describe(
           await flush();
         });
         expect(onViewLogs).toHaveBeenCalledTimes(3);
+      } finally {
+        await act(async () => {
+          root.unmount();
+          await flush();
+        });
+        container.remove();
+      }
+    });
+
+    it("renders neutral degraded card for EMBED_SELF_APP_FORBIDDEN without retry button", async () => {
+      const container = document.createElement("div");
+      document.body.appendChild(container);
+      const root = createRoot(container);
+
+      try {
+        // Without fallbackWebUrl: neutral card, no error card, no retry or external buttons
+        await act(async () => {
+          root.render(
+            createElement(EmbeddedSessionFrame, {
+              key: "self-forbidden-no-url",
+              request: { kind: "session", sessionId: "s-console-other" },
+              client: makeStandaloneEmbedClient({
+                embedOpen: vi.fn(() =>
+                  Promise.reject(
+                    makeTaggedEmbedError(
+                      "EMBED_SELF_APP_FORBIDDEN",
+                      "Cannot embed system console inside system console",
+                    ),
+                  ),
+                ),
+              }),
+            }),
+          );
+          await flush();
+        });
+
+        const cardNoUrl = container.querySelector(
+          '[data-testid="embed-error-EMBED_SELF_APP_FORBIDDEN"]',
+        )!;
+        expect(cardNoUrl).toBeTruthy();
+        expect(cardNoUrl.className).toContain("embed-degraded-card");
+        expect(cardNoUrl.getAttribute("role")).toBe("status");
+        expect(container.querySelector(".embed-error-card")).toBeNull();
+        expect(cardNoUrl.textContent).toContain("无法嵌套打开");
+        expect(cardNoUrl.textContent).toContain(
+          "不支持在控制台内嵌套打开控制台。",
+        );
+        expect(cardNoUrl.textContent).not.toContain("重试嵌入");
+        expect(cardNoUrl.querySelectorAll("button, a").length).toBe(0);
+
+        // With fallbackWebUrl: provides external open link + copy link, still no retry button
+        await act(async () => {
+          root.render(
+            createElement(EmbeddedSessionFrame, {
+              key: "self-forbidden-with-url",
+              request: { kind: "session", sessionId: "s-console-other" },
+              fallbackWebUrl:
+                "http://127.0.0.1:41234/ui/sessions/s-console-other",
+              client: makeStandaloneEmbedClient({
+                embedOpen: vi.fn(() =>
+                  Promise.reject(
+                    makeTaggedEmbedError(
+                      "EMBED_SELF_APP_FORBIDDEN",
+                      "Cannot embed system console inside system console",
+                    ),
+                  ),
+                ),
+              }),
+            }),
+          );
+          await flush();
+        });
+
+        const cardWithUrl = container.querySelector(
+          '[data-testid="embed-error-EMBED_SELF_APP_FORBIDDEN"]',
+        )!;
+        expect(cardWithUrl).toBeTruthy();
+        expect(cardWithUrl.className).toContain("embed-degraded-card");
+        expect(cardWithUrl.getAttribute("role")).toBe("status");
+        expect(cardWithUrl.textContent).toContain(
+          "不支持在控制台内嵌套打开控制台。",
+        );
+        expect(cardWithUrl.textContent).not.toContain("重试嵌入");
+        const externalLink = cardWithUrl.querySelector<HTMLAnchorElement>("a");
+        expect(externalLink?.href).toBe(
+          "http://127.0.0.1:41234/ui/sessions/s-console-other",
+        );
       } finally {
         await act(async () => {
           root.unmount();

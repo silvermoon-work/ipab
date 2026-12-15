@@ -13,6 +13,7 @@ import type {
 } from "@ipab/mcp-apps-sdk/view";
 import {
   formatCidContentLink,
+  isConsoleSession,
   shortCid,
   type CloseOperationResponse,
   type ConsoleCloseAction,
@@ -188,6 +189,8 @@ export function SessionInspector({
     embedClient &&
     session &&
     !session.isSelf &&
+    !isConsoleSession(effectiveEntry) &&
+    !isConsoleSession(session) &&
     (session.status === "active" || session.status === "detached"),
   );
 

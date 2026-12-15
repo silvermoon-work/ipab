@@ -2,3 +2,7 @@
 {"alias":"session-run-id-and-notes","at":"2026-12-15T01:14:10.049Z","type":"setAlias"}
 {"at":"2026-12-15T01:18:24.600Z","object":"requirements","revision":"014a6d987325033805ee93c37feb0550dd5a2f1f","type":"submit","upstream":null}
 {"at":"2026-12-15T01:29:56.406Z","object":"requirements","revision":"7d977fa58ad1caefcc565077a4826db10d916622","type":"submit","upstream":null}
+{"at":"2026-12-15T01:43:14.261Z","authority":"user","object":"requirements","revision":"7d977fa58ad1caefcc565077a4826db10d916622","type":"accept","upstream":null}
+{"at":"2026-12-15T01:44:12.915Z","mode":"delegated","object":"research-scope","type":"setCheckpointAcceptance"}
+{"at":"2026-12-15T01:44:12.916Z","mode":"delegated","object":"technical-spec","type":"setCheckpointAcceptance"}
+{"at":"2026-12-15T01:44:12.917Z","mode":"delegated","object":"test-scope","type":"setCheckpointAcceptance"}

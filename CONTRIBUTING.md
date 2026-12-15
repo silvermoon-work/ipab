@@ -31,6 +31,8 @@ pnpm check
 权威 sessionId／revision。经确认，协商退出 Session 同时纳入本轮，
 覆盖 App SDK 协议、MCP/Open/Web App SDK 的协商处理，以及 CLI/Console 的
 关闭与显式强制终止入口；不再延期至下一版 CLI RC。
+`ipab session close` 不再接受 `--save`／`--discard`；需要保存时先调用 App
+自身的保存工具，再发起协商关闭。
 Store、Hub Protocol 与 Hub 复用已发布版本。
 
 候选后续经确认纳入 main `a2d49d96a68c28a0932b1a23fbbe474770986913`

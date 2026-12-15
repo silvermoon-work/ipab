@@ -1,9 +1,0 @@
-{
-  "extends": "./tsconfig.json",
-  "compilerOptions": {
-    "noEmit": false,
-    "outDir": "dist/lib",
-    "rootDir": "src"
-  },
-  "include": ["src/**/*.ts"]
-}

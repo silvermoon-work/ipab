@@ -1,1 +1,0 @@
-This unrelated file must survive note checkpoints and finish unchanged.

@@ -1,5 +1,9 @@
 import { describe, expect, it } from "vitest";
-import { builtinContent, loadBuiltinApps } from "../src/builtins.js";
+import {
+  builtinContent,
+  loadBuiltinApps,
+  resolveReservedBuiltinApp,
+} from "../src/builtins.js";
 import { appSchemaCid } from "../src/app-definition.js";
 import { State } from "../src/state.js";
 import { fixture, importFiles } from "./helpers.js";
@@ -17,8 +21,14 @@ describe("packaged built-in Apps", { tags: ["unit"] }, () => {
   it("uses the immutable State Registry before the local default, and never hides a corrupt Registry", async () => {
     const work = await fixture();
     const builtins = await builtinContent();
+    const consoleApp = builtins.apps.find((entry) => entry.name === "console")!;
+    const schema = (await encodeSchema(swarmRootType)).cid.toString();
+    const builtinsWithDefault = {
+      ...builtins,
+      defaults: new Map([[schema, consoleApp.cid]]),
+    };
     const state = new State(work.stateDir, builtins.apps);
-    const host = new ExplorerHost(state, work.store, builtins, {});
+    const host = new ExplorerHost(state, work.store, builtinsWithDefault, {});
     const signal = new AbortController().signal;
     try {
       const root = await importFiles(work.store, {
@@ -37,8 +47,7 @@ describe("packaged built-in Apps", { tags: ["unit"] }, () => {
           skillPath: "skills",
         }),
       });
-      const schema = (await encodeSchema(swarmRootType)).cid.toString();
-      const app = builtins.defaults.get(schema)!;
+      const app = builtinsWithDefault.defaults.get(schema)!;
       expect(
         await host.handle({ operation: "association", cid: root }, signal),
       ).toEqual({ inputSchema: schema, appCid: app, custom: false });
@@ -122,17 +131,19 @@ describe("packaged built-in Apps", { tags: ["unit"] }, () => {
       await work.cleanup();
     }
   });
-  it("loads the self-contained App and exact type defaults without runtime template or Skill pins", async () => {
+  it("loads the reserved console App without runtime template or Skill pins", async () => {
     const builtins = await builtinContent();
-    const app = builtins.apps.find((entry) => entry.name === "swarm-explorer")!;
+    expect(builtins.apps).toHaveLength(1);
+    const app = builtins.apps.find((entry) => entry.name === "console")!;
     expect(app).toMatchObject({
-      name: "swarm-explorer",
-      uri: "builtin://swarm-explorer",
+      name: "console",
+      uri: "builtin://console",
       schemaCid: appSchemaCid.toString(),
+      reserved: true,
     });
-    expect(builtins.defaults.size).toBe(4);
-    expect([...builtins.defaults.values()]).toEqual(
-      Array<string>(4).fill(app.cid),
+    expect(builtins.reservedAppNames.has("console")).toBe(true);
+    expect(resolveReservedBuiltinApp("builtin://console", builtins)).toBe(
+      app.cid,
     );
     expect(builtins.blocks.has(app.cid)).toBe(true);
     expect(
@@ -148,17 +159,14 @@ describe("packaged built-in Apps", { tags: ["unit"] }, () => {
     }
   });
   it("rejects a missing package and duplicate or unsafe declarations rather than dropping the built-in", async () => {
-    const url = new URL(
-      "../dist/builtins/app.swarm-explorer.car",
-      import.meta.url,
-    );
+    const url = new URL("../dist/builtins/app.console.car", import.meta.url);
     await expect(loadBuiltinApps([{ name: "../escape", url }])).rejects.toThrow(
       "Invalid",
     );
     await expect(
       loadBuiltinApps([
-        { name: "explorer", url },
-        { name: "explorer", url },
+        { name: "console", url },
+        { name: "console", url },
       ]),
     ).rejects.toThrow("duplicate");
     await expect(

@@ -6,21 +6,17 @@
       "inputs": [
         "$TURBO_DEFAULT$",
         "!test/**",
+        "builtins.lock.json",
         "$TURBO_ROOT$/templates/node/**",
         "$TURBO_ROOT$/templates/web-app/**",
         "$TURBO_ROOT$/templates/mcp-app/**",
-        "$TURBO_ROOT$/templates/open-app/**",
-        "$TURBO_ROOT$/skills/ipab/**",
-        "$TURBO_ROOT$/bundles/swarm-explorer/**",
-        "!$TURBO_ROOT$/bundles/swarm-explorer/dist/**",
-        "!$TURBO_ROOT$/bundles/swarm-explorer/node_modules/**",
-        "!$TURBO_ROOT$/bundles/swarm-explorer/coverage/**",
-        "!$TURBO_ROOT$/bundles/swarm-explorer/.turbo/**",
-        "$TURBO_ROOT$/bundles/system-console/**",
-        "!$TURBO_ROOT$/bundles/system-console/dist/**",
-        "!$TURBO_ROOT$/bundles/system-console/node_modules/**",
-        "!$TURBO_ROOT$/bundles/system-console/coverage/**",
-        "!$TURBO_ROOT$/bundles/system-console/.turbo/**"
+        "$TURBO_ROOT$/templates/open-app/**"
+      ],
+      "env": [
+        "IPAB_BUILTIN_BASE_URL",
+        "IPAB_BUILTIN_URLS",
+        "IPAB_BUILTIN_CACHE_DIR",
+        "IPAB_BUILTIN_LOCAL_OVERRIDES"
       ]
     },
     "test": {

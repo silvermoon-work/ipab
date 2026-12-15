@@ -152,10 +152,7 @@ for (const name of names) {
             dataDir: join(stateDir, "blocks"),
           }),
         );
-        for (const builtinUri of [
-          "builtin://swarm-explorer",
-          "builtin://console",
-        ]) {
+        for (const builtinUri of ["builtin://console"]) {
           const inspected = spawnSync(
             process.execPath,
             [

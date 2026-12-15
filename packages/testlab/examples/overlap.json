@@ -1,7 +1,0 @@
-{
-  "clients": ["a", "b", "c"],
-  "networks": {
-    "lan-a": { "clients": ["a", "b"] },
-    "overlay": { "clients": ["b", "c"] }
-  }
-}

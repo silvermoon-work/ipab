@@ -53,7 +53,7 @@ jobs:
       fail-fast: false
       matrix:
         name: [default, Node.js 22.20.0, Node.js 24.11.1]
-        suite: [static, cli, workspace, testlab]
+        suite: [static, cli, workspace]
         include:
           - name: default
             node-version-file: .node-version
@@ -75,6 +75,11 @@ jobs:
         with:
           cache: true
       - run: pnpm install --frozen-lockfile
+      - name: Cache built-in CAR artifacts
+        uses: actions/cache@v6
+        with:
+          path: .cache/builtins
+          key: builtins-${{ hashFiles('apps/cli/builtins.lock.json') }}
       - name: Restore build-only Turbo cache
         id: build-cache
         uses: actions/cache/restore@v6
@@ -97,13 +102,6 @@ jobs:
         with:
           path: .turbo/release-build-cache
           key: ${{ steps.build-cache.outputs.cache-primary-key }}
-      - name: Prepare the offline Docker laboratory
-        if: matrix.suite == 'testlab'
-        # Docker tests never prepare images implicitly or skip missing prerequisites.
-        # Image preparation is the explicit online phase before offline scenarios.
-        run: |
-          pnpm exec turbo run build --filter=@ipab/testlab
-          node packages/testlab/dist/bin.js prepare
       - name: Lint workspace
         if: matrix.suite == 'static'
         run: |
@@ -122,10 +120,7 @@ jobs:
               VITEST_MAX_WORKERS=4 pnpm exec turbo run test-coverage --filter=@ipab/cli --concurrency=1
               ;;
             workspace)
-              pnpm exec turbo run test-coverage --filter='!@ipab/cli' --filter='!@ipab/testlab' --concurrency=2
-              ;;
-            testlab)
-              pnpm exec turbo run test-coverage --filter=@ipab/testlab --concurrency=1
+              pnpm exec turbo run test-coverage --filter='!@ipab/cli' --concurrency=2
               ;;
             *)
               echo "::error::Unknown release validation suite: $VALIDATION_SUITE"

@@ -1997,7 +1997,7 @@ describe(
             "binding",
             "set",
             "builtin://schema/node-app.v1",
-            "builtin://swarm-explorer",
+            "builtin://console",
           ]);
           expect(bindSetConflict.code).toBe(1);
           const bindBuiltinResolved = await cli(harness.stateDir, [

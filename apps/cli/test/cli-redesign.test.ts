@@ -29,7 +29,7 @@ import { serveDaemon, stopDaemon } from "../src/daemon.js";
 import { accountIdentity } from "../src/identity.js";
 import { isProcessAlive, killProcessTree } from "../src/process-kill.js";
 import { State } from "../src/state.js";
-import { seedSkillSource } from "../src/skill-source.js";
+import { bundledSkillSource, seedSkillSource } from "../src/skill-source.js";
 import { startHarness } from "./daemon-mcp-harness.js";
 import {
   cli,
@@ -354,14 +354,11 @@ describe(
       expect(seed.cid).toBeTruthy();
       expect(seed.blocks.size).toBeGreaterThan(0);
 
-      const skillMd = await readFile(
-        join("..", "..", "skills", "ipab", "SKILL.md"),
-        "utf8",
-      );
-      const usageMd = await readFile(
-        join("..", "..", "skills", "ipab", "references", "USAGE.md"),
-        "utf8",
-      );
+      const bundled = await bundledSkillSource();
+      expect(bundled.cid).toBe(seed.cid);
+      const decoder = new TextDecoder("utf-8", { fatal: true });
+      const skillMd = decoder.decode(bundled.files.get("SKILL.md"));
+      const usageMd = decoder.decode(bundled.files.get("references/USAGE.md"));
       const combined = `${skillMd}\n${usageMd}`;
       for (const forbidden of [
         "ipab history ",

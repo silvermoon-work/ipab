@@ -252,7 +252,7 @@ function makeMockHost(
         },
       }),
     builtinSummary: () => ({
-      names: ["swarm-explorer", "system-console"],
+      names: ["console"],
       totalBlockBytes: 4096,
     }),
     queryDiagnostics: () => ({

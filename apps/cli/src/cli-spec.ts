@@ -442,7 +442,7 @@ export const COMMAND_SPECS: Readonly<Record<string, CommandSpec>> = {
     ],
     examples: [
       "ipab open ipab://local/docs/spec.bundle",
-      "ipab open ./demo.car --app builtin://swarm-explorer --no-open",
+      "ipab open ./demo.car --app ./viewer.car --no-open",
       "ipab --swarm team open /reports/q4 --wait",
     ],
   },
@@ -471,7 +471,7 @@ export const COMMAND_SPECS: Readonly<Record<string, CommandSpec>> = {
     ],
     examples: [
       "ipab exec builtin://console",
-      "ipab exec --no-open --wait builtin://swarm-explorer --help",
+      "ipab exec --no-open --wait builtin://console --help",
       "ipab --json exec --no-open ./my-app.car --flag-for-app value",
     ],
     notes: [
@@ -1483,7 +1483,7 @@ export function renderHelp(path = ""): string {
       "  -h, --help             Show help for ipab or a command",
       "  --version              Show CLI version",
       "",
-      "Built-in URIs: builtin://console, builtin://swarm-explorer, builtin://schema/node-app.v1, builtin://schema/project-template.v1",
+      "Built-in URIs: builtin://console, builtin://schema/node-app.v1, builtin://schema/project-template.v1",
       "Run 'ipab COMMAND --help' for command details.",
       footer,
     ].join("\n");

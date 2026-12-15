@@ -65,9 +65,9 @@ verbatim):
   - `daemon start|stop|restart|run|status` (bare `ipab daemon` prints help; open
     the System Console with `ipab exec builtin://console`)
 
-Built-in URIs use `builtin://<app>` (`builtin://console`,
-`builtin://swarm-explorer`) and `builtin://schema/<name>`
-(`builtin://schema/node-app.v1`, `builtin://schema/project-template.v1`).
+Built-in URIs use `builtin://<app>` (`builtin://console`) and
+`builtin://schema/<name>` (`builtin://schema/node-app.v1`,
+`builtin://schema/project-template.v1`).
 
 ## Explicit Bundle results
 

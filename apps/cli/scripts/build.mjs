@@ -1,15 +1,7 @@
-import {
-  chmodSync,
-  cpSync,
-  mkdirSync,
-  mkdtempSync,
-  readFileSync,
-  rmSync,
-  statSync,
-} from "node:fs";
+import { chmodSync, readFileSync, statSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { spawnSync } from "node:child_process";
-import { dirname, join } from "node:path";
+import { syncLockedBuiltins } from "./lib/builtins-lock.mjs";
 
 const compilation = spawnSync(
   process.execPath,
@@ -86,42 +78,64 @@ if (process.exitCode === 0) {
       parameters: templateCheckParameters[selector],
     });
   }
-  const skill = await buildBundle(
-    fileURLToPath(new URL("../../../skills/ipab/", import.meta.url)),
-    {
-      output: fileURLToPath(
-        new URL("../dist/builtins/skill.ipab.car", import.meta.url),
-      ),
-      replace: true,
-    },
+  const repoRoot = fileURLToPath(new URL("../../..", import.meta.url));
+  const builtinsDir = fileURLToPath(
+    new URL("../dist/builtins", import.meta.url),
   );
-  const { seedSkillSource } = await import("../dist/skill-source.js");
-  if ((await seedSkillSource()).cid !== skill.cid)
-    throw new Error("IPAB Skill seed CID does not match.");
-  const { builtinApps } = await import("../dist/builtin-apps.js");
-  const { buildApp } = await import("../dist/app-authoring.js");
-  const { loadBuiltinApps } = await import("../dist/builtins.js");
-  const appStageDir = mkdtempSync(
-    join(fileURLToPath(new URL("../dist", import.meta.url)), ".builtin-apps-"),
+  const lockPath = fileURLToPath(
+    new URL("../builtins.lock.json", import.meta.url),
   );
-  const appEntries = [];
-  try {
-    for (const { name, directory } of builtinApps) {
-      const source = fileURLToPath(
-        new URL(`../../../${directory}/`, import.meta.url),
-      );
-      const stagedCar = join(appStageDir, `app.${name}.car`);
-      await buildApp(source, { output: stagedCar, replace: true });
-      const url = new URL(`../dist/builtins/app.${name}.car`, import.meta.url);
-      const target = fileURLToPath(url);
-      mkdirSync(dirname(target), { recursive: true });
-      cpSync(stagedCar, target, { force: true });
-      appEntries.push({ name, url });
-    }
-  } finally {
-    rmSync(appStageDir, { recursive: true, force: true });
+  const { results } = await syncLockedBuiltins({
+    lockPath,
+    destDir: builtinsDir,
+    repoRoot,
+  });
+
+  const skillResult = results.get("skill-ipab");
+  if (!skillResult) {
+    throw new Error(
+      'Builtins lockfile is missing required "skill-ipab" artifact.',
+    );
   }
-  await loadBuiltinApps(appEntries);
+  const { seedSkillSource } = await import("../dist/skill-source.js");
+  const seededSkill = await seedSkillSource();
+  if (
+    !skillResult.localOverride &&
+    seededSkill.cid !== skillResult.artifact.cid
+  ) {
+    throw new Error(
+      `IPAB Skill seed CID mismatch: expected ${skillResult.artifact.cid}, got ${seededSkill.cid}.`,
+    );
+  }
+
+  const { builtinApps } = await import("../dist/builtin-apps.js");
+  const { loadBuiltinApps } = await import("../dist/builtins.js");
+  const appEntries = builtinApps.map(({ name, reserved }) => {
+    const locked = results.get(name);
+    if (!locked || locked.artifact.kind !== "app") {
+      throw new Error(
+        `Builtins lockfile is missing required app artifact "${name}".`,
+      );
+    }
+    return {
+      name,
+      ...(reserved ? { reserved } : {}),
+      url: new URL(
+        `../dist/builtins/${locked.artifact.target}`,
+        import.meta.url,
+      ),
+    };
+  });
+  const loadedApps = await loadBuiltinApps(appEntries);
+  for (const { name } of builtinApps) {
+    const locked = results.get(name);
+    const actualCid = loadedApps.appCids.get(name);
+    if (!locked.localOverride && actualCid !== locked.artifact.cid) {
+      throw new Error(
+        `Built-in app "${name}" CID mismatch: expected ${locked.artifact.cid}, got ${actualCid}.`,
+      );
+    }
+  }
   if (process.platform !== "win32") {
     const entry = fileURLToPath(new URL("../dist/main.js", import.meta.url));
     chmodSync(entry, statSync(entry).mode | 0o111);

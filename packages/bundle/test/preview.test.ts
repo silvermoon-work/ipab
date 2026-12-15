@@ -249,10 +249,7 @@ describe(
 
       // Built-in repo samples remain readable and have preview: null
       const repoRoot = fileURLToPath(new URL("../../..", import.meta.url));
-      for (const sample of [
-        "bundles/open-note/content",
-        "bundles/open-note/content-v2",
-      ]) {
+      for (const sample of ["templates/node", "templates/open-app"]) {
         const files = await readDirectoryFiles(join(repoRoot, sample));
         const sampleTree = await buildTree(files);
         const bundle = await openBundle(sampleTree.root, sampleTree);

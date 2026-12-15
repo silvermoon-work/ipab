@@ -41,10 +41,6 @@
     "lint-package": {
       "outputs": []
     },
-    "@ipab/app-sdk#lint-package": {
-      "dependsOn": ["build"],
-      "outputs": []
-    },
     "@ipab/bundle#lint-package": {
       "dependsOn": ["build"],
       "outputs": []

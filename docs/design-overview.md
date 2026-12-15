@@ -21,25 +21,32 @@ Swarm 内 `node`／`web-app`
 
 IPAB App SDK 按清晰职责分为三层与一个独立本地 Web App SDK：
 
-- **Layer 0 [`@ipab/app-sdk`](../packages/app-sdk/README.md)**：最小内核 ABI
+- **Layer 0
+  [`@ipab/app-sdk`](https://github.com/silvermoon-work/ipab-sdk/tree/main/packages/app-sdk)**：最小内核 ABI
   原语（`IpabAppContext`、`get`、`output`、`openChannel`、扩展守卫与有界流读取），
   无业务逻辑与传输耦合。
-- **Layer 1 [`@ipab/mcp-apps-sdk`](../packages/mcp-apps-sdk/README.md)**：基于
+- **Layer 1
+  [`@ipab/mcp-apps-sdk`](https://github.com/silvermoon-work/ipab-sdk/tree/main/packages/mcp-apps-sdk)**：基于
   `openChannel("ipab.mcp")` 的零端口标准 MCP Apps 服务端与零依赖浏览器 `ui://`
   View 客户端（`/view`），严格不依赖 Open / Web / Bundle 领域包。
-- **Layer 2 [`@ipab/open-sdk`](../packages/open-sdk/README.md)**：构建在
+- **Layer 2
+  [`@ipab/open-sdk`](https://github.com/silvermoon-work/ipab-sdk/tree/main/packages/open-sdk)**：构建在
   `@ipab/app-sdk` + `@ipab/mcp-apps-sdk` 之上的纯单轨 Open 文档领域框架（模型、
   事务、原格式保存、Checkpoint、Finish、Cancel），不再自建 Web UI 或回环 HTTP
   `/mcp`；CLI `ipab open` 通过 Daemon 本地浏览器伪 Agent Host（Standalone MCP
   App Host）在浏览器中渲染同一套 `ui://` View，与 MCP Agent Host 共享会话状态。
 - **独立本地 Web App SDK
-  [`@ipab/web-app-sdk`](../packages/web-app-sdk/README.md)**：
+  [`@ipab/web-app-sdk`](https://github.com/silvermoon-work/ipab-sdk/tree/main/packages/web-app-sdk)**：
   面向与 MCP / Open 无关的独立本地 Web App，在 App 子进程内提供本机 HTTP、
   宿主页／opaque iframe、受限业务 RPC、事件及连接生命周期，并平滑对齐 Layer 0
   `@ipab/app-sdk`；不把 Node context 暴露给浏览器，也不是沙箱。
 
 完整构建契约、模板扩展和使用方式见 [命令与应用开发参考](reference.md)、
 [Open App 协议](open-app.md) 及各 SDK README。
+
+上述 SDK 均由 `silvermoon-work/ipab-sdk` 维护。核心 CLI／Daemon 通过 registry
+消费 Layer 0 根入口和 `/protocol`；Layer 0 不反向依赖 CLI 或上层 SDK，
+本次仓库边界调整不改变 ABI 或 IPC 协议。
 
 **Space 是 UnixFS 目录及其原始字节文件树；Bundle 是通过对应描述／profile
 验证的 Space。** 普通 Space 不需要 `.bundle.yaml` 或 Schema。

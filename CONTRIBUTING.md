@@ -1,11 +1,12 @@
 # Contributing
 
-本仓库为 IPAB 核心仓，包含 10 个 npm 交付包（内核、协议与宿主：
+本仓库为 IPAB 核心仓，包含 6 个 npm 交付包（内核、协议与宿主：
 `@ipab/ipfs-store`、`@ipab/bundle`、`@ipab/bundle-builder`、
-`@ipab/hub-protocol`、`@ipab/hub`、`@ipab/cli`；App SDK：`@ipab/app-sdk`、
-`@ipab/mcp-apps-sdk`、`@ipab/open-sdk`、`@ipab/web-app-sdk`）、系统控制面 App
-Bundles 与核心自测框架（`@ipab/testlab` / `test/*`）。Check/Silvermoon、Slides
-与孵化期领域 Apps 已迁出至独立仓库，详见
+`@ipab/hub-protocol`、`@ipab/hub`、`@ipab/cli`）。Layer 0 `@ipab/app-sdk`
+与上层 SDK、开发者 UI 组件共 5 包由
+[`silvermoon-work/ipab-sdk`](https://github.com/silvermoon-work/ipab-sdk)
+维护；官方 App/Skill CAR 与 Testlab 分别由 `ipab-apps`、`ipab-testlab`
+维护。Check/Silvermoon、Slides 与孵化期领域 Apps 也已迁出，详见
 [正式版路线图与仓库拆分](docs/release-roadmap.md)。
 
 使用 `.node-version` 指定的 Node 和根 `packageManager` 指定的 pnpm：
@@ -15,7 +16,31 @@ pnpm install
 pnpm check
 ```
 
-### CLI rc.24 与 SDK RC 候选
+### Layer 0 ABI 跨仓边界与发布交接
+
+CLI／Daemon 的运行期依赖 `@ipab/app-sdk` 通过 catalog 固定为 registry
+已发布的 `0.1.0-rc.1`，根入口和 `/protocol` 均来自安装包，不从另一仓源码或
+`file:`／`link:` 路径读取。SDK 仓的上层包使用同仓 `workspace:*`，Layer 0
+自身仍无运行期依赖。SDK 仓消费 registry CLI／Bundle 作为开发工具不构成
+Layer 0 → CLI 的包级依赖环。新 ABI 必须先经 SDK 仓验证并按授权发布，再显式
+升级核心 catalog／锁文件；本次迁移不改 ABI，也不发布或重发现有版本。
+
+本仓继续逐包发布其余 6 包；`@ipab/app-sdk` 已从本仓发布标签／输入映射、
+Turbo 交付任务与安装 smoke 的本地 tarball 清单移除。安装 smoke 会额外从
+安装后的 CLI 解析并加载 registry ABI 根入口与 `/protocol`，不把 SDK 仓候选
+源码的验证冒充 registry 新版本验证。
+
+`@ipab/app-sdk` 的 npm Trusted Publisher **仍需在 npm 后台由获授权者调整**：
+GitHub organization `silvermoon-work`、repository `ipab-sdk`、
+workflow 文件名 `publish-npm.yaml`、environment `npm`。应在迁移合入两仓后、
+首次从 SDK 仓发布另行授权的新版本之前，从旧 `ipab` 绑定切换；本次不修改
+npm 账户配置、不发布 npm／CAR、不推发布标签。现有 `0.1.0-rc.1` 保持可用，
+不因迁仓重新发布；未来发布须有 SDK 仓准确 main SHA 的 CI 与完整
+Release validation 成功证据，不能复用旧仓证据。
+
+下文带日期／版本的旧候选与历史验证记录不代表当前交付清单或发布授权。
+
+### CLI rc.24 与 SDK RC 候选（迁仓前历史记录）
 
 本轮候选在 `release/rc24` 分支整合 main 提交
 `b90d5164`，准备以下七包；此处不是已发布记录，准确候选 SHA 尚待验证与授权：
@@ -253,7 +278,7 @@ skillPath 发现（旧 v2/v3/v4 使用 Meta），
 不触碰开发者全局 Skills。
 
 `pnpm build` 后执行 `pnpm test-package-smoke` 只做 npm 交付安装 smoke：
-从 `deliverable.yaml` 发现五个非 private 交付包，分别打包为 tarball，
+从 `deliverable.yaml` 发现六个非 private 交付包，分别打包为 tarball，
 在独立临时消费目录从这些 tarball 安装，加载公开 JS 入口并运行 CLI `--version`。
 CLI 另用隔离状态目录执行 `pin list`，确认不再暴露 seed builtin pins，
 并只读验证安装后的 Skill seed CAR 可加载；

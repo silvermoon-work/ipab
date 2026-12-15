@@ -12,9 +12,7 @@ import { builtinContent } from "../src/builtins.js";
 import { fixture, importFiles } from "./helpers.js";
 
 const CHILD_JS = fileURLToPath(new URL("../dist/child.js", import.meta.url));
-const APP_SDK_ENTRY = fileURLToPath(
-  new URL("../../../packages/app-sdk/dist/index.js", import.meta.url),
-);
+const APP_SDK_ENTRY = fileURLToPath(import.meta.resolve("@ipab/app-sdk"));
 
 describe(
   "Phase 1 E2E loopback App over real child.js + ContextServer (TC-17 & TC-16 signal)",

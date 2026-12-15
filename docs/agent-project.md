@@ -1,5 +1,17 @@
 # Project Guidelines
 
+2026-12-15 Layer 0 ABI 后续迁仓：`packages/app-sdk` 的源码、测试与交付配置迁至
+`silvermoon-work/ipab-sdk`，SDK 仓共 5 个 npm 交付包。本核心仓只交付
+**6 包**（`@ipab/ipfs-store`、`@ipab/bundle`、`@ipab/bundle-builder`、
+`@ipab/hub-protocol`、`@ipab/hub`、`@ipab/cli`）。CLI／Daemon 通过 catalog
+消费 registry 已发布的 `@ipab/app-sdk@0.1.0-rc.1` 根入口与 `/protocol`，
+不跨仓链接源码；Layer 0 包名、导出、ABI 与零运行期依赖不变。
+ABI 修改须先在 SDK 仓验证并经授权发布新版本，核心再显式升级锁定。
+npm 后台 Trusted Publisher 待授权者在迁移合入后、首次新仓新版本发布前
+从 `silvermoon-work/ipab` 切到 `silvermoon-work/ipab-sdk`，
+workflow `publish-npm.yaml`、environment `npm`；本次不修改账户或发布。
+此条优先于下文迁仓前的交付清单与验证记录。
+
 2026-12-15 三层拆仓与核心仓 7 内核包收敛：核心仓 `silvermoon-work/ipab`
 收敛为 **7 个内核 npm 交付包**（`@ipab/app-sdk`、`@ipab/ipfs-store`、
 `@ipab/bundle`、`@ipab/bundle-builder`、`@ipab/hub-protocol`、`@ipab/hub`、

@@ -2,15 +2,16 @@
 
 Open App is a protocol, not an SDK monopoly. Any trusted App implementing it can
 be registered for an exact Bundle type. The recommended
-[`@ipab/open-sdk`](../packages/open-sdk/README.md) implementation is a Layer 2
-Open document domain framework built on Layer 0
-[`@ipab/app-sdk`](../packages/app-sdk/README.md) and Layer 1
-[`@ipab/mcp-apps-sdk`](../packages/mcp-apps-sdk/README.md). Open Apps run
-single-track over the zero-port `openChannel("ipab.mcp")` IPC channel—with no
-self-hosted loopback HTTP `/mcp` server, no `stdout OpenDescriptor`, and no
-duplicate Web UI. Both MCP Agent Hosts (`ipab mcp`) and CLI users (`ipab open`
-via the Daemon local browser pseudo Agent Host) share the exact same `ui://`
-View and `OpenSession`.
+[`@ipab/open-sdk`](https://github.com/silvermoon-work/ipab-sdk/tree/main/packages/open-sdk)
+implementation is a Layer 2 Open document domain framework built on Layer 0
+[`@ipab/app-sdk`](https://github.com/silvermoon-work/ipab-sdk/tree/main/packages/app-sdk)
+and Layer 1
+[`@ipab/mcp-apps-sdk`](https://github.com/silvermoon-work/ipab-sdk/tree/main/packages/mcp-apps-sdk).
+Open Apps run single-track over the zero-port `openChannel("ipab.mcp")` IPC
+channel—with no self-hosted loopback HTTP `/mcp` server, no
+`stdout OpenDescriptor`, and no duplicate Web UI. Both MCP Agent Hosts
+(`ipab mcp`) and CLI users (`ipab open` via the Daemon local browser pseudo
+Agent Host) share the exact same `ui://` View and `OpenSession`.
 
 ## Input and registration
 

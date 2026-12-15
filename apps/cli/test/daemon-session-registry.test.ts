@@ -29,6 +29,7 @@ import {
 const cleanups: Array<() => Promise<void>> = [];
 
 afterEach(async () => {
+  vi.useRealTimers();
   vi.restoreAllMocks();
   while (cleanups.length > 0) {
     const fn = cleanups.pop()!;
@@ -1282,6 +1283,7 @@ describe(
           }),
         });
 
+        const shutdown = vi.spyOn(reg, "requestGracefulShutdown");
         const sid = (
           await reg.openSession({ target: FAKE_BUNDLE_CID }, "vp-idle")
         ).session.sessionId;
@@ -1291,22 +1293,30 @@ describe(
         // Advance 60s -> first idle_timeout fires and is rejected
         await vi.advanceTimersByTimeAsync(60_000);
         await firstCallDone;
-        // Wait for restoreRunningStatus persist to finish scheduling the backoff timer
-        await new Promise((r) => setImmediate(r));
-        await new Promise((r) => setImmediate(r));
+        const firstClose = shutdown.mock.results[0];
+        if (firstClose?.type !== "return") {
+          throw new Error("The first idle shutdown did not start.");
+        }
+        await expect(firstClose.value).resolves.toMatchObject({
+          negotiation: { outcome: "rejected" },
+        });
         expect(calls).toBe(1);
         expect(reg.snapshotSession(sid)?.status).toBe("detached");
 
         // Advance 30s -> NO tight retry loop!
         await vi.advanceTimersByTimeAsync(30_000);
-        await new Promise((r) => setImmediate(r));
         expect(calls).toBe(1);
 
         // Advance remaining 30s (total >= 60s backoff) -> second idle_timeout fires and finishes cleanly
         await vi.advanceTimersByTimeAsync(30_000);
         await secondCallDone;
-        await new Promise((r) => setImmediate(r));
-        await new Promise((r) => setImmediate(r));
+        const secondClose = shutdown.mock.results[1];
+        if (secondClose?.type !== "return") {
+          throw new Error("The second idle shutdown did not start.");
+        }
+        await expect(secondClose.value).resolves.toMatchObject({
+          negotiation: { outcome: "exited_gracefully" },
+        });
         expect(calls).toBe(2);
         expect(reg.snapshotSession(sid)?.status).toBe("finished");
         expect(reg.snapshotSession(sid)?.reason?.code).toBe("idle_timeout");

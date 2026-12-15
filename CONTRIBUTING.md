@@ -117,7 +117,7 @@ Release validation 跨运行保存仅含 build 任务的 Turbo 缓存快照，�
 Open SDK `0.1.0-rc.2`、CLI `0.1.0-rc.19`，Web App SDK／Bundle Viewer SDK
 复用 `0.1.0-rc.0`；准确 SHA 与发布记录见下文“rc.19 发布与验证基线”。
 Swarm Explorer 与 System Console 仍为 private Bundle Apps。
-开发 Node 固定为官方当前稳定 LTS 26.14.0，消费者最低版本仍为 22.20.0。
+开发 Node 固定为官方当前稳定 LTS 26.15.0，消费者最低版本仍为 22.20.0。
 本轮发布顺序为 Store → Bundle → Builder → Open SDK →
 CLI，另两个 SDK 复用已发布版本。
 冻结提交后须取得该准确 main SHA 的日常 CI、三环境完整 Release validation

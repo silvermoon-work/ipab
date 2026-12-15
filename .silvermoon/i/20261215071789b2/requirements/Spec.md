@@ -49,14 +49,16 @@ Preview 能力并完成验收后，现有「单张静态光栅
      引用机制，不影响存量 Bundle 校验与 TID 计算不变量；
    - 未声明 `snapshots` 的 Bundle 在详情页与外部引用场景下可优雅回退至
      `thumbnail` 或基础元数据。
-4. **内核、构建/SDK、Daemon/CLI 与消费端完整闭环**：
+4. **内核、构建/SDK、Daemon/CLI 与跨消费端公共渲染组件闭环**：
    - `@ipab/bundle` 提供 `snapshots` 清单解析/校验、浅层元数据摘要以及按 `id`
      按需浅读单条快照字节的标准 API；
    - `@ipab/bundle-builder` 与 `@ipab/open-sdk` 提供声明与写入 `thumbnail` +
      `snapshots`（含 Safe Static SVG）的构建与运行期辅助能力；
-   - `@ipab/cli`（Daemon 静态快照安全交付端点、作用域鉴权、缓存与 authoring 路径保护）与 System
-     Console（`FileInspector` 详情多页/多视图切换预览，`ArtifactCard`
-     列表保持仅用 `thumbnail`）形成可验证端到端闭环。
+   - `@ipab/cli`（Daemon 静态快照安全交付端点、作用域鉴权、缓存与 authoring 路径保护）提供统一的只读快照交付；
+   - 提供**可跨消费端复用的公共 `snapshots` 展示/渲染组件**（不局限于 System
+     Console，面向所有需要渲染 Bundle `snapshots` 的宿主、App 与文档视图），并在
+     System Console（`FileInspector` 详情多页/多视图切换预览，`ArtifactCard`
+     列表保持仅用 `thumbnail`）中接入验证端到端闭环。
 
 ## 范围与非目标
 
@@ -75,13 +77,17 @@ Preview 能力并完成验收后，现有「单张静态光栅
   `snapshots`；
 - 在 `@ipab/cli` 中扩展 Daemon 预览资产交付端点（按 Bundle CID 与快照 `id`
   作用域安全交付，含安全响应头与缓存策略）及 authoring 路径保护；
-- 在 `bundles/system-console` 的详情检查器（`FileInspector`）中支持多条
+- 设计并实现可复用的公共 `snapshots`
+  展示/渲染组件（具体包归属、组件形态与展示模式在技术规格阶段收敛），支持多页/多视图切换、单条按
+  `id` 嵌入展示、安全 `<img>` 渲染与无 `snapshots` 回退；
+- 在 `bundles/system-console`
+  的详情检查器（`FileInspector`）中接入该公共组件验证多条
   `snapshots`
   的有序翻页/切换预览与无损 SVG 展示，同时确保列表卡片（`ArtifactCard`）维持仅读
   `thumbnail`；
 - 覆盖协议校验、Safe Static
-  SVG 正反例、按需浅读、SDK/Builder、Daemon 交付与 Console
-  UI 的自动化单元测试与集成测试。
+  SVG 正反例、按需浅读、SDK/Builder、Daemon 交付、公共渲染组件与 Console
+  集成的自动化单元测试与集成测试。
 
 ### 明确非目标
 
@@ -112,9 +118,12 @@ Preview 能力并完成验收后，现有「单张静态光栅
    外部资源）的 SVG 被静态校验明确拒绝或安全降级；合法 Safe Static
    SVG 通过校验后，Daemon 以 `image/svg+xml`、`X-Content-Type-Options: nosniff`
    及严格 CSP 交付，前端仅通过 `<img>` 渲染。
-4. **多页/多视图端到端闭环**：可通过 `@ipab/bundle-builder` 与 `@ipab/open-sdk`
+4. **多页/多视图端到端闭环与公共组件复用**：可通过 `@ipab/bundle-builder` 与
+   `@ipab/open-sdk`
    生成包含 `thumbnail` 与多条 `snapshots`（覆盖 Safe Static
-   SVG 与静态光栅图）的 Bundle；System Console 列表卡片仅渲染
-   `thumbnail`，详情检查器支持按顺序切换查看多条 `snapshots` 并正确呈现
+   SVG 与静态光栅图）的 Bundle；公共 `snapshots`
+   渲染组件可独立被任意消费端复用（支持多页/多视图切换、单条按
+   `id` 展示与回退态）；System Console 列表卡片仅渲染
+   `thumbnail`，详情检查器接入该公共组件正确呈现 `snapshots` 的顺序切换、
    `title`/`alt` 与回退态。
 5. **质量门禁**：全部新增与既有单元测试、集成测试及仓库根 `pnpm check` 通过。

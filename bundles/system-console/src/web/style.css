@@ -2894,6 +2894,149 @@ details.settings-details[open] > summary {
   text-overflow: ellipsis;
 }
 
+.session-row-note {
+  display: block;
+  font-size: 11.5px;
+  color: var(--ink);
+  min-width: 0;
+  max-width: 100%;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.session-note-head {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.session-note-subtitle {
+  font-size: 11px;
+}
+
+.session-note-display {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.session-note-text {
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--ink);
+  background: var(--surface-alt);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 8px 10px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.session-note-empty {
+  margin: 0;
+  font-size: 12px;
+}
+
+.session-note-meta {
+  font-size: 11.5px;
+}
+
+.session-note-editor {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.session-note-textarea {
+  width: 100%;
+  min-height: 68px;
+  resize: vertical;
+  padding: 8px 10px;
+  border-radius: var(--radius);
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--ink);
+  font: inherit;
+  font-size: 12.5px;
+  line-height: 1.45;
+  box-sizing: border-box;
+}
+
+.session-note-actions,
+.session-note-conflict-actions {
+  gap: 6px;
+}
+
+.session-note-conflict {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 12px;
+  margin: 0;
+}
+
+.session-note-conflict-title {
+  font-weight: 600;
+}
+
+.session-note-conflict-latest {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.session-note-conflict-time {
+  font-size: 11px;
+}
+
+.session-note-error {
+  font-size: 12px;
+  margin: 0;
+}
+
+.session-note-history {
+  border-top: 1px solid var(--border);
+  padding-top: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.session-note-history-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 0;
+  padding: 0;
+}
+
+.session-note-history-item {
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface-alt);
+  padding: 7px 9px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 12px;
+}
+
+.session-note-history-item-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  font-size: 11.5px;
+}
+
+.session-note-history-diff {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
 .session-row-status,
 .session-row-save,
 .session-row-time {

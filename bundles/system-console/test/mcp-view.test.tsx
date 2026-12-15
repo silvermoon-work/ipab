@@ -1446,4 +1446,125 @@ describe("MCP Console viewport bootstrap (mock)", { tags: ["mock"] }, () => {
       host.remove();
     }
   });
+
+  it("forwards setSessionNote and sessionNoteHistory and preserves ConsoleToolError code/details on conflict (auto-19 & auto-20)", async () => {
+    const { ConsoleToolError } = await import("../src/shared/model.js");
+    const { createMcpConsoleClient } = await import("../src/web/mcp-view.js");
+    const callTool = vi.fn<McpAppViewClient["callTool"]>((name, args = {}) => {
+      if (name === "console_session_note_set") {
+        if (args.expectedNoteVersion === 0 && args.note === "stale-draft") {
+          return Promise.resolve({
+            isError: true,
+            content: [
+              {
+                type: "text",
+                text: "NOTE_VERSION_CONFLICT: Session note version conflict.",
+              },
+            ],
+            structuredContent: {
+              code: "NOTE_VERSION_CONFLICT",
+              message: "Session note version conflict.",
+              details: {
+                sessionId: "sess-1",
+                expectedNoteVersion: 0,
+                currentNoteVersion: 2,
+                currentNote: "远端最新便签",
+                currentNoteUpdatedAt: "2026-12-15T01:20:00.000Z",
+              },
+            },
+          });
+        }
+        return Promise.resolve({
+          content: [{ type: "text", text: "updated" }],
+          structuredContent: {
+            sessionId: String(args.sessionId),
+            note: (args.note as string | null) ?? null,
+            noteUpdatedAt: "2026-12-15T01:25:00.000Z",
+            noteVersion: Number(args.expectedNoteVersion) + 1,
+            changed: true,
+            event: {
+              seq: Number(args.expectedNoteVersion) + 1,
+              createdAt: "2026-12-15T01:25:00.000Z",
+              previousNote: null,
+              nextNote: (args.note as string | null) ?? null,
+            },
+          },
+        });
+      }
+      if (name === "console_session_note_history") {
+        return Promise.resolve({
+          content: [{ type: "text", text: "history" }],
+          structuredContent: {
+            sessionId: String(args.sessionId),
+            note: "当前便签",
+            noteUpdatedAt: "2026-12-15T01:25:00.000Z",
+            noteVersion: 2,
+            totalEvents: 2,
+            order: args.order ?? "desc",
+            events: [
+              {
+                seq: 2,
+                createdAt: "2026-12-15T01:25:00.000Z",
+                previousNote: "旧便签",
+                nextNote: "当前便签",
+              },
+            ],
+            nextCursorSeq: 2,
+          },
+        });
+      }
+      return Promise.resolve({
+        isError: true,
+        content: [{ type: "text", text: `unexpected ${name}` }],
+      });
+    });
+
+    const client = createMcpConsoleClient(callTool);
+    const saved = await client.setSessionNote({
+      sessionId: "sess-1",
+      note: "新便签",
+      expectedNoteVersion: 1,
+    });
+    expect(callTool).toHaveBeenCalledWith("console_session_note_set", {
+      sessionId: "sess-1",
+      note: "新便签",
+      expectedNoteVersion: 1,
+    });
+    expect(saved.noteVersion).toBe(2);
+
+    let caught: unknown;
+    try {
+      await client.setSessionNote({
+        sessionId: "sess-1",
+        note: "stale-draft",
+        expectedNoteVersion: 0,
+      });
+    } catch (err) {
+      caught = err;
+    }
+    expect(caught).toBeInstanceOf(ConsoleToolError);
+    expect((caught as InstanceType<typeof ConsoleToolError>).code).toBe(
+      "NOTE_VERSION_CONFLICT",
+    );
+    expect((caught as InstanceType<typeof ConsoleToolError>).details).toEqual({
+      sessionId: "sess-1",
+      expectedNoteVersion: 0,
+      currentNoteVersion: 2,
+      currentNote: "远端最新便签",
+      currentNoteUpdatedAt: "2026-12-15T01:20:00.000Z",
+    });
+
+    const hist = await client.sessionNoteHistory({
+      sessionId: "sess-1",
+      order: "desc",
+      limit: 50,
+    });
+    expect(callTool).toHaveBeenCalledWith("console_session_note_history", {
+      sessionId: "sess-1",
+      order: "desc",
+      limit: 50,
+    });
+    expect(hist.events).toHaveLength(1);
+    expect(hist.nextCursorSeq).toBe(2);
+  });
 });

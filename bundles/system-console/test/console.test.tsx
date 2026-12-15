@@ -20,6 +20,7 @@ import {
   describeNegotiationFact,
   describeProcessExitFact,
   extractConsoleErrorCode,
+  extractNoteVersionConflict,
   formatExactTimestamp,
   formatLaunchCommand,
   formatRelativeTime,
@@ -27,11 +28,13 @@ import {
   matchesSessionQuery,
   outputGuardStatusLabel,
   retentionStateLabel,
+  sessionNoteEventActionLabel,
   sessionPrimaryTitle,
   sessionSecondaryContext,
 } from "../src/shared/sessions-model.js";
 import { createMcpConsoleClient } from "../src/web/mcp-view.js";
 import {
+  ConsoleToolError,
   formatCidContentLink,
   parentDirPath,
   type ConnectionsResponse,
@@ -404,6 +407,9 @@ function makeFakeClient(): ConsoleClientPort {
             logState: "enabled",
             retentionState: "active-execution",
             error: null,
+            note: null,
+            noteUpdatedAt: null,
+            noteVersion: 0,
           },
         ],
         nextCursor: null,
@@ -452,9 +458,41 @@ function makeFakeClient(): ConsoleClientPort {
               consequence: "直接终止进程树",
             },
           ],
+          note: null,
+          noteUpdatedAt: null,
+          noteVersion: 0,
         },
         recentOperations: [],
       }),
+    ),
+    setSessionNote: vi.fn<ConsoleClientPort["setSessionNote"]>(
+      ({ sessionId, note, expectedNoteVersion }) =>
+        Promise.resolve({
+          sessionId,
+          note,
+          noteUpdatedAt: "2026-12-15T01:15:00.000Z",
+          noteVersion: expectedNoteVersion + 1,
+          changed: true,
+          event: {
+            seq: expectedNoteVersion + 1,
+            createdAt: "2026-12-15T01:15:00.000Z",
+            previousNote: null,
+            nextNote: note,
+          },
+        }),
+    ),
+    sessionNoteHistory: vi.fn<ConsoleClientPort["sessionNoteHistory"]>(
+      ({ sessionId, order = "desc" }) =>
+        Promise.resolve({
+          sessionId,
+          note: null,
+          noteUpdatedAt: null,
+          noteVersion: 0,
+          totalEvents: 0,
+          order,
+          events: [],
+          nextCursorSeq: null,
+        }),
     ),
     connections: vi.fn<ConsoleClientPort["connections"]>(() =>
       Promise.resolve({
@@ -1196,6 +1234,9 @@ describe("System Console UI & dual adapters (mock)", { tags: ["mock"] }, () => {
             logState: "disabled",
             retentionState: "retained",
             error: null,
+            note: null,
+            noteUpdatedAt: null,
+            noteVersion: 0,
           },
           {
             key: "session:s2",
@@ -1226,6 +1267,9 @@ describe("System Console UI & dual adapters (mock)", { tags: ["mock"] }, () => {
             logState: "unknown",
             retentionState: "unknown",
             error: null,
+            note: null,
+            noteUpdatedAt: null,
+            noteVersion: 0,
           },
         ],
         nextCursor: null,
@@ -1256,6 +1300,9 @@ describe("System Console UI & dual adapters (mock)", { tags: ["mock"] }, () => {
           controlVersion: "cv-0",
           isSelf: false,
           allowedCloseActions: [],
+          note: null,
+          noteUpdatedAt: null,
+          noteVersion: 0,
         },
         recentOperations: [],
       });
@@ -1496,6 +1543,8 @@ describe("System Console UI & dual adapters (mock)", { tags: ["mock"] }, () => {
       }),
       closeCommit: vi.fn(),
       closeStatus: vi.fn(),
+      setSessionNote: vi.fn(),
+      sessionNoteHistory: vi.fn(),
     };
 
     const flush = async () => {
@@ -4930,6 +4979,9 @@ describe(
         logState: "enabled",
         retentionState: "active-execution",
         error: null,
+        note: null,
+        noteUpdatedAt: null,
+        noteVersion: 0,
         ...overrides,
       };
     }
@@ -6024,6 +6076,9 @@ describe(
                       consequence: "Negotiate graceful shutdown",
                     },
                   ],
+            note: null,
+            noteUpdatedAt: null,
+            noteVersion: 0,
           },
           recentOperations: [],
         }),
@@ -6443,6 +6498,9 @@ describe(
         logState: "enabled",
         retentionState: "active-execution",
         error: null,
+        note: null,
+        noteUpdatedAt: null,
+        noteVersion: 0,
         ...overrides,
       };
     }
@@ -6526,6 +6584,9 @@ describe(
               controlVersion: "cv-self-1",
               isSelf: true,
               allowedCloseActions: [],
+              note: null,
+              noteUpdatedAt: null,
+              noteVersion: 0,
             },
             recentOperations: [],
           });
@@ -6569,6 +6630,9 @@ describe(
                 consequence: "Forcefully terminate process tree.",
               },
             ],
+            note: null,
+            noteUpdatedAt: null,
+            noteVersion: 0,
           },
           recentOperations: [],
         });
@@ -6904,6 +6968,9 @@ describe(
                     "不保存草稿、不产出正常确认输出、状态变为 interrupted",
                 },
               ],
+              note: null,
+              noteUpdatedAt: null,
+              noteVersion: 0,
             },
             recentOperations: [],
           });
@@ -6946,6 +7013,9 @@ describe(
                   consequence: "保留 local Swarm 输出",
                 },
               ],
+              note: null,
+              noteUpdatedAt: null,
+              noteVersion: 0,
             },
             recentOperations: [],
           });
@@ -6988,6 +7058,9 @@ describe(
                 consequence: "删除输出并移除记录",
               },
             ],
+            note: null,
+            noteUpdatedAt: null,
+            noteVersion: 0,
           },
           recentOperations: [],
         });
@@ -7358,6 +7431,9 @@ describe(
               consequence: "remove-with-output",
             },
           ],
+          note: null,
+          noteUpdatedAt: null,
+          noteVersion: 0,
         },
         recentOperations: [],
       });
@@ -7741,6 +7817,9 @@ describe(
                       consequence: "强制终止",
                     },
                   ],
+            note: null,
+            noteUpdatedAt: null,
+            noteVersion: 0,
           },
           recentOperations: [],
         }),
@@ -8182,6 +8261,9 @@ describe(
           allowedCloseActions: [
             { action: "close", label: "正常关闭", consequence: "close" },
           ],
+          note: null,
+          noteUpdatedAt: null,
+          noteVersion: 0,
         },
         recentOperations: [],
       });
@@ -8307,6 +8389,9 @@ describe(
           allowedCloseActions: [
             { action: "close", label: "正常关闭", consequence: "关闭会话" },
           ],
+          note: null,
+          noteUpdatedAt: null,
+          noteVersion: 0,
         },
         recentOperations: [],
       });
@@ -8485,6 +8570,9 @@ describe(
             label: action === "close" ? "关闭" : "强制终止",
             consequence: action,
           })),
+          note: null,
+          noteUpdatedAt: null,
+          noteVersion: 0,
         },
         recentOperations: [],
       });
@@ -9019,6 +9107,9 @@ describe(
             { action: "close" as const, label: "关闭", consequence: "close" },
             { action: "kill" as const, label: "强制终止", consequence: "kill" },
           ],
+          note: null,
+          noteUpdatedAt: null,
+          noteVersion: 0,
         },
         recentOperations: [],
       };
@@ -9382,6 +9473,9 @@ describe(
             },
             { action: "kill" as const, label: "强制终止", consequence: "强杀" },
           ],
+          note: null,
+          noteUpdatedAt: null,
+          noteVersion: 0,
         },
         recentOperations: [],
       };
@@ -9832,6 +9926,9 @@ describe(
       logState: "ok",
       retentionState: "protected",
       error: null,
+      note: null,
+      noteUpdatedAt: null,
+      noteVersion: 0,
     });
 
     it("supports TopBar segmented switching, keyboard ArrowLeft/ArrowRight, brand return, and active sessions badge (TC-01, TC-02, TC-05)", async () => {
@@ -11395,6 +11492,808 @@ describe(
         } finally {
           h.remove();
         }
+      }
+    });
+  },
+);
+
+describe(
+  "Session notes list snippet, search, inspector editing, conflict recovery, and history pagination (auto-20)",
+  { tags: ["mock"] },
+  () => {
+    const flush = async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    };
+
+    function setTextareaValue(el: HTMLTextAreaElement, val: string): void {
+      Reflect.set(HTMLTextAreaElement.prototype, "value", val, el);
+      el.dispatchEvent(new Event("input", { bubbles: true }));
+    }
+
+    function makeNoteRunEntry(overrides: Partial<RunEntry> = {}): RunEntry {
+      return {
+        key: "run:note-default",
+        runId: "11111111-1111-4111-8111-111111111111",
+        sessionId: "11111111-1111-4111-8111-111111111111",
+        origin: "open",
+        appCid: "bafyappnote",
+        appTitle: "构建诊断助手",
+        contentTitle: "CI 排查任务",
+        sourceTarget: null,
+        sourceSwarm: "local",
+        sourcePath: "/tasks/ci.md",
+        launchArgs: [],
+        launchArgsText: "",
+        inputCid: "bafyinnote",
+        outputCid: null,
+        candidateOutputCid: null,
+        phase: "running",
+        sessionStatus: "active",
+        readOnly: false,
+        startedAt: "2026-12-15T00:00:00.000Z",
+        endedAt: null,
+        revision: 2,
+        dirty: false,
+        submitted: false,
+        changedFromInput: false,
+        checkpointsCount: 0,
+        metadataSource: "sdk-report",
+        metadataObservedAt: "2026-12-15T01:00:00.000Z",
+        webUrl: null,
+        viewUri: null,
+        pid: 4100,
+        processAlive: true,
+        historyEnabled: true,
+        logState: "enabled",
+        retentionState: "active-execution",
+        error: null,
+        note: null,
+        noteUpdatedAt: null,
+        noteVersion: 0,
+        ...overrides,
+      };
+    }
+
+    it("covers session note helpers (matchesSessionQuery, sessionNoteEventActionLabel, extractNoteVersionConflict)", () => {
+      const withNote = makeNoteRunEntry({ note: "排查依赖超时" });
+      const withoutNote = makeNoteRunEntry({ note: null });
+      expect(matchesSessionQuery(withNote, "依赖超时")).toBe(true);
+      expect(matchesSessionQuery(withoutNote, "依赖超时")).toBe(false);
+
+      expect(
+        sessionNoteEventActionLabel({
+          seq: 1,
+          createdAt: "2026-12-15T01:00:00.000Z",
+          previousNote: null,
+          nextNote: "首次设置",
+        }),
+      ).toBe("设置");
+      expect(
+        sessionNoteEventActionLabel({
+          seq: 2,
+          createdAt: "2026-12-15T01:05:00.000Z",
+          previousNote: "首次设置",
+          nextNote: "二次修改",
+        }),
+      ).toBe("修改");
+      expect(
+        sessionNoteEventActionLabel({
+          seq: 3,
+          createdAt: "2026-12-15T01:10:00.000Z",
+          previousNote: "二次修改",
+          nextNote: null,
+        }),
+      ).toBe("清空");
+
+      expect(extractNoteVersionConflict(null)).toBeNull();
+      expect(extractNoteVersionConflict(new Error("other"))).toBeNull();
+      expect(
+        extractNoteVersionConflict(
+          new ConsoleToolError("bad", {
+            code: "NOTE_VERSION_CONFLICT",
+            details: { currentNoteVersion: -1 },
+          }),
+        ),
+      ).toBeNull();
+      expect(
+        extractNoteVersionConflict(
+          new ConsoleToolError("conflict", {
+            code: "NOTE_VERSION_CONFLICT",
+            details: {
+              currentNoteVersion: 2,
+              currentNote: "远端最新便签",
+              currentNoteUpdatedAt: "2026-12-15T01:20:00.000Z",
+            },
+          }),
+        ),
+      ).toEqual({
+        currentNoteVersion: 2,
+        currentNote: "远端最新便签",
+        currentNoteUpdatedAt: "2026-12-15T01:20:00.000Z",
+      });
+    });
+
+    it("renders list note snippet without empty-note noise, filters by note, edits ended session with fact separation, recovers conflicts, preserves draft on failure, and paginates history", async () => {
+      vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+
+      const eActiveWithNote = makeNoteRunEntry({
+        key: "run:active-with-note",
+        runId: "11111111-1111-4111-8111-111111111111",
+        sessionId: "11111111-1111-4111-8111-111111111111",
+        appTitle: "活跃应用 A",
+        note: "排查依赖超时",
+        noteUpdatedAt: "2026-12-15T01:10:00.000Z",
+        noteVersion: 1,
+      });
+      const eActiveNoNote = makeNoteRunEntry({
+        key: "run:active-no-note",
+        runId: "22222222-2222-4222-8222-222222222222",
+        sessionId: "22222222-2222-4222-8222-222222222222",
+        appTitle: "活跃应用 B",
+        note: null,
+        noteUpdatedAt: null,
+        noteVersion: 0,
+      });
+      const eEndedPostNote = makeNoteRunEntry({
+        key: "run:ended-post-note",
+        runId: "33333333-3333-4333-8333-333333333333",
+        sessionId: "33333333-3333-4333-8333-333333333333",
+        legacySessionId: "s7",
+        appTitle: "历史应用 C",
+        phase: "succeeded",
+        sessionStatus: "finished",
+        endedAt: "2026-12-15T00:30:00.000Z",
+        dirty: false,
+        processAlive: false,
+        pid: null,
+        retentionState: "retained",
+        note: "已确认可以安全关闭",
+        noteUpdatedAt: "2026-12-15T01:45:00.000Z",
+        noteVersion: 3,
+      });
+
+      const entriesById = new Map<string, RunEntry>([
+        [eActiveWithNote.sessionId!, eActiveWithNote],
+        [eActiveNoNote.sessionId!, eActiveNoNote],
+        [eEndedPostNote.sessionId!, eEndedPostNote],
+      ]);
+
+      const client = makeFakeClient();
+      vi.mocked(client.runs).mockResolvedValue({
+        snapshotVersion: 1,
+        sampledAt: new Date().toISOString(),
+        scope: "all",
+        items: [eActiveWithNote, eActiveNoNote, eEndedPostNote],
+        nextCursor: null,
+      });
+      vi.mocked(client.session).mockImplementation((sessionId) => {
+        const entry = entriesById.get(sessionId) ?? eActiveWithNote;
+        return Promise.resolve({
+          snapshotVersion: 2,
+          sampledAt: new Date().toISOString(),
+          session: {
+            sessionId,
+            ...(entry.legacySessionId
+              ? { legacySessionId: entry.legacySessionId }
+              : {}),
+            targetKind:
+              entry.sessionStatus === "finished" ? "history" : "session",
+            mode: "open",
+            origin: "open",
+            status: entry.sessionStatus ?? "active",
+            endedAt: entry.endedAt,
+            runId: entry.runId,
+            appCid: entry.appCid,
+            bundleCid: entry.inputCid,
+            readOnly: false,
+            webUrl: null,
+            viewUri: null,
+            pid: entry.pid,
+            processAlive: entry.processAlive,
+            revision: entry.revision,
+            checkpoints: [],
+            attachedViewports: [],
+            metadataSource: "sdk-report",
+            sdkMetadata: null,
+            candidateOutputCid: null,
+            controlVersion: `cv-${sessionId}`,
+            isSelf: false,
+            allowedCloseActions: [],
+            note: entry.note,
+            noteUpdatedAt: entry.noteUpdatedAt,
+            noteVersion: entry.noteVersion,
+          },
+          recentOperations: [],
+        });
+      });
+
+      const container = document.createElement("div");
+      document.body.appendChild(container);
+      const root = createRoot(container);
+
+      try {
+        await act(async () => {
+          root.render(
+            createElement(ConsoleApp, {
+              initial: {
+                ...sampleBootstrap(),
+                config: {
+                  schemaVersion: 1,
+                  title: "IPAB System Console",
+                  defaultTab: "runs",
+                },
+              },
+              client,
+              pollIntervalMs: 60_000,
+            }),
+          );
+          await flush();
+        });
+
+        // Step 1: List snippet & zero-noise empty note & local search by note
+        const rowWithNote = container.querySelector<HTMLButtonElement>(
+          '[data-session-key="run:active-with-note"]',
+        )!;
+        const rowNoNote = container.querySelector<HTMLButtonElement>(
+          '[data-session-key="run:active-no-note"]',
+        )!;
+        const snippet = rowWithNote.querySelector(
+          '[data-testid="session-row-note"]',
+        );
+        expect(snippet?.textContent).toBe("便签：排查依赖超时");
+        expect(snippet?.getAttribute("title")).toContain(
+          "2026-12-15T01:10:00.000Z",
+        );
+        expect(
+          rowNoNote.querySelector('[data-testid="session-row-note"]'),
+        ).toBeNull();
+        expect(rowNoNote.textContent).not.toContain("无便签");
+
+        const searchInput = container.querySelector<HTMLInputElement>(
+          '[data-testid="sessions-local-search"]',
+        )!;
+        await act(async () => {
+          setReactInputValue(searchInput, "依赖超时");
+          await flush();
+        });
+        const visibleRows = container.querySelectorAll("[data-session-key]");
+        expect(visibleRows).toHaveLength(1);
+        expect(visibleRows[0]?.getAttribute("data-session-key")).toBe(
+          "run:active-with-note",
+        );
+
+        await act(async () => {
+          setReactInputValue(searchInput, "");
+          await flush();
+        });
+
+        // Step 2: Ended session independent note section, fact separation, edit/cancel/save/clear
+        await act(async () => {
+          container
+            .querySelector<HTMLButtonElement>(
+              '[data-session-key="run:ended-post-note"]',
+            )!
+            .click();
+          await flush();
+        });
+        const noteSection = container.querySelector(
+          '[data-testid="session-note-section"]',
+        )!;
+        expect(
+          noteSection.querySelector('[data-testid="session-note-subtitle"]')
+            ?.textContent,
+        ).toContain("人工 / Agent 注释 · 非系统运行状态");
+        expect(
+          noteSection.querySelector('[data-testid="session-note-content"]')
+            ?.textContent,
+        ).toBe("已确认可以安全关闭");
+        expect(
+          noteSection.querySelector('[data-testid="session-note-updated-at"]')
+            ?.textContent,
+        ).toContain("便签更新于");
+        // Never renders green safe-to-close badge inside note section
+        expect(noteSection.querySelector(".badge-ok")).toBeNull();
+        // Fact separation: 运行结束时间, 运行状态, 保存与成果 remain distinct
+        expect(container.textContent).toContain("运行结束时间");
+        expect(container.textContent).toContain("运行状态：");
+        expect(container.textContent).toContain("保存与成果：");
+        expect(container.textContent).toContain("Legacy Session ID");
+        expect(container.textContent).toContain("s7");
+
+        // Edit -> modify -> Cancel (no write request, original text preserved)
+        await act(async () => {
+          noteSection
+            .querySelector<HTMLButtonElement>(
+              '[data-testid="session-note-edit-btn"]',
+            )!
+            .click();
+          await flush();
+        });
+        const editTextarea = noteSection.querySelector<HTMLTextAreaElement>(
+          '[data-testid="session-note-textarea"]',
+        )!;
+        await act(async () => {
+          setTextareaValue(editTextarea, "临时草稿不应提交");
+          await flush();
+        });
+        await act(async () => {
+          noteSection
+            .querySelector<HTMLButtonElement>(
+              '[data-testid="session-note-cancel-btn"]',
+            )!
+            .click();
+          await flush();
+        });
+        expect(client.setSessionNote).not.toHaveBeenCalled();
+        expect(
+          noteSection.querySelector('[data-testid="session-note-content"]')
+            ?.textContent,
+        ).toBe("已确认可以安全关闭");
+
+        // Edit -> enter new text -> Save (updates inspector & list immediately)
+        vi.mocked(client.setSessionNote).mockResolvedValueOnce({
+          sessionId: eEndedPostNote.sessionId!,
+          note: "事后复核完成：可用于周报",
+          noteUpdatedAt: "2026-12-15T01:50:00.000Z",
+          noteVersion: 4,
+          changed: true,
+          event: {
+            seq: 4,
+            createdAt: "2026-12-15T01:50:00.000Z",
+            previousNote: "已确认可以安全关闭",
+            nextNote: "事后复核完成：可用于周报",
+          },
+        });
+        await act(async () => {
+          noteSection
+            .querySelector<HTMLButtonElement>(
+              '[data-testid="session-note-edit-btn"]',
+            )!
+            .click();
+          await flush();
+        });
+        await act(async () => {
+          setTextareaValue(
+            noteSection.querySelector<HTMLTextAreaElement>(
+              '[data-testid="session-note-textarea"]',
+            )!,
+            "事后复核完成：可用于周报",
+          );
+          await flush();
+        });
+        await act(async () => {
+          noteSection
+            .querySelector<HTMLButtonElement>(
+              '[data-testid="session-note-save-btn"]',
+            )!
+            .click();
+          await flush();
+        });
+        expect(client.setSessionNote).toHaveBeenLastCalledWith({
+          sessionId: eEndedPostNote.sessionId!,
+          note: "事后复核完成：可用于周报",
+          expectedNoteVersion: 3,
+        });
+        expect(
+          noteSection.querySelector('[data-testid="session-note-content"]')
+            ?.textContent,
+        ).toBe("事后复核完成：可用于周报");
+        expect(
+          container
+            .querySelector('[data-session-key="run:ended-post-note"]')
+            ?.querySelector('[data-testid="session-row-note"]')?.textContent,
+        ).toBe("便签：事后复核完成：可用于周报");
+
+        // Clear -> sends note: null with version 4 -> removes list snippet
+        vi.mocked(client.setSessionNote).mockResolvedValueOnce({
+          sessionId: eEndedPostNote.sessionId!,
+          note: null,
+          noteUpdatedAt: "2026-12-15T01:55:00.000Z",
+          noteVersion: 5,
+          changed: true,
+          event: {
+            seq: 5,
+            createdAt: "2026-12-15T01:55:00.000Z",
+            previousNote: "事后复核完成：可用于周报",
+            nextNote: null,
+          },
+        });
+        await act(async () => {
+          noteSection
+            .querySelector<HTMLButtonElement>(
+              '[data-testid="session-note-clear-btn"]',
+            )!
+            .click();
+          await flush();
+        });
+        expect(client.setSessionNote).toHaveBeenLastCalledWith({
+          sessionId: eEndedPostNote.sessionId!,
+          note: null,
+          expectedNoteVersion: 4,
+        });
+        expect(
+          noteSection.querySelector('[data-testid="session-note-empty"]'),
+        ).toBeTruthy();
+        expect(
+          container
+            .querySelector('[data-session-key="run:ended-post-note"]')
+            ?.querySelector('[data-testid="session-row-note"]'),
+        ).toBeNull();
+
+        // Step 3: Conflict draft preservation + 加载最新 + 覆盖保存
+        await act(async () => {
+          container
+            .querySelector<HTMLButtonElement>(
+              '[data-session-key="run:active-with-note"]',
+            )!
+            .click();
+          await flush();
+        });
+        await act(async () => {
+          container
+            .querySelector<HTMLButtonElement>(
+              '[data-testid="session-note-edit-btn"]',
+            )!
+            .click();
+          await flush();
+        });
+        await act(async () => {
+          setTextareaValue(
+            container.querySelector<HTMLTextAreaElement>(
+              '[data-testid="session-note-textarea"]',
+            )!,
+            "本地新草稿",
+          );
+          await flush();
+        });
+        vi.mocked(client.setSessionNote).mockRejectedValueOnce(
+          new ConsoleToolError("Version conflict", {
+            code: "NOTE_VERSION_CONFLICT",
+            details: {
+              sessionId: eActiveWithNote.sessionId!,
+              expectedNoteVersion: 1,
+              currentNoteVersion: 2,
+              currentNote: "远端最新便签",
+              currentNoteUpdatedAt: "2026-12-15T01:20:00.000Z",
+            },
+          }),
+        );
+        await act(async () => {
+          container
+            .querySelector<HTMLButtonElement>(
+              '[data-testid="session-note-save-btn"]',
+            )!
+            .click();
+          await flush();
+        });
+        // Draft preserved & conflict banner visible
+        expect(
+          container.querySelector<HTMLTextAreaElement>(
+            '[data-testid="session-note-textarea"]',
+          )?.value,
+        ).toBe("本地新草稿");
+        const conflictBanner = container.querySelector(
+          '[data-testid="session-note-conflict-banner"]',
+        )!;
+        expect(conflictBanner.textContent).toContain("远端最新便签");
+        expect(
+          conflictBanner.querySelector(
+            '[data-testid="session-note-load-latest-btn"]',
+          )?.textContent,
+        ).toBe("加载最新");
+        expect(
+          conflictBanner.querySelector(
+            '[data-testid="session-note-overwrite-btn"]',
+          )?.textContent,
+        ).toBe("覆盖保存");
+
+        // Click 加载最新 -> loads remote note into textarea, syncs version to 2, clears banner
+        await act(async () => {
+          conflictBanner
+            .querySelector<HTMLButtonElement>(
+              '[data-testid="session-note-load-latest-btn"]',
+            )!
+            .click();
+          await flush();
+        });
+        expect(
+          container.querySelector<HTMLTextAreaElement>(
+            '[data-testid="session-note-textarea"]',
+          )?.value,
+        ).toBe("远端最新便签");
+        expect(
+          container.querySelector(
+            '[data-testid="session-note-conflict-banner"]',
+          ),
+        ).toBeNull();
+        expect(
+          container
+            .querySelector('[data-session-key="run:active-with-note"]')
+            ?.querySelector('[data-testid="session-row-note"]')?.textContent,
+        ).toBe("便签：远端最新便签");
+
+        // Re-edit with draft, trigger conflict again, then click 覆盖保存
+        await act(async () => {
+          setTextareaValue(
+            container.querySelector<HTMLTextAreaElement>(
+              '[data-testid="session-note-textarea"]',
+            )!,
+            "需强制保留的草稿",
+          );
+          await flush();
+        });
+        vi.mocked(client.setSessionNote)
+          .mockRejectedValueOnce(
+            new ConsoleToolError("Version conflict", {
+              code: "NOTE_VERSION_CONFLICT",
+              details: {
+                sessionId: eActiveWithNote.sessionId!,
+                expectedNoteVersion: 2,
+                currentNoteVersion: 2,
+                currentNote: "远端最新便签",
+                currentNoteUpdatedAt: "2026-12-15T01:20:00.000Z",
+              },
+            }),
+          )
+          .mockResolvedValueOnce({
+            sessionId: eActiveWithNote.sessionId!,
+            note: "需强制保留的草稿",
+            noteUpdatedAt: "2026-12-15T01:25:00.000Z",
+            noteVersion: 3,
+            changed: true,
+            event: {
+              seq: 3,
+              createdAt: "2026-12-15T01:25:00.000Z",
+              previousNote: "远端最新便签",
+              nextNote: "需强制保留的草稿",
+            },
+          });
+        await act(async () => {
+          container
+            .querySelector<HTMLButtonElement>(
+              '[data-testid="session-note-save-btn"]',
+            )!
+            .click();
+          await flush();
+        });
+        await act(async () => {
+          container
+            .querySelector<HTMLButtonElement>(
+              '[data-testid="session-note-overwrite-btn"]',
+            )!
+            .click();
+          await flush();
+        });
+        expect(client.setSessionNote).toHaveBeenLastCalledWith({
+          sessionId: eActiveWithNote.sessionId!,
+          note: "需强制保留的草稿",
+          expectedNoteVersion: 2,
+        });
+        expect(
+          container.querySelector('[data-testid="session-note-content"]')
+            ?.textContent,
+        ).toBe("需强制保留的草稿");
+
+        // Step 4: Persistence failure preserves draft for retry
+        await act(async () => {
+          container
+            .querySelector<HTMLButtonElement>(
+              '[data-testid="session-note-edit-btn"]',
+            )!
+            .click();
+          await flush();
+        });
+        await act(async () => {
+          setTextareaValue(
+            container.querySelector<HTMLTextAreaElement>(
+              '[data-testid="session-note-textarea"]',
+            )!,
+            "持久化失败需保留的草稿",
+          );
+          await flush();
+        });
+        vi.mocked(client.setSessionNote).mockRejectedValueOnce(
+          new ConsoleToolError("SQLite 写入失败：磁盘已满", {
+            code: "NOTE_PERSIST_FAILED",
+          }),
+        );
+        await act(async () => {
+          container
+            .querySelector<HTMLButtonElement>(
+              '[data-testid="session-note-save-btn"]',
+            )!
+            .click();
+          await flush();
+        });
+        expect(
+          container.querySelector('[data-testid="session-note-error"]')
+            ?.textContent,
+        ).toContain("SQLite 写入失败：磁盘已满");
+        expect(
+          container.querySelector<HTMLTextAreaElement>(
+            '[data-testid="session-note-textarea"]',
+          )?.value,
+        ).toBe("持久化失败需保留的草稿");
+
+        // Cancel back to display mode, then test clear conflict branch
+        await act(async () => {
+          container
+            .querySelector<HTMLButtonElement>(
+              '[data-testid="session-note-cancel-btn"]',
+            )!
+            .click();
+          await flush();
+        });
+        vi.mocked(client.setSessionNote).mockRejectedValueOnce(
+          new ConsoleToolError("Version conflict on clear", {
+            code: "NOTE_VERSION_CONFLICT",
+            details: {
+              sessionId: eActiveWithNote.sessionId!,
+              expectedNoteVersion: 3,
+              currentNoteVersion: 4,
+              currentNote: "清空前被他人修改",
+              currentNoteUpdatedAt: "2026-12-15T01:28:00.000Z",
+            },
+          }),
+        );
+        await act(async () => {
+          container
+            .querySelector<HTMLButtonElement>(
+              '[data-testid="session-note-clear-btn"]',
+            )!
+            .click();
+          await flush();
+        });
+        expect(
+          container.querySelector(
+            '[data-testid="session-note-conflict-banner"]',
+          )?.textContent,
+        ).toContain("清空前被他人修改");
+        await act(async () => {
+          container
+            .querySelector<HTMLButtonElement>(
+              '[data-testid="session-note-cancel-btn"]',
+            )!
+            .click();
+          await flush();
+        });
+
+        // Step 5: Change history expand + 加载更多 pagination + collapse
+        vi.mocked(client.sessionNoteHistory)
+          .mockResolvedValueOnce({
+            sessionId: eActiveWithNote.sessionId!,
+            note: null,
+            noteUpdatedAt: "2026-12-15T01:30:00.000Z",
+            noteVersion: 3,
+            totalEvents: 3,
+            order: "desc",
+            events: [
+              {
+                seq: 3,
+                createdAt: "2026-12-15T01:30:00.000Z",
+                previousNote: "第二次修改",
+                nextNote: null,
+              },
+              {
+                seq: 2,
+                createdAt: "2026-12-15T01:20:00.000Z",
+                previousNote: "首次设置",
+                nextNote: "第二次修改",
+              },
+            ],
+            nextCursorSeq: 2,
+          })
+          .mockResolvedValueOnce({
+            sessionId: eActiveWithNote.sessionId!,
+            note: null,
+            noteUpdatedAt: "2026-12-15T01:30:00.000Z",
+            noteVersion: 3,
+            totalEvents: 3,
+            order: "desc",
+            events: [
+              {
+                seq: 1,
+                createdAt: "2026-12-15T01:10:00.000Z",
+                previousNote: null,
+                nextNote: "首次设置",
+              },
+            ],
+            nextCursorSeq: null,
+          });
+
+        await act(async () => {
+          container
+            .querySelector<HTMLButtonElement>(
+              '[data-testid="session-note-history-toggle"]',
+            )!
+            .click();
+          await flush();
+        });
+        expect(client.sessionNoteHistory).toHaveBeenCalledWith({
+          sessionId: eActiveWithNote.sessionId!,
+          order: "desc",
+          limit: 50,
+        });
+        const histBox = container.querySelector(
+          '[data-testid="session-note-history"]',
+        )!;
+        expect(
+          histBox.querySelector('[data-testid="session-note-history-item-3"]')
+            ?.textContent,
+        ).toContain("清空");
+        expect(
+          histBox.querySelector('[data-testid="session-note-history-item-2"]')
+            ?.textContent,
+        ).toContain("修改");
+        const loadMoreBtn = histBox.querySelector<HTMLButtonElement>(
+          '[data-testid="session-note-history-load-more"]',
+        )!;
+        expect(loadMoreBtn.textContent).toBe("加载更多");
+
+        await act(async () => {
+          loadMoreBtn.click();
+          await flush();
+        });
+        expect(client.sessionNoteHistory).toHaveBeenLastCalledWith({
+          sessionId: eActiveWithNote.sessionId!,
+          order: "desc",
+          limit: 50,
+          beforeSeq: 2,
+        });
+        expect(
+          histBox.querySelector('[data-testid="session-note-history-item-1"]')
+            ?.textContent,
+        ).toContain("设置");
+        expect(
+          histBox.querySelector(
+            '[data-testid="session-note-history-load-more"]',
+          ),
+        ).toBeNull();
+
+        // Collapse and test history error & empty state on another session
+        await act(async () => {
+          container
+            .querySelector<HTMLButtonElement>(
+              '[data-testid="session-note-history-toggle"]',
+            )!
+            .click();
+          await flush();
+        });
+        expect(
+          container.querySelector('[data-testid="session-note-history"]'),
+        ).toBeNull();
+
+        await act(async () => {
+          container
+            .querySelector<HTMLButtonElement>(
+              '[data-session-key="run:active-no-note"]',
+            )!
+            .click();
+          await flush();
+        });
+        vi.mocked(client.sessionNoteHistory).mockRejectedValueOnce(
+          new Error("history query failed"),
+        );
+        await act(async () => {
+          container
+            .querySelector<HTMLButtonElement>(
+              '[data-testid="session-note-history-toggle"]',
+            )!
+            .click();
+          await flush();
+        });
+        expect(
+          container.querySelector('[data-testid="session-note-history"]')
+            ?.textContent,
+        ).toContain("history query failed");
+      } finally {
+        await act(async () => {
+          root.unmount();
+          await flush();
+        });
+        container.remove();
       }
     });
   },

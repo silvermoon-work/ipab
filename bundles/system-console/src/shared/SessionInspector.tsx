@@ -1,4 +1,4 @@
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   AlertTriangle,
   ChevronLeft,
@@ -15,10 +15,13 @@ import {
   formatCidContentLink,
   shortCid,
   type CloseOperationResponse,
+  type ConsoleClientPort,
   type ConsoleCloseAction,
   type ConsoleEmbedClientPort,
   type RunEntry,
   type SessionDetailResponse,
+  type SessionNoteEvent,
+  type SessionNoteSnapshot,
 } from "./model.js";
 import { CopyContentLinkAction } from "./CopyContentLinkAction.js";
 import {
@@ -33,15 +36,18 @@ import {
   describeCleanupFact,
   describeNegotiationFact,
   describeProcessExitFact,
+  extractNoteVersionConflict,
   formatExactTimestamp,
   formatLaunchCommand,
   formatSessionDuration,
   isDangerousCloseAction,
   isForceOrCleanupAction,
   retentionStateLabel,
+  sessionNoteEventActionLabel,
   sessionPrimaryTitle,
   sessionSourceLabel,
   toneBadgeClass,
+  type NoteVersionConflictInfo,
 } from "./sessions-model.js";
 
 function deriveOpenMetadataFromDetail(
@@ -86,6 +92,12 @@ export interface SessionInspectorProps {
     action: ConsoleCloseAction,
     triggerEl?: HTMLElement | null,
   ) => void;
+  readonly onSetSessionNote?: ConsoleClientPort["setSessionNote"];
+  readonly onSessionNoteHistory?: ConsoleClientPort["sessionNoteHistory"];
+  readonly onSyncSessionNote?: (
+    sessionId: string,
+    snapshot: SessionNoteSnapshot,
+  ) => void;
   readonly embedClient?: ConsoleEmbedClientPort | null;
   readonly theme?: EmbedTheme;
   readonly embedLimits?: Partial<EmbedLimitsConfig>;
@@ -112,6 +124,9 @@ export function SessionInspector({
   onVerifyStatus,
   onOpenLogs,
   onRequestClose,
+  onSetSessionNote,
+  onSessionNoteHistory,
+  onSyncSessionNote,
   embedClient = null,
   theme = "system",
   embedLimits,
@@ -122,6 +137,46 @@ export function SessionInspector({
   onLiveSessionSnapshot,
 }: SessionInspectorProps) {
   const liveViewSectionRef = useRef<HTMLDivElement | null>(null);
+  const currentTargetId = entry ? (entry.sessionId ?? entry.runId) : null;
+  const [noteEditing, setNoteEditing] = useState(false);
+  const [noteDraft, setNoteDraft] = useState("");
+  const [noteSaving, setNoteSaving] = useState(false);
+  const [noteError, setNoteError] = useState<string | null>(null);
+  const [noteConflict, setNoteConflict] =
+    useState<NoteVersionConflictInfo | null>(null);
+  const [localNoteOverride, setLocalNoteOverride] = useState<{
+    readonly targetId: string;
+    readonly snapshot: SessionNoteSnapshot;
+  } | null>(null);
+  const [historyOpen, setHistoryOpen] = useState(false);
+  const [historyEvents, setHistoryEvents] = useState<
+    readonly SessionNoteEvent[]
+  >([]);
+  const [historyNextCursorSeq, setHistoryNextCursorSeq] = useState<
+    number | null
+  >(null);
+  const [historyLoading, setHistoryLoading] = useState(false);
+  const [historyLoadingMore, setHistoryLoadingMore] = useState(false);
+  const [historyError, setHistoryError] = useState<string | null>(null);
+  const noteSaveSeqRef = useRef(0);
+  const historyReqSeqRef = useRef(0);
+
+  useEffect(() => {
+    noteSaveSeqRef.current += 1;
+    historyReqSeqRef.current += 1;
+    setNoteEditing(false);
+    setNoteDraft("");
+    setNoteSaving(false);
+    setNoteError(null);
+    setNoteConflict(null);
+    setHistoryOpen(false);
+    setHistoryEvents([]);
+    setHistoryNextCursorSeq(null);
+    setHistoryLoading(false);
+    setHistoryLoadingMore(false);
+    setHistoryError(null);
+  }, [currentTargetId]);
+
   useEffect(() => {
     if (!isNarrow || !entry || !onCloseNarrow || closeModalOpen) return;
     const onKeyDown = (event: KeyboardEvent) => {
@@ -219,6 +274,189 @@ export function SessionInspector({
     null;
   const effectiveOutputPath =
     effectiveEntry.outputPath ?? matchedDetail?.session.outputPath ?? null;
+  const effectiveLegacySessionId =
+    effectiveEntry.legacySessionId ??
+    matchedDetail?.session.legacySessionId ??
+    null;
+
+  const entryNoteVersion =
+    typeof entry.noteVersion === "number" ? entry.noteVersion : 0;
+  const detailNoteVersion =
+    matchedDetail && typeof matchedDetail.session.noteVersion === "number"
+      ? matchedDetail.session.noteVersion
+      : -1;
+  const incomingNoteSnapshot: SessionNoteSnapshot =
+    matchedDetail && detailNoteVersion >= entryNoteVersion
+      ? {
+          note:
+            typeof matchedDetail.session.note === "string"
+              ? matchedDetail.session.note
+              : null,
+          noteUpdatedAt:
+            typeof matchedDetail.session.noteUpdatedAt === "string"
+              ? matchedDetail.session.noteUpdatedAt
+              : null,
+          noteVersion: detailNoteVersion,
+        }
+      : {
+          note: typeof entry.note === "string" ? entry.note : null,
+          noteUpdatedAt:
+            typeof entry.noteUpdatedAt === "string"
+              ? entry.noteUpdatedAt
+              : null,
+          noteVersion: entryNoteVersion,
+        };
+  const effectiveNoteSnapshot: SessionNoteSnapshot =
+    localNoteOverride &&
+    targetId !== null &&
+    localNoteOverride.targetId === targetId &&
+    localNoteOverride.snapshot.noteVersion > incomingNoteSnapshot.noteVersion
+      ? localNoteOverride.snapshot
+      : incomingNoteSnapshot;
+
+  const applyNoteSnapshot = (snapshot: SessionNoteSnapshot) => {
+    if (!targetId) return;
+    setLocalNoteOverride({ targetId, snapshot });
+    onSyncSessionNote?.(targetId, snapshot);
+  };
+
+  const loadNoteHistory = async (sessionId: string, beforeSeq?: number) => {
+    if (!onSessionNoteHistory) return;
+    const seq = ++historyReqSeqRef.current;
+    if (beforeSeq !== undefined) {
+      setHistoryLoadingMore(true);
+    } else {
+      setHistoryLoading(true);
+    }
+    setHistoryError(null);
+    try {
+      const res = await onSessionNoteHistory({
+        sessionId,
+        order: "desc",
+        limit: 50,
+        ...(beforeSeq !== undefined ? { beforeSeq } : {}),
+      });
+      if (seq !== historyReqSeqRef.current) return;
+      if (beforeSeq !== undefined) {
+        setHistoryEvents((prev) => {
+          const seen = new Set(prev.map((ev) => ev.seq));
+          const merged = [...prev];
+          for (const ev of res.events) {
+            if (!seen.has(ev.seq)) {
+              seen.add(ev.seq);
+              merged.push(ev);
+            }
+          }
+          return merged;
+        });
+      } else {
+        setHistoryEvents([...res.events]);
+      }
+      setHistoryNextCursorSeq(res.nextCursorSeq);
+    } catch (cause) {
+      if (seq !== historyReqSeqRef.current) return;
+      setHistoryError(cause instanceof Error ? cause.message : String(cause));
+    } finally {
+      if (seq === historyReqSeqRef.current) {
+        setHistoryLoading(false);
+        setHistoryLoadingMore(false);
+      }
+    }
+  };
+
+  const submitNote = async (
+    nextNote: string | null,
+    expectedNoteVersion: number,
+    options?: { readonly fromClear?: boolean },
+  ) => {
+    if (!targetId || !onSetSessionNote || noteSaving) return;
+    const seq = ++noteSaveSeqRef.current;
+    setNoteSaving(true);
+    setNoteError(null);
+    try {
+      const result = await onSetSessionNote({
+        sessionId: targetId,
+        note: nextNote,
+        expectedNoteVersion,
+      });
+      if (seq !== noteSaveSeqRef.current) return;
+      const snapshot: SessionNoteSnapshot = {
+        note: result.note,
+        noteUpdatedAt: result.noteUpdatedAt,
+        noteVersion: result.noteVersion,
+      };
+      applyNoteSnapshot(snapshot);
+      setNoteConflict(null);
+      setNoteEditing(false);
+      setNoteDraft(result.note ?? "");
+      if (historyOpen && onSessionNoteHistory) {
+        void loadNoteHistory(targetId);
+      }
+    } catch (cause) {
+      if (seq !== noteSaveSeqRef.current) return;
+      const conflictInfo = extractNoteVersionConflict(cause);
+      if (conflictInfo) {
+        if (options?.fromClear) {
+          setNoteDraft("");
+          setNoteEditing(true);
+        }
+        setNoteConflict(conflictInfo);
+        setNoteError(null);
+      } else {
+        setNoteConflict(null);
+        setNoteError(cause instanceof Error ? cause.message : String(cause));
+      }
+    } finally {
+      if (seq === noteSaveSeqRef.current) {
+        setNoteSaving(false);
+      }
+    }
+  };
+
+  const handleStartEditNote = () => {
+    setNoteDraft(effectiveNoteSnapshot.note ?? "");
+    setNoteConflict(null);
+    setNoteError(null);
+    setNoteEditing(true);
+  };
+
+  const handleCancelEditNote = () => {
+    setNoteEditing(false);
+    setNoteDraft(effectiveNoteSnapshot.note ?? "");
+    setNoteConflict(null);
+    setNoteError(null);
+  };
+
+  const handleLoadLatestConflict = () => {
+    if (!noteConflict) return;
+    const snapshot: SessionNoteSnapshot = {
+      note: noteConflict.currentNote,
+      noteUpdatedAt: noteConflict.currentNoteUpdatedAt,
+      noteVersion: noteConflict.currentNoteVersion,
+    };
+    applyNoteSnapshot(snapshot);
+    setNoteDraft(noteConflict.currentNote ?? "");
+    setNoteConflict(null);
+    setNoteError(null);
+  };
+
+  const handleOverwriteSave = () => {
+    if (!noteConflict) return;
+    void submitNote(
+      noteDraft.length === 0 ? null : noteDraft,
+      noteConflict.currentNoteVersion,
+    );
+  };
+
+  const handleToggleHistory = () => {
+    if (!targetId) return;
+    if (historyOpen) {
+      setHistoryOpen(false);
+      return;
+    }
+    setHistoryOpen(true);
+    void loadNoteHistory(targetId);
+  };
 
   const hasSeparateCandidate =
     Boolean(effectiveEntry.candidateOutputCid) &&
@@ -425,6 +663,253 @@ export function SessionInspector({
         </details>
       </section>
 
+      {/* 1.5 便签（人工 / Agent 注释，严格独立于运行时系统事实） */}
+      <section
+        className="session-detail-section session-note-section"
+        aria-label="便签"
+        data-testid="session-note-section"
+      >
+        <div className="session-note-head">
+          <div className="inspector-section-label">便签</div>
+          <span
+            className="session-note-subtitle muted"
+            data-testid="session-note-subtitle"
+          >
+            人工 / Agent 注释 · 非系统运行状态
+          </span>
+        </div>
+
+        {noteConflict && (
+          <div
+            className="alert-banner session-note-conflict"
+            role="alert"
+            data-testid="session-note-conflict-banner"
+          >
+            <div className="session-note-conflict-title">
+              便签版本冲突（服务端已更新至 v
+              {String(noteConflict.currentNoteVersion)}），你的草稿已保留。
+            </div>
+            <div className="session-note-conflict-latest">
+              最新便签：{noteConflict.currentNote ?? "（已清空）"}
+            </div>
+            {noteConflict.currentNoteUpdatedAt && (
+              <div className="session-note-conflict-time muted">
+                远端更新时间：
+                {formatExactTimestamp(noteConflict.currentNoteUpdatedAt)}
+              </div>
+            )}
+            <div className="row-actions session-note-conflict-actions">
+              <button
+                type="button"
+                className="btn btn-ghost btn-sm"
+                disabled={noteSaving}
+                data-testid="session-note-load-latest-btn"
+                onClick={handleLoadLatestConflict}
+              >
+                加载最新
+              </button>
+              <button
+                type="button"
+                className="btn btn-primary btn-sm"
+                disabled={noteSaving}
+                data-testid="session-note-overwrite-btn"
+                onClick={handleOverwriteSave}
+              >
+                覆盖保存
+              </button>
+            </div>
+          </div>
+        )}
+
+        {noteError && !noteConflict && (
+          <div
+            className="alert-banner session-note-error"
+            role="alert"
+            data-testid="session-note-error"
+          >
+            {noteError}
+          </div>
+        )}
+
+        {noteEditing ? (
+          <div className="session-note-editor">
+            <textarea
+              className="session-note-textarea"
+              aria-label="编辑便签"
+              data-testid="session-note-textarea"
+              rows={3}
+              value={noteDraft}
+              disabled={noteSaving}
+              placeholder="输入人工或 Agent 注释…"
+              onChange={(event) => {
+                setNoteDraft(event.target.value);
+              }}
+            />
+            <div className="row-actions session-note-actions">
+              <button
+                type="button"
+                className="btn btn-primary btn-sm"
+                disabled={noteSaving || !onSetSessionNote}
+                data-testid="session-note-save-btn"
+                onClick={() => {
+                  void submitNote(
+                    noteDraft.length === 0 ? null : noteDraft,
+                    effectiveNoteSnapshot.noteVersion,
+                  );
+                }}
+              >
+                保存
+              </button>
+              <button
+                type="button"
+                className="btn btn-ghost btn-sm"
+                disabled={noteSaving}
+                data-testid="session-note-cancel-btn"
+                onClick={handleCancelEditNote}
+              >
+                取消
+              </button>
+            </div>
+          </div>
+        ) : (
+          <div className="session-note-display">
+            {effectiveNoteSnapshot.note !== null ? (
+              <div
+                className="session-note-text"
+                data-testid="session-note-content"
+              >
+                {effectiveNoteSnapshot.note}
+              </div>
+            ) : (
+              <p
+                className="muted session-note-empty"
+                data-testid="session-note-empty"
+              >
+                暂无便签
+              </p>
+            )}
+            {effectiveNoteSnapshot.noteUpdatedAt && (
+              <div
+                className="session-note-meta muted"
+                data-testid="session-note-updated-at"
+              >
+                便签更新于{" "}
+                {formatExactTimestamp(effectiveNoteSnapshot.noteUpdatedAt)}
+              </div>
+            )}
+          </div>
+        )}
+
+        <div className="row-actions session-note-actions">
+          {!noteEditing && targetId && onSetSessionNote && (
+            <button
+              type="button"
+              className="btn btn-ghost btn-sm"
+              disabled={noteSaving}
+              data-testid="session-note-edit-btn"
+              onClick={handleStartEditNote}
+            >
+              编辑
+            </button>
+          )}
+          {!noteEditing &&
+            targetId &&
+            onSetSessionNote &&
+            effectiveNoteSnapshot.note !== null && (
+              <button
+                type="button"
+                className="btn btn-ghost btn-sm"
+                disabled={noteSaving}
+                data-testid="session-note-clear-btn"
+                onClick={() => {
+                  void submitNote(null, effectiveNoteSnapshot.noteVersion, {
+                    fromClear: true,
+                  });
+                }}
+              >
+                清空
+              </button>
+            )}
+          {targetId && onSessionNoteHistory && (
+            <button
+              type="button"
+              className="btn btn-ghost btn-sm"
+              aria-expanded={historyOpen}
+              data-testid="session-note-history-toggle"
+              onClick={handleToggleHistory}
+            >
+              变更历史
+            </button>
+          )}
+        </div>
+
+        {historyOpen && (
+          <div
+            className="session-note-history"
+            data-testid="session-note-history"
+          >
+            {historyLoading ? (
+              <p className="muted" role="status">
+                正在加载变更历史…
+              </p>
+            ) : historyError ? (
+              <div className="alert-banner" role="alert">
+                {historyError}
+              </div>
+            ) : historyEvents.length === 0 ? (
+              <p className="muted">暂无便签变更记录。</p>
+            ) : (
+              <>
+                <ul className="plain-list session-note-history-list">
+                  {historyEvents.map((ev) => (
+                    <li
+                      key={ev.seq}
+                      className="session-note-history-item"
+                      data-testid={`session-note-history-item-${String(ev.seq)}`}
+                    >
+                      <div className="session-note-history-item-head">
+                        <span className="mono">#{String(ev.seq)}</span>
+                        <span className="badge badge-muted">
+                          {sessionNoteEventActionLabel(ev)}
+                        </span>
+                        <span className="muted">
+                          {formatExactTimestamp(ev.createdAt)}
+                        </span>
+                      </div>
+                      <div className="session-note-history-diff">
+                        <div>
+                          <span className="muted">修改前：</span>
+                          <span>{ev.previousNote ?? "（无）"}</span>
+                        </div>
+                        <div>
+                          <span className="muted">修改后：</span>
+                          <span>{ev.nextNote ?? "（已清空）"}</span>
+                        </div>
+                      </div>
+                    </li>
+                  ))}
+                </ul>
+                {historyNextCursorSeq !== null && targetId && (
+                  <div className="row-actions">
+                    <button
+                      type="button"
+                      className="btn btn-ghost btn-sm"
+                      disabled={historyLoadingMore}
+                      data-testid="session-note-history-load-more"
+                      onClick={() => {
+                        void loadNoteHistory(targetId, historyNextCursorSeq);
+                      }}
+                    >
+                      {historyLoadingMore ? "加载中…" : "加载更多"}
+                    </button>
+                  </div>
+                )}
+              </>
+            )}
+          </div>
+        )}
+      </section>
+
       {/* 2. 现在怎样 */}
       <section className="session-detail-section" aria-label="现在怎样">
         <div className="inspector-section-label">现在怎样</div>
@@ -605,7 +1090,7 @@ export function SessionInspector({
             </dd>
           </div>
           <div className="inspector-info-row">
-            <dt>结束时间</dt>
+            <dt>运行结束时间</dt>
             <dd className="inspector-value">
               {formatExactTimestamp(entry.endedAt)}
             </dd>
@@ -1047,6 +1532,14 @@ export function SessionInspector({
                   {entry.sessionId ?? "—"}
                 </dd>
               </div>
+              {effectiveLegacySessionId && (
+                <div className="inspector-info-row inspector-info-row-stack">
+                  <dt>Legacy Session ID</dt>
+                  <dd className="mono inspector-value">
+                    {effectiveLegacySessionId}
+                  </dd>
+                </div>
+              )}
               <div className="inspector-info-row">
                 <dt>Origin / Phase</dt>
                 <dd className="mono inspector-value">

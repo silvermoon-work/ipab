@@ -21,6 +21,15 @@ export interface SystemConsoleHostPort {
     request: unknown,
     options?: { signal?: AbortSignal },
   ): Promise<unknown>;
+  setSessionNote(
+    this: void,
+    request: {
+      readonly sessionId: string;
+      readonly note: string | null;
+      readonly expectedNoteVersion: number;
+    },
+    options?: { signal?: AbortSignal },
+  ): Promise<unknown>;
   embedOpen(
     this: void,
     request: unknown,
@@ -57,6 +66,7 @@ export function requireSystemConsolePort(
     typeof port.refresh !== "function" ||
     typeof port.closePreview !== "function" ||
     typeof port.closeCommit !== "function" ||
+    typeof port.setSessionNote !== "function" ||
     typeof port.embedOpen !== "function" ||
     typeof port.embedDetach !== "function" ||
     typeof port.embedRpc !== "function" ||

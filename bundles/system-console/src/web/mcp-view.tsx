@@ -27,6 +27,8 @@ import {
   type RefreshResponse,
   type RunsResponse,
   type SessionDetailResponse,
+  type SessionNoteHistoryResponse,
+  type SetSessionNoteResult,
   type StorageResponse,
   type SwarmsResponse,
 } from "../shared/model.js";
@@ -146,6 +148,14 @@ export function createMcpConsoleClient(
     session: async (sessionId) =>
       extractStructured<SessionDetailResponse>(
         await callTool("console_session", { sessionId }),
+      ),
+    setSessionNote: async (input) =>
+      extractStructured<SetSessionNoteResult>(
+        await callTool("console_session_note_set", { ...input }),
+      ),
+    sessionNoteHistory: async (input) =>
+      extractStructured<SessionNoteHistoryResponse>(
+        await callTool("console_session_note_history", { ...input }),
       ),
     connections: async (input = {}) =>
       extractStructured<ConnectionsResponse>(

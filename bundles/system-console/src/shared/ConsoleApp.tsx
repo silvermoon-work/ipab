@@ -23,6 +23,7 @@ import {
   type RunScope,
   type RunsResponse,
   type SessionDetailResponse,
+  type SessionNoteSnapshot,
   type StorageResponse,
   type SystemSettingsSection,
 } from "./model.js";
@@ -584,6 +585,50 @@ function ConsoleAppInner({
     }
   };
 
+  const handleSyncSessionNote = useCallback(
+    (sessionId: string, snapshot: SessionNoteSnapshot) => {
+      setRuns((prev) => {
+        if (!prev) return prev;
+        const hasMatch = prev.items.some(
+          (item) => item.sessionId === sessionId || item.runId === sessionId,
+        );
+        if (!hasMatch) return prev;
+        return {
+          ...prev,
+          items: prev.items.map((item) =>
+            item.sessionId === sessionId || item.runId === sessionId
+              ? {
+                  ...item,
+                  note: snapshot.note,
+                  noteUpdatedAt: snapshot.noteUpdatedAt,
+                  noteVersion: snapshot.noteVersion,
+                }
+              : item,
+          ),
+        };
+      });
+      setSelectedSession((prev) => {
+        if (!prev) return prev;
+        if (
+          prev.session.sessionId !== sessionId &&
+          prev.session.runId !== sessionId
+        ) {
+          return prev;
+        }
+        return {
+          ...prev,
+          session: {
+            ...prev.session,
+            note: snapshot.note,
+            noteUpdatedAt: snapshot.noteUpdatedAt,
+            noteVersion: snapshot.noteVersion,
+          },
+        };
+      });
+    },
+    [],
+  );
+
   const handleVerifyCloseStatus = async () => {
     if (!client || busy) return;
     setBusy(true);
@@ -993,6 +1038,13 @@ function ConsoleAppInner({
               onRequestClose={(sessionId, action, triggerEl) =>
                 void requestClosePreview(sessionId, action, triggerEl)
               }
+              {...(client
+                ? {
+                    onSetSessionNote: client.setSessionNote,
+                    onSessionNoteHistory: client.sessionNoteHistory,
+                  }
+                : {})}
+              onSyncSessionNote={handleSyncSessionNote}
               embedClient={embedClient}
               theme={theme}
               {...(embedLimits ? { embedLimits } : {})}

@@ -176,6 +176,8 @@ function makeClient(
     fsSearch: vi.fn(),
     runs: vi.fn(),
     session: vi.fn(),
+    setSessionNote: vi.fn(),
+    sessionNoteHistory: vi.fn(),
     connections: vi.fn(),
     storage: vi.fn(),
     diagnostics: vi.fn(),

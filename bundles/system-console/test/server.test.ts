@@ -374,8 +374,34 @@ function makeMockPort(): SystemConsoleHostPort {
             controlVersion: "cv-1",
             isSelf: false,
             allowedCloseActions: [],
+            note: null,
+            noteUpdatedAt: null,
+            noteVersion: 0,
           },
           recentOperations: [],
+        });
+      }
+      if (obj.kind === "sessionNoteHistory") {
+        const histReq = req as {
+          sessionId?: string;
+          order?: "desc" | "asc";
+        };
+        return Promise.resolve({
+          sessionId: histReq.sessionId ?? "s1",
+          note: "已记录脏态原因，请勿直接关闭",
+          noteUpdatedAt: "2026-12-15T01:00:00.000Z",
+          noteVersion: 1,
+          totalEvents: 1,
+          order: histReq.order ?? "desc",
+          events: [
+            {
+              seq: 1,
+              createdAt: "2026-12-15T01:00:00.000Z",
+              previousNote: null,
+              nextNote: "已记录脏态原因，请勿直接关闭",
+            },
+          ],
+          nextCursorSeq: null,
         });
       }
       if (obj.kind === "connections") {
@@ -533,6 +559,26 @@ function makeMockPort(): SystemConsoleHostPort {
         updatedAt: "2026-12-08T01:00:01.000Z",
         error: null,
       }),
+    ),
+    setSessionNote: vi.fn(
+      (req: {
+        sessionId: string;
+        note: string | null;
+        expectedNoteVersion: number;
+      }) =>
+        Promise.resolve({
+          sessionId: req.sessionId,
+          note: req.note,
+          noteUpdatedAt: "2026-12-15T01:00:00.000Z",
+          noteVersion: req.expectedNoteVersion + 1,
+          changed: true,
+          event: {
+            seq: req.expectedNoteVersion + 1,
+            createdAt: "2026-12-15T01:00:00.000Z",
+            previousNote: null,
+            nextNote: req.note,
+          },
+        }),
     ),
     embedOpen: vi.fn((req: unknown) => {
       const obj = req as { kind?: string; sessionId?: string };
@@ -1000,7 +1046,7 @@ describe(
               }>
             | undefined) ?? [];
         const toolNames = tools.map((t) => t.name);
-        // TC-08: Strictly 16 built-in domain MCP tools + 4 app-only embed bridge tools (zero renames or console_set_default_swarm)
+        // Strictly 18 built-in domain MCP tools + 4 app-only embed bridge tools (zero renames or console_set_default_swarm)
         expect(toolNames).toEqual([
           "console_overview",
           "console_swarms",
@@ -1010,6 +1056,8 @@ describe(
           "console_fs_search",
           "console_runs",
           "console_session",
+          "console_session_note_set",
+          "console_session_note_history",
           "console_connections",
           "console_storage",
           "console_diagnostics",
@@ -1023,8 +1071,27 @@ describe(
           "console_embed_rpc",
           "console_embed_events",
         ]);
-        expect(toolNames).toHaveLength(20);
+        expect(toolNames).toHaveLength(22);
         expect(toolNames).not.toContain("console_set_default_swarm");
+
+        const noteSetTool = tools.find(
+          (t) => t.name === "console_session_note_set",
+        );
+        expect(noteSetTool?.annotations).toMatchObject({
+          readOnlyHint: false,
+          destructiveHint: false,
+          idempotentHint: true,
+          openWorldHint: false,
+        });
+        const noteHistoryTool = tools.find(
+          (t) => t.name === "console_session_note_history",
+        );
+        expect(noteHistoryTool?.annotations).toMatchObject({
+          readOnlyHint: true,
+          destructiveHint: false,
+          idempotentHint: true,
+          openWorldHint: false,
+        });
 
         for (const us01Tool of [
           "console_profile",
@@ -1068,6 +1135,18 @@ describe(
           ["console_runs", { scope: "history" }],
           ["console_runs", {}],
           ["console_session", { sessionId: "s1" }],
+          [
+            "console_session_note_set",
+            {
+              sessionId: "s1",
+              note: "已记录脏态原因，请勿直接关闭",
+              expectedNoteVersion: 0,
+            },
+          ],
+          [
+            "console_session_note_history",
+            { sessionId: "s1", limit: 20, order: "desc" },
+          ],
           ["console_connections", {}],
           ["console_storage", {}],
           ["console_diagnostics", {}],
@@ -1898,6 +1977,304 @@ describe(
       expect(resolved).toBe(true);
       expect(appChannel.closed).toBe(true);
       expect(unsubscribeSpy).toHaveBeenCalledTimes(1);
+    });
+
+    it("bridges console_session_note_set and console_session_note_history with structured error propagation (auto-19)", async () => {
+      const configBytes = new TextEncoder().encode(
+        JSON.stringify({
+          schemaVersion: 1,
+          title: "IPAB System Console",
+          defaultTab: "runs",
+        }),
+      );
+      const mcpHtml = new TextEncoder().encode(
+        "<!doctype html><html><body><div id='console'>MCP</div></body></html>",
+      );
+      const port = makeMockPort();
+      const { appChannel, hostChannel } = createPairedChannels();
+      const openChannel = vi.fn(() => Promise.resolve(appChannel));
+      const context: SystemConsoleHostContext = {
+        abiVersion: 1,
+        appCid: "bafybeigppzkbrmf56wujffnqkzq3xyxknyvx6hxbxcwd4eylyuovh4k2cm",
+        capabilities: new Set(["channels"]),
+        get: (_root, path) => {
+          const map: Record<string, Uint8Array> = {
+            "resources/console-config.json": configBytes,
+            "resources/mcp/console.html": mcpHtml,
+          };
+          const bytes = path ? map[path] : undefined;
+          if (!bytes) {
+            return Promise.reject(new Error(`Missing ${String(path)}`));
+          }
+          return Promise.resolve(makeFileNode("bafkreiresource", bytes));
+        },
+        put: () => Promise.reject(new Error("unused")),
+        openChannel,
+        systemConsole: port,
+      };
+
+      // requireSystemConsolePort rejects port missing setSessionNote
+      const portWithoutNote = { ...port } as Record<string, unknown>;
+      delete portWithoutNote["setSessionNote"];
+      expect(() =>
+        requireSystemConsolePort({
+          ...context,
+          systemConsole: portWithoutNote as unknown as SystemConsoleHostPort,
+        }),
+      ).toThrow(/context\.systemConsole/);
+
+      const pendingRpc = new Map<
+        number,
+        (msg: Record<string, unknown>) => void
+      >();
+      const unsubHost = hostChannel.onMessage((message) => {
+        const id = message["id"];
+        if (typeof id === "number" && pendingRpc.has(id)) {
+          const resolve = pendingRpc.get(id)!;
+          pendingRpc.delete(id);
+          resolve(message);
+        }
+      });
+
+      const mcpRequest = (method: string, params: unknown, id: number) =>
+        new Promise<{ result?: Record<string, unknown>; error?: unknown }>(
+          (resolve) => {
+            pendingRpc.set(id, (msg) => {
+              resolve(msg);
+            });
+            void hostChannel.send({ jsonrpc: "2.0", id, method, params });
+          },
+        );
+
+      const controller = new AbortController();
+      const serverTask = startSystemConsole(context, {
+        signal: controller.signal,
+      }).catch(() => {});
+
+      try {
+        await vi.waitFor(
+          () => {
+            expect(openChannel).toHaveBeenCalled();
+          },
+          { timeout: 10_000 },
+        );
+        await mcpRequest(
+          "initialize",
+          {
+            protocolVersion: "2025-03-26",
+            capabilities: {},
+            clientInfo: { name: "auto19-test", version: "1.0.0" },
+          },
+          1,
+        );
+        await hostChannel.send({
+          jsonrpc: "2.0",
+          method: "notifications/initialized",
+        });
+
+        // 1. Update, clear, and idempotent unchanged summary branches
+        const updateRes = await mcpRequest(
+          "tools/call",
+          {
+            name: "console_session_note_set",
+            arguments: {
+              sessionId: "S_dirty",
+              note: "已记录脏态原因，请勿直接关闭",
+              expectedNoteVersion: 0,
+            },
+          },
+          2,
+        );
+        expect(updateRes.result?.isError).not.toBe(true);
+        expect(updateRes.result?.structuredContent).toMatchObject({
+          sessionId: "S_dirty",
+          note: "已记录脏态原因，请勿直接关闭",
+          noteVersion: 1,
+          changed: true,
+        });
+        expect(JSON.stringify(updateRes.result?.content)).toContain("updated");
+
+        vi.mocked(port.setSessionNote).mockResolvedValueOnce({
+          sessionId: "S_dirty",
+          note: null,
+          noteUpdatedAt: "2026-12-15T01:02:00.000Z",
+          noteVersion: 2,
+          changed: true,
+          event: {
+            seq: 2,
+            createdAt: "2026-12-15T01:02:00.000Z",
+            previousNote: "已记录脏态原因，请勿直接关闭",
+            nextNote: null,
+          },
+        });
+        const clearRes = await mcpRequest(
+          "tools/call",
+          {
+            name: "console_session_note_set",
+            arguments: {
+              sessionId: "S_dirty",
+              note: null,
+              expectedNoteVersion: 1,
+            },
+          },
+          3,
+        );
+        expect(clearRes.result?.isError).not.toBe(true);
+        expect(JSON.stringify(clearRes.result?.content)).toContain("cleared");
+
+        vi.mocked(port.setSessionNote).mockResolvedValueOnce({
+          sessionId: "S_dirty",
+          note: null,
+          noteUpdatedAt: "2026-12-15T01:02:00.000Z",
+          noteVersion: 2,
+          changed: false,
+          event: null,
+        });
+        const unchangedRes = await mcpRequest(
+          "tools/call",
+          {
+            name: "console_session_note_set",
+            arguments: {
+              sessionId: "S_dirty",
+              note: null,
+              expectedNoteVersion: 2,
+            },
+          },
+          4,
+        );
+        expect(unchangedRes.result?.isError).not.toBe(true);
+        expect(JSON.stringify(unchangedRes.result?.content)).toContain(
+          "unchanged",
+        );
+
+        // 2. Structured NOTE_VERSION_CONFLICT error with full details
+        const conflictErr = Object.assign(
+          new Error("Session note version conflict."),
+          {
+            code: "NOTE_VERSION_CONFLICT",
+            details: {
+              sessionId: "S_dirty",
+              expectedNoteVersion: 0,
+              currentNoteVersion: 2,
+              currentNote: "远端最新便签",
+              currentNoteUpdatedAt: "2026-12-15T01:20:00.000Z",
+            },
+          },
+        );
+        vi.mocked(port.setSessionNote).mockRejectedValueOnce(conflictErr);
+        const conflictRes = await mcpRequest(
+          "tools/call",
+          {
+            name: "console_session_note_set",
+            arguments: {
+              sessionId: "S_dirty",
+              note: "过时写入",
+              expectedNoteVersion: 0,
+            },
+          },
+          5,
+        );
+        expect(conflictRes.result?.isError).toBe(true);
+        expect(conflictRes.result?.structuredContent).toMatchObject({
+          code: "NOTE_VERSION_CONFLICT",
+          details: {
+            sessionId: "S_dirty",
+            expectedNoteVersion: 0,
+            currentNoteVersion: 2,
+            currentNote: "远端最新便签",
+            currentNoteUpdatedAt: "2026-12-15T01:20:00.000Z",
+          },
+        });
+
+        // 3. Structured NOTE_TOO_LONG, NOTE_PERSIST_FAILED, SESSION_NOT_FOUND propagation
+        for (const [idx, errSpec] of [
+          {
+            code: "NOTE_TOO_LONG",
+            message: "Note exceeds max length",
+            details: { maxCodePoints: 4096, codePoints: 5000 },
+          },
+          {
+            code: "NOTE_PERSIST_FAILED",
+            message: "SQLite write failed",
+            details: { retryable: true },
+          },
+          {
+            code: "SESSION_NOT_FOUND",
+            message: "Unknown session",
+            details: { sessionId: "missing-id" },
+          },
+        ].entries()) {
+          vi.mocked(port.setSessionNote).mockRejectedValueOnce(
+            Object.assign(new Error(errSpec.message), {
+              code: errSpec.code,
+              details: errSpec.details,
+            }),
+          );
+          const errRes = await mcpRequest(
+            "tools/call",
+            {
+              name: "console_session_note_set",
+              arguments: {
+                sessionId: "S_dirty",
+                note: "test",
+                expectedNoteVersion: 0,
+              },
+            },
+            10 + idx,
+          );
+          expect(errRes.result?.isError).toBe(true);
+          expect(errRes.result?.structuredContent).toMatchObject({
+            code: errSpec.code,
+            details: errSpec.details,
+          });
+        }
+
+        // 4. History query forwarding + invalid pagination parameter combinations rejected
+        const histRes = await mcpRequest(
+          "tools/call",
+          {
+            name: "console_session_note_history",
+            arguments: {
+              sessionId: "S_dirty",
+              limit: 50,
+              order: "desc",
+              beforeSeq: 3,
+            },
+          },
+          20,
+        );
+        expect(histRes.result?.isError).not.toBe(true);
+        expect(port.query).toHaveBeenCalledWith(
+          {
+            kind: "sessionNoteHistory",
+            sessionId: "S_dirty",
+            limit: 50,
+            order: "desc",
+            beforeSeq: 3,
+          },
+          expect.anything(),
+        );
+
+        const invalidHistoryCases: Array<Record<string, unknown>> = [
+          { sessionId: "S_dirty", beforeSeq: 2, afterSeq: 1 },
+          { sessionId: "S_dirty", order: "asc", beforeSeq: 2 },
+          { sessionId: "S_dirty", order: "desc", afterSeq: 1 },
+          { sessionId: "S_dirty", limit: 201 },
+        ];
+        for (const [idx, args] of invalidHistoryCases.entries()) {
+          const res = await mcpRequest(
+            "tools/call",
+            { name: "console_session_note_history", arguments: args },
+            30 + idx,
+          );
+          expect(res.error ?? res.result?.isError).toBeTruthy();
+        }
+      } finally {
+        unsubHost();
+        controller.abort();
+        await appChannel.close("test-done");
+        await serverTask;
+      }
     });
   },
 );

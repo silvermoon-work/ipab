@@ -150,10 +150,54 @@ export interface RunPublishedInfo {
   readonly cid: string;
 }
 
+export interface SessionNoteSnapshot {
+  readonly note: string | null;
+  readonly noteUpdatedAt: string | null;
+  readonly noteVersion: number;
+}
+
+export interface SessionNoteEvent {
+  readonly seq: number;
+  readonly createdAt: string;
+  readonly previousNote: string | null;
+  readonly nextNote: string | null;
+}
+
+export interface SetSessionNoteInput {
+  readonly sessionId: string;
+  readonly note: string | null;
+  readonly expectedNoteVersion: number;
+}
+
+export interface SetSessionNoteResult extends SessionNoteSnapshot {
+  readonly sessionId: string;
+  readonly changed: boolean;
+  readonly event: SessionNoteEvent | null;
+}
+
+export type SessionNoteHistoryOrder = "desc" | "asc";
+
+export interface SessionNoteHistoryInput {
+  readonly sessionId: string;
+  readonly limit?: number;
+  readonly order?: SessionNoteHistoryOrder;
+  readonly beforeSeq?: number;
+  readonly afterSeq?: number;
+}
+
+export interface SessionNoteHistoryResponse extends SessionNoteSnapshot {
+  readonly sessionId: string;
+  readonly totalEvents: number;
+  readonly order: SessionNoteHistoryOrder;
+  readonly events: readonly SessionNoteEvent[];
+  readonly nextCursorSeq: number | null;
+}
+
 export interface RunEntry {
   readonly key: string;
   readonly runId: string | null;
   readonly sessionId: string | null;
+  readonly legacySessionId?: string | null;
   readonly origin: string;
   readonly appCid: string | null;
   readonly appTitle?: string | null;
@@ -204,6 +248,9 @@ export interface RunEntry {
   readonly logState: string;
   readonly retentionState: string;
   readonly error: string | null;
+  readonly note: string | null;
+  readonly noteUpdatedAt: string | null;
+  readonly noteVersion: number;
 }
 
 export interface RunsResponse {
@@ -270,6 +317,7 @@ export interface SessionDetailResponse {
   readonly sampledAt: string;
   readonly session: {
     readonly sessionId: string;
+    readonly legacySessionId?: string | null;
     readonly targetKind?: "session" | "history";
     readonly mode: string;
     readonly origin: string;
@@ -319,6 +367,9 @@ export interface SessionDetailResponse {
     readonly embeddedViewportCount?: number;
     readonly ephemeralOwnerSessionId?: string | null;
     readonly error?: string | null;
+    readonly note: string | null;
+    readonly noteUpdatedAt: string | null;
+    readonly noteVersion: number;
   };
   readonly recentOperations: readonly CloseOperationResponse[];
 }
@@ -742,6 +793,16 @@ export interface ConsoleClientPort {
     sessionId: string,
     signal?: AbortSignal,
   ): Promise<SessionDetailResponse>;
+  setSessionNote(
+    this: void,
+    input: SetSessionNoteInput,
+    signal?: AbortSignal,
+  ): Promise<SetSessionNoteResult>;
+  sessionNoteHistory(
+    this: void,
+    input: SessionNoteHistoryInput,
+    signal?: AbortSignal,
+  ): Promise<SessionNoteHistoryResponse>;
   connections(
     this: void,
     input?: { limit?: number; cursor?: string },

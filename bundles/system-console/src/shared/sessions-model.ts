@@ -6,6 +6,7 @@ import {
   type RunEntry,
   type RunScope,
   type RunsSampleCounts,
+  type SessionNoteEvent,
   type ShutdownNegotiationDetail,
   type ShutdownNegotiationOutcome,
 } from "./model.js";
@@ -422,10 +423,53 @@ export function matchesSessionQuery(entry: RunEntry, query: string): boolean {
     entry.sourcePath,
     entry.sourceTarget,
     entry.launchArgsText,
+    entry.note,
     entry.runId,
     entry.sessionId,
   ];
   return fields.some((field) => field?.toLowerCase().includes(q) ?? false);
+}
+
+export function sessionNoteEventActionLabel(
+  event: SessionNoteEvent,
+): "设置" | "修改" | "清空" {
+  if (event.nextNote === null) return "清空";
+  if (event.previousNote === null) return "设置";
+  return "修改";
+}
+
+export interface NoteVersionConflictInfo {
+  readonly currentNote: string | null;
+  readonly currentNoteUpdatedAt: string | null;
+  readonly currentNoteVersion: number;
+}
+
+export function extractNoteVersionConflict(
+  cause: unknown,
+): NoteVersionConflictInfo | null {
+  if (!cause || typeof cause !== "object") return null;
+  const err = cause as { code?: unknown; details?: unknown };
+  if (err.code !== "NOTE_VERSION_CONFLICT") return null;
+  if (!err.details || typeof err.details !== "object") return null;
+  const details = err.details as Record<string, unknown>;
+  const version = details["currentNoteVersion"];
+  if (
+    typeof version !== "number" ||
+    !Number.isSafeInteger(version) ||
+    version < 0
+  ) {
+    return null;
+  }
+  const rawNote = details["currentNote"];
+  const currentNote = typeof rawNote === "string" ? rawNote : null;
+  const rawUpdatedAt = details["currentNoteUpdatedAt"];
+  const currentNoteUpdatedAt =
+    typeof rawUpdatedAt === "string" ? rawUpdatedAt : null;
+  return {
+    currentNote,
+    currentNoteUpdatedAt,
+    currentNoteVersion: version,
+  };
 }
 
 export function formatRelativeTime(

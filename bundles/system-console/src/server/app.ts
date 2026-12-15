@@ -41,6 +41,8 @@ import {
   type RefreshResponse,
   type RunsResponse,
   type SessionDetailResponse,
+  type SessionNoteHistoryResponse,
+  type SetSessionNoteResult,
   type StorageResponse,
   type SwarmsResponse,
 } from "../shared/model.js";
@@ -81,6 +83,46 @@ const sessionInput = z
     sessionId: z.string().min(1).max(128),
   })
   .strict();
+const sessionNoteSetInput = z
+  .object({
+    sessionId: z.string().min(1).max(128),
+    note: z.string().nullable(),
+    expectedNoteVersion: z.number().int().min(0),
+  })
+  .strict();
+const sessionNoteHistoryToolSchema = z
+  .object({
+    sessionId: z.string().min(1).max(128),
+    limit: z.number().int().min(1).max(200).optional(),
+    order: z.enum(["desc", "asc"]).optional(),
+    beforeSeq: z.number().int().min(1).optional(),
+    afterSeq: z.number().int().min(0).optional(),
+  })
+  .strict();
+const sessionNoteHistoryInput = sessionNoteHistoryToolSchema.superRefine(
+  (value, ctx) => {
+    if (value.beforeSeq !== undefined && value.afterSeq !== undefined) {
+      ctx.addIssue({
+        code: "custom",
+        message:
+          'Parameters "beforeSeq" and "afterSeq" cannot be used together.',
+      });
+    }
+    const effectiveOrder = value.order ?? "desc";
+    if (value.beforeSeq !== undefined && effectiveOrder !== "desc") {
+      ctx.addIssue({
+        code: "custom",
+        message: 'Parameter "beforeSeq" can only be used with order="desc".',
+      });
+    }
+    if (value.afterSeq !== undefined && effectiveOrder !== "asc") {
+      ctx.addIssue({
+        code: "custom",
+        message: 'Parameter "afterSeq" can only be used with order="asc".',
+      });
+    }
+  },
+);
 const pagedInput = z
   .object({
     limit: z.number().int().min(1).max(100).optional(),
@@ -289,6 +331,22 @@ export function createConsoleService(port: SystemConsoleHostPort) {
         { kind: "session", sessionId: input.sessionId },
         optSignal(signal),
       ) as Promise<SessionDetailResponse>,
+    setSessionNote: (
+      input: z.infer<typeof sessionNoteSetInput>,
+      signal?: AbortSignal,
+    ) =>
+      port.setSessionNote(
+        input,
+        optSignal(signal),
+      ) as Promise<SetSessionNoteResult>,
+    sessionNoteHistory: (
+      input: z.infer<typeof sessionNoteHistoryToolSchema>,
+      signal?: AbortSignal,
+    ) =>
+      port.query(
+        { kind: "sessionNoteHistory", ...input },
+        optSignal(signal),
+      ) as Promise<SessionNoteHistoryResponse>,
     connections: (input: z.infer<typeof pagedInput>, signal?: AbortSignal) =>
       port.query(
         { kind: "connections", ...input },
@@ -714,6 +772,56 @@ export function createSystemConsoleMcpDefinition(
             ],
             structuredContent: data as unknown as Record<string, unknown>,
           };
+        },
+      },
+      {
+        name: "console_session_note_set",
+        description:
+          "Set, update, or clear a session note with optimistic concurrency control (expectedNoteVersion). Never modifies runtime state or close safety.",
+        inputSchema: sessionNoteSetInput,
+        viewUri: CONSOLE_VIEW_URI,
+        visibility: ["model", "app"],
+        annotations: {
+          readOnlyHint: false,
+          destructiveHint: false,
+          idempotentHint: true,
+          openWorldHint: false,
+        },
+        async handler(input, { signal }) {
+          const parsed = sessionNoteSetInput.parse(input);
+          return runEmbedTool(
+            () => service.setSessionNote(parsed, signal),
+            (data) =>
+              `Session ${data.sessionId} note v${String(data.noteVersion)} (${
+                data.changed
+                  ? data.note === null
+                    ? "cleared"
+                    : "updated"
+                  : "unchanged"
+              }).`,
+          );
+        },
+      },
+      {
+        name: "console_session_note_history",
+        description:
+          "Read append-only session note change history with cursor pagination. Read-only.",
+        inputSchema: sessionNoteHistoryToolSchema,
+        viewUri: CONSOLE_VIEW_URI,
+        visibility: ["model", "app"],
+        annotations: {
+          readOnlyHint: true,
+          destructiveHint: false,
+          idempotentHint: true,
+          openWorldHint: false,
+        },
+        async handler(input, { signal }) {
+          const parsed = sessionNoteHistoryInput.parse(input);
+          return runEmbedTool(
+            () => service.sessionNoteHistory(parsed, signal),
+            (data) =>
+              `Session ${data.sessionId} note history: ${String(data.events.length)}/${String(data.totalEvents)} event(s) (order=${data.order}).`,
+          );
         },
       },
       {

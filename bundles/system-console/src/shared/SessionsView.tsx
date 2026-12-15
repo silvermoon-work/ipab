@@ -7,12 +7,14 @@ import type {
 } from "@ipab/mcp-apps-sdk/view";
 import type {
   CloseOperationResponse,
+  ConsoleClientPort,
   ConsoleCloseAction,
   ConsoleEmbedClientPort,
   RunEntry,
   RunScope,
   RunsResponse,
   SessionDetailResponse,
+  SessionNoteSnapshot,
 } from "./model.js";
 import { SessionInspector } from "./SessionInspector.js";
 import {
@@ -102,6 +104,12 @@ export interface SessionsViewProps {
     action: ConsoleCloseAction,
     triggerEl?: HTMLElement | null,
   ) => void;
+  readonly onSetSessionNote?: ConsoleClientPort["setSessionNote"];
+  readonly onSessionNoteHistory?: ConsoleClientPort["sessionNoteHistory"];
+  readonly onSyncSessionNote?: (
+    sessionId: string,
+    snapshot: SessionNoteSnapshot,
+  ) => void;
   readonly embedClient?: ConsoleEmbedClientPort | null;
   readonly theme?: EmbedTheme;
   readonly embedLimits?: Partial<EmbedLimitsConfig>;
@@ -130,6 +138,9 @@ export function SessionsView({
   onVerifyStatus,
   onOpenLogs,
   onRequestClose,
+  onSetSessionNote,
+  onSessionNoteHistory,
+  onSyncSessionNote,
   embedClient = null,
   theme = "system",
   embedLimits,
@@ -518,6 +529,19 @@ export function SessionsView({
                           <div className="session-row-args session-launch-args mono">
                             {commandPreview}
                           </div>
+                          {typeof item.note === "string" && (
+                            <div
+                              className="session-row-note"
+                              data-testid="session-row-note"
+                              title={
+                                item.noteUpdatedAt
+                                  ? `便签更新于 ${formatExactTimestamp(item.noteUpdatedAt)}（${item.noteUpdatedAt}）`
+                                  : item.note
+                              }
+                            >
+                              便签：{item.note.replace(/\s+/g, " ")}
+                            </div>
+                          )}
                         </div>
 
                         <div className="session-row-status">
@@ -595,6 +619,9 @@ export function SessionsView({
               {...(onVerifyStatus ? { onVerifyStatus } : {})}
               onOpenLogs={onOpenLogs}
               onRequestClose={onRequestClose}
+              {...(onSetSessionNote ? { onSetSessionNote } : {})}
+              {...(onSessionNoteHistory ? { onSessionNoteHistory } : {})}
+              {...(onSyncSessionNote ? { onSyncSessionNote } : {})}
               embedClient={embedClient}
               theme={theme}
               {...(embedLimits ? { embedLimits } : {})}

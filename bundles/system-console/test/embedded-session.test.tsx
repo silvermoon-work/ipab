@@ -465,9 +465,41 @@ function makeBaseClient(
           controlVersion: "cv-1",
           isSelf: false,
           allowedCloseActions: [],
+          note: null,
+          noteUpdatedAt: null,
+          noteVersion: 0,
         },
         recentOperations: [],
       }),
+    ),
+    setSessionNote: vi.fn<ConsoleClientPort["setSessionNote"]>(
+      ({ sessionId, note, expectedNoteVersion }) =>
+        Promise.resolve({
+          sessionId,
+          note,
+          noteUpdatedAt: "2026-12-14T01:00:00.000Z",
+          noteVersion: expectedNoteVersion + 1,
+          changed: true,
+          event: {
+            seq: expectedNoteVersion + 1,
+            createdAt: "2026-12-14T01:00:00.000Z",
+            previousNote: null,
+            nextNote: note,
+          },
+        }),
+    ),
+    sessionNoteHistory: vi.fn<ConsoleClientPort["sessionNoteHistory"]>(
+      ({ sessionId, order = "desc" }) =>
+        Promise.resolve({
+          sessionId,
+          note: null,
+          noteUpdatedAt: null,
+          noteVersion: 0,
+          totalEvents: 0,
+          order,
+          events: [],
+          nextCursorSeq: null,
+        }),
     ),
     connections: vi.fn(() =>
       Promise.resolve({
@@ -586,6 +618,9 @@ function makeRunEntry(
     logState: "ok",
     retentionState: "active",
     error: null,
+    note: null,
+    noteUpdatedAt: null,
+    noteVersion: 0,
     ...overrides,
   };
 }
@@ -619,6 +654,9 @@ function makeSessionDetail(
       controlVersion: "cv-1",
       isSelf: false,
       allowedCloseActions: [],
+      note: null,
+      noteUpdatedAt: null,
+      noteVersion: 0,
       ...overrides,
     },
     recentOperations: [],
@@ -690,6 +728,7 @@ describe(
         refresh: vi.fn(() => Promise.resolve({})),
         closePreview: vi.fn(() => Promise.resolve({})),
         closeCommit: vi.fn(() => Promise.resolve({})),
+        setSessionNote: vi.fn(() => Promise.resolve({})),
         embedOpen: vi.fn(() => Promise.resolve(openHandle)),
         embedDetach: vi.fn(() => Promise.resolve(detachResult)),
         embedRpc: vi.fn(() => Promise.resolve(rpcResult)),

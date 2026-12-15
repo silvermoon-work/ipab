@@ -491,7 +491,7 @@ export class ContextHandler {
       if (operation === "consoleSetSessionNote") {
         if (!this.consoleHandlers.setSessionNote)
           throw new HostError(
-            "Caller does not hold System Console edit-session-note capability.",
+            "Caller does not hold System Console session.note.edit capability.",
             1,
             "CONSOLE_FORBIDDEN",
             "execution",
@@ -501,7 +501,7 @@ export class ContextHandler {
       if (operation === "consoleEmbedOpen") {
         if (!this.consoleHandlers.embedOpen)
           throw new HostError(
-            "Caller does not hold System Console embed-session capability.",
+            "Caller does not hold System Console session.embed capability.",
             1,
             "EMBED_FORBIDDEN",
             "execution",
@@ -511,7 +511,7 @@ export class ContextHandler {
       if (operation === "consoleEmbedDetach") {
         if (!this.consoleHandlers.embedDetach)
           throw new HostError(
-            "Caller does not hold System Console embed-session capability.",
+            "Caller does not hold System Console session.embed capability.",
             1,
             "EMBED_FORBIDDEN",
             "execution",
@@ -521,7 +521,7 @@ export class ContextHandler {
       if (operation === "consoleEmbedRpc") {
         if (!this.consoleHandlers.embedRpc)
           throw new HostError(
-            "Caller does not hold System Console embed-session capability.",
+            "Caller does not hold System Console session.embed capability.",
             1,
             "EMBED_FORBIDDEN",
             "execution",
@@ -530,7 +530,7 @@ export class ContextHandler {
       }
       if (!this.consoleHandlers.embedEvents)
         throw new HostError(
-          "Caller does not hold System Console embed-session capability.",
+          "Caller does not hold System Console session.embed capability.",
           1,
           "EMBED_FORBIDDEN",
           "execution",

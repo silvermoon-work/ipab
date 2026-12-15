@@ -1039,6 +1039,47 @@ describe("runPreparedApp", { tags: ["unit"] }, () => {
     return entryPath;
   }
 
+  it("TC-06: starts the prepared browser only on MCP after an embed-first reservation", async () => {
+    const entryPath = await writeChildScript(`
+      const assert = require("node:assert/strict");
+      (async()=>{
+        assert.equal(process.env.IPAB_SESSION_EMBED_ALLOWLIST,undefined);
+        const embed=await globalThis.ipab.openChannel("ipab.embed/v1");
+        const mcp=await globalThis.ipab.openChannel("ipab.mcp");
+        await embed.close();
+        await mcp.close();
+        process.exit(0);
+      })().catch(error=>{console.error(error);process.exit(1);});
+    `);
+    const mock = createMockDaemonClient();
+    mock.channelOpenMock.mockResolvedValueOnce({
+      channelId: "ch-embed",
+      maxFrameBytes: 65536,
+      sessionId: "sess-1",
+      browserHostPath: "/must-not-open",
+    });
+    const openUrl = vi.fn();
+    vi.stubEnv("IPAB_SESSION_EMBED_ALLOWLIST", SAMPLE_APP_CID);
+    try {
+      expect(
+        await runPreparedApp(
+          mock.client,
+          makePreparedRun({ entryPath, origin: "exec" }),
+          () => {},
+          { openUrl },
+        ),
+      ).toBe(0);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+    expect(mock.channelOpenMock.mock.calls.map((call) => call[1].name)).toEqual(
+      ["ipab.embed/v1", "ipab.mcp"],
+    );
+    expect(openUrl).toHaveBeenCalledExactlyOnceWith(
+      "http://127.0.0.1:43210/ui/sessions/sess-1?token=ui-token",
+    );
+  });
+
   it.each(["open", "exec"] as const)(
     "bridges %s App channels, routes replies, opens only the Browser Host URL, and closes by IPC",
     async (origin) => {

@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
+  cp,
   mkdir,
   readFile,
   readdir,
@@ -13,14 +14,16 @@ import { promisify } from "node:util";
 import { dirname, join, resolve } from "node:path";
 import { CarBlockIterator } from "@ipld/car/iterator";
 import { encodeSchema } from "@ipab/bundle";
-import { stringify } from "yaml";
+import { parse, stringify } from "yaml";
+import { appSchemaCid } from "../src/app-definition.js";
 import { readSupportedSchemas } from "../src/supported-schemas.js";
 import { buildApp, prepareApp } from "../src/app-authoring.js";
 import { object } from "../src/errors.js";
-import { fixture } from "./helpers.js";
+import { cli, fixture } from "./helpers.js";
 import { buildChain, projectBuild } from "../src/app-prebuild.js";
 import {
   dualEntryProject,
+  initHookProject,
   initApp,
   loadCar,
   projectToolBuild,
@@ -61,6 +64,125 @@ describe("App-first authoring prebuild", { tags: ["release-e2e"] }, () => {
     vi.restoreAllMocks();
     vi.unstubAllEnvs();
     await work.cleanup();
+  });
+
+  it.each(["node", "ipab-prebuild"])(
+    "builds the exact optional embed declaration with %s",
+    { timeout: 90_000 },
+    async (strategy) => {
+      const prebuilt = strategy === "ipab-prebuild";
+      if (prebuilt) await dualEntryProject(project, buildSignal);
+      else await initHookProject(project, buildSignal);
+      await mkdir(join(project, "dist"), { recursive: true });
+      const configPath = join(project, "ipab.yaml");
+      const config = object(
+        parse(await readFile(configPath, "utf8")) as unknown,
+        "config",
+      );
+      const path = "resources/ipab-capabilities.v1.json";
+      const build = async (overrides: Record<string, unknown>) => {
+        await writeFile(configPath, stringify({ ...config, ...overrides }));
+        const prepared = await prepareApp(project, {
+          includeSource: false,
+          replace: true,
+          signal: buildSignal,
+        });
+        const output = join(project, "dist", "app.car");
+        const response = await cli(work.stateDir, [
+          "bundle",
+          "assemble",
+          prepared.directory,
+          "--output",
+          output,
+          "--replace",
+          "--no-import",
+        ]);
+        expect(response.code, response.err).toBe(0);
+        const assembled = await loadCar(output);
+        const source = join(work.root, assembled.cid.toString());
+        await cp(prepared.directory, source, {
+          recursive: true,
+          filter: (file) => !file.endsWith("ipab.build.yaml"),
+        });
+        const built = await cli(work.stateDir, [
+          "bundle",
+          "build",
+          source,
+          "--output",
+          output,
+          "--replace",
+          "--no-import",
+        ]);
+        expect(built.code, built.err).toBe(0);
+        const bundle = await loadCar(output);
+        expect(bundle.cid.toString()).toBe(assembled.cid.toString());
+        return bundle;
+      };
+      const baseline = await build({});
+      const empty = await build({ capabilities: [] });
+      expect(empty.cid.toString()).toBe(baseline.cid.toString());
+      expect(empty.files).not.toContain(path);
+      const requested = await build({ capabilities: ["session.embed"] });
+      expect(requested.files).toEqual([...baseline.files, path].sort());
+      expect(requested.schemaKey).toBe(appSchemaCid.toString());
+      const contents = async (bundle: typeof requested, name: string) =>
+        Buffer.from(
+          await new Response(await bundle.readFile(name)).arrayBuffer(),
+        );
+      expect(await contents(requested, path)).toEqual(
+        Buffer.from('{"version":1,"capabilities":["session.embed"]}\n'),
+      );
+      for (const file of baseline.files)
+        expect(await contents(requested, file)).toEqual(
+          await contents(baseline, file),
+        );
+      if (!prebuilt) return;
+      const name = "ipab-capabilities.v1.json";
+      const script = join(project, "compile.cjs");
+      await writeFile(
+        script,
+        `${await readFile(script, "utf8")}\nwriteFileSync(join(out, "${name}"),"legacy");`,
+      );
+      const legacy = await build({ resources: [name] });
+      expect((await contents(legacy, path)).toString()).toBe("legacy");
+    },
+  );
+
+  it("rejects invalid and nested declarations and resource root conflicts before prebuild", async () => {
+    await dualEntryProject(project, buildSignal);
+    const configPath = join(project, "ipab.yaml");
+    const config = object(
+      parse(await readFile(configPath, "utf8")) as unknown,
+      "config",
+    );
+    const reject = async (overrides: Record<string, unknown>) => {
+      await writeFile(configPath, stringify({ ...config, ...overrides }));
+      await expect(buildProject({ includeSource: false })).rejects.toThrow(
+        /capabilit|Invalid App metadata fields/i,
+      );
+    };
+    for (const capabilities of [
+      null,
+      "session.embed",
+      [true],
+      ["session.embed", "session.embed"],
+      ["Session.embed"],
+      ["unknown"],
+      ["embed-session"],
+      ["daemon.observe"],
+      ["session.close"],
+      ["session.note.edit"],
+      ["session.open"],
+      ["session.spawn"],
+    ])
+      await reject({ capabilities });
+    await reject({ app: { capabilities: ["session.embed"] } });
+    for (const name of [
+      "ipab-capabilities.v1.json",
+      "IPAB-Capabilities.v1.JSON",
+      "ipab-capabilities.v1.json/index.html",
+    ])
+      await reject({ capabilities: ["session.embed"], resources: [name] });
   });
 
   it(

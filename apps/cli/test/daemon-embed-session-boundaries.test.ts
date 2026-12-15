@@ -14,6 +14,14 @@ import type { JsonRpcMessage } from "@ipab/app-sdk";
 import type { KernelChannelEndpoint } from "@ipab/app-sdk/protocol";
 import { HostError } from "../src/host-error.js";
 
+function deferred() {
+  let resolve!: () => void;
+  const promise = new Promise<void>((done) => {
+    resolve = done;
+  });
+  return { resolve, promise };
+}
+
 function fixture(limits?: Partial<EmbedLimitsConfig>) {
   const records = new Map<string, EmbedHostSessionRecord>();
   const listeners = new Map<string, (event: SessionStateEvent) => void>();
@@ -44,19 +52,19 @@ function fixture(limits?: Partial<EmbedLimitsConfig>) {
       embeddedViewports: new Map(),
       childEmbedIds: new Set(),
       ephemeralLifecycle: { kind: "managed" },
-      embedDepth: 0,
       eventSeq: 0,
     });
   }
   const host = {
+    retainEmbedSave: vi.fn<NonNullable<EmbedRegistryHost["retainEmbedSave"]>>(
+      () => Promise.resolve(),
+    ),
     getEmbedSessionRecord: vi.fn((id: string) => records.get(id) ?? null),
     getDaemonPort: vi.fn((): number | null => null),
     getBuiltinConsoleCid: vi.fn((): string | null => null),
     isConsoleSession: vi.fn(() => false),
     hasActiveSessionClients: vi.fn(() => false),
-    effectiveEmbedDepth: vi.fn(
-      (id: string) => records.get(id)?.embedDepth ?? 0,
-    ),
+    matchesEmbedScope: vi.fn(() => true),
     getSessionBrowserSnapshot: vi.fn(
       (id: string): SessionBrowserSnapshot | null => {
         const rec = records.get(id);
@@ -119,11 +127,6 @@ function fixture(limits?: Partial<EmbedLimitsConfig>) {
     >((id, ephemeralLifecycle) => {
       patch(id, { ephemeralLifecycle });
     }),
-    setSessionEmbedDepth: vi.fn<EmbedRegistryHost["setSessionEmbedDepth"]>(
-      (id, embedDepth) => {
-        patch(id, { embedDepth });
-      },
-    ),
     resolveOpenTargetForEmbed: vi.fn<
       EmbedRegistryHost["resolveOpenTargetForEmbed"]
     >(() =>
@@ -201,6 +204,89 @@ describe(
   "embedded session asynchronous boundaries",
   { tags: ["unit", "mock"] },
   () => {
+    it("TC-17: serializes saves, retries only the original attachment and drains ownership references", async () => {
+      const f = fixture();
+      const a = await f.attach();
+      const b = await f.attach();
+      const cid = "bafkreifsmqusgnamugmhqv3punjof5qmgdtz6bz26pp6ahzl25sijeukd4";
+      const barrier = deferred();
+      f.host.callTool.mockResolvedValue({
+        result: {
+          content: [],
+          structuredContent: { status: "saved", bundleCid: cid },
+        },
+      });
+      f.host.retainEmbedSave.mockImplementationOnce(
+        async (_parent, _child, _cid, _live, verified) => {
+          verified();
+          await barrier.promise;
+          throw new Error("store unavailable");
+        },
+      );
+      const save = (embedId: string) =>
+        f.manager.handleEmbedRpc("parent", {
+          embedId,
+          payload: {
+            jsonrpc: "2.0",
+            id: 1,
+            method: "tools/call",
+            params: { name: "save" },
+          },
+        });
+      const events = (embedId: string) =>
+        f.manager.pollEmbedEvents("parent", { embedId, timeoutMs: 0 });
+      const first = save(a.embedId);
+      await vi.waitFor(() => {
+        expect(f.host.retainEmbedSave).toHaveBeenCalledOnce();
+      });
+      const second = save(b.embedId);
+      const drained = vi.fn();
+      const done = f.manager.drainSaves("child").then(drained);
+      expect(
+        (await events(b.embedId)).snapshot.retainedBundleCid,
+      ).toBeUndefined();
+      expect(f.host.callTool).toHaveBeenCalledOnce();
+      expect(drained).not.toHaveBeenCalled();
+      barrier.resolve();
+      expect((await first).payload).toMatchObject({
+        error: { data: { errorCode: "EMBED_SAVE_FAILED" } },
+      });
+      expect((await second).payload).toHaveProperty("result");
+      await done;
+      expect(drained).toHaveBeenCalledOnce();
+      await events(b.embedId);
+      expect(f.host.retainEmbedSave).toHaveBeenCalledTimes(2);
+      const retry = await events(a.embedId);
+      expect(retry.snapshot.retainedBundleCid).toBe(cid);
+      expect(retry.seq).toBeGreaterThan(0);
+      expect((await events(a.embedId)).seq).toBe(retry.seq);
+      expect(f.host.retainEmbedSave).toHaveBeenCalledTimes(3);
+      expect(f.host.callTool).toHaveBeenCalledTimes(2);
+    });
+
+    it("TC-14: reserves before resolution, frees a cancelled slot and rejects a late registration", async () => {
+      const f = fixture({ maxEmbedsPerParent: 1 });
+      const gate = deferred();
+      f.host.ensureSessionReady.mockReturnValueOnce(gate.promise);
+      const scope = new AbortController();
+      const opening = f.manager.openEmbed(
+        "parent",
+        { kind: "session", sessionId: "child" },
+        { kind: "privileged-console" },
+        scope.signal,
+      );
+      await expect(f.spawn()).rejects.toMatchObject({
+        code: "EMBED_QUOTA_EXCEEDED",
+      });
+      expect(f.host.resolveOpenTargetForEmbed).not.toHaveBeenCalled();
+      scope.abort();
+      await expect(opening).rejects.toMatchObject({ code: "EMBED_REVOKED" });
+      const next = await f.attach();
+      gate.resolve();
+      await f.manager.detachAllForParent("parent", { scope: scope.signal });
+      expect(f.manager.getActiveAttachmentCount()).toBe(1);
+      expect(f.manager.getAttachment(next.embedId)).toBeDefined();
+    });
     it("supports JSON-RPC and legacy channel envelopes and isolates per-request failures", async () => {
       const f = fixture();
       let receive: (message: JsonRpcMessage) => void = () => {};
@@ -235,7 +321,8 @@ describe(
       const handler = createEmbedKernelChannelHandler({
         manager: f.manager,
         callerSessionId: "parent",
-        canReadTarget: () => true,
+        resolveTarget: async (spec) =>
+          (await f.host.resolveOpenTargetForEmbed(spec))!,
       });
       await handler.onOpen(endpoint, {
         appCid: "parent-app",
@@ -280,7 +367,9 @@ describe(
             payload: { jsonrpc: "2.0", id: 3, method: "tools/list" },
           },
         }),
-      ).toMatchObject({ result: { payload: { result: { tools: [] } } } });
+      ).toMatchObject({
+        result: { payload: { result: { tools: [{ name: "save" }] } } },
+      });
       expect(
         await request({
           id: 4,
@@ -446,9 +535,9 @@ describe(
             scenario === "parent-during-auth"
               ? {
                   kind: "scoped-app",
-                  canReadTarget: () => {
+                  resolveTarget: async (spec) => {
                     f.records.delete("parent");
-                    return true;
+                    return (await f.host.resolveOpenTargetForEmbed(spec))!;
                   },
                 }
               : { kind: "privileged-console" },
@@ -640,7 +729,7 @@ describe(
         "parent-closed",
         "child-closed",
         "console-recursion",
-        "depth",
+        "ordinary-recursion",
       ] as const) {
         const f = fixture();
         const h = await f.attach();
@@ -657,11 +746,12 @@ describe(
         if (change === "child-closed") f.patch("child", { status: "finished" });
         if (change === "console-recursion")
           f.host.isConsoleSession.mockReturnValue(true);
-        if (change === "depth") f.patch("child", { embedDepth: 2 });
+        if (change === "ordinary-recursion")
+          f.patch("child", { appCid: "parent-app" });
         expect(f.manager.verifyEmbedToken("child", token)).toMatchObject({
           ok: false,
           code:
-            change === "console-recursion" || change === "depth"
+            change === "console-recursion" || change === "ordinary-recursion"
               ? "EMBED_NESTING_FORBIDDEN"
               : "EMBED_REVOKED",
         });
@@ -687,8 +777,8 @@ describe(
       f.manager.registerEmbedSseCloser(headless.embedId, () => {})();
     });
 
-    it("revokes token access when a child's existing subtree exceeds the live depth budget", async () => {
-      const f = fixture({ maxEmbedDepth: 2 });
+    it("preserves a token for deeper children with distinct App identities", async () => {
+      const f = fixture();
       const h = await f.attach();
       if (h.uiKind !== "mcp-app") throw new Error("Expected MCP view");
       const token = new URL(
@@ -698,19 +788,17 @@ describe(
       f.records.set("grandchild", {
         ...f.records.get("child")!,
         sessionId: "grandchild",
+        appCid: "grandchild-app",
         childEmbedIds: new Set(),
         embeddedViewports: new Map(),
       });
-      f.patch("child", { embedDepth: 1 });
       await f.manager.openEmbed(
         "child",
         { kind: "session", sessionId: "grandchild" },
         { kind: "privileged-console" },
       );
-      f.patch("child", { embedDepth: 2 });
       expect(f.manager.verifyEmbedToken("child", token)).toMatchObject({
-        ok: false,
-        code: "EMBED_NESTING_FORBIDDEN",
+        ok: true,
       });
       await f.manager.detachAllForParent("child");
       await f.manager.detachAllForParent("parent");
@@ -864,7 +952,7 @@ describe(
       expect(f.host.closeSessionForEmbed).not.toHaveBeenCalled();
     });
 
-    it("resolves view metadata after lazy frame loading and rejects an attach at the depth limit", async () => {
+    it("resolves lazy view metadata and ignores legacy depth metadata", async () => {
       const f = fixture();
       f.host.resolveViewFramePath.mockReturnValueOnce(null);
       f.host.fetchViewHtml.mockResolvedValueOnce({
@@ -878,19 +966,17 @@ describe(
       const h = await f.attach();
       expect(h).toMatchObject({ uiKind: "mcp-app", prefersBorder: true });
       await f.manager.detachEmbed("parent", { embedId: h.embedId });
-      f.patch("parent", { embedDepth: 1 });
-      await expect(f.attach()).rejects.toMatchObject({
-        code: "EMBED_MAX_DEPTH_EXCEEDED",
-      });
+      await expect(f.attach()).resolves.toMatchObject({ uiKind: "mcp-app" });
     });
 
     it("keeps duplicate view attachments independent when composing a shared child subtree", async () => {
-      const f = fixture({ maxEmbedDepth: 3 });
+      const f = fixture();
       const first = await f.attach();
       const second = await f.attach();
       f.records.set("outer", {
         ...f.records.get("parent")!,
         sessionId: "outer",
+        appCid: "outer-app",
         childEmbedIds: new Set(),
         embeddedViewports: new Map(),
       });
@@ -905,6 +991,7 @@ describe(
       f.records.set("leaf", {
         ...f.records.get("child")!,
         sessionId: "leaf",
+        appCid: "leaf-app",
         childEmbedIds: new Set(),
         embeddedViewports: new Map(),
       });

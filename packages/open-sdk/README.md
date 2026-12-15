@@ -1,10 +1,29 @@
 # @ipab/open-sdk
 
 Layer 2 IPAB Open document domain framework built on `@ipab/app-sdk` (Layer 0)
-and `@ipab/mcp-apps-sdk` (Layer 1). Open Viewers and Editors communicate
-exclusively over the zero-port `ipab.mcp` channel
-(`context.openChannel("ipab.mcp")`) with no local HTTP listener and no `stdout`
-descriptor protocol.
+and `@ipab/mcp-apps-sdk` (Layer 1). Open Viewers and Editors expose their MCP
+tools over the zero-port `ipab.mcp` channel (`context.openChannel("ipab.mcp")`)
+with no local HTTP listener and no `stdout` descriptor protocol.
+
+## Embedding another Open App
+
+Only the **container** needs the additional `ipab.embed/v1` channel. Declare
+`capabilities: [session.embed]` at the top level of `ipab.yaml`, build the App,
+then have the host approve its exact App CID in `IPAB_SESSION_EMBED_ALLOWLIST`
+and restart the Daemon. Repeat approval for new versions. Each nested container
+needs independent approval. Follow the
+[Open App walkthrough](../../docs/open-app.md#embedding-child-sessions) to open
+a readable target, mount the returned `frameUrl` unchanged and forward `rpc` and
+`events` via the container's own tools. Dispose the bridge and send `detach` on
+unmount. Never derive frame URLs from asset CIDs or retry a denied channel
+through System Console.
+
+Read-only attachments cannot save or mutate drafts. A writable Editor's
+successful `save` result still carries `structuredContent.bundleCid`. The parent
+can read handed-off Bundles after detach until its run ends; this is neither a
+permanent pin nor authority to update a Swarm path. The optional `events`
+snapshot `retainedBundleCid` reports handoff, not merely a dirty state change or
+a `confirmedCid` update.
 
 ## Two-tier single-package architecture: Viewer / Editor
 

@@ -931,7 +931,7 @@ export function createEmbeddedSessionHostBridge(
     if (disposed) return;
     options.onError?.({
       code: "IFRAME_LOAD_ERROR",
-      message: `Embedded session iframe failed to load "${mcpHandle.frameUrl}".`,
+      message: "Embedded session iframe failed to load.",
     });
   }
 

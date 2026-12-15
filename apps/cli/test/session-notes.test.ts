@@ -35,6 +35,7 @@ import { State, STATE_SCHEMA_VERSION, type RunRecord } from "../src/state.js";
 import { openStateStorage } from "../src/state-storage.js";
 import {
   createConsoleGrant,
+  type ConsolePermission,
   type ConsoleRunEntry,
   type RunsResponse,
   type SessionDetailResponse,
@@ -206,9 +207,7 @@ describe(
 
     function makeLiveConsoleGrant(
       service: DaemonService,
-      permissions?: readonly (
-        "observe" | "close-session" | "embed-session" | "edit-session-note"
-      )[],
+      permissions?: readonly ConsolePermission[],
     ) {
       const consoleCid = service.builtins.appCids.get("console")!;
       const runId = randomUUID();
@@ -2200,7 +2199,7 @@ describe(
     });
 
     // ---- auto-19: Console minimal permission & IPC roundtrip ----
-    it("auto-19: enforces edit-session-note permission and bridges setSessionNote + conflict details over IPC", async () => {
+    it("auto-19: enforces session.note.edit permission and bridges setSessionNote + conflict details over IPC", async () => {
       const { client, service, work } = await bootDaemon();
       const sDirty = (await client.sessions.register({ mode: "open" }))
         .sessionId;
@@ -2216,17 +2215,17 @@ describe(
         }),
       ).toBeNull();
 
-      // Trusted builtin://console default grant includes edit-session-note
+      // Trusted builtin://console default grant includes session.note.edit
       const { grant: fullGrant, cleanup: cleanupFull } =
         makeLiveConsoleGrant(service);
-      expect(fullGrant.permissions).toContain("edit-session-note");
+      expect(fullGrant.permissions).toContain("session.note.edit");
 
-      // Downgraded grant without edit-session-note is rejected on setSessionNote
+      // Downgraded grant without session.note.edit is rejected on setSessionNote
       const { grant: readOnlyGrant, cleanup: cleanupReadOnly } =
         makeLiveConsoleGrant(service, [
-          "observe",
-          "close-session",
-          "embed-session",
+          "daemon.observe",
+          "session.close",
+          "session.embed",
         ]);
       await expect(
         service.systemConsole.setSessionNote(
@@ -2239,7 +2238,7 @@ describe(
 
       // Grant without observe is rejected on sessionNoteHistory
       const { grant: noObserveGrant, cleanup: cleanupNoObs } =
-        makeLiveConsoleGrant(service, ["edit-session-note"]);
+        makeLiveConsoleGrant(service, ["session.note.edit"]);
       await expect(
         service.systemConsole.query(
           noObserveGrant,

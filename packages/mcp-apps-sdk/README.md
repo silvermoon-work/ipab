@@ -13,6 +13,34 @@ finish/cancel), build on Layer 2 [`@ipab/open-sdk`](../open-sdk/README.md); for
 standalone non-MCP local Web Apps, use
 [`@ipab/web-app-sdk`](../web-app-sdk/README.md).
 
+## Embedding a child Session
+
+Declare `capabilities: [session.embed]` at the top level of `ipab.yaml`. The
+host must list the **built App CID** in the comma-separated
+`IPAB_SESSION_EMBED_ALLOWLIST` and restart the Daemon. A rebuild with a new CID
+requires a new grant. Each container in a chain needs its own grant; the legacy
+`maxEmbedDepth` setting no longer governs authorization.
+
+On the Node side, use `await context.openChannel("ipab.embed/v1")` and send
+JSON-RPC `open` with `params: { kind: "target", target: bundleCid }`. Use a
+complete CID or a permitted `ipab://` URI, not a local path or session ID. Relay
+`rpc`, `events` and `detach` only for the returned attachment. Do not retry
+`CHANNEL_FORBIDDEN` through Console APIs. An older host may instead report
+`CHANNEL_UNSUPPORTED` or `CHANNEL_NOT_FOUND`.
+
+In the parent view use `createEmbeddedSessionHostBridge` with the returned
+handle. Use `frameUrl` unchanged, including its query: identical assets may have
+different frame policies. Never log or persist the URL. Keep the sandbox and
+report CSP failures instead of falling back to `srcdoc`. Dispose the bridge and
+send `detach` when unmounting.
+
+Read-only attachments allow explicitly safe queries, not mutations. After a
+successful `save`, `events.snapshot.retainedBundleCid` identifies the latest
+Bundle retained for this attachment. Unlike `confirmedCid`, it confirms that the
+parent can read the saved version even after detach. Earlier successful versions
+remain readable until the parent run ends; this is neither permanent pinning nor
+permission to write a path.
+
 ## Installation
 
 ```sh

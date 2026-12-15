@@ -1300,7 +1300,11 @@ describe(
       );
 
       // First events batch: seq 5, dirty: true -> updates status, advances afterSeq to 5, notifies child.
-      const dirtySnap = makeSnapshot({ status: "active", dirty: true });
+      const dirtySnap = makeSnapshot({
+        status: "active",
+        dirty: true,
+        retainedBundleCid: "bafyretained",
+      });
       resolveFirstPoll({
         embedId: handle.embedId,
         seq: 5,
@@ -1324,6 +1328,7 @@ describe(
           sessionId: "s4",
           status: "active",
           seq: 5,
+          snapshot: { retainedBundleCid: "bafyretained" },
         },
       });
 

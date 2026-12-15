@@ -63,6 +63,8 @@ export interface EmbedSessionSnapshot {
   readonly appCid: string | null;
   readonly readOnly: boolean;
   readonly confirmedCid: string | null;
+  /** The last saved Bundle independently retained by this attachment's parent run. */
+  readonly retainedBundleCid?: string;
   readonly dirty: boolean;
   readonly pendingDraft: object | null;
   readonly webUrl: string | null;
@@ -382,6 +384,7 @@ export interface EmbedEventsResponse {
 }
 
 export interface EmbedLimitsConfig {
+  /** @deprecated Parsed for legacy peers only. New hosts authorize each parent independently. */
   readonly maxEmbedDepth: number;
   readonly maxEmbedsPerParent: number;
   readonly ephemeralCleanupGraceMs: number;

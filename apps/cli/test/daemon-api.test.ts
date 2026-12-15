@@ -72,6 +72,7 @@ import { privateDirectory, writePrivate } from "../src/swarm-files.js";
 import {
   app as makeAppBundle,
   content as makeContentBundle,
+  importFiles,
   schemaCar,
 } from "./helpers.js";
 import type * as Identity from "../src/identity.js";
@@ -2501,6 +2502,528 @@ describe("daemon HTTP loopback API and client", { tags: ["unit"] }, () => {
     },
   );
 
+  it.each(["ipab.embed/v1", "ipab.mcp"])(
+    "TC-03/06/08: binds both prepared channels to one granted run, %s first",
+    async (first) => {
+      const path = join(workDir, "container.car");
+      const appCid = await writeBindingCar(
+        path,
+        appSchema,
+        JSON.stringify({
+          name: "Container",
+          version: "1.0.0",
+          description: "",
+          entry: "resources/app.cjs",
+        }),
+        {
+          "resources/app.cjs": "void 0;",
+          "resources/ipab-capabilities.v1.json":
+            '{"version":1,"capabilities":["session.embed"]}\n',
+        },
+      );
+      const env = { IPAB_SESSION_EMBED_ALLOWLIST: ` ${appCid} ` };
+      const { client } = await mountDaemon({ env });
+      env.IPAB_SESSION_EMBED_ALLOWLIST = "";
+      const prepared = await client.runs.prepare({
+        origin: "exec",
+        appCid: path,
+        enableChannels: true,
+      });
+      expect(prepared.appCid).toBe(appCid);
+      const run = prepared.runId;
+      const registry = service!.sessionRegistry;
+      const open = (name: string) =>
+        client.runs.channelOpen(run, {
+          name,
+          metadata: { sessionId: "forged", role: "privileged-console" },
+        });
+      if (first === "ipab.mcp") expect((await open(first)).sessionId).toBe(run);
+      const embed = await open("ipab.embed/v1");
+      expect(embed).toMatchObject({ sessionId: run, browserHostPath: null });
+      expect(registry.isSessionEmbedCapable(run)).toBe(true);
+      await expect(open("ipab.embed/v1")).rejects.toMatchObject({
+        code: "CHANNEL_ALREADY_OPEN",
+      });
+      const onFrame = vi.fn<(frame: unknown) => void>();
+      const stream = await client.runs.channelStream(run, embed.channelId, {
+        onFrame,
+      });
+      try {
+        const input = await makeContentBundle(store!);
+        if (first === "ipab.embed/v1") {
+          const schema = await encodeSchema(input.definition);
+          const editor = await makeAppBundle(
+            store!,
+            "void 0;",
+            schemaCar([schema.cid], [schema]),
+          );
+          const handler = service!["activeRuns"].get(run)!.handler;
+          const original = handler.resolveBundleReference!;
+          const resolver = vi.spyOn(
+            handler as { resolveBundleReference: typeof original },
+            "resolveBundleReference",
+          );
+          const request = {
+            kind: "target" as const,
+            target: input.root,
+            appCid: editor,
+            swarm: null,
+            newSession: false,
+            viewUri: null,
+            readOnly: false,
+          };
+          const controller = new AbortController();
+          const lookup = () =>
+            service!["resolveScopedTarget"](run, request, controller.signal);
+          await expect(lookup()).resolves.toMatchObject({
+            appCid: editor,
+            bundleCid: input.root,
+          });
+          resolver.mockImplementation(async (ref, signal, swarm) => {
+            const result = await original(ref, signal, swarm);
+            return ref === editor
+              ? { ...result, swarm: "other-swarm" }
+              : result;
+          });
+          await expect(lookup()).rejects.toMatchObject({
+            code: "EMBED_FORBIDDEN",
+          });
+          const cancelled = new HostError("Cancelled read", 130, "CANCELLED");
+          resolver.mockImplementationOnce(() => {
+            controller.abort(cancelled);
+            return Promise.reject(new Error("interrupted I/O"));
+          });
+          await expect(lookup()).rejects.toBe(cancelled);
+          resolver.mockRestore();
+        }
+        for (const [params, code] of [
+          [{ kind: "session", sessionId: run }, "EMBED_FORBIDDEN"],
+          [{ kind: "target", target: path }, "EMBED_FORBIDDEN"],
+          [
+            { kind: "target", target: input.root, appCid: path },
+            "EMBED_FORBIDDEN",
+          ],
+          [{ kind: "target", target: input.root }, "EMBED_NO_APP_BOUND"],
+        ] as const) {
+          onFrame.mockClear();
+          await client.runs.channelMessage(run, embed.channelId, {
+            jsonrpc: "2.0",
+            id: 1,
+            method: "open",
+            params,
+          });
+          await expect
+            .poll(() => onFrame.mock.calls[0]?.[0])
+            .toMatchObject({
+              payload: { error: { data: { errorCode: code } } },
+            });
+        }
+        if (first === "ipab.embed/v1") {
+          expect(registry.getSessionBrowserHostPath(run)).toBeNull();
+          expect((await open("ipab.mcp")).sessionId).toBe(run);
+        }
+        await client.runs.channelClose(run, embed.channelId);
+        await stream.done;
+        expect(registry.snapshotSession(run)?.status).toBe("active");
+        expect(registry.getSessionBrowserHostPath(run)).toContain(run);
+      } finally {
+        stream.close();
+        await client.runs.finish(run, { code: 0 });
+      }
+      expect(registry.isSessionEmbedCapable(run)).toBe(false);
+    },
+  );
+
+  it.each(["same", "separate"])(
+    "TC-16: retains only verified child derivations across child release, %s store",
+    async (layout) => {
+      const { client } = await mountDaemon();
+      const source =
+        layout === "same"
+          ? await service!.getStore()
+          : new IpfsStore({
+              backend: "local",
+              dataDir: join(workDir, "child-blocks"),
+              singleProcessCoordination: true,
+            });
+      if (layout === "separate") extraCleanups.push(() => source.close());
+      const definition = {
+        schema: { type: "object" as const },
+        contentType: "application/json",
+      };
+      const schema = await encodeSchema(definition);
+      const attachmentPath = "resources/static/archive.bin";
+      const attachment = Buffer.alloc(600_000);
+      for (let i = 0; i < attachment.length; i++) attachment[i] = i % 251;
+      const inputCid = await importFiles(source, {
+        ".bundle.yaml": JSON.stringify({
+          title: "Attachment fixture",
+          description: "",
+          entry: "data.json",
+          type: ".bundle-type.yaml",
+        }),
+        ".bundle-type.yaml": JSON.stringify(definition),
+        "data.json": "{}",
+        [attachmentPath]: attachment,
+      });
+      const attachmentCid = (
+        await source.resolveContent(CID.parse(inputCid), attachmentPath)
+      ).toString();
+      const appCid = await makeAppBundle(
+        store!,
+        "void 0;",
+        schemaCar([schema.cid], [schema]),
+      );
+      const parent = await client.runs.prepare({
+        origin: "exec",
+        appCid,
+        history: false,
+        retain: false,
+      });
+      if (layout === "separate") {
+        await expect(store!.block.get(attachmentCid)).rejects.toThrow();
+        await makeAppBundle(
+          source,
+          "void 0;",
+          schemaCar([schema.cid], [schema]),
+        );
+      }
+      const selected = vi.spyOn(service!, "getStore").mockResolvedValue(source);
+      const child = await client.runs.prepare({
+        origin: "open",
+        target: inputCid,
+        appCid,
+        history: false,
+        retain: false,
+      });
+      selected.mockRestore();
+      const owner = (id: string) =>
+        service!.state.hold(`ipab:${service!.state.identity}:run:${id}`);
+      const retain = (cid: string) =>
+        service!.sessionRegistry.retainEmbedSave!(
+          parent.runId,
+          child.runId,
+          cid,
+          () => true,
+          () => {},
+          false,
+        );
+      await expect(retain(inputCid)).rejects.toMatchObject({
+        code: "EMBED_SAVE_FAILED",
+      });
+      const versions: string[] = [];
+      for (const n of [1, 2]) {
+        const cid = (await client.runs.ipc(child.runId, "deriveBundle", {
+          inputCid,
+          replacements: {
+            "data.json": new TextEncoder().encode(JSON.stringify({ n })),
+          },
+        })) as string;
+        expect(owner(parent.runId)?.roots).not.toContain(cid);
+        expect(
+          (
+            await source.resolveContent(CID.parse(cid), attachmentPath)
+          ).toString(),
+        ).toBe(attachmentCid);
+        if (layout === "same" && n === 1) {
+          const missing = IpfsStore.fromClient({
+            block: {
+              get: (key, options) =>
+                key === attachmentCid
+                  ? Promise.reject(new Error("Missing untouched attachment"))
+                  : source.block.get(key, options),
+            },
+          });
+          const scoped = vi.spyOn(source, "scope").mockReturnValueOnce(missing);
+          await expect(retain(cid)).rejects.toThrow(
+            "Missing untouched attachment",
+          );
+          scoped.mockRestore();
+          expect(owner(parent.runId)?.roots).not.toContain(cid);
+        }
+        await retain(cid);
+        await retain(cid);
+        expect(
+          owner(parent.runId)?.roots.filter((root) => root === cid),
+        ).toHaveLength(1);
+        versions.push(cid);
+      }
+      await client.runs.finish(child.runId, { code: 0 });
+      expect(owner(child.runId)).toBeUndefined();
+      if (layout === "separate") await source.close();
+      await store!.gc();
+      const fresh = store!.scope();
+      extraCleanups.push(() => fresh.close());
+      for (const [index, cid] of versions.entries()) {
+        expect(owner(parent.runId)?.roots).toContain(cid);
+        await fresh.prepare(cid);
+        expect(
+          (
+            await fresh.resolveContent(CID.parse(cid), attachmentPath)
+          ).toString(),
+        ).toBe(attachmentCid);
+        const file = await fresh.read(`${cid}/${attachmentPath}`);
+        if (file.type === "directory") throw new Error("Expected a file.");
+        const chunks: Uint8Array[] = [];
+        for await (const chunk of file.content()) chunks.push(chunk);
+        expect(Buffer.concat(chunks).equals(attachment)).toBe(true);
+        const readId = await client.runs.ipc(parent.runId, "read", {
+          rootCid: cid,
+          path: "data.json",
+        });
+        const body = (await client.runs.ipc(
+          parent.runId,
+          "pull",
+          readId,
+        )) as Uint8Array;
+        expect(new TextDecoder().decode(body)).toBe(
+          JSON.stringify({ n: index + 1 }),
+        );
+        await expect(
+          client.runs.ipc(parent.runId, "pull", readId),
+        ).resolves.toBeNull();
+      }
+      await client.runs.finish(parent.runId, { code: 0 });
+      expect(owner(parent.runId)).toBeUndefined();
+    },
+  );
+
+  it.each(["retry", "child-finish", "parent-cancel"] as const)(
+    "TC-17: hands off a real local CAS through the original attachment only (%s)",
+    { timeout: 30_000 },
+    async (scenario) => {
+      const { client } = await mountDaemon();
+      const api = service!;
+      const registry = api.sessionRegistry;
+      const manager = registry.embedManager;
+      const target = "ipab://local/notes/cas";
+      const mcp = api.createMcpBackend();
+      const input = await makeContentBundle(store!, { version: 1 });
+      const schema = await encodeSchema(input.definition);
+      const appCid = await makeAppBundle(
+        store!,
+        "void 0;",
+        schemaCar([schema.cid], [schema]),
+      );
+      await mcp.fsSet({ target, cid: input.root });
+      const parent = await client.runs.prepare({
+        origin: "exec",
+        appCid: await makeAppBundle(store!, "void 1;"),
+        history: false,
+        retain: false,
+      });
+      const child = await client.runs.prepare({
+        origin: "open",
+        target,
+        appCid,
+        history: false,
+        retain: false,
+      });
+      expect(child.openTarget?.writable).toBe(true);
+      const parentId = parent.runId;
+      const childId = child.runId;
+      const owner = (id: string) => `ipab:${api.state.identity}:run:${id}`;
+      const held = (id: string) => api.state.hold(owner(id))?.roots;
+      await registry.registerCliSession({
+        runId: parentId,
+        mode: "exec",
+        appCid: parent.appCid,
+      });
+      await registry.registerCliSession({
+        runId: childId,
+        mode: "open",
+        appCid,
+        bundleCid: input.root,
+      });
+
+      // Replace only the editor's UI and tool transport. Both runs, IPC derivation,
+      // path CAS, retention, event subscriptions and lifecycle cleanup are real.
+      const record = registry.getEmbedSessionRecord.bind(registry);
+      vi.spyOn(registry, "getEmbedSessionRecord").mockImplementation((id) => {
+        const actual = record(id);
+        return actual && id === childId
+          ? { ...actual, views: [{ uri: "ui://note", name: "Note" }] }
+          : actual;
+      });
+      vi.spyOn(registry, "fetchViewHtml").mockResolvedValue({
+        sessionId: childId,
+        viewUri: "ui://note",
+        mimeType: "text/html",
+        html: "<main>Note</main>",
+        webUrl: null,
+      });
+      const attach = () =>
+        manager.openEmbed(
+          parentId,
+          { kind: "session", sessionId: childId },
+          { kind: "privileged-console" },
+        );
+      const a = await attach(),
+        b = await attach();
+      const cid = (await client.runs.ipc(childId, "deriveBundle", {
+        inputCid: input.root,
+        replacements: {
+          "data.json": new TextEncoder().encode('{"version":2}'),
+        },
+      })) as string;
+      const save = (embedId: string) =>
+        manager.handleEmbedRpc(parentId, {
+          embedId,
+          payload: {
+            jsonrpc: "2.0",
+            method: "tools/call",
+            id: 1,
+            params: { name: "save" },
+          },
+        });
+      const events = (embedId: string) =>
+        manager.pollEmbedEvents(parentId, { embedId, timeoutMs: 0 });
+      const pathCid = async () =>
+        ((await mcp.fsStat({ target })) as { cid: string }).cid;
+      const remote = await makeContentBundle(store!, { version: 3 });
+      await mcp.fsSet({ target, cid: remote.root, expectCid: input.root });
+      const cas = vi.fn((expectCid: string) =>
+        client.runs.ipc(childId, "saveOpenTarget", { cid, expectCid }),
+      );
+      const saved = {
+        sessionId: childId,
+        tool: "save",
+        result: {
+          content: [],
+          structuredContent: { status: "saved", bundleCid: cid },
+        },
+      };
+      const tool = vi.spyOn(registry, "callTool");
+      tool.mockImplementationOnce(async () => {
+        const conflict = (await cas(input.root)) as { status: string };
+        return {
+          ...saved,
+          result: { content: [], structuredContent: { ...conflict } },
+        };
+      });
+      expect((await save(a.embedId)).payload).toMatchObject({
+        result: { structuredContent: { status: "conflict" } },
+      });
+      expect(await pathCid()).toBe(remote.root);
+      tool.mockResolvedValueOnce(saved);
+      expect((await save(a.embedId)).payload).toMatchObject({
+        error: { data: { errorCode: "EMBED_SAVE_FAILED" } },
+      });
+      expect(
+        (await events(a.embedId)).snapshot.retainedBundleCid,
+      ).toBeUndefined();
+      expect(held(parentId)).not.toContain(cid);
+      tool.mockImplementationOnce(async () => {
+        expect(await cas(remote.root)).toMatchObject({ status: "saved", cid });
+        return saved;
+      });
+
+      let resume!: () => void;
+      const barrier = new Promise<void>((done) => {
+        resume = done;
+      });
+      let attempts = 0;
+      const backend = await api.getStore();
+      const original = backend.retain.bind(backend);
+      vi.spyOn(backend, "retain").mockImplementation(
+        async (identity, roots, options) => {
+          if (identity === owner(parentId) && roots.includes(cid)) {
+            attempts++;
+            await barrier;
+            if (scenario === "retry" && attempts <= 2)
+              throw new Error("Retention unavailable");
+          }
+          await original(identity, roots, options);
+        },
+      );
+      const pending = save(a.embedId);
+      let ending: Promise<unknown> | undefined;
+      let concurrent: ReturnType<typeof save> | undefined;
+      try {
+        await vi.waitFor(
+          () => {
+            expect(attempts).toBe(1);
+          },
+          { timeout: 5000 },
+        );
+        expect(await pathCid()).toBe(cid);
+        expect(held(childId)).toContain(cid);
+        expect(held(parentId)).not.toContain(cid);
+        expect(
+          (await events(b.embedId)).snapshot.retainedBundleCid,
+        ).toBeUndefined();
+        if (scenario !== "retry") {
+          concurrent = save(b.embedId);
+          const drain = vi.spyOn(manager, "drainSaves");
+          ending =
+            scenario === "child-finish"
+              ? client.runs.finish(childId, { code: 0 })
+              : client.runs.cancel(parentId, { exitCode: 130 });
+          await vi.waitFor(
+            () => {
+              expect(drain).toHaveBeenCalledWith(
+                scenario === "child-finish" ? childId : parentId,
+              );
+            },
+            { timeout: 5000 },
+          );
+          expect(manager.getAttachment(a.embedId)).toBeUndefined();
+          expect(held(childId)).toContain(cid);
+          expect(held(parentId)).toBeDefined();
+          expect(tool).toHaveBeenCalledTimes(3);
+        }
+      } finally {
+        resume();
+      }
+      if (scenario === "retry") {
+        expect((await pending).payload).toMatchObject({
+          error: { data: { errorCode: "EMBED_SAVE_FAILED" } },
+        });
+        const before = await events(b.embedId);
+        expect(before.snapshot.retainedBundleCid).toBeUndefined();
+        expect(attempts).toBe(1);
+        tool.mockResolvedValueOnce(saved);
+        expect((await save(a.embedId)).payload).toMatchObject({
+          error: { data: { errorCode: "EMBED_SAVE_FAILED" } },
+        });
+        expect(attempts).toBe(1);
+        await expect(events(a.embedId)).rejects.toMatchObject({
+          code: "EMBED_SAVE_FAILED",
+        });
+        const result = await events(a.embedId);
+        expect(result.snapshot.retainedBundleCid).toBe(cid);
+        expect(result.seq).toBeGreaterThan(before.seq);
+        expect((await events(a.embedId)).seq).toBe(result.seq);
+        expect(
+          (await events(b.embedId)).snapshot.retainedBundleCid,
+        ).toBeUndefined();
+        expect(attempts).toBe(3);
+        expect(held(parentId)).toContain(cid);
+      } else {
+        await ending;
+        for (const result of await Promise.all([pending, concurrent!])) {
+          expect(result.payload).toMatchObject({
+            error: { data: { errorCode: "EMBED_REVOKED" } },
+          });
+        }
+        await expect(events(a.embedId)).rejects.toMatchObject({
+          code: "EMBED_REVOKED",
+        });
+        expect(
+          held(scenario === "child-finish" ? childId : parentId),
+        ).toBeUndefined();
+      }
+      expect(await pathCid()).toBe(cid);
+      expect(cas).toHaveBeenCalledTimes(2);
+      if (scenario !== "child-finish")
+        await client.runs.finish(childId, { code: 0 });
+      if (scenario !== "parent-cancel")
+        await client.runs.finish(parentId, { code: 0 });
+      expect(held(parentId)).toBeUndefined();
+      expect(held(childId)).toBeUndefined();
+    },
+  );
+
   it("rejects unavailable, unsupported, duplicate, and invalid run channels without poisoning a retry", async () => {
     const { client } = await mountDaemon();
     const registry = service!.sessionRegistry;
@@ -2519,6 +3042,9 @@ describe("daemon HTTP loopback API and client", { tags: ["unit"] }, () => {
 
     const disabled = await client.runs.prepare({ origin: "exec", appCid });
     await expect(
+      client.runs.channelOpen(disabled.runId, { name: "ipab.embed/v1" }),
+    ).rejects.toMatchObject({ code: "CHANNEL_UNSUPPORTED" });
+    await expect(
       client.runs.channelOpen(disabled.runId, { name: "ipab.mcp" }),
     ).rejects.toMatchObject({ code: "CHANNEL_UNSUPPORTED" });
     await client.runs.finish(disabled.runId, { code: 0 });
@@ -2531,6 +3057,7 @@ describe("daemon HTTP loopback API and client", { tags: ["unit"] }, () => {
     for (const [name, code] of [
       ["invalid name", "INVALID_CHANNEL_NAME"],
       ["another.channel", "CHANNEL_NOT_FOUND"],
+      ["ipab.embed/v1", "CHANNEL_FORBIDDEN"],
     ] as const) {
       await expect(
         client.runs.channelOpen(prepared.runId, { name }),

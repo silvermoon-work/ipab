@@ -40,7 +40,11 @@ import { isBuiltinReference, parseBuiltinUri } from "./builtin-uri.js";
 import { openBrowserSessionUrl } from "./daemon.js";
 import { ExplorerHost } from "./explorer-host.js";
 import { exportFsTarget } from "./fs-export.js";
-import { DaemonHubManager, HUB_ROOT_METADATA_FILES } from "./daemon-hub.js";
+import {
+  DaemonHubManager,
+  HUB_ROOT_METADATA_FILES,
+  copyReachableBlocks,
+} from "./daemon-hub.js";
 import {
   readRawDefaultHubSwarmAlias,
   type HubSwarmEntry,
@@ -219,6 +223,7 @@ import { manageSkills, syncDaemonSkills } from "./skills.js";
 import { inspectTemplate } from "./templates.js";
 import { templateOutputTree } from "./template-presentation.js";
 import { appSchemaCid, schemaAlias } from "./app-definition.js";
+import { resolveEmbedGrant, snapshotEmbedPolicy } from "./app-capabilities.js";
 import type { PreparedRun } from "./daemon-client.js";
 import type { DaemonMcpBackend } from "./daemon-mcp.js";
 import {
@@ -229,6 +234,7 @@ import {
   type EmbedEventsRequest,
   type EmbedRpcRequest,
   type EmbedSessionOpenRequest,
+  type EmbedSessionTargetSpec,
 } from "./daemon-embed-session.js";
 import {
   SessionRegistry,
@@ -503,6 +509,13 @@ interface ActiveRunSession {
   inputCid: string | null;
   openTarget: (PreparedOpenTarget & { baseCid: string }) | null;
   knownBundleCids: Set<string>;
+  derived: Set<string>;
+  retained: Set<string>;
+  inputSchema: string | undefined;
+  selectedSwarm: string | undefined;
+  consoleGrant: ReturnType<typeof createConsoleGrant>;
+  managed: boolean;
+  cas: { cid: string } | null;
   pid: number | null;
   historyWriteError: string | null;
 }
@@ -930,6 +943,7 @@ export class DaemonService {
   readonly startedAt: string;
   readonly generation: string;
   readonly env: NodeJS.ProcessEnv;
+  private readonly embedPolicy: NodeJS.ProcessEnv;
   readonly state: State;
   readonly telemetry: DaemonTelemetry;
   readonly mutex: InProcessKeyedMutex;
@@ -976,6 +990,7 @@ export class DaemonService {
     this.startedAt = new Date().toISOString();
     this.generation = randomUUID();
     this.env = env;
+    this.embedPolicy = snapshotEmbedPolicy(env);
     this.state = state;
     this.ownsState = ownsState;
     this.sharedStore = store;
@@ -1006,26 +1021,26 @@ export class DaemonService {
       },
       getDaemonPort: () => this.daemonPort,
       getBuiltinConsoleCid: () => this.builtins.appCids.get("console") ?? null,
-      isRunEmbedCapable: (runId) => {
+      isRunEmbedCapable: (runId, appCid) => {
         const active = this.activeRuns.get(runId);
-        return Boolean(
-          active?.handler.grantedCapabilities.has(IPAB_EMBED_CAPABILITY),
-        );
-      },
-      canRunReadEmbedTarget: async (runId, target, swarm) => {
-        const active = this.activeRuns.get(runId);
-        if (!active?.handler.resolveBundleReference) return false;
-        const controller = new AbortController();
+        if (!active || active.finished || active.record.appCid !== appCid)
+          return false;
+        if (!active.consoleGrant)
+          return active.handler.grantedCapabilities.has(IPAB_EMBED_CAPABILITY);
         try {
-          await active.handler.resolveBundleReference(
-            target,
-            controller.signal,
-            swarm ?? undefined,
-          );
+          this.systemConsole.assertEmbedAuthorized(active.consoleGrant);
           return true;
         } catch {
           return false;
         }
+      },
+      resolveScopedTarget: (runId, spec, signal) =>
+        this.resolveScopedTarget(runId, spec, signal),
+      retainEmbedSave: (parent, child, cid, live, verified, retrying) =>
+        this.retainEmbedSave(parent, child, cid, live, verified, retrying),
+      beginEmbedSave: (child) => {
+        const run = this.activeRuns.get(child);
+        if (run) run.cas = null;
       },
       openBrowserUrl: (url) => {
         openBrowserSessionUrl(url, this.env);
@@ -1043,9 +1058,11 @@ export class DaemonService {
     this.systemConsole = new SystemConsoleHost({
       stateDir,
       generation: this.generation,
-      isRunActive: (runId) => {
+      isRunActive: (runId, appCid) => {
         const active = this.activeRuns.get(runId);
-        return Boolean(active && !active.finished);
+        return Boolean(
+          active && !active.finished && active.record.appCid === appCid,
+        );
       },
       currentBuiltinConsoleCid: () =>
         this.builtins.appCids.get("console") ?? null,
@@ -3201,6 +3218,21 @@ export class DaemonService {
                 (item): item is string => typeof item === "string",
               )
             : undefined;
+          const active = runId ? this.activeRuns.get(runId) : undefined;
+          if (
+            active &&
+            (active.managed ||
+              active.finished ||
+              active.record.origin !== mode ||
+              (appCid && appCid !== active.record.appCid))
+          ) {
+            throw new HostError(
+              "Invalid CLI session registration.",
+              1,
+              "SESSION_ID_CONFLICT",
+              "execution",
+            );
+          }
           return this.sessionRegistry.registerCliSession({
             mode,
             ...(sessionId !== undefined ? { sessionId } : {}),
@@ -3214,6 +3246,13 @@ export class DaemonService {
             ...(readOnly !== undefined ? { readOnly } : {}),
             ...(revision !== undefined ? { revision } : {}),
             ...(capabilities !== undefined ? { capabilities } : {}),
+            ...(active
+              ? {
+                  appCid: active.record.appCid,
+                  bundleCid: active.inputCid,
+                  target: active.inputCid,
+                }
+              : {}),
           });
         },
       };
@@ -6424,11 +6463,239 @@ export class DaemonService {
 
   // ---- Runs domain handlers ----
 
+  private async resolveScopedTarget(
+    runId: string,
+    spec: EmbedSessionTargetSpec,
+    signal: AbortSignal,
+  ): Promise<ResolvedOpenTarget> {
+    const denied = new EmbedSessionError(
+      "EMBED_FORBIDDEN",
+      "Target or App is outside the permitted scope.",
+    );
+    signal.throwIfAborted();
+    const run = this.activeRuns.get(runId);
+    if (
+      !run ||
+      run.finished ||
+      !run.handler.grantedCapabilities.has(IPAB_EMBED_CAPABILITY) ||
+      !run.handler.resolveBundleReference
+    )
+      throw denied;
+    const store = run.handler.store;
+    try {
+      const selected = await this.resolveTargetSwarm(
+        run.selectedSwarm ?? LOCAL_SWARM_ALIAS,
+      );
+      const named = spec.target.startsWith("ipab://")
+        ? parseNameReference(spec.target)
+        : null;
+      if (named) {
+        if (!named.swarm && !spec.swarm) throw denied;
+      } else if (CID.parse(spec.target).toV1().toString() !== spec.target)
+        throw denied;
+      for (const ref of [spec.swarm, named?.swarm]) {
+        if (ref && (await this.resolveTargetSwarm(ref)).url !== selected.url)
+          throw denied;
+      }
+      const path = named
+        ? normalizeSwarmFsPath(named.name, { allowRoot: true }).path
+        : null;
+      const uri =
+        path === null
+          ? null
+          : formatNameReference(
+              selected.kind === "hub"
+                ? selected.entry.alias
+                : selected.kind === "local"
+                  ? LOCAL_SWARM_ALIAS
+                  : selected.url,
+              path,
+            );
+      const resolved = await run.handler.resolveBundleReference(
+        uri ?? spec.target,
+        signal,
+        selected.url,
+      );
+      if (resolved.swarm && resolved.swarm !== selected.url) throw denied;
+      const bundleCid = CID.parse(resolved.cid).toV1().toString();
+      const { schemaKey: inputSchema } = await validatedBundle(
+        bundleCid,
+        store,
+        run.owner,
+        signal,
+      );
+      let appCid = spec.appCid;
+      if (!appCid) {
+        const lookup = await this.createSwarmContext(() => {});
+        try {
+          const binding =
+            selected.kind === "hub"
+              ? await this.hubManager.resolveBinding(
+                  selected.entry.alias,
+                  inputSchema,
+                  { signal },
+                )
+              : await swarmAssociation(
+                  lookup,
+                  selected.url,
+                  inputSchema,
+                  "local-first",
+                );
+          if (!binding)
+            throw new EmbedSessionError(
+              "EMBED_NO_APP_BOUND",
+              "No App is bound to the input Schema.",
+            );
+          if (binding.argv.length !== 1 || binding.argv[0] !== "%")
+            throw denied;
+          appCid = binding.appCid;
+          if (selected.kind === "hub")
+            await this.hubManager.bridgeCidToStore(
+              selected.entry,
+              appCid,
+              store,
+              { signal },
+            );
+        } finally {
+          await this.finishSwarmContext(lookup);
+        }
+      } else {
+        if (CID.parse(appCid).toV1().toString() !== appCid) throw denied;
+        const appRef = await run.handler.resolveBundleReference(
+          appCid,
+          signal,
+          selected.url,
+        );
+        if (
+          appRef.cid !== appCid ||
+          (appRef.swarm && appRef.swarm !== selected.url)
+        )
+          throw denied;
+      }
+      appCid = CID.parse(appCid).toV1().toString();
+      if (
+        appCid === this.builtins.appCids.get("console") ||
+        appCid === this.builtins.appCids.get("swarm-explorer")
+      )
+        throw denied;
+      const app = await loadApp(appCid, store, run.owner, signal);
+      if (!app.supportedSchemas.has(inputSchema)) throw denied;
+      const writable =
+        !spec.readOnly &&
+        path !== null &&
+        run.openTarget?.writable === true &&
+        run.openTarget.path === path &&
+        run.openTarget.swarmUrl === selected.url &&
+        run.openTarget.baseCid === bundleCid;
+      signal.throwIfAborted();
+      return Object.freeze({
+        kind: uri ? "uri" : "cid",
+        targetLabel: uri ?? bundleCid,
+        normalizedTarget: uri ?? bundleCid,
+        bundleCid,
+        inputSchema,
+        appCid,
+        swarmUrl: selected.url,
+        openTarget:
+          writable && uri && path
+            ? Object.freeze({
+                uri,
+                path,
+                swarmUrl: selected.url,
+                writable,
+                initialCid: bundleCid,
+              })
+            : null,
+        reuseKey: `scoped:${JSON.stringify([this.generation, runId, selected.url, path, bundleCid, inputSchema, appCid, ["%"], spec.readOnly, writable])}`,
+      });
+    } catch (error) {
+      signal.throwIfAborted();
+      if (
+        run.controller.signal.aborted ||
+        this.activeRuns.get(runId)?.finished !== false
+      )
+        throw new EmbedSessionError(
+          "EMBED_REVOKED",
+          "The embedding run ended.",
+        );
+      if (
+        (error instanceof HostError && error.code === "CANCELLED") ||
+        (error instanceof Error && error.name === "AbortError")
+      )
+        throw error;
+      if (error instanceof EmbedSessionError) throw error;
+      throw denied;
+    }
+  }
+
+  private async retainEmbedSave(
+    parentId: string,
+    childId: string,
+    cid: string,
+    live: () => boolean,
+    verified: () => void,
+    retrying: boolean,
+  ): Promise<void> {
+    const parent = this.activeRuns.get(parentId);
+    const child = this.activeRuns.get(childId);
+    const failure = new EmbedSessionError(
+      "EMBED_SAVE_FAILED",
+      "Saved Bundle could not be handed to the parent.",
+    );
+    if (
+      !parent ||
+      !child ||
+      !child.derived.has(cid) ||
+      (!retrying && child.openTarget?.writable && child.cas?.cid !== cid)
+    )
+      throw failure;
+    const check = () => {
+      if (!live() || parent.finished || child.finished)
+        throw new EmbedSessionError(
+          "EMBED_REVOKED",
+          "Save attachment was released.",
+        );
+    };
+    check();
+    const signal = parent.controller.signal;
+    const content = await validatedBundle(
+      cid,
+      child.handler.store,
+      child.owner,
+      signal,
+    );
+    if (content.schemaKey !== child.inputSchema) throw failure;
+    // Ownership.retain short-circuits roots already held by this run. Rewalk
+    // the whole DAG in a fresh scope, including untouched attachment blocks.
+    const reader = child.handler.store.scope();
+    try {
+      await reader.prepare(cid, { signal });
+    } finally {
+      await reader.close();
+    }
+    check();
+    verified();
+    if (!parent.retained.has(cid)) {
+      if (parent.handler.store !== child.handler.store)
+        await copyReachableBlocks(
+          child.handler.store,
+          parent.handler.store,
+          CID.parse(cid),
+          signal,
+        );
+      check();
+      await validatedBundle(cid, parent.handler.store, parent.owner, signal);
+      check();
+      parent.retained.add(cid);
+    }
+  }
+
   private async handleRunPrepare(
     body: Record<string, unknown>,
     signal: AbortSignal,
     diagnostic: (text: string, progress?: boolean) => void,
     preResolved?: ResolvedOpenTarget,
+    managed = false,
   ): Promise<unknown> {
     const origin = optionalString(body, "origin");
     if (origin !== "open" && origin !== "exec") {
@@ -6899,8 +7166,10 @@ export class DaemonService {
       await writeFile(entryPath, app.source, { flag: "wx", mode: 0o600 });
       entryCreated = true;
 
-      const selectedSwarmTarget = swarm
-        ? await this.resolveTargetSwarm(swarm)
+      const selection =
+        preResolved?.swarmUrl ?? preparedOpenTarget?.swarmUrl ?? swarm;
+      const selectedSwarmTarget = selection
+        ? await this.resolveTargetSwarm(selection)
         : undefined;
       const resolveBundleRef = async (
         reference: string,
@@ -6992,6 +7261,24 @@ export class DaemonService {
         currentBuiltinConsoleCid: this.builtins.appCids.get("console") ?? null,
         generation: this.generation,
       });
+      const decision = consoleGrant
+        ? { granted: false, reason: "builtin-console" }
+        : resolveEmbedGrant(
+            this.embedPolicy,
+            appCid,
+            app.capabilityDeclaration,
+          );
+      this.diagnostic?.(
+        `[session.embed] ${JSON.stringify({
+          generation: this.generation,
+          runId: id,
+          appCid,
+          declaration: app.capabilityDeclaration.status,
+          source: consoleGrant ? "console" : "scoped-app",
+          granted: Boolean(consoleGrant) || decision.granted,
+          reason: decision.reason,
+        })}`,
+      );
       const resolveConsoleParentSessionId = (): string => {
         const session = this.sessionRegistry.findSessionByRunId(id);
         if (!session) {
@@ -7026,6 +7313,8 @@ export class DaemonService {
                 resolveConsoleParentSessionId(),
                 request as EmbedSessionOpenRequest,
                 { kind: "privileged-console" },
+                reqSignal,
+                () => this.sessionRegistry.isSessionEmbedCapable(id),
               );
             },
             embedDetach: (request: unknown, reqSignal: AbortSignal) => {
@@ -7178,6 +7467,8 @@ export class DaemonService {
             reqSignal,
           );
           liveOpenTarget.baseCid = canonicalCid;
+          const active = this.activeRuns.get(id);
+          if (active) active.cas = { cid: canonicalCid };
           lastReportedConfirmedCid = canonicalCid;
           this.sessionRegistry.notifyOpenTargetSaved(id, canonicalCid);
           await clearOpenDraftForTarget().catch(() => {});
@@ -7370,8 +7661,10 @@ export class DaemonService {
         reqSignal.throwIfAborted();
         await clearOpenDraftForTarget();
       };
+      const derived = new Set<string>();
       const onDerivedBundle = (derivedCid: string): void => {
         try {
+          derived.add(CID.parse(derivedCid).toV1().toString());
           knownBundleCids.add(CID.parse(derivedCid).toV1().toString());
         } catch {
           knownBundleCids.add(derivedCid);
@@ -7395,7 +7688,10 @@ export class DaemonService {
         getOpenDraft,
         clearOpenDraft,
         onDerivedBundle,
-        enableChannels,
+        enableChannels: managed || enableChannels,
+        grantedCapabilities: new Set(
+          decision.granted ? [IPAB_EMBED_CAPABILITY] : [],
+        ),
       });
 
       const record: RunRecord = {
@@ -7432,6 +7728,13 @@ export class DaemonService {
         inputCid: resolvedTargetCid ?? null,
         openTarget: liveOpenTarget,
         knownBundleCids,
+        derived,
+        retained: new Set(),
+        inputSchema,
+        selectedSwarm: selectedSwarmTarget?.url,
+        consoleGrant,
+        managed,
+        cas: null,
         pid: null,
         historyWriteError: null,
       });
@@ -7522,7 +7825,7 @@ export class DaemonService {
     if (session.phase === "prepared") {
       session.phase = "running";
     }
-    if (!session.handler.enableChannels) {
+    if (session.managed || !session.handler.enableChannels) {
       throw new HostError(
         "Channels are not supported in this execution mode.",
         1,
@@ -7539,7 +7842,18 @@ export class DaemonService {
         "execution",
       );
     }
-    if (name !== IPAB_MCP_CHANNEL_NAME) {
+    if (
+      name === IPAB_EMBED_CHANNEL_NAME &&
+      !session.handler.grantedCapabilities.has(IPAB_EMBED_CAPABILITY)
+    ) {
+      throw new HostError(
+        "Missing session.embed grant.",
+        1,
+        "CHANNEL_FORBIDDEN",
+        "execution",
+      );
+    }
+    if (name !== IPAB_MCP_CHANNEL_NAME && name !== IPAB_EMBED_CHANNEL_NAME) {
       throw new HostError(
         `Channel "${name}" is not supported by this host.`,
         1,
@@ -7568,6 +7882,39 @@ export class DaemonService {
       maxFrameBytes,
     });
     session.channels.set(channelId, channel);
+    if (name === IPAB_EMBED_CHANNEL_NAME) {
+      try {
+        await this.sessionRegistry.reserveCliEmbedParent({
+          runId,
+          mode: session.record.origin,
+          appCid: session.record.appCid,
+          target: session.inputCid,
+          bundleCid: session.inputCid,
+        });
+        if (
+          this.activeRuns.get(runId)?.finished !== false ||
+          channel.endpoint.closed
+        )
+          throw new EmbedSessionError("EMBED_REVOKED", "Run closed.");
+        channel.sessionId = runId;
+        await this.sessionRegistry
+          .createEmbedChannel(runId)
+          .onOpen(channel.endpoint, {
+            appCid: session.record.appCid,
+            signal: session.controller.signal,
+          });
+        return {
+          channelId,
+          maxFrameBytes,
+          sessionId: runId,
+          browserHostPath: null,
+        };
+      } catch (error) {
+        channel.closeFromRemote("Embed registration failed.");
+        session.channels.delete(channelId);
+        throw error;
+      }
+    }
 
     const metadata =
       body.metadata &&
@@ -7646,7 +7993,7 @@ export class DaemonService {
       signal,
       session!.controller.signal,
     ]);
-    if (channel.sessionId) {
+    if (channel.name === IPAB_MCP_CHANNEL_NAME && channel.sessionId) {
       queueMicrotask(() => {
         void this.sessionRegistry
           .ensureSessionReady(channel.sessionId)
@@ -7656,7 +8003,7 @@ export class DaemonService {
     await channel.attachStream(response, combinedSignal);
     if (!session!.finished && signal.aborted) {
       channel.closeFromRemote("CLI channel stream disconnected.");
-      if (channel.sessionId) {
+      if (channel.name === IPAB_MCP_CHANNEL_NAME && channel.sessionId) {
         await this.sessionRegistry.disconnectSession(
           channel.sessionId,
           "CLI channel stream disconnected.",
@@ -7739,6 +8086,7 @@ export class DaemonService {
     const fatalError = optionalString(body, "fatalError");
     const cancellation = optionalNumber(body, "cancellation") ?? 0;
     session.finished = true;
+    this.sessionRegistry.endEmbedScope(session.id);
 
     const { record, output, handler } = session;
     record.appExitCode = code;
@@ -7854,6 +8202,7 @@ export class DaemonService {
       );
     }
     session.finished = true;
+    this.sessionRegistry.endEmbedScope(session.id);
     const error = new HostError(reason, cancelCode, "CANCELLED", "execution");
     session.controller.abort(error);
     session.record.status = "cancelled";
@@ -7874,6 +8223,7 @@ export class DaemonService {
   ): Promise<void> {
     const { record, owner, handler } = session;
     session.phase = "finalizing";
+    await this.sessionRegistry.embedManager.drainSaves(session.id);
     try {
       if (session.channels) {
         for (const channel of session.channels.values()) {
@@ -8821,6 +9171,7 @@ export class DaemonService {
           controller.signal,
           noopDiagnostic,
           params.preResolved,
+          true,
         )) as PreparedRun;
       },
       runIpc: async (runId, operation, args, signal) => {

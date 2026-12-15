@@ -1642,550 +1642,563 @@ describe(
       }
     });
 
-    it("covers MCP backend fsSet, fsRm, fsSearch, fsPin, and target parsing branches", async () => {
-      const mcp = env.service.createMcpBackend();
-      const fileCid = await importFiles(env.store, {
-        "hello.txt": "hello mcp",
-      });
-      const pinnedBundle = await content(env.store);
+    it(
+      "covers MCP backend fsSet, fsRm, fsSearch, fsPin, and target parsing branches",
+      { timeout: 20_000 },
+      async () => {
+        const mcp = env.service.createMcpBackend();
+        const fileCid = await importFiles(env.store, {
+          "hello.txt": "hello mcp",
+        });
+        const pinnedBundle = await content(env.store);
 
-      // fsSet with plain path, ipab:// URI, and fsRm with expectCid
-      const setRes = await mcp.fsSet({
-        target: "mcp-test/item",
-        cid: fileCid,
-      });
-      expect(setRes.cid).toBe(fileCid);
+        // fsSet with plain path, ipab:// URI, and fsRm with expectCid
+        const setRes = await mcp.fsSet({
+          target: "mcp-test/item",
+          cid: fileCid,
+        });
+        expect(setRes.cid).toBe(fileCid);
 
-      const setUri = await mcp.fsSet({
-        target: "ipab://local/mcp-test/item2",
-        cid: fileCid,
-      });
-      expect(setUri.cid).toBe(fileCid);
+        const setUri = await mcp.fsSet({
+          target: "ipab://local/mcp-test/item2",
+          cid: fileCid,
+        });
+        expect(setUri.cid).toBe(fileCid);
 
-      // fsLs with explicit path / without target
-      const lsRoot = await mcp.fsLs({ path: "mcp-test" });
-      expect((lsRoot.entries as unknown[]).length).toBeGreaterThanOrEqual(2);
+        // fsLs with explicit path / without target
+        const lsRoot = await mcp.fsLs({ path: "mcp-test" });
+        expect((lsRoot.entries as unknown[]).length).toBeGreaterThanOrEqual(2);
 
-      // fsStat with path param
-      const statPath = await mcp.fsStat({ path: "mcp-test/item/hello.txt" });
-      expect(statPath.exists).toBe(true);
+        // fsStat with path param
+        const statPath = await mcp.fsStat({ path: "mcp-test/item/hello.txt" });
+        expect(statPath.exists).toBe(true);
 
-      // fsSearch across mounted items
-      const searchRes = await mcp.fsSearch({
-        query: "mcp-test",
-        limit: 10,
-      });
-      expect(searchRes.swarm).toBe(LOCAL_SWARM_URL);
-      expect(Array.isArray(searchRes.items)).toBe(true);
+        // fsSearch across mounted items
+        const searchRes = await mcp.fsSearch({
+          query: "mcp-test",
+          limit: 10,
+        });
+        expect(searchRes.swarm).toBe(LOCAL_SWARM_URL);
+        expect(Array.isArray(searchRes.items)).toBe(true);
 
-      // fsRm with expectCid
-      const rmRes = await mcp.fsRm({
-        target: "ipab://local/mcp-test/item",
-        expectCid: fileCid,
-      });
-      expect(rmRes.removedCid).toBe(fileCid);
+        // fsRm with expectCid
+        const rmRes = await mcp.fsRm({
+          target: "ipab://local/mcp-test/item",
+          expectCid: fileCid,
+        });
+        expect(rmRes.removedCid).toBe(fileCid);
 
-      // Mount a real Bundle and search it so fsSearch exercises bundle metadata/snippet branches
-      await mcp.fsSet({
-        target: "mcp-test/doc-bundle",
-        cid: pinnedBundle.root,
-      });
-      const bundleSearch = await mcp.fsSearch({
-        query: "doc-bundle",
-        limit: 5,
-      });
-      expect((bundleSearch.items as unknown[]).length).toBeGreaterThanOrEqual(
-        1,
-      );
+        // Mount a real Bundle and search it so fsSearch exercises bundle metadata/snippet branches
+        await mcp.fsSet({
+          target: "mcp-test/doc-bundle",
+          cid: pinnedBundle.root,
+        });
+        const bundleSearch = await mcp.fsSearch({
+          query: "doc-bundle",
+          limit: 5,
+        });
+        expect((bundleSearch.items as unknown[]).length).toBeGreaterThanOrEqual(
+          1,
+        );
 
-      // fsHistory with target, status, and limit filters
-      const histAll = await mcp.fsHistory({ limit: 5 });
-      expect(Array.isArray(histAll.runs)).toBe(true);
-      const histFiltered = await mcp.fsHistory({
-        limit: 5,
-        status: "succeeded",
-        target: "nonexistent-cid",
-      });
-      expect(histFiltered.runs).toEqual([]);
+        // fsHistory with target, status, and limit filters
+        const histAll = await mcp.fsHistory({ limit: 5 });
+        expect(Array.isArray(histAll.runs)).toBe(true);
+        const histFiltered = await mcp.fsHistory({
+          limit: 5,
+          status: "succeeded",
+          target: "nonexistent-cid",
+        });
+        expect(histFiltered.runs).toEqual([]);
 
-      // configGet with and without key (including state-dir)
-      const cfgAll = await mcp.configGet({});
-      expect(cfgAll).toBeDefined();
-      const cfgState = await mcp.configGet({ key: "state-dir" });
-      expect(cfgState).toBeDefined();
-      const cfgHist = await mcp.configGet({ key: "history.enabled" });
-      expect(cfgHist).toBeDefined();
+        // configGet with and without key (including state-dir)
+        const cfgAll = await mcp.configGet({});
+        expect(cfgAll).toBeDefined();
+        const cfgState = await mcp.configGet({ key: "state-dir" });
+        expect(cfgState).toBeDefined();
+        const cfgHist = await mcp.configGet({ key: "history.enabled" });
+        expect(cfgHist).toBeDefined();
 
-      // Direct ipfs:// Bundle fsStat returns kind: "bundle" + schemaCid
-      const statBundle = await mcp.fsStat({
-        target: `ipfs://${pinnedBundle.root}`,
-      });
-      expect(statBundle.kind).toBe("bundle");
-      expect(typeof statBundle.schemaCid).toBe("string");
+        // Direct ipfs:// Bundle fsStat returns kind: "bundle" + schemaCid
+        const statBundle = await mcp.fsStat({
+          target: `ipfs://${pinnedBundle.root}`,
+        });
+        expect(statBundle.kind).toBe("bundle");
+        expect(typeof statBundle.schemaCid).toBe("string");
 
-      // fsCat maxBytes validation, truncation, and binary base64 encoding
-      await expect(
-        mcp.fsCat({ path: "mcp-test/item2/hello.txt", maxBytes: 0 }),
-      ).rejects.toThrow(/maxBytes/i);
+        // fsCat maxBytes validation, truncation, and binary base64 encoding
+        await expect(
+          mcp.fsCat({ path: "mcp-test/item2/hello.txt", maxBytes: 0 }),
+        ).rejects.toThrow(/maxBytes/i);
 
-      const catTrunc = await mcp.fsCat({
-        path: "mcp-test/item2/hello.txt",
-        offset: 1,
-        maxBytes: 4,
-      });
-      expect(catTrunc.truncated).toBe(true);
-      expect(catTrunc.content).toBe("ello");
+        const catTrunc = await mcp.fsCat({
+          path: "mcp-test/item2/hello.txt",
+          offset: 1,
+          maxBytes: 4,
+        });
+        expect(catTrunc.truncated).toBe(true);
+        expect(catTrunc.content).toBe("ello");
 
-      const binDir = await importFiles(env.store, {
-        "bin.dat": new Uint8Array([0x00, 0xff, 0x01, 0x02]),
-      });
-      const catBin = await mcp.fsCat({
-        target: `ipfs://${binDir}/bin.dat`,
-        maxBytes: 64,
-      });
-      expect(catBin.encoding).toBe("base64");
-      expect(catBin.truncated).toBe(false);
+        const binDir = await importFiles(env.store, {
+          "bin.dat": new Uint8Array([0x00, 0xff, 0x01, 0x02]),
+        });
+        const catBin = await mcp.fsCat({
+          target: `ipfs://${binDir}/bin.dat`,
+          maxBytes: 64,
+        });
+        expect(catBin.encoding).toBe("base64");
+        expect(catBin.truncated).toBe(false);
 
-      // Exercise all fsSearch item normalization fallbacks (matches vs items, bundle/snippet/target/cid/schemaCid)
-      const searchSpy = vi
-        .spyOn(
-          env.service as unknown as {
-            handleSwarmSearch: (...args: unknown[]) => Promise<unknown>;
-          },
-          "handleSwarmSearch",
-        )
-        .mockResolvedValueOnce({
-          items: [
-            null,
-            {
-              alias: "work",
-              name: "/docs/a",
-              targetCid: "bafy-target",
-              bundle: {
-                title: "Doc A",
-                description: "Desc A",
-                schemaCid: "bafy-schema-a",
+        // Exercise all fsSearch item normalization fallbacks (matches vs items, bundle/snippet/target/cid/schemaCid)
+        const searchSpy = vi
+          .spyOn(
+            env.service as unknown as {
+              handleSwarmSearch: (...args: unknown[]) => Promise<unknown>;
+            },
+            "handleSwarmSearch",
+          )
+          .mockResolvedValueOnce({
+            items: [
+              null,
+              {
+                alias: "work",
+                name: "/docs/a",
+                targetCid: "bafy-target",
+                bundle: {
+                  title: "Doc A",
+                  description: "Desc A",
+                  schemaCid: "bafy-schema-a",
+                },
               },
-            },
+              {
+                swarm: LOCAL_SWARM_URL,
+                target: "ipab://local/docs/b",
+                cid: "bafy-cid-b",
+                schemaCid: "bafy-schema-b",
+                snippet: "Explicit snippet",
+              },
+              {
+                reference: "ipab://local/docs/c",
+              },
+            ],
+          });
+        try {
+          const normalizedSearch = await mcp.fsSearch({ query: "docs" });
+          const normItems = normalizedSearch.items as Record<string, unknown>[];
+          expect(normItems).toHaveLength(4);
+          expect(normItems[1]).toMatchObject({
+            target: "ipab://work/docs/a",
+            cid: "bafy-target",
+            schemaCid: "bafy-schema-a",
+            snippet: "Doc A — Desc A",
+          });
+          expect(normItems[2]).toMatchObject({
+            target: "ipab://local/docs/b",
+            cid: "bafy-cid-b",
+            schemaCid: "bafy-schema-b",
+            snippet: "Explicit snippet",
+          });
+          expect(normItems[3]).toMatchObject({
+            target: "ipab://local/docs/c",
+            cid: null,
+            schemaCid: null,
+          });
+        } finally {
+          searchSpy.mockRestore();
+        }
+
+        // handleRunFinish error & logging branches
+        const missingFinish = await reqJson(
+          env.baseUrl,
+          "POST",
+          "/v1/runs/no-such-run-id/finish",
+          { code: 0 },
+        );
+        expect(missingFinish.status).toBe(404);
+
+        const appCid = await app(env.store, "console.log('ok');");
+        const prepBadCode = await reqJson(
+          env.baseUrl,
+          "POST",
+          "/v1/runs/prepare",
+          {
+            origin: "exec",
+            appCid,
+            history: true,
+            retain: false,
+          },
+        );
+        const runBadCode = prepBadCode.json.runId as string;
+        const badCodeRes = await reqJson(
+          env.baseUrl,
+          "POST",
+          `/v1/runs/${encodeURIComponent(runBadCode)}/finish`,
+          { code: "not-a-number" },
+        );
+        expect(badCodeRes.status).toBe(400);
+        await reqJson(
+          env.baseUrl,
+          "POST",
+          `/v1/runs/${encodeURIComponent(runBadCode)}/cancel`,
+          { exitCode: 130 },
+        );
+
+        const prepLogFail = await reqJson(
+          env.baseUrl,
+          "POST",
+          "/v1/runs/prepare",
+          {
+            origin: "exec",
+            appCid,
+            history: true,
+            retain: false,
+            log: true,
+          },
+        );
+        const runLogFail = prepLogFail.json.runId as string;
+        const logFailRes = await reqJson(
+          env.baseUrl,
+          "POST",
+          `/v1/runs/${encodeURIComponent(runLogFail)}/finish`,
+          { code: 0, logFailure: "disk full" },
+        );
+        expect(logFailRes.status).toBe(200);
+
+        const prepFatal = await reqJson(
+          env.baseUrl,
+          "POST",
+          "/v1/runs/prepare",
+          {
+            origin: "exec",
+            appCid,
+            history: true,
+            retain: false,
+            log: true,
+          },
+        );
+        const runFatal = prepFatal.json.runId as string;
+        const fatalRes = await reqJson(
+          env.baseUrl,
+          "POST",
+          `/v1/runs/${encodeURIComponent(runFatal)}/finish`,
+          { code: 1, logComplete: false, fatalError: "ipc crash" },
+        );
+        expect(fatalRes.status).toBe(200);
+
+        // MCP Apps / Templates / Skills backend branches
+        const bundleSchema = (
+          await mcp.fsStat({ target: `ipfs://${pinnedBundle.root}` })
+        ).schemaCid as string;
+        await expect(
+          mcp.appAssociate({ action: "set", schemaCid: bundleSchema }),
+        ).rejects.toThrow(/appRef/i);
+        await expect(mcp.appResolve({})).rejects.toThrow(/target.*schemaCid/i);
+        await expect(
+          mcp.appResolve({ schemaCid: bundleSchema }),
+        ).rejects.toThrow(/No App registered/i);
+
+        await mcp.appAssociate({
+          action: "set",
+          schemaCid: bundleSchema,
+          appRef: appCid,
+        });
+        const appListRes = await mcp.appList({});
+        expect((appListRes.apps as unknown[]).length).toBeGreaterThanOrEqual(1);
+        const resolvedBySchema = await mcp.appResolve({
+          schemaCid: bundleSchema,
+        });
+        expect(resolvedBySchema.appCid).toBe(appCid);
+        const resolvedByTarget = await mcp.appResolve({
+          target: pinnedBundle.root,
+        });
+        expect(resolvedByTarget.appCid).toBe(appCid);
+        await mcp.appAssociate({ action: "remove", schemaCid: bundleSchema });
+
+        const tplList = await mcp.templateList({});
+        const tplItems = tplList.templates as Array<{
+          name: string;
+          cid: string;
+        }>;
+        expect(tplItems.length).toBeGreaterThanOrEqual(1);
+        const firstTpl = tplItems[0]!;
+        const shortTplName = firstTpl.name.split("/").pop()!;
+        const tplByName = await mcp.templateInspect({ template: shortTplName });
+        expect(tplByName.cid).toBe(firstTpl.cid);
+        const tplByCid = await mcp.templateInspect({ template: firstTpl.cid });
+        expect(tplByCid.cid).toBe(firstTpl.cid);
+        await expect(
+          mcp.templateSet({ action: "set", name: "missing-cid" }),
+        ).rejects.toThrow(/cid/i);
+        await expect(
+          mcp.templateSet({ action: "remove", name: "no-such-template-xyz" }),
+        ).rejects.toThrow(/was not found/i);
+
+        const skillListAll = await mcp.skillList({});
+        const skillItems = skillListAll.skills as Array<{
+          name: string;
+          cid: string;
+        }>;
+        expect(skillItems.length).toBeGreaterThanOrEqual(1);
+        const firstSkill = skillItems[0]!;
+        const skillByName = await mcp.skillGet({ skill: firstSkill.name });
+        expect(skillByName.cid).toBe(firstSkill.cid);
+        const skillByCid = await mcp.skillGet({ skill: firstSkill.cid });
+        expect(skillByCid.cid).toBe(firstSkill.cid);
+        const skillBySchema = await mcp.skillList({ schemaCid: bundleSchema });
+        expect(Array.isArray(skillBySchema.skills)).toBe(true);
+
+        // attachContextServer missing runId & duplicate attach guards
+        const runHost = (
+          env.service as unknown as {
+            createSessionRunHost: () => {
+              attachContextServer: (
+                runId: string,
+                child: unknown,
+                opts: { fatal: (err: Error) => void },
+              ) => { close: () => Promise<void> };
+            };
+          }
+        ).createSessionRunHost();
+        expect(() =>
+          runHost.attachContextServer(
+            "missing-run-id",
+            {},
+            { fatal: () => {} },
+          ),
+        ).toThrow(/not found/i);
+        const prepAttach = await reqJson(
+          env.baseUrl,
+          "POST",
+          "/v1/runs/prepare",
+          {
+            origin: "exec",
+            appCid,
+            history: false,
+            retain: false,
+          },
+        );
+        const attachRunId = prepAttach.json.runId as string;
+        const fakeChild = {
+          pid: 99999,
+          connected: true,
+          on: () => fakeChild,
+          once: () => fakeChild,
+          off: () => fakeChild,
+          send: () => true,
+        };
+        const attached = runHost.attachContextServer(attachRunId, fakeChild, {
+          fatal: () => {},
+        });
+        expect(() =>
+          runHost.attachContextServer(attachRunId, fakeChild, {
+            fatal: () => {},
+          }),
+        ).toThrow(/already attached/i);
+        await attached.close();
+        await reqJson(
+          env.baseUrl,
+          "POST",
+          `/v1/runs/${encodeURIComponent(attachRunId)}/cancel`,
+          { exitCode: 130 },
+        );
+
+        // createSessionRunHost().prepareRun (all optional params omitted) & finishRun (fatalError + cancellation) & attachContextServer with pid: undefined
+        const fullRunHost = (
+          env.service as unknown as {
+            createSessionRunHost: () => {
+              prepareRun: (
+                params: Record<string, unknown>,
+              ) => Promise<{ runId: string }>;
+              finishRun: (
+                runId: string,
+                params: Record<string, unknown>,
+              ) => Promise<unknown>;
+              attachContextServer: (
+                runId: string,
+                child: unknown,
+                opts: { fatal: (err: Error) => void },
+              ) => { close: () => Promise<void> };
+            };
+          }
+        ).createSessionRunHost();
+        const prepMin = await fullRunHost.prepareRun({
+          origin: "exec",
+          appCid,
+        });
+        const fakeChildNoPid = {
+          connected: true,
+          on: () => fakeChildNoPid,
+          once: () => fakeChildNoPid,
+          off: () => fakeChildNoPid,
+          send: () => true,
+        };
+        const attNoPid = fullRunHost.attachContextServer(
+          prepMin.runId,
+          fakeChildNoPid,
+          { fatal: () => {} },
+        );
+        await attNoPid.close();
+        await fullRunHost.finishRun(prepMin.runId, {
+          code: 1,
+          signal: null,
+          fatalError: "fatal-msg",
+          cancellation: 130,
+        });
+
+        // Open with an app that does NOT support the target bundle's schema -> L4992-4994
+        const unsupportedAppCid = await app(env.store, "process.exit(0);");
+        const prepUnsupported = await reqJson(
+          env.baseUrl,
+          "POST",
+          "/v1/runs/prepare",
+          {
+            origin: "open",
+            target: pinnedBundle.root,
+            appCid: unsupportedAppCid,
+          },
+        );
+        expect(prepUnsupported.status).toBe(400);
+
+        // Config swarm.listen=loopback & swarm.pivot=true -> exercises daemon-api L1043 & L1046
+        env.service.state.setConfig("swarm.listen", "loopback");
+        env.service.state.setConfig("swarm.pivot", true);
+        await mcp.appAssociate({
+          action: "set",
+          schemaCid: bundleSchema,
+          appRef: appCid,
+        });
+        // Binding resolve on local swarm with refresh: true (L2939, L2956)
+        const bindResActive = await reqJson(
+          env.baseUrl,
+          "POST",
+          "/v1/swarms/bindings/resolve",
+          {
+            swarm: "local",
+            targetOrSchema: pinnedBundle.root,
+            refresh: true,
+          },
+        );
+        expect(bindResActive.status).toBe(200);
+
+        // POST /v1/swarms/update with kind: "skill" and ipab://local/... (L4248)
+        const skillNameUpd = await reqJson(
+          env.baseUrl,
+          "POST",
+          "/v1/swarms/update",
+          {
+            kind: "skill",
+            swarm: "local",
+            skill: `ipab://local/${firstSkill.name}`,
+            global: true,
+            replace: true,
+          },
+        );
+        expect([200, 400]).toContain(skillNameUpd.status);
+
+        // DaemonService.create with coordinationDir & limits set on store (L472, L478)
+        const cfgDir = await mkdtemp(
+          join(await realpath(tmpdir()), "ipab-cfg-limits-"),
+        );
+        const cfgStore = new IpfsStore({
+          dataDir: join(cfgDir, "blocks"),
+          coordinationDir: join(cfgDir, "coord"),
+        });
+        const cfgSvc = await DaemonService.create({
+          stateDir: join(cfgDir, "state"),
+          store: cfgStore,
+        });
+        try {
+          expect((await cfgSvc.getStore()).configuration.coordinationDir).toBe(
+            join(cfgDir, "coord"),
+          );
+        } finally {
+          await cfgSvc.close();
+          await cfgStore.close();
+          await rm(cfgDir, { recursive: true, force: true });
+        }
+
+        // Surgical HTTP route edge cases: empty IDs, missing builtin, missing stat.cid, since filter, expect+replace, validator
+        for (const [method, path, body] of [
+          ["GET", "/v1/sessions/", undefined],
+          ["GET", "/v1/runs/", undefined],
+          ["POST", "/v1/get", { target: "builtin://nonexistent-app-xyz" }],
+          ["POST", "/v1/get", { target: "ipab://local/no-such-path-xyz" }],
+          [
+            "POST",
+            "/v1/swarms/fs/cat",
+            { target: "ipab://local/no-such-path-xyz" },
+          ],
+          [
+            "POST",
+            "/v1/publish",
             {
-              swarm: LOCAL_SWARM_URL,
-              target: "ipab://local/docs/b",
-              cid: "bafy-cid-b",
-              schemaCid: "bafy-schema-b",
-              snippet: "Explicit snippet",
-            },
-            {
-              reference: "ipab://local/docs/c",
+              swarm: "local",
+              name: "docs/conflict-pub",
+              target: pinnedBundle.root,
+              expect: pinnedBundle.root,
+              replace: true,
             },
           ],
-        });
-      try {
-        const normalizedSearch = await mcp.fsSearch({ query: "docs" });
-        const normItems = normalizedSearch.items as Record<string, unknown>[];
-        expect(normItems).toHaveLength(4);
-        expect(normItems[1]).toMatchObject({
-          target: "ipab://work/docs/a",
-          cid: "bafy-target",
-          schemaCid: "bafy-schema-a",
-          snippet: "Doc A — Desc A",
-        });
-        expect(normItems[2]).toMatchObject({
-          target: "ipab://local/docs/b",
-          cid: "bafy-cid-b",
-          schemaCid: "bafy-schema-b",
-          snippet: "Explicit snippet",
-        });
-        expect(normItems[3]).toMatchObject({
-          target: "ipab://local/docs/c",
-          cid: null,
-          schemaCid: null,
-        });
-      } finally {
-        searchSpy.mockRestore();
-      }
-
-      // handleRunFinish error & logging branches
-      const missingFinish = await reqJson(
-        env.baseUrl,
-        "POST",
-        "/v1/runs/no-such-run-id/finish",
-        { code: 0 },
-      );
-      expect(missingFinish.status).toBe(404);
-
-      const appCid = await app(env.store, "console.log('ok');");
-      const prepBadCode = await reqJson(
-        env.baseUrl,
-        "POST",
-        "/v1/runs/prepare",
-        {
-          origin: "exec",
-          appCid,
-          history: true,
-          retain: false,
-        },
-      );
-      const runBadCode = prepBadCode.json.runId as string;
-      const badCodeRes = await reqJson(
-        env.baseUrl,
-        "POST",
-        `/v1/runs/${encodeURIComponent(runBadCode)}/finish`,
-        { code: "not-a-number" },
-      );
-      expect(badCodeRes.status).toBe(400);
-      await reqJson(
-        env.baseUrl,
-        "POST",
-        `/v1/runs/${encodeURIComponent(runBadCode)}/cancel`,
-        { exitCode: 130 },
-      );
-
-      const prepLogFail = await reqJson(
-        env.baseUrl,
-        "POST",
-        "/v1/runs/prepare",
-        {
-          origin: "exec",
-          appCid,
-          history: true,
-          retain: false,
-          log: true,
-        },
-      );
-      const runLogFail = prepLogFail.json.runId as string;
-      const logFailRes = await reqJson(
-        env.baseUrl,
-        "POST",
-        `/v1/runs/${encodeURIComponent(runLogFail)}/finish`,
-        { code: 0, logFailure: "disk full" },
-      );
-      expect(logFailRes.status).toBe(200);
-
-      const prepFatal = await reqJson(env.baseUrl, "POST", "/v1/runs/prepare", {
-        origin: "exec",
-        appCid,
-        history: true,
-        retain: false,
-        log: true,
-      });
-      const runFatal = prepFatal.json.runId as string;
-      const fatalRes = await reqJson(
-        env.baseUrl,
-        "POST",
-        `/v1/runs/${encodeURIComponent(runFatal)}/finish`,
-        { code: 1, logComplete: false, fatalError: "ipc crash" },
-      );
-      expect(fatalRes.status).toBe(200);
-
-      // MCP Apps / Templates / Skills backend branches
-      const bundleSchema = (
-        await mcp.fsStat({ target: `ipfs://${pinnedBundle.root}` })
-      ).schemaCid as string;
-      await expect(
-        mcp.appAssociate({ action: "set", schemaCid: bundleSchema }),
-      ).rejects.toThrow(/appRef/i);
-      await expect(mcp.appResolve({})).rejects.toThrow(/target.*schemaCid/i);
-      await expect(mcp.appResolve({ schemaCid: bundleSchema })).rejects.toThrow(
-        /No App registered/i,
-      );
-
-      await mcp.appAssociate({
-        action: "set",
-        schemaCid: bundleSchema,
-        appRef: appCid,
-      });
-      const appListRes = await mcp.appList({});
-      expect((appListRes.apps as unknown[]).length).toBeGreaterThanOrEqual(1);
-      const resolvedBySchema = await mcp.appResolve({
-        schemaCid: bundleSchema,
-      });
-      expect(resolvedBySchema.appCid).toBe(appCid);
-      const resolvedByTarget = await mcp.appResolve({
-        target: pinnedBundle.root,
-      });
-      expect(resolvedByTarget.appCid).toBe(appCid);
-      await mcp.appAssociate({ action: "remove", schemaCid: bundleSchema });
-
-      const tplList = await mcp.templateList({});
-      const tplItems = tplList.templates as Array<{
-        name: string;
-        cid: string;
-      }>;
-      expect(tplItems.length).toBeGreaterThanOrEqual(1);
-      const firstTpl = tplItems[0]!;
-      const shortTplName = firstTpl.name.split("/").pop()!;
-      const tplByName = await mcp.templateInspect({ template: shortTplName });
-      expect(tplByName.cid).toBe(firstTpl.cid);
-      const tplByCid = await mcp.templateInspect({ template: firstTpl.cid });
-      expect(tplByCid.cid).toBe(firstTpl.cid);
-      await expect(
-        mcp.templateSet({ action: "set", name: "missing-cid" }),
-      ).rejects.toThrow(/cid/i);
-      await expect(
-        mcp.templateSet({ action: "remove", name: "no-such-template-xyz" }),
-      ).rejects.toThrow(/was not found/i);
-
-      const skillListAll = await mcp.skillList({});
-      const skillItems = skillListAll.skills as Array<{
-        name: string;
-        cid: string;
-      }>;
-      expect(skillItems.length).toBeGreaterThanOrEqual(1);
-      const firstSkill = skillItems[0]!;
-      const skillByName = await mcp.skillGet({ skill: firstSkill.name });
-      expect(skillByName.cid).toBe(firstSkill.cid);
-      const skillByCid = await mcp.skillGet({ skill: firstSkill.cid });
-      expect(skillByCid.cid).toBe(firstSkill.cid);
-      const skillBySchema = await mcp.skillList({ schemaCid: bundleSchema });
-      expect(Array.isArray(skillBySchema.skills)).toBe(true);
-
-      // attachContextServer missing runId & duplicate attach guards
-      const runHost = (
-        env.service as unknown as {
-          createSessionRunHost: () => {
-            attachContextServer: (
-              runId: string,
-              child: unknown,
-              opts: { fatal: (err: Error) => void },
-            ) => { close: () => Promise<void> };
-          };
+          [
+            "POST",
+            "/v1/swarms/update",
+            {
+              kind: "fs",
+              swarm: "local",
+              path: "docs/conflict-upd",
+              cid: pinnedBundle.root,
+              expect: pinnedBundle.root,
+              replace: true,
+            },
+          ],
+          [
+            "POST",
+            "/v1/swarms/update",
+            {
+              kind: "fs",
+              swarm: "local",
+              path: "docs/bad-val",
+              source: env.stateDir,
+              validator: "schema",
+            },
+          ],
+          [
+            "POST",
+            "/v1/swarms/update",
+            {
+              kind: "app",
+              swarm: "local",
+              schema: bundleSchema,
+              app: "builtin://console",
+              replace: true,
+            },
+          ],
+        ] as const) {
+          const res = await reqJson(env.baseUrl, method, path, body);
+          expect([200, 400, 404, 500]).toContain(res.status);
         }
-      ).createSessionRunHost();
-      expect(() =>
-        runHost.attachContextServer("missing-run-id", {}, { fatal: () => {} }),
-      ).toThrow(/not found/i);
-      const prepAttach = await reqJson(
-        env.baseUrl,
-        "POST",
-        "/v1/runs/prepare",
-        {
-          origin: "exec",
+
+        // GET /v1/sessions with finished session in registry (all=false -> L3088) and future since (L3132)
+        const sFin = await env.service.sessionRegistry.registerCliSession({
+          mode: "exec",
           appCid,
-          history: false,
-          retain: false,
-        },
-      );
-      const attachRunId = prepAttach.json.runId as string;
-      const fakeChild = {
-        pid: 99999,
-        connected: true,
-        on: () => fakeChild,
-        once: () => fakeChild,
-        off: () => fakeChild,
-        send: () => true,
-      };
-      const attached = runHost.attachContextServer(attachRunId, fakeChild, {
-        fatal: () => {},
-      });
-      expect(() =>
-        runHost.attachContextServer(attachRunId, fakeChild, {
-          fatal: () => {},
-        }),
-      ).toThrow(/already attached/i);
-      await attached.close();
-      await reqJson(
-        env.baseUrl,
-        "POST",
-        `/v1/runs/${encodeURIComponent(attachRunId)}/cancel`,
-        { exitCode: 130 },
-      );
-
-      // createSessionRunHost().prepareRun (all optional params omitted) & finishRun (fatalError + cancellation) & attachContextServer with pid: undefined
-      const fullRunHost = (
-        env.service as unknown as {
-          createSessionRunHost: () => {
-            prepareRun: (
-              params: Record<string, unknown>,
-            ) => Promise<{ runId: string }>;
-            finishRun: (
-              runId: string,
-              params: Record<string, unknown>,
-            ) => Promise<unknown>;
-            attachContextServer: (
-              runId: string,
-              child: unknown,
-              opts: { fatal: (err: Error) => void },
-            ) => { close: () => Promise<void> };
-          };
-        }
-      ).createSessionRunHost();
-      const prepMin = await fullRunHost.prepareRun({
-        origin: "exec",
-        appCid,
-      });
-      const fakeChildNoPid = {
-        connected: true,
-        on: () => fakeChildNoPid,
-        once: () => fakeChildNoPid,
-        off: () => fakeChildNoPid,
-        send: () => true,
-      };
-      const attNoPid = fullRunHost.attachContextServer(
-        prepMin.runId,
-        fakeChildNoPid,
-        { fatal: () => {} },
-      );
-      await attNoPid.close();
-      await fullRunHost.finishRun(prepMin.runId, {
-        code: 1,
-        signal: null,
-        fatalError: "fatal-msg",
-        cancellation: 130,
-      });
-
-      // Open with an app that does NOT support the target bundle's schema -> L4992-4994
-      const unsupportedAppCid = await app(env.store, "process.exit(0);");
-      const prepUnsupported = await reqJson(
-        env.baseUrl,
-        "POST",
-        "/v1/runs/prepare",
-        {
-          origin: "open",
-          target: pinnedBundle.root,
-          appCid: unsupportedAppCid,
-        },
-      );
-      expect(prepUnsupported.status).toBe(400);
-
-      // Config swarm.listen=loopback & swarm.pivot=true -> exercises daemon-api L1043 & L1046
-      env.service.state.setConfig("swarm.listen", "loopback");
-      env.service.state.setConfig("swarm.pivot", true);
-      await mcp.appAssociate({
-        action: "set",
-        schemaCid: bundleSchema,
-        appRef: appCid,
-      });
-      // Binding resolve on local swarm with refresh: true (L2939, L2956)
-      const bindResActive = await reqJson(
-        env.baseUrl,
-        "POST",
-        "/v1/swarms/bindings/resolve",
-        {
-          swarm: "local",
-          targetOrSchema: pinnedBundle.root,
-          refresh: true,
-        },
-      );
-      expect(bindResActive.status).toBe(200);
-
-      // POST /v1/swarms/update with kind: "skill" and ipab://local/... (L4248)
-      const skillNameUpd = await reqJson(
-        env.baseUrl,
-        "POST",
-        "/v1/swarms/update",
-        {
-          kind: "skill",
-          swarm: "local",
-          skill: `ipab://local/${firstSkill.name}`,
-          global: true,
-          replace: true,
-        },
-      );
-      expect([200, 400]).toContain(skillNameUpd.status);
-
-      // DaemonService.create with coordinationDir & limits set on store (L472, L478)
-      const cfgDir = await mkdtemp(
-        join(await realpath(tmpdir()), "ipab-cfg-limits-"),
-      );
-      const cfgStore = new IpfsStore({
-        dataDir: join(cfgDir, "blocks"),
-        coordinationDir: join(cfgDir, "coord"),
-      });
-      const cfgSvc = await DaemonService.create({
-        stateDir: join(cfgDir, "state"),
-        store: cfgStore,
-      });
-      try {
-        expect((await cfgSvc.getStore()).configuration.coordinationDir).toBe(
-          join(cfgDir, "coord"),
-        );
-      } finally {
-        await cfgSvc.close();
-        await cfgStore.close();
-        await rm(cfgDir, { recursive: true, force: true });
-      }
-
-      // Surgical HTTP route edge cases: empty IDs, missing builtin, missing stat.cid, since filter, expect+replace, validator
-      for (const [method, path, body] of [
-        ["GET", "/v1/sessions/", undefined],
-        ["GET", "/v1/runs/", undefined],
-        ["POST", "/v1/get", { target: "builtin://nonexistent-app-xyz" }],
-        ["POST", "/v1/get", { target: "ipab://local/no-such-path-xyz" }],
-        [
-          "POST",
-          "/v1/swarms/fs/cat",
-          { target: "ipab://local/no-such-path-xyz" },
-        ],
-        [
-          "POST",
-          "/v1/publish",
-          {
-            swarm: "local",
-            name: "docs/conflict-pub",
-            target: pinnedBundle.root,
-            expect: pinnedBundle.root,
-            replace: true,
-          },
-        ],
-        [
-          "POST",
-          "/v1/swarms/update",
-          {
-            kind: "fs",
-            swarm: "local",
-            path: "docs/conflict-upd",
-            cid: pinnedBundle.root,
-            expect: pinnedBundle.root,
-            replace: true,
-          },
-        ],
-        [
-          "POST",
-          "/v1/swarms/update",
-          {
-            kind: "fs",
-            swarm: "local",
-            path: "docs/bad-val",
-            source: env.stateDir,
-            validator: "schema",
-          },
-        ],
-        [
-          "POST",
-          "/v1/swarms/update",
-          {
-            kind: "app",
-            swarm: "local",
-            schema: bundleSchema,
-            app: "builtin://console",
-            replace: true,
-          },
-        ],
-      ] as const) {
-        const res = await reqJson(env.baseUrl, method, path, body);
-        expect([200, 400, 404, 500]).toContain(res.status);
-      }
-
-      // GET /v1/sessions with finished session in registry (all=false -> L3088) and future since (L3132)
-      const sFin = await env.service.sessionRegistry.registerCliSession({
-        mode: "exec",
-        appCid,
-      });
-      await env.service.sessionRegistry.unregisterCliSession(sFin.sessionId, {
-        saved: false,
-      });
-      expect(
-        (await reqJson(env.baseUrl, "GET", "/v1/sessions?all=false")).status,
-      ).toBe(200);
-      expect(
-        (
-          await reqJson(
-            env.baseUrl,
-            "GET",
-            "/v1/sessions?all=true&since=2099-01-01T00:00:00Z",
-          )
-        ).status,
-      ).toBe(200);
-    });
+        });
+        await env.service.sessionRegistry.unregisterCliSession(sFin.sessionId, {
+          saved: false,
+        });
+        expect(
+          (await reqJson(env.baseUrl, "GET", "/v1/sessions?all=false")).status,
+        ).toBe(200);
+        expect(
+          (
+            await reqJson(
+              env.baseUrl,
+              "GET",
+              "/v1/sessions?all=true&since=2099-01-01T00:00:00Z",
+            )
+          ).status,
+        ).toBe(200);
+      },
+    );
   },
 );

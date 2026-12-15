@@ -267,6 +267,10 @@ describe(
 
             // Concurrent check rejection while first check is in flight
             let releaseFetch!: () => void;
+            let markFetchStarted!: () => void;
+            const fetchStarted = new Promise<void>((resolve) => {
+              markFetchStarted = resolve;
+            });
             const slowHost = new ExplorerHost(
               state,
               f.store,
@@ -277,6 +281,7 @@ describe(
                   releaseFetch = () => {
                     reject(new Error("aborted"));
                   };
+                  markFetchStarted();
                 }),
             );
             const firstCheck = slowHost.handle(
@@ -290,7 +295,7 @@ describe(
               },
               signal,
             );
-            await new Promise((r) => setTimeout(r, 15));
+            await fetchStarted;
             await expect(
               slowHost.handle(
                 {

@@ -22,7 +22,7 @@ import { exactCid, State, createAssociation } from "../src/state.js";
 import { appSchemaCid } from "../src/space.js";
 import { appBuiltinAlias } from "../src/app-definition.js";
 import { builtinContent } from "../src/builtins.js";
-import { seedSkillSource } from "../src/skill-source.js";
+import { bundledSkillSource, seedSkillSource } from "../src/skill-source.js";
 import * as swarmModule from "../src/swarm.js";
 import * as templatePresentation from "../src/template-presentation.js";
 import * as skillsModule from "../src/skills.js";
@@ -1005,9 +1005,10 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
           targetCid: seed.cid,
           destination: result.destination,
         });
-        for (const path of ["SKILL.md", join("references", "USAGE.md")])
+        const bundled = await bundledSkillSource();
+        for (const path of ["SKILL.md", "references/USAGE.md"])
           expect(await readFile(join(result.destination, path))).toEqual(
-            await readFile(join("..", "..", "skills", "ipab", path)),
+            Buffer.from(bundled.files.get(path)!),
           );
         const rebuilt = await cli(work.stateDir, [
           "--json",

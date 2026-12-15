@@ -197,6 +197,7 @@ function writePlain(
   response
     .writeHead(statusCode, {
       "content-type": "text/plain; charset=utf-8",
+      "content-security-policy": "default-src 'none'; frame-src 'none';",
       "cache-control": "no-store",
       "referrer-policy": "no-referrer",
       "x-content-type-options": "nosniff",
@@ -271,6 +272,16 @@ export async function handleStaticAssetRequest(
     return true;
   }
 
+  const grants = new URLSearchParams(rawUrl.slice(rawPathname.length)).getAll(
+    "viewGrant",
+  );
+  const allowEmbedFrames = grants.length > 0;
+  const validGrant = () =>
+    grants.length === 1 && registry.verifyViewGrant(grants[0]!, rawPathname);
+  if (allowEmbedFrames && !validGrant()) {
+    writePlain(response, 404, "Not Found");
+    return true;
+  }
   const rest = rawPathname.slice(STATIC_ASSET_ROUTE_PREFIX.length);
   if (rest.length === 0) {
     writePlain(response, 404, "Not Found");
@@ -360,7 +371,10 @@ export async function handleStaticAssetRequest(
     return true;
   }
 
-  const allowEmbedFrames = registry.isEmbedCapableAssetBundleCid(canonicalCid);
+  if (allowEmbedFrames && !validGrant()) {
+    writePlain(response, 404, "Not Found");
+    return true;
+  }
   const cspPolicy = resolveStaticAssetCspPolicy({ allowEmbedFrames });
 
   const headers: Record<string, string> = {

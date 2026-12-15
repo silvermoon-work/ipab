@@ -428,6 +428,113 @@ For chat hosts that expect a fixed stdio MCP server (such as VS Code
   Daemon local browser host URL when available. This fallback does not require
   network access from the embedded frame.
 
+## Embedding child Sessions
+
+An ordinary container needs **both** a request in its immutable App Bundle and
+approval from the host. Add `capabilities: [session.embed]` at the top level of
+`ipab.yaml` alongside `entry` and `resources`, then run the project's App build
+(see the [build reference](reference.md)). This is the only public request. It
+does not change the App type, register a binding or grant access to a Swarm.
+Neither an input Bundle, UI metadata nor a parent grant can make the request on
+the App's behalf.
+
+Review the built App before listing its final CID, not its name, input CID,
+asset CID or type CID. In PowerShell, from the project directory:
+
+```powershell
+$app = ipab --json bundle inspect .\dist\app.car | ConvertFrom-Json
+if (-not $app.cid) { throw "Missing App CID" }
+$env:IPAB_SESSION_EMBED_ALLOWLIST = $app.cid
+ipab daemon restart
+```
+
+Use a comma-separated list of canonical CIDv1 strings for multiple Apps.
+Surrounding whitespace is ignored. An unset or blank list disables ordinary
+embedding. An empty entry, alias, wildcard or noncanonical CID disables the
+**whole** list with a warning. The Daemon snapshots this policy at startup;
+restart after changes and review each new App CID after upgrades. The list is
+host configuration, not an App argument. This API gate is not a Node process
+sandbox.
+
+### Open, mount and detach
+
+1. In the container's Node process, keep `ipab.mcp` for its own tools. Open a
+   separate channel with
+   `const channel = await context.openChannel("ipab.embed/v1")`. Install
+   `channel.onMessage` and `channel.onClose` before sending requests. Match
+   replies by unique ID; `send` only sends a frame. For example, with `target`
+   set to the input Bundle CID:
+
+   ```ts
+   await channel.send({
+     jsonrpc: "2.0",
+     id: 1,
+     method: "open",
+     params: { kind: "target", target, readOnly: true },
+   });
+   ```
+
+   Use a readable immutable CID or an `ipab://` URI in the parent's authorized
+   Swarm. Omit `appCid` for type binding, or specify a readable compatible App
+   CID. No local filenames, arbitrary URLs, Console Apps or attachment by
+   Session ID. `newSession: true` skips reuse. Each intermediate container needs
+   its own approval; cycles and direct self-embedding are rejected.
+
+2. Expose only attachment-scoped operations through this container's own
+   App-visible MCP tools. Pass the `open` result to
+   `createEmbeddedSessionHostBridge` from `@ipab/mcp-apps-sdk`. Route its `rpc`
+   and `events` requests as the same-named channel methods, keeping `embedId`
+   bound to this attachment. Use the returned `frameUrl` unchanged, including
+   its query string: **never construct, log, share or cache a URL by asset
+   CID**, even when two instances use identical files. Keep
+   `sandbox="allow-scripts allow-forms"` and check the direct iframe's message
+   source. The separate HTTP shell uses `ipab:embed/v1`; it is not a replacement
+   for the direct URL or a reason to relax CSP.
+3. On unmount, call `bridge.dispose()`, remove the iframe and send `detach` with
+   `{ embedId: handle.embedId }`. Close the channel after its last use and
+   cancel outstanding requests. Detaching does not save or necessarily stop a
+   shared Session. A revoked handle cannot be reused.
+
+Read-only attachments cannot save, finish, mutate drafts or call tools unless
+explicitly read-only and non-destructive (`-32003` / `EMBED_READ_ONLY`).
+Changing UI controls cannot lift this restriction. A writable attachment can
+derive a new immutable version from a bare CID; writing a URI requires the
+parent's own writable target and successful CAS.
+
+For a successful standard `save`, read `structuredContent.bundleCid` when
+`status === "saved"`. After handoff the parent can read that complete Bundle
+through its own context, even after detach and child cleanup, until the parent
+run ends. This is not a permanent pin or a write grant. The optional `events`
+snapshot field `retainedBundleCid` identifies a handed-off version for that
+attachment. Absence, `confirmedCid`, drafts, conflicts and unchanged results do
+not prove a new handoff. On `EMBED_SAVE_FAILED` check events before retrying: an
+already committed CAS was not rolled back.
+
+### Troubleshooting and Console migration
+
+Distinguish an outer channel failure from the inner JSON-RPC tool response.
+`CHANNEL_UNSUPPORTED` or `CHANNEL_NOT_FOUND` can indicate an old host or
+disabled transport. For `CHANNEL_FORBIDDEN`, check the declaration, final App
+CID and restarted Daemon policy. **Do not retry via Console.** `EMBED_FORBIDDEN`
+means scope or ownership was denied; `EMBED_REVOKED` means the attachment is no
+longer usable. Check type bindings for `EMBED_NO_APP_BOUND`, the selected view
+for `EMBED_NO_UI`, and release unneeded attachments for `EMBED_QUOTA_EXCEEDED`.
+New hosts do not impose a depth limit; old configuration and errors are
+compatibility data only.
+
+These names are **internal host grants for the built-in Console**, not an author
+permission menu. Legacy spellings and mixed invalid arrays are rejected. There
+are no persisted grant fields to migrate. The Console's `session.embed` is
+checked independently against its active run, built-in CID and Daemon
+generation; ordinary Apps never receive its privileged port.
+
+| Rejected legacy name | Internal grant      | Checked operation                    |
+| -------------------- | ------------------- | ------------------------------------ |
+| `observe`            | `daemon.observe`    | Query and refresh                    |
+| `close-session`      | `session.close`     | Close preview and confirmed commit   |
+| `embed-session`      | `session.embed`     | Console open, RPC, events and detach |
+| `edit-session-note`  | `session.note.edit` | Set Session note                     |
+
 ## Example and verification
 
 [Open Note](../bundles/open-note/README.md) is a runnable single-track

@@ -1643,19 +1643,27 @@ export function createDaemonBrowserHostHandler(
           embedSnapshot.views[0]?.uri ??
           "";
         let framePath = viewUri
-          ? registry.resolveViewFramePath(sessionId, viewUri)
+          ? registry.resolveViewFramePath(sessionId, viewUri, att.embedId)
           : null;
         if (framePath === null && viewUri) {
           try {
             const fetched = await registry.fetchViewHtml(sessionId, viewUri);
-            framePath = registry.resolveViewFramePath(sessionId, viewUri);
+            framePath = registry.resolveViewFramePath(
+              sessionId,
+              viewUri,
+              att.embedId,
+            );
             if (framePath === null) {
               await registry.registerInlineAssetHtml(
                 sessionId,
                 viewUri,
                 fetched.html,
               );
-              framePath = registry.resolveViewFramePath(sessionId, viewUri);
+              framePath = registry.resolveViewFramePath(
+                sessionId,
+                viewUri,
+                att.embedId,
+              );
             }
           } catch {
             // Fall through to 422 if view HTML cannot be resolved.
@@ -1739,22 +1747,27 @@ export function createDaemonBrowserHostHandler(
         });
         response.flushHeaders();
 
-        const writeEmbedState = (seq: number): void => {
+        const writeEmbedState = (): void => {
           if (response.writableEnded || response.destroyed) return;
-          const snap = registry.getSessionBrowserSnapshot(sessionId);
-          if (!snap) return;
+          const state = registry.embedManager.getAttachmentSnapshot(
+            att.embedId,
+          );
+          if (!state) return;
           response.write(
-            `id: ${String(seq)}\nevent: session_state\ndata: ${JSON.stringify({ seq, snapshot: snap })}\n\n`,
+            `id: ${String(state.seq)}\nevent: session_state\ndata: ${JSON.stringify(state)}\n\n`,
           );
         };
 
-        const currentSeq = registry.getSessionEventSeq(sessionId);
-        const initialSnap = registry.getSessionBrowserSnapshot(sessionId);
+        const initial = registry.embedManager.getAttachmentSnapshot(
+          att.embedId,
+        );
+        const currentSeq = initial?.seq ?? 0;
+        const initialSnap = initial?.snapshot;
         if (
           initialSnap &&
           (requestedAfterSeq === null || currentSeq > requestedAfterSeq)
         ) {
-          writeEmbedState(currentSeq);
+          writeEmbedState();
           if (isSessionTerminal(initialSnap.status)) {
             response.end();
             return true;
@@ -1765,6 +1778,10 @@ export function createDaemonBrowserHostHandler(
         let keepalive: NodeJS.Timeout | undefined;
         let unsubscribe: (() => void) | undefined;
         let unregisterCloser: (() => void) | undefined;
+        const removeRetained = registry.embedManager.subscribeRetained(
+          att.embedId,
+          writeEmbedState,
+        );
 
         const cleanup = (): void => {
           if (closed) return;
@@ -1774,6 +1791,7 @@ export function createDaemonBrowserHostHandler(
             keepalive = undefined;
           }
           unsubscribe?.();
+          removeRetained();
           unsubscribe = undefined;
           unregisterCloser?.();
           unregisterCloser = undefined;
@@ -1793,7 +1811,7 @@ export function createDaemonBrowserHostHandler(
         );
 
         unsubscribe = registry.subscribeSessionEvents(sessionId, (ev) => {
-          writeEmbedState(ev.eventSeq);
+          writeEmbedState();
           if (isSessionTerminal(ev.status)) {
             cleanup();
             if (!response.writableEnded) response.end();

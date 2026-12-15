@@ -24,6 +24,10 @@ import {
   type BuildResult,
 } from "./authoring.js";
 import { HostError, object } from "./errors.js";
+import {
+  buildCapabilityDeclaration,
+  capabilityResource,
+} from "./app-capabilities.js";
 import { relativePath } from "./space.js";
 import {
   buildSupportedSchemas,
@@ -255,16 +259,22 @@ export async function buildApp(
     !Array.isArray(config.resources) ||
     Object.keys(config).some(
       (key) =>
-        !["entry", "resources", "supportedSchemas", "app", "build"].includes(
-          key,
-        ),
+        ![
+          "entry",
+          "resources",
+          "supportedSchemas",
+          "capabilities",
+          "app",
+          "build",
+        ].includes(key),
     ) ||
     (config.supportedSchemas !== undefined &&
       !Array.isArray(config.supportedSchemas))
   )
     throw new HostError(
-      `${configPath} requires entry and an explicit resources array, with optional supportedSchemas array and app metadata overrides; unknown fields are not supported.`,
+      `${configPath} requires entry and an explicit resources array, with optional supportedSchemas and capabilities arrays and app metadata overrides; unknown fields are not supported.`,
     );
+  const capabilityDeclaration = buildCapabilityDeclaration(config.capabilities);
   const prebuild = projectBuild(config.build);
   const buildOptions =
     config.build === undefined ? {} : object(config.build, "App build");
@@ -285,6 +295,13 @@ export async function buildApp(
         "App resources must be explicit relative file paths.",
       );
     const path = relativePath(item);
+    if (
+      capabilityDeclaration &&
+      path.split("/")[0]!.toLowerCase() === capabilityResource
+    )
+      throw new HostError(
+        `App resource conflicts with generated resources/${capabilityResource}.`,
+      );
     if (
       (!prebuild && !path.startsWith("assets/")) ||
       path.split("/").some((part) => part.startsWith(".")) ||
@@ -481,6 +498,15 @@ export async function buildApp(
       flag: "wx",
       signal: options.signal,
     });
+    if (capabilityDeclaration)
+      await writeFile(
+        join(bundleStage, "resources", capabilityResource),
+        capabilityDeclaration,
+        {
+          flag: "wx",
+          signal: options.signal,
+        },
+      );
     await writeFile(
       join(bundleStage, ".bundle.yaml"),
       stringify({

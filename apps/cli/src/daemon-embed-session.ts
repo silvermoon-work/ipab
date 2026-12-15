@@ -45,7 +45,6 @@ export type EmbedUiKind = "mcp-app" | "web-app" | "none";
 export type EmbedErrorCode =
   | "EMBED_FORBIDDEN"
   | "EMBED_CYCLE_DETECTED"
-  | "EMBED_MAX_DEPTH_EXCEEDED"
   | "EMBED_SELF_APP_FORBIDDEN"
   | "EMBED_NESTING_FORBIDDEN"
   | "EMBED_REVOKED"
@@ -178,7 +177,6 @@ export type EmbedControlParamsInput = Omit<
 };
 
 export interface EmbedLimitsConfig {
-  readonly maxEmbedDepth: number;
   readonly maxEmbedsPerParent: number;
   readonly ephemeralCleanupGraceMs: number;
   readonly httpMountTimeoutMs: number;
@@ -190,7 +188,6 @@ export interface EmbedLimitsConfig {
 }
 
 export const DEFAULT_EMBED_LIMITS_CONFIG: EmbedLimitsConfig = Object.freeze({
-  maxEmbedDepth: 1,
   maxEmbedsPerParent: 4,
   ephemeralCleanupGraceMs: 1_500,
   httpMountTimeoutMs: 3_000,
@@ -306,7 +303,9 @@ export type EmbedControlEvent =
 export interface EmbedEventsResponse {
   readonly embedId: string;
   readonly seq: number;
-  readonly snapshot: SessionBrowserSnapshot;
+  readonly snapshot: SessionBrowserSnapshot & {
+    readonly retainedBundleCid?: string;
+  };
   readonly events: readonly EmbedControlEvent[];
 }
 
@@ -393,10 +392,10 @@ export type EmbedCallerAccess =
   | { readonly kind: "privileged-console" }
   | {
       readonly kind: "scoped-app";
-      readonly canReadTarget: (
-        target: string,
-        swarm: string | null,
-      ) => Promise<boolean> | boolean;
+      readonly resolveTarget: (
+        spec: EmbedSessionTargetSpec,
+        signal: AbortSignal,
+      ) => Promise<ResolvedOpenTarget>;
     };
 
 export type EmbedTokenVerificationResult =
@@ -423,21 +422,39 @@ export interface EmbedHostSessionRecord {
   readonly embeddedViewports: Map<string, EmbedAttachment>;
   readonly childEmbedIds: Set<string>;
   readonly ephemeralLifecycle: EphemeralSessionLifecycle;
-  readonly embedDepth: number;
   readonly eventSeq: number;
 }
 
 export interface EmbedRegistryHost {
+  retainEmbedSave?(
+    parent: string,
+    child: string,
+    cid: string,
+    live: () => boolean,
+    verified: () => void,
+    retrying: boolean,
+  ): Promise<void>;
+  beginEmbedSave?(child: string): void;
+  revokeViewGrants?(sessionId: string, embedId: string): void;
+  matchesEmbedScope?(
+    child: string,
+    parent: string,
+    target: ResolvedOpenTarget,
+    newSession: boolean,
+  ): boolean;
   getEmbedSessionRecord(sessionId: string): EmbedHostSessionRecord | null;
   getDaemonPort(): number | null;
   getBuiltinConsoleCid(): string | null;
   isConsoleSession(sessionId: string): boolean;
   hasActiveSessionClients(sessionId: string): boolean;
-  effectiveEmbedDepth(sessionId: string): number;
   getSessionBrowserSnapshot(sessionId: string): SessionBrowserSnapshot | null;
   getSessionBrowserHostPath(sessionId: string): string | null;
   getPreferredViewUri(sessionId: string): string | null;
-  resolveViewFramePath(sessionId: string, viewUri?: string): string | null;
+  resolveViewFramePath(
+    sessionId: string,
+    viewUri?: string,
+    embedId?: string | null,
+  ): string | null;
   registerInlineAssetHtml(
     sessionId: string,
     viewUri: string,
@@ -475,11 +492,13 @@ export interface EmbedRegistryHost {
     sessionId: string,
     lifecycle: EphemeralSessionLifecycle,
   ): void;
-  setSessionEmbedDepth(sessionId: string, depth: number): void;
   resolveOpenTargetForEmbed(
     spec: EmbedSessionTargetSpec,
   ): Promise<ResolvedOpenTarget | null>;
-  findReusableSessionForEmbed(reuseKey: string): string | null;
+  findReusableSessionForEmbed(
+    reuseKey: string,
+    eligible?: (id: string) => boolean,
+  ): string | null;
   getInFlightOpenForEmbed(reuseKey: string): {
     readonly promise: Promise<string>;
     readonly ownerSessionId: string | null;
@@ -488,7 +507,6 @@ export interface EmbedRegistryHost {
     spec: EmbedSessionTargetSpec,
     preResolved: ResolvedOpenTarget | null,
     parentSessionId: string,
-    embedDepth: number,
   ): Promise<string>;
   closeSessionForEmbed(
     sessionId: string,
@@ -717,10 +735,6 @@ export function resolveEmbedLimitsConfig(
   input?: Partial<EmbedLimitsConfig>,
 ): EmbedLimitsConfig {
   return {
-    maxEmbedDepth: assertNonNegativeInteger(
-      input?.maxEmbedDepth ?? DEFAULT_EMBED_LIMITS_CONFIG.maxEmbedDepth,
-      "limits.maxEmbedDepth",
-    ),
     maxEmbedsPerParent: assertPositiveInteger(
       input?.maxEmbedsPerParent ??
         DEFAULT_EMBED_LIMITS_CONFIG.maxEmbedsPerParent,
@@ -872,6 +886,10 @@ function isMutatingSaveToolName(toolName: string): boolean {
     toolName === "open_save" ||
     toolName === "save" ||
     toolName === "finish" ||
+    toolName === "open_finish" ||
+    toolName === "save_draft" ||
+    toolName === "update_draft" ||
+    toolName === "clear_draft" ||
     toolName === "restore_draft" ||
     toolName === "discard_draft"
   );
@@ -920,6 +938,12 @@ function mapErrorToJsonRpc(error: unknown): EmbedJsonRpcError {
 }
 
 interface AttachmentRuntimeState {
+  readonly authorized?: () => boolean;
+  readonly retainedListeners: Set<() => void>;
+  retainedBundleCid?: string;
+  readonly pendingSaves: Set<string>;
+  seqOffset: number;
+  readonly scope?: AbortSignal;
   readonly attachment: EmbedAttachment;
   readonly events: EmbedControlEvent[];
   lastViewUrisKey: string;
@@ -930,10 +954,28 @@ interface AttachmentRuntimeState {
   readonly pollWaiters: Set<() => void>;
 }
 
+interface PendingOpen {
+  readonly authorized?: () => boolean;
+  readonly controller: AbortController;
+  readonly scope?: AbortSignal;
+  readonly check: () => void;
+  readonly release: () => void;
+  target?: ResolvedOpenTarget;
+  newSession?: boolean;
+  embedId?: string;
+}
+
 export class EmbedSessionManager {
   readonly limits: EmbedLimitsConfig;
   private readonly host: EmbedRegistryHost;
   private readonly runtimes = new Map<string, AttachmentRuntimeState>();
+  private readonly pending = new Map<string, Set<PendingOpen>>();
+  private readonly launches = new Map<
+    string,
+    { refs: number; child?: string }
+  >();
+  private readonly saves = new Map<string, Promise<void>>();
+  private readonly parentSaves = new Map<string, Set<Promise<void>>>();
   private readonly cachedModelContext = new Map<
     string,
     Record<string, unknown>
@@ -992,26 +1034,10 @@ export class EmbedSessionManager {
     return ancestors;
   }
 
-  private computeSubtreeHeight(
-    sessionId: string,
-    visited: Set<string> = new Set(),
-  ): number {
-    if (visited.has(sessionId)) return 0;
-    visited.add(sessionId);
-    const rec = this.host.getEmbedSessionRecord(sessionId);
-    if (!rec || rec.childEmbedIds.size === 0) return 0;
-    let maxHeight = 0;
-    for (const embedId of rec.childEmbedIds) {
-      const att = this.runtimes.get(embedId)?.attachment;
-      if (!att) continue;
-      const childHeight =
-        1 + this.computeSubtreeHeight(att.childSessionId, new Set(visited));
-      if (childHeight > maxHeight) maxHeight = childHeight;
-    }
-    return maxHeight;
-  }
-
-  private assertParentCanEmbed(parent: EmbedHostSessionRecord): number {
+  private assertParentCanEmbed(
+    parent: EmbedHostSessionRecord,
+    pending = 0,
+  ): void {
     if (!isAvailableStatus(parent.status)) {
       throw new EmbedSessionError(
         "EMBED_SESSION_UNAVAILABLE",
@@ -1019,7 +1045,7 @@ export class EmbedSessionManager {
         { sessionId: parent.sessionId, status: parent.status },
       );
     }
-    if (parent.childEmbedIds.size >= this.limits.maxEmbedsPerParent) {
+    if (parent.childEmbedIds.size + pending >= this.limits.maxEmbedsPerParent) {
       throw new EmbedSessionError(
         "EMBED_QUOTA_EXCEEDED",
         `Parent session "${parent.sessionId}" reached the maximum concurrent embedded sessions (${String(this.limits.maxEmbedsPerParent)}).`,
@@ -1030,19 +1056,21 @@ export class EmbedSessionManager {
         },
       );
     }
-    const parentDepth = this.host.effectiveEmbedDepth(parent.sessionId);
-    if (parentDepth >= this.limits.maxEmbedDepth) {
-      throw new EmbedSessionError(
-        "EMBED_MAX_DEPTH_EXCEEDED",
-        `Parent session "${parent.sessionId}" at embed depth ${String(parentDepth)} cannot embed further (maxEmbedDepth=${String(this.limits.maxEmbedDepth)}).`,
-        {
-          parentSessionId: parent.sessionId,
-          parentDepth,
-          maxEmbedDepth: this.limits.maxEmbedDepth,
-        },
-      );
+  }
+
+  private ancestorApps(parent: EmbedHostSessionRecord): Set<string> {
+    const apps = new Set<string>();
+    const ids = this.collectAncestors(parent.sessionId);
+    ids.add(parent.sessionId);
+    for (const id of ids) {
+      const record = this.host.getEmbedSessionRecord(id);
+      const app =
+        record && this.isConsoleSessionRecord(record)
+          ? BUILTIN_CONSOLE_URI
+          : normalizeAppRef(record?.appCid);
+      if (app) apps.add(app);
     }
-    return parentDepth;
+    return apps;
   }
 
   private validateAttachGraph(
@@ -1061,25 +1089,7 @@ export class EmbedSessionManager {
       );
     }
 
-    // 2. Built-in Console self-app recursion
-    if (
-      this.isConsoleSessionRecord(parent) &&
-      (this.isConsoleSessionRecord(child) ||
-        (parent.appCid !== null &&
-          child.appCid !== null &&
-          normalizeAppRef(parent.appCid) === normalizeAppRef(child.appCid)))
-    ) {
-      throw new EmbedSessionError(
-        "EMBED_SELF_APP_FORBIDDEN",
-        "Built-in System Console cannot embed another System Console instance.",
-        {
-          parentSessionId: parent.sessionId,
-          childSessionId: child.sessionId,
-        },
-      );
-    }
-
-    // 3. Ancestor cycle detection (indirect loop)
+    // Session cycles take precedence over repeated App identity.
     const ancestors = this.collectAncestors(parent.sessionId);
     if (ancestors.has(child.sessionId)) {
       throw new EmbedSessionError(
@@ -1092,32 +1102,26 @@ export class EmbedSessionManager {
       );
     }
 
-    // 4. Parent depth & child subtree height
-    const parentDepth = this.host.effectiveEmbedDepth(parent.sessionId);
-    if (parentDepth >= this.limits.maxEmbedDepth) {
-      throw new EmbedSessionError(
-        "EMBED_MAX_DEPTH_EXCEEDED",
-        `Parent session "${parent.sessionId}" at embed depth ${String(parentDepth)} exceeds maxEmbedDepth=${String(this.limits.maxEmbedDepth)}.`,
-        {
-          parentSessionId: parent.sessionId,
-          parentDepth,
-          maxEmbedDepth: this.limits.maxEmbedDepth,
-        },
-      );
-    }
-    const subtreeHeight = this.computeSubtreeHeight(child.sessionId);
-    if (parentDepth + 1 + subtreeHeight > this.limits.maxEmbedDepth) {
-      throw new EmbedSessionError(
-        "EMBED_MAX_DEPTH_EXCEEDED",
-        `Embedding session "${child.sessionId}" (subtree height ${String(subtreeHeight)}) from depth ${String(parentDepth)} exceeds maxEmbedDepth=${String(this.limits.maxEmbedDepth)}.`,
-        {
-          parentSessionId: parent.sessionId,
-          childSessionId: child.sessionId,
-          parentDepth,
-          subtreeHeight,
-          maxEmbedDepth: this.limits.maxEmbedDepth,
-        },
-      );
+    const apps = this.ancestorApps(parent);
+    const queue = [child];
+    const seen = new Set<string>();
+    while (queue.length) {
+      const current = queue.pop()!;
+      if (seen.has(current.sessionId)) continue;
+      seen.add(current.sessionId);
+      const app = this.isConsoleSessionRecord(current)
+        ? BUILTIN_CONSOLE_URI
+        : normalizeAppRef(current.appCid);
+      if (app && apps.has(app))
+        throw new EmbedSessionError(
+          "EMBED_SELF_APP_FORBIDDEN",
+          "The same App cannot recur on an embed path.",
+        );
+      for (const id of current.childEmbedIds) {
+        const att = this.getAttachment(id);
+        const next = att && this.host.getEmbedSessionRecord(att.childSessionId);
+        if (next) queue.push(next);
+      }
     }
   }
 
@@ -1125,21 +1129,12 @@ export class EmbedSessionManager {
     const parent = this.host.getEmbedSessionRecord(att.parentSessionId);
     const child = this.host.getEmbedSessionRecord(att.childSessionId);
     if (!parent || !child) return false;
-    if (parent.sessionId === child.sessionId) return false;
-    if (
-      this.isConsoleSessionRecord(parent) &&
-      this.isConsoleSessionRecord(child)
-    ) {
+    try {
+      this.validateAttachGraph(parent, child);
+      return true;
+    } catch {
       return false;
     }
-    const childDepth = this.host.effectiveEmbedDepth(child.sessionId);
-    if (childDepth > this.limits.maxEmbedDepth) return false;
-    const subtreeHeight = this.computeSubtreeHeight(child.sessionId);
-    if (childDepth + subtreeHeight > this.limits.maxEmbedDepth) return false;
-    // Check that child is not also an ancestor of parent (cycle)
-    const ancestors = this.collectAncestors(parent.sessionId);
-    if (ancestors.has(child.sessionId)) return false;
-    return true;
   }
 
   private pushDiscreteEvent(
@@ -1158,6 +1153,7 @@ export class EmbedSessionManager {
   }
 
   private registerAttachment(params: {
+    readonly pending: PendingOpen;
     readonly parent: EmbedHostSessionRecord;
     readonly child: EmbedHostSessionRecord;
     readonly attachMode: EmbedAttachMode;
@@ -1195,12 +1191,17 @@ export class EmbedSessionManager {
 
     params.child.embeddedViewports.set(embedId, attachment);
     params.parent.childEmbedIds.add(embedId);
-    this.host.setSessionEmbedDepth(
-      params.child.sessionId,
-      this.host.effectiveEmbedDepth(params.child.sessionId),
-    );
+    params.pending.embedId = embedId;
+    params.pending.release();
 
     const runtime: AttachmentRuntimeState = {
+      ...(params.pending.authorized
+        ? { authorized: params.pending.authorized }
+        : {}),
+      retainedListeners: new Set(),
+      seqOffset: 0,
+      pendingSaves: new Set(),
+      ...(params.pending.scope ? { scope: params.pending.scope } : {}),
       attachment,
       events: [],
       lastViewUrisKey: params.child.views.map((v) => v.uri).join("\0"),
@@ -1217,7 +1218,7 @@ export class EmbedSessionManager {
       (ev) => {
         this.pushDiscreteEvent(runtime, {
           kind: "session-state",
-          seq: ev.eventSeq,
+          seq: ev.eventSeq + runtime.seqOffset,
           status: ev.status,
         });
         const freshChild = this.host.getEmbedSessionRecord(
@@ -1229,7 +1230,7 @@ export class EmbedSessionManager {
             runtime.lastViewUrisKey = nextKey;
             this.pushDiscreteEvent(runtime, {
               kind: "views-changed",
-              seq: ev.eventSeq,
+              seq: ev.eventSeq + runtime.seqOffset,
               viewUris: freshChild.views.map((v) => v.uri),
             });
           }
@@ -1241,6 +1242,7 @@ export class EmbedSessionManager {
   }
 
   private validateAndRegisterAttachment(params: {
+    readonly pending: PendingOpen;
     readonly parentSessionId: string;
     readonly childSessionId: string;
     readonly attachMode: EmbedAttachMode;
@@ -1281,10 +1283,25 @@ export class EmbedSessionManager {
     }
 
     // Re-validate graph & parent invariants synchronously with ZERO await before registration.
+    params.pending.check();
+    if (
+      params.pending.target &&
+      !this.host.matchesEmbedScope?.(
+        freshChild.sessionId,
+        freshParent.sessionId,
+        params.pending.target,
+        !!params.pending.newSession,
+      )
+    )
+      throw new EmbedSessionError(
+        "EMBED_FORBIDDEN",
+        "The scoped child is no longer reusable.",
+      );
     this.validateAttachGraph(freshParent, freshChild);
     this.assertParentCanEmbed(freshParent);
 
     const { attachment, rawToken } = this.registerAttachment({
+      pending: params.pending,
       parent: freshParent,
       child: freshChild,
       attachMode: params.attachMode,
@@ -1292,6 +1309,7 @@ export class EmbedSessionManager {
       readOnly: params.readOnly,
       issueSurfaceToken: params.issueSurfaceToken,
     });
+    this.reconcileLifecycleOnAttach(freshParent.sessionId, freshChild);
     return { attachment, rawToken, child: freshChild };
   }
 
@@ -1311,6 +1329,7 @@ export class EmbedSessionManager {
   }
 
   private async finalizeHandleForChild(params: {
+    readonly pending: PendingOpen;
     readonly parent: EmbedHostSessionRecord;
     readonly child: EmbedHostSessionRecord;
     readonly attachMode: EmbedAttachMode;
@@ -1320,6 +1339,7 @@ export class EmbedSessionManager {
     const { parent, child, attachMode, requestedViewUri, readOnly } = params;
 
     await this.host.ensureSessionReady(child.sessionId);
+    params.pending.check();
     const freshChild = this.host.getEmbedSessionRecord(child.sessionId);
     if (!freshChild || !isAvailableStatus(freshChild.status)) {
       throw new EmbedSessionError(
@@ -1336,9 +1356,6 @@ export class EmbedSessionManager {
 
     if (!hasMcpViews && !hasWebUrl) {
       if (attachMode === "ephemeral_spawn") {
-        await this.host
-          .closeSessionForEmbed(freshChild.sessionId, "embed_parent_cleanup")
-          .catch(() => {});
         throw new EmbedSessionError(
           "EMBED_NO_UI",
           `Spawned session "${freshChild.sessionId}" has no visual UI views.`,
@@ -1354,6 +1371,7 @@ export class EmbedSessionManager {
       }
       const { attachment, child: registeredChild } =
         this.validateAndRegisterAttachment({
+          pending: params.pending,
           parentSessionId: parent.sessionId,
           childSessionId: freshChild.sessionId,
           attachMode,
@@ -1382,6 +1400,7 @@ export class EmbedSessionManager {
     ) {
       const { attachment, child: registeredChild } =
         this.validateAndRegisterAttachment({
+          pending: params.pending,
           parentSessionId: parent.sessionId,
           childSessionId: freshChild.sessionId,
           attachMode,
@@ -1425,6 +1444,7 @@ export class EmbedSessionManager {
     let framePath = this.host.resolveViewFramePath(
       freshChild.sessionId,
       selectedViewUri,
+      null,
     );
 
     if (framePath === null) {
@@ -1432,6 +1452,7 @@ export class EmbedSessionManager {
         freshChild.sessionId,
         selectedViewUri,
       );
+      params.pending.check();
       if (
         isRecord(fetched.meta) &&
         isRecord(fetched.meta.ui) &&
@@ -1442,6 +1463,7 @@ export class EmbedSessionManager {
       framePath = this.host.resolveViewFramePath(
         freshChild.sessionId,
         selectedViewUri,
+        null,
       );
       if (framePath === null) {
         await this.host.registerInlineAssetHtml(
@@ -1449,9 +1471,11 @@ export class EmbedSessionManager {
           selectedViewUri,
           fetched.html,
         );
+        params.pending.check();
         framePath = this.host.resolveViewFramePath(
           freshChild.sessionId,
           selectedViewUri,
+          null,
         );
       }
     } else {
@@ -1486,6 +1510,7 @@ export class EmbedSessionManager {
       rawToken,
       child: registeredChild,
     } = this.validateAndRegisterAttachment({
+      pending: params.pending,
       parentSessionId: parent.sessionId,
       childSessionId: freshChild.sessionId,
       attachMode,
@@ -1498,12 +1523,19 @@ export class EmbedSessionManager {
       registeredChild.sessionId,
     );
 
-    const frameUrl = this.buildOriginUrl(framePath);
+    params.pending.check();
+    const frameUrl = this.buildOriginUrl(
+      this.host.resolveViewFramePath(
+        registeredChild.sessionId,
+        selectedViewUri,
+        attachment.embedId,
+      ) ?? framePath,
+    );
     const embedShellPath = `/ui/sessions/${encodeURIComponent(registeredChild.sessionId)}/embed?embedToken=${encodeURIComponent(rawToken ?? "")}`;
     const embedShellUrl = this.buildOriginUrl(embedShellPath);
-    const browserHostPath = this.host.getSessionBrowserHostPath(
-      registeredChild.sessionId,
-    );
+    const browserHostPath = params.pending.target
+      ? embedShellPath
+      : this.host.getSessionBrowserHostPath(registeredChild.sessionId);
     const webUrl =
       registeredChild.webUrl ??
       this.buildOriginUrl(
@@ -1561,8 +1593,21 @@ export class EmbedSessionManager {
     parentSessionId: string,
     request: EmbedSessionOpenRequest,
     callerAccess: EmbedCallerAccess,
+    scope?: AbortSignal,
+    authorized?: () => boolean,
   ): Promise<EmbedSessionHandle> {
     const spec = normalizeEmbedSessionOpenRequest(request);
+    if (
+      callerAccess.kind === "scoped-app" &&
+      spec.kind === "target" &&
+      request.kind === "target" &&
+      ((request.appCid != null && spec.appCid === null) ||
+        (request.swarm != null && spec.swarm === null))
+    )
+      throw new EmbedSessionError(
+        "EMBED_FORBIDDEN",
+        "Invalid App or Swarm reference.",
+      );
     const parent = this.host.getEmbedSessionRecord(parentSessionId);
     if (!parent) {
       throw new EmbedSessionError(
@@ -1572,11 +1617,87 @@ export class EmbedSessionManager {
       );
     }
 
+    if (spec.kind === "session" && callerAccess.kind === "scoped-app")
+      throw new EmbedSessionError(
+        "EMBED_FORBIDDEN",
+        "Attaching by sessionId requires privileged session.embed permission.",
+      );
+    const slots = this.pending.get(parentSessionId) ?? new Set<PendingOpen>();
+    this.assertParentCanEmbed(parent, slots.size);
+    const controller = new AbortController();
+    const revoked = () =>
+      new EmbedSessionError("EMBED_REVOKED", "Embedding scope was revoked.");
+    const pending: PendingOpen = {
+      controller,
+      ...(authorized ? { authorized } : {}),
+      ...(scope ? { scope } : {}),
+      check: () => {
+        if (
+          controller.signal.aborted ||
+          scope?.aborted ||
+          authorized?.() === false ||
+          (pending.embedId && !this.runtimes.has(pending.embedId))
+        )
+          throw revoked();
+      },
+      release: () => {
+        slots.delete(pending);
+        if (!slots.size && this.pending.get(parentSessionId) === slots)
+          this.pending.delete(parentSessionId);
+      },
+    };
+    pending.check();
+    slots.add(pending);
+    this.pending.set(parentSessionId, slots);
+    const cancel = () => {
+      controller.abort();
+    };
+    scope?.addEventListener("abort", cancel, { once: true });
+    const timer = setTimeout(cancel, this.limits.initHandshakeTimeoutMs);
+    timer.unref();
+    const cancelled = new Promise<never>((_, reject) => {
+      controller.signal.addEventListener(
+        "abort",
+        () => {
+          pending.release();
+          reject(revoked());
+        },
+        { once: true },
+      );
+    });
+    try {
+      const result = await Promise.race([
+        this.openReserved(parent, spec, callerAccess, pending),
+        cancelled,
+      ]);
+      pending.check();
+      return result;
+    } catch (error) {
+      if (pending.embedId && this.runtimes.has(pending.embedId))
+        await this.detachEmbed(parentSessionId, {
+          embedId: pending.embedId,
+          graceMs: 0,
+        }).catch(() => {});
+      throw error;
+    } finally {
+      clearTimeout(timer);
+      scope?.removeEventListener("abort", cancel);
+      pending.release();
+    }
+  }
+
+  private async openReserved(
+    parent: EmbedHostSessionRecord,
+    spec: EmbedSessionOpenSpec,
+    callerAccess: EmbedCallerAccess,
+    pending: PendingOpen,
+  ): Promise<EmbedSessionHandle> {
+    const parentSessionId = parent.sessionId;
     if (spec.kind === "session") {
       if (callerAccess.kind !== "privileged-console") {
         throw new EmbedSessionError(
           "EMBED_FORBIDDEN",
-          'Attaching by sessionId requires privileged "embed-session" permission.',
+          'Attaching by sessionId requires privileged "session.embed" permission.',
           { parentSessionId, sessionId: spec.sessionId },
         );
       }
@@ -1601,8 +1722,8 @@ export class EmbedSessionManager {
       this.validateAttachGraph(parent, child);
       this.assertParentCanEmbed(parent);
 
-      this.reconcileLifecycleOnAttach(parentSessionId, child);
       return await this.finalizeHandleForChild({
+        pending,
         parent,
         child,
         attachMode: "attach",
@@ -1612,17 +1733,6 @@ export class EmbedSessionManager {
     }
 
     // kind === "target"
-    if (callerAccess.kind === "scoped-app") {
-      const allowed = await callerAccess.canReadTarget(spec.target, spec.swarm);
-      if (!allowed) {
-        throw new EmbedSessionError(
-          "EMBED_FORBIDDEN",
-          `Caller session "${parentSessionId}" is not authorized to read target "${spec.target}".`,
-          { parentSessionId, target: spec.target, swarm: spec.swarm },
-        );
-      }
-    }
-
     const parentBeforeResolve =
       this.host.getEmbedSessionRecord(parentSessionId);
     if (!parentBeforeResolve) {
@@ -1652,7 +1762,15 @@ export class EmbedSessionManager {
     this.assertParentCanEmbed(parentBeforeResolve);
 
     // Pre-resolve target and TID default Open App binding
-    const preResolved = await this.host.resolveOpenTargetForEmbed(spec);
+    const preResolved =
+      callerAccess.kind === "scoped-app"
+        ? await callerAccess.resolveTarget(spec, pending.controller.signal)
+        : await this.host.resolveOpenTargetForEmbed(spec);
+    pending.check();
+    if (callerAccess.kind === "scoped-app" && preResolved) {
+      pending.target = preResolved;
+      pending.newSession = spec.newSession;
+    }
 
     // Re-fetch parent after async target resolution
     const parentAfterResolve = this.host.getEmbedSessionRecord(parentSessionId);
@@ -1663,7 +1781,13 @@ export class EmbedSessionManager {
         { sessionId: parentSessionId },
       );
     }
-    const freshParentDepth = this.assertParentCanEmbed(parentAfterResolve);
+    this.assertParentCanEmbed(parentAfterResolve);
+    const finalApp = normalizeAppRef(preResolved?.appCid ?? spec.appCid);
+    if (finalApp && this.ancestorApps(parentAfterResolve).has(finalApp))
+      throw new EmbedSessionError(
+        "EMBED_SELF_APP_FORBIDDEN",
+        "The same App cannot recur on an embed path.",
+      );
 
     // Re-check Console self-app against resolved appCid
     if (
@@ -1681,75 +1805,102 @@ export class EmbedSessionManager {
     }
 
     const reuseKey = preResolved?.reuseKey ?? null;
-
-    // Synchronous check for reusable session or in-flight open coalescing
-    if (!spec.newSession && reuseKey !== null) {
-      const existingId = this.host.findReusableSessionForEmbed(reuseKey);
-      if (existingId !== null) {
-        const existing = this.host.getEmbedSessionRecord(existingId);
-        if (existing && isAvailableStatus(existing.status)) {
-          this.validateAttachGraph(parentAfterResolve, existing);
-          this.assertParentCanEmbed(parentAfterResolve);
-          this.reconcileLifecycleOnAttach(parentSessionId, existing);
-          return await this.finalizeHandleForChild({
-            parent: parentAfterResolve,
-            child: existing,
-            attachMode: "attach",
-            requestedViewUri: spec.viewUri,
-            readOnly: spec.readOnly,
-          });
-        }
+    const key =
+      !spec.newSession && reuseKey ? reuseKey : randomBytes(16).toString("hex");
+    const launch = this.launches.get(key) ?? { refs: 0 };
+    this.launches.set(key, launch);
+    launch.refs++;
+    const matches = (id: string) =>
+      !pending.target ||
+      this.host.matchesEmbedScope?.(
+        id,
+        parentSessionId,
+        pending.target,
+        false,
+      ) === true;
+    const reuse = async (
+      currentParent: EmbedHostSessionRecord,
+      child: EmbedHostSessionRecord,
+    ) => {
+      this.validateAttachGraph(currentParent, child);
+      this.assertParentCanEmbed(currentParent);
+      try {
+        return await this.finalizeHandleForChild({
+          pending,
+          parent: currentParent,
+          child,
+          attachMode: "attach",
+          requestedViewUri: spec.viewUri,
+          readOnly: spec.readOnly,
+        });
+      } catch (error) {
+        pending.check();
+        if (!pending.target || pending.embedId || matches(child.sessionId))
+          throw error;
+        return null;
       }
-
-      const inFlight = this.host.getInFlightOpenForEmbed(reuseKey);
-      if (inFlight !== null) {
-        const createdId = await inFlight.promise;
-        const parentAfterWait =
-          this.host.getEmbedSessionRecord(parentSessionId);
-        if (!parentAfterWait) {
-          throw new EmbedSessionError(
-            "SESSION_NOT_FOUND",
-            `Parent session "${parentSessionId}" not found.`,
-            { sessionId: parentSessionId },
-          );
-        }
-        const created = this.host.getEmbedSessionRecord(createdId);
-        if (created && isAvailableStatus(created.status)) {
-          this.validateAttachGraph(parentAfterWait, created);
-          this.assertParentCanEmbed(parentAfterWait);
-          if (inFlight.ownerSessionId !== parentSessionId) {
-            this.host.setSessionEphemeralLifecycle(created.sessionId, {
-              kind: "managed",
-            });
-          }
-          return await this.finalizeHandleForChild({
-            parent: parentAfterWait,
-            child: created,
-            attachMode: "attach",
-            requestedViewUri: spec.viewUri,
-            readOnly: spec.readOnly,
-          });
-        }
-      }
-    }
-
-    // Spawn new ephemeral child session (registers inFlightOpenByKey synchronously before first await!)
-    const spawnedId = await this.host.spawnOpenTargetForEmbed(
-      spec,
-      preResolved,
-      parentSessionId,
-      freshParentDepth + 1,
-    );
-    const spawned = this.host.getEmbedSessionRecord(spawnedId);
-    if (!spawned) {
-      throw new EmbedSessionError(
-        "EMBED_SESSION_UNAVAILABLE",
-        `Spawned session "${spawnedId}" disappeared before embedding.`,
-        { sessionId: spawnedId },
-      );
-    }
-
+    };
     try {
+      // Synchronous check for reusable session or in-flight open coalescing
+      if (!spec.newSession && reuseKey !== null) {
+        const existingId = this.host.findReusableSessionForEmbed(
+          reuseKey,
+          matches,
+        );
+        if (existingId !== null) {
+          const existing = this.host.getEmbedSessionRecord(existingId);
+          if (
+            existing &&
+            isAvailableStatus(existing.status) &&
+            matches(existingId)
+          ) {
+            const attached = await reuse(parentAfterResolve, existing);
+            if (attached) return attached;
+          }
+        }
+
+        const inFlight = this.host.getInFlightOpenForEmbed(reuseKey);
+        if (inFlight !== null) {
+          const createdId = await inFlight.promise;
+          pending.check();
+          const parentAfterWait =
+            this.host.getEmbedSessionRecord(parentSessionId);
+          if (!parentAfterWait) {
+            throw new EmbedSessionError(
+              "SESSION_NOT_FOUND",
+              `Parent session "${parentSessionId}" not found.`,
+              { sessionId: parentSessionId },
+            );
+          }
+          const created = this.host.getEmbedSessionRecord(createdId);
+          if (
+            created &&
+            isAvailableStatus(created.status) &&
+            matches(createdId)
+          ) {
+            const attached = await reuse(parentAfterWait, created);
+            if (attached) return attached;
+          }
+        }
+      }
+
+      // Spawn new ephemeral child session (registers inFlightOpenByKey synchronously before first await!)
+      const spawnedId = await this.host.spawnOpenTargetForEmbed(
+        spec,
+        preResolved,
+        parentSessionId,
+      );
+      launch.child = spawnedId;
+      pending.check();
+      const spawned = this.host.getEmbedSessionRecord(spawnedId);
+      if (!spawned) {
+        throw new EmbedSessionError(
+          "EMBED_SESSION_UNAVAILABLE",
+          `Spawned session "${spawnedId}" disappeared before embedding.`,
+          { sessionId: spawnedId },
+        );
+      }
+
       const freshParent = this.host.getEmbedSessionRecord(parentSessionId);
       if (!freshParent) {
         throw new EmbedSessionError(
@@ -1761,27 +1912,32 @@ export class EmbedSessionManager {
       this.validateAttachGraph(freshParent, spawned);
       this.assertParentCanEmbed(freshParent);
       return await this.finalizeHandleForChild({
+        pending,
         parent: freshParent,
         child: spawned,
         attachMode: "ephemeral_spawn",
         requestedViewUri: spec.viewUri,
         readOnly: spec.readOnly,
       });
-    } catch (cause) {
-      // Ensure we never leak an unattached ephemeral child if finalization fails (e.g. quota race, closing parent, or invalid viewUri).
-      const current = this.host.getEmbedSessionRecord(spawnedId);
+    } finally {
+      launch.refs--;
+      if (!launch.refs && this.launches.get(key) === launch)
+        this.launches.delete(key);
+      const current =
+        !launch.refs && launch.child
+          ? this.host.getEmbedSessionRecord(launch.child)
+          : null;
       if (
         current &&
         isAvailableStatus(current.status) &&
-        current.ephemeralLifecycle.kind !== "managed" &&
-        current.ephemeralLifecycle.ownerSessionId === parentSessionId &&
-        !this.host.hasActiveSessionClients(spawnedId)
+        current.ephemeralLifecycle.kind === "ephemeral-active" &&
+        !current.embeddedViewports.size &&
+        !this.host.hasActiveSessionClients(current.sessionId)
       ) {
         await this.host
-          .closeSessionForEmbed(spawnedId, "embed_parent_cleanup")
+          .closeSessionForEmbed(current.sessionId, "embed_parent_cleanup")
           .catch(() => {});
       }
-      throw cause;
     }
   }
 
@@ -1815,6 +1971,8 @@ export class EmbedSessionManager {
 
     const closers = [...runtime.sseClosers];
     runtime.sseClosers.clear();
+    runtime.retainedListeners.clear();
+    runtime.pendingSaves.clear();
     for (const closeSse of closers) {
       try {
         closeSse(reason);
@@ -1827,10 +1985,7 @@ export class EmbedSessionManager {
     parent?.childEmbedIds.delete(att.embedId);
     if (child) {
       child.embeddedViewports.delete(att.embedId);
-      this.host.setSessionEmbedDepth(
-        child.sessionId,
-        this.host.effectiveEmbedDepth(child.sessionId),
-      );
+      this.host.revokeViewGrants?.(child.sessionId, att.embedId);
     }
   }
 
@@ -1943,6 +2098,13 @@ export class EmbedSessionManager {
     if (spec.graceMs > 0) {
       const deadlineMs = Date.now() + spec.graceMs;
       const timer = setTimeout(() => {
+        const current =
+          this.host.getEmbedSessionRecord(childSessionId)?.ephemeralLifecycle;
+        if (
+          current?.kind !== "ephemeral-grace-pending" ||
+          current.timer !== timer
+        )
+          return;
         void this.executeEphemeralCleanup(
           childSessionId,
           callerSessionId,
@@ -1980,8 +2142,13 @@ export class EmbedSessionManager {
     options?: {
       readonly graceMs?: number;
       readonly dirtyPolicy?: EmbedDetachDirtyPolicy;
+      readonly scope?: AbortSignal;
     },
   ): Promise<void> {
+    for (const pending of this.pending.get(parentSessionId) ?? []) {
+      if (!options?.scope || pending.scope === options.scope)
+        pending.controller.abort();
+    }
     const parent = this.host.getEmbedSessionRecord(parentSessionId);
     const embedIds = parent
       ? [...parent.childEmbedIds]
@@ -1993,13 +2160,18 @@ export class EmbedSessionManager {
     const graceMs = options?.graceMs ?? 0;
     const dirtyPolicy = options?.dirtyPolicy ?? "negotiate-close";
     await Promise.allSettled(
-      embedIds.map((embedId) =>
-        this.detachEmbed(parentSessionId, {
-          embedId,
-          graceMs,
-          dirtyPolicy,
-        }),
-      ),
+      embedIds
+        .filter(
+          (id) =>
+            !options?.scope || this.runtimes.get(id)?.scope === options.scope,
+        )
+        .map((embedId) =>
+          this.detachEmbed(parentSessionId, {
+            embedId,
+            graceMs,
+            dirtyPolicy,
+          }),
+        ),
     );
   }
 
@@ -2012,6 +2184,90 @@ export class EmbedSessionManager {
     }
     for (const runtime of toRevoke) {
       this.revokeRuntime(runtime, reason);
+    }
+  }
+
+  async drainSaves(sessionId: string): Promise<void> {
+    await Promise.all([
+      this.saves.get(sessionId),
+      ...(this.parentSaves.get(sessionId) ?? []),
+    ]);
+  }
+
+  private async serializeSave<T>(
+    runtime: AttachmentRuntimeState,
+    work: () => Promise<T>,
+  ): Promise<T> {
+    const {
+      childSessionId: child,
+      parentSessionId: parent,
+      embedId,
+    } = runtime.attachment;
+    const result = (this.saves.get(child) ?? Promise.resolve()).then(() => {
+      if (this.runtimes.get(embedId) !== runtime)
+        throw new EmbedSessionError("EMBED_REVOKED", "Attachment released.");
+      return work();
+    });
+    const done = result.then(
+      () => {},
+      () => {},
+    );
+    this.saves.set(child, done);
+    const refs = this.parentSaves.get(parent) ?? new Set<Promise<void>>();
+    refs.add(done);
+    this.parentSaves.set(parent, refs);
+    try {
+      return await result;
+    } finally {
+      if (this.saves.get(child) === done) this.saves.delete(child);
+      refs.delete(done);
+      if (!refs.size) this.parentSaves.delete(parent);
+    }
+  }
+
+  private async handOff(
+    runtime: AttachmentRuntimeState,
+    value: unknown,
+    retrying = false,
+  ): Promise<void> {
+    const att = runtime.attachment;
+    const live = () => this.runtimes.get(att.embedId) === runtime;
+    const failed = new EmbedSessionError(
+      "EMBED_SAVE_FAILED",
+      "Saved Bundle could not be retained by the parent.",
+    );
+    try {
+      if (typeof value !== "string" || !this.host.retainEmbedSave) throw failed;
+      const cid = CID.parse(value).toV1().toString();
+      await this.host.retainEmbedSave(
+        att.parentSessionId,
+        att.childSessionId,
+        cid,
+        live,
+        () => {
+          if (live()) runtime.pendingSaves.add(cid);
+        },
+        retrying,
+      );
+      if (!live())
+        throw new EmbedSessionError("EMBED_REVOKED", "Attachment released.");
+      runtime.pendingSaves.delete(cid);
+      runtime.retainedBundleCid = cid;
+      runtime.seqOffset++;
+      for (const wake of runtime.pollWaiters) wake();
+      for (const notify of runtime.retainedListeners) {
+        try {
+          notify();
+        } catch {
+          runtime.retainedListeners.delete(notify);
+        }
+      }
+    } catch (error) {
+      if (!live())
+        throw new EmbedSessionError("EMBED_REVOKED", "Attachment released.");
+      if (error instanceof EmbedSessionError && error.code === "EMBED_REVOKED")
+        throw error;
+      throw failed;
     }
   }
 
@@ -2143,12 +2399,27 @@ export class EmbedSessionManager {
         const toolArgs = isRecord(rpcParams.arguments)
           ? rpcParams.arguments
           : {};
-        const called = await this.host.callTool(
-          child.sessionId,
-          toolName,
-          toolArgs,
-          { caller: "app" },
-        );
+        const call = () =>
+          this.host.callTool(child.sessionId, toolName, toolArgs, {
+            caller: "app",
+          });
+        const called =
+          toolName === "save" || toolName === "open_save"
+            ? await this.serializeSave(runtime, async () => {
+                this.host.beginEmbedSave?.(child.sessionId);
+                const response = await call();
+                const saved = response.result.structuredContent;
+                if (
+                  !response.isError &&
+                  !response.result.isError &&
+                  saved?.status === "saved"
+                )
+                  await this.handOff(runtime, saved.bundleCid);
+                return response;
+              })
+            : await call();
+        if (!this.runtimes.has(att.embedId))
+          throw new EmbedSessionError("EMBED_REVOKED", "Attachment released.");
         return {
           embedId: att.embedId,
           payload: {
@@ -2201,13 +2472,16 @@ export class EmbedSessionManager {
       }
 
       if (method === "tools/list") {
-        const inspected = await this.host.inspectSession(child.sessionId);
         return {
           embedId: att.embedId,
           payload: {
             jsonrpc: "2.0",
             id,
-            result: { tools: inspected.tools },
+            result: {
+              tools: child.allTools.filter((tool) =>
+                tool.visibility.includes("app"),
+              ),
+            },
           },
         };
       }
@@ -2270,6 +2544,11 @@ export class EmbedSessionManager {
       );
     }
 
+    if (runtime.pendingSaves.size)
+      await this.serializeSave(runtime, async () => {
+        for (const cid of runtime.pendingSaves)
+          await this.handOff(runtime, cid, true);
+      });
     // Cancel any previous in-flight poll on this embedId (single active long-poll per embedId)
     if (runtime.activePollAbort) {
       runtime.activePollAbort.abort();
@@ -2291,7 +2570,7 @@ export class EmbedSessionManager {
           { embedId: att.embedId, childSessionId: att.childSessionId },
         );
       }
-      const snapshotSeq = child?.eventSeq ?? 0;
+      const snapshotSeq = (child?.eventSeq ?? 0) + runtime.seqOffset;
       const events = runtime.events.filter(
         (ev) => ev.kind === "embed-revoked" || ev.seq > spec.afterSeq,
       );
@@ -2304,13 +2583,13 @@ export class EmbedSessionManager {
       return {
         embedId: att.embedId,
         seq,
-        snapshot,
+        snapshot: this.projectSnapshot(runtime, snapshot),
         events,
       };
     };
 
     const currentChild = this.host.getEmbedSessionRecord(att.childSessionId);
-    const currentSeq = currentChild?.eventSeq ?? 0;
+    const currentSeq = (currentChild?.eventSeq ?? 0) + runtime.seqOffset;
     const hasPendingEvents = runtime.events.some(
       (ev) => ev.kind === "embed-revoked" || ev.seq > spec.afterSeq,
     );
@@ -2347,7 +2626,7 @@ export class EmbedSessionManager {
         if (
           !this.runtimes.has(att.embedId) ||
           !latest ||
-          latest.eventSeq > spec.afterSeq ||
+          latest.eventSeq + runtime.seqOffset > spec.afterSeq ||
           runtime.events.some(
             (ev) => ev.kind === "embed-revoked" || ev.seq > spec.afterSeq,
           ) ||
@@ -2388,8 +2667,10 @@ export class EmbedSessionManager {
         continue;
       }
 
-      if (nowMs > att.surfaceToken.expiresAtMs) {
-        this.revokeRuntime(runtime, "token_expired");
+      if (nowMs >= att.surfaceToken.expiresAtMs) {
+        void this.detachEmbed(att.parentSessionId, {
+          embedId: att.embedId,
+        }).catch(() => {});
         return {
           ok: false,
           code: "EMBED_REVOKED",
@@ -2400,6 +2681,7 @@ export class EmbedSessionManager {
       const parent = this.host.getEmbedSessionRecord(att.parentSessionId);
       const child = this.host.getEmbedSessionRecord(att.childSessionId);
       if (
+        runtime.authorized?.() === false ||
         !parent ||
         !child ||
         !isAvailableStatus(parent.status) ||
@@ -2416,8 +2698,7 @@ export class EmbedSessionManager {
         return {
           ok: false,
           code: "EMBED_NESTING_FORBIDDEN",
-          message:
-            "Embedded session nesting depth or cycle invariant is violated.",
+          message: "Embedded session graph invariant is violated.",
         };
       }
 
@@ -2450,24 +2731,63 @@ export class EmbedSessionManager {
       runtime.sseClosers.delete(closeFn);
     };
   }
+
+  private projectSnapshot(
+    runtime: AttachmentRuntimeState,
+    snapshot: SessionBrowserSnapshot,
+  ): EmbedEventsResponse["snapshot"] {
+    return {
+      ...snapshot,
+      readOnly: runtime.attachment.readOnly || snapshot.readOnly,
+      ...(runtime.retainedBundleCid
+        ? { retainedBundleCid: runtime.retainedBundleCid }
+        : {}),
+    };
+  }
+
+  getAttachmentSnapshot(
+    embedId: string,
+  ): Pick<EmbedEventsResponse, "snapshot" | "seq"> | null {
+    const runtime = this.runtimes.get(embedId);
+    if (!runtime) return null;
+    const child = runtime.attachment.childSessionId;
+    const snapshot = this.host.getSessionBrowserSnapshot(child);
+    if (!snapshot) return null;
+    return {
+      seq:
+        (this.host.getEmbedSessionRecord(child)?.eventSeq ?? 0) +
+        runtime.seqOffset,
+      snapshot: this.projectSnapshot(runtime, snapshot),
+    };
+  }
+
+  subscribeRetained(embedId: string, notify: () => void): () => void {
+    const listeners = this.runtimes.get(embedId)?.retainedListeners;
+    listeners?.add(notify);
+    return () => {
+      listeners?.delete(notify);
+    };
+  }
 }
 
 export function createEmbedKernelChannelHandler(options: {
   readonly manager: EmbedSessionManager;
   readonly callerSessionId: string;
-  readonly canReadTarget: (
-    target: string,
-    swarm: string | null,
-  ) => Promise<boolean> | boolean;
+  readonly authorized?: () => boolean;
+  readonly resolveTarget: (
+    spec: EmbedSessionTargetSpec,
+    signal: AbortSignal,
+  ) => Promise<ResolvedOpenTarget>;
 }): KernelChannelHandler {
   const callerAccess: EmbedCallerAccess = {
     kind: "scoped-app",
-    canReadTarget: options.canReadTarget,
+    resolveTarget: options.resolveTarget,
   };
 
   return {
     requiredCapability: IPAB_EMBED_CAPABILITY,
     onOpen(endpoint: KernelChannelEndpoint): void {
+      const scope = new AbortController();
       const pendingControllers = new Set<AbortController>();
 
       const sendSafe = (payload: JsonRpcMessage): void => {
@@ -2496,12 +2816,23 @@ export function createEmbedKernelChannelHandler(options: {
 
         void (async () => {
           try {
+            if (
+              endpoint.closed ||
+              scope.signal.aborted ||
+              options.authorized?.() === false
+            )
+              throw new EmbedSessionError(
+                "EMBED_REVOKED",
+                "Embedding scope was revoked.",
+              );
             let result: unknown;
             if (op === "open") {
               result = await options.manager.openEmbed(
                 options.callerSessionId,
                 reqPayload as EmbedSessionOpenRequest,
                 callerAccess,
+                scope.signal,
+                options.authorized,
               );
             } else if (op === "detach") {
               result = await options.manager.detachEmbed(
@@ -2576,12 +2907,16 @@ export function createEmbedKernelChannelHandler(options: {
       });
 
       endpoint.onClose(() => {
+        scope.abort();
         for (const controller of pendingControllers) {
           controller.abort();
         }
         pendingControllers.clear();
         void options.manager
-          .detachAllForParent(options.callerSessionId, { graceMs: 0 })
+          .detachAllForParent(options.callerSessionId, {
+            graceMs: 0,
+            scope: scope.signal,
+          })
           .catch(() => {});
       });
     },

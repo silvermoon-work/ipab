@@ -728,7 +728,7 @@ export async function runPreparedApp(
   };
 
   const registerCliSession = (descriptor: OpenDescriptor) => {
-    if (registerPromise || registeredSessionId || sessionUnregistered) return;
+    if (registerPromise || mcpChannelId || sessionUnregistered) return;
     registerPromise = client.sessions
       .register({
         mode: prepared.origin === "open" ? "open" : "exec",
@@ -976,7 +976,12 @@ export async function runPreparedApp(
           registeredSessionId = opened.sessionId;
           startCliSessionHeartbeat();
         }
-        if (opened.browserHostPath && !sessionUnregistered && !ipcClosed) {
+        if (
+          name === "ipab.mcp" &&
+          opened.browserHostPath &&
+          !sessionUnregistered &&
+          !ipcClosed
+        ) {
           const browserHostPath = opened.browserHostPath;
           void client
             .resolveEndpoint()
@@ -1095,6 +1100,7 @@ export async function runPreparedApp(
       ],
       {
         stdio: ["inherit", "pipe", logs ? "pipe" : "inherit", "ipc"],
+        env: { ...process.env, IPAB_SESSION_EMBED_ALLOWLIST: undefined },
         serialization: "advanced",
         shell: false,
       },

@@ -735,7 +735,6 @@ describe("daemon-embed-session (TC-E01..TC-E15)", () => {
     const defaultLimits = resolveEmbedLimitsConfig();
     expect(defaultLimits).toEqual(DEFAULT_EMBED_LIMITS_CONFIG);
     expect(defaultLimits).toEqual({
-      maxEmbedDepth: 1,
       maxEmbedsPerParent: 4,
       ephemeralCleanupGraceMs: 1500,
       httpMountTimeoutMs: 3000,
@@ -1214,7 +1213,11 @@ describe("daemon-embed-session (TC-E01..TC-E15)", () => {
       const childRec = registry.getEmbedSessionRecord(h.childSessionId)!;
       expect(childRec.embeddedViewports.has(h.embedId)).toBe(true);
       expect(childRec.ephemeralLifecycle).toEqual({ kind: "managed" });
-      expect(registry.effectiveEmbedDepth(h.childSessionId)).toBe(1);
+      expect(
+        registry
+          .getEmbedSessionRecord(h.childSessionId)
+          ?.embeddedViewports.has(h.embedId),
+      ).toBe(true);
     }
   });
 
@@ -2311,7 +2314,11 @@ describe("daemon-embed-session (TC-E01..TC-E15)", () => {
     const channelHandler = createEmbedKernelChannelHandler({
       manager: registry.embedManager,
       callerSessionId: containerSession.sessionId,
-      canReadTarget: (target) => target === "ipab://swarmA/authorized",
+      resolveTarget: async (spec) => {
+        if (spec.target !== "ipab://swarmA/authorized")
+          throw new HostError("Target forbidden", 1, "EMBED_FORBIDDEN");
+        return (await registry.resolveOpenTargetForEmbed(spec))!;
+      },
     });
 
     // 1. Unprivileged app (without session.embed) is rejected at channelOpen
@@ -2668,7 +2675,7 @@ describe("daemon-embed-session (TC-E01..TC-E15)", () => {
     ).rejects.toMatchObject({ code: "EMBED_REVOKED" });
   });
 
-  it("TC-E13: blocks direct self-embed, Console self-recursion, maxEmbedDepth, indirect ancestor cycles, and composite subtree height, with depth recovery on detach", async () => {
+  it("TC-11: blocks App recursion and session cycles, not nested or composite subtrees", async () => {
     const dir = await createWorkDir("tc-e13");
     const consoleCid = await fakeCid("console");
     const appACid = await fakeCid("app-a");
@@ -2758,26 +2765,36 @@ describe("daemon-embed-session (TC-E01..TC-E15)", () => {
       ),
     ).rejects.toMatchObject({ code: "EMBED_SELF_APP_FORBIDDEN" });
 
-    // 3. Default maxEmbedDepth = 1 blocks depth-1 appB from embedding targetC
+    // Legacy maxEmbedDepth no longer prevents B from embedding C.
     const hConsoleB = await reg.embedManager.openEmbed(
       console1.sessionId,
       { kind: "session", sessionId: appB.sessionId },
       { kind: "privileged-console" },
     );
-    expect(reg.effectiveEmbedDepth(appB.sessionId)).toBe(1);
+    expect(
+      reg.getEmbedSessionRecord(appB.sessionId)?.embeddedViewports.size,
+    ).toBe(1);
     await expect(
       reg.embedManager.openEmbed(
         appB.sessionId,
         { kind: "target", target: "ipab://local/target-c" },
-        { kind: "scoped-app", canReadTarget: () => true },
+        {
+          kind: "scoped-app",
+          resolveTarget: async (spec) =>
+            (await reg.resolveOpenTargetForEmbed(spec))!,
+        },
       ),
-    ).rejects.toMatchObject({ code: "EMBED_MAX_DEPTH_EXCEEDED" });
+    ).resolves.toMatchObject({ uiKind: "mcp-app" });
 
-    // 5. Composite session subtree height blocks console1 -> appA when appA already embeds targetC
+    // A separate branch may share C.
     await reg.embedManager.openEmbed(
       appA.sessionId,
       { kind: "target", target: "ipab://local/target-c" },
-      { kind: "scoped-app", canReadTarget: () => true },
+      {
+        kind: "scoped-app",
+        resolveTarget: async (spec) =>
+          (await reg.resolveOpenTargetForEmbed(spec))!,
+      },
     );
     await expect(
       reg.embedManager.openEmbed(
@@ -2785,22 +2802,40 @@ describe("daemon-embed-session (TC-E01..TC-E15)", () => {
         { kind: "session", sessionId: appA.sessionId },
         { kind: "privileged-console" },
       ),
-    ).rejects.toMatchObject({ code: "EMBED_MAX_DEPTH_EXCEEDED" });
+    ).resolves.toMatchObject({ uiKind: "mcp-app" });
+    await expect(
+      reg.embedManager.openEmbed(
+        appA.sessionId,
+        {
+          kind: "target",
+          target: bundleCid,
+          appCid: appACid,
+          newSession: true,
+        },
+        { kind: "privileged-console" },
+      ),
+    ).rejects.toMatchObject({ code: "EMBED_SELF_APP_FORBIDDEN" });
 
     // 6. Detaching console1 -> appB restores appB effective depth to 0 so appB can embed
     await reg.embedManager.detachEmbed(console1.sessionId, {
       embedId: hConsoleB.embedId,
     });
-    expect(reg.effectiveEmbedDepth(appB.sessionId)).toBe(0);
+    expect(
+      reg.getEmbedSessionRecord(appB.sessionId)?.embeddedViewports.size,
+    ).toBe(0);
     const hBC = await reg.embedManager.openEmbed(
       appB.sessionId,
       { kind: "target", target: "ipab://local/target-c2" },
-      { kind: "scoped-app", canReadTarget: () => true },
+      {
+        kind: "scoped-app",
+        resolveTarget: async (spec) =>
+          (await reg.resolveOpenTargetForEmbed(spec))!,
+      },
     );
     expect(hBC.uiKind).toBe("mcp-app");
 
-    // 4. Indirect cycle (appA -> appB -> appC -> appA) with maxEmbedDepth: 3
-    const regDeep = await buildRegistry({ maxEmbedDepth: 3 });
+    // Indirect cycle (appA -> appB -> appC -> appA).
+    const regDeep = await buildRegistry();
     const dA = (await regDeep.execSession({ app: appACid })).session;
     const dB = (await regDeep.execSession({ app: appBCid })).session;
     const dC = (await regDeep.execSession({ app: appCCid })).session;
@@ -3121,12 +3156,12 @@ describe("daemon-embed-session (TC-E01..TC-E15)", () => {
     expect(noteMock.receivedToolCalls).toEqual(["note_get", "note_update"]);
   });
 
-  it("Console embed-session permission grant, ContextHandler IPC dispatch, and bounded pollEmbedEvents superseding", async () => {
+  it("Console session.embed permission grant, ContextHandler IPC dispatch, and bounded pollEmbedEvents superseding", async () => {
     const dir = await createWorkDir("console-ipc-events");
     const consoleCid = await fakeCid("console");
     const noteCid = await fakeCid("note-app");
 
-    // 1. createConsoleGrant includes "embed-session" only for builtin://console
+    // 1. createConsoleGrant includes "session.embed" only for builtin://console
     const grant = createConsoleGrant({
       runId: "r-console",
       appCid: consoleCid,
@@ -3134,7 +3169,7 @@ describe("daemon-embed-session (TC-E01..TC-E15)", () => {
       generation: "g1",
     });
     expect(grant).not.toBeNull();
-    expect(grant!.permissions).toContain("embed-session");
+    expect(grant!.permissions).toContain("session.embed");
     expect(
       createConsoleGrant({
         runId: "r-other",
@@ -3830,12 +3865,16 @@ describe("daemon-embed-session (TC-E01..TC-E15)", () => {
     gateA?.();
 
     await expect(racingOpenA).rejects.toMatchObject({
-      code: "EMBED_SESSION_UNAVAILABLE",
+      code: "EMBED_REVOKED",
     });
     await closePromise;
 
-    expect(spawnedChildIdA).not.toBeNull();
-    expect(registry.snapshotSession(spawnedChildIdA!)?.status).toBe("finished");
+    await vi.waitFor(() => {
+      expect(spawnedChildIdA).not.toBeNull();
+      expect(registry.snapshotSession(spawnedChildIdA!)?.status).toBe(
+        "finished",
+      );
+    });
     expect(registry.embedManager.getActiveAttachmentCount()).toBe(0);
 
     // Case B: Two concurrent spawns racing on maxEmbedsPerParent=1 -> 1 succeeds, 1 fails with EMBED_QUOTA_EXCEEDED and cleans up its orphan
@@ -3905,11 +3944,13 @@ describe("daemon-embed-session (TC-E01..TC-E15)", () => {
       },
       { kind: "privileged-console" },
     );
-    await new Promise((r) => setTimeout(r, 40));
-    expect(gates).toHaveLength(2);
+    const completed = Promise.allSettled([p1, p2]);
+    await vi.waitFor(() => {
+      expect(gates).toHaveLength(1);
+    });
     for (const release of gates) release();
 
-    const settled = await Promise.allSettled([p1, p2]);
+    const settled = await completed;
     const fulfilled = settled.filter((r) => r.status === "fulfilled");
     const rejected = settled.filter((r) => r.status === "rejected");
     expect(fulfilled).toHaveLength(1);
@@ -3921,12 +3962,8 @@ describe("daemon-embed-session (TC-E01..TC-E15)", () => {
     const winnerId = (
       fulfilled[0] as PromiseFulfilledResult<{ childSessionId: string }>
     ).value.childSessionId;
-    expect(quotaSpawnedIds).toHaveLength(2);
+    expect(quotaSpawnedIds).toEqual([winnerId]);
     expect(registry2.embedManager.getActiveAttachmentCount()).toBe(1);
-    for (const sid of quotaSpawnedIds) {
-      if (sid !== winnerId) {
-        expect(registry2.snapshotSession(sid)?.status).toBe("finished");
-      }
-    }
+    expect(registry2.snapshotSession(winnerId)?.status).toBe("active");
   });
 });

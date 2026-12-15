@@ -4,7 +4,13 @@ import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import { join, resolve } from "node:path";
 import type * as ChildProcess from "node:child_process";
-import { daemonResponsive, ensureDaemon, serveDaemon } from "../src/daemon.js";
+import {
+  daemonResponsive,
+  ensureDaemon,
+  serveDaemon,
+  stopDaemon,
+  type DaemonApiHandler,
+} from "../src/daemon.js";
 import {
   privateDirectory,
   readPrivate,
@@ -71,6 +77,276 @@ describe("on-demand daemon lifecycle", { tags: ["release-e2e"] }, () => {
     close = undefined;
     expect(await daemonResponsive(stateDir)).toBe(false);
   });
+  it.each([
+    { body: undefined, force: false },
+    { body: "{", force: false },
+    { body: "null", force: false },
+    { body: '{"force":"true"}', force: false },
+    { body: '{"force":true}', force: true },
+  ])(
+    "negotiates daemon shutdown before accepting force=$force from $body",
+    async ({ body, force }) => {
+      let port = 0;
+      let token = "";
+      const onShutdown = vi.fn();
+      const beforeShutdown = vi.fn((options: { force: boolean }) => ({
+        accepted: options.force,
+      }));
+      close = await serveDaemon(stateDir, {
+        publishEndpoint: false,
+        onEndpoint: (info) => {
+          port = info.port;
+          token = info.token;
+        },
+        beforeShutdown,
+        onShutdown,
+      });
+      const response = await fetch(
+        `http://127.0.0.1:${port}/v1/daemon/shutdown`,
+        {
+          method: "POST",
+          headers: { authorization: `Bearer ${token}` },
+          ...(body !== undefined ? { body } : {}),
+        },
+      );
+      expect(beforeShutdown).toHaveBeenCalledWith({ force });
+      expect(response.status).toBe(force ? 200 : 409);
+      if (force) {
+        expect(await response.json()).toEqual({ ok: true });
+        await vi.waitFor(() => {
+          expect(onShutdown).toHaveBeenCalledOnce();
+        });
+      } else {
+        expect(await response.json()).toMatchObject({
+          code: "DAEMON_SHUTDOWN_REJECTED",
+        });
+        expect(onShutdown).not.toHaveBeenCalled();
+        expect(
+          (
+            await fetch(`http://127.0.0.1:${port}/health`, {
+              headers: { authorization: `Bearer ${token}` },
+            })
+          ).status,
+        ).toBe(200);
+      }
+    },
+  );
+
+  it.each(["error", "string"] as const)(
+    "redacts the daemon token when the shutdown gate fails with a %s",
+    async (kind) => {
+      let port = 0;
+      let token = "";
+      const onShutdown = vi.fn();
+      const beforeShutdown =
+        vi.fn<
+          (options: { force: boolean }) => Promise<{ accepted: boolean }>
+        >();
+      close = await serveDaemon(stateDir, {
+        publishEndpoint: false,
+        onEndpoint: (info) => {
+          port = info.port;
+          token = info.token;
+        },
+        beforeShutdown,
+        onShutdown,
+      });
+      const message = `Unable to negotiate ${token}`;
+      beforeShutdown.mockRejectedValueOnce(
+        kind === "error" ? new Error(message) : message,
+      );
+      const response = await fetch(
+        `http://127.0.0.1:${port}/v1/daemon/shutdown`,
+        {
+          method: "POST",
+          headers: { authorization: `Bearer ${token}` },
+        },
+      );
+      expect(response.status).toBe(500);
+      expect(await response.json()).toMatchObject({
+        code: "DAEMON_ERROR",
+        message: "Unable to negotiate [redacted]",
+      });
+      expect(onShutdown).not.toHaveBeenCalled();
+      expect(
+        (
+          await fetch(`http://127.0.0.1:${port}/health`, {
+            headers: { authorization: `Bearer ${token}` },
+          })
+        ).status,
+      ).toBe(200);
+    },
+  );
+
+  it.each([
+    "fallback",
+    "accepted",
+    "pending",
+    "rejected",
+    "throws",
+    "written-throws",
+  ] as const)("honors the shutdown API handler's %s response", async (kind) => {
+    let port = 0;
+    let token = "";
+    const onShutdown = vi.fn();
+    const handler = Object.assign(vi.fn<DaemonApiHandler>(), {
+      handlesDaemonShutdown: true,
+    });
+    handler.mockImplementation((_request, response) => {
+      if (kind === "fallback") return false;
+      if (kind === "throws") throw new Error(`Failed ${token}`);
+      if (kind === "written-throws") {
+        response.writeHead(503);
+        response.write("Shutdown unavailable.");
+        throw new Error(`Failed ${token}`);
+      }
+      const status = kind === "rejected" ? 409 : kind === "pending" ? 202 : 200;
+      response.writeHead(status, { "content-type": "application/json" });
+      if (kind === "pending") {
+        setImmediate(() => response.end('{"ok":true}'));
+      } else {
+        response.end(JSON.stringify({ ok: kind !== "rejected" }));
+      }
+      return true;
+    });
+    close = await serveDaemon(stateDir, {
+      publishEndpoint: false,
+      onEndpoint: (info) => {
+        port = info.port;
+        token = info.token;
+      },
+      apiHandler: handler,
+      ...(kind !== "fallback" ? { onShutdown } : {}),
+    });
+    const response = await fetch(
+      `http://127.0.0.1:${port}/v1/daemon/shutdown`,
+      {
+        method: "POST",
+        headers: { authorization: `Bearer ${token}` },
+      },
+    );
+    const text = await response.text();
+    expect(handler).toHaveBeenCalledOnce();
+    if (kind === "rejected" || kind === "throws" || kind === "written-throws") {
+      expect(response.status).toBe(
+        kind === "rejected" ? 409 : kind === "throws" ? 500 : 503,
+      );
+      expect(text).not.toContain(token);
+      if (kind === "throws") expect(text).toContain("[redacted]");
+      if (kind === "written-throws") expect(text).toBe("Shutdown unavailable.");
+      expect(onShutdown).not.toHaveBeenCalled();
+      expect(
+        (
+          await fetch(`http://127.0.0.1:${port}/health`, {
+            headers: { authorization: `Bearer ${token}` },
+          })
+        ).status,
+      ).toBe(200);
+    } else {
+      expect(response.status).toBe(kind === "pending" ? 202 : 200);
+      expect(JSON.parse(text)).toEqual({ ok: true });
+      if (kind !== "fallback") {
+        await vi.waitFor(() => {
+          expect(onShutdown).toHaveBeenCalledOnce();
+        });
+      }
+    }
+  });
+
+  it.each([
+    {
+      payload: {
+        code: "DAEMON_SHUTDOWN_REJECTED",
+        message: "App refused.",
+        details: { rejectedSessions: ["s-refused"] },
+      },
+      code: "DAEMON_SHUTDOWN_REJECTED",
+      message: "App refused.",
+      force: false,
+    },
+    {
+      payload: {
+        code: "DAEMON_SHUTDOWN_REJECTED",
+        rejectedSessions: ["s-refused"],
+        timedOutSessions: ["s-timeout"],
+      },
+      code: "DAEMON_SHUTDOWN_REJECTED",
+      message: "Resolve them",
+      force: true,
+    },
+    {
+      payload: {},
+      code: "DAEMON_STOP_FAILED",
+      message: "HTTP 409",
+      force: false,
+    },
+  ])(
+    "reports $code without claiming that the daemon stopped",
+    async ({ payload, code, message, force }) => {
+      const beforeShutdown = vi.fn(() => ({ accepted: false, payload }));
+      close = await serveDaemon(stateDir, { beforeShutdown });
+      const stopping = stopDaemon(stateDir, { force });
+      await expect(stopping).rejects.toMatchObject({
+        code,
+        ...(code === "DAEMON_SHUTDOWN_REJECTED"
+          ? {
+              details:
+                "details" in payload
+                  ? payload.details
+                  : {
+                      rejectedSessions: ["s-refused"],
+                      timedOutSessions: ["s-timeout"],
+                    },
+            }
+          : {}),
+      });
+      await expect(stopping).rejects.toThrow(message);
+      expect(beforeShutdown).toHaveBeenCalledWith({ force });
+      expect(await daemonResponsive(stateDir)).toBe(true);
+    },
+  );
+
+  it("preserves a shutdown gate's explicit status and surfaces a stop transport failure", async () => {
+    close = await serveDaemon(stateDir, {
+      beforeShutdown: () => ({
+        accepted: false,
+        statusCode: 423,
+        payload: { message: "Shutdown locked." },
+      }),
+    });
+    await expect(stopDaemon(stateDir)).rejects.toMatchObject({
+      code: "DAEMON_STOP_FAILED",
+      message: "Shutdown locked.",
+    });
+    const realFetch = globalThis.fetch;
+    vi.spyOn(globalThis, "fetch").mockImplementation((input, init) => {
+      const url =
+        typeof input === "string"
+          ? input
+          : input instanceof URL
+            ? input.href
+            : input.url;
+      if (url.endsWith("/v1/daemon/shutdown")) {
+        return Promise.reject(new Error("Connection reset."));
+      }
+      return realFetch(input, init);
+    });
+    const failedStop = stopDaemon(stateDir);
+    await expect(failedStop).rejects.toMatchObject({
+      code: "DAEMON_STOP_FAILED",
+    });
+    await expect(failedStop).rejects.toThrow("Connection reset.");
+  });
+
+  it("does not claim stop success when an accepted shutdown leaves the process alive", async () => {
+    close = await serveDaemon(stateDir, {
+      beforeShutdown: () => ({ accepted: true }),
+    });
+    await expect(
+      stopDaemon(stateDir, { timeoutMs: 10, force: true }),
+    ).rejects.toMatchObject({ code: "DAEMON_STOP_TIMEOUT" });
+  });
+
   it("rejects malformed endpoint records instead of treating them as missing", async () => {
     const directory = await privateDirectory(stateDir, "swarm-daemon");
     await writePrivate(directory, "endpoint.json", {
@@ -179,11 +455,14 @@ describe("on-demand daemon lifecycle", { tags: ["release-e2e"] }, () => {
       unref: vi.fn(),
       kill: vi.fn(),
     });
-    mocks.spawn.mockReturnValue(child as unknown as ChildProcess.ChildProcess);
     const now = Date.now();
-    vi.spyOn(Date, "now")
-      .mockReturnValueOnce(now)
-      .mockReturnValue(now + 20_000);
+    mocks.spawn.mockImplementation(() => {
+      // Arm the deadline clock only after acquiring the launch lock.
+      vi.spyOn(Date, "now")
+        .mockReturnValueOnce(now)
+        .mockReturnValue(now + 20_000);
+      return child as unknown as ChildProcess.ChildProcess;
+    });
     await expect(ensureDaemon(stateDir, {})).rejects.toThrow("Timed out");
     expect(child.kill).toHaveBeenCalledOnce();
   });

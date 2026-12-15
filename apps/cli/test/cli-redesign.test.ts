@@ -961,14 +961,14 @@ describe(
           ]);
           expect(callFileRes.code, callFileRes.err).toBe(0);
 
-          // 6. session close --discard (human)
+          // 6. Graceful session close (human)
           const closeRes = await cli(harness.stateDir, [
             "session",
             "close",
             sessionId,
-            "--discard",
           ]);
           expect(closeRes.code, closeRes.err).toBe(0);
+          expect(closeRes.out.trim()).toBe(`Closed session ${sessionId}.`);
 
           // 7. Launch a second session and kill it via CLI `session kill`
           const launched2 = await cli(harness.stateDir, [

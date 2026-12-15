@@ -1269,6 +1269,98 @@ describe(
       }
     });
 
+    it.each(["handler", "finalize"] as const)(
+      "reports an empty non-Error %s rejection without accepting shutdown",
+      async (stage) => {
+        const harness = createMockShutdownHarness();
+        try {
+          await harness.client.initialize();
+          const reject = vi.fn<() => Promise<never>>().mockRejectedValue("");
+          harness.client.context.onShutdownRequest(
+            stage === "handler"
+              ? reject
+              : () => ({ accepted: true, finalize: reject }),
+          );
+          harness.emitRequest(`empty-${stage}`);
+          await expect.poll(() => harness.shutdownResponses.length).toBe(1);
+          expect(harness.shutdownResponses[0]).toEqual({
+            version: 1,
+            kind: "lifecycle.shutdown.response",
+            requestId: `empty-${stage}`,
+            decision: "rejected",
+            code: stage === "handler" ? "HANDLER_ERROR" : "FINALIZE_FAILED",
+            reason:
+              stage === "handler"
+                ? "Shutdown handler threw an error."
+                : "Shutdown finalize callback failed.",
+          });
+        } finally {
+          harness.client.close();
+        }
+      },
+    );
+
+    it("sanitizes an empty veto and never invokes already-collected finalizers", async () => {
+      const harness = createMockShutdownHarness();
+      try {
+        await harness.client.initialize();
+        const finalize = vi.fn<() => void>();
+        harness.client.context.onShutdownRequest(() => ({
+          accepted: false,
+          code: " ",
+          reason: " ",
+        }));
+        harness.client.context.onShutdownRequest(() => ({
+          accepted: true,
+          finalize,
+        }));
+        harness.emitRequest("empty-veto");
+        await expect.poll(() => harness.shutdownResponses.length).toBe(1);
+        expect(harness.shutdownResponses[0]).toEqual({
+          version: 1,
+          kind: "lifecycle.shutdown.response",
+          requestId: "empty-veto",
+          decision: "rejected",
+          reason: "App declined shutdown request.",
+        });
+        expect(finalize).not.toHaveBeenCalled();
+      } finally {
+        harness.client.close();
+      }
+    });
+
+    it.each([false, true])(
+      "suppresses an accepted response after a finalizer cancels shutdown (remaining finalizer: %s)",
+      async (hasRemainingFinalizer) => {
+        const harness = createMockShutdownHarness();
+        try {
+          await harness.client.initialize();
+          const skipped = vi.fn<() => void>();
+          if (hasRemainingFinalizer) {
+            harness.client.context.onShutdownRequest(() => ({
+              accepted: true,
+              finalize: skipped,
+            }));
+          }
+          harness.client.context.onShutdownRequest(() => ({
+            accepted: true,
+            finalize: () => {
+              harness.emitCancel("finalizer-cancel");
+            },
+          }));
+          harness.unref.mockClear();
+          harness.emitRequest("finalizer-cancel");
+          await vi.waitFor(() => {
+            expect(harness.unref).toHaveBeenCalled();
+          });
+          expect(skipped).not.toHaveBeenCalled();
+          expect(harness.shutdownResponses).toEqual([]);
+        } finally {
+          harness.client.close();
+        }
+      },
+    );
+
     it("TC-05: honors ShutdownCancelFrame abort fence and protects IPC ref until response flush callback completes", async () => {
       const harness = createMockShutdownHarness();
       try {

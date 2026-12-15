@@ -30,8 +30,11 @@ vi.mock("../src/state-storage-windows.js", () => ({
 }));
 
 const cleanupDirs: string[] = [];
+let ownerStateFixture: State | undefined;
 
 afterEach(async () => {
+  ownerStateFixture?.close();
+  ownerStateFixture = undefined;
   while (cleanupDirs.length > 0) {
     const dir = cleanupDirs.pop()!;
     await rm(dir, { recursive: true, force: true });
@@ -256,7 +259,7 @@ describe(
       };
       // Initialize State first on an empty ownerState so it is marked as managed
       const initOwnerState = new State(ownerState, [], ownerEnv);
-      initOwnerState.close();
+      ownerStateFixture = initOwnerState;
 
       const ownerId = await accountIdentity(ownerEnv, true);
       const guestId = await accountIdentity(guestEnv, true);
@@ -323,12 +326,7 @@ describe(
         ).toBe(0);
 
         // state.sqlite has swarm.default pointing to unknown hub URL -> falls back to legacy default
-        const localStateBadDefault = new State(ownerState, [], ownerEnv);
-        try {
-          localStateBadDefault.setConfig("swarm.default", "http://127.0.0.1:1");
-        } finally {
-          localStateBadDefault.close();
-        }
+        initOwnerState.setConfig("swarm.default", "http://127.0.0.1:1");
         expect(
           await runHubCommand(
             {
@@ -344,12 +342,7 @@ describe(
         ).toBe(0);
 
         // state.sqlite swarm.default resolution -> valid hub URL
-        const localState = new State(ownerState, [], ownerEnv);
-        try {
-          localState.setConfig("swarm.default", hubUrl);
-        } finally {
-          localState.close();
-        }
+        initOwnerState.setConfig("swarm.default", hubUrl);
 
         // Submit two join requests: one with note, one without note
         const guestClient = new HubClient({

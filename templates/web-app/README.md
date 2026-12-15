@@ -7,7 +7,7 @@ Official project template for Layer 1 local Web Apps built with
 
 ```sh
 ipab template render web-app my-web-app \
-  --param webAppDependency=0.1.0-rc.0
+  --param webAppDependency=0.1.0-rc.2
 ```
 
 Optional parameters:

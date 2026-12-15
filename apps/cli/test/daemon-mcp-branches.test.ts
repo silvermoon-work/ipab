@@ -1720,6 +1720,67 @@ describe("daemon-mcp dispatchTool branch coverage", { tags: ["unit"] }, () => {
     await server.dispatchTool("skill_sync", {});
   });
 
+  it.each([
+    {
+      outcome: "rejected" as const,
+      message:
+        "Session s-no-diagnostics rejected graceful shutdown: Application declined to close. (session remains running; use session_kill to force terminate).",
+    },
+    {
+      outcome: "timed_out" as const,
+      message:
+        "Session s-no-diagnostics timed out during graceful shutdown (unknown); host did not force kill. Retry or call session_kill to force terminate.",
+    },
+  ])(
+    "keeps $outcome shutdown errors actionable when optional diagnostic metadata is absent",
+    async ({ outcome, message }) => {
+      const { backend } = createStubBackend();
+      const negotiation = {
+        outcome,
+        decision:
+          outcome === "rejected"
+            ? ("rejected" as const)
+            : ("no_response" as const),
+        appReason: null,
+        appCode: null,
+        timeoutPhase: null,
+        usedLegacyFallback: false,
+        exitCode: null,
+        signal: null,
+      };
+      const shutdown = vi
+        .spyOn(backend.sessionRegistry, "requestGracefulShutdown")
+        .mockResolvedValueOnce({
+          sessionId: "s-no-diagnostics",
+          status: "active",
+          saved: false,
+          outputCid: null,
+          negotiation,
+        });
+      const server = new DaemonMcpServer({ backend });
+      const result = await server.dispatchTool("session_close", {
+        sessionId: "s-no-diagnostics",
+      });
+      expect(shutdown).toHaveBeenCalledExactlyOnceWith("s-no-diagnostics", {
+        reason: "user_close",
+      });
+      expect(result.isError).toBe(true);
+      expect(result.content).toEqual([
+        {
+          type: "text",
+          text: message,
+        },
+      ]);
+      expect(result.structuredContent).toMatchObject({
+        sessionId: "s-no-diagnostics",
+        status: "active",
+        outcome,
+        canForceKill: true,
+        negotiation,
+      });
+    },
+  );
+
   it("validates arguments and rejects invalid enum/type values and unknown tools", async () => {
     const { backend } = createStubBackend();
     const server = new DaemonMcpServer({ backend });

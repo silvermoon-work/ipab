@@ -1,6 +1,6 @@
 {
   "name": "@ipab/app-sdk",
-  "version": "0.1.0-rc.0",
+  "version": "0.1.0-rc.1",
   "private": false,
   "description": "Layer 0 minimal kernel ABI types and runtime entry for IPAB applications.",
   "type": "module",

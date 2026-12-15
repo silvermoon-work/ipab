@@ -1321,14 +1321,8 @@ describe(
             ).code,
           ).toBe(1);
           expect(
-            (
-              await cli(harness.stateDir, [
-                "session",
-                "close",
-                "missing-s",
-                "--discard",
-              ])
-            ).code,
+            (await cli(harness.stateDir, ["session", "close", "missing-s"]))
+              .code,
           ).toBe(1);
           expect(
             (await cli(harness.stateDir, ["session", "kill", "missing-s"]))
@@ -2090,16 +2084,47 @@ describe(
           ]);
           expect(listFiltered.code, listFiltered.err).toBe(0);
 
-          // session close --discard (human) & then session kill on already closed session
+          // Graceful close (human), then kill an already closed session.
           const closeRes = await cli(harness.stateDir, [
             "session",
             "close",
             sid,
-            "--discard",
           ]);
           expect(closeRes.code, closeRes.err).toBe(0);
           expect(closeRes.out.trim()).toBe(`Closed session ${sid}.`);
           expect(closeRes.out).not.toContain("saved:");
+
+          const shutdown = vi
+            .spyOn(harness.service.sessionRegistry, "requestGracefulShutdown")
+            .mockResolvedValueOnce({
+              sessionId: sid,
+              status: "finished",
+              saved: false,
+              outputCid: FAKE_BUNDLE_CID,
+              negotiation: {
+                outcome: "exited_gracefully",
+                decision: "accepted",
+                appReason: "Final state flushed",
+                appCode: "FINALIZED",
+                timeoutPhase: null,
+                usedLegacyFallback: false,
+                exitCode: 0,
+                signal: null,
+              },
+            });
+          try {
+            const closedWithOutput = await cli(harness.stateDir, [
+              "session",
+              "close",
+              sid,
+            ]);
+            expect(closedWithOutput.code, closedWithOutput.err).toBe(0);
+            expect(closedWithOutput.out.trim()).toBe(
+              `Closed session ${sid} (outputCid: ${FAKE_BUNDLE_CID}) — Final state flushed.`,
+            );
+          } finally {
+            shutdown.mockRestore();
+          }
 
           const killAgain = await cli(harness.stateDir, [
             "session",
@@ -2208,13 +2233,20 @@ describe(
             expect(callEmptyOk.code, callEmptyOk.err).toBe(0);
             expect(callEmptyOk.out).toContain("OK");
 
-            // Close with --save and --publish (hits CLI option branches)
-            await cli(harness.stateDir, [
-              "session",
-              "close",
-              sRich.sessionId,
-              "--save",
-            ]);
+            for (const flag of ["--save", "--discard"]) {
+              const invalidClose = await cli(harness.stateDir, [
+                "session",
+                "close",
+                sRich.sessionId,
+                flag,
+              ]);
+              expect(invalidClose.code).toBe(2);
+              expect(invalidClose.out).toBe("");
+              expect(invalidClose.err).toContain("no longer supported");
+              expect(invalidClose.err).toContain(
+                "graceful shutdown negotiation",
+              );
+            }
             await cli(harness.stateDir, [
               "session",
               "close",

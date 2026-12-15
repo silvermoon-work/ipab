@@ -2319,6 +2319,91 @@ describe(
       vi.restoreAllMocks();
     });
 
+    it("deduplicates shutdown requests and settles superseded callers without accepting concurrent child shutdown", async () => {
+      await client.initialize();
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      let entered!: () => void;
+      const started = new Promise<void>((resolve) => {
+        entered = resolve;
+      });
+      client.context.onShutdownRequest(async () => {
+        entered();
+        await gate;
+        return { accepted: true };
+      });
+      const first = server.requestShutdown({
+        requestId: "superseded",
+        reason: "user_close",
+        graceMs: Number.NaN,
+      });
+      await started;
+      const beforeDuplicate = transport.sentToClient.length;
+      const duplicate = server.requestShutdown({
+        requestId: "superseded",
+        reason: "user_close",
+        graceMs: 2000,
+      });
+      expect(transport.sentToClient).toHaveLength(beforeDuplicate);
+      const replacement = server.requestShutdown({
+        requestId: "replacement",
+        reason: "daemon_shutdown",
+        graceMs: 2000,
+      });
+      await expect(first).resolves.toBeNull();
+      await expect(duplicate).resolves.toBeNull();
+      await expect(replacement).resolves.toMatchObject({
+        requestId: "replacement",
+        decision: "rejected",
+        code: "SHUTDOWN_IN_PROGRESS",
+      });
+      release();
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      await expect(
+        server.requestShutdown({
+          requestId: "after-supersession",
+          reason: "user_close",
+          graceMs: 2000,
+        }),
+      ).resolves.toMatchObject({
+        requestId: "after-supersession",
+        decision: "accepted",
+      });
+      expect(fatal).not.toHaveBeenCalled();
+    });
+
+    it("settles a failed shutdown send and makes disconnected cancellation safe", async () => {
+      await client.initialize();
+      client.context.onShutdownRequest(() => ({ accepted: true }));
+      vi.spyOn(transport, "send").mockImplementationOnce((_frame, callback) => {
+        callback?.(new Error("Shutdown IPC send failed."));
+        return false;
+      });
+      await expect(
+        server.requestShutdown({
+          requestId: "failed-send",
+          reason: "user_close",
+          graceMs: 2000,
+        }),
+      ).resolves.toBeNull();
+      await expect(
+        server.requestShutdown({
+          requestId: "after-send-error",
+          reason: "user_close",
+          graceMs: 2000,
+        }),
+      ).resolves.toMatchObject({ decision: "accepted" });
+      transport.disconnect();
+      const sentBeforeCancel = transport.sentToClient.length;
+      server.cancelShutdown("after-disconnect");
+      await server.close();
+      server.cancelShutdown("after-close");
+      expect(transport.sentToClient).toHaveLength(sentBeforeCancel);
+      expect(fatal).not.toHaveBeenCalled();
+    });
+
     it("TC-06 (ContextServer): advertises shutdown-negotiation, tracks client capabilities/open-session, intercepts ShutdownResponseFrame, and drops stale replies", async () => {
       // 1. Handshake with new child declaring clientCapabilities: ["shutdown-negotiation"]
       expect(server.supportsShutdownNegotiation).toBe(false);

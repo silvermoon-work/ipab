@@ -38,6 +38,11 @@ import {
   resolveEmbedSizingPolicy,
   resolveStaticAssetCspPolicy,
   type EmbedLimitsConfig,
+  type EmbedSessionOpenRequest,
+  type EmbedDetachRequest,
+  type EmbedEventsRequest,
+  type EmbedControlParamsInput,
+  type EmbedRpcRequest,
 } from "../src/daemon-embed-session.js";
 import { MCP_APPS_MIME_TYPE } from "../src/daemon-mcp-shell.js";
 import {
@@ -832,6 +837,161 @@ describe("daemon-embed-session (TC-E01..TC-E15)", () => {
         maxHeight: 200,
       }),
     ).toThrow(/cannot exceed/);
+  });
+
+  it.each([
+    null,
+    [],
+    {},
+    { kind: "other" },
+    { kind: "session", sessionId: 7 },
+    { kind: "session", sessionId: " " },
+    { kind: "target", target: 7 },
+    { kind: "target", target: "\t" },
+  ])("rejects malformed embed open input %j at the boundary", (request) => {
+    expect(() =>
+      normalizeEmbedSessionOpenRequest(request as EmbedSessionOpenRequest),
+    ).toThrow(expect.objectContaining({ code: "VALIDATION_ERROR" }));
+  });
+
+  it("normalizes whitespace in embed references and discards blank optional overrides", () => {
+    expect(
+      normalizeEmbedSessionOpenRequest({
+        kind: "session",
+        sessionId: " session-1 ",
+        viewUri: " ",
+      }),
+    ).toEqual({
+      kind: "session",
+      sessionId: "session-1",
+      viewUri: null,
+      readOnly: false,
+    });
+    expect(
+      normalizeEmbedSessionOpenRequest({
+        kind: "target",
+        target: " ipab://local/note ",
+        swarm: " ",
+        appCid: "\t",
+        viewUri: "",
+      }),
+    ).toEqual({
+      kind: "target",
+      target: "ipab://local/note",
+      swarm: null,
+      appCid: null,
+      viewUri: null,
+      readOnly: false,
+      newSession: false,
+    });
+  });
+
+  it.each([null, [], {}, { embedId: 4 }, { embedId: " " }])(
+    "rejects malformed detach and poll identities %j before accessing attachments",
+    (request) => {
+      expect(() =>
+        resolveEmbedDetachRequest(
+          request as EmbedDetachRequest,
+          DEFAULT_EMBED_LIMITS_CONFIG,
+        ),
+      ).toThrow(expect.objectContaining({ code: "VALIDATION_ERROR" }));
+      expect(() =>
+        resolveEmbedEventsRequest(
+          request as EmbedEventsRequest,
+          DEFAULT_EMBED_LIMITS_CONFIG,
+        ),
+      ).toThrow(expect.objectContaining({ code: "VALIDATION_ERROR" }));
+    },
+  );
+
+  it.each(["overwrite", 5])(
+    "rejects unsupported dirty policy %j instead of discarding edits",
+    (dirtyPolicy) => {
+      expect(() =>
+        resolveEmbedDetachRequest(
+          { embedId: "emb-1", dirtyPolicy } as EmbedDetachRequest,
+          DEFAULT_EMBED_LIMITS_CONFIG,
+        ),
+      ).toThrow(/Invalid embed dirtyPolicy/);
+    },
+  );
+
+  it.each([-1, 0.5, Number.POSITIVE_INFINITY])(
+    "rejects unsafe poll cursors and grace periods (%s)",
+    (invalid) => {
+      expect(() =>
+        resolveEmbedDetachRequest(
+          { embedId: "emb-1", graceMs: invalid },
+          DEFAULT_EMBED_LIMITS_CONFIG,
+        ),
+      ).toThrow(/non-negative integer/);
+      expect(() =>
+        resolveEmbedEventsRequest(
+          { embedId: "emb-1", afterSeq: invalid },
+          DEFAULT_EMBED_LIMITS_CONFIG,
+        ),
+      ).toThrow(/non-negative integer/);
+      expect(() =>
+        resolveEmbedEventsRequest(
+          { embedId: "emb-1", timeoutMs: invalid },
+          DEFAULT_EMBED_LIMITS_CONFIG,
+        ),
+      ).toThrow(/non-negative integer/);
+    },
+  );
+
+  it.each([
+    { displayMode: "window" },
+    { displayMode: 1 },
+    { theme: "sepia" },
+    { theme: false },
+  ])("rejects unsupported embed presentation %j", (input) => {
+    expect(() =>
+      resolveEmbedControlParams(input as EmbedControlParamsInput),
+    ).toThrow(expect.objectContaining({ code: "VALIDATION_ERROR" }));
+  });
+
+  it("clamps automatic viewport heights and rejects invalid fixed dimensions and limits", () => {
+    expect(
+      resolveEmbedSizingPolicy({ mode: "auto-height", maxHeight: 200 }),
+    ).toMatchObject({ minHeight: 120, maxHeight: 200, initialHeight: 200 });
+    expect(
+      resolveEmbedSizingPolicy({
+        mode: "auto-height",
+        width: { kind: "fill" },
+        minHeight: 100,
+        maxHeight: 100_000,
+        initialHeight: 200_000,
+      }),
+    ).toEqual({
+      mode: "auto-height",
+      width: { kind: "fill" },
+      minHeight: 100,
+      maxHeight: DEFAULT_EMBED_LIMITS_CONFIG.maxAutoHeightPx,
+      initialHeight: DEFAULT_EMBED_LIMITS_CONFIG.maxAutoHeightPx,
+    });
+    expect(
+      resolveEmbedSizingPolicy({
+        mode: "auto-height",
+        minHeight: 200,
+        initialHeight: 1,
+      }),
+    ).toMatchObject({ minHeight: 200, initialHeight: 200 });
+    for (const invalid of [-1, Number.POSITIVE_INFINITY]) {
+      expect(() =>
+        resolveEmbedSizingPolicy({
+          mode: "fixed",
+          height: 100,
+          width: { kind: "fixed", px: invalid },
+        }),
+      ).toThrow(/sizing.width.px/);
+      expect(() =>
+        resolveEmbedLimitsConfig({ maxEmbedsPerParent: invalid }),
+      ).toThrow(/positive integer/);
+    }
+    expect(() => resolveEmbedLimitsConfig({ maxEmbedsPerParent: 0 })).toThrow(
+      /positive integer/,
+    );
   });
 
   it("TC-E02: privileged attach by sessionId returns Open-decoupled handles and 100% HTTP /ui/r/ frameUrls (including inline HTML)", async () => {
@@ -2348,6 +2508,164 @@ describe("daemon-embed-session (TC-E01..TC-E15)", () => {
     );
     expect("result" in rpcRes.payload).toBe(true);
     expect(childMock.receivedToolCalls).toEqual(["note_get"]);
+  });
+
+  it("keeps embed RPC validation, discovery, resource access and failures within the child protocol surface", async () => {
+    const dir = await createWorkDir("embed-rpc");
+    const consoleCid = await fakeCid("rpc-console");
+    const appCid = await fakeCid("rpc-child");
+    const parentMock = await createMockChannelApp();
+    const childMock = await createMockChannelApp({
+      extraResources: { "data://note": '{"text":"hello"}' },
+    });
+    const queue = [parentMock.managed, childMock.managed];
+    let runSeq = 0;
+    const registry = new SessionRegistry({
+      stateDir: dir,
+      getDaemonPort: () => 41234,
+      getBuiltinConsoleCid: () => consoleCid,
+      isProcessAlive: () => true,
+      runHost: {
+        prepareRun: (params) =>
+          Promise.resolve(
+            makePreparedRun({
+              runId: `rpc-${String(++runSeq)}`,
+              origin: params.origin,
+              appCid: params.appCid ?? appCid,
+              dir,
+            }),
+          ),
+        runIpc: () => Promise.resolve(null),
+        finishRun: () => Promise.resolve({ exitCode: 0, record: {} as never }),
+        cancelRun: () => Promise.resolve({ exitCode: 1, record: {} as never }),
+      },
+      startManagedApp: () => queue.shift()!,
+    });
+    cleanups.push(async () => {
+      await registry.shutdown();
+    });
+    const parent = (await registry.execSession({ app: consoleCid })).session;
+    const child = (await registry.execSession({ app: appCid })).session;
+    const manager = registry.embedManager;
+    const handle = await manager.openEmbed(
+      parent.sessionId,
+      { kind: "session", sessionId: child.sessionId },
+      { kind: "privileged-console" },
+    );
+    const rpc = (method: string, params?: Record<string, unknown>) =>
+      manager.handleEmbedRpc(parent.sessionId, {
+        embedId: handle.embedId,
+        payload: {
+          jsonrpc: "2.0",
+          id: null,
+          method,
+          ...(params ? { params } : {}),
+        },
+      });
+
+    for (const invalid of [
+      null,
+      {},
+      { embedId: handle.embedId },
+      { embedId: handle.embedId, payload: [] },
+      {
+        embedId: handle.embedId,
+        payload: { jsonrpc: "1.0", method: "tools/list" },
+      },
+      { embedId: handle.embedId, payload: { jsonrpc: "2.0", method: 7 } },
+    ]) {
+      await expect(
+        manager.handleEmbedRpc(parent.sessionId, invalid as EmbedRpcRequest),
+      ).rejects.toMatchObject({ code: "VALIDATION_ERROR" });
+    }
+
+    for (const method of ["tools/call", "resources/read"]) {
+      expect((await rpc(method)).payload).toMatchObject({
+        id: null,
+        error: { code: -32602 },
+      });
+    }
+    expect(childMock.receivedToolCalls).toEqual([]);
+    expect((await rpc("tools/list")).payload).toHaveProperty(
+      "result.tools",
+      expect.arrayContaining([expect.objectContaining({ name: "note_get" })]),
+    );
+    expect((await rpc("resources/list")).payload).toHaveProperty(
+      "result.resources",
+      expect.arrayContaining([
+        expect.objectContaining({ uri: "ui://app/main" }),
+      ]),
+    );
+    expect(
+      (await rpc("resources/read", { uri: "data://note" })).payload,
+    ).toMatchObject({
+      result: { contents: [{ uri: "data://note", text: '{"text":"hello"}' }] },
+    });
+    expect(
+      (
+        await rpc("ui/update-model-context", {
+          content: [{ type: "text", text: "note" }],
+        })
+      ).payload,
+    ).toMatchObject({ result: {} });
+    expect((await rpc("unsupported/method")).payload).toMatchObject({
+      error: { code: -32601 },
+    });
+    expect(
+      (await rpc("tools/call", { name: "note_get", arguments: [] })).payload,
+    ).toMatchObject({ result: { structuredContent: { tool: "note_get" } } });
+
+    const callTool = vi.spyOn(registry, "callTool");
+    for (const [errorCode, rpcCode] of [
+      ["TOOL_NOT_FOUND", -32601],
+      ["INVALID_ARGUMENTS", -32602],
+      ["VALIDATION_ERROR", -32602],
+      ["RESOURCE_NOT_FOUND", -32002],
+      ["VIEW_NOT_FOUND", -32002],
+      ["EMBED_READ_ONLY", -32003],
+      ["SESSION_CLOSED", -32000],
+      ["SESSION_NOT_CALLABLE", -32000],
+      ["SESSION_NOT_FOUND", -32000],
+      ["EMBED_REVOKED", -32000],
+      ["EMBED_FORBIDDEN", -32000],
+      ["EMBED_NESTING_FORBIDDEN", -32000],
+      ["UNKNOWN_FAILURE", -32603],
+    ] as const) {
+      callTool.mockRejectedValueOnce(
+        new HostError("child failure", 1, errorCode),
+      );
+      expect(
+        (await rpc("tools/call", { name: "note_get" })).payload,
+      ).toMatchObject({
+        error: {
+          code: rpcCode,
+          message: "child failure",
+          data: { errorCode },
+        },
+      });
+    }
+    for (const cause of [new Error("transport failed"), "transport failed"]) {
+      callTool.mockRejectedValueOnce(cause);
+      expect(
+        (await rpc("tools/call", { name: "note_get" })).payload,
+      ).toMatchObject({
+        error: { code: -32603, message: "transport failed" },
+      });
+    }
+    callTool.mockRestore();
+    await manager.detachEmbed(parent.sessionId, { embedId: handle.embedId });
+    await expect(rpc("tools/list")).rejects.toMatchObject({
+      code: "EMBED_REVOKED",
+    });
+    await expect(
+      manager.pollEmbedEvents(parent.sessionId, {
+        embedId: handle.embedId,
+        timeoutMs: 0,
+      }),
+    ).rejects.toMatchObject({ code: "EMBED_REVOKED" });
+    await expect(
+      manager.detachEmbed(parent.sessionId, { embedId: handle.embedId }),
+    ).rejects.toMatchObject({ code: "EMBED_REVOKED" });
   });
 
   it("TC-E13: blocks direct self-embed, Console self-recursion, maxEmbedDepth, indirect ancestor cycles, and composite subtree height, with depth recovery on detach", async () => {

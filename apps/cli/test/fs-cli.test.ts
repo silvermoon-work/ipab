@@ -23,6 +23,8 @@ import { CarBlockIterator } from "@ipld/car/iterator";
 import { IpfsStore } from "@ipab/ipfs-store";
 import { LOCAL_SWARM_URL } from "../src/config.js";
 import { HostError } from "../src/errors.js";
+import { createDaemonApiHandler, DaemonService } from "../src/daemon-api.js";
+import { serveDaemon } from "../src/daemon.js";
 import { help, parse } from "../src/cli.js";
 import type * as IdentityModule from "../src/identity.js";
 import { skillType } from "../src/skill-definition.js";
@@ -362,6 +364,8 @@ describe("ipab fs CLI contract", { tags: ["unit"] }, () => {
   // TC-C3a
   it("renders text and --json output for fs ls and fs stat on local Swarm", async () => {
     const work = await createCliWorkspace();
+    let service: DaemonService | undefined;
+    let closeDaemon: (() => Promise<void>) | undefined;
     try {
       // 1. Empty directory renders "No entries."
       const emptyDirStore = new IpfsStore({ dataDir: work.blocksDir });
@@ -377,6 +381,21 @@ describe("ipab fs CLI contract", { tags: ["unit"] }, () => {
       } finally {
         await emptyDirStore.close();
       }
+
+      const daemon = await DaemonService.create({
+        stateDir: work.stateDir,
+        env: work.env,
+      });
+      service = daemon;
+      closeDaemon = await serveDaemon(work.stateDir, {
+        port: 0,
+        env: work.env,
+        publishEndpoint: true,
+        apiHandler: createDaemonApiHandler(daemon),
+        onEndpoint: ({ port }) => {
+          daemon.setDaemonPort(port);
+        },
+      });
 
       expect(
         (
@@ -474,7 +493,15 @@ describe("ipab fs CLI contract", { tags: ["unit"] }, () => {
         virtual: false,
       });
     } finally {
-      await work.cleanup();
+      try {
+        await closeDaemon?.();
+      } finally {
+        try {
+          await service?.close();
+        } finally {
+          await work.cleanup();
+        }
+      }
     }
   });
 

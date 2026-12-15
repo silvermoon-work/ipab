@@ -15,6 +15,38 @@ pnpm install
 pnpm check
 ```
 
+### CLI rc.24 与 SDK RC 候选
+
+本轮候选在 `release/rc24` 分支整合 main 提交
+`b90d5164`，准备以下七包；此处不是已发布记录，准确候选 SHA 尚待验证与授权：
+
+- `@ipab/app-sdk`：`0.1.0-rc.1`。
+- `@ipab/bundle`、`@ipab/bundle-builder`：`0.1.0-rc.14`。
+- `@ipab/mcp-apps-sdk`：`0.1.0-rc.3`。
+- `@ipab/open-sdk`：`0.1.0-rc.6`。
+- `@ipab/web-app-sdk`：`0.1.0-rc.2`。
+- `@ipab/cli`：`0.1.0-rc.24`。
+
+本轮包含卡片预览、嵌入 App Session、模型上下文单气泡 Markdown，以及查询上下文的
+权威 sessionId／revision。经确认，协商退出 Session 同时纳入本轮，
+覆盖 App SDK 协议、MCP/Open/Web App SDK 的协商处理，以及 CLI/Console 的
+关闭与显式强制终止入口；不再延期至下一版 CLI RC。
+`ipab session close` 不再接受 `--save`／`--discard`；需要保存时先调用 App
+自身的保存工具，再发起协商关闭。
+同时纳入 main 中的 SQLite I39 测试清理修复：停止 Daemon 后等待实际子进程
+`close`，再删除测试目录；不修改生产逻辑或增加删除重试。
+Store、Hub Protocol 与 Hub 复用已发布版本。
+
+候选后续经确认纳入 main `a2d49d96a68c28a0932b1a23fbbe474770986913`
+中的 Console 顶栏、Sessions 与系统设置改版。发布前补齐新增功能的行为回归，
+保持原有四项 90% 覆盖率门槛；完整 Release validation 通过前不将候选推至 main。
+
+发布顺序为 App SDK、Bundle → Builder、MCP Apps SDK、Web App SDK → Open
+SDK、CLI。
+旧 CLI 无法完整承载上述新能力，旧 Bundle 解析器也会拒绝新增的 `preview` 字段；
+消费者应配套升级。准确发布提交仍须通过日常 CI 和完整 Release validation，
+逐包核对 registry 与依赖资格，并取得准确版本和提交的发布授权后，才可推送发布标签。
+
 ### 推送前检查
 
 本地执行 `pnpm install` 时，根 `prepare` 生命周期自动安装 Git hook，
@@ -53,15 +85,20 @@ PATH 中可用。检查复用现有缓存，但首次运行仍需等待完整构
 真实构建／执行链路和服务／持久存储集成测试只在发布前完整验证中执行；
 check-release 保留全部测试、四项 90% 覆盖率门槛和交付安装 smoke。
 不能通过排除源码、删除测试、放宽门槛或吞掉错误来取得通过结果。
+批量 CLI 输出和 Hub 管理测试复用该用例拥有的 Daemon／State，避免每条命令
+重复冷启动；删除目录前关闭全部句柄。I39 仍独立验证真实子进程的完整生命周期。
+诊断日志容量测试用一个真实 SQLite 事务准备已有记录，再经公开写入 API 验证
+跨过 200 条上限后的淘汰和关闭重开后的持久分页，不修改生产端磁盘同步策略。
 Open Note 的构建期模块与隔离 CLI 状态生成在已忽略的 `.cache/` 中，完成后清理
 本次临时目录，避免并行格式检查读取生成代码。
 
-远端 Release validation 在每个 Node 环境中将同一验证范围拆为三个独立 runner：
-`cli` 执行 CLI 的完整覆盖率与真实 E2E，`workspace` 执行其余成员
-（不含 Testlab）的完整覆盖率、全部静态／交付包检查及安装 smoke，
+远端 Release validation 在每个 Node 环境中将同一验证范围拆为四个独立 runner：
+`static` 执行全仓库 lint，`cli` 执行 CLI 的完整覆盖率与真实 E2E，
+`workspace`
+执行其余成员（不含 Testlab）的完整覆盖率、格式／类型／交付包检查及安装 smoke，
 `testlab` 显式准备 Docker 镜像并执行 Testlab 的完整覆盖率与真实 E2E。
-三个分组互不重复且覆盖全部测试成员；每个分组内仍串行调度成员，成员最多两个
-Vitest worker，避免在同一 runner 放大并发。三种 Node 环境的九个组合必须全部
+四个分组覆盖完整验证范围；CLI 最多四个 Vitest worker，其余成员最多两个，
+`workspace` 最多并行调度两个成员任务。三种 Node 环境的十二个组合必须全部
 成功，才允许 Release verification (v2) 通过；不因容器内 Node 固定为开发版本
 而删除其他宿主 Node 下的 Testlab 验证。本地 `pnpm check-release` 仍保留原来的
 单机完整串行验证，需要事先显式准备 Docker 镜像。此拆分优先改善等待时间，
@@ -87,7 +124,7 @@ Release validation 跨运行保存仅含 build 任务的 Turbo 缓存快照，�
 Open SDK `0.1.0-rc.2`、CLI `0.1.0-rc.19`，Web App SDK／Bundle Viewer SDK
 复用 `0.1.0-rc.0`；准确 SHA 与发布记录见下文“rc.19 发布与验证基线”。
 Swarm Explorer 与 System Console 仍为 private Bundle Apps。
-开发 Node 固定为官方当前稳定 LTS 26.14.0，消费者最低版本仍为 22.20.0。
+开发 Node 固定为官方当前稳定 LTS 26.15.0，消费者最低版本仍为 22.20.0。
 本轮发布顺序为 Store → Bundle → Builder → Open SDK →
 CLI，另两个 SDK 复用已发布版本。
 冻结提交后须取得该准确 main SHA 的日常 CI、三环境完整 Release validation

@@ -9,6 +9,7 @@ import {
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { CID } from "multiformats/cid";
 import { sha256 } from "multiformats/hashes/sha2";
 import { describe, expect, it, vi } from "vitest";
@@ -16,11 +17,13 @@ import { builtinContent, resolveReservedBuiltinApp } from "../src/builtins.js";
 import {
   DIAGNOSTICS_MAX_ENTRIES,
   DIAGNOSTICS_MAX_ENTRY_BYTES,
+  diagnosticsJournalPath,
   listHubHealthObservations,
   projectDiagnosticEntry,
   queryDiagnosticEvents,
   recordDiagnosticEvent,
   recordHubHealthObservation,
+  type DiagnosticJournalInput,
 } from "../src/diagnostics-journal.js";
 import { readRedactedLogPage, redactSensitiveText } from "../src/logs.js";
 import { LOCAL_SWARM_URL } from "../src/config.js";
@@ -58,6 +61,7 @@ import {
   LOCAL_BUNDLE_META_CACHE_MAX_ENTRIES,
   LOCAL_BUNDLE_META_MISSING_TTL_MS,
   LocalBundleMetaResolver,
+  parseSourceTarget,
   redactLaunchArgs,
 } from "../src/system-console-sessions.js";
 import {
@@ -2542,11 +2546,11 @@ describe(
     it("persists bounded SQLite diagnostics journal with 200-entry cap and pagination (TC-18)", async () => {
       const dir = await mkdtemp(join(tmpdir(), "ipab-journal-"));
       try {
-        for (let i = 0; i < DIAGNOSTICS_MAX_ENTRIES + 5; i++) {
+        const eventAt = (i: number): DiagnosticJournalInput => {
           const ts = new Date(
             Date.parse("2026-12-08T00:00:00.000Z") + i * 1000,
           ).toISOString();
-          recordDiagnosticEvent(dir, {
+          return {
             eventId: `ev-${String(i).padStart(3, "0")}`,
             observedAt: ts,
             source: i % 2 === 0 ? "cli-hub" : "daemon-hub",
@@ -2563,7 +2567,30 @@ describe(
             actualCid: i % 5 === 0 ? `cid-act-${i}` : null,
             seq: i,
             headCid: `cid-head-${i}`,
-          });
+          };
+        };
+        expect(recordDiagnosticEvent(dir, eventAt(0))).not.toBeNull();
+        // Seed capacity in one transaction; overflow uses the real journal API.
+        const fixtureDb = new DatabaseSync(diagnosticsJournalPath(dir));
+        try {
+          fixtureDb.exec("BEGIN IMMEDIATE");
+          const insert = fixtureDb.prepare(
+            "INSERT INTO diagnostics_events(event_id, observed_at, payload) VALUES(?, ?, ?)",
+          );
+          for (let i = 1; i < DIAGNOSTICS_MAX_ENTRIES; i++) {
+            const entry = projectDiagnosticEntry(eventAt(i));
+            insert.run(entry.eventId, entry.observedAt, JSON.stringify(entry));
+          }
+          fixtureDb.exec("COMMIT");
+        } finally {
+          fixtureDb.close();
+        }
+        for (
+          let i = DIAGNOSTICS_MAX_ENTRIES;
+          i < DIAGNOSTICS_MAX_ENTRIES + 5;
+          i++
+        ) {
+          expect(recordDiagnosticEvent(dir, eventAt(i))).not.toBeNull();
         }
         const p1 = queryDiagnosticEvents(dir, { limit: 25 });
         expect(p1.totalRetained).toBe(DIAGNOSTICS_MAX_ENTRIES);
@@ -3310,6 +3337,107 @@ describe(
         ).rejects.toMatchObject({ code: "CONSOLE_UNAVAILABLE" });
       }
     });
+
+    it.each([
+      {
+        reachability: "unknown",
+        trust: "unknown",
+        read: "unknown",
+        availability: "unobserved",
+      },
+      {
+        reachability: "unknown",
+        trust: "ok",
+        read: "unknown",
+        availability: "error",
+      },
+      {
+        reachability: "unknown",
+        trust: "unknown",
+        read: "ok",
+        availability: "error",
+      },
+      {
+        reachability: "ok",
+        trust: "unknown",
+        read: "unknown",
+        availability: "error",
+      },
+      {
+        reachability: "ok",
+        trust: "ok",
+        read: "unknown",
+        availability: "error",
+      },
+    ] as const)(
+      "does not advertise partial Hub health as available ($reachability/$trust/$read)",
+      async ({ reachability, trust, read, availability }) => {
+        const cCid = await fakeCid("console-partial-health");
+        const grant = createConsoleGrant({
+          runId: "run-console-1",
+          appCid: cCid,
+          currentBuiltinConsoleCid: cCid,
+          generation: "gen-1",
+        })!;
+        const nowMs = Date.parse("2026-12-13T10:00:00.000Z");
+        const url = "https://partial.example.invalid";
+        const owner = "ed25519:owner-partial";
+        const swarmId = "swarm-partial";
+        const key = `${url}\n${owner}`;
+        const { host } = makeMockHost(
+          {
+            listHubSwarms: () =>
+              Promise.resolve([
+                {
+                  alias: "partial",
+                  url,
+                  owner,
+                  swarmId,
+                  knownAuthorityEpoch: 1,
+                },
+              ]),
+            listHubHealth: () =>
+              new Map([
+                [
+                  key,
+                  {
+                    key,
+                    url,
+                    owner,
+                    swarmId,
+                    observedAt: new Date(nowMs - 5_000).toISOString(),
+                    reachability,
+                    trust,
+                    read,
+                    write: "unknown",
+                    lastSeq: null,
+                    lastHeadCid: null,
+                    lastSuccessAt: null,
+                    lastFailureAt: null,
+                    errorCode: null,
+                    errorMessage: null,
+                  },
+                ],
+              ]),
+          },
+          { nowRef: { value: nowMs } },
+        );
+        const result = (await host.query(
+          grant,
+          { kind: "swarms" },
+          new AbortController().signal,
+        )) as SwarmsResponse;
+        expect(
+          result.items.find((item) => item.transport === "hub"),
+        ).toMatchObject({
+          displayName: "partial",
+          availability,
+          reachability,
+          trust,
+          read,
+        });
+      },
+    );
 
     it("resolves CLI default Swarm across all 4 states and reads raw defaultAlias from hub-swarms.json (TC-02)", async () => {
       // 1. Test readRawDefaultHubSwarmAlias on disk
@@ -4306,6 +4434,43 @@ describe(
           signal,
         )) as ConsoleFsSearchResponse;
         expect(byDesc.scope).toBe("entire-swarm");
+        for (const entryKind of ["all", "bundle", "dir", "file"] as const) {
+          const filtered = (await host.query(
+            grant,
+            {
+              kind: "fsSearch",
+              identityKey: "local:builtin",
+              q: "tokens",
+              entryKind,
+            },
+            signal,
+          )) as ConsoleFsSearchResponse;
+          if (entryKind === "bundle") {
+            expect(filtered.matches).toContainEqual(
+              expect.objectContaining({
+                path: "projects/alpha/design-kit",
+                kind: "bundle",
+              }),
+            );
+          }
+          if (entryKind !== "all") {
+            expect(
+              filtered.matches.every((match) => match.kind === entryKind),
+            ).toBe(true);
+          }
+        }
+        await expect(
+          host.query(
+            grant,
+            {
+              kind: "fsSearch",
+              identityKey: "local:builtin",
+              q: "tokens",
+              entryKind: "thumbnail",
+            },
+            signal,
+          ),
+        ).rejects.toMatchObject({ code: "CONSOLE_INVALID_ARGUMENT" });
         expect(
           byDesc.matches.some(
             (m) =>
@@ -4622,6 +4787,312 @@ describe(
   "US-04 System Console session overview host contracts (TC-01 to TC-04)",
   { tags: ["unit"] },
   () => {
+    it("resolves source identity from partial session evidence without inventing a Swarm or path", () => {
+      expect(parseSourceTarget({})).toEqual({
+        sourceTarget: null,
+        sourceSwarm: null,
+        sourcePath: null,
+      });
+      expect(
+        parseSourceTarget({
+          sessionTarget: " IPAB://team/docs/note ",
+        }),
+      ).toEqual({
+        sourceTarget: "IPAB://team/docs/note",
+        sourceSwarm: "team",
+        sourcePath: "/docs/note",
+      });
+      expect(
+        parseSourceTarget({
+          sessionTarget: "ipab://team",
+          sessionSwarm: " explicit ",
+        }),
+      ).toEqual({
+        sourceTarget: "ipab://team",
+        sourceSwarm: "explicit",
+        sourcePath: null,
+      });
+      expect(parseSourceTarget({ sessionTarget: " ipab:// " })).toEqual({
+        sourceTarget: "ipab://",
+        sourceSwarm: null,
+        sourcePath: null,
+      });
+      expect(parseSourceTarget({ sessionTarget: "ipab:///note" })).toEqual({
+        sourceTarget: "ipab:///note",
+        sourceSwarm: null,
+        sourcePath: "/note",
+      });
+      expect(parseSourceTarget({ sessionTarget: "bafy-content" })).toEqual({
+        sourceTarget: "bafy-content",
+        sourceSwarm: null,
+        sourcePath: null,
+      });
+
+      const openTarget = {
+        uri: "ipab://uri-team/old-path",
+        swarmUrl: "https://hub.example/swarm",
+        path: " current/path ",
+        writable: true,
+        initialCid: null,
+      };
+      expect(
+        parseSourceTarget({
+          openTarget,
+          sessionTarget: "ipab://stale/old",
+          sessionSwarm: "stale",
+          swarmAliasByUrl: new Map([
+            ["https://hub.example/swarm", "configured"],
+          ]),
+        }),
+      ).toEqual({
+        sourceTarget: openTarget.uri,
+        sourceSwarm: "configured",
+        sourcePath: "/current/path",
+      });
+      expect(
+        parseSourceTarget({
+          openTarget: { ...openTarget, path: "", swarmUrl: " " },
+        }),
+      ).toEqual({
+        sourceTarget: openTarget.uri,
+        sourceSwarm: "uri-team",
+        sourcePath: "/old-path",
+      });
+      expect(parseSourceTarget({ openTarget })).toEqual({
+        sourceTarget: openTarget.uri,
+        sourceSwarm: "uri-team",
+        sourcePath: "/current/path",
+      });
+      for (const swarmUrl of [LOCAL_SWARM_URL, "local"]) {
+        expect(
+          parseSourceTarget({
+            openTarget: { ...openTarget, swarmUrl, path: "/current" },
+          }),
+        ).toEqual({
+          sourceTarget: openTarget.uri,
+          sourceSwarm: "local",
+          sourcePath: "/current",
+        });
+      }
+      expect(
+        parseSourceTarget({
+          openTarget: { ...openTarget, uri: " ", path: " ", swarmUrl: "" },
+          sessionTarget: "ipab://fallback/note",
+          sessionSwarm: " ",
+        }),
+      ).toEqual({
+        sourceTarget: "ipab://fallback/note",
+        sourceSwarm: "fallback",
+        sourcePath: "/note",
+      });
+    });
+
+    it("keeps local metadata misses bounded and canonicalizes duplicate identities before reading", async () => {
+      const cid = CID.parse(await fakeCid("local-meta-alias"));
+      const spaced = ` ${cid.toString()} `;
+      const getLocalBlock = vi.fn(() =>
+        Promise.resolve(new TextEncoder().encode("ordinary non-bundle file")),
+      );
+      const resolver = new LocalBundleMetaResolver({ getLocalBlock });
+      const metadata = await resolver.resolveMany([
+        null,
+        undefined,
+        "",
+        " ",
+        "invalid",
+        "invalid",
+        spaced,
+        cid.toString(),
+        cid.toString(),
+      ]);
+      expect(getLocalBlock).toHaveBeenCalledTimes(1);
+      expect(metadata.size).toBe(3);
+      expect(metadata.get("invalid")?.available).toBe(false);
+      expect(metadata.get(spaced)).toEqual({
+        title: null,
+        description: null,
+        schemaCid: null,
+        available: true,
+      });
+      expect(metadata.get(cid.toString())).toBe(metadata.get(spaced));
+      expect(await resolver.resolveMany([null, " ", "invalid"])).toEqual(
+        new Map([["invalid", metadata.get("invalid")]]),
+      );
+      resolver.clear();
+      await resolver.resolve(cid.toString());
+      expect(getLocalBlock).toHaveBeenCalledTimes(2);
+
+      const unavailable = new LocalBundleMetaResolver();
+      expect((await unavailable.resolve(cid.toString())).available).toBe(false);
+      expect((await unavailable.resolve(cid.toString())).available).toBe(false);
+      expect((await unavailable.resolve("invalid")).available).toBe(false);
+      const builtin = new LocalBundleMetaResolver({
+        builtinApps: () => [
+          {
+            name: "broken",
+            uri: "builtin://broken",
+            owner: "builtin://broken",
+            cid: "invalid",
+            title: "Broken",
+            schemaCid: "",
+          },
+          {
+            name: "untitled",
+            uri: "builtin://untitled",
+            owner: "builtin://untitled",
+            cid: cid.toString(),
+            title: " ",
+            schemaCid: "",
+          },
+        ],
+      });
+      expect(await builtin.resolve(cid.toString())).toEqual({
+        title: null,
+        description: null,
+        schemaCid: null,
+        available: true,
+      });
+    });
+
+    it("propagates metadata cancellation instead of caching an offline result", async () => {
+      const cid = await fakeCid("cancel-local-meta");
+      const controller = new AbortController();
+      const reason = new Error("Console query cancelled");
+      const getLocalBlock = vi
+        .fn()
+        .mockImplementationOnce(() => {
+          controller.abort(reason);
+          return Promise.reject(reason);
+        })
+        .mockResolvedValue(new Uint8Array([1]));
+      const resolver = new LocalBundleMetaResolver({ getLocalBlock });
+      await expect(resolver.resolve(cid, controller.signal)).rejects.toBe(
+        reason,
+      );
+      expect(resolver.size).toBe(0);
+      await expect(resolver.resolveMany([cid], controller.signal)).rejects.toBe(
+        reason,
+      );
+      expect((await resolver.resolve(cid)).available).toBe(true);
+      expect(getLocalBlock).toHaveBeenCalledTimes(2);
+    });
+
+    it("preserves recovered run reasons and unknown timestamps while enriching history without SDK metadata", async () => {
+      const consoleCid = await fakeCid("console-recovered-runs");
+      const grant = createConsoleGrant({
+        runId: "run-console-1",
+        appCid: consoleCid,
+        currentBuiltinConsoleCid: consoleCid,
+        generation: "gen-1",
+      })!;
+      const reason = {
+        code: "channel_disconnected",
+        source: "daemon",
+        observedAt: "2026-12-14T00:00:00.000Z",
+      } as const;
+      const active: ActiveRunSnapshot = {
+        id: "run-recovered",
+        origin: "open",
+        appCid: consoleCid,
+        inputCid: null,
+        startedAt: "",
+        phase: "running",
+        pid: 123,
+        historyEnabled: true,
+        retainEnabled: false,
+        logEnabled: false,
+        historyWriteError: null,
+        argv: [],
+        openTarget: null,
+      };
+      const history: RunRecord = {
+        id: "run-history",
+        origin: "open",
+        appCid: consoleCid,
+        argv: [],
+        startedAt: "",
+        endedAt: "",
+        status: "cancelled",
+        outputCid: null,
+        appExitCode: 1,
+        error: null,
+        retention: { owned: false, state: "none" },
+      };
+      const { host } = makeMockHost(
+        { currentBuiltinConsoleCid: () => consoleCid },
+        {
+          activeRuns: [active, { ...active, id: "run-without-session" }],
+          sessions: [
+            sampleSession({ sessionId: "recovered", runId: active.id, reason }),
+            sampleSession({
+              sessionId: "historic",
+              runId: history.id,
+              status: "finished",
+              sdkMetadata: null,
+              reason,
+              bundleCid: consoleCid,
+            }),
+          ],
+          history: [
+            history,
+            { ...history, id: "run-invalid-date", startedAt: "not-a-date" },
+          ],
+        },
+      );
+      const result = (await host.query(
+        grant,
+        { kind: "runs", scope: "all" },
+        new AbortController().signal,
+      )) as RunsResponse;
+      expect(
+        result.items.find((item) => item.key === "run:run-recovered"),
+      ).toMatchObject({ startedAt: null, sessionReason: reason });
+      expect(
+        result.items.find((item) => item.key === "history:run-history"),
+      ).toMatchObject({
+        startedAt: null,
+        endedAt: null,
+        sessionReason: reason,
+        inputCid: consoleCid,
+      });
+      expect(result.items.map((item) => item.runId)).toContain(
+        "run-invalid-date",
+      );
+      const signal = new AbortController().signal;
+      const log = await host.query(
+        grant,
+        {
+          kind: "log",
+          runId: active.id,
+          stream: "stderr",
+        },
+        signal,
+      );
+      expect(log).toHaveProperty("page.state", "disabled");
+      const recovered = (await host.query(
+        grant,
+        {
+          kind: "session",
+          sessionId: "recovered",
+        },
+        signal,
+      )) as SessionDetailResponse;
+      expect(recovered.session).toMatchObject({
+        runId: "run-recovered",
+        status: "active",
+        appCid: "cid-editor",
+      });
+      const cancelled = (await host.query(
+        grant,
+        {
+          kind: "session",
+          sessionId: "run-invalid-date",
+        },
+        signal,
+      )) as SessionDetailResponse;
+      expect(cancelled.session.status).toBe("interrupted");
+    });
+
     it("TC-01: resolves local bundle metadata strictly offline with bounded LRU cache and missing-block TTL", async () => {
       const dir = await mkdtemp(join(tmpdir(), "ipab-us04-tc01-"));
       const store = new IpfsStore({ dataDir: dir });
@@ -4860,6 +5331,21 @@ describe(
         expect(resolver.size).toBeLessThanOrEqual(
           LOCAL_BUNDLE_META_CACHE_MAX_ENTRIES,
         );
+        const withoutDescription = await putTestBundle(store, {
+          title: "Untitled description",
+          description: "",
+          extraEntries: entryExtra,
+        });
+        const direct = new LocalBundleMetaResolver({
+          getLocalBlock: (cid) => store.block.get(cid),
+        });
+        expect(
+          await direct.resolve(withoutDescription.cid.toString()),
+        ).toMatchObject({
+          title: "Untitled description",
+          description: null,
+          available: true,
+        });
       } finally {
         await store.close();
         await rm(dir, { recursive: true, force: true });
@@ -4867,6 +5353,9 @@ describe(
     });
 
     it("TC-02: redacts all sensitive launch arg patterns and distinguishes empty args from unrecorded args", async () => {
+      expect(formatLaunchArgsPreview(["", "a b", "plain"])).toBe(
+        '"" "a b" plain',
+      );
       const longSensitiveToken = `prefix-token-${"x".repeat(2100)}`;
       const knownSecrets = ["MY_DAEMON_SECRET_999"];
       const rawArgv = [
@@ -5343,6 +5832,7 @@ describe(
             }),
             sampleSession({
               sessionId: "sess-entry-c",
+              appCid: null,
               runId: null,
               target: null,
               swarm: null,
@@ -5351,6 +5841,7 @@ describe(
               confirmedCid: null,
               pendingDraft: null,
               sdkMetadata: null,
+              candidateOutputCid: await fakeCid("unavailable-candidate"),
               openedAt: "2026-12-14T10:05:00.000Z",
             }),
           ],
@@ -5419,6 +5910,14 @@ describe(
       expect(detailA.session.published).toBeNull();
       expect(detailA.session.launchArgs).toEqual([]);
       expect(detailA.session.launchArgsText).toBe("");
+      const detailC = (await host.query(
+        grant,
+        { kind: "session", sessionId: "sess-entry-c" },
+        signal,
+      )) as SessionDetailResponse;
+      expect(detailC.session.appTitle).toBeNull();
+      expect(detailC.session.candidateOutputTitle).toBeNull();
+      expect(detailC.session.candidateOutputAvailable).toBe(false);
     });
   },
 );
@@ -6411,7 +6910,118 @@ describe(
         expect(op.outputCleanup?.blockingRefs?.length).toBeGreaterThan(0);
       }
 
+      {
+        const unlinkedRun: ActiveRunSnapshot = {
+          id: "run-unlinked-reference",
+          origin: "open",
+          appCid: "cid-editor",
+          inputCid: expectedCid,
+          startedAt: "2026-12-14T10:00:00.000Z",
+          phase: "running",
+          pid: 9999,
+          historyEnabled: true,
+          retainEnabled: false,
+          logEnabled: false,
+          historyWriteError: null,
+          openTarget: {
+            uri: "ipab://local/outputs/doc.md",
+            swarmUrl: LOCAL_SWARM_URL,
+            path: "/outputs/doc.md",
+            writable: true,
+            initialCid: expectedCid,
+          },
+        };
+        const { host } = makeGuardHost({
+          inspect: () => Promise.resolve({ exists: true, cid: expectedCid }),
+          sessions: [
+            sampleSession({
+              sessionId: "sess-target-shadow",
+              runId: "run-target",
+              status: "finished",
+              processAlive: false,
+            }),
+            sampleSession({
+              sessionId: "sess-output-ref",
+              runId: null,
+              sdkMetadata: null,
+              bundleCid: null,
+              outputCid: expectedCid,
+              candidateOutputCid: expectedCid,
+            }),
+            sampleSession({
+              sessionId: "sess-bundle-ref",
+              runId: "run-bundle-ref",
+              sdkMetadata: null,
+              bundleCid: expectedCid,
+            }),
+          ],
+          activeRuns: [
+            unlinkedRun,
+            {
+              ...unlinkedRun,
+              id: "run-no-input",
+              inputCid: null,
+              openTarget: null,
+            },
+          ],
+          extraHistory: Array.from({ length: 12 }, (_, i) => ({
+            ...targetRun,
+            id: `run-shared-${String(i)}`,
+          })),
+        });
+        const preview = await host.closePreview(
+          grant,
+          {
+            sessionId: "run-target",
+            action: "remove-with-output",
+          },
+          signal,
+        );
+        expect(preview.outputGuard?.status).toBe("protected");
+        expect(preview.outputGuard?.reason).toContain("前 10");
+        const refs = preview.outputGuard!.blockingRefs;
+        expect(refs).toContain("active-session:sess-output-ref (outputCid)");
+        expect(refs).toContain(
+          "active-session:sess-output-ref (candidateOutputCid)",
+        );
+        expect(refs).toContain("active-session:sess-bundle-ref (inputCid)");
+        expect(refs).toContain("active-run:run-unlinked-reference (inputCid)");
+        expect(refs).toContain(
+          "active-run:run-unlinked-reference (openTarget.path)",
+        );
+        expect(refs).toContain(
+          "active-run:run-unlinked-reference (openTarget.initialCid)",
+        );
+        expect(refs.some((ref) => ref.includes("sess-target-shadow"))).toBe(
+          false,
+        );
+      }
+
       // Scenario E: protected by another history run (outputPath & outputCid) + race at commit
+      {
+        const { host } = makeGuardHost({
+          inspect: () => Promise.resolve({ exists: true, cid: expectedCid }),
+          extraHistory: Array.from({ length: 205 }, (_, i) => ({
+            ...targetRun,
+            id: `run-paged-${String(i)}`,
+            outputPath: `/other/${String(i)}`,
+            outputCid: i === 204 ? expectedCid : otherCid,
+          })),
+        });
+        const preview = await host.closePreview(
+          grant,
+          {
+            sessionId: "run-target",
+            action: "remove-with-output",
+          },
+          signal,
+        );
+        expect(preview.outputGuard?.blockingRefs).toEqual([
+          "history-run:run-paged-204 (outputCid)",
+        ]);
+        expect(preview.outputGuard?.eligible).toBe(false);
+      }
+
       {
         const mutableHistory: RunRecord[] = [targetRun];
         const { host } = makeMockHost(
@@ -6547,6 +7157,153 @@ describe(
         expect(op2.recordRemoved).toBe(false);
         expect(op2.outputCleanup?.status).toBe("deleted");
         expect(op2.error).toContain("SQLite busy");
+      }
+    });
+
+    it("reports unavailable and failing session removal ports without claiming records or output were deleted", async () => {
+      const consoleCid = await fakeCid("console-remove-port-errors");
+      const outputCid = await fakeCid("remove-port-output");
+      const grant = createConsoleGrant({
+        runId: "run-console-1",
+        appCid: consoleCid,
+        currentBuiltinConsoleCid: consoleCid,
+        generation: "gen-1",
+      })!;
+      const signal = new AbortController().signal;
+      const record: RunRecord = {
+        id: "run-remove",
+        origin: "exec",
+        appCid: "app",
+        argv: [],
+        startedAt: "2026-12-14T08:00:00.000Z",
+        endedAt: "2026-12-14T08:10:00.000Z",
+        status: "succeeded",
+        outputCid,
+        outputPath: "/outputs/result",
+        appExitCode: 0,
+        error: null,
+        retention: { owned: false, state: "none" },
+      };
+      const { host: withoutInspection } = makeMockHost(
+        {
+          currentBuiltinConsoleCid: () => consoleCid,
+        },
+        { sessions: [], history: [record] },
+      );
+      const unavailableOutput = (await withoutInspection.query(
+        grant,
+        {
+          kind: "session",
+          sessionId: record.id,
+        },
+        signal,
+      )) as SessionDetailResponse;
+      expect(unavailableOutput.session.outputGuard?.status).toBe("missing");
+      for (const action of ["remove", "remove-with-output"] as const) {
+        for (const cause of [
+          null,
+          new Error("storage unavailable"),
+          "storage unavailable",
+        ]) {
+          const { host } = makeMockHost(
+            {
+              currentBuiltinConsoleCid: () => consoleCid,
+              inspectLocalOutputPath: () =>
+                Promise.resolve({ exists: true, cid: outputCid }),
+              ...(cause === null
+                ? {}
+                : {
+                    removeSessionAndHistory: vi
+                      .fn<
+                        NonNullable<
+                          SystemConsolePorts["removeSessionAndHistory"]
+                        >
+                      >()
+                      .mockRejectedValue(cause),
+                  }),
+            },
+            { sessions: [], history: [record] },
+          );
+          const preview = await host.closePreview(
+            grant,
+            { sessionId: record.id, action },
+            signal,
+          );
+          const result = await host.closeCommit(
+            grant,
+            {
+              ticket: preview.ticket,
+              expectedControlVersion: preview.controlVersion,
+              confirmed: true,
+            },
+            signal,
+          );
+          expect(result.status).toBe("failed");
+          expect(result.recordRemoved).toBe(false);
+          expect(result.outputCleanup?.status).toBe(
+            action === "remove" ? "not-requested" : "failed",
+          );
+          expect(result.error).toContain(
+            cause === null ? "not available" : "storage unavailable",
+          );
+        }
+      }
+      const { host } = makeMockHost({
+        currentBuiltinConsoleCid: () => consoleCid,
+      });
+      const preview = await host.closePreview(
+        grant,
+        { sessionId: "sess-1", action: "kill" },
+        signal,
+      );
+      const result = await host.closeCommit(
+        grant,
+        {
+          ticket: preview.ticket,
+          expectedControlVersion: preview.controlVersion,
+          confirmed: true,
+        },
+        signal,
+      );
+      expect(result.status).toBe("failed");
+      expect(result.processExited).toBe(false);
+      expect(result.error).toContain("not available");
+      for (const throws of [false, true]) {
+        const killSession =
+          vi.fn<NonNullable<SystemConsolePorts["killSession"]>>();
+        if (throws) killSession.mockRejectedValue("permission denied");
+        else
+          killSession.mockResolvedValue({
+            sessionId: "sess-1",
+            status: "interrupted",
+            pid: 12345,
+            killed: true,
+            processExited: true,
+            reason: null,
+          });
+        const { host: killHost } = makeMockHost(
+          {
+            currentBuiltinConsoleCid: () => consoleCid,
+            killSession,
+          },
+          { history: [{ ...record, id: "run-editor-1" }] },
+        );
+        const ticket = await killHost.closePreview(
+          grant,
+          { sessionId: "sess-1", action: "kill" },
+          signal,
+        );
+        const killed = await killHost.closeCommit(
+          grant,
+          {
+            ticket: ticket.ticket,
+            expectedControlVersion: ticket.controlVersion,
+            confirmed: true,
+          },
+          signal,
+        );
+        if (throws) expect(killed.error).toBe("permission denied");
+        else expect(killed.historyState).toBe("committed");
       }
     });
 

@@ -9,6 +9,7 @@ import {
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { CID } from "multiformats/cid";
 import { sha256 } from "multiformats/hashes/sha2";
 import { describe, expect, it, vi } from "vitest";
@@ -16,11 +17,13 @@ import { builtinContent, resolveReservedBuiltinApp } from "../src/builtins.js";
 import {
   DIAGNOSTICS_MAX_ENTRIES,
   DIAGNOSTICS_MAX_ENTRY_BYTES,
+  diagnosticsJournalPath,
   listHubHealthObservations,
   projectDiagnosticEntry,
   queryDiagnosticEvents,
   recordDiagnosticEvent,
   recordHubHealthObservation,
+  type DiagnosticJournalInput,
 } from "../src/diagnostics-journal.js";
 import { readRedactedLogPage, redactSensitiveText } from "../src/logs.js";
 import { LOCAL_SWARM_URL } from "../src/config.js";
@@ -2543,11 +2546,11 @@ describe(
     it("persists bounded SQLite diagnostics journal with 200-entry cap and pagination (TC-18)", async () => {
       const dir = await mkdtemp(join(tmpdir(), "ipab-journal-"));
       try {
-        for (let i = 0; i < DIAGNOSTICS_MAX_ENTRIES + 5; i++) {
+        const eventAt = (i: number): DiagnosticJournalInput => {
           const ts = new Date(
             Date.parse("2026-12-08T00:00:00.000Z") + i * 1000,
           ).toISOString();
-          recordDiagnosticEvent(dir, {
+          return {
             eventId: `ev-${String(i).padStart(3, "0")}`,
             observedAt: ts,
             source: i % 2 === 0 ? "cli-hub" : "daemon-hub",
@@ -2564,7 +2567,30 @@ describe(
             actualCid: i % 5 === 0 ? `cid-act-${i}` : null,
             seq: i,
             headCid: `cid-head-${i}`,
-          });
+          };
+        };
+        expect(recordDiagnosticEvent(dir, eventAt(0))).not.toBeNull();
+        // Seed capacity in one transaction; overflow uses the real journal API.
+        const fixtureDb = new DatabaseSync(diagnosticsJournalPath(dir));
+        try {
+          fixtureDb.exec("BEGIN IMMEDIATE");
+          const insert = fixtureDb.prepare(
+            "INSERT INTO diagnostics_events(event_id, observed_at, payload) VALUES(?, ?, ?)",
+          );
+          for (let i = 1; i < DIAGNOSTICS_MAX_ENTRIES; i++) {
+            const entry = projectDiagnosticEntry(eventAt(i));
+            insert.run(entry.eventId, entry.observedAt, JSON.stringify(entry));
+          }
+          fixtureDb.exec("COMMIT");
+        } finally {
+          fixtureDb.close();
+        }
+        for (
+          let i = DIAGNOSTICS_MAX_ENTRIES;
+          i < DIAGNOSTICS_MAX_ENTRIES + 5;
+          i++
+        ) {
+          expect(recordDiagnosticEvent(dir, eventAt(i))).not.toBeNull();
         }
         const p1 = queryDiagnosticEvents(dir, { limit: 25 });
         expect(p1.totalRetained).toBe(DIAGNOSTICS_MAX_ENTRIES);

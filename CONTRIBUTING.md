@@ -40,6 +40,28 @@ Release validation 成功证据，不能复用旧仓证据。
 
 下文带日期／版本的旧候选与历史验证记录不代表当前交付清单或发布授权。
 
+### 核心 CLI rc.25 候选
+
+候选基于 main `38b91c4ab7cd7eafae5e4e2412a833fc98e73fb1`，逐包顺序为：
+
+1. `@ipab/ipfs-store@0.1.0-rc.10`：容量与缓存修复。
+2. `@ipab/bundle@0.1.0-rc.15`：预览快照与 SVG 支持。
+3. `@ipab/bundle-builder@0.1.0-rc.15`：CAR 与预览构建。
+4. `@ipab/cli@0.1.0-rc.25`：Session 身份、便签、嵌入与预览，以及拆仓交付。
+
+CLI 静态依赖 Bundle 新增的快照导出，不能只发 CLI 并复用 Bundle rc.14。
+内部运行期依赖继续使用 `workspace:*`，打包时解析为上述准确候选版本；
+catalog 与锁文件中的已发布 SDK 传递依赖保留原版本，不替换为尚未发布的候选。
+四个内置 App 模板的 CLI 默认构建版本同步到 rc.25，SDK 版本不变。
+Hub、Hub Protocol 与迁仓后的 App SDK 复用已发布 rc.1，不发布新 SDK，
+不包含独立进行、尚未合入的 protocol 提取。
+
+这只是准备记录，不代表已发布或授权发布。候选必须通过原有四项 90%
+覆盖率、完整 Release validation 与安装 smoke；合并后须重新取得准确 main
+SHA 的 main-push CI 与完整三环境 Release validation（九个矩阵项和聚合检查）
+成功证据。只有用户明确授权准确版本与冻结 main SHA 后，才可逐包推发布标签，
+通过 Trusted Publishing 发布；每个上游候选须先在 registry 可用再发布下游。
+
 ### CLI rc.24 与 SDK RC 候选（迁仓前历史记录）
 
 本轮候选在 `release/rc24` 分支整合 main 提交

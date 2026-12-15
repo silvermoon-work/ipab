@@ -21,6 +21,10 @@ import { z } from "zod";
 import { MAX_OPEN_DESCRIPTOR_LINE_BYTES } from "../src/cli-daemon.js";
 import { HostError } from "../src/host-error.js";
 import {
+  EmbedSessionError,
+  type EmbedSessionTargetSpec,
+} from "../src/daemon-embed-session.js";
+import {
   DEFAULT_MAX_MANAGED_SESSIONS,
   defaultCreateDownstreamClient,
   defaultIsProcessAlive,
@@ -214,6 +218,110 @@ describe("owned legacy App startup failures", { tags: ["unit"] }, () => {
 });
 
 describe("session registry utility helpers", { tags: ["unit"] }, () => {
+  it("preserves embed binding errors and explicit App resolution without hiding unrelated failures", async () => {
+    const stateDir = await makeTempDir("embed-binding-errors");
+    const spec: EmbedSessionTargetSpec = {
+      kind: "target",
+      target: FAKE_BUNDLE_CID,
+      swarm: null,
+      appCid: null,
+      newSession: false,
+      viewUri: null,
+      readOnly: false,
+    };
+    await expect(
+      new SessionRegistry({ stateDir }).resolveOpenTargetForEmbed(spec),
+    ).rejects.toMatchObject({ code: "DAEMON_UNAVAILABLE" });
+
+    const runHost: SessionRunHost = new FakeSessionRunHost();
+    const resolveTarget = vi.fn((value: string) => Promise.resolve(value));
+    const registry = new SessionRegistry({ stateDir, runHost, resolveTarget });
+    await expect(registry.resolveOpenTargetForEmbed(spec)).resolves.toBeNull();
+    const resolveOpenTarget =
+      vi.fn<NonNullable<SessionRunHost["resolveOpenTarget"]>>();
+    runHost.resolveOpenTarget = resolveOpenTarget;
+    const resolved = {
+      reuseKey: "embed-target",
+      kind: "cid" as const,
+      targetLabel: spec.target,
+      normalizedTarget: spec.target,
+      bundleCid: spec.target,
+      appCid: FAKE_APP_CID,
+      swarmUrl: null,
+      openTarget: null,
+    };
+    for (const inputSchema of [undefined, FAKE_BUNDLE_CID]) {
+      resolveOpenTarget.mockResolvedValueOnce({
+        ...resolved,
+        appCid: "",
+        ...(inputSchema !== undefined ? { inputSchema } : {}),
+      });
+      await expect(
+        registry.resolveOpenTargetForEmbed(spec),
+      ).rejects.toMatchObject({
+        code: "EMBED_NO_APP_BOUND",
+        details: {
+          target: spec.target,
+          ...(inputSchema !== undefined ? { schemaCid: inputSchema } : {}),
+        },
+      });
+    }
+    for (const { failure, schemaCid } of [
+      {
+        failure: new HostError("Missing binding", 1, "NO_ASSOCIATION", "open", {
+          schemaCid: FAKE_BUNDLE_CID,
+        }),
+        schemaCid: FAKE_BUNDLE_CID,
+      },
+      {
+        failure: new HostError(
+          `Schema ${FAKE_BUNDLE_CID} has no App`,
+          1,
+          "EMBED_NO_APP_BOUND",
+        ),
+        schemaCid: FAKE_BUNDLE_CID,
+      },
+      { failure: new HostError("Missing binding", 1, "NO_ASSOCIATION") },
+    ]) {
+      resolveOpenTarget.mockRejectedValueOnce(failure);
+      await expect(
+        registry.resolveOpenTargetForEmbed(spec),
+      ).rejects.toMatchObject({
+        code: "EMBED_NO_APP_BOUND",
+        details: {
+          target: spec.target,
+          ...(schemaCid !== undefined ? { schemaCid } : {}),
+        },
+      });
+    }
+    for (const failure of [
+      new EmbedSessionError("EMBED_FORBIDDEN", "Embedding denied"),
+      new HostError("Store unavailable", 1, "CONTENT_UNAVAILABLE"),
+      new Error("Store read failed"),
+    ]) {
+      resolveOpenTarget.mockRejectedValueOnce(failure);
+      await expect(registry.resolveOpenTargetForEmbed(spec)).rejects.toBe(
+        failure,
+      );
+    }
+    for (const appCid of ["builtin://console", FAKE_APP_CID]) {
+      resolveOpenTarget.mockResolvedValueOnce(resolved);
+      await expect(
+        registry.resolveOpenTargetForEmbed({
+          ...spec,
+          swarm: "local",
+          appCid,
+        }),
+      ).resolves.toEqual(resolved);
+      expect(resolveOpenTarget).toHaveBeenLastCalledWith({
+        target: spec.target,
+        swarm: "local",
+        appCid,
+      });
+    }
+    expect(resolveTarget).not.toHaveBeenCalledWith("builtin://console");
+  });
+
   it("defaultIsProcessAlive handles invalid PIDs, alive/dead PIDs, and EPERM", () => {
     expect(defaultIsProcessAlive(0)).toBe(false);
     expect(defaultIsProcessAlive(-10)).toBe(false);

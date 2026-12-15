@@ -1902,6 +1902,105 @@ describe("daemon HTTP loopback API and client", { tags: ["unit"] }, () => {
     expect(root.cid).toBe(directStat.cid);
   });
 
+  it("preserves typed shutdown acknowledgements across HTTP without forwarding malformed metadata", async () => {
+    const { client } = await mountDaemon();
+    const heartbeat = vi
+      .spyOn(service!.sessionRegistry, "heartbeatCliSession")
+      .mockResolvedValue({
+        ok: true,
+        status: "active",
+        closeRequest: null,
+      });
+    const rejected = {
+      requestId: "shutdown-http",
+      decision: "rejected",
+      reason: "Unsaved changes",
+      code: "UNSAVED",
+    };
+    const unhandled = {
+      requestId: "shutdown-http",
+      decision: "unhandled",
+    };
+    const accepted = {
+      requestId: "shutdown-http",
+      decision: "accepted",
+    };
+    try {
+      for (const { wire, expected } of [
+        { wire: rejected, expected: rejected },
+        { wire: unhandled, expected: unhandled },
+        {
+          wire: { ...accepted, reason: 42, code: false },
+          expected: accepted,
+        },
+        {
+          wire: { ...accepted, decision: "invalid" },
+          expected: undefined,
+        },
+        {
+          wire: { ...accepted, requestId: "" },
+          expected: undefined,
+        },
+        { wire: [], expected: undefined },
+        { wire: null, expected: undefined },
+      ]) {
+        await client.request("POST", "/v1/sessions/cli-source/heartbeat", {
+          shutdownAck: wire,
+        });
+        expect(heartbeat).toHaveBeenLastCalledWith(
+          "cli-source",
+          expected ? { shutdownAck: expected } : {},
+        );
+      }
+    } finally {
+      heartbeat.mockRestore();
+    }
+  });
+
+  it.each([
+    {
+      params: { exitCode: null, signal: "SIGINT", cancelled: false },
+      status: "interrupted",
+    },
+    {
+      params: { exitCode: 0, signal: null, cancelled: false },
+      status: "finished",
+    },
+  ])(
+    "preserves nullable native exit metadata across HTTP for $status sessions",
+    async ({ params, status }) => {
+      const { client } = await mountDaemon();
+      const registry = service!.sessionRegistry;
+      const appCid = await makeAppBundle(store!, "");
+      const registered = await client.sessions.register({
+        mode: "exec",
+        runId: "native-exit-http",
+        appCid,
+        pid: process.pid,
+        readOnly: true,
+      });
+      const unregister = vi.spyOn(registry, "unregisterCliSession");
+      try {
+        const closed = await client.sessions.unregister(
+          registered.sessionId,
+          params,
+        );
+        expect(unregister).toHaveBeenCalledExactlyOnceWith(
+          registered.sessionId,
+          params,
+        );
+        expect(closed).toMatchObject({
+          sessionId: registered.sessionId,
+          status,
+          reason: { signal: params.signal },
+        });
+      } finally {
+        unregister.mockRestore();
+        await registry.unregisterCliSession(registered.sessionId, params);
+      }
+    },
+  );
+
   it("preserves session options and checkpoints through the HTTP boundary without starting another run", async () => {
     const { client } = await mountDaemon();
     const registry = service!.sessionRegistry;

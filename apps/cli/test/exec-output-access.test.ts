@@ -439,7 +439,8 @@ describe("Idea 202612100543e9be: exec output access, fs cat, direct ipfs://, and
     expect(JSON.parse(listJson.out)).toMatchObject({
       sessions: [
         expect.objectContaining({
-          sessionId: run.id,
+          runId: run.id,
+          outputCid: run.outputCid,
           outputPath,
         }),
       ],

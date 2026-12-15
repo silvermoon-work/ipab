@@ -3312,6 +3312,107 @@ describe(
       }
     });
 
+    it.each([
+      {
+        reachability: "unknown",
+        trust: "unknown",
+        read: "unknown",
+        availability: "unobserved",
+      },
+      {
+        reachability: "unknown",
+        trust: "ok",
+        read: "unknown",
+        availability: "error",
+      },
+      {
+        reachability: "unknown",
+        trust: "unknown",
+        read: "ok",
+        availability: "error",
+      },
+      {
+        reachability: "ok",
+        trust: "unknown",
+        read: "unknown",
+        availability: "error",
+      },
+      {
+        reachability: "ok",
+        trust: "ok",
+        read: "unknown",
+        availability: "error",
+      },
+    ] as const)(
+      "does not advertise partial Hub health as available ($reachability/$trust/$read)",
+      async ({ reachability, trust, read, availability }) => {
+        const cCid = await fakeCid("console-partial-health");
+        const grant = createConsoleGrant({
+          runId: "run-console-1",
+          appCid: cCid,
+          currentBuiltinConsoleCid: cCid,
+          generation: "gen-1",
+        })!;
+        const nowMs = Date.parse("2026-12-13T10:00:00.000Z");
+        const url = "https://partial.example.invalid";
+        const owner = "ed25519:owner-partial";
+        const swarmId = "swarm-partial";
+        const key = `${url}\n${owner}`;
+        const { host } = makeMockHost(
+          {
+            listHubSwarms: () =>
+              Promise.resolve([
+                {
+                  alias: "partial",
+                  url,
+                  owner,
+                  swarmId,
+                  knownAuthorityEpoch: 1,
+                },
+              ]),
+            listHubHealth: () =>
+              new Map([
+                [
+                  key,
+                  {
+                    key,
+                    url,
+                    owner,
+                    swarmId,
+                    observedAt: new Date(nowMs - 5_000).toISOString(),
+                    reachability,
+                    trust,
+                    read,
+                    write: "unknown",
+                    lastSeq: null,
+                    lastHeadCid: null,
+                    lastSuccessAt: null,
+                    lastFailureAt: null,
+                    errorCode: null,
+                    errorMessage: null,
+                  },
+                ],
+              ]),
+          },
+          { nowRef: { value: nowMs } },
+        );
+        const result = (await host.query(
+          grant,
+          { kind: "swarms" },
+          new AbortController().signal,
+        )) as SwarmsResponse;
+        expect(
+          result.items.find((item) => item.transport === "hub"),
+        ).toMatchObject({
+          displayName: "partial",
+          availability,
+          reachability,
+          trust,
+          read,
+        });
+      },
+    );
+
     it("resolves CLI default Swarm across all 4 states and reads raw defaultAlias from hub-swarms.json (TC-02)", async () => {
       // 1. Test readRawDefaultHubSwarmAlias on disk
       const dir = await mkdtemp(join(tmpdir(), "ipab-hub-raw-"));

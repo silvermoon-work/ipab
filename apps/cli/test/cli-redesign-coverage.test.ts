@@ -2094,6 +2094,38 @@ describe(
           expect(closeRes.out.trim()).toBe(`Closed session ${sid}.`);
           expect(closeRes.out).not.toContain("saved:");
 
+          const shutdown = vi
+            .spyOn(harness.service.sessionRegistry, "requestGracefulShutdown")
+            .mockResolvedValueOnce({
+              sessionId: sid,
+              status: "finished",
+              saved: false,
+              outputCid: FAKE_BUNDLE_CID,
+              negotiation: {
+                outcome: "exited_gracefully",
+                decision: "accepted",
+                appReason: "Final state flushed",
+                appCode: "FINALIZED",
+                timeoutPhase: null,
+                usedLegacyFallback: false,
+                exitCode: 0,
+                signal: null,
+              },
+            });
+          try {
+            const closedWithOutput = await cli(harness.stateDir, [
+              "session",
+              "close",
+              sid,
+            ]);
+            expect(closedWithOutput.code, closedWithOutput.err).toBe(0);
+            expect(closedWithOutput.out.trim()).toBe(
+              `Closed session ${sid} (outputCid: ${FAKE_BUNDLE_CID}) — Final state flushed.`,
+            );
+          } finally {
+            shutdown.mockRestore();
+          }
+
           const killAgain = await cli(harness.stateDir, [
             "session",
             "kill",

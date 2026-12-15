@@ -5048,7 +5048,7 @@ describe(
         result.items.find((item) => item.key === "run:run-recovered"),
       ).toMatchObject({ startedAt: null, sessionReason: reason });
       expect(
-        result.items.find((item) => item.key === "history:run-history"),
+        result.items.find((item) => item.key === "run:run-history"),
       ).toMatchObject({
         startedAt: null,
         endedAt: null,

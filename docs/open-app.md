@@ -343,7 +343,11 @@ When opened from the CLI (`ipab open <target>`, `ipab exec <app>`,
 `ipab exec builtin://swarm-explorer`, `ipab exec builtin://console`), both
 `ipab open` and `ipab exec` delegate to the IPAB Daemon and **return immediately
 (exit code 0)** once the managed Session is ready (printing `sessionId`,
-`webUrl`, `reused`, etc. and opening the browser unless `--no-open`). Pass
+`webUrl`, `reused`, etc. and opening the browser unless `--no-open`). New
+managed Sessions directly reuse their Run UUID (`sessionId === runId`, with no
+separate `sN` numbering); legacy `sN` IDs from migrated state remain resolvable
+for backwards compatibility only, and `GET /ui/sessions/:legacyId` returns a
+`302` redirect to `/ui/sessions/<canonicalUuid>` after token validation. Pass
 `--wait` to block until the managed Session closes and return its exit status
 and `outputCid` (Ctrl+C during `--wait` only detaches the CLI without
 terminating the shared Session). The Daemon serves a local loopback **Standalone
@@ -356,9 +360,16 @@ for **Save & Close**, **Discard & Close**, or **Cancel**. The App's `ui://` View
 runs inside a sandboxed `<iframe sandbox="allow-scripts" srcdoc="...">`
 communicating over postMessage, same-origin `/ui/sessions/<sessionId>/rpc`, and
 same-origin SSE `/ui/sessions/<sessionId>/events`, which connect directly to the
-Session's `ipab.mcp` channel and `SessionRegistry` event stream. No remote
-identity/authentication system is implied; local clients share the user's trust
-boundary. IPAB Node Apps are **not a sandbox**: only run trusted Apps.
+Session's `ipab.mcp` channel and `SessionRegistry` event stream. The Daemon HTTP
+API also exposes `GET /v1/sessions/:id/note`, `PUT /v1/sessions/:id/note`
+(requiring `expectedNoteVersion`, returning `409 NOTE_VERSION_CONFLICT` on
+concurrent edit mismatch), and `GET /v1/sessions/:id/note/history` to maintain
+SQLite-persisted (`state.sqlite`) free-text handoff notes across the full
+Session/Run lifecycle—including ended historical records—without affecting
+runtime state, idle reclamation, reuse matching, or close/unsaved-data guards.
+No remote identity/authentication system is implied; local clients share the
+user's trust boundary. IPAB Node Apps are **not a sandbox**: only run trusted
+Apps.
 
 ## MCP Apps and `ipab mcp` stdio bridge
 
@@ -388,13 +399,22 @@ For chat hosts that expect a fixed stdio MCP server (such as VS Code
 - Proxies to the authenticated loopback Daemon `/mcp` endpoint, discovering its
   port and token locally without embedding credentials in host configuration.
 - Uses static `session_open`, `session_exec`, `session_list`, `session_inspect`,
-  `session_call`, `session_view` and `session_close` tools rather than
-  dynamically prefixed App tools. `session_close({ sessionId })` performs a
-  unified graceful close submitting `confirmedCid` (or `inputCid`), never
-  committing unsaved dirty drafts. Disconnecting a host detaches its Sessions
-  without saving or stopping their Apps.
-- Launches the built-in interactive System Console (runs, sessions, connections,
-  storage, diagnostics, and local Hot Exit drafts) via
+  `session_note_set`, `session_note_history`, `session_call`, `session_view` and
+  `session_close` tools rather than dynamically prefixed App tools. Session IDs
+  directly reuse the canonical Run UUID (`sessionId === runId`; legacy `sN` IDs
+  are resolved for compatibility only). `session_list` and `session_inspect`
+  include `{ note, noteUpdatedAt, noteVersion }`; `session_note_set` updates or
+  clears (`note: null`) a retained Session or archived Run note with optimistic
+  locking (`expectedNoteVersion` / `NOTE_VERSION_CONFLICT`), and
+  `session_note_history` queries its append-only SQLite change history—strictly
+  decoupled from runtime state, idle timers, and close guards.
+  `session_close({ sessionId })` performs a unified graceful close submitting
+  `confirmedCid` (or `inputCid`), never committing unsaved dirty drafts.
+  Disconnecting a host detaches its Sessions without saving or stopping their
+  Apps.
+- Launches the built-in interactive System Console (runs, sessions, editable
+  session notes & change history, connections, storage, diagnostics, and local
+  Hot Exit drafts) via
   `session_exec({ app: "builtin://console", openBrowser: false })` inside the
   embedded MCP Apps UI (`daemon_status` returns read-only status data only).
 - Presents App views through `ui://ipab/session-host`. The Shell forwards UI

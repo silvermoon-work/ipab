@@ -7,7 +7,7 @@ CLI 采用四层 OS 心智模型，共 15 个顶层入口，所有命令组均�
 - **Layer
   1（共享文件系统）**：`fs`（`ls`、`stat`、`cat`、`get`、`search`、`set`、`publish`、`rm`）
 - **Layer
-  2（进程、应用与会话）**：`open`、`exec`、`session`（`list`、`show`、`view`、`call`、`close`、`kill`、`rm`）、`mcp`
+  2（进程、应用与会话）**：`open`、`exec`、`session`（`list`、`show`、`note`、`view`、`call`、`close`、`kill`、`rm`）、`mcp`
 - **Layer
   3（共享域）**：`swarm`（`list`、`use`、`join`、`connect`、`rm`、`status`、`sync`、`member list|set|rm`、`request list|approve|reject`、`authority update`）
 - **Layer
@@ -237,16 +237,20 @@ ipab exec builtin://console
 ipab exec --no-open --wait ./dist/app.car --help
 ipab exec ipab://work/apps/reader CONTENT_CID
 
-# 管理由 open / exec 启动的 Daemon 托管会话
+# 管理由 open / exec 启动的 Daemon 托管会话（sessionId === runId，统一使用规范 UUID）
 ipab session list
 ipab session list --all --limit 20
-ipab session show s1 --json
-ipab session view s1
-ipab session call s1 list_items --args '{"limit":10}'
-ipab session close s1 --save
-ipab session close s1 --publish ipab://local/docs/updated
-ipab session kill s1
-ipab session rm s1 --delete-output --yes
+ipab session show <session-id> --json
+ipab session note <session-id>
+ipab session note <session-id> "排查结论：已确认输出可交接"
+ipab session note <session-id> --clear --expect-version 2
+ipab session note <session-id> --history --limit 20 --order desc
+ipab session view <session-id>
+ipab session call <session-id> list_items --args '{"limit":10}'
+ipab session close <session-id> --save
+ipab session close <session-id> --publish ipab://local/docs/updated
+ipab session kill <session-id>
+ipab session rm <session-id> --delete-output --yes
 ```
 
 - `open` 与 `exec` 默认由本机 Daemon 托管后台 Session 并在浏览器打开 UI（默认
@@ -254,6 +258,9 @@ ipab session rm s1 --delete-output --yes
   传 `--no-open` 禁用自动弹浏览器，传 `--wait`
   等待退出，Ctrl-C 仅分离不杀进程，传 `--log`
   记录日志）。`exec` 在 `APP` 之后的所有参数原样透传给 App（无需 `--`）。
+- 新建 Session 直接沿用所属 Run 的规范 UUID（`sessionId === runId`），不再分配新的
+  `sN` 编号；旧迁移记录的 `sN` 仅保留只读兼容查找（且浏览器访问
+  `/ui/sessions/:legacyId` 会 `302` 重定向至 `/ui/sessions/<canonicalUuid>`）。
 - 产出自动挂载到 `ipab://local/runs/<YYYY-MM-DD>/<runId>/output`，可用
   `session show`
   查看挂载路径，并用 `fs ls` / `fs stat` / `fs cat` / `fs get` 读取或导出。
@@ -261,17 +268,30 @@ ipab session rm s1 --delete-output --yes
   v2 状态：`starting`、`active`、
   `detached`、`disconnected`、`closing`、`finished`、`interrupted`、`crashed`）：
   - `session list` 默认列出活跃及未清理的非终态/中断/崩溃会话，`--all`
-    包含已归档 `finished` 会话；
-  - `session show` 查看活跃态视图/工具 Schema 或终态退出码/耗时/日志/输出挂载；
+    包含已归档 `finished` 会话；表格含 `NOTE` 列（`--json` 含
+    `note`、`noteUpdatedAt`、`noteVersion`）；
+  - `session show`
+    查看活跃态视图/工具 Schema 或终态退出码/耗时/日志/输出挂载，并独立展示当前便签
+    `note`、`noteUpdatedAt` 与 `noteVersion`；
+  - `session note SESSION_ID [NOTE_TEXT] [--clear] [--expect-version N]` 与
+    `session note SESSION_ID --history [--limit N] [--order asc|desc] [--before-seq SEQ | --after-seq SEQ]`
+    读取、更新、清空或查看便签变更历史；只要 Session /
+    Run 记录仍被保留（含已结束历史记录）即可随时维护，采用乐观锁（`expectedNoteVersion`
+    / `409 NOTE_VERSION_CONFLICT`），数据原子持久化在本地
+    `state.sqlite`，且绝不影响运行状态、结束时间、闲置计时或关闭保护；
   - `session view` 重新打开或获取会话 UI URL；
   - `session call` 调用活跃会话暴露的领域工具（`--args JSON` 或
     `--args-file PATH`）；
   - `session close` 优雅关闭会话（可编辑会话显式传 `--save`、`--discard` 或
     `--publish TARGET`）；
   - `session kill` 跨平台强杀卡死进程树（不保存，归因为 `interrupted`）；
-  - `session rm` 清理已结束/中断/崩溃记录，传入 `--delete-output`
+  - `session rm` 清理已结束/中断/崩溃记录（同步清理关联便签与历史），传入
+    `--delete-output`
     连带卸载输出挂载（非 TTY 需 `--yes`）。
-- `ipab mcp` 启动 stdio → Daemon Streamable HTTP MCP 代理。
+- `ipab mcp` 启动 stdio → Daemon Streamable HTTP MCP 代理；Daemon HTTP 额外提供
+  `GET/PUT /v1/sessions/:id/note` 与
+  `GET /v1/sessions/:id/note/history`，MCP 静态暴露
+  `session_note_set` 与 `session_note_history` 工具。
 
 ## 类型绑定、模板与 Skill
 

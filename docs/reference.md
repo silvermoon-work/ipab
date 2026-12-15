@@ -12,7 +12,7 @@ IPAB CLI 将所有能力收敛为
 | 层级                                     | 顶层入口                                                                                   | 叶子命令                                                                                                                                                                                                                                        |
 | :--------------------------------------- | :----------------------------------------------------------------------------------------- | :---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | **L1 共享文件系统**                      | `fs`                                                                                       | `ls`、`stat`、`cat`、`get`、`search`、`set`、`publish`、`rm`                                                                                                                                                                                    |
-| **L2 进程与会话**                        | `open`、`exec`、`session`、`mcp`                                                           | `session list\|show\|view\|call\|close\|kill\|rm`                                                                                                                                                                                               |
+| **L2 进程与会话**                        | `open`、`exec`、`session`、`mcp`                                                           | `session list\|show\|note\|view\|call\|close\|kill\|rm`                                                                                                                                                                                         |
 | **L3 共享域**                            | `swarm`                                                                                    | `list`、`use`、`join`、`connect`、`rm`、`status`、`sync`、`member list\|set\|rm`、`request list\|approve\|reject`、`authority update`                                                                                                           |
 | **L4 绑定、模板、Skill、打包与本机运维** | `binding`、`template`、`skill`、`bundle`、`store`、`profile`、`config`、`doctor`、`daemon` | `binding list\|resolve\|set\|rm`、`template list\|show\|set\|rm\|render`、`skill list\|show\|set\|rm\|sync`、`bundle build\|assemble\|inspect\|import`、`store usage\|gc`、`config get\|set\|reset`、`daemon start\|stop\|restart\|run\|status` |
 
@@ -875,11 +875,18 @@ ipab daemon run      # 前台运行（不支持 --json）
 
 `ipab session` 统一管理活跃运行态会话与已归档历史记录（对齐 SessionStatus v2
 8 状态模型：`starting`、`active`、`detached`、`disconnected`、`closing`、`finished`、
-`interrupted`、`crashed`）：
+`interrupted`、`crashed`）。新建 Session 直接沿用所属 Run 的规范 UUID
+（`sessionId === runId`），不再分配新的 `sN` 编号；运行期、历史视图、CLI、
+Daemon HTTP、MCP、系统控制台与浏览器链接全程共享同一 UUID。已迁移的旧 `sN`
+编号仅保留用于向后兼容查找（返回值统一规范化为 UUID），访问旧浏览器链接
+`GET /ui/sessions/:legacyId` 会校验 token 后返回 `302` 重定向至
+`/ui/sessions/<canonicalUuid>`。
 
 ```sh
 ipab session list [--all] [--status STATUS] [--app APP] [--since RFC3339] [--until RFC3339] [--limit N] [--before ID]
 ipab session show SESSION_ID
+ipab session note SESSION_ID [NOTE_TEXT] [--clear] [--expect-version N]
+ipab session note SESSION_ID --history [--limit N] [--order asc|desc] [--before-seq SEQ | --after-seq SEQ]
 ipab session view SESSION_ID [--view-uri URI] [--open | --no-open]
 ipab session call SESSION_ID TOOL [--args JSON | --args-file PATH]
 ipab session close SESSION_ID [--save | --discard] [--publish TARGET]
@@ -888,10 +895,23 @@ ipab session rm (SESSION_ID... | FILTERS) [--delete-output] [--yes]
 ```
 
 - `session list` 默认列出非终态及未清理的 `disconnected`/`interrupted`/`crashed`
-  会话；
-  传 `--all` 包含已归档 `finished` 历史记录。
+  会话；传 `--all` 包含已归档 `finished` 历史记录。表格包含 `NOTE`
+  摘要列（无便签显示 `-`），`--json` 均附带 `note`、`noteUpdatedAt` 与
+  `noteVersion`。
 - `session show`
-  展示活跃会话的状态、views 与工具 Schema，或终态会话的退出码、耗时、日志路径与输出挂载。
+  展示活跃会话的状态、views 与工具 Schema，或终态会话的退出码、耗时、日志路径与输出挂载，并在独立区域展示当前便签
+  `note`、`noteUpdatedAt` 与 `noteVersion`（与 `status`、`endedAt`
+  及运行产物清晰区分）。
+- `session note` 读取、更新、清空或查看会话便签的只追加变更历史：
+  - 不传 `NOTE_TEXT` / `--clear` / `--history`
+    时读取当前便签、更新时间与版本号；
+  - 传入 `NOTE_TEXT` 更新便签，或传 `--clear` 清空（置为 `null`）；支持
+    `--expect-version N`
+    显式乐观锁（未传时 CLI 先读取当前版本再提交 CAS，防并发静默覆盖）；
+  - 传入 `--history` 查看按确定序号 `seq` 排序的变更事件（支持
+    `--limit N` 1..200 默认 50、`--order asc|desc` 默认
+    `desc`、`--before-seq SEQ`
+    与 `--after-seq SEQ` 游标分页）。
 - `session view` 打开或获取活跃会话的浏览器 UI URL（默认 `--open`，传
   `--no-open` 仅输出 URL）。
 - `session call` 调用活跃会话暴露的领域工具（工具返回 `isError: true` 时退出码
@@ -901,7 +921,8 @@ ipab session rm (SESSION_ID... | FILTERS) [--delete-output] [--yes]
 - `session kill` 跨平台强制终止会话进程树（不保存、不等待优雅退出，终态归因为
   `interrupted`）。
 - `session rm` 删除已结束/中断/崩溃记录（支持指定 ID 或按
-  `--app`/`--status`/`--since`/`--until` 筛选，非 TTY 需 `--yes`）。
+  `--app`/`--status`/`--since`/`--until` 筛选，非 TTY 需
+  `--yes`），并在同事务清理对应便签与变更历史。
   `exec` 与 `open` 产生的输出自动挂载到
   `ipab://local/runs/<YYYY-MM-DD>/<runId>/output`；
   `session rm` 默认保留输出挂载，显式传入 `--delete-output`
@@ -909,6 +930,36 @@ ipab session rm (SESSION_ID... | FILTERS) [--delete-output] [--yes]
 - `exec --log APP` / `open --log CONTENT`
   要求历史开启，将 stdout/stderr 分流保存至状态目录 `logs/<runId>/`，
   日志可能包含敏感信息，仅在调试时开启；参数中请勿直接传递秘密。
+
+### 会话便签契约（HTTP / MCP / Console / SQLite）
+
+- **全生命周期可编辑与严格解耦**：只要对应 Session / Run 记录仍被保留（涵盖
+  `starting`、`active`、`detached`、`disconnected`、`closing`、`finished`、
+  `interrupted`、`crashed`
+  及纯历史 Run 记录），人和 Agent 均可读取、更新或清空便签；不存在或已显式删除的记录返回
+  `404 SESSION_NOT_FOUND`
+  且绝不重建记录。修改便签不启动、不重连、不复活已结束会话，不激活
+  `detached`
+  会话，不改变运行状态、`endedAt`、闲置计时、关闭协商、未保存修改保护或复用匹配。
+- **Daemon HTTP API**：
+  - `GET /v1/sessions/:id/note`：返回
+    `{ sessionId, note, noteUpdatedAt, noteVersion }`；
+  - `PUT /v1/sessions/:id/note`：请求体
+    `{ note: string | null, expectedNoteVersion: number }`，同值幂等不追加事件；版本不匹配返回
+    `409 NOTE_VERSION_CONFLICT`（`details` 含最新便签、更新时间与版本号）；
+  - `GET /v1/sessions/:id/note/history`：支持
+    `limit`（1..200，默认 50）、`order`（`desc`|`asc`）、`beforeSeq`、`afterSeq`
+    查询参数，返回当前快照、`totalEvents`、事件列表（含
+    `seq`、`createdAt`、`previousNote`、`nextNote`）与 `nextCursorSeq`。
+- **Daemon MCP 工具**：静态暴露 `session_note_set`（入参
+  `sessionId`、`note`、必填乐观锁
+  `expectedNoteVersion`）与 `session_note_history`（入参 `sessionId`
+  及可选分页参数）；`session_list`
+  与 `session_inspect` 同步返回
+  `note`、`noteUpdatedAt`、`noteVersion`。系统控制台（`builtin://console`）亦提供一致的便签展示、编辑与历史查看入口。
+- **本地 SQLite 持久化**：当前值与只追加变更事件原子写入 Daemon 本地
+  `state.sqlite`（`session_notes` 与 `session_note_events`
+  表），重启不丢失，不因关闭或结束自动删除，随显式删除记录统一清理。
 
 ## 设计概览
 

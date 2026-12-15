@@ -138,14 +138,15 @@ ipab fs search "roadmap" --all --json
 ipab fs publish notes/readme ./NEXT.md --expect OLD_TARGET_CID --swarm work
 ipab fs set apps/reader --source ./app.car --swarm work
 
-# 绑定 Schema -> App，按内容类型打开并管理托管 Session
+# 绑定 Schema -> App，按内容类型打开并管理托管 Session（sessionId 直接沿用 Run UUID）
 ipab binding set <schema-cid> <app-cid> --swarm work
 ipab open ipab://work/notes/readme
 ipab session list
-ipab session call s1 list_items --args '{"limit":10}'
-ipab session call s1 save
-ipab session close s1
-ipab session rm s1 --delete-output --yes
+ipab session note <session-id> "排查结论：已确认草稿可交接"
+ipab session call <session-id> list_items --args '{"limit":10}'
+ipab session call <session-id> save
+ipab session close <session-id>
+ipab session rm <session-id> --delete-output --yes
 
 # 使用内置官方模板（node / web-app / mcp-app / open-app）快速创建项目
 ipab template list
@@ -164,9 +165,14 @@ ipab --swarm work profile --name "Alice (Work)"
 ```
 
 - `open` 与 `exec` 默认由 Daemon 托管后台 Session 并在浏览器打开 UI（可传
-  `--no-open`、`--wait`、`--log`）。Open App 通过显式 **`save`** 产生确认
-  Checkpoint（有可写 Swarm URI 时以 CAS 写回远端，无目标 URI 时落盘本机 Store
-  并推进 `confirmedCid`），优雅退出统一使用
+  `--no-open`、`--wait`、`--log`）。新建 Session 直接沿用所属 Run 的 UUID
+  （`sessionId === runId`，不再分配新的 `sN` 编号；历史旧 `sN` 仅保留只读兼容
+  查找与 `/ui/sessions/:legacyId` 302 跳转）。可通过 `ipab session note`（以及
+  Daemon HTTP `/v1/sessions/:id/note*`、MCP `session_note_set` /
+  `session_note_history` 与系统控制台）在全生命周期（含已结束历史记录）维护可
+  编辑交接便签，持久化在本地 SQLite 且不影响运行状态或关闭保护。Open App 通过
+  显式 **`save`** 产生确认 Checkpoint（有可写 Swarm URI 时以 CAS 写回远端，无
+  目标 URI 时落盘本机 Store 并推进 `confirmedCid`），优雅退出统一使用
   **`ipab session close`**，未确认草稿不会泄漏为最终
   `outputCid`；本地运行产出自动挂载至
   `ipab://local/runs/<YYYY-MM-DD>/<runId>/output`，也可通过 `ipab fs publish`

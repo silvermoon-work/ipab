@@ -1,16 +1,19 @@
 # Project Guidelines
 
-2026-12-15 Layer 0 ABI 后续迁仓：`packages/app-sdk` 的源码、测试与交付配置迁至
-`silvermoon-work/ipab-sdk`，SDK 仓共 5 个 npm 交付包。本核心仓只交付
-**6 包**（`@ipab/ipfs-store`、`@ipab/bundle`、`@ipab/bundle-builder`、
-`@ipab/hub-protocol`、`@ipab/hub`、`@ipab/cli`）。CLI／Daemon 通过 catalog
-消费 registry 已发布的 `@ipab/app-sdk@0.1.0-rc.1` 根入口与 `/protocol`，
-不跨仓链接源码；Layer 0 包名、导出、ABI 与零运行期依赖不变。
-ABI 修改须先在 SDK 仓验证并经授权发布新版本，核心再显式升级锁定。
-npm 后台 Trusted Publisher 待授权者在迁移合入后、首次新仓新版本发布前
-从 `silvermoon-work/ipab` 切到 `silvermoon-work/ipab-sdk`，
-workflow `publish-npm.yaml`、environment `npm`；本次不修改账户或发布。
-此条优先于下文迁仓前的交付清单与验证记录。
+2026-12-15 Protocol 契约提取：本核心仓交付 **7 包**，新增零运行期依赖
+`@ipab/app-protocol`（初始候选 `0.1.0-rc.0`），统一维护 ABI 类型、常量、
+唯一 `IpabAbiError`、IPC 帧和校验。CLI／Daemon 生产依赖协议，不依赖
+App SDK；旧 `@ipab/app-sdk@0.1.0-rc.1` 仅用于开发期兼容与真实 App 测试。
+SDK 仓仍交付 5 包，App 侧 context/legacy/extension/stream 运行时留在
+`app-sdk`，由新 SDK 版本依赖并兼容重导出协议，不复制错误类。
+普通 registry 安装须等待协议首次发布；临时 tarball 联调不等同 registry、
+冻结安装或发布门禁成功。先授权发布协议，再发布新 App SDK，按依赖需要
+升级上层包和 CLI。新协议 Trusted Publisher 需新建为
+`silvermoon-work/ipab`、`publish-npm.yaml`、`npm`；App SDK 仍归
+`silvermoon-work/ipab-sdk`。均须准确版本/main SHA 的 CI 与完整 Release
+验证和单独发布授权。本次不发布、打发布标签、改账户或合 main。
+此条取代整包迁仓阶段“CLI 生产依赖 App SDK／SDK 零依赖”的约定，
+优先于下文历史清单。
 
 2026-12-15 三层拆仓与核心仓 7 内核包收敛：核心仓 `silvermoon-work/ipab`
 收敛为 **7 个内核 npm 交付包**（`@ipab/app-sdk`、`@ipab/ipfs-store`、

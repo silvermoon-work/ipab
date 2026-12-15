@@ -377,9 +377,9 @@ importers:
 
   apps/cli:
     dependencies:
-      '@ipab/app-sdk':
-        specifier: 'catalog:'
-        version: 0.1.0-rc.1
+      '@ipab/app-protocol':
+        specifier: workspace:*
+        version: link:../../packages/app-protocol
       '@ipab/bundle':
         specifier: workspace:*
         version: link:../../packages/bundle
@@ -438,6 +438,9 @@ importers:
         specifier: 'catalog:'
         version: 4.6.7
     devDependencies:
+      '@ipab/app-sdk':
+        specifier: 'catalog:'
+        version: 0.1.0-rc.1
       '@ipab/hub':
         specifier: workspace:*
         version: link:../hub
@@ -486,6 +489,21 @@ importers:
       multiformats:
         specifier: 'catalog:'
         version: 14.0.5
+    devDependencies:
+      '@types/node':
+        specifier: 'catalog:'
+        version: 26.6.6
+      '@vitest/coverage-v8':
+        specifier: 'catalog:'
+        version: 5.1.0(vitest@5.1.0)
+      typescript:
+        specifier: 'catalog:'
+        version: 6.0.3
+      vitest:
+        specifier: 'catalog:'
+        version: 5.1.0(@types/node@26.6.6)(@vitest/coverage-v8@5.1.0)(vite@8.3.8(@types/node@26.6.6)(esbuild@0.28.2)(yaml@2.9.1))
+
+  packages/app-protocol:
     devDependencies:
       '@types/node':
         specifier: 'catalog:'

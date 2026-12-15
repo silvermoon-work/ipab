@@ -2,16 +2,15 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { EventEmitter } from "node:events";
 import type { ChildProcess } from "node:child_process";
 import { CID } from "multiformats/cid";
+import { hasShutdownNegotiation, readBoundedStream } from "@ipab/app-sdk";
 import {
-  hasShutdownNegotiation,
   IPAB_ABI_VERSION,
   IPAB_CHANNEL_DEFAULT_MAX_FRAME_BYTES,
   IPAB_SHUTDOWN_NEGOTIATION_CAPABILITY,
   IpabAbiError,
-  readBoundedStream,
   type JsonRpcMessage,
   type OutputContent,
-} from "@ipab/app-sdk";
+} from "@ipab/app-protocol";
 import {
   IPAB_CHANNEL_MAX_IN_FLIGHT,
   IPAB_CHANNEL_PRE_LISTENER_BUFFER,
@@ -21,7 +20,7 @@ import {
   type ShutdownCancelFrame,
   type ShutdownRequestFrame,
   type ShutdownResponseFrame,
-} from "@ipab/app-sdk/protocol";
+} from "@ipab/app-protocol/protocol";
 import {
   createContext,
   type Port,

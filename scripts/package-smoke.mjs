@@ -124,6 +124,7 @@ async function stopDaemonInStateDir(statePath) {
 
 const names = JSON.parse(await readFile("smoke-packages.json", "utf8"));
 assert.deepEqual([...names].sort(), [
+  "@ipab/app-protocol",
   "@ipab/bundle",
   "@ipab/bundle-builder",
   "@ipab/cli",
@@ -137,21 +138,42 @@ const cliManifest = JSON.parse(
 const cliRequire = createRequire(
   await realpath(join("node_modules", "@ipab/cli", "package.json")),
 );
-const appSdkManifestUrl = pathToFileURL(
-  cliRequire.resolve("@ipab/app-sdk/package.json"),
+assert.equal(cliManifest.dependencies["@ipab/app-sdk"], undefined);
+const protocolManifestUrl = pathToFileURL(
+  cliRequire.resolve("@ipab/app-protocol/package.json"),
 );
 assert.ok(
-  (await realpath(appSdkManifestUrl)).startsWith(
+  (await realpath(protocolManifestUrl)).startsWith(
     `${await realpath("node_modules")}${sep}`,
   ),
   "Layer 0 must resolve inside the isolated installed consumer",
 );
-const appSdkManifest = JSON.parse(await readFile(appSdkManifestUrl, "utf8"));
-assert.equal(appSdkManifest.version, cliManifest.dependencies["@ipab/app-sdk"]);
-assert.deepEqual(appSdkManifest.dependencies ?? {}, {});
+const protocolManifest = JSON.parse(
+  await readFile(protocolManifestUrl, "utf8"),
+);
+assert.equal(
+  protocolManifest.version,
+  cliManifest.dependencies["@ipab/app-protocol"],
+);
+for (const field of [
+  "dependencies",
+  "optionalDependencies",
+  "peerDependencies",
+  "bundledDependencies",
+  "bundleDependencies",
+]) {
+  assert.equal(Object.keys(protocolManifest[field] ?? {}).length, 0);
+}
+const protocolRoot = await import("@ipab/app-protocol");
+const protocolWire = await import("@ipab/app-protocol/protocol");
+assert.equal(protocolRoot.IpabAbiError, protocolWire.IpabAbiError);
+assert.throws(
+  () => protocolWire.validateChannelPayload({ invalid: 1n }),
+  protocolRoot.IpabAbiError,
+);
 for (const subpath of [".", "./protocol"]) {
   await import(
-    new URL(appSdkManifest.exports[subpath].import, appSdkManifestUrl)
+    new URL(protocolManifest.exports[subpath].import, protocolManifestUrl)
   );
 }
 for (const name of names) {

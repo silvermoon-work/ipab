@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import { mkdir, rm, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import type { ChildProcess } from "node:child_process";
-import type { KernelChannelEndpoint } from "@ipab/app-sdk/protocol";
+import type { KernelChannelEndpoint } from "@ipab/app-protocol/protocol";
 import { CID } from "multiformats/cid";
 import { sha256 } from "multiformats/hashes/sha2";
 import { afterEach, describe, expect, it, vi } from "vitest";

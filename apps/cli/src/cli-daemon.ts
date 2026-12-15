@@ -18,7 +18,7 @@ import {
   type ShutdownCancelFrame,
   type ShutdownRequestFrame,
   type ShutdownResponseFrame,
-} from "@ipab/app-sdk/protocol";
+} from "@ipab/app-protocol/protocol";
 import { parseOpenDescriptor, type OpenDescriptor } from "@ipab/bundle/open";
 import { CID } from "multiformats/cid";
 import { isBuiltinReference, parseBuiltinUri } from "./builtin-uri.js";

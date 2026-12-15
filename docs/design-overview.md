@@ -44,9 +44,12 @@ IPAB App SDK 按清晰职责分为三层与一个独立本地 Web App SDK：
 完整构建契约、模板扩展和使用方式见 [命令与应用开发参考](reference.md)、
 [Open App 协议](open-app.md) 及各 SDK README。
 
-上述 SDK 均由 `silvermoon-work/ipab-sdk` 维护。核心 CLI／Daemon 通过 registry
-消费 Layer 0 根入口和 `/protocol`；Layer 0 不反向依赖 CLI 或上层 SDK，
-本次仓库边界调整不改变 ABI 或 IPC 协议。
+上述 SDK 均由 `silvermoon-work/ipab-sdk` 维护。权威 ABI 类型、常量、
+`IpabAbiError`、IPC 帧和校验由核心仓
+[`@ipab/app-protocol`](../packages/app-protocol/README.md) 提供；
+CLI／Daemon 生产依赖该零依赖协议，SDK 依赖并在原入口兼容重导出。
+App 侧薄 runtime 仍在 SDK，协议不反向依赖 CLI 或 SDK。本次提取不改变
+ABI 或 IPC wire 格式，跨仓版本须先发布协议再升级 SDK。
 
 **Space 是 UnixFS 目录及其原始字节文件树；Bundle 是通过对应描述／profile
 验证的 Space。** 普通 Space 不需要 `.bundle.yaml` 或 Schema。

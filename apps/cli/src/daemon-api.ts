@@ -13,13 +13,13 @@ import {
   IPAB_CHANNEL_DEFAULT_MAX_FRAME_BYTES,
   IpabAbiError,
   type JsonRpcMessage,
-} from "@ipab/app-sdk";
+} from "@ipab/app-protocol";
 import {
   IPAB_CHANNEL_PRE_LISTENER_BUFFER,
   isValidChannelName,
   validateChannelPayload,
   type KernelChannelEndpoint,
-} from "@ipab/app-sdk/protocol";
+} from "@ipab/app-protocol/protocol";
 import {
   ContentError,
   IpfsStore,

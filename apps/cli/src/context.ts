@@ -16,7 +16,7 @@ import {
   type ShutdownRequest,
   type ShutdownRequestHandler,
   type VfsNode,
-} from "@ipab/app-sdk";
+} from "@ipab/app-protocol";
 import {
   IPAB_CHANNEL_MAX_IN_FLIGHT,
   IPAB_CHANNEL_PRE_LISTENER_BUFFER,
@@ -34,7 +34,7 @@ import {
   type ShutdownCancelFrame,
   type ShutdownRequestFrame,
   type ShutdownResponseFrame,
-} from "@ipab/app-sdk/protocol";
+} from "@ipab/app-protocol/protocol";
 import { IPAB_EMBED_CHANNEL_NAME } from "./daemon-embed-session.js";
 import { HostError } from "./host-error.js";
 import { CHUNK_BYTES, relativePath } from "./space-path.js";

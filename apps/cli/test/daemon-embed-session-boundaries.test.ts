@@ -10,8 +10,8 @@ import type {
   SessionBrowserSnapshot,
   SessionStateEvent,
 } from "../src/daemon-session-registry.js";
-import type { JsonRpcMessage } from "@ipab/app-sdk";
-import type { KernelChannelEndpoint } from "@ipab/app-sdk/protocol";
+import type { JsonRpcMessage } from "@ipab/app-protocol";
+import type { KernelChannelEndpoint } from "@ipab/app-protocol/protocol";
 import { HostError } from "../src/host-error.js";
 
 function deferred() {

@@ -2,19 +2,19 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { EventEmitter } from "node:events";
 import { execFile, type ChildProcess } from "node:child_process";
 import { promisify } from "node:util";
+import { hasShutdownNegotiation } from "@ipab/app-sdk";
 import {
-  hasShutdownNegotiation,
   IPAB_ABI_VERSION,
   IPAB_SHUTDOWN_NEGOTIATION_CAPABILITY,
   IPAB_SHUTDOWN_REASON_MAX_CHARS,
   IpabAbiError,
-} from "@ipab/app-sdk";
+} from "@ipab/app-protocol";
 import {
   isShutdownResponseFrame,
   type ShutdownCancelFrame,
   type ShutdownRequestFrame,
   type ShutdownResponseFrame,
-} from "@ipab/app-sdk/protocol";
+} from "@ipab/app-protocol/protocol";
 import { IpfsStore } from "@ipab/ipfs-store";
 import {
   createContext,

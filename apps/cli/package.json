@@ -49,7 +49,7 @@
     "test-coverage": "vitest run --root . --config ../../vitest.config.ts --coverage"
   },
   "dependencies": {
-    "@ipab/app-sdk": "catalog:",
+    "@ipab/app-protocol": "workspace:*",
     "@ipld/dag-cbor": "catalog:",
     "@modelcontextprotocol/sdk": "catalog:",
     "liquidjs": "catalog:",
@@ -71,6 +71,7 @@
     "zod": "catalog:"
   },
   "devDependencies": {
+    "@ipab/app-sdk": "catalog:",
     "@ipab/hub": "workspace:*",
     "@ipab/mcp-apps-sdk": "catalog:",
     "@ipab/open-sdk": "catalog:",

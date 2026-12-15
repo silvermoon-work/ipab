@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { IPAB_CHANNEL_PRE_LISTENER_BUFFER } from "@ipab/app-sdk/protocol";
+import { IPAB_CHANNEL_PRE_LISTENER_BUFFER } from "@ipab/app-protocol/protocol";
 import { mkdirSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { createServer, request as httpRequest } from "node:http";
@@ -5186,4 +5186,4 @@ describe("daemon HTTP loopback API and client", { tags: ["unit"] }, () => {
     spy.mockRestore();
   });
 });
-import type { JsonRpcMessage } from "@ipab/app-sdk";
+import type { JsonRpcMessage } from "@ipab/app-protocol";

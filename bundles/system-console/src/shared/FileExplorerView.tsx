@@ -536,8 +536,6 @@ export function FileExplorerView({
   const [embeddedBundle, setEmbeddedBundle] = useState<ConsoleFsEntry | null>(
     null,
   );
-  const [embedDirty, setEmbedDirty] = useState(false);
-  const [pendingAction, setPendingAction] = useState<(() => void) | null>(null);
   const listPaneRef = useRef<HTMLDivElement | null>(null);
 
   const focusEntryByPath = useCallback((path: string) => {
@@ -555,8 +553,6 @@ export function FileExplorerView({
 
   useEffect(() => {
     setEmbeddedBundle(null);
-    setEmbedDirty(false);
-    setPendingAction(null);
   }, [swarmCtx.selectedIdentityKey, explorer.currentPath]);
 
   const openEmbeddedBundle = useCallback(
@@ -568,70 +564,33 @@ export function FileExplorerView({
       if (!embedClient) {
         return;
       }
-      if (embeddedBundle && embeddedBundle.path === entry.path) {
-        if (explorer.selectedEntry?.path !== entry.path) {
-          explorer.selectEntry(entry);
-        }
-        return;
-      }
-      if (embeddedBundle && embedDirty) {
-        setPendingAction(() => () => {
-          if (explorer.selectedEntry?.path !== entry.path) {
-            explorer.selectEntry(entry);
-          }
-          setEmbeddedBundle(entry);
-        });
-        return;
-      }
       if (explorer.selectedEntry?.path !== entry.path) {
         explorer.selectEntry(entry);
       }
       setEmbeddedBundle(entry);
     },
-    [embedClient, embeddedBundle, embedDirty, explorer, onOpenEmbeddedBundle],
+    [embedClient, explorer, onOpenEmbeddedBundle],
   );
 
   const selectRowEntry = useCallback(
     (entry: ConsoleFsEntry): boolean => {
       if (embeddedBundle && embeddedBundle.path !== entry.path) {
-        if (embedDirty) {
-          setPendingAction(() => () => {
-            setEmbeddedBundle(null);
-            explorer.selectEntry(entry);
-            focusEntryByPath(entry.path);
-          });
-          return false;
-        }
         setEmbeddedBundle(null);
       }
       explorer.selectEntry(entry);
       return true;
     },
-    [embeddedBundle, embedDirty, explorer, focusEntryByPath],
+    [embeddedBundle, explorer],
   );
 
   const handleCloseEmbedded = useCallback(() => {
-    setEmbedDirty(false);
-    if (pendingAction) {
-      const next = pendingAction;
-      setPendingAction(null);
-      next();
-    } else {
-      setEmbeddedBundle(null);
-    }
-  }, [pendingAction]);
+    setEmbeddedBundle(null);
+  }, []);
 
   const handleCloseNarrow = useCallback(() => {
-    if (embeddedBundle && embedDirty) {
-      setPendingAction(() => () => {
-        setEmbeddedBundle(null);
-        explorer.selectEntry(null);
-      });
-      return;
-    }
     setEmbeddedBundle(null);
     explorer.selectEntry(null);
-  }, [embeddedBundle, embedDirty, explorer]);
+  }, [explorer]);
 
   const embeddedRequest = useMemo(() => {
     if (!embeddedBundle || !selectedSwarm) return null;
@@ -1132,8 +1091,6 @@ export function FileExplorerView({
           statError={explorer.statError}
           onRetryStat={explorer.retryStat}
           onEnterBundle={(path) => {
-            setPendingAction(null);
-            setEmbedDirty(false);
             setEmbeddedBundle(null);
             explorer.navigate(path);
           }}
@@ -1155,16 +1112,9 @@ export function FileExplorerView({
                   sizing: { mode: "fixed", height: 480 },
                 }}
                 {...(embedLimits ? { limits: embedLimits } : {})}
-                confirmCloseRequested={pendingAction !== null}
-                onCancelCloseConfirm={() => {
-                  setPendingAction(null);
-                }}
-                onDirtyChange={setEmbedDirty}
                 onCloseRequest={handleCloseEmbedded}
                 onBrowseInnerFiles={() => {
                   const bundlePath = embeddedBundle.path;
-                  setPendingAction(null);
-                  setEmbedDirty(false);
                   setEmbeddedBundle(null);
                   explorer.navigate(bundlePath);
                 }}

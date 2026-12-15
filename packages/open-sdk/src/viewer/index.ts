@@ -21,10 +21,16 @@ export {
   runViewer,
   type OpenEmbeddedViewsConfig,
   type OpenEmbeddedViewsOptions,
+  type OpenShutdownRequestHandler,
   type RunViewerOptions,
+  type ShutdownDecision,
+  type ShutdownRequest,
+  type ShutdownRequestReason,
 } from "../run.js";
 export type {
+  OpenSessionShutdownResult,
   OpenSessionStatus,
+  OpenShutdownNegotiationOutcome,
   ViewerBundleInfo,
   ViewerSessionMeta,
   ViewerSessionOutcome,

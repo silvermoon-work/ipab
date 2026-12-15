@@ -1,4 +1,12 @@
-import type { IpabChannel, JsonRpcMessage, VfsNode } from "@ipab/app-sdk";
+import {
+  IPAB_SHUTDOWN_NEGOTIATION_CAPABILITY,
+  type IpabChannel,
+  type IpabShutdownNegotiationExtension,
+  type JsonRpcMessage,
+  type ShutdownRequest,
+  type ShutdownRequestHandler,
+  type VfsNode,
+} from "@ipab/app-sdk";
 import { createMcpAppServer, IPAB_MCP_CHANNEL_NAME } from "@ipab/mcp-apps-sdk";
 import type * as McpAppsSdk from "@ipab/mcp-apps-sdk";
 import {
@@ -297,5 +305,142 @@ describe("Explorer server startup", { tags: ["mock"] }, () => {
       expect(process.exitCode).toBe(1);
     });
     expect(inspect.mock.calls[0]![1]!.signal!.aborted).toBe(true);
+  });
+
+  it("TC-30: registers shutdown handler, respects aborted signal, aborts in-flight reads, and closes gracefully", async () => {
+    const channel = createMockChannel();
+    openChannel.mockResolvedValueOnce(channel);
+
+    let registeredHandler: ShutdownRequestHandler | undefined;
+    const disposeShutdown = vi.fn();
+    const shutdownHost: ExplorerRuntimeContext &
+      IpabShutdownNegotiationExtension = {
+      ...host,
+      capabilities: new Set(["channels", IPAB_SHUTDOWN_NEGOTIATION_CAPABILITY]),
+      onShutdownRequest(handler) {
+        registeredHandler = handler;
+        return disposeShutdown;
+      },
+    };
+
+    const { startExplorer } = await import("../src/server/app.js");
+    const running = startExplorer(shutdownHost, cid);
+
+    await vi.waitFor(() => {
+      expect(registeredHandler).toBeDefined();
+      expect(createMcpAppServer).toHaveBeenCalled();
+    });
+
+    const [definition] = vi.mocked(createMcpAppServer).mock.lastCall!;
+    const explorerAction = definition.tools.find(
+      (item) => item.name === "explorer_action",
+    )!;
+
+    let pendingSignal: AbortSignal | undefined;
+    shutdownHost.explorerRead = async (_request, options) => {
+      pendingSignal = options?.signal;
+      return new Promise((_resolve, reject) => {
+        options?.signal?.addEventListener(
+          "abort",
+          () => {
+            reject(new Error("Explorer shutting down"));
+          },
+          { once: true },
+        );
+      });
+    };
+
+    const pending = explorerAction.handler(
+      {
+        method: "hub",
+        input: JSON.stringify({ operation: "sources" }),
+        requestId: "in-flight-read",
+      },
+      { signal: new AbortController().signal },
+    );
+    const pendingRejected = expect(pending).rejects.toThrow("shutting down");
+
+    await vi.waitFor(() => {
+      expect(pendingSignal).toBeDefined();
+    });
+
+    // If request.signal is aborted before finalize(), teardown must be skipped.
+    const cancelledController = new AbortController();
+    const cancelledRequest: ShutdownRequest = {
+      requestId: "req-cancelled",
+      reason: "user_close",
+      graceMs: 5_000,
+      requestedAt: new Date().toISOString(),
+      signal: cancelledController.signal,
+    };
+    const cancelledDecision = await registeredHandler!(cancelledRequest);
+    expect(cancelledDecision).toMatchObject({
+      accepted: true,
+      code: "CLEAN_CLOSE",
+    });
+    if (!cancelledDecision || !cancelledDecision.accepted) {
+      throw new Error("Expected accepted shutdown decision");
+    }
+    cancelledController.abort(new Error("cancelled"));
+    await cancelledDecision.finalize?.();
+    expect(pendingSignal?.aborted).toBe(false);
+    expect(channel.closed).toBe(false);
+    expect(disposeShutdown).not.toHaveBeenCalled();
+
+    // Normal Phase B finalize() aborts in-flight requests and closes server & channel cleanly.
+    const activeController = new AbortController();
+    const activeRequest: ShutdownRequest = {
+      requestId: "req-close",
+      reason: "user_close",
+      graceMs: 5_000,
+      requestedAt: new Date().toISOString(),
+      signal: activeController.signal,
+    };
+    const decision = await registeredHandler!(activeRequest);
+    expect(decision).toMatchObject({
+      accepted: true,
+      code: "CLEAN_CLOSE",
+    });
+    if (!decision || !decision.accepted) {
+      throw new Error("Expected accepted shutdown decision");
+    }
+    await decision.finalize?.();
+
+    await pendingRejected;
+    await running;
+
+    expect(pendingSignal?.aborted).toBe(true);
+    expect(channel.closed).toBe(true);
+    expect(disposeShutdown).toHaveBeenCalledTimes(1);
+  });
+
+  it("unregisters shutdown handler cleanly on normal channel close", async () => {
+    const channel = createMockChannel();
+    openChannel.mockResolvedValueOnce(channel);
+
+    let registeredHandler: ShutdownRequestHandler | undefined;
+    const disposeShutdown = vi.fn();
+    const shutdownHost: ExplorerRuntimeContext &
+      IpabShutdownNegotiationExtension = {
+      ...host,
+      capabilities: new Set(["channels", IPAB_SHUTDOWN_NEGOTIATION_CAPABILITY]),
+      onShutdownRequest(handler) {
+        registeredHandler = handler;
+        return disposeShutdown;
+      },
+    };
+
+    const { startExplorer } = await import("../src/server/app.js");
+    const running = startExplorer(shutdownHost, cid);
+
+    await vi.waitFor(() => {
+      expect(registeredHandler).toBeDefined();
+    });
+    expect(disposeShutdown).not.toHaveBeenCalled();
+
+    channel.triggerClose("normal-close");
+    await running;
+
+    expect(disposeShutdown).toHaveBeenCalledTimes(1);
   });
 });

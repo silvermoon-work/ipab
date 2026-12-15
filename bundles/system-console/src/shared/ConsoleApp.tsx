@@ -2,7 +2,8 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { RefreshCw, X } from "lucide-react";
 import type { EmbedLimitsConfig, EmbedTheme } from "@ipab/mcp-apps-sdk/view";
 import {
-  isGlobalConsoleTab,
+  isSystemSettingsSection,
+  normalizeConsoleTab,
   shortCid,
   toEmbedClient,
   type CloseOperationResponse,
@@ -11,16 +12,19 @@ import {
   type ConsoleClientPort,
   type ConsoleCloseAction,
   type ConsoleFsEntry,
-  type ConsoleTab,
   type DiagnosticsResponse,
   type InitialConsoleBootstrap,
   type LogPageResponse,
+  type NormalizedConsoleTab,
   type OverviewResponse,
+  type PrimaryWorkspace,
+  type ProfileLoadState,
   type RunEntry,
   type RunScope,
   type RunsResponse,
   type SessionDetailResponse,
   type StorageResponse,
+  type SystemSettingsSection,
 } from "./model.js";
 import { SwarmSelectionProvider, useSelectedSwarm } from "./swarm-context.js";
 import { TopBar } from "./TopBar.js";
@@ -56,6 +60,7 @@ export interface ConsoleAppProps {
 function closeOpBadgeTone(status: CloseOperationResponse["status"]): string {
   if (status === "completed") return "badge badge-ok";
   if (status === "failed") return "badge badge-danger";
+  if (status === "closing") return "badge badge-info";
   return "badge badge-warn";
 }
 
@@ -86,11 +91,42 @@ function ConsoleAppInner({
   const swarmCtx = useSelectedSwarm();
   const embedClient = useMemo(() => toEmbedClient(client), [client]);
   const swarmMenuTriggerRef = useRef<HTMLButtonElement | null>(null);
-  const [tab, setTab] = useState<ConsoleTab>(initial.config.defaultTab);
-  const [spotlightOpen, setSpotlightOpen] = useState(false);
-  const [profileDisplayName, setProfileDisplayName] = useState<string | null>(
-    initial.profile?.displayName ?? null,
+  const initialNormalizedTab = normalizeConsoleTab(initial.config.defaultTab);
+  const [tab, setTab] = useState<NormalizedConsoleTab>(initialNormalizedTab);
+  const [lastWorkspace, setLastWorkspace] = useState<PrimaryWorkspace>(
+    initialNormalizedTab === "runs" ? "runs" : "files",
   );
+  const [lastSystemSection, setLastSystemSection] =
+    useState<SystemSettingsSection>(
+      isSystemSettingsSection(initialNormalizedTab)
+        ? initialNormalizedTab
+        : "connections",
+    );
+  const [spotlightOpen, setSpotlightOpen] = useState(false);
+  const [profileState, setProfileState] = useState<ProfileLoadState>(() => {
+    if (initial.profile !== undefined) {
+      return {
+        status: "ready",
+        displayName: initial.profile?.displayName ?? null,
+        sampledAt: initial.profile?.sampledAt ?? null,
+        error: null,
+      };
+    }
+    if (client) {
+      return {
+        status: "loading",
+        displayName: null,
+        sampledAt: null,
+        error: null,
+      };
+    }
+    return {
+      status: "ready",
+      displayName: null,
+      sampledAt: null,
+      error: null,
+    };
+  });
   const [runsScope, setRunsScope] = useState<RunScope>("all");
   const [overview, setOverview] = useState<OverviewResponse | null>(
     initial.overview,
@@ -146,28 +182,73 @@ function ConsoleAppInner({
     swarmCtx.selectionState,
   );
 
+  const loadProfile = useCallback(
+    async (signal?: AbortSignal) => {
+      if (!client) return;
+      setProfileState({
+        status: "loading",
+        displayName: null,
+        sampledAt: null,
+        error: null,
+      });
+      try {
+        const res = await client.profile(signal);
+        if (!mounted.current || signal?.aborted) return;
+        setProfileState({
+          status: "ready",
+          displayName: res.displayName ?? null,
+          sampledAt: res.sampledAt,
+          error: null,
+        });
+      } catch (cause) {
+        if (!mounted.current || signal?.aborted) return;
+        setProfileState({
+          status: "error",
+          displayName: null,
+          sampledAt: null,
+          error: errorText(cause),
+        });
+      }
+    },
+    [client],
+  );
+
   // Load local profile display name (graceful degradation to null -> "Profile")
   useEffect(() => {
     if (!client) return;
     if (initial.profile !== undefined) {
-      setProfileDisplayName(initial.profile?.displayName ?? null);
+      setProfileState({
+        status: "ready",
+        displayName: initial.profile?.displayName ?? null,
+        sampledAt: initial.profile?.sampledAt ?? null,
+        error: null,
+      });
       return;
     }
     const controller = new AbortController();
+    void loadProfile(controller.signal);
+    return () => {
+      controller.abort();
+    };
+  }, [client, initial.profile, loadProfile]);
+
+  // Lightweight initial overview fetch when bootstrap omitted overview
+  useEffect(() => {
+    if (!client || initial.overview !== null) return;
+    const controller = new AbortController();
     void client
-      .profile(controller.signal)
-      .then((res) => {
+      .overview(controller.signal)
+      .then((data) => {
         if (!mounted.current || controller.signal.aborted) return;
-        setProfileDisplayName(res.displayName ?? null);
+        setOverview(data);
       })
       .catch(() => {
-        if (!mounted.current || controller.signal.aborted) return;
-        setProfileDisplayName(null);
+        // Best-effort lightweight summary; do not surface global error banner
       });
     return () => {
       controller.abort();
     };
-  }, [client, initial.profile]);
+  }, [client, initial.overview]);
 
   // Global Cmd+K / Ctrl+K shortcut for Spotlight
   useEffect(() => {
@@ -186,17 +267,17 @@ function ConsoleAppInner({
   }, [swarmCtx.selectedSwarm, swarmCtx.selectionState]);
 
   const loadTab = useCallback(
-    async (targetTab: ConsoleTab, signal?: AbortSignal) => {
+    async (targetTab: NormalizedConsoleTab, signal?: AbortSignal) => {
       if (!client || targetTab === "files") return;
+      if (targetTab === "profile") {
+        await loadProfile(signal);
+        return;
+      }
       if (targetTab === "runs") {
         setRunsLoading(true);
       }
       try {
-        if (targetTab === "overview") {
-          const data = await client.overview(signal);
-          if (!mounted.current || signal?.aborted) return;
-          setOverview(data);
-        } else if (targetTab === "runs") {
+        if (targetTab === "runs") {
           const data = await client.runs({ scope: "all" }, signal);
           if (!mounted.current || signal?.aborted) return;
           setRuns(data);
@@ -230,7 +311,7 @@ function ConsoleAppInner({
         }
       }
     },
-    [client],
+    [client, loadProfile],
   );
 
   useEffect(() => {
@@ -250,7 +331,7 @@ function ConsoleAppInner({
   }, []);
 
   useEffect(() => {
-    if (!client || tab === "files") return;
+    if (!client || tab === "files" || tab === "profile") return;
     const controller = new AbortController();
     activeAbort.current?.abort();
     activeAbort.current = controller;
@@ -319,7 +400,7 @@ function ConsoleAppInner({
         ".sessions-list-pane [data-session-key]",
       ) ??
       root.querySelector<HTMLElement>(".sessions-list-pane") ??
-      root.querySelector<HTMLElement>('[aria-label="刷新当前视图"]') ??
+      root.querySelector<HTMLElement>('[data-testid="sessions-refresh-btn"]') ??
       root.querySelector<HTMLElement>("button");
     fallback?.focus();
   }, [focusRestoreToken, closePreview, tab]);
@@ -335,25 +416,114 @@ function ConsoleAppInner({
     swarmMenuTriggerRef.current?.focus();
   };
 
-  const handleManualRefresh = async () => {
+  const handleSelectWorkspace = (workspace: PrimaryWorkspace) => {
+    setTab(workspace);
+    setLastWorkspace(workspace);
+  };
+
+  const handleOpenSystemSettings = (section?: SystemSettingsSection) => {
+    if (section) {
+      setTab(section);
+      setLastSystemSection(section);
+    } else {
+      setTab(lastSystemSection);
+    }
+  };
+
+  const handleSelectSystemSection = (section: SystemSettingsSection) => {
+    setTab(section);
+    setLastSystemSection(section);
+  };
+
+  const handleBackToWorkspace = () => {
+    setTab(lastWorkspace);
+  };
+
+  const handleProbeAllConnections = async () => {
     if (!client || busy) return;
     setBusy(true);
     try {
-      if (tab === "connections") {
-        const refreshed = await client.refresh({});
-        setConnections({
-          snapshotVersion: (connections?.snapshotVersion ?? 0) + 1,
+      const refreshed = await client.refresh({});
+      if (!mounted.current) return;
+      setConnections({
+        snapshotVersion: (connections?.snapshotVersion ?? 0) + 1,
+        sampledAt: refreshed.sampledAt,
+        observedAt: refreshed.sampledAt,
+        items: refreshed.connections,
+        nextCursor: null,
+      });
+      await swarmCtx.reloadCatalog();
+      setError(null);
+      setStaleNotice(false);
+    } catch (cause) {
+      if (!mounted.current) return;
+      setError(errorText(cause));
+      setStaleNotice(true);
+    } finally {
+      if (mounted.current) {
+        setBusy(false);
+      }
+    }
+  };
+
+  const handleProbeConnection = async (identityKey: string) => {
+    if (!client || busy) return;
+    setBusy(true);
+    try {
+      const refreshed = await client.refresh({ identityKeys: [identityKey] });
+      if (!mounted.current) return;
+      setConnections((prev) => {
+        if (!prev) {
+          return {
+            snapshotVersion: 1,
+            sampledAt: refreshed.sampledAt,
+            observedAt: refreshed.sampledAt,
+            items: refreshed.connections,
+            nextCursor: null,
+          };
+        }
+        const updatedMap = new Map(
+          refreshed.connections.map((item) => [item.identityKey, item]),
+        );
+        const merged = prev.items.map(
+          (item) => updatedMap.get(item.identityKey) ?? item,
+        );
+        for (const item of refreshed.connections) {
+          if (!prev.items.some((p) => p.identityKey === item.identityKey)) {
+            merged.push(item);
+          }
+        }
+        return {
+          ...prev,
+          snapshotVersion: prev.snapshotVersion + 1,
           sampledAt: refreshed.sampledAt,
           observedAt: refreshed.sampledAt,
-          items: refreshed.connections,
-          nextCursor: null,
-        });
-        await swarmCtx.reloadCatalog();
-        setError(null);
-        setStaleNotice(false);
-      } else {
-        await Promise.all([loadTab(tab), swarmCtx.reloadCatalog()]);
+          items: merged,
+        };
+      });
+      await swarmCtx.reloadCatalog();
+      setError(null);
+      setStaleNotice(false);
+    } catch (cause) {
+      if (!mounted.current) return;
+      setError(errorText(cause));
+      setStaleNotice(true);
+    } finally {
+      if (mounted.current) {
+        setBusy(false);
       }
+    }
+  };
+
+  const handleManualRefresh = async () => {
+    if (!client || busy) return;
+    if (tab === "connections") {
+      await handleProbeAllConnections();
+      return;
+    }
+    setBusy(true);
+    try {
+      await Promise.all([loadTab(tab), swarmCtx.reloadCatalog()]);
     } catch (cause) {
       setError(errorText(cause));
       setStaleNotice(true);
@@ -586,8 +756,7 @@ function ConsoleAppInner({
           runId: currentPreview.data.target.runId,
           action: targetAction,
           status: "uncertain",
-          saveRequested: targetAction === "save",
-          savedConfirmed: false,
+          negotiation: null,
           outputCid: null,
           candidateOutputCid: null,
           processExited: false,
@@ -609,6 +778,13 @@ function ConsoleAppInner({
     }
   };
 
+  const activeSessionsCount = useMemo(() => {
+    if (runs !== null) {
+      return (runs.counts ?? computeLoadedSampleCounts(runs.items)).active;
+    }
+    return overview?.runs.value?.activeCount ?? 0;
+  }, [runs, overview]);
+
   const sampledLabel =
     [overview, runs, connections, storage, diagnostics].find(Boolean)
       ?.sampledAt ?? "—";
@@ -618,17 +794,14 @@ function ConsoleAppInner({
       <TopBar
         title={initial.config.title}
         activeTab={tab}
-        onSelectFiles={() => {
-          setTab("files");
-        }}
-        onSelectGlobalView={(next) => {
-          setTab(next);
-        }}
+        activeSessionsCount={activeSessionsCount}
+        onSelectWorkspace={handleSelectWorkspace}
+        onOpenSystemSettings={handleOpenSystemSettings}
         onOpenSpotlight={() => {
           setSpotlightOpen(true);
         }}
         swarmCtx={swarmCtx}
-        profileDisplayName={profileDisplayName}
+        profileDisplayName={profileState.displayName}
         swarmMenuTriggerRef={swarmMenuTriggerRef}
         hasClient={Boolean(client)}
       />
@@ -753,10 +926,22 @@ function ConsoleAppInner({
               </button>
             </div>
             <p className="op-detail">
-              saveRequested={String(lastCloseOp.saveRequested)} ·
-              savedConfirmed=
-              {String(lastCloseOp.savedConfirmed)} · processExited=
-              {String(lastCloseOp.processExited)} · history=
+              {lastCloseOp.negotiation
+                ? `outcome=${lastCloseOp.negotiation.outcome}${
+                    lastCloseOp.negotiation.timeoutPhase
+                      ? ` · timeoutPhase=${lastCloseOp.negotiation.timeoutPhase}`
+                      : ""
+                  }${
+                    lastCloseOp.negotiation.appCode
+                      ? ` · appCode=${lastCloseOp.negotiation.appCode}`
+                      : ""
+                  }${
+                    lastCloseOp.negotiation.appReason
+                      ? ` · appReason=${lastCloseOp.negotiation.appReason}`
+                      : ""
+                  } · `
+                : ""}
+              processExited={String(lastCloseOp.processExited)} · history=
               {lastCloseOp.historyState}
               {lastCloseOp.outputCid
                 ? ` · output=${shortCid(lastCloseOp.outputCid)}`
@@ -779,127 +964,128 @@ function ConsoleAppInner({
           />
         )}
 
-        {isGlobalConsoleTab(tab) && (
+        {tab === "runs" && (
+          <div className="sessions-workspace-root">
+            <SessionsView
+              runs={runs}
+              runsScope={runsScope}
+              onSelectScope={(nextScope) => {
+                setRunsScope(nextScope);
+              }}
+              loading={runsLoading}
+              loadingMore={runsLoadingMore}
+              runsError={runsError}
+              staleNotice={staleNotice}
+              busy={busy}
+              selectedKey={selectedRunKey}
+              onSelectEntry={handleSelectRunEntry}
+              onCloseSelection={handleClearRunSelection}
+              selectedSession={selectedSession}
+              sessionDetailLoading={sessionDetailLoading}
+              sessionDetailError={sessionDetailError}
+              closeModalOpen={Boolean(closePreview)}
+              lastCloseOp={lastCloseOp}
+              onRetryRuns={() => void loadTab("runs")}
+              onLoadMore={() => void handleLoadMoreRuns()}
+              onRetryDetail={handleRetrySelectedDetail}
+              onVerifyStatus={() => void handleVerifyCloseStatus()}
+              onOpenLogs={(runId) => void loadLog(runId, "stdout", 0)}
+              onRequestClose={(sessionId, action, triggerEl) =>
+                void requestClosePreview(sessionId, action, triggerEl)
+              }
+              embedClient={embedClient}
+              theme={theme}
+              {...(embedLimits ? { embedLimits } : {})}
+            />
+
+            {selectedLog && (
+              <div className="drawer" aria-label="Redacted Run Logs">
+                <header className="panel-head">
+                  <h3>
+                    Log ({selectedLog.runId} · {logStream}) —{" "}
+                    {selectedLog.page.state}
+                  </h3>
+                  <div className="row-actions">
+                    <button
+                      type="button"
+                      className="btn btn-ghost"
+                      onClick={() =>
+                        void loadLog(selectedLog.runId, "stdout", 0)
+                      }
+                    >
+                      stdout
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-ghost"
+                      onClick={() =>
+                        void loadLog(selectedLog.runId, "stderr", 0)
+                      }
+                    >
+                      stderr
+                    </button>
+                    {selectedLog.page.nextOffsetBytes !== null && (
+                      <button
+                        type="button"
+                        className="btn btn-primary"
+                        onClick={() =>
+                          void loadLog(
+                            selectedLog.runId,
+                            logStream,
+                            selectedLog.page.nextOffsetBytes!,
+                          )
+                        }
+                      >
+                        Next page
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      className="icon-btn"
+                      aria-label="Close logs"
+                      title="Close logs"
+                      onClick={() => {
+                        setSelectedLog(null);
+                      }}
+                    >
+                      <X size={14} aria-hidden="true" />
+                    </button>
+                  </div>
+                </header>
+                <p className="footnote">
+                  Known secrets and Bearer patterns are redacted, but raw App
+                  output may still contain sensitive domain data.
+                </p>
+                <pre className="log-box">
+                  {selectedLog.page.state === "ok"
+                    ? selectedLog.page.text || "(empty)"
+                    : `State: ${selectedLog.page.state}${selectedLog.page.error ? ` (${selectedLog.page.error})` : ""}`}
+                </pre>
+              </div>
+            )}
+          </div>
+        )}
+
+        {isSystemSettingsSection(tab) && (
           <GlobalSystemView
-            tab={tab}
-            onSelectTab={(next) => {
-              setTab(next);
-            }}
-            onBackToFiles={() => {
-              setTab("files");
-            }}
+            section={tab}
+            lastWorkspace={lastWorkspace}
+            onSelectSection={handleSelectSystemSection}
+            onBackToWorkspace={handleBackToWorkspace}
             swarmCtx={swarmCtx}
-            onFocusSwarmSwitcher={focusSwarmSwitcher}
             overview={overview}
             connections={connections}
             storage={storage}
             diagnostics={diagnostics}
+            profileState={profileState}
             sampledLabel={sampledLabel}
             staleNotice={staleNotice}
             busy={busy}
             hasClient={Boolean(client)}
             onManualRefresh={() => void handleManualRefresh()}
-            runsContent={
-              <div className="sessions-view-wrapper">
-                <SessionsView
-                  runs={runs}
-                  runsScope={runsScope}
-                  onSelectScope={(nextScope) => {
-                    setRunsScope(nextScope);
-                  }}
-                  loading={runsLoading}
-                  loadingMore={runsLoadingMore}
-                  runsError={runsError}
-                  staleNotice={staleNotice}
-                  busy={busy}
-                  selectedKey={selectedRunKey}
-                  onSelectEntry={handleSelectRunEntry}
-                  onCloseSelection={handleClearRunSelection}
-                  selectedSession={selectedSession}
-                  sessionDetailLoading={sessionDetailLoading}
-                  sessionDetailError={sessionDetailError}
-                  closeModalOpen={Boolean(closePreview)}
-                  lastCloseOp={lastCloseOp}
-                  onRetryRuns={() => void loadTab("runs")}
-                  onLoadMore={() => void handleLoadMoreRuns()}
-                  onRetryDetail={handleRetrySelectedDetail}
-                  onVerifyStatus={() => void handleVerifyCloseStatus()}
-                  onOpenLogs={(runId) => void loadLog(runId, "stdout", 0)}
-                  onRequestClose={(sessionId, action, triggerEl) =>
-                    void requestClosePreview(sessionId, action, triggerEl)
-                  }
-                  embedClient={embedClient}
-                  theme={theme}
-                  {...(embedLimits ? { embedLimits } : {})}
-                />
-
-                {selectedLog && (
-                  <div className="drawer" aria-label="Redacted Run Logs">
-                    <header className="panel-head">
-                      <h3>
-                        Log ({selectedLog.runId} · {logStream}) —{" "}
-                        {selectedLog.page.state}
-                      </h3>
-                      <div className="row-actions">
-                        <button
-                          type="button"
-                          className="btn btn-ghost"
-                          onClick={() =>
-                            void loadLog(selectedLog.runId, "stdout", 0)
-                          }
-                        >
-                          stdout
-                        </button>
-                        <button
-                          type="button"
-                          className="btn btn-ghost"
-                          onClick={() =>
-                            void loadLog(selectedLog.runId, "stderr", 0)
-                          }
-                        >
-                          stderr
-                        </button>
-                        {selectedLog.page.nextOffsetBytes !== null && (
-                          <button
-                            type="button"
-                            className="btn btn-primary"
-                            onClick={() =>
-                              void loadLog(
-                                selectedLog.runId,
-                                logStream,
-                                selectedLog.page.nextOffsetBytes!,
-                              )
-                            }
-                          >
-                            Next page
-                          </button>
-                        )}
-                        <button
-                          type="button"
-                          className="icon-btn"
-                          aria-label="Close logs"
-                          title="Close logs"
-                          onClick={() => {
-                            setSelectedLog(null);
-                          }}
-                        >
-                          <X size={14} aria-hidden="true" />
-                        </button>
-                      </div>
-                    </header>
-                    <p className="footnote">
-                      Known secrets and Bearer patterns are redacted, but raw
-                      App output may still contain sensitive domain data.
-                    </p>
-                    <pre className="log-box">
-                      {selectedLog.page.state === "ok"
-                        ? selectedLog.page.text || "(empty)"
-                        : `State: ${selectedLog.page.state}${selectedLog.page.error ? ` (${selectedLog.page.error})` : ""}`}
-                    </pre>
-                  </div>
-                )}
-              </div>
-            }
+            onProbeAllConnections={() => void handleProbeAllConnections()}
+            onProbeConnection={(key) => void handleProbeConnection(key)}
+            onRetryProfile={() => void loadProfile()}
           />
         )}
       </main>
@@ -911,7 +1097,7 @@ function ConsoleAppInner({
         identityKey={swarmCtx.selectedIdentityKey}
         swarmName={swarmCtx.selectedSwarm?.displayName ?? ""}
         onLocate={(entry) => {
-          setTab("files");
+          handleSelectWorkspace("files");
           explorer.locateEntry(entry);
         }}
       />

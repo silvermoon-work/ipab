@@ -6,6 +6,8 @@ import {
   type RunEntry,
   type RunScope,
   type RunsSampleCounts,
+  type ShutdownNegotiationDetail,
+  type ShutdownNegotiationOutcome,
 } from "./model.js";
 
 export type StatusTone = "success" | "info" | "warning" | "danger" | "neutral";
@@ -501,12 +503,7 @@ export function retentionStateLabel(state: string | null | undefined): string {
 }
 
 export function isNormalCloseAction(action: ConsoleCloseAction): boolean {
-  return (
-    action === "save" ||
-    action === "discard" ||
-    action === "close" ||
-    action === "cleanup"
-  );
+  return action === "close" || action === "cleanup";
 }
 
 export function isForceOrCleanupAction(action: ConsoleCloseAction): boolean {
@@ -516,19 +513,13 @@ export function isForceOrCleanupAction(action: ConsoleCloseAction): boolean {
 }
 
 export function isDangerousCloseAction(action: ConsoleCloseAction): boolean {
-  return (
-    action === "discard" || action === "kill" || action === "remove-with-output"
-  );
+  return action === "kill" || action === "remove-with-output";
 }
 
 export function closeActionDefaultLabel(action: ConsoleCloseAction): string {
   switch (action) {
-    case "save":
-      return "先保存再关闭";
-    case "discard":
-      return "放弃草稿关闭";
     case "close":
-      return "正常关闭";
+      return "关闭";
     case "cleanup":
       return "归档残留记录";
     case "kill":
@@ -542,12 +533,8 @@ export function closeActionDefaultLabel(action: ConsoleCloseAction): string {
 
 export function closeActionModalTitle(action: ConsoleCloseAction): string {
   switch (action) {
-    case "save":
-      return "确认：先保存再关闭";
-    case "discard":
-      return "确认：放弃草稿关闭";
     case "close":
-      return "确认：正常关闭";
+      return "确认：关闭会话（协商退出）";
     case "cleanup":
       return "确认：归档残留记录";
     case "kill":
@@ -563,12 +550,8 @@ export function closeActionConfirmButtonLabel(
   action: ConsoleCloseAction,
 ): string {
   switch (action) {
-    case "save":
-      return "确认先保存再关闭";
-    case "discard":
-      return "确认放弃草稿关闭";
     case "close":
-      return "确认正常关闭";
+      return "确认关闭会话";
     case "cleanup":
       return "确认归档残留记录";
     case "kill":
@@ -584,16 +567,12 @@ export function closeActionDefaultConsequence(
   action: ConsoleCloseAction,
 ): string {
   switch (action) {
-    case "save":
-      return "先显式触发保存并等待宿主确认成功后，再正常关闭会话；若保存失败将保留草稿且不强制关闭。";
-    case "discard":
-      return "显式丢弃当前未保存修改与本机恢复草稿，随后关闭会话（不可撤销）。";
     case "close":
-      return "正常关闭当前会话并核验进程退出，仅提交已确认结果，不隐式触发保存或修改源路径。";
+      return "将向应用发送预先退出通知，由应用自行决定如何安全收尾（例如暂存本机草稿或拒绝关闭）；绝不自动发布，也不会在失败或超时时自动强杀。";
     case "cleanup":
       return "归档已退出进程的异常残留会话记录，不发送进程终止信号。";
     case "kill":
-      return "强制终止底层进程树，不保存当前草稿、不产出本次正常确认输出，会话状态变为 interrupted；此前已保存的 Swarm Target 内容不受影响。";
+      return "将直接终止底层进程树，未保存改动可能丢失，会话状态变为 interrupted；此前已保存的 Swarm Target 内容不受影响。";
     case "remove":
       return "仅移除本机历史记录、日志与内部 retention，严格保留 local Swarm 上的输出文件与内容。";
     case "remove-with-output":
@@ -638,6 +617,15 @@ export interface CloseFactRow {
   readonly tone: StatusTone;
 }
 
+export interface CloseNegotiationFactRow extends CloseFactRow {
+  readonly outcome: ShutdownNegotiationOutcome | null;
+  readonly appReason: string | null;
+  readonly appCode: string | null;
+  readonly timeoutPhase: "negotiation_response" | "process_exit" | null;
+  readonly usedLegacyFallback: boolean;
+  readonly outputCid: string | null;
+}
+
 export interface CloseCleanupFactRow extends CloseFactRow {
   readonly blockingRefs: readonly string[];
   readonly suggestRemoveOnly: boolean;
@@ -645,11 +633,19 @@ export interface CloseCleanupFactRow extends CloseFactRow {
 
 export function closeOperationStatusLabel(
   status: CloseOperationResponse["status"],
+  negotiation?: ShutdownNegotiationDetail | null,
 ): { readonly label: string; readonly tone: StatusTone } {
   switch (status) {
     case "completed":
       return { label: "已完成", tone: "success" };
+    case "rejected":
+      return { label: "应用拒绝退出", tone: "warning" };
+    case "timed_out":
+      return { label: "等待退出超时", tone: "warning" };
     case "failed":
+      if (negotiation?.outcome === "exited_abnormally") {
+        return { label: "进程异常退出", tone: "danger" };
+      }
       return { label: "操作失败", tone: "danger" };
     case "uncertain":
       return { label: "结果未确认", tone: "warning" };
@@ -658,42 +654,184 @@ export function closeOperationStatusLabel(
   }
 }
 
-export function describeSaveConfirmationFact(
+export function describeNegotiationFact(
   op: CloseOperationResponse,
-): CloseFactRow {
-  if (!op.saveRequested) {
+): CloseNegotiationFactRow {
+  const neg = op.negotiation ?? null;
+
+  if (
+    op.action === "remove" ||
+    op.action === "remove-with-output" ||
+    op.action === "cleanup"
+  ) {
     return {
-      label: "未执行保存",
-      detail: "本次操作未请求保存",
+      label: "无需协商",
+      detail:
+        op.action === "cleanup"
+          ? "残留记录归档不发送应用协商退出通知"
+          : "终态清理操作不涉及应用协商退出",
       tone: "neutral",
+      outcome: null,
+      appReason: null,
+      appCode: null,
+      timeoutPhase: null,
+      usedLegacyFallback: false,
+      outputCid: op.outputCid,
     };
   }
-  if (op.savedConfirmed) {
+
+  if (op.action === "kill") {
     return {
-      label: "已确认保存",
-      detail: op.outputCid
-        ? `已确认输出 ${shortCid(op.outputCid)}`
-        : "宿主已确认保存完成",
+      label: "强制终止（跳过协商）",
+      detail: op.processExited
+        ? "已按显式请求直接终止底层进程树，未经过应用协商退出"
+        : (op.error ?? "强制终止尚未确认底层进程退出，请刷新核验状态"),
+      tone: op.processExited ? "warning" : "danger",
+      outcome: neg?.outcome ?? null,
+      appReason: neg?.appReason ?? null,
+      appCode: neg?.appCode ?? null,
+      timeoutPhase: null,
+      usedLegacyFallback: false,
+      outputCid: op.outputCid,
+    };
+  }
+
+  const outcome: ShutdownNegotiationOutcome | null =
+    neg?.outcome ??
+    (op.status === "rejected"
+      ? "rejected"
+      : op.status === "timed_out"
+        ? "timed_out"
+        : op.status === "completed" && op.processExited
+          ? "exited_gracefully"
+          : op.status === "failed"
+            ? "exited_abnormally"
+            : null);
+
+  if (outcome === "exited_gracefully") {
+    const usedLegacyFallback = Boolean(neg?.usedLegacyFallback);
+    const appReason = neg?.appReason ?? null;
+    const baseDetail = appReason
+      ? appReason
+      : usedLegacyFallback
+        ? "应用未注册协商处理器，已通过兼容模式关闭"
+        : "应用已完成安全收尾并优雅退出";
+    const detail =
+      usedLegacyFallback && appReason
+        ? `${baseDetail}（兼容模式关闭）`
+        : baseDetail;
+    return {
+      label: "已优雅退出",
+      detail,
       tone: "success",
+      outcome,
+      appReason,
+      appCode: neg?.appCode ?? null,
+      timeoutPhase: null,
+      usedLegacyFallback,
+      outputCid: op.outputCid,
     };
   }
-  if (op.status === "uncertain") {
+
+  if (outcome === "rejected") {
+    const appReason = neg?.appReason ?? op.error ?? null;
+    const detail = appReason
+      ? `${appReason} — 会话仍在运行，未丢失数据、未强杀`
+      : "应用当前拒绝退出 — 会话仍在运行，未丢失数据、未强杀";
     return {
-      label: "保存未确认",
-      detail: op.error ?? "等待保存确认超时或连接中断，尚未获得宿主确认",
+      label: "应用拒绝退出",
+      detail,
       tone: "warning",
+      outcome,
+      appReason,
+      appCode: neg?.appCode ?? null,
+      timeoutPhase: null,
+      usedLegacyFallback: Boolean(neg?.usedLegacyFallback),
+      outputCid: op.outputCid,
     };
   }
+
+  if (outcome === "timed_out") {
+    const timeoutPhase = neg?.timeoutPhase ?? null;
+    const phaseDetail =
+      timeoutPhase === "negotiation_response"
+        ? "应用未在宽限期内响应协商请求；宿主未自动升级为强制终止，请刷新核验状态、回到应用或重试关闭。"
+        : timeoutPhase === "process_exit"
+          ? "应用已接受关闭，但进程未在宽限期内退出；宿主未自动升级为强制终止，请刷新核验状态或显式强制终止。"
+          : "等待应用退出超时；宿主未自动升级为强制终止，请刷新核验状态。";
+    return {
+      label: "等待退出超时（未强杀）",
+      detail: neg?.appReason
+        ? `${neg.appReason} — ${phaseDetail}`
+        : phaseDetail,
+      tone: "warning",
+      outcome,
+      appReason: neg?.appReason ?? null,
+      appCode: neg?.appCode ?? null,
+      timeoutPhase,
+      usedLegacyFallback: Boolean(neg?.usedLegacyFallback),
+      outputCid: op.outputCid,
+    };
+  }
+
+  if (outcome === "exited_abnormally") {
+    const exitMeta: string[] = [];
+    if (neg?.exitCode !== null && neg?.exitCode !== undefined) {
+      exitMeta.push(`exit=${String(neg.exitCode)}`);
+    }
+    if (neg?.signal) {
+      exitMeta.push(`signal=${neg.signal}`);
+    }
+    const metaSuffix = exitMeta.length > 0 ? `（${exitMeta.join(" · ")}）` : "";
+    const reasonText = neg?.appReason ?? op.error ?? null;
+    const detail = reasonText
+      ? `进程异常退出${metaSuffix}：${reasonText}`
+      : `进程非正常终止${metaSuffix}`;
+    return {
+      label: "进程异常退出",
+      detail,
+      tone: "danger",
+      outcome,
+      appReason: neg?.appReason ?? null,
+      appCode: neg?.appCode ?? null,
+      timeoutPhase: null,
+      usedLegacyFallback: Boolean(neg?.usedLegacyFallback),
+      outputCid: op.outputCid,
+    };
+  }
+
+  if (op.status === "closing") {
+    return {
+      label: "协商进行中",
+      detail: "正在等待应用响应协商请求或完成退出…",
+      tone: "info",
+      outcome: null,
+      appReason: neg?.appReason ?? null,
+      appCode: neg?.appCode ?? null,
+      timeoutPhase: null,
+      usedLegacyFallback: false,
+      outputCid: op.outputCid,
+    };
+  }
+
   return {
-    label: "保存未确认 / 失败",
-    detail: op.error ?? "保存未能确认成功，未隐式关闭或放弃草稿",
-    tone: "danger",
+    label: "协商结果未确认",
+    detail: op.error ?? "连接中断或状态未确认，请刷新核验状态，切勿静默重放",
+    tone: "warning",
+    outcome: null,
+    appReason: neg?.appReason ?? null,
+    appCode: neg?.appCode ?? null,
+    timeoutPhase: null,
+    usedLegacyFallback: false,
+    outputCid: op.outputCid,
   };
 }
 
 export function describeProcessExitFact(
   op: CloseOperationResponse,
 ): CloseFactRow {
+  const neg = op.negotiation ?? null;
+
   if (op.action === "remove" || op.action === "remove-with-output") {
     return {
       label: "目标已是终态（无存活进程）",
@@ -708,11 +846,49 @@ export function describeProcessExitFact(
       tone: "success",
     };
   }
+  if (
+    neg?.outcome === "exited_abnormally" ||
+    (op.status === "failed" && op.processExited)
+  ) {
+    const parts: string[] = [];
+    if (neg?.exitCode !== null && neg?.exitCode !== undefined) {
+      parts.push(`exit=${String(neg.exitCode)}`);
+    }
+    if (neg?.signal) {
+      parts.push(`signal=${neg.signal}`);
+    }
+    return {
+      label: "进程异常终止",
+      detail:
+        parts.length > 0
+          ? `底层进程异常退出（${parts.join(" · ")}）`
+          : (op.error ?? "底层进程异常退出"),
+      tone: "danger",
+    };
+  }
   if (op.processExited) {
+    const exitSuffix =
+      neg?.exitCode !== null && neg?.exitCode !== undefined
+        ? `（exit=${String(neg.exitCode)}）`
+        : "";
     return {
       label: "已确认进程退出",
-      detail: "底层进程已确认退出",
+      detail: `底层进程已确认退出${exitSuffix}`,
       tone: "success",
+    };
+  }
+  if (op.status === "rejected" || neg?.outcome === "rejected") {
+    return {
+      label: "进程仍在运行",
+      detail: "应用拒绝退出，底层进程保持运行",
+      tone: "neutral",
+    };
+  }
+  if (op.status === "timed_out" || neg?.outcome === "timed_out") {
+    return {
+      label: "退出未确认（进程可能仍在运行）",
+      detail: "宽限期内未观测到进程退出，宿主未自动强杀",
+      tone: "warning",
     };
   }
   if (op.status === "uncertain") {
@@ -720,6 +896,13 @@ export function describeProcessExitFact(
       label: "进程退出未确认",
       detail: "尚未确认底层进程是否退出，请刷新核验状态",
       tone: "warning",
+    };
+  }
+  if (op.status === "closing") {
+    return {
+      label: "等待进程退出",
+      detail: "正在等待底层进程完成收尾并退出",
+      tone: "info",
     };
   }
   return {

@@ -3,8 +3,10 @@ import { EventEmitter } from "node:events";
 import type { ChildProcess } from "node:child_process";
 import { CID } from "multiformats/cid";
 import {
+  hasShutdownNegotiation,
   IPAB_ABI_VERSION,
   IPAB_CHANNEL_DEFAULT_MAX_FRAME_BYTES,
+  IPAB_SHUTDOWN_NEGOTIATION_CAPABILITY,
   IpabAbiError,
   readBoundedStream,
   type JsonRpcMessage,
@@ -16,6 +18,9 @@ import {
   type ChannelCloseFrame,
   type ChannelMessageFrame,
   type KernelChannelHandler,
+  type ShutdownCancelFrame,
+  type ShutdownRequestFrame,
+  type ShutdownResponseFrame,
 } from "@ipab/app-sdk/protocol";
 import {
   createContext,
@@ -36,16 +41,29 @@ class MockIpcTransport extends EventEmitter {
   readonly ref = vi.fn();
   readonly unref = vi.fn();
   readonly sentToServer: Array<
-    Request | Reply | ChannelMessageFrame | ChannelCloseFrame
+    | Request
+    | Reply
+    | ChannelMessageFrame
+    | ChannelCloseFrame
+    | ShutdownResponseFrame
   > = [];
   readonly sentToClient: Array<
-    Reply | ChannelMessageFrame | ChannelCloseFrame
+    | Reply
+    | ChannelMessageFrame
+    | ChannelCloseFrame
+    | ShutdownRequestFrame
+    | ShutdownCancelFrame
   > = [];
   holdClientSends = false;
   private heldClientCallbacks: Array<() => void> = [];
 
   send(
-    frame: Reply | ChannelMessageFrame | ChannelCloseFrame,
+    frame:
+      | Reply
+      | ChannelMessageFrame
+      | ChannelCloseFrame
+      | ShutdownRequestFrame
+      | ShutdownCancelFrame,
     callback?: (error: Error | null) => void,
   ): boolean {
     this.sentToClient.push(frame);
@@ -1781,7 +1799,12 @@ describe(
       const origSend = transport.send.bind(transport);
       const heldCallbacks: Array<(err: Error | null) => void> = [];
       transport.send = (
-        frame: Reply | ChannelMessageFrame | ChannelCloseFrame,
+        frame:
+          | Reply
+          | ChannelMessageFrame
+          | ChannelCloseFrame
+          | ShutdownRequestFrame
+          | ShutdownCancelFrame,
         cb?: (err: Error | null) => void,
       ) => {
         if ("kind" in frame && frame.kind === "channel.message") {
@@ -2230,6 +2253,312 @@ describe(
         localCid: "bafy-2",
         remoteCid: null,
       });
+    });
+  },
+);
+
+describe(
+  "Layer 0 graceful shutdown negotiation on ContextServer (TC-06)",
+  { tags: ["unit", "mock"] },
+  () => {
+    let work: Awaited<ReturnType<typeof fixture>>;
+    let state: State;
+    let owner: Ownership;
+    let output: OutputSpace;
+    let transport: MockIpcTransport;
+    let server: ContextServer;
+    let client: ReturnType<typeof createContext>;
+    let fatal: ReturnType<typeof vi.fn<(error: Error) => void>>;
+    const appCid = appSchemaCid.toString();
+
+    async function setupServer(): Promise<void> {
+      client.close();
+      await server.close();
+      transport = new MockIpcTransport();
+      fatal = vi.fn();
+      server = new ContextServer({
+        child: transport as unknown as ChildProcess,
+        store: work.store,
+        owner,
+        output,
+        fatal,
+        appCid,
+      });
+      client = createContext(transport.port());
+    }
+
+    beforeEach(async () => {
+      work = await fixture();
+      state = new State(work.stateDir);
+      owner = await Ownership.create(
+        state,
+        work.store,
+        "shutdown-ipc",
+        "shutdown-stage",
+      );
+      output = new OutputSpace(work.store, owner, "shutdown-stage");
+      transport = new MockIpcTransport();
+      fatal = vi.fn();
+      server = new ContextServer({
+        child: transport as unknown as ChildProcess,
+        store: work.store,
+        owner,
+        output,
+        fatal,
+        appCid,
+      });
+      client = createContext(transport.port());
+    });
+
+    afterEach(async () => {
+      client.close();
+      await server.close();
+      await owner.release();
+      state.close();
+      await work.cleanup();
+      vi.restoreAllMocks();
+    });
+
+    it("TC-06 (ContextServer): advertises shutdown-negotiation, tracks client capabilities/open-session, intercepts ShutdownResponseFrame, and drops stale replies", async () => {
+      // 1. Handshake with new child declaring clientCapabilities: ["shutdown-negotiation"]
+      expect(server.supportsShutdownNegotiation).toBe(false);
+      expect(server.hasActivatedOpenSession).toBe(false);
+
+      await client.initialize();
+      expect(
+        client.context.capabilities.has(IPAB_SHUTDOWN_NEGOTIATION_CAPABILITY),
+      ).toBe(true);
+      expect(hasShutdownNegotiation(client.context)).toBe(true);
+      expect(server.supportsShutdownNegotiation).toBe(true);
+
+      // Handshake with legacy child omitting clientCapabilities
+      const legacyReply = await new Promise<Reply>((resolve) => {
+        const listener = (frame: unknown) => {
+          if (
+            frame &&
+            typeof frame === "object" &&
+            "id" in frame &&
+            (frame as Reply).id === 8101
+          ) {
+            transport.client.off("message", listener);
+            resolve(frame as Reply);
+          }
+        };
+        transport.client.on("message", listener);
+        transport.emit("message", {
+          version: 1,
+          id: 8101,
+          operation: "handshake",
+          args: { clientAbiVersion: 1 },
+        } satisfies Request);
+      });
+      expect(
+        (legacyReply.result as { capabilities: string[] }).capabilities,
+      ).toContain(IPAB_SHUTDOWN_NEGOTIATION_CAPABILITY);
+      expect(server.supportsShutdownNegotiation).toBe(false);
+
+      // Re-initialize modern client so supportsShutdownNegotiation returns to true
+      await client.initialize();
+      expect(server.supportsShutdownNegotiation).toBe(true);
+
+      // Track hasActivatedOpenSession when beginOpenSession succeeds
+      const bundleCid = await importFiles(work.store, {
+        ".bundle.yaml": JSON.stringify({
+          title: "Open Test",
+          entry: "doc.md",
+          type: ".bundle-type.yaml",
+        }),
+        ".bundle-type.yaml": JSON.stringify({ contentType: "text/markdown" }),
+        "doc.md": "# Doc",
+      });
+      await client.context.beginOpenSession(bundleCid);
+      expect(server.hasActivatedOpenSession).toBe(true);
+
+      // 2. requestShutdown + matching ShutdownResponseFrame (end-to-end through createContext)
+      client.context.onShutdownRequest((req) => ({
+        accepted: true,
+        code: "CLEAN_CLOSE",
+        reason: `closed:${req.reason}`,
+      }));
+      const resp1 = await server.requestShutdown({
+        requestId: "req-1",
+        reason: "user_close",
+        graceMs: 2000,
+        requestedAt: "2026-12-14T15:00:00.000Z",
+      });
+      expect(resp1).toEqual({
+        version: 1,
+        kind: "lifecycle.shutdown.response",
+        requestId: "req-1",
+        decision: "accepted",
+        code: "CLEAN_CLOSE",
+        reason: "closed:user_close",
+      });
+      expect(fatal).not.toHaveBeenCalled();
+
+      // 3. cancelShutdown sends ShutdownCancelFrame, settles pending waiter to null, and drops late/stale responses
+      let releaseSlow!: () => void;
+      const slowGate = new Promise<void>((resolve) => {
+        releaseSlow = resolve;
+      });
+      let slowEntered!: () => void;
+      const slowStarted = new Promise<void>((resolve) => {
+        slowEntered = resolve;
+      });
+      const unsubSlow = client.context.onShutdownRequest(async () => {
+        slowEntered();
+        await slowGate;
+        return { accepted: true, code: "TOO_LATE" };
+      });
+
+      const pending2 = server.requestShutdown({
+        requestId: "req-2",
+        reason: "idle_timeout",
+        graceMs: 2000,
+        requestedAt: "2026-12-14T15:00:01.000Z",
+      });
+      await slowStarted;
+      server.cancelShutdown("req-2");
+      expect(await pending2).toBeNull();
+      expect(
+        transport.sentToClient.some(
+          (f) =>
+            "kind" in f &&
+            f.kind === "lifecycle.shutdown.cancel" &&
+            f.requestId === "req-2",
+        ),
+      ).toBe(true);
+      releaseSlow();
+      unsubSlow();
+
+      // Emit late response for req-2 and completely unknown req-stale -> silently dropped, no fatal error
+      transport.emit("message", {
+        version: 1,
+        kind: "lifecycle.shutdown.response",
+        requestId: "req-2",
+        decision: "accepted",
+      } satisfies ShutdownResponseFrame);
+      transport.emit("message", {
+        version: 1,
+        kind: "lifecycle.shutdown.response",
+        requestId: "req-stale",
+        decision: "rejected",
+        code: "STALE",
+        reason: "stale reply",
+      } satisfies ShutdownResponseFrame);
+      expect(fatal).not.toHaveBeenCalled();
+
+      // Subsequent req-3 resolves cleanly without pollution
+      const resp3 = await server.requestShutdown({
+        requestId: "req-3",
+        reason: "daemon_shutdown",
+        graceMs: 2000,
+      });
+      expect(resp3).toEqual({
+        version: 1,
+        kind: "lifecycle.shutdown.response",
+        requestId: "req-3",
+        decision: "accepted",
+        code: "CLEAN_CLOSE",
+        reason: "closed:daemon_shutdown",
+      });
+
+      // 4. Aborting signal passed to requestShutdown cancels and resolves to null
+      let releaseAbortTest!: () => void;
+      const abortTestGate = new Promise<void>((resolve) => {
+        releaseAbortTest = resolve;
+      });
+      let abortTestEntered!: () => void;
+      const abortTestStarted = new Promise<void>((resolve) => {
+        abortTestEntered = resolve;
+      });
+      const unsubAbort = client.context.onShutdownRequest(async () => {
+        abortTestEntered();
+        await abortTestGate;
+        return { accepted: true };
+      });
+      const ac = new AbortController();
+      const pendingAbort = server.requestShutdown({
+        requestId: "req-abort",
+        reason: "user_close",
+        graceMs: 2000,
+        signal: ac.signal,
+      });
+      await abortTestStarted;
+      ac.abort(new Error("caller aborted"));
+      expect(await pendingAbort).toBeNull();
+      expect(
+        transport.sentToClient.some(
+          (f) =>
+            "kind" in f &&
+            f.kind === "lifecycle.shutdown.cancel" &&
+            f.requestId === "req-abort",
+        ),
+      ).toBe(true);
+      releaseAbortTest();
+      unsubAbort();
+
+      // Pre-aborted signal returns null immediately without sending a frame
+      const preAborted = new AbortController();
+      preAborted.abort();
+      const sentBefore = transport.sentToClient.length;
+      expect(
+        await server.requestShutdown({
+          requestId: "req-preaborted",
+          reason: "user_close",
+          graceMs: 2000,
+          signal: preAborted.signal,
+        }),
+      ).toBeNull();
+      expect(transport.sentToClient).toHaveLength(sentBefore);
+
+      // 5. Child disconnect settles pending requestShutdown to null (no hang)
+      let disconnectEntered!: () => void;
+      const disconnectStarted = new Promise<void>((resolve) => {
+        disconnectEntered = resolve;
+      });
+      client.context.onShutdownRequest(async () => {
+        disconnectEntered();
+        await new Promise<void>(() => {});
+      });
+      const pendingDisconnect = server.requestShutdown({
+        requestId: "req-disconnect",
+        reason: "user_close",
+        graceMs: 2000,
+      });
+      await disconnectStarted;
+      transport.disconnect();
+      expect(await pendingDisconnect).toBeNull();
+      // Disconnected server returns null immediately on further requestShutdown
+      expect(
+        await server.requestShutdown({
+          requestId: "req-after-disconnect",
+          reason: "user_close",
+          graceMs: 2000,
+        }),
+      ).toBeNull();
+      expect(fatal).not.toHaveBeenCalled();
+
+      // 6. server.close() settles pending requestShutdown to null (no hang)
+      await setupServer();
+      await client.initialize();
+      let closeEntered!: () => void;
+      const closeStarted = new Promise<void>((resolve) => {
+        closeEntered = resolve;
+      });
+      client.context.onShutdownRequest(async () => {
+        closeEntered();
+        await new Promise<void>(() => {});
+      });
+      const pendingClose = server.requestShutdown({
+        requestId: "req-close",
+        reason: "daemon_shutdown",
+        graceMs: 2000,
+      });
+      await closeStarted;
+      await server.close();
+      expect(await pendingClose).toBeNull();
+      expect(fatal).not.toHaveBeenCalled();
     });
   },
 );

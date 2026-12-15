@@ -151,10 +151,12 @@ function fixture(limits?: Partial<EmbedLimitsConfig>) {
       });
       return Promise.resolve("child");
     }),
-    closeSessionForEmbed: vi.fn((id: string) => {
-      patch(id, { status: "finished" });
-      return Promise.resolve();
-    }),
+    closeSessionForEmbed: vi.fn<EmbedRegistryHost["closeSessionForEmbed"]>(
+      (id) => {
+        patch(id, { status: "finished" });
+        return Promise.resolve();
+      },
+    ),
     persistSessionState: vi.fn(() => Promise.resolve()),
   } satisfies EmbedRegistryHost;
   const manager = new EmbedSessionManager(host, limits);
@@ -579,62 +581,57 @@ describe(
       await f.manager.detachEmbed("parent", { embedId: h.embedId });
     });
 
-    it.each([
-      new HostError("save rejected", 1, "SAVE_FAILED"),
-      new Error("save rejected"),
-      "save rejected",
-    ])(
-      "preserves dirty ephemeral work when saving throws %s",
-      async (cause) => {
+    it.each(["rejected", "timed_out"] as const)(
+      "preserves dirty ephemeral work when shutdown is %s without an app reason",
+      async (outcome) => {
         const f = fixture();
         const h = await f.spawn();
-        f.patch("child", {
-          dirty: true,
-          allTools: [
-            {
-              name: "open_save",
-              description: "Save",
-              inputSchema: {},
-              visibility: ["app"],
-            },
-          ],
+        f.patch("child", { dirty: true, sdkDirty: true });
+        f.host.closeSessionForEmbed.mockResolvedValueOnce({
+          sessionId: "child",
+          status: "active",
+          saved: false,
+          outputCid: null,
+          negotiation: {
+            outcome,
+            decision: outcome === "rejected" ? "rejected" : "no_response",
+            appReason: null,
+            appCode: null,
+            timeoutPhase:
+              outcome === "timed_out" ? "negotiation_response" : null,
+            usedLegacyFallback: false,
+            exitCode: null,
+            signal: null,
+          },
         });
-        f.host.callTool.mockRejectedValueOnce(cause);
         await expect(
           f.manager.detachEmbed("parent", {
             embedId: h.embedId,
-            dirtyPolicy: "save",
+            dirtyPolicy: "negotiate-close",
             graceMs: 0,
           }),
-        ).rejects.toThrow(/save rejected/);
+        ).resolves.toEqual({
+          embedId: h.embedId,
+          childSessionId: "child",
+          outcome: {
+            kind: "kept-dirty-detached",
+            reason:
+              outcome === "timed_out"
+                ? "Embedded child session did not exit within shutdown grace period; kept running in background."
+                : "Embedded child session rejected shutdown; kept running in background.",
+          },
+        });
         expect(f.records.get("child")!.ephemeralLifecycle.kind).toBe("managed");
-        expect(f.host.closeSessionForEmbed).not.toHaveBeenCalled();
-        expect(f.host.callTool).toHaveBeenCalledWith(
+        expect(f.records.get("child")!.status).toBe("active");
+        expect(f.host.callTool).not.toHaveBeenCalled();
+        expect(f.host.closeSessionForEmbed).toHaveBeenCalledWith(
           "child",
-          "open_save",
-          {},
-          { caller: "app" },
+          "embed_parent_cleanup",
         );
+        expect(f.host.onEmbeddedViewportDetached).toHaveBeenCalledWith("child");
+        expect(f.host.persistSessionState).toHaveBeenCalledOnce();
       },
     );
-
-    it("keeps a dirty child detached when a save tool reports an error without text", async () => {
-      const f = fixture();
-      const h = await f.spawn();
-      f.patch("child", { sdkDirty: true });
-      f.host.callTool.mockResolvedValueOnce({
-        result: { isError: true, content: [] },
-      });
-      await expect(
-        f.manager.detachEmbed("parent", {
-          embedId: h.embedId,
-          dirtyPolicy: "save",
-          graceMs: 0,
-        }),
-      ).rejects.toThrow(/returned an error/);
-      expect(f.host.closeSessionForEmbed).not.toHaveBeenCalled();
-      expect(f.records.get("child")!.ephemeralLifecycle.kind).toBe("managed");
-    });
 
     it("fails closed when a scoped token outlives its parent, child, or allowed nesting", async () => {
       for (const change of [

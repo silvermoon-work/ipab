@@ -1,4 +1,4 @@
-import { useEffect } from "react";
+import { useEffect, useRef } from "react";
 import {
   AlertTriangle,
   ChevronLeft,
@@ -31,14 +31,13 @@ import {
   deriveRuntimeStatus,
   deriveSaveOutputStatus,
   describeCleanupFact,
+  describeNegotiationFact,
   describeProcessExitFact,
-  describeSaveConfirmationFact,
   formatExactTimestamp,
   formatLaunchCommand,
   formatSessionDuration,
   isDangerousCloseAction,
   isForceOrCleanupAction,
-  isNormalCloseAction,
   retentionStateLabel,
   sessionPrimaryTitle,
   sessionSourceLabel,
@@ -92,6 +91,7 @@ export interface SessionInspectorProps {
   readonly embedLimits?: Partial<EmbedLimitsConfig>;
   readonly embedExpanded?: boolean;
   readonly onToggleEmbedExpanded?: () => void;
+  readonly onFocusLiveView?: () => void;
   readonly liveSessionSnapshot?: EmbedSessionSnapshot | null;
   readonly onLiveSessionSnapshot?: (snapshot: EmbedSessionSnapshot) => void;
 }
@@ -117,9 +117,11 @@ export function SessionInspector({
   embedLimits,
   embedExpanded = true,
   onToggleEmbedExpanded,
+  onFocusLiveView,
   liveSessionSnapshot = null,
   onLiveSessionSnapshot,
 }: SessionInspectorProps) {
+  const liveViewSectionRef = useRef<HTMLDivElement | null>(null);
   useEffect(() => {
     if (!isNarrow || !entry || !onCloseNarrow || closeModalOpen) return;
     const onKeyDown = (event: KeyboardEvent) => {
@@ -226,24 +228,27 @@ export function SessionInspector({
     matchedDetail && !matchedDetail.session.isSelf
       ? matchedDetail.session.allowedCloseActions
       : [];
-  const normalActions = allowedActions.filter((opt) =>
-    isNormalCloseAction(opt.action),
-  );
-  const normalCloseEntryAction: ConsoleCloseAction | null = normalActions.some(
-    (opt) => opt.action === "save",
-  )
-    ? "save"
-    : normalActions.some((opt) => opt.action === "close")
-      ? "close"
-      : normalActions.some((opt) => opt.action === "discard")
-        ? "discard"
-        : null;
-  const cleanupNormalActions = normalActions.filter(
+  const hasCloseAction = allowedActions.some((opt) => opt.action === "close");
+  const cleanupNormalActions = allowedActions.filter(
     (opt) => opt.action === "cleanup",
   );
   const forceAndCleanupActions = allowedActions.filter((opt) =>
     isForceOrCleanupAction(opt.action),
   );
+
+  const handleReturnToApp = () => {
+    if (onFocusLiveView) {
+      onFocusLiveView();
+    } else if (!embedExpanded && onToggleEmbedExpanded) {
+      onToggleEmbedExpanded();
+    }
+    if (typeof liveViewSectionRef.current?.scrollIntoView === "function") {
+      liveViewSectionRef.current.scrollIntoView({
+        behavior: "smooth",
+        block: "nearest",
+      });
+    }
+  };
 
   const recentOps: readonly CloseOperationResponse[] =
     matchedDetail && Array.isArray(matchedDetail.recentOperations)
@@ -349,7 +354,7 @@ export function SessionInspector({
       )}
 
       {canEmbedSession && embedClient && embedExpanded && session && (
-        <div className="session-embed-section">
+        <div className="session-embed-section" ref={liveViewSectionRef}>
           <EmbeddedSessionFrame
             request={{
               kind: "session",
@@ -636,25 +641,23 @@ export function SessionInspector({
             </button>
           )}
 
-          {matchedDetail &&
-            !matchedDetail.session.isSelf &&
-            normalCloseEntryAction && (
-              <button
-                type="button"
-                className="btn btn-primary btn-sm"
-                data-testid="session-close-trigger"
-                disabled={busy}
-                onClick={(event) => {
-                  onRequestClose(
-                    matchedDetail.session.sessionId,
-                    normalCloseEntryAction,
-                    event.currentTarget,
-                  );
-                }}
-              >
-                关闭
-              </button>
-            )}
+          {matchedDetail && !matchedDetail.session.isSelf && hasCloseAction && (
+            <button
+              type="button"
+              className="btn btn-primary btn-sm"
+              data-testid="session-close-trigger"
+              disabled={busy}
+              onClick={(event) => {
+                onRequestClose(
+                  matchedDetail.session.sessionId,
+                  "close",
+                  event.currentTarget,
+                );
+              }}
+            >
+              关闭
+            </button>
+          )}
 
           {matchedDetail &&
             !matchedDetail.session.isSelf &&
@@ -706,7 +709,9 @@ export function SessionInspector({
                         );
                       }}
                     >
-                      {opt.label || closeActionDefaultLabel(opt.action)}
+                      {opt.action === "kill"
+                        ? closeActionDefaultLabel(opt.action)
+                        : opt.label || closeActionDefaultLabel(opt.action)}
                     </button>
                   ))}
                 </div>
@@ -732,14 +737,70 @@ export function SessionInspector({
 
         {matchedLastOp &&
           (() => {
-            const opBadge = closeOperationStatusLabel(matchedLastOp.status);
-            const saveFact = describeSaveConfirmationFact(matchedLastOp);
+            const opBadge = closeOperationStatusLabel(
+              matchedLastOp.status,
+              matchedLastOp.negotiation,
+            );
+            const negotiationFact = describeNegotiationFact(matchedLastOp);
             const processFact = describeProcessExitFact(matchedLastOp);
             const cleanupFact = describeCleanupFact(matchedLastOp);
+            const outcome = negotiationFact.outcome;
+            const panelRole =
+              matchedLastOp.status === "timed_out" ||
+              matchedLastOp.status === "failed" ||
+              matchedLastOp.status === "uncertain" ||
+              outcome === "timed_out" ||
+              outcome === "exited_abnormally" ||
+              cleanupFact.suggestRemoveOnly
+                ? "alert"
+                : "status";
+            const actionSessionId =
+              matchedDetail?.session.sessionId ?? matchedLastOp.sessionId;
+            const isNotSelf = !matchedDetail?.session.isSelf;
+            const canRetryClose =
+              isNotSelf &&
+              (matchedDetail
+                ? allowedActions.some((opt) => opt.action === "close")
+                : outcome === "rejected");
+            const canForceKill =
+              isNotSelf &&
+              (matchedDetail
+                ? allowedActions.some((opt) => opt.action === "kill")
+                : Boolean(actionSessionId));
+            const canReturnToApp = Boolean(canEmbedSession && embedClient);
+            const isRecoverableTimeout =
+              outcome === "timed_out" &&
+              negotiationFact.timeoutPhase === "negotiation_response" &&
+              (!matchedDetail ||
+                matchedDetail.session.status === "active" ||
+                matchedDetail.session.status === "detached");
+            const logRunId = matchedLastOp.runId ?? entry.runId;
+
+            const showVerifyBtn =
+              Boolean(onVerifyStatus) &&
+              (outcome === "timed_out" || matchedLastOp.status === "uncertain");
+            const showReturnToAppBtn =
+              canReturnToApp &&
+              (outcome === "rejected" || isRecoverableTimeout);
+            const showRetryCloseBtn =
+              canRetryClose &&
+              (outcome === "rejected" || outcome === "timed_out");
+            const showForceKillBtn =
+              canForceKill &&
+              (outcome === "rejected" || outcome === "timed_out");
+            const showLogsBtn =
+              Boolean(logRunId) && outcome === "exited_abnormally";
+            const hasFollowUpActions =
+              showVerifyBtn ||
+              showReturnToAppBtn ||
+              showRetryCloseBtn ||
+              showForceKillBtn ||
+              showLogsBtn;
+
             return (
               <div
                 className="close-result-panel"
-                role="status"
+                role={panelRole}
                 aria-label="最近操作结果"
                 data-testid="session-close-result-panel"
               >
@@ -753,16 +814,52 @@ export function SessionInspector({
                 <dl className="close-result-facts">
                   <div
                     className="close-result-fact-row"
-                    data-testid="close-fact-save"
+                    data-testid="close-fact-negotiation"
                   >
-                    <dt>保存确认</dt>
+                    <dt>协商结果</dt>
                     <dd>
-                      <span className={toneBadgeClass(saveFact.tone)}>
-                        {saveFact.label}
-                      </span>
+                      <div className="close-result-fact-badges">
+                        <span className={toneBadgeClass(negotiationFact.tone)}>
+                          {negotiationFact.label}
+                        </span>
+                        {negotiationFact.appCode && (
+                          <span
+                            className="badge badge-muted mono"
+                            data-testid="close-fact-app-code"
+                          >
+                            {negotiationFact.appCode}
+                          </span>
+                        )}
+                        {negotiationFact.usedLegacyFallback && (
+                          <span
+                            className="badge badge-muted"
+                            data-testid="close-fact-legacy-fallback"
+                          >
+                            兼容模式关闭
+                          </span>
+                        )}
+                      </div>
                       <span className="close-result-fact-detail">
-                        {saveFact.detail}
+                        {negotiationFact.detail}
                       </span>
+                      {outcome === "exited_gracefully" &&
+                        negotiationFact.outputCid && (
+                          <div
+                            className="close-result-output-row"
+                            data-testid="close-fact-output-cid"
+                          >
+                            <span
+                              className="mono"
+                              title={negotiationFact.outputCid}
+                            >
+                              {shortCid(negotiationFact.outputCid)}
+                            </span>
+                            <CopyContentLinkAction
+                              cid={negotiationFact.outputCid}
+                              compact
+                            />
+                          </div>
+                        )}
                     </dd>
                   </div>
 
@@ -804,25 +901,95 @@ export function SessionInspector({
                   </div>
                 </dl>
 
-                {matchedLastOp.error && (
-                  <div className="alert-banner close-result-error">
-                    <strong>失败 / 告警原因：</strong>
-                    {matchedLastOp.error}
-                  </div>
-                )}
+                {matchedLastOp.error &&
+                  matchedLastOp.error !== negotiationFact.appReason && (
+                    <div className="alert-banner close-result-error">
+                      <strong>失败 / 告警原因：</strong>
+                      {matchedLastOp.error}
+                    </div>
+                  )}
 
-                {matchedLastOp.status === "uncertain" && onVerifyStatus && (
+                {hasFollowUpActions && (
                   <div className="row-actions close-result-actions">
-                    <button
-                      type="button"
-                      className="btn btn-primary btn-sm"
-                      disabled={busy}
-                      data-testid="close-result-verify-btn"
-                      onClick={onVerifyStatus}
-                    >
-                      <RefreshCw size={13} aria-hidden="true" />
-                      刷新核验状态
-                    </button>
+                    {showVerifyBtn && onVerifyStatus && (
+                      <button
+                        type="button"
+                        className="btn btn-primary btn-sm"
+                        disabled={busy}
+                        data-testid="close-result-verify-btn"
+                        onClick={onVerifyStatus}
+                      >
+                        <RefreshCw size={13} aria-hidden="true" />
+                        刷新核验状态
+                      </button>
+                    )}
+
+                    {showReturnToAppBtn && (
+                      <button
+                        type="button"
+                        className={
+                          outcome === "rejected"
+                            ? "btn btn-primary btn-sm"
+                            : "btn btn-ghost btn-sm"
+                        }
+                        disabled={busy}
+                        data-testid="close-result-return-app-btn"
+                        onClick={handleReturnToApp}
+                      >
+                        回到应用
+                      </button>
+                    )}
+
+                    {showRetryCloseBtn && (
+                      <button
+                        type="button"
+                        className="btn btn-ghost btn-sm"
+                        disabled={busy}
+                        data-testid="close-result-retry-close-btn"
+                        onClick={(event) => {
+                          onRequestClose(
+                            actionSessionId,
+                            "close",
+                            event.currentTarget,
+                          );
+                        }}
+                      >
+                        重试关闭
+                      </button>
+                    )}
+
+                    {showForceKillBtn && (
+                      <button
+                        type="button"
+                        className="btn btn-danger btn-sm"
+                        disabled={busy}
+                        data-testid="close-result-force-kill-btn"
+                        onClick={(event) => {
+                          onRequestClose(
+                            actionSessionId,
+                            "kill",
+                            event.currentTarget,
+                          );
+                        }}
+                      >
+                        强制终止
+                      </button>
+                    )}
+
+                    {showLogsBtn && logRunId && (
+                      <button
+                        type="button"
+                        className="btn btn-ghost btn-sm"
+                        disabled={busy}
+                        data-testid="close-result-logs-btn"
+                        onClick={() => {
+                          onOpenLogs(logRunId);
+                        }}
+                      >
+                        <Terminal size={13} aria-hidden="true" />
+                        查看日志（Logs）
+                      </button>
+                    )}
                   </div>
                 )}
               </div>

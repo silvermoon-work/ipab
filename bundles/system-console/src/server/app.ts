@@ -1,4 +1,8 @@
-import { IpabAbiError, type IpabAppContext } from "@ipab/app-sdk";
+import {
+  IpabAbiError,
+  registerShutdownHandler,
+  type IpabAppContext,
+} from "@ipab/app-sdk";
 import { CID } from "multiformats/cid";
 import { sha256 } from "multiformats/hashes/sha2";
 import {
@@ -58,6 +62,7 @@ export const consoleConfigSchema = z
         "connections",
         "storage",
         "diagnostics",
+        "profile",
       ])
       .default("files"),
   })
@@ -105,8 +110,6 @@ const closePreviewInput = z
   .object({
     sessionId: z.string().min(1).max(128),
     action: z.enum([
-      "save",
-      "discard",
       "close",
       "cleanup",
       "kill",
@@ -193,7 +196,9 @@ const embedOpenInput = z.discriminatedUnion("kind", [
 const embedDetachInput = z
   .object({
     embedId: z.string().min(1).max(128),
-    dirtyPolicy: z.enum(["keep-detached", "save", "discard"]).optional(),
+    dirtyPolicy: z
+      .enum(["negotiate-close", "keep-detached"])
+      .default("negotiate-close"),
     graceMs: z.number().int().min(0).max(600_000).optional(),
   })
   .strict();
@@ -436,6 +441,33 @@ export function formatOverviewSummary(
   ];
   if (webUrl) lines.push(`Web UI: ${webUrl}`);
   return lines.join("\n");
+}
+
+function formatCloseOperationSummary(
+  prefix: string,
+  op: CloseOperationResponse,
+): string {
+  const parts: string[] = [`status=${op.status}`];
+  if (op.negotiation) {
+    parts.push(`outcome=${op.negotiation.outcome}`);
+    if (op.negotiation.timeoutPhase) {
+      parts.push(`timeoutPhase=${op.negotiation.timeoutPhase}`);
+    }
+    if (op.negotiation.appCode) {
+      parts.push(`appCode=${op.negotiation.appCode}`);
+    }
+    if (op.negotiation.appReason) {
+      parts.push(`appReason=${op.negotiation.appReason}`);
+    }
+  }
+  parts.push(`processExited=${String(op.processExited)}`);
+  if (op.recordRemoved !== undefined) {
+    parts.push(`recordRemoved=${String(op.recordRemoved)}`);
+  }
+  if (op.outputCleanup !== undefined) {
+    parts.push(`outputCleanup=${op.outputCleanup.status}`);
+  }
+  return `${prefix} ${op.operationId}: ${parts.join(", ")}.`;
 }
 
 function optObj(input: unknown): unknown {
@@ -860,20 +892,11 @@ export function createSystemConsoleMcpDefinition(
         async handler(input, { signal }) {
           const parsed = closeCommitInput.parse(input);
           const data = await service.closeCommit(parsed, signal);
-          const extraParts: string[] = [];
-          if (data.recordRemoved !== undefined) {
-            extraParts.push(`recordRemoved=${String(data.recordRemoved)}`);
-          }
-          if (data.outputCleanup !== undefined) {
-            extraParts.push(`outputCleanup=${data.outputCleanup.status}`);
-          }
-          const extra =
-            extraParts.length > 0 ? `, ${extraParts.join(", ")}` : "";
           return {
             content: [
               {
                 type: "text",
-                text: `Close operation ${data.operationId}: status=${data.status}, savedConfirmed=${String(data.savedConfirmed)}, processExited=${String(data.processExited)}${extra}.`,
+                text: formatCloseOperationSummary("Close operation", data),
               },
             ],
             structuredContent: data as unknown as Record<string, unknown>,
@@ -896,20 +919,11 @@ export function createSystemConsoleMcpDefinition(
           const parsed = closeStatusInput.parse(input);
           const data = await service.closeStatus(parsed, signal);
           const op = data.operation;
-          const extraParts: string[] = [];
-          if (op.recordRemoved !== undefined) {
-            extraParts.push(`recordRemoved=${String(op.recordRemoved)}`);
-          }
-          if (op.outputCleanup !== undefined) {
-            extraParts.push(`outputCleanup=${op.outputCleanup.status}`);
-          }
-          const extra =
-            extraParts.length > 0 ? `, ${extraParts.join(", ")}` : "";
           return {
             content: [
               {
                 type: "text",
-                text: `Operation ${op.operationId}: status=${op.status}, processExited=${String(op.processExited)}${extra}.`,
+                text: formatCloseOperationSummary("Operation", op),
               },
             ],
             structuredContent: data as unknown as Record<string, unknown>,
@@ -1034,7 +1048,21 @@ export async function startSystemConsole(
   const server = createMcpAppServer(mcp, { readAppAsset: readAsset });
   let channel: Awaited<ReturnType<IpabAppContext["openChannel"]>> | undefined;
   let unsubClose: (() => void) | undefined;
+  let unsubShutdown: (() => void) | undefined;
   let onStop: (() => void) | undefined;
+  let teardownPromise: Promise<void> | undefined;
+
+  const teardown = (): Promise<void> => {
+    if (!teardownPromise) {
+      teardownPromise = Promise.allSettled([
+        server.close(),
+        channel && !channel.closed
+          ? channel.close("closed")
+          : Promise.resolve(),
+      ]).then(() => undefined);
+    }
+    return teardownPromise;
+  };
 
   try {
     channel = await context.openChannel(
@@ -1053,6 +1081,15 @@ export async function startSystemConsole(
       };
       onStop = finish;
       unsubClose = channel!.onClose(finish);
+      unsubShutdown = registerShutdownHandler(context, (request) => ({
+        accepted: true,
+        code: "CLEAN_CLOSE",
+        finalize: async () => {
+          if (request.signal.aborted) return;
+          finish();
+          await teardown();
+        },
+      }));
       process.on("SIGINT", finish);
       process.on("SIGTERM", finish);
       options.signal?.addEventListener("abort", finish, { once: true });
@@ -1061,15 +1098,13 @@ export async function startSystemConsole(
       }
     });
   } finally {
+    unsubShutdown?.();
     if (onStop) {
       process.removeListener("SIGINT", onStop);
       process.removeListener("SIGTERM", onStop);
       options.signal?.removeEventListener("abort", onStop);
     }
     unsubClose?.();
-    await Promise.allSettled([
-      server.close(),
-      channel && !channel.closed ? channel.close("closed") : Promise.resolve(),
-    ]);
+    await teardown();
   }
 }

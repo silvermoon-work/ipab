@@ -368,9 +368,19 @@ export function fakeManagedApp(
       },
     }),
     exited,
+    supportsShutdownNegotiation: true,
     closeCount: 0,
     crash() {
       settle(false, true);
+    },
+    requestShutdown(params) {
+      settle(false);
+      return Promise.resolve({
+        version: 1,
+        kind: "lifecycle.shutdown.response",
+        requestId: params.requestId,
+        decision: "accepted",
+      });
     },
     close(closeOptions) {
       handle.closeCount += 1;

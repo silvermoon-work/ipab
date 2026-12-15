@@ -391,6 +391,24 @@ async function createChannelMcpApp(options?: {
       metadata: { lifecycle: { kind: "open-v1" } },
     }),
     exited,
+    supportsShutdownNegotiation: true,
+    requestShutdown: async (params) => {
+      await pair.serverSide.close("shutdown_negotiation");
+      await server.close().catch(() => {});
+      resolveExit({
+        code: 0,
+        signal: null,
+        exitCode: 0,
+        cancelled: false,
+        outputCid: null,
+      });
+      return {
+        version: 1,
+        kind: "lifecycle.shutdown.response",
+        requestId: params.requestId,
+        decision: "accepted",
+      };
+    },
     close: async (closeOptions) => {
       await pair.serverSide.close(closeOptions?.reason);
       await server.close().catch(() => {});
@@ -649,11 +667,18 @@ describe("Daemon Browser Host (Phase 3 TC-05, TC-06, TC-07)", () => {
           ),
       });
       await closing;
-      expect(fetch).toHaveBeenCalledTimes(1);
       expect(closeButton.disabled).toBe(false);
       if (outcome === "dirty") {
-        expect(modal.classList.add).toHaveBeenCalledWith("visible");
+        // Browser Host no longer intercepts dirty close with a business Save & Close modal;
+        // clicking close invokes /close directly for OS-style shutdown negotiation.
+        expect(fetch).toHaveBeenCalledTimes(2);
+        expect(fetch).toHaveBeenLastCalledWith(
+          "/ui/sessions/s1/close",
+          expect.objectContaining({ method: "POST" }),
+        );
+        expect(modal.classList.add).not.toHaveBeenCalled();
       } else {
+        expect(fetch).toHaveBeenCalledTimes(1);
         expect(modal.classList.add).not.toHaveBeenCalled();
         expect(banner.textContent).toContain("pending App operation failed");
       }
@@ -1993,8 +2018,8 @@ describe("Daemon Browser Host (Phase 3 TC-05, TC-06, TC-07)", () => {
     });
     expect(postEvents.status).toBe(405);
 
-    // Finish session with saved outputCid -> terminal SSE immediately closes & host page shows saved outputCid
-    await registry.closeSession({ sessionId, save: true });
+    // Finish session with confirmed outputCid -> terminal SSE immediately closes & host page shows outputCid
+    app.triggerExit({ code: 0, outputCid: FAKE_BUNDLE_CID });
     await new Promise((r) => setTimeout(r, 40));
 
     const sseTerminal = await sendRawHttp({
@@ -2185,7 +2210,7 @@ describe(
       expect(r401.status).toBe(401);
 
       // Error status mappings: 404, 400, 409, 500 (Error and non-Error)
-      const closeSpy = vi.spyOn(registry, "closeSession");
+      const closeSpy = vi.spyOn(registry, "requestGracefulShutdown");
       closeSpy.mockRejectedValueOnce(
         new SessionRegistryError("SESSION_NOT_FOUND", "missing"),
       );
@@ -2273,6 +2298,168 @@ describe(
       ).toBe(500);
 
       closeSpy.mockRestore();
+    });
+
+    it("TC-20: maps all 4 shutdown negotiation outcomes on POST /ui/sessions/:id/close and omits close-save-btn", async () => {
+      activeHarness = await startBrowserHostHarness();
+      const { endpoint, service } = activeHarness;
+      const registry = service.sessionRegistry;
+      const app = await createChannelMcpApp();
+      activeHarness.queueApp(app);
+      const opened = await registry.openSession({
+        target: FAKE_BUNDLE_CID,
+        swarm: LOCAL_SWARM_URL,
+        openBrowser: false,
+      });
+      const sessionId = opened.session.sessionId;
+      const token = registry.getSessionUiToken(sessionId)!;
+      const hostHeader = `127.0.0.1:${String(endpoint.port)}`;
+      const headers = {
+        host: hostHeader,
+        [UI_RPC_HEADER_NAME]: "1",
+        cookie: `${UI_SESSION_COOKIE_NAME}=${token}`,
+      };
+
+      // Rendered page must not expose business-coupled close-save-btn.
+      const page = await sendRawHttp({
+        port: endpoint.port,
+        method: "GET",
+        path: `/ui/sessions/${sessionId}`,
+        headers: {
+          host: hostHeader,
+          cookie: `${UI_SESSION_COOKIE_NAME}=${token}`,
+        },
+      });
+      expect(page.status).toBe(200);
+      expect(page.body).not.toContain("close-save-btn");
+
+      const closePath = `/ui/sessions/${sessionId}/close`;
+      const spy = vi.spyOn(registry, "requestGracefulShutdown");
+
+      // 1. rejected -> HTTP 409
+      spy.mockResolvedValueOnce({
+        sessionId,
+        status: "active",
+        saved: false,
+        outputCid: null,
+        negotiation: {
+          outcome: "rejected",
+          decision: "rejected",
+          appReason: "unsaved edits in buffer",
+          appCode: "UNSAVED_CHANGES",
+          timeoutPhase: null,
+          usedLegacyFallback: false,
+          exitCode: null,
+          signal: null,
+        },
+      });
+      const rejectedRes = await sendRawHttp({
+        port: endpoint.port,
+        method: "POST",
+        path: closePath,
+        headers,
+      });
+      expect(rejectedRes.status).toBe(409);
+      const rejectedBody = JSON.parse(rejectedRes.body) as Record<
+        string,
+        unknown
+      >;
+      expect(rejectedBody.code).toBe("SESSION_CLOSE_REJECTED");
+      expect(rejectedBody.outcome).toBe("rejected");
+      expect(rejectedBody.error).toContain("unsaved edits in buffer");
+
+      // 2. timed_out -> HTTP 409
+      spy.mockResolvedValueOnce({
+        sessionId,
+        status: "active",
+        saved: false,
+        outputCid: null,
+        negotiation: {
+          outcome: "timed_out",
+          decision: "no_response",
+          appReason: "timed out waiting",
+          appCode: "NEGOTIATION_TIMEOUT",
+          timeoutPhase: "negotiation_response",
+          usedLegacyFallback: false,
+          exitCode: null,
+          signal: null,
+        },
+      });
+      const timedOutRes = await sendRawHttp({
+        port: endpoint.port,
+        method: "POST",
+        path: closePath,
+        headers,
+      });
+      expect(timedOutRes.status).toBe(409);
+      const timedOutBody = JSON.parse(timedOutRes.body) as Record<
+        string,
+        unknown
+      >;
+      expect(timedOutBody.code).toBe("SESSION_CLOSE_TIMEOUT");
+      expect(timedOutBody.outcome).toBe("timed_out");
+      expect(timedOutBody.canForceKill).toBe(true);
+
+      // 3. exited_abnormally -> HTTP 409
+      spy.mockResolvedValueOnce({
+        sessionId,
+        status: "crashed",
+        saved: false,
+        outputCid: null,
+        negotiation: {
+          outcome: "exited_abnormally",
+          decision: "accepted",
+          appReason: null,
+          appCode: null,
+          timeoutPhase: null,
+          usedLegacyFallback: false,
+          exitCode: 1,
+          signal: null,
+        },
+      });
+      const abnormalRes = await sendRawHttp({
+        port: endpoint.port,
+        method: "POST",
+        path: closePath,
+        headers,
+      });
+      expect(abnormalRes.status).toBe(409);
+      const abnormalBody = JSON.parse(abnormalRes.body) as Record<
+        string,
+        unknown
+      >;
+      expect(abnormalBody.code).toBe("SESSION_EXITED_ABNORMALLY");
+      expect(abnormalBody.outcome).toBe("exited_abnormally");
+
+      // 4. exited_gracefully -> HTTP 200
+      spy.mockResolvedValueOnce({
+        sessionId,
+        status: "finished",
+        saved: true,
+        outputCid: FAKE_BUNDLE_CID,
+        negotiation: {
+          outcome: "exited_gracefully",
+          decision: "accepted",
+          appReason: "draft suspended",
+          appCode: "DRAFT_SUSPENDED",
+          timeoutPhase: null,
+          usedLegacyFallback: false,
+          exitCode: 0,
+          signal: null,
+        },
+      });
+      const okRes = await sendRawHttp({
+        port: endpoint.port,
+        method: "POST",
+        path: closePath,
+        headers,
+      });
+      expect(okRes.status).toBe(200);
+      const okBody = JSON.parse(okRes.body) as Record<string, unknown>;
+      expect(okBody.outcome).toBe("exited_gracefully");
+      expect(okBody.outputCid).toBe(FAKE_BUNDLE_CID);
+
+      spy.mockRestore();
     });
   },
 );

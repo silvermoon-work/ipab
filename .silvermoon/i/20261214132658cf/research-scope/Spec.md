@@ -1,14 +1,20 @@
 # 调研范围
 
-> 本文件是 `research-scope`
-> 阶段的主入口模板（非机器强制），可按需调整或在本目录增设支撑文档。默认
-> `consensus`：只列出需要调研的关键问题列表（不写技术风险、不确定点或调研结论），提交后请用户逐项确认是否关注，并补充用户关注的其他问题。
+> Idea ID：`20261214132658cf`（alias：`graceful-shutdown-negotiation`）
+> 本文件只列出需要调研的关键问题列表，不写技术风险、不确定点或调研结论。
 
 ## 待调研关键问题
 
-<!-- 在“用户关注”列标记 [x]（用户关注）或 [ ]（Agent 补充调研），用户可直接勾选或追加新行。 -->
-
-| 用户关注 | 调研问题        |
-| -------- | --------------- |
-| [ ]      | <!-- 问题 1 --> |
-| [ ]      | <!-- 问题 2 --> |
+| 用户关注 | 调研问题                                                                                                                                                                                                                                                                                                                                                                     |
+| -------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| [x]      | Layer 0 协议边界与传输载体：Host ↔ App 的统一「预先退出通知 / 协商退出」协议应落在哪一层（`@ipab/app-sdk` 进程 IPC / `IpabAppContext` 原语、`KernelChannel` 控制帧或 MCP 协议层），其请求、响应、拒绝原因与超时契约应如何定义？                                                                                                                                              |
+| [x]      | 协商退出状态机与四态结果映射：Host 侧如何精确定义并区分「已优雅退出」「App 拒绝/暂不可安全退出（附 App 原因）」「等待退出超时（不静默强杀）」「进程异常退出」四种结果，并与 `SessionRegistry` 现有状态及 `controlVersion` 协同？                                                                                                                                             |
+| [x]      | `@ipab/open-sdk` Open App 的默认协商退出策略：可编辑 Open App 收到协商退出通知时，在干净态与脏态（`dirty === true`）下如何自主完成安全收尾（如本机草稿暂存 Hot Exit 后退出或拒绝并提示用户在 App 内处理），并确保最终 `outputCid` 严格等于最近确认的 `confirmedCid`（或 `inputCid`）且绝不隐式写回或自动发布？                                                               |
+| [x]      | System Console 与 Daemon 控制面去耦合方案：如何从 `SystemConsoleHost`、`SessionRegistry` 与 Console 前端移除对 `open` / `readOnly` / `dirty` / `hasSaveTool` / `hasFinishTool` 及 `save` / `discard` 动作的业务耦合，将运行中非自身会话入口统一为「关闭（协商退出）」与「强制终止（Force Kill）」，同时完整保留已结束会话的 `remove` / `remove-with-output` 守卫与自关保护？ |
+| [x]      | 多关闭入口的统一语义：除 System Console 外，`ipab session close`、MCP `session_close`、Browser Host `POST /ui/sessions/:id/close`、`detached` 空闲超时回收、Embedded 子 Session 回收（`embed_parent_cleanup`）与 Daemon 关停（`/v1/daemon/shutdown`）如何统一接入或协同新的协商退出协议？                                                                                    |
+| [x]      | 存量/旧版 App 与 CLI-origin 会话的兼容降级：对未注册协商退出处理器的存量/第三方 App、只读/无状态 `exec` App 以及无子进程句柄的 CLI-origin 会话，Host 如何安全探测并执行兼容降级关闭，且在失败或超时时绝不静默升级为 Force Kill？                                                                                                                                             |
+| [ ]      | 宽限期、并发与幂等重入：协商通知响应超时与进程退出宽限期如何划分，面对重复触发关闭、协商中途 App 主动退出、协商期间显式触发 Force Kill 或 Daemon 关停时如何保证幂等与无竞态？                                                                                                                                                                                                |
+| [ ]      | `@ipab/mcp-apps-sdk` 与嵌入式子 Session 协作：父 Session 或嵌入式子 Session 收到协商退出通知时，子 Session 清理、viewport 撤销、MCP Server/Channel 拆卸顺序以及 `EmbeddedSessionFrame` 的交互应如何衔接？                                                                                                                                                                    |
+| [ ]      | 仓内内置 App、示例 App 与项目模板接入清单：`open-note`、`system-console`、`swarm-explorer`、`template-viewer`、`testcase-viewer`、`hub-ui` 及 `templates/{open-app,mcp-app,web-app}` 各自需要如何适配新协议并保持 SDK 导出兼容？                                                                                                                                             |
+| [ ]      | 跨平台（Windows / Linux / macOS）进程退出与回收行为：在 Windows 缺乏 POSIX `SIGTERM` 语义的前提下，基于 IPC 的协商退出与 Force Kill 进程树回收（`killProcessTree`）如何保证跨平台一致且不遗留僵尸进程或文件锁？                                                                                                                                                              |
+| [ ]      | Web UI 与 MCP Apps 双入口的结果展示与无障碍体验：Console 前端如何清晰呈现四态结果（含 App 拒绝原因与超时后的回到 App / 重试 / 显式 Force Kill 引导），并保持不抢焦点、`Escape` 取消、焦点恢复与窄屏可用？                                                                                                                                                                    |

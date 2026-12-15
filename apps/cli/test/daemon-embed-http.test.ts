@@ -447,7 +447,9 @@ describe("daemon-embed-http (TC-E16..TC-E20)", () => {
       isProcessAlive: () => true,
       startManagedApp: () => prebuilt[mockIdx++]!,
     });
-    cleanups.push(() => registry.shutdown());
+    cleanups.push(async () => {
+      await registry.shutdown();
+    });
 
     const browserHost = createDaemonBrowserHostHandler(registry, {
       getPort: () => daemonPort,

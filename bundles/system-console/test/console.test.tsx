@@ -1,9 +1,12 @@
 // @vitest-environment jsdom
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { createElement } from "react";
 import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { describe, expect, it, vi } from "vitest";
 import { ConsoleApp } from "../src/shared/ConsoleApp.js";
+import { SessionInspector } from "../src/shared/SessionInspector.js";
 import { copyTextWithFallback } from "../src/shared/clipboard.js";
 import {
   closeActionConfirmButtonLabel,
@@ -14,8 +17,8 @@ import {
   deriveRuntimeStatus,
   deriveSaveOutputStatus,
   describeCleanupFact,
+  describeNegotiationFact,
   describeProcessExitFact,
-  describeSaveConfirmationFact,
   extractConsoleErrorCode,
   formatExactTimestamp,
   formatLaunchCommand,
@@ -31,12 +34,18 @@ import { createMcpConsoleClient } from "../src/web/mcp-view.js";
 import {
   formatCidContentLink,
   parentDirPath,
+  type ConnectionsResponse,
   type ConsoleClientPort,
+  type ConsoleEmbedClientPort,
   type ConsoleFsEntry,
   type ConsoleFsListResponse,
   type ConsoleFsSearchResponse,
+  type DiagnosticsResponse,
   type InitialConsoleBootstrap,
+  type OverviewResponse,
   type RunEntry,
+  type RunsResponse,
+  type StorageResponse,
   type SwarmCatalogEntry,
   type SwarmsResponse,
 } from "../src/shared/model.js";
@@ -85,24 +94,65 @@ async function selectSwarmViaMenu(
   });
 }
 
-async function selectGlobalViewViaMenu(
+async function selectWorkspaceTab(
   container: HTMLElement,
-  viewId: "runs" | "overview" | "connections" | "storage" | "diagnostics",
+  workspace: "files" | "runs",
+): Promise<void> {
+  const btn = container.querySelector<HTMLButtonElement>(
+    `[data-testid="workspace-tab-${workspace}"]`,
+  );
+  if (!btn) {
+    throw new Error(`Missing workspace tab button for ${workspace}`);
+  }
+  await act(async () => {
+    btn.click();
+    await Promise.resolve();
+  });
+}
+
+async function openSystemSettingsViaMenu(
+  container: HTMLElement,
+  section?: "connections" | "storage" | "diagnostics" | "profile",
 ): Promise<void> {
   await act(async () => {
     openSwarmProfileMenu(container);
     await Promise.resolve();
   });
-  const item = document.querySelector<HTMLElement>(
-    `[data-global-view="${viewId}"]`,
+  if (section === "profile") {
+    const profileItem = document.querySelector<HTMLElement>(
+      '[data-testid="menu-open-profile"]',
+    );
+    if (!profileItem) {
+      throw new Error("Missing menu-open-profile item");
+    }
+    await act(async () => {
+      profileItem.click();
+      await Promise.resolve();
+    });
+    return;
+  }
+  const settingsItem = document.querySelector<HTMLElement>(
+    '[data-testid="menu-open-system-settings"]',
   );
-  if (!item) {
-    throw new Error(`Missing global view menu item for ${viewId}`);
+  if (!settingsItem) {
+    throw new Error("Missing menu-open-system-settings item");
   }
   await act(async () => {
-    item.click();
+    settingsItem.click();
     await Promise.resolve();
   });
+  if (section) {
+    const navBtn = container.querySelector<HTMLButtonElement>(
+      `[data-testid="system-nav-${section}"]`,
+    );
+    if (!navBtn) {
+      throw new Error(`Missing system-nav-${section} button`);
+    }
+    await act(async () => {
+      navBtn.click();
+      await Promise.resolve();
+    });
+  }
 }
 
 function sampleBootstrap(): InitialConsoleBootstrap {
@@ -392,14 +442,14 @@ function makeFakeClient(): ConsoleClientPort {
           isSelf: false,
           allowedCloseActions: [
             {
-              action: "save",
-              label: "Finish & Save",
-              consequence: "Saves and exits.",
+              action: "close",
+              label: "关闭",
+              consequence: "协商关闭会话",
             },
             {
-              action: "discard",
-              label: "Discard & Close",
-              consequence: "Discards edits.",
+              action: "kill",
+              label: "强制终止",
+              consequence: "直接终止进程树",
             },
           ],
         },
@@ -567,10 +617,18 @@ function makeFakeClient(): ConsoleClientPort {
         operationId: "op-99",
         sessionId: "sess-1",
         runId: "r1",
-        action: "save",
+        action: "close",
         status: "completed",
-        saveRequested: true,
-        savedConfirmed: true,
+        negotiation: {
+          outcome: "exited_gracefully",
+          decision: "accepted",
+          appReason: "已暂存本机草稿并优雅退出",
+          appCode: "DRAFT_SUSPENDED",
+          timeoutPhase: null,
+          usedLegacyFallback: false,
+          exitCode: 0,
+          signal: null,
+        },
         outputCid: "bafkreifinal",
         candidateOutputCid: "bafkreifinal",
         processExited: true,
@@ -587,10 +645,18 @@ function makeFakeClient(): ConsoleClientPort {
             operationId,
             sessionId: "sess-1",
             runId: "r1",
-            action: "save",
+            action: "close",
             status: "completed",
-            saveRequested: true,
-            savedConfirmed: true,
+            negotiation: {
+              outcome: "exited_gracefully",
+              decision: "accepted",
+              appReason: "已暂存本机草稿并优雅退出",
+              appCode: "DRAFT_SUSPENDED",
+              timeoutPhase: null,
+              usedLegacyFallback: false,
+              exitCode: 0,
+              signal: null,
+            },
             outputCid: "bafkreifinal",
             candidateOutputCid: "bafkreifinal",
             processExited: true,
@@ -623,16 +689,26 @@ describe("System Console UI & dual adapters (mock)", { tags: ["mock"] }, () => {
         await Promise.resolve();
       });
       expect(container.textContent).toContain("IPAB Console");
-      expect(container.textContent).toContain("unknown (not estimated)");
+      // defaultTab: "overview" automatically falls back to "空间与连接"
+      expect(
+        container.querySelector('[data-testid="global-system-view"]'),
+      ).toBeTruthy();
+      expect(
+        container
+          .querySelector('[data-testid="system-nav-connections"]')
+          ?.getAttribute("aria-selected"),
+      ).toBe("true");
+      expect(container.textContent).toContain("空间与连接");
 
-      // Switch to Sessions, select row (auto-inspects session), inspect log, preview close -> Escape cancel -> preview -> confirm
+      // Switch to Sessions via top bar segmented control, select row, inspect log, preview close -> Escape cancel -> preview -> confirm
       const buttons = () => [...container.querySelectorAll("button")];
-      await act(async () => {
-        buttons()
-          .find((b) => b.textContent === "Sessions")!
-          .click();
-        await Promise.resolve();
-      });
+      await selectWorkspaceTab(container, "runs");
+      expect(
+        container.querySelector('[data-testid="global-system-view"]'),
+      ).toBeNull();
+      expect(
+        container.querySelector('[data-testid="sessions-view"]'),
+      ).toBeTruthy();
       await act(async () => {
         container
           .querySelector<HTMLButtonElement>('[data-session-key="run:r1"]')!
@@ -674,28 +750,31 @@ describe("System Console UI & dual adapters (mock)", { tags: ["mock"] }, () => {
       });
       await act(async () => {
         buttons()
-          .find((b) => b.textContent === "确认先保存再关闭")!
+          .find((b) => b.textContent === "确认关闭会话")!
           .click();
         await Promise.resolve();
       });
       expect(client.closeCommit).toHaveBeenCalledWith(
         expect.objectContaining({ confirmed: true, ticket: "ticket-1" }),
       );
-      expect(container.textContent).toContain("savedConfirmed=true");
+      expect(container.textContent).toContain("outcome=exited_gracefully");
       await act(async () => {
         buttons()
           .find((b) => buttonLabel(b) === "Dismiss")!
           .click();
         await Promise.resolve();
       });
-      expect(container.textContent).not.toContain("savedConfirmed=true");
+      expect(container.textContent).not.toContain("outcome=exited_gracefully");
 
-      // Connections (Swarms) + Probe Hubs
-      await selectGlobalViewViaMenu(container, "connections");
-      expect(container.textContent).toContain("reach:not-applicable");
+      // Connections (空间与连接) + Probe All
+      await openSystemSettingsViaMenu(container, "connections");
+      expect(container.textContent).toContain("空间与连接");
+      expect(container.textContent).toContain("本机");
       await act(async () => {
-        buttons()
-          .find((b) => buttonLabel(b) === "Probe Hubs")!
+        container
+          .querySelector<HTMLButtonElement>(
+            '[data-testid="connections-probe-all"]',
+          )!
           .click();
         await Promise.resolve();
       });
@@ -703,15 +782,19 @@ describe("System Console UI & dual adapters (mock)", { tags: ["mock"] }, () => {
 
       // Storage & Diagnostics (malicious path rendered as plain text, not executed)
       await act(async () => {
-        buttons()
-          .find((b) => b.textContent === "Storage")!
+        container
+          .querySelector<HTMLButtonElement>(
+            '[data-testid="system-nav-storage"]',
+          )!
           .click();
         await Promise.resolve();
       });
-      expect(container.textContent).toContain("unknown (null)");
+      expect(container.textContent).toContain("未估算");
       await act(async () => {
-        buttons()
-          .find((b) => b.textContent === "Diagnostics")!
+        container
+          .querySelector<HTMLButtonElement>(
+            '[data-testid="system-nav-diagnostics"]',
+          )!
           .click();
         await Promise.resolve();
       });
@@ -724,12 +807,12 @@ describe("System Console UI & dual adapters (mock)", { tags: ["mock"] }, () => {
       );
       await act(async () => {
         buttons()
-          .find((b) => buttonLabel(b) === "Refresh")!
+          .find((b) => buttonLabel(b) === "刷新")!
           .click();
         await Promise.resolve();
       });
       expect(container.textContent).toContain("daemon temporarily unavailable");
-      expect(container.textContent).toContain("Showing last known (stale)");
+      expect(container.textContent).toContain("显示上次观测结果");
       expect(container.textContent).toContain("/docs/<script>bad</script>");
 
       // Unmount only tears down UI; never invokes closePreview/closeCommit
@@ -847,23 +930,23 @@ describe("System Console UI & dual adapters (mock)", { tags: ["mock"] }, () => {
       });
       const buttons = () => [...container.querySelectorAll("button")];
 
-      // Polling advances while visible, pauses while hidden, resumes on visible
-      const beforePoll = vi.mocked(client.overview).mock.calls.length;
+      // Polling advances while visible, pauses while hidden, resumes on visible (defaultTab: "overview" -> "connections")
+      const beforePoll = vi.mocked(client.connections).mock.calls.length;
       await act(async () => {
         await vi.advanceTimersByTimeAsync(3100);
       });
-      expect(vi.mocked(client.overview).mock.calls.length).toBeGreaterThan(
+      expect(vi.mocked(client.connections).mock.calls.length).toBeGreaterThan(
         beforePoll,
       );
       Object.defineProperty(document, "visibilityState", {
         configurable: true,
         value: "hidden",
       });
-      const hiddenCount = vi.mocked(client.overview).mock.calls.length;
+      const hiddenCount = vi.mocked(client.connections).mock.calls.length;
       await act(async () => {
         await vi.advanceTimersByTimeAsync(6200);
       });
-      expect(vi.mocked(client.overview).mock.calls.length).toBe(hiddenCount);
+      expect(vi.mocked(client.connections).mock.calls.length).toBe(hiddenCount);
       Object.defineProperty(document, "visibilityState", {
         configurable: true,
         value: "visible",
@@ -872,17 +955,12 @@ describe("System Console UI & dual adapters (mock)", { tags: ["mock"] }, () => {
         document.dispatchEvent(new Event("visibilitychange"));
         await Promise.resolve();
       });
-      expect(vi.mocked(client.overview).mock.calls.length).toBeGreaterThan(
+      expect(vi.mocked(client.connections).mock.calls.length).toBeGreaterThan(
         hiddenCount,
       );
 
       // Runs: select row, inspect log pagination + stderr + close logs, switch scope tab
-      await act(async () => {
-        buttons()
-          .find((b) => b.textContent === "Sessions")!
-          .click();
-        await Promise.resolve();
-      });
+      await selectWorkspaceTab(container, "runs");
       await act(async () => {
         container
           .querySelector<HTMLButtonElement>('[data-session-key="run:r1"]')!
@@ -941,19 +1019,13 @@ describe("System Console UI & dual adapters (mock)", { tags: ["mock"] }, () => {
       );
 
       // Partial storage warning + missing count
-      await selectGlobalViewViaMenu(container, "storage");
-      expect(container.textContent).toContain(
-        "Partial observation (missing_blocks)",
-      );
-      expect(container.textContent).toContain("missing (1)");
+      await openSystemSettingsViaMenu(container, "storage");
+      expect(container.textContent).toContain("部分观测");
+      expect(container.textContent).toContain("missing_blocks");
+      expect(container.textContent).toContain("缺失 1 块");
 
       // Inspect session error & close preview/commit errors handled gracefully
-      await act(async () => {
-        buttons()
-          .find((b) => b.textContent === "Sessions")!
-          .click();
-        await Promise.resolve();
-      });
+      await selectWorkspaceTab(container, "runs");
       await act(async () => {
         buttons()
           .find((b) => b.textContent.includes("全部"))!
@@ -1017,8 +1089,10 @@ describe("System Console UI & dual adapters (mock)", { tags: ["mock"] }, () => {
         nextCursor: null,
       });
       await act(async () => {
-        buttons()
-          .find((b) => buttonLabel(b) === "Refresh")!
+        container
+          .querySelector<HTMLButtonElement>(
+            '[data-testid="sessions-refresh-btn"]',
+          )!
           .click();
         await Promise.resolve();
       });
@@ -1052,14 +1126,16 @@ describe("System Console UI & dual adapters (mock)", { tags: ["mock"] }, () => {
         ],
         nextCursor: null,
       });
-      await selectGlobalViewViaMenu(container, "connections");
+      await openSystemSettingsViaMenu(container, "connections");
       expect(container.textContent).toContain("HUB_UNAVAILABLE");
       vi.mocked(client.refresh).mockRejectedValueOnce(
         new Error("probe failed"),
       );
       await act(async () => {
-        buttons()
-          .find((b) => buttonLabel(b) === "Probe Hubs")!
+        container
+          .querySelector<HTMLButtonElement>(
+            '[data-testid="connections-probe-all"]',
+          )!
           .click();
         await Promise.resolve();
       });
@@ -1074,12 +1150,16 @@ describe("System Console UI & dual adapters (mock)", { tags: ["mock"] }, () => {
         nextCursor: null,
       });
       await act(async () => {
-        buttons()
-          .find((b) => b.textContent === "Diagnostics")!
+        container
+          .querySelector<HTMLButtonElement>(
+            '[data-testid="system-nav-diagnostics"]',
+          )!
           .click();
         await Promise.resolve();
       });
-      expect(container.textContent).toContain("No write or conflict events");
+      expect(container.textContent).toContain(
+        "观测起点以来暂无写入冲突或同步异常记录。",
+      );
 
       // Inspect session with no allowedCloseActions + run with committed outputCid & no session
       vi.mocked(client.runs).mockResolvedValueOnce({
@@ -1150,12 +1230,7 @@ describe("System Console UI & dual adapters (mock)", { tags: ["mock"] }, () => {
         ],
         nextCursor: null,
       });
-      await act(async () => {
-        buttons()
-          .find((b) => b.textContent === "Sessions")!
-          .click();
-        await Promise.resolve();
-      });
+      await selectWorkspaceTab(container, "runs");
       vi.mocked(client.session).mockResolvedValueOnce({
         snapshotVersion: 13,
         sampledAt: "2026-12-08T01:00:10.000Z",
@@ -1200,8 +1275,8 @@ describe("System Console UI & dual adapters (mock)", { tags: ["mock"] }, () => {
         items: [],
         nextCursor: null,
       });
-      await selectGlobalViewViaMenu(container, "connections");
-      expect(container.textContent).toContain("No Swarm or Hub registrations");
+      await openSystemSettingsViaMenu(container, "connections");
+      expect(container.textContent).toContain("暂未发现已登记的空间或连接。");
 
       await act(async () => {
         root.unmount();
@@ -1226,7 +1301,7 @@ describe("System Console UI & dual adapters (mock)", { tags: ["mock"] }, () => {
     await mcpClient.diagnostics();
     await mcpClient.log({ runId: "r1", stream: "stdout" });
     await mcpClient.refresh();
-    await mcpClient.closePreview({ sessionId: "s1", action: "discard" });
+    await mcpClient.closePreview({ sessionId: "s1", action: "close" });
     await mcpClient.closeCommit({
       ticket: "t1",
       expectedControlVersion: "cv1",
@@ -1436,11 +1511,8 @@ describe("System Console UI & dual adapters (mock)", { tags: ["mock"] }, () => {
         await flush();
       });
       // Switch to Sessions tab -> inspect session with reason -> open close preview -> click Cancel
-      const runsBtn = Array.from(host.querySelectorAll("button")).find(
-        (b) => b.textContent.trim() === "Sessions",
-      )!;
+      await selectWorkspaceTab(host, "runs");
       await act(async () => {
-        runsBtn.click();
         await flush();
       });
       const sessionRow = host.querySelector<HTMLButtonElement>(
@@ -1471,9 +1543,14 @@ describe("System Console UI & dual adapters (mock)", { tags: ["mock"] }, () => {
       expect(host.textContent).not.toContain("确认：归档残留记录");
 
       // Switch to Diagnostics tab to render nullable swarm/path/seq fields
-      await selectGlobalViewViaMenu(host, "diagnostics");
+      await openSystemSettingsViaMenu(host, "diagnostics");
       expect(host.textContent).toContain("PATH_CONFLICT");
-      expect(host.textContent).toContain("seq=—");
+      expect(host.textContent).toContain("（未记录路径）");
+      expect(host.textContent).toContain("本机 / 未知空间");
+      expect(
+        host.querySelector('[data-testid="diagnostic-tech-details"]')
+          ?.textContent,
+      ).toContain("—");
     } finally {
       await act(async () => {
         root.unmount();
@@ -1627,48 +1704,36 @@ describe(
           await Promise.resolve();
         });
 
-        const scopePanel = container.querySelector(
-          '[aria-label="Current Swarm Scope"]',
-        );
-        expect(scopePanel?.textContent).toContain("当前 Swarm 作用域");
-        expect(scopePanel?.textContent).toContain("seq=42");
-        expect(scopePanel?.textContent).toContain(
-          "https://hub-team.example.invalid",
-        );
-
-        // Overview global cards have 本机全局范围 badges
-        expect(
-          container.querySelectorAll(".global-scope-badge").length,
-        ).toBeGreaterThanOrEqual(4);
-
-        // Persist across Sessions + all 4 global views and verify Connections highlight
-        const buttons = () => [...container.querySelectorAll("button")];
-        await act(async () => {
-          buttons()
-            .find((b) => b.textContent === "Sessions")!
-            .click();
-          await Promise.resolve();
-        });
+        // DefaultTab "overview" renders System Settings -> Connections; hubTeam is highlighted without filtering
         expect(getSwarmProfileTriggerText(container)).toContain("team");
-        expect(container.textContent).toContain("本机全局范围");
+        expect(container.textContent).toContain("本机全局设置");
 
-        for (const viewId of [
+        // Persist across Sessions + all 4 system settings sections and verify Connections highlight
+        await selectWorkspaceTab(container, "runs");
+        expect(getSwarmProfileTriggerText(container)).toContain("team");
+        expect(
+          container.querySelector('[data-testid="global-system-view"]'),
+        ).toBeNull();
+
+        for (const sectionId of [
           "connections",
           "storage",
           "diagnostics",
-          "overview",
+          "profile",
         ] as const) {
-          await selectGlobalViewViaMenu(container, viewId);
+          await openSystemSettingsViaMenu(container, sectionId);
           expect(getSwarmProfileTriggerText(container)).toContain("team");
-          expect(container.textContent).toContain("本机全局范围");
-          if (viewId === "connections") {
-            const rows = container.querySelectorAll("tbody tr");
-            expect(rows.length).toBe(4);
-            const selectedRow = container.querySelector(
-              "tbody tr.row-selected",
+          expect(container.textContent).toContain("本机全局设置");
+          if (sectionId === "connections") {
+            const listItems = container.querySelectorAll(
+              "[data-connection-key]",
             );
-            expect(selectedRow?.textContent).toContain("当前选中");
-            expect(selectedRow?.textContent).toContain(
+            expect(listItems.length).toBe(4);
+            const selectedItem = container.querySelector(
+              `[data-connection-key="${hubTeam.identityKey}"]`,
+            );
+            expect(selectedItem?.textContent).toContain("当前浏览");
+            expect(container.textContent).toContain(
               "https://hub-team.example.invalid",
             );
           }
@@ -1892,8 +1957,8 @@ describe(
               },
             }),
           );
-          const refreshBtn = [...vp1.querySelectorAll("button")].find(
-            (b) => buttonLabel(b) === "Refresh",
+          const refreshBtn = vp1.querySelector<HTMLButtonElement>(
+            '[data-testid="connections-probe-all"]',
           )!;
           await act(async () => {
             refreshBtn.click();
@@ -1923,8 +1988,8 @@ describe(
       const hubA = (seq: number) =>
         makeSwarmEntry({
           identityKey: "hub:https://a.example.invalid:o1:s1",
-          alias: "hubA",
-          displayName: "hubA",
+          alias: `hubA-s${seq}`,
+          displayName: `hubA-s${seq}`,
           lastSeq: seq,
         });
       const hubB = makeSwarmEntry({
@@ -1965,17 +2030,15 @@ describe(
         await selectSwarmViaMenu(container, hubA(1).identityKey);
         await selectSwarmViaMenu(container, hubB.identityKey);
         expect(getSwarmProfileTriggerText(container)).toContain("hubB");
-        expect(container.textContent).toContain("加载状态中…");
 
-        // Stale reqA rejects while reqB is still pending -> busy/loading must stay active and no error banner shown
+        // Stale reqA rejects while reqB is still pending -> no error banner shown
         await act(async () => {
           reqA.reject(new Error("stale A failure"));
           await Promise.resolve();
         });
-        expect(container.textContent).toContain("加载状态中…");
         expect(container.textContent).not.toContain("stale A failure");
 
-        // Resolve reqB -> shows hubB seq=99 and auto-refreshes hubB in background
+        // Resolve reqB -> shows hubB and auto-refreshes hubB in background
         await act(async () => {
           reqB.resolve(
             sampleSwarmsResponse({ items: [localEntry, hubA(1), hubB] }),
@@ -1984,7 +2047,7 @@ describe(
           await Promise.resolve();
           await Promise.resolve();
         });
-        expect(container.textContent).toContain("seq=99");
+        expect(getSwarmProfileTriggerText(container)).toContain("hubB");
         expect(client.refresh).toHaveBeenCalledWith({
           identityKeys: [hubB.identityKey],
         });
@@ -2012,7 +2075,7 @@ describe(
           await Promise.resolve();
           await Promise.resolve();
         });
-        expect(container.textContent).toContain("seq=20");
+        expect(getSwarmProfileTriggerText(container)).toContain("hubA-s20");
 
         await act(async () => {
           r2.resolve(
@@ -2023,9 +2086,8 @@ describe(
           );
           await Promise.resolve();
         });
-        expect(getSwarmProfileTriggerText(container)).toContain("hubA");
-        expect(container.textContent).toContain("seq=20");
-        expect(container.textContent).not.toContain("seq=10");
+        expect(getSwarmProfileTriggerText(container)).toContain("hubA-s20");
+        expect(getSwarmProfileTriggerText(container)).not.toContain("hubA-s10");
 
         // Scenario 4: background poll starts, user switches to B before poll resolves, stale poll discarded
         const pollDef = createDeferred<SwarmsResponse>();
@@ -2056,7 +2118,6 @@ describe(
         });
         // Even though stale poll omitted hubB, it was discarded so hubB remains selected!
         expect(getSwarmProfileTriggerText(container)).toContain("hubB");
-        expect(container.textContent).toContain("seq=99");
 
         // Scenario 5: stale background auto-refresh on Hub A resolves/rejects after switching to local -> ignored
         const staleRefreshA = createDeferred<{
@@ -2211,7 +2272,14 @@ describe(
         await act(async () => {
           root.render(
             createElement(ConsoleApp, {
-              initial: sampleBootstrap(),
+              initial: {
+                ...sampleBootstrap(),
+                config: {
+                  schemaVersion: 1,
+                  title: "IPAB System Console",
+                  defaultTab: "files",
+                },
+              },
               client,
               pollIntervalMs: 60_000,
             }),
@@ -2224,7 +2292,6 @@ describe(
         expect(getSwarmProfileTriggerText(container)).toContain(
           legacyOnly.displayName,
         );
-        expect(container.textContent).toContain("Legacy");
         await act(async () => {
           openSwarmProfileMenu(container);
           await Promise.resolve();
@@ -2232,10 +2299,11 @@ describe(
         const menuText =
           document.querySelector('[data-testid="swarm-profile-menu"]')
             ?.textContent ?? "";
+        expect(menuText).toContain("暂不支持");
         expect(menuText).not.toContain("观测过期");
         const refreshDirItem = [
           ...document.querySelectorAll<HTMLElement>('[role="menuitem"]'),
-        ].find((el) => el.textContent.includes("刷新 Swarm 目录"));
+        ].find((el) => el.textContent.includes("刷新空间目录"));
         expect(refreshDirItem).toBeTruthy();
         await act(async () => {
           refreshDirItem!.click();
@@ -2255,10 +2323,10 @@ describe(
         });
         currentItems = [...currentItems, hubErr];
         for (const [entry, expectedText] of [
-          [hubUnauth, "HUB_UNAUTHORIZED"],
-          [hubErr, "PROBE_ERROR"],
-          [hubStale, "seq=33"],
-          [hubUnobs, "被动视图不会自动连网"],
+          [hubUnauth, "unauthorized"],
+          [hubErr, "unexpected probe error"],
+          [hubStale, "hubStale"],
+          [hubUnobs, "hubUnobs"],
         ] as const) {
           await selectSwarmViaMenu(container, entry.identityKey);
           expect(getSwarmProfileTriggerText(container)).toContain(
@@ -2282,7 +2350,7 @@ describe(
           await Promise.resolve();
         });
         expect(getSwarmProfileTriggerText(container)).toContain("hubOffline");
-        expect(container.textContent).toContain("ECONNREFUSED");
+        expect(container.textContent).toContain("offline");
         expect(container.textContent).toContain("auto-refresh unreachable");
 
         vi.mocked(client.refresh).mockRejectedValueOnce(
@@ -2290,7 +2358,7 @@ describe(
         );
         const probeBtn = () =>
           [...container.querySelectorAll("button")].find((b) =>
-            b.textContent.includes("探测连接 / 重试"),
+            buttonLabel(b).includes("重试探测"),
           )!;
         await act(async () => {
           probeBtn().click();
@@ -2316,12 +2384,11 @@ describe(
           await Promise.resolve();
         });
         expect(getSwarmProfileTriggerText(container)).toContain("hubOffline");
-        expect(container.textContent).toContain("seq=77");
+        expect(container.textContent).not.toContain("暂无法浏览目录");
 
         // Switch back to local:builtin cleanly
         await selectSwarmViaMenu(container, "local:builtin");
         expect(getSwarmProfileTriggerText(container)).toContain("local");
-        expect(container.textContent).toContain("本机空间 · 可用");
       } finally {
         await act(async () => {
           root.unmount();
@@ -2399,8 +2466,8 @@ describe(
           sampleSwarmsResponse({ items: [localEntry, hubARenamed, hubB] }),
         );
         const refreshBtn = () =>
-          [...container.querySelectorAll("button")].find(
-            (b) => buttonLabel(b) === "Refresh",
+          container.querySelector<HTMLButtonElement>(
+            '[data-testid="connections-probe-all"]',
           )!;
         await act(async () => {
           refreshBtn().click();
@@ -2589,16 +2656,21 @@ describe(
           await flush();
         });
 
-        // Left: minimalist clickable IPAB Console brand only (no Files/Sessions tabs in TopBar)
+        // Left: IPAB Console brand + primary workspace segmented control (文件 | 会话)
         const brandBtn = container.querySelector<HTMLButtonElement>(
           '[data-testid="topbar-brand"]',
         )!;
         expect(brandBtn.textContent).toContain("IPAB Console");
-        const topbarButtons = [
-          ...container.querySelectorAll<HTMLButtonElement>("header button"),
-        ].map((b) => b.textContent);
-        expect(topbarButtons).not.toContain("Files");
-        expect(topbarButtons).not.toContain("Sessions");
+        const filesTab = container.querySelector<HTMLButtonElement>(
+          '[data-testid="workspace-tab-files"]',
+        )!;
+        const runsTab = container.querySelector<HTMLButtonElement>(
+          '[data-testid="workspace-tab-runs"]',
+        )!;
+        expect(filesTab.textContent).toBe("文件");
+        expect(filesTab.getAttribute("aria-selected")).toBe("true");
+        expect(runsTab.textContent).toContain("会话");
+        expect(runsTab.getAttribute("aria-selected")).toBe("false");
 
         // Center: Spotlight trigger shows current Swarm
         const triggerSearch = container.querySelector(
@@ -2611,7 +2683,7 @@ describe(
         expect(getSwarmProfileTriggerText(container)).toContain("local");
         expect(getSwarmProfileTriggerText(container)).toContain("Wei");
 
-        // Expanded menu shows read-only Profile, Swarms, and 5 Global Views (Sessions first)
+        // Expanded menu shows 3 slimmed sections: 当前身份, 切换空间, 系统管理… (no legacy [data-global-view])
         await act(async () => {
           openSwarmProfileMenu(container);
           await flush();
@@ -2619,24 +2691,18 @@ describe(
         const menu = document.querySelector(
           '[data-testid="swarm-profile-menu"]',
         )!;
-        expect(menu.textContent).toContain("当前 Profile");
+        expect(menu.textContent).toContain("当前身份");
         expect(menu.textContent).toContain("Wei");
+        expect(menu.textContent).toContain("切换空间（仅当前视口）");
         expect(menu.textContent).toContain("team-work");
-        const globalMenuOrder = [
-          ...menu.querySelectorAll<HTMLElement>("[data-global-view]"),
-        ].map((el) => el.getAttribute("data-global-view"));
-        expect(globalMenuOrder).toEqual([
-          "runs",
-          "overview",
-          "connections",
-          "storage",
-          "diagnostics",
-        ]);
-        expect(menu.textContent).toContain("Sessions");
-        expect(menu.textContent).toContain("Overview");
-        expect(menu.textContent).toContain("Swarms");
-        expect(menu.textContent).toContain("Storage");
-        expect(menu.textContent).toContain("Diagnostics");
+        expect(menu.textContent).toContain("系统管理…");
+        expect(menu.querySelectorAll("[data-global-view]")).toHaveLength(0);
+        expect(
+          menu.querySelector('[data-testid="menu-open-profile"]'),
+        ).toBeTruthy();
+        expect(
+          menu.querySelector('[data-testid="menu-open-system-settings"]'),
+        ).toBeTruthy();
 
         // Select team-work updates collapsed trigger and Spotlight trigger
         const teamItem = [
@@ -2651,7 +2717,7 @@ describe(
         expect(getSwarmProfileTriggerText(container)).toContain("team-work");
         expect(triggerSearch.textContent).toContain("在 team-work 中搜索…");
 
-        // Re-render with displayName: null -> fallback to "Profile" / "Profile（未配置名称）"
+        // Re-render with displayName: null -> fallback to "Profile" / "未配置名称"
         await act(async () => {
           root.unmount();
           await flush();
@@ -2681,7 +2747,7 @@ describe(
           const menu2 = document.querySelector(
             '[data-testid="swarm-profile-menu"]',
           )!;
-          expect(menu2.textContent).toContain("Profile（未配置名称）");
+          expect(menu2.textContent).toContain("未配置名称");
         } finally {
           await act(async () => {
             root2.unmount();
@@ -2785,33 +2851,37 @@ describe(
             ?.textContent,
         ).toContain("bafydesignkit1");
 
-        // Switch to Overview via right menu -> replaces main view
-        await selectGlobalViewViaMenu(container, "overview");
+        // Open System Settings via right menu -> replaces main view
+        await openSystemSettingsViaMenu(container, "connections");
         expect(
           container.querySelector('[data-testid="global-system-view"]'),
         ).toBeTruthy();
-        expect(container.textContent).toContain("本机全局范围");
+        expect(container.textContent).toContain("本机全局设置");
 
-        // Quick-switch through Sessions, Swarms, Storage, Diagnostics
-        for (const tabLabel of [
-          "Sessions",
-          "Swarms",
-          "Storage",
-          "Diagnostics",
-        ]) {
+        // Quick-switch through all 4 Chinese system settings sections
+        for (const sectionId of [
+          "storage",
+          "diagnostics",
+          "profile",
+          "connections",
+        ] as const) {
           await act(async () => {
-            [...container.querySelectorAll('[role="tab"]')]
-              .find((b) => b.textContent === tabLabel)!
-              .dispatchEvent(new MouseEvent("click", { bubbles: true }));
+            container
+              .querySelector<HTMLButtonElement>(
+                `[data-testid="system-nav-${sectionId}"]`,
+              )!
+              .click();
             await flush();
           });
-          expect(container.textContent).toContain("本机全局范围");
+          expect(container.textContent).toContain("本机全局设置");
         }
 
-        // Return to Files via "返回 Files" -> preserves projects/alpha & design-kit selection
+        // Return to Files via "← 返回工作区" -> preserves projects/alpha & design-kit selection
         await act(async () => {
-          [...container.querySelectorAll("button")]
-            .find((b) => buttonLabel(b).includes("返回 Files"))!
+          container
+            .querySelector<HTMLButtonElement>(
+              '[data-testid="system-settings-back"]',
+            )!
             .click();
           await flush();
         });
@@ -2823,8 +2893,8 @@ describe(
             ?.textContent,
         ).toContain("projects/alpha/design-kit");
 
-        // Switch to Sessions via right menu and back to Files via TopBar brand click -> still preserved
-        await selectGlobalViewViaMenu(container, "runs");
+        // Switch to Sessions via topbar segmented control and back to Files via TopBar brand click -> still preserved
+        await selectWorkspaceTab(container, "runs");
         expect(
           container.querySelector('[data-session-key="run:r1"]'),
         ).toBeTruthy();
@@ -4780,7 +4850,7 @@ describe(
         });
 
         // Switch to Sessions -> click "需关注" scope
-        await selectGlobalViewViaMenu(container, "runs");
+        await selectWorkspaceTab(container, "runs");
         const attnBtn = [...container.querySelectorAll("button")].find((b) =>
           b.textContent.includes("需关注"),
         )!;
@@ -5949,9 +6019,9 @@ describe(
                 ? []
                 : [
                     {
-                      action: "save",
-                      label: "保存并关闭",
-                      consequence: "Save and exit",
+                      action: "close",
+                      label: "关闭",
+                      consequence: "Negotiate graceful shutdown",
                     },
                   ],
           },
@@ -5984,10 +6054,9 @@ describe(
         operationId: "op-poll-1",
         sessionId: "sess-target",
         runId: "run-target",
-        action: "save",
+        action: "close",
         status: "closing",
-        saveRequested: true,
-        savedConfirmed: false,
+        negotiation: null,
         outputCid: null,
         candidateOutputCid: null,
         processExited: false,
@@ -6002,10 +6071,9 @@ describe(
             operationId: "op-poll-1",
             sessionId: "sess-target",
             runId: "run-target",
-            action: "save",
+            action: "close",
             status: "closing",
-            saveRequested: true,
-            savedConfirmed: false,
+            negotiation: null,
             outputCid: null,
             candidateOutputCid: null,
             processExited: false,
@@ -6020,10 +6088,18 @@ describe(
             operationId: "op-poll-1",
             sessionId: "sess-target",
             runId: "run-target",
-            action: "save",
+            action: "close",
             status: "completed",
-            saveRequested: true,
-            savedConfirmed: true,
+            negotiation: {
+              outcome: "exited_gracefully",
+              decision: "accepted",
+              appReason: "Clean close",
+              appCode: "CLEAN_CLOSE",
+              timeoutPhase: null,
+              usedLegacyFallback: false,
+              exitCode: 0,
+              signal: null,
+            },
             outputCid: "bafyfinal4",
             candidateOutputCid: "bafyfinal4",
             processExited: true,
@@ -6074,7 +6150,7 @@ describe(
         expect(client.closeCommit).not.toHaveBeenCalled();
         await act(async () => {
           [...container.querySelectorAll("button")]
-            .find((b) => b.textContent === "确认先保存再关闭")!
+            .find((b) => b.textContent === "确认关闭会话")!
             .click();
           await flush();
         });
@@ -6084,7 +6160,7 @@ describe(
           confirmed: true,
         });
         expect(client.closeStatus).toHaveBeenCalledTimes(2);
-        expect(container.textContent).toContain("Close save: completed");
+        expect(container.textContent).toContain("Close close: completed");
 
         // Select selfItem -> self-close guard active
         await act(async () => {
@@ -6382,7 +6458,7 @@ describe(
       };
     }
 
-    it("supports dirty 3-way choice, zero-side-effect cancel, honest CAS save failure, clean-state boundary, and self-close guard (TC-09)", async () => {
+    it("converges running actions to OS-level close & kill without dirty 3-way dialog, shows kill danger warning, and keeps self-close guard (TC-25)", async () => {
       const dirtyItem = makeUs07RunEntry({
         key: "run:dirty",
         runId: "run-dirty",
@@ -6391,13 +6467,21 @@ describe(
         dirty: true,
         hasPendingDraft: true,
       });
-      const cleanItem = makeUs07RunEntry({
-        key: "run:clean",
-        runId: "run-clean",
-        sessionId: "sess-clean",
-        appTitle: "干净态编辑器",
+      const viewerItem = makeUs07RunEntry({
+        key: "run:viewer",
+        runId: "run-viewer",
+        sessionId: "sess-viewer",
+        appTitle: "只读查看器",
+        readOnly: true,
         dirty: false,
-        hasPendingDraft: false,
+      });
+      const execItem = makeUs07RunEntry({
+        key: "run:exec",
+        runId: "run-exec",
+        sessionId: "sess-exec",
+        origin: "exec",
+        appTitle: "独立工具进程",
+        dirty: null,
       });
       const selfItem = makeUs07RunEntry({
         key: "run:self",
@@ -6411,74 +6495,27 @@ describe(
         snapshotVersion: 1,
         sampledAt: new Date().toISOString(),
         scope: "all",
-        items: [dirtyItem, cleanItem, selfItem],
+        items: [dirtyItem, viewerItem, execItem, selfItem],
         nextCursor: null,
       });
       vi.mocked(client.session).mockImplementation((sessionId) => {
-        if (sessionId === "sess-dirty") {
+        if (sessionId === "sess-self") {
           return Promise.resolve({
-            snapshotVersion: 2,
+            snapshotVersion: 4,
             sampledAt: new Date().toISOString(),
             session: {
-              sessionId: "sess-dirty",
+              sessionId: "sess-self",
               targetKind: "session",
-              mode: "open",
+              mode: "exec",
               origin: "daemon",
               status: "active",
-              runId: "run-dirty",
-              appCid: "bafyapp",
+              runId: "run-self",
+              appCid: "bafyself",
               bundleCid: null,
-              readOnly: false,
+              readOnly: true,
               webUrl: null,
               viewUri: null,
-              pid: 101,
-              processAlive: true,
-              revision: 4,
-              checkpoints: [],
-              attachedViewports: [],
-              metadataSource: "sdk-report",
-              sdkMetadata: null,
-              candidateOutputCid: null,
-              controlVersion: "cv-dirty-1",
-              isSelf: false,
-              allowedCloseActions: [
-                {
-                  action: "save",
-                  label: "先保存再关闭",
-                  consequence: "先保存确认后再关闭会话",
-                },
-                {
-                  action: "discard",
-                  label: "放弃草稿关闭",
-                  consequence: "丢弃未保存修改并关闭会话",
-                },
-                {
-                  action: "kill",
-                  label: "强制终止",
-                  consequence: "直接终止进程树",
-                },
-              ],
-            },
-            recentOperations: [],
-          });
-        }
-        if (sessionId === "sess-clean") {
-          return Promise.resolve({
-            snapshotVersion: 3,
-            sampledAt: new Date().toISOString(),
-            session: {
-              sessionId: "sess-clean",
-              targetKind: "session",
-              mode: "open",
-              origin: "daemon",
-              status: "active",
-              runId: "run-clean",
-              appCid: "bafyapp",
-              bundleCid: null,
-              readOnly: false,
-              webUrl: null,
-              viewUri: null,
-              pid: 102,
+              pid: 103,
               processAlive: true,
               revision: 1,
               checkpoints: [],
@@ -6486,50 +6523,52 @@ describe(
               metadataSource: "sdk-report",
               sdkMetadata: null,
               candidateOutputCid: null,
-              controlVersion: "cv-clean-1",
-              isSelf: false,
-              allowedCloseActions: [
-                {
-                  action: "close",
-                  label: "正常关闭",
-                  consequence: "仅提交已确认结果，不触发保存",
-                },
-                {
-                  action: "kill",
-                  label: "强制终止",
-                  consequence: "直接终止进程树",
-                },
-              ],
+              controlVersion: "cv-self-1",
+              isSelf: true,
+              allowedCloseActions: [],
             },
             recentOperations: [],
           });
         }
+        const isExec = sessionId === "sess-exec";
+        const isViewer = sessionId === "sess-viewer";
         return Promise.resolve({
-          snapshotVersion: 4,
+          snapshotVersion: 2,
           sampledAt: new Date().toISOString(),
           session: {
-            sessionId: "sess-self",
+            sessionId,
             targetKind: "session",
-            mode: "exec",
+            mode: isExec ? "exec" : "open",
             origin: "daemon",
             status: "active",
-            runId: "run-self",
-            appCid: "bafyself",
+            runId: sessionId.replace("sess-", "run-"),
+            appCid: "bafyapp",
             bundleCid: null,
-            readOnly: true,
+            readOnly: isViewer,
             webUrl: null,
             viewUri: null,
-            pid: 103,
+            pid: 101,
             processAlive: true,
-            revision: 1,
+            revision: 4,
             checkpoints: [],
             attachedViewports: [],
             metadataSource: "sdk-report",
             sdkMetadata: null,
             candidateOutputCid: null,
-            controlVersion: "cv-self-1",
-            isSelf: true,
-            allowedCloseActions: [],
+            controlVersion: `cv-${sessionId}`,
+            isSelf: false,
+            allowedCloseActions: [
+              {
+                action: "close",
+                label: "Close session",
+                consequence: "Negotiate graceful shutdown.",
+              },
+              {
+                action: "kill",
+                label: "Force Kill",
+                consequence: "Forcefully terminate process tree.",
+              },
+            ],
           },
           recentOperations: [],
         });
@@ -6540,11 +6579,11 @@ describe(
           Promise.resolve({
             ticket: `ticket-${action}`,
             expiresAt: "2026-12-14T10:05:00.000Z",
-            controlVersion: "cv-dirty-1",
+            controlVersion: `cv-${sessionId}`,
             target: {
               sessionId,
               targetKind: "session",
-              runId: "run-dirty",
+              runId: sessionId.replace("sess-", "run-"),
               appCid: "bafyapp",
               origin: "daemon",
               mode: "open",
@@ -6553,41 +6592,49 @@ describe(
               pid: 101,
               processAlive: true,
               revision: 4,
-              dirty: true,
+              dirty: sessionId === "sess-dirty",
               submitted: false,
               isSelf: false,
             },
             allowedActions: [
               {
-                action: "save",
-                label: "先保存再关闭",
-                consequence: "先保存确认后再关闭会话",
+                action: "close",
+                label: "Close session",
+                consequence: "Negotiate graceful shutdown.",
               },
               {
-                action: "discard",
-                label: "放弃草稿关闭",
-                consequence: "丢弃未保存修改并关闭会话",
+                action: "kill",
+                label: "Force Kill",
+                consequence: "Forcefully terminate process tree.",
               },
             ],
-            warnings: ["当前会话存在未保存更改"],
+            warnings: [],
           }),
       );
 
       vi.mocked(client.closeCommit).mockResolvedValue({
-        operationId: "op-cas-fail",
+        operationId: "op-rejected-1",
         sessionId: "sess-dirty",
         runId: "run-dirty",
-        action: "save",
-        status: "failed",
-        saveRequested: true,
-        savedConfirmed: false,
+        action: "close",
+        status: "rejected",
+        negotiation: {
+          outcome: "rejected",
+          decision: "rejected",
+          appReason: "存在未保存修改且草稿暂存失败",
+          appCode: "DRAFT_SAVE_FAILED",
+          timeoutPhase: null,
+          usedLegacyFallback: false,
+          exitCode: null,
+          signal: null,
+        },
         outputCid: null,
         candidateOutputCid: null,
         processExited: false,
         historyState: "unchanged",
         requestedAt: "2026-12-14T10:01:00.000Z",
         updatedAt: "2026-12-14T10:01:01.000Z",
-        error: "CAS 写回冲突：目标路径已被其他写入更新",
+        error: "存在未保存修改且草稿暂存失败",
       });
 
       const container = document.createElement("div");
@@ -6605,45 +6652,79 @@ describe(
           await flush();
         });
 
+        // Step 1: Verify dirty Open Editor, Viewer, and Exec running sessions all expose only Logs + 关闭 and 强制终止
+        for (const key of ["run:dirty", "run:viewer", "run:exec"]) {
+          await act(async () => {
+            container
+              .querySelector<HTMLButtonElement>(`[data-session-key="${key}"]`)!
+              .click();
+            await flush();
+          });
+          const normalGroup = container.querySelector(
+            '[data-testid="session-actions-normal"]',
+          )!;
+          const normalButtons = [...normalGroup.querySelectorAll("button")].map(
+            (b) => b.textContent.trim(),
+          );
+          expect(normalButtons).toEqual(["Logs", "关闭"]);
+          const forceGroup = container.querySelector(
+            '[data-testid="session-actions-force-cleanup"]',
+          )!;
+          const forceButtons = [...forceGroup.querySelectorAll("button")].map(
+            (b) => b.textContent.trim(),
+          );
+          expect(forceButtons).toEqual(["强制终止"]);
+          expect(container.textContent).not.toContain("先保存再关闭");
+          expect(container.textContent).not.toContain("放弃草稿关闭");
+          expect(
+            container.querySelector('[data-testid="close-dirty-three-way"]'),
+          ).toBeNull();
+          expect(
+            container.querySelector('[data-testid="close-confirm-save"]'),
+          ).toBeNull();
+          expect(
+            container.querySelector('[data-testid="close-confirm-discard"]'),
+          ).toBeNull();
+        }
+
+        // Step 2: Select dirty session -> click 关闭 -> OS-level confirmation dialog (no 3-way bar)
         await act(async () => {
           container
             .querySelector<HTMLButtonElement>('[data-session-key="run:dirty"]')!
             .click();
           await flush();
         });
-        const normalGroup = container.querySelector(
-          '[data-testid="session-actions-normal"]',
-        )!;
-        expect(normalGroup.textContent).toContain("关闭");
-        expect(normalGroup.textContent).not.toContain("先保存再关闭");
-        expect(normalGroup.textContent).not.toContain("放弃草稿关闭");
-        expect(normalGroup.textContent).not.toContain("正常关闭");
-
         await act(async () => {
-          normalGroup
+          container
             .querySelector<HTMLButtonElement>(
               '[data-testid="session-close-trigger"]',
             )!
             .click();
           await flush();
         });
+        const closeDialog = container.querySelector(
+          '[data-testid="close-confirm-dialog"]',
+        )!;
+        expect(closeDialog).toBeTruthy();
         expect(
-          container.querySelector('[data-testid="close-dirty-three-way"]'),
-        ).toBeTruthy();
+          closeDialog.querySelector("#close-confirm-title")?.textContent,
+        ).toBe("确认：关闭会话（协商退出）");
+        expect(closeDialog.textContent).toContain("由应用自行决定如何安全收尾");
+        expect(closeDialog.textContent).toContain("绝不自动发布");
+        expect(closeDialog.textContent).toContain("自动强杀");
         expect(
-          container.querySelector('[data-testid="close-switch-dirty-action"]'),
+          closeDialog.querySelector('[data-testid="close-dirty-three-way"]'),
         ).toBeNull();
         expect(
-          container.querySelector('[data-testid="close-confirm-save"]')
-            ?.textContent,
-        ).toBe("保存并退出");
+          closeDialog.querySelector('[data-testid="close-confirm-save"]'),
+        ).toBeNull();
         expect(
-          container.querySelector('[data-testid="close-confirm-discard"]')
-            ?.textContent,
-        ).toBe("放弃改动并退出");
+          closeDialog.querySelector('[data-testid="close-confirm-discard"]'),
+        ).toBeNull();
 
+        // Cancel has zero side effects
         await act(async () => {
-          container
+          closeDialog
             .querySelector<HTMLButtonElement>(
               '[data-testid="close-confirm-cancel"]',
             )!
@@ -6655,52 +6736,39 @@ describe(
         ).toBeNull();
         expect(client.closeCommit).toHaveBeenCalledTimes(0);
 
-        // Directly choosing "放弃改动并退出" aligns ticket with discard action
-        await act(async () => {
-          normalGroup
-            .querySelector<HTMLButtonElement>(
-              '[data-testid="session-close-trigger"]',
-            )!
-            .click();
-          await flush();
-        });
-        vi.mocked(client.closeCommit).mockResolvedValueOnce({
-          operationId: "op-discard-1",
-          sessionId: "sess-dirty",
-          runId: "run-dirty",
-          action: "discard",
-          status: "completed",
-          saveRequested: false,
-          savedConfirmed: false,
-          outputCid: null,
-          candidateOutputCid: null,
-          processExited: true,
-          historyState: "aborted",
-          requestedAt: "2026-12-14T10:00:00.000Z",
-          updatedAt: "2026-12-14T10:00:01.000Z",
-          error: null,
-        });
+        // Step 3: Click 强制终止 -> danger warning dialog without old "改用先保存再关闭" copy
         await act(async () => {
           container
             .querySelector<HTMLButtonElement>(
-              '[data-testid="close-confirm-discard"]',
+              '[data-testid="session-actions-force-cleanup"] button',
             )!
             .click();
           await flush();
         });
-        expect(client.closePreview).toHaveBeenCalledWith({
-          sessionId: "sess-dirty",
-          action: "discard",
-        });
-        expect(client.closeCommit).toHaveBeenCalledWith({
-          ticket: "ticket-discard",
-          expectedControlVersion: "cv-dirty-1",
-          confirmed: true,
+        const killDialog = container.querySelector(
+          '[data-testid="close-confirm-dialog"]',
+        )!;
+        expect(
+          killDialog.querySelector("#close-confirm-title")?.textContent,
+        ).toBe("确认：强制终止会话");
+        expect(
+          killDialog.querySelector('[data-testid="close-kill-warning"]'),
+        ).toBeTruthy();
+        expect(killDialog.textContent).toContain("直接终止底层进程树");
+        expect(killDialog.textContent).toContain("未保存改动可能丢失");
+        expect(killDialog.textContent).not.toContain("改用先保存再关闭");
+        await act(async () => {
+          killDialog
+            .querySelector<HTMLButtonElement>(
+              '[data-testid="close-confirm-cancel"]',
+            )!
+            .click();
+          await flush();
         });
 
-        // Choosing "保存并退出" directly commits with the save ticket
+        // Commit close -> rejected outcome rendered honestly in close-fact-negotiation
         await act(async () => {
-          normalGroup
+          container
             .querySelector<HTMLButtonElement>(
               '[data-testid="session-close-trigger"]',
             )!
@@ -6710,7 +6778,7 @@ describe(
         await act(async () => {
           container
             .querySelector<HTMLButtonElement>(
-              '[data-testid="close-confirm-save"]',
+              '[data-testid="close-confirm-submit"]',
             )!
             .click();
           await flush();
@@ -6718,36 +6786,20 @@ describe(
         const resultPanel = container.querySelector(
           '[data-testid="session-close-result-panel"]',
         )!;
-        expect(resultPanel.textContent).toContain("操作失败");
-        expect(resultPanel.textContent).toContain("CAS 写回冲突");
+        expect(resultPanel.textContent).toContain("应用拒绝退出");
         expect(
-          resultPanel.querySelector('[data-testid="close-fact-save"]')
+          resultPanel.querySelector('[data-testid="close-fact-negotiation"]')
             ?.textContent,
-        ).toContain("保存未确认 / 失败");
+        ).toContain("存在未保存修改且草稿暂存失败");
         expect(
           resultPanel.querySelector('[data-testid="close-fact-process"]')
             ?.textContent,
-        ).toContain("进程仍存活 / 尚未确认退出");
-        expect(resultPanel.textContent).not.toContain("已成功关闭");
-
-        await act(async () => {
-          container
-            .querySelector<HTMLButtonElement>('[data-session-key="run:clean"]')!
-            .click();
-          await flush();
-        });
-        const cleanNormal = container.querySelector(
-          '[data-testid="session-actions-normal"]',
-        )!;
-        expect(cleanNormal.textContent).toContain("关闭");
-        expect(cleanNormal.textContent).not.toContain("先保存再关闭");
-        expect(cleanNormal.textContent).not.toContain("放弃草稿关闭");
+        ).toContain("进程仍在运行");
         expect(
-          container.querySelector(
-            '[data-testid="session-actions-force-cleanup"]',
-          )?.textContent,
-        ).toContain("强制终止");
+          resultPanel.querySelector('[data-testid="close-fact-save"]'),
+        ).toBeNull();
 
+        // Step 4: Self session shows self-close guard and zero destructive actions
         await act(async () => {
           container
             .querySelector<HTMLButtonElement>('[data-session-key="run:self"]')!
@@ -6758,6 +6810,9 @@ describe(
           container.querySelector('[data-testid="session-self-guard"]')
             ?.textContent,
         ).toContain("不可在当前 Console 中关闭");
+        expect(
+          container.querySelector('[data-testid="session-close-trigger"]'),
+        ).toBeNull();
         expect(
           container.querySelector(
             '[data-testid="session-actions-force-cleanup"]',
@@ -7295,7 +7350,7 @@ describe(
           controlVersion: "cv-facts-1",
           isSelf: false,
           allowedCloseActions: [
-            { action: "save", label: "先保存再关闭", consequence: "save" },
+            { action: "close", label: "关闭", consequence: "close" },
             { action: "remove", label: "仅移除记录", consequence: "remove" },
             {
               action: "remove-with-output",
@@ -7375,10 +7430,18 @@ describe(
           operationId: "op-1",
           sessionId: "sess-facts",
           runId: "run-facts",
-          action: "save",
+          action: "close",
           status: "completed",
-          saveRequested: true,
-          savedConfirmed: true,
+          negotiation: {
+            outcome: "exited_gracefully",
+            decision: "accepted",
+            appReason: "已暂存本机恢复草稿并安全退出",
+            appCode: "DRAFT_SUSPENDED",
+            timeoutPhase: null,
+            usedLegacyFallback: false,
+            exitCode: 0,
+            signal: null,
+          },
           outputCid:
             "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi",
           candidateOutputCid: null,
@@ -7393,10 +7456,12 @@ describe(
           '[data-testid="session-close-result-panel"]',
         )!;
         expect(
-          panel1.querySelector('[data-testid="close-fact-save"]')?.textContent,
-        ).toContain("已确认保存");
+          panel1.querySelector('[data-testid="close-fact-negotiation"]')
+            ?.textContent,
+        ).toContain("已优雅退出");
         expect(
-          panel1.querySelector('[data-testid="close-fact-save"]')?.textContent,
+          panel1.querySelector('[data-testid="close-fact-negotiation"]')
+            ?.textContent,
         ).toContain("bafybeigdy…y55fbzdi");
         expect(
           panel1.querySelector('[data-testid="close-fact-process"]')
@@ -7409,8 +7474,7 @@ describe(
           runId: "run-facts",
           action: "remove",
           status: "completed",
-          saveRequested: false,
-          savedConfirmed: false,
+          negotiation: null,
           outputCid: null,
           candidateOutputCid: null,
           processExited: true,
@@ -7431,8 +7495,9 @@ describe(
           '[data-testid="session-close-result-panel"]',
         )!;
         expect(
-          panel2.querySelector('[data-testid="close-fact-save"]')?.textContent,
-        ).toContain("未执行保存");
+          panel2.querySelector('[data-testid="close-fact-negotiation"]')
+            ?.textContent,
+        ).toContain("无需协商");
         expect(
           panel2.querySelector('[data-testid="close-fact-process"]')
             ?.textContent,
@@ -7452,8 +7517,7 @@ describe(
           runId: "run-facts",
           action: "remove-with-output",
           status: "completed",
-          saveRequested: false,
-          savedConfirmed: false,
+          negotiation: null,
           outputCid: null,
           candidateOutputCid: null,
           processExited: true,
@@ -7481,8 +7545,7 @@ describe(
           runId: "run-facts",
           action: "remove-with-output",
           status: "failed",
-          saveRequested: false,
-          savedConfirmed: false,
+          negotiation: null,
           outputCid: null,
           candidateOutputCid: null,
           processExited: true,
@@ -7511,10 +7574,9 @@ describe(
           operationId: "op-4",
           sessionId: "sess-facts",
           runId: "run-facts",
-          action: "save",
+          action: "close",
           status: "uncertain",
-          saveRequested: true,
-          savedConfirmed: false,
+          negotiation: null,
           outputCid: null,
           candidateOutputCid: null,
           processExited: false,
@@ -7522,7 +7584,7 @@ describe(
           requestedAt: "2026-12-14T10:04:00.000Z",
           updatedAt: "2026-12-14T10:04:30.000Z",
           error:
-            "等待保存确认或进程退出超时，未强制终止进程，请刷新核验会话状态。",
+            "等待协商确认或进程退出超时，未强制终止进程，请刷新核验会话状态。",
         });
         await triggerAndCommit("关闭");
         const panel4 = container.querySelector(
@@ -7669,14 +7731,14 @@ describe(
                   ]
                 : [
                     {
-                      action: "save",
-                      label: "先保存再关闭",
-                      consequence: "保存并关闭",
+                      action: "close",
+                      label: "关闭",
+                      consequence: "协商关闭",
                     },
                     {
-                      action: "discard",
-                      label: "放弃草稿关闭",
-                      consequence: "放弃草稿",
+                      action: "kill",
+                      label: "强制终止",
+                      consequence: "强制终止",
                     },
                   ],
           },
@@ -7836,8 +7898,6 @@ describe(
 
     it("covers US-07 action copy helpers, error-code extraction, cleanup fact edge cases, and CONSOLE_FORBIDDEN commit dismissal", async () => {
       const actions = [
-        "save",
-        "discard",
         "close",
         "cleanup",
         "kill",
@@ -7868,15 +7928,46 @@ describe(
         label: "执行中",
         tone: "info",
       });
+      expect(closeOperationStatusLabel("rejected")).toEqual({
+        label: "应用拒绝退出",
+        tone: "warning",
+      });
+      expect(closeOperationStatusLabel("timed_out")).toEqual({
+        label: "等待退出超时",
+        tone: "warning",
+      });
+      expect(
+        closeOperationStatusLabel("failed", {
+          outcome: "exited_abnormally",
+          decision: "accepted",
+          appReason: null,
+          appCode: null,
+          timeoutPhase: null,
+          usedLegacyFallback: false,
+          exitCode: 1,
+          signal: null,
+        }),
+      ).toEqual({
+        label: "进程异常退出",
+        tone: "danger",
+      });
 
       const baseOp = {
         operationId: "op-x",
         sessionId: "s-x",
         runId: "r-x",
-        action: "save" as const,
+        action: "close" as const,
         status: "completed" as const,
-        saveRequested: true,
-        savedConfirmed: true,
+        negotiation: {
+          outcome: "exited_gracefully" as const,
+          decision: "accepted" as const,
+          appReason: null,
+          appCode: "CLEAN_CLOSE",
+          timeoutPhase: null,
+          usedLegacyFallback: false,
+          exitCode: 0,
+          signal: null,
+        },
         outputCid: null,
         candidateOutputCid: null,
         processExited: true,
@@ -7885,25 +7976,81 @@ describe(
         updatedAt: "2026-12-14T10:00:01.000Z",
         error: null,
       };
-      expect(describeSaveConfirmationFact(baseOp).detail).toContain(
-        "宿主已确认保存完成",
-      );
+      expect(describeNegotiationFact(baseOp).label).toBe("已优雅退出");
       expect(
-        describeSaveConfirmationFact({
+        describeNegotiationFact({
           ...baseOp,
           status: "uncertain",
-          savedConfirmed: false,
+          negotiation: null,
+          processExited: false,
           error: null,
         }).tone,
       ).toBe("warning");
       expect(
-        describeSaveConfirmationFact({
+        describeNegotiationFact({
           ...baseOp,
           status: "failed",
-          savedConfirmed: false,
+          negotiation: {
+            outcome: "exited_abnormally",
+            decision: "accepted",
+            appReason: null,
+            appCode: null,
+            timeoutPhase: null,
+            usedLegacyFallback: false,
+            exitCode: 2,
+            signal: "SIGABRT",
+          },
           error: null,
         }).tone,
       ).toBe("danger");
+      expect(
+        describeNegotiationFact({
+          ...baseOp,
+          action: "kill",
+          negotiation: null,
+        }).label,
+      ).toContain("强制终止");
+      expect(
+        describeNegotiationFact({
+          ...baseOp,
+          action: "cleanup",
+          negotiation: null,
+        }).label,
+      ).toBe("无需协商");
+      expect(
+        describeNegotiationFact({
+          ...baseOp,
+          status: "closing",
+          negotiation: null,
+          processExited: false,
+        }).label,
+      ).toBe("协商进行中");
+      expect(
+        describeNegotiationFact({
+          ...baseOp,
+          status: "rejected",
+          negotiation: null,
+          processExited: false,
+          error: null,
+        }).label,
+      ).toBe("应用拒绝退出");
+      expect(
+        describeNegotiationFact({
+          ...baseOp,
+          status: "timed_out",
+          negotiation: null,
+          processExited: false,
+          error: null,
+        }).label,
+      ).toBe("等待退出超时（未强杀）");
+      expect(
+        describeProcessExitFact({
+          ...baseOp,
+          status: "closing",
+          negotiation: null,
+          processExited: false,
+        }).label,
+      ).toBe("等待进程退出");
 
       expect(
         describeProcessExitFact({
@@ -8294,6 +8441,2960 @@ describe(
           await Promise.resolve();
         });
         container.remove();
+      }
+    });
+
+    it("renders four-state SessionInspector result panel with exact badges, roles, facts, and follow-up actions (TC-26)", async () => {
+      const entry = makeUs07RunEntry({
+        key: "run:tc26",
+        runId: "run-1",
+        sessionId: "sess-tc26",
+        appTitle: "协商测试应用",
+      });
+
+      const makeDetail = (
+        status: string,
+        actions: readonly ("close" | "kill")[],
+      ) => ({
+        snapshotVersion: 1,
+        sampledAt: "2026-12-15T00:00:00.000Z",
+        session: {
+          sessionId: "sess-tc26",
+          targetKind: "session" as const,
+          mode: "open",
+          origin: "daemon",
+          status,
+          runId: "run-1",
+          appCid: "bafyapp",
+          bundleCid: null,
+          readOnly: false,
+          webUrl: null,
+          viewUri: null,
+          pid: 601,
+          processAlive: status !== "finished" && status !== "crashed",
+          revision: 3,
+          checkpoints: [],
+          attachedViewports: [],
+          metadataSource: "sdk-report",
+          sdkMetadata: null,
+          candidateOutputCid: null,
+          controlVersion: "cv-tc26",
+          isSelf: false,
+          allowedCloseActions: actions.map((action) => ({
+            action,
+            label: action === "close" ? "关闭" : "强制终止",
+            consequence: action,
+          })),
+        },
+        recentOperations: [],
+      });
+
+      const onFocusLiveView = vi.fn();
+      const onRequestClose = vi.fn();
+      const onVerifyStatus = vi.fn();
+      const onOpenLogs = vi.fn();
+      const mockEmbedClient: ConsoleEmbedClientPort = {
+        embedOpen: vi.fn(
+          () =>
+            new Promise<never>(() => {
+              // keep in opening phase for inspector button assertions
+            }),
+        ),
+        embedDetach: vi.fn(() =>
+          Promise.resolve({
+            embedId: "emb_tc26",
+            childSessionId: "sess-tc26",
+            outcome: { kind: "detached" as const },
+          }),
+        ),
+        embedRpc: vi.fn(),
+        embedEvents: vi.fn(),
+      };
+      const container = document.createElement("div");
+      document.body.appendChild(container);
+      const root = createRoot(container);
+
+      const renderOp = async (
+        lastCloseOp: Parameters<typeof describeNegotiationFact>[0],
+        detailStatus = "active",
+        actions: readonly ("close" | "kill")[] = ["close", "kill"],
+      ) => {
+        await act(async () => {
+          root.render(
+            createElement(SessionInspector, {
+              entry,
+              detail: makeDetail(detailStatus, actions),
+              detailLoading: false,
+              detailError: null,
+              busy: false,
+              isNarrow: false,
+              lastCloseOp,
+              onRetryDetail: vi.fn(),
+              onVerifyStatus,
+              onOpenLogs,
+              onRequestClose,
+              onFocusLiveView,
+              embedClient: mockEmbedClient,
+              embedExpanded: false,
+            }),
+          );
+          await flush();
+        });
+      };
+
+      try {
+        // State 1: exited_gracefully with appReason, outputCid, exit=0
+        await renderOp(
+          {
+            operationId: "op-graceful",
+            sessionId: "sess-tc26",
+            runId: "run-1",
+            action: "close",
+            status: "completed",
+            negotiation: {
+              outcome: "exited_gracefully",
+              decision: "accepted",
+              appReason: "已暂存本机恢复草稿并安全退出",
+              appCode: "DRAFT_SUSPENDED",
+              timeoutPhase: null,
+              usedLegacyFallback: false,
+              exitCode: 0,
+              signal: null,
+            },
+            outputCid:
+              "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi",
+            candidateOutputCid: null,
+            processExited: true,
+            historyState: "committed",
+            requestedAt: "2026-12-15T00:00:00.000Z",
+            updatedAt: "2026-12-15T00:00:01.000Z",
+            error: null,
+          },
+          "finished",
+          [],
+        );
+        let panel = container.querySelector(
+          '[data-testid="session-close-result-panel"]',
+        )!;
+        expect(panel.getAttribute("role")).toBe("status");
+        expect(
+          panel.querySelector('[data-testid="close-fact-save"]'),
+        ).toBeNull();
+        expect(
+          panel.querySelector(".close-result-head .badge-ok")?.textContent,
+        ).toBe("已完成");
+        expect(
+          panel.querySelector('[data-testid="close-fact-negotiation"]')
+            ?.textContent,
+        ).toContain("已优雅退出");
+        expect(
+          panel.querySelector('[data-testid="close-fact-negotiation"]')
+            ?.textContent,
+        ).toContain("已暂存本机恢复草稿并安全退出");
+        expect(
+          panel.querySelector('[data-testid="close-fact-output-cid"]')
+            ?.textContent,
+        ).toContain("bafybeigdy…y55fbzdi");
+        expect(
+          panel.querySelector('[data-testid="close-fact-process"]')
+            ?.textContent,
+        ).toContain("exit=0");
+        expect(panel.querySelector(".close-result-actions")).toBeNull();
+
+        // State 1b: exited_gracefully via legacy fallback
+        await renderOp(
+          {
+            operationId: "op-legacy",
+            sessionId: "sess-tc26",
+            runId: "run-1",
+            action: "close",
+            status: "completed",
+            negotiation: {
+              outcome: "exited_gracefully",
+              decision: "unhandled",
+              appReason: null,
+              appCode: null,
+              timeoutPhase: null,
+              usedLegacyFallback: true,
+              exitCode: 0,
+              signal: null,
+            },
+            outputCid: null,
+            candidateOutputCid: null,
+            processExited: true,
+            historyState: "committed",
+            requestedAt: "2026-12-15T00:00:00.000Z",
+            updatedAt: "2026-12-15T00:00:01.000Z",
+            error: null,
+          },
+          "finished",
+          [],
+        );
+        expect(
+          container.querySelector('[data-testid="close-fact-legacy-fallback"]')
+            ?.textContent,
+        ).toContain("兼容模式关闭");
+
+        // State 2: rejected
+        await renderOp({
+          operationId: "op-rejected",
+          sessionId: "sess-tc26",
+          runId: "run-1",
+          action: "close",
+          status: "rejected",
+          negotiation: {
+            outcome: "rejected",
+            decision: "rejected",
+            appReason: "存在未保存修改且草稿暂存失败",
+            appCode: "DRAFT_SAVE_FAILED",
+            timeoutPhase: null,
+            usedLegacyFallback: false,
+            exitCode: null,
+            signal: null,
+          },
+          outputCid: null,
+          candidateOutputCid: null,
+          processExited: false,
+          historyState: "unchanged",
+          requestedAt: "2026-12-15T00:00:00.000Z",
+          updatedAt: "2026-12-15T00:00:01.000Z",
+          error: "存在未保存修改且草稿暂存失败",
+        });
+        panel = container.querySelector(
+          '[data-testid="session-close-result-panel"]',
+        )!;
+        expect(panel.getAttribute("role")).toBe("status");
+        expect(
+          panel.querySelector(".close-result-head .badge-warn")?.textContent,
+        ).toBe("应用拒绝退出");
+        expect(
+          panel.querySelector('[data-testid="close-fact-negotiation"]')
+            ?.textContent,
+        ).toContain("存在未保存修改且草稿暂存失败");
+        expect(
+          panel.querySelector('[data-testid="close-fact-app-code"]')
+            ?.textContent,
+        ).toBe("DRAFT_SAVE_FAILED");
+        expect(
+          panel.querySelector('[data-testid="close-fact-negotiation"]')
+            ?.textContent,
+        ).toContain("会话仍在运行，未丢失数据、未强杀");
+        expect(
+          panel.querySelector('[data-testid="close-fact-process"]')
+            ?.textContent,
+        ).toContain("进程仍在运行");
+
+        panel
+          .querySelector<HTMLButtonElement>(
+            '[data-testid="close-result-return-app-btn"]',
+          )!
+          .click();
+        expect(onFocusLiveView).toHaveBeenCalledTimes(1);
+        panel
+          .querySelector<HTMLButtonElement>(
+            '[data-testid="close-result-retry-close-btn"]',
+          )!
+          .click();
+        expect(onRequestClose).toHaveBeenCalledWith(
+          "sess-tc26",
+          "close",
+          expect.any(HTMLButtonElement),
+        );
+        panel
+          .querySelector<HTMLButtonElement>(
+            '[data-testid="close-result-force-kill-btn"]',
+          )!
+          .click();
+        expect(onRequestClose).toHaveBeenCalledWith(
+          "sess-tc26",
+          "kill",
+          expect.any(HTMLButtonElement),
+        );
+
+        // State 3A: timed_out (negotiation_response, recovered active, close + kill allowed)
+        onFocusLiveView.mockClear();
+        onRequestClose.mockClear();
+        onVerifyStatus.mockClear();
+        await renderOp(
+          {
+            operationId: "op-timeout-resp",
+            sessionId: "sess-tc26",
+            runId: "run-1",
+            action: "close",
+            status: "timed_out",
+            negotiation: {
+              outcome: "timed_out",
+              decision: "no_response",
+              appReason: null,
+              appCode: null,
+              timeoutPhase: "negotiation_response",
+              usedLegacyFallback: false,
+              exitCode: null,
+              signal: null,
+            },
+            outputCid: null,
+            candidateOutputCid: null,
+            processExited: false,
+            historyState: "unknown",
+            requestedAt: "2026-12-15T00:00:00.000Z",
+            updatedAt: "2026-12-15T00:00:05.000Z",
+            error: null,
+          },
+          "active",
+          ["close", "kill"],
+        );
+        panel = container.querySelector(
+          '[data-testid="session-close-result-panel"]',
+        )!;
+        expect(panel.getAttribute("role")).toBe("alert");
+        expect(
+          panel.querySelector(".close-result-head .badge-warn")?.textContent,
+        ).toBe("等待退出超时");
+        expect(
+          panel.querySelector('[data-testid="close-fact-negotiation"]')
+            ?.textContent,
+        ).toContain("未在宽限期内响应协商请求");
+        expect(
+          panel.querySelector('[data-testid="close-fact-negotiation"]')
+            ?.textContent,
+        ).toContain("未自动升级为强制终止");
+        panel
+          .querySelector<HTMLButtonElement>(
+            '[data-testid="close-result-verify-btn"]',
+          )!
+          .click();
+        expect(onVerifyStatus).toHaveBeenCalledTimes(1);
+        panel
+          .querySelector<HTMLButtonElement>(
+            '[data-testid="close-result-return-app-btn"]',
+          )!
+          .click();
+        expect(onFocusLiveView).toHaveBeenCalledTimes(1);
+        panel
+          .querySelector<HTMLButtonElement>(
+            '[data-testid="close-result-retry-close-btn"]',
+          )!
+          .click();
+        expect(onRequestClose).toHaveBeenCalledWith(
+          "sess-tc26",
+          "close",
+          expect.any(HTMLButtonElement),
+        );
+        panel
+          .querySelector<HTMLButtonElement>(
+            '[data-testid="close-result-force-kill-btn"]',
+          )!
+          .click();
+        expect(onRequestClose).toHaveBeenCalledWith(
+          "sess-tc26",
+          "kill",
+          expect.any(HTMLButtonElement),
+        );
+
+        // State 3B: timed_out (process_exit, closing, only kill allowed)
+        await renderOp(
+          {
+            operationId: "op-timeout-exit",
+            sessionId: "sess-tc26",
+            runId: "run-1",
+            action: "close",
+            status: "timed_out",
+            negotiation: {
+              outcome: "timed_out",
+              decision: "accepted",
+              appReason: null,
+              appCode: null,
+              timeoutPhase: "process_exit",
+              usedLegacyFallback: false,
+              exitCode: null,
+              signal: null,
+            },
+            outputCid: null,
+            candidateOutputCid: null,
+            processExited: false,
+            historyState: "unknown",
+            requestedAt: "2026-12-15T00:00:00.000Z",
+            updatedAt: "2026-12-15T00:00:08.000Z",
+            error: null,
+          },
+          "closing",
+          ["kill"],
+        );
+        panel = container.querySelector(
+          '[data-testid="session-close-result-panel"]',
+        )!;
+        expect(panel.getAttribute("role")).toBe("alert");
+        expect(
+          panel.querySelector('[data-testid="close-fact-negotiation"]')
+            ?.textContent,
+        ).toContain("已接受关闭，但进程未在宽限期内退出");
+        expect(
+          panel.querySelector('[data-testid="close-result-verify-btn"]'),
+        ).toBeTruthy();
+        expect(
+          panel.querySelector('[data-testid="close-result-force-kill-btn"]'),
+        ).toBeTruthy();
+        expect(
+          panel.querySelector('[data-testid="close-result-return-app-btn"]'),
+        ).toBeNull();
+        expect(
+          panel.querySelector('[data-testid="close-result-retry-close-btn"]'),
+        ).toBeNull();
+
+        // State 4: exited_abnormally
+        await renderOp(
+          {
+            operationId: "op-abnormal",
+            sessionId: "sess-tc26",
+            runId: "run-1",
+            action: "close",
+            status: "failed",
+            negotiation: {
+              outcome: "exited_abnormally",
+              decision: "accepted",
+              appReason: null,
+              appCode: null,
+              timeoutPhase: null,
+              usedLegacyFallback: false,
+              exitCode: 137,
+              signal: "SIGABRT",
+            },
+            outputCid: null,
+            candidateOutputCid: null,
+            processExited: true,
+            historyState: "committed",
+            requestedAt: "2026-12-15T00:00:00.000Z",
+            updatedAt: "2026-12-15T00:00:02.000Z",
+            error: "Process terminated abnormally",
+          },
+          "crashed",
+          [],
+        );
+        panel = container.querySelector(
+          '[data-testid="session-close-result-panel"]',
+        )!;
+        expect(panel.getAttribute("role")).toBe("alert");
+        expect(
+          panel.querySelector(".close-result-head .badge-danger")?.textContent,
+        ).toBe("进程异常退出");
+        expect(
+          panel.querySelector('[data-testid="close-fact-negotiation"]')
+            ?.textContent,
+        ).toContain("exit=137");
+        expect(
+          panel.querySelector('[data-testid="close-fact-negotiation"]')
+            ?.textContent,
+        ).toContain("signal=SIGABRT");
+        expect(
+          panel.querySelector('[data-testid="close-fact-process"]')
+            ?.textContent,
+        ).toContain("进程异常终止");
+        panel
+          .querySelector<HTMLButtonElement>(
+            '[data-testid="close-result-logs-btn"]',
+          )!
+          .click();
+        expect(onOpenLogs).toHaveBeenCalledWith("run-1");
+      } finally {
+        await act(async () => {
+          root.unmount();
+          await flush();
+        });
+        container.remove();
+      }
+    });
+
+    it("enforces narrow-viewport (<=480px) wrapping & container constraints for 1024-char appReason and long CID (TC-28)", async () => {
+      const stylePath = resolve(process.cwd(), "src/web/style.css");
+      const css = readFileSync(stylePath, "utf-8");
+      expect(css).toContain("max-height: calc(100vh - 32px);");
+      expect(css).toContain("overflow-y: auto;");
+      expect(css).toContain("min-height: 32px;");
+      expect(css).toMatch(/\.close-modal-actions[\s\S]*?flex-wrap:\s*wrap;/);
+      expect(css).toMatch(
+        /\.close-result-fact-detail[\s\S]*?overflow-wrap:\s*anywhere;[\s\S]*?word-break:\s*break-word;/,
+      );
+
+      const longReason = "A".repeat(1024);
+      const longCid =
+        "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi";
+      const entry = makeUs07RunEntry({
+        key: "run:tc28-narrow",
+        runId: "run-narrow",
+        sessionId: "sess-narrow",
+        appTitle: "窄屏折行测试",
+      });
+      const container = document.createElement("div");
+      document.body.appendChild(container);
+      const root = createRoot(container);
+      try {
+        await act(async () => {
+          root.render(
+            createElement(SessionInspector, {
+              entry,
+              detail: null,
+              detailLoading: false,
+              detailError: null,
+              busy: false,
+              isNarrow: true,
+              lastCloseOp: {
+                operationId: "op-long-reason",
+                sessionId: "sess-narrow",
+                runId: "run-narrow",
+                action: "close",
+                status: "rejected",
+                negotiation: {
+                  outcome: "rejected",
+                  decision: "rejected",
+                  appReason: longReason,
+                  appCode: "LONG_REASON_CODE",
+                  timeoutPhase: null,
+                  usedLegacyFallback: false,
+                  exitCode: null,
+                  signal: null,
+                },
+                outputCid: longCid,
+                candidateOutputCid: null,
+                processExited: false,
+                historyState: "unchanged",
+                requestedAt: "2026-12-15T00:00:00.000Z",
+                updatedAt: "2026-12-15T00:00:01.000Z",
+                error: longReason,
+              },
+              onRetryDetail: vi.fn(),
+              onOpenLogs: vi.fn(),
+              onRequestClose: vi.fn(),
+              onFocusLiveView: vi.fn(),
+            }),
+          );
+          await flush();
+        });
+        const negRow = container.querySelector(
+          '[data-testid="close-fact-negotiation"]',
+        )!;
+        expect(negRow.textContent).toContain(longReason);
+        expect(negRow.querySelector(".close-result-fact-detail")).toBeTruthy();
+      } finally {
+        await act(async () => {
+          root.unmount();
+          await flush();
+        });
+        container.remove();
+      }
+    });
+
+    it("omits 回到应用 button for non-embeddable sessions on rejected/timed_out close while keeping 重试关闭 and 强制终止, and renders it when embeddable", async () => {
+      const entry = makeUs07RunEntry({
+        key: "run:non-embed",
+        runId: "run-non-embed",
+        sessionId: "sess-non-embed",
+        appTitle: "非嵌入 exec 会话",
+      });
+      const detail = {
+        snapshotVersion: 1,
+        sampledAt: "2026-12-15T00:00:00.000Z",
+        session: {
+          sessionId: "sess-non-embed",
+          targetKind: "session" as const,
+          mode: "exec",
+          origin: "daemon",
+          status: "active",
+          runId: "run-non-embed",
+          appCid: "bafyapp",
+          bundleCid: null,
+          readOnly: false,
+          webUrl: null,
+          viewUri: null,
+          pid: 702,
+          processAlive: true,
+          revision: 1,
+          checkpoints: [],
+          attachedViewports: [],
+          metadataSource: "sdk-report",
+          sdkMetadata: null,
+          candidateOutputCid: null,
+          controlVersion: "cv-non-embed",
+          isSelf: false,
+          allowedCloseActions: [
+            { action: "close" as const, label: "关闭", consequence: "close" },
+            { action: "kill" as const, label: "强制终止", consequence: "kill" },
+          ],
+        },
+        recentOperations: [],
+      };
+      const rejectedOp: Parameters<typeof describeNegotiationFact>[0] = {
+        operationId: "op-non-embed-rej",
+        sessionId: "sess-non-embed",
+        runId: "run-non-embed",
+        action: "close",
+        status: "rejected",
+        negotiation: {
+          outcome: "rejected",
+          decision: "rejected",
+          appReason: "后台任务正在执行",
+          appCode: "TASK_BUSY",
+          timeoutPhase: null,
+          usedLegacyFallback: false,
+          exitCode: null,
+          signal: null,
+        },
+        outputCid: null,
+        candidateOutputCid: null,
+        processExited: false,
+        historyState: "unchanged",
+        requestedAt: "2026-12-15T00:00:00.000Z",
+        updatedAt: "2026-12-15T00:00:01.000Z",
+        error: "后台任务正在执行",
+      };
+      const timedOutOp: Parameters<typeof describeNegotiationFact>[0] = {
+        operationId: "op-non-embed-timeout",
+        sessionId: "sess-non-embed",
+        runId: "run-non-embed",
+        action: "close",
+        status: "timed_out",
+        negotiation: {
+          outcome: "timed_out",
+          decision: "no_response",
+          appReason: null,
+          appCode: null,
+          timeoutPhase: "negotiation_response",
+          usedLegacyFallback: false,
+          exitCode: null,
+          signal: null,
+        },
+        outputCid: null,
+        candidateOutputCid: null,
+        processExited: false,
+        historyState: "unknown",
+        requestedAt: "2026-12-15T00:00:00.000Z",
+        updatedAt: "2026-12-15T00:00:05.000Z",
+        error: null,
+      };
+      const mockEmbedClient: ConsoleEmbedClientPort = {
+        embedOpen: vi.fn(
+          () =>
+            new Promise<never>(() => {
+              // stay in opening phase
+            }),
+        ),
+        embedDetach: vi.fn(() =>
+          Promise.resolve({
+            embedId: "emb_1",
+            childSessionId: "sess-non-embed",
+            outcome: { kind: "detached" as const },
+          }),
+        ),
+        embedRpc: vi.fn(),
+        embedEvents: vi.fn(),
+      };
+
+      const onFocusLiveView = vi.fn();
+      const onToggleEmbedExpanded = vi.fn();
+      const onRequestClose = vi.fn();
+      const onVerifyStatus = vi.fn();
+      const container = document.createElement("div");
+      document.body.appendChild(container);
+      const root = createRoot(container);
+
+      try {
+        // 1. Non-embeddable (no embedClient) + rejected even when onFocusLiveView is passed
+        await act(async () => {
+          root.render(
+            createElement(SessionInspector, {
+              entry,
+              detail,
+              detailLoading: false,
+              detailError: null,
+              busy: false,
+              isNarrow: false,
+              lastCloseOp: rejectedOp,
+              onRetryDetail: vi.fn(),
+              onVerifyStatus,
+              onOpenLogs: vi.fn(),
+              onRequestClose,
+              onFocusLiveView,
+              embedClient: null,
+            }),
+          );
+          await flush();
+        });
+        expect(
+          container.querySelector(
+            '[data-testid="close-result-return-app-btn"]',
+          ),
+        ).toBeNull();
+        expect(
+          container.querySelector(
+            '[data-testid="close-result-retry-close-btn"]',
+          ),
+        ).toBeTruthy();
+        expect(
+          container.querySelector(
+            '[data-testid="close-result-force-kill-btn"]',
+          ),
+        ).toBeTruthy();
+
+        // 2. Non-embeddable (no embedClient) + recoverable timed_out
+        await act(async () => {
+          root.render(
+            createElement(SessionInspector, {
+              entry,
+              detail,
+              detailLoading: false,
+              detailError: null,
+              busy: false,
+              isNarrow: false,
+              lastCloseOp: timedOutOp,
+              onRetryDetail: vi.fn(),
+              onVerifyStatus,
+              onOpenLogs: vi.fn(),
+              onRequestClose,
+              onFocusLiveView,
+              embedClient: null,
+            }),
+          );
+          await flush();
+        });
+        expect(
+          container.querySelector(
+            '[data-testid="close-result-return-app-btn"]',
+          ),
+        ).toBeNull();
+        expect(
+          container.querySelector('[data-testid="close-result-verify-btn"]'),
+        ).toBeTruthy();
+        expect(
+          container.querySelector(
+            '[data-testid="close-result-retry-close-btn"]',
+          ),
+        ).toBeTruthy();
+        expect(
+          container.querySelector(
+            '[data-testid="close-result-force-kill-btn"]',
+          ),
+        ).toBeTruthy();
+
+        // 3. embedClient present but detail null (canEmbedSession false) + rejected -> still no 回到应用
+        await act(async () => {
+          root.render(
+            createElement(SessionInspector, {
+              entry,
+              detail: null,
+              detailLoading: false,
+              detailError: null,
+              busy: false,
+              isNarrow: false,
+              lastCloseOp: rejectedOp,
+              onRetryDetail: vi.fn(),
+              onOpenLogs: vi.fn(),
+              onRequestClose,
+              onFocusLiveView,
+              embedClient: mockEmbedClient,
+            }),
+          );
+          await flush();
+        });
+        expect(
+          container.querySelector(
+            '[data-testid="close-result-return-app-btn"]',
+          ),
+        ).toBeNull();
+        expect(
+          container.querySelector(
+            '[data-testid="close-result-retry-close-btn"]',
+          ),
+        ).toBeTruthy();
+        expect(
+          container.querySelector(
+            '[data-testid="close-result-force-kill-btn"]',
+          ),
+        ).toBeTruthy();
+
+        // 4. Embeddable session WITH embedClient renders 回到应用; without onFocusLiveView expands collapsed embed
+        await act(async () => {
+          root.render(
+            createElement(SessionInspector, {
+              entry,
+              detail,
+              detailLoading: false,
+              detailError: null,
+              busy: false,
+              isNarrow: false,
+              lastCloseOp: rejectedOp,
+              onRetryDetail: vi.fn(),
+              onOpenLogs: vi.fn(),
+              onRequestClose,
+              embedClient: mockEmbedClient,
+              embedExpanded: false,
+              onToggleEmbedExpanded,
+            }),
+          );
+          await flush();
+        });
+        const returnBtn = container.querySelector<HTMLButtonElement>(
+          '[data-testid="close-result-return-app-btn"]',
+        );
+        expect(returnBtn).toBeTruthy();
+        expect(returnBtn?.textContent).toBe("回到应用");
+        await act(async () => {
+          returnBtn!.click();
+          await flush();
+        });
+        expect(onToggleEmbedExpanded).toHaveBeenCalledTimes(1);
+
+        // 5. When embedExpanded is true and live view section is mounted, 回到应用 scrolls it into view
+        await act(async () => {
+          root.render(
+            createElement(SessionInspector, {
+              entry,
+              detail,
+              detailLoading: false,
+              detailError: null,
+              busy: false,
+              isNarrow: false,
+              lastCloseOp: rejectedOp,
+              onRetryDetail: vi.fn(),
+              onOpenLogs: vi.fn(),
+              onRequestClose,
+              onFocusLiveView,
+              embedClient: mockEmbedClient,
+              embedExpanded: true,
+            }),
+          );
+          await flush();
+        });
+        const embedSection = container.querySelector<HTMLDivElement>(
+          ".session-embed-section",
+        )!;
+        const scrollIntoView = vi.fn();
+        embedSection.scrollIntoView = scrollIntoView;
+        await act(async () => {
+          container
+            .querySelector<HTMLButtonElement>(
+              '[data-testid="close-result-return-app-btn"]',
+            )!
+            .click();
+          await flush();
+        });
+        expect(onFocusLiveView).toHaveBeenCalledTimes(1);
+        expect(scrollIntoView).toHaveBeenCalledWith({
+          behavior: "smooth",
+          block: "nearest",
+        });
+      } finally {
+        await act(async () => {
+          root.unmount();
+          await flush();
+        });
+        container.remove();
+      }
+    });
+
+    it("handles ConsoleApp profile fallback, Ctrl+K Spotlight, runs pagination/errors, log paging, close status polling, commit error codes, and connections refresh", async () => {
+      vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+      const entry1 = makeUs07RunEntry({
+        key: "run:flow-1",
+        runId: "run-flow-1",
+        sessionId: "sess-flow-1",
+        appTitle: "主流程会话",
+        dirty: false,
+      });
+      const entry2 = makeUs07RunEntry({
+        key: "run:flow-2",
+        runId: "run-flow-2",
+        sessionId: "sess-flow-2",
+        appTitle: "第二页会话",
+        phase: "finished",
+        sessionStatus: "finished",
+        processAlive: false,
+        endedAt: "2026-12-15T00:05:00.000Z",
+      });
+      const entryOrphan = makeUs07RunEntry({
+        key: "run:orphan",
+        runId: null,
+        sessionId: null,
+        appTitle: "无 ID 记录",
+        phase: "finished",
+        sessionStatus: null,
+        processAlive: false,
+      });
+
+      const client = makeFakeClient();
+      vi.mocked(client.profile).mockRejectedValueOnce("profile unavailable");
+      vi.mocked(client.runs)
+        .mockRejectedValueOnce("runs network down")
+        .mockResolvedValueOnce({
+          snapshotVersion: 2,
+          sampledAt: "2026-12-15T00:01:00.000Z",
+          scope: "all",
+          items: [entry1, entryOrphan],
+          nextCursor: "cursor-page-2",
+          historyLimited: true,
+        })
+        .mockResolvedValueOnce({
+          snapshotVersion: 3,
+          sampledAt: "2026-12-15T00:02:00.000Z",
+          scope: "all",
+          items: [entry1, entry2],
+          nextCursor: "cursor-page-3",
+          historyLimited: true,
+        })
+        .mockRejectedValueOnce(new Error("load more failed"))
+        .mockResolvedValue({
+          snapshotVersion: 4,
+          sampledAt: "2026-12-15T00:03:00.000Z",
+          scope: "all",
+          items: [entry1, entry2, entryOrphan],
+          nextCursor: null,
+        });
+
+      const sessionDetail = {
+        snapshotVersion: 1,
+        sampledAt: "2026-12-15T00:01:00.000Z",
+        session: {
+          sessionId: "sess-flow-1",
+          targetKind: "session" as const,
+          mode: "open",
+          origin: "daemon",
+          status: "active",
+          runId: "run-flow-1",
+          appCid: "bafyapp",
+          bundleCid: null,
+          readOnly: false,
+          webUrl: null,
+          viewUri: null,
+          pid: 801,
+          processAlive: true,
+          revision: 2,
+          checkpoints: [],
+          attachedViewports: [],
+          metadataSource: "sdk-report",
+          sdkMetadata: null,
+          candidateOutputCid: null,
+          outputPath: null,
+          controlVersion: "cv-flow-1",
+          isSelf: false,
+          allowedCloseActions: [
+            {
+              action: "close" as const,
+              label: "正常关闭",
+              consequence: "关闭",
+            },
+            { action: "kill" as const, label: "强制终止", consequence: "强杀" },
+          ],
+        },
+        recentOperations: [],
+      };
+      vi.mocked(client.session)
+        .mockRejectedValueOnce(new Error("detail fetch timeout"))
+        .mockResolvedValue(sessionDetail);
+
+      vi.mocked(client.log)
+        .mockResolvedValueOnce({
+          snapshotVersion: 1,
+          sampledAt: "2026-12-15T00:01:00.000Z",
+          runId: "run-flow-1",
+          stream: "stdout",
+          page: {
+            state: "ok",
+            text: "",
+            offsetBytes: 0,
+            nextOffsetBytes: 128,
+            totalBytes: 256,
+            truncated: false,
+            error: null,
+          },
+        })
+        .mockResolvedValueOnce({
+          snapshotVersion: 2,
+          sampledAt: "2026-12-15T00:01:02.000Z",
+          runId: "run-flow-1",
+          stream: "stdout",
+          page: {
+            state: "error",
+            text: "",
+            offsetBytes: 128,
+            nextOffsetBytes: null,
+            totalBytes: 256,
+            truncated: false,
+            error: "rotated",
+          },
+        })
+        .mockRejectedValueOnce(new Error("stderr failed"));
+
+      const makePreview = (action: "close" | "kill", ticket: string) => ({
+        ticket,
+        expiresAt: "2026-12-15T00:15:00.000Z",
+        controlVersion: "cv-flow-1",
+        target: {
+          sessionId: "sess-flow-1",
+          runId: "run-flow-1",
+          appCid: "bafyapp",
+          origin: "daemon",
+          mode: "open",
+          status: "active",
+          readOnly: false,
+          pid: 801,
+          processAlive: true,
+          revision: 2,
+          dirty: false,
+          submitted: false,
+          isSelf: false,
+        },
+        allowedActions: [
+          { action: "close" as const, label: "正常关闭", consequence: "关闭" },
+          { action: "kill" as const, label: "强制终止", consequence: "强杀" },
+        ],
+        warnings: [],
+      });
+
+      vi.mocked(client.closePreview)
+        .mockResolvedValueOnce(makePreview("close", "t-close-1"))
+        .mockResolvedValueOnce(makePreview("close", "t-close-2"))
+        .mockResolvedValueOnce(makePreview("close", "t-close-3"))
+        .mockResolvedValueOnce(makePreview("kill", "t-kill-4"));
+
+      const staleErr = Object.assign(new Error("stale target"), {
+        code: "CONSOLE_STALE_TARGET",
+      });
+      const forbiddenErr = Object.assign(new Error("forbidden"), {
+        code: "CONSOLE_FORBIDDEN",
+      });
+
+      vi.mocked(client.closeCommit)
+        .mockRejectedValueOnce(staleErr)
+        .mockRejectedValueOnce(forbiddenErr)
+        .mockResolvedValueOnce({
+          operationId: "op-poll-1",
+          sessionId: "sess-flow-1",
+          runId: "run-flow-1",
+          action: "kill",
+          status: "closing",
+          negotiation: null,
+          outputCid: null,
+          candidateOutputCid: null,
+          processExited: false,
+          historyState: "unknown",
+          requestedAt: "2026-12-15T00:02:00.000Z",
+          updatedAt: "2026-12-15T00:02:00.000Z",
+          error: null,
+        });
+
+      vi.mocked(client.closeStatus).mockResolvedValueOnce({
+        operation: {
+          operationId: "op-poll-1",
+          sessionId: "sess-flow-1",
+          runId: "run-flow-1",
+          action: "kill",
+          status: "timed_out",
+          negotiation: {
+            outcome: "timed_out",
+            decision: "no_response",
+            appReason: "忙于保存",
+            appCode: "SAVE_BUSY",
+            timeoutPhase: "negotiation_response",
+            usedLegacyFallback: false,
+            exitCode: null,
+            signal: null,
+          },
+          outputCid:
+            "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi",
+          candidateOutputCid: null,
+          processExited: false,
+          historyState: "unknown",
+          requestedAt: "2026-12-15T00:02:00.000Z",
+          updatedAt: "2026-12-15T00:02:05.000Z",
+          error: "grace elapsed",
+        },
+      });
+
+      vi.mocked(client.refresh)
+        .mockResolvedValueOnce({
+          sampledAt: "2026-12-15T00:04:00.000Z",
+          refreshed: 1,
+          failed: 0,
+          connections: [],
+        })
+        .mockRejectedValueOnce(new Error("refresh exploded"));
+
+      const initialWithoutProfile: InitialConsoleBootstrap = {
+        ...runsBootstrap(),
+      };
+      delete (initialWithoutProfile as { profile?: unknown }).profile;
+
+      const container = document.createElement("div");
+      document.body.appendChild(container);
+      const root = createRoot(container);
+
+      try {
+        await act(async () => {
+          root.render(
+            createElement(ConsoleApp, {
+              initial: initialWithoutProfile,
+              client,
+            }),
+          );
+          await flush();
+        });
+        expect(client.profile).toHaveBeenCalledTimes(1);
+        expect(container.textContent).toContain("runs network down");
+
+        // Ctrl+K opens and closes Spotlight
+        await act(async () => {
+          window.dispatchEvent(
+            new KeyboardEvent("keydown", { key: "k", ctrlKey: true }),
+          );
+          await flush();
+        });
+        expect(
+          document.body.querySelector('[data-testid="spotlight-modal"]'),
+        ).toBeTruthy();
+        await act(async () => {
+          window.dispatchEvent(
+            new KeyboardEvent("keydown", { key: "k", ctrlKey: true }),
+          );
+          await flush();
+        });
+        expect(
+          document.body.querySelector('[data-testid="spotlight-modal"]'),
+        ).toBeNull();
+
+        // Retry failed runs load
+        const retryRunsBtn = [...container.querySelectorAll("button")].find(
+          (b) => b.textContent.includes("重试"),
+        )!;
+        await act(async () => {
+          retryRunsBtn.click();
+          await flush();
+        });
+        expect(
+          container.querySelector('[data-session-key="run:flow-1"]'),
+        ).toBeTruthy();
+
+        // Load more runs (merges + deduplicates), then trigger load-more error
+        const loadMoreBtn = [...container.querySelectorAll("button")].find(
+          (b) => b.textContent.includes("加载更多历史"),
+        )!;
+        await act(async () => {
+          loadMoreBtn.click();
+          await flush();
+        });
+        expect(
+          container.querySelector('[data-session-key="run:flow-2"]'),
+        ).toBeTruthy();
+        const loadMoreBtn2 = [...container.querySelectorAll("button")].find(
+          (b) => b.textContent.includes("加载更多历史"),
+        )!;
+        await act(async () => {
+          loadMoreBtn2.click();
+          await flush();
+        });
+        expect(container.textContent).toContain("load more failed");
+
+        // Select orphan entry (null sessionId and runId)
+        await act(async () => {
+          container
+            .querySelector<HTMLButtonElement>(
+              '[data-session-key="run:orphan"]',
+            )!
+            .click();
+          await flush();
+        });
+
+        // Select flow-1: first session() fails -> click retry detail button
+        await act(async () => {
+          container
+            .querySelector<HTMLButtonElement>(
+              '[data-session-key="run:flow-1"]',
+            )!
+            .click();
+          await flush();
+        });
+        expect(container.textContent).toContain("detail fetch timeout");
+        await act(async () => {
+          container
+            .querySelector<HTMLButtonElement>('[aria-label="重试加载详情"]')!
+            .click();
+          await flush();
+        });
+        expect(
+          container.querySelector('[data-testid="session-close-trigger"]'),
+        ).toBeTruthy();
+
+        // Logs drawer: open -> empty text -> Next page (unavailable + error) -> stderr rejects -> close logs
+        const logsBtn = [...container.querySelectorAll("button")].find((b) =>
+          b.textContent.includes("Logs"),
+        )!;
+        await act(async () => {
+          logsBtn.click();
+          await flush();
+        });
+        expect(container.querySelector(".log-box")?.textContent).toBe(
+          "(empty)",
+        );
+        const nextLogBtn = [...container.querySelectorAll("button")].find((b) =>
+          b.textContent.includes("Next page"),
+        )!;
+        await act(async () => {
+          nextLogBtn.click();
+          await flush();
+        });
+        expect(container.querySelector(".log-box")?.textContent).toContain(
+          "rotated",
+        );
+        const stderrBtn = [...container.querySelectorAll("button")].find(
+          (b) => b.textContent.trim() === "stderr",
+        )!;
+        await act(async () => {
+          stderrBtn.click();
+          await flush();
+        });
+        expect(container.textContent).toContain("stderr failed");
+        await act(async () => {
+          container
+            .querySelector<HTMLButtonElement>('[aria-label="Close logs"]')!
+            .click();
+          await flush();
+        });
+        expect(container.querySelector(".log-box")).toBeNull();
+
+        // Close commit: CONSOLE_STALE_TARGET keeps dialog open with error
+        await act(async () => {
+          container
+            .querySelector<HTMLButtonElement>(
+              '[data-testid="session-close-trigger"]',
+            )!
+            .click();
+          await flush();
+        });
+        await act(async () => {
+          container
+            .querySelector<HTMLButtonElement>(
+              '[data-testid="close-confirm-submit"]',
+            )!
+            .click();
+          await flush();
+        });
+        expect(
+          container.querySelector('[data-testid="close-confirm-dialog"]'),
+        ).toBeTruthy();
+        expect(container.textContent).toContain("stale target");
+
+        // Close dialog then re-open -> CONSOLE_FORBIDDEN closes dialog
+        await act(async () => {
+          window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+          await flush();
+        });
+        await act(async () => {
+          container
+            .querySelector<HTMLButtonElement>(
+              '[data-testid="session-close-trigger"]',
+            )!
+            .click();
+          await flush();
+        });
+        await act(async () => {
+          container
+            .querySelector<HTMLButtonElement>(
+              '[data-testid="close-confirm-submit"]',
+            )!
+            .click();
+          await flush();
+        });
+        expect(
+          container.querySelector('[data-testid="close-confirm-dialog"]'),
+        ).toBeNull();
+        expect(container.textContent).toContain("forbidden");
+
+        // Re-open close modal, switch action to "kill" inside modal, poll closeStatus -> timed_out banner + verify + dismiss
+        await act(async () => {
+          container
+            .querySelector<HTMLButtonElement>(
+              '[data-testid="session-close-trigger"]',
+            )!
+            .click();
+          await flush();
+        });
+        const killRadio = container.querySelector<HTMLInputElement>(
+          'input[type="radio"][value="kill"]',
+        );
+        if (killRadio) {
+          await act(async () => {
+            killRadio.click();
+            await flush();
+          });
+        }
+        await act(async () => {
+          container
+            .querySelector<HTMLButtonElement>(
+              '[data-testid="close-confirm-submit"]',
+            )!
+            .click();
+          await flush();
+        });
+        expect(client.closeStatus).toHaveBeenCalledWith("op-poll-1");
+        const opBanner = container.querySelector(".operation-banner")!;
+        expect(opBanner.textContent).toContain(
+          "timeoutPhase=negotiation_response",
+        );
+        expect(opBanner.textContent).toContain("appCode=SAVE_BUSY");
+        expect(opBanner.textContent).toContain("appReason=忙于保存");
+        expect(opBanner.textContent).toContain("error=grace elapsed");
+
+        // Click verify status button in SessionInspector
+        const verifyBtn = container.querySelector<HTMLButtonElement>(
+          '[data-testid="close-result-verify-btn"]',
+        )!;
+        const sessionCallsBeforeVerify = vi.mocked(client.session).mock.calls
+          .length;
+        await act(async () => {
+          verifyBtn.click();
+          await flush();
+        });
+        expect(vi.mocked(client.session).mock.calls.length).toBeGreaterThan(
+          sessionCallsBeforeVerify,
+        );
+
+        // Dismiss operation banner
+        await act(async () => {
+          opBanner
+            .querySelector<HTMLButtonElement>('[aria-label="Dismiss"]')!
+            .click();
+          await flush();
+        });
+        expect(container.querySelector(".operation-banner")).toBeNull();
+
+        // Switch to System Settings -> Connections and trigger manual refresh (success + error)
+        await openSystemSettingsViaMenu(container, "connections");
+        const refreshBtn = container.querySelector<HTMLButtonElement>(
+          '[data-testid="connections-probe-all"]',
+        )!;
+        await act(async () => {
+          refreshBtn.click();
+          await flush();
+        });
+        expect(client.refresh).toHaveBeenCalledTimes(1);
+        await act(async () => {
+          refreshBtn.click();
+          await flush();
+        });
+        expect(container.textContent).toContain("refresh exploded");
+      } finally {
+        await act(async () => {
+          root.unmount();
+          await flush();
+        });
+        container.remove();
+        vi.unstubAllGlobals();
+      }
+    });
+  },
+);
+
+describe(
+  "UX-01 TopBar navigation, unshelled SessionsView, and System Settings UI (TC-01 ~ TC-13)",
+  { tags: ["mock"] },
+  () => {
+    const flush = async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    };
+
+    const makeActiveRun = (id: string): RunEntry => ({
+      key: `run:${id}`,
+      runId: id,
+      sessionId: `s-${id}`,
+      origin: "daemon",
+      appCid: "bafyapp",
+      appTitle: `App ${id}`,
+      contentTitle: null,
+      inputCid: null,
+      outputCid: null,
+      candidateOutputCid: null,
+      phase: "running",
+      sessionStatus: "active",
+      readOnly: false,
+      startedAt: "2026-12-14T02:00:00.000Z",
+      endedAt: null,
+      revision: 1,
+      dirty: false,
+      submitted: false,
+      changedFromInput: false,
+      checkpointsCount: 0,
+      metadataSource: "sdk-report",
+      metadataObservedAt: "2026-12-14T02:00:00.000Z",
+      webUrl: null,
+      viewUri: null,
+      pid: 100,
+      processAlive: true,
+      historyEnabled: true,
+      logState: "ok",
+      retentionState: "protected",
+      error: null,
+    });
+
+    it("supports TopBar segmented switching, keyboard ArrowLeft/ArrowRight, brand return, and active sessions badge (TC-01, TC-02, TC-05)", async () => {
+      const client = makeFakeClient();
+      vi.mocked(client.runs).mockResolvedValueOnce({
+        snapshotVersion: 2,
+        sampledAt: "2026-12-14T02:00:00.000Z",
+        scope: "all",
+        items: [],
+        nextCursor: null,
+      });
+
+      const zeroOverview = sampleBootstrap().overview!;
+      const initial: InitialConsoleBootstrap = {
+        ...sampleBootstrap(),
+        config: {
+          schemaVersion: 1,
+          title: "IPAB System Console",
+          defaultTab: "files",
+        },
+        overview: {
+          ...zeroOverview,
+          runs: {
+            ...zeroOverview.runs,
+            value: {
+              ...zeroOverview.runs.value!,
+              activeCount: 0,
+            },
+          },
+        },
+      };
+
+      const container = document.createElement("div");
+      document.body.appendChild(container);
+      const root = createRoot(container);
+      try {
+        await act(async () => {
+          root.render(
+            createElement(ConsoleApp, {
+              initial,
+              client,
+              pollIntervalMs: 60_000,
+            }),
+          );
+          await flush();
+        });
+
+        // activeSessionsCount === 0 -> no badge rendered
+        expect(
+          container.querySelector('[data-testid="workspace-runs-badge"]'),
+        ).toBeNull();
+
+        const filesTab = container.querySelector<HTMLButtonElement>(
+          '[data-testid="workspace-tab-files"]',
+        )!;
+        const runsTab = container.querySelector<HTMLButtonElement>(
+          '[data-testid="workspace-tab-runs"]',
+        )!;
+
+        // Non-arrow key is ignored
+        await act(async () => {
+          filesTab.dispatchEvent(
+            new KeyboardEvent("keydown", { key: "Enter", bubbles: true }),
+          );
+          await flush();
+        });
+        expect(filesTab.getAttribute("aria-selected")).toBe("true");
+
+        // ArrowRight switches from 文件 -> 会话 and focuses runsTab; unshelled SessionsView renders without global-system-view
+        await act(async () => {
+          filesTab.dispatchEvent(
+            new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true }),
+          );
+          await flush();
+        });
+        expect(runsTab.getAttribute("aria-selected")).toBe("true");
+        expect(document.activeElement).toBe(runsTab);
+        expect(
+          container.querySelector('[data-testid="sessions-view"]'),
+        ).toBeTruthy();
+        expect(
+          container.querySelector('[data-testid="global-system-view"]'),
+        ).toBeNull();
+        expect(
+          container.querySelector('[data-testid="workspace-runs-badge"]'),
+        ).toBeNull();
+
+        // Refresh button loads 2 active runs -> badge appears with "2"
+        vi.mocked(client.runs).mockResolvedValueOnce({
+          snapshotVersion: 3,
+          sampledAt: "2026-12-14T02:01:00.000Z",
+          scope: "all",
+          items: [makeActiveRun("a1"), makeActiveRun("a2")],
+          nextCursor: null,
+        });
+        await act(async () => {
+          container
+            .querySelector<HTMLButtonElement>(
+              '[data-testid="sessions-refresh-btn"]',
+            )!
+            .click();
+          await flush();
+        });
+        expect(
+          container.querySelector('[data-testid="workspace-runs-badge"]')
+            ?.textContent,
+        ).toBe("2");
+
+        // ArrowLeft switches back to 文件 and focuses filesTab
+        await act(async () => {
+          runsTab.dispatchEvent(
+            new KeyboardEvent("keydown", { key: "ArrowLeft", bubbles: true }),
+          );
+          await flush();
+        });
+        expect(filesTab.getAttribute("aria-selected")).toBe("true");
+        expect(document.activeElement).toBe(filesTab);
+
+        // Clicking workspace-tab-files directly also keeps files active
+        await selectWorkspaceTab(container, "runs");
+        await selectWorkspaceTab(container, "files");
+        expect(filesTab.getAttribute("aria-selected")).toBe("true");
+      } finally {
+        await act(async () => {
+          root.unmount();
+          await flush();
+        });
+        container.remove();
+      }
+
+      // Overview fallback when runs not yet loaded: activeCount: 3 renders badge "3"
+      const container2 = document.createElement("div");
+      document.body.appendChild(container2);
+      const root2 = createRoot(container2);
+      try {
+        await act(async () => {
+          root2.render(
+            createElement(ConsoleApp, {
+              initial: {
+                ...initial,
+                overview: {
+                  ...zeroOverview,
+                  runs: {
+                    ...zeroOverview.runs,
+                    value: {
+                      ...zeroOverview.runs.value!,
+                      activeCount: 3,
+                    },
+                  },
+                },
+              },
+              client,
+              pollIntervalMs: 60_000,
+            }),
+          );
+          await flush();
+        });
+        expect(
+          container2.querySelector('[data-testid="workspace-runs-badge"]')
+            ?.textContent,
+        ).toBe("3");
+      } finally {
+        await act(async () => {
+          root2.unmount();
+          await flush();
+        });
+        container2.remove();
+      }
+    });
+
+    it("preserves lastWorkspace on ← 返回工作区, remembers lastSystemSection, supports keyboard nav, and renders sidebar overview badges (TC-04, TC-07, TC-08)", async () => {
+      const client = makeFakeClient();
+      const baseOv = sampleBootstrap().overview!;
+      const initial: InitialConsoleBootstrap = {
+        ...sampleBootstrap(),
+        config: {
+          schemaVersion: 1,
+          title: "IPAB System Console",
+          defaultTab: "runs",
+        },
+        overview: {
+          ...baseOv,
+          connections: {
+            ...baseOv.connections,
+            value: { total: 4, stale: 1, unhealthy: 1 },
+          },
+          diagnostics: {
+            ...baseOv.diagnostics,
+            value: {
+              totalRetained: 3,
+              recentConflicts: 2,
+              coverageStart: "2026-12-14T00:00:00.000Z",
+            },
+          },
+        },
+      };
+
+      const container = document.createElement("div");
+      document.body.appendChild(container);
+      const root = createRoot(container);
+      try {
+        await act(async () => {
+          root.render(
+            createElement(ConsoleApp, {
+              initial,
+              client,
+              pollIntervalMs: 60_000,
+            }),
+          );
+          await flush();
+        });
+
+        // Enter System Settings from 会话 -> ← 返回工作区 returns to 会话
+        await openSystemSettingsViaMenu(container, "storage");
+        const backBtn = container.querySelector<HTMLButtonElement>(
+          '[data-testid="system-settings-back"]',
+        )!;
+        expect(backBtn.getAttribute("aria-label")).toBe("返回会话工作区");
+        expect(
+          container.querySelector('[data-testid="system-nav-diagnostics"]')
+            ?.textContent,
+        ).toContain("2");
+
+        // Keyboard navigation in System Settings sidebar: ArrowDown, ArrowUp, ArrowRight, ArrowLeft, ignored key
+        const storageNav = container.querySelector<HTMLButtonElement>(
+          '[data-testid="system-nav-storage"]',
+        )!;
+        await act(async () => {
+          storageNav.dispatchEvent(
+            new KeyboardEvent("keydown", { key: "Tab", bubbles: true }),
+          );
+          await flush();
+        });
+        expect(storageNav.getAttribute("aria-selected")).toBe("true");
+
+        await act(async () => {
+          storageNav.dispatchEvent(
+            new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true }),
+          );
+          await flush();
+        });
+        const diagNav = container.querySelector<HTMLButtonElement>(
+          '[data-testid="system-nav-diagnostics"]',
+        )!;
+        expect(diagNav.getAttribute("aria-selected")).toBe("true");
+        expect(document.activeElement).toBe(diagNav);
+
+        await act(async () => {
+          diagNav.dispatchEvent(
+            new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true }),
+          );
+          await flush();
+        });
+        const profileNav = container.querySelector<HTMLButtonElement>(
+          '[data-testid="system-nav-profile"]',
+        )!;
+        expect(profileNav.getAttribute("aria-selected")).toBe("true");
+
+        await act(async () => {
+          profileNav.dispatchEvent(
+            new KeyboardEvent("keydown", { key: "ArrowLeft", bubbles: true }),
+          );
+          await flush();
+        });
+        expect(diagNav.getAttribute("aria-selected")).toBe("true");
+
+        await act(async () => {
+          diagNav.dispatchEvent(
+            new KeyboardEvent("keydown", { key: "ArrowUp", bubbles: true }),
+          );
+          await flush();
+        });
+        expect(storageNav.getAttribute("aria-selected")).toBe("true");
+
+        // Click ← 返回工作区 -> returns to 会话
+        await act(async () => {
+          backBtn.click();
+          await flush();
+        });
+        expect(
+          container.querySelector('[data-testid="sessions-view"]'),
+        ).toBeTruthy();
+
+        // Reopen System Settings via menu-open-system-settings (no explicit section) -> restores lastSystemSection ("storage")
+        await openSystemSettingsViaMenu(container);
+        expect(
+          container
+            .querySelector('[data-testid="system-nav-storage"]')
+            ?.getAttribute("aria-selected"),
+        ).toBe("true");
+
+        // Switch to 文件 via brand click, enter System Settings via menu-open-profile, and return to 文件
+        await act(async () => {
+          container
+            .querySelector<HTMLButtonElement>('[data-testid="topbar-brand"]')!
+            .click();
+          await flush();
+        });
+        await openSystemSettingsViaMenu(container, "profile");
+        expect(
+          container.querySelector('[data-testid="profile-section"]'),
+        ).toBeTruthy();
+        expect(
+          container
+            .querySelector('[data-testid="system-settings-back"]')
+            ?.getAttribute("aria-label"),
+        ).toBe("返回文件工作区");
+        await act(async () => {
+          container
+            .querySelector<HTMLButtonElement>(
+              '[data-testid="system-settings-back"]',
+            )!
+            .click();
+          await flush();
+        });
+        expect(
+          container
+            .querySelector('[data-testid="workspace-tab-files"]')
+            ?.getAttribute("aria-selected"),
+        ).toBe("true");
+      } finally {
+        await act(async () => {
+          root.unmount();
+          await flush();
+        });
+        container.remove();
+      }
+    });
+
+    it("covers ConnectionsSection multi-type list, single-connection probe, error handling, and technical details (TC-09)", async () => {
+      const client = makeFakeClient();
+      const pendingConn = new Promise<never>(() => {});
+      vi.mocked(client.connections).mockReturnValueOnce(pendingConn);
+
+      const container = document.createElement("div");
+      document.body.appendChild(container);
+      const root = createRoot(container);
+      try {
+        // Loading state when connections is null
+        await act(async () => {
+          root.render(
+            createElement(ConsoleApp, {
+              initial: {
+                ...sampleBootstrap(),
+                config: {
+                  schemaVersion: 1,
+                  title: "IPAB System Console",
+                  defaultTab: "connections",
+                },
+              },
+              client,
+              pollIntervalMs: 60_000,
+            }),
+          );
+          await flush();
+        });
+        expect(container.textContent).toContain("正在加载空间与连接…");
+      } finally {
+        await act(async () => {
+          root.unmount();
+          await flush();
+        });
+      }
+
+      // Rich multi-type connections + single-connection probe + error
+      const hubOkKey = "hub:https://ok.example:o1:s1";
+      const hubUnobsKey = "hub:https://unobs.example:o2:s2";
+      const hubOfflineKey = "hub:https://off.example:o3:s3";
+      const hubDeniedKey = "hub:https://denied.example:o4:s4";
+      const legacyKey = "legacy:https://leg.example";
+      vi.mocked(client.connections).mockResolvedValue({
+        snapshotVersion: 2,
+        sampledAt: "2026-12-14T03:00:00.000Z",
+        observedAt: "2026-12-14T03:00:00.000Z",
+        items: [
+          {
+            identityKey: "local:builtin",
+            transport: "local",
+            alias: "local",
+            url: null,
+            owner: null,
+            swarmId: "local",
+            reachability: "ok",
+            trust: "ok",
+            read: "ok",
+            write: "ok",
+            lastSeq: 1,
+            lastHeadCid: "bafylocal",
+            observedAt: "2026-12-14T03:00:00.000Z",
+            lastSuccessAt: "2026-12-14T03:00:00.000Z",
+            lastFailureAt: null,
+            stale: false,
+            errorCode: null,
+            errorMessage: null,
+          },
+          {
+            identityKey: hubOkKey,
+            transport: "hub",
+            alias: "prod-hub",
+            url: "https://ok.example",
+            owner: "ed25519:o1",
+            swarmId: "s1",
+            reachability: "ok",
+            trust: "ok",
+            read: "ok",
+            write: "ok",
+            lastSeq: 42,
+            lastHeadCid: "bafyhead42",
+            observedAt: "2026-12-14T03:00:00.000Z",
+            lastSuccessAt: "2026-12-14T03:00:00.000Z",
+            lastFailureAt: null,
+            stale: true,
+            errorCode: null,
+            errorMessage: null,
+          },
+          {
+            identityKey: hubUnobsKey,
+            transport: "hub",
+            alias: null,
+            url: "https://unobs.example",
+            owner: "ed25519:o2",
+            swarmId: "s2",
+            reachability: "unobserved",
+            trust: "unobserved",
+            read: "unobserved",
+            write: "unobserved",
+            lastSeq: null,
+            lastHeadCid: null,
+            observedAt: null,
+            lastSuccessAt: null,
+            lastFailureAt: null,
+            stale: false,
+            errorCode: null,
+            errorMessage: null,
+          },
+          {
+            identityKey: hubOfflineKey,
+            transport: "hub",
+            alias: "offline-hub",
+            url: "https://off.example",
+            owner: "ed25519:o3",
+            swarmId: "s3",
+            reachability: "offline",
+            trust: "unobserved",
+            read: "unobserved",
+            write: "unobserved",
+            lastSeq: null,
+            lastHeadCid: null,
+            observedAt: "2026-12-14T02:50:00.000Z",
+            lastSuccessAt: null,
+            lastFailureAt: "2026-12-14T02:50:00.000Z",
+            stale: true,
+            errorCode: "ECONNREFUSED",
+            errorMessage: "dial refused",
+          },
+          {
+            identityKey: hubDeniedKey,
+            transport: "hub",
+            alias: "denied-hub",
+            url: "https://denied.example",
+            owner: "ed25519:o4",
+            swarmId: "s4",
+            reachability: "ok",
+            trust: "ok",
+            read: "denied",
+            write: "denied",
+            lastSeq: null,
+            lastHeadCid: null,
+            observedAt: "2026-12-14T02:55:00.000Z",
+            lastSuccessAt: null,
+            lastFailureAt: "2026-12-14T02:55:00.000Z",
+            stale: false,
+            errorCode: null,
+            errorMessage: "forbidden",
+          },
+          {
+            identityKey: legacyKey,
+            transport: "legacy",
+            alias: "old-space",
+            url: "https://leg.example",
+            owner: null,
+            swarmId: null,
+            reachability: "unsupported",
+            trust: "unsupported",
+            read: "unsupported",
+            write: "unsupported",
+            lastSeq: null,
+            lastHeadCid: null,
+            observedAt: null,
+            lastSuccessAt: null,
+            lastFailureAt: null,
+            stale: false,
+            errorCode: null,
+            errorMessage: null,
+          },
+        ],
+        nextCursor: null,
+      });
+
+      const root2 = createRoot(container);
+      try {
+        await act(async () => {
+          root2.render(
+            createElement(ConsoleApp, {
+              initial: {
+                ...sampleBootstrap(),
+                config: {
+                  schemaVersion: 1,
+                  title: "IPAB System Console",
+                  defaultTab: "connections",
+                },
+              },
+              client,
+              pollIntervalMs: 60_000,
+            }),
+          );
+          await flush();
+        });
+
+        // local has 当前浏览 badge; unnamed hub renders (未命名)
+        expect(container.textContent).toContain("当前浏览");
+        expect(container.textContent).toContain("(未命名)");
+        expect(container.textContent).toContain("Legacy");
+
+        // Select offline-hub -> shows 离线, ECONNREFUSED, dial refused, 重试 button
+        await act(async () => {
+          container
+            .querySelector<HTMLButtonElement>(
+              `[data-connection-key="${hubOfflineKey}"]`,
+            )!
+            .click();
+          await flush();
+        });
+        expect(container.textContent).toContain("ECONNREFUSED");
+        expect(container.textContent).toContain("dial refused");
+        expect(container.textContent).toContain("缓存可能过期");
+
+        // Single-connection probe succeeds and updates item + appends newly discovered connection
+        const newKey = "hub:https://new.example:o5:s5";
+        vi.mocked(client.refresh).mockResolvedValueOnce({
+          sampledAt: "2026-12-14T03:05:00.000Z",
+          refreshed: 1,
+          failed: 0,
+          connections: [
+            {
+              identityKey: hubOfflineKey,
+              transport: "hub",
+              alias: "offline-hub",
+              url: "https://off.example",
+              owner: "ed25519:o3",
+              swarmId: "s3",
+              reachability: "ok",
+              trust: "ok",
+              read: "ok",
+              write: "ok",
+              lastSeq: 12,
+              lastHeadCid: "bafyrecovered",
+              observedAt: "2026-12-14T03:05:00.000Z",
+              lastSuccessAt: "2026-12-14T03:05:00.000Z",
+              lastFailureAt: null,
+              stale: false,
+              errorCode: null,
+              errorMessage: null,
+            },
+            {
+              identityKey: newKey,
+              transport: "hub",
+              alias: "new-hub",
+              url: "https://new.example",
+              owner: "ed25519:o5",
+              swarmId: "s5",
+              reachability: "ok",
+              trust: "ok",
+              read: "ok",
+              write: "ok",
+              lastSeq: 1,
+              lastHeadCid: "bafynew",
+              observedAt: "2026-12-14T03:05:00.000Z",
+              lastSuccessAt: "2026-12-14T03:05:00.000Z",
+              lastFailureAt: null,
+              stale: false,
+              errorCode: null,
+              errorMessage: null,
+            },
+          ],
+        });
+        await act(async () => {
+          container
+            .querySelector<HTMLButtonElement>(
+              '[data-testid="connection-probe-one"]',
+            )!
+            .click();
+          await flush();
+        });
+        expect(client.refresh).toHaveBeenCalledWith({
+          identityKeys: [hubOfflineKey],
+        });
+        expect(container.textContent).toContain("bafyrecovered");
+        expect(container.textContent).toContain("new-hub");
+
+        // Single-connection probe failure surfaces error banner
+        vi.mocked(client.refresh).mockRejectedValueOnce(
+          new Error("single probe timeout"),
+        );
+        await act(async () => {
+          container
+            .querySelector<HTMLButtonElement>(
+              '[data-testid="connection-probe-one"]',
+            )!
+            .click();
+          await flush();
+        });
+        expect(container.textContent).toContain("single probe timeout");
+
+        // Select denied-hub -> error fallback PROBE_FAILED & 无权限
+        await act(async () => {
+          container
+            .querySelector<HTMLButtonElement>(
+              `[data-connection-key="${hubDeniedKey}"]`,
+            )!
+            .click();
+          await flush();
+        });
+        expect(container.textContent).toContain("PROBE_FAILED");
+        expect(container.textContent).toContain("无权限");
+      } finally {
+        await act(async () => {
+          root2.unmount();
+          await flush();
+        });
+        container.remove();
+      }
+    });
+
+    it("covers StorageSection zero-cache vs non-zero ratio bar, category labels, partial observation, and tech details (TC-10)", async () => {
+      const client = makeFakeClient();
+      vi.mocked(client.storage)
+        .mockResolvedValueOnce({
+          snapshotVersion: 1,
+          sampledAt: "2026-12-14T04:00:00.000Z",
+          observedAt: "2026-12-14T04:00:00.000Z",
+          completeness: "complete",
+          storage: {
+            cachedBytes: 0,
+            pinnedBytes: 0,
+            protectedBytes: 0,
+            reclaimableBytes: null,
+            reclaimableNote: "not estimated",
+            overlapNote: "dedup note",
+            complete: true,
+            incompleteReason: null,
+            tempProtection: {
+              intentRoots: 0,
+              directIntentRoots: 0,
+              stagedBlocks: 0,
+              uniqueLocalBytes: 0,
+            },
+            hostBuiltin: {
+              count: 1,
+              names: ["console"],
+              totalBlockBytes: 512,
+              note: "builtin car note",
+            },
+            owners: [],
+            truncated: false,
+            nextCursor: null,
+          },
+        })
+        .mockResolvedValueOnce({
+          snapshotVersion: 2,
+          sampledAt: "2026-12-14T04:01:00.000Z",
+          observedAt: "2026-12-14T04:01:00.000Z",
+          completeness: "partial",
+          storage: {
+            cachedBytes: 1000,
+            pinnedBytes: 400,
+            protectedBytes: 600,
+            reclaimableBytes: null,
+            reclaimableNote: "reclaimable policy",
+            overlapNote: "overlap policy",
+            complete: false,
+            incompleteReason: null,
+            tempProtection: {
+              intentRoots: 2,
+              directIntentRoots: 0,
+              stagedBlocks: 3,
+              uniqueLocalBytes: 200,
+            },
+            hostBuiltin: {
+              count: 2,
+              names: ["console", "notes"],
+              totalBlockBytes: 2048,
+              note: "separate accounting",
+            },
+            owners: [
+              {
+                ownerId: "pin:1",
+                category: "pin",
+                lifecycle: "permanent",
+                recursiveRoots: ["bafypin1"],
+                directRoots: [],
+                uniqueLocalBytes: 300,
+                complete: true,
+                missingBlocks: [],
+              },
+              {
+                ownerId: "hist:1",
+                category: "history",
+                lifecycle: "retained",
+                recursiveRoots: [],
+                directRoots: ["bafyhist1"],
+                uniqueLocalBytes: 150,
+                complete: true,
+                missingBlocks: [],
+              },
+              {
+                ownerId: "sess:1",
+                category: "session",
+                lifecycle: "active",
+                recursiveRoots: ["bafysess1"],
+                directRoots: [],
+                uniqueLocalBytes: 100,
+                complete: false,
+                missingBlocks: ["bafymiss1"],
+              },
+              {
+                ownerId: "sync:1",
+                category: "sync",
+                lifecycle: "cached",
+                recursiveRoots: [],
+                directRoots: [],
+                uniqueLocalBytes: 50,
+                complete: true,
+                missingBlocks: [],
+              },
+              {
+                ownerId: "other:1",
+                category: "custom-cat",
+                lifecycle: "ephemeral",
+                recursiveRoots: [],
+                directRoots: [],
+                uniqueLocalBytes: 25,
+                complete: true,
+                missingBlocks: [],
+              },
+            ],
+            truncated: false,
+            nextCursor: null,
+          },
+        });
+
+      const container = document.createElement("div");
+      document.body.appendChild(container);
+      const root = createRoot(container);
+      try {
+        await act(async () => {
+          root.render(
+            createElement(ConsoleApp, {
+              initial: {
+                ...sampleBootstrap(),
+                config: {
+                  schemaVersion: 1,
+                  title: "IPAB System Console",
+                  defaultTab: "storage",
+                },
+              },
+              client,
+              pollIntervalMs: 60_000,
+            }),
+          );
+          await flush();
+        });
+
+        // cachedBytes === 0 branch
+        expect(
+          container.querySelector('[data-testid="storage-ratio-bar"]')
+            ?.textContent,
+        ).toContain("当前无本地缓存块");
+        expect(container.textContent).toContain("完整观测");
+        expect(container.textContent).toContain("未估算");
+
+        // Refresh -> cachedBytes > 0, partial observation, all category mappings, tech details
+        const refreshBtn = [...container.querySelectorAll("button")].find(
+          (b) => buttonLabel(b) === "刷新",
+        )!;
+        await act(async () => {
+          refreshBtn.click();
+          await flush();
+        });
+
+        const ratioBar = container.querySelector(
+          '[data-testid="storage-ratio-bar"]',
+        )!;
+        expect(ratioBar.textContent).toContain("60.0%");
+        expect(ratioBar.textContent).toContain("20.0%");
+        expect(container.textContent).toContain("未提供详细原因");
+        expect(container.textContent).toContain("固定 Pin");
+        expect(container.textContent).toContain("运行历史");
+        expect(container.textContent).toContain("活跃会话");
+        expect(container.textContent).toContain("同步缓存");
+        expect(container.textContent).toContain("custom-cat");
+        expect(container.textContent).toContain("缺失 1 块");
+
+        const details = container.querySelector<HTMLDetailsElement>(
+          '[data-testid="storage-tech-details"]',
+        )!;
+        details.open = true;
+        expect(details.textContent).toContain("overlap policy");
+        expect(details.textContent).toContain("reclaimable policy");
+        expect(details.textContent).toContain("bafypin1");
+        expect(details.textContent).toContain("bafyhist1");
+        expect(details.textContent).toContain("bafymiss1");
+      } finally {
+        await act(async () => {
+          root.unmount();
+          await flush();
+        });
+        container.remove();
+      }
+    });
+
+    it("covers DiagnosticsSection status variants, swarm fallback chain, and mergeEvidence (TC-11)", async () => {
+      const client = makeFakeClient();
+      vi.mocked(client.diagnostics).mockResolvedValue({
+        snapshotVersion: 3,
+        sampledAt: "2026-12-14T05:00:00.000Z",
+        coverageStart: "2026-12-14T00:00:00.000Z",
+        totalRetained: 3,
+        items: [
+          {
+            schemaVersion: 1,
+            eventId: "ev-conflict",
+            observedAt: "2026-12-14T04:50:00.000Z",
+            source: "cli",
+            operation: "fs.set",
+            status: "conflict",
+            code: "PATH_CONFLICT",
+            swarm: {
+              alias: null,
+              url: "https://hub-url.example",
+              owner: null,
+              swarmId: "sw-1",
+            },
+            path: "/a.md",
+            expectedCid: "bafyexp",
+            actualCid: "bafyact",
+            seq: 9,
+            headCid: "bafyhead",
+            mergeEvidence: "explicit",
+            message: null,
+          },
+          {
+            schemaVersion: 1,
+            eventId: "ev-failed",
+            observedAt: "2026-12-14T04:55:00.000Z",
+            source: "mcp",
+            operation: "swarm.sync",
+            status: "failed",
+            code: "SYNC_ERR",
+            swarm: {
+              alias: null,
+              url: null,
+              owner: null,
+              swarmId: "sw-only-id",
+            },
+            path: "/b.md",
+            expectedCid: null,
+            actualCid: null,
+            seq: null,
+            headCid: null,
+            mergeEvidence: "unknown",
+            message: null,
+          },
+          {
+            schemaVersion: 1,
+            eventId: "ev-ok",
+            observedAt: "2026-12-14T04:59:00.000Z",
+            source: "daemon",
+            operation: "fs.set",
+            status: "succeeded",
+            code: null,
+            swarm: {
+              alias: "team-alias",
+              url: null,
+              owner: null,
+              swarmId: null,
+            },
+            path: "/c.md",
+            expectedCid: null,
+            actualCid: null,
+            seq: 10,
+            headCid: "bafyok",
+            mergeEvidence: "unknown",
+            message: null,
+          },
+        ],
+        nextCursor: null,
+      });
+
+      const container = document.createElement("div");
+      document.body.appendChild(container);
+      const root = createRoot(container);
+      try {
+        await act(async () => {
+          root.render(
+            createElement(ConsoleApp, {
+              initial: {
+                ...sampleBootstrap(),
+                config: {
+                  schemaVersion: 1,
+                  title: "IPAB System Console",
+                  defaultTab: "diagnostics",
+                },
+              },
+              client,
+              pollIntervalMs: 60_000,
+            }),
+          );
+          await flush();
+        });
+
+        expect(container.textContent).toContain("冲突");
+        expect(container.textContent).toContain("失败");
+        expect(container.textContent).toContain("已同步");
+        expect(container.textContent).toContain("https://hub-url.example");
+        expect(container.textContent).toContain("sw-only-id");
+        expect(container.textContent).toContain("team-alias");
+        expect(container.textContent).toContain("未发生静默覆盖");
+        expect(container.textContent).toContain("未能完成");
+        expect(container.textContent).toContain("已确认完成");
+
+        const detailsList = container.querySelectorAll<HTMLDetailsElement>(
+          '[data-testid="diagnostic-tech-details"]',
+        );
+        expect(detailsList).toHaveLength(3);
+        expect(detailsList[0]!.textContent).toContain("已明确记录");
+        expect(detailsList[1]!.textContent).toContain("未知");
+      } finally {
+        await act(async () => {
+          root.unmount();
+          await flush();
+        });
+        container.remove();
+      }
+    });
+
+    it("covers ProfileSection 4 states (loading, ready named, ready unnamed, error + retry) and narrow <= 760px layout without fake forms (TC-12, TC-13)", async () => {
+      const originalMatchMedia = Object.getOwnPropertyDescriptor(
+        window,
+        "matchMedia",
+      );
+      Object.defineProperty(window, "matchMedia", {
+        configurable: true,
+        value: vi.fn((query: string) => ({
+          matches: query.includes("760px"),
+          media: query,
+          addEventListener: vi.fn(),
+          removeEventListener: vi.fn(),
+        })),
+      });
+
+      let resolveFirst!: (val: {
+        snapshotVersion: number;
+        sampledAt: string;
+        displayName: string | null;
+      }) => void;
+      const firstPromise = new Promise<{
+        snapshotVersion: number;
+        sampledAt: string;
+        displayName: string | null;
+      }>((resolve) => {
+        resolveFirst = resolve;
+      });
+
+      const client = makeFakeClient();
+      vi.mocked(client.profile)
+        .mockReturnValueOnce(firstPromise)
+        .mockRejectedValueOnce(new Error("profile store unreadable"))
+        .mockResolvedValueOnce({
+          snapshotVersion: 3,
+          sampledAt: "2026-12-14T06:02:00.000Z",
+          displayName: "   ",
+        });
+
+      const container = document.createElement("div");
+      document.body.appendChild(container);
+      const root = createRoot(container);
+      try {
+        await act(async () => {
+          root.render(
+            createElement(ConsoleApp, {
+              initial: {
+                config: {
+                  schemaVersion: 1,
+                  title: "IPAB System Console",
+                  defaultTab: "profile",
+                },
+                overview: sampleBootstrap().overview,
+                error: null,
+              },
+              client,
+              pollIntervalMs: 60_000,
+            }),
+          );
+          await flush();
+        });
+
+        const profileSection = () =>
+          container.querySelector('[data-testid="profile-section"]')!;
+
+        // 1. loading state
+        expect(profileSection().textContent).toContain("读取中…");
+        expect(
+          profileSection().querySelectorAll("input, textarea"),
+        ).toHaveLength(0);
+        expect(profileSection().textContent).not.toContain("保存");
+
+        // 2. ready (configured name)
+        await act(async () => {
+          resolveFirst({
+            snapshotVersion: 1,
+            sampledAt: "2026-12-14T06:00:00.000Z",
+            displayName: "Wei",
+          });
+          await flush();
+        });
+        expect(profileSection().textContent).toContain("Wei");
+        expect(profileSection().textContent).toContain("已配置");
+        expect(profileSection().textContent).toContain(
+          "2026-12-14T06:00:00.000Z",
+        );
+
+        // 3. error state via 重新读取 -> then retry recovers to ready (unnamed)
+        const reloadBtn = [...profileSection().querySelectorAll("button")].find(
+          (b) => buttonLabel(b) === "重新读取",
+        )!;
+        await act(async () => {
+          reloadBtn.click();
+          await flush();
+        });
+        expect(profileSection().textContent).toContain("读取失败");
+        expect(profileSection().textContent).toContain(
+          "profile store unreadable",
+        );
+
+        const retryBtn = [...profileSection().querySelectorAll("button")].find(
+          (b) => buttonLabel(b) === "重试",
+        )!;
+        await act(async () => {
+          retryBtn.click();
+          await flush();
+        });
+        expect(profileSection().textContent).toContain("未配置名称");
+        expect(profileSection().textContent).toContain("未配置");
+
+        // Narrow viewport (<= 760px): all 4 system-nav-* items remain interactive
+        await act(async () => {
+          container
+            .querySelector<HTMLButtonElement>(
+              '[data-testid="system-nav-connections"]',
+            )!
+            .click();
+          await flush();
+        });
+        expect(container.textContent).toContain("空间与连接");
+      } finally {
+        if (originalMatchMedia) {
+          Object.defineProperty(window, "matchMedia", originalMatchMedia);
+        } else {
+          delete (window as { matchMedia?: unknown }).matchMedia;
+        }
+        await act(async () => {
+          root.unmount();
+          await flush();
+        });
+        container.remove();
+      }
+    });
+
+    it("covers read-only no-client bootstrap, overview null fetch, connection error-only/unknown layer status, and stale SessionsView timestamp", async () => {
+      // 1. No-client bootstrap with profile: null and initial error
+      const host1 = document.createElement("div");
+      document.body.appendChild(host1);
+      const root1 = createRoot(host1);
+      try {
+        await act(async () => {
+          root1.render(
+            createElement(ConsoleApp, {
+              initial: {
+                config: {
+                  schemaVersion: 1,
+                  title: "IPAB System Console",
+                  defaultTab: "profile",
+                },
+                overview: null,
+                profile: null,
+                error: "bootstrap notice",
+              },
+              pollIntervalMs: 60_000,
+            }),
+          );
+          await flush();
+        });
+        expect(host1.textContent).toContain("bootstrap notice");
+        expect(host1.textContent).toContain("未配置名称");
+        // Cmd+K with no valid swarm is safely ignored
+        await act(async () => {
+          window.dispatchEvent(
+            new KeyboardEvent("keydown", {
+              key: "k",
+              metaKey: true,
+              bubbles: true,
+            }),
+          );
+          await flush();
+        });
+        expect(
+          document.querySelector('[data-testid="spotlight-modal"]'),
+        ).toBeNull();
+      } finally {
+        await act(async () => {
+          root1.unmount();
+          await flush();
+        });
+        host1.remove();
+      }
+
+      // 2. Client bootstrap with overview: null -> fetches overview for badge, non-Error throw, connection error/unknown layer, stale runs
+      const client = makeFakeClient();
+      const baseOv = sampleBootstrap().overview!;
+      vi.mocked(client.overview).mockResolvedValueOnce({
+        ...baseOv,
+        runs: {
+          ...baseOv.runs,
+          value: { ...baseOv.runs.value!, activeCount: 4 },
+        },
+      });
+      vi.mocked(client.connections).mockResolvedValueOnce({
+        snapshotVersion: 5,
+        sampledAt: "2026-12-14T07:00:00.000Z",
+        observedAt: "2026-12-14T07:00:00.000Z",
+        items: [
+          {
+            identityKey: "hub:https://err-only.example:o9:s9",
+            transport: "hub",
+            alias: "err-hub",
+            url: "https://err-only.example",
+            owner: "ed25519:o9",
+            swarmId: "s9",
+            reachability: "error",
+            trust: "custom-layer-state",
+            read: "error",
+            write: "error",
+            lastSeq: null,
+            lastHeadCid: null,
+            observedAt: "2026-12-14T07:00:00.000Z",
+            lastSuccessAt: null,
+            lastFailureAt: "2026-12-14T07:00:00.000Z",
+            stale: false,
+            errorCode: "TLS_HANDSHAKE_FAILED",
+            errorMessage: null,
+          },
+        ],
+        nextCursor: null,
+      });
+      vi.mocked(client.runs).mockResolvedValueOnce({
+        snapshotVersion: 5,
+        sampledAt: "2020-01-01T00:00:00.000Z",
+        scope: "active",
+        items: [
+          {
+            ...makeActiveRun("no-id"),
+            key: "run:no-id",
+            runId: null,
+            sessionId: null,
+          },
+        ],
+        nextCursor: null,
+      });
+
+      const host2 = document.createElement("div");
+      document.body.appendChild(host2);
+      const root2 = createRoot(host2);
+      try {
+        await act(async () => {
+          root2.render(
+            createElement(ConsoleApp, {
+              initial: {
+                config: {
+                  schemaVersion: 1,
+                  title: "IPAB System Console",
+                  defaultTab: "connections",
+                },
+                overview: null,
+                profile: {
+                  snapshotVersion: 1,
+                  sampledAt: "",
+                  displayName: "Alice",
+                },
+                error: null,
+              },
+              client,
+              pollIntervalMs: 60_000,
+              embedLimits: { maxEmbedsPerParent: 2 },
+            }),
+          );
+          await flush();
+        });
+
+        // Overview fetched asynchronously -> badge shows 4
+        expect(
+          host2.querySelector('[data-testid="workspace-runs-badge"]')
+            ?.textContent,
+        ).toBe("4");
+        // Connection with reachability: "error", unknown trust state, and errorCode without errorMessage
+        expect(host2.textContent).toContain("异常");
+        expect(host2.textContent).toContain("custom-layer-state");
+        expect(host2.textContent).toContain("TLS_HANDSHAKE_FAILED");
+
+        // Non-Error string rejection in refresh exercises errorText(String(cause))
+        vi.mocked(client.refresh).mockRejectedValueOnce("plain string failure");
+        await act(async () => {
+          host2
+            .querySelector<HTMLButtonElement>(
+              '[data-testid="connections-probe-all"]',
+            )!
+            .click();
+          await flush();
+        });
+        expect(host2.textContent).toContain("plain string failure");
+
+        // Switch to profile with empty sampledAt -> renders without sampledAt suffix
+        await act(async () => {
+          host2
+            .querySelector<HTMLButtonElement>(
+              '[data-testid="system-nav-profile"]',
+            )!
+            .click();
+          await flush();
+        });
+        expect(host2.textContent).toContain("Alice");
+
+        // Switch to runs -> stale sampledAt shows stale banner, selecting entry with null sessionId & runId clears detail
+        await selectWorkspaceTab(host2, "runs");
+        expect(
+          host2.querySelector('[data-testid="sessions-stale-banner"]'),
+        ).toBeTruthy();
+        await act(async () => {
+          host2
+            .querySelector<HTMLButtonElement>('[data-session-key="run:no-id"]')!
+            .click();
+          await flush();
+        });
+        // Dispatch resize to exercise SessionsView viewport listener
+        await act(async () => {
+          window.dispatchEvent(new Event("resize"));
+          await flush();
+        });
+      } finally {
+        await act(async () => {
+          root2.unmount();
+          await flush();
+        });
+        host2.remove();
+      }
+    });
+
+    it("guards state updates when unmounting while profile, overview, tab loads, or probes are in-flight", async () => {
+      const defer = <T,>() => {
+        let resolve!: (v: T) => void;
+        let reject!: (e: unknown) => void;
+        const promise = new Promise<T>((res, rej) => {
+          resolve = res;
+          reject = rej;
+        });
+        return { promise, resolve, reject };
+      };
+
+      // Case A: unmount while overview, profile, connections, and probe-all are in-flight, then resolve/reject them
+      const ovDef = defer<OverviewResponse>();
+      const profDef = defer<{
+        snapshotVersion: number;
+        sampledAt: string;
+        displayName: string | null;
+      }>();
+      const connDef = defer<ConnectionsResponse>();
+      const refreshDef = defer<{
+        sampledAt: string;
+        refreshed: number;
+        failed: number;
+        connections: readonly [];
+      }>();
+      const clientA = makeFakeClient();
+      vi.mocked(clientA.overview).mockReturnValueOnce(ovDef.promise);
+      vi.mocked(clientA.profile).mockReturnValueOnce(profDef.promise);
+      vi.mocked(clientA.connections).mockReturnValueOnce(connDef.promise);
+      vi.mocked(clientA.refresh).mockReturnValueOnce(refreshDef.promise);
+
+      const hostA = document.createElement("div");
+      document.body.appendChild(hostA);
+      const rootA = createRoot(hostA);
+      try {
+        await act(async () => {
+          rootA.render(
+            createElement(ConsoleApp, {
+              initial: {
+                config: {
+                  schemaVersion: 1,
+                  title: "IPAB System Console",
+                  defaultTab: "connections",
+                },
+                overview: null,
+                error: null,
+              },
+              client: clientA,
+              pollIntervalMs: 60_000,
+            }),
+          );
+          await flush();
+        });
+        // Trigger visibilitychange while hidden (no-op branch)
+        Object.defineProperty(document, "visibilityState", {
+          configurable: true,
+          value: "hidden",
+        });
+        await act(async () => {
+          document.dispatchEvent(new Event("visibilitychange"));
+          await flush();
+        });
+        Object.defineProperty(document, "visibilityState", {
+          configurable: true,
+          value: "visible",
+        });
+        // Click probe-all while connections is still null, then unmount before it settles
+        act(() => {
+          hostA
+            .querySelector<HTMLButtonElement>(
+              '[data-testid="connections-probe-all"]',
+            )!
+            .click();
+        });
+        await act(async () => {
+          rootA.unmount();
+          await flush();
+        });
+        // Settle all in-flight promises after unmount -> must not throw or warn
+        await act(async () => {
+          ovDef.resolve(sampleBootstrap().overview!);
+          profDef.resolve({
+            snapshotVersion: 1,
+            sampledAt: "2026-12-14T08:00:00.000Z",
+            displayName: "Late",
+          });
+          connDef.resolve({
+            snapshotVersion: 1,
+            sampledAt: "2026-12-14T08:00:00.000Z",
+            observedAt: null,
+            items: [],
+            nextCursor: null,
+          });
+          refreshDef.resolve({
+            sampledAt: "2026-12-14T08:00:00.000Z",
+            refreshed: 0,
+            failed: 0,
+            connections: [],
+          });
+          await flush();
+        });
+      } finally {
+        hostA.remove();
+      }
+
+      // Case B: unmount while profile, storage, diagnostics, runs, and probe-all reject after unmount
+      const profErr = defer<{
+        snapshotVersion: number;
+        sampledAt: string;
+        displayName: string | null;
+      }>();
+      const runsDef = defer<RunsResponse>();
+      const storageDef = defer<StorageResponse>();
+      const diagDef = defer<DiagnosticsResponse>();
+      const refreshErr = defer<{
+        sampledAt: string;
+        refreshed: number;
+        failed: number;
+        connections: readonly [];
+      }>();
+
+      for (const [defaultTab, setup] of [
+        [
+          "runs" as const,
+          (c: ConsoleClientPort) => {
+            vi.mocked(c.profile).mockReturnValueOnce(profErr.promise);
+            vi.mocked(c.runs).mockReturnValueOnce(runsDef.promise);
+          },
+        ],
+        [
+          "storage" as const,
+          (c: ConsoleClientPort) => {
+            vi.mocked(c.storage).mockReturnValueOnce(storageDef.promise);
+          },
+        ],
+        [
+          "diagnostics" as const,
+          (c: ConsoleClientPort) => {
+            vi.mocked(c.diagnostics).mockReturnValueOnce(diagDef.promise);
+          },
+        ],
+        [
+          "connections" as const,
+          (c: ConsoleClientPort) => {
+            vi.mocked(c.refresh).mockReturnValueOnce(refreshErr.promise);
+          },
+        ],
+      ] as const) {
+        const c = makeFakeClient();
+        setup(c);
+        const h = document.createElement("div");
+        document.body.appendChild(h);
+        const r = createRoot(h);
+        try {
+          await act(async () => {
+            r.render(
+              createElement(ConsoleApp, {
+                initial: {
+                  config: {
+                    schemaVersion: 1,
+                    title: "IPAB System Console",
+                    defaultTab,
+                  },
+                  overview: sampleBootstrap().overview,
+                  ...(defaultTab === "storage" ? { profile: null } : {}),
+                  error: null,
+                },
+                client: c,
+                pollIntervalMs: 60_000,
+              }),
+            );
+            await flush();
+          });
+          if (defaultTab === "connections") {
+            act(() => {
+              h.querySelector<HTMLButtonElement>(
+                '[data-testid="connections-probe-all"]',
+              )!.click();
+            });
+          }
+          await act(async () => {
+            r.unmount();
+            await flush();
+          });
+        } finally {
+          h.remove();
+        }
+      }
+
+      await act(async () => {
+        profErr.reject(new Error("late profile err"));
+        runsDef.resolve({
+          snapshotVersion: 1,
+          sampledAt: "2026-12-14T08:00:00.000Z",
+          scope: "all",
+          items: [],
+          nextCursor: null,
+        });
+        storageDef.reject(new Error("late storage err"));
+        diagDef.resolve({
+          snapshotVersion: 1,
+          sampledAt: "2026-12-14T08:00:00.000Z",
+          coverageStart: null,
+          totalRetained: 0,
+          items: [],
+          nextCursor: null,
+        });
+        refreshErr.reject(new Error("late refresh err"));
+        await flush();
+      });
+
+      // Case C: unmount while single-connection probe is in-flight (resolve & reject)
+      for (const shouldReject of [false, true]) {
+        const oneDef = defer<{
+          sampledAt: string;
+          refreshed: number;
+          failed: number;
+          connections: readonly [];
+        }>();
+        const c = makeFakeClient();
+        vi.mocked(c.connections).mockResolvedValueOnce({
+          snapshotVersion: 1,
+          sampledAt: "2026-12-14T08:00:00.000Z",
+          observedAt: "2026-12-14T08:00:00.000Z",
+          items: [
+            {
+              identityKey: "hub:https://u.example:o1:s1",
+              transport: "hub",
+              alias: "u-hub",
+              url: "https://u.example",
+              owner: "o1",
+              swarmId: "s1",
+              reachability: "ok",
+              trust: "ok",
+              read: "ok",
+              write: "ok",
+              lastSeq: 1,
+              lastHeadCid: null,
+              observedAt: "2026-12-14T08:00:00.000Z",
+              lastSuccessAt: null,
+              lastFailureAt: null,
+              stale: false,
+              errorCode: null,
+              errorMessage: null,
+            },
+          ],
+          nextCursor: null,
+        });
+        vi.mocked(c.refresh).mockReturnValueOnce(oneDef.promise);
+        const h = document.createElement("div");
+        document.body.appendChild(h);
+        const r = createRoot(h);
+        try {
+          await act(async () => {
+            r.render(
+              createElement(ConsoleApp, {
+                initial: {
+                  config: {
+                    schemaVersion: 1,
+                    title: "IPAB System Console",
+                    defaultTab: "connections",
+                  },
+                  overview: sampleBootstrap().overview,
+                  error: null,
+                },
+                client: c,
+                pollIntervalMs: 60_000,
+              }),
+            );
+            await flush();
+          });
+          act(() => {
+            h.querySelector<HTMLButtonElement>(
+              '[data-testid="connection-probe-one"]',
+            )!.click();
+          });
+          await act(async () => {
+            r.unmount();
+            await flush();
+          });
+          await act(async () => {
+            if (shouldReject) {
+              oneDef.reject(new Error("late single probe err"));
+            } else {
+              oneDef.resolve({
+                sampledAt: "2026-12-14T08:01:00.000Z",
+                refreshed: 0,
+                failed: 0,
+                connections: [],
+              });
+            }
+            await flush();
+          });
+        } finally {
+          h.remove();
+        }
       }
     });
   },

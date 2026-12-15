@@ -44,6 +44,7 @@ import {
   isSessionTerminal,
   type SessionKillResult,
   type SessionReadOnlySnapshot,
+  type ShutdownNegotiationDetail,
   type VerifiedSessionCloseResult,
 } from "./daemon-session-registry.js";
 import type { RegisteredSwarm, RunRecord } from "./state.js";
@@ -432,13 +433,7 @@ export interface ConsoleStorageView {
 }
 
 export type ConsoleCloseAction =
-  | "save"
-  | "discard"
-  | "close"
-  | "cleanup"
-  | "kill"
-  | "remove"
-  | "remove-with-output";
+  "close" | "cleanup" | "kill" | "remove" | "remove-with-output";
 
 export type OutputCleanupStatus =
   "not-requested" | "deleted" | "missing" | "modified" | "protected" | "failed";
@@ -466,17 +461,9 @@ export interface ControlVersionInput {
   readonly sessionId: string;
   readonly runId: string | null;
   readonly origin: string;
-  readonly mode: string;
   readonly status: string;
-  readonly readOnly: boolean;
   readonly pid: number | null;
   readonly processAlive: boolean | null;
-  readonly revision: number | null;
-  readonly dirty: boolean | null;
-  readonly hasPendingDraft: boolean;
-  readonly pendingDraftCid: string | null;
-  readonly outcomeStatus: string | null;
-  readonly confirmedCid: string | null;
   readonly outputCid: string | null;
   readonly outputPath: string | null;
   readonly localOutputActualCid: string | null;
@@ -518,9 +505,11 @@ export interface CloseOperationRecord {
   readonly sessionId: string;
   readonly runId: string | null;
   readonly action: ConsoleCloseAction;
-  readonly status: "closing" | "completed" | "failed" | "uncertain";
-  readonly saveRequested: boolean;
-  readonly savedConfirmed: boolean;
+  readonly status:
+    "closing" | "completed" | "rejected" | "timed_out" | "failed" | "uncertain";
+  readonly negotiation?: ShutdownNegotiationDetail | null;
+  readonly saveRequested?: boolean;
+  readonly savedConfirmed?: boolean;
   readonly outputCid: string | null;
   readonly candidateOutputCid: string | null;
   readonly processExited: boolean;
@@ -577,7 +566,7 @@ export interface SystemConsolePorts {
   readonly getSession: (sessionId: string) => SessionReadOnlySnapshot | null;
   readonly closeSessionVerified: (params: {
     readonly sessionId: string;
-    readonly action: "save" | "discard" | "close" | "cleanup";
+    readonly action: "close" | "cleanup";
     readonly waitTimeoutMs?: number;
   }) => Promise<VerifiedSessionCloseResult>;
   readonly killSession?: (sessionId: string) => Promise<SessionKillResult>;
@@ -741,7 +730,12 @@ class CloseOperationStore {
         )
         .all(CONSOLE_MAX_OPERATIONS) as { payload: string }[];
       for (const row of rows) {
-        const parsed = JSON.parse(row.payload) as CloseOperationRecord;
+        const rawParsed = JSON.parse(row.payload) as CloseOperationRecord;
+        // Backward-compatible deserialization for legacy SQLite rows lacking negotiation.
+        const parsed: CloseOperationRecord = {
+          ...rawParsed,
+          negotiation: rawParsed.negotiation ?? null,
+        };
         // Unfinished operations from an earlier Daemon generation become uncertain; never auto-replay.
         if (
           parsed.status === "closing" &&
@@ -1014,7 +1008,8 @@ function normalizeCidV1(cid: string): string {
 export function computeControlVersion(
   input: ControlVersionInput | SessionReadOnlySnapshot,
 ): string {
-  // Intentionally excludes attachedViewports, updatedAt, sampledAt, and metadataObservedAt.
+  // Hashes ONLY OS-level control invariants; excludes App business/observation fields
+  // (dirty, hasPendingDraft, pendingDraftCid, revision, outcomeStatus, attachedViewports, updatedAt).
   const normalized: ControlVersionInput =
     "targetKind" in input
       ? input
@@ -1023,18 +1018,9 @@ export function computeControlVersion(
           sessionId: input.sessionId,
           runId: input.runId,
           origin: input.origin,
-          mode: input.mode,
           status: input.status,
-          readOnly: input.readOnly,
           pid: input.pid,
           processAlive: input.processAlive,
-          revision: input.revision,
-          dirty: input.sdkMetadata?.dirty ?? input.dirty ?? null,
-          hasPendingDraft: Boolean(input.pendingDraft),
-          pendingDraftCid: input.pendingDraft?.draftCid ?? null,
-          outcomeStatus: input.sdkMetadata?.outcomeStatus ?? null,
-          confirmedCid:
-            input.confirmedCid ?? input.sdkMetadata?.confirmedCid ?? null,
           outputCid: input.outputCid ?? null,
           outputPath: null,
           localOutputActualCid: null,
@@ -1045,17 +1031,9 @@ export function computeControlVersion(
     sessionId: normalized.sessionId,
     runId: normalized.runId,
     origin: normalized.origin,
-    mode: normalized.mode,
     status: normalized.status,
-    readOnly: normalized.readOnly,
     pid: normalized.pid,
     processAlive: normalized.processAlive,
-    revision: normalized.revision,
-    dirty: normalized.dirty,
-    hasPendingDraft: normalized.hasPendingDraft,
-    pendingDraftCid: normalized.pendingDraftCid,
-    outcomeStatus: normalized.outcomeStatus,
-    confirmedCid: normalized.confirmedCid,
     outputCid: normalized.outputCid,
     outputPath: normalized.outputPath,
     localOutputActualCid: normalized.localOutputActualCid,
@@ -3132,9 +3110,6 @@ export class SystemConsoleHost {
       metadataSource: "none",
       sdkMetadata: null,
       candidateOutputCid: null,
-      hasSaveTool: false,
-      hasFinishTool: false,
-      hasCancelTool: false,
       processAlive: false,
       embeddedViewportCount: 0,
       ephemeralOwnerSessionId: null,
@@ -3166,13 +3141,17 @@ export class SystemConsoleHost {
   }
 
   private isTerminalDeadTarget(target: ResolvedControlTarget): boolean {
-    const { status, processAlive } = target.session;
-    return (
-      (status === "finished" ||
-        status === "crashed" ||
-        status === "interrupted") &&
-      processAlive !== true
-    );
+    const { status, processAlive, pid } = target.session;
+    if (status === "finished") {
+      return processAlive !== true;
+    }
+    if (status === "crashed" || status === "interrupted") {
+      return (
+        target.targetKind === "history" ||
+        (pid !== null && processAlive === false)
+      );
+    }
+    return false;
   }
 
   private async readLocalOutputActualCid(
@@ -3213,17 +3192,9 @@ export class SystemConsoleHost {
         sessionId: target.sessionId,
         runId: target.runId,
         origin: session.origin,
-        mode: session.mode,
         status: session.status,
-        readOnly: session.readOnly,
         pid: null,
         processAlive: false,
-        revision: null,
-        dirty: false,
-        hasPendingDraft: false,
-        pendingDraftCid: null,
-        outcomeStatus: null,
-        confirmedCid: target.outputCid,
         outputCid: target.outputCid,
         outputPath: target.outputPath,
         localOutputActualCid,
@@ -3235,18 +3206,9 @@ export class SystemConsoleHost {
       sessionId: session.sessionId,
       runId: session.runId,
       origin: session.origin,
-      mode: session.mode,
       status: session.status,
-      readOnly: session.readOnly,
       pid: session.pid,
       processAlive: session.processAlive,
-      revision: session.revision,
-      dirty: session.sdkMetadata?.dirty ?? session.dirty ?? null,
-      hasPendingDraft: Boolean(session.pendingDraft),
-      pendingDraftCid: session.pendingDraft?.draftCid ?? null,
-      outcomeStatus: session.sdkMetadata?.outcomeStatus ?? null,
-      confirmedCid:
-        session.confirmedCid ?? session.sdkMetadata?.confirmedCid ?? null,
       outputCid: target.outputCid,
       outputPath: target.outputPath,
       localOutputActualCid,
@@ -3261,7 +3223,9 @@ export class SystemConsoleHost {
     if (isSelf) return [];
     const { session } = target;
     const status = session.status;
-    const processAlive = session.processAlive === true;
+    const knownPid = session.pid !== null;
+    const processAlive = knownPid && session.processAlive === true;
+    const knownDead = knownPid && session.processAlive === false;
     const isRunning =
       status === "starting" || status === "active" || status === "detached";
     const isClosing = status === "closing";
@@ -3269,41 +3233,16 @@ export class SystemConsoleHost {
       status === "crashed" ||
       status === "interrupted" ||
       status === "disconnected";
-    const hasPendingDraft = Boolean(session.pendingDraft);
-    const isDirty = Boolean(
-      session.sdkMetadata?.dirty || session.dirty || hasPendingDraft,
-    );
 
     const actions: CloseActionOption[] = [];
 
     if (isRunning) {
-      if (session.mode === "open" && !session.readOnly && isDirty) {
-        const supportsSaveClose =
-          session.origin === "cli" ||
-          session.hasSaveTool === true ||
-          session.hasFinishTool === true;
-        if (supportsSaveClose) {
-          actions.push({
-            action: "save",
-            label: "Finish & Save",
-            consequence:
-              "Saves current edits as a confirmed Checkpoint CID (and CAS-writes to the bound target when writable), then gracefully closes the session. Never publishes automatically.",
-          });
-        }
-        actions.push({
-          action: "discard",
-          label: "Discard & Close",
-          consequence:
-            "Cancels the session and discards unsaved edits and local drafts without committing a final output Bundle.",
-        });
-      } else {
-        actions.push({
-          action: "close",
-          label: "Close session",
-          consequence:
-            "Gracefully closes the clean, read-only, or exec session and commits only already-confirmed output without triggering save.",
-        });
-      }
+      actions.push({
+        action: "close",
+        label: "Close session",
+        consequence:
+          "Sends an OS-style graceful shutdown request to the application so it can safely finalize (e.g. suspend a local recovery draft or reject closing). Never publishes automatically or silently escalates to Force Kill.",
+      });
       actions.push({
         action: "kill",
         label: "Force Kill",
@@ -3314,17 +3253,26 @@ export class SystemConsoleHost {
     }
 
     if (isClosing) {
-      actions.push({
-        action: "kill",
-        label: "Force Kill",
-        consequence:
-          "Forcefully terminates the stuck closing process tree without saving unsaved drafts; status becomes interrupted while previously saved Swarm Target content remains intact.",
-      });
+      if (processAlive) {
+        actions.push({
+          action: "kill",
+          label: "Force Kill",
+          consequence:
+            "Forcefully terminates the stuck closing process tree without saving unsaved drafts; status becomes interrupted while previously saved Swarm Target content remains intact.",
+        });
+      } else if (target.targetKind === "session" && knownDead) {
+        actions.push({
+          action: "cleanup",
+          label: "Archive inactive record",
+          consequence:
+            "Archives the record only after its known PID is confirmed no longer alive, without deleting checkpoints, killing processes or publishing outputs.",
+        });
+      }
       return actions;
     }
 
     if (isAbnormal) {
-      if (session.pid !== null && processAlive) {
+      if (processAlive) {
         actions.push({
           action: "kill",
           label: "Force Kill",
@@ -3333,12 +3281,13 @@ export class SystemConsoleHost {
         });
         return actions;
       }
-      if (target.targetKind === "session") {
+      // Strict unknown-PID guard: only allow cleanup when PID is known and confirmed dead.
+      if (target.targetKind === "session" && knownDead) {
         actions.push({
           action: "cleanup",
           label: "Archive inactive record",
           consequence:
-            "Archives the record only after its PID is no longer alive, without deleting checkpoints, killing processes or publishing outputs.",
+            "Archives the record only after its known PID is confirmed no longer alive, without deleting checkpoints, killing processes or publishing outputs.",
         });
       }
     }
@@ -3586,8 +3535,6 @@ export class SystemConsoleHost {
       );
     }
     if (
-      req.action !== "save" &&
-      req.action !== "discard" &&
       req.action !== "close" &&
       req.action !== "cleanup" &&
       req.action !== "kill" &&
@@ -3596,7 +3543,7 @@ export class SystemConsoleHost {
     ) {
       throw consoleError(
         "CONSOLE_INVALID_ARGUMENT",
-        'Field "action" must be "save", "discard", "close", "cleanup", "kill", "remove", or "remove-with-output".',
+        'Field "action" must be "close", "cleanup", "kill", "remove", or "remove-with-output".',
       );
     }
     const target = this.resolveControlTarget(req.sessionId.trim());
@@ -3673,7 +3620,11 @@ export class SystemConsoleHost {
     }
     if (req.action === "kill") {
       warnings.push(
-        "强制终止将直接结束进程树、不保存当前未保存草稿、不产出本次正常确认输出，会话状态将变为 interrupted；此前已成功保存的内容不受影响。如需保留草稿，请改用「先保存再关闭」。",
+        "强制终止将直接结束底层进程树、未保存改动可能丢失、不产出本次正常确认输出，会话状态将变为 interrupted；此前已成功保存的内容不受影响。",
+      );
+    } else if (req.action === "close") {
+      warnings.push(
+        "将向应用发送预先退出通知，由应用自行决定如何安全收尾（例如暂存本机草稿或拒绝关闭）；绝不自动发布，也不会在失败或超时时自动强杀。",
       );
     } else if (req.action === "remove") {
       warnings.push(
@@ -3823,8 +3774,7 @@ export class SystemConsoleHost {
       runId: target.runId,
       action: ticket.action,
       status: "closing",
-      saveRequested: ticket.action === "save",
-      savedConfirmed: false,
+      negotiation: null,
       outputCid: null,
       candidateOutputCid: session.candidateOutputCid,
       processExited: false,
@@ -3848,16 +3798,19 @@ export class SystemConsoleHost {
         return failedOp;
       }
       try {
-        await this.ports.killSession(target.sessionId);
+        const killRes = await this.ports.killSession(target.sessionId);
         const latest = this.ports.getSession(target.sessionId);
-        const stillAlive = latest !== null && latest.processAlive === true;
+        const stillAlive =
+          killRes.status === "uncertain" ||
+          killRes.processExited === false ||
+          (latest !== null && latest.processAlive === true);
         const historyRec = target.runId
           ? this.ports.getHistoryRun(target.runId)
           : null;
         const finalOp: CloseOperationRecord = {
           ...initialOp,
           status: stillAlive ? "uncertain" : "completed",
-          savedConfirmed: false,
+          negotiation: null,
           outputCid: null,
           processExited: !stillAlive,
           historyState: historyRec
@@ -3876,7 +3829,7 @@ export class SystemConsoleHost {
         const failedOp: CloseOperationRecord = {
           ...initialOp,
           status: "failed",
-          savedConfirmed: false,
+          negotiation: null,
           outputCid: null,
           processExited: false,
           historyState: "unknown",
@@ -3894,6 +3847,7 @@ export class SystemConsoleHost {
         const failedOp: CloseOperationRecord = {
           ...initialOp,
           status: "failed",
+          negotiation: null,
           processExited: true,
           recordRemoved: false,
           outputCleanup: {
@@ -3928,7 +3882,7 @@ export class SystemConsoleHost {
         const finalOp: CloseOperationRecord = {
           ...initialOp,
           status: succeeded ? "completed" : "failed",
-          savedConfirmed: false,
+          negotiation: null,
           outputCid: null,
           processExited: true,
           recordRemoved: res.recordRemoved,
@@ -3948,7 +3902,7 @@ export class SystemConsoleHost {
         const failedOp: CloseOperationRecord = {
           ...initialOp,
           status: "failed",
-          savedConfirmed: false,
+          negotiation: null,
           outputCid: null,
           processExited: true,
           recordRemoved: false,
@@ -3982,7 +3936,7 @@ export class SystemConsoleHost {
     const finalOp: CloseOperationRecord = {
       ...initialOp,
       status: outcome.status,
-      savedConfirmed: outcome.savedConfirmed,
+      negotiation: outcome.negotiation ?? null,
       outputCid: outcome.outputCid ?? historyRec?.outputCid ?? null,
       candidateOutputCid: outcome.candidateOutputCid,
       processExited: outcome.processExited,

@@ -14,14 +14,20 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { CarBlockIterator } from "@ipld/car/iterator";
 import { openBundle } from "@ipab/bundle";
+import { encodeSchema } from "@ipab/bundle/data";
 import {
   createIpabChannelTransport,
   IPAB_MCP_CHANNEL_NAME,
   MCP_APPS_MIME_TYPE,
 } from "@ipab/mcp-apps-sdk";
-import { runViewer, type OpenHostContext } from "@ipab/open-sdk/viewer";
+import {
+  runViewer,
+  type OpenHostContext,
+  type ShutdownRequest,
+} from "@ipab/open-sdk/viewer";
+import { testcaseType, type TestCase } from "@ipab/testlab/case";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
-import { describe, expect, test } from "vitest";
+import { describe, expect, test, vi } from "vitest";
 import {
   MCP_VIEWER_ASSET_PATH,
   testcaseViewer,
@@ -325,3 +331,214 @@ describe("built read-only case App CAR", { tags: ["release-e2e"] }, () => {
     }
   }, 60000);
 });
+
+function textStream(text: string): ReadableStream<Uint8Array> {
+  const bytes = new TextEncoder().encode(text);
+  return new ReadableStream<Uint8Array>({
+    start(controller) {
+      controller.enqueue(bytes);
+      controller.close();
+    },
+  });
+}
+
+describe(
+  "TC-30: Testcase Viewer graceful shutdown negotiation",
+  { tags: ["mock"] },
+  () => {
+    test("automatically negotiates read-only CLEAN_CLOSE submitting inputCid via runViewer", async () => {
+      const sampleCid =
+        "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi";
+      const appCid = (
+        await encodeSchema({
+          contentType: "application/json",
+          schema: { const: "testcase-viewer-app-cid" },
+        })
+      ).cid.toString();
+      const sampleCase: TestCase = {
+        version: 1,
+        title: "Shutdown negotiation fixture case",
+        topology: {
+          clients: ["a", "b"],
+          networks: { lan: { clients: ["a", "b"] } },
+        },
+        assertions: "assertions.mjs",
+        steps: [
+          {
+            id: "step-1",
+            client: "a",
+            run: "echo ok",
+            expected: "prints ok",
+            assert: ["ok"],
+          },
+        ],
+      };
+      const files: Record<string, string> = {
+        ".bundle.yaml": JSON.stringify({
+          title: sampleCase.title,
+          description: "Testcase shutdown fixture",
+          entry: "testcase.json",
+          type: ".bundle-type.yaml",
+        }),
+        ".bundle-type.yaml": JSON.stringify(testcaseType),
+        "testcase.json": JSON.stringify(sampleCase),
+        "assertions.mjs":
+          'export function ok(ctx) { return ctx.stdout === "ok"; }\n',
+      };
+
+      type RegisteredShutdownHandler = Parameters<
+        NonNullable<OpenHostContext["onShutdownRequest"]>
+      >[0];
+      let resolveHandler!: (handler: RegisteredShutdownHandler) => void;
+      const handlerReady = new Promise<RegisteredShutdownHandler>((resolve) => {
+        resolveHandler = resolve;
+      });
+      const disposeShutdown = vi.fn();
+      const cancelOpenSession = vi.fn(() => Promise.resolve());
+      const deriveBundle = vi.fn(() =>
+        Promise.reject(new Error("Read-only viewer must not derive")),
+      );
+      const submitBundleResult = vi.fn<OpenHostContext["submitBundleResult"]>(
+        () => Promise.resolve(),
+      );
+      const { appChannel, hostChannel } = createInMemoryChannelPair(
+        IPAB_MCP_CHANNEL_NAME,
+      );
+
+      const hostContext: OpenHostContext = {
+        abiVersion: 1,
+        appCid,
+        capabilities: new Set([
+          "channels",
+          "open-session",
+          "shutdown-negotiation",
+        ]),
+        get(targetCid, path) {
+          if (targetCid === appCid && path === MCP_VIEWER_ASSET_PATH) {
+            return Promise.resolve({
+              type: "file",
+              cid: appCid,
+              content: textStream(
+                '<!doctype html><html><body><div id="ipab-mcp-viewer"></div></body></html>',
+              ),
+            });
+          }
+          if (targetCid !== sampleCid) {
+            return Promise.reject(new Error(`Unexpected CID: ${targetCid}`));
+          }
+          if (path === undefined) {
+            return Promise.resolve({
+              type: "directory",
+              cid: sampleCid,
+              entries: Object.keys(files).map((name) => ({
+                name,
+                type: "file" as const,
+                cid: sampleCid,
+              })),
+            });
+          }
+          const content = files[path];
+          if (content === undefined) {
+            return Promise.reject(new Error(`Missing fixture file: ${path}`));
+          }
+          return Promise.resolve({
+            type: "file",
+            cid: sampleCid,
+            content: textStream(content),
+          });
+        },
+        put() {
+          return Promise.reject(new Error("Read-only viewer must not put"));
+        },
+        openChannel(name) {
+          expect(name).toBe(IPAB_MCP_CHANNEL_NAME);
+          return Promise.resolve(appChannel);
+        },
+        beginOpenSession() {
+          return Promise.resolve();
+        },
+        cancelOpenSession,
+        deriveBundle,
+        submitBundleResult,
+        onShutdownRequest(handler) {
+          resolveHandler(handler);
+          return disposeShutdown;
+        },
+      };
+
+      const running = runViewer({
+        viewer: testcaseViewer,
+        bundleCid: sampleCid,
+        context: hostContext,
+      });
+      const client = new Client({
+        name: "testcase-viewer-shutdown-test",
+        version: "1.0.0",
+      });
+      await client.connect(createIpabChannelTransport(hostChannel));
+
+      try {
+        const handler = await handlerReady;
+        const shown = await client.callTool({
+          name: "show_testcase",
+          arguments: {},
+        });
+        expect(shown.isError).not.toBe(true);
+
+        // Cancelled finalize must skip teardown.
+        const cancelledAc = new AbortController();
+        const cancelledReq: ShutdownRequest = {
+          requestId: "req-testcase-cancel",
+          reason: "user_close",
+          graceMs: 5_000,
+          requestedAt: new Date().toISOString(),
+          signal: cancelledAc.signal,
+        };
+        const cancelledDecision = await handler(cancelledReq);
+        expect(cancelledDecision).toMatchObject({
+          accepted: true,
+          code: "CLEAN_CLOSE",
+        });
+        if (!cancelledDecision || !cancelledDecision.accepted) {
+          throw new Error("Expected accepted shutdown decision");
+        }
+        cancelledAc.abort(new Error("cancelled"));
+        await cancelledDecision.finalize?.();
+        expect(submitBundleResult).not.toHaveBeenCalled();
+        expect(appChannel.closed).toBe(false);
+
+        // Normal shutdown submits inputCid with CLEAN_CLOSE.
+        const request: ShutdownRequest = {
+          requestId: "req-testcase-close",
+          reason: "user_close",
+          graceMs: 5_000,
+          requestedAt: new Date().toISOString(),
+          signal: new AbortController().signal,
+        };
+        const decision = await handler(request);
+        expect(decision).toMatchObject({
+          accepted: true,
+          code: "CLEAN_CLOSE",
+        });
+        if (!decision || !decision.accepted) {
+          throw new Error("Expected accepted shutdown decision");
+        }
+        await decision.finalize?.();
+
+        const outcome = await running;
+        expect(outcome).toEqual({
+          status: "closed",
+          bundleCid: sampleCid,
+        });
+        expect(submitBundleResult).toHaveBeenCalledTimes(1);
+        expect(submitBundleResult.mock.calls[0]?.[0]).toBe(sampleCid);
+        expect(deriveBundle).not.toHaveBeenCalled();
+        expect(cancelOpenSession).not.toHaveBeenCalled();
+        expect(disposeShutdown).toHaveBeenCalledTimes(1);
+        expect(appChannel.closed).toBe(true);
+      } finally {
+        await client.close();
+      }
+    });
+  },
+);

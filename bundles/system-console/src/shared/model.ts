@@ -17,14 +17,37 @@ import type {
 
 export const CONSOLE_VIEW_URI = "ui://ipab/system-console";
 
+export type PrimaryWorkspace = "files" | "runs";
+
+export type SystemSettingsSection =
+  "connections" | "storage" | "diagnostics" | "profile";
+
 export type ConsoleTab =
-  "files" | "overview" | "runs" | "connections" | "storage" | "diagnostics";
+  | "files"
+  | "overview"
+  | "runs"
+  | "connections"
+  | "storage"
+  | "diagnostics"
+  | "profile";
 
-export type GlobalConsoleTab =
-  "runs" | "overview" | "connections" | "storage" | "diagnostics";
+export type NormalizedConsoleTab = Exclude<ConsoleTab, "overview">;
 
-export function isGlobalConsoleTab(tab: ConsoleTab): tab is GlobalConsoleTab {
-  return tab !== "files";
+export type GlobalConsoleTab = SystemSettingsSection;
+
+export function normalizeConsoleTab(tab: ConsoleTab): NormalizedConsoleTab {
+  return tab === "overview" ? "connections" : tab;
+}
+
+export function isSystemSettingsSection(
+  tab: NormalizedConsoleTab,
+): tab is SystemSettingsSection {
+  return (
+    tab === "connections" ||
+    tab === "storage" ||
+    tab === "diagnostics" ||
+    tab === "profile"
+  );
 }
 
 export interface ConsoleConfig {
@@ -51,6 +74,7 @@ export const consoleConfigType: BundleType = {
           "connections",
           "storage",
           "diagnostics",
+          "profile",
         ],
       },
     },
@@ -198,13 +222,21 @@ export interface RunsResponse {
 }
 
 export type ConsoleCloseAction =
-  | "save"
-  | "discard"
-  | "close"
-  | "cleanup"
-  | "kill"
-  | "remove"
-  | "remove-with-output";
+  "close" | "cleanup" | "kill" | "remove" | "remove-with-output";
+
+export type ShutdownNegotiationOutcome =
+  "exited_gracefully" | "rejected" | "timed_out" | "exited_abnormally";
+
+export interface ShutdownNegotiationDetail {
+  readonly outcome: ShutdownNegotiationOutcome;
+  readonly decision: "accepted" | "rejected" | "unhandled" | "no_response";
+  readonly appReason: string | null;
+  readonly appCode: string | null;
+  readonly timeoutPhase: "negotiation_response" | "process_exit" | null;
+  readonly usedLegacyFallback: boolean;
+  readonly exitCode: number | null;
+  readonly signal: string | null;
+}
 
 export type OutputCleanupStatus =
   "not-requested" | "deleted" | "missing" | "modified" | "protected" | "failed";
@@ -490,9 +522,11 @@ export interface CloseOperationResponse {
   readonly sessionId: string;
   readonly runId: string | null;
   readonly action: ConsoleCloseAction;
-  readonly status: "closing" | "completed" | "failed" | "uncertain";
-  readonly saveRequested: boolean;
-  readonly savedConfirmed: boolean;
+  readonly status:
+    "closing" | "completed" | "rejected" | "timed_out" | "failed" | "uncertain";
+  readonly negotiation?: ShutdownNegotiationDetail | null;
+  readonly saveRequested?: boolean;
+  readonly savedConfirmed?: boolean;
   readonly outputCid: string | null;
   readonly candidateOutputCid: string | null;
   readonly processExited: boolean;
@@ -518,6 +552,26 @@ export interface ConsoleProfileResponse {
   readonly sampledAt: string;
   readonly displayName: string | null;
 }
+
+export type ProfileLoadState =
+  | {
+      readonly status: "loading";
+      readonly displayName: null;
+      readonly sampledAt: null;
+      readonly error: null;
+    }
+  | {
+      readonly status: "ready";
+      readonly displayName: string | null;
+      readonly sampledAt: string | null;
+      readonly error: null;
+    }
+  | {
+      readonly status: "error";
+      readonly displayName: null;
+      readonly sampledAt: null;
+      readonly error: string;
+    };
 
 export type ConsoleFsEntryKind = "bundle" | "dir" | "file" | "unknown";
 

@@ -1,10 +1,14 @@
 import {
   getAppContext,
   IpabAbiError,
+  registerShutdownHandler,
   requireOpenExtension,
   type IpabAppContext,
   type IpabChannel,
   type JsonRpcMessage,
+  type ShutdownDecision,
+  type ShutdownRequest,
+  type ShutdownRequestReason,
 } from "@ipab/app-sdk";
 import {
   createIpabChannelTransport,
@@ -32,10 +36,32 @@ import {
   type OpenStorage,
   type ViewerSessionOutcome,
 } from "./session.js";
+import { prepareOpenSessionShutdown } from "./shutdown-internal.js";
 
 const DEFAULT_DRAIN_TIMEOUT_MS = 5_000;
+const DRAFT_SUSPENDED_REASON =
+  "存在未保存编辑，已暂存至本机恢复草稿并安全退出（未修改远端内容或确认输出）。";
 
-export type { OpenEmbeddedViewsConfig, OpenEmbeddedViewsOptions };
+function isAborted(signal: AbortSignal): boolean {
+  return signal.aborted;
+}
+
+interface ShutdownFlushAwareContext {
+  waitForShutdownResponseFlush?(): Promise<void>;
+}
+
+export type {
+  OpenEmbeddedViewsConfig,
+  OpenEmbeddedViewsOptions,
+  ShutdownDecision,
+  ShutdownRequest,
+  ShutdownRequestReason,
+};
+
+export type OpenShutdownRequestHandler<Model = unknown> = (
+  request: ShutdownRequest,
+  session: OpenSession<Model>,
+) => Promise<ShutdownDecision | void> | ShutdownDecision | void;
 
 export interface RunViewerOptions<Model = unknown> {
   readonly viewer: ViewerDefinition<Model>;
@@ -49,6 +75,7 @@ export interface RunViewerOptions<Model = unknown> {
   readonly embeddedViews?: OpenEmbeddedViewsConfig;
   readonly signal?: AbortSignal;
   readonly onDiagnostic?: (message: string) => void;
+  readonly onShutdownRequest?: OpenShutdownRequestHandler<Model>;
 }
 
 export interface RunEditorOptions<Model = unknown> {
@@ -63,6 +90,7 @@ export interface RunEditorOptions<Model = unknown> {
   readonly embeddedViews?: OpenEmbeddedViewsConfig;
   readonly signal?: AbortSignal;
   readonly onDiagnostic?: (message: string) => void;
+  readonly onShutdownRequest?: OpenShutdownRequestHandler<Model>;
 }
 
 export function parseOpenInput(argv: readonly string[]): {
@@ -259,6 +287,7 @@ async function runOpenLifecycle<Model>(options: {
   readonly embeddedViews?: OpenEmbeddedViewsConfig;
   readonly signal?: AbortSignal;
   readonly onDiagnostic?: (message: string) => void;
+  readonly onShutdownRequest?: OpenShutdownRequestHandler<Model>;
 }): Promise<OpenSessionOutcome> {
   if (options.bundleCid !== undefined && options.argv !== undefined) {
     throw new Error("Provide bundleCid or argv, not both");
@@ -295,9 +324,16 @@ async function runOpenLifecycle<Model>(options: {
   let server: McpServer | undefined;
   let channel: IpabChannel | undefined;
   let draining: DrainingChannel | undefined;
+  let unsubShutdown: (() => void) | undefined;
   let interruption: Promise<void> | undefined;
   const interruptController = new AbortController();
   const diagnostic = options.onDiagnostic ?? console.error;
+
+  const disposeShutdown = () => {
+    const dispose = unsubShutdown;
+    unsubShutdown = undefined;
+    dispose?.();
+  };
 
   const interrupt = () => {
     // Even a signal during post-submit reply draining must revoke host success.
@@ -400,6 +436,8 @@ async function runOpenLifecycle<Model>(options: {
     const activeServer = server;
     const activeChannel = channel;
     const activeDraining = draining;
+    let shutdownFinalizing: Promise<void> | undefined;
+    const shutdownState = { negotiated: false };
 
     // Unexpected channel disconnect is an abort, never an implicit close/submit.
     const unsubChannelClose = activeChannel.onClose(() => {
@@ -409,6 +447,79 @@ async function runOpenLifecycle<Model>(options: {
         );
       });
     });
+
+    unsubShutdown = registerShutdownHandler(hostContext, async (request) => {
+      let customReason: string | undefined;
+      let customCode: string | undefined;
+      let customFinalize: (() => Promise<void> | void) | undefined;
+
+      if (options.onShutdownRequest) {
+        const decision = await options.onShutdownRequest(request, active);
+        if (decision !== undefined) {
+          if (!decision.accepted) {
+            return decision;
+          }
+          customReason = decision.reason;
+          customCode = decision.code;
+          customFinalize = decision.finalize;
+        }
+      }
+
+      const prepared = await prepareOpenSessionShutdown(active, {
+        signal: request.signal,
+      });
+      if (prepared.status === "rejected") {
+        return {
+          accepted: false,
+          code: prepared.code,
+          reason: prepared.reason,
+        };
+      }
+
+      const defaultCode = prepared.draftSuspended
+        ? "DRAFT_SUSPENDED"
+        : "CLEAN_CLOSE";
+      const effectiveReason =
+        customReason ??
+        (prepared.draftSuspended ? DRAFT_SUSPENDED_REASON : undefined);
+
+      return {
+        accepted: true,
+        code: customCode ?? defaultCode,
+        ...(effectiveReason !== undefined ? { reason: effectiveReason } : {}),
+        finalize: async () => {
+          if (isAborted(request.signal)) return;
+          await customFinalize?.();
+          if (isAborted(request.signal)) return;
+          let releaseFinalize!: () => void;
+          shutdownFinalizing = new Promise<void>((resolve) => {
+            releaseFinalize = resolve;
+          });
+          try {
+            const result = await active.negotiateShutdown({
+              signal: request.signal,
+            });
+            if (result.status === "closed") {
+              shutdownState.negotiated = true;
+              unsubChannelClose();
+              return;
+            }
+            if (result.code === "ABORTED" || isAborted(request.signal)) {
+              return;
+            }
+            throw new Error(result.reason);
+          } finally {
+            if (shutdownState.negotiated) {
+              const timer = setImmediate(releaseFinalize);
+              timer.unref();
+            } else {
+              releaseFinalize();
+            }
+          }
+        },
+      };
+    });
+
     if (activeChannel.closed) {
       void active.abort().catch((error: unknown) => {
         diagnostic(
@@ -419,6 +530,15 @@ async function runOpenLifecycle<Model>(options: {
 
     try {
       const outcome = await active.closed;
+      if (shutdownFinalizing) {
+        await shutdownFinalizing;
+      }
+      if (shutdownState.negotiated) {
+        const flushAware = hostContext as ShutdownFlushAwareContext;
+        if (typeof flushAware.waitForShutdownResponseFlush === "function") {
+          await flushAware.waitForShutdownResponseFlush();
+        }
+      }
       try {
         if (outcome.status !== "closed") {
           await (interruption ?? hostContext.cancelOpenSession());
@@ -445,11 +565,13 @@ async function runOpenLifecycle<Model>(options: {
       await hostContext.cancelOpenSession();
       throw error;
     } finally {
+      disposeShutdown();
       process.removeListener("SIGINT", interrupt);
       process.removeListener("SIGTERM", interrupt);
       options.signal?.removeEventListener("abort", interrupt);
     }
   } catch (error) {
+    disposeShutdown();
     process.removeListener("SIGINT", interrupt);
     process.removeListener("SIGTERM", interrupt);
     options.signal?.removeEventListener("abort", interrupt);
@@ -494,6 +616,9 @@ export async function runViewer<Model>(
     ...(options.onDiagnostic !== undefined
       ? { onDiagnostic: options.onDiagnostic }
       : {}),
+    ...(options.onShutdownRequest !== undefined
+      ? { onShutdownRequest: options.onShutdownRequest }
+      : {}),
   });
   if (outcome.status === "closed") {
     return { status: "closed", bundleCid: outcome.bundleCid };
@@ -520,6 +645,9 @@ export async function runEditor<Model>(
     ...(options.signal !== undefined ? { signal: options.signal } : {}),
     ...(options.onDiagnostic !== undefined
       ? { onDiagnostic: options.onDiagnostic }
+      : {}),
+    ...(options.onShutdownRequest !== undefined
+      ? { onShutdownRequest: options.onShutdownRequest }
       : {}),
   });
 }

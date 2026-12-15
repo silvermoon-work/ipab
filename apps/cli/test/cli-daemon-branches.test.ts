@@ -199,7 +199,7 @@ function createMockDaemonClient() {
     ): Promise<{
       exitCode: number;
       record: {
-        status: "completed" | "failed" | "cancelled";
+        status: "completed" | "succeeded" | "failed" | "cancelled";
         outputCid: string | null;
         error?: { message?: string };
       };
@@ -225,10 +225,27 @@ function createMockDaemonClient() {
       sessionId: "sess-1",
     }),
   );
-  const heartbeatMock = vi.fn(() =>
-    Promise.resolve({
-      closeRequest: null as { save: boolean } | null,
-    }),
+  const heartbeatMock = vi.fn(
+    (
+      _id: string,
+      _params?: { readonly shutdownAck?: unknown },
+    ): Promise<{
+      readonly ok?: boolean;
+      readonly status?: string;
+      readonly closeRequest: {
+        readonly requestId: string;
+        readonly reason: string;
+        readonly graceMs: number;
+        readonly requestedAt: string;
+      } | null;
+      readonly cancelRequestId?: string | null;
+    }> => {
+      void _id;
+      void _params;
+      return Promise.resolve({
+        closeRequest: null,
+      });
+    },
   );
   const unregisterMock = vi.fn(() => Promise.resolve({}));
   const channelOpenMock = vi
@@ -1101,6 +1118,9 @@ describe("runPreparedApp", { tags: ["unit"] }, () => {
       expect(mock.unregisterMock).toHaveBeenCalledWith("sess-1", {
         saved: true,
         outputCid: SAMPLE_CID,
+        exitCode: 0,
+        signal: null,
+        cancelled: false,
       });
       if (origin === "open") {
         expect(openUrl).toHaveBeenCalledExactlyOnceWith(
@@ -1319,6 +1339,9 @@ describe("runPreparedApp", { tags: ["unit"] }, () => {
     expect(mock.unregisterMock).toHaveBeenCalledWith("sess-1", {
       saved: true,
       outputCid: SAMPLE_CID,
+      exitCode: 0,
+      signal: null,
+      cancelled: false,
     });
     expect(mock.finishMock).toHaveBeenCalledWith(
       expect.any(String),
@@ -1327,53 +1350,143 @@ describe("runPreparedApp", { tags: ["unit"] }, () => {
     );
   });
 
-  it("handles heartbeat closeRequest (save: true and save: false) and heartbeat errors", async () => {
-    for (const save of [true, false]) {
-      const entryPath = await writeChildScript(`
-        process.stdout.write(${JSON.stringify(JSON.stringify(VALID_DESCRIPTOR) + "\n")});
-        setInterval(() => {}, 1000);
-      `);
-      const mock = createMockDaemonClient();
-      let hbCalls = 0;
-      mock.heartbeatMock.mockImplementation(() => {
-        hbCalls += 1;
-        if (hbCalls === 1)
+  it("TC-06 & TC-22: forwards heartbeat closeRequest as ShutdownRequestFrame, relays shutdownAck and cancelRequestId, and passes authoritative exit evidence", async () => {
+    const entryPath = await writeChildScript(`
+      const timer = setInterval(() => {}, 1000);
+      globalThis.ipab.onShutdownRequest((req) => {
+        if (req.requestId === "req-reject") {
+          return { accepted: false, code: "BUSY", reason: "compiling" };
+        }
+        if (req.requestId === "req-cancel") {
+          return new Promise((resolve) => {
+            req.signal.addEventListener("abort", () => {
+              // Stale responses after cancel must be ignored cleanly by CLI dispatcher
+              process.send({
+                version: 1,
+                kind: "lifecycle.shutdown.response",
+                requestId: "req-cancel",
+                decision: "accepted",
+              });
+              process.send({
+                version: 1,
+                kind: "lifecycle.shutdown.response",
+                requestId: "req-unknown",
+                decision: "accepted",
+              });
+              resolve({ accepted: false, reason: "aborted" });
+            }, { once: true });
+          });
+        }
+        if (req.requestId === "req-accept") {
+          return {
+            accepted: true,
+            code: "CLEAN_CLOSE",
+            reason: "bye",
+            finalize: () => {
+              clearInterval(timer);
+            },
+          };
+        }
+      });
+      process.stdout.write(${JSON.stringify(JSON.stringify(VALID_DESCRIPTOR) + "\n")});
+    `);
+
+    const mock = createMockDaemonClient();
+    const acks: unknown[] = [];
+    let pollStep = 0;
+    mock.heartbeatMock.mockImplementation(
+      (_id: string, params?: { shutdownAck?: unknown }) => {
+        if (params?.shutdownAck) {
+          acks.push(params.shutdownAck);
+          return Promise.resolve({
+            ok: true,
+            status: "active",
+            closeRequest: null,
+          });
+        }
+        pollStep += 1;
+        if (pollStep === 1) {
           return Promise.reject(new Error("transient heartbeat failure"));
-        return Promise.resolve({ closeRequest: { save } });
-      });
-      mock.finishMock.mockResolvedValue({
-        exitCode: save ? 0 : 130,
-        record: {
-          status: save ? "completed" : "cancelled",
-          outputCid: save ? SAMPLE_CID : null,
-        },
-      });
-
-      vi.spyOn(process.stdout, "write").mockImplementation(() => true);
-
-      const code = await runPreparedApp(
-        mock.client,
-        makePreparedRun({ entryPath, origin: "exec", localInput: false }),
-        () => {},
-        { heartbeatIntervalMs: 15 },
-      );
-
-      expect(code).toBe(save ? 0 : 130);
-      expect(mock.registerMock).toHaveBeenCalledWith(
-        expect.objectContaining({ mode: "exec", readOnly: true }),
-      );
-      if (save) {
-        expect(mock.unregisterMock).toHaveBeenCalledWith("sess-1", {
-          saved: true,
-          outputCid: SAMPLE_CID,
+        }
+        if (pollStep === 2) {
+          return Promise.resolve({
+            closeRequest: {
+              requestId: "req-reject",
+              reason: "user_close",
+              graceMs: 2000,
+              requestedAt: new Date().toISOString(),
+            },
+          });
+        }
+        if (pollStep === 3) {
+          return Promise.resolve({
+            closeRequest: {
+              requestId: "req-cancel",
+              reason: "user_close",
+              graceMs: 2000,
+              requestedAt: new Date().toISOString(),
+            },
+          });
+        }
+        if (pollStep === 4) {
+          return Promise.resolve({
+            closeRequest: null,
+            cancelRequestId: "req-cancel",
+          });
+        }
+        return Promise.resolve({
+          closeRequest: {
+            requestId: "req-accept",
+            reason: "user_close",
+            graceMs: 2000,
+            requestedAt: new Date().toISOString(),
+          },
         });
-      } else {
-        expect(mock.unregisterMock).toHaveBeenCalledWith("sess-1", {
-          saved: false,
-          outputCid: null,
-        });
-      }
-    }
+      },
+    );
+    mock.finishMock.mockResolvedValue({
+      exitCode: 0,
+      record: { status: "succeeded", outputCid: SAMPLE_CID },
+    });
+
+    vi.spyOn(process.stdout, "write").mockImplementation(() => true);
+
+    const code = await runPreparedApp(
+      mock.client,
+      makePreparedRun({ entryPath, origin: "exec", localInput: false }),
+      () => {},
+      { heartbeatIntervalMs: 15 },
+    );
+
+    expect(code).toBe(0);
+    expect(mock.registerMock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        mode: "exec",
+        readOnly: true,
+        capabilities: ["shutdown-negotiation"],
+      }),
+    );
+    expect(acks).toEqual([
+      {
+        requestId: "req-reject",
+        decision: "rejected",
+        code: "BUSY",
+        reason: "compiling",
+      },
+      {
+        requestId: "req-accept",
+        decision: "accepted",
+        code: "CLEAN_CLOSE",
+        reason: "bye",
+      },
+    ]);
+    expect(mock.unregisterMock).toHaveBeenCalledWith("sess-1", {
+      saved: true,
+      outputCid: SAMPLE_CID,
+      exitCode: 0,
+      signal: null,
+      cancelled: false,
+    });
   });
 
   it("handles descriptor without trailing newline, non-JSON/invalid JSON stdout, and oversized first line", async () => {
@@ -1399,6 +1512,9 @@ describe("runPreparedApp", { tags: ["unit"] }, () => {
     expect(code1).toBe(1);
     expect(mock1.unregisterMock).toHaveBeenCalledWith("sess-1", {
       crashed: true,
+      exitCode: 0,
+      signal: null,
+      cancelled: false,
       error: "app failed",
     });
 
@@ -1547,6 +1663,9 @@ describe("runPreparedApp", { tags: ["unit"] }, () => {
     ).toBe(1);
     expect(mock2.unregisterMock).toHaveBeenCalledWith("sess-1", {
       crashed: true,
+      exitCode: 0,
+      signal: null,
+      cancelled: false,
       error: "CLI session exited abnormally.",
     });
 
@@ -1672,38 +1791,258 @@ describe("runPreparedApp", { tags: ["unit"] }, () => {
     }
   });
 
-  it("escalates to SIGKILL when child ignores graceful/cancel termination", async () => {
-    const origSetTimeout = globalThis.setTimeout;
-    vi.spyOn(globalThis, "setTimeout").mockImplementation(((
-      fn: (...args: unknown[]) => void,
-      ms?: number,
-      ...args: unknown[]
-    ) =>
-      origSetTimeout(fn, ms === 2000 ? 25 : ms, ...args)) as typeof setTimeout);
-
-    for (const save of [true, false]) {
-      const entry = await writeChildScript(`
-        process.on("SIGTERM", () => {});
-        process.on("SIGINT", () => {});
-        process.stdout.write(${JSON.stringify(JSON.stringify(VALID_DESCRIPTOR) + "\n")});
-        setInterval(() => {}, 1000);
-      `);
-      const mock = createMockDaemonClient();
-      mock.heartbeatMock.mockResolvedValue({ closeRequest: { save } });
-      mock.finishMock.mockResolvedValue({
-        exitCode: save ? 0 : 130,
-        record: { status: save ? "completed" : "cancelled", outputCid: null },
+  it("TC-22D: never triggers legacy 2-second auto SIGKILL when child replies unhandled to closeRequest", async () => {
+    const entry = await writeChildScript(`
+      process.on("message", (frame) => {
+        if (frame && frame.kind === "lifecycle.shutdown.request") {
+          process.send({
+            version: 1,
+            kind: "lifecycle.shutdown.response",
+            requestId: frame.requestId,
+            decision: "unhandled",
+          });
+          // Stay alive longer than the old 2s SIGKILL timer (e.g. 250ms with short check) then exit cleanly.
+          setTimeout(() => process.exit(0), 250);
+        }
       });
-      vi.spyOn(process.stdout, "write").mockImplementation(() => true);
+      process.stdout.write(${JSON.stringify(JSON.stringify(VALID_DESCRIPTOR) + "\n")});
+      setInterval(() => {}, 1000);
+    `);
+    const mock = createMockDaemonClient();
+    const acks: unknown[] = [];
+    let sentClose = false;
+    mock.heartbeatMock.mockImplementation(
+      (_id: string, params?: { shutdownAck?: unknown }) => {
+        if (params?.shutdownAck) {
+          acks.push(params.shutdownAck);
+          return Promise.resolve({
+            ok: true,
+            status: "closing",
+            closeRequest: null,
+          });
+        }
+        if (!sentClose) {
+          sentClose = true;
+          return Promise.resolve({
+            closeRequest: {
+              requestId: "req-unhandled",
+              reason: "user_close",
+              graceMs: 2000,
+              requestedAt: new Date().toISOString(),
+            },
+          });
+        }
+        return Promise.resolve({ closeRequest: null });
+      },
+    );
+    mock.finishMock.mockResolvedValue({
+      exitCode: 0,
+      record: { status: "succeeded", outputCid: null },
+    });
+    vi.spyOn(process.stdout, "write").mockImplementation(() => true);
 
-      const code = await runPreparedApp(
-        mock.client,
-        makePreparedRun({ entryPath: entry, origin: "exec" }),
-        () => {},
-        { heartbeatIntervalMs: 15 },
-      );
-      expect(code).toBe(save ? 0 : 130);
-    }
+    const code = await runPreparedApp(
+      mock.client,
+      makePreparedRun({ entryPath: entry, origin: "exec" }),
+      () => {},
+      { heartbeatIntervalMs: 15 },
+    );
+    expect(code).toBe(0);
+    expect(acks).toHaveLength(1);
+    expect(acks[0]).toMatchObject({
+      requestId: "req-unhandled",
+      decision: "unhandled",
+      code: "LEGACY_NON_MCP_NO_CHANNEL",
+    });
+    expect(typeof (acks[0] as { reason?: unknown }).reason).toBe("string");
+    // Child exited on its own with code 0 and signal null (no SIGTERM/SIGKILL sent!).
+    expect(mock.finishMock).toHaveBeenCalledWith(
+      expect.any(String),
+      expect.objectContaining({ code: 0, signal: null }),
+      expect.any(Object),
+    );
+  });
+
+  it("handles CLI-origin legacy unhandled fallback for Category A1 (open-session) and Category A2 (stateless MCP channel)", async () => {
+    // Category A1: open-session activated -> sends rejected with LEGACY_APP_NO_SHUTDOWN_HANDLER and NEVER closes ipab.mcp
+    const entryA1 = await writeChildScript(`
+      let openSent = false;
+      process.on("message", (frame) => {
+        if (!frame || typeof frame !== "object") return;
+        if (frame.id === 1) {
+          process.send({
+            version: 1,
+            id: 2,
+            operation: "channelOpen",
+            args: { name: "ipab.mcp" },
+          });
+          return;
+        }
+        if (frame.id === 2 && !openSent) {
+          openSent = true;
+          process.send({
+            version: 1,
+            id: 3,
+            operation: "beginOpenSession",
+            args: {},
+          });
+          return;
+        }
+        if (frame.kind === "lifecycle.shutdown.request") {
+          process.send({
+            version: 1,
+            kind: "lifecycle.shutdown.response",
+            requestId: frame.requestId,
+            decision: "unhandled",
+          });
+          setTimeout(() => process.exit(0), 60);
+        }
+      });
+      process.send({
+        version: 1,
+        id: 1,
+        operation: "handshake",
+        args: { clientAbiVersion: 1 },
+      });
+      setInterval(() => {}, 1000);
+    `);
+
+    const mockA1 = createMockDaemonClient();
+    const acksA1: unknown[] = [];
+    let sentCloseA1 = false;
+    let openSessionHandled = false;
+    const baseIpcA1 = mockA1.ipcMock.getMockImplementation()!;
+    mockA1.ipcMock.mockImplementation((runId, operation, args, opts) => {
+      if (operation === "beginOpenSession") {
+        openSessionHandled = true;
+      }
+      return baseIpcA1(runId, operation, args, opts);
+    });
+    mockA1.heartbeatMock.mockImplementation((_id, params) => {
+      if (params?.shutdownAck) {
+        acksA1.push(params.shutdownAck);
+        return Promise.resolve({
+          ok: true,
+          status: "active",
+          closeRequest: null,
+        });
+      }
+      if (openSessionHandled && !sentCloseA1) {
+        sentCloseA1 = true;
+        return Promise.resolve({
+          closeRequest: {
+            requestId: "req-a1",
+            reason: "user_close",
+            graceMs: 2000,
+            requestedAt: new Date().toISOString(),
+          },
+        });
+      }
+      return Promise.resolve({ closeRequest: null });
+    });
+    mockA1.finishMock.mockResolvedValue({
+      exitCode: 0,
+      record: { status: "succeeded", outputCid: null },
+    });
+
+    const codeA1 = await runPreparedApp(
+      mockA1.client,
+      makePreparedRun({ entryPath: entryA1, origin: "open" }),
+      () => {},
+      { heartbeatIntervalMs: 15, openBrowser: false },
+    );
+    expect(codeA1).toBe(0);
+    expect(acksA1).toHaveLength(1);
+    expect(acksA1[0]).toMatchObject({
+      requestId: "req-a1",
+      decision: "rejected",
+      code: "LEGACY_APP_NO_SHUTDOWN_HANDLER",
+    });
+    expect(typeof (acksA1[0] as { reason?: unknown }).reason).toBe("string");
+    expect(mockA1.channelCloseMock).not.toHaveBeenCalledWith(
+      expect.any(String),
+      expect.any(String),
+      "graceful_shutdown_fallback",
+    );
+
+    // Category A2: stateless MCP channel (no open-session) -> sends unhandled and closes ipab.mcp channel safely
+    const entryA2 = await writeChildScript(`
+      process.on("message", (frame) => {
+        if (!frame || typeof frame !== "object") return;
+        if (frame.id === 1) {
+          process.send({
+            version: 1,
+            id: 2,
+            operation: "channelOpen",
+            args: { name: "ipab.mcp" },
+          });
+          return;
+        }
+        if (frame.kind === "lifecycle.shutdown.request") {
+          process.send({
+            version: 1,
+            kind: "lifecycle.shutdown.response",
+            requestId: frame.requestId,
+            decision: "unhandled",
+          });
+          return;
+        }
+        if (frame.kind === "channel.close") {
+          process.exit(0);
+        }
+      });
+      process.send({
+        version: 1,
+        id: 1,
+        operation: "handshake",
+        args: { clientAbiVersion: 1 },
+      });
+      setInterval(() => {}, 1000);
+    `);
+
+    const mockA2 = createMockDaemonClient();
+    const acksA2: unknown[] = [];
+    let sentCloseA2 = false;
+    mockA2.heartbeatMock.mockImplementation((_id, params) => {
+      if (params?.shutdownAck) {
+        acksA2.push(params.shutdownAck);
+        return Promise.resolve({
+          ok: true,
+          status: "closing",
+          closeRequest: null,
+        });
+      }
+      if (!sentCloseA2) {
+        sentCloseA2 = true;
+        return Promise.resolve({
+          closeRequest: {
+            requestId: "req-a2",
+            reason: "user_close",
+            graceMs: 2000,
+            requestedAt: new Date().toISOString(),
+          },
+        });
+      }
+      return Promise.resolve({ closeRequest: null });
+    });
+    mockA2.finishMock.mockResolvedValue({
+      exitCode: 0,
+      record: { status: "succeeded", outputCid: null },
+    });
+
+    const codeA2 = await runPreparedApp(
+      mockA2.client,
+      makePreparedRun({ entryPath: entryA2, origin: "exec" }),
+      () => {},
+      { heartbeatIntervalMs: 15, openBrowser: false },
+    );
+    expect(codeA2).toBe(0);
+    expect(acksA2).toEqual([{ requestId: "req-a2", decision: "unhandled" }]);
+    expect(mockA2.channelCloseMock).toHaveBeenCalledWith(
+      expect.any(String),
+      "ch-1",
+      "graceful_shutdown_fallback",
+    );
   });
 
   it("covers resolveLocalPathIfPresent, resolveOpenOrExecTarget, and resolveSwarmFromList edge branches", async () => {

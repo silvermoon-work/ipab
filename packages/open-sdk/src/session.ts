@@ -1,4 +1,5 @@
 import { isDeepStrictEqual } from "node:util";
+import { IpabAbiError } from "@ipab/app-sdk";
 import { encodeSchema, safePath } from "@ipab/bundle/data";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import {
@@ -17,11 +18,41 @@ import {
   type OpenSavePatch,
 } from "./declarations.js";
 import { pathsConflict, validateCardPreviewPath } from "./preview.js";
+import {
+  registerPrepareOpenSessionShutdown,
+  type OpenSessionShutdownPrepareResult,
+} from "./shutdown-internal.js";
 import type {
   OpenDraftSaveResult,
   OpenPendingDraftInfo,
   OpenTargetHostSaveResult,
 } from "./host.js";
+
+const SHUTDOWN_UNSAVED_CHANGES_REASON =
+  "存在未保存修改且当前运行环境不支持本机草稿暂存；请回到应用内显式保存或放弃修改后再关闭。";
+const SHUTDOWN_ABORTED_REASON = "协商退出已取消。";
+
+function isAborted(signal: AbortSignal): boolean {
+  return signal.aborted;
+}
+
+function isAbortError(error: unknown): boolean {
+  if (error instanceof IpabAbiError && error.code === "OPERATION_ABORTED") {
+    return true;
+  }
+  return error instanceof Error && error.name === "AbortError";
+}
+
+function formatDraftSaveFailedReason(error: unknown): string {
+  const raw =
+    error instanceof Error
+      ? error.message.trim()
+      : typeof error === "string"
+        ? error.trim()
+        : "";
+  const summary = raw.length > 0 ? raw.slice(0, 512) : "未知错误";
+  return `存在未保存修改且本机草稿暂存失败（${summary}），已取消关闭以防数据丢失；请回到应用内手动保存或处理。`;
+}
 
 export interface OpenTargetInfo {
   readonly uri: string;
@@ -96,6 +127,24 @@ export type OpenSessionOutcome =
       /** Aborted via SIGINT/SIGTERM, AbortSignal, or fatal error; no outputCid submitted. */
       readonly status: "aborted";
     };
+
+/** Result of queue-atomic graceful shutdown negotiation on an OpenSession. */
+export type OpenSessionShutdownResult =
+  | {
+      readonly status: "closed";
+      /** Authoritative outputCid: the last confirmed Checkpoint CID (or inputCid), never a draftCid. */
+      readonly bundleCid: string;
+      readonly revision: number;
+      readonly draftSuspended: boolean;
+    }
+  | {
+      readonly status: "rejected";
+      readonly code: "UNSAVED_CHANGES" | "DRAFT_SAVE_FAILED" | "ABORTED";
+      readonly reason: string;
+    };
+
+/** Alias for OpenSessionShutdownResult. */
+export type OpenShutdownNegotiationOutcome = OpenSessionShutdownResult;
 
 /** Read-only session metadata exposed to Views and MCP tools. */
 export interface OpenSessionMeta {
@@ -211,6 +260,10 @@ export interface OpenSession<Model = unknown> {
   close(options?: OpenOperationOptions): Promise<OpenSessionOutcome>;
   /** Internal host-initiated passive suspend: persists dirty draft if supported, then submits confirmedCid. */
   suspendAndClose(options?: OpenOperationOptions): Promise<OpenSessionOutcome>;
+  /** Queue-atomic graceful shutdown negotiation: preserves pendingDraft on clean close, hot-exits dirty edits when supported, or safely rejects. */
+  negotiateShutdown(
+    options?: OpenOperationOptions,
+  ): Promise<OpenSessionShutdownResult>;
   /** Internal draft restore: loads pendingDraft.draftCid via codec.load without advancing confirmedCid. */
   restoreDraft(
     options?: OpenOperationOptions,
@@ -319,6 +372,9 @@ export async function createOpenSession<Model>(
   let closing: Promise<OpenSessionOutcome> | undefined;
   let aborting: Promise<OpenSessionOutcome> | undefined;
   let outcome: OpenSessionOutcome | undefined;
+  let lastDraftSuspended = false;
+  let stagedDraft:
+    { readonly revision: number; readonly confirmedCid: string } | undefined;
   const lifetime = new AbortController();
   const listeners = new Set<(value: OpenSessionState<Model>) => void>();
   let resolveClosed!: (value: OpenSessionOutcome) => void;
@@ -430,6 +486,12 @@ export async function createOpenSession<Model>(
     }
   }
 
+  function assertNotTerminated(): void {
+    if (outcome) {
+      throw new Error(`Open session is ${outcome.status}`);
+    }
+  }
+
   function publish(): void {
     for (const listener of listeners) {
       try {
@@ -443,6 +505,7 @@ export async function createOpenSession<Model>(
   function complete(value: OpenSessionOutcome): OpenSessionOutcome {
     outcome = Object.freeze(value);
     status = value.status;
+    stagedDraft = undefined;
     options.signal?.removeEventListener("abort", onExternalAbort);
     listeners.clear();
     void scheduleReport({ outcome });
@@ -574,6 +637,7 @@ export async function createOpenSession<Model>(
     closing = enqueue(async () => {
       const sig = operationSignal(request.signal);
       sig.throwIfAborted();
+      let suspendedDraft = false;
       if (
         optionsClose.suspendDraft &&
         !readOnly &&
@@ -593,6 +657,7 @@ export async function createOpenSession<Model>(
           signal: sig,
         });
         sig.throwIfAborted();
+        suspendedDraft = true;
       } else if (!optionsClose.suspendDraft && options.storage.clearOpenDraft) {
         try {
           await options.storage.clearOpenDraft({ signal: sig });
@@ -606,6 +671,7 @@ export async function createOpenSession<Model>(
       const finalRevision = revision;
       await options.storage.submit(finalCid, { signal: sig });
       sig.throwIfAborted();
+      lastDraftSuspended = suspendedDraft;
       const done = complete({
         status: "closed",
         bundleCid: finalCid,
@@ -624,6 +690,267 @@ export async function createOpenSession<Model>(
       throw error;
     });
     return closing;
+  }
+
+  function prepareShutdown(
+    request: OpenOperationOptions = {},
+  ): Promise<OpenSessionShutdownPrepareResult> {
+    if (outcome) {
+      return Promise.resolve(
+        outcome.status === "closed"
+          ? { status: "ready", draftSuspended: lastDraftSuspended }
+          : {
+              status: "rejected",
+              code: "ABORTED",
+              reason: SHUTDOWN_ABORTED_REASON,
+            },
+      );
+    }
+    if (request.signal?.aborted || lifetime.signal.aborted) {
+      return Promise.resolve({
+        status: "rejected",
+        code: "ABORTED",
+        reason: SHUTDOWN_ABORTED_REASON,
+      });
+    }
+    return enqueue(async (): Promise<OpenSessionShutdownPrepareResult> => {
+      if (outcome) {
+        return outcome.status === "closed"
+          ? { status: "ready", draftSuspended: lastDraftSuspended }
+          : {
+              status: "rejected",
+              code: "ABORTED",
+              reason: SHUTDOWN_ABORTED_REASON,
+            };
+      }
+      const sig = operationSignal(request.signal);
+      if (isAborted(sig)) {
+        return {
+          status: "rejected",
+          code: "ABORTED",
+          reason: SHUTDOWN_ABORTED_REASON,
+        };
+      }
+      const dirtyNow = !readOnly && isDirty();
+      if (!dirtyNow) {
+        return { status: "ready", draftSuspended: false };
+      }
+      if (
+        typeof codec.save !== "function" ||
+        typeof options.storage.saveOpenDraft !== "function"
+      ) {
+        return {
+          status: "rejected",
+          code: "UNSAVED_CHANGES",
+          reason: SHUTDOWN_UNSAVED_CHANGES_REASON,
+        };
+      }
+      if (
+        stagedDraft !== undefined &&
+        stagedDraft.revision === revision &&
+        stagedDraft.confirmedCid === confirmedCid
+      ) {
+        return { status: "ready", draftSuspended: true };
+      }
+      try {
+        const value = structuredClone(
+          editor.model.parse(structuredClone(model)),
+        );
+        const draftCid = await deriveCurrentBundle(value, sig);
+        if (isAborted(sig)) {
+          return {
+            status: "rejected",
+            code: "ABORTED",
+            reason: SHUTDOWN_ABORTED_REASON,
+          };
+        }
+        await options.storage.saveOpenDraft({
+          baseCid: confirmedCid,
+          draftCid,
+          revision,
+          signal: sig,
+        });
+        if (isAborted(sig)) {
+          return {
+            status: "rejected",
+            code: "ABORTED",
+            reason: SHUTDOWN_ABORTED_REASON,
+          };
+        }
+        stagedDraft = { revision, confirmedCid };
+        return { status: "ready", draftSuspended: true };
+      } catch (error) {
+        if (lifetime.signal.aborted) {
+          void abortSession();
+          return {
+            status: "rejected",
+            code: "ABORTED",
+            reason: SHUTDOWN_ABORTED_REASON,
+          };
+        }
+        if (isAborted(sig) || isAbortError(error)) {
+          return {
+            status: "rejected",
+            code: "ABORTED",
+            reason: SHUTDOWN_ABORTED_REASON,
+          };
+        }
+        return {
+          status: "rejected",
+          code: "DRAFT_SAVE_FAILED",
+          reason: formatDraftSaveFailedReason(error),
+        };
+      }
+    });
+  }
+
+  function negotiateShutdown(
+    request: OpenOperationOptions = {},
+  ): Promise<OpenSessionShutdownResult> {
+    if (outcome) {
+      return Promise.resolve(
+        outcome.status === "closed"
+          ? {
+              status: "closed",
+              bundleCid: outcome.bundleCid,
+              revision: outcome.revision,
+              draftSuspended: lastDraftSuspended,
+            }
+          : {
+              status: "rejected",
+              code: "ABORTED",
+              reason: SHUTDOWN_ABORTED_REASON,
+            },
+      );
+    }
+    if (request.signal?.aborted || lifetime.signal.aborted) {
+      return Promise.resolve({
+        status: "rejected",
+        code: "ABORTED",
+        reason: SHUTDOWN_ABORTED_REASON,
+      });
+    }
+    return enqueue(async (): Promise<OpenSessionShutdownResult> => {
+      if (outcome) {
+        return outcome.status === "closed"
+          ? {
+              status: "closed",
+              bundleCid: outcome.bundleCid,
+              revision: outcome.revision,
+              draftSuspended: lastDraftSuspended,
+            }
+          : {
+              status: "rejected",
+              code: "ABORTED",
+              reason: SHUTDOWN_ABORTED_REASON,
+            };
+      }
+      const sig = operationSignal(request.signal);
+      if (isAborted(sig)) {
+        return {
+          status: "rejected",
+          code: "ABORTED",
+          reason: SHUTDOWN_ABORTED_REASON,
+        };
+      }
+      const dirtyNow = !readOnly && isDirty();
+      if (
+        dirtyNow &&
+        (typeof codec.save !== "function" ||
+          typeof options.storage.saveOpenDraft !== "function")
+      ) {
+        return {
+          status: "rejected",
+          code: "UNSAVED_CHANGES",
+          reason: SHUTDOWN_UNSAVED_CHANGES_REASON,
+        };
+      }
+      status = "closing";
+      void scheduleReport();
+      try {
+        if (dirtyNow) {
+          const alreadyStaged =
+            stagedDraft !== undefined &&
+            stagedDraft.revision === revision &&
+            stagedDraft.confirmedCid === confirmedCid;
+          if (!alreadyStaged) {
+            const value = structuredClone(
+              editor.model.parse(structuredClone(model)),
+            );
+            const draftCid = await deriveCurrentBundle(value, sig);
+            if (isAborted(sig)) {
+              status = "open";
+              void scheduleReport();
+              return {
+                status: "rejected",
+                code: "ABORTED",
+                reason: SHUTDOWN_ABORTED_REASON,
+              };
+            }
+            await options.storage.saveOpenDraft!({
+              baseCid: confirmedCid,
+              draftCid,
+              revision,
+              signal: sig,
+            });
+            if (!isAborted(sig)) {
+              stagedDraft = { revision, confirmedCid };
+            }
+          }
+        }
+        if (isAborted(sig)) {
+          status = "open";
+          void scheduleReport();
+          return {
+            status: "rejected",
+            code: "ABORTED",
+            reason: SHUTDOWN_ABORTED_REASON,
+          };
+        }
+        const finalCid = confirmedCid;
+        const finalRevision = revision;
+        await options.storage.submit(finalCid, { signal: sig });
+        lastDraftSuspended = dirtyNow;
+        complete({
+          status: "closed",
+          bundleCid: finalCid,
+          revision: finalRevision,
+        });
+        await drainReports();
+        return {
+          status: "closed",
+          bundleCid: finalCid,
+          revision: finalRevision,
+          draftSuspended: dirtyNow,
+        };
+      } catch (error) {
+        if (lifetime.signal.aborted) {
+          void abortSession();
+          return {
+            status: "rejected",
+            code: "ABORTED",
+            reason: SHUTDOWN_ABORTED_REASON,
+          };
+        }
+        status = "open";
+        void scheduleReport();
+        if (isAborted(sig) || isAbortError(error)) {
+          return {
+            status: "rejected",
+            code: "ABORTED",
+            reason: SHUTDOWN_ABORTED_REASON,
+          };
+        }
+        if (dirtyNow) {
+          return {
+            status: "rejected",
+            code: "DRAFT_SAVE_FAILED",
+            reason: formatDraftSaveFailedReason(error),
+          };
+        }
+        throw error;
+      }
+    });
   }
 
   options.signal?.addEventListener("abort", onExternalAbort, { once: true });
@@ -707,6 +1034,7 @@ export async function createOpenSession<Model>(
       const activeSignal = operationSignal(signal);
       activeSignal.throwIfAborted();
       return enqueue(async () => {
+        assertNotTerminated();
         activeSignal.throwIfAborted();
         const prev = structuredClone(
           editor.model.parse(structuredClone(model)),
@@ -727,6 +1055,7 @@ export async function createOpenSession<Model>(
         if (!isDeepStrictEqual(model, next)) {
           model = next;
           revision++;
+          stagedDraft = undefined;
           publish();
           void scheduleReport();
         }
@@ -746,6 +1075,7 @@ export async function createOpenSession<Model>(
         throw new Error("Read-only session prohibits saving");
       }
       return enqueue(async () => {
+        assertNotTerminated();
         const signal = operationSignal(request.signal);
         signal.throwIfAborted();
         const value = structuredClone(
@@ -796,6 +1126,7 @@ export async function createOpenSession<Model>(
             confirmedCid = localCid;
             confirmedModel = value;
             currentPendingDraft = null;
+            stagedDraft = undefined;
             publish();
             void scheduleReport();
             return {
@@ -835,6 +1166,7 @@ export async function createOpenSession<Model>(
         confirmedCid = localCid;
         confirmedModel = value;
         currentPendingDraft = null;
+        stagedDraft = undefined;
         publish();
         void scheduleReport();
         return {
@@ -851,6 +1183,7 @@ export async function createOpenSession<Model>(
     suspendAndClose(request = {}) {
       return runClose(request, { suspendDraft: true });
     },
+    negotiateShutdown,
     async restoreDraft(request = {}) {
       assertOpen();
       if (readOnly) {
@@ -860,6 +1193,7 @@ export async function createOpenSession<Model>(
         throw new Error("No pending draft to restore");
       }
       return enqueue(async () => {
+        assertNotTerminated();
         if (!currentPendingDraft) {
           throw new Error("No pending draft to restore");
         }
@@ -881,6 +1215,7 @@ export async function createOpenSession<Model>(
         model = restored;
         revision++;
         currentPendingDraft = null;
+        stagedDraft = undefined;
         publish();
         void scheduleReport();
         return state();
@@ -889,6 +1224,7 @@ export async function createOpenSession<Model>(
     async discardDraft(request = {}) {
       assertOpen();
       return enqueue(async () => {
+        assertNotTerminated();
         const signal = operationSignal(request.signal);
         signal.throwIfAborted();
         if (options.storage.clearOpenDraft) {
@@ -903,5 +1239,6 @@ export async function createOpenSession<Model>(
     abort: () => abortSession(),
   };
 
+  registerPrepareOpenSessionShutdown(session, prepareShutdown);
   return session;
 }

@@ -858,11 +858,13 @@ export function parse(argv: readonly string[]): Parsed {
       break;
     }
     case "session close": {
-      if (result.options.save && result.options.discard) {
-        syntax("--save and --discard are mutually exclusive.");
-      }
-      if (result.options.publish !== undefined && result.options.discard) {
-        syntax("--publish and --discard are mutually exclusive.");
+      if (result.options.save || result.options.discard) {
+        throw new HostError(
+          '--save and --discard are no longer supported on "ipab session close"; call the application\'s own save tool before closing, or run "ipab session close <SESSION_ID>" for graceful shutdown negotiation.',
+          2,
+          "VALIDATION_ERROR",
+          "cli",
+        );
       }
       break;
     }
@@ -1092,7 +1094,9 @@ async function performCli(
 
     if (parsed.path === "daemon stop") {
       const { stopDaemon } = await import("./daemon.js");
-      const result = await stopDaemon(stateDir);
+      const result = await stopDaemon(stateDir, {
+        ...(parsed.options.force ? { force: true } : {}),
+      });
       if (!result.stopped) {
         io.err(`Daemon is not running for ${result.stateDir}.`);
         if (parsed.flags.json) {
@@ -3468,21 +3472,18 @@ async function performCli(
           typeof parsed.options.publish === "string"
             ? parsed.options.publish
             : undefined;
-        const save = parsed.options.discard
-          ? false
-          : parsed.options.save || publishTarget !== undefined
-            ? true
-            : undefined;
         const result = await client.sessions.close(first!, {
-          ...(save !== undefined ? { save } : {}),
           ...(publishTarget !== undefined ? { publishTarget } : {}),
         });
         const displayOutputCid = visibleOutputCid(result.outputCid);
+        const appSummary = result.negotiation.appReason
+          ? ` — ${result.negotiation.appReason}`
+          : "";
         emit(
           result,
           displayOutputCid
-            ? `Closed session ${result.sessionId} (outputCid: ${displayOutputCid}).`
-            : `Closed session ${result.sessionId}.`,
+            ? `Closed session ${result.sessionId} (outputCid: ${displayOutputCid})${appSummary}.`
+            : `Closed session ${result.sessionId}${appSummary}.`,
         );
         break;
       }

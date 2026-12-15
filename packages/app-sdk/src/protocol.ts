@@ -1,15 +1,45 @@
 import {
   IPAB_CHANNEL_DEFAULT_MAX_FRAME_BYTES,
+  IPAB_SHUTDOWN_CODE_MAX_CHARS,
+  IPAB_SHUTDOWN_GRACE_MAX_MS,
+  IPAB_SHUTDOWN_GRACE_MIN_MS,
+  IPAB_SHUTDOWN_NEGOTIATION_CAPABILITY,
+  IPAB_SHUTDOWN_REASON_MAX_CHARS,
   IpabAbiError,
   type IpabAbiErrorCode,
   type JsonRpcMessage,
+  type ShutdownRequestReason,
 } from "./types.js";
+
+export {
+  IPAB_SHUTDOWN_CODE_MAX_CHARS,
+  IPAB_SHUTDOWN_GRACE_MAX_MS,
+  IPAB_SHUTDOWN_GRACE_MIN_MS,
+  IPAB_SHUTDOWN_NEGOTIATION_CAPABILITY,
+  IPAB_SHUTDOWN_REASON_MAX_CHARS,
+};
 
 export const IPAB_CHANNEL_MAX_IN_FLIGHT = 64;
 export const IPAB_CHANNEL_PRE_LISTENER_BUFFER = 64;
 export const IPAB_CHANNEL_NAME_PATTERN = /^[a-z][a-z0-9._-]{0,63}$/;
+export const IPAB_SHUTDOWN_REQUEST_ID_MAX_CHARS = 128;
+export const IPAB_SHUTDOWN_CODE_PATTERN = /^[A-Za-z0-9._-]+$/;
 
 const textEncoder = new TextEncoder();
+
+const SHUTDOWN_REQUEST_REASONS: ReadonlySet<string> =
+  new Set<ShutdownRequestReason>([
+    "user_close",
+    "idle_timeout",
+    "daemon_shutdown",
+    "embed_parent_cleanup",
+    "host_cancel",
+  ]);
+
+export type ShutdownResponseDecision = "accepted" | "rejected" | "unhandled";
+
+const SHUTDOWN_RESPONSE_DECISIONS: ReadonlySet<string> =
+  new Set<ShutdownResponseDecision>(["accepted", "rejected", "unhandled"]);
 
 const IPAB_ABI_ERROR_CODES: ReadonlySet<string> = new Set<IpabAbiErrorCode>([
   "ABI_UNSUPPORTED",
@@ -35,6 +65,35 @@ export interface ChannelCloseFrame {
   readonly kind: "channel.close";
   readonly channelId: string;
   readonly reason?: string;
+}
+
+export interface ShutdownRequestFrame {
+  readonly version: 1;
+  readonly kind: "lifecycle.shutdown.request";
+  readonly requestId: string;
+  readonly reason: ShutdownRequestReason;
+  readonly graceMs: number;
+  readonly requestedAt: string;
+}
+
+export interface ShutdownCancelFrame {
+  readonly version: 1;
+  readonly kind: "lifecycle.shutdown.cancel";
+  readonly requestId: string;
+}
+
+export interface ShutdownResponseFrame {
+  readonly version: 1;
+  readonly kind: "lifecycle.shutdown.response";
+  readonly requestId: string;
+  readonly decision: ShutdownResponseDecision;
+  readonly reason?: string;
+  readonly code?: string;
+}
+
+export interface KernelHandshakeRequest {
+  readonly clientAbiVersion: number;
+  readonly clientCapabilities?: readonly string[];
 }
 
 export interface KernelHandshakeResult {
@@ -219,5 +278,86 @@ export function isChannelCloseFrame(
     typeof value.channelId === "string" &&
     value.channelId.length > 0 &&
     (value.reason === undefined || typeof value.reason === "string")
+  );
+}
+
+function isValidShutdownRequestId(value: unknown): value is string {
+  return (
+    typeof value === "string" &&
+    value.trim().length > 0 &&
+    value.length <= IPAB_SHUTDOWN_REQUEST_ID_MAX_CHARS
+  );
+}
+
+export function isShutdownRequestReason(
+  value: unknown,
+): value is ShutdownRequestReason {
+  return typeof value === "string" && SHUTDOWN_REQUEST_REASONS.has(value);
+}
+
+export function sanitizeShutdownReason(reason: unknown): string | undefined {
+  if (typeof reason !== "string") return undefined;
+  const trimmed = reason.trim();
+  if (trimmed.length === 0) return undefined;
+  return trimmed.length <= IPAB_SHUTDOWN_REASON_MAX_CHARS
+    ? trimmed
+    : trimmed.slice(0, IPAB_SHUTDOWN_REASON_MAX_CHARS);
+}
+
+export function sanitizeShutdownCode(code: unknown): string | undefined {
+  if (typeof code !== "string") return undefined;
+  const filtered = code
+    .replace(/[^A-Za-z0-9._-]+/g, "")
+    .slice(0, IPAB_SHUTDOWN_CODE_MAX_CHARS);
+  return filtered.length > 0 ? filtered : undefined;
+}
+
+export function isShutdownRequestFrame(
+  value: unknown,
+): value is ShutdownRequestFrame {
+  if (!isPlainObject(value)) return false;
+  return (
+    value.version === 1 &&
+    value.kind === "lifecycle.shutdown.request" &&
+    isValidShutdownRequestId(value.requestId) &&
+    isShutdownRequestReason(value.reason) &&
+    typeof value.graceMs === "number" &&
+    Number.isSafeInteger(value.graceMs) &&
+    value.graceMs >= IPAB_SHUTDOWN_GRACE_MIN_MS &&
+    value.graceMs <= IPAB_SHUTDOWN_GRACE_MAX_MS &&
+    typeof value.requestedAt === "string" &&
+    value.requestedAt.trim().length > 0
+  );
+}
+
+export function isShutdownCancelFrame(
+  value: unknown,
+): value is ShutdownCancelFrame {
+  if (!isPlainObject(value)) return false;
+  return (
+    value.version === 1 &&
+    value.kind === "lifecycle.shutdown.cancel" &&
+    isValidShutdownRequestId(value.requestId)
+  );
+}
+
+export function isShutdownResponseFrame(
+  value: unknown,
+): value is ShutdownResponseFrame {
+  if (!isPlainObject(value)) return false;
+  return (
+    value.version === 1 &&
+    value.kind === "lifecycle.shutdown.response" &&
+    isValidShutdownRequestId(value.requestId) &&
+    typeof value.decision === "string" &&
+    SHUTDOWN_RESPONSE_DECISIONS.has(value.decision) &&
+    (value.reason === undefined ||
+      (typeof value.reason === "string" &&
+        value.reason.length <= IPAB_SHUTDOWN_REASON_MAX_CHARS)) &&
+    (value.code === undefined ||
+      (typeof value.code === "string" &&
+        value.code.length > 0 &&
+        value.code.length <= IPAB_SHUTDOWN_CODE_MAX_CHARS &&
+        IPAB_SHUTDOWN_CODE_PATTERN.test(value.code)))
   );
 }

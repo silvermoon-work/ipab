@@ -64,6 +64,7 @@ Iteration 3 及以后为建议顺序，不是一次性实施承诺。
 | 3         | US-05 | 用适用应用打开内容             | 未创建                                                          | Backlog                                              |
 | 3         | US-06 | 打开、导出和再次使用运行成果   | 未创建                                                          | Backlog                                              |
 | 4         | US-07 | 安全结束工作                   | [202612140815732f](../../202612140815732f/requirements/Spec.md) | 进行中                                               |
+| 专项重构  | UX-01 | 顶栏导航与系统管理 UI 重构     | [2026121416075e33](../../2026121416075e33/requirements/Spec.md) | 进行中（`console-nav-and-system-settings-redesign`） |
 | 4         | US-08 | 发布已确认成果                 | 未创建                                                          | Backlog                                              |
 | 5         | US-09 | 接入新的 Swarm                 | 未创建                                                          | Backlog                                              |
 | 5         | US-10 | 审核申请和管理成员             | 未创建                                                          | Backlog                                              |
@@ -333,10 +334,14 @@ Explorer 仍作为独立只读快照 App；可评估复用成熟的浏览逻辑�
 2. US-02 已确认 GUI 切换仅改变当前视口的浏览范围，不修改 CLI 默认 Swarm，
    不影响其他视口。新视口初始化读取有效 CLI 默认值，未设置时明确使用 `local`；
    无法解析的默认值明确提示，不静默降级；不新增跨重载的 GUI 选择存储。
-3. US-01 最终验收精修后的顶栏无 `Files` / `Sessions` Tabs：
-   左侧品牌返回 Files，中间为 Swarm Spotlight，右侧为合并后的 **Swarm &
-   Profile** 菜单；Sessions 与 Overview、Swarms、Storage、Diagnostics
-   一并从菜单进入。早期双主导航提案不再作为后续设计基线。
+3. US-01 最终验收精修后的顶栏无 `Files` / `Sessions` Tabs；2026-12-14 用户在
+   [console-nav-and-system-settings-redesign（2026121416075e33）](../../2026121416075e33/requirements/Spec.md)
+   中拍板新版顶栏与系统管理信息架构：顶栏左侧恢复紧凑分段切换 **`文件` |
+   `会话`**，
+   右侧瘦身为「空间 & 身份」下拉菜单（当前身份、切换空间、底部统一入口「系统管理…」），
+   `Sessions` 脱壳为独立主工作区，`System` 采用 macOS System Settings 风格的
+   左窄侧栏 + 右内容区 4 模块布局（空间与连接 / 本地存储 / 同步与诊断 / 资料与配置），
+   裁撤重复的 `Overview` 卡片页并保持配置与 MCP 工具向后兼容。
 4. Sessions 查看保持本机全局，按已知来源标注 Swarm；不因顶栏浏览空间切换隐藏其他工作，
    来源未知时不推断。US-04 统一该查看体验，US-03 的继续工作后置到 Embed
    View 改造完成。

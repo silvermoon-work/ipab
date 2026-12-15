@@ -948,7 +948,7 @@ describe(
         cid: v1.root,
       });
 
-      // Build a minimal real open-v1 App using globalThis.ipab + ipab.mcp channel with a `finish` tool.
+      // Build a minimal real open-v1 App using globalThis.ipab + ipab.mcp channel with a `save` tool and Layer 0 shutdown negotiation.
       const appSource = `
         const inputCid = process.argv[2];
         const nextCid = inputCid === ${JSON.stringify(v1.root)}
@@ -956,6 +956,12 @@ describe(
           : ${JSON.stringify(v4.root)};
         async function main() {
           await globalThis.ipab.beginOpenSession(inputCid);
+          globalThis.ipab.onShutdownRequest(() => ({
+            accepted: true,
+            finalize: () => {
+              setTimeout(() => process.exit(0), 10);
+            },
+          }));
           const ch = await globalThis.ipab.openChannel("ipab.mcp", {
             metadata: { lifecycle: { kind: "open-v1" } },
           });
@@ -978,8 +984,8 @@ describe(
                 result: {
                   tools: [
                     {
-                      name: "finish",
-                      description: "Finish and save",
+                      name: "save",
+                      description: "Submit updated bundle result",
                       inputSchema: { type: "object", properties: {} },
                     },
                   ],
@@ -991,7 +997,7 @@ describe(
                 id: msg.id,
                 result: { resources: [] },
               });
-            } else if (msg.method === "tools/call" && msg.params && msg.params.name === "finish") {
+            } else if (msg.method === "tools/call" && msg.params && msg.params.name === "save") {
               await globalThis.ipab.submitBundleResult(nextCid);
               await ch.send({
                 jsonrpc: "2.0",
@@ -1001,7 +1007,6 @@ describe(
                   structuredContent: { bundleCid: nextCid },
                 },
               });
-              setTimeout(() => process.exit(0), 20);
             } else {
               await ch.send({
                 jsonrpc: "2.0",
@@ -1044,14 +1049,19 @@ describe(
       });
       expect(opened1.session.bundleCid).toBe(v1.root);
 
-      // Close with save: true and equivalent leading-slash publishTarget "/notes/demo" (tests Fix 2 canonicalization).
+      // Call the app's own save tool first, then gracefully close with equivalent leading-slash publishTarget "/notes/demo".
+      const saved1 = await client.sessions.call(opened1.session.sessionId, {
+        tool: "save",
+        arguments: {},
+      });
+      expect(saved1.isError).not.toBe(true);
+
       const closed1 = await client.request<{
         status: string;
         saved: boolean;
         outputCid: string;
         published?: { target: string; cid: string };
       }>("POST", `/v1/sessions/${opened1.session.sessionId}/close`, {
-        save: true,
         publishTarget: "/notes/demo",
       });
       expect(closed1.status).toBe("finished");
@@ -1069,7 +1079,7 @@ describe(
         title: "v2",
       });
 
-      // 2. Open second session (now at v2), externally update notes/demo to v3, then close with equivalent "/notes/demo".
+      // 2. Open second session (now at v2), externally update notes/demo to v3, save in-app, then close with equivalent "/notes/demo".
       const opened2 = await client.request<{
         session: { sessionId: string; bundleCid: string };
       }>("POST", "/v1/sessions/open", {
@@ -1084,6 +1094,12 @@ describe(
         expect: v2.root,
       });
 
+      const saved2 = await client.sessions.call(opened2.session.sessionId, {
+        tool: "save",
+        arguments: {},
+      });
+      expect(saved2.isError).not.toBe(true);
+
       // Closing must fail with HTTP 409 PATH_CONFLICT (exitCode 3) and NOT lose outputCid or stick in "closing".
       const conflictCloseRes = await fetch(
         `http://127.0.0.1:${endpoint.port}/v1/sessions/${opened2.session.sessionId}/close`,
@@ -1094,7 +1110,6 @@ describe(
             "content-type": "application/json",
           },
           body: JSON.stringify({
-            save: true,
             publishTarget: "/notes/demo",
           }),
         },
@@ -1109,7 +1124,7 @@ describe(
       expect(conflictCloseBody.exitCode).toBe(3);
       expect(conflictCloseBody.details).toBeDefined();
 
-      // Inspect session: status must be retryable ("detached", not "closing") and outputCid preserved.
+      // Inspect session: app exited cleanly ("finished", not stuck in "closing") and outputCid is preserved for retry.
       const inspected = await client.request<{
         session: {
           status: string;
@@ -1118,29 +1133,25 @@ describe(
           published?: unknown;
         };
       }>("GET", `/v1/sessions/${opened2.session.sessionId}`);
-      expect(inspected.session.status).toBe("detached");
+      expect(inspected.session.status).toBe("finished");
       expect(inspected.session.outputCid).toBe(v4.root);
-      expect(inspected.session.saved).toBe(false);
-      expect(inspected.session.published).toBeNull();
-      const snapshot = service.sessionRegistry.snapshotSession(
-        opened2.session.sessionId,
-      );
-      expect(snapshot?.candidateOutputCid).toBe(v4.root);
+      expect(inspected.session.saved).toBe(true);
+      expect(inspected.session.published).toBeUndefined();
 
-      // Retry close to a new publishTarget succeeds cleanly without re-running the App.
-      const retried = await client.request<{
-        status: string;
-        saved: boolean;
-        outputCid: string;
-        published?: { target: string; cid: string };
-      }>("POST", `/v1/sessions/${opened2.session.sessionId}/close`, {
-        save: true,
-        publishTarget: "ipab://team/notes/demo-retry",
+      // Retry publishing the preserved outputCid to a new path without re-running the App.
+      await client.swarms.fsSet({
+        swarm: "team",
+        path: "notes/demo-retry",
+        cid: inspected.session.outputCid!,
       });
-      expect(retried.status).toBe("finished");
-      expect(retried.saved).toBe(true);
-      expect(retried.outputCid).toBe(v4.root);
-      expect(retried.published?.cid).toBe(v4.root);
+      const catRetry = await client.swarms.fsCat({
+        target: "ipab://team/notes/demo-retry/data.json",
+      });
+      const retryChunks: Uint8Array[] = [];
+      for await (const c of catRetry.stream) retryChunks.push(c);
+      expect(JSON.parse(Buffer.concat(retryChunks).toString("utf8"))).toEqual({
+        title: "v4-conflict",
+      });
     }, 30_000);
 
     it("TC-05: exercises Remote Hub tools over Streamable HTTP /mcp and verifies SystemConsoleHost + diagnostics health transitions", async () => {
@@ -1380,6 +1391,12 @@ describe(
         const inputCid = process.argv[2];
         async function main() {
           await globalThis.ipab.beginOpenSession(inputCid);
+          globalThis.ipab.onShutdownRequest(() => ({
+            accepted: true,
+            finalize: () => {
+              setTimeout(() => process.exit(0), 10);
+            },
+          }));
           const ch = await globalThis.ipab.openChannel("ipab.mcp", {
             metadata: { lifecycle: { kind: "open-v1" } },
           });
@@ -1537,7 +1554,8 @@ describe(
         title: "overwritten",
       });
 
-      await client.sessions.close(opened.session.sessionId, { save: false });
+      const closed = await client.sessions.close(opened.session.sessionId);
+      expect(closed.status).toBe("finished");
     }, 30_000);
 
     it("publishes local CID and ipab://local/... sources to a Remote Hub Swarm by uploading missing DAG blocks", async () => {

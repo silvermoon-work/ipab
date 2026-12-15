@@ -818,7 +818,7 @@ describe(
             name: "console_embed_detach",
             arguments: {
               embedId: openHandle.embedId,
-              dirtyPolicy: "save",
+              dirtyPolicy: "negotiate-close",
               graceMs: 0,
             },
           },
@@ -828,7 +828,7 @@ describe(
         const detachCall = vi.mocked(port.embedDetach).mock.lastCall;
         expect(detachCall?.[0]).toEqual({
           embedId: openHandle.embedId,
-          dirtyPolicy: "save",
+          dirtyPolicy: "negotiate-close",
           graceMs: 0,
         });
         expect(detachCall?.[1]?.signal).toBeInstanceOf(AbortSignal);
@@ -907,10 +907,13 @@ describe(
             details: { schemaCid: "bafy_schema" },
           },
         });
-        for (const [index, cause] of [
-          new Error("Host disconnected"),
-          "Host disconnected",
-          { code: " ", details: [] },
+        for (const [index, { cause, message }] of [
+          {
+            cause: new Error("Host disconnected"),
+            message: "Host disconnected",
+          },
+          { cause: "Host disconnected", message: "Host disconnected" },
+          { cause: { code: " ", details: [] }, message: "[object Object]" },
         ].entries()) {
           vi.mocked(port.embedOpen).mockRejectedValueOnce(cause);
           const failure = await rpc(
@@ -921,8 +924,6 @@ describe(
             },
             20 + index,
           );
-          const message =
-            cause instanceof Error ? cause.message : String(cause);
           expect(failure.result).toMatchObject({
             isError: true,
             content: [{ type: "text", text: message }],
@@ -1599,74 +1600,74 @@ describe(
         });
         mini.remove();
 
-        // 2 & 3. ephemeralOpenBundle -> dirty=true -> test save, discard, keep-detached
-        for (const [idx, choice] of (
-          [
-            ["保存并关闭", "save"],
-            ["丢弃修改并关闭", "discard"],
-            ["保留在后台", "keep-detached"],
-          ] as const
-        ).entries()) {
-          const [buttonText, expectedPolicy] = choice;
-          await selectRow("ephemeral-open");
-          await clickOpenBundleBtn();
-          const expectedEmbedId = `emb_eph_open_${String(idx + 1)}`;
-          expect(
-            container.querySelector('[data-testid="embed-mode-badge"]')
-              ?.textContent,
-          ).toBe("临时会话 · 关闭面板自动回收");
+        // 2. ephemeralOpenBundle -> dirty=true -> closing directly calls negotiate-close (zero Console dirty confirm bar)
+        await selectRow("ephemeral-open");
+        await clickOpenBundleBtn();
+        expect(
+          container.querySelector('[data-testid="embed-mode-badge"]')
+            ?.textContent,
+        ).toBe("临时会话 · 关闭面板自动回收");
 
-          await act(async () => {
-            eventQueue.push(expectedEmbedId, {
-              embedId: expectedEmbedId,
-              seq: 1,
-              snapshot: makeSnapshot({
-                sessionId: "s-eph-open",
-                mode: "open",
-                dirty: true,
-              }),
-              events: [{ kind: "session-state", seq: 1, status: "active" }],
-            });
-            await flush();
+        await act(async () => {
+          eventQueue.push("emb_eph_open_1", {
+            embedId: "emb_eph_open_1",
+            seq: 1,
+            snapshot: makeSnapshot({
+              sessionId: "s-eph-open",
+              mode: "open",
+              dirty: true,
+            }),
+            events: [{ kind: "session-state", seq: 1, status: "active" }],
           });
+          await flush();
+        });
 
-          embedDetach.mockClear();
-          if (idx === 0) {
-            // Trigger via Close panel button
-            const closeBtn = container.querySelector<HTMLButtonElement>(
-              '[aria-label="关闭嵌入面板"]',
-            )!;
-            await act(async () => {
-              closeBtn.click();
-              await flush();
-            });
-          } else {
-            // Trigger by switching to another file entry
-            await selectRow("readme.md");
-          }
+        embedDetach.mockClear();
+        const closeDirtyBtn = container.querySelector<HTMLButtonElement>(
+          '[aria-label="关闭嵌入面板"]',
+        )!;
+        await act(async () => {
+          closeDirtyBtn.click();
+          await flush();
+        });
+        expect(
+          container.querySelector('[data-testid="embed-dirty-confirm"]'),
+        ).toBeNull();
+        expect(embedDetach).toHaveBeenCalledWith({
+          embedId: "emb_eph_open_1",
+          dirtyPolicy: "negotiate-close",
+          graceMs: 0,
+        });
+        expect(
+          container.querySelector('[data-testid="bundle-embedded-frame"]'),
+        ).toBeNull();
 
-          const confirmBar = container.querySelector(
-            '[data-testid="embed-dirty-confirm"]',
-          )!;
-          expect(confirmBar).toBeTruthy();
-          const actionBtn = [...confirmBar.querySelectorAll("button")].find(
-            (b) => b.textContent.trim() === buttonText,
-          )!;
-          await act(async () => {
-            actionBtn.click();
-            await flush();
-          });
-          expect(embedDetach).toHaveBeenCalledWith({
-            embedId: expectedEmbedId,
-            dirtyPolicy: expectedPolicy,
-            graceMs: 0,
-          });
-          expect(
-            container.querySelector('[data-testid="bundle-embedded-frame"]'),
-          ).toBeNull();
-        }
+        // 3. Explicit header "保留在后台" detaches with dirtyPolicy: "keep-detached"
+        await selectRow("ephemeral-open");
+        await clickOpenBundleBtn();
+        embedDetach.mockClear();
+        const keepBgBtn = container.querySelector<HTMLButtonElement>(
+          '[data-testid="embed-keep-background-btn"]',
+        )!;
+        expect(keepBgBtn).toBeTruthy();
+        expect(keepBgBtn.textContent.trim()).toBe("保留在后台");
+        expect(keepBgBtn.getAttribute("aria-label")).toBe(
+          "在后台保持运行（分离）",
+        );
+        await act(async () => {
+          keepBgBtn.click();
+          await flush();
+        });
+        expect(embedDetach).toHaveBeenCalledWith({
+          embedId: "emb_eph_open_2",
+          dirtyPolicy: "keep-detached",
+          graceMs: 0,
+        });
+        expect(
+          container.querySelector('[data-testid="bundle-embedded-frame"]'),
+        ).toBeNull();
 
-        // 4. Non-Open / exec ephemeral session closes cleanly without Open confirm bar
+        // 4. Non-Open / exec ephemeral session closes via negotiate-close without dirty confirm bar
         await selectRow("ephemeral-exec");
         await clickOpenBundleBtn();
         await act(async () => {
@@ -1694,7 +1695,11 @@ describe(
         expect(
           container.querySelector('[data-testid="embed-dirty-confirm"]'),
         ).toBeNull();
-        expect(embedDetach).toHaveBeenCalledWith({ embedId: "emb_eph_exec" });
+        expect(embedDetach).toHaveBeenCalledWith({
+          embedId: "emb_eph_exec",
+          dirtyPolicy: "negotiate-close",
+          graceMs: 0,
+        });
 
         // 5. unboundBundle -> EMBED_NO_APP_BOUND card + "进入内部文件" works
         await selectRow("unbound-bundle");
@@ -1727,31 +1732,251 @@ describe(
       }
     });
 
-    it("passes graceMs: 0 on dirty save-and-close, keeps panel open with error on save failure, and lets user pick another option", async () => {
+    it("handles TC-27 negotiate-close, keep-detached, kept-dirty-detached rejection feedback, and attach-only detach", async () => {
       const eventQueue = createEventQueue();
-      const handle = makeMcpHandle({
-        embedId: "emb_save_fail",
-        childSessionId: "s-eph-save-fail",
+      const ephemeralHandle = makeMcpHandle({
+        embedId: "emb_tc27_eph",
+        childSessionId: "s-tc27-eph",
         attachMode: "ephemeral_spawn",
       });
+      const attachHandle = makeMcpHandle({
+        embedId: "emb_tc27_attach",
+        childSessionId: "s-tc27-attach",
+        attachMode: "attach",
+      });
 
-      let rejectFirstDetach: ((cause: Error) => void) | null = null;
+      const embedOpen = vi
+        .fn<ConsoleEmbedClientPort["embedOpen"]>()
+        .mockResolvedValueOnce(ephemeralHandle)
+        .mockResolvedValueOnce(ephemeralHandle)
+        .mockResolvedValueOnce(ephemeralHandle)
+        .mockResolvedValueOnce(attachHandle);
+
       const embedDetach = vi
         .fn<ConsoleEmbedClientPort["embedDetach"]>()
-        .mockImplementationOnce(
-          () =>
-            new Promise((_resolve, reject) => {
-              rejectFirstDetach = reject;
-            }),
-        )
-        .mockImplementationOnce((req) =>
+        .mockResolvedValueOnce({
+          embedId: ephemeralHandle.embedId,
+          childSessionId: ephemeralHandle.childSessionId,
+          outcome: { kind: "closed" as const },
+        })
+        .mockResolvedValueOnce({
+          embedId: ephemeralHandle.embedId,
+          childSessionId: ephemeralHandle.childSessionId,
+          outcome: { kind: "detached" as const },
+        })
+        .mockResolvedValueOnce({
+          embedId: ephemeralHandle.embedId,
+          childSessionId: ephemeralHandle.childSessionId,
+          outcome: {
+            kind: "kept-dirty-detached" as const,
+            reason: "导出任务进行中，暂不可退出",
+          },
+        })
+        .mockResolvedValueOnce({
+          embedId: attachHandle.embedId,
+          childSessionId: attachHandle.childSessionId,
+          outcome: { kind: "detached" as const },
+        });
+
+      const client: ConsoleEmbedClientPort = {
+        embedOpen,
+        embedDetach,
+        embedRpc: vi.fn<ConsoleEmbedClientPort["embedRpc"]>((req) =>
           Promise.resolve({
             embedId: req.embedId,
-            childSessionId: "s-eph-save-fail",
-            outcome: { kind: "detached" as const },
+            payload: {
+              jsonrpc: "2.0" as const,
+              id: req.payload.id ?? 1,
+              result: {},
+            },
           }),
-        );
+        ),
+        embedEvents: vi.fn<ConsoleEmbedClientPort["embedEvents"]>(
+          (req, signal) => eventQueue.poll(req, signal),
+        ),
+      };
 
+      const container = document.createElement("div");
+      document.body.appendChild(container);
+      const root = createRoot(container);
+
+      try {
+        // Step 1: Close dirty ephemeral_spawn panel -> no dirty confirm bar, directly calls negotiate-close -> closes cleanly
+        const onClose1 = vi.fn();
+        await act(async () => {
+          root.render(
+            createElement(EmbeddedSessionFrame, {
+              key: "tc27-1",
+              request: {
+                kind: "target",
+                target: "ipab://local/ephemeral-open",
+              },
+              client,
+              title: "ephemeral-open",
+              initialOpenMetadata: {
+                supportsOpenSave: true,
+                dirty: true,
+                confirmedCid: "bafy_v1",
+              },
+              onCloseRequest: onClose1,
+            }),
+          );
+          await flush();
+        });
+        await act(async () => {
+          container
+            .querySelector<HTMLButtonElement>('[aria-label="关闭嵌入面板"]')!
+            .click();
+          await flush();
+        });
+        expect(
+          container.querySelector('[data-testid="embed-dirty-confirm"]'),
+        ).toBeNull();
+        expect(embedDetach).toHaveBeenNthCalledWith(1, {
+          embedId: "emb_tc27_eph",
+          dirtyPolicy: "negotiate-close",
+          graceMs: 0,
+        });
+        expect(onClose1).toHaveBeenCalledTimes(1);
+
+        // Step 2: Explicit header "保留在后台" -> calls keep-detached
+        const onClose2 = vi.fn();
+        await act(async () => {
+          root.render(
+            createElement(EmbeddedSessionFrame, {
+              key: "tc27-2",
+              request: {
+                kind: "target",
+                target: "ipab://local/ephemeral-open-2",
+              },
+              client,
+              title: "ephemeral-open-2",
+              onCloseRequest: onClose2,
+            }),
+          );
+          await flush();
+        });
+        await act(async () => {
+          container
+            .querySelector<HTMLButtonElement>(
+              '[data-testid="embed-keep-background-btn"]',
+            )!
+            .click();
+          await flush();
+        });
+        expect(embedDetach).toHaveBeenNthCalledWith(2, {
+          embedId: "emb_tc27_eph",
+          dirtyPolicy: "keep-detached",
+          graceMs: 0,
+        });
+        expect(onClose2).toHaveBeenCalledTimes(1);
+
+        // Step 3: Child App rejects -> kept-dirty-detached displays rejection reason & background promotion notice
+        const onClose3 = vi.fn();
+        await act(async () => {
+          root.render(
+            createElement(EmbeddedSessionFrame, {
+              key: "tc27-3",
+              request: {
+                kind: "target",
+                target: "ipab://local/ephemeral-open-3",
+              },
+              client,
+              title: "ephemeral-open-3",
+              onCloseRequest: onClose3,
+            }),
+          );
+          await flush();
+        });
+        await act(async () => {
+          container
+            .querySelector<HTMLButtonElement>('[aria-label="关闭嵌入面板"]')!
+            .click();
+          await flush();
+        });
+        expect(embedDetach).toHaveBeenNthCalledWith(3, {
+          embedId: "emb_tc27_eph",
+          dirtyPolicy: "negotiate-close",
+          graceMs: 0,
+        });
+        const notice = container.querySelector(
+          '[data-testid="embed-kept-detached-notice"]',
+        )!;
+        expect(notice).toBeTruthy();
+        expect(notice.textContent).toContain("导出任务进行中，暂不可退出");
+        expect(notice.textContent).toContain(
+          "会话已转为后台运行，可在会话列表中继续处理",
+        );
+        expect(onClose3).not.toHaveBeenCalled();
+
+        // Dismiss notice closes panel without calling embedDetach a second time
+        await act(async () => {
+          container
+            .querySelector<HTMLButtonElement>(
+              '[data-testid="embed-kept-detached-dismiss"]',
+            )!
+            .click();
+          await flush();
+        });
+        expect(onClose3).toHaveBeenCalledTimes(1);
+        expect(embedDetach).toHaveBeenCalledTimes(3);
+
+        // Step 4: Closing attach panel only revokes viewport binding without terminating original session
+        const onClose4 = vi.fn();
+        await act(async () => {
+          root.render(
+            createElement(EmbeddedSessionFrame, {
+              key: "tc27-4",
+              request: {
+                kind: "session",
+                sessionId: "s-tc27-attach",
+              },
+              client,
+              title: "Attached Session",
+              onCloseRequest: onClose4,
+            }),
+          );
+          await flush();
+        });
+        expect(
+          container.querySelector('[data-testid="embed-keep-background-btn"]'),
+        ).toBeNull();
+        await act(async () => {
+          container
+            .querySelector<HTMLButtonElement>('[aria-label="关闭嵌入面板"]')!
+            .click();
+          await flush();
+        });
+        expect(embedDetach).toHaveBeenNthCalledWith(4, {
+          embedId: "emb_tc27_attach",
+        });
+        expect(onClose4).toHaveBeenCalledTimes(1);
+      } finally {
+        await act(async () => {
+          root.unmount();
+          await flush();
+        });
+        container.remove();
+      }
+      expect(embedDetach).toHaveBeenCalledTimes(4);
+    });
+
+    it("surfaces embedDetach transport errors cleanly and lets user retry or keep-detached", async () => {
+      const eventQueue = createEventQueue();
+      const handle = makeMcpHandle({
+        embedId: "emb_err_retry",
+        childSessionId: "s-err-retry",
+        attachMode: "ephemeral_spawn",
+      });
+      const embedDetach = vi
+        .fn<ConsoleEmbedClientPort["embedDetach"]>()
+        .mockRejectedValueOnce(new Error("IPC channel busy"))
+        .mockRejectedValueOnce(new Error("daemon temporarily unavailable"))
+        .mockResolvedValueOnce({
+          embedId: handle.embedId,
+          childSessionId: handle.childSessionId,
+          outcome: { kind: "detached" as const },
+        });
       const client: ConsoleEmbedClientPort = {
         embedOpen: vi.fn<ConsoleEmbedClientPort["embedOpen"]>(() =>
           Promise.resolve(handle),
@@ -1771,108 +1996,55 @@ describe(
           (req, signal) => eventQueue.poll(req, signal),
         ),
       };
-
       const onCloseRequest = vi.fn();
       const container = document.createElement("div");
       document.body.appendChild(container);
       const root = createRoot(container);
-
       try {
         await act(async () => {
           root.render(
             createElement(EmbeddedSessionFrame, {
-              request: {
-                kind: "target",
-                target: "ipab://local/ephemeral-open",
-              },
+              request: { kind: "target", target: "ipab://local/retry-note" },
               client,
-              title: "ephemeral-open",
+              title: "retry-note",
               onCloseRequest,
             }),
           );
           await flush();
         });
-
         await act(async () => {
-          eventQueue.push("emb_save_fail", {
-            embedId: "emb_save_fail",
-            seq: 1,
-            snapshot: makeSnapshot({
-              sessionId: "s-eph-save-fail",
-              mode: "open",
-              dirty: true,
-            }),
-            events: [{ kind: "session-state", seq: 1, status: "active" }],
-          });
+          container
+            .querySelector<HTMLButtonElement>('[aria-label="关闭嵌入面板"]')!
+            .click();
           await flush();
         });
-
-        const closeBtn = container.querySelector<HTMLButtonElement>(
-          '[aria-label="关闭嵌入面板"]',
-        )!;
-        await act(async () => {
-          closeBtn.click();
-          await flush();
-        });
-
-        const confirmBar = container.querySelector(
-          '[data-testid="embed-dirty-confirm"]',
-        )!;
-        expect(confirmBar).toBeTruthy();
-
-        const saveBtn = [...confirmBar.querySelectorAll("button")].find(
-          (b) => b.textContent.trim() === "保存并关闭",
-        )!;
-        await act(async () => {
-          saveBtn.click();
-          await flush();
-        });
-
-        expect(embedDetach).toHaveBeenCalledTimes(1);
-        expect(embedDetach).toHaveBeenNthCalledWith(1, {
-          embedId: "emb_save_fail",
-          dirtyPolicy: "save",
-          graceMs: 0,
-        });
-        expect(saveBtn.disabled).toBe(true);
-        expect(saveBtn.textContent.trim()).toBe("正在保存…");
-        expect(onCloseRequest).not.toHaveBeenCalled();
-
-        await act(async () => {
-          rejectFirstDetach?.(new Error("CAS conflict: target changed"));
-          await flush();
-        });
-
-        // Confirmation bar remains visible with clear error; session stays open
-        const confirmAfterFail = container.querySelector(
-          '[data-testid="embed-dirty-confirm"]',
-        )!;
-        expect(confirmAfterFail).toBeTruthy();
-        const errorEl = confirmAfterFail.querySelector(
-          '[data-testid="embed-dirty-error"]',
-        )!;
-        expect(errorEl).toBeTruthy();
-        expect(errorEl.textContent).toContain("CAS conflict: target changed");
-        expect(onCloseRequest).not.toHaveBeenCalled();
         expect(
-          container.querySelector('[data-testid="embed-iframe"]'),
-        ).toBeTruthy();
+          container.querySelector('[data-testid="embed-close-error"]')
+            ?.textContent,
+        ).toContain("IPC channel busy");
+        expect(onCloseRequest).not.toHaveBeenCalled();
 
-        // User can now choose another option and complete close cleanly
-        const keepBtn = [...confirmAfterFail.querySelectorAll("button")].find(
-          (b) => b.textContent.trim() === "保留在后台",
-        )!;
-        expect(keepBtn.disabled).toBe(false);
         await act(async () => {
-          keepBtn.click();
+          container
+            .querySelector<HTMLButtonElement>(
+              '[data-testid="embed-keep-background-btn"]',
+            )!
+            .click();
           await flush();
         });
+        expect(
+          container.querySelector('[data-testid="embed-close-error"]')
+            ?.textContent,
+        ).toContain("daemon temporarily unavailable");
+        expect(onCloseRequest).not.toHaveBeenCalled();
 
-        expect(embedDetach).toHaveBeenCalledTimes(2);
-        expect(embedDetach).toHaveBeenNthCalledWith(2, {
-          embedId: "emb_save_fail",
-          dirtyPolicy: "keep-detached",
-          graceMs: 0,
+        await act(async () => {
+          container
+            .querySelector<HTMLButtonElement>(
+              '[data-testid="embed-keep-background-btn"]',
+            )!
+            .click();
+          await flush();
         });
         expect(onCloseRequest).toHaveBeenCalledTimes(1);
       } finally {
@@ -1882,9 +2054,7 @@ describe(
         });
         container.remove();
       }
-
-      // Already marked detached after clean resolution — unmount must not detach again
-      expect(embedDetach).toHaveBeenCalledTimes(2);
+      expect(embedDetach).toHaveBeenCalledTimes(3);
     });
   },
 );
@@ -1945,18 +2115,18 @@ describe(
 
     it.each([
       {
-        policy: "discard" as const,
-        label: "丢弃修改并关闭",
-        errorLabel: "丢弃修改并关闭失败",
+        policy: "negotiate-close" as const,
+        selector: '[aria-label="关闭嵌入面板"]',
+        errorLabel: "关闭临时会话失败",
       },
       {
         policy: "keep-detached" as const,
-        label: "保留在后台",
+        selector: '[data-testid="embed-keep-background-btn"]',
         errorLabel: "保留在后台失败",
       },
     ])(
-      "preserves the dirty session when $policy fails and lets the user cancel",
-      async ({ policy, label, errorLabel }) => {
+      "preserves the dirty session when $policy fails and lets the user retry",
+      async ({ policy, selector, errorLabel }) => {
         const handle = makeMcpHandle({ attachMode: "ephemeral_spawn" });
         const client = makeStandaloneEmbedClient({
           embedOpen: vi.fn(() => Promise.resolve(handle)),
@@ -1965,7 +2135,6 @@ describe(
           ),
         });
         const onCloseRequest = vi.fn();
-        const onCancelCloseConfirm = vi.fn();
         const container = document.createElement("div");
         document.body.appendChild(container);
         const root = createRoot(container);
@@ -1976,7 +2145,6 @@ describe(
           },
           client,
           onCloseRequest,
-          onCancelCloseConfirm,
           initialOpenMetadata: {
             supportsOpenSave: true,
             dirty: true,
@@ -1985,17 +2153,10 @@ describe(
         };
         try {
           await act(async () => {
-            root.render(
-              createElement(EmbeddedSessionFrame, {
-                ...props,
-                confirmCloseRequested: true,
-              }),
-            );
+            root.render(createElement(EmbeddedSessionFrame, props));
             await flush();
           });
-          const choice = [...container.querySelectorAll("button")].find(
-            (button) => button.textContent.trim() === label,
-          )!;
+          const choice = container.querySelector<HTMLButtonElement>(selector)!;
           await act(async () => {
             choice.click();
             await flush();
@@ -2006,31 +2167,27 @@ describe(
             graceMs: 0,
           });
           expect(
-            container.querySelector('[data-testid="embed-dirty-error"]')
+            container.querySelector('[data-testid="embed-close-error"]')
               ?.textContent,
           ).toContain(errorLabel);
           expect(onCloseRequest).not.toHaveBeenCalled();
           expect(
             container.querySelector('[data-testid="embed-iframe"]'),
           ).toBeTruthy();
-          const cancel = [...container.querySelectorAll("button")].find(
-            (button) => button.textContent.trim() === "取消",
-          )!;
+          vi.mocked(client.embedDetach).mockResolvedValueOnce({
+            embedId: handle.embedId,
+            childSessionId: handle.childSessionId,
+            outcome: { kind: "detached" },
+          });
           await act(async () => {
-            cancel.click();
-            root.render(
-              createElement(EmbeddedSessionFrame, {
-                ...props,
-                confirmCloseRequested: false,
-              }),
-            );
+            choice.click();
             await flush();
           });
-          expect(onCancelCloseConfirm).toHaveBeenCalledOnce();
+          expect(onCloseRequest).toHaveBeenCalledOnce();
           expect(
-            container.querySelector('[data-testid="embed-dirty-confirm"]'),
+            container.querySelector('[data-testid="embed-close-error"]'),
           ).toBeNull();
-          expect(client.embedDetach).toHaveBeenCalledOnce();
+          expect(client.embedDetach).toHaveBeenCalledTimes(2);
         } finally {
           await act(async () => {
             root.unmount();
@@ -2062,7 +2219,9 @@ describe(
       async ({ cause, testId, message }) => {
         const onViewLogs = vi.fn();
         const client = makeStandaloneEmbedClient({
-          embedOpen: vi.fn(() => Promise.reject(cause)),
+          embedOpen: vi
+            .fn<ConsoleEmbedClientPort["embedOpen"]>()
+            .mockRejectedValue(cause),
         });
         const container = document.createElement("div");
         document.body.appendChild(container);
@@ -2097,7 +2256,9 @@ describe(
             expect(client.embedOpen).toHaveBeenCalledTimes(2);
           }
         } finally {
-          act(() => root.unmount());
+          act(() => {
+            root.unmount();
+          });
           container.remove();
         }
       },
@@ -2155,7 +2316,9 @@ describe(
         });
         expect(frame.classList.contains("embed-frame-fullscreen")).toBe(false);
         for (const link of container.querySelectorAll("a")) {
-          link.addEventListener("click", (event) => event.preventDefault());
+          link.addEventListener("click", (event) => {
+            event.preventDefault();
+          });
           await act(async () => {
             link.click();
             await flush();
@@ -2188,12 +2351,14 @@ describe(
         expect(copy.textContent).not.toContain("已复制链接");
         expect(client.embedOpen).toHaveBeenCalledOnce();
       } finally {
-        act(() => root.unmount());
+        act(() => {
+          root.unmount();
+        });
         container.remove();
       }
     });
 
-    it("does not apply an old dirty-close failure to a newly opened child session", async () => {
+    it("does not apply an old negotiated-close failure to a newly opened child session", async () => {
       let rejectDetach: ((cause: Error) => void) | undefined;
       const oldHandle = makeMcpHandle({
         embedId: "emb_old_dirty",
@@ -2235,7 +2400,6 @@ describe(
               request: { kind: "target", target: "ipab://local/old" },
               client,
               onCloseRequest,
-              confirmCloseRequested: true,
               initialOpenMetadata: {
                 supportsOpenSave: true,
                 dirty: true,
@@ -2245,15 +2409,19 @@ describe(
           );
           await flush();
         });
-        const discard = [...container.querySelectorAll("button")].find(
-          (button) => button.textContent.trim() === "丢弃修改并关闭",
+        const close = container.querySelector<HTMLButtonElement>(
+          '[aria-label="关闭嵌入面板"]',
         )!;
         await act(async () => {
-          discard.click();
+          close.click();
           await flush();
         });
-        expect(discard.disabled).toBe(true);
-        expect(discard.textContent).toBe("正在关闭…");
+        expect(close.disabled).toBe(true);
+        expect(client.embedDetach).toHaveBeenCalledWith({
+          embedId: oldHandle.embedId,
+          dirtyPolicy: "negotiate-close",
+          graceMs: 0,
+        });
         await act(async () => {
           root.render(
             createElement(EmbeddedSessionFrame, {
@@ -2269,7 +2437,7 @@ describe(
         expect(container.textContent).toContain("Session s-new");
         expect(container.textContent).not.toContain("Old child disconnected");
         expect(
-          container.querySelector('[data-testid="embed-dirty-confirm"]'),
+          container.querySelector('[data-testid="embed-close-error"]'),
         ).toBeNull();
         expect(container.querySelector("iframe")).toBeTruthy();
         expect(onCloseRequest).not.toHaveBeenCalled();
@@ -2748,24 +2916,517 @@ describe(
         expect(crashCard.textContent).toContain("重新打开");
         expect(crashCard.textContent).toContain("查看日志");
 
-        // Console tabs remain 100% responsive despite crashed child app
-        const storageTab = [...container.querySelectorAll('[role="tab"]')].find(
-          (el) => el.textContent.trim() === "Storage",
-        ) as HTMLElement;
+        // Console tabs & system settings navigation remain 100% responsive despite crashed child app
+        const menuTrigger = container.querySelector<HTMLButtonElement>(
+          '[data-testid="swarm-profile-trigger"]',
+        )!;
+        await act(async () => {
+          menuTrigger.click();
+          await flush();
+        });
+        const settingsItem = document.querySelector<HTMLElement>(
+          '[data-testid="menu-open-system-settings"]',
+        )!;
+        await act(async () => {
+          settingsItem.click();
+          await flush();
+        });
+
+        const storageTab = container.querySelector<HTMLButtonElement>(
+          '[data-testid="system-nav-storage"]',
+        )!;
         await act(async () => {
           storageTab.click();
           await flush();
         });
         expect(client.storage).toHaveBeenCalled();
 
-        const diagTab = [...container.querySelectorAll('[role="tab"]')].find(
-          (el) => el.textContent.trim() === "Diagnostics",
-        ) as HTMLElement;
+        const diagTab = container.querySelector<HTMLButtonElement>(
+          '[data-testid="system-nav-diagnostics"]',
+        )!;
         await act(async () => {
           diagTab.click();
           await flush();
         });
         expect(client.diagnostics).toHaveBeenCalled();
+      } finally {
+        await act(async () => {
+          root.unmount();
+          await flush();
+        });
+        container.remove();
+      }
+    });
+
+    it("handles fullscreen Escape, copy Web UI link feedback, external links, non-integer timeout, and error/bridge-notice/crash-signal paths", async () => {
+      vi.useFakeTimers();
+      const eventQueue = createEventQueue();
+      const onReady = vi.fn();
+      const onOpenExternal = vi.fn();
+      const onViewLogs = vi.fn();
+      const onCloseRequest = vi.fn();
+      const writeText = vi
+        .fn<(text: string) => Promise<void>>()
+        .mockResolvedValueOnce(undefined)
+        .mockResolvedValueOnce(undefined)
+        .mockRejectedValueOnce(new Error("clipboard denied"));
+      Object.defineProperty(navigator, "clipboard", {
+        configurable: true,
+        value: { writeText },
+      });
+
+      const container = document.createElement("div");
+      document.body.appendChild(container);
+      const root = createRoot(container);
+
+      try {
+        // 1. Target request without explicit title -> frameTitle uses request.target; Escape exits fullscreen; onReady & onOpenExternal fire
+        const handle1 = makeMcpHandle({
+          embedId: "emb_fs_1",
+          childSessionId: "s-fs",
+        });
+        const client1 = makeStandaloneEmbedClient({
+          embedOpen: vi.fn(() => Promise.resolve(handle1)),
+          embedEvents: vi.fn<ConsoleEmbedClientPort["embedEvents"]>(
+            (req, signal) => eventQueue.poll(req, signal),
+          ),
+          embedDetach: vi.fn(() => Promise.reject(new Error("detach hiccup"))),
+        });
+        await act(async () => {
+          root.render(
+            createElement(EmbeddedSessionFrame, {
+              key: "fs-case",
+              request: { kind: "target", target: "ipab://local/untitled" },
+              client: client1,
+              onReady,
+              onOpenExternal,
+              onCloseRequest,
+            }),
+          );
+          await flush();
+        });
+        expect(
+          container.querySelector(".embed-toolbar-title")?.textContent,
+        ).toBe("ipab://local/untitled");
+
+        const iframe1 = container.querySelector<HTMLIFrameElement>(
+          '[data-testid="embed-iframe"]',
+        )!;
+        const fakeChildWindow = { postMessage: vi.fn() };
+        Object.defineProperty(iframe1, "contentWindow", {
+          configurable: true,
+          value: fakeChildWindow,
+        });
+        await act(async () => {
+          iframe1.dispatchEvent(new Event("load"));
+          window.dispatchEvent(
+            new MessageEvent("message", {
+              source: fakeChildWindow as unknown as Window,
+              data: {
+                jsonrpc: "2.0",
+                id: 1,
+                method: "ui/initialize",
+                params: { protocolVersion: "2026-01-26" },
+              },
+            }),
+          );
+          await flush();
+        });
+        expect(onReady).toHaveBeenCalledTimes(1);
+
+        // Enter fullscreen and exit with Escape
+        const fsBtn = container.querySelector<HTMLButtonElement>(
+          '[aria-label="全屏展开"]',
+        )!;
+        await act(async () => {
+          fsBtn.click();
+          await flush();
+        });
+        expect(
+          container.querySelector('[data-testid="embedded-session-frame"]')
+            ?.className,
+        ).toContain("embed-frame-fullscreen");
+        await act(async () => {
+          window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+          await flush();
+        });
+        expect(
+          container.querySelector('[data-testid="embedded-session-frame"]')
+            ?.className,
+        ).not.toContain("embed-frame-fullscreen");
+
+        // External toolbar link invokes onOpenExternal
+        const toolbarExt = container.querySelector<HTMLAnchorElement>(
+          '[aria-label="独立窗口打开"]',
+        )!;
+        toolbarExt.addEventListener("click", (ev) => {
+          ev.preventDefault();
+        });
+        await act(async () => {
+          toolbarExt.click();
+          await flush();
+        });
+        expect(onOpenExternal).toHaveBeenCalledWith(handle1.webUrl);
+
+        // embed-revoked event transitions to EMBED_REVOKED error card
+        await act(async () => {
+          eventQueue.push("emb_fs_1", {
+            embedId: "emb_fs_1",
+            seq: 1,
+            snapshot: makeSnapshot({ sessionId: "s-fs", status: "active" }),
+            events: [
+              {
+                kind: "embed-revoked",
+                seq: 1,
+                reason: "Viewport revoked by host",
+              },
+            ],
+          });
+          await flush();
+        });
+        expect(
+          container.querySelector('[data-testid="embed-error-EMBED_REVOKED"]')
+            ?.textContent,
+        ).toContain("Viewport revoked by host");
+
+        // Closing attach handle swallows best-effort detach failure cleanly
+        await act(async () => {
+          container
+            .querySelector<HTMLButtonElement>('[aria-label="关闭嵌入面板"]')!
+            .click();
+          await flush();
+        });
+        expect(onCloseRequest).toHaveBeenCalledTimes(1);
+
+        // 2. Non-integer timeout (1.5 秒), degraded external link, and Copy Web UI link (copied -> rapid re-click -> timer reset -> clipboard error)
+        const handle2 = makeMcpHandle({
+          embedId: "emb_copy_2",
+          childSessionId: "s-copy",
+        });
+        const client2 = makeStandaloneEmbedClient({
+          embedOpen: vi.fn(() => Promise.resolve(handle2)),
+        });
+        await act(async () => {
+          root.render(
+            createElement(EmbeddedSessionFrame, {
+              key: "copy-case",
+              request: { kind: "session", sessionId: "s-copy" },
+              client: client2,
+              limits: { httpMountTimeoutMs: 1_500 },
+              onOpenExternal,
+            }),
+          );
+          await flush();
+        });
+        await act(async () => {
+          vi.advanceTimersByTime(1_550);
+          await flush();
+        });
+        const timeoutCard = container.querySelector(
+          '[data-testid="embed-degraded-mount-timeout"]',
+        )!;
+        expect(timeoutCard.textContent).toContain("1.5 秒");
+        const degradedExt = timeoutCard.querySelector<HTMLAnchorElement>("a")!;
+        degradedExt.addEventListener("click", (ev) => {
+          ev.preventDefault();
+        });
+        await act(async () => {
+          degradedExt.click();
+          await flush();
+        });
+        expect(onOpenExternal).toHaveBeenCalledWith(handle2.webUrl);
+
+        const copyBtn = [...timeoutCard.querySelectorAll("button")].find((b) =>
+          b.textContent.includes("复制链接"),
+        )!;
+        await act(async () => {
+          copyBtn.click();
+          await flush();
+        });
+        expect(copyBtn.textContent).toContain("已复制链接");
+        // Second click clears existing timer, then timer resets label
+        await act(async () => {
+          copyBtn.click();
+          await flush();
+        });
+        await act(async () => {
+          vi.advanceTimersByTime(2_300);
+          await flush();
+        });
+        expect(copyBtn.textContent).toContain("复制链接");
+        // Third click rejects clipboard -> graceful error state
+        await act(async () => {
+          copyBtn.click();
+          await flush();
+        });
+        expect(copyBtn.textContent).toContain("复制链接");
+
+        // 3. Error cards: EMBED_NO_UI with onViewLogs, plain string EMBED_QUOTA_EXCEEDED, unknown string fallback + close without handle
+        const onCloseNoHandle = vi.fn();
+        await act(async () => {
+          root.render(
+            createElement(EmbeddedSessionFrame, {
+              key: "err-no-ui",
+              request: { kind: "session", sessionId: "s-err-noui" },
+              client: makeStandaloneEmbedClient({
+                embedOpen: vi.fn(() =>
+                  Promise.reject(
+                    makeTaggedEmbedError("EMBED_NO_UI", "No UI for session"),
+                  ),
+                ),
+              }),
+              onViewLogs,
+              onCloseRequest: onCloseNoHandle,
+            }),
+          );
+          await flush();
+        });
+        const errNoUiCard = container.querySelector(
+          '[data-testid="embed-error-no-ui"]',
+        )!;
+        expect(errNoUiCard).toBeTruthy();
+        await act(async () => {
+          [...errNoUiCard.querySelectorAll("button")]
+            .find((b) => b.textContent.includes("查看日志"))!
+            .click();
+          await flush();
+        });
+        expect(onViewLogs).toHaveBeenCalledTimes(1);
+        await act(async () => {
+          container
+            .querySelector<HTMLButtonElement>('[aria-label="关闭嵌入面板"]')!
+            .click();
+          await flush();
+        });
+        expect(onCloseNoHandle).toHaveBeenCalledTimes(1);
+
+        await act(async () => {
+          root.render(
+            createElement(EmbeddedSessionFrame, {
+              key: "err-quota",
+              request: { kind: "session", sessionId: "s-err-quota" },
+              client: makeStandaloneEmbedClient({
+                embedOpen: vi.fn(() =>
+                  Promise.reject(
+                    new Error("EMBED_QUOTA_EXCEEDED: too many embeds"),
+                  ),
+                ),
+              }),
+            }),
+          );
+          await flush();
+        });
+        expect(
+          container.querySelector(
+            '[data-testid="embed-error-EMBED_QUOTA_EXCEEDED"]',
+          )?.textContent,
+        ).toContain("too many embeds");
+
+        await act(async () => {
+          root.render(
+            createElement(EmbeddedSessionFrame, {
+              key: "err-unknown",
+              request: { kind: "session", sessionId: "s-err-unknown" },
+              client: makeStandaloneEmbedClient({
+                embedOpen: vi.fn(() => Promise.reject(new Error(""))),
+              }),
+            }),
+          );
+          await flush();
+        });
+        expect(
+          container.querySelector(
+            '[data-testid="embed-error-EMBED_SESSION_UNAVAILABLE"]',
+          )?.textContent,
+        ).toContain("Error");
+
+        // 4. Bridge inline notice on EMBED_FORBIDDEN (dismissible) and silent on BRIDGE_EVENTS_ERROR
+        const handleNotice = makeMcpHandle({
+          embedId: "emb_notice",
+          childSessionId: "s-notice",
+        });
+        const embedEventsNotice = vi
+          .fn<ConsoleEmbedClientPort["embedEvents"]>()
+          .mockRejectedValueOnce(new Error("transient poll error"))
+          .mockRejectedValueOnce(
+            makeTaggedEmbedError("EMBED_FORBIDDEN", "Access revoked"),
+          );
+        await act(async () => {
+          root.render(
+            createElement(EmbeddedSessionFrame, {
+              key: "bridge-notice",
+              request: { kind: "session", sessionId: "s-notice" },
+              client: makeStandaloneEmbedClient({
+                embedOpen: vi.fn(() => Promise.resolve(handleNotice)),
+                embedEvents: embedEventsNotice,
+              }),
+            }),
+          );
+          await flush();
+        });
+        // First failure is BRIDGE_EVENTS_ERROR -> no inline notice
+        expect(container.querySelector(".embed-inline-notice")).toBeNull();
+        // Advance past retry backoff to hit EMBED_FORBIDDEN -> inline notice shown and dismissible
+        await act(async () => {
+          vi.advanceTimersByTime(1_200);
+          await flush();
+        });
+        const inlineNotice = container.querySelector(".embed-inline-notice")!;
+        expect(inlineNotice).toBeTruthy();
+        expect(inlineNotice.textContent).toContain("Access revoked");
+        await act(async () => {
+          inlineNotice
+            .querySelector<HTMLButtonElement>('[aria-label="关闭提示"]')!
+            .click();
+          await flush();
+        });
+        expect(container.querySelector(".embed-inline-notice")).toBeNull();
+
+        // 5. Crash reason with signal, no-ui degraded card onViewLogs, and in-flight keep-detached + kept-dirty-detached without reason
+        const handleSignal = makeMcpHandle({
+          embedId: "emb_sig",
+          childSessionId: "s-sig",
+          attachMode: "ephemeral_spawn",
+        });
+        let resolvePendingDetach!: (res: EmbedDetachResult) => void;
+        const pendingDetach = vi.fn(
+          () =>
+            new Promise<EmbedDetachResult>((resolve) => {
+              resolvePendingDetach = resolve;
+            }),
+        );
+        await act(async () => {
+          root.render(
+            createElement(EmbeddedSessionFrame, {
+              key: "sig-case",
+              request: { kind: "target", target: "ipab://local/sig" },
+              client: makeStandaloneEmbedClient({
+                embedOpen: vi.fn(() => Promise.resolve(handleSignal)),
+                embedDetach: pendingDetach,
+                embedEvents: vi.fn<ConsoleEmbedClientPort["embedEvents"]>(
+                  (req, signal) => eventQueue.poll(req, signal),
+                ),
+              }),
+              onViewLogs,
+              onCloseRequest: vi.fn(),
+            }),
+          );
+          await flush();
+        });
+        // Trigger in-flight keep-detached -> shows "正在分离…" and ignores duplicate click
+        const keepBtn = container.querySelector<HTMLButtonElement>(
+          '[data-testid="embed-keep-background-btn"]',
+        )!;
+        await act(async () => {
+          keepBtn.click();
+          await flush();
+        });
+        expect(keepBtn.textContent).toBe("正在分离…");
+        await act(async () => {
+          keepBtn.click();
+          await flush();
+        });
+        expect(pendingDetach).toHaveBeenCalledTimes(1);
+        await act(async () => {
+          resolvePendingDetach({
+            embedId: handleSignal.embedId,
+            childSessionId: handleSignal.childSessionId,
+            outcome: { kind: "kept-dirty-detached" },
+          });
+          await flush();
+        });
+        const detachedNotice = container.querySelector(
+          '[data-testid="embed-kept-detached-notice"]',
+        )!;
+        expect(detachedNotice).toBeTruthy();
+        expect(
+          detachedNotice.querySelector(".embed-detached-notice-reason"),
+        ).toBeNull();
+
+        // Child crash with signal + no-ui degraded onViewLogs
+        const handleCrashSig = makeMcpHandle({
+          embedId: "emb_crash_sig",
+          childSessionId: "s-crash-sig",
+        });
+        await act(async () => {
+          root.render(
+            createElement(EmbeddedSessionFrame, {
+              key: "crash-sig-case",
+              request: { kind: "session", sessionId: "s-crash-sig" },
+              client: makeStandaloneEmbedClient({
+                embedOpen: vi.fn(() => Promise.resolve(handleCrashSig)),
+                embedEvents: vi.fn<ConsoleEmbedClientPort["embedEvents"]>(
+                  (req, signal) => eventQueue.poll(req, signal),
+                ),
+              }),
+              onViewLogs,
+            }),
+          );
+          await flush();
+        });
+        await act(async () => {
+          eventQueue.push("emb_crash_sig", {
+            embedId: "emb_crash_sig",
+            seq: 1,
+            snapshot: makeSnapshot({
+              sessionId: "s-crash-sig",
+              status: "crashed",
+              reason: {
+                code: "app_exit_nonzero",
+                source: "app_exit",
+                observedAt: "2026-12-14T01:00:05.000Z",
+                signal: "SIGKILL",
+              },
+            }),
+            events: [{ kind: "session-state", seq: 1, status: "crashed" }],
+          });
+          await flush();
+        });
+        const crashSigCard = container.querySelector(
+          '[data-testid="embed-degraded-child-crashed"]',
+        )!;
+        expect(crashSigCard.textContent).toContain("信号: SIGKILL");
+        await act(async () => {
+          [...crashSigCard.querySelectorAll("button")]
+            .find((b) => b.textContent.includes("查看日志"))!
+            .click();
+          await flush();
+        });
+        expect(onViewLogs).toHaveBeenCalledTimes(2);
+
+        // no-ui degraded card with onViewLogs click
+        await act(async () => {
+          root.render(
+            createElement(EmbeddedSessionFrame, {
+              key: "no-ui-logs",
+              request: { kind: "session", sessionId: "s-noui-logs" },
+              client: makeStandaloneEmbedClient({
+                embedOpen: vi.fn(() =>
+                  Promise.resolve({
+                    embedId: "emb_noui_logs",
+                    childSessionId: "s-noui-logs",
+                    attachMode: "attach" as const,
+                    status: "active" as const,
+                    readOnly: false,
+                    uiKind: "none" as const,
+                  }),
+                ),
+              }),
+              onViewLogs,
+            }),
+          );
+          await flush();
+        });
+        const noUiDegraded = container.querySelector(
+          '[data-testid="embed-degraded-no-ui"]',
+        )!;
+        await act(async () => {
+          [...noUiDegraded.querySelectorAll("button")]
+            .find((b) => b.textContent.includes("查看日志"))!
+            .click();
+          await flush();
+        });
+        expect(onViewLogs).toHaveBeenCalledTimes(3);
       } finally {
         await act(async () => {
           root.unmount();

@@ -288,7 +288,7 @@ export type EmbedShellChildMessage =
       readonly reason: EmbedSessionStatusReason | null;
     };
 
-export type EmbedDetachDirtyPolicy = "keep-detached" | "save" | "discard";
+export type EmbedDetachDirtyPolicy = "negotiate-close" | "keep-detached";
 
 export interface EmbedDetachSpec {
   readonly embedId: string;
@@ -304,7 +304,7 @@ export type EmbedDetachOutcome =
   | { readonly kind: "detached" }
   | { readonly kind: "grace-scheduled"; readonly deadlineMs: number }
   | { readonly kind: "closed" }
-  | { readonly kind: "kept-dirty-detached" };
+  | { readonly kind: "kept-dirty-detached"; readonly reason?: string };
 
 export interface EmbedDetachResult {
   readonly embedId: string;
@@ -667,13 +667,33 @@ export function resolveEmbedLimitsConfig(
   };
 }
 
+function assertEmbedDetachDirtyPolicy(
+  value: EmbedDetachDirtyPolicy | undefined,
+): EmbedDetachDirtyPolicy {
+  if (value === undefined) {
+    return "negotiate-close";
+  }
+  const candidate: unknown = value;
+  if (candidate === "negotiate-close" || candidate === "keep-detached") {
+    return candidate;
+  }
+  if (candidate === "save" || candidate === "discard") {
+    throw new RangeError(
+      `dirtyPolicy "${candidate}" is no longer supported; use "negotiate-close" to let the child app handle shutdown or "keep-detached" to keep it running in the background.`,
+    );
+  }
+  throw new RangeError(
+    `dirtyPolicy must be "negotiate-close" or "keep-detached" (received ${String(candidate)}).`,
+  );
+}
+
 export function resolveEmbedDetachRequest(
   request: EmbedDetachRequest,
   limits: EmbedLimitsConfig = DEFAULT_EMBED_LIMITS_CONFIG,
 ): EmbedDetachSpec {
   return {
     embedId: assertNonEmptyString(request.embedId, "embedId"),
-    dirtyPolicy: request.dirtyPolicy ?? "keep-detached",
+    dirtyPolicy: assertEmbedDetachDirtyPolicy(request.dirtyPolicy),
     graceMs: assertNonNegativeFinite(
       request.graceMs ?? limits.ephemeralCleanupGraceMs,
       "graceMs",

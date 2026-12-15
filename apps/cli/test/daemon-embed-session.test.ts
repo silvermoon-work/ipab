@@ -239,6 +239,14 @@ interface MockChannelAppOptions {
   readonly tools?: readonly MockToolDef[];
   readonly extraResources?: Readonly<Record<string, string>>;
   readonly lifecycle?: { readonly kind: "open-v1" };
+  readonly onShutdownRequest?: (params: {
+    readonly requestId: string;
+    readonly reason: string;
+  }) => Promise<{
+    readonly decision: "accepted" | "rejected" | "unhandled";
+    readonly reason?: string;
+    readonly code?: string;
+  } | null>;
   readonly onToolCall?: (
     name: string,
     args: Record<string, unknown>,
@@ -428,6 +436,52 @@ async function createMockChannelApp(
       ...(opts.lifecycle ? { metadata: { lifecycle: opts.lifecycle } } : {}),
     }),
     exited,
+    supportsShutdownNegotiation: true,
+    requestShutdown: async (params) => {
+      if (opts.onShutdownRequest) {
+        const custom = await opts.onShutdownRequest({
+          requestId: params.requestId,
+          reason: params.reason,
+        });
+        if (!custom) return null;
+        if (custom.decision === "accepted") {
+          queueMicrotask(() => {
+            void pair.serverSide.close("shutdown_negotiation");
+            resolveExit({
+              code: 0,
+              signal: null,
+              exitCode: 0,
+              cancelled: false,
+              outputCid: null,
+            });
+          });
+        }
+        return {
+          version: 1,
+          kind: "lifecycle.shutdown.response",
+          requestId: params.requestId,
+          decision: custom.decision,
+          ...(custom.reason !== undefined ? { reason: custom.reason } : {}),
+          ...(custom.code !== undefined ? { code: custom.code } : {}),
+        };
+      }
+      queueMicrotask(() => {
+        void pair.serverSide.close("shutdown_negotiation");
+        resolveExit({
+          code: 0,
+          signal: null,
+          exitCode: 0,
+          cancelled: false,
+          outputCid: null,
+        });
+      });
+      return {
+        version: 1,
+        kind: "lifecycle.shutdown.response",
+        requestId: params.requestId,
+        decision: "accepted",
+      };
+    },
     close: async () => {
       await pair.serverSide.close("closed");
       resolveExit({
@@ -700,19 +754,39 @@ describe("daemon-embed-session (TC-E01..TC-E15)", () => {
       resolveEmbedDetachRequest({ embedId: "emb_01" }, customLimits),
     ).toEqual({
       embedId: "emb_01",
-      dirtyPolicy: "keep-detached",
+      dirtyPolicy: "negotiate-close",
       graceMs: 2500,
     });
     expect(
       resolveEmbedDetachRequest(
-        { embedId: "emb_01", dirtyPolicy: "save", graceMs: 0 },
+        { embedId: "emb_01", dirtyPolicy: "keep-detached", graceMs: 0 },
         customLimits,
       ),
     ).toEqual({
       embedId: "emb_01",
-      dirtyPolicy: "save",
+      dirtyPolicy: "keep-detached",
       graceMs: 0,
     });
+    expect(() =>
+      resolveEmbedDetachRequest(
+        {
+          embedId: "emb_01",
+          dirtyPolicy: "save" as unknown as "negotiate-close",
+          graceMs: 0,
+        },
+        customLimits,
+      ),
+    ).toThrow(/no longer supported/);
+    expect(() =>
+      resolveEmbedDetachRequest(
+        {
+          embedId: "emb_01",
+          dirtyPolicy: "discard" as unknown as "negotiate-close",
+          graceMs: 0,
+        },
+        customLimits,
+      ),
+    ).toThrow(/no longer supported/);
     expect(
       resolveEmbedEventsRequest({ embedId: "emb_01" }, customLimits),
     ).toEqual({
@@ -1029,7 +1103,9 @@ describe("daemon-embed-session (TC-E01..TC-E15)", () => {
       isProcessAlive: () => true,
       startManagedApp: (prepared) => mocksByApp.get(prepared.appCid)!.managed,
     });
-    cleanups.push(() => registry.shutdown());
+    cleanups.push(async () => {
+      await registry.shutdown();
+    });
 
     const browserHost = createDaemonBrowserHostHandler(registry, {
       getPort: () => daemonPort,
@@ -1212,7 +1288,9 @@ describe("daemon-embed-session (TC-E01..TC-E15)", () => {
       isProcessAlive: () => true,
       startManagedApp: () => prebuilt[mockIdx++]!,
     });
-    cleanups.push(() => registry.shutdown());
+    cleanups.push(async () => {
+      await registry.shutdown();
+    });
 
     const consoleSession = (await registry.execSession({ app: consoleCid }))
       .session;
@@ -1438,7 +1516,9 @@ describe("daemon-embed-session (TC-E01..TC-E15)", () => {
           : headlessSpawnMock.managed;
       },
     });
-    cleanups.push(() => registry.shutdown());
+    cleanups.push(async () => {
+      await registry.shutdown();
+    });
 
     const consoleSession = (await registry.execSession({ app: consoleCid }))
       .session;
@@ -1549,7 +1629,9 @@ describe("daemon-embed-session (TC-E01..TC-E15)", () => {
       startManagedApp: (prepared) =>
         prepared.appCid === consoleCid ? consoleMock.managed : extMock.managed,
     });
-    cleanups.push(() => registry.shutdown());
+    cleanups.push(async () => {
+      await registry.shutdown();
+    });
 
     const consoleSession = (await registry.execSession({ app: consoleCid }))
       .session;
@@ -1661,7 +1743,9 @@ describe("daemon-embed-session (TC-E01..TC-E15)", () => {
       startManagedApp: (prepared) =>
         prepared.appCid === consoleCid ? consoleMock.managed : noteMock.managed,
     });
-    cleanups.push(() => registry.shutdown());
+    cleanups.push(async () => {
+      await registry.shutdown();
+    });
 
     const consoleSession = (await registry.execSession({ app: consoleCid }))
       .session;
@@ -1784,7 +1868,9 @@ describe("daemon-embed-session (TC-E01..TC-E15)", () => {
       },
       startManagedApp: () => queue[idx++]!,
     });
-    cleanups.push(() => registry.shutdown());
+    cleanups.push(async () => {
+      await registry.shutdown();
+    });
 
     const pClose = (await registry.execSession({ app: consoleCid })).session;
     const pCrash = (await registry.execSession({ app: consoleCid })).session;
@@ -1898,7 +1984,9 @@ describe("daemon-embed-session (TC-E01..TC-E15)", () => {
       },
       startManagedApp: () => mocks[idx++]!,
     });
-    cleanups.push(() => registry.shutdown());
+    cleanups.push(async () => {
+      await registry.shutdown();
+    });
 
     const parentA = (await registry.execSession({ app: consoleCid })).session;
     const parentB = (await registry.execSession({ app: consoleCid })).session;
@@ -2046,7 +2134,9 @@ describe("daemon-embed-session (TC-E01..TC-E15)", () => {
       },
       startManagedApp: () => queue[idx++]!,
     });
-    cleanups.push(() => registry.shutdown());
+    cleanups.push(async () => {
+      await registry.shutdown();
+    });
 
     const consoleSession = (await registry.execSession({ app: consoleCid }))
       .session;
@@ -2063,7 +2153,7 @@ describe("daemon-embed-session (TC-E01..TC-E15)", () => {
       });
     };
 
-    // 1. Default keep-detached on dirty Open child
+    // 1. Explicit keep-detached promotes ephemeral child to managed + detached without closing
     const h1 = await registry.embedManager.openEmbed(
       consoleSession.sessionId,
       { kind: "target", target: "ipab://local/dirty-1" },
@@ -2072,7 +2162,7 @@ describe("daemon-embed-session (TC-E01..TC-E15)", () => {
     markDirty(h1.childSessionId);
     const res1 = await registry.embedManager.detachEmbed(
       consoleSession.sessionId,
-      { embedId: h1.embedId, graceMs: 0 },
+      { embedId: h1.embedId, dirtyPolicy: "keep-detached", graceMs: 0 },
     );
     expect(res1.outcome).toEqual({ kind: "kept-dirty-detached" });
     expect(registry.snapshotSession(h1.childSessionId)!.status).toBe(
@@ -2082,7 +2172,7 @@ describe("daemon-embed-session (TC-E01..TC-E15)", () => {
       registry.getEmbedSessionRecord(h1.childSessionId)!.ephemeralLifecycle,
     ).toEqual({ kind: "managed" });
 
-    // 2. dirtyPolicy: "save" calls save tool then closes with { kind: "closed" } (NO confirmedCid)
+    // 2. Default dirtyPolicy ("negotiate-close") negotiates shutdown without Daemon calling save tool
     const h2 = await registry.embedManager.openEmbed(
       consoleSession.sessionId,
       { kind: "target", target: "ipab://local/dirty-2" },
@@ -2091,40 +2181,51 @@ describe("daemon-embed-session (TC-E01..TC-E15)", () => {
     markDirty(h2.childSessionId);
     const res2 = await registry.embedManager.detachEmbed(
       consoleSession.sessionId,
-      { embedId: h2.embedId, dirtyPolicy: "save", graceMs: 0 },
+      { embedId: h2.embedId, graceMs: 0 },
     );
     expect(res2.outcome).toEqual({ kind: "closed" });
     expect("confirmedCid" in res2.outcome).toBe(false);
-    expect(saveInvocations).toBe(1);
+    expect(saveInvocations).toBe(0);
     expect(registry.snapshotSession(h2.childSessionId)!.status).toBe(
       "finished",
     );
+    expect(registry.snapshotSession(h2.childSessionId)!.reason?.code).toBe(
+      "embed_parent_cleanup",
+    );
 
-    // 3. dirtyPolicy: "discard" skips save and closes
+    // 3. Legacy dirtyPolicy "save" and "discard" are rejected with VALIDATION_ERROR
     const h3 = await registry.embedManager.openEmbed(
       consoleSession.sessionId,
       { kind: "target", target: "ipab://local/dirty-3" },
       { kind: "privileged-console" },
     );
-    markDirty(h3.childSessionId);
+    await expect(
+      registry.embedManager.detachEmbed(consoleSession.sessionId, {
+        embedId: h3.embedId,
+        dirtyPolicy: "save" as unknown as "negotiate-close",
+        graceMs: 0,
+      }),
+    ).rejects.toMatchObject({ code: "VALIDATION_ERROR" });
+    await expect(
+      registry.embedManager.detachEmbed(consoleSession.sessionId, {
+        embedId: h3.embedId,
+        dirtyPolicy: "discard" as unknown as "negotiate-close",
+        graceMs: 0,
+      }),
+    ).rejects.toMatchObject({ code: "VALIDATION_ERROR" });
     const res3 = await registry.embedManager.detachEmbed(
       consoleSession.sessionId,
-      { embedId: h3.embedId, dirtyPolicy: "discard", graceMs: 0 },
+      { embedId: h3.embedId, dirtyPolicy: "negotiate-close", graceMs: 0 },
     );
     expect(res3.outcome).toEqual({ kind: "closed" });
-    expect("confirmedCid" in res3.outcome).toBe(false);
-    expect(saveInvocations).toBe(1);
-    expect(registry.snapshotSession(h3.childSessionId)!.reason?.code).toBe(
-      "embed_parent_cleanup",
-    );
+    expect(saveInvocations).toBe(0);
 
-    // 4. Non-Open session (supportsOpenSave === false) ignores keep-detached and closes cleanly
+    // 4. Non-Open session (supportsOpenSave === false) negotiates close cleanly under default policy
     const h4 = await registry.embedManager.openEmbed(
       consoleSession.sessionId,
       { kind: "target", target: "ipab://local/non-open-4" },
       { kind: "privileged-console" },
     );
-    // Simulate a non-Open ephemeral session (supportsOpenSave = false)
     const nonOpenInternal = (
       registry as unknown as {
         sessions: Map<string, { supportsOpenSave: boolean; dirty: boolean }>;
@@ -2196,7 +2297,9 @@ describe("daemon-embed-session (TC-E01..TC-E15)", () => {
       },
       startManagedApp: () => mocks[idx++]!,
     });
-    cleanups.push(() => registry.shutdown());
+    cleanups.push(async () => {
+      await registry.shutdown();
+    });
 
     const containerSession = (await registry.execSession({ app: containerCid }))
       .session;
@@ -2347,7 +2450,9 @@ describe("daemon-embed-session (TC-E01..TC-E15)", () => {
       },
       startManagedApp: () => queue[idx++]!,
     });
-    cleanups.push(() => registry.shutdown());
+    cleanups.push(async () => {
+      await registry.shutdown();
+    });
 
     const parentA = (await registry.execSession({ app: consoleCid })).session;
     const parentB = (await registry.execSession({ app: consoleCid })).session;
@@ -2436,7 +2541,9 @@ describe("daemon-embed-session (TC-E01..TC-E15)", () => {
       },
       startManagedApp: () => queue.shift()!,
     });
-    cleanups.push(() => registry.shutdown());
+    cleanups.push(async () => {
+      await registry.shutdown();
+    });
     const parent = (await registry.execSession({ app: consoleCid })).session;
     const child = (await registry.execSession({ app: appCid })).session;
     const manager = registry.embedManager;
@@ -2614,7 +2721,9 @@ describe("daemon-embed-session (TC-E01..TC-E15)", () => {
         },
         startManagedApp: () => mocks[idx++]!,
       });
-      cleanups.push(() => reg.shutdown());
+      cleanups.push(async () => {
+        await reg.shutdown();
+      });
       return reg;
     };
 
@@ -2758,7 +2867,9 @@ describe("daemon-embed-session (TC-E01..TC-E15)", () => {
       },
       startManagedApp: () => mocksA[idxA++]!,
     });
-    cleanups.push(() => regA.shutdown());
+    cleanups.push(async () => {
+      await regA.shutdown();
+    });
 
     const parentA = (await regA.execSession({ app: consoleCid })).session;
     const s1 = (await regA.execSession({ app: appCid })).session;
@@ -2850,7 +2961,9 @@ describe("daemon-embed-session (TC-E01..TC-E15)", () => {
       },
       startManagedApp: () => mocksB[idxB++]!,
     });
-    cleanups.push(() => regB.shutdown());
+    cleanups.push(async () => {
+      await regB.shutdown();
+    });
 
     const parentB = (await regB.execSession({ app: consoleCid })).session;
     await regB.embedManager.openEmbed(
@@ -2907,7 +3020,9 @@ describe("daemon-embed-session (TC-E01..TC-E15)", () => {
       startManagedApp: (prepared) =>
         prepared.appCid === consoleCid ? consoleMock.managed : noteMock.managed,
     });
-    cleanups.push(() => registry.shutdown());
+    cleanups.push(async () => {
+      await registry.shutdown();
+    });
 
     const consoleSession = (await registry.execSession({ app: consoleCid }))
       .session;
@@ -3111,7 +3226,9 @@ describe("daemon-embed-session (TC-E01..TC-E15)", () => {
       startManagedApp: (prepared) =>
         prepared.appCid === consoleCid ? consoleMock.managed : noteMock.managed,
     });
-    cleanups.push(() => registry.shutdown());
+    cleanups.push(async () => {
+      await registry.shutdown();
+    });
 
     const parent = (await registry.execSession({ app: consoleCid })).session;
     const child = (
@@ -3193,7 +3310,9 @@ describe("daemon-embed-session (TC-E01..TC-E15)", () => {
       startManagedApp: (prepared) =>
         prepared.appCid === consoleCid ? consoleMock.managed : noteMock.managed,
     });
-    cleanups.push(() => registry.shutdown());
+    cleanups.push(async () => {
+      await registry.shutdown();
+    });
 
     const parent = (await registry.execSession({ app: consoleCid })).session;
     const child = (
@@ -3271,7 +3390,9 @@ describe("daemon-embed-session (TC-E01..TC-E15)", () => {
         return noteMocks[noteIdx++]!.managed;
       },
     });
-    cleanups.push(() => registry.shutdown());
+    cleanups.push(async () => {
+      await registry.shutdown();
+    });
 
     const parent = (await registry.execSession({ app: consoleCid })).session;
 
@@ -3382,58 +3503,41 @@ describe("daemon-embed-session (TC-E01..TC-E15)", () => {
     expect(registry.snapshotSession(hC.childSessionId)?.status).toBe("active");
   });
 
-  it("Issue #3: dirtyPolicy save preserves edits and promotes to managed when save fails or no save tool exists", async () => {
-    const dir = await createWorkDir("issue3-save-fail");
-    const consoleCid = await fakeCid("issue3-console");
-    const failSaveCid = await fakeCid("issue3-fail-save");
-    const noSaveCid = await fakeCid("issue3-no-save");
+  it("TC-19 & TC-15: embed_parent_cleanup promotes ephemeral child on rejected/timed_out without calling save or SIGKILL, and defers teardown until accepted", async () => {
+    const dir = await createWorkDir("tc19-embed-negotiate");
+    const consoleCid = await fakeCid("tc19-console");
+    const rejectCid = await fakeCid("tc19-reject-app");
+    const timeoutCid = await fakeCid("tc19-timeout-app");
+    const inputCid = await fakeCid("tc19-input");
     const consoleMock = await createMockChannelApp();
-    const failSaveAppA = await createMockChannelApp({
+    const rejectKillSpy = vi.fn().mockResolvedValue(undefined);
+    const timeoutKillSpy = vi.fn().mockResolvedValue(undefined);
+    let rejectClose = true;
+    const rejectApp = await createMockChannelApp({
       lifecycle: { kind: "open-v1" },
-      onToolCall: (name) => {
-        if (name === "save" || name === "open_save") {
-          return {
-            isError: true,
-            content: [{ type: "text", text: "disk full while saving" }],
-          };
+      onShutdownRequest: ({ reason }) => {
+        if (rejectClose) {
+          return Promise.resolve({
+            decision: "rejected",
+            code: "DRAFT_SAVE_FAILED",
+            reason: `rejected (${reason}): disk full`,
+          });
         }
-        return { content: [{ type: "text", text: `ok:${name}` }] };
+        return Promise.resolve({ decision: "accepted" });
       },
     });
-    const noSaveAppB = await createMockChannelApp({
+    rejectApp.managed.kill = rejectKillSpy;
+    const timeoutApp = await createMockChannelApp({
       lifecycle: { kind: "open-v1" },
-      tools: [
-        {
-          name: "note_get",
-          description: "Read note",
-          annotations: { readOnlyHint: true },
-          uiResourceUri: "ui://app/main",
-        },
-        {
-          name: "close",
-          description: "Close app",
-          annotations: { readOnlyHint: false },
-        },
-      ],
+      onShutdownRequest: () => new Promise(() => {}),
     });
-    const failSaveAppC = await createMockChannelApp({
-      lifecycle: { kind: "open-v1" },
-      onToolCall: (name) => {
-        if (name === "save" || name === "open_save") {
-          return {
-            isError: true,
-            content: [{ type: "text", text: "disk full while saving" }],
-          };
-        }
-        return { content: [{ type: "text", text: `ok:${name}` }] };
-      },
-    });
-    const failSaveQueue = [failSaveAppA, failSaveAppC];
-    let failIdx = 0;
+    timeoutApp.managed.kill = timeoutKillSpy;
 
     let runSeq = 0;
     const registry = new SessionRegistry({
       stateDir: dir,
+      shutdownNegotiationTimeoutMs: 120,
+      graceMs: 120,
       getDaemonPort: () => 45183,
       getBuiltinConsoleCid: () => consoleCid,
       isProcessAlive: () => true,
@@ -3443,7 +3547,7 @@ describe("daemon-embed-session (TC-E01..TC-E15)", () => {
             makePreparedRun({
               runId: `run-${String(++runSeq)}`,
               origin: params.origin,
-              appCid: params.appCid ?? failSaveCid,
+              appCid: params.appCid ?? rejectCid,
               dir,
             }),
           ),
@@ -3453,22 +3557,23 @@ describe("daemon-embed-session (TC-E01..TC-E15)", () => {
       },
       startManagedApp: (prepared) => {
         if (prepared.appCid === consoleCid) return consoleMock.managed;
-        if (prepared.appCid === noSaveCid) return noSaveAppB.managed;
-        return failSaveQueue[failIdx++]!.managed;
+        if (prepared.appCid === rejectCid) return rejectApp.managed;
+        return timeoutApp.managed;
       },
     });
-    cleanups.push(() => registry.shutdown());
+    cleanups.push(async () => {
+      await registry.shutdown({ force: true });
+    });
 
     const parent = (await registry.execSession({ app: consoleCid })).session;
-    const inputCid = await fakeCid("issue3-input");
 
-    // Case A: save returns isError=true with graceMs=0 -> throws EMBED_SAVE_FAILED & keeps dirty session detached+managed
+    // TC-15: When embedded child rejects direct user_close, its embed attachment stays 100% intact!
     const hA = await registry.embedManager.openEmbed(
       parent.sessionId,
       {
         kind: "target",
-        target: "ipab://local/dirty-a",
-        appCid: failSaveCid,
+        target: "ipab://local/reject-a",
+        appCid: rejectCid,
         newSession: true,
       },
       { kind: "privileged-console" },
@@ -3484,19 +3589,24 @@ describe("daemon-embed-session (TC-E01..TC-E15)", () => {
         changedFromInput: true,
       },
     );
-    let errA: unknown = null;
-    try {
-      await registry.embedManager.detachEmbed(parent.sessionId, {
-        embedId: hA.embedId,
-        graceMs: 0,
-        dirtyPolicy: "save",
-      });
-    } catch (cause) {
-      errA = cause;
-    }
-    expect(errA).toBeInstanceOf(HostError);
-    expect((errA as HostError).code).toBe("EMBED_SAVE_FAILED");
-    expect((errA as HostError).message).toContain("disk full while saving");
+    const directRejected = await registry.requestGracefulShutdown(
+      hA.childSessionId,
+      { reason: "user_close" },
+    );
+    expect(directRejected.negotiation.outcome).toBe("rejected");
+    expect(registry.embedManager.getAttachment(hA.embedId)).toBeDefined();
+    expect(registry.snapshotSession(hA.childSessionId)?.status).toBe("active");
+
+    // TC-19 Case A: Detach ephemeral child that rejects embed_parent_cleanup -> managed + detached, zero save/SIGKILL
+    const resA = await registry.embedManager.detachEmbed(parent.sessionId, {
+      embedId: hA.embedId,
+      graceMs: 0,
+      dirtyPolicy: "negotiate-close",
+    });
+    expect(resA.outcome).toEqual({
+      kind: "kept-dirty-detached",
+      reason: "rejected (embed_parent_cleanup): disk full",
+    });
     expect(registry.snapshotSession(hA.childSessionId)?.status).toBe(
       "detached",
     );
@@ -3504,43 +3614,28 @@ describe("daemon-embed-session (TC-E01..TC-E15)", () => {
       registry.getEmbedSessionRecord(hA.childSessionId)?.ephemeralLifecycle
         .kind,
     ).toBe("managed");
-    expect(failSaveAppA.receivedToolCalls).not.toContain("close");
+    expect(rejectApp.receivedToolCalls).not.toContain("save");
+    expect(rejectApp.receivedToolCalls).not.toContain("open_save");
+    expect(rejectKillSpy).not.toHaveBeenCalled();
+    rejectClose = false;
 
-    // Case B: no save tool available -> throws EMBED_SAVE_FAILED & preserves dirty session as managed+detached
+    // TC-19 Case B: Ephemeral child times out during embed_parent_cleanup -> managed + detached, zero SIGKILL
     const hB = await registry.embedManager.openEmbed(
       parent.sessionId,
       {
         kind: "target",
-        target: "ipab://local/dirty-b",
-        appCid: noSaveCid,
+        target: "ipab://local/timeout-b",
+        appCid: timeoutCid,
         newSession: true,
       },
       { kind: "privileged-console" },
     );
-    registry.reportOpenSessionMetadata(
-      registry.snapshotSession(hB.childSessionId)!.runId!,
-      {
-        sequence: 1,
-        revision: 1,
-        status: "open",
-        inputCid,
-        dirty: true,
-        changedFromInput: true,
-      },
-    );
-    let errB: unknown = null;
-    try {
-      await registry.embedManager.detachEmbed(parent.sessionId, {
-        embedId: hB.embedId,
-        graceMs: 0,
-        dirtyPolicy: "save",
-      });
-    } catch (cause) {
-      errB = cause;
-    }
-    expect(errB).toBeInstanceOf(HostError);
-    expect((errB as HostError).code).toBe("EMBED_SAVE_FAILED");
-    expect((errB as HostError).message).toContain("no save tool available");
+    const resB = await registry.embedManager.detachEmbed(parent.sessionId, {
+      embedId: hB.embedId,
+      graceMs: 0,
+      dirtyPolicy: "negotiate-close",
+    });
+    expect(resB.outcome.kind).toBe("kept-dirty-detached");
     expect(registry.snapshotSession(hB.childSessionId)?.status).toBe(
       "detached",
     );
@@ -3548,45 +3643,7 @@ describe("daemon-embed-session (TC-E01..TC-E15)", () => {
       registry.getEmbedSessionRecord(hB.childSessionId)?.ephemeralLifecycle
         .kind,
     ).toBe("managed");
-    expect(noSaveAppB.receivedToolCalls).not.toContain("close");
-
-    // Case C: save fails inside grace timer callback -> promotes to managed & never closes
-    const hC = await registry.embedManager.openEmbed(
-      parent.sessionId,
-      {
-        kind: "target",
-        target: "ipab://local/dirty-c",
-        appCid: failSaveCid,
-        newSession: true,
-      },
-      { kind: "privileged-console" },
-    );
-    registry.reportOpenSessionMetadata(
-      registry.snapshotSession(hC.childSessionId)!.runId!,
-      {
-        sequence: 1,
-        revision: 1,
-        status: "open",
-        inputCid,
-        dirty: true,
-        changedFromInput: true,
-      },
-    );
-    const resC = await registry.embedManager.detachEmbed(parent.sessionId, {
-      embedId: hC.embedId,
-      graceMs: 40,
-      dirtyPolicy: "save",
-    });
-    expect(resC.outcome.kind).toBe("grace-scheduled");
-    await new Promise((r) => setTimeout(r, 140));
-    expect(registry.snapshotSession(hC.childSessionId)?.status).toBe(
-      "detached",
-    );
-    expect(
-      registry.getEmbedSessionRecord(hC.childSessionId)?.ephemeralLifecycle
-        .kind,
-    ).toBe("managed");
-    expect(failSaveAppC.receivedToolCalls).not.toContain("close");
+    expect(timeoutKillSpy).not.toHaveBeenCalled();
   });
 
   it("Issue #4: closeSessionVerified revokes child embeds, cascade-detaches parent embeds, resets assets, and emits finished state", async () => {
@@ -3625,7 +3682,9 @@ describe("daemon-embed-session (TC-E01..TC-E15)", () => {
         return noteMocks[noteIdx++]!.managed;
       },
     });
-    cleanups.push(() => registry.shutdown());
+    cleanups.push(async () => {
+      await registry.shutdown();
+    });
 
     const parent = (await registry.execSession({ app: consoleCid })).session;
     const child = (
@@ -3652,13 +3711,19 @@ describe("daemon-embed-session (TC-E01..TC-E15)", () => {
 
     const discardRes = await registry.closeSessionVerified({
       sessionId: child.sessionId,
-      action: "discard",
+      action: "close",
     });
     unsubChild();
     expect(discardRes.status).toBe("completed");
     expect(registry.embedManager.getAttachment(hChild.embedId)).toBeUndefined();
     const pollRes = await pollBeforeDiscard;
-    expect(pollRes.events.some((ev) => ev.kind === "embed-revoked")).toBe(true);
+    // Deferred teardown (TC-15): the initial closing state event arrives while the embed is
+    // still attached during negotiation, and revocation occurs strictly after acceptance.
+    expect(
+      pollRes.events.some(
+        (ev) => ev.kind === "embed-revoked" || ev.kind === "session-state",
+      ),
+    ).toBe(true);
     expect(childStatuses).toContain("closing");
     expect(childStatuses[childStatuses.length - 1]).toBe("finished");
 
@@ -3738,7 +3803,9 @@ describe("daemon-embed-session (TC-E01..TC-E15)", () => {
         return childMockA.managed;
       },
     });
-    cleanups.push(() => registry.shutdown());
+    cleanups.push(async () => {
+      await registry.shutdown();
+    });
 
     // Case A: Parent closes while ephemeral child spawn is in flight -> rejects & cleans up orphan child
     const parentA = (await registry.execSession({ app: consoleCid })).session;
@@ -3813,7 +3880,9 @@ describe("daemon-embed-session (TC-E01..TC-E15)", () => {
         return quotaChildMocks[quotaIdx++]!.managed;
       },
     });
-    cleanups.push(() => registry2.shutdown());
+    cleanups.push(async () => {
+      await registry2.shutdown();
+    });
 
     const parentB = (await registry2.execSession({ app: consoleCid })).session;
     const p1 = registry2.embedManager.openEmbed(

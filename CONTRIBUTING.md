@@ -17,24 +17,28 @@ pnpm check
 
 ### CLI rc.24 与 SDK RC 候选
 
-本轮候选冻结自 main 提交 `4cb2353817681503b79f3eb54c4e8f566ed071c1`，
-在 `release/rc24` 分支准备以下六包；此处不是已发布记录：
+本轮候选在 `release/rc24` 分支整合 main 提交
+`049ef5d7`，准备以下七包；此处不是已发布记录，准确候选 SHA 尚待验证与授权：
 
 - `@ipab/app-sdk`：`0.1.0-rc.1`。
 - `@ipab/bundle`、`@ipab/bundle-builder`：`0.1.0-rc.14`。
 - `@ipab/mcp-apps-sdk`：`0.1.0-rc.3`。
 - `@ipab/open-sdk`：`0.1.0-rc.6`。
+- `@ipab/web-app-sdk`：`0.1.0-rc.2`。
 - `@ipab/cli`：`0.1.0-rc.24`。
 
 本轮包含卡片预览、嵌入 App Session、模型上下文单气泡 Markdown，以及查询上下文的
-权威 sessionId／revision。协商退出 Session 的后续 change 不纳入本轮，
-留至下一版 CLI RC。Store、Web App SDK、Hub Protocol 与 Hub 复用已发布版本。
+权威 sessionId／revision。经确认，协商退出 Session 同时纳入本轮，
+覆盖 App SDK 协议、MCP/Open/Web App SDK 的协商处理，以及 CLI/Console 的
+关闭与显式强制终止入口；不再延期至下一版 CLI RC。
+Store、Hub Protocol 与 Hub 复用已发布版本。
 
 候选后续经确认纳入 main `a2d49d96a68c28a0932b1a23fbbe474770986913`
 中的 Console 顶栏、Sessions 与系统设置改版。发布前补齐新增功能的行为回归，
 保持原有四项 90% 覆盖率门槛；完整 Release validation 通过前不将候选推至 main。
 
-发布顺序为 App SDK、Bundle → Builder、MCP Apps SDK → Open SDK、CLI。
+发布顺序为 App SDK、Bundle → Builder、MCP Apps SDK、Web App SDK → Open
+SDK、CLI。
 旧 CLI 无法完整承载上述新能力，旧 Bundle 解析器也会拒绝新增的 `preview` 字段；
 消费者应配套升级。准确发布提交仍须通过日常 CI 和完整 Release validation，
 逐包核对 registry 与依赖资格，并取得准确版本和提交的发布授权后，才可推送发布标签。

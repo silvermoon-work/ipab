@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { tmpdir } from "node:os";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { SessionRegistry } from "../src/daemon-session-registry.js";
 import type { RunRecord } from "../src/state.js";
@@ -454,10 +454,10 @@ describe(
 );
 
 describe(
-  "TC-23: session_close with save publishes the result",
+  "TC-23: session_close negotiates graceful shutdown and publishes the result",
   { tags: ["unit"] },
   () => {
-    it("runs the downstream finish tool, publishes to publishTarget and reaches finished", async () => {
+    it("negotiates graceful shutdown, publishes to publishTarget and reaches finished", async () => {
       const app = editableApp();
       const { client, runHost } = await boot({
         app,
@@ -469,19 +469,16 @@ describe(
         name: "session_close",
         arguments: {
           sessionId: opened.sessionId,
-          save: true,
           publishTarget: "ipab://local/notes/session-output",
         },
       });
       expect(closed.isError, textOf(closed)).toBeFalsy();
       const body = closed.structuredContent as {
         status?: string;
-        saved?: boolean;
         outputCid?: string | null;
         published?: { target?: string };
       };
       expect(body.status).toBe("finished");
-      expect(body.saved).toBe(true);
       expect(body.outputCid).toBe(FAKE_BUNDLE_CID);
       expect(body.published?.target).toBe("ipab://local/notes/session-output");
       expect(runHost.published).toHaveLength(1);
@@ -492,76 +489,84 @@ describe(
       ).toHaveLength(0);
     });
 
-    it("waits for natural exit after downstream finish without terminating the child", async () => {
-      let managedHandle: ControllableManagedApp | undefined;
-      const app = editableApp().addTool({
-        name: "finish",
-        inputSchema: {
-          type: "object",
-          properties: {},
-          additionalProperties: false,
-        },
-        handler: () => {
-          // Simulate a real Open App exiting cleanly with code 0 shortly after finish returns.
-          setTimeout(() => {
-            managedHandle?.crash();
-          }, 10);
-          return {
-            content: [{ type: "text", text: "finished" }],
-            structuredContent: { bundleCid: FAKE_BUNDLE_CID },
-          };
-        },
-      });
+    it("waits for natural exit after shutdown negotiation without force killing the child", async () => {
+      const app = editableApp();
       const { client, managed } = await boot({
         app,
-        managedFactory: () => {
-          managedHandle = fakeManagedApp({
+        managedFactory: () =>
+          fakeManagedApp({
             exitCode: 0,
             outputCid: FAKE_BUNDLE_CID,
-          });
-          return managedHandle;
-        },
+          }),
       });
       const opened = await open(client);
 
       const closed = await client.callTool({
         name: "session_close",
-        arguments: { sessionId: opened.sessionId, save: true },
+        arguments: { sessionId: opened.sessionId },
       });
       expect(closed.isError, textOf(closed)).toBeFalsy();
       const body = closed.structuredContent as {
         status?: string;
-        saved?: boolean;
         outputCid?: string | null;
+        outcome?: string;
       };
       expect(body.status).toBe("finished");
-      expect(body.saved).toBe(true);
+      expect(body.outcome).toBe("exited_gracefully");
       expect(body.outputCid).toBe(FAKE_BUNDLE_CID);
       expect(managed[0]?.closeCount).toBe(0);
     });
 
-    it("falls back to managedApp.close if the child hangs past graceMs after finish", async () => {
-      const app = editableApp().addTool({
-        name: "finish",
-        inputSchema: {
-          type: "object",
-          properties: {},
-          additionalProperties: false,
-        },
-        handler: () => ({
-          content: [{ type: "text", text: "finished" }],
-          structuredContent: { bundleCid: FAKE_BUNDLE_CID },
-        }),
-      });
-      const { client, managed } = await boot({
+    it("returns timed_out without force killing if the child hangs past graceMs after accepting shutdown", async () => {
+      const app = editableApp();
+      const killSpy = vi.fn(() => Promise.resolve());
+      const { client } = await boot({
         app,
-        outputCid: FAKE_BUNDLE_CID,
+        managedFactory: () => ({
+          ...fakeManagedApp({ outputCid: FAKE_BUNDLE_CID }),
+          exited: new Promise(() => {}),
+          requestShutdown: (params) =>
+            Promise.resolve({
+              version: 1,
+              kind: "lifecycle.shutdown.response",
+              requestId: params.requestId,
+              decision: "accepted",
+            }),
+          kill: killSpy,
+        }),
       });
       const opened = await open(client);
 
       const closed = await client.callTool({
         name: "session_close",
-        arguments: { sessionId: opened.sessionId, save: true },
+        arguments: { sessionId: opened.sessionId },
+      });
+      expect(closed.isError).toBe(true);
+      expect(closed.structuredContent).toMatchObject({
+        outcome: "timed_out",
+        timeoutPhase: "process_exit",
+        canForceKill: true,
+      });
+      expect(killSpy).not.toHaveBeenCalled();
+    });
+  },
+);
+
+describe(
+  "TC-24: graceful close without committed output returns null output CID",
+  { tags: ["unit"] },
+  () => {
+    it("closes gracefully and reports null output CID when app submits no output", async () => {
+      const app = editableApp();
+      const { client } = await boot({
+        app,
+        managedFactory: () => fakeManagedApp({ outputCid: null }),
+      });
+      const opened = await open(client);
+
+      const closed = await client.callTool({
+        name: "session_close",
+        arguments: { sessionId: opened.sessionId, save: false },
       });
       expect(closed.isError, textOf(closed)).toBeFalsy();
       const body = closed.structuredContent as {
@@ -570,42 +575,21 @@ describe(
         outputCid?: string | null;
       };
       expect(body.status).toBe("finished");
-      expect(body.saved).toBe(true);
-      expect(body.outputCid).toBe(FAKE_BUNDLE_CID);
-      expect(managed[0]?.closeCount).toBe(1);
+      expect(body.saved).toBe(false);
+      expect(body.outputCid).toBeNull();
     });
   },
 );
-
-describe("TC-24: discard drops unsaved changes", { tags: ["unit"] }, () => {
-  it("cancels downstream work and returns a null output CID", async () => {
-    const app = editableApp();
-    const { client, managed } = await boot({ app });
-    const opened = await open(client);
-
-    const closed = await client.callTool({
-      name: "session_close",
-      arguments: { sessionId: opened.sessionId, save: false },
-    });
-    expect(closed.isError, textOf(closed)).toBeFalsy();
-    const body = closed.structuredContent as {
-      status?: string;
-      saved?: boolean;
-      outputCid?: string | null;
-    };
-    expect(body.status).toBe("finished");
-    expect(body.saved).toBe(false);
-    expect(body.outputCid).toBeNull();
-    expect(managed[0]?.closeCount).toBe(1);
-  });
-});
 
 describe(
   "TC-25: read-only open and exec sessions close gracefully",
   { tags: ["unit"] },
   () => {
     it("closes without save and records the produced output CID faithfully", async () => {
-      const { client } = await boot({ app: readOnlyApp() });
+      const { client } = await boot({
+        app: readOnlyApp(),
+        managedFactory: () => fakeManagedApp({ outputCid: null }),
+      });
       const opened = await open(client);
       expect(opened.readOnly).toBe(true);
 
@@ -802,10 +786,12 @@ describe("Session exit attribution", { tags: ["unit"] }, () => {
   );
 
   it("persists a confirmed daemon shutdown without classifying its cancellation as a crash", async () => {
-    const { client, harness: current, managed } = await boot();
+    const { client, harness: current } = await boot({
+      managedFactory: () => fakeManagedApp({ outputCid: null }),
+    });
     const opened = await open(client);
-    await current.registry.shutdown();
-    expect(managed[0]!.closeCount).toBe(1);
+    const shutRes = await current.registry.shutdown();
+    expect(shutRes.accepted).toBe(true);
     const session = current.registry.snapshotSession(String(opened.sessionId));
     expect(session).toMatchObject({
       status: "finished",
@@ -972,7 +958,7 @@ describe(
 
       const closed = await client.callTool({
         name: "session_close",
-        arguments: { sessionId, save: true },
+        arguments: { sessionId },
       });
       expect(closed.isError, textOf(closed)).toBeFalsy();
       const body = closed.structuredContent as {

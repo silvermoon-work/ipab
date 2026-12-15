@@ -129,8 +129,6 @@ function sampleSession(
       receivedAt: "2026-12-08T00:01:00.000Z",
     },
     candidateOutputCid: null,
-    hasFinishTool: true,
-    hasCancelTool: true,
     processAlive: true,
     embeddedViewportCount: 0,
     ephemeralOwnerSessionId: null,
@@ -159,17 +157,28 @@ function makeMockHost(
   const closeSessionVerified = vi.fn(
     (params: {
       readonly sessionId: string;
-      readonly action: "save" | "discard" | "close" | "cleanup";
+      readonly action: "close" | "cleanup";
     }) =>
       Promise.resolve({
         sessionId: params.sessionId,
         status: "completed" as const,
         action: params.action,
-        saveRequested: params.action === "save",
-        savedConfirmed: params.action === "save",
         processExited: true,
-        outputCid: params.action === "save" ? "cid-final-out" : null,
-        candidateOutputCid: params.action === "save" ? "cid-final-out" : null,
+        outputCid: params.action === "close" ? "cid-final-out" : null,
+        candidateOutputCid: params.action === "close" ? "cid-final-out" : null,
+        negotiation:
+          params.action === "close"
+            ? {
+                outcome: "exited_gracefully" as const,
+                decision: "accepted" as const,
+                appReason: null,
+                appCode: null,
+                timeoutPhase: null,
+                usedLegacyFallback: false,
+                exitCode: 0,
+                signal: null,
+              }
+            : null,
         error: null,
       }),
   );
@@ -604,7 +613,7 @@ describe("System Console unit contracts", { tags: ["unit"] }, () => {
           signal,
         ),
       ).resolves.toMatchObject({ page: { state: "disabled", text: "" } });
-      const request = { sessionId: "sess-1", action: "save" };
+      const request = { sessionId: "sess-1", action: "close" };
       const expired = await host.closePreview(grant, request, signal);
       nowRef.value += CONSOLE_TICKET_TTL_MS;
       const fresh = await host.closePreview(grant, request, signal);
@@ -682,11 +691,10 @@ describe("System Console unit contracts", { tags: ["unit"] }, () => {
           sessionId: session.sessionId,
           status: "uncertain",
           action: "close",
-          saveRequested: false,
-          savedConfirmed: false,
           processExited: false,
           outputCid: null,
           candidateOutputCid: null,
+          negotiation: null,
           error: "Process is still active",
         });
       const { host } = makeMockHost(
@@ -716,7 +724,6 @@ describe("System Console unit contracts", { tags: ["unit"] }, () => {
       );
       expect(operation).toMatchObject({
         status: "uncertain",
-        savedConfirmed: false,
         processExited: false,
         historyState: historyState === "committed" ? "committed" : "pending",
         outputCid: historyState === "committed" ? "cid-history-output" : null,
@@ -776,12 +783,16 @@ describe("System Console unit contracts", { tags: ["unit"] }, () => {
       attachedViewports: ["vp-1", "vp-2"],
       updatedAt: "2026-12-08T00:05:00.000Z",
     });
-    const withNewRevision = sampleSession({ revision: 3 });
+    const withNewRevision = sampleSession({ revision: 3, dirty: false });
+    const withNewPid = sampleSession({ pid: 98765 });
     expect(computeControlVersion(base)).toBe(
       computeControlVersion(withDifferentViewport),
     );
-    expect(computeControlVersion(base)).not.toBe(
+    expect(computeControlVersion(base)).toBe(
       computeControlVersion(withNewRevision),
+    );
+    expect(computeControlVersion(base)).not.toBe(
+      computeControlVersion(withNewPid),
     );
 
     const sentinel = "S3CR3T-SENTINEL-TOKEN-VALUE";
@@ -901,7 +912,7 @@ describe(
       await expect(
         host.closePreview(
           observeOnlyGrant,
-          { sessionId: "sess-1", action: "save" },
+          { sessionId: "sess-1", action: "close" },
           signal,
         ),
       ).rejects.toMatchObject({ code: "CONSOLE_FORBIDDEN" });
@@ -1120,7 +1131,7 @@ describe(
       // Preview + reject missing confirmed / publishTarget / cross-caller
       const preview1 = await host.closePreview(
         grantA,
-        { sessionId: "sess-1", action: "save" },
+        { sessionId: "sess-1", action: "close" },
         signal,
       );
       await expect(
@@ -1173,13 +1184,13 @@ describe(
       ).rejects.toMatchObject({ code: "CONSOLE_CONFIRMATION_EXPIRED" });
       expect(closeSessionVerified).toHaveBeenCalledTimes(0);
 
-      // Revision change after preview invalidates commit
+      // OS-level status change after preview invalidates commit
       const preview2 = await host.closePreview(
         grantA,
-        { sessionId: "sess-1", action: "save" },
+        { sessionId: "sess-1", action: "close" },
         signal,
       );
-      (session as { revision: number }).revision = 9;
+      (session as { pid: number }).pid = 77777;
       await expect(
         host.closeCommit(
           grantA,
@@ -1196,7 +1207,7 @@ describe(
       // Valid commit succeeds once; replay is rejected
       const preview3 = await host.closePreview(
         grantA,
-        { sessionId: "sess-1", action: "save" },
+        { sessionId: "sess-1", action: "close" },
         signal,
       );
       const op = await host.closeCommit(
@@ -1209,7 +1220,7 @@ describe(
         signal,
       );
       expect(op.status).toBe("completed");
-      expect(op.savedConfirmed).toBe(true);
+      expect(op.negotiation?.outcome).toBe("exited_gracefully");
       expect(closeSessionVerified).toHaveBeenCalledTimes(1);
 
       await expect(
@@ -1246,14 +1257,14 @@ describe(
       for (let i = 0; i < CONSOLE_MAX_TICKETS_PER_CALLER; i++) {
         await host.closePreview(
           grantB,
-          { sessionId: "sess-1", action: "save" },
+          { sessionId: "sess-1", action: "close" },
           signal,
         );
       }
       await expect(
         host.closePreview(
           grantB,
-          { sessionId: "sess-1", action: "save" },
+          { sessionId: "sess-1", action: "close" },
           signal,
         ),
       ).rejects.toMatchObject({ code: "CONSOLE_LIMIT_EXCEEDED" });
@@ -1508,14 +1519,14 @@ describe(
         expect(snap.sdkMetadata?.dirty).toBe(false);
         expect(snap.metadataSource).toBe("sdk-report");
 
-        // CLI close without unregister returns uncertain (never fabricates finished)
+        // Legacy CLI without shutdown-negotiation returns rejected (never writes pendingCloseRequest)
         const closeRes = await registry.closeSessionVerified({
           sessionId: summary.sessionId,
-          action: "save",
+          action: "close",
           waitTimeoutMs: 120,
         });
-        expect(closeRes.status).toBe("uncertain");
-        expect(closeRes.savedConfirmed).toBe(false);
+        expect(closeRes.status).toBe("rejected");
+        expect(closeRes.negotiation?.appCode).toBe("LEGACY_CLI_UNSUPPORTED");
         expect(closeRes.processExited).toBe(false);
 
         // Cleanup on non-crashed session rejected
@@ -1532,24 +1543,25 @@ describe(
         });
         const alreadyDone = await registry.closeSessionVerified({
           sessionId: summary.sessionId,
-          action: "save",
+          action: "close",
         });
         expect(alreadyDone.status).toBe("completed");
-        expect(alreadyDone.savedConfirmed).toBe(true);
         expect(alreadyDone.outputCid).toBe("cid-saved-cli");
 
-        // Read-only exec session rejects save action
+        // Modern CLI exec session supports graceful close negotiation
         const execSum = await registry.registerCliSession({
           mode: "exec",
           runId: "run-exec-ro",
           appCid: "cid-ro",
           readOnly: true,
+          capabilities: ["shutdown-negotiation"],
         });
-        const saveRo = await registry.closeSessionVerified({
+        const closeRo = await registry.closeSessionVerified({
           sessionId: execSum.sessionId,
-          action: "save",
+          action: "close",
+          waitTimeoutMs: 60,
         });
-        expect(saveRo.status).toBe("failed");
+        expect(closeRo.status).toBe("timed_out");
 
         // Crashed session cleanup: alive PID refused, dead PID allowed
         const crashedAlive = await registry.registerCliSession({
@@ -2993,7 +3005,7 @@ describe(
       expect(refErr.failed).toBe(2);
       const prevClose = await errHost.closePreview(
         grant,
-        { sessionId: "sess-reason", action: "save" },
+        { sessionId: "sess-reason", action: "close" },
         sig,
       );
       await errHost
@@ -5916,8 +5928,6 @@ describe(
         status: "active",
         processAlive: true,
         dirty: true,
-        hasSaveTool: true,
-        hasFinishTool: false,
       });
       const sessDirtyNoSaveCap = sampleSession({
         sessionId: "sess-dirty-no-save-cap",
@@ -5927,8 +5937,6 @@ describe(
         status: "active",
         processAlive: true,
         dirty: true,
-        hasSaveTool: false,
-        hasFinishTool: false,
       });
       const sessExec = sampleSession({
         sessionId: "sess-exec",
@@ -5943,36 +5951,76 @@ describe(
       });
 
       const closeResults: Array<{
-        status: "completed" | "failed" | "uncertain";
-        savedConfirmed: boolean;
+        status: "completed" | "rejected" | "timed_out" | "failed" | "uncertain";
         processExited: boolean;
         outputCid: string | null;
         error: string | null;
+        negotiation: {
+          readonly outcome:
+            | "exited_gracefully"
+            | "rejected"
+            | "timed_out"
+            | "exited_abnormally";
+          readonly decision:
+            "accepted" | "rejected" | "unhandled" | "no_response";
+          readonly appReason: string | null;
+          readonly appCode: string | null;
+          readonly timeoutPhase: "negotiation_response" | "process_exit" | null;
+          readonly usedLegacyFallback: boolean;
+          readonly exitCode: number | null;
+          readonly signal: string | null;
+        };
       }> = [
-        // 1) channel failure
+        // 1) App rejected
         {
-          status: "failed",
-          savedConfirmed: false,
+          status: "rejected",
           processExited: false,
           outputCid: null,
-          error: "Downstream finish failed: channel disconnected",
+          error: "Draft save failed: disk full",
+          negotiation: {
+            outcome: "rejected",
+            decision: "rejected",
+            appReason: "Draft save failed: disk full",
+            appCode: "DRAFT_SAVE_FAILED",
+            timeoutPhase: null,
+            usedLegacyFallback: false,
+            exitCode: null,
+            signal: null,
+          },
         },
-        // 2) CAS conflict
+        // 2) Negotiation timed out
         {
-          status: "failed",
-          savedConfirmed: false,
+          status: "timed_out",
           processExited: false,
           outputCid: null,
-          error:
-            "Downstream finish tool returned an error (CAS conflict on target URI); session kept open for retry.",
+          error: "Timed out waiting for shutdown response",
+          negotiation: {
+            outcome: "timed_out",
+            decision: "no_response",
+            appReason: "Timed out waiting for shutdown response",
+            appCode: "NEGOTIATION_TIMEOUT",
+            timeoutPhase: "negotiation_response",
+            usedLegacyFallback: false,
+            exitCode: null,
+            signal: null,
+          },
         },
-        // 3) abnormal exit without confirmed CID
+        // 3) Abnormal exit
         {
           status: "failed",
-          savedConfirmed: false,
           processExited: true,
           outputCid: null,
-          error: "Process exited with code 1 without a committed output CID.",
+          error: "Process exited with code 1.",
+          negotiation: {
+            outcome: "exited_abnormally",
+            decision: "accepted",
+            appReason: null,
+            appCode: null,
+            timeoutPhase: null,
+            usedLegacyFallback: false,
+            exitCode: 1,
+            signal: null,
+          },
         },
       ];
       let closeCallIndex = 0;
@@ -5981,27 +6029,13 @@ describe(
         {
           currentBuiltinConsoleCid: () => cCid,
           closeSessionVerified: (params) => {
-            if (params.action === "save") {
+            if (params.sessionId === "sess-dirty-mem") {
               const next = closeResults[closeCallIndex++]!;
               return Promise.resolve({
                 sessionId: params.sessionId,
-                action: "save",
-                saveRequested: true,
+                action: "close",
                 candidateOutputCid: null,
                 ...next,
-              });
-            }
-            if (params.action === "discard") {
-              return Promise.resolve({
-                sessionId: params.sessionId,
-                status: "completed",
-                action: "discard",
-                saveRequested: false,
-                savedConfirmed: false,
-                processExited: true,
-                outputCid: null,
-                candidateOutputCid: null,
-                error: null,
               });
             }
             const outCid =
@@ -6010,11 +6044,19 @@ describe(
               sessionId: params.sessionId,
               status: "completed",
               action: "close",
-              saveRequested: false,
-              savedConfirmed: false,
               processExited: true,
               outputCid: outCid,
               candidateOutputCid: null,
+              negotiation: {
+                outcome: "exited_gracefully",
+                decision: "accepted",
+                appReason: null,
+                appCode: "CLEAN_CLOSE",
+                timeoutPhase: null,
+                usedLegacyFallback: false,
+                exitCode: 0,
+                signal: null,
+              },
               error: null,
             });
           },
@@ -6042,46 +6084,45 @@ describe(
         return res.session.allowedCloseActions.map((a) => a.action);
       };
 
-      expect(await getActions("sess-dirty-mem")).toEqual([
-        "save",
-        "discard",
-        "kill",
-      ]);
-      expect(await getActions("sess-dirty-draft")).toEqual([
-        "save",
-        "discard",
-        "kill",
-      ]);
-      expect(await getActions("sess-dirty-save-only")).toEqual([
-        "save",
-        "discard",
-        "kill",
-      ]);
-      expect(await getActions("sess-dirty-no-save-cap")).toEqual([
-        "discard",
-        "kill",
-      ]);
+      // Zero business coupling: ALL running non-self sessions expose exactly ["close", "kill"].
+      for (const id of [
+        "sess-dirty-mem",
+        "sess-dirty-draft",
+        "sess-dirty-save-only",
+        "sess-dirty-no-save-cap",
+        "sess-clean-saved",
+        "sess-clean-unsaved",
+        "sess-readonly",
+        "sess-exec",
+      ]) {
+        expect(await getActions(id)).toEqual(["close", "kill"]);
+      }
+
+      // Legacy "save" and "discard" actions are rejected by closePreview.
       await expect(
         host.closePreview(
           grant,
-          { sessionId: "sess-dirty-no-save-cap", action: "save" },
+          { sessionId: "sess-dirty-mem", action: "save" },
           signal,
         ),
       ).rejects.toMatchObject({ code: "CONSOLE_INVALID_ARGUMENT" });
-      expect(await getActions("sess-clean-saved")).toEqual(["close", "kill"]);
-      expect(await getActions("sess-clean-unsaved")).toEqual(["close", "kill"]);
-      expect(await getActions("sess-readonly")).toEqual(["close", "kill"]);
-      expect(await getActions("sess-exec")).toEqual(["close", "kill"]);
+      await expect(
+        host.closePreview(
+          grant,
+          { sessionId: "sess-dirty-draft", action: "discard" },
+          signal,
+        ),
+      ).rejects.toMatchObject({ code: "CONSOLE_INVALID_ARGUMENT" });
 
-      // Save failures (channel error, CAS conflict, abnormal exit)
+      // 4-outcome negotiation results (rejected, timed_out, failed)
       for (const expected of [
-        { processExited: false, errSub: "channel disconnected" },
-        { processExited: false, errSub: "CAS conflict on target URI" },
-        { processExited: true, errSub: "code 1" },
+        { status: "rejected", processExited: false, errSub: "disk full" },
+        { status: "timed_out", processExited: false, errSub: "Timed out" },
+        { status: "failed", processExited: true, errSub: "code 1" },
       ]) {
         const prev = await host.closePreview(
           grant,
-          { sessionId: "sess-dirty-mem", action: "save" },
+          { sessionId: "sess-dirty-mem", action: "close" },
           signal,
         );
         const op = await host.closeCommit(
@@ -6093,36 +6134,13 @@ describe(
           },
           signal,
         );
-        expect(op.status).toBe("failed");
-        expect(op.saveRequested).toBe(true);
-        expect(op.savedConfirmed).toBe(false);
+        expect(op.status).toBe(expected.status);
         expect(op.processExited).toBe(expected.processExited);
         expect(op.outputCid).toBeNull();
         expect(op.error).toContain(expected.errSub);
       }
 
-      // Discard on dirty draft
-      const discardPrev = await host.closePreview(
-        grant,
-        { sessionId: "sess-dirty-draft", action: "discard" },
-        signal,
-      );
-      const discardOp = await host.closeCommit(
-        grant,
-        {
-          ticket: discardPrev.ticket,
-          expectedControlVersion: discardPrev.controlVersion,
-          confirmed: true,
-        },
-        signal,
-      );
-      expect(discardOp.status).toBe("completed");
-      expect(discardOp.saveRequested).toBe(false);
-      expect(discardOp.savedConfirmed).toBe(false);
-      expect(discardOp.processExited).toBe(true);
-      expect(discardOp.outputCid).toBeNull();
-
-      // Clean close commits only already-confirmed CID (or inputCid)
+      // Graceful close commits only already-confirmed CID (or inputCid)
       const cleanSavedPrev = await host.closePreview(
         grant,
         { sessionId: "sess-clean-saved", action: "close" },
@@ -6138,8 +6156,6 @@ describe(
         signal,
       );
       expect(cleanSavedOp.status).toBe("completed");
-      expect(cleanSavedOp.saveRequested).toBe(false);
-      expect(cleanSavedOp.savedConfirmed).toBe(false);
       expect(cleanSavedOp.processExited).toBe(true);
       expect(cleanSavedOp.outputCid).toBe(confirmedCid);
 
@@ -6220,6 +6236,7 @@ describe(
           status: "interrupted" as const,
           pid: 4101,
           killed: true,
+          processExited: true,
           reason: null,
         });
       });
@@ -6297,8 +6314,6 @@ describe(
       );
       expect(opUncertain.status).toBe("uncertain");
       expect(opUncertain.action).toBe("kill");
-      expect(opUncertain.saveRequested).toBe(false);
-      expect(opUncertain.savedConfirmed).toBe(false);
       expect(opUncertain.processExited).toBe(false);
       expect(opUncertain.outputCid).toBeNull();
       expect(opUncertain.error).toContain("存活");
@@ -6320,7 +6335,6 @@ describe(
         signal,
       );
       expect(opFailed.status).toBe("failed");
-      expect(opFailed.savedConfirmed).toBe(false);
       expect(opFailed.processExited).toBe(false);
       expect(opFailed.error).toContain("EPERM");
 
@@ -6342,8 +6356,6 @@ describe(
       );
       expect(opOk.status).toBe("completed");
       expect(opOk.action).toBe("kill");
-      expect(opOk.saveRequested).toBe(false);
-      expect(opOk.savedConfirmed).toBe(false);
       expect(opOk.processExited).toBe(true);
       expect(opOk.outputCid).toBeNull();
     });
@@ -6519,8 +6531,6 @@ describe(
         );
         expect(op.status).toBe("completed");
         expect(op.action).toBe("remove");
-        expect(op.saveRequested).toBe(false);
-        expect(op.savedConfirmed).toBe(false);
         expect(op.processExited).toBe(true);
         expect(op.recordRemoved).toBe(true);
         expect(op.outputCleanup).toEqual({
@@ -7143,6 +7153,7 @@ describe(
             status: "interrupted",
             pid: 12345,
             killed: true,
+            processExited: true,
             reason: null,
           });
         const { host: killHost } = makeMockHost(
@@ -7237,6 +7248,7 @@ describe(
               status: "interrupted",
               pid: 12345,
               killed: true,
+              processExited: true,
               reason: null,
             }),
           inspectLocalOutputPath: () =>
@@ -7274,8 +7286,6 @@ describe(
         expect(JSON.stringify(detail)).not.toContain(secretToken);
 
         const allActions: ConsoleCloseAction[] = [
-          "save",
-          "discard",
           "close",
           "cleanup",
           "kill",
@@ -7298,7 +7308,7 @@ describe(
         await expect(
           host.closePreview(
             badGrant,
-            { sessionId: "sess-other", action: "save" },
+            { sessionId: "sess-other", action: "close" },
             signal,
           ),
         ).rejects.toMatchObject({ code: "CONSOLE_FORBIDDEN" });
@@ -7307,7 +7317,7 @@ describe(
       // Valid operations never leak secrets and never trigger publish
       const prevSave = await host.closePreview(
         validGrant,
-        { sessionId: "sess-other", action: "save" },
+        { sessionId: "sess-other", action: "close" },
         signal,
       );
       const opSave = await host.closeCommit(
@@ -7449,7 +7459,8 @@ describe(
         { sessionId: "sess-target", action: "close" },
         signal,
       );
-      (sessTarget.sdkMetadata as { dirty: boolean }).dirty = true;
+      // OS-level PID drift invalidates commit (whereas dirty/revision changes do NOT!).
+      (sessTarget as { pid: number }).pid = 88888;
       await expect(
         host.closeCommit(
           grant,
@@ -7461,7 +7472,7 @@ describe(
           signal,
         ),
       ).rejects.toMatchObject({ code: "CONSOLE_STALE_TARGET" });
-      (sessTarget.sdkMetadata as { dirty: boolean }).dirty = false;
+      (sessTarget as { pid: number }).pid = 12345;
 
       const pC = await host.closePreview(
         grant,
@@ -7643,6 +7654,7 @@ describe(
             status: "interrupted" as const,
             pid: 5555,
             killed: true,
+            processExited: true,
             reason: null,
           }),
         );
@@ -7658,15 +7670,24 @@ describe(
               if (params.sessionId === "sess-dirty") {
                 return Promise.resolve({
                   sessionId: "sess-dirty",
-                  status: "uncertain",
-                  action: "save",
-                  saveRequested: true,
-                  savedConfirmed: false,
+                  status: "timed_out",
+                  action: "close",
                   processExited: false,
                   outputCid: null,
                   candidateOutputCid: candCid,
+                  negotiation: {
+                    outcome: "timed_out",
+                    decision: "no_response",
+                    appReason:
+                      "等待协商退出超时，未强制终止进程，请刷新核验会话状态。",
+                    appCode: "NEGOTIATION_TIMEOUT",
+                    timeoutPhase: "negotiation_response",
+                    usedLegacyFallback: false,
+                    exitCode: null,
+                    signal: null,
+                  },
                   error:
-                    "等待保存确认或进程退出超时，未强制终止进程，请刷新核验会话状态。",
+                    "等待协商退出超时，未强制终止进程，请刷新核验会话状态。",
                 });
               }
               return new Promise(() => {});
@@ -7678,10 +7699,10 @@ describe(
           },
         );
 
-        // Scenario A: save timeout -> uncertain, killSession never called
+        // Scenario A: negotiation timeout -> timed_out, killSession never called
         const pSave = await hostOld.closePreview(
           grantOld,
-          { sessionId: "sess-dirty", action: "save" },
+          { sessionId: "sess-dirty", action: "close" },
           signal,
         );
         const opSave = await hostOld.closeCommit(
@@ -7693,9 +7714,8 @@ describe(
           },
           signal,
         );
-        expect(opSave.status).toBe("uncertain");
-        expect(opSave.saveRequested).toBe(true);
-        expect(opSave.savedConfirmed).toBe(false);
+        expect(opSave.status).toBe("timed_out");
+        expect(opSave.negotiation?.outcome).toBe("timed_out");
         expect(opSave.processExited).toBe(false);
         expect(opSave.outputCid).toBeNull();
         expect(opSave.candidateOutputCid).toBe(candCid);
@@ -7719,8 +7739,6 @@ describe(
         );
         expect(opKill.status).toBe("uncertain");
         expect(opKill.action).toBe("kill");
-        expect(opKill.saveRequested).toBe(false);
-        expect(opKill.savedConfirmed).toBe(false);
         expect(opKill.processExited).toBe(false);
         expect(opKill.outputCid).toBeNull();
         expect(opKill.error).toContain("存活");
@@ -7780,6 +7798,323 @@ describe(
         expect(closeSpyNew).toHaveBeenCalledTimes(0);
         expect(killSpyNew).toHaveBeenCalledTimes(0);
         expect(removeSpyNew).toHaveBeenCalledTimes(0);
+      } finally {
+        await rm(dir, { recursive: true, force: true });
+      }
+    });
+
+    it("TC-23: enforces pure OS-level allowedCloseActions matrix, self-close guard, unknown-PID cleanup guard, and OutputGuard", async () => {
+      const cCid = await fakeCid("console-tc23");
+      const outCid = await fakeCid("tc23-out");
+      const grant = createConsoleGrant({
+        runId: "run-console-tc23",
+        appCid: cCid,
+        currentBuiltinConsoleCid: cCid,
+        generation: "gen-tc23",
+      })!;
+      const signal = new AbortController().signal;
+
+      const sessions: SessionReadOnlySnapshot[] = [
+        sampleSession({
+          sessionId: "sess-self",
+          runId: "run-console-tc23",
+          status: "active",
+          pid: 1001,
+          processAlive: true,
+        }),
+        sampleSession({
+          sessionId: "sess-starting",
+          runId: "run-starting",
+          status: "starting",
+          dirty: true,
+          pid: 1002,
+          processAlive: true,
+        }),
+        sampleSession({
+          sessionId: "sess-detached-ro",
+          runId: "run-detached-ro",
+          status: "detached",
+          readOnly: true,
+          pid: 1003,
+          processAlive: true,
+        }),
+        sampleSession({
+          sessionId: "sess-closing-alive",
+          runId: "run-closing-alive",
+          status: "closing",
+          pid: 1234,
+          processAlive: true,
+        }),
+        sampleSession({
+          sessionId: "sess-closing-dead",
+          runId: "run-closing-dead",
+          status: "closing",
+          pid: 1235,
+          processAlive: false,
+        }),
+        sampleSession({
+          sessionId: "sess-closing-unknown-pid",
+          runId: "run-closing-unknown-pid",
+          status: "closing",
+          pid: null,
+          processAlive: null,
+        }),
+        sampleSession({
+          sessionId: "sess-crashed-alive",
+          runId: "run-crashed-alive",
+          status: "crashed",
+          pid: 2001,
+          processAlive: true,
+        }),
+        sampleSession({
+          sessionId: "sess-crashed-dead",
+          runId: "run-crashed-dead",
+          status: "crashed",
+          pid: 2002,
+          processAlive: false,
+        }),
+        sampleSession({
+          sessionId: "sess-crashed-unknown-pid",
+          runId: "run-crashed-unknown-pid",
+          status: "crashed",
+          pid: null,
+          processAlive: null,
+        }),
+        sampleSession({
+          sessionId: "sess-disconnected-unknown-pid",
+          runId: "run-disconnected-unknown-pid",
+          status: "disconnected",
+          pid: null,
+          processAlive: null,
+        }),
+        sampleSession({
+          sessionId: "sess-finished-out",
+          runId: "run-finished-out",
+          status: "finished",
+          pid: null,
+          processAlive: false,
+          outputCid: outCid,
+        }),
+      ];
+
+      const history: RunRecord[] = [
+        {
+          id: "run-finished-out",
+          origin: "open",
+          appCid: "cid-note",
+          argv: [],
+          startedAt: "2026-12-14T09:00:00.000Z",
+          endedAt: "2026-12-14T09:05:00.000Z",
+          status: "succeeded",
+          appExitCode: 0,
+          outputCid: outCid,
+          outputPath: "/outputs/doc.md",
+          retention: { owned: false, state: "none" },
+          error: null,
+        },
+      ];
+
+      const { host } = makeMockHost(
+        {
+          generation: "gen-tc23",
+          currentBuiltinConsoleCid: () => cCid,
+          inspectLocalOutputPath: () =>
+            Promise.resolve({ exists: true, cid: outCid }),
+        },
+        {
+          sessions,
+          history,
+          activeRunIds: new Set(["run-console-tc23"]),
+        },
+      );
+
+      const actionsOf = async (id: string) => {
+        const res = (await host.query(
+          grant,
+          { kind: "session", sessionId: id },
+          signal,
+        )) as SessionDetailResponse;
+        return res.session.allowedCloseActions.map((a) => a.action);
+      };
+
+      expect(await actionsOf("sess-self")).toEqual([]);
+      expect(await actionsOf("sess-starting")).toEqual(["close", "kill"]);
+      expect(await actionsOf("sess-detached-ro")).toEqual(["close", "kill"]);
+      expect(await actionsOf("sess-closing-alive")).toEqual(["kill"]);
+      expect(await actionsOf("sess-closing-dead")).toEqual(["cleanup"]);
+      expect(await actionsOf("sess-closing-unknown-pid")).toEqual([]);
+      expect(await actionsOf("sess-crashed-alive")).toEqual(["kill"]);
+      expect(await actionsOf("sess-crashed-dead")).toEqual([
+        "cleanup",
+        "remove",
+      ]);
+      // Strict unknown-PID guard: pid === null MUST refuse cleanup!
+      expect(await actionsOf("sess-crashed-unknown-pid")).toEqual([]);
+      expect(await actionsOf("sess-disconnected-unknown-pid")).toEqual([]);
+      await expect(
+        host.closePreview(
+          grant,
+          { sessionId: "sess-disconnected-unknown-pid", action: "cleanup" },
+          signal,
+        ),
+      ).rejects.toMatchObject({ code: "CONSOLE_INVALID_ARGUMENT" });
+      expect(await actionsOf("sess-finished-out")).toEqual([
+        "remove",
+        "remove-with-output",
+      ]);
+    });
+
+    it("TC-24: controlVersion ignores business fields, detects OS drift, and SQLite deserializes legacy rows lacking negotiation", async () => {
+      const cCid = await fakeCid("console-tc24");
+      const grant = createConsoleGrant({
+        runId: "run-console-tc24",
+        appCid: cCid,
+        currentBuiltinConsoleCid: cCid,
+        generation: "gen-tc24",
+      })!;
+      const signal = new AbortController().signal;
+      const dir = await mkdtemp(join(tmpdir(), "ipab-console-tc24-"));
+
+      try {
+        const session = sampleSession({
+          sessionId: "sess-tc24",
+          runId: "run-tc24",
+          status: "active",
+          pid: 4321,
+          processAlive: true,
+          dirty: false,
+          revision: 1,
+          pendingDraft: null,
+        });
+
+        const { host } = makeMockHost(
+          {
+            stateDir: dir,
+            generation: "gen-tc24",
+            persistOperations: true,
+            currentBuiltinConsoleCid: () => cCid,
+            closeSessionVerified: () =>
+              Promise.resolve({
+                sessionId: "sess-tc24",
+                status: "rejected",
+                action: "close",
+                processExited: false,
+                outputCid: null,
+                candidateOutputCid: null,
+                negotiation: {
+                  outcome: "rejected",
+                  decision: "rejected",
+                  appReason: "busy compiling",
+                  appCode: "BUSY",
+                  timeoutPhase: null,
+                  usedLegacyFallback: false,
+                  exitCode: null,
+                  signal: null,
+                },
+                error: "busy compiling",
+              }),
+          },
+          {
+            sessions: [session],
+            activeRunIds: new Set(["run-console-tc24"]),
+          },
+        );
+
+        // Mutating ONLY business observation fields must NOT change controlVersion!
+        const prev = await host.closePreview(
+          grant,
+          { sessionId: "sess-tc24", action: "close" },
+          signal,
+        );
+        (session as { dirty: boolean }).dirty = true;
+        (session as { revision: number }).revision = 99;
+        (
+          session as {
+            pendingDraft: {
+              baseCid: string;
+              draftCid: string;
+              updatedAt: string;
+            } | null;
+          }
+        ).pendingDraft = {
+          baseCid: "cid-base",
+          draftCid: "cid-draft",
+          updatedAt: "2026-12-14T12:00:00.000Z",
+        };
+        (session.sdkMetadata as { dirty: boolean }).dirty = true;
+        (
+          session.sdkMetadata as { outcomeStatus: string | null }
+        ).outcomeStatus = "closed";
+
+        const op = await host.closeCommit(
+          grant,
+          {
+            ticket: prev.ticket,
+            expectedControlVersion: prev.controlVersion,
+            confirmed: true,
+          },
+          signal,
+        );
+        expect(op.status).toBe("rejected");
+        expect(op.negotiation).toMatchObject({
+          outcome: "rejected",
+          appCode: "BUSY",
+          appReason: "busy compiling",
+        });
+
+        // Inject a legacy SQLite row lacking "negotiation" and verify backward-compatible deserialization.
+        const { DatabaseSync } = await import("node:sqlite");
+        const db = new DatabaseSync(join(dir, "console-operations.sqlite"));
+        const legacyOpId = "legacy-op-no-negotiation";
+        db.prepare(
+          "INSERT INTO close_operations(operation_id, requested_at, payload) VALUES(?, ?, ?)",
+        ).run(
+          legacyOpId,
+          "2026-12-01T00:00:00.000Z",
+          JSON.stringify({
+            operationId: legacyOpId,
+            sessionId: "sess-legacy",
+            runId: null,
+            action: "close",
+            status: "completed",
+            saveRequested: false,
+            savedConfirmed: false,
+            outputCid: null,
+            candidateOutputCid: null,
+            processExited: true,
+            historyState: "unknown",
+            requestedAt: "2026-12-01T00:00:00.000Z",
+            updatedAt: "2026-12-01T00:00:01.000Z",
+            generation: "gen-old",
+            error: null,
+          }),
+        );
+        db.close();
+
+        const { host: reloaded } = makeMockHost(
+          {
+            stateDir: dir,
+            generation: "gen-tc24",
+            persistOperations: true,
+            currentBuiltinConsoleCid: () => cCid,
+          },
+          { activeRunIds: new Set(["run-console-tc24"]) },
+        );
+        const recoveredRejected = (await reloaded.query(
+          grant,
+          { kind: "closeStatus", operationId: op.operationId },
+          signal,
+        )) as { operation: CloseOperationRecord };
+        expect(recoveredRejected.operation.status).toBe("rejected");
+        expect(recoveredRejected.operation.negotiation?.appCode).toBe("BUSY");
+
+        const recoveredLegacy = (await reloaded.query(
+          grant,
+          { kind: "closeStatus", operationId: legacyOpId },
+          signal,
+        )) as { operation: CloseOperationRecord };
+        expect(recoveredLegacy.operation.status).toBe("completed");
+        expect(recoveredLegacy.operation.negotiation).toBeNull();
       } finally {
         await rm(dir, { recursive: true, force: true });
       }

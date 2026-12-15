@@ -42,7 +42,11 @@ export {
   runEditor,
   type OpenEmbeddedViewsConfig,
   type OpenEmbeddedViewsOptions,
+  type OpenShutdownRequestHandler,
   type RunEditorOptions,
+  type ShutdownDecision,
+  type ShutdownRequest,
+  type ShutdownRequestReason,
 } from "../run.js";
 export {
   createOpenSession,
@@ -54,9 +58,11 @@ export {
   type OpenSessionMeta,
   type OpenSessionOutcome,
   type OpenSessionReport,
+  type OpenSessionShutdownResult,
   type OpenSessionState,
   type OpenSessionApplyResult,
   type OpenSessionStatus,
+  type OpenShutdownNegotiationOutcome,
   type OpenStorage,
   type OpenTargetInfo,
 } from "../session.js";

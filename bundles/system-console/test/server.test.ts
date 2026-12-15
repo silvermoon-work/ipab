@@ -1,4 +1,11 @@
-import type { IpabChannel, JsonRpcMessage, VfsNode } from "@ipab/app-sdk";
+import {
+  IPAB_SHUTDOWN_NEGOTIATION_CAPABILITY,
+  type IpabChannel,
+  type IpabShutdownNegotiationExtension,
+  type JsonRpcMessage,
+  type ShutdownRequestHandler,
+  type VfsNode,
+} from "@ipab/app-sdk";
 import { IPAB_MCP_CHANNEL_NAME } from "@ipab/mcp-apps-sdk";
 import { describe, expect, it, vi } from "vitest";
 import {
@@ -14,6 +21,8 @@ import {
 } from "../src/server/host.js";
 import {
   formatBytes,
+  isSystemSettingsSection,
+  normalizeConsoleTab,
   safeLoopbackHref,
   shortCid,
   type OverviewResponse,
@@ -447,8 +456,16 @@ function makeMockPort(): SystemConsoleHostPort {
           runId: "r1",
           action: "close",
           status: "completed",
-          saveRequested: false,
-          savedConfirmed: false,
+          negotiation: {
+            outcome: "exited_gracefully",
+            decision: "accepted",
+            appReason: "Clean shutdown completed",
+            appCode: "CLEAN_CLOSE",
+            timeoutPhase: null,
+            usedLegacyFallback: false,
+            exitCode: 0,
+            signal: null,
+          },
           outputCid: null,
           candidateOutputCid: null,
           processExited: true,
@@ -496,10 +513,18 @@ function makeMockPort(): SystemConsoleHostPort {
         operationId: "op-1",
         sessionId: "s1",
         runId: "r1",
-        action: "save",
+        action: "close",
         status: "completed",
-        saveRequested: true,
-        savedConfirmed: true,
+        negotiation: {
+          outcome: "exited_gracefully",
+          decision: "accepted",
+          appReason: "Draft suspended locally",
+          appCode: "DRAFT_SUSPENDED",
+          timeoutPhase: null,
+          usedLegacyFallback: false,
+          exitCode: 0,
+          signal: null,
+        },
         outputCid: "cid-out",
         candidateOutputCid: "cid-out",
         processExited: true,
@@ -733,14 +758,23 @@ describe(
         refreshed: 1,
       });
       expect(
-        await service.closePreview({ sessionId: "s1", action: "save" }, signal),
+        await service.closePreview(
+          { sessionId: "s1", action: "close" },
+          signal,
+        ),
       ).toMatchObject({ ticket: "t-1" });
       expect(
         await service.closeCommit(
           { ticket: "t-1", expectedControlVersion: "cv-1", confirmed: true },
           signal,
         ),
-      ).toMatchObject({ status: "completed", savedConfirmed: true });
+      ).toMatchObject({
+        status: "completed",
+        negotiation: {
+          outcome: "exited_gracefully",
+          appCode: "DRAFT_SUSPENDED",
+        },
+      });
       expect(
         await service.closeStatus({ operationId: "op-1" }, signal),
       ).toMatchObject({ operation: { operationId: "op-1" } });
@@ -770,7 +804,37 @@ describe(
       };
       const loaded = await loadConsoleConfig(context);
       expect(loaded.config.title).toBe("IPAB System Console");
+      expect(loaded.config.defaultTab).toBe("overview");
       expect(loaded.configCid.startsWith("bafkrei")).toBe(true);
+
+      // UX-01 TC-08: defaultTab: "profile" is also accepted and normalizeConsoleTab maps overview -> connections
+      const profileConfigBytes = new TextEncoder().encode(
+        JSON.stringify({
+          schemaVersion: 1,
+          title: "IPAB System Console",
+          defaultTab: "profile",
+        }),
+      );
+      const profileLoaded = await loadConsoleConfig({
+        ...context,
+        get: (_root, path) =>
+          path === "resources/console-config.json"
+            ? Promise.resolve(
+                makeFileNode("bafkreiconfigprofile", profileConfigBytes),
+              )
+            : Promise.reject(new Error(`Missing ${String(path)}`)),
+      });
+      expect(profileLoaded.config.defaultTab).toBe("profile");
+      expect(normalizeConsoleTab("overview")).toBe("connections");
+      expect(normalizeConsoleTab("files")).toBe("files");
+      expect(normalizeConsoleTab("runs")).toBe("runs");
+      expect(normalizeConsoleTab("profile")).toBe("profile");
+      expect(isSystemSettingsSection("connections")).toBe(true);
+      expect(isSystemSettingsSection("storage")).toBe(true);
+      expect(isSystemSettingsSection("diagnostics")).toBe(true);
+      expect(isSystemSettingsSection("profile")).toBe(true);
+      expect(isSystemSettingsSection("files")).toBe(false);
+      expect(isSystemSettingsSection("runs")).toBe(false);
 
       // Abort immediately before startup completes rejects cleanly without creating outputs
       const aborted = new AbortController();
@@ -936,6 +1000,7 @@ describe(
               }>
             | undefined) ?? [];
         const toolNames = tools.map((t) => t.name);
+        // TC-08: Strictly 16 built-in domain MCP tools + 4 app-only embed bridge tools (zero renames or console_set_default_swarm)
         expect(toolNames).toEqual([
           "console_overview",
           "console_swarms",
@@ -1013,7 +1078,7 @@ describe(
             { identityKeys: ["hub:https://hub.example:owner1:swarm1"] },
           ],
           ["console_refresh", { targets: ["team"] }],
-          ["console_close_preview", { sessionId: "s1", action: "save" }],
+          ["console_close_preview", { sessionId: "s1", action: "close" }],
           [
             "console_close_commit",
             {
@@ -1060,7 +1125,7 @@ describe(
           expect.anything(),
         );
         expect(port.embedDetach).toHaveBeenCalledWith(
-          { embedId },
+          { embedId, dirtyPolicy: "negotiate-close" },
           expect.anything(),
         );
 
@@ -1224,17 +1289,15 @@ describe(
         );
         expect(unconfirmed.error ?? unconfirmed.result?.isError).toBeTruthy();
 
-        // TC-08: All 7 close actions pass validation and forward to port.closePreview; invalid action rejected
-        const allSevenActions = [
-          "save",
-          "discard",
+        // TC-24: Converged 5 OS-level close actions pass validation; legacy business actions "save" and "discard" are rejected
+        const convergedActions = [
           "close",
           "cleanup",
           "kill",
           "remove",
           "remove-with-output",
         ] as const;
-        for (const action of allSevenActions) {
+        for (const action of convergedActions) {
           const previewRes = await mcpRequest(
             "tools/call",
             {
@@ -1252,20 +1315,176 @@ describe(
 
         const previewCallsBeforeInvalid = vi.mocked(port.closePreview).mock
           .calls.length;
-        const invalidActionRes = await mcpRequest(
-          "tools/call",
-          {
-            name: "console_close_preview",
-            arguments: { sessionId: "s1", action: "force-delete" },
-          },
-          rpcId++,
-        );
-        expect(
-          invalidActionRes.error ?? invalidActionRes.result?.isError,
-        ).toBeTruthy();
+        for (const rejectedAction of ["save", "discard", "force-delete"]) {
+          const invalidActionRes = await mcpRequest(
+            "tools/call",
+            {
+              name: "console_close_preview",
+              arguments: { sessionId: "s1", action: rejectedAction },
+            },
+            rpcId++,
+          );
+          expect(
+            invalidActionRes.error ?? invalidActionRes.result?.isError,
+            `expected action=${rejectedAction} to be rejected`,
+          ).toBeTruthy();
+        }
         expect(vi.mocked(port.closePreview).mock.calls.length).toBe(
           previewCallsBeforeInvalid,
         );
+
+        // TC-24: console_embed_detach rejects legacy "save"/"discard" dirtyPolicy and accepts "negotiate-close"/"keep-detached"
+        const detachCallsBeforeInvalid = vi.mocked(port.embedDetach).mock.calls
+          .length;
+        for (const invalidPolicy of ["save", "discard"]) {
+          const invalidDetachRes = await mcpRequest(
+            "tools/call",
+            {
+              name: "console_embed_detach",
+              arguments: {
+                embedId: "emb_00000000000000000000000000000001",
+                dirtyPolicy: invalidPolicy,
+              },
+            },
+            rpcId++,
+          );
+          expect(
+            invalidDetachRes.error ?? invalidDetachRes.result?.isError,
+            `expected dirtyPolicy=${invalidPolicy} to be rejected`,
+          ).toBeTruthy();
+        }
+        expect(vi.mocked(port.embedDetach).mock.calls.length).toBe(
+          detachCallsBeforeInvalid,
+        );
+
+        const defaultDetachRes = await mcpRequest(
+          "tools/call",
+          {
+            name: "console_embed_detach",
+            arguments: {
+              embedId: "emb_00000000000000000000000000000001",
+            },
+          },
+          rpcId++,
+        );
+        expect(defaultDetachRes.result?.isError).not.toBe(true);
+        expect(port.embedDetach).toHaveBeenLastCalledWith(
+          {
+            embedId: "emb_00000000000000000000000000000001",
+            dirtyPolicy: "negotiate-close",
+          },
+          expect.anything(),
+        );
+
+        const keepDetachRes = await mcpRequest(
+          "tools/call",
+          {
+            name: "console_embed_detach",
+            arguments: {
+              embedId: "emb_00000000000000000000000000000001",
+              dirtyPolicy: "keep-detached",
+              graceMs: 0,
+            },
+          },
+          rpcId++,
+        );
+        expect(keepDetachRes.result?.isError).not.toBe(true);
+        expect(port.embedDetach).toHaveBeenLastCalledWith(
+          {
+            embedId: "emb_00000000000000000000000000000001",
+            dirtyPolicy: "keep-detached",
+            graceMs: 0,
+          },
+          expect.anything(),
+        );
+
+        // TC-24: console_close_commit and console_close_status summaries honestly report outcome & appReason without savedConfirmed
+        vi.mocked(port.closeCommit).mockResolvedValueOnce({
+          operationId: "op-neg-1",
+          sessionId: "s1",
+          runId: "r1",
+          action: "close",
+          status: "rejected",
+          negotiation: {
+            outcome: "rejected",
+            decision: "rejected",
+            appReason: "Unsaved draft failed to persist",
+            appCode: "DRAFT_SAVE_FAILED",
+            timeoutPhase: null,
+            usedLegacyFallback: false,
+            exitCode: null,
+            signal: null,
+          },
+          outputCid: null,
+          candidateOutputCid: null,
+          processExited: false,
+          historyState: "unchanged",
+          requestedAt: "2026-12-14T10:00:00.000Z",
+          updatedAt: "2026-12-14T10:00:01.000Z",
+          error: "Unsaved draft failed to persist",
+        });
+        const negCommitRes = await mcpRequest(
+          "tools/call",
+          {
+            name: "console_close_commit",
+            arguments: {
+              ticket: "t-neg",
+              expectedControlVersion: "cv-1",
+              confirmed: true,
+            },
+          },
+          rpcId++,
+        );
+        const negCommitText = JSON.stringify(negCommitRes.result?.content);
+        expect(negCommitText).toContain("status=rejected");
+        expect(negCommitText).toContain("outcome=rejected");
+        expect(negCommitText).toContain("appCode=DRAFT_SAVE_FAILED");
+        expect(negCommitText).toContain(
+          "appReason=Unsaved draft failed to persist",
+        );
+        expect(negCommitText).not.toContain("savedConfirmed");
+
+        vi.mocked(port.query).mockResolvedValueOnce({
+          snapshotVersion: 52,
+          sampledAt: "2026-12-14T10:00:02.000Z",
+          operation: {
+            operationId: "op-neg-2",
+            sessionId: "s1",
+            runId: "r1",
+            action: "close",
+            status: "timed_out",
+            negotiation: {
+              outcome: "timed_out",
+              decision: "no_response",
+              appReason: null,
+              appCode: null,
+              timeoutPhase: "negotiation_response",
+              usedLegacyFallback: false,
+              exitCode: null,
+              signal: null,
+            },
+            outputCid: null,
+            candidateOutputCid: null,
+            processExited: false,
+            historyState: "unknown",
+            requestedAt: "2026-12-14T10:00:00.000Z",
+            updatedAt: "2026-12-14T10:00:05.000Z",
+            error: "Timed out waiting for app response",
+          },
+        });
+        const negStatusRes = await mcpRequest(
+          "tools/call",
+          {
+            name: "console_close_status",
+            arguments: { operationId: "op-neg-2" },
+          },
+          rpcId++,
+        );
+        const negStatusText = JSON.stringify(negStatusRes.result?.content);
+        expect(negStatusText).toContain("status=timed_out");
+        expect(negStatusText).toContain("outcome=timed_out");
+        expect(negStatusText).toContain("timeoutPhase=negotiation_response");
+        expect(negStatusText).not.toContain("savedConfirmed");
 
         // TC-08: Pure history runId query via console_session preserves targetKind, outputPath, outputGuard
         vi.mocked(port.query).mockResolvedValueOnce({
@@ -1610,6 +1829,104 @@ describe(
         controller.abort();
         await serverTask;
       }
+    });
+
+    it("explicitly wires two-phase registerShutdownHandler, respects aborted signal, and unregisters cleanly (TC-30)", async () => {
+      const configBytes = new TextEncoder().encode(
+        JSON.stringify({
+          schemaVersion: 1,
+          title: "IPAB System Console",
+          defaultTab: "overview",
+        }),
+      );
+      const port = makeMockPort();
+      const { appChannel } = createPairedChannels();
+      const openChannel = vi.fn(() => Promise.resolve(appChannel));
+
+      let registeredHandler: ShutdownRequestHandler | null = null;
+      const unsubscribeSpy = vi.fn();
+      const onShutdownRequest = vi.fn((handler: ShutdownRequestHandler) => {
+        registeredHandler = handler;
+        return unsubscribeSpy;
+      });
+
+      const context: SystemConsoleHostContext &
+        IpabShutdownNegotiationExtension = {
+        abiVersion: 1,
+        appCid: "bafybeigppzkbrmf56wujffnqkzq3xyxknyvx6hxbxcwd4eylyuovh4k2cm",
+        capabilities: new Set([
+          "channels",
+          IPAB_SHUTDOWN_NEGOTIATION_CAPABILITY,
+        ]),
+        get: (_root, path) => {
+          if (path !== "resources/console-config.json") {
+            return Promise.reject(new Error(`Missing: ${String(path)}`));
+          }
+          return Promise.resolve(makeFileNode("bafkreiconfig", configBytes));
+        },
+        put: () => Promise.reject(new Error("unused")),
+        openChannel,
+        onShutdownRequest,
+        systemConsole: port,
+      };
+
+      let resolved = false;
+      const serverTask = startSystemConsole(context).then(() => {
+        resolved = true;
+      });
+
+      await vi.waitFor(() => {
+        expect(onShutdownRequest).toHaveBeenCalledTimes(1);
+      });
+      expect(registeredHandler).not.toBeNull();
+
+      // 1. Aborted signal in finalize() must skip shutdown and keep channel open
+      const abortedController = new AbortController();
+      abortedController.abort(new Error("cancelled"));
+      const abortedDecision = await registeredHandler!({
+        requestId: "req-aborted",
+        reason: "user_close",
+        graceMs: 5_000,
+        requestedAt: "2026-12-15T00:00:00.000Z",
+        signal: abortedController.signal,
+      });
+      expect(abortedDecision).toMatchObject({
+        accepted: true,
+        code: "CLEAN_CLOSE",
+      });
+      expect(
+        abortedDecision && abortedDecision.accepted
+          ? typeof abortedDecision.finalize
+          : "missing",
+      ).toBe("function");
+      if (abortedDecision && abortedDecision.accepted) {
+        await abortedDecision.finalize?.();
+      }
+      await Promise.resolve();
+      expect(resolved).toBe(false);
+      expect(appChannel.closed).toBe(false);
+      expect(unsubscribeSpy).not.toHaveBeenCalled();
+
+      // 2. Normal finalize() closes MCP server & channel gracefully and unregisters handler
+      const liveController = new AbortController();
+      const decision = await registeredHandler!({
+        requestId: "req-normal",
+        reason: "daemon_shutdown",
+        graceMs: 5_000,
+        requestedAt: "2026-12-15T00:00:01.000Z",
+        signal: liveController.signal,
+      });
+      expect(decision).toMatchObject({
+        accepted: true,
+        code: "CLEAN_CLOSE",
+      });
+      if (decision && decision.accepted) {
+        await decision.finalize?.();
+      }
+      await serverTask;
+      expect(resolved).toBe(true);
+      expect(appChannel.closed).toBe(true);
+      expect(unsubscribeSpy).toHaveBeenCalledTimes(1);
     });
   },
 );

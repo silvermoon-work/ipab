@@ -40,6 +40,12 @@ const MCP_OPEN_APP_SOURCE = `
 (async () => {
   const inputCid = process.argv[2];
   await ipab.beginOpenSession(inputCid);
+  ipab.onShutdownRequest(() => ({
+    accepted: true,
+    finalize: () => {
+      setTimeout(() => process.exit(0), 10);
+    },
+  }));
   const channel = await ipab.openChannel("ipab.mcp", {
     lifecycle: { kind: "open-v1" },
   });
@@ -100,9 +106,7 @@ const MCP_OPEN_APP_SOURCE = `
               structuredContent: { bundleCid: inputCid },
             },
           })
-        ).then(() => {
-          setTimeout(() => process.exit(0), 20);
-        });
+        );
         return;
       }
       if (name === "cancel") {
@@ -127,6 +131,12 @@ const MCP_OPEN_APP_SOURCE = `
 
 const MCP_EXEC_APP_SOURCE = `
 (async () => {
+  ipab.onShutdownRequest(() => ({
+    accepted: true,
+    finalize: () => {
+      setTimeout(() => process.exit(0), 10);
+    },
+  }));
   const channel = await ipab.openChannel("ipab.mcp");
   channel.onMessage((msg) => {
     if (!msg || typeof msg !== "object" || !("id" in msg)) return;
@@ -640,7 +650,7 @@ describe(
         expect(jsonC.reused).toBe(false);
 
         // Close second session s2 so only s1 remains for TC-08
-        await client.sessions.close(jsonC.sessionId, { save: false });
+        await client.sessions.close(jsonC.sessionId);
 
         // ---- TC-08: CLI open --wait + SIGINT detach + finish ----
         const cliMain = fileURLToPath(
@@ -686,7 +696,11 @@ describe(
           { env },
         );
         await wait2Attached;
-        await client.sessions.close(jsonA.sessionId, { save: true });
+        await client.sessions.call(jsonA.sessionId, {
+          tool: "finish",
+          arguments: {},
+        });
+        await client.sessions.close(jsonA.sessionId);
         const waited = await waitPromise;
         expect(waited.code, waited.err).toBe(0);
         const waitedJson = JSON.parse(waited.out) as {

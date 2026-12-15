@@ -250,10 +250,43 @@ function createStubBackend(overrides?: {
       calls.push({ method: "closeSession", args: [params] });
       return Promise.resolve({
         sessionId: "s1",
-        status: "closed",
+        status: "finished",
         saved: true,
         outputCid: "bafyout",
         published: { target: "ipab://local/doc", cid: "bafyout" },
+        negotiation: {
+          outcome: "exited_gracefully",
+          decision: "accepted",
+          appReason: null,
+          appCode: null,
+          timeoutPhase: null,
+          usedLegacyFallback: false,
+          exitCode: 0,
+          signal: null,
+        },
+      });
+    }),
+    requestGracefulShutdown: vi.fn((sessionId: string, options?: unknown) => {
+      calls.push({
+        method: "requestGracefulShutdown",
+        args: [sessionId, options],
+      });
+      return Promise.resolve({
+        sessionId,
+        status: "finished",
+        saved: true,
+        outputCid: "bafyout",
+        published: { target: "ipab://local/doc", cid: "bafyout" },
+        negotiation: {
+          outcome: "exited_gracefully",
+          decision: "accepted",
+          appReason: null,
+          appCode: null,
+          timeoutPhase: null,
+          usedLegacyFallback: false,
+          exitCode: 0,
+          signal: null,
+        },
       });
     }),
     fetchViewHtml: vi.fn((sessionId: string, viewUri?: string) => {
@@ -1316,7 +1349,6 @@ describe("daemon-mcp dispatchTool branch coverage", { tags: ["unit"] }, () => {
       (
         await server.dispatchTool("session_close", {
           sessionId: "s1",
-          save: true,
           publishTarget: "ipab://local/doc",
         })
       ).isError,
@@ -1526,9 +1558,37 @@ describe("daemon-mcp dispatchTool branch coverage", { tags: ["unit"] }, () => {
         closeSession: vi.fn(() =>
           Promise.resolve({
             sessionId: "s-ro",
-            status: "closed",
+            status: "finished",
             saved: false,
             outputCid: null,
+            negotiation: {
+              outcome: "exited_gracefully",
+              decision: "accepted",
+              appReason: null,
+              appCode: null,
+              timeoutPhase: null,
+              usedLegacyFallback: false,
+              exitCode: 0,
+              signal: null,
+            },
+          }),
+        ),
+        requestGracefulShutdown: vi.fn((sessionId: string) =>
+          Promise.resolve({
+            sessionId,
+            status: "finished",
+            saved: false,
+            outputCid: null,
+            negotiation: {
+              outcome: "exited_gracefully",
+              decision: "accepted",
+              appReason: null,
+              appCode: null,
+              timeoutPhase: null,
+              usedLegacyFallback: false,
+              exitCode: 0,
+              signal: null,
+            },
           }),
         ),
       },
@@ -1592,12 +1652,22 @@ describe("daemon-mcp dispatchTool branch coverage", { tags: ["unit"] }, () => {
 
     vi.spyOn(
       emptyStub.backend.sessionRegistry,
-      "closeSession",
+      "requestGracefulShutdown",
     ).mockResolvedValueOnce({
       sessionId: "s-exec-empty",
       status: "finished",
       saved: false,
       outputCid: EMPTY_UNIXFS_DIRECTORY_CID,
+      negotiation: {
+        outcome: "exited_gracefully",
+        decision: "accepted",
+        appReason: null,
+        appCode: null,
+        timeoutPhase: null,
+        usedLegacyFallback: false,
+        exitCode: 0,
+        signal: null,
+      },
     });
     const closedEmptyExec = await server.dispatchTool("session_close", {
       sessionId: "s-exec-empty",
@@ -1612,12 +1682,22 @@ describe("daemon-mcp dispatchTool branch coverage", { tags: ["unit"] }, () => {
 
     vi.spyOn(
       emptyStub.backend.sessionRegistry,
-      "closeSession",
+      "requestGracefulShutdown",
     ).mockResolvedValueOnce({
       sessionId: "s-exec-out",
       status: "finished",
       saved: false,
       outputCid: "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi",
+      negotiation: {
+        outcome: "exited_gracefully",
+        decision: "accepted",
+        appReason: null,
+        appCode: null,
+        timeoutPhase: null,
+        usedLegacyFallback: false,
+        exitCode: 0,
+        signal: null,
+      },
     });
     const closedWithOutput = await server.dispatchTool("session_close", {
       sessionId: "s-exec-out",

@@ -2,9 +2,15 @@ import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { describe, expect, it } from "vitest";
 import * as appSdk from "../src/index.js";
+import * as appSdkProtocol from "../src/protocol.js";
 import {
   IPAB_ABI_VERSION,
   IPAB_CHANNEL_DEFAULT_MAX_FRAME_BYTES,
+  IPAB_SHUTDOWN_CODE_MAX_CHARS,
+  IPAB_SHUTDOWN_GRACE_MAX_MS,
+  IPAB_SHUTDOWN_GRACE_MIN_MS,
+  IPAB_SHUTDOWN_NEGOTIATION_CAPABILITY,
+  IPAB_SHUTDOWN_REASON_MAX_CHARS,
   IpabAbiError,
   type IpabAppContext,
 } from "../src/index.js";
@@ -48,7 +54,36 @@ describe(
     it("exports authoritative ABI constants and does not export BundleInspection", () => {
       expect(IPAB_ABI_VERSION).toBe(1);
       expect(IPAB_CHANNEL_DEFAULT_MAX_FRAME_BYTES).toBe(1_048_576);
+      expect(IPAB_SHUTDOWN_NEGOTIATION_CAPABILITY).toBe("shutdown-negotiation");
+      expect(IPAB_SHUTDOWN_REASON_MAX_CHARS).toBe(1024);
+      expect(IPAB_SHUTDOWN_CODE_MAX_CHARS).toBe(64);
+      expect(IPAB_SHUTDOWN_GRACE_MIN_MS).toBe(500);
+      expect(IPAB_SHUTDOWN_GRACE_MAX_MS).toBe(30_000);
       expect("BundleInspection" in appSdk).toBe(false);
+    });
+
+    it("exports shutdown negotiation helpers and protocol guards from main and protocol entries", () => {
+      expect(typeof appSdk.hasShutdownNegotiation).toBe("function");
+      expect(typeof appSdk.registerShutdownHandler).toBe("function");
+
+      for (const symbol of [
+        "IPAB_SHUTDOWN_NEGOTIATION_CAPABILITY",
+        "IPAB_SHUTDOWN_REASON_MAX_CHARS",
+        "IPAB_SHUTDOWN_CODE_MAX_CHARS",
+        "IPAB_SHUTDOWN_GRACE_MIN_MS",
+        "IPAB_SHUTDOWN_GRACE_MAX_MS",
+        "IPAB_SHUTDOWN_REQUEST_ID_MAX_CHARS",
+        "IPAB_SHUTDOWN_CODE_PATTERN",
+        "isShutdownRequestReason",
+        "isShutdownRequestFrame",
+        "isShutdownCancelFrame",
+        "isShutdownResponseFrame",
+        "sanitizeShutdownReason",
+        "sanitizeShutdownCode",
+      ] as const) {
+        expect(symbol in appSdk).toBe(true);
+        expect(symbol in appSdkProtocol).toBe(true);
+      }
     });
 
     it("constructs IpabAbiError with code, name, message, and optional cause", () => {

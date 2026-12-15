@@ -748,7 +748,25 @@ function errorToPayload(cause: unknown): {
         ? 404
         : cause.code === "MAX_SESSIONS_REACHED"
           ? 429
-          : 400;
+          : cause.code === "SESSION_CLOSE_REJECTED" ||
+              cause.code === "SESSION_CLOSE_TIMEOUT" ||
+              cause.code === "SESSION_EXITED_ABNORMALLY" ||
+              cause.code === "DAEMON_SHUTDOWN_REJECTED"
+            ? 409
+            : 400;
+    const extraShutdownFields =
+      cause.code === "DAEMON_SHUTDOWN_REJECTED" &&
+      cause.details &&
+      typeof cause.details === "object"
+        ? {
+            ...(Array.isArray(cause.details.rejectedSessions)
+              ? { rejectedSessions: cause.details.rejectedSessions }
+              : {}),
+            ...(Array.isArray(cause.details.timedOutSessions)
+              ? { timedOutSessions: cause.details.timedOutSessions }
+              : {}),
+          }
+        : {};
     return {
       status,
       payload: {
@@ -756,6 +774,8 @@ function errorToPayload(cause: unknown): {
         message: cause.message,
         exitCode: cause.exitCode,
         phase: cause.phase,
+        ...extraShutdownFields,
+        ...(cause.details !== undefined ? { details: cause.details } : {}),
       },
     };
   }
@@ -777,13 +797,30 @@ function errorToPayload(cause: unknown): {
                   cause.code === "CONFLICT" ||
                   cause.code === "PATH_CONFLICT" ||
                   cause.code === "ALIAS_CONFLICT" ||
-                  cause.code === "INVALID_AUTHORITY_EPOCH"
+                  cause.code === "INVALID_AUTHORITY_EPOCH" ||
+                  cause.code === "SESSION_CLOSE_REJECTED" ||
+                  cause.code === "SESSION_CLOSE_TIMEOUT" ||
+                  cause.code === "SESSION_EXITED_ABNORMALLY" ||
+                  cause.code === "DAEMON_SHUTDOWN_REJECTED"
                 ? 409
                 : cause.code === "HUB_UNAVAILABLE"
                   ? 503
                   : cause.code === "UNSUPPORTED_OPERATION"
                     ? 501
                     : 400;
+    const extraShutdownFields =
+      cause.code === "DAEMON_SHUTDOWN_REJECTED" &&
+      cause.details &&
+      typeof cause.details === "object"
+        ? {
+            ...(Array.isArray(cause.details.rejectedSessions)
+              ? { rejectedSessions: cause.details.rejectedSessions }
+              : {}),
+            ...(Array.isArray(cause.details.timedOutSessions)
+              ? { timedOutSessions: cause.details.timedOutSessions }
+              : {}),
+          }
+        : {};
     return {
       status,
       payload: {
@@ -791,6 +828,7 @@ function errorToPayload(cause: unknown): {
         message: cause.message,
         exitCode: cause.exitCode,
         phase: cause.phase,
+        ...extraShutdownFields,
         ...(cause.details !== undefined ? { details: cause.details } : {}),
       },
     };
@@ -1307,7 +1345,7 @@ export class DaemonService {
 
   async close(): Promise<void> {
     this.previewThumbnailRegistry.clear();
-    await this.sessionRegistry.shutdown().catch(() => {});
+    await this.sessionRegistry.shutdown({ force: true }).catch(() => {});
     this.abortActiveRequests(
       new HostError("Daemon shutting down.", 143, "CANCELLED", "daemon"),
     );
@@ -2335,6 +2373,37 @@ export class DaemonService {
         },
       };
     }
+    if (method === "POST" && pathname === "/v1/daemon/shutdown") {
+      return {
+        pattern: "/v1/daemon/shutdown",
+        params: {},
+        handler: async ({ body }) => {
+          const force = optionalBoolean(body, "force") ?? false;
+          const res = await this.sessionRegistry.shutdown({ force });
+          if (!res.accepted) {
+            const allBlocking = [
+              ...res.rejectedSessions,
+              ...res.timedOutSessions,
+            ];
+            const summary = allBlocking
+              .map(
+                (item) =>
+                  `${item.sessionId} (${item.appCode ?? item.outcome}: ${item.appReason ?? "no reason"})`,
+              )
+              .join("; ");
+            throw new SessionRegistryError(
+              "DAEMON_SHUTDOWN_REJECTED",
+              `Daemon shutdown deferred because ${String(allBlocking.length)} session(s) rejected or timed out graceful shutdown: ${summary}. Resolve them or run "ipab daemon stop --force".`,
+              {
+                rejectedSessions: res.rejectedSessions,
+                timedOutSessions: res.timedOutSessions,
+              },
+            );
+          }
+          return { ok: true };
+        },
+      };
+    }
     if (method === "GET" && pathname === "/v1/daemon/status") {
       return {
         pattern: "/v1/daemon/status",
@@ -3031,6 +3100,11 @@ export class DaemonService {
           const pid = optionalNumber(body, "pid");
           const readOnly = optionalBoolean(body, "readOnly");
           const revision = optionalNumber(body, "revision");
+          const capabilities = Array.isArray(body.capabilities)
+            ? body.capabilities.filter(
+                (item): item is string => typeof item === "string",
+              )
+            : undefined;
           return this.sessionRegistry.registerCliSession({
             mode,
             ...(sessionId !== undefined ? { sessionId } : {}),
@@ -3043,6 +3117,7 @@ export class DaemonService {
             ...(pid !== undefined ? { pid } : {}),
             ...(readOnly !== undefined ? { readOnly } : {}),
             ...(revision !== undefined ? { revision } : {}),
+            ...(capabilities !== undefined ? { capabilities } : {}),
           });
         },
       };
@@ -3125,11 +3200,43 @@ export class DaemonService {
                   };
                 }
               }
+              let shutdownAck:
+                | {
+                    readonly requestId: string;
+                    readonly decision: "accepted" | "rejected" | "unhandled";
+                    readonly reason?: string;
+                    readonly code?: string;
+                  }
+                | undefined;
+              if (
+                body.shutdownAck &&
+                typeof body.shutdownAck === "object" &&
+                !Array.isArray(body.shutdownAck)
+              ) {
+                const ack = body.shutdownAck as Record<string, unknown>;
+                if (
+                  typeof ack.requestId === "string" &&
+                  ack.requestId.length > 0 &&
+                  (ack.decision === "accepted" ||
+                    ack.decision === "rejected" ||
+                    ack.decision === "unhandled")
+                ) {
+                  shutdownAck = {
+                    requestId: ack.requestId,
+                    decision: ack.decision,
+                    ...(typeof ack.reason === "string"
+                      ? { reason: ack.reason }
+                      : {}),
+                    ...(typeof ack.code === "string" ? { code: ack.code } : {}),
+                  };
+                }
+              }
               return this.sessionRegistry.heartbeatCliSession(id, {
                 ...(revision !== undefined ? { revision } : {}),
                 ...(webUrl !== undefined ? { webUrl } : {}),
                 ...(mcpUrl !== undefined ? { mcpUrl } : {}),
                 ...(checkpoint ? { checkpoint } : {}),
+                ...(shutdownAck ? { shutdownAck } : {}),
               });
             },
           };
@@ -3146,11 +3253,21 @@ export class DaemonService {
                   : optionalString(body, "outputCid");
               const crashed = optionalBoolean(body, "crashed");
               const errorText = optionalString(body, "error");
+              const exitCode =
+                body.exitCode === null
+                  ? null
+                  : optionalNumber(body, "exitCode");
+              const signal =
+                body.signal === null ? null : optionalString(body, "signal");
+              const cancelled = optionalBoolean(body, "cancelled");
               return this.sessionRegistry.unregisterCliSession(id, {
                 ...(saved !== undefined ? { saved } : {}),
                 ...(outputCid !== undefined ? { outputCid } : {}),
                 ...(crashed !== undefined ? { crashed } : {}),
                 ...(errorText !== undefined ? { error: errorText } : {}),
+                ...(exitCode !== undefined ? { exitCode } : {}),
+                ...(signal !== undefined ? { signal } : {}),
+                ...(cancelled !== undefined ? { cancelled } : {}),
               });
             },
           };
@@ -3159,14 +3276,66 @@ export class DaemonService {
           return {
             pattern: "/v1/sessions/:id/close",
             params: { id },
-            handler: ({ body }) => {
+            handler: async ({ body }) => {
               const save = optionalBoolean(body, "save");
+              if (save === true) {
+                throw new SessionRegistryError(
+                  "VALIDATION_ERROR",
+                  'The "save: true" close option is no longer supported; call the application\'s own save tool before closing, or omit "save" for graceful shutdown negotiation.',
+                  { sessionId: id },
+                  2,
+                );
+              }
               const publishTarget = optionalString(body, "publishTarget");
-              return this.sessionRegistry.closeSession({
-                sessionId: id,
-                ...(save !== undefined ? { save } : {}),
-                ...(publishTarget !== undefined ? { publishTarget } : {}),
-              });
+              const res = await this.sessionRegistry.requestGracefulShutdown(
+                id,
+                {
+                  reason: "user_close",
+                  ...(publishTarget !== undefined ? { publishTarget } : {}),
+                },
+              );
+              const neg = res.negotiation;
+              if (neg.outcome === "rejected") {
+                throw new SessionRegistryError(
+                  "SESSION_CLOSE_REJECTED",
+                  neg.appReason ??
+                    `Session "${id}" rejected graceful shutdown.`,
+                  {
+                    sessionId: id,
+                    status: res.status,
+                    outcome: neg.outcome,
+                    negotiation: neg,
+                    canForceKill: true,
+                  },
+                );
+              }
+              if (neg.outcome === "timed_out") {
+                throw new SessionRegistryError(
+                  "SESSION_CLOSE_TIMEOUT",
+                  neg.appReason ??
+                    `Session "${id}" timed out during graceful shutdown (${neg.timeoutPhase ?? "unknown"}); host did not force kill. Retry or run "ipab session kill ${id}".`,
+                  {
+                    sessionId: id,
+                    status: res.status,
+                    outcome: neg.outcome,
+                    negotiation: neg,
+                    canForceKill: true,
+                  },
+                );
+              }
+              if (neg.outcome === "exited_abnormally") {
+                throw new SessionRegistryError(
+                  "SESSION_EXITED_ABNORMALLY",
+                  `Session "${id}" exited abnormally during shutdown (code=${String(neg.exitCode)}, signal=${String(neg.signal)}).`,
+                  {
+                    sessionId: id,
+                    status: res.status,
+                    outcome: neg.outcome,
+                    negotiation: neg,
+                  },
+                );
+              }
+              return res;
             },
           };
         }
@@ -7046,6 +7215,11 @@ export class DaemonService {
       session.pid = pid;
     }
     const readOnly = optionalBoolean(body, "readOnly");
+    const capabilities = Array.isArray(body.capabilities)
+      ? body.capabilities.filter(
+          (item): item is string => typeof item === "string",
+        )
+      : undefined;
 
     try {
       const registered = await this.sessionRegistry.registerCliChannelSession({
@@ -7058,6 +7232,7 @@ export class DaemonService {
         appCid: session.record.appCid,
         pid: pid ?? session.pid ?? null,
         readOnly: readOnly ?? session.record.origin === "exec",
+        ...(capabilities !== undefined ? { capabilities } : {}),
       });
       channel.sessionId = registered.session.sessionId;
       return {
@@ -9611,10 +9786,15 @@ export class DaemonService {
   }
 }
 
-export function createDaemonApiHandler(
-  service: DaemonService,
-): (request: IncomingMessage, response: ServerResponse) => Promise<boolean> {
-  return (request, response) => service.handleRequest(request, response);
+export function createDaemonApiHandler(service: DaemonService): ((
+  request: IncomingMessage,
+  response: ServerResponse,
+) => Promise<boolean>) & {
+  readonly handlesDaemonShutdown: true;
+} {
+  const handler = (request: IncomingMessage, response: ServerResponse) =>
+    service.handleRequest(request, response);
+  return Object.assign(handler, { handlesDaemonShutdown: true as const });
 }
 
 export { isLocalSwarm };

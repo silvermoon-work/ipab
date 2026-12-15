@@ -148,7 +148,7 @@ function makeClient(
   const allEntries = Object.values(entriesByPath).flat();
   const byPath = new Map(allEntries.map((entry) => [entry.path, entry]));
   return {
-    overview: vi.fn(),
+    overview: vi.fn(() => Promise.reject(new Error("unused"))),
     swarms: vi.fn(() => Promise.resolve(makeSwarmsResponse())),
     profile: vi.fn(() =>
       Promise.resolve({

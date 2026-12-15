@@ -57,8 +57,13 @@ import {
   type SetSessionNoteResult,
 } from "./session-note.js";
 
-export type ConsolePermission =
-  "observe" | "close-session" | "embed-session" | "edit-session-note";
+const consolePermissions = [
+  "daemon.observe",
+  "session.close",
+  "session.embed",
+  "session.note.edit",
+] as const;
+export type ConsolePermission = (typeof consolePermissions)[number];
 
 export interface ConsoleGrant {
   readonly runId: string;
@@ -577,7 +582,7 @@ export interface SystemConsolePorts {
   readonly stateDir: string;
   readonly generation: string;
   readonly now?: () => number;
-  readonly isRunActive: (runId: string) => boolean;
+  readonly isRunActive: (runId: string, appCid: string) => boolean;
   readonly currentBuiltinConsoleCid: () => string | null;
   readonly listActiveRuns: () => readonly ActiveRunSnapshot[];
   readonly listHistoryRuns: (
@@ -1106,6 +1111,17 @@ function isSafeLoopbackUrl(url: string | null): string | null {
   }
 }
 
+function validConsolePermissions(
+  value: unknown,
+): value is readonly ConsolePermission[] {
+  return (
+    Array.isArray(value) &&
+    value.every((item: unknown) =>
+      consolePermissions.some((permission) => permission === item),
+    )
+  );
+}
+
 export function createConsoleGrant(params: {
   readonly runId: string;
   readonly appCid: string;
@@ -1114,6 +1130,9 @@ export function createConsoleGrant(params: {
   readonly permissions?: readonly ConsolePermission[];
 }): ConsoleGrant | null {
   if (!params.currentBuiltinConsoleCid) return null;
+  const permissions =
+    params.permissions === undefined ? consolePermissions : params.permissions;
+  if (!validConsolePermissions(permissions)) return null;
   let normalizedApp: string;
   let normalizedBuiltin: string;
   try {
@@ -1128,15 +1147,7 @@ export function createConsoleGrant(params: {
   return Object.freeze({
     runId: params.runId,
     appCid: normalizedApp,
-    permissions: Object.freeze(
-      params.permissions ??
-        ([
-          "observe",
-          "close-session",
-          "embed-session",
-          "edit-session-note",
-        ] as const),
-    ),
+    permissions: Object.freeze([...permissions]),
     generation: params.generation,
   });
 }
@@ -1415,7 +1426,7 @@ export class SystemConsoleHost {
         "System Console grant expired after Daemon restart.",
       );
     }
-    if (!this.ports.isRunActive(grant.runId)) {
+    if (!this.ports.isRunActive(grant.runId, grant.appCid)) {
       throw consoleError(
         "CONSOLE_FORBIDDEN",
         "System Console grant is no longer active because the run has ended.",
@@ -1428,30 +1439,27 @@ export class SystemConsoleHost {
         "Built-in System Console CID is unavailable.",
       );
     }
-    let normalizedExpected: string | null;
+    let normalizedExpected: string;
+    let normalizedGrant: string;
     try {
       normalizedExpected = CID.parse(expectedBuiltinCid).toV1().toString();
+      normalizedGrant = CID.parse(grant.appCid).toV1().toString();
     } catch {
-      normalizedExpected = null;
+      throw consoleError(
+        "CONSOLE_FORBIDDEN",
+        "Invalid System Console grant or built-in App CID.",
+      );
     }
-    if (normalizedExpected !== null) {
-      let normalizedGrant: string;
-      try {
-        normalizedGrant = CID.parse(grant.appCid).toV1().toString();
-      } catch {
-        throw consoleError(
-          "CONSOLE_FORBIDDEN",
-          "System Console grant contains an invalid appCid.",
-        );
-      }
-      if (normalizedGrant !== normalizedExpected) {
-        throw consoleError(
-          "CONSOLE_FORBIDDEN",
-          "System Console grant appCid does not match the current built-in System Console CID.",
-        );
-      }
+    if (normalizedGrant !== normalizedExpected) {
+      throw consoleError(
+        "CONSOLE_FORBIDDEN",
+        "System Console grant appCid does not match the current built-in System Console CID.",
+      );
     }
-    if (!grant.permissions.includes(permission)) {
+    if (
+      !validConsolePermissions(grant.permissions) ||
+      !grant.permissions.includes(permission)
+    ) {
       throw consoleError(
         "CONSOLE_FORBIDDEN",
         `Caller lacks required "${permission}" System Console permission.`,
@@ -1461,7 +1469,7 @@ export class SystemConsoleHost {
   }
 
   assertEmbedAuthorized(grant: ConsoleGrant | null | undefined): ConsoleGrant {
-    return this.assertAuthorized(grant, "embed-session");
+    return this.assertAuthorized(grant, "session.embed");
   }
 
   private async withConcurrencySlot<T>(
@@ -2035,7 +2043,7 @@ export class SystemConsoleHost {
     rawRequest: unknown,
     signal: AbortSignal,
   ): Promise<unknown> {
-    const caller = this.assertAuthorized(grant, "observe");
+    const caller = this.assertAuthorized(grant, "daemon.observe");
     const req = asPlainObject(rawRequest, "console query");
     const kind = typeof req.kind === "string" ? req.kind : "";
     if (!ALLOWED_QUERY_KINDS.has(kind)) {
@@ -2990,7 +2998,7 @@ export class SystemConsoleHost {
     readonly failed: number;
     readonly connections: readonly ConsoleConnectionEntry[];
   }> {
-    const caller = this.assertAuthorized(grant, "observe");
+    const caller = this.assertAuthorized(grant, "daemon.observe");
     const req =
       rawRequest === undefined || rawRequest === null
         ? {}
@@ -3648,7 +3656,7 @@ export class SystemConsoleHost {
     rawRequest: unknown,
     signal: AbortSignal,
   ): Promise<SetSessionNoteResult> {
-    this.assertAuthorized(grant, "edit-session-note");
+    this.assertAuthorized(grant, "session.note.edit");
     signal.throwIfAborted();
     const req = asPlainObject(rawRequest, "set session note");
     assertAllowedKeys(
@@ -3692,7 +3700,7 @@ export class SystemConsoleHost {
     rawRequest: unknown,
     signal: AbortSignal,
   ): Promise<ConsoleClosePreviewResult> {
-    const caller = this.assertAuthorized(grant, "close-session");
+    const caller = this.assertAuthorized(grant, "session.close");
     signal.throwIfAborted();
     const req = asPlainObject(rawRequest, "close preview");
     assertAllowedKeys(req, ["sessionId", "action"], "close preview");
@@ -3843,7 +3851,7 @@ export class SystemConsoleHost {
     rawRequest: unknown,
     signal: AbortSignal,
   ): Promise<CloseOperationRecord> {
-    const caller = this.assertAuthorized(grant, "close-session");
+    const caller = this.assertAuthorized(grant, "session.close");
     signal.throwIfAborted();
     const req = asPlainObject(rawRequest, "close commit");
     assertAllowedKeys(

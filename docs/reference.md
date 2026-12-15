@@ -464,6 +464,7 @@ IPAB 仍只执行 Node 入口，不新增 Browser profile。框架不解释 View
 entry: src/main.ts
 resources: []
 supportedSchemas: []
+# capabilities: [session.embed]
 build:
   includeSource: true
 app:
@@ -488,6 +489,20 @@ i18n 与类型源文件。
 两种格式使用严格数据解析，拒绝重复键、未知字段／非法类型；注释和格式不参与
 App 身份。不加载 JS 配置、不执行 hooks。
 
+- 可选顶层 `capabilities` 仅接受 `[]`（等同省略）或 `[session.embed]`。
+  默认 Node 与 `ipab-prebuild` 策略都经 `@ipab/cli/devtools` 的 `prepareApp`
+  生成声明，再执行
+  `ipab bundle assemble dist/prepared-app --output dist/app.car`。
+  `ipab bundle build SOURCE` 面向已展开的 Bundle 目录，不编译 `ipab.yaml`。
+  `app.capabilities`、重复、旧名、大小写变体及其他权限均被拒绝。
+  请求嵌入时保留 `resources/ipab-capabilities.v1.json`：即使只是大小写不同，
+  资源文件和目录也不得占据该位置。未请求时不生成、也不覆盖已有资源。
+  独立制包时该普通文件必须是 UTF-8
+  `{"version":1,"capabilities":["session.embed"]}` 加一个 LF，不带 BOM。
+  宿主只认已验证 App 根下的规范字节；缺失、非规范或超过 1 KiB 都不授予能力。
+  不改 `app.json`、`node-app.v1` 或类型绑定。还需将最终 **App CID** 加入
+  Daemon 的 `IPAB_SESSION_EMBED_ALLOWLIST` 并重启，见
+  [嵌入与授权](open-app.md#embedding-child-sessions)。
 - 入口必须是 `src/` 下的 `.ts` 文件，并实际包含于项目 `tsconfig.json`。
   显式执行项目 `node_modules/typescript/bin/tsc`，强制严格检查与 noEmit，
   不允许 noCheck 跳过检查；缺依赖时失败并提示显式安装，不回退全局 tsc。

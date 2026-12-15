@@ -444,6 +444,8 @@ describe("daemon-embed-http (TC-E16..TC-E20)", () => {
       runHost,
       getDaemonPort: () => daemonPort,
       getBuiltinConsoleCid: () => consoleAppCid,
+      isRunEmbedCapable: (_run, app) =>
+        app === consoleAppCid || app === childAppCid,
       isProcessAlive: () => true,
       startManagedApp: () => prebuilt[mockIdx++]!,
     });
@@ -490,7 +492,7 @@ describe("daemon-embed-http (TC-E16..TC-E20)", () => {
     };
   }
 
-  it("TC-E16 & TC-E17: scopes static asset frame-src to active depth-0 embed-capable parents, switches cache-control, and keeps 404/CSP baseline intact", async () => {
+  it("TC-12: scopes frame-src to authorized views, not asset CIDs or depth", async () => {
     const fx = await setupHttpFixture("tc-e16-17");
     const { port, registry } = fx;
     const host127 = `127.0.0.1:${String(port)}`;
@@ -504,9 +506,9 @@ describe("daemon-embed-http (TC-E16..TC-E20)", () => {
     ).session;
     const childSession = (await registry.execSession({ app: fx.childAppCid }))
       .session;
-    // Even if childSession has embedCapable=true, once embedded at depth=1 its assets MUST NOT get frame-src allowlist!
-    registry.setSessionEmbedCapable(childSession.sessionId, true);
-    await registry.embedManager.openEmbed(
+    const other = (await registry.execSession({ app: fx.childBAppCid }))
+      .session;
+    const handle = await registry.embedManager.openEmbed(
       consoleSession.sessionId,
       { kind: "session", sessionId: childSession.sessionId },
       { kind: "privileged-console" },
@@ -531,10 +533,42 @@ describe("daemon-embed-http (TC-E16..TC-E20)", () => {
     expect(ordCsp).toContain("object-src 'none';");
     expect(ordCsp).not.toContain("frame-ancestors");
 
-    // 2. Depth >= 1 child asset keeps frame-src 'none'
-    expect(registry.isEmbedCapableAssetBundleCid(fx.childAssetsCid)).toBe(
-      false,
+    expect(registry.resolveViewFramePath(other.sessionId)).toBe(
+      `/ui/r/${fx.childAssetsCid}/index.html`,
     );
+    if (handle.uiKind !== "mcp-app") throw new Error("missing MCP view");
+    const entry = new URL(handle.frameUrl);
+    const granted = entry.pathname + entry.search;
+    expect(entry.searchParams.get("viewGrant")).toMatch(/^[\w-]{32}$/);
+    const request = (path: string) =>
+      sendRawHttp({ port, method: "HEAD", path, headers: { host: host127 } });
+    expect((await request(granted)).headers["cache-control"]).toBe(
+      "private, no-cache",
+    );
+    for (const path of [
+      granted + "&viewGrant=other",
+      granted.replace("index.html", "other.js"),
+      granted + "bad",
+    ]) {
+      const invalid = await request(path);
+      expect(invalid.status).toBe(404);
+      expect(invalid.headers["cache-control"]).toBe("no-store");
+      expect(invalid.headers["content-security-policy"]).toContain(
+        "frame-src 'none'",
+      );
+    }
+    const read = registry.readActiveAssetBundleFile.bind(registry);
+    vi.spyOn(registry, "readActiveAssetBundleFile").mockImplementationOnce(
+      async (...args) => {
+        const result = await read(...args);
+        await registry.embedManager.detachEmbed(consoleSession.sessionId, {
+          embedId: handle.embedId,
+        });
+        return result;
+      },
+    );
+    expect((await request(granted)).status).toBe(404);
+    expect((await request(granted)).status).toBe(404);
     const childRes = await sendRawHttp({
       port,
       method: "GET",
@@ -546,12 +580,14 @@ describe("daemon-embed-http (TC-E16..TC-E20)", () => {
       "frame-src 'none';",
     );
 
-    // 3. Active depth-0 embed-capable parent gets BOTH loopback origins in frame-src & private, no-cache
+    const consolePath = registry.resolveViewFramePath(
+      consoleSession.sessionId,
+    )!;
     const expectedDualFrameSrc = `frame-src http://127.0.0.1:${String(port)}/ui/r/ http://localhost:${String(port)}/ui/r/;`;
     const con127 = await sendRawHttp({
       port,
       method: "GET",
-      path: `/ui/r/${fx.consoleAssetsCid}/index.html`,
+      path: consolePath,
       headers: { host: host127 },
     });
     expect(con127.status).toBe(200);
@@ -564,7 +600,7 @@ describe("daemon-embed-http (TC-E16..TC-E20)", () => {
     const conLocal = await sendRawHttp({
       port,
       method: "GET",
-      path: `/ui/r/${fx.consoleAssetsCid}/index.html`,
+      path: consolePath,
       headers: { host: hostLocal },
     });
     expect(conLocal.status).toBe(200);
@@ -574,9 +610,7 @@ describe("daemon-embed-http (TC-E16..TC-E20)", () => {
 
     // 4. After closing consoleSession, CID is no longer embed-capable and is reclaimed (404)
     await registry.closeSession({ sessionId: consoleSession.sessionId });
-    expect(registry.isEmbedCapableAssetBundleCid(fx.consoleAssetsCid)).toBe(
-      false,
-    );
+    expect((await request(consolePath)).status).toBe(404);
     const reclaimedRes = await sendRawHttp({
       port,
       method: "GET",
@@ -678,7 +712,7 @@ describe("daemon-embed-http (TC-E16..TC-E20)", () => {
     expect(res.body).not.toContain("close-session-btn");
     expect(res.body).not.toContain("draft-banner");
     expect(res.body).toContain(
-      `<iframe id="app-frame" class="app-frame" sandbox="allow-scripts allow-forms" src="/ui/r/${fx.childAssetsCid}/index.html"></iframe>`,
+      `<iframe id="app-frame" class="app-frame" sandbox="allow-scripts allow-forms" src="/ui/r/${fx.childAssetsCid}/index.html${new URL(handle.frameUrl).search}"></iframe>`,
     );
     expect(res.body).not.toContain("allow-same-origin");
 
@@ -1151,11 +1185,10 @@ describe("daemon-embed-http (TC-E16..TC-E20)", () => {
     expect(sse4.chunks.join("")).toBe("");
     sse4.abort();
 
-    // 4a. Violated depth invariant triggers 403 EMBED_NESTING_FORBIDDEN on /embed & /embed/rpc
+    // 4a. A path back to the same ancestor App invalidates both HTTP routes.
     const childRec = registry.getEmbedSessionRecord(childSession.sessionId)!;
-    // Simulate a violated depth invariant by placing child at depth > maxEmbedDepth via another child edge
     childRec.childEmbedIds.add("emb_simulated_subchild");
-    const grandChild = (await registry.execSession({ app: fx.childBAppCid }))
+    const grandChild = (await registry.execSession({ app: fx.consoleAppCid }))
       .session;
     (
       registry.embedManager as unknown as {

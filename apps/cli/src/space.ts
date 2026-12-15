@@ -18,6 +18,10 @@ import { randomUUID } from "node:crypto";
 import { ReadableStream as NodeReadableStream } from "node:stream/web";
 import { appDescription, appSchemaCid } from "./app-definition.js";
 import { readSupportedSchemas } from "./supported-schemas.js";
+import {
+  readCapabilityDeclaration,
+  type AppCapabilityDeclaration,
+} from "./app-capabilities.js";
 export { appSchema, appSchemaCid } from "./app-definition.js";
 import { CHUNK_BYTES, relativePath } from "./space-path.js";
 export {
@@ -96,6 +100,7 @@ export async function loadApp(
   path: string;
   source: Uint8Array;
   supportedSchemas: ReadonlySet<string>;
+  capabilityDeclaration: AppCapabilityDeclaration;
 }> {
   const bundle = await validatedBundle(root, store, owner, signal);
   if (
@@ -147,6 +152,7 @@ export async function loadApp(
   return {
     path,
     supportedSchemas,
+    capabilityDeclaration: await readCapabilityDeclaration(bundle, signal),
     source: await bytes(await bundle.readFile(path), 8 * 1024 * 1024),
   };
 }

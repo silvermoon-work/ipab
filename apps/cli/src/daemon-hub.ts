@@ -207,7 +207,7 @@ async function storeHasBlock(
   }
 }
 
-async function copyReachableBlocks(
+export async function copyReachableBlocks(
   sourceStore: IpfsStore,
   targetStore: IpfsStore,
   rootCid: CID,

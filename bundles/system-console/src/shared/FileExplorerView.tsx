@@ -648,7 +648,7 @@ export function FileExplorerView({
           {!selectedSwarm
             ? (swarmCtx.selectionNotice ??
               swarmCtx.catalogError ??
-              "当前未选择有效 Swarm，请在右上角「Swarm & Profile」菜单中选择空间。")
+              "请在右上角选择一个空间。")
             : `空间 "${selectedSwarm.displayName}" 当前状态为 ${selectedSwarm.availability}${
                 selectedSwarm.errorMessage
                   ? `（${selectedSwarm.errorMessage}）`
@@ -1058,13 +1058,11 @@ export function FileExplorerView({
                     data-testid="explorer-truncation"
                   >
                     <span>
-                      结果已截断：当前展示前 {explorer.entries.length} 项
+                      仅显示前 {explorer.entries.length} 项
                       {explorer.listResponse.total !== null
                         ? `（共 ${explorer.listResponse.total} 项）`
                         : ""}
-                      ，未显示全部内容。
-                      {!explorer.listResponse.nextCursor &&
-                        "请缩小范围或逐层浏览。"}
+                      ，请缩小范围。
                     </span>
                     {explorer.listResponse.nextCursor && (
                       <button

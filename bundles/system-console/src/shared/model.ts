@@ -16,6 +16,16 @@ import type {
 } from "@ipab/mcp-apps-sdk/view";
 
 export const CONSOLE_VIEW_URI = "ui://ipab/system-console";
+export const CONSOLE_APP_TITLE = "@ipab/system-console";
+
+export function isConsoleSession(target: {
+  readonly viewUri?: string | null;
+  readonly appTitle?: string | null;
+}): boolean {
+  return (
+    target.viewUri === CONSOLE_VIEW_URI || target.appTitle === CONSOLE_APP_TITLE
+  );
+}
 
 export type PrimaryWorkspace = "files" | "runs";
 

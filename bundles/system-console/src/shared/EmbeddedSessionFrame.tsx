@@ -67,6 +67,7 @@ export interface EmbeddedSessionFrameProps {
   readonly onOpenExternal?: (webUrl: string) => void;
   readonly onBrowseInnerFiles?: () => void;
   readonly onViewLogs?: () => void;
+  readonly fallbackWebUrl?: string | null;
   readonly testId?: string;
 }
 
@@ -174,6 +175,7 @@ export function EmbeddedSessionFrame({
   onOpenExternal,
   onBrowseInnerFiles,
   onViewLogs,
+  fallbackWebUrl,
   testId = "embedded-session-frame",
 }: EmbeddedSessionFrameProps) {
   const requestKey = useMemo(() => buildRequestKey(request), [request]);
@@ -469,8 +471,10 @@ export function EmbeddedSessionFrame({
     ) {
       return safeLoopbackHref(frameState.reason.webUrl);
     }
-    return getHandleWebUrl(activeHandle);
-  }, [frameState, activeHandle]);
+    return (
+      getHandleWebUrl(activeHandle) ?? safeLoopbackHref(fallbackWebUrl ?? null)
+    );
+  }, [frameState, activeHandle, fallbackWebUrl]);
 
   const handleRetry = useCallback(() => {
     setRetryCount((prev) => prev + 1);
@@ -641,10 +645,7 @@ export function EmbeddedSessionFrame({
             <strong>宿主安全策略限制（CSP）</strong>
           </div>
           <p className="embed-card-text">
-            当前 MCP 宿主的安全策略阻止加载本地多文件应用帧（
-            <span className="mono">{reason.blockedUri || "127.0.0.1"}</span>
-            ，规则 <span className="mono">{reason.violatedDirective}</span>
-            ），请前往 Daemon Web UI 打开完整应用。
+            当前宿主限制内嵌加载，请改用浏览器打开。
           </p>
           {renderWebUiActions(false)}
         </div>
@@ -663,9 +664,8 @@ export function EmbeddedSessionFrame({
             <strong>应用视图加载超时</strong>
           </div>
           <p className="embed-card-text">
-            应用视图在 {formatSeconds(reason.elapsedMs)}{" "}
-            内未完成加载（可能受宿主网络限制或应用启动较慢），请尝试重试嵌入或在
-            Daemon Web UI 中打开。
+            加载超时（{formatSeconds(reason.elapsedMs)}
+            ），可重试或改用浏览器打开。
           </p>
           {renderWebUiActions(true)}
         </div>
@@ -684,8 +684,8 @@ export function EmbeddedSessionFrame({
             <strong>MCP Apps 协议握手超时</strong>
           </div>
           <p className="embed-card-text">
-            应用静态资源已加载，但未在 {formatSeconds(reason.elapsedMs)} 内完成
-            MCP Apps 协议握手。
+            应用响应超时（{formatSeconds(reason.elapsedMs)}
+            ），可重试或改用浏览器打开。
           </p>
           {renderWebUiActions(true)}
         </div>
@@ -790,10 +790,7 @@ export function EmbeddedSessionFrame({
             <FolderOpen size={16} aria-hidden="true" />
             <strong>尚未绑定默认打开应用</strong>
           </div>
-          <p className="embed-card-text">
-            该 Bundle 尚未绑定默认应用，可点击「进入内部文件」浏览内容，或通过{" "}
-            <code className="mono">ipab app associate</code> 绑定默认打开应用。
-          </p>
+          <p className="embed-card-text">未设置默认应用，可查看内部文件。</p>
           {onBrowseInnerFiles && (
             <div className="row-actions embed-card-actions">
               <button
@@ -835,6 +832,23 @@ export function EmbeddedSessionFrame({
               </button>
             </div>
           )}
+        </div>
+      );
+    }
+
+    if (code === "EMBED_SELF_APP_FORBIDDEN") {
+      return (
+        <div
+          className="embed-degraded-card"
+          role="status"
+          data-testid="embed-error-EMBED_SELF_APP_FORBIDDEN"
+        >
+          <div className="embed-card-head">
+            <AlertTriangle size={16} aria-hidden="true" />
+            <strong>无法嵌套打开</strong>
+          </div>
+          <p className="embed-card-text">不支持在控制台内嵌套打开控制台。</p>
+          {safeWebUrl && renderWebUiActions(false)}
         </div>
       );
     }

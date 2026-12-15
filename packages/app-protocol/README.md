@@ -10,9 +10,14 @@ adapts legacy contexts, starts a process, or implements App-side stream helpers.
 Those conveniences remain in `@ipab/app-sdk` in `silvermoon-work/ipab-sdk`.
 
 The initial candidate is `0.1.0-rc.0`, not a published version. Package-name
-research through npmx.dev was rate-limited; the configured official registry
-returned an explicit package 404 on 2026-12-15. Recheck availability before any
-separately authorized publication.
+research through npmx.dev was rate-limited. The configured official registry
+initially returned a package 404; a later read-only check found bootstrap
+placeholders `0.0.0-stage` (2026-12-15T15:49:00.764Z) and `0.0.0`
+(2026-12-15T15:52:08.207Z), with `latest` pointing to `0.0.0`. The package now
+exists, but the target `0.1.0-rc.0` is still unavailable. These placeholders
+prove neither usable protocol implementation nor Publisher configuration or
+publication authority. Do not overwrite or use them as a fallback. Recheck
+registry eligibility before any separately authorized publication.
 
 ## Compatibility and release order
 

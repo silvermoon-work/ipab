@@ -31,6 +31,7 @@ import {
   parseBundleManifest,
   parseBundlePreview,
   parseBundleType,
+  validateBundleSnapshotPath,
   validateBundleThumbnailPath,
   ContentBundleError,
 } from "@ipab/bundle";
@@ -119,13 +120,20 @@ async function definitionAt(path: string, options: AuthoringOptions) {
     await localFile(path, bundleLimits.parsingBytes, options),
   );
 }
-async function protectedPreviewPaths(
+export async function deriveProtectedPreviewPaths(
   tree: Awaited<ReturnType<typeof filesystemTree>>,
   manifest: BundleManifest | undefined,
-  options: AuthoringOptions,
+  options: AuthoringOptions = {},
 ): Promise<string[]> {
   if (!manifest?.preview) return [];
+  const seen = new Set<string>([manifest.preview]);
   const paths = [manifest.preview];
+  const addPath = (candidate: string): void => {
+    if (!seen.has(candidate)) {
+      seen.add(candidate);
+      paths.push(candidate);
+    }
+  };
   try {
     const previewBytes = await readBytes(
       tree,
@@ -136,15 +144,30 @@ async function protectedPreviewPaths(
     const preview = parseBundlePreview(
       previewBytes,
       bundleLimits.previewManifestBytes,
+      undefined,
+      { maxSnapshots: bundleLimits.previewMaxSnapshots, manifest },
     );
     if (preview.thumbnail) {
-      paths.push(validateBundleThumbnailPath(preview.thumbnail.path, manifest));
+      addPath(validateBundleThumbnailPath(preview.thumbnail.path, manifest));
+    }
+    if (preview.snapshots) {
+      for (const snapshot of preview.snapshots) {
+        addPath(validateBundleSnapshotPath(snapshot.path, manifest));
+      }
     }
   } catch (cause) {
     if (options.signal?.aborted) throw cause;
     // Missing or malformed preview manifests are reported with exact diagnostics by openBundle/encodeBundleCar.
   }
   return paths;
+}
+
+async function protectedPreviewPaths(
+  tree: Awaited<ReturnType<typeof filesystemTree>>,
+  manifest: BundleManifest | undefined,
+  options: AuthoringOptions,
+): Promise<string[]> {
+  return deriveProtectedPreviewPaths(tree, manifest, options);
 }
 export async function selectedTree(
   root: string,

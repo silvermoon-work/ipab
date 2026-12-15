@@ -2,6 +2,7 @@ import { readBundleCardPreview, type BundleCardPreview } from "@ipab/bundle";
 import type { IpfsStore } from "@ipab/ipfs-store";
 import { CID } from "multiformats/cid";
 import {
+  buildPreviewSnapshotUrl,
   buildPreviewThumbnailUrl,
   type BundleCardPreviewCache,
   type PreviewThumbnailRegistry,
@@ -41,14 +42,18 @@ function formatConsoleCardPreview(
   preview: BundleCardPreview,
   previewContext?: ConsoleFsPreviewContext,
 ): ConsoleCardPreview {
+  if (
+    (preview.thumbnail !== null || preview.snapshots.length > 0) &&
+    previewContext?.previewRegistry &&
+    previewContext.scopeId
+  ) {
+    previewContext.previewRegistry.authorize(
+      previewContext.scopeId,
+      preview.cid,
+    );
+  }
   let thumbnail: ConsoleCardPreview["thumbnail"] = null;
   if (preview.thumbnail !== null) {
-    if (previewContext?.previewRegistry && previewContext.scopeId) {
-      previewContext.previewRegistry.authorize(
-        previewContext.scopeId,
-        preview.cid,
-      );
-    }
     thumbnail = {
       mimeType: preview.thumbnail.mimeType,
       bytes: preview.thumbnail.bytes,
@@ -58,11 +63,25 @@ function formatConsoleCardPreview(
       url: buildPreviewThumbnailUrl(previewContext?.baseOrigin, preview.cid),
     };
   }
+  const snapshots = preview.snapshots.map((snapshot) => ({
+    id: snapshot.id,
+    title: snapshot.title,
+    alt: snapshot.alt,
+    width: snapshot.width,
+    height: snapshot.height,
+    mimeType: snapshot.mimeType,
+    url: buildPreviewSnapshotUrl(
+      preview.cid,
+      snapshot.id,
+      previewContext?.baseOrigin,
+    ),
+  }));
   return {
     title: preview.title,
     description: preview.description,
     layout: preview.layout,
     thumbnail,
+    snapshots,
     source: preview.source,
     degradedReason: preview.degradedReason,
   };

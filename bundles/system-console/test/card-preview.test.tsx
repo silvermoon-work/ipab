@@ -4,6 +4,7 @@ import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ArtifactCard } from "../src/shared/ArtifactCard.js";
 import { ConsoleApp } from "../src/shared/ConsoleApp.js";
+import { FileInspector } from "../src/shared/FileInspector.js";
 import type {
   ConsoleCardPreview,
   ConsoleClientPort,
@@ -709,14 +710,16 @@ describe(
         const inspector = container.querySelector(
           '[data-testid="file-inspector"]',
         )!;
-        const inspectorImg = inspector.querySelector<HTMLImageElement>(
-          '[data-testid="inspector-preview-thumb"] img',
-        )!;
+        const snapshotsEl = inspector.querySelector("ipab-bundle-snapshots")!;
+        expect(snapshotsEl).not.toBeNull();
+        const inspectorImg =
+          snapshotsEl.shadowRoot?.querySelector<HTMLImageElement>("img") ??
+          null;
         expect(inspectorImg).not.toBeNull();
-        expect(inspectorImg.getAttribute("src")).toBe(
+        expect(inspectorImg!.getAttribute("src")).toBe(
           "http://127.0.0.1:43210/ui/preview/thumbnail/bafydeck1",
         );
-        expect(inspectorImg.getAttribute("alt")).toBe("Deck cover");
+        expect(inspectorImg!.getAttribute("alt")).toBe("Deck cover");
         expect(
           inspector.querySelector('[data-testid="inspector-preview-degraded"]'),
         ).toBeNull();
@@ -733,15 +736,17 @@ describe(
         expect(onOpenEmbeddedBundle).toHaveBeenCalledTimes(1);
         expect(onOpenEmbeddedBundle).toHaveBeenLastCalledWith(bundleWithThumb);
 
-        // Trigger inspector <img> onError -> cleanly removes broken image and falls back to hero icon
+        // Trigger inspector <img> onError -> cleanly removes broken image and renders retry placeholder
         await act(async () => {
-          inspectorImg.dispatchEvent(new Event("error"));
+          inspectorImg!.dispatchEvent(new Event("error"));
           await flush();
         });
+        expect(snapshotsEl.shadowRoot?.querySelector("img")).toBeNull();
         expect(
-          inspector.querySelector('[data-testid="inspector-preview-thumb"]'),
-        ).toBeNull();
-        expect(inspector.querySelector(".inspector-hero-icon")).not.toBeNull();
+          snapshotsEl.shadowRoot?.querySelector(
+            '[data-part="error-placeholder"]',
+          ),
+        ).not.toBeNull();
 
         // 2. Single-click bundleDegraded -> shows title, description, CID & subtle degradedReason notice
         const degradedCard = container.querySelector<HTMLElement>(
@@ -1043,6 +1048,252 @@ describe(
 
         await pressKeyOnActive("End");
         expectActiveAndSelected('[data-testid="artifact-card-grid"]', "item-d");
+      } finally {
+        await act(async () => {
+          root.unmount();
+          await flush();
+        });
+        container.remove();
+      }
+    });
+
+    it("keeps ArtifactCard strictly thumbnail-only and never renders snapshots or <ipab-bundle-snapshots> (TC-08.1)", async () => {
+      const multiSnapshotEntry = makeEntry({
+        name: "order-uml",
+        path: "order-uml",
+        kind: "bundle",
+        cid: "bafyuml1",
+        title: "Order Domain Architecture",
+        cardPreview: makePreview({
+          title: "Order Domain Architecture",
+          description: "State machine and payment sequence",
+          layout: "large",
+          thumbnail: {
+            mimeType: "image/png",
+            bytes: 2048,
+            alt: "Order UML thumb",
+            width: 640,
+            height: 360,
+            url: "/ui/preview/thumbnail/bafyuml1",
+          },
+          snapshots: [
+            {
+              id: "state-order",
+              title: "Order State Machine",
+              alt: "Order state flow",
+              width: 1200,
+              height: 800,
+              mimeType: "image/svg+xml",
+              url: "/ui/preview/snapshot/bafyuml1/state-order",
+            },
+            {
+              id: "seq-payment",
+              title: "Payment Sequence",
+              alt: "Payment sequence flow",
+              width: 1440,
+              height: 900,
+              mimeType: "image/png",
+              url: "/ui/preview/snapshot/bafyuml1/seq-payment",
+            },
+          ],
+        }),
+      });
+
+      const container = document.createElement("div");
+      document.body.appendChild(container);
+      const root = createRoot(container);
+      try {
+        await act(async () => {
+          root.render(
+            createElement(ArtifactCard, {
+              entry: multiSnapshotEntry,
+              selected: false,
+              onSelect: vi.fn(),
+              onActivate: vi.fn(),
+            }),
+          );
+          await flush();
+        });
+
+        expect(container.querySelector("ipab-bundle-snapshots")).toBeNull();
+        const imgs = [...container.querySelectorAll<HTMLImageElement>("img")];
+        expect(imgs.length).toBe(1);
+        expect(imgs[0]!.getAttribute("src")).toBe(
+          "/ui/preview/thumbnail/bafyuml1",
+        );
+        expect(
+          imgs.some((img) =>
+            (img.getAttribute("src") ?? "").includes("/ui/preview/snapshot/"),
+          ),
+        ).toBe(false);
+      } finally {
+        await act(async () => {
+          root.unmount();
+          await flush();
+        });
+        container.remove();
+      }
+    });
+
+    it("renders <BundleSnapshotsView mode='gallery' /> in FileInspector for multi-snapshot switching and falls back to thumbnail for legacy bundles (TC-08.2)", async () => {
+      const multiSnapshotEntry = makeEntry({
+        name: "order-uml",
+        path: "order-uml",
+        kind: "bundle",
+        cid: "bafyuml1",
+        title: "Order Domain Architecture",
+        cardPreview: makePreview({
+          title: "Order Domain Architecture",
+          description: "State machine and payment sequence",
+          layout: "large",
+          thumbnail: {
+            mimeType: "image/png",
+            bytes: 2048,
+            alt: "Order UML thumb",
+            width: 640,
+            height: 360,
+            url: "/ui/preview/thumbnail/bafyuml1",
+          },
+          snapshots: [
+            {
+              id: "state-order",
+              title: "Order State Machine",
+              alt: "Order state flow",
+              width: 1200,
+              height: 800,
+              mimeType: "image/svg+xml",
+              url: "/ui/preview/snapshot/bafyuml1/state-order",
+            },
+            {
+              id: "seq-payment",
+              title: "Payment Sequence",
+              alt: "Payment sequence flow",
+              width: 1440,
+              height: 900,
+              mimeType: "image/png",
+              url: "/ui/preview/snapshot/bafyuml1/seq-payment",
+            },
+          ],
+        }),
+      });
+
+      const legacyEntry = makeEntry({
+        name: "legacy-deck",
+        path: "legacy-deck",
+        kind: "bundle",
+        cid: "bafylegacydeck",
+        title: "Legacy Deck",
+        cardPreview: makePreview({
+          title: "Legacy Deck",
+          description: "Thumbnail only",
+          layout: "large",
+          thumbnail: {
+            mimeType: "image/png",
+            bytes: 1024,
+            alt: "Legacy cover",
+            width: 800,
+            height: 450,
+            url: "/ui/preview/thumbnail/bafylegacydeck",
+          },
+          snapshots: [],
+        }),
+      });
+
+      const onOpenEmbeddedBundle = vi.fn();
+      const container = document.createElement("div");
+      document.body.appendChild(container);
+      const root = createRoot(container);
+
+      try {
+        // 1. Multi-snapshot bundle in FileInspector
+        await act(async () => {
+          root.render(
+            createElement(FileInspector, {
+              swarmName: "local",
+              entry: multiSnapshotEntry,
+              statResponse: null,
+              statLoading: false,
+              statError: null,
+              onRetryStat: vi.fn(),
+              onEnterBundle: vi.fn(),
+              onOpenEmbeddedBundle,
+              isNarrow: false,
+            }),
+          );
+          await flush();
+        });
+
+        const snapshotsEl = container.querySelector("ipab-bundle-snapshots")!;
+        expect(snapshotsEl).not.toBeNull();
+        const shadow = snapshotsEl.shadowRoot!;
+        expect(shadow).not.toBeNull();
+
+        const firstImg = shadow.querySelector<HTMLImageElement>("img")!;
+        expect(firstImg).not.toBeNull();
+        expect(firstImg.getAttribute("src")).toBe(
+          "/ui/preview/snapshot/bafyuml1/state-order",
+        );
+        expect(firstImg.getAttribute("alt")).toBe("Order state flow");
+        expect(shadow.querySelector('[data-part="nav"]')).not.toBeNull();
+
+        // Click Next to switch to second snapshot
+        const nextBtn = shadow.querySelector<HTMLButtonElement>(
+          '[data-action="next"]',
+        )!;
+        expect(nextBtn).not.toBeNull();
+        await act(async () => {
+          nextBtn.click();
+          await flush();
+        });
+
+        const secondImg = shadow.querySelector<HTMLImageElement>("img")!;
+        expect(secondImg.getAttribute("src")).toBe(
+          "/ui/preview/snapshot/bafyuml1/seq-payment",
+        );
+        expect(secondImg.getAttribute("alt")).toBe("Payment sequence flow");
+
+        // Existing "Open App" action button remains functional
+        await act(async () => {
+          container
+            .querySelector<HTMLButtonElement>(
+              '[data-testid="open-embedded-bundle-btn"]',
+            )!
+            .click();
+          await flush();
+        });
+        expect(onOpenEmbeddedBundle).toHaveBeenCalledTimes(1);
+        expect(onOpenEmbeddedBundle).toHaveBeenCalledWith(multiSnapshotEntry);
+
+        // 2. Legacy bundle without snapshots -> falls back gracefully to thumbnail without pager
+        await act(async () => {
+          root.render(
+            createElement(FileInspector, {
+              swarmName: "local",
+              entry: legacyEntry,
+              statResponse: null,
+              statLoading: false,
+              statError: null,
+              onRetryStat: vi.fn(),
+              onEnterBundle: vi.fn(),
+              onOpenEmbeddedBundle,
+              isNarrow: false,
+            }),
+          );
+          await flush();
+        });
+
+        const legacySnapshotsEl = container.querySelector(
+          "ipab-bundle-snapshots",
+        )!;
+        expect(legacySnapshotsEl).not.toBeNull();
+        const legacyShadow = legacySnapshotsEl.shadowRoot!;
+        const legacyImg = legacyShadow.querySelector<HTMLImageElement>("img")!;
+        expect(legacyImg).not.toBeNull();
+        expect(legacyImg.getAttribute("src")).toBe(
+          "/ui/preview/thumbnail/bafylegacydeck",
+        );
+        expect(legacyImg.getAttribute("alt")).toBe("Legacy cover");
+        expect(legacyShadow.querySelector('[data-part="nav"]')).toBeNull();
       } finally {
         await act(async () => {
           root.unmount();

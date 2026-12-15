@@ -1,4 +1,8 @@
-import { useEffect, useState, type ReactNode } from "react";
+import { useEffect, type ReactNode } from "react";
+import {
+  BundleSnapshotsView,
+  type SnapshotDisplayItem,
+} from "@ipab/bundle-preview-ui/react";
 import {
   AlertTriangle,
   ChevronLeft,
@@ -104,8 +108,6 @@ export function FileInspector({
   isNarrow,
   onCloseNarrow,
 }: FileInspectorProps) {
-  const [failedPreviewUrl, setFailedPreviewUrl] = useState<string | null>(null);
-
   useEffect(() => {
     if (!isNarrow || !entry || !onCloseNarrow) return;
     const onKeyDown = (event: KeyboardEvent) => {
@@ -141,12 +143,30 @@ export function FileInspector({
     effectiveEntry.kind === "bundle"
       ? (effectiveEntry.cardPreview ?? null)
       : null;
+  const snapshotItems: SnapshotDisplayItem[] = (preview?.snapshots ?? [])
+    .filter((snapshot) => snapshot.url.trim().length > 0)
+    .map((snapshot) => ({
+      id: snapshot.id,
+      src: snapshot.url.trim(),
+      title: snapshot.title,
+      alt: snapshot.alt,
+      width: snapshot.width,
+      height: snapshot.height,
+      mimeType: snapshot.mimeType,
+    }));
   const rawPreviewThumb = preview?.thumbnail ?? null;
   const previewUrl = rawPreviewThumb?.url.trim() ?? "";
-  const activePreviewThumb =
-    rawPreviewThumb && previewUrl.length > 0 && failedPreviewUrl !== previewUrl
-      ? rawPreviewThumb
+  const previewThumbnail =
+    rawPreviewThumb && previewUrl.length > 0
+      ? {
+          src: previewUrl,
+          alt: rawPreviewThumb.alt.trim() || displayName,
+          width: rawPreviewThumb.width,
+          height: rawPreviewThumb.height,
+        }
       : null;
+  const hasVisualPreview =
+    snapshotItems.length > 0 || previewThumbnail !== null;
 
   return (
     <aside
@@ -177,22 +197,24 @@ export function FileInspector({
       )}
 
       <header className="inspector-hero">
-        {activePreviewThumb ? (
+        {hasVisualPreview ? (
           <div
-            className="inspector-preview-thumb-wrap"
-            data-testid="inspector-preview-thumb"
+            className="inspector-preview-snapshots-wrap"
+            data-testid="inspector-preview-snapshots"
           >
-            <img
-              className="inspector-preview-thumb"
-              src={previewUrl}
-              alt={activePreviewThumb.alt.trim() || displayName}
-              width={activePreviewThumb.width ?? undefined}
-              height={activePreviewThumb.height ?? undefined}
-              loading="lazy"
-              decoding="async"
-              onError={() => {
-                setFailedPreviewUrl(previewUrl);
-              }}
+            <BundleSnapshotsView
+              mode="gallery"
+              snapshots={snapshotItems}
+              thumbnail={previewThumbnail}
+              onOpenApp={
+                effectiveEntry.kind === "bundle" &&
+                effectiveEntry.available &&
+                onOpenEmbeddedBundle
+                  ? () => {
+                      onOpenEmbeddedBundle(effectiveEntry);
+                    }
+                  : undefined
+              }
             />
           </div>
         ) : (

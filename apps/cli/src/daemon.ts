@@ -16,6 +16,7 @@ import { isProcessAlive } from "./process-kill.js";
 import { type DaemonStatusSnapshot } from "./daemon-ui.js";
 
 const PREVIEW_THUMBNAIL_ROUTE_PREFIX = "/ui/preview/thumbnail/" as const;
+const PREVIEW_SNAPSHOT_ROUTE_PREFIX = "/ui/preview/snapshot/" as const;
 import {
   privateDirectory,
   readPrivate,
@@ -450,12 +451,15 @@ export async function serveDaemon(
       return;
     }
 
+    const isPreviewAssetPath =
+      pathname.startsWith(PREVIEW_THUMBNAIL_ROUTE_PREFIX) ||
+      pathname.startsWith(PREVIEW_SNAPSHOT_ROUTE_PREFIX);
     if (
       pathname.startsWith("/ui/sessions/") ||
       pathname.startsWith("/ui/r/") ||
-      pathname.startsWith(PREVIEW_THUMBNAIL_ROUTE_PREFIX)
+      isPreviewAssetPath
     ) {
-      const handler = pathname.startsWith(PREVIEW_THUMBNAIL_ROUTE_PREFIX)
+      const handler = isPreviewAssetPath
         ? (options.previewAssetsHandler ?? options.browserHostHandler)
         : options.browserHostHandler;
       if (!handler) {

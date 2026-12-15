@@ -2,6 +2,7 @@ import type {
   BundleCardLayout,
   BundleType,
   CardPreviewDegradedReason,
+  SafeSnapshotMimeType,
   SafeThumbnailMimeType,
 } from "@ipab/bundle/data";
 import type {
@@ -637,11 +638,22 @@ export interface ConsoleCardPreviewThumbnail {
   readonly url: string;
 }
 
+export interface ConsoleCardPreviewSnapshot {
+  readonly id: string;
+  readonly title: string | null;
+  readonly alt: string;
+  readonly width: number | null;
+  readonly height: number | null;
+  readonly mimeType: SafeSnapshotMimeType;
+  readonly url: string;
+}
+
 export interface ConsoleCardPreview {
   readonly title: string;
   readonly description: string;
   readonly layout: BundleCardLayout;
   readonly thumbnail: ConsoleCardPreviewThumbnail | null;
+  readonly snapshots?: readonly ConsoleCardPreviewSnapshot[];
   readonly source: "preview-file" | "manifest-fallback";
   readonly degradedReason: CardPreviewDegradedReason | null;
 }

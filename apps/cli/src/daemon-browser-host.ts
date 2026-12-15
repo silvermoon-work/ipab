@@ -17,7 +17,9 @@ import {
 } from "./daemon-session-registry.js";
 import type { ReadBundleThumbnailOptions } from "@ipab/bundle";
 import {
+  handlePreviewSnapshotRequest,
   handlePreviewThumbnailRequest,
+  PREVIEW_SNAPSHOT_ROUTE_PREFIX,
   PREVIEW_THUMBNAIL_ROUTE_PREFIX,
   type PreviewThumbnailRegistry,
 } from "./daemon-preview-assets.js";
@@ -1525,6 +1527,17 @@ export function createDaemonBrowserHostHandler(
       options.resolvePreviewCid
     ) {
       return await handlePreviewThumbnailRequest(request, response, {
+        registry: options.previewRegistry,
+        resolveCid: options.resolvePreviewCid,
+        getPort: options.getPort,
+      });
+    }
+    if (
+      rawPathname.startsWith(PREVIEW_SNAPSHOT_ROUTE_PREFIX) &&
+      options.previewRegistry &&
+      options.resolvePreviewCid
+    ) {
+      return await handlePreviewSnapshotRequest(request, response, {
         registry: options.previewRegistry,
         resolveCid: options.resolvePreviewCid,
         getPort: options.getPort,

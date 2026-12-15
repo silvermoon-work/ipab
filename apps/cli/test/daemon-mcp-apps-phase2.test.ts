@@ -46,9 +46,7 @@ import {
   type Harness,
 } from "./daemon-mcp-harness.js";
 
-const APP_SDK_URL = new URL(
-  `file:///${fileURLToPath(new URL("../../../packages/app-sdk/dist/index.js", import.meta.url)).replace(/\\/g, "/")}`,
-).href;
+const APP_SDK_URL = import.meta.resolve("@ipab/app-sdk");
 const MCP_APPS_SDK_URL = import.meta.resolve("@ipab/mcp-apps-sdk");
 const ZOD_URL = new URL(
   `file:///${fileURLToPath(new URL("../node_modules/zod/index.js", import.meta.url)).replace(/\\/g, "/")}`,

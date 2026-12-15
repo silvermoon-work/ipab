@@ -1,8 +1,8 @@
 diff --git a/dist/index.js b/dist/index.js
-index 1fa0d3467f00bf285ea8cd8274ca80ca3f3c642b..e704835fa4c295dacb8037034c1e54837b3b6e94 100644
+index 1fa0d3467f00bf285ea8cd8274ca80ca3f3c642b..4a6d2836a076466b9538d979193ca7bd4f8eade2 100644
 --- a/dist/index.js
 +++ b/dist/index.js
-@@ -39,7 +39,7 @@ export async function packageSmoke(options) {
+@@ -39,11 +39,15 @@ export async function packageSmoke(options) {
      const verify = resolve(root, options.verify);
      const bytes = await readFile(verify);
      const manifest = object(JSON.parse(await readFile(join(root, "package.json"), "utf8")), "Workspace manifest");
@@ -11,3 +11,19 @@ index 1fa0d3467f00bf285ea8cd8274ca80ca3f3c642b..e704835fa4c295dacb8037034c1e5483
      const pnpm = (args, cwd = root, capture = false) => execute(native ? options.pnpm : process.execPath, [...(native ? [] : [options.pnpm]), ...args], cwd, timeout, capture);
      const version = pnpm(["--version"], root, true).trim();
      if (manifest.packageManager !== `pnpm@${version}`)
+         throw new Error("Workspace packageManager must match the active exact pnpm version.");
++    const minimumReleaseAgeExclude = JSON.parse(pnpm(["config", "get", "minimumReleaseAgeExclude", "--json"], root, true));
++    if (!Array.isArray(minimumReleaseAgeExclude) ||
++        minimumReleaseAgeExclude.some((value) => typeof value !== "string"))
++        throw new Error("Workspace minimumReleaseAgeExclude must be an array of package selectors.");
+     const listed = JSON.parse(pnpm([
+         "list",
+         "--recursive",
+@@ -99,6 +103,7 @@ export async function packageSmoke(options) {
+             packages: ["."],
+             overrides,
+             allowBuilds,
++            minimumReleaseAgeExclude,
+         }));
+         pnpm(["install"], consumer);
+         await writeFile(join(consumer, "verify.mjs"), bytes);

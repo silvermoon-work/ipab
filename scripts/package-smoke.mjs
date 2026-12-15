@@ -8,8 +8,10 @@ import {
   rm,
   writeFile,
 } from "node:fs/promises";
-import { join } from "node:path";
+import { join, sep } from "node:path";
 import { tmpdir } from "node:os";
+import { createRequire } from "node:module";
+import { pathToFileURL } from "node:url";
 
 function readFirstLine(child, timeoutMs = 15_000) {
   return new Promise((resolve, reject) => {
@@ -121,7 +123,37 @@ async function stopDaemonInStateDir(statePath) {
 }
 
 const names = JSON.parse(await readFile("smoke-packages.json", "utf8"));
-assert.equal(names.length, 7);
+assert.deepEqual([...names].sort(), [
+  "@ipab/bundle",
+  "@ipab/bundle-builder",
+  "@ipab/cli",
+  "@ipab/hub",
+  "@ipab/hub-protocol",
+  "@ipab/ipfs-store",
+]);
+const cliManifest = JSON.parse(
+  await readFile(join("node_modules", "@ipab/cli", "package.json"), "utf8"),
+);
+const cliRequire = createRequire(
+  await realpath(join("node_modules", "@ipab/cli", "package.json")),
+);
+const appSdkManifestUrl = pathToFileURL(
+  cliRequire.resolve("@ipab/app-sdk/package.json"),
+);
+assert.ok(
+  (await realpath(appSdkManifestUrl)).startsWith(
+    `${await realpath("node_modules")}${sep}`,
+  ),
+  "Layer 0 must resolve inside the isolated installed consumer",
+);
+const appSdkManifest = JSON.parse(await readFile(appSdkManifestUrl, "utf8"));
+assert.equal(appSdkManifest.version, cliManifest.dependencies["@ipab/app-sdk"]);
+assert.deepEqual(appSdkManifest.dependencies ?? {}, {});
+for (const subpath of [".", "./protocol"]) {
+  await import(
+    new URL(appSdkManifest.exports[subpath].import, appSdkManifestUrl)
+  );
+}
 for (const name of names) {
   const pkg = JSON.parse(
     await readFile(join("node_modules", name, "package.json"), "utf8"),

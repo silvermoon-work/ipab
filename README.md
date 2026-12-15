@@ -187,19 +187,20 @@ ipab --swarm work profile --name "Alice (Work)"
 
 ## 核心交付包与生态版图
 
-### 核心仓 npm 交付包（7 个内核包）
+### 核心仓 npm 交付包（6 个内核包）
 
 | 类别             | 包名                                                                             | 定位                                                                         |
 | ---------------- | -------------------------------------------------------------------------------- | ---------------------------------------------------------------------------- |
 | **内核与协议**   | `@ipab/ipfs-store`、`@ipab/bundle`、`@ipab/bundle-builder`、`@ipab/hub-protocol` | 本地内容寻址 Store、Bundle 格式与构建器、Hub 路径级协议                      |
-| **Layer 0 ABI**  | `@ipab/app-sdk`                                                                  | 最小内核运行期 ABI 类型与通道入口                                            |
 | **宿主与服务端** | `@ipab/cli`、`@ipab/hub`                                                         | 客户端 CLI / Daemon / MCP Server（`ipab`）与独立无头自托管 Hub（`ipab-hub`） |
 
 ### 上层 SDK、官方应用与测试仓
 
-- [`silvermoon-work/ipab-sdk`](https://github.com/silvermoon-work/ipab-sdk)：3
-  个上层 App SDK npm 包（Layer 1 `@ipab/mcp-apps-sdk`、Layer 2 纯单轨
-  `@ipab/open-sdk`、独立本地 Web App `@ipab/web-app-sdk`）。
+- [`silvermoon-work/ipab-sdk`](https://github.com/silvermoon-work/ipab-sdk)：5
+  个 npm 包（Layer 0 `@ipab/app-sdk`、Layer 1 `@ipab/mcp-apps-sdk`、Layer 2
+  纯单轨 `@ipab/open-sdk`、独立本地 Web App `@ipab/web-app-sdk`、
+  `@ipab/bundle-preview-ui`）。核心 CLI／Daemon 从 registry 消费已发布的
+  `@ipab/app-sdk@0.1.0-rc.1`，包名、公开导出与 ABI 不变。
 - [`silvermoon-work/ipab-apps`](https://github.com/silvermoon-work/ipab-apps)：官方
   Apps 与 Agent Skills（经 GitHub Releases 交付 `app.console.car`、
   `skill.ipab.car` 等，由核心仓 `apps/cli/builtins.lock.json` 锁定校验）。
@@ -253,9 +254,9 @@ pnpm link-cli
 ipab --version
 ```
 
-- **Monorepo 结构**：`apps/`（`@ipab/cli`、`@ipab/hub`）、`packages/`（5 个内核与协议库：`@ipab/app-sdk`、`@ipab/ipfs-store`、`@ipab/bundle`、`@ipab/bundle-builder`、`@ipab/hub-protocol`）、`templates/`、`examples/`。
+- **Monorepo 结构**：`apps/`（`@ipab/cli`、`@ipab/hub`）、`packages/`（4 个内核与协议库：`@ipab/ipfs-store`、`@ipab/bundle`、`@ipab/bundle-builder`、`@ipab/hub-protocol`）、`templates/`、`examples/`。
 - **验证分层**：日常 `pnpm check`／`pnpm check-ci` 执行 unit/mock；发布前只读
-  `pnpm check-release` 执行完整测试、四项 90% 覆盖率与 7 包安装 smoke。详见
+  `pnpm check-release` 执行完整测试、四项 90% 覆盖率与 6 包安装 smoke。详见
   [参与贡献（CONTRIBUTING.md）](CONTRIBUTING.md) ·
   [问题反馈](https://github.com/silvermoon-work/ipab/issues)。
 

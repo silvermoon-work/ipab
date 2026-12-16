@@ -275,6 +275,13 @@ export function invalidateSwarmHeader(
 export { canonicalSwarmUrl };
 
 export const LOCAL_SWARM_HOLD_OWNER = "local-swarm-head";
+export function localSwarmHoldOwner(stateDir: string): string {
+  const normalized = resolve(stateDir);
+  const key =
+    process.platform === "win32" ? normalized.toLowerCase() : normalized;
+  const digest = createHash("sha256").update(key).digest("hex").slice(0, 16);
+  return `${LOCAL_SWARM_HOLD_OWNER}:${digest}`;
+}
 const LOCAL_SWARM_NAME = "Local";
 const LOCAL_SWARM_DESCRIPTION = "Built-in single-machine Swarm";
 const LOCAL_SWARM_ORG: Organization = {
@@ -375,12 +382,13 @@ async function ensureLocalSwarm(
   const valCid = await valueCid({ root });
   const now = new Date().toISOString();
 
+  const holdOwner = localSwarmHoldOwner(context.stateDir);
   const initRoots = context.store.supportsRetention
     ? await collectLocalSwarmRetentionRoots(context.store, root)
     : [root];
   if (context.store.supportsRetention) {
-    await context.store.retain(LOCAL_SWARM_HOLD_OWNER, initRoots);
-    await context.store.confirmRetained(LOCAL_SWARM_HOLD_OWNER, initRoots);
+    await context.store.retain(holdOwner, initRoots);
+    await context.store.confirmRetained(holdOwner, initRoots);
   }
   const { record, inserted } = withState(context, (state) =>
     state.initLocalSwarmHead({
@@ -396,10 +404,10 @@ async function ensureLocalSwarm(
         ? await collectLocalSwarmRetentionRoots(context.store, record.headCid)
         : initRoots;
     if (!inserted && record.headCid !== root) {
-      await context.store.retain(LOCAL_SWARM_HOLD_OWNER, finalRoots);
-      await context.store.confirmRetained(LOCAL_SWARM_HOLD_OWNER, finalRoots);
+      await context.store.retain(holdOwner, finalRoots);
+      await context.store.confirmRetained(holdOwner, finalRoots);
     }
-    await context.store.reconcile(LOCAL_SWARM_HOLD_OWNER, finalRoots);
+    await context.store.reconcile(holdOwner, finalRoots);
   }
   return record;
 }
@@ -430,7 +438,7 @@ async function readLocalSwarmHeader(
   return header;
 }
 
-async function collectLocalSwarmRetentionRoots(
+export async function collectLocalSwarmRetentionRoots(
   store: IpfsStore,
   headCid: string,
 ): Promise<string[]> {
@@ -530,17 +538,15 @@ function localSwarmPointer(context: SwarmContext): BoundHead {
       };
     },
     write: async (root, expectedCid) => {
+      const holdOwner = localSwarmHoldOwner(context.stateDir);
       const valCid = await valueCid({ root });
       const now = new Date().toISOString();
       const retentionRoots = context.store.supportsRetention
         ? await collectLocalSwarmRetentionRoots(context.store, root)
         : [root];
       if (context.store.supportsRetention) {
-        await context.store.retain(LOCAL_SWARM_HOLD_OWNER, retentionRoots);
-        await context.store.confirmRetained(
-          LOCAL_SWARM_HOLD_OWNER,
-          retentionRoots,
-        );
+        await context.store.retain(holdOwner, retentionRoots);
+        await context.store.confirmRetained(holdOwner, retentionRoots);
       }
       const swapped = withState(context, (state) =>
         state.compareAndSwapLocalSwarmHead(expectedCid, {
@@ -557,7 +563,7 @@ function localSwarmPointer(context: SwarmContext): BoundHead {
             current.headCid,
           ).catch(() => [current.headCid]);
           await context.store
-            .reconcile(LOCAL_SWARM_HOLD_OWNER, currentRoots)
+            .reconcile(holdOwner, currentRoots)
             .catch(() => {});
         }
         throw new HostError(
@@ -568,7 +574,7 @@ function localSwarmPointer(context: SwarmContext): BoundHead {
         );
       }
       if (context.store.supportsRetention) {
-        await context.store.reconcile(LOCAL_SWARM_HOLD_OWNER, retentionRoots);
+        await context.store.reconcile(holdOwner, retentionRoots);
       }
       return {
         value: { root },

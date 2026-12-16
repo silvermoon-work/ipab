@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import { rm } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import * as dagPb from "@ipld/dag-pb";
 import { importer } from "ipfs-unixfs-importer";
 import { fixedSize } from "ipfs-unixfs-importer/chunker";
 import { CID } from "multiformats/cid";
@@ -972,4 +973,62 @@ test("aborted tail waiter does not delete coordination queue entry while holder 
   // Yield for tail.finally() cleanup and verify the queue entry is deleted
   await new Promise((resolveTimer) => setTimeout(resolveTimer, 0));
   retention.register("after-cleanup", []);
+});
+
+test("reconcile isolates owner preparation from unrelated owners with missing-block intents", async (t) => {
+  const directory = resolve(
+    ".cache",
+    `retention-reconcile-isolation-${randomUUID()}`,
+  );
+  const store = new IpfsStore({ dataDir: directory });
+  t.onTestFinished(async () => {
+    await store.close();
+    await rm(directory, { recursive: true, force: true });
+  });
+
+  // Build a DAG where the child block is missing locally
+  const missingChild = await rawCid("missing-child-block");
+  const brokenParentBytes = dagPb.encode({
+    Data: new Uint8Array([0x08, 0x01]),
+    Links: [
+      {
+        Name: "broken",
+        Tsize: missingChild.bytes.byteLength,
+        Hash: missingChild.cid,
+      },
+    ],
+  });
+  const brokenParentCid = CID.createV1(
+    dagPb.code,
+    await sha256.digest(brokenParentBytes),
+  );
+  await store.put(brokenParentCid, brokenParentBytes);
+
+  const healthyA = await rawCid("healthy-a");
+  const healthyB = await rawCid("healthy-b");
+  await store.put(healthyA.cid, healthyA.bytes);
+  await store.put(healthyB.cid, healthyB.bytes);
+
+  // owner-broken leaves a durable intent and pin-pending entry for brokenParentCid
+  await assert.rejects(
+    store.retain("owner-broken", [brokenParentCid.toString()]),
+    { code: "retention_unfinished" },
+  );
+
+  // Unrelated owner-healthy must NOT be head-of-line blocked during reconcile
+  await store.retain("owner-healthy", [healthyA.cid.toString()]);
+  await store.confirmRetained("owner-healthy", [healthyA.cid.toString()]);
+  const removed = await store.reconcile("owner-healthy", [
+    healthyB.cid.toString(),
+  ]);
+  assert.equal(removed, 1);
+  assert.ok(store.pins().includes(healthyB.cid.toString()));
+  assert.ok(!store.pins().includes(healthyA.cid.toString()));
+
+  // owner-broken itself still sees its own unfinished intent until recoverOwner
+  await assert.rejects(store.reconcile("owner-broken", []), {
+    code: "retention_unfinished",
+  });
+  await store.recoverOwner("owner-broken", []);
+  await store.reconcile("owner-broken", []);
 });

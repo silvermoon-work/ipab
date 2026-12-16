@@ -1041,6 +1041,7 @@ export class Retention {
       owner,
       roots,
       "owners",
+      "intents",
       "pins",
       false,
       signal,
@@ -1058,6 +1059,7 @@ export class Retention {
       owner,
       roots,
       "direct_owners",
+      "direct_intents",
       "direct_pins",
       true,
       signal,
@@ -1069,6 +1071,7 @@ export class Retention {
     owner: string,
     roots: readonly string[] | (() => readonly string[]),
     ownerTable: "owners" | "direct_owners",
+    intentTable: "intents" | "direct_intents",
     pinTable: "pins" | "direct_pins",
     direct: boolean,
     signal?: AbortSignal,
@@ -1078,20 +1081,29 @@ export class Retention {
       (async () => {
         const phase1 = await this.lock(op, signal, () => {
           return this.transaction(() => {
-            this.publish(
-              owner,
+            const ownerRoots = this.roots(
               typeof roots === "function" ? roots() : roots,
-              true,
-              ownerTable,
             );
-            const marked = direct ? this.allDirectRoots() : this.allRoots();
+            this.publish(owner, ownerRoots, true, ownerTable);
+            const ownerIntents = this.queryAll(
+              `SELECT cid FROM ${intentTable} WHERE id=?`,
+              owner,
+            ).map((row) => String(row.cid));
+            const ownSet = new Set(
+              this.roots([...ownerRoots, ...ownerIntents]),
+            );
+            const allMarked = direct ? this.allDirectRoots() : this.allRoots();
             const phases = this.pinPhases(pinTable);
-            const toPrepare = marked.filter((root) => {
+            const toPrepareOwn: string[] = [];
+            const toPrepareOther: string[] = [];
+            for (const root of allMarked) {
               const phase = phases.get(root);
-              return phase !== "pinned" && phase !== "stage-pending";
-            });
-            if (toPrepare.length === 0) {
-              const referenced = new Set(marked);
+              if (phase === "pinned" || phase === "stage-pending") continue;
+              if (ownSet.has(root)) toPrepareOwn.push(root);
+              else toPrepareOther.push(root);
+            }
+            if (toPrepareOwn.length === 0 && toPrepareOther.length === 0) {
+              const referenced = new Set(allMarked);
               let removed = 0;
               for (const row of this.queryAll(`SELECT cid FROM ${pinTable}`)) {
                 const root = String(row.cid);
@@ -1101,24 +1113,38 @@ export class Retention {
                 )
                   removed++;
               }
-              return { toPrepare, removed };
+              return { toPrepareOwn, toPrepareOther, removed };
             }
-            for (const root of toPrepare) {
+            for (const root of toPrepareOwn) {
               this.phase(root, "pin-pending", pinTable);
             }
-            return { toPrepare, removed: undefined };
+            for (const root of toPrepareOther) {
+              this.phase(root, "pin-pending", pinTable);
+            }
+            return { toPrepareOwn, toPrepareOther, removed: undefined };
           });
         });
         if (phase1.removed !== undefined) return phase1.removed;
-        for (const root of phase1.toPrepare) {
+        const prepared: string[] = [];
+        for (const root of phase1.toPrepareOwn) {
           await this.runPrepare(op, root, signal, port, direct);
+          prepared.push(root);
+        }
+        for (const root of phase1.toPrepareOther) {
+          try {
+            await this.runPrepare(op, root, signal, port, direct);
+            prepared.push(root);
+          } catch (error) {
+            if (signal?.aborted) throw error;
+            // Do not head-of-line block this owner on another owner's broken root.
+          }
         }
         return this.lock(op, signal, () => {
           return this.transaction(() => {
             const referenced = new Set(
               direct ? this.allDirectRoots() : this.allRoots(),
             );
-            for (const root of phase1.toPrepare) {
+            for (const root of prepared) {
               if (referenced.has(root)) {
                 this.phase(root, "pinned", pinTable);
               }

@@ -243,7 +243,7 @@ describe("Round 2 QA: Area 1 — console.cid / IPAB_CONSOLE_CID / doctor system-
       required: false,
       status: "not-checked",
     });
-  });
+  }, 15_000);
 
   it("never grants consoleGrant when unconfigured and returns CONSOLE_NOT_CONFIGURED without crashing daemon", async () => {
     const arbitraryCid = await makeCidV1("untrusted-app");

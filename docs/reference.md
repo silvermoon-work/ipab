@@ -9,12 +9,12 @@
 IPAB CLI 将所有能力收敛为
 **4 大层级、15 个顶层入口**（所有命令组均为单数名词，所有删除动词统一为 `rm`）：
 
-| 层级                                     | 顶层入口                                                                                   | 叶子命令                                                                                                                                                                                                                                        |
-| :--------------------------------------- | :----------------------------------------------------------------------------------------- | :---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **L1 共享文件系统**                      | `fs`                                                                                       | `ls`、`stat`、`cat`、`get`、`search`、`set`、`publish`、`rm`                                                                                                                                                                                    |
-| **L2 进程与会话**                        | `open`、`exec`、`session`、`mcp`                                                           | `session list\|show\|note\|view\|call\|close\|kill\|rm`                                                                                                                                                                                         |
-| **L3 共享域**                            | `swarm`                                                                                    | `list`、`use`、`join`、`connect`、`rm`、`status`、`sync`、`member list\|set\|rm`、`request list\|approve\|reject`、`authority update`                                                                                                           |
-| **L4 绑定、模板、Skill、打包与本机运维** | `binding`、`template`、`skill`、`bundle`、`store`、`profile`、`config`、`doctor`、`daemon` | `binding list\|resolve\|set\|rm`、`template list\|show\|set\|rm\|render`、`skill list\|show\|set\|rm\|sync`、`bundle build\|assemble\|inspect\|import`、`store usage\|gc`、`config get\|set\|reset`、`daemon start\|stop\|restart\|run\|status` |
+| 层级                                           | 顶层入口                                                                                          | 叶子命令                                                                                                                                                                                                                                                                               |
+| :--------------------------------------------- | :------------------------------------------------------------------------------------------------ | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **L1 共享文件系统**                            | `fs`                                                                                              | `ls`、`stat`、`cat`、`get`、`search`、`set`、`publish`、`rm`                                                                                                                                                                                                                           |
+| **L2 进程与会话**                              | `open`、`exec`、`session`、`mcp`                                                                  | `session list\|show\|note\|view\|call\|close\|kill\|rm`                                                                                                                                                                                                                                |
+| **L3 共享域**                                  | `swarm`                                                                                           | `list`、`use`、`join`、`connect`、`rm`、`status`、`sync`、`member list\|set\|rm`、`request list\|approve\|reject`、`authority update`                                                                                                                                                  |
+| **L4 应用、绑定、模板、Skill、打包与本机运维** | `app`、`binding`、`template`、`skill`、`bundle`、`store`、`profile`、`config`、`doctor`、`daemon` | `app list\|inspect\|set\|rm`、`binding list\|inspect\|resolve\|set\|rm`、`template list\|show\|set\|rm\|render`、`skill list\|show\|set\|rm\|sync`、`bundle build\|assemble\|inspect\|import`、`store usage\|gc`、`config get\|set\|reset`、`daemon start\|stop\|restart\|run\|status` |
 
 ### 全局选项与参数位置规则
 
@@ -129,14 +129,22 @@ ipab fs rm PATH [--expect OLD_CID]
 - **`fs rm`**：移除路径并自动裁剪空父目录（永不删除 `/`
   或受保护的根元数据文件）；传 `--expect OLD_CID` 时校验当前 CID 匹配。
 
-### 运行应用与类型绑定（`ipab open` / `ipab exec` / `ipab binding`）
+### 应用目录、类型绑定与运行（`ipab app` / `ipab binding` / `ipab open` / `ipab exec`）
 
 ```sh
-ipab binding list --swarm work
+# 登记、查询与移除 Swarm 应用目录（ipab/apps/<name>）
+ipab app list [-q TEXT] [--refresh | --no-refresh] --swarm work
+ipab app inspect md-editor [--refresh | --no-refresh] --json
+ipab app set md-editor ./dist/app.car [--replace | --expect OLD_CID] --swarm work
+ipab app rm md-editor [--expect OLD_CID] --swarm work
+
+# 类型视角浏览、渐进披露详查与默认绑定（ipab/bindings/<schemaCid>）
+ipab binding list [-q TEXT] [--all] [--refresh | --no-refresh] --swarm work
+ipab binding inspect builtin://schema/node-app.v1 --json
 ipab binding resolve builtin://schema/node-app.v1
 ipab binding resolve ipab://work/notes/hello --json
-ipab binding set <schema-cid> <app-cid> --swarm work --replace
-ipab binding set <schema-cid> ipab:///apps/reader --swarm work --swarm team
+ipab binding set <schema-cid> md-editor --swarm work --replace
+ipab binding set <schema-cid> <app-cid> --swarm work --swarm team
 ipab binding rm <schema-cid> --swarm work
 
 ipab open ipab://work/notes/hello [--app APP] [--new] [--wait] [--open | --no-open] [--log] [--raw]
@@ -144,11 +152,21 @@ ipab exec [--wait] [--open | --no-open] [--log] builtin://console
 ipab exec --no-open --wait ./dist/app.car --help
 ```
 
+- `app` 管理 Swarm 的 `ipab/apps/<name>` 应用目录（直连经校验的 `node-app.v1`
+  App Bundle
+  CID），提供按 App 视角的 N:M 支持类型与静态发现元数据查询；移除 App 时绝不静默删除默认绑定，并在存在引用时输出明确
+  `Warning`。
 - `binding` 管理 Swarm 中的 Schema → App 默认绑定（省略 `--swarm`
-  使用默认 Swarm，`set`/`rm` 可重复 `--swarm`）。`SCHEMA` 接受规范 CID 或
-  `builtin://schema/<name>`；`APP` 接受 App CID、Swarm URI、本地 `.car`/目录或
-  `builtin://<app>`。`binding resolve`
-  预检 Schema 或 Bundle 会解析到哪个绑定 App。
+  使用默认 Swarm，`set`/`rm` 可重复 `--swarm`）。`binding list`
+  默认仅列已绑定类型，传 `--all` 展示候选 App 声明的全部未绑定类型，支持
+  `-q`/`--query` 离线多词元 AND 过滤；`binding inspect` 渐进披露完整 JSON
+  Schema、默认 App、候选 App 与 Type Skill 摘要。`SCHEMA` 接受规范 CID 或
+  `builtin://schema/<name>`；`APP` 按 `builtin://` → `ipab://` → CID → 本地
+  `.car`/目录 → `ipab/apps/<NAME>` 顺序解析。`binding resolve`
+  预检 Schema 或 Bundle 会解析到哪个绑定 App 及候选／Skill 元数据。
+- **Bundle Type Schema 推荐规范**：建议新建类型在 JSON Schema 顶层填写可读
+  `title` 与 `description`，以便目录聚合器用于人机展示与 `-q`/`--query`
+  检索；存量无标题 Schema 保持完全兼容，无需迁移。
 - `open` 与 `exec` 默认由 Daemon 托管后台 Session 并在浏览器打开 UI（默认
   `--open`，传 `--no-open` 抑制弹浏览器，传 `--wait` 等待退出，传 `--log`
   记录 stdout/stderr 日志）。`open`
@@ -489,6 +507,13 @@ i18n 与类型源文件。
 两种格式使用严格数据解析，拒绝重复键、未知字段／非法类型；注释和格式不参与
 App 身份。不加载 JS 配置、不执行 hooks。
 
+- 可选顶层 `discovery` 用于声明 App 静态发现提示（不改变 `app.json` 或
+  `node-app.v1` Schema
+  CID），支持字段：`mode`（`"viewer" | "editor" | "tool"`）、`capabilities`（`["read", "edit", "create", "export", "collaborate"]`
+  子集）、`tags`（最多 16 项小写标识符）与 `summary`（≤
+  280 字符）。构建时确定性输出为 `resources/ipab-discovery.v1.json`（含
+  `version: 1`），`config.resources`
+  不得与该路径冲突。缺失或损坏时聚合器平滑降级，不阻断发现。
 - 可选顶层 `capabilities` 仅接受 `[]`（等同省略）或 `[session.embed]`。
   默认 Node 与 `ipab-prebuild` 策略都经 `@ipab/cli/devtools` 的 `prepareApp`
   生成声明，再执行

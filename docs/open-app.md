@@ -428,6 +428,29 @@ For chat hosts that expect a fixed stdio MCP server (such as VS Code
   Daemon local browser host URL when available. This fallback does not require
   network access from the embedded frame.
 
+## Static Discovery Metadata (`resources/ipab-discovery.v1.json`)
+
+To make an App discoverable by humans and coding agents without spawning it, add
+an optional top-level `discovery` block in `ipab.yaml`:
+
+```yaml
+discovery:
+  mode: editor # "viewer" | "editor" | "tool"
+  capabilities: [read, edit, collaborate]
+  tags: [markdown, notes]
+  summary: Collaborative Markdown editor with live preview
+```
+
+During packaging, the CLI compiles this block into the deterministic sidecar
+resource `resources/ipab-discovery.v1.json` (`version: 1`) without modifying
+`app.json` or the canonical `node-app.v1` Schema CID. External toolchains such
+as `@ipab/open-sdk` can pass through the same `discovery` schema and
+`supportedTypes` declarations so Swarm directory discovery (`ipab app list`,
+`ipab binding list`, and MCP `app_list` / `binding_list`) indexes them
+identically. For newly authored Bundle Types, include top-level JSON Schema
+`title` and `description` fields so directory listings and keyword queries can
+surface human-readable summaries.
+
 ## Embedding child Sessions
 
 An ordinary container needs **both** a request in its immutable App Bundle and

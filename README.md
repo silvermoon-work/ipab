@@ -121,12 +121,12 @@ ipab swarm status
 全局选项（`--swarm`、`--json`、`--state-dir`、`--store-gateway`）除 `exec`
 外均可放在命令之前或之后，完整手册见 [命令参考](docs/reference.md)。
 
-| 层级                  | 命令                                                                                                    | 职责                                                                                       |
-| --------------------- | ------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------ |
-| **L1 共享文件系统**   | `ipab fs`                                                                                               | `ls`、`stat`、`cat`、`get`、`search`、`set`、`publish`、`rm`                               |
-| **L2 进程与会话**     | `ipab open` / `exec` / `session` / `mcp`                                                                | 按类型打开 Artifact、运行 App、管理托管 Session、接入 MCP 宿主                             |
-| **L3 共享域管理**     | `ipab swarm`                                                                                            | `list`、`use`、`join`、`connect`、`rm`、`status`、`sync`、`member`、`request`、`authority` |
-| **L4 扩展与本机运维** | `ipab binding` / `template` / `skill` / `bundle` / `store` / `profile` / `config` / `doctor` / `daemon` | 类型绑定、项目模板、Agent Skill 同步、Bundle 打包校验与本机存储/Daemon 运维                |
+| 层级                  | 命令                                                                                                            | 职责                                                                                       |
+| --------------------- | --------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------ |
+| **L1 共享文件系统**   | `ipab fs`                                                                                                       | `ls`、`stat`、`cat`、`get`、`search`、`set`、`publish`、`rm`                               |
+| **L2 进程与会话**     | `ipab open` / `exec` / `session` / `mcp`                                                                        | 按类型打开 Artifact、运行 App、管理托管 Session、接入 MCP 宿主                             |
+| **L3 共享域管理**     | `ipab swarm`                                                                                                    | `list`、`use`、`join`、`connect`、`rm`、`status`、`sync`、`member`、`request`、`authority` |
+| **L4 扩展与本机运维** | `ipab app` / `binding` / `template` / `skill` / `bundle` / `store` / `profile` / `config` / `doctor` / `daemon` | 应用目录发现、类型绑定、项目模板、Agent Skill 同步、Bundle 打包校验与本机存储/Daemon 运维  |
 
 ### 常用工作流示例
 

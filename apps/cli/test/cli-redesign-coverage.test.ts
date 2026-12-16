@@ -1733,16 +1733,17 @@ describe(
             ).code,
           ).toBe(0);
 
-          // swarm status human output shows Template Path, Binding Path, Skill Path
+          // swarm status human output shows App Path, Binding Path, Template Path, Skill Path
           const statusHuman = await cli(
             ownerState,
             ["--swarm", "adm", "swarm", "status"],
             { env: ownerEnv },
           );
           expect(statusHuman.code, statusHuman.err).toBe(0);
-          expect(statusHuman.out).toContain("Template Path: templates");
-          expect(statusHuman.out).toContain("Binding Path: registry");
-          expect(statusHuman.out).toContain("Skill Path: skills");
+          expect(statusHuman.out).toContain("App Path: ipab/apps");
+          expect(statusHuman.out).toContain("Binding Path: ipab/bindings");
+          expect(statusHuman.out).toContain("Template Path: ipab/templates");
+          expect(statusHuman.out).toContain("Skill Path: ipab/skills");
 
           // daemon-hub direct edge cases
           await expect(service.hubManager.remove("local")).rejects.toThrow();

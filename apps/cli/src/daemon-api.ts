@@ -6,6 +6,7 @@ import { join, resolve } from "node:path";
 import { CID } from "multiformats/cid";
 import {
   ContentBundleError,
+  decodeSchema,
   openBundle,
   type BundleCardPreview,
 } from "@ipab/bundle";
@@ -189,6 +190,7 @@ import {
   artifactValue,
   bindPublicationSource,
   inspectSwarmStatus,
+  removeSwarmApp,
   removeSwarmAssociation,
   removeSwarmSkill,
   removeSwarmTemplate,
@@ -196,6 +198,7 @@ import {
   resolveTemplateSelector,
   retiredLegacySwarmError,
   searchNames,
+  setSwarmApp,
   setSwarmAssociation,
   setSwarmSkill,
   setSwarmTemplate,
@@ -209,8 +212,22 @@ import {
   swarmTypeSkill,
   swarmTypeSkills,
   updateAccountProfile,
+  validateAppName,
   type SwarmContext,
 } from "./swarm.js";
+import {
+  SwarmDirectoryAggregator,
+  createHubDirectorySource,
+  createLocalDirectorySource,
+  invalidateSwarmDirectoryCache,
+  type AppCompactSummary,
+  type AppInspectResult,
+  type AppsDirectoryListResult,
+  type BindingInspectResult,
+  type BindingsDirectoryListResult,
+  type SchemaSummary,
+  type TypeSkillSummary,
+} from "./swarm-directory.js";
 import { loadApp, OutputSpace, validatedBundle } from "./space.js";
 import {
   createAssociation,
@@ -952,6 +969,7 @@ export class DaemonService {
   readonly sessionRegistry: SessionRegistry;
   readonly previewThumbnailRegistry = new PreviewThumbnailRegistry();
   readonly cardPreviewCache = new BundleCardPreviewCache();
+  readonly swarmDirectory = new SwarmDirectoryAggregator();
   private daemonPort: number | null = null;
   readonly systemConsole: SystemConsoleHost;
 
@@ -2744,6 +2762,54 @@ export class DaemonService {
         },
       };
     }
+    if (method === "POST" && pathname === "/v1/swarms/apps/list") {
+      return {
+        pattern: "/v1/swarms/apps/list",
+        params: {},
+        handler: ({ body, diagnostic, signal }) =>
+          this.handleSwarmAppsList(body, diagnostic, signal),
+      };
+    }
+    if (method === "POST" && pathname === "/v1/swarms/apps/inspect") {
+      return {
+        pattern: "/v1/swarms/apps/inspect",
+        params: {},
+        handler: ({ body, diagnostic, signal }) =>
+          this.handleSwarmAppsInspect(body, diagnostic, signal),
+      };
+    }
+    if (method === "POST" && pathname === "/v1/swarms/apps/set") {
+      return {
+        pattern: "/v1/swarms/apps/set",
+        params: {},
+        handler: ({ body, diagnostic, signal }) =>
+          this.handleSwarmAppsSet(body, diagnostic, signal),
+      };
+    }
+    if (method === "POST" && pathname === "/v1/swarms/apps/rm") {
+      return {
+        pattern: "/v1/swarms/apps/rm",
+        params: {},
+        handler: ({ body, diagnostic, signal }) =>
+          this.handleSwarmAppsRm(body, diagnostic, signal),
+      };
+    }
+    if (method === "POST" && pathname === "/v1/swarms/bindings/list") {
+      return {
+        pattern: "/v1/swarms/bindings/list",
+        params: {},
+        handler: ({ body, diagnostic, signal }) =>
+          this.handleSwarmBindingsList(body, diagnostic, signal),
+      };
+    }
+    if (method === "POST" && pathname === "/v1/swarms/bindings/inspect") {
+      return {
+        pattern: "/v1/swarms/bindings/inspect",
+        params: {},
+        handler: ({ body, diagnostic, signal }) =>
+          this.handleSwarmBindingsInspect(body, diagnostic, signal),
+      };
+    }
     if (method === "POST" && pathname === "/v1/swarms/bindings/resolve") {
       return {
         pattern: "/v1/swarms/bindings/resolve",
@@ -4353,6 +4419,702 @@ export class DaemonService {
     }
   }
 
+  private invalidateSwarmDirectory(swarmUrl: string): void {
+    this.swarmDirectory.invalidateSwarm(swarmUrl);
+    invalidateSwarmDirectoryCache(swarmUrl);
+  }
+
+  private async withDirectorySource<T>(
+    resolvedSwarm:
+      | {
+          readonly kind: "hub";
+          readonly entry: HubSwarmEntry;
+          readonly url: string;
+        }
+      | { readonly kind: "local" | "legacy"; readonly url: string },
+    diagnostic: (text: string, progress?: boolean) => void,
+    fn: (source: ReturnType<typeof createLocalDirectorySource>) => Promise<T>,
+  ): Promise<T> {
+    if (resolvedSwarm.kind === "hub") {
+      const source = createHubDirectorySource(
+        this.hubManager,
+        resolvedSwarm.entry.alias,
+        resolvedSwarm.entry.url,
+        resolvedSwarm.entry.alias,
+      );
+      return fn(source);
+    }
+    const found = this.state
+      .allSwarms()
+      .find((entry) => entry.cid === resolvedSwarm.url);
+    const alias = found?.alias ?? null;
+    return this.withSwarmContext(
+      (ctx) => fn(createLocalDirectorySource(ctx, resolvedSwarm.url, alias)),
+      diagnostic,
+      { includeSecrets: false },
+    );
+  }
+
+  private async resolveBundleSchemaCid(
+    targetRef: string,
+    resolvedSwarm:
+      | {
+          readonly kind: "hub";
+          readonly entry: HubSwarmEntry;
+          readonly url: string;
+        }
+      | { readonly kind: "local" | "legacy"; readonly url: string },
+    diagnostic: (text: string, progress?: boolean) => void,
+    refresh: boolean,
+    signal?: AbortSignal,
+  ): Promise<string> {
+    const localInput =
+      !isBuiltinReference(targetRef) &&
+      !parseNameReference(targetRef) &&
+      !tryParseCid(targetRef)
+        ? await resolveLocalBundleInput(targetRef)
+        : undefined;
+    const ctx = await this.createSwarmContext(diagnostic, {
+      forceRefresh: refresh,
+      includeSecrets: false,
+    });
+    let owner: Ownership | undefined;
+    try {
+      let bundleCid: string;
+      if (localInput) {
+        const session = `resolve-schema:${randomUUID()}`;
+        owner = await Ownership.create(
+          this.state,
+          ctx.store,
+          `resolve-schema:${randomUUID()}`,
+          session,
+        );
+        bundleCid = await snapshotLocalBundle(localInput, owner, session, {
+          diagnostic: (text) => {
+            diagnostic(text);
+          },
+        });
+      } else if (isBuiltinReference(targetRef)) {
+        bundleCid = this.state.resolve(targetRef);
+      } else if (resolvedSwarm.kind === "hub") {
+        const bareCid = tryParseCid(targetRef);
+        if (bareCid) {
+          await this.hubManager.bridgeCidToStore(
+            resolvedSwarm.entry,
+            bareCid,
+            ctx.store,
+            { ...(signal ? { signal } : {}) },
+          );
+          bundleCid = bareCid;
+        } else {
+          const named = parseNameReference(targetRef);
+          const pathStr = named ? named.name : targetRef;
+          const resolved = await this.hubManager.resolvePath(
+            resolvedSwarm.entry.alias,
+            pathStr,
+            { refresh, ...(signal ? { signal } : {}) },
+          );
+          await this.hubManager.bridgeCidToStore(
+            resolvedSwarm.entry,
+            resolved.cid,
+            ctx.store,
+            { ...(signal ? { signal } : {}) },
+          );
+          bundleCid = resolved.cid;
+        }
+      } else {
+        const resolved = await resolveReference(
+          ctx,
+          targetRef,
+          resolvedSwarm.url,
+          (localRef) => this.state.resolve(localRef),
+          false,
+          refresh ? "active" : "local-first",
+        );
+        bundleCid = resolved.cid;
+      }
+      const bundle = await openBundle(CID.parse(bundleCid), {
+        resolveCid: (key, options) =>
+          this.resolveCidWithBuiltins(key, options, ctx.store),
+        shallow: true,
+      });
+      return bundle.schemaKey;
+    } finally {
+      await owner?.release();
+      await this.finishSwarmContext(ctx);
+    }
+  }
+
+  private async tryResolveLocalBundleInput(
+    raw: string,
+  ): Promise<Awaited<ReturnType<typeof resolveLocalBundleInput>>> {
+    if (
+      isBuiltinReference(raw) ||
+      parseNameReference(raw) ||
+      tryParseCid(raw)
+    ) {
+      return undefined;
+    }
+    let isValidName = false;
+    try {
+      validateAppName(raw);
+      isValidName = true;
+    } catch {
+      // Not a short App name; fall through to local bundle path resolution.
+    }
+    if (isValidName) {
+      const stat = await lstat(resolve(raw)).catch(() => null);
+      if (!stat) return undefined;
+    }
+    return resolveLocalBundleInput(raw);
+  }
+
+  private async handleSwarmAppsList(
+    body: Record<string, unknown>,
+    diagnostic: (text: string, progress?: boolean) => void,
+    signal?: AbortSignal,
+  ): Promise<AppsDirectoryListResult> {
+    const swarm = requireSwarmParam(body);
+    const query = optionalString(body, "query");
+    const refresh = optionalBoolean(body, "refresh") ?? false;
+    const resolvedSwarm = await this.resolveTargetSwarm(swarm);
+    return this.withDirectorySource(resolvedSwarm, diagnostic, (source) =>
+      this.swarmDirectory.listApps(source, {
+        ...(query !== undefined ? { query } : {}),
+        refresh,
+        ...(signal ? { signal } : {}),
+      }),
+    );
+  }
+
+  private async handleSwarmAppsInspect(
+    body: Record<string, unknown>,
+    diagnostic: (text: string, progress?: boolean) => void,
+    signal?: AbortSignal,
+  ): Promise<AppInspectResult> {
+    const swarm = requireSwarmParam(body);
+    const appRaw = requireString(body, "app");
+    const refresh = optionalBoolean(body, "refresh") ?? false;
+    const resolvedSwarm = await this.resolveTargetSwarm(swarm);
+
+    const localApp = await this.tryResolveLocalBundleInput(appRaw);
+
+    let owner: Ownership | undefined;
+    try {
+      let lookupRef = appRaw;
+      let localCid: string | undefined;
+      if (isBuiltinReference(appRaw)) {
+        lookupRef = this.state.resolve(appRaw);
+      } else if (parseNameReference(appRaw)) {
+        const controller = new AbortController();
+        lookupRef = await this.resolvePublishSourceUri(
+          appRaw,
+          swarm,
+          diagnostic,
+          signal ?? controller.signal,
+        );
+      } else if (tryParseCid(appRaw)) {
+        lookupRef = exactCid(appRaw);
+      } else if (localApp) {
+        const store = await this.getStore();
+        const session = `app-inspect:${randomUUID()}`;
+        owner = await Ownership.create(
+          this.state,
+          store,
+          `app-inspect:${randomUUID()}`,
+          session,
+        );
+        localCid = await snapshotLocalBundle(localApp, owner, session, {
+          diagnostic: (text) => {
+            diagnostic(text);
+          },
+        });
+        lookupRef = localCid;
+      }
+
+      try {
+        return await this.withDirectorySource(
+          resolvedSwarm,
+          diagnostic,
+          (source) =>
+            this.swarmDirectory.inspectApp(source, lookupRef, {
+              refresh,
+              ...(signal ? { signal } : {}),
+            }),
+        );
+      } catch (cause) {
+        if (
+          localCid &&
+          cause instanceof HostError &&
+          cause.code === "NOT_FOUND"
+        ) {
+          const store = await this.getStore();
+          const baseBindings = await this.withDirectorySource(
+            resolvedSwarm,
+            diagnostic,
+            (source) =>
+              this.swarmDirectory.listBindings(source, {
+                refresh,
+                ...(signal ? { signal } : {}),
+              }),
+          );
+          const syntheticSource: ReturnType<typeof createLocalDirectorySource> =
+            {
+              swarmUrl: `local-inspect:${localCid}`,
+              readHead: () =>
+                Promise.resolve({
+                  swarm: baseBindings.swarm,
+                  alias: baseBindings.alias,
+                  snapshotKey: localCid,
+                }),
+              readSnapshot: () =>
+                Promise.resolve({
+                  swarm: baseBindings.swarm,
+                  alias: baseBindings.alias,
+                  snapshotKey: localCid,
+                  paths: {
+                    appPath: baseBindings.appPath,
+                    bindingPath: baseBindings.bindingPath,
+                    skillPath: "ipab/skills",
+                    templatePath: "ipab/templates",
+                  },
+                  appEntries: [{ name: "local", cid: localCid }],
+                  bindings: baseBindings.items
+                    .filter((item) => item.appCid !== null)
+                    .map((item) => ({
+                      schemaCid: item.schemaCid,
+                      appCid: item.appCid!,
+                    })),
+                  typeSkills: baseBindings.items
+                    .filter((item) => item.skill !== null)
+                    .map((item) => ({
+                      schemaCid: item.schemaCid,
+                      cid: item.skill!.cid,
+                      path: item.skill!.path,
+                    })),
+                  readBlock: (cid, blockSignal) =>
+                    this.resolveCidWithBuiltins(
+                      CID.parse(cid),
+                      blockSignal ? { signal: blockSignal } : {},
+                      store,
+                    ),
+                }),
+            };
+          const tempAggregator = new SwarmDirectoryAggregator();
+          const inspected = await tempAggregator.inspectApp(
+            syntheticSource,
+            localCid,
+            { ...(signal ? { signal } : {}) },
+          );
+          return {
+            swarm: baseBindings.swarm,
+            alias: baseBindings.alias,
+            app: {
+              ...inspected.app,
+              appName: null,
+              appNames: [],
+              path: null,
+              name: inspected.app.title ?? localCid,
+            },
+          };
+        }
+        throw cause;
+      }
+    } finally {
+      await owner?.release();
+    }
+  }
+
+  private async handleSwarmAppsSet(
+    body: Record<string, unknown>,
+    diagnostic: (text: string, progress?: boolean) => void,
+    signal?: AbortSignal,
+  ): Promise<{
+    readonly swarm: string;
+    readonly name: string;
+    readonly path: string;
+    readonly cid: string;
+    readonly updated: boolean;
+    readonly app: AppCompactSummary;
+  }> {
+    const swarm = requireSwarmParam(body);
+    const name = requireString(body, "name");
+    const replace = optionalBoolean(body, "replace") ?? false;
+    const expect = optionalString(body, "expect");
+    const cidParam = optionalString(body, "cid");
+    const sourceParam = optionalString(body, "source");
+    const appRefParam = optionalString(body, "appRef");
+
+    const refCount =
+      (cidParam !== undefined ? 1 : 0) +
+      (sourceParam !== undefined ? 1 : 0) +
+      (appRefParam !== undefined ? 1 : 0);
+    if (refCount !== 1) {
+      syntax('App set requires exactly one of "cid", "source", or "appRef".');
+    }
+    if (replace && expect !== undefined) {
+      throw new HostError(
+        "Cannot specify both --replace and --expect.",
+        2,
+        "VALIDATION_ERROR",
+        "validation",
+      );
+    }
+
+    const resolvedSwarm = await this.resolveTargetSwarm(swarm);
+    const rawRef = cidParam ?? sourceParam ?? appRefParam!;
+    const localApp =
+      cidParam === undefined
+        ? await this.tryResolveLocalBundleInput(rawRef)
+        : undefined;
+
+    const sourceStore = await this.getStore();
+    let owner: Ownership | undefined;
+    try {
+      let targetCid: string;
+      if (cidParam !== undefined) {
+        targetCid = exactCid(cidParam);
+      } else if (localApp) {
+        const session = `app-set:${randomUUID()}`;
+        owner = await Ownership.create(
+          this.state,
+          sourceStore,
+          `app-set:${randomUUID()}`,
+          session,
+        );
+        targetCid = await snapshotLocalBundle(localApp, owner, session, {
+          diagnostic: (text) => {
+            diagnostic(text);
+          },
+        });
+      } else if (isBuiltinReference(rawRef)) {
+        targetCid = this.state.resolve(rawRef);
+      } else if (parseNameReference(rawRef)) {
+        const controller = new AbortController();
+        targetCid = await this.resolvePublishSourceUri(
+          rawRef,
+          swarm,
+          diagnostic,
+          signal ?? controller.signal,
+        );
+      } else if (tryParseCid(rawRef)) {
+        targetCid = exactCid(rawRef);
+      } else {
+        targetCid = this.resolveLocalRef(rawRef);
+      }
+
+      let result: {
+        readonly swarm: string;
+        readonly name: string;
+        readonly path: string;
+        readonly cid: string;
+        readonly updated: boolean;
+      };
+      if (resolvedSwarm.kind === "hub") {
+        result = await this.hubManager.setApp(resolvedSwarm.entry.alias, {
+          name,
+          cid: targetCid,
+          replace,
+          ...(expect !== undefined ? { expect } : {}),
+          sourceStore,
+          ...(signal ? { signal } : {}),
+        });
+      } else {
+        const url = resolvedSwarm.url;
+        result = await this.mutex.run(`swarm-fs:${url}`, () =>
+          this.withSwarmContext(
+            (ctx) =>
+              setSwarmApp(ctx, url, {
+                name,
+                cid: targetCid,
+                replace,
+                ...(expect !== undefined ? { expect } : {}),
+              }),
+            diagnostic,
+          ),
+        );
+      }
+
+      this.invalidateSwarmDirectory(resolvedSwarm.url);
+
+      let compactApp: AppCompactSummary;
+      try {
+        const inspected = await this.withDirectorySource(
+          resolvedSwarm,
+          diagnostic,
+          (source) =>
+            this.swarmDirectory.inspectApp(source, result.cid, {
+              ...(signal ? { signal } : {}),
+            }),
+        );
+        compactApp = {
+          cid: inspected.app.cid,
+          name: inspected.app.name,
+          appName: inspected.app.appName,
+          appNames: inspected.app.appNames,
+          title: inspected.app.title,
+          description: inspected.app.description,
+          version: inspected.app.version,
+          source: inspected.app.source,
+          discovery: inspected.app.discovery,
+          discoveryStatus: inspected.app.discoveryStatus,
+          metadataAvailable: inspected.app.metadataAvailable,
+          degradedReason: inspected.app.degradedReason ?? null,
+        };
+      } catch {
+        compactApp = {
+          cid: result.cid,
+          name: result.name,
+          appName: result.name,
+          appNames: [result.name],
+          title: null,
+          description: null,
+          version: null,
+          source: "apps",
+          discovery: null,
+          discoveryStatus: "missing",
+          metadataAvailable: false,
+          degradedReason: "BLOCKS_UNAVAILABLE",
+        };
+      }
+
+      return {
+        swarm: result.swarm,
+        name: result.name,
+        path: result.path,
+        cid: result.cid,
+        updated: result.updated,
+        app: compactApp,
+      };
+    } finally {
+      await owner?.release();
+    }
+  }
+
+  private async handleSwarmAppsRm(
+    body: Record<string, unknown>,
+    diagnostic: (text: string, progress?: boolean) => void,
+    signal?: AbortSignal,
+  ): Promise<{
+    readonly swarm: string;
+    readonly name: string;
+    readonly path: string;
+    readonly removedCid: string;
+    readonly referencedByBindings: readonly string[];
+    readonly warning: string | null;
+  }> {
+    const swarm = requireSwarmParam(body);
+    const name = requireString(body, "name");
+    const expect = optionalString(body, "expect");
+    const resolvedSwarm = await this.resolveTargetSwarm(swarm);
+
+    let result: {
+      readonly swarm: string;
+      readonly name: string;
+      readonly path: string;
+      readonly removedCid: string;
+      readonly referencedByBindings: string[];
+      readonly warning: string | null;
+    };
+    if (resolvedSwarm.kind === "hub") {
+      result = await this.hubManager.removeApp(resolvedSwarm.entry.alias, {
+        name,
+        ...(expect !== undefined ? { expect } : {}),
+        ...(signal ? { signal } : {}),
+      });
+    } else {
+      const url = resolvedSwarm.url;
+      result = await this.mutex.run(`swarm-fs:${url}`, () =>
+        this.withSwarmContext(
+          (ctx) =>
+            removeSwarmApp(ctx, url, {
+              name,
+              ...(expect !== undefined ? { expect } : {}),
+            }),
+          diagnostic,
+        ),
+      );
+    }
+
+    this.invalidateSwarmDirectory(resolvedSwarm.url);
+
+    return {
+      swarm: result.swarm,
+      name: result.name,
+      path: result.path,
+      removedCid: result.removedCid,
+      referencedByBindings: result.referencedByBindings,
+      warning: result.warning,
+    };
+  }
+
+  private async handleSwarmBindingsList(
+    body: Record<string, unknown>,
+    diagnostic: (text: string, progress?: boolean) => void,
+    signal?: AbortSignal,
+  ): Promise<BindingsDirectoryListResult> {
+    const swarm = requireSwarmParam(body);
+    const query = optionalString(body, "query");
+    const onlyBound = optionalBoolean(body, "onlyBound") ?? false;
+    const refresh = optionalBoolean(body, "refresh") ?? false;
+    const resolvedSwarm = await this.resolveTargetSwarm(swarm);
+    return this.withDirectorySource(resolvedSwarm, diagnostic, (source) =>
+      this.swarmDirectory.listBindings(source, {
+        ...(query !== undefined ? { query } : {}),
+        onlyBound,
+        refresh,
+        ...(signal ? { signal } : {}),
+      }),
+    );
+  }
+
+  private async handleSwarmBindingsInspect(
+    body: Record<string, unknown>,
+    diagnostic: (text: string, progress?: boolean) => void,
+    signal?: AbortSignal,
+  ): Promise<BindingInspectResult> {
+    const swarm = requireSwarmParam(body);
+    const schemaCidParam = optionalString(body, "schemaCid");
+    const targetParam = optionalString(body, "target");
+    const targetOrSchemaParam = optionalString(body, "targetOrSchema");
+    const refresh = optionalBoolean(body, "refresh") ?? false;
+
+    if (schemaCidParam !== undefined && targetParam !== undefined) {
+      throw new HostError(
+        'Parameters "schemaCid" and "target" are mutually exclusive.',
+        2,
+        "VALIDATION_ERROR",
+        "validation",
+      );
+    }
+    if (
+      schemaCidParam === undefined &&
+      targetParam === undefined &&
+      targetOrSchemaParam === undefined
+    ) {
+      throw new HostError(
+        'Either "schemaCid" or "target" is required.',
+        2,
+        "VALIDATION_ERROR",
+        "validation",
+      );
+    }
+
+    const resolvedSwarm = await this.resolveTargetSwarm(swarm);
+    let resolvedSchemaCid: string;
+    let resolvedTarget: string | null = null;
+
+    if (schemaCidParam !== undefined) {
+      resolvedSchemaCid = this.state.resolve(schemaAlias(schemaCidParam), true);
+    } else if (targetParam !== undefined) {
+      resolvedTarget = targetParam;
+      resolvedSchemaCid = await this.resolveBundleSchemaCid(
+        targetParam,
+        resolvedSwarm,
+        diagnostic,
+        refresh,
+        signal,
+      );
+    } else {
+      let maybeSchema: string | undefined;
+      try {
+        maybeSchema = this.state.resolve(
+          schemaAlias(targetOrSchemaParam!),
+          true,
+        );
+      } catch {
+        maybeSchema = undefined;
+      }
+      if (maybeSchema) {
+        resolvedSchemaCid = maybeSchema;
+      } else {
+        resolvedTarget = targetOrSchemaParam!;
+        resolvedSchemaCid = await this.resolveBundleSchemaCid(
+          targetOrSchemaParam!,
+          resolvedSwarm,
+          diagnostic,
+          refresh,
+          signal,
+        );
+      }
+    }
+
+    const inspected = await this.withDirectorySource(
+      resolvedSwarm,
+      diagnostic,
+      (source) =>
+        this.swarmDirectory.inspectBinding(source, resolvedSchemaCid, {
+          target: resolvedTarget,
+          builtinDefault: false,
+          refresh,
+          ...(signal ? { signal } : {}),
+        }),
+    );
+
+    const builtinDefault =
+      inspected.defaultApp === null &&
+      this.builtins.defaults.has(resolvedSchemaCid);
+
+    let bundleType = inspected.bundleType;
+    let contentType = inspected.contentType;
+    let schemaTitle = inspected.schemaTitle;
+    let schemaDescription = inspected.schemaDescription;
+    let metadataAvailable = inspected.metadataAvailable;
+    let degradedReason = inspected.degradedReason ?? null;
+
+    if (!bundleType) {
+      try {
+        const store = await this.getStore();
+        const parsedSchema = CID.parse(resolvedSchemaCid).toV1();
+        const blockBytes = await this.resolveCidWithBuiltins(
+          parsedSchema,
+          signal ? { signal } : {},
+          store,
+        );
+        bundleType = (await decodeSchema(parsedSchema, blockBytes)).type;
+        contentType =
+          typeof bundleType.contentType === "string"
+            ? bundleType.contentType
+            : contentType;
+        const schemaObj =
+          bundleType.schema &&
+          typeof bundleType.schema === "object" &&
+          !Array.isArray(bundleType.schema)
+            ? (bundleType.schema as Record<string, unknown>)
+            : null;
+        if (
+          schemaObj &&
+          typeof schemaObj.title === "string" &&
+          schemaObj.title.trim()
+        ) {
+          schemaTitle = schemaObj.title;
+        }
+        if (
+          schemaObj &&
+          typeof schemaObj.description === "string" &&
+          schemaObj.description.trim()
+        ) {
+          schemaDescription = schemaObj.description;
+        }
+        metadataAvailable = true;
+        degradedReason = null;
+      } catch {
+        // Keep degraded metadata as reported by aggregator.
+      }
+    }
+
+    return {
+      ...inspected,
+      bundleType,
+      contentType,
+      schemaTitle,
+      schemaDescription,
+      builtinDefault,
+      metadataAvailable,
+      degradedReason,
+    };
+  }
+
   private async handleBindingResolve(
     body: Record<string, unknown>,
     diagnostic: (text: string, progress?: boolean) => void,
@@ -4361,8 +5123,16 @@ export class DaemonService {
     readonly target: string | null;
     readonly schemaCid: string;
     readonly appCid: string;
+    readonly appName: string;
+    readonly appTitle: string | null;
+    readonly appDescription: string | null;
     readonly source: string;
     readonly builtinDefault: boolean;
+    readonly schema: SchemaSummary;
+    readonly defaultApp: AppCompactSummary | null;
+    readonly candidateApps: readonly AppCompactSummary[];
+    readonly skill: TypeSkillSummary | null;
+    readonly metadataAvailable: boolean;
   }> {
     const targetOrSchema = requireString(body, "targetOrSchema");
     const swarm = requireSwarmParam(body);
@@ -4370,86 +5140,46 @@ export class DaemonService {
     const resolvedSwarm = await this.resolveTargetSwarm(swarm);
     const url = resolvedSwarm.url;
 
-    const ctx = await this.createSwarmContext(diagnostic, {
-      forceRefresh: refresh,
-      includeSecrets: false,
-    });
+    let schemaCid: string | undefined;
+    let target: string | null = null;
+
     try {
-      let schemaCid: string | undefined;
-      let target: string | null = null;
+      schemaCid = this.state.resolve(schemaAlias(targetOrSchema), true);
+    } catch {
+      schemaCid = undefined;
+    }
 
+    if (!schemaCid) {
+      target = targetOrSchema;
+      schemaCid = await this.resolveBundleSchemaCid(
+        targetOrSchema,
+        resolvedSwarm,
+        diagnostic,
+        refresh,
+        signal,
+      );
+    }
+
+    let appCid: string | undefined;
+    let source: string | undefined;
+    let builtinDefault = false;
+
+    if (resolvedSwarm.kind === "hub") {
+      const association = await this.hubManager.resolveBinding(
+        resolvedSwarm.entry.alias,
+        schemaCid,
+        { refresh, ...(signal ? { signal } : {}) },
+      );
+      if (association) {
+        appCid = association.appCid;
+        source = resolvedSwarm.entry.url;
+      }
+    } else {
+      const ctx = await this.createSwarmContext(diagnostic, {
+        forceRefresh: refresh,
+        includeSecrets: false,
+      });
       try {
-        schemaCid = this.state.resolve(schemaAlias(targetOrSchema), true);
-      } catch {
-        schemaCid = undefined;
-      }
-
-      if (!schemaCid) {
-        target = targetOrSchema;
-        let bundleCid: string;
-        if (isBuiltinReference(targetOrSchema)) {
-          bundleCid = this.state.resolve(targetOrSchema);
-        } else if (resolvedSwarm.kind === "hub") {
-          const bareCid = tryParseCid(targetOrSchema);
-          if (bareCid) {
-            await this.hubManager.bridgeCidToStore(
-              resolvedSwarm.entry,
-              bareCid,
-              ctx.store,
-              { ...(signal ? { signal } : {}) },
-            );
-            bundleCid = bareCid;
-          } else {
-            const named = parseNameReference(targetOrSchema);
-            const pathStr = named ? named.name : targetOrSchema;
-            const resolved = await this.hubManager.resolvePath(
-              resolvedSwarm.entry.alias,
-              pathStr,
-              { refresh, ...(signal ? { signal } : {}) },
-            );
-            await this.hubManager.bridgeCidToStore(
-              resolvedSwarm.entry,
-              resolved.cid,
-              ctx.store,
-              { ...(signal ? { signal } : {}) },
-            );
-            bundleCid = resolved.cid;
-          }
-        } else {
-          const resolved = await resolveReference(
-            ctx,
-            targetOrSchema,
-            url,
-            (localRef) => this.state.resolve(localRef),
-            false,
-            refresh ? "active" : "local-first",
-          );
-          bundleCid = resolved.cid;
-        }
-        const bundle = await openBundle(CID.parse(bundleCid), {
-          resolveCid: (key, options) =>
-            this.resolveCidWithBuiltins(key, options, ctx.store),
-          shallow: true,
-        });
-        schemaCid = bundle.schemaKey;
-      }
-
-      if (resolvedSwarm.kind === "hub") {
-        const association = await this.hubManager.resolveBinding(
-          resolvedSwarm.entry.alias,
-          schemaCid,
-          { refresh, ...(signal ? { signal } : {}) },
-        );
-        if (association) {
-          return {
-            target,
-            schemaCid,
-            appCid: association.appCid,
-            source: resolvedSwarm.entry.url,
-            builtinDefault: false,
-          };
-        }
-      } else {
         const association = await swarmAssociation(
           ctx,
           url,
@@ -4457,34 +5187,80 @@ export class DaemonService {
           refresh ? "active" : "local-first",
         );
         if (association) {
-          return {
-            target,
-            schemaCid,
-            appCid: association.appCid,
-            source: url,
-            builtinDefault: false,
-          };
+          appCid = association.appCid;
+          source = url;
         }
+      } finally {
+        await this.finishSwarmContext(ctx);
       }
+    }
+
+    if (!appCid) {
       const builtinAppCid = this.builtins.defaults.get(schemaCid);
       if (builtinAppCid) {
-        return {
-          target,
-          schemaCid,
-          appCid: builtinAppCid,
-          source: "builtin",
-          builtinDefault: true,
-        };
+        appCid = builtinAppCid;
+        source = "builtin";
+        builtinDefault = true;
       }
+    }
+
+    if (!appCid || !source) {
       throw new HostError(
-        `No App binding found for Schema ${schemaCid} in Swarm ${url}.`,
+        `No App registered for Schema ${schemaCid} in Swarm ${url}.`,
         1,
         "NOT_FOUND",
         "validation",
       );
-    } finally {
-      await this.finishSwarmContext(ctx);
     }
+
+    let inspected: BindingInspectResult | null = null;
+    try {
+      inspected = await this.handleSwarmBindingsInspect(
+        {
+          swarm,
+          schemaCid,
+          refresh: false,
+        },
+        diagnostic,
+        signal,
+      );
+    } catch {
+      // Keep inspected as null when metadata enrichment is unavailable.
+    }
+
+    const defaultApp = inspected?.defaultApp ?? null;
+    const schemaSummary: SchemaSummary = {
+      schemaCid,
+      contentType: inspected?.contentType ?? null,
+      title: inspected?.schemaTitle ?? null,
+      description: inspected?.schemaDescription ?? null,
+      metadataAvailable: inspected?.metadataAvailable ?? false,
+    };
+    const skill: TypeSkillSummary | null = inspected?.skill
+      ? {
+          cid: inspected.skill.cid,
+          name: inspected.skill.name,
+          description: inspected.skill.description,
+          path: inspected.skill.path,
+          metadataAvailable: inspected.skill.metadataAvailable,
+        }
+      : null;
+
+    return {
+      target,
+      schemaCid,
+      appCid,
+      appName: defaultApp?.name ?? appCid,
+      appTitle: defaultApp?.title ?? null,
+      appDescription: defaultApp?.description ?? null,
+      source,
+      builtinDefault,
+      schema: schemaSummary,
+      defaultApp,
+      candidateApps: inspected?.candidateApps ?? [],
+      skill,
+      metadataAvailable: inspected?.metadataAvailable ?? false,
+    };
   }
 
   private mapRunRecordToUnifiedSession(
@@ -5753,6 +6529,9 @@ export class DaemonService {
     localAppCid?: string,
   ): Promise<string> {
     if (localAppCid) return localAppCid;
+    if (isBuiltinReference(appRaw)) {
+      return this.resolveLocalRef(appRaw);
+    }
     const named = parseNameReference(appRaw);
     if (named) {
       return await this.resolvePublishSourceUri(
@@ -5760,6 +6539,75 @@ export class DaemonService {
         defaultSwarmRef,
         diagnostic,
         signal,
+      );
+    }
+    if (tryParseCid(appRaw)) {
+      return exactCid(appRaw);
+    }
+    let validName: string | undefined;
+    try {
+      validName = validateAppName(appRaw);
+    } catch {
+      validName = undefined;
+    }
+    if (validName) {
+      const target = await this.resolveTargetSwarm(defaultSwarmRef);
+      if (target.kind === "hub") {
+        const { entry, paths } = await this.hubManager.resolveSwarmPaths(
+          target.entry.alias,
+          { signal },
+        );
+        try {
+          const resolved = await this.hubManager.resolvePath(
+            entry.alias,
+            `${paths.appPath}/${validName}`,
+            { signal },
+          );
+          return resolved.cid;
+        } catch (cause) {
+          if (cause instanceof HostError && cause.code === "NOT_FOUND") {
+            throw new HostError(
+              `App "${validName}" was not found in Swarm "${entry.alias}".`,
+              1,
+              "NOT_FOUND",
+              "validation",
+            );
+          }
+          throw cause;
+        }
+      }
+      return this.withSwarmContext(
+        async (ctx) => {
+          const snap = await readSwarmFsSnapshot(ctx, target.url, {
+            mode: "active",
+          });
+          const meta = await swarmMeta(ctx, snap.header);
+          const appPath = formalName(`${meta.appPath}/${validName}`);
+          try {
+            const stat = await statSwarmFsPath(ctx, target.url, appPath);
+            if (!stat.cid) {
+              throw new HostError(
+                `App "${validName}" was not found in Swarm "${target.url}".`,
+                1,
+                "NOT_FOUND",
+                "validation",
+              );
+            }
+            return stat.cid;
+          } catch (cause) {
+            if (cause instanceof HostError && cause.code === "NOT_FOUND") {
+              throw new HostError(
+                `App "${validName}" was not found in Swarm "${target.url}".`,
+                1,
+                "NOT_FOUND",
+                "validation",
+              );
+            }
+            throw cause;
+          }
+        },
+        diagnostic,
+        { includeSecrets: false },
       );
     }
     return this.resolveLocalRef(appRaw);
@@ -5877,9 +6725,7 @@ export class DaemonService {
         const replace = optionalBoolean(body, "replace") ?? false;
         const batchSwarms = optionalStringArray(body, "swarms");
         const schema = this.state.resolve(schemaAlias(schemaRaw), true);
-        const localApp = !parseNameReference(appRaw)
-          ? await resolveLocalBundleInput(appRaw)
-          : undefined;
+        const localApp = await this.tryResolveLocalBundleInput(appRaw);
         let owner: Ownership | undefined;
         const sourceStore = await this.getStore();
         try {
@@ -5926,6 +6772,7 @@ export class DaemonService {
                     },
                   );
                   associations.push(association);
+                  this.invalidateSwarmDirectory(target.entry.url);
                 } else {
                   const ctx = await this.createSwarmContext(diagnostic);
                   try {
@@ -5940,6 +6787,7 @@ export class DaemonService {
                         ),
                     );
                     associations.push(association);
+                    this.invalidateSwarmDirectory(target.url);
                   } finally {
                     await this.finishSwarmContext(ctx);
                   }
@@ -5963,7 +6811,7 @@ export class DaemonService {
             signal,
             localAppCid,
           );
-          return await this.hubManager.setBinding(hubAlias, {
+          const association = await this.hubManager.setBinding(hubAlias, {
             schemaCid: schema,
             appCid,
             argv,
@@ -5971,6 +6819,8 @@ export class DaemonService {
             sourceStore,
             signal,
           });
+          this.invalidateSwarmDirectory(resolvedSwarmTarget.entry.url);
+          return association;
         } finally {
           await owner?.release();
         }
@@ -6028,9 +6878,7 @@ export class DaemonService {
       const batchSwarms = optionalStringArray(body, "swarms");
       const schema = this.state.resolve(schemaAlias(schemaRaw), true);
       if (batchSwarms && batchSwarms.length > 0) {
-        const localApp = !parseNameReference(appRaw)
-          ? await resolveLocalBundleInput(appRaw)
-          : undefined;
+        const localApp = await this.tryResolveLocalBundleInput(appRaw);
         let owner: Ownership | undefined;
         const associations: unknown[] = [];
         const completed: string[] = [];
@@ -6076,6 +6924,7 @@ export class DaemonService {
                   },
                 );
                 associations.push(association);
+                this.invalidateSwarmDirectory(target.entry.url);
               } else {
                 const ctx = await this.createSwarmContext(diagnostic);
                 try {
@@ -6090,6 +6939,7 @@ export class DaemonService {
                       ),
                   );
                   associations.push(association);
+                  this.invalidateSwarmDirectory(target.url);
                 } finally {
                   await this.finishSwarmContext(ctx);
                 }
@@ -6109,48 +6959,49 @@ export class DaemonService {
           await owner?.release();
         }
       }
-      return this.mutex.run(`swarm-fs:${url}`, () =>
-        this.withSwarmContext(async (ctx) => {
-          const localApp = !parseNameReference(appRaw)
-            ? await resolveLocalBundleInput(appRaw)
-            : undefined;
-          let owner: Ownership | undefined;
-          try {
-            let appCid: string;
-            if (localApp) {
-              const store = await this.getStore();
-              const session = `register:${randomUUID()}`;
-              owner = await Ownership.create(
-                this.state,
-                store,
-                `register:${randomUUID()}`,
-                session,
-              );
-              appCid = await snapshotLocalBundle(localApp, owner, session, {
-                diagnostic: (text) => {
-                  diagnostic(text);
-                },
-              });
-            } else if (parseNameReference(appRaw)) {
-              appCid = (
-                await resolveReference(ctx, appRaw, url, (ref) =>
-                  this.state.resolve(ref),
-                )
-              ).cid;
-            } else {
-              appCid = this.resolveLocalRef(appRaw);
-            }
-            return await setSwarmAssociation(
-              ctx,
-              url,
-              createAssociation(schema, appCid, argv),
-              replace,
-            );
-          } finally {
-            await owner?.release();
-          }
-        }, diagnostic),
-      );
+      const localApp = await this.tryResolveLocalBundleInput(appRaw);
+      let owner: Ownership | undefined;
+      try {
+        let localAppCid: string | undefined;
+        if (localApp) {
+          const store = await this.getStore();
+          const session = `register:${randomUUID()}`;
+          owner = await Ownership.create(
+            this.state,
+            store,
+            `register:${randomUUID()}`,
+            session,
+          );
+          localAppCid = await snapshotLocalBundle(localApp, owner, session, {
+            diagnostic: (text) => {
+              diagnostic(text);
+            },
+          });
+        }
+        const appCid = await this.resolveBindingAppCid(
+          appRaw,
+          url,
+          diagnostic,
+          signal,
+          localAppCid,
+        );
+        const association = await this.mutex.run(`swarm-fs:${url}`, () =>
+          this.withSwarmContext(
+            (ctx) =>
+              setSwarmAssociation(
+                ctx,
+                url,
+                createAssociation(schema, appCid, argv),
+                replace,
+              ),
+            diagnostic,
+          ),
+        );
+        this.invalidateSwarmDirectory(url);
+        return association;
+      } finally {
+        await owner?.release();
+      }
     }
 
     if (kind === "skill") {
@@ -6196,12 +7047,14 @@ export class DaemonService {
             } else {
               skillCid = this.state.resolve(skillRaw);
             }
-            return await setSwarmSkill(ctx, url, {
+            const result = await setSwarmSkill(ctx, url, {
               skillCid,
               global: globalFlag,
               types,
               replace,
             });
+            this.invalidateSwarmDirectory(url);
+            return result;
           } finally {
             await owner?.release();
           }
@@ -6297,10 +7150,12 @@ export class DaemonService {
       if (kind === "register") {
         const schemaRaw = requireString(body, "schema");
         const schema = this.state.resolve(schemaAlias(schemaRaw), true);
-        return await this.hubManager.removeBinding(
+        const res = await this.hubManager.removeBinding(
           resolvedSwarmTarget.entry.alias,
           { schemaCid: schema },
         );
+        this.invalidateSwarmDirectory(resolvedSwarmTarget.entry.url);
+        return res;
       }
       throw new HostError(
         `Operation "${kind}" removal is not supported on Remote Hub Swarms yet.`,
@@ -6329,6 +7184,7 @@ export class DaemonService {
       return this.mutex.run(`swarm-fs:${url}`, () =>
         this.withSwarmContext(async (ctx) => {
           const removed = await removeSwarmAssociation(ctx, url, schema);
+          this.invalidateSwarmDirectory(url);
           return { removed };
         }, diagnostic),
       );
@@ -6341,14 +7197,14 @@ export class DaemonService {
         this.state.resolve(schemaAlias(schema), true),
       );
       return this.mutex.run(`swarm-fs:${url}`, () =>
-        this.withSwarmContext(
-          (ctx) =>
-            removeSwarmSkill(ctx, url, {
-              ...(globalName !== undefined ? { globalName } : {}),
-              types,
-            }),
-          diagnostic,
-        ),
+        this.withSwarmContext(async (ctx) => {
+          const removed = await removeSwarmSkill(ctx, url, {
+            ...(globalName !== undefined ? { globalName } : {}),
+            types,
+          });
+          this.invalidateSwarmDirectory(url);
+          return removed;
+        }, diagnostic),
       );
     }
 
@@ -10129,90 +10985,106 @@ export class DaemonService {
       },
 
       // ---- 5. Apps ----
-      appList: async ({ swarm }) => {
+      appList: async ({ swarm, query }) => {
         const url = await this.resolveMcpSwarmUrl(swarm);
-        const associations = await this.withSwarmContext(
-          (ctx) => swarmRegistrations(ctx, url),
+        const result = await this.handleSwarmAppsList(
+          {
+            swarm: url,
+            ...(query !== undefined ? { query } : {}),
+          },
           noopDiagnostic,
-          { includeSecrets: false },
         );
-        const byApp = new Map<
-          string,
-          { cid: string; supportedSchemas: string[]; associations: unknown[] }
-        >();
-        for (const assoc of associations) {
-          const entry = byApp.get(assoc.appCid) ?? {
-            cid: assoc.appCid,
-            supportedSchemas: [],
-            associations: [],
-          };
-          entry.supportedSchemas.push(assoc.schemaCid);
-          entry.associations.push(assoc);
-          byApp.set(assoc.appCid, entry);
-        }
-        return {
-          swarm: url,
-          apps: [...byApp.values()].map((entry) => ({
-            name: entry.cid,
-            cid: entry.cid,
-            supportedSchemas: entry.supportedSchemas,
-            associations: entry.associations,
-          })),
-        };
+        return result as unknown as Record<string, unknown>;
+      },
+
+      appInspect: async ({ app, swarm }) => {
+        const url = await this.resolveMcpSwarmUrl(swarm);
+        const result = await this.handleSwarmAppsInspect(
+          {
+            swarm: url,
+            app,
+          },
+          noopDiagnostic,
+        );
+        return result as unknown as Record<string, unknown>;
+      },
+
+      appSet: async ({ name, appRef, swarm, replace, expectCid }) => {
+        const url = await this.resolveMcpSwarmUrl(swarm);
+        const result = await this.handleSwarmAppsSet(
+          {
+            swarm: url,
+            name,
+            appRef,
+            ...(replace !== undefined ? { replace } : {}),
+            ...(expectCid !== undefined ? { expect: expectCid } : {}),
+          },
+          noopDiagnostic,
+        );
+        return result;
+      },
+
+      appRm: async ({ name, swarm, expectCid }) => {
+        const url = await this.resolveMcpSwarmUrl(swarm);
+        const result = await this.handleSwarmAppsRm(
+          {
+            swarm: url,
+            name,
+            ...(expectCid !== undefined ? { expect: expectCid } : {}),
+          },
+          noopDiagnostic,
+        );
+        return result;
+      },
+
+      bindingList: async ({ swarm, query, onlyBound }) => {
+        const url = await this.resolveMcpSwarmUrl(swarm);
+        const result = await this.handleSwarmBindingsList(
+          {
+            swarm: url,
+            ...(query !== undefined ? { query } : {}),
+            onlyBound: onlyBound ?? false,
+          },
+          noopDiagnostic,
+        );
+        return result as unknown as Record<string, unknown>;
+      },
+
+      bindingInspect: async ({ schemaCid, target, swarm }) => {
+        const url = await this.resolveMcpSwarmUrl(swarm);
+        const result = await this.handleSwarmBindingsInspect(
+          {
+            swarm: url,
+            ...(schemaCid !== undefined ? { schemaCid } : {}),
+            ...(target !== undefined ? { target } : {}),
+          },
+          noopDiagnostic,
+        );
+        return result as unknown as Record<string, unknown>;
       },
 
       appResolve: async ({ target, schemaCid, swarm }) => {
         const url = await this.resolveMcpSwarmUrl(swarm);
-        return this.withSwarmContext(async (ctx) => {
-          let resolvedSchema = schemaCid
-            ? this.state.resolve(schemaAlias(schemaCid), true)
-            : undefined;
-          if (!resolvedSchema && target) {
-            const resolved = await resolveReference(
-              ctx,
-              target,
-              url,
-              (localRef) => this.state.resolve(localRef),
-              false,
-              "local-first",
-            );
-            const bundle = await openBundle(CID.parse(resolved.cid), {
-              resolveCid: (key, options) =>
-                this.resolveCidWithBuiltins(key, options, ctx.store),
-              shallow: true,
-            });
-            resolvedSchema = bundle.schemaKey;
-          }
-          if (!resolvedSchema) {
-            throw new SessionRegistryError(
-              "VALIDATION_ERROR",
-              'Either "target" or "schemaCid" is required for app_resolve.',
-              {},
-              2,
-            );
-          }
-          const association = await swarmAssociation(
-            ctx,
-            url,
-            resolvedSchema,
-            "local-first",
+        if (!target && !schemaCid) {
+          throw new SessionRegistryError(
+            "VALIDATION_ERROR",
+            'Either "target" or "schemaCid" is required for app_resolve.',
+            {},
+            2,
           );
-          if (!association) {
-            throw new HostError(
-              `No App registered for Schema ${resolvedSchema} in Swarm ${url}.`,
-              1,
-              "NOT_FOUND",
-              "validation",
-            );
-          }
-          return {
-            target: target ?? null,
-            schemaCid: resolvedSchema,
-            appCid: association.appCid,
-            appName: association.appCid,
-            source: url,
-          };
-        }, noopDiagnostic);
+        }
+        const targetOrSchema = schemaCid ?? target!;
+        const result = await this.handleBindingResolve(
+          {
+            swarm: url,
+            targetOrSchema,
+          },
+          noopDiagnostic,
+        );
+        return {
+          ...result,
+          target: target ?? result.target,
+        };
       },
 
       appAssociate: async ({ action, schemaCid, appRef, swarm }) => {

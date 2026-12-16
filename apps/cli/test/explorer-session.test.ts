@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
-  swarmRootType,
+  legacyV7SwarmRootType,
   swarmStateType,
 } from "@ipab/bundle/swarm-state/contract";
 import { encodeSchema } from "@ipab/bundle/data";
@@ -33,7 +33,7 @@ describe(
               ...baseBuiltins,
               defaults: new Map([
                 [
-                  (await encodeSchema(swarmRootType)).cid.toString(),
+                  (await encodeSchema(legacyV7SwarmRootType)).cid.toString(),
                   fallbackAppCid,
                 ],
                 [
@@ -169,7 +169,7 @@ describe(
                 entry: "entry.json",
                 type: ".bundle-type.yaml",
               }),
-              ".bundle-type.yaml": JSON.stringify(swarmRootType),
+              ".bundle-type.yaml": JSON.stringify(legacyV7SwarmRootType),
               "entry.json": JSON.stringify({
                 v: 7,
                 configUrl:

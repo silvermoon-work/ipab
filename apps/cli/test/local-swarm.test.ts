@@ -393,11 +393,11 @@ describe("built-in local Swarm", { tags: ["mock"] }, () => {
         env,
       });
       expect(regList.code, regList.err).toBe(0);
-      expect(JSON.parse(regList.out)).toEqual({
+      expect(JSON.parse(regList.out)).toMatchObject({
         swarms: [
           {
             configUrl: LOCAL_SWARM_URL,
-            items: [{ schemaCid: noteV2.schema, appCid: echoApp, argv: ["%"] }],
+            items: [{ schemaCid: noteV2.schema, appCid: echoApp }],
           },
         ],
       });

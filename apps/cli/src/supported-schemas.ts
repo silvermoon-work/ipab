@@ -10,6 +10,7 @@ import {
   decodeSchema,
   encodeSchema,
   parseData,
+  type BundleType,
   type SchemaBlock,
 } from "@ipab/bundle";
 import {
@@ -95,10 +96,10 @@ export async function buildSupportedSchemas(
   return writer.close();
 }
 
-export async function readSupportedSchemas(
+export async function readSupportedSchemaBlocks(
   stream: ReadableStream<Uint8Array>,
   signal?: AbortSignal,
-): Promise<ReadonlySet<string>> {
+): Promise<ReadonlyMap<string, BundleType>> {
   const chunks = streamChunks(stream, signal ? { signal } : {});
   const limits = budget(signal);
   let total = 0;
@@ -133,20 +134,30 @@ export async function readSupportedSchemas(
       throw new HostError(
         "Supported Schemas CAR requires unique CIDv1 DAG-CBOR SHA-256 roots.",
       );
-    const seen = new Set<string>();
+    const decoded = new Map<string, BundleType>();
     for await (const block of iterator) {
       const key = block.cid.toString();
-      if (!supported.has(key) || seen.has(key))
+      if (!supported.has(key) || decoded.has(key))
         throw new HostError(
           "Supported Schemas CAR has an unrelated or duplicate block record.",
         );
-      await decodeSchema(block.cid, block.bytes, limits);
-      seen.add(key);
+      decoded.set(
+        key,
+        (await decodeSchema(block.cid, block.bytes, limits)).type,
+      );
     }
-    if (seen.size !== supported.size)
+    if (decoded.size !== supported.size)
       throw new HostError("Supported Schemas CAR is missing a root block.");
-    return supported;
+    return decoded;
   } finally {
     await chunks.return(undefined);
   }
+}
+
+export async function readSupportedSchemas(
+  stream: ReadableStream<Uint8Array>,
+  signal?: AbortSignal,
+): Promise<ReadonlySet<string>> {
+  const blocks = await readSupportedSchemaBlocks(stream, signal);
+  return new Set(blocks.keys());
 }

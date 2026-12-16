@@ -93,7 +93,8 @@ export interface SwarmFsTransport {
 }
 
 export function isV7Snapshot(snapshot: Snapshot): boolean {
-  return snapshot.stateBundle?.unixfsRoot?.version === 7;
+  const version = snapshot.stateBundle?.unixfsRoot?.version;
+  return version === 7 || version === 8;
 }
 
 export function v7RootSkipFiles(snapshot: Snapshot): Set<string> {

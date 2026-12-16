@@ -94,15 +94,16 @@ describe("@ipab/hub-protocol/unixfs (TC-02)", { tags: ["unit"] }, () => {
     ).toThrow(RangeError);
   });
 
-  it("creates a valid v7 Swarm Root Bundle readable by @ipab/bundle", async () => {
+  it("creates a valid v8 Swarm Root Bundle readable by @ipab/bundle", async () => {
     const store = await createTempStore();
     try {
       const state = parseSwarmRootState({
-        v: 7,
+        v: 8,
         configUrl:
           "https://example.invalid/v1/0123456789abcdef/0123456789abcdef",
+        appPath: "ipab/apps",
+        bindingPath: "ipab/bindings",
         templatePath: "ipab/templates",
-        registryPath: "ipab/registry",
         skillPath: "ipab/skills",
       });
       const rootCidStr = await createJsonBundle(store, swarmRootType, state);

@@ -5,6 +5,7 @@ import { openBundle } from "@ipab/bundle";
 import {
   parseSwarmRootState,
   parseSwarmState,
+  resolveSwarmRootPaths,
 } from "@ipab/bundle/swarm-state/contract";
 import { ContentError, IpfsStore, prepareContent } from "@ipab/ipfs-store";
 import { HubClient } from "./hub-client.js";
@@ -337,8 +338,10 @@ export class ExplorerHost {
           ),
         );
         let custom: string | undefined;
-        if (object(entry, "Swarm State").v === 7) {
+        const stateVersion = object(entry, "Swarm State").v;
+        if (stateVersion === 7 || stateVersion === 8) {
           const state = parseSwarmRootState(entry);
+          const { bindingPath } = resolveSwarmRootPaths(state);
           let current: CID | undefined = CID.parse(cid);
           const reader = IpfsStore.fromClient({
             block: {
@@ -346,7 +349,7 @@ export class ExplorerHost {
             },
           });
           try {
-            for (const part of `${state.registryPath}/${bundle.schemaKey}`.split(
+            for (const part of `${bindingPath}/${bundle.schemaKey}`.split(
               "/",
             )) {
               const links = await listUnixfsDirectoryLinks(reader, current);

@@ -154,7 +154,8 @@ async function putBundleDir(store: IpfsStore, title: string): Promise<CID> {
 }
 
 const FAKE_META = {
-  v: 1,
+  appPath: "ipab/apps",
+  bindingPath: "ipab/registry",
   templatePath: "ipab/templates",
   registryPath: "ipab/registry",
   skillPath: "ipab/skills",

@@ -7,19 +7,14 @@ import { lstat } from "node:fs/promises";
 import { isAbsolute, resolve } from "node:path";
 import { PassThrough } from "node:stream";
 import { fileURLToPath } from "node:url";
-import {
-  IPAB_CHANNEL_PRE_LISTENER_BUFFER,
-  IPAB_SHUTDOWN_GRACE_MAX_MS,
-  IPAB_SHUTDOWN_GRACE_MIN_MS,
-  IPAB_SHUTDOWN_NEGOTIATION_CAPABILITY,
-  isChannelCloseFrame,
-  isChannelMessageFrame,
-  isShutdownResponseFrame,
-  type ShutdownCancelFrame,
-  type ShutdownRequestFrame,
-  type ShutdownResponseFrame,
+import type * as AppProtocol from "@ipab/app-protocol/protocol";
+import type {
+  ShutdownCancelFrame,
+  ShutdownRequestFrame,
+  ShutdownResponseFrame,
 } from "@ipab/app-protocol/protocol";
-import { parseOpenDescriptor, type OpenDescriptor } from "@ipab/bundle/open";
+import type * as BundleOpen from "@ipab/bundle/open";
+import type { OpenDescriptor } from "@ipab/bundle/open";
 import { CID } from "multiformats/cid";
 import { isBuiltinReference, parseBuiltinUri } from "./builtin-uri.js";
 import {
@@ -28,7 +23,8 @@ import {
   swarmUrl,
   type GlobalOptions,
 } from "./config.js";
-import { requestFrame, type Reply } from "./context.js";
+import type * as ContextModule from "./context.js";
+import type { Reply } from "./context.js";
 import {
   daemonClientEndpoint,
   ensureDaemon,
@@ -442,16 +438,50 @@ export interface RunPreparedAppOptions {
   readonly openUrl?: (url: string) => void;
 }
 
+type AppRunnerDeps = {
+  protocol: typeof AppProtocol;
+  bundleOpen: typeof BundleOpen;
+  context: typeof ContextModule;
+};
+
+let appRunnerDepsPromise: Promise<AppRunnerDeps> | undefined;
+
+function loadAppRunnerDeps(): Promise<AppRunnerDeps> {
+  appRunnerDepsPromise ??= Promise.all([
+    import("@ipab/app-protocol/protocol"),
+    import("@ipab/bundle/open"),
+    import("./context.js"),
+  ]).then(([protocol, bundleOpen, context]) => ({
+    protocol,
+    bundleOpen,
+    context,
+  }));
+  return appRunnerDepsPromise;
+}
+
 export async function runPreparedApp(
   client: DaemonClient,
   prepared: PreparedRun,
   diagnostic: (text: string, progress?: boolean) => void,
   options: RunPreparedAppOptions = {},
 ): Promise<number> {
-  const [{ message }, { ExecutionLogs }] = await Promise.all([
-    import("./errors.js"),
-    import("./logs.js"),
-  ]);
+  const [{ message }, { ExecutionLogs }, { protocol, bundleOpen, context }] =
+    await Promise.all([
+      import("./errors.js"),
+      import("./logs.js"),
+      loadAppRunnerDeps(),
+    ]);
+  const {
+    IPAB_CHANNEL_PRE_LISTENER_BUFFER,
+    IPAB_SHUTDOWN_GRACE_MAX_MS,
+    IPAB_SHUTDOWN_GRACE_MIN_MS,
+    IPAB_SHUTDOWN_NEGOTIATION_CAPABILITY,
+    isChannelCloseFrame,
+    isChannelMessageFrame,
+    isShutdownResponseFrame,
+  } = protocol;
+  const { parseOpenDescriptor } = bundleOpen;
+  const { requestFrame } = context;
   let child: ChildProcess | undefined;
   let timer: NodeJS.Timeout | undefined;
   let heartbeatTimer: NodeJS.Timeout | undefined;
@@ -1419,6 +1449,10 @@ export function startManagedPreparedApp(
     resolveExited = resolvePromise;
   });
 
+  const runnerDeps = loadAppRunnerDeps();
+  let messageChain: Promise<void> = Promise.resolve();
+  let pendingDescriptor: Promise<void> | undefined;
+
   const stdoutWriter = createPrefixedLineWriter(stderrOut, prefix);
   const stderrWriter = createPrefixedLineWriter(stderrOut, prefix);
   const ipcRequests = new Map<number, AbortController>();
@@ -1477,11 +1511,11 @@ export function startManagedPreparedApp(
     }
   };
 
-  const onMessage = (frame: unknown) => {
-    if (isShutdownResponseFrame(frame)) {
+  const handleMessage = (frame: unknown, deps: AppRunnerDeps) => {
+    if (deps.protocol.isShutdownResponseFrame(frame)) {
       return;
     }
-    if (!requestFrame(frame)) {
+    if (!deps.context.requestFrame(frame)) {
       terminateChild(false, new HostError("Invalid IPAB context frame."));
       return;
     }
@@ -1533,6 +1567,13 @@ export function startManagedPreparedApp(
     ipcTasks.add(task);
   };
 
+  const onMessage = (frame: unknown) => {
+    messageChain = messageChain.then(async () => {
+      const deps = await runnerDeps;
+      handleMessage(frame, deps);
+    });
+  };
+
   const finalize = (
     code: number | null,
     signal: NodeJS.Signals | null,
@@ -1564,20 +1605,29 @@ export function startManagedPreparedApp(
       req.abort(drainError);
     }
 
-    if (!readySettled) {
-      rejectReady(
-        spawnError ??
-          fatalError ??
-          new HostError(
-            `Open App exited before emitting OpenDescriptor (code=${String(code)}, signal=${String(signal)}).`,
-            code ?? 1,
-            "APP_EXITED_EARLY",
-            "execution",
-          ),
-      );
+    const rejectEarlyIfUnsettled = () => {
+      if (!readySettled) {
+        rejectReady(
+          spawnError ??
+            fatalError ??
+            new HostError(
+              `Open App exited before emitting OpenDescriptor (code=${String(code)}, signal=${String(signal)}).`,
+              code ?? 1,
+              "APP_EXITED_EARLY",
+              "execution",
+            ),
+        );
+      }
+    };
+    if (pendingDescriptor && !readySettled) {
+      void pendingDescriptor.finally(rejectEarlyIfUnsettled);
+    } else {
+      rejectEarlyIfUnsettled();
     }
 
     void (async () => {
+      await pendingDescriptor?.catch(() => {});
+      await messageChain.catch(() => {});
       await Promise.allSettled([...ipcTasks]);
       let exitCode = code ?? (cancellation || (signal ? 143 : 1));
       try {
@@ -1647,6 +1697,39 @@ export function startManagedPreparedApp(
     terminateChild(false, error);
   };
 
+  const parseAndResolveDescriptor = (rawLine: string) => {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(rawLine);
+    } catch (error) {
+      handleFirstLineFailure(
+        new HostError(
+          `Invalid OpenDescriptor from Open App: ${formatError(error)}`,
+          1,
+          "INVALID_OPEN_DESCRIPTOR",
+          "execution",
+        ),
+      );
+      return;
+    }
+    pendingDescriptor = runnerDeps.then(({ bundleOpen }) => {
+      if (readySettled) return;
+      try {
+        const descriptor = bundleOpen.parseOpenDescriptor(parsed);
+        resolveReady(descriptor);
+      } catch (error) {
+        handleFirstLineFailure(
+          new HostError(
+            `Invalid OpenDescriptor from Open App: ${formatError(error)}`,
+            1,
+            "INVALID_OPEN_DESCRIPTOR",
+            "execution",
+          ),
+        );
+      }
+    });
+  };
+
   child.stdout?.on("data", (rawChunk: Buffer | string) => {
     const chunk =
       typeof rawChunk === "string" ? Buffer.from(rawChunk, "utf8") : rawChunk;
@@ -1694,21 +1777,7 @@ export function startManagedPreparedApp(
       .replace(/\r$/, "");
     firstLineChunks.length = 0;
 
-    try {
-      const parsed: unknown = JSON.parse(rawLine);
-      const descriptor = parseOpenDescriptor(parsed);
-      resolveReady(descriptor);
-    } catch (error) {
-      handleFirstLineFailure(
-        new HostError(
-          `Invalid OpenDescriptor from Open App: ${formatError(error)}`,
-          1,
-          "INVALID_OPEN_DESCRIPTOR",
-          "execution",
-        ),
-      );
-      return;
-    }
+    parseAndResolveDescriptor(rawLine);
 
     const remainder = chunk.subarray(newlineIndex + 1);
     if (remainder.length > 0) {
@@ -1724,22 +1793,8 @@ export function startManagedPreparedApp(
           .toString("utf8")
           .replace(/\r$/, "");
         firstLineChunks.length = 0;
-        try {
-          const parsed: unknown = JSON.parse(rawLine);
-          const descriptor = parseOpenDescriptor(parsed);
-          resolveReady(descriptor);
-          return;
-        } catch (error) {
-          handleFirstLineFailure(
-            new HostError(
-              `Invalid OpenDescriptor from Open App: ${formatError(error)}`,
-              1,
-              "INVALID_OPEN_DESCRIPTOR",
-              "execution",
-            ),
-          );
-          return;
-        }
+        parseAndResolveDescriptor(rawLine);
+        return;
       }
     }
     stdoutWriter.flush();

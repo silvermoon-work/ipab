@@ -1081,6 +1081,11 @@ describe("daemon HTTP loopback API and client", { tags: ["unit"] }, () => {
       expect(old.cid).toBe(oldCid);
       const originalStage = Reflect.get(IpfsStore.prototype, "stageBlock");
       const stagePort = vi.spyOn(IpfsStore.prototype, "stageBlock");
+      const originalStageBatch = Reflect.get(
+        IpfsStore.prototype,
+        "stageBlocks",
+      );
+      const stageBatchPort = vi.spyOn(IpfsStore.prototype, "stageBlocks");
       let stagedGc = 0;
       stagePort.mockImplementation(async function (
         this: IpfsStore,
@@ -1094,6 +1099,20 @@ describe("daemon HTTP loopback API and client", { tags: ["unit"] }, () => {
         await store!.gc();
         expect(await store!.block.get(cid.toString())).toEqual(bytes);
         stagedGc++;
+      });
+      stageBatchPort.mockImplementation(async function (
+        this: IpfsStore,
+        session,
+        blocks,
+        options,
+      ) {
+        await originalStageBatch.call(this, session, blocks, options);
+        if (!session.startsWith("publication:")) return;
+        await store!.gc();
+        for (const { cid, bytes } of blocks) {
+          expect(await store!.block.get(cid.toString())).toEqual(bytes);
+          stagedGc++;
+        }
       });
       const originalImport = Reflect.get(Retention.prototype, "importBatch");
       const importPort = vi.spyOn(Retention.prototype, "importBatch");

@@ -3480,11 +3480,10 @@ export async function bindPublicationSource(
             : {}),
           ...(options.signal ? { signal: options.signal } : {}),
           recursiveRoots: [...currentRoots],
-          writeBlock: (cid, bytes) =>
-            context.store.stageBlock(
+          writeBlocks: (blocks) =>
+            context.store.stageBlocks(
               operation.session,
-              cid,
-              bytes,
+              blocks,
               options.signal ? { signal: options.signal } : {},
             ),
         },
@@ -3550,11 +3549,10 @@ async function publishContent(
     allowLegacyNames: true,
     refreshAfterCommit: true,
     ...(operation.signal ? { signal: operation.signal } : {}),
-    writeBlock: (cid, bytes) =>
-      context.store.stageBlock(
+    writeBlocks: (blocks) =>
+      context.store.stageBlocks(
         operation.session,
-        cid,
-        bytes,
+        blocks,
         operation.signal ? { signal: operation.signal } : {},
       ),
     plan: async (planCtx) => {

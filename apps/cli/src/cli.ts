@@ -1278,12 +1278,10 @@ async function performCli(
       (parsed.path === "bundle assemble" || parsed.path === "bundle build") &&
       Boolean(parsed.options["no-import"])
     ) {
-      const [{ assembleBundle }, { buildBundle }, { message }] =
-        await Promise.all([
-          import("./assembly.js"),
-          import("./authoring.js"),
-          import("./errors.js"),
-        ]);
+      const [{ assembleBundle }, { buildBundle }] = await Promise.all([
+        import("./assembly.js"),
+        import("./authoring.js"),
+      ]);
       let savedConfig: Partial<
         Record<ConfigKey, string | number | boolean | null>
       > = {};
@@ -1353,6 +1351,7 @@ async function performCli(
         return 0;
       } catch (cause) {
         if (cancelled) {
+          const { message } = await import("./errors.js");
           io.err(message(cause));
           return cancelled;
         }
@@ -1379,10 +1378,7 @@ async function performCli(
           isLocalFile = false;
         }
         if (isLocalFile) {
-          const [{ inspectBundle }, { message }] = await Promise.all([
-            import("./authoring.js"),
-            import("./errors.js"),
-          ]);
+          const { inspectBundle } = await import("./authoring.js");
           const controller = new AbortController();
           let cancelled = 0;
           const interrupt = () => {
@@ -1409,6 +1405,7 @@ async function performCli(
             return 0;
           } catch (cause) {
             if (cancelled) {
+              const { message } = await import("./errors.js");
               io.err(message(cause));
               return cancelled;
             }
@@ -1868,7 +1865,6 @@ async function performCli(
         return 0;
       }
 
-      const { message } = await import("./errors.js");
       const references = parsed.bindingSwarms?.length
         ? parsed.bindingSwarms
         : selectedSwarm
@@ -1967,6 +1963,7 @@ async function performCli(
           }
           completed.push(configUrl);
         } catch (cause) {
+          const { message } = await import("./errors.js");
           throw new HostError(
             parsed.path === "binding list"
               ? `Cannot list bindings for Swarm ${configUrl}: ${message(cause)}`
@@ -3131,7 +3128,6 @@ async function performCli(
       case "bundle build":
       case "bundle inspect":
       case "bundle import": {
-        const { message } = await import("./errors.js");
         const controller = new AbortController();
         let cancelled = 0;
         const interrupt = () => {
@@ -3277,6 +3273,7 @@ async function performCli(
           }
         } catch (cause) {
           if (cancelled) {
+            const { message } = await import("./errors.js");
             throw new HostError(
               message(cause),
               cancelled,

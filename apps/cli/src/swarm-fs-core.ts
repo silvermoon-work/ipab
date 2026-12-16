@@ -295,6 +295,9 @@ export interface SwarmFsPlanContext {
 export interface CommitSwarmPathsOptions<TResult> {
   signal?: AbortSignal;
   writeBlock?: (cid: CID, bytes: Uint8Array) => Promise<void>;
+  writeBlocks?: (
+    blocks: readonly { cid: CID; bytes: Uint8Array }[],
+  ) => Promise<void>;
   maxAttempts?: number;
   allowLegacyNames?: boolean;
   refreshAfterCommit?: boolean;
@@ -322,6 +325,9 @@ export interface CommitSwarmPathsResult<TResult> {
 export interface SetSwarmFsPathOptions {
   signal?: AbortSignal;
   writeBlock?: (cid: CID, bytes: Uint8Array) => Promise<void>;
+  writeBlocks?: (
+    blocks: readonly { cid: CID; bytes: Uint8Array }[],
+  ) => Promise<void>;
   recursiveRoots?: readonly string[];
   /** Expected current CIDv1 at path; mutually exclusive with replace. */
   expect?: string;
@@ -1563,11 +1569,18 @@ export function createSwarmFs(transport: SwarmFsTransport): SwarmFs {
           });
           assertWritableSwarmFsPath(snapshot, normalized);
         }
+        const bufferedBlocks: { cid: CID; bytes: Uint8Array }[] = [];
+        const blockWriter = options.writeBlocks
+          ? (cid: CID, bytes: Uint8Array): Promise<void> => {
+              bufferedBlocks.push({ cid, bytes });
+              return Promise.resolve();
+            }
+          : options.writeBlock;
         const applied = await applyUnixfsMutations(
           context.store,
           CID.parse(snapshot.stateBundle!.cid),
           planned.operations,
-          options.writeBlock,
+          blockWriter,
         );
         if (!applied.changed) {
           return {
@@ -1582,6 +1595,9 @@ export function createSwarmFs(transport: SwarmFsTransport): SwarmFs {
             removedCids: new Map(),
             result: planned.result,
           };
+        }
+        if (options.writeBlocks && bufferedBlocks.length > 0) {
+          await options.writeBlocks(bufferedBlocks);
         }
         createdDirCids = applied.createdDirCids;
         removedCids = applied.removedCids;
@@ -1749,6 +1765,7 @@ export function createSwarmFs(transport: SwarmFsTransport): SwarmFs {
         allowLegacyNames: false,
         ...(options?.signal ? { signal: options.signal } : {}),
         ...(options?.writeBlock ? { writeBlock: options.writeBlock } : {}),
+        ...(options?.writeBlocks ? { writeBlocks: options.writeBlocks } : {}),
         refreshAfterCommit: true,
         plan: async (planCtx) => {
           assertWritableSwarmFsPath(planCtx.snapshot, normalized);

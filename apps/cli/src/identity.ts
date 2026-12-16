@@ -157,7 +157,7 @@ export async function accountIdentity(
     if (!nodeError(cause, "ENOENT")) throw cause;
     if (!initialize)
       throw new HostError(
-        "No account identity. Start with swarm create or swarm request.",
+        "No account identity. Run ipab doctor --fix or ipab swarm join first.",
       );
     const created = await mkdir(parent, { recursive: true, mode: 0o700 });
     if (created) await secureNew(parent, true);

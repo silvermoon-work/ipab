@@ -23,10 +23,16 @@ import {
   PREVIEW_THUMBNAIL_ROUTE_PREFIX,
   type PreviewThumbnailRegistry,
 } from "./daemon-preview-assets.js";
+import type { UnixfsNode } from "@ipab/ipfs-store";
 import {
   handleStaticAssetRequest,
   STATIC_ASSET_ROUTE_PREFIX,
 } from "./daemon-static-assets.js";
+import {
+  handleStaticContentRequest,
+  STATIC_CONTENT_ROUTE_PREFIX,
+  type SessionStaticContentRegistry,
+} from "./daemon-static-content.js";
 import { EMPTY_UNIXFS_DIRECTORY_CID, visibleOutputCid } from "./space-path.js";
 
 export const UI_SESSION_COOKIE_NAME = "ipab_ui_session" as const;
@@ -39,6 +45,11 @@ export interface DaemonBrowserHostOptions {
   readonly maxStaticAssetBytes?: number;
   readonly previewRegistry?: PreviewThumbnailRegistry;
   readonly resolvePreviewCid?: ReadBundleThumbnailOptions["resolveCid"];
+  readonly staticContentRegistry?: SessionStaticContentRegistry;
+  readonly readStaticContentNode?: (
+    path: string,
+    options?: { readonly signal?: AbortSignal },
+  ) => Promise<UnixfsNode | null>;
 }
 
 export interface BrowserHostPageParams {
@@ -1519,6 +1530,17 @@ export function createDaemonBrowserHostHandler(
       return await handleStaticAssetRequest(request, response, registry, {
         getPort: options.getPort,
         maxBytes: options.maxStaticAssetBytes,
+      });
+    }
+    if (rawPathname.startsWith(STATIC_CONTENT_ROUTE_PREFIX)) {
+      return await handleStaticContentRequest(request, response, {
+        registry:
+          options.staticContentRegistry ?? registry.staticContentRegistry,
+        readNode:
+          options.readStaticContentNode ??
+          ((path, readOptions) =>
+            registry.readStaticContentNode(path, readOptions)),
+        getPort: options.getPort,
       });
     }
     if (

@@ -388,8 +388,8 @@ ipab binding set SCHEMA_CID ipab:///apps/reader --swarm work --swarm team --repl
 ipab binding rm SCHEMA_CID --swarm work
 ```
 
-`binding` 管理 Swarm 中的 Schema → App 默认关联（新建 Swarm 默认路径为
-`ipab/bindings`，存量 `v: 7` Swarm 兼容 `ipab/registry`，省略 `--swarm`
+`binding` 管理 Swarm 中的 Schema → App 默认关联（默认路径为
+`ipab/bindings`，省略 `--swarm`
 时使用默认 Swarm）。`SCHEMA` 支持精确 Schema CID 或
 `builtin://schema/<name>`；`APP` 支持已登记的 `ipab/apps/<name>`、App CID、
 Swarm URI、本地 CAR、已组装目录或 `builtin://<app>`。`binding list --all`

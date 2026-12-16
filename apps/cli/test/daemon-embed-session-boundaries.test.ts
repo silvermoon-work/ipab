@@ -56,6 +56,7 @@ function fixture(limits?: Partial<EmbedLimitsConfig>) {
     });
   }
   const host = {
+    getStartupTimeoutMs: vi.fn(() => 15_000),
     retainEmbedSave: vi.fn<NonNullable<EmbedRegistryHost["retainEmbedSave"]>>(
       () => Promise.resolve(),
     ),
@@ -145,7 +146,9 @@ function fixture(limits?: Partial<EmbedLimitsConfig>) {
     getInFlightOpenForEmbed: vi.fn<
       EmbedRegistryHost["getInFlightOpenForEmbed"]
     >(() => null),
-    spawnOpenTargetForEmbed: vi.fn(() => {
+    spawnOpenTargetForEmbed: vi.fn<
+      EmbedRegistryHost["spawnOpenTargetForEmbed"]
+    >(() => {
       patch("child", {
         ephemeralLifecycle: {
           kind: "ephemeral-active",
@@ -1018,6 +1021,285 @@ describe(
       await f.manager.detachAllForParent("parent");
       await f.manager.detachAllForParent("outer");
       expect(f.manager.getAttachment(outer.embedId)).toBeUndefined();
+    });
+
+    it("TC-09/TC-10: layers target spawn timeout above initHandshakeTimeoutMs and distinguishes EMBED_INIT_TIMEOUT from EMBED_REVOKED", async () => {
+      vi.useFakeTimers();
+      const f = fixture({ initHandshakeTimeoutMs: 60 });
+      f.host.getStartupTimeoutMs = vi.fn(() => 120);
+
+      // 1. kind: "session" uses initHandshakeTimeoutMs (60ms) -> EMBED_INIT_TIMEOUT
+      const sessionGate = deferred();
+      f.host.ensureSessionReady.mockReturnValueOnce(sessionGate.promise);
+      const sessionOpening = f.manager.openEmbed(
+        "parent",
+        { kind: "session", sessionId: "child" },
+        { kind: "privileged-console" },
+      );
+      const sessionRejection = expect(sessionOpening).rejects.toMatchObject({
+        code: "EMBED_INIT_TIMEOUT",
+        details: { timeoutMs: 60, kind: "session" },
+      });
+      await vi.advanceTimersByTimeAsync(65);
+      await sessionRejection;
+      sessionGate.resolve();
+
+      // 2. kind: "target" uses startupTimeoutMs + initHandshakeTimeoutMs (180ms),
+      // so a 100ms cold spawn succeeds without tripping the 60ms initHandshakeTimeoutMs
+      const targetGate = deferred();
+      f.host.spawnOpenTargetForEmbed.mockImplementationOnce(async () => {
+        await targetGate.promise;
+        f.patch("child", {
+          ephemeralLifecycle: {
+            kind: "ephemeral-active",
+            ownerSessionId: "parent",
+          },
+        });
+        return "child";
+      });
+      const targetOpening = f.manager.openEmbed(
+        "parent",
+        { kind: "target", target: "note" },
+        { kind: "privileged-console" },
+      );
+      await vi.advanceTimersByTimeAsync(100);
+      targetGate.resolve();
+      const opened = await targetOpening;
+      expect(opened.childSessionId).toBe("child");
+      await f.manager.detachEmbed("parent", { embedId: opened.embedId });
+
+      // 3. Explicit spawnOpenTimeoutMs option overrides target budget and reports EMBED_INIT_TIMEOUT
+      const customManager = new EmbedSessionManager(
+        f.host,
+        { initHandshakeTimeoutMs: 60 },
+        { spawnOpenTimeoutMs: 90 },
+      );
+      const slowSpawn = deferred();
+      let capturedSignal: AbortSignal | undefined;
+      f.host.spawnOpenTargetForEmbed.mockImplementationOnce(
+        async (_spec, _pre, _parent, sig) => {
+          capturedSignal = sig;
+          await slowSpawn.promise;
+          return "child";
+        },
+      );
+      const slowTarget = customManager.openEmbed(
+        "parent",
+        { kind: "target", target: "note" },
+        { kind: "privileged-console" },
+      );
+      const slowRejection = expect(slowTarget).rejects.toMatchObject({
+        code: "EMBED_INIT_TIMEOUT",
+        details: { timeoutMs: 90, kind: "target" },
+      });
+      await vi.advanceTimersByTimeAsync(95);
+      await slowRejection;
+      expect(capturedSignal?.aborted).toBe(true);
+      slowSpawn.resolve();
+
+      // 4. Real scope revocation takes priority over timeout and returns EMBED_REVOKED
+      const scope = new AbortController();
+      const revokeGate = deferred();
+      f.host.ensureSessionReady.mockReturnValueOnce(revokeGate.promise);
+      const revokingOpen = f.manager.openEmbed(
+        "parent",
+        { kind: "session", sessionId: "child" },
+        { kind: "privileged-console" },
+        scope.signal,
+      );
+      scope.abort();
+      await expect(revokingOpen).rejects.toMatchObject({
+        code: "EMBED_REVOKED",
+      });
+      revokeGate.resolve();
+    });
+
+    it("TC-10/TC-11: surfaces EMBED_INIT_TIMEOUT over JSON-RPC channel, frees pending quota, and cleans up late orphan spawns", async () => {
+      vi.useFakeTimers();
+      const f = fixture({ maxEmbedsPerParent: 1, initHandshakeTimeoutMs: 50 });
+      const manager = new EmbedSessionManager(
+        f.host,
+        { maxEmbedsPerParent: 1, initHandshakeTimeoutMs: 50 },
+        { spawnOpenTimeoutMs: 50 },
+      );
+      const sent: JsonRpcMessage[] = [];
+      let receive: (msg: JsonRpcMessage) => void = () => {};
+      const endpoint: KernelChannelEndpoint = {
+        channelId: "ch-timeout",
+        name: "ipab.embed/v1",
+        closed: false,
+        send: vi.fn((msg: JsonRpcMessage) => {
+          sent.push(msg);
+          return Promise.resolve();
+        }),
+        onMessage: (listener) => {
+          receive = listener;
+          return () => {};
+        },
+        onClose: () => () => {},
+        close: () => Promise.resolve(),
+      };
+      const lateSpawn = deferred();
+      f.host.spawnOpenTargetForEmbed.mockImplementationOnce(async () => {
+        await lateSpawn.promise;
+        f.patch("child", {
+          status: "active",
+          ephemeralLifecycle: {
+            kind: "ephemeral-active",
+            ownerSessionId: "parent",
+          },
+        });
+        return "child";
+      });
+      const handler = createEmbedKernelChannelHandler({
+        manager,
+        callerSessionId: "parent",
+        resolveTarget: () =>
+          Promise.resolve({
+            reuseKey: "note",
+            kind: "cid",
+            targetLabel: "note",
+            normalizedTarget: "note",
+            bundleCid: "note",
+            appCid: "child-app",
+            swarmUrl: null,
+            openTarget: null,
+          }),
+      });
+      void handler.onOpen(endpoint, {
+        appCid: "parent-app",
+        signal: new AbortController().signal,
+      });
+
+      receive({
+        jsonrpc: "2.0",
+        id: 42,
+        method: "open",
+        params: { kind: "target", target: "note" },
+      });
+      await vi.advanceTimersByTimeAsync(55);
+      await Promise.resolve();
+      expect(sent).toHaveLength(1);
+      expect(sent[0]).toMatchObject({
+        jsonrpc: "2.0",
+        id: 42,
+        error: {
+          code: -32000,
+          data: {
+            errorCode: "EMBED_INIT_TIMEOUT",
+            timeoutMs: 50,
+            kind: "target",
+          },
+        },
+      });
+
+      // Late spawn completion cleans up orphan child automatically
+      lateSpawn.resolve();
+      for (let i = 0; i < 6; i++) await Promise.resolve();
+      expect(f.host.closeSessionForEmbed).toHaveBeenCalledWith(
+        "child",
+        "embed_parent_cleanup",
+      );
+
+      // Pending quota slot was released so subsequent open succeeds
+      f.patch("child", { status: "active" });
+      f.host.spawnOpenTargetForEmbed.mockImplementationOnce(() => {
+        f.patch("child", {
+          ephemeralLifecycle: {
+            kind: "ephemeral-active",
+            ownerSessionId: "parent",
+          },
+        });
+        return Promise.resolve("child");
+      });
+      receive({
+        jsonrpc: "2.0",
+        id: 43,
+        method: "open",
+        params: { kind: "target", target: "note" },
+      });
+      for (let i = 0; i < 12; i++) await Promise.resolve();
+      expect(sent).toHaveLength(2);
+      expect(sent[1]).toMatchObject({
+        jsonrpc: "2.0",
+        id: 43,
+        result: { childSessionId: "child" },
+      });
+    });
+
+    it("TC-11: does not cancel shared in-flight spawn when one coalesced parent times out while another parent is still waiting", async () => {
+      vi.useFakeTimers();
+      const f = fixture({ initHandshakeTimeoutMs: 50 });
+      f.records.set("parent-b", {
+        ...f.records.get("parent")!,
+        sessionId: "parent-b",
+        appCid: "parent-b-app",
+        childEmbedIds: new Set(),
+        embeddedViewports: new Map(),
+      });
+      const sharedGate = deferred();
+      const sharedPromise = sharedGate.promise.then(() => {
+        f.patch("child", {
+          ephemeralLifecycle: {
+            kind: "ephemeral-active",
+            ownerSessionId: "parent",
+          },
+        });
+        return "child";
+      });
+      let waiterCount = 0;
+      let sharedAborted = false;
+      const trackWaiter = (sig?: AbortSignal) => {
+        waiterCount++;
+        sig?.addEventListener(
+          "abort",
+          () => {
+            waiterCount--;
+            if (waiterCount <= 0) sharedAborted = true;
+          },
+          { once: true },
+        );
+      };
+      f.host.spawnOpenTargetForEmbed.mockImplementationOnce(
+        (_spec, _pre, _parent, sig) => {
+          trackWaiter(sig);
+          return sharedPromise;
+        },
+      );
+      f.host.getInFlightOpenForEmbed
+        .mockReturnValueOnce(null)
+        .mockImplementationOnce((_key, sig) => {
+          trackWaiter(sig);
+          return { promise: sharedPromise, ownerSessionId: "parent" };
+        });
+
+      const sharedManager = new EmbedSessionManager(
+        f.host,
+        { initHandshakeTimeoutMs: 50 },
+        { spawnOpenTimeoutMs: 50 },
+      );
+      // Parent A starts at t=0 (times out at t=50); Parent B joins at t=30 (times out at t=80)
+      const openA = sharedManager.openEmbed(
+        "parent",
+        { kind: "target", target: "note" },
+        { kind: "privileged-console" },
+      );
+      await vi.advanceTimersByTimeAsync(30);
+      const openB = sharedManager.openEmbed(
+        "parent-b",
+        { kind: "target", target: "note" },
+        { kind: "privileged-console" },
+      );
+      const rejectA = expect(openA).rejects.toMatchObject({
+        code: "EMBED_INIT_TIMEOUT",
+      });
+      await vi.advanceTimersByTimeAsync(25);
+      await rejectA;
+      expect(sharedAborted).toBe(false);
+      sharedGate.resolve();
+      const handleB = await openB;
+      expect(handleB.childSessionId).toBe("child");
+      expect(f.host.closeSessionForEmbed).not.toHaveBeenCalled();
     });
   },
 );

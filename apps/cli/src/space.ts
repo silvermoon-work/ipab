@@ -84,11 +84,15 @@ export async function validatedBundle(
   await owner.retain([root], signal);
   return openBundle(cid, {
     ...(signal ? { signal } : {}),
-    resolveCid: async (key, options) => {
-      await owner.retain([key.toV1().toString()], options.signal);
-      return store.block.get(key.toString(), options);
-    },
+    resolveCid: (key, options) => store.block.get(key.toString(), options),
   });
+}
+
+export interface LoadedApp {
+  readonly path: string;
+  readonly source: Uint8Array;
+  readonly supportedSchemas: ReadonlySet<string>;
+  readonly capabilityDeclaration: AppCapabilityDeclaration;
 }
 
 export async function loadApp(
@@ -96,12 +100,7 @@ export async function loadApp(
   store: IpfsStore,
   owner: Ownership,
   signal?: AbortSignal,
-): Promise<{
-  path: string;
-  source: Uint8Array;
-  supportedSchemas: ReadonlySet<string>;
-  capabilityDeclaration: AppCapabilityDeclaration;
-}> {
+): Promise<LoadedApp> {
   const bundle = await validatedBundle(root, store, owner, signal);
   if (
     bundle.schemaKey !== appSchemaCid.toString() ||
@@ -155,6 +154,107 @@ export async function loadApp(
     capabilityDeclaration: await readCapabilityDeclaration(bundle, signal),
     source: await bytes(await bundle.readFile(path), 8 * 1024 * 1024),
   };
+}
+
+export const DEFAULT_VALIDATED_APP_CACHE_MAX_ENTRIES = 16;
+export const DEFAULT_VALIDATED_APP_CACHE_MAX_BYTES = 32 * 1024 * 1024;
+
+interface CachedValidatedApp {
+  readonly path: string;
+  readonly source: Uint8Array;
+  readonly supportedSchemas: readonly string[];
+  readonly capabilityStatus: AppCapabilityDeclaration["status"];
+  readonly capabilityRequested: readonly string[];
+}
+
+export class ValidatedAppCache {
+  private readonly entries = new Map<string, CachedValidatedApp>();
+  private totalBytes = 0;
+
+  constructor(
+    private readonly maxEntries = DEFAULT_VALIDATED_APP_CACHE_MAX_ENTRIES,
+    private readonly maxBytes = DEFAULT_VALIDATED_APP_CACHE_MAX_BYTES,
+  ) {}
+
+  get size(): number {
+    return this.entries.size;
+  }
+
+  get bytes(): number {
+    return this.totalBytes;
+  }
+
+  private cloneResult(entry: CachedValidatedApp): LoadedApp {
+    return {
+      path: entry.path,
+      source: Uint8Array.from(entry.source),
+      supportedSchemas: new Set(entry.supportedSchemas),
+      capabilityDeclaration: {
+        status: entry.capabilityStatus,
+        requested: new Set(entry.capabilityRequested),
+      },
+    };
+  }
+
+  private put(canonicalCid: string, loaded: LoadedApp): void {
+    const byteLength = loaded.source.byteLength;
+    if (this.maxEntries <= 0 || byteLength > this.maxBytes) return;
+    const existing = this.entries.get(canonicalCid);
+    if (existing) {
+      this.totalBytes -= existing.source.byteLength;
+      this.entries.delete(canonicalCid);
+    }
+    const stored: CachedValidatedApp = {
+      path: loaded.path,
+      source: Uint8Array.from(loaded.source),
+      supportedSchemas: [...loaded.supportedSchemas],
+      capabilityStatus: loaded.capabilityDeclaration.status,
+      capabilityRequested: [...loaded.capabilityDeclaration.requested],
+    };
+    while (
+      this.entries.size >= this.maxEntries ||
+      this.totalBytes + byteLength > this.maxBytes
+    ) {
+      const oldestKey = this.entries.keys().next().value;
+      if (oldestKey === undefined) break;
+      const oldest = this.entries.get(oldestKey)!;
+      this.totalBytes -= oldest.source.byteLength;
+      this.entries.delete(oldestKey);
+    }
+    this.entries.set(canonicalCid, stored);
+    this.totalBytes += byteLength;
+  }
+
+  async load(
+    root: string,
+    store: IpfsStore,
+    owner: Ownership,
+    signal?: AbortSignal,
+    loader: typeof loadApp = loadApp,
+  ): Promise<LoadedApp> {
+    signal?.throwIfAborted();
+    const canonical = CID.parse(root).toV1().toString();
+    const cached = this.entries.get(canonical);
+    if (cached) {
+      await owner.retain([canonical], signal);
+      signal?.throwIfAborted();
+      this.entries.delete(canonical);
+      this.entries.set(canonical, cached);
+      return this.cloneResult(cached);
+    }
+    const loaded = await loader(canonical, store, owner, signal);
+    signal?.throwIfAborted();
+    this.put(canonical, loaded);
+    return {
+      path: loaded.path,
+      source: Uint8Array.from(loaded.source),
+      supportedSchemas: new Set(loaded.supportedSchemas),
+      capabilityDeclaration: {
+        status: loaded.capabilityDeclaration.status,
+        requested: new Set(loaded.capabilityDeclaration.requested),
+      },
+    };
+  }
 }
 
 export interface DeriveBundleOptions {

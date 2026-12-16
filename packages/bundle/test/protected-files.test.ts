@@ -1,7 +1,9 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { EventEmitter } from "node:events";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { lstat, mkdir, readFile, writeFile } from "node:fs/promises";
-import { execFile } from "node:child_process";
+import { spawn } from "node:child_process";
 import {
+  closeWindowsAclWorker,
   requireAccountOnly,
   readProtected,
   saveProtected,
@@ -15,17 +17,65 @@ vi.mock("node:fs/promises", () => ({
   readFile: vi.fn(),
   writeFile: vi.fn(),
 }));
+
+const sentFrames: string[] = [];
+
+function createMockWorker() {
+  const child = new EventEmitter() as EventEmitter & {
+    stdin: {
+      write: ReturnType<typeof vi.fn>;
+      end: ReturnType<typeof vi.fn>;
+      ref: ReturnType<typeof vi.fn>;
+      unref: ReturnType<typeof vi.fn>;
+    };
+    stdout: EventEmitter & {
+      setEncoding: ReturnType<typeof vi.fn>;
+      ref: ReturnType<typeof vi.fn>;
+      unref: ReturnType<typeof vi.fn>;
+    };
+    stderr: EventEmitter & {
+      setEncoding: ReturnType<typeof vi.fn>;
+      ref: ReturnType<typeof vi.fn>;
+      unref: ReturnType<typeof vi.fn>;
+    };
+    kill: ReturnType<typeof vi.fn>;
+    ref: ReturnType<typeof vi.fn>;
+    unref: ReturnType<typeof vi.fn>;
+  };
+  child.stdout = Object.assign(new EventEmitter(), {
+    setEncoding: vi.fn(),
+    ref: vi.fn(),
+    unref: vi.fn(),
+  });
+  child.stderr = Object.assign(new EventEmitter(), {
+    setEncoding: vi.fn(),
+    ref: vi.fn(),
+    unref: vi.fn(),
+  });
+  child.stdin = {
+    write: vi.fn((chunk: string, callback?: (error: Error | null) => void) => {
+      sentFrames.push(chunk.trimEnd());
+      callback?.(null);
+      queueMicrotask(() => {
+        child.stdout.emit("data", "OK\n");
+      });
+      return true;
+    }),
+    end: vi.fn(),
+    ref: vi.fn(),
+    unref: vi.fn(),
+  };
+  child.kill = vi.fn();
+  child.ref = vi.fn();
+  child.unref = vi.fn();
+  queueMicrotask(() => {
+    child.stdout.emit("data", "READY\n");
+  });
+  return child;
+}
+
 vi.mock("node:child_process", () => ({
-  execFile: vi.fn(
-    (
-      _command: string,
-      _args: string[],
-      _options: unknown,
-      callback: (error: Error | null, stdout: string, stderr: string) => void,
-    ) => {
-      callback(null, "", "");
-    },
-  ),
+  spawn: vi.fn(() => createMockWorker()),
 }));
 const regular = (mode = 0o600, uid = 1000) => ({
   mode,
@@ -36,6 +86,8 @@ const regular = (mode = 0o600, uid = 1000) => ({
 });
 describe("account-only secret files", { tags: ["mock"] }, () => {
   beforeEach(() => {
+    closeWindowsAclWorker();
+    sentFrames.length = 0;
     vi.clearAllMocks();
     vi.mocked(lstat).mockResolvedValue(
       regular() as Awaited<ReturnType<typeof lstat>>,
@@ -43,6 +95,9 @@ describe("account-only secret files", { tags: ["mock"] }, () => {
     vi.mocked(readFile).mockResolvedValue("protected");
     vi.mocked(writeFile).mockResolvedValue();
     vi.mocked(mkdir).mockResolvedValue(undefined);
+  });
+  afterEach(() => {
+    closeWindowsAclWorker();
   });
   it("requires owner-only Unix permissions and the correct UID; rejects links and special paths", async () => {
     const acl = vi.fn<FileAccessIO["acl"]>().mockResolvedValue();
@@ -92,15 +147,22 @@ describe("account-only secret files", { tags: ["mock"] }, () => {
     });
     try {
       expect(await readProtected("config.json")).toBe("protected");
-      expect(execFile).toHaveBeenCalledWith(
-        "powershell.exe",
-        expect.arrayContaining(["-EncodedCommand"]),
-        expect.any(Object),
-        expect.any(Function),
+      expect(spawn).toHaveBeenCalledTimes(1);
+      expect(spawn).toHaveBeenCalledWith(
+        expect.stringMatching(/powershell\.exe$/i),
+        expect.arrayContaining([
+          "-NoLogo",
+          "-NoProfile",
+          "-NonInteractive",
+          "-EncodedCommand",
+        ]),
+        expect.objectContaining({
+          windowsHide: true,
+        }),
       );
-      expect(vi.mocked(execFile).mock.calls[0]![2]).toMatchObject({
-        env: { IPAB_SECRET_PATH: "config.json" },
-      });
+      expect(sentFrames).toEqual([
+        `check\t0\t${Buffer.from("config.json", "utf8").toString("base64")}`,
+      ]);
       vi.mocked(lstat).mockResolvedValue({
         ...regular(0o700),
         isDirectory: () => true,
@@ -111,10 +173,12 @@ describe("account-only secret files", { tags: ["mock"] }, () => {
         mode: 0o600,
         flag: "wx",
       });
-      expect(execFile).toHaveBeenCalledTimes(2);
+      expect(spawn).toHaveBeenCalledTimes(1);
+      expect(sentFrames).toHaveLength(2);
       vi.mocked(mkdir).mockResolvedValue(".keys");
       await saveProtected(".keys\\new.json", "private");
-      expect(execFile).toHaveBeenCalledTimes(4);
+      expect(spawn).toHaveBeenCalledTimes(1);
+      expect(sentFrames).toHaveLength(4);
     } finally {
       Object.defineProperty(runtime.process, "platform", platform);
     }

@@ -1,7 +1,9 @@
-import { describe, expect, it, vi } from "vitest";
+import { EventEmitter } from "node:events";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { chmod, lstat } from "node:fs/promises";
-import { execFile } from "node:child_process";
+import { spawn } from "node:child_process";
 import {
+  closeWindowsAclWorker,
   protectAccountOnly,
   requireAccountOnly,
   requireAccountOnlyDirectory,
@@ -10,7 +12,13 @@ import {
 } from "../src/pointer/protected-files.js";
 
 vi.mock("../src/pointer/node-runtime.js", () => ({
-  runtime: { process: { platform: "win32", env: {}, getuid: () => 1000 } },
+  runtime: {
+    process: {
+      platform: "win32",
+      env: { SystemRoot: "C:\\Windows", PSModulePath: "C:\\bad" },
+      getuid: () => 1000,
+    },
+  },
 }));
 vi.mock("node:fs/promises", () => ({
   chmod: vi.fn().mockResolvedValue(undefined),
@@ -25,17 +33,78 @@ vi.mock("node:fs/promises", () => ({
   readFile: vi.fn(),
   writeFile: vi.fn(),
 }));
+
+type WorkerResponder = (
+  frame: string,
+  child: ReturnType<typeof createMockWorker>,
+) => void;
+
+const workerState = {
+  frames: [] as string[],
+  workers: [] as ReturnType<typeof createMockWorker>[],
+  responder: ((_frame, child) => {
+    queueMicrotask(() => {
+      child.stdout.emit("data", "OK\n");
+    });
+  }) as WorkerResponder,
+};
+
+function createMockWorker() {
+  const child = new EventEmitter() as EventEmitter & {
+    stdin: {
+      write: ReturnType<typeof vi.fn>;
+      end: ReturnType<typeof vi.fn>;
+      ref: ReturnType<typeof vi.fn>;
+      unref: ReturnType<typeof vi.fn>;
+    };
+    stdout: EventEmitter & {
+      setEncoding: ReturnType<typeof vi.fn>;
+      ref: ReturnType<typeof vi.fn>;
+      unref: ReturnType<typeof vi.fn>;
+    };
+    stderr: EventEmitter & {
+      setEncoding: ReturnType<typeof vi.fn>;
+      ref: ReturnType<typeof vi.fn>;
+      unref: ReturnType<typeof vi.fn>;
+    };
+    kill: ReturnType<typeof vi.fn>;
+    ref: ReturnType<typeof vi.fn>;
+    unref: ReturnType<typeof vi.fn>;
+  };
+  child.stdout = Object.assign(new EventEmitter(), {
+    setEncoding: vi.fn(),
+    ref: vi.fn(),
+    unref: vi.fn(),
+  });
+  child.stderr = Object.assign(new EventEmitter(), {
+    setEncoding: vi.fn(),
+    ref: vi.fn(),
+    unref: vi.fn(),
+  });
+  child.stdin = {
+    write: vi.fn((chunk: string, callback?: (error: Error | null) => void) => {
+      const frame = chunk.trimEnd();
+      workerState.frames.push(frame);
+      callback?.(null);
+      workerState.responder(frame, child);
+      return true;
+    }),
+    end: vi.fn(),
+    ref: vi.fn(),
+    unref: vi.fn(),
+  };
+  child.kill = vi.fn();
+  child.ref = vi.fn();
+  child.unref = vi.fn();
+  workerState.workers.push(child);
+  queueMicrotask(() => {
+    child.stdout.emit("data", "READY\n");
+  });
+  return child;
+}
+
 vi.mock("node:child_process", () => ({
-  execFile: vi.fn(
-    (
-      _command: string,
-      _args: string[],
-      _options: unknown,
-      callback: (error: Error | null, stdout: string, stderr: string) => void,
-    ) => {
-      callback(null, "", "");
-    },
-  ),
+  spawn: vi.fn(() => createMockWorker()),
 }));
 const file = {
   mode: 0o600,
@@ -45,6 +114,20 @@ const file = {
   isSymbolicLink: () => false,
 };
 describe("shared account-only batch permissions", { tags: ["mock"] }, () => {
+  beforeEach(() => {
+    closeWindowsAclWorker();
+    workerState.frames.length = 0;
+    workerState.workers.length = 0;
+    workerState.responder = (_frame, child) => {
+      queueMicrotask(() => {
+        child.stdout.emit("data", "OK\n");
+      });
+    };
+    vi.clearAllMocks();
+  });
+  afterEach(() => {
+    closeWindowsAclWorker();
+  });
   it("validates every path and batches Windows ACL checks without accepting a bad path", async () => {
     const acl = vi.fn<FileAccessIO["acl"]>().mockResolvedValue();
     const aclMany = vi
@@ -109,32 +192,79 @@ describe("shared account-only batch permissions", { tags: ["mock"] }, () => {
     await protectAccountOnly("key", { ...io, platform: "win32" });
     expect(acl).toHaveBeenCalledWith("key", true);
   });
-  it.each([
-    { operation: "inspection", run: requireAccountOnly },
-    { operation: "protection", run: protectAccountOnly },
-  ])(
-    "hides the default single-path ACL $operation subprocess",
-    async ({ run }) => {
-      const path = "secret [a] 'x'";
-      await run(path);
-      expect(vi.mocked(execFile).mock.calls.at(-1)?.[2]).toMatchObject({
-        windowsHide: true,
-        env: { IPAB_SECRET_PATH: path },
-      });
-    },
-  );
-  it("hides the default batched ACL subprocess and passes paths through the environment", async () => {
+  it("reuses one hidden persistent ACL worker with fixed system cwd, base64 path frames, and idle unref", async () => {
+    const special = "secret [a] 'x' 中文";
+    const directory = { ...file, isFile: () => false, isDirectory: () => true };
+
+    await requireAccountOnly(special);
+    await protectAccountOnly(special);
     await requireAccountOnlyMany(["parent", "key"]);
-    expect(execFile).toHaveBeenCalledWith(
-      "powershell.exe",
-      expect.arrayContaining(["-EncodedCommand"]),
-      expect.any(Object),
-      expect.any(Function),
+    vi.mocked(lstat).mockResolvedValueOnce(
+      directory as Awaited<ReturnType<typeof lstat>>,
     );
-    expect(vi.mocked(execFile).mock.calls.at(-1)?.[2]).toMatchObject({
-      windowsHide: true,
-      env: { IPAB_SECRET_PATHS: '["parent","key"]', IPAB_SECRET_INHERIT: "0" },
-    });
+    await requireAccountOnlyDirectory("parent");
+
+    expect(spawn).toHaveBeenCalledTimes(1);
+    expect(spawn).toHaveBeenCalledWith(
+      expect.stringMatching(/powershell\.exe$/i),
+      expect.arrayContaining([
+        "-NoLogo",
+        "-NoProfile",
+        "-NonInteractive",
+        "-EncodedCommand",
+      ]),
+      expect.objectContaining({
+        windowsHide: true,
+        cwd: "C:\\Windows",
+      }),
+    );
+    const spawnEnv = vi.mocked(spawn).mock.calls[0]?.[2]?.env as
+      Record<string, string | undefined> | undefined;
+    expect(spawnEnv).toBeDefined();
+    expect(
+      Object.keys(spawnEnv ?? {}).some(
+        (key) => key.toLowerCase() === "psmodulepath",
+      ),
+    ).toBe(false);
+
+    const b64 = (s: string) => Buffer.from(s, "utf8").toString("base64");
+    expect(workerState.frames).toEqual([
+      `check\t0\t${b64(special)}`,
+      `protect\t${b64(special)}`,
+      `check\t0\t${b64("parent")}\t${b64("key")}`,
+      `check\t1\t${b64("parent")}`,
+    ]);
+    expect(workerState.workers[0]!.unref).toHaveBeenCalled();
+    expect(workerState.workers[0]!.stdin.unref).toHaveBeenCalled();
+    expect(workerState.workers[0]!.stdout.unref).toHaveBeenCalled();
+  });
+  it("fails closed on worker ACL errors and unexpected crashes, then respawns cleanly", async () => {
+    const errB64 = Buffer.from("broad ACL", "utf8").toString("base64");
+    workerState.responder = (_frame, child) => {
+      queueMicrotask(() => {
+        child.stdout.emit("data", `ERR\t${errB64}\n`);
+      });
+    };
+    await expect(requireAccountOnly("secret")).rejects.toThrow("broad ACL");
+    expect(spawn).toHaveBeenCalledTimes(1);
+
+    workerState.responder = (_frame, child) => {
+      queueMicrotask(() => {
+        child.emit("exit", 1, null);
+      });
+    };
+    await expect(requireAccountOnly("secret")).rejects.toThrow(
+      /exited unexpectedly/i,
+    );
+    expect(workerState.workers[0]!.kill).toHaveBeenCalled();
+
+    workerState.responder = (_frame, child) => {
+      queueMicrotask(() => {
+        child.stdout.emit("data", "OK\n");
+      });
+    };
+    await expect(requireAccountOnly("secret")).resolves.toBeUndefined();
+    expect(spawn).toHaveBeenCalledTimes(2);
   });
   it("requires a real private directory and checks inheritable Windows permissions without repairing it", async () => {
     const directory = { ...file, isFile: () => false, isDirectory: () => true };
@@ -177,9 +307,8 @@ describe("shared account-only batch permissions", { tags: ["mock"] }, () => {
       directory as Awaited<ReturnType<typeof lstat>>,
     );
     await requireAccountOnlyDirectory("parent");
-    expect(vi.mocked(execFile).mock.calls.at(-1)?.[2]).toMatchObject({
-      windowsHide: true,
-      env: { IPAB_SECRET_PATH: "parent", IPAB_SECRET_INHERIT: "1" },
-    });
+    expect(workerState.frames.at(-1)).toBe(
+      `check\t1\t${Buffer.from("parent", "utf8").toString("base64")}`,
+    );
   });
 });

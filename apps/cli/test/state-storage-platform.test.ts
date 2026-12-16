@@ -7,6 +7,7 @@ import {
   openStateStorage,
   verifyStateStorage,
 } from "../src/state-storage.js";
+import { getPrivateParent } from "../src/private-parent-cache.js";
 
 const disk = vi.hoisted(() => ({
   entries: new Map<
@@ -30,6 +31,7 @@ const disk = vi.hoisted(() => ({
       entries: string[],
       action: string,
       managed: boolean,
+      onVerifiedPrivateDirs?: (names: readonly string[]) => void,
     ) => boolean
   >(),
 }));
@@ -245,6 +247,28 @@ describe("cross-platform state storage preflight", { tags: ["mock"] }, () => {
       throw new Error("ACL unavailable");
     });
     expect(() => prepareStateStorage(path)).toThrow("account-only");
+  });
+
+  it("caches only known managed private subdirectories reported by windowsStateAccess", () => {
+    disk.platform = "win32";
+    const path = "C:\\fixtures\\state-cache";
+    const daemonDir = `${path}\\swarm-daemon`;
+    const unknownDir = `${path}\\foreign-dir`;
+    put(path, true);
+    put(`${path}\\.ipab-state-v1`, false);
+    put(`${path}\\state.sqlite`, false);
+    put(daemonDir, true);
+    disk.acl.mockImplementationOnce(
+      (_root, _entries, _action, _managed, onVerified) => {
+        onVerified?.(["swarm-daemon", "foreign-dir"]);
+        return false;
+      },
+    );
+    expect(() => {
+      verifyStateStorage(path);
+    }).not.toThrow();
+    expect(getPrivateParent(daemonDir)).toBeDefined();
+    expect(getPrivateParent(unknownDir)).toBeUndefined();
   });
 
   it("checks Windows legacy ownership before adopting an unmarked database", () => {

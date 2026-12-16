@@ -53,6 +53,7 @@ import type { Ownership } from "./history.js";
 export type { KernelChannelEndpoint, KernelChannelHandler };
 
 const MAX_DIR_RESPONSE_BYTES = 1_048_576;
+const DIRECTORY_ENTRY_READ_CONCURRENCY = 8;
 
 class ByteQueue implements AsyncIterable<Uint8Array> {
   private item: { bytes: Uint8Array; consumed: () => void } | undefined;
@@ -232,6 +233,9 @@ export class ContextHandler {
   private readonly reads = new Map<number, ReadStream>();
   private readonly writes = new Map<number, WriteStream>();
   private readonly shallowRoots = new Set<string>();
+  private readonly retainedRoots = new Set<string>();
+  private readonly retainedCids = new Set<string>();
+  private readonly verifiedDirectoryRoots = new Set<string>();
   private openingReads = 0;
   private sequence = 0;
   private closed = false;
@@ -289,23 +293,34 @@ export class ContextHandler {
     retainCids: readonly string[],
   ): Promise<void> {
     if (this.shallowRoots.has(root)) return;
-    let isV7Root: boolean;
-    try {
-      const probe = await openBundle(CID.parse(root), {
-        signal,
-        shallow: true,
-        resolveCid: (cid, options) =>
-          this.store.block.get(cid.toString(), options),
-      });
-      isV7Root = isSwarmRootSchema(probe.schemaKey);
-    } catch {
-      isV7Root = false;
+    if (!this.retainedRoots.has(root)) {
+      let isV7Root: boolean;
+      try {
+        const probe = await openBundle(CID.parse(root), {
+          signal,
+          shallow: true,
+          resolveCid: (cid, options) =>
+            this.store.block.get(cid.toString(), options),
+        });
+        isV7Root = isSwarmRootSchema(probe.schemaKey);
+      } catch {
+        isV7Root = false;
+      }
+      signal.throwIfAborted();
+      if (isV7Root) {
+        this.shallowRoots.add(root);
+        return;
+      }
     }
-    if (isV7Root) {
-      this.shallowRoots.add(root);
-    } else {
-      await this.owner.retain([...retainCids], signal);
+    const missing = retainCids.filter((cid) => !this.retainedCids.has(cid));
+    if (missing.length > 0) {
+      await this.owner.retain(missing, signal);
+      signal.throwIfAborted();
+      for (const cid of missing) {
+        this.retainedCids.add(cid);
+      }
     }
+    this.retainedRoots.add(root);
   }
 
   async cancelRead(id: number, reason: unknown): Promise<void> {
@@ -405,35 +420,70 @@ export class ContextHandler {
       signal.throwIfAborted();
       const nodeCid = node.cid.toV1().toString();
       if (node.type === "directory") {
-        const entries: DirEntry[] = [];
+        if (!subPath) {
+          this.verifiedDirectoryRoots.add(rootCidStr);
+        }
+        const rawEntries: Array<{
+          readonly name: string;
+          readonly cid: CID;
+          readonly cidStr: string;
+        }> = [];
         let estimatedBytes = 64 + nodeCid.length;
         for await (const entry of node.entries({ signal })) {
           signal.throwIfAborted();
           const entryCid = entry.cid.toV1().toString();
-          const childNode = await this.store.read(entry.cid, { signal });
-          signal.throwIfAborted();
-          if (childNode.type === "directory") {
-            entries.push({
-              name: entry.name,
-              type: "directory",
-              cid: entryCid,
-            });
-          } else {
-            const numericSize = Number(childNode.size);
-            entries.push({
-              name: entry.name,
-              type: "file",
-              cid: entryCid,
-              ...(Number.isSafeInteger(numericSize)
-                ? { size: numericSize }
-                : {}),
-            });
-          }
           estimatedBytes +=
             48 + Buffer.byteLength(entry.name, "utf8") + entryCid.length;
           if (estimatedBytes > MAX_DIR_RESPONSE_BYTES * 2) {
             throw new HostError("Directory listing exceeds 1 MiB.");
           }
+          rawEntries.push({
+            name: entry.name,
+            cid: entry.cid,
+            cidStr: entryCid,
+          });
+        }
+        const entries = new Array<DirEntry>(rawEntries.length);
+        let nextIndex = 0;
+        let failed = false;
+        const workerCount = Math.min(
+          DIRECTORY_ENTRY_READ_CONCURRENCY,
+          rawEntries.length,
+        );
+        const readWorker = async (): Promise<void> => {
+          while (!failed) {
+            signal.throwIfAborted();
+            const currentIndex = nextIndex++;
+            if (currentIndex >= rawEntries.length) return;
+            const item = rawEntries[currentIndex]!;
+            const childNode = await this.store.read(item.cid, { signal });
+            signal.throwIfAborted();
+            if (childNode.type === "directory") {
+              entries[currentIndex] = {
+                name: item.name,
+                type: "directory",
+                cid: item.cidStr,
+              };
+            } else {
+              const numericSize = Number(childNode.size);
+              entries[currentIndex] = {
+                name: item.name,
+                type: "file",
+                cid: item.cidStr,
+                ...(Number.isSafeInteger(numericSize)
+                  ? { size: numericSize }
+                  : {}),
+              };
+            }
+          }
+        };
+        try {
+          await Promise.all(
+            Array.from({ length: workerCount }, () => readWorker()),
+          );
+        } catch (error) {
+          failed = true;
+          throw error;
         }
         const result = {
           type: "directory" as const,
@@ -762,10 +812,13 @@ export class ContextHandler {
         try {
           let readTarget: string;
           if (data.path !== undefined) {
-            const directory = await this.store.read(root, { signal });
-            signal.throwIfAborted();
-            if (directory.type !== "directory")
-              throw new HostError("Space root must be a UnixFS directory.");
+            if (!this.verifiedDirectoryRoots.has(root)) {
+              const directory = await this.store.read(root, { signal });
+              signal.throwIfAborted();
+              if (directory.type !== "directory")
+                throw new HostError("Space root must be a UnixFS directory.");
+              this.verifiedDirectoryRoots.add(root);
+            }
             readTarget = `${root}/${data.path}`;
           } else {
             readTarget = root;

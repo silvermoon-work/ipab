@@ -719,6 +719,7 @@ export interface SessionRunHost {
     readonly appCid?: string;
     readonly refresh?: boolean;
     readonly raw?: boolean;
+    readonly signal?: AbortSignal;
   }): Promise<ResolvedOpenTarget>;
   prepareRun(params: {
     readonly origin: "open" | "exec";
@@ -732,6 +733,7 @@ export interface SessionRunHost {
     readonly history?: boolean;
     readonly retain?: boolean;
     readonly preResolved?: ResolvedOpenTarget;
+    readonly signal?: AbortSignal;
   }): Promise<PreparedRun>;
   runIpc(
     runId: string,
@@ -1070,10 +1072,17 @@ async function withTimeout<T>(
   operation: (signal: AbortSignal) => Promise<T>,
   timeoutMs: number,
   label: string,
+  externalSignal?: AbortSignal,
 ): Promise<T> {
+  if (externalSignal?.aborted) {
+    throw externalSignal.reason instanceof Error
+      ? externalSignal.reason
+      : new Error(`${label} was cancelled.`);
+  }
   const controller = new AbortController();
   let timer: NodeJS.Timeout | undefined;
   let timeoutError: Error | undefined;
+  let onExternalAbort: (() => void) | undefined;
   try {
     return await Promise.race([
       operation(controller.signal).catch((error: unknown) => {
@@ -1086,10 +1095,27 @@ async function withTimeout<T>(
           controller.abort(timeoutError);
         }, timeoutMs);
         timer.unref();
+        if (externalSignal) {
+          onExternalAbort = () => {
+            const abortErr =
+              externalSignal.reason instanceof Error
+                ? externalSignal.reason
+                : new Error(`${label} was cancelled.`);
+            timeoutError ??= abortErr;
+            reject(abortErr);
+            controller.abort(abortErr);
+          };
+          externalSignal.addEventListener("abort", onExternalAbort, {
+            once: true,
+          });
+        }
       }),
     ]);
   } finally {
     if (timer) clearTimeout(timer);
+    if (externalSignal && onExternalAbort) {
+      externalSignal.removeEventListener("abort", onExternalAbort);
+    }
   }
 }
 
@@ -2389,6 +2415,7 @@ export class SessionRegistry implements EmbedRegistryHost {
         readonly reused: boolean;
       }>;
       readonly ownerSessionId: string | null;
+      readonly attachWaiter?: (signal?: AbortSignal) => void;
     }
   >();
   private pendingSessionStarts = 0;
@@ -4511,6 +4538,7 @@ export class SessionRegistry implements EmbedRegistryHost {
       readonly reuseKey?: string | null;
       readonly targetBaseCid?: string | null;
       readonly ephemeralLifecycle?: EphemeralSessionLifecycle;
+      readonly signal?: AbortSignal;
     },
     releaseReservedSlot?: () => void,
   ): Promise<{
@@ -4626,7 +4654,9 @@ export class SessionRegistry implements EmbedRegistryHost {
         () => managedApp!.ready,
         this.startupTimeoutMs,
         `Starting ${mode} app for session ${sessionId}`,
+        meta.signal,
       );
+      meta.signal?.throwIfAborted();
       if ("kind" in readyResult && readyResult.kind === "exited") {
         // Non-MCP batch exec App finished before opening an MCP channel.
         const exit = await managedApp.exited;
@@ -4828,6 +4858,7 @@ export class SessionRegistry implements EmbedRegistryHost {
 
       const inFlight = this.inFlightOpenByKey.get(reuseKey);
       if (inFlight) {
+        inFlight.attachWaiter?.();
         const created = await inFlight.promise;
         const targetSession = this.sessions.get(created.session.sessionId);
         if (
@@ -7981,9 +8012,15 @@ export class SessionRegistry implements EmbedRegistryHost {
     session.ephemeralLifecycle = lifecycle;
   }
 
+  getStartupTimeoutMs(): number {
+    return this.startupTimeoutMs;
+  }
+
   async resolveOpenTargetForEmbed(
     spec: EmbedSessionTargetSpec,
+    signal?: AbortSignal,
   ): Promise<ResolvedOpenTarget | null> {
+    signal?.throwIfAborted();
     if (!this.runHost) {
       throw new SessionRegistryError(
         "DAEMON_UNAVAILABLE",
@@ -7991,12 +8028,14 @@ export class SessionRegistry implements EmbedRegistryHost {
       );
     }
     const resolvedTarget = await this.resolveTarget(spec.target);
+    signal?.throwIfAborted();
     const resolvedApp =
       spec.appCid !== null
         ? isBuiltinReference(spec.appCid)
           ? spec.appCid
           : await this.resolveTarget(spec.appCid)
         : undefined;
+    signal?.throwIfAborted();
 
     if (!this.runHost.resolveOpenTarget) {
       return null;
@@ -8007,7 +8046,9 @@ export class SessionRegistry implements EmbedRegistryHost {
         target: resolvedTarget,
         ...(spec.swarm !== null ? { swarm: spec.swarm } : {}),
         ...(resolvedApp !== undefined ? { appCid: resolvedApp } : {}),
+        ...(signal !== undefined ? { signal } : {}),
       });
+      signal?.throwIfAborted();
       if (!preResolved.appCid && spec.appCid === null) {
         throw new EmbedSessionError(
           "EMBED_NO_APP_BOUND",
@@ -8076,12 +8117,16 @@ export class SessionRegistry implements EmbedRegistryHost {
     return existing ? existing.sessionId : null;
   }
 
-  getInFlightOpenForEmbed(reuseKey: string): {
+  getInFlightOpenForEmbed(
+    reuseKey: string,
+    signal?: AbortSignal,
+  ): {
     readonly promise: Promise<string>;
     readonly ownerSessionId: string | null;
   } | null {
     const inFlight = this.inFlightOpenByKey.get(reuseKey);
     if (!inFlight) return null;
+    inFlight.attachWaiter?.(signal);
     return {
       promise: inFlight.promise.then((res) => res.session.sessionId),
       ownerSessionId: inFlight.ownerSessionId,
@@ -8092,9 +8137,11 @@ export class SessionRegistry implements EmbedRegistryHost {
     spec: EmbedSessionTargetSpec,
     preResolved: ResolvedOpenTarget | null,
     parentSessionId: string,
-    _legacyDepth?: number,
+    signalOrLegacyDepth?: AbortSignal | number,
   ): Promise<string> {
-    void _legacyDepth;
+    const signal =
+      typeof signalOrLegacyDepth === "number" ? undefined : signalOrLegacyDepth;
+    signal?.throwIfAborted();
     if (!this.runHost) {
       throw new SessionRegistryError(
         "DAEMON_UNAVAILABLE",
@@ -8102,12 +8149,36 @@ export class SessionRegistry implements EmbedRegistryHost {
       );
     }
     const reuseKey = spec.newSession ? null : (preResolved?.reuseKey ?? null);
+    const sharedController = new AbortController();
+    const waiterCleanups: Array<() => void> = [];
+    let activeWaiters = 0;
+    let settled = false;
+    const attachWaiter = (waiterSignal?: AbortSignal): void => {
+      if (settled) return;
+      if (waiterSignal?.aborted) return;
+      activeWaiters++;
+      if (waiterSignal) {
+        const onAbort = () => {
+          activeWaiters--;
+          if (activeWaiters <= 0 && !settled) {
+            sharedController.abort(waiterSignal.reason);
+          }
+        };
+        waiterSignal.addEventListener("abort", onAbort, { once: true });
+        waiterCleanups.push(() => {
+          waiterSignal.removeEventListener("abort", onAbort);
+        });
+      }
+    };
+    attachWaiter(signal);
+
     const launchTask = (async (): Promise<{
       readonly session: SessionSummary;
       readonly tools: AppToolInlineSummary[];
       readonly views: readonly AppViewSpec[];
       readonly reused: boolean;
     }> => {
+      sharedController.signal.throwIfAborted();
       const releaseSlot = this.reserveCapacitySlot();
       let prepared: PreparedRun | undefined;
       let handedOff = false;
@@ -8115,6 +8186,7 @@ export class SessionRegistry implements EmbedRegistryHost {
         const resolvedTarget =
           preResolved?.normalizedTarget ??
           (await this.resolveTarget(spec.target));
+        sharedController.signal.throwIfAborted();
         const resolvedApp =
           preResolved?.appCid ??
           (spec.appCid !== null
@@ -8122,6 +8194,7 @@ export class SessionRegistry implements EmbedRegistryHost {
               ? spec.appCid
               : await this.resolveTarget(spec.appCid)
             : undefined);
+        sharedController.signal.throwIfAborted();
         prepared = await this.runHost!.prepareRun({
           origin: "open",
           target: resolvedTarget,
@@ -8130,7 +8203,9 @@ export class SessionRegistry implements EmbedRegistryHost {
           ...(preResolved !== null ? { preResolved } : {}),
           history: true,
           retain: true,
+          signal: sharedController.signal,
         });
+        sharedController.signal.throwIfAborted();
         handedOff = true;
         const launched = await this.launchDaemonSession(
           "open",
@@ -8147,6 +8222,7 @@ export class SessionRegistry implements EmbedRegistryHost {
               kind: "ephemeral-active",
               ownerSessionId: parentSessionId,
             },
+            signal: sharedController.signal,
           },
           releaseSlot,
         );
@@ -8160,6 +8236,11 @@ export class SessionRegistry implements EmbedRegistryHost {
         }
         throw cause;
       } finally {
+        settled = true;
+        for (const cleanup of waiterCleanups) {
+          cleanup();
+        }
+        waiterCleanups.length = 0;
         releaseSlot();
       }
     })();
@@ -8168,6 +8249,7 @@ export class SessionRegistry implements EmbedRegistryHost {
       const entry = {
         promise: launchTask,
         ownerSessionId: parentSessionId,
+        attachWaiter,
       };
       this.inFlightOpenByKey.set(reuseKey, entry);
       void launchTask

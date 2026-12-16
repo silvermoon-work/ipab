@@ -212,7 +212,7 @@ import {
   updateAccountProfile,
   type SwarmContext,
 } from "./swarm.js";
-import { loadApp, OutputSpace, validatedBundle } from "./space.js";
+import { OutputSpace, ValidatedAppCache, validatedBundle } from "./space.js";
 import {
   createAssociation,
   exactCid,
@@ -953,6 +953,7 @@ export class DaemonService {
   readonly sessionRegistry: SessionRegistry;
   readonly previewThumbnailRegistry = new PreviewThumbnailRegistry();
   readonly cardPreviewCache = new BundleCardPreviewCache();
+  readonly validatedAppCache = new ValidatedAppCache();
   private daemonPort: number | null = null;
   readonly systemConsole: SystemConsoleHost;
 
@@ -6617,7 +6618,12 @@ export class DaemonService {
         appCid === this.builtins.appCids.get("swarm-explorer")
       )
         throw denied;
-      const app = await loadApp(appCid, store, run.owner, signal);
+      const app = await this.validatedAppCache.load(
+        appCid,
+        store,
+        run.owner,
+        signal,
+      );
       if (!app.supportedSchemas.has(inputSchema)) throw denied;
       const writable =
         !spec.readOnly &&
@@ -7190,7 +7196,12 @@ export class DaemonService {
       }
 
       resolvedAppCidForHistory = appCid;
-      const app = await loadApp(appCid, swarmCtx.store, owner, signal);
+      const app = await this.validatedAppCache.load(
+        appCid,
+        swarmCtx.store,
+        owner,
+        signal,
+      );
       if (origin === "open" && !app.supportedSchemas.has(inputSchema ?? "")) {
         throw new HostError(
           `Registered App ${appCid} does not declare support for Schema ${inputSchema ?? "(missing)"}. Rebuild the App with this complete definition in ipab.yaml supportedSchemas and update its pin/register association, or use ipab exec explicitly.`,
@@ -8694,12 +8705,16 @@ export class DaemonService {
     readonly appCid?: string;
     readonly refresh?: boolean;
     readonly raw?: boolean;
+    readonly signal?: AbortSignal;
   }): Promise<ResolvedOpenTarget> {
     const noopDiagnostic = (text: string) => {
       this.diagnostic?.(text);
     };
     const controller = new AbortController();
-    const signal = controller.signal;
+    const signal = params.signal
+      ? AbortSignal.any([controller.signal, params.signal])
+      : controller.signal;
+    signal.throwIfAborted();
     const store = await this.getStore();
     const probeId = randomUUID();
     const probeSession = `ipab-probe:${this.state.identity}:${probeId}`;
@@ -9260,6 +9275,10 @@ export class DaemonService {
       resolveOpenTarget: (params) => this.resolveOpenTargetForReuse(params),
       prepareRun: async (params) => {
         const controller = new AbortController();
+        const signal = params.signal
+          ? AbortSignal.any([controller.signal, params.signal])
+          : controller.signal;
+        signal.throwIfAborted();
         const body: Record<string, unknown> = {
           origin: params.origin,
           ...(params.target !== undefined ? { target: params.target } : {}),
@@ -9274,7 +9293,7 @@ export class DaemonService {
         };
         return (await this.handleRunPrepare(
           body,
-          controller.signal,
+          signal,
           noopDiagnostic,
           params.preResolved,
           true,

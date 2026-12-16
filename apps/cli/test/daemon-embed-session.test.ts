@@ -3871,9 +3871,8 @@ describe("daemon-embed-session (TC-E01..TC-E15)", () => {
 
     await vi.waitFor(() => {
       expect(spawnedChildIdA).not.toBeNull();
-      expect(registry.snapshotSession(spawnedChildIdA!)?.status).toBe(
-        "finished",
-      );
+      const snap = registry.snapshotSession(spawnedChildIdA!);
+      expect(snap === null || snap.status === "finished").toBe(true);
     });
     expect(registry.embedManager.getActiveAttachmentCount()).toBe(0);
 

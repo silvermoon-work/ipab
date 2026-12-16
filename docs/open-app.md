@@ -521,11 +521,15 @@ Distinguish an outer channel failure from the inner JSON-RPC tool response.
 `CHANNEL_UNSUPPORTED` or `CHANNEL_NOT_FOUND` can indicate an old host or
 disabled transport. For `CHANNEL_FORBIDDEN`, check the declaration, final App
 CID and restarted Daemon policy. **Do not retry via Console.** `EMBED_FORBIDDEN`
-means scope or ownership was denied; `EMBED_REVOKED` means the attachment is no
-longer usable. Check type bindings for `EMBED_NO_APP_BOUND`, the selected view
-for `EMBED_NO_UI`, and release unneeded attachments for `EMBED_QUOTA_EXCEEDED`.
-New hosts do not impose a depth limit; old configuration and errors are
-compatibility data only.
+means scope or ownership was denied; `EMBED_REVOKED` means the attachment or
+embedding scope was revoked and is no longer usable; `EMBED_INIT_TIMEOUT` means
+`open` exceeded its initialization budget (cold target spawns inherit the host's
+child startup budget plus `initHandshakeTimeoutMs`, while attaching an existing
+session uses `initHandshakeTimeoutMs`) without revoking the parent embedding
+scope—check child startup health before retrying. Check type bindings for
+`EMBED_NO_APP_BOUND`, the selected view for `EMBED_NO_UI`, and release unneeded
+attachments for `EMBED_QUOTA_EXCEEDED`. New hosts do not impose a depth limit;
+old configuration and errors are compatibility data only.
 
 These names are **internal host grants for the built-in Console**, not an author
 permission menu. Legacy spellings and mixed invalid arrays are rejected. There

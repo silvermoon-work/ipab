@@ -1289,6 +1289,23 @@ function numArg(
   return val;
 }
 
+function recordArg(
+  args: Record<string, unknown>,
+  key: string,
+): Record<string, unknown> {
+  const val = args[key];
+  if (val === undefined) return {};
+  if (!isRecord(val)) {
+    throw new SessionRegistryError(
+      "VALIDATION_ERROR",
+      `Parameter "${key}" must be an object.`,
+      { field: key },
+      2,
+    );
+  }
+  return val;
+}
+
 function strArrayArg(
   args: Record<string, unknown>,
   key: string,
@@ -1992,7 +2009,7 @@ export class DaemonMcpServer {
       case "session_call": {
         const sessionId = strArg(args, "sessionId", true);
         const tool = strArg(args, "tool", true);
-        const toolArgs = isRecord(args.arguments) ? args.arguments : {};
+        const toolArgs = recordArg(args, "arguments");
         const called = await registry.callTool(sessionId, tool, toolArgs, {
           ...(viewportId !== undefined ? { viewportId } : {}),
           caller: "model",
@@ -2184,7 +2201,7 @@ export class DaemonMcpServer {
       case "session_ui_call": {
         const sessionId = strArg(args, "sessionId", true);
         const tool = strArg(args, "tool", true);
-        const toolArgs = isRecord(args.arguments) ? args.arguments : {};
+        const toolArgs = recordArg(args, "arguments");
         const called = await registry.callTool(sessionId, tool, toolArgs, {
           ...(viewportId !== undefined ? { viewportId } : {}),
           caller: "app",

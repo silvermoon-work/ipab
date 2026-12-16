@@ -52,20 +52,63 @@ const json = (value: unknown) => `${JSON.stringify(value, null, 2)}\n`;
 const sourceTarget = "source";
 const sourceCarInput = "source.car";
 
+const DRIVE_PREFIX_RE = /^[A-Za-z]:/;
+
+function hasControlChars(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) return true;
+  }
+  return false;
+}
+
+export function assertSafeDefaultDirectoryName(name: string): string {
+  if (
+    name.trim().length === 0 ||
+    name === "." ||
+    name === ".." ||
+    name.includes("/") ||
+    name.includes("\\") ||
+    DRIVE_PREFIX_RE.test(name) ||
+    hasControlChars(name) ||
+    isAbsolute(name)
+  ) {
+    throw new HostError(
+      `Invalid project name ${JSON.stringify(name)} for default destination directory: must be a single safe directory name without path separators, drive prefixes, or control characters. Pass an explicit DIR argument to target another location.`,
+      2,
+      "INVALID_ARGUMENT",
+      "validation",
+    );
+  }
+  const cwd = resolve(process.cwd());
+  const target = resolve(cwd, name);
+  if (!within(cwd, target) || dirname(target) !== cwd) {
+    throw new HostError(
+      `Invalid project name ${JSON.stringify(name)} for default destination directory: must resolve to a direct child of the current working directory. Pass an explicit DIR argument to target another location.`,
+      2,
+      "INVALID_ARGUMENT",
+      "validation",
+    );
+  }
+  return name;
+}
+
 export async function initApp(
   name: string,
-  directory = name,
+  directory?: string,
   options: AuthoringOptions & {
     template?: string;
     parameters?: readonly string[];
   } = {},
 ) {
+  const targetDirectory =
+    directory === undefined ? assertSafeDefaultDirectoryName(name) : directory;
   const { files, cid: templateCid } = await appTemplate(
     options.template ?? "node",
     name,
     options,
   );
-  const root = await scaffoldFiles(directory, files, options);
+  const root = await scaffoldFiles(targetDirectory, files, options);
   return {
     kind: "project-init" as const,
     directory: root,

@@ -317,8 +317,26 @@ function assertSwarmTargetConsistent(
   resolveSwarmUrl: (ref: string) => string,
 ): void {
   if (uriSwarm === undefined || flagSwarm === undefined) return;
-  const uriUrl = resolveSwarmUrl(uriSwarm);
-  const flagUrl = resolveSwarmUrl(flagSwarm);
+  let uriUrl: string | undefined;
+  let flagUrl: string | undefined;
+  try {
+    uriUrl = resolveSwarmUrl(uriSwarm);
+  } catch {
+    uriUrl = undefined;
+  }
+  try {
+    flagUrl = resolveSwarmUrl(flagSwarm);
+  } catch {
+    flagUrl = undefined;
+  }
+  if (uriUrl === undefined && flagUrl === undefined) {
+    if (uriSwarm !== flagSwarm) {
+      syntax(
+        `Target URI selects Swarm "${uriSwarm}" which conflicts with --swarm "${flagSwarm}".`,
+      );
+    }
+    return;
+  }
   if (uriUrl !== flagUrl) {
     syntax(
       `Target URI selects Swarm "${uriSwarm}" which conflicts with --swarm "${flagSwarm}".`,
@@ -1549,6 +1567,19 @@ async function performCli(
           }
         }
       }
+    }
+
+    if (
+      parsed.flags.swarm !== undefined &&
+      (parsed.path === "exec" || parsed.path === "open") &&
+      parsed.positional[0] !== undefined
+    ) {
+      const namedTarget = parseNameReference(parsed.positional[0]);
+      assertSwarmTargetConsistent(
+        namedTarget?.swarm,
+        parsed.flags.swarm,
+        resolveSwarm,
+      );
     }
 
     const savedConfig = { ...(configSnapshot.saved ?? {}) };
@@ -3123,7 +3154,11 @@ async function performCli(
           let result: Record<string, unknown>;
           if (parsed.path === "template render") {
             const template = await resolveLocalPathIfPresent(first!);
-            const destination = resolve(parsed.positional[2] ?? second!);
+            const { assertSafeDefaultDirectoryName } =
+              await import("./app-authoring.js");
+            const targetDir =
+              parsed.positional[2] ?? assertSafeDefaultDirectoryName(second!);
+            const destination = resolve(targetDir);
             const parameters = [
               ...(parsed.parameters ?? []),
               ...(typeof parsed.options.description === "string"
@@ -3804,26 +3839,21 @@ async function performCli(
       // ---- open & exec ----
       case "exec":
       case "open": {
-        const named =
-          parsed.path === "open" ? parseNameReference(first!) : undefined;
+        const named = parseNameReference(first!);
+        assertSwarmTargetConsistent(
+          named?.swarm,
+          parsed.flags.swarm,
+          resolveSwarm,
+        );
         if (parsed.path === "open") {
-          assertSwarmTargetConsistent(
-            named?.swarm,
-            parsed.flags.swarm,
-            resolveSwarm,
-          );
-        }
-        const registrySwarm = named?.swarm
-          ? resolveSwarm(named.swarm)
-          : selectedSwarm;
-        if (
-          parsed.path === "open" &&
-          !registrySwarm &&
-          typeof parsed.options.app !== "string"
-        ) {
-          throw new HostError(
-            "Open requires a selected Swarm. Use ipab://URL_OR_ALIAS/PATH, pass --swarm URL_OR_ALIAS, or save a default with ipab swarm use URL_OR_ALIAS. To select an App directly, use ipab exec.",
-          );
+          const registrySwarm = named?.swarm
+            ? resolveSwarm(named.swarm)
+            : selectedSwarm;
+          if (!registrySwarm && typeof parsed.options.app !== "string") {
+            throw new HostError(
+              "Open requires a selected Swarm. Use ipab://URL_OR_ALIAS/PATH, pass --swarm URL_OR_ALIAS, or save a default with ipab swarm use URL_OR_ALIAS. To select an App directly, use ipab exec.",
+            );
+          }
         }
         if (parsed.options.log && !value("history.enabled")) {
           throw new HostError(

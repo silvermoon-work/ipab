@@ -1,3 +1,4 @@
 {"at":"2026-12-16T08:05:59.057Z","eventSchemaCid":"bafkreigevpzjuqsea7flnod4thcpkazyq26uzjurq6dxpj6jsotxpgw46e","idea":"202612160805b7a5","language":"zh-CN","type":"created"}
 {"alias":"swarm-bundle-discovery","at":"2026-12-16T08:08:23.363Z","type":"setAlias"}
 {"at":"2026-12-16T08:09:47.729Z","object":"requirements","revision":"bffeb64fd3776b7d20a3920314f2eefb736a80a1","type":"submit","upstream":null}
+{"at":"2026-12-16T08:29:09.531Z","object":"requirements","revision":"9f4674eeeae41cfcf46c4996cbf0c443e3680791","type":"submit","upstream":null}

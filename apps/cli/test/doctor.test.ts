@@ -166,13 +166,50 @@ describe("doctor command", { tags: ["mock"] }, () => {
     const missing = await doctorDevice(state, { HOME: home }, options());
     expect(doctorText(missing)).toContain("Run ipab doctor --fix.");
     expect(doctorText(missing)).toContain("Not ready");
+    let skillInstalled = false;
+    ports.inspectSkill.mockImplementation(() =>
+      Promise.resolve(
+        skillInstalled
+          ? {
+              status: "ok" as const,
+              repairable: false,
+              message:
+                "Bundled IPAB Skill bafybeitestcid, installer skills@1.9.1: copilot (/tmp/skills/ipab).",
+              guidance: "",
+            }
+          : {
+              status: "missing" as const,
+              repairable: true,
+              message:
+                "Bundled IPAB Skill bafybeitestcid, installer skills@1.9.1: copilot (/tmp/skills/ipab).",
+              guidance: "Run ipab doctor --fix.",
+            },
+      ),
+    );
+    ports.installSkill.mockImplementation(() => {
+      skillInstalled = true;
+      return Promise.resolve();
+    });
     const repaired = await doctorDevice(
       state,
       { HOME: home },
       { ...options(), fix: true, yes: true },
     );
+    expect(diagnostic).toHaveBeenCalledWith(
+      "Planned repair: Install/update bundled IPAB Skill: bafybeitestcid, installer skills@1.9.1: copilot (/tmp/skills/ipab).",
+    );
+    expect(
+      diagnostic.mock.calls.some(([text]) =>
+        String(text).includes("Bundled IPAB Skill: Bundled IPAB Skill"),
+      ),
+    ).toBe(false);
+    expect(
+      diagnostic.mock.calls.some(([text]) => String(text).endsWith("..")),
+    ).toBe(false);
     expect(doctorText(repaired)).toContain("COMPLETED");
-    expect(doctorText(repaired)).toContain("Local operations are ready");
+    expect(doctorText(repaired)).toContain(
+      "Local operations are ready. Optional Swarm and System Console readiness is shown above.",
+    );
   });
 
   it.each(["schema", "config", "budget"] as const)(

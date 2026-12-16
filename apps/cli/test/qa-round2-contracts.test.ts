@@ -271,6 +271,58 @@ describe("Round 2 QA: Area 1 — console.cid / IPAB_CONSOLE_CID / doctor system-
       expect(res.structuredContent).toMatchObject({
         code: "CONSOLE_NOT_CONFIGURED",
       });
+      const mcpText = (res.content as Array<{ type: string; text?: string }>)[0]
+        ?.text;
+      expect(mcpText).toContain(
+        "[CONSOLE_NOT_CONFIGURED] System Console is not configured (installed separately from @ipab/cli)",
+      );
+      expect(mcpText).toContain("ipab config set console.cid <CID>");
+      expect(mcpText).toContain("IPAB_CONSOLE_CID");
+      expect(mcpText).not.toContain("no longer bundled");
+      expect(mcpText).not.toContain("ipab doctor");
+
+      // CLI exec --json builtin://console returns CONSOLE_NOT_CONFIGURED on stderr and structured JSON on stdout
+      const cliOut: string[] = [];
+      const cliErr: string[] = [];
+      const cliCode = await runCli(
+        [
+          "--state-dir",
+          harness.stateDir,
+          "--json",
+          "exec",
+          "--no-open",
+          "builtin://console",
+        ],
+        {
+          out: (text) => {
+            cliOut.push(text);
+          },
+          err: (text) => {
+            cliErr.push(text);
+          },
+          tty: false,
+          confirm: () => Promise.resolve(false),
+        },
+      );
+      expect(cliCode).toBe(1);
+      expect(cliErr.join("\n")).toContain("[CONSOLE_NOT_CONFIGURED]");
+      expect(cliErr.join("\n")).toContain(
+        "System Console is not configured (installed separately from @ipab/cli)",
+      );
+      expect(cliErr.join("\n")).toContain("IPAB_CONSOLE_CID");
+      expect(cliErr.join("\n")).not.toContain("no longer bundled");
+      const parsedCliJson = JSON.parse(cliOut.join("\n")) as {
+        code: string;
+        exitCode: number;
+        error: string;
+      };
+      expect(parsedCliJson).toMatchObject({
+        code: "CONSOLE_NOT_CONFIGURED",
+        exitCode: 1,
+      });
+      expect(parsedCliJson.error).toContain(
+        "System Console is not configured (installed separately from @ipab/cli)",
+      );
 
       // Daemon remains healthy after CONSOLE_NOT_CONFIGURED
       const statusRes = await mcpClient.callTool({

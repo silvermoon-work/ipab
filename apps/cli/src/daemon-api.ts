@@ -1515,7 +1515,7 @@ export class DaemonService {
     const configured = this.configuredConsoleCid();
     if (configured) return configured;
     throw new HostError(
-      'System Console is no longer bundled with @ipab/cli. Download "app.console.car" from https://github.com/silvermoon-work/ipab-apps/releases, import or publish it to your local store (e.g. `ipab bundle import ./app.console.car`), and run `ipab config set console.cid <CID>` (or run `ipab doctor` for setup instructions).',
+      'System Console is not configured (installed separately from @ipab/cli). Download "app.console.car" from https://github.com/silvermoon-work/ipab-apps/releases, import or publish it to your local store (e.g. `ipab bundle import ./app.console.car`), and configure it with `ipab config set console.cid <CID>` or `IPAB_CONSOLE_CID`.',
       1,
       "CONSOLE_NOT_CONFIGURED",
     );

@@ -4123,8 +4123,21 @@ async function performCli(
           ...(error.details !== undefined ? { details: error.details } : {}),
         };
         io.out(JSON.stringify(payload));
+      } else if (jsonOutput && error.code === "CONSOLE_NOT_CONFIGURED") {
+        io.out(
+          JSON.stringify({
+            error: error.message,
+            code: error.code,
+            exitCode: error.exitCode,
+            phase: error.phase,
+          }),
+        );
       }
-      io.err(`Error: ${error.message}`);
+      io.err(
+        error.code === "CONSOLE_NOT_CONFIGURED"
+          ? `Error: [${error.code}] ${error.message}`
+          : `Error: ${error.message}`,
+      );
       return error.exitCode;
     }
     const { message } = await import("./errors.js");

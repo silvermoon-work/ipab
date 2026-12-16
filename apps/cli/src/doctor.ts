@@ -489,6 +489,13 @@ async function inspect(
   options.signal?.throwIfAborted();
   return report;
 }
+function formatSkillRepairAction(detail: string): string {
+  const trimmed = detail.trim().replace(/\.+$/, "");
+  const stripped = trimmed.replace(/^Bundled IPAB Skill\b[:\s]*/i, "");
+  return stripped
+    ? `Install/update bundled IPAB Skill: ${stripped}`
+    : "Install/update bundled IPAB Skill";
+}
 export async function doctorDevice(
   stateDir: string,
   env: NodeJS.ProcessEnv,
@@ -510,7 +517,7 @@ export async function doctorDevice(
         item.id === "identity"
           ? "Create missing protected HOME account identity"
           : item.id === "ipab-skill"
-            ? `Install/update bundled IPAB Skill: ${item.message}`
+            ? formatSkillRepairAction(item.message)
             : "Create missing protected local state",
     }));
   if (!actions.length) return report;
@@ -586,7 +593,7 @@ export function doctorText(report: DoctorReport): string {
       (item) => `${item.status.toUpperCase()} ${item.action}`,
     ),
     report.ready
-      ? "Local operations are ready. Optional Swarm readiness is shown above."
+      ? "Local operations are ready. Optional Swarm and System Console readiness is shown above."
       : "Not ready; resolve the reported issues.",
   ].join("\n");
 }

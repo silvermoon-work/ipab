@@ -15,7 +15,7 @@ CLI 采用四层 OS 心智模型，共 15 个顶层入口，所有命令组均�
 
 内置引用统一使用 `builtin://` URI：
 
-- 系统控制台引用：`builtin://console`（独立应用，不再随 CLI 打包；先安装
+- 系统控制台引用：`builtin://console`（独立应用，独立安装，不随 CLI 打包；先安装
   `app.console.car` 并配置 `ipab config set console.cid <CID>` 或
   `IPAB_CONSOLE_CID` 后可用）
 - 内置 Schema：`builtin://schema/node-app.v1`、`builtin://schema/project-template.v1`

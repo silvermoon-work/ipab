@@ -1,6 +1,6 @@
 {
   "name": "@ipab/cli",
-  "version": "0.1.0-rc.25",
+  "version": "0.1.0",
   "private": false,
   "description": "CLI, daemon, and MCP server for IPAB (InterPlanetary Artifact Bench).",
   "keywords": [

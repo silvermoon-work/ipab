@@ -2126,6 +2126,7 @@ export class DaemonHubManager {
       ...(params.argv ?? ["%"]),
     ]);
     const { entry, registryPath } = await this.resolveRegistryPath(ref, {
+      refresh: true,
       ...(params.signal ? { signal: params.signal } : {}),
     });
 
@@ -2179,6 +2180,7 @@ export class DaemonHubManager {
     let existingCid: string | null = null;
     try {
       const existing = await this.resolvePath(entry.alias, bindingPath, {
+        refresh: true,
         ...(params.signal ? { signal: params.signal } : {}),
       });
       existingCid = existing.cid;
@@ -2213,12 +2215,14 @@ export class DaemonHubManager {
   ): Promise<{ readonly removed: string }> {
     const canonicalSchema = exactCid(params.schemaCid, true);
     const { entry, registryPath } = await this.resolveRegistryPath(ref, {
+      refresh: true,
       ...(params.signal ? { signal: params.signal } : {}),
     });
     const bindingPath = `${registryPath}/${canonicalSchema}`;
     let existingCid: string;
     try {
       const existing = await this.resolvePath(entry.alias, bindingPath, {
+        refresh: true,
         ...(params.signal ? { signal: params.signal } : {}),
       });
       existingCid = existing.cid;

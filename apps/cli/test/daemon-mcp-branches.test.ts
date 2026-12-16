@@ -1622,10 +1622,17 @@ describe("daemon-mcp dispatchTool branch coverage", { tags: ["unit"] }, () => {
       "No matching sessions",
     );
 
+    await expect(
+      server.dispatchTool("session_call", {
+        sessionId: "s-ro",
+        tool: "fail",
+        arguments: "not-a-record",
+      }),
+    ).rejects.toMatchObject({ code: "VALIDATION_ERROR" });
+
     const called = await server.dispatchTool("session_call", {
       sessionId: "s-ro",
       tool: "fail",
-      arguments: "not-a-record",
     });
     expect(called.isError).toBe(true);
     expect(called).toEqual({
@@ -1636,10 +1643,17 @@ describe("daemon-mcp dispatchTool branch coverage", { tags: ["unit"] }, () => {
       },
     });
 
+    await expect(
+      server.dispatchTool("session_ui_call", {
+        sessionId: "s-ro",
+        tool: "fail",
+        arguments: "not-a-record",
+      }),
+    ).rejects.toMatchObject({ code: "VALIDATION_ERROR" });
+
     const uiCalled = await server.dispatchTool("session_ui_call", {
       sessionId: "s-ro",
       tool: "fail",
-      arguments: "not-a-record",
     });
     expect(uiCalled.isError).toBe(true);
 

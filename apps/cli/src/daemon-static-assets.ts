@@ -4,6 +4,7 @@ import type { SessionRegistry } from "./daemon-session-registry.js";
 
 export const STATIC_ASSET_ROUTE_PREFIX = "/ui/r/" as const;
 const PREVIEW_THUMBNAIL_CSP_PREFIX = "/ui/preview/thumbnail/" as const;
+const STATIC_CONTENT_CSP_PREFIX_PATTERN = /^\/ui\/s\/[0-9a-f]{48}\/[ad]\/$/;
 export const DEFAULT_APP_ASSET_ROOT = "resources/mcp" as const;
 export const DEFAULT_MAX_STATIC_ASSET_BYTES = 64 * 1024 * 1024;
 
@@ -40,6 +41,8 @@ export interface StaticAssetsHandlerOptions {
 
 export interface StaticAssetCspPolicy {
   readonly allowEmbedFrames: boolean;
+  readonly staticAssetsPrefix?: string | undefined;
+  readonly staticDocumentPrefix?: string | undefined;
   readonly cacheControl: string;
 }
 
@@ -50,14 +53,36 @@ export const DEFAULT_STATIC_ASSET_CSP_POLICY: StaticAssetCspPolicy =
   });
 
 export const EMBED_CAPABLE_ASSET_CACHE_CONTROL = "private, no-cache" as const;
+export const STATIC_GRANT_ASSET_CACHE_CONTROL = "private, no-store" as const;
+
+function sanitizeStaticContentCspPrefix(
+  prefix: string | undefined,
+  expectedBucket: "a" | "d",
+): string | undefined {
+  if (typeof prefix !== "string") return undefined;
+  if (!STATIC_CONTENT_CSP_PREFIX_PATTERN.test(prefix)) return undefined;
+  return prefix.endsWith(`/${expectedBucket}/`) ? prefix : undefined;
+}
 
 export function resolveStaticAssetCspPolicy(
   input?: Partial<StaticAssetCspPolicy>,
 ): StaticAssetCspPolicy {
   const allowEmbedFrames = input?.allowEmbedFrames ?? false;
-  const defaultCacheControl = allowEmbedFrames
-    ? EMBED_CAPABLE_ASSET_CACHE_CONTROL
-    : DEFAULT_STATIC_ASSET_CSP_POLICY.cacheControl;
+  const staticAssetsPrefix = sanitizeStaticContentCspPrefix(
+    input?.staticAssetsPrefix,
+    "a",
+  );
+  const staticDocumentPrefix = sanitizeStaticContentCspPrefix(
+    input?.staticDocumentPrefix,
+    "d",
+  );
+  const hasStaticGrant =
+    staticAssetsPrefix !== undefined || staticDocumentPrefix !== undefined;
+  const defaultCacheControl = hasStaticGrant
+    ? STATIC_GRANT_ASSET_CACHE_CONTROL
+    : allowEmbedFrames
+      ? EMBED_CAPABLE_ASSET_CACHE_CONTROL
+      : DEFAULT_STATIC_ASSET_CSP_POLICY.cacheControl;
   const cacheControl =
     typeof input?.cacheControl === "string" &&
     input.cacheControl.trim().length > 0
@@ -65,6 +90,8 @@ export function resolveStaticAssetCspPolicy(
       : defaultCacheControl;
   return {
     allowEmbedFrames,
+    ...(staticAssetsPrefix !== undefined ? { staticAssetsPrefix } : {}),
+    ...(staticDocumentPrefix !== undefined ? { staticDocumentPrefix } : {}),
     cacheControl,
   };
 }
@@ -129,6 +156,17 @@ function parseSafeCanonicalCid(value: string | undefined): string | null {
   }
 }
 
+function formatLoopbackPrefixSources(
+  prefix: string,
+  port: number,
+  isLocalhost: boolean,
+): string {
+  const loopback = `http://127.0.0.1:${String(port)}${prefix}`;
+  return isLocalhost
+    ? `http://localhost:${String(port)}${prefix} ${loopback}`
+    : loopback;
+}
+
 export function buildStaticAssetCsp(
   port: number | undefined,
   hostHeader?: string,
@@ -142,11 +180,19 @@ export function buildStaticAssetCsp(
     Number.isInteger(port) &&
     port > 0 &&
     port <= 65535;
+  const normalizedHost = hostHeader?.toLowerCase() ?? "";
+  const isLocalhost =
+    hasValidPort && normalizedHost === `localhost:${String(port)}`;
+  const staticAssetsSources =
+    hasValidPort && policy.staticAssetsPrefix
+      ? ` ${formatLoopbackPrefixSources(policy.staticAssetsPrefix, port, isLocalhost)}`
+      : "";
   let scopedSource = "'none'";
   let imgSources = `data: blob: 'none'`;
+  let fontSources = `data: 'none'`;
+  let mediaSources = `data: blob: 'none'`;
+  let connectSources = "'none'";
   if (hasValidPort && safeCid !== null) {
-    const normalizedHost = hostHeader?.toLowerCase() ?? "";
-    const isLocalhost = normalizedHost === `localhost:${String(port)}`;
     const origin = isLocalhost
       ? `http://localhost:${String(port)}`
       : `http://127.0.0.1:${String(port)}`;
@@ -154,21 +200,38 @@ export function buildStaticAssetCsp(
     const previewSources = isLocalhost
       ? `${origin}${PREVIEW_THUMBNAIL_CSP_PREFIX} http://127.0.0.1:${String(port)}${PREVIEW_THUMBNAIL_CSP_PREFIX}`
       : `${origin}${PREVIEW_THUMBNAIL_CSP_PREFIX}`;
-    imgSources = `data: blob: ${scopedSource} ${previewSources}`;
+    imgSources = `data: blob: ${scopedSource} ${previewSources}${staticAssetsSources}`;
+    fontSources = `data: ${scopedSource}${staticAssetsSources}`;
+    mediaSources = `data: blob: ${scopedSource}${staticAssetsSources}`;
+    connectSources = `${scopedSource}${staticAssetsSources}`;
+  }
+  const frameSrcParts: string[] = [];
+  if (policy.allowEmbedFrames && hasValidPort) {
+    frameSrcParts.push(
+      `http://127.0.0.1:${String(port)}${STATIC_ASSET_ROUTE_PREFIX}`,
+      `http://localhost:${String(port)}${STATIC_ASSET_ROUTE_PREFIX}`,
+    );
+  }
+  if (policy.staticDocumentPrefix && hasValidPort) {
+    frameSrcParts.push(
+      formatLoopbackPrefixSources(
+        policy.staticDocumentPrefix,
+        port,
+        isLocalhost,
+      ),
+    );
   }
   const frameSrc =
-    policy.allowEmbedFrames && hasValidPort
-      ? `http://127.0.0.1:${String(port)}${STATIC_ASSET_ROUTE_PREFIX} http://localhost:${String(port)}${STATIC_ASSET_ROUTE_PREFIX}`
-      : "'none'";
+    frameSrcParts.length > 0 ? frameSrcParts.join(" ") : "'none'";
   return (
     `default-src 'none'; ` +
     `script-src 'unsafe-inline' 'wasm-unsafe-eval' ${scopedSource}; ` +
     `style-src 'unsafe-inline' ${scopedSource}; ` +
     `img-src ${imgSources}; ` +
-    `font-src data: ${scopedSource}; ` +
-    `media-src data: blob: ${scopedSource}; ` +
+    `font-src ${fontSources}; ` +
+    `media-src ${mediaSources}; ` +
     `worker-src blob: ${scopedSource}; ` +
-    `connect-src ${scopedSource}; ` +
+    `connect-src ${connectSources}; ` +
     `frame-src ${frameSrc}; ` +
     `object-src 'none'; ` +
     `base-uri 'none'; ` +
@@ -275,10 +338,17 @@ export async function handleStaticAssetRequest(
   const grants = new URLSearchParams(rawUrl.slice(rawPathname.length)).getAll(
     "viewGrant",
   );
-  const allowEmbedFrames = grants.length > 0;
-  const validGrant = () =>
-    grants.length === 1 && registry.verifyViewGrant(grants[0]!, rawPathname);
-  if (allowEmbedFrames && !validGrant()) {
+  const hasGrantParam = grants.length > 0;
+  const resolveGrant = () => {
+    if (grants.length !== 1) return null;
+    if (typeof registry.resolveViewGrant === "function") {
+      return registry.resolveViewGrant(grants[0]!, rawPathname);
+    }
+    return registry.verifyViewGrant(grants[0]!, rawPathname)
+      ? { allowEmbedFrames: true }
+      : null;
+  };
+  if (hasGrantParam && resolveGrant() === null) {
     writePlain(response, 404, "Not Found");
     return true;
   }
@@ -371,11 +441,22 @@ export async function handleStaticAssetRequest(
     return true;
   }
 
-  if (allowEmbedFrames && !validGrant()) {
-    writePlain(response, 404, "Not Found");
-    return true;
+  let cspPolicyInput: Partial<StaticAssetCspPolicy> = {
+    allowEmbedFrames: false,
+  };
+  if (hasGrantParam) {
+    const resolvedGrant = resolveGrant();
+    if (resolvedGrant === null) {
+      writePlain(response, 404, "Not Found");
+      return true;
+    }
+    cspPolicyInput = {
+      allowEmbedFrames: resolvedGrant.allowEmbedFrames,
+      staticAssetsPrefix: resolvedGrant.staticAssetsPrefix,
+      staticDocumentPrefix: resolvedGrant.staticDocumentPrefix,
+    };
   }
-  const cspPolicy = resolveStaticAssetCspPolicy({ allowEmbedFrames });
+  const cspPolicy = resolveStaticAssetCspPolicy(cspPolicyInput);
 
   const headers: Record<string, string> = {
     "content-type": mimeTypeForAssetPath(relPath),

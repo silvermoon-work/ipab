@@ -33,6 +33,7 @@ import { bundledSkillSource, seedSkillSource } from "../src/skill-source.js";
 import { startHarness } from "./daemon-mcp-harness.js";
 import {
   cli,
+  consoleFixtureApp,
   content,
   fixture,
   importFiles,
@@ -329,9 +330,9 @@ describe(
       ).toBeTruthy();
 
       const builtins = await builtinContent();
-      expect(resolveReservedBuiltinApp("builtin://console", builtins)).toBe(
-        builtins.appCids.get("console"),
-      );
+      expect(
+        resolveReservedBuiltinApp("builtin://console", builtins),
+      ).toBeNull();
 
       // Legacy builtin: prefixes are recognized as builtin references and rejected with INVALID_BUILTIN_URI
       for (const legacy of [
@@ -557,7 +558,15 @@ describe(
         raw: true,
       });
 
-      // 6. I12: Export builtin://console
+      // 6. I12: Export builtin://console via configured console.cid
+      const consoleCid = await consoleFixtureApp(work.store);
+      const setConsole = await cli(work.stateDir, [
+        "config",
+        "set",
+        "console.cid",
+        consoleCid,
+      ]);
+      expect(setConsole.code, setConsole.err).toBe(0);
       const consoleOut = join(work.root, "builtin-console-out");
       const gotConsole = await cli(work.stateDir, [
         "--json",
@@ -889,6 +898,8 @@ describe(
           apiHandler: createDaemonApiHandler(harness.service),
         });
         try {
+          const consoleCid = await consoleFixtureApp(harness.store);
+          harness.service.state.setConfig("console.cid", consoleCid);
           // 1. Launch builtin://console via CLI exec --no-open --json
           const launched = await cli(harness.stateDir, [
             "--json",

@@ -1,13 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
-import {
-  mkdir,
-  mkdtemp,
-  readFile,
-  realpath,
-  rm,
-  writeFile,
-} from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, realpath, rm } from "node:fs/promises";
 import { join, sep } from "node:path";
 import { tmpdir } from "node:os";
 import { createRequire } from "node:module";
@@ -85,43 +78,6 @@ async function stopChild(child, timeoutMs = 10_000) {
   });
 }
 
-async function stopDaemonInStateDir(statePath) {
-  let endpoint;
-  try {
-    endpoint = JSON.parse(
-      await readFile(join(statePath, "swarm-daemon", "endpoint.json"), "utf8"),
-    );
-  } catch {
-    return;
-  }
-  const { pid, port, token } = endpoint ?? {};
-  if (Number.isSafeInteger(port) && typeof token === "string") {
-    await fetch(`http://127.0.0.1:${port}/v1/daemon/shutdown`, {
-      method: "POST",
-      headers: {
-        authorization: `Bearer ${token}`,
-        "content-type": "application/json",
-      },
-      body: "{}",
-    }).catch(() => {});
-  }
-  if (!Number.isSafeInteger(pid) || pid < 1) return;
-  const deadline = Date.now() + 5_000;
-  while (Date.now() < deadline) {
-    try {
-      process.kill(pid, 0);
-    } catch {
-      return;
-    }
-    await new Promise((resolve) => setTimeout(resolve, 100));
-  }
-  try {
-    process.kill(pid);
-  } catch {
-    // ignore if already exited
-  }
-}
-
 const names = JSON.parse(await readFile("smoke-packages.json", "utf8"));
 assert.deepEqual([...names].sort(), [
   "@ipab/app-protocol",
@@ -194,67 +150,22 @@ for (const name of names) {
     assert.equal(result.status, 0, result.stderr);
     assert.equal(result.stdout.trim(), pkg.version);
     if (name === "@ipab/cli") {
-      const stateDir = await mkdtemp(
-        join(await realpath(tmpdir()), "ipab-builtin-smoke-"),
+      const { readCar } = await import(
+        new URL(
+          "./dist/authoring.js",
+          new URL(`./node_modules/${name}/`, import.meta.url),
+        )
       );
-      try {
-        const storeConfig = join(stateDir, "store.json");
-        await writeFile(
-          storeConfig,
-          JSON.stringify({
-            backend: "local",
-            dataDir: join(stateDir, "blocks"),
-          }),
-        );
-        for (const builtinUri of ["builtin://console"]) {
-          const inspected = spawnSync(
-            process.execPath,
-            [
-              join("node_modules", name, entry),
-              "--state-dir",
-              join(stateDir, "state"),
-              "bundle",
-              "inspect",
-              builtinUri,
-              "--json",
-            ],
-            {
-              encoding: "utf8",
-              shell: false,
-              timeout: 30_000,
-              env: { ...process.env, TASK_CONTENT_CONFIG: storeConfig },
-            },
-          );
-          if (inspected.error) throw inspected.error;
-          assert.equal(inspected.status, 0, inspected.stderr);
-          const payload = JSON.parse(inspected.stdout);
-          assert.match(payload.cid, /^bafy/);
-        }
-        const { readCar } = await import(
-          new URL(
-            "./dist/authoring.js",
-            new URL(`./node_modules/${name}/`, import.meta.url),
-          )
-        );
-        const { openBundle } = await import("@ipab/bundle");
-        const seed = await readCar(
-          join("node_modules", name, "dist", "builtins", "skill.ipab.car"),
-          {},
-        );
-        const skill = await openBundle(seed.root, {
-          resolveCid: seed.resolveCid,
-        });
-        assert.equal(skill.manifest.entry, "SKILL.md");
-        assert.equal(skill.validation.status, "validated");
-      } finally {
-        await stopDaemonInStateDir(join(stateDir, "state"));
-        await rm(stateDir, {
-          recursive: true,
-          force: true,
-          maxRetries: 10,
-          retryDelay: 100,
-        });
-      }
+      const { openBundle } = await import("@ipab/bundle");
+      const seed = await readCar(
+        join("node_modules", name, "dist", "builtins", "skill.ipab.car"),
+        {},
+      );
+      const skill = await openBundle(seed.root, {
+        resolveCid: seed.resolveCid,
+      });
+      assert.equal(skill.manifest.entry, "SKILL.md");
+      assert.equal(skill.validation.status, "validated");
     }
     if (name === "@ipab/hub") {
       const smokeDir = await mkdtemp(

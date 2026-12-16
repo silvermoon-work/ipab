@@ -26,7 +26,12 @@ import {
   type DiagnosticJournalInput,
 } from "../src/diagnostics-journal.js";
 import { readRedactedLogPage, redactSensitiveText } from "../src/logs.js";
-import { LOCAL_SWARM_URL } from "../src/config.js";
+import {
+  LOCAL_SWARM_URL,
+  effectiveConfig,
+  parseValue,
+  validateUserConfig,
+} from "../src/config.js";
 import { readRawDefaultHubSwarmAlias } from "../src/hub-store.js";
 import { encodeSchema } from "@ipab/bundle";
 import { IpfsStore } from "@ipab/ipfs-store";
@@ -76,6 +81,7 @@ import {
 } from "../src/daemon-session-registry.js";
 import { ContextHandler } from "../src/ipc.js";
 import { startHarness } from "./daemon-mcp-harness.js";
+import { consoleFixtureApp } from "./helpers.js";
 import { HubClient } from "../src/hub-client.js";
 import { HubError } from "@ipab/hub-protocol";
 import { accountIdentity } from "../src/identity.js";
@@ -2643,18 +2649,62 @@ describe(
   "System Console real persistence, log redaction, and built-in CAR (release-e2e)",
   { tags: ["release-e2e"] },
   () => {
-    it("loads packaged built-in app.console.car with reserved name and builtin://console URI (TC-13 & TC-19)", async () => {
+    it("does not bundle app.console.car and rejects builtin://console until console.cid is configured (TC-13 & TC-19)", async () => {
       const builtins = await builtinContent();
-      const cid = builtins.appCids.get("console");
-      expect(cid).toBeTruthy();
-      expect(builtins.reservedAppNames.has("console")).toBe(true);
-      expect(resolveReservedBuiltinApp("builtin://console", builtins)).toBe(
-        cid,
+      expect(builtins.appCids.get("console")).toBeUndefined();
+      expect(builtins.reservedAppNames.has("console")).toBe(false);
+      expect(
+        resolveReservedBuiltinApp("builtin://console", builtins),
+      ).toBeNull();
+
+      const harness = await startHarness();
+      try {
+        await harness.service.sessionRegistry.init();
+        await expect(
+          harness.service.sessionRegistry.execSession({
+            app: "builtin://console",
+            openBrowser: false,
+          }),
+        ).rejects.toThrow(/ipab-apps\/releases/);
+      } finally {
+        await harness.close();
+      }
+    });
+
+    it("validates console.cid config via parseValue, validateUserConfig, and IPAB_CONSOLE_CID env", () => {
+      const validCid =
+        "bafybeigw4cqy237dk2fk4ke2v3kaywvbr2vd7c7vc564ynrgskkvu2xoui";
+      expect(parseValue("console.cid", null)).toBeNull();
+      expect(parseValue("console.cid", "", true)).toBeNull();
+      expect(parseValue("console.cid", "   ", true)).toBeNull();
+      expect(parseValue("console.cid", "default", true)).toBeNull();
+      expect(parseValue("console.cid", validCid, true)).toBe(validCid);
+      expect(parseValue("console.cid", ` ${validCid} `)).toBe(validCid);
+      expect(() => parseValue("console.cid", "not-a-cid", true)).toThrow(
+        "console.cid requires a valid CID or default.",
       );
-      const entry = builtins.apps.find((a) => a.uri === "builtin://console");
-      expect(entry?.reserved).toBe(true);
-      expect(entry?.cid).toBe(cid);
-      expect(builtins.blocks.has(cid!)).toBe(true);
+      expect(() => parseValue("console.cid", 123)).toThrow(
+        "console.cid requires a valid CID or default.",
+      );
+      expect(validateUserConfig({ "console.cid": validCid })).toEqual({
+        "console.cid": validCid,
+      });
+      expect(validateUserConfig({ "console.cid": null })).toEqual({
+        "console.cid": null,
+      });
+      expect(() => validateUserConfig({ "console.cid": "bad-cid" })).toThrow(
+        "Malformed user configuration",
+      );
+      const fromEnv = effectiveConfig(
+        {},
+        { json: false },
+        { IPAB_CONSOLE_CID: validCid },
+      ).find((item) => item.key === "console.cid");
+      expect(fromEnv).toEqual({
+        key: "console.cid",
+        value: validCid,
+        source: "env",
+      });
     });
 
     it("persists bounded SQLite diagnostics journal with 200-entry cap and pagination (TC-18)", async () => {
@@ -2812,14 +2862,14 @@ describe(
         const harness = await startHarness();
         const { service } = harness;
         try {
+          const consoleCid = await consoleFixtureApp(harness.store);
+          service.state.setConfig("console.cid", consoleCid);
           await service.sessionRegistry.init();
           const started = await service.sessionRegistry.execSession({
             app: "builtin://console",
             openBrowser: false,
           });
-          expect(started.session.appCid).toBe(
-            service.builtins.appCids.get("console"),
-          );
+          expect(started.session.appCid).toBe(consoleCid);
           expect(
             started.views.some((v) => v.uri === "ui://ipab/system-console"),
           ).toBe(true);

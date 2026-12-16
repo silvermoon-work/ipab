@@ -25,11 +25,6 @@ jobs:
         with:
           cache: true
       - run: pnpm install --frozen-lockfile
-      - name: Cache built-in CAR artifacts
-        uses: actions/cache@v6
-        with:
-          path: .cache/builtins
-          key: builtins-${{ hashFiles('apps/cli/builtins.lock.json') }}
       - name: Static checks and unit/mock tests only
         run: pnpm check-ci
   compatibility:
@@ -49,11 +44,6 @@ jobs:
         with:
           cache: true
       - run: pnpm install --frozen-lockfile
-      - name: Cache built-in CAR artifacts
-        uses: actions/cache@v6
-        with:
-          path: .cache/builtins
-          key: builtins-${{ hashFiles('apps/cli/builtins.lock.json') }}
       - name: Static checks and unit/mock tests only
         run: pnpm check-ci
   ci-verification:

@@ -1020,7 +1020,7 @@ export class DaemonService {
         return row ? this.state.run(runId) : undefined;
       },
       getDaemonPort: () => this.daemonPort,
-      getBuiltinConsoleCid: () => this.builtins.appCids.get("console") ?? null,
+      getBuiltinConsoleCid: () => this.configuredConsoleCid(),
       isRunEmbedCapable: (runId, appCid) => {
         const active = this.activeRuns.get(runId);
         if (!active || active.finished || active.record.appCid !== appCid)
@@ -1064,8 +1064,7 @@ export class DaemonService {
           active && !active.finished && active.record.appCid === appCid,
         );
       },
-      currentBuiltinConsoleCid: () =>
-        this.builtins.appCids.get("console") ?? null,
+      currentBuiltinConsoleCid: () => this.configuredConsoleCid(),
       listActiveRuns: (): readonly ActiveRunSnapshot[] =>
         [...this.activeRuns.values()].map((item) => ({
           id: item.id,
@@ -1499,6 +1498,35 @@ export class DaemonService {
     return this.effectiveItems({ includeSecrets: false }).find(
       (item) => item.key === key,
     )!.value;
+  }
+
+  private configuredConsoleCid(): string | null {
+    const value = this.configValue("console.cid");
+    return typeof value === "string" && value.length > 0 ? value : null;
+  }
+
+  private resolveConsoleBuiltinApp(reference: string): string | null {
+    const normalized = reference.trim();
+    if (!isBuiltinReference(normalized)) return null;
+    const parsed = parseBuiltinUri(normalized);
+    if (!parsed || parsed.kind !== "app" || parsed.name !== "console") {
+      return null;
+    }
+    const configured = this.configuredConsoleCid();
+    if (configured) return configured;
+    throw new HostError(
+      'System Console is no longer bundled with @ipab/cli. Download "app.console.car" from https://github.com/silvermoon-work/ipab-apps/releases, import or publish it to your local store (e.g. `ipab bundle import ./app.console.car`), and run `ipab config set console.cid <CID>` (or run `ipab doctor` for setup instructions).',
+      1,
+      "CONSOLE_NOT_CONFIGURED",
+    );
+  }
+
+  private resolveLocalRef(reference: string, schemaOnly = false): string {
+    if (!schemaOnly) {
+      const consoleCid = this.resolveConsoleBuiltinApp(reference);
+      if (consoleCid) return consoleCid;
+    }
+    return this.state.resolve(reference, schemaOnly);
   }
 
   private async createSwarmContext(
@@ -3888,7 +3916,7 @@ export class DaemonService {
           ctx,
           targetRef,
           swarmUrl,
-          (localRef) => this.state.resolve(localRef),
+          (localRef) => this.resolveLocalRef(localRef),
         );
         return await inspectBundle(resolved.cid, {
           resolveCid: (cid, options) =>
@@ -4211,20 +4239,27 @@ export class DaemonService {
       if (isBuiltinReference(target)) {
         const parsed = parseBuiltinUri(target)!;
         if (parsed.kind === "app") {
-          const builtinApp = this.builtins.apps.find(
-            (a) => a.name === parsed.name,
-          );
-          if (!builtinApp) {
-            throw new HostError(
-              `Unknown built-in App "${target}".`,
-              1,
-              "NOT_FOUND",
-              "store",
+          const consoleCid = this.resolveConsoleBuiltinApp(target);
+          if (consoleCid) {
+            targetCid = consoleCid;
+            sourcePath = parsed.name;
+            resolvedSwarm = "builtin";
+          } else {
+            const builtinApp = this.builtins.apps.find(
+              (a) => a.name === parsed.name,
             );
+            if (!builtinApp) {
+              throw new HostError(
+                `Unknown built-in App "${target}".`,
+                1,
+                "NOT_FOUND",
+                "store",
+              );
+            }
+            targetCid = builtinApp.cid;
+            sourcePath = builtinApp.name;
+            resolvedSwarm = "builtin";
           }
-          targetCid = builtinApp.cid;
-          sourcePath = builtinApp.name;
-          resolvedSwarm = "builtin";
         } else {
           targetCid = schemaAlias(parsed.uri);
           sourcePath = parsed.name;
@@ -4536,7 +4571,7 @@ export class DaemonService {
     }
     let resolvedAppCid: string | undefined;
     if (query.app !== undefined) {
-      resolvedAppCid = this.state.resolve(query.app);
+      resolvedAppCid = this.resolveLocalRef(query.app);
     }
 
     const runsById = new Map<string, RunRecord>();
@@ -5727,7 +5762,7 @@ export class DaemonService {
         signal,
       );
     }
-    return this.state.resolve(appRaw);
+    return this.resolveLocalRef(appRaw);
   }
 
   private async handleSwarmFsSet(
@@ -6103,7 +6138,7 @@ export class DaemonService {
                 )
               ).cid;
             } else {
-              appCid = this.state.resolve(appRaw);
+              appCid = this.resolveLocalRef(appRaw);
             }
             return await setSwarmAssociation(
               ctx,
@@ -6573,7 +6608,9 @@ export class DaemonService {
           throw denied;
       }
       appCid = CID.parse(appCid).toV1().toString();
+      const configuredConsole = this.configuredConsoleCid();
       if (
+        (configuredConsole !== null && appCid === configuredConsole) ||
         appCid === this.builtins.appCids.get("console") ||
         appCid === this.builtins.appCids.get("swarm-explorer")
       )
@@ -7080,7 +7117,9 @@ export class DaemonService {
       // Support reserved built-in names first (never shadowed by local dir or remote Registry),
       // then local directory, CAR, Swarm URI, builtin alias, or exact CID.
       if (origin === "exec" || (explicitAppOverride && !preResolved)) {
-        const reservedCid = resolveReservedBuiltinApp(appCid, this.builtins);
+        const reservedCid =
+          this.resolveConsoleBuiltinApp(appCid) ??
+          resolveReservedBuiltinApp(appCid, this.builtins);
         if (reservedCid) {
           appCid = reservedCid;
         } else {
@@ -7258,7 +7297,7 @@ export class DaemonService {
       const consoleGrant = createConsoleGrant({
         runId: id,
         appCid,
-        currentBuiltinConsoleCid: this.builtins.appCids.get("console") ?? null,
+        currentBuiltinConsoleCid: this.configuredConsoleCid(),
         generation: this.generation,
       });
       const decision = consoleGrant
@@ -8851,7 +8890,9 @@ export class DaemonService {
       }
 
       if (explicitAppOverride) {
-        const reservedCid = resolveReservedBuiltinApp(appCid, this.builtins);
+        const reservedCid =
+          this.resolveConsoleBuiltinApp(appCid) ??
+          resolveReservedBuiltinApp(appCid, this.builtins);
         if (reservedCid) {
           appCid = reservedCid;
         } else {

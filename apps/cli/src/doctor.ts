@@ -2,6 +2,7 @@ import { lstat, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { CID } from "multiformats/cid";
 import { requireAccountOnlyMany } from "@ipab/bundle/pointer/protected-files";
 import { nodeError } from "./authoring.js";
 import { accountIdentity, protectedPath, secureNew } from "./identity.js";
@@ -10,6 +11,7 @@ import {
   effectiveConfig,
   isLocalSwarm,
   isReservedLocalHost,
+  storeConfiguration,
   swarmUrl,
   validateUserConfig,
   type ConfigKey,
@@ -108,7 +110,10 @@ function check(
 ): DoctorCheck {
   return {
     id,
-    capability: id === "state" || id === "ipab-skill" ? "base" : "swarm",
+    capability:
+      id === "state" || id === "ipab-skill" || id === "system-console"
+        ? "base"
+        : "swarm",
     required: id === "state",
     status,
     message,
@@ -411,6 +416,72 @@ async function inspect(
         `Could not inspect bundled IPAB Skill: ${message(cause)}`,
         false,
         "Inspect Agent directories and the protected Skills ledger; no Skill files were changed.",
+      ),
+    );
+  }
+  if (checks[0]?.status === "ok" || checks[0]?.status === "missing") {
+    try {
+      const items = effectiveConfig(user, { json: false, stateDir }, env);
+      const consoleCid = items.find(
+        (item) => item.key === "console.cid",
+      )?.value;
+      if (typeof consoleCid !== "string" || !consoleCid) {
+        checks.push(
+          check(
+            "system-console",
+            "warning",
+            "System Console is not configured (optional; installed separately from @ipab/cli).",
+            false,
+            "Download app.console.car from https://github.com/silvermoon-work/ipab-apps/releases, import or publish it (e.g. ipab bundle import ./app.console.car), then run ipab config set console.cid <CID>.",
+          ),
+        );
+      } else {
+        const gateway =
+          items.find((item) => item.key === "store.gateway")?.value ?? null;
+        const storeConfig = await storeConfiguration(gateway, env);
+        const blockPath = join(
+          storeConfig.dataDir,
+          "blocks",
+          CID.parse(consoleCid).toV1().toString(),
+        );
+        const hasBlock =
+          (await present(blockPath)) && (await lstat(blockPath)).isFile();
+        checks.push(
+          hasBlock
+            ? check(
+                "system-console",
+                "ok",
+                `System Console (${consoleCid}) is configured and present in the local store.`,
+              )
+            : check(
+                "system-console",
+                "warning",
+                `System Console (${consoleCid}) is configured, but its root block is missing from the local store.`,
+                false,
+                "Re-import app.console.car from https://github.com/silvermoon-work/ipab-apps/releases (e.g. ipab bundle import ./app.console.car) or update console.cid with ipab config set console.cid <CID>.",
+              ),
+        );
+      }
+    } catch (cause) {
+      options.signal?.throwIfAborted();
+      checks.push(
+        check(
+          "system-console",
+          "warning",
+          `Could not verify System Console configuration: ${message(cause)}`,
+          false,
+          "Inspect console.cid and local store settings, or re-import app.console.car from https://github.com/silvermoon-work/ipab-apps/releases.",
+        ),
+      );
+    }
+  } else {
+    checks.push(
+      check(
+        "system-console",
+        "not-checked",
+        "System Console configuration cannot be checked while local state is unavailable.",
+        false,
+        "Resolve local state issues first.",
       ),
     );
   }

@@ -1483,7 +1483,7 @@ export function renderHelp(path = ""): string {
       "  -h, --help             Show help for ipab or a command",
       "  --version              Show CLI version",
       "",
-      "Built-in URIs: builtin://console, builtin://schema/node-app.v1, builtin://schema/project-template.v1",
+      "Built-in URIs: builtin://console (requires console.cid), builtin://schema/node-app.v1, builtin://schema/project-template.v1",
       "Run 'ipab COMMAND --help' for command details.",
       footer,
     ].join("\n");

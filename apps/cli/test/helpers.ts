@@ -189,6 +189,133 @@ export async function app(
   });
 }
 
+export async function consoleFixtureApp(store: IpfsStore): Promise<string> {
+  const source = `
+    async function main() {
+      globalThis.ipab.onShutdownRequest(() => ({
+        accepted: true,
+        finalize: () => {
+          setTimeout(() => process.exit(0), 10);
+        },
+      }));
+      const ch = await globalThis.ipab.openChannel("ipab.mcp");
+      ch.onMessage(async (msg) => {
+        if (!msg || typeof msg !== "object" || msg.id === undefined) return;
+        try {
+          if (msg.method === "initialize") {
+            await ch.send({
+              jsonrpc: "2.0",
+              id: msg.id,
+              result: {
+                protocolVersion: "2025-03-26",
+                capabilities: { tools: {}, resources: {} },
+                serverInfo: { name: "fixture-system-console", version: "1.0.0" },
+              },
+            });
+          } else if (msg.method === "tools/list") {
+            await ch.send({
+              jsonrpc: "2.0",
+              id: msg.id,
+              result: {
+                tools: [
+                  {
+                    name: "console_overview",
+                    description: "Read system console overview",
+                    inputSchema: { type: "object", properties: {} },
+                    _meta: { ui: { resourceUri: "ui://ipab/system-console" } },
+                  },
+                  {
+                    name: "console_storage",
+                    description: "Read system console storage summary",
+                    inputSchema: { type: "object", properties: {} },
+                  },
+                ],
+              },
+            });
+          } else if (msg.method === "resources/list") {
+            await ch.send({
+              jsonrpc: "2.0",
+              id: msg.id,
+              result: {
+                resources: [
+                  {
+                    uri: "ui://ipab/system-console",
+                    name: "IPAB System Console",
+                    mimeType: "text/html;profile=mcp-app",
+                  },
+                ],
+              },
+            });
+          } else if (msg.method === "resources/read") {
+            await ch.send({
+              jsonrpc: "2.0",
+              id: msg.id,
+              result: {
+                contents: [
+                  {
+                    uri: "ui://ipab/system-console",
+                    mimeType: "text/html;profile=mcp-app",
+                    text: "<!doctype html><html><head><title>IPAB System Console</title></head><body><h1>IPAB System Console</h1><p>console_overview</p></body></html>",
+                  },
+                ],
+              },
+            });
+          } else if (msg.method === "tools/call") {
+            const name = msg.params && msg.params.name;
+            if (name === "console_overview") {
+              const data = await globalThis.ipab.systemConsole.query({ kind: "overview" });
+              await ch.send({
+                jsonrpc: "2.0",
+                id: msg.id,
+                result: {
+                  content: [{ type: "text", text: JSON.stringify(data) }],
+                  structuredContent: data,
+                },
+              });
+            } else if (name === "console_storage") {
+              const data = await globalThis.ipab.systemConsole.query({ kind: "storage" });
+              await ch.send({
+                jsonrpc: "2.0",
+                id: msg.id,
+                result: {
+                  content: [{ type: "text", text: JSON.stringify(data) }],
+                  structuredContent: data,
+                },
+              });
+            } else {
+              await ch.send({
+                jsonrpc: "2.0",
+                id: msg.id,
+                result: {
+                  isError: true,
+                  content: [{ type: "text", text: "Unknown tool: " + String(name) }],
+                },
+              });
+            }
+          } else {
+            await ch.send({ jsonrpc: "2.0", id: msg.id, result: {} });
+          }
+        } catch (err) {
+          await ch.send({
+            jsonrpc: "2.0",
+            id: msg.id,
+            result: {
+              isError: true,
+              content: [{ type: "text", text: String(err && err.message || err) }],
+            },
+          });
+        }
+      });
+      setInterval(() => {}, 1000);
+    }
+    main().catch((err) => {
+      console.error(err);
+      process.exit(1);
+    });
+  `;
+  return app(store, source);
+}
+
 export function record(
   id: string,
   cid: string,

@@ -62,12 +62,16 @@ verbatim):
     `--swarm <hub>` for a Hub Swarm member profile)
   - `config get|set|reset`
   - `doctor [--fix [--yes]]`
-  - `daemon start|stop|restart|run|status` (bare `ipab daemon` prints help; open
-    the System Console with `ipab exec builtin://console`)
+  - `daemon start|stop|restart|run|status` (bare `ipab daemon` prints help;
+    after installing `app.console.car` from `silvermoon-work/ipab-apps` and
+    setting `console.cid`, open System Console with
+    `ipab exec builtin://console`)
 
-Built-in URIs use `builtin://<app>` (`builtin://console`) and
-`builtin://schema/<name>` (`builtin://schema/node-app.v1`,
-`builtin://schema/project-template.v1`).
+Built-in URIs use `builtin://console` (resolves to the user-configured
+`console.cid` after installing `app.console.car` from
+`silvermoon-work/ipab-apps`) and `builtin://schema/<name>`
+(`builtin://schema/node-app.v1`, `builtin://schema/project-template.v1`).
+`skills/ipab` is bundled offline inside `@ipab/cli`.
 
 ## Explicit Bundle results
 

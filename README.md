@@ -55,8 +55,10 @@ ipab fs publish notes/welcome ./README.md
 ipab fs ls --recursive
 ipab fs stat notes/welcome
 
-# 打开内置系统控制台（System Console）
-ipab exec builtin://console
+# 如需系统控制台（System Console），从 silvermoon-work/ipab-apps Releases 下载 app.console.car 导入后配置：
+# ipab bundle import ./app.console.car
+# ipab config set console.cid <CID>
+# ipab exec builtin://console
 ```
 
 ### 3. 接入 AI Agent（MCP Server）
@@ -203,8 +205,9 @@ ipab --swarm work profile --name "Alice (Work)"
   `@ipab/app-protocol`；CLI／Daemon 生产只依赖协议，不依赖 SDK 实现。
   新协议候选尚未发布，跨仓 registry 验证须等待首次授权发布；ABI/wire 不变。
 - [`silvermoon-work/ipab-apps`](https://github.com/silvermoon-work/ipab-apps)：官方
-  Apps 与 Agent Skills（经 GitHub Releases 交付 `app.console.car`、
-  `skill.ipab.car` 等，由核心仓 `apps/cli/builtins.lock.json` 锁定校验）。
+  Apps（经 GitHub Releases 独立交付 `app.console.car` 等，用户按需下载导入并通
+  过 `ipab config set console.cid <CID>` 启用 `builtin://console`；`skills/ipab`
+  直接随核心仓离线打包进 `@ipab/cli`）。
 - [`silvermoon-work/ipab-testlab`](https://github.com/silvermoon-work/ipab-testlab)：离线
   Docker Testlab 与跨设备集成验收环境。
 

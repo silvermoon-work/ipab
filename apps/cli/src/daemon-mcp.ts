@@ -650,14 +650,14 @@ export const DAEMON_STATIC_TOOLS: readonly Tool[] = [
   {
     name: "session_exec",
     description:
-      'Run a standalone App Bundle as an active Session with embedded MCP Apps UI (openBrowser defaults to false). Built-in Apps include "builtin://console" for the interactive System Console (runs, sessions, connections, storage, diagnostics).',
+      'Run a standalone App Bundle as an active Session with embedded MCP Apps UI (openBrowser defaults to false). Use "builtin://console" for the interactive System Console once installed from silvermoon-work/ipab-apps and configured via console.cid.',
     inputSchema: {
       type: "object",
       properties: {
         app: {
           type: "string",
           description:
-            'App CID, ipab:// URI, local path, or builtin:// URI (e.g. "builtin://console" for the System Console: runs, sessions, connections, storage, diagnostics).',
+            'App CID, ipab:// URI, local path, or builtin:// URI (e.g. "builtin://console" for the System Console when console.cid is configured).',
         },
         swarm: { type: "string", description: "Optional Swarm alias or URL." },
         argv: {
@@ -1005,7 +1005,7 @@ export const DAEMON_STATIC_TOOLS: readonly Tool[] = [
   {
     name: "daemon_status",
     description:
-      'Read-only Daemon runtime status data (PID, stateDir, active/detached session counts). For the interactive Daemon status panel / System Console (runs, sessions, connections, storage, diagnostics), call session_exec with app "builtin://console" (openBrowser: false).',
+      'Read-only Daemon runtime status data (PID, stateDir, active/detached session counts). When System Console is installed from silvermoon-work/ipab-apps and configured via console.cid, call session_exec with app "builtin://console" (openBrowser: false) for the interactive System Console.',
     inputSchema: {
       type: "object",
       properties: {},

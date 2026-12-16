@@ -257,6 +257,7 @@ describe("doctor command", { tags: ["mock"] }, () => {
       "identity",
       "swarm-registry",
       "ipab-skill",
+      "system-console",
     ]);
     expect(
       report.checks.some((item) => item.id.toLowerCase().includes("kubo")),
@@ -400,6 +401,7 @@ describe("doctor command", { tags: ["mock"] }, () => {
       "identity",
       "swarm-registry",
       "ipab-skill",
+      "system-console",
     ]);
     expect(
       parsed.checks.every(
@@ -554,5 +556,75 @@ describe("doctor command", { tags: ["mock"] }, () => {
     expect(
       raceFail.repairs.some((r) => r.id === "state" && r.status === "failed"),
     ).toBe(true);
+  });
+
+  it("reports system-console warning with install hint when unconfigured, ok when block is present, and warning when block is missing", async () => {
+    const storeConfigPath = join(root, "store-config.json");
+    const blocksDir = join(root, "store-data", "blocks");
+    await mkdir(blocksDir, { recursive: true });
+    await writeFile(
+      storeConfigPath,
+      JSON.stringify({ backend: "local", dataDir: join(root, "store-data") }),
+    );
+    const baseEnv: NodeJS.ProcessEnv = {
+      HOME: home,
+      TASK_CONTENT_CONFIG: storeConfigPath,
+    };
+    ports.prepare(state);
+
+    // 1. Unconfigured console.cid -> non-blocking warning with install hint, ready remains true
+    const unconfigured = await doctorDevice(state, baseEnv, options());
+    expect(unconfigured.ready).toBe(true);
+    const unconfiguredCheck = unconfigured.checks.find(
+      (c) => c.id === "system-console",
+    );
+    expect(unconfiguredCheck).toMatchObject({
+      id: "system-console",
+      capability: "base",
+      required: false,
+      status: "warning",
+      repairable: false,
+    });
+    expect(unconfiguredCheck?.guidance).toContain("ipab-apps/releases");
+    expect(unconfiguredCheck?.guidance).toContain("console.cid");
+
+    // 2. Configured console.cid with missing root block -> non-blocking warning with re-import hint
+    const consoleCid =
+      "bafybeigw4cqy237dk2fk4ke2v3kaywvbr2vd7c7vc564ynrgskkvu2xoui";
+    const missingBlock = await doctorDevice(
+      state,
+      { ...baseEnv, IPAB_CONSOLE_CID: consoleCid },
+      options(),
+    );
+    expect(missingBlock.ready).toBe(true);
+    const missingCheck = missingBlock.checks.find(
+      (c) => c.id === "system-console",
+    );
+    expect(missingCheck).toMatchObject({
+      id: "system-console",
+      capability: "base",
+      required: false,
+      status: "warning",
+      repairable: false,
+    });
+    expect(missingCheck?.message).toContain(consoleCid);
+    expect(missingCheck?.guidance).toContain("app.console.car");
+
+    // 3. Configured console.cid with root block present in local store -> ok
+    await writeFile(join(blocksDir, consoleCid), new Uint8Array([1, 2, 3]));
+    const presentBlock = await doctorDevice(
+      state,
+      { ...baseEnv, IPAB_CONSOLE_CID: consoleCid },
+      options(),
+    );
+    expect(presentBlock.ready).toBe(true);
+    expect(
+      presentBlock.checks.find((c) => c.id === "system-console"),
+    ).toMatchObject({
+      id: "system-console",
+      capability: "base",
+      required: false,
+      status: "ok",
+    });
   });
 });

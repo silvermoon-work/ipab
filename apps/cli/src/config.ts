@@ -6,6 +6,7 @@ import type { StoreConfiguration } from "@ipab/ipfs-store";
 import { HostError, object, syntax } from "./host-error.js";
 
 export type ConfigKey =
+  | "console.cid"
   | "daemon.uiPort"
   | "swarm.default"
   | "swarm.listen"
@@ -49,6 +50,7 @@ export function isReservedLocalHost(value: string): boolean {
 }
 
 export const defaults: Record<ConfigKey, ConfigValue> = {
+  "console.cid": null,
   "daemon.uiPort": 0,
   "swarm.default": LOCAL_SWARM_URL,
   "swarm.listen": "lan",
@@ -63,6 +65,7 @@ export const defaults: Record<ConfigKey, ConfigValue> = {
   "bundle.outputDir": "dist",
 };
 const environments: Partial<Record<ConfigKey, string>> = {
+  "console.cid": "IPAB_CONSOLE_CID",
   "daemon.uiPort": "IPAB_DAEMON_UI_PORT",
   "swarm.listen": "IPAB_SWARM_LISTEN",
   "swarm.pivot": "IPAB_SWARM_PIVOT",
@@ -167,6 +170,25 @@ export function parseValue(
     )
       value = Number(value);
     if (key === "store.gateway" && value === "default") return null;
+    if (
+      key === "console.cid" &&
+      typeof value === "string" &&
+      (value === "default" || value.trim() === "")
+    )
+      return null;
+  }
+  if (key === "console.cid") {
+    if (value === null) return null;
+    if (typeof value === "string") {
+      const trimmed = value.trim();
+      if (!trimmed) return null;
+      try {
+        return CID.parse(trimmed).toV1().toString();
+      } catch {
+        syntax("console.cid requires a valid CID or default.");
+      }
+    }
+    syntax("console.cid requires a valid CID or default.");
   }
   if (key === "daemon.uiPort") {
     if (

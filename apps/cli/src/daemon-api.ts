@@ -4592,7 +4592,7 @@ export class DaemonService {
       if (s.runId) seenRunIds.add(s.runId);
       combined.push({
         ...s,
-        archived: false,
+        archived: s.status === "finished",
         ...(run
           ? {
               startedAt: run.startedAt,
@@ -9637,14 +9637,51 @@ export class DaemonService {
           body,
           noopDiagnostic,
         )) as Record<string, unknown>;
+        const rawEntries = Array.isArray(result.entries)
+          ? (result.entries as Array<Record<string, unknown>>)
+          : [];
+        const store = rawEntries.some((entry) => entry.kind === "unknown")
+          ? await this.getStore()
+          : undefined;
+        const entries = await Promise.all(
+          rawEntries.map(async (record) => {
+            if (record.kind === "directory") {
+              return { ...record, kind: "dir" };
+            }
+            if (
+              record.kind === "unknown" &&
+              store &&
+              typeof record.cid === "string"
+            ) {
+              try {
+                const parsedCid = CID.parse(record.cid);
+                const bytes = await store.block.get(parsedCid.toString());
+                const meta = inspectBlockMetadata(parsedCid, bytes);
+                return {
+                  ...record,
+                  kind: meta.kind === "directory" ? "dir" : meta.kind,
+                };
+              } catch {
+                return record;
+              }
+            }
+            return record;
+          }),
+        );
+        const resolvedPath =
+          typeof result.path === "string" && result.path.length > 0
+            ? result.path
+            : path && path.length > 0
+              ? path
+              : "/";
         return {
           swarm: result.swarm ?? null,
           rootCid: result.rootCid ?? null,
-          path: result.path ?? path ?? "/",
+          path: resolvedPath,
           recursive: Boolean(result.recursive),
           all: Boolean(result.all),
           truncated: Boolean(result.truncated),
-          entries: Array.isArray(result.entries) ? result.entries : [],
+          entries,
         };
       },
 
@@ -9894,6 +9931,22 @@ export class DaemonService {
       },
 
       fsSet: async ({ target, cid, expectCid }) => {
+        if (!tryParseCid(cid)) {
+          throw new SessionRegistryError(
+            "VALIDATION_ERROR",
+            'Parameter "cid" must be a valid CID.',
+            { field: "cid" },
+            2,
+          );
+        }
+        if (expectCid !== undefined && !tryParseCid(expectCid)) {
+          throw new SessionRegistryError(
+            "VALIDATION_ERROR",
+            'Parameter "expectCid" must be a valid CID.',
+            { field: "expectCid" },
+            2,
+          );
+        }
         const parsed = await this.parseTargetUriOrPath(
           target,
           undefined,
@@ -9921,6 +9974,14 @@ export class DaemonService {
       },
 
       fsRm: async ({ target, expectCid }) => {
+        if (expectCid !== undefined && !tryParseCid(expectCid)) {
+          throw new SessionRegistryError(
+            "VALIDATION_ERROR",
+            'Parameter "expectCid" must be a valid CID.',
+            { field: "expectCid" },
+            2,
+          );
+        }
         const parsed = await this.parseTargetUriOrPath(
           target,
           undefined,
@@ -10104,9 +10165,13 @@ export class DaemonService {
           },
           noopDiagnostic,
         )) as Record<string, unknown>;
+        const profile =
+          updated.profile && typeof updated.profile === "object"
+            ? (updated.profile as Record<string, unknown>)
+            : updated;
         return {
-          identityId: updated.publicKey ?? updated.account ?? "",
-          displayName: updated.name ?? displayName ?? "",
+          identityId: profile.publicKey ?? profile.account ?? profile.id ?? "",
+          displayName: profile.name ?? displayName ?? "",
           updated: true,
         };
       },
@@ -10283,10 +10348,17 @@ export class DaemonService {
         const url = await this.resolveMcpSwarmUrl(swarm);
         return this.withSwarmContext(async (ctx) => {
           let resolvedCid: string;
-          try {
-            CID.parse(template);
+          if (tryParseCid(template)) {
             resolvedCid = template;
-          } catch {
+          } else if (parseNameReference(template)) {
+            const resolved = await resolveReference(
+              ctx,
+              template,
+              url,
+              (localRef) => this.state.resolve(localRef),
+            );
+            resolvedCid = resolved.cid;
+          } else {
             resolvedCid = await resolveTemplateSelector(ctx, template, url);
           }
           const inspected = await inspectTemplate(ctx.store, resolvedCid);
@@ -10429,25 +10501,43 @@ export class DaemonService {
         return this.withSwarmContext(async (ctx) => {
           let cid: string;
           let skillName = skill;
-          try {
-            CID.parse(skill);
+          if (tryParseCid(skill)) {
             cid = skill;
-          } catch {
+          } else if (parseNameReference(skill)) {
+            const resolved = await resolveReference(
+              ctx,
+              skill,
+              url,
+              (localRef) => this.state.resolve(localRef),
+            );
+            cid = resolved.cid;
+          } else {
             const owner = `mcp-skill-get:${randomUUID()}`;
             try {
-              const list = await swarmSkills(ctx, url, [skill], owner);
-              const found = list.find((s) => s.name === skill);
+              const list = await swarmSkills(ctx, url, [], owner);
+              const found = list.find(
+                (s) => s.name === skill || s.identity === skill,
+              );
               if (found) {
                 cid = found.cid;
-                skillName = found.name;
+                skillName = found.identity || found.name;
               } else {
-                const resolved = await resolveReference(
-                  ctx,
-                  skill,
-                  url,
-                  (localRef) => this.state.resolve(localRef),
+                const typed = await swarmTypeSkills(ctx, url);
+                const foundTyped = typed.find(
+                  (t) => t.name === skill || t.schemaCid === skill,
                 );
-                cid = resolved.cid;
+                if (foundTyped) {
+                  cid = foundTyped.cid;
+                  skillName = foundTyped.name;
+                } else {
+                  const resolved = await resolveReference(
+                    ctx,
+                    skill,
+                    url,
+                    (localRef) => this.state.resolve(localRef),
+                  );
+                  cid = resolved.cid;
+                }
               }
             } finally {
               await ctx.store.retain(owner, []).catch(() => {});

@@ -39,11 +39,12 @@ import { visibleOutputCid } from "./space-path.js";
 export const MAX_MCP_BODY_BYTES = 16 * 1024 * 1024;
 
 export const DAEMON_MCP_INSTRUCTIONS = [
-  "IPAB MCP Server manages Swarms, content-addressed Bundles, and active App Sessions with embedded MCP Apps UI.",
+  "IPAB MCP Server manages Swarms, content-addressed Bundles, Templates, Skills, and active App Sessions with embedded MCP Apps UI.",
   "UI rendering rule: calling session_open or session_exec already renders the embedded MCP Apps UI panel in the host. Do NOT call session_view immediately after session_open or session_exec, or the host will render duplicate UI cards for the same session.",
   "Use session_view only later to re-attach an existing session's UI (for example after the user closed the panel or returned in a later turn) or to switch to a specific ui:// viewUri.",
   "Prefer the default embedded MCP Apps UI (openBrowser: false) unless the user explicitly asks to open an external browser.",
   "Interact with an active session's domain tools via session_call (inspect schemas with session_inspect if needed), and close gracefully via session_close.",
+  "File system & CAS rule: use fs_stat.cid (the bound path target CID) as expectCid in fs_set/fs_rm; fs_get unwraps published Artifacts to their inner Content Bundle CID. fs_search searches Swarm paths and Bundle manifest metadata (title/description), not full-text file bodies.",
 ].join("\n");
 
 export interface DaemonMcpBackend {
@@ -305,7 +306,8 @@ export const DAEMON_STATIC_TOOLS: readonly Tool[] = [
       properties: {
         swarm: {
           type: "string",
-          description: 'Swarm alias or URL (defaults to "local" when omitted).',
+          description:
+            "Swarm alias or URL (defaults to current default Swarm).",
         },
       },
       additionalProperties: false,
@@ -456,7 +458,7 @@ export const DAEMON_STATIC_TOOLS: readonly Tool[] = [
   {
     name: "fs_stat",
     description:
-      "Read metadata and current bound CID for a Swarm path, ipab:// URI, or ipfs://<CID>[/<subpath>] URI (supports ordinary files, directories, raw/cbor blocks, and Bundles).",
+      "Read metadata and current bound target CID for a Swarm path, ipab:// URI, or ipfs://<CID>[/<subpath>] URI (supports ordinary files, directories, raw/cbor blocks, and Bundles). Use fs_stat.cid as expectCid for fs_set and fs_rm optimistic locking.",
     inputSchema: {
       type: "object",
       properties: {
@@ -509,7 +511,7 @@ export const DAEMON_STATIC_TOOLS: readonly Tool[] = [
   {
     name: "fs_get",
     description:
-      "Inspect a Bundle's structure and manifest or read a file inside a Bundle by target URI, CID, or builtin:// URI. For ordinary non-Bundle UnixFS files or raw blocks, use fs_cat instead.",
+      "Inspect a Bundle's structure and manifest or read a file inside a Bundle by target URI, CID, or builtin:// URI. Note: fs_get unwraps published Artifacts to their inner Content Bundle CID (use fs_stat.cid, not fs_get.cid, for expectCid CAS checks). For ordinary non-Bundle UnixFS files or raw blocks, use fs_cat instead.",
     inputSchema: {
       type: "object",
       properties: {
@@ -536,7 +538,7 @@ export const DAEMON_STATIC_TOOLS: readonly Tool[] = [
   {
     name: "fs_set",
     description:
-      "Bind a CID to a Swarm path (supports optimistic locking via expectCid).",
+      "Bind a CID to a Swarm path (supports optimistic locking via expectCid; pass fs_stat.cid as expectCid).",
     inputSchema: {
       type: "object",
       properties: {
@@ -547,7 +549,8 @@ export const DAEMON_STATIC_TOOLS: readonly Tool[] = [
         cid: { type: "string", description: "Content CID to bind." },
         expectCid: {
           type: "string",
-          description: "Optional expected current CID for CAS check.",
+          description:
+            "Optional expected current bound target CID from fs_stat.cid for CAS check.",
         },
       },
       required: ["target", "cid"],
@@ -556,7 +559,8 @@ export const DAEMON_STATIC_TOOLS: readonly Tool[] = [
   },
   {
     name: "fs_rm",
-    description: "Remove a path binding from a Swarm namespace.",
+    description:
+      "Remove a path binding from a Swarm namespace (supports optimistic locking via expectCid; pass fs_stat.cid as expectCid).",
     inputSchema: {
       type: "object",
       properties: {
@@ -566,7 +570,8 @@ export const DAEMON_STATIC_TOOLS: readonly Tool[] = [
         },
         expectCid: {
           type: "string",
-          description: "Optional expected current CID for CAS check.",
+          description:
+            "Optional expected current bound target CID from fs_stat.cid for CAS check.",
         },
       },
       required: ["target"],
@@ -575,7 +580,8 @@ export const DAEMON_STATIC_TOOLS: readonly Tool[] = [
   },
   {
     name: "fs_search",
-    description: "Search names, metadata, and content within a Swarm.",
+    description:
+      "Search Swarm paths and Bundle manifest metadata (title and description) within a Swarm. Does not perform full-text search over file body contents.",
     inputSchema: {
       type: "object",
       properties: {
@@ -860,11 +866,6 @@ export const DAEMON_STATIC_TOOLS: readonly Tool[] = [
       type: "object",
       properties: {
         sessionId: { type: "string", description: "Session ID to close." },
-        save: {
-          type: "boolean",
-          description:
-            "Optional legacy flag; session_close gracefully closes and submits the last confirmed Checkpoint CID.",
-        },
         publishTarget: {
           type: "string",
           description: "Optional Swarm target URI to publish saved output CID.",
@@ -1106,7 +1107,8 @@ export const DAEMON_STATIC_TOOLS: readonly Tool[] = [
       properties: {
         template: {
           type: "string",
-          description: "Template name, CID, or ipab:// URI.",
+          description:
+            "Template name (short name or full Swarm path from template_list), CID, or ipab:// URI.",
         },
         swarm: { type: "string", description: "Swarm alias or URL." },
       },
@@ -1164,7 +1166,8 @@ export const DAEMON_STATIC_TOOLS: readonly Tool[] = [
       properties: {
         skill: {
           type: "string",
-          description: "Skill name, CID, or ipab:// URI.",
+          description:
+            "Skill name (short name or full Swarm path from skill_list), CID, or ipab:// URI.",
         },
         swarm: { type: "string", description: "Swarm alias or URL." },
       },
@@ -1380,7 +1383,7 @@ function normalizeErrorCode(cause: unknown): {
     }
     return {
       code,
-      message: cause.message,
+      message: cause.message.replace(/\s*Run ipab --help\.$/u, ""),
       ...(cause.details !== undefined ? { details: cause.details } : {}),
     };
   }
@@ -1693,8 +1696,12 @@ export class DaemonMcpServer {
           data.swarm !== null && data.swarm !== undefined
             ? `in ${displayVal(data.swarm)}`
             : `under ipfs://${displayVal(data.rootCid)}`;
+        const displayPath =
+          typeof data.path === "string" && data.path.length > 0
+            ? data.path
+            : "/";
         return okResult(
-          `Listed ${entries.length} entry(ies) at ${displayVal(data.path, "/")} ${scopeLabel}.`,
+          `Listed ${entries.length} entry(ies) at ${displayPath} ${scopeLabel}.`,
           data,
         );
       }

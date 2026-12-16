@@ -2641,7 +2641,13 @@ export async function resolveTemplateSelector(
   selector: string,
   configUrl: string,
 ): Promise<string> {
-  formalName(selector);
+  const normalizedSelector = formalName(selector);
+  const resolveTemplateName = (templatePath: string) => {
+    const prefix = `${templatePath}/`;
+    return normalizedSelector.startsWith(prefix)
+      ? normalizedSelector
+      : formalName(`${prefix}${normalizedSelector}`);
+  };
   let cachedHeader: SwarmHeader | undefined;
   let cachedName: string | undefined;
   let cachedTarget: CID | undefined;
@@ -2652,7 +2658,7 @@ export async function resolveTemplateSelector(
       if (!hasMeta(current.snapshot)) return true;
       await current.ensureLocalSource();
       const meta = await swarmMeta(context, current.header);
-      const name = formalName(`${meta.templatePath}/${selector}`);
+      const name = resolveTemplateName(meta.templatePath);
       const target = await resolveSnapshotName(
         context.store,
         current.snapshot,
@@ -2671,7 +2677,7 @@ export async function resolveTemplateSelector(
     target = cachedTarget;
   } else {
     const meta = await swarmMeta(context, ctx.header);
-    name = formalName(`${meta.templatePath}/${selector}`);
+    name = resolveTemplateName(meta.templatePath);
     target = await resolveSnapshotName(context.store, ctx.snapshot, name);
   }
   if (target) return artifactValue(context.store, target.toString());

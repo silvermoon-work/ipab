@@ -533,15 +533,48 @@ describe("TC-06: fs_ls, fs_stat and fs_get reads", { tags: ["unit"] }, () => {
     });
     const client = await harness.connectClient({ name: "tc06" });
 
+    const rootLs = await client.callTool({
+      name: "fs_ls",
+      arguments: { swarm: LOCAL, path: "/" },
+    });
+    expect(rootLs.isError, textOf(rootLs)).toBeFalsy();
+    expect(textOf(rootLs)).toContain("at / in");
+    expect(textOf(rootLs)).not.toContain("at  in");
+    const rootEntries = (
+      rootLs.structuredContent as {
+        path?: string;
+        entries?: Array<{ name?: string; kind?: string }>;
+      }
+    ).entries;
+    expect(rootEntries?.find((entry) => entry.name === "notes")?.kind).toBe(
+      "dir",
+    );
+
     const ls = await client.callTool({
       name: "fs_ls",
       arguments: { swarm: LOCAL, path: "/notes" },
     });
     expect(ls.isError, textOf(ls)).toBeFalsy();
     const entries = (
-      ls.structuredContent as { entries?: Array<{ name?: string }> }
+      ls.structuredContent as {
+        entries?: Array<{ name?: string; kind?: string }>;
+      }
     ).entries;
     expect(entries?.some((entry) => entry.name === "hello")).toBe(true);
+
+    const recLs = await client.callTool({
+      name: "fs_ls",
+      arguments: { swarm: LOCAL, path: "/", recursive: true },
+    });
+    expect(recLs.isError, textOf(recLs)).toBeFalsy();
+    const recEntries = (
+      recLs.structuredContent as {
+        entries?: Array<{ path?: string; kind?: string }>;
+      }
+    ).entries;
+    expect(recEntries?.find((entry) => entry.path === "notes")?.kind).toBe(
+      "dir",
+    );
 
     const stat = await client.callTool({
       name: "fs_stat",
@@ -647,6 +680,44 @@ describe(
       });
       const goneBody = gone.structuredContent as { exists?: boolean };
       expect(goneBody.exists === false || gone.isError).toBe(true);
+
+      // Invalid cid / expectCid name the offending parameter and do not leak CLI help text.
+      const badCid = await client.callTool({
+        name: "fs_set",
+        arguments: {
+          target: `ipab://local/notes/locked`,
+          cid: "not-a-cid",
+        },
+      });
+      expect(badCid.isError).toBe(true);
+      expect(textOf(badCid)).toContain("VALIDATION_ERROR");
+      expect(textOf(badCid)).toContain('"cid"');
+      expect(textOf(badCid)).not.toContain("ipab --help");
+
+      const badExpectSet = await client.callTool({
+        name: "fs_set",
+        arguments: {
+          target: `ipab://local/notes/locked`,
+          cid: first.root,
+          expectCid: "bad-expect",
+        },
+      });
+      expect(badExpectSet.isError).toBe(true);
+      expect(textOf(badExpectSet)).toContain("VALIDATION_ERROR");
+      expect(textOf(badExpectSet)).toContain('"expectCid"');
+      expect(textOf(badExpectSet)).not.toContain("ipab --help");
+
+      const badExpectRm = await client.callTool({
+        name: "fs_rm",
+        arguments: {
+          target: `ipab://local/notes/locked`,
+          expectCid: "bad-expect",
+        },
+      });
+      expect(badExpectRm.isError).toBe(true);
+      expect(textOf(badExpectRm)).toContain("VALIDATION_ERROR");
+      expect(textOf(badExpectRm)).toContain('"expectCid"');
+      expect(textOf(badExpectRm)).not.toContain("ipab --help");
     });
   },
 );
@@ -719,15 +790,26 @@ describe("TC-09: profile_get and profile_update", { tags: ["unit"] }, () => {
       arguments: {},
     });
     expect(before.isError, textOf(before)).toBeFalsy();
-    expect(
-      (before.structuredContent as { identityId?: string }).identityId,
-    ).toBeTruthy();
+    const expectedIdentityId = (
+      before.structuredContent as { identityId?: string }
+    ).identityId;
+    expect(expectedIdentityId).toBeTruthy();
 
     const updated = await client.callTool({
       name: "profile_update",
       arguments: { displayName: "Daemon Tester", bio: "integration fixture" },
     });
     expect(updated.isError, textOf(updated)).toBeFalsy();
+    const updatedBody = updated.structuredContent as {
+      identityId?: string;
+      displayName?: string;
+      updated?: boolean;
+    };
+    expect(updatedBody.identityId).toBe(expectedIdentityId);
+    expect(updatedBody.displayName).toBe("Daemon Tester");
+    expect(textOf(updated)).toContain(
+      `Updated profile for ${expectedIdentityId}.`,
+    );
 
     const after = await client.callTool({
       name: "profile_get",
@@ -882,17 +964,39 @@ describe(
         arguments: { swarm: LOCAL },
       });
       expect(list.isError, textOf(list)).toBeFalsy();
-      expect(
-        Array.isArray(
-          (list.structuredContent as { templates?: unknown }).templates,
-        ),
-      ).toBe(true);
+      const templates = (
+        list.structuredContent as { templates?: Array<{ name?: string }> }
+      ).templates;
+      expect(Array.isArray(templates)).toBe(true);
+      const listedName = templates![0]!.name!;
+      expect(listedName).toContain("fixture-template");
 
+      // Inspect by short name
       const inspect = await client.callTool({
         name: "template_inspect",
         arguments: { template: "fixture-template", swarm: LOCAL },
       });
       expect(inspect.isError, textOf(inspect)).toBeFalsy();
+
+      // Inspect by full Swarm path returned directly by template_list (MCP-001)
+      const inspectByFullPath = await client.callTool({
+        name: "template_inspect",
+        arguments: { template: listedName, swarm: LOCAL },
+      });
+      expect(inspectByFullPath.isError, textOf(inspectByFullPath)).toBeFalsy();
+      expect(
+        (inspectByFullPath.structuredContent as { cid?: string }).cid,
+      ).toBe((inspect.structuredContent as { cid?: string }).cid);
+
+      // Inspect by ipab:// URI
+      const inspectByUri = await client.callTool({
+        name: "template_inspect",
+        arguments: { template: `ipab://local/${listedName}`, swarm: LOCAL },
+      });
+      expect(inspectByUri.isError, textOf(inspectByUri)).toBeFalsy();
+      expect((inspectByUri.structuredContent as { cid?: string }).cid).toBe(
+        (inspect.structuredContent as { cid?: string }).cid,
+      );
     });
 
     it("maintains template registrations via template_set", async () => {
@@ -957,6 +1061,33 @@ describe(
       });
       expect(read.isError, textOf(read)).toBeFalsy();
       expect(JSON.stringify(read.structuredContent)).toContain("fixture-skill");
+
+      // Read by short skill name and full Swarm path from skill_list (MCP-002).
+      const readByShortName = await client.callTool({
+        name: "skill_get",
+        arguments: { skill: "fixture-skill", swarm: LOCAL },
+      });
+      expect(readByShortName.isError, textOf(readByShortName)).toBeFalsy();
+      expect((readByShortName.structuredContent as { cid?: string }).cid).toBe(
+        cid,
+      );
+
+      const fullSkillPath = skills![0]!.name!;
+      const readByFullPath = await client.callTool({
+        name: "skill_get",
+        arguments: { skill: fullSkillPath, swarm: LOCAL },
+      });
+      expect(readByFullPath.isError, textOf(readByFullPath)).toBeFalsy();
+      expect((readByFullPath.structuredContent as { cid?: string }).cid).toBe(
+        cid,
+      );
+
+      const readByUri = await client.callTool({
+        name: "skill_get",
+        arguments: { skill: `ipab://local/${fullSkillPath}`, swarm: LOCAL },
+      });
+      expect(readByUri.isError, textOf(readByUri)).toBeFalsy();
+      expect((readByUri.structuredContent as { cid?: string }).cid).toBe(cid);
 
       const set = await client.callTool({
         name: "skill_set",
@@ -1220,6 +1351,52 @@ describe(
           "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi",
       });
       spy.mockRestore();
+
+      // Verify MCP tool schema & description polish contracts (MCP-003, MCP-004).
+      const listedTools = await client.listTools();
+      const byName = new Map(listedTools.tools.map((t) => [t.name, t]));
+      const closeProps = (
+        byName.get("session_close")?.inputSchema as
+          { properties?: Record<string, unknown> } | undefined
+      )?.properties;
+      expect(closeProps).toBeDefined();
+      expect(Object.hasOwn(closeProps!, "save")).toBe(false);
+      expect(byName.get("fs_search")?.description).toContain(
+        "Bundle manifest metadata",
+      );
+      expect(byName.get("fs_stat")?.description).toContain("expectCid");
+      expect(byName.get("fs_get")?.description).toContain("fs_stat.cid");
+      expect(
+        (
+          byName.get("swarm_sync")?.inputSchema as
+            { properties?: { swarm?: { description?: string } } } | undefined
+        )?.properties?.swarm?.description,
+      ).toContain("defaults to current default Swarm");
+
+      // Closed/finished session reports archived: true when includeArchived: true.
+      await client.callTool({
+        name: "session_close",
+        arguments: { sessionId },
+      });
+      const archivedList = await client.callTool({
+        name: "session_list",
+        arguments: { includeArchived: true },
+      });
+      expect(archivedList.isError, textOf(archivedList)).toBeFalsy();
+      const archivedSessions = (
+        archivedList.structuredContent as {
+          sessions?: Array<{
+            sessionId?: string;
+            status?: string;
+            archived?: boolean;
+          }>;
+        }
+      ).sessions;
+      const closedEntry = archivedSessions?.find(
+        (s) => s.sessionId === sessionId,
+      );
+      expect(closedEntry?.status).toBe("finished");
+      expect(closedEntry?.archived).toBe(true);
     });
   },
 );

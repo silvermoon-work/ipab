@@ -15,7 +15,9 @@ CLI 采用四层 OS 心智模型，共 15 个顶层入口，所有命令组均�
 
 内置引用统一使用 `builtin://` URI：
 
-- 内置 App：`builtin://console`（系统控制台）、`builtin://swarm-explorer`（Swarm 浏览器）
+- 系统控制台引用：`builtin://console`（独立应用，不再随 CLI 打包；先安装
+  `app.console.car` 并配置 `ipab config set console.cid <CID>` 或
+  `IPAB_CONSOLE_CID` 后可用）
 - 内置 Schema：`builtin://schema/node-app.v1`、`builtin://schema/project-template.v1`
 
 ## 全局选项与参数位置规则
@@ -26,6 +28,11 @@ CLI 采用四层 OS 心智模型，共 15 个顶层入口，所有命令组均�
 - **前后置自由**：除 `exec`
   外，所有命令均支持将全局选项放在命令之前或命令之后（也可混合放置）。例如
   `ipab --swarm work fs ls` 与 `ipab fs ls --swarm work --json` 等价。
+- **`--state-dir`
+  路径要求**：必须使用当前用户独占的普通目录（不能包含符号链接；Windows 下不要手动预先
+  `mkdir`
+  新目录以免继承父目录宽泛 ACL，直接交给 IPAB 首次运行时自动创建）。若 Daemon 启动失败，优先查看
+  `<state-dir>/swarm-daemon/daemon.log`。
 - **`exec` 例外**：`ipab exec` 在遇到第一个位置参数 `APP`
   后立即停止解析 IPAB 选项，并将后续所有参数（包括
   `--json`、`--swarm`、`--help`）原样透传给 App；IPAB 自身选项必须放在 `APP`
@@ -59,15 +66,21 @@ ipab fs search hello --json
 ipab fs search hello --all
 ```
 
-`doctor` 只读检查本机状态、HOME 身份、Swarm 登记与随包 IPAB
-Skill（完全零 Kubo）；
+`doctor` 只读检查本机状态、HOME 身份、Swarm 登记、随包 IPAB Skill 与可选的
+`system-console`（`console.cid`
+配置与本地块可用性，完全零 Kubo；只要任一检查项处于 `missing` / `invalid` 导致
+`ready: false` 时返回退出码 `1`，含非必填的 `ipab-skill`
+检测到非 IPAB 托管的本地冲突）；
 `doctor --fix --yes`
 经授权补齐缺失的本机状态或身份组件，并全局安装或更新随包 IPAB
 Skill（无需先加入 Swarm，不覆盖自定义内容或 Swarm 管理的 Skill）。
 
 `fs search QUERY`
 要求必填关键字（1..256 字符），默认检索当前 Swarm（未保存默认时为
-`local`；匹配路径及 Bundle `title`/`description`，非正文全文搜索）；`--all`
+`local`；匹配路径及直接挂载 Bundle 的
+`title`/`description`，非正文全文搜索——注意经 `fs publish`
+包装的 Artifact 路径索引的是路径与外层 Artifact 元数据，不索引内层 Content
+Bundle 的 `title`/`description`）；`--all`
 检索所有
 已登记 Swarm，不能与 `--swarm` 或 `--current` 同用。支持 `--prefix PATH`、
 `--kind all|bundle|dir|file`、`--schema CID`（支持 `builtin://schema/<name>`）、
@@ -145,7 +158,12 @@ ipab fs cat ipfs://<CID> --raw > output.bin
 
 `fs ls` / `fs stat` / `fs cat` 支持 Swarm 路径、`ipab://<swarm>/<path>` URI 以及
 不可变内容直读 `ipfs://<CID>[/<subpath>]`（直接按 CID 读取时须带 `ipfs://`
-前缀）。
+前缀）。**注意：`fs ls` / `fs stat` / `fs cat`
+直接读取原始 UnixFS 树，不会自动解包经 `fs publish` 包装的 Artifact。**若要直接
+`fs cat` 读取已发布 Artifact 内部的文件（如 `note.md`），先从
+`fs publish --json`（`contentCid`）、`fs get --json`（`cid`）或
+`bundle inspect --json` 获取内容 CID，再执行
+`ipab fs cat ipfs://<CONTENT_CID>/note.md`（或用 `fs get` 自动解包导出到本地）。
 `fs cat` 将文件内容或原始 IPLD 块字节流式输出到 stdout：支持 `--offset N`、
 `--bytes N`（1..67108864）、`--raw`（允许在 TTY 输出二进制内容及读取 `dag-cbor`
 等非
@@ -188,6 +206,16 @@ type: .bundle-type.yaml
 ```yaml
 # .bundle-type.yaml
 contentType: text/markdown
+# 可选：内联 JSON Schema，对 Markdown frontmatter 做结构校验
+schema:
+  type: object
+  required: [status, author]
+  properties:
+    status:
+      type: string
+      enum: [draft, final]
+    author:
+      type: string
 ```
 
 创建 `note.md` 后构建；`bundle build` 默认在源目录下写出 `dist/bundle.car`（可用
@@ -197,11 +225,13 @@ contentType: text/markdown
 ```sh
 ipab bundle build ./note --json
 ipab fs publish notes/hello CONTENT_CID --swarm work
+ipab fs publish notes/hello ./note --swarm work
 ipab fs publish notes/hello NEXT_CONTENT_CID --expect OLD_TARGET_CID --swarm work
 ```
 
 `fs publish NAME SOURCE` 为有效 Content
-Bundle（含 App 与 Meta）建立 Artifact 版本；
+Bundle（含 App 与 Meta）建立 Artifact 版本；`SOURCE`
+支持已导入的内容 CID、本地 Bundle 目录、`.car` 文件或 `ipab://` URI；
 名称须未占用，迭代须提供准确旧目标 CID（同名或 CAS 冲突退出码
 `3`，冲突后须重新获取
 当前版本处理差异，不直接覆盖）。注意 JSON 字段区分：`ipab fs get --json` 返回
@@ -232,8 +262,7 @@ ipab fs rm notes/raw --expect RAW_CID
 ```sh
 ipab open ipab://work/notes/hello
 ipab open ./note --no-open --wait
-ipab open CONTENT_CID --app builtin://swarm-explorer --swarm work
-ipab exec builtin://console
+ipab exec --no-open builtin://console
 ipab exec --no-open --wait ./dist/app.car --help
 ipab exec ipab://work/apps/reader CONTENT_CID
 
@@ -243,13 +272,15 @@ ipab session list --all --limit 20
 ipab session show <session-id> --json
 ipab session note <session-id>
 ipab session note <session-id> "排查结论：已确认输出可交接"
+ipab session note <session-id> "更新结论：已验证通过" --expect-version 1
 ipab session note <session-id> --clear --expect-version 2
 ipab session note <session-id> --history --limit 20 --order desc
-ipab session view <session-id>
+ipab session view <session-id> --no-open --json
 ipab session call <session-id> list_items --args '{"limit":10}'
-ipab session close <session-id> --save
-ipab session close <session-id> --publish ipab://local/docs/updated
+ipab session call <session-id> save
+ipab session close <session-id>
 ipab session kill <session-id>
+ipab session rm <session-id>
 ipab session rm <session-id> --delete-output --yes
 ```
 
@@ -275,19 +306,22 @@ ipab session rm <session-id> --delete-output --yes
     `note`、`noteUpdatedAt` 与 `noteVersion`；
   - `session note SESSION_ID [NOTE_TEXT] [--clear] [--expect-version N]` 与
     `session note SESSION_ID --history [--limit N] [--order asc|desc] [--before-seq SEQ | --after-seq SEQ]`
-    读取、更新、清空或查看便签变更历史；只要 Session /
+    读取、更新、清空或查看便签变更历史（新会话初始 `noteVersion` 为
+    `0`）；只要 Session /
     Run 记录仍被保留（含已结束历史记录）即可随时维护，采用乐观锁（`expectedNoteVersion`
     / `409 NOTE_VERSION_CONFLICT`），数据原子持久化在本地
     `state.sqlite`，且绝不影响运行状态、结束时间、闲置计时或关闭保护；
-  - `session view` 重新打开或获取会话 UI URL；
+  - `session view` 重新打开或获取会话 UI URL（默认 `--open`
+    会弹出浏览器，无头环境或仅取 URL 时务必传 `--no-open --json`）；
   - `session call` 调用活跃会话暴露的领域工具（`--args JSON` 或
-    `--args-file PATH`）；
-  - `session close` 优雅关闭会话（可编辑会话显式传 `--save`、`--discard` 或
-    `--publish TARGET`）；
+    `--args-file PATH`）；需要保存可编辑会话的确认产出时，先调用 App 暴露的
+    `save` 工具（`ipab session call <session-id> save`）；
+  - `session close` 发起协商优雅关闭（不接受
+    `--save`/`--discard`/`--publish`；未确认草稿不会泄漏为最终 `outputCid`）；
   - `session kill` 跨平台强杀卡死进程树（不保存，归因为 `interrupted`）；
-  - `session rm` 清理已结束/中断/崩溃记录（同步清理关联便签与历史），传入
-    `--delete-output`
-    连带卸载输出挂载（非 TTY 需 `--yes`）。
+  - `session rm` 清理已结束/中断/崩溃记录（同步清理关联便签与历史；普通清理无需
+    `--yes`，仅在传入 `--delete-output` 连带卸载输出挂载且处于非 TTY 时需要
+    `--yes`）。
 - `ipab mcp` 启动 stdio → Daemon Streamable HTTP MCP 代理；Daemon HTTP 额外提供
   `GET/PUT /v1/sessions/:id/note` 与
   `GET /v1/sessions/:id/note/history`，MCP 静态暴露
@@ -364,7 +398,8 @@ ipab skill sync ipab --replace --yes
 `--agent`
 默认安装到 `universal`（`~/.agents/skills`）；非交互须
 `--yes`（仅跳过确认，绝不隐含覆写），
-覆写已有文件或本地修改须显式传 `--replace`；`--dry-run` 仅预览不修改文件。
+覆写已有文件或本地修改须显式传 `--replace`；`--dry-run`
+仅预览不修改文件（若检测到本地冲突仍返回退出码 `1`）。
 
 ## 本机存储、配置与守护进程
 
@@ -385,9 +420,12 @@ ipab daemon run
   `ipab daemon run`，后台生命周期对称提供
   `start`（幂等）、`stop`（优雅排干退出）、`restart`、`status`（只读不自动拉起，未运行时返回退出码
   `1`）。
-- 系统控制台（查看 runs、sessions、connections、storage、diagnostics）：CLI 运行
+- 系统控制台（查看 runs、sessions、connections、storage、diagnostics）：先从
+  `silvermoon-work/ipab-apps` Releases 导入 `app.console.car` 并配置
+  `ipab config set console.cid <CID>`（或环境变量 `IPAB_CONSOLE_CID`），再运行
   `ipab exec builtin://console`；MCP 宿主通过
-  `session_exec({ app: "builtin://console", openBrowser: false })` 打开。
+  `session_exec({ app: "builtin://console", openBrowser: false })`
+  打开。未配置时返回 `CONSOLE_NOT_CONFIGURED`。
 - **退出码契约**：`0` 成功，`1` 运行时错误（含 `daemon status`/`stop`
   未运行、`session call` 返回工具错误），
   `2` 参数/语法/用法错误，`3` CAS 或命名冲突，`130`/`143` 信号中断。

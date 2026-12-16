@@ -116,7 +116,7 @@ ipab swarm status
 
 ---
 
-## 核心命令速览（四层 15 顶层入口）
+## 核心命令速览（四层 16 顶层入口）
 
 顶层全局选项仅包括 `-h/--help`、`--version`、`--state-dir PATH`（`--state-dir`
 也支持放在子命令之后，`exec` 须放在 `APP` 之前）；`--swarm` 与 `--json`
@@ -232,7 +232,7 @@ ipab profile set --name "Alice (Work)" --swarm work
 ## 更多文档
 
 - [愿景（Vision）](VISION.md)：人机协作工作台的长期场景与边界。
-- [命令参考](docs/reference.md)：15 顶层入口完整命令手册、全局选项与退出码。
+- [命令参考](docs/reference.md)：16 顶层入口完整命令手册、全局选项与退出码。
 - [自托管 Hub 指南](docs/self-hosted-hub.md)：`@ipab/hub` 两步启动、HTTPS
   接入与 Owner 私钥分离。
 - [内置单机 Local Swarm](docs/local-swarm.md) 与

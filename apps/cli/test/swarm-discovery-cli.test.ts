@@ -556,5 +556,40 @@ describe(
       expect(rmOk.out).toContain("Warning:");
       expect(rmOk.out).toContain(docSchemaCid);
     }, 30_000);
+
+    it("validates --expect and --replace options in parse() for app set and app rm", async () => {
+      const stateDir = await mkdtemp(join(tmpdir(), "ipab-cli-parse-"));
+      dirs.push(stateDir);
+      const mutex = await cli(stateDir, [
+        "app",
+        "set",
+        "md-editor",
+        "bafyreifualoac4ddlzl63jlfstz4xsq75cai5t6ywu3j3khhyukoccmybm",
+        "--replace",
+        "--expect",
+        "bafyreifualoac4ddlzl63jlfstz4xsq75cai5t6ywu3j3khhyukoccmybm",
+      ]);
+      expect(mutex.code).toBe(2);
+      expect(mutex.err).toContain("mutually exclusive");
+
+      const badSetExpect = await cli(stateDir, [
+        "app",
+        "set",
+        "md-editor",
+        "bafyreifualoac4ddlzl63jlfstz4xsq75cai5t6ywu3j3khhyukoccmybm",
+        "--expect",
+        "not-a-cid",
+      ]);
+      expect(badSetExpect.code).toBe(2);
+
+      const badRmExpect = await cli(stateDir, [
+        "app",
+        "rm",
+        "md-editor",
+        "--expect",
+        "not-a-cid",
+      ]);
+      expect(badRmExpect.code).toBe(2);
+    });
   },
 );

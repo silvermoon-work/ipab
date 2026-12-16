@@ -1008,7 +1008,7 @@ export const COMMAND_SPECS: Readonly<Record<string, CommandSpec>> = {
   // ---- L4: app, binding, template, skill, bundle, store, profile, config, doctor, daemon ----
   "app list": {
     path: "app list",
-    usage: "ipab app list [-q, --query TEXT] [--refresh | --no-refresh]",
+    usage: "ipab app list [-q|--query TEXT] [--refresh | --no-refresh]",
     summary: "List registered Apps and their supported Bundle Types in a Swarm",
     booleans: ["refresh", "no-refresh"],
     values: ["query"],
@@ -1050,7 +1050,7 @@ export const COMMAND_SPECS: Readonly<Record<string, CommandSpec>> = {
   },
   "app set": {
     path: "app set",
-    usage: "ipab app set NAME SOURCE_OR_CID [--replace] [--expect OLD_CID]",
+    usage: "ipab app set NAME SOURCE_OR_CID [--expect OLD_CID | --replace]",
     summary: "Register or update a validated node-app.v1 App in a Swarm",
     booleans: ["replace"],
     values: ["expect"],
@@ -1091,7 +1091,7 @@ export const COMMAND_SPECS: Readonly<Record<string, CommandSpec>> = {
   "binding list": {
     path: "binding list",
     usage:
-      "ipab binding list [-q, --query TEXT] [--all] [--refresh | --no-refresh]",
+      "ipab binding list [-q|--query TEXT] [--all] [--refresh | --no-refresh]",
     summary:
       "List Schema-to-App bindings and candidate Bundle Types in a Swarm",
     booleans: ["all", "refresh", "no-refresh"],

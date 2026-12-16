@@ -833,6 +833,21 @@ export function parse(argv: readonly string[]): Parsed {
       }
       break;
     }
+    case "app set": {
+      if (typeof result.options.expect === "string") {
+        exactCid(result.options.expect);
+      }
+      if (result.options.expect !== undefined && result.options.replace) {
+        syntax("--expect and --replace are mutually exclusive.");
+      }
+      break;
+    }
+    case "app rm": {
+      if (typeof result.options.expect === "string") {
+        exactCid(result.options.expect);
+      }
+      break;
+    }
     case "session list": {
       if (typeof result.options.status === "string") {
         validateSessionStatus(result.options.status);

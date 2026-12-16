@@ -1188,7 +1188,7 @@ describe(
       }
     }, 20_000);
 
-    it("TC-C20: buildStaticAssetCsp expands only img-src for /ui/preview/thumbnail/ with zero loosening elsewhere", async () => {
+    it("TC-C20: buildStaticAssetCsp expands only img-src for /ui/preview/thumbnail/ and /ui/preview/snapshot/ with zero loosening elsewhere", async () => {
       const digest = await sha256.digest(UTF8.encode("valid-static-cid"));
       const validCid = CID.createV1(raw.code, digest).toString();
 
@@ -1207,12 +1207,12 @@ describe(
         [
           "127.0.0.1:43210",
           "http://127.0.0.1:43210",
-          "http://127.0.0.1:43210/ui/preview/thumbnail/",
+          "http://127.0.0.1:43210/ui/preview/thumbnail/ http://127.0.0.1:43210/ui/preview/snapshot/",
         ],
         [
           "localhost:43210",
           "http://localhost:43210",
-          "http://localhost:43210/ui/preview/thumbnail/ http://127.0.0.1:43210/ui/preview/thumbnail/",
+          "http://localhost:43210/ui/preview/thumbnail/ http://127.0.0.1:43210/ui/preview/thumbnail/ http://localhost:43210/ui/preview/snapshot/ http://127.0.0.1:43210/ui/preview/snapshot/",
         ],
       ] as const) {
         const csp = buildStaticAssetCsp(43210, hostHeader, validCid);
@@ -1233,14 +1233,12 @@ describe(
         expect(directives.get("form-action")).toBe("'none'");
         for (const [name, value] of directives) {
           if (name !== "img-src") {
-            expect(value, `directive ${name}`).not.toContain(
-              "/ui/preview/thumbnail/",
-            );
+            expect(value, `directive ${name}`).not.toContain("/ui/preview/");
           }
         }
       }
 
-      // Invalid ports / invalid CIDs fall back safely without emitting /ui/preview/thumbnail/
+      // Invalid ports / invalid CIDs fall back safely without emitting any /ui/preview/ prefix
       for (const [badPort, badCid] of [
         [undefined, validCid],
         [0, validCid],
@@ -1248,7 +1246,7 @@ describe(
         [43210, "invalid!!cid"],
       ] as const) {
         const csp = buildStaticAssetCsp(badPort, "127.0.0.1:43210", badCid);
-        expect(csp).not.toContain("/ui/preview/thumbnail/");
+        expect(csp).not.toContain("/ui/preview/");
         expect(csp).toContain("img-src data: blob: 'none';");
       }
     });

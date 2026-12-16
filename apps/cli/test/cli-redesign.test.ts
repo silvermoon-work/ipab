@@ -52,7 +52,7 @@ describe(
   () => {
     const cid = "bafyreifualoac4ddlzl63jlfstz4xsq75cai5t6ywu3j3khhyukoccmybm";
 
-    it("I01: exposes exactly 15 top-level entries and bare group invocations return help", () => {
+    it("I01: exposes exactly 16 top-level entries and bare group invocations return help", () => {
       const rootHelp = help();
       expect(rootHelp.split("\n")[0]).toBe(
         "IPAB — InterPlanetary Artifact Bench CLI",
@@ -61,6 +61,7 @@ describe(
         (m) => m[1],
       );
       expect(entries.sort()).toEqual([
+        "app",
         "binding",
         "bundle",
         "config",
@@ -82,6 +83,7 @@ describe(
         "fs",
         "session",
         "swarm",
+        "app",
         "binding",
         "template",
         "skill",

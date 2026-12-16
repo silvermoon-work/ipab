@@ -5,6 +5,7 @@ import { CID } from "multiformats/cid";
 import { sha256 } from "multiformats/hashes/sha2";
 import {
   buildSupportedSchemas,
+  readSupportedSchemaBlocks,
   readSupportedSchemas,
 } from "../src/supported-schemas.js";
 import { schemaCar } from "./helpers.js";
@@ -129,5 +130,35 @@ it(
         controller.signal,
       ),
     ).rejects.toThrow("cancelled");
+  },
+);
+
+it(
+  "decodes supported Schema blocks into a map of BundleType keyed by canonical schemaCid",
+  { tags: ["unit"] },
+  async () => {
+    const noteType = {
+      contentType: "application/json",
+      schema: {
+        title: "Note Document",
+        description: "A structured note.",
+        type: "object",
+        properties: { body: { type: "string" } },
+      },
+    };
+    const encoded = await encodeSchema(noteType);
+    const car = await buildSupportedSchemas(
+      memoryTree(
+        new Map([["schemas/note.json", Buffer.from(JSON.stringify(noteType))]]),
+      ),
+      new Set(["schemas/note.json"]),
+    );
+    expect(car).toBeDefined();
+    const blocks = await readSupportedSchemaBlocks(ReadableStream.from([car!]));
+    expect(blocks.size).toBe(1);
+    const decoded = blocks.get(encoded.cid.toString());
+    expect(decoded).toEqual(noteType);
+    const set = await readSupportedSchemas(ReadableStream.from([car!]));
+    expect([...set]).toEqual([encoded.cid.toString()]);
   },
 );

@@ -2199,6 +2199,139 @@ describe(
       expect(() => wrapHubError(new Error("raw-boom"))).toThrow("raw-boom");
     });
 
+    it("UT-ROOT-08 & UT-APPSTORE-02..04: reads v8 Hub entry.json online/offline and manages ipab/apps with CAS and binding warnings", async () => {
+      const { initialized, hub, service, client } = await setupDaemonAndHub();
+
+      const joined = await client.swarms.hubJoin({
+        url: hub.url,
+        owner: initialized.owner,
+        name: "V8HubAppsAgent",
+        alias: "team",
+      });
+      await hub.engine.reviewJoinRequest(initialized.owner, {
+        requestId: joined.requestId,
+        decision: "approve",
+      });
+      await client.swarms.hubConnect({
+        url: hub.url,
+        owner: initialized.owner,
+        alias: "team",
+      });
+
+      // Online status() and resolveSwarmPaths() must read v8 entry.json (not hardcode ipab/registry)
+      const onlineStatus = await service.hubManager.status("team");
+      expect(onlineStatus.meta).toEqual({
+        rootVersion: 8,
+        appPath: "ipab/apps",
+        bindingPath: "ipab/bindings",
+        registryPath: "ipab/bindings",
+        skillPath: "ipab/skills",
+        templatePath: "ipab/templates",
+      });
+      const resolvedOnline = await service.hubManager.resolveSwarmPaths("team");
+      expect(resolvedOnline.paths.rootVersion).toBe(8);
+      expect(resolvedOnline.paths.bindingPath).toBe("ipab/bindings");
+      expect(resolvedOnline.paths.appPath).toBe("ipab/apps");
+
+      // Manage ipab/apps on Hub: validation, idempotency, replace, expect CAS, remove warning
+      const store = await service.getStore();
+      const appA = await app(store, "console.log('hub-a');");
+      const appB = await app(store, "console.log('hub-b');");
+      const note = await content(
+        store,
+        { title: "hub-bound" },
+        { type: "object", properties: { title: { type: "string" } } },
+      );
+
+      await expect(
+        service.hubManager.setApp("team", {
+          name: "bad",
+          cid: note.root,
+          sourceStore: store,
+        }),
+      ).rejects.toMatchObject({ code: "INVALID_APP_BUNDLE", exitCode: 2 });
+
+      const first = await service.hubManager.setApp("team", {
+        name: "editor",
+        cid: appA,
+        sourceStore: store,
+      });
+      expect(first.updated).toBe(true);
+      expect(first.path).toBe("ipab/apps/editor");
+
+      const noop = await service.hubManager.setApp("team", {
+        name: "editor",
+        cid: appA,
+        sourceStore: store,
+      });
+      expect(noop.updated).toBe(false);
+
+      await expect(
+        service.hubManager.setApp("team", {
+          name: "editor",
+          cid: appB,
+          sourceStore: store,
+        }),
+      ).rejects.toMatchObject({ code: "EDIT_CONFLICT", exitCode: 3 });
+
+      await expect(
+        service.hubManager.setApp("team", {
+          name: "editor",
+          cid: appB,
+          replace: true,
+          expect: appA,
+          sourceStore: store,
+        }),
+      ).rejects.toMatchObject({ code: "VALIDATION_ERROR", exitCode: 2 });
+
+      const replaced = await service.hubManager.setApp("team", {
+        name: "editor",
+        cid: appB,
+        replace: true,
+        sourceStore: store,
+      });
+      expect(replaced.updated).toBe(true);
+
+      const listedApps = await service.hubManager.listApps("team");
+      expect(listedApps.items).toEqual([
+        { name: "editor", path: "ipab/apps/editor", cid: appB },
+      ]);
+      expect(
+        (await service.hubManager.resolveAppByName("team", "editor"))?.cid,
+      ).toBe(appB);
+
+      // Bind note.schema -> appB (goes to ipab/bindings/<schemaCid>)
+      await service.hubManager.setBinding("team", {
+        schemaCid: note.schema,
+        appCid: appB,
+        sourceStore: store,
+      });
+      // Remove editor -> warns about referencedByBindings and preserves binding
+      const rmResult = await service.hubManager.removeApp("team", {
+        name: "editor",
+        expect: appB,
+      });
+      expect(rmResult.removedCid).toBe(appB);
+      expect(rmResult.referencedByBindings).toEqual([note.schema]);
+      expect(rmResult.warning).toContain("ipab binding set");
+      expect(
+        (await service.hubManager.resolveBinding("team", note.schema))?.appCid,
+      ).toBe(appB);
+
+      // Close Hub to test offline entry.json parsing from verified local cache
+      await hub.close();
+      const offlineStatus = await service.hubManager.status("team");
+      expect(offlineStatus.offline).toBe(true);
+      expect(offlineStatus.meta).toEqual({
+        rootVersion: 8,
+        appPath: "ipab/apps",
+        bindingPath: "ipab/bindings",
+        registryPath: "ipab/bindings",
+        skillPath: "ipab/skills",
+        templatePath: "ipab/templates",
+      });
+    }, 30_000);
+
     it("records hub-cli diagnostic observations for succeeded, forbidden, and unavailable mutations", async () => {
       const { initialized, hub, ownerEnv, memberEnv, memberState } =
         await setupDaemonAndHub({

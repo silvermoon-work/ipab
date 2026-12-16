@@ -49,8 +49,8 @@ import {
 } from "../src/swarm-fs-core.js";
 import {
   legacySwarmMetaType,
+  legacyV7SwarmRootType,
   swarmMetaType,
-  swarmRootType,
   type SwarmMeta,
 } from "../src/swarm-meta.js";
 import { templateSchema } from "../src/template-definition.js";
@@ -237,6 +237,8 @@ async function createArtifactBundle(
 async function createV7RootSnapshot(
   store: IpfsStore,
   meta: SwarmMeta = {
+    appPath: "ipab/apps",
+    bindingPath: "ipab/registry",
     templatePath: "ipab/templates",
     registryPath: "ipab/registry",
     skillPath: "ipab/skills",
@@ -254,7 +256,7 @@ async function createV7RootSnapshot(
       : {}),
   };
   let rootCid = CID.parse(
-    await createJsonBundle(store, swarmRootType, rootValue),
+    await createJsonBundle(store, legacyV7SwarmRootType, rootValue),
   );
   for (const item of entries) {
     rootCid = (
@@ -268,7 +270,12 @@ async function createV7RootSnapshot(
     stateBundle: {
       meta: includeSkillPath
         ? meta
-        : { templatePath: meta.templatePath, registryPath: meta.registryPath },
+        : {
+            appPath: meta.appPath,
+            bindingPath: meta.bindingPath,
+            templatePath: meta.templatePath,
+            registryPath: meta.registryPath,
+          },
       cid: rootStr,
       unixfsRoot: {
         version: 7,
@@ -1275,6 +1282,8 @@ describe("commands mapped onto Swarm UnixFS layer", { tags: ["unit"] }, () => {
       const { rootCid: rootV1, snapshot: snapV1 } = await createV7RootSnapshot(
         env.store,
         {
+          appPath: "ipab/apps",
+          bindingPath: "ipab/registry",
           templatePath: "templates",
           registryPath: "ipab/registry",
           skillPath: "ipab/skills",
@@ -1284,6 +1293,8 @@ describe("commands mapped onto Swarm UnixFS layer", { tags: ["unit"] }, () => {
       const { rootCid: rootV2, snapshot: snapV2 } = await createV7RootSnapshot(
         env.store,
         {
+          appPath: "ipab/apps",
+          bindingPath: "ipab/registry",
           templatePath: "templates-v2",
           registryPath: "ipab/registry",
           skillPath: "ipab/skills",
@@ -1659,6 +1670,8 @@ describe("commands mapped onto Swarm UnixFS layer", { tags: ["unit"] }, () => {
         names: {},
         stateBundle: {
           meta: {
+            appPath: "ipab/apps",
+            bindingPath: "ipab/registry",
             templatePath: "ipab/templates",
             registryPath: "ipab/registry",
           },

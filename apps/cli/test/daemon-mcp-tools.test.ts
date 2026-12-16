@@ -246,7 +246,7 @@ describe(
       const visible = namesA.filter(
         (name) => !(APP_ONLY_TOOLS as readonly string[]).includes(name),
       );
-      expect(visible).toHaveLength(41);
+      expect(visible).toHaveLength(46);
       expect(visible.filter((n) => n.startsWith("swarm_"))).toHaveLength(9);
       expect(visible.filter((n) => n.startsWith("fs_"))).toHaveLength(8);
       expect(
@@ -262,7 +262,8 @@ describe(
             n === "daemon_status",
         ),
       ).toHaveLength(4);
-      expect(visible.filter((n) => n.startsWith("app_"))).toHaveLength(3);
+      expect(visible.filter((n) => n.startsWith("app_"))).toHaveLength(6);
+      expect(visible.filter((n) => n.startsWith("binding_"))).toHaveLength(2);
       expect(visible.filter((n) => n.startsWith("template_"))).toHaveLength(3);
       expect(visible.filter((n) => n.startsWith("skill_"))).toHaveLength(4);
 

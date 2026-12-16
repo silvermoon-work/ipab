@@ -45,9 +45,23 @@ import {
   type HubSwarmEntry,
 } from "./hub-store.js";
 import { accountIdentity } from "./identity.js";
+import { bytes as readStreamBytes } from "./space.js";
 import { createAssociation, exactCid, type Association } from "./state.js";
 import { normalizeSwarmFsPath } from "./swarm-fs-path.js";
-import type { InProcessKeyedMutex } from "./swarm.js";
+import {
+  DEFAULT_SWARM_APP_PATH,
+  DEFAULT_SWARM_SKILL_PATH,
+  DEFAULT_SWARM_TEMPLATE_PATH,
+  parseSwarmRootState,
+  resolveSwarmRootPaths,
+  type ResolvedSwarmRootPaths,
+} from "./swarm-meta.js";
+import {
+  validateAppBundle,
+  validateAppName,
+  type InProcessKeyedMutex,
+  type SwarmAppEntry,
+} from "./swarm.js";
 import {
   decodeUnixfsDirectory,
   listUnixfsDirectoryLinks,
@@ -305,9 +319,12 @@ export interface HubStatusResult {
   readonly fsRootCid: string;
   readonly limits: typeof DEFAULT_HUB_LIMITS;
   readonly meta?: {
-    readonly templatePath?: string;
+    readonly appPath?: string;
+    readonly bindingPath?: string;
     readonly registryPath?: string;
     readonly skillPath?: string;
+    readonly templatePath?: string;
+    readonly rootVersion?: 7 | 8;
   } | null;
   readonly offline?: true;
 }
@@ -333,6 +350,12 @@ export interface HubMetaResult {
     readonly description: string;
     readonly owner: string;
     readonly swarmId: string;
+    readonly appPath?: string;
+    readonly bindingPath?: string;
+    readonly registryPath?: string;
+    readonly skillPath?: string;
+    readonly templatePath?: string;
+    readonly rootVersion?: 7 | 8;
   };
   readonly offline?: true;
 }
@@ -984,6 +1007,160 @@ export class DaemonHubManager {
     }
   }
 
+  private parseLegacyDotIpabMeta(
+    rawBytes: Uint8Array,
+  ): NonNullable<HubStatusResult["meta"]> | null {
+    try {
+      const parsedMeta: unknown = JSON.parse(
+        new TextDecoder("utf-8", { fatal: true }).decode(rawBytes),
+      );
+      if (
+        typeof parsedMeta !== "object" ||
+        parsedMeta === null ||
+        Array.isArray(parsedMeta)
+      ) {
+        return null;
+      }
+      const record = parsedMeta as Record<string, unknown>;
+      const bindingPath =
+        typeof record.bindingPath === "string"
+          ? record.bindingPath
+          : typeof record.registryPath === "string"
+            ? record.registryPath
+            : undefined;
+      return {
+        appPath:
+          typeof record.appPath === "string"
+            ? record.appPath
+            : DEFAULT_SWARM_APP_PATH,
+        ...(bindingPath !== undefined
+          ? { bindingPath, registryPath: bindingPath }
+          : {}),
+        ...(typeof record.templatePath === "string"
+          ? { templatePath: record.templatePath }
+          : {}),
+        ...(typeof record.skillPath === "string"
+          ? { skillPath: record.skillPath }
+          : {}),
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  private async readHubSwarmMetaOnline(
+    client: HubClient,
+    signal?: AbortSignal,
+  ): Promise<NonNullable<HubStatusResult["meta"]> | null> {
+    try {
+      const entryCat = await client.catTarget(
+        { path: "entry.json" },
+        signal ? { signal } : undefined,
+      );
+      const parsedEntry: unknown = JSON.parse(
+        new TextDecoder("utf-8", { fatal: true }).decode(entryCat.bytes),
+      );
+      const rootState = parseSwarmRootState(parsedEntry);
+      return resolveSwarmRootPaths(rootState);
+    } catch {
+      // Fall through to legacy .ipab/meta fallback.
+    }
+    try {
+      const metaCat = await client.catTarget(
+        { path: ".ipab/meta" },
+        signal ? { signal } : undefined,
+      );
+      return this.parseLegacyDotIpabMeta(metaCat.bytes);
+    } catch {
+      return null;
+    }
+  }
+
+  private async readOfflineUnixfsFile(
+    offline: OfflineVerifiedState,
+    path: string,
+    signal?: AbortSignal,
+  ): Promise<Uint8Array | null> {
+    const fileCid = await resolveUnixfsPath(
+      offline.store,
+      offline.fsRootCid,
+      path,
+    );
+    if (!fileCid) return null;
+    const node = await offline.store.read(
+      fileCid,
+      signal ? { signal } : undefined,
+    );
+    if (node.type === "directory") return null;
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    for await (const chunk of node.content()) {
+      chunks.push(chunk);
+      total += chunk.byteLength;
+    }
+    const merged = new Uint8Array(total);
+    let pos = 0;
+    for (const chunk of chunks) {
+      merged.set(chunk, pos);
+      pos += chunk.byteLength;
+    }
+    return merged;
+  }
+
+  private async readHubSwarmMetaOffline(
+    offline: OfflineVerifiedState,
+    signal?: AbortSignal,
+  ): Promise<NonNullable<HubStatusResult["meta"]> | null> {
+    try {
+      const bundle = await openBundle(offline.fsRootCid, {
+        shallow: true,
+        resolveCid: (cid, req) =>
+          offline.store.block.get(
+            cid.toString(),
+            req.signal ? { signal: req.signal } : undefined,
+          ),
+        ...(signal ? { signal } : {}),
+      });
+      const entryBytes = await readStreamBytes(
+        await bundle.readFile(bundle.manifest.entry, signal ? { signal } : {}),
+        1024 * 1024,
+      );
+      const parsedEntry: unknown = JSON.parse(
+        new TextDecoder("utf-8", { fatal: true }).decode(entryBytes),
+      );
+      const rootState = parseSwarmRootState(parsedEntry);
+      return resolveSwarmRootPaths(rootState);
+    } catch {
+      // Fall through to direct entry.json read (when .bundle.yaml was not cached online).
+    }
+    try {
+      const entryBytes = await this.readOfflineUnixfsFile(
+        offline,
+        "entry.json",
+        signal,
+      );
+      if (entryBytes) {
+        const parsedEntry: unknown = JSON.parse(
+          new TextDecoder("utf-8", { fatal: true }).decode(entryBytes),
+        );
+        const rootState = parseSwarmRootState(parsedEntry);
+        return resolveSwarmRootPaths(rootState);
+      }
+    } catch {
+      // Fall through to legacy .ipab/meta fallback.
+    }
+    try {
+      const metaBytes = await this.readOfflineUnixfsFile(
+        offline,
+        ".ipab/meta",
+        signal,
+      );
+      return metaBytes ? this.parseLegacyDotIpabMeta(metaBytes) : null;
+    } catch {
+      return null;
+    }
+  }
+
   async status(
     ref: string,
     options?: { readonly refresh?: boolean; readonly signal?: AbortSignal },
@@ -996,40 +1173,10 @@ export class DaemonHubManager {
           const verified = await client.fetchVerifiedInfo(
             options?.signal ? { signal: options.signal } : undefined,
           );
-          let meta: {
-            templatePath?: string;
-            registryPath?: string;
-            skillPath?: string;
-          } | null = null;
-          try {
-            const metaCat = await client.catTarget(
-              { path: ".ipab/meta" },
-              options?.signal ? { signal: options.signal } : undefined,
-            );
-            const parsedMeta: unknown = JSON.parse(
-              new TextDecoder("utf-8").decode(metaCat.bytes),
-            );
-            if (
-              typeof parsedMeta === "object" &&
-              parsedMeta !== null &&
-              !Array.isArray(parsedMeta)
-            ) {
-              const record = parsedMeta as Record<string, unknown>;
-              meta = {
-                ...(typeof record.templatePath === "string"
-                  ? { templatePath: record.templatePath }
-                  : {}),
-                ...(typeof record.registryPath === "string"
-                  ? { registryPath: record.registryPath }
-                  : {}),
-                ...(typeof record.skillPath === "string"
-                  ? { skillPath: record.skillPath }
-                  : {}),
-              };
-            }
-          } catch {
-            meta = null;
-          }
+          const meta = await this.readHubSwarmMetaOnline(
+            client,
+            options?.signal,
+          );
           return {
             mode: "hub" as const,
             alias: entry.alias,
@@ -1053,6 +1200,10 @@ export class DaemonHubManager {
             );
             if (offline) {
               try {
+                const meta = await this.readHubSwarmMetaOffline(
+                  offline,
+                  options?.signal,
+                );
                 this.recordOfflineFallbackObservation(
                   entry,
                   "swarm.status",
@@ -1072,6 +1223,7 @@ export class DaemonHubManager {
                   headCid: offline.headCid,
                   fsRootCid: offline.fsRootCid.toString(),
                   limits: { ...DEFAULT_HUB_LIMITS },
+                  meta,
                   offline: true as const,
                 };
               } finally {
@@ -1116,6 +1268,8 @@ export class DaemonHubManager {
     options?: { readonly refresh?: boolean; readonly signal?: AbortSignal },
   ): Promise<HubMetaResult> {
     const statusResult = await this.status(ref, options);
+    const bindingPath =
+      statusResult.meta?.bindingPath ?? statusResult.meta?.registryPath;
     return {
       swarm: statusResult.url,
       alias: statusResult.alias,
@@ -1130,6 +1284,21 @@ export class DaemonHubManager {
         description: "",
         owner: statusResult.owner,
         swarmId: statusResult.swarmId,
+        ...(statusResult.meta?.appPath !== undefined
+          ? { appPath: statusResult.meta.appPath }
+          : {}),
+        ...(bindingPath !== undefined
+          ? { bindingPath, registryPath: bindingPath }
+          : {}),
+        ...(statusResult.meta?.skillPath !== undefined
+          ? { skillPath: statusResult.meta.skillPath }
+          : {}),
+        ...(statusResult.meta?.templatePath !== undefined
+          ? { templatePath: statusResult.meta.templatePath }
+          : {}),
+        ...(statusResult.meta?.rootVersion !== undefined
+          ? { rootVersion: statusResult.meta.rootVersion }
+          : {}),
       },
       ...(statusResult.offline ? { offline: true as const } : {}),
     };
@@ -2036,27 +2205,46 @@ export class DaemonHubManager {
     }
   }
 
-  private async resolveRegistryPath(
+  async resolveSwarmPaths(
     ref: string,
     options?: { readonly refresh?: boolean; readonly signal?: AbortSignal },
-  ): Promise<{ readonly entry: HubSwarmEntry; readonly registryPath: string }> {
+  ): Promise<{
+    readonly entry: HubSwarmEntry;
+    readonly paths: ResolvedSwarmRootPaths;
+    readonly fsRootCid: string;
+    readonly offline: boolean;
+  }> {
     const entry = await this.requireEntry(ref);
     const statusResult = await this.status(entry.alias, options);
-    const registryPath = statusResult.meta?.registryPath ?? "ipab/registry";
-    return { entry, registryPath };
+    const bindingPath =
+      statusResult.meta?.bindingPath ??
+      statusResult.meta?.registryPath ??
+      "ipab/registry";
+    const paths: ResolvedSwarmRootPaths = {
+      rootVersion: statusResult.meta?.rootVersion ?? 7,
+      appPath: statusResult.meta?.appPath ?? DEFAULT_SWARM_APP_PATH,
+      bindingPath,
+      registryPath: bindingPath,
+      skillPath: statusResult.meta?.skillPath ?? DEFAULT_SWARM_SKILL_PATH,
+      templatePath:
+        statusResult.meta?.templatePath ?? DEFAULT_SWARM_TEMPLATE_PATH,
+    };
+    return {
+      entry,
+      paths,
+      fsRootCid: statusResult.fsRootCid,
+      offline: Boolean(statusResult.offline),
+    };
   }
 
   async listBindings(
     ref: string,
     options?: { readonly refresh?: boolean; readonly signal?: AbortSignal },
   ): Promise<{ readonly items: Association[]; readonly alias: string }> {
-    const { entry, registryPath } = await this.resolveRegistryPath(
-      ref,
-      options,
-    );
+    const { entry, paths } = await this.resolveSwarmPaths(ref, options);
     try {
       const listed = await this.fsLs(entry.alias, {
-        path: registryPath,
+        path: paths.bindingPath,
         ...(options?.refresh !== undefined ? { refresh: options.refresh } : {}),
         ...(options?.signal ? { signal: options.signal } : {}),
       });
@@ -2089,11 +2277,8 @@ export class DaemonHubManager {
     options?: { readonly refresh?: boolean; readonly signal?: AbortSignal },
   ): Promise<Association | undefined> {
     const canonicalSchema = exactCid(schemaCid, true);
-    const { entry, registryPath } = await this.resolveRegistryPath(
-      ref,
-      options,
-    );
-    const bindingPath = `${registryPath}/${canonicalSchema}`;
+    const { entry, paths } = await this.resolveSwarmPaths(ref, options);
+    const bindingPath = `${paths.bindingPath}/${canonicalSchema}`;
     try {
       const resolved = await this.resolvePath(
         entry.alias,
@@ -2125,7 +2310,7 @@ export class DaemonHubManager {
     const association = createAssociation(canonicalSchema, canonicalApp, [
       ...(params.argv ?? ["%"]),
     ]);
-    const { entry, registryPath } = await this.resolveRegistryPath(ref, {
+    const { entry, paths } = await this.resolveSwarmPaths(ref, {
       refresh: true,
       ...(params.signal ? { signal: params.signal } : {}),
     });
@@ -2176,7 +2361,7 @@ export class DaemonHubManager {
       }
     }
 
-    const bindingPath = `${registryPath}/${canonicalSchema}`;
+    const bindingPath = `${paths.bindingPath}/${canonicalSchema}`;
     let existingCid: string | null = null;
     try {
       const existing = await this.resolvePath(entry.alias, bindingPath, {
@@ -2214,11 +2399,11 @@ export class DaemonHubManager {
     },
   ): Promise<{ readonly removed: string }> {
     const canonicalSchema = exactCid(params.schemaCid, true);
-    const { entry, registryPath } = await this.resolveRegistryPath(ref, {
+    const { entry, paths } = await this.resolveSwarmPaths(ref, {
       refresh: true,
       ...(params.signal ? { signal: params.signal } : {}),
     });
-    const bindingPath = `${registryPath}/${canonicalSchema}`;
+    const bindingPath = `${paths.bindingPath}/${canonicalSchema}`;
     let existingCid: string;
     try {
       const existing = await this.resolvePath(entry.alias, bindingPath, {
@@ -2240,6 +2425,337 @@ export class DaemonHubManager {
       ...(params.signal ? { signal: params.signal } : {}),
     });
     return { removed: canonicalSchema };
+  }
+
+  async listApps(
+    ref: string,
+    options?: { readonly refresh?: boolean; readonly signal?: AbortSignal },
+  ): Promise<{
+    readonly items: SwarmAppEntry[];
+    readonly alias: string;
+    readonly appPath: string;
+  }> {
+    const { entry, paths } = await this.resolveSwarmPaths(ref, options);
+    try {
+      const listed = await this.fsLs(entry.alias, {
+        path: paths.appPath,
+        ...(options?.refresh !== undefined ? { refresh: options.refresh } : {}),
+        ...(options?.signal ? { signal: options.signal } : {}),
+      });
+      const items: SwarmAppEntry[] = [];
+      for (const item of listed.entries) {
+        try {
+          validateAppName(item.name);
+        } catch {
+          continue;
+        }
+        items.push({
+          name: item.name,
+          path: `${paths.appPath}/${item.name}`,
+          cid: item.cid,
+        });
+      }
+      items.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+      return { items, alias: entry.alias, appPath: paths.appPath };
+    } catch (cause) {
+      if (cause instanceof HostError && cause.code === "NOT_FOUND") {
+        return { items: [], alias: entry.alias, appPath: paths.appPath };
+      }
+      throw cause;
+    }
+  }
+
+  async resolveAppByName(
+    ref: string,
+    name: string,
+    options?: { readonly refresh?: boolean; readonly signal?: AbortSignal },
+  ): Promise<SwarmAppEntry | undefined> {
+    const validName = validateAppName(name);
+    const { entry, paths } = await this.resolveSwarmPaths(ref, options);
+    const appEntryPath = `${paths.appPath}/${validName}`;
+    try {
+      const resolved = await this.resolvePath(
+        entry.alias,
+        appEntryPath,
+        options,
+      );
+      return { name: validName, path: appEntryPath, cid: resolved.cid };
+    } catch (cause) {
+      if (cause instanceof HostError && cause.code === "NOT_FOUND") {
+        return undefined;
+      }
+      throw cause;
+    }
+  }
+
+  async setApp(
+    ref: string,
+    params: {
+      readonly name: string;
+      readonly cid: string;
+      readonly replace?: boolean;
+      readonly expect?: string | null;
+      readonly sourceStore?: IpfsStore;
+      readonly signal?: AbortSignal;
+    },
+  ): Promise<{
+    readonly swarm: string;
+    readonly alias: string;
+    readonly name: string;
+    readonly path: string;
+    readonly cid: string;
+    readonly updated: boolean;
+  }> {
+    const name = validateAppName(params.name);
+    if (params.replace && params.expect !== undefined) {
+      throw new HostError(
+        "Cannot specify both --replace and --expect.",
+        2,
+        "VALIDATION_ERROR",
+        "validation",
+      );
+    }
+    const expectedCid =
+      params.expect === undefined || params.expect === null
+        ? params.expect
+        : exactCid(params.expect);
+    const { entry, paths } = await this.resolveSwarmPaths(ref, {
+      ...(params.signal ? { signal: params.signal } : {}),
+    });
+
+    let canonicalApp: string | undefined;
+    if (params.sourceStore) {
+      let parsedCid: string | undefined;
+      try {
+        parsedCid = exactCid(params.cid);
+      } catch {
+        parsedCid = undefined;
+      }
+      if (
+        parsedCid &&
+        (await storeHasBlock(params.sourceStore, parsedCid, params.signal))
+      ) {
+        canonicalApp = await validateAppBundle(
+          params.sourceStore,
+          parsedCid,
+          params.signal,
+        );
+      }
+    }
+    if (!canonicalApp) {
+      const client = await this.createClient(entry, "daemon-hub");
+      const { store: hubStore } = client.createHubStore();
+      try {
+        canonicalApp = await validateAppBundle(
+          hubStore,
+          params.cid,
+          params.signal,
+        );
+      } finally {
+        await hubStore.close();
+      }
+    }
+
+    const appEntryPath = `${paths.appPath}/${name}`;
+    let existingCid: string | null = null;
+    try {
+      const existing = await this.resolvePath(entry.alias, appEntryPath, {
+        ...(params.signal ? { signal: params.signal } : {}),
+      });
+      existingCid = existing.cid;
+    } catch (cause) {
+      if (!(cause instanceof HostError && cause.code === "NOT_FOUND")) {
+        throw cause;
+      }
+    }
+
+    if (expectedCid !== undefined) {
+      if (existingCid !== expectedCid) {
+        throw new HostError(
+          `App "${name}" has changed (expected ${expectedCid ?? "absent"}, found ${existingCid ?? "absent"}).`,
+          3,
+          "EDIT_CONFLICT",
+          "publication",
+        );
+      }
+      if (existingCid === canonicalApp) {
+        return {
+          swarm: entry.url,
+          alias: entry.alias,
+          name,
+          path: appEntryPath,
+          cid: canonicalApp,
+          updated: false,
+        };
+      }
+    } else {
+      if (existingCid === canonicalApp) {
+        return {
+          swarm: entry.url,
+          alias: entry.alias,
+          name,
+          path: appEntryPath,
+          cid: canonicalApp,
+          updated: false,
+        };
+      }
+      if (existingCid !== null && !params.replace) {
+        throw new HostError(
+          `App "${name}" already exists with a different CID; pass --replace to overwrite.`,
+          3,
+          "EDIT_CONFLICT",
+          "publication",
+        );
+      }
+    }
+
+    await this.fsSet(entry.alias, {
+      path: appEntryPath,
+      cid: canonicalApp,
+      expect: existingCid,
+      ...(params.sourceStore ? { sourceStore: params.sourceStore } : {}),
+      ...(params.signal ? { signal: params.signal } : {}),
+    });
+    return {
+      swarm: entry.url,
+      alias: entry.alias,
+      name,
+      path: appEntryPath,
+      cid: canonicalApp,
+      updated: true,
+    };
+  }
+
+  async removeApp(
+    ref: string,
+    params: {
+      readonly name: string;
+      readonly expect?: string;
+      readonly signal?: AbortSignal;
+    },
+  ): Promise<{
+    readonly swarm: string;
+    readonly alias: string;
+    readonly name: string;
+    readonly path: string;
+    readonly removedCid: string;
+    readonly referencedByBindings: string[];
+    readonly warning: string | null;
+  }> {
+    const name = validateAppName(params.name);
+    const expectedCid =
+      params.expect !== undefined ? exactCid(params.expect) : undefined;
+    const { entry, paths } = await this.resolveSwarmPaths(ref, {
+      ...(params.signal ? { signal: params.signal } : {}),
+    });
+    const appEntryPath = `${paths.appPath}/${name}`;
+    let existingCid: string;
+    try {
+      const existing = await this.resolvePath(entry.alias, appEntryPath, {
+        ...(params.signal ? { signal: params.signal } : {}),
+      });
+      existingCid = existing.cid;
+    } catch (cause) {
+      if (cause instanceof HostError && cause.code === "NOT_FOUND") {
+        throw new HostError(
+          `App "${name}" does not exist.`,
+          1,
+          "NOT_FOUND",
+          "validation",
+        );
+      }
+      throw cause;
+    }
+    if (expectedCid !== undefined && existingCid !== expectedCid) {
+      throw new HostError(
+        `App "${name}" has changed (expected ${expectedCid}, found ${existingCid}).`,
+        3,
+        "EDIT_CONFLICT",
+        "publication",
+      );
+    }
+
+    const { items: bindings } = await this.listBindings(entry.alias, {
+      ...(params.signal ? { signal: params.signal } : {}),
+    });
+    const refSet = new Set<string>();
+    for (const binding of bindings) {
+      if (binding.appCid === existingCid) {
+        refSet.add(binding.schemaCid);
+      }
+    }
+    const referencedByBindings = [...refSet].sort((a, b) =>
+      a < b ? -1 : a > b ? 1 : 0,
+    );
+    const warning =
+      referencedByBindings.length > 0
+        ? `App CID ${existingCid} is still referenced by ${String(referencedByBindings.length)} default binding(s): ${referencedByBindings.join(", ")}. Update or remove them explicitly with "ipab binding set" / "ipab binding rm".`
+        : null;
+
+    await this.fsRm(entry.alias, {
+      path: appEntryPath,
+      expect: existingCid,
+      ...(params.signal ? { signal: params.signal } : {}),
+    });
+    return {
+      swarm: entry.url,
+      alias: entry.alias,
+      name,
+      path: appEntryPath,
+      removedCid: existingCid,
+      referencedByBindings,
+      warning,
+    };
+  }
+
+  async listTypeSkills(
+    ref: string,
+    options?: { readonly refresh?: boolean; readonly signal?: AbortSignal },
+  ): Promise<{
+    readonly items: ReadonlyArray<{
+      readonly schemaCid: string;
+      readonly cid: string;
+      readonly path: string;
+    }>;
+    readonly alias: string;
+  }> {
+    const { entry, paths } = await this.resolveSwarmPaths(ref, options);
+    const typesPath = `${paths.skillPath}/types`;
+    try {
+      const listed = await this.fsLs(entry.alias, {
+        path: typesPath,
+        ...(options?.refresh !== undefined ? { refresh: options.refresh } : {}),
+        ...(options?.signal ? { signal: options.signal } : {}),
+      });
+      const items: Array<{
+        readonly schemaCid: string;
+        readonly cid: string;
+        readonly path: string;
+      }> = [];
+      for (const item of listed.entries) {
+        let canonicalSchema: string;
+        try {
+          canonicalSchema = exactCid(item.name, true);
+        } catch {
+          continue;
+        }
+        if (canonicalSchema !== item.name) continue;
+        items.push({
+          schemaCid: canonicalSchema,
+          cid: item.cid,
+          path: `${typesPath}/${canonicalSchema}`,
+        });
+      }
+      items.sort((a, b) =>
+        a.schemaCid < b.schemaCid ? -1 : a.schemaCid > b.schemaCid ? 1 : 0,
+      );
+      return { items, alias: entry.alias };
+    } catch (cause) {
+      if (cause instanceof HostError && cause.code === "NOT_FOUND") {
+        return { items: [], alias: entry.alias };
+      }
+      throw cause;
+    }
   }
 
   async probe(

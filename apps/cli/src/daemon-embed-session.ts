@@ -48,6 +48,7 @@ export type EmbedErrorCode =
   | "EMBED_SELF_APP_FORBIDDEN"
   | "EMBED_NESTING_FORBIDDEN"
   | "EMBED_REVOKED"
+  | "EMBED_INIT_TIMEOUT"
   | "EMBED_NO_APP_BOUND"
   | "EMBED_NO_UI"
   | "EMBED_SESSION_UNAVAILABLE"
@@ -425,7 +426,14 @@ export interface EmbedHostSessionRecord {
   readonly eventSeq: number;
 }
 
+export interface EmbedSessionManagerOptions {
+  readonly spawnOpenTimeoutMs?: number;
+}
+
+const DEFAULT_EMBED_SPAWN_STARTUP_FALLBACK_MS = 15_000;
+
 export interface EmbedRegistryHost {
+  getStartupTimeoutMs?(): number;
   retainEmbedSave?(
     parent: string,
     child: string,
@@ -494,12 +502,16 @@ export interface EmbedRegistryHost {
   ): void;
   resolveOpenTargetForEmbed(
     spec: EmbedSessionTargetSpec,
+    signal?: AbortSignal,
   ): Promise<ResolvedOpenTarget | null>;
   findReusableSessionForEmbed(
     reuseKey: string,
     eligible?: (id: string) => boolean,
   ): string | null;
-  getInFlightOpenForEmbed(reuseKey: string): {
+  getInFlightOpenForEmbed(
+    reuseKey: string,
+    signal?: AbortSignal,
+  ): {
     readonly promise: Promise<string>;
     readonly ownerSessionId: string | null;
   } | null;
@@ -507,6 +519,7 @@ export interface EmbedRegistryHost {
     spec: EmbedSessionTargetSpec,
     preResolved: ResolvedOpenTarget | null,
     parentSessionId: string,
+    signal?: AbortSignal,
   ): Promise<string>;
   closeSessionForEmbed(
     sessionId: string,
@@ -917,6 +930,7 @@ function mapErrorToJsonRpc(error: unknown): EmbedJsonRpcError {
       error.code === "SESSION_CLOSED" ||
       error.code === "SESSION_NOT_FOUND" ||
       error.code === "EMBED_REVOKED" ||
+      error.code === "EMBED_INIT_TIMEOUT" ||
       error.code === "EMBED_FORBIDDEN" ||
       error.code === "EMBED_NESTING_FORBIDDEN"
     ) {
@@ -958,6 +972,7 @@ interface PendingOpen {
   readonly authorized?: () => boolean;
   readonly controller: AbortController;
   readonly scope?: AbortSignal;
+  readonly revoke: () => void;
   readonly check: () => void;
   readonly release: () => void;
   target?: ResolvedOpenTarget;
@@ -968,6 +983,7 @@ interface PendingOpen {
 export class EmbedSessionManager {
   readonly limits: EmbedLimitsConfig;
   private readonly host: EmbedRegistryHost;
+  private readonly explicitSpawnOpenTimeoutMs: number | undefined;
   private readonly runtimes = new Map<string, AttachmentRuntimeState>();
   private readonly pending = new Map<string, Set<PendingOpen>>();
   private readonly launches = new Map<
@@ -981,9 +997,36 @@ export class EmbedSessionManager {
     Record<string, unknown>
   >();
 
-  constructor(host: EmbedRegistryHost, limits?: Partial<EmbedLimitsConfig>) {
+  constructor(
+    host: EmbedRegistryHost,
+    limits?: Partial<EmbedLimitsConfig>,
+    options?: EmbedSessionManagerOptions,
+  ) {
     this.host = host;
     this.limits = resolveEmbedLimitsConfig(limits);
+    this.explicitSpawnOpenTimeoutMs =
+      options?.spawnOpenTimeoutMs !== undefined
+        ? assertPositiveInteger(
+            options.spawnOpenTimeoutMs,
+            "options.spawnOpenTimeoutMs",
+          )
+        : undefined;
+  }
+
+  private resolveOpenTimeoutMs(kind: EmbedSessionOpenSpec["kind"]): number {
+    if (kind === "session") {
+      return this.limits.initHandshakeTimeoutMs;
+    }
+    if (this.explicitSpawnOpenTimeoutMs !== undefined) {
+      return this.explicitSpawnOpenTimeoutMs;
+    }
+    const startupTimeoutMs =
+      this.host.getStartupTimeoutMs?.() ??
+      DEFAULT_EMBED_SPAWN_STARTUP_FALLBACK_MS;
+    return Math.max(
+      this.limits.initHandshakeTimeoutMs,
+      startupTimeoutMs + this.limits.initHandshakeTimeoutMs,
+    );
   }
 
   getAttachment(embedId: string): EmbedAttachment | undefined {
@@ -1625,12 +1668,46 @@ export class EmbedSessionManager {
     const slots = this.pending.get(parentSessionId) ?? new Set<PendingOpen>();
     this.assertParentCanEmbed(parent, slots.size);
     const controller = new AbortController();
+    const openTimeoutMs = this.resolveOpenTimeoutMs(spec.kind);
+    let abortKind: "revoked" | "timeout" | null = null;
     const revoked = () =>
       new EmbedSessionError("EMBED_REVOKED", "Embedding scope was revoked.");
+    const timedOut = () =>
+      new EmbedSessionError(
+        "EMBED_INIT_TIMEOUT",
+        `Embedding initialization timed out after ${String(openTimeoutMs)}ms.`,
+        { timeoutMs: openTimeoutMs, kind: spec.kind },
+      );
+    const revokePending = () => {
+      abortKind = "revoked";
+      controller.abort();
+    };
+    const timeoutPending = () => {
+      if (abortKind === null && !scope?.aborted && authorized?.() !== false) {
+        abortKind = "timeout";
+      }
+      controller.abort();
+    };
+    const resolveAbortError = (): EmbedSessionError => {
+      if (
+        scope?.aborted ||
+        authorized?.() === false ||
+        (pending.embedId !== undefined &&
+          !this.runtimes.has(pending.embedId)) ||
+        abortKind === "revoked"
+      ) {
+        return revoked();
+      }
+      if (abortKind === "timeout") {
+        return timedOut();
+      }
+      return revoked();
+    };
     const pending: PendingOpen = {
       controller,
       ...(authorized ? { authorized } : {}),
       ...(scope ? { scope } : {}),
+      revoke: revokePending,
       check: () => {
         if (
           controller.signal.aborted ||
@@ -1638,7 +1715,7 @@ export class EmbedSessionManager {
           authorized?.() === false ||
           (pending.embedId && !this.runtimes.has(pending.embedId))
         )
-          throw revoked();
+          throw resolveAbortError();
       },
       release: () => {
         slots.delete(pending);
@@ -1649,18 +1726,15 @@ export class EmbedSessionManager {
     pending.check();
     slots.add(pending);
     this.pending.set(parentSessionId, slots);
-    const cancel = () => {
-      controller.abort();
-    };
-    scope?.addEventListener("abort", cancel, { once: true });
-    const timer = setTimeout(cancel, this.limits.initHandshakeTimeoutMs);
+    scope?.addEventListener("abort", revokePending, { once: true });
+    const timer = setTimeout(timeoutPending, openTimeoutMs);
     timer.unref();
     const cancelled = new Promise<never>((_, reject) => {
       controller.signal.addEventListener(
         "abort",
         () => {
           pending.release();
-          reject(revoked());
+          reject(resolveAbortError());
         },
         { once: true },
       );
@@ -1681,7 +1755,7 @@ export class EmbedSessionManager {
       throw error;
     } finally {
       clearTimeout(timer);
-      scope?.removeEventListener("abort", cancel);
+      scope?.removeEventListener("abort", revokePending);
       pending.release();
     }
   }
@@ -1765,7 +1839,10 @@ export class EmbedSessionManager {
     const preResolved =
       callerAccess.kind === "scoped-app"
         ? await callerAccess.resolveTarget(spec, pending.controller.signal)
-        : await this.host.resolveOpenTargetForEmbed(spec);
+        : await this.host.resolveOpenTargetForEmbed(
+            spec,
+            pending.controller.signal,
+          );
     pending.check();
     if (callerAccess.kind === "scoped-app" && preResolved) {
       pending.target = preResolved;
@@ -1859,7 +1936,10 @@ export class EmbedSessionManager {
           }
         }
 
-        const inFlight = this.host.getInFlightOpenForEmbed(reuseKey);
+        const inFlight = this.host.getInFlightOpenForEmbed(
+          reuseKey,
+          pending.controller.signal,
+        );
         if (inFlight !== null) {
           const createdId = await inFlight.promise;
           pending.check();
@@ -1885,11 +1965,35 @@ export class EmbedSessionManager {
       }
 
       // Spawn new ephemeral child session (registers inFlightOpenByKey synchronously before first await!)
-      const spawnedId = await this.host.spawnOpenTargetForEmbed(
+      const cleanupOrphan = async (childId: string): Promise<void> => {
+        const current = this.host.getEmbedSessionRecord(childId);
+        if (
+          current &&
+          isAvailableStatus(current.status) &&
+          current.ephemeralLifecycle.kind === "ephemeral-active" &&
+          !current.embeddedViewports.size &&
+          !this.host.hasActiveSessionClients(current.sessionId)
+        ) {
+          await this.host
+            .closeSessionForEmbed(current.sessionId, "embed_parent_cleanup")
+            .catch(() => {});
+        }
+      };
+      const spawnPromise = this.host.spawnOpenTargetForEmbed(
         spec,
         preResolved,
         parentSessionId,
+        pending.controller.signal,
       );
+      void spawnPromise
+        .then((childId) => {
+          launch.child = childId;
+          if (!launch.refs) {
+            void cleanupOrphan(childId);
+          }
+        })
+        .catch(() => {});
+      const spawnedId = await spawnPromise;
       launch.child = spawnedId;
       pending.check();
       const spawned = this.host.getEmbedSessionRecord(spawnedId);
@@ -2146,8 +2250,7 @@ export class EmbedSessionManager {
     },
   ): Promise<void> {
     for (const pending of this.pending.get(parentSessionId) ?? []) {
-      if (!options?.scope || pending.scope === options.scope)
-        pending.controller.abort();
+      if (!options?.scope || pending.scope === options.scope) pending.revoke();
     }
     const parent = this.host.getEmbedSessionRecord(parentSessionId);
     const embedIds = parent

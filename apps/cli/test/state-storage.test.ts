@@ -20,6 +20,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { State, type SwarmProjection } from "../src/state.js";
 import { privateDirectory, writePrivate } from "../src/swarm-files.js";
 import { verifyStateStorage } from "../src/state-storage.js";
+import { isVerifiedPrivateDirectory } from "../src/private-parent-cache.js";
 import {
   protectAccountOnly,
   requireAccountOnlyMany,
@@ -129,6 +130,11 @@ describe(
         paths.push(join(path, "saved.json"));
       }
       verifyStateStorage(dir);
+      if (isWindows) {
+        await expect(
+          isVerifiedPrivateDirectory(join(dir, "swarm-daemon")),
+        ).resolves.toBe(true);
+      }
       for (const path of paths)
         expect(JSON.parse(readFileSync(path, "utf8"))).toEqual({
           preserved: true,

@@ -433,6 +433,29 @@ For chat hosts that expect a fixed stdio MCP server (such as VS Code
   Daemon local browser host URL when available. This fallback does not require
   network access from the embedded frame.
 
+## Static Discovery Metadata (`resources/ipab-discovery.v1.json`)
+
+To make an App discoverable by humans and coding agents without spawning it, add
+an optional top-level `discovery` block in `ipab.yaml`:
+
+```yaml
+discovery:
+  mode: editor # "viewer" | "editor" | "tool"
+  capabilities: [read, edit, collaborate]
+  tags: [markdown, notes]
+  summary: Collaborative Markdown editor with live preview
+```
+
+During packaging, the CLI compiles this block into the deterministic sidecar
+resource `resources/ipab-discovery.v1.json` (`version: 1`) without modifying
+`app.json` or the canonical `node-app.v1` Schema CID. External toolchains such
+as `@ipab/open-sdk` can pass through the same `discovery` schema and
+`supportedTypes` declarations so Swarm directory discovery (`ipab app list`,
+`ipab binding list`, and MCP `app_list` / `binding_list`) indexes them
+identically. For newly authored Bundle Types, include top-level JSON Schema
+`title` and `description` fields so directory listings and keyword queries can
+surface human-readable summaries.
+
 ## Embedding child Sessions
 
 An ordinary container needs **both** a request in its immutable App Bundle and
@@ -521,11 +544,15 @@ Distinguish an outer channel failure from the inner JSON-RPC tool response.
 `CHANNEL_UNSUPPORTED` or `CHANNEL_NOT_FOUND` can indicate an old host or
 disabled transport. For `CHANNEL_FORBIDDEN`, check the declaration, final App
 CID and restarted Daemon policy. **Do not retry via Console.** `EMBED_FORBIDDEN`
-means scope or ownership was denied; `EMBED_REVOKED` means the attachment is no
-longer usable. Check type bindings for `EMBED_NO_APP_BOUND`, the selected view
-for `EMBED_NO_UI`, and release unneeded attachments for `EMBED_QUOTA_EXCEEDED`.
-New hosts do not impose a depth limit; old configuration and errors are
-compatibility data only.
+means scope or ownership was denied; `EMBED_REVOKED` means the attachment or
+embedding scope was revoked and is no longer usable; `EMBED_INIT_TIMEOUT` means
+`open` exceeded its initialization budget (cold target spawns inherit the host's
+child startup budget plus `initHandshakeTimeoutMs`, while attaching an existing
+session uses `initHandshakeTimeoutMs`) without revoking the parent embedding
+scope—check child startup health before retrying. Check type bindings for
+`EMBED_NO_APP_BOUND`, the selected view for `EMBED_NO_UI`, and release unneeded
+attachments for `EMBED_QUOTA_EXCEEDED`. New hosts do not impose a depth limit;
+old configuration and errors are compatibility data only.
 
 These names are **internal host grants for the built-in Console**, not an author
 permission menu. Legacy spellings and mixed invalid arrays are rejected. There

@@ -363,12 +363,16 @@ function access(directory: string, initialize: boolean, sealed = false): void {
     unsafe();
 
   if (windows()) {
+    const verifiedSubdirs: string[] = [];
     if (
       windowsStateAccess(
         directory,
         names,
         initialize ? "prepare" : "verify",
         managed,
+        (dirs) => {
+          verifiedSubdirs.push(...dirs);
+        },
       )
     ) {
       if (sealed) unsafe();
@@ -376,6 +380,11 @@ function access(directory: string, initialize: boolean, sealed = false): void {
       return;
     }
     recordVerifiedPrivateDirectorySync(directory);
+    for (const subdir of verifiedSubdirs) {
+      if (directories.includes(subdir)) {
+        recordVerifiedPrivateDirectorySync(join(directory, subdir));
+      }
+    }
   } else {
     if (!root || (!managed && (root.mode & 0o077) !== 0)) unsafe();
     for (const entry of [

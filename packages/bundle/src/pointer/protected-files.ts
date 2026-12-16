@@ -1,61 +1,378 @@
-import { execFile } from "node:child_process";
+import { spawn, type ChildProcess } from "node:child_process";
 import { chmod, lstat, mkdir, readFile, writeFile } from "node:fs/promises";
-import { dirname } from "node:path";
-import { promisify } from "node:util";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
 import { runtime } from "./node-runtime.js";
 
-const execute = promisify(execFile);
-// Paths are passed through the environment, never interpolated into shell code.
-const ACL_CHECK = `
+const WORKER_IDLE_TTL_MS = 15_000;
+const WORKER_BOOT_TIMEOUT_MS = 15_000;
+const WORKER_REQUEST_TIMEOUT_MS = 10_000;
+
+// Paths are passed as base64 frames over stdin, never interpolated into shell code.
+const ACL_WORKER_SCRIPT = `
 $ErrorActionPreference = 'Stop'
-$path = $env:IPAB_SECRET_PATH
-$sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
-if ([IO.Directory]::Exists($path)) { $acl = [IO.Directory]::GetAccessControl($path) }
-else { $acl = [IO.File]::GetAccessControl($path) }
-$rules = $acl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier])
-foreach ($rule in $rules) {
-  if ($rule.AccessControlType -eq 'Allow' -and $rule.IdentityReference.Value -ne $sid) {
-    throw 'File must be accessible only by the current OS account'
-  }
-}
-if ($env:IPAB_SECRET_INHERIT -eq '1') {
-  if ($acl.GetOwner([Security.Principal.SecurityIdentifier]).Value -ne $sid) {
-    throw 'Directory must belong to the current OS account'
-  }
-  $inheritable = $false
-  foreach ($rule in $rules) {
-    if ($rule.AccessControlType -eq 'Allow' -and
-        $rule.IdentityReference.Value -eq $sid -and
-        ($rule.FileSystemRights -band [Security.AccessControl.FileSystemRights]::FullControl) -eq [Security.AccessControl.FileSystemRights]::FullControl -and
-        [int]$rule.InheritanceFlags -eq 3 -and [int]$rule.PropagationFlags -eq 0) {
-      $inheritable = $true
+$sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
+$sidType = [System.Security.Principal.SecurityIdentifier]
+[Console]::Out.WriteLine('READY')
+[Console]::Out.Flush()
+while ($null -ne ($line = [Console]::In.ReadLine())) {
+  if ($line -eq '') { continue }
+  $parts = $line.Split([char]9)
+  $op = $parts[0]
+  try {
+    if ($op -eq 'protect') {
+      if ($parts.Length -ne 2) { throw 'Invalid protect request' }
+      $path = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($parts[1]))
+      $directory = [IO.Directory]::Exists($path)
+      if ($directory) {
+        $acl = [Security.AccessControl.DirectorySecurity]::new()
+        $rule = [Security.AccessControl.FileSystemAccessRule]::new($sid, 'FullControl', 'ContainerInherit,ObjectInherit', 'None', 'Allow')
+      } else {
+        $acl = [Security.AccessControl.FileSecurity]::new()
+        $rule = [Security.AccessControl.FileSystemAccessRule]::new($sid, 'FullControl', 'Allow')
+      }
+      $acl.SetAccessRuleProtection($true, $false)
+      $acl.AddAccessRule($rule)
+      if ($directory) {
+        [System.IO.Directory]::SetAccessControl($path, $acl)
+      } else {
+        [System.IO.File]::SetAccessControl($path, $acl)
+      }
+      [Console]::Out.WriteLine('OK')
+    } elseif ($op -eq 'check') {
+      if ($parts.Length -lt 3) { throw 'Invalid check request' }
+      $inherit = $parts[1] -eq '1'
+      for ($i = 2; $i -lt $parts.Length; $i++) {
+        $path = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($parts[$i]))
+        if ([IO.Directory]::Exists($path)) { $acl = [IO.Directory]::GetAccessControl($path) }
+        else { $acl = [IO.File]::GetAccessControl($path) }
+        $rules = $acl.GetAccessRules($true, $true, $sidType)
+        foreach ($rule in $rules) {
+          if ($rule.AccessControlType -eq 'Allow' -and $rule.IdentityReference.Value -ne $sid.Value) {
+            throw 'File must be accessible only by the current OS account'
+          }
+        }
+        if ($inherit) {
+          if ($acl.GetOwner($sidType).Value -ne $sid.Value) {
+            throw 'Directory must belong to the current OS account'
+          }
+          $inheritable = $false
+          foreach ($rule in $rules) {
+            if ($rule.AccessControlType -eq 'Allow' -and
+                $rule.IdentityReference.Value -eq $sid.Value -and
+                ($rule.FileSystemRights -band [Security.AccessControl.FileSystemRights]::FullControl) -eq [Security.AccessControl.FileSystemRights]::FullControl -and
+                [int]$rule.InheritanceFlags -eq 3 -and [int]$rule.PropagationFlags -eq 0) {
+              $inheritable = $true
+            } else {
+              throw 'Directory must inherit account-only FullControl'
+            }
+          }
+          if (!$inheritable) { throw 'Directory must inherit account-only FullControl' }
+        }
+      }
+      [Console]::Out.WriteLine('OK')
     } else {
-      throw 'Directory must inherit account-only FullControl'
+      throw 'Unknown ACL worker operation'
+    }
+  } catch {
+    $msg = if ($_.Exception -and $_.Exception.Message) { [string]$_.Exception.Message } else { 'Windows ACL operation failed' }
+    $errB64 = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($msg))
+    [Console]::Out.WriteLine('ERR' + [char]9 + $errB64)
+  }
+  [Console]::Out.Flush()
+}
+`;
+
+const ENCODED_WORKER_SCRIPT = Buffer.from(
+  ACL_WORKER_SCRIPT,
+  "utf16le",
+).toString("base64");
+
+function encodePath(path: string): string {
+  return Buffer.from(path, "utf8").toString("base64");
+}
+
+function powershellExecutable(): string {
+  const systemRoot = runtime.process.env.SystemRoot;
+  return systemRoot
+    ? join(
+        systemRoot,
+        "System32",
+        "WindowsPowerShell",
+        "v1.0",
+        "powershell.exe",
+      )
+    : "powershell.exe";
+}
+
+function workerCwd(): string {
+  return runtime.process.env.SystemRoot || tmpdir();
+}
+
+function sanitizedEnv(): NodeJS.ProcessEnv {
+  return Object.fromEntries(
+    Object.entries(runtime.process.env).filter(
+      ([key]) => key.toLowerCase() !== "psmodulepath",
+    ),
+  );
+}
+
+function setHandleRef(target: unknown, ref: boolean): void {
+  if (!target || typeof target !== "object") return;
+  const handle = target as { ref?: () => void; unref?: () => void };
+  if (ref) handle.ref?.();
+  else handle.unref?.();
+}
+
+interface PendingLine {
+  resolve: (line: string) => void;
+  reject: (error: Error) => void;
+  timer: NodeJS.Timeout;
+}
+
+class WindowsAclWorker {
+  private readonly child: ChildProcess;
+  private readonly ready: Promise<void>;
+  private readonly onProcessExit: () => void;
+  private buffer = "";
+  private stderrText = "";
+  private activeLine: PendingLine | null = null;
+  private queue: Promise<void> = Promise.resolve();
+  private inFlight = 0;
+  private idleTimer: NodeJS.Timeout | null = null;
+  private disposed = false;
+
+  constructor(private readonly onDispose: (worker: WindowsAclWorker) => void) {
+    this.child = spawn(
+      powershellExecutable(),
+      [
+        "-NoLogo",
+        "-NoProfile",
+        "-NonInteractive",
+        "-EncodedCommand",
+        ENCODED_WORKER_SCRIPT,
+      ],
+      {
+        windowsHide: true,
+        cwd: workerCwd(),
+        env: sanitizedEnv(),
+        stdio: ["pipe", "pipe", "pipe"],
+      },
+    );
+
+    this.onProcessExit = () => {
+      try {
+        this.child.kill();
+      } catch {
+        // Ignore teardown errors during process exit.
+      }
+    };
+    if (typeof process !== "undefined" && typeof process.once === "function") {
+      process.once("exit", this.onProcessExit);
+    }
+
+    this.child.stdout?.setEncoding("utf8");
+    this.child.stderr?.setEncoding("utf8");
+
+    this.child.stdout?.on("data", (chunk: string | Buffer) => {
+      this.buffer += typeof chunk === "string" ? chunk : chunk.toString("utf8");
+      for (;;) {
+        const nl = this.buffer.indexOf("\n");
+        if (nl === -1) break;
+        const line = this.buffer.slice(0, nl).replace(/\r$/, "");
+        this.buffer = this.buffer.slice(nl + 1);
+        const pending = this.activeLine;
+        if (!pending) {
+          this.fail(new Error("Unexpected output from Windows ACL worker."));
+          return;
+        }
+        this.activeLine = null;
+        clearTimeout(pending.timer);
+        pending.resolve(line);
+      }
+    });
+
+    this.child.stderr?.on("data", (chunk: string | Buffer) => {
+      if (this.stderrText.length < 4096) {
+        this.stderrText +=
+          typeof chunk === "string" ? chunk : chunk.toString("utf8");
+      }
+    });
+
+    this.child.on("error", (error: Error) => {
+      this.fail(error);
+    });
+    this.child.on("exit", (code, signal) => {
+      if (!this.disposed) {
+        const detail = this.stderrText.trim();
+        this.fail(
+          new Error(
+            detail ||
+              `Windows ACL worker exited unexpectedly (code=${String(code)}, signal=${String(signal)}).`,
+          ),
+        );
+      }
+    });
+
+    this.ready = this.readLine(WORKER_BOOT_TIMEOUT_MS).then((line) => {
+      if (line !== "READY") {
+        throw new Error(`Unexpected Windows ACL worker banner: ${line}`);
+      }
+    });
+    this.ready.catch(() => {
+      // Errors are surfaced to callers awaiting this.ready.
+    });
+  }
+
+  private setReferenced(referenced: boolean): void {
+    setHandleRef(this.child, referenced);
+    setHandleRef(this.child.stdin, referenced);
+    setHandleRef(this.child.stdout, referenced);
+    setHandleRef(this.child.stderr, referenced);
+  }
+
+  private clearIdleTimer(): void {
+    if (this.idleTimer !== null) {
+      clearTimeout(this.idleTimer);
+      this.idleTimer = null;
     }
   }
-  if (!$inheritable) { throw 'Directory must inherit account-only FullControl' }
+
+  private scheduleIdleShutdown(): void {
+    this.clearIdleTimer();
+    if (this.disposed || this.inFlight > 0) return;
+    this.setReferenced(false);
+    this.idleTimer = setTimeout(() => {
+      this.close();
+    }, WORKER_IDLE_TTL_MS);
+    this.idleTimer.unref();
+  }
+
+  private readLine(timeoutMs: number): Promise<string> {
+    if (this.disposed) {
+      return Promise.reject(new Error("Windows ACL worker is closed."));
+    }
+    return new Promise<string>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        if (this.activeLine?.timer === timer) {
+          this.activeLine = null;
+          const error = new Error(
+            `Windows ACL worker timed out after ${String(timeoutMs)}ms.`,
+          );
+          this.fail(error);
+          reject(error);
+        }
+      }, timeoutMs);
+      this.activeLine = { resolve, reject, timer };
+    });
+  }
+
+  private fail(error: Error): void {
+    if (this.disposed) return;
+    this.disposed = true;
+    this.clearIdleTimer();
+    if (typeof process !== "undefined" && typeof process.off === "function") {
+      process.off("exit", this.onProcessExit);
+    }
+    this.onDispose(this);
+    const pending = this.activeLine;
+    if (pending) {
+      this.activeLine = null;
+      clearTimeout(pending.timer);
+      pending.reject(error);
+    }
+    try {
+      this.child.kill();
+    } catch {
+      // Ignore kill errors when worker already exited.
+    }
+  }
+
+  close(): void {
+    if (this.disposed) return;
+    this.disposed = true;
+    this.clearIdleTimer();
+    if (typeof process !== "undefined" && typeof process.off === "function") {
+      process.off("exit", this.onProcessExit);
+    }
+    this.onDispose(this);
+    const pending = this.activeLine;
+    if (pending) {
+      this.activeLine = null;
+      clearTimeout(pending.timer);
+      pending.reject(new Error("Windows ACL worker was closed."));
+    }
+    try {
+      this.child.stdin?.end();
+      this.child.kill();
+    } catch {
+      // Ignore close errors.
+    }
+  }
+
+  request(frame: string): Promise<void> {
+    this.inFlight++;
+    this.clearIdleTimer();
+    this.setReferenced(true);
+
+    const run = async (): Promise<void> => {
+      await this.ready;
+      if (this.disposed || !this.child.stdin) {
+        throw new Error("Windows ACL worker stdin is unavailable.");
+      }
+      const linePromise = this.readLine(WORKER_REQUEST_TIMEOUT_MS);
+      const written = new Promise<void>((resolve, reject) => {
+        this.child.stdin!.write(`${frame}\n`, (error) => {
+          if (error) reject(error);
+          else resolve();
+        });
+      });
+      await written;
+      const line = await linePromise;
+      if (line === "OK") return;
+      if (line.startsWith("ERR\t")) {
+        const message = Buffer.from(line.slice(4), "base64").toString("utf8");
+        throw new Error(message || "Windows ACL check failed");
+      }
+      const protocolError = new Error(
+        `Unexpected Windows ACL worker response: ${line}`,
+      );
+      this.fail(protocolError);
+      throw protocolError;
+    };
+
+    const next = this.queue.then(run, run);
+    this.queue = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    return next.finally(() => {
+      this.inFlight--;
+      if (this.inFlight === 0 && !this.disposed) {
+        this.scheduleIdleShutdown();
+      }
+    });
+  }
 }
-`;
-const ACL_PROTECT = `
-$ErrorActionPreference = 'Stop'
-$path = $env:IPAB_SECRET_PATH
-$sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
-$directory = [IO.Directory]::Exists($path)
-if ($directory) {
-  $acl = [Security.AccessControl.DirectorySecurity]::new()
-  $rule = [Security.AccessControl.FileSystemAccessRule]::new($sid, 'FullControl', 'ContainerInherit,ObjectInherit', 'None', 'Allow')
-} else {
-  $acl = [Security.AccessControl.FileSecurity]::new()
-  $rule = [Security.AccessControl.FileSystemAccessRule]::new($sid, 'FullControl', 'Allow')
+
+let activeWindowsAclWorker: WindowsAclWorker | null = null;
+
+function getWindowsAclWorker(): WindowsAclWorker {
+  if (!activeWindowsAclWorker) {
+    activeWindowsAclWorker = new WindowsAclWorker((worker) => {
+      if (activeWindowsAclWorker === worker) {
+        activeWindowsAclWorker = null;
+      }
+    });
+  }
+  return activeWindowsAclWorker;
 }
-$acl.SetAccessRuleProtection($true, $false)
-$acl.AddAccessRule($rule)
-if ($directory) {
-  [System.IO.Directory]::SetAccessControl($path, $acl)
-} else {
-  [System.IO.File]::SetAccessControl($path, $acl)
+
+export function closeWindowsAclWorker(): void {
+  activeWindowsAclWorker?.close();
+  activeWindowsAclWorker = null;
 }
-`;
+
 export interface FileAccessIO {
   platform: string;
   uid: number | undefined;
@@ -74,53 +391,15 @@ const accessIO = (): FileAccessIO => ({
   uid: runtime.process.getuid?.(),
   inspect: lstat,
   aclMany: async (paths) => {
-    const source = `foreach ($path in (ConvertFrom-Json $env:IPAB_SECRET_PATHS)) {\n${ACL_CHECK.replace("$path = $env:IPAB_SECRET_PATH", "")}\n}`;
-    const script = btoa(
-      source
-        .split("")
-        .map((char) => char + "\0")
-        .join(""),
-    );
-    await execute(
-      "powershell.exe",
-      ["-NoProfile", "-NonInteractive", "-EncodedCommand", script],
-      {
-        windowsHide: true,
-        env: {
-          ...Object.fromEntries(
-            Object.entries(runtime.process.env).filter(
-              ([key]) => key.toLowerCase() !== "psmodulepath",
-            ),
-          ),
-          IPAB_SECRET_PATHS: JSON.stringify(paths),
-          IPAB_SECRET_INHERIT: "0",
-        },
-      },
-    );
+    if (paths.length === 0) return;
+    const frame = `check\t0\t${paths.map(encodePath).join("\t")}`;
+    await getWindowsAclWorker().request(frame);
   },
   acl: async (path, protect, inherit = false) => {
-    const script = btoa(
-      (protect ? ACL_PROTECT : ACL_CHECK)
-        .split("")
-        .map((char) => char + "\0")
-        .join(""),
-    );
-    await execute(
-      "powershell.exe",
-      ["-NoProfile", "-NonInteractive", "-EncodedCommand", script],
-      {
-        windowsHide: true,
-        env: {
-          ...Object.fromEntries(
-            Object.entries(runtime.process.env).filter(
-              ([key]) => key.toLowerCase() !== "psmodulepath",
-            ),
-          ),
-          IPAB_SECRET_PATH: path,
-          IPAB_SECRET_INHERIT: inherit ? "1" : "0",
-        },
-      },
-    );
+    const frame = protect
+      ? `protect\t${encodePath(path)}`
+      : `check\t${inherit ? "1" : "0"}\t${encodePath(path)}`;
+    await getWindowsAclWorker().request(frame);
   },
 });
 export async function requireAccountOnly(

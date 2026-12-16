@@ -83,7 +83,7 @@ export {
   formatNameReference,
   templateName,
 } from "./name-reference.js";
-import { appSchemaCid } from "./app-definition.js";
+import { appDescription, appSchemaCid } from "./app-definition.js";
 import {
   State,
   createAssociation,
@@ -123,7 +123,12 @@ import { inspectTemplate, templatePublicationSource } from "./templates.js";
 import { seedSkillSource } from "./skill-source.js";
 import { inspectSkillBundle, skillSchema } from "./skill-definition.js";
 import {
+  DEFAULT_SWARM_APP_PATH,
+  DEFAULT_SWARM_BINDING_PATH,
+  DEFAULT_SWARM_SKILL_PATH,
+  DEFAULT_SWARM_TEMPLATE_PATH,
   parseSwarmMeta,
+  resolveSwarmRootPaths,
   swarmMetaType,
   swarmMetaSchema,
   swarmRootType,
@@ -182,7 +187,7 @@ export interface Snapshot {
     cid: string;
     configUrl?: string;
     unixfsRoot?: {
-      version: 7;
+      version: 7 | 8;
       entryFile: string;
       typeFile: string;
     };
@@ -360,9 +365,12 @@ async function ensureLocalSwarm(
     await writeV7RootBundle(
       context.store,
       {
-        templatePath: "ipab/templates",
-        registryPath: "ipab/registry",
-        skillPath: "ipab/skills",
+        appPath: DEFAULT_SWARM_APP_PATH,
+        bindingPath: DEFAULT_SWARM_BINDING_PATH,
+        registryPath: DEFAULT_SWARM_BINDING_PATH,
+        templatePath: DEFAULT_SWARM_TEMPLATE_PATH,
+        skillPath: DEFAULT_SWARM_SKILL_PATH,
+        rootVersion: 8,
       },
       LOCAL_SWARM_URL,
     ),
@@ -1279,7 +1287,9 @@ async function writeStateBundle(
   const value = parseSwarmState({
     v: configUrl === undefined ? 5 : 6,
     ...(configUrl === undefined ? {} : { configUrl }),
-    ...meta,
+    templatePath: meta.templatePath,
+    registryPath: meta.registryPath,
+    ...(meta.skillPath !== undefined ? { skillPath: meta.skillPath } : {}),
     names,
   });
   return jsonBundle(
@@ -1298,13 +1308,14 @@ async function writeV7RootBundle(
   configUrl: string,
 ): Promise<string> {
   const meta = parseSwarmMeta(configuration);
-  if (!meta.skillPath) throw new HostError("Swarm v7 root requires skillPath.");
+  if (!meta.skillPath) throw new HostError("Swarm root requires skillPath.");
   const value = parseSwarmRootState({
-    v: 7,
+    v: 8,
     configUrl,
-    templatePath: meta.templatePath,
-    registryPath: meta.registryPath,
+    appPath: meta.appPath,
+    bindingPath: meta.bindingPath,
     skillPath: meta.skillPath,
+    templatePath: meta.templatePath,
   });
   return jsonBundle(store, swarmRootType, value);
 }
@@ -1324,7 +1335,7 @@ async function readV7Root(store: IpfsStore, cid: CID): Promise<Snapshot> {
   });
   if (!isSwarmRootSchema(bundle.schemaKey))
     throw new HostError(
-      "Swarm v7 UnixFS root does not match the exact v7 root schema.",
+      "Swarm UnixFS root does not match the exact v7 or v8 root schema.",
     );
   const raw: unknown = JSON.parse(
     new TextDecoder("utf-8", { fatal: true }).decode(
@@ -1332,11 +1343,8 @@ async function readV7Root(store: IpfsStore, cid: CID): Promise<Snapshot> {
     ),
   );
   const value = parseSwarmRootState(raw);
-  const meta = parseSwarmMeta({
-    templatePath: value.templatePath,
-    registryPath: value.registryPath,
-    skillPath: value.skillPath,
-  });
+  const paths = resolveSwarmRootPaths(value);
+  const meta = parseSwarmMeta(paths);
   return {
     v: 2,
     names: {},
@@ -1345,7 +1353,7 @@ async function readV7Root(store: IpfsStore, cid: CID): Promise<Snapshot> {
       cid: rootKey,
       configUrl: value.configUrl,
       unixfsRoot: {
-        version: 7,
+        version: value.v,
         entryFile: bundle.manifest.entry,
         typeFile: bundle.manifest.type,
       },
@@ -3001,11 +3009,11 @@ async function registryAssociations(
 ): Promise<Association[]> {
   assertNamesRegistry(header.snapshot);
   const meta = await swarmMeta(context, header);
-  const prefix = `${meta.registryPath}/`;
+  const prefix = `${meta.bindingPath}/`;
   const entries = await listSubtreeNames(
     context.store,
     header.snapshot,
-    meta.registryPath,
+    meta.bindingPath,
     true,
   );
   const result: Association[] = [];
@@ -3046,7 +3054,7 @@ export async function swarmAssociation(
       const cid = await resolveSnapshotName(
         context.store,
         current.snapshot,
-        formalName(`${meta.registryPath}/${schemaCid}`),
+        formalName(`${meta.bindingPath}/${schemaCid}`),
       );
       return cid
         ? createAssociation(schemaCid, cid.toString(), ["%"])
@@ -3072,6 +3080,361 @@ export async function swarmAssociation(
   return ctx.header === cachedHeader
     ? cachedResult
     : findAssociation(ctx.header);
+}
+
+const APP_NAME_PATTERN = /^[a-z0-9](?:[a-z0-9._-]{0,62}[a-z0-9])?$/;
+
+function tryParseCidV1(raw: string): CID | null {
+  try {
+    const parsed = CID.parse(raw);
+    return parsed.version === 1 ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+export function validateAppName(raw: string): string {
+  if (
+    typeof raw !== "string" ||
+    !APP_NAME_PATTERN.test(raw) ||
+    raw.includes("..") ||
+    tryParseCidV1(raw) !== null
+  ) {
+    throw new HostError(
+      `Invalid App name "${raw}". Use 1..64 lowercase ASCII letters, digits, ".", "_", or "-" starting and ending with an alphanumeric character (not a CID or URI).`,
+      2,
+      "VALIDATION_ERROR",
+      "validation",
+    );
+  }
+  return raw;
+}
+
+export async function validateAppBundle(
+  store: IpfsStore,
+  appCid: string,
+  signal?: AbortSignal,
+): Promise<string> {
+  let canonical: string;
+  try {
+    canonical = exactCid(appCid);
+  } catch (cause) {
+    const error = new HostError(
+      "App entries must directly reference a validated node-app.v1 App Bundle CID.",
+      2,
+      "INVALID_APP_BUNDLE",
+      "validation",
+    );
+    error.cause = cause;
+    throw error;
+  }
+  try {
+    const bundle = await openBundle(CID.parse(canonical), {
+      resolveCid: (cid, req) =>
+        store.block.get(
+          cid.toString(),
+          req.signal ? { signal: req.signal } : undefined,
+        ),
+      ...(signal ? { signal } : {}),
+    });
+    if (
+      bundle.schemaKey !== appSchemaCid.toString() ||
+      bundle.validation.status !== "validated"
+    ) {
+      throw new HostError(
+        "App entries must directly reference a validated node-app.v1 App Bundle CID.",
+        2,
+        "INVALID_APP_BUNDLE",
+        "validation",
+      );
+    }
+    const rawEntry: unknown = JSON.parse(
+      new TextDecoder("utf-8", { fatal: true }).decode(
+        await bytes(
+          await bundle.readFile(
+            bundle.manifest.entry,
+            signal ? { signal } : {},
+          ),
+          1024 * 1024,
+        ),
+      ),
+    );
+    appDescription(rawEntry);
+    return canonical;
+  } catch (cause) {
+    if (cause instanceof HostError && cause.code === "INVALID_APP_BUNDLE") {
+      throw cause;
+    }
+    const error = new HostError(
+      "App entries must directly reference a validated node-app.v1 App Bundle CID.",
+      2,
+      "INVALID_APP_BUNDLE",
+      "validation",
+    );
+    error.cause = cause;
+    throw error;
+  }
+}
+
+export interface SwarmAppEntry {
+  readonly name: string;
+  readonly path: string;
+  readonly cid: string;
+}
+
+export async function swarmApps(
+  context: SwarmContext,
+  configUrl: string,
+): Promise<SwarmAppEntry[]> {
+  const ctx = await swarmFs.readSwarmFsSnapshot(context, configUrl, {
+    mode: "active",
+    shouldRefresh: (current) => !hasMeta(current.snapshot),
+  });
+  const meta = await swarmMeta(context, ctx.header);
+  const prefix = `${meta.appPath}/`;
+  const entries = await listSubtreeNames(
+    context.store,
+    ctx.header.snapshot,
+    meta.appPath,
+    true,
+  );
+  const result: SwarmAppEntry[] = [];
+  for (const { name: fullName, cid } of entries) {
+    if (!fullName.startsWith(prefix)) continue;
+    const shortName = fullName.slice(prefix.length);
+    try {
+      validateAppName(shortName);
+    } catch {
+      continue;
+    }
+    result.push({ name: shortName, path: fullName, cid: cid.toString() });
+  }
+  return result.sort((a, b) =>
+    a.name < b.name ? -1 : a.name > b.name ? 1 : 0,
+  );
+}
+
+export async function resolveSwarmApp(
+  context: SwarmContext,
+  configUrl: string,
+  name: string,
+  mode: "active" | "local-first" = "active",
+): Promise<SwarmAppEntry | undefined> {
+  const validName = validateAppName(name);
+  const ctx = await swarmFs.readSwarmFsSnapshot(context, configUrl, {
+    mode: "active",
+    preferLocalCache: mode === "local-first",
+    shouldRefresh: (current) => !hasMeta(current.snapshot),
+  });
+  const meta = await swarmMeta(context, ctx.header);
+  const path = formalName(`${meta.appPath}/${validName}`);
+  const cid = await resolveSnapshotName(
+    context.store,
+    ctx.header.snapshot,
+    path,
+  );
+  return cid ? { name: validName, path, cid: cid.toString() } : undefined;
+}
+
+export async function setSwarmApp(
+  context: SwarmContext,
+  configUrl: string,
+  params: {
+    readonly name: string;
+    readonly cid: string;
+    readonly replace?: boolean;
+    readonly expect?: string | null;
+  },
+): Promise<{
+  readonly swarm: string;
+  readonly name: string;
+  readonly path: string;
+  readonly cid: string;
+  readonly updated: boolean;
+}> {
+  const name = validateAppName(params.name);
+  if (params.replace && params.expect !== undefined) {
+    throw new HostError(
+      "Cannot specify both --replace and --expect.",
+      2,
+      "VALIDATION_ERROR",
+      "validation",
+    );
+  }
+  const expectedCid =
+    params.expect === undefined || params.expect === null
+      ? params.expect
+      : exactCid(params.expect);
+  await swarmFsTransport.pointer(context, configUrl);
+  const targetCid = await validateAppBundle(context.store, params.cid);
+  const roots = await dependencies(context.store, targetCid);
+  const committed = await swarmFs.commitSwarmPaths(context, configUrl, {
+    allowLegacyNames: true,
+    refreshAfterCommit: false,
+    plan: async (planCtx) => {
+      assertNamesRegistry(planCtx.snapshot);
+      const meta = await swarmMeta(context, { snapshot: planCtx.snapshot });
+      const path = formalName(`${meta.appPath}/${name}`);
+      const existingCid = (await planCtx.resolve(path))?.toString() ?? null;
+      if (expectedCid !== undefined) {
+        if (existingCid !== expectedCid) {
+          throw new HostError(
+            `App "${name}" has changed (expected ${expectedCid ?? "absent"}, found ${existingCid ?? "absent"}).`,
+            3,
+            "EDIT_CONFLICT",
+            "publication",
+          );
+        }
+        if (existingCid === targetCid) {
+          return {
+            kind: "noop",
+            result: {
+              swarm: configUrl,
+              name,
+              path,
+              cid: targetCid,
+              updated: false,
+            },
+          };
+        }
+      } else {
+        if (existingCid === targetCid) {
+          return {
+            kind: "noop",
+            result: {
+              swarm: configUrl,
+              name,
+              path,
+              cid: targetCid,
+              updated: false,
+            },
+          };
+        }
+        if (existingCid !== null && !params.replace) {
+          throw new HostError(
+            `App "${name}" already exists with a different CID; pass --replace to overwrite.`,
+            3,
+            "EDIT_CONFLICT",
+            "publication",
+          );
+        }
+      }
+      return {
+        kind: "commit",
+        operations: [{ op: "set", path, targetCid: CID.parse(targetCid) }],
+        recursiveRoots: roots,
+        result: {
+          swarm: configUrl,
+          name,
+          path,
+          cid: targetCid,
+          updated: true,
+        },
+      };
+    },
+    messages: {
+      unconfirmed: (cause, url) =>
+        `App registration unconfirmed for ${url}: ${message(cause)}.`,
+      headBusy: (url) => `HEAD is busy for ${url}; retry the App update.`,
+    },
+  });
+  return committed.result;
+}
+
+export async function removeSwarmApp(
+  context: SwarmContext,
+  configUrl: string,
+  params: {
+    readonly name: string;
+    readonly expect?: string;
+  },
+): Promise<{
+  readonly swarm: string;
+  readonly name: string;
+  readonly path: string;
+  readonly removedCid: string;
+  readonly referencedByBindings: string[];
+  readonly warning: string | null;
+}> {
+  const name = validateAppName(params.name);
+  const expectedCid =
+    params.expect !== undefined ? exactCid(params.expect) : undefined;
+  await swarmFsTransport.pointer(context, configUrl);
+  const committed = await swarmFs.commitSwarmPaths(context, configUrl, {
+    allowLegacyNames: true,
+    refreshAfterCommit: false,
+    plan: async (planCtx) => {
+      assertNamesRegistry(planCtx.snapshot);
+      const meta = await swarmMeta(context, { snapshot: planCtx.snapshot });
+      const path = formalName(`${meta.appPath}/${name}`);
+      const existingCid = (await planCtx.resolve(path))?.toString() ?? null;
+      if (!existingCid) {
+        throw new HostError(
+          `App "${name}" does not exist.`,
+          1,
+          "NOT_FOUND",
+          "validation",
+        );
+      }
+      if (expectedCid !== undefined && existingCid !== expectedCid) {
+        throw new HostError(
+          `App "${name}" has changed (expected ${expectedCid}, found ${existingCid}).`,
+          3,
+          "EDIT_CONFLICT",
+          "publication",
+        );
+      }
+      const bindingEntries = await listSubtreeNames(
+        context.store,
+        planCtx.snapshot,
+        meta.bindingPath,
+        true,
+      );
+      const bindingPrefix = `${meta.bindingPath}/`;
+      const refSet = new Set<string>();
+      for (const entry of bindingEntries) {
+        if (!entry.name.startsWith(bindingPrefix)) continue;
+        const schemaCid = entry.name.slice(bindingPrefix.length);
+        try {
+          if (
+            exactCid(schemaCid, true) === schemaCid &&
+            entry.cid.toString() === existingCid
+          ) {
+            refSet.add(schemaCid);
+          }
+        } catch {
+          // Ignore non-schema entries
+        }
+      }
+      const referencedByBindings = [...refSet].sort((a, b) =>
+        a < b ? -1 : a > b ? 1 : 0,
+      );
+      const warning =
+        referencedByBindings.length > 0
+          ? `App CID ${existingCid} is still referenced by ${String(referencedByBindings.length)} default binding(s): ${referencedByBindings.join(", ")}. Update or remove them explicitly with "ipab binding set" / "ipab binding rm".`
+          : null;
+      return {
+        kind: "commit",
+        operations: [{ op: "delete", path }],
+        recursiveRoots: [],
+        retainedRecursive: [],
+        result: {
+          swarm: configUrl,
+          name,
+          path,
+          removedCid: existingCid,
+          referencedByBindings,
+          warning,
+        },
+      };
+    },
+    messages: {
+      unconfirmed: (cause, url) =>
+        `App removal unconfirmed for ${url}: ${message(cause)}.`,
+      headBusy: (url) => `HEAD is busy for ${url}; retry the App removal.`,
+    },
+  });
+  return committed.result;
 }
 export function prepareNamesPublication(
   context: SwarmContext,
@@ -3115,7 +3478,7 @@ async function editSwarmAssociation(
     plan: async (planCtx) => {
       assertNamesRegistry(planCtx.snapshot);
       const meta = await swarmMeta(context, { snapshot: planCtx.snapshot });
-      const name = formalName(`${meta.registryPath}/${schemaCid}`);
+      const name = formalName(`${meta.bindingPath}/${schemaCid}`);
       const oldCid = (await planCtx.resolve(name))?.toString();
       if (association) {
         if (oldCid === association.appCid)

@@ -173,8 +173,35 @@ export interface DaemonMcpBackend {
     readonly key?: string;
   }): Promise<Record<string, unknown>>;
 
-  // Apps
+  // Apps & Bindings
   appList(params: {
+    readonly swarm?: string;
+    readonly query?: string;
+  }): Promise<Record<string, unknown>>;
+  appInspect(params: {
+    readonly app: string;
+    readonly swarm?: string;
+  }): Promise<Record<string, unknown>>;
+  appSet(params: {
+    readonly name: string;
+    readonly appRef: string;
+    readonly swarm?: string;
+    readonly replace?: boolean;
+    readonly expectCid?: string;
+  }): Promise<Record<string, unknown>>;
+  appRm(params: {
+    readonly name: string;
+    readonly swarm?: string;
+    readonly expectCid?: string;
+  }): Promise<Record<string, unknown>>;
+  bindingList(params: {
+    readonly swarm?: string;
+    readonly query?: string;
+    readonly onlyBound?: boolean;
+  }): Promise<Record<string, unknown>>;
+  bindingInspect(params: {
+    readonly schemaCid?: string;
+    readonly target?: string;
     readonly swarm?: string;
   }): Promise<Record<string, unknown>>;
   appResolve(params: {
@@ -1024,13 +1051,136 @@ export const DAEMON_STATIC_TOOLS: readonly Tool[] = [
     annotations: { readOnlyHint: true },
   },
 
-  // ---- 5. Apps ----
+  // ---- 5. Apps & Bindings ----
   {
     name: "app_list",
-    description: "List registered Apps and schema associations in a Swarm.",
+    description:
+      "List registered Apps, their supported types, discovery metadata, and default bindings in a Swarm.",
     inputSchema: {
       type: "object",
       properties: {
+        swarm: { type: "string", description: "Swarm alias or URL." },
+        query: {
+          type: "string",
+          description:
+            "Optional whitespace-separated AND keywords to filter Apps across names, descriptions, discovery tags/capabilities, supported types, and Type Skills.",
+        },
+      },
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: true },
+  },
+  {
+    name: "app_inspect",
+    description:
+      "Inspect full static metadata, discovery hints, and supported Bundle Types of an App in a Swarm.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        app: {
+          type: "string",
+          description:
+            "App name in ipab/apps/<name>, ipab:// URI, or exact App Bundle CID.",
+        },
+        swarm: { type: "string", description: "Swarm alias or URL." },
+      },
+      required: ["app"],
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: true },
+  },
+  {
+    name: "app_set",
+    description:
+      "Register or update a validated node-app.v1 App Bundle under ipab/apps/<name> in a Swarm.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        name: {
+          type: "string",
+          description: "Short App name (lowercase alphanumeric, ., _, -).",
+        },
+        appRef: {
+          type: "string",
+          description: "App Bundle CID, ipab:// URI, or builtin:// reference.",
+        },
+        swarm: { type: "string", description: "Swarm alias or URL." },
+        replace: {
+          type: "boolean",
+          description:
+            "Overwrite an existing App entry with a different CID (mutually exclusive with expectCid).",
+        },
+        expectCid: {
+          type: "string",
+          description:
+            "Expected current CID for CAS protection (mutually exclusive with replace).",
+        },
+      },
+      required: ["name", "appRef"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "app_rm",
+    description:
+      "Remove an App entry from ipab/apps/<name> in a Swarm (never silently deletes default bindings).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        name: {
+          type: "string",
+          description: "Short App name to remove.",
+        },
+        swarm: { type: "string", description: "Swarm alias or URL." },
+        expectCid: {
+          type: "string",
+          description: "Optional expected current CID for CAS protection.",
+        },
+      },
+      required: ["name"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "binding_list",
+    description:
+      "List Bundle Types (Schemas), their default App bindings, candidate Apps, and Type Skill summaries in a Swarm.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        swarm: { type: "string", description: "Swarm alias or URL." },
+        query: {
+          type: "string",
+          description:
+            "Optional whitespace-separated AND keywords to filter types across Schema titles/descriptions, Type Skills, and default/candidate Apps.",
+        },
+        onlyBound: {
+          type: "boolean",
+          description:
+            "If true, return only types with an explicit default binding (default: false).",
+        },
+      },
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: true },
+  },
+  {
+    name: "binding_inspect",
+    description:
+      "Inspect a Bundle Type's full decoded JSON Schema, default App, candidate Apps, and Type Skill summary.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        schemaCid: {
+          type: "string",
+          description:
+            "Schema CID or builtin://schema/<name> URI (mutually exclusive with target).",
+        },
+        target: {
+          type: "string",
+          description:
+            "Target Bundle CID or ipab:// URI whose Schema should be inspected (mutually exclusive with schemaCid).",
+        },
         swarm: { type: "string", description: "Swarm alias or URL." },
       },
       additionalProperties: false,
@@ -1040,7 +1190,7 @@ export const DAEMON_STATIC_TOOLS: readonly Tool[] = [
   {
     name: "app_resolve",
     description:
-      "Resolve the default Open App for a target Bundle or Schema CID.",
+      "Resolve the default Open App (and candidate Apps / Schema / Type Skill metadata) for a target Bundle or Schema CID.",
     inputSchema: {
       type: "object",
       properties: {
@@ -1061,7 +1211,7 @@ export const DAEMON_STATIC_TOOLS: readonly Tool[] = [
   },
   {
     name: "app_associate",
-    description: "Set or remove a Schema-to-App association in a Swarm.",
+    description: "Set or remove a Schema-to-App default binding in a Swarm.",
     inputSchema: {
       type: "object",
       properties: {
@@ -1077,7 +1227,8 @@ export const DAEMON_STATIC_TOOLS: readonly Tool[] = [
         },
         appRef: {
           type: "string",
-          description: "App CID or reference (required for set).",
+          description:
+            "App name in ipab/apps/<name>, App CID, ipab:// URI, or builtin:// reference (required for set).",
         },
         swarm: { type: "string", description: "Swarm alias or URL." },
       },
@@ -1227,6 +1378,23 @@ const STATIC_RESOURCES: readonly Resource[] = [
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function assertAllowedArgs(
+  args: Record<string, unknown>,
+  allowed: readonly string[],
+): void {
+  const allowedSet = new Set(allowed);
+  for (const key of Object.keys(args)) {
+    if (!allowedSet.has(key)) {
+      throw new SessionRegistryError(
+        "VALIDATION_ERROR",
+        `Unknown parameter "${key}".`,
+        { field: key },
+        2,
+      );
+    }
+  }
 }
 
 function strArg(
@@ -2334,16 +2502,122 @@ export class DaemonMcpServer {
         );
       }
 
-      // ---- 5. Apps ----
+      // ---- 5. Apps & Bindings ----
       case "app_list": {
+        assertAllowedArgs(args, ["swarm", "query"]);
         const swarm = strArg(args, "swarm");
-        const data = await backend.appList(
-          swarm !== undefined ? { swarm } : {},
-        );
+        const query = strArg(args, "query");
+        const data = await backend.appList({
+          ...(swarm !== undefined ? { swarm } : {}),
+          ...(query !== undefined ? { query } : {}),
+        });
         const apps = Array.isArray(data.apps) ? data.apps : [];
         return okResult(`Found ${apps.length} registered App(s).`, data);
       }
+      case "app_inspect": {
+        assertAllowedArgs(args, ["app", "swarm"]);
+        const app = strArg(args, "app", true);
+        const swarm = strArg(args, "swarm");
+        const data = await backend.appInspect({
+          app,
+          ...(swarm !== undefined ? { swarm } : {}),
+        });
+        const appRecord = isRecord(data.app) ? data.app : {};
+        return okResult(
+          `Inspected App "${displayVal(appRecord.name, app)}" (${displayVal(appRecord.cid)}).`,
+          data,
+        );
+      }
+      case "app_set": {
+        assertAllowedArgs(args, [
+          "name",
+          "appRef",
+          "swarm",
+          "replace",
+          "expectCid",
+        ]);
+        const appName = strArg(args, "name", true);
+        const appRef = strArg(args, "appRef", true);
+        const swarm = strArg(args, "swarm");
+        const replace = boolArg(args, "replace");
+        const expectCid = strArg(args, "expectCid");
+        const data = await backend.appSet({
+          name: appName,
+          appRef,
+          ...(swarm !== undefined ? { swarm } : {}),
+          ...(replace !== undefined ? { replace } : {}),
+          ...(expectCid !== undefined ? { expectCid } : {}),
+        });
+        return okResult(
+          `App "${appName}" set to ${displayVal(data.cid)} at ${displayVal(data.path)} (updated=${displayVal(data.updated, "true")}).`,
+          data,
+        );
+      }
+      case "app_rm": {
+        assertAllowedArgs(args, ["name", "swarm", "expectCid"]);
+        const appName = strArg(args, "name", true);
+        const swarm = strArg(args, "swarm");
+        const expectCid = strArg(args, "expectCid");
+        const data = await backend.appRm({
+          name: appName,
+          ...(swarm !== undefined ? { swarm } : {}),
+          ...(expectCid !== undefined ? { expectCid } : {}),
+        });
+        const warnSuffix =
+          typeof data.warning === "string" && data.warning.length > 0
+            ? ` Warning: ${data.warning}`
+            : "";
+        return okResult(
+          `Removed App "${appName}" (${displayVal(data.removedCid)}).${warnSuffix}`,
+          data,
+        );
+      }
+      case "binding_list": {
+        assertAllowedArgs(args, ["swarm", "query", "onlyBound"]);
+        const swarm = strArg(args, "swarm");
+        const query = strArg(args, "query");
+        const onlyBound = boolArg(args, "onlyBound");
+        const data = await backend.bindingList({
+          ...(swarm !== undefined ? { swarm } : {}),
+          ...(query !== undefined ? { query } : {}),
+          ...(onlyBound !== undefined ? { onlyBound } : {}),
+        });
+        const items = Array.isArray(data.items) ? data.items : [];
+        return okResult(`Found ${items.length} Bundle Type(s).`, data);
+      }
+      case "binding_inspect": {
+        assertAllowedArgs(args, ["schemaCid", "target", "swarm"]);
+        const schemaCid = strArg(args, "schemaCid");
+        const target = strArg(args, "target");
+        const swarm = strArg(args, "swarm");
+        if (schemaCid !== undefined && target !== undefined) {
+          throw new SessionRegistryError(
+            "VALIDATION_ERROR",
+            'Parameters "schemaCid" and "target" are mutually exclusive.',
+            {},
+            2,
+          );
+        }
+        if (schemaCid === undefined && target === undefined) {
+          throw new SessionRegistryError(
+            "VALIDATION_ERROR",
+            'Either "schemaCid" or "target" is required for binding_inspect.',
+            {},
+            2,
+          );
+        }
+        const data = await backend.bindingInspect({
+          ...(schemaCid !== undefined ? { schemaCid } : {}),
+          ...(target !== undefined ? { target } : {}),
+          ...(swarm !== undefined ? { swarm } : {}),
+        });
+        return okResult(
+          `Inspected Schema ${displayVal(data.schemaCid)} (${displayVal(data.schemaTitle, displayVal(data.contentType, "unknown"))}).`,
+          data,
+        );
+      }
       case "app_resolve": {
+        assertAllowedArgs(args, ["target", "schemaCid", "swarm"]);
         const target = strArg(args, "target");
         const schemaCid = strArg(args, "schemaCid");
         const swarm = strArg(args, "swarm");
@@ -2353,11 +2627,12 @@ export class DaemonMcpServer {
           ...(swarm !== undefined ? { swarm } : {}),
         });
         return okResult(
-          `Resolved App ${displayVal(data.appCid, "none")} for schema ${displayVal(data.schemaCid)}.`,
+          `Resolved App ${displayVal(data.appName, displayVal(data.appCid, "none"))} (${displayVal(data.appCid, "none")}) for schema ${displayVal(data.schemaCid)}.`,
           data,
         );
       }
       case "app_associate": {
+        assertAllowedArgs(args, ["action", "schemaCid", "appRef", "swarm"]);
         const action = strArg(args, "action", true);
         if (action !== "set" && action !== "remove") {
           throw new SessionRegistryError(

@@ -11,7 +11,7 @@ CLI 采用四层 OS 心智模型，共 15 个顶层入口，所有命令组均�
 - **Layer
   3（共享域）**：`swarm`（`list`、`use`、`join`、`connect`、`rm`、`status`、`sync`、`member list|set|rm`、`request list|approve|reject`、`authority update`）
 - **Layer
-  4（绑定、模板、Skill、打包与本机运维）**：`binding`、`template`、`skill`、`bundle`、`store`、`profile`、`config`、`doctor`、`daemon`
+  4（应用、绑定、模板、Skill、打包与本机运维）**：`app`、`binding`、`template`、`skill`、`bundle`、`store`、`profile`、`config`、`doctor`、`daemon`
 
 内置引用统一使用 `builtin://` URI：
 
@@ -340,24 +340,41 @@ ipab session rm <session-id> --delete-output --yes
 
 ## 类型绑定、模板与 Skill
 
+### 应用目录（`app`）
+
+```sh
+ipab app list --swarm work
+ipab app list -q markdown --swarm work --json
+ipab app inspect md-editor --swarm work
+ipab app set md-editor ./dist/md-editor.car --swarm work --replace
+ipab app rm md-editor --swarm work
+```
+
+`app` 管理 Swarm `ipab/apps/<name>` 下的共享 App（校验 `node-app.v1`）。
+`app list` / `app inspect` 支持从 App 视角查看其可读标题、静态协作提示及支持的
+Bundle 类型（`--query` 按空白分词做 AND 过滤）；`app rm` 不会静默删除已有
+`binding`，若仍被默认绑定引用会返回告警。
+
 ### 类型绑定（`binding`）
 
 ```sh
 ipab binding list --swarm work
-ipab binding resolve builtin://schema/node-app.v1
+ipab binding list --all -q markdown --swarm work --json
+ipab binding inspect builtin://schema/node-app.v1 --swarm work
 ipab binding resolve ipab://work/notes/hello --json
-ipab binding set SCHEMA_CID APP_CID --swarm work
+ipab binding set SCHEMA_CID md-editor --swarm work
 ipab binding set SCHEMA_CID ipab:///apps/reader --swarm work --swarm team --replace
 ipab binding rm SCHEMA_CID --swarm work
 ```
 
-`binding` 管理 Swarm 中的 Schema → App 默认关联（省略 `--swarm`
-时使用默认 Swarm）。
-`SCHEMA` 支持精确 Schema CID 或 `builtin://schema/<name>`；`APP` 支持 App
-CID、Swarm URI、
-本地 CAR、已组装目录或 `builtin://<app>`。`binding resolve`
-预检给定 Schema 或 Bundle
-会解析到哪个 App。替换已有绑定须加 `--replace`。
+`binding` 管理 Swarm 中的 Schema → App 默认关联（新建 Swarm 默认路径为
+`ipab/bindings`，存量 `v: 7` Swarm 兼容 `ipab/registry`，省略 `--swarm`
+时使用默认 Swarm）。`SCHEMA` 支持精确 Schema CID 或
+`builtin://schema/<name>`；`APP` 支持已登记的 `ipab/apps/<name>`、App CID、
+Swarm URI、本地 CAR、已组装目录或 `builtin://<app>`。`binding list --all`
+同时展示候选 App 声明但尚未设置默认绑定的类型；`binding resolve`
+预检默认解析结果，`binding inspect` 按需展开完整 JSON Schema、备选 App 与
+Type Skill 摘要。替换已有绑定须加 `--replace`。
 
 ### 项目模板（`template`）
 

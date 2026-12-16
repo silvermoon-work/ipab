@@ -17,6 +17,7 @@ import { type DaemonStatusSnapshot } from "./daemon-ui.js";
 
 const PREVIEW_THUMBNAIL_ROUTE_PREFIX = "/ui/preview/thumbnail/" as const;
 const PREVIEW_SNAPSHOT_ROUTE_PREFIX = "/ui/preview/snapshot/" as const;
+const STATIC_CONTENT_ROUTE_PREFIX = "/ui/s/" as const;
 import {
   privateDirectory,
   readPrivate,
@@ -457,6 +458,7 @@ export async function serveDaemon(
     if (
       pathname.startsWith("/ui/sessions/") ||
       pathname.startsWith("/ui/r/") ||
+      pathname.startsWith(STATIC_CONTENT_ROUTE_PREFIX) ||
       isPreviewAssetPath
     ) {
       const handler = isPreviewAssetPath
@@ -939,7 +941,7 @@ export async function ensureDaemon(
       log = await open(logfile, "a");
     }
     try {
-      if (created) await secureNew(logfile);
+      if (created) await secureNew(logfile, false, { inherit: true });
     } catch (cause) {
       await log.close();
       throw cause;

@@ -30,7 +30,7 @@ import { fixture, cli, record, importFiles } from "./helpers.js";
 
 describe("CLI object semantics", { tags: ["unit"] }, () => {
   const cid = appSchemaCid.toString();
-  it("I01: discovers all 15 root commands once in operational object sections", () => {
+  it("I01: discovers all 16 root commands once in operational object sections", () => {
     const text = help();
     const entries = [...text.matchAll(/^ {2}([a-z]+)\s+/gm)].map(
       (entry) => entry[1],
@@ -42,6 +42,7 @@ describe("CLI object semantics", { tags: ["unit"] }, () => {
       "session",
       "mcp",
       "swarm",
+      "app",
       "binding",
       "template",
       "skill",

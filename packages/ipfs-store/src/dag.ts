@@ -8,6 +8,7 @@ import { CID } from "multiformats/cid";
 import { sha256 } from "multiformats/hashes/sha2";
 import type { IpfsClient } from "./index.js";
 import { abortError, ContentError } from "./errors.js";
+import { isVerifiedClient, markVerifiedClient } from "./verified.js";
 
 export interface ContentLimits {
   bytes: number;
@@ -145,6 +146,7 @@ export async function acquireBlock(
         "capacity_exceeded",
         "Content block capacity exceeded.",
       );
+    if (isVerifiedClient(client)) return bytes;
     const snapshot = Uint8Array.from(bytes);
     await verifyBlock(cid, snapshot);
     signal.throwIfAborted();
@@ -178,6 +180,7 @@ export class ContentBlocks implements IpfsClient {
         (!Number.isSafeInteger(limit) || limit <= 0)
       )
         throw new Error("Invalid content capacity.");
+    markVerifiedClient(this);
   }
   readonly block = {
     get: async (

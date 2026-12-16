@@ -23,7 +23,10 @@ import {
 } from "./dag.js";
 import { SharedContent } from "./storage.js";
 import { ContentError } from "./errors.js";
+import { markVerifiedClient } from "./verified.js";
 import { join } from "node:path";
+
+const LOCAL_CLOSURE_CONCURRENCY = 24;
 import {
   Retention,
   type RetentionPort,
@@ -223,13 +226,13 @@ export class IpfsStore implements IpfsClient, IpfsAccess {
       options.hints,
       options.allowGateway,
     );
-    return {
+    return markVerifiedClient({
       block: {
         get: async (cid, request) => {
           return this.backend.readBlock(cid, request, source);
         },
       },
-    };
+    });
   }
   private access(options: IpfsReadOptions) {
     return {
@@ -465,30 +468,103 @@ export class IpfsStore implements IpfsClient, IpfsAccess {
     roots: readonly string[],
     signal: AbortSignal,
   ): Promise<Map<string, number>> {
+    const maxDepth = this.limits.depth;
     const blocks = new Map<string, number>();
+    const decoded = new Map<
+      string,
+      { size: number; links: readonly string[] }
+    >();
+    const visited = new Set<string>();
+    const rootKeys: string[] = [];
+    let frontier: CID[] = [];
     for (const root of roots) {
-      await prepareContent(
-        {
-          block: {
-            get: async (value) => {
-              const cid = CID.parse(value);
-              const bytes = await backend.readLocalBlock(cid, signal);
-              blocks.set(cid.toV1().toString(), bytes.byteLength);
-              return bytes;
-            },
-          },
-        },
-        root,
-        {
-          signal,
-          cacheBlocks: false,
-          maxBlockBytes: this.limits.blockBytes,
-          maxDagBlocks: this.limits.blocks,
-          depth: this.limits.depth,
-          retentionBudget: { bytes: 0, limit: this.limits.bytes },
-          retainedBlocks: new Map(),
-        },
-      );
+      const cid = CID.parse(root);
+      const key = cid.toV1().toString();
+      rootKeys.push(key);
+      if (!visited.has(key)) {
+        visited.add(key);
+        frontier.push(cid);
+      }
+    }
+    let depth = 0;
+    while (frontier.length > 0) {
+      signal.throwIfAborted();
+      if (depth > maxDepth)
+        throw new Error("IPFS DAG depth capacity exceeded.");
+      const current = frontier;
+      const nextFrontier: CID[] = [];
+      let nextIndex = 0;
+      const errors: unknown[] = [];
+      const worker = async (): Promise<void> => {
+        while (errors.length === 0 && nextIndex < current.length) {
+          const cid = current[nextIndex++]!;
+          const key = cid.toV1().toString();
+          try {
+            signal.throwIfAborted();
+            const bytes = await backend.readLocalBlock(cid, signal);
+            const links = contentLinks(cid, bytes);
+            blocks.set(key, bytes.byteLength);
+            const linkKeys: string[] = [];
+            for (const link of links) {
+              const linkKey = link.toV1().toString();
+              linkKeys.push(linkKey);
+              if (!visited.has(linkKey)) {
+                visited.add(linkKey);
+                nextFrontier.push(link);
+              }
+            }
+            decoded.set(key, { size: bytes.byteLength, links: linkKeys });
+          } catch (error) {
+            errors.push(error);
+            return;
+          }
+        }
+      };
+      const concurrency = Math.min(LOCAL_CLOSURE_CONCURRENCY, current.length);
+      await Promise.all(Array.from({ length: concurrency }, () => worker()));
+      if (errors.length > 0) throw errors[0];
+      frontier = nextFrontier;
+      depth++;
+    }
+    const heights = new Map<string, number>();
+    const computeHeight = (key: string): number => {
+      const cached = heights.get(key);
+      if (cached !== undefined) return cached;
+      const entry = decoded.get(key)!;
+      let height = 0;
+      for (const link of entry.links) {
+        height = Math.max(height, 1 + computeHeight(link));
+      }
+      heights.set(key, height);
+      return height;
+    };
+    const checkPerRootLimits =
+      this.limits.blocks < Infinity || this.limits.bytes < Infinity;
+    for (const rootKey of rootKeys) {
+      if (computeHeight(rootKey) > maxDepth)
+        throw new Error("IPFS DAG depth capacity exceeded.");
+      if (checkPerRootLimits) {
+        const seen = new Set<string>();
+        let total = 0;
+        const stack = [rootKey];
+        while (stack.length > 0) {
+          const key = stack.pop()!;
+          if (seen.has(key)) continue;
+          seen.add(key);
+          if (seen.size > this.limits.blocks)
+            throw new Error("IPFS block capacity exceeded.");
+          const entry = decoded.get(key)!;
+          total += entry.size;
+          if (total > this.limits.bytes)
+            throw new ContentError(
+              "capacity_exceeded",
+              "IPFS DAG byte capacity exceeded.",
+            );
+          for (const link of entry.links) {
+            if (!seen.has(link)) stack.push(link);
+          }
+        }
+      }
     }
     return blocks;
   }
@@ -499,8 +575,11 @@ export class IpfsStore implements IpfsClient, IpfsAccess {
       const inventory = await backend.inventory(signal);
       const blocks = await this.localClosure(backend, pinned, signal);
       for (const key of directPinned) {
-        const bytes = await backend.readLocalBlock(CID.parse(key), signal);
-        blocks.set(key, bytes.byteLength);
+        const cid = CID.parse(key);
+        const canonical = cid.toV1().toString();
+        if (blocks.has(canonical)) continue;
+        const bytes = await backend.readLocalBlock(cid, signal);
+        blocks.set(canonical, bytes.byteLength);
       }
       return {
         cachedBytes: [...inventory.values()].reduce(
@@ -763,8 +842,11 @@ export class IpfsStore implements IpfsClient, IpfsAccess {
         const inventory = await backend.inventory(signal);
         const marked = await this.localClosure(backend, roots, signal);
         for (const key of directRoots) {
-          const bytes = await backend.readLocalBlock(CID.parse(key), signal);
-          marked.set(key, bytes.byteLength);
+          const cid = CID.parse(key);
+          const canonical = cid.toV1().toString();
+          if (marked.has(canonical)) continue;
+          const bytes = await backend.readLocalBlock(cid, signal);
+          marked.set(canonical, bytes.byteLength);
         }
         for (const key of staged) marked.set(key, 0);
         let removedBlocks = 0;

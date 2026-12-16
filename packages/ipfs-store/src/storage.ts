@@ -13,18 +13,24 @@ import { CID } from "multiformats/cid";
 import type { GatewayClient, IpfsClient } from "./index.js";
 import { acquireBlock, verifyBlock } from "./dag.js";
 import { abortError, ContentError } from "./errors.js";
+import { markVerifiedClient } from "./verified.js";
+
+const INVENTORY_CONCURRENCY = 24;
 
 /** Immutable verified publications, atomically linked; concurrent processes never see partial bytes. */
 export class SharedContent implements GatewayClient {
   private readonly pending = new Map<string, Promise<Uint8Array>>();
   private readonly writes = new Set<Promise<void>>();
   private readonly lifetime = new AbortController();
+  private blocksDirVerified = false;
   private closing?: Promise<void>;
   constructor(
     readonly directory: string,
     private readonly source?: IpfsClient,
     private readonly blockBytes = 2 * 1024 * 1024,
-  ) {}
+  ) {
+    markVerifiedClient(this);
+  }
   private async local(cid: CID): Promise<Uint8Array> {
     const path = join(this.directory, "blocks", cid.toV1().toString());
     const stat = await lstat(path);
@@ -93,6 +99,7 @@ export class SharedContent implements GatewayClient {
       if ((error as NodeJS.ErrnoException).code === "ENOENT") return blocks;
       throw error;
     }
+    const validNames: string[] = [];
     for (const name of await readdir(directory)) {
       signal.throwIfAborted();
       let cid: CID;
@@ -103,11 +110,30 @@ export class SharedContent implements GatewayClient {
         continue;
       }
       if (name !== cid.toV1().toString()) continue;
-      const metadata = await lstat(join(directory, name));
-      if (!metadata.isFile() || metadata.isSymbolicLink())
-        throw new Error("Invalid shared content block.");
-      blocks.set(name, metadata.size);
+      validNames.push(name);
     }
+    let nextIndex = 0;
+    const errors: unknown[] = [];
+    const worker = async (): Promise<void> => {
+      while (errors.length === 0 && nextIndex < validNames.length) {
+        const name = validNames[nextIndex++]!;
+        try {
+          signal.throwIfAborted();
+          this.lifetime.signal.throwIfAborted();
+          const metadata = await lstat(join(directory, name));
+          if (!metadata.isFile() || metadata.isSymbolicLink())
+            throw new Error("Invalid shared content block.");
+          blocks.set(name, metadata.size);
+        } catch (error) {
+          errors.push(error);
+          return;
+        }
+      }
+    };
+    const concurrency = Math.min(INVENTORY_CONCURRENCY, validNames.length);
+    await Promise.all(Array.from({ length: concurrency }, () => worker()));
+    if (errors.length > 0) throw errors[0];
+    signal.throwIfAborted();
     return blocks;
   }
   async removeBlock(key: string, signal: AbortSignal): Promise<number> {
@@ -129,15 +155,48 @@ export class SharedContent implements GatewayClient {
     bytes: Uint8Array,
     options: { signal?: AbortSignal } = {},
   ): Promise<void> {
-    const operation = this.publish(cid, bytes, options);
+    const operation = this.publish(cid, bytes, options, false);
     this.writes.add(operation);
     void operation.finally(() => this.writes.delete(operation)).catch(() => {});
     return operation;
+  }
+  private putVerified(
+    cid: CID,
+    bytes: Uint8Array,
+    options: { signal?: AbortSignal } = {},
+  ): Promise<void> {
+    const operation = this.publish(cid, bytes, options, true);
+    this.writes.add(operation);
+    void operation.finally(() => this.writes.delete(operation)).catch(() => {});
+    return operation;
+  }
+  private async ensureBlocksDir(): Promise<string> {
+    const directory = join(this.directory, "blocks");
+    if (this.blocksDirVerified) {
+      try {
+        const metadata = await lstat(directory);
+        if (!metadata.isDirectory() || metadata.isSymbolicLink()) {
+          this.blocksDirVerified = false;
+          throw new Error("Invalid shared content directory.");
+        }
+        return directory;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+        this.blocksDirVerified = false;
+      }
+    }
+    await mkdir(directory, { recursive: true });
+    const metadata = await lstat(directory);
+    if (!metadata.isDirectory() || metadata.isSymbolicLink())
+      throw new Error("Invalid shared content directory.");
+    this.blocksDirVerified = true;
+    return directory;
   }
   private async publish(
     cid: CID,
     bytes: Uint8Array,
     options: { signal?: AbortSignal },
+    verified: boolean,
   ): Promise<void> {
     const signal = AbortSignal.any([
       this.lifetime.signal,
@@ -149,14 +208,10 @@ export class SharedContent implements GatewayClient {
         "capacity_exceeded",
         "Content block capacity exceeded.",
       );
-    const snapshot = Uint8Array.from(bytes);
-    await verifyBlock(cid, snapshot);
+    const snapshot = verified ? bytes : Uint8Array.from(bytes);
+    if (!verified) await verifyBlock(cid, snapshot);
     signal.throwIfAborted();
-    const directory = join(this.directory, "blocks");
-    await mkdir(directory, { recursive: true });
-    const metadata = await lstat(directory);
-    if (!metadata.isDirectory() || metadata.isSymbolicLink())
-      throw new Error("Invalid shared content directory.");
+    const directory = await this.ensureBlocksDir();
     let existing = false;
     try {
       await this.local(cid);
@@ -224,7 +279,7 @@ export class SharedContent implements GatewayClient {
           signal: this.lifetime.signal,
           blockBytes: this.blockBytes,
         });
-        await this.put(cid, bytes, { signal: this.lifetime.signal });
+        await this.putVerified(cid, bytes, { signal: this.lifetime.signal });
         return Uint8Array.from(bytes);
       })();
       this.pending.set(key, operation);

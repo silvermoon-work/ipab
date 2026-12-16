@@ -2,6 +2,7 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
+import * as dagCbor from "@ipld/dag-cbor";
 import { CID } from "multiformats/cid";
 import { sha256 } from "multiformats/hashes/sha2";
 import { ContentError, IpfsStore } from "../src/index.js";
@@ -17,6 +18,14 @@ async function makeTempDir(prefix: string): Promise<string> {
 async function rawBlock(bytes: Uint8Array): Promise<CID> {
   const digest = await sha256.digest(bytes);
   return CID.createV1(0x55, digest);
+}
+
+async function cborBlock(
+  value: unknown,
+): Promise<{ cid: CID; bytes: Uint8Array }> {
+  const bytes = dagCbor.encode(value);
+  const digest = await sha256.digest(bytes);
+  return { cid: CID.createV1(dagCbor.code, digest), bytes };
 }
 
 afterEach(async () => {
@@ -174,6 +183,165 @@ describe("ipfs-store QA edge cases", { tags: ["unit"] }, () => {
             err instanceof ContentError && err.code === "unsupported_content",
         );
       }
+    } finally {
+      await store.close();
+    }
+  });
+
+  it("deduplicates shared subgraphs across multiple roots, handles >24 blocks concurrently, and fails closed on corruption", async () => {
+    const dataDir = await makeTempDir("ipab-ipfs-qa-shared-closure-");
+    const store = new IpfsStore({ dataDir });
+    try {
+      // Create 26 shared leaf blocks so both inventory() and localClosure() exercise bounded concurrency (>24).
+      const leaves: { cid: CID; bytes: Uint8Array }[] = [];
+      let sharedLeafBytes = 0;
+      for (let i = 0; i < 26; i++) {
+        const bytes = new TextEncoder().encode(`shared-leaf-${i}`);
+        const cid = await rawBlock(bytes);
+        await store.put(cid, bytes);
+        leaves.push({ cid, bytes });
+        sharedLeafBytes += bytes.byteLength;
+      }
+
+      const sharedNode = await cborBlock({
+        leaves: leaves.map((leaf) => leaf.cid),
+      });
+      await store.put(sharedNode.cid, sharedNode.bytes);
+
+      const rootA = await cborBlock({ name: "a", shared: sharedNode.cid });
+      const rootB = await cborBlock({ name: "b", shared: sharedNode.cid });
+      await store.put(rootA.cid, rootA.bytes);
+      await store.put(rootB.cid, rootB.bytes);
+
+      const orphanBytes = new TextEncoder().encode("orphan-block");
+      const orphanCid = await rawBlock(orphanBytes);
+      await store.put(orphanCid, orphanBytes);
+
+      await store.pin(rootA.cid);
+      await store.pin(rootB.cid);
+      // Direct pin on an already recursively-pinned block exercises direct-pin dedup.
+      await store.pinDirect(sharedNode.cid);
+
+      const expectedPinned =
+        sharedLeafBytes +
+        sharedNode.bytes.byteLength +
+        rootA.bytes.byteLength +
+        rootB.bytes.byteLength;
+
+      const usage = await store.usage();
+      expect(usage.pinnedBytes).toBe(expectedPinned);
+      expect(usage.cachedBytes).toBe(expectedPinned + orphanBytes.byteLength);
+
+      const gc = await store.gc();
+      expect(gc).toEqual({
+        removedBlocks: 1,
+        reclaimedBytes: orphanBytes.byteLength,
+      });
+
+      // Corrupt a shared leaf and ensure usage() and gc() still fail closed.
+      await writeFile(
+        join(dataDir, "blocks", leaves[0]!.cid.toV1().toString()),
+        new TextEncoder().encode("corrupted-leaf"),
+      );
+      await expect(store.usage()).rejects.toThrow(/verification/);
+      await expect(store.gc()).rejects.toThrow(/verification/);
+    } finally {
+      await store.close();
+    }
+  });
+
+  it("enforces depth, block, and byte limits in localClosure across shared DAGs", async () => {
+    const dataDir = await makeTempDir("ipab-ipfs-qa-closure-limits-");
+    const writer = new IpfsStore({ dataDir });
+    const leafBytes = new TextEncoder().encode("0123456789abcdef");
+    const leafCid = await rawBlock(leafBytes);
+    const mid = await cborBlock({ leaf: leafCid });
+    const top = await cborBlock({ mid: mid.cid, leaf: leafCid });
+    try {
+      await writer.put(leafCid, leafBytes);
+      await writer.put(mid.cid, mid.bytes);
+      await writer.put(top.cid, top.bytes);
+      await writer.pin(top.cid);
+    } finally {
+      await writer.close();
+    }
+
+    const totalBytes =
+      leafBytes.byteLength + mid.bytes.byteLength + top.bytes.byteLength;
+
+    // Exact limits succeed.
+    const exact = new IpfsStore({
+      dataDir,
+      limits: { depth: 2, blocks: 3, bytes: totalBytes },
+    });
+    try {
+      const usage = await exact.usage();
+      expect(usage.pinnedBytes).toBe(totalBytes);
+    } finally {
+      await exact.close();
+    }
+
+    // Depth limit exceeded.
+    const shallow = new IpfsStore({ dataDir, limits: { depth: 1 } });
+    try {
+      await expect(shallow.usage()).rejects.toSatisfy(
+        (err: unknown) =>
+          err instanceof ContentError &&
+          err.code === "retention_unfinished" &&
+          err.cause instanceof Error &&
+          /depth capacity/.test(err.cause.message),
+      );
+    } finally {
+      await shallow.close();
+    }
+
+    // Block count limit exceeded.
+    const fewBlocks = new IpfsStore({ dataDir, limits: { blocks: 2 } });
+    try {
+      await expect(fewBlocks.usage()).rejects.toSatisfy(
+        (err: unknown) =>
+          err instanceof ContentError &&
+          err.code === "retention_unfinished" &&
+          err.cause instanceof Error &&
+          /block capacity/.test(err.cause.message),
+      );
+    } finally {
+      await fewBlocks.close();
+    }
+
+    // Byte limit exceeded.
+    const fewBytes = new IpfsStore({
+      dataDir,
+      limits: { bytes: totalBytes - 1 },
+    });
+    try {
+      await expect(fewBytes.usage()).rejects.toSatisfy(
+        (err: unknown) =>
+          err instanceof ContentError &&
+          err.code === "retention_unfinished" &&
+          err.cause instanceof ContentError &&
+          err.cause.code === "capacity_exceeded",
+      );
+    } finally {
+      await fewBytes.close();
+    }
+  });
+
+  it("recovers blocks directory if removed externally after initial publication", async () => {
+    const dataDir = await makeTempDir("ipab-ipfs-qa-dir-recover-");
+    const store = new IpfsStore({ dataDir });
+    try {
+      const firstBytes = new TextEncoder().encode("first-block");
+      const firstCid = await rawBlock(firstBytes);
+      await store.put(firstCid, firstBytes);
+
+      // Simulate external removal of blocks/ directory after blocksDirVerified is cached.
+      await rm(join(dataDir, "blocks"), { recursive: true, force: true });
+
+      const secondBytes = new TextEncoder().encode("second-block");
+      const secondCid = await rawBlock(secondBytes);
+      await store.put(secondCid, secondBytes);
+      expect(await store.block.get(secondCid.toString())).toEqual(secondBytes);
     } finally {
       await store.close();
     }

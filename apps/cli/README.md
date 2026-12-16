@@ -52,9 +52,12 @@ subcommand (and before `APP` for `exec`, where IPAB option parsing stops at
     zero-Kubo cross-device collaboration; Owner administration lives under
     `ipab swarm member|request|authority` (accepting `--swarm <alias>` or direct
     `--hub-url URL --owner-key PUBKEY`).
-- **Layer 4 — Bindings, Templates, Skills, Bundles & Host**:
-  - `binding list|resolve|set|rm` (Schema-to-App bindings, supporting
-    `builtin://schema/<name>` and `builtin://<app>`)
+- **Layer 4 — Apps, Bindings, Templates, Skills, Bundles & Host**:
+  - `app list|inspect|set|rm` (Swarm App registry under `ipab/apps/<name>`, with
+    `-q|--query` scenario filtering and static discovery hints)
+  - `binding list|inspect|resolve|set|rm` (Schema-to-App bindings under
+    `ipab/bindings/<schemaCid>`, supporting `-q|--query`, `--all`,
+    `builtin://schema/<name>`, `ipab/apps/<name>`, and `builtin://<app>`)
   - `template list|show|publish|rm|render`
   - `skill list|resolve|set|rm [NAME] [--schema SCHEMA]...|sync [NAMES...] [--agent AGENT]... [--replace] [--dry-run] [--yes]`
   - `bundle build|assemble|inspect|import`

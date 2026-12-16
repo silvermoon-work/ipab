@@ -43,10 +43,11 @@ describe("packaged built-in Apps", { tags: ["unit"] }, () => {
         }),
         ".bundle-type.yaml": JSON.stringify(swarmRootType),
         "entry.json": JSON.stringify({
-          v: 7,
+          v: 8,
           configUrl:
             "https://example.invalid/v1/0123456789abcdef/0123456789abcdef",
-          registryPath: "apps",
+          appPath: "ipab/apps",
+          bindingPath: "apps",
           templatePath: "templates",
           skillPath: "skills",
         }),
@@ -66,7 +67,7 @@ describe("packaged built-in Apps", { tags: ["unit"] }, () => {
       );
       if (!(entry instanceof Uint8Array)) throw new Error("Missing file bytes");
       expect(JSON.parse(new TextDecoder().decode(entry))).toMatchObject({
-        v: 7,
+        v: 8,
       });
       expect(
         await host.handle({ operation: "status", cid: root }, signal),
@@ -220,10 +221,11 @@ describe("packaged built-in Apps", { tags: ["unit"] }, () => {
         }),
         ".bundle-type.yaml": JSON.stringify(swarmRootType),
         "entry.json": JSON.stringify({
-          v: 7,
+          v: 8,
           configUrl:
             "https://example.invalid/v1/0123456789abcdef/0123456789abcdef",
-          registryPath: "apps",
+          appPath: "ipab/apps",
+          bindingPath: "ipab/bindings",
           templatePath: "templates",
           skillPath: "skills",
         }),

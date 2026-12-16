@@ -28,6 +28,10 @@ import {
   buildCapabilityDeclaration,
   capabilityResource,
 } from "./app-capabilities.js";
+import {
+  buildDiscoveryDeclaration,
+  discoveryResource,
+} from "./app-discovery.js";
 import { relativePath } from "./space.js";
 import {
   buildSupportedSchemas,
@@ -264,6 +268,7 @@ export async function buildApp(
           "resources",
           "supportedSchemas",
           "capabilities",
+          "discovery",
           "app",
           "build",
         ].includes(key),
@@ -272,9 +277,10 @@ export async function buildApp(
       !Array.isArray(config.supportedSchemas))
   )
     throw new HostError(
-      `${configPath} requires entry and an explicit resources array, with optional supportedSchemas and capabilities arrays and app metadata overrides; unknown fields are not supported.`,
+      `${configPath} requires entry and an explicit resources array, with optional supportedSchemas, capabilities, discovery, and app metadata overrides; unknown fields are not supported.`,
     );
   const capabilityDeclaration = buildCapabilityDeclaration(config.capabilities);
+  const discoveryDeclaration = buildDiscoveryDeclaration(config.discovery);
   const prebuild = projectBuild(config.build);
   const buildOptions =
     config.build === undefined ? {} : object(config.build, "App build");
@@ -301,6 +307,13 @@ export async function buildApp(
     )
       throw new HostError(
         `App resource conflicts with generated resources/${capabilityResource}.`,
+      );
+    if (
+      discoveryDeclaration &&
+      path.split("/")[0]!.toLowerCase() === discoveryResource
+    )
+      throw new HostError(
+        `App resource conflicts with generated resources/${discoveryResource}.`,
       );
     if (
       (!prebuild && !path.startsWith("assets/")) ||
@@ -502,6 +515,15 @@ export async function buildApp(
       await writeFile(
         join(bundleStage, "resources", capabilityResource),
         capabilityDeclaration,
+        {
+          flag: "wx",
+          signal: options.signal,
+        },
+      );
+    if (discoveryDeclaration)
+      await writeFile(
+        join(bundleStage, "resources", discoveryResource),
+        discoveryDeclaration,
         {
           flag: "wx",
           signal: options.signal,

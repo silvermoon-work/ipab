@@ -23,7 +23,14 @@ import { CID } from "multiformats/cid";
 import { bundleLimits } from "@ipab/bundle";
 import { generateKeyPair } from "@ipab/bundle/pointer/crypto";
 import { protectAccountOnly } from "@ipab/bundle/pointer/protected-files";
-import { parseSwarmRootState, swarmRootType } from "@ipab/bundle/swarm-state";
+import {
+  DEFAULT_SWARM_APP_PATH,
+  DEFAULT_SWARM_BINDING_PATH,
+  DEFAULT_SWARM_SKILL_PATH,
+  DEFAULT_SWARM_TEMPLATE_PATH,
+  parseSwarmRootState,
+  swarmRootType,
+} from "@ipab/bundle/swarm-state";
 import { IpfsStore } from "@ipab/ipfs-store";
 import {
   DEFAULT_HUB_LIMITS,
@@ -191,11 +198,12 @@ export async function initHub(options: InitHubOptions): Promise<InitHubResult> {
       store,
       swarmRootType,
       parseSwarmRootState({
-        v: 7,
+        v: 8,
         configUrl,
-        templatePath: "ipab/templates",
-        registryPath: "ipab/registry",
-        skillPath: "ipab/skills",
+        appPath: DEFAULT_SWARM_APP_PATH,
+        bindingPath: DEFAULT_SWARM_BINDING_PATH,
+        skillPath: DEFAULT_SWARM_SKILL_PATH,
+        templatePath: DEFAULT_SWARM_TEMPLATE_PATH,
       }),
     );
     const fsRootCid = CID.parse(fsRootStr).toV1();

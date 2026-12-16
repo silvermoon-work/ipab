@@ -62,6 +62,10 @@ export const TOP_LEVEL_GROUPS: Readonly<Record<string, GroupSpec>> = {
     summary: "Manage Swarms, memberships, join requests, and Hub authority",
     subgroups: ["swarm member", "swarm request", "swarm authority"],
   },
+  app: {
+    path: "app",
+    summary: "Manage and discover Apps in Swarms",
+  },
   binding: {
     path: "binding",
     summary: "Manage Schema-to-App default bindings in Swarms",
@@ -164,8 +168,13 @@ export const HELP_LAYERS: readonly HelpLayer[] = [
     title: "L4 Types, Templates, Skills, Bundles & Host",
     entries: [
       {
+        command: "app",
+        summary: "Manage and discover Apps in Swarms",
+      },
+      {
         command: "binding",
-        summary: "List, resolve, set, and remove Schema-to-App bindings",
+        summary:
+          "List, inspect, resolve, set, and remove Schema-to-App bindings",
       },
       {
         command: "template",
@@ -996,18 +1005,136 @@ export const COMMAND_SPECS: Readonly<Record<string, CommandSpec>> = {
     examples: ["ipab swarm authority update <HUB_PUBKEY> --swarm team"],
   },
 
-  // ---- L4: binding, template, skill, bundle, store, profile, config, doctor, daemon ----
-  "binding list": {
-    path: "binding list",
-    usage: "ipab binding list",
-    summary: "List Schema-to-App bindings in a Swarm",
-    booleans: [],
-    values: [],
+  // ---- L4: app, binding, template, skill, bundle, store, profile, config, doctor, daemon ----
+  "app list": {
+    path: "app list",
+    usage: "ipab app list [-q|--query TEXT] [--refresh | --no-refresh]",
+    summary: "List registered Apps and their supported Bundle Types in a Swarm",
+    booleans: ["refresh", "no-refresh"],
+    values: ["query"],
+    shortAliases: { q: "query" },
     repeatableValues: [],
     positionalRange: [0, 0],
     acceptsSwarm: "single",
     acceptsJson: true,
-    examples: ["ipab binding list", "ipab binding list --swarm team --json"],
+    options: [
+      "-q, --query TEXT  Filter Apps by whitespace-separated AND keywords",
+      "--refresh         Force refresh from remote Swarm",
+      "--no-refresh      Use cached Swarm state without remote refresh",
+    ],
+    examples: [
+      "ipab app list",
+      "ipab app list -q markdown",
+      "ipab app list --swarm team --json",
+    ],
+  },
+  "app inspect": {
+    path: "app inspect",
+    usage: "ipab app inspect APP [--refresh | --no-refresh]",
+    summary:
+      "Inspect an App's metadata, discovery hints, and supported Bundle Types",
+    booleans: ["refresh", "no-refresh"],
+    values: [],
+    repeatableValues: [],
+    positionalRange: [1, 1],
+    acceptsSwarm: "single",
+    acceptsJson: true,
+    arguments: [
+      "APP  App name (ipab/apps/<NAME>), App CID, ipab:// URI, or local path",
+    ],
+    options: [
+      "--refresh      Force refresh from remote Swarm",
+      "--no-refresh   Use cached Swarm state without remote refresh",
+    ],
+    examples: ["ipab app inspect md-editor", "ipab app inspect bafy... --json"],
+  },
+  "app set": {
+    path: "app set",
+    usage: "ipab app set NAME SOURCE_OR_CID [--expect OLD_CID | --replace]",
+    summary: "Register or update a validated node-app.v1 App in a Swarm",
+    booleans: ["replace"],
+    values: ["expect"],
+    repeatableValues: [],
+    positionalRange: [2, 2],
+    acceptsSwarm: "single",
+    acceptsJson: true,
+    arguments: [
+      "NAME           Short App name under ipab/apps/<NAME>",
+      "SOURCE_OR_CID  App Bundle CID, ipab:// URI, builtin://<app>, or local path",
+    ],
+    options: [
+      "--replace          Overwrite an existing App with a different CID",
+      "--expect OLD_CID   Require current CID to match OLD_CID (CAS)",
+    ],
+    examples: [
+      "ipab app set md-editor bafy...",
+      "ipab app set md-editor ./dist/md-editor.car --replace",
+    ],
+  },
+  "app rm": {
+    path: "app rm",
+    usage: "ipab app rm NAME [--expect OLD_CID]",
+    summary: "Remove a registered App from a Swarm",
+    booleans: [],
+    values: ["expect"],
+    repeatableValues: [],
+    positionalRange: [1, 1],
+    acceptsSwarm: "single",
+    acceptsJson: true,
+    arguments: ["NAME  Short App name under ipab/apps/<NAME>"],
+    options: ["--expect OLD_CID  Require current CID to match OLD_CID (CAS)"],
+    examples: [
+      "ipab app rm md-editor",
+      "ipab app rm md-editor --expect bafy...",
+    ],
+  },
+  "binding list": {
+    path: "binding list",
+    usage:
+      "ipab binding list [-q|--query TEXT] [--all] [--refresh | --no-refresh]",
+    summary:
+      "List Schema-to-App bindings and candidate Bundle Types in a Swarm",
+    booleans: ["all", "refresh", "no-refresh"],
+    values: ["query"],
+    shortAliases: { q: "query" },
+    repeatableValues: [],
+    positionalRange: [0, 0],
+    acceptsSwarm: "single",
+    acceptsJson: true,
+    options: [
+      "-q, --query TEXT  Filter types by whitespace-separated AND keywords",
+      "--all             Include unbound types declared by registered Apps",
+      "--refresh         Force refresh from remote Swarm",
+      "--no-refresh      Use cached Swarm state without remote refresh",
+    ],
+    examples: [
+      "ipab binding list",
+      "ipab binding list --all -q markdown",
+      "ipab binding list --swarm team --json",
+    ],
+  },
+  "binding inspect": {
+    path: "binding inspect",
+    usage: "ipab binding inspect TARGET_OR_SCHEMA [--refresh | --no-refresh]",
+    summary:
+      "Inspect a Bundle Type's JSON Schema, default App, candidates, and Type Skill",
+    booleans: ["refresh", "no-refresh"],
+    values: [],
+    repeatableValues: [],
+    positionalRange: [1, 1],
+    acceptsSwarm: "single",
+    acceptsJson: true,
+    arguments: [
+      "TARGET_OR_SCHEMA  Schema CID, builtin://schema/<name>, or Bundle target",
+    ],
+    options: [
+      "--refresh      Force refresh from remote Swarm",
+      "--no-refresh   Use cached Swarm state without remote refresh",
+    ],
+    examples: [
+      "ipab binding inspect builtin://schema/node-app.v1",
+      "ipab binding inspect bafy... --json",
+    ],
   },
   "binding resolve": {
     path: "binding resolve",
@@ -1043,7 +1170,7 @@ export const COMMAND_SPECS: Readonly<Record<string, CommandSpec>> = {
     acceptsJson: true,
     arguments: [
       "SCHEMA  Schema CID or builtin://schema/<name>",
-      "APP     App CID, local path, or builtin://<app>",
+      "APP     App name (ipab/apps/<NAME>), App CID, local path, or builtin://<app>",
     ],
     options: [
       "--swarm URL_OR_ALIAS  Target Swarm (repeatable)",
@@ -1051,7 +1178,7 @@ export const COMMAND_SPECS: Readonly<Record<string, CommandSpec>> = {
     ],
     examples: [
       "ipab binding set builtin://schema/node-app.v1 builtin://console --replace",
-      "ipab binding set bafy... bafy... --swarm local --swarm team",
+      "ipab binding set bafy... md-editor --swarm local --swarm team",
     ],
   },
   "binding rm": {

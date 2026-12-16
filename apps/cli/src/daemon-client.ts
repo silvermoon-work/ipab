@@ -23,6 +23,15 @@ import type {
 import type { Association } from "./state.js";
 import type { setSwarmSkill, setSwarmTemplate } from "./swarm.js";
 import type {
+  AppCompactSummary,
+  AppInspectResult,
+  AppsDirectoryListResult,
+  BindingInspectResult,
+  BindingsDirectoryListResult,
+  SchemaSummary,
+  TypeSkillSummary,
+} from "./swarm-directory.js";
+import type {
   SessionNoteHistoryParams,
   SessionNoteHistoryResponse,
   SessionNoteResponse,
@@ -1042,6 +1051,107 @@ export class DaemonClient {
         updated: boolean;
       }>("POST", "/v1/swarms/sync", params, options),
 
+    appsList: (
+      params: {
+        swarm: string;
+        query?: string | undefined;
+        refresh?: boolean | undefined;
+      },
+      options?: DaemonRequestOptions,
+    ) =>
+      this.request<AppsDirectoryListResult>(
+        "POST",
+        "/v1/swarms/apps/list",
+        params,
+        options,
+      ),
+
+    appsInspect: (
+      params: {
+        swarm: string;
+        app: string;
+        refresh?: boolean | undefined;
+      },
+      options?: DaemonRequestOptions,
+    ) =>
+      this.request<AppInspectResult>(
+        "POST",
+        "/v1/swarms/apps/inspect",
+        params,
+        options,
+      ),
+
+    appsSet: (
+      params: {
+        swarm: string;
+        name: string;
+        source?: string | undefined;
+        cid?: string | undefined;
+        appRef?: string | undefined;
+        replace?: boolean | undefined;
+        expect?: string | undefined;
+      },
+      options?: DaemonRequestOptions,
+    ) =>
+      this.request<{
+        swarm: string;
+        name: string;
+        path: string;
+        cid: string;
+        updated: boolean;
+        app: AppCompactSummary;
+      }>("POST", "/v1/swarms/apps/set", params, options),
+
+    appsRm: (
+      params: {
+        swarm: string;
+        name: string;
+        expect?: string | undefined;
+      },
+      options?: DaemonRequestOptions,
+    ) =>
+      this.request<{
+        swarm: string;
+        name: string;
+        path: string;
+        removedCid: string;
+        referencedByBindings: readonly string[];
+        warning: string | null;
+      }>("POST", "/v1/swarms/apps/rm", params, options),
+
+    bindingsList: (
+      params: {
+        swarm: string;
+        query?: string | undefined;
+        onlyBound?: boolean | undefined;
+        refresh?: boolean | undefined;
+      },
+      options?: DaemonRequestOptions,
+    ) =>
+      this.request<BindingsDirectoryListResult>(
+        "POST",
+        "/v1/swarms/bindings/list",
+        params,
+        options,
+      ),
+
+    bindingsInspect: (
+      params: {
+        swarm: string;
+        schemaCid?: string | undefined;
+        target?: string | undefined;
+        targetOrSchema?: string | undefined;
+        refresh?: boolean | undefined;
+      },
+      options?: DaemonRequestOptions,
+    ) =>
+      this.request<BindingInspectResult>(
+        "POST",
+        "/v1/swarms/bindings/inspect",
+        params,
+        options,
+      ),
+
     resolveBinding: (
       params: {
         targetOrSchema: string;
@@ -1054,8 +1164,16 @@ export class DaemonClient {
         target: string | null;
         schemaCid: string;
         appCid: string;
+        appName?: string;
+        appTitle?: string | null;
+        appDescription?: string | null;
         source: string;
         builtinDefault: boolean;
+        schema?: SchemaSummary;
+        defaultApp?: AppCompactSummary | null;
+        candidateApps?: readonly AppCompactSummary[];
+        skill?: TypeSkillSummary | null;
+        metadataAvailable?: boolean;
       }>("POST", "/v1/swarms/bindings/resolve", params, options),
 
     governance: (

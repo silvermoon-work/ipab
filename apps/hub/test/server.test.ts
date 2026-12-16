@@ -5,15 +5,28 @@ import { CID } from "multiformats/cid";
 import * as rawCodec from "multiformats/codecs/raw";
 import { sha256 } from "multiformats/hashes/sha2";
 import { afterEach, describe, expect, it } from "vitest";
+import { openBundle } from "@ipab/bundle";
 import { generateKeyPair } from "@ipab/bundle/pointer/crypto";
+import {
+  DEFAULT_SWARM_APP_PATH,
+  DEFAULT_SWARM_BINDING_PATH,
+  DEFAULT_SWARM_SKILL_PATH,
+  DEFAULT_SWARM_TEMPLATE_PATH,
+  parseSwarmRootState,
+  swarmRootSchema,
+} from "@ipab/bundle/swarm-state";
+import { IpfsStore } from "@ipab/ipfs-store";
 import {
   DEFAULT_HUB_LIMITS,
   HubError,
   decodeBlocksFromCar,
+  decodeDagCborBlock,
   encodeBlocksToCar,
   signHubAuthority,
   signHubHttpRequest,
   signHubMemberProfile,
+  type HubHead,
+  type HubSnapshot,
   type Identity,
 } from "@ipab/hub-protocol";
 import { loadOrCreateOwnerIdentity } from "../src/identity.js";
@@ -891,6 +904,184 @@ describe(
         });
         expect(replayInfo.status).toBe(401);
         expect(server.engine.nonceCacheSize).toBeGreaterThan(0);
+      } finally {
+        await server.close();
+      }
+    });
+
+    it("UT-ROOT-04: initHub creates a validated v8 Swarm root bundle with four default directories", async () => {
+      const dir = await makeTempDir();
+      const hubDir = join(dir, "hub-v8-init");
+      const owner = await createIdentity();
+
+      const init = await initHub({
+        hubDir,
+        name: "V8 Init Hub",
+        ownerIdentity: owner,
+      });
+
+      const store = new IpfsStore({ dataDir: join(hubDir, "blocks") });
+      const scoped = store.scope();
+      try {
+        const headCid = CID.parse(init.headCid);
+        const headBytes = await scoped.block.get(headCid.toString());
+        const head = decodeDagCborBlock<HubHead>(headCid, headBytes);
+        const snapshotBytes = await scoped.block.get(head.current.toString());
+        const snapshot = decodeDagCborBlock<HubSnapshot>(
+          head.current,
+          snapshotBytes,
+        );
+
+        const rootBundle = await openBundle(snapshot.fsRootCid, {
+          resolveCid: async (cid) => scoped.block.get(cid.toString()),
+        });
+        expect(rootBundle.schemaKey).toBe(swarmRootSchema.cid.toString());
+        expect(rootBundle.validation.status).toBe("validated");
+
+        const entryText = await new Response(
+          await rootBundle.readFile("entry.json"),
+        ).text();
+        const rootState = parseSwarmRootState(JSON.parse(entryText));
+        expect(rootState).toEqual({
+          v: 8,
+          configUrl: `https://example.invalid/v1/${init.swarmId}/${init.swarmId}`,
+          appPath: DEFAULT_SWARM_APP_PATH,
+          bindingPath: DEFAULT_SWARM_BINDING_PATH,
+          skillPath: DEFAULT_SWARM_SKILL_PATH,
+          templatePath: DEFAULT_SWARM_TEMPLATE_PATH,
+        });
+      } finally {
+        await scoped.close();
+        await store.close();
+      }
+    });
+
+    it("UT-ROOT-05: rejects user set and delete mutations on protected root files", async () => {
+      const dir = await makeTempDir();
+      const hubDir = join(dir, "hub-protected-root");
+      const owner = await createIdentity();
+
+      const init = await initHub({
+        hubDir,
+        name: "Protected Root Hub",
+        ownerIdentity: owner,
+      });
+
+      const server = await startHubServer({
+        hubDir,
+        host: "127.0.0.1",
+        port: 0,
+      });
+
+      try {
+        const payload = await rawBlock("tampered-content");
+        const uploadResp = await signedFetch({
+          url: server.url,
+          method: "POST",
+          path: "/v1/blocks/put",
+          swarmId: init.swarmId,
+          identity: owner,
+          rawBody: encodeBlocksToCar([payload]),
+        });
+        expect(uploadResp.status).toBe(200);
+
+        const readCurrentRoot = async (): Promise<{
+          fsRootCid: string;
+          entryText: string;
+        }> => {
+          const headResp = await signedFetch({
+            url: server.url,
+            method: "GET",
+            path: "/v1/info",
+            swarmId: init.swarmId,
+            identity: owner,
+          });
+          expect(headResp.status).toBe(200);
+          const headBody = (await headResp.json()) as { headCid: string };
+          const store = new IpfsStore({ dataDir: join(hubDir, "blocks") });
+          const scoped = store.scope();
+          try {
+            const headCid = CID.parse(headBody.headCid);
+            const head = decodeDagCborBlock<HubHead>(
+              headCid,
+              await scoped.block.get(headCid.toString()),
+            );
+            const snapshot = decodeDagCborBlock<HubSnapshot>(
+              head.current,
+              await scoped.block.get(head.current.toString()),
+            );
+            const bundle = await openBundle(snapshot.fsRootCid, {
+              resolveCid: async (cid) => scoped.block.get(cid.toString()),
+            });
+            const entryText = await new Response(
+              await bundle.readFile("entry.json"),
+            ).text();
+            return { fsRootCid: snapshot.fsRootCid.toString(), entryText };
+          } finally {
+            await scoped.close();
+            await store.close();
+          }
+        };
+
+        const before = await readCurrentRoot();
+        const protectedPaths = [
+          "entry.json",
+          ".bundle.yaml",
+          ".bundle-type.yaml",
+        ];
+
+        for (const [idx, path] of protectedPaths.entries()) {
+          const setResp = await signedFetch({
+            url: server.url,
+            method: "POST",
+            path: "/v1/fs/mutate",
+            swarmId: init.swarmId,
+            identity: owner,
+            body: {
+              idempotencyKey: `protected-set-${idx}`,
+              ops: [
+                {
+                  op: "set",
+                  path,
+                  expectedCid: null,
+                  targetCid: payload.cid.toString(),
+                },
+              ],
+            },
+          });
+          expect(setResp.status).toBe(400);
+          const setErr = (await setResp.json()) as {
+            error: { code: string; message: string };
+          };
+          expect(setErr.error.code).toBe("INVALID_REQUEST");
+
+          const delResp = await signedFetch({
+            url: server.url,
+            method: "POST",
+            path: "/v1/fs/mutate",
+            swarmId: init.swarmId,
+            identity: owner,
+            body: {
+              idempotencyKey: `protected-del-${idx}`,
+              ops: [
+                {
+                  op: "delete",
+                  path,
+                  expectedCid: null,
+                },
+              ],
+            },
+          });
+          expect(delResp.status).toBe(400);
+          const delErr = (await delResp.json()) as {
+            error: { code: string; message: string };
+          };
+          expect(delErr.error.code).toBe("INVALID_REQUEST");
+        }
+
+        const after = await readCurrentRoot();
+        expect(after.fsRootCid).toBe(before.fsRootCid);
+        expect(after.entryText).toBe(before.entryText);
       } finally {
         await server.close();
       }

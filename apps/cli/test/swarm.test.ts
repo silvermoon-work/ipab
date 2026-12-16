@@ -8,6 +8,14 @@ import {
   canonicalSwarmUrl,
   formalName,
   parseNameReference,
+  removeSwarmApp,
+  resolveSwarmApp,
+  setSwarmApp,
+  setSwarmAssociation,
+  swarmApps,
+  swarmAssociation,
+  swarmRegistrations,
+  validateAppName,
   writeSnapshot,
   readSnapshot,
   jsonBundle,
@@ -20,10 +28,15 @@ import {
 import { appSchema, appSchemaCid } from "../src/app-definition.js";
 import {
   legacySwarmMetaType,
+  legacyV7SwarmRootSchema,
+  legacyV7SwarmRootType,
   swarmMetaType,
-  swarmRootType,
+  swarmRootSchema,
 } from "../src/swarm-meta.js";
 import { LOCAL_SWARM_URL } from "../src/config.js";
+import { openBundle } from "@ipab/bundle";
+import { State, createAssociation } from "../src/state.js";
+import { valueCid } from "@ipab/bundle/pointer/scope";
 import { setUnixfsPath } from "../src/unixfs-tree.js";
 import { app, content, fixture, importFiles } from "./helpers.js";
 
@@ -210,8 +223,15 @@ describe("onboarding protocol and content", { tags: ["unit"] }, () => {
     try {
       const target = await putCbor(store, { payload: true });
       for (const meta of [
-        { templatePath: "templates", registryPath: "registry" },
         {
+          appPath: "ipab/apps",
+          bindingPath: "registry",
+          templatePath: "templates",
+          registryPath: "registry",
+        },
+        {
+          appPath: "ipab/apps",
+          bindingPath: "registry",
           templatePath: "templates",
           registryPath: "registry",
           skillPath: "skills",
@@ -260,10 +280,15 @@ describe("onboarding protocol and content", { tags: ["unit"] }, () => {
               },
             }),
           ).rejects.toThrow("legacy registrations");
+          const legacyMetaPayload = {
+            templatePath: meta.templatePath,
+            registryPath: meta.registryPath,
+            ...(meta.skillPath ? { skillPath: meta.skillPath } : {}),
+          };
           const metaRoot = await jsonBundle(
             store,
             meta.skillPath ? swarmMetaType : legacySwarmMetaType,
-            meta,
+            legacyMetaPayload,
           );
           const context = { store, stateDir: "", env: {} };
           expect(
@@ -409,7 +434,7 @@ describe("onboarding protocol and content", { tags: ["unit"] }, () => {
         expect(
           await frozenPublicationClosure(store, publication.toString()),
         ).toEqual([publication.toString(), ...expected.sort()]);
-        const emptyRoot = await jsonBundle(store, swarmRootType, {
+        const emptyRoot = await jsonBundle(store, legacyV7SwarmRootType, {
           v: 7,
           configUrl: LOCAL_SWARM_URL,
           templatePath: "templates",
@@ -440,3 +465,294 @@ describe("onboarding protocol and content", { tags: ["unit"] }, () => {
     },
   );
 });
+
+describe(
+  "Swarm v8 root, v7 zero-migration compat, and ipab/apps store (UT-ROOT-06..07, UT-APPSTORE-01..04)",
+  { tags: ["unit"] },
+  () => {
+    it("UT-ROOT-06: initializes new Local Swarm with v8 Root Bundle and 4 directories", async ({
+      signal,
+    }) => {
+      const work = await fixture(signal);
+      const state = new State(work.stateDir);
+      try {
+        const ctx = {
+          store: work.store,
+          env: {},
+          stateDir: work.stateDir,
+          state,
+        };
+        await swarmApps(ctx, LOCAL_SWARM_URL);
+        const record = state.localSwarmHead()!;
+        const bundle = await openBundle(CID.parse(record.headCid), {
+          shallow: true,
+          resolveCid: (cid) => work.store.block.get(cid.toString()),
+        });
+        expect(bundle.schemaKey).toBe(swarmRootSchema.cid.toString());
+        const entry = JSON.parse(
+          await new Response(await bundle.readFile("entry.json")).text(),
+        ) as Record<string, unknown>;
+        expect(entry).toEqual({
+          v: 8,
+          configUrl: LOCAL_SWARM_URL,
+          appPath: "ipab/apps",
+          bindingPath: "ipab/bindings",
+          skillPath: "ipab/skills",
+          templatePath: "ipab/templates",
+        });
+      } finally {
+        state.close();
+        await work.cleanup();
+      }
+    });
+
+    it("UT-ROOT-07: reads and writes existing v7 Local Swarm without migrating Root Bundle", async ({
+      signal,
+    }) => {
+      const work = await fixture(signal);
+      const state = new State(work.stateDir);
+      try {
+        const ctx = {
+          store: work.store,
+          env: {},
+          stateDir: work.stateDir,
+          state,
+        };
+        const sampleApp = await app(work.store, "process.exit(0);");
+        const sampleContent = await content(
+          work.store,
+          { title: "v7-note" },
+          { type: "object", properties: { title: { type: "string" } } },
+        );
+        const v7EmptyRoot = await jsonBundle(
+          work.store,
+          legacyV7SwarmRootType,
+          {
+            v: 7,
+            configUrl: LOCAL_SWARM_URL,
+            templatePath: "ipab/templates",
+            registryPath: "ipab/registry",
+            skillPath: "ipab/skills",
+          },
+        );
+        const { newRootCid } = await setUnixfsPath(
+          work.store,
+          CID.parse(v7EmptyRoot),
+          `ipab/registry/${sampleContent.schema}`,
+          CID.parse(sampleApp),
+        );
+        const rootStr = newRootCid.toV1().toString();
+        const now = new Date().toISOString();
+        state.initLocalSwarmHead({
+          headCid: rootStr,
+          valueCid: await valueCid({ root: rootStr }),
+          createdAt: now,
+          updatedAt: now,
+        });
+
+        // Read existing binding at ipab/registry
+        const beforeBindings = await swarmRegistrations(ctx, LOCAL_SWARM_URL);
+        expect(beforeBindings).toHaveLength(1);
+        expect(beforeBindings[0]?.schemaCid).toBe(sampleContent.schema);
+
+        // Register an App at fallback ipab/apps/<name>
+        const appSet = await setSwarmApp(ctx, LOCAL_SWARM_URL, {
+          name: "v7-editor",
+          cid: sampleApp,
+        });
+        expect(appSet.path).toBe("ipab/apps/v7-editor");
+        expect(appSet.updated).toBe(true);
+
+        const apps = await swarmApps(ctx, LOCAL_SWARM_URL);
+        expect(apps).toEqual([
+          { name: "v7-editor", path: "ipab/apps/v7-editor", cid: sampleApp },
+        ]);
+
+        // Root Bundle schemaKey & entry.json must remain v7 (unmigrated)
+        const afterRecord = state.localSwarmHead()!;
+        const afterBundle = await openBundle(CID.parse(afterRecord.headCid), {
+          shallow: true,
+          resolveCid: (cid) => work.store.block.get(cid.toString()),
+        });
+        expect(afterBundle.schemaKey).toBe(
+          legacyV7SwarmRootSchema.cid.toString(),
+        );
+        const afterEntry = JSON.parse(
+          await new Response(await afterBundle.readFile("entry.json")).text(),
+        ) as Record<string, unknown>;
+        expect(afterEntry.v).toBe(7);
+        expect(afterEntry.registryPath).toBe("ipab/registry");
+      } finally {
+        state.close();
+        await work.cleanup();
+      }
+    });
+
+    it("UT-APPSTORE-01: validates single-segment appName and rejects CIDv1 / URIs / invalid characters", () => {
+      for (const valid of ["a", "note-editor", "app_v1.2", "x".repeat(64)]) {
+        expect(validateAppName(valid)).toBe(valid);
+      }
+      for (const invalid of [
+        "",
+        "Upper",
+        "-leading",
+        "trailing-",
+        ".dot",
+        "a/b",
+        "a:b",
+        "a..b",
+        "has space",
+        "x".repeat(65),
+        appSchemaCid.toString(),
+        "builtin://app/viewer",
+        "ipab://local/ipab/apps/note",
+      ]) {
+        expect(() => validateAppName(invalid)).toThrow();
+      }
+    });
+
+    it("UT-APPSTORE-02..04: enforces node-app.v1 validation, CAS/replace/idempotency, and binding reference warning on rm", async ({
+      signal,
+    }) => {
+      const work = await fixture(signal);
+      const state = new State(work.stateDir);
+      try {
+        const ctx = {
+          store: work.store,
+          env: {},
+          stateDir: work.stateDir,
+          state,
+        };
+        const appA = await app(work.store, "console.log('a');");
+        const appB = await app(work.store, "console.log('b');");
+        const nonApp = await content(
+          work.store,
+          { title: "not-an-app" },
+          { type: "object", properties: { title: { type: "string" } } },
+        );
+        const artifact = await jsonBundle(work.store, artifactType, {
+          value: appA,
+          timestamp: new Date().toISOString(),
+        });
+
+        // UT-APPSTORE-02: reject Artifact & non-app bundles with INVALID_APP_BUNDLE (exitCode 2)
+        for (const badCid of [artifact, nonApp.root]) {
+          await expect(
+            setSwarmApp(ctx, LOCAL_SWARM_URL, { name: "bad", cid: badCid }),
+          ).rejects.toMatchObject({
+            code: "INVALID_APP_BUNDLE",
+            exitCode: 2,
+          });
+        }
+
+        // UT-APPSTORE-03: first set, idempotency, conflict without replace, replace, expect CAS, mutual exclusion
+        const first = await setSwarmApp(ctx, LOCAL_SWARM_URL, {
+          name: "editor",
+          cid: appA,
+        });
+        expect(first.updated).toBe(true);
+        expect(first.path).toBe("ipab/apps/editor");
+
+        const idempotent = await setSwarmApp(ctx, LOCAL_SWARM_URL, {
+          name: "editor",
+          cid: appA,
+        });
+        expect(idempotent.updated).toBe(false);
+
+        await expect(
+          setSwarmApp(ctx, LOCAL_SWARM_URL, { name: "editor", cid: appB }),
+        ).rejects.toMatchObject({ code: "EDIT_CONFLICT", exitCode: 3 });
+
+        const replaced = await setSwarmApp(ctx, LOCAL_SWARM_URL, {
+          name: "editor",
+          cid: appB,
+          replace: true,
+        });
+        expect(replaced.updated).toBe(true);
+        expect(
+          (await resolveSwarmApp(ctx, LOCAL_SWARM_URL, "editor"))?.cid,
+        ).toBe(appB);
+
+        await expect(
+          setSwarmApp(ctx, LOCAL_SWARM_URL, {
+            name: "editor",
+            cid: appA,
+            expect: appA,
+          }),
+        ).rejects.toMatchObject({ code: "EDIT_CONFLICT", exitCode: 3 });
+
+        const casUpdated = await setSwarmApp(ctx, LOCAL_SWARM_URL, {
+          name: "editor",
+          cid: appA,
+          expect: appB,
+        });
+        expect(casUpdated.updated).toBe(true);
+
+        await expect(
+          setSwarmApp(ctx, LOCAL_SWARM_URL, {
+            name: "editor",
+            cid: appB,
+            replace: true,
+            expect: appA,
+          }),
+        ).rejects.toMatchObject({ code: "VALIDATION_ERROR", exitCode: 2 });
+
+        // UT-APPSTORE-04: rm with expect conflict, then rm bound app -> warning & bindings preserved
+        const note1 = await content(
+          work.store,
+          { a: 1 },
+          { type: "object", properties: { a: { type: "number" } } },
+        );
+        const note2 = await content(
+          work.store,
+          { b: "two" },
+          { type: "object", properties: { b: { type: "string" } } },
+        );
+        await setSwarmAssociation(
+          ctx,
+          LOCAL_SWARM_URL,
+          createAssociation(note1.schema, appA, ["%"]),
+        );
+        await setSwarmAssociation(
+          ctx,
+          LOCAL_SWARM_URL,
+          createAssociation(note2.schema, appA, ["%"]),
+        );
+        await setSwarmApp(ctx, LOCAL_SWARM_URL, { name: "viewer", cid: appB });
+
+        await expect(
+          removeSwarmApp(ctx, LOCAL_SWARM_URL, {
+            name: "editor",
+            expect: appB,
+          }),
+        ).rejects.toMatchObject({ code: "EDIT_CONFLICT", exitCode: 3 });
+
+        const rmBound = await removeSwarmApp(ctx, LOCAL_SWARM_URL, {
+          name: "editor",
+          expect: appA,
+        });
+        expect(rmBound.removedCid).toBe(appA);
+        expect(rmBound.referencedByBindings).toEqual(
+          [note1.schema, note2.schema].sort((a, b) => (a < b ? -1 : 1)),
+        );
+        expect(rmBound.warning).toContain("ipab binding set");
+        // Bindings remain intact
+        expect(
+          (await swarmAssociation(ctx, LOCAL_SWARM_URL, note1.schema))?.appCid,
+        ).toBe(appA);
+        expect(
+          (await swarmAssociation(ctx, LOCAL_SWARM_URL, note2.schema))?.appCid,
+        ).toBe(appA);
+
+        const rmUnbound = await removeSwarmApp(ctx, LOCAL_SWARM_URL, {
+          name: "viewer",
+        });
+        expect(rmUnbound.referencedByBindings).toEqual([]);
+        expect(rmUnbound.warning).toBeNull();
+      } finally {
+        state.close();
+        await work.cleanup();
+      }
+    });
+  },
+);

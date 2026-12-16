@@ -1,7 +1,7 @@
-# 需求规格：面向人机协作的 Swarm Bundle 类型与 App 精准发现（N:M 双视角 + `ipab/apps` 目录规范）
+# 需求规格：面向人机协作的 Swarm Bundle 类型与 App 精准发现（N:M 双视角 + Swarm `v: 8` 四目录规范）
 
 > Idea：`202612160805b7a5`；alias：`swarm-bundle-discovery`。
-> 触发来源：人与 Agent 在同一 Swarm 中协作编辑 Bundle 时，需要让 Agent（经由 MCP）与人类开发者（经由 CLI）能够基于使用场景精准发现 Swarm 当前支持哪些可打开／可协作的 Bundle 类型与可用 App；同时在 `0.1.0` 正式版发布前，厘清 **`binding`（从类型查 App）** 与 **`app`（从 App 查类型）** 的 N:M 双视角边界，并将 **App 在 Swarm 中的标准放置规范（`ipab/apps`）** 固化下来。
+> 触发来源：人与 Agent 在同一 Swarm 中协作编辑 Bundle 时，需要让 Agent（经由 MCP）与人类开发者（经由 CLI）能够基于使用场景精准发现 Swarm 当前支持哪些可打开／可协作的 Bundle 类型与可用 App；同时在 `0.1.0` 正式版发布前，厘清 **`binding`（从类型查 App）** 与 **`app`（从 App 查类型）** 的 N:M 双视角边界，并将 Swarm Root State 升级至 `v: 8`，把 **App 目录（`ipab/apps`）** 与 **绑定目录（`ipab/bindings`）** 一并固化下来。
 
 ## 问题背景
 
@@ -25,14 +25,15 @@
 
 ## 目标与预期结果
 
-1. **在 `0.1.0` 前固化 Swarm 中 App 的标准目录规范（`ipab/apps`）**：
-   - 确立 `ipab/apps/<name>` 与 `ipab/templates`、`ipab/registry`、`ipab/skills` 并列为 Swarm 的标准系统目录，提供专用 CLI/MCP 入口管理 Swarm App，引导用户与 Agent 形成统一的 App 存放习惯；
-   - 保持对未配置该目录的存量 Swarm 100% 零迁移兼容（默认约定回退 + 兼容合并仅出现在 `ipab/registry/*` 中的存量 App）。
+1. **在 `0.1.0` 前通过 `v: 8` 固化 Swarm 四目录规范（`ipab/apps` + `ipab/bindings`）**：
+   - 将 `SwarmRootState` 升级至 `v: 8`，统一声明四个系统目录：`appPath`（默认 `ipab/apps`）、`bindingPath`（默认 `ipab/bindings`，取代旧名 `registryPath` / `ipab/registry`）、`skillPath`（默认 `ipab/skills`）、`templatePath`（默认 `ipab/templates`）；
+   - 提供专用 CLI/MCP 入口管理 Swarm App，引导用户与 Agent 形成统一的 App 存放习惯；
+   - 保持对存量 `v: 7` Swarm 100% 零迁移兼容读写（绑定沿用其 `registryPath`，App 目录默认回退 `ipab/apps`，并兼容合并仅出现在存量绑定表中的历史 App）。
 2. **拆分并理顺 `binding`（类型视角）与 `app`（App 视角）的 N:M 发现模型**：
    - **`binding` 视角（主键：`schemaCid`）**：从数据类型出发，回答「Swarm 支持哪些类型？它是什么数据？默认由哪个 App 打开？还有哪些备选 App 也支持它？对应什么 Type Skill？」；
    - **`app` 视角（主键：`appName` / `appCid`）**：从 App 出发，回答「Swarm 里有哪些可用 App？它是什么、能看还是能改？声明支持哪些类型？其中哪些类型默认绑定到它？」。
 3. **在 Daemon 层建立统一的只读目录聚合器，支持按场景搜索与渐进披露**：
-   - 聚合 `ipab/apps/*`、`ipab/registry/*`、App `.bundle.yaml`、App 内置 `resources/supported-schemas.car`、可选静态协作能力声明及 `ipab/skills/types/<schemaCid>`，作为 MCP 与 CLI 的唯一事实源；
+   - 聚合 `appPath/*`、`bindingPath/*`（兼容 `v: 7` `registryPath/*`）、App `.bundle.yaml`、App 内置 `resources/supported-schemas.car`、可选静态协作能力声明及 `skillPath/types/<schemaCid>`，作为 MCP 与 CLI 的唯一事实源；
    - 列表级接口提供关键词过滤与紧凑可读摘要，详查级接口按需返回完整 JSON Schema 与详细元数据，全程纯静态、只读、不启动任何 App 子进程。
 4. **严守向后兼容与降级纪律**：
    - 不改动 `BundleType` 顶层结构与任何存量 `schemaCid`，不破坏 `ipab/registry/<schemaCid>` 直指 App Bundle CID 的契约；
@@ -79,18 +80,22 @@
 
 ### 3. 现有存储结构与契约的兼容性补充
 
-遵循「**固化长期规范、增量可选扩展、零破坏存量 Swarm 与 CID**」原则：
+遵循「**0.1.0 前固化干净的长期存储契约、对存量 Swarm 与 CID 保持零破坏兼容**」原则：
 
-1. **Swarm 文件组织形式（新增 `ipab/apps` 规范 + 零迁移兼容）**：
-   - **完整四目录约定**：
-     - `ipab/apps/<name>`：**新增标准目录**，存放 Swarm 中共享的可用 App，成为 App 视角发现与 N:M 候选集聚合的权威来源；
-     - `ipab/registry/<schemaCid>`：**严格保持现状**，继续作为「精确类型 → 唯一默认打开 App」直连路由表，只允许指向合法 App Bundle CID；
-     - `ipab/skills/types/<schemaCid>`：**复用既有路径**，承载面向 Agent 的类型适用场景说明与协作编辑指南，按 `schemaCid` 自动关联到绑定／类型目录；
-     - `ipab/templates/<name>`：保持不变。
-   - **存量 Swarm 兼容性要求**：
-     - 新建 Swarm（含 `local` 与 `@ipab/hub` 初始化）应默认遵循 `ipab/apps` 目录约定；
-     - 既有未声明 `appPath` 的存量 v7 Swarm / `SwarmMeta` **绝不强制迁移或阻断读写**，读取时默认回退使用 `ipab/apps` 约定路径（具体是否扩展 `SwarmRootState` / `SwarmMeta` 的可选 `appPath` 字段，以及 `ipab/apps/<name>` 采用 direct CID 还是 Artifact 版本链，留待 `research-scope` / `technical-spec` 权衡定案）；
-     - 仅存在于 `ipab/registry/<schemaCid>` 而尚未登记到 `ipab/apps/` 的历史 App，仍会被目录聚合器兼容纳入 `app_list` / `binding_list`（标记来源为 `registry-only`），确保平滑过渡。
+1. **Swarm Root State 升级至 `v: 8` 与四目录规范（兼容存量 `v: 7` 读写）**：
+   - **新建 Swarm（`v: 8`，覆盖 Local Swarm 与 `@ipab/hub` 初始化）**：
+     - 在 `@ipab/bundle`、`@ipab/cli`、`@ipab/hub` 引入 `v: 8` `SwarmRootState`，将四个系统目录字段统一命名为语义清晰、命名对称的：
+       - `appPath`（默认 `ipab/apps`）：**新增标准目录**，存放 Swarm 中共享的可用 App，成为 App 视角发现与 N:M 候选集聚合的权威来源；
+       - `bindingPath`（默认 `ipab/bindings`）：取代旧字段名 `registryPath` 与旧默认路径 `ipab/registry`，继续严格作为「精确类型 → 唯一默认打开 App」直连路由表，只允许指向合法 App Bundle CID；
+       - `skillPath`（默认 `ipab/skills`）：保持不变，复用 `ipab/skills/types/<schemaCid>` 承载面向 Agent 的类型适用场景说明与协作编辑指南；
+       - `templatePath`（默认 `ipab/templates`）：保持不变。
+     - `ipab swarm status` / `swarm_meta` 同步输出四个路径字段（兼容保留读取映射）。
+   - **存量 Swarm 兼容性要求（零强制迁移）**：
+     - 既有 `v: 7` Swarm（字段为 `registryPath` / `skillPath` / `templatePath`，无 `appPath`）**绝不强制迁移或降级为只读**，在 `@ipab/bundle`、`@ipab/cli`、`@ipab/hub` 中继续完整支持读写：
+       - 绑定路径沿用其自身声明的 `registryPath`（如 `ipab/registry`）；
+       - App 目录读取／写入在未声明 `appPath` 时自动回退使用约定路径 `ipab/apps`；
+     - 仅存在于存量 `registryPath`（或 `bindingPath`）中而尚未登记到 `appPath` 的历史 App，仍会被目录聚合器兼容纳入 `app_list` / `binding_list`（标记来源为 `registry-only`），确保平滑过渡；
+     - `ipab/apps/<name>` 采用 direct App Bundle CID 还是 Artifact 版本链的具体权衡，留待 `research-scope` / `technical-spec` 论证定案。
 2. **Bundle Type 与 Schema 定义（零存量破坏）**：
    - **不修改** `BundleType` 顶层结构（保持仅 `contentType` + 可选 `schema`），**不改动**既有内建或生态类型的 Schema 内容，确保所有存量 `schemaCid` 100% 不变；
    - 通过解码 App 内置 `resources/supported-schemas.car` 提取 `contentType` 与 JSON Schema 2020-12 标准的 `title` / `description`（缺失时平滑回退至 `contentType` + `schemaCid`）；在文档中确立推荐规范，引导新类型写清 `title` / `description`。
@@ -102,18 +107,18 @@
 
 ### 本次范围
 
-- 确立 `ipab/apps` 作为 Swarm 标准 App 目录的读写契约与存量 Swarm 零迁移兼容机制（覆盖 Local Swarm 与 Hub Swarm）；
-- Daemon 层统一的 N:M 绑定／App 目录聚合器（合并 `ipab/apps/*`、`ipab/registry/*`、App manifest、`resources/supported-schemas.car`、可选静态协作元数据、`ipab/skills/types/<schemaCid>`）、关键词过滤与离线／缺块降级逻辑；
+- 升级 `SwarmRootState` 至 `v: 8`（`@ipab/bundle`、`@ipab/cli`、`@ipab/hub`），固化 `appPath`（`ipab/apps`）、`bindingPath`（`ipab/bindings`）、`skillPath`（`ipab/skills`）、`templatePath`（`ipab/templates`）四目录规范，并完整保持对存量 `v: 7` Swarm 的零迁移兼容读写；
+- Daemon 层统一的 N:M 绑定／App 目录聚合器（合并 `appPath`、`bindingPath`/`registryPath`、App manifest、`resources/supported-schemas.car`、可选静态协作元数据、`skillPath/types/<schemaCid>`）、关键词过滤与离线／缺块降级逻辑；
 - Daemon HTTP API 对应的 App 管理与双视角发现接口扩展（向后兼容既有客户端）；
 - MCP 侧 `app_list` / `app_resolve` / `app_associate` 增强与 `app_inspect` / `app_set` / `app_rm` / `binding_list` / `binding_inspect` 新增；
 - CLI 侧新增 `ipab app list|inspect|set|rm` 与增强 `ipab binding list|resolve|inspect|set`，同步 `--help` 与文档；
 - App Bundle 可选静态发现元数据的向后兼容声明、构建与读取契约；
-- 覆盖 N:M 聚合、过滤、降级、兼容回退、MCP 与 CLI 双端行为的自动化测试。
+- 覆盖 `v: 8` / `v: 7` 兼容、N:M 聚合、过滤、降级、MCP 与 CLI 双端行为的自动化测试。
 
 ### 非目标
 
 - **不修改** `BundleType` 顶层契约或任何既有内建／存量类型的 `schemaCid`；
-- **不强制迁移**既有 Swarm 历史数据或破坏旧版 `SwarmRootState` / `SwarmMeta` 读取；
+- **不强制迁移**既有 `v: 7`（及更早历史版本）Swarm 数据，不破坏既有 Swarm 的读写或只读兼容语义；
 - **不引入**语义向量检索／外部 LLM 排序服务（采用确定性、离线可用的本地关键词过滤）；
 - **不构建**独立的中心化应用商店或远端索引服务；
 - **不自动**启动 App 子进程去动态探测 MCP tools（发现链路必须纯静态、只读、零副作用）；
@@ -121,20 +126,23 @@
 
 ## 验收标准
 
-1. **N:M 双视角与 `ipab/apps` 规范闭环**：
-   - 可通过 CLI `ipab app set` / `rm` 与 MCP `app_set` / `app_rm` 在 Swarm 的 `ipab/apps/<name>` 规范管理 App，且 `ipab binding set` / `app_associate` 可直接按名称引用已登记 App；
+1. **`v: 8` 四目录规范与 `v: 7` 兼容闭环**：
+   - 新建 Local Swarm 与 `@ipab/hub` Swarm 均采用 `v: 8` `SwarmRootState`，默认路径为 `appPath: "ipab/apps"`、`bindingPath: "ipab/bindings"`、`skillPath: "ipab/skills"`、`templatePath: "ipab/templates"`；
+   - 既有 `v: 7` Swarm 无需迁移即可正常读写绑定与发现（绑定沿用其 `registryPath`，App 目录自动回退 `ipab/apps`）。
+2. **N:M 双视角闭环**：
+   - 可通过 CLI `ipab app set` / `rm` 与 MCP `app_set` / `app_rm` 在 Swarm 的 `appPath` 规范管理 App，且 `ipab binding set` / `app_associate` 可直接按名称引用已登记 App；
    - 当同一类型被多个 App 支持（例如 1 个默认 Editor + 1 个备选 Viewer）或单个 App 支持多个类型时，`binding_list` / `binding_inspect` 能完整展示 `defaultApp` 与 `candidateApps`，`app_list` / `app_inspect` 能完整展示 `supportedTypes` 与 `defaultForSchemas`。
-2. **MCP 侧闭环**：
+3. **MCP 侧闭环**：
    - `app_list` 与 `binding_list` 均支持 `query` 按使用场景关键词精准过滤，且返回紧凑可读摘要（不内联完整 JSON Schema 与 `SKILL.md` 正文）；
    - `app_inspect` 与 `binding_inspect` 分别提供 App 视角与类型视角的完整渐进披露详情（含完整 JSON Schema 与 Type Skill 摘要）；
-   - `app_resolve` 与 `app_associate` 保持向后兼容并透出可读摘要／支持 `ipab/apps/<name>` 引用。
-3. **CLI 侧闭环**：
+   - `app_resolve` 与 `app_associate` 保持向后兼容并透出可读摘要／支持按 App 名称引用。
+4. **CLI 侧闭环**：
    - `ipab app list|inspect|set|rm` 与 `ipab binding list|resolve|inspect|set` 全部可用，人类输出可读清晰、`--json` 与 MCP 数据模型同构且兼容既有字段。
-4. **存储与向后兼容红线**：
-   - 未含 `ipab/apps` 的存量 Swarm、仅在 `ipab/registry/*` 出现的历史 App、未含新增可选静态元数据的存量 `node-app.v1` App、无 `schema.title`/`description` 的存量类型、无 Type Skill 关联的类型，全部零迁移正常工作并平滑降级；
+5. **存储与向后兼容红线**：
+   - 仅在存量 `registryPath` 出现的历史 App、未含新增可选静态元数据的存量 `node-app.v1` App、无 `schema.title`/`description` 的存量类型、无 Type Skill 关联的类型，全部零迁移正常工作并平滑降级；
    - 离线或部分 App 块未缓存时，列表与详查不崩溃、不隐藏条目，明确标示 `metadataAvailable: false`；
    - 所有发现接口全程只读、不启动任何 App 子进程。
-5. **质量门禁**：
-   - 仓库根 `pnpm check` 通过，新增自动化测试覆盖 N:M 聚合、关键词过滤、降级与存量兼容、MCP 与 CLI 全量新增／增强入口。
+6. **质量门禁**：
+   - 仓库根 `pnpm check` 通过，新增自动化测试覆盖 `v: 8` / `v: 7` 兼容、N:M 聚合、关键词过滤、降级与 MCP / CLI 全量新增／增强入口。
 
 

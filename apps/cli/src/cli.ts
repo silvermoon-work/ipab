@@ -18,6 +18,7 @@ import {
   configKey,
   effectiveConfig,
   isLocalSwarm,
+  LOCAL_SWARM_ALIAS,
   parseValue,
   stateLocation,
   storeConfiguration,
@@ -58,6 +59,7 @@ import {
 import { readSecretStream } from "./config-secret.js";
 import {
   openCliClient,
+  resolveLocalBindingTarget,
   resolveLocalPathIfPresent,
   resolveOpenOrExecTarget,
   resolveSwarmFromList,
@@ -1864,7 +1866,9 @@ async function performCli(
                 app.source,
                 shortCid(app.cid),
               ]),
-              "No Apps registered in this Swarm.\nRegister an App: ipab app set NAME SOURCE_OR_CID",
+              query?.trim()
+                ? `No Apps matching query "${printable(query.trim())}" in this Swarm.`
+                : "No Apps registered in this Swarm.\nRegister an App: ipab app set NAME SOURCE_OR_CID",
             ),
           ].join("\n"),
         );
@@ -1923,7 +1927,11 @@ async function performCli(
                   ? [`Summary: ${printable(app.discovery.summary)}`]
                   : []),
               ]
-            : []),
+            : app.discoveryStatus === "invalid"
+              ? [
+                  `Discovery: invalid (${printable(app.discoveryError ?? app.degradedReason ?? "invalid resources/ipab-discovery.v1.json")})`,
+                ]
+              : []),
           "",
           table(
             ["TYPE / SCHEMA", "DEFAULT", "SKILL"],
@@ -1960,10 +1968,15 @@ async function performCli(
           },
           { ndjson: true },
         );
-        emit(
-          result,
+        const lines = [
           `${result.path} → ${result.cid}${result.updated ? "" : " (unchanged)"}`,
-        );
+          ...(result.app.discoveryStatus === "invalid"
+            ? [
+                `Warning: App discovery metadata (resources/ipab-discovery.v1.json) is invalid: ${printable(result.app.discoveryError ?? result.app.degradedReason ?? "validation failed")}`,
+              ]
+            : []),
+        ];
+        emit(result, lines.join("\n"));
         return 0;
       }
 
@@ -1992,8 +2005,11 @@ async function performCli(
 
     // ---- binding list/inspect/resolve/set/rm ----
     if (parsed.path.startsWith("binding ")) {
+      const displaySwarm = (url: string): string =>
+        isLocalSwarm(url) ? LOCAL_SWARM_ALIAS : url;
+
       if (parsed.path === "binding inspect") {
-        const targetOrSchema = await resolveLocalPathIfPresent(first!);
+        const targetOrSchema = resolveLocalBindingTarget(first!);
         const named = parseNameReference(first!);
         assertSwarmTargetConsistent(
           named?.swarm,
@@ -2055,7 +2071,7 @@ async function performCli(
       }
 
       if (parsed.path === "binding resolve") {
-        const targetOrSchema = await resolveLocalPathIfPresent(first!);
+        const targetOrSchema = resolveLocalBindingTarget(first!);
         const named = parseNameReference(first!);
         assertSwarmTargetConsistent(
           named?.swarm,
@@ -2085,7 +2101,7 @@ async function performCli(
             ...(resolved.appName && resolved.appName !== resolved.appCid
               ? [`App: ${printable(resolved.appName)}`]
               : []),
-            `Source: ${resolved.source}${resolved.builtinDefault ? " (built-in default)" : ""}`,
+            `Source: ${displaySwarm(resolved.source)}${resolved.builtinDefault ? " (built-in default)" : ""}`,
             ...(resolved.candidateApps && resolved.candidateApps.length > 0
               ? [
                   `Candidates: ${resolved.candidateApps.map((app) => printable(app.appName ?? app.name)).join(", ")}`,
@@ -2141,7 +2157,7 @@ async function performCli(
           const association = batch.associations[i]!;
           results.push({ association });
           human.push(
-            `${targets[i]}: ${association.schemaCid} → ${association.appCid}`,
+            `${displaySwarm(targets[i]!)}: ${association.schemaCid} → ${association.appCid}`,
           );
         }
         emit(
@@ -2175,8 +2191,17 @@ async function performCli(
               { ndjson: true },
             );
             results.push({ items: response.items });
+            const trimmedQuery = query?.trim();
+            const countLabel = onlyBound ? "Bindings" : "Types";
+            const emptyMessage = trimmedQuery
+              ? onlyBound
+                ? `No bound types matching query "${printable(trimmedQuery)}" in this Swarm.\nTip: pass --all to also search unbound candidate types declared by Apps.`
+                : `No Bundle Types matching query "${printable(trimmedQuery)}" in this Swarm.`
+              : onlyBound
+                ? "No bindings registered in this Swarm.\nBind an App: ipab binding set SCHEMA APP --swarm URL_OR_ALIAS"
+                : "No Bundle Types found in this Swarm.\nRegister an App or bind a Schema: ipab binding set SCHEMA APP --swarm URL_OR_ALIAS";
             human.push(
-              `Swarm: ${response.alias ? printable(response.alias) : "(no local alias)"}\nConfig URL: ${configUrl}\nBindings: ${response.items.length}\n\n${table(
+              `Swarm: ${response.alias ? printable(response.alias) : "(no local alias)"}\nConfig URL: ${configUrl}\n${countLabel}: ${response.items.length}\n\n${table(
                 ["TYPE / SCHEMA", "DEFAULT APP", "CANDIDATES", "SKILL"],
                 response.items.map((item) => [
                   item.schemaTitle
@@ -2190,7 +2215,7 @@ async function performCli(
                   String(item.candidateApps.length),
                   item.skill ? printable(item.skill.name) : "-",
                 ]),
-                "No bindings registered in this Swarm.\nBind an App: ipab binding set SCHEMA APP --swarm URL_OR_ALIAS",
+                emptyMessage,
               )}`,
             );
           } else if (parsed.path === "binding set") {
@@ -2207,7 +2232,7 @@ async function performCli(
             );
             results.push({ association });
             human.push(
-              `${configUrl}: ${association.schemaCid} → ${association.appCid}`,
+              `${displaySwarm(configUrl)}: ${association.schemaCid} → ${association.appCid}`,
             );
           } else {
             const response = (await client.swarms.fsRm(
@@ -2216,15 +2241,17 @@ async function performCli(
             )) as unknown as { removed: string };
             results.push({ removed: [response.removed] });
             human.push(
-              `${configUrl}: removed binding for ${response.removed}.`,
+              `${displaySwarm(configUrl)}: removed binding for ${response.removed}.`,
             );
           }
           completed.push(configUrl);
         } catch (cause) {
+          const displayTarget = displaySwarm(configUrl);
+          const displayCompleted = completed.map(displaySwarm);
           throw new HostError(
             parsed.path === "binding list"
-              ? `Cannot list bindings for Swarm ${configUrl}: ${message(cause)}`
-              : `Binding operation failed for ${configUrl}: ${message(cause)}. Completed Swarms: ${completed.length ? completed.join(", ") : "(none)"}. Multiple Swarm edits are not atomic.`,
+              ? `Cannot list bindings for Swarm ${displayTarget}: ${message(cause)}`
+              : `Binding operation failed for ${displayTarget}: ${message(cause)}. Completed Swarms: ${displayCompleted.length ? displayCompleted.join(", ") : "(none)"}. Multiple Swarm edits are not atomic.`,
             cause instanceof HostError ? cause.exitCode : 1,
             cause instanceof HostError ? cause.code : "REGISTRY_FAILED",
             "publication",
@@ -2544,6 +2571,7 @@ async function performCli(
                 templatePath?: string;
                 registryPath?: string;
                 skillPath?: string;
+                rootVersion?: 7 | 8;
               } | null;
             })
           | {
@@ -2565,6 +2593,7 @@ async function performCli(
                 templatePath?: string;
                 registryPath?: string;
                 skillPath?: string;
+                rootVersion?: 7 | 8;
               } | null;
               offline?: boolean;
             };
@@ -2590,6 +2619,9 @@ async function performCli(
                 ? [
                     "",
                     "Meta",
+                    ...(meta.rootVersion !== undefined
+                      ? [`  Root Version: v${meta.rootVersion}`]
+                      : []),
                     ...(meta.appPath ? [`  App Path: ${meta.appPath}`] : []),
                     ...(meta.bindingPath || meta.registryPath
                       ? [
@@ -2634,11 +2666,14 @@ async function performCli(
               `    ${status.head.root}`,
               "  Content CID (HEAD value):",
               `    ${status.head.cid}`,
-              `  Names: ${status.local.names} (Templates: ${status.local.templates}, Skills: ${status.local.skills} [global: ${status.local.globalSkills}, types: ${status.local.typeSkills}], Bindings: ${status.local.registrations})`,
+              `  Names: ${status.local.names} (Apps: ${status.local.apps}, Templates: ${status.local.templates}, Skills: ${status.local.skills} [global: ${status.local.globalSkills}, types: ${status.local.typeSkills}], Bindings: ${status.local.registrations})`,
               ...(meta
                 ? [
                     "",
                     "Meta",
+                    ...(meta.rootVersion !== undefined
+                      ? [`  Root Version: v${meta.rootVersion}`]
+                      : []),
                     ...(meta.appPath ? [`  App Path: ${meta.appPath}`] : []),
                     ...(meta.bindingPath || meta.registryPath
                       ? [

@@ -663,5 +663,44 @@ describe(
         ).toEqual([mdSchemaCid]);
       }
     }, 30_000);
+
+    it("documents local paths on app_set, registry-only CIDs on app_inspect, and uses 'local' in app_resolve errors", async () => {
+      const byName = new Map(DAEMON_STATIC_TOOLS.map((t) => [t.name, t]));
+      const appSetProps = byName.get("app_set")?.inputSchema.properties as
+        Record<string, { description?: string }> | undefined;
+      expect(appSetProps?.appRef?.description).toContain(".car");
+      expect(appSetProps?.appRef?.description?.toLowerCase()).toContain(
+        "directory",
+      );
+
+      const appInspectProps = byName.get("app_inspect")?.inputSchema
+        .properties as Record<string, { description?: string }> | undefined;
+      expect(appInspectProps?.app?.description).toContain("registry-only");
+      expect(appInspectProps?.app?.description).toContain("CID");
+
+      const { mcp } = await createTestEnv();
+      const unboundSchemaCid = (
+        await encodeSchema({
+          contentType: "application/json",
+          schema: { title: "Unbound Type", type: "object" },
+        })
+      ).cid.toString();
+
+      await expect(
+        mcp.dispatchTool("app_resolve", {
+          swarm: "local",
+          schemaCid: unboundSchemaCid,
+        }),
+      ).rejects.toThrow(/in Swarm local\./);
+
+      try {
+        await mcp.dispatchTool("app_resolve", {
+          swarm: "local",
+          schemaCid: unboundSchemaCid,
+        });
+      } catch (err) {
+        expect(String(err)).not.toContain("example.invalid");
+      }
+    });
   },
 );

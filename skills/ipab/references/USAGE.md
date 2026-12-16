@@ -1,7 +1,7 @@
 # IPAB 操作参考
 
 IPAB
-CLI 采用四层 OS 心智模型，共 15 个顶层入口，所有命令组均为单数名词，所有删除动词统一为
+CLI 采用四层 OS 心智模型，共 16 个顶层入口，所有命令组均为单数名词，所有删除动词统一为
 `rm`：
 
 - **Layer
@@ -15,7 +15,7 @@ CLI 采用四层 OS 心智模型，共 15 个顶层入口，所有命令组均�
 
 内置引用统一使用 `builtin://` URI：
 
-- 内置 App：`builtin://console`（系统控制台）、`builtin://swarm-explorer`（Swarm 浏览器）
+- 内置 App：`builtin://console`（系统控制台）
 - 内置 Schema：`builtin://schema/node-app.v1`、`builtin://schema/project-template.v1`
 
 ## 顶层选项与命令级选项规则
@@ -237,7 +237,7 @@ ipab fs rm notes/raw --expect RAW_CID
 ```sh
 ipab open ipab://work/notes/hello
 ipab open ./note --no-browser --wait
-ipab open CONTENT_CID --app builtin://swarm-explorer --swarm work
+ipab open CONTENT_CID --app md-editor --swarm work
 ipab exec builtin://console
 ipab exec --no-browser --wait ./dist/app.car --help
 ipab exec ipab://work/apps/reader CONTENT_CID
@@ -322,6 +322,29 @@ ipab app rm md-editor --swarm work
 `app list` / `app inspect` 支持从 App 视角查看其可读标题、静态协作提示及支持的
 Bundle 类型（`--query` 按空白分词做 AND 过滤）；`app rm` 不会静默删除已有
 `binding`，若仍被默认绑定引用会返回告警。
+
+App 可在 Bundle 内声明可选静态发现元数据 `resources/ipab-discovery.v1.json`（由
+`ipab.yaml` 的 `discovery` 段在组装期生成，或随资源打包），支持以下关键字段：
+
+- `version`：固定为 `1`；
+- `mode`：交互定位，取 `"viewer"`、`"editor"`、`"tool"` 或 `null`；
+- `capabilities`：静态能力标签数组，元素选自
+  `"read"`、`"edit"`、`"create"`、`"export"`、`"collaborate"`；
+- `tags`：最多 16 个检索标签（匹配 `^[a-z0-9][a-z0-9._-]{0,31}$`）；
+- `summary`：面向人与 Agent 的简明用途摘要（非空字符串，最多 280 字符，或
+  `null`）。
+
+对应 MCP 发现与目录工具（可通过 `ipab mcp` 直接调用）：
+
+- `app_list` /
+  `app_inspect`：列出或查看 Swarm 中的 App 元数据、发现提示及支持类型（`registry-only`
+  App 可直接传完整 App CID 给 `app_inspect`）；
+- `app_set` / `app_rm`：在 `ipab/apps/<name>` 登记、更新或移除 App（`app_set` 的
+  `appRef` 支持 CID、`ipab://`、`builtin://` 及本地 `.car` / 目录路径）；
+- `binding_list` /
+  `binding_inspect`：列出 Bundle 类型与默认/候选 App 映射（`binding_list` 默认
+  `onlyBound: false` 包含候选类型），或按 `schemaCid` / `target` 展开完整 JSON
+  Schema、候选 App 与 Type Skill 摘要。
 
 ### 类型绑定（`binding`）
 

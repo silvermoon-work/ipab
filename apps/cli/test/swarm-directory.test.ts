@@ -904,13 +904,16 @@ describe(
         });
 
         const appsRes = await agg.listApps(source);
-        // Missing supported-schemas.car & corrupt discovery sidecar still keep metadataAvailable: true
-        expect(appsRes.apps.find((a) => a.cid === noSchemasApp)).toMatchObject({
+        // Missing supported-schemas.car & corrupt discovery sidecar still keep metadataAvailable: true,
+        // while surfacing the specific discovery validation error in degradedReason and discoveryError.
+        const noSchemasEntry = appsRes.apps.find((a) => a.cid === noSchemasApp);
+        expect(noSchemasEntry).toMatchObject({
           metadataAvailable: true,
-          degradedReason: null,
           discoveryStatus: "invalid",
           discovery: null,
         });
+        expect(noSchemasEntry?.degradedReason).toMatch(/^DISCOVERY_INVALID: /);
+        expect(noSchemasEntry?.discoveryError).toBeTruthy();
         // Corrupt supported-schemas.car degrades metadataAvailable but keeps title/description
         expect(
           appsRes.apps.find((a) => a.cid === corruptSchemasApp),
@@ -1090,6 +1093,74 @@ describe(
         await agg.listApps(source, { refresh: true });
         expect(counters.snapshotCalls).toBe(3);
         expect(counters.refreshCalls).toBeGreaterThanOrEqual(1);
+      } finally {
+        await store.close();
+      }
+    });
+
+    it("includes registry-only Apps in candidateApps for their non-default supported schemas", async () => {
+      const store = createMemoryStore();
+      try {
+        const boundSchemaType: BundleType = {
+          contentType: "text/markdown",
+          schema: { title: "Bound Note", type: "object" },
+        };
+        const unboundSchemaType: BundleType = {
+          contentType: "application/json",
+          schema: { title: "Secondary Board", type: "object" },
+        };
+        const boundSchema = await encodeSchema(boundSchemaType);
+        const unboundSchema = await encodeSchema(unboundSchemaType);
+
+        // App is ONLY referenced in bindings (not in appPath/*), and supports two schemas.
+        const regOnlyAppCid = await createAppBundle(store, {
+          name: "Registry Only Multi-Type App",
+          supportedTypes: [boundSchemaType, unboundSchemaType],
+        });
+
+        const source = makeSource({
+          swarm: "ipab://reg-only-candidates",
+          snapshotKey: "snap-reg-only",
+          appEntries: [],
+          bindings: [
+            {
+              schemaCid: boundSchema.cid.toString(),
+              appCid: regOnlyAppCid,
+            },
+          ],
+          typeSkills: [],
+          readBlock: (cid) => store.block.get(cid),
+        });
+
+        const agg = new SwarmDirectoryAggregator();
+        const allBindings = await agg.listBindings(source, {
+          onlyBound: false,
+        });
+        const secondaryEntry = allBindings.items.find(
+          (item) => item.schemaCid === unboundSchema.cid.toString(),
+        );
+        expect(secondaryEntry).toBeDefined();
+        expect(secondaryEntry!.defaultApp).toBeNull();
+        expect(secondaryEntry!.candidateApps).toHaveLength(1);
+        expect(secondaryEntry!.candidateApps[0]).toMatchObject({
+          cid: regOnlyAppCid,
+          source: "registry-only",
+          isDefault: false,
+          declaredSupport: true,
+        });
+
+        const inspected = await agg.inspectBinding(
+          source,
+          unboundSchema.cid.toString(),
+        );
+        expect(inspected.defaultApp).toBeNull();
+        expect(inspected.candidateApps).toHaveLength(1);
+        expect(inspected.candidateApps[0]).toMatchObject({
+          cid: regOnlyAppCid,
+          source: "registry-only",
+          isDefault: false,
+          declaredSupport: true,
+        });
       } finally {
         await store.close();
       }

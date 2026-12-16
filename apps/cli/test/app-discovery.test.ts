@@ -251,32 +251,47 @@ describe(
       });
 
       // Directory prefix collision
-      expect(
-        await readDiscoveryDeclaration(
-          makeBundle([`${discoveryResourcePath}/child.json`]),
-        ),
-      ).toEqual({
-        status: "invalid",
-        discovery: null,
-      });
+      const dirCollision = await readDiscoveryDeclaration(
+        makeBundle([`${discoveryResourcePath}/child.json`]),
+      );
+      expect(dirCollision.status).toBe("invalid");
+      expect(dirCollision.discovery).toBeNull();
+      expect(dirCollision.error).toContain("must be a file, not a directory");
 
       // Invalid payloads: corrupt JSON, wrong version, unknown field, > 8 KiB, invalid UTF-8
-      for (const bad of [
-        "{not-json",
-        JSON.stringify({ version: 2, mode: "viewer" }),
-        JSON.stringify({ version: 1, mode: "viewer", extra: true }),
-        JSON.stringify({ version: 1, mode: "unknown" }),
-        " ".repeat(8 * 1024 + 1),
-        new Uint8Array([0xff, 0xfe, 0xfd]),
-      ]) {
-        expect(
-          await readDiscoveryDeclaration(
-            makeBundle([discoveryResourcePath], bad),
-          ),
-        ).toEqual({
-          status: "invalid",
-          discovery: null,
-        });
+      const badPayloads: Array<{
+        readonly input: string | Uint8Array;
+        readonly expectedError: RegExp;
+      }> = [
+        { input: "{not-json", expectedError: /JSON|Expected property name/i },
+        {
+          input: JSON.stringify({ version: 2, mode: "viewer" }),
+          expectedError: /discovery\.version must be 1/,
+        },
+        {
+          input: JSON.stringify({ version: 1, mode: "viewer", extra: true }),
+          expectedError: /unsupported field\(s\): extra/,
+        },
+        {
+          input: JSON.stringify({ version: 1, mode: "unknown" }),
+          expectedError: /discovery\.mode must be one of/,
+        },
+        {
+          input: " ".repeat(8 * 1024 + 1),
+          expectedError: /exceeds maximum size/,
+        },
+        {
+          input: new Uint8Array([0xff, 0xfe, 0xfd]),
+          expectedError: /encoded data|UTF-8|decode/i,
+        },
+      ];
+      for (const { input, expectedError } of badPayloads) {
+        const res = await readDiscoveryDeclaration(
+          makeBundle([discoveryResourcePath], input),
+        );
+        expect(res.status).toBe("invalid");
+        expect(res.discovery).toBeNull();
+        expect(res.error).toMatch(expectedError);
       }
     });
   },

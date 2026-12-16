@@ -1288,7 +1288,7 @@ describe(
         );
         expect(csp).toContain(`style-src 'unsafe-inline' ${expectedScope};`);
         expect(csp).toContain(
-          `img-src data: blob: ${expectedScope} http://127.0.0.1:${String(port)}/ui/preview/thumbnail/;`,
+          `img-src data: blob: ${expectedScope} http://127.0.0.1:${String(port)}/ui/preview/thumbnail/ http://127.0.0.1:${String(port)}/ui/preview/snapshot/;`,
         );
         expect(csp).toContain(`font-src data: ${expectedScope};`);
         expect(csp).toContain(`media-src data: blob: ${expectedScope};`);
@@ -1314,7 +1314,7 @@ describe(
       expect(localhostCsp).not.toMatch(bareLocalhostOriginPattern);
       expect(localhostCsp).not.toContain(otherAssetsCid);
       expect(localhostCsp).toContain(
-        `img-src data: blob: ${expectedLocalhostScope} http://localhost:${String(port)}/ui/preview/thumbnail/ http://127.0.0.1:${String(port)}/ui/preview/thumbnail/;`,
+        `img-src data: blob: ${expectedLocalhostScope} http://localhost:${String(port)}/ui/preview/thumbnail/ http://127.0.0.1:${String(port)}/ui/preview/thumbnail/ http://localhost:${String(port)}/ui/preview/snapshot/ http://127.0.0.1:${String(port)}/ui/preview/snapshot/;`,
       );
       expect(
         localhostCsp
@@ -2147,11 +2147,14 @@ describe(
         `style-src 'unsafe-inline' ${expectedLocalhostScope};`,
       );
       expect(localhostCsp).toContain(
-        `img-src data: blob: ${expectedLocalhostScope} http://localhost:4321/ui/preview/thumbnail/ http://127.0.0.1:4321/ui/preview/thumbnail/;`,
+        `img-src data: blob: ${expectedLocalhostScope} http://localhost:4321/ui/preview/thumbnail/ http://127.0.0.1:4321/ui/preview/thumbnail/ http://localhost:4321/ui/preview/snapshot/ http://127.0.0.1:4321/ui/preview/snapshot/;`,
       );
-      expect(localhostCsp).not.toContain(
-        `script-src 'unsafe-inline' 'wasm-unsafe-eval' ${expectedLocalhostScope} http://localhost:4321/ui/preview/thumbnail/`,
-      );
+      expect(
+        localhostCsp
+          .split(";")
+          .filter((d) => !d.trim().startsWith("img-src"))
+          .join(";"),
+      ).not.toContain("/ui/preview/");
       expect(localhostCsp).toContain("frame-src 'none';");
       expect(localhostCsp).toContain(
         `font-src data: ${expectedLocalhostScope};`,
@@ -2170,6 +2173,15 @@ describe(
         "127.0.0.1:4321",
         FAKE_BUNDLE_CID,
       );
+      expect(loopbackCsp).toContain(
+        `img-src data: blob: ${expectedLoopbackScope} http://127.0.0.1:4321/ui/preview/thumbnail/ http://127.0.0.1:4321/ui/preview/snapshot/;`,
+      );
+      expect(
+        loopbackCsp
+          .split(";")
+          .filter((d) => !d.trim().startsWith("img-src"))
+          .join(";"),
+      ).not.toContain("/ui/preview/");
       expect(loopbackCsp).toContain(`connect-src ${expectedLoopbackScope};`);
       expect(loopbackCsp).not.toMatch(/http:\/\/127\.0\.0\.1:4321(?:;|\s|$)/);
       expect(buildStaticAssetCsp(4321, undefined, FAKE_BUNDLE_CID)).toContain(
@@ -2184,7 +2196,9 @@ describe(
           FAKE_BUNDLE_CID,
         );
         expect(csp, String(badPort)).toContain("connect-src 'none';");
+        expect(csp, String(badPort)).toContain("img-src data: blob: 'none';");
         expect(csp, String(badPort)).not.toContain("http://");
+        expect(csp, String(badPort)).not.toContain("/ui/preview/");
       }
 
       // Missing, invalid, or injection-attempt CIDs fall back to 'none'
@@ -2200,7 +2214,9 @@ describe(
       ]) {
         const csp = buildStaticAssetCsp(4321, "127.0.0.1:4321", badCid);
         expect(csp, String(badCid)).toContain("connect-src 'none';");
+        expect(csp, String(badCid)).toContain("img-src data: blob: 'none';");
         expect(csp, String(badCid)).not.toContain("http://");
+        expect(csp, String(badCid)).not.toContain("/ui/preview/");
         expect(csp, String(badCid)).not.toContain("script-src *");
         expect(csp, String(badCid)).not.toContain("X-Injected");
       }

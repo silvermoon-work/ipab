@@ -317,7 +317,7 @@ describe("daemon-static-content unit helpers", { tags: ["unit"] }, () => {
       staticAssetsPrefix: assetsPrefix,
     });
     expect(assetsCsp).toContain(
-      `img-src data: blob: http://127.0.0.1:4321/ui/r/${fakeCid}/ http://127.0.0.1:4321/ui/preview/thumbnail/ http://127.0.0.1:4321${assetsPrefix}`,
+      `img-src data: blob: http://127.0.0.1:4321/ui/r/${fakeCid}/ http://127.0.0.1:4321/ui/preview/thumbnail/ http://127.0.0.1:4321/ui/preview/snapshot/ http://127.0.0.1:4321${assetsPrefix}`,
     );
     expect(assetsCsp).toContain(
       `media-src data: blob: http://127.0.0.1:4321/ui/r/${fakeCid}/ http://127.0.0.1:4321${assetsPrefix}`,

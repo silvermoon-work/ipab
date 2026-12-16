@@ -4,6 +4,7 @@ import type { SessionRegistry } from "./daemon-session-registry.js";
 
 export const STATIC_ASSET_ROUTE_PREFIX = "/ui/r/" as const;
 const PREVIEW_THUMBNAIL_CSP_PREFIX = "/ui/preview/thumbnail/" as const;
+const PREVIEW_SNAPSHOT_CSP_PREFIX = "/ui/preview/snapshot/" as const;
 const STATIC_CONTENT_CSP_PREFIX_PATTERN = /^\/ui\/s\/[0-9a-f]{48}\/[ad]\/$/;
 export const DEFAULT_APP_ASSET_ROOT = "resources/mcp" as const;
 export const DEFAULT_MAX_STATIC_ASSET_BYTES = 64 * 1024 * 1024;
@@ -197,9 +198,18 @@ export function buildStaticAssetCsp(
       ? `http://localhost:${String(port)}`
       : `http://127.0.0.1:${String(port)}`;
     scopedSource = `${origin}${STATIC_ASSET_ROUTE_PREFIX}${safeCid}/`;
-    const previewSources = isLocalhost
-      ? `${origin}${PREVIEW_THUMBNAIL_CSP_PREFIX} http://127.0.0.1:${String(port)}${PREVIEW_THUMBNAIL_CSP_PREFIX}`
-      : `${origin}${PREVIEW_THUMBNAIL_CSP_PREFIX}`;
+    const previewSources = [
+      formatLoopbackPrefixSources(
+        PREVIEW_THUMBNAIL_CSP_PREFIX,
+        port,
+        isLocalhost,
+      ),
+      formatLoopbackPrefixSources(
+        PREVIEW_SNAPSHOT_CSP_PREFIX,
+        port,
+        isLocalhost,
+      ),
+    ].join(" ");
     imgSources = `data: blob: ${scopedSource} ${previewSources}${staticAssetsSources}`;
     fontSources = `data: ${scopedSource}${staticAssetsSources}`;
     mediaSources = `data: blob: ${scopedSource}${staticAssetsSources}`;

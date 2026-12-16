@@ -3,6 +3,15 @@
   "version": "0.1.0-rc.1",
   "private": false,
   "description": "Shared IPAB Swarm Hub wire protocol, cryptographic signing, CAR helpers, and UnixFS tree mutations.",
+  "keywords": [
+    "ipab",
+    "protocol",
+    "swarm",
+    "ipfs",
+    "car",
+    "content-addressed",
+    "artifact"
+  ],
   "type": "module",
   "sideEffects": false,
   "license": "MIT",

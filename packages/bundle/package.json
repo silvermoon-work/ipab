@@ -3,6 +3,15 @@
   "version": "0.1.0-rc.15",
   "private": false,
   "description": "Validated UnixFS Content Bundles and single-block DAG-CBOR schemas.",
+  "keywords": [
+    "ipab",
+    "ipfs",
+    "unixfs",
+    "dag-cbor",
+    "content-addressed",
+    "bundle",
+    "artifact"
+  ],
   "type": "module",
   "sideEffects": false,
   "license": "MIT",

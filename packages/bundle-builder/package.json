@@ -3,6 +3,15 @@
   "version": "0.1.0-rc.15",
   "private": false,
   "description": "Deterministic bounded UnixFS Bundle CAR construction from repeatable file trees.",
+  "keywords": [
+    "ipab",
+    "ipfs",
+    "unixfs",
+    "car",
+    "content-addressed",
+    "bundle",
+    "artifact"
+  ],
   "type": "module",
   "license": "MIT",
   "files": [

@@ -356,7 +356,7 @@ ipab template show node
 ipab template set starter ./templates/starter
 ipab template rm starter --expect OLD_TARGET_CID
 ipab template render node hello
-ipab template render web-app dashboard --param webAppDependency=0.1.0-rc.2
+ipab template render web-app dashboard --param webAppDependency=<version>
 ```
 
 `template list` / `show` / `render` 通过所选 Swarm 根配置的 `templatePath`

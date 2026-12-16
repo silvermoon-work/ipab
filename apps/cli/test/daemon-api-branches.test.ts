@@ -2198,6 +2198,41 @@ describe(
             )
           ).status,
         ).toBe(200);
+
+        // Session route edge cases: invalid percent-encoded id, unknown subroutes, and invalid call arguments
+        for (const [method, path, body] of [
+          ["GET", "/v1/sessions/%E0%A4%A/note", undefined],
+          ["GET", "/v1/sessions/s1/unknown", undefined],
+          ["PUT", "/v1/sessions/%E0%A4%A/note", { note: "x" }],
+          ["PUT", "/v1/sessions/s1/unknown", { note: "x" }],
+          ["GET", "/v1/sessions/%E0%A4%A/note/history", undefined],
+          ["GET", "/v1/sessions/s1/note/unknown", undefined],
+          ["POST", "/v1/sessions/%E0%A4%A/call", { tool: "ping" }],
+          ["POST", "/v1/sessions/s1/unknown", {}],
+          ["DELETE", "/v1/sessions/s1/unknown", undefined],
+        ] as const) {
+          const res = await reqJson(env.baseUrl, method, path, body);
+          expect([400, 404]).toContain(res.status);
+        }
+        for (const badArgs of ["not-an-object", null, []] as const) {
+          const res = await reqJson(
+            env.baseUrl,
+            "POST",
+            "/v1/sessions/s1/call",
+            {
+              tool: "ping",
+              arguments: badArgs,
+            },
+          );
+          expect(res.status).toBe(400);
+        }
+        const noArgsCall = await reqJson(
+          env.baseUrl,
+          "POST",
+          "/v1/sessions/s1/call",
+          { tool: "ping" },
+        );
+        expect([400, 404]).toContain(noArgsCall.status);
       },
     );
   },

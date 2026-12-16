@@ -26,6 +26,9 @@ import {
 } from "../src/space.js";
 import { Ownership } from "../src/history.js";
 import { State } from "../src/state.js";
+import { LOCAL_SWARM_ALIAS, LOCAL_SWARM_URL } from "../src/config.js";
+import { message as formatErrorMessage } from "../src/errors.js";
+import { runCli } from "../src/cli.js";
 import { jsonBundle } from "../src/swarm.js";
 import { exportFsTarget } from "../src/fs-export.js";
 import { privateDirectory, writePrivate } from "../src/swarm-files.js";
@@ -213,6 +216,23 @@ describe("app-templates guards", { tags: ["unit"] }, () => {
     await expect(renderTemplate(loopTree, "demo", {})).rejects.toThrow(
       "Liquid exceeds 10000 rendering steps",
     );
+
+    // Empty project files -> throws
+    const emptyTree = await makeTemplateTree(new Map());
+    await expect(renderTemplate(emptyTree, "demo", {})).rejects.toThrow();
+
+    // Oversized rendered output (> 1 MiB) -> throws
+    const bigTree = await makeTemplateTree(
+      new Map([
+        [
+          "project/big.txt.liquid",
+          new TextEncoder().encode(
+            `{% for i in (1..1050) %}${"x".repeat(1024)}{% endfor %}`,
+          ),
+        ],
+      ]),
+    );
+    await expect(renderTemplate(bigTree, "demo", {})).rejects.toThrow();
   });
 });
 
@@ -635,4 +655,174 @@ describe("unixfs-tree, ipc, and buildChain guards", { tags: ["unit"] }, () => {
       "Recursive ipab build detected",
     );
   });
+
+  it(
+    "covers State swarm/local-swarm/builtin/projection/search guards and errors.message ContentBundleError duck-typing",
+    { timeout: 20_000 },
+    async () => {
+      // errors.ts: ContentBundleError with non-string path & pointer
+      const err = Object.assign(new Error("bundle failure"), {
+        name: "ContentBundleError",
+        path: 42,
+        pointer: null,
+      });
+      expect(formatErrorMessage(err)).toBe("bundle failure");
+
+      const stateDir = join(work, "state-guards");
+      const appCid =
+        "bafybeigw4cqy237dk2fk4ke2v3kaywvbr2vd7c7vc564ynrgskkvu2xoui";
+      const schemaCid =
+        "bafkreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku";
+      const state = new State(
+        stateDir,
+        [
+          {
+            uri: "builtin://demo",
+            name: "demo",
+            cid: appCid,
+            schemaCid,
+            title: "Demo App",
+            owner: "builtin:demo",
+          },
+        ],
+        process.env,
+      );
+      try {
+        // initLocalSwarmHead idempotency (inserted: true then false)
+        const now = new Date().toISOString();
+        const firstInit = state.initLocalSwarmHead({
+          headCid: appCid,
+          valueCid: schemaCid,
+          createdAt: now,
+          updatedAt: now,
+        });
+        expect(firstInit.inserted).toBe(true);
+        const secondInit = state.initLocalSwarmHead({
+          headCid: appCid,
+          valueCid: schemaCid,
+          createdAt: now,
+          updatedAt: now,
+        });
+        expect(secondInit.inserted).toBe(false);
+        expect(secondInit.record.headCid).toBe(appCid);
+
+        // registeredSwarm for local and unregistered URL
+        expect(state.registeredSwarm(LOCAL_SWARM_ALIAS)).toMatchObject({
+          cid: LOCAL_SWARM_URL,
+          local: true,
+        });
+        const url1 = "https://hub.example/v1/0123456789abcdef/0123456789abcdef";
+        const url2 = "https://hub.example/v1/0123456789abcdef/fedcba9876543210";
+        expect(() => state.registeredSwarm(url1)).toThrow(/not registered/);
+
+        // registerSwarm, setSwarm retarget, removeSwarm non-default
+        state.registerSwarm(url1, "team");
+        state.setSwarm("team", url2, url1);
+        expect(state.resolveSwarm("team")).toBe(url2);
+        state.registerSwarm(url1, "other");
+        state.useSwarm(url2);
+        state.removeSwarm("other");
+        expect(state.config({ includeSecrets: false })["swarm.default"]).toBe(
+          url2,
+        );
+
+        // resolve() builtin app (schema=false and schema=true), builtin schema, and unknown builtin
+        expect(state.resolve("builtin://demo", false)).toBe(appCid);
+        expect(state.resolve("builtin://demo", true)).toBe(schemaCid);
+        expect(state.builtinApp("builtin://demo")?.name).toBe("demo");
+        expect(state.builtinApp("demo")?.uri).toBe("builtin://demo");
+        expect(
+          state.resolve("builtin://schema/project-template.v1", true),
+        ).toMatch(/^baf/);
+        expect(() => state.resolve("builtin://schema/unknown", true)).toThrow(
+          /Unknown CID/,
+        );
+        expect(() => state.resolve("builtin://nonexistent")).toThrow(
+          /Unknown CID/,
+        );
+
+        // swarms() rejects persisted reserved .invalid URL and reserved local alias
+        state.db
+          .prepare("INSERT INTO swarms (cid, alias) VALUES (?, ?)")
+          .run("https://bad.invalid/v1/1111111111111111/2222222222222222", "x");
+        expect(() => state.swarms()).toThrow(/Invalid persisted swarm/);
+        state.db.prepare("DELETE FROM swarms WHERE alias = ?").run("x");
+        state.db
+          .prepare("INSERT INTO swarms (cid, alias) VALUES (?, ?)")
+          .run(url1, LOCAL_SWARM_ALIAS);
+        expect(() => state.swarms()).toThrow(/Invalid persisted swarm/);
+      } finally {
+        state.close();
+      }
+
+      // CLI guards: validateSchemaRef & assertSwarmTargetConsistent & CONSOLE_NOT_CONFIGURED JSON
+      const stateDirCli = join(work, "state-cli-guards");
+      const out = vi.fn();
+      const errOut = vi.fn();
+      const io = {
+        tty: false,
+        out,
+        err: errOut,
+        confirm: () => Promise.resolve(false),
+      };
+      const home = join(work, "home-cli-guards");
+      await mkdir(home, { recursive: true });
+      const env = { ...process.env, HOME: home, USERPROFILE: home };
+
+      expect(
+        await runCli(
+          [
+            "--state-dir",
+            stateDirCli,
+            "binding",
+            "remove",
+            "builtin://console",
+          ],
+          io,
+          env,
+        ),
+      ).toBe(2);
+      expect(
+        await runCli(
+          [
+            "--state-dir",
+            stateDirCli,
+            "binding",
+            "remove",
+            "builtin://bad/uri",
+          ],
+          io,
+          env,
+        ),
+      ).toBe(2);
+      expect(
+        await runCli(
+          [
+            "--state-dir",
+            stateDirCli,
+            "open",
+            "ipab://unreg-a/notes/item",
+            "--swarm",
+            "unreg-b",
+          ],
+          io,
+          env,
+        ),
+      ).toBe(2);
+      expect(
+        await runCli(
+          [
+            "--state-dir",
+            stateDirCli,
+            "open",
+            "ipab://unreg-a/notes/item",
+            "--swarm",
+            "unreg-a",
+          ],
+          io,
+          env,
+        ),
+      ).not.toBe(0);
+    },
+  );
 });

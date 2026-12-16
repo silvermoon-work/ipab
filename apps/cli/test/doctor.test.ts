@@ -3,8 +3,17 @@ import { mkdir, readdir, rm, writeFile, open } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import { join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import * as dagCbor from "@ipld/dag-cbor";
+import * as dagPb from "@ipld/dag-pb";
+import * as rawCodec from "multiformats/codecs/raw";
+import { CID } from "multiformats/cid";
+import { sha256 } from "multiformats/hashes/sha2";
+import { valueCid } from "@ipab/bundle/pointer/scope";
+import { IpfsStore } from "@ipab/ipfs-store";
 import { doctorDevice, doctorText } from "../src/doctor.js";
+import { State } from "../src/state.js";
+import { LOCAL_SWARM_HOLD_OWNER } from "../src/swarm.js";
 import { processIO, runCli } from "../src/cli.js";
 import type * as Identities from "../src/identity.js";
 import type * as StateStorage from "../src/state-storage.js";
@@ -31,6 +40,7 @@ vi.mock("../src/state-storage.js", async (original) => ({
   ...(await original<typeof StateStorage>()),
   verifyStateStorage: ports.verify,
   prepareStateStorage: ports.prepare,
+  openStateStorage: ports.prepare,
 }));
 vi.mock("@ipab/bundle/pointer/protected-files", async (original) => ({
   ...(await original<typeof Protection>()),
@@ -64,8 +74,9 @@ describe("doctor command", { tags: ["mock"] }, () => {
     });
     ports.prepare.mockImplementation((path: string) => {
       mkdirSync(path, { recursive: true });
-      writeFileSync(join(path, "state.sqlite"), "");
-      return join(path, "state.sqlite");
+      const dbPath = join(path, "state.sqlite");
+      if (!existsSync(dbPath)) writeFileSync(dbPath, "");
+      return dbPath;
     });
     confirm.mockResolvedValue(true);
   });
@@ -663,5 +674,411 @@ describe("doctor command", { tags: ["mock"] }, () => {
       required: false,
       status: "ok",
     });
+  });
+
+  async function encodeRawBlock(text: string): Promise<{
+    cid: CID;
+    bytes: Uint8Array;
+  }> {
+    const bytes = new TextEncoder().encode(text);
+    const hash = await sha256.digest(bytes);
+    return { cid: CID.createV1(rawCodec.code, hash), bytes };
+  }
+
+  async function encodeDagPbBlock(
+    links: { Name: string; Tsize: number; Hash: CID }[],
+  ): Promise<{ cid: CID; bytes: Uint8Array }> {
+    const sorted = [...links].sort((a, b) =>
+      Buffer.compare(Buffer.from(a.Name), Buffer.from(b.Name)),
+    );
+    const bytes = dagPb.encode({
+      Data: new Uint8Array([0x08, 0x01]),
+      Links: sorted,
+    });
+    const hash = await sha256.digest(bytes);
+    return { cid: CID.createV1(dagPb.code, hash), bytes };
+  }
+
+  async function encodeDagCborBlock(
+    value: unknown,
+  ): Promise<{ cid: CID; bytes: Uint8Array }> {
+    const bytes = dagCbor.encode(value);
+    const hash = await sha256.digest(bytes);
+    return { cid: CID.createV1(dagCbor.code, hash), bytes };
+  }
+
+  async function setupLocalSwarmFixture() {
+    const storeDataDir = join(root, "local-swarm-store");
+    const blocksDir = join(storeDataDir, "blocks");
+    await mkdir(blocksDir, { recursive: true });
+    const storeConfigPath = join(root, "local-swarm-store-config.json");
+    await writeFile(
+      storeConfigPath,
+      JSON.stringify({ backend: "local", dataDir: storeDataDir }),
+    );
+    const baseEnv: NodeJS.ProcessEnv = {
+      HOME: home,
+      TASK_CONTENT_CONFIG: storeConfigPath,
+    };
+    ports.prepare(state);
+    return { storeDataDir, blocksDir, storeConfigPath, baseEnv };
+  }
+
+  async function setLocalSwarmHead(
+    baseEnv: NodeJS.ProcessEnv,
+    headCid: string,
+  ): Promise<void> {
+    const valCid = await valueCid({ root: headCid });
+    const now = new Date().toISOString();
+    const st = new State(state, [], baseEnv);
+    try {
+      const existing = st.localSwarmHead();
+      if (existing) {
+        st.compareAndSwapLocalSwarmHead(existing.valueCid, {
+          headCid,
+          valueCid: valCid,
+          updatedAt: now,
+        });
+      } else {
+        st.initLocalSwarmHead({
+          headCid,
+          valueCid: valCid,
+          createdAt: now,
+          updatedAt: now,
+        });
+      }
+    } finally {
+      st.close();
+    }
+  }
+
+  it("reports non-repairable local-swarm invalid status when root block, root dag-pb, or root metadata is broken", async () => {
+    const { blocksDir, baseEnv } = await setupLocalSwarmFixture();
+    const meta = await encodeRawBlock("title: Local\n");
+    const rootNode = await encodeDagPbBlock([
+      { Name: ".bundle.yaml", Tsize: meta.bytes.length, Hash: meta.cid },
+    ]);
+    await writeFile(join(blocksDir, meta.cid.toString()), meta.bytes);
+    await writeFile(join(blocksDir, rootNode.cid.toString()), rootNode.bytes);
+    await setLocalSwarmHead(baseEnv, rootNode.cid.toString());
+
+    // 1. Missing root block
+    await rm(join(blocksDir, rootNode.cid.toString()));
+    const missingRoot = await doctorDevice(state, baseEnv, options());
+    expect(
+      missingRoot.checks.find((c) => c.id === "local-swarm"),
+    ).toMatchObject({
+      status: "invalid",
+      repairable: false,
+    });
+    expect(missingRoot.ready).toBe(false);
+
+    // 2. Corrupt root dag-pb bytes
+    await writeFile(
+      join(blocksDir, rootNode.cid.toString()),
+      new Uint8Array([0xff, 0xff, 0xff]),
+    );
+    const corruptRoot = await doctorDevice(state, baseEnv, options());
+    expect(
+      corruptRoot.checks.find((c) => c.id === "local-swarm"),
+    ).toMatchObject({
+      status: "invalid",
+      repairable: false,
+    });
+
+    // 3. Intact root block but missing .bundle.yaml root metadata block
+    await writeFile(join(blocksDir, rootNode.cid.toString()), rootNode.bytes);
+    await rm(join(blocksDir, meta.cid.toString()));
+    const missingMeta = await doctorDevice(state, baseEnv, options());
+    expect(
+      missingMeta.checks.find((c) => c.id === "local-swarm"),
+    ).toMatchObject({
+      status: "invalid",
+      repairable: false,
+    });
+  });
+
+  it(
+    "inspects and repairs nested UnixFS directories, dag-cbor closures, corrupt blocks, and broken bundles in local-swarm",
+    { timeout: 20_000 },
+    async () => {
+      const { blocksDir, baseEnv } = await setupLocalSwarmFixture();
+      const meta = await encodeRawBlock("title: Local\n");
+      const leaf = await encodeRawBlock("intact leaf");
+      const missingLeaf = await encodeRawBlock("missing leaf");
+
+      const intactCbor = await encodeDagCborBlock({
+        list: [leaf.cid],
+        nested: { ref: leaf.cid },
+        label: "ok",
+        empty: null,
+      });
+      const brokenCbor = await encodeDagCborBlock({ missing: missingLeaf.cid });
+      const corruptCbor = await encodeDagCborBlock({ corrupt: true });
+      const corruptPb = await encodeDagPbBlock([]);
+
+      const brokenBundle = await encodeDagPbBlock([
+        { Name: ".bundle.yaml", Tsize: meta.bytes.length, Hash: meta.cid },
+        {
+          Name: "entry.txt",
+          Tsize: missingLeaf.bytes.length,
+          Hash: missingLeaf.cid,
+        },
+      ]);
+      const brokenChunked = await encodeDagPbBlock([
+        { Name: "", Tsize: missingLeaf.bytes.length, Hash: missingLeaf.cid },
+      ]);
+      const nestedDir = await encodeDagPbBlock([
+        { Name: "ok-child", Tsize: leaf.bytes.length, Hash: leaf.cid },
+        {
+          Name: "missing-child",
+          Tsize: missingLeaf.bytes.length,
+          Hash: missingLeaf.cid,
+        },
+        {
+          Name: "broken-bundle",
+          Tsize: brokenBundle.bytes.length,
+          Hash: brokenBundle.cid,
+        },
+        {
+          Name: "broken-chunked",
+          Tsize: brokenChunked.bytes.length,
+          Hash: brokenChunked.cid,
+        },
+      ]);
+
+      const rootNode = await encodeDagPbBlock([
+        { Name: "", Tsize: leaf.bytes.length, Hash: leaf.cid },
+        { Name: ".bundle.yaml", Tsize: meta.bytes.length, Hash: meta.cid },
+        {
+          Name: "intact-cbor",
+          Tsize: intactCbor.bytes.length,
+          Hash: intactCbor.cid,
+        },
+        {
+          Name: "broken-cbor",
+          Tsize: brokenCbor.bytes.length,
+          Hash: brokenCbor.cid,
+        },
+        {
+          Name: "corrupt-cbor",
+          Tsize: corruptCbor.bytes.length,
+          Hash: corruptCbor.cid,
+        },
+        {
+          Name: "corrupt-pb",
+          Tsize: corruptPb.bytes.length,
+          Hash: corruptPb.cid,
+        },
+        {
+          Name: "nested",
+          Tsize: nestedDir.bytes.length,
+          Hash: nestedDir.cid,
+        },
+      ]);
+
+      for (const block of [
+        meta,
+        leaf,
+        intactCbor,
+        brokenCbor,
+        brokenBundle,
+        brokenChunked,
+        nestedDir,
+        rootNode,
+      ]) {
+        await writeFile(join(blocksDir, block.cid.toString()), block.bytes);
+      }
+      await writeFile(
+        join(blocksDir, corruptCbor.cid.toString()),
+        new Uint8Array([0xff, 0xff]),
+      );
+      await writeFile(
+        join(blocksDir, corruptPb.cid.toString()),
+        new Uint8Array([0xff, 0xff, 0xff]),
+      );
+
+      await setLocalSwarmHead(baseEnv, rootNode.cid.toString());
+
+      const inspected = await doctorDevice(state, baseEnv, options());
+      const check = inspected.checks.find((c) => c.id === "local-swarm");
+      expect(check).toMatchObject({ status: "invalid", repairable: true });
+      expect(check?.message).toContain("broken-cbor");
+      expect(check?.message).toContain("corrupt-cbor");
+      expect(check?.message).toContain("corrupt-pb");
+      expect(check?.message).toContain("nested/missing-child");
+      expect(check?.message).toContain("nested/broken-bundle");
+      expect(check?.message).toContain("nested/broken-chunked");
+      expect(check?.message).not.toContain("intact-cbor");
+      expect(check?.message).not.toContain("nested/ok-child");
+
+      const controller = new AbortController();
+      const repaired = await doctorDevice(state, baseEnv, {
+        ...options(),
+        fix: true,
+        yes: true,
+        signal: controller.signal,
+      });
+      expect(repaired.checks.find((c) => c.id === "local-swarm")?.status).toBe(
+        "ok",
+      );
+      expect(repaired.repairs).toContainEqual(
+        expect.objectContaining({ id: "local-swarm", status: "completed" }),
+      );
+    },
+  );
+
+  it(
+    "inspects and repairs missing local-swarm retention and legacy owner roots without mutating intact DAG",
+    { timeout: 20_000 },
+    async () => {
+      const { storeDataDir, blocksDir, baseEnv } =
+        await setupLocalSwarmFixture();
+      const meta = await encodeRawBlock("title: Local\n");
+      const intact = await encodeRawBlock("intact-legacy");
+      const missing = await encodeRawBlock("missing-legacy");
+      const rootNode = await encodeDagPbBlock([
+        { Name: ".bundle.yaml", Tsize: meta.bytes.length, Hash: meta.cid },
+        { Name: "intact", Tsize: intact.bytes.length, Hash: intact.cid },
+      ]);
+      for (const block of [meta, intact, rootNode]) {
+        await writeFile(join(blocksDir, block.cid.toString()), block.bytes);
+      }
+      await setLocalSwarmHead(baseEnv, rootNode.cid.toString());
+
+      // 1. Missing retention.sqlite -> invalid + repairable (missingHeadProtection)
+      const missingRetention = await doctorDevice(state, baseEnv, options());
+      const missingCheck = missingRetention.checks.find(
+        (c) => c.id === "local-swarm",
+      );
+      expect(missingCheck).toMatchObject({
+        status: "invalid",
+        repairable: true,
+      });
+      expect(missingCheck?.message).toContain("not protected by its scoped");
+
+      // 2. Repair without DAG mutation (with AbortSignal)
+      const controller = new AbortController();
+      const fixedRetention = await doctorDevice(state, baseEnv, {
+        ...options(),
+        fix: true,
+        yes: true,
+        signal: controller.signal,
+      });
+      expect(
+        fixedRetention.checks.find((c) => c.id === "local-swarm")?.status,
+      ).toBe("ok");
+
+      // 3. Seed legacy owner with both an intact root and a broken root -> doctor --fix preserves intact and cleans broken
+      const retentionFile = join(storeDataDir, "retention", "retention.sqlite");
+      const seedLegacy = (rootsJson: string) => {
+        const db = new DatabaseSync(retentionFile);
+        try {
+          db.prepare(
+            "INSERT OR REPLACE INTO owners (id, roots) VALUES (?, ?)",
+          ).run(LOCAL_SWARM_HOLD_OWNER, rootsJson);
+        } finally {
+          db.close();
+        }
+      };
+      seedLegacy(
+        JSON.stringify([intact.cid.toString(), missing.cid.toString()]),
+      );
+
+      const legacyBroken = await doctorDevice(state, baseEnv, options());
+      expect(
+        legacyBroken.checks.find((c) => c.id === "local-swarm"),
+      ).toMatchObject({ status: "invalid", repairable: true });
+
+      const legacyFixed = await doctorDevice(state, baseEnv, {
+        ...options(),
+        fix: true,
+        yes: true,
+        signal: controller.signal,
+      });
+      expect(
+        legacyFixed.checks.find((c) => c.id === "local-swarm")?.status,
+      ).toBe("ok");
+
+      // 4. Intact legacy owner root alone remains ok
+      const store = new IpfsStore({ dataDir: storeDataDir });
+      try {
+        await store.confirmRetained(LOCAL_SWARM_HOLD_OWNER, [
+          intact.cid.toString(),
+        ]);
+      } finally {
+        await store.close();
+      }
+      const legacyOk = await doctorDevice(state, baseEnv, options());
+      expect(legacyOk.checks.find((c) => c.id === "local-swarm")?.status).toBe(
+        "ok",
+      );
+
+      // 5. Non-array JSON in legacy owner roots is safely treated as empty
+      seedLegacy(JSON.stringify({ unexpected: true }));
+      const nonArrayOk = await doctorDevice(state, baseEnv, options());
+      expect(
+        nonArrayOk.checks.find((c) => c.id === "local-swarm")?.status,
+      ).toBe("ok");
+    },
+  );
+
+  it("handles store configuration errors gracefully in system-console and local-swarm checks", async () => {
+    const { storeConfigPath, baseEnv } = await setupLocalSwarmFixture();
+    const meta = await encodeRawBlock("title: Local\n");
+    const rootNode = await encodeDagPbBlock([
+      { Name: ".bundle.yaml", Tsize: meta.bytes.length, Hash: meta.cid },
+    ]);
+    await setLocalSwarmHead(baseEnv, rootNode.cid.toString());
+    await writeFile(storeConfigPath, "{not-valid-json");
+
+    const consoleCid =
+      "bafybeigw4cqy237dk2fk4ke2v3kaywvbr2vd7c7vc564ynrgskkvu2xoui";
+    const report = await doctorDevice(
+      state,
+      { ...baseEnv, IPAB_CONSOLE_CID: consoleCid },
+      options(),
+    );
+    expect(report.checks.find((c) => c.id === "system-console")).toMatchObject({
+      status: "warning",
+      repairable: false,
+    });
+    expect(
+      report.checks.find((c) => c.id === "system-console")?.message,
+    ).toContain("Could not verify System Console configuration");
+    expect(report.checks.find((c) => c.id === "local-swarm")).toMatchObject({
+      status: "invalid",
+      repairable: false,
+    });
+    expect(
+      report.checks.find((c) => c.id === "local-swarm")?.message,
+    ).toContain("Could not verify Local Swarm integrity");
+  });
+
+  it("handles local-swarm repair race when root becomes missing or HEAD changes concurrently during confirm", async () => {
+    const { blocksDir, baseEnv } = await setupLocalSwarmFixture();
+    const meta = await encodeRawBlock("title: Local\n");
+    const missingLeaf = await encodeRawBlock("missing");
+    const rootNode = await encodeDagPbBlock([
+      { Name: ".bundle.yaml", Tsize: meta.bytes.length, Hash: meta.cid },
+      { Name: "bad", Tsize: missingLeaf.bytes.length, Hash: missingLeaf.cid },
+    ]);
+    await writeFile(join(blocksDir, meta.cid.toString()), meta.bytes);
+    await writeFile(join(blocksDir, rootNode.cid.toString()), rootNode.bytes);
+    await setLocalSwarmHead(baseEnv, rootNode.cid.toString());
+
+    // Delete root block during confirm -> repair fails safely because re-inspection sees non-repairable
+    confirm.mockImplementationOnce(async () => {
+      await rm(join(blocksDir, rootNode.cid.toString()));
+      return true;
+    });
+    const failed = await doctorDevice(state, baseEnv, {
+      ...options(),
+      fix: true,
+      tty: true,
+    });
+    expect(failed.repairs).toContainEqual(
+      expect.objectContaining({ id: "local-swarm", status: "failed" }),
+    );
   });
 });

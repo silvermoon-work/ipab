@@ -1,10 +1,4 @@
-import {
-  mkdir,
-  mkdtemp,
-  readFile,
-  rm,
-  writeFile,
-} from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { CID } from "multiformats/cid";
@@ -148,9 +142,9 @@ describe("Round 2 QA: Area 1 — console.cid / IPAB_CONSOLE_CID / doctor system-
       expect((caught as HostError).code).toBe("INVALID_ARGUMENT");
     }
 
-    expect(() =>
-      validateUserConfig({ "console.cid": "invalid-cid" }),
-    ).toThrow("Malformed user configuration");
+    expect(() => validateUserConfig({ "console.cid": "invalid-cid" })).toThrow(
+      "Malformed user configuration",
+    );
   });
 
   it("doctor system-console respects IPAB_CONSOLE_CID precedence, handles invalid env without crashing, and rejects non-file block path", async () => {
@@ -342,7 +336,7 @@ describe("Round 2 QA: Area 2 — Built-in 4 project templates (node, web-app, mc
       const source = await seedTemplateSource(templateName);
       const projectName = `qa-${templateName}-demo`;
       const trickyDescription =
-        'Quotes "double" & \'single\', backslash \\, colon: yes, hash #1, unicode 你好';
+        "Quotes \"double\" & 'single', backslash \\, colon: yes, hash #1, unicode 你好";
       const files = await renderTemplate(source.tree, projectName, {
         parameters: [
           `description=${trickyDescription}`,
@@ -672,9 +666,7 @@ describe("Round 2 QA: Area 4 — MCP proxy & session_note_* tool contracts", () 
       }),
     ).toThrow();
     expect(() => normalizeSessionNoteHistoryParams({ limit: 1.5 })).toThrow();
-    expect(() =>
-      normalizeSessionNoteHistoryParams({ order: "ASC" }),
-    ).toThrow();
+    expect(() => normalizeSessionNoteHistoryParams({ order: "ASC" })).toThrow();
     expect(() =>
       normalizeSessionNoteHistoryParams({ beforeSeq: 5, afterSeq: 1 }),
     ).toThrow(/cannot be used together/);

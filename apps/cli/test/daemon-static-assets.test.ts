@@ -37,6 +37,7 @@ import {
   mimeTypeForAssetPath,
   normalizeAssetRootPath,
   normalizeRelativeAssetPath,
+  resolveStaticAssetCspPolicy,
 } from "../src/daemon-static-assets.js";
 import { serveDaemon, type DaemonClientEndpointInfo } from "../src/daemon.js";
 import { encodeUnixfsDirectory } from "../src/unixfs-tree.js";
@@ -2382,6 +2383,127 @@ describe(
           400,
         );
         expect(await invokeActive(`/ui/r/${FAKE_BUNDLE_CID}`)).toBe(307);
+
+        // Policy sanitization, custom cacheControl, allowEmbedFrames CSP, duplicate viewGrant, legacy verifyViewGrant fallback, and async grant revocation
+        const validToken = "a".repeat(48);
+        expect(
+          resolveStaticAssetCspPolicy({
+            staticAssetsPrefix: "/ui/s/too-short/a/",
+            staticDocumentPrefix: `/ui/s/${validToken}/a/`,
+            cacheControl: "  private, max-age=60  ",
+          }),
+        ).toEqual({
+          allowEmbedFrames: false,
+          cacheControl: "private, max-age=60",
+        });
+        expect(
+          resolveStaticAssetCspPolicy({
+            staticAssetsPrefix: `/ui/s/${validToken}/d/`,
+            allowEmbedFrames: true,
+          }),
+        ).toEqual({
+          allowEmbedFrames: true,
+          cacheControl: "private, no-cache",
+        });
+
+        const embedCsp = buildStaticAssetCsp(
+          4321,
+          "127.0.0.1:4321",
+          FAKE_BUNDLE_CID,
+          { allowEmbedFrames: true },
+        );
+        expect(embedCsp).toContain(
+          "frame-src http://127.0.0.1:4321/ui/r/ http://localhost:4321/ui/r/;",
+        );
+        expect(
+          buildStaticAssetCsp(0, "127.0.0.1:4321", FAKE_BUNDLE_CID, {
+            allowEmbedFrames: true,
+          }),
+        ).toContain("frame-src 'none';");
+
+        // Duplicate viewGrant query params -> 404
+        expect(
+          await invokeActive(
+            `/ui/r/${FAKE_BUNDLE_CID}/index.html?viewGrant=g1&viewGrant=g2`,
+          ),
+        ).toBe(404);
+
+        // Legacy registry exposing only verifyViewGrant (without resolveViewGrant) + async grant revocation during file read
+        const invokeMockRegistry = async (
+          url: string,
+          mockReg: Record<string, unknown>,
+        ) => {
+          let statusCode = 0;
+          let headers: Record<string, string> = {};
+          const res = {
+            writeHead(code: number, hdrs?: Record<string, string>) {
+              statusCode = code;
+              headers = hdrs ?? {};
+              return res;
+            },
+            end() {
+              return res;
+            },
+          };
+          await handleStaticAssetRequest(
+            {
+              url,
+              method: "GET",
+              headers: { host: "127.0.0.1:8080" },
+              socket: { localPort: 8080 },
+            } as unknown as Parameters<typeof handleStaticAssetRequest>[0],
+            res as unknown as Parameters<typeof handleStaticAssetRequest>[1],
+            mockReg as unknown as SessionRegistry,
+            { getPort: () => 8080 },
+          );
+          return { statusCode, headers };
+        };
+
+        const legacyOk = await invokeMockRegistry(
+          `/ui/r/${FAKE_BUNDLE_CID}/index.html?viewGrant=legacy-ok`,
+          {
+            verifyViewGrant: () => true,
+            hasActiveAssetBundleCid: () => true,
+            readActiveAssetBundleFile: () =>
+              Promise.resolve({
+                kind: "file",
+                bytes: Buffer.from("<html>ok</html>", "utf8"),
+              }),
+          },
+        );
+        expect(legacyOk.statusCode).toBe(200);
+        expect(legacyOk.headers["content-security-policy"]).toContain(
+          "frame-src http://127.0.0.1:8080/ui/r/ http://localhost:8080/ui/r/;",
+        );
+
+        const legacyDenied = await invokeMockRegistry(
+          `/ui/r/${FAKE_BUNDLE_CID}/index.html?viewGrant=legacy-no`,
+          {
+            verifyViewGrant: () => false,
+            hasActiveAssetBundleCid: () => true,
+            readActiveAssetBundleFile: () =>
+              Promise.resolve({ kind: "not-found" }),
+          },
+        );
+        expect(legacyDenied.statusCode).toBe(404);
+
+        let grantAlive = true;
+        const revokedMidRead = await invokeMockRegistry(
+          `/ui/r/${FAKE_BUNDLE_CID}/index.html?viewGrant=race`,
+          {
+            resolveViewGrant: () =>
+              grantAlive ? { allowEmbedFrames: true } : null,
+            hasActiveAssetBundleCid: () => true,
+            readActiveAssetBundleFile: () => {
+              grantAlive = false;
+              return Promise.resolve({
+                kind: "file",
+                bytes: Buffer.from("<html>race</html>", "utf8"),
+              });
+            },
+          },
+        );
+        expect(revokedMidRead.statusCode).toBe(404);
 
         // No readAssetBundleFile on runHost -> returns not-found
         expect(

@@ -4037,11 +4037,15 @@ export class SessionRegistry implements EmbedRegistryHost {
   }
 
   /** Update live targetBaseCid and confirmedCid after a successful host saveOpenTarget and broadcast. */
-  notifyOpenTargetSaved(runId: string, newCid: string): boolean {
+  notifyOpenTargetSaved(
+    runId: string,
+    newCid: string,
+    confirmedCid: string = newCid,
+  ): boolean {
     for (const candidate of this.sessions.values()) {
       if (candidate.runId === runId) {
         candidate.targetBaseCid = newCid;
-        candidate.confirmedCid = newCid;
+        candidate.confirmedCid = confirmedCid;
         candidate.pendingDraft = null;
         candidate.updatedAt = new Date().toISOString();
         this.emitSessionState(candidate);
@@ -8102,7 +8106,9 @@ export class SessionRegistry implements EmbedRegistryHost {
       s.appCid === target.appCid &&
       s.bundleCid === target.bundleCid &&
       s.confirmedCid === target.bundleCid &&
-      (!s.targetBaseCid || s.targetBaseCid === target.bundleCid) &&
+      (!s.targetBaseCid ||
+        s.targetBaseCid ===
+          (target.openTarget?.initialCid ?? target.bundleCid)) &&
       s.reuseKey === (newSession ? null : target.reuseKey) &&
       !s.attachedBrowserClients.size &&
       !s.attachedViewports.size,

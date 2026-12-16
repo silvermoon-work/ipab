@@ -2000,6 +2000,64 @@ export class DaemonHubManager {
     }
   }
 
+  async publishArtifact(
+    ref: string,
+    params: {
+      readonly path: string;
+      readonly contentCid: string;
+      readonly artifactCid: string;
+      readonly expect: string;
+      readonly sourceStore: IpfsStore;
+      readonly signal?: AbortSignal;
+    },
+  ): Promise<{
+    readonly path: string;
+    readonly cid: string;
+    readonly changed: boolean;
+    readonly seq: number;
+    readonly headCid: string;
+    readonly swarm: string;
+    readonly alias: string;
+  }> {
+    const entry = await this.requireEntry(ref);
+    try {
+      return await this.mutex.run(this.cacheLockKey(entry), async () => {
+        const client = await this.createClient(entry, "daemon-hub");
+        const contentCidV1 = CID.parse(params.contentCid).toV1().toString();
+        const artifactCidV1 = CID.parse(params.artifactCid).toV1().toString();
+        await client.fetchVerifiedInfo(
+          params.signal ? { signal: params.signal } : undefined,
+        );
+        await client.uploadDag(
+          params.sourceStore,
+          contentCidV1,
+          params.signal ? { signal: params.signal } : undefined,
+        );
+        await client.uploadDag(
+          params.sourceStore,
+          artifactCidV1,
+          params.signal ? { signal: params.signal } : undefined,
+        );
+        const result = await client.setPathCid(
+          params.path,
+          { cid: artifactCidV1 },
+          {
+            expect: params.expect,
+            sourceStore: params.sourceStore,
+            ...(params.signal ? { signal: params.signal } : {}),
+          },
+        );
+        return {
+          ...result,
+          swarm: entry.url,
+          alias: entry.alias,
+        };
+      });
+    } catch (cause) {
+      wrapHubError(cause);
+    }
+  }
+
   async get(
     ref: string,
     params: {

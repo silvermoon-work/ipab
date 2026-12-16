@@ -1771,6 +1771,7 @@ export async function artifactValue(
   store: IpfsStore,
   targetCid: string,
   protect?: (cid: string) => Promise<void>,
+  onNextCid?: (cid: string) => Promise<void>,
 ): Promise<string> {
   let cid = targetCid;
   const visited = new Set<string>();
@@ -1797,6 +1798,7 @@ export async function artifactValue(
     )
       .toV1()
       .toString();
+    await onNextCid?.(cid);
   }
   return cid;
 }

@@ -133,6 +133,7 @@ export interface PreparedOpenTargetInfo {
   readonly path: string;
   readonly writable: boolean;
   readonly initialCid: string;
+  readonly isArtifact?: boolean;
 }
 
 export interface PreparedRun {

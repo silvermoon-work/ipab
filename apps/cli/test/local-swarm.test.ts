@@ -8,8 +8,9 @@ import {
   vi,
 } from "vitest";
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
-import { lstat, mkdir, readFile, writeFile } from "node:fs/promises";
+import { lstat, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import * as dagPb from "@ipld/dag-pb";
 import { encodeSchema, type BundleType } from "@ipab/bundle";
 import {
   encodeBundleCar,
@@ -862,5 +863,257 @@ describe(
         },
       });
     });
+
+    it("isolates local-swarm retention owners across distinct stateDirs sharing one IpfsStore", async () => {
+      const stateDirA = join(work.root, "shared-store-state-a");
+      const stateDirB = join(work.root, "shared-store-state-b");
+
+      const stateA = new State(stateDirA, [], env);
+      const stateB = new State(stateDirB, [], env);
+      try {
+        const ctxA: SwarmContext = {
+          store: work.store,
+          env,
+          stateDir: stateDirA,
+          state: stateA,
+          fetch: () => Promise.reject(new Error("offline")),
+        };
+        const ctxB: SwarmContext = {
+          store: work.store,
+          env,
+          stateDir: stateDirB,
+          state: stateB,
+          fetch: () => Promise.reject(new Error("offline")),
+        };
+
+        const diagNote = await content(work.store, "diag-flow", {
+          title: "Diagram Flow",
+          description: "Stored under diagrams",
+        });
+        const runNote = await content(work.store, "run-out", {
+          title: "Run Output",
+          description: "Stored under runs",
+        });
+        await publish(ctxA, diagNote.root, {
+          swarm: LOCAL_SWARM_URL,
+          name: "diagrams/flow",
+        });
+        await publish(ctxA, runNote.root, {
+          swarm: LOCAL_SWARM_URL,
+          name: "runs/r1",
+        });
+
+        // Mirror daemon-registry holding a direct (non-recursive) pin on stateA's head_cid
+        const headA = stateA.localSwarmHead()!.headCid;
+        await work.store.retainDirect("daemon-registry:mock", [headA]);
+        await work.store.confirmDirectRetained("daemon-registry:mock", [headA]);
+
+        // Second independent stateDir initializes and writes to the same shared store
+        const noteB = await content(work.store, "other-note", {
+          title: "Other State Note",
+          description: "From stateDirB",
+        });
+        await publish(ctxB, noteB.root, {
+          swarm: LOCAL_SWARM_URL,
+          name: "notes/b",
+        });
+
+        // GC must NOT delete stateDirA's diagrams/ or runs/ subtrees
+        await work.store.gc();
+
+        const extraNote = await content(work.store, "after-gc-note", {
+          title: "After GC",
+          description: "Must succeed without missing_block deadlock",
+        });
+        await expect(
+          publish(ctxA, extraNote.root, {
+            swarm: LOCAL_SWARM_URL,
+            name: "uml-preview/order-checkout",
+          }),
+        ).resolves.toBeTruthy();
+      } finally {
+        stateA.close();
+        stateB.close();
+      }
+    }, 20000);
+
+    it("detects and repairs missing local-swarm subtree blocks and poisoned intents via doctor --fix", async () => {
+      const state = new State(work.stateDir, [], env);
+      try {
+        const ctx: SwarmContext = {
+          store: work.store,
+          env,
+          stateDir: work.stateDir,
+          state,
+          fetch: () => Promise.reject(new Error("offline")),
+        };
+        const keepNote = await content(work.store, "keep-app", {
+          title: "Keep App",
+          description: "Intact entry",
+        });
+        const diagNote = await content(work.store, "broken-diag", {
+          title: "Broken Diagram",
+          description: "Will lose directory block",
+        });
+        const runNote = await content(work.store, "broken-run", {
+          title: "Broken Run",
+          description: "Will lose directory block",
+        });
+
+        await publish(ctx, keepNote.root, {
+          swarm: LOCAL_SWARM_URL,
+          name: "apps/keep",
+        });
+        await publish(ctx, diagNote.root, {
+          swarm: LOCAL_SWARM_URL,
+          name: "diagrams/order-checkout",
+        });
+        await publish(ctx, runNote.root, {
+          swarm: LOCAL_SWARM_URL,
+          name: "runs/run-1",
+        });
+
+        // Corrupt local blockstore by deleting the top-level /diagrams and /runs directory blocks
+        const headCid = state.localSwarmHead()!.headCid;
+        const headBytes = await work.store.block.get(headCid);
+        const headNode = dagPb.decode(headBytes);
+        const diagramsCid = headNode.Links.find((l) => l.Name === "diagrams")!
+          .Hash.toV1()
+          .toString();
+        const runsCid = headNode.Links.find((l) => l.Name === "runs")!
+          .Hash.toV1()
+          .toString();
+
+        const blocksDir = join(work.store.configuration.dataDir, "blocks");
+        await rm(join(blocksDir, diagramsCid));
+        await rm(join(blocksDir, runsCid));
+
+        // Simulate failed write & failed rm leaving poisoned intents/pin-pending
+        const nextNote = await content(work.store, "blocked-write", {
+          title: "Blocked Write",
+          description: "Fails before repair",
+        });
+        await expect(
+          publish(ctx, nextNote.root, {
+            swarm: LOCAL_SWARM_URL,
+            name: "uml-preview/order-checkout",
+          }),
+        ).rejects.toThrow(/missing_block|Retention hints are unfinished/i);
+        await expect(
+          unpublish(ctx, {
+            swarm: LOCAL_SWARM_URL,
+            name: "diagrams",
+            expect: diagramsCid,
+          }),
+        ).rejects.toThrow(/missing_block|Retention hints are unfinished/i);
+
+        // Also seed a broken intent under legacy unscoped LOCAL_SWARM_HOLD_OWNER
+        await expect(
+          work.store.retain(LOCAL_SWARM_HOLD_OWNER, [headCid]),
+        ).rejects.toThrow(/Retention hints are unfinished/i);
+      } finally {
+        state.close();
+      }
+
+      // Close store before running doctorDevice (which opens its own store)
+      await work.store.close();
+
+      // 1. Read-only doctor must report local-swarm as invalid and repairable
+      const diagReport = await doctorDevice(work.stateDir, env, {
+        tty: false,
+        confirm: () => Promise.resolve(false),
+        fetch: () => Promise.reject(new Error("offline")),
+      });
+      const localCheck = diagReport.checks.find((c) => c.id === "local-swarm");
+      expect(localCheck).toBeDefined();
+      expect(localCheck?.status).toBe("invalid");
+      expect(localCheck?.repairable).toBe(true);
+      expect(localCheck?.message).toContain("diagrams");
+      expect(localCheck?.message).toContain("runs");
+
+      // 2. doctor --fix --yes repairs dangling links and cleans poisoned intents
+      const fixedReport = await doctorDevice(work.stateDir, env, {
+        fix: true,
+        yes: true,
+        tty: false,
+        confirm: () => Promise.resolve(true),
+        fetch: () => Promise.reject(new Error("offline")),
+      });
+      expect(
+        fixedReport.checks.find((c) => c.id === "local-swarm")?.status,
+      ).toBe("ok");
+      expect(
+        fixedReport.repairs.some(
+          (r) => r.id === "local-swarm" && r.status === "completed",
+        ),
+      ).toBe(true);
+
+      // 3. Reopen store/state: intact /apps/keep survives, writes & GC succeed again
+      const { IpfsStore: StoreCtor } = await import("@ipab/ipfs-store");
+      const reopenedStore = new StoreCtor({
+        dataDir: work.store.configuration.dataDir,
+      });
+      const reopenedState = new State(work.stateDir, [], env);
+      try {
+        const reopenedCtx: SwarmContext = {
+          store: reopenedStore,
+          env,
+          stateDir: work.stateDir,
+          state: reopenedState,
+          fetch: () => Promise.reject(new Error("offline")),
+        };
+        const afterFixNote = await content(reopenedStore, "after-fix", {
+          title: "After Fix",
+          description: "Write succeeds after doctor repair",
+        });
+        await expect(
+          publish(reopenedCtx, afterFixNote.root, {
+            swarm: LOCAL_SWARM_URL,
+            name: "uml-preview/order-checkout",
+          }),
+        ).resolves.toBeTruthy();
+
+        const appsSearch = await searchNames(
+          reopenedCtx,
+          "apps/",
+          [{ cid: LOCAL_SWARM_URL, alias: LOCAL_SWARM_ALIAS }],
+          { kind: "bundle" },
+        );
+        expect(appsSearch.matches.map((m) => m.name)).toContain("apps/keep");
+
+        const umlSearch = await searchNames(
+          reopenedCtx,
+          "uml-preview/",
+          [{ cid: LOCAL_SWARM_URL, alias: LOCAL_SWARM_ALIAS }],
+          { kind: "bundle" },
+        );
+        expect(umlSearch.matches.map((m) => m.name)).toContain(
+          "uml-preview/order-checkout",
+        );
+
+        const diagSearch = await searchNames(
+          reopenedCtx,
+          "diagrams",
+          [{ cid: LOCAL_SWARM_URL, alias: LOCAL_SWARM_ALIAS }],
+          { kind: "bundle" },
+        );
+        expect(diagSearch.matches).toHaveLength(0);
+
+        const runsSearch = await searchNames(
+          reopenedCtx,
+          "runs",
+          [{ cid: LOCAL_SWARM_URL, alias: LOCAL_SWARM_ALIAS }],
+          { kind: "bundle" },
+        );
+        expect(runsSearch.matches).toHaveLength(0);
+
+        // GC must also succeed without retention_unfinished
+        const gcResult = await reopenedStore.gc();
+        expect(gcResult.removedBlocks).toBeGreaterThanOrEqual(0);
+      } finally {
+        reopenedState.close();
+        await reopenedStore.close();
+      }
+    }, 30000);
   },
 );

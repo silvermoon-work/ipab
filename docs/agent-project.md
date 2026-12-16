@@ -1,5 +1,21 @@
 # Project Guidelines
 
+2026-12-16 会话级静态资源登记与流式代理（`ipab.static` +
+`/ui/s/`）：新增面向所有
+MCP/Open App 的通用会话级只读静态资源托管机制（详见
+[docs/static-content-proxy.md](static-content-proxy.md)），采用“登记制、非提权”
+设计，与 `session.embed` 完全解耦。App 通过 ABI v1
+`context.openChannel("ipab.static")`
+登记 `assets`（纯静态媒体/文件，保持 `frame-src 'none'`）或
+`document`（沙箱 HTML
+整站，`sandbox allow-scripts allow-forms` 无 `allow-same-origin`、`ACAO: null`）
+两档挂载，经 `IpfsStore.read` 原生偏移流式输出并支持 HTTP `Range` 206/416 与
+0 字节边界；登记时自动通过当前 run 的 `Ownership` 保留 CID 防 GC，并通过扩展
+`?viewGrant` 精确联动 `/ui/r/` 视图 CSP（`no-store`，同时兼容 `localhost` 与
+`127.0.0.1`），通道关闭或会话结束时立即回收。常量与协议类型拆分在
+`apps/cli/src/daemon-static-content-constants.ts`，保持 `daemon.ts` 与
+`swarm-list` 轻量模块边界。
+
 2026-12-15 Protocol 契约提取：本核心仓交付 **7 包**，新增零运行期依赖
 `@ipab/app-protocol`（初始候选 `0.1.0-rc.0`），统一维护 ABI 类型、常量、
 唯一 `IpabAbiError`、IPC 帧和校验。CLI／Daemon 生产依赖协议，不依赖

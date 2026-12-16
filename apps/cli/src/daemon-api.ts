@@ -107,6 +107,7 @@ import {
   normalizeAssetRootPath,
   normalizeRelativeAssetPath,
 } from "./daemon-static-assets.js";
+import { IPAB_STATIC_CHANNEL_NAME } from "./daemon-static-content-constants.js";
 import type {
   OpenPendingDraftDescriptor,
   OpenTargetDescriptor,
@@ -1429,6 +1430,7 @@ export class DaemonService {
 
   async close(): Promise<void> {
     this.previewThumbnailRegistry.clear();
+    this.sessionRegistry.staticContentRegistry.clear();
     await this.sessionRegistry.shutdown({ force: true }).catch(() => {});
     this.abortActiveRequests(
       new HostError("Daemon shutting down.", 143, "CANCELLED", "daemon"),
@@ -7892,7 +7894,11 @@ export class DaemonService {
         "execution",
       );
     }
-    if (name !== IPAB_MCP_CHANNEL_NAME && name !== IPAB_EMBED_CHANNEL_NAME) {
+    if (
+      name !== IPAB_MCP_CHANNEL_NAME &&
+      name !== IPAB_EMBED_CHANNEL_NAME &&
+      name !== IPAB_STATIC_CHANNEL_NAME
+    ) {
       throw new HostError(
         `Channel "${name}" is not supported by this host.`,
         1,
@@ -7950,6 +7956,45 @@ export class DaemonService {
         };
       } catch (error) {
         channel.closeFromRemote("Embed registration failed.");
+        session.channels.delete(channelId);
+        throw error;
+      }
+    }
+    if (name === IPAB_STATIC_CHANNEL_NAME) {
+      const metadata =
+        body.metadata &&
+        typeof body.metadata === "object" &&
+        !Array.isArray(body.metadata)
+          ? (body.metadata as Record<string, unknown>)
+          : undefined;
+      try {
+        if (
+          this.activeRuns.get(runId)?.finished !== false ||
+          channel.endpoint.closed
+        ) {
+          throw new HostError(
+            "Run is no longer active.",
+            1,
+            "RUN_CLOSED",
+            "execution",
+          );
+        }
+        channel.sessionId = runId;
+        await this.sessionRegistry
+          .createStaticContentChannel(runId, runId)
+          .onOpen(channel.endpoint, {
+            appCid: session.record.appCid,
+            ...(metadata !== undefined ? { metadata } : {}),
+            signal: session.controller.signal,
+          });
+        return {
+          channelId,
+          maxFrameBytes,
+          sessionId: runId,
+          browserHostPath: null,
+        };
+      } catch (error) {
+        channel.closeFromRemote("Static content registration failed.");
         session.channels.delete(channelId);
         throw error;
       }
@@ -8360,6 +8405,7 @@ export class DaemonService {
     } finally {
       this.activeRuns.delete(session.id);
       this.previewThumbnailRegistry.revokeScope(session.id);
+      this.sessionRegistry.staticContentRegistry.revokeSession(session.id);
     }
   }
 
@@ -9192,6 +9238,25 @@ export class DaemonService {
           relativePath,
           options,
         ),
+      readStaticContentNode: async (path, options) => {
+        const store = await this.getStore();
+        try {
+          return await store.read(
+            path,
+            options?.signal ? { signal: options.signal } : {},
+          );
+        } catch (cause) {
+          if (options?.signal?.aborted) {
+            throw cause;
+          }
+          return null;
+        }
+      },
+      retainStaticContentCid: async (runId, cid, signal) => {
+        const active = this.activeRuns.get(runId);
+        if (!active || active.finished) return;
+        await active.owner.retain([cid], signal);
+      },
       resolveOpenTarget: (params) => this.resolveOpenTargetForReuse(params),
       prepareRun: async (params) => {
         const controller = new AbortController();

@@ -31,5 +31,9 @@ Bench**）是面向人与 Agents 共同创作的内容寻址工作台，
   获取和继续使用。
 - **接续与迭代工作**：共享名称定位内容，CID 引用准确版本，让不同人、Agents、
   设备和会话围绕同一份成果协作。
+- **通过 MCP 打开 App**：调用 `session_open` 或 `session_exec`
+  本身即会在宿主中直接渲染嵌入式 MCP Apps UI，**不要**在刚打开后紧接着调用
+  `session_view`（否则宿主会为同一会话渲染两份相同卡片）；`session_view`
+  仅用于后续重新附着已有会话视图或切换到指定 `viewUri`。
 
 发现、读写、运行应用和同步 Skills 时，按需阅读[操作参考](references/USAGE.md)。

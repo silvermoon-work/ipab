@@ -418,11 +418,16 @@ For chat hosts that expect a fixed stdio MCP server (such as VS Code
   Hot Exit drafts) via
   `session_exec({ app: "builtin://console", openBrowser: false })` inside the
   embedded MCP Apps UI (`daemon_status` returns read-only status data only).
-- Presents App views through `ui://ipab/session-host`. The Shell forwards UI
-  calls through app-only `session_ui_call` and subscribes to live state changes
-  via app-only `session_ui_wait`, forwarding `ui/notifications/session-updated`
-  to the App iframe while preserving downstream results and app-only tools such
-  as `session_state`; model calls use `session_call`.
+- Presents App views through `ui://ipab/session-host`. Calling `session_open` or
+  `session_exec` directly renders the embedded MCP Apps UI in the host
+  (`openBrowser` defaults to `false`), so callers must not invoke `session_view`
+  immediately afterward (which would render a duplicate card); `session_view` is
+  only for re-attaching an existing session's UI later or switching `viewUri`.
+  The Shell forwards UI calls through app-only `session_ui_call` and subscribes
+  to live state changes via app-only `session_ui_wait`, forwarding
+  `ui/notifications/session-updated` to the App iframe while preserving
+  downstream results and app-only tools such as `session_state`; model calls use
+  `session_call`.
 - An iframe error, blocked `srcdoc`, or missing App initialization within 10
   seconds displays a fallback prompt directing users to `session_call` or the
   Daemon local browser host URL when available. This fallback does not require

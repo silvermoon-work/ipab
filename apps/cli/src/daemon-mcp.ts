@@ -38,6 +38,14 @@ import { visibleOutputCid } from "./space-path.js";
 
 export const MAX_MCP_BODY_BYTES = 16 * 1024 * 1024;
 
+export const DAEMON_MCP_INSTRUCTIONS = [
+  "IPAB MCP Server manages Swarms, content-addressed Bundles, and active App Sessions with embedded MCP Apps UI.",
+  "UI rendering rule: calling session_open or session_exec already renders the embedded MCP Apps UI panel in the host. Do NOT call session_view immediately after session_open or session_exec, or the host will render duplicate UI cards for the same session.",
+  "Use session_view only later to re-attach an existing session's UI (for example after the user closed the panel or returned in a later turn) or to switch to a specific ui:// viewUri.",
+  "Prefer the default embedded MCP Apps UI (openBrowser: false) unless the user explicitly asks to open an external browser.",
+  "Interact with an active session's domain tools via session_call (inspect schemas with session_inspect if needed), and close gracefully via session_close.",
+].join("\n");
+
 export interface DaemonMcpBackend {
   readonly stateDir: string;
   readonly startedAt: string;
@@ -615,7 +623,7 @@ export const DAEMON_STATIC_TOOLS: readonly Tool[] = [
   {
     name: "session_open",
     description:
-      "Open a target Bundle or local directory in a managed active App Session (with MCP Native UI binding).",
+      "Open a target Bundle or local directory in a managed active App Session and directly render its embedded MCP Apps UI in the host (openBrowser defaults to false). Do NOT call session_view immediately afterward; this tool already renders the UI panel.",
     inputSchema: {
       type: "object",
       properties: {
@@ -634,7 +642,8 @@ export const DAEMON_STATIC_TOOLS: readonly Tool[] = [
         },
         openBrowser: {
           type: "boolean",
-          description: "Also open Web UI in browser (default: false).",
+          description:
+            "Also open Web UI in an external browser (default: false; embedded MCP Apps UI is rendered automatically).",
         },
         newSession: {
           type: "boolean",
@@ -650,7 +659,7 @@ export const DAEMON_STATIC_TOOLS: readonly Tool[] = [
   {
     name: "session_exec",
     description:
-      'Run a standalone App Bundle as an active Session with embedded MCP Apps UI (openBrowser defaults to false). Use "builtin://console" for the interactive System Console once installed from silvermoon-work/ipab-apps and configured via console.cid.',
+      'Run a standalone App Bundle as an active Session and directly render its embedded MCP Apps UI in the host (openBrowser defaults to false). Do NOT call session_view immediately afterward; this tool already renders the UI panel. Use "builtin://console" for the interactive System Console once installed from silvermoon-work/ipab-apps and configured via console.cid.',
     inputSchema: {
       type: "object",
       properties: {
@@ -672,7 +681,7 @@ export const DAEMON_STATIC_TOOLS: readonly Tool[] = [
         openBrowser: {
           type: "boolean",
           description:
-            "Also open Web UI in an external browser (default: false; embedded MCP Apps UI is used by default).",
+            "Also open Web UI in an external browser (default: false; embedded MCP Apps UI is rendered automatically).",
         },
       },
       required: ["app"],
@@ -828,7 +837,7 @@ export const DAEMON_STATIC_TOOLS: readonly Tool[] = [
   {
     name: "session_view",
     description:
-      "Open or re-attach the MCP Native UI view for an existing Session.",
+      "Re-attach the embedded MCP Apps UI for an existing Session or switch it to a specific ui:// viewUri. Do NOT call immediately after session_open or session_exec (those tools already render the UI; calling session_view right after renders a duplicate card).",
     inputSchema: {
       type: "object",
       properties: {
@@ -1473,6 +1482,7 @@ export class DaemonMcpServer {
         tools: {},
         resources: {},
       },
+      instructions: DAEMON_MCP_INSTRUCTIONS,
     });
 
     server.setRequestHandler(ListToolsRequestSchema, () => ({
@@ -1815,8 +1825,12 @@ export class DaemonMcpServer {
           ...(frameUrl ? { frameUrl } : {}),
           tools: opened.tools,
         };
+        const uiNotice =
+          s.viewUri || frameUrl
+            ? " Embedded MCP Apps UI is already rendered in the host (do not call session_view)."
+            : "";
         return okResult(
-          `Opened session ${s.sessionId}${opened.reused ? " (reused)" : ""} for ${target} (${s.readOnly ? "read-only" : "editable"}). Tools: ${toolNames}.${s.webUrl ? ` Web UI: ${s.webUrl}` : ""}`,
+          `Opened session ${s.sessionId}${opened.reused ? " (reused)" : ""} for ${target} (${s.readOnly ? "read-only" : "editable"}). Tools: ${toolNames}.${uiNotice}${s.webUrl ? ` Web UI: ${s.webUrl}` : ""}`,
           payload,
           true,
         );
@@ -1855,8 +1869,12 @@ export class DaemonMcpServer {
           ...(frameUrl ? { frameUrl } : {}),
           tools: launched.tools,
         };
+        const uiNotice =
+          s.viewUri || frameUrl
+            ? " Embedded MCP Apps UI is already rendered in the host (do not call session_view)."
+            : "";
         return okResult(
-          `Started exec session ${s.sessionId} (${s.appCid ?? app}). Tools: ${toolNames}.${s.webUrl ? ` Web UI: ${s.webUrl}` : ""}`,
+          `Started exec session ${s.sessionId} (${s.appCid ?? app}). Tools: ${toolNames}.${uiNotice}${s.webUrl ? ` Web UI: ${s.webUrl}` : ""}`,
           payload,
           true,
         );

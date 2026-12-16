@@ -292,6 +292,12 @@ ipab session rm <session-id> --delete-output --yes
   `GET/PUT /v1/sessions/:id/note` 与
   `GET /v1/sessions/:id/note/history`，MCP 静态暴露
   `session_note_set` 与 `session_note_history` 工具。
+  通过 MCP 打开或启动应用时，`session_open` 与 `session_exec`
+  调用本身即会在宿主直接渲染嵌入式 MCP Apps UI（默认 `openBrowser: false`），
+  **不要**在刚打开后紧接着调用 `session_view`（否则会渲染出两份相同卡片）；
+  `session_view`
+  仅用于后续重新附着已有会话视图（如面板被关闭后重新显示）或切换到指定
+  `viewUri`。
 
 ## 类型绑定、模板与 Skill
 

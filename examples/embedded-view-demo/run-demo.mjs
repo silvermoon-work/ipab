@@ -72,7 +72,7 @@ function parseArgs(argv) {
 
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
-    if (arg === "--no-open") {
+    if (arg === "--no-browser") {
       noOpen = true;
     } else if (arg === "--help" || arg === "-h") {
       process.stdout.write(
@@ -80,7 +80,7 @@ function parseArgs(argv) {
           "Usage: node examples/embedded-view-demo/run-demo.mjs [options]",
           "",
           "Options:",
-          "  --no-open       Print the Web UI URL without launching a browser",
+          "  --no-browser    Print the Web UI URL without launching a browser",
           "  --port <port>   Bind the isolated Daemon Browser Host to a specific loopback port",
           "  --help, -h      Show this help text",
           "",
@@ -1255,9 +1255,9 @@ async function main() {
     }
 
     const { stdout: execOut } = await runCli(stateDir, [
-      "--json",
       "exec",
-      "--no-open",
+      "--no-browser",
+      "--json",
       appCid,
     ]);
     const launched = JSON.parse(execOut);

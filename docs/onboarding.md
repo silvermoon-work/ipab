@@ -139,7 +139,7 @@ Owner configures an HTTPS Scope service and its origin-bound creation API key:
 ipab config set pointers.service https://service.example
 ipab config set pointers.apiKey -
 ipab swarm create --name Team --alias work
-ipab --swarm work swarm status --refresh
+ipab swarm status --refresh --swarm work
 ```
 
 Pipe the API key through stdin; never put it in arguments. The key permits Scope
@@ -150,11 +150,11 @@ fingerprint shown by status through a trusted independent channel.
 Member creates a self-contained Request without needing private-network access:
 
 ```sh
-ipab profile --name Wei
-ipab swarm join HUB_URL --owner OWNER_PUBKEY --alias work
+ipab profile set --name Wei
+ipab swarm join HUB_URL --owner-key OWNER_PUBKEY --alias work
 ```
 
-ipab swarm request work --output request.json ipab --swarm work swarm export
+ipab swarm request work --output request.json ipab swarm export --swarm work
 --output request-again.json
 
 ````
@@ -180,8 +180,8 @@ operations; use `swarm set` separately to include them in local lists and
 default selection.
 
 Local registration is saved when you run
-`ipab swarm join HUB_URL --owner OWNER_PUBKEY --alias work` or
-`ipab swarm connect HUB_URL --owner OWNER_PUBKEY --alias work`.
+`ipab swarm join HUB_URL --owner-key OWNER_PUBKEY --alias work` or
+`ipab swarm connect HUB_URL --owner-key OWNER_PUBKEY --alias work`.
 Operations requiring membership still check authorization. The first
 registration becomes the saved default only when no default exists. Setting the
 same mapping is idempotent. Each URL has at most one alias; setting a different
@@ -198,13 +198,13 @@ Requests have a signed file ID and application time, not expiry. Owner must
 confirm the applicant's real identity, using IM or an in-person second channel:
 
 ```sh
-ipab --swarm work swarm approve request.json --yes
+ipab swarm approve request.json --yes --swarm work
 # Or read JSON from stdin:
-ipab --swarm work swarm approve - --yes < request.json
+ipab swarm approve - --yes --swarm work < request.json
 ````
 
 In PowerShell, use
-`Get-Content -Raw request.json | ipab --swarm work swarm approve - --yes`. Stdin
+`Get-Content -Raw request.json | ipab swarm approve - --yes --swarm work`. Stdin
 input is bounded to 16 KiB and undergoes the same format and signature checks as
 file input. `approve -` requires explicit `--yes` before reading input; it never
 reads an interactive confirmation from the JSON stream. The verified applicant
@@ -222,9 +222,9 @@ its private Kubo node and continues:
 ipab swarm status --refresh --swarm work
 ipab fs get ipab://work/notes/hello
 ipab fs set notes/new --source CONTENT_CID --swarm work
-ipab profile --name Wei --description "Developer"
+ipab profile set --name Wei --description "Developer"
 ipab swarm member list --refresh --swarm work
-ipab --swarm work profile --name "Wei (Work)"
+ipab profile set --name "Wei (Work)" --swarm work
 ```
 
 `swarm status` and `swarm members` default to protected inspection caches, with
@@ -254,8 +254,8 @@ link-local, multicast and known container bridges. These are IP snapshots, not
 verified reachability claims. Ordinary nodes publish no automatic address
 snapshots. Legacy profiles without `pivot:true` are not relay opt-ins. A LAN
 listener does not advertise loopback as a substitute for a missing interface.
-Check `ipab --swarm work swarm status --refresh`; use
-`ipab --swarm work swarm profile --address MULTIADDR` to replace **your own**
+Check `ipab swarm status --refresh --swarm work`; use
+`ipab swarm profile --address MULTIADDR --swarm work` to replace **your own**
 manual hints with the candidate IP, swarm port and approved PeerID. Explicit
 addresses are retained locally and merged with a pivot's current snapshot; old
 snapshots are replaced when interfaces change. Existing profile addresses are
@@ -267,15 +267,15 @@ name/description using `swarm update`. Members may share display names.
 
 ### Account-wide personal profile and member directory
 
-`ipab profile` reads one personal name and description per HOME account public
-key. It never initializes identity, saves personal data, or activates a remote
-node. A read requires an existing account (`ipab doctor --fix --yes` prepares
-it). An explicit update prepares a missing account identity without starting
-Kubo. Updating with `ipab profile --name NAME --description TEXT` preserves
-unspecified fields; `--description ""` clears the description. No Swarm selector
-is accepted. Protected files under `HOME/.ipab/profiles/` are keyed by public
-key, independent of the selected Swarm or CLI state directory. No private keys
-appear in output.
+`ipab profile show` reads one personal name and description per HOME account
+public key. It never initializes identity, saves personal data, or activates a
+remote node. A read requires an existing account (`ipab doctor --fix --yes`
+prepares it). An explicit update prepares a missing account identity without
+starting Kubo. Updating with `ipab profile set --name NAME --description TEXT`
+preserves unspecified fields; `--description ""` clears the description. Pass
+`--swarm <hub>` to read or update a Hub Swarm member profile. Protected files
+under `HOME/.ipab/profiles/` are keyed by public key, independent of the
+selected Swarm or CLI state directory. No private keys appear in output.
 
 On first use, existing public profiles are read across registered Swarms.
 Unanimous values are preserved; missing legacy descriptions mean empty text.
@@ -330,11 +330,11 @@ CONFIG_URL, and local add/use/remove. `swarm list` remains local-only.
 `--swarm CONFIG_URL` and registered aliases select the content endpoint as well
 as HEAD. `ipab://Work/path` selects the exact case-sensitive local alias;
 `ipab:///path` uses `--swarm` or the saved default. For a cross-device
-reference, copy the `reference` field from `ipab --json search`. Ordinary search
-text uses local aliases when available, or the full configuration URL otherwise.
-To construct a cross-device URI, percent-encode the **entire** configuration
-URL, then encode each Name segment separately, keeping `/` between segments. For
-example:
+reference, copy the `reference` field from `ipab fs search --json`. Ordinary
+search text uses local aliases when available, or the full configuration URL
+otherwise. To construct a cross-device URI, percent-encode the **entire**
+configuration URL, then encode each Name segment separately, keeping `/` between
+segments. For example:
 `ipab://https%3A%2F%2Fservice.example%2Fv1%2F1111111111111111%2F2222222222222222/notes/Hello%20World`.
 Do not paste a bare `https://` after `ipab://` or encode a Name separator as
 `%2F`. Unknown aliases can be checked with `ipab swarm list`; for an old Swarm
@@ -649,8 +649,8 @@ provide/pin-before-HEAD semantics are unchanged.
 ## Member removal and interruption
 
 ```sh
-ipab --swarm work swarm exclude MEMBER_PUBLIC_KEY --yes
-ipab --swarm work swarm resume
+ipab swarm exclude MEMBER_PUBLIC_KEY --yes --swarm work
+ipab swarm resume --swarm work
 ```
 
 The persistent Owner-only operation records the old configuration, final frozen
@@ -773,7 +773,7 @@ Pivot pin confirmation; see below.
 
 Pivot is the single backbone role: connectivity/routing and durable Pin service
 are inseparable. There is no separate Store/S role. Declare an approved device
-with `ipab --swarm work swarm profile --pivot true`; `--pivot false` withdraws
+with `ipab swarm profile --pivot true --swarm work`; `--pivot false` withdraws
 that Swarm's role without unpinning saved data. `swarm members --refresh` shows
 the public `pivot` declaration, not a liveness or replica-health guarantee.
 Doctor warns when no approved member declares Pivot; failed directory checks are

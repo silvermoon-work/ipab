@@ -111,13 +111,13 @@ describe("Idea 202612100543e9be: exec output access, fs cat, direct ipfs://, and
 
     const statUri = await cli(
       ws.stateDir,
-      ["--json", "fs", "stat", "ipab://local/demo/hello.txt"],
+      ["fs", "stat", "ipab://local/demo/hello.txt", "--json"],
       { env: ws.env },
     );
     expect(statUri.code, statUri.err).toBe(0);
     const statPlain = await cli(
       ws.stateDir,
-      ["--json", "fs", "stat", "demo/hello.txt"],
+      ["fs", "stat", "demo/hello.txt", "--json"],
       { env: ws.env },
     );
     expect(statPlain.code, statPlain.err).toBe(0);
@@ -129,7 +129,7 @@ describe("Idea 202612100543e9be: exec output access, fs cat, direct ipfs://, and
 
     const lsDemo = await cli(
       ws.stateDir,
-      ["--json", "fs", "ls", "ipab://local/demo"],
+      ["fs", "ls", "ipab://local/demo", "--json"],
       { env: ws.env },
     );
     expect(lsDemo.code, lsDemo.err).toBe(0);
@@ -141,7 +141,7 @@ describe("Idea 202612100543e9be: exec output access, fs cat, direct ipfs://, and
 
     const lsRoot = await cli(
       ws.stateDir,
-      ["--json", "fs", "ls", "ipab://local/"],
+      ["fs", "ls", "ipab://local/", "--json"],
       { env: ws.env },
     );
     expect(lsRoot.code, lsRoot.err).toBe(0);
@@ -156,14 +156,14 @@ describe("Idea 202612100543e9be: exec output access, fs cat, direct ipfs://, and
 
     const sameSwarm = await cli(
       ws.stateDir,
-      ["--swarm", "local", "fs", "stat", "ipab://local/demo/hello.txt"],
+      ["fs", "stat", "ipab://local/demo/hello.txt", "--swarm", "local"],
       { env: ws.env },
     );
     expect(sameSwarm.code, sameSwarm.err).toBe(0);
 
     const conflict = await cli(
       ws.stateDir,
-      ["--swarm", "other", "fs", "stat", "ipab://local/demo/hello.txt"],
+      ["fs", "stat", "ipab://local/demo/hello.txt", "--swarm", "other"],
       { env: ws.env },
     );
     expect(conflict.code).toBe(2);
@@ -179,7 +179,7 @@ describe("Idea 202612100543e9be: exec output access, fs cat, direct ipfs://, and
 
     const statDir = await cli(
       ws.stateDir,
-      ["--json", "fs", "stat", `ipfs://${dirCid}`],
+      ["fs", "stat", `ipfs://${dirCid}`, "--json"],
       { env: ws.env },
     );
     expect(statDir.code, statDir.err).toBe(0);
@@ -196,7 +196,7 @@ describe("Idea 202612100543e9be: exec output access, fs cat, direct ipfs://, and
 
     const statSub = await cli(
       ws.stateDir,
-      ["--json", "fs", "stat", `ipfs://${dirCid}/sub/hello.txt`],
+      ["fs", "stat", `ipfs://${dirCid}/sub/hello.txt`, "--json"],
       { env: ws.env },
     );
     expect(statSub.code, statSub.err).toBe(0);
@@ -211,7 +211,7 @@ describe("Idea 202612100543e9be: exec output access, fs cat, direct ipfs://, and
 
     const lsDir = await cli(
       ws.stateDir,
-      ["--json", "fs", "ls", `ipfs://${dirCid}`],
+      ["fs", "ls", `ipfs://${dirCid}`, "--json"],
       { env: ws.env },
     );
     expect(lsDir.code, lsDir.err).toBe(0);
@@ -225,7 +225,7 @@ describe("Idea 202612100543e9be: exec output access, fs cat, direct ipfs://, and
 
     const lsSub = await cli(
       ws.stateDir,
-      ["--json", "fs", "ls", `ipfs://${dirCid}/sub`],
+      ["fs", "ls", `ipfs://${dirCid}/sub`, "--json"],
       { env: ws.env },
     );
     expect(lsSub.code, lsSub.err).toBe(0);
@@ -315,11 +315,12 @@ describe("Idea 202612100543e9be: exec output access, fs cat, direct ipfs://, and
 
     const jsonRejected = await cli(
       ws.stateDir,
-      ["--json", "fs", "cat", `ipfs://${rawCid}`],
+      ["fs", "cat", `ipfs://${rawCid}`, "--json"],
       { env: ws.env },
     );
     expect(jsonRejected.code).toBe(2);
-    expect(jsonRejected.err).toContain("--json is not supported for fs cat");
+    expect(jsonRejected.err).toContain('Unknown option "--json"');
+    expect(jsonRejected.err).toContain("Usage:");
 
     const negOffset = await cli(
       ws.stateDir,
@@ -432,7 +433,7 @@ describe("Idea 202612100543e9be: exec output access, fs cat, direct ipfs://, and
     // session list & show surface Mount / outputPath
     const listJson = await cli(
       ws.stateDir,
-      ["--json", "session", "list", "--all"],
+      ["session", "list", "--all", "--json"],
       { env: ws.env },
     );
     expect(listJson.code, listJson.err).toBe(0);
@@ -551,7 +552,7 @@ describe("Idea 202612100543e9be: exec output access, fs cat, direct ipfs://, and
       // Step 1: default session rm keeps local mount intact
       const rmDefault = await cli(
         ws.stateDir,
-        ["--json", "session", "rm", "run-1", "--yes"],
+        ["session", "rm", "run-1", "--yes", "--json"],
         { env: ws.env },
       );
       expect(rmDefault.code, rmDefault.err).toBe(0);
@@ -572,7 +573,6 @@ describe("Idea 202612100543e9be: exec output access, fs cat, direct ipfs://, and
       const rmDelete = await cli(
         ws.stateDir,
         [
-          "--json",
           "session",
           "rm",
           "run-4",
@@ -580,6 +580,7 @@ describe("Idea 202612100543e9be: exec output access, fs cat, direct ipfs://, and
           "run-3",
           "--delete-output",
           "--yes",
+          "--json",
         ],
         { env: ws.env },
       );
@@ -609,7 +610,7 @@ describe("Idea 202612100543e9be: exec output access, fs cat, direct ipfs://, and
       // Step 3: legacy record releases its old history hold
       const rmLegacy = await cli(
         ws.stateDir,
-        ["--json", "session", "rm", "run-legacy", "--yes"],
+        ["session", "rm", "run-legacy", "--yes", "--json"],
         { env: ws.env },
       );
       expect(rmLegacy.code, rmLegacy.err).toBe(0);
@@ -967,7 +968,7 @@ describe("Idea 202612100543e9be: exec output access, fs cat, direct ipfs://, and
     // Direct ipfs:// ls on subpath (non-recursive and recursive)
     const lsSub = await cli(
       ws.stateDir,
-      ["--json", "fs", "ls", `ipfs://${dirCid}/sub`],
+      ["fs", "ls", `ipfs://${dirCid}/sub`, "--json"],
       { env: ws.env },
     );
     expect(lsSub.code, lsSub.err).toBe(0);
@@ -980,7 +981,7 @@ describe("Idea 202612100543e9be: exec output access, fs cat, direct ipfs://, and
 
     const lsRec = await cli(
       ws.stateDir,
-      ["--json", "fs", "ls", `ipfs://${dirCid}/sub`, "--recursive"],
+      ["fs", "ls", `ipfs://${dirCid}/sub`, "--recursive", "--json"],
       { env: ws.env },
     );
     expect(lsRec.code, lsRec.err).toBe(0);
@@ -1009,7 +1010,7 @@ describe("Idea 202612100543e9be: exec output access, fs cat, direct ipfs://, and
     // fs cat --json rejected with exit code 2
     const catJson = await cli(
       ws.stateDir,
-      ["--json", "fs", "cat", `ipfs://${fileCid}`],
+      ["fs", "cat", `ipfs://${fileCid}`, "--json"],
       { env: ws.env },
     );
     expect(catJson.code).toBe(2);
@@ -1152,7 +1153,7 @@ describe("Idea 202612100543e9be: exec output access, fs cat, direct ipfs://, and
     expect(resetText.code).toBe(0);
     const resetJson = await cli(
       ws.stateDir,
-      ["--json", "config", "reset", "store.rpc"],
+      ["config", "reset", "store.rpc", "--json"],
       { env: ws.env },
     );
     expect(resetJson.code).toBe(0);
@@ -1207,14 +1208,14 @@ describe("Idea 202612100543e9be: exec output access, fs cat, direct ipfs://, and
     );
     const catConflict = await cli(
       ws.stateDir,
-      ["--swarm", "other", "fs", "cat", "ipab://local/demo/hello.txt"],
+      ["fs", "cat", "ipab://local/demo/hello.txt", "--swarm", "other"],
       { env: ws.env },
     );
     expect(catConflict.code).toBe(2);
 
     const catIpfsWithSwarm = await cli(
       ws.stateDir,
-      ["--swarm", "local", "fs", "cat", `ipfs://${fileCid}`],
+      ["fs", "cat", `ipfs://${fileCid}`, "--swarm", "local"],
       { env: ws.env },
     );
     expect(catIpfsWithSwarm.code).toBe(0);
@@ -1292,7 +1293,7 @@ describe("Idea 202612100543e9be: exec output access, fs cat, direct ipfs://, and
     await setDefaultHubSwarmAlias(hubOnlyStateDir, "myhub");
     const listSavedJson = await cli(
       hubOnlyStateDir,
-      ["--json", "swarm", "list"],
+      ["swarm", "list", "--json"],
       { env: ws.env },
     );
     expect(listSavedJson.code).toBe(0);
@@ -1303,14 +1304,14 @@ describe("Idea 202612100543e9be: exec output access, fs cat, direct ipfs://, and
 
     const listFlagHub = await cli(
       hubOnlyStateDir,
-      ["--swarm", "myhub", "--json", "swarm", "list"],
+      ["swarm", "list", "--swarm", "myhub", "--json"],
       { env: ws.env },
     );
     expect(listFlagHub.code).toBe(2);
 
     const listFlagLocal = await cli(
       hubOnlyStateDir,
-      ["--swarm", "local", "--json", "swarm", "list"],
+      ["swarm", "list", "--swarm", "local", "--json"],
       { env: ws.env },
     );
     expect(listFlagLocal.code).toBe(2);
@@ -1339,7 +1340,6 @@ describe("Idea 202612100543e9be: exec output access, fs cat, direct ipfs://, and
     const builtJson = await cli(
       ws.stateDir,
       [
-        "--json",
         "bundle",
         "build",
         bundleDir,
@@ -1347,6 +1347,7 @@ describe("Idea 202612100543e9be: exec output access, fs cat, direct ipfs://, and
         "--replace",
         "--output",
         carOut,
+        "--json",
       ],
       { env: ws.env },
     );
@@ -1355,7 +1356,7 @@ describe("Idea 202612100543e9be: exec output access, fs cat, direct ipfs://, and
 
     const inspectCar = await cli(
       hubOnlyStateDir,
-      ["--json", "bundle", "inspect", carOut],
+      ["bundle", "inspect", carOut, "--json"],
       { env: ws.env },
     );
     expect(inspectCar.code, inspectCar.err).toBe(0);

@@ -98,14 +98,14 @@ HTTPS 接入方案（Cloudflare Tunnel / Tailscale Serve / Caddy / Nginx）、Ow
 
 ```sh
 # 2. 新设备提交入群请求
-ipab swarm join https://hub.example.com --owner <OWNER_PUBKEY> --alias work --name "Alice"
+ipab swarm join https://hub.example.com --owner-key <OWNER_PUBKEY> --alias work --name "Alice"
 
 # 3. Owner 在个人设备审批（无需登录 Hub 主机）
 ipab swarm request list --swarm work
 ipab swarm request approve <REQUEST_ID> --permissions read,write --swarm work
 
 # 4. 获批后连接并设为默认 Swarm
-ipab swarm connect https://hub.example.com --owner <OWNER_PUBKEY> --alias work
+ipab swarm connect https://hub.example.com --owner-key <OWNER_PUBKEY> --alias work
 ipab swarm use work
 ipab swarm status
 ```
@@ -118,8 +118,10 @@ ipab swarm status
 
 ## 核心命令速览（四层 15 顶层入口）
 
-全局选项（`--swarm`、`--json`、`--state-dir`、`--store-gateway`）除 `exec`
-外均可放在命令之前或之后，完整手册见 [命令参考](docs/reference.md)。
+顶层全局选项仅包括 `-h/--help`、`--version`、`--state-dir PATH`（`--state-dir`
+也支持放在子命令之后，`exec` 须放在 `APP` 之前）；`--swarm` 与 `--json`
+为命令级选项，放在子命令之后（`exec` 放在 `APP` 之前），完整手册见
+[命令参考](docs/reference.md)。
 
 | 层级                  | 命令                                                                                                            | 职责                                                                                       |
 | --------------------- | --------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------ |
@@ -135,7 +137,7 @@ ipab swarm status
 ipab fs ls --swarm work
 ipab fs stat ipab://work/notes/readme
 ipab fs get ipab://work/notes/readme -o ./readme
-ipab fs search "roadmap" --all --json
+ipab fs search "roadmap" --all-swarms --json
 ipab fs publish notes/readme ./NEXT.md --expect OLD_TARGET_CID --swarm work
 ipab fs set apps/reader --source ./app.car --swarm work
 
@@ -143,7 +145,7 @@ ipab fs set apps/reader --source ./app.car --swarm work
 ipab binding set <schema-cid> <app-cid> --swarm work
 ipab open ipab://work/notes/readme
 ipab session list
-ipab session note <session-id> "排查结论：已确认草稿可交接"
+ipab session note set <session-id> "排查结论：已确认草稿可交接"
 ipab session call <session-id> list_items --args '{"limit":10}'
 ipab session call <session-id> save
 ipab session close <session-id>
@@ -161,12 +163,12 @@ ipab store gc
 
 # 管理本机 Daemon 与账号/域成员资料
 ipab daemon status
-ipab profile --name "Alice" --description "Builder"
-ipab --swarm work profile --name "Alice (Work)"
+ipab profile set --name "Alice" --description "Builder"
+ipab profile set --name "Alice (Work)" --swarm work
 ```
 
 - `open` 与 `exec` 默认由 Daemon 托管后台 Session 并在浏览器打开 UI（可传
-  `--no-open`、`--wait`、`--log`）。新建 Session 直接沿用所属 Run 的 UUID
+  `--no-browser`、`--wait`、`--log`）。新建 Session 直接沿用所属 Run 的 UUID
   （`sessionId === runId`，不再分配新的 `sN` 编号；历史旧 `sN` 仅保留只读兼容
   查找与 `/ui/sessions/:legacyId` 302 跳转）。可通过 `ipab session note`（以及
   Daemon HTTP `/v1/sessions/:id/note*`、MCP `session_note_set` /

@@ -580,13 +580,13 @@ describe(
         // Register app & bind note in local swarm via CLI
         const regRes = await cli(
           stateDir,
-          ["--swarm", "local", "binding", "set", schemaCid, openAppCid],
+          ["binding", "set", schemaCid, openAppCid, "--swarm", "local"],
           { env },
         );
         expect(regRes.code, regRes.err).toBe(0);
         const setRes = await cli(
           stateDir,
-          ["--swarm", "local", "fs", "set", "demo/note", note.root],
+          ["fs", "set", "demo/note", note.root, "--swarm", "local"],
           { env },
         );
         expect(setRes.code, setRes.err).toBe(0);
@@ -594,7 +594,7 @@ describe(
         // ---- TC-07: CLI open immediate return, reuse & --new ----
         const openA = await cli(
           stateDir,
-          ["open", "ipab://local/demo/note", "--no-open", "--json"],
+          ["open", "ipab://local/demo/note", "--no-browser", "--json"],
           { env },
         );
         expect(openA.code, openA.err).toBe(0);
@@ -616,7 +616,7 @@ describe(
 
         const openB = await cli(
           stateDir,
-          ["open", "ipab://local/demo/note", "--no-open", "--json"],
+          ["open", "ipab://local/demo/note", "--no-browser", "--json"],
           { env },
         );
         expect(openB.code, openB.err).toBe(0);
@@ -629,7 +629,7 @@ describe(
 
         const openHuman = await cli(
           stateDir,
-          ["open", "ipab://local/demo/note", "--no-open"],
+          ["open", "ipab://local/demo/note", "--no-browser"],
           { env },
         );
         expect(openHuman.code, openHuman.err).toBe(0);
@@ -638,7 +638,7 @@ describe(
 
         const openC = await cli(
           stateDir,
-          ["open", "ipab://local/demo/note", "--no-open", "--new", "--json"],
+          ["open", "ipab://local/demo/note", "--no-browser", "--new", "--json"],
           { env },
         );
         expect(openC.code, openC.err).toBe(0);
@@ -665,7 +665,7 @@ describe(
             stateDir,
             "open",
             "ipab://local/demo/note",
-            "--no-open",
+            "--no-browser",
             "--wait",
             "--json",
           ],
@@ -692,7 +692,13 @@ describe(
         const wait2Attached = awaitNextWaitRequest();
         const waitPromise = cli(
           stateDir,
-          ["open", "ipab://local/demo/note", "--no-open", "--wait", "--json"],
+          [
+            "open",
+            "ipab://local/demo/note",
+            "--no-browser",
+            "--wait",
+            "--json",
+          ],
           { env },
         );
         await wait2Attached;
@@ -715,7 +721,7 @@ describe(
         // ---- TC-09: CLI exec immediate return, no reuse, & batch exec --wait ----
         const exec1 = await cli(
           stateDir,
-          ["exec", "--no-open", "--json", mcpExecCid],
+          ["exec", "--no-browser", "--json", mcpExecCid],
           { env },
         );
         expect(exec1.code, exec1.err).toBe(0);
@@ -730,7 +736,7 @@ describe(
 
         const exec2 = await cli(
           stateDir,
-          ["exec", "--no-open", "--json", mcpExecCid],
+          ["exec", "--no-browser", "--json", mcpExecCid],
           { env },
         );
         expect(exec2.code, exec2.err).toBe(0);
@@ -743,7 +749,7 @@ describe(
         // Non-MCP batch app without --wait
         const batchImmediate = await cli(
           stateDir,
-          ["exec", "--no-open", "--json", batchExecCid],
+          ["exec", "--no-browser", "--json", batchExecCid],
           { env },
         );
         expect(batchImmediate.code, batchImmediate.err).toBe(0);
@@ -758,7 +764,7 @@ describe(
         // Non-MCP batch app with --wait (success)
         const batchWaitOk = await cli(
           stateDir,
-          ["exec", "--no-open", "--wait", "--json", batchExecCid],
+          ["exec", "--no-browser", "--wait", "--json", batchExecCid],
           { env },
         );
         expect(batchWaitOk.code, batchWaitOk.err).toBe(0);
@@ -774,7 +780,7 @@ describe(
         // Non-MCP batch app with --wait (non-zero exit)
         const batchWaitFail = await cli(
           stateDir,
-          ["exec", "--no-open", "--wait", batchExecCid, "--fail"],
+          ["exec", "--no-browser", "--wait", batchExecCid, "--fail"],
           { env },
         );
         expect(batchWaitFail.code).toBe(5);

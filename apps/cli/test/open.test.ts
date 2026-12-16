@@ -140,9 +140,9 @@ describe("open local Bundle snapshots", { tags: ["mock"] }, () => {
         path === "." ? vi.spyOn(process, "cwd").mockReturnValue(source) : null;
       try {
         const result = await cli(state.directory, [
+          "open",
           "--swarm",
           "team",
-          "open",
           "--raw",
           "--refresh",
           "--wait",
@@ -496,10 +496,10 @@ describe("open local Bundle snapshots", { tags: ["mock"] }, () => {
   it("imports a local Bundle directory into the Store without creating a CAR or pinning", async () => {
     const before = await sourceFiles();
     const imported = await cli(state.directory, [
-      "--json",
       "bundle",
       "import",
       source,
+      "--json",
     ]);
     expect(imported.code, imported.err).toBe(0);
     const payload = JSON.parse(imported.out) as authoring.ImportResult;

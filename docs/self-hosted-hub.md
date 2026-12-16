@@ -69,12 +69,12 @@ ipab-hub serve
   指定已有公钥对应密钥），随后**从服务器上删除 Owner 私钥文件**。
 - **远程管理**：日常审批、成员增删与 Hub 密钥轮换全部在你的个人设备上通过
   `@ipab/cli` 远程签名完成（支持 `--swarm <ALIAS>` 或直连
-  `--url <HUB_URL> --owner <OWNER_PUBKEY>`）：
-  - `ipab swarm request list --url https://hub.example.com --owner <OWNER_PUBKEY>`
-  - `ipab swarm request approve <REQUEST_ID> --permissions read,write --url https://hub.example.com --owner <OWNER_PUBKEY>`
-  - `ipab swarm request reject <REQUEST_ID> --url https://hub.example.com --owner <OWNER_PUBKEY>`
-  - `ipab swarm member list|set|rm --url https://hub.example.com --owner <OWNER_PUBKEY>`
-  - `ipab swarm authority update <HUB_PUBLIC_KEY> --url https://hub.example.com --owner <OWNER_PUBKEY>`
+  `--hub-url <HUB_URL> --owner-key <OWNER_PUBKEY>`）：
+  - `ipab swarm request list --hub-url https://hub.example.com --owner-key <OWNER_PUBKEY>`
+  - `ipab swarm request approve <REQUEST_ID> --permissions read,write --hub-url https://hub.example.com --owner-key <OWNER_PUBKEY>`
+  - `ipab swarm request reject <REQUEST_ID> --hub-url https://hub.example.com --owner-key <OWNER_PUBKEY>`
+  - `ipab swarm member list|set|rm --hub-url https://hub.example.com --owner-key <OWNER_PUBKEY>`
+  - `ipab swarm authority update <HUB_PUBLIC_KEY> --hub-url https://hub.example.com --owner-key <OWNER_PUBKEY>`
 
 ## 4. 三种推荐 HTTPS 接入方案
 
@@ -200,16 +200,16 @@ sudo systemctl status ipab-hub
 以下演示新设备（设备 B）接入自托管 Hub 并与设备 A 协作的完整流程：
 
 ```sh
-# 1. 设备 B：准备本机身份并提交入群申请（如启用口令可加 --code）
+# 1. 设备 B：准备本机身份并提交入群申请（如启用口令可加 --join-code）
 ipab doctor --fix --yes
-ipab swarm join https://hub.example.com --owner <OWNER_PUBKEY> --alias team --code "my-secret-code"
+ipab swarm join https://hub.example.com --owner-key <OWNER_PUBKEY> --alias team --join-code "my-secret-code"
 
 # 2. Owner 设备：查看并批准申请
-ipab swarm request list --url https://hub.example.com --owner <OWNER_PUBKEY>
-ipab swarm request approve <REQUEST_ID> --permissions read,write --url https://hub.example.com --owner <OWNER_PUBKEY>
+ipab swarm request list --hub-url https://hub.example.com --owner-key <OWNER_PUBKEY>
+ipab swarm request approve <REQUEST_ID> --permissions read,write --hub-url https://hub.example.com --owner-key <OWNER_PUBKEY>
 
 # 3. 设备 B：完成连接并设为默认 Swarm
-ipab swarm connect https://hub.example.com --owner <OWNER_PUBKEY> --alias team
+ipab swarm connect https://hub.example.com --owner-key <OWNER_PUBKEY> --alias team
 ipab swarm use team
 
 # 4. 跨设备读写与迭代

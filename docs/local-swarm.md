@@ -174,8 +174,8 @@ GC Roots 统一保障；解除路径后可显式 `ipab store gc` 回收。
        增量更新本地 SQLite 索引；
      - 再调用 `queryLocalSearchIndex(state, LOCAL_SWARM_URL, validated)`
        返回完全一致的 `SearchApiResponse`。
-   - `ipab fs search QUERY --all`：使用 `state.allSwarms()`，自动包含 `local`
-     Swarm。
+   - `ipab fs search QUERY --all-swarms`：使用 `state.allSwarms()`，自动包含
+     `local` Swarm。
 
 4. **状态与成员查询**：
    - `inspectSwarmStatus(context, LOCAL_SWARM_URL, options)`：
@@ -189,8 +189,9 @@ GC Roots 统一保障；解除路径后可显式 `ipab store gc` 回收。
 5. **显式拒绝的命令**：
    - 统一 helper `rejectLocalSwarm(url, action)`，对不适用于单机 `local`
      Swarm 的操作返回明确错误：
-     - `ipab --swarm local profile`（单机 `local` 直接使用账号级
-       `ipab profile`）
+     - `ipab profile show --swarm local` /
+       `ipab profile set --swarm local`（单机
+       `local` 直接使用账号级 `ipab profile show` / `ipab profile set`）
      - `ipab swarm rm local`（已在 `State.removeSwarm` 层拦截）
      - Hub 远程管理操作（`swarm member set/rm`、`swarm request *`、`swarm authority update`）
 
@@ -218,7 +219,7 @@ GC Roots 统一保障；解除路径后可显式 `ipab store gc` 回收。
   本地索引路径、`inspectSwarmStatus`/`swarmMembers`
   本地路径、不适用命令拦截、`swarmDaemon` 跳过 `local`。
 - `apps/cli/src/cli.ts` / `apps/cli/src/cli-spec.ts`：`swarm list`
-  特殊显示、`fs search --all` 包含
+  特殊显示、`fs search --all-swarms` 包含
   `local`、`swarm status`/`swarm member list` 渲染适配、帮助文本更新。
 - `apps/cli/test/*`：补充完整单元与集成测试，并调整假设 `swarm.default === null`
   的存量测试。
@@ -235,12 +236,14 @@ GC Roots 统一保障；解除路径后可显式 `ipab store gc` 回收。
      `ipab fs rm`（含根元数据保护与空父目录自动裁剪）在 `local`
      Swarm 下零网络请求直接通过 SQLite CAS 提交；
    - `ipab binding set` / `ipab binding list` / `ipab open` 完整闭环；
-   - `ipab fs search QUERY` 与 `ipab fs search QUERY --all` 均能命中 `local`
+   - `ipab fs search QUERY` 与 `ipab fs search QUERY --all-swarms` 均能命中
+     `local`
      中的内容；
    - `ipab swarm status` 与 `ipab swarm member list`
      正常输出且不生成 HOME 身份、不启动外部服务。
 2. **保护与边界**：
-   - `swarm rm local`、`--swarm local profile` 以及 Hub 管理子命令对 `local`
+   - `swarm rm local`、`profile show|set --swarm local` 以及 Hub 管理子命令对
+     `local`
      均明确报错拒绝；
    - 并发写 `local` Swarm 触发 CAS 冲突时正确重试，无静默覆盖；
    - `ipab doctor` 在全新目录下保持只读，不触发 `local_swarm` 初始化；

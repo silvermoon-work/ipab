@@ -337,10 +337,10 @@ process.stderr.write(JSON.stringify(process.argv.slice(2)) + "\\n");
             JSON.stringify(argv) + "\n",
           );
           const shown = await cli(work.stateDir, [
-            "--json",
             "session",
             "show",
             run.id,
+            "--json",
           ]);
           expect(JSON.parse(shown.out) as unknown).toMatchObject({
             run: {
@@ -1245,10 +1245,10 @@ try {await ipab.output.writeFile("broken", new ReadableStream({start(c){c.error(
         .prepare("INSERT INTO registrations VALUES (?,?)")
         .run(input.schema, JSON.stringify(legacy));
       const conflict = await cli(work.stateDir, [
-        "--swarm",
-        "work",
         "open",
         "ipab://team/notes/example",
+        "--swarm",
+        "work",
       ]);
       expect(conflict.code).toBe(2);
       const shared = await cli(work.stateDir, [
@@ -1298,10 +1298,10 @@ try {await ipab.output.writeFile("broken", new ReadableStream({start(c){c.error(
       expect(
         (
           await cli(work.stateDir, [
-            "--swarm",
-            "work",
             "open",
             "ipab://team/notes/example",
+            "--swarm",
+            "work",
           ])
         ).code,
       ).toBe(2);
@@ -1316,7 +1316,7 @@ try {await ipab.output.writeFile("broken", new ReadableStream({start(c){c.error(
       );
       lookup.mockClear();
       expect(
-        (await cli(work.stateDir, ["--swarm", "team", "open", input.root]))
+        (await cli(work.stateDir, ["open", input.root, "--swarm", "team"]))
           .code,
       ).toBe(0);
       expect(lookup).toHaveBeenCalledWith(

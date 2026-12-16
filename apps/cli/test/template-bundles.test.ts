@@ -374,30 +374,34 @@ describe("Data-only Template Bundles", { tags: ["release-e2e"] }, () => {
         (app) => app.uri.includes("template") || app.uri.includes("skill"),
       ),
     ).toBe(false);
-    const offline = ["--store-gateway", "http://127.0.0.1:1", "--json"];
+    const offlineEnv = { IPAB_STORE_GATEWAY: "http://127.0.0.1:1" };
     for (const args of [
-      ["fs", "get", "builtin:skill.ipab"],
-      ["bundle", "inspect", "builtin:skill.ipab"],
+      ["fs", "get", "builtin:skill.ipab", "--json"],
+      ["bundle", "inspect", "builtin:skill.ipab", "--json"],
     ])
-      expect((await cli(work.stateDir, [...offline, ...args])).code).not.toBe(
-        0,
-      );
-    const inspected = await cli(work.stateDir, [
-      ...offline,
-      "bundle",
-      "inspect",
-      "builtin:template.web-app",
-    ]);
+      expect(
+        (await cli(work.stateDir, args, { env: offlineEnv })).code,
+      ).not.toBe(0);
+    const inspected = await cli(
+      work.stateDir,
+      ["bundle", "inspect", "builtin:template.web-app", "--json"],
+      { env: offlineEnv },
+    );
     expect(inspected.code).not.toBe(0);
     const project = join(work.root, "builtin-web");
-    const created = await cli(work.stateDir, [
-      ...offline,
-      "template",
-      "render",
-      "builtin:template.web-app",
-      "builtin-web",
-      project,
-    ]);
+    const created = await cli(
+      work.stateDir,
+      [
+        "template",
+        "render",
+        "builtin:template.web-app",
+        "builtin-web",
+        "-o",
+        project,
+        "--json",
+      ],
+      { env: offlineEnv },
+    );
     expect(created.code).not.toBe(0);
     const reopened = new State(work.stateDir);
     expect(reopened.holds()).toEqual([]);
@@ -475,14 +479,15 @@ describe("Data-only Template Bundles", { tags: ["release-e2e"] }, () => {
     ].entries()) {
       const target = join(work.root, `document-${index}`);
       const created = await cli(work.stateDir, [
-        "--json",
         "template",
         "render",
         selector,
         "My Document",
+        "-o",
         target,
         "--description",
         "Plain content",
+        "--json",
       ]);
       expect(created.code, created.err).toBe(0);
       expect(JSON.parse(created.out) as unknown).toMatchObject({
@@ -518,6 +523,7 @@ describe("Data-only Template Bundles", { tags: ["release-e2e"] }, () => {
       "render",
       source,
       "Other Document",
+      "-o",
       join(work.root, "human-document"),
     ]);
     expect(human.code, human.err).toBe(0);
@@ -534,14 +540,15 @@ describe("Data-only Template Bundles", { tags: ["release-e2e"] }, () => {
       (await cli(work.stateDir, ["bundle", "import", built.output])).code,
     ).toBe(0);
     const selected = await cli(work.stateDir, [
-      "--json",
       "template",
       "render",
       built.cid,
       "demo",
+      "-o",
       join(work.root, "cli"),
       "--param",
       "description=hello",
+      "--json",
     ]);
     expect(selected.code, selected.err).toBe(0);
     expect(JSON.parse(selected.out)).toMatchObject({ templateCid: built.cid });
@@ -550,6 +557,7 @@ describe("Data-only Template Bundles", { tags: ["release-e2e"] }, () => {
       "render",
       built.cid,
       "duplicate",
+      "-o",
       join(work.root, "duplicate"),
       "--description",
       "one",
@@ -563,6 +571,7 @@ describe("Data-only Template Bundles", { tags: ["release-e2e"] }, () => {
       "render",
       "pending-template",
       "demo",
+      "-o",
       join(work.root, "pending"),
     ]);
     expect(pending.code).toBe(1);
@@ -599,12 +608,13 @@ describe("Data-only Template Bundles", { tags: ["release-e2e"] }, () => {
         .mockResolvedValueOnce({ cid: built.cid, targetCid: built.cid });
       try {
         const fromUri = await cli(work.stateDir, [
-          "--json",
           "template",
           "render",
           uri,
           "uri-app",
+          "-o",
           join(work.root, "uri-app"),
+          "--json",
         ]);
         expect(fromUri.code, fromUri.err).toBe(0);
         expect(JSON.parse(fromUri.out)).toMatchObject({
@@ -625,15 +635,16 @@ describe("Data-only Template Bundles", { tags: ["release-e2e"] }, () => {
       for (const [index, selector] of ["node", "team/custom"].entries()) {
         const target = join(work.root, `swarm-init-${index}`);
         const created = await cli(work.stateDir, [
-          "--swarm",
-          url,
-          "--json",
           "template",
           "render",
           selector,
           "demo",
+          "-o",
           target,
+          "--swarm",
+          url,
           "--refresh",
+          "--json",
         ]);
         expect(created.code, created.err).toBe(0);
         expect(JSON.parse(created.out)).toMatchObject({
@@ -650,13 +661,14 @@ describe("Data-only Template Bundles", { tags: ["release-e2e"] }, () => {
       );
       const target = join(work.root, "no-fallback");
       const missing = await cli(work.stateDir, [
-        "--swarm",
-        url,
         "template",
         "render",
         "node",
         "demo",
+        "-o",
         target,
+        "--swarm",
+        url,
       ]);
       expect(missing.code).toBe(1);
       expect(missing.err).toContain('Meta Name "ipab" is missing');

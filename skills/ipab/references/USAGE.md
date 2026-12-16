@@ -18,18 +18,22 @@ CLI 采用四层 OS 心智模型，共 15 个顶层入口，所有命令组均�
 - 内置 App：`builtin://console`（系统控制台）、`builtin://swarm-explorer`（Swarm 浏览器）
 - 内置 Schema：`builtin://schema/node-app.v1`、`builtin://schema/project-template.v1`
 
-## 全局选项与参数位置规则
+## 顶层选项与命令级选项规则
 
-全局选项包括
-`--swarm URL_OR_ALIAS`、`--json`、`--state-dir PATH`、`--store-gateway URL`、`-h/--help`、`--version`。
+顶层全局选项仅包括 `-h/--help`、`--version`、`--state-dir PATH`（`--state-dir`
+也支持放在子命令之后，`exec` 须放在 `APP` 之前）。`--swarm URL_OR_ALIAS` 与
+`--json` 为命令级选项，放在子命令之后（例如 `ipab fs ls --swarm work --json`）。
+如需配置只读上游 Gateway，使用 `ipab config set store.gateway <URL>` 或环境变量
+`IPAB_STORE_GATEWAY`。
 
-- **前后置自由**：除 `exec`
-  外，所有命令均支持将全局选项放在命令之前或命令之后（也可混合放置）。例如
-  `ipab --swarm work fs ls` 与 `ipab fs ls --swarm work --json` 等价。
+- **命令级选项位置**：`--swarm` 与 `--json`
+  必须放在子命令之后，不再作为顶层选项放在
+  `ipab` 紧后。
 - **`exec` 例外**：`ipab exec` 在遇到第一个位置参数 `APP`
   后立即停止解析 IPAB 选项，并将后续所有参数（包括
-  `--json`、`--swarm`、`--help`）原样透传给 App；IPAB 自身选项必须放在 `APP`
-  之前。
+  `--json`、`--swarm`、`--help`）原样透传给 App；IPAB 自身选项（如
+  `--no-browser`、`--swarm`、`--json`、`--state-dir`）必须放在 `exec` 之后、
+  `APP` 之前（例如 `ipab exec --no-browser --swarm work --json APP ...`）。
 - **多域重复**：仅 `binding set` 与 `binding rm` 允许重复传入多个
   `--swarm`；其他接受 `--swarm` 的命令重复传入会报参数错误（退出码 `2`）。
 - **URI 与 `--swarm` 冲突**：当 `ipab://<swarm>/<path>` 中的 Swarm 与显式
@@ -56,7 +60,7 @@ ipab swarm use work
 ipab swarm use local
 ipab fs search hello --swarm work
 ipab fs search hello --json
-ipab fs search hello --all
+ipab fs search hello --all-swarms
 ```
 
 `doctor` 只读检查本机状态、HOME 身份、Swarm 登记与随包 IPAB
@@ -67,7 +71,8 @@ Skill（无需先加入 Swarm，不覆盖自定义内容或 Swarm 管理的 Skil
 
 `fs search QUERY`
 要求必填关键字（1..256 字符），默认检索当前 Swarm（未保存默认时为
-`local`；匹配路径及 Bundle `title`/`description`，非正文全文搜索）；`--all`
+`local`；匹配路径及 Bundle
+`title`/`description`，非正文全文搜索）；`--all-swarms`
 检索所有
 已登记 Swarm，不能与 `--swarm` 或 `--current` 同用。支持 `--prefix PATH`、
 `--kind all|bundle|dir|file`、`--schema CID`（支持 `builtin://schema/<name>`）、
@@ -91,7 +96,7 @@ ipab-hub init --name "Work"
 ipab-hub serve --listen 127.0.0.1:8787
 
 # 2. 新设备接入已有 Hub Swarm（需通过反向代理/Tunnel/Tailscale 提供 HTTPS URL）
-ipab swarm join https://hub.example.com --owner <OWNER_PUBKEY> --alias work --name "Alice"
+ipab swarm join https://hub.example.com --owner-key <OWNER_PUBKEY> --alias work --name "Alice"
 
 # 3. Owner 在个人设备查看并批准入群请求、管理成员或更新 Hub 权威公钥
 ipab swarm request list --swarm work
@@ -103,27 +108,27 @@ ipab swarm member rm <MEMBER_PUBKEY> --swarm work
 ipab swarm authority update <HUB_PUBKEY> --swarm work
 
 # 4. 新设备获批后完成连接并拉取最新 HEAD
-ipab swarm connect https://hub.example.com --owner <OWNER_PUBKEY> --alias work
+ipab swarm connect https://hub.example.com --owner-key <OWNER_PUBKEY> --alias work
 ipab swarm status --swarm work
 ipab swarm sync --swarm work
 ```
 
 Hub 管理子命令（`swarm member`、`swarm request`、`swarm authority`）可通过
 `--swarm <ALIAS_OR_URL>`（或默认 Swarm）定位，也支持直连模式同时传入
-`--url <HUB_URL> --owner <PUBKEY>`（不可与 `--swarm` 混用）。
+`--hub-url <HUB_URL> --owner-key <PUBKEY>`（不可与 `--swarm` 混用）。
 本地遗忘某个远端 Swarm 登记用 `ipab swarm rm work`（不撤销远端成员资格，不可删除
 `local`）。
 `swarm status` 展示当前 Swarm 的 HEAD、身份与 Meta 摘要；`swarm sync`
 显式拉取并校验最新 HEAD。
 
-个人账号资料与单域成员资料统一由 `profile` 管理：
+个人账号资料与单域成员资料统一由 `profile show` / `profile set` 管理：
 
 ```sh
-ipab profile                                            # 查看账号级默认资料
-ipab profile --name "Alice" --description "Maintainer"  # 更新账号级默认资料
-ipab profile --description ""                           # 清除描述
-ipab --swarm work profile                               # 查看 work Hub Swarm 成员资料
-ipab --swarm work profile --name "Alice (Work)"         # 更新 work Hub Swarm 成员资料
+ipab profile show                                            # 查看账号级默认资料
+ipab profile set --name "Alice" --description "Maintainer"   # 更新账号级默认资料
+ipab profile set --description ""                            # 清除描述
+ipab profile show --swarm work                               # 查看 work Hub Swarm 成员资料
+ipab profile set --name "Alice (Work)" --swarm work          # 更新 work Hub Swarm 成员资料
 ```
 
 ## 检查、读取与导出
@@ -231,20 +236,20 @@ ipab fs rm notes/raw --expect RAW_CID
 
 ```sh
 ipab open ipab://work/notes/hello
-ipab open ./note --no-open --wait
+ipab open ./note --no-browser --wait
 ipab open CONTENT_CID --app builtin://swarm-explorer --swarm work
 ipab exec builtin://console
-ipab exec --no-open --wait ./dist/app.car --help
+ipab exec --no-browser --wait ./dist/app.car --help
 ipab exec ipab://work/apps/reader CONTENT_CID
 
 # 管理由 open / exec 启动的 Daemon 托管会话（sessionId === runId，统一使用规范 UUID）
 ipab session list
 ipab session list --all --limit 20
 ipab session show <session-id> --json
-ipab session note <session-id>
-ipab session note <session-id> "排查结论：已确认输出可交接"
-ipab session note <session-id> --clear --expect-version 2
-ipab session note <session-id> --history --limit 20 --order desc
+ipab session note get <session-id>
+ipab session note set <session-id> "排查结论：已确认输出可交接"
+ipab session note clear <session-id> --expect-version 2
+ipab session note history <session-id> --limit 20 --order desc
 ipab session view <session-id>
 ipab session call <session-id> list_items --args '{"limit":10}'
 ipab session close <session-id> --save
@@ -254,8 +259,8 @@ ipab session rm <session-id> --delete-output --yes
 ```
 
 - `open` 与 `exec` 默认由本机 Daemon 托管后台 Session 并在浏览器打开 UI（默认
-  `--open`，
-  传 `--no-open` 禁用自动弹浏览器，传 `--wait`
+  `--browser`，
+  传 `--no-browser` 禁用自动弹浏览器，传 `--wait`
   等待退出，Ctrl-C 仅分离不杀进程，传 `--log`
   记录日志）。`exec` 在 `APP` 之后的所有参数原样透传给 App（无需 `--`）。
 - 新建 Session 直接沿用所属 Run 的规范 UUID（`sessionId === runId`），不再分配新的
@@ -273,13 +278,15 @@ ipab session rm <session-id> --delete-output --yes
   - `session show`
     查看活跃态视图/工具 Schema 或终态退出码/耗时/日志/输出挂载，并独立展示当前便签
     `note`、`noteUpdatedAt` 与 `noteVersion`；
-  - `session note SESSION_ID [NOTE_TEXT] [--clear] [--expect-version N]` 与
-    `session note SESSION_ID --history [--limit N] [--order asc|desc] [--before-seq SEQ | --after-seq SEQ]`
+  - `session note get SESSION_ID`、`session note set SESSION_ID NOTE_TEXT [--expect-version N]`、
+    `session note clear SESSION_ID [--expect-version N]` 与
+    `session note history SESSION_ID [--limit N] [--order asc|desc] [--before-seq SEQ | --after-seq SEQ]`
     读取、更新、清空或查看便签变更历史；只要 Session /
     Run 记录仍被保留（含已结束历史记录）即可随时维护，采用乐观锁（`expectedNoteVersion`
     / `409 NOTE_VERSION_CONFLICT`），数据原子持久化在本地
     `state.sqlite`，且绝不影响运行状态、结束时间、闲置计时或关闭保护；
-  - `session view` 重新打开或获取会话 UI URL；
+  - `session view` 重新打开或获取会话 UI URL（默认 `--browser`，传
+    `--no-browser` 仅输出 URL）；
   - `session call` 调用活跃会话暴露的领域工具（`--args JSON` 或
     `--args-file PATH`）；
   - `session close` 优雅关闭会话（可编辑会话显式传 `--save`、`--discard` 或
@@ -292,6 +299,12 @@ ipab session rm <session-id> --delete-output --yes
   `GET/PUT /v1/sessions/:id/note` 与
   `GET /v1/sessions/:id/note/history`，MCP 静态暴露
   `session_note_set` 与 `session_note_history` 工具。
+  通过 MCP 打开或启动应用时，`session_open` 与 `session_exec`
+  调用本身即会在宿主直接渲染嵌入式 MCP Apps UI（默认 `openBrowser: false`），
+  **不要**在刚打开后紧接着调用 `session_view`（否则会渲染出两份相同卡片）；
+  `session_view`
+  仅用于后续重新附着已有会话视图（如面板被关闭后重新显示）或切换到指定
+  `viewUri`。
 
 ## 类型绑定、模板与 Skill
 
@@ -319,15 +332,16 @@ CID、Swarm URI、
 ```sh
 ipab template list
 ipab template show node
-ipab template set starter ./templates/starter
+ipab template publish starter ./templates/starter
 ipab template rm starter --expect OLD_TARGET_CID
 ipab template render node hello
-ipab template render web-app dashboard --param webAppDependency=0.1.0-rc.2
+ipab template render web-app dashboard -o ./my-dashboard --param webAppDependency=0.1.0-rc.2
 ```
 
 `template list` / `show` / `render` 通过所选 Swarm 根配置的 `templatePath`
 解析模板。
-`template render TEMPLATE NAME [DIR]` 省略 `DIR` 时默认输出到
+`template render TEMPLATE NAME [-o|--output DIR]` 省略 `-o`/`--output`
+时默认输出到
 `./NAME`（须为新目录或空目录），
 只渲染 `project/`，支持 `--description TEXT` 和重复
 `--param KEY=VALUE`，不运行 hooks 或安装依赖。
@@ -344,22 +358,22 @@ ipab template render web-app dashboard --param webAppDependency=0.1.0-rc.2
   `doctor --fix` 的 Agent 引导安装，来源标记为 `bundled:ipab`）。
 - `<skillPath>/types/<schemaCid>`：按 Bundle 类型 1:1 关联的专用 Skill Bundle
   CID，供 Agent
-  按类型通过 `skill show` 发现。
+  按类型通过 `skill resolve` 发现。
 
 ```sh
 ipab skill list --swarm work
-ipab skill show SCHEMA_OR_CONTENT --swarm work
-ipab skill set SKILL_CID --global --type SCHEMA_CID --replace --swarm work
+ipab skill resolve SCHEMA_OR_CONTENT --swarm work
+ipab skill set SKILL_CID --global --schema SCHEMA_CID --replace --swarm work
 ipab skill rm my-skill --swarm work
-ipab skill rm --type builtin://schema/node-app.v1 --swarm work
-ipab skill rm my-skill --type SCHEMA_CID --swarm work
+ipab skill rm --schema builtin://schema/node-app.v1 --swarm work
+ipab skill rm my-skill --schema SCHEMA_CID --swarm work
 ipab skill sync --dry-run
 ipab skill sync ipab code-review --agent github-copilot --yes
 ipab skill sync ipab --replace --yes
 ```
 
-`skill rm [NAME] [--type SCHEMA]...` 使用位置参数 `NAME` 删除全局 Skill，使用
-`--type` 删除
+`skill rm [NAME] [--schema SCHEMA]...` 使用位置参数 `NAME` 删除全局 Skill，使用
+`--schema` 删除
 类型关联 Skill（至少提供其一）。`skill sync` 仅扫描 `<skillPath>/global/*`；省略
 `--agent`
 默认安装到 `universal`（`~/.agents/skills`）；非交互须

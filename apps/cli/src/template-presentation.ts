@@ -128,12 +128,12 @@ export function templateRenderExample(
   };
   const args = [
     "ipab",
-    "--swarm",
-    quote(swarm),
     "template",
     "render",
     quote(selector),
     quote("my-project"),
+    "--swarm",
+    quote(swarm),
   ];
   for (const name of Object.keys(definition.parameters).sort()) {
     const parameter = definition.parameters[name]!;

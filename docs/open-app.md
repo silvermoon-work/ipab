@@ -344,7 +344,7 @@ When opened from the CLI (`ipab open <target>`, `ipab exec <app>`,
 `ipab exec builtin://swarm-explorer`, `ipab exec builtin://console`), both
 `ipab open` and `ipab exec` delegate to the IPAB Daemon and **return immediately
 (exit code 0)** once the managed Session is ready (printing `sessionId`,
-`webUrl`, `reused`, etc. and opening the browser unless `--no-open`). New
+`webUrl`, `reused`, etc. and opening the browser unless `--no-browser`). New
 managed Sessions directly reuse their Run UUID (`sessionId === runId`, with no
 separate `sN` numbering); legacy `sN` IDs from migrated state remain resolvable
 for backwards compatibility only, and `GET /ui/sessions/:legacyId` returns a
@@ -418,11 +418,16 @@ For chat hosts that expect a fixed stdio MCP server (such as VS Code
   Hot Exit drafts) via
   `session_exec({ app: "builtin://console", openBrowser: false })` inside the
   embedded MCP Apps UI (`daemon_status` returns read-only status data only).
-- Presents App views through `ui://ipab/session-host`. The Shell forwards UI
-  calls through app-only `session_ui_call` and subscribes to live state changes
-  via app-only `session_ui_wait`, forwarding `ui/notifications/session-updated`
-  to the App iframe while preserving downstream results and app-only tools such
-  as `session_state`; model calls use `session_call`.
+- Presents App views through `ui://ipab/session-host`. Calling `session_open` or
+  `session_exec` directly renders the embedded MCP Apps UI in the host
+  (`openBrowser` defaults to `false`), so callers must not invoke `session_view`
+  immediately afterward (which would render a duplicate card); `session_view` is
+  only for re-attaching an existing session's UI later or switching `viewUri`.
+  The Shell forwards UI calls through app-only `session_ui_call` and subscribes
+  to live state changes via app-only `session_ui_wait`, forwarding
+  `ui/notifications/session-updated` to the App iframe while preserving
+  downstream results and app-only tools such as `session_state`; model calls use
+  `session_call`.
 - An iframe error, blocked `srcdoc`, or missing App initialization within 10
   seconds displays a fallback prompt directing users to `session_call` or the
   Daemon local browser host URL when available. This fallback does not require
@@ -465,7 +470,7 @@ Review the built App before listing its final CID, not its name, input CID,
 asset CID or type CID. In PowerShell, from the project directory:
 
 ```powershell
-$app = ipab --json bundle inspect .\dist\app.car | ConvertFrom-Json
+$app = ipab bundle inspect .\dist\app.car --json | ConvertFrom-Json
 if (-not $app.cid) { throw "Missing App CID" }
 $env:IPAB_SESSION_EMBED_ALLOWLIST = $app.cid
 ipab daemon restart

@@ -19,7 +19,6 @@ import {
   effectiveConfig,
   isLocalSwarm,
   parseValue,
-  publicUrl,
   stateLocation,
   storeConfiguration,
   visibleConfig,
@@ -67,12 +66,7 @@ import {
 
 const FS_CAT_MAX_BYTES = 64 * 1024 * 1024;
 const SEARCH_KINDS = new Set(["all", "bundle", "dir", "file"]);
-const GLOBAL_OPTION_NAMES = new Set([
-  "json",
-  "swarm",
-  "state-dir",
-  "store-gateway",
-]);
+const ROOT_USAGE = "Usage: ipab [--state-dir PATH] COMMAND [ARGS...]";
 const PUBKEY_43_RE = /^[A-Za-z0-9_-]{43}$/;
 const PUBKEY_DASH_PREFIX_RE = /^-[A-Za-z0-9_-]{42}$/;
 const KEBAB_SKILL_RE = /^[a-z0-9]+(?:-[a-z0-9]+)*$/u;
@@ -289,7 +283,7 @@ export interface Parsed {
   parameters?: string[];
   bindingSwarms?: string[];
   agents?: string[];
-  types?: string[];
+  schemas?: string[];
   help: boolean;
   version: boolean;
 }
@@ -306,13 +300,6 @@ function splitOptionToken(token: string): {
     rawName: token.slice(0, eqIndex),
     inlineValue: token.slice(eqIndex + 1),
   };
-}
-
-function parseGlobalFlagName(token: string): string | undefined {
-  if (!token.startsWith("--")) return undefined;
-  const { rawName } = splitOptionToken(token);
-  const name = rawName.slice(2);
-  return GLOBAL_OPTION_NAMES.has(name) ? name : undefined;
 }
 
 function assertSwarmTargetConsistent(
@@ -410,12 +397,42 @@ export function parse(argv: readonly string[]): Parsed {
   const swarms: string[] = [];
   let jsonSeen = false;
   let stateDirSeen = false;
-  let storeGatewaySeen = false;
 
-  const consumeGlobalOption = (token: string): void => {
+  const readOptionValue = (
+    name: string,
+    inlineValue: string | undefined,
+  ): string => {
+    const value = inlineValue ?? tokens.shift();
+    if (
+      value === undefined ||
+      value === "" ||
+      (inlineValue === undefined && value.startsWith("-"))
+    ) {
+      syntax(`--${name} needs a value.`);
+    }
+    return value;
+  };
+
+  const consumeStateDir = (inlineValue: string | undefined): void => {
+    if (stateDirSeen) {
+      syntax("Duplicate option --state-dir.");
+    }
+    stateDirSeen = true;
+    flags.stateDir = readOptionValue("state-dir", inlineValue);
+  };
+
+  const consumeCommandScopedOption = (
+    token: string,
+    spec: (typeof COMMAND_SPECS)[string],
+  ): boolean => {
+    if (!token.startsWith("--")) return false;
     const { rawName, inlineValue } = splitOptionToken(token);
     const name = rawName.slice(2);
-    if (name === "json") {
+    if (name === "state-dir") {
+      consumeStateDir(inlineValue);
+      return true;
+    }
+    if (name === "json" && spec.acceptsJson) {
       if (inlineValue !== undefined) {
         syntax("--json does not take a value.");
       }
@@ -424,45 +441,28 @@ export function parse(argv: readonly string[]): Parsed {
       }
       jsonSeen = true;
       flags.json = true;
-      return;
+      return true;
     }
-
-    const readValue = (): string => {
-      const value = inlineValue ?? tokens.shift();
-      if (
-        value === undefined ||
-        value === "" ||
-        (inlineValue === undefined && value.startsWith("-"))
-      ) {
-        syntax(`--${name} needs a value.`);
+    if (name === "swarm" && spec.acceptsSwarm !== "none") {
+      if (spec.acceptsSwarm === "single" && swarms.length > 0) {
+        syntax("Duplicate option --swarm.");
       }
-      return value;
-    };
-
-    if (name === "swarm") {
-      const value = readValue();
+      const value = readOptionValue("swarm", inlineValue);
       swarms.push(value);
       flags.swarm = value;
-      return;
+      return true;
     }
-    if (name === "state-dir") {
-      if (stateDirSeen) {
-        syntax("Duplicate option --state-dir.");
-      }
-      stateDirSeen = true;
-      flags.stateDir = readValue();
-      return;
-    }
-    if (name === "store-gateway") {
-      if (storeGatewaySeen) {
-        syntax("Duplicate option --store-gateway.");
-      }
-      storeGatewaySeen = true;
-      flags.storeGateway = publicUrl(readValue());
-      return;
-    }
-    syntax(`Unknown global option "${token}".`);
+    return false;
   };
+
+  function unknownCommandOption(
+    token: string,
+    spec: (typeof COMMAND_SPECS)[string],
+  ): never {
+    return syntax(
+      `Unknown option "${token}".\nUsage: ${spec.usage}\nRun 'ipab ${spec.path} --help' for details.`,
+    );
+  }
 
   const makeEmpty = (
     path: string,
@@ -477,7 +477,7 @@ export function parse(argv: readonly string[]): Parsed {
     version: versionFlag,
   });
 
-  // Phase 0 & Phase 1: Pre-command global options and top-level short-circuits.
+  // Phase 0 & Phase 1: Pre-command bootstrap options and top-level short-circuits.
   while (tokens.length > 0) {
     const token = tokens[0]!;
     if (token === "-h" || token === "--help") {
@@ -490,13 +490,18 @@ export function parse(argv: readonly string[]): Parsed {
       }
       return makeEmpty("", false, true);
     }
-    if (parseGlobalFlagName(token)) {
-      tokens.shift();
-      consumeGlobalOption(token);
-      continue;
+    if (token.startsWith("--")) {
+      const { rawName, inlineValue } = splitOptionToken(token);
+      if (rawName === "--state-dir") {
+        tokens.shift();
+        consumeStateDir(inlineValue);
+        continue;
+      }
     }
     if (token.startsWith("-")) {
-      syntax(`Unknown global option "${token}".`);
+      syntax(
+        `Unknown option "${token}".\n${ROOT_USAGE}\nRun 'ipab --help' for details.`,
+      );
     }
     break;
   }
@@ -508,6 +513,7 @@ export function parse(argv: readonly string[]): Parsed {
   // Phase 2: Command path resolution (1 / 2 / 3 levels).
   const firstWord = tokens.shift()!;
   let path: string;
+  let parentPath = "";
   if (TOP_LEVEL_LEAVES.has(firstWord)) {
     path = firstWord;
   } else if (Object.hasOwn(TOP_LEVEL_GROUPS, firstWord)) {
@@ -521,17 +527,29 @@ export function parse(argv: readonly string[]): Parsed {
         return makeEmpty(twoLevel, true, false);
       }
       const thirdWord = tokens.shift()!;
+      parentPath = twoLevel;
       path = `${twoLevel} ${thirdWord}`;
     } else {
+      parentPath = firstWord;
       path = twoLevel;
     }
   } else {
-    syntax(`Unknown command "${firstWord}". Run ipab --help.`);
+    syntax(
+      `Unknown command "${firstWord}".\n${ROOT_USAGE}\nRun 'ipab --help' for details.`,
+    );
   }
 
   const spec = COMMAND_SPECS[path];
   if (!spec) {
-    syntax(`Unknown command "${path}". Run ipab --help.`);
+    if (parentPath) {
+      const noun = Object.hasOwn(SUBGROUPS, parentPath) ? "ACTION" : "COMMAND";
+      syntax(
+        `Unknown command "${path}".\nUsage: ipab [--state-dir PATH] ${parentPath} ${noun} [ARGS...]\nRun 'ipab ${parentPath} --help' for details.`,
+      );
+    }
+    syntax(
+      `Unknown command "${path}".\n${ROOT_USAGE}\nRun 'ipab --help' for details.`,
+    );
   }
 
   const result: Parsed = {
@@ -557,13 +575,12 @@ export function parse(argv: readonly string[]): Parsed {
         break;
       }
       tokens.shift();
-      if (parseGlobalFlagName(token)) {
-        consumeGlobalOption(token);
+      if (consumeCommandScopedOption(token, spec)) {
         continue;
       }
       const { rawName, inlineValue } = splitOptionToken(token);
       if (!rawName.startsWith("--")) {
-        syntax(`Unknown option "${token}".`);
+        unknownCommandOption(token, spec);
       }
       const optName = rawName.slice(2);
       if (spec.booleans.includes(optName)) {
@@ -576,7 +593,7 @@ export function parse(argv: readonly string[]): Parsed {
         result.options[optName] = true;
         continue;
       }
-      syntax(`Unknown option "${token}".`);
+      unknownCommandOption(token, spec);
     }
     if (result.positional.length === 0) {
       syntax(`Expected APP.\n${help("exec")}`);
@@ -603,8 +620,7 @@ export function parse(argv: readonly string[]): Parsed {
         continue;
       }
       if (token.startsWith("-") && token !== "-") {
-        if (parseGlobalFlagName(token)) {
-          consumeGlobalOption(token);
+        if (consumeCommandScopedOption(token, spec)) {
           continue;
         }
         const { rawName, inlineValue } = splitOptionToken(token);
@@ -615,7 +631,7 @@ export function parse(argv: readonly string[]): Parsed {
           const shortKey = rawName.slice(1);
           const mapped = spec.shortAliases?.[shortKey];
           if (!mapped) {
-            syntax(`Unknown option "${token}".`);
+            unknownCommandOption(token, spec);
           }
           optName = mapped;
         }
@@ -668,15 +684,15 @@ export function parse(argv: readonly string[]): Parsed {
               syntax("--param requires KEY=VALUE.");
             }
             (result.parameters ??= []).push(val);
-          } else if (optName === "type") {
-            (result.types ??= []).push(val);
+          } else if (optName === "schema") {
+            (result.schemas ??= []).push(val);
           } else if (optName === "agent") {
             (result.agents ??= []).push(val);
           }
           continue;
         }
 
-        syntax(`Unknown option "${token}".`);
+        unknownCommandOption(token, spec);
       }
 
       result.positional.push(token);
@@ -684,40 +700,15 @@ export function parse(argv: readonly string[]): Parsed {
   }
 
   // Post-Phase 4 unified validation.
-  if (spec.acceptsSwarm === "none" && swarms.length > 0) {
-    syntax(`${path} does not accept --swarm.`);
-  }
-  if (spec.acceptsSwarm === "single" && swarms.length > 1) {
-    syntax("Single-domain operations accept at most one --swarm.");
-  }
   if (spec.acceptsSwarm === "multi" && swarms.length > 0) {
     result.bindingSwarms = swarms;
-  }
-
-  if (!spec.acceptsJson && flags.json) {
-    if (path === "mcp") {
-      syntax(
-        "--json is not supported for mcp; stdout is reserved for MCP JSON-RPC.",
-      );
-    }
-    if (path === "daemon run") {
-      syntax(
-        "--json is not supported for daemon run; diagnostics are written to stderr.",
-      );
-    }
-    if (path === "fs cat") {
-      syntax(
-        "--json is not supported for fs cat; stdout is reserved for raw file content.",
-      );
-    }
-    syntax(`--json is not supported for ${path}.`);
   }
 
   if (result.options.refresh && result.options["no-refresh"]) {
     syntax("--refresh and --no-refresh are mutually exclusive.");
   }
-  if (result.options.open && result.options["no-open"]) {
-    syntax("--open and --no-open are mutually exclusive.");
+  if (result.options.browser && result.options["no-browser"]) {
+    syntax("--browser and --no-browser are mutually exclusive.");
   }
 
   const [minPos, maxPos] = spec.positionalRange;
@@ -777,10 +768,12 @@ export function parse(argv: readonly string[]): Parsed {
         syntax("--current and --swarm are mutually exclusive.");
       }
       if (
-        result.options.all &&
+        result.options["all-swarms"] &&
         (result.options.current || flags.swarm !== undefined)
       ) {
-        syntax("--all is mutually exclusive with --current and --swarm.");
+        syntax(
+          "--all-swarms is mutually exclusive with --current and --swarm.",
+        );
       }
       if (
         typeof result.options.kind === "string" &&
@@ -891,8 +884,8 @@ export function parse(argv: readonly string[]): Parsed {
     }
     case "swarm join":
     case "swarm connect": {
-      if (typeof result.options.owner !== "string") {
-        syntax(`${path} requires --owner OWNER_PUBLIC_KEY.`);
+      if (typeof result.options["owner-key"] !== "string") {
+        syntax(`${path} requires --owner-key OWNER_PUBLIC_KEY.`);
       }
       break;
     }
@@ -903,20 +896,20 @@ export function parse(argv: readonly string[]): Parsed {
     case "swarm request approve":
     case "swarm request reject":
     case "swarm authority update": {
-      const hasUrl = result.options.url !== undefined;
-      const hasOwner = result.options.owner !== undefined;
+      const hasUrl = result.options["hub-url"] !== undefined;
+      const hasOwner = result.options["owner-key"] !== undefined;
       if (hasUrl !== hasOwner) {
         syntax(
-          "Specify both --url and --owner, or select a Hub Swarm with --swarm.",
+          "Specify both --hub-url and --owner-key, or select a Hub Swarm with --swarm.",
         );
       }
       if (hasUrl && flags.swarm !== undefined) {
-        syntax("--url/--owner cannot be combined with --swarm.");
+        syntax("--hub-url/--owner-key cannot be combined with --swarm.");
       }
       break;
     }
     case "template show":
-    case "template set":
+    case "template publish":
     case "template rm": {
       templateName(result.positional[0]!);
       if (typeof result.options.expect === "string") {
@@ -928,20 +921,20 @@ export function parse(argv: readonly string[]): Parsed {
       break;
     }
     case "skill set": {
-      if (!result.options.global && !(result.types?.length ?? 0)) {
+      if (!result.options.global && !(result.schemas?.length ?? 0)) {
         syntax(
-          "skill set requires --global and/or at least one --type SCHEMA.",
+          "skill set requires --global and/or at least one --schema SCHEMA.",
         );
       }
-      for (const schema of result.types ?? []) {
+      for (const schema of result.schemas ?? []) {
         validateSchemaRef(schema);
       }
       break;
     }
     case "skill rm": {
       const globalName = result.positional[0];
-      if (globalName === undefined && !(result.types?.length ?? 0)) {
-        syntax("skill rm requires NAME and/or at least one --type SCHEMA.");
+      if (globalName === undefined && !(result.schemas?.length ?? 0)) {
+        syntax("skill rm requires NAME and/or at least one --schema SCHEMA.");
       }
       if (
         globalName !== undefined &&
@@ -951,8 +944,19 @@ export function parse(argv: readonly string[]): Parsed {
           `Invalid global Skill name "${globalName}". Expected lowercase kebab-case (1..64 characters).`,
         );
       }
-      for (const schema of result.types ?? []) {
+      for (const schema of result.schemas ?? []) {
         validateSchemaRef(schema);
+      }
+      break;
+    }
+    case "profile set": {
+      if (
+        result.options.name === undefined &&
+        result.options.description === undefined
+      ) {
+        syntax(
+          `profile set requires at least one of --name or --description.\nUsage: ${spec.usage}`,
+        );
       }
       break;
     }
@@ -1416,15 +1420,15 @@ async function performCli(
       parsed.path === "swarm request reject" ||
       parsed.path === "swarm authority update" ||
       (parsed.path === "swarm member list" &&
-        (parsed.options.url !== undefined ||
-          parsed.options.owner !== undefined))
+        (parsed.options["hub-url"] !== undefined ||
+          parsed.options["owner-key"] !== undefined))
     ) {
       if (
         parsed.flags.swarm &&
         (parsed.flags.swarm === "local" || isLocalSwarm(parsed.flags.swarm))
       ) {
         throw new HostError(
-          `Local Swarm does not support "${parsed.path}". Select a Hub Swarm with --swarm or pass --url and --owner.`,
+          `Local Swarm does not support "${parsed.path}". Select a Hub Swarm with --swarm or pass --hub-url and --owner-key.`,
           2,
           "INVALID_ARGUMENT",
         );
@@ -1489,7 +1493,8 @@ async function performCli(
 
     const includeConfigSecrets = ![
       "swarm member list",
-      "profile",
+      "profile show",
+      "profile set",
       "swarm status",
       "swarm sync",
       "swarm join",
@@ -1608,7 +1613,7 @@ async function performCli(
     const requireSwarm = () => {
       if (!selectedSwarm) {
         syntax(
-          "Select a Swarm with ipab --swarm URL_OR_ALIAS, or save a default with ipab swarm use URL_OR_ALIAS.",
+          "Select a Swarm with --swarm URL_OR_ALIAS, or save a default with ipab swarm use URL_OR_ALIAS.",
         );
       }
       return selectedSwarm;
@@ -1703,7 +1708,7 @@ async function performCli(
               item.targetCid,
               item.templateCid,
             ]),
-            "No templates registered in this Swarm.\nAdd a template: ipab template set NAME SOURCE",
+            "No templates registered in this Swarm.\nAdd a template: ipab template publish NAME SOURCE",
           )}`,
         );
       } else if (parsed.path === "template show") {
@@ -1774,7 +1779,7 @@ async function performCli(
             ].join("\n"),
           );
         }
-      } else if (parsed.path === "template set") {
+      } else if (parsed.path === "template publish") {
         const source = await resolveLocalPathIfPresent(second!);
         const item = await client.swarms.fsSet(
           {
@@ -2224,10 +2229,15 @@ async function performCli(
     }
 
     switch (parsed.path) {
-      // ---- profile (account-level when --swarm omitted; Hub member-level when Hub --swarm passed) ----
-      case "profile": {
+      // ---- profile show / profile set (account-level when --swarm omitted; Hub member-level when Hub --swarm passed) ----
+      case "profile show":
+      case "profile set": {
+        const isSet = parsed.path === "profile set";
         if (parsed.flags.swarm !== undefined) {
-          if (isLocalSwarm(parsed.flags.swarm)) {
+          if (
+            parsed.flags.swarm === "local" ||
+            isLocalSwarm(parsed.flags.swarm)
+          ) {
             throw new HostError(
               "Local swarm uses the account profile directly. Omit --swarm to view or update your account profile.",
               2,
@@ -2240,24 +2250,16 @@ async function performCli(
           );
           if (!hubEntry) {
             throw new HostError(
-              `Unknown Hub Swarm "${parsed.flags.swarm}". Connect first with ipab swarm connect <hub-url> --owner <owner-pubkey> --alias <alias>.`,
+              `Unknown Hub Swarm "${parsed.flags.swarm}". Connect first with ipab swarm connect <hub-url> --owner-key <owner-pubkey> --alias <alias>.`,
             );
           }
           const hubRef = hubEntry.alias ?? targetUrl;
-          const nameOpt =
-            typeof parsed.options.name === "string"
-              ? parsed.options.name
-              : undefined;
-          const descriptionOpt =
-            typeof parsed.options.description === "string"
-              ? parsed.options.description
-              : undefined;
           const identity = (await client.swarms.identity({
             ndjson: true,
           })) as {
             publicKey: string;
           };
-          if (nameOpt === undefined && descriptionOpt === undefined) {
+          if (!isSet) {
             const membersResult = (await client.swarms.members(
               { swarm: hubRef },
               { ndjson: true },
@@ -2290,6 +2292,14 @@ async function performCli(
             );
             break;
           }
+          const nameOpt =
+            typeof parsed.options.name === "string"
+              ? parsed.options.name
+              : undefined;
+          const descriptionOpt =
+            typeof parsed.options.description === "string"
+              ? parsed.options.description
+              : undefined;
           let resolvedName = nameOpt;
           if (!resolvedName) {
             const membersResult = (await client.swarms.members(
@@ -2335,15 +2345,7 @@ async function performCli(
           );
           break;
         }
-        const changes = {
-          ...(typeof parsed.options.name === "string"
-            ? { name: parsed.options.name }
-            : {}),
-          ...(typeof parsed.options.description === "string"
-            ? { description: parsed.options.description }
-            : {}),
-        };
-        if (!Object.keys(changes).length) {
+        if (!isSet) {
           const profile = (await client.swarms.identity({
             ndjson: true,
           })) as {
@@ -2364,6 +2366,14 @@ async function performCli(
             `Name: ${printable(profile.name)}\nDescription: ${printable(profile.description)}\nPublic key: ${profile.publicKey}`,
           );
         } else {
+          const changes = {
+            ...(typeof parsed.options.name === "string"
+              ? { name: parsed.options.name }
+              : {}),
+            ...(typeof parsed.options.description === "string"
+              ? { description: parsed.options.description }
+              : {}),
+          };
           const result = (await client.swarms.governance("profile", changes, {
             ndjson: true,
           })) as Awaited<ReturnType<typeof updateAccountProfile>>;
@@ -2399,15 +2409,15 @@ async function performCli(
       case "swarm join": {
         const result = await client.swarms.hubJoin({
           url: first!,
-          owner: String(parsed.options.owner),
+          owner: String(parsed.options["owner-key"]),
           ...(typeof parsed.options.name === "string"
             ? { name: parsed.options.name }
             : {}),
           ...(typeof parsed.options.note === "string"
             ? { note: parsed.options.note }
             : {}),
-          ...(typeof parsed.options.code === "string"
-            ? { joinCode: parsed.options.code }
+          ...(typeof parsed.options["join-code"] === "string"
+            ? { joinCode: parsed.options["join-code"] }
             : {}),
           ...(typeof parsed.options.alias === "string"
             ? { alias: parsed.options.alias }
@@ -2431,7 +2441,7 @@ async function performCli(
       case "swarm connect": {
         const result = await client.swarms.hubConnect({
           url: first!,
-          owner: String(parsed.options.owner),
+          owner: String(parsed.options["owner-key"]),
           ...(typeof parsed.options.alias === "string"
             ? { alias: parsed.options.alias }
             : {}),
@@ -3011,7 +3021,7 @@ async function performCli(
       case "fs search": {
         const result = (await client.swarms.search(
           {
-            ...(parsed.options.all
+            ...(parsed.options["all-swarms"]
               ? { swarms: registeredSwarms.map((entry) => entry.cid) }
               : { swarm: requireSwarm() }),
             q: first!,
@@ -3156,7 +3166,7 @@ async function performCli(
         break;
       }
 
-      case "skill show": {
+      case "skill resolve": {
         const named = parseNameReference(first!);
         assertSwarmTargetConsistent(
           named?.swarm,
@@ -3210,7 +3220,7 @@ async function performCli(
             kind: "skill",
             skill,
             global: Boolean(parsed.options.global),
-            types: parsed.types ?? [],
+            types: parsed.schemas ?? [],
             replace: Boolean(parsed.options.replace),
           },
           { ndjson: true },
@@ -3242,7 +3252,7 @@ async function performCli(
             swarm: targetSwarm,
             kind: "skill",
             ...(first !== undefined ? { globalName: first } : {}),
-            types: parsed.types ?? [],
+            types: parsed.schemas ?? [],
           },
           { ndjson: true },
         )) as unknown as Awaited<ReturnType<typeof removeSwarmSkill>>;
@@ -3398,7 +3408,7 @@ async function performCli(
           let result: Record<string, unknown>;
           if (parsed.path === "template render") {
             const template = await resolveLocalPathIfPresent(first!);
-            const destination = resolve(parsed.positional[2] ?? second!);
+            const destination = outputOpt ?? resolve(second!);
             const parameters = [
               ...(parsed.parameters ?? []),
               ...(typeof parsed.options.description === "string"
@@ -3686,62 +3696,11 @@ async function performCli(
         break;
       }
 
-      case "session note": {
+      case "session note get":
+      case "session note set":
+      case "session note clear":
+      case "session note history": {
         const sessionId = first!;
-        const noteText =
-          parsed.positional.length >= 2 ? parsed.positional[1] : undefined;
-        const isClear = Boolean(parsed.options.clear);
-        const isHistory = Boolean(parsed.options.history);
-        const expectVersionRaw =
-          typeof parsed.options["expect-version"] === "string"
-            ? parsed.options["expect-version"]
-            : undefined;
-        const limitRaw =
-          typeof parsed.options.limit === "string"
-            ? parsed.options.limit
-            : undefined;
-        const orderRaw =
-          typeof parsed.options.order === "string"
-            ? parsed.options.order
-            : undefined;
-        const beforeSeqRaw =
-          typeof parsed.options["before-seq"] === "string"
-            ? parsed.options["before-seq"]
-            : undefined;
-        const afterSeqRaw =
-          typeof parsed.options["after-seq"] === "string"
-            ? parsed.options["after-seq"]
-            : undefined;
-        const hasHistoryOpts =
-          limitRaw !== undefined ||
-          orderRaw !== undefined ||
-          beforeSeqRaw !== undefined ||
-          afterSeqRaw !== undefined;
-
-        if (noteText !== undefined && isClear) {
-          syntax("Cannot specify both NOTE_TEXT and --clear.");
-        }
-        if (noteText !== undefined && isHistory) {
-          syntax("Cannot specify both NOTE_TEXT and --history.");
-        }
-        if (isClear && isHistory) {
-          syntax("Cannot specify both --clear and --history.");
-        }
-        if (isHistory && expectVersionRaw !== undefined) {
-          syntax("Cannot specify --expect-version with --history.");
-        }
-        if (!isHistory && hasHistoryOpts) {
-          syntax(
-            "Options --limit, --order, --before-seq, and --after-seq require --history.",
-          );
-        }
-        if (
-          noteText === undefined &&
-          !isClear &&
-          expectVersionRaw !== undefined
-        ) {
-          syntax("--expect-version requires NOTE_TEXT or --clear.");
-        }
 
         const parseStrictIntFlag = (
           raw: string,
@@ -3767,7 +3726,23 @@ async function performCli(
           return n;
         };
 
-        if (isHistory) {
+        if (parsed.path === "session note history") {
+          const limitRaw =
+            typeof parsed.options.limit === "string"
+              ? parsed.options.limit
+              : undefined;
+          const orderRaw =
+            typeof parsed.options.order === "string"
+              ? parsed.options.order
+              : undefined;
+          const beforeSeqRaw =
+            typeof parsed.options["before-seq"] === "string"
+              ? parsed.options["before-seq"]
+              : undefined;
+          const afterSeqRaw =
+            typeof parsed.options["after-seq"] === "string"
+              ? parsed.options["after-seq"]
+              : undefined;
           if (beforeSeqRaw !== undefined && afterSeqRaw !== undefined) {
             syntax("Cannot specify both --before-seq and --after-seq.");
           }
@@ -3823,7 +3798,7 @@ async function performCli(
           break;
         }
 
-        if (noteText === undefined && !isClear) {
+        if (parsed.path === "session note get") {
           const current = await client.sessions.noteGet(sessionId);
           emit(
             current,
@@ -3838,6 +3813,12 @@ async function performCli(
           break;
         }
 
+        const isClear = parsed.path === "session note clear";
+        const noteText = isClear ? null : parsed.positional[1]!;
+        const expectVersionRaw =
+          typeof parsed.options["expect-version"] === "string"
+            ? parsed.options["expect-version"]
+            : undefined;
         const expectedNoteVersion =
           expectVersionRaw !== undefined
             ? parseStrictIntFlag(expectVersionRaw, "--expect-version", 0)
@@ -3845,7 +3826,7 @@ async function performCli(
 
         try {
           const updated = await client.sessions.noteSet(sessionId, {
-            note: isClear ? null : noteText!,
+            note: noteText,
             expectedNoteVersion,
           });
           emit(
@@ -3898,7 +3879,7 @@ async function performCli(
           const endpoint = await client.resolveEndpoint();
           effectiveWebUrl = `http://127.0.0.1:${endpoint.port}${viewed.browserHostPath}`;
         }
-        if (!parsed.options["no-open"] && effectiveWebUrl) {
+        if (!parsed.options["no-browser"] && effectiveWebUrl) {
           try {
             const { openBrowserSessionUrl } = await import("./daemon.js");
             openBrowserSessionUrl(effectiveWebUrl, env);
@@ -4182,7 +4163,7 @@ async function performCli(
             effectiveWebUrl = `http://127.0.0.1:${endpoint.port}${opened.browserHostPath}`;
           }
           await openBrowserIfNeeded(
-            !parsed.options["no-open"],
+            !parsed.options["no-browser"],
             effectiveWebUrl,
           );
 
@@ -4241,7 +4222,7 @@ async function performCli(
 
         // exec
         const appArgv = parsed.positional.slice(1);
-        const execNoOpen = Boolean(parsed.options["no-open"]);
+        const execNoBrowser = Boolean(parsed.options["no-browser"]);
         const launched = await client.sessions.exec({
           app: resolvedFirst,
           ...(appArgv.length ? { argv: appArgv } : {}),
@@ -4257,7 +4238,7 @@ async function performCli(
           const endpoint = await client.resolveEndpoint();
           effectiveWebUrl = `http://127.0.0.1:${endpoint.port}${launched.browserHostPath}`;
         }
-        await openBrowserIfNeeded(!execNoOpen, effectiveWebUrl);
+        await openBrowserIfNeeded(!execNoBrowser, effectiveWebUrl);
 
         const basePayload = {
           sessionId: launched.session.sessionId,

@@ -794,14 +794,14 @@ describe(
       await runMemberCli(["doctor"]);
       const ownerMembers = await runMemberCli(
         [
-          "--json",
           "swarm",
           "member",
           "list",
-          "--url",
+          "--hub-url",
           hub.url,
-          "--owner",
+          "--owner-key",
           initialized.owner,
+          "--json",
         ],
         ownerEnv,
       );
@@ -843,26 +843,26 @@ describe(
 
       // 3. CLI swarm connect / use / list / status / members through Daemon.
       const connectCli = await runMemberCli([
-        "--json",
         "swarm",
         "connect",
         hub.url,
-        "--owner",
+        "--owner-key",
         initialized.owner,
         "--alias",
         "work",
+        "--json",
       ]);
       expect(connectCli.code, connectCli.err).toBe(0);
 
-      const useCli = await runMemberCli(["--json", "swarm", "use", "work"]);
+      const useCli = await runMemberCli(["swarm", "use", "work", "--json"]);
       expect(useCli.code, useCli.err).toBe(0);
       expect(await getDefaultHubSwarmAlias(memberState)).toBeNull();
 
-      const listCli = await runMemberCli(["--json", "swarm", "list"]);
+      const listCli = await runMemberCli(["swarm", "list", "--json"]);
       expect(listCli.code, listCli.err).toBe(0);
       expect(listCli.out).toContain(hub.url);
 
-      const statusCli = await runMemberCli(["--json", "swarm", "status"]);
+      const statusCli = await runMemberCli(["swarm", "status", "--json"]);
       expect(statusCli.code, statusCli.err).toBe(0);
       expect(JSON.parse(statusCli.out)).toMatchObject({
         mode: "hub",
@@ -870,10 +870,10 @@ describe(
       });
 
       const membersCli = await runMemberCli([
-        "--json",
         "swarm",
         "member",
         "list",
+        "--json",
       ]);
       expect(membersCli.code, membersCli.err).toBe(0);
       expect(JSON.parse(membersCli.out)).toMatchObject({ mode: "hub" });
@@ -883,16 +883,16 @@ describe(
       await writeFile(sampleFile, "Hello via CLI->Daemon->Hub!", "utf8");
 
       const setCli = await runMemberCli([
-        "--json",
         "fs",
         "set",
         "notes/hello",
         "--source",
         sampleFile,
+        "--json",
       ]);
       expect(setCli.code, setCli.err).toBe(0);
 
-      const lsCli = await runMemberCli(["--json", "fs", "ls", "notes"]);
+      const lsCli = await runMemberCli(["fs", "ls", "notes", "--json"]);
       expect(lsCli.code, lsCli.err).toBe(0);
       expect(
         (
@@ -901,10 +901,10 @@ describe(
       ).toEqual(["hello"]);
 
       const statCli = await runMemberCli([
-        "--json",
         "fs",
         "stat",
         "notes/hello",
+        "--json",
       ]);
       expect(statCli.code, statCli.err).toBe(0);
 
@@ -912,7 +912,7 @@ describe(
       expect(catCli.code, catCli.err).toBe(0);
       expect(catCli.bytes.toString("utf8")).toBe("Hello via CLI->Daemon->Hub!");
 
-      const rmCli = await runMemberCli(["--json", "fs", "rm", "notes/hello"]);
+      const rmCli = await runMemberCli(["fs", "rm", "notes/hello", "--json"]);
       expect(rmCli.code, rmCli.err).toBe(0);
     }, 30_000);
 
@@ -2365,9 +2365,9 @@ describe(
           memberId.publicKey,
           "--permissions",
           "read",
-          "--url",
+          "--hub-url",
           hub.url,
-          "--owner",
+          "--owner-key",
           initialized.owner,
           "--json",
         ],
@@ -2384,16 +2384,16 @@ describe(
           memberId.publicKey,
           "--permissions",
           "read,write",
-          "--url",
+          "--hub-url",
           hub.url,
-          "--owner",
+          "--owner-key",
           initialized.owner,
         ],
         memberEnv,
       );
       expect(denied.code).not.toBe(0);
 
-      // 3. Unavailable Hub mutation via hub-cli (direct --url pointing to closed port)
+      // 3. Unavailable Hub mutation via hub-cli (direct --hub-url pointing to closed port)
       const dead = await runWithEnv(
         [
           "swarm",
@@ -2402,18 +2402,18 @@ describe(
           memberId.publicKey,
           "--permissions",
           "read",
-          "--url",
+          "--hub-url",
           "http://127.0.0.1:1",
-          "--owner",
+          "--owner-key",
           initialized.owner,
         ],
         ownerEnv,
       );
       expect(dead.code).not.toBe(0);
 
-      // 4. Invalid --url without --owner and --url combined with --swarm
+      // 4. Invalid --hub-url without --owner-key and --hub-url combined with --swarm
       const missingOwner = await runWithEnv(
-        ["swarm", "member", "list", "--url", hub.url],
+        ["swarm", "member", "list", "--hub-url", hub.url],
         ownerEnv,
       );
       expect(missingOwner.code).toBe(2);
@@ -2422,9 +2422,9 @@ describe(
           "swarm",
           "member",
           "list",
-          "--url",
+          "--hub-url",
           hub.url,
-          "--owner",
+          "--owner-key",
           initialized.owner,
           "--swarm",
           "team",

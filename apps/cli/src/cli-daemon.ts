@@ -74,10 +74,7 @@ export async function openCliClient(
     process.env.IPAB_DAEMON_AUTOSTART !== "1";
 
   if (useEphemeral) {
-    const effectiveEnv =
-      flags.storeGateway !== undefined
-        ? { ...env, IPAB_STORE_GATEWAY: flags.storeGateway }
-        : env;
+    const effectiveEnv = env;
     if (options.lightweight) {
       const [
         { existsSync },

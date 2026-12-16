@@ -346,7 +346,7 @@ describe(
         (
           await cli(
             stateDir,
-            ["--swarm", "team", "app", "set", "md-editor", editorCar.cid],
+            ["app", "set", "md-editor", editorCar.cid, "--swarm", "team"],
             { env },
           )
         ).code,

@@ -7,26 +7,30 @@
 ## 四层 OS 命令总览与全局选项规则
 
 IPAB CLI 将所有能力收敛为
-**4 大层级、15 个顶层入口**（所有命令组均为单数名词，所有删除动词统一为 `rm`）：
+**4 大层级、16 个顶层入口**（所有命令组均为单数名词，所有删除动词统一为 `rm`）：
 
-| 层级                                           | 顶层入口                                                                                          | 叶子命令                                                                                                                                                                                                                                                                               |
-| :--------------------------------------------- | :------------------------------------------------------------------------------------------------ | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **L1 共享文件系统**                            | `fs`                                                                                              | `ls`、`stat`、`cat`、`get`、`search`、`set`、`publish`、`rm`                                                                                                                                                                                                                           |
-| **L2 进程与会话**                              | `open`、`exec`、`session`、`mcp`                                                                  | `session list\|show\|note\|view\|call\|close\|kill\|rm`                                                                                                                                                                                                                                |
-| **L3 共享域**                                  | `swarm`                                                                                           | `list`、`use`、`join`、`connect`、`rm`、`status`、`sync`、`member list\|set\|rm`、`request list\|approve\|reject`、`authority update`                                                                                                                                                  |
-| **L4 应用、绑定、模板、Skill、打包与本机运维** | `app`、`binding`、`template`、`skill`、`bundle`、`store`、`profile`、`config`、`doctor`、`daemon` | `app list\|inspect\|set\|rm`、`binding list\|inspect\|resolve\|set\|rm`、`template list\|show\|set\|rm\|render`、`skill list\|show\|set\|rm\|sync`、`bundle build\|assemble\|inspect\|import`、`store usage\|gc`、`config get\|set\|reset`、`daemon start\|stop\|restart\|run\|status` |
+| 层级                                           | 顶层入口                                                                                          | 叶子命令                                                                                                                                                                                                                                                                                                           |
+| :--------------------------------------------- | :------------------------------------------------------------------------------------------------ | :----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **L1 共享文件系统**                            | `fs`                                                                                              | `ls`、`stat`、`cat`、`get`、`search`、`set`、`publish`、`rm`                                                                                                                                                                                                                                                       |
+| **L2 进程与会话**                              | `open`、`exec`、`session`、`mcp`                                                                  | `session list\|show\|note get\|set\|clear\|history\|view\|call\|close\|kill\|rm`                                                                                                                                                                                                                                   |
+| **L3 共享域**                                  | `swarm`                                                                                           | `list`、`use`、`join`、`connect`、`rm`、`status`、`sync`、`member list\|set\|rm`、`request list\|approve\|reject`、`authority update`                                                                                                                                                                              |
+| **L4 应用、绑定、模板、Skill、打包与本机运维** | `app`、`binding`、`template`、`skill`、`bundle`、`store`、`profile`、`config`、`doctor`、`daemon` | `app list\|inspect\|set\|rm`、`binding list\|inspect\|resolve\|set\|rm`、`template list\|show\|publish\|rm\|render`、`skill list\|resolve\|set\|rm\|sync`、`bundle build\|assemble\|inspect\|import`、`store usage\|gc`、`profile show\|set`、`config get\|set\|reset`、`daemon start\|stop\|restart\|run\|status` |
 
-### 全局选项与参数位置规则
+### 顶层选项与命令级选项规则
 
-全局选项包括
-`--swarm URL_OR_ALIAS`、`--json`、`--state-dir PATH`、`--store-gateway URL`、`-h/--help`、`--version`：
+顶层全局选项仅包括 `-h/--help`、`--version`、`--state-dir PATH`（`--state-dir`
+也支持放在子命令之后，`exec` 须放在 `APP` 之前）。`--swarm URL_OR_ALIAS` 与
+`--json` 为命令级选项，放在子命令之后（例如 `ipab fs ls --swarm work --json`）。
+只读上游 Gateway 通过 `ipab config set store.gateway <URL>` 或环境变量
+`IPAB_STORE_GATEWAY` 配置（不再提供 `--store-gateway` CLI 选项）：
 
-- **前后置自由**：除 `exec`
-  外，所有命令均支持将全局选项放在命令之前、命令之后或混合放置。
+- **命令级选项位置**：`--swarm` 与 `--json` 必须放在子命令之后，不再放在顶层
+  `ipab` 紧后。
 - **`exec` 例外**：`ipab exec` 在遇到第一个位置参数 `APP`
   后立即停止解析 IPAB 选项，并将后续全部参数（包括
-  `--json`、`--swarm`、`--help`）原样透传给 App；IPAB 自身选项必须放在 `APP`
-  之前。
+  `--json`、`--swarm`、`--help`）原样透传给 App；IPAB 自身选项（如
+  `--no-browser`、`--swarm`、`--json`、`--state-dir`）必须放在 `exec` 之后、
+  `APP` 之前（例如 `ipab exec --no-browser --swarm work --json APP ...`）。
 - **多域 `--swarm`**：仅 `binding set` 与 `binding rm` 允许重复传入多个
   `--swarm`；其他单域命令重复传入会返回退出码 `2`。
 - **URI 与 `--swarm` 冲突**：当 `ipab://<swarm>/<path>` 的 Swarm 与显式
@@ -70,8 +74,8 @@ ipab doctor --fix --yes
 - **客户端与 Owner 远程管理（`@ipab/cli`）**：
   - `ipab swarm list` / `ipab swarm use URL_OR_ALIAS` /
     `ipab swarm rm URL_OR_ALIAS`
-  - `ipab swarm join HUB_URL --owner PUBKEY [--swarm-id ID] [--name NAME] [--note TEXT] [--code CODE] [--alias ALIAS]`
-  - `ipab swarm connect HUB_URL --owner PUBKEY [--swarm-id ID] [--alias ALIAS]`
+  - `ipab swarm join HUB_URL --owner-key PUBKEY [--swarm-id ID] [--name NAME] [--note TEXT] [--join-code CODE] [--alias ALIAS]`
+  - `ipab swarm connect HUB_URL --owner-key PUBKEY [--swarm-id ID] [--alias ALIAS]`
   - `ipab swarm status [--refresh | --no-refresh]`（展示 HEAD、身份与 Meta 摘要）
   - `ipab swarm sync`（显式拉取并验证最新 Swarm HEAD）
   - `ipab swarm member list|set|rm`（Owner 管理成员权限）
@@ -80,13 +84,14 @@ ipab doctor --fix --yes
 
 Hub 管理子命令（`swarm member`、`swarm request`、`swarm authority`）支持通过
 `--swarm <ALIAS_OR_URL>`（或默认 Swarm）定位，或直连模式同时传入
-`--url <HUB_URL> --owner <PUBKEY>`（与 `--swarm`
+`--hub-url <HUB_URL> --owner-key <PUBKEY>`（与 `--swarm`
 互斥）。完整部署与 HTTPS 接入方案见 [自托管 Hub 指南](self-hosted-hub.md)。
 
-个人账号资料与单域成员资料统一由 `ipab profile` 管理：不传 `--swarm`
-时读写账号级默认资料，传入 `--swarm <hub-alias>` 时读写该 Hub
-Swarm 的成员资料（单机 `local` 直接使用账号资料，不支持
-`--swarm local profile`）。
+个人账号资料与单域成员资料统一由 `ipab profile show [--swarm SWARM]` 与
+`ipab profile set [--name NAME] [--description TEXT] [--swarm SWARM]`
+管理：不传 `--swarm` 时读写账号级默认资料，传入 `--swarm <hub-alias>` 时读写该
+Hub Swarm 的成员资料（单机 `local` 直接使用账号资料，不支持
+`ipab profile show --swarm local` / `ipab profile set --swarm local`）。
 
 ### 共享文件系统与发布（`ipab fs`）
 
@@ -98,7 +103,7 @@ ipab fs ls [TARGET] [--all] [--recursive] [--refresh | --no-refresh]
 ipab fs stat TARGET [--refresh | --no-refresh]
 ipab fs cat TARGET [--offset N] [--bytes N] [--raw] [--refresh | --no-refresh]
 ipab fs get TARGET [-o DIRECTORY] [--raw] [--refresh | --no-refresh]
-ipab fs search QUERY [--all | --current] [--prefix PATH] [--kind all|bundle|dir|file] [--schema CID] [--limit N] [--offset N] [--refresh | --no-refresh]
+ipab fs search QUERY [--all-swarms | --current] [--prefix PATH] [--kind all|bundle|dir|file] [--schema CID] [--limit N] [--offset N] [--refresh | --no-refresh]
 ipab fs set PATH (CID | --source SOURCE) [--expect OLD_CID | --replace]
 ipab fs publish NAME SOURCE [--expect OLD_TARGET_CID]
 ipab fs rm PATH [--expect OLD_CID]
@@ -115,8 +120,9 @@ ipab fs rm PATH [--expect OLD_CID]
   时创建独立临时目录并在 stdout 输出绝对路径；`--json` 返回
   `{ cid, targetCid, directory }`（迭代时保留 `targetCid` 作为 `--expect`
   基线）。
-- **`fs search`**：按关键字检索当前 Swarm（`--all` 检索所有已登记 Swarm，不能与
-  `--swarm` 或 `--current` 同用），支持 `--prefix`、`--kind`、`--schema`（含
+- **`fs search`**：按关键字检索当前 Swarm（`--all-swarms` 检索所有已登记
+  Swarm，不能与 `--swarm` 或 `--current` 同用），支持
+  `--prefix`、`--kind`、`--schema`（含
   `builtin://schema/<name>`）、`--limit`（1..100）、`--offset` 及 `--refresh` /
   `--no-refresh`。
 - **`fs set`**：直接绑定原始 CID 或本地 `--source`
@@ -147,9 +153,9 @@ ipab binding set <schema-cid> md-editor --swarm work --replace
 ipab binding set <schema-cid> <app-cid> --swarm work --swarm team
 ipab binding rm <schema-cid> --swarm work
 
-ipab open ipab://work/notes/hello [--app APP] [--new] [--wait] [--open | --no-open] [--log] [--raw]
-ipab exec [--wait] [--open | --no-open] [--log] builtin://console
-ipab exec --no-open --wait ./dist/app.car --help
+ipab open ipab://work/notes/hello [--app APP] [--new] [--wait] [--browser | --no-browser] [--log] [--raw]
+ipab exec [--wait] [--browser | --no-browser] [--log] builtin://console
+ipab exec --no-browser --wait ./dist/app.car --help
 ```
 
 - `app` 管理 Swarm 的 `ipab/apps/<name>` 应用目录（直连经校验的 `node-app.v1`
@@ -168,8 +174,8 @@ ipab exec --no-open --wait ./dist/app.car --help
   `title` 与 `description`，以便目录聚合器用于人机展示与 `-q`/`--query`
   检索；存量无标题 Schema 保持完全兼容，无需迁移。
 - `open` 与 `exec` 默认由 Daemon 托管后台 Session 并在浏览器打开 UI（默认
-  `--open`，传 `--no-open` 抑制弹浏览器，传 `--wait` 等待退出，传 `--log`
-  记录 stdout/stderr 日志）。`open`
+  `--browser`，传 `--no-browser` 抑制弹浏览器，传 `--wait` 等待退出，传
+  `--log` 记录 stdout/stderr 日志）。`open`
   接受 Swarm 路径、URI、CID 或本地 Bundle 目录/`.car` 快照。`exec` 在 `APP`
   之后的所有参数原样透传给 App。
 
@@ -178,13 +184,14 @@ ipab exec --no-open --wait ./dist/app.car --help
 ```sh
 ipab template list --no-refresh --swarm work
 ipab template show node --refresh --swarm work --json
-ipab template set team/node ./template.car --expect OLD_TARGET_CID --swarm work
+ipab template publish team/node ./template.car --expect OLD_TARGET_CID --swarm work
 ipab template rm team/node --expect OLD_TARGET_CID --swarm work
-ipab template render node hello [--description TEXT] [--param KEY=VALUE]...
+ipab template render node hello [-o|--output DIR] [--description TEXT] [--param KEY=VALUE]...
 ```
 
 `template` 通过所选 Swarm 根配置的 `templatePath`
-解析与维护模板。`template render TEMPLATE NAME [DIR]` 省略 `DIR` 时输出到
+解析与维护模板。`template render TEMPLATE NAME [-o|--output DIR]` 省略
+`-o`/`--output` 时输出到
 `./NAME`（须为新目录或空目录），校验参数与默认值并仅渲染
 `project/`，不执行 hooks 或安装依赖。
 
@@ -213,7 +220,7 @@ block，不解析 Bundle、不执行内容或建立 pin。默认和最大返回�
 字节；调用者可指定更小的正整数上限，超限或取消明确失败。Swarm Explorer
 用它校验公开 HEAD 引用的 publication，再通过 `inspectBundle` 读取 State。
 
-`template render TEMPLATE NAME [DIR]` 通过通用 Template
+`template render TEMPLATE NAME [-o|--output DIR]` 通过通用 Template
 Bundle 创建任意项目或内容，必须显式选择模板；
 项目 `pnpm run build` 负责编译和打包；通用 `ipab bundle assemble` 本身不编译。
 使用已安装的 `ipab`：
@@ -232,11 +239,11 @@ pnpm run build --no-import
 ipab bundle import .\dist\app.car
 ```
 
-`template render node NAME [DIR]` 创建普通 private TypeScript npm
+`template render node NAME [-o|--output DIR]` 创建普通 private TypeScript npm
 package；所有 Template
 Bundle 均使用自身声明的参数规则，不再有内置模板专用的 npm 包名校验。
 生成需要安装的 Node／Web App 项目时，应自行选择合法 npm 包名。
-省略 DIR 时创建 NAME 目录。目标必须不存在或为空，没有覆盖
+省略 `-o`/`--output` 时创建 NAME 目录。目标必须不存在或为空，没有覆盖
 源码的 force 选项。默认 Node 模板生成 `package.json`、严格
 `tsconfig.json`、`src/main.ts`、
 `ipab.yaml`、`pnpm-workspace.yaml`、源码 manifest `.bundle.yaml`、纯类型
@@ -253,7 +260,7 @@ Bundle 均使用自身声明的参数规则，不再有内置模板专用的 npm
 
 ### 模板与扩展
 
-`template render TEMPLATE NAME [DIR] [--description TEXT] [--param KEY=VALUE]...`
+`template render TEMPLATE NAME [-o|--output DIR] [--description TEXT] [--param KEY=VALUE]...`
 选择数据模板，
 不选择或执行 App：
 
@@ -315,7 +322,7 @@ parameters:
     default: false
 ```
 
-`name` 必须是 required string，由 `templates render TEMPLATE NAME`
+`name` 必须是 required string，由 `template render TEMPLATE NAME`
 的 NAME 提供且不能用 `--param name=...`
 覆盖；`description` 必须声明 string 和空字符串默认值。可额外声明最多 64 个参数，
 类型仅 `string`／`number`／`boolean`／`json`，允许 `required` 和 `default`；
@@ -462,11 +469,11 @@ npm run build -- --no-import
 ipab bundle import .\dist\app.car
 ipab exec <返回的App CID>
 # 只打印 URL，不自动打开浏览器：
-ipab exec --no-open <返回的App CID>
+ipab exec --no-browser <返回的App CID>
 ```
 
 运行后默认用系统浏览器打开本机 URL，也始终向 stderr 报告该 URL。
-`--no-open` 关闭框架的自动打开行为，适用于 SSH／无桌面环境；
+`--no-browser` 关闭框架的自动打开行为，适用于 SSH／无桌面环境；
 打开失败明确报告并保留服务，可手动访问 URL。
 前端 Vite 产物与 Node 后端在同一 App Bundle，
 运行不需要 Vite dev server 或 node_modules。前端与后端分开构建、通过框架通信；
@@ -717,7 +724,7 @@ format 仅作 annotation；支持文档内指针／anchor 与嵌套 $id，不加
 ipab bundle build .\examples\note-type\.bundle-type.yaml --schema-only --no-import
 Copy-Item -Recurse .\examples\note-type .\my-note
 ipab bundle build .\my-note --no-import
-ipab --json bundle inspect .\my-note\dist\bundle.car
+ipab bundle inspect .\my-note\dist\bundle.car --json
 ```
 
 - `bundle build SOURCE` 校验实际入口，产出默认 `dist/bundle.car`；
@@ -729,7 +736,7 @@ ipab --json bundle inspect .\my-note\dist\bundle.car
   JSON `validation` 为入口 `{status, contentType}`；`--schema-only` 为 null，
   不把类型定义有效误报为入口数据已验证。
 - `bundle init` 与根 `init` 已移除。使用
-  `ipab template render TEMPLATE NAME [DIR]`
+  `ipab template render TEMPLATE NAME [-o|--output DIR]`
   和通用 Template Bundle 创建内容，或手工编写完整定义与实际入口；
   类型 CID／类型 CAR 不是模板，不会自动生成数据。
 - `bundle inspect SOURCE` 接受目录、定义文件、`.car` 或 CID；
@@ -789,10 +796,11 @@ Swarm 在 `skillPath`（默认 `ipab/skills`）下分为
 - `skill list` 同时展示 Global Skills（共享 Name、准确 payload CID、frontmatter
   安装名和本机状态）与 Type Skills（`TYPE CID` → `SKILL NAME` / `SKILL CID`）；
   `--json` 返回结构化信息（含 `typeSkills` 与 `description`）。
-- `skill show SCHEMA_OR_CONTENT` 按类型 CID、内容 Bundle CID、Swarm URI 或本地
+- `skill resolve SCHEMA_OR_CONTENT` 按类型 CID、内容 Bundle CID、Swarm
+  URI 或本地
   `.car`/目录查询关联的 Type Skill；未关联退出码 `1`（`SKILL_NOT_FOUND`）。
-- `skill set SKILL [--global] [--type SCHEMA]... [--replace]` 与
-  `skill rm [NAME] [--type SCHEMA]...` 在单次 HEAD
+- `skill set SKILL [--global] [--schema SCHEMA]... [--replace]` 与
+  `skill rm [NAME] [--schema SCHEMA]...` 在单次 HEAD
   CAS 中原子写入/移除全局与类型 Skill 关联（不触发 `skills@1.9.1` 门禁）。
 - `skill sync [NAMES...]` 仅扫描 `<skillPath>/global/*`：无 Name 同步所有发现的
   Global Skills；指定 `ipab code-review` 等 frontmatter 安装名或完整共享 Name
@@ -859,7 +867,7 @@ Skill 的发现、渐进加载和执行仍由 Agent 适配层负责。
 
 ```powershell
 ipab bundle build .\examples\agent-skill --no-import
-ipab --json bundle inspect .\examples\agent-skill\dist\bundle.car
+ipab bundle inspect .\examples\agent-skill\dist\bundle.car --json
 ipab bundle build .\examples\agent-skill\.bundle-type.yaml --schema-only --no-import
 ```
 
@@ -892,8 +900,8 @@ ipab daemon run      # 前台运行（不支持 --json）
 
 读写及保留使用本地 `@ipab/ipfs-store`；Content Bundle 校验使用本地
 `@ipab/bundle`。
-`store.gateway` 为可选只读 HTTP(S) Gateway URL（`--store-gateway` /
-`IPAB_STORE_GATEWAY` / 用户配置），仅用于本地缺块时校验拉取。
+`store.gateway` 为可选只读 HTTP(S) Gateway URL（`IPAB_STORE_GATEWAY` / 用户配置
+`ipab config set store.gateway <URL>`），仅用于本地缺块时校验拉取。
 
 | 配置键               | 默认      | 值域／环境变量                                              |
 | -------------------- | --------- | ----------------------------------------------------------- |
@@ -925,9 +933,11 @@ Daemon HTTP、MCP、系统控制台与浏览器链接全程共享同一 UUID。�
 ```sh
 ipab session list [--all] [--status STATUS] [--app APP] [--since RFC3339] [--until RFC3339] [--limit N] [--before ID]
 ipab session show SESSION_ID
-ipab session note SESSION_ID [NOTE_TEXT] [--clear] [--expect-version N]
-ipab session note SESSION_ID --history [--limit N] [--order asc|desc] [--before-seq SEQ | --after-seq SEQ]
-ipab session view SESSION_ID [--view-uri URI] [--open | --no-open]
+ipab session note get SESSION_ID
+ipab session note set SESSION_ID NOTE_TEXT [--expect-version N]
+ipab session note clear SESSION_ID [--expect-version N]
+ipab session note history SESSION_ID [--limit N] [--order asc|desc] [--before-seq SEQ | --after-seq SEQ]
+ipab session view SESSION_ID [--view-uri URI] [--browser | --no-browser]
 ipab session call SESSION_ID TOOL [--args JSON | --args-file PATH]
 ipab session close SESSION_ID [--save | --discard] [--publish TARGET]
 ipab session kill SESSION_ID
@@ -943,17 +953,17 @@ ipab session rm (SESSION_ID... | FILTERS) [--delete-output] [--yes]
   `note`、`noteUpdatedAt` 与 `noteVersion`（与 `status`、`endedAt`
   及运行产物清晰区分）。
 - `session note` 读取、更新、清空或查看会话便签的只追加变更历史：
-  - 不传 `NOTE_TEXT` / `--clear` / `--history`
-    时读取当前便签、更新时间与版本号；
-  - 传入 `NOTE_TEXT` 更新便签，或传 `--clear` 清空（置为 `null`）；支持
-    `--expect-version N`
+  - `session note get SESSION_ID` 读取当前便签、更新时间与版本号；
+  - `session note set SESSION_ID NOTE_TEXT [--expect-version N]` 更新便签，或
+    `session note clear SESSION_ID [--expect-version N]` 清空（置为
+    `null`）；支持 `--expect-version N`
     显式乐观锁（未传时 CLI 先读取当前版本再提交 CAS，防并发静默覆盖）；
-  - 传入 `--history` 查看按确定序号 `seq` 排序的变更事件（支持
+  - `session note history SESSION_ID` 查看按确定序号 `seq` 排序的变更事件（支持
     `--limit N` 1..200 默认 50、`--order asc|desc` 默认
     `desc`、`--before-seq SEQ`
     与 `--after-seq SEQ` 游标分页）。
-- `session view` 打开或获取活跃会话的浏览器 UI URL（默认 `--open`，传
-  `--no-open` 仅输出 URL）。
+- `session view` 打开或获取活跃会话的浏览器 UI URL（默认 `--browser`，传
+  `--no-browser` 仅输出 URL）。
 - `session call` 调用活跃会话暴露的领域工具（工具返回 `isError: true` 时退出码
   `1`）。
 - `session close` 优雅关闭会话（可编辑会话显式指定 `--save`、`--discard` 或

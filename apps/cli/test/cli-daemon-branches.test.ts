@@ -446,8 +446,9 @@ describe("openCliClient", { tags: ["unit"] }, () => {
       {
         ...process.env,
         IPAB_DAEMON_AUTOSTART: "0",
+        IPAB_STORE_GATEWAY: "https://gw.example.com",
       },
-      { json: false, stateDir, storeGateway: "https://gw.example.com" },
+      { json: false, stateDir },
       () => {},
       { lightweight: true },
     );

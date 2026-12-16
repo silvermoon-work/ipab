@@ -8,8 +8,9 @@ import {
   vi,
 } from "vitest";
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
-import { lstat, mkdir, readFile, writeFile } from "node:fs/promises";
+import { lstat, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import * as dagPb from "@ipld/dag-pb";
 import { encodeSchema, type BundleType } from "@ipab/bundle";
 import {
   encodeBundleCar,
@@ -237,7 +238,7 @@ describe("built-in local Swarm", { tags: ["mock"] }, () => {
       });
 
       // 1. swarm list shows local as default without triggering lazy initialization
-      const listedJson = await cli(work.stateDir, ["--json", "swarm", "list"], {
+      const listedJson = await cli(work.stateDir, ["swarm", "list", "--json"], {
         env,
       });
       expect(listedJson.code, listedJson.err).toBe(0);
@@ -262,7 +263,7 @@ describe("built-in local Swarm", { tags: ["mock"] }, () => {
       // 2. template list triggers lazy seed and lists all 4 bundled templates
       const templatesRes = await cli(
         work.stateDir,
-        ["--json", "template", "list"],
+        ["template", "list", "--json"],
         { env },
       );
       expect(templatesRes.code, templatesRes.err).toBe(0);
@@ -279,7 +280,7 @@ describe("built-in local Swarm", { tags: ["mock"] }, () => {
       stateAfterInit.close();
 
       // 3. skill list lists the bundled ipab skill
-      const skills = await cli(work.stateDir, ["--json", "skill", "list"], {
+      const skills = await cli(work.stateDir, ["skill", "list", "--json"], {
         env,
       });
       expect(skills.code, skills.err).toBe(0);
@@ -305,7 +306,7 @@ describe("built-in local Swarm", { tags: ["mock"] }, () => {
 
       const published = await cli(
         work.stateDir,
-        ["--json", "fs", "publish", "notes/hello", note.root],
+        ["fs", "publish", "notes/hello", note.root, "--json"],
         { env },
       );
       expect(published.code, published.err).toBe(0);
@@ -314,7 +315,7 @@ describe("built-in local Swarm", { tags: ["mock"] }, () => {
       const getDir = join(work.root, "out-get");
       const fetched = await cli(
         work.stateDir,
-        ["--json", "fs", "get", "ipab:///notes/hello", "--output", getDir],
+        ["fs", "get", "ipab:///notes/hello", "--output", getDir, "--json"],
         { env },
       );
       expect(fetched.code, fetched.err).toBe(0);
@@ -327,7 +328,7 @@ describe("built-in local Swarm", { tags: ["mock"] }, () => {
       // 5. pin command was removed (exit 2)
       const pinned = await cli(
         work.stateDir,
-        ["--json", "pin", "ipab://local/notes/hello"],
+        ["pin", "ipab://local/notes/hello", "--json"],
         { env },
       );
       expect(pinned.code).toBe(2);
@@ -335,13 +336,13 @@ describe("built-in local Swarm", { tags: ["mock"] }, () => {
       const republished = await cli(
         work.stateDir,
         [
-          "--json",
           "fs",
           "publish",
           "notes/hello",
           noteV2.root,
           "--expect",
           artifactCid,
+          "--json",
         ],
         { env },
       );
@@ -350,10 +351,10 @@ describe("built-in local Swarm", { tags: ["mock"] }, () => {
         .cid;
       expect(artifactCidV2).not.toBe(artifactCid);
 
-      // 6. fs search and fs search --all both hit local Swarm content
+      // 6. fs search and fs search --all-swarms both hit local Swarm content
       for (const args of [
-        ["--json", "fs", "search", "notes/hello"],
-        ["--json", "fs", "search", "notes/hello", "--all"],
+        ["fs", "search", "notes/hello", "--json"],
+        ["fs", "search", "notes/hello", "--all-swarms", "--json"],
       ]) {
         const searched = await cli(work.stateDir, args, { env });
         expect(searched.code, searched.err).toBe(0);
@@ -384,12 +385,12 @@ describe("built-in local Swarm", { tags: ["mock"] }, () => {
 
       const regSet = await cli(
         work.stateDir,
-        ["--json", "binding", "set", noteV2.schema, echoApp],
+        ["binding", "set", noteV2.schema, echoApp, "--json"],
         { env },
       );
       expect(regSet.code, regSet.err).toBe(0);
 
-      const regList = await cli(work.stateDir, ["--json", "binding", "list"], {
+      const regList = await cli(work.stateDir, ["binding", "list", "--json"], {
         env,
       });
       expect(regList.code, regList.err).toBe(0);
@@ -403,7 +404,7 @@ describe("built-in local Swarm", { tags: ["mock"] }, () => {
       });
 
       // 8. swarm status and swarm members work purely locally
-      const status = await cli(work.stateDir, ["--json", "swarm", "status"], {
+      const status = await cli(work.stateDir, ["swarm", "status", "--json"], {
         env,
       });
       expect(status.code, status.err).toBe(0);
@@ -425,7 +426,7 @@ describe("built-in local Swarm", { tags: ["mock"] }, () => {
 
       const members = await cli(
         work.stateDir,
-        ["--json", "swarm", "member", "list"],
+        ["swarm", "member", "list", "--json"],
         { env },
       );
       expect(members.code, members.err).toBe(0);
@@ -620,7 +621,7 @@ describe("built-in local Swarm", { tags: ["mock"] }, () => {
     });
     expect(backToLocal.code, backToLocal.err).toBe(0);
 
-    const status = await cli(work.stateDir, ["--json", "swarm", "status"], {
+    const status = await cli(work.stateDir, ["swarm", "status", "--json"], {
       env,
     });
     expect(status.code, status.err).toBe(0);
@@ -740,7 +741,7 @@ describe(
 
         const templates = await cli(
           work.stateDir,
-          ["--json", "template", "list"],
+          ["template", "list", "--json"],
           { env },
         );
         expect(templates.code, templates.err).toBe(0);
@@ -751,7 +752,7 @@ describe(
           [...seedTemplateNames].sort(),
         );
 
-        const skills = await cli(work.stateDir, ["--json", "skill", "list"], {
+        const skills = await cli(work.stateDir, ["skill", "list", "--json"], {
           env,
         });
         expect(skills.code, skills.err).toBe(0);
@@ -768,7 +769,7 @@ describe(
         });
         const published = await cli(
           work.stateDir,
-          ["--json", "fs", "publish", "notes/hello", note.root],
+          ["fs", "publish", "notes/hello", note.root, "--json"],
           { env },
         );
         expect(published.code, published.err).toBe(0);
@@ -786,7 +787,7 @@ describe(
 
         const regSet = await cli(
           work.stateDir,
-          ["--json", "binding", "set", note.schema, echoApp],
+          ["binding", "set", note.schema, echoApp, "--json"],
           { env },
         );
         expect(regSet.code, regSet.err).toBe(0);
@@ -813,7 +814,7 @@ describe(
       });
       const seededSkills = await cli(
         work.stateDir,
-        ["--json", "skill", "list"],
+        ["skill", "list", "--json"],
         { env },
       );
       expect(seededSkills.code, seededSkills.err).toBe(0);
@@ -826,19 +827,19 @@ describe(
       // Add a second global entry, one type entry, and one legacy flat entry under ipab/skills/
       const setSecondGlobal = await cli(
         work.stateDir,
-        ["--json", "fs", "set", "ipab/skills/global/second", seedCid],
+        ["fs", "set", "ipab/skills/global/second", seedCid, "--json"],
         { env },
       );
       expect(setSecondGlobal.code, setSecondGlobal.err).toBe(0);
       const setType = await cli(
         work.stateDir,
-        ["--json", "skill", "set", seedCid, "--type", note.schema],
+        ["skill", "set", seedCid, "--schema", note.schema, "--json"],
         { env },
       );
       expect(setType.code, setType.err).toBe(0);
       const setLegacy = await cli(
         work.stateDir,
-        ["--json", "fs", "set", "ipab/skills/legacy-flat", seedCid],
+        ["fs", "set", "ipab/skills/legacy-flat", seedCid, "--json"],
         { env },
       );
       expect(setLegacy.code, setLegacy.err).toBe(0);
@@ -849,7 +850,7 @@ describe(
 
       const jsonStatus = await cli(
         work.stateDir,
-        ["--json", "swarm", "status"],
+        ["swarm", "status", "--json"],
         { env },
       );
       expect(jsonStatus.code, jsonStatus.err).toBe(0);
@@ -862,5 +863,257 @@ describe(
         },
       });
     });
+
+    it("isolates local-swarm retention owners across distinct stateDirs sharing one IpfsStore", async () => {
+      const stateDirA = join(work.root, "shared-store-state-a");
+      const stateDirB = join(work.root, "shared-store-state-b");
+
+      const stateA = new State(stateDirA, [], env);
+      const stateB = new State(stateDirB, [], env);
+      try {
+        const ctxA: SwarmContext = {
+          store: work.store,
+          env,
+          stateDir: stateDirA,
+          state: stateA,
+          fetch: () => Promise.reject(new Error("offline")),
+        };
+        const ctxB: SwarmContext = {
+          store: work.store,
+          env,
+          stateDir: stateDirB,
+          state: stateB,
+          fetch: () => Promise.reject(new Error("offline")),
+        };
+
+        const diagNote = await content(work.store, "diag-flow", {
+          title: "Diagram Flow",
+          description: "Stored under diagrams",
+        });
+        const runNote = await content(work.store, "run-out", {
+          title: "Run Output",
+          description: "Stored under runs",
+        });
+        await publish(ctxA, diagNote.root, {
+          swarm: LOCAL_SWARM_URL,
+          name: "diagrams/flow",
+        });
+        await publish(ctxA, runNote.root, {
+          swarm: LOCAL_SWARM_URL,
+          name: "runs/r1",
+        });
+
+        // Mirror daemon-registry holding a direct (non-recursive) pin on stateA's head_cid
+        const headA = stateA.localSwarmHead()!.headCid;
+        await work.store.retainDirect("daemon-registry:mock", [headA]);
+        await work.store.confirmDirectRetained("daemon-registry:mock", [headA]);
+
+        // Second independent stateDir initializes and writes to the same shared store
+        const noteB = await content(work.store, "other-note", {
+          title: "Other State Note",
+          description: "From stateDirB",
+        });
+        await publish(ctxB, noteB.root, {
+          swarm: LOCAL_SWARM_URL,
+          name: "notes/b",
+        });
+
+        // GC must NOT delete stateDirA's diagrams/ or runs/ subtrees
+        await work.store.gc();
+
+        const extraNote = await content(work.store, "after-gc-note", {
+          title: "After GC",
+          description: "Must succeed without missing_block deadlock",
+        });
+        await expect(
+          publish(ctxA, extraNote.root, {
+            swarm: LOCAL_SWARM_URL,
+            name: "uml-preview/order-checkout",
+          }),
+        ).resolves.toBeTruthy();
+      } finally {
+        stateA.close();
+        stateB.close();
+      }
+    }, 20000);
+
+    it("detects and repairs missing local-swarm subtree blocks and poisoned intents via doctor --fix", async () => {
+      const state = new State(work.stateDir, [], env);
+      try {
+        const ctx: SwarmContext = {
+          store: work.store,
+          env,
+          stateDir: work.stateDir,
+          state,
+          fetch: () => Promise.reject(new Error("offline")),
+        };
+        const keepNote = await content(work.store, "keep-app", {
+          title: "Keep App",
+          description: "Intact entry",
+        });
+        const diagNote = await content(work.store, "broken-diag", {
+          title: "Broken Diagram",
+          description: "Will lose directory block",
+        });
+        const runNote = await content(work.store, "broken-run", {
+          title: "Broken Run",
+          description: "Will lose directory block",
+        });
+
+        await publish(ctx, keepNote.root, {
+          swarm: LOCAL_SWARM_URL,
+          name: "apps/keep",
+        });
+        await publish(ctx, diagNote.root, {
+          swarm: LOCAL_SWARM_URL,
+          name: "diagrams/order-checkout",
+        });
+        await publish(ctx, runNote.root, {
+          swarm: LOCAL_SWARM_URL,
+          name: "runs/run-1",
+        });
+
+        // Corrupt local blockstore by deleting the top-level /diagrams and /runs directory blocks
+        const headCid = state.localSwarmHead()!.headCid;
+        const headBytes = await work.store.block.get(headCid);
+        const headNode = dagPb.decode(headBytes);
+        const diagramsCid = headNode.Links.find((l) => l.Name === "diagrams")!
+          .Hash.toV1()
+          .toString();
+        const runsCid = headNode.Links.find((l) => l.Name === "runs")!
+          .Hash.toV1()
+          .toString();
+
+        const blocksDir = join(work.store.configuration.dataDir, "blocks");
+        await rm(join(blocksDir, diagramsCid));
+        await rm(join(blocksDir, runsCid));
+
+        // Simulate failed write & failed rm leaving poisoned intents/pin-pending
+        const nextNote = await content(work.store, "blocked-write", {
+          title: "Blocked Write",
+          description: "Fails before repair",
+        });
+        await expect(
+          publish(ctx, nextNote.root, {
+            swarm: LOCAL_SWARM_URL,
+            name: "uml-preview/order-checkout",
+          }),
+        ).rejects.toThrow(/missing_block|Retention hints are unfinished/i);
+        await expect(
+          unpublish(ctx, {
+            swarm: LOCAL_SWARM_URL,
+            name: "diagrams",
+            expect: diagramsCid,
+          }),
+        ).rejects.toThrow(/missing_block|Retention hints are unfinished/i);
+
+        // Also seed a broken intent under legacy unscoped LOCAL_SWARM_HOLD_OWNER
+        await expect(
+          work.store.retain(LOCAL_SWARM_HOLD_OWNER, [headCid]),
+        ).rejects.toThrow(/Retention hints are unfinished/i);
+      } finally {
+        state.close();
+      }
+
+      // Close store before running doctorDevice (which opens its own store)
+      await work.store.close();
+
+      // 1. Read-only doctor must report local-swarm as invalid and repairable
+      const diagReport = await doctorDevice(work.stateDir, env, {
+        tty: false,
+        confirm: () => Promise.resolve(false),
+        fetch: () => Promise.reject(new Error("offline")),
+      });
+      const localCheck = diagReport.checks.find((c) => c.id === "local-swarm");
+      expect(localCheck).toBeDefined();
+      expect(localCheck?.status).toBe("invalid");
+      expect(localCheck?.repairable).toBe(true);
+      expect(localCheck?.message).toContain("diagrams");
+      expect(localCheck?.message).toContain("runs");
+
+      // 2. doctor --fix --yes repairs dangling links and cleans poisoned intents
+      const fixedReport = await doctorDevice(work.stateDir, env, {
+        fix: true,
+        yes: true,
+        tty: false,
+        confirm: () => Promise.resolve(true),
+        fetch: () => Promise.reject(new Error("offline")),
+      });
+      expect(
+        fixedReport.checks.find((c) => c.id === "local-swarm")?.status,
+      ).toBe("ok");
+      expect(
+        fixedReport.repairs.some(
+          (r) => r.id === "local-swarm" && r.status === "completed",
+        ),
+      ).toBe(true);
+
+      // 3. Reopen store/state: intact /apps/keep survives, writes & GC succeed again
+      const { IpfsStore: StoreCtor } = await import("@ipab/ipfs-store");
+      const reopenedStore = new StoreCtor({
+        dataDir: work.store.configuration.dataDir,
+      });
+      const reopenedState = new State(work.stateDir, [], env);
+      try {
+        const reopenedCtx: SwarmContext = {
+          store: reopenedStore,
+          env,
+          stateDir: work.stateDir,
+          state: reopenedState,
+          fetch: () => Promise.reject(new Error("offline")),
+        };
+        const afterFixNote = await content(reopenedStore, "after-fix", {
+          title: "After Fix",
+          description: "Write succeeds after doctor repair",
+        });
+        await expect(
+          publish(reopenedCtx, afterFixNote.root, {
+            swarm: LOCAL_SWARM_URL,
+            name: "uml-preview/order-checkout",
+          }),
+        ).resolves.toBeTruthy();
+
+        const appsSearch = await searchNames(
+          reopenedCtx,
+          "apps/",
+          [{ cid: LOCAL_SWARM_URL, alias: LOCAL_SWARM_ALIAS }],
+          { kind: "bundle" },
+        );
+        expect(appsSearch.matches.map((m) => m.name)).toContain("apps/keep");
+
+        const umlSearch = await searchNames(
+          reopenedCtx,
+          "uml-preview/",
+          [{ cid: LOCAL_SWARM_URL, alias: LOCAL_SWARM_ALIAS }],
+          { kind: "bundle" },
+        );
+        expect(umlSearch.matches.map((m) => m.name)).toContain(
+          "uml-preview/order-checkout",
+        );
+
+        const diagSearch = await searchNames(
+          reopenedCtx,
+          "diagrams",
+          [{ cid: LOCAL_SWARM_URL, alias: LOCAL_SWARM_ALIAS }],
+          { kind: "bundle" },
+        );
+        expect(diagSearch.matches).toHaveLength(0);
+
+        const runsSearch = await searchNames(
+          reopenedCtx,
+          "runs",
+          [{ cid: LOCAL_SWARM_URL, alias: LOCAL_SWARM_ALIAS }],
+          { kind: "bundle" },
+        );
+        expect(runsSearch.matches).toHaveLength(0);
+
+        // GC must also succeed without retention_unfinished
+        const gcResult = await reopenedStore.gc();
+        expect(gcResult.removedBlocks).toBeGreaterThanOrEqual(0);
+      } finally {
+        reopenedState.close();
+        await reopenedStore.close();
+      }
+    }, 30000);
   },
 );

@@ -322,6 +322,57 @@ describe(
       expect(properties?.app?.description).toContain("builtin://console");
       expect(properties?.openBrowser?.description).toContain("false");
     });
+
+    it("exposes server instructions and session tool descriptions warning against duplicate session_view calls", async () => {
+      harness = await startHarness({ startupTimeoutMs: 2_000, graceMs: 50 });
+      installFakeSessionBackend(harness.registry);
+      const client = await harness.connectClient({
+        name: "session-ui-guidance",
+      });
+
+      const instructions = client.getInstructions();
+      expect(instructions).toBeTruthy();
+      expect(instructions).toContain("session_open");
+      expect(instructions).toContain("session_exec");
+      expect(instructions).toMatch(/Do NOT call session_view immediately/i);
+
+      const { tools } = await client.listTools();
+      const sessionOpen = tools.find((tool) => tool.name === "session_open");
+      const sessionExec = tools.find((tool) => tool.name === "session_exec");
+      const sessionView = tools.find((tool) => tool.name === "session_view");
+
+      expect(sessionOpen?.description).toContain("embedded MCP Apps UI");
+      expect(sessionOpen?.description).toMatch(
+        /Do NOT call session_view immediately/i,
+      );
+      expect(sessionExec?.description).toContain("embedded MCP Apps UI");
+      expect(sessionExec?.description).toMatch(
+        /Do NOT call session_view immediately/i,
+      );
+      expect(sessionView?.description).toMatch(/^Re-attach/i);
+      expect(sessionView?.description).toMatch(
+        /Do NOT call immediately after session_open or session_exec/i,
+      );
+      expect(sessionView?.description).not.toMatch(/^Open or re-attach/i);
+
+      const opened = await client.callTool({
+        name: "session_open",
+        arguments: { target: "ipab://local/doc" },
+      });
+      expect(opened.isError, textOf(opened)).toBeFalsy();
+      expect(textOf(opened)).toContain(
+        "Embedded MCP Apps UI is already rendered in the host (do not call session_view).",
+      );
+
+      const execed = await client.callTool({
+        name: "session_exec",
+        arguments: { app: "bafyapp" },
+      });
+      expect(execed.isError, textOf(execed)).toBeFalsy();
+      expect(textOf(execed)).toContain(
+        "Embedded MCP Apps UI is already rendered in the host (do not call session_view).",
+      );
+    });
   },
 );
 

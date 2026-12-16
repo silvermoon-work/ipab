@@ -232,20 +232,13 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
     expect(managed.mock.calls[1]?.[1]).toBe(LOCAL_SWARM_URL);
   });
 
-  it("archives legacy User storage losslessly without publishing and leaves fresh state without a local registry", async () => {
+  it("leaves fresh state without a local registrations table", async () => {
     const state = new State(work.stateDir);
     expect(
       state.db
         .prepare("SELECT 1 FROM sqlite_master WHERE name='registrations'")
         .get(),
     ).toBeUndefined();
-    state.db.exec(
-      "CREATE TABLE registrations (schema_cid TEXT PRIMARY KEY, value TEXT NOT NULL)",
-    );
-    const legacy = '{"unrecognized":"preserve these bytes too"}';
-    state.db
-      .prepare("INSERT INTO registrations VALUES (?,?)")
-      .run("legacy-key", legacy);
     state.close();
     const publication = vi.spyOn(swarmModule, "setSwarmAssociation");
     const result = await cli(work.stateDir, ["binding", "list", "--json"]);
@@ -253,38 +246,7 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
     expect(JSON.parse(result.out)).toEqual({
       swarms: [{ configUrl: LOCAL_SWARM_URL, items: [] }],
     });
-    expect(result.err).toContain("legacy_user_registrations");
-    expect(result.err).toContain("Legacy User registrations are inactive");
     expect(publication).not.toHaveBeenCalled();
-    for (let attempt = 0; attempt < 2; attempt++) {
-      const reopened = new State(work.stateDir);
-      expect(reopened.legacyRegistrationCount).toBe(1);
-      expect(
-        reopened.db.prepare("SELECT * FROM legacy_user_registrations").all(),
-      ).toEqual([{ schema_cid: "legacy-key", value: legacy }]);
-      expect(
-        reopened.db
-          .prepare("SELECT 1 FROM sqlite_master WHERE name='registrations'")
-          .get(),
-      ).toBeUndefined();
-      reopened.close();
-    }
-  });
-
-  it("refuses a legacy archive table conflict without altering either table", () => {
-    const state = new State(work.stateDir);
-    state.db.exec(
-      "CREATE TABLE registrations (value TEXT); INSERT INTO registrations VALUES ('old'); CREATE TABLE legacy_user_registrations (value TEXT); INSERT INTO legacy_user_registrations VALUES ('archive')",
-    );
-    expect(() => new State(work.stateDir)).toThrow("Preserve both tables");
-    expect(
-      state.db.prepare("SELECT value FROM registrations").get()?.value,
-    ).toBe("old");
-    expect(
-      state.db.prepare("SELECT value FROM legacy_user_registrations").get()
-        ?.value,
-    ).toBe("archive");
-    state.close();
   });
 
   it("keeps personal profile reads Swarm-independent and exposes nonzero partial synchronization results in JSON", async () => {
@@ -1798,17 +1760,13 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
     expect(() => help("unknown")).toThrow("Unknown command");
   });
 
-  it("opening State discards obsolete aliases and legacy pin tables cleanly", async () => {
+  it("rejects local content aliases and validates exact CIDs", async () => {
     const state = new State(work.stateDir);
-    state.db.exec(
-      "CREATE TABLE aliases (name TEXT PRIMARY KEY, cid TEXT NOT NULL)",
-    );
-    state.db.prepare("INSERT INTO aliases VALUES (?,?)").run("legacy", another);
     expect(() => state.resolve("a", true)).toThrow("aliases");
     expect(() => state.resolve("z")).toThrow("aliases");
     expect(() => state.resolve("legacy")).toThrow("Unknown");
     state.close();
-    expect((await cli(work.stateDir, ["--json", "pin", "list"])).code).toBe(2);
+    expect((await cli(work.stateDir, ["pin", "list", "--json"])).code).toBe(2);
     expect(() => exactCid("bad")).toThrow();
     expect(() => exactCid(another, true)).toThrow("DAG-CBOR");
     expect(() => exactCid("builtin:bundle-schema.v1", true)).toThrow(
@@ -1823,13 +1781,6 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
     const reopened = new State(work.stateDir);
     expect(() => reopened.resolve("unknown")).toThrow("Unknown");
     expect(() => reopened.resolve(another, true)).toThrow("DAG-CBOR");
-    expect(
-      reopened.db
-        .prepare(
-          "SELECT name FROM sqlite_master WHERE type='table' AND name='aliases'",
-        )
-        .get(),
-    ).toBeUndefined();
     expect(() => reopened.resolve("z")).toThrow("aliases");
     reopened.close();
   });

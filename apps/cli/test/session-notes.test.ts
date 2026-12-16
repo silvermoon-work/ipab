@@ -1,5 +1,5 @@
 import type { ChildProcess } from "node:child_process";
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { request as httpRequest } from "node:http";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
@@ -25,7 +25,6 @@ import { daemonClientEndpoint, serveDaemon } from "../src/daemon.js";
 import { removeHistory } from "../src/history.js";
 import { ContextServer } from "../src/ipc.js";
 import {
-  deriveLegacySessionUuid,
   isSqliteBusyError,
   isUuid,
   normalizeSessionNote,
@@ -421,12 +420,12 @@ describe(
       expect(embedSnap?.runId).toBe(embedRunId);
       expect(embedSnap?.ephemeralOwnerSessionId).toBe(openRunId);
 
-      // Verify sessions.json v3 has no nextSessionNumber
+      // Verify sessions.json v1 has no nextSessionNumber
       const persisted = await readPrivate<Record<string, unknown>>(
         join(stateDir, "swarm-daemon"),
         "sessions.json",
       );
-      expect(persisted?.v).toBe(3);
+      expect(persisted?.v).toBe(1);
       expect(persisted?.nextSessionNumber).toBeUndefined();
 
       // Collision on prepared.runId throws SESSION_ID_CONFLICT
@@ -597,63 +596,22 @@ describe(
       expect(rawAfter).toBe(rawBefore);
     });
 
-    // ---- auto-04: sessions.json v1/v2 -> v3 deterministic migration ----
-    it("auto-04: migrates v1 and v2 sessions.json deterministically to v3 and fails explicitly on corruption or write error", async () => {
+    // ---- auto-04: sessions.json v1 persistence & corruption rejection ----
+    it("auto-04: loads v1 sessions.json and fails explicitly on unsupported version, corruption, or invalid record", async () => {
       const uuidA = randomUUID();
-      const uuidDup = randomUUID();
       const existingUuid = randomUUID();
-      const s4OpenedAt = "2026-12-01T00:00:00.000Z";
 
-      // Manual SHA-256 RFC 4122 v5-bit derivation check
-      const manualDigest = createHash("sha256")
-        .update(`ipab:legacy-session:v1:s4:${s4OpenedAt}`, "utf8")
-        .digest();
-      const b = Uint8Array.from(manualDigest.subarray(0, 16));
-      b[6] = (b[6]! & 0x0f) | 0x50;
-      b[8] = (b[8]! & 0x3f) | 0x80;
-      const hex = Buffer.from(b).toString("hex");
-      const expectedS4Uuid = `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20, 32)}`;
-      expect(deriveLegacySessionUuid("s4", s4OpenedAt)).toBe(expectedS4Uuid);
-
-      const v2Payload = {
-        v: 2,
-        nextSessionNumber: 12,
+      const v1Payload = {
+        v: 1,
         sessions: [
           {
-            sessionId: "s1",
+            sessionId: uuidA,
             mode: "open",
             origin: "daemon",
             status: "finished",
             runId: uuidA,
             openedAt: "2026-12-01T00:00:00.000Z",
             updatedAt: "2026-12-01T00:05:00.000Z",
-          },
-          {
-            sessionId: "s2",
-            mode: "open",
-            origin: "daemon",
-            status: "starting",
-            runId: uuidDup,
-            openedAt: "2026-12-01T01:00:00.000Z",
-            updatedAt: "2026-12-01T01:00:00.000Z",
-          },
-          {
-            sessionId: "s3",
-            mode: "open",
-            origin: "daemon",
-            status: "finished",
-            runId: uuidDup,
-            openedAt: "2026-12-01T01:00:00.000Z",
-            updatedAt: "2026-12-01T01:10:00.000Z",
-          },
-          {
-            sessionId: "s4",
-            mode: "exec",
-            origin: "cli",
-            status: "finished",
-            runId: null,
-            openedAt: s4OpenedAt,
-            updatedAt: "2026-12-01T00:02:00.000Z",
           },
           {
             sessionId: existingUuid,
@@ -671,7 +629,7 @@ describe(
       await writePrivate(
         await privateDirectory(dir1, "swarm-daemon"),
         "sessions.json",
-        v2Payload,
+        v1Payload,
       );
       const reg1 = new SessionRegistry({
         stateDir: dir1,
@@ -679,72 +637,9 @@ describe(
       });
       await reg1.init();
 
-      expect(reg1.resolveSessionId("s1")).toBe(uuidA);
-      expect(reg1.resolveSessionId("s2")).toBe(uuidDup);
-      expect(reg1.resolveSessionId("s3")).toBe(uuidDup);
-      expect(reg1.snapshotSession(uuidDup)?.status).toBe("finished");
-      expect(reg1.resolveSessionId("s4")).toBe(expectedS4Uuid);
-      expect(reg1.snapshotSession(expectedS4Uuid)?.runId).toBeNull();
-      expect(reg1.snapshotSession(expectedS4Uuid)?.legacySessionId).toBe("s4");
+      expect(reg1.resolveSessionId(uuidA)).toBe(uuidA);
+      expect(reg1.snapshotSession(uuidA)?.status).toBe("finished");
       expect(reg1.snapshotSession(existingUuid)?.sessionId).toBe(existingUuid);
-      expect(
-        reg1.snapshotSession(existingUuid)?.legacySessionId,
-      ).toBeUndefined();
-
-      const persistedV3 = await readPrivate<Record<string, unknown>>(
-        join(dir1, "swarm-daemon"),
-        "sessions.json",
-      );
-      expect(persistedV3?.v).toBe(3);
-      expect(persistedV3?.nextSessionNumber).toBeUndefined();
-
-      // Reload v3 to verify merged aliases survive second restart
-      const reg1Reload = new SessionRegistry({
-        stateDir: dir1,
-        isProcessAlive: () => false,
-      });
-      await reg1Reload.init();
-      expect(reg1Reload.resolveSessionId("s2")).toBe(uuidDup);
-      expect(reg1Reload.resolveSessionId("s3")).toBe(uuidDup);
-
-      // Deterministic check in second isolated dir
-      const dir2 = await makeDir("auto-04-b");
-      await writePrivate(
-        await privateDirectory(dir2, "swarm-daemon"),
-        "sessions.json",
-        v2Payload,
-      );
-      const reg2 = new SessionRegistry({
-        stateDir: dir2,
-        isProcessAlive: () => false,
-      });
-      await reg2.init();
-      expect(reg2.resolveSessionId("s4")).toBe(expectedS4Uuid);
-
-      // v1 migration
-      const dirV1 = await makeDir("auto-04-v1");
-      await writePrivate(
-        await privateDirectory(dirV1, "swarm-daemon"),
-        "sessions.json",
-        {
-          v: 1,
-          nextSessionNumber: 3,
-          sessions: [
-            {
-              sessionId: "s1",
-              status: "finished",
-              runId: uuidA,
-              openedAt: "2026-12-01T00:00:00.000Z",
-            },
-          ],
-        },
-      );
-      const regV1 = new SessionRegistry({
-        stateDir: dirV1,
-        isProcessAlive: () => false,
-      });
-      await regV1.init();
-      expect(regV1.resolveSessionId("s1")).toBe(uuidA);
 
       // Corrupted JSON throws INVALID_SESSION_STATE and does not overwrite file
       const dirBad = await makeDir("auto-04-bad");
@@ -758,45 +653,20 @@ describe(
         "{corrupted json",
       );
 
-      // v3 write failure throws INVALID_SESSION_STATE and leaves registry unpopulated
-      const dirWriteFail = await makeDir("auto-04-write-fail");
-      const wfDir = await privateDirectory(dirWriteFail, "swarm-daemon");
-      await writePrivate(wfDir, "sessions.json", {
-        v: 2,
-        nextSessionNumber: 2,
-        sessions: [
-          {
-            sessionId: "s1",
-            status: "finished",
-            runId: uuidA,
-          },
-        ],
-      });
-      // Replace swarm-daemon/sessions.json write target by making a directory conflict on temp file?
-      // Simpler: verify via invalid record structure in v2 also throws INVALID_SESSION_STATE
-      await writePrivate(wfDir, "sessions.json", {
-        v: 2,
-        sessions: [{ sessionId: "", status: "finished" }],
-      });
-      const regFail = new SessionRegistry({ stateDir: dirWriteFail });
-      await expect(regFail.init()).rejects.toMatchObject({
-        code: "INVALID_SESSION_STATE",
-      });
-      expect(regFail.listSessions()).toHaveLength(0);
-      for (const invalid of [
-        { runId: 7 },
-        { legacySessionId: 7 },
-        { legacySessionIds: "s1" },
-        { legacySessionIds: ["s1", 7] },
+      // Unsupported version or invalid record structure throws INVALID_SESSION_STATE
+      const dirInvalid = await makeDir("auto-04-invalid");
+      const wfDir = await privateDirectory(dirInvalid, "swarm-daemon");
+      for (const payload of [
+        { v: 2, sessions: [] },
+        { v: 3, sessions: [] },
+        { v: 1, sessions: [{ sessionId: "", status: "finished" }] },
+        {
+          v: 1,
+          sessions: [{ sessionId: uuidA, status: "finished", runId: 7 }],
+        },
       ]) {
-        const payload = {
-          v: 2,
-          sessions: [{ sessionId: "s1", status: "finished", ...invalid }],
-        };
         await writePrivate(wfDir, "sessions.json", payload);
-        const invalidRegistry = new SessionRegistry({
-          stateDir: dirWriteFail,
-        });
+        const invalidRegistry = new SessionRegistry({ stateDir: dirInvalid });
         await expect(invalidRegistry.init()).rejects.toMatchObject({
           code: "INVALID_SESSION_STATE",
         });
@@ -805,102 +675,16 @@ describe(
       }
     });
 
-    it("does not preserve canonical UUIDs as their own legacy aliases", async () => {
-      for (const identity of [
-        { v: 2, withRunId: false },
-        { v: 2, withRunId: true },
-        { v: 3, withRunId: true },
-      ]) {
-        const sessionId = randomUUID();
-        const stateDir = await makeDir("canonical-session-alias");
-        await writePrivate(
-          await privateDirectory(stateDir, "swarm-daemon"),
-          "sessions.json",
-          {
-            v: identity.v,
-            sessions: [
-              {
-                sessionId,
-                status: "finished",
-                ...(identity.withRunId ? { runId: sessionId } : {}),
-                legacySessionId: sessionId,
-                legacySessionIds: ["", sessionId, "s1"],
-              },
-            ],
-          },
-        );
-        const registry = new SessionRegistry({ stateDir });
-        await registry.init();
-        expect(registry.resolveSessionId(sessionId)).toBe(sessionId);
-        expect(registry.resolveSessionId("s1")).toBe(sessionId);
-        expect(
-          registry.snapshotSession(sessionId)?.legacySessionId,
-        ).toBeUndefined();
-      }
-    });
-
-    it("preserves every legacy alias when duplicate UUID records have equal timestamps", async () => {
-      for (const [first, second, winner] of [
-        ["active", "starting", "active"],
-        ["closing", "detached", "closing"],
-        ["disconnected", "closing", "closing"],
-        ["finished", "active", "finished"],
-      ] as const) {
-        const runId = randomUUID();
-        const stateDir = await makeDir("duplicate-session-rank");
-        await writePrivate(
-          await privateDirectory(stateDir, "swarm-daemon"),
-          "sessions.json",
-          {
-            v: 2,
-            sessions: [first, second].map((status, index) => ({
-              sessionId: `s${String(index + 1)}`,
-              runId,
-              status,
-              target: status,
-              openedAt: "2026-12-01T00:00:00.000Z",
-              updatedAt: "2026-12-01T00:00:00.000Z",
-              legacySessionIds: ["", runId, `old-${String(index)}`],
-            })),
-          },
-        );
-        const registry = new SessionRegistry({
-          stateDir,
-          isProcessAlive: () => false,
-        });
-        await registry.init();
-        expect(
-          registry.listSessions({
-            status: winner === "finished" ? "finished" : "interrupted",
-          }),
-        ).toHaveLength(1);
-        expect(registry.snapshotSession(runId)?.target).toBe(winner);
-        for (const alias of ["s1", "s2", "old-0", "old-1"]) {
-          expect(registry.resolveSessionId(alias)).toBe(runId);
-        }
-        const reloaded = new SessionRegistry({
-          stateDir,
-          isProcessAlive: () => false,
-        });
-        await reloaded.init();
-        expect(reloaded.snapshotSession(runId)?.target).toBe(winner);
-        for (const alias of ["s1", "s2", "old-0", "old-1"]) {
-          expect(reloaded.resolveSessionId(alias)).toBe(runId);
-        }
-      }
-    });
-
-    // ---- auto-05: legacy sN compat across HTTP, MCP, Console, Embed, and Browser 302 redirect ----
-    it("auto-05: resolves legacy sN aliases across all surfaces, redirects browser host with 302, and invalidates on remove", async () => {
+    // ---- auto-05: canonical UUID session lookup across HTTP, Console, and Browser ----
+    it("auto-05: resolves canonical UUID sessions across all surfaces and invalidates on remove", async () => {
       const canonicalUuid = randomUUID();
       const otherUuid = randomUUID();
       const { client, service, baseUrl } = await bootDaemon({
         preInitSessionsFile: {
-          v: 2,
-          nextSessionNumber: 9,
+          v: 1,
           sessions: [
             {
-              sessionId: "s7",
+              sessionId: canonicalUuid,
               mode: "open",
               origin: "daemon",
               status: "finished",
@@ -911,7 +695,7 @@ describe(
               updatedAt: "2026-12-10T00:05:00.000Z",
             },
             {
-              sessionId: "s8",
+              sessionId: otherUuid,
               mode: "open",
               origin: "daemon",
               status: "finished",
@@ -925,75 +709,74 @@ describe(
         },
       });
 
-      // 1. HTTP compat & canonicalization
-      const inspected = await client.sessions.inspect("s7");
+      // 1. HTTP lookup & note write
+      const inspected = await client.sessions.inspect(canonicalUuid);
       expect(inspected.session.sessionId).toBe(canonicalUuid);
-      const written = await client.sessions.noteSet("s7", {
-        note: "通过旧编号写入",
+      const written = await client.sessions.noteSet(canonicalUuid, {
+        note: "通过规范 UUID 写入",
         expectedNoteVersion: 0,
       });
       expect(written.sessionId).toBe(canonicalUuid);
       const readCanonical = await client.sessions.noteGet(canonicalUuid);
       expect(readCanonical).toMatchObject({
         sessionId: canonicalUuid,
-        note: "通过旧编号写入",
+        note: "通过规范 UUID 写入",
         noteVersion: 1,
       });
 
-      // 2. Console compat
+      // 2. Console lookup
       const { grant, cleanup: cleanupGrant } = makeLiveConsoleGrant(service);
       try {
         const detail = (await service.systemConsole.query(
           grant,
-          { kind: "session", sessionId: "s7" },
+          { kind: "session", sessionId: canonicalUuid },
           new AbortController().signal,
         )) as SessionDetailResponse;
         expect(detail.session.sessionId).toBe(canonicalUuid);
-        expect(detail.session.legacySessionId).toBe("s7");
-        expect(detail.session.note).toBe("通过旧编号写入");
+        expect(detail.session.note).toBe("通过规范 UUID 写入");
       } finally {
         cleanupGrant();
       }
 
-      // 3. Browser host 302 redirect on valid token, 401 on invalid token, sub-route works
-      const uiToken = service.sessionRegistry.getSessionUiToken("s7")!;
+      // 3. Browser host auth & status
+      const uiToken = service.sessionRegistry.getSessionUiToken(canonicalUuid)!;
       expect(uiToken).toBeTruthy();
 
       const badTokenRes = await makeHttpRequest(
-        `${baseUrl}/ui/sessions/s7?token=invalid-token`,
+        `${baseUrl}/ui/sessions/${encodeURIComponent(canonicalUuid)}?token=invalid-token`,
       );
       expect(badTokenRes.status).toBe(401);
 
-      const redirectRes = await makeHttpRequest(
-        `${baseUrl}/ui/sessions/s7?token=${encodeURIComponent(uiToken)}`,
-      );
-      expect(redirectRes.status).toBe(302);
-      expect(redirectRes.headers.location).toBe(
-        `/ui/sessions/${encodeURIComponent(canonicalUuid)}?token=${encodeURIComponent(uiToken)}`,
-      );
-
       const statusRes = await makeHttpRequest(
-        `${baseUrl}/ui/sessions/s7/status?token=${encodeURIComponent(uiToken)}`,
+        `${baseUrl}/ui/sessions/${encodeURIComponent(canonicalUuid)}/status?token=${encodeURIComponent(uiToken)}`,
       );
       expect(statusRes.status).toBe(200);
       expect(JSON.parse(statusRes.text)).toMatchObject({
         sessionId: canonicalUuid,
       });
 
-      // 4. Remove invalidates s7 alias immediately and does not hit s8
-      const removed = await client.sessions.rm({ ids: ["s7"] });
+      // 4. Remove invalidates canonicalUuid immediately and does not hit otherUuid
+      const removed = await client.sessions.rm({ ids: [canonicalUuid] });
       expect(removed.removedSessions).toEqual([canonicalUuid]);
-      expect(service.sessionRegistry.resolveSessionId("s7")).toBeNull();
-      expect(service.sessionRegistry.resolveSessionId("s8")).toBe(otherUuid);
+      expect(
+        service.sessionRegistry.resolveSessionId(canonicalUuid),
+      ).toBeNull();
+      expect(service.sessionRegistry.resolveSessionId(otherUuid)).toBe(
+        otherUuid,
+      );
 
-      await expect(client.sessions.inspect("s7")).rejects.toMatchObject({
+      await expect(
+        client.sessions.inspect(canonicalUuid),
+      ).rejects.toMatchObject({
         code: "SESSION_NOT_FOUND",
       });
-      await expect(client.sessions.noteGet("s7")).rejects.toMatchObject({
+      await expect(
+        client.sessions.noteGet(canonicalUuid),
+      ).rejects.toMatchObject({
         code: "SESSION_NOT_FOUND",
       });
       const goneUi = await makeHttpRequest(
-        `${baseUrl}/ui/sessions/s7?token=${encodeURIComponent(uiToken)}`,
+        `${baseUrl}/ui/sessions/${encodeURIComponent(canonicalUuid)}?token=${encodeURIComponent(uiToken)}`,
       );
       expect(goneUi.status).toBe(404);
     });
@@ -1039,7 +822,7 @@ describe(
         expect(
           migrated.db.prepare("PRAGMA user_version").get()?.user_version,
         ).toBe(STATE_SCHEMA_VERSION);
-        expect(STATE_SCHEMA_VERSION).toBe(3);
+        expect(STATE_SCHEMA_VERSION).toBe(1);
         expect(
           migrated.db.prepare("PRAGMA journal_mode").get()?.journal_mode,
         ).toBe("wal");
@@ -2264,11 +2047,10 @@ describe(
       const sLiveUuid = randomUUID();
       const { state, baseUrl, token } = await bootDaemon({
         preInitSessionsFile: {
-          v: 2,
-          nextSessionNumber: 3,
+          v: 1,
           sessions: [
             {
-              sessionId: "s2",
+              sessionId: sLiveUuid,
               mode: "open",
               origin: "daemon",
               status: "finished",
@@ -2330,7 +2112,7 @@ describe(
       const r1Dup = await mcpClient.callTool({
         name: "session_note_set",
         arguments: {
-          sessionId: "s2",
+          sessionId: sLiveUuid,
           note: "  Agent 接手排查\r\n",
           expectedNoteVersion: 1,
         },

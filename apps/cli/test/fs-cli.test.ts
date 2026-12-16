@@ -456,7 +456,7 @@ describe("ipab fs CLI contract", { tags: ["unit"] }, () => {
         all: false,
         virtual: false,
         readOnly: false,
-        snapshotVersion: "v7",
+        snapshotVersion: "unixfs",
         entries: [
           {
             name: "readme",
@@ -477,7 +477,7 @@ describe("ipab fs CLI contract", { tags: ["unit"] }, () => {
       expect(statBundle.out).toContain("Kind: directory");
       expect(statBundle.out).toContain("Bundle: yes");
       expect(statBundle.out).toContain("Entries: 3");
-      expect(statBundle.out).toContain("Snapshot: v7");
+      expect(statBundle.out).toContain("Snapshot: unixfs");
 
       const statFileJson = await cli(
         work.stateDir,
@@ -489,7 +489,7 @@ describe("ipab fs CLI contract", { tags: ["unit"] }, () => {
         path: "docs/readme",
         cid: fileCid,
         kind: "raw",
-        snapshotVersion: "v7",
+        snapshotVersion: "unixfs",
         virtual: false,
       });
     } finally {
@@ -506,7 +506,7 @@ describe("ipab fs CLI contract", { tags: ["unit"] }, () => {
   });
 
   // TC-C3b
-  it("renders truncated and legacy virtual views for fs ls and fs stat", async () => {
+  it("renders truncated listing for fs ls", async () => {
     const work = await createCliWorkspace();
     try {
       const fileCid = CID.createV1(
@@ -536,7 +536,7 @@ describe("ipab fs CLI contract", { tags: ["unit"] }, () => {
           skippedSubtrees: 2,
           virtual: false,
           readOnly: false,
-          snapshotVersion: "v7",
+          snapshotVersion: "unixfs",
           source: "cache",
           verifiedAt: "2026-12-03T14:00:00.000Z",
         });
@@ -547,62 +547,6 @@ describe("ipab fs CLI contract", { tags: ["unit"] }, () => {
       expect(truncRes.out).toBe(`a\t${fileCid}\t8`);
       expect(truncRes.err).toContain("truncated=true");
       expect(truncRes.err).toContain("skippedSubtrees=2");
-
-      // 4. Legacy virtual ls (<dir>) & stat (legacy (read-only virtual))
-      fsHooks.listSwarmFsPath = () =>
-        Promise.resolve({
-          swarm: "https://pointer.example/scopes/s1/variables/c1",
-          headCid: "bafyh",
-          rootCid: "bafyr",
-          path: "",
-          cid: "bafyr",
-          recursive: false,
-          all: false,
-          entries: [
-            {
-              name: "docs",
-              path: "docs",
-              cid: null,
-              size: null,
-              kind: "directory",
-            },
-          ],
-          truncated: false,
-          skippedSubtrees: 0,
-          virtual: true,
-          readOnly: true,
-          snapshotVersion: "legacy",
-          source: "network",
-          verifiedAt: "2026-12-03T14:00:00.000Z",
-        });
-      const legacyLs = await cli(work.stateDir, ["fs", "ls"], {
-        env: work.env,
-      });
-      expect(legacyLs.code).toBe(0);
-      expect(legacyLs.out).toBe("docs\t<dir>\tdirectory");
-
-      fsHooks.statSwarmFsPath = () =>
-        Promise.resolve({
-          swarm: "https://pointer.example/scopes/s1/variables/c1",
-          headCid: "bafyh",
-          rootCid: "bafyr",
-          path: "docs",
-          cid: null,
-          kind: "directory",
-          size: null,
-          entryCount: 2,
-          virtual: true,
-          readOnly: true,
-          snapshotVersion: "legacy",
-          source: "network",
-          verifiedAt: "2026-12-03T14:00:00.000Z",
-        });
-      const legacyStat = await cli(work.stateDir, ["fs", "stat", "docs"], {
-        env: work.env,
-      });
-      expect(legacyStat.code).toBe(0);
-      expect(legacyStat.out).toContain("CID: (virtual)");
-      expect(legacyStat.out).toContain("Snapshot: legacy (read-only virtual)");
     } finally {
       await work.cleanup();
     }
@@ -832,7 +776,7 @@ describe("ipab fs CLI contract", { tags: ["unit"] }, () => {
           skippedSubtrees: 0,
           virtual: false,
           readOnly: false,
-          snapshotVersion: "v7",
+          snapshotVersion: "unixfs",
           source: "cache",
           verifiedAt: "2026-12-03T14:00:00.000Z",
         });

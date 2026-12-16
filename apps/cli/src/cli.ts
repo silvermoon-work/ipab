@@ -1670,15 +1670,6 @@ async function performCli(
         ? false
         : undefined;
 
-    const stateDirectory = configSnapshot.stateDir ?? stateDir;
-    if (parsed.path === "open" || parsed.path.startsWith("binding ")) {
-      if (configSnapshot.legacyRegistrationCount) {
-        io.err(
-          `Legacy User registrations are inactive. ${configSnapshot.legacyRegistrationCount} entries are preserved in legacy_user_registrations in the state database under ${stateDirectory}. Use ipab binding set SCHEMA APP --swarm URL_OR_ALIAS to publish intended bindings.`,
-        );
-      }
-    }
-
     const [first, second] = parsed.positional;
 
     // ---- swarm list ----
@@ -2926,9 +2917,7 @@ async function performCli(
                 `Snapshot: ${
                   statRecord.snapshotVersion === "cid"
                     ? "direct CID (read-only)"
-                    : statRecord.snapshotVersion === "legacy"
-                      ? "legacy (read-only virtual)"
-                      : "v7"
+                    : "unixfs"
                 }`,
               ]),
         ];

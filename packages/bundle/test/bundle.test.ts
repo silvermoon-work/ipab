@@ -22,6 +22,7 @@ import {
   validateSchemaValue,
   schemaDialect,
 } from "../src/index.js";
+import { decodeSchema } from "../src/schema.js";
 import type { BundleLimits, JsonSchema } from "../src/index.js";
 
 it(
@@ -1201,5 +1202,42 @@ describe("closed schema profile and safe parsing", { tags: ["unit"] }, () => {
       "node",
     );
     expect(parseData(text('"a\\"b"'), "application/json")).toBe('a"b');
+  });
+
+  it("rejects invalid openSchema options, CIDs, corrupt digests, and malformed DAG-CBOR", async () => {
+    const valid = await encodeSchema({ contentType: "application/json" });
+    await expect(
+      openSchema(valid.cid, {
+        resolveCid: null as unknown as () => Promise<Uint8Array>,
+      }),
+    ).rejects.toThrow("CID block resolver");
+    const rawCid = CID.createV1(0x55, valid.cid.multihash);
+    await expect(
+      openSchema(rawCid, {
+        resolveCid: () => Promise.resolve(valid.bytes),
+      }),
+    ).rejects.toThrow("CIDv1 DAG-CBOR");
+    await expect(
+      openSchema(valid.cid, {
+        resolveCid: () => Promise.resolve(Uint8Array.of(0xff)),
+      }),
+    ).rejects.toThrow("Corrupt schema block");
+    const badCbor = Uint8Array.of(0xff);
+    const badCid = CID.createV1(0x71, await sha256.digest(badCbor));
+    await expect(
+      openSchema(badCid, {
+        resolveCid: () => Promise.resolve(badCbor),
+      }),
+    ).rejects.toThrow("Invalid DAG-CBOR schema");
+    await expect(decodeSchema(rawCid, valid.bytes)).rejects.toThrow(
+      "CIDv1 DAG-CBOR",
+    );
+    await expect(
+      decodeSchema(CID.createV0(await sha256.digest(valid.bytes)), valid.bytes),
+    ).rejects.toThrow("CIDv1 DAG-CBOR");
+    const nonSha256 = CID.parse("bafkqaaa");
+    await expect(decodeSchema(nonSha256, valid.bytes)).rejects.toThrow(
+      "CIDv1 DAG-CBOR",
+    );
   });
 });

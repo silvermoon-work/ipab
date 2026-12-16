@@ -1,13 +1,12 @@
 import { describe, expect, it } from "vitest";
 import {
   isSwarmRootSchema,
-  legacyV7SwarmRootSchema,
   parseSwarmMeta,
   swarmRootSchema,
 } from "../src/swarm-meta.js";
 
 describe("Swarm Meta paths", { tags: ["unit"] }, () => {
-  it("accepts only current-Swarm flat Name prefixes and normalizes v7/v8 paths", () => {
+  it("accepts only current-Swarm flat Name prefixes and normalizes root paths", () => {
     expect(
       parseSwarmMeta({
         templatePath: "custom/templates",
@@ -38,7 +37,6 @@ describe("Swarm Meta paths", { tags: ["unit"] }, () => {
         bindingPath: "custom/bindings",
         templatePath: "custom/templates",
         skillPath: "custom/skills",
-        rootVersion: 8,
       }),
     ).toEqual({
       appPath: "custom/apps",
@@ -46,12 +44,8 @@ describe("Swarm Meta paths", { tags: ["unit"] }, () => {
       registryPath: "custom/bindings",
       templatePath: "custom/templates",
       skillPath: "custom/skills",
-      rootVersion: 8,
     });
     expect(isSwarmRootSchema(swarmRootSchema.cid.toString())).toBe(true);
-    expect(isSwarmRootSchema(legacyV7SwarmRootSchema.cid.toString())).toBe(
-      true,
-    );
     expect(
       isSwarmRootSchema(
         "bafyreifualoac4ddlzl63jlfstz4xsq75cai5t6ywu3j3khhyukoccmybm",

@@ -6,7 +6,8 @@ import * as dagCbor from "@ipld/dag-cbor";
 import { CarBlockIterator } from "@ipld/car/iterator";
 import { contentCar, shallowContentCar } from "../src/content-provider.js";
 import { frozenPublicationClosure, jsonBundle } from "../src/swarm.js";
-import { swarmStateType } from "../src/swarm-meta.js";
+import { swarmRootType } from "../src/swarm-meta.js";
+import { applyUnixfsMutations } from "../src/unixfs-tree.js";
 
 describe("CAR content packaging", { tags: ["mock"] }, () => {
   let store: IpfsStore, root: string;
@@ -48,29 +49,26 @@ describe("CAR content packaging", { tags: ["mock"] }, () => {
     expect(blocks).toHaveLength(2);
   });
 
-  it("collects the complete published content closure for a legacy publication", async () => {
-    const put = async (value: unknown) => {
-      const bytes = dagCbor.encode(value);
-      const cid = CID.createV1(dagCbor.code, await sha256.digest(bytes));
-      await store.put(cid, bytes);
-      return cid;
-    };
+  it("collects the complete published content closure for a UnixFS Swarm root", async () => {
     const type = { contentType: "application/json" };
     const payload = await jsonBundle(store, type, {
       message: "published payload",
     });
-    const state = await jsonBundle(store, swarmStateType, {
-      v: 6,
+    const emptyRoot = await jsonBundle(store, swarmRootType, {
       configUrl: "https://scope.example/v1/aaaaaaaaaaaaaaaa/bbbbbbbbbbbbbbbb",
-      templatePath: "templates",
-      registryPath: "registry",
-      skillPath: "skills",
-      names: { payload },
+      appPath: "ipab/apps",
+      bindingPath: "ipab/bindings",
+      skillPath: "ipab/skills",
+      templatePath: "ipab/templates",
     });
-    const publication = await put({ v: 1, state: CID.parse(state) });
-    const roots = await frozenPublicationClosure(store, publication.toString());
+    const { newRootCid } = await applyUnixfsMutations(
+      store,
+      CID.parse(emptyRoot),
+      [{ op: "set", path: "payload", targetCid: CID.parse(payload) }],
+    );
+    const roots = await frozenPublicationClosure(store, newRootCid.toString());
     expect(roots).toEqual(
-      expect.arrayContaining([publication.toString(), payload]),
+      expect.arrayContaining([newRootCid.toString(), payload]),
     );
   });
 

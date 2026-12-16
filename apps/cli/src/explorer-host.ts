@@ -4,7 +4,6 @@ import { isCanonicalPublicKey } from "@ipab/bundle/pointer/protocol";
 import { openBundle } from "@ipab/bundle";
 import {
   parseSwarmRootState,
-  parseSwarmState,
   resolveSwarmRootPaths,
 } from "@ipab/bundle/swarm-state/contract";
 import { ContentError, IpfsStore, prepareContent } from "@ipab/ipfs-store";
@@ -337,33 +336,24 @@ export class ExplorerHost {
             ),
           ),
         );
+        const state = parseSwarmRootState(entry);
+        const { bindingPath } = resolveSwarmRootPaths(state);
+        let current: CID | undefined = CID.parse(cid);
+        const reader = IpfsStore.fromClient({
+          block: {
+            get: (target, options) => resolveCid(CID.parse(target), options),
+          },
+        });
         let custom: string | undefined;
-        const stateVersion = object(entry, "Swarm State").v;
-        if (stateVersion === 7 || stateVersion === 8) {
-          const state = parseSwarmRootState(entry);
-          const { bindingPath } = resolveSwarmRootPaths(state);
-          let current: CID | undefined = CID.parse(cid);
-          const reader = IpfsStore.fromClient({
-            block: {
-              get: (target, options) => resolveCid(CID.parse(target), options),
-            },
-          });
-          try {
-            for (const part of `${bindingPath}/${bundle.schemaKey}`.split(
-              "/",
-            )) {
-              const links = await listUnixfsDirectoryLinks(reader, current);
-              current = links.get(part)?.cid;
-              if (!current) break;
-            }
-            custom = current?.toV1().toString();
-          } finally {
-            await reader.close();
+        try {
+          for (const part of `${bindingPath}/${bundle.schemaKey}`.split("/")) {
+            const links = await listUnixfsDirectoryLinks(reader, current);
+            current = links.get(part)?.cid;
+            if (!current) break;
           }
-        } else {
-          const state = parseSwarmState(entry);
-          custom = state.names[`${state.registryPath}/${bundle.schemaKey}`];
-          if (custom !== undefined) custom = exact(custom);
+          custom = current?.toV1().toString();
+        } finally {
+          await reader.close();
         }
         return {
           inputSchema: bundle.schemaKey,

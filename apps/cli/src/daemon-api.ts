@@ -175,7 +175,7 @@ import {
 } from "./swarm-fs-core.js";
 import {
   commitSwarmPaths,
-  isV7Snapshot,
+  isUnixfsSnapshot,
   listDirectCidPath,
   listSwarmFsPath,
   readSwarmFsSnapshot,
@@ -183,7 +183,7 @@ import {
   setSwarmFsPath,
   statDirectCidPath,
   statSwarmFsPath,
-  v7RootSkipFiles,
+  swarmRootSkipFiles,
 } from "./swarm-fs.js";
 import type { UnixfsMutation } from "./unixfs-tree.js";
 import {
@@ -1674,14 +1674,14 @@ export class DaemonService {
       const snapCtx = await readSwarmFsSnapshot(ctx, configUrl, {
         mode: "local-first",
       });
-      if (isV7Snapshot(snapCtx.snapshot) && snapCtx.snapshot.stateBundle) {
+      if (isUnixfsSnapshot(snapCtx.snapshot) && snapCtx.snapshot.stateBundle) {
         return listV7ConsoleFs({
           store: ctx.store,
           fsRootCid: CID.parse(snapCtx.snapshot.stateBundle.cid),
           path,
           limit,
           ...(cursor !== undefined ? { cursor } : {}),
-          skipRootFiles: v7RootSkipFiles(snapCtx.snapshot),
+          skipRootFiles: swarmRootSkipFiles(snapCtx.snapshot),
           source: snapCtx.source,
           signal,
           previewContext,
@@ -1726,12 +1726,12 @@ export class DaemonService {
           mode: "local-first",
         });
         const statResult =
-          isV7Snapshot(snapCtx.snapshot) && snapCtx.snapshot.stateBundle
+          isUnixfsSnapshot(snapCtx.snapshot) && snapCtx.snapshot.stateBundle
             ? await statV7ConsoleFs({
                 store: ctx.store,
                 fsRootCid: CID.parse(snapCtx.snapshot.stateBundle.cid),
                 path: normalizedPath,
-                skipRootFiles: v7RootSkipFiles(snapCtx.snapshot),
+                skipRootFiles: swarmRootSkipFiles(snapCtx.snapshot),
                 source: snapCtx.source,
                 signal: signal ?? new AbortController().signal,
               })
@@ -1899,7 +1899,6 @@ export class DaemonService {
           const committed = await commitSwarmPaths<{
             readonly outcome: "deleted" | "missing" | "modified";
           }>(ctx, LOCAL_SWARM_URL, {
-            allowLegacyNames: false,
             refreshAfterCommit: true,
             plan: async (planCtx) => {
               const bound = await planCtx.resolve(normalizedPath);
@@ -2025,12 +2024,12 @@ export class DaemonService {
       const snapCtx = await readSwarmFsSnapshot(ctx, configUrl, {
         mode: "local-first",
       });
-      if (isV7Snapshot(snapCtx.snapshot) && snapCtx.snapshot.stateBundle) {
+      if (isUnixfsSnapshot(snapCtx.snapshot) && snapCtx.snapshot.stateBundle) {
         return statV7ConsoleFs({
           store: ctx.store,
           fsRootCid: CID.parse(snapCtx.snapshot.stateBundle.cid),
           path,
-          skipRootFiles: v7RootSkipFiles(snapCtx.snapshot),
+          skipRootFiles: swarmRootSkipFiles(snapCtx.snapshot),
           source: snapCtx.source,
           signal,
           previewContext,
@@ -2095,13 +2094,13 @@ export class DaemonService {
       const snapCtx = await readSwarmFsSnapshot(ctx, configUrl, {
         mode: "local-first",
       });
-      if (isV7Snapshot(snapCtx.snapshot) && snapCtx.snapshot.stateBundle) {
+      if (isUnixfsSnapshot(snapCtx.snapshot) && snapCtx.snapshot.stateBundle) {
         return searchV7ConsoleFs({
           state: this.state,
           store: ctx.store,
           indexKey: configUrl,
           fsRootCid: CID.parse(snapCtx.snapshot.stateBundle.cid),
-          skipRootFiles: v7RootSkipFiles(snapCtx.snapshot),
+          skipRootFiles: swarmRootSkipFiles(snapCtx.snapshot),
           q,
           kind,
           limit,
@@ -3019,7 +3018,6 @@ export class DaemonService {
           return {
             items,
             saved: this.state.config({ includeSecrets: false }),
-            legacyRegistrationCount: this.state.legacyRegistrationCount,
             stateDir: this.state.directory,
           };
         },
@@ -9470,7 +9468,6 @@ export class DaemonService {
               unmounted: string[];
               skipped: Array<{ path: string; reason: "missing" | "modified" }>;
             }>(ctx, LOCAL_SWARM_URL, {
-              allowLegacyNames: false,
               refreshAfterCommit: true,
               plan: async (planCtx) => {
                 const ops: UnixfsMutation[] = [];

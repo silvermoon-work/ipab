@@ -1237,13 +1237,6 @@ try {await ipab.output.writeFile("broken", new ReadableStream({start(c){c.error(
           appCid: swarmApp,
           argv: ["%"],
         });
-      state.db.exec(
-        "CREATE TABLE registrations (schema_cid TEXT PRIMARY KEY, value TEXT NOT NULL)",
-      );
-      const legacy = createAssociation(input.schema, userApp, ["%"]);
-      state.db
-        .prepare("INSERT INTO registrations VALUES (?,?)")
-        .run(input.schema, JSON.stringify(legacy));
       const conflict = await cli(work.stateDir, [
         "open",
         "ipab://team/notes/example",
@@ -1256,12 +1249,7 @@ try {await ipab.output.writeFile("broken", new ReadableStream({start(c){c.error(
         "ipab://team/notes/example",
       ]);
       expect(shared.code, shared.err).toBe(0);
-      expect(shared.err).toContain("Legacy User registrations are inactive");
       expect(state.runs().some((run) => run.appCid === userApp)).toBe(false);
-      expect(
-        state.db.prepare("SELECT value FROM legacy_user_registrations").get()
-          ?.value,
-      ).toBe(JSON.stringify(legacy));
       expect(lookup).toHaveBeenCalledWith(
         expect.anything(),
         second,

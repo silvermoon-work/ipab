@@ -50,6 +50,7 @@ import { createAssociation, exactCid, type Association } from "./state.js";
 import { normalizeSwarmFsPath } from "./swarm-fs-path.js";
 import {
   DEFAULT_SWARM_APP_PATH,
+  DEFAULT_SWARM_BINDING_PATH,
   DEFAULT_SWARM_SKILL_PATH,
   DEFAULT_SWARM_TEMPLATE_PATH,
   parseSwarmRootState,
@@ -324,7 +325,6 @@ export interface HubStatusResult {
     readonly registryPath?: string;
     readonly skillPath?: string;
     readonly templatePath?: string;
-    readonly rootVersion?: 7 | 8;
   } | null;
   readonly offline?: true;
 }
@@ -355,7 +355,6 @@ export interface HubMetaResult {
     readonly registryPath?: string;
     readonly skillPath?: string;
     readonly templatePath?: string;
-    readonly rootVersion?: 7 | 8;
   };
   readonly offline?: true;
 }
@@ -1295,9 +1294,6 @@ export class DaemonHubManager {
           : {}),
         ...(statusResult.meta?.templatePath !== undefined
           ? { templatePath: statusResult.meta.templatePath }
-          : {}),
-        ...(statusResult.meta?.rootVersion !== undefined
-          ? { rootVersion: statusResult.meta.rootVersion }
           : {}),
       },
       ...(statusResult.offline ? { offline: true as const } : {}),
@@ -2277,9 +2273,8 @@ export class DaemonHubManager {
     const bindingPath =
       statusResult.meta?.bindingPath ??
       statusResult.meta?.registryPath ??
-      "ipab/registry";
+      DEFAULT_SWARM_BINDING_PATH;
     const paths: ResolvedSwarmRootPaths = {
-      rootVersion: statusResult.meta?.rootVersion ?? 7,
       appPath: statusResult.meta?.appPath ?? DEFAULT_SWARM_APP_PATH,
       bindingPath,
       registryPath: bindingPath,

@@ -293,14 +293,12 @@ ipab session rm <session-id> --delete-output --yes
   传 `--no-browser` 禁用自动弹浏览器，传 `--wait`
   等待退出，Ctrl-C 仅分离不杀进程，传 `--log`
   记录日志）。`exec` 在 `APP` 之后的所有参数原样透传给 App（无需 `--`）。
-- 新建 Session 直接沿用所属 Run 的规范 UUID（`sessionId === runId`），不再分配新的
-  `sN` 编号；旧迁移记录的 `sN` 仅保留只读兼容查找（且浏览器访问
-  `/ui/sessions/:legacyId` 会 `302` 重定向至 `/ui/sessions/<canonicalUuid>`）。
+- 新建 Session 直接沿用所属 Run 的规范 UUID（`sessionId === runId`）。
 - 产出自动挂载到 `ipab://local/runs/<YYYY-MM-DD>/<runId>/output`，可用
   `session show`
   查看挂载路径，并用 `fs ls` / `fs stat` / `fs cat` / `fs get` 读取或导出。
-- `session` 统一覆盖运行态与历史终态（8 种 SessionStatus
-  v2 状态：`starting`、`active`、
+- `session`
+  统一覆盖运行态与历史终态（8 种 SessionStatus 状态：`starting`、`active`、
   `detached`、`disconnected`、`closing`、`finished`、`interrupted`、`crashed`）：
   - `session list` 默认列出活跃及未清理的非终态/中断/崩溃会话，`--all`
     包含已归档 `finished` 会话；表格含 `NOTE` 列（`--json` 含

@@ -185,7 +185,6 @@ export async function openCliClient(
                 JSON.stringify({
                   items,
                   saved,
-                  legacyRegistrationCount: state?.legacyRegistrationCount ?? 0,
                   stateDir: state?.directory ?? stateDir,
                 }),
               );

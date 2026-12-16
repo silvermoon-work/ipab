@@ -81,23 +81,14 @@ export interface SwarmFsTransport {
     basis: Organization,
   ): Promise<void>;
   invalidateSwarmHeader(context: SwarmContext, configUrl: string): void;
-  prepareNamesPublication(
-    context: SwarmContext,
-    configUrl: string,
-    current: Snapshot,
-    names: Record<string, CID>,
-    roots: Iterable<string>,
-    retainedRoots?: Iterable<string>,
-  ): Promise<string>;
   missingContent(cause: unknown): boolean;
 }
 
-export function isV7Snapshot(snapshot: Snapshot): boolean {
-  const version = snapshot.stateBundle?.unixfsRoot?.version;
-  return version === 7 || version === 8;
+export function isUnixfsSnapshot(snapshot: Snapshot): boolean {
+  return Boolean(snapshot.stateBundle?.unixfsRoot);
 }
 
-export function v7RootSkipFiles(snapshot: Snapshot): Set<string> {
+export function swarmRootSkipFiles(snapshot: Snapshot): Set<string> {
   const root = snapshot.stateBundle?.unixfsRoot;
   if (!root) return new Set();
   return new Set([".bundle.yaml", root.typeFile, root.entryFile]);
@@ -108,7 +99,7 @@ export async function resolveSnapshotName(
   snapshot: Snapshot,
   name: string,
 ): Promise<CID | undefined> {
-  if (isV7Snapshot(snapshot))
+  if (isUnixfsSnapshot(snapshot))
     return resolveUnixfsPath(store, CID.parse(snapshot.stateBundle!.cid), name);
   return Object.hasOwn(snapshot.names, name) ? snapshot.names[name] : undefined;
 }
@@ -119,7 +110,7 @@ export async function listSubtreeNames(
   prefix: string,
   flatOnly = false,
 ): Promise<Array<{ name: string; cid: CID }>> {
-  if (isV7Snapshot(snapshot)) {
+  if (isUnixfsSnapshot(snapshot)) {
     const dirCid = await resolveUnixfsPath(
       store,
       CID.parse(snapshot.stateBundle!.cid),
@@ -149,26 +140,25 @@ export async function listSubtreeNames(
 }
 
 /**
- * Returns protected root metadata path prefixes for a v7 snapshot: the first
- * segment of `.bundle.yaml`, `root.typeFile`, and `root.entryFile`. Returns an empty set
- * for legacy (v2-v6) snapshots.
+ * Returns protected root metadata path prefixes for a UnixFS Swarm snapshot: the first
+ * segment of `.bundle.yaml`, `root.typeFile`, and `root.entryFile`.
  */
 export function protectedRootNames(snapshot: Snapshot): ReadonlySet<string> {
-  if (!isV7Snapshot(snapshot)) return new Set();
+  if (!isUnixfsSnapshot(snapshot)) return new Set();
   return new Set(
-    [...v7RootSkipFiles(snapshot)].map((path) => path.split("/")[0]!),
+    [...swarmRootSkipFiles(snapshot)].map((path) => path.split("/")[0]!),
   );
 }
 
 /**
- * Guards v7 Swarm Root Bundle metadata files from being written, overwritten,
+ * Guards Swarm Root Bundle metadata files from being written, overwritten,
  * deleted, or used as a top-level directory prefix.
  */
 export function assertWritableSwarmFsPath(
   snapshot: Snapshot,
   normalized: NormalizedFsPath,
 ): void {
-  if (!isV7Snapshot(snapshot)) return;
+  if (!isUnixfsSnapshot(snapshot)) return;
   if (normalized.isRoot) {
     throw new HostError(
       "Cannot modify the Swarm root directory directly.",
@@ -193,9 +183,9 @@ export interface SwarmFsSnapshotContext {
   configUrl: string;
   header: SwarmHeader;
   snapshot: Snapshot;
-  /** Canonical snapshot root CID (v7 UnixFS root CID, or legacy header.stateCid). */
+  /** Canonical snapshot root CID (UnixFS root CID). */
   rootCid: string;
-  isV7: boolean;
+  isUnixfs: boolean;
   isLocal: boolean;
   source: "cache" | "network";
   verifiedAt: string;
@@ -234,7 +224,7 @@ export interface SwarmFsStatResult {
   isBundle?: boolean;
   virtual: boolean;
   readOnly: boolean;
-  snapshotVersion: "v7" | "legacy" | "cid";
+  snapshotVersion: "unixfs" | "cid";
   source: "cache" | "network";
   verifiedAt: string;
 }
@@ -261,7 +251,7 @@ export interface SwarmFsListResult {
   skippedSubtrees: number;
   virtual: boolean;
   readOnly: boolean;
-  snapshotVersion: "v7" | "legacy" | "cid";
+  snapshotVersion: "unixfs" | "cid";
   source: "cache" | "network";
   verifiedAt: string;
 }
@@ -271,7 +261,6 @@ export interface SwarmFsMutationPlan<TResult = void> {
   operations: readonly UnixfsMutation[];
   recursiveRoots?: Iterable<string>;
   retainedRecursive?: Iterable<string>;
-  legacyNames?: Record<string, CID>;
   result: TResult;
 }
 
@@ -288,7 +277,7 @@ export interface SwarmFsPlanContext {
   configUrl: string;
   head: Variable & { root: string; etag: string };
   snapshot: Snapshot;
-  isV7: boolean;
+  isUnixfs: boolean;
   isLocal: boolean;
   resolve(path: string): Promise<CID | undefined>;
 }
@@ -300,7 +289,6 @@ export interface CommitSwarmPathsOptions<TResult> {
     blocks: readonly { cid: CID; bytes: Uint8Array }[],
   ) => Promise<void>;
   maxAttempts?: number;
-  allowLegacyNames?: boolean;
   refreshAfterCommit?: boolean;
   plan: (ctx: SwarmFsPlanContext) => Promise<SwarmFsPlan<TResult>>;
   messages?: {
@@ -545,80 +533,6 @@ export async function* readCatStream(
   if (slice.byteLength > 0) yield slice;
 }
 
-function legacyDirectEntries(
-  names: Record<string, CID>,
-  normalized: NormalizedFsPath,
-): SwarmFsListEntry[] | undefined {
-  const allEntries = Object.entries(names).sort(([a], [b]) =>
-    a < b ? -1 : a > b ? 1 : 0,
-  );
-  if (normalized.isRoot) {
-    const dirs = new Map<string, SwarmFsListEntry>();
-    const leaves = new Map<string, SwarmFsListEntry>();
-    for (const [name, cid] of allEntries) {
-      const slash = name.indexOf("/");
-      if (slash < 0) {
-        leaves.set(name, {
-          name,
-          path: name,
-          cid: cid.toV1().toString(),
-          size: null,
-          kind: "link",
-        });
-      } else {
-        const seg = name.slice(0, slash);
-        if (!dirs.has(seg)) {
-          dirs.set(seg, {
-            name: seg,
-            path: seg,
-            cid: null,
-            size: null,
-            kind: "directory",
-          });
-        }
-      }
-    }
-    const combined = [...dirs.values(), ...leaves.values()].sort((a, b) =>
-      a.name < b.name ? -1 : a.name > b.name ? 1 : 0,
-    );
-    return combined;
-  }
-
-  const needle = `${normalized.path}/`;
-  const matching = allEntries.filter(([name]) => name.startsWith(needle));
-  if (matching.length === 0) return undefined;
-
-  const dirs = new Map<string, SwarmFsListEntry>();
-  const leaves = new Map<string, SwarmFsListEntry>();
-  for (const [name, cid] of matching) {
-    const rest = name.slice(needle.length);
-    const slash = rest.indexOf("/");
-    if (slash < 0) {
-      leaves.set(rest, {
-        name: rest,
-        path: name,
-        cid: cid.toV1().toString(),
-        size: null,
-        kind: "link",
-      });
-    } else {
-      const seg = rest.slice(0, slash);
-      if (!dirs.has(seg)) {
-        dirs.set(seg, {
-          name: seg,
-          path: `${normalized.path}/${seg}`,
-          cid: null,
-          size: null,
-          kind: "directory",
-        });
-      }
-    }
-  }
-  return [...dirs.values(), ...leaves.values()].sort((a, b) =>
-    a.name < b.name ? -1 : a.name > b.name ? 1 : 0,
-  );
-}
-
 export function createSwarmFs(transport: SwarmFsTransport): SwarmFs {
   function buildSnapshotContext(
     context: SwarmContext,
@@ -626,9 +540,9 @@ export function createSwarmFs(transport: SwarmFsTransport): SwarmFs {
     header: SwarmHeader,
     warm: { header: SwarmHeader; account: string } | undefined,
   ): SwarmFsSnapshotContext {
-    const isV7 = isV7Snapshot(header.snapshot);
+    const isUnixfs = isUnixfsSnapshot(header.snapshot);
     const isLocal = isLocalSwarm(configUrl);
-    const rootCid = isV7
+    const rootCid = isUnixfs
       ? CID.parse(header.snapshot.stateBundle!.cid).toV1().toString()
       : header.stateCid;
     return {
@@ -636,7 +550,7 @@ export function createSwarmFs(transport: SwarmFsTransport): SwarmFs {
       header,
       snapshot: header.snapshot,
       rootCid,
-      isV7,
+      isUnixfs,
       isLocal,
       source: header.source,
       verifiedAt: header.verifiedAt,
@@ -745,7 +659,7 @@ export function createSwarmFs(transport: SwarmFsTransport): SwarmFs {
     }
   }
 
-  async function resolveV7PathWithRetry(
+  async function resolveUnixfsPathWithRetry(
     context: SwarmContext,
     ctx: SwarmFsSnapshotContext,
     normalized: NormalizedFsPath,
@@ -788,108 +702,33 @@ export function createSwarmFs(transport: SwarmFsTransport): SwarmFs {
     const statFromContext = async (
       currentCtx: SwarmFsSnapshotContext,
     ): Promise<SwarmFsStatResult | undefined> => {
-      if (currentCtx.isV7) {
-        const targetCid = await resolveV7PathWithRetry(
-          context,
-          currentCtx,
-          normalized,
-        );
-        if (!targetCid) return undefined;
-        const canonical = targetCid.toV1();
-        const bytes = await getBlockWithRetry(context, currentCtx, canonical);
-        const info = inspectBlockMetadata(canonical, bytes);
-        return {
-          swarm: configUrl,
-          headCid: currentCtx.header.head.cid,
-          rootCid: currentCtx.rootCid,
-          path: normalized.path,
-          cid: canonical.toString(),
-          kind: info.kind,
-          size: info.size,
-          ...(info.entryCount !== undefined
-            ? { entryCount: info.entryCount }
-            : {}),
-          ...(info.isBundle !== undefined ? { isBundle: info.isBundle } : {}),
-          virtual: false,
-          readOnly: false,
-          snapshotVersion: "v7",
-          source: currentCtx.source,
-          verifiedAt: currentCtx.verifiedAt,
-        };
-      }
-
-      // Legacy v2-v6 read-only virtual projection.
-      if (normalized.isRoot) {
-        const direct = legacyDirectEntries(
-          currentCtx.snapshot.names,
-          normalized,
-        )!;
-        return {
-          swarm: configUrl,
-          headCid: currentCtx.header.head.cid,
-          rootCid: currentCtx.rootCid,
-          path: "",
-          cid: currentCtx.rootCid,
-          kind: "directory",
-          size: null,
-          entryCount: direct.length,
-          virtual: true,
-          readOnly: true,
-          snapshotVersion: "legacy",
-          source: currentCtx.source,
-          verifiedAt: currentCtx.verifiedAt,
-        };
-      }
-
-      const exact = await resolveSnapshotName(
-        context.store,
-        currentCtx.snapshot,
-        normalized.path,
+      const targetCid = await resolveUnixfsPathWithRetry(
+        context,
+        currentCtx,
+        normalized,
       );
-      if (exact) {
-        const canonical = exact.toV1();
-        const bytes = await getBlockWithRetry(context, currentCtx, canonical);
-        const info = inspectBlockMetadata(canonical, bytes);
-        return {
-          swarm: configUrl,
-          headCid: currentCtx.header.head.cid,
-          rootCid: currentCtx.rootCid,
-          path: normalized.path,
-          cid: canonical.toString(),
-          kind: info.kind,
-          size: info.size,
-          ...(info.entryCount !== undefined
-            ? { entryCount: info.entryCount }
-            : {}),
-          ...(info.isBundle !== undefined ? { isBundle: info.isBundle } : {}),
-          virtual: true,
-          readOnly: true,
-          snapshotVersion: "legacy",
-          source: currentCtx.source,
-          verifiedAt: currentCtx.verifiedAt,
-        };
-      }
-
-      const direct = legacyDirectEntries(currentCtx.snapshot.names, normalized);
-      if (direct) {
-        return {
-          swarm: configUrl,
-          headCid: currentCtx.header.head.cid,
-          rootCid: currentCtx.rootCid,
-          path: normalized.path,
-          cid: null,
-          kind: "directory",
-          size: null,
-          entryCount: direct.length,
-          virtual: true,
-          readOnly: true,
-          snapshotVersion: "legacy",
-          source: currentCtx.source,
-          verifiedAt: currentCtx.verifiedAt,
-        };
-      }
-
-      return undefined;
+      if (!targetCid) return undefined;
+      const canonical = targetCid.toV1();
+      const bytes = await getBlockWithRetry(context, currentCtx, canonical);
+      const info = inspectBlockMetadata(canonical, bytes);
+      return {
+        swarm: configUrl,
+        headCid: currentCtx.header.head.cid,
+        rootCid: currentCtx.rootCid,
+        path: normalized.path,
+        cid: canonical.toString(),
+        kind: info.kind,
+        size: info.size,
+        ...(info.entryCount !== undefined
+          ? { entryCount: info.entryCount }
+          : {}),
+        ...(info.isBundle !== undefined ? { isBundle: info.isBundle } : {}),
+        virtual: false,
+        readOnly: false,
+        snapshotVersion: "unixfs",
+        source: currentCtx.source,
+        verifiedAt: currentCtx.verifiedAt,
+      };
     };
 
     let result = await statFromContext(ctx);
@@ -1258,201 +1097,116 @@ export function createSwarmFs(transport: SwarmFsTransport): SwarmFs {
     const listFromContext = async (
       currentCtx: SwarmFsSnapshotContext,
     ): Promise<SwarmFsListResult | undefined> => {
-      if (currentCtx.isV7) {
-        const targetCid = await resolveV7PathWithRetry(
-          context,
-          currentCtx,
-          normalized,
+      const targetCid = await resolveUnixfsPathWithRetry(
+        context,
+        currentCtx,
+        normalized,
+      );
+      if (!targetCid) return undefined;
+      const canonical = targetCid.toV1();
+
+      // Verify target is a UnixFS directory without touching child blocks.
+      if (canonical.code !== dagPb.code) {
+        throw new HostError(
+          `Path "${normalized.path}" is not a directory. Use ipab fs stat to inspect it.`,
+          1,
+          "NOT_A_DIRECTORY",
+          "state",
         );
-        if (!targetCid) return undefined;
-        const canonical = targetCid.toV1();
-
-        // Verify target is a UnixFS directory without touching child blocks.
-        if (canonical.code !== dagPb.code) {
-          throw new HostError(
-            `Path "${normalized.path}" is not a directory. Use ipab fs stat to inspect it.`,
-            1,
-            "NOT_A_DIRECTORY",
-            "state",
-          );
-        }
-        const dirBytes = await getBlockWithRetry(
-          context,
-          currentCtx,
-          canonical,
+      }
+      const dirBytes = await getBlockWithRetry(context, currentCtx, canonical);
+      try {
+        decodeUnixfsDirectory(dirBytes);
+      } catch {
+        throw new HostError(
+          `Path "${normalized.path}" is not a directory. Use ipab fs stat to inspect it.`,
+          1,
+          "NOT_A_DIRECTORY",
+          "state",
         );
-        try {
-          decodeUnixfsDirectory(dirBytes);
-        } catch {
-          throw new HostError(
-            `Path "${normalized.path}" is not a directory. Use ipab fs stat to inspect it.`,
-            1,
-            "NOT_A_DIRECTORY",
-            "state",
-          );
-        }
+      }
 
-        const protectedNames = normalized.isRoot
-          ? protectedRootNames(currentCtx.snapshot)
-          : new Set<string>();
+      const protectedNames = normalized.isRoot
+        ? protectedRootNames(currentCtx.snapshot)
+        : new Set<string>();
 
-        if (!recursive) {
-          const links = await listUnixfsDirectoryLinks(
-            context.store,
-            canonical,
-          );
-          const sortedNames = [...links.keys()].sort((a, b) =>
-            a < b ? -1 : a > b ? 1 : 0,
-          );
-          const entries: SwarmFsListEntry[] = [];
-          for (const name of sortedNames) {
-            const isProtected = normalized.isRoot && protectedNames.has(name);
-            if (isProtected && !all) continue;
-            const link = links.get(name)!;
-            entries.push({
-              name,
-              path: normalized.isRoot ? name : `${normalized.path}/${name}`,
-              cid: link.cid.toString(),
-              size: link.tsize ?? null,
-              kind: "unknown",
-              ...(isProtected ? { protected: true } : {}),
-            });
-          }
-          return {
-            swarm: configUrl,
-            headCid: currentCtx.header.head.cid,
-            rootCid: currentCtx.rootCid,
-            path: normalized.path,
-            cid: canonical.toString(),
-            recursive: false,
-            all,
-            entries,
-            truncated: false,
-            skippedSubtrees: 0,
-            virtual: false,
-            readOnly: false,
-            snapshotVersion: "v7",
-            source: currentCtx.source,
-            verifiedAt: currentCtx.verifiedAt,
-          };
-        }
-
-        const walked = await walkUnixfsTree(context.store, canonical, {
-          skipRootFiles:
-            normalized.isRoot && !all ? protectedNames : new Set<string>(),
-          ...(normalized.isRoot ? {} : { prefix: normalized.path }),
-          ...(options?.maxDepth !== undefined
-            ? { maxDepth: options.maxDepth }
-            : {}),
-          ...(options?.maxNodes !== undefined
-            ? { maxNodes: options.maxNodes }
-            : {}),
-        });
-        const entries: SwarmFsListEntry[] = walked.entries.map((entry) => {
-          const isProtected =
-            normalized.isRoot &&
-            !entry.path.includes("/") &&
-            protectedNames.has(entry.name);
-          return {
-            name: entry.name,
-            path: entry.path,
-            cid: entry.cid,
-            size: entry.size ?? null,
-            kind: entry.kind,
+      if (!recursive) {
+        const links = await listUnixfsDirectoryLinks(context.store, canonical);
+        const sortedNames = [...links.keys()].sort((a, b) =>
+          a < b ? -1 : a > b ? 1 : 0,
+        );
+        const entries: SwarmFsListEntry[] = [];
+        for (const name of sortedNames) {
+          const isProtected = normalized.isRoot && protectedNames.has(name);
+          if (isProtected && !all) continue;
+          const link = links.get(name)!;
+          entries.push({
+            name,
+            path: normalized.isRoot ? name : `${normalized.path}/${name}`,
+            cid: link.cid.toString(),
+            size: link.tsize ?? null,
+            kind: "unknown",
             ...(isProtected ? { protected: true } : {}),
-          };
-        });
+          });
+        }
         return {
           swarm: configUrl,
           headCid: currentCtx.header.head.cid,
           rootCid: currentCtx.rootCid,
           path: normalized.path,
           cid: canonical.toString(),
-          recursive: true,
-          all,
-          entries,
-          truncated: walked.truncated,
-          skippedSubtrees: walked.skippedSubtrees,
-          virtual: false,
-          readOnly: false,
-          snapshotVersion: "v7",
-          source: currentCtx.source,
-          verifiedAt: currentCtx.verifiedAt,
-        };
-      }
-
-      // Legacy v2-v6 read-only virtual view.
-      if (normalized.isRoot) {
-        const entries: SwarmFsListEntry[] = recursive
-          ? Object.entries(currentCtx.snapshot.names)
-              .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
-              .map(([name, cid]) => ({
-                name: name.split("/").pop()!,
-                path: name,
-                cid: cid.toV1().toString(),
-                size: null,
-                kind: "link" as const,
-              }))
-          : legacyDirectEntries(currentCtx.snapshot.names, normalized)!;
-        return {
-          swarm: configUrl,
-          headCid: currentCtx.header.head.cid,
-          rootCid: currentCtx.rootCid,
-          path: "",
-          cid: currentCtx.rootCid,
-          recursive,
+          recursive: false,
           all,
           entries,
           truncated: false,
           skippedSubtrees: 0,
-          virtual: true,
-          readOnly: true,
-          snapshotVersion: "legacy",
+          virtual: false,
+          readOnly: false,
+          snapshotVersion: "unixfs",
           source: currentCtx.source,
           verifiedAt: currentCtx.verifiedAt,
         };
       }
 
-      const needle = `${normalized.path}/`;
-      const matching = Object.entries(currentCtx.snapshot.names)
-        .filter(([name]) => name.startsWith(needle))
-        .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
-      if (matching.length === 0) {
-        if (Object.hasOwn(currentCtx.snapshot.names, normalized.path)) {
-          throw new HostError(
-            `Path "${normalized.path}" is not a directory. Use ipab fs stat to inspect it.`,
-            1,
-            "NOT_A_DIRECTORY",
-            "state",
-          );
-        }
-        return undefined;
-      }
-
-      const entries: SwarmFsListEntry[] = recursive
-        ? matching.map(([name, cid]) => ({
-            name: name.split("/").pop()!,
-            path: name,
-            cid: cid.toV1().toString(),
-            size: null,
-            kind: "link" as const,
-          }))
-        : legacyDirectEntries(currentCtx.snapshot.names, normalized)!;
-
+      const walked = await walkUnixfsTree(context.store, canonical, {
+        skipRootFiles:
+          normalized.isRoot && !all ? protectedNames : new Set<string>(),
+        ...(normalized.isRoot ? {} : { prefix: normalized.path }),
+        ...(options?.maxDepth !== undefined
+          ? { maxDepth: options.maxDepth }
+          : {}),
+        ...(options?.maxNodes !== undefined
+          ? { maxNodes: options.maxNodes }
+          : {}),
+      });
+      const entries: SwarmFsListEntry[] = walked.entries.map((entry) => {
+        const isProtected =
+          normalized.isRoot &&
+          !entry.path.includes("/") &&
+          protectedNames.has(entry.name);
+        return {
+          name: entry.name,
+          path: entry.path,
+          cid: entry.cid,
+          size: entry.size ?? null,
+          kind: entry.kind,
+          ...(isProtected ? { protected: true } : {}),
+        };
+      });
       return {
         swarm: configUrl,
         headCid: currentCtx.header.head.cid,
         rootCid: currentCtx.rootCid,
         path: normalized.path,
-        cid: null,
-        recursive,
+        cid: canonical.toString(),
+        recursive: true,
         all,
         entries,
-        truncated: false,
-        skippedSubtrees: 0,
-        virtual: true,
-        readOnly: true,
-        snapshotVersion: "legacy",
+        truncated: walked.truncated,
+        skippedSubtrees: walked.skippedSubtrees,
+        virtual: false,
+        readOnly: false,
+        snapshotVersion: "unixfs",
         source: currentCtx.source,
         verifiedAt: currentCtx.verifiedAt,
       };
@@ -1509,10 +1263,10 @@ export function createSwarmFs(transport: SwarmFsTransport): SwarmFs {
         currentHead.root,
         configUrl,
       );
-      const isV7 = isV7Snapshot(snapshot);
-      if (!isV7 && !options.allowLegacyNames) {
+      const isUnixfs = isUnixfsSnapshot(snapshot);
+      if (!isUnixfs) {
         throw new HostError(
-          "Swarm uses legacy state format; ipab fs write/delete operations require a State v7 UnixFS root.",
+          "Swarm uses an unsupported state format; ipab fs write/delete operations require a UnixFS Swarm root.",
           1,
           "UNSUPPORTED_SWARM_VERSION",
           "state",
@@ -1524,7 +1278,7 @@ export function createSwarmFs(transport: SwarmFsTransport): SwarmFs {
         configUrl,
         head: currentHead,
         snapshot,
-        isV7,
+        isUnixfs,
         isLocal,
         resolve: (targetPath: string) =>
           resolveSnapshotName(context.store, snapshot, targetPath),
@@ -1547,121 +1301,73 @@ export function createSwarmFs(transport: SwarmFsTransport): SwarmFs {
         };
       }
 
-      const defaultSetRoots = [
-        ...new Set(
-          planned.operations
-            .filter(
-              (op): op is { op: "set"; path: string; targetCid: CID } =>
-                op.op === "set",
-            )
-            .map((op) => op.targetCid.toV1().toString()),
-        ),
-      ];
-
-      let nextRoot: string;
-      let createdDirCids: string[] = [];
-      let removedCids = new Map<string, CID>();
-
-      if (isV7) {
-        for (const op of planned.operations) {
-          const normalized = normalizeSwarmFsPath(op.path, {
-            allowRoot: false,
-            allowTrailingSlash: false,
-          });
-          assertWritableSwarmFsPath(snapshot, normalized);
-        }
-        const bufferedBlocks: { cid: CID; bytes: Uint8Array }[] = [];
-        const blockWriter = options.writeBlocks
-          ? (cid: CID, bytes: Uint8Array): Promise<void> => {
-              bufferedBlocks.push({ cid, bytes });
-              return Promise.resolve();
-            }
-          : options.writeBlock;
-        const applied = await applyUnixfsMutations(
-          context.store,
-          CID.parse(snapshot.stateBundle!.cid),
-          planned.operations,
-          blockWriter,
-        );
-        if (!applied.changed) {
-          return {
-            swarm: configUrl,
-            previousHeadCid: currentHead.cid,
-            previousRootCid: currentHead.root,
-            headCid: currentHead.cid,
-            rootCid: currentHead.root,
-            changed: false,
-            attempts: attempt + 1,
-            createdDirCids: [],
-            removedCids: new Map(),
-            result: planned.result,
-          };
-        }
-        if (options.writeBlocks && bufferedBlocks.length > 0) {
-          await options.writeBlocks(bufferedBlocks);
-        }
-        createdDirCids = applied.createdDirCids;
-        removedCids = applied.removedCids;
-        nextRoot = applied.newRootCid.toString();
-
-        if (
-          isLocal &&
-          planned.retainedRecursive !== undefined &&
-          context.store.supportsRetention
-        ) {
-          const retained = [...new Set(planned.retainedRecursive)];
-          const owner = `publication:${nextRoot}`;
-          if (retained.length) {
-            await context.store.retain(
-              owner,
-              retained,
-              options.signal ? { signal: options.signal } : {},
-            );
+      for (const op of planned.operations) {
+        const normalized = normalizeSwarmFsPath(op.path, {
+          allowRoot: false,
+          allowTrailingSlash: false,
+        });
+        assertWritableSwarmFsPath(snapshot, normalized);
+      }
+      const bufferedBlocks: { cid: CID; bytes: Uint8Array }[] = [];
+      const blockWriter = options.writeBlocks
+        ? (cid: CID, bytes: Uint8Array): Promise<void> => {
+            bufferedBlocks.push({ cid, bytes });
+            return Promise.resolve();
           }
-          await context.store.confirmRetained(
+        : options.writeBlock;
+      const applied = await applyUnixfsMutations(
+        context.store,
+        CID.parse(snapshot.stateBundle!.cid),
+        planned.operations,
+        blockWriter,
+      );
+      if (!applied.changed) {
+        return {
+          swarm: configUrl,
+          previousHeadCid: currentHead.cid,
+          previousRootCid: currentHead.root,
+          headCid: currentHead.cid,
+          rootCid: currentHead.root,
+          changed: false,
+          attempts: attempt + 1,
+          createdDirCids: [],
+          removedCids: new Map(),
+          result: planned.result,
+        };
+      }
+      if (options.writeBlocks && bufferedBlocks.length > 0) {
+        await options.writeBlocks(bufferedBlocks);
+      }
+      const createdDirCids = applied.createdDirCids;
+      const removedCids = applied.removedCids;
+      const nextRoot = applied.newRootCid.toString();
+
+      if (
+        isLocal &&
+        planned.retainedRecursive !== undefined &&
+        context.store.supportsRetention
+      ) {
+        const retained = [...new Set(planned.retainedRecursive)];
+        const owner = `publication:${nextRoot}`;
+        if (retained.length) {
+          await context.store.retain(
             owner,
             retained,
             options.signal ? { signal: options.signal } : {},
           );
         }
-        if (!isLocal) {
-          throw new HostError(
-            `Legacy Scope/Pivot Swarm writes are retired (${configUrl}). Use a self-hosted Hub (ipab hub / ipab swarm join / ipab swarm connect) or the built-in local Swarm.`,
-            1,
-            "LEGACY_SWARM_RETIRED",
-            "publication",
-          );
-        }
-      } else {
-        let names: Record<string, CID>;
-        if (planned.legacyNames) {
-          names = planned.legacyNames;
-        } else {
-          names = { ...snapshot.names };
-          for (const op of planned.operations) {
-            if (op.op === "set") {
-              names[op.path] = op.targetCid.toV1();
-            } else {
-              if (!Object.hasOwn(names, op.path))
-                throw new HostError(`Path does not exist: ${op.path}`);
-              removedCids.set(op.path, names[op.path]!.toV1());
-              delete names[op.path];
-            }
-          }
-        }
-        const recursiveRoots = [
-          ...new Set(planned.recursiveRoots ?? defaultSetRoots),
-        ];
-        const retainedRecursive = [
-          ...new Set(planned.retainedRecursive ?? recursiveRoots),
-        ];
-        nextRoot = await transport.prepareNamesPublication(
-          context,
-          configUrl,
-          snapshot,
-          names,
-          recursiveRoots,
-          retainedRecursive,
+        await context.store.confirmRetained(
+          owner,
+          retained,
+          options.signal ? { signal: options.signal } : {},
+        );
+      }
+      if (!isLocal) {
+        throw new HostError(
+          `Legacy Scope/Pivot Swarm writes are retired (${configUrl}). Use a self-hosted Hub (ipab hub / ipab swarm join / ipab swarm connect) or the built-in local Swarm.`,
+          1,
+          "LEGACY_SWARM_RETIRED",
+          "publication",
         );
       }
 
@@ -1763,7 +1469,6 @@ export function createSwarmFs(transport: SwarmFsTransport): SwarmFs {
       context,
       configUrl,
       {
-        allowLegacyNames: false,
         ...(options?.signal ? { signal: options.signal } : {}),
         ...(options?.writeBlock ? { writeBlock: options.writeBlock } : {}),
         ...(options?.writeBlocks ? { writeBlocks: options.writeBlocks } : {}),
@@ -1857,7 +1562,6 @@ export function createSwarmFs(transport: SwarmFsTransport): SwarmFs {
       context,
       configUrl,
       {
-        allowLegacyNames: false,
         refreshAfterCommit: true,
         plan: async (planCtx) => {
           assertWritableSwarmFsPath(planCtx.snapshot, normalized);

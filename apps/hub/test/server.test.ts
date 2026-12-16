@@ -909,14 +909,14 @@ describe(
       }
     });
 
-    it("UT-ROOT-04: initHub creates a validated v8 Swarm root bundle with four default directories", async () => {
+    it("UT-ROOT-04: initHub creates a validated Swarm root bundle with four default directories", async () => {
       const dir = await makeTempDir();
-      const hubDir = join(dir, "hub-v8-init");
+      const hubDir = join(dir, "hub-root-init");
       const owner = await createIdentity();
 
       const init = await initHub({
         hubDir,
-        name: "V8 Init Hub",
+        name: "Root Init Hub",
         ownerIdentity: owner,
       });
 
@@ -943,7 +943,6 @@ describe(
         ).text();
         const rootState = parseSwarmRootState(JSON.parse(entryText));
         expect(rootState).toEqual({
-          v: 8,
           configUrl: `https://example.invalid/v1/${init.swarmId}/${init.swarmId}`,
           appPath: DEFAULT_SWARM_APP_PATH,
           bindingPath: DEFAULT_SWARM_BINDING_PATH,

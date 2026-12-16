@@ -505,11 +505,10 @@ describe("Track 3 QA boundaries", { tags: ["unit"] }, () => {
 
       const sessionsDir = await privateDirectory(dir, "swarm-daemon");
       await writePrivate(sessionsDir, "sessions.json", {
-        v: 3,
+        v: 1,
         sessions: [
           {
             sessionId: canonicalId,
-            legacySessionId: "s1",
             runId: canonicalId,
             mode: "open",
             origin: "daemon",
@@ -530,7 +529,7 @@ describe("Track 3 QA boundaries", { tags: ["unit"] }, () => {
 
       const registry = new SessionRegistry({ stateDir: dir });
       await registry.init();
-      const uiToken = registry.getSessionUiToken("s1")!;
+      const uiToken = registry.getSessionUiToken(canonicalId)!;
       expect(uiToken).toBeTruthy();
       let port = 0;
       const stop = await serveDaemon(dir, {
@@ -546,30 +545,19 @@ describe("Track 3 QA boundaries", { tags: ["unit"] }, () => {
 
       const hostHeader = `127.0.0.1:${port}`;
 
-      // 1. Unauthenticated legacy s1 must return 401, not 302
+      // 1. Unauthenticated session request must return 401
       const unauth = await makeRawHttpRequest(port, {
-        path: "/ui/sessions/s1",
+        path: `/ui/sessions/${canonicalId}`,
         headers: { host: hostHeader },
       });
       expect(unauth.status).toBe(401);
       expect(unauth.headers.location).toBeUndefined();
 
-      // 2. Authenticated legacy s1 redirects strictly to relative canonical UUID path, stripping unknown params
-      const redir = await makeRawHttpRequest(port, {
-        path: `/ui/sessions/s1?token=${uiToken}&next=https://evil.com&redirect=//evil.com`,
-        headers: { host: hostHeader },
-      });
-      expect(redir.status).toBe(302);
-      expect(redir.headers.location).toBe(
-        `/ui/sessions/${canonicalId}?token=${uiToken}`,
-      );
-      expect(redir.headers["set-cookie"]).toBeUndefined();
-
-      // 3. Path traversal / protocol-relative / CRLF injection payloads return 404 without header injection
+      // 2. Path traversal / protocol-relative / CRLF injection payloads return 404 without header injection
       for (const badPath of [
         `/ui/sessions/..%2F..%2Fapi%2Fstatus?token=${uiToken}`,
         `/ui/sessions/%2F%2Fevil.com?token=${uiToken}`,
-        `/ui/sessions/s1%0d%0aX-Injected:%201?token=${uiToken}`,
+        `/ui/sessions/${canonicalId}%0d%0aX-Injected:%201?token=${uiToken}`,
       ]) {
         const res = await makeRawHttpRequest(port, {
           path: badPath,

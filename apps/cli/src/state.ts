@@ -122,7 +122,7 @@ export interface SearchIndexQueryResult {
   total: number;
   matches: SearchIndexMatch[];
 }
-const projectionVersion = 2;
+const projectionVersion = 1;
 export function swarmAlias(value: string): void {
   if (isBuiltinReference(value))
     syntax("Built-in names are reserved and cannot be used as a Swarm alias.");
@@ -241,13 +241,12 @@ export interface OpenDraftRecord {
   readonly updatedAt: string;
 }
 
-export const STATE_SCHEMA_VERSION = 3;
+export const STATE_SCHEMA_VERSION = 1;
 
 export class State {
   readonly db: DatabaseSync;
   readonly identity: string;
   readonly directory: string;
-  readonly legacyRegistrationCount: number;
   constructor(
     directory: string,
     private readonly builtins: readonly BuiltinAppEntry[] = [],
@@ -263,31 +262,14 @@ export class State {
         this.db.prepare("PRAGMA user_version").get()?.user_version ?? 0,
       );
       let fastOpen = false;
-      let hasLegacyUserRegistrations = false;
       let identityRow: Record<string, unknown> | undefined;
       if (
         schemaVersion === STATE_SCHEMA_VERSION &&
         this.db.prepare("PRAGMA journal_mode").get()?.journal_mode === "wal"
       ) {
-        const legacyTables = new Set(
-          this.db
-            .prepare(
-              "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('aliases','registrations','legacy_user_registrations')",
-            )
-            .all()
-            .map((row) => String(row.name)),
-        );
-        if (
-          !legacyTables.has("aliases") &&
-          !legacyTables.has("registrations")
-        ) {
-          identityRow = this.db.prepare("SELECT id FROM identity").get();
-          if (identityRow?.id !== undefined) {
-            fastOpen = true;
-            hasLegacyUserRegistrations = legacyTables.has(
-              "legacy_user_registrations",
-            );
-          }
+        identityRow = this.db.prepare("SELECT id FROM identity").get();
+        if (identityRow?.id !== undefined) {
+          fastOpen = true;
         }
       }
       if (!fastOpen) {
@@ -295,7 +277,6 @@ export class State {
         this.db.exec(`
       CREATE TABLE IF NOT EXISTS identity (id TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS config (key TEXT PRIMARY KEY, value TEXT NOT NULL);
-      DROP TABLE IF EXISTS aliases;
       CREATE TABLE IF NOT EXISTS swarms (cid TEXT PRIMARY KEY, alias TEXT UNIQUE);
       CREATE TABLE IF NOT EXISTS swarm_headers (account TEXT NOT NULL, swarm TEXT NOT NULL, value TEXT NOT NULL, PRIMARY KEY (account,swarm));
       CREATE TABLE IF NOT EXISTS swarm_projection_checkpoints (account TEXT NOT NULL, swarm TEXT NOT NULL, version INTEGER NOT NULL, state_cid TEXT NOT NULL, binding TEXT NOT NULL, PRIMARY KEY (account,swarm));
@@ -312,51 +293,14 @@ export class State {
       CREATE TABLE IF NOT EXISTS session_notes (session_id TEXT PRIMARY KEY, note TEXT, updated_at TEXT NOT NULL, version INTEGER NOT NULL CHECK (version >= 1));
       CREATE TABLE IF NOT EXISTS session_note_events (session_id TEXT NOT NULL, seq INTEGER NOT NULL CHECK (seq >= 1), created_at TEXT NOT NULL, previous_note TEXT, next_note TEXT, PRIMARY KEY (session_id, seq));`);
         this.transaction(() => {
-          if (
-            this.db
-              .prepare(
-                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='registrations'",
-              )
-              .get()
-          ) {
-            if (
-              this.db
-                .prepare(
-                  "SELECT 1 FROM sqlite_master WHERE type='table' AND name='legacy_user_registrations'",
-                )
-                .get()
-            )
-              throw new HostError(
-                "Both registrations and legacy_user_registrations exist in the state database. Preserve both tables and resolve the archive conflict before retrying; no User registrations were uploaded or deleted.",
-              );
-            this.db.exec(
-              "ALTER TABLE registrations RENAME TO legacy_user_registrations",
-            );
-          }
           if (!this.db.prepare("SELECT id FROM identity").get())
             this.db
               .prepare("INSERT INTO identity VALUES (?)")
               .run(randomUUID());
           this.db.exec(`PRAGMA user_version = ${STATE_SCHEMA_VERSION}`);
         });
-        hasLegacyUserRegistrations = Boolean(
-          this.db
-            .prepare(
-              "SELECT 1 FROM sqlite_master WHERE type='table' AND name='legacy_user_registrations'",
-            )
-            .get(),
-        );
         identityRow = this.db.prepare("SELECT id FROM identity").get();
       }
-      this.legacyRegistrationCount = hasLegacyUserRegistrations
-        ? Number(
-            this.db
-              .prepare(
-                "SELECT COUNT(*) AS count FROM legacy_user_registrations",
-              )
-              .get()!.count,
-          )
-        : 0;
       this.identity = String(identityRow!.id);
     } catch (error) {
       this.db.close();

@@ -1537,7 +1537,6 @@ export class DaemonClient {
       ): Promise<{
         items: ConfigItem[];
         saved?: Partial<Record<ConfigKey, ConfigValue>>;
-        legacyRegistrationCount?: number;
         stateDir?: string;
       }>;
     },

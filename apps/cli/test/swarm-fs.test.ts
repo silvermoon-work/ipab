@@ -40,8 +40,6 @@ const mockHooks = vi.hoisted(() => ({
   pointer: undefined as typeof SwarmModule.pointer | undefined,
   readSnapshot: undefined as typeof SwarmModule.readSnapshot | undefined,
   writeNamesHead: undefined as typeof SwarmModule.writeNamesHead | undefined,
-  prepareNamesPublication: undefined as
-    typeof SwarmModule.prepareNamesPublication | undefined,
   invalidateSwarmHeader: undefined as
     typeof SwarmModule.invalidateSwarmHeader | undefined,
 }));
@@ -74,12 +72,6 @@ vi.mock("../src/swarm.js", async (importOriginal) => {
       mockHooks.writeNamesHead
         ? mockHooks.writeNamesHead(...args)
         : actual.writeNamesHead(...args),
-    prepareNamesPublication: (
-      ...args: Parameters<typeof actual.prepareNamesPublication>
-    ) =>
-      mockHooks.prepareNamesPublication
-        ? mockHooks.prepareNamesPublication(...args)
-        : actual.prepareNamesPublication(...args),
     invalidateSwarmHeader: (
       ...args: Parameters<typeof actual.invalidateSwarmHeader>
     ) => {
@@ -97,7 +89,6 @@ function resetMocks(): void {
   mockHooks.pointer = undefined;
   mockHooks.readSnapshot = undefined;
   mockHooks.writeNamesHead = undefined;
-  mockHooks.prepareNamesPublication = undefined;
   mockHooks.invalidateSwarmHeader = undefined;
 }
 
@@ -172,7 +163,7 @@ async function makeV7Root(
     `title: root\nentry: ${entryFile}\ntype: ${typeFile}\n`,
   );
   const type = await putRaw(store, "contentType: application/json\n");
-  const entry = await putRaw(store, JSON.stringify({ v: 7 }));
+  const entry = await putRaw(store, JSON.stringify({}));
   const dir = await encodeUnixfsDirectory([
     { Name: ".bundle.yaml", Hash: manifest, Tsize: 40 },
     { Name: typeFile, Hash: type, Tsize: 30 },
@@ -181,13 +172,12 @@ async function makeV7Root(
   ]);
   await store.put(dir.cid, dir.bytes);
   const snapshot: SwarmModule.Snapshot = {
-    v: 2,
+    v: 1,
     names: {},
     stateBundle: {
       meta: FAKE_META,
       cid: dir.cid.toString(),
       unixfsRoot: {
-        version: 7,
         typeFile,
         entryFile,
       },
@@ -333,15 +323,14 @@ describe("Swarm UnixFS operation layer (swarm-fs)", { tags: ["unit"] }, () => {
   });
 
   // TC-S2
-  it("I12: guards current v7 root metadata including nested first segments, without reserving ipab or legacy paths", () => {
+  it("I12: guards current UnixFS root metadata including nested first segments, without reserving ipab or legacy paths", () => {
     const v7Default: SwarmModule.Snapshot = {
-      v: 2,
+      v: 1,
       names: {},
       stateBundle: {
         meta: FAKE_META,
         cid: "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi",
         unixfsRoot: {
-          version: 7,
           typeFile: ".bundle-type.yaml",
           entryFile: "swarm-root.json",
         },
@@ -353,14 +342,13 @@ describe("Swarm UnixFS operation layer (swarm-fs)", { tags: ["unit"] }, () => {
         meta: FAKE_META,
         cid: v7Default.stateBundle!.cid,
         unixfsRoot: {
-          version: 7,
           typeFile: "custom-type.yaml",
           entryFile: "custom-entry.json",
         },
       },
     };
     const v6Legacy: SwarmModule.Snapshot = {
-      v: 2,
+      v: 1,
       names: {},
     };
 
@@ -380,7 +368,6 @@ describe("Swarm UnixFS operation layer (swarm-fs)", { tags: ["unit"] }, () => {
       stateBundle: {
         ...v7Custom.stateBundle!,
         unixfsRoot: {
-          version: 7,
           typeFile: "types/root.yaml",
           entryFile: "meta/root.json",
         },
@@ -484,7 +471,7 @@ describe("Swarm UnixFS operation layer (swarm-fs)", { tags: ["unit"] }, () => {
       const rootLs = await listSwarmFsPath(env.context, LOCAL_SWARM_URL);
       expect(rootLs.virtual).toBe(false);
       expect(rootLs.readOnly).toBe(false);
-      expect(rootLs.snapshotVersion).toBe("v7");
+      expect(rootLs.snapshotVersion).toBe("unixfs");
       expect(rootLs.entries.map((e) => e.name)).toContain("items");
       expect(rootLs.entries.map((e) => e.name)).not.toContain(".bundle.yaml");
       expect(rootLs.entries[0]!.kind).toBe("unknown");
@@ -672,7 +659,7 @@ describe("Swarm UnixFS operation layer (swarm-fs)", { tags: ["unit"] }, () => {
         shouldRefresh: () => true,
       });
       expect(snapCtx.source).toBe("network");
-      expect(snapCtx.isV7).toBe(true);
+      expect(snapCtx.isUnixfs).toBe(true);
       expect(snapCtx.rootCid).toBe(fresh.rootCid.toString());
       expect(swarmHeaderSpy).toHaveBeenCalledTimes(1);
 
@@ -791,164 +778,32 @@ describe("Swarm UnixFS operation layer (swarm-fs)", { tags: ["unit"] }, () => {
   });
 
   // TC-S5
-  it("projects read-only virtual views for legacy v2-v6 Swarms and rejects fs writes/deletes", async () => {
+  it("rejects fs writes and deletes on non-UnixFS snapshots", async () => {
     const env = createLocalEnv();
     try {
       const cidFile = await putUnixfsFile(env.store, "file-a");
-      const cidDir = await putBundleDir(env.store, "bundle-b");
       const cidRaw = await putRaw(env.store, "raw-root");
-      const otherBytes = new TextEncoder().encode("other-codec");
-      const cidOther = CID.createV1(0x0129, await sha256.digest(otherBytes));
-      await env.store.put(cidOther, otherBytes);
-      const legacyRootCid = (await putCbor(env.store, { v: 6 })).toString();
+      const legacyRootCid = (await putCbor(env.store, { v: 1 })).toString();
 
-      const legacySnapshot: SwarmModule.Snapshot = {
-        v: 2,
+      const nonUnixfsSnapshot: SwarmModule.Snapshot = {
+        v: 1,
         names: {
           "docs/a": cidFile,
-          "docs/sub/b": cidDir,
-          "docs/other": cidOther,
-          "root-item": cidRaw,
         },
       };
       const legacyHeader = makeFakeHeader(
-        legacySnapshot,
+        nonUnixfsSnapshot,
         legacyRootCid,
         "network",
         "bafylegacyhead",
       );
-      mockHooks.localHeader = () => Promise.resolve(undefined);
-      mockHooks.swarmHeader = () => Promise.resolve(legacyHeader);
 
-      // 1. Non-recursive ls on "" and "docs"
-      const rootLs = await listSwarmFsPath(env.context, REMOTE_SWARM_URL);
-      expect(rootLs.virtual).toBe(true);
-      expect(rootLs.readOnly).toBe(true);
-      expect(rootLs.snapshotVersion).toBe("legacy");
-      expect(rootLs.entries).toEqual([
-        {
-          name: "docs",
-          path: "docs",
-          cid: null,
-          size: null,
-          kind: "directory",
-        },
-        {
-          name: "root-item",
-          path: "root-item",
-          cid: cidRaw.toString(),
-          size: null,
-          kind: "link",
-        },
-      ]);
-
-      const docsLs = await listSwarmFsPath(
-        env.context,
-        REMOTE_SWARM_URL,
-        "docs",
-      );
-      expect(docsLs.entries).toEqual([
-        {
-          name: "a",
-          path: "docs/a",
-          cid: cidFile.toString(),
-          size: null,
-          kind: "link",
-        },
-        {
-          name: "other",
-          path: "docs/other",
-          cid: cidOther.toString(),
-          size: null,
-          kind: "link",
-        },
-        {
-          name: "sub",
-          path: "docs/sub",
-          cid: null,
-          size: null,
-          kind: "directory",
-        },
-      ]);
-
-      // 2. Recursive ls on "" and "docs"
-      const rootRec = await listSwarmFsPath(env.context, REMOTE_SWARM_URL, "", {
-        recursive: true,
-      });
-      expect(rootRec.entries.map((e) => e.path)).toEqual([
-        "docs/a",
-        "docs/other",
-        "docs/sub/b",
-        "root-item",
-      ]);
-
-      const docsRec = await listSwarmFsPath(
-        env.context,
-        REMOTE_SWARM_URL,
-        "docs",
-        { recursive: true },
-      );
-      expect(docsRec.entries.map((e) => e.path)).toEqual([
-        "docs/a",
-        "docs/other",
-        "docs/sub/b",
-      ]);
-
-      // 3. ls on leaf name -> NOT_A_DIRECTORY; missing prefix -> PATH_NOT_FOUND
-      await expect(
-        listSwarmFsPath(env.context, REMOTE_SWARM_URL, "root-item"),
-      ).rejects.toMatchObject({ code: "NOT_A_DIRECTORY", exitCode: 1 });
-      await expect(
-        listSwarmFsPath(env.context, REMOTE_SWARM_URL, "nope"),
-      ).rejects.toMatchObject({ code: "PATH_NOT_FOUND", exitCode: 1 });
-
-      // 4. stat on "", "docs/a", "docs", "nope"
-      const statRoot = await statSwarmFsPath(
-        env.context,
-        REMOTE_SWARM_URL,
-        "/",
-      );
-      expect(statRoot.cid).toBe(legacyRootCid);
-      expect(statRoot.virtual).toBe(true);
-      expect(statRoot.readOnly).toBe(true);
-      expect(statRoot.snapshotVersion).toBe("legacy");
-      expect(statRoot.entryCount).toBe(2);
-
-      const statLeaf = await statSwarmFsPath(
-        env.context,
-        REMOTE_SWARM_URL,
-        "docs/a",
-      );
-      expect(statLeaf.cid).toBe(cidFile.toString());
-      expect(statLeaf.kind).toBe("file");
-
-      const statVirtualDir = await statSwarmFsPath(
-        env.context,
-        REMOTE_SWARM_URL,
-        "docs",
-      );
-      expect(statVirtualDir.cid).toBeNull();
-      expect(statVirtualDir.kind).toBe("directory");
-      expect(statVirtualDir.entryCount).toBe(3);
-
-      const statOther = await statSwarmFsPath(
-        env.context,
-        REMOTE_SWARM_URL,
-        "docs/other",
-      );
-      expect(statOther.kind).toBe("other");
-
-      await expect(
-        statSwarmFsPath(env.context, REMOTE_SWARM_URL, "nope"),
-      ).rejects.toMatchObject({ code: "PATH_NOT_FOUND", exitCode: 1 });
-
-      // 5. setSwarmFsPath & removeSwarmFsPath reject legacy Swarms
       mockHooks.pointer = () =>
         Promise.resolve({
           read: () => Promise.resolve(legacyHeader.head),
           write: vi.fn(),
         });
-      mockHooks.readSnapshot = () => Promise.resolve(legacySnapshot);
+      mockHooks.readSnapshot = () => Promise.resolve(nonUnixfsSnapshot);
 
       await expect(
         setSwarmFsPath(
@@ -1347,77 +1202,6 @@ describe("Swarm UnixFS operation layer (swarm-fs)", { tags: ["unit"] }, () => {
       );
       expect(unchangedRes.changed).toBe(false);
       expect(writeSpy).not.toHaveBeenCalled();
-
-      // 5. allowLegacyNames: true (auto-mapped operations & explicit legacyNames)
-      const legacySnapshot: SwarmModule.Snapshot = {
-        v: 2,
-        names: { old: cid1 },
-      };
-      mockHooks.readSnapshot = () => Promise.resolve(legacySnapshot);
-      const prepareSpy = vi.fn(() => Promise.resolve("bafylegacynew"));
-      mockHooks.prepareNamesPublication = prepareSpy;
-      writeSpy.mockResolvedValue({
-        cid: "bafylegacyhead2",
-        value: { root: "bafylegacynew" },
-      });
-
-      const legacyAuto = await commitSwarmPaths(env.context, REMOTE_SWARM_URL, {
-        allowLegacyNames: true,
-        refreshAfterCommit: false,
-        plan: () =>
-          Promise.resolve({
-            kind: "commit",
-            operations: [
-              { op: "set", path: "added", targetCid: cid2 },
-              { op: "delete", path: "old" },
-            ],
-            result: undefined,
-          }),
-      });
-      expect(legacyAuto.changed).toBe(true);
-      expect(legacyAuto.removedCids.get("old")?.toString()).toBe(
-        cid1.toString(),
-      );
-      expect(prepareSpy).toHaveBeenCalledWith(
-        env.context,
-        REMOTE_SWARM_URL,
-        legacySnapshot,
-        { added: cid2 },
-        [cid2.toString()],
-        [cid2.toString()],
-      );
-
-      const legacyExplicit = await commitSwarmPaths(
-        env.context,
-        REMOTE_SWARM_URL,
-        {
-          allowLegacyNames: true,
-          refreshAfterCommit: false,
-          plan: () =>
-            Promise.resolve({
-              kind: "commit",
-              operations: [],
-              legacyNames: { custom: cid3 },
-              recursiveRoots: [cid3.toString()],
-              result: "explicit",
-            }),
-        },
-      );
-      expect(legacyExplicit.result).toBe("explicit");
-
-      // Legacy auto-mapped delete of non-existent path fails
-      await expect(
-        commitSwarmPaths(env.context, REMOTE_SWARM_URL, {
-          allowLegacyNames: true,
-          refreshAfterCommit: false,
-          plan: () =>
-            Promise.resolve({
-              kind: "commit",
-              operations: [{ op: "delete", path: "missing-legacy" }],
-              result: undefined,
-            }),
-        }),
-      ).rejects.toThrow("Path does not exist");
     } finally {
       await env.cleanup();
     }

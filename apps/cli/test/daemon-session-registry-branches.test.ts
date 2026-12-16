@@ -783,20 +783,16 @@ describe(
       await reg.init();
 
       const listed = reg.listSessions();
-      expect(
-        listed.map((s) => `${s.legacySessionId ?? s.sessionId}:${s.status}`),
-      ).toEqual([
+      expect(listed.map((s) => `${s.sessionId}:${s.status}`)).toEqual([
         "s2:disconnected",
         "s3:disconnected",
         "s4:interrupted",
         "s5:disconnected",
         "s20:crashed",
       ]);
-      expect(reg.resolveSessionId("s5")).toBe("run-5");
+      expect(reg.resolveSessionId("run-5")).toBe("s5");
       expect(
-        reg
-          .listSessions({ includeCrashed: false })
-          .map((s) => s.legacySessionId ?? s.sessionId),
+        reg.listSessions({ includeCrashed: false }).map((s) => s.sessionId),
       ).toEqual(["s2", "s3", "s4", "s5"]);
       expect(reg.counts()).toEqual({
         activeSessions: 0,

@@ -56,7 +56,7 @@ export async function contentCar(
 }
 
 /**
- * Builds a CAR containing only the specified single blocks (non-recursive, e.g. v7 path
+ * Builds a CAR containing only the specified single blocks (non-recursive, e.g. UnixFS path
  * directory blocks) plus the full DAG closure of `recursiveRoots` (e.g. published target).
  */
 export async function shallowContentCar(

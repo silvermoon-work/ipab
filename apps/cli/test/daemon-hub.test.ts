@@ -2218,10 +2218,9 @@ describe(
         alias: "team",
       });
 
-      // Online status() and resolveSwarmPaths() must read v8 entry.json (not hardcode ipab/registry)
+      // Online status() and resolveSwarmPaths() must read Swarm root entry.json (not hardcode ipab/registry)
       const onlineStatus = await service.hubManager.status("team");
       expect(onlineStatus.meta).toEqual({
-        rootVersion: 8,
         appPath: "ipab/apps",
         bindingPath: "ipab/bindings",
         registryPath: "ipab/bindings",
@@ -2229,7 +2228,6 @@ describe(
         templatePath: "ipab/templates",
       });
       const resolvedOnline = await service.hubManager.resolveSwarmPaths("team");
-      expect(resolvedOnline.paths.rootVersion).toBe(8);
       expect(resolvedOnline.paths.bindingPath).toBe("ipab/bindings");
       expect(resolvedOnline.paths.appPath).toBe("ipab/apps");
 
@@ -2323,7 +2321,6 @@ describe(
       const offlineStatus = await service.hubManager.status("team");
       expect(offlineStatus.offline).toBe(true);
       expect(offlineStatus.meta).toEqual({
-        rootVersion: 8,
         appPath: "ipab/apps",
         bindingPath: "ipab/bindings",
         registryPath: "ipab/bindings",

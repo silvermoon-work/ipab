@@ -168,7 +168,6 @@ export interface SwarmDirectoryRawSnapshot {
     readonly bindingPath: string;
     readonly skillPath: string;
     readonly templatePath: string;
-    readonly rootVersion?: 7 | 8;
   };
   readonly appEntries: ReadonlyArray<{
     readonly name: string;
@@ -1401,9 +1400,6 @@ export function createLocalDirectorySource(
           bindingPath: meta.bindingPath,
           skillPath,
           templatePath: meta.templatePath,
-          ...(meta.rootVersion !== undefined
-            ? { rootVersion: meta.rootVersion }
-            : {}),
         },
         appEntries,
         bindings,

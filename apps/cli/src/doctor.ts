@@ -237,7 +237,7 @@ async function stateSnapshot(file: string, signal?: AbortSignal) {
     "STATE_SNAPSHOT_BUSY",
   );
 }
-const V7_ROOT_META_NAMES = new Set([
+const SWARM_ROOT_META_NAMES = new Set([
   ".bundle.yaml",
   ".bundle-type.yaml",
   "entry.json",
@@ -408,7 +408,7 @@ async function inspectLocalSwarmDag(
   for (const link of headNode.Links) {
     if (!link.Name) continue;
     const childCid = link.Hash.toV1().toString();
-    if (V7_ROOT_META_NAMES.has(link.Name)) {
+    if (SWARM_ROOT_META_NAMES.has(link.Name)) {
       if (!(await isLocalClosureComplete(blocksDir, childCid, signal, cache))) {
         rootMetadataBroken = true;
       }

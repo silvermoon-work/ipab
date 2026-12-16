@@ -48,6 +48,9 @@ const directories = [
   "hub-cache",
 ];
 const windows = () => process.platform === "win32";
+const windowsShortName = /^[^\\/:*?"<>|.]{1,8}(?:\.[^\\/:*?"<>|.]{1,3})?$/;
+const windowsShortTilde = /~\d+(?:\.|$)/;
+
 function unsafe(reason?: string): never {
   throw new HostError(
     "State storage requires a dedicated, account-only regular directory and files. " +
@@ -66,6 +69,48 @@ function inspect(stat: Stats, directory: boolean): void {
     unsafe();
 }
 
+// Accept only Windows 8.3 short-name aliases on existing regular directories
+// that resolve to the exact same directory identity (dev + ino). Symlinks,
+// junctions, mount points, SUBST drives, and arbitrary redirects fail.
+function isWindowsShortNameAlias(rawPath: string, realPath: string): boolean {
+  if (!/^[A-Za-z]:\\/.test(rawPath) || !/^[A-Za-z]:\\/.test(realPath))
+    return false;
+  const rawParts = rawPath.split("\\");
+  const realParts = realPath.split("\\");
+  if (
+    rawParts.length !== realParts.length ||
+    rawParts[0]!.toLowerCase() !== realParts[0]!.toLowerCase()
+  )
+    return false;
+  for (let i = 1; i < rawParts.length; i++) {
+    const rawPart = rawParts[i]!;
+    const realPart = realParts[i]!;
+    if (rawPart.toLowerCase() === realPart.toLowerCase()) continue;
+    if (!windowsShortName.test(rawPart) || !windowsShortTilde.test(rawPart))
+      return false;
+    const rawPrefix = rawParts.slice(0, i + 1).join("\\");
+    const realPrefix = realParts.slice(0, i + 1).join("\\");
+    const rawInfo = lstatSync(rawPrefix, {
+      throwIfNoEntry: false,
+      bigint: true,
+    });
+    const realInfo = lstatSync(realPrefix, {
+      throwIfNoEntry: false,
+      bigint: true,
+    });
+    if (
+      !rawInfo ||
+      !realInfo ||
+      !rawInfo.isDirectory() ||
+      !realInfo.isDirectory() ||
+      rawInfo.dev !== realInfo.dev ||
+      rawInfo.ino !== realInfo.ino
+    )
+      return false;
+  }
+  return true;
+}
+
 function checkLocation(directory: string, env: NodeJS.ProcessEnv): void {
   if (dirname(directory) === directory) unsafe();
   if (
@@ -77,32 +122,32 @@ function checkLocation(directory: string, env: NodeJS.ProcessEnv): void {
         .some((part) => /[. ]$|:/.test(part)))
   )
     unsafe();
-  for (const reserved of [
-    homedir(),
-    env.HOME,
-    env.USERPROFILE,
-    env.LOCALAPPDATA,
-    env.XDG_DATA_HOME,
-    tmpdir(),
-    process.cwd(),
-  ]) {
-    if (!reserved) continue;
-    const tail = relative(directory, reserved);
-    if (!isAbsolute(tail) && !tail.startsWith(`..${sep}`) && tail !== "..")
-      unsafe();
-  }
   // Never create a child through a junction/symlink, or below a replaceable
   // POSIX ancestor. A sticky, system-owned temporary directory is OK.
+  let canonicalDirectory = directory;
   let parent = dirname(directory);
   let canonical = !windows();
-  if (!canonical && lstatSync(directory, { throwIfNoEntry: false })) {
-    if (relative(directory, realpathSync.native(directory))) unsafe();
-    canonical = true;
+  const rootInfo = lstatSync(directory, { throwIfNoEntry: false });
+  if (rootInfo) {
+    if (!rootInfo.isDirectory()) unsafe();
+    if (!canonical) {
+      const real = realpathSync.native(directory);
+      if (relative(directory, real)) {
+        if (!isWindowsShortNameAlias(directory, real)) unsafe();
+        canonicalDirectory = real;
+      }
+      canonical = true;
+    }
   }
   for (;;) {
     const info = lstatSync(parent, { throwIfNoEntry: false });
     if (info && !canonical) {
-      if (relative(parent, realpathSync.native(parent))) unsafe();
+      if (!info.isDirectory()) unsafe();
+      const real = realpathSync.native(parent);
+      if (relative(parent, real)) {
+        if (!isWindowsShortNameAlias(parent, real)) unsafe();
+        canonicalDirectory = join(real, relative(parent, directory));
+      }
       canonical = true;
     }
     if (
@@ -116,6 +161,38 @@ function checkLocation(directory: string, env: NodeJS.ProcessEnv): void {
     const next = dirname(parent);
     if (parent === next) break;
     parent = next;
+  }
+  const candidates =
+    canonicalDirectory === directory
+      ? [directory]
+      : [directory, canonicalDirectory];
+  for (const reserved of [
+    homedir(),
+    env.HOME,
+    env.USERPROFILE,
+    env.LOCALAPPDATA,
+    env.XDG_DATA_HOME,
+    tmpdir(),
+    process.cwd(),
+  ]) {
+    if (!reserved) continue;
+    const targets = [reserved];
+    if (windows()) {
+      try {
+        if (lstatSync(reserved, { throwIfNoEntry: false })) {
+          targets.push(realpathSync.native(reserved));
+        }
+      } catch {
+        // Ignore unreadable environment paths; raw path is still checked.
+      }
+    }
+    for (const candidate of candidates) {
+      for (const target of targets) {
+        const tail = relative(candidate, target);
+        if (!isAbsolute(tail) && !tail.startsWith(`..${sep}`) && tail !== "..")
+          unsafe();
+      }
+    }
   }
 }
 

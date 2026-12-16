@@ -571,7 +571,10 @@ export const COMMAND_SPECS: Readonly<Record<string, CommandSpec>> = {
       "--open          Open the session URL in the browser (default: --open; pass --no-open to suppress browser launch)",
       "--no-open       Print the URL without launching a browser",
     ],
-    examples: ["ipab session view s1", "ipab session view s1 --no-open --json"],
+    examples: [
+      "ipab session view 550e8400-e29b-41d4-a716-446655440000",
+      "ipab session view 550e8400-e29b-41d4-a716-446655440000 --no-open --json",
+    ],
   },
   "session call": {
     path: "session call",
@@ -592,8 +595,8 @@ export const COMMAND_SPECS: Readonly<Record<string, CommandSpec>> = {
       "--args-file PATH  Path to a JSON file containing a tool argument object",
     ],
     examples: [
-      "ipab session call s1 list_items --args '{\"limit\":10}'",
-      "ipab session call s1 save --args-file ./args.json --json",
+      "ipab session call 550e8400-e29b-41d4-a716-446655440000 list_items --args '{\"limit\":10}'",
+      "ipab session call 550e8400-e29b-41d4-a716-446655440000 save --args-file ./args.json --json",
     ],
   },
   "session close": {
@@ -612,8 +615,8 @@ export const COMMAND_SPECS: Readonly<Record<string, CommandSpec>> = {
       "--publish TARGET  Publish confirmed output CID to TARGET after graceful exit",
     ],
     examples: [
-      "ipab session close s1",
-      "ipab session close s1 --publish ipab://local/docs/updated",
+      "ipab session close 550e8400-e29b-41d4-a716-446655440000",
+      "ipab session close 550e8400-e29b-41d4-a716-446655440000 --publish ipab://local/docs/updated",
     ],
   },
   "session kill": {
@@ -627,7 +630,7 @@ export const COMMAND_SPECS: Readonly<Record<string, CommandSpec>> = {
     acceptsSwarm: "none",
     acceptsJson: true,
     arguments: ["SESSION_ID  Session ID to kill"],
-    examples: ["ipab session kill s1"],
+    examples: ["ipab session kill 550e8400-e29b-41d4-a716-446655440000"],
   },
   "session rm": {
     path: "session rm",
@@ -652,7 +655,7 @@ export const COMMAND_SPECS: Readonly<Record<string, CommandSpec>> = {
       "--yes             Skip interactive confirmation",
     ],
     examples: [
-      "ipab session rm s1 s2",
+      "ipab session rm 550e8400-e29b-41d4-a716-446655440000 6ba7b810-9dad-11d1-80b4-00c04fd430c8",
       "ipab session rm --status finished --yes",
       "ipab session rm --since 2026-01-01T00:00:00Z --delete-output --yes",
     ],

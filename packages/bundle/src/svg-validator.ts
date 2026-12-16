@@ -302,7 +302,7 @@ function validateAttribute(
   rawValue: string,
 ): SvgValidationResult | null {
   const lowerName = attrName.toLowerCase();
-  const colonIdx = lowerName.indexOf(":");
+  const colonIdx = lowerName.lastIndexOf(":");
   const localLower =
     colonIdx === -1 ? lowerName : lowerName.slice(colonIdx + 1);
 
@@ -326,7 +326,7 @@ function validateAttribute(
     return null;
   }
 
-  if (lowerName === "href" || lowerName === "xlink:href") {
+  if (localLower === "href") {
     if (!isSafeFragmentReference(decoded)) {
       return fail(
         "SVG_UNSAFE_URI",
@@ -336,7 +336,7 @@ function validateAttribute(
     return null;
   }
 
-  if (lowerName === "style") {
+  if (localLower === "style") {
     return validateCssContent(decoded);
   }
 
@@ -431,7 +431,7 @@ export function validateSafeStaticSvg(bytes: Uint8Array): SvgValidationResult {
   let elementCount = 0;
   const stack: Array<{ readonly tagName: string; readonly localName: string }> =
     [];
-  let styleBuffer: string[] | null = null;
+  const styleBuffers: string[][] = [];
 
   while (pos < len) {
     const ch = text[pos]!;
@@ -448,8 +448,8 @@ export function validateSafeStaticSvg(bytes: Uint8Array): SvgValidationResult {
             "Unexpected text outside the root <svg> element.",
           );
         }
-      } else if (styleBuffer !== null) {
-        styleBuffer.push(decodeXmlEntities(chunk));
+      } else if (styleBuffers.length > 0) {
+        styleBuffers[styleBuffers.length - 1]!.push(decodeXmlEntities(chunk));
       }
       pos = nextTag === -1 ? len : nextTag;
       continue;
@@ -510,17 +510,15 @@ export function validateSafeStaticSvg(bytes: Uint8Array): SvgValidationResult {
           return fail("SVG_INVALID_XML", "Unterminated CDATA section.");
         }
         const top = stack[stack.length - 1];
-        if (
-          top === undefined ||
-          top.localName !== "style" ||
-          styleBuffer === null
-        ) {
+        if (top === undefined || top.localName !== "style") {
           return fail(
             "SVG_INVALID_XML",
             "CDATA sections are only permitted inside <style> elements.",
           );
         }
-        styleBuffer.push(text.slice(pos + 9, endCdata));
+        styleBuffers[styleBuffers.length - 1]!.push(
+          text.slice(pos + 9, endCdata),
+        );
         pos = endCdata + 3;
         continue;
       }
@@ -579,9 +577,9 @@ export function validateSafeStaticSvg(bytes: Uint8Array): SvgValidationResult {
           `Mismatched XML closing tag "</${closeName}>".`,
         );
       }
-      if (popped.localName === "style" && styleBuffer !== null) {
-        const styleError = validateCssContent(styleBuffer.join(""));
-        styleBuffer = null;
+      if (popped.localName === "style") {
+        const closedStyleBuffer = styleBuffers.pop()!;
+        const styleError = validateCssContent(closedStyleBuffer.join(""));
         if (styleError !== null) return styleError;
       }
       pos = afterName + 1;
@@ -737,7 +735,7 @@ export function validateSafeStaticSvg(bytes: Uint8Array): SvgValidationResult {
     if (!selfClosing) {
       stack.push({ tagName, localName: classified.localName });
       if (classified.localName === "style") {
-        styleBuffer = [];
+        styleBuffers.push([]);
       }
     }
 

@@ -340,6 +340,21 @@ export async function resolveLocalPathIfPresent(
   }
 }
 
+export function resolveLocalBindingTarget(input: string): string {
+  if (/^(ipab|ipfs):\/\//i.test(input)) return input;
+  if (isBuiltinReference(input)) {
+    return parseBuiltinUri(input)?.uri ?? input;
+  }
+  if (parseNameReference(input)) return input;
+  try {
+    CID.parse(input);
+    return input;
+  } catch {
+    /* Not a CID. */
+  }
+  return resolve(input);
+}
+
 export async function resolveOpenOrExecTarget(
   input: string,
   explicitSwarm?: string,

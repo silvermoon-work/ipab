@@ -1080,7 +1080,7 @@ export const DAEMON_STATIC_TOOLS: readonly Tool[] = [
         app: {
           type: "string",
           description:
-            "App name in ipab/apps/<name>, ipab:// URI, or exact App Bundle CID.",
+            "App name in ipab/apps/<name>, ipab:// URI, or exact App Bundle CID (use the full App CID directly for registry-only Apps).",
         },
         swarm: { type: "string", description: "Swarm alias or URL." },
       },
@@ -1102,7 +1102,8 @@ export const DAEMON_STATIC_TOOLS: readonly Tool[] = [
         },
         appRef: {
           type: "string",
-          description: "App Bundle CID, ipab:// URI, or builtin:// reference.",
+          description:
+            "App Bundle CID, ipab:// URI, builtin:// reference, local .car file path, or local Bundle directory path.",
         },
         swarm: { type: "string", description: "Swarm alias or URL." },
         replace: {

@@ -42,10 +42,17 @@ export type DiscoveryDeclarationReadResult =
   | {
       readonly status: "declared";
       readonly discovery: AppStaticDiscovery;
+      readonly error?: undefined;
     }
   | {
-      readonly status: "missing" | "invalid";
+      readonly status: "missing";
       readonly discovery: null;
+      readonly error?: undefined;
+    }
+  | {
+      readonly status: "invalid";
+      readonly discovery: null;
+      readonly error: string;
     };
 
 function codePointCompare(a: string, b: string): number {
@@ -156,15 +163,18 @@ export async function readDiscoveryDeclaration(
   bundle: Pick<ContentBundle, "files" | "readFile">,
   signal?: AbortSignal,
 ): Promise<DiscoveryDeclarationReadResult> {
-  const invalid: DiscoveryDeclarationReadResult = {
+  const invalid = (error: string): DiscoveryDeclarationReadResult => ({
     status: "invalid",
     discovery: null,
-  };
+    error,
+  });
   if (!bundle.files.includes(discoveryResourcePath)) {
     return bundle.files.some((file) =>
       file.startsWith(`${discoveryResourcePath}/`),
     )
-      ? invalid
+      ? invalid(
+          `App discovery resource "${discoveryResourcePath}" must be a file, not a directory.`,
+        )
       : { status: "missing", discovery: null };
   }
 
@@ -178,7 +188,11 @@ export async function readDiscoveryDeclaration(
     for await (const part of stream) {
       signal?.throwIfAborted();
       total += part.byteLength;
-      if (total > maxDiscoveryBytes) return invalid;
+      if (total > maxDiscoveryBytes) {
+        return invalid(
+          `App discovery resource "${discoveryResourcePath}" exceeds maximum size of ${String(maxDiscoveryBytes)} bytes.`,
+        );
+      }
       chunks.push(part);
     }
     const merged = new Uint8Array(total);
@@ -190,18 +204,26 @@ export async function readDiscoveryDeclaration(
     const text = new TextDecoder("utf-8", { fatal: true }).decode(merged);
     const parsed: unknown = JSON.parse(text);
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-      return invalid;
+      return invalid(
+        `App discovery resource "${discoveryResourcePath}" must be a JSON object.`,
+      );
     }
     const record = parsed as Record<string, unknown>;
-    if (
-      record.version !== 1 ||
-      Object.keys(record).some((key) => !allowedSerializedKeys.has(key))
-    ) {
-      return invalid;
+    if (record.version !== 1) {
+      return invalid("App discovery.version must be 1.");
+    }
+    const unknownKeys = Object.keys(record).filter(
+      (key) => !allowedSerializedKeys.has(key),
+    );
+    if (unknownKeys.length > 0) {
+      return invalid(
+        `App discovery contains unsupported field(s): ${unknownKeys.join(", ")}. Supported fields are version, mode, capabilities, tags, and summary.`,
+      );
     }
     const discovery = normalizeDiscoveryFields(record, true);
     return { status: "declared", discovery };
-  } catch {
-    return invalid;
+  } catch (err) {
+    const reason = err instanceof Error ? err.message : String(err);
+    return invalid(reason);
   }
 }

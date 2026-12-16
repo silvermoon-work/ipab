@@ -66,6 +66,7 @@ export interface AppCompactSummary {
   readonly source: "apps" | "registry-only" | "both";
   readonly discovery: AppStaticDiscovery | null;
   readonly discoveryStatus: "declared" | "missing" | "invalid";
+  readonly discoveryError?: string | null;
   readonly isDefault?: boolean;
   readonly declaredSupport?: boolean;
   readonly metadataAvailable: boolean;
@@ -216,6 +217,7 @@ interface DecodedAppStaticInfo {
   readonly sourceCid: string | null;
   readonly discovery: AppStaticDiscovery | null;
   readonly discoveryStatus: "declared" | "missing" | "invalid";
+  readonly discoveryError: string | null;
   readonly embedCapability: "declared" | "missing" | "invalid";
   readonly supportedSchemaBlocks: ReadonlyMap<string, BundleType>;
   readonly metadataAvailable: boolean;
@@ -435,6 +437,7 @@ async function decodeAppStatic(
     sourceCid: null,
     discovery: null,
     discoveryStatus: "missing",
+    discoveryError: null,
     embedCapability: "missing",
     supportedSchemaBlocks: new Map(),
     metadataAvailable: false,
@@ -503,11 +506,14 @@ async function decodeAppStatic(
         : null;
 
   const discoveryResult = await readDiscoveryDeclaration(bundle, signal);
+  const discoveryError =
+    discoveryResult.status === "invalid" ? discoveryResult.error : null;
   const capabilityResult = await readCapabilityDeclaration(bundle, signal);
 
   let supportedSchemaBlocks: ReadonlyMap<string, BundleType> = new Map();
   let metadataAvailable = true;
-  let degradedReason: string | null = null;
+  let degradedReason: string | null =
+    discoveryError !== null ? `DISCOVERY_INVALID: ${discoveryError}` : null;
 
   const schemasFilePath = desc.supportedSchemas ?? supportedSchemasPath;
   const hasSchemasFile =
@@ -540,6 +546,7 @@ async function decodeAppStatic(
     sourceCid: desc.source?.cid ?? null,
     discovery: discoveryResult.discovery,
     discoveryStatus: discoveryResult.status,
+    discoveryError,
     embedCapability: capabilityResult.status,
     supportedSchemaBlocks,
     metadataAvailable,
@@ -855,6 +862,9 @@ export class SwarmDirectoryAggregator {
         source,
         discovery: decoded.discovery,
         discoveryStatus: decoded.discoveryStatus,
+        ...(decoded.discoveryError
+          ? { discoveryError: decoded.discoveryError }
+          : {}),
         ...(extra?.isDefault !== undefined
           ? { isDefault: extra.isDefault }
           : {}),
@@ -960,10 +970,10 @@ export class SwarmDirectoryAggregator {
           })
         : null;
 
-      // Candidate apps: all apps registered in appPath/* that declare support for schemaCid,
+      // Candidate apps: all known apps (including registry-only apps) that declare support for schemaCid,
       // plus defaultApp if present and not already included.
       const candidateCids = new Set<string>();
-      for (const appCid of appNamesByCid.keys()) {
+      for (const appCid of allAppCids) {
         if (decodedApps.get(appCid)?.supportedSchemaBlocks.has(schemaCid)) {
           candidateCids.add(appCid);
         }

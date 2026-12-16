@@ -99,6 +99,7 @@ async function buildAppCar(options: {
   readonly description?: string;
   readonly supportedTypes?: readonly BundleType[];
   readonly discovery?: Parameters<typeof buildDiscoveryDeclaration>[0];
+  readonly rawDiscoveryJson?: string;
 }): Promise<{ cid: string; carBytes: Uint8Array }> {
   const files: Record<string, string | Uint8Array> = {
     ".bundle.yaml": JSON.stringify({
@@ -125,7 +126,9 @@ async function buildAppCar(options: {
       hasSchemas = true;
     }
   }
-  if (options.discovery !== undefined) {
+  if (options.rawDiscoveryJson !== undefined) {
+    files[discoveryResourcePath] = options.rawDiscoveryJson;
+  } else if (options.discovery !== undefined) {
     const json = buildDiscoveryDeclaration(options.discovery);
     if (json !== undefined) {
       files[discoveryResourcePath] = json;
@@ -591,5 +594,200 @@ describe(
       ]);
       expect(badRmExpect.code).toBe(2);
     });
+
+    it("surfaces invalid discovery diagnostics, caller-cwd binding inspect errors, empty-state hints, swarm status counts, and local display", async () => {
+      const baseDir = await mkdtemp(
+        join(await realpath(tmpdir()), "ipab-disc-ux-"),
+      );
+      const callerDir = await mkdtemp(
+        join(await realpath(tmpdir()), "ipab-disc-caller-"),
+      );
+      dirs.push(baseDir, callerDir);
+      const stateDir = join(baseDir, "state");
+      const homeDir = join(baseDir, "home");
+      const env = {
+        ...process.env,
+        HOME: homeDir,
+        USERPROFILE: homeDir,
+        IPAB_STATE_DIR: stateDir,
+      };
+
+      const service = await DaemonService.create({ stateDir, env });
+      cleanups.push(() => service.close());
+      const closeDaemon = await serveDaemon(stateDir, {
+        port: 0,
+        env,
+        publishEndpoint: true,
+        onEndpoint: (info) => {
+          service.setDaemonPort(info.port);
+        },
+        apiHandler: createDaemonApiHandler(service),
+      });
+      cleanups.push(() => closeDaemon());
+
+      const docSchemaCid = (await encodeSchema(DOC_SCHEMA)).cid.toString();
+      const boardSchemaCid = (await encodeSchema(BOARD_SCHEMA)).cid.toString();
+
+      // Build an App with an invalid ipab-discovery.v1.json (unsupported field)
+      const invalidDiscApp = await buildAppCar({
+        name: "Bad Discovery App",
+        supportedTypes: [DOC_SCHEMA],
+        rawDiscoveryJson: JSON.stringify({
+          version: 1,
+          mode: "editor",
+          unknownField: true,
+        }),
+      });
+      const invalidCarPath = join(baseDir, "bad-disc.car");
+      await writeFile(invalidCarPath, invalidDiscApp.carBytes);
+
+      // Build a sample content CAR inside callerDir to test relative-path binding inspect
+      const sampleDoc = await createCarBytes({
+        ".bundle.yaml": [
+          'title: "Caller Note"',
+          "entry: note.md",
+          "type: .bundle-type.yaml",
+        ].join("\n"),
+        ".bundle-type.yaml": JSON.stringify(DOC_SCHEMA),
+        "note.md": "# Caller Note\n",
+      });
+      await writeFile(join(callerDir, "caller-note.car"), sampleDoc.carBytes);
+
+      // Empty state before registering any Apps
+      const emptyApps = await cli(stateDir, ["app", "list"], { env });
+      expect(emptyApps.code, emptyApps.err).toBe(0);
+      expect(emptyApps.out).toContain("No Apps registered in this Swarm");
+
+      // Register the invalid-discovery App -> app set text output warns with exact reason
+      const setBad = await cli(
+        stateDir,
+        ["app", "set", "bad-disc", invalidCarPath],
+        { env },
+      );
+      expect(setBad.code, setBad.err).toBe(0);
+      expect(setBad.out).toContain("Warning:");
+      expect(setBad.out).toContain("unsupported field(s): unknownField");
+
+      // app inspect text output and JSON both expose discovery validation failure
+      const inspBadText = await cli(stateDir, ["app", "inspect", "bad-disc"], {
+        env,
+      });
+      expect(inspBadText.code, inspBadText.err).toBe(0);
+      expect(inspBadText.out).toContain("Discovery: invalid");
+      expect(inspBadText.out).toContain("unsupported field(s): unknownField");
+
+      const inspBadJson = await cli(
+        stateDir,
+        ["app", "inspect", "bad-disc", "--json"],
+        { env },
+      );
+      expect(inspBadJson.code, inspBadJson.err).toBe(0);
+      const parsedBad = JSON.parse(inspBadJson.out) as {
+        app: {
+          discoveryStatus: string;
+          degradedReason: string | null;
+          discoveryError?: string | null;
+        };
+      };
+      expect(parsedBad.app.discoveryStatus).toBe("invalid");
+      expect(parsedBad.app.degradedReason).toContain("unknownField");
+      expect(parsedBad.app.discoveryError).toContain("unknownField");
+
+      // app list -q unmatched distinguishes query miss from empty Swarm
+      const appQueryMiss = await cli(
+        stateDir,
+        ["app", "list", "-q", "zzz-no-match"],
+        { env },
+      );
+      expect(appQueryMiss.code, appQueryMiss.err).toBe(0);
+      expect(appQueryMiss.out).toContain(
+        'No Apps matching query "zzz-no-match"',
+      );
+      expect(appQueryMiss.out).not.toContain("No Apps registered");
+
+      // bare binding list with 0 bindings also hints --all
+      const bindEmptyBare = await cli(stateDir, ["binding", "list"], { env });
+      expect(bindEmptyBare.code, bindEmptyBare.err).toBe(0);
+      expect(bindEmptyBare.out).toContain("--all");
+
+      // binding list -q without --all hints --all; --all uses Types: header and hints --json for full CIDs
+      const bindQueryMiss = await cli(
+        stateDir,
+        ["binding", "list", "-q", "Markdown"],
+        { env },
+      );
+      expect(bindQueryMiss.code, bindQueryMiss.err).toBe(0);
+      expect(bindQueryMiss.out).toContain("--all");
+
+      const bindAll = await cli(stateDir, ["binding", "list", "--all"], {
+        env,
+      });
+      expect(bindAll.code, bindAll.err).toBe(0);
+      expect(bindAll.out).toContain("Types: 1");
+      expect(bindAll.out).not.toContain("Bindings: 1");
+      expect(bindAll.out).toContain("--json");
+
+      // swarm status shows Root Version and Apps count
+      const statusRes = await cli(stateDir, ["swarm", "status"], { env });
+      expect(statusRes.code, statusRes.err).toBe(0);
+      expect(statusRes.out).toContain("Root Version: v8");
+      expect(statusRes.out).toContain("Apps: 1");
+
+      // binding set and binding resolve display "local" instead of example.invalid
+      const bindSetRes = await cli(
+        stateDir,
+        ["binding", "set", docSchemaCid, "bad-disc", "--swarm", "local"],
+        { env },
+      );
+      expect(bindSetRes.code, bindSetRes.err).toBe(0);
+      expect(bindSetRes.out).toContain(`local: ${docSchemaCid}`);
+      expect(bindSetRes.out).not.toContain("example.invalid");
+
+      const bindResolveOk = await cli(
+        stateDir,
+        ["binding", "resolve", docSchemaCid, "--swarm", "local"],
+        { env },
+      );
+      expect(bindResolveOk.code, bindResolveOk.err).toBe(0);
+      expect(bindResolveOk.out).toContain("Source: local");
+      expect(bindResolveOk.out).not.toContain("example.invalid");
+
+      const bindResolveMiss = await cli(
+        stateDir,
+        ["binding", "resolve", boardSchemaCid, "--swarm", "local"],
+        { env },
+      );
+      expect(bindResolveMiss.code).not.toBe(0);
+      expect(bindResolveMiss.err).toContain("in Swarm local.");
+      expect(bindResolveMiss.err).not.toContain("example.invalid");
+
+      // binding inspect resolves relative paths against caller cwd and gives clear guidance on invalid names
+      const prevCwd = process.cwd();
+      const realCallerDir = await realpath(callerDir);
+      process.chdir(realCallerDir);
+      try {
+        const inspectRelOk = await cli(
+          stateDir,
+          ["binding", "inspect", "caller-note.car", "--json"],
+          { env },
+        );
+        expect(inspectRelOk.code, inspectRelOk.err).toBe(0);
+        expect(
+          (JSON.parse(inspectRelOk.out) as { schemaCid: string }).schemaCid,
+        ).toBe(docSchemaCid);
+
+        const inspectInvalid = await cli(
+          stateDir,
+          ["binding", "inspect", "Team Note"],
+          { env },
+        );
+        expect(inspectInvalid.code).toBe(2);
+        expect(inspectInvalid.err).toContain(join(realCallerDir, "Team Note"));
+        expect(inspectInvalid.err).toContain("Schema CID");
+        expect(inspectInvalid.err).toContain("builtin://schema/<name>");
+      } finally {
+        process.chdir(prevCwd);
+      }
+    }, 30_000);
   },
 );

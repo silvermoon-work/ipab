@@ -647,6 +647,7 @@ export async function inspectSwarmStatus(
       stopAtBundle: true,
     },
   );
+  const appPrefix = `${meta.appPath}/`;
   const templatePrefix = `${meta.templatePath}/`;
   const globalSkillPrefix = meta.skillPath
     ? `${meta.skillPath}/global/`
@@ -655,12 +656,14 @@ export async function inspectSwarmStatus(
     ? `${meta.skillPath}/types/`
     : undefined;
   const registryPrefix = `${meta.registryPath}/`;
+  let apps = 0;
   let templates = 0;
   let globalSkills = 0;
   let typeSkills = 0;
   let registrations = 0;
   for (const entry of walked.entries) {
-    if (entry.name.startsWith(templatePrefix)) templates++;
+    if (entry.name.startsWith(appPrefix)) apps++;
+    else if (entry.name.startsWith(templatePrefix)) templates++;
     else if (globalSkillPrefix && entry.name.startsWith(globalSkillPrefix))
       globalSkills++;
     else if (typeSkillPrefix && entry.name.startsWith(typeSkillPrefix))
@@ -685,6 +688,7 @@ export async function inspectSwarmStatus(
     },
     local: {
       names: walked.entries.length,
+      apps,
       templates,
       skills,
       globalSkills,

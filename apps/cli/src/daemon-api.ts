@@ -5009,17 +5009,37 @@ export class DaemonService {
     let resolvedSchemaCid: string;
     let resolvedTarget: string | null = null;
 
+    const resolveTargetSchema = async (rawTarget: string): Promise<string> => {
+      try {
+        return await this.resolveBundleSchemaCid(
+          rawTarget,
+          resolvedSwarm,
+          diagnostic,
+          refresh,
+          signal,
+        );
+      } catch (cause) {
+        if (
+          cause instanceof HostError &&
+          (cause.message.startsWith("Local bundle input does not exist:") ||
+            cause.message.startsWith("Local bundle input must be"))
+        ) {
+          throw new HostError(
+            `Invalid binding inspect target "${rawTarget}": ${cause.message.replace(/\s*Pass a Bundle directory[\s\S]*$/, "")} Pass a Schema CID, builtin://schema/<name>, a Bundle CID, an ipab:// URI, or an existing local Bundle directory / .car file.`,
+            2,
+            "VALIDATION_ERROR",
+            "validation",
+          );
+        }
+        throw cause;
+      }
+    };
+
     if (schemaCidParam !== undefined) {
       resolvedSchemaCid = this.state.resolve(schemaAlias(schemaCidParam), true);
     } else if (targetParam !== undefined) {
       resolvedTarget = targetParam;
-      resolvedSchemaCid = await this.resolveBundleSchemaCid(
-        targetParam,
-        resolvedSwarm,
-        diagnostic,
-        refresh,
-        signal,
-      );
+      resolvedSchemaCid = await resolveTargetSchema(targetParam);
     } else {
       let maybeSchema: string | undefined;
       try {
@@ -5034,13 +5054,7 @@ export class DaemonService {
         resolvedSchemaCid = maybeSchema;
       } else {
         resolvedTarget = targetOrSchemaParam!;
-        resolvedSchemaCid = await this.resolveBundleSchemaCid(
-          targetOrSchemaParam!,
-          resolvedSwarm,
-          diagnostic,
-          refresh,
-          signal,
-        );
+        resolvedSchemaCid = await resolveTargetSchema(targetOrSchemaParam!);
       }
     }
 
@@ -5193,7 +5207,7 @@ export class DaemonService {
         );
         if (association) {
           appCid = association.appCid;
-          source = url;
+          source = isLocalSwarm(url) ? LOCAL_SWARM_ALIAS : url;
         }
       } finally {
         await this.finishSwarmContext(ctx);
@@ -5210,8 +5224,9 @@ export class DaemonService {
     }
 
     if (!appCid || !source) {
+      const displaySwarm = isLocalSwarm(url) ? LOCAL_SWARM_ALIAS : url;
       throw new HostError(
-        `No App registered for Schema ${schemaCid} in Swarm ${url}.`,
+        `No App registered for Schema ${schemaCid} in Swarm ${displaySwarm}.`,
         1,
         "NOT_FOUND",
         "validation",

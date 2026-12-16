@@ -10693,9 +10693,6 @@ export class DaemonService {
           : undefined;
         const entries = await Promise.all(
           rawEntries.map(async (record) => {
-            if (record.kind === "directory") {
-              return { ...record, kind: "dir" };
-            }
             if (
               record.kind === "unknown" &&
               store &&
@@ -10707,7 +10704,7 @@ export class DaemonService {
                 const meta = inspectBlockMetadata(parsedCid, bytes);
                 return {
                   ...record,
-                  kind: meta.kind === "directory" ? "dir" : meta.kind,
+                  kind: meta.kind,
                 };
               } catch {
                 return record;
@@ -11593,7 +11590,7 @@ export class DaemonService {
                 if (foundTyped) {
                   cid = foundTyped.cid;
                   skillName = foundTyped.name;
-                } else {
+                } else if (skill.startsWith("builtin://")) {
                   const resolved = await resolveReference(
                     ctx,
                     skill,
@@ -11601,6 +11598,13 @@ export class DaemonService {
                     (localRef) => this.state.resolve(localRef),
                   );
                   cid = resolved.cid;
+                } else {
+                  throw new HostError(
+                    `Skill "${skill}" was not found.`,
+                    1,
+                    "NOT_FOUND",
+                    "state",
+                  );
                 }
               }
             } finally {

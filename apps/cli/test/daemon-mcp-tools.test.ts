@@ -548,7 +548,7 @@ describe("TC-06: fs_ls, fs_stat and fs_get reads", { tags: ["unit"] }, () => {
       }
     ).entries;
     expect(rootEntries?.find((entry) => entry.name === "notes")?.kind).toBe(
-      "dir",
+      "directory",
     );
 
     const ls = await client.callTool({
@@ -574,7 +574,7 @@ describe("TC-06: fs_ls, fs_stat and fs_get reads", { tags: ["unit"] }, () => {
       }
     ).entries;
     expect(recEntries?.find((entry) => entry.path === "notes")?.kind).toBe(
-      "dir",
+      "directory",
     );
 
     const stat = await client.callTool({

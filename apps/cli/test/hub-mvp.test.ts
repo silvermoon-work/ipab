@@ -1773,14 +1773,14 @@ describe(
       // 3. Owner connects to Hub.
       const connectRes = await invoke(
         [
-          "--json",
           "swarm",
           "connect",
           cliHub.url,
-          "--owner",
+          "--owner-key",
           initialized.owner,
           "--alias",
           "owner-hub",
+          "--json",
         ],
         ownerState,
         ownerEnv,
@@ -1790,16 +1790,16 @@ describe(
       // 4. Alice runs `ipab swarm join`.
       const joinRes = await invoke(
         [
-          "--json",
           "swarm",
           "join",
           cliHub.url,
-          "--owner",
+          "--owner-key",
           initialized.owner,
           "--name",
           "Alice",
           "--alias",
           "work",
+          "--json",
         ],
         aliceState,
         aliceEnv,
@@ -1812,7 +1812,7 @@ describe(
 
       // 5. Owner lists and approves Alice's join request.
       const reqListRes = await invoke(
-        ["--json", "--swarm", "owner-hub", "swarm", "request", "list"],
+        ["swarm", "request", "list", "--swarm", "owner-hub", "--json"],
         ownerState,
         ownerEnv,
       );
@@ -1827,13 +1827,13 @@ describe(
 
       const reviewRes = await invoke(
         [
-          "--json",
-          "--swarm",
-          "owner-hub",
           "swarm",
           "request",
           "approve",
           joined.requestId,
+          "--swarm",
+          "owner-hub",
+          "--json",
         ],
         ownerState,
         ownerEnv,
@@ -1842,14 +1842,14 @@ describe(
 
       // 6. Alice updates profile, checks members/status/list (zero daemon, zero Kubo).
       const profRes = await invoke(
-        ["--json", "--swarm", "work", "profile", "--name", "Alice Dev"],
+        ["profile", "set", "--swarm", "work", "--name", "Alice Dev", "--json"],
         aliceState,
         aliceEnv,
       );
       expect(profRes.code, profRes.err).toBe(0);
 
       const membersRes = await invoke(
-        ["--json", "--swarm", "work", "swarm", "member", "list"],
+        ["swarm", "member", "list", "--swarm", "work", "--json"],
         aliceState,
         aliceEnv,
       );
@@ -1863,7 +1863,7 @@ describe(
       ).toBe("Alice Dev");
 
       const statusRes = await invoke(
-        ["--json", "--swarm", "work", "swarm", "status"],
+        ["swarm", "status", "--swarm", "work", "--json"],
         aliceState,
         aliceEnv,
       );
@@ -1871,7 +1871,7 @@ describe(
       expect((JSON.parse(statusRes.out) as { mode: string }).mode).toBe("hub");
 
       const listSwarmsRes = await invoke(
-        ["--json", "swarm", "list"],
+        ["swarm", "list", "--json"],
         aliceState,
         aliceEnv,
       );
@@ -1888,13 +1888,13 @@ describe(
       const extraMember = await newIdentity();
       const addMemberRes = await invoke(
         [
-          "--json",
-          "--swarm",
-          "owner-hub",
           "swarm",
           "member",
           "set",
           extraMember.publicKey,
+          "--swarm",
+          "owner-hub",
+          "--json",
         ],
         ownerState,
         ownerEnv,
@@ -1903,13 +1903,13 @@ describe(
 
       const rmMemberRes = await invoke(
         [
-          "--json",
-          "--swarm",
-          "owner-hub",
           "swarm",
           "member",
           "rm",
           extraMember.publicKey,
+          "--swarm",
+          "owner-hub",
+          "--json",
         ],
         ownerState,
         ownerEnv,
@@ -1919,14 +1919,14 @@ describe(
       const extraHubKey = (await newIdentity()).publicKey;
       const authUpdateRes = await invoke(
         [
-          "--json",
-          "--swarm",
-          "owner-hub",
           "swarm",
           "authority",
           "update",
           initialized.hubPublicKey,
           extraHubKey,
+          "--swarm",
+          "owner-hub",
+          "--json",
         ],
         ownerState,
         ownerEnv,
@@ -1983,16 +1983,16 @@ describe(
 
       const joinRes = await invoke(
         [
-          "--json",
           "swarm",
           "join",
           cliHub.url,
-          "--owner",
+          "--owner-key",
           initialized.owner,
           "--name",
           "Alice",
           "--alias",
           "work",
+          "--json",
         ],
         aliceState,
         aliceEnv,
@@ -2009,7 +2009,7 @@ describe(
       await writeFile(srcFile, "Hello zero-Kubo Hub!", "utf8");
 
       const pubRes = await invoke(
-        ["--json", "--swarm", "work", "fs", "publish", "docs/hello", srcFile],
+        ["fs", "publish", "docs/hello", srcFile, "--swarm", "work", "--json"],
         aliceState,
         aliceEnv,
       );
@@ -2018,7 +2018,7 @@ describe(
       expect(pubJson.path).toBe("docs/hello");
 
       const lsRes = await invoke(
-        ["--json", "--swarm", "work", "fs", "ls", "docs"],
+        ["fs", "ls", "docs", "--swarm", "work", "--json"],
         aliceState,
         aliceEnv,
       );
@@ -2030,7 +2030,7 @@ describe(
       ).toEqual(["hello"]);
 
       const statRes = await invoke(
-        ["--json", "--swarm", "work", "fs", "stat", "docs/hello"],
+        ["fs", "stat", "docs/hello", "--swarm", "work", "--json"],
         aliceState,
         aliceEnv,
       );
@@ -2041,7 +2041,7 @@ describe(
 
       const getOutDir = join(cliRoot, "downloaded");
       const getRes = await invoke(
-        ["--json", "fs", "get", "ipab://work/docs/hello", "-o", getOutDir],
+        ["fs", "get", "ipab://work/docs/hello", "-o", getOutDir, "--json"],
         aliceState,
         aliceEnv,
       );
@@ -2051,14 +2051,14 @@ describe(
       );
 
       const rmRes = await invoke(
-        ["--json", "--swarm", "work", "fs", "rm", "docs/hello"],
+        ["fs", "rm", "docs/hello", "--swarm", "work", "--json"],
         aliceState,
         aliceEnv,
       );
       expect(rmRes.code, rmRes.err).toBe(0);
 
       const lsAfterRm = await invoke(
-        ["--json", "--swarm", "work", "fs", "ls"],
+        ["fs", "ls", "--swarm", "work", "--json"],
         aliceState,
         aliceEnv,
       );
@@ -2069,7 +2069,7 @@ describe(
 
       // 9. Remove Alice's local Hub Swarm registration.
       const removeSwarmRes = await invoke(
-        ["--json", "swarm", "rm", "work"],
+        ["swarm", "rm", "work", "--json"],
         aliceState,
         aliceEnv,
       );
@@ -2137,16 +2137,16 @@ describe(
 
       const joinRes = await invoke(
         [
-          "--json",
           "swarm",
           "join",
           cliHub.url,
-          "--owner",
+          "--owner-key",
           initialized.owner,
           "--name",
           "Alice",
           "--alias",
           "work",
+          "--json",
         ],
         aliceState,
         aliceEnv,
@@ -2163,16 +2163,16 @@ describe(
       await writeFile(mdFile, mdContent, "utf8");
 
       const pubRes = await invoke(
-        ["--json", "--swarm", "work", "fs", "publish", "docs/note", mdFile],
+        ["fs", "publish", "docs/note", mdFile, "--swarm", "work", "--json"],
         aliceState,
         aliceEnv,
       );
       expect(pubRes.code, pubRes.err).toBe(0);
       const pubJson = JSON.parse(pubRes.out) as { cid: string };
 
-      // 1. Read single-file Bundle entry directly via --swarm <alias> fs cat <path>
+      // 1. Read single-file Bundle entry directly via fs cat <path> --swarm <alias>
       const catBundleRes = await invoke(
-        ["--swarm", "work", "fs", "cat", "docs/note"],
+        ["fs", "cat", "docs/note", "--swarm", "work"],
         aliceState,
         aliceEnv,
       );
@@ -2181,19 +2181,20 @@ describe(
 
       // 1b. CLI rejects --json for fs cat (stdout is reserved for raw file content)
       const catJsonCliRes = await invoke(
-        ["--json", "--swarm", "work", "fs", "cat", "docs/note"],
+        ["fs", "cat", "docs/note", "--swarm", "work", "--json"],
         aliceState,
         aliceEnv,
       );
       expect(catJsonCliRes.code).toBe(2);
-      expect(catJsonCliRes.err).toContain("--json is not supported");
+      expect(catJsonCliRes.err).toContain('Unknown option "--json"');
+      expect(catJsonCliRes.err).toContain("Usage:");
 
       // 1c. Read binary file: TTY binary refusal, TTY --raw bypass, and direct Hub JSON metadata (UTF-8 & base64)
       const binBytes = Buffer.from([0x00, 0x01, 0x02, 0xff, 0xfe]);
       const binFile = join(cliRoot, "payload.txt");
       await writeFile(binFile, binBytes);
       const pubBinRes = await invoke(
-        ["--json", "--swarm", "work", "fs", "publish", "docs/bin", binFile],
+        ["fs", "publish", "docs/bin", binFile, "--swarm", "work", "--json"],
         aliceState,
         aliceEnv,
       );
@@ -2201,11 +2202,11 @@ describe(
 
       const catUtf8 = await invoke(
         [
-          "--swarm",
-          "work",
           "fs",
           "cat",
           "docs/note",
+          "--swarm",
+          "work",
           "--offset",
           "2",
           "--bytes",
@@ -2218,14 +2219,14 @@ describe(
       expect(catUtf8.bytes.toString("utf8")).toBe("Hello Hub");
 
       const catBin = await invoke(
-        ["--swarm", "work", "fs", "cat", "docs/bin/payload.txt"],
+        ["fs", "cat", "docs/bin/payload.txt", "--swarm", "work"],
         aliceState,
         aliceEnv,
       );
       expect(catBin.code, catBin.err).toBe(0);
 
       const catBinTty = await invoke(
-        ["--swarm", "work", "fs", "cat", "docs/bin/payload.txt"],
+        ["fs", "cat", "docs/bin/payload.txt", "--swarm", "work"],
         aliceState,
         aliceEnv,
         { tty: true },
@@ -2234,7 +2235,7 @@ describe(
       expect(catBinTty.err).toContain("binary content");
 
       const catBinRawTty = await invoke(
-        ["--swarm", "work", "fs", "cat", "docs/bin/payload.txt", "--raw"],
+        ["fs", "cat", "docs/bin/payload.txt", "--swarm", "work", "--raw"],
         aliceState,
         aliceEnv,
         { tty: true },
@@ -2244,7 +2245,7 @@ describe(
 
       // 1d. Offset past EOF returns empty content; CID + subpath, missing path, directory, and conflicting --swarm fail explicitly
       const catPastEof = await invoke(
-        ["--swarm", "work", "fs", "cat", "docs/note", "--offset", "9999"],
+        ["fs", "cat", "docs/note", "--swarm", "work", "--offset", "9999"],
         aliceState,
         aliceEnv,
       );
@@ -2252,7 +2253,7 @@ describe(
       expect(catPastEof.bytes.byteLength).toBe(0);
 
       const catByCid = await invoke(
-        ["--swarm", "work", "fs", "cat", `ipfs://${pubJson.cid}/note.md`],
+        ["fs", "cat", `ipfs://${pubJson.cid}/note.md`, "--swarm", "work"],
         aliceState,
         aliceEnv,
       );
@@ -2260,7 +2261,7 @@ describe(
       expect(catByCid.bytes.toString("utf8")).toBe(mdContent);
 
       const catByCidRoot = await invoke(
-        ["--swarm", "work", "fs", "cat", `ipfs://${pubJson.cid}`],
+        ["fs", "cat", `ipfs://${pubJson.cid}`, "--swarm", "work"],
         aliceState,
         aliceEnv,
       );
@@ -2268,21 +2269,21 @@ describe(
       expect(catByCidRoot.bytes.toString("utf8")).toBe(mdContent);
 
       const catMissingSub = await invoke(
-        ["--swarm", "work", "fs", "cat", `ipfs://${pubJson.cid}/missing.txt`],
+        ["fs", "cat", `ipfs://${pubJson.cid}/missing.txt`, "--swarm", "work"],
         aliceState,
         aliceEnv,
       );
       expect(catMissingSub.code).not.toBe(0);
 
       const catMissingPath = await invoke(
-        ["--swarm", "work", "fs", "cat", "docs/missing"],
+        ["fs", "cat", "docs/missing", "--swarm", "work"],
         aliceState,
         aliceEnv,
       );
       expect(catMissingPath.code).not.toBe(0);
 
       const catDir = await invoke(
-        ["--swarm", "work", "fs", "cat", "docs"],
+        ["fs", "cat", "docs", "--swarm", "work"],
         aliceState,
         aliceEnv,
       );
@@ -2290,7 +2291,7 @@ describe(
       expect(catDir.err).toContain("directory");
 
       const catRoot = await invoke(
-        ["--swarm", "work", "fs", "cat", "/"],
+        ["fs", "cat", "/", "--swarm", "work"],
         aliceState,
         aliceEnv,
       );
@@ -2298,7 +2299,7 @@ describe(
       expect(catRoot.err).toContain("directory");
 
       const catConflict = await invoke(
-        ["--swarm", "other-swarm", "fs", "cat", "ipab://work/docs/note"],
+        ["fs", "cat", "ipab://work/docs/note", "--swarm", "other-swarm"],
         aliceState,
         aliceEnv,
       );
@@ -2306,7 +2307,7 @@ describe(
 
       // 2. Read nested file directly inside the Bundle directory
       const catFileRes = await invoke(
-        ["--swarm", "work", "fs", "cat", "docs/note/note.md"],
+        ["fs", "cat", "docs/note/note.md", "--swarm", "work"],
         aliceState,
         aliceEnv,
       );
@@ -2324,7 +2325,7 @@ describe(
 
       // 4. Read with --raw
       const catRawRes = await invoke(
-        ["--swarm", "work", "fs", "cat", "docs/note", "--raw"],
+        ["fs", "cat", "docs/note", "--swarm", "work", "--raw"],
         aliceState,
         aliceEnv,
         { tty: true },
@@ -2608,7 +2609,7 @@ describe(
       outBuf.length = 0;
       expect(
         await runCli(
-          ["--state-dir", regStateDir, "--json", "swarm", "list"],
+          ["--state-dir", regStateDir, "swarm", "list", "--json"],
           io,
           {},
         ),
@@ -2629,7 +2630,7 @@ describe(
       outBuf.length = 0;
       expect(
         await runCli(
-          ["--state-dir", regStateDir, "--json", "swarm", "list"],
+          ["--state-dir", regStateDir, "swarm", "list", "--json"],
           io,
           {},
         ),
@@ -2647,11 +2648,11 @@ describe(
           [
             "--state-dir",
             regStateDir,
-            "--json",
-            "--swarm",
-            "shared-alias",
             "swarm",
             "list",
+            "--swarm",
+            "shared-alias",
+            "--json",
           ],
           io,
           {},
@@ -2661,7 +2662,7 @@ describe(
       errBuf.length = 0;
       expect(
         await runCli(
-          ["--state-dir", regStateDir, "--json", "swarm", "list"],
+          ["--state-dir", regStateDir, "swarm", "list", "--json"],
           io,
           {},
         ),
@@ -3891,7 +3892,7 @@ describe(
       expect(
         (
           await invoke(
-            ["--swarm", "missing", "swarm", "request", "list"],
+            ["swarm", "request", "list", "--swarm", "missing"],
             ownerState,
             ownerEnv,
           )
@@ -3900,22 +3901,22 @@ describe(
       expect(
         (
           await invoke(
-            ["swarm", "request", "list", "--url", hub.url],
+            ["swarm", "request", "list", "--hub-url", hub.url],
             ownerState,
             ownerEnv,
           )
         ).code,
       ).toBe(2);
 
-      // Direct --url + --owner admin list (empty human output)
+      // Direct --hub-url + --owner-key admin list (empty human output)
       const emptyReqs = await invoke(
         [
           "swarm",
           "request",
           "list",
-          "--url",
+          "--hub-url",
           hub.url,
-          "--owner",
+          "--owner-key",
           hub.engine.owner,
         ],
         ownerState,
@@ -3932,7 +3933,7 @@ describe(
               "swarm",
               "connect",
               hub.url,
-              "--owner",
+              "--owner-key",
               hub.engine.owner,
               "--swarm-id",
               "not-hex",
@@ -3944,7 +3945,7 @@ describe(
       ).toBe(2);
 
       const connHuman = await invoke(
-        ["swarm", "connect", hub.url, "--owner", hub.engine.owner],
+        ["swarm", "connect", hub.url, "--owner-key", hub.engine.owner],
         ownerState,
         ownerEnv,
       );
@@ -3956,7 +3957,7 @@ describe(
       expect(
         (
           await invoke(
-            ["swarm", "connect", hub.url, "--owner", otherOwner.publicKey],
+            ["swarm", "connect", hub.url, "--owner-key", otherOwner.publicKey],
             ownerState,
             ownerEnv,
           )
@@ -3972,7 +3973,7 @@ describe(
       expect(useHuman.code, useHuman.err).toBe(0);
       expect(useHuman.out).toContain("Saved current Hub swarm:");
 
-      // Bob joins with --code, --note, derived default alias, human output
+      // Bob joins with --join-code, --note, derived default alias, human output
       expect(
         (
           await invoke(
@@ -3980,7 +3981,7 @@ describe(
               "swarm",
               "join",
               hub.url,
-              "--owner",
+              "--owner-key",
               hub.engine.owner,
               "--swarm-id",
               "INVALID",
@@ -3996,13 +3997,13 @@ describe(
           "swarm",
           "join",
           hub.url,
-          "--owner",
+          "--owner-key",
           hub.engine.owner,
           "--name",
           "Bob",
           "--note",
           "Laptop",
-          "--code",
+          "--join-code",
           "join-2026",
         ],
         bobState,
@@ -4015,7 +4016,7 @@ describe(
       expect(
         (
           await invoke(
-            ["swarm", "join", hub.url, "--owner", otherOwner.publicKey],
+            ["swarm", "join", hub.url, "--owner-key", otherOwner.publicKey],
             bobState,
             bobEnv,
           )
@@ -4044,11 +4045,11 @@ describe(
           "swarm",
           "join",
           hub.url,
-          "--owner",
+          "--owner-key",
           hub.engine.owner,
           "--name",
           "Bob",
-          "--code",
+          "--join-code",
           "join-2026",
         ],
         bobState,
@@ -4177,7 +4178,7 @@ describe(
       expect(
         (
           await invoke(
-            ["swarm", "connect", hub.url, "--owner", hub.engine.owner],
+            ["swarm", "connect", hub.url, "--owner-key", hub.engine.owner],
             ownerState,
             ownerEnv,
           )
@@ -4197,9 +4198,10 @@ describe(
       ).toBe(0);
       const profHuman = await invoke(
         [
+          "profile",
+          "set",
           "--swarm",
           "127-0-0-1",
-          "profile",
           "--name",
           "Owner Name",
           "--description",
@@ -4339,7 +4341,7 @@ describe(
       expect(
         (
           await invoke(
-            ["swarm", "connect", hub.url, "--owner", hub.engine.owner],
+            ["swarm", "connect", hub.url, "--owner-key", hub.engine.owner],
             ownerState,
             ownerEnv,
           )
@@ -4365,7 +4367,7 @@ describe(
           "swarm",
           "connect",
           hub.url,
-          "--owner",
+          "--owner-key",
           hub.engine.owner,
           "--swarm-id",
           hub.engine.swarmId,
@@ -4377,12 +4379,12 @@ describe(
       );
       expect(connPinned.code, connPinned.err).toBe(0);
 
-      // Additional hub-cli branches: root stat, publish with ipab:// name + --expect, get without -o, hub request review 404 wrapHubError, hub authority update without entry (--url + --owner) & empty keys, swarm join with valid --swarm-id
+      // Additional hub-cli branches: root stat, publish with ipab:// name + --expect, get without -o, hub request review 404 wrapHubError, hub authority update without entry (--hub-url + --owner-key) & empty keys, swarm join with valid --swarm-id
       expect(
         (await invoke(["fs", "stat", "/"], ownerState, ownerEnv)).out,
       ).toContain("Path: /");
       const pubNamed = await invoke(
-        ["--swarm", "pinned-alias", "fs", "publish", "docs/named", docCid],
+        ["fs", "publish", "docs/named", docCid, "--swarm", "pinned-alias"],
         ownerState,
         ownerEnv,
       );
@@ -4414,15 +4416,15 @@ describe(
       expect(reqNotFound.code).toBe(1);
       expect(reqNotFound.err).toContain("REQUEST_NOT_FOUND");
 
-      // swarm authority update with --url + --owner (no target.entry) and empty keys via runHubCommand
+      // swarm authority update with --hub-url + --owner-key (no target.entry) and empty keys via runHubCommand
       const authNoEntry = await invoke(
         [
           "swarm",
           "authority",
           "update",
-          "--url",
+          "--hub-url",
           hub.url,
-          "--owner",
+          "--owner-key",
           hub.engine.owner,
           initHubPubKey,
         ],
@@ -4437,7 +4439,7 @@ describe(
             flags: { json: false },
             path: "swarm authority update",
             positional: [],
-            options: { url: hub.url, owner: hub.engine.owner },
+            options: { "hub-url": hub.url, "owner-key": hub.engine.owner },
           },
           ownerState,
           makeIo().io,
@@ -4457,11 +4459,11 @@ describe(
           "swarm",
           "join",
           hub.url,
-          "--owner",
+          "--owner-key",
           hub.engine.owner,
           "--swarm-id",
           hub.engine.swarmId,
-          "--code",
+          "--join-code",
           "join-2026",
           "--alias",
           "carol-hub",

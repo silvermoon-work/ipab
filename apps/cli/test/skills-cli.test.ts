@@ -107,12 +107,12 @@ describe(
 
       expect(
         parse([
-          "--json",
-          "--swarm",
-          "work",
           "skill",
           "sync",
           "ipab/skills/global/ipab",
+          "--swarm",
+          "work",
+          "--json",
           "--agent",
           "github-copilot",
           "--agent",
@@ -144,29 +144,29 @@ describe(
           "set",
           "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi",
           "--global",
-          "--type",
+          "--schema",
           schemaCid,
           "--replace",
         ]),
       ).toMatchObject({
         path: "skill set",
-        types: [schemaCid],
+        schemas: [schemaCid],
         options: { global: true, replace: true },
       });
       expect(
-        parse(["skill", "rm", "my-skill", "--type", schemaCid]),
+        parse(["skill", "rm", "my-skill", "--schema", schemaCid]),
       ).toMatchObject({
         path: "skill rm",
         positional: ["my-skill"],
-        types: [schemaCid],
+        schemas: [schemaCid],
       });
-      expect(parse(["skill", "show", schemaCid, "--no-refresh"])).toMatchObject(
-        {
-          path: "skill show",
-          positional: [schemaCid],
-          options: { "no-refresh": true },
-        },
-      );
+      expect(
+        parse(["skill", "resolve", schemaCid, "--no-refresh"]),
+      ).toMatchObject({
+        path: "skill resolve",
+        positional: [schemaCid],
+        options: { "no-refresh": true },
+      });
 
       for (const args of [
         ["skill", "sync", "--all"],
@@ -175,7 +175,7 @@ describe(
         ["skill", "list", "--agent", "github-copilot"],
         ["skill", "list", "--replace"],
         ["skill", "sync", "--replace", "--replace"],
-        ["--swarm", "one", "--swarm", "two", "skill", "list"],
+        ["skill", "list", "--swarm", "one", "--swarm", "two"],
         ["skill", "list", "--refresh", "--no-refresh"],
         [
           "skill",
@@ -189,12 +189,12 @@ describe(
           "skill",
           "set",
           "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi",
-          "--type",
+          "--schema",
           "not-a-cid",
         ],
-        ["skill", "show"],
-        ["skill", "show", schemaCid, "extra"],
-        ["skill", "show", schemaCid, "--refresh", "--no-refresh"],
+        ["skill", "resolve"],
+        ["skill", "resolve", schemaCid, "extra"],
+        ["skill", "resolve", schemaCid, "--refresh", "--no-refresh"],
       ])
         expect(() => parse(args)).toThrow(
           expect.objectContaining({
@@ -206,13 +206,13 @@ describe(
 
       expect(help()).toContain("skill");
       const groupHelp = help("skill");
-      for (const sub of ["list", "show", "set", "rm", "sync"])
+      for (const sub of ["list", "resolve", "set", "rm", "sync"])
         expect(groupHelp).toContain(sub);
       expect(help("skill sync")).toContain("--dry-run");
       expect(help("skill sync")).toContain("--replace");
-      expect(help("skill show")).toContain("SCHEMA_OR_CONTENT");
+      expect(help("skill resolve")).toContain("SCHEMA_OR_CONTENT");
       expect(help("skill set")).toContain("--replace");
-      expect(help("skill rm")).toContain("--type");
+      expect(help("skill rm")).toContain("--schema");
     });
 
     it(
@@ -292,19 +292,19 @@ describe(
         );
         expect(bareCode).toBe(1);
 
-        // TC-L2: set from local .car with --global and --type
+        // TC-L2: set from local .car with --global and --schema
         const setRes = captureIo();
         const setCode = await runCli(
           [
             "--state-dir",
             stateDir,
-            "--json",
             "skill",
             "set",
             skillACar,
             "--global",
-            "--type",
+            "--schema",
             noteSchemaCid,
+            "--json",
           ],
           setRes.io,
           env,
@@ -336,7 +336,7 @@ describe(
             "set",
             skillACid,
             "--global",
-            "--type",
+            "--schema",
             noteSchemaCid,
           ],
           noopRes.io,
@@ -356,7 +356,7 @@ describe(
             "skill",
             "set",
             skillBDir,
-            "--type",
+            "--schema",
             noteSchemaCid,
           ],
           conflictRes.io,
@@ -373,7 +373,7 @@ describe(
             "skill",
             "set",
             skillBDir,
-            "--type",
+            "--schema",
             noteSchemaCid,
             "--replace",
           ],
@@ -384,10 +384,17 @@ describe(
         expect(replaceRes.stdout).toContain("Skill: doc-helper");
         expect(replaceRes.stdout).toContain("(updated)");
 
-        // TC-L4: skill show by exact schemaCid, local content .car, Swarm URI, content CID, and unmapped schemaCid
+        // TC-L4: skill resolve by exact schemaCid, local content .car, Swarm URI, content CID, and unmapped schemaCid
         const showSchemaRes = captureIo();
         const showSchemaCode = await runCli(
-          ["--state-dir", stateDir, "--json", "skill", "show", noteSchemaCid],
+          [
+            "--state-dir",
+            stateDir,
+            "skill",
+            "resolve",
+            noteSchemaCid,
+            "--json",
+          ],
           showSchemaRes.io,
           env,
         );
@@ -412,7 +419,7 @@ describe(
         });
         const showLocalRes = captureIo();
         const showLocalCode = await runCli(
-          ["--state-dir", stateDir, "--json", "skill", "show", noteCar],
+          ["--state-dir", stateDir, "skill", "resolve", noteCar, "--json"],
           showLocalRes.io,
           env,
         );
@@ -424,7 +431,7 @@ describe(
           identity: "doc-helper",
         });
 
-        // Publish content Bundle (Artifact-wrapped) to local Swarm and show by Swarm URI and by content CID
+        // Publish content Bundle (Artifact-wrapped) to local Swarm and resolve by Swarm URI and by content CID
         const pubRes = captureIo();
         const pubCode = await runCli(
           ["--state-dir", stateDir, "fs", "publish", "docs/note", noteCar],
@@ -438,10 +445,10 @@ describe(
           [
             "--state-dir",
             stateDir,
-            "--json",
             "skill",
-            "show",
+            "resolve",
             "ipab://local/docs/note",
+            "--json",
           ],
           showUriRes.io,
           env,
@@ -457,7 +464,7 @@ describe(
 
         const showCidRes = captureIo();
         const showCidCode = await runCli(
-          ["--state-dir", stateDir, "--json", "skill", "show", noteCid],
+          ["--state-dir", stateDir, "skill", "resolve", noteCid, "--json"],
           showCidRes.io,
           env,
         );
@@ -475,10 +482,10 @@ describe(
           [
             "--state-dir",
             stateDir,
-            "--json",
             "skill",
-            "show",
+            "resolve",
             unmappedSchemaCid,
+            "--json",
           ],
           unmappedRes.io,
           env,
@@ -502,7 +509,7 @@ describe(
 
         const listJsonRes = captureIo();
         const listJsonCode = await runCli(
-          ["--state-dir", stateDir, "--json", "skill", "list"],
+          ["--state-dir", stateDir, "skill", "list", "--json"],
           listJsonRes.io,
           env,
         );
@@ -536,7 +543,7 @@ describe(
             "skill",
             "rm",
             "doc-helper",
-            "--type",
+            "--schema",
             noteSchemaCid,
           ],
           remRes.io,
@@ -550,11 +557,11 @@ describe(
           [
             "--state-dir",
             stateDir,
-            "--json",
             "skill",
             "rm",
-            "--type",
+            "--schema",
             noteSchemaCid,
+            "--json",
           ],
           remAgainRes.io,
           env,

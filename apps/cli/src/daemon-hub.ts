@@ -408,7 +408,7 @@ export class DaemonHubManager {
     const entry = await this.resolve(ref);
     if (!entry) {
       throw new HostError(
-        `Unknown Hub Swarm "${ref}". Connect first with ipab swarm connect <hub-url> --owner <owner-pubkey> --alias <alias>.`,
+        `Unknown Hub Swarm "${ref}". Connect first with ipab swarm connect <hub-url> --owner-key <owner-pubkey> --alias <alias>.`,
         1,
         "SWARM_NOT_FOUND",
         "hub",

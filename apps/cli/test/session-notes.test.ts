@@ -2014,11 +2014,11 @@ describe(
       };
 
       // Empty note
-      const emptyText = await execCli(["session", "note", sA]);
+      const emptyText = await execCli(["session", "note", "get", sA]);
       expect(emptyText.code).toBe(0);
       expect(emptyText.out).toContain("No note set (version: 0).");
 
-      const emptyJson = await execCli(["session", "note", sA, "--json"]);
+      const emptyJson = await execCli(["session", "note", "get", sA, "--json"]);
       expect(JSON.parse(emptyJson.out)).toMatchObject({
         sessionId: sA,
         note: null,
@@ -2030,13 +2030,14 @@ describe(
       const set1 = await execCli([
         "session",
         "note",
+        "set",
         sA,
         "第一行说明\n第二行超过四十字符的长便签内容用于验证列表单行截断效果",
       ]);
       expect(set1.code).toBe(0);
       expect(set1.out).toContain("version: 1");
 
-      const current = await execCli(["session", "note", sA]);
+      const current = await execCli(["session", "note", "get", sA]);
       expect(current.code).toBe(0);
       expect(current.out).toContain("Note: 第一行说明\n第二行");
       expect(current.out).toContain("Note Updated At:");
@@ -2046,18 +2047,26 @@ describe(
       const set2 = await execCli([
         "session",
         "note",
+        "set",
         sA,
         "版本一致更新",
         "--expect-version",
         "1",
       ]);
       expect(set2.code).toBe(0);
-      const unchanged = await execCli(["session", "note", sA, "版本一致更新"]);
+      const unchanged = await execCli([
+        "session",
+        "note",
+        "set",
+        sA,
+        "版本一致更新",
+      ]);
       expect(unchanged.code).toBe(0);
       expect(unchanged.out).toContain("note unchanged (version: 2)");
       const conflict = await execCli([
         "session",
         "note",
+        "set",
         sA,
         "过期版本更新",
         "--expect-version",
@@ -2072,8 +2081,8 @@ describe(
       const cleared = await execCli([
         "session",
         "note",
+        "clear",
         sA,
-        "--clear",
         "--expect-version",
         "2",
       ]);
@@ -2081,6 +2090,7 @@ describe(
       const clearedConflict = await execCli([
         "session",
         "note",
+        "set",
         sA,
         "stale",
         "--expect-version",
@@ -2093,8 +2103,8 @@ describe(
       const hist1 = await execCli([
         "session",
         "note",
+        "history",
         sA,
-        "--history",
         "--limit",
         "2",
         "--order",
@@ -2108,8 +2118,8 @@ describe(
       const hist2 = await execCli([
         "session",
         "note",
+        "history",
         sA,
-        "--history",
         "--limit",
         "2",
         "--order",
@@ -2124,19 +2134,14 @@ describe(
         nextCursorSeq: null,
       });
 
-      const defaultHistory = await execCli([
-        "session",
-        "note",
-        sB,
-        "--history",
-      ]);
+      const defaultHistory = await execCli(["session", "note", "history", sB]);
       expect(defaultHistory.code).toBe(0);
       expect(defaultHistory.out).toContain("No note history events.");
       const ascending = await execCli([
         "session",
         "note",
+        "history",
         sA,
-        "--history",
         "--order",
         "asc",
         "--limit",
@@ -2148,31 +2153,29 @@ describe(
       expect(ascending.out).toContain("#1");
       expect(ascending.out).toContain("--after-seq 1");
 
-      // Mutually exclusive flags -> exit 2
+      // Invalid / mutually exclusive flags -> exit 2
       for (const badArgs of [
-        ["session", "note", sA, "冲突", "--clear"],
-        ["session", "note", sA, "冲突", "--history"],
-        ["session", "note", sA, "--clear", "--history"],
+        ["session", "note", sA],
+        ["session", "note", "get", sA, "--limit", "5"],
+        ["session", "note", "get", sA, "--expect-version", "0"],
         [
           "session",
           "note",
+          "history",
           sA,
-          "--history",
           "--before-seq",
           "3",
           "--after-seq",
           "1",
         ],
-        ["session", "note", sA, "--limit", "5"],
-        ["session", "note", sA, "--expect-version", "0"],
-        ["session", "note", sA, "--history", "--expect-version", "0"],
-        ["session", "note", sA, "--history", "--order", "newest"],
-        ["session", "note", sA, "--history", "--after-seq", "1"],
+        ["session", "note", "history", sA, "--expect-version", "0"],
+        ["session", "note", "history", sA, "--order", "newest"],
+        ["session", "note", "history", sA, "--after-seq", "1"],
         [
           "session",
           "note",
+          "history",
           sA,
-          "--history",
           "--order",
           "asc",
           "--before-seq",
@@ -2181,17 +2184,17 @@ describe(
         ...["0", "201", "1.5", "9007199254740992"].map((limit) => [
           "session",
           "note",
+          "history",
           sA,
-          "--history",
           "--limit",
           limit,
         ]),
-        ["session", "note", sA, "--history", "--before-seq", "0"],
+        ["session", "note", "history", sA, "--before-seq", "0"],
         [
           "session",
           "note",
+          "history",
           sA,
-          "--history",
           "--order",
           "asc",
           "--after-seq",
@@ -2200,8 +2203,8 @@ describe(
         ...["abc", "-1", "9007199254740992"].map((version) => [
           "session",
           "note",
+          "clear",
           sA,
-          "--clear",
           "--expect-version",
           version,
         ]),
@@ -2215,6 +2218,7 @@ describe(
       const missing = await execCli([
         "session",
         "note",
+        "set",
         randomUUID(),
         "not saved",
         "--expect-version",

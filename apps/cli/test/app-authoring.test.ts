@@ -105,16 +105,11 @@ describe("App-first authoring", { tags: ["release-e2e"] }, () => {
         ["bundle", "build", "example", "--with-source"],
       ])
         expect((await cli(work.stateDir, args)).code).toBe(2);
-      const response = await cli(work.stateDir, [
-        "--json",
-        "--store-gateway",
-        "http://127.0.0.1:1",
-        "template",
-        "render",
-        nodeTemplate,
-        "hello",
-        project,
-      ]);
+      const response = await cli(
+        work.stateDir,
+        ["template", "render", nodeTemplate, "hello", "-o", project, "--json"],
+        { env: { IPAB_STORE_GATEWAY: "http://127.0.0.1:1" } },
+      );
       expect(response.code, response.err).toBe(0);
       expect(result(response.out)).toMatchObject({
         kind: "project-init",
@@ -169,11 +164,11 @@ describe("App-first authoring", { tags: ["release-e2e"] }, () => {
           resolve("dist", "main.js"),
           "--state-dir",
           work.stateDir,
-          "--json",
           "template",
           "render",
           nodeTemplate,
           "default-app",
+          "--json",
         ],
         { cwd: work.root },
       );
@@ -198,14 +193,11 @@ describe("App-first authoring", { tags: ["release-e2e"] }, () => {
     },
   );
   it("resolves the full builtin definition offline while keeping generic commands compilation-free", async () => {
-    const response = await cli(work.stateDir, [
-      "--json",
-      "--store-gateway",
-      "http://127.0.0.1:1",
-      "bundle",
-      "inspect",
-      "builtin://schema/node-app.v1",
-    ]);
+    const response = await cli(
+      work.stateDir,
+      ["bundle", "inspect", "builtin://schema/node-app.v1", "--json"],
+      { env: { IPAB_STORE_GATEWAY: "http://127.0.0.1:1" } },
+    );
     expect(response.code, response.err).toBe(0);
     expect(result(response.out).schemaCid).toBe(appSchemaCid.toString());
     expect((await encodeSchema(appSchema)).cid.toString()).toBe(
@@ -223,15 +215,17 @@ describe("App-first authoring", { tags: ["release-e2e"] }, () => {
     expect(await readdir(work.root)).not.toContain("hello");
   });
   it("resolves the exact builtin type offline, rejects non-App targets on the default local Swarm, and never executes the type", async () => {
-    const registered = await cli(work.stateDir, [
-      "--json",
-      "--store-gateway",
-      "http://127.0.0.1:1",
-      "binding",
-      "set",
-      "builtin://schema/node-app.v1",
-      appSchemaCid.toString(),
-    ]);
+    const registered = await cli(
+      work.stateDir,
+      [
+        "binding",
+        "set",
+        "builtin://schema/node-app.v1",
+        appSchemaCid.toString(),
+        "--json",
+      ],
+      { env: { IPAB_STORE_GATEWAY: "http://127.0.0.1:1" } },
+    );
     expect(registered.code).toBe(1);
     expect(registered.err).toContain(
       "Bundle root must be a UnixFS directory CID",
@@ -449,9 +443,6 @@ describe("App-first authoring", { tags: ["release-e2e"] }, () => {
           resolve("dist", "main.js"),
           "--state-dir",
           work.stateDir,
-          "--json",
-          "--store-gateway",
-          "http://127.0.0.1:1",
           "bundle",
           "assemble",
           "dist/prepared-app",
@@ -459,8 +450,12 @@ describe("App-first authoring", { tags: ["release-e2e"] }, () => {
           "dist/app.car",
           "--replace",
           "--no-import",
+          "--json",
         ],
-        { cwd: project },
+        {
+          cwd: project,
+          env: { ...process.env, IPAB_STORE_GATEWAY: "http://127.0.0.1:1" },
+        },
       );
       expect(result(defaultBuild.stdout)).toMatchObject({
         output: join(project, "dist", "app.car"),
@@ -474,10 +469,10 @@ describe("App-first authoring", { tags: ["release-e2e"] }, () => {
         [
           "--state-dir",
           work.stateDir,
-          "--json",
           "bundle",
           "import",
           join(project, "dist", "app.car"),
+          "--json",
         ],
         storeConfig,
       );
@@ -712,12 +707,13 @@ describe("App-first authoring", { tags: ["release-e2e"] }, () => {
       new Uint8Array([0, 255, 128]),
     );
     const created = await cli(work.stateDir, [
-      "--json",
       "template",
       "render",
       template,
       "custom",
+      "-o",
       project,
+      "--json",
     ]);
     expect(created.code, created.err).toBe(0);
     expect(result(created.out).template).toBe(template);
@@ -750,12 +746,13 @@ describe("App-first authoring", { tags: ["release-e2e"] }, () => {
     const mapped = await initApp("legacy", legacyProject, { template: legacy });
     expect(mapped.templateCid).toBeNull();
     const legacyCli = await cli(work.stateDir, [
-      "--json",
       "template",
       "render",
       legacy,
       "legacy-cli",
+      "-o",
       join(work.root, "legacy-cli"),
+      "--json",
     ]);
     expect(legacyCli.code, legacyCli.err).toBe(0);
     expect(result(legacyCli.out)).toMatchObject({

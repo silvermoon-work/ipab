@@ -24,7 +24,6 @@ export type Source = "flag" | "env" | "user" | "default";
 export interface GlobalOptions {
   swarm?: string;
   stateDir?: string;
-  storeGateway?: string;
   json: boolean;
 }
 export interface ConfigItem {
@@ -382,12 +381,7 @@ export function effectiveConfig(
     (key): ConfigItem => {
       const environment = environments[key];
       const variable = environment === undefined ? undefined : env[environment];
-      const flag =
-        key === "store.gateway"
-          ? flags.storeGateway
-          : key === "swarm.default"
-            ? flags.swarm
-            : undefined;
+      const flag = key === "swarm.default" ? flags.swarm : undefined;
       // Invalid lower layers are not hidden by a higher-priority override.
       const parse = (value: string) =>
         parseValue(

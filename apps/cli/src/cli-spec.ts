@@ -45,13 +45,7 @@ export const SESSION_STATUSES = [
   "crashed",
 ] as const;
 
-export const TOP_LEVEL_LEAVES = new Set([
-  "open",
-  "exec",
-  "mcp",
-  "profile",
-  "doctor",
-]);
+export const TOP_LEVEL_LEAVES = new Set(["open", "exec", "mcp", "doctor"]);
 
 export const TOP_LEVEL_GROUPS: Readonly<Record<string, GroupSpec>> = {
   fs: {
@@ -61,6 +55,7 @@ export const TOP_LEVEL_GROUPS: Readonly<Record<string, GroupSpec>> = {
   session: {
     path: "session",
     summary: "Inspect, control, and clean up active and ended App sessions",
+    subgroups: ["session note"],
   },
   swarm: {
     path: "swarm",
@@ -88,6 +83,10 @@ export const TOP_LEVEL_GROUPS: Readonly<Record<string, GroupSpec>> = {
     summary:
       "Inspect local IPFS block storage usage and run garbage collection",
   },
+  profile: {
+    path: "profile",
+    summary: "View or update your account or Hub Swarm member profile",
+  },
   config: {
     path: "config",
     summary: "Read, set, or reset IPAB host configuration values",
@@ -99,6 +98,11 @@ export const TOP_LEVEL_GROUPS: Readonly<Record<string, GroupSpec>> = {
 };
 
 export const SUBGROUPS: Readonly<Record<string, GroupSpec>> = {
+  "session note": {
+    path: "session note",
+    summary:
+      "Read, update, clear, or inspect the change history of a session note",
+  },
   "swarm member": {
     path: "swarm member",
     summary: "List, grant, update, or remove Swarm members",
@@ -227,7 +231,7 @@ export const COMMAND_SPECS: Readonly<Record<string, CommandSpec>> = {
       "ipab fs ls",
       "ipab fs ls docs/ --recursive",
       "ipab fs ls ipab://local/runs --all",
-      "ipab --swarm team fs ls",
+      "ipab fs ls --swarm team",
     ],
   },
   "fs stat": {
@@ -311,9 +315,9 @@ export const COMMAND_SPECS: Readonly<Record<string, CommandSpec>> = {
   "fs search": {
     path: "fs search",
     usage:
-      "ipab fs search QUERY [--all | --current] [--prefix PATH] [--kind all|bundle|dir|file] [--schema CID] [--limit N] [--offset N] [--refresh | --no-refresh]",
+      "ipab fs search QUERY [--all-swarms | --current] [--prefix PATH] [--kind all|bundle|dir|file] [--schema CID] [--limit N] [--offset N] [--refresh | --no-refresh]",
     summary: "Search paths and Bundles across one or all Swarms",
-    booleans: ["all", "current", "refresh", "no-refresh"],
+    booleans: ["all-swarms", "current", "refresh", "no-refresh"],
     values: ["prefix", "kind", "schema", "limit", "offset"],
     repeatableValues: [],
     positionalRange: [1, 1],
@@ -321,19 +325,19 @@ export const COMMAND_SPECS: Readonly<Record<string, CommandSpec>> = {
     acceptsJson: true,
     arguments: ["QUERY  Search query string"],
     options: [
-      "--all            Search across all registered Swarms",
-      "--current        Search only the default Swarm (mutually exclusive with --swarm/--all)",
-      "--prefix PATH    Restrict search to paths under PATH",
-      "--kind KIND      Filter by kind: all, bundle, dir, or file",
-      "--schema CID     Filter Bundles by Schema CID or builtin://schema/<name>",
-      "--limit N        Maximum results to return (1..100)",
-      "--offset N       Skip the first N matching results",
-      "--refresh        Force refresh before searching",
-      "--no-refresh     Use cached Swarm state without remote refresh",
+      "--all-swarms   Search across all registered Swarms",
+      "--current      Search only the default Swarm (mutually exclusive with --swarm/--all-swarms)",
+      "--prefix PATH  Restrict search to paths under PATH",
+      "--kind KIND    Filter by kind: all, bundle, dir, or file",
+      "--schema CID   Filter Bundles by Schema CID or builtin://schema/<name>",
+      "--limit N      Maximum results to return (1..100)",
+      "--offset N     Skip the first N matching results",
+      "--refresh      Force refresh before searching",
+      "--no-refresh   Use cached Swarm state without remote refresh",
     ],
     examples: [
       "ipab fs search invoice",
-      "ipab fs search report --all --kind bundle --limit 20",
+      "ipab fs search report --all-swarms --kind bundle --limit 20",
       "ipab fs search console --schema builtin://schema/node-app.v1",
     ],
   },
@@ -359,7 +363,7 @@ export const COMMAND_SPECS: Readonly<Record<string, CommandSpec>> = {
     ],
     examples: [
       "ipab fs set docs/spec.md --source ./spec.md --replace",
-      "ipab --swarm team fs set apps/demo bafy...",
+      "ipab fs set apps/demo bafy... --swarm team",
     ],
   },
   "fs publish": {
@@ -382,7 +386,7 @@ export const COMMAND_SPECS: Readonly<Record<string, CommandSpec>> = {
     ],
     examples: [
       "ipab fs publish reports/q4 ./dist/report.car",
-      "ipab --swarm team fs publish apps/viewer ./viewer.car --expect bafy...",
+      "ipab fs publish apps/viewer ./viewer.car --swarm team --expect bafy...",
     ],
   },
   "fs rm": {
@@ -401,7 +405,7 @@ export const COMMAND_SPECS: Readonly<Record<string, CommandSpec>> = {
     ],
     examples: [
       "ipab fs rm docs/draft.md",
-      "ipab --swarm team fs rm old/path --expect bafy...",
+      "ipab fs rm old/path --swarm team --expect bafy...",
     ],
   },
 
@@ -409,13 +413,13 @@ export const COMMAND_SPECS: Readonly<Record<string, CommandSpec>> = {
   open: {
     path: "open",
     usage:
-      "ipab open CONTENT [--app APP] [--new] [--wait] [--open | --no-open] [--log] [--raw] [--refresh | --no-refresh]",
+      "ipab open CONTENT [--app APP] [--new] [--wait] [--browser | --no-browser] [--log] [--raw] [--refresh | --no-refresh]",
     summary: "Open content with its bound App or an explicit App",
     booleans: [
       "new",
       "wait",
-      "open",
-      "no-open",
+      "browser",
+      "no-browser",
       "log",
       "raw",
       "refresh",
@@ -433,8 +437,8 @@ export const COMMAND_SPECS: Readonly<Record<string, CommandSpec>> = {
       "--app APP      Override the bound App (CID, path, or builtin://<app>)",
       "--new          Start a new session instead of reusing an existing one",
       "--wait         Wait for the session to exit (Ctrl-C detaches)",
-      "--open         Open the session UI in the browser (default: --open; pass --no-open to suppress browser launch)",
-      "--no-open      Do not launch a browser window",
+      "--browser      Open the session UI in the browser (default: --browser; pass --no-browser to suppress browser launch)",
+      "--no-browser   Do not launch a browser window",
       "--log          Record stdout/stderr execution logs",
       "--raw          Pass raw Artifact instead of unwrapping payload",
       "--refresh      Force refresh from remote Swarm",
@@ -442,16 +446,16 @@ export const COMMAND_SPECS: Readonly<Record<string, CommandSpec>> = {
     ],
     examples: [
       "ipab open ipab://local/docs/spec.bundle",
-      "ipab open ./demo.car --app ./viewer.car --no-open",
-      "ipab --swarm team open /reports/q4 --wait",
+      "ipab open ./demo.car --app ./viewer.car --no-browser",
+      "ipab open /reports/q4 --swarm team --wait",
     ],
   },
   exec: {
     path: "exec",
     usage:
-      "ipab exec [--wait] [--open | --no-open] [--log] [--refresh | --no-refresh] APP [APP_ARGS...]",
+      "ipab exec [--wait] [--browser | --no-browser] [--log] [--refresh | --no-refresh] APP [APP_ARGS...]",
     summary: "Launch an App directly and forward all arguments after APP",
-    booleans: ["wait", "open", "no-open", "log", "refresh", "no-refresh"],
+    booleans: ["wait", "browser", "no-browser", "log", "refresh", "no-refresh"],
     values: [],
     repeatableValues: [],
     positionalRange: [1, UNLIMITED],
@@ -463,19 +467,19 @@ export const COMMAND_SPECS: Readonly<Record<string, CommandSpec>> = {
     ],
     options: [
       "--wait         Wait for the session to exit (Ctrl-C detaches)",
-      "--open         Open the session UI in the browser (default: --open; pass --no-open to suppress browser launch)",
-      "--no-open      Do not launch a browser window",
+      "--browser      Open the session UI in the browser (default: --browser; pass --no-browser to suppress browser launch)",
+      "--no-browser   Do not launch a browser window",
       "--log          Record stdout/stderr execution logs",
       "--refresh      Force refresh from remote Swarm",
       "--no-refresh   Use cached Swarm state without remote refresh",
     ],
     examples: [
       "ipab exec builtin://console",
-      "ipab exec --no-open --wait builtin://console --help",
-      "ipab --json exec --no-open ./my-app.car --flag-for-app value",
+      "ipab exec --no-browser --wait builtin://console --help",
+      "ipab exec --json --no-browser ./my-app.car --flag-for-app value",
     ],
     notes: [
-      "Option parsing stops immediately at the first non-option token (APP). Place IPAB options such as --json, --swarm, --wait, or --no-open before APP.",
+      "Option parsing stops immediately at the first non-option token (APP). Place IPAB options such as --json, --swarm, --wait, or --no-browser before APP.",
     ],
   },
   "session list": {
@@ -523,43 +527,98 @@ export const COMMAND_SPECS: Readonly<Record<string, CommandSpec>> = {
       "ipab session show 550e8400-e29b-41d4-a716-446655440000 --json",
     ],
   },
-  "session note": {
-    path: "session note",
-    usage:
-      "ipab session note SESSION_ID [NOTE_TEXT] [--clear] [--expect-version N] | ipab session note SESSION_ID --history [--limit N] [--order asc|desc] [--before-seq SEQ | --after-seq SEQ]",
-    summary:
-      "Read, update, clear, or inspect the change history of a session note",
-    booleans: ["clear", "history"],
-    values: ["expect-version", "limit", "order", "before-seq", "after-seq"],
+  "session note get": {
+    path: "session note get",
+    usage: "ipab session note get SESSION_ID",
+    summary: "Show the current note for a session",
+    booleans: [],
+    values: [],
     repeatableValues: [],
-    positionalRange: [1, 2],
+    positionalRange: [1, 1],
     acceptsSwarm: "none",
     acceptsJson: true,
     arguments: [
       "SESSION_ID  Canonical Run/Session UUID (legacy sN IDs are also resolved)",
-      "NOTE_TEXT   Optional note text to set (mutually exclusive with --clear and --history)",
-    ],
-    options: [
-      "--clear              Clear the current session note (sets note to null)",
-      "--expect-version N   Expected current noteVersion for optimistic locking (non-negative integer)",
-      "--history            Show append-only note change history",
-      "--limit N            Maximum history events to return (1..200, default: 50; requires --history)",
-      "--order asc|desc     Sort order by event seq (default: desc; requires --history)",
-      "--before-seq SEQ     Return events with seq < SEQ (only with --order desc; requires --history)",
-      "--after-seq SEQ      Return events with seq > SEQ (only with --order asc; requires --history)",
     ],
     examples: [
-      "ipab session note 550e8400-e29b-41d4-a716-446655440000",
-      'ipab session note 550e8400-e29b-41d4-a716-446655440000 "Confirmed output ready for handoff"',
-      "ipab session note 550e8400-e29b-41d4-a716-446655440000 --clear --expect-version 2",
-      "ipab session note 550e8400-e29b-41d4-a716-446655440000 --history --limit 20",
+      "ipab session note get 550e8400-e29b-41d4-a716-446655440000",
+      "ipab session note get 550e8400-e29b-41d4-a716-446655440000 --json",
+    ],
+  },
+  "session note set": {
+    path: "session note set",
+    usage: "ipab session note set SESSION_ID NOTE_TEXT [--expect-version N]",
+    summary: "Set or update the note for a session",
+    booleans: [],
+    values: ["expect-version"],
+    repeatableValues: [],
+    positionalRange: [2, 2],
+    acceptsSwarm: "none",
+    acceptsJson: true,
+    arguments: [
+      "SESSION_ID  Canonical Run/Session UUID (legacy sN IDs are also resolved)",
+      "NOTE_TEXT   Note text to set",
+    ],
+    options: [
+      "--expect-version N   Expected current noteVersion for optimistic locking (non-negative integer)",
+    ],
+    examples: [
+      'ipab session note set 550e8400-e29b-41d4-a716-446655440000 "Confirmed output ready for handoff"',
+      'ipab session note set 550e8400-e29b-41d4-a716-446655440000 "Updated" --expect-version 1',
+    ],
+  },
+  "session note clear": {
+    path: "session note clear",
+    usage: "ipab session note clear SESSION_ID [--expect-version N]",
+    summary: "Clear the current note for a session",
+    booleans: [],
+    values: ["expect-version"],
+    repeatableValues: [],
+    positionalRange: [1, 1],
+    acceptsSwarm: "none",
+    acceptsJson: true,
+    arguments: [
+      "SESSION_ID  Canonical Run/Session UUID (legacy sN IDs are also resolved)",
+    ],
+    options: [
+      "--expect-version N   Expected current noteVersion for optimistic locking (non-negative integer)",
+    ],
+    examples: [
+      "ipab session note clear 550e8400-e29b-41d4-a716-446655440000",
+      "ipab session note clear 550e8400-e29b-41d4-a716-446655440000 --expect-version 2",
+    ],
+  },
+  "session note history": {
+    path: "session note history",
+    usage:
+      "ipab session note history SESSION_ID [--limit N] [--order asc|desc] [--before-seq SEQ | --after-seq SEQ]",
+    summary: "Show append-only change history for a session note",
+    booleans: [],
+    values: ["limit", "order", "before-seq", "after-seq"],
+    repeatableValues: [],
+    positionalRange: [1, 1],
+    acceptsSwarm: "none",
+    acceptsJson: true,
+    arguments: [
+      "SESSION_ID  Canonical Run/Session UUID (legacy sN IDs are also resolved)",
+    ],
+    options: [
+      "--limit N            Maximum history events to return (1..200, default: 50)",
+      "--order asc|desc     Sort order by event seq (default: desc)",
+      "--before-seq SEQ     Return events with seq < SEQ (only with --order desc)",
+      "--after-seq SEQ      Return events with seq > SEQ (only with --order asc)",
+    ],
+    examples: [
+      "ipab session note history 550e8400-e29b-41d4-a716-446655440000",
+      "ipab session note history 550e8400-e29b-41d4-a716-446655440000 --limit 20 --order asc",
     ],
   },
   "session view": {
     path: "session view",
-    usage: "ipab session view SESSION_ID [--view-uri URI] [--open | --no-open]",
+    usage:
+      "ipab session view SESSION_ID [--view-uri URI] [--browser | --no-browser]",
     summary: "Resolve or open the browser UI for an active session",
-    booleans: ["open", "no-open"],
+    booleans: ["browser", "no-browser"],
     values: ["view-uri"],
     repeatableValues: [],
     positionalRange: [1, 1],
@@ -568,10 +627,13 @@ export const COMMAND_SPECS: Readonly<Record<string, CommandSpec>> = {
     arguments: ["SESSION_ID  Active session ID"],
     options: [
       "--view-uri URI  Select a specific App view URI",
-      "--open          Open the session URL in the browser (default: --open; pass --no-open to suppress browser launch)",
-      "--no-open       Print the URL without launching a browser",
+      "--browser       Open the session URL in the browser (default: --browser; pass --no-browser to suppress browser launch)",
+      "--no-browser    Print the URL without launching a browser",
     ],
-    examples: ["ipab session view s1", "ipab session view s1 --no-open --json"],
+    examples: [
+      "ipab session view s1",
+      "ipab session view s1 --no-browser --json",
+    ],
   },
   "session call": {
     path: "session call",
@@ -702,49 +764,49 @@ export const COMMAND_SPECS: Readonly<Record<string, CommandSpec>> = {
   "swarm join": {
     path: "swarm join",
     usage:
-      "ipab swarm join HUB_URL --owner PUBKEY [--swarm-id ID] [--name NAME] [--note TEXT] [--code CODE] [--alias ALIAS]",
+      "ipab swarm join HUB_URL --owner-key PUBKEY [--swarm-id ID] [--name NAME] [--note TEXT] [--join-code CODE] [--alias ALIAS]",
     summary: "Submit a join request to a Hub Swarm",
     booleans: [],
-    values: ["owner", "swarm-id", "name", "note", "code", "alias"],
+    values: ["owner-key", "swarm-id", "name", "note", "join-code", "alias"],
     repeatableValues: [],
     positionalRange: [1, 1],
     acceptsSwarm: "none",
     acceptsJson: true,
     allowEmptyValues: ["note"],
-    allowPubkeyValues: ["owner"],
+    allowPubkeyValues: ["owner-key"],
     arguments: ["HUB_URL  Base URL of the IPAB Hub"],
     options: [
-      "--owner PUBKEY  Expected Owner Ed25519 public key (required)",
-      "--swarm-id ID   Optional 16-hex Swarm ID pin",
-      "--name NAME     Display name for the join request",
-      "--note TEXT     Optional note for the Swarm Owner",
-      "--code CODE     Optional invite/join code",
-      "--alias ALIAS   Local alias for this Hub Swarm",
+      "--owner-key PUBKEY  Expected Owner Ed25519 public key (required)",
+      "--swarm-id ID       Optional 16-hex Swarm ID pin",
+      "--name NAME         Display name for the join request",
+      "--note TEXT         Optional note for the Swarm Owner",
+      "--join-code CODE    Optional invite/join code",
+      "--alias ALIAS       Local alias for this Hub Swarm",
     ],
     examples: [
-      "ipab swarm join https://hub.example.com --owner <PUBKEY> --alias team --name Alice",
+      "ipab swarm join https://hub.example.com --owner-key <PUBKEY> --alias team --name Alice",
     ],
   },
   "swarm connect": {
     path: "swarm connect",
     usage:
-      "ipab swarm connect HUB_URL --owner PUBKEY [--swarm-id ID] [--alias ALIAS]",
+      "ipab swarm connect HUB_URL --owner-key PUBKEY [--swarm-id ID] [--alias ALIAS]",
     summary: "Verify and register an existing Hub Swarm locally",
     booleans: [],
-    values: ["owner", "swarm-id", "alias"],
+    values: ["owner-key", "swarm-id", "alias"],
     repeatableValues: [],
     positionalRange: [1, 1],
     acceptsSwarm: "none",
     acceptsJson: true,
-    allowPubkeyValues: ["owner"],
+    allowPubkeyValues: ["owner-key"],
     arguments: ["HUB_URL  Base URL of the IPAB Hub"],
     options: [
-      "--owner PUBKEY  Expected Owner Ed25519 public key (required)",
-      "--swarm-id ID   Optional 16-hex Swarm ID pin",
-      "--alias ALIAS   Local alias for this Hub Swarm",
+      "--owner-key PUBKEY  Expected Owner Ed25519 public key (required)",
+      "--swarm-id ID       Optional 16-hex Swarm ID pin",
+      "--alias ALIAS       Local alias for this Hub Swarm",
     ],
     examples: [
-      "ipab swarm connect https://hub.example.com --owner <PUBKEY> --alias team",
+      "ipab swarm connect https://hub.example.com --owner-key <PUBKEY> --alias team",
     ],
   },
   "swarm rm": {
@@ -774,7 +836,7 @@ export const COMMAND_SPECS: Readonly<Record<string, CommandSpec>> = {
       "--refresh      Force refresh from remote Swarm",
       "--no-refresh   Use cached Swarm state without remote refresh",
     ],
-    examples: ["ipab swarm status", "ipab --swarm team swarm status --json"],
+    examples: ["ipab swarm status", "ipab swarm status --swarm team --json"],
   },
   "swarm sync": {
     path: "swarm sync",
@@ -786,151 +848,152 @@ export const COMMAND_SPECS: Readonly<Record<string, CommandSpec>> = {
     positionalRange: [0, 0],
     acceptsSwarm: "single",
     acceptsJson: true,
-    examples: ["ipab swarm sync", "ipab --swarm team swarm sync"],
+    examples: ["ipab swarm sync", "ipab swarm sync --swarm team"],
   },
   "swarm member list": {
     path: "swarm member list",
     usage:
-      "ipab swarm member list [--url URL --owner PUBKEY] [--refresh | --no-refresh]",
+      "ipab swarm member list [--hub-url URL --owner-key PUBKEY] [--refresh | --no-refresh]",
     summary: "List members of a Swarm",
     booleans: ["refresh", "no-refresh"],
-    values: ["url", "owner"],
+    values: ["hub-url", "owner-key"],
     repeatableValues: [],
     positionalRange: [0, 0],
     acceptsSwarm: "single",
     acceptsJson: true,
-    allowPubkeyValues: ["owner"],
+    allowPubkeyValues: ["owner-key"],
     options: [
-      "--url URL       Direct Hub URL (must be paired with --owner)",
-      "--owner PUBKEY  Direct Hub Owner public key (must be paired with --url)",
-      "--refresh       Force refresh before listing",
-      "--no-refresh    Use cached state without remote refresh",
+      "--hub-url URL       Direct Hub URL (must be paired with --owner-key)",
+      "--owner-key PUBKEY  Direct Hub Owner public key (must be paired with --hub-url)",
+      "--refresh           Force refresh before listing",
+      "--no-refresh        Use cached state without remote refresh",
     ],
     examples: [
-      "ipab --swarm team swarm member list",
-      "ipab swarm member list --url https://hub.example.com --owner <PUBKEY>",
+      "ipab swarm member list --swarm team",
+      "ipab swarm member list --hub-url https://hub.example.com --owner-key <PUBKEY>",
     ],
   },
   "swarm member set": {
     path: "swarm member set",
     usage:
-      "ipab swarm member set PUBLIC_KEY [--permissions PERMS] [--url URL --owner PUBKEY]",
+      "ipab swarm member set PUBLIC_KEY [--permissions PERMS] [--hub-url URL --owner-key PUBKEY]",
     summary: "Add or update a member's permissions in a Hub Swarm",
     booleans: [],
-    values: ["permissions", "url", "owner"],
+    values: ["permissions", "hub-url", "owner-key"],
     repeatableValues: [],
     positionalRange: [1, 1],
     acceptsSwarm: "single",
     acceptsJson: true,
-    allowPubkeyValues: ["owner"],
+    allowPubkeyValues: ["owner-key"],
     allowPubkeyPositional: true,
     arguments: ["PUBLIC_KEY  Member Ed25519 public key"],
     options: [
       "--permissions PERMS  Comma-separated permissions (default: read,write)",
-      "--url URL            Direct Hub URL (must be paired with --owner)",
-      "--owner PUBKEY       Direct Hub Owner public key",
+      "--hub-url URL        Direct Hub URL (must be paired with --owner-key)",
+      "--owner-key PUBKEY   Direct Hub Owner public key",
     ],
     examples: [
-      "ipab --swarm team swarm member set <PUBKEY> --permissions read,write",
+      "ipab swarm member set <PUBKEY> --permissions read,write --swarm team",
     ],
   },
   "swarm member rm": {
     path: "swarm member rm",
-    usage: "ipab swarm member rm PUBLIC_KEY [--url URL --owner PUBKEY]",
+    usage: "ipab swarm member rm PUBLIC_KEY [--hub-url URL --owner-key PUBKEY]",
     summary: "Remove a member from a Hub Swarm",
     booleans: [],
-    values: ["url", "owner"],
+    values: ["hub-url", "owner-key"],
     repeatableValues: [],
     positionalRange: [1, 1],
     acceptsSwarm: "single",
     acceptsJson: true,
-    allowPubkeyValues: ["owner"],
+    allowPubkeyValues: ["owner-key"],
     allowPubkeyPositional: true,
     arguments: ["PUBLIC_KEY  Member Ed25519 public key"],
     options: [
-      "--url URL       Direct Hub URL (must be paired with --owner)",
-      "--owner PUBKEY  Direct Hub Owner public key",
+      "--hub-url URL       Direct Hub URL (must be paired with --owner-key)",
+      "--owner-key PUBKEY  Direct Hub Owner public key",
     ],
-    examples: ["ipab --swarm team swarm member rm <PUBKEY>"],
+    examples: ["ipab swarm member rm <PUBKEY> --swarm team"],
   },
   "swarm request list": {
     path: "swarm request list",
-    usage: "ipab swarm request list [--url URL --owner PUBKEY]",
+    usage: "ipab swarm request list [--hub-url URL --owner-key PUBKEY]",
     summary: "List pending join requests on a Hub Swarm",
     booleans: [],
-    values: ["url", "owner"],
+    values: ["hub-url", "owner-key"],
     repeatableValues: [],
     positionalRange: [0, 0],
     acceptsSwarm: "single",
     acceptsJson: true,
-    allowPubkeyValues: ["owner"],
+    allowPubkeyValues: ["owner-key"],
     options: [
-      "--url URL       Direct Hub URL (must be paired with --owner)",
-      "--owner PUBKEY  Direct Hub Owner public key",
+      "--hub-url URL       Direct Hub URL (must be paired with --owner-key)",
+      "--owner-key PUBKEY  Direct Hub Owner public key",
     ],
-    examples: ["ipab --swarm team swarm request list"],
+    examples: ["ipab swarm request list --swarm team"],
   },
   "swarm request approve": {
     path: "swarm request approve",
     usage:
-      "ipab swarm request approve REQUEST_ID [--permissions PERMS] [--url URL --owner PUBKEY]",
+      "ipab swarm request approve REQUEST_ID [--permissions PERMS] [--hub-url URL --owner-key PUBKEY]",
     summary: "Approve a pending join request on a Hub Swarm",
     booleans: [],
-    values: ["permissions", "url", "owner"],
+    values: ["permissions", "hub-url", "owner-key"],
     repeatableValues: [],
     positionalRange: [1, 1],
     acceptsSwarm: "single",
     acceptsJson: true,
-    allowPubkeyValues: ["owner"],
+    allowPubkeyValues: ["owner-key"],
     arguments: ["REQUEST_ID  Pending join request ID"],
     options: [
       "--permissions PERMS  Comma-separated permissions (default: read,write)",
-      "--url URL            Direct Hub URL (must be paired with --owner)",
-      "--owner PUBKEY       Direct Hub Owner public key",
+      "--hub-url URL        Direct Hub URL (must be paired with --owner-key)",
+      "--owner-key PUBKEY   Direct Hub Owner public key",
     ],
     examples: [
-      "ipab --swarm team swarm request approve req-123 --permissions read,write",
+      "ipab swarm request approve req-123 --permissions read,write --swarm team",
     ],
   },
   "swarm request reject": {
     path: "swarm request reject",
-    usage: "ipab swarm request reject REQUEST_ID [--url URL --owner PUBKEY]",
+    usage:
+      "ipab swarm request reject REQUEST_ID [--hub-url URL --owner-key PUBKEY]",
     summary: "Reject a pending join request on a Hub Swarm",
     booleans: [],
-    values: ["url", "owner"],
+    values: ["hub-url", "owner-key"],
     repeatableValues: [],
     positionalRange: [1, 1],
     acceptsSwarm: "single",
     acceptsJson: true,
-    allowPubkeyValues: ["owner"],
+    allowPubkeyValues: ["owner-key"],
     arguments: ["REQUEST_ID  Pending join request ID"],
     options: [
-      "--url URL       Direct Hub URL (must be paired with --owner)",
-      "--owner PUBKEY  Direct Hub Owner public key",
+      "--hub-url URL       Direct Hub URL (must be paired with --owner-key)",
+      "--owner-key PUBKEY  Direct Hub Owner public key",
     ],
-    examples: ["ipab --swarm team swarm request reject req-123"],
+    examples: ["ipab swarm request reject req-123 --swarm team"],
   },
   "swarm authority update": {
     path: "swarm authority update",
     usage:
-      "ipab swarm authority update HUB_PUBLIC_KEY... [--url URL --owner PUBKEY]",
+      "ipab swarm authority update HUB_PUBLIC_KEY... [--hub-url URL --owner-key PUBKEY]",
     summary: "Update the authorized Hub public keys for a Hub Swarm",
     booleans: [],
-    values: ["url", "owner"],
+    values: ["hub-url", "owner-key"],
     repeatableValues: [],
     positionalRange: [1, UNLIMITED],
     acceptsSwarm: "single",
     acceptsJson: true,
-    allowPubkeyValues: ["owner"],
+    allowPubkeyValues: ["owner-key"],
     allowPubkeyPositional: true,
     arguments: [
       "HUB_PUBLIC_KEY...  One or more authorized Hub Ed25519 public keys",
     ],
     options: [
-      "--url URL       Direct Hub URL (must be paired with --owner)",
-      "--owner PUBKEY  Direct Hub Owner public key",
+      "--hub-url URL       Direct Hub URL (must be paired with --owner-key)",
+      "--owner-key PUBKEY  Direct Hub Owner public key",
     ],
-    examples: ["ipab --swarm team swarm authority update <HUB_PUBKEY>"],
+    examples: ["ipab swarm authority update <HUB_PUBKEY> --swarm team"],
   },
 
   // ---- L4: binding, template, skill, bundle, store, profile, config, doctor, daemon ----
@@ -944,7 +1007,7 @@ export const COMMAND_SPECS: Readonly<Record<string, CommandSpec>> = {
     positionalRange: [0, 0],
     acceptsSwarm: "single",
     acceptsJson: true,
-    examples: ["ipab binding list", "ipab --swarm team binding list --json"],
+    examples: ["ipab binding list", "ipab binding list --swarm team --json"],
   },
   "binding resolve": {
     path: "binding resolve",
@@ -983,7 +1046,7 @@ export const COMMAND_SPECS: Readonly<Record<string, CommandSpec>> = {
       "APP     App CID, local path, or builtin://<app>",
     ],
     options: [
-      "--swarm URL_OR_ALIAS  Target Swarm (repeatable before or after command)",
+      "--swarm URL_OR_ALIAS  Target Swarm (repeatable)",
       "--replace             Overwrite an existing binding for SCHEMA",
     ],
     examples: [
@@ -1002,9 +1065,7 @@ export const COMMAND_SPECS: Readonly<Record<string, CommandSpec>> = {
     acceptsSwarm: "multi",
     acceptsJson: true,
     arguments: ["SCHEMA  Schema CID or builtin://schema/<name>"],
-    options: [
-      "--swarm URL_OR_ALIAS  Target Swarm (repeatable before or after command)",
-    ],
+    options: ["--swarm URL_OR_ALIAS  Target Swarm (repeatable)"],
     examples: [
       "ipab binding rm bafy...",
       "ipab binding rm bafy... --swarm local --swarm team",
@@ -1043,9 +1104,9 @@ export const COMMAND_SPECS: Readonly<Record<string, CommandSpec>> = {
     ],
     examples: ["ipab template show node-app"],
   },
-  "template set": {
-    path: "template set",
-    usage: "ipab template set NAME SOURCE [--expect OLD_TARGET_CID]",
+  "template publish": {
+    path: "template publish",
+    usage: "ipab template publish NAME SOURCE [--expect OLD_TARGET_CID]",
     summary: "Publish or update a Project Template in a Swarm",
     booleans: [],
     values: ["expect"],
@@ -1060,7 +1121,7 @@ export const COMMAND_SPECS: Readonly<Record<string, CommandSpec>> = {
     options: [
       "--expect OLD_TARGET_CID  Compare-and-swap precondition on existing target CID",
     ],
-    examples: ["ipab template set starter ./templates/starter"],
+    examples: ["ipab template publish starter ./templates/starter"],
   },
   "template rm": {
     path: "template rm",
@@ -1081,27 +1142,31 @@ export const COMMAND_SPECS: Readonly<Record<string, CommandSpec>> = {
   "template render": {
     path: "template render",
     usage:
-      "ipab template render TEMPLATE NAME [DIR] [--description TEXT] [--param KEY=VALUE]... [--refresh | --no-refresh]",
+      "ipab template render TEMPLATE NAME [-o DIR] [--description TEXT] [--param KEY=VALUE]... [--refresh | --no-refresh]",
     summary: "Render a Project Template into a new local directory",
     booleans: ["refresh", "no-refresh"],
-    values: ["description"],
+    values: ["description", "output"],
     repeatableValues: ["param"],
-    positionalRange: [2, 3],
+    shortAliases: { o: "output" },
+    positionalRange: [2, 2],
     acceptsSwarm: "single",
     acceptsJson: true,
     allowEmptyValues: ["description"],
     arguments: [
       "TEMPLATE  Template name, ipab:// URI, CID, or local path",
       "NAME      Project name",
-      "DIR       Optional destination directory (defaults to ./NAME)",
     ],
     options: [
+      "-o, --output DIR     Destination directory (default: ./NAME)",
       "--description TEXT   Shorthand for --param description=TEXT",
       "--param KEY=VALUE    Template parameter value (repeatable)",
       "--refresh            Force refresh from remote Swarm",
       "--no-refresh         Use cached Swarm state without remote refresh",
     ],
-    examples: ["ipab template render starter my-app --param author=Alice"],
+    examples: [
+      "ipab template render starter my-app --param author=Alice",
+      "ipab template render starter my-app -o ./projects/my-app",
+    ],
   },
   "skill list": {
     path: "skill list",
@@ -1119,9 +1184,9 @@ export const COMMAND_SPECS: Readonly<Record<string, CommandSpec>> = {
     ],
     examples: ["ipab skill list"],
   },
-  "skill show": {
-    path: "skill show",
-    usage: "ipab skill show SCHEMA_OR_CONTENT [--refresh | --no-refresh]",
+  "skill resolve": {
+    path: "skill resolve",
+    usage: "ipab skill resolve SCHEMA_OR_CONTENT [--refresh | --no-refresh]",
     summary:
       "Resolve and inspect the Skill associated with a Schema or content",
     booleans: ["refresh", "no-refresh"],
@@ -1138,38 +1203,38 @@ export const COMMAND_SPECS: Readonly<Record<string, CommandSpec>> = {
       "--no-refresh   Use cached Swarm state without remote refresh",
     ],
     examples: [
-      "ipab skill show builtin://schema/node-app.v1",
-      "ipab skill show ipab://local/docs/demo",
+      "ipab skill resolve builtin://schema/node-app.v1",
+      "ipab skill resolve ipab://local/docs/demo",
     ],
   },
   "skill set": {
     path: "skill set",
-    usage: "ipab skill set SKILL [--global] [--type SCHEMA]... [--replace]",
+    usage: "ipab skill set SKILL [--global] [--schema SCHEMA]... [--replace]",
     summary: "Register a Skill globally and/or for specific Schemas in a Swarm",
     booleans: ["global", "replace"],
     values: [],
-    repeatableValues: ["type"],
+    repeatableValues: ["schema"],
     positionalRange: [1, 1],
     acceptsSwarm: "single",
     acceptsJson: true,
     arguments: ["SKILL  Skill directory, CAR file, or CID"],
     options: [
-      "--global         Register as a Global Skill in the Swarm",
-      "--type SCHEMA    Associate with Schema CID or builtin://schema/<name> (repeatable)",
-      "--replace        Overwrite an existing Skill association",
+      "--global           Register as a Global Skill in the Swarm",
+      "--schema SCHEMA    Associate with Schema CID or builtin://schema/<name> (repeatable)",
+      "--replace          Overwrite an existing Skill association",
     ],
     examples: [
       "ipab skill set ./skills/my-skill --global --replace",
-      "ipab skill set ./skills/app-skill --type builtin://schema/node-app.v1",
+      "ipab skill set ./skills/app-skill --schema builtin://schema/node-app.v1",
     ],
   },
   "skill rm": {
     path: "skill rm",
-    usage: "ipab skill rm [NAME] [--type SCHEMA]...",
+    usage: "ipab skill rm [NAME] [--schema SCHEMA]...",
     summary: "Remove a Global Skill and/or Type Skill associations",
     booleans: [],
     values: [],
-    repeatableValues: ["type"],
+    repeatableValues: ["schema"],
     positionalRange: [0, 1],
     acceptsSwarm: "single",
     acceptsJson: true,
@@ -1177,12 +1242,12 @@ export const COMMAND_SPECS: Readonly<Record<string, CommandSpec>> = {
       "NAME  Optional Global Skill name (lowercase kebab-case, 1..64 chars)",
     ],
     options: [
-      "--type SCHEMA  Remove association for Schema CID or builtin://schema/<name> (repeatable)",
+      "--schema SCHEMA  Remove association for Schema CID or builtin://schema/<name> (repeatable)",
     ],
     examples: [
       "ipab skill rm my-skill",
-      "ipab skill rm --type builtin://schema/node-app.v1",
-      "ipab skill rm my-skill --type bafy...",
+      "ipab skill rm --schema builtin://schema/node-app.v1",
+      "ipab skill rm my-skill --schema bafy...",
     ],
   },
   "skill sync": {
@@ -1309,11 +1374,30 @@ export const COMMAND_SPECS: Readonly<Record<string, CommandSpec>> = {
     acceptsJson: true,
     examples: ["ipab store gc"],
   },
-  profile: {
-    path: "profile",
-    usage: "ipab [--swarm SWARM] profile [--name NAME] [--description TEXT]",
-    summary:
-      "View or update your account profile (or member profile for a Hub Swarm)",
+  "profile show": {
+    path: "profile show",
+    usage: "ipab profile show [--swarm URL_OR_ALIAS]",
+    summary: "Show your account profile (or member profile for a Hub Swarm)",
+    booleans: [],
+    values: [],
+    repeatableValues: [],
+    positionalRange: [0, 0],
+    acceptsSwarm: "single",
+    acceptsJson: true,
+    examples: [
+      "ipab profile show",
+      "ipab profile show --swarm team",
+      "ipab profile show --json",
+    ],
+    notes: [
+      "Omit --swarm to view your account-wide profile. Pass --swarm <hub-alias> to view your member profile on that Hub Swarm.",
+    ],
+  },
+  "profile set": {
+    path: "profile set",
+    usage:
+      "ipab profile set [--name NAME] [--description TEXT] [--swarm URL_OR_ALIAS]",
+    summary: "Update your account profile (or member profile for a Hub Swarm)",
     booleans: [],
     values: ["name", "description"],
     repeatableValues: [],
@@ -1326,13 +1410,11 @@ export const COMMAND_SPECS: Readonly<Record<string, CommandSpec>> = {
       "--description TEXT   Set profile description",
     ],
     examples: [
-      "ipab profile",
-      'ipab profile --name "Alice" --description "Maintainer"',
-      "ipab --swarm team profile",
-      'ipab --swarm team profile --name "Alice (Team)"',
+      'ipab profile set --name "Alice" --description "Maintainer"',
+      'ipab profile set --name "Alice (Team)" --swarm team',
     ],
     notes: [
-      "Omit --swarm to view or update your account-wide profile. Pass --swarm <hub-alias> to view or update your member profile on that Hub Swarm.",
+      "Specify at least one of --name or --description. Omit --swarm to update your account-wide profile, or pass --swarm <hub-alias> to update your member profile on that Hub Swarm.",
     ],
   },
   "config get": {
@@ -1471,20 +1553,17 @@ export function renderHelp(path = ""): string {
     return [
       "IPAB — InterPlanetary Artifact Bench CLI",
       "",
-      "Usage: ipab [GLOBAL_OPTIONS] COMMAND [ARGS...]",
+      "Usage: ipab [--state-dir PATH] COMMAND [ARGS...]",
       "",
       layers,
       "",
-      "Global options (accepted before or after the command; before APP for exec):",
-      "  --swarm URL_OR_ALIAS   Target Swarm (repeatable for binding set/rm)",
-      "  --json                 Emit machine-readable JSON on stdout",
+      "Options:",
       "  --state-dir PATH       Override local IPAB state directory",
-      "  --store-gateway URL    Override IPFS HTTP gateway URL",
       "  -h, --help             Show help for ipab or a command",
       "  --version              Show CLI version",
       "",
       "Built-in URIs: builtin://console (requires console.cid), builtin://schema/node-app.v1, builtin://schema/project-template.v1",
-      "Run 'ipab COMMAND --help' for command details.",
+      "Run 'ipab COMMAND --help' for command details and command-specific options.",
       footer,
     ].join("\n");
   }
@@ -1493,14 +1572,34 @@ export function renderHelp(path = ""): string {
   if (leaf) {
     const section = (title: string, lines: readonly string[]) =>
       `\n\n${title}:\n${lines.map((line) => `  ${line}`).join("\n")}`;
+    const optionLines = [...(leaf.options ?? [])];
+    const hasOption = (flag: string) =>
+      optionLines.some((line) => line.startsWith(`${flag} `) || line === flag);
+    if (leaf.acceptsSwarm !== "none" && !hasOption("--swarm")) {
+      optionLines.push(
+        leaf.acceptsSwarm === "multi"
+          ? "--swarm URL_OR_ALIAS  Target Swarm (repeatable)"
+          : "--swarm URL_OR_ALIAS  Target Swarm (alias or URL)",
+      );
+    }
+    if (leaf.acceptsJson && !hasOption("--json")) {
+      optionLines.push(
+        "--json                Emit machine-readable JSON on stdout",
+      );
+    }
+    if (!hasOption("--state-dir")) {
+      optionLines.push(
+        "--state-dir PATH      Override local IPAB state directory",
+      );
+    }
     return [
       leaf.summary,
       `\n\nUsage: ${leaf.usage}`,
       ...(leaf.arguments?.length ? [section("Arguments", leaf.arguments)] : []),
-      ...(leaf.options?.length ? [section("Options", leaf.options)] : []),
+      ...(optionLines.length ? [section("Options", optionLines)] : []),
       section("Examples", leaf.examples),
       ...(leaf.notes?.length ? [section("Notes", leaf.notes)] : []),
-      `\n\n-h, --help shows this help. Global options: see 'ipab --help'.\n${footer}`,
+      `\n\n-h, --help shows this help.\n${footer}`,
     ].join("");
   }
 
@@ -1512,7 +1611,7 @@ export function renderHelp(path = ""): string {
     return [
       subgroup.summary,
       "",
-      `Usage: ipab [GLOBAL_OPTIONS] ${path} ACTION [ARGS...]`,
+      `Usage: ipab [--state-dir PATH] ${path} ACTION [ARGS...]`,
       "",
       "Actions:",
       ...leaves.map(
@@ -1521,7 +1620,6 @@ export function renderHelp(path = ""): string {
       ),
       "",
       `Run 'ipab ${path} ACTION --help' for details.`,
-      "Global options: see 'ipab --help'.",
       footer,
     ].join("\n");
   }
@@ -1547,13 +1645,12 @@ export function renderHelp(path = ""): string {
     return [
       group.summary,
       "",
-      `Usage: ipab [GLOBAL_OPTIONS] ${path} COMMAND [ARGS...]`,
+      `Usage: ipab [--state-dir PATH] ${path} COMMAND [ARGS...]`,
       "",
       "Commands:",
       ...entries.map((entry) => `  ${entry.name.padEnd(12)}${entry.summary}`),
       "",
       `Run 'ipab ${path} COMMAND --help' for details.`,
-      "Global options: see 'ipab --help'.",
       footer,
     ].join("\n");
   }

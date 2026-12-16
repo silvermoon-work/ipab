@@ -22,33 +22,44 @@ describe("template command syntax", { tags: ["unit"] }, () => {
   it("requires the explicit render template first and rejects removed entry points", () => {
     expect(
       parse([
-        "--json",
         "template",
         "render",
         ".\\template.car",
         "my-app",
+        "-o",
         "output",
         "--description",
         "",
         "--param",
         "enabled=false",
         "--no-refresh",
+        "--json",
       ]),
     ).toMatchObject({
       path: "template render",
-      positional: [".\\template.car", "my-app", "output"],
-      options: { description: "", "no-refresh": true },
+      positional: [".\\template.car", "my-app"],
+      options: { output: "output", description: "", "no-refresh": true },
       parameters: ["enabled=false"],
       flags: { json: true },
     });
     expect(
-      parse(["template", "render", "ipab://work/custom/node", "my-app"])
-        .positional[0],
-    ).toBe("ipab://work/custom/node");
+      parse([
+        "template",
+        "render",
+        "ipab://work/custom/node",
+        "my-app",
+        "--output",
+        "custom-dir",
+      ]),
+    ).toMatchObject({
+      positional: ["ipab://work/custom/node", "my-app"],
+      options: { output: "custom-dir" },
+    });
     for (const args of [
       ["init", "hello"],
       ["init", "--help"],
       ["template", "render", "node", "hello", "--template", "node"],
+      ["template", "render", "node", "app", "positional-dir"],
     ])
       expect(() => parse(args)).toThrow();
     for (const args of [
@@ -56,28 +67,29 @@ describe("template command syntax", { tags: ["unit"] }, () => {
       ["template", "render", "node"],
       ["template", "render", "node", "app", "dir", "extra"],
       [
-        "--swarm",
-        "work",
-        "--swarm",
-        "team",
         "template",
         "render",
         "node",
         "app",
+        "--swarm",
+        "work",
+        "--swarm",
+        "team",
       ],
     ])
       expect(() => parse(args)).toThrow();
   });
-  it("supports bare group help, one global target and command-local read refresh", () => {
+  it("supports bare group help, one command-local target and read refresh", () => {
     expect(parse(["template"]).help).toBe(true);
     expect(help("template")).toContain("rm");
+    expect(help("template")).toContain("publish");
     const parsed = parse([
-      "--json",
-      "--swarm",
-      "work",
       "template",
       "show",
       "team/node",
+      "--swarm",
+      "work",
+      "--json",
       "--refresh",
     ]);
     expect(parsed).toMatchObject({
@@ -90,7 +102,7 @@ describe("template command syntax", { tags: ["unit"] }, () => {
       "no-refresh": true,
     });
     expect(
-      parse(["template", "set", "team/node", cid, "--expect", cid]).options
+      parse(["template", "publish", "team/node", cid, "--expect", cid]).options
         .expect,
     ).toBe(cid);
     expect(

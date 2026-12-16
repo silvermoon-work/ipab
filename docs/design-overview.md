@@ -93,7 +93,8 @@ build
 导入失败命令非零但保留 CAR，可显式重试。导入不执行 App、不自动启动 daemon，
 不切换后端或 GC，不删除共享 block／已有保留；未 pin 内容可能被外部 GC 回收。
 
-`ipab template render TEMPLATE NAME [DIR]` 使用显式通用 Template Bundle，
+`ipab template render TEMPLATE NAME [-o|--output DIR]` 使用显式通用 Template
+Bundle，
 `ipab bundle assemble [DIR]`
 仍是 App-first 上层，不改变上述通用工具的编译自由。默认 Node 模板创建普通 private
 TypeScript npm 项目，

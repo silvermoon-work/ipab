@@ -239,7 +239,7 @@ describe(
           }),
         );
         const direct = JSON.parse(
-          (await run(["--json", "fs", "set", "apps/tool", "--source", app]))
+          (await run(["fs", "set", "apps/tool", "--source", app, "--json"]))
             .stdout,
         ) as { cid: string; headCid: string };
         expect(direct.cid).toBe(actualAppCid);
@@ -256,11 +256,11 @@ describe(
           api: "v1",
         });
         const appVersion = await run([
-          "--json",
           "fs",
           "publish",
           "versions/app",
           app,
+          "--json",
         ]);
         expect(appVersion.stderr).toContain(
           "Publish now creates an Artifact version",
@@ -272,11 +272,11 @@ describe(
         expect(version.contentCid).toBe(actualAppCid);
         expect(version.cid).not.toBe(actualAppCid);
         const metaVersion = await run([
-          "--json",
           "fs",
           "publish",
           "versions/meta",
           meta,
+          "--json",
         ]);
         expect(metaVersion.stderr).toContain(
           "Publish now creates an Artifact version",
@@ -304,10 +304,10 @@ describe(
         expect(execResult.status).toBe("finished");
         expect(execResult.exitCode).toBe(0);
         const execHistory = JSON.parse(
-          (await run(["--json", "session", "show", execResult.runId])).stdout,
+          (await run(["session", "show", execResult.runId, "--json"])).stdout,
         ) as { run: { argv: string[] } };
         expect(execHistory.run.argv).toEqual(tail);
-        await run(["--json", "fs", "set", "notes/x", "--source", note]);
+        await run(["fs", "set", "notes/x", "--source", note, "--json"]);
         await run([
           "binding",
           "set",
@@ -326,12 +326,12 @@ describe(
         const payload = JSON.parse(
           (
             await run([
-              "--json",
               "fs",
               "get",
               "ipab://local/versions/app",
               "--output",
               payloadDir,
+              "--json",
             ])
           ).stdout,
         ) as { cid: string; targetCid: string };
@@ -354,13 +354,13 @@ describe(
         const adopted = JSON.parse(
           (
             await run([
-              "--json",
               "fs",
               "publish",
               "apps/tool",
               app,
               "--expect",
               actualAppCid,
+              "--json",
             ])
           ).stdout,
         ) as { cid: string };

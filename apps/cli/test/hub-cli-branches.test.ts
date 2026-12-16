@@ -78,44 +78,47 @@ describe(
       await accountIdentity(env, true);
       const { io } = createIO();
 
-      // --url without --owner
+      // --hub-url without --owner-key
       await expect(
         runHubCommand(
           {
             flags: { json: false },
             path: "swarm request list",
             positional: [],
-            options: { url: "http://127.0.0.1:9999" },
+            options: { "hub-url": "http://127.0.0.1:9999" },
           },
           stateDir,
           io,
           env,
         ),
-      ).rejects.toThrow(/Specify both --url and --owner/);
+      ).rejects.toThrow(/Specify both --hub-url and --owner-key/);
 
-      // --owner without --url
+      // --owner-key without --hub-url
       await expect(
         runHubCommand(
           {
             flags: { json: false },
             path: "swarm request list",
             positional: [],
-            options: { owner: "z6MkOwner" },
+            options: { "owner-key": "z6MkOwner" },
           },
           stateDir,
           io,
           env,
         ),
-      ).rejects.toThrow(/Specify both --url and --owner/);
+      ).rejects.toThrow(/Specify both --hub-url and --owner-key/);
 
-      // --url + --owner + --swarm
+      // --hub-url + --owner-key + --swarm
       await expect(
         runHubCommand(
           {
             flags: { json: false, swarm: "work" },
             path: "swarm request list",
             positional: [],
-            options: { url: "http://127.0.0.1:9999", owner: "z6MkOwner" },
+            options: {
+              "hub-url": "http://127.0.0.1:9999",
+              "owner-key": "z6MkOwner",
+            },
           },
           stateDir,
           io,
@@ -160,7 +163,10 @@ describe(
             flags: { json: false },
             path: "swarm authority update",
             positional: [],
-            options: { url: "http://127.0.0.1:9999", owner: "z6MkOwner" },
+            options: {
+              "hub-url": "http://127.0.0.1:9999",
+              "owner-key": "z6MkOwner",
+            },
           },
           stateDir,
           io,
@@ -176,8 +182,8 @@ describe(
             path: "swarm request approve",
             positional: ["req-1"],
             options: {
-              url: "http://127.0.0.1:9999",
-              owner: "z6MkOwner",
+              "hub-url": "http://127.0.0.1:9999",
+              "owner-key": "z6MkOwner",
               permissions: "invalid-perm",
             },
           },
@@ -194,7 +200,10 @@ describe(
             flags: { json: false },
             path: "swarm request list",
             positional: [],
-            options: { url: "http://127.0.0.1:1", owner: "z6MkOwner" },
+            options: {
+              "hub-url": "http://127.0.0.1:1",
+              "owner-key": "z6MkOwner",
+            },
           },
           stateDir,
           io,
@@ -473,7 +482,7 @@ describe(
           mode: "hub",
         });
 
-        // Explicit --url/--owner (no target.entry) with json: true
+        // Explicit --hub-url/--owner-key (no target.entry) with json: true
         const io3 = createIO();
         expect(
           await runHubCommand(
@@ -481,7 +490,7 @@ describe(
               flags: { json: true },
               path: "swarm member list",
               positional: [],
-              options: { url: hubUrl, owner: ownerId.publicKey },
+              options: { "hub-url": hubUrl, "owner-key": ownerId.publicKey },
             },
             ownerState,
             io3.io,
@@ -591,7 +600,7 @@ describe(
           ),
         ).toBe(0);
 
-        // swarm authority update without target.entry (explicit --url/--owner)
+        // swarm authority update without target.entry (explicit --hub-url/--owner-key)
         const ioAuth2 = createIO();
         expect(
           await runHubCommand(
@@ -599,7 +608,7 @@ describe(
               flags: { json: true },
               path: "swarm authority update",
               positional: [initResult.hubPublicKey],
-              options: { url: hubUrl, owner: ownerId.publicKey },
+              options: { "hub-url": hubUrl, "owner-key": ownerId.publicKey },
             },
             ownerState,
             ioAuth2.io,
@@ -615,7 +624,7 @@ describe(
               flags: { json: true },
               path: "swarm member list",
               positional: [],
-              options: { url: hubUrl, owner: ownerId.publicKey },
+              options: { "hub-url": hubUrl, "owner-key": ownerId.publicKey },
             },
             missingStateDir,
             createIO().io,
@@ -630,7 +639,7 @@ describe(
               flags: { json: false },
               path: "swarm request list",
               positional: [],
-              options: { url: hubUrl, owner: ownerId.publicKey },
+              options: { "hub-url": hubUrl, "owner-key": ownerId.publicKey },
             },
             guestState,
             createIO().io,
@@ -982,7 +991,7 @@ describe(
               flags: { json: true },
               path: "swarm request list",
               positional: [],
-              options: { url: hubUrl, owner: id.publicKey },
+              options: { "hub-url": hubUrl, "owner-key": id.publicKey },
             },
             stateDir,
             createIO().io,
@@ -1008,7 +1017,7 @@ describe(
               flags: { json: true },
               path: "swarm request list",
               positional: [],
-              options: { url: hubUrl, owner: id.publicKey },
+              options: { "hub-url": hubUrl, "owner-key": id.publicKey },
             },
             missingStateDir,
             createIO().io,

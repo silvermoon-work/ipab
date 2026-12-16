@@ -115,7 +115,7 @@ describe(
       expect(existsSync(endpointPath)).toBe(false);
 
       const doctorRes = await runDistCli(
-        ["--state-dir", stateDir, "--json", "doctor"],
+        ["--state-dir", stateDir, "doctor", "--json"],
         env,
       );
       expect([0, 1]).toContain(doctorRes.code);
@@ -124,7 +124,7 @@ describe(
 
       // 2. Non-exempt local command auto-starts background daemon and succeeds.
       const configRes = await runDistCli(
-        ["--state-dir", stateDir, "--json", "config", "get", "history.limit"],
+        ["--state-dir", stateDir, "config", "get", "history.limit", "--json"],
         env,
       );
       expect(configRes.code, configRes.stderr).toBe(0);
@@ -141,13 +141,13 @@ describe(
 
       // 3. `daemon status` connects to the same running daemon, while removed `daemon ui` exits 2.
       const removedUi = await runDistCli(
-        ["--state-dir", stateDir, "--json", "daemon", "ui"],
+        ["--state-dir", stateDir, "daemon", "ui", "--json"],
         env,
       );
       expect(removedUi.code).toBe(2);
 
       const statusRes = await runDistCli(
-        ["--state-dir", stateDir, "--json", "daemon", "status"],
+        ["--state-dir", stateDir, "daemon", "status", "--json"],
         env,
       );
       expect(statusRes.code, statusRes.stderr).toBe(0);
@@ -183,7 +183,7 @@ describe(
       expect(existsSync(endpointPath)).toBe(false);
 
       const startRes = await runDistCli(
-        ["--state-dir", stateDir, "--json", "daemon", "start"],
+        ["--state-dir", stateDir, "daemon", "start", "--json"],
         env,
       );
       expect(startRes.code, startRes.stderr).toBe(0);

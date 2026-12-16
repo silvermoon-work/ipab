@@ -49,7 +49,7 @@ describe("lightweight swarm list", { tags: ["mock"] }, () => {
       confirm: () => Promise.resolve(false),
     };
     const code = await runCli(
-      ["--state-dir", directory, ...args, "swarm", "list"],
+      ["--state-dir", directory, "swarm", "list", ...args],
       io,
       {},
     );

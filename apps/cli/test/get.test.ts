@@ -83,7 +83,7 @@ describe("get with a mocked content Store", { tags: ["mock"] }, () => {
       }
       expect(exports[0]).not.toBe(exports[1]);
       expect(existsSync(resolve(payload))).toBe(false);
-      const result = await cli(stateDir, ["--json", "fs", "get", payload]);
+      const result = await cli(stateDir, ["fs", "get", payload, "--json"]);
       expect(result.code, result.err).toBe(0);
       const downloaded = JSON.parse(result.out) as {
         destination: string;

@@ -112,9 +112,9 @@ after reaching a service remain diagnostic. Other Pivots pull normally.
 For holders that do not keep daemon running:
 
 ```sh
-ipab --swarm scott-fleet swarm replicate --pivot scott-office-ubuntu
-ipab --json --swarm scott-fleet swarm replicate
-ipab --swarm scott-fleet swarm status --refresh
+ipab swarm replicate --pivot scott-office-ubuntu --swarm scott-fleet
+ipab swarm replicate --swarm scott-fleet --json
+ipab swarm status --refresh --swarm scott-fleet
 ```
 
 The explicit command requires the complete current HEAD locally, activates the
@@ -321,7 +321,7 @@ limited circuit-v2 Bitswap case documented below and in
     `addresses`
     而被隐式升级为 Relay/Bootstrap 候选。
   - 保留
-    `ipab --swarm <name> swarm profile --address <MULTIADDR>`，允许用户维护手
+    `ipab swarm profile --address <MULTIADDR> --swarm <name>`，允许用户维护手
     动候选地址（例如固定公网 IP、端口映射地址或专线地址），与 Pivot 的自动 IP 快
     照合并；手动地址在普通节点上不会触发 Relay 发现。
 
@@ -498,7 +498,7 @@ Member Profile Variable 在既有结构上增加可选布尔字段 `pivot`：
   ```
 - 管理本机手动地址提示：
   ```sh
-  ipab --swarm work swarm profile --address /ip4/203.0.113.10/tcp/4001/p2p/PEER_ID
+  ipab swarm profile --address /ip4/203.0.113.10/tcp/4001/p2p/PEER_ID --swarm work
   ```
 - 流与退出码约定：
   - `ipab daemon` 不支持 `--json`；运行期日志、探活降级与远端读取错误均输出至

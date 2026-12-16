@@ -87,6 +87,7 @@ describe(
         "skill",
         "bundle",
         "store",
+        "profile",
         "config",
         "daemon",
       ]) {
@@ -95,17 +96,30 @@ describe(
         expect(help(group)).toContain("Usage:");
       }
 
-      for (const sub of ["swarm member", "swarm request", "swarm authority"]) {
+      for (const sub of [
+        "session note",
+        "swarm member",
+        "swarm request",
+        "swarm authority",
+      ]) {
         const parsed = parse(sub.split(" "));
         expect(parsed.help, `bare '${sub}' should print help`).toBe(true);
         expect(help(sub)).toContain("Usage:");
       }
 
-      // Every registered leaf spec renders valid help
+      // Every registered leaf spec renders valid self-contained help
       for (const specPath of Object.keys(COMMAND_SPECS)) {
         const leafHelp = help(specPath);
+        const spec = COMMAND_SPECS[specPath]!;
         expect(leafHelp, specPath).toContain("Usage:");
         expect(leafHelp, specPath).toContain("Examples:");
+        expect(leafHelp, specPath).toContain("--state-dir PATH");
+        if (spec.acceptsSwarm !== "none") {
+          expect(leafHelp, specPath).toContain("--swarm URL_OR_ALIAS");
+        }
+        if (spec.acceptsJson) {
+          expect(leafHelp, specPath).toContain("--json");
+        }
       }
     });
 
@@ -133,6 +147,42 @@ describe(
         ["swarm", "profile"],
         ["setup"],
         ["init", "my-app"],
+        // Removed / renamed commands and flags
+        ["skill", "show", cid],
+        ["skill", "set", cid, "--type", cid],
+        ["skill", "rm", "--type", cid],
+        ["template", "set", "starter", cid],
+        ["template", "render", "starter", "my-app", "./dir"],
+        ["swarm", "join", "https://hub.example", "--owner", "A".repeat(43)],
+        [
+          "swarm",
+          "join",
+          "https://hub.example",
+          "--owner-key",
+          "A".repeat(43),
+          "--code",
+          "abc",
+        ],
+        ["swarm", "connect", "https://hub.example", "--owner", "A".repeat(43)],
+        [
+          "swarm",
+          "member",
+          "list",
+          "--url",
+          "https://hub.example",
+          "--owner-key",
+          "A".repeat(43),
+        ],
+        ["fs", "search", "q", "--all"],
+        ["open", cid, "--open"],
+        ["open", cid, "--no-open"],
+        ["exec", "--no-open", "builtin://console"],
+        ["session", "view", "s1", "--no-open"],
+        ["profile", "--name", "Alice"],
+        ["profile", "set"],
+        ["session", "note", "s1"],
+        ["session", "note", "s1", "--clear"],
+        ["session", "note", "s1", "--history"],
         // Dead flags
         ["fs", "cat", "docs/a", "--limit", "10"],
         ["fs", "ls", "--force"],
@@ -149,18 +199,28 @@ describe(
       }
     });
 
-    it("I03: parses global options before, after, mixed, and with --flag=value syntax", () => {
+    it("I03: enforces top-level vs command-local option placement and --flag=value syntax", () => {
+      // Top-level rejects --swarm, --json, --store-gateway before command with usage
+      for (const argv of [
+        ["--swarm", "team", "fs", "ls"],
+        ["--swarm=team", "fs", "ls"],
+        ["--json", "fs", "ls"],
+        ["--store-gateway", "http://127.0.0.1:8080", "fs", "ls"],
+        ["--store-gateway=http://127.0.0.1:8080", "fs", "ls"],
+        ["fs", "ls", "--store-gateway=http://127.0.0.1:8080"],
+      ]) {
+        expect(() => parse(argv), JSON.stringify(argv)).toThrow(
+          expect.objectContaining({ exitCode: 2 }),
+        );
+        expect(() => parse(argv), JSON.stringify(argv)).toThrow(/Usage:/);
+      }
+
+      // --state-dir accepted before or after command; --swarm and --json accepted after command
       const cases = [
-        ["--swarm", "team", "--json", "fs", "ls", "docs/"],
         ["fs", "ls", "docs/", "--swarm", "team", "--json"],
-        ["--swarm=team", "fs", "ls", "--json", "docs/"],
-        [
-          "--state-dir=/tmp/st",
-          "fs",
-          "ls",
-          "docs/",
-          "--store-gateway=http://127.0.0.1:8080",
-        ],
+        ["fs", "ls", "--swarm=team", "--json", "docs/"],
+        ["--state-dir=/tmp/st", "fs", "ls", "docs/", "--swarm", "team"],
+        ["fs", "ls", "docs/", "--state-dir", "/tmp/st", "--json"],
       ];
       for (const argv of cases) {
         const parsed = parse(argv);
@@ -176,24 +236,24 @@ describe(
         json: true,
       });
       expect(parse(cases[2]!).flags).toMatchObject({
+        stateDir: "/tmp/st",
         swarm: "team",
-        json: true,
       });
       expect(parse(cases[3]!).flags).toMatchObject({
         stateDir: "/tmp/st",
-        storeGateway: "http://127.0.0.1:8080/",
+        json: true,
       });
     });
 
-    it("I04/I27: enforces --swarm cardinality, forbidden-swarm commands, and --url/--owner pairing", () => {
-      // binding set/rm allow multiple --swarm before or after
+    it("I04/I27: enforces --swarm cardinality, forbidden-swarm commands, and --hub-url/--owner-key pairing", () => {
+      // binding set/rm allow multiple --swarm after command
       const multi = parse([
-        "--swarm",
-        "local",
         "binding",
         "set",
         cid,
         cid,
+        "--swarm",
+        "local",
         "--swarm=team",
       ]);
       expect(multi.bindingSwarms).toEqual(["local", "team"]);
@@ -210,70 +270,133 @@ describe(
       expect(multiRm.bindingSwarms).toEqual(["local", "team"]);
 
       // Single-domain commands reject multiple --swarm
-      expect(() => parse(["--swarm", "a", "--swarm", "b", "fs", "ls"])).toThrow(
+      expect(() => parse(["fs", "ls", "--swarm", "a", "--swarm", "b"])).toThrow(
         expect.objectContaining({ exitCode: 2 }),
       );
 
-      // Commands with acceptsSwarm: "none" reject --swarm
+      // Commands with acceptsSwarm: "none" reject --swarm with usage
       for (const argv of [
-        ["--swarm", "local", "session", "list"],
-        ["--swarm", "local", "swarm", "list"],
-        ["--swarm", "local", "swarm", "use", "local"],
-        ["--swarm", "local", "swarm", "rm", "team"],
-        ["--swarm", "local", "bundle", "inspect", cid],
-        ["--swarm", "local", "store", "usage"],
-        ["--swarm", "local", "config", "get"],
-        ["--swarm", "local", "doctor"],
-        ["--swarm", "local", "daemon", "status"],
-        ["--swarm", "local", "mcp"],
+        ["session", "list", "--swarm", "local"],
+        ["swarm", "list", "--swarm", "local"],
+        ["swarm", "use", "local", "--swarm", "local"],
+        ["swarm", "rm", "team", "--swarm", "local"],
+        ["bundle", "inspect", cid, "--swarm", "local"],
+        ["store", "usage", "--swarm", "local"],
+        ["config", "get", "--swarm", "local"],
+        ["doctor", "--swarm", "local"],
+        ["daemon", "status", "--swarm", "local"],
+        ["mcp", "--swarm", "local"],
       ]) {
         expect(() => parse(argv), JSON.stringify(argv)).toThrow(
           expect.objectContaining({ exitCode: 2 }),
         );
+        expect(() => parse(argv), JSON.stringify(argv)).toThrow(/Usage:/);
       }
 
-      // --url / --owner must be paired and cannot combine with --swarm
+      // --hub-url / --owner-key must be paired and cannot combine with --swarm
       expect(() =>
-        parse(["swarm", "member", "list", "--url", "https://hub.example"]),
+        parse(["swarm", "member", "list", "--hub-url", "https://hub.example"]),
       ).toThrow(expect.objectContaining({ exitCode: 2 }));
       expect(() =>
-        parse(["swarm", "member", "list", "--owner", "A".repeat(43)]),
+        parse(["swarm", "member", "list", "--owner-key", "A".repeat(43)]),
       ).toThrow(expect.objectContaining({ exitCode: 2 }));
       expect(() =>
         parse([
-          "--swarm",
-          "team",
           "swarm",
           "member",
           "list",
-          "--url",
+          "--swarm",
+          "team",
+          "--hub-url",
           "https://hub.example",
-          "--owner",
+          "--owner-key",
           "A".repeat(43),
         ]),
       ).toThrow(expect.objectContaining({ exitCode: 2 }));
+
+      // Explicit profile & session note subcommands parse cleanly
+      expect(
+        parse(["profile", "show", "--swarm", "team", "--json"]),
+      ).toMatchObject({
+        path: "profile show",
+        flags: { swarm: "team", json: true },
+      });
+      expect(
+        parse(["profile", "set", "--name", "Alice", "--description", ""]),
+      ).toMatchObject({
+        path: "profile set",
+        options: { name: "Alice", description: "" },
+      });
+      expect(parse(["session", "note", "get", "s1", "--json"])).toMatchObject({
+        path: "session note get",
+        positional: ["s1"],
+        flags: { json: true },
+      });
+      expect(
+        parse([
+          "session",
+          "note",
+          "set",
+          "s1",
+          "hello",
+          "--expect-version",
+          "2",
+        ]),
+      ).toMatchObject({
+        path: "session note set",
+        positional: ["s1", "hello"],
+        options: { "expect-version": "2" },
+      });
+      expect(
+        parse(["session", "note", "clear", "s1", "--expect-version", "3"]),
+      ).toMatchObject({
+        path: "session note clear",
+        positional: ["s1"],
+        options: { "expect-version": "3" },
+      });
+      expect(
+        parse([
+          "session",
+          "note",
+          "history",
+          "s1",
+          "--limit",
+          "10",
+          "--order",
+          "asc",
+          "--after-seq",
+          "1",
+        ]),
+      ).toMatchObject({
+        path: "session note history",
+        positional: ["s1"],
+        options: { limit: "10", order: "asc", "after-seq": "1" },
+      });
     });
 
     it("I05/I06/I08: enforces --json bans, exec first-positional pass-through, and switch mutual exclusions", () => {
-      // --json forbidden on fs cat and mcp
-      expect(() => parse(["--json", "fs", "cat", "docs/a"])).toThrow(
-        expect.objectContaining({ exitCode: 2 }),
-      );
-      expect(() => parse(["fs", "cat", "docs/a", "--json"])).toThrow(
-        expect.objectContaining({ exitCode: 2 }),
-      );
-      expect(() => parse(["--json", "mcp"])).toThrow(
-        expect.objectContaining({ exitCode: 2 }),
-      );
+      // --json forbidden on fs cat, mcp, and daemon run (with usage)
+      for (const argv of [
+        ["fs", "cat", "docs/a", "--json"],
+        ["mcp", "--json"],
+        ["daemon", "run", "--json"],
+      ]) {
+        expect(() => parse(argv), JSON.stringify(argv)).toThrow(
+          expect.objectContaining({ exitCode: 2 }),
+        );
+        expect(() => parse(argv), JSON.stringify(argv)).toThrow(/Usage:/);
+      }
 
       // exec stops option parsing immediately at APP
       const execParsed = parse([
+        "--state-dir",
+        "/tmp/st",
+        "exec",
         "--json",
         "--swarm",
         "local",
-        "exec",
         "--wait",
-        "--no-open",
+        "--no-browser",
         "builtin://console",
         "--json",
         "--swarm",
@@ -282,8 +405,15 @@ describe(
         "-h",
         "--unknown",
       ]);
-      expect(execParsed.flags).toMatchObject({ json: true, swarm: "local" });
-      expect(execParsed.options).toMatchObject({ wait: true, "no-open": true });
+      expect(execParsed.flags).toMatchObject({
+        stateDir: "/tmp/st",
+        json: true,
+        swarm: "local",
+      });
+      expect(execParsed.options).toMatchObject({
+        wait: true,
+        "no-browser": true,
+      });
       expect(execParsed.help).toBe(false);
       expect(execParsed.positional).toEqual([
         "builtin://console",
@@ -296,14 +426,14 @@ describe(
       ]);
 
       // Refresh & browser switch mutual exclusions
-      expect(() => parse(["open", cid, "--open", "--no-open"])).toThrow(
+      expect(() => parse(["open", cid, "--browser", "--no-browser"])).toThrow(
         expect.objectContaining({ exitCode: 2 }),
       );
       expect(() => parse(["open", cid, "--refresh", "--no-refresh"])).toThrow(
         expect.objectContaining({ exitCode: 2 }),
       );
       expect(() =>
-        parse(["session", "view", "s1", "--open", "--no-open"]),
+        parse(["session", "view", "s1", "--browser", "--no-browser"]),
       ).toThrow(expect.objectContaining({ exitCode: 2 }));
     });
 
@@ -418,12 +548,12 @@ describe(
 
       const dirOut = join(work.root, "plain-dir-out");
       const gotDir = await cli(work.stateDir, [
-        "--json",
         "fs",
         "get",
         "runs/2026-12-11/r1/output",
         "-o",
         dirOut,
+        "--json",
       ]);
       expect(gotDir.code, gotDir.err).toBe(0);
       expect(JSON.parse(gotDir.out)).toMatchObject({
@@ -446,22 +576,22 @@ describe(
       await work.store.put(rawFileCid, rawBytes);
       const fileCid = rawFileCid.toString();
       const setFile = await cli(work.stateDir, [
-        "--json",
         "fs",
         "set",
         "notes/hello.txt",
         fileCid,
+        "--json",
       ]);
       expect(setFile.code, setFile.err).toBe(0);
 
       const explicitFileOut = join(work.root, "copied.txt");
       const gotFile = await cli(work.stateDir, [
-        "--json",
         "fs",
         "get",
         "notes/hello.txt",
         "-o",
         explicitFileOut,
+        "--json",
       ]);
       expect(gotFile.code, gotFile.err).toBe(0);
       expect(await readFile(explicitFileOut, "utf8")).toBe(
@@ -471,12 +601,12 @@ describe(
       const emptyExistingDir = join(work.root, "existing-empty");
       mkdirSync(emptyExistingDir);
       const gotIntoDir = await cli(work.stateDir, [
-        "--json",
         "fs",
         "get",
         "notes/hello.txt",
         "-o",
         emptyExistingDir,
+        "--json",
       ]);
       expect(gotIntoDir.code, gotIntoDir.err).toBe(0);
       expect(await readFile(join(emptyExistingDir, "hello.txt"), "utf8")).toBe(
@@ -514,23 +644,23 @@ describe(
       // 5. I10: Artifact default unwrap vs --raw
       const note = await content(work.store, { text: "payload-v1" });
       const pub = await cli(work.stateDir, [
-        "--json",
         "fs",
         "publish",
         "docs/article",
         note.root,
+        "--json",
       ]);
       expect(pub.code, pub.err).toBe(0);
       const artCid = (JSON.parse(pub.out) as { cid: string }).cid;
 
       const unwrapDir = join(work.root, "art-unwrap");
       const gotUnwrap = await cli(work.stateDir, [
-        "--json",
         "fs",
         "get",
         "docs/article",
         "-o",
         unwrapDir,
+        "--json",
       ]);
       expect(gotUnwrap.code, gotUnwrap.err).toBe(0);
       expect(JSON.parse(gotUnwrap.out)).toMatchObject({
@@ -542,13 +672,13 @@ describe(
 
       const rawDir = join(work.root, "art-raw");
       const gotRaw = await cli(work.stateDir, [
-        "--json",
         "fs",
         "get",
         "docs/article",
         "--raw",
         "-o",
         rawDir,
+        "--json",
       ]);
       expect(gotRaw.code, gotRaw.err).toBe(0);
       expect(JSON.parse(gotRaw.out)).toMatchObject({
@@ -569,12 +699,12 @@ describe(
       expect(setConsole.code, setConsole.err).toBe(0);
       const consoleOut = join(work.root, "builtin-console-out");
       const gotConsole = await cli(work.stateDir, [
-        "--json",
         "fs",
         "get",
         "builtin://console",
         "-o",
         consoleOut,
+        "--json",
       ]);
       expect(gotConsole.code, gotConsole.err).toBe(0);
       expect(existsSync(join(consoleOut, ".bundle.yaml"))).toBe(true);
@@ -582,12 +712,12 @@ describe(
       // 7. I09 step 5: ipfs://<fileCid> export
       const ipfsOut = join(work.root, "ipfs-out");
       const gotIpfs = await cli(work.stateDir, [
-        "--json",
         "fs",
         "get",
         `ipfs://${fileCid}`,
         "-o",
         ipfsOut,
+        "--json",
       ]);
       expect(gotIpfs.code, gotIpfs.err).toBe(0);
     });
@@ -612,7 +742,7 @@ describe(
       initial.close();
 
       // Triggering store gc reconciles holds and drops legacy pin tables and pin: holds
-      const gcCleanup = await cli(work.stateDir, ["--json", "store", "gc"]);
+      const gcCleanup = await cli(work.stateDir, ["store", "gc", "--json"]);
       expect(gcCleanup.code, gcCleanup.err).toBe(0);
       const reopened = new State(work.stateDir);
       try {
@@ -633,25 +763,25 @@ describe(
       // I34: Publish Artifact to local Swarm (without pin), run store gc, verify payload is intact
       const note = await content(work.store, { important: "must-survive-gc" });
       const pub = await cli(work.stateDir, [
-        "--json",
         "fs",
         "publish",
         "important/doc",
         note.root,
+        "--json",
       ]);
       expect(pub.code, pub.err).toBe(0);
 
-      const gc = await cli(work.stateDir, ["--json", "store", "gc"]);
+      const gc = await cli(work.stateDir, ["store", "gc", "--json"]);
       expect(gc.code, gc.err).toBe(0);
 
       const afterGcDir = join(work.root, "after-gc");
       const got = await cli(work.stateDir, [
-        "--json",
         "fs",
         "get",
         "important/doc",
         "-o",
         afterGcDir,
+        "--json",
       ]);
       expect(got.code, got.err).toBe(0);
       expect(
@@ -697,7 +827,7 @@ describe(
       st.close();
 
       // Default session list excludes finished archived runs
-      const defList = await cli(work.stateDir, ["--json", "session", "list"]);
+      const defList = await cli(work.stateDir, ["session", "list", "--json"]);
       expect(defList.code, defList.err).toBe(0);
       const defJson = JSON.parse(defList.out) as {
         sessionStatusVersion: number;
@@ -708,10 +838,10 @@ describe(
 
       // --all includes all archived runs mapped to v2 statuses
       const allList = await cli(work.stateDir, [
-        "--json",
         "session",
         "list",
         "--all",
+        "--json",
       ]);
       expect(allList.code, allList.err).toBe(0);
       const allSessions = (
@@ -731,12 +861,12 @@ describe(
 
       // --status filters each v2 status
       const crashedOnly = await cli(work.stateDir, [
-        "--json",
         "session",
         "list",
         "--all",
         "--status",
         "crashed",
+        "--json",
       ]);
       expect(
         (
@@ -748,12 +878,12 @@ describe(
 
       // I23: session rm --delete-output unmounts recorded outputPath from local Swarm
       const rmRes = await cli(work.stateDir, [
-        "--json",
         "session",
         "rm",
         "r-fin",
         "--delete-output",
         "--yes",
+        "--json",
       ]);
       expect(rmRes.code, rmRes.err).toBe(0);
       expect(JSON.parse(rmRes.out)).toMatchObject({
@@ -762,10 +892,10 @@ describe(
         failed: [],
       });
       const statAfter = await cli(work.stateDir, [
-        "--json",
         "fs",
         "stat",
         "runs/2026-12-11/r-fin/output",
+        "--json",
       ]);
       expect(statAfter.code).not.toBe(0);
     });
@@ -773,19 +903,19 @@ describe(
     it("I24/I28/I35/I38: binding resolve, swarm sync, local swarm admin guard, and profile scope", async () => {
       // I24: local Swarm rejects hub-only member set/rm, request, authority
       for (const argv of [
-        ["--swarm", "local", "swarm", "member", "set", "A".repeat(43)],
-        ["--swarm", "local", "swarm", "member", "rm", "A".repeat(43)],
-        ["--swarm", "local", "swarm", "request", "list"],
-        ["--swarm", "local", "swarm", "request", "approve", "req-1"],
-        ["--swarm", "local", "swarm", "request", "reject", "req-1"],
-        ["--swarm", "local", "swarm", "authority", "update", "A".repeat(43)],
+        ["swarm", "member", "set", "A".repeat(43), "--swarm", "local"],
+        ["swarm", "member", "rm", "A".repeat(43), "--swarm", "local"],
+        ["swarm", "request", "list", "--swarm", "local"],
+        ["swarm", "request", "approve", "req-1", "--swarm", "local"],
+        ["swarm", "request", "reject", "req-1", "--swarm", "local"],
+        ["swarm", "authority", "update", "A".repeat(43), "--swarm", "local"],
       ]) {
         const res = await cli(work.stateDir, argv);
         expect(res.code, JSON.stringify(argv)).toBe(2);
       }
 
       // I28: swarm sync works on local Swarm
-      const synced = await cli(work.stateDir, ["--json", "swarm", "sync"]);
+      const synced = await cli(work.stateDir, ["swarm", "sync", "--json"]);
       expect(synced.code, synced.err).toBe(0);
 
       // I35: binding set & binding resolve by Schema CID and Bundle target
@@ -797,19 +927,19 @@ describe(
         schemaCar([schema.cid], [schema]),
       );
       const setBinding = await cli(work.stateDir, [
-        "--json",
         "binding",
         "set",
         note.schema,
         appCid,
+        "--json",
       ]);
       expect(setBinding.code, setBinding.err).toBe(0);
 
       const resolvedBySchema = await cli(work.stateDir, [
-        "--json",
         "binding",
         "resolve",
         note.schema,
+        "--json",
       ]);
       expect(resolvedBySchema.code, resolvedBySchema.err).toBe(0);
       expect(JSON.parse(resolvedBySchema.out)).toMatchObject({
@@ -818,10 +948,10 @@ describe(
       });
 
       const resolvedByTarget = await cli(work.stateDir, [
-        "--json",
         "binding",
         "resolve",
         note.root,
+        "--json",
       ]);
       expect(resolvedByTarget.code, resolvedByTarget.err).toBe(0);
       expect(JSON.parse(resolvedByTarget.out)).toMatchObject({
@@ -829,15 +959,16 @@ describe(
         appCid,
       });
 
-      // I38: --swarm local profile is rejected (local Swarm has no Hub member profile)
+      // I38: profile set --swarm local is rejected (local Swarm has no Hub member profile)
       const localProfile = await cli(work.stateDir, [
+        "profile",
+        "set",
         "--swarm",
         "local",
-        "profile",
         "--name",
         "Nope",
       ]);
-      expect(localProfile.code).not.toBe(0);
+      expect(localProfile.code).toBe(2);
 
       // I01: bare `ipab daemon` prints help and never creates stateDir
       const freshRoot = await mkdtemp(
@@ -900,11 +1031,11 @@ describe(
         try {
           const consoleCid = await consoleFixtureApp(harness.store);
           harness.service.state.setConfig("console.cid", consoleCid);
-          // 1. Launch builtin://console via CLI exec --no-open --json
+          // 1. Launch builtin://console via CLI exec --no-browser --json
           const launched = await cli(harness.stateDir, [
-            "--json",
             "exec",
-            "--no-open",
+            "--no-browser",
+            "--json",
             "builtin://console",
           ]);
           expect(launched.code, launched.err).toBe(0);
@@ -928,32 +1059,32 @@ describe(
           expect(showHuman.out).toContain("Tools:");
           expect(showHuman.out).toContain("Views:");
 
-          // 4. session view --no-open (human & json)
+          // 4. session view --no-browser (human & json)
           const viewHuman = await cli(harness.stateDir, [
             "session",
             "view",
             sessionId,
-            "--no-open",
+            "--no-browser",
           ]);
           expect(viewHuman.code, viewHuman.err).toBe(0);
           const viewJson = await cli(harness.stateDir, [
-            "--json",
             "session",
             "view",
             sessionId,
-            "--no-open",
+            "--no-browser",
+            "--json",
           ]);
           expect(viewJson.code, viewJson.err).toBe(0);
 
           // 5. session call with --args and --args-file
           const callRes = await cli(harness.stateDir, [
-            "--json",
             "session",
             "call",
             sessionId,
             "console_overview",
             "--args",
             "{}",
+            "--json",
           ]);
           expect(callRes.code, callRes.err).toBe(0);
 
@@ -980,9 +1111,9 @@ describe(
 
           // 7. Launch a second session and kill it via CLI `session kill`
           const launched2 = await cli(harness.stateDir, [
-            "--json",
             "exec",
-            "--no-open",
+            "--no-browser",
+            "--json",
             "builtin://console",
           ]);
           expect(launched2.code, launched2.err).toBe(0);
@@ -990,10 +1121,10 @@ describe(
             JSON.parse(launched2.out) as { sessionId: string }
           ).sessionId;
           const killRes = await cli(harness.stateDir, [
-            "--json",
             "session",
             "kill",
             sessionId2,
+            "--json",
           ]);
           expect(killRes.code, killRes.err).toBe(0);
           expect(JSON.parse(killRes.out)).toMatchObject({
@@ -1061,7 +1192,7 @@ describe(
           expect(stBefore.code).toBe(1);
           expect(stBefore.out).toContain("Daemon is not running");
 
-          const stopBefore = await cli(dState, ["--json", "daemon", "stop"], {
+          const stopBefore = await cli(dState, ["daemon", "stop", "--json"], {
             env,
           });
           expect(stopBefore.code).toBe(1);
@@ -1071,7 +1202,7 @@ describe(
           });
 
           // Start
-          const started = await cli(dState, ["--json", "daemon", "start"], {
+          const started = await cli(dState, ["daemon", "start", "--json"], {
             env,
           });
           expect(started.code, started.err).toBe(0);
@@ -1089,7 +1220,7 @@ describe(
           expect(stRunning.out).toContain("Daemon is running");
 
           // Restart -> new PID
-          const restarted = await cli(dState, ["--json", "daemon", "restart"], {
+          const restarted = await cli(dState, ["daemon", "restart", "--json"], {
             env,
           });
           expect(restarted.code, restarted.err).toBe(0);
@@ -1165,14 +1296,14 @@ describe(
           const conn = await cli(
             memberState,
             [
-              "--json",
               "swarm",
               "connect",
               hub.url,
-              "--owner",
+              "--owner-key",
               init.owner,
               "--alias",
               "offhub",
+              "--json",
             ],
             { env: ownerEnv },
           );
@@ -1181,7 +1312,7 @@ describe(
           // Exercise hub-cli onObservation with initialized stateDir
           const mems = await cli(
             memberState,
-            ["--swarm", "offhub", "swarm", "member", "list"],
+            ["swarm", "member", "list", "--swarm", "offhub"],
             { env: ownerEnv },
           );
           expect(mems.code, mems.err).toBe(0);
@@ -1191,21 +1322,21 @@ describe(
           const setRes = await cli(
             memberState,
             [
-              "--json",
-              "--swarm",
-              "offhub",
               "fs",
               "set",
               "docs/cached.txt",
               "--source",
               srcFile,
+              "--swarm",
+              "offhub",
+              "--json",
             ],
             { env: ownerEnv },
           );
           expect(setRes.code, setRes.err).toBe(0);
           const onlineCat = await cli(
             memberState,
-            ["--swarm", "offhub", "fs", "cat", "docs/cached.txt"],
+            ["fs", "cat", "docs/cached.txt", "--swarm", "offhub"],
             { env: ownerEnv },
           );
           expect(onlineCat.code, onlineCat.err).toBe(0);
@@ -1216,7 +1347,7 @@ describe(
 
           const offlineCat = await cli(
             memberState,
-            ["--swarm", "offhub", "fs", "cat", "docs/cached.txt"],
+            ["fs", "cat", "docs/cached.txt", "--swarm", "offhub"],
             { env: ownerEnv },
           );
           expect(offlineCat.code, offlineCat.err).toBe(0);
@@ -1225,14 +1356,14 @@ describe(
           const offlineGet = await cli(
             memberState,
             [
-              "--json",
-              "--swarm",
-              "offhub",
               "fs",
               "get",
               "docs/cached.txt",
               "-o",
               offlineOut,
+              "--swarm",
+              "offhub",
+              "--json",
             ],
             { env: ownerEnv },
           );

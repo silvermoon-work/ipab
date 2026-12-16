@@ -103,16 +103,18 @@ describe("bundle development CLI", { tags: ["release-e2e"] }, () => {
       expect((await cli(work.stateDir, args)).code).toBe(2);
   });
   it("builds a one-block type CAR without an actual entry or a reachable Store", async () => {
-    const response = await cli(work.stateDir, [
-      "--json",
-      "--store-gateway",
-      "http://127.0.0.1:1",
-      "bundle",
-      "build",
-      join(source, ".bundle-type.yaml"),
-      "--schema-only",
-      "--no-import",
-    ]);
+    const response = await cli(
+      work.stateDir,
+      [
+        "bundle",
+        "build",
+        join(source, ".bundle-type.yaml"),
+        "--schema-only",
+        "--no-import",
+        "--json",
+      ],
+      { env: { IPAB_STORE_GATEWAY: "http://127.0.0.1:1" } },
+    );
     expect(response.code, response.err).toBe(0);
     expect(result(response.out)).toMatchObject({
       kind: "bundle-schema",
@@ -479,7 +481,7 @@ describe("bundle development CLI", { tags: ["release-e2e"] }, () => {
     ).toBe(0);
     const environment = await cli(
       work.stateDir,
-      ["--json", "bundle", "build", source, "--schema-only"],
+      ["bundle", "build", source, "--schema-only", "--json"],
       {
         env: { IPAB_BUNDLE_OUTPUT_DIR: "environment" },
       },
@@ -584,7 +586,7 @@ describe("bundle development CLI", { tags: ["release-e2e"] }, () => {
     const env = { TASK_CONTENT_CONFIG: config };
     const inspected = await cli(
       work.stateDir,
-      ["--json", "bundle", "inspect", schema.cid.toString()],
+      ["bundle", "inspect", schema.cid.toString(), "--json"],
       { env },
     );
     expect(inspected.code, inspected.err).toBe(0);
@@ -604,7 +606,7 @@ describe("bundle development CLI", { tags: ["release-e2e"] }, () => {
     );
     const failed = await cli(
       work.stateDir,
-      ["--json", "bundle", "inspect", schema.cid.toString()],
+      ["bundle", "inspect", schema.cid.toString(), "--json"],
       { env },
     );
     expect(failed.code).toBe(1);
@@ -636,18 +638,15 @@ describe("bundle development CLI", { tags: ["release-e2e"] }, () => {
       const upstream = vi
         .spyOn(globalThis, "fetch")
         .mockRejectedValue(new Error("upstream offline"));
+      const offlineEnv = { IPAB_STORE_GATEWAY: "http://127.0.0.1:1" };
       const args = [
-        "--json",
         "bundle",
         "build",
         source,
         ...(schemaOnly ? ["--schema-only"] : []),
+        "--json",
       ];
-      const built = await cli(work.stateDir, [
-        "--store-gateway",
-        "http://127.0.0.1:1",
-        ...args,
-      ]);
+      const built = await cli(work.stateDir, args, { env: offlineEnv });
       expect(built.code, built.err).toBe(0);
       expect(result(built.out).imported).toBe(true);
       const path = join(
@@ -660,25 +659,20 @@ describe("bundle development CLI", { tags: ["release-e2e"] }, () => {
       expect(calls).toHaveLength(encoded.blocks.size);
       expect(upstream).not.toHaveBeenCalled();
       publications.mockRestore();
-      const skipped = await cli(work.stateDir, [
-        "--store-gateway",
-        "http://127.0.0.1:1",
-        ...args,
-        "--replace",
-        "--no-import",
-      ]);
+      const skipped = await cli(
+        work.stateDir,
+        [...args, "--replace", "--no-import"],
+        { env: offlineEnv },
+      );
       expect(skipped.code, skipped.err).toBe(0);
       expect(result(skipped.out).imported).toBe(false);
       const original = await readFile(path);
       const failedPut = vi
         .spyOn(IpfsStore.prototype, "put")
         .mockRejectedValue(new Error("local publication failed"));
-      const failed = await cli(work.stateDir, [
-        "--store-gateway",
-        "http://127.0.0.1:1",
-        ...args,
-        "--replace",
-      ]);
+      const failed = await cli(work.stateDir, [...args, "--replace"], {
+        env: offlineEnv,
+      });
       expect(failed.code).toBe(1);
       expect(failed.out).toBe("");
       expect(failed.err).toContain("CAR remains at");
@@ -840,14 +834,11 @@ describe("bundle development CLI", { tags: ["release-e2e"] }, () => {
     const upstream = vi
       .spyOn(globalThis, "fetch")
       .mockRejectedValue(new Error("upstream offline"));
-    const unreachable = await cli(work.stateDir, [
-      "--json",
-      "--store-gateway",
-      "http://127.0.0.1:1",
-      "bundle",
-      "import",
-      path,
-    ]);
+    const unreachable = await cli(
+      work.stateDir,
+      ["bundle", "import", path, "--json"],
+      { env: { IPAB_STORE_GATEWAY: "http://127.0.0.1:1" } },
+    );
     expect(unreachable.code).toBe(0);
     expect(result(unreachable.out).kind).toBe("bundle-import");
     expect(upstream).not.toHaveBeenCalled();

@@ -380,7 +380,7 @@ describe("doctor command", { tags: ["mock"] }, () => {
       err = vi.fn();
     expect(
       await runCli(
-        ["--json", "--state-dir", state, "doctor"],
+        ["--state-dir", state, "doctor", "--json"],
         { tty: false, out, err, confirm },
         { HOME: home },
       ),

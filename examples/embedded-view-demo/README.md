@@ -20,7 +20,7 @@ node examples/embedded-view-demo/run-demo.mjs
 
 Options:
 
-- `--no-open` — print the live Web UI URL without automatically opening a
+- `--no-browser` — print the live Web UI URL without automatically opening a
   browser tab.
 - `--port <port>` — bind the isolated Daemon Browser Host to a specific loopback
   port (default: automatic ephemeral port).

@@ -66,7 +66,7 @@ describe("CLI object semantics", { tags: ["unit"] }, () => {
       const out: string[] = [],
         err: string[] = [];
       const result = await runCli(
-        ["--swarm", "unknown", "fs", "publish", ...args],
+        ["fs", "publish", "--swarm", "unknown", ...args],
         {
           out: (text) => {
             out.push(text);
@@ -104,16 +104,19 @@ describe("CLI object semantics", { tags: ["unit"] }, () => {
       ["swarm", "member", "list"],
       ["fs", "get", cid],
       ["open", cid],
-      ["exec", cid],
-    ])
-      expect(() =>
-        parse(["--swarm", "local", "--swarm", "local", ...args]),
-      ).toThrow("--swarm");
+      ["exec", "--swarm", "local", "--swarm", "local", cid],
+    ]) {
+      const argv =
+        args[0] === "exec"
+          ? args
+          : [...args, "--swarm", "local", "--swarm", "local"];
+      expect(() => parse(argv)).toThrow("--swarm");
+    }
     expect(() =>
-      parse(["--swarm", "local", "binding", "list", "--swarm", "local"]),
+      parse(["binding", "list", "--swarm", "local", "--swarm", "local"]),
     ).toThrow();
     expect(
-      parse(["--swarm", "a", "binding", "set", cid, cid, "--swarm", "b"])
+      parse(["binding", "set", cid, cid, "--swarm", "a", "--swarm", "b"])
         .bindingSwarms,
     ).toEqual(["a", "b"]);
     const tail = [
@@ -132,7 +135,7 @@ describe("CLI object semantics", { tags: ["unit"] }, () => {
       cid,
       ...tail,
     ]);
-    expect(parse(["--json", "exec", cid]).flags.json).toBe(true);
+    expect(parse(["exec", "--json", cid]).flags.json).toBe(true);
     expect(() => parse(["exec", "--refresh", "--no-refresh", cid])).toThrow();
   });
 });
@@ -177,19 +180,19 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
           ok: !options.sync,
         });
       });
-    const listed = await cli(work.stateDir, ["--json", "skill", "list"]);
+    const listed = await cli(work.stateDir, ["skill", "list", "--json"]);
     expect(listed.code, listed.err).toBe(0);
     expect(JSON.parse(listed.out)).toMatchObject({ swarm: current, ok: true });
     const synced = await cli(work.stateDir, [
-      "--json",
-      "--swarm",
-      explicit,
       "skill",
       "sync",
       "ipab",
+      "--swarm",
+      explicit,
       "--agent",
       "github-copilot",
       "--dry-run",
+      "--json",
     ]);
     expect(synced.code).toBe(1);
     expect(JSON.parse(synced.out)).toMatchObject({
@@ -244,7 +247,7 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
       .run("legacy-key", legacy);
     state.close();
     const publication = vi.spyOn(swarmModule, "setSwarmAssociation");
-    const result = await cli(work.stateDir, ["--json", "binding", "list"]);
+    const result = await cli(work.stateDir, ["binding", "list", "--json"]);
     expect(result.code, result.err).toBe(0);
     expect(JSON.parse(result.out)).toEqual({
       swarms: [{ configUrl: LOCAL_SWARM_URL, items: [] }],
@@ -312,7 +315,7 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
           },
         ],
       });
-    const result = await cli(work.stateDir, ["--json", "profile"]);
+    const result = await cli(work.stateDir, ["profile", "show", "--json"]);
     expect(result.code, result.err).toBe(0);
     expect(JSON.parse(result.out)).toMatchObject({
       scope: "account",
@@ -322,10 +325,11 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
     expect(read).toHaveBeenCalledOnce();
     expect(update).not.toHaveBeenCalled();
     const partial = await cli(work.stateDir, [
-      "--json",
       "profile",
+      "set",
       "--description",
       "",
+      "--json",
     ]);
     expect(partial.code).toBe(1);
     expect(JSON.parse(partial.out)).toMatchObject({
@@ -537,7 +541,7 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
       .spyOn(swarmModule, "setSwarmTemplate")
       .mockResolvedValue(item);
     expect(
-      (await cli(work.stateDir, ["template", "set", "team/node", another]))
+      (await cli(work.stateDir, ["template", "publish", "team/node", another]))
         .code,
     ).toBe(0);
     expect(set).toHaveBeenCalledWith(
@@ -589,21 +593,21 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
     expect(empty.out).toContain("No bindings registered in this Swarm.");
     expect(list.mock.calls.map(([, url]) => url)).toEqual([second]);
     const json = await cli(work.stateDir, [
-      "--json",
-      "--swarm",
-      "team",
       "binding",
       "list",
+      "--swarm",
+      "team",
+      "--json",
     ]);
     expect(json.code, json.err).toBe(0);
     expect(JSON.parse(json.out)).toEqual({
       swarms: [{ configUrl: second, items: [] }],
     });
     const unaliased = await cli(work.stateDir, [
-      "--swarm",
-      "https://pointer.example/v1/5555555555555555/6666666666666666",
       "binding",
       "list",
+      "--swarm",
+      "https://pointer.example/v1/5555555555555555/6666666666666666",
     ]);
     expect(unaliased.code, unaliased.err).toBe(0);
     expect(unaliased.out).toContain("Swarm: (no local alias)");
@@ -618,15 +622,14 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
   });
   it.each([
     ["binding", "list", "--swarm", "work", "--swarm", "team"],
-    ["--swarm", "work", "binding", "list", "--swarm", "team"],
-    ["--swarm", "work", "--swarm", "work", "binding", "list"],
+    ["binding", "list", "--swarm", "work", "--swarm", "work"],
   ])(
     "rejects repeated binding list selectors before reading any Swarm: %j",
     async (...args) => {
       const list = vi.spyOn(swarmModule, "swarmRegistrations");
       const response = await cli(work.stateDir, args);
       expect(response.code).toBe(2);
-      expect(response.err).toContain("at most one --swarm");
+      expect(response.err).toContain("Duplicate option --swarm");
       expect(list).not.toHaveBeenCalled();
       expect(existsSync(work.stateDir)).toBe(false);
     },
@@ -668,15 +671,15 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
       createAssociation(schema, another, ["%"]),
       false,
     );
-    const defaultList = await cli(work.stateDir, ["--json", "binding", "list"]);
+    const defaultList = await cli(work.stateDir, ["binding", "list", "--json"]);
     expect(JSON.parse(defaultList.out)).toEqual({
       swarms: [{ configUrl: second, items: [value] }],
     });
     const defaultRemove = await cli(work.stateDir, [
-      "--json",
       "binding",
       "rm",
       schema,
+      "--json",
     ]);
     expect(JSON.parse(defaultRemove.out)).toEqual({
       swarms: [{ configUrl: second, removed: [schema] }],
@@ -825,7 +828,7 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
       `  local [local]  ${LOCAL_SWARM_URL}\n* family         ${first}\n  work           ${second}`,
     );
     expect(
-      (await cli(work.stateDir, ["--swarm", "work", "swarm", "list"])).code,
+      (await cli(work.stateDir, ["swarm", "list", "--swarm", "work"])).code,
     ).toBe(2);
     const reopened = new State(work.stateDir);
     expect(reopened.config()["swarm.default"]).toBe(first);
@@ -849,7 +852,7 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
     expect(listed.out).toBe(
       `  local [local]${" ".repeat(second.length - "local [local]".length + 2)}${LOCAL_SWARM_URL}\n* work${" ".repeat(second.length - 4 + 2)}${first}\n  ${second}  ${second}`,
     );
-    const machine = await cli(work.stateDir, ["--json", "swarm", "list"]);
+    const machine = await cli(work.stateDir, ["swarm", "list", "--json"]);
     expect(JSON.parse(machine.out)).toMatchObject({
       swarms: [
         { configUrl: LOCAL_SWARM_URL, alias: "local", local: true },
@@ -996,7 +999,7 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
     ]);
     expect(removed.code).not.toBe(0);
     {
-      const byCid = await cli(work.stateDir, ["--json", "fs", "get", seed.cid]);
+      const byCid = await cli(work.stateDir, ["fs", "get", seed.cid, "--json"]);
       expect(byCid.code, byCid.err).toBe(0);
       const result = JSON.parse(byCid.out) as { destination: string };
       try {
@@ -1011,13 +1014,13 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
             Buffer.from(bundled.files.get(path)!),
           );
         const rebuilt = await cli(work.stateDir, [
-          "--json",
           "bundle",
           "build",
           result.destination,
           "--no-import",
           "--output",
           join(work.root, "skill.car"),
+          "--json",
         ]);
         expect(rebuilt.code, rebuilt.err).toBe(0);
         expect(JSON.parse(rebuilt.out)).toMatchObject({ cid: seed.cid });
@@ -1058,7 +1061,7 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
     expect(state.config()).toEqual({ "history.limit": 35 });
     state.close();
 
-    const listed = await cli(work.stateDir, ["--json", "config", "get"]);
+    const listed = await cli(work.stateDir, ["config", "get", "--json"]);
     expect(listed.code, listed.err).toBe(0);
     const items = (JSON.parse(listed.out) as { items: { key: string }[] })
       .items;
@@ -1109,10 +1112,10 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
     expect(unsupported.code).toBe(1);
     expect(unsupported.err).toContain("ipab config reset store.rpc");
     const reset = await cli(work.stateDir, [
-      "--json",
       "config",
       "reset",
       "store.rpc",
+      "--json",
     ]);
     expect(reset.code).toBe(0);
     expect(JSON.parse(reset.out) as unknown).toEqual({ reset: ["store.rpc"] });
@@ -1125,7 +1128,7 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
     expect((await cli(work.stateDir, ["store", "usage"])).code).toBe(0);
     expect(() =>
       parse(["--store-rpc", "http://localhost:5001", "store", "gc"]),
-    ).toThrow("Unknown global option");
+    ).toThrow("Unknown option");
     const environment = await cli(work.stateDir, ["store", "gc"], {
       env: { IPAB_STORE_RPC: "http://localhost:5001" },
     });
@@ -1158,13 +1161,13 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
     );
     expect(
       JSON.parse(
-        (await cli(work.stateDir, ["--json", "store", "usage"])).out,
+        (await cli(work.stateDir, ["store", "usage", "--json"])).out,
       ) as unknown,
     ).toEqual({
       cachedBytes: block.length + orphan.length,
       pinnedBytes: block.length,
     });
-    const collected = await cli(work.stateDir, ["--json", "store", "gc"]);
+    const collected = await cli(work.stateDir, ["store", "gc", "--json"]);
     expect(collected.code).toBe(0);
     expect(JSON.parse(collected.out) as unknown).toEqual({
       removedBlocks: 1,
@@ -1176,16 +1179,13 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
     await expect(
       readFile(join(work.root, "blocks", "blocks", orphanCid.toString())),
     ).rejects.toThrow();
-    const offline = await cli(work.stateDir, [
-      "--store-gateway",
-      "http://127.0.0.1:1",
-      "store",
-      "gc",
-    ]);
+    const offline = await cli(work.stateDir, ["store", "gc"], {
+      env: { IPAB_STORE_GATEWAY: "http://127.0.0.1:1" },
+    });
     expect(offline.code).toBe(0);
     expect(offline.err).toBe("");
     expect(help("store")).toContain(
-      "Usage: ipab [GLOBAL_OPTIONS] store COMMAND",
+      "Usage: ipab [--state-dir PATH] store COMMAND",
     );
     expect(() => parse(["store", "gc", "unexpected"])).toThrow();
     expect(() => parse(["store", "usage", "--yes"])).toThrow();
@@ -1221,7 +1221,7 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
       );
       expect(
         JSON.parse(
-          (await cli(work.stateDir, ["--json", "store", "usage"])).out,
+          (await cli(work.stateDir, ["store", "usage", "--json"])).out,
         ) as unknown,
       ).toEqual({
         cachedBytes: bytes,
@@ -1351,7 +1351,7 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
     );
     expect(
       JSON.parse(
-        (await cli(work.stateDir, ["--json", "session", "show", "run-001"]))
+        (await cli(work.stateDir, ["session", "show", "run-001", "--json"]))
           .out,
       ) as unknown,
     ).toMatchObject({ run: failed });
@@ -1877,7 +1877,7 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
     const list = vi
       .spyOn(swarmModule, "swarmRegistrations")
       .mockResolvedValue([]);
-    const result = await cli(work.stateDir, ["--json", "binding", "list"]);
+    const result = await cli(work.stateDir, ["binding", "list", "--json"]);
     expect(result.code, result.err).toBe(0);
     expect(JSON.parse(result.out)).toEqual({
       swarms: [{ configUrl: LOCAL_SWARM_URL, items: [] }],
@@ -1898,21 +1898,17 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
       ).toBe(0);
     }
     expect(
-      (await cli(work.stateDir, ["--json", "config", "get", "history.enabled"]))
+      (await cli(work.stateDir, ["config", "get", "history.enabled", "--json"]))
         .out,
     ).toBe(
       '{"items":[{"key":"history.enabled","value":false,"source":"user"}]}',
     );
-    const masked = await cli(work.stateDir, [
-      "--store-gateway",
-      "http://localhost:6001",
-      "--json",
-      "config",
-      "set",
-      "store.gateway",
-      "http://localhost:7001",
-    ]);
-    expect(masked.err).toContain("masked by flag");
+    const masked = await cli(
+      work.stateDir,
+      ["config", "set", "store.gateway", "http://localhost:7001", "--json"],
+      { env: { IPAB_STORE_GATEWAY: "http://localhost:6001" } },
+    );
+    expect(masked.err).toContain("masked by env");
     expect(masked.out).toContain('"source":"user"');
     const environment = await cli(
       work.stateDir,
@@ -1922,7 +1918,7 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
     expect(environment.err).toContain("masked by env");
     expect(
       (
-        await cli(work.stateDir, ["--json", "config", "get", "store.gateway"], {
+        await cli(work.stateDir, ["config", "get", "store.gateway", "--json"], {
           env: { IPAB_STORE_GATEWAY: "default" },
         })
       ).out,
@@ -1931,19 +1927,19 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
       expect(
         (
           await cli(work.stateDir, [
-            "--json",
             "config",
             "reset",
             "history.limit",
+            "--json",
           ])
         ).out,
       ).toBe('{"reset":["history.limit"]}');
-    const current = await cli(work.stateDir, ["--json", "config", "get"]);
+    const current = await cli(work.stateDir, ["config", "get", "--json"]);
     expect(current.out).toContain('"value":20,"source":"default"');
     expect(current.out).toContain('"value":"none"');
     expect(current.out).toContain('"key":"state-dir"');
     expect(
-      (await cli(work.stateDir, ["--json", "config", "get", "state-dir"])).out,
+      (await cli(work.stateDir, ["config", "get", "state-dir", "--json"])).out,
     ).toContain('"source":"flag"');
     expect(
       (
@@ -2032,14 +2028,7 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
     let err = "";
     expect(
       await runCli(
-        [
-          "--state-dir",
-          work.stateDir,
-          "--store-gateway",
-          "http://user:secret@localhost",
-          "exec",
-          schema,
-        ],
+        ["--state-dir", work.stateDir, "exec", schema],
         {
           out() {},
           err(text) {
@@ -2048,7 +2037,7 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
           tty: false,
           confirm: () => Promise.resolve(false),
         },
-        {},
+        { IPAB_STORE_GATEWAY: "http://user:secret@localhost" },
       ),
     ).toBe(2);
     expect(err).not.toContain("secret");
@@ -2137,7 +2126,6 @@ describe(
         .spyOn(swarmModule, "searchNames")
         .mockResolvedValue({ matches: [], swarms: [] });
       const res1 = await cli(work.stateDir, [
-        "--json",
         "fs",
         "search",
         "docs",
@@ -2151,6 +2139,7 @@ describe(
         "15",
         "--offset",
         "5",
+        "--json",
       ]);
       expect(res1.code, res1.err).toBe(0);
       expect(search.mock.lastCall?.[3]).toEqual({
@@ -2163,7 +2152,6 @@ describe(
       });
 
       const res2 = await cli(work.stateDir, [
-        "--json",
         "fs",
         "search",
         "docs",
@@ -2171,16 +2159,17 @@ describe(
         "10",
         "--offset",
         "bad",
+        "--json",
       ]);
       expect(res2.code).toBe(2);
 
       // swarm use rejects --swarm
       const useFlag = await cli(work.stateDir, [
-        "--swarm",
-        "beta",
         "swarm",
         "use",
         "alpha",
+        "--swarm",
+        "beta",
       ]);
       expect(useFlag.code).toBe(2);
 
@@ -2227,21 +2216,21 @@ describe(
 
       // session list with MAX_SAFE_INTEGER limit, session rm with positional id, template list/show formatting
       const maxLim = await cli(work.stateDir, [
-        "--json",
         "session",
         "list",
         "--all",
         "--limit",
         String(Number.MAX_SAFE_INTEGER),
+        "--json",
       ]);
       expect(maxLim.code, maxLim.err).toBe(0);
 
       const remById = await cli(work.stateDir, [
-        "--json",
         "session",
         "rm",
         "nonexistent-run",
         "--yes",
+        "--json",
       ]);
       expect(remById.code).not.toBe(0);
 
@@ -2262,10 +2251,10 @@ describe(
         },
       ] as unknown as Awaited<ReturnType<typeof swarmModule.swarmTemplates>>);
       const tplList = await cli(work.stateDir, [
-        "--swarm",
-        otherUrl,
         "template",
         "list",
+        "--swarm",
+        otherUrl,
       ]);
       expect(tplList.code, tplList.err).toBe(0);
       expect(tplList.out).toContain("(no local alias)");
@@ -2274,11 +2263,11 @@ describe(
         truncated: undefined,
       });
       const tplShow = await cli(work.stateDir, [
-        "--swarm",
-        otherUrl,
         "template",
         "show",
         "empty-desc",
+        "--swarm",
+        otherUrl,
       ]);
       expect(tplShow.code, tplShow.err).toBe(0);
       expect(tplShow.out).toContain("(No description.)");
@@ -2296,13 +2285,13 @@ describe(
         argv: ["%"],
       });
       const regNamed = await cli(work.stateDir, [
-        "--json",
         "binding",
         "set",
         "bafyreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku",
         "ipab://team/apps/reader",
         "--swarm",
         url,
+        "--json",
       ]);
       expect(regNamed.code, regNamed.err).toBe(0);
     });

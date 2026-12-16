@@ -90,17 +90,21 @@ async function resolveAdminTarget(
   entry?: HubSwarmEntry;
 }> {
   const optUrl =
-    typeof parsed.options.url === "string" ? parsed.options.url : undefined;
+    typeof parsed.options["hub-url"] === "string"
+      ? parsed.options["hub-url"]
+      : undefined;
   const optOwner =
-    typeof parsed.options.owner === "string" ? parsed.options.owner : undefined;
+    typeof parsed.options["owner-key"] === "string"
+      ? parsed.options["owner-key"]
+      : undefined;
   if (optUrl || optOwner) {
     if (!optUrl || !optOwner) {
       syntax(
-        "Specify both --url and --owner, or select a Hub Swarm with --swarm.",
+        "Specify both --hub-url and --owner-key, or select a Hub Swarm with --swarm.",
       );
     }
     if (parsed.flags.swarm !== undefined) {
-      syntax("--url/--owner cannot be combined with --swarm.");
+      syntax("--hub-url/--owner-key cannot be combined with --swarm.");
     }
     return { url: normalizeHubUrl(optUrl), owner: optOwner };
   }
@@ -108,7 +112,7 @@ async function resolveAdminTarget(
     const entry = await resolveHubSwarm(stateDir, parsed.flags.swarm);
     if (!entry) {
       throw new HostError(
-        `Unknown Hub Swarm "${parsed.flags.swarm}". Connect first with ipab swarm connect <hub-url> --owner <owner-pubkey> --alias <alias>.`,
+        `Unknown Hub Swarm "${parsed.flags.swarm}". Connect first with ipab swarm connect <hub-url> --owner-key <owner-pubkey> --alias <alias>.`,
       );
     }
     return { url: entry.url, owner: entry.owner, entry };
@@ -116,7 +120,7 @@ async function resolveAdminTarget(
   const defaultEntry = await resolveDefaultHubEntry(stateDir, env);
   if (!defaultEntry) {
     syntax(
-      "Select a Hub Swarm with --swarm ALIAS, set a default with ipab swarm use ALIAS, or pass --url and --owner.",
+      "Select a Hub Swarm with --swarm ALIAS, set a default with ipab swarm use ALIAS, or pass --hub-url and --owner-key.",
     );
   }
   return {

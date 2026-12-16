@@ -237,7 +237,7 @@ describe("built-in local Swarm", { tags: ["mock"] }, () => {
       });
 
       // 1. swarm list shows local as default without triggering lazy initialization
-      const listedJson = await cli(work.stateDir, ["--json", "swarm", "list"], {
+      const listedJson = await cli(work.stateDir, ["swarm", "list", "--json"], {
         env,
       });
       expect(listedJson.code, listedJson.err).toBe(0);
@@ -262,7 +262,7 @@ describe("built-in local Swarm", { tags: ["mock"] }, () => {
       // 2. template list triggers lazy seed and lists all 4 bundled templates
       const templatesRes = await cli(
         work.stateDir,
-        ["--json", "template", "list"],
+        ["template", "list", "--json"],
         { env },
       );
       expect(templatesRes.code, templatesRes.err).toBe(0);
@@ -279,7 +279,7 @@ describe("built-in local Swarm", { tags: ["mock"] }, () => {
       stateAfterInit.close();
 
       // 3. skill list lists the bundled ipab skill
-      const skills = await cli(work.stateDir, ["--json", "skill", "list"], {
+      const skills = await cli(work.stateDir, ["skill", "list", "--json"], {
         env,
       });
       expect(skills.code, skills.err).toBe(0);
@@ -305,7 +305,7 @@ describe("built-in local Swarm", { tags: ["mock"] }, () => {
 
       const published = await cli(
         work.stateDir,
-        ["--json", "fs", "publish", "notes/hello", note.root],
+        ["fs", "publish", "notes/hello", note.root, "--json"],
         { env },
       );
       expect(published.code, published.err).toBe(0);
@@ -314,7 +314,7 @@ describe("built-in local Swarm", { tags: ["mock"] }, () => {
       const getDir = join(work.root, "out-get");
       const fetched = await cli(
         work.stateDir,
-        ["--json", "fs", "get", "ipab:///notes/hello", "--output", getDir],
+        ["fs", "get", "ipab:///notes/hello", "--output", getDir, "--json"],
         { env },
       );
       expect(fetched.code, fetched.err).toBe(0);
@@ -327,7 +327,7 @@ describe("built-in local Swarm", { tags: ["mock"] }, () => {
       // 5. pin command was removed (exit 2)
       const pinned = await cli(
         work.stateDir,
-        ["--json", "pin", "ipab://local/notes/hello"],
+        ["pin", "ipab://local/notes/hello", "--json"],
         { env },
       );
       expect(pinned.code).toBe(2);
@@ -335,13 +335,13 @@ describe("built-in local Swarm", { tags: ["mock"] }, () => {
       const republished = await cli(
         work.stateDir,
         [
-          "--json",
           "fs",
           "publish",
           "notes/hello",
           noteV2.root,
           "--expect",
           artifactCid,
+          "--json",
         ],
         { env },
       );
@@ -350,10 +350,10 @@ describe("built-in local Swarm", { tags: ["mock"] }, () => {
         .cid;
       expect(artifactCidV2).not.toBe(artifactCid);
 
-      // 6. fs search and fs search --all both hit local Swarm content
+      // 6. fs search and fs search --all-swarms both hit local Swarm content
       for (const args of [
-        ["--json", "fs", "search", "notes/hello"],
-        ["--json", "fs", "search", "notes/hello", "--all"],
+        ["fs", "search", "notes/hello", "--json"],
+        ["fs", "search", "notes/hello", "--all-swarms", "--json"],
       ]) {
         const searched = await cli(work.stateDir, args, { env });
         expect(searched.code, searched.err).toBe(0);
@@ -384,12 +384,12 @@ describe("built-in local Swarm", { tags: ["mock"] }, () => {
 
       const regSet = await cli(
         work.stateDir,
-        ["--json", "binding", "set", noteV2.schema, echoApp],
+        ["binding", "set", noteV2.schema, echoApp, "--json"],
         { env },
       );
       expect(regSet.code, regSet.err).toBe(0);
 
-      const regList = await cli(work.stateDir, ["--json", "binding", "list"], {
+      const regList = await cli(work.stateDir, ["binding", "list", "--json"], {
         env,
       });
       expect(regList.code, regList.err).toBe(0);
@@ -403,7 +403,7 @@ describe("built-in local Swarm", { tags: ["mock"] }, () => {
       });
 
       // 8. swarm status and swarm members work purely locally
-      const status = await cli(work.stateDir, ["--json", "swarm", "status"], {
+      const status = await cli(work.stateDir, ["swarm", "status", "--json"], {
         env,
       });
       expect(status.code, status.err).toBe(0);
@@ -425,7 +425,7 @@ describe("built-in local Swarm", { tags: ["mock"] }, () => {
 
       const members = await cli(
         work.stateDir,
-        ["--json", "swarm", "member", "list"],
+        ["swarm", "member", "list", "--json"],
         { env },
       );
       expect(members.code, members.err).toBe(0);
@@ -620,7 +620,7 @@ describe("built-in local Swarm", { tags: ["mock"] }, () => {
     });
     expect(backToLocal.code, backToLocal.err).toBe(0);
 
-    const status = await cli(work.stateDir, ["--json", "swarm", "status"], {
+    const status = await cli(work.stateDir, ["swarm", "status", "--json"], {
       env,
     });
     expect(status.code, status.err).toBe(0);
@@ -740,7 +740,7 @@ describe(
 
         const templates = await cli(
           work.stateDir,
-          ["--json", "template", "list"],
+          ["template", "list", "--json"],
           { env },
         );
         expect(templates.code, templates.err).toBe(0);
@@ -751,7 +751,7 @@ describe(
           [...seedTemplateNames].sort(),
         );
 
-        const skills = await cli(work.stateDir, ["--json", "skill", "list"], {
+        const skills = await cli(work.stateDir, ["skill", "list", "--json"], {
           env,
         });
         expect(skills.code, skills.err).toBe(0);
@@ -768,7 +768,7 @@ describe(
         });
         const published = await cli(
           work.stateDir,
-          ["--json", "fs", "publish", "notes/hello", note.root],
+          ["fs", "publish", "notes/hello", note.root, "--json"],
           { env },
         );
         expect(published.code, published.err).toBe(0);
@@ -786,7 +786,7 @@ describe(
 
         const regSet = await cli(
           work.stateDir,
-          ["--json", "binding", "set", note.schema, echoApp],
+          ["binding", "set", note.schema, echoApp, "--json"],
           { env },
         );
         expect(regSet.code, regSet.err).toBe(0);
@@ -813,7 +813,7 @@ describe(
       });
       const seededSkills = await cli(
         work.stateDir,
-        ["--json", "skill", "list"],
+        ["skill", "list", "--json"],
         { env },
       );
       expect(seededSkills.code, seededSkills.err).toBe(0);
@@ -826,19 +826,19 @@ describe(
       // Add a second global entry, one type entry, and one legacy flat entry under ipab/skills/
       const setSecondGlobal = await cli(
         work.stateDir,
-        ["--json", "fs", "set", "ipab/skills/global/second", seedCid],
+        ["fs", "set", "ipab/skills/global/second", seedCid, "--json"],
         { env },
       );
       expect(setSecondGlobal.code, setSecondGlobal.err).toBe(0);
       const setType = await cli(
         work.stateDir,
-        ["--json", "skill", "set", seedCid, "--type", note.schema],
+        ["skill", "set", seedCid, "--schema", note.schema, "--json"],
         { env },
       );
       expect(setType.code, setType.err).toBe(0);
       const setLegacy = await cli(
         work.stateDir,
-        ["--json", "fs", "set", "ipab/skills/legacy-flat", seedCid],
+        ["fs", "set", "ipab/skills/legacy-flat", seedCid, "--json"],
         { env },
       );
       expect(setLegacy.code, setLegacy.err).toBe(0);
@@ -849,7 +849,7 @@ describe(
 
       const jsonStatus = await cli(
         work.stateDir,
-        ["--json", "swarm", "status"],
+        ["swarm", "status", "--json"],
         { env },
       );
       expect(jsonStatus.code, jsonStatus.err).toBe(0);

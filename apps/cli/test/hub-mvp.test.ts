@@ -248,7 +248,35 @@ describe(
       const identity = vi
         .spyOn(identities, "accountIdentity")
         .mockResolvedValue(owner);
-      const explorer = new ExplorerHost(state, store, builtins, {}, fetcher);
+      const syntheticBuiltinBytes = new Uint8Array(70_000);
+      const syntheticBuiltinCid = CID.createV1(
+        0x55,
+        await sha256.digest(syntheticBuiltinBytes),
+      ).toString();
+      const builtinsWithApp = {
+        ...builtins,
+        apps: [
+          {
+            name: "fixture-builtin",
+            uri: "builtin://fixture-builtin",
+            cid: syntheticBuiltinCid,
+            owner: "builtin://fixture-builtin",
+            title: "Fixture Builtin",
+            schemaCid: [...builtins.blocks.keys()][0]!,
+          },
+        ],
+        blocks: new Map([
+          ...builtins.blocks,
+          [syntheticBuiltinCid, syntheticBuiltinBytes],
+        ]),
+      };
+      const explorer = new ExplorerHost(
+        state,
+        store,
+        builtinsWithApp,
+        {},
+        fetcher,
+      );
       const signal = new AbortController().signal;
       const source = { url: server.url, owner: owner.publicKey };
       try {
@@ -324,10 +352,9 @@ describe(
             signal,
           ),
         ).rejects.toThrow("Verify");
-        const builtin = builtins.apps[0]!;
         expect(
           await explorer.handle(
-            { operation: "status", cid: builtin.cid },
+            { operation: "status", cid: syntheticBuiltinCid },
             signal,
           ),
         ).toMatchObject({ builtin: true, availability: "unknown" });

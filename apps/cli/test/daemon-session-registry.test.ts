@@ -147,7 +147,8 @@ describe(
       const cid1 = CID.parse(set1.cid).toV1().toString();
       const cid2 = CID.parse(set2.cid).toV1().toString();
 
-      const appCid = service.builtins.appCids.get("console")!;
+      const appCid =
+        "bafybeigw4cqy237dk2fk4ke2v3kaywvbr2vd7c7vc564ynrgskkvu2xoui";
       service.state.saveRun({
         id: "run-keep-output",
         origin: "open",
@@ -199,6 +200,7 @@ describe(
         expect: cid2,
       });
 
+      service.state.setConfig("console.cid", appCid);
       const grant = createConsoleGrant({
         runId: "run-console-live",
         appCid,

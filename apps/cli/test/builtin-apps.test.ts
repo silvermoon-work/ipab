@@ -10,7 +10,7 @@ import {
 } from "../src/builtins.js";
 import { appSchema, appSchemaCid } from "../src/app-definition.js";
 import { State } from "../src/state.js";
-import { fixture, importFiles, schemaCar } from "./helpers.js";
+import { app, fixture, importFiles, schemaCar } from "./helpers.js";
 import { ExplorerHost } from "../src/explorer-host.js";
 import { swarmRootType } from "@ipab/bundle/swarm-state/contract";
 import { encodeSchema } from "@ipab/bundle/data";
@@ -25,11 +25,11 @@ describe("packaged built-in Apps", { tags: ["unit"] }, () => {
   it("uses the immutable State Registry before the local default, and never hides a corrupt Registry", async () => {
     const work = await fixture();
     const builtins = await builtinContent();
-    const consoleApp = builtins.apps.find((entry) => entry.name === "console")!;
+    const fallbackAppCid = await app(work.store, "process.exit(0);");
     const schema = (await encodeSchema(swarmRootType)).cid.toString();
     const builtinsWithDefault = {
       ...builtins,
-      defaults: new Map([[schema, consoleApp.cid]]),
+      defaults: new Map([[schema, fallbackAppCid]]),
     };
     const state = new State(work.stateDir, builtins.apps);
     const host = new ExplorerHost(state, work.store, builtinsWithDefault, {});
@@ -135,49 +135,63 @@ describe("packaged built-in Apps", { tags: ["unit"] }, () => {
       await work.cleanup();
     }
   });
-  it("loads the reserved console App without runtime template or Skill pins", async () => {
+  it("ships no bundled apps and retains built-in schemas without runtime template or Skill pins", async () => {
     const builtins = await builtinContent();
-    expect(builtins.apps).toHaveLength(1);
-    const app = builtins.apps.find((entry) => entry.name === "console")!;
-    expect(app).toMatchObject({
-      name: "console",
-      uri: "builtin://console",
-      schemaCid: appSchemaCid.toString(),
-      reserved: true,
-    });
-    expect(builtins.reservedAppNames.has("console")).toBe(true);
-    expect(resolveReservedBuiltinApp("builtin://console", builtins)).toBe(
-      app.cid,
-    );
-    expect(builtins.blocks.has(app.cid)).toBe(true);
+    expect(builtins.apps).toHaveLength(0);
+    expect(builtins.reservedAppNames.size).toBe(0);
+    expect(resolveReservedBuiltinApp("builtin://console", builtins)).toBeNull();
+    expect(builtins.blocks.has(appSchemaCid.toString())).toBe(true);
     expect(
       builtins.apps.some((entry) => /template|skill/.test(entry.name)),
     ).toBe(false);
-    const work = await fixture();
-    const state = new State(work.stateDir, builtins.apps);
-    try {
-      expect(state.resolve(app.uri)).toBe(app.cid);
-    } finally {
-      state.close();
-      await work.cleanup();
-    }
   });
   it("rejects a missing package and duplicate or unsafe declarations rather than dropping the built-in", async () => {
-    const url = new URL("../dist/builtins/app.console.car", import.meta.url);
-    await expect(loadBuiltinApps([{ name: "../escape", url }])).rejects.toThrow(
-      "Invalid",
-    );
-    await expect(
-      loadBuiltinApps([
-        { name: "console", url },
-        { name: "console", url },
-      ]),
-    ).rejects.toThrow("duplicate");
-    await expect(
-      loadBuiltinApps([
-        { name: "missing", url: new URL("./missing.car", import.meta.url) },
-      ]),
-    ).rejects.toThrow();
+    const work = await fixture();
+    try {
+      const appDir = join(work.root, "dup-app");
+      await mkdir(join(appDir, "resources"), { recursive: true });
+      await writeFile(
+        join(appDir, ".bundle.yaml"),
+        JSON.stringify({
+          title: "Dup App",
+          entry: "app.json",
+          type: ".bundle-type.yaml",
+        }),
+      );
+      await writeFile(
+        join(appDir, ".bundle-type.yaml"),
+        JSON.stringify(appSchema),
+      );
+      await writeFile(
+        join(appDir, "app.json"),
+        JSON.stringify({
+          name: "Dup App",
+          version: "0.0.0",
+          description: "",
+          entry: "resources/app.cjs",
+        }),
+      );
+      await writeFile(join(appDir, "resources", "app.cjs"), "process.exit(0);");
+      const carPath = join(work.root, "dup.car");
+      await buildBundle(appDir, { output: carPath, replace: true });
+      const url = pathToFileURL(carPath);
+      await expect(
+        loadBuiltinApps([{ name: "../escape", url }]),
+      ).rejects.toThrow("Invalid");
+      await expect(
+        loadBuiltinApps([
+          { name: "console", url },
+          { name: "console", url },
+        ]),
+      ).rejects.toThrow("duplicate");
+      await expect(
+        loadBuiltinApps([
+          { name: "missing", url: new URL("./missing.car", import.meta.url) },
+        ]),
+      ).rejects.toThrow();
+    } finally {
+      await work.cleanup();
+    }
   });
   it("validates built-in App schema, entry, supportedSchemas defaults, and reserved resolution", async () => {
     const work = await fixture();

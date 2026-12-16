@@ -34,7 +34,13 @@ import {
 } from "../src/hub-store.js";
 import { accountIdentity } from "../src/identity.js";
 import { createConsoleGrant } from "../src/system-console.js";
-import { app, content, importFiles, schemaCar } from "./helpers.js";
+import {
+  app,
+  consoleFixtureApp,
+  content,
+  importFiles,
+  schemaCar,
+} from "./helpers.js";
 
 const cleanups: Array<() => Promise<void>> = [];
 
@@ -1294,7 +1300,13 @@ describe(
       const diag = queryDiagnosticEvents(memberState, { limit: 50 });
       expect(diag.items.some((ev) => ev.source === "daemon-hub")).toBe(true);
 
-      const consoleCid = service.builtins.appCids.get("console")!;
+      const memberStore = await (
+        service as unknown as {
+          getStore(): Promise<Parameters<typeof consoleFixtureApp>[0]>;
+        }
+      ).getStore();
+      const consoleCid = await consoleFixtureApp(memberStore);
+      service.state.setConfig("console.cid", consoleCid);
       const preparedConsoleRun = await client.request<{ runId: string }>(
         "POST",
         "/v1/runs/prepare",

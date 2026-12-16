@@ -15,17 +15,21 @@ SDK 仓仍交付 5 包，App 侧 context/legacy/extension/stream 运行时留在
 此条取代整包迁仓阶段“CLI 生产依赖 App SDK／SDK 零依赖”的约定，
 优先于下文历史清单。
 
-2026-12-15 三层拆仓与核心仓 7 内核包收敛：核心仓 `silvermoon-work/ipab`
-收敛为 **7 个内核 npm 交付包**（`@ipab/app-sdk`、`@ipab/ipfs-store`、
+2026-12-16 离线构建与 System Console 解耦：核心仓 `silvermoon-work/ipab` 收敛为
+**7 个内核 npm 交付包**（`@ipab/app-protocol`、`@ipab/ipfs-store`、
 `@ipab/bundle`、`@ipab/bundle-builder`、`@ipab/hub-protocol`、`@ipab/hub`、
-`@ipab/cli`），`@ipab/cli` 运行期不再依赖任何上层 App SDK，构建期通过
-`apps/cli/builtins.lock.json` 从可配置 URL / GitHub Releases 拉取并校验
-`app.console.car` 与 `skill.ipab.car`；3 个上层 App SDK npm 包
-（`@ipab/mcp-apps-sdk`、`@ipab/open-sdk`、`@ipab/web-app-sdk`）迁至独立仓
-`silvermoon-work/ipab-sdk` 交付；官方应用与 Skill Bundle 迁至
-`silvermoon-work/ipab-apps` 通过 GitHub Releases 交付；离线 Docker Testlab
-迁至 `silvermoon-work/ipab-testlab`；`hub-ui` 与 `builtin://swarm-explorer`
-正式退役。此条优先于下文旧 10 包、8 包、7 包与 5 包交付清单的历史记录。
+`@ipab/cli`），`@ipab/cli` 构建期 100% 离线、零网络拉取：`skills/ipab`
+保留在核心仓
+本地构建打包进 `dist/builtins/skill.ipab.car`，不再内置
+`app.console.car`；System Console 由独立仓 `silvermoon-work/ipab-apps` 经 GitHub
+Releases 独立交付，用户按需
+导入后通过 `console.cid`（或 `IPAB_CONSOLE_CID`）显式授权信任 CID，`ipab doctor`
+提供非阻塞 `system-console` 检查与安装引导；上层 App SDK npm 包迁至
+`silvermoon-work/ipab-sdk`；离线 Docker Testlab 迁至
+`silvermoon-work/ipab-testlab`；
+`hub-ui` 与 `builtin://swarm-explorer`
+正式退役。此条优先于下文旧 10 包、8 包、7 包
+与 5 包交付清单的历史记录。
 
 2026-12-11 核心仓 npm 交付包为 10 个与自托管 Hub 拆包边界：新增共享协议
 与路径级 UnixFS 包 `@ipab/hub-protocol`（`packages/hub-protocol`，导出 `.` 与

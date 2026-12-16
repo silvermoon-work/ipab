@@ -210,7 +210,14 @@ describe(
       service: DaemonService,
       permissions?: readonly ConsolePermission[],
     ) {
-      const consoleCid = service.builtins.appCids.get("console")!;
+      const existing = service.state.config()["console.cid"];
+      const consoleCid =
+        typeof existing === "string" && existing.length > 0
+          ? existing
+          : "bafybeigw4cqy237dk2fk4ke2v3kaywvbr2vd7c7vc564ynrgskkvu2xoui";
+      if (existing !== consoleCid) {
+        service.state.setConfig("console.cid", consoleCid);
+      }
       const runId = randomUUID();
       const activeRuns = (
         service as unknown as {
@@ -2409,7 +2416,9 @@ describe(
       const { client, service, work } = await bootDaemon();
       const sDirty = (await client.sessions.register({ mode: "open" }))
         .sessionId;
-      const consoleCid = service.builtins.appCids.get("console")!;
+      const consoleCid =
+        "bafybeigw4cqy237dk2fk4ke2v3kaywvbr2vd7c7vc564ynrgskkvu2xoui";
+      service.state.setConfig("console.cid", consoleCid);
 
       // Third-party App gets null grant
       expect(

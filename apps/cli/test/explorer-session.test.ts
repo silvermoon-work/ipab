@@ -4,7 +4,7 @@ import {
   swarmStateType,
 } from "@ipab/bundle/swarm-state/contract";
 import { encodeSchema } from "@ipab/bundle/data";
-import { fixture, importFiles } from "./helpers.js";
+import { app, fixture, importFiles } from "./helpers.js";
 import { builtinContent } from "../src/builtins.js";
 import { ExplorerHost } from "../src/explorer-host.js";
 import { accountIdentity } from "../src/identity.js";
@@ -28,7 +28,7 @@ describe(
               USERPROFILE: f.root,
             };
             const baseBuiltins = await builtinContent();
-            const fallbackAppCid = baseBuiltins.apps[0]!.cid;
+            const fallbackAppCid = await app(f.store, "process.exit(0);");
             const builtins = {
               ...baseBuiltins,
               defaults: new Map([
@@ -374,7 +374,7 @@ describe(
               "execution",
               "history-record",
             ]);
-            const builtinCid = builtins.apps[0]!.cid;
+            const builtinCid = [...builtins.blocks.keys()][0]!;
             const builtinBlock = (await host.handle(
               { operation: "block", cid: builtinCid },
               signal,

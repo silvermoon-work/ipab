@@ -3,9 +3,4 @@ export interface BuiltinAppDefinition {
   readonly reserved?: boolean;
 }
 
-export const builtinApps: readonly BuiltinAppDefinition[] = [
-  {
-    name: "console",
-    reserved: true,
-  },
-] as const;
+export const builtinApps: readonly BuiltinAppDefinition[] = [] as const;

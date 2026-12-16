@@ -75,11 +75,6 @@ jobs:
         with:
           cache: true
       - run: pnpm install --frozen-lockfile
-      - name: Cache built-in CAR artifacts
-        uses: actions/cache@v6
-        with:
-          path: .cache/builtins
-          key: builtins-${{ hashFiles('apps/cli/builtins.lock.json') }}
       - name: Restore build-only Turbo cache
         id: build-cache
         uses: actions/cache/restore@v6

@@ -44,6 +44,7 @@ import {
 import {
   app,
   cli,
+  consoleFixtureApp,
   content,
   fixture,
   importFiles,
@@ -1206,6 +1207,8 @@ describe(
           apiHandler: createDaemonApiHandler(harness.service),
         });
         try {
+          const consoleCid = await consoleFixtureApp(harness.store);
+          harness.service.state.setConfig("console.cid", consoleCid);
           const launched = await cli(harness.stateDir, [
             "--json",
             "exec",
@@ -1986,6 +1989,8 @@ describe(
             "builtin://schema/node-app.v1",
           ]);
           expect(bindBuiltinMissing.code).toBe(1);
+          const consoleCid = await consoleFixtureApp(harness.store);
+          harness.service.state.setConfig("console.cid", consoleCid);
           const bindSetBuiltin = await cli(harness.stateDir, [
             "binding",
             "set",
@@ -2601,7 +2606,8 @@ describe(
           expect(srch).toBeDefined();
 
           // Exercise DaemonService consoleFsLs / consoleFsStat / consoleFsSearch (local + online hub)
-          const consoleAppCid = service.builtins.appCids.get("console")!;
+          const consoleAppCid = await consoleFixtureApp(work.store);
+          service.state.setConfig("console.cid", consoleAppCid);
           const consoleExec = await service.sessionRegistry.execSession({
             app: "builtin://console",
           });
@@ -3756,7 +3762,7 @@ describe(
           expect(offLsDag.offline).toBe(true);
 
           // Offline consoleFsLs / consoleFsStat / consoleFsSearch via withVerifiedFsStore offline-cache fallback
-          const offConsoleAppCid = service.builtins.appCids.get("console")!;
+          const offConsoleAppCid = consoleAppCid;
           const offConsoleExec = await service.sessionRegistry.execSession({
             app: "builtin://console",
           });

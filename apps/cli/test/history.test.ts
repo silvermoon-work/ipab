@@ -162,7 +162,6 @@ describe("history and durable retention", { tags: ["release-e2e"] }, () => {
       }),
     );
     const result = await cli(work.stateDir, [
-      "--json",
       "session",
       "rm",
       "--status",
@@ -172,6 +171,7 @@ describe("history and durable retention", { tags: ["release-e2e"] }, () => {
       "--until",
       "2026-11-23T00:00:02Z",
       "--yes",
+      "--json",
     ]);
     expect(result.code, result.err).toBe(0);
     expect(
@@ -182,12 +182,12 @@ describe("history and durable retention", { tags: ["release-e2e"] }, () => {
       JSON.parse(
         (
           await cli(work.stateDir, [
-            "--json",
             "session",
             "rm",
             "--status",
             "finished",
             "--yes",
+            "--json",
           ])
         ).out,
       ),
@@ -213,7 +213,7 @@ describe("history and durable retention", { tags: ["release-e2e"] }, () => {
     expect(state.runs()).toHaveLength(1);
     const result = await cli(
       work.stateDir,
-      ["--json", "session", "rm", "--status", "finished"],
+      ["session", "rm", "--status", "finished", "--json"],
       {
         tty: true,
         confirm: (text) => {
@@ -256,24 +256,21 @@ describe("history and durable retention", { tags: ["release-e2e"] }, () => {
       expect(result.code).not.toBe(0);
       expect(state.runs()).toHaveLength(1);
     }
-    const shown = await cli(work.stateDir, [
-      "--store-gateway",
-      "http://localhost:1",
-      "--json",
-      "session",
-      "show",
-      "failed",
-    ]);
+    const shown = await cli(
+      work.stateDir,
+      ["session", "show", "failed", "--json"],
+      { env: { IPAB_STORE_GATEWAY: "http://localhost:1" } },
+    );
     expect(shown.code, shown.err).toBe(0);
     expect(shown.out).toContain('"appExitCode":7');
     expect(shown.out).not.toContain("contentCid");
     const cancelledList = await cli(work.stateDir, [
-      "--json",
       "session",
       "list",
       "--all",
       "--status",
       "interrupted",
+      "--json",
     ]);
     expect(cancelledList.code, cancelledList.err).toBe(0);
     expect(JSON.parse(cancelledList.out)).toMatchObject({
@@ -303,15 +300,11 @@ describe("history and durable retention", { tags: ["release-e2e"] }, () => {
     expect(work.store.pins()).toContain(root);
     expect(
       (
-        await cli(work.stateDir, [
-          "--store-gateway",
-          "http://localhost:1",
-          "--json",
-          "session",
-          "rm",
-          "first",
-          "--yes",
-        ])
+        await cli(
+          work.stateDir,
+          ["session", "rm", "first", "--yes", "--json"],
+          { env: { IPAB_STORE_GATEWAY: "http://localhost:1" } },
+        )
       ).code,
     ).toBe(0);
     expect(work.store.pins()).toContain(root);

@@ -344,7 +344,7 @@ When opened from the CLI (`ipab open <target>`, `ipab exec <app>`,
 `ipab exec builtin://swarm-explorer`, `ipab exec builtin://console`), both
 `ipab open` and `ipab exec` delegate to the IPAB Daemon and **return immediately
 (exit code 0)** once the managed Session is ready (printing `sessionId`,
-`webUrl`, `reused`, etc. and opening the browser unless `--no-open`). New
+`webUrl`, `reused`, etc. and opening the browser unless `--no-browser`). New
 managed Sessions directly reuse their Run UUID (`sessionId === runId`, with no
 separate `sN` numbering); legacy `sN` IDs from migrated state remain resolvable
 for backwards compatibility only, and `GET /ui/sessions/:legacyId` returns a
@@ -447,7 +447,7 @@ Review the built App before listing its final CID, not its name, input CID,
 asset CID or type CID. In PowerShell, from the project directory:
 
 ```powershell
-$app = ipab --json bundle inspect .\dist\app.car | ConvertFrom-Json
+$app = ipab bundle inspect .\dist\app.car --json | ConvertFrom-Json
 if (-not $app.cid) { throw "Missing App CID" }
 $env:IPAB_SESSION_EMBED_ALLOWLIST = $app.cid
 ipab daemon restart

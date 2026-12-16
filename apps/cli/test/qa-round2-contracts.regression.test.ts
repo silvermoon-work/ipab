@@ -38,10 +38,10 @@ describe("Round 2 QA Bug Regressions", () => {
         [
           "--state-dir",
           harness.stateDir,
+          "exec",
           "--swarm",
           "local",
-          "exec",
-          "--no-open",
+          "--no-browser",
           "ipab://other-swarm/my-app",
         ],
         {

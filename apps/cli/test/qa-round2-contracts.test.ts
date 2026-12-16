@@ -288,9 +288,9 @@ describe("Round 2 QA: Area 1 — console.cid / IPAB_CONSOLE_CID / doctor system-
         [
           "--state-dir",
           harness.stateDir,
-          "--json",
           "exec",
-          "--no-open",
+          "--no-browser",
+          "--json",
           "builtin://console",
         ],
         {
@@ -550,14 +550,13 @@ describe("Round 2 QA: Area 2 — Built-in 4 project templates (node, web-app, mc
 describe("Round 2 QA: Area 3 — CLI Exit Code (0/1/2/3) & Global Option Placement Contracts", () => {
   it("rejects duplicate --swarm on single-domain commands and rejects --swarm on non-swarm commands with exit code 2", async () => {
     const cases: readonly (readonly string[])[] = [
-      ["--swarm", "local", "--swarm", "other", "fs", "ls"],
+      ["--swarm", "local", "fs", "ls"],
       ["fs", "ls", "--swarm", "local", "--swarm", "other"],
-      ["--swarm", "local", "fs", "stat", "--swarm", "other", "/a"],
-      ["--swarm", "local", "exec", "--swarm", "other", "builtin://console"],
-      ["--swarm", "local", "doctor"],
+      ["fs", "stat", "--swarm", "local", "--swarm", "other", "/a"],
+      ["exec", "--swarm", "local", "--swarm", "other", "builtin://console"],
       ["doctor", "--swarm", "local"],
-      ["--swarm", "local", "config", "list"],
-      ["--swarm", "local", "session", "list"],
+      ["config", "get", "--swarm", "local"],
+      ["session", "list", "--swarm", "local"],
     ];
     for (const argv of cases) {
       const err = vi.fn();
@@ -571,9 +570,8 @@ describe("Round 2 QA: Area 3 — CLI Exit Code (0/1/2/3) & Global Option Placeme
     }
   });
 
-  it("rejects fs cat --json in both pre-command and post-command placement with exit code 2", async () => {
+  it("rejects fs cat --json in both option positions with exit code 2", async () => {
     for (const argv of [
-      ["--json", "fs", "cat", "/hello.txt"],
       ["fs", "cat", "--json", "/hello.txt"],
       ["fs", "cat", "/hello.txt", "--json"],
     ]) {
@@ -586,18 +584,18 @@ describe("Round 2 QA: Area 3 — CLI Exit Code (0/1/2/3) & Global Option Placeme
       });
       expect(code, `argv=${argv.join(" ")}`).toBe(2);
       expect(String(err.mock.calls[0]?.[0] ?? "")).toContain(
-        "--json is not supported for fs cat",
+        'Unknown option "--json"',
       );
     }
   });
 
   it("stops option parsing at APP in ipab exec and forwards --json, --swarm, --help verbatim", () => {
     const parsed = parseCli([
+      "exec",
       "--json",
       "--swarm",
       "local",
-      "exec",
-      "--no-open",
+      "--no-browser",
       "--wait",
       "builtin://console",
       "--json",
@@ -611,7 +609,7 @@ describe("Round 2 QA: Area 3 — CLI Exit Code (0/1/2/3) & Global Option Placeme
     expect(parsed.help).toBe(false);
     expect(parsed.flags.json).toBe(true);
     expect(parsed.flags.swarm).toBe("local");
-    expect(parsed.options["no-open"]).toBe(true);
+    expect(parsed.options["no-browser"]).toBe(true);
     expect(parsed.options.wait).toBe(true);
     expect(parsed.positional).toEqual([
       "builtin://console",
@@ -629,12 +627,12 @@ describe("Round 2 QA: Area 3 — CLI Exit Code (0/1/2/3) & Global Option Placeme
     expect(helpParsed.help).toBe(true);
   });
 
-  it("supports global options before and after command path and rejects duplicate global options with exit code 2", () => {
-    const before = parseCli(["--json", "--state-dir", "C:\\s", "doctor"]);
+  it("supports --state-dir before and after command path and rejects duplicate options with exit code 2", () => {
+    const before = parseCli(["--state-dir", "C:\\s", "doctor", "--json"]);
     const after = parseCli(["doctor", "--json", "--state-dir", "C:\\s"]);
     expect(before.flags).toEqual(after.flags);
 
-    expect(() => parseCli(["--json", "doctor", "--json"])).toThrow(
+    expect(() => parseCli(["doctor", "--json", "--json"])).toThrow(
       /Duplicate option --json/,
     );
     expect(() =>
@@ -650,10 +648,10 @@ describe("Round 2 QA: Area 3 — CLI Exit Code (0/1/2/3) & Global Option Placeme
     };
     try {
       for (const cmd of [
-        ["--swarm", "unregistered-a", "fs", "ls", "ipab://local/"],
-        ["--swarm", "local", "fs", "stat", "ipab://unregistered-b/file.txt"],
-        ["--swarm", "local", "fs", "cat", "ipab://unregistered-b/file.txt"],
-        ["--swarm", "local", "fs", "get", "ipab://unregistered-b/file.txt"],
+        ["fs", "ls", "ipab://local/", "--swarm", "unregistered-a"],
+        ["fs", "stat", "ipab://unregistered-b/file.txt", "--swarm", "local"],
+        ["fs", "cat", "ipab://unregistered-b/file.txt", "--swarm", "local"],
+        ["fs", "get", "ipab://unregistered-b/file.txt", "--swarm", "local"],
       ]) {
         const err = vi.fn();
         const code = await runCli(

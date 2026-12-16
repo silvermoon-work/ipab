@@ -155,17 +155,17 @@ describe(
 
     it("covers parse() edge cases for --flag=value, empty values, and invalid JSON/options", () => {
       expect(
-        parse(["--json", "profile", "--name=Alice", "--description="]),
+        parse(["profile", "set", "--json", "--name=Alice", "--description="]),
       ).toMatchObject({
-        path: "profile",
+        path: "profile set",
         options: { name: "Alice", description: "" },
       });
       expect(
         parse([
-          "--swarm=local",
           "binding",
           "resolve",
           "builtin://schema/node-app.v1",
+          "--swarm=local",
         ]),
       ).toMatchObject({
         path: "binding resolve",
@@ -199,25 +199,24 @@ describe(
           "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi",
         ]),
       ).toThrow();
-      expect(() => parse(["--swarm="])).toThrow();
+      expect(() => parse(["fs", "ls", "--swarm="])).toThrow();
       expect(() => parse(["--state-dir="])).toThrow();
-      expect(() => parse(["--store-gateway="])).toThrow();
-      expect(() => parse(["--json=true", "swarm", "list"])).toThrow();
+      expect(() => parse(["swarm", "list", "--json=true"])).toThrow();
       expect(() => parse(["--version=1"])).toThrow();
       expect(() => parse(["fs", "ls", "--all=true"])).toThrow();
-      expect(() => parse(["--json", "--json", "swarm", "list"])).toThrow();
+      expect(() => parse(["swarm", "list", "--json", "--json"])).toThrow();
       expect(() =>
         parse([
-          "--store-gateway",
-          "http://127.0.0.1:8080",
-          "--store-gateway",
-          "http://127.0.0.1:8081",
+          "--state-dir",
+          "/tmp/a",
+          "--state-dir",
+          "/tmp/b",
           "swarm",
           "list",
         ]),
       ).toThrow();
       expect(() => parse(["exec", "-z", "app"])).toThrow();
-      expect(() => parse(["exec", "--no-open=1", "app"])).toThrow();
+      expect(() => parse(["exec", "--no-browser=1", "app"])).toThrow();
       expect(() => parse(["swarm", "list", "-z"])).toThrow();
       const dashPubkey = `--${"A".repeat(41)}`;
       expect(
@@ -231,12 +230,12 @@ describe(
           "swarm",
           "connect",
           "http://127.0.0.1:8787",
-          "--owner",
+          "--owner-key",
           dashPubkey,
         ]),
       ).toMatchObject({
         path: "swarm connect",
-        options: { owner: dashPubkey },
+        options: { "owner-key": dashPubkey },
       });
       expect(parse(["daemon", "run"])).toMatchObject({
         path: "daemon run",
@@ -270,8 +269,8 @@ describe(
             path: "swarm authority update",
             positional: [],
             options: {
-              url: "http://127.0.0.1:1",
-              owner: "A".repeat(43),
+              "hub-url": "http://127.0.0.1:1",
+              "owner-key": "A".repeat(43),
             },
           },
           dummyDir,
@@ -286,13 +285,13 @@ describe(
             flags: { json: false },
             path: "swarm member list",
             positional: [],
-            options: { url: "http://127.0.0.1:1" },
+            options: { "hub-url": "http://127.0.0.1:1" },
           },
           dummyDir,
           io,
           process.env,
         ),
-      ).rejects.toThrow(/both --url and --owner/i);
+      ).rejects.toThrow(/both --hub-url and --owner-key/i);
 
       await expect(
         runHubCommand(
@@ -300,13 +299,13 @@ describe(
             flags: { json: false },
             path: "swarm member list",
             positional: [],
-            options: { owner: "A".repeat(43) },
+            options: { "owner-key": "A".repeat(43) },
           },
           dummyDir,
           io,
           process.env,
         ),
-      ).rejects.toThrow(/both --url and --owner/i);
+      ).rejects.toThrow(/both --hub-url and --owner-key/i);
 
       await expect(
         runHubCommand(
@@ -314,7 +313,10 @@ describe(
             flags: { json: false, swarm: "my-hub" },
             path: "swarm member list",
             positional: [],
-            options: { url: "http://127.0.0.1:1", owner: "A".repeat(43) },
+            options: {
+              "hub-url": "http://127.0.0.1:1",
+              "owner-key": "A".repeat(43),
+            },
           },
           dummyDir,
           io,
@@ -625,9 +627,9 @@ describe(
         const dsOffHuman = await cli(notRunState, ["daemon", "status"]);
         expect(dsOffHuman.code).toBe(1);
         const dsOffJson = await cli(notRunState, [
-          "--json",
           "daemon",
           "status",
+          "--json",
         ]);
         expect(dsOffJson.code).toBe(1);
       } finally {
@@ -699,10 +701,10 @@ describe(
       expect(bySchemaHuman.out).toContain(appCid);
 
       const byUri = await cli(work.stateDir, [
-        "--json",
         "binding",
         "resolve",
         "ipab://local/docs/bound-note",
+        "--json",
       ]);
       expect(byUri.code, byUri.err).toBe(0);
       expect(JSON.parse(byUri.out)).toMatchObject({
@@ -711,10 +713,10 @@ describe(
       });
 
       const byCid = await cli(work.stateDir, [
-        "--json",
         "binding",
         "resolve",
         note.root,
+        "--json",
       ]);
       expect(byCid.code, byCid.err).toBe(0);
       expect(JSON.parse(byCid.out)).toMatchObject({ appCid });
@@ -724,10 +726,10 @@ describe(
       const rawCid = CID.createV1(0x55, await sha256.digest(rawBytes));
       await work.store.put(rawCid, rawBytes);
       const tempRaw = await cli(work.stateDir, [
-        "--json",
         "fs",
         "get",
         `ipfs://${rawCid.toString()}`,
+        "--json",
       ]);
       expect(tempRaw.code, tempRaw.err).toBe(0);
       const rawDest = (JSON.parse(tempRaw.out) as { destination: string })
@@ -748,10 +750,10 @@ describe(
         (await cli(work.stateDir, ["fs", "set", "plain/dir", dirCid])).code,
       ).toBe(0);
       const tempDir = await cli(work.stateDir, [
-        "--json",
         "fs",
         "get",
         "plain/dir",
+        "--json",
       ]);
       expect(tempDir.code, tempDir.err).toBe(0);
       const dirDest = (JSON.parse(tempDir.out) as { destination: string })
@@ -849,14 +851,14 @@ describe(
               await cli(
                 memberState,
                 [
-                  "--json",
                   "swarm",
                   "connect",
                   hub.url,
-                  "--owner",
+                  "--owner-key",
                   init.owner,
                   "--alias",
                   "deep",
+                  "--json",
                 ],
                 { env: ownerEnv },
               )
@@ -870,25 +872,25 @@ describe(
               "swarm",
               "request",
               "list",
-              "--url",
+              "--hub-url",
               hub.url,
-              "--owner",
+              "--owner-key",
               init.owner,
             ],
             { env: strangerEnv },
           );
           expect(denied.code).toBe(1);
 
-          // hub-cli succeeded observation with initialized stateDir (--url + --owner routes directly through hub-cli.ts)
+          // hub-cli succeeded observation with initialized stateDir (--hub-url + --owner-key routes directly through hub-cli.ts)
           const directMembers = await cli(
             memberState,
             [
               "swarm",
               "member",
               "list",
-              "--url",
+              "--hub-url",
               hub.url,
-              "--owner",
+              "--owner-key",
               init.owner,
             ],
             { env: ownerEnv },
@@ -900,9 +902,9 @@ describe(
               "swarm",
               "request",
               "list",
-              "--url",
+              "--hub-url",
               hub.url,
-              "--owner",
+              "--owner-key",
               init.owner,
             ],
             { env: ownerEnv },
@@ -918,9 +920,9 @@ describe(
               "set",
               "--permissions",
               "read",
-              "--url",
+              "--hub-url",
               hub.url,
-              "--owner",
+              "--owner-key",
               init.owner,
               "--",
               extraKey,
@@ -934,9 +936,9 @@ describe(
               "swarm",
               "member",
               "rm",
-              "--url",
+              "--hub-url",
               hub.url,
-              "--owner",
+              "--owner-key",
               init.owner,
               "--",
               extraKey,
@@ -951,14 +953,14 @@ describe(
           const setDoc = await cli(
             memberState,
             [
-              "--json",
-              "--swarm",
-              "deep",
               "fs",
               "set",
               "docs/guide",
               "--source",
               docFile,
+              "--swarm",
+              "deep",
+              "--json",
             ],
             { env: ownerEnv },
           );
@@ -970,7 +972,7 @@ describe(
             (
               await cli(
                 memberState,
-                ["--json", "--swarm", "deep", "fs", "ls", "--recursive"],
+                ["fs", "ls", "--recursive", "--swarm", "deep", "--json"],
                 { env: ownerEnv },
               )
             ).code,
@@ -979,7 +981,7 @@ describe(
             (
               await cli(
                 memberState,
-                ["--swarm", "deep", "fs", "cat", "docs/guide"],
+                ["fs", "cat", "docs/guide", "--swarm", "deep"],
                 { env: ownerEnv },
               )
             ).code,
@@ -989,16 +991,16 @@ describe(
           await hubClose();
           hubClose = undefined;
 
-          // hub-cli HUB_UNAVAILABLE observation with initialized stateDir (direct --url + --owner)
+          // hub-cli HUB_UNAVAILABLE observation with initialized stateDir (direct --hub-url + --owner-key)
           const unavail = await cli(
             memberState,
             [
               "swarm",
               "member",
               "list",
-              "--url",
+              "--hub-url",
               hub.url,
-              "--owner",
+              "--owner-key",
               init.owner,
             ],
             { env: ownerEnv },
@@ -1037,7 +1039,7 @@ describe(
             (
               await cli(
                 memberState,
-                ["--json", "--swarm", "deep", "fs", "ls"],
+                ["fs", "ls", "--swarm", "deep", "--json"],
                 { env: ownerEnv },
               )
             ).code,
@@ -1047,14 +1049,14 @@ describe(
               await cli(
                 memberState,
                 [
-                  "--json",
-                  "--swarm",
-                  "deep",
                   "fs",
                   "ls",
                   "docs",
                   "--recursive",
                   "--all",
+                  "--swarm",
+                  "deep",
+                  "--json",
                 ],
                 { env: ownerEnv },
               )
@@ -1064,7 +1066,7 @@ describe(
             (
               await cli(
                 memberState,
-                ["--json", "--swarm", "deep", "fs", "ls", "missing/dir"],
+                ["fs", "ls", "missing/dir", "--swarm", "deep", "--json"],
                 { env: ownerEnv },
               )
             ).code,
@@ -1076,7 +1078,7 @@ describe(
               (
                 await cli(
                   memberState,
-                  ["--json", "--swarm", "deep", "fs", "stat", p],
+                  ["fs", "stat", p, "--swarm", "deep", "--json"],
                   { env: ownerEnv },
                 )
               ).code,
@@ -1087,7 +1089,7 @@ describe(
             (
               await cli(
                 memberState,
-                ["--json", "--swarm", "deep", "fs", "stat", "docs/missing"],
+                ["fs", "stat", "docs/missing", "--swarm", "deep", "--json"],
                 { env: ownerEnv },
               )
             ).code,
@@ -1097,8 +1099,6 @@ describe(
           const offCatSlice = await cli(
             memberState,
             [
-              "--swarm",
-              "deep",
               "fs",
               "cat",
               "docs/guide",
@@ -1106,6 +1106,8 @@ describe(
               "2",
               "--bytes",
               "5",
+              "--swarm",
+              "deep",
             ],
             { env: ownerEnv },
           );
@@ -1114,14 +1116,14 @@ describe(
             (
               await cli(
                 memberState,
-                ["--swarm", "deep", "fs", "cat", "docs/missing"],
+                ["fs", "cat", "docs/missing", "--swarm", "deep"],
                 { env: ownerEnv },
               )
             ).code,
           ).toBe(1);
           expect(
             (
-              await cli(memberState, ["--swarm", "deep", "fs", "cat", "docs"], {
+              await cli(memberState, ["fs", "cat", "docs", "--swarm", "deep"], {
                 env: ownerEnv,
               })
             ).code,
@@ -1130,7 +1132,7 @@ describe(
             (
               await cli(
                 memberState,
-                ["--swarm", "deep", "fs", "cat", `ipfs://${docCid}/guide.md`],
+                ["fs", "cat", `ipfs://${docCid}/guide.md`, "--swarm", "deep"],
                 { env: ownerEnv },
               )
             ).code,
@@ -1143,14 +1145,14 @@ describe(
               await cli(
                 memberState,
                 [
-                  "--json",
-                  "--swarm",
-                  "deep",
                   "fs",
                   "get",
                   "docs/guide",
                   "-o",
                   offDir,
+                  "--swarm",
+                  "deep",
+                  "--json",
                 ],
                 { env: ownerEnv },
               )
@@ -1162,14 +1164,14 @@ describe(
               await cli(
                 memberState,
                 [
-                  "--json",
-                  "--swarm",
-                  "deep",
                   "fs",
                   "get",
                   docCid,
                   "-o",
                   offCidDir,
+                  "--swarm",
+                  "deep",
+                  "--json",
                 ],
                 { env: ownerEnv },
               )
@@ -1179,7 +1181,7 @@ describe(
             (
               await cli(
                 memberState,
-                ["--json", "--swarm", "deep", "fs", "get", "docs/missing"],
+                ["fs", "get", "docs/missing", "--swarm", "deep", "--json"],
                 { env: ownerEnv },
               )
             ).code,
@@ -1210,9 +1212,9 @@ describe(
           const consoleCid = await consoleFixtureApp(harness.store);
           harness.service.state.setConfig("console.cid", consoleCid);
           const launched = await cli(harness.stateDir, [
-            "--json",
             "exec",
-            "--no-open",
+            "--no-browser",
+            "--json",
             "builtin://console",
           ]);
           expect(launched.code, launched.err).toBe(0);
@@ -1309,7 +1311,7 @@ describe(
                 "session",
                 "view",
                 "missing-s",
-                "--no-open",
+                "--no-browser",
               ])
             ).code,
           ).toBe(1);
@@ -1420,7 +1422,7 @@ describe(
             (
               await cli(
                 ownerState,
-                ["swarm", "member", "list", "--url", hub.url],
+                ["swarm", "member", "list", "--hub-url", hub.url],
                 { env: ownerEnv },
               )
             ).code,
@@ -1429,7 +1431,7 @@ describe(
             (
               await cli(
                 ownerState,
-                ["swarm", "member", "list", "--owner", init.owner],
+                ["swarm", "member", "list", "--owner-key", init.owner],
                 { env: ownerEnv },
               )
             ).code,
@@ -1439,14 +1441,14 @@ describe(
               await cli(
                 ownerState,
                 [
-                  "--swarm",
-                  "adm",
                   "swarm",
                   "member",
                   "list",
-                  "--url",
+                  "--swarm",
+                  "adm",
+                  "--hub-url",
                   hub.url,
-                  "--owner",
+                  "--owner-key",
                   init.owner,
                 ],
                 { env: ownerEnv },
@@ -1457,7 +1459,7 @@ describe(
             (
               await cli(
                 ownerState,
-                ["--swarm", "unknown-hub", "swarm", "member", "list"],
+                ["swarm", "member", "list", "--swarm", "unknown-hub"],
                 { env: ownerEnv },
               )
             ).code,
@@ -1476,14 +1478,14 @@ describe(
               await cli(
                 ownerState,
                 [
-                  "--json",
                   "swarm",
                   "connect",
                   hub.url,
-                  "--owner",
+                  "--owner-key",
                   init.owner,
                   "--alias",
                   "adm",
+                  "--json",
                 ],
                 { env: ownerEnv },
               )
@@ -1517,11 +1519,11 @@ describe(
               await cli(
                 ownerState,
                 [
-                  "--swarm",
-                  "adm",
                   "swarm",
                   "member",
                   "set",
+                  "--swarm",
+                  "adm",
                   "--permissions",
                   "bogus",
                   "--",
@@ -1536,11 +1538,10 @@ describe(
           const join1 = await cli(
             join(hRoot, "m1-state"),
             [
-              "--json",
               "swarm",
               "join",
               hub.url,
-              "--owner",
+              "--owner-key",
               init.owner,
               "--alias",
               "m1",
@@ -1548,6 +1549,7 @@ describe(
               "Member One",
               "--note",
               "please add me",
+              "--json",
             ],
             { env: memberEnv },
           );
@@ -1558,16 +1560,16 @@ describe(
           const join2 = await cli(
             join(hRoot, "m2-state"),
             [
-              "--json",
               "swarm",
               "join",
               hub.url,
-              "--owner",
+              "--owner-key",
               init.owner,
               "--alias",
               "m2",
               "--name",
               "Member Two",
+              "--json",
             ],
             { env: otherEnv },
           );
@@ -1578,7 +1580,7 @@ describe(
           // List pending requests (human mode hits note & no-note formatting)
           const reqListHuman = await cli(
             ownerState,
-            ["--swarm", "adm", "swarm", "request", "list"],
+            ["swarm", "request", "list", "--swarm", "adm"],
             { env: ownerEnv },
           );
           expect(reqListHuman.code, reqListHuman.err).toBe(0);
@@ -1589,7 +1591,7 @@ describe(
             (
               await cli(
                 ownerState,
-                ["--swarm", "adm", "swarm", "request", "approve", req1Id],
+                ["swarm", "request", "approve", req1Id, "--swarm", "adm"],
                 { env: ownerEnv },
               )
             ).code,
@@ -1598,7 +1600,7 @@ describe(
             (
               await cli(
                 ownerState,
-                ["--swarm", "adm", "swarm", "request", "reject", req2Id],
+                ["swarm", "request", "reject", req2Id, "--swarm", "adm"],
                 { env: ownerEnv },
               )
             ).code,
@@ -1608,11 +1610,11 @@ describe(
           const authUp = await cli(
             ownerState,
             [
-              "--swarm",
-              "adm",
               "swarm",
               "authority",
               "update",
+              "--swarm",
+              "adm",
               "--",
               init.hubPublicKey,
             ],
@@ -1625,19 +1627,20 @@ describe(
             (
               await cli(
                 ownerState,
-                ["--swarm", "local", "profile", "--name", "Nope"],
+                ["profile", "set", "--swarm", "local", "--name", "Nope"],
                 { env: ownerEnv },
               )
             ).code,
-          ).toBe(1);
+          ).toBe(2);
           expect(
             (
               await cli(
                 ownerState,
                 [
+                  "profile",
+                  "set",
                   "--swarm",
                   "https://example.invalid/v1/0000000000000000/0000000000000000",
-                  "profile",
                   "--name",
                   "Nope",
                 ],
@@ -1647,7 +1650,7 @@ describe(
           ).toBe(2);
           const profRead1 = await cli(
             ownerState,
-            ["--swarm", "adm", "profile"],
+            ["profile", "show", "--swarm", "adm"],
             { env: ownerEnv },
           );
           expect(profRead1.code, profRead1.err).toBe(0);
@@ -1656,9 +1659,10 @@ describe(
               await cli(
                 ownerState,
                 [
+                  "profile",
+                  "set",
                   "--swarm",
                   "adm",
-                  "profile",
                   "--name",
                   "Owner Name",
                   "--description",
@@ -1673,7 +1677,14 @@ describe(
             (
               await cli(
                 ownerState,
-                ["--swarm", "adm", "profile", "--description", "Updated Bio"],
+                [
+                  "profile",
+                  "set",
+                  "--swarm",
+                  "adm",
+                  "--description",
+                  "Updated Bio",
+                ],
                 { env: ownerEnv },
               )
             ).code,
@@ -1709,7 +1720,7 @@ describe(
               (
                 await cli(
                   ownerState,
-                  ["--swarm", "adm", "fs", "set", p, "--source", f],
+                  ["fs", "set", p, "--source", f, "--swarm", "adm"],
                   { env: ownerEnv },
                 )
               ).code,
@@ -1721,12 +1732,12 @@ describe(
               await cli(
                 ownerState,
                 [
-                  "--swarm",
-                  "adm",
                   "fs",
                   "set",
                   "files/bin.dat",
                   binCid.toString(),
+                  "--swarm",
+                  "adm",
                 ],
                 { env: ownerEnv },
               )
@@ -1736,7 +1747,7 @@ describe(
           // swarm status human output shows Template Path, Binding Path, Skill Path
           const statusHuman = await cli(
             ownerState,
-            ["--swarm", "adm", "swarm", "status"],
+            ["swarm", "status", "--swarm", "adm"],
             { env: ownerEnv },
           );
           expect(statusHuman.code, statusHuman.err).toBe(0);
@@ -1839,7 +1850,7 @@ describe(
           hubClose = undefined;
           const statusOffline = await cli(
             ownerState,
-            ["--swarm", "adm", "swarm", "status"],
+            ["swarm", "status", "--swarm", "adm"],
             { env: ownerEnv },
           );
           expect(statusOffline.code, statusOffline.err).toBe(0);
@@ -1908,9 +1919,9 @@ describe(
           ]);
           expect(dStatusHuman.code, dStatusHuman.err).toBe(0);
           const dStatusJson = await cli(harness.stateDir, [
-            "--json",
             "daemon",
             "status",
+            "--json",
           ]);
           expect(dStatusJson.code, dStatusJson.err).toBe(0);
 
@@ -2022,9 +2033,9 @@ describe(
 
           // Launch console session -> inspect, view, call with --args-file, call returning error (human + json), close, kill already-stopped
           const launched = await cli(harness.stateDir, [
-            "--json",
             "exec",
-            "--no-open",
+            "--no-browser",
+            "--json",
             "builtin://console",
           ]);
           expect(launched.code, launched.err).toBe(0);
@@ -2043,7 +2054,7 @@ describe(
             "session",
             "view",
             sid,
-            "--no-open",
+            "--no-browser",
           ]);
           expect(viewHuman.code, viewHuman.err).toBe(0);
 
@@ -2068,11 +2079,11 @@ describe(
           ]);
           expect(callErrHuman.code).toBe(1);
           const callErrJson = await cli(harness.stateDir, [
-            "--json",
             "session",
             "call",
             sid,
             "nonexistent_tool_xyz",
+            "--json",
           ]);
           expect(callErrJson.code).toBe(1);
 
@@ -2203,7 +2214,7 @@ describe(
               sRich.sessionId,
               "--view-uri",
               "ui://fake/named",
-              "--no-open",
+              "--no-browser",
             ]);
             expect(viewWithUri.code, viewWithUri.err).toBe(0);
 
@@ -2216,11 +2227,11 @@ describe(
             ]);
             expect(callErrImgHuman.code).toBe(1);
             const callErrImgJson = await cli(harness.stateDir, [
-              "--json",
               "session",
               "call",
               sRich.sessionId,
               "err_img_tool",
+              "--json",
             ]);
             expect(callErrImgJson.code).toBe(1);
             const callEmptyErr = await cli(harness.stateDir, [
@@ -2305,7 +2316,7 @@ describe(
               "session",
               "view",
               sNoWeb.sessionId,
-              "--no-open",
+              "--no-browser",
             ]);
             expect(viewNoWeb.code, viewNoWeb.err).toBe(0);
             expect(viewNoWeb.out).toContain("has no web view");
@@ -2331,7 +2342,7 @@ describe(
             // Exec detached human output (L3782)
             const execDetach = await cli(harness.stateDir, [
               "exec",
-              "--no-open",
+              "--no-browser",
               "builtin://console",
             ]);
             expect(execDetach.code, execDetach.err).toBe(0);
@@ -2388,15 +2399,15 @@ describe(
             const execFailHuman = await cli(harness.stateDir, [
               "exec",
               "--wait",
-              "--no-open",
+              "--no-browser",
               failAppCid,
             ]);
             expect(execFailHuman.code).not.toBe(0);
             const execFailJson = await cli(harness.stateDir, [
-              "--json",
               "exec",
               "--wait",
-              "--no-open",
+              "--no-browser",
+              "--json",
               failAppCid,
             ]);
             expect(execFailJson.code).not.toBe(0);
@@ -2411,20 +2422,20 @@ describe(
             const openFailHuman = await cli(harness.stateDir, [
               "open",
               "--wait",
-              "--no-open",
+              "--no-browser",
               "--app",
               failOpenAppCid,
               openNote.root,
             ]);
             expect(openFailHuman.code).not.toBe(0);
             const openFailJson = await cli(harness.stateDir, [
-              "--json",
               "open",
               "--wait",
-              "--no-open",
+              "--no-browser",
               "--app",
               failOpenAppCid,
               openNote.root,
+              "--json",
             ]);
             expect(openFailJson.code).not.toBe(0);
 
@@ -2931,7 +2942,7 @@ describe(
             expect(hubStApi.status).toBe(200);
             const syncHubHuman = await cli(
               ownerState,
-              ["--swarm", "swp", "swarm", "sync"],
+              ["swarm", "sync", "--swarm", "swp"],
               { env: ownerEnv },
             );
             expect(syncHubHuman.code, syncHubHuman.err).toBe(0);
@@ -3068,12 +3079,12 @@ describe(
                 await cli(
                   ownerState,
                   [
-                    "--swarm",
-                    "local",
                     "fs",
                     "stat",
                     "--refresh",
                     "docs/fs-rep",
+                    "--swarm",
+                    "local",
                   ],
                   { env: ownerEnv },
                 )
@@ -3083,14 +3094,14 @@ describe(
               (
                 await cli(
                   ownerState,
-                  ["--swarm", "local", "fs", "search", "fs-rep"],
+                  ["fs", "search", "fs-rep", "--swarm", "local"],
                   { env: ownerEnv },
                 )
               ).code,
             ).toBe(0);
             expect(
               (
-                await cli(ownerState, ["--swarm", "local", "binding", "list"], {
+                await cli(ownerState, ["binding", "list", "--swarm", "local"], {
                   env: ownerEnv,
                 })
               ).code,
@@ -3099,7 +3110,7 @@ describe(
               (
                 await cli(
                   ownerState,
-                  ["--swarm", "local", "open", "--no-open", "/no-such-path"],
+                  ["open", "--no-browser", "/no-such-path", "--swarm", "local"],
                   { env: ownerEnv },
                 )
               ).code,
@@ -3296,26 +3307,26 @@ describe(
             await cli(
               ownerState,
               [
-                "--swarm",
-                "swp",
                 "fs",
                 "set",
                 "files/zero.txt",
                 "--source",
                 emptyLocal,
+                "--swarm",
+                "swp",
               ],
               { env: ownerEnv },
             );
             const catZero = await cli(
               ownerState,
-              ["--swarm", "swp", "fs", "cat", "--refresh", "files/zero.txt"],
+              ["fs", "cat", "--refresh", "files/zero.txt", "--swarm", "swp"],
               { env: ownerEnv },
             );
             expect(catZero.code, catZero.err).toBe(0);
 
             const statHubHuman = await cli(
               ownerState,
-              ["--swarm", "swp", "fs", "stat", "--refresh", "files/zero.txt"],
+              ["fs", "stat", "--refresh", "files/zero.txt", "--swarm", "swp"],
               { env: ownerEnv },
             );
             expect(statHubHuman.code, statHubHuman.err).toBe(0);
@@ -3323,14 +3334,14 @@ describe(
             const getHubRefresh = await cli(
               ownerState,
               [
-                "--swarm",
-                "swp",
                 "fs",
                 "get",
                 "--refresh",
                 "files/zero.txt",
                 "-o",
                 join(hRoot, "zero-out.txt"),
+                "--swarm",
+                "swp",
               ],
               { env: ownerEnv },
             );
@@ -3350,19 +3361,19 @@ describe(
             await cli(
               ownerState,
               [
-                "--swarm",
-                "swp",
                 "fs",
                 "set",
                 ".ipab/meta",
                 "--source",
                 emptyMetaFile,
+                "--swarm",
+                "swp",
               ],
               { env: ownerEnv },
             );
             const stPartialMeta = await cli(
               ownerState,
-              ["--swarm", "swp", "swarm", "status"],
+              ["swarm", "status", "--swarm", "swp"],
               { env: ownerEnv },
             );
             expect(stPartialMeta.code, stPartialMeta.err).toBe(0);
@@ -3415,7 +3426,7 @@ describe(
             // template list + template inspect human output (cli.ts L1718-1747)
             const tplLsJson = await cli(
               ownerState,
-              ["--json", "template", "list"],
+              ["template", "list", "--json"],
               { env: ownerEnv },
             );
             if (tplLsJson.code === 0) {
@@ -3439,13 +3450,13 @@ describe(
             // swarm status on local swarm (human) & fs get on Hub without -o (default temp export)
             const localStatusHuman = await cli(
               ownerState,
-              ["--swarm", "local", "swarm", "status"],
+              ["swarm", "status", "--swarm", "local"],
               { env: ownerEnv },
             );
             expect(localStatusHuman.code, localStatusHuman.err).toBe(0);
             const hubGetTemp = await cli(
               ownerState,
-              ["--swarm", "swp", "fs", "get", "--refresh", "files/zero.txt"],
+              ["fs", "get", "--refresh", "files/zero.txt", "--swarm", "swp"],
               { env: ownerEnv },
             );
             expect(hubGetTemp.code, hubGetTemp.err).toBe(0);
@@ -3483,11 +3494,11 @@ describe(
             await cli(
               ownerState,
               [
-                "--swarm",
-                "swp",
                 "swarm",
                 "member",
                 "set",
+                "--swarm",
+                "swp",
                 "--permissions",
                 "read",
                 "--",
@@ -3538,7 +3549,7 @@ describe(
                   "swarm",
                   "connect",
                   hub.url,
-                  "--owner",
+                  "--owner-key",
                   init.owner,
                   "--alias",
                   "ro-h",
@@ -3547,7 +3558,14 @@ describe(
               );
               const profNoName = await cli(
                 join(hRoot, "ro-daemon-state"),
-                ["--swarm", "ro-h", "profile", "--description", "Bio only"],
+                [
+                  "profile",
+                  "set",
+                  "--swarm",
+                  "ro-h",
+                  "--description",
+                  "Bio only",
+                ],
                 { env: roEnv },
               );
               expect(profNoName.code).toBe(2);
@@ -3566,7 +3584,7 @@ describe(
             });
             const syncNoPrev = await cli(
               ownerState,
-              ["--swarm", "swp-no-prev", "swarm", "sync"],
+              ["swarm", "sync", "--swarm", "swp-no-prev"],
               { env: ownerEnv },
             );
             expect(syncNoPrev.code, syncNoPrev.err).toBe(0);
@@ -3652,7 +3670,7 @@ describe(
             });
             await cli(
               ownerState,
-              ["skill", "show", "--refresh", "builtin://schema/node-app.v1"],
+              ["skill", "resolve", "--refresh", "builtin://schema/node-app.v1"],
               { env: ownerEnv },
             );
             await cli(ownerState, ["binding", "list"], { env: ownerEnv });

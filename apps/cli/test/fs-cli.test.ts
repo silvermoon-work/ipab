@@ -344,12 +344,12 @@ describe("ipab fs CLI contract", { tags: ["unit"] }, () => {
     // Valid parsing smoke check
     expect(
       parse([
-        "--json",
-        "--swarm",
-        "local",
         "fs",
         "ls",
         "docs/",
+        "--swarm",
+        "local",
+        "--json",
         "--all",
         "--recursive",
       ]),
@@ -445,7 +445,7 @@ describe("ipab fs CLI contract", { tags: ["unit"] }, () => {
       expect(recLs.out).toContain("docs/readme\t");
       expect(recLs.out).toContain("apps/demo/.bundle.yaml\t");
 
-      const jsonLs = await cli(work.stateDir, ["--json", "fs", "ls", "docs"], {
+      const jsonLs = await cli(work.stateDir, ["fs", "ls", "docs", "--json"], {
         env: work.env,
       });
       expect(jsonLs.code, jsonLs.err).toBe(0);
@@ -481,7 +481,7 @@ describe("ipab fs CLI contract", { tags: ["unit"] }, () => {
 
       const statFileJson = await cli(
         work.stateDir,
-        ["--json", "fs", "stat", "docs/readme"],
+        ["fs", "stat", "docs/readme", "--json"],
         { env: work.env },
       );
       expect(statFileJson.code, statFileJson.err).toBe(0);
@@ -643,7 +643,7 @@ describe("ipab fs CLI contract", { tags: ["unit"] }, () => {
       // 3. --json --replace
       const set3 = await cli(
         work.stateDir,
-        ["--json", "fs", "set", "docs/a", cidB, "--replace"],
+        ["fs", "set", "docs/a", cidB, "--replace", "--json"],
         { env: work.env },
       );
       expect(set3.code, set3.err).toBe(0);
@@ -673,7 +673,7 @@ describe("ipab fs CLI contract", { tags: ["unit"] }, () => {
       ).toBe(0);
       const rmJson = await cli(
         work.stateDir,
-        ["--json", "fs", "rm", "docs/a"],
+        ["fs", "rm", "docs/a", "--json"],
         { env: work.env },
       );
       expect(rmJson.code, rmJson.err).toBe(0);

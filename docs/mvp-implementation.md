@@ -150,7 +150,7 @@ the shared swarm display name. A configuration URL can be registered before
 requesting membership or receiving approval:
 
 ```sh
-ipab swarm connect HUB_URL --owner OWNER_PUBKEY --alias work
+ipab swarm connect HUB_URL --owner-key OWNER_PUBKEY --alias work
 ipab swarm list
 ipab swarm use work
 ipab swarm rm work
@@ -251,19 +251,20 @@ Only the Owner can update the organization display name and description using
 Owner authorization and Config content-CID CAS:
 
 ```sh
-ipab --swarm work swarm update --name "Team" --description "Shared workspace"
+ipab swarm update --name "Team" --description "Shared workspace" --swarm work
 ipab swarm update --description ""
-ipab --json --swarm work swarm status
+ipab swarm status --swarm work --json
 ```
 
-Existing Swarm operations select only through global `--swarm URL_OR_ALIAS` or
-the saved default; removed target positionals return a replacement hint. At
-least one of `--name` and `--description` is required; an empty string clears
-that field. Unspecified fields and the current Names mapping are preserved. A
-shared name change does not alter local aliases or registry selection.
+Existing Swarm operations select only through command-scoped
+`--swarm URL_OR_ALIAS` or the saved default; removed target positionals return a
+replacement hint. At least one of `--name` and `--description` is required; an
+empty string clears that field. Unspecified fields and the current Names mapping
+are preserved. A shared name change does not alter local aliases or registry
+selection.
 
 Personal data instead uses account-wide
-`ipab profile --name NAME --description TEXT`. Updates preserve unspecified
+`ipab profile set --name NAME --description TEXT`. Updates preserve unspecified
 fields and each Swarm's network addresses, save locally by public key, then
 synchronize registered memberships; partial failures exit nonzero and can be
 retried by the same update or normal activation. New memberships reuse this
@@ -300,25 +301,25 @@ query must be 1..256 characters without control characters.
 
 ```sh
 ipab fs search hello
-ipab fs search hello --all
+ipab fs search hello --all-swarms
 ipab fs search hello --refresh --swarm work
 ipab fs search hello --json
 ```
 
 By default it searches only the effective current Swarm (`--swarm`, then the
 saved `swarm.default`). Missing selection is an error with selection guidance;
-it never silently expands the scope. `--all` explicitly searches every local
-registration and conflicts with both `--swarm` and `--current`. `--current`
-remains an explicit spelling of the default scope and conflicts with `--swarm`.
-Valid caches are searched entirely locally; only absent/expired headers refresh
-unless `--refresh` is requested. Refresh verifies the public configuration,
-membership and HEAD without fetching member Profiles or activating Kubo. The
-private content source is authorized and activated only if a State block is
-missing or Name pin synchronization needs missing content. Non-missing content
-errors propagate without activating or retrying through that source. Zero
-matches is success (exit 0) and does not refresh valid caches. Any unavailable
-swarm fails the entire search (exit 1), rather than outputting an incomplete
-success. Invalid queries/options exit 2.
+it never silently expands the scope. `--all-swarms` explicitly searches every
+local registration and conflicts with both `--swarm` and `--current`.
+`--current` remains an explicit spelling of the default scope and conflicts with
+`--swarm`. Valid caches are searched entirely locally; only absent/expired
+headers refresh unless `--refresh` is requested. Refresh verifies the public
+configuration, membership and HEAD without fetching member Profiles or
+activating Kubo. The private content source is authorized and activated only if
+a State block is missing or Name pin synchronization needs missing content.
+Non-missing content errors propagate without activating or retrying through that
+source. Zero matches is success (exit 0) and does not refresh valid caches. Any
+unavailable swarm fails the entire search (exit 1), rather than outputting an
+incomplete success. Invalid queries/options exit 2.
 
 Text output uses `ipab://ALIAS/ENCODED_PATH` when a local alias is available,
 falling back to the full configuration-URL URI. Aliases are local and

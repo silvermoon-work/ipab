@@ -5645,7 +5645,7 @@ export class DaemonService {
           }
           if (!association) {
             throw new HostError(
-              `No Skill associated with Schema ${schemaCid} in Swarm ${targetSwarm}. Associate one with: ipab skills set SKILL --type ${schemaCid}`,
+              `No Skill associated with Schema ${schemaCid} in Swarm ${targetSwarm}. Associate one with: ipab skill set SKILL --schema ${schemaCid}`,
               1,
               "SKILL_NOT_FOUND",
               "state",

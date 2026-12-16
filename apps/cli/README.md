@@ -8,11 +8,12 @@ Node >=22.20.0 is required.
 
 ## Command Architecture (15 Top-Level Entrypoints)
 
-All command groups use singular nouns and all removal actions use `rm`. Global
-options (`--swarm`, `--json`, `--state-dir`, `--store-gateway`, `-h/--help`,
-`--version`) may appear before or after the command (except `exec`, where IPAB
-option parsing stops at `APP` so all subsequent arguments pass through
-verbatim):
+All command groups use singular nouns and all removal actions use `rm`.
+Top-level options are `-h/--help`, `--version`, and `--state-dir PATH`
+(`--state-dir` is also accepted after subcommands, before `APP` for `exec`).
+Command-scoped options `--swarm URL_OR_ALIAS` and `--json` are placed after the
+subcommand (and before `APP` for `exec`, where IPAB option parsing stops at
+`APP` so all subsequent arguments pass through verbatim):
 
 - **Layer 1 — Shared Filesystem (`fs`)**:
   `fs ls|stat|cat|get|search|set|publish|rm`
@@ -29,12 +30,12 @@ verbatim):
     session output mounts, Artifact history, and Swarm caches); run
     `ipab store gc` to reclaim unreferenced blocks.
 - **Layer 2 — Processes & Sessions (`open`, `exec`, `session`, `mcp`)**:
-  - `ipab open CONTENT [--app APP] [--new] [--wait] [--open | --no-open] [--log] [--raw]`
-  - `ipab exec [--wait] [--open | --no-open] [--log] APP [APP_ARGS...]`
-  - `ipab session list [--all] | show | view | call | close | kill | rm` unifies
-    live sessions and archived run history under the 8-state SessionStatus v2
-    model (`starting`, `active`, `detached`, `disconnected`, `closing`,
-    `finished`, `interrupted`, `crashed`).
+  - `ipab open CONTENT [--app APP] [--new] [--wait] [--browser | --no-browser] [--log] [--raw]`
+  - `ipab exec [--wait] [--browser | --no-browser] [--log] APP [APP_ARGS...]`
+  - `ipab session list [--all] | show | note get|set|clear|history | view | call | close | kill | rm`
+    unifies live sessions and archived run history under the 8-state
+    SessionStatus v2 model (`starting`, `active`, `detached`, `disconnected`,
+    `closing`, `finished`, `interrupted`, `crashed`).
   - `ipab exec` and `ipab open` outputs are automatically mounted under
     `ipab://local/runs/<YYYY-MM-DD>/<runId>/output`.
     `ipab session rm --delete-output` unmounts matching outputs with overwrite
@@ -50,16 +51,18 @@ verbatim):
   - Self-hosted Hub Swarm (`@ipab/hub` / `ipab-hub` on the server) supports
     zero-Kubo cross-device collaboration; Owner administration lives under
     `ipab swarm member|request|authority` (accepting `--swarm <alias>` or direct
-    `--url URL --owner PUBKEY`).
+    `--hub-url URL --owner-key PUBKEY`).
 - **Layer 4 — Bindings, Templates, Skills, Bundles & Host**:
   - `binding list|resolve|set|rm` (Schema-to-App bindings, supporting
     `builtin://schema/<name>` and `builtin://<app>`)
-  - `template list|show|set|rm|render`
-  - `skill list|show|set|rm [NAME] [--type SCHEMA]...|sync [NAMES...] [--agent AGENT]... [--replace] [--dry-run] [--yes]`
+  - `template list|show|publish|rm|render`
+  - `skill list|resolve|set|rm [NAME] [--schema SCHEMA]...|sync [NAMES...] [--agent AGENT]... [--replace] [--dry-run] [--yes]`
   - `bundle build|assemble|inspect|import`
   - `store usage|gc`
-  - `profile [--name NAME] [--description TEXT]` (account-wide by default; pass
-    `--swarm <hub>` for a Hub Swarm member profile)
+  - `profile show [--swarm SWARM]` /
+    `profile set [--name NAME] [--description TEXT] [--swarm SWARM]`
+    (account-wide by default; pass `--swarm <hub>` for a Hub Swarm member
+    profile)
   - `config get|set|reset`
   - `doctor [--fix [--yes]]`
   - `daemon start|stop|restart|run|status` (bare `ipab daemon` prints help;

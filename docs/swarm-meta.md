@@ -183,14 +183,15 @@ succeeds only after normal complete content retention/provision. Existing
 journals without the v6 marker retain their original allocation order, saved
 CAR/root and exact State type. No Worker API expansion is needed.
 
-`template render TEMPLATE NAME [DIR]` requires an explicit template; `node`
-resolves the selected Swarm's Meta and `${templatePath}/node` from one verified
-HEAD. Selection, HEAD TTL, forced refresh, missing-Name refresh and lazy
-retrieval follow the ordinary Swarm rules. Explicit local Bundle directories,
-self-contained CARs and available exact CIDs remain usable without a selected
-Swarm. Explicit IPAB URIs use the existing resolver, including their explicit
-Swarm priority. Packaged template CARs and the IPAB Skill CAR are initialization
-seeds only. Explicit cached `fs get CID` remains available offline.
+`template render TEMPLATE NAME [-o|--output DIR]` requires an explicit template;
+`node` resolves the selected Swarm's Meta and `${templatePath}/node` from one
+verified HEAD. Selection, HEAD TTL, forced refresh, missing-Name refresh and
+lazy retrieval follow the ordinary Swarm rules. Explicit local Bundle
+directories, self-contained CARs and available exact CIDs remain usable without
+a selected Swarm. Explicit IPAB URIs use the existing resolver, including their
+explicit Swarm priority. Packaged template CARs and the IPAB Skill CAR are
+initialization seeds only. Explicit cached `fs get CID` remains available
+offline.
 
 ## Skills
 
@@ -221,17 +222,17 @@ first sync and should migrate manually (clear the old install directory or pass
 
 `skill list` shows both Global Skills (with local installation status) and Type
 Skills (`TYPE CID`, `SKILL NAME`, `SKILL CID`), and adds `typeSkills` and
-`description` to `--json`. `skill show SCHEMA_OR_CONTENT` resolves an exact
+`description` to `--json`. `skill resolve SCHEMA_OR_CONTENT` resolves an exact
 schema CID, content Bundle CID (unwrapping Artifacts), Swarm URI (URI Swarm
 takes precedence over `--swarm` and default Swarm), or local `.car`/Bundle
 directory, returning the associated Skill's identity, CID and description (or
 exiting with code `1` / `SKILL_NOT_FOUND` when unassociated).
-`skill set SKILL [--global] [--type SCHEMA]... [--replace]` and
-`skill rm [NAME] [--type SCHEMA]...` commit all requested targets atomically in
-a single HEAD CAS; `skill set` writes direct Skill Bundle CIDs, returns exit
+`skill set SKILL [--global] [--schema SCHEMA]... [--replace]` and
+`skill rm [NAME] [--schema SCHEMA]...` commit all requested targets atomically
+in a single HEAD CAS; `skill set` writes direct Skill Bundle CIDs, returns exit
 code `3` (`EDIT_CONFLICT`) on occupied conflicting targets without `--replace`,
-and is idempotent when all targets already match. `skill show`, `skill set`, and
-`skill rm` do not invoke `skills@1.9.1` or its Node >=22.20.0 gate.
+and is idempotent when all targets already match. `skill resolve`, `skill set`,
+and `skill rm` do not invoke `skills@1.9.1` or its Node >=22.20.0 gate.
 
 `skill sync [NAMES...]` scans `${skillPath}/global/*` only using one selected
 Swarm and one verified Meta/Names snapshot. Sync selectors accept short install
@@ -287,23 +288,23 @@ rather than inventing an unavailable public npm version.
 ```sh
 ipab template list --swarm work
 ipab template show team/node --refresh --swarm work --json
-ipab template set team/node ./template.car --swarm work
-ipab template set team/node TEMPLATE_CID --expect OLD_TARGET_CID --swarm work
+ipab template publish team/node ./template.car --swarm work
+ipab template publish team/node TEMPLATE_CID --expect OLD_TARGET_CID --swarm work
 ipab template rm team/node --expect OLD_TARGET_CID --swarm work
 ```
 
 Bare `template` shows help. These commands select exactly one Swarm: a single
-`--swarm` (before or after the command), otherwise the saved default; missing
-selection is an error. Repeated `--swarm`, multiple Names and cross-Swarm
-fallback are not supported. `list`/`show` accept `--refresh`/`--no-refresh`,
-using normal verified HEAD caching, missing-Name refresh and lazy content
-retrieval. Meta and template Names come from the same verified snapshot; there
-is no hardcoded prefix or builtin fallback.
+`--swarm` after the subcommand, otherwise the saved default; missing selection
+is an error. Repeated `--swarm`, multiple Names and cross-Swarm fallback are not
+supported. `list`/`show` accept `--refresh`/`--no-refresh`, using normal
+verified HEAD caching, missing-Name refresh and lazy content retrieval. Meta and
+template Names come from the same verified snapshot; there is no hardcoded
+prefix or builtin fallback.
 
 `NAME` is relative to Meta's actual `templatePath`; nested Names are allowed,
 subject to the normal safe Name rules and the complete 256-character path limit.
-`set` accepts an exact Template Bundle CID, a self-contained single-root CAR or
-a directory with an explicit `.bundle.yaml`. It validates the exact template
+`publish` accepts an exact Template Bundle CID, a self-contained single-root CAR
+or a directory with an explicit `.bundle.yaml`. It validates the exact template
 type and parameter declaration semantics, never accepts a URI, and never runs
 builds, hooks or dependency installation. Like ordinary template publication, it
 creates an Artifact wrapper, not a direct template link. Replacing an occupied
@@ -341,7 +342,7 @@ CID and IPAB URI inputs, `--description`, repeatable `--param` and
 `--refresh`/`--no-refresh` flags. Local/CAR/available exact-CID rendering needs
 no selected Swarm.
 
-`show` and `set` return a single item with `selector`, full `name`, stable
+`show` and `publish` return a single item with `selector`, full `name`, stable
 `reference`, `swarm`, `metaCid`, `templatePath`, `targetCid`, `templateCid`,
 `typeCid`, `title`, `description`, `definition` and `parameters`. Remove JSON is
 `{ "removed": { ... } }` with the removed Name's location and target

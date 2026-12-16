@@ -2,8 +2,12 @@ import { lstat, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import * as dagCbor from "@ipld/dag-cbor";
+import * as dagPb from "@ipld/dag-pb";
 import { CID } from "multiformats/cid";
 import { requireAccountOnlyMany } from "@ipab/bundle/pointer/protected-files";
+import { valueCid } from "@ipab/bundle/pointer/scope";
+import { IpfsStore } from "@ipab/ipfs-store";
 import { nodeError } from "./authoring.js";
 import { accountIdentity, protectedPath, secureNew } from "./identity.js";
 import {
@@ -18,7 +22,13 @@ import {
   type ConfigValue,
 } from "./config.js";
 import { listHubSwarms } from "./hub-store.js";
-import { swarmAlias } from "./state.js";
+import { State, swarmAlias } from "./state.js";
+import {
+  LOCAL_SWARM_HOLD_OWNER,
+  collectLocalSwarmRetentionRoots,
+  localSwarmHoldOwner,
+} from "./swarm.js";
+import { applyUnixfsMutations } from "./unixfs-tree.js";
 import {
   prepareStateStorage,
   verifyStateLocation,
@@ -194,9 +204,24 @@ async function stateSnapshot(file: string, signal?: AbortSignal) {
         !tables.some((row) => row.name === "swarms")
       )
         throw new Error("Invalid state schema.");
+      const hasLocalSwarm = tables.some((row) => row.name === "local_swarm");
+      const localSwarmRow = hasLocalSwarm
+        ? db
+            .prepare("SELECT head_cid, value_cid FROM local_swarm WHERE id = 1")
+            .get()
+        : undefined;
       return {
         config: db.prepare("SELECT key,value FROM config").all(),
         swarms: db.prepare("SELECT cid,alias FROM swarms").all(),
+        localSwarm:
+          localSwarmRow &&
+          typeof localSwarmRow.head_cid === "string" &&
+          typeof localSwarmRow.value_cid === "string"
+            ? {
+                headCid: localSwarmRow.head_cid,
+                valueCid: localSwarmRow.value_cid,
+              }
+            : undefined,
       };
     } finally {
       try {
@@ -212,6 +237,393 @@ async function stateSnapshot(file: string, signal?: AbortSignal) {
     "STATE_SNAPSHOT_BUSY",
   );
 }
+const V7_ROOT_META_NAMES = new Set([
+  ".bundle.yaml",
+  ".bundle-type.yaml",
+  "entry.json",
+]);
+
+function extractDagCborCids(value: unknown, out: CID[]): void {
+  const cid = CID.asCID(value);
+  if (cid) {
+    out.push(cid);
+    return;
+  }
+  if (Array.isArray(value)) {
+    for (const item of value) extractDagCborCids(item, out);
+    return;
+  }
+  if (value && typeof value === "object") {
+    for (const child of Object.values(value)) extractDagCborCids(child, out);
+  }
+}
+
+async function readLocalBlockBytes(
+  blocksDir: string,
+  cidStr: string,
+  signal?: AbortSignal,
+): Promise<Uint8Array | undefined> {
+  try {
+    const canonical = CID.parse(cidStr).toV1().toString();
+    return await readFile(join(blocksDir, canonical), { signal });
+  } catch (cause) {
+    if (nodeError(cause, "ENOENT")) return undefined;
+    throw cause;
+  }
+}
+
+async function isLocalClosureComplete(
+  blocksDir: string,
+  rootCid: string,
+  signal?: AbortSignal,
+  cache = new Map<string, boolean>(),
+): Promise<boolean> {
+  let root: string;
+  try {
+    root = CID.parse(rootCid).toV1().toString();
+  } catch {
+    return false;
+  }
+  const cached = cache.get(root);
+  if (cached !== undefined) return cached;
+  const stack: string[] = [root];
+  const visited = new Set<string>();
+  while (stack.length > 0) {
+    signal?.throwIfAborted();
+    const current = stack.pop()!;
+    if (visited.has(current)) continue;
+    visited.add(current);
+    const currentCached = cache.get(current);
+    if (currentCached === false) {
+      cache.set(root, false);
+      return false;
+    }
+    if (currentCached === true) continue;
+    const bytes = await readLocalBlockBytes(blocksDir, current, signal);
+    if (!bytes) {
+      cache.set(current, false);
+      cache.set(root, false);
+      return false;
+    }
+    const parsed = CID.parse(current);
+    if (parsed.code === dagPb.code) {
+      try {
+        const node = dagPb.decode(bytes);
+        for (const link of node.Links) {
+          stack.push(link.Hash.toV1().toString());
+        }
+      } catch {
+        cache.set(current, false);
+        cache.set(root, false);
+        return false;
+      }
+    } else if (parsed.code === dagCbor.code) {
+      try {
+        const decoded: unknown = dagCbor.decode(bytes);
+        const children: CID[] = [];
+        extractDagCborCids(decoded, children);
+        for (const child of children) {
+          stack.push(child.toV1().toString());
+        }
+      } catch {
+        cache.set(current, false);
+        cache.set(root, false);
+        return false;
+      }
+    }
+  }
+  cache.set(root, true);
+  return true;
+}
+
+interface LocalSwarmDagInspection {
+  rootMissing: boolean;
+  rootMetadataBroken: boolean;
+  brokenPaths: string[];
+}
+
+async function inspectLocalSwarmDag(
+  blocksDir: string,
+  headCid: string,
+  signal?: AbortSignal,
+  cache = new Map<string, boolean>(),
+): Promise<LocalSwarmDagInspection> {
+  const headBytes = await readLocalBlockBytes(blocksDir, headCid, signal);
+  if (!headBytes) {
+    return { rootMissing: true, rootMetadataBroken: false, brokenPaths: [] };
+  }
+  let headNode: ReturnType<typeof dagPb.decode>;
+  try {
+    headNode = dagPb.decode(headBytes);
+  } catch {
+    return { rootMissing: false, rootMetadataBroken: true, brokenPaths: [] };
+  }
+  const brokenPaths: string[] = [];
+  let rootMetadataBroken = false;
+
+  const inspectDirectoryEntry = async (
+    path: string,
+    targetCid: string,
+  ): Promise<void> => {
+    signal?.throwIfAborted();
+    if (await isLocalClosureComplete(blocksDir, targetCid, signal, cache)) {
+      return;
+    }
+    const bytes = await readLocalBlockBytes(blocksDir, targetCid, signal);
+    if (!bytes) {
+      brokenPaths.push(path);
+      return;
+    }
+    const parsed = CID.parse(targetCid);
+    if (parsed.code !== dagPb.code) {
+      brokenPaths.push(path);
+      return;
+    }
+    let node: ReturnType<typeof dagPb.decode>;
+    try {
+      node = dagPb.decode(bytes);
+    } catch {
+      brokenPaths.push(path);
+      return;
+    }
+    // Only recurse into plain UnixFS directories (not bundles or chunked files).
+    const namedLinks = node.Links.filter((l) => Boolean(l.Name));
+    const isBundle = namedLinks.some((l) => l.Name === ".bundle.yaml");
+    if (namedLinks.length === 0 || isBundle) {
+      brokenPaths.push(path);
+      return;
+    }
+    const before = brokenPaths.length;
+    for (const link of namedLinks) {
+      await inspectDirectoryEntry(
+        `${path}/${link.Name}`,
+        link.Hash.toV1().toString(),
+      );
+    }
+    if (brokenPaths.length === before) {
+      brokenPaths.push(path);
+    }
+  };
+
+  for (const link of headNode.Links) {
+    if (!link.Name) continue;
+    const childCid = link.Hash.toV1().toString();
+    if (V7_ROOT_META_NAMES.has(link.Name)) {
+      if (!(await isLocalClosureComplete(blocksDir, childCid, signal, cache))) {
+        rootMetadataBroken = true;
+      }
+      continue;
+    }
+    await inspectDirectoryEntry(link.Name, childCid);
+  }
+  return { rootMissing: false, rootMetadataBroken, brokenPaths };
+}
+
+interface LocalSwarmRetentionInspection {
+  missingHeadProtection: boolean;
+  hasScopedStuckIntents: boolean;
+  hasLegacyBrokenState: boolean;
+}
+
+async function inspectLocalSwarmRetention(
+  dataDir: string,
+  stateDir: string,
+  headCid: string,
+  signal?: AbortSignal,
+  cache = new Map<string, boolean>(),
+): Promise<LocalSwarmRetentionInspection> {
+  const retentionFile = join(dataDir, "retention", "retention.sqlite");
+  if (!(await present(retentionFile))) {
+    return {
+      missingHeadProtection: true,
+      hasScopedStuckIntents: false,
+      hasLegacyBrokenState: false,
+    };
+  }
+  const canonicalHead = CID.parse(headCid).toV1().toString();
+  const scopedOwner = localSwarmHoldOwner(stateDir);
+  const blocksDir = join(dataDir, "blocks");
+  const directory = await mkdtemp(join(tmpdir(), "ipab-doctor-retention-"));
+  let db: DatabaseSync | undefined;
+  try {
+    await secureNew(directory, true);
+    const copy = join(directory, "retention.sqlite");
+    await writeFile(copy, await readFile(retentionFile, { signal }), {
+      mode: 0o600,
+    });
+    if (await present(`${retentionFile}-wal`)) {
+      await writeFile(
+        `${copy}-wal`,
+        await readFile(`${retentionFile}-wal`, { signal }),
+        { mode: 0o600 },
+      );
+    }
+    db = new DatabaseSync(copy);
+    const readOwnerRoots = (owner: string): string[] => {
+      const row = db!
+        .prepare("SELECT roots FROM owners WHERE id = ?")
+        .get(owner);
+      if (!row || typeof row.roots !== "string") return [];
+      const parsed: unknown = JSON.parse(row.roots);
+      return Array.isArray(parsed)
+        ? parsed.filter((v): v is string => typeof v === "string")
+        : [];
+    };
+    const readOwnerIntents = (owner: string): string[] =>
+      db!
+        .prepare("SELECT cid FROM intents WHERE id = ?")
+        .all(owner)
+        .map((r) => String(r.cid));
+
+    const scopedRoots = readOwnerRoots(scopedOwner);
+    const scopedIntents = readOwnerIntents(scopedOwner);
+    const missingHeadProtection = !scopedRoots.includes(canonicalHead);
+    const hasScopedStuckIntents = scopedIntents.length > 0;
+
+    const legacyRoots = readOwnerRoots(LOCAL_SWARM_HOLD_OWNER);
+    const legacyIntents = readOwnerIntents(LOCAL_SWARM_HOLD_OWNER);
+    let hasLegacyBrokenState = false;
+    for (const cid of new Set([...legacyRoots, ...legacyIntents])) {
+      if (!(await isLocalClosureComplete(blocksDir, cid, signal, cache))) {
+        hasLegacyBrokenState = true;
+        break;
+      }
+    }
+    return {
+      missingHeadProtection,
+      hasScopedStuckIntents,
+      hasLegacyBrokenState,
+    };
+  } finally {
+    try {
+      db?.close();
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  }
+}
+
+async function repairLocalSwarm(
+  stateDir: string,
+  env: NodeJS.ProcessEnv,
+  user: Partial<Record<ConfigKey, ConfigValue>>,
+  signal?: AbortSignal,
+): Promise<void> {
+  const items = effectiveConfig(user, { json: false, stateDir }, env);
+  const gateway =
+    items.find((item) => item.key === "store.gateway")?.value ?? null;
+  const storeConfig = await storeConfiguration(gateway, env);
+  const blocksDir = join(storeConfig.dataDir, "blocks");
+  const scopedOwner = localSwarmHoldOwner(stateDir);
+  const state = new State(stateDir, [], env);
+  const store = new IpfsStore(storeConfig);
+  try {
+    const record = state.localSwarmHead();
+    if (!record) return;
+    const cache = new Map<string, boolean>();
+    const dag = await inspectLocalSwarmDag(
+      blocksDir,
+      record.headCid,
+      signal,
+      cache,
+    );
+    if (dag.rootMissing || dag.rootMetadataBroken) {
+      throw new HostError(
+        "Local Swarm root block or metadata is missing and cannot be repaired automatically.",
+      );
+    }
+
+    let finalHeadCid = record.headCid;
+    if (dag.brokenPaths.length > 0) {
+      const mutated = await applyUnixfsMutations(
+        store,
+        CID.parse(record.headCid),
+        dag.brokenPaths.map((path) => ({ op: "delete" as const, path })),
+      );
+      finalHeadCid = mutated.newRootCid.toV1().toString();
+      const newValCid = await valueCid({ root: finalHeadCid });
+      const repairedRoots = await collectLocalSwarmRetentionRoots(
+        store,
+        finalHeadCid,
+      );
+      await store.recoverOwner(scopedOwner, repairedRoots, {
+        ...(signal ? { signal } : {}),
+      });
+      await store.reconcile(scopedOwner, repairedRoots, {
+        ...(signal ? { signal } : {}),
+      });
+      const swapped = state.compareAndSwapLocalSwarmHead(record.valueCid, {
+        headCid: finalHeadCid,
+        valueCid: newValCid,
+        updatedAt: new Date().toISOString(),
+      });
+      if (!swapped) {
+        throw new HostError(
+          "Local Swarm HEAD changed concurrently during repair; retry ipab doctor --fix.",
+        );
+      }
+    } else {
+      const roots = await collectLocalSwarmRetentionRoots(store, finalHeadCid);
+      await store.recoverOwner(scopedOwner, roots, {
+        ...(signal ? { signal } : {}),
+      });
+      await store.reconcile(scopedOwner, roots, {
+        ...(signal ? { signal } : {}),
+      });
+    }
+
+    // Clean any broken roots/intents under the legacy unscoped owner while preserving intact roots.
+    const retentionFile = join(
+      storeConfig.dataDir,
+      "retention",
+      "retention.sqlite",
+    );
+    if (await present(retentionFile)) {
+      const snapshot = await inspectLocalSwarmRetention(
+        storeConfig.dataDir,
+        stateDir,
+        finalHeadCid,
+        signal,
+        cache,
+      );
+      if (snapshot.hasLegacyBrokenState) {
+        const legacyDb = new DatabaseSync(retentionFile, { readOnly: true });
+        let legacyRoots: string[] = [];
+        try {
+          const row = legacyDb
+            .prepare("SELECT roots FROM owners WHERE id = ?")
+            .get(LOCAL_SWARM_HOLD_OWNER);
+          if (row && typeof row.roots === "string") {
+            const parsed: unknown = JSON.parse(row.roots);
+            if (Array.isArray(parsed)) {
+              legacyRoots = parsed.filter(
+                (v): v is string => typeof v === "string",
+              );
+            }
+          }
+        } finally {
+          legacyDb.close();
+        }
+        const intactLegacyRoots: string[] = [];
+        for (const cid of legacyRoots) {
+          if (await isLocalClosureComplete(blocksDir, cid, signal, cache)) {
+            intactLegacyRoots.push(cid);
+          }
+        }
+        await store.recoverOwner(LOCAL_SWARM_HOLD_OWNER, intactLegacyRoots, {
+          ...(signal ? { signal } : {}),
+        });
+        await store.reconcile(LOCAL_SWARM_HOLD_OWNER, intactLegacyRoots, {
+          ...(signal ? { signal } : {}),
+        });
+      }
+    }
+  } finally {
+    state.close();
+    await store.close();
+  }
+}
+
 async function inspect(
   stateDir: string,
   env: NodeJS.ProcessEnv,
@@ -223,6 +635,8 @@ async function inspect(
   const checks: DoctorCheck[] = [];
   const report: DoctorReport = { ready: false, checks, repairs: [] };
   let registry: Awaited<ReturnType<typeof stateSnapshot>>["swarms"] | undefined;
+  let localSwarm:
+    Awaited<ReturnType<typeof stateSnapshot>>["localSwarm"] | undefined;
   let user: Partial<Record<ConfigKey, ConfigValue>> = {};
   try {
     verifyStateLocation(stateDir, env);
@@ -257,6 +671,7 @@ async function inspect(
         if ((await lstat(file)).size > 0) {
           const snapshot = await stateSnapshot(file, options.signal);
           registry = snapshot.swarms;
+          localSwarm = snapshot.localSwarm;
           const raw = Object.fromEntries(
             snapshot.config.map((row) => {
               if (typeof row.key !== "string" || typeof row.value !== "string")
@@ -485,6 +900,87 @@ async function inspect(
       ),
     );
   }
+  if (checks[0]?.status === "ok" && localSwarm) {
+    try {
+      const items = effectiveConfig(user, { json: false, stateDir }, env);
+      const gateway =
+        items.find((item) => item.key === "store.gateway")?.value ?? null;
+      const storeConfig = await storeConfiguration(gateway, env);
+      const blocksDir = join(storeConfig.dataDir, "blocks");
+      const cache = new Map<string, boolean>();
+      const dag = await inspectLocalSwarmDag(
+        blocksDir,
+        localSwarm.headCid,
+        options.signal,
+        cache,
+      );
+      if (dag.rootMissing || dag.rootMetadataBroken) {
+        checks.push(
+          check(
+            "local-swarm",
+            "invalid",
+            `Local Swarm HEAD (${localSwarm.headCid}) is missing its root block or root metadata in the local store.`,
+            false,
+            "Restore missing blocks into the local store or import complete content before retrying.",
+          ),
+        );
+      } else {
+        const ret = await inspectLocalSwarmRetention(
+          storeConfig.dataDir,
+          stateDir,
+          localSwarm.headCid,
+          options.signal,
+          cache,
+        );
+        const problems: string[] = [];
+        if (dag.brokenPaths.length > 0) {
+          problems.push(
+            `missing local content blocks under path(s): ${dag.brokenPaths.join(", ")}`,
+          );
+        }
+        if (ret.missingHeadProtection) {
+          problems.push(
+            `HEAD (${localSwarm.headCid}) is not protected by its scoped retention owner`,
+          );
+        }
+        if (ret.hasScopedStuckIntents || ret.hasLegacyBrokenState) {
+          problems.push(
+            "unfinished or broken local-swarm retention intents remain in retention.sqlite",
+          );
+        }
+        if (problems.length > 0) {
+          checks.push(
+            check(
+              "local-swarm",
+              "invalid",
+              `Local Swarm has ${problems.join("; ")}.`,
+              true,
+              "Run ipab doctor --fix to prune broken dangling paths (preserving all intact paths) and repair local Swarm retention.",
+            ),
+          );
+        } else {
+          checks.push(
+            check(
+              "local-swarm",
+              "ok",
+              "Local Swarm HEAD and retention state are consistent.",
+            ),
+          );
+        }
+      }
+    } catch (cause) {
+      options.signal?.throwIfAborted();
+      checks.push(
+        check(
+          "local-swarm",
+          "invalid",
+          `Could not verify Local Swarm integrity: ${message(cause)}`,
+          false,
+          "Inspect local state and store retention state.",
+        ),
+      );
+    }
+  }
   report.ready = ready(report);
   options.signal?.throwIfAborted();
   return report;
@@ -511,7 +1007,9 @@ export async function doctorDevice(
           ? "Create missing protected HOME account identity"
           : item.id === "ipab-skill"
             ? `Install/update bundled IPAB Skill: ${item.message}`
-            : "Create missing protected local state",
+            : item.id === "local-swarm"
+              ? `Repair Local Swarm HEAD & retention: ${item.message}`
+              : "Create missing protected local state",
     }));
   if (!actions.length) return report;
   for (const item of actions)
@@ -559,6 +1057,23 @@ export async function doctorDevice(
           env,
           (text) => options.diagnostic?.(text),
           options.skillsPort,
+        );
+      } else if (action.id === "local-swarm") {
+        const snapshot = await stateSnapshot(
+          join(stateDir, "state.sqlite"),
+          options.signal,
+        );
+        const raw = Object.fromEntries(
+          snapshot.config.map((row) => [
+            String(row.key),
+            JSON.parse(String(row.value)) as unknown,
+          ]),
+        );
+        await repairLocalSwarm(
+          stateDir,
+          env,
+          validateUserConfig(raw),
+          options.signal,
         );
       }
       repairs.push({ ...action, status: "completed" });

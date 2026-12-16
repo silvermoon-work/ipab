@@ -705,7 +705,12 @@ describe(
       );
       expect(appQueryMiss.out).not.toContain("No Apps registered");
 
-      // binding list -q without --all hints --all; --all uses Types: header
+      // bare binding list with 0 bindings also hints --all
+      const bindEmptyBare = await cli(stateDir, ["binding", "list"], { env });
+      expect(bindEmptyBare.code, bindEmptyBare.err).toBe(0);
+      expect(bindEmptyBare.out).toContain("--all");
+
+      // binding list -q without --all hints --all; --all uses Types: header and hints --json for full CIDs
       const bindQueryMiss = await cli(
         stateDir,
         ["binding", "list", "-q", "Markdown"],
@@ -720,6 +725,7 @@ describe(
       expect(bindAll.code, bindAll.err).toBe(0);
       expect(bindAll.out).toContain("Types: 1");
       expect(bindAll.out).not.toContain("Bindings: 1");
+      expect(bindAll.out).toContain("--json");
 
       // swarm status shows Root Version and Apps count
       const statusRes = await cli(stateDir, ["swarm", "status"], { env });

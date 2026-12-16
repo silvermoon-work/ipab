@@ -2198,8 +2198,12 @@ async function performCli(
                 ? `No bound types matching query "${printable(trimmedQuery)}" in this Swarm.\nTip: pass --all to also search unbound candidate types declared by Apps.`
                 : `No Bundle Types matching query "${printable(trimmedQuery)}" in this Swarm.`
               : onlyBound
-                ? "No bindings registered in this Swarm.\nBind an App: ipab binding set SCHEMA APP --swarm URL_OR_ALIAS"
+                ? "No bindings registered in this Swarm.\nTip: pass --all to view unbound candidate types declared by Apps, or bind one with: ipab binding set SCHEMA APP --swarm URL_OR_ALIAS"
                 : "No Bundle Types found in this Swarm.\nRegister an App or bind a Schema: ipab binding set SCHEMA APP --swarm URL_OR_ALIAS";
+            const cidHint =
+              response.items.length > 0
+                ? "\n\nTip: pass --json to view full Schema and App CIDs."
+                : "";
             human.push(
               `Swarm: ${response.alias ? printable(response.alias) : "(no local alias)"}\nConfig URL: ${configUrl}\n${countLabel}: ${response.items.length}\n\n${table(
                 ["TYPE / SCHEMA", "DEFAULT APP", "CANDIDATES", "SKILL"],
@@ -2216,7 +2220,7 @@ async function performCli(
                   item.skill ? printable(item.skill.name) : "-",
                 ]),
                 emptyMessage,
-              )}`,
+              )}${cidHint}`,
             );
           } else if (parsed.path === "binding set") {
             const association = await client.swarms.fsSet(

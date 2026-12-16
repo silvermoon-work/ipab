@@ -5,8 +5,12 @@
 
 ## 共用测试环境与前置条件
 
-- **自动化实现测试**：通过对应包的 Vitest 测试文件执行，最终在仓库根目录以 `pnpm check` 全量验收；涉及 `node-app.v1` 与 `v: 7` Swarm Root Schema 的不变性校验以既有 canonical CID 为基线。
-- **端到端／部署冒烟测试**：使用当前工作树构建产物（`pnpm build`），独立且空的仓内忽略目录作为每轮 `IPAB_STATE_DIR`，本地回环端口与隔离 Daemon／本地 `@ipab/hub` 实例；不得复用日常 Daemon、线上 Swarm 或全局安装。测试结束后停止本轮 Daemon 与 Hub 进程并清理自建目录。
+- **自动化实现测试**：通过对应包的 Vitest 测试文件执行，最终在仓库根目录以
+  `pnpm check` 全量验收；涉及 `node-app.v1` 与 `v: 7` Swarm Root
+  Schema 的不变性校验以既有 canonical CID 为基线。
+- **端到端／部署冒烟测试**：使用当前工作树构建产物（`pnpm build`），独立且空的仓内忽略目录作为每轮
+  `IPAB_STATE_DIR`，本地回环端口与隔离 Daemon／本地 `@ipab/hub`
+  实例；不得复用日常 Daemon、线上 Swarm 或全局安装。测试结束后停止本轮 Daemon 与 Hub 进程并清理自建目录。
 - **静态红线**：全部发现路径（`app_list`、`app_inspect`、`binding_list`、`binding_inspect`、`app_resolve`）须保持纯静态只读、零子进程派生、无写副作用。
 
 ## 实现测试（自动化）
@@ -19,24 +23,28 @@
   - `@ipab/hub` 初始化与根文件保护（`apps/hub/test/server.test.ts`）
     - [UT-ROOT-04：Hub `v: 8` 初始化](./cases/UT-ROOT-04.md)
     - [UT-ROOT-05：Hub 受保护根文件不可覆盖](./cases/UT-ROOT-05.md)
-  - Local 与 Hub CLI 兼容及元数据透出（`apps/cli/test/swarm-meta.test.ts`、`apps/cli/test/swarm.test.ts`、`apps/cli/test/daemon-hub.test.ts`）
+  - Local 与 Hub
+    CLI 兼容及元数据透出（`apps/cli/test/swarm-meta.test.ts`、`apps/cli/test/swarm.test.ts`、`apps/cli/test/daemon-hub.test.ts`）
     - [UT-ROOT-06：新建 Local Swarm `v: 8` 行为](./cases/UT-ROOT-06.md)
     - [UT-ROOT-07：存量 `v: 7` Local Swarm 零迁移读写](./cases/UT-ROOT-07.md)
     - [UT-ROOT-08：Hub 在线／离线 `entry.json` 元数据读取](./cases/UT-ROOT-08.md)
 
-- **2. App 静态发现 Sidecar（`resources/ipab-discovery.v1.json`）**（`apps/cli/test/app-discovery.test.ts`）
+- **2.
+  App 静态发现 Sidecar（`resources/ipab-discovery.v1.json`）**（`apps/cli/test/app-discovery.test.ts`）
   - [UT-DISC-01：`node-app.v1` Schema CID 不变性](./cases/UT-DISC-01.md)
   - [UT-DISC-02：`ipab.yaml` `discovery` 校验与编译](./cases/UT-DISC-02.md)
   - [UT-DISC-03：资源路径冲突检测](./cases/UT-DISC-03.md)
   - [UT-DISC-04：`readDiscoveryDeclaration` 三态解析](./cases/UT-DISC-04.md)
 
-- **3. `ipab/apps/<name>` 存储语义**（`apps/cli/test/swarm.test.ts`、`apps/cli/test/daemon-hub.test.ts`）
+- **3. `ipab/apps/<name>`
+  存储语义**（`apps/cli/test/swarm.test.ts`、`apps/cli/test/daemon-hub.test.ts`）
   - [UT-APPSTORE-01：`appName` 校验与 `<APP>` 解析优先级](./cases/UT-APPSTORE-01.md)
   - [UT-APPSTORE-02：`node-app.v1` 强校验](./cases/UT-APPSTORE-02.md)
   - [UT-APPSTORE-03：幂等、`--replace` 与 `--expect` CAS 控制](./cases/UT-APPSTORE-03.md)
   - [UT-APPSTORE-04：`app_rm` 绑定引用提示](./cases/UT-APPSTORE-04.md)
 
-- **4. Daemon N:M 目录聚合器（`swarm-directory`）**（`apps/cli/test/swarm-directory.test.ts`）
+- **4. Daemon
+  N:M 目录聚合器（`swarm-directory`）**（`apps/cli/test/swarm-directory.test.ts`）
   - [UT-AGG-01：多对多关系完整聚合](./cases/UT-AGG-01.md)
   - [UT-AGG-02：来源标识 `both` / `apps` / `registry-only`](./cases/UT-AGG-02.md)
   - [UT-AGG-03：多名称指向同 `appCid` 去重](./cases/UT-AGG-03.md)
@@ -59,7 +67,8 @@
   - [UT-MCP-06：`app_resolve` 与 `app_associate` 兼容增强](./cases/UT-MCP-06.md)
   - [UT-MCP-07：Local / Hub 对称性与 `readOnlyHint`](./cases/UT-MCP-07.md)
 
-- **6. CLI 子命令与向后兼容**（`apps/cli/test/cli-redesign.test.ts`、`apps/cli/test/cli-redesign-coverage.test.ts`）
+- **6.
+  CLI 子命令与向后兼容**（`apps/cli/test/cli-redesign.test.ts`、`apps/cli/test/cli-redesign-coverage.test.ts`）
   - [UT-CLI-01：`ipab app list`](./cases/UT-CLI-01.md)
   - [UT-CLI-02：`ipab app inspect <APP>`](./cases/UT-CLI-02.md)
   - [UT-CLI-03：`ipab app set` 与 `ipab app rm`](./cases/UT-CLI-03.md)
@@ -71,11 +80,13 @@
 
 ## 部署测试（端到端／手工）
 
-- **1. Local Swarm 端到端发现与协作冒烟**（隔离构建 + Local Daemon CLI／MCP 端到端验证）
+- **1. Local Swarm 端到端发现与协作冒烟**（隔离构建 + Local Daemon
+  CLI／MCP 端到端验证）
   - [E2E-LOCAL-01：CLI 全链路发现与管理](./cases/E2E-LOCAL-01.md)
   - [E2E-LOCAL-02：MCP Agent 渐进披露闭环](./cases/E2E-LOCAL-02.md)
   - [E2E-LOCAL-03：`v: 7` 零迁移升级兼容](./cases/E2E-LOCAL-03.md)
 
-- **2. Hub Swarm 端到端协作与离线降级冒烟**（隔离构建 + 本地 `@ipab/hub` + Daemon CLI／MCP 端到端验证）
+- **2. Hub Swarm 端到端协作与离线降级冒烟**（隔离构建 + 本地 `@ipab/hub` +
+  Daemon CLI／MCP 端到端验证）
   - [E2E-HUB-01：Hub `v: 8` 在线 CLI + MCP 闭环](./cases/E2E-HUB-01.md)
   - [E2E-HUB-02：Hub 离线降级与 `--refresh` 自愈](./cases/E2E-HUB-02.md)

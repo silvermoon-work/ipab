@@ -4,11 +4,13 @@
 
 ## 前置条件
 
-准备已登记的 `ipab/apps/md-editor`（及其 `appCid`、`ipab://` URI）以及一个本地 App Bundle 目录／`.car` 文件。
+准备已登记的 `ipab/apps/md-editor`（及其 `appCid`、`ipab://`
+URI）以及一个本地 App Bundle 目录／`.car` 文件。
 
 ## 操作步骤
 
-1. 分别对 App 名称、CID、`ipab://` URI 与本地路径／`.car` 执行 `ipab app inspect <APP>`。
+1. 分别对 App 名称、CID、`ipab://` URI 与本地路径／`.car` 执行
+   `ipab app inspect <APP>`。
 2. 追加 `--json`（及 `--refresh`）执行 `ipab app inspect md-editor --json`。
 
 ## 预期结果

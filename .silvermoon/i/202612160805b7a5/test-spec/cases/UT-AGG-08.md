@@ -4,7 +4,9 @@
 
 ## 前置条件
 
-在同一 Swarm 中登记两个 App：`good-app`（本地块完整）与 `missing-app`（对应 `appCid` 块在本地存储中缺失或触发 `NOT_FOUND` / `HUB_UNAVAILABLE`），另准备一个指向非 `node-app.v1` 块的 `corrupt-app`。
+在同一 Swarm 中登记两个 App：`good-app`（本地块完整）与 `missing-app`（对应
+`appCid` 块在本地存储中缺失或触发 `NOT_FOUND` /
+`HUB_UNAVAILABLE`），另准备一个指向非 `node-app.v1` 块的 `corrupt-app`。
 
 ## 操作步骤
 
@@ -14,5 +16,7 @@
 ## 预期结果
 
 1. 聚合器不抛错，`good-app` 完整展示且 `metadataAvailable: true`。
-2. `missing-app` 保留在列表中，标注 `metadataAvailable: false`、`degradedReason: "BLOCKS_UNAVAILABLE"`、`title: null`、`name: "missing-app"`、`supportedTypes: []`、`discovery: null`。
-3. `corrupt-app` 保留在列表中，标注 `metadataAvailable: false`、`degradedReason: "INVALID_APP_BUNDLE"`，互不阻断其他条目。
+2. `missing-app` 保留在列表中，标注
+   `metadataAvailable: false`、`degradedReason: "BLOCKS_UNAVAILABLE"`、`title: null`、`name: "missing-app"`、`supportedTypes: []`、`discovery: null`。
+3. `corrupt-app` 保留在列表中，标注
+   `metadataAvailable: false`、`degradedReason: "INVALID_APP_BUNDLE"`，互不阻断其他条目。

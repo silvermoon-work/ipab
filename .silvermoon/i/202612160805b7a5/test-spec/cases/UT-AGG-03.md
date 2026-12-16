@@ -4,7 +4,9 @@
 
 ## 前置条件
 
-在同一 Swarm 的 `ipab/apps/` 下登记三个名称：`zeta-app`、`alpha-app`、`mid-app`，三者均指向同一个 `appCid`（声明支持 `S1`）。
+在同一 Swarm 的 `ipab/apps/`
+下登记三个名称：`zeta-app`、`alpha-app`、`mid-app`，三者均指向同一个
+`appCid`（声明支持 `S1`）。
 
 ## 操作步骤
 
@@ -14,5 +16,7 @@
 ## 预期结果
 
 1. App 列表中仅包含 1 条该 `appCid` 的记录（不重复计数）。
-2. `appNames` 为字典序升序 `["alpha-app", "mid-app", "zeta-app"]`，主名称 `appName` 为 `"alpha-app"`。
-3. `S1` 的 `candidateApps` 中同样仅出现 1 次该 `appCid` 且携带一致的 `appName` 与 `appNames`。
+2. `appNames` 为字典序升序 `["alpha-app", "mid-app", "zeta-app"]`，主名称
+   `appName` 为 `"alpha-app"`。
+3. `S1` 的 `candidateApps` 中同样仅出现 1 次该 `appCid` 且携带一致的 `appName`
+   与 `appNames`。

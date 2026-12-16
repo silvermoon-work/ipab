@@ -4,7 +4,8 @@
 
 ## 前置条件
 
-启动带测试 Swarm（已登记多个 App、默认绑定与 `discovery` 元数据）的 Daemon MCP 测试宿主。
+启动带测试 Swarm（已登记多个 App、默认绑定与 `discovery` 元数据）的 Daemon
+MCP 测试宿主。
 
 ## 操作步骤
 

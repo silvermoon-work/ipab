@@ -4,7 +4,9 @@
 
 ## 前置条件
 
-在 Local 与 Hub Swarm 环境中准备四类 CID：已校验合法的直连 `node-app.v1` App Bundle、包裹 App 的 Artifact Bundle、普通数据 Bundle（非 `node-app.v1` Schema）以及 `app.json` 损坏／未通过校验的 Bundle。
+在 Local 与 Hub Swarm 环境中准备四类 CID：已校验合法的直连 `node-app.v1` App
+Bundle、包裹 App 的 Artifact Bundle、普通数据 Bundle（非 `node-app.v1`
+Schema）以及 `app.json` 损坏／未通过校验的 Bundle。
 
 ## 操作步骤
 
@@ -13,5 +15,7 @@
 
 ## 预期结果
 
-1. 仅直连且通过 `node-app.v1` 校验及 `appDescription` 解析的 App Bundle CID 写入成功。
-2. Artifact 外壳、非 App Schema Bundle 与损坏 Bundle 均被拒绝，返回错误码 `INVALID_APP_BUNDLE` 与 exitCode `2`，且不产生脏写入。
+1. 仅直连且通过 `node-app.v1` 校验及 `appDescription` 解析的 App Bundle
+   CID 写入成功。
+2. Artifact 外壳、非 App Schema Bundle 与损坏 Bundle 均被拒绝，返回错误码
+   `INVALID_APP_BUNDLE` 与 exitCode `2`，且不产生脏写入。

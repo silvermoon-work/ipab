@@ -15,6 +15,7 @@
 
 ## 预期结果
 
-1. `<APP>` 成功解析 `ipab/apps/md-editor` 对应的 App CID 并写入 `${bindingPath}/${schemaCid}`。
+1. `<APP>` 成功解析 `ipab/apps/md-editor` 对应的 App CID 并写入
+   `${bindingPath}/${schemaCid}`。
 2. 多 Swarm 批量绑定、`--replace` 与 `--json` 输出结构与既有行为 100% 兼容。
 3. 不存在的 App 名称返回明确 `NOT_FOUND` 错误与非零退出码。

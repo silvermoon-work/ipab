@@ -24,9 +24,64 @@ import { appBuiltinAlias } from "../src/app-definition.js";
 import { builtinContent } from "../src/builtins.js";
 import { bundledSkillSource, seedSkillSource } from "../src/skill-source.js";
 import * as swarmModule from "../src/swarm.js";
+import {
+  SwarmDirectoryAggregator,
+  type BindingDirectoryEntry,
+  type BindingsDirectoryListResult,
+} from "../src/swarm-directory.js";
 import * as templatePresentation from "../src/template-presentation.js";
 import * as skillsModule from "../src/skills.js";
 import { fixture, cli, record, importFiles } from "./helpers.js";
+
+function bindingDirectoryItem(
+  schemaCid: string,
+  appCid: string,
+): BindingDirectoryEntry {
+  return {
+    schemaCid,
+    appCid,
+    contentType: null,
+    schemaTitle: null,
+    schemaDescription: null,
+    schema: {
+      schemaCid,
+      contentType: null,
+      title: null,
+      description: null,
+      metadataAvailable: false,
+    },
+    defaultApp: {
+      cid: appCid,
+      name: appCid,
+      appName: null,
+      appNames: [],
+      title: null,
+      description: null,
+      version: null,
+      source: "registry-only",
+      discovery: null,
+      discoveryStatus: "missing",
+      metadataAvailable: false,
+    },
+    candidateApps: [],
+    skill: null,
+    metadataAvailable: false,
+  };
+}
+
+function bindingDirectoryList(
+  swarm: string,
+  alias: string | null,
+  items: readonly BindingDirectoryEntry[],
+): BindingsDirectoryListResult {
+  return {
+    swarm,
+    alias,
+    bindingPath: "ipab/bindings",
+    appPath: "ipab/apps",
+    items,
+  };
+}
 
 describe("CLI object semantics", { tags: ["unit"] }, () => {
   const cid = appSchemaCid.toString();
@@ -353,10 +408,10 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
     };
     list.mockResolvedValue([item]);
     const result = await cli(work.stateDir, [
-      "--json",
       "template",
       "list",
       "--no-refresh",
+      "--json",
     ]);
     expect(result.code, result.err).toBe(0);
     expect(JSON.parse(result.out)).toEqual({ items: [item] });
@@ -372,22 +427,22 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
     const empty = await cli(work.stateDir, ["template", "list"]);
     expect(empty.code, empty.err).toBe(0);
     expect(empty.out).toContain("Templates: 0");
-    expect(empty.out).toContain("ipab template set NAME SOURCE");
+    expect(empty.out).toContain("ipab template publish NAME SOURCE");
     expect(preview).not.toHaveBeenCalled();
     const jsonShow = await cli(work.stateDir, [
-      "--json",
       "template",
       "show",
       "team/node",
+      "--json",
     ]);
     expect(JSON.parse(jsonShow.out)).toEqual(item);
     expect(preview).not.toHaveBeenCalled();
     const shown = await cli(work.stateDir, [
-      "--swarm",
-      "work",
       "template",
       "show",
       "team/node",
+      "--swarm",
+      "work",
       "--refresh",
     ]);
     expect(shown.code, shown.err).toBe(0);
@@ -422,7 +477,7 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
         "  Name: custom/templates/team/node",
         "",
         `Create a project (${process.platform === "win32" ? "PowerShell" : "POSIX shell"})`,
-        `  ipab --swarm 'work' template render '${swarmModule.formatNameReference("work", item.name)}' 'my-project'`,
+        `  ipab template render '${swarmModule.formatNameReference("work", item.name)}' 'my-project' --swarm 'work'`,
         "  Replace example parameter values as needed. No code is run by show.",
         "",
         "Parameters",
@@ -460,17 +515,15 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
     const fallbackUrl =
       "https://pointer.example/v1/5555555555555555/6666666666666666";
     const fallback = await cli(work.stateDir, [
-      "--swarm",
-      fallbackUrl,
       "template",
       "show",
       "team/node",
+      "--swarm",
+      fallbackUrl,
     ]);
     expect(fallback.code, fallback.err).toBe(0);
     expect(fallback.out).toContain(`Swarm: ${fallbackUrl}`);
-    expect(fallback.out).toContain(
-      `ipab --swarm '${fallbackUrl}' template render`,
-    );
+    expect(fallback.out).toContain(`--swarm '${fallbackUrl}'`);
     const previewCount = preview.mock.calls.length;
     const removed = {
       swarm: second,
@@ -485,12 +538,12 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
       .spyOn(swarmModule, "removeSwarmTemplate")
       .mockResolvedValue(removed);
     const removal = await cli(work.stateDir, [
-      "--json",
       "template",
       "rm",
       item.selector,
       "--expect",
       another,
+      "--json",
     ]);
     expect(removal.code, removal.err).toBe(0);
     expect(JSON.parse(removal.out)).toEqual({ removed });
@@ -526,23 +579,43 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
     state.registerSwarm(second, "team");
     state.setConfig("swarm.default", first);
     state.close();
-    const value = createAssociation(schema, another, ["%"]);
+    const entry = bindingDirectoryItem(schema, another);
+    const aliases = new Map([
+      [first, "work"],
+      [second, "team"],
+    ]);
     const list = vi
-      .spyOn(swarmModule, "swarmRegistrations")
-      .mockResolvedValue([value]);
+      .spyOn(SwarmDirectoryAggregator.prototype, "listBindings")
+      .mockImplementation((source) =>
+        Promise.resolve(
+          bindingDirectoryList(
+            source.swarmUrl,
+            aliases.get(source.swarmUrl) ?? null,
+            [entry],
+          ),
+        ),
+      );
     const current = await cli(work.stateDir, ["binding", "list"]);
     expect(current.code, current.err).toBe(0);
     expect(current.out).toContain(
       `Swarm: work\nConfig URL: ${first}\nBindings: 1`,
     );
-    expect(current.out).toContain("SCHEMA CID");
-    expect(current.out).toContain(schema);
-    expect(current.out).toContain(another);
+    expect(current.out).toContain("TYPE / SCHEMA");
+    expect(current.out).toContain(schema.slice(0, 12));
+    expect(current.out).toContain(another.slice(0, 12));
     expect(current.out).not.toContain("ARGV");
     expect(current.out).not.toContain(second);
-    expect(list.mock.calls.map(([, url]) => url)).toEqual([first]);
+    expect(list.mock.calls.map(([source]) => source.swarmUrl)).toEqual([first]);
     list.mockClear();
-    list.mockResolvedValue([]);
+    list.mockImplementation((source) =>
+      Promise.resolve(
+        bindingDirectoryList(
+          source.swarmUrl,
+          aliases.get(source.swarmUrl) ?? null,
+          [],
+        ),
+      ),
+    );
     const empty = await cli(work.stateDir, [
       "binding",
       "list",
@@ -554,7 +627,9 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
       `Swarm: team\nConfig URL: ${second}\nBindings: 0`,
     );
     expect(empty.out).toContain("No bindings registered in this Swarm.");
-    expect(list.mock.calls.map(([, url]) => url)).toEqual([second]);
+    expect(list.mock.calls.map(([source]) => source.swarmUrl)).toEqual([
+      second,
+    ]);
     const json = await cli(work.stateDir, [
       "binding",
       "list",
@@ -589,7 +664,7 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
   ])(
     "rejects repeated binding list selectors before reading any Swarm: %j",
     async (...args) => {
-      const list = vi.spyOn(swarmModule, "swarmRegistrations");
+      const list = vi.spyOn(SwarmDirectoryAggregator.prototype, "listBindings");
       const response = await cli(work.stateDir, args);
       expect(response.code).toBe(2);
       expect(response.err).toContain("Duplicate option --swarm");
@@ -612,12 +687,17 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
       appCid: another,
       argv: ["%"],
     };
+    const directoryEntry = bindingDirectoryItem(schema, another);
     const set = vi
       .spyOn(swarmModule, "setSwarmAssociation")
       .mockResolvedValue(value);
     const list = vi
-      .spyOn(swarmModule, "swarmRegistrations")
-      .mockResolvedValue([value]);
+      .spyOn(SwarmDirectoryAggregator.prototype, "listBindings")
+      .mockImplementation((source) =>
+        Promise.resolve(
+          bindingDirectoryList(source.swarmUrl, null, [directoryEntry]),
+        ),
+      );
     const remove = vi
       .spyOn(swarmModule, "removeSwarmAssociation")
       .mockResolvedValue(schema);
@@ -636,7 +716,7 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
     );
     const defaultList = await cli(work.stateDir, ["binding", "list", "--json"]);
     expect(JSON.parse(defaultList.out)).toEqual({
-      swarms: [{ configUrl: second, items: [value] }],
+      swarms: [{ configUrl: second, items: [directoryEntry] }],
     });
     const defaultRemove = await cli(work.stateDir, [
       "binding",
@@ -663,17 +743,17 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
     expect(custom.code).toBe(2);
     expect(set).not.toHaveBeenCalled();
     const shared = await cli(work.stateDir, [
-      "--json",
-      "--swarm",
-      "work",
       "binding",
       "set",
       schema,
       another,
       "--swarm",
+      "work",
+      "--swarm",
       "team",
       "--swarm",
       first,
+      "--json",
     ]);
     expect(shared.code, shared.err).toBe(0);
     expect(JSON.parse(shared.out)).toEqual({
@@ -689,18 +769,17 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
       [second, value],
     ]);
     const listed = await cli(work.stateDir, [
-      "--json",
       "binding",
       "list",
       "--swarm",
       "work",
+      "--json",
     ]);
     expect(JSON.parse(listed.out)).toEqual({
-      swarms: [{ configUrl: first, items: [value] }],
+      swarms: [{ configUrl: first, items: [directoryEntry] }],
     });
     expect(list).toHaveBeenCalledOnce();
     const removed = await cli(work.stateDir, [
-      "--json",
       "binding",
       "rm",
       schema,
@@ -708,6 +787,7 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
       "work",
       "--swarm",
       "team",
+      "--json",
     ]);
     expect(JSON.parse(removed.out)).toEqual({
       swarms: [
@@ -739,7 +819,6 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
       .mockResolvedValueOnce(value)
       .mockRejectedValueOnce(new Error("second write failed"));
     const result = await cli(work.stateDir, [
-      "--json",
       "binding",
       "set",
       schema,
@@ -748,6 +827,7 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
       first,
       "--swarm",
       second,
+      "--json",
     ]);
     expect(result.code).toBe(1);
     expect(result.out).toBe("");
@@ -760,7 +840,7 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
     const env = { HOME: join(work.root, "empty-home") };
     const rejected = await cli(
       work.stateDir,
-      ["--json", "swarm", "set", "work", url],
+      ["swarm", "set", "work", url, "--json"],
       { env },
     );
     expect(rejected.code).toBe(2);
@@ -843,11 +923,11 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
       });
     for (const flags of [[], ["--current"]]) {
       const result = await cli(work.stateDir, [
-        "--json",
         "fs",
         "search",
         "template",
         ...flags,
+        "--json",
       ]);
       expect(result.code, result.err).toBe(0);
       expect(search.mock.lastCall?.[2]).toEqual([
@@ -855,16 +935,21 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
       ]);
     }
     const selected = await cli(work.stateDir, [
-      "--swarm",
-      "work",
       "fs",
       "search",
       "template",
+      "--swarm",
+      "work",
     ]);
     expect(selected.code).toBe(1);
     expect(selected.err).toContain("work is offline");
     expect(search.mock.lastCall?.[2]).toEqual([{ cid: second, alias: "work" }]);
-    const all = await cli(work.stateDir, ["fs", "search", "template", "--all"]);
+    const all = await cli(work.stateDir, [
+      "fs",
+      "search",
+      "template",
+      "--all-swarms",
+    ]);
     expect(all.code).toBe(1);
     expect(all.out).toBe("");
     expect(all.err).toContain("work is offline");
@@ -888,7 +973,8 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
     ]);
     search.mockResolvedValue({ matches: [], swarms: [] });
     expect(
-      (await cli(work.stateDir, ["fs", "search", "template", "--all"])).code,
+      (await cli(work.stateDir, ["fs", "search", "template", "--all-swarms"]))
+        .code,
     ).toBe(0);
     expect(search.mock.lastCall?.[2]).toHaveLength(3);
   });
@@ -920,10 +1006,10 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
         ["ipab://Work/a%2Fb", "Invalid IPAB URI path separator"],
       ] as const) {
         const result = await cli(work.stateDir, [
-          "--json",
           "fs",
           "get",
           reference,
+          "--json",
         ]);
         expect(result.code).not.toBe(0);
         expect(result.err).toContain(diagnostic);
@@ -1194,12 +1280,13 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
   );
 
   it("Swarm registry tables are human-readable and JSON identifies the selected Swarm", async () => {
-    const association = createAssociation(schema, another, ["%"]);
+    const entry = bindingDirectoryItem(schema, another);
     const registryUrl =
       "https://pointer.example/v1/1111111111111111/2222222222222222";
-    vi.spyOn(swarmModule, "swarmRegistrations").mockResolvedValue([
-      association,
-    ]);
+    vi.spyOn(
+      SwarmDirectoryAggregator.prototype,
+      "listBindings",
+    ).mockResolvedValue(bindingDirectoryList(registryUrl, null, [entry]));
     const registered = await cli(work.stateDir, [
       "binding",
       "list",
@@ -1208,19 +1295,19 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
     ]);
     expect(registered.code, registered.err).toBe(0);
     expect(registered.err).toBe("");
-    expect(registered.out).toMatch(/SCHEMA CID\s+APP CID\n/);
+    expect(registered.out).toMatch(/TYPE \/ SCHEMA\s+DEFAULT APP/);
     expect(registered.out).not.toContain("ARGV");
     const machine = await cli(work.stateDir, [
-      "--json",
       "binding",
       "list",
       "--swarm",
       registryUrl,
+      "--json",
     ]);
     expect(machine.code, machine.err).toBe(0);
     expect(machine.err).toBe("");
     expect(JSON.parse(machine.out) as unknown).toEqual({
-      swarms: [{ configUrl: registryUrl, items: [association] }],
+      swarms: [{ configUrl: registryUrl, items: [entry] }],
     });
   });
 
@@ -1259,10 +1346,10 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
       JSON.parse(
         (
           await cli(work.stateDir, [
-            "--json",
             "config",
             "get",
             "history.enabled",
+            "--json",
           ])
         ).out,
       ) as unknown,
@@ -1281,12 +1368,12 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
     const machine = JSON.parse(
       (
         await cli(work.stateDir, [
-          "--json",
           "session",
           "list",
           "--all",
           "--limit",
           "1",
+          "--json",
         ])
       ).out,
     ) as { sessions: unknown[]; nextBefore: string | null };
@@ -1333,10 +1420,10 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
     expect(result.code).toBe(0);
     expect(result.out).toContain("readable-run");
     const machine = await cli(work.stateDir, [
-      "--json",
       "session",
       "list",
       "--all",
+      "--json",
     ]);
     expect(JSON.parse(machine.out) as unknown).toMatchObject({
       sessions: [
@@ -1395,12 +1482,12 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
     state.saveRun(record(secondId, another));
     state.close();
     const page = await cli(work.stateDir, [
-      "--json",
       "session",
       "list",
       "--all",
       "--limit",
       "1",
+      "--json",
     ]);
     expect(page.code).toBe(0);
     expect(JSON.parse(page.out)).toMatchObject({
@@ -1408,21 +1495,21 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
       nextBefore: firstId,
     });
     const next = await cli(work.stateDir, [
-      "--json",
       "session",
       "list",
       "--all",
       "--before",
       firstId,
+      "--json",
     ]);
     expect(JSON.parse(next.out)).toMatchObject({
       sessions: [{ sessionId: secondId }],
     });
     const details = await cli(work.stateDir, [
-      "--json",
       "session",
       "show",
       "01234567-a",
+      "--json",
     ]);
     expect(JSON.parse(details.out) as unknown).toMatchObject({
       run: { id: firstId },
@@ -1437,12 +1524,12 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
     const short = await cli(work.stateDir, ["session", "show", "0123456"]);
     expect(short.code).toBe(1);
     const removed = await cli(work.stateDir, [
-      "--json",
       "session",
       "rm",
       "01234567-a",
       firstId,
       "--yes",
+      "--json",
     ]);
     expect(removed.code, removed.err).toBe(0);
     expect(JSON.parse(removed.out) as unknown).toMatchObject({
@@ -1465,10 +1552,10 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
     literal.saveRun(record("literal[*?]-abcdef", another));
     literal.close();
     const escaped = await cli(work.stateDir, [
-      "--json",
       "session",
       "show",
       "literal[*?",
+      "--json",
     ]);
     expect(escaped.code).toBe(0);
     expect(JSON.parse(escaped.out) as unknown).toMatchObject({
@@ -1544,10 +1631,10 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
       expect(details.out).toContain(`Started: ${started}\n`);
       expect(details.out).toContain(`Ended: ${ended}\n`);
       const machineDetails = await cli(work.stateDir, [
-        "--json",
         "session",
         "show",
         "formatted-run",
+        "--json",
       ]);
       expect(JSON.parse(machineDetails.out) as unknown).toMatchObject({
         run: { id: "formatted-run", startedAt, endedAt },
@@ -1575,10 +1662,10 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
       state.saveRun(record("timed-run", another, { status, endedAt }));
       state.close();
       const machine = await cli(work.stateDir, [
-        "--json",
         "session",
         "list",
         "--all",
+        "--json",
       ]);
       expect(machine.code, machine.err).toBe(0);
       const page = JSON.parse(machine.out) as {
@@ -1641,18 +1728,35 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
     for (const command of ["template", "bundle", "exec", "open"])
       expect(root).toMatch(new RegExp(`  ${command} +\\S`));
     const leaves = ["template render", "bundle assemble", "exec", "open"];
-    for (const group of ["bundle", "binding", "config", "session"]) {
+    const collectGroup = (group: string) => {
       const navigation = help(group);
       expect(navigation).not.toContain("Examples:");
-      expect(navigation).toContain(`ipab ${group} COMMAND --help`);
+      const sectionHeader = navigation.includes("Commands:\n")
+        ? "Commands:\n"
+        : "Actions:\n";
+      expect(navigation).toContain(
+        sectionHeader === "Commands:\n"
+          ? `ipab ${group} COMMAND --help`
+          : `ipab ${group} ACTION --help`,
+      );
       for (const row of navigation
-        .split("Commands:\n")[1]!
+        .split(sectionHeader)[1]!
         .split("\n\n")[0]!
         .split("\n")) {
         const command = row.trim().split(/\s+/)[0]!;
         expect(row.trim()).toMatch(/^\S+\s+\S/);
-        leaves.push(`${group} ${command}`);
+        const child = `${group} ${command}`;
+        const childHelp = help(child);
+        if (
+          childHelp.includes("Commands:\n") ||
+          childHelp.includes("Actions:\n")
+        )
+          collectGroup(child);
+        else leaves.push(child);
       }
+    };
+    for (const group of ["bundle", "binding", "config", "session"]) {
+      collectGroup(group);
     }
     for (const path of leaves) {
       const text = help(path);
@@ -1827,14 +1931,18 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
 
   it("defaults registry operations to the built-in local Swarm when none is explicitly selected", async () => {
     const list = vi
-      .spyOn(swarmModule, "swarmRegistrations")
-      .mockResolvedValue([]);
+      .spyOn(SwarmDirectoryAggregator.prototype, "listBindings")
+      .mockImplementation((source) =>
+        Promise.resolve(bindingDirectoryList(source.swarmUrl, "local", [])),
+      );
     const result = await cli(work.stateDir, ["binding", "list", "--json"]);
     expect(result.code, result.err).toBe(0);
     expect(JSON.parse(result.out)).toEqual({
       swarms: [{ configUrl: LOCAL_SWARM_URL, items: [] }],
     });
-    expect(list).toHaveBeenCalledWith(expect.anything(), LOCAL_SWARM_URL);
+    expect(list.mock.calls.map(([source]) => source.swarmUrl)).toEqual([
+      LOCAL_SWARM_URL,
+    ]);
     expect(() => createAssociation(schema, another, [])).toThrow("template");
   });
 

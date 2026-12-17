@@ -218,25 +218,33 @@ describe(
       async () => {
         const outFile = join(workDir, "start-out.txt");
         const errFile = join(workDir, "start-err.txt");
+        const systemRoot = resolveWindowsSystemRoot(process.env);
         const env: NodeJS.ProcessEnv = {
           ...Object.fromEntries(
             Object.entries(process.env).filter(
               ([key]) => key.toLowerCase() !== "psmodulepath",
             ),
           ),
+          PSModulePath: join(
+            systemRoot,
+            "System32",
+            "WindowsPowerShell",
+            "v1.0",
+            "Modules",
+          ),
           IPAB_DAEMON_IDLE_TIMEOUT_MS: "30000",
         };
         delete env.VITEST;
 
         const psExe = join(
-          resolveWindowsSystemRoot(process.env),
+          systemRoot,
           "System32",
           "WindowsPowerShell",
           "v1.0",
           "powershell.exe",
         );
         const psCommand = [
-          "$p = Start-Process",
+          "$p = Microsoft.PowerShell.Management\\Start-Process",
           `'${process.execPath.replace(/'/g, "''")}'`,
           `-ArgumentList @('${mainPath.replace(/'/g, "''")}', '--state-dir', '${stateDir.replace(/'/g, "''")}', 'daemon', 'start', '--json')`,
           "-PassThru",
@@ -266,6 +274,7 @@ describe(
             ],
             {
               env,
+              cwd: systemRoot,
               shell: false,
               windowsHide: true,
               stdio: ["ignore", "pipe", "pipe"],

@@ -1,13 +1,21 @@
-import { mkdtemp, readFile, rm, unlink, writeFile } from "node:fs/promises";
+import {
+  mkdir,
+  mkdtemp,
+  readFile,
+  rm,
+  unlink,
+  writeFile,
+} from "node:fs/promises";
 import { request as httpRequest } from "node:http";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { homedir, tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import * as dagCbor from "@ipld/dag-cbor";
 import * as dagPb from "@ipld/dag-pb";
 import { CID } from "multiformats/cid";
 import * as rawCodec from "multiformats/codecs/raw";
 import { sha256 } from "multiformats/hashes/sha2";
 import { afterEach, describe, expect, it } from "vitest";
-import { openBundle, type BundleType } from "@ipab/bundle";
+import { bundleLimits, openBundle, type BundleType } from "@ipab/bundle";
 import { generateKeyPair } from "@ipab/bundle/pointer/crypto";
 import {
   DEFAULT_SWARM_APP_PATH,
@@ -33,8 +41,8 @@ import {
   type Identity,
 } from "@ipab/hub-protocol";
 import { createJsonBundle } from "@ipab/hub-protocol/unixfs";
-import { loadOrCreateOwnerIdentity } from "../src/identity.js";
-import { initHub, startHubServer } from "../src/server.js";
+import { loadOrCreateOwnerIdentity, resolveHomeDir } from "../src/identity.js";
+import { HubEngine, initHub, startHubServer } from "../src/server.js";
 
 const tempDirs: string[] = [];
 
@@ -171,6 +179,31 @@ describe(
       await expect(
         loadOrCreateOwnerIdentity({ IPAB_HUB_OWNER_KEY_FILE: mismatch }),
       ).rejects.toThrow(HubError);
+
+      // Non-regular file (directory) and oversized (>16 KiB) identity file checks
+      await expect(
+        loadOrCreateOwnerIdentity({ IPAB_HUB_OWNER_KEY_FILE: dir }),
+      ).rejects.toMatchObject({ status: 400, code: "INVALID_IDENTITY" });
+
+      const oversized = join(dir, "oversized.json");
+      await writeFile(oversized, "x".repeat(16 * 1024 + 1), "utf8");
+      await expect(
+        loadOrCreateOwnerIdentity({ IPAB_HUB_OWNER_KEY_FILE: oversized }),
+      ).rejects.toMatchObject({ status: 400, code: "INVALID_IDENTITY" });
+
+      // resolveHomeDir fallback chain: HOME -> USERPROFILE -> os.homedir()
+      const userProfileHome = join(dir, "userprofile-home");
+      expect(resolveHomeDir({ USERPROFILE: userProfileHome })).toBe(
+        resolve(userProfileHome),
+      );
+      expect(resolveHomeDir({})).toBe(resolve(homedir()));
+      const createdViaUserProfile = await loadOrCreateOwnerIdentity({
+        USERPROFILE: userProfileHome,
+      });
+      const reloadedViaUserProfile = await loadOrCreateOwnerIdentity({
+        USERPROFILE: userProfileHome,
+      });
+      expect(reloadedViaUserProfile).toEqual(createdViaUserProfile);
     });
 
     it("runs full HTTP API lifecycle: join, review, member mutate, authority update, profile, blocks, fs mutate, conflict & gc", async () => {
@@ -1905,6 +1938,383 @@ describe(
       } finally {
         await localA.close();
         await localB.close();
+      }
+    });
+
+    it("validates publicHost syntax, bound listen host variants, XFF proxy parsing, malformed JSON, and oversized bodies", async () => {
+      const dir = await makeTempDir();
+      const hubDir = join(dir, "hub-hardening");
+      const owner = await createIdentity();
+      const u1 = await createIdentity();
+      const u2 = await createIdentity();
+
+      const init = await initHub({
+        hubDir,
+        name: "Hardening Hub",
+        ownerIdentity: owner,
+      });
+
+      // Invalid publicHost values rejected on HubEngine.open
+      const invalidHosts = [
+        "",
+        "   ",
+        "https://hub.example.com",
+        "hub.example.com/path",
+        "user@hub.example.com",
+        "hub example.com",
+        "[::1",
+        "hub.example.com?q=1",
+        "hub.example.com#frag",
+      ];
+      for (const badHost of invalidHosts) {
+        await expect(
+          HubEngine.open({ hubDir, publicHost: badHost }),
+          `publicHost=${badHost}`,
+        ).rejects.toMatchObject({ status: 400, code: "INVALID_REQUEST" });
+      }
+
+      // Exercise setBoundListenAddress host variants & wildcard / publicHost / trustProxy bypass
+      const boundServer = await startHubServer({
+        hubDir,
+        host: "127.0.0.1",
+        port: 0,
+      });
+      try {
+        boundServer.engine.setBoundListenAddress("0.0.0.0", boundServer.port);
+        boundServer.engine.setBoundListenAddress("::", boundServer.port);
+        boundServer.engine.setBoundListenAddress("localhost", boundServer.port);
+        boundServer.engine.setBoundListenAddress("::1", boundServer.port);
+        boundServer.engine.setBoundListenAddress("[::1]", boundServer.port);
+        boundServer.engine.setBoundListenAddress("fe80::1", boundServer.port);
+        boundServer.engine.setBoundListenAddress(
+          "192.0.2.10",
+          boundServer.port,
+        );
+
+        // Invalid JSON body -> 400 INVALID_REQUEST
+        const badJsonRes = await signedFetch({
+          url: boundServer.url,
+          method: "POST",
+          path: "/v1/blocks/has",
+          swarmId: init.swarmId,
+          identity: owner,
+          rawBody: new TextEncoder().encode("{broken-json"),
+          headers: { "content-type": "application/json" },
+        });
+        expect(badJsonRes.status).toBe(400);
+
+        // Oversized join request body (> MAX_JOIN_REQUEST_BODY_BYTES) -> 413 PAYLOAD_TOO_LARGE
+        const hugeJoinBody = new Uint8Array(64 * 1024);
+        const oversizedRes = await signedFetch({
+          url: boundServer.url,
+          method: "POST",
+          path: "/v1/membership/requests/create",
+          owner: owner.publicKey,
+          identity: u1,
+          rawBody: hugeJoinBody,
+          headers: { "content-type": "application/json" },
+        });
+        expect(oversizedRes.status).toBe(413);
+      } finally {
+        await boundServer.close();
+      }
+
+      // trustProxy: true uses rightmost X-Forwarded-For IP for per-IP rate limiting
+      const proxyServer = await startHubServer({
+        hubDir,
+        host: "127.0.0.1",
+        port: 0,
+        trustProxy: true,
+        rateLimitMax: 1,
+      });
+      try {
+        const r1 = await signedFetch({
+          url: proxyServer.url,
+          method: "POST",
+          path: "/v1/membership/requests/create",
+          owner: owner.publicKey,
+          identity: u1,
+          body: { name: "XFF-1" },
+          headers: { "x-forwarded-for": "10.0.0.1, 203.0.113.10" },
+        });
+        expect(r1.status).toBe(202);
+
+        const r2 = await signedFetch({
+          url: proxyServer.url,
+          method: "POST",
+          path: "/v1/membership/requests/create",
+          owner: owner.publicKey,
+          identity: u2,
+          body: { name: "XFF-2" },
+          headers: { "x-forwarded-for": "10.0.0.2, 203.0.113.20" },
+        });
+        expect(r2.status).toBe(202);
+      } finally {
+        await proxyServer.close();
+      }
+    });
+
+    it("enforces DAG/CBOR/reference-hop closure limits, fair global idempotency eviction, staging recovery, and partial CAR batch truncation", async () => {
+      const dir = await makeTempDir();
+      const hubDir = join(dir, "hub-limits");
+      const owner = await createIdentity();
+
+      await initHub({
+        hubDir,
+        name: "Limits Hub",
+        ownerIdentity: owner,
+      });
+
+      // 1. Non-object JSON in hub-staging.json is ignored cleanly; directory at hub-staging.json throws on open
+      await writeFile(join(hubDir, "hub-staging.json"), "[]\n", "utf8");
+      const okEngine = await HubEngine.open({ hubDir });
+      await okEngine.close();
+
+      await rm(join(hubDir, "hub-staging.json"), { force: true });
+      await mkdir(join(hubDir, "hub-staging.json"));
+      await expect(HubEngine.open({ hubDir })).rejects.toThrow();
+      await rm(join(hubDir, "hub-staging.json"), {
+        recursive: true,
+        force: true,
+      });
+
+      // 2. Fair global idempotency eviction when persisted entries exceed MAX_IDEMPOTENCY_GLOBAL (2048)
+      const statePath = join(hubDir, "hub-state.json");
+      const stateJson = JSON.parse(await readFile(statePath, "utf8")) as {
+        idempotency: Record<
+          string,
+          { seq: number; headCid: string; requestHash?: string }
+        >;
+        headCid: string;
+      };
+      for (let m = 0; m < 17; m++) {
+        for (let i = 0; i < 122; i++) {
+          stateJson.idempotency[`member-${m}:k-${i}`] = {
+            seq: 1,
+            headCid: stateJson.headCid,
+          };
+        }
+      }
+      stateJson.idempotency["small-member:keep-me"] = {
+        seq: 1,
+        headCid: stateJson.headCid,
+      };
+      await writeFile(statePath, JSON.stringify(stateJson), "utf8");
+
+      const server = await startHubServer({
+        hubDir,
+        host: "127.0.0.1",
+        port: 0,
+        limits: { maxBatchBytes: 512 * 1024 },
+      });
+      try {
+        // Trigger mutateFs so recordIdempotencyEntry runs global fair eviction
+        const seedBlk = await rawBlock("seed-eviction");
+        await server.engine.putBlocksCar(
+          owner.publicKey,
+          encodeBlocksToCar([seedBlk]),
+        );
+        await server.engine.mutateFs(owner.publicKey, {
+          idempotencyKey: "trigger-evict",
+          ops: [
+            {
+              op: "set",
+              path: "evict/seed.txt",
+              expectedCid: null,
+              targetCid: seedBlk.cid.toString(),
+            },
+          ],
+        });
+        const afterEvict = JSON.parse(await readFile(statePath, "utf8")) as {
+          idempotency: Record<string, unknown>;
+        };
+        expect(Object.keys(afterEvict.idempotency).length).toBeLessThanOrEqual(
+          2048,
+        );
+        expect(afterEvict.idempotency).toHaveProperty("small-member:keep-me");
+
+        // 3. Corrupt DAG-PB and DAG-CBOR blocks rejected during verifyBlockClosurePresent
+        const badPbBytes = new Uint8Array([0xff, 0xff, 0xff, 0xff]);
+        const badPbCid = CID.createV1(
+          dagPb.code,
+          await sha256.digest(badPbBytes),
+        );
+        const badCborBytes = new Uint8Array([0xff, 0xfe]);
+        const badCborCid = CID.createV1(
+          dagCbor.code,
+          await sha256.digest(badCborBytes),
+        );
+        await server.engine.putBlocksCar(
+          owner.publicKey,
+          encodeBlocksToCar([
+            { cid: badPbCid, bytes: badPbBytes },
+            { cid: badCborCid, bytes: badCborBytes },
+          ]),
+        );
+        await expect(
+          server.engine.mutateFs(owner.publicKey, {
+            idempotencyKey: "bad-pb",
+            ops: [
+              {
+                op: "set",
+                path: "bad/pb",
+                expectedCid: null,
+                targetCid: badPbCid.toString(),
+              },
+            ],
+          }),
+        ).rejects.toMatchObject({ status: 400, code: "INVALID_REQUEST" });
+
+        await expect(
+          server.engine.mutateFs(owner.publicKey, {
+            idempotencyKey: "bad-cbor",
+            ops: [
+              {
+                op: "set",
+                path: "bad/cbor",
+                expectedCid: null,
+                targetCid: badCborCid.toString(),
+              },
+            ],
+          }),
+        ).rejects.toMatchObject({ status: 400, code: "INVALID_REQUEST" });
+
+        // 4. Excessive DAG-PB depth (> bundleLimits.depth) rejected
+        let deepCid = seedBlk.cid;
+        const deepBlocks: Array<{ cid: CID; bytes: Uint8Array }> = [];
+        for (let i = 0; i <= bundleLimits.depth; i++) {
+          const bytes = dagPb.encode(
+            dagPb.prepare({
+              Links: [{ Name: "n", Hash: deepCid, Tsize: 1 }],
+            }),
+          );
+          deepCid = CID.createV1(dagPb.code, await sha256.digest(bytes));
+          deepBlocks.push({ cid: deepCid, bytes });
+        }
+        await server.engine.putBlocksCar(
+          owner.publicKey,
+          encodeBlocksToCar(deepBlocks),
+        );
+        await expect(
+          server.engine.mutateFs(owner.publicKey, {
+            idempotencyKey: "too-deep-pb",
+            ops: [
+              {
+                op: "set",
+                path: "bad/deep-pb",
+                expectedCid: null,
+                targetCid: deepCid.toString(),
+              },
+            ],
+          }),
+        ).rejects.toMatchObject({ status: 400, code: "INVALID_REQUEST" });
+
+        // 5. Excessive DAG-CBOR nesting depth (> bundleLimits.depth) rejected
+        let nested: unknown = seedBlk.cid;
+        for (let i = 0; i <= bundleLimits.depth + 1; i++) {
+          nested = [nested];
+        }
+        const deepCborBytes = dagCbor.encode(nested);
+        const deepCborCid = CID.createV1(
+          dagCbor.code,
+          await sha256.digest(deepCborBytes),
+        );
+        await server.engine.putBlocksCar(
+          owner.publicKey,
+          encodeBlocksToCar([{ cid: deepCborCid, bytes: deepCborBytes }]),
+        );
+        await expect(
+          server.engine.mutateFs(owner.publicKey, {
+            idempotencyKey: "too-deep-cbor",
+            ops: [
+              {
+                op: "set",
+                path: "bad/deep-cbor",
+                expectedCid: null,
+                targetCid: deepCborCid.toString(),
+              },
+            ],
+          }),
+        ).rejects.toMatchObject({ status: 400, code: "INVALID_REQUEST" });
+
+        // 6. Excessive Artifact JSON reference chain (> 256 hops) rejected
+        const chainStoreDir = join(dir, "chain-store");
+        const chainStore = new IpfsStore({ dataDir: chainStoreDir });
+        let headArtCid = seedBlk.cid.toString();
+        const chainBlocks = new Map<string, { cid: CID; bytes: Uint8Array }>();
+        try {
+          for (let hop = 0; hop <= 256; hop++) {
+            headArtCid = await createJsonBundle(chainStore, artifactType, {
+              value: headArtCid,
+              hop,
+            });
+            const root = CID.parse(headArtCid).toV1();
+            const rootBytes = await chainStore.block.get(root.toString());
+            chainBlocks.set(root.toString(), { cid: root, bytes: rootBytes });
+            for (const link of dagPb.decode(rootBytes).Links) {
+              const lc = link.Hash.toV1();
+              const lk = lc.toString();
+              if (!chainBlocks.has(lk)) {
+                chainBlocks.set(lk, {
+                  cid: lc,
+                  bytes: await chainStore.block.get(lk),
+                });
+              }
+            }
+          }
+        } finally {
+          await chainStore.close();
+        }
+        const chainArr = [...chainBlocks.values()];
+        for (let offset = 0; offset < chainArr.length; offset += 100) {
+          await server.engine.putBlocksCar(
+            owner.publicKey,
+            encodeBlocksToCar(chainArr.slice(offset, offset + 100)),
+          );
+        }
+        await expect(
+          server.engine.mutateFs(owner.publicKey, {
+            idempotencyKey: "too-many-hops",
+            ops: [
+              {
+                op: "set",
+                path: "bad/hops",
+                expectedCid: null,
+                targetCid: headArtCid,
+              },
+            ],
+          }),
+        ).rejects.toMatchObject({ status: 400, code: "INVALID_REQUEST" });
+
+        // 7. getBlocksCar skips missing blocks and stops cleanly at maxBatchBytes
+        const bigA = new Uint8Array(300 * 1024).fill(1);
+        const bigACid = CID.createV1(rawCodec.code, await sha256.digest(bigA));
+        const bigB = new Uint8Array(300 * 1024).fill(2);
+        const bigBCid = CID.createV1(rawCodec.code, await sha256.digest(bigB));
+        const missingBlk = await rawBlock("never-uploaded");
+        await server.engine.putBlocksCar(
+          owner.publicKey,
+          encodeBlocksToCar([{ cid: bigACid, bytes: bigA }]),
+        );
+        await server.engine.putBlocksCar(
+          owner.publicKey,
+          encodeBlocksToCar([{ cid: bigBCid, bytes: bigB }]),
+        );
+        const partialCar = await server.engine.getBlocksCar(owner.publicKey, {
+          cids: [
+            missingBlk.cid.toString(),
+            bigACid.toString(),
+            bigBCid.toString(),
+          ],
+        });
+        const decodedPartial = await decodeBlocksFromCar(
+          partialCar,
+          DEFAULT_HUB_LIMITS,
+        );
+        expect(decodedPartial).toHaveLength(1);
+        expect(decodedPartial[0]!.cid.toString()).toBe(bigACid.toString());
+      } finally {
+        await server.close();
       }
     });
   },

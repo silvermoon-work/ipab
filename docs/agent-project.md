@@ -1,5 +1,22 @@
 # Project Guidelines
 
+2026-12-17 发布分支门禁策略（`release/*` 专用发布）：本仓库所有 npm 发布
+**仅从专用 `release/*` 分支（如
+`release/0.1.1`、`release/0.2.0`）执行，绝不直接从
+`main` 发布**。`release/*` 分支不合并回 `main`；发布分支上的缺陷修复按需选择性
+`cherry-pick` 回 `main`。`.github/workflows/ci.yaml` 对 `main` 与 `release/*`
+的 `push` / `pull_request` 均触发；`.github/workflows/release-validation.yaml`
+与 `.github/workflows/publish-npm.yaml` 仅接受 `release/*`（显式拒绝 `main`
+及其他非发布分支）。全部 7 个交付包（`@ipab/app-protocol`、`@ipab/ipfs-store`、
+`@ipab/bundle`、`@ipab/bundle-builder`、`@ipab/hub-protocol`、`@ipab/hub`、
+`@ipab/cli`）的 `prepublishOnly` 统一为
+`node ../../scripts/lib/publish-gate.mjs check --workflow ci.yaml --workflow release-validation.yaml`，
+强制校验干净工作区、准确 SHA、`origin/release/*` 祖先关系、同 SHA 最新
+`ci.yaml`（`release/*` `push`）与 `release-validation.yaml`（`release/*`）
+整体 `completed/success`、npm Trusted Publishing OIDC（禁止保存 npm token）、
+fail-closed registry 缺失与内部依赖可用性。此条优先于下文所有早期基于 `main`
+发布的说明与历史记录。
+
 2026-12-17 App 可通过 `ipab.yaml` 的 `session: { singleton: true }` 自声明
 exec 单例；构建写入规范 `resources/ipab-session.v1.json`，与授权
 `capabilities` 独立。核心 Daemon SessionRegistry 按规范 App
@@ -947,37 +964,51 @@ limits 假装修复。真实同机测试只绑 loopback 并清理自己的 PID�
 
 ## Publishing
 
-当前有只读手动 Release validation 和单包 publish-npm workflow，
-五个 code package 已登记交付，根保持 private。
-发版必须从最新 `origin/main` 拉出独立 `release/<target>` 分支锁定主线版本：
-`ci.yaml` 仅对 `main` 推送与目标为 `main` 的 PR 执行日常验证，
-普通分支（包括 `release/*`）推送不自动运行；本地 pre-push 也仅检查包含
-远端 `refs/heads/main` 更新的推送。`release-validation.yaml`
-允许从 `main` 或 `release/*` 分支对准确提交 SHA 手动触发三环境完整验证，产生
-Release verification (v2)；各 workflow 自己传播矩阵失败。发版过程中遇到任何
-gate failure 都在 `release/<target>` 分支上修复并重新验证，不向 `main`
-直接追加试探性修复；release 分支可通过目标为 main 的 PR 获取日常检查反馈，
-完整验证成功后将 `release/<target>` 合并回 `main`（满足
-`publish-gate` 的 `origin/main` 祖先校验），等待最终准确 main SHA 的日常 CI
-成功；若 SHA 改变，重新对该 main SHA 执行完整验证。最终准确提交同时通过
-`ci.yaml` 与 `release-validation.yaml` 后，再推送准确 tag 逐包执行 Trusted
-Publishing，发版完成后保持整个 `release/<target>` 分支已合并回 `main`。
-日常 CI verification (v2) 与旧 Release verification (v1) 不是完整发布证据。
-Trusted Publisher 使用 publish-npm.yaml 和 environment npm，允许直接 npm
-publish。
-每包 deliverable.yaml 只声明 type:npm，tag 为准确 @ipab/<包名>@<版本>，
-从同目录 package.json 派生，tag 后缀必须等于该包准确版本；
-发布 main dispatch 只 dry-run，同一准确 SHA 的日常和完整 workflow 最新整体结果
-都必须 completed/success，由已发布 publish-gate 统一检查。
-RC 从 rc.0 连续增长，用 rc dist-tag；稳定版用 latest。发布前核对目标版本缺失、
-全部 runtime/peer 依赖已存在，registry 失败不代表缺失。
+当前有只读手动 `release-validation.yaml` 和单包 `publish-npm.yaml` workflow，
+全部 7 个内核包（`@ipab/app-protocol`、`@ipab/ipfs-store`、`@ipab/bundle`、
+`@ipab/bundle-builder`、`@ipab/hub-protocol`、`@ipab/hub`、`@ipab/cli`）已登记
+`deliverable.yaml`（`type: npm`），根保持 `private`。
+**所有正式版与 RC 发布仅从专用 `release/*` 分支（如 `release/0.1.1`）执行，
+绝不直接从 `main` 发布。**
+发版从基线拉出独立 `release/<x.y.z>` 分支完成版本准备与缺陷修复；`release/*`
+分支不合并回 `main`，修复按需选择性 `cherry-pick` 回 `main`。
+`ci.yaml` 对 `main` 与 `release/*` 的 `push` / `pull_request`
+均自动执行日常验证；
+本地 `pre-push` hook 仅检查包含远端 `refs/heads/main` 更新的推送。
+`release-validation.yaml` 仅允许从 `release/*` 分支对准确提交 SHA 手动触发
+三环境完整验证（显式拒绝 `main` 及其他分支），核对
+`inputs.sha === GITHUB_SHA === HEAD`
+及 `origin/${GITHUB_REF_NAME}` 祖先关系，产生 `Release verification (v2)`；
+各 workflow 自己传播矩阵失败。
+发版过程中遇到任何 gate failure 都在 `release/<x.y.z>` 分支上修复并重新验证；
+最终准确发布分支提交同时通过 `ci.yaml`（`release/*` `push`）与
+`release-validation.yaml`（`release/*`）后，再推送准确 tag 逐包执行 Trusted
+Publishing。
+日常 `CI verification (v2)` 与旧 `Release verification (v1)` 不是完整发布证据。
+Trusted Publisher 使用 `publish-npm.yaml` 和 `environment: npm`，允许直接
+`npm publish`。
+每包 `deliverable.yaml` 只声明 `type: npm`，tag 为准确 `@ipab/<包名>@<版本>`，
+从同目录 `package.json` 派生，tag 后缀必须等于该包准确版本；
+手动 `workflow_dispatch` 仅允许从 `release/*` 分支触发且始终 `--dry-run`，
+显式拒绝 `main` 及其他分支。
+RC 从 `rc.0` 连续增长，用 `rc` dist-tag；稳定版用
+`latest`。发布前核对目标版本缺失、
+全部 runtime/optional/peer 依赖已存在，registry 失败不代表缺失。
 不复制原仓库的版本／SHA 授权，不自动发布、推 tag、修改已有 dist-tag 或上传远端产物。
-根固定已发布 devtool.publish-gate 0.2.0，五个实际发布包的 prepublishOnly
-准确为 publish-gate check --workflow ci.yaml --workflow
-release-validation.yaml。
-重复 workflow 的整体成功检查由共享门禁提供；旧成功后的新 run/rerun 失败
-必须按失败处理，不搜索历史成功替代。不在 IPAB 重复实现 CI jobs、版本、
-registry、依赖和发布资格检查。workflow 用 publish-gate target --json 选择单包，
-构建／lint 后 native pnpm 目录发布执行真实生命周期；不能发布 tarball 绕过钩子。
-PNPM_CONFIG_* 传递 public/channel/provenance/dry-run 及当前有效 registry，
-main dispatch 始终 dry-run，不自动运行证据 workflow，不授权 IPAB 发版。
+仓库内共享门禁实现位于 `scripts/lib/publish-gate.mjs`（单元测试位于
+`scripts/test/publish-gate.test.mjs`），全部 7 个交付包的 `prepublishOnly`
+准确为
+`node ../../scripts/lib/publish-gate.mjs check --workflow ci.yaml --workflow release-validation.yaml`。
+重复 `--workflow` 为 AND：强制校验 `origin/release/*` 祖先关系、同仓库同完整
+SHA 的最新 `ci.yaml`（`event=push`、`head_branch` 匹配 `^release/.+`）与
+`release-validation.yaml`（`head_branch` 匹配 `^release/.+`）整体
+`completed/success` 及 TOCTOU 复核；旧成功后的新 run/rerun 失败必须按失败处理，
+不搜索历史成功替代。
+`publish-npm.yaml` 在 checkout 后显式拉取
+`+refs/heads/release/*:refs/remotes/origin/release/*`，通过
+`node scripts/lib/publish-gate.mjs target --json` 选择唯一包，构建／lint 后由
+native pnpm 目录发布执行真实 `prepublishOnly`
+生命周期；不能发布 tarball 绕过钩子。
+`PNPM_CONFIG_*` 传递 `public`/channel/`provenance`/dry-run 及官方 npm registry，
+拒绝任何保存的
+`NPM_TOKEN`/`NODE_AUTH_TOKEN`，不自动运行证据 workflow，不授权自动发版。

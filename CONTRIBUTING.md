@@ -41,8 +41,9 @@ extension helper 与有界流仍留在 SDK。两仓不使用持久 `file:`／`li
 
 发布顺序为协议 → 新 App SDK → 按实际依赖需要的上层包／CLI；
 现有其他核心包的新功能发版另行准备，不隐式混入本次契约提取。
-每包都须准确 main SHA 的 main-push CI 与完整 Release 矩阵／聚合检查成功，
-registry 内部依赖可用，再取得准确版本和提交的明确发布授权。
+每包都须在对应 `release/*` 发布分支取得准确 SHA 的 `ci.yaml`（`push`）与完整
+`release-validation.yaml` 矩阵／聚合检查成功，registry 内部依赖可用，
+再取得准确版本和提交的明确发布授权（不直接从 `main` 发布）。
 新增协议 Trusted Publisher 需由 npm 管理员配置为 organization
 `silvermoon-work`、repository `ipab`、workflow `publish-npm.yaml`、
 environment `npm`。
@@ -146,9 +147,10 @@ PATH 中可用。检查复用现有缓存，但首次运行仍需等待完整构
 这是本地提前反馈，不替代远端 CI 和 Node 兼容矩阵；Git 仍允许通过
 `--no-verify` 绕过，不能将 hook 作为强制质量门禁。
 
-远端日常 CI 仅由 main 推送或目标为 main 的 PR 触发；普通分支推送不触发，
-但已有以 main 为目标的 PR 时，推送该 PR 分支仍会触发 PR 检查。
-发布标签触发的 npm workflow 和手动 Release validation 保持不变。
+远端日常 CI（`ci.yaml`）由 `main` 与 `release/*` 的推送或以 `main` / `release/*`
+为目标的 PR 触发；普通开发分支推送不触发，但已有对应 PR 时推送该
+PR 分支仍会触发 PR 检查。`release-validation.yaml` 与 `publish-npm.yaml`
+仅面向 `release/*` 分支（显式拒绝 `main` 及其他非发布分支）。
 
 根 check 依次执行格式、构建、类型、全仓库 lint、成员 unit/mock 测试
 和交付包检查，是提交前的日常质量验证，与 CI 使用的 check-ci 范围一致。
@@ -526,7 +528,8 @@ CLI `0.1.0-rc.10`、Bundle／Builder `0.1.0-rc.9`、Store／Web App `0.1.0-rc.5`
 
 ### 日常快速验证
 
-所有 PR 和 main push 执行冻结安装与 `pnpm check-ci`，保留默认 Node、
+所有指向 `main` 或 `release/*` 的 PR 以及 `main` / `release/*`
+分支 push 执行冻结安装与 `pnpm check-ci`，保留默认 Node、
 22.20.0、24.11.1 三个环境及全部格式、构建、严格类型、type-aware lint
 与包检查。`CI verification (v2)` 要求全部 job/matrix 成功，不是完整发布证据。
 本地 `pnpm check` 使用同一日常范围，不再运行 E2E 或完整覆盖率。
@@ -596,34 +599,33 @@ CLI 完整测试还读取 React Viewer 模板和根 `package.json` 的 `packageM
 
 ### 发布前完整验证（只读）
 
-需要准备发布时，从最新 `origin/main` 拉出独立 `release/<target>`
-分支锁定主线版本，
-在该分支上完成版本候选准备与所有 gate failure 修复；`release/*` 推送不自动
-执行日常 CI，可通过目标为 main 的 PR 获取提前反馈。准备就绪后，从
-**main** 或 **`release/*`** 分支手动触发
-[Release validation](.github/workflows/release-validation.yaml)，输入当前 dispatch
-选定的完整分支 SHA。输入必须等于 workflow 自身 `head_sha`，不能用另一个
-提交的 workflow 状态为目标提交背书；分支前移后需要重新选择并验证新的准确 SHA。
+**IPAB 所有 npm 发布仅从专用 `release/*` 分支（如 `release/0.1.1`、
+`release/0.2.0`）执行，绝不直接从 `main` 发布。**
+需要准备发布时，从基线拉出独立 `release/<x.y.z>` 分支锁定发布线，在该分支上完成
+版本准备与所有 gate failure 修复；`release/*` 分支不合并回
+`main`，修复按需选择性
+`cherry-pick` 回 `main`。每次推送至 `release/*` 均会自动触发日常
+[CI](.github/workflows/ci.yaml)。准备就绪后，仅从目标 **`release/*`**
+分支手动触发
+[Release validation](.github/workflows/release-validation.yaml)（从 `main`
+或其他
+分支触发会被显式拒绝），输入当前 dispatch 选定的完整发布分支 SHA。输入必须等于
+workflow 自身 `head_sha`，不能用另一个提交的 workflow 状态为目标提交背书；
+分支前移后需要重新选择并验证新的准确 SHA。
 
-1. 先核对 dispatch 的准确分支 SHA 与 checkout SHA（`main` 分支同时校验 main
-   ancestry）。
-   完整验证不重新实现日常 CI 证据门禁；两个 workflow 的最新执行结果
-   在实际发布生命周期中由固定已发布的 publish-gate 统一检查。
-   推送 release tag 前，须先将通过全部门禁的 `release/<target>` 分支合并回
-   `main`，
-   使该准确发布提交进入 `origin/main` 历史，满足 `publish-gate` 的 main
-   ancestry 校验。合并后等待该准确 main SHA 的日常 CI 成功；
-   若提交 SHA 改变，须对新的准确 main SHA 重新执行完整 Release validation，
-   不能用 PR 或旧 release 分支 SHA 的成功结果替代发布证据。
+1. 先核对 dispatch 分支匹配 `refs/heads/release/*`、准确 SHA 匹配
+   `inputs.sha === GITHUB_SHA === HEAD`，并拉取校验该 SHA 为
+   `origin/${GITHUB_REF_NAME}` 的祖先。
+   完整验证不重新实现日常 CI 证据门禁；两个 workflow 的最新执行结果在实际发布
+   生命周期中由 `scripts/lib/publish-gate.mjs` 统一检查。
+   推送 release tag 前，目标准确 SHA 必须同时满足：属于至少一个
+   `origin/release/*` 分支祖先，且在同一精确 SHA 上最新 `ci.yaml`（`release/*`
+   `push`）与 `release-validation.yaml`（`release/*`）均为 `completed/success`；
+   不能用 `main`、PR 或旧 SHA 的成功结果替代发布证据。
 2. 冻结安装，在默认 Node、22.20.0、24.11.1 上执行真实
    `pnpm check-release`：格式、构建、类型、lint、完整 test-coverage
    （不带 tag filter，所有测试及四项 90% 覆盖率门槛）、包检查，
-   最后五包 tarball 安装、JS 入口加载和 CLI 版本 smoke。
-   workflow 先从官方 GitHub release 下载当前 CLI 固定版本／架构的 Kubo
-   archive，按随 CLI 交付的 SHA-256 校验，再通过 `IPAB_TEST_KUBO_ARCHIVE`
-   交给内部安装夹具／中断恢复测试。安装器仍复核 checksum、解包、程序版本、
-   repo 格式与所需命令；CLI 不提供归档来源 flag；
-   不依赖共享 runner 的匿名 release API 配额，不降低生产安装验证或改用 mock。
+   最后 7 包 tarball 安装、JS 入口加载和 CLI / Hub smoke。
 3. 只有目标检查与全部完整矩阵成功，才产生 `Release verification (v2)`。
    旧 `Release verification (v1)` 及新的日常汇总均不能单独作为完整发布证据。
 
@@ -642,8 +644,9 @@ Trusted Publisher 的约定为 `silvermoon-work/ipab`、
 `package.json` 读取。发布 tag 为 `@ipab/<包名>@<准确版本>`，
 由准确包名派生，不另配 tagPrefix。一个 tag 只发布一个包；创建并推送 tag 是对准确包、
 版本和提交的显式授权。不得自动创建、移动或批量推送 release tag。
-手动 dispatch 只能从 main 选择自身准确 SHA、包名和版本，始终 `--dry-run`；
-它仍须满足相同的远程证据与依赖可用性门禁。
+手动 `workflow_dispatch` 仅允许从 `release/*` 分支触发（显式拒绝 `main` 及其他
+分支），须提供匹配该发布分支的准确 SHA、包名和版本，始终 `--dry-run`；
+它仍须满足相同的 `origin/release/*` 祖先、远程证据与依赖可用性门禁。
 
 上轮已按 `bundle` → `bundle-builder` → `cli` 顺序发布
 `0.1.0-rc.4`；`ipfs-store` 复用已发布的
@@ -820,40 +823,55 @@ GitHub-hosted runner 的有效 registry 也必须与之相符，不通过 `--reg
 源码与 declaration/source maps 一起交付，
 测试、开发脚本、coverage、配置和依赖目录不进入包。
 
-### 共享发布门禁
+### 发布分支门禁（`scripts/lib/publish-gate.mjs`）
 
-根开发依赖固定已发布的
-`@silvermoon-work/devtool.publish-gate@0.2.0`，不用 dist-tag alias 或同仓候选。
-所有实际发布包准确声明：
+全部 7 个 npm 交付包（`packages/{app-protocol,ipfs-store,bundle,bundle-builder,hub-protocol}`
+与 `apps/{hub,cli}`）的 `package.json` 均准确声明：
 
 ```json
 {
   "scripts": {
-    "prepublishOnly": "publish-gate check --workflow ci.yaml --workflow release-validation.yaml"
+    "prepublishOnly": "node ../../scripts/lib/publish-gate.mjs check --workflow ci.yaml --workflow release-validation.yaml"
   }
 }
 ```
 
-发布 workflow 直接依赖 pnpm 执行包内生命周期，不再比对脚本文本。
-重复 `--workflow` 是 AND：
-共享门禁检查同仓库、同完整 SHA 的最新 workflow run/当前 attempt 整体
-`completed/success`，按文件路径和 API workflow ID 确认身份，并拒绝验证期间
-新增 run/rerun/重建及 API/分页失败。显式模式不限制 event/branch，
-不检查内部 job/矩阵/step，IPAB 不再额外复制这些门禁。
-统一 flaky 规则是取最新执行结果：旧成功之后新 run/rerun 失败就阻断；
-不能搜索“曾经通过”的 run 作为替代，也不会自动触发或重跑验证。
+`publish-npm.yaml` 在 checkout 后显式拉取
+`+refs/heads/release/*:refs/remotes/origin/release/*`，通过
+`node scripts/lib/publish-gate.mjs target --json`
+选择唯一包，构建并 lint 后直接由
+native pnpm 执行包内 `prepublishOnly` 生命周期（不能发布 tarball 绕过钩子）。
+门禁强制保留全部安全不变量并将发布分支锚点收敛为 `origin/release/*`：
+
+- **发布分支专用**：`workflow_dispatch` 仅接受 `refs/heads/release/*` 且要求
+  `inputs.sha === GITHUB_SHA === HEAD`、强制 `--dry-run`；tag 推送要求
+  `HEAD === GITHUB_SHA`、tag 指向精确提交且该提交是至少一个
+  `refs/remotes/origin/release/*` 分支的祖先（显式拒绝 `main` 及非发布分支）。
+- **精确 SHA 双 workflow 证据（AND）**：按文件路径与 API workflow ID 确认身份，
+  要求同仓库、同完整 SHA 的最新 `ci.yaml`（必须为 `release/*` 分支 `push`
+  事件）与
+  `release-validation.yaml`（必须在 `release/*` 分支执行）均为
+  `completed/success`，
+  并在 registry 检查前后执行 TOCTOU 复核，拒绝验证期间新增 run/rerun/重建及
+  API/分页失败；旧成功后的新 run/rerun 失败直接阻断，不搜索历史成功替代。
+- **OIDC 与 fail-closed 资格校验**：要求 `id-token: write`
+  OIDC 环境变量并拒绝任何
+  `NPM_TOKEN` / `NODE_AUTH_TOKEN`；核对干净工作区、非 private 公开包身份、唯一
+  `deliverable.yaml`（`type: npm`）、`latest`（稳定版）与 `rc`（`-rc.N` 从
+  `rc.0`
+  连续增长）通道、官方 npm
+  registry 与无 scope 重定向、npm 目标版本缺失（严格区分
+  404 `Not found` 与 HTTP 错误，fail-closed）以及全部 runtime / optional / peer
+  依赖（含解析后的 `workspace:*` 与 `catalog:`）已在 npm 上可用。
 
 标准 `PNPM_CONFIG_REGISTRY/ACCESS/TAG/PROVENANCE/DRY_RUN` 环境配置传入生命周期，
-发布专用 registry 为官方 npm，并与 publishConfig 一致，provenance 固定 true，
-手动 dispatch 的 dry-run 固定 true，只有显式 tag 授权才是 false。
+发布专用 registry 为官方 npm，并与 `publishConfig` 一致，`provenance` 固定
+`true`，
+手动 dispatch 的 `dry-run` 固定 `true`，只有显式 tag 授权才是 `false`。
 `PACKAGE_INPUT` 传准确包名，Actions token 以 `GITHUB_TOKEN` 提供；
 不保存 npm token，不使用 `--ignore-scripts`，也不自动运行/重跑证据 workflow。
-本地测试以 native pnpm 临时目录 dry-run 验证安装后的门禁拒绝非 Actions 上下文，
-不假装本地通过了完整远端发布授权。
-
-安装该明确选定的新正式版时，仅为准确
-`@silvermoon-work/devtool.publish-gate@0.2.0` 保留 release-age 例外，
-替换原 RC 例外；它只允许消费此已发布版本，不关闭全局 supply-chain 策略。
-IPAB 发布仍须另行授权，不因接入或门禁检查成功自动发布。
+单元测试位于 `scripts/test/publish-gate.test.mjs`，可通过
+`node --test scripts/test/publish-gate.test.mjs` 验证全部正反向门禁路径。
+IPAB 发布仍须另行授权，不因门禁检查成功自动发布。
 
 代理先读 [AGENTS.md](AGENTS.md) 和 [项目指导](docs/agent-project.md)。

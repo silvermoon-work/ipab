@@ -38,6 +38,13 @@ SDK 仓并兼容重导出协议。新协议初始候选尚未发布，SDK regist
 App SDK Publisher 归属与后续逐包发布要求见
 [发布交接](../CONTRIBUTING.md#layer-0-abi-跨仓边界与发布交接)；迁移本身不是发版。
 
+> **发布分支策略（2026-12-17 起生效）**：核心仓所有 npm 发布均仅从专用
+> `release/*` 分支（如 `release/0.1.1`、`release/0.2.0`）执行，绝不直接从
+> `main` 发布；`release/*` 分支不合并回 `main`，修复按需选择性 `cherry-pick`
+> 回 `main`。详见
+> [发布分支门禁](../CONTRIBUTING.md#发布分支门禁scriptslibpublish-gatemjs)
+> 与 [项目指导](agent-project.md)。下文 M0–M4 里程碑保留历史记录。
+
 ## 里程碑规划
 
 总追踪 Idea：`202612061518501a`（`ga-release-roadmap`）。

@@ -49,7 +49,7 @@
     "directory": "packages/hub-protocol"
   },
   "scripts": {
-    "prepublishOnly": "publish-gate check --workflow ci.yaml --workflow release-validation.yaml",
+    "prepublishOnly": "node ../../scripts/lib/publish-gate.mjs check --workflow ci.yaml --workflow release-validation.yaml",
     "build": "tsc --project tsconfig.build.json",
     "lint-package": "publint --strict",
     "typecheck": "tsc --noEmit --project tsconfig.json",

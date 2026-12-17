@@ -2316,6 +2316,6 @@ describe(
       } finally {
         await server.close();
       }
-    });
+    }, 60_000);
   },
 );

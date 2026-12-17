@@ -240,6 +240,8 @@ import {
   type Association,
   type RunRecord,
 } from "./state.js";
+import { openStateStorage } from "./state-storage.js";
+import { privateDirectory } from "./swarm-files.js";
 import { manageSkills, syncDaemonSkills } from "./skills.js";
 import { inspectTemplate } from "./templates.js";
 import { templateOutputTree } from "./template-presentation.js";
@@ -1328,11 +1330,16 @@ export class DaemonService {
       });
     const ownsState = !options.state;
     const builtins = await builtinContent();
-    const state =
-      options.state ??
-      new State(stateDir, builtins.apps, env, (db) =>
+    let state: State;
+    if (options.state) {
+      state = options.state;
+    } else {
+      openStateStorage(stateDir, env);
+      await privateDirectory(stateDir, "swarm-daemon");
+      state = new State(stateDir, builtins.apps, env, (db) =>
         telemetry.wrapDatabase(db, "state"),
       );
+    }
     const ownsStore = !options.store;
     const service = new DaemonService(
       stateDir,

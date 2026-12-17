@@ -183,6 +183,41 @@ describe("account-only secret files", { tags: ["mock"] }, () => {
       Object.defineProperty(runtime.process, "platform", platform);
     }
   });
+  it("enforces Windows Owner SID verification even when inherit=false and guards SystemRoot fallback (ARCH-042)", async () => {
+    const platform = Object.getOwnPropertyDescriptor(
+      runtime.process,
+      "platform",
+    )!;
+    const savedSystemRoot = runtime.process.env.SystemRoot;
+    const savedWindir = runtime.process.env.windir;
+    Object.defineProperty(runtime.process, "platform", {
+      configurable: true,
+      value: "win32",
+    });
+    delete runtime.process.env.SystemRoot;
+    delete runtime.process.env.windir;
+    try {
+      await requireAccountOnly("secret-key.json");
+      expect(spawn).toHaveBeenCalledTimes(1);
+      const [executable, args] = vi.mocked(spawn).mock.calls[0]!;
+      expect(executable).toMatch(
+        /^C:\\Windows[\\/]+System32[\\/]+WindowsPowerShell[\\/]+v1\.0[\\/]+powershell\.exe$/i,
+      );
+      const encoded = args[args.indexOf("-EncodedCommand") + 1]!;
+      const decoded = Buffer.from(encoded, "base64").toString("utf16le");
+      const checkIdx = decoded.indexOf("elseif ($op -eq 'check')");
+      const ownerIdx = decoded.indexOf("$acl.GetOwner($sidType)", checkIdx);
+      const inheritIdx = decoded.indexOf("if ($inherit)", checkIdx);
+      expect(checkIdx).toBeGreaterThan(-1);
+      expect(ownerIdx).toBeGreaterThan(checkIdx);
+      expect(inheritIdx).toBeGreaterThan(ownerIdx);
+    } finally {
+      Object.defineProperty(runtime.process, "platform", platform);
+      if (savedSystemRoot !== undefined)
+        runtime.process.env.SystemRoot = savedSystemRoot;
+      if (savedWindir !== undefined) runtime.process.env.windir = savedWindir;
+    }
+  });
   it("does not read a malformed secret path", async () => {
     vi.mocked(lstat).mockResolvedValue({
       ...regular(),

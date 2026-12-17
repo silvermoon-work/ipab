@@ -21,6 +21,7 @@ const ports = vi.hoisted(() => ({
   protect: vi.fn<(path: string, directory?: boolean) => Promise<void>>(),
   batch:
     vi.fn<(paths: readonly IdentityModule.ProtectedPath[]) => Promise<void>>(),
+  verify: vi.fn<(paths: readonly string[]) => Promise<void>>(),
   secure: vi.fn<(path: string, directory?: boolean) => Promise<void>>(),
   exec: vi.fn<(sql: string) => void>(),
   close: vi.fn<() => void>(),
@@ -32,6 +33,7 @@ vi.mock("../src/identity.js", async () => ({
   ...(await vi.importActual<typeof IdentityModule>("../src/identity.js")),
   protectedPath: ports.protect,
   protectedPaths: ports.batch,
+  verifyAccountOnlyPaths: ports.verify,
   secureNew: ports.secure,
 }));
 vi.mock("node:sqlite", () => ({
@@ -76,6 +78,7 @@ describe(
       ports.renameErrors = [];
       ports.protect.mockResolvedValue();
       ports.batch.mockResolvedValue();
+      ports.verify.mockResolvedValue();
       ports.secure.mockResolvedValue();
       const root = resolve(".test-work");
       await mkdir(root, { recursive: true });
@@ -122,6 +125,10 @@ describe(
       expect(await readPrivate(directory, "valid")).toEqual({
         request: "exact",
       });
+      ports.verify.mockRejectedValueOnce(new Error("not account-only"));
+      await expect(readPrivate(directory, "valid")).rejects.toThrow(
+        "not account-only",
+      );
     });
     it("atomically replaces state while failed protection or rename preserves the old target and cleans its temporary file", async () => {
       await writePrivate(directory, "record", { epoch: 1 });

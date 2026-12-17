@@ -46,6 +46,9 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
         $path = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($parts[$i]))
         if ([IO.Directory]::Exists($path)) { $acl = [IO.Directory]::GetAccessControl($path) }
         else { $acl = [IO.File]::GetAccessControl($path) }
+        if ($acl.GetOwner($sidType).Value -ne $sid.Value) {
+          throw 'Path must belong to the current OS account'
+        }
         $rules = $acl.GetAccessRules($true, $true, $sidType)
         foreach ($rule in $rules) {
           if ($rule.AccessControlType -eq 'Allow' -and $rule.IdentityReference.Value -ne $sid.Value) {
@@ -53,9 +56,6 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
           }
         }
         if ($inherit) {
-          if ($acl.GetOwner($sidType).Value -ne $sid.Value) {
-            throw 'Directory must belong to the current OS account'
-          }
           $inheritable = $false
           foreach ($rule in $rules) {
             if ($rule.AccessControlType -eq 'Allow' -and
@@ -93,16 +93,19 @@ function encodePath(path: string): string {
 }
 
 function powershellExecutable(): string {
-  const systemRoot = runtime.process.env.SystemRoot;
-  return systemRoot
-    ? join(
-        systemRoot,
-        "System32",
-        "WindowsPowerShell",
-        "v1.0",
-        "powershell.exe",
-      )
-    : "powershell.exe";
+  const candidate = (
+    runtime.process.env.SystemRoot ||
+    runtime.process.env.windir ||
+    ""
+  ).trim();
+  const systemRoot = /^[A-Za-z]:\\/.test(candidate) ? candidate : "C:\\Windows";
+  return join(
+    systemRoot,
+    "System32",
+    "WindowsPowerShell",
+    "v1.0",
+    "powershell.exe",
+  );
 }
 
 function workerCwd(): string {

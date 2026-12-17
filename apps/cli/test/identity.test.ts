@@ -3,6 +3,7 @@ import { mkdir, mkdtemp, rename, rm, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import {
   accountIdentity,
+  clearVerifiedPathPermissionsCache,
   isVerifiedPrivateDirectory,
   readIdentityFile,
   recordVerifiedPrivateDirectorySync,
@@ -149,12 +150,16 @@ it(
     const denied = Object.assign(new Error("permission denied"), {
       code: "EACCES",
     });
-    await writeFile(file, "{}");
+    await writeFile(file, "{}", { mode: 0o600 });
+    const permissions = vi
+      .spyOn(protectedFiles, "requireAccountOnlyMany")
+      .mockResolvedValue();
     const read = vi.spyOn(files, "readFile").mockRejectedValueOnce(denied);
     try {
       await expect(readIdentityFile(file)).rejects.toBe(denied);
     } finally {
       read.mockRestore();
+      permissions.mockRestore();
       await rm(directory, { recursive: true, force: true });
     }
   },
@@ -175,12 +180,18 @@ it(
         .spyOn(protectedFiles, "requireAccountOnlyMany")
         .mockRejectedValue(new Error("not account-only"));
       try {
+        // Cached stat fingerprint avoids redundant ACL calls when unchanged.
         expect((await accountIdentity(env)).publicKey).toBe(first.publicKey);
         expect(permissions).not.toHaveBeenCalled();
+        // Explicit verifyPermissions=true forces an uncached check.
         await expect(accountIdentity(env, false, true)).rejects.toThrow(
           "not account-only",
         );
         expect(permissions).toHaveBeenCalledOnce();
+        // Default runtime accountIdentity verifies permissions on cache miss / new process (ARCH-042).
+        clearVerifiedPathPermissionsCache();
+        await expect(accountIdentity(env)).rejects.toThrow("not account-only");
+        expect(permissions).toHaveBeenCalledTimes(2);
       } finally {
         permissions.mockRestore();
       }

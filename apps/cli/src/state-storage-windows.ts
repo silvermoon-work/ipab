@@ -135,12 +135,6 @@ function Check-Path($path) {
   }
   if ($acl.GetOwner($sidType).Value -ne $sid.Value) { throw 'Invalid owner' }
   if ($env:IPAB_STATE_ACTION -eq 'owners') { return }
-  if ($dir -and $path -ne $root -and $leaf -notin 'runtime','logs') {
-    if ($leaf -eq 'swarm-daemon' -and (Test-InheritablePrivateDir $path $attrs $acl)) {
-      $script:verifiedPrivateDirs += $leaf
-    }
-    return
-  }
   $private = $false
   $raw = [Security.AccessControl.RawSecurityDescriptor]::new($acl.GetSecurityDescriptorBinaryForm(),0)
   foreach ($ace in $raw.DiscretionaryAcl) {
@@ -152,7 +146,7 @@ function Check-Path($path) {
     if (!$repair -or (!$managed -and !$private)) { throw 'Not account-only' }
     return @{path=$path; dir=$dir}
   }
-  if ($dir -and $path -ne $root -and $leaf -in 'runtime','logs' -and (Test-InheritablePrivateDir $path $attrs $acl)) {
+  if ($dir -and $path -ne $root -and ($allowedDirs -contains $leaf) -and (Test-InheritablePrivateDir $path $attrs $acl)) {
     $script:verifiedPrivateDirs += $leaf
   }
 }

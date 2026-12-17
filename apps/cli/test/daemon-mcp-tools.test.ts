@@ -36,7 +36,11 @@ import { content, importFiles } from "./helpers.js";
 
 vi.mock("../src/identity.js", async (original) => {
   const identity = await original<typeof IdentityModule>();
-  return { ...identity, secureNew: identity.protectedPath };
+  return {
+    ...identity,
+    secureNew: identity.protectedPath,
+    verifyAccountOnlyPaths: () => Promise.resolve(),
+  };
 });
 
 vi.mock("../src/state-storage-windows.js", () => ({

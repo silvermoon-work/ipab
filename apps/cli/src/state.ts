@@ -33,7 +33,7 @@ import {
   type SessionNoteSnapshot,
   type SetSessionNoteResult,
 } from "./session-note.js";
-import { openStateStorage } from "./state-storage.js";
+import { openStateStorage, refreshVerifiedStateRoot } from "./state-storage.js";
 
 export interface Association {
   schemaCid: string;
@@ -290,6 +290,7 @@ export class State {
   }
   close(): void {
     this.db.close();
+    refreshVerifiedStateRoot(this.directory);
   }
   transaction<T>(operation: () => T): T {
     if (this.transactionDepth > 0) {

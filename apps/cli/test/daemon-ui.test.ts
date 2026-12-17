@@ -35,7 +35,11 @@ vi.mock("node:child_process", async (original) => ({
 }));
 vi.mock("../src/identity.js", async (original) => {
   const identity = await original<typeof Identity>();
-  return { ...identity, secureNew: identity.protectedPath };
+  return {
+    ...identity,
+    secureNew: identity.protectedPath,
+    verifyAccountOnlyPaths: () => Promise.resolve(),
+  };
 });
 
 function rawRequest(options: {

@@ -7,6 +7,7 @@ import {
   protectedPath,
   protectedPaths,
   secureNew,
+  verifyAccountOnlyPaths,
   type ProtectedPath,
 } from "./identity.js";
 import { HostError } from "./host-error.js";
@@ -55,6 +56,10 @@ export async function readPrivate<T>(
       throw cause;
     }
     await protectedPaths([{ path }, ...additionalPaths]);
+    await verifyAccountOnlyPaths([
+      path,
+      ...additionalPaths.map((entry) => entry.path),
+    ]);
   } else {
     try {
       await protectedPath(path);
@@ -62,6 +67,7 @@ export async function readPrivate<T>(
       if (nodeError(cause, "ENOENT")) return undefined;
       throw cause;
     }
+    await verifyAccountOnlyPaths([path]);
   }
   if ((await lstat(path)).size > maximumBytes)
     throw new HostError("Protected state is oversized.");

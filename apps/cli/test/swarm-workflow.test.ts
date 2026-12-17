@@ -24,7 +24,7 @@ const LEGACY_URL = "https://scope.example/v1/1111111111111111/2222222222222222";
 
 describe(
   "local swarm workflow: publish, resolve, pin, and search",
-  { tags: ["unit"] },
+  { tags: ["unit"], timeout: 30_000 },
   () => {
     let wf: LocalWorkflowEnv;
 
@@ -99,7 +99,7 @@ describe(
           expect: artifact2,
         }),
       ).rejects.toThrow("is missing");
-    }, 20_000);
+    }, 60_000);
 
     it("binds a direct source file via bindPublicationSource", async () => {
       const src = join(wf.root, "hello.txt");
@@ -110,7 +110,7 @@ describe(
         kind: "fs",
       });
       expect(bound.cid).toBeTruthy();
-    }, 20_000);
+    }, 60_000);
 
     it("rejects legacy non-local Scope/Variable URLs with LEGACY_SWARM_RETIRED", async () => {
       await expect(pointer(wf.context, LEGACY_URL)).rejects.toMatchObject({

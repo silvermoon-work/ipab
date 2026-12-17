@@ -806,6 +806,7 @@ export interface SessionRegistryOptions {
   readonly openBrowserUrl?: (url: string) => void;
   readonly getRunRecord?: (runId: string) => RunRecord | undefined;
   readonly embedLimits?: Partial<EmbedLimitsConfig>;
+  readonly getMaxEmbedsPerParent?: () => number;
   readonly getBuiltinConsoleCid?: () => string | null;
   readonly isRunEmbedCapable?: (runId: string, appCid: string) => boolean;
   readonly resolveScopedTarget?: (
@@ -2385,6 +2386,8 @@ export class SessionRegistry implements EmbedRegistryHost {
   private readonly openBrowserUrlFn: ((url: string) => void) | undefined;
   private readonly getRunRecord:
     ((runId: string) => RunRecord | undefined) | undefined;
+  private readonly getMaxEmbedsPerParentFn: (() => number) | undefined;
+  private readonly hasExplicitMaxEmbedsPerParent: boolean;
   private readonly getBuiltinConsoleCidFn: (() => string | null) | undefined;
   private readonly isRunEmbedCapableFn: SessionRegistryOptions["isRunEmbedCapable"];
   private readonly resolveScopedTarget: SessionRegistryOptions["resolveScopedTarget"];
@@ -2444,6 +2447,9 @@ export class SessionRegistry implements EmbedRegistryHost {
     this.onDiagnostic = options.onDiagnostic ?? (() => {});
     this.getDaemonPortFn = options.getDaemonPort;
     this.openBrowserUrlFn = options.openBrowserUrl;
+    this.getMaxEmbedsPerParentFn = options.getMaxEmbedsPerParent;
+    this.hasExplicitMaxEmbedsPerParent =
+      options.embedLimits?.maxEmbedsPerParent !== undefined;
     this.getBuiltinConsoleCidFn = options.getBuiltinConsoleCid;
     this.isRunEmbedCapableFn = options.isRunEmbedCapable;
     this.resolveScopedTarget = options.resolveScopedTarget;
@@ -7732,6 +7738,16 @@ export class SessionRegistry implements EmbedRegistryHost {
 
   getDaemonPort(): number | null {
     return this.getDaemonPortFn?.() ?? null;
+  }
+
+  getMaxEmbedsPerParent(): number {
+    if (this.hasExplicitMaxEmbedsPerParent) {
+      return this.embedManager.limits.maxEmbedsPerParent;
+    }
+    if (this.getMaxEmbedsPerParentFn) {
+      return this.getMaxEmbedsPerParentFn();
+    }
+    return this.embedManager.limits.maxEmbedsPerParent;
   }
 
   getBuiltinConsoleCid(): string | null {

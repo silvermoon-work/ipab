@@ -903,15 +903,16 @@ ipab daemon run      # 前台运行（不支持 --json）
 `store.gateway` 为可选只读 HTTP(S) Gateway URL（`IPAB_STORE_GATEWAY` / 用户配置
 `ipab config set store.gateway <URL>`），仅用于本地缺块时校验拉取。
 
-| 配置键               | 默认      | 值域／环境变量                                              |
-| -------------------- | --------- | ----------------------------------------------------------- |
-| `swarm.default`      | `local`   | 默认 Swarm 别名或 URL                                       |
-| `swarm.syncInterval` | `60`      | 同步间隔秒数，1–86400；`IPAB_SWARM_SYNC_INTERVAL`           |
-| `store.gateway`      | `null`    | 只读 HTTP(S) Gateway URL 或 `default`；`IPAB_STORE_GATEWAY` |
-| `history.enabled`    | `true`    | `true/false`；`IPAB_HISTORY_ENABLED`                        |
-| `history.limit`      | `20`      | 正的安全整数；`IPAB_HISTORY_LIMIT`                          |
-| `output.retention`   | `history` | `history/none`；`IPAB_OUTPUT_RETENTION`                     |
-| `bundle.outputDir`   | `dist`    | 非空目录路径；`IPAB_BUNDLE_OUTPUT_DIR`                      |
+| 配置键               | 默认      | 值域／环境变量                                                                                                                         |
+| -------------------- | --------- | -------------------------------------------------------------------------------------------------------------------------------------- |
+| `embed.maxPerParent` | `4`       | 单父会话最大并发嵌入数（非负安全整数，`0` 或 `unlimited` 关闭上限，`default` 恢复默认，修改后免重启生效）；`IPAB_EMBED_MAX_PER_PARENT` |
+| `swarm.default`      | `local`   | 默认 Swarm 别名或 URL                                                                                                                  |
+| `swarm.syncInterval` | `60`      | 同步间隔秒数，1–86400；`IPAB_SWARM_SYNC_INTERVAL`                                                                                      |
+| `store.gateway`      | `null`    | 只读 HTTP(S) Gateway URL 或 `default`；`IPAB_STORE_GATEWAY`                                                                            |
+| `history.enabled`    | `true`    | `true/false`；`IPAB_HISTORY_ENABLED`                                                                                                   |
+| `history.limit`      | `20`      | 正的安全整数；`IPAB_HISTORY_LIMIT`                                                                                                     |
+| `output.retention`   | `history` | `history/none`；`IPAB_OUTPUT_RETENTION`                                                                                                |
+| `bundle.outputDir`   | `dist`    | 非空目录路径；`IPAB_BUNDLE_OUTPUT_DIR`                                                                                                 |
 
 `config get [KEY]` 显示有效值与 `flag/env/user/default`
 来源；`config set KEY VALUE`

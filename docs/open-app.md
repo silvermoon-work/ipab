@@ -554,8 +554,12 @@ child startup budget plus `initHandshakeTimeoutMs`, while attaching an existing
 session uses `initHandshakeTimeoutMs`) without revoking the parent embedding
 scope—check child startup health before retrying. Check type bindings for
 `EMBED_NO_APP_BOUND`, the selected view for `EMBED_NO_UI`, and release unneeded
-attachments for `EMBED_QUOTA_EXCEEDED`. New hosts do not impose a depth limit;
-old configuration and errors are compatibility data only.
+attachments for `EMBED_QUOTA_EXCEEDED` (or adjust the per-parent concurrent
+embed limit via `embed.maxPerParent` / `IPAB_EMBED_MAX_PER_PARENT`, using `0` or
+`unlimited` to disable the limit without restarting the Daemon; this resource
+limit is independent of the `IPAB_SESSION_EMBED_ALLOWLIST` capability
+authorization gate). New hosts do not impose a depth limit; old configuration
+and errors are compatibility data only.
 
 These names are **internal host grants for the built-in Console**, not an author
 permission menu. Legacy spellings and mixed invalid arrays are rejected. There

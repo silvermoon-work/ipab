@@ -5204,5 +5204,172 @@ describe("daemon HTTP loopback API and client", { tags: ["unit"] }, () => {
     });
     spy.mockRestore();
   });
+
+  it("TC-05: dynamically updates embed.maxPerParent via /v1/host/config without restarting Daemon", async () => {
+    const { client } = await mountDaemon();
+    const api = service!;
+    const registry = api.sessionRegistry;
+
+    // 1. Default config is 4
+    const initial = await client.request<{
+      key: string;
+      value: unknown;
+      source: string;
+    }>("GET", "/v1/host/config?key=embed.maxPerParent");
+    expect(initial).toEqual({
+      key: "embed.maxPerParent",
+      value: 4,
+      source: "default",
+    });
+
+    // Prepare parent (console) and 6 child sessions on the same live Daemon
+    const consoleAppCid = await makeAppBundle(store!, "void 0;");
+    api.state.setConfig("console.cid", consoleAppCid);
+    const childAppCid = await makeAppBundle(store!, "void 1;");
+
+    const parentRun = await client.runs.prepare({
+      origin: "exec",
+      appCid: consoleAppCid,
+      history: false,
+      retain: false,
+    });
+    await registry.registerCliSession({
+      runId: parentRun.runId,
+      mode: "exec",
+      appCid: consoleAppCid,
+    });
+
+    const childIds: string[] = [];
+    for (let i = 0; i < 6; i++) {
+      const childRun = await client.runs.prepare({
+        origin: "exec",
+        appCid: childAppCid,
+        history: false,
+        retain: false,
+      });
+      await registry.registerCliSession({
+        runId: childRun.runId,
+        mode: "exec",
+        appCid: childAppCid,
+      });
+      childIds.push(childRun.runId);
+    }
+
+    const origRecord = registry.getEmbedSessionRecord.bind(registry);
+    vi.spyOn(registry, "getEmbedSessionRecord").mockImplementation((id) => {
+      const rec = origRecord(id);
+      return rec && childIds.includes(id)
+        ? { ...rec, views: [{ uri: "ui://child", name: "Child" }] }
+        : rec;
+    });
+    vi.spyOn(registry, "ensureSessionReady").mockResolvedValue(undefined);
+    vi.spyOn(registry, "fetchViewHtml").mockImplementation((sessionId) =>
+      Promise.resolve({
+        sessionId,
+        viewUri: "ui://child",
+        mimeType: "text/html",
+        html: "<!DOCTYPE html><html><body>Child</body></html>",
+        webUrl: null,
+      }),
+    );
+
+    // 2. Set limit to 2 -> 2 succeed, 3rd fails with maxEmbedsPerParent === 2
+    await client.request("PUT", "/v1/host/config/embed.maxPerParent", {
+      value: 2,
+    });
+    await registry.embedManager.openEmbed(
+      parentRun.runId,
+      { kind: "session", sessionId: childIds[0]! },
+      { kind: "privileged-console" },
+    );
+    await registry.embedManager.openEmbed(
+      parentRun.runId,
+      { kind: "session", sessionId: childIds[1]! },
+      { kind: "privileged-console" },
+    );
+    await expect(
+      registry.embedManager.openEmbed(
+        parentRun.runId,
+        { kind: "session", sessionId: childIds[2]! },
+        { kind: "privileged-console" },
+      ),
+    ).rejects.toMatchObject({
+      code: "EMBED_QUOTA_EXCEEDED",
+      details: {
+        parentSessionId: parentRun.runId,
+        maxEmbedsPerParent: 2,
+        activeEmbeds: 2,
+      },
+    });
+
+    // 3. Set limit to "unlimited" (persisted as 0) without restart -> open 3 more (total 5)
+    const unlimitedRes = await client.request<{
+      key: string;
+      value: unknown;
+      source: string;
+    }>("PUT", "/v1/host/config/embed.maxPerParent", { value: "unlimited" });
+    expect(unlimitedRes).toMatchObject({
+      key: "embed.maxPerParent",
+      value: 0,
+      source: "user",
+    });
+    for (const childId of childIds.slice(2, 5)) {
+      await registry.embedManager.openEmbed(
+        parentRun.runId,
+        { kind: "session", sessionId: childId },
+        { kind: "privileged-console" },
+      );
+    }
+    expect(origRecord(parentRun.runId)?.childEmbedIds.size).toBe(5);
+
+    // 4. Lower limit to 1 without restart -> existing 5 stay mounted, 6th rejected with maxEmbedsPerParent === 1
+    await client.request("PUT", "/v1/host/config/embed.maxPerParent", {
+      value: 1,
+    });
+    expect(origRecord(parentRun.runId)?.childEmbedIds.size).toBe(5);
+    await expect(
+      registry.embedManager.openEmbed(
+        parentRun.runId,
+        { kind: "session", sessionId: childIds[5]! },
+        { kind: "privileged-console" },
+      ),
+    ).rejects.toMatchObject({
+      code: "EMBED_QUOTA_EXCEEDED",
+      details: {
+        parentSessionId: parentRun.runId,
+        maxEmbedsPerParent: 1,
+        activeEmbeds: 5,
+      },
+    });
+
+    // 5. Reject invalid "-1" without overwriting existing value (1), then DELETE resets to default 4
+    await expect(
+      client.request("PUT", "/v1/host/config/embed.maxPerParent", {
+        value: "-1",
+      }),
+    ).rejects.toMatchObject({ exitCode: 2 });
+    const afterInvalid = await client.request<{
+      key: string;
+      value: unknown;
+      source: string;
+    }>("GET", "/v1/host/config?key=embed.maxPerParent");
+    expect(afterInvalid).toEqual({
+      key: "embed.maxPerParent",
+      value: 1,
+      source: "user",
+    });
+
+    await client.request("DELETE", "/v1/host/config/embed.maxPerParent");
+    const afterReset = await client.request<{
+      key: string;
+      value: unknown;
+      source: string;
+    }>("GET", "/v1/host/config?key=embed.maxPerParent");
+    expect(afterReset).toEqual({
+      key: "embed.maxPerParent",
+      value: 4,
+      source: "default",
+    });
+  });
 });
 import type { JsonRpcMessage } from "@ipab/app-protocol";

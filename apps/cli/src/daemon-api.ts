@@ -247,6 +247,7 @@ import { resolveEmbedGrant, snapshotEmbedPolicy } from "./app-capabilities.js";
 import type { PreparedRun } from "./daemon-client.js";
 import type { DaemonMcpBackend } from "./daemon-mcp.js";
 import {
+  DEFAULT_EMBED_LIMITS_CONFIG,
   EmbedSessionError,
   IPAB_EMBED_CAPABILITY,
   IPAB_EMBED_CHANNEL_NAME,
@@ -1042,6 +1043,7 @@ export class DaemonService {
         return row ? this.state.run(runId) : undefined;
       },
       getDaemonPort: () => this.daemonPort,
+      getMaxEmbedsPerParent: () => this.configuredMaxEmbedsPerParent(),
       getBuiltinConsoleCid: () => this.configuredConsoleCid(),
       isRunEmbedCapable: (runId, appCid) => {
         const active = this.activeRuns.get(runId);
@@ -1521,6 +1523,13 @@ export class DaemonService {
     return this.effectiveItems({ includeSecrets: false }).find(
       (item) => item.key === key,
     )!.value;
+  }
+
+  private configuredMaxEmbedsPerParent(): number {
+    const value = this.configValue("embed.maxPerParent");
+    return typeof value === "number"
+      ? value
+      : DEFAULT_EMBED_LIMITS_CONFIG.maxEmbedsPerParent;
   }
 
   private configuredConsoleCid(): string | null {

@@ -434,6 +434,7 @@ const DEFAULT_EMBED_SPAWN_STARTUP_FALLBACK_MS = 15_000;
 
 export interface EmbedRegistryHost {
   getStartupTimeoutMs?(): number;
+  getMaxEmbedsPerParent?(): number;
   retainEmbedSave?(
     parent: string,
     child: string,
@@ -748,7 +749,7 @@ export function resolveEmbedLimitsConfig(
   input?: Partial<EmbedLimitsConfig>,
 ): EmbedLimitsConfig {
   return {
-    maxEmbedsPerParent: assertPositiveInteger(
+    maxEmbedsPerParent: assertNonNegativeInteger(
       input?.maxEmbedsPerParent ??
         DEFAULT_EMBED_LIMITS_CONFIG.maxEmbedsPerParent,
       "limits.maxEmbedsPerParent",
@@ -1077,6 +1078,13 @@ export class EmbedSessionManager {
     return ancestors;
   }
 
+  private resolveEffectiveMaxEmbedsPerParent(): number {
+    const dynamic = this.host.getMaxEmbedsPerParent?.();
+    return dynamic !== undefined
+      ? assertNonNegativeInteger(dynamic, "limits.maxEmbedsPerParent")
+      : this.limits.maxEmbedsPerParent;
+  }
+
   private assertParentCanEmbed(
     parent: EmbedHostSessionRecord,
     pending = 0,
@@ -1088,13 +1096,17 @@ export class EmbedSessionManager {
         { sessionId: parent.sessionId, status: parent.status },
       );
     }
-    if (parent.childEmbedIds.size + pending >= this.limits.maxEmbedsPerParent) {
+    const maxEmbedsPerParent = this.resolveEffectiveMaxEmbedsPerParent();
+    if (
+      maxEmbedsPerParent > 0 &&
+      parent.childEmbedIds.size + pending >= maxEmbedsPerParent
+    ) {
       throw new EmbedSessionError(
         "EMBED_QUOTA_EXCEEDED",
-        `Parent session "${parent.sessionId}" reached the maximum concurrent embedded sessions (${String(this.limits.maxEmbedsPerParent)}).`,
+        `Parent session "${parent.sessionId}" reached the maximum concurrent embedded sessions (${String(maxEmbedsPerParent)}).`,
         {
           parentSessionId: parent.sessionId,
-          maxEmbedsPerParent: this.limits.maxEmbedsPerParent,
+          maxEmbedsPerParent,
           activeEmbeds: parent.childEmbedIds.size,
         },
       );

@@ -382,28 +382,47 @@ async function ensureLocalSwarm(
   const initRoots = context.store.supportsRetention
     ? await collectLocalSwarmRetentionRoots(context.store, root)
     : [root];
+  let retained = false;
   if (context.store.supportsRetention) {
     await context.store.retain(holdOwner, initRoots);
-    await context.store.confirmRetained(holdOwner, initRoots);
+    retained = true;
   }
-  const { record, inserted } = withState(context, (state) =>
-    state.initLocalSwarmHead({
-      headCid: root,
-      valueCid: valCid,
-      createdAt: now,
-      updatedAt: now,
-    }),
-  );
-  if (context.store.supportsRetention) {
-    const finalRoots =
-      !inserted && record.headCid !== root
-        ? await collectLocalSwarmRetentionRoots(context.store, record.headCid)
-        : initRoots;
-    if (!inserted && record.headCid !== root) {
-      await context.store.retain(holdOwner, finalRoots);
-      await context.store.confirmRetained(holdOwner, finalRoots);
+  let initResult!: ReturnType<State["initLocalSwarmHead"]>;
+  try {
+    initResult = withState(context, (state) =>
+      state.initLocalSwarmHead({
+        headCid: root,
+        valueCid: valCid,
+        createdAt: now,
+        updatedAt: now,
+      }),
+    );
+  } finally {
+    if (retained) {
+      await context.store
+        .confirmRetained(holdOwner, initRoots)
+        .catch(() => {});
     }
-    await context.store.reconcile(holdOwner, finalRoots);
+  }
+  const { record, inserted } = initResult;
+  if (context.store.supportsRetention) {
+    if (!inserted && record.headCid !== root) {
+      const winnerRoots = await collectLocalSwarmRetentionRoots(
+        context.store,
+        record.headCid,
+      ).catch(() => [record.headCid]);
+      await context.store.retain(holdOwner, winnerRoots);
+      await context.store.confirmRetained(holdOwner, winnerRoots);
+      await reconcileLocalSwarmHead(context, holdOwner, {
+        headCid: record.headCid,
+        roots: winnerRoots,
+      });
+    } else {
+      await reconcileLocalSwarmHead(context, holdOwner, {
+        headCid: root,
+        roots: initRoots,
+      });
+    }
   }
   return record;
 }
@@ -522,6 +541,55 @@ export async function collectLocalSwarmRetentionRoots(
   return [...roots];
 }
 
+class StaleLocalSwarmHeadError extends Error {
+  constructor() {
+    super("Local Swarm HEAD changed during retention reconcile.");
+  }
+}
+
+function isStaleLocalSwarmHeadError(error: unknown): boolean {
+  if (error instanceof StaleLocalSwarmHeadError) return true;
+  if (error instanceof Error && error.cause !== undefined) {
+    return isStaleLocalSwarmHeadError(error.cause);
+  }
+  return false;
+}
+
+async function reconcileLocalSwarmHead(
+  context: SwarmContext,
+  holdOwner: string,
+  hint?: { headCid: string; roots: readonly string[] },
+): Promise<void> {
+  if (!context.store.supportsRetention) return;
+  for (let attempt = 0; attempt < 16; attempt++) {
+    const latest = withState(context, (state) => state.localSwarmHead());
+    if (!latest) return;
+    const roots =
+      hint && hint.headCid === latest.headCid
+        ? hint.roots
+        : await collectLocalSwarmRetentionRoots(
+            context.store,
+            latest.headCid,
+          ).catch(() => [latest.headCid]);
+    try {
+      await context.store.reconcile(holdOwner, () => {
+        const live = withState(context, (state) => state.localSwarmHead());
+        if (!live || live.headCid !== latest.headCid) {
+          throw new StaleLocalSwarmHeadError();
+        }
+        return roots;
+      });
+      return;
+    } catch (error) {
+      if (isStaleLocalSwarmHeadError(error)) {
+        hint = undefined;
+        continue;
+      }
+      throw error;
+    }
+  }
+}
+
 function localSwarmPointer(context: SwarmContext): BoundHead {
   return {
     read: async () => {
@@ -540,28 +608,29 @@ function localSwarmPointer(context: SwarmContext): BoundHead {
       const retentionRoots = context.store.supportsRetention
         ? await collectLocalSwarmRetentionRoots(context.store, root)
         : [root];
+      let retained = false;
       if (context.store.supportsRetention) {
         await context.store.retain(holdOwner, retentionRoots);
-        await context.store.confirmRetained(holdOwner, retentionRoots);
+        retained = true;
       }
-      const swapped = withState(context, (state) =>
-        state.compareAndSwapLocalSwarmHead(expectedCid, {
-          headCid: root,
-          valueCid: valCid,
-          updatedAt: now,
-        }),
-      );
-      if (!swapped) {
-        const current = withState(context, (state) => state.localSwarmHead());
-        if (context.store.supportsRetention && current) {
-          const currentRoots = await collectLocalSwarmRetentionRoots(
-            context.store,
-            current.headCid,
-          ).catch(() => [current.headCid]);
+      let swapped = false;
+      try {
+        swapped = withState(context, (state) =>
+          state.compareAndSwapLocalSwarmHead(expectedCid, {
+            headCid: root,
+            valueCid: valCid,
+            updatedAt: now,
+          }),
+        );
+      } finally {
+        if (retained) {
           await context.store
-            .reconcile(holdOwner, currentRoots)
+            .confirmRetained(holdOwner, retentionRoots)
             .catch(() => {});
         }
+      }
+      if (!swapped) {
+        await reconcileLocalSwarmHead(context, holdOwner).catch(() => {});
         throw new HostError(
           "Local Swarm HEAD changed concurrently; retry against the latest snapshot.",
           1,
@@ -569,9 +638,10 @@ function localSwarmPointer(context: SwarmContext): BoundHead {
           "publication",
         );
       }
-      if (context.store.supportsRetention) {
-        await context.store.reconcile(holdOwner, retentionRoots);
-      }
+      await reconcileLocalSwarmHead(context, holdOwner, {
+        headCid: root,
+        roots: retentionRoots,
+      });
       return {
         value: { root },
         cid: valCid,

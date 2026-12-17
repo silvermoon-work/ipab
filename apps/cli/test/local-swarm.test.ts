@@ -30,11 +30,17 @@ import {
   isReservedLocalHost,
 } from "../src/config.js";
 import { State } from "../src/state.js";
-import { DaemonService } from "../src/daemon-api.js";
+import {
+  DaemonService,
+  KeyedMutex,
+  LOCAL_SWARM_MUTEX_KEY,
+  swarmFsMutexKey,
+} from "../src/daemon-api.js";
 import { doctorDevice } from "../src/doctor.js";
 import {
   LOCAL_SWARM_HOLD_OWNER,
   inspectSwarmStatus,
+  localSwarmHoldOwner,
   publish,
   searchNames,
   unpublish,
@@ -1168,6 +1174,118 @@ describe(
           // ignore
         }
         await service.close();
+      }
+    }, 30000);
+
+    it("ARCH-008: concurrent Local Swarm HEAD writes never overwrite owners with stale snapshot and Daemon mutex keys are unified", async () => {
+      // 1) Daemon mutex key unity check
+      expect(LOCAL_SWARM_MUTEX_KEY).toBe(swarmFsMutexKey(LOCAL_SWARM_URL));
+      const mutex = new KeyedMutex();
+      const order: string[] = [];
+      let releaseFirst!: () => void;
+      const firstGate = new Promise<void>((res) => {
+        releaseFirst = res;
+      });
+      const first = mutex.run(LOCAL_SWARM_MUTEX_KEY, async () => {
+        order.push("mount:start");
+        await firstGate;
+        order.push("mount:end");
+      });
+      const second = mutex.run(swarmFsMutexKey(LOCAL_SWARM_URL), () => {
+        order.push("fs:write");
+        return Promise.resolve();
+      });
+      await new Promise((res) => setTimeout(res, 20));
+      expect(order).toEqual(["mount:start"]);
+      releaseFirst();
+      await Promise.all([first, second]);
+      expect(order).toEqual(["mount:start", "mount:end", "fs:write"]);
+
+      // 2) Concurrent CAS race on localSwarmPointer.write()
+      const stateDir = join(work.root, "arch008-state");
+      const state = new State(stateDir, [], env);
+      const holdOwner = localSwarmHoldOwner(stateDir);
+      try {
+        const ctx: SwarmContext = {
+          store: work.store,
+          env,
+          stateDir,
+          state,
+          fetch: () => Promise.reject(new Error("offline")),
+        };
+
+        const note0 = await content(work.store, "arch008-v0", {
+          title: "v0",
+          description: "seed",
+        });
+        await publish(ctx, note0.root, {
+          swarm: LOCAL_SWARM_URL,
+          name: "notes/v0",
+        });
+
+        const note1 = await content(work.store, "arch008-v1", {
+          title: "v1",
+          description: "writer A",
+        });
+        const note2 = await content(work.store, "arch008-v2", {
+          title: "v2",
+          description: "writer B",
+        });
+
+        // Intercept Writer A's first reconcile for holdOwner so Writer B advances
+        // HEAD (H1 -> H2) while Writer A is paused right before reconcile.
+        const originalReconcile = work.store.reconcile.bind(work.store);
+        let pausedWriterA = false;
+        let writerAPaused!: () => void;
+        const writerAReachedReconcile = new Promise<void>((res) => {
+          writerAPaused = res;
+        });
+        let resumeWriterA!: () => void;
+        const writerAGate = new Promise<void>((res) => {
+          resumeWriterA = res;
+        });
+        const spy = vi
+          .spyOn(work.store, "reconcile")
+          .mockImplementation(async (owner, roots, options) => {
+            if (owner === holdOwner && !pausedWriterA) {
+              pausedWriterA = true;
+              writerAPaused();
+              await writerAGate;
+            }
+            return originalReconcile(owner, roots, options);
+          });
+
+        const writerA = publish(ctx, note1.root, {
+          swarm: LOCAL_SWARM_URL,
+          name: "notes/a",
+        });
+        await writerAReachedReconcile;
+
+        // Writer B now advances HEAD to H2 and reconciles H2
+        const writerBResult = await publish(ctx, note2.root, {
+          swarm: LOCAL_SWARM_URL,
+          name: "notes/b",
+        });
+        const headH2 = state.localSwarmHead()!.headCid;
+
+        // Resume Writer A — its stale H1 reconcile must NOT overwrite H2!
+        resumeWriterA();
+        await writerA;
+        spy.mockRestore();
+
+        expect(state.localSwarmHead()!.headCid).toBe(headH2);
+
+        // Run GC: H2 and Writer B's artifact must survive completely intact!
+        await work.store.gc();
+        expect(work.store.pins()).toContain(headH2);
+        expect((await work.store.block.get(headH2)).byteLength).toBeGreaterThan(
+          0,
+        );
+        expect(
+          (await work.store.block.get(writerBResult)).byteLength,
+        ).toBeGreaterThan(0);
+      } finally {
+        state.close();
       }
     }, 30000);
   },

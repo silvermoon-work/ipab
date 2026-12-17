@@ -289,6 +289,12 @@ export class KeyedMutex {
   }
 }
 
+export function swarmFsMutexKey(url: string): string {
+  return `swarm-fs:${url}`;
+}
+
+export const LOCAL_SWARM_MUTEX_KEY = swarmFsMutexKey(LOCAL_SWARM_URL);
+
 export interface DaemonServiceOptions {
   stateDir: string;
   env?: NodeJS.ProcessEnv;
@@ -1845,7 +1851,7 @@ export class DaemonService {
       }
     }
 
-    return this.mutex.run(LOCAL_SWARM_URL, async () => {
+    return this.mutex.run(LOCAL_SWARM_MUTEX_KEY, async () => {
       const guard = await params.assertGuards();
       if (!guard.eligible) {
         const failedStatus: OutputCleanupStatus =
@@ -4836,7 +4842,7 @@ export class DaemonService {
         });
       } else {
         const url = resolvedSwarm.url;
-        result = await this.mutex.run(`swarm-fs:${url}`, () =>
+        result = await this.mutex.run(swarmFsMutexKey(url), () =>
           this.withSwarmContext(
             (ctx) =>
               setSwarmApp(ctx, url, {
@@ -4939,7 +4945,7 @@ export class DaemonService {
       });
     } else {
       const url = resolvedSwarm.url;
-      result = await this.mutex.run(`swarm-fs:${url}`, () =>
+      result = await this.mutex.run(swarmFsMutexKey(url), () =>
         this.withSwarmContext(
           (ctx) =>
             removeSwarmApp(ctx, url, {
@@ -6807,7 +6813,7 @@ export class DaemonService {
                   const ctx = await this.createSwarmContext(diagnostic);
                   try {
                     const association = await this.mutex.run(
-                      `swarm-fs:${target.url}`,
+                      swarmFsMutexKey(target.url),
                       () =>
                         setSwarmAssociation(
                           ctx,
@@ -6875,7 +6881,7 @@ export class DaemonService {
         signal,
       );
       const expect = optionalString(body, "expect");
-      return this.mutex.run(`swarm-fs:${url}`, () =>
+      return this.mutex.run(swarmFsMutexKey(url), () =>
         this.withSwarmContext(async (ctx) => {
           return bindPublicationSource(ctx, source, {
             swarm: url,
@@ -6892,7 +6898,7 @@ export class DaemonService {
       const name = requireString(body, "name");
       const source = requireString(body, "source");
       const expect = optionalString(body, "expect");
-      return this.mutex.run(`swarm-fs:${url}`, () =>
+      return this.mutex.run(swarmFsMutexKey(url), () =>
         this.withSwarmContext(
           (ctx) => setSwarmTemplate(ctx, url, name, source, expect),
           diagnostic,
@@ -6959,7 +6965,7 @@ export class DaemonService {
                 const ctx = await this.createSwarmContext(diagnostic);
                 try {
                   const association = await this.mutex.run(
-                    `swarm-fs:${target.url}`,
+                    swarmFsMutexKey(target.url),
                     () =>
                       setSwarmAssociation(
                         ctx,
@@ -7015,7 +7021,7 @@ export class DaemonService {
           signal,
           localAppCid,
         );
-        const association = await this.mutex.run(`swarm-fs:${url}`, () =>
+        const association = await this.mutex.run(swarmFsMutexKey(url), () =>
           this.withSwarmContext(
             (ctx) =>
               setSwarmAssociation(
@@ -7042,7 +7048,7 @@ export class DaemonService {
       const types = typesRaw.map((schema) =>
         this.state.resolve(schemaAlias(schema), true),
       );
-      return this.mutex.run(`swarm-fs:${url}`, () =>
+      return this.mutex.run(swarmFsMutexKey(url), () =>
         this.withSwarmContext(async (ctx) => {
           const localSkill = !parseNameReference(skillRaw)
             ? await resolveLocalBundleInput(skillRaw)
@@ -7106,7 +7112,7 @@ export class DaemonService {
         syntax(
           "Source bindings validate a Content Bundle; validator is only supported with cid.",
         );
-      return this.mutex.run(`swarm-fs:${url}`, () =>
+      return this.mutex.run(swarmFsMutexKey(url), () =>
         this.withSwarmContext(
           (ctx) =>
             bindPublicationSource(ctx, source, {
@@ -7148,7 +7154,7 @@ export class DaemonService {
       syntax(`Unknown validator "${validator}".`);
     }
 
-    return this.mutex.run(`swarm-fs:${url}`, () =>
+    return this.mutex.run(swarmFsMutexKey(url), () =>
       this.withSwarmContext(
         (ctx) =>
           setSwarmFsPath(ctx, url, path, cid, {
@@ -7200,7 +7206,7 @@ export class DaemonService {
     if (kind === "template") {
       const name = requireString(body, "name");
       const expect = requireString(body, "expect");
-      return this.mutex.run(`swarm-fs:${url}`, () =>
+      return this.mutex.run(swarmFsMutexKey(url), () =>
         this.withSwarmContext(
           (ctx) => removeSwarmTemplate(ctx, url, name, expect),
           diagnostic,
@@ -7211,7 +7217,7 @@ export class DaemonService {
     if (kind === "register") {
       const schemaRaw = requireString(body, "schema");
       const schema = this.state.resolve(schemaAlias(schemaRaw), true);
-      return this.mutex.run(`swarm-fs:${url}`, () =>
+      return this.mutex.run(swarmFsMutexKey(url), () =>
         this.withSwarmContext(async (ctx) => {
           const removed = await removeSwarmAssociation(ctx, url, schema);
           this.invalidateSwarmDirectory(url);
@@ -7226,7 +7232,7 @@ export class DaemonService {
       const types = typesRaw.map((schema) =>
         this.state.resolve(schemaAlias(schema), true),
       );
-      return this.mutex.run(`swarm-fs:${url}`, () =>
+      return this.mutex.run(swarmFsMutexKey(url), () =>
         this.withSwarmContext(async (ctx) => {
           const removed = await removeSwarmSkill(ctx, url, {
             ...(globalName !== undefined ? { globalName } : {}),
@@ -7240,7 +7246,7 @@ export class DaemonService {
 
     const path = requireString(body, "path");
     const expect = optionalString(body, "expect");
-    return this.mutex.run(`swarm-fs:${url}`, () =>
+    return this.mutex.run(swarmFsMutexKey(url), () =>
       this.withSwarmContext(
         (ctx) =>
           removeSwarmFsPath(ctx, url, path, {
@@ -9294,7 +9300,7 @@ export class DaemonService {
       if (record.outputCid && session.history && session.retain) {
         const mountPath = runOutputPath(session.id, record.startedAt);
         try {
-          await this.mutex.run(LOCAL_SWARM_URL, async () => {
+          await this.mutex.run(LOCAL_SWARM_MUTEX_KEY, async () => {
             const ctx = await this.createSwarmContext(() => {}, {
               includeSecrets: false,
             });
@@ -9468,8 +9474,10 @@ export class DaemonService {
           r.outputCid.length > 0,
       );
       if (candidates.length > 0) {
-        const committed = await this.mutex.run(LOCAL_SWARM_URL, async () => {
-          const ctx = await this.createSwarmContext(
+        const committed = await this.mutex.run(
+          LOCAL_SWARM_MUTEX_KEY,
+          async () => {
+            const ctx = await this.createSwarmContext(
             (text) => {
               diagnostic?.(text);
             },

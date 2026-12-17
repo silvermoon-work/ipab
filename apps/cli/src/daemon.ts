@@ -14,6 +14,7 @@ import { fileURLToPath } from "node:url";
 import { HostError, object } from "./host-error.js";
 import { protectedPath, secureNew } from "./identity.js";
 import { isProcessAlive, killProcessTreeAsync } from "./process-kill.js";
+import { resolveWindowsSystemRoot } from "./state-storage-windows.js";
 import { type DaemonStatusSnapshot } from "./daemon-ui.js";
 
 const PREVIEW_THUMBNAIL_ROUTE_PREFIX = "/ui/preview/thumbnail/" as const;
@@ -1093,8 +1094,13 @@ function tryLaunchDetachedWindowsDaemon(
   env: NodeJS.ProcessEnv,
   logfile: string,
 ): number | undefined {
-  const systemRoot = env.SystemRoot ?? env.SYSTEMROOT ?? env.windir;
-  if (!systemRoot) return undefined;
+  const systemRootEntry = Object.entries(env).find(([key]) => {
+    const lower = key.toLowerCase();
+    return lower === "systemroot" || lower === "windir";
+  })?.[1];
+  const systemRoot = systemRootEntry
+    ? resolveWindowsSystemRoot({ SystemRoot: systemRootEntry })
+    : resolveWindowsSystemRoot(process.env);
   const powershellPath = join(
     systemRoot,
     "System32",
@@ -1107,7 +1113,7 @@ function tryLaunchDetachedWindowsDaemon(
   const launchScript = [
     "$ErrorActionPreference = 'Stop'",
     "$envList = [Collections.Generic.List[string]]::new()",
-    "foreach ($entry in [Environment]::GetEnvironmentVariables().GetEnumerator()) { if ($entry.Key -ne 'IPAB_WIN_LAUNCH_CMD' -and $entry.Key -ne 'IPAB_WIN_LAUNCH_CWD') { $envList.Add(\"$($entry.Key)=$($entry.Value)\") } }",
+    "foreach ($entry in [Environment]::GetEnvironmentVariables().GetEnumerator()) { $k = [string]$entry.Key; if ($k -and !$k.StartsWith('=') -and $k -ne 'IPAB_WIN_LAUNCH_CMD' -and $k -ne 'IPAB_WIN_LAUNCH_CWD') { $envList.Add(\"$k=$($entry.Value)\") } }",
     "$startup = ([wmiclass]'Win32_ProcessStartup').CreateInstance()",
     "$startup.ShowWindow = [uint16]0",
     "$startup.EnvironmentVariables = $envList.ToArray()",
@@ -1121,6 +1127,8 @@ function tryLaunchDetachedWindowsDaemon(
       "-NoLogo",
       "-NoProfile",
       "-NonInteractive",
+      "-InputFormat",
+      "None",
       "-EncodedCommand",
       Buffer.from(launchScript, "utf16le").toString("base64"),
     ],

@@ -255,7 +255,15 @@ describe(
         }>((accept, reject) => {
           const ps = spawn(
             psExe,
-            ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", psCommand],
+            [
+              "-NoLogo",
+              "-NoProfile",
+              "-NonInteractive",
+              "-InputFormat",
+              "None",
+              "-EncodedCommand",
+              Buffer.from(psCommand, "utf16le").toString("base64"),
+            ],
             {
               env,
               shell: false,
@@ -288,15 +296,22 @@ describe(
         });
 
         const { readFile } = await import("node:fs/promises");
-        const outText = await readFile(outFile, "utf8").catch(() => "");
-        const errText = await readFile(errFile, "utf8").catch(() => "");
+        const outText = await readFile(outFile, "utf8").catch((e: unknown) =>
+          e instanceof Error ? `<read err: ${e.message}>` : "",
+        );
+        const errText = await readFile(errFile, "utf8").catch((e: unknown) =>
+          e instanceof Error ? `<read err: ${e.message}>` : "",
+        );
         const daemonLog = await readFile(
           join(stateDir, "swarm-daemon", "daemon.log"),
           "utf8",
         ).catch(() => "");
+        const endpointExists = existsSync(
+          join(stateDir, "swarm-daemon", "endpoint.json"),
+        );
         expect(
           psRes.timedOut,
-          `Start-Process hung (>30s): psStdout=${psRes.stdout} psStderr=${psRes.stderr} childStdout=${outText} childStderr=${errText} daemonLog=${daemonLog}`,
+          `Start-Process hung (>30s): endpointExists=${String(endpointExists)} psStdout=${psRes.stdout} psStderr=${psRes.stderr} childStdout=${outText} childStderr=${errText} daemonLog=${daemonLog}`,
         ).toBe(false);
         expect(
           psRes.code,

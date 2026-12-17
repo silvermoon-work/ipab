@@ -1,5 +1,13 @@
 # Project Guidelines
 
+2026-12-17 App 可通过 `ipab.yaml` 的 `session: { singleton: true }` 自声明
+exec 单例；构建写入规范 `resources/ipab-session.v1.json`，与授权
+`capabilities` 独立。核心 Daemon SessionRegistry 按规范 App
+CID 复用活跃／detached
+实例并对启动中的并发请求去重；普通未声明 exec 保持独立。已有重复实例不强杀，
+按活跃优先、同状态最早打开的顺序选取；显式不同的非空 App 参数报冲突，
+避免静默丢弃。`console.cid` 只负责信任与别名；Console 在 App 仓自声明。
+
 2026-12-16 会话级静态资源登记与流式代理（`ipab.static` +
 `/ui/s/`）：新增面向所有
 MCP/Open App 的通用会话级只读静态资源托管机制（详见

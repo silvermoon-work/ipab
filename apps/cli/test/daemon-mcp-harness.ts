@@ -450,7 +450,8 @@ export function installFakeSessionBackend(
   registry: SessionRegistry,
   options: {
     readonly app?: FakeDownstreamApp | (() => DownstreamMcpClient);
-    readonly managed?: ManagedDaemonApp | (() => ManagedDaemonApp);
+    readonly managed?:
+      ManagedDaemonApp | ((prepared: PreparedRun) => ManagedDaemonApp);
     readonly isProcessAlive?: (pid: number) => boolean;
     /** Replace the run host; defaults to a fresh `FakeSessionRunHost`. */
     readonly runHost?: SessionRunHost;
@@ -467,8 +468,8 @@ export function installFakeSessionBackend(
   const target = registry as unknown as Record<string, unknown>;
   target.resolveTarget = (input: string) => Promise.resolve(input);
   target.createDownstreamClientFn = () => Promise.resolve(downstream());
-  target.startManagedAppFn = () =>
-    typeof managed === "function" ? managed() : managed;
+  target.startManagedAppFn = (prepared: PreparedRun) =>
+    typeof managed === "function" ? managed(prepared) : managed;
   // The Daemon's real run host resolves bundle content from the local Store;
   // tests substituted fake CIDs, so a deterministic run host is required.
   target.runHost = runHost;

@@ -165,6 +165,7 @@ export async function app(
   source: string,
   supportedSchemas?: Uint8Array,
   entry = "app.json",
+  sessionSingleton?: boolean,
 ): Promise<string> {
   return importFiles(store, {
     ".bundle.yaml": canonicalJson({
@@ -186,10 +187,18 @@ export async function app(
     ...(supportedSchemas
       ? { "resources/supported-schemas.car": supportedSchemas }
       : {}),
+    ...(sessionSingleton !== undefined
+      ? {
+          "resources/ipab-session.v1.json": `{"version":1,"singleton":${sessionSingleton}}\n`,
+        }
+      : {}),
   });
 }
 
-export async function consoleFixtureApp(store: IpfsStore): Promise<string> {
+export async function consoleFixtureApp(
+  store: IpfsStore,
+  sessionSingleton = true,
+): Promise<string> {
   const source = `
     async function main() {
       globalThis.ipab.onShutdownRequest(() => ({
@@ -313,7 +322,7 @@ export async function consoleFixtureApp(store: IpfsStore): Promise<string> {
       process.exit(1);
     });
   `;
-  return app(store, source);
+  return app(store, source, undefined, undefined, sessionSingleton);
 }
 
 export function record(

@@ -2,11 +2,12 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { encodeDagCbor } from "@silvermoon-work/ipfs-payload/dag-cbor";
 import { CID } from "multiformats/cid";
 import { sha256 } from "multiformats/hashes/sha2";
 import { IpfsStore } from "../src/index.js";
+import { Retention } from "../src/retention.js";
 
 const tempDirs: string[] = [];
 
@@ -223,6 +224,178 @@ describe(
         });
       } finally {
         await store.close();
+      }
+    });
+  },
+);
+
+describe(
+  "ARCH-024: SQLite BUSY extended codes, ROLLBACK close safety, lock-free observe, and out-of-lock onRetained",
+  { tags: ["unit"] },
+  () => {
+    it("retries SQLITE_BUSY extended error codes (261, 517) in Retention.lock() and closes mutex even if ROLLBACK throws", async () => {
+      const dir = await makeTempDir("ipab-ipfs-arch024-lock-");
+      const retention = new Retention(dir, {
+        prepare: () => Promise.resolve(),
+      });
+      let injectedBusyAttempts = 0;
+      let rollbackThrown = false;
+      let closedCount = 0;
+      const originalExec = DatabaseSync.prototype.exec;
+      const originalClose = DatabaseSync.prototype.close;
+      const execSpy = vi
+        .spyOn(DatabaseSync.prototype, "exec")
+        .mockImplementation(function (this: DatabaseSync, sql: string) {
+          if (sql === "BEGIN IMMEDIATE" && injectedBusyAttempts < 2) {
+            injectedBusyAttempts++;
+            const err = Object.assign(new Error("database is busy"), {
+              errcode: injectedBusyAttempts === 1 ? 261 : 517,
+            });
+            throw err;
+          }
+          if (sql === "ROLLBACK" && !rollbackThrown) {
+            rollbackThrown = true;
+            throw new Error("simulated rollback error");
+          }
+          return originalExec.call(this, sql);
+        });
+      const closeSpy = vi
+        .spyOn(DatabaseSync.prototype, "close")
+        .mockImplementation(function (this: DatabaseSync) {
+          closedCount++;
+          return originalClose.call(this);
+        });
+      try {
+        await retention.registerAsync("arch024-owner", []);
+        expect(injectedBusyAttempts).toBe(2);
+        expect(rollbackThrown).toBe(true);
+        expect(closedCount).toBeGreaterThanOrEqual(1);
+      } finally {
+        execSpy.mockRestore();
+        closeSpy.mockRestore();
+        await retention.close();
+      }
+    });
+
+    it("releases the coordination lock before running observe() action so concurrent writes are not blocked", async () => {
+      const dir = await makeTempDir("ipab-ipfs-arch024-observe-");
+      const retention = new Retention(dir, {
+        prepare: () => Promise.resolve(),
+      });
+      let observeEntered!: () => void;
+      const entered = new Promise<void>((res) => {
+        observeEntered = res;
+      });
+      let releaseObserve!: () => void;
+      const gate = new Promise<void>((res) => {
+        releaseObserve = res;
+      });
+      try {
+        const root = (
+          await rawBlock(new TextEncoder().encode("observe-target"))
+        ).toString();
+        await retention.retain("existing-owner", [root]);
+        await retention.confirm("existing-owner", [root]);
+
+        const observing = retention.observe(async (snapshot) => {
+          observeEntered();
+          await gate;
+          return snapshot;
+        });
+        await entered;
+
+        // Must complete immediately while observe() is still walking blocks outside the lock.
+        await retention.registerAsync("concurrent-writer", [root]);
+
+        releaseObserve();
+        const snapshot = await observing;
+        expect(snapshot.pinned).toContain(root);
+      } finally {
+        releaseObserve?.();
+        await retention.close();
+      }
+    });
+
+    it("runs importBatch onRetained() outside the coordination lock and keeps durable intent on callback failure", async () => {
+      const dir = await makeTempDir("ipab-ipfs-arch024-onretained-");
+      const retention = new Retention(dir, {
+        prepare: () => Promise.resolve(),
+      });
+      let onRetainedEntered!: () => void;
+      const entered = new Promise<void>((res) => {
+        onRetainedEntered = res;
+      });
+      let releaseOnRetained!: () => void;
+      const gate = new Promise<void>((res) => {
+        releaseOnRetained = res;
+      });
+      try {
+        const root1 = (
+          await rawBlock(new TextEncoder().encode("batch-root-1"))
+        ).toString();
+        const root2 = (
+          await rawBlock(new TextEncoder().encode("batch-root-2"))
+        ).toString();
+
+        const importing = retention.importBatch(
+          "batch-session-1",
+          [{ cid: root1, write: () => Promise.resolve() }],
+          root1,
+          "batch-owner-1",
+          undefined,
+          async () => {
+            onRetainedEntered();
+            await gate;
+          },
+        );
+        await entered;
+
+        // Concurrent retention lock acquisition succeeds while onRetained() is suspended.
+        await retention.registerAsync("concurrent-owner", [root1]);
+
+        releaseOnRetained();
+        await importing;
+
+        const db = new DatabaseSync(join(dir, "retention.sqlite"), {
+          readOnly: true,
+        });
+        try {
+          expect(
+            db
+              .prepare("SELECT cid FROM intents WHERE id=?")
+              .all("batch-owner-1"),
+          ).toEqual([]);
+        } finally {
+          db.close();
+        }
+
+        // If onRetained() fails, error wraps as retention_unfinished and intent remains durable.
+        await expect(
+          retention.importBatch(
+            "batch-session-2",
+            [{ cid: root2, write: () => Promise.resolve() }],
+            root2,
+            "batch-owner-2",
+            undefined,
+            () => Promise.reject(new Error("state write failed")),
+          ),
+        ).rejects.toMatchObject({ code: "retention_unfinished" });
+
+        const dbAfterFail = new DatabaseSync(join(dir, "retention.sqlite"), {
+          readOnly: true,
+        });
+        try {
+          expect(
+            dbAfterFail
+              .prepare("SELECT cid FROM intents WHERE id=?")
+              .all("batch-owner-2"),
+          ).toEqual([{ cid: root2 }]);
+        } finally {
+          dbAfterFail.close();
+        }
+      } finally {
+        releaseOnRetained?.();
+        await retention.close();
       }
     });
   },

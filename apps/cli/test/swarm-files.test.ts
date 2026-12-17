@@ -304,5 +304,33 @@ describe(
       expect(ports.exec).not.toHaveBeenCalledWith("ROLLBACK");
       expect(ports.close).toHaveBeenCalledOnce();
     });
+    it("retries SQLITE_BUSY extended error codes (261/517) and still closes the database if ROLLBACK throws", async () => {
+      let busyAttempts = 0;
+      ports.exec.mockImplementation((sql) => {
+        if (sql === "BEGIN IMMEDIATE" && busyAttempts < 2) {
+          busyAttempts++;
+          throw Object.assign(new Error("busy recovery"), {
+            errcode: busyAttempts === 1 ? 261 : 517,
+          });
+        }
+        if (sql === "ROLLBACK") {
+          throw new Error("rollback failed");
+        }
+      });
+      vi.useFakeTimers();
+      const pending = withPrivateLock(directory, () =>
+        Promise.resolve("ok-after-extended-busy"),
+      );
+      await vi.waitFor(() => {
+        expect(busyAttempts).toBe(1);
+      });
+      await vi.advanceTimersByTimeAsync(100);
+      await vi.waitFor(() => {
+        expect(busyAttempts).toBe(2);
+      });
+      await vi.advanceTimersByTimeAsync(100);
+      expect(await pending).toBe("ok-after-extended-busy");
+      expect(ports.close).toHaveBeenCalledOnce();
+    });
   },
 );

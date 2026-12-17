@@ -145,11 +145,15 @@ export async function withPrivateLock<T>(
         locked = true;
         break;
       } catch (cause) {
-        if (
-          !(cause instanceof Error) ||
-          !cause.message.includes("database is locked")
-        )
-          throw cause;
+        const errcode =
+          typeof cause === "object" && cause !== null
+            ? (cause as { errcode?: unknown }).errcode
+            : undefined;
+        const isBusy =
+          (typeof errcode === "number" && (errcode & 0xff) === 5) ||
+          (cause instanceof Error &&
+            cause.message.includes("database is locked"));
+        if (!isBusy) throw cause;
         await new Promise((resolve) => setTimeout(resolve, 100));
       }
     }
@@ -160,7 +164,12 @@ export async function withPrivateLock<T>(
     signal?.throwIfAborted();
     return await operation();
   } finally {
-    if (locked) db.exec("ROLLBACK");
-    db.close();
+    try {
+      if (locked) db.exec("ROLLBACK");
+    } catch {
+      // Best-effort rollback before closing lock handle.
+    } finally {
+      db.close();
+    }
   }
 }

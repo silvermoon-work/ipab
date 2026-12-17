@@ -184,7 +184,15 @@ ipab exec --no-browser --wait ./dist/app.car --help
   `--browser`，传 `--no-browser` 抑制弹浏览器，传 `--wait` 等待退出，传
   `--log` 记录 stdout/stderr 日志）。`open`
   接受 Swarm 路径、URI、CID 或本地 Bundle 目录/`.car` 快照。`exec` 在 `APP`
-  之后的所有参数原样透传给 App。
+  之后的所有参数原样透传给 App。App 可在 `ipab.yaml` 声明
+  `session: { singleton: true }`；同一 Daemon 下，相同规范 App CID（含显式
+  CID／`ipfs://<CID>`、解析到同一 CID 的 `ipab://` URI）共用活跃或 detached
+  会话，并发启动只创建一个实例。System Console 自声明此行为，`console.cid`
+  仅负责信任与 `builtin://console` 导航。MCP `session_exec` 与 CLI `--json` 返回
+  `reused`；关闭后可重新启动。
+  未传 App 参数时复用已有实例；再次传不同的非空参数会明确报错，须先显式关闭
+  原会话，避免静默丢弃参数。普通 exec App 保持每次独立启动。已有重复实例不会
+  自动关闭：优先复用活跃实例（否则优先最早打开的 detached 实例）。
 
 ### 模板管理（`ipab template`）
 
@@ -496,7 +504,6 @@ IPAB 仍只执行 Node 入口，不新增 Browser profile。框架不解释 View
 entry: src/main.ts
 resources: []
 supportedSchemas: []
-# capabilities: [session.embed]
 build:
   includeSource: true
 app:
@@ -528,20 +535,16 @@ App 身份。不加载 JS 配置、不执行 hooks。
   280 字符）。构建时确定性输出为 `resources/ipab-discovery.v1.json`（含
   `version: 1`），`config.resources`
   不得与该路径冲突。缺失或损坏时聚合器平滑降级，不阻断发现。
-- 可选顶层 `capabilities` 仅接受 `[]`（等同省略）或 `[session.embed]`。
+- `ipab.yaml` 顶层不再接受 `capabilities` 字段；普通 App
+  在活跃运行期间默认开放受限子会话嵌入（`ipab.embed/v1`、`scoped-app`），
+  无需静态声明或宿主白名单配置，见
+  [嵌入子会话](open-app.md#embedding-child-sessions)。
+- 可选独立顶层 `session: { singleton: true }` 声明 exec 单例，`false` 或省略
+  保持独立；构建写入规范 `resources/ipab-session.v1.json`，不是权限。
   默认 Node 与 `ipab-prebuild` 策略都经 `@ipab/cli/devtools` 的 `prepareApp`
   生成声明，再执行
   `ipab bundle assemble dist/prepared-app --output dist/app.car`。
   `ipab bundle build SOURCE` 面向已展开的 Bundle 目录，不编译 `ipab.yaml`。
-  `app.capabilities`、重复、旧名、大小写变体及其他权限均被拒绝。
-  请求嵌入时保留 `resources/ipab-capabilities.v1.json`：即使只是大小写不同，
-  资源文件和目录也不得占据该位置。未请求时不生成、也不覆盖已有资源。
-  独立制包时该普通文件必须是 UTF-8
-  `{"version":1,"capabilities":["session.embed"]}` 加一个 LF，不带 BOM。
-  宿主只认已验证 App 根下的规范字节；缺失、非规范或超过 1 KiB 都不授予能力。
-  不改 `app.json`、`node-app.v1` 或类型绑定。还需将最终 **App CID** 加入
-  Daemon 的 `IPAB_SESSION_EMBED_ALLOWLIST` 并重启，见
-  [嵌入与授权](open-app.md#embedding-child-sessions)。
 - 入口必须是 `src/` 下的 `.ts` 文件，并实际包含于项目 `tsconfig.json`。
   显式执行项目 `node_modules/typescript/bin/tsc`，强制严格检查与 noEmit，
   不允许 noCheck 跳过检查；缺依赖时失败并提示显式安装，不回退全局 tsc。
@@ -910,15 +913,16 @@ ipab daemon run      # 前台运行（不支持 --json）
 `store.gateway` 为可选只读 HTTP(S) Gateway URL（`IPAB_STORE_GATEWAY` / 用户配置
 `ipab config set store.gateway <URL>`），仅用于本地缺块时校验拉取。
 
-| 配置键               | 默认      | 值域／环境变量                                              |
-| -------------------- | --------- | ----------------------------------------------------------- |
-| `swarm.default`      | `local`   | 默认 Swarm 别名或 URL                                       |
-| `swarm.syncInterval` | `60`      | 同步间隔秒数，1–86400；`IPAB_SWARM_SYNC_INTERVAL`           |
-| `store.gateway`      | `null`    | 只读 HTTP(S) Gateway URL 或 `default`；`IPAB_STORE_GATEWAY` |
-| `history.enabled`    | `true`    | `true/false`；`IPAB_HISTORY_ENABLED`                        |
-| `history.limit`      | `20`      | 正的安全整数；`IPAB_HISTORY_LIMIT`                          |
-| `output.retention`   | `history` | `history/none`；`IPAB_OUTPUT_RETENTION`                     |
-| `bundle.outputDir`   | `dist`    | 非空目录路径；`IPAB_BUNDLE_OUTPUT_DIR`                      |
+| 配置键               | 默认      | 值域／环境变量                                                                                                                         |
+| -------------------- | --------- | -------------------------------------------------------------------------------------------------------------------------------------- |
+| `embed.maxPerParent` | `4`       | 单父会话最大并发嵌入数（非负安全整数，`0` 或 `unlimited` 关闭上限，`default` 恢复默认，修改后免重启生效）；`IPAB_EMBED_MAX_PER_PARENT` |
+| `swarm.default`      | `local`   | 默认 Swarm 别名或 URL                                                                                                                  |
+| `swarm.syncInterval` | `60`      | 同步间隔秒数，1–86400；`IPAB_SWARM_SYNC_INTERVAL`                                                                                      |
+| `store.gateway`      | `null`    | 只读 HTTP(S) Gateway URL 或 `default`；`IPAB_STORE_GATEWAY`                                                                            |
+| `history.enabled`    | `true`    | `true/false`；`IPAB_HISTORY_ENABLED`                                                                                                   |
+| `history.limit`      | `20`      | 正的安全整数；`IPAB_HISTORY_LIMIT`                                                                                                     |
+| `output.retention`   | `history` | `history/none`；`IPAB_OUTPUT_RETENTION`                                                                                                |
+| `bundle.outputDir`   | `dist`    | 非空目录路径；`IPAB_BUNDLE_OUTPUT_DIR`                                                                                                 |
 
 `config get [KEY]` 显示有效值与 `flag/env/user/default`
 来源；`config set KEY VALUE`

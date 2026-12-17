@@ -10,6 +10,7 @@ import { runCli, help, parse } from "../src/cli.js";
 import {
   LOCAL_SWARM_URL,
   configKey,
+  defaults,
   effectiveConfig,
   parseValue,
   publicUrl,
@@ -2135,6 +2136,97 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
     } finally {
       if (previous === undefined) delete process.env.TASK_CONTENT_CONFIG;
       else process.env.TASK_CONTENT_CONFIG = previous;
+    }
+  });
+
+  it("TC-01: parses embed.maxPerParent defaults, aliases, env precedence, and rejects invalid inputs", () => {
+    expect(defaults["embed.maxPerParent"]).toBe(4);
+    expect(configKey("embed.maxPerParent")).toBe("embed.maxPerParent");
+
+    expect(parseValue("embed.maxPerParent", "0", true)).toBe(0);
+    expect(parseValue("embed.maxPerParent", "unlimited", true)).toBe(0);
+    expect(parseValue("embed.maxPerParent", "default", true)).toBe(4);
+    expect(parseValue("embed.maxPerParent", "8", true)).toBe(8);
+    expect(parseValue("embed.maxPerParent", 0, false)).toBe(0);
+    expect(parseValue("embed.maxPerParent", 6, false)).toBe(6);
+
+    const fromEnv = effectiveConfig(
+      { "embed.maxPerParent": 6 },
+      { json: false },
+      { IPAB_EMBED_MAX_PER_PARENT: "unlimited" },
+    ).find((item) => item.key === "embed.maxPerParent");
+    expect(fromEnv).toEqual({
+      key: "embed.maxPerParent",
+      value: 0,
+      source: "env",
+    });
+
+    const fromUser = effectiveConfig(
+      { "embed.maxPerParent": 6 },
+      { json: false },
+      {},
+    ).find((item) => item.key === "embed.maxPerParent");
+    expect(fromUser).toEqual({
+      key: "embed.maxPerParent",
+      value: 6,
+      source: "user",
+    });
+
+    const fromDefault = effectiveConfig({}, { json: false }, {}).find(
+      (item) => item.key === "embed.maxPerParent",
+    );
+    expect(fromDefault).toEqual({
+      key: "embed.maxPerParent",
+      value: 4,
+      source: "default",
+    });
+
+    const invalidInputs: unknown[] = [
+      -1,
+      "-1",
+      1.5,
+      "1.5",
+      "01",
+      "",
+      " 4 ",
+      "abc",
+      null,
+      true,
+      Number.MAX_SAFE_INTEGER + 1,
+    ];
+    for (const bad of invalidInputs) {
+      let caughtText: unknown;
+      try {
+        parseValue("embed.maxPerParent", bad, true);
+      } catch (error) {
+        caughtText = error;
+      }
+      expect(caughtText).toBeInstanceOf(HostError);
+      expect((caughtText as HostError).exitCode).toBe(2);
+
+      let caughtRaw: unknown;
+      try {
+        parseValue("embed.maxPerParent", bad, false);
+      } catch (error) {
+        caughtRaw = error;
+      }
+      expect(caughtRaw).toBeInstanceOf(HostError);
+      expect((caughtRaw as HostError).exitCode).toBe(2);
+
+      if (typeof bad === "string") {
+        let caughtEnv: unknown;
+        try {
+          effectiveConfig(
+            {},
+            { json: false },
+            { IPAB_EMBED_MAX_PER_PARENT: bad },
+          );
+        } catch (error) {
+          caughtEnv = error;
+        }
+        expect(caughtEnv).toBeInstanceOf(HostError);
+        expect((caughtEnv as HostError).exitCode).toBe(2);
+      }
     }
   });
 });

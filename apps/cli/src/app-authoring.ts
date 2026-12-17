@@ -25,13 +25,10 @@ import {
 } from "./authoring.js";
 import { HostError, object } from "./errors.js";
 import {
-  buildCapabilityDeclaration,
-  capabilityResource,
-} from "./app-capabilities.js";
-import {
   buildDiscoveryDeclaration,
   discoveryResource,
 } from "./app-discovery.js";
+import { buildAppSessionDeclaration, sessionResource } from "./app-session.js";
 import { relativePath } from "./space.js";
 import {
   buildSupportedSchemas,
@@ -310,8 +307,8 @@ export async function buildApp(
           "entry",
           "resources",
           "supportedSchemas",
-          "capabilities",
           "discovery",
+          "session",
           "app",
           "build",
         ].includes(key),
@@ -320,10 +317,10 @@ export async function buildApp(
       !Array.isArray(config.supportedSchemas))
   )
     throw new HostError(
-      `${configPath} requires entry and an explicit resources array, with optional supportedSchemas, capabilities, discovery, and app metadata overrides; unknown fields are not supported.`,
+      `${configPath} requires entry and an explicit resources array, with optional supportedSchemas, discovery, session, and app metadata overrides; unknown fields are not supported.`,
     );
-  const capabilityDeclaration = buildCapabilityDeclaration(config.capabilities);
   const discoveryDeclaration = buildDiscoveryDeclaration(config.discovery);
+  const sessionDeclaration = buildAppSessionDeclaration(config.session);
   const prebuild = projectBuild(config.build);
   const buildOptions =
     config.build === undefined ? {} : object(config.build, "App build");
@@ -345,18 +342,15 @@ export async function buildApp(
       );
     const path = relativePath(item);
     if (
-      capabilityDeclaration &&
-      path.split("/")[0]!.toLowerCase() === capabilityResource
-    )
-      throw new HostError(
-        `App resource conflicts with generated resources/${capabilityResource}.`,
-      );
-    if (
       discoveryDeclaration &&
       path.split("/")[0]!.toLowerCase() === discoveryResource
     )
       throw new HostError(
         `App resource conflicts with generated resources/${discoveryResource}.`,
+      );
+    if (path.split("/")[0]!.toLowerCase() === sessionResource)
+      throw new HostError(
+        `App resource conflicts with generated resources/${sessionResource}.`,
       );
     if (
       (!prebuild && !path.startsWith("assets/")) ||
@@ -554,15 +548,6 @@ export async function buildApp(
       flag: "wx",
       signal: options.signal,
     });
-    if (capabilityDeclaration)
-      await writeFile(
-        join(bundleStage, "resources", capabilityResource),
-        capabilityDeclaration,
-        {
-          flag: "wx",
-          signal: options.signal,
-        },
-      );
     if (discoveryDeclaration)
       await writeFile(
         join(bundleStage, "resources", discoveryResource),
@@ -571,6 +556,12 @@ export async function buildApp(
           flag: "wx",
           signal: options.signal,
         },
+      );
+    if (sessionDeclaration)
+      await writeFile(
+        join(bundleStage, "resources", sessionResource),
+        sessionDeclaration,
+        { flag: "wx", signal: options.signal },
       );
     await writeFile(
       join(bundleStage, ".bundle.yaml"),

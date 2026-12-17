@@ -2080,9 +2080,12 @@ describe("daemon HTTP loopback API and client", { tags: ["unit"] }, () => {
       views: [],
       reused: false,
     });
-    const exec = vi
-      .spyOn(registry, "execSession")
-      .mockResolvedValue({ session: registered, tools: [], views: [] });
+    const exec = vi.spyOn(registry, "execSession").mockResolvedValue({
+      session: registered,
+      tools: [],
+      views: [],
+      reused: false,
+    });
     try {
       const options = {
         swarm: "local",
@@ -2574,13 +2577,9 @@ describe("daemon HTTP loopback API and client", { tags: ["unit"] }, () => {
         }),
         {
           "resources/app.cjs": "void 0;",
-          "resources/ipab-capabilities.v1.json":
-            '{"version":1,"capabilities":["session.embed"]}\n',
         },
       );
-      const env = { IPAB_SESSION_EMBED_ALLOWLIST: ` ${appCid} ` };
-      const { client } = await mountDaemon({ env });
-      env.IPAB_SESSION_EMBED_ALLOWLIST = "";
+      const { client } = await mountDaemon();
       const prepared = await client.runs.prepare({
         origin: "exec",
         appCid: path,
@@ -2589,6 +2588,11 @@ describe("daemon HTTP loopback API and client", { tags: ["unit"] }, () => {
       expect(prepared.appCid).toBe(appCid);
       const run = prepared.runId;
       const registry = service!.sessionRegistry;
+      const activeRun = service!["activeRuns"].get(run)!;
+      expect(activeRun.consoleGrant).toBeNull();
+      expect(activeRun.handler.grantedCapabilities.has("session.embed")).toBe(
+        true,
+      );
       const open = (name: string) =>
         client.runs.channelOpen(run, {
           name,
@@ -2690,6 +2694,77 @@ describe("daemon HTTP loopback API and client", { tags: ["unit"] }, () => {
       expect(registry.isSessionEmbedCapable(run)).toBe(false);
     },
   );
+
+  it("TC-02/TC-08: keeps scoped session.embed working across App CID upgrades without restarting Daemon and loads legacy capability bundles", async () => {
+    const { client } = await mountDaemon();
+    const v1Path = join(workDir, "container-v1.car");
+    const v2Path = join(workDir, "container-v2.car");
+    const legacyPath = join(workDir, "container-legacy.car");
+    const cidV1 = await writeBindingCar(
+      v1Path,
+      appSchema,
+      JSON.stringify({
+        name: "Container",
+        version: "1.0.0",
+        description: "",
+        entry: "resources/app.cjs",
+      }),
+      { "resources/app.cjs": "/* v1 */ void 0;" },
+    );
+    const cidV2 = await writeBindingCar(
+      v2Path,
+      appSchema,
+      JSON.stringify({
+        name: "Container",
+        version: "2.0.0",
+        description: "",
+        entry: "resources/app.cjs",
+      }),
+      { "resources/app.cjs": "/* v2 */ void 0;" },
+    );
+    const legacyCid = await writeBindingCar(
+      legacyPath,
+      appSchema,
+      JSON.stringify({
+        name: "Legacy Container",
+        version: "0.9.0",
+        description: "",
+        entry: "resources/app.cjs",
+      }),
+      {
+        "resources/app.cjs": "/* legacy */ void 0;",
+        "resources/ipab-capabilities.v1.json":
+          '{"version":1,"capabilities":["session.embed"]}\n',
+      },
+    );
+    expect(cidV1).not.toBe(cidV2);
+
+    const registry = service!.sessionRegistry;
+    for (const [carPath, expectedCid] of [
+      [v1Path, cidV1],
+      [v2Path, cidV2],
+      [legacyPath, legacyCid],
+    ] as const) {
+      const prepared = await client.runs.prepare({
+        origin: "exec",
+        appCid: carPath,
+        enableChannels: true,
+      });
+      expect(prepared.appCid).toBe(expectedCid);
+      const run = prepared.runId;
+      try {
+        const embed = await client.runs.channelOpen(run, {
+          name: "ipab.embed/v1",
+        });
+        expect(embed.sessionId).toBe(run);
+        expect(registry.isSessionEmbedCapable(run)).toBe(true);
+        await client.runs.channelClose(run, embed.channelId);
+      } finally {
+        await client.runs.finish(run, { code: 0 });
+      }
+      expect(registry.isSessionEmbedCapable(run)).toBe(false);
+    }
+  });
 
   it.each(["same", "separate"])(
     "TC-16: retains only verified child derivations across child release, %s store",
@@ -3114,11 +3189,22 @@ describe("daemon HTTP loopback API and client", { tags: ["unit"] }, () => {
     for (const [name, code] of [
       ["invalid name", "OPERATION_FAILED"],
       ["another.channel", "CHANNEL_UNSUPPORTED"],
-      ["ipab.embed/v1", "CHANNEL_FORBIDDEN"],
     ] as const) {
       await expect(
         client.runs.channelOpen(prepared.runId, { name }),
       ).rejects.toMatchObject({ code });
+    }
+    const activeRun = service!["activeRuns"].get(prepared.runId)!;
+    const savedCapabilities = new Set(activeRun.handler.grantedCapabilities);
+    (activeRun.handler.grantedCapabilities as Set<string>).clear();
+    try {
+      await expect(
+        client.runs.channelOpen(prepared.runId, { name: "ipab.embed/v1" }),
+      ).rejects.toMatchObject({ code: "CHANNEL_FORBIDDEN" });
+    } finally {
+      for (const cap of savedCapabilities) {
+        (activeRun.handler.grantedCapabilities as Set<string>).add(cap);
+      }
     }
     register.mockRejectedValueOnce(new Error("Session persistence failed"));
     await expect(
@@ -5250,6 +5336,173 @@ describe("daemon HTTP loopback API and client", { tags: ["unit"] }, () => {
       negotiation: { outcome: "exited_gracefully", appCode: "DRAFT_SUSPENDED" },
     });
     spy.mockRestore();
+  });
+
+  it("TC-05: dynamically updates embed.maxPerParent via /v1/host/config without restarting Daemon", async () => {
+    const { client } = await mountDaemon();
+    const api = service!;
+    const registry = api.sessionRegistry;
+
+    // 1. Default config is 4
+    const initial = await client.request<{
+      key: string;
+      value: unknown;
+      source: string;
+    }>("GET", "/v1/host/config?key=embed.maxPerParent");
+    expect(initial).toEqual({
+      key: "embed.maxPerParent",
+      value: 4,
+      source: "default",
+    });
+
+    // Prepare parent (console) and 6 child sessions on the same live Daemon
+    const consoleAppCid = await makeAppBundle(store!, "void 0;");
+    api.state.setConfig("console.cid", consoleAppCid);
+    const childAppCid = await makeAppBundle(store!, "void 1;");
+
+    const parentRun = await client.runs.prepare({
+      origin: "exec",
+      appCid: consoleAppCid,
+      history: false,
+      retain: false,
+    });
+    await registry.registerCliSession({
+      runId: parentRun.runId,
+      mode: "exec",
+      appCid: consoleAppCid,
+    });
+
+    const childIds: string[] = [];
+    for (let i = 0; i < 6; i++) {
+      const childRun = await client.runs.prepare({
+        origin: "exec",
+        appCid: childAppCid,
+        history: false,
+        retain: false,
+      });
+      await registry.registerCliSession({
+        runId: childRun.runId,
+        mode: "exec",
+        appCid: childAppCid,
+      });
+      childIds.push(childRun.runId);
+    }
+
+    const origRecord = registry.getEmbedSessionRecord.bind(registry);
+    vi.spyOn(registry, "getEmbedSessionRecord").mockImplementation((id) => {
+      const rec = origRecord(id);
+      return rec && childIds.includes(id)
+        ? { ...rec, views: [{ uri: "ui://child", name: "Child" }] }
+        : rec;
+    });
+    vi.spyOn(registry, "ensureSessionReady").mockResolvedValue(undefined);
+    vi.spyOn(registry, "fetchViewHtml").mockImplementation((sessionId) =>
+      Promise.resolve({
+        sessionId,
+        viewUri: "ui://child",
+        mimeType: "text/html",
+        html: "<!DOCTYPE html><html><body>Child</body></html>",
+        webUrl: null,
+      }),
+    );
+
+    // 2. Set limit to 2 -> 2 succeed, 3rd fails with maxEmbedsPerParent === 2
+    await client.request("PUT", "/v1/host/config/embed.maxPerParent", {
+      value: 2,
+    });
+    await registry.embedManager.openEmbed(
+      parentRun.runId,
+      { kind: "session", sessionId: childIds[0]! },
+      { kind: "privileged-console" },
+    );
+    await registry.embedManager.openEmbed(
+      parentRun.runId,
+      { kind: "session", sessionId: childIds[1]! },
+      { kind: "privileged-console" },
+    );
+    await expect(
+      registry.embedManager.openEmbed(
+        parentRun.runId,
+        { kind: "session", sessionId: childIds[2]! },
+        { kind: "privileged-console" },
+      ),
+    ).rejects.toMatchObject({
+      code: "EMBED_QUOTA_EXCEEDED",
+      details: {
+        parentSessionId: parentRun.runId,
+        maxEmbedsPerParent: 2,
+        activeEmbeds: 2,
+      },
+    });
+
+    // 3. Set limit to "unlimited" (persisted as 0) without restart -> open 3 more (total 5)
+    const unlimitedRes = await client.request<{
+      key: string;
+      value: unknown;
+      source: string;
+    }>("PUT", "/v1/host/config/embed.maxPerParent", { value: "unlimited" });
+    expect(unlimitedRes).toMatchObject({
+      key: "embed.maxPerParent",
+      value: 0,
+      source: "user",
+    });
+    for (const childId of childIds.slice(2, 5)) {
+      await registry.embedManager.openEmbed(
+        parentRun.runId,
+        { kind: "session", sessionId: childId },
+        { kind: "privileged-console" },
+      );
+    }
+    expect(origRecord(parentRun.runId)?.childEmbedIds.size).toBe(5);
+
+    // 4. Lower limit to 1 without restart -> existing 5 stay mounted, 6th rejected with maxEmbedsPerParent === 1
+    await client.request("PUT", "/v1/host/config/embed.maxPerParent", {
+      value: 1,
+    });
+    expect(origRecord(parentRun.runId)?.childEmbedIds.size).toBe(5);
+    await expect(
+      registry.embedManager.openEmbed(
+        parentRun.runId,
+        { kind: "session", sessionId: childIds[5]! },
+        { kind: "privileged-console" },
+      ),
+    ).rejects.toMatchObject({
+      code: "EMBED_QUOTA_EXCEEDED",
+      details: {
+        parentSessionId: parentRun.runId,
+        maxEmbedsPerParent: 1,
+        activeEmbeds: 5,
+      },
+    });
+
+    // 5. Reject invalid "-1" without overwriting existing value (1), then DELETE resets to default 4
+    await expect(
+      client.request("PUT", "/v1/host/config/embed.maxPerParent", {
+        value: "-1",
+      }),
+    ).rejects.toMatchObject({ exitCode: 2 });
+    const afterInvalid = await client.request<{
+      key: string;
+      value: unknown;
+      source: string;
+    }>("GET", "/v1/host/config?key=embed.maxPerParent");
+    expect(afterInvalid).toEqual({
+      key: "embed.maxPerParent",
+      value: 1,
+      source: "user",
+    });
+
+    await client.request("DELETE", "/v1/host/config/embed.maxPerParent");
+    const afterReset = await client.request<{
+      key: string;
+      value: unknown;
+      source: string;
+    }>("GET", "/v1/host/config?key=embed.maxPerParent");
+    expect(afterReset).toEqual({
+      key: "embed.maxPerParent",
+      value: 4,
+      source: "default",
+    });
   });
 });
 import type { JsonRpcMessage } from "@ipab/app-protocol";

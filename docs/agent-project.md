@@ -61,9 +61,14 @@
   - Open App 采用单轨零端口 `openChannel("ipab.mcp")` 承载；通过显式 `save`
     产生确认 Checkpoint，`ipab session close` 发起协商优雅退出（拒绝
     `--save`/`--discard`，支持可选 `--publish TARGET`），未确认草稿不泄漏为
-    最终 `outputCid`。`session.embed` 默认关闭，仅经
-    `IPAB_SESSION_EMBED_ALLOWLIST`
-    精确 CID 授权开启。详见 [open-app.md](open-app.md)。
+    最终 `outputCid`。普通 App 默认开启 `session.embed`（无 allowlist），由
+    `embed.maxPerParent` / `IPAB_EMBED_MAX_PER_PARENT` 在线调控并发上限（`0`
+    或 `unlimited` 表示关闭上限）。详见 [open-app.md](open-app.md)。
+  - **App 自声明 exec 单例（`session.singleton`）**：App 可在 `ipab.yaml` 中
+    声明 `session: { singleton: true }`（构建生成规范
+    `resources/ipab-session.v1.json`）；核心 Daemon `SessionRegistry` 按规范
+    App CID 复用活跃／detached 实例并对并发启动去重，普通未声明 exec 保持独立，
+    显式不同的非空 App 参数报冲突；`console.cid` 仅负责信任与别名。
   - **会话级静态资源登记与流式代理（`ipab.static` + `/ui/s/`）**：采用
     “登记制、非提权”设计，与 `session.embed` 解耦，支持 `assets`（纯静态媒体，
     保持 `frame-src 'none'`）与 `document`（沙箱 HTML 整站，无

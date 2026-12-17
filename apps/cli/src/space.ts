@@ -19,10 +19,6 @@ import { randomUUID } from "node:crypto";
 import { ReadableStream as NodeReadableStream } from "node:stream/web";
 import { appDescription, appSchemaCid } from "./app-definition.js";
 import { readSupportedSchemas } from "./supported-schemas.js";
-import {
-  readCapabilityDeclaration,
-  type AppCapabilityDeclaration,
-} from "./app-capabilities.js";
 export { appSchema, appSchemaCid } from "./app-definition.js";
 import { CHUNK_BYTES, relativePath } from "./space-path.js";
 export {
@@ -93,7 +89,6 @@ export interface LoadedApp {
   readonly path: string;
   readonly source: Uint8Array;
   readonly supportedSchemas: ReadonlySet<string>;
-  readonly capabilityDeclaration: AppCapabilityDeclaration;
 }
 
 export async function loadApp(
@@ -153,7 +148,6 @@ export async function loadApp(
   return {
     path,
     supportedSchemas,
-    capabilityDeclaration: await readCapabilityDeclaration(bundle, signal),
     source: await bytes(await bundle.readFile(path), 8 * 1024 * 1024),
   };
 }
@@ -165,8 +159,6 @@ interface CachedValidatedApp {
   readonly path: string;
   readonly source: Uint8Array;
   readonly supportedSchemas: readonly string[];
-  readonly capabilityStatus: AppCapabilityDeclaration["status"];
-  readonly capabilityRequested: readonly string[];
 }
 
 export class ValidatedAppCache {
@@ -191,10 +183,6 @@ export class ValidatedAppCache {
       path: entry.path,
       source: Uint8Array.from(entry.source),
       supportedSchemas: new Set(entry.supportedSchemas),
-      capabilityDeclaration: {
-        status: entry.capabilityStatus,
-        requested: new Set(entry.capabilityRequested),
-      },
     };
   }
 
@@ -210,8 +198,6 @@ export class ValidatedAppCache {
       path: loaded.path,
       source: Uint8Array.from(loaded.source),
       supportedSchemas: [...loaded.supportedSchemas],
-      capabilityStatus: loaded.capabilityDeclaration.status,
-      capabilityRequested: [...loaded.capabilityDeclaration.requested],
     };
     while (
       this.entries.size >= this.maxEntries ||
@@ -251,10 +237,6 @@ export class ValidatedAppCache {
       path: loaded.path,
       source: Uint8Array.from(loaded.source),
       supportedSchemas: new Set(loaded.supportedSchemas),
-      capabilityDeclaration: {
-        status: loaded.capabilityDeclaration.status,
-        requested: new Set(loaded.capabilityDeclaration.requested),
-      },
     };
   }
 }

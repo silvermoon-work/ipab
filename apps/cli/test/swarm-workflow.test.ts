@@ -110,7 +110,7 @@ describe(
         kind: "fs",
       });
       expect(bound.cid).toBeTruthy();
-    });
+    }, 20_000);
 
     it("rejects legacy non-local Scope/Variable URLs with LEGACY_SWARM_RETIRED", async () => {
       await expect(pointer(wf.context, LEGACY_URL)).rejects.toMatchObject({

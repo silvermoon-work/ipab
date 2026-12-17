@@ -8,6 +8,7 @@ import { HostError, object, syntax } from "./host-error.js";
 export type ConfigKey =
   | "console.cid"
   | "daemon.uiPort"
+  | "embed.maxPerParent"
   | "swarm.default"
   | "swarm.cacheTtl"
   | "swarm.syncInterval"
@@ -49,6 +50,7 @@ export function isReservedLocalHost(value: string): boolean {
 export const defaults: Record<ConfigKey, ConfigValue> = {
   "console.cid": null,
   "daemon.uiPort": 0,
+  "embed.maxPerParent": 4,
   "swarm.default": LOCAL_SWARM_URL,
   "swarm.cacheTtl": 300,
   "swarm.syncInterval": 60,
@@ -62,6 +64,7 @@ export const defaults: Record<ConfigKey, ConfigValue> = {
 const environments: Partial<Record<ConfigKey, string>> = {
   "console.cid": "IPAB_CONSOLE_CID",
   "daemon.uiPort": "IPAB_DAEMON_UI_PORT",
+  "embed.maxPerParent": "IPAB_EMBED_MAX_PER_PARENT",
   "swarm.cacheTtl": "IPAB_SWARM_CACHE_TTL",
   "swarm.syncInterval": "IPAB_SWARM_SYNC_INTERVAL",
   "swarm.forceRefresh": "IPAB_SWARM_FORCE_REFRESH",
@@ -135,6 +138,14 @@ export function parseValue(
 ): ConfigValue {
   if (text && typeof value === "string") {
     if (key === "daemon.uiPort" && value === "default") return defaults[key];
+    if (key === "embed.maxPerParent") {
+      if (value === "default") return defaults[key];
+      if (value === "unlimited") return 0;
+      if (/^(0|[1-9]\d*)$/.test(value)) {
+        const parsed = Number(value);
+        if (Number.isSafeInteger(parsed)) return parsed;
+      }
+    }
     if (key.startsWith("swarm.") && value === "default")
       return key === "swarm.default" ||
         key === "swarm.cacheTtl" ||
@@ -187,6 +198,13 @@ export function parseValue(
       return value;
     syntax(
       "daemon.uiPort requires an integer port from 0 to 65535 (0 for automatic).",
+    );
+  }
+  if (key === "embed.maxPerParent") {
+    if (typeof value === "number" && Number.isSafeInteger(value) && value >= 0)
+      return value;
+    syntax(
+      "embed.maxPerParent requires a non-negative safe integer (0 or unlimited to disable limit, or default).",
     );
   }
   if (key === "swarm.cacheTtl" || key === "swarm.syncInterval") {

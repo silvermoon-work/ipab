@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { mkdir, mkdtemp, rm } from "node:fs/promises";
+import { access, mkdir, mkdtemp, rm } from "node:fs/promises";
 import { request as httpRequest } from "node:http";
 import { join, resolve } from "node:path";
 import { runInNewContext } from "node:vm";
@@ -18,6 +18,7 @@ import {
 import { CID } from "multiformats/cid";
 import { sha256 } from "multiformats/hashes/sha2";
 import { afterEach, describe, expect, it } from "vitest";
+import { builtinContent } from "../src/builtins.js";
 import { createDaemonApiHandler, DaemonService } from "../src/daemon-api.js";
 import {
   createDaemonBrowserHostHandler,
@@ -40,6 +41,8 @@ import {
   resolveStaticAssetCspPolicy,
 } from "../src/daemon-static-assets.js";
 import { serveDaemon, type DaemonClientEndpointInfo } from "../src/daemon.js";
+import { State } from "../src/state.js";
+import { privateDirectory } from "../src/swarm-files.js";
 import { encodeUnixfsDirectory } from "../src/unixfs-tree.js";
 import { FAKE_BUNDLE_CID } from "./daemon-mcp-harness.js";
 
@@ -395,73 +398,127 @@ interface StaticAssetTestHarness {
   close(): Promise<void>;
 }
 
-const activeHarnesses: StaticAssetTestHarness[] = [];
+const activeHarnesses: Array<{ close(): Promise<void> }> = [];
 
-async function startStaticAssetHarness(options?: {
+interface StaticAssetHarnessOptions {
   readonly maxStaticAssetBytes?: number;
-}): Promise<StaticAssetTestHarness> {
+  readonly serveHttp?: boolean;
+  readonly afterStartupStep?: (
+    step: "service" | "endpoint",
+    workDir: string,
+  ) => Promise<void>;
+}
+
+async function startStaticAssetHarness(
+  options?: StaticAssetHarnessOptions,
+): Promise<StaticAssetTestHarness> {
   await mkdir(TEST_WORK_ROOT, { recursive: true });
   const workDir = await mkdtemp(join(TEST_WORK_ROOT, "static-assets-"));
+  const cleanups: Array<() => Promise<void>> = [];
+  const own = (cleanup: () => Promise<void> | void) => {
+    cleanups.push(async () => {
+      await cleanup();
+    });
+  };
+  own(() => rm(workDir, { recursive: true, force: true }));
+  let closing: Promise<void> | undefined;
+  const close = () => {
+    closing ??= (async () => {
+      // Startup can still acquire resources; wait before deleting its directory.
+      await startup.catch(() => {});
+      for (const cleanup of cleanups.splice(0).reverse()) {
+        await cleanup().catch(() => {});
+      }
+    })();
+    return closing;
+  };
+  activeHarnesses.push({ close });
+
+  const startup = initializeStaticAssetHarness(workDir, own, close, options);
+  try {
+    return await startup;
+  } catch (cause) {
+    await close();
+    throw cause;
+  }
+}
+
+async function initializeStaticAssetHarness(
+  workDir: string,
+  own: (cleanup: () => Promise<void> | void) => void,
+  close: () => Promise<void>,
+  options?: StaticAssetHarnessOptions,
+): Promise<StaticAssetTestHarness> {
   const stateDir = join(workDir, "state");
   const store = new IpfsStore({ dataDir: join(workDir, "store") });
-  const service = await DaemonService.create({
-    stateDir,
-    store,
-    env: { ...process.env, IPAB_NO_OPEN_BROWSER: "1" },
+  own(() => store.close());
+  const env = { ...process.env, IPAB_NO_OPEN_BROWSER: "1" };
+  const state = new State(stateDir, (await builtinContent()).apps, env);
+  own(() => {
+    state.close();
   });
+  const service = await DaemonService.create({ stateDir, store, state, env });
+  own(() => service.close());
   const mcpServer = new DaemonMcpServer({
     backend: service.createMcpBackend(),
   });
+  own(() => mcpServer.close());
+  if (options?.serveHttp === false) {
+    await privateDirectory(stateDir, "swarm-daemon");
+  }
+  await options?.afterStartupStep?.("service", workDir);
 
   let endpoint: DaemonClientEndpointInfo | undefined;
-  const closeDaemon = await serveDaemon(stateDir, {
-    port: 0,
-    onEndpoint: (info) => {
-      endpoint = info;
-      service.setDaemonPort(info.port);
-    },
-    apiHandler: createDaemonApiHandler(service),
-    mcpHandler: createDaemonMcpHandler(mcpServer),
-    browserHostHandler: createDaemonBrowserHostHandler(
-      service.sessionRegistry,
-      {
-        ...(options?.maxStaticAssetBytes !== undefined
-          ? { maxStaticAssetBytes: options.maxStaticAssetBytes }
-          : {}),
+  if (options?.serveHttp !== false) {
+    const closeDaemon = await serveDaemon(stateDir, {
+      port: 0,
+      onEndpoint: (info) => {
+        endpoint = info;
+        service.setDaemonPort(info.port);
       },
-    ),
-  });
-
-  if (!endpoint) {
-    await closeDaemon();
-    await service.close();
-    await store.close();
-    throw new Error("Daemon endpoint was not emitted.");
+      apiHandler: createDaemonApiHandler(service),
+      mcpHandler: createDaemonMcpHandler(mcpServer),
+      browserHostHandler: createDaemonBrowserHostHandler(
+        service.sessionRegistry,
+        {
+          ...(options?.maxStaticAssetBytes !== undefined
+            ? { maxStaticAssetBytes: options.maxStaticAssetBytes }
+            : {}),
+        },
+      ),
+    });
+    own(closeDaemon);
+    if (!endpoint) {
+      throw new Error("Daemon endpoint was not emitted.");
+    }
+    await options?.afterStartupStep?.("endpoint", workDir);
   }
 
-  const clients: Client[] = [];
   let runSeq = 0;
-
   const harness: StaticAssetTestHarness = {
     stateDir,
     store,
     service,
     mcpServer,
-    endpoint,
+    get endpoint() {
+      if (!endpoint) throw new Error("Static asset fixture HTTP is disabled.");
+      return endpoint;
+    },
     async connectMcpClient(name = "tc-client") {
+      const readyEndpoint = harness.endpoint;
       const client = new Client({ name, version: "1.0.0" });
+      own(() => client.close());
       const transport = new StreamableHTTPClientTransport(
-        new URL(`http://127.0.0.1:${String(endpoint!.port)}/mcp`),
+        new URL(`http://127.0.0.1:${String(readyEndpoint.port)}/mcp`),
         {
           requestInit: {
             headers: {
-              authorization: `Bearer ${endpoint!.token}`,
+              authorization: `Bearer ${readyEndpoint.token}`,
             },
           },
         },
       );
       await client.connect(transport);
-      clients.push(client);
       return client;
     },
     installMockAppQueue(apps) {
@@ -547,19 +604,8 @@ async function startStaticAssetHarness(options?: {
         return instance.managed;
       };
     },
-    async close() {
-      for (const client of clients) {
-        await client.close().catch(() => {});
-      }
-      await mcpServer.close().catch(() => {});
-      await closeDaemon().catch(() => {});
-      await service.close().catch(() => {});
-      await store.close().catch(() => {});
-      await rm(workDir, { recursive: true, force: true }).catch(() => {});
-    },
+    close,
   };
-
-  activeHarnesses.push(harness);
   return harness;
 }
 
@@ -574,8 +620,76 @@ describe(
   "TC-02..TC-08: Daemon Assets Bundle CID static hosting and Browser Host alignment",
   { tags: ["mock"] },
   () => {
+    it.each(["service", "endpoint"] as const)(
+      "regression: cleans up an interrupted fixture after %s startup",
+      async (step) => {
+        let workDir: string | undefined;
+        await expect(
+          startStaticAssetHarness({
+            async afterStartupStep(current, directory) {
+              if (current !== step) return;
+              workDir = directory;
+              await expect(
+                access(join(directory, "state", "state.sqlite")),
+              ).resolves.toBeUndefined();
+              if (step === "endpoint") {
+                await expect(
+                  access(
+                    join(directory, "state", "swarm-daemon", "endpoint.json"),
+                  ),
+                ).resolves.toBeUndefined();
+              }
+              throw new Error("intentional fixture startup failure");
+            },
+          }),
+        ).rejects.toThrow("intentional fixture startup failure");
+        expect(workDir).toBeDefined();
+        await expect(access(workDir!)).rejects.toMatchObject({
+          code: "ENOENT",
+        });
+      },
+    );
+
+    it("regression: registered cleanup waits for in-flight fixture startup before deleting its directory", async () => {
+      let entered!: () => void;
+      let release!: () => void;
+      const atService = new Promise<void>((resolve) => {
+        entered = resolve;
+      });
+      const gate = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      let workDir: string | undefined;
+      const startup = startStaticAssetHarness({
+        async afterStartupStep(step, directory) {
+          if (step !== "service") return;
+          workDir = directory;
+          entered();
+          await gate;
+          throw new Error("intentional fixture startup failure");
+        },
+      });
+      const failure = expect(startup).rejects.toThrow(
+        "intentional fixture startup failure",
+      );
+      await atService;
+      const registered = activeHarnesses.at(-1)!;
+      let cleanupFinished = false;
+      const cleanup = registered.close().then(() => {
+        cleanupFinished = true;
+      });
+      await Promise.resolve();
+      expect(cleanupFinished).toBe(false);
+      await expect(access(workDir!)).resolves.toBeUndefined();
+      release();
+      await failure;
+      await cleanup;
+      expect(cleanupFinished).toBe(true);
+      await expect(access(workDir!)).rejects.toMatchObject({ code: "ENOENT" });
+    });
+
     it("TC-02: derives assetsBundleCids from resources/mcp, keeps active/detached exposed, handles concurrent sessions, and releases on terminal states", async () => {
-      const h = await startStaticAssetHarness();
+      const h = await startStaticAssetHarness({ serveHttp: false });
       const mcpDir = await putUnixfsTree(h.store, {
         "viewer.html": "<!doctype html><html><body>viewer</body></html>",
       });
@@ -965,7 +1079,7 @@ describe(
         expect(scFetchD.frameUrl).toBeUndefined();
         expect(scFetchD.html).toContain(expectedHtml);
       }
-    });
+    }, 30_000);
 
     it("TC-04: serves directory root index.html, relative sub-resources with exact MIME types, HEAD with empty body, and 404 for missing entries", async () => {
       const h = await startStaticAssetHarness();

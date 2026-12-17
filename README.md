@@ -178,9 +178,10 @@ ipab profile set --name "Alice (Work)" --swarm work
   自动挂载至 `ipab://local/runs/<YYYY-MM-DD>/<runId>/output`，也可通过
   `ipab fs publish` 直接从本地 CID 或 `ipab://local/...` URI 共享至远端 Hub。
 - 普通 Open App [嵌入子会话](docs/open-app.md#embedding-child-sessions)
-  默认关闭。作者在 `ipab.yaml` 顶层声明 `capabilities: [session.embed]`，
-  宿主审核后将最终 App CID 加入 `IPAB_SESSION_EMBED_ALLOWLIST` 并重启 Daemon。
-  升级后重新审核新 CID；普通 App 不获得系统控制台权限。
+  默认开放受限 `scoped-app` 路径，无需声明顶层 `capabilities`、配置白名单或因
+  App 升级重启 Daemon；运行时严格限制为 `kind: "target"`（可读 CID 或已授权
+  Swarm `ipab://` URI）、禁止自嵌入与成环、强制沙箱 iframe 与父会话级联回收，
+  且绝不授予 `builtin://console` 系统控制台权限。
 - `exec` 在 `APP` 之后的所有参数原样透传给 App（IPAB 自身选项须放在 `APP`
   之前）。
 

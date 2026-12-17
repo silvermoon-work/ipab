@@ -153,10 +153,6 @@ export interface ContextHandlerOptions {
     swarm?: string,
   ) => Promise<Pick<BundleInspection, "cid" | "targetCid" | "swarm">>;
   readonly supportedTypes?: ReadonlySet<string>;
-  readonly explorerRead?: (
-    request: unknown,
-    signal: AbortSignal,
-  ) => Promise<unknown>;
   readonly consoleHandlers?: ContextConsoleHandlers;
   readonly reportOpenSession?: (
     report: unknown,
@@ -199,8 +195,6 @@ export class ContextHandler {
       ) => Promise<Pick<BundleInspection, "cid" | "targetCid" | "swarm">>)
     | undefined;
   readonly supportedTypes?: ReadonlySet<string> | undefined;
-  readonly explorerRead?:
-    ((request: unknown, signal: AbortSignal) => Promise<unknown>) | undefined;
   readonly consoleHandlers?: ContextConsoleHandlers | undefined;
   readonly reportOpenSession?:
     ((report: unknown, signal: AbortSignal) => Promise<void>) | undefined;
@@ -249,7 +243,6 @@ export class ContextHandler {
     this.appCid = options.appCid;
     this.resolveBundleReference = options.resolveBundleReference;
     this.supportedTypes = options.supportedTypes;
-    this.explorerRead = options.explorerRead;
     this.consoleHandlers = options.consoleHandlers;
     this.reportOpenSession = options.reportOpenSession;
     this.getOpenTarget = options.getOpenTarget;
@@ -504,13 +497,6 @@ export class ContextHandler {
         cid: nodeCid,
         ...(Number.isSafeInteger(numericSize) ? { size: numericSize } : {}),
       };
-    }
-    if (operation === "explorerRead") {
-      if (!this.explorerRead)
-        throw new HostError(
-          "This host does not support local-only Explorer reads.",
-        );
-      return this.explorerRead(args, signal);
     }
     if (
       operation === "consoleQuery" ||
@@ -1023,10 +1009,6 @@ export interface ContextServerOptions {
     swarm?: string,
   ) => Promise<Pick<BundleInspection, "cid" | "targetCid" | "swarm">>;
   readonly supportedTypes?: ReadonlySet<string>;
-  readonly explorerRead?: (
-    request: unknown,
-    signal: AbortSignal,
-  ) => Promise<unknown>;
   readonly consoleHandlers?: ContextConsoleHandlers;
   readonly reportOpenSession?: (
     report: unknown,
@@ -1133,9 +1115,6 @@ export class ContextServer {
         : {}),
       ...(options.supportedTypes !== undefined
         ? { supportedTypes: options.supportedTypes }
-        : {}),
-      ...(options.explorerRead !== undefined
-        ? { explorerRead: options.explorerRead }
         : {}),
       ...(options.consoleHandlers !== undefined
         ? { consoleHandlers: options.consoleHandlers }

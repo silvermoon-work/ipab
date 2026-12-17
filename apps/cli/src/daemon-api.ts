@@ -39,7 +39,6 @@ import {
 import { builtinContent, resolveReservedBuiltinApp } from "./builtins.js";
 import { isBuiltinReference, parseBuiltinUri } from "./builtin-uri.js";
 import { openBrowserSessionUrl } from "./daemon.js";
-import { ExplorerHost } from "./explorer-host.js";
 import { exportFsTarget } from "./fs-export.js";
 import {
   DaemonHubManager,
@@ -7503,8 +7502,7 @@ export class DaemonService {
       const configuredConsole = this.configuredConsoleCid();
       if (
         (configuredConsole !== null && appCid === configuredConsole) ||
-        appCid === this.builtins.appCids.get("console") ||
-        appCid === this.builtins.appCids.get("swarm-explorer")
+        appCid === this.builtins.appCids.get("console")
       )
         throw denied;
       const app = await this.validatedAppCache.load(
@@ -7719,13 +7717,6 @@ export class DaemonService {
       let resolvedTargetCid: string | undefined;
       let preparedOpenTarget: PreparedOpenTarget | null = null;
       let resolvedLocalPath: string | null = null;
-      const explorer = new ExplorerHost(
-        this.state,
-        store,
-        this.builtins,
-        this.env,
-        this.customFetch,
-      );
       if (origin === "open" && preResolved) {
         resolvedTargetCid = preResolved.bundleCid;
         appCid = preResolved.appCid;
@@ -7742,7 +7733,6 @@ export class DaemonService {
           argv = [resolvedTargetCid];
         }
       } else if (origin === "open" && rawTarget) {
-        let localDefaultProbe = false;
         let localInput: Awaited<ReturnType<typeof resolveLocalBundleInput>>;
         if (rawTarget.startsWith("/") && !rawTarget.startsWith("//") && swarm) {
           try {
@@ -7853,9 +7843,6 @@ export class DaemonService {
               resolvedTargetCid = unwrapped.cid;
             }
           }
-        } else if (!appCid && !named && !isBuiltinReference(effectiveTarget)) {
-          resolvedTargetCid = this.state.resolve(effectiveTarget);
-          localDefaultProbe = true;
         } else {
           const resolved = await resolveReference(
             swarmCtx,
@@ -7870,36 +7857,12 @@ export class DaemonService {
             .toString();
           resolvedTargetCid = resolved.cid;
         }
-        const stateDefault: unknown = !appCid
-          ? await explorer.handle(
-              { operation: "association", cid: resolvedTargetCid },
-              signal,
-            )
-          : null;
-        if (stateDefault !== null) {
-          const selected = object(stateDefault, "State App association");
-          inputSchema ??= requireString(selected, "inputSchema");
-          appCid = requireString(selected, "appCid");
-        } else {
-          if (localDefaultProbe) {
-            resolvedTargetCid = (
-              await resolveReference(
-                swarmCtx,
-                effectiveTarget,
-                fallbackSwarmUrl,
-                (localRef) => this.state.resolve(localRef),
-                raw,
-                "local-first",
-              )
-            ).cid;
-          }
-          const content = await validatedBundle(
-            resolvedTargetCid,
-            swarmCtx.store,
-            owner,
-          );
-          inputSchema ??= content.schemaKey;
-        }
+        const content = await validatedBundle(
+          resolvedTargetCid,
+          swarmCtx.store,
+          owner,
+        );
+        inputSchema ??= content.schemaKey;
 
         if (named && resolvedTargetCid) {
           const openSwarmTarget =
@@ -8680,8 +8643,6 @@ export class DaemonService {
         appCid,
         resolveBundleReference: resolveBundleRef,
         supportedTypes: app.supportedSchemas,
-        explorerRead: (request, reqSignal) =>
-          explorer.handle(request, reqSignal),
         ...(consoleHandlers !== undefined ? { consoleHandlers } : {}),
         reportOpenSession,
         getOpenTarget,
@@ -9690,13 +9651,6 @@ export class DaemonService {
       const raw = params.raw ?? false;
       let appCid = params.appCid;
       const explicitAppOverride = Boolean(appCid);
-      const explorer = new ExplorerHost(
-        this.state,
-        store,
-        this.builtins,
-        this.env,
-        this.customFetch,
-      );
 
       let localInput: Awaited<ReturnType<typeof resolveLocalBundleInput>>;
       if (
@@ -9752,7 +9706,6 @@ export class DaemonService {
 
       let resolvedTargetCid: string;
       let resolvedOuterTargetCid: string | undefined;
-      let localDefaultProbe = false;
       if (localInput) {
         resolvedTargetCid = await snapshotLocalBundle(
           localInput,
@@ -9816,9 +9769,6 @@ export class DaemonService {
             resolvedTargetCid = unwrapped.cid;
           }
         }
-      } else if (!appCid && !named && !isBuiltinReference(effectiveTarget)) {
-        resolvedTargetCid = this.state.resolve(effectiveTarget);
-        localDefaultProbe = true;
       } else {
         const resolved = await resolveReference(
           swarmCtx,
@@ -9834,37 +9784,12 @@ export class DaemonService {
         resolvedTargetCid = resolved.cid;
       }
 
-      let inputSchema: string | undefined;
-      const stateDefault: unknown = !appCid
-        ? await explorer.handle(
-            { operation: "association", cid: resolvedTargetCid },
-            signal,
-          )
-        : null;
-      if (stateDefault !== null) {
-        const selected = object(stateDefault, "State App association");
-        inputSchema = requireString(selected, "inputSchema");
-        appCid = requireString(selected, "appCid");
-      } else {
-        if (localDefaultProbe) {
-          resolvedTargetCid = (
-            await resolveReference(
-              swarmCtx,
-              effectiveTarget,
-              fallbackSwarmUrl,
-              (localRef) => this.state.resolve(localRef),
-              raw,
-              "local-first",
-            )
-          ).cid;
-        }
-        const content = await validatedBundle(
-          resolvedTargetCid,
-          swarmCtx.store,
-          owner,
-        );
-        inputSchema = content.schemaKey;
-      }
+      const content = await validatedBundle(
+        resolvedTargetCid,
+        swarmCtx.store,
+        owner,
+      );
+      const inputSchema: string = content.schemaKey;
 
       if (!appCid) {
         let association: Association | undefined;
@@ -10343,9 +10268,6 @@ export class DaemonService {
             : {}),
           ...(h.supportedTypes !== undefined
             ? { supportedTypes: h.supportedTypes }
-            : {}),
-          ...(h.explorerRead !== undefined
-            ? { explorerRead: h.explorerRead }
             : {}),
           ...(h.consoleHandlers !== undefined
             ? { consoleHandlers: h.consoleHandlers }

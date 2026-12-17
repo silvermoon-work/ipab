@@ -27,7 +27,6 @@ import {
   recordDiagnosticEvent,
 } from "../src/diagnostics-journal.js";
 import { exportFsTarget } from "../src/fs-export.js";
-import { ExplorerHost } from "../src/explorer-host.js";
 import { filters as historyFilters, listHistory } from "../src/history.js";
 import { HubClient } from "../src/hub-client.js";
 import { State } from "../src/state.js";
@@ -2951,75 +2950,6 @@ describe(
 
             // mcp.profileUpdate with omitted fields
             await mcp.profileUpdate({});
-
-            // ExplorerHost edge cases: invalid CID, swarmId mismatch, seq rollback & same-seq head conflict
-            const expState = new State(ownerState);
-            try {
-              const explorer = new ExplorerHost(
-                expState,
-                work.store,
-                service.builtins,
-                ownerEnv,
-                (input, initReq) => fetch(input, initReq),
-              );
-              const expSig = new AbortController().signal;
-              await expect(
-                explorer.handle({ operation: "block", cid: 123 }, expSig),
-              ).rejects.toThrow(/canonical CID/i);
-              await expect(
-                explorer.handle(
-                  {
-                    operation: "check",
-                    allowNetwork: true,
-                    source: {
-                      url: hub.url,
-                      owner: init.owner,
-                      swarmId: `${init.swarmId[0] === "a" ? "b" : "a"}${init.swarmId.slice(1)}`,
-                    },
-                  },
-                  expSig,
-                ),
-              ).rejects.toThrow(/Swarm ID changed/i);
-
-              const swpCur = await mgr.resolve("swp");
-              // Rollback (lastSeq > hub seq)
-              await saveHubSwarm(ownerState, {
-                ...swpCur!,
-                lastSeq: 9999,
-              });
-              await expect(
-                explorer.handle(
-                  {
-                    operation: "check",
-                    allowNetwork: true,
-                    source: { url: hub.url, owner: init.owner },
-                  },
-                  expSig,
-                ),
-              ).rejects.toThrow(/rollback/i);
-
-              // Same-seq conflicting headCid
-              await saveHubSwarm(ownerState, {
-                ...swpCur!,
-                lastHeadCid:
-                  "bafkreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku",
-              });
-              await expect(
-                explorer.handle(
-                  {
-                    operation: "check",
-                    allowNetwork: true,
-                    source: { url: hub.url, owner: init.owner },
-                  },
-                  expSig,
-                ),
-              ).rejects.toThrow(/rollback|conflicting/i);
-
-              // Restore swpCur
-              await saveHubSwarm(ownerState, swpCur!);
-            } finally {
-              expState.close();
-            }
 
             // POST /v1/swarms/update with ipab://local/... app reference (daemon-api L4139)
             await mcp.fsSet({

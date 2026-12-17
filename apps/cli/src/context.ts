@@ -108,11 +108,6 @@ export interface AppContext
     IpabOpenSessionExtension,
     IpabRawBlockExtension,
     IpabShutdownNegotiationExtension {
-  explorerRead?(
-    this: void,
-    request: unknown,
-    options?: { signal?: AbortSignal },
-  ): Promise<unknown>;
   systemConsole?: SystemConsoleContext;
   reportOpenSession?(
     this: void,
@@ -1217,8 +1212,6 @@ export function createContext(port: Port): {
         openingChannelNames.delete(name);
       }
     },
-    explorerRead: (request, options = {}) =>
-      rpc("explorerRead", request, options.signal),
     systemConsole: {
       query: (request, options = {}) =>
         rpc("consoleQuery", request, options.signal),

@@ -149,10 +149,6 @@ describe(
         signal: AbortSignal,
         swarm?: string,
       ) => Promise<{ cid: string; targetCid: string; swarm?: string }>;
-      explorerRead?: (
-        request: unknown,
-        signal: AbortSignal,
-      ) => Promise<unknown>;
       consoleHandlers?: {
         query: (req: unknown, signal: AbortSignal) => Promise<unknown>;
         refresh: (req: unknown, signal: AbortSignal) => Promise<unknown>;
@@ -1457,7 +1453,6 @@ describe(
         ".bundle-type.yaml": JSON.stringify({ contentType: "text/markdown" }),
         "doc.md": "# Legacy Doc",
       });
-      const explorerRead = vi.fn(() => Promise.resolve({ ok: "explorer" }));
       const consoleHandlers = {
         query: vi.fn(() => Promise.resolve({ kind: "overview" })),
         refresh: vi.fn(() => Promise.resolve({ refreshed: true })),
@@ -1469,7 +1464,6 @@ describe(
       await setupServer({
         resolveBundleReference: () =>
           Promise.resolve({ cid: bundleCid, targetCid: bundleCid }),
-        explorerRead,
         consoleHandlers,
         reportOpenSession,
       });
@@ -1502,10 +1496,8 @@ describe(
       const gotModern = await client.context.get(putCid);
       expect(gotModern.type).toBe("file");
 
-      // Legacy explorerRead + systemConsole
-      expect(await client.context.explorerRead?.({ q: 1 })).toEqual({
-        ok: "explorer",
-      });
+      // Legacy systemConsole (retired explorerRead is no longer exposed on context)
+      expect("explorerRead" in client.context).toBe(false);
       expect(await client.context.systemConsole?.query({ k: "o" })).toEqual({
         kind: "overview",
       });
@@ -1925,8 +1917,21 @@ describe(
       ).rejects.toThrow(/Invalid VFS target CID/);
 
       await expect(
-        handlerNoCaps.handle("explorerRead", {}, sig),
-      ).rejects.toThrow(/Explorer reads/);
+        handlerNoCaps.handle("explorerRead", { operation: "sources" }, sig),
+      ).rejects.toThrow(/Unknown context operation/);
+      const retiredExplorerReply = new Promise<unknown>((accept) => {
+        transport.client.once("message", accept);
+      });
+      transport.emit("message", {
+        version: 1,
+        id: 5099,
+        operation: "explorerRead",
+        args: { operation: "sources" },
+      });
+      expect(await retiredExplorerReply).toMatchObject({
+        id: 5099,
+        error: "Unknown context operation.",
+      });
       await expect(
         handlerNoCaps.handle("consoleQuery", {}, sig),
       ).rejects.toMatchObject({ code: "CONSOLE_FORBIDDEN" });

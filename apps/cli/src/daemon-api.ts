@@ -8972,11 +8972,11 @@ export class DaemonService {
       );
     }
     const name = requireString(body, "name");
-    if (!isValidChannelName(name) && name !== IPAB_EMBED_CHANNEL_NAME) {
+    if (!isValidChannelName(name)) {
       throw new HostError(
         `Invalid channel name: ${name}.`,
         1,
-        "INVALID_CHANNEL_NAME",
+        "OPERATION_FAILED",
         "execution",
       );
     }
@@ -8999,7 +8999,7 @@ export class DaemonService {
       throw new HostError(
         `Channel "${name}" is not supported by this host.`,
         1,
-        "CHANNEL_NOT_FOUND",
+        "CHANNEL_UNSUPPORTED",
         "execution",
       );
     }

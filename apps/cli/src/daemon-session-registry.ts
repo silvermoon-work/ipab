@@ -12,9 +12,11 @@ import {
   IPAB_SHUTDOWN_GRACE_MIN_MS,
   IPAB_SHUTDOWN_NEGOTIATION_CAPABILITY,
   IpabAbiError,
+  type OpenSessionReport,
   type ShutdownRequestReason,
 } from "@ipab/app-protocol";
 import {
+  IPAB_MCP_CHANNEL_NAME,
   isShutdownResponseFrame,
   type ShutdownCancelFrame,
   type ShutdownRequestFrame,
@@ -117,7 +119,7 @@ function canonicalizeSwarmTarget(
   }
 }
 
-export const IPAB_MCP_CHANNEL_NAME = "ipab.mcp" as const;
+export { IPAB_MCP_CHANNEL_NAME };
 
 export const DEFAULT_MAX_MANAGED_SESSIONS = 8;
 export const DEFAULT_STARTUP_TIMEOUT_MS = 15_000;
@@ -399,35 +401,7 @@ export interface SessionWaitResult {
   readonly error: string | null;
 }
 
-export interface OpenSessionMetadataReportInput {
-  readonly sequence: number;
-  readonly revision: number;
-  readonly status:
-    | "open"
-    | "finishing"
-    | "finished"
-    | "cancelled"
-    | "closing"
-    | "closed"
-    | "aborted";
-  readonly inputCid: string;
-  readonly confirmedCid?: string;
-  readonly lastSavedRevision?: number | null;
-  readonly dirty: boolean;
-  readonly changedFromInput: boolean;
-  readonly targetBaseCid?: string | null;
-  readonly checkpoint?: {
-    readonly bundleCid: string;
-    readonly revision: number;
-  };
-  readonly outcome?:
-    | {
-        readonly status: "finished" | "closed";
-        readonly bundleCid: string;
-        readonly revision: number;
-      }
-    | { readonly status: "cancelled" | "closed" | "aborted" };
-}
+export type OpenSessionMetadataReportInput = OpenSessionReport;
 
 export type ShutdownNegotiationOutcome =
   "exited_gracefully" | "rejected" | "timed_out" | "exited_abnormally";
@@ -1888,7 +1862,13 @@ export function startInProcessManagedApp(
       return;
     }
     if (ipcClosed) {
-      reply({ version: 1, id: frame.id, error: "Context server is closed." });
+      reply({
+        version: 1,
+        kind: "rpc.reply",
+        id: frame.id,
+        error: "Context server is closed.",
+        errorCode: "OPERATION_FAILED",
+      });
       return;
     }
     if (frame.operation === "cancel") {
@@ -1934,12 +1914,23 @@ export function startInProcessManagedApp(
               ],
             };
           }
-          reply({ version: 1, id: frame.id, result: outResult });
-        },
-        (error: unknown) => {
-          const errorCode = error instanceof HostError ? error.code : undefined;
           reply({
             version: 1,
+            kind: "rpc.reply",
+            id: frame.id,
+            result: outResult,
+          });
+        },
+        (error: unknown) => {
+          const errorCode =
+            error instanceof IpabAbiError
+              ? error.code
+              : error instanceof HostError
+                ? error.code
+                : undefined;
+          reply({
+            version: 1,
+            kind: "rpc.reply",
             id: frame.id,
             error: formatError(error),
             ...(errorCode ? { errorCode } : {}),

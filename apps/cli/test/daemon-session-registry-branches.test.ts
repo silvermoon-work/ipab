@@ -130,13 +130,13 @@ describe("owned legacy App startup failures", { tags: ["unit"] }, () => {
     {
       name: "duplicate pending request",
       script:
-        'const frame = { version: 1, id: 100, operation: "wait" }; process.send(frame); process.send(frame); setInterval(() => {}, 1000);',
+        'const frame = { version: 1, kind: "rpc.request", id: 100, operation: "wait" }; process.send(frame); process.send(frame); setInterval(() => {}, 1000);',
       message: "capacity or identity violation",
     },
     {
       name: "request capacity exceeded",
       script:
-        'for (let id = 100; id < 133; id++) process.send({ version: 1, id, operation: "wait" }); setInterval(() => {}, 1000);',
+        'for (let id = 100; id < 133; id++) process.send({ version: 1, kind: "rpc.request", id, operation: "wait" }); setInterval(() => {}, 1000);',
       message: "capacity or identity violation",
     },
     {
@@ -154,7 +154,7 @@ describe("owned legacy App startup failures", { tags: ["unit"] }, () => {
           assert.equal(frame.errorCode, "FIXTURE_REJECTED");
           process.exit(7);
         });
-        process.send({ version: 1, id: 100, operation: "reject" });
+        process.send({ version: 1, kind: "rpc.request", id: 100, operation: "reject" });
       `,
       message: "App exited before emitting OpenDescriptor",
     },
@@ -1794,9 +1794,9 @@ describe(
         "happy.cjs",
         `
         // Send a failing IPC call and a cancel frame before emitting descriptor
-        process.send({ version: 1, id: 100, operation: "fail_op", args: null });
-        process.send({ version: 1, id: 101, operation: "slow_op", args: null });
-        process.send({ version: 1, id: 102, operation: "cancel", args: 101 });
+        process.send({ version: 1, kind: "rpc.request", id: 100, operation: "fail_op", args: null });
+        process.send({ version: 1, kind: "rpc.request", id: 101, operation: "slow_op", args: null });
+        process.send({ version: 1, kind: "rpc.request", id: 102, operation: "cancel", args: 101 });
         process.stderr.write("child diagnostic line\\n");
         const desc = JSON.stringify({
           version: 1,
@@ -1958,8 +1958,8 @@ describe(
         dir,
         "dup-id.cjs",
         `
-        process.send({ version: 1, id: 77, operation: "hang", args: null });
-        process.send({ version: 1, id: 77, operation: "hang", args: null });
+        process.send({ version: 1, kind: "rpc.request", id: 77, operation: "hang", args: null });
+        process.send({ version: 1, kind: "rpc.request", id: 77, operation: "hang", args: null });
         setInterval(() => {}, 1000);
         `,
       );

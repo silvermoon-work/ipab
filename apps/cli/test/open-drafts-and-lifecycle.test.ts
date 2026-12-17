@@ -415,12 +415,18 @@ describe(
             .handle(req.operation, req.args, new AbortController().signal)
             .then(
               (result) => {
-                const reply: Reply = { version: 1, id: req.id, result };
+                const reply: Reply = {
+                  version: 1,
+                  kind: "rpc.reply",
+                  id: req.id,
+                  result,
+                };
                 emitter.emit("message", reply);
               },
               (err: unknown) => {
                 const reply: Reply = {
                   version: 1,
+                  kind: "rpc.reply",
                   id: req.id,
                   error: err instanceof Error ? err.message : String(err),
                 };
@@ -1311,6 +1317,7 @@ describe(
             if (req.operation === "handshake") {
               reply = {
                 version: 1,
+                kind: "rpc.reply",
                 id: req.id,
                 result: {
                   abiVersion: 1,
@@ -1319,9 +1326,19 @@ describe(
                 },
               };
             } else if (nextResponse.error !== undefined) {
-              reply = { version: 1, id: req.id, error: nextResponse.error };
+              reply = {
+                version: 1,
+                kind: "rpc.reply",
+                id: req.id,
+                error: nextResponse.error,
+              };
             } else {
-              reply = { version: 1, id: req.id, result: nextResponse.value };
+              reply = {
+                version: 1,
+                kind: "rpc.reply",
+                id: req.id,
+                result: nextResponse.value,
+              };
             }
             customEmitter.emit("message", reply);
           });
@@ -1472,6 +1489,7 @@ describe(
             queueMicrotask(() => {
               em.emit("message", {
                 version: 1,
+                kind: "rpc.reply",
                 id: req.id,
                 result: badHandshake,
               });

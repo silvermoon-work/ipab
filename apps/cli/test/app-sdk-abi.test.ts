@@ -228,12 +228,14 @@ describe(
         });
         transport.emit("message", {
           version: 1,
+          kind: "rpc.request",
           id: 5001,
           operation,
           args: {},
         });
         transport.emit("message", {
           version: 1,
+          kind: "rpc.request",
           id: 5002,
           operation: "cancel",
           args: 5001,
@@ -378,10 +380,27 @@ describe(
         enableChannels: true,
       });
       const signal = new AbortController().signal;
-      expect(await handler.handle("handshake", {}, signal)).toHaveProperty(
-        "capabilities",
-        expect.arrayContaining(["channels"]),
-      );
+      expect(
+        await handler.handle(
+          "handshake",
+          { clientAbiVersion: IPAB_ABI_VERSION },
+          signal,
+        ),
+      ).toHaveProperty("capabilities", expect.arrayContaining(["channels"]));
+      for (const badArgs of [
+        null,
+        {},
+        { clientAbiVersion: 0 },
+        { clientAbiVersion: 2 },
+        { clientAbiVersion: "1" },
+      ]) {
+        await expect(
+          handler.handle("handshake", badArgs, signal),
+        ).rejects.toMatchObject({
+          name: "IpabAbiError",
+          code: "ABI_UNSUPPORTED",
+        });
+      }
       for (const [operation, args, message] of [
         ["inspectBundle", { reference: "" }, "1..2048"],
         ["inspectBundle", { reference: "x".repeat(2049) }, "1..2048"],
@@ -415,7 +434,7 @@ describe(
       expect(client.context.appCid).toBe(appCid);
       expect(client.context.capabilities.has("vfs")).toBe(true);
       expect(client.context.capabilities.has("output")).toBe(true);
-      expect(client.context.capabilities.has("channels")).toBe(true);
+      expect(client.context.capabilities.has("channels")).toBe(false);
       expect(client.context.capabilities.has("open-session")).toBe(true);
       expect(client.context.capabilities.has("raw-block")).toBe(true);
       expect(typeof client.context.get).toBe("function");
@@ -452,6 +471,7 @@ describe(
             queueMicrotask(() => {
               legacyEmitter.emit("message", {
                 version: 1,
+                kind: "rpc.reply",
                 id: frame.id,
                 error: "Unknown context operation.",
               } satisfies Reply);
@@ -479,6 +499,7 @@ describe(
             queueMicrotask(() => {
               futureEmitter.emit("message", {
                 version: 1,
+                kind: "rpc.reply",
                 id: frame.id,
                 result: { abiVersion: 2, appCid, capabilities: [] },
               } satisfies Reply);
@@ -499,8 +520,15 @@ describe(
       futureClient.close();
     });
 
-    it("TC-06: multi-host IPC boundary forbids channels in HTTP proxy ContextHandler", async () => {
-      // ContextServer (direct IPC) declares "channels"
+    it("TC-06: multi-host IPC boundary forbids channels in HTTP proxy ContextHandler and advertises channels only when registered", async () => {
+      // ContextServer without registered channels MUST NOT advertise "channels"
+      await client.initialize();
+      expect(client.context.capabilities.has("channels")).toBe(false);
+
+      // ContextServer WITH a registered channel advertises "channels"
+      await setupServer({
+        channels: new Map([["ipab.test.echo", { onOpen() {} }]]),
+      });
       await client.initialize();
       expect(client.context.capabilities.has("channels")).toBe(true);
 
@@ -525,6 +553,7 @@ describe(
                 (result) => {
                   proxyEmitter.emit("message", {
                     version: 1,
+                    kind: "rpc.reply",
                     id: frame.id,
                     result,
                   } satisfies Reply);
@@ -536,6 +565,7 @@ describe(
                       : undefined;
                   proxyEmitter.emit("message", {
                     version: 1,
+                    kind: "rpc.reply",
                     id: frame.id,
                     error: err instanceof Error ? err.message : String(err),
                     ...(code ? { errorCode: code } : {}),
@@ -566,7 +596,12 @@ describe(
         // No channel event frames sent over proxy
         expect(
           sentFrames.some(
-            (f) => typeof f === "object" && f !== null && "kind" in f,
+            (f) =>
+              typeof f === "object" &&
+              f !== null &&
+              "kind" in f &&
+              ((f as { kind?: unknown }).kind === "channel.message" ||
+                (f as { kind?: unknown }).kind === "channel.close"),
           ),
         ).toBe(false);
         // Direct channelOpen RPC to proxyHandler also rejects with CHANNEL_UNSUPPORTED
@@ -1517,7 +1552,14 @@ describe(
       await setupServer({ reportOpenSession });
       await client.initialize();
       await client.context.beginOpenSession(bundleCid);
-      await client.context.reportOpenSession?.({ status: "editing" });
+      await client.context.reportOpenSession?.({
+        sequence: 1,
+        revision: 1,
+        status: "open",
+        inputCid: bundleCid,
+        dirty: true,
+        changedFromInput: true,
+      });
       expect(reportOpenSession).toHaveBeenCalledTimes(1);
       const derived = await client.context.deriveBundle(bundleCid, {
         "doc.md": new TextEncoder().encode("# Updated"),
@@ -1686,6 +1728,7 @@ describe(
           if (req.operation === "handshake") {
             return {
               version: 1,
+              kind: "rpc.reply",
               id: req.id,
               result: {
                 abiVersion: IPAB_ABI_VERSION,
@@ -1694,7 +1737,12 @@ describe(
               },
             };
           }
-          return { version: 1, id: req.id, result: stubResponses[idx++] };
+          return {
+            version: 1,
+            kind: "rpc.reply",
+            id: req.id,
+            result: stubResponses[idx++],
+          };
         }),
       );
       try {
@@ -1824,6 +1872,7 @@ describe(
       });
       transport.emit("message", {
         version: 1,
+        kind: "rpc.request",
         id: 9001,
         operation: "channelClose",
         args: { channelId: ch.channelId, reason: "rpc-close" },
@@ -1855,12 +1904,14 @@ describe(
       });
       transport.emit("message", {
         version: 1,
+        kind: "rpc.request",
         id: 777,
         operation: "channelOpen",
         args: { name: "ipab.slow" },
       });
       transport.emit("message", {
         version: 1,
+        kind: "rpc.request",
         id: 777,
         operation: "channelOpen",
         args: { name: "ipab.slow" },
@@ -1869,6 +1920,7 @@ describe(
       // Cancel request 777
       transport.emit("message", {
         version: 1,
+        kind: "rpc.request",
         id: 778,
         operation: "cancel",
         args: 777,
@@ -1924,6 +1976,7 @@ describe(
       });
       transport.emit("message", {
         version: 1,
+        kind: "rpc.request",
         id: 5099,
         operation: "explorerRead",
         args: { operation: "sources" },
@@ -2125,6 +2178,7 @@ describe(
             if (nextReply.error !== undefined) {
               emitter.emit("message", {
                 version: IPAB_ABI_VERSION,
+                kind: "rpc.reply",
                 id: req.id,
                 error: nextReply.error,
                 ...(nextReply.errorCode !== undefined
@@ -2134,6 +2188,7 @@ describe(
             } else {
               emitter.emit("message", {
                 version: IPAB_ABI_VERSION,
+                kind: "rpc.reply",
                 id: req.id,
                 result: nextReply.result,
               });
@@ -2436,6 +2491,7 @@ describe(
         transport.client.on("message", listener);
         transport.emit("message", {
           version: 1,
+          kind: "rpc.request",
           id: 8101,
           operation: "handshake",
           args: { clientAbiVersion: 1 },

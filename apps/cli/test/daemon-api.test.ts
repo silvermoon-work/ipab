@@ -3113,8 +3113,8 @@ describe("daemon HTTP loopback API and client", { tags: ["unit"] }, () => {
       enableChannels: true,
     });
     for (const [name, code] of [
-      ["invalid name", "INVALID_CHANNEL_NAME"],
-      ["another.channel", "CHANNEL_NOT_FOUND"],
+      ["invalid name", "OPERATION_FAILED"],
+      ["another.channel", "CHANNEL_UNSUPPORTED"],
       ["ipab.embed/v1", "CHANNEL_FORBIDDEN"],
     ] as const) {
       await expect(
@@ -4292,7 +4292,7 @@ describe("daemon HTTP loopback API and client", { tags: ["unit"] }, () => {
 
     const cancelFrameApp = await makeAppBundle(
       store!,
-      `process.send({ version: 1, id: 99, operation: "cancel", args: 1234 }); setTimeout(() => { process.exit(0); }, 40);`,
+      `process.send({ version: 1, kind: "rpc.request", id: 99, operation: "cancel", args: 1234 }); setTimeout(() => { process.exit(0); }, 40);`,
     );
     const prepCancel = await client.runs.prepare({
       origin: "exec",
@@ -4470,9 +4470,9 @@ describe("daemon HTTP loopback API and client", { tags: ["unit"] }, () => {
     try {
       const dupIdApp = await makeAppBundle(
         store!,
-        `process.send({ version: 1, id: 99, operation: "unknownOp", args: {} });
-         process.send({ version: 1, id: 1, operation: "hold", args: {} });
-         process.send({ version: 1, id: 1, operation: "hold", args: {} });
+        `process.send({ version: 1, kind: "rpc.request", id: 99, operation: "unknownOp", args: {} });
+         process.send({ version: 1, kind: "rpc.request", id: 1, operation: "hold", args: {} });
+         process.send({ version: 1, kind: "rpc.request", id: 1, operation: "hold", args: {} });
          setInterval(() => {}, 1000);`,
       );
       const prepDup = await client.runs.prepare({

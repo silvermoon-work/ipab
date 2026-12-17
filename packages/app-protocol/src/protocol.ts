@@ -22,7 +22,11 @@ export {
 
 export const IPAB_CHANNEL_MAX_IN_FLIGHT = 64;
 export const IPAB_CHANNEL_PRE_LISTENER_BUFFER = 64;
-export const IPAB_CHANNEL_NAME_PATTERN = /^[a-z][a-z0-9._-]{0,63}$/;
+export const IPAB_CHANNEL_NAME_PATTERN =
+  /^(?=.{1,64}$)[a-z][a-z0-9._-]*(?:\/v[1-9][0-9]*)?$/;
+export const IPAB_MCP_CHANNEL_NAME = "ipab.mcp" as const;
+export const IPAB_STATIC_CHANNEL_NAME = "ipab.static" as const;
+export const IPAB_EMBED_CHANNEL_NAME = "ipab.embed/v1" as const;
 export const IPAB_SHUTDOWN_REQUEST_ID_MAX_CHARS = 128;
 export const IPAB_SHUTDOWN_CODE_PATTERN = /^[A-Za-z0-9._-]+$/;
 
@@ -53,6 +57,24 @@ const IPAB_ABI_ERROR_CODES: ReadonlySet<string> = new Set<IpabAbiErrorCode>([
   "OPERATION_ABORTED",
   "OPERATION_FAILED",
 ]);
+
+export interface RpcRequestFrame {
+  readonly version: 1;
+  readonly kind: "rpc.request";
+  readonly id: number;
+  readonly operation: string;
+  readonly args: unknown;
+}
+
+export interface RpcReplyFrame {
+  readonly version: 1;
+  readonly kind: "rpc.reply";
+  readonly id: number;
+  readonly result?: unknown;
+  readonly error?: string;
+  readonly errorCode?: string;
+  readonly errorDetails?: Record<string, unknown>;
+}
 
 export interface ChannelMessageFrame {
   readonly version: 1;
@@ -254,6 +276,33 @@ export function validateChannelPayload(
     message,
     byteLength,
   };
+}
+
+export function isRpcRequestFrame(value: unknown): value is RpcRequestFrame {
+  if (!isPlainObject(value)) return false;
+  return (
+    value.version === 1 &&
+    value.kind === "rpc.request" &&
+    typeof value.id === "number" &&
+    Number.isSafeInteger(value.id) &&
+    value.id > 0 &&
+    typeof value.operation === "string" &&
+    value.operation.length > 0 &&
+    value.operation.length <= 32
+  );
+}
+
+export function isRpcReplyFrame(value: unknown): value is RpcReplyFrame {
+  if (!isPlainObject(value)) return false;
+  return (
+    value.version === 1 &&
+    value.kind === "rpc.reply" &&
+    typeof value.id === "number" &&
+    Number.isSafeInteger(value.id) &&
+    value.id > 0 &&
+    (value.error === undefined || typeof value.error === "string") &&
+    (value.errorCode === undefined || typeof value.errorCode === "string")
+  );
 }
 
 export function isChannelMessageFrame(

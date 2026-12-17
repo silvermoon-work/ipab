@@ -434,6 +434,7 @@ describe(
       // 1. Handshake without clientCapabilities -> supportsShutdownNegotiation = false
       fakeChild.emit("message", {
         version: 1,
+        kind: "rpc.request",
         id: 1,
         operation: "handshake",
         args: { clientAbiVersion: 1 },
@@ -451,6 +452,7 @@ describe(
       // 2. Handshake WITH clientCapabilities: ["shutdown-negotiation"] -> true
       fakeChild.emit("message", {
         version: 1,
+        kind: "rpc.request",
         id: 2,
         operation: "handshake",
         args: {

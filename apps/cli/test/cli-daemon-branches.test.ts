@@ -834,16 +834,41 @@ describe("startManagedPreparedApp", { tags: ["unit"] }, () => {
     child.stdout.write(`${JSON.stringify(VALID_DESCRIPTOR)}\n`);
     await managed.ready;
 
-    child.emit("message", { version: 1, id: 1, operation: "ok", args: null });
-    child.emit("message", { version: 1, id: 2, operation: "fail", args: null });
     child.emit("message", {
       version: 1,
+      kind: "rpc.request",
+      id: 1,
+      operation: "ok",
+      args: null,
+    });
+    child.emit("message", {
+      version: 1,
+      kind: "rpc.request",
+      id: 2,
+      operation: "fail",
+      args: null,
+    });
+    child.emit("message", {
+      version: 1,
+      kind: "rpc.request",
       id: 3,
       operation: "failStr",
       args: null,
     });
-    child.emit("message", { version: 1, id: 4, operation: "slow", args: null });
-    child.emit("message", { version: 1, id: 5, operation: "cancel", args: 4 });
+    child.emit("message", {
+      version: 1,
+      kind: "rpc.request",
+      id: 4,
+      operation: "slow",
+      args: null,
+    });
+    child.emit("message", {
+      version: 1,
+      kind: "rpc.request",
+      id: 5,
+      operation: "cancel",
+      args: 4,
+    });
 
     await vi.waitFor(() => {
       expect(child.sentFrames.length).toBeGreaterThanOrEqual(3);
@@ -851,22 +876,31 @@ describe("startManagedPreparedApp", { tags: ["unit"] }, () => {
     expect(slowSignal?.aborted).toBe(true);
     expect(child.sentFrames).toContainEqual({
       version: 1,
+      kind: "rpc.reply",
       id: 1,
       result: { answer: 42 },
     });
     expect(child.sentFrames).toContainEqual({
       version: 1,
+      kind: "rpc.reply",
       id: 2,
       error: "ipc boom",
     });
     expect(child.sentFrames).toContainEqual({
       version: 1,
+      kind: "rpc.reply",
       id: 3,
       error: "raw-error",
     });
 
     // Duplicate in-flight id triggers termination.
-    child.emit("message", { version: 1, id: 4, operation: "ok", args: null });
+    child.emit("message", {
+      version: 1,
+      kind: "rpc.request",
+      id: 4,
+      operation: "ok",
+      args: null,
+    });
     resolveSlow("done");
     await managed.exited;
     expect(child.killedSignals).toContain("SIGTERM");
@@ -895,7 +929,13 @@ describe("startManagedPreparedApp", { tags: ["unit"] }, () => {
     });
     child2.stdout.write(`${JSON.stringify(VALID_DESCRIPTOR)}\n`);
     await m2.ready;
-    child2.emit("message", { version: 1, id: 1, operation: "ok", args: null });
+    child2.emit("message", {
+      version: 1,
+      kind: "rpc.request",
+      id: 1,
+      operation: "ok",
+      args: null,
+    });
     await m2.exited;
     expect(child2.killedSignals).toContain("SIGTERM");
   });
@@ -1103,7 +1143,7 @@ describe("runPreparedApp", { tags: ["unit"] }, () => {
             resolve();
           }));
           process.send({
-            version: 1, id: 900, operation: "channelClose",
+            version: 1, kind: "rpc.request", id: 900, operation: "channelClose",
             args: { channelId: channel.channelId, reason: "App finished" }
           });
           await closed;
@@ -1193,7 +1233,7 @@ describe("runPreparedApp", { tags: ["unit"] }, () => {
           resolve(frame);
         };
         process.on("message", listener);
-        process.send({ version: 1, id, operation, args });
+        process.send({ version: 1, kind: "rpc.request", id, operation, args });
       });
       (async () => {
         const rejected = await rpc(100, "channelOpen", []);
@@ -1711,8 +1751,8 @@ describe("runPreparedApp", { tags: ["unit"] }, () => {
     const entry3 = await writeChildScript(`
       process.stdout.write("a".repeat(${MAX_OPEN_DESCRIPTOR_LINE_BYTES - 2}));
       process.stdout.write("bbbbb\\n");
-      process.send({ version: 1, id: 77, operation: "slow", args: null });
-      process.send({ version: 1, id: 77, operation: "slow", args: null });
+      process.send({ version: 1, kind: "rpc.request", id: 77, operation: "slow", args: null });
+      process.send({ version: 1, kind: "rpc.request", id: 77, operation: "slow", args: null });
       setTimeout(() => {}, 1000);
     `);
     const mock3 = createMockDaemonClient();
@@ -1910,6 +1950,7 @@ describe("runPreparedApp", { tags: ["unit"] }, () => {
         if (frame.id === 1) {
           process.send({
             version: 1,
+            kind: "rpc.request",
             id: 2,
             operation: "channelOpen",
             args: { name: "ipab.mcp" },
@@ -1920,6 +1961,7 @@ describe("runPreparedApp", { tags: ["unit"] }, () => {
           openSent = true;
           process.send({
             version: 1,
+            kind: "rpc.request",
             id: 3,
             operation: "beginOpenSession",
             args: {},
@@ -1938,6 +1980,7 @@ describe("runPreparedApp", { tags: ["unit"] }, () => {
       });
       process.send({
         version: 1,
+        kind: "rpc.request",
         id: 1,
         operation: "handshake",
         args: { clientAbiVersion: 1 },
@@ -2011,6 +2054,7 @@ describe("runPreparedApp", { tags: ["unit"] }, () => {
         if (frame.id === 1) {
           process.send({
             version: 1,
+            kind: "rpc.request",
             id: 2,
             operation: "channelOpen",
             args: { name: "ipab.mcp" },
@@ -2034,6 +2078,7 @@ describe("runPreparedApp", { tags: ["unit"] }, () => {
       });
       process.send({
         version: 1,
+        kind: "rpc.request",
         id: 1,
         operation: "handshake",
         args: { clientAbiVersion: 1 },

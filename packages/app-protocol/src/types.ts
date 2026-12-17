@@ -102,6 +102,82 @@ export interface IpabAppContext {
   openChannel(name: string, options?: OpenChannelOptions): Promise<IpabChannel>;
 }
 
+export interface OpenTargetDescriptor {
+  readonly uri: string;
+  readonly writable: boolean;
+  readonly baseCid: string;
+}
+
+export interface SaveOpenTargetParams {
+  readonly cid: string;
+  readonly expectCid: string;
+}
+
+export type SaveOpenTargetResult =
+  | {
+      readonly status: "saved";
+      readonly uri: string;
+      readonly cid: string;
+      readonly previousCid: string;
+    }
+  | {
+      readonly status: "conflict";
+      readonly uri: string;
+      readonly baseCid: string;
+      readonly localCid: string;
+      readonly remoteCid: string | null;
+    };
+
+export interface SaveOpenDraftParams {
+  readonly baseCid: string;
+  readonly draftCid: string;
+  readonly revision: number;
+}
+
+export interface OpenPendingDraftDescriptor {
+  readonly baseCid: string;
+  readonly draftCid: string;
+  readonly remoteCid: string;
+  readonly updatedAt: string;
+}
+
+export interface SaveOpenDraftResult {
+  readonly status: "saved";
+  readonly draftPath: string;
+}
+
+export type OpenSessionReportStatus =
+  | "open"
+  | "finishing"
+  | "finished"
+  | "cancelled"
+  | "closing"
+  | "closed"
+  | "aborted";
+
+export interface OpenSessionReport {
+  readonly sequence: number;
+  readonly revision: number;
+  readonly status: OpenSessionReportStatus;
+  readonly inputCid: string;
+  readonly confirmedCid?: string;
+  readonly lastSavedRevision?: number | null;
+  readonly dirty: boolean;
+  readonly changedFromInput: boolean;
+  readonly targetBaseCid?: string | null;
+  readonly checkpoint?: {
+    readonly bundleCid: string;
+    readonly revision: number;
+  };
+  readonly outcome?:
+    | {
+        readonly status: "finished" | "closed";
+        readonly bundleCid: string;
+        readonly revision: number;
+      }
+    | { readonly status: "cancelled" | "closed" | "aborted" };
+}
+
 export interface IpabOpenSessionExtension {
   beginOpenSession(
     inputCid: string,
@@ -124,9 +200,24 @@ export interface IpabOpenSessionExtension {
     options?: { readonly signal?: AbortSignal },
   ): Promise<void>;
   reportOpenSession?(
-    report: unknown,
+    report: OpenSessionReport,
     options?: { readonly signal?: AbortSignal },
   ): Promise<void>;
+  getOpenTarget?(options?: {
+    readonly signal?: AbortSignal;
+  }): Promise<OpenTargetDescriptor | null>;
+  saveOpenTarget?(
+    params: SaveOpenTargetParams,
+    options?: { readonly signal?: AbortSignal },
+  ): Promise<SaveOpenTargetResult>;
+  saveOpenDraft?(
+    params: SaveOpenDraftParams,
+    options?: { readonly signal?: AbortSignal },
+  ): Promise<SaveOpenDraftResult>;
+  getOpenDraft?(options?: {
+    readonly signal?: AbortSignal;
+  }): Promise<OpenPendingDraftDescriptor | null>;
+  clearOpenDraft?(options?: { readonly signal?: AbortSignal }): Promise<void>;
 }
 
 export interface IpabRawBlockExtension {

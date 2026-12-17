@@ -1,8 +1,9 @@
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import type { JsonRpcMessage } from "@ipab/app-protocol";
-import type {
-  KernelChannelEndpoint,
-  KernelChannelHandler,
+import {
+  IPAB_EMBED_CHANNEL_NAME,
+  type KernelChannelEndpoint,
+  type KernelChannelHandler,
 } from "@ipab/app-protocol/protocol";
 import type {
   CallToolResult,
@@ -33,7 +34,7 @@ export {
   type StaticAssetCspPolicy,
 };
 
-export const IPAB_EMBED_CHANNEL_NAME = "ipab.embed/v1" as const;
+export { IPAB_EMBED_CHANNEL_NAME };
 export const IPAB_EMBED_CAPABILITY = "session.embed" as const;
 export const EMBED_SHELL_PROTOCOL = "ipab:embed/v1" as const;
 export const BUILTIN_CONSOLE_URI = "builtin://console" as const;

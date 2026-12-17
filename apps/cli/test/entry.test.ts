@@ -70,6 +70,7 @@ describe("executable entry contracts", () => {
               "message",
               {
                 version: 1,
+                kind: "rpc.reply",
                 id: frame.id,
                 result:
                   frame.operation === "handshake"

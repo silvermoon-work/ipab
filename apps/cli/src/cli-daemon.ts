@@ -933,8 +933,10 @@ export async function runPreparedApp(
     if (ipcClosed) {
       reply({
         version: 1,
+        kind: "rpc.reply",
         id: frame.id,
         error: "Context server is closed.",
+        errorCode: "OPERATION_FAILED",
       });
       return;
     }
@@ -1129,13 +1131,19 @@ export async function runPreparedApp(
     const task = executeRequest()
       .then(
         (result) => {
-          reply({ version: 1, id: frame.id, result });
+          reply({ version: 1, kind: "rpc.reply", id: frame.id, result });
           flushChannelFrames?.();
         },
         (error: unknown) => {
-          const errorCode = error instanceof HostError ? error.code : undefined;
+          const errorCode =
+            error instanceof protocol.IpabAbiError
+              ? error.code
+              : error instanceof HostError
+                ? error.code
+                : undefined;
           reply({
             version: 1,
+            kind: "rpc.reply",
             id: frame.id,
             error: message(error),
             ...(errorCode ? { errorCode } : {}),
@@ -1566,8 +1574,10 @@ export function startManagedPreparedApp(
     if (ipcClosed) {
       reply({
         version: 1,
+        kind: "rpc.reply",
         id: frame.id,
         error: "Context server is closed.",
+        errorCode: "OPERATION_FAILED",
       });
       return;
     }
@@ -1592,12 +1602,18 @@ export function startManagedPreparedApp(
       })
       .then(
         (result) => {
-          reply({ version: 1, id: frame.id, result });
+          reply({ version: 1, kind: "rpc.reply", id: frame.id, result });
         },
         (error: unknown) => {
-          const errorCode = error instanceof HostError ? error.code : undefined;
+          const errorCode =
+            error instanceof deps.protocol.IpabAbiError
+              ? error.code
+              : error instanceof HostError
+                ? error.code
+                : undefined;
           reply({
             version: 1,
+            kind: "rpc.reply",
             id: frame.id,
             error: formatError(error),
             ...(errorCode ? { errorCode } : {}),

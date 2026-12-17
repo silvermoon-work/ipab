@@ -29,7 +29,6 @@ import {
   type ShutdownRequestFrame,
   type ShutdownResponseFrame,
 } from "@ipab/app-protocol/protocol";
-import { IPAB_EMBED_CHANNEL_NAME } from "./daemon-embed-session.js";
 import { isSwarmRootSchema } from "./swarm-meta.js";
 import { CID } from "multiformats/cid";
 import { HostError, message, object } from "./errors.js";
@@ -335,10 +334,22 @@ export class ContextHandler {
     if (this.closed) throw new HostError("Context handler is closed.");
     signal.throwIfAborted();
     if (operation === "handshake") {
-      const clientCaps =
+      const handshakeData =
         args && typeof args === "object" && !Array.isArray(args)
-          ? (args as Record<string, unknown>).clientCapabilities
+          ? (args as Record<string, unknown>)
           : undefined;
+      const clientAbiVersion = handshakeData?.clientAbiVersion;
+      if (
+        typeof clientAbiVersion !== "number" ||
+        !Number.isSafeInteger(clientAbiVersion) ||
+        clientAbiVersion !== IPAB_ABI_VERSION
+      ) {
+        throw new IpabAbiError(
+          "ABI_UNSUPPORTED",
+          `Unsupported client ABI version: ${String(clientAbiVersion)}. Expected ${String(IPAB_ABI_VERSION)}.`,
+        );
+      }
+      const clientCaps = handshakeData?.clientCapabilities;
       this._supportsShutdownNegotiation =
         Array.isArray(clientCaps) &&
         clientCaps.some((cap) => cap === IPAB_SHUTDOWN_NEGOTIATION_CAPABILITY);
@@ -1140,7 +1151,7 @@ export class ContextServer {
       ...(options.onDerivedBundle !== undefined
         ? { onDerivedBundle: options.onDerivedBundle }
         : {}),
-      enableChannels: true,
+      enableChannels: Boolean(options.channels && options.channels.size > 0),
       grantedCapabilities: this.grantedCapabilities,
     });
     this.child.on("message", this.receive);
@@ -1494,10 +1505,7 @@ export class ContextServer {
     result: { channelId: string; maxFrameBytes: number; sessionId?: string };
   }> {
     const data = object(args, "channel open request");
-    if (
-      typeof data.name !== "string" ||
-      (!isValidChannelName(data.name) && data.name !== IPAB_EMBED_CHANNEL_NAME)
-    ) {
+    if (typeof data.name !== "string" || !isValidChannelName(data.name)) {
       throw new IpabAbiError(
         "OPERATION_FAILED",
         `Invalid channel name: ${String(data.name)}.`,
@@ -1613,8 +1621,10 @@ export class ContextServer {
     if (this.closed) {
       this.reply({
         version: 1,
+        kind: "rpc.reply",
         id: frame.id,
         error: "Context server is closed.",
+        errorCode: "OPERATION_FAILED",
       });
       return;
     }
@@ -1690,7 +1700,7 @@ export class ContextServer {
       })
       .then(
         (result) => {
-          this.reply({ version: 1, id: frame.id, result });
+          this.reply({ version: 1, kind: "rpc.reply", id: frame.id, result });
           openedChannel?.markOpenReplySent();
         },
         (error: unknown) => {
@@ -1706,6 +1716,7 @@ export class ContextServer {
               : undefined;
           this.reply({
             version: 1,
+            kind: "rpc.reply",
             id: frame.id,
             error: message(error),
             ...(errorCode ? { errorCode } : {}),

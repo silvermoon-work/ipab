@@ -310,7 +310,10 @@ describe("Track 3 QA boundaries", { tags: ["unit"] }, () => {
             }
           };
           port.on("message", onMsg);
-          port.send({ version: 1, id, operation, args }, () => {});
+          port.send(
+            { version: 1, kind: "rpc.request", id, operation, args },
+            () => {},
+          );
         });
 
       // Case A: Ordinary Open App WITHOUT session.embed grant

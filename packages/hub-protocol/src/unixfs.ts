@@ -3,13 +3,13 @@ import { UnixFS } from "ipfs-unixfs";
 import { CID } from "multiformats/cid";
 import * as rawCodec from "multiformats/codecs/raw";
 import { sha256 } from "multiformats/hashes/sha2";
-import {
+import type {
+  BundleManifest,
+  BundleType,
   encodeSchema,
   parseBundleManifest,
   parseBundleType,
-  type BundleType,
 } from "@ipab/bundle";
-import { artifactType } from "@ipab/bundle/swarm-state/contract";
 import type { IpfsStore } from "@ipab/ipfs-store";
 import { HubError } from "./protocol.js";
 
@@ -18,13 +18,28 @@ const APP_SCHEMA_CID =
 const MAX_BUNDLE_METADATA_BYTES = 256 * 1024;
 const MAX_BUNDLE_ENTRY_JSON_BYTES = 1024 * 1024;
 
-let artifactSchemaCidPromise: Promise<string> | undefined;
+interface BundleHelpers {
+  encodeSchema: typeof encodeSchema;
+  parseBundleManifest: typeof parseBundleManifest;
+  parseBundleType: typeof parseBundleType;
+  artifactSchemaCid: string;
+}
 
-async function getArtifactSchemaCid(): Promise<string> {
-  artifactSchemaCidPromise ??= encodeSchema(artifactType).then((block) =>
-    block.cid.toString(),
-  );
-  return artifactSchemaCidPromise;
+let bundleHelpersPromise: Promise<BundleHelpers> | undefined;
+
+async function loadBundleHelpers(): Promise<BundleHelpers> {
+  bundleHelpersPromise ??= Promise.all([
+    import("@ipab/bundle"),
+    import("@ipab/bundle/swarm-state/contract"),
+  ]).then(async ([bundle, contract]) => ({
+    encodeSchema: bundle.encodeSchema,
+    parseBundleManifest: bundle.parseBundleManifest,
+    parseBundleType: bundle.parseBundleType,
+    artifactSchemaCid: (
+      await bundle.encodeSchema(contract.artifactType)
+    ).cid.toString(),
+  }));
+  return bundleHelpersPromise;
 }
 
 const DIRECTORY_DATA = new UnixFS({ type: "directory" }).marshal();
@@ -735,7 +750,14 @@ export async function extractBundleReferencedCids(
   const manifestLink = node.Links.find((link) => link.Name === ".bundle.yaml");
   if (!manifestLink) return [];
 
-  let manifest: ReturnType<typeof parseBundleManifest>;
+  const {
+    encodeSchema,
+    parseBundleManifest,
+    parseBundleType,
+    artifactSchemaCid,
+  } = await loadBundleHelpers();
+
+  let manifest: BundleManifest;
   try {
     const manifestBytes = await readUnixfsFileBounded(
       store,
@@ -764,7 +786,6 @@ export async function extractBundleReferencedCids(
     return [];
   }
 
-  const artifactSchemaCid = await getArtifactSchemaCid();
   const isArtifact = schemaKey === artifactSchemaCid;
   const isApp = schemaKey === APP_SCHEMA_CID;
   if (!isArtifact && !isApp) return [];

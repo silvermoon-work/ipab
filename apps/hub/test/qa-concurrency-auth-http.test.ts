@@ -596,7 +596,7 @@ describe(
         });
         expect(staleParentDel.status).toBe(409);
 
-        // Parent-file vs child-dir: place file at `docs/leaf`, then attempt `docs/leaf/sub.txt` -> 400 with zero partial overwrite
+        // Parent-file vs child-dir: place file at `docs/leaf`, then attempt `docs/leaf/sub.txt` -> 409 PATH_CONFLICT with zero partial overwrite
         await server.engine.mutateFs(alice.publicKey, {
           idempotencyKey: "create-leaf",
           ops: [
@@ -633,7 +633,19 @@ describe(
             ],
           },
         });
-        expect(childUnderFile.status).toBe(400);
+        expect(childUnderFile.status).toBe(409);
+        const childUnderFileJson = (await childUnderFile.json()) as {
+          error: { code: string; details: { conflicts: HubPathConflict[] } };
+        };
+        expect(childUnderFileJson.error.code).toBe("PATH_CONFLICT");
+        expect(childUnderFileJson.error.details.conflicts[0]).toEqual({
+          path: "docs/leaf/sub.txt",
+          expectedCid: null,
+          actualCid: v1.cid.toString(),
+          baseCid: null,
+          oursCid: v2.cid.toString(),
+          theirsCid: v1.cid.toString(),
+        });
         expect(server.engine.seq).toBe(seqBeforeLeafErr);
         expect(
           await resolveCurrentPath(server, "docs/unrelated.txt"),

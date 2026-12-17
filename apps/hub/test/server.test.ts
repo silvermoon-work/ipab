@@ -1,4 +1,4 @@
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { CID } from "multiformats/cid";
@@ -1211,6 +1211,113 @@ describe(
         });
         expect(aliceReplayAfterFlood.status).toBe(200);
         expect(await aliceReplayAfterFlood.json()).toEqual(firstReceipt);
+      } finally {
+        await server.close();
+      }
+    });
+
+    it("returns 409 PATH_CONFLICT for Dir-vs-File collisions, short-circuits no-op mutations, and atomically persists idempotency with snapshot (ARCH-011)", async () => {
+      const dir = await makeTempDir();
+      const hubDir = join(dir, "hub-arch011");
+      const owner = await createIdentity();
+      const init = await initHub({
+        hubDir,
+        name: "ARCH-011 Hub",
+        ownerIdentity: owner,
+      });
+      const server = await startHubServer({
+        hubDir,
+        host: "127.0.0.1",
+        port: 0,
+      });
+
+      try {
+        const fileBlk = await rawBlock("docs-as-file");
+        const childBlk = await rawBlock("readme-content");
+        await server.engine.putBlocksCar(
+          owner.publicKey,
+          encodeBlocksToCar([fileBlk, childBlk]),
+        );
+
+        const setFile = await server.engine.mutateFs(owner.publicKey, {
+          idempotencyKey: "set-docs-file",
+          ops: [
+            {
+              op: "set",
+              path: "docs",
+              expectedCid: null,
+              targetCid: fileBlk.cid.toString(),
+            },
+          ],
+        });
+        expect(setFile.seq).toBe(2);
+
+        // Verify persisted hub-state.json atomically has both seq=2 and idempotency entry
+        const stateAfterSet = JSON.parse(
+          await readFile(join(hubDir, "hub-state.json"), "utf8"),
+        ) as {
+          seq: number;
+          headCid: string;
+          idempotency: Record<string, { seq: number; headCid: string }>;
+        };
+        expect(stateAfterSet.seq).toBe(2);
+        expect(
+          stateAfterSet.idempotency[`${owner.publicKey}:set-docs-file`],
+        ).toMatchObject({ seq: 2, headCid: setFile.headCid });
+
+        // Dir-vs-File: setting docs/readme.md when docs is a file returns 409 PATH_CONFLICT
+        const dirVsFile = await signedFetch({
+          url: server.url,
+          method: "POST",
+          path: "/v1/fs/mutate",
+          swarmId: init.swarmId,
+          identity: owner,
+          body: {
+            idempotencyKey: "dir-vs-file",
+            ops: [
+              {
+                op: "set",
+                path: "docs/readme.md",
+                expectedCid: null,
+                targetCid: childBlk.cid.toString(),
+              },
+            ],
+          },
+        });
+        expect(dirVsFile.status).toBe(409);
+        const dirVsFileErr = (await dirVsFile.json()) as {
+          error: {
+            code: string;
+            details: {
+              conflicts: Array<{
+                path: string;
+                expectedCid: string | null;
+                actualCid: string | null;
+              }>;
+            };
+          };
+        };
+        expect(dirVsFileErr.error.code).toBe("PATH_CONFLICT");
+        expect(dirVsFileErr.error.details.conflicts[0]).toMatchObject({
+          path: "docs/readme.md",
+          expectedCid: null,
+          actualCid: fileBlk.cid.toString(),
+        });
+
+        // No-op mutation (setting docs to the same CID it already holds) does NOT advance seq
+        const noopReceipt = await server.engine.mutateFs(owner.publicKey, {
+          idempotencyKey: "noop-set",
+          ops: [
+            {
+              op: "set",
+              path: "docs",
+              expectedCid: fileBlk.cid.toString(),
+              targetCid: fileBlk.cid.toString(),
+            },
+          ],
+        });
+        expect(noopReceipt).toEqual(setFile);
+        expect(server.engine.seq).toBe(2);
       } finally {
         await server.close();
       }

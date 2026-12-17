@@ -75,6 +75,7 @@ import {
 import {
   applyUnixfsMutations,
   createJsonBundle,
+  findNonDirectoryAncestor,
   listUnixfsDirectory,
   normalizeSwarmFsPath,
   resolveUnixfsPath,
@@ -535,12 +536,15 @@ export class HubEngine {
     });
   }
 
-  private async advanceSnapshot(patch: {
-    fsRootCid?: CID;
-    authorityCid?: CID;
-    membershipCid?: CID;
-    profilesCid?: CID;
-  }): Promise<HubHeadReceipt> {
+  private async advanceSnapshot(
+    patch: {
+      fsRootCid?: CID;
+      authorityCid?: CID;
+      membershipCid?: CID;
+      profilesCid?: CID;
+    },
+    onBeforeSave?: (receipt: HubHeadReceipt) => void,
+  ): Promise<HubHeadReceipt> {
     const { head, snapshot } = await this.loadHeadAndSnapshot();
     const nextSeq = this.state.seq + 1;
     const nowIso = new Date(this.now()).toISOString();
@@ -570,10 +574,25 @@ export class HubEngine {
       this.store.put(headBlock.cid, headBlock.bytes),
     ]);
 
-    this.state.seq = nextSeq;
-    this.state.headCid = headBlock.cid.toString();
-    await this.saveState();
-    return { seq: this.state.seq, headCid: this.state.headCid };
+    const prevSeq = this.state.seq;
+    const prevHeadCid = this.state.headCid;
+    const prevIdempotency = { ...this.state.idempotency };
+    const receipt: HubHeadReceipt = {
+      seq: nextSeq,
+      headCid: headBlock.cid.toString(),
+    };
+    try {
+      this.state.seq = receipt.seq;
+      this.state.headCid = receipt.headCid;
+      onBeforeSave?.(receipt);
+      await this.saveState();
+      return receipt;
+    } catch (error) {
+      this.state.seq = prevSeq;
+      this.state.headCid = prevHeadCid;
+      this.state.idempotency = prevIdempotency;
+      throw error;
+    }
   }
 
   private async hasLocalBlock(cid: CID): Promise<boolean> {
@@ -1390,10 +1409,29 @@ export class HubEngine {
         const { snapshot } = await this.loadHeadAndSnapshot();
         const currentFsRoot = snapshot.fsRootCid.toV1();
 
-        // Check per-path expectedCid optimistic locks atomically.
+        // Check per-path expectedCid optimistic locks and Dir-vs-File ancestor conflicts atomically.
         const conflicts: HubPathConflict[] = [];
         const missingDeletes: string[] = [];
         for (const { op, normalizedPath } of parsedOps) {
+          if (op.op === "set") {
+            const blockingAncestor = await findNonDirectoryAncestor(
+              reader,
+              currentFsRoot,
+              normalizedPath,
+            );
+            if (blockingAncestor) {
+              const ancestorCid = blockingAncestor.cid.toV1().toString();
+              conflicts.push({
+                path: normalizedPath,
+                expectedCid: op.expectedCid,
+                actualCid: ancestorCid,
+                baseCid: op.expectedCid,
+                oursCid: op.targetCid,
+                theirsCid: ancestorCid,
+              });
+              continue;
+            }
+          }
           const actual = await resolveUnixfsPath(
             reader,
             currentFsRoot,
@@ -1443,19 +1481,40 @@ export class HubEngine {
           currentFsRoot,
           unixfsOps,
         );
-        const receipt = await this.advanceSnapshot({
-          fsRootCid: applied.newRootCid.toV1(),
-        });
+        let receipt: HubHeadReceipt;
+        if (!applied.changed) {
+          receipt = { seq: this.state.seq, headCid: this.state.headCid };
+          const prevIdempotency = { ...this.state.idempotency };
+          try {
+            this.recordIdempotencyEntry(
+              callerPublicKey,
+              scopedKey,
+              receipt,
+              requestHash,
+            );
+            await this.saveState();
+          } catch (error) {
+            this.state.idempotency = prevIdempotency;
+            throw error;
+          }
+        } else {
+          receipt = await this.advanceSnapshot(
+            {
+              fsRootCid: applied.newRootCid.toV1(),
+            },
+            (nextReceipt) => {
+              this.recordIdempotencyEntry(
+                callerPublicKey,
+                scopedKey,
+                nextReceipt,
+                requestHash,
+              );
+            },
+          );
+        }
         for (const committedCid of visited) {
           this.stagedBlocks.delete(committedCid);
         }
-        this.recordIdempotencyEntry(
-          callerPublicKey,
-          scopedKey,
-          receipt,
-          requestHash,
-        );
-        await this.saveState();
         return receipt;
       });
     });

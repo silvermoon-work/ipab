@@ -211,6 +211,53 @@ export async function resolveUnixfsPath(
 }
 
 /**
+ * Checks whether any strict ancestor prefix of `path` exists as a non-directory
+ * block (e.g., a file or raw block) under `rootCid`. Returns the first blocking
+ * ancestor path and its CID, or `undefined` when all existing ancestors are directories.
+ */
+export async function findNonDirectoryAncestor(
+  store: IpfsStore,
+  rootCid: CID,
+  path: string,
+): Promise<{ ancestorPath: string; cid: CID } | undefined> {
+  const segments = splitPath(path);
+  if (segments.length <= 1) return undefined;
+  let current = rootCid.toV1();
+  for (let i = 0; i < segments.length - 1; i++) {
+    if (current.code !== dagPb.code) {
+      return { ancestorPath: segments.slice(0, i).join("/"), cid: current };
+    }
+    const bytes = await store.block.get(current.toString());
+    let dir: DecodedUnixfsDirectory;
+    try {
+      dir = decodeUnixfsDirectory(bytes);
+    } catch {
+      return { ancestorPath: segments.slice(0, i).join("/"), cid: current };
+    }
+    const link = dir.links.get(segments[i]!);
+    if (!link) return undefined;
+    const childCid = link.Hash.toV1();
+    if (childCid.code !== dagPb.code) {
+      return {
+        ancestorPath: segments.slice(0, i + 1).join("/"),
+        cid: childCid,
+      };
+    }
+    const childBytes = await store.block.get(childCid.toString());
+    try {
+      decodeUnixfsDirectory(childBytes);
+    } catch {
+      return {
+        ancestorPath: segments.slice(0, i + 1).join("/"),
+        cid: childCid,
+      };
+    }
+    current = childCid;
+  }
+  return undefined;
+}
+
+/**
  * Reads direct entries of a single UnixFS directory block without fetching children.
  */
 export async function listUnixfsDirectory(

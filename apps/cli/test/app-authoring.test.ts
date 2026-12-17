@@ -127,7 +127,7 @@ describe("App-first authoring", { tags: ["release-e2e"] }, () => {
         private: true,
         scripts: {
           build:
-            "node scripts/prepare.mjs && node node_modules/@ipab/cli/dist/main.js bundle assemble dist/prepared-app --output dist/app.car --replace",
+            "node scripts/prepare.mjs && ipab bundle assemble dist/prepared-app --output dist/app.car --replace",
           "prepare-app": "node scripts/prepare.mjs",
           typecheck: "tsc --noEmit",
         },

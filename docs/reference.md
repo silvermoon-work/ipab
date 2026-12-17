@@ -369,15 +369,16 @@ Bundle，包含 Vite + 原生 TypeScript 前端、自包含 Node 后端和
 `mcp-app`／`open-app` 是所选 Swarm 模板前缀下的普通 Names。
 短选择器与目录／CAR／CID 使用相同校验及展开协议，
 `templateCid` 报告准确内容身份。
-Web App 模板的所有来源均须显式提供 `webAppDependency`，例如已发布
-`0.1.0-rc.0` 或本地开发时的 `file:...`，不隐式引用 CLI 所安装版本。
+四套官方模板均在 `template.yaml` 中内置与 `apps/cli/template-sdk-versions.json`
+和 `@ipab/cli` 版本同步的默认 SDK / `cliDependency` 参数，支持直接运行
+`ipab template render open-app my-open-app` 开箱即用；需要指定其他版本或本地
+`file:...` 路径时仍可通过 `--param` 显式覆盖：
 
 ```powershell
-ipab template render web-app dashboard `
-  --param 'webAppDependency=<version>'
+ipab template render web-app dashboard
+ipab template render web-app dashboard --param 'webAppDependency=<version>'
 ipab bundle build .\templates\web-app --no-import
-ipab template render .\templates\web-app\dist\bundle.car dashboard `
-  --param 'webAppDependency=<version>'
+ipab template render .\templates\web-app\dist\bundle.car dashboard
 ```
 
 模板 CAR 只包含模板数据和项目文件，不包含构建后的 Web App、框架依赖或自己的

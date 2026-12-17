@@ -18,6 +18,8 @@ if (process.exitCode === 0) {
   const { seedTemplateSource, seedTemplateNames } =
     await import("../dist/template-source.js");
   const { renderTemplate } = await import("../dist/app-templates.js");
+  const { templateDefinition } = await import("../dist/template-definition.js");
+  const { readBytes } = await import("@ipab/bundle-builder");
   const templateSdkVersions = JSON.parse(
     readFileSync(
       fileURLToPath(new URL("../template-sdk-versions.json", import.meta.url)),
@@ -30,17 +32,20 @@ if (process.exitCode === 0) {
       "utf8",
     ),
   );
-  const templateCheckParameters = {
-    node: [],
-    "web-app": [`webAppDependency=${templateSdkVersions["@ipab/web-app-sdk"]}`],
-    "mcp-app": [
-      `mcpAppsSdkDependency=${templateSdkVersions["@ipab/mcp-apps-sdk"]}`,
-      `cliDependency=${cliPkg.version}`,
-    ],
-    "open-app": [
-      `openSdkDependency=${templateSdkVersions["@ipab/open-sdk"]}`,
-      `cliDependency=${cliPkg.version}`,
-    ],
+  const expectedTemplateDefaults = {
+    node: { cliDependency: cliPkg.version },
+    "web-app": {
+      webAppDependency: templateSdkVersions["@ipab/web-app-sdk"],
+      cliDependency: cliPkg.version,
+    },
+    "mcp-app": {
+      mcpAppsSdkDependency: templateSdkVersions["@ipab/mcp-apps-sdk"],
+      cliDependency: cliPkg.version,
+    },
+    "open-app": {
+      openSdkDependency: templateSdkVersions["@ipab/open-sdk"],
+      cliDependency: cliPkg.version,
+    },
   };
   for (const selector of seedTemplateNames) {
     const built = await buildBundle(
@@ -57,9 +62,20 @@ if (process.exitCode === 0) {
     const template = await seedTemplateSource(selector);
     if (template.cid !== built.cid)
       throw new Error(`Built-in ${selector} template CID does not match.`);
-    await renderTemplate(template.tree, "template-check", {
-      parameters: templateCheckParameters[selector],
-    });
+    const definition = templateDefinition(
+      await readBytes(template.tree, template.manifest.entry, 64 * 1024, {}),
+    );
+    for (const [param, expectedDefault] of Object.entries(
+      expectedTemplateDefaults[selector],
+    )) {
+      const decl = definition.parameters[param];
+      if (!decl || decl.default !== expectedDefault) {
+        throw new Error(
+          `Template ${selector} parameter "${param}" default (${String(decl?.default)}) does not match expected version (${String(expectedDefault)}).`,
+        );
+      }
+    }
+    await renderTemplate(template.tree, "template-check", {});
   }
   const skill = await buildBundle(
     fileURLToPath(new URL("../../../skills/ipab/", import.meta.url)),

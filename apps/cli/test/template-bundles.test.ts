@@ -207,13 +207,17 @@ describe("Data-only Template Bundles", { tags: ["release-e2e"] }, () => {
       description: 'Plain <text> with "quotes"',
       scripts: {
         build:
-          "node scripts/prepare.mjs && node node_modules/@ipab/cli/dist/main.js bundle assemble dist/prepared-app --output dist/app.car --replace",
+          "node scripts/prepare.mjs && ipab bundle assemble dist/prepared-app --output dist/app.car --replace",
         "ipab-prebuild": "node scripts/ipab-prebuild.mjs",
       },
     });
-    await expect(appTemplate(built.output, "web-demo", {})).rejects.toThrow(
-      "webAppDependency",
-    );
+    const defaultWeb = await appTemplate(built.output, "web-demo", {});
+    expect(
+      JSON.parse(String(defaultWeb.files.get("package.json"))),
+    ).toMatchObject({
+      dependencies: { "@ipab/web-app-sdk": "0.1.0-rc.2" },
+      devDependencies: { "@ipab/cli": "0.1.0" },
+    });
     const framework = object(
       JSON.parse(
         await readFile(
@@ -322,7 +326,7 @@ describe("Data-only Template Bundles", { tags: ["release-e2e"] }, () => {
       ),
       parameters: ['description=<tag> "quoted"'],
     });
-    expect(CID.parse(created.templateCid!).version).toBe(1);
+    expect(CID.parse(created.templateCid).version).toBe(1);
     expect(
       JSON.parse(await readFile(join(project, "package.json"), "utf8")),
     ).toMatchObject({
@@ -765,11 +769,68 @@ describe("Template rendering", { tags: ["unit"] }, () => {
       });
     },
   );
-  it("validates required SDK parameters and optional cliDependency for mcp-app and open-app builtin seeds", async () => {
+  it("renders all 4 official templates with zero extra --param flags, synced SDK defaults, README.md, node22.20 target, and public ipab bin", async () => {
+    const sdkVersions = JSON.parse(
+      await readFile(
+        fileURLToPath(
+          new URL("../template-sdk-versions.json", import.meta.url),
+        ),
+        "utf8",
+      ),
+    ) as Record<string, string>;
+    const cliPkg = JSON.parse(
+      await readFile(
+        fileURLToPath(new URL("../package.json", import.meta.url)),
+        "utf8",
+      ),
+    ) as { version: string };
+
+    for (const selector of seedTemplateNames) {
+      const readme = await readFile(
+        fileURLToPath(
+          new URL(`../../../templates/${selector}/README.md`, import.meta.url),
+        ),
+        "utf8",
+      );
+      expect(readme).toContain(`ipab template render ${selector}`);
+
+      const seed = await seedTemplateSource(selector);
+      const rendered = await renderTemplate(seed.tree, `${selector}-demo`, {});
+      const pkg = JSON.parse(String(rendered.get("package.json"))) as {
+        name: string;
+        scripts: Record<string, string>;
+        dependencies?: Record<string, string>;
+        devDependencies: Record<string, string>;
+      };
+      expect(pkg.name).toBe(`${selector}-demo`);
+      expect(pkg.devDependencies["@ipab/cli"]).toBe(cliPkg.version);
+      expect(pkg.scripts.build).toBe(
+        "node scripts/prepare.mjs && ipab bundle assemble dist/prepared-app --output dist/app.car --replace",
+      );
+      expect(pkg.scripts.build).not.toContain("dist/main.js");
+
+      if (selector === "web-app") {
+        expect(pkg.dependencies?.["@ipab/web-app-sdk"]).toBe(
+          sdkVersions["@ipab/web-app-sdk"],
+        );
+        const rawPrebuild = rendered.get("scripts/ipab-prebuild.mjs");
+        const prebuild =
+          typeof rawPrebuild === "string"
+            ? rawPrebuild
+            : new TextDecoder().decode(rawPrebuild);
+        expect(prebuild).toContain('target: "node22.20"');
+      } else if (selector === "mcp-app") {
+        expect(pkg.dependencies?.["@ipab/mcp-apps-sdk"]).toBe(
+          sdkVersions["@ipab/mcp-apps-sdk"],
+        );
+      } else if (selector === "open-app") {
+        expect(pkg.dependencies?.["@ipab/open-sdk"]).toBe(
+          sdkVersions["@ipab/open-sdk"],
+        );
+      }
+    }
+
     const mcpSeed = await seedTemplateSource("mcp-app");
-    await expect(renderTemplate(mcpSeed.tree, "mcp-demo", {})).rejects.toThrow(
-      "mcpAppsSdkDependency",
-    );
     const mcpFiles = await renderTemplate(mcpSeed.tree, "mcp-demo", {
       parameters: [
         "mcpAppsSdkDependency=0.1.0-rc.2",
@@ -792,9 +853,6 @@ describe("Template rendering", { tags: ["unit"] }, () => {
     expect(mcpFiles.has("src/web/main.ts")).toBe(true);
 
     const openSeed = await seedTemplateSource("open-app");
-    await expect(
-      renderTemplate(openSeed.tree, "open-demo", {}),
-    ).rejects.toThrow("openSdkDependency");
     const openFiles = await renderTemplate(openSeed.tree, "open-demo", {
       parameters: [
         "openSdkDependency=0.1.0-rc.5",

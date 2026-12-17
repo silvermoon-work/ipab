@@ -39,6 +39,11 @@ and this project adheres to
     overwriting Local Swarm HEAD with stale values.
   - Eliminated `retainDaemonRoots` GC vacuum, reconciled `direct_owners`,
     stopped leaking Local Swarm publication owners, and pruned empty owner rows.
+  - Self-healed corrupted regular block files on publication while keeping reads
+    fail-closed, reaped stale `.pending-*` and `.gc-trash-*` temp files during
+    `gc()`, isolated `readBlock()` singleflight deduplication per source, and
+    unified `.gc-trash-*` rename-before-unlink deletion to prevent Windows
+    delete-pending races (`ARCH-029`).
 - **Daemon & CLI stability, security, and UX**:
   - Hardened Daemon shutdown ordering, lock retry, Windows `stateDir`
     normalization, detached handle isolation, single `IpfsStore` reuse, and
@@ -64,6 +69,13 @@ and this project adheres to
   - Aligned root `engines.node`, made the `prepare` git-hook setup non-blocking
     in custom-hook or non-git environments, and aligned bundled Skill docs,
     templates, and CLI help text.
+  - Removed dynamic `Add-Type` C# compilation from Windows state storage ACL
+    repairs (using empty-directory `SetAccessControl` with a non-propagating
+    `System32\cacls.exe /P` fallback) and guarded `SystemRoot` resolution
+    (`ARCH-060`).
+  - Rejected Windows reserved device names (`CON`, `PRN`, `AUX`, `NUL`,
+    `COM0`–`COM9`, `LPT0`–`LPT9`) and case-colliding or overlapping paths before
+    creating files on export and scaffold (`ARCH-056`).
 
 ### Removed
 

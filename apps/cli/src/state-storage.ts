@@ -34,13 +34,7 @@ const files = [
   `${diagnosticsDatabase}-shm`,
   "hub-swarms.json",
 ];
-const directories = [
-  "runtime",
-  "logs",
-  "swarm-daemon",
-  "hub",
-  "hub-cache",
-];
+const directories = ["runtime", "logs", "swarm-daemon", "hub", "hub-cache"];
 const windows = () => process.platform === "win32";
 const windowsShortName = /^[^\\/:*?"<>|.]{1,8}(?:\.[^\\/:*?"<>|.]{1,3})?$/;
 const windowsShortTilde = /~\d+(?:\.|$)/;

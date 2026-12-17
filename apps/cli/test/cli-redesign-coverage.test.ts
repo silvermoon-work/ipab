@@ -2639,14 +2639,14 @@ describe(
           const pGet = await mcp.profileGet();
           expect(typeof pGet.identityId).toBe("string");
           const pUpd = await mcp.profileUpdate({
-            displayName: "Sweep Account",
-            bio: "Sweep Bio",
+            name: "Sweep Account",
+            description: "Sweep Bio",
           });
-          expect(pUpd.displayName).toBe("Sweep Account");
+          expect(pUpd.name).toBe("Sweep Account");
           const swProf = await mcp.swarmProfileUpdate({
             swarm: "swp",
-            displayName: "Sweep Member",
-            bio: "Hub Bio",
+            name: "Sweep Member",
+            description: "Hub Bio",
           });
           expect(swProf.name).toBe("Sweep Member");
 
@@ -2780,22 +2780,20 @@ describe(
             });
           }
 
-          // appList / appAssociate / appResolve (local + hub)
-          await mcp.appAssociate({
-            action: "set",
+          // appList / bindingSet / bindingResolve / bindingRm (local + hub)
+          await mcp.bindingSet({
             schemaCid: note.schema,
             appRef: appCid,
             swarm: "local",
           });
           const appsLocal = await mcp.appList({ swarm: "local" });
           expect(appsLocal).toBeDefined();
-          const resLocal = await mcp.appResolve({
+          const resLocal = await mcp.bindingResolve({
             target: "ipab://local/docs/note",
             swarm: "local",
           });
           expect(resLocal.appCid).toBe(appCid);
-          await mcp.appAssociate({
-            action: "remove",
+          await mcp.bindingRm({
             schemaCid: note.schema,
             swarm: "local",
           });
@@ -3390,8 +3388,8 @@ describe(
             );
             expect(stPartialMeta.code, stPartialMeta.err).toBe(0);
 
-            // MCP fsGet + invalid maxBytes
-            const gotFile = await mcp.fsGet({
+            // MCP bundleInspect + invalid maxBytes
+            const gotFile = await mcp.bundleInspect({
               target: note.root,
               maxBytes: 100,
             });
@@ -3672,11 +3670,9 @@ describe(
             expect(otherRaw.bytes.byteLength).toBe(3);
 
             // CLI config set & skill show --refresh
-            await cli(
-              ownerState,
-              ["config", "set", "swarm.cacheTtl", "120"],
-              { env: ownerEnv },
-            );
+            await cli(ownerState, ["config", "set", "swarm.cacheTtl", "120"], {
+              env: ownerEnv,
+            });
             await cli(ownerState, ["skill", "list", "--refresh"], {
               env: ownerEnv,
             });

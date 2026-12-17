@@ -1511,7 +1511,9 @@ describe(
           thumbnail: null,
         });
 
-        const getA = await backend.fsGet({ target: "ipab://local/cards/a" });
+        const getA = await backend.bundleInspect({
+          target: "ipab://local/cards/a",
+        });
         expect(getA.cid).toBe(bundleACid);
         expect(getA.manifest).toBeTruthy();
         expect(getA.cardPreview).toMatchObject({

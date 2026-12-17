@@ -325,15 +325,13 @@ describe(
 
       // Register Type Skill for MARKDOWN_SCHEMA
       await service.createMcpBackend().skillSet({
-        action: "set",
         name: "markdown-authoring",
         cid: mdSkillCid,
         schemaCid: mdSchemaCid,
       });
 
-      // UT-MCP-06: app_associate using appName ("md-editor") instead of CID
-      const assoc = await mcp.dispatchTool("app_associate", {
-        action: "set",
+      // UT-MCP-06: binding_set using appName ("md-editor") instead of CID
+      const assoc = await mcp.dispatchTool("binding_set", {
         schemaCid: mdSchemaCid,
         appRef: "md-editor",
       });
@@ -513,11 +511,11 @@ describe(
         }),
       ).rejects.toThrow(/mutually exclusive/i);
 
-      // UT-MCP-06: app_resolve enriched fields by schemaCid and by target
-      const resolvedBySchema = await mcp.dispatchTool("app_resolve", {
+      // UT-MCP-06: binding_resolve enriched fields by schemaCid and by target
+      const resolvedBySchema = await mcp.dispatchTool("binding_resolve", {
         schemaCid: mdSchemaCid,
       });
-      const resolvedByTarget = await mcp.dispatchTool("app_resolve", {
+      const resolvedByTarget = await mcp.dispatchTool("binding_resolve", {
         target: sampleMdCid,
       });
       expect(resolvedBySchema.isError).toBeUndefined();
@@ -537,17 +535,17 @@ describe(
         "markdown-authoring",
       );
 
-      // UT-MCP-03: app_rm with wrong expectCid -> conflict; valid rm -> returns referencedByBindings & warning
+      // UT-MCP-03: app_rm with wrong expectedCid -> conflict; valid rm -> returns referencedByBindings & warning
       await expect(
         mcp.dispatchTool("app_rm", {
           name: "md-editor",
-          expectCid: viewerCid,
+          expectedCid: viewerCid,
         }),
       ).rejects.toThrow(/has changed/i);
 
       const rmOk = await mcp.dispatchTool("app_rm", {
         name: "md-editor",
-        expectCid: editorCid,
+        expectedCid: editorCid,
       });
       expect(rmOk.isError).toBeUndefined();
       const rmData = rmOk.structuredContent as {
@@ -559,9 +557,8 @@ describe(
       expect(rmData.referencedByBindings).toEqual([mdSchemaCid]);
       expect(rmData.warning).toContain(mdSchemaCid);
 
-      // app_associate remove
-      const assocRm = await mcp.dispatchTool("app_associate", {
-        action: "remove",
+      // binding_rm
+      const assocRm = await mcp.dispatchTool("binding_rm", {
         schemaCid: mdSchemaCid,
       });
       expect(assocRm.isError).toBeUndefined();
@@ -589,11 +586,11 @@ describe(
         "app_inspect",
         "binding_list",
         "binding_inspect",
-        "app_resolve",
+        "binding_resolve",
       ]) {
         expect(byName.get(ro)?.annotations?.readOnlyHint, ro).toBe(true);
       }
-      for (const rw of ["app_set", "app_rm", "app_associate"]) {
+      for (const rw of ["app_set", "app_rm", "binding_set", "binding_rm"]) {
         expect(byName.get(rw)?.annotations?.readOnlyHint, rw).not.toBe(true);
       }
 
@@ -606,13 +603,12 @@ describe(
         });
         expect(setRes.isError, `app_set on ${swarm}`).toBeUndefined();
 
-        const assocRes = await mcp.dispatchTool("app_associate", {
+        const assocRes = await mcp.dispatchTool("binding_set", {
           swarm,
-          action: "set",
           schemaCid: mdSchemaCid,
           appRef: "sym-editor",
         });
-        expect(assocRes.isError, `app_associate on ${swarm}`).toBeUndefined();
+        expect(assocRes.isError, `binding_set on ${swarm}`).toBeUndefined();
 
         const listRes = await mcp.dispatchTool("app_list", { swarm });
         expect(listRes.isError, `app_list on ${swarm}`).toBeUndefined();
@@ -643,11 +639,14 @@ describe(
         });
         expect(bindInsp.isError, `binding_inspect on ${swarm}`).toBeUndefined();
 
-        const resolveRes = await mcp.dispatchTool("app_resolve", {
+        const resolveRes = await mcp.dispatchTool("binding_resolve", {
           swarm,
           schemaCid: mdSchemaCid,
         });
-        expect(resolveRes.isError, `app_resolve on ${swarm}`).toBeUndefined();
+        expect(
+          resolveRes.isError,
+          `binding_resolve on ${swarm}`,
+        ).toBeUndefined();
         expect(
           (resolveRes.structuredContent as { appCid: string }).appCid,
         ).toBe(editorCid);
@@ -664,7 +663,7 @@ describe(
       }
     }, 30_000);
 
-    it("documents local paths on app_set, registry-only CIDs on app_inspect, and uses 'local' in app_resolve errors", async () => {
+    it("documents local paths on app_set, registry-only CIDs on app_inspect, and uses 'local' in binding_resolve errors", async () => {
       const byName = new Map(DAEMON_STATIC_TOOLS.map((t) => [t.name, t]));
       const appSetProps = byName.get("app_set")?.inputSchema.properties as
         Record<string, { description?: string }> | undefined;
@@ -687,14 +686,14 @@ describe(
       ).cid.toString();
 
       await expect(
-        mcp.dispatchTool("app_resolve", {
+        mcp.dispatchTool("binding_resolve", {
           swarm: "local",
           schemaCid: unboundSchemaCid,
         }),
       ).rejects.toThrow(/in Swarm local\./);
 
       try {
-        await mcp.dispatchTool("app_resolve", {
+        await mcp.dispatchTool("binding_resolve", {
           swarm: "local",
           schemaCid: unboundSchemaCid,
         });

@@ -779,8 +779,8 @@ describe("Idea 202612100543e9be: exec output access, fs cat, direct ipfs://, and
         swarm: LOCAL_SWARM_URL,
       });
 
-      // fs_history includes outputPath
-      const hist = await mcp.fsHistory({ limit: 10 });
+      // history_list includes outputPath
+      const hist = await mcp.historyList({ limit: 10 });
       expect(hist.runs).toEqual(
         expect.arrayContaining([
           expect.objectContaining({
@@ -1147,9 +1147,13 @@ describe("Idea 202612100543e9be: exec output access, fs cat, direct ipfs://, and
     }
 
     // Unknown legacy config key store.rpc is rejected
-    const resetLegacy = await cli(ws.stateDir, ["config", "reset", "store.rpc"], {
-      env: ws.env,
-    });
+    const resetLegacy = await cli(
+      ws.stateDir,
+      ["config", "reset", "store.rpc"],
+      {
+        env: ws.env,
+      },
+    );
     expect(resetLegacy.code).toBe(2);
 
     // history remove --delete-output interactive confirm & overwrite guard (modified mount skipped)

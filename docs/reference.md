@@ -35,15 +35,19 @@ IPAB CLI 将所有能力收敛为
   `--swarm`；其他单域命令重复传入会返回退出码 `2`。
 - **URI 与 `--swarm` 冲突**：当 `ipab://<swarm>/<path>` 的 Swarm 与显式
   `--swarm` 指向不同 Swarm 时，直接报参数冲突（退出码 `2`）。
-- **`--json` 限制**：`fs cat`、`mcp`、`daemon run` 将 `stdout`
-  保留给原始字节流或 MCP JSON-RPC，不支持 `--json`。
+- **`--json` 契约**：`fs cat`、`mcp`、`daemon run` 将 `stdout`
+  保留给原始字节流或 MCP JSON-RPC，不支持 `--json`。其他命令在 `--json`
+  模式下发生任何错误时均向 `stdout` 输出结构化 JSON 错误信封（含
+  `code`、`error`、`exitCode`、`phase` 及冲突明细）。
 - **内置 URI**：统一使用
   `builtin://<app>`（`builtin://console`，按需导入独立应用并配置
   `console.cid` 或 `IPAB_CONSOLE_CID` 后可用）与
   `builtin://schema/<name>`（`builtin://schema/node-app.v1`、`builtin://schema/project-template.v1`）。
 - **退出码契约**：`0` 成功，`1` 运行时错误（含 `daemon status`/`stop`
   未运行、`session call` 返回工具错误），`2` 参数/语法/用法错误，`3`
-  CAS 或命名冲突，`130`/`143` 信号中断。
+  全部 409 冲突（含
+  `PATH_CONFLICT`、`NOTE_VERSION_CONFLICT`、`ALIAS_CONFLICT`），`130`/`143`
+  信号中断。
 
 ## 使用
 
@@ -130,9 +134,10 @@ ipab fs rm PATH [--expect OLD_CID]
 - **`fs set`**：直接绑定原始 CID 或本地 `--source`
   到路径，不包装/解包 Artifact；覆盖已有不同路径须 `--expect OLD_CID` 或
   `--replace`（否则退出码 `3`）。
-- **`fs publish`**：为有效 Content
-  Bundle（含 App 与 Meta）创建版本化 Artifact；已有路径必须提供
-  `--expect OLD_TARGET_CID`（冲突返回退出码 `3`）。JSON 返回
+- **`fs publish`**：在 `local` 与 Remote Hub 上行为统一，均为有效 Content
+  Bundle（含 App 与 Meta）创建版本化 Artifact；已有路径必须显式提供
+  `--expect OLD_TARGET_CID`（冲突统一返回 `409 PATH_CONFLICT` 与退出码
+  `3`）。JSON 返回
   `{ cid, contentCid }`（`cid` 为新 Artifact CID）。
 - **`fs rm`**：移除路径并自动裁剪空父目录（永不删除 `/`
   或受保护的根元数据文件）；传 `--expect OLD_CID` 时校验当前 CID 匹配。

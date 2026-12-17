@@ -350,7 +350,7 @@ function createStubBackend(overrides?: {
       seq: 1,
       headCid: "bafyhead",
     }),
-    swarmRemove: record("swarmRemove", {
+    swarmRm: record("swarmRm", {
       removed: "work",
       localRegistrationOnly: true,
     }),
@@ -382,14 +382,15 @@ function createStubBackend(overrides?: {
       encoding: "utf8",
       content: "hello",
     }),
-    fsGet: record("fsGet", { cid: "bafya", files: [] }),
+    bundleInspect: record("bundleInspect", { cid: "bafya", files: [] }),
     fsSet: record("fsSet", { target: "ipab://local/a", cid: "bafya" }),
     fsRm: record("fsRm", { target: "ipab://local/a", removedCid: "bafya" }),
     fsSearch: record("fsSearch", { items: [{ path: "/a" }] }),
-    fsHistory: record("fsHistory", { runs: [{ id: "r1" }] }),
+    historyList: record("historyList", { runs: [{ id: "r1" }] }),
     profileGet: record("profileGet", {
       identityId: "id-1",
-      displayName: "Alice",
+      name: "Alice",
+      description: "",
     }),
     profileUpdate: record("profileUpdate", { identityId: "id-1" }),
     configGet: record("configGet", { items: [{ key: "k", value: "v" }] }),
@@ -427,17 +428,20 @@ function createStubBackend(overrides?: {
       schemaCid: "bafyschema",
       schemaTitle: "Schema",
     }),
-    appResolve: record("appResolve", {
+    bindingResolve: record("bindingResolve", {
       appCid: "bafyapp",
       schemaCid: "bafyschema",
     }),
-    appAssociate: record("appAssociate", { ok: true }),
+    bindingSet: record("bindingSet", { ok: true }),
+    bindingRm: record("bindingRm", { ok: true }),
     templateList: record("templateList", { templates: [{ name: "t1" }] }),
     templateInspect: record("templateInspect", { name: "t1", cid: "bafyt1" }),
     templateSet: record("templateSet", { ok: true }),
+    templateRm: record("templateRm", { ok: true }),
     skillList: record("skillList", { skills: [{ name: "sk1" }] }),
     skillGet: record("skillGet", { name: "sk1", cid: "bafysk1" }),
     skillSet: record("skillSet", { ok: true }),
+    skillRm: record("skillRm", { ok: true }),
     skillSync: record("skillSync", { synced: ["sk1"] }),
     ...overrides?.backend,
   };
@@ -1252,11 +1256,12 @@ describe("daemon-mcp dispatchTool branch coverage", { tags: ["unit"] }, () => {
       ).isError,
     ).toBeFalsy();
     expect(
-      (await server.dispatchTool("fs_get", { target: "bafya" })).isError,
+      (await server.dispatchTool("bundle_inspect", { target: "bafya" }))
+        .isError,
     ).toBeFalsy();
     expect(
       (
-        await server.dispatchTool("fs_get", {
+        await server.dispatchTool("bundle_inspect", {
           target: "bafya",
           filePath: "README.md",
           maxBytes: 100,
@@ -1276,7 +1281,7 @@ describe("daemon-mcp dispatchTool branch coverage", { tags: ["unit"] }, () => {
         await server.dispatchTool("fs_set", {
           target: "ipab://local/a",
           cid: "bafya",
-          expectCid: "bafyold",
+          expectedCid: "bafyold",
         })
       ).isError,
     ).toBeFalsy();
@@ -1288,7 +1293,7 @@ describe("daemon-mcp dispatchTool branch coverage", { tags: ["unit"] }, () => {
       (
         await server.dispatchTool("fs_rm", {
           target: "ipab://local/a",
-          expectCid: "bafya",
+          expectedCid: "bafya",
         })
       ).isError,
     ).toBeFalsy();
@@ -1307,10 +1312,10 @@ describe("daemon-mcp dispatchTool branch coverage", { tags: ["unit"] }, () => {
     await expect(
       server.dispatchTool("fs_pin", { action: "list" }),
     ).rejects.toMatchObject({ code: "TOOL_NOT_FOUND" });
-    expect((await server.dispatchTool("fs_history", {})).isError).toBeFalsy();
+    expect((await server.dispatchTool("history_list", {})).isError).toBeFalsy();
     expect(
       (
-        await server.dispatchTool("fs_history", {
+        await server.dispatchTool("history_list", {
           limit: 10,
           target: "bafya",
           status: "ok",
@@ -1412,8 +1417,8 @@ describe("daemon-mcp dispatchTool branch coverage", { tags: ["unit"] }, () => {
     expect(
       (
         await server.dispatchTool("profile_update", {
-          displayName: "Bob",
-          bio: "hi",
+          name: "Bob",
+          description: "hi",
         })
       ).isError,
     ).toBeFalsy();
@@ -1426,15 +1431,17 @@ describe("daemon-mcp dispatchTool branch coverage", { tags: ["unit"] }, () => {
       (await server.dispatchTool("daemon_status", {})).isError,
     ).toBeFalsy();
 
-    // 5. Apps
+    // 5. Apps & Bindings
     expect((await server.dispatchTool("app_list", {})).isError).toBeFalsy();
     expect(
       (await server.dispatchTool("app_list", { swarm: "local" })).isError,
     ).toBeFalsy();
-    expect((await server.dispatchTool("app_resolve", {})).isError).toBeFalsy();
+    expect(
+      (await server.dispatchTool("binding_resolve", {})).isError,
+    ).toBeFalsy();
     expect(
       (
-        await server.dispatchTool("app_resolve", {
+        await server.dispatchTool("binding_resolve", {
           target: "bafya",
           schemaCid: "bafys",
           swarm: "local",
@@ -1443,8 +1450,7 @@ describe("daemon-mcp dispatchTool branch coverage", { tags: ["unit"] }, () => {
     ).toBeFalsy();
     expect(
       (
-        await server.dispatchTool("app_associate", {
-          action: "set",
+        await server.dispatchTool("binding_set", {
           schemaCid: "bafys",
           appRef: "bafya",
           swarm: "local",
@@ -1453,8 +1459,7 @@ describe("daemon-mcp dispatchTool branch coverage", { tags: ["unit"] }, () => {
     ).toBeFalsy();
     expect(
       (
-        await server.dispatchTool("app_associate", {
-          action: "remove",
+        await server.dispatchTool("binding_rm", {
           schemaCid: "bafys",
         })
       ).isError,
@@ -1482,7 +1487,6 @@ describe("daemon-mcp dispatchTool branch coverage", { tags: ["unit"] }, () => {
     expect(
       (
         await server.dispatchTool("template_set", {
-          action: "set",
           name: "t1",
           cid: "bafyt1",
           swarm: "local",
@@ -1491,8 +1495,7 @@ describe("daemon-mcp dispatchTool branch coverage", { tags: ["unit"] }, () => {
     ).toBeFalsy();
     expect(
       (
-        await server.dispatchTool("template_set", {
-          action: "remove",
+        await server.dispatchTool("template_rm", {
           name: "t1",
         })
       ).isError,
@@ -1522,7 +1525,6 @@ describe("daemon-mcp dispatchTool branch coverage", { tags: ["unit"] }, () => {
     expect(
       (
         await server.dispatchTool("skill_set", {
-          action: "set",
           name: "sk1",
           cid: "bafysk1",
           schemaCid: "bafys",
@@ -1532,8 +1534,7 @@ describe("daemon-mcp dispatchTool branch coverage", { tags: ["unit"] }, () => {
     ).toBeFalsy();
     expect(
       (
-        await server.dispatchTool("skill_set", {
-          action: "remove",
+        await server.dispatchTool("skill_rm", {
           name: "sk1",
         })
       ).isError,
@@ -1631,7 +1632,7 @@ describe("daemon-mcp dispatchTool branch coverage", { tags: ["unit"] }, () => {
         swarmMembers: () => Promise.resolve({ swarm: "s", members: null }),
         fsLs: () => Promise.resolve({ swarm: "s", entries: null }),
         fsSearch: () => Promise.resolve({ items: null }),
-        fsHistory: () => Promise.resolve({ runs: null }),
+        historyList: () => Promise.resolve({ runs: null }),
         configGet: () => Promise.resolve({ items: null }),
         appList: () => Promise.resolve({ apps: null }),
         templateList: () => Promise.resolve({ templates: null }),
@@ -1759,7 +1760,7 @@ describe("daemon-mcp dispatchTool branch coverage", { tags: ["unit"] }, () => {
     await server.dispatchTool("swarm_members", {});
     await server.dispatchTool("fs_ls", {});
     await server.dispatchTool("fs_search", { query: "q" });
-    await server.dispatchTool("fs_history", {});
+    await server.dispatchTool("history_list", {});
     await server.dispatchTool("config_get", {});
     await server.dispatchTool("app_list", {});
     await server.dispatchTool("template_list", {});
@@ -1832,11 +1833,13 @@ describe("daemon-mcp dispatchTool branch coverage", { tags: ["unit"] }, () => {
     const { backend } = createStubBackend();
     const server = new DaemonMcpServer({ backend });
 
-    await expect(server.dispatchTool("fs_get", {})).rejects.toMatchObject({
+    await expect(
+      server.dispatchTool("bundle_inspect", {}),
+    ).rejects.toMatchObject({
       code: "VALIDATION_ERROR",
     });
     await expect(
-      server.dispatchTool("fs_get", { target: "   " }),
+      server.dispatchTool("bundle_inspect", { target: "   " }),
     ).rejects.toMatchObject({ code: "VALIDATION_ERROR" });
     await expect(
       server.dispatchTool("fs_ls", { swarm: 123 }),
@@ -1845,7 +1848,7 @@ describe("daemon-mcp dispatchTool branch coverage", { tags: ["unit"] }, () => {
       server.dispatchTool("session_list", { includeCrashed: "yes" }),
     ).rejects.toMatchObject({ code: "VALIDATION_ERROR" });
     await expect(
-      server.dispatchTool("fs_history", { limit: Number.NaN }),
+      server.dispatchTool("history_list", { limit: Number.NaN }),
     ).rejects.toMatchObject({ code: "VALIDATION_ERROR" });
     await expect(
       server.dispatchTool("session_exec", { app: "a", argv: "not-array" }),
@@ -1857,16 +1860,13 @@ describe("daemon-mcp dispatchTool branch coverage", { tags: ["unit"] }, () => {
       server.dispatchTool("fs_pin", { action: "invalid" }),
     ).rejects.toMatchObject({ code: "TOOL_NOT_FOUND" });
     await expect(
-      server.dispatchTool("app_associate", {
-        action: "invalid",
-        schemaCid: "s",
-      }),
+      server.dispatchTool("binding_set", { schemaCid: "s" }),
     ).rejects.toMatchObject({ code: "VALIDATION_ERROR" });
     await expect(
-      server.dispatchTool("template_set", { action: "invalid", name: "t" }),
+      server.dispatchTool("template_set", { name: "t" }),
     ).rejects.toMatchObject({ code: "VALIDATION_ERROR" });
     await expect(
-      server.dispatchTool("skill_set", { action: "invalid", name: "k" }),
+      server.dispatchTool("skill_set", { name: "k" }),
     ).rejects.toMatchObject({ code: "VALIDATION_ERROR" });
     await expect(server.dispatchTool("no_such_tool", {})).rejects.toMatchObject(
       { code: "TOOL_NOT_FOUND" },
@@ -2083,10 +2083,10 @@ describe(
         });
         const result = res.json.result as {
           isError?: boolean;
-          structuredContent?: { error?: { code?: string } };
+          structuredContent?: { code?: string };
         };
         expect(result.isError).toBe(true);
-        expect(result.structuredContent?.error?.code).toBe(tc.code);
+        expect(result.structuredContent?.code).toBe(tc.code);
       }
 
       // 11. DELETE closes viewport and notifies registry
@@ -2303,8 +2303,8 @@ describe(
         (
           await server.dispatchTool("swarm_profile_update", {
             swarm: "h1",
-            displayName: "Alice",
-            bio: "Engineer",
+            name: "Alice",
+            description: "Engineer",
           })
         ).isError,
       ).toBeFalsy();

@@ -2128,7 +2128,13 @@ describe(
       expect(catPastEof.bytes.byteLength).toBe(0);
 
       const catByCid = await invoke(
-        ["fs", "cat", `ipfs://${pubJson.contentCid}/note.md`, "--swarm", "work"],
+        [
+          "fs",
+          "cat",
+          `ipfs://${pubJson.contentCid}/note.md`,
+          "--swarm",
+          "work",
+        ],
         aliceState,
         aliceEnv,
       );
@@ -2188,12 +2194,21 @@ describe(
       );
       expect(catArtifactEntry.code, catArtifactEntry.err).toBe(0);
       expect(
-        (JSON.parse(catArtifactEntry.bytes.toString("utf8")) as { value: string })
-          .value,
+        (
+          JSON.parse(catArtifactEntry.bytes.toString("utf8")) as {
+            value: string;
+          }
+        ).value,
       ).toBe(pubJson.contentCid);
 
       const catFileRes = await invoke(
-        ["fs", "cat", `ipfs://${pubJson.contentCid}/note.md`, "--swarm", "work"],
+        [
+          "fs",
+          "cat",
+          `ipfs://${pubJson.contentCid}/note.md`,
+          "--swarm",
+          "work",
+        ],
         aliceState,
         aliceEnv,
       );

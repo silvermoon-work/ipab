@@ -292,7 +292,6 @@ describe(
       });
       await importCarIntoStore(store, skillCar.carBytes, skillCar.cid);
       await service.createMcpBackend().skillSet({
-        action: "set",
         name: "note-guide",
         cid: skillCar.cid,
         schemaCid: docSchemaCid,

@@ -212,8 +212,7 @@ describe(
         const signal = new AbortController().signal;
 
         try {
-          await mcp.appAssociate({
-            action: "set",
+          await mcp.bindingSet({
             schemaCid,
             appRef: openApp,
             swarm: LOCAL_SWARM_URL,
@@ -400,8 +399,7 @@ describe(
         const signal = new AbortController().signal;
 
         try {
-          await mcp.appAssociate({
-            action: "set",
+          await mcp.bindingSet({
             schemaCid,
             appRef: openApp,
             swarm: LOCAL_SWARM_URL,
@@ -436,7 +434,7 @@ describe(
           await mcp.fsSet({
             target: "ipab://local/demo/doc",
             cid: remoteDoc.root,
-            expectCid: baseDoc.root,
+            expectedCid: baseDoc.root,
           });
 
           // Attempt save with stale expectCid -> structured conflict

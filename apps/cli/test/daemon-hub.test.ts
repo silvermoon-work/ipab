@@ -435,8 +435,8 @@ describe(
 
       const prof = await mcp.swarmProfileUpdate({
         swarm: "team",
-        displayName: "Agent One",
-        bio: "MCP worker",
+        name: "Agent One",
+        description: "MCP worker",
       });
       expect(prof.updated).toBe(true);
 
@@ -485,11 +485,11 @@ describe(
       const rmRes = await mcp.fsRm({ target: "ipab://team/notes/mcp-doc" });
       expect(rmRes.removedCid).toBe(fileCid);
 
-      // 4. swarm_remove refuses "local" and removes "team" locally only.
-      await expect(mcp.swarmRemove({ swarm: "local" })).rejects.toMatchObject({
+      // 4. swarm_rm refuses "local" and removes "team" locally only.
+      await expect(mcp.swarmRm({ swarm: "local" })).rejects.toMatchObject({
         code: "INVALID_ARGUMENT",
       });
-      const rmSwarm = await mcp.swarmRemove({ swarm: "team" });
+      const rmSwarm = await mcp.swarmRm({ swarm: "team" });
       expect(rmSwarm.removed).toBe("team");
       expect(rmSwarm.localRegistrationOnly).toBe(true);
     }, 30_000);
@@ -1275,15 +1275,15 @@ describe(
         text: "Hello from Streamable HTTP MCP",
       });
 
-      const getRes = await callTool("fs_get", {
+      const getRes = await callTool("bundle_inspect", {
         target: "ipab://team/docs/hello",
       });
       expect(getRes.cid).toBe(docCid);
 
       const profRes = await callTool("swarm_profile_update", {
         swarm: "team",
-        displayName: "Streamable Agent",
-        bio: "Verified via /mcp",
+        name: "Streamable Agent",
+        description: "Verified via /mcp",
       });
       expect(profRes.updated).toBe(true);
 
@@ -1357,14 +1357,14 @@ describe(
         ).items.some((s) => s.alias === "team" && s.write === "ok"),
       ).toBe(true);
 
-      // 5. swarm_remove refuses "local" and removes "team".
+      // 5. swarm_rm refuses "local" and removes "team".
       const removeLocal = (await mcpClient.callTool({
-        name: "swarm_remove",
+        name: "swarm_rm",
         arguments: { swarm: "local" },
       })) as { isError?: boolean };
       expect(removeLocal.isError).toBe(true);
 
-      const removeTeam = await callTool("swarm_remove", { swarm: "team" });
+      const removeTeam = await callTool("swarm_rm", { swarm: "team" });
       expect(removeTeam.removed).toBe("team");
     }, 30_000);
 

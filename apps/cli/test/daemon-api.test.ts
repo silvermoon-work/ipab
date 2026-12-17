@@ -2938,7 +2938,7 @@ describe("daemon HTTP loopback API and client", { tags: ["unit"] }, () => {
       const pathCid = async () =>
         ((await mcp.fsStat({ target })) as { cid: string }).cid;
       const remote = await makeContentBundle(store!, { version: 3 });
-      await mcp.fsSet({ target, cid: remote.root, expectCid: input.root });
+      await mcp.fsSet({ target, cid: remote.root, expectedCid: input.root });
       const cas = vi.fn((expectCid: string) =>
         client.runs.ipc(childId, "saveOpenTarget", { cid, expectCid }),
       );
@@ -3781,18 +3781,29 @@ describe("daemon HTTP loopback API and client", { tags: ["unit"] }, () => {
         "content-type": "application/json",
       };
 
-      // IPC encode/decode round-trip with nested arrays & Uint8Array
+      // IPC encode/decode round-trip with nested arrays, Uint8Array, and sentinel collision objects
       const encoded = encodeIpcValue([
         new Uint8Array([1, 2, 3]),
         { nested: new Uint8Array([4, 5]), plain: "ok" },
+        { __ipabBytes: "literal-string-not-bytes" },
+        { __ipabEscaped: { __ipabBytes: "nested-literal" } },
+        { __ipabBytes: new Uint8Array([6, 7]) },
       ]);
       const decoded = decodeIpcValue(encoded) as [
         Uint8Array,
         { nested: Uint8Array; plain: string },
+        { __ipabBytes: string },
+        { __ipabEscaped: { __ipabBytes: string } },
+        { __ipabBytes: Uint8Array },
       ];
       expect([...decoded[0]]).toEqual([1, 2, 3]);
       expect([...decoded[1].nested]).toEqual([4, 5]);
       expect(decoded[1].plain).toBe("ok");
+      expect(decoded[2]).toEqual({ __ipabBytes: "literal-string-not-bytes" });
+      expect(decoded[3]).toEqual({
+        __ipabEscaped: { __ipabBytes: "nested-literal" },
+      });
+      expect([...decoded[4].__ipabBytes]).toEqual([6, 7]);
 
       // KeyedMutex concurrency serializes same-key work
       const mutex = new KeyedMutex();

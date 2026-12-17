@@ -10673,7 +10673,7 @@ export class DaemonService {
         return { ...result };
       },
 
-      swarmRemove: async ({ swarm }) => {
+      swarmRm: async ({ swarm }) => {
         const trimmed = swarm.trim();
         if (trimmed === LOCAL_SWARM_ALIAS || trimmed === LOCAL_SWARM_URL) {
           throw new HostError(
@@ -10707,14 +10707,14 @@ export class DaemonService {
         };
       },
 
-      swarmProfileUpdate: async ({ swarm, displayName, bio }) => {
-        const name = displayName?.trim();
-        if (!name) {
-          syntax("swarm_profile_update requires a non-empty displayName.");
+      swarmProfileUpdate: async ({ swarm, name, description }) => {
+        const trimmedName = name?.trim();
+        if (!trimmedName) {
+          syntax("swarm_profile_update requires a non-empty name.");
         }
         const result = await this.hubManager.updateProfile(swarm, {
-          name,
-          ...(bio !== undefined ? { description: bio } : {}),
+          name: trimmedName,
+          ...(description !== undefined ? { description } : {}),
         });
         return { ...result, updated: true };
       },
@@ -10965,7 +10965,7 @@ export class DaemonService {
         }
       },
 
-      fsGet: async ({ target, filePath, maxBytes }) => {
+      bundleInspect: async ({ target, filePath, maxBytes }) => {
         const controller = new AbortController();
         const named = parseNameReference(target);
         const swarm = named?.swarm
@@ -11027,7 +11027,7 @@ export class DaemonService {
         };
       },
 
-      fsSet: async ({ target, cid, expectCid }) => {
+      fsSet: async ({ target, cid, expectedCid }) => {
         if (!tryParseCid(cid)) {
           throw new SessionRegistryError(
             "VALIDATION_ERROR",
@@ -11036,11 +11036,11 @@ export class DaemonService {
             2,
           );
         }
-        if (expectCid !== undefined && !tryParseCid(expectCid)) {
+        if (expectedCid !== undefined && !tryParseCid(expectedCid)) {
           throw new SessionRegistryError(
             "VALIDATION_ERROR",
-            'Parameter "expectCid" must be a valid CID.',
-            { field: "expectCid" },
+            'Parameter "expectedCid" must be a valid CID.',
+            { field: "expectedCid" },
             2,
           );
         }
@@ -11057,7 +11057,7 @@ export class DaemonService {
             swarm: parsed.swarmUrl,
             path: parsed.path,
             cid,
-            ...(expectCid !== undefined ? { expect: expectCid } : {}),
+            ...(expectedCid !== undefined ? { expect: expectedCid } : {}),
           },
           noopDiagnostic,
           controller.signal,
@@ -11070,12 +11070,12 @@ export class DaemonService {
         };
       },
 
-      fsRm: async ({ target, expectCid }) => {
-        if (expectCid !== undefined && !tryParseCid(expectCid)) {
+      fsRm: async ({ target, expectedCid }) => {
+        if (expectedCid !== undefined && !tryParseCid(expectedCid)) {
           throw new SessionRegistryError(
             "VALIDATION_ERROR",
-            'Parameter "expectCid" must be a valid CID.',
-            { field: "expectCid" },
+            'Parameter "expectedCid" must be a valid CID.',
+            { field: "expectedCid" },
             2,
           );
         }
@@ -11090,7 +11090,7 @@ export class DaemonService {
             kind: "fs",
             swarm: parsed.swarmUrl,
             path: parsed.path,
-            ...(expectCid !== undefined ? { expect: expectCid } : {}),
+            ...(expectedCid !== undefined ? { expect: expectedCid } : {}),
           },
           noopDiagnostic,
         )) as Record<string, unknown>;
@@ -11177,7 +11177,7 @@ export class DaemonService {
         return { items, swarm: url };
       },
 
-      fsHistory: ({ limit, target, status }) => {
+      historyList: ({ limit, target, status }) => {
         const result = this.handleRunsList({
           ...(limit !== undefined ? { limit } : {}),
           ...(status !== undefined ? { status } : {}),
@@ -11246,19 +11246,20 @@ export class DaemonService {
         const hubCount = (await this.hubManager.list()).length;
         return {
           identityId: profile.publicKey ?? profile.account ?? profile.id ?? "",
-          displayName: profile.name ?? "",
+          name: profile.name ?? "",
+          description: profile.description ?? "",
           ...(profile.publicKey ? { publicKey: profile.publicKey } : {}),
           swarmsCount: this.state.swarms().length + 1 + hubCount,
           profile,
         };
       },
 
-      profileUpdate: async ({ displayName, bio }) => {
+      profileUpdate: async ({ name, description }) => {
         const updated = (await this.handleSwarmGovernance(
           "profile",
           {
-            ...(displayName !== undefined ? { name: displayName } : {}),
-            ...(bio !== undefined ? { description: bio } : {}),
+            ...(name !== undefined ? { name } : {}),
+            ...(description !== undefined ? { description } : {}),
           },
           noopDiagnostic,
         )) as Record<string, unknown>;
@@ -11268,7 +11269,8 @@ export class DaemonService {
             : updated;
         return {
           identityId: profile.publicKey ?? profile.account ?? profile.id ?? "",
-          displayName: profile.name ?? displayName ?? "",
+          name: profile.name ?? name ?? "",
+          description: profile.description ?? description ?? "",
           updated: true,
         };
       },
@@ -11315,7 +11317,7 @@ export class DaemonService {
         return result as unknown as Record<string, unknown>;
       },
 
-      appSet: async ({ name, appRef, swarm, replace, expectCid }) => {
+      appSet: async ({ name, appRef, swarm, replace, expectedCid }) => {
         const url = await this.resolveMcpSwarmUrl(swarm);
         const result = await this.handleSwarmAppsSet(
           {
@@ -11323,20 +11325,20 @@ export class DaemonService {
             name,
             appRef,
             ...(replace !== undefined ? { replace } : {}),
-            ...(expectCid !== undefined ? { expect: expectCid } : {}),
+            ...(expectedCid !== undefined ? { expect: expectedCid } : {}),
           },
           noopDiagnostic,
         );
         return result;
       },
 
-      appRm: async ({ name, swarm, expectCid }) => {
+      appRm: async ({ name, swarm, expectedCid }) => {
         const url = await this.resolveMcpSwarmUrl(swarm);
         const result = await this.handleSwarmAppsRm(
           {
             swarm: url,
             name,
-            ...(expectCid !== undefined ? { expect: expectCid } : {}),
+            ...(expectedCid !== undefined ? { expect: expectedCid } : {}),
           },
           noopDiagnostic,
         );
@@ -11369,12 +11371,12 @@ export class DaemonService {
         return result as unknown as Record<string, unknown>;
       },
 
-      appResolve: async ({ target, schemaCid, swarm }) => {
+      bindingResolve: async ({ target, schemaCid, swarm }) => {
         const url = await this.resolveMcpSwarmUrl(swarm);
         if (!target && !schemaCid) {
           throw new SessionRegistryError(
             "VALIDATION_ERROR",
-            'Either "target" or "schemaCid" is required for app_resolve.',
+            'Either "target" or "schemaCid" is required for binding_resolve.',
             {},
             2,
           );
@@ -11393,35 +11395,29 @@ export class DaemonService {
         };
       },
 
-      appAssociate: async ({ action, schemaCid, appRef, swarm }) => {
+      bindingSet: async ({ schemaCid, appRef, swarm }) => {
         const url = await this.resolveMcpSwarmUrl(swarm);
         const controller = new AbortController();
-        if (action === "set") {
-          if (!appRef) {
-            throw new SessionRegistryError(
-              "VALIDATION_ERROR",
-              'Parameter "appRef" is required when action is "set".',
-              { field: "appRef" },
-              2,
-            );
-          }
-          const res = (await this.handleSwarmFsSet(
-            {
-              kind: "register",
-              swarm: url,
-              schema: schemaCid,
-              app: appRef,
-              replace: true,
-            },
-            noopDiagnostic,
-            controller.signal,
-          )) as Record<string, unknown>;
-          return {
-            schemaCid,
-            appCid: res.appCid ?? appRef,
-            updated: true,
-          };
-        }
+        const res = (await this.handleSwarmFsSet(
+          {
+            kind: "register",
+            swarm: url,
+            schema: schemaCid,
+            app: appRef,
+            replace: true,
+          },
+          noopDiagnostic,
+          controller.signal,
+        )) as Record<string, unknown>;
+        return {
+          schemaCid,
+          appCid: res.appCid ?? appRef,
+          updated: true,
+        };
+      },
+
+      bindingRm: async ({ schemaCid, swarm }) => {
+        const url = await this.resolveMcpSwarmUrl(swarm);
         await this.handleSwarmFsRm(
           {
             kind: "register",
@@ -11490,51 +11486,47 @@ export class DaemonService {
         }, noopDiagnostic);
       },
 
-      templateSet: async ({ action, name, cid, swarm }) => {
+      templateSet: async ({ name, cid, swarm }) => {
         const url = await this.resolveMcpSwarmUrl(swarm);
         const controller = new AbortController();
-        if (action === "set") {
-          if (!cid) {
-            throw new SessionRegistryError(
-              "VALIDATION_ERROR",
-              'Parameter "cid" is required when action is "set".',
-              { field: "cid" },
-              2,
+        const res = (await this.handleSwarmFsSet(
+          {
+            kind: "template",
+            swarm: url,
+            name,
+            source: cid,
+          },
+          noopDiagnostic,
+          controller.signal,
+        )) as Record<string, unknown>;
+        return { name, cid: res.cid ?? cid, updated: true };
+      },
+
+      templateRm: async ({ name, swarm, expectedCid }) => {
+        const url = await this.resolveMcpSwarmUrl(swarm);
+        let expect = expectedCid;
+        if (expect === undefined) {
+          try {
+            const items = await this.withSwarmContext(
+              (ctx) => swarmTemplates(ctx, url, name),
+              noopDiagnostic,
+              { includeSecrets: false },
             );
+            expect = items[0]?.targetCid ?? items[0]?.templateCid;
+          } catch (cause) {
+            if (
+              cause instanceof HostError &&
+              cause.message.includes("was not found")
+            ) {
+              throw new SessionRegistryError(
+                "NOT_FOUND",
+                `Template "${name}" was not found in swarm "${url}".`,
+                { name, swarm: url },
+                1,
+              );
+            }
+            throw cause;
           }
-          const res = (await this.handleSwarmFsSet(
-            {
-              kind: "template",
-              swarm: url,
-              name,
-              source: cid,
-            },
-            noopDiagnostic,
-            controller.signal,
-          )) as Record<string, unknown>;
-          return { name, cid: res.cid ?? cid, updated: true };
-        }
-        let expect: string | undefined;
-        try {
-          const items = await this.withSwarmContext(
-            (ctx) => swarmTemplates(ctx, url, name),
-            noopDiagnostic,
-            { includeSecrets: false },
-          );
-          expect = items[0]?.targetCid ?? items[0]?.templateCid;
-        } catch (cause) {
-          if (
-            cause instanceof HostError &&
-            cause.message.includes("was not found")
-          ) {
-            throw new SessionRegistryError(
-              "NOT_FOUND",
-              `Template "${name}" was not found in swarm "${url}".`,
-              { name, swarm: url },
-              1,
-            );
-          }
-          throw cause;
         }
         if (!expect) {
           throw new SessionRegistryError(
@@ -11686,37 +11678,31 @@ export class DaemonService {
         }, noopDiagnostic);
       },
 
-      skillSet: async ({ action, name, cid, schemaCid, swarm }) => {
+      skillSet: async ({ name, cid, schemaCid, swarm }) => {
         const url = await this.resolveMcpSwarmUrl(swarm);
         const controller = new AbortController();
-        if (action === "set") {
-          if (!cid) {
-            throw new SessionRegistryError(
-              "VALIDATION_ERROR",
-              'Parameter "cid" is required when action is "set".',
-              { field: "cid" },
-              2,
-            );
-          }
-          await this.handleSwarmFsSet(
-            {
-              kind: "skill",
-              swarm: url,
-              skill: cid,
-              global: !schemaCid,
-              ...(schemaCid ? { types: [schemaCid] } : {}),
-              replace: true,
-            },
-            noopDiagnostic,
-            controller.signal,
-          );
-          return {
-            name,
-            cid,
-            ...(schemaCid ? { schemaCid } : {}),
-            updated: true,
-          };
-        }
+        await this.handleSwarmFsSet(
+          {
+            kind: "skill",
+            swarm: url,
+            skill: cid,
+            global: !schemaCid,
+            ...(schemaCid ? { types: [schemaCid] } : {}),
+            replace: true,
+          },
+          noopDiagnostic,
+          controller.signal,
+        );
+        return {
+          name,
+          cid,
+          ...(schemaCid ? { schemaCid } : {}),
+          updated: true,
+        };
+      },
+
+      skillRm: async ({ name, schemaCid, swarm }) => {
+        const url = await this.resolveMcpSwarmUrl(swarm);
         await this.handleSwarmFsRm(
           {
             kind: "skill",

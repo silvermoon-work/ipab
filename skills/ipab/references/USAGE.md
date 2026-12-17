@@ -233,10 +233,12 @@ ipab fs publish notes/hello ./note --swarm work
 ipab fs publish notes/hello NEXT_CONTENT_CID --expect OLD_TARGET_CID --swarm work
 ```
 
-`fs publish NAME SOURCE` 为有效 Content
+`fs publish NAME SOURCE` 在 `local` 与 Remote
+Hub 上语义完全一致：均为有效 Content
 Bundle（含 App 与 Meta）建立 Artifact 版本；`SOURCE`
 支持已导入的内容 CID、本地 Bundle 目录、`.car` 文件或 `ipab://` URI；
-名称须未占用，迭代须提供准确旧目标 CID（同名或 CAS 冲突退出码
+名称须未占用，迭代须显式提供准确旧目标 CID（`--expect OLD_TARGET_CID`，同名或 CAS 冲突统一返回
+`PATH_CONFLICT` 与退出码
 `3`，冲突后须重新获取
 当前版本处理差异，不直接覆盖）。注意 JSON 字段区分：`ipab fs get --json` 返回
 `{ cid, targetCid }`（`targetCid` 是目标/Artifact CID），而
@@ -366,17 +368,28 @@ App 可在 Bundle 内声明可选静态发现元数据 `resources/ipab-discovery
 - `summary`：面向人与 Agent 的简明用途摘要（非空字符串，最多 280 字符，或
   `null`）。
 
-对应 MCP 发现与目录工具（可通过 `ipab mcp` 直接调用）：
+对应 MCP 工具（可通过 `ipab mcp` 直接调用，命名与参数与 CLI/Hub 统一）：
 
+- `swarm_list` / `swarm_status` / `swarm_members` / `swarm_meta` / `swarm_sync`
+  / `swarm_join` / `swarm_connect` / `swarm_rm` /
+  `swarm_profile_update`（Profile 参数统一使用 `name` / `description`）；
+- `fs_ls` / `fs_stat` / `fs_cat` / `fs_set` / `fs_rm` / `fs_search` /
+  `bundle_inspect` / `history_list`（乐观锁 CAS 参数统一为
+  `expectedCid`，`bundle_inspect`
+  检查 Bundle 结构与文件并自动解包 Artifact，`history_list` 查询运行历史）；
 - `app_list` /
   `app_inspect`：列出或查看 Swarm 中的 App 元数据、发现提示及支持类型（`registry-only`
   App 可直接传完整 App CID 给 `app_inspect`）；
 - `app_set` / `app_rm`：在 `ipab/apps/<name>` 登记、更新或移除 App（`app_set` 的
-  `appRef` 支持 CID、`ipab://`、`builtin://` 及本地 `.car` / 目录路径）；
-- `binding_list` /
-  `binding_inspect`：列出 Bundle 类型与默认/候选 App 映射（`binding_list` 默认
-  `onlyBound: false` 包含候选类型），或按 `schemaCid` / `target` 展开完整 JSON
-  Schema、候选 App 与 Type Skill 摘要。
+  `appRef` 支持 CID、`ipab://`、`builtin://` 及本地 `.car`
+  / 目录路径，CAS 参数统一为 `expectedCid`）；
+- `binding_list` / `binding_inspect` / `binding_resolve` / `binding_set` /
+  `binding_rm`：列出、详查、解析、设置或移除 Schema → App 默认绑定；
+- `template_list` / `template_inspect` / `template_set` / `template_rm` 与
+  `skill_list` / `skill_get` / `skill_set` / `skill_rm` /
+  `skill_sync`：模板与 Skill 的查询、登记、移除与同步；
+- `profile_get` / `profile_update`（`name` /
+  `description`）、`config_get`、`daemon_status`。
 
 ### 类型绑定（`binding`）
 

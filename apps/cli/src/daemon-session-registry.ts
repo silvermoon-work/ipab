@@ -691,6 +691,12 @@ export interface VerifiedViewGrant {
 }
 
 export interface SessionRunHost {
+  resolveExecAppReference?(params: {
+    readonly app: string;
+    readonly swarm?: string;
+    readonly refresh?: boolean;
+  }): Promise<string>;
+  readExecAppSessionPolicy?(appCid: string): Promise<boolean>;
   resolveAppAssetsBundle?(
     appCid: string,
     assetRoot?: string,
@@ -959,6 +965,7 @@ interface InternalSession {
   candidateOutputCid?: string | null | undefined;
   metadataSource?: "sdk-report" | "mcp-tool" | "none" | undefined;
   reuseKey: string | null;
+  execArgv?: readonly string[];
   targetBaseCid: string | null;
   eventSeq: number;
   eventListeners: Set<(event: SessionStateEvent) => void>;
@@ -2410,6 +2417,17 @@ export class SessionRegistry implements EmbedRegistryHost {
       }>;
       readonly ownerSessionId: string | null;
       readonly attachWaiter?: (signal?: AbortSignal) => void;
+    }
+  >();
+  private readonly inFlightSingletonByCid = new Map<
+    string,
+    {
+      readonly promise: Promise<{
+        readonly session: SessionSummary;
+        readonly tools: AppToolInlineSummary[];
+        readonly views: readonly AppViewSpec[];
+      }>;
+      readonly argv: readonly string[];
     }
   >();
   private pendingSessionStarts = 0;
@@ -4332,6 +4350,80 @@ export class SessionRegistry implements EmbedRegistryHost {
     return undefined;
   }
 
+  private async resolveExecSingletonApp(params: SessionExecParams): Promise<{
+    readonly cid: string;
+    readonly singleton: boolean;
+  } | null> {
+    const app = params.app.trim();
+    const direct = canonicalizeCid(app);
+    const ipfs = /^ipfs:\/\//i.test(app)
+      ? canonicalizeCid(app.slice("ipfs://".length))
+      : null;
+    let resolved = direct ?? ipfs;
+    if (!resolved && this.runHost?.resolveExecAppReference) {
+      resolved = canonicalizeCid(
+        await this.runHost.resolveExecAppReference({
+          app,
+          ...(params.swarm !== undefined ? { swarm: params.swarm } : {}),
+          ...(params.refresh !== undefined ? { refresh: params.refresh } : {}),
+        }),
+      );
+    }
+    if (!resolved) return null;
+    return {
+      cid: resolved,
+      singleton:
+        (await this.runHost?.readExecAppSessionPolicy?.(resolved)) ?? false,
+    };
+  }
+
+  private findReusableSingletonSession(
+    cid: string,
+  ): InternalSession | undefined {
+    let selected: InternalSession | undefined;
+    for (const session of this.sessions.values()) {
+      if (
+        session.mode !== "exec" ||
+        session.origin !== "daemon" ||
+        !session.owned ||
+        (session.status !== "active" && session.status !== "detached") ||
+        !session.appCid ||
+        canonicalizeCid(session.appCid) !== cid ||
+        (session.pid !== null && !this.isProcessAlive(session.pid))
+      ) {
+        continue;
+      }
+      if (
+        !selected ||
+        (session.status === "active" && selected.status !== "active") ||
+        (session.status === selected.status &&
+          (session.openedAt < selected.openedAt ||
+            (session.openedAt === selected.openedAt &&
+              session.sessionId < selected.sessionId)))
+      ) {
+        selected = session;
+      }
+    }
+    return selected;
+  }
+
+  private assertSingletonExecArgv(
+    requested: readonly string[] | undefined,
+    running: readonly string[] | undefined,
+  ): void {
+    if (
+      requested?.length &&
+      running !== undefined &&
+      (requested.length !== running.length ||
+        requested.some((arg, index) => arg !== running[index]))
+    ) {
+      throw new SessionRegistryError(
+        "SESSION_ID_CONFLICT",
+        "This singleton App already has an active session with different App arguments; close it explicitly before starting with new arguments.",
+      );
+    }
+  }
+
   private async attachReusableSession(
     session: InternalSession,
     options: {
@@ -4381,6 +4473,7 @@ export class SessionRegistry implements EmbedRegistryHost {
       readonly targetBaseCid?: string | null;
       readonly ephemeralLifecycle?: EphemeralSessionLifecycle;
       readonly signal?: AbortSignal;
+      readonly execArgv?: readonly string[];
     },
     releaseReservedSlot?: () => void,
   ): Promise<{
@@ -4453,6 +4546,7 @@ export class SessionRegistry implements EmbedRegistryHost {
       cliAckWaiters: [],
       cliCloseWaiters: [],
       reuseKey: meta.reuseKey ?? null,
+      ...(meta.execArgv !== undefined ? { execArgv: meta.execArgv } : {}),
       targetBaseCid:
         meta.targetBaseCid ?? prepared.openTarget?.initialCid ?? null,
       eventSeq: 0,
@@ -4797,6 +4891,7 @@ export class SessionRegistry implements EmbedRegistryHost {
     readonly session: SessionSummary;
     readonly tools: AppToolInlineSummary[];
     readonly views: readonly AppViewSpec[];
+    readonly reused: boolean;
   }> {
     if (!this.runHost) {
       throw new SessionRegistryError(
@@ -4804,63 +4899,119 @@ export class SessionRegistry implements EmbedRegistryHost {
         "SessionRegistry is not configured with a runHost.",
       );
     }
-    const releaseSlot = this.reserveCapacitySlot();
-    let prepared: PreparedRun | undefined;
-    let handedOff = false;
-    try {
-      const normalizedApp = params.app.trim();
-      let resolvedApp: string;
-      if (isBuiltinReference(normalizedApp)) {
-        const parsed = parseBuiltinUri(normalizedApp)!;
-        if (parsed.kind !== "app") {
-          throw new HostError(
-            `Expected a builtin App URI (builtin://<app>), got "${normalizedApp}".`,
-            2,
-            "INVALID_BUILTIN_URI",
-          );
-        }
-        resolvedApp = parsed.uri;
-      } else {
-        resolvedApp = await this.resolveTarget(params.app);
-      }
-      prepared = await this.runHost.prepareRun({
-        origin: "exec",
-        appCid: resolvedApp,
-        ...(params.swarm !== undefined ? { swarm: params.swarm } : {}),
-        ...(params.argv !== undefined ? { argv: params.argv } : {}),
-        ...(params.refresh !== undefined ? { refresh: params.refresh } : {}),
-        ...(params.log !== undefined ? { log: params.log } : {}),
-        history: true,
-        retain: true,
-      });
-      handedOff = true;
-      return await this.launchDaemonSession(
-        "exec",
-        prepared,
-        {
-          target: null,
-          swarm: params.swarm ?? null,
-          reuseKey: null,
-          targetBaseCid: null,
+    const singletonApp = await this.resolveExecSingletonApp(params);
+    const attach = async (result: {
+      readonly session: SessionSummary;
+      readonly tools: AppToolInlineSummary[];
+      readonly views: readonly AppViewSpec[];
+    }) => {
+      const session = this.sessions.get(result.session.sessionId);
+      if (
+        session &&
+        (session.status === "active" || session.status === "detached")
+      ) {
+        return this.attachReusableSession(session, {
+          ...(viewportId !== undefined ? { viewportId } : {}),
           ...(params.openBrowser !== undefined
             ? { openBrowser: params.openBrowser }
             : {}),
-          ...(viewportId !== undefined ? { viewportId } : {}),
-        },
-        releaseSlot,
-      );
-    } catch (cause) {
-      if (prepared && !handedOff) {
-        await this.runHost
-          .cancelRun(prepared.runId, {
+        });
+      }
+      return { ...result, reused: true };
+    };
+    if (singletonApp?.singleton) {
+      const existing = this.findReusableSingletonSession(singletonApp.cid);
+      if (existing) {
+        this.assertSingletonExecArgv(params.argv, existing.execArgv);
+        return attach({
+          session: this.toSummary(existing),
+          tools: summarizeToolsForInline(this.modelVisibleTools(existing)),
+          views: [...existing.views],
+        });
+      }
+      const inFlight = this.inFlightSingletonByCid.get(singletonApp.cid);
+      if (inFlight) {
+        this.assertSingletonExecArgv(params.argv, inFlight.argv);
+        return attach(await inFlight.promise);
+      }
+    }
+    const launch = async () => {
+      const releaseSlot = this.reserveCapacitySlot();
+      let prepared: PreparedRun | undefined;
+      let handedOff = false;
+      try {
+        const normalizedApp = params.app.trim();
+        let resolvedApp: string;
+        if (singletonApp) {
+          resolvedApp = singletonApp.cid;
+        } else if (isBuiltinReference(normalizedApp)) {
+          const parsed = parseBuiltinUri(normalizedApp)!;
+          if (parsed.kind !== "app") {
+            throw new HostError(
+              `Expected a builtin App URI (builtin://<app>), got "${normalizedApp}".`,
+              2,
+              "INVALID_BUILTIN_URI",
+            );
+          }
+          resolvedApp = parsed.uri;
+        } else if (
+          /^ipfs:\/\//i.test(normalizedApp) &&
+          canonicalizeCid(normalizedApp.slice("ipfs://".length))
+        ) {
+          resolvedApp = canonicalizeCid(normalizedApp.slice("ipfs://".length))!;
+        } else {
+          resolvedApp = await this.resolveTarget(params.app);
+        }
+        prepared = await this.runHost!.prepareRun({
+          origin: "exec",
+          appCid: resolvedApp,
+          ...(params.swarm !== undefined ? { swarm: params.swarm } : {}),
+          ...(params.argv !== undefined ? { argv: params.argv } : {}),
+          ...(params.refresh !== undefined ? { refresh: params.refresh } : {}),
+          ...(params.log !== undefined ? { log: params.log } : {}),
+          history: true,
+          retain: true,
+        });
+        handedOff = true;
+        return await this.launchDaemonSession(
+          "exec",
+          prepared,
+          {
+            target: null,
+            swarm: params.swarm ?? null,
+            reuseKey: null,
+            targetBaseCid: null,
+            ...(singletonApp?.singleton
+              ? { execArgv: [...(params.argv ?? [])] }
+              : {}),
+            ...(params.openBrowser !== undefined
+              ? { openBrowser: params.openBrowser }
+              : {}),
+            ...(viewportId !== undefined ? { viewportId } : {}),
+          },
+          releaseSlot,
+        );
+      } catch (cause) {
+        if (prepared && !handedOff) {
+          await this.runHost!.cancelRun(prepared.runId, {
             exitCode: 1,
             reason: formatError(cause),
-          })
-          .catch(() => {});
+          }).catch(() => {});
+        }
+        throw cause;
+      } finally {
+        releaseSlot();
       }
-      throw cause;
+    };
+    if (!singletonApp?.singleton) return { ...(await launch()), reused: false };
+    const entry = { promise: launch(), argv: [...(params.argv ?? [])] };
+    this.inFlightSingletonByCid.set(singletonApp.cid, entry);
+    try {
+      return { ...(await entry.promise), reused: false };
     } finally {
-      releaseSlot();
+      if (this.inFlightSingletonByCid.get(singletonApp.cid) === entry) {
+        this.inFlightSingletonByCid.delete(singletonApp.cid);
+      }
     }
   }
 

@@ -2864,12 +2864,31 @@ describe(
         try {
           const consoleCid = await consoleFixtureApp(harness.store);
           service.state.setConfig("console.cid", consoleCid);
+          await harness.client.swarms.fsSet({
+            swarm: "local",
+            path: "apps/console-singleton",
+            cid: consoleCid,
+          });
           await service.sessionRegistry.init();
           const started = await service.sessionRegistry.execSession({
             app: "builtin://console",
             openBrowser: false,
           });
           expect(started.session.appCid).toBe(consoleCid);
+          expect(started.reused).toBe(false);
+          const reused = await Promise.all([
+            harness.client.sessions.exec({ app: consoleCid }),
+            harness.client.sessions.exec({ app: `ipfs://${consoleCid}` }),
+            harness.client.sessions.exec({
+              app: "ipab://local/apps/console-singleton",
+            }),
+          ]);
+          expect(reused.map((item) => item.session.sessionId)).toEqual([
+            started.session.sessionId,
+            started.session.sessionId,
+            started.session.sessionId,
+          ]);
+          expect(reused.map((item) => item.reused)).toEqual([true, true, true]);
           expect(
             started.views.some((v) => v.uri === "ui://ipab/system-console"),
           ).toBe(true);

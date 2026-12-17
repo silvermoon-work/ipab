@@ -692,14 +692,14 @@ export const DAEMON_STATIC_TOOLS: readonly Tool[] = [
   {
     name: "session_exec",
     description:
-      'Run a standalone App Bundle as an active Session and directly render its embedded MCP Apps UI in the host (openBrowser defaults to false). Do NOT call session_view immediately afterward; this tool already renders the UI panel. Use "builtin://console" for the interactive System Console once installed from silvermoon-work/ipab-apps and configured via console.cid.',
+      'Run a standalone App Bundle as an active Session and directly render its embedded MCP Apps UI in the host (openBrowser defaults to false). Do NOT call session_view immediately afterward; this tool already renders the UI panel. Use "builtin://console" for the interactive System Console once installed from silvermoon-work/ipab-apps and configured via console.cid. Apps declaring session.singleton reuse their active/detached Daemon session; ordinary Apps start independently. The result includes reused.',
     inputSchema: {
       type: "object",
       properties: {
         app: {
           type: "string",
           description:
-            'App CID, ipab:// URI, local path, or builtin:// URI (e.g. "builtin://console" for the System Console when console.cid is configured).',
+            'App CID, ipab:// URI, ipfs:// CID URI, local path, or builtin:// URI (e.g. "builtin://console" for the System Console when console.cid is configured).',
         },
         swarm: { type: "string", description: "Optional Swarm alias or URL." },
         argv: {
@@ -2054,6 +2054,7 @@ export class DaemonMcpServer {
         const payload: Record<string, unknown> = {
           sessionId: s.sessionId,
           mode: "exec",
+          reused: launched.reused,
           status: s.status,
           appCid: s.appCid,
           readOnly: s.readOnly,
@@ -2067,7 +2068,7 @@ export class DaemonMcpServer {
             ? " Embedded MCP Apps UI is already rendered in the host (do not call session_view)."
             : "";
         return okResult(
-          `Started exec session ${s.sessionId} (${s.appCid ?? app}). Tools: ${toolNames}.${uiNotice}${s.webUrl ? ` Web UI: ${s.webUrl}` : ""}`,
+          `${launched.reused ? "Reused" : "Started"} exec session ${s.sessionId} (${s.appCid ?? app}). Tools: ${toolNames}.${uiNotice}${s.webUrl ? ` Web UI: ${s.webUrl}` : ""}`,
           payload,
           true,
         );

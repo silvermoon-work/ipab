@@ -1152,7 +1152,7 @@ describe(
         },
       });
 
-      let committedTargetCid = "";
+      let committedTargetCid!: string;
       try {
         await server.engine.mutateMember(owner.publicKey, {
           op: "set",

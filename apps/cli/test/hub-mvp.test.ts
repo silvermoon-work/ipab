@@ -3835,9 +3835,9 @@ describe(
         join(bigHub.root, "rollback-seq"),
         { knownSeq: freshVerified.info.seq + 1 },
       );
-      await expect(
-        rollbackSeqClient.fetchVerifiedInfo(),
-      ).rejects.toMatchObject({ status: 409, code: "HEAD_ROLLBACK" });
+      await expect(rollbackSeqClient.fetchVerifiedInfo()).rejects.toMatchObject(
+        { status: 409, code: "HEAD_ROLLBACK" },
+      );
 
       const conflictHeadClient = clientFor(
         bigHub.server,

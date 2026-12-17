@@ -764,7 +764,9 @@ export class HubClient {
       );
     }
     const signedAtMs =
-      typeof info.signedAt === "string" ? Date.parse(info.signedAt) : Number.NaN;
+      typeof info.signedAt === "string"
+        ? Date.parse(info.signedAt)
+        : Number.NaN;
     if (
       !Number.isFinite(signedAtMs) ||
       Math.abs(this.now() - signedAtMs) > this.maxInfoClockSkewMs

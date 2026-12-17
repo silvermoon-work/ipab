@@ -98,15 +98,47 @@ export function clearProtectedDiagnosticsCache(): void {
 
 function ensureDiagnosticsFilePermissions(
   dbPath: string,
-  inheritedFromVerifiedParent: boolean,
+  existedBefore: boolean,
+  parentVerified: boolean,
 ): void {
   const candidates = [dbPath, `${dbPath}-wal`, `${dbPath}-shm`];
-  const unverifiedWindows: Array<{
-    path: string;
-    key: string;
-    identity: string;
-  }> = [];
+  if (process.platform !== "win32") {
+    for (const candidate of candidates) {
+      const info = lstatSync(candidate, { throwIfNoEntry: false });
+      if (!info) continue;
+      if (info.isSymbolicLink() || !info.isFile()) {
+        throw new Error(
+          `Diagnostics journal path is not a regular file: ${candidate}`,
+        );
+      }
+      if ((info.mode & 0o077) !== 0) {
+        chmodSync(candidate, 0o600);
+      }
+    }
+    return;
+  }
 
+  const dbInfo = lstatSync(dbPath, { throwIfNoEntry: false });
+  if (!dbInfo) return;
+  if (dbInfo.isSymbolicLink() || !dbInfo.isFile()) {
+    throw new Error(
+      `Diagnostics journal path is not a regular file: ${dbPath}`,
+    );
+  }
+  const dbKey = diagnosticsFileCacheKey(dbPath);
+  const dbIdentity = diagnosticsFileIdentity(dbInfo);
+
+  // When the parent stateDir already passed Windows inheritable account-only ACL
+  // verification, newly created DB and ephemeral WAL/SHM sidecars inherit that ACL.
+  if (parentVerified && !existedBefore) {
+    protectedDiagnosticsIdentities.set(dbKey, dbIdentity);
+    return;
+  }
+  if (protectedDiagnosticsIdentities.get(dbKey) === dbIdentity) {
+    return;
+  }
+
+  const toProtect: string[] = [];
   for (const candidate of candidates) {
     const info = lstatSync(candidate, { throwIfNoEntry: false });
     if (!info) continue;
@@ -115,29 +147,12 @@ function ensureDiagnosticsFilePermissions(
         `Diagnostics journal path is not a regular file: ${candidate}`,
       );
     }
-    if (process.platform !== "win32") {
-      if ((info.mode & 0o077) !== 0) {
-        chmodSync(candidate, 0o600);
-      }
-      continue;
-    }
-    const key = diagnosticsFileCacheKey(candidate);
-    const identity = diagnosticsFileIdentity(info);
-    if (inheritedFromVerifiedParent) {
-      protectedDiagnosticsIdentities.set(key, identity);
-      continue;
-    }
-    if (protectedDiagnosticsIdentities.get(key) !== identity) {
-      unverifiedWindows.push({ path: candidate, key, identity });
-    }
+    toProtect.push(candidate);
   }
-
-  if (unverifiedWindows.length > 0) {
-    protectWindowsPrivateFiles(unverifiedWindows.map((item) => item.path));
-    for (const item of unverifiedWindows) {
-      protectedDiagnosticsIdentities.set(item.key, item.identity);
-    }
+  if (toProtect.length > 0) {
+    protectWindowsPrivateFiles(toProtect);
   }
+  protectedDiagnosticsIdentities.set(dbKey, dbIdentity);
 }
 
 export function diagnosticsJournalPath(stateDir: string): string {
@@ -151,8 +166,8 @@ function openJournalDb(stateDir: string): DatabaseSync {
   if (preInfo && (preInfo.isSymbolicLink() || !preInfo.isFile())) {
     throw new Error(`Diagnostics journal path is not a regular file: ${path}`);
   }
-  const inheritedFromVerifiedParent =
-    !preInfo && isVerifiedPrivateDirectorySync(stateDir);
+  const existedBefore = Boolean(preInfo);
+  const parentVerified = isVerifiedPrivateDirectorySync(stateDir);
   const { DatabaseSync: DbCtor } = require("node:sqlite") as typeof sqlite;
   const db = new DbCtor(path);
   try {
@@ -190,7 +205,7 @@ function openJournalDb(stateDir: string): DatabaseSync {
         PRAGMA user_version = ${String(DIAGNOSTICS_SCHEMA_VERSION)};
       `);
     }
-    ensureDiagnosticsFilePermissions(path, inheritedFromVerifiedParent);
+    ensureDiagnosticsFilePermissions(path, existedBefore, parentVerified);
     return db;
   } catch (error) {
     db.close();

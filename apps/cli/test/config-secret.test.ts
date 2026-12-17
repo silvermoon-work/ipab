@@ -14,9 +14,13 @@ import { execFileSync } from "node:child_process";
 import { join, resolve } from "node:path";
 import {
   prepareStateStorage,
+  STATE_STORAGE_DIRECTORIES,
   verifyStateStorage,
 } from "../src/state-storage.js";
-import { windowsStateAccess } from "../src/state-storage-windows.js";
+import {
+  resolveWindowsSystemRoot,
+  windowsStateAccess,
+} from "../src/state-storage-windows.js";
 
 vi.mock("node:child_process", () => ({ execFileSync: vi.fn() }));
 describe("state storage preflight", { tags: ["mock"] }, () => {
@@ -106,8 +110,10 @@ describe("state storage preflight", { tags: ["mock"] }, () => {
       expect(execFileSync).toHaveBeenCalledTimes(1);
       expect(vi.mocked(execFileSync).mock.calls[0]?.[2]).toMatchObject({
         env: {
+          IPAB_SYSTEM_ROOT: "C:\\Windows",
           IPAB_STATE_ROOT: state,
           IPAB_STATE_ENTRIES: "state.sqlite|state.sqlite-wal|state.sqlite-shm",
+          IPAB_STATE_DIRS: STATE_STORAGE_DIRECTORIES.join("|"),
           IPAB_STATE_ACTION: "verify",
         },
       });
@@ -119,6 +125,18 @@ describe("state storage preflight", { tags: ["mock"] }, () => {
       expect(decodedScript).toContain(
         "(?:state|console-diagnostics)\\.sqlite-(?:wal|shm|journal)$",
       );
+      expect(decodedScript).not.toContain("Add-Type");
+      expect(decodedScript).not.toContain("kubo-bin");
+      expect(resolveWindowsSystemRoot({ SystemRoot: "D:\\Win" })).toBe(
+        "D:\\Win",
+      );
+      expect(resolveWindowsSystemRoot({ windir: "E:\\Windows" })).toBe(
+        "E:\\Windows",
+      );
+      expect(resolveWindowsSystemRoot({ SystemRoot: "relative\\path" })).toBe(
+        "C:\\Windows",
+      );
+      expect(resolveWindowsSystemRoot({})).toBe("C:\\Windows");
       vi.mocked(execFileSync).mockImplementation(() => {
         throw new Error("ACL failed");
       });

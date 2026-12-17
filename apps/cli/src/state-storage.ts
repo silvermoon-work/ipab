@@ -34,7 +34,14 @@ const files = [
   `${diagnosticsDatabase}-shm`,
   "hub-swarms.json",
 ];
-const directories = ["runtime", "logs", "swarm-daemon", "hub", "hub-cache"];
+export const STATE_STORAGE_DIRECTORIES = [
+  "runtime",
+  "logs",
+  "swarm-daemon",
+  "hub",
+  "hub-cache",
+] as const;
+const directories: readonly string[] = STATE_STORAGE_DIRECTORIES;
 const windows = () => process.platform === "win32";
 const windowsShortName = /^[^\\/:*?"<>|.]{1,8}(?:\.[^\\/:*?"<>|.]{1,3})?$/;
 const windowsShortTilde = /~\d+(?:\.|$)/;
@@ -335,7 +342,14 @@ function access(directory: string, initialize: boolean, sealed = false): void {
   if (!initialize && (!marked || !hasDb)) unsafe();
   const names = entries.map((e) => e.name);
   if (windows() && !marked && hasDb) {
-    windowsStateAccess(directory, names, "owners", false);
+    windowsStateAccess(
+      directory,
+      names,
+      "owners",
+      false,
+      undefined,
+      STATE_STORAGE_DIRECTORIES,
+    );
   }
   const managed =
     marked ||
@@ -357,6 +371,7 @@ function access(directory: string, initialize: boolean, sealed = false): void {
         (dirs) => {
           verifiedSubdirs.push(...dirs);
         },
+        STATE_STORAGE_DIRECTORIES,
       )
     ) {
       if (sealed) unsafe();

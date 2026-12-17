@@ -2,15 +2,36 @@ import { execFileSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
+const DEFAULT_STATE_DIRECTORIES = [
+  "runtime",
+  "logs",
+  "swarm-daemon",
+  "hub",
+  "hub-cache",
+] as const;
+
+export function resolveWindowsSystemRoot(
+  env: NodeJS.ProcessEnv = process.env,
+): string {
+  const candidate = (env.SystemRoot || env.windir || "").trim();
+  if (/^[A-Za-z]:\\/.test(candidate)) return candidate;
+  return "C:\\Windows";
+}
+
 // One process per preflight, not one per path or SQL statement. Use framework
 // APIs directly: loading PowerShell's filesystem/ACL cmdlets dominates startup.
+// Never invoke Add-Type / csc.exe so enterprise AppLocker / WDAC policies do not block repairs.
 const script = `
 $ErrorActionPreference = 'Stop'
-$sid = [Security.Principal.WindowsIdentity]::GetCurrent().User
+$identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+$sid = $identity.User
+$accountName = $identity.Name
 $sidType = [Security.Principal.SecurityIdentifier]
 $root = $env:IPAB_STATE_ROOT
+$systemRoot = if ($env:IPAB_SYSTEM_ROOT) { $env:IPAB_SYSTEM_ROOT } else { 'C:\\Windows' }
 $repair = $env:IPAB_STATE_ACTION -eq 'prepare'
 $managed = $env:IPAB_STATE_MANAGED -eq '1'
+$allowedDirs = @(([string]$env:IPAB_STATE_DIRS).Split('|',[StringSplitOptions]::RemoveEmptyEntries))
 function New-PrivateAcl($dir) {
   if ($dir) {
     $a = [Security.AccessControl.DirectorySecurity]::new()
@@ -22,6 +43,51 @@ function New-PrivateAcl($dir) {
   $a.SetAccessRuleProtection($true,$false)
   $a.AddAccessRule($r)
   return $a
+}
+function Invoke-CaclsReplace($targetPath, $answer) {
+  $psi = [Diagnostics.ProcessStartInfo]::new([IO.Path]::Combine($systemRoot,'System32','cacls.exe'))
+  $escapedPath = $targetPath.Replace('"','\\"')
+  $escapedAccount = $accountName.Replace('"','\\"')
+  $psi.Arguments = '"' + $escapedPath + '" /P "' + $escapedAccount + ':F"'
+  $psi.UseShellExecute = $false
+  $psi.RedirectStandardInput = $true
+  $psi.RedirectStandardOutput = $true
+  $psi.RedirectStandardError = $true
+  $psi.CreateNoWindow = $true
+  $proc = [Diagnostics.Process]::Start($psi)
+  try {
+    $proc.StandardInput.WriteLine($answer)
+    $proc.StandardInput.Close()
+    $stdout = $proc.StandardOutput.ReadToEnd()
+    $stderr = $proc.StandardError.ReadToEnd()
+    $proc.WaitForExit()
+    return @{ exitCode = $proc.ExitCode; stdout = $stdout; stderr = $stderr }
+  } finally {
+    $proc.Dispose()
+  }
+}
+function Set-DirectoryAclNoPropagate($targetPath, $acl) {
+  $hasChildren = $false
+  foreach ($entry in [IO.Directory]::EnumerateFileSystemEntries($targetPath)) {
+    $hasChildren = $true
+    break
+  }
+  if (!$hasChildren) {
+    [IO.Directory]::SetAccessControl($targetPath,$acl)
+    return
+  }
+  # SetAccessControl propagates inheritable ACEs through existing, uninspected children.
+  # cacls.exe /P calls SetFileSecurity directly on the target directory without propagation
+  # and avoids dynamic C# compilation.
+  $res = Invoke-CaclsReplace $targetPath 'y'
+  if ($res.exitCode -ne 0) { throw ('cacls failed: ' + $res.stderr) }
+  if (Check-Path $targetPath) {
+    $m = [Text.RegularExpressions.Regex]::Match($res.stdout, '\\(([^/()]+)/[^/()]+\\)\\?')
+    if ($m.Success -and $m.Groups[1].Value -and $m.Groups[1].Value.ToLowerInvariant() -ne 'y') {
+      $retry = Invoke-CaclsReplace $targetPath $m.Groups[1].Value
+      if ($retry.exitCode -ne 0) { throw ('cacls failed: ' + $retry.stderr) }
+    }
+  }
 }
 if ($repair -and ![IO.Directory]::Exists($root)) {
   $new = New-PrivateAcl $true
@@ -58,7 +124,7 @@ function Check-Path($path) {
     if ($attrs -band [IO.FileAttributes]::ReparsePoint) { throw 'Invalid state path' }
     $dir = [bool]($attrs -band [IO.FileAttributes]::Directory)
     $leaf = [IO.Path]::GetFileName($path)
-    $isDir = $path -eq $root -or $leaf -in 'runtime','logs','swarm-daemon','hub','hub-cache'
+    $isDir = $path -eq $root -or ($allowedDirs -contains $leaf)
     if ($dir -ne $isDir) { throw 'Invalid state type' }
     if ($dir) { $acl = [IO.Directory]::GetAccessControl($path) }
     else { $acl = [IO.File]::GetAccessControl($path) }
@@ -95,28 +161,10 @@ $wasSealed = $false
 foreach ($c in $changes) {
   $acl = New-PrivateAcl $c.dir
   if ($c.dir) {
-    # SetKernelObjectSecurity only updates this directory; SetAccessControl
-    # would propagate inheritable ACEs through existing, uninspected children.
-    if (!('IpabDirectoryAcl' -as [type])) {
-      Add-Type -TypeDefinition @'
-using System;
-using System.Runtime.InteropServices;
-using Microsoft.Win32.SafeHandles;
-public static class IpabDirectoryAcl {
-  [DllImport("kernel32", CharSet=CharSet.Unicode, SetLastError=true)]
-  static extern SafeFileHandle CreateFile(string p, uint a, uint s, IntPtr sa, uint d, uint f, IntPtr t);
-  [DllImport("advapi32", SetLastError=true)]
-  static extern bool SetKernelObjectSecurity(SafeFileHandle h, uint i, byte[] sd);
-  public static void Set(string p, byte[] sd) {
-    using (var h = CreateFile(p, 0x40000, 3, IntPtr.Zero, 3, 0x02200000, IntPtr.Zero)) {
-      if (h.IsInvalid || !SetKernelObjectSecurity(h, 0x80000004, sd)) throw new System.ComponentModel.Win32Exception();
-    }
+    Set-DirectoryAclNoPropagate $c.path $acl
+  } else {
+    [IO.File]::SetAccessControl($c.path,$acl)
   }
-}
-'@
-    }
-    [IpabDirectoryAcl]::Set($c.path,$acl.GetSecurityDescriptorBinaryForm())
-  } else { [IO.File]::SetAccessControl($c.path,$acl) }
   if (Check-Path $c.path) { throw 'ACL did not persist' }
   if ($c.path -eq $root) { 'sealed'; $wasSealed = $true; break }
 }
@@ -135,15 +183,11 @@ export function windowsStateAccess(
   action: "owners" | "prepare" | "verify",
   managed: boolean,
   onVerifiedPrivateDirs?: (names: readonly string[]) => void,
+  allowedDirectories: readonly string[] = DEFAULT_STATE_DIRECTORIES,
 ): boolean {
+  const systemRoot = resolveWindowsSystemRoot(process.env);
   const result = execFileSync(
-    join(
-      process.env.SystemRoot!,
-      "System32",
-      "WindowsPowerShell",
-      "v1.0",
-      "powershell.exe",
-    ),
+    join(systemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe"),
     [
       "-NoLogo",
       "-NoProfile",
@@ -153,7 +197,7 @@ export function windowsStateAccess(
     ],
     {
       windowsHide: true,
-      cwd: process.env.SystemRoot || tmpdir(),
+      cwd: systemRoot || tmpdir(),
       encoding: "utf8",
       env: {
         ...Object.fromEntries(
@@ -161,8 +205,10 @@ export function windowsStateAccess(
             ([key]) => key.toLowerCase() !== "psmodulepath",
           ),
         ),
+        IPAB_SYSTEM_ROOT: systemRoot,
         IPAB_STATE_ROOT: root,
         IPAB_STATE_ENTRIES: entries.join("|"),
+        IPAB_STATE_DIRS: allowedDirectories.join("|"),
         IPAB_STATE_ACTION: action,
         IPAB_STATE_MANAGED: managed ? "1" : "0",
       },

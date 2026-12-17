@@ -2823,33 +2823,8 @@ export async function swarmAssociation(
     : findAssociation(ctx.header);
 }
 
-const APP_NAME_PATTERN = /^[a-z0-9](?:[a-z0-9._-]{0,62}[a-z0-9])?$/;
-
-function tryParseCidV1(raw: string): CID | null {
-  try {
-    const parsed = CID.parse(raw);
-    return parsed.version === 1 ? parsed : null;
-  } catch {
-    return null;
-  }
-}
-
-export function validateAppName(raw: string): string {
-  if (
-    typeof raw !== "string" ||
-    !APP_NAME_PATTERN.test(raw) ||
-    raw.includes("..") ||
-    tryParseCidV1(raw) !== null
-  ) {
-    throw new HostError(
-      `Invalid App name "${raw}". Use 1..64 lowercase ASCII letters, digits, ".", "_", or "-" starting and ending with an alphanumeric character (not a CID or URI).`,
-      2,
-      "VALIDATION_ERROR",
-      "validation",
-    );
-  }
-  return raw;
-}
+import { validateAppName } from "./app-reference.js";
+export { validateAppName };
 
 export async function validateAppBundle(
   store: IpfsStore,

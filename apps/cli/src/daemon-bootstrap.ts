@@ -1,7 +1,6 @@
 import { join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { IpfsStore } from "@ipab/ipfs-store";
-import { builtinContent } from "./builtins.js";
 import { LOCAL_SWARM_ALIAS, LOCAL_SWARM_URL } from "./config.js";
 import type { DaemonApiHandler } from "./daemon.js";
 import {
@@ -107,10 +106,9 @@ export async function swarmDaemon(
         secrets: () => collectSecrets(),
       });
       const ownsDaemonState = !context.state;
-      const builtins = ownsDaemonState ? await builtinContent() : undefined;
       const daemonState =
         context.state ??
-        new State(context.stateDir, builtins?.apps ?? [], context.env, (db) =>
+        new State(context.stateDir, context.env, (db) =>
           telemetry.wrapDatabase(db, "state"),
         );
       const baseStoreConfig =

@@ -144,11 +144,33 @@ export interface DaemonRunsHost {
   getStore(): Promise<IpfsStore>;
   configValue(key: ConfigKey): ConfigValue;
   configuredConsoleCid(): string | null;
-  resolveConsoleBuiltinApp(reference: string): string | null;
+  resolveAppReference(params: {
+    readonly app: string;
+    readonly swarm?: string;
+    readonly swarmExplicit?: boolean;
+    readonly allowLocalSwarmFallback: boolean;
+    readonly appLocalFallbackPath?: string;
+    readonly refresh?: boolean;
+    readonly raw?: boolean;
+    readonly signal?: AbortSignal;
+    readonly diagnostic?: (text: string, progress?: boolean) => void;
+    readonly context?: SwarmContext;
+    readonly store?: IpfsStore;
+    readonly owner?: Ownership;
+    readonly snapshotSession?: string;
+    readonly bridgeToStore?: boolean;
+    readonly readMode?: "active" | "local-first";
+  }): Promise<{
+    readonly cid: string | null;
+    readonly localFallbackPath?: string;
+    readonly localInputUsed: boolean;
+  }>;
   resolveExecAppReference(
     params: {
       readonly app: string;
+      readonly appLocalFallbackPath?: string;
       readonly swarm?: string;
+      readonly swarmExplicit?: boolean;
       readonly refresh?: boolean;
       readonly raw?: boolean;
       readonly signal?: AbortSignal;
@@ -302,10 +324,10 @@ export class DaemonRunsCoordinator {
       }
       appCid = CID.parse(appCid).toV1().toString();
       const configuredConsole = this.ctx.configuredConsoleCid();
-      if (
-        (configuredConsole !== null && appCid === configuredConsole) ||
-        appCid === this.ctx.builtins.appCids.get("console")
-      )
+      const canonicalConsole = configuredConsole
+        ? CID.parse(configuredConsole).toV1().toString()
+        : null;
+      if (canonicalConsole !== null && appCid === canonicalConsole)
         throw denied;
       const app = await this.ctx.validatedAppCache.load(
         appCid,
@@ -453,8 +475,11 @@ export class DaemonRunsCoordinator {
     const enableChannels = optionalBoolean(body, "enableChannels") ?? false;
 
     const swarm = optionalString(body, "swarm");
+    const swarmExplicit =
+      optionalBoolean(body, "swarmExplicit") ?? swarm !== undefined;
     const rawTarget = optionalString(body, "target");
     let appCid = optionalString(body, "appCid");
+    const appLocalFallbackPath = optionalString(body, "appLocalFallbackPath");
     let argv = optionalStringArray(body, "argv") ?? [];
     let inputSchema = optionalString(body, "inputSchema");
 
@@ -519,6 +544,7 @@ export class DaemonRunsCoordinator {
       let resolvedTargetCid: string | undefined;
       let preparedOpenTarget: PreparedOpenTarget | null = null;
       let resolvedLocalPath: string | null = null;
+      let openTargetSwarmRef: string | undefined;
       if (origin === "open" && preResolved) {
         resolvedTargetCid = preResolved.bundleCid;
         appCid = preResolved.appCid;
@@ -568,6 +594,7 @@ export class DaemonRunsCoordinator {
           ? await this.ctx.resolveTargetSwarm(swarm)
           : undefined;
         const candidateSwarmRef = named?.swarm ?? swarm;
+        openTargetSwarmRef = named?.swarm;
         const resolvedSwarmTarget = candidateSwarmRef
           ? named?.swarm
             ? await this.ctx.resolveTargetSwarm(named.swarm)
@@ -735,7 +762,7 @@ export class DaemonRunsCoordinator {
         if (!appCid) {
           if (!registrySwarm)
             throw new HostError(
-              "Open requires a selected Swarm unless the exact local content type has a built-in App. Select a Swarm or an explicit App.",
+              "Open requires a selected Swarm to resolve the bound App. Select a Swarm or specify an explicit App.",
             );
           let association: Association | undefined;
           if (resolvedSwarmTarget.kind === "hub") {
@@ -793,62 +820,41 @@ export class DaemonRunsCoordinator {
         );
       }
 
-      // Support reserved built-in names first (never shadowed by local dir or remote Registry),
-      // then local directory, CAR, Swarm URI, builtin alias, or exact CID.
       if (origin === "exec" || (explicitAppOverride && !preResolved)) {
-        const reservedCid = this.ctx.resolveConsoleBuiltinApp(appCid);
-        if (reservedCid) {
-          appCid = reservedCid;
-        } else {
-          const localApp = await resolveLocalBundleInput(appCid);
-          if (localApp) {
-            localInputUsed = true;
-            appCid = await snapshotLocalBundle(localApp, owner, session, {
-              signal,
-              diagnostic: (text) => {
-                diagnostic(text);
-              },
-            });
-          } else {
-            const appNamed = parseNameReference(appCid);
-            if (appNamed) {
-              appCid = await this.ctx.resolveExecAppReference(
-                {
-                  app: appCid,
-                  ...(swarm !== undefined ? { swarm } : {}),
-                  ...(refresh !== undefined ? { refresh } : {}),
-                  raw,
-                  signal,
-                },
-                swarmCtx,
-                store,
-              );
-            } else {
-              const swarmIsHub = swarm
-                ? (await this.ctx.hubManager.list()).some(
-                    (entry) =>
-                      entry.alias === swarm ||
-                      entry.url === swarm ||
-                      entry.swarmId === swarm,
-                  )
-                : false;
-              const appFallbackSwarm =
-                swarm && !swarmIsHub
-                  ? this.ctx.state.resolveSwarm(swarm)
-                  : undefined;
-              appCid = (
-                await resolveReference(
-                  swarmCtx,
-                  appCid,
-                  appFallbackSwarm,
-                  (localRef) => this.ctx.state.resolve(localRef),
-                  raw,
-                  "local-first",
-                )
-              ).cid;
-            }
-          }
+        const effectiveAppSwarm = swarmExplicit
+          ? swarm
+          : (openTargetSwarmRef ?? swarm);
+        const resolvedApp = await this.ctx.resolveAppReference({
+          app: appCid,
+          ...(effectiveAppSwarm !== undefined
+            ? { swarm: effectiveAppSwarm }
+            : {}),
+          swarmExplicit,
+          allowLocalSwarmFallback: true,
+          ...(appLocalFallbackPath !== undefined
+            ? { appLocalFallbackPath }
+            : {}),
+          ...(refresh !== undefined ? { refresh } : {}),
+          raw,
+          signal,
+          diagnostic,
+          context: swarmCtx,
+          store,
+          owner,
+          snapshotSession: session,
+        });
+        if (!resolvedApp.cid) {
+          throw new HostError(
+            `Unable to resolve App reference "${appCid}".`,
+            1,
+            "NOT_FOUND",
+            "validation",
+          );
         }
+        if (resolvedApp.localInputUsed) {
+          localInputUsed = true;
+        }
+        appCid = resolvedApp.cid;
       } else {
         appCid = exactCid(appCid);
       }
@@ -968,7 +974,7 @@ export class DaemonRunsCoordinator {
       const consoleGrant = createConsoleGrant({
         runId: id,
         appCid,
-        currentBuiltinConsoleCid: this.ctx.configuredConsoleCid(),
+        currentConfiguredConsoleCid: this.ctx.configuredConsoleCid(),
         generation: this.ctx.generation,
       });
       const resolveConsoleParentSessionId = (): string => {
@@ -2162,11 +2168,6 @@ export class DaemonRunsCoordinator {
         : undefined;
     const page = listHistory(this.ctx.state, filter, limit, before);
     const pinNames: Record<string, string> = {};
-    for (const app of this.ctx.state.builtinApps()) {
-      if (!pinNames[app.cid]) {
-        pinNames[app.cid] = app.uri;
-      }
-    }
     return {
       ...page,
       shortNextBefore: page.nextBefore
@@ -2337,10 +2338,7 @@ export class DaemonRunsCoordinator {
   }
 
   resolveMcpSwarmRef(explicit?: string): string {
-    if (explicit && explicit.trim().length > 0) {
-      return explicit.trim();
-    }
-    return LOCAL_SWARM_ALIAS;
+    return explicit?.trim() || LOCAL_SWARM_ALIAS;
   }
 
   async resolveMcpSwarmUrl(explicit?: string): Promise<string> {
@@ -2431,7 +2429,9 @@ export class DaemonRunsCoordinator {
   async resolveOpenTargetForReuse(params: {
     readonly target: string;
     readonly swarm?: string;
+    readonly swarmExplicit?: boolean;
     readonly appCid?: string;
+    readonly appLocalFallbackPath?: string;
     readonly refresh?: boolean;
     readonly raw?: boolean;
     readonly signal?: AbortSignal;
@@ -2653,59 +2653,39 @@ export class DaemonRunsCoordinator {
       }
 
       if (explicitAppOverride) {
-        const reservedCid = this.ctx.resolveConsoleBuiltinApp(appCid);
-        if (reservedCid) {
-          appCid = reservedCid;
-        } else {
-          const localApp = await resolveLocalBundleInput(appCid);
-          if (localApp) {
-            appCid = await snapshotLocalBundle(localApp, owner, probeSession, {
-              signal,
-              diagnostic: noopDiagnostic,
-            });
-          } else {
-            const appNamed = parseNameReference(appCid);
-            const appSwarmRef = appNamed?.swarm ?? params.swarm;
-            const appHubEntry = appSwarmRef
-              ? (await this.ctx.hubManager.list()).find(
-                  (entry) =>
-                    entry.alias === appSwarmRef ||
-                    entry.url === appSwarmRef ||
-                    entry.swarmId === appSwarmRef,
-                )
-              : undefined;
-            if (appNamed && appHubEntry) {
-              const resolved = await this.ctx.hubManager.resolvePath(
-                appHubEntry.alias,
-                appNamed.name,
-                {
-                  ...(params.refresh !== undefined
-                    ? { refresh: params.refresh }
-                    : {}),
-                  signal,
-                },
-              );
-              await this.ctx.hubManager.bridgeCidToStore(
-                appHubEntry,
-                resolved.cid,
-                store,
-                { signal },
-              );
-              appCid = resolved.cid;
-            } else {
-              appCid = (
-                await resolveReference(
-                  swarmCtx,
-                  appCid,
-                  fallbackSwarmUrl,
-                  (localRef) => this.ctx.state.resolve(localRef),
-                  raw,
-                  "local-first",
-                )
-              ).cid;
-            }
-          }
+        const effectiveSwarmExplicit =
+          params.swarmExplicit ?? params.swarm !== undefined;
+        const effectiveAppSwarm = effectiveSwarmExplicit
+          ? params.swarm
+          : (named?.swarm ?? params.swarm);
+        const resolvedApp = await this.ctx.resolveAppReference({
+          app: appCid,
+          ...(effectiveAppSwarm !== undefined
+            ? { swarm: effectiveAppSwarm }
+            : {}),
+          swarmExplicit: effectiveSwarmExplicit,
+          allowLocalSwarmFallback: true,
+          ...(params.appLocalFallbackPath !== undefined
+            ? { appLocalFallbackPath: params.appLocalFallbackPath }
+            : {}),
+          ...(params.refresh !== undefined ? { refresh: params.refresh } : {}),
+          raw,
+          signal,
+          diagnostic: noopDiagnostic,
+          context: swarmCtx,
+          store,
+          owner,
+          snapshotSession: probeSession,
+        });
+        if (!resolvedApp.cid) {
+          throw new HostError(
+            `Unable to resolve App reference "${appCid}".`,
+            1,
+            "NOT_FOUND",
+            "validation",
+          );
         }
+        appCid = resolvedApp.cid;
       } else {
         appCid = exactCid(appCid);
       }
@@ -3052,7 +3032,13 @@ export class DaemonRunsCoordinator {
           origin: params.origin,
           ...(params.target !== undefined ? { target: params.target } : {}),
           ...(params.swarm !== undefined ? { swarm: params.swarm } : {}),
+          ...(params.swarmExplicit !== undefined
+            ? { swarmExplicit: params.swarmExplicit }
+            : {}),
           ...(params.appCid !== undefined ? { appCid: params.appCid } : {}),
+          ...(params.appLocalFallbackPath !== undefined
+            ? { appLocalFallbackPath: params.appLocalFallbackPath }
+            : {}),
           ...(params.argv !== undefined ? { argv: [...params.argv] } : {}),
           ...(params.refresh !== undefined ? { refresh: params.refresh } : {}),
           ...(params.raw !== undefined ? { raw: params.raw } : {}),

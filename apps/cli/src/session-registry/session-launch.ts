@@ -1,6 +1,10 @@
 import { randomBytes, randomUUID } from "node:crypto";
 import type { ClientCapabilities } from "@modelcontextprotocol/sdk/types.js";
-import { isBuiltinReference, parseBuiltinUri } from "../builtin-uri.js";
+import {
+  classifyAppReference,
+  invalidAppReferenceError,
+  rejectBuiltinAppReference,
+} from "../app-reference.js";
 import type { PreparedRun } from "../daemon-client.js";
 import {
   EmbedSessionError,
@@ -478,17 +482,31 @@ export class SessionLaunchService {
     readonly cid: string;
     readonly singleton: boolean;
   } | null> {
-    const app = params.app.trim();
-    const direct = canonicalizeCid(app);
-    const ipfs = /^ipfs:\/\//i.test(app)
-      ? canonicalizeCid(app.slice("ipfs://".length))
-      : null;
-    let resolved = direct ?? ipfs;
+    const classified = classifyAppReference(params.app);
+    if (classified.kind === "builtin") {
+      rejectBuiltinAppReference(classified.raw);
+    }
+    if (classified.kind === "invalid") {
+      throw invalidAppReferenceError(classified.raw);
+    }
+    if (classified.kind === "explicit-local-path") {
+      return null;
+    }
+    let resolved: string | null =
+      classified.kind === "cid" || classified.kind === "ipfs-cid"
+        ? classified.cid
+        : null;
     if (!resolved && this.ctx.runHost?.resolveExecAppReference) {
       resolved = canonicalizeCid(
         await this.ctx.runHost.resolveExecAppReference({
-          app,
+          app: classified.raw,
+          ...(params.appLocalFallbackPath !== undefined
+            ? { appLocalFallbackPath: params.appLocalFallbackPath }
+            : {}),
           ...(params.swarm !== undefined ? { swarm: params.swarm } : {}),
+          ...(params.swarmExplicit !== undefined
+            ? { swarmExplicit: params.swarmExplicit }
+            : {}),
           ...(params.refresh !== undefined ? { refresh: params.refresh } : {}),
         }),
       );
@@ -881,17 +899,20 @@ export class SessionLaunchService {
     }
 
     const resolvedTarget = await this.ctx.resolveTarget(params.target);
-    const resolvedApp =
-      params.app !== undefined
-        ? await this.ctx.resolveTarget(params.app)
-        : undefined;
+    const rawApp = params.app;
 
     let preResolved: ResolvedOpenTarget | undefined;
     if (this.ctx.runHost.resolveOpenTarget) {
       preResolved = await this.ctx.runHost.resolveOpenTarget({
         target: resolvedTarget,
         ...(params.swarm !== undefined ? { swarm: params.swarm } : {}),
-        ...(resolvedApp !== undefined ? { appCid: resolvedApp } : {}),
+        ...(params.swarmExplicit !== undefined
+          ? { swarmExplicit: params.swarmExplicit }
+          : {}),
+        ...(rawApp !== undefined ? { appCid: rawApp } : {}),
+        ...(params.appLocalFallbackPath !== undefined
+          ? { appLocalFallbackPath: params.appLocalFallbackPath }
+          : {}),
         ...(params.refresh !== undefined ? { refresh: params.refresh } : {}),
         ...(params.raw !== undefined ? { raw: params.raw } : {}),
       });
@@ -948,7 +969,13 @@ export class SessionLaunchService {
           origin: "open",
           target: preResolved?.normalizedTarget ?? resolvedTarget,
           ...(params.swarm !== undefined ? { swarm: params.swarm } : {}),
-          ...(resolvedApp !== undefined ? { appCid: resolvedApp } : {}),
+          ...(params.swarmExplicit !== undefined
+            ? { swarmExplicit: params.swarmExplicit }
+            : {}),
+          ...(rawApp !== undefined ? { appCid: rawApp } : {}),
+          ...(params.appLocalFallbackPath !== undefined
+            ? { appLocalFallbackPath: params.appLocalFallbackPath }
+            : {}),
           ...(params.refresh !== undefined ? { refresh: params.refresh } : {}),
           ...(params.raw !== undefined ? { raw: params.raw } : {}),
           ...(params.log !== undefined ? { log: params.log } : {}),
@@ -1062,32 +1089,17 @@ export class SessionLaunchService {
       let prepared: PreparedRun | undefined;
       let handedOff = false;
       try {
-        const normalizedApp = params.app.trim();
-        let resolvedApp: string;
-        if (singletonApp) {
-          resolvedApp = singletonApp.cid;
-        } else if (isBuiltinReference(normalizedApp)) {
-          const parsed = parseBuiltinUri(normalizedApp)!;
-          if (parsed.kind !== "app") {
-            throw new HostError(
-              `Expected a builtin App URI (builtin://<app>), got "${normalizedApp}".`,
-              2,
-              "INVALID_BUILTIN_URI",
-            );
-          }
-          resolvedApp = parsed.uri;
-        } else if (
-          /^ipfs:\/\//i.test(normalizedApp) &&
-          canonicalizeCid(normalizedApp.slice("ipfs://".length))
-        ) {
-          resolvedApp = canonicalizeCid(normalizedApp.slice("ipfs://".length))!;
-        } else {
-          resolvedApp = await this.ctx.resolveTarget(params.app);
-        }
+        const resolvedApp = singletonApp ? singletonApp.cid : params.app.trim();
         prepared = await this.ctx.runHost!.prepareRun({
           origin: "exec",
           appCid: resolvedApp,
+          ...(params.appLocalFallbackPath !== undefined
+            ? { appLocalFallbackPath: params.appLocalFallbackPath }
+            : {}),
           ...(params.swarm !== undefined ? { swarm: params.swarm } : {}),
+          ...(params.swarmExplicit !== undefined
+            ? { swarmExplicit: params.swarmExplicit }
+            : {}),
           ...(params.argv !== undefined ? { argv: params.argv } : {}),
           ...(params.refresh !== undefined ? { refresh: params.refresh } : {}),
           ...(params.log !== undefined ? { log: params.log } : {}),
@@ -1754,12 +1766,7 @@ export class SessionLaunchService {
     }
     const resolvedTarget = await this.ctx.resolveTarget(spec.target);
     signal?.throwIfAborted();
-    const resolvedApp =
-      spec.appCid !== null
-        ? isBuiltinReference(spec.appCid)
-          ? spec.appCid
-          : await this.ctx.resolveTarget(spec.appCid)
-        : undefined;
+    const resolvedApp = spec.appCid !== null ? spec.appCid : undefined;
     signal?.throwIfAborted();
 
     if (!this.ctx.runHost.resolveOpenTarget) {
@@ -1916,11 +1923,7 @@ export class SessionLaunchService {
         sharedController.signal.throwIfAborted();
         const resolvedApp =
           preResolved?.appCid ??
-          (spec.appCid !== null
-            ? isBuiltinReference(spec.appCid)
-              ? spec.appCid
-              : await this.ctx.resolveTarget(spec.appCid)
-            : undefined);
+          (spec.appCid !== null ? spec.appCid : undefined);
         sharedController.signal.throwIfAborted();
         prepared = await this.ctx.runHost!.prepareRun({
           origin: "open",

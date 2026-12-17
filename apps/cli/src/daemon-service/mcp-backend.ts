@@ -153,7 +153,6 @@ export interface DaemonMcpBackendHost {
     readonly appTitle: string | null;
     readonly appDescription: string | null;
     readonly source: string;
-    readonly builtinDefault: boolean;
     readonly schema: SchemaSummary;
     readonly defaultApp: AppCompactSummary | null;
     readonly candidateApps: readonly AppCompactSummary[];

@@ -1,5 +1,8 @@
 import { resolve } from "node:path";
+import { rejectBuiltinAppReference } from "../app-reference.js";
+import { isBuiltinReference } from "../builtin-uri.js";
 import {
+  prepareCliAppReference,
   resolveLocalBindingTarget,
   resolveLocalPathIfPresent,
 } from "../cli-daemon.js";
@@ -219,7 +222,7 @@ export async function runCatalogCommand(
     }
 
     if (parsed.path === "app inspect") {
-      const appRef = await resolveLocalPathIfPresent(first!);
+      const preparedApp = await prepareCliAppReference(first!);
       const named = parseNameReference(first!);
       assertSwarmTargetConsistent(
         named?.swarm,
@@ -230,7 +233,10 @@ export async function runCatalogCommand(
       const result = await client.swarms.appsInspect(
         {
           swarm,
-          app: appRef,
+          app: preparedApp.app,
+          ...(preparedApp.appLocalFallbackPath !== undefined
+            ? { appLocalFallbackPath: preparedApp.appLocalFallbackPath }
+            : {}),
           ...(explicitRefresh !== undefined
             ? { refresh: explicitRefresh }
             : {}),
@@ -296,6 +302,9 @@ export async function runCatalogCommand(
 
     if (parsed.path === "app set") {
       const cid = requireSwarm();
+      if (isBuiltinReference(second!.trim())) {
+        rejectBuiltinAppReference(second!.trim());
+      }
       const sourceRef = await resolveLocalPathIfPresent(second!);
       const expect =
         typeof parsed.options.expect === "string"
@@ -382,7 +391,7 @@ export async function runCatalogCommand(
         ...(inspected.schemaDescription
           ? [`Description: ${printable(inspected.schemaDescription)}`]
           : []),
-        `Default App: ${inspected.defaultApp ? `${printable(inspected.defaultApp.name)} (${inspected.defaultApp.cid})` : inspected.builtinDefault ? "(built-in default)" : "(none)"}`,
+        `Default App: ${inspected.defaultApp ? `${printable(inspected.defaultApp.name)} (${inspected.defaultApp.cid})` : "(none)"}`,
         ...(inspected.candidateApps.length
           ? [
               "Candidate Apps:",
@@ -444,7 +453,7 @@ export async function runCatalogCommand(
           ...(resolved.appName && resolved.appName !== resolved.appCid
             ? [`App: ${printable(resolved.appName)}`]
             : []),
-          `Source: ${displaySwarm(resolved.source)}${resolved.builtinDefault ? " (built-in default)" : ""}`,
+          `Source: ${displaySwarm(resolved.source)}`,
           ...(resolved.candidateApps && resolved.candidateApps.length > 0
             ? [
                 `Candidates: ${resolved.candidateApps.map((app) => printable(app.appName ?? app.name)).join(", ")}`,
@@ -478,9 +487,9 @@ export async function runCatalogCommand(
     )[] = [];
     const completed: string[] = [];
     const human: string[] = [];
-    const resolvedApp =
+    const preparedBindingApp =
       parsed.path === "binding set"
-        ? await resolveLocalPathIfPresent(second!)
+        ? await prepareCliAppReference(second!)
         : undefined;
     if (parsed.path === "binding set" && targets.length > 1) {
       const batch = await client.swarms.fsSet(
@@ -489,7 +498,12 @@ export async function runCatalogCommand(
           swarms: [targets[0]!, ...targets.slice(1)],
           kind: "register",
           schema: first!,
-          app: resolvedApp!,
+          app: preparedBindingApp!.app,
+          ...(preparedBindingApp?.appLocalFallbackPath !== undefined
+            ? {
+                appLocalFallbackPath: preparedBindingApp.appLocalFallbackPath,
+              }
+            : {}),
           argv: ["%"],
           replace: Boolean(parsed.options.replace),
         },
@@ -570,7 +584,13 @@ export async function runCatalogCommand(
               swarm: configUrl,
               kind: "register",
               schema: first!,
-              app: resolvedApp!,
+              app: preparedBindingApp!.app,
+              ...(preparedBindingApp?.appLocalFallbackPath !== undefined
+                ? {
+                    appLocalFallbackPath:
+                      preparedBindingApp.appLocalFallbackPath,
+                  }
+                : {}),
               argv: ["%"],
               replace: Boolean(parsed.options.replace),
             },

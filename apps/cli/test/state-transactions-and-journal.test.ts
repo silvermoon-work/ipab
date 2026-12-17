@@ -48,7 +48,7 @@ describe(
       const executedSql: string[] = [];
       let failEventsDelete = false;
 
-      const state = new State(stateDir, [], process.env, (rawDb) => {
+      const state = new State(stateDir, process.env, (rawDb) => {
         return new Proxy(rawDb, {
           get(target, prop, receiver) {
             if (prop === "exec") {

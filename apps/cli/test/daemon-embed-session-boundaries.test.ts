@@ -62,7 +62,7 @@ function fixture(limits?: Partial<EmbedLimitsConfig>) {
     ),
     getEmbedSessionRecord: vi.fn((id: string) => records.get(id) ?? null),
     getDaemonPort: vi.fn((): number | null => null),
-    getBuiltinConsoleCid: vi.fn((): string | null => null),
+    getConfiguredConsoleCid: vi.fn((): string | null => null),
     isConsoleSession: vi.fn(() => false),
     hasActiveSessionClients: vi.fn(() => false),
     matchesEmbedScope: vi.fn(() => true),
@@ -579,14 +579,17 @@ describe(
 
     it("rejects a resolved Console app before spawning even when the target is indirect", async () => {
       const f = fixture();
-      f.patch("parent", { appCid: "builtin://console" });
+      const configuredConsoleCid =
+        "bafybeigw4cqy237dk2fk4ke2v3kaywvbr2vd7c7vc564ynrgskkvu2xoui";
+      f.host.getConfiguredConsoleCid.mockReturnValue(configuredConsoleCid);
+      f.patch("parent", { appCid: configuredConsoleCid });
       f.host.resolveOpenTargetForEmbed.mockResolvedValueOnce({
         reuseKey: "console",
         kind: "cid",
         targetLabel: "console",
         normalizedTarget: "console",
         bundleCid: "console",
-        appCid: "builtin://console",
+        appCid: configuredConsoleCid,
         swarmUrl: null,
         openTarget: null,
       });

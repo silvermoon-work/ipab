@@ -5,8 +5,12 @@ import { CID } from "multiformats/cid";
 import { openBundle } from "@ipab/bundle";
 import type { IpfsStore } from "@ipab/ipfs-store";
 import { appSchemaCid, schemaAlias } from "../app-definition.js";
+import {
+  classifyAppReference,
+  invalidAppReferenceError,
+  rejectBuiltinAppReference,
+} from "../app-reference.js";
 import { resolveLocalBundleInput, snapshotLocalBundle } from "../authoring.js";
-import { isBuiltinReference } from "../builtin-uri.js";
 import { isLocalSwarm, LOCAL_SWARM_ALIAS, LOCAL_SWARM_URL } from "../config.js";
 import {
   HUB_ROOT_METADATA_FILES,
@@ -40,13 +44,11 @@ import {
   setSwarmAssociation,
   setSwarmSkill,
   setSwarmTemplate,
-  swarmMeta,
   swarmRegistrations,
   swarmTemplates,
   swarmTypeSkill,
   swarmTypeSkills,
   updateAccountProfile,
-  validateAppName,
   type InProcessKeyedMutex,
   type SwarmContext,
 } from "../swarm.js";
@@ -61,7 +63,6 @@ import {
 import {
   listDirectCidPath,
   listSwarmFsPath,
-  readSwarmFsSnapshot,
   removeSwarmFsPath,
   setSwarmFsPath,
   statDirectCidPath,
@@ -78,7 +79,6 @@ import {
   requireString,
   requireSwarmParam,
   swarmFsMutexKey,
-  tryParseCid,
 } from "./helpers.js";
 
 export interface DaemonSwarmFsHost {
@@ -89,9 +89,41 @@ export interface DaemonSwarmFsHost {
   getStore(): Promise<IpfsStore>;
   resolveLocalRef(reference: string, schemaOnly?: boolean): string;
   invalidateSwarmDirectory(swarmUrl: string): void;
-  tryResolveLocalBundleInput(
-    raw: string,
-  ): Promise<Awaited<ReturnType<typeof resolveLocalBundleInput>>>;
+  formatSwarmDisplayLabel(
+    target:
+      | { readonly kind: "local"; readonly url: string }
+      | {
+          readonly kind: "hub";
+          readonly entry: HubSwarmEntry;
+          readonly url: string;
+        }
+      | { readonly kind: "legacy"; readonly url: string },
+  ): string;
+  bareAppNotFoundError(
+    name: string,
+    searchedSwarms: readonly string[],
+    appPath?: string,
+  ): HostError;
+  lookupBareAppInSwarm(
+    target:
+      | { readonly kind: "local"; readonly url: string }
+      | {
+          readonly kind: "hub";
+          readonly entry: HubSwarmEntry;
+          readonly url: string;
+        }
+      | { readonly kind: "legacy"; readonly url: string },
+    name: string,
+    options?: {
+      readonly refresh?: boolean;
+      readonly signal?: AbortSignal;
+      readonly diagnostic?: (text: string, progress?: boolean) => void;
+      readonly context?: SwarmContext;
+      readonly store?: IpfsStore;
+      readonly bridgeToStore?: boolean;
+      readonly readMode?: "active" | "local-first";
+    },
+  ): Promise<{ readonly cid: string; readonly appPath: string } | null>;
   createSwarmContext(
     diagnostic?: (text: string) => void,
     options?: { forceRefresh?: boolean | undefined; includeSecrets?: boolean },
@@ -981,91 +1013,104 @@ export class DaemonSwarmFsHandlers {
     defaultSwarmRef: string,
     diagnostic: (text: string, progress?: boolean) => void,
     signal: AbortSignal,
-    localAppCid?: string,
+    options: {
+      readonly appLocalFallbackPath?: string;
+      readonly owner?: Ownership;
+      readonly snapshotSession?: string;
+      readonly getFallbackSnapshotCid?: () => Promise<string>;
+      readonly explicitLocalCid?: string;
+    } = {},
   ): Promise<string> {
-    if (localAppCid) return localAppCid;
-    if (isBuiltinReference(appRaw)) {
-      return this.ctx.resolveLocalRef(appRaw);
-    }
-    const named = parseNameReference(appRaw);
-    if (named) {
-      return await this.resolvePublishSourceUri(
-        appRaw,
-        defaultSwarmRef,
-        diagnostic,
-        signal,
-      );
-    }
-    if (tryParseCid(appRaw)) {
-      return exactCid(appRaw);
-    }
-    let validName: string | undefined;
-    try {
-      validName = validateAppName(appRaw);
-    } catch {
-      validName = undefined;
-    }
-    if (validName) {
-      const target = await this.resolveTargetSwarm(defaultSwarmRef);
-      if (target.kind === "hub") {
-        const { entry, paths } = await this.ctx.hubManager.resolveSwarmPaths(
-          target.entry.alias,
-          { signal },
+    if (options.explicitLocalCid) return options.explicitLocalCid;
+    const classified = classifyAppReference(appRaw);
+    switch (classified.kind) {
+      case "builtin":
+        return rejectBuiltinAppReference(classified.raw);
+      case "invalid":
+        throw invalidAppReferenceError(classified.raw);
+      case "cid":
+      case "ipfs-cid":
+        return classified.cid;
+      case "ipab-uri":
+        return await this.resolvePublishSourceUri(
+          classified.raw,
+          defaultSwarmRef,
+          diagnostic,
+          signal,
         );
-        try {
-          const resolved = await this.ctx.hubManager.resolvePath(
-            entry.alias,
-            `${paths.appPath}/${validName}`,
-            { signal },
+      case "explicit-local-path": {
+        if (!options.owner || !options.snapshotSession) {
+          throw new HostError(
+            `Local App bundle input "${classified.raw}" cannot be snapshotted without a retention owner.`,
+            1,
+            "INTERNAL_ERROR",
+            "validation",
           );
-          return resolved.cid;
-        } catch (cause) {
-          if (cause instanceof HostError && cause.code === "NOT_FOUND") {
-            throw new HostError(
-              `App "${validName}" was not found in Swarm "${entry.alias}".`,
-              1,
-              "NOT_FOUND",
-              "validation",
+        }
+        const localApp = await resolveLocalBundleInput(classified.raw);
+        if (!localApp) {
+          throw new HostError(
+            `Local App bundle input "${classified.raw}" is invalid.`,
+            2,
+            "VALIDATION_ERROR",
+            "validation",
+          );
+        }
+        return await snapshotLocalBundle(
+          localApp,
+          options.owner,
+          options.snapshotSession,
+          {
+            signal,
+            diagnostic: (text) => {
+              diagnostic(text);
+            },
+          },
+        );
+      }
+      case "bare-app-name": {
+        const target = await this.resolveTargetSwarm(defaultSwarmRef);
+        const found = await this.ctx.lookupBareAppInSwarm(
+          target,
+          classified.name,
+          {
+            signal,
+            diagnostic,
+            bridgeToStore: false,
+            readMode: "active",
+          },
+        );
+        if (found) return found.cid;
+        if (options.getFallbackSnapshotCid) {
+          return await options.getFallbackSnapshotCid();
+        }
+        if (
+          options.appLocalFallbackPath &&
+          options.owner &&
+          options.snapshotSession
+        ) {
+          const localApp = await resolveLocalBundleInput(
+            options.appLocalFallbackPath,
+          );
+          if (localApp) {
+            return await snapshotLocalBundle(
+              localApp,
+              options.owner,
+              options.snapshotSession,
+              {
+                signal,
+                diagnostic: (text) => {
+                  diagnostic(text);
+                },
+              },
             );
           }
-          throw cause;
         }
+        throw this.ctx.bareAppNotFoundError(classified.name, [
+          this.ctx.formatSwarmDisplayLabel(target),
+        ]);
       }
-      return this.ctx.withSwarmContext(
-        async (ctx) => {
-          const snap = await readSwarmFsSnapshot(ctx, target.url, {
-            mode: "active",
-          });
-          const meta = await swarmMeta(ctx, snap.header);
-          const appPath = formalName(`${meta.appPath}/${validName}`);
-          try {
-            const stat = await statSwarmFsPath(ctx, target.url, appPath);
-            if (!stat.cid) {
-              throw new HostError(
-                `App "${validName}" was not found in Swarm "${target.url}".`,
-                1,
-                "NOT_FOUND",
-                "validation",
-              );
-            }
-            return stat.cid;
-          } catch (cause) {
-            if (cause instanceof HostError && cause.code === "NOT_FOUND") {
-              throw new HostError(
-                `App "${validName}" was not found in Swarm "${target.url}".`,
-                1,
-                "NOT_FOUND",
-                "validation",
-              );
-            }
-            throw cause;
-          }
-        },
-        diagnostic,
-        { includeSecrets: false },
-      );
     }
-    return this.ctx.resolveLocalRef(appRaw);
   }
 
   async handleSwarmFsSet(
@@ -1176,29 +1221,59 @@ export class DaemonSwarmFsHandlers {
       if (kind === "register") {
         const schemaRaw = requireString(body, "schema");
         const appRaw = requireString(body, "app");
+        const appLocalFallbackPath = optionalString(
+          body,
+          "appLocalFallbackPath",
+        );
         const argv = optionalStringArray(body, "argv") ?? ["%"];
         const replace = optionalBoolean(body, "replace") ?? false;
         const batchSwarms = optionalStringArray(body, "swarms");
         const schema = this.ctx.state.resolve(schemaAlias(schemaRaw), true);
-        const localApp = await this.ctx.tryResolveLocalBundleInput(appRaw);
+        const classifiedApp = classifyAppReference(appRaw);
+        if (classifiedApp.kind === "builtin") {
+          rejectBuiltinAppReference(classifiedApp.raw);
+        }
+        if (classifiedApp.kind === "invalid") {
+          throw invalidAppReferenceError(classifiedApp.raw);
+        }
         let owner: Ownership | undefined;
         const sourceStore = await this.ctx.getStore();
-        try {
-          let localAppCid: string | undefined;
-          if (localApp) {
-            const session = `register:${randomUUID()}`;
-            owner = await Ownership.create(
-              this.ctx.state,
-              sourceStore,
-              `register:${randomUUID()}`,
-              session,
+        const snapshotPath = async (localPath: string): Promise<string> => {
+          const localApp = await resolveLocalBundleInput(localPath);
+          if (!localApp) {
+            throw new HostError(
+              `Local App bundle input "${localPath}" is invalid.`,
+              2,
+              "VALIDATION_ERROR",
+              "validation",
             );
-            localAppCid = await snapshotLocalBundle(localApp, owner, session, {
-              diagnostic: (text) => {
-                diagnostic(text);
-              },
-            });
           }
+          const session = `register:${randomUUID()}`;
+          owner ??= await Ownership.create(
+            this.ctx.state,
+            sourceStore,
+            `register:${randomUUID()}`,
+            session,
+          );
+          return await snapshotLocalBundle(localApp, owner, session, {
+            signal,
+            diagnostic: (text) => {
+              diagnostic(text);
+            },
+          });
+        };
+        try {
+          const explicitLocalCid =
+            classifiedApp.kind === "explicit-local-path"
+              ? await snapshotPath(classifiedApp.raw)
+              : undefined;
+          let cachedFallbackCid: string | undefined;
+          const getFallbackSnapshotCid = appLocalFallbackPath
+            ? async () => {
+                cachedFallbackCid ??= await snapshotPath(appLocalFallbackPath);
+                return cachedFallbackCid;
+              }
+            : undefined;
           if (batchSwarms && batchSwarms.length > 0) {
             const associations: unknown[] = [];
             const completed: string[] = [];
@@ -1212,7 +1287,14 @@ export class DaemonSwarmFsHandlers {
                   targetRef,
                   diagnostic,
                   signal,
-                  localAppCid,
+                  {
+                    ...(explicitLocalCid !== undefined
+                      ? { explicitLocalCid }
+                      : {}),
+                    ...(getFallbackSnapshotCid
+                      ? { getFallbackSnapshotCid }
+                      : {}),
+                  },
                 );
                 if (target.kind === "hub") {
                   const association = await this.ctx.hubManager.setBinding(
@@ -1264,7 +1346,10 @@ export class DaemonSwarmFsHandlers {
             swarm,
             diagnostic,
             signal,
-            localAppCid,
+            {
+              ...(explicitLocalCid !== undefined ? { explicitLocalCid } : {}),
+              ...(getFallbackSnapshotCid ? { getFallbackSnapshotCid } : {}),
+            },
           );
           const association = await this.ctx.hubManager.setBinding(hubAlias, {
             schemaCid: schema,
@@ -1328,32 +1413,59 @@ export class DaemonSwarmFsHandlers {
     if (kind === "register") {
       const schemaRaw = requireString(body, "schema");
       const appRaw = requireString(body, "app");
+      const appLocalFallbackPath = optionalString(body, "appLocalFallbackPath");
       const argv = optionalStringArray(body, "argv") ?? ["%"];
       const replace = optionalBoolean(body, "replace") ?? false;
       const batchSwarms = optionalStringArray(body, "swarms");
       const schema = this.ctx.state.resolve(schemaAlias(schemaRaw), true);
-      if (batchSwarms && batchSwarms.length > 0) {
-        const localApp = await this.ctx.tryResolveLocalBundleInput(appRaw);
-        let owner: Ownership | undefined;
-        const associations: unknown[] = [];
-        const completed: string[] = [];
-        const sourceStore = await this.ctx.getStore();
-        try {
-          let localAppCid: string | undefined;
-          if (localApp) {
-            const session = `register:${randomUUID()}`;
-            owner = await Ownership.create(
-              this.ctx.state,
-              sourceStore,
-              `register:${randomUUID()}`,
-              session,
-            );
-            localAppCid = await snapshotLocalBundle(localApp, owner, session, {
-              diagnostic: (text) => {
-                diagnostic(text);
-              },
-            });
-          }
+      const classifiedApp = classifyAppReference(appRaw);
+      if (classifiedApp.kind === "builtin") {
+        rejectBuiltinAppReference(classifiedApp.raw);
+      }
+      if (classifiedApp.kind === "invalid") {
+        throw invalidAppReferenceError(classifiedApp.raw);
+      }
+      let owner: Ownership | undefined;
+      const sourceStore = await this.ctx.getStore();
+      const snapshotPath = async (localPath: string): Promise<string> => {
+        const localApp = await resolveLocalBundleInput(localPath);
+        if (!localApp) {
+          throw new HostError(
+            `Local App bundle input "${localPath}" is invalid.`,
+            2,
+            "VALIDATION_ERROR",
+            "validation",
+          );
+        }
+        const session = `register:${randomUUID()}`;
+        owner ??= await Ownership.create(
+          this.ctx.state,
+          sourceStore,
+          `register:${randomUUID()}`,
+          session,
+        );
+        return await snapshotLocalBundle(localApp, owner, session, {
+          signal,
+          diagnostic: (text) => {
+            diagnostic(text);
+          },
+        });
+      };
+      try {
+        const explicitLocalCid =
+          classifiedApp.kind === "explicit-local-path"
+            ? await snapshotPath(classifiedApp.raw)
+            : undefined;
+        let cachedFallbackCid: string | undefined;
+        const getFallbackSnapshotCid = appLocalFallbackPath
+          ? async () => {
+              cachedFallbackCid ??= await snapshotPath(appLocalFallbackPath);
+              return cachedFallbackCid;
+            }
+          : undefined;
+        if (batchSwarms && batchSwarms.length > 0) {
+          const associations: unknown[] = [];
+          const completed: string[] = [];
           for (const targetRef of batchSwarms) {
             const target = await this.resolveTargetSwarm(targetRef);
             const targetLabel =
@@ -1364,7 +1476,12 @@ export class DaemonSwarmFsHandlers {
                 targetRef,
                 diagnostic,
                 signal,
-                localAppCid,
+                {
+                  ...(explicitLocalCid !== undefined
+                    ? { explicitLocalCid }
+                    : {}),
+                  ...(getFallbackSnapshotCid ? { getFallbackSnapshotCid } : {}),
+                },
               );
               if (target.kind === "hub") {
                 const association = await this.ctx.hubManager.setBinding(
@@ -1410,35 +1527,16 @@ export class DaemonSwarmFsHandlers {
             }
           }
           return { associations };
-        } finally {
-          await owner?.release();
-        }
-      }
-      const localApp = await this.ctx.tryResolveLocalBundleInput(appRaw);
-      let owner: Ownership | undefined;
-      try {
-        let localAppCid: string | undefined;
-        if (localApp) {
-          const store = await this.ctx.getStore();
-          const session = `register:${randomUUID()}`;
-          owner = await Ownership.create(
-            this.ctx.state,
-            store,
-            `register:${randomUUID()}`,
-            session,
-          );
-          localAppCid = await snapshotLocalBundle(localApp, owner, session, {
-            diagnostic: (text) => {
-              diagnostic(text);
-            },
-          });
         }
         const appCid = await this.resolveBindingAppCid(
           appRaw,
           url,
           diagnostic,
           signal,
-          localAppCid,
+          {
+            ...(explicitLocalCid !== undefined ? { explicitLocalCid } : {}),
+            ...(getFallbackSnapshotCid ? { getFallbackSnapshotCid } : {}),
+          },
         );
         const association = await this.ctx.mutex.run(swarmFsMutexKey(url), () =>
           this.ctx.withSwarmContext(

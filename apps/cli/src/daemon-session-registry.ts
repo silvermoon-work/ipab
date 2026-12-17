@@ -10,7 +10,6 @@ import type { UnixfsNode } from "@ipab/ipfs-store";
 import type { OpenPendingDraftDescriptor } from "./context.js";
 import type { PreparedRun } from "./daemon-client.js";
 import {
-  BUILTIN_CONSOLE_URI,
   createEmbedKernelChannelHandler,
   EmbedSessionError,
   EmbedSessionManager,
@@ -238,7 +237,7 @@ export class SessionRegistry implements EmbedRegistryHost {
 
   private readonly hasExplicitMaxEmbedsPerParent: boolean;
 
-  private readonly getBuiltinConsoleCidFn: (() => string | null) | undefined;
+  private readonly getConfiguredConsoleCidFn: (() => string | null) | undefined;
 
   private readonly isRunEmbedCapableFn: SessionRegistryOptions["isRunEmbedCapable"];
 
@@ -1365,8 +1364,8 @@ export class SessionRegistry implements EmbedRegistryHost {
     return this.embedManager.limits.maxEmbedsPerParent;
   }
 
-  getBuiltinConsoleCid(): string | null {
-    return this.getBuiltinConsoleCidFn?.() ?? null;
+  getConfiguredConsoleCid(): string | null {
+    return this.getConfiguredConsoleCidFn?.() ?? null;
   }
 
   getSessionEventSeq(sessionId: string): number {
@@ -1376,12 +1375,12 @@ export class SessionRegistry implements EmbedRegistryHost {
   isConsoleSession(sessionId: string): boolean {
     const session = this.lookupSession(sessionId);
     if (!session || !session.appCid) return false;
-    if (session.appCid === BUILTIN_CONSOLE_URI) return true;
-    const builtinCid = this.getBuiltinConsoleCid();
-    if (!builtinCid) return false;
+    const configuredCid = this.getConfiguredConsoleCid();
+    if (!configuredCid) return false;
     const normalizedApp = canonicalizeCid(session.appCid) ?? session.appCid;
-    const normalizedBuiltin = canonicalizeCid(builtinCid) ?? builtinCid;
-    return normalizedApp === normalizedBuiltin;
+    const normalizedConfigured =
+      canonicalizeCid(configuredCid) ?? configuredCid;
+    return normalizedApp === normalizedConfigured;
   }
 
   isSessionEmbedCapable(sessionId: string): boolean {
@@ -1812,7 +1811,7 @@ export class SessionRegistry implements EmbedRegistryHost {
     this.getMaxEmbedsPerParentFn = options.getMaxEmbedsPerParent;
     this.hasExplicitMaxEmbedsPerParent =
       options.embedLimits?.maxEmbedsPerParent !== undefined;
-    this.getBuiltinConsoleCidFn = options.getBuiltinConsoleCid;
+    this.getConfiguredConsoleCidFn = options.getConfiguredConsoleCid;
     this.isRunEmbedCapableFn = options.isRunEmbedCapable;
     this.resolveScopedTarget = options.resolveScopedTarget;
     if (options.retainEmbedSave) this.retainEmbedSave = options.retainEmbedSave;

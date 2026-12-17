@@ -1876,8 +1876,8 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
 
   it("runtime builtin Skill pins are removed while exact type aliases remain read-only", async () => {
     const builtins = await builtinContent();
-    expect(builtins.apps.some((a) => a.uri.includes("skill"))).toBe(false);
-    expect(builtins.apps.some((a) => a.uri.includes("template"))).toBe(false);
+    expect(Object.keys(builtins)).toEqual(["blocks"]);
+    expect(builtins.blocks.size).toBe(2);
     const configured = new State(work.stateDir);
     configured.setConfig(
       "swarm.default",

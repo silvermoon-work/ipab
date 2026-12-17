@@ -1,6 +1,9 @@
 import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
-import { resolveOpenOrExecTarget } from "../cli-daemon.js";
+import {
+  prepareCliAppReference,
+  resolveOpenOrExecTarget,
+} from "../cli-daemon.js";
 import type { SessionStatus } from "../daemon-session-registry.js";
 import { HostError, syntax } from "../host-error.js";
 import { parseNameReference } from "../name-reference.js";
@@ -512,10 +515,7 @@ export async function runSessionCommand(
       if (parsed.options.log && !value("history.enabled")) {
         throw new HostError("Execution logging requires history.enabled=true.");
       }
-      const resolvedFirst = await resolveOpenOrExecTarget(
-        first!,
-        parsed.flags.swarm,
-      );
+      const swarmExplicit = parsed.flags.swarm !== undefined;
       const waitForExit = Boolean(parsed.options.wait);
 
       const waitWithDetach = async (sessionId: string) => {
@@ -558,21 +558,28 @@ export async function runSessionCommand(
       };
 
       if (parsed.path === "open") {
-        const resolvedApp =
+        const resolvedFirst = await resolveOpenOrExecTarget(
+          first!,
+          parsed.flags.swarm,
+        );
+        const preparedApp =
           typeof parsed.options.app === "string"
-            ? await resolveOpenOrExecTarget(
-                parsed.options.app,
-                parsed.flags.swarm,
-              )
+            ? await prepareCliAppReference(parsed.options.app, {
+                verifyExplicitPathExists: true,
+              })
             : undefined;
         const opened = await client.sessions.open({
           target: resolvedFirst,
           ...(selectedSwarm &&
-          (parsed.flags.swarm !== undefined ||
+          (swarmExplicit ||
             !(resolvedFirst.startsWith("/") && !resolvedFirst.startsWith("//")))
             ? { swarm: selectedSwarm }
             : {}),
-          ...(resolvedApp !== undefined ? { app: resolvedApp } : {}),
+          swarmExplicit,
+          ...(preparedApp !== undefined ? { app: preparedApp.app } : {}),
+          ...(preparedApp?.appLocalFallbackPath !== undefined
+            ? { appLocalFallbackPath: preparedApp.appLocalFallbackPath }
+            : {}),
           ...(explicitRefresh !== undefined
             ? { refresh: explicitRefresh }
             : {}),
@@ -645,12 +652,19 @@ export async function runSessionCommand(
       }
 
       // exec
+      const preparedApp = await prepareCliAppReference(first!, {
+        verifyExplicitPathExists: true,
+      });
       const appArgv = parsed.positional.slice(1);
       const execNoBrowser = Boolean(parsed.options["no-browser"]);
       const launched = await client.sessions.exec({
-        app: resolvedFirst,
+        app: preparedApp.app,
+        ...(preparedApp.appLocalFallbackPath !== undefined
+          ? { appLocalFallbackPath: preparedApp.appLocalFallbackPath }
+          : {}),
         ...(appArgv.length ? { argv: appArgv } : {}),
         ...(selectedSwarm ? { swarm: selectedSwarm } : {}),
+        swarmExplicit,
         ...(explicitRefresh !== undefined ? { refresh: explicitRefresh } : {}),
         ...(parsed.options.log ? { log: true } : {}),
         openBrowser: false,

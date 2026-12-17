@@ -443,7 +443,7 @@ describe("daemon-embed-http (TC-E16..TC-E20)", () => {
       stateDir: dir,
       runHost,
       getDaemonPort: () => daemonPort,
-      getBuiltinConsoleCid: () => consoleAppCid,
+      getConfiguredConsoleCid: () => consoleAppCid,
       isRunEmbedCapable: (_run, app) =>
         app === consoleAppCid || app === childAppCid,
       isProcessAlive: () => true,

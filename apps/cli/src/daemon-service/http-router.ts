@@ -1398,7 +1398,13 @@ export class DaemonHttpRouter {
         handler: async ({ body }) => {
           const target = requireString(body, "target");
           const swarm = optionalString(body, "swarm");
+          const swarmExplicit =
+            optionalBoolean(body, "swarmExplicit") ?? swarm !== undefined;
           const app = optionalString(body, "app");
+          const appLocalFallbackPath = optionalString(
+            body,
+            "appLocalFallbackPath",
+          );
           const openBrowser = optionalBoolean(body, "openBrowser");
           const refresh = optionalBoolean(body, "refresh");
           const newSession = optionalBoolean(body, "newSession");
@@ -1446,7 +1452,11 @@ export class DaemonHttpRouter {
           const opened = await this.ctx.sessionRegistry.openSession({
             target,
             ...(swarm !== undefined ? { swarm } : {}),
+            swarmExplicit,
             ...(app !== undefined ? { app } : {}),
+            ...(appLocalFallbackPath !== undefined
+              ? { appLocalFallbackPath }
+              : {}),
             ...(openBrowser !== undefined ? { openBrowser } : {}),
             ...(refresh !== undefined ? { refresh } : {}),
             ...(newSession !== undefined ? { newSession } : {}),
@@ -1468,7 +1478,13 @@ export class DaemonHttpRouter {
         params: {},
         handler: async ({ body }) => {
           const app = requireString(body, "app");
+          const appLocalFallbackPath = optionalString(
+            body,
+            "appLocalFallbackPath",
+          );
           const swarm = optionalString(body, "swarm");
+          const swarmExplicit =
+            optionalBoolean(body, "swarmExplicit") ?? swarm !== undefined;
           const openBrowser = optionalBoolean(body, "openBrowser");
           const refresh = optionalBoolean(body, "refresh");
           const log = optionalBoolean(body, "log");
@@ -1477,8 +1493,12 @@ export class DaemonHttpRouter {
             : undefined;
           const opened = await this.ctx.sessionRegistry.execSession({
             app,
+            ...(appLocalFallbackPath !== undefined
+              ? { appLocalFallbackPath }
+              : {}),
             ...(argv !== undefined ? { argv } : {}),
             ...(swarm !== undefined ? { swarm } : {}),
+            swarmExplicit,
             ...(openBrowser !== undefined ? { openBrowser } : {}),
             ...(refresh !== undefined ? { refresh } : {}),
             ...(log !== undefined ? { log } : {}),

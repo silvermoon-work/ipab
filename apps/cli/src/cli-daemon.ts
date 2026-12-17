@@ -29,9 +29,11 @@ import {
 import { DaemonClient, type PreparedRun } from "./daemon-client.js";
 import { HostError } from "./host-error.js";
 export {
+  prepareCliAppReference,
   resolveLocalBindingTarget,
   resolveLocalPathIfPresent,
   resolveOpenOrExecTarget,
+  type PreparedCliAppReference,
 } from "./local-path-resolve.js";
 import type { ExecutionLogs as ExecutionLogsType } from "./logs.js";
 import { isProcessAlive, killProcessTreeAsync } from "./process-kill.js";
@@ -85,7 +87,7 @@ export async function openCliClient(
         import("./hub-store.js"),
       ]);
       const state = existsSync(join(stateDir, "state.sqlite"))
-        ? new State(stateDir, [], effectiveEnv)
+        ? new State(stateDir, effectiveEnv)
         : undefined;
       let closeServer: (() => Promise<void>) | undefined;
       let endpoint: DaemonClientEndpointInfo | undefined;

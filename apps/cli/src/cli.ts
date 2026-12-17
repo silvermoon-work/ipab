@@ -340,11 +340,7 @@ async function performCli(
         };
         io.out(JSON.stringify(payload));
       }
-      io.err(
-        error.code === "CONSOLE_NOT_CONFIGURED"
-          ? `Error: [${error.code}] ${error.message}`
-          : `Error: ${error.message}`,
-      );
+      io.err(`Error: ${error.message}`);
       return error.exitCode;
     }
     const { message } = await import("./errors.js");

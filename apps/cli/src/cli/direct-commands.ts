@@ -137,18 +137,15 @@ export async function runDirectCommand(
   if (parsed.path === "daemon run") {
     let daemonStore: IpfsStore | undefined;
     const [
-      { builtinContent },
       { createDaemonSignalShutdownHandler, serveDaemon },
       { swarmDaemon },
       { syncDaemonSwarm },
     ] = await Promise.all([
-      import("../builtins.js"),
       import("../daemon.js"),
       import("../daemon-bootstrap.js"),
       import("../skills.js"),
     ]);
-    const builtins = await builtinContent();
-    const bootState = new State(stateDir, builtins.apps, env);
+    const bootState = new State(stateDir, env);
     let items;
     try {
       items = effectiveConfig(
@@ -247,7 +244,7 @@ export async function runDirectCommand(
       Record<ConfigKey, string | number | boolean | null>
     > = {};
     if (existsSync(join(stateDir, "state.sqlite"))) {
-      const localState = new State(stateDir, [], env);
+      const localState = new State(stateDir, env);
       try {
         savedConfig = localState.config({ includeSecrets: false });
       } finally {

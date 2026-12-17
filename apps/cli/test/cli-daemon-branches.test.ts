@@ -242,13 +242,16 @@ afterEach(async () => {
 });
 
 describe("resolveLocalPathIfPresent", { tags: ["unit"] }, () => {
-  it("returns name references, builtin prefixes, and valid CIDs unchanged", async () => {
+  it("returns name references, builtin schema URIs, and valid CIDs unchanged while rejecting builtin://<app>", async () => {
     expect(await resolveLocalPathIfPresent("ipab://local/notes/a")).toBe(
       "ipab://local/notes/a",
     );
-    expect(await resolveLocalPathIfPresent("builtin://console")).toBe(
-      "builtin://console",
-    );
+    expect(
+      await resolveLocalPathIfPresent("builtin://schema/node-app.v1"),
+    ).toBe("builtin://schema/node-app.v1");
+    await expect(
+      resolveLocalPathIfPresent("builtin://console"),
+    ).rejects.toMatchObject({ code: "INVALID_BUILTIN_URI", exitCode: 2 });
     await expect(resolveLocalPathIfPresent("builtin:markdown")).rejects.toThrow(
       "Invalid builtin URI",
     );
@@ -349,7 +352,7 @@ describe("openCliClient", { tags: ["unit"] }, () => {
   it("opens a lightweight ephemeral daemon serving /v1/swarms, /v1/host/config, and 404 for unknown routes", async () => {
     const root = await makeTempDir("cli-daemon-lightweight");
     const stateDir = join(root, "state");
-    const seedState = new State(stateDir, [], process.env);
+    const seedState = new State(stateDir, process.env);
     seedState.setConfig("swarm.default", LOCAL_SWARM_URL);
     seedState.close();
 

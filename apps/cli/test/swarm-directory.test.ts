@@ -1555,19 +1555,18 @@ describe(
             unknownSchema.cid.toString(),
             {
               target: "docs/file",
-              builtinDefault: true,
               signal: controller.signal,
             },
           );
           expect(unknownBinding).toMatchObject({
             target: "docs/file",
-            builtinDefault: true,
             metadataAvailable: false,
             degradedReason: "BLOCKS_UNAVAILABLE",
             defaultApp: null,
             candidateApps: [],
             bundleType: null,
           });
+          expect("builtinDefault" in unknownBinding).toBe(false);
 
           // Exercise Tier 2 LRU cache eviction (> 32 entries), non-matching prefix invalidation, and clearAll()
           for (let i = 0; i < 34; i++) {

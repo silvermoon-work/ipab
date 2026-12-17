@@ -8,7 +8,6 @@ import { ContextServer } from "../src/ipc.js";
 import { Ownership } from "../src/history.js";
 import { appSchemaCid, OutputSpace } from "../src/space.js";
 import { State } from "../src/state.js";
-import { builtinContent } from "../src/builtins.js";
 import { fixture, importFiles } from "./helpers.js";
 
 const CHILD_JS = fileURLToPath(new URL("../dist/child.js", import.meta.url));
@@ -26,7 +25,7 @@ describe(
 
     beforeEach(async () => {
       work = await fixture();
-      state = new State(work.stateDir, (await builtinContent()).apps);
+      state = new State(work.stateDir);
       owner = await Ownership.create(state, work.store, "e2e-abi", "e2e-stage");
       output = new OutputSpace(work.store, owner, "e2e-stage");
     });

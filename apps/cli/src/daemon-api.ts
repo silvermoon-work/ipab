@@ -4,9 +4,17 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import { join, resolve } from "node:path";
 import { CID } from "multiformats/cid";
 import { IpfsStore } from "@ipab/ipfs-store";
-import { nodeError } from "./authoring.js";
+import {
+  classifyAppReference,
+  invalidAppReferenceError,
+  rejectBuiltinAppReference,
+} from "./app-reference.js";
+import {
+  nodeError,
+  resolveLocalBundleInput,
+  snapshotLocalBundle,
+} from "./authoring.js";
 import { builtinContent } from "./builtins.js";
-import { isBuiltinReference, parseBuiltinUri } from "./builtin-uri.js";
 import {
   effectiveConfig,
   isLocalSwarm,
@@ -48,9 +56,9 @@ import {
   REQUEST_ID_HEADER,
 } from "./daemon-telemetry.js";
 import { HostError, message } from "./errors.js";
-import { listHistory } from "./history.js";
+import { listHistory, type Ownership } from "./history.js";
 import { readRawDefaultHubSwarmAlias } from "./hub-store.js";
-import { parseNameReference } from "./name-reference.js";
+import { formalName } from "./name-reference.js";
 import { hubSearchIndexPrefix } from "./search-index.js";
 import type {
   SessionNoteHistoryParams,
@@ -62,10 +70,12 @@ import { ValidatedAppCache } from "./space.js";
 import { State, type RunRecord } from "./state.js";
 import {
   resolveReference,
+  swarmMeta,
   type InProcessKeyedMutex,
   type SwarmContext,
 } from "./swarm.js";
 import { SwarmDirectoryAggregator } from "./swarm-directory.js";
+import { readSwarmFsSnapshot, statSwarmFsPath } from "./swarm-fs.js";
 import { SystemConsoleHost, type ActiveRunSnapshot } from "./system-console.js";
 import { DaemonConsoleAdapter } from "./daemon-service/console-adapter.js";
 import {
@@ -197,9 +207,7 @@ export class DaemonService {
     const builtins = await builtinContent();
     const state =
       options.state ??
-      new State(stateDir, builtins.apps, env, (db) =>
-        telemetry.wrapDatabase(db, "state"),
-      );
+      new State(stateDir, env, (db) => telemetry.wrapDatabase(db, "state"));
     const ownsStore = !options.store;
     const service = new DaemonService(
       stateDir,
@@ -506,34 +514,385 @@ export class DaemonService {
     return typeof value === "string" && value.length > 0 ? value : null;
   }
 
-  private resolveConsoleBuiltinApp(reference: string): string | null {
-    const normalized = reference.trim();
-    if (!isBuiltinReference(normalized)) return null;
-    const parsed = parseBuiltinUri(normalized);
-    if (!parsed || parsed.kind !== "app" || parsed.name !== "console") {
-      return null;
+  private resolveLocalRef(reference: string, schemaOnly = false): string {
+    return this.state.resolve(reference, schemaOnly);
+  }
+
+  private resolveDefaultLaunchSwarmRef(): string {
+    const envSwarm = this.env.IPAB_SWARM;
+    if (envSwarm !== undefined) {
+      const trimmed = envSwarm.trim();
+      if (trimmed.length > 0) {
+        return trimmed === "default" ? LOCAL_SWARM_ALIAS : trimmed;
+      }
     }
-    const configured = this.configuredConsoleCid();
-    if (configured) return configured;
-    throw new HostError(
-      'System Console is not configured (installed separately from @ipab/cli). Download "app.console.car" from https://github.com/silvermoon-work/ipab-apps/releases, import or publish it to your local store (e.g. `ipab bundle import ./app.console.car`), and configure it with `ipab config set console.cid <CID>` or `IPAB_CONSOLE_CID`.',
-      1,
-      "CONSOLE_NOT_CONFIGURED",
+    const saved = this.state.config({ includeSecrets: false })["swarm.default"];
+    if (typeof saved === "string" && saved.trim().length > 0) {
+      return saved.trim();
+    }
+    return LOCAL_SWARM_ALIAS;
+  }
+
+  private resolveMcpSwarmRef(explicit?: string): string {
+    return this.runsCoordinator.resolveMcpSwarmRef(explicit);
+  }
+
+  private isPathNotFoundError(cause: unknown): boolean {
+    return (
+      cause instanceof HostError &&
+      (cause.code === "NOT_FOUND" || cause.code === "PATH_NOT_FOUND")
     );
   }
 
-  private resolveLocalRef(reference: string, schemaOnly = false): string {
-    if (!schemaOnly) {
-      const consoleCid = this.resolveConsoleBuiltinApp(reference);
-      if (consoleCid) return consoleCid;
+  private formatSwarmDisplayLabel(
+    target: Awaited<ReturnType<DaemonSwarmFsHandlers["resolveTargetSwarm"]>>,
+  ): string {
+    if (target.kind === "hub") return target.entry.alias;
+    return isLocalSwarm(target.url) ? LOCAL_SWARM_ALIAS : target.url;
+  }
+
+  private bareAppNotFoundError(
+    name: string,
+    searchedSwarms: readonly string[],
+    appPath?: string,
+  ): HostError {
+    const pathLabel = appPath ?? `ipab/apps/${name}`;
+    const swarmsLabel = searchedSwarms.join(", ");
+    return new HostError(
+      `App "${name}" was not found at ${pathLabel} in Swarm(s): ${swarmsLabel}. Run \`ipab app list\` to see installed Apps, \`ipab app set ${name} <source>\` to install it, or pass \`./${name}\` to use a local directory.`,
+      1,
+      "NOT_FOUND",
+      "validation",
+    );
+  }
+
+  private async lookupBareAppInSwarm(
+    target: Awaited<ReturnType<DaemonSwarmFsHandlers["resolveTargetSwarm"]>>,
+    name: string,
+    options: {
+      readonly refresh?: boolean;
+      readonly signal?: AbortSignal;
+      readonly diagnostic?: (text: string, progress?: boolean) => void;
+      readonly context?: SwarmContext;
+      readonly store?: IpfsStore;
+      readonly bridgeToStore?: boolean;
+      readonly readMode?: "active" | "local-first";
+    } = {},
+  ): Promise<{ readonly cid: string; readonly appPath: string } | null> {
+    if (target.kind === "hub") {
+      const { entry, paths } = await this.hubManager.resolveSwarmPaths(
+        target.entry.alias,
+        {
+          ...(options.refresh !== undefined
+            ? { refresh: options.refresh }
+            : {}),
+          ...(options.signal ? { signal: options.signal } : {}),
+        },
+      );
+      const appPath = `${paths.appPath}/${name}`;
+      let resolvedCid: string;
+      try {
+        const resolved = await this.hubManager.resolvePath(
+          entry.alias,
+          appPath,
+          {
+            ...(options.refresh !== undefined
+              ? { refresh: options.refresh }
+              : {}),
+            ...(options.signal ? { signal: options.signal } : {}),
+          },
+        );
+        resolvedCid = resolved.cid;
+      } catch (cause) {
+        if (this.isPathNotFoundError(cause)) return null;
+        throw cause;
+      }
+      if (options.bridgeToStore !== false) {
+        await this.hubManager.bridgeCidToStore(
+          entry,
+          resolvedCid,
+          options.store ?? (await this.getStore()),
+          options.signal ? { signal: options.signal } : {},
+        );
+      }
+      return { cid: resolvedCid, appPath };
     }
-    return this.state.resolve(reference, schemaOnly);
+    const lookup =
+      options.context ??
+      (await this.createSwarmContext(options.diagnostic, {
+        forceRefresh: options.refresh,
+        includeSecrets: false,
+      }));
+    try {
+      const readMode =
+        options.readMode ?? (options.refresh ? "active" : "local-first");
+      const snap = await readSwarmFsSnapshot(lookup, target.url, {
+        mode: readMode,
+        ...(options.refresh !== undefined
+          ? { forceRefresh: options.refresh }
+          : {}),
+      });
+      const meta = await swarmMeta(lookup, snap.header);
+      const appPath = formalName(`${meta.appPath}/${name}`);
+      try {
+        const stat = await statSwarmFsPath(lookup, target.url, appPath, {
+          mode: readMode,
+          ...(options.refresh !== undefined
+            ? { forceRefresh: options.refresh }
+            : {}),
+        });
+        if (!stat.cid) return null;
+        return { cid: stat.cid, appPath };
+      } catch (cause) {
+        if (this.isPathNotFoundError(cause)) return null;
+        throw cause;
+      }
+    } finally {
+      if (!options.context) await this.finishSwarmContext(lookup);
+    }
+  }
+
+  private async resolveAppReference(params: {
+    readonly app: string;
+    readonly swarm?: string;
+    readonly swarmExplicit?: boolean;
+    readonly allowLocalSwarmFallback: boolean;
+    readonly appLocalFallbackPath?: string;
+    readonly refresh?: boolean;
+    readonly raw?: boolean;
+    readonly signal?: AbortSignal;
+    readonly diagnostic?: (text: string, progress?: boolean) => void;
+    readonly context?: SwarmContext;
+    readonly store?: IpfsStore;
+    readonly owner?: Ownership;
+    readonly snapshotSession?: string;
+    readonly bridgeToStore?: boolean;
+    readonly readMode?: "active" | "local-first";
+  }): Promise<{
+    readonly cid: string | null;
+    readonly localFallbackPath?: string;
+    readonly localInputUsed: boolean;
+  }> {
+    const classified = classifyAppReference(params.app);
+    switch (classified.kind) {
+      case "builtin":
+        return rejectBuiltinAppReference(classified.raw);
+      case "invalid":
+        throw invalidAppReferenceError(classified.raw);
+      case "cid":
+      case "ipfs-cid":
+        return { cid: classified.cid, localInputUsed: false };
+      case "ipab-uri": {
+        const swarmRef =
+          classified.swarm ??
+          params.swarm ??
+          this.resolveDefaultLaunchSwarmRef();
+        const target = await this.swarmFsHandlers.resolveTargetSwarm(swarmRef);
+        if (target.kind === "hub") {
+          const resolved = await this.hubManager.resolvePath(
+            target.entry.alias,
+            classified.name,
+            {
+              ...(params.refresh !== undefined
+                ? { refresh: params.refresh }
+                : {}),
+              ...(params.signal ? { signal: params.signal } : {}),
+            },
+          );
+          if (params.bridgeToStore !== false) {
+            await this.hubManager.bridgeCidToStore(
+              target.entry,
+              resolved.cid,
+              params.store ?? (await this.getStore()),
+              params.signal ? { signal: params.signal } : {},
+            );
+          }
+          return { cid: resolved.cid, localInputUsed: false };
+        }
+        const lookup =
+          params.context ??
+          (await this.createSwarmContext(params.diagnostic, {
+            forceRefresh: params.refresh,
+          }));
+        try {
+          const resolved = await resolveReference(
+            lookup,
+            classified.raw,
+            target.url,
+            (localRef) => this.state.resolve(localRef),
+            params.raw ?? false,
+            "local-first",
+          );
+          return { cid: resolved.cid, localInputUsed: false };
+        } finally {
+          if (!params.context) await this.finishSwarmContext(lookup);
+        }
+      }
+      case "explicit-local-path": {
+        if (!params.owner || !params.snapshotSession) {
+          return {
+            cid: null,
+            localFallbackPath: classified.raw,
+            localInputUsed: false,
+          };
+        }
+        const localApp = await resolveLocalBundleInput(classified.raw);
+        if (!localApp) {
+          throw new HostError(
+            `Local App bundle input "${classified.raw}" is invalid.`,
+            2,
+            "VALIDATION_ERROR",
+            "validation",
+          );
+        }
+        const cid = await snapshotLocalBundle(
+          localApp,
+          params.owner,
+          params.snapshotSession,
+          {
+            ...(params.signal ? { signal: params.signal } : {}),
+            ...(params.diagnostic
+              ? {
+                  diagnostic: (text) => {
+                    params.diagnostic?.(text);
+                  },
+                }
+              : {}),
+          },
+        );
+        return { cid, localInputUsed: true };
+      }
+      case "bare-app-name": {
+        const effectiveSwarmRef =
+          params.swarm && params.swarm.trim().length > 0
+            ? params.swarm.trim()
+            : this.resolveDefaultLaunchSwarmRef();
+        const primaryTarget =
+          await this.swarmFsHandlers.resolveTargetSwarm(effectiveSwarmRef);
+        const primaryLabel = this.formatSwarmDisplayLabel(primaryTarget);
+        const searchedSwarms = [primaryLabel];
+        const shouldFallbackToLocal =
+          params.allowLocalSwarmFallback &&
+          !params.swarmExplicit &&
+          !isLocalSwarm(primaryTarget.url);
+
+        let found: { readonly cid: string; readonly appPath: string } | null;
+        try {
+          found = await this.lookupBareAppInSwarm(
+            primaryTarget,
+            classified.name,
+            {
+              ...(params.refresh !== undefined
+                ? { refresh: params.refresh }
+                : {}),
+              ...(params.signal ? { signal: params.signal } : {}),
+              ...(params.diagnostic ? { diagnostic: params.diagnostic } : {}),
+              ...(params.context ? { context: params.context } : {}),
+              ...(params.store ? { store: params.store } : {}),
+              ...(params.bridgeToStore !== undefined
+                ? { bridgeToStore: params.bridgeToStore }
+                : {}),
+              ...(params.readMode ? { readMode: params.readMode } : {}),
+            },
+          );
+        } catch (cause) {
+          if (params.signal?.aborted) throw cause;
+          if (shouldFallbackToLocal) {
+            const hint =
+              " To run a locally installed App instead, pass --swarm local.";
+            if (cause instanceof HostError) {
+              const augmented = cause.message.includes("--swarm local")
+                ? cause.message
+                : `${cause.message}${hint}`;
+              throw new HostError(
+                augmented,
+                cause.exitCode,
+                cause.code,
+                cause.phase,
+                cause.details,
+              );
+            }
+            throw new HostError(
+              `${message(cause)}${hint}`,
+              1,
+              "SWARM_UNAVAILABLE",
+              "network",
+            );
+          }
+          throw cause;
+        }
+        if (found) {
+          return { cid: found.cid, localInputUsed: false };
+        }
+
+        if (shouldFallbackToLocal) {
+          const localTarget =
+            await this.swarmFsHandlers.resolveTargetSwarm(LOCAL_SWARM_ALIAS);
+          searchedSwarms.push(LOCAL_SWARM_ALIAS);
+          const localFound = await this.lookupBareAppInSwarm(
+            localTarget,
+            classified.name,
+            {
+              ...(params.refresh !== undefined
+                ? { refresh: params.refresh }
+                : {}),
+              ...(params.signal ? { signal: params.signal } : {}),
+              ...(params.diagnostic ? { diagnostic: params.diagnostic } : {}),
+              ...(params.context ? { context: params.context } : {}),
+              ...(params.store ? { store: params.store } : {}),
+              ...(params.bridgeToStore !== undefined
+                ? { bridgeToStore: params.bridgeToStore }
+                : {}),
+              ...(params.readMode ? { readMode: params.readMode } : {}),
+            },
+          );
+          if (localFound) {
+            return { cid: localFound.cid, localInputUsed: false };
+          }
+        }
+
+        if (params.appLocalFallbackPath) {
+          if (!params.owner || !params.snapshotSession) {
+            return {
+              cid: null,
+              localFallbackPath: params.appLocalFallbackPath,
+              localInputUsed: false,
+            };
+          }
+          const localApp = await resolveLocalBundleInput(
+            params.appLocalFallbackPath,
+          );
+          if (localApp) {
+            const cid = await snapshotLocalBundle(
+              localApp,
+              params.owner,
+              params.snapshotSession,
+              {
+                ...(params.signal ? { signal: params.signal } : {}),
+                ...(params.diagnostic
+                  ? {
+                      diagnostic: (text) => {
+                        params.diagnostic?.(text);
+                      },
+                    }
+                  : {}),
+              },
+            );
+            return { cid, localInputUsed: true };
+          }
+        }
+
+        throw this.bareAppNotFoundError(classified.name, searchedSwarms);
+      }
+    }
   }
 
   private async resolveExecAppReference(
     params: {
       readonly app: string;
+      readonly appLocalFallbackPath?: string;
       readonly swarm?: string;
+      readonly swarmExplicit?: boolean;
       readonly refresh?: boolean;
       readonly raw?: boolean;
       readonly signal?: AbortSignal;
@@ -541,65 +900,21 @@ export class DaemonService {
     context?: SwarmContext,
     store?: IpfsStore,
   ): Promise<string> {
-    if (isBuiltinReference(params.app)) {
-      return this.resolveConsoleBuiltinApp(params.app) ?? params.app;
-    }
-    const named = parseNameReference(params.app);
-    if (!named) return params.app;
-    const swarmRef = named.swarm ?? params.swarm;
-    const hubs = swarmRef ? await this.hubManager.list() : [];
-    const hub = swarmRef
-      ? hubs.find(
-          (entry) =>
-            entry.alias === swarmRef ||
-            entry.url === swarmRef ||
-            entry.swarmId === swarmRef,
-        )
-      : undefined;
-    if (hub) {
-      const resolved = await this.hubManager.resolvePath(
-        hub.alias,
-        named.name,
-        {
-          ...(params.refresh !== undefined ? { refresh: params.refresh } : {}),
-          ...(params.signal !== undefined ? { signal: params.signal } : {}),
-        },
-      );
-      await this.hubManager.bridgeCidToStore(
-        hub,
-        resolved.cid,
-        store ?? (await this.getStore()),
-        params.signal !== undefined ? { signal: params.signal } : {},
-      );
-      return resolved.cid;
-    }
-    const lookup = context ?? (await this.createSwarmContext());
-    try {
-      const swarmIsHub = params.swarm
-        ? hubs.some(
-            (entry) =>
-              entry.alias === params.swarm ||
-              entry.url === params.swarm ||
-              entry.swarmId === params.swarm,
-          )
-        : false;
-      const fallback =
-        params.swarm && !swarmIsHub
-          ? this.state.resolveSwarm(params.swarm)
-          : undefined;
-      return (
-        await resolveReference(
-          lookup,
-          params.app,
-          fallback,
-          (localRef) => this.state.resolve(localRef),
-          params.raw ?? false,
-          "local-first",
-        )
-      ).cid;
-    } finally {
-      if (!context) await this.finishSwarmContext(lookup);
-    }
+    const resolved = await this.resolveAppReference({
+      app: params.app,
+      ...(params.appLocalFallbackPath !== undefined
+        ? { appLocalFallbackPath: params.appLocalFallbackPath }
+        : {}),
+      ...(params.swarm !== undefined ? { swarm: params.swarm } : {}),
+      swarmExplicit: params.swarmExplicit ?? params.swarm !== undefined,
+      allowLocalSwarmFallback: true,
+      ...(params.refresh !== undefined ? { refresh: params.refresh } : {}),
+      ...(params.raw !== undefined ? { raw: params.raw } : {}),
+      ...(params.signal ? { signal: params.signal } : {}),
+      ...(context ? { context } : {}),
+      ...(store ? { store } : {}),
+    });
+    return resolved.cid ?? resolved.localFallbackPath ?? params.app;
   }
 
   private async createSwarmContext(
@@ -791,8 +1106,11 @@ export class DaemonService {
       invalidateSwarmDirectory: (url) => {
         this.storeAndCatalog.invalidateSwarmDirectory(url);
       },
-      tryResolveLocalBundleInput: (raw) =>
-        this.storeAndCatalog.tryResolveLocalBundleInput(raw),
+      formatSwarmDisplayLabel: (target) => this.formatSwarmDisplayLabel(target),
+      bareAppNotFoundError: (name, searchedSwarms, appPath) =>
+        this.bareAppNotFoundError(name, searchedSwarms, appPath),
+      lookupBareAppInSwarm: (target, name, opts) =>
+        this.lookupBareAppInSwarm(target, name, opts),
       createSwarmContext: (diag, opts) => this.createSwarmContext(diag, opts),
       finishSwarmContext: (ctx) => this.finishSwarmContext(ctx),
       withSwarmContext: (fn, diag, opts) =>
@@ -807,7 +1125,10 @@ export class DaemonService {
       swarmDirectory: this.swarmDirectory,
       getStore: () => this.getStore(),
       configValue: (key) => this.configValue(key),
-      resolveConsoleBuiltinApp: (ref) => this.resolveConsoleBuiltinApp(ref),
+      isPathNotFoundError: (cause) => this.isPathNotFoundError(cause),
+      formatSwarmDisplayLabel: (target) => this.formatSwarmDisplayLabel(target),
+      bareAppNotFoundError: (name, searchedSwarms, appPath) =>
+        this.bareAppNotFoundError(name, searchedSwarms, appPath),
       resolveLocalRef: (ref, schemaOnly) =>
         this.resolveLocalRef(ref, schemaOnly),
       resolveCidForPreview: (cid, opts) => this.resolveCidForPreview(cid, opts),
@@ -866,7 +1187,7 @@ export class DaemonService {
       getStore: () => this.getStore(),
       configValue: (key) => this.configValue(key),
       configuredConsoleCid: () => this.configuredConsoleCid(),
-      resolveConsoleBuiltinApp: (ref) => this.resolveConsoleBuiltinApp(ref),
+      resolveAppReference: (params) => this.resolveAppReference(params),
       resolveExecAppReference: (params, ctx, store) =>
         this.resolveExecAppReference(params, ctx, store),
       createSwarmContext: (diag, opts) => this.createSwarmContext(diag, opts),
@@ -1036,8 +1357,7 @@ export class DaemonService {
       handleSwarmGovernance: (action, body, diag) =>
         this.swarmFsHandlers.handleSwarmGovernance(action, body, diag),
       handleRunsList: (body) => this.runsCoordinator.handleRunsList(body),
-      resolveMcpSwarmRef: (explicit) =>
-        this.runsCoordinator.resolveMcpSwarmRef(explicit),
+      resolveMcpSwarmRef: (explicit) => this.resolveMcpSwarmRef(explicit),
       resolveMcpSwarmUrl: (explicit) =>
         this.runsCoordinator.resolveMcpSwarmUrl(explicit),
       defaultSwarmForMcpTarget: (target, swarm, allowTrailingSlash) =>
@@ -1061,7 +1381,7 @@ export class DaemonService {
       },
       getDaemonPort: () => this.daemonPort,
       getMaxEmbedsPerParent: () => this.configuredMaxEmbedsPerParent(),
-      getBuiltinConsoleCid: () => this.configuredConsoleCid(),
+      getConfiguredConsoleCid: () => this.configuredConsoleCid(),
       isRunEmbedCapable: (runId, appCid) => {
         const active = this.activeRuns.get(runId);
         if (!active || active.finished || active.record.appCid !== appCid)
@@ -1139,7 +1459,7 @@ export class DaemonService {
           active && !active.finished && active.record.appCid === appCid,
         );
       },
-      currentBuiltinConsoleCid: () => this.configuredConsoleCid(),
+      currentConfiguredConsoleCid: () => this.configuredConsoleCid(),
       listActiveRuns: (): readonly ActiveRunSnapshot[] =>
         [...this.activeRuns.values()].map((item) => ({
           id: item.id,
@@ -1211,11 +1531,10 @@ export class DaemonService {
           totalBlockBytes += bytes.byteLength;
         }
         return {
-          names: [...this.builtins.appCids.keys()].sort(),
+          names: [],
           totalBlockBytes,
         };
       },
-      builtinApps: () => this.builtins.apps,
       getLocalBlock: async (cid, options) => {
         const s = await this.getStore();
         return s.block.get(cid, options);

@@ -1,6 +1,5 @@
 import { randomUUID } from "node:crypto";
 import { lstat } from "node:fs/promises";
-import { resolve } from "node:path";
 import { CID } from "multiformats/cid";
 import {
   ContentBundleError,
@@ -11,6 +10,11 @@ import {
 import { IpfsStore } from "@ipab/ipfs-store";
 import { initApp } from "../app-authoring.js";
 import { schemaAlias } from "../app-definition.js";
+import {
+  classifyAppReference,
+  invalidAppReferenceError,
+  rejectBuiltinAppReference,
+} from "../app-reference.js";
 import { assembleBundle } from "../assembly.js";
 import {
   buildBundle,
@@ -44,7 +48,6 @@ import {
   resolveTemplateSelector,
   setSwarmApp,
   swarmAssociation,
-  validateAppName,
   type InProcessKeyedMutex,
   type SwarmContext,
 } from "../swarm.js";
@@ -88,7 +91,22 @@ export interface DaemonStoreCatalogHost {
   readonly swarmDirectory: SwarmDirectoryAggregator;
   getStore(): Promise<IpfsStore>;
   configValue(key: ConfigKey): ConfigValue;
-  resolveConsoleBuiltinApp(reference: string): string | null;
+  isPathNotFoundError(cause: unknown): boolean;
+  formatSwarmDisplayLabel(
+    target:
+      | { readonly kind: "local"; readonly url: string }
+      | {
+          readonly kind: "hub";
+          readonly entry: HubSwarmEntry;
+          readonly url: string;
+        }
+      | { readonly kind: "legacy"; readonly url: string },
+  ): string;
+  bareAppNotFoundError(
+    name: string,
+    searchedSwarms: readonly string[],
+    appPath?: string,
+  ): HostError;
   resolveLocalRef(reference: string, schemaOnly?: boolean): string;
   resolveCidForPreview(
     cid: CID,
@@ -422,10 +440,11 @@ export class DaemonStoreAndCatalog {
   ): Promise<unknown> {
     const ref = requireString(body, "ref");
     const swarm = optionalString(body, "swarm");
-    const builtinSource = isBuiltinReference(ref)
-      ? this.ctx.state.builtinApp(parseBuiltinUri(ref)!.uri)
-      : undefined;
-    let targetRef = builtinSource ? builtinSource.cid : ref;
+    let targetRef = ref;
+    if (isBuiltinReference(ref.trim())) {
+      const parsed = parseBuiltinUri(ref.trim())!;
+      targetRef = this.ctx.state.resolve(parsed.uri);
+    }
     const trimmedTargetRef = targetRef.trim();
     if (/^ipfs:/i.test(trimmedTargetRef)) {
       const parsed = parseFsReadTarget(trimmedTargetRef, {
@@ -589,10 +608,10 @@ export class DaemonStoreAndCatalog {
     }
     const path = requireString(body, "path");
     if (mode === "build") {
-      const builtinSource = isBuiltinReference(path)
-        ? this.ctx.state.builtinApp(parseBuiltinUri(path)!.uri)
-        : undefined;
-      const source = builtinSource ? builtinSource.cid : path;
+      if (isBuiltinReference(path.trim())) {
+        parseBuiltinUri(path.trim());
+      }
+      const source = path;
       const schemaOnly = optionalBoolean(body, "schemaOnly");
       const output = optionalString(body, "output");
       const outputDir =
@@ -809,33 +828,9 @@ export class DaemonStoreAndCatalog {
 
       if (isBuiltinReference(target)) {
         const parsed = parseBuiltinUri(target)!;
-        if (parsed.kind === "app") {
-          const consoleCid = this.ctx.resolveConsoleBuiltinApp(target);
-          if (consoleCid) {
-            targetCid = consoleCid;
-            sourcePath = parsed.name;
-            resolvedSwarm = "builtin";
-          } else {
-            const builtinApp = this.ctx.builtins.apps.find(
-              (a) => a.name === parsed.name,
-            );
-            if (!builtinApp) {
-              throw new HostError(
-                `Unknown built-in App "${target}".`,
-                1,
-                "NOT_FOUND",
-                "store",
-              );
-            }
-            targetCid = builtinApp.cid;
-            sourcePath = builtinApp.name;
-            resolvedSwarm = "builtin";
-          }
-        } else {
-          targetCid = schemaAlias(parsed.uri);
-          sourcePath = parsed.name;
-          resolvedSwarm = "builtin";
-        }
+        targetCid = schemaAlias(parsed.uri);
+        sourcePath = parsed.name;
+        resolvedSwarm = "builtin";
       } else {
         let bareCid: string | undefined;
         try {
@@ -1059,30 +1054,6 @@ export class DaemonStoreAndCatalog {
     }
   }
 
-  async tryResolveLocalBundleInput(
-    raw: string,
-  ): Promise<Awaited<ReturnType<typeof resolveLocalBundleInput>>> {
-    if (
-      isBuiltinReference(raw) ||
-      parseNameReference(raw) ||
-      tryParseCid(raw)
-    ) {
-      return undefined;
-    }
-    let isValidName = false;
-    try {
-      validateAppName(raw);
-      isValidName = true;
-    } catch {
-      // Not a short App name; fall through to local bundle path resolution.
-    }
-    if (isValidName) {
-      const stat = await lstat(resolve(raw)).catch(() => null);
-      if (!stat) return undefined;
-    }
-    return resolveLocalBundleInput(raw);
-  }
-
   async handleSwarmAppsList(
     body: Record<string, unknown>,
     diagnostic: (text: string, progress?: boolean) => void,
@@ -1108,61 +1079,57 @@ export class DaemonStoreAndCatalog {
   ): Promise<AppInspectResult> {
     const swarm = requireSwarmParam(body);
     const appRaw = requireString(body, "app");
+    const appLocalFallbackPath = optionalString(body, "appLocalFallbackPath");
     const refresh = optionalBoolean(body, "refresh") ?? false;
     const resolvedSwarm = await this.ctx.resolveTargetSwarm(swarm);
+    const classified = classifyAppReference(appRaw);
 
-    const localApp = await this.tryResolveLocalBundleInput(appRaw);
+    if (classified.kind === "builtin") {
+      rejectBuiltinAppReference(classified.raw);
+    }
+    if (classified.kind === "invalid") {
+      throw invalidAppReferenceError(classified.raw);
+    }
 
     let owner: Ownership | undefined;
-    try {
-      let lookupRef = appRaw;
-      let localCid: string | undefined;
-      if (isBuiltinReference(appRaw)) {
-        lookupRef = this.ctx.state.resolve(appRaw);
-      } else if (parseNameReference(appRaw)) {
-        const controller = new AbortController();
-        lookupRef = await this.ctx.resolvePublishSourceUri(
-          appRaw,
-          swarm,
-          diagnostic,
-          signal ?? controller.signal,
+    const inspectLocalPath = async (
+      localPath: string,
+    ): Promise<AppInspectResult> => {
+      const localApp = await resolveLocalBundleInput(localPath);
+      if (!localApp) {
+        throw new HostError(
+          `Local App bundle input "${localPath}" is invalid.`,
+          2,
+          "VALIDATION_ERROR",
+          "validation",
         );
-      } else if (tryParseCid(appRaw)) {
-        lookupRef = exactCid(appRaw);
-      } else if (localApp) {
-        const store = await this.ctx.getStore();
-        const session = `app-inspect:${randomUUID()}`;
-        owner = await Ownership.create(
-          this.ctx.state,
-          store,
-          `app-inspect:${randomUUID()}`,
-          session,
-        );
-        localCid = await snapshotLocalBundle(localApp, owner, session, {
-          diagnostic: (text) => {
-            diagnostic(text);
-          },
-        });
-        lookupRef = localCid;
       }
-
+      const store = await this.ctx.getStore();
+      const session = `app-inspect:${randomUUID()}`;
+      owner = await Ownership.create(
+        this.ctx.state,
+        store,
+        `app-inspect:${randomUUID()}`,
+        session,
+      );
+      const localCid = await snapshotLocalBundle(localApp, owner, session, {
+        ...(signal ? { signal } : {}),
+        diagnostic: (text) => {
+          diagnostic(text);
+        },
+      });
       try {
         return await this.withDirectorySource(
           resolvedSwarm,
           diagnostic,
           (source) =>
-            this.ctx.swarmDirectory.inspectApp(source, lookupRef, {
+            this.ctx.swarmDirectory.inspectApp(source, localCid, {
               refresh,
               ...(signal ? { signal } : {}),
             }),
         );
       } catch (cause) {
-        if (
-          localCid &&
-          cause instanceof HostError &&
-          cause.code === "NOT_FOUND"
-        ) {
-          const store = await this.ctx.getStore();
+        if (cause instanceof HostError && cause.code === "NOT_FOUND") {
           const baseBindings = await this.withDirectorySource(
             resolvedSwarm,
             diagnostic,
@@ -1234,6 +1201,59 @@ export class DaemonStoreAndCatalog {
         }
         throw cause;
       }
+    };
+
+    try {
+      if (classified.kind === "explicit-local-path") {
+        return await inspectLocalPath(classified.raw);
+      }
+
+      if (classified.kind === "bare-app-name") {
+        try {
+          return await this.withDirectorySource(
+            resolvedSwarm,
+            diagnostic,
+            (source) =>
+              this.ctx.swarmDirectory.inspectApp(source, classified.name, {
+                refresh,
+                ...(signal ? { signal } : {}),
+              }),
+          );
+        } catch (cause) {
+          if (this.ctx.isPathNotFoundError(cause)) {
+            if (appLocalFallbackPath) {
+              return await inspectLocalPath(appLocalFallbackPath);
+            }
+            throw this.ctx.bareAppNotFoundError(classified.name, [
+              this.ctx.formatSwarmDisplayLabel(resolvedSwarm),
+            ]);
+          }
+          throw cause;
+        }
+      }
+
+      let lookupRef: string;
+      if (classified.kind === "ipab-uri") {
+        const controller = new AbortController();
+        lookupRef = await this.ctx.resolvePublishSourceUri(
+          classified.raw,
+          swarm,
+          diagnostic,
+          signal ?? controller.signal,
+        );
+      } else {
+        lookupRef = classified.cid;
+      }
+
+      return await this.withDirectorySource(
+        resolvedSwarm,
+        diagnostic,
+        (source) =>
+          this.ctx.swarmDirectory.inspectApp(source, lookupRef, {
+            refresh,
+            ...(signal ? { signal } : {}),
+          }),
+      );
     } finally {
       await owner?.release();
     }
@@ -1277,10 +1297,6 @@ export class DaemonStoreAndCatalog {
 
     const resolvedSwarm = await this.ctx.resolveTargetSwarm(swarm);
     const rawRef = cidParam ?? sourceParam ?? appRefParam!;
-    const localApp =
-      cidParam === undefined
-        ? await this.tryResolveLocalBundleInput(rawRef)
-        : undefined;
 
     const sourceStore = await this.ctx.getStore();
     let owner: Ownership | undefined;
@@ -1288,33 +1304,59 @@ export class DaemonStoreAndCatalog {
       let targetCid: string;
       if (cidParam !== undefined) {
         targetCid = exactCid(cidParam);
-      } else if (localApp) {
-        const session = `app-set:${randomUUID()}`;
-        owner = await Ownership.create(
-          this.ctx.state,
-          sourceStore,
-          `app-set:${randomUUID()}`,
-          session,
-        );
-        targetCid = await snapshotLocalBundle(localApp, owner, session, {
-          diagnostic: (text) => {
-            diagnostic(text);
-          },
-        });
-      } else if (isBuiltinReference(rawRef)) {
-        targetCid = this.ctx.state.resolve(rawRef);
-      } else if (parseNameReference(rawRef)) {
-        const controller = new AbortController();
-        targetCid = await this.ctx.resolvePublishSourceUri(
-          rawRef,
-          swarm,
-          diagnostic,
-          signal ?? controller.signal,
-        );
-      } else if (tryParseCid(rawRef)) {
-        targetCid = exactCid(rawRef);
       } else {
-        targetCid = this.ctx.resolveLocalRef(rawRef);
+        const classified = classifyAppReference(rawRef);
+        switch (classified.kind) {
+          case "builtin":
+            return rejectBuiltinAppReference(classified.raw);
+          case "cid":
+          case "ipfs-cid":
+            targetCid = classified.cid;
+            break;
+          case "ipab-uri": {
+            const controller = new AbortController();
+            targetCid = await this.ctx.resolvePublishSourceUri(
+              classified.raw,
+              swarm,
+              diagnostic,
+              signal ?? controller.signal,
+            );
+            break;
+          }
+          case "explicit-local-path": {
+            const localApp = await resolveLocalBundleInput(classified.raw);
+            if (!localApp) {
+              throw new HostError(
+                `Local App bundle input "${classified.raw}" is invalid.`,
+                2,
+                "VALIDATION_ERROR",
+                "validation",
+              );
+            }
+            const session = `app-set:${randomUUID()}`;
+            owner = await Ownership.create(
+              this.ctx.state,
+              sourceStore,
+              `app-set:${randomUUID()}`,
+              session,
+            );
+            targetCid = await snapshotLocalBundle(localApp, owner, session, {
+              ...(signal ? { signal } : {}),
+              diagnostic: (text) => {
+                diagnostic(text);
+              },
+            });
+            break;
+          }
+          case "bare-app-name":
+          case "invalid":
+            throw new HostError(
+              `Invalid app set source "${rawRef}": expected an App Bundle CID, ipab:// URI, ipfs://<CID>, or explicit local path (e.g. ./app or ./app.car).`,
+              2,
+              "VALIDATION_ERROR",
+              "validation",
+            );
+        }
       }
 
       let result: {
@@ -1576,15 +1618,10 @@ export class DaemonStoreAndCatalog {
       (source) =>
         this.ctx.swarmDirectory.inspectBinding(source, resolvedSchemaCid, {
           target: resolvedTarget,
-          builtinDefault: false,
           refresh,
           ...(signal ? { signal } : {}),
         }),
     );
-
-    const builtinDefault =
-      inspected.defaultApp === null &&
-      this.ctx.builtins.defaults.has(resolvedSchemaCid);
 
     let bundleType = inspected.bundleType;
     let contentType = inspected.contentType;
@@ -1640,7 +1677,6 @@ export class DaemonStoreAndCatalog {
       contentType,
       schemaTitle,
       schemaDescription,
-      builtinDefault,
       metadataAvailable,
       degradedReason,
     };
@@ -1658,7 +1694,6 @@ export class DaemonStoreAndCatalog {
     readonly appTitle: string | null;
     readonly appDescription: string | null;
     readonly source: string;
-    readonly builtinDefault: boolean;
     readonly schema: SchemaSummary;
     readonly defaultApp: AppCompactSummary | null;
     readonly candidateApps: readonly AppCompactSummary[];
@@ -1693,7 +1728,6 @@ export class DaemonStoreAndCatalog {
 
     let appCid: string | undefined;
     let source: string | undefined;
-    let builtinDefault = false;
 
     if (resolvedSwarm.kind === "hub") {
       const association = await this.ctx.hubManager.resolveBinding(
@@ -1723,15 +1757,6 @@ export class DaemonStoreAndCatalog {
         }
       } finally {
         await this.ctx.finishSwarmContext(ctx);
-      }
-    }
-
-    if (!appCid) {
-      const builtinAppCid = this.ctx.builtins.defaults.get(schemaCid);
-      if (builtinAppCid) {
-        appCid = builtinAppCid;
-        source = "builtin";
-        builtinDefault = true;
       }
     }
 
@@ -1786,7 +1811,6 @@ export class DaemonStoreAndCatalog {
       appTitle: defaultApp?.title ?? null,
       appDescription: defaultApp?.description ?? null,
       source,
-      builtinDefault,
       schema: schemaSummary,
       defaultApp,
       candidateApps: inspected?.candidateApps ?? [],

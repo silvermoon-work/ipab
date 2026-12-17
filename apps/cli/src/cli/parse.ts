@@ -85,7 +85,7 @@ export function assertSwarmTargetConsistent(
 function validateSchemaRef(schema: string): void {
   if (isBuiltinReference(schema)) {
     const parsed = parseBuiltinUri(schema);
-    if (!parsed || parsed.kind !== "schema") {
+    if (!parsed) {
       syntax(
         `Invalid Schema reference "${schema}". Use a Schema CID or builtin://schema/<name>.`,
       );

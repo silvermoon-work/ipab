@@ -8,7 +8,6 @@ import {
   isBuiltinReference,
   parseBuiltinUri,
 } from "./builtin-uri.js";
-import type { BuiltinAppEntry } from "./builtins.js";
 import {
   LOCAL_SWARM_ALIAS,
   LOCAL_SWARM_URL,
@@ -232,7 +231,6 @@ export class State {
   private searchFtsReady = false;
   constructor(
     directory: string,
-    private readonly builtins: readonly BuiltinAppEntry[] = [],
     env: NodeJS.ProcessEnv = process.env,
     wrapDb?: (db: DatabaseSync) => DatabaseSync,
   ) {
@@ -841,31 +839,15 @@ export class State {
       } catch {
         if (isBuiltinReference(value)) {
           const parsed = parseBuiltinUri(value)!;
-          if (parsed.kind === "app") {
-            const entry = this.builtinApp(parsed.uri);
-            if (entry) {
-              if (schema) return entry.schemaCid;
-              return exactCid(entry.cid, schema);
-            }
-          } else {
-            const schemaCid = BUILTIN_SCHEMA_CIDS.get(parsed.uri);
-            if (schemaCid) return exactCid(schemaCid, schema);
-          }
+          const schemaCid = BUILTIN_SCHEMA_CIDS.get(parsed.uri);
+          if (schemaCid) return exactCid(schemaCid, schema);
         }
         throw new HostError(
-          `Unknown CID or packaged builtin reference "${value}". Local content aliases are unsupported; use an exact CID, builtin://<app>, builtin://schema/<name>, or a Swarm IPAB URI.`,
+          `Unknown CID or packaged builtin Schema reference "${value}". Local content aliases are unsupported; use an exact CID, builtin://schema/<name>, or a Swarm IPAB URI.`,
         );
       }
       throw error;
     }
-  }
-  builtinApps(): BuiltinAppEntry[] {
-    return [...this.builtins];
-  }
-  builtinApp(uriOrName: string): BuiltinAppEntry | undefined {
-    return this.builtins.find(
-      (entry) => entry.uri === uriOrName || entry.name === uriOrName,
-    );
   }
   runs(): RunRecord[] {
     return this.db

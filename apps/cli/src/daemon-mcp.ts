@@ -659,14 +659,13 @@ export const DAEMON_STATIC_TOOLS: readonly Tool[] = [
   {
     name: "bundle_inspect",
     description:
-      "Inspect a Bundle's structure and manifest or read a file inside a Bundle by target URI, CID, or builtin:// URI. Note: bundle_inspect unwraps published Artifacts to their inner Content Bundle CID (use fs_stat.cid, not bundle_inspect.cid, for expectedCid CAS checks). For ordinary non-Bundle UnixFS files or raw blocks, use fs_cat instead.",
+      "Inspect a Bundle's structure and manifest or read a file inside a Bundle by target URI or CID. Note: bundle_inspect unwraps published Artifacts to their inner Content Bundle CID (use fs_stat.cid, not bundle_inspect.cid, for expectedCid CAS checks). For ordinary non-Bundle UnixFS files or raw blocks, use fs_cat instead.",
     inputSchema: {
       type: "object",
       properties: {
         target: {
           type: "string",
-          description:
-            "Bundle CID, ipab://<swarm>/<path>, ipfs://<CID>, or builtin://<name> URI.",
+          description: "Bundle CID, ipab://<swarm>/<path>, or ipfs://<CID>.",
         },
         filePath: {
           type: "string",
@@ -829,7 +828,8 @@ export const DAEMON_STATIC_TOOLS: readonly Tool[] = [
         swarm: { type: "string", description: "Optional Swarm alias or URL." },
         app: {
           type: "string",
-          description: "Optional explicit App CID or reference.",
+          description:
+            "Optional explicit App reference: App name in ipab/apps/<name>, App CID, ipab:// URI, ipfs:// CID URI, or explicit local path.",
         },
         refresh: {
           type: "boolean",
@@ -854,14 +854,14 @@ export const DAEMON_STATIC_TOOLS: readonly Tool[] = [
   {
     name: "session_exec",
     description:
-      'Run a standalone App Bundle as an active Session and directly render its embedded MCP Apps UI in the host (openBrowser defaults to false). Do NOT call session_view immediately afterward; this tool already renders the UI panel. Use "builtin://console" for the interactive System Console once installed from silvermoon-work/ipab-apps and configured via console.cid. Apps declaring session.singleton reuse their active/detached Daemon session; ordinary Apps start independently. The result includes reused.',
+      'Run a standalone App Bundle as an active Session and directly render its embedded MCP Apps UI in the host (openBrowser defaults to false). Do NOT call session_view immediately afterward; this tool already renders the UI panel. Use "console" for the interactive System Console once installed from silvermoon-work/ipab-apps into ipab/apps/console and configured via console.cid. Apps declaring session.singleton reuse their active/detached Daemon session; ordinary Apps start independently. The result includes reused.',
     inputSchema: {
       type: "object",
       properties: {
         app: {
           type: "string",
           description:
-            'App CID, ipab:// URI, ipfs:// CID URI, local path, or builtin:// URI (e.g. "builtin://console" for the System Console when console.cid is configured).',
+            'App name in ipab/apps/<name> (e.g. "console"), App CID, ipab:// URI, ipfs:// CID URI, or explicit local path.',
         },
         swarm: { type: "string", description: "Optional Swarm alias or URL." },
         argv: {
@@ -1246,7 +1246,7 @@ export const DAEMON_STATIC_TOOLS: readonly Tool[] = [
   {
     name: "daemon_status",
     description:
-      'Read-only Daemon runtime status data (PID, stateDir, active/detached session counts). When System Console is installed from silvermoon-work/ipab-apps and configured via console.cid, call session_exec with app "builtin://console" (openBrowser: false) for the interactive System Console.',
+      'Read-only Daemon runtime status data (PID, stateDir, active/detached session counts). When System Console is installed from silvermoon-work/ipab-apps into ipab/apps/console and configured via console.cid, call session_exec with app "console" (openBrowser: false) for the interactive System Console.',
     inputSchema: {
       type: "object",
       properties: {},
@@ -1303,7 +1303,7 @@ export const DAEMON_STATIC_TOOLS: readonly Tool[] = [
         app: {
           type: "string",
           description:
-            "App name in ipab/apps/<name>, ipab:// URI, or exact App Bundle CID (use the full App CID directly for registry-only Apps).",
+            "App name in ipab/apps/<name>, ipab:// URI, exact App Bundle CID, or explicit local path (use the full App CID directly for registry-only Apps).",
         },
         swarm: {
           type: "string",
@@ -1336,7 +1336,7 @@ export const DAEMON_STATIC_TOOLS: readonly Tool[] = [
         appRef: {
           type: "string",
           description:
-            "App Bundle CID, ipab:// URI, builtin:// reference, local .car file path, or local Bundle directory path.",
+            "App Bundle CID, ipab:// URI, local .car file path, or local Bundle directory path.",
         },
         swarm: {
           type: "string",
@@ -1512,7 +1512,7 @@ export const DAEMON_STATIC_TOOLS: readonly Tool[] = [
         appRef: {
           type: "string",
           description:
-            "App name in ipab/apps/<name>, App CID, ipab:// URI, or builtin:// reference.",
+            "App name in ipab/apps/<name>, App CID, ipab:// URI, or explicit local path.",
         },
         swarm: {
           type: "string",
@@ -2554,6 +2554,7 @@ export class DaemonMcpServer {
           {
             target,
             ...(swarm !== undefined ? { swarm } : {}),
+            swarmExplicit: swarm !== undefined,
             ...(app !== undefined ? { app } : {}),
             ...(refresh !== undefined ? { refresh } : {}),
             ...(openBrowser !== undefined ? { openBrowser } : {}),
@@ -2602,6 +2603,7 @@ export class DaemonMcpServer {
           {
             app,
             ...(swarm !== undefined ? { swarm } : {}),
+            swarmExplicit: swarm !== undefined,
             ...(argv !== undefined ? { argv } : {}),
             ...(refresh !== undefined ? { refresh } : {}),
             ...(openBrowser !== undefined ? { openBrowser } : {}),

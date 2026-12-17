@@ -1119,10 +1119,10 @@ try {await ipab.output.writeFile("broken", new ReadableStream({start(c){c.error(
       const lookup = registration(input.schema, root, ["%"]);
       const explicit = await cli(work.stateDir, ["exec", root, "--help", "--"]);
       expect(explicit.code, explicit.err).toBe(0);
-      expect(finishRead).toHaveBeenCalledTimes(1);
+      expect(finishRead).toHaveBeenCalledTimes(0);
       const opened = await cli(work.stateDir, ["open", input.root]);
       expect(opened.code, opened.err).toBe(0);
-      expect(finishRead).toHaveBeenCalledTimes(2);
+      expect(finishRead).toHaveBeenCalledTimes(1);
       expect(state.runs().find((run) => run.origin === "open")?.argv).toEqual([
         input.root,
       ]);
@@ -1130,12 +1130,12 @@ try {await ipab.output.writeFile("broken", new ReadableStream({start(c){c.error(
       expect((await cli(work.stateDir, ["open", input.root])).err).toContain(
         "No App registered",
       );
-      expect(finishRead).toHaveBeenCalledTimes(3);
+      expect(finishRead).toHaveBeenCalledTimes(2);
       expect(
         (await cli(work.stateDir, ["exec", "ipab://missing-swarm/unknown"]))
           .code,
       ).toBe(1);
-      expect(finishRead).toHaveBeenCalledTimes(4);
+      expect(finishRead).toHaveBeenCalledTimes(2);
       const originalClose = Object.getOwnPropertyDescriptor(
         IpfsStore.prototype,
         "close",
@@ -1175,10 +1175,11 @@ try {await ipab.output.writeFile("broken", new ReadableStream({start(c){c.error(
             await close.call(this);
           },
         );
+        const mainAppUri = "ipab://local/apps/nested-main";
         vi.spyOn(swarmModule, "resolveReference").mockImplementation(
           (context, reference, _swarm, _local, _raw, mode) => {
             expect(mode).toBe("local-first");
-            const label = reference === root ? "main" : "nested";
+            const label = reference === mainAppUri ? "main" : "nested";
             stores.set(context.store, label);
             context.finishRead = () => {
               events.push(`finish:${label}`);
@@ -1193,7 +1194,7 @@ try {await ipab.output.writeFile("broken", new ReadableStream({start(c){c.error(
           "exec",
           "--wait",
           "--log",
-          root,
+          mainAppUri,
         ]);
         expect(result.code).toBe(1);
         expect(events).toEqual([

@@ -452,7 +452,9 @@ export interface SessionFetchViewResult {
 export interface SessionOpenParams {
   readonly target: string;
   readonly swarm?: string;
+  readonly swarmExplicit?: boolean;
   readonly app?: string;
+  readonly appLocalFallbackPath?: string;
   readonly refresh?: boolean;
   readonly openBrowser?: boolean;
   readonly newSession?: boolean;
@@ -462,7 +464,9 @@ export interface SessionOpenParams {
 
 export interface SessionExecParams {
   readonly app: string;
+  readonly appLocalFallbackPath?: string;
   readonly swarm?: string;
+  readonly swarmExplicit?: boolean;
   readonly argv?: readonly string[];
   readonly refresh?: boolean;
   readonly openBrowser?: boolean;
@@ -634,7 +638,9 @@ export interface VerifiedViewGrant {
 export interface SessionRunHost {
   resolveExecAppReference?(params: {
     readonly app: string;
+    readonly appLocalFallbackPath?: string;
     readonly swarm?: string;
+    readonly swarmExplicit?: boolean;
     readonly refresh?: boolean;
   }): Promise<string>;
   readExecAppSessionPolicy?(appCid: string): Promise<boolean>;
@@ -659,7 +665,9 @@ export interface SessionRunHost {
   resolveOpenTarget?(params: {
     readonly target: string;
     readonly swarm?: string;
+    readonly swarmExplicit?: boolean;
     readonly appCid?: string;
+    readonly appLocalFallbackPath?: string;
     readonly refresh?: boolean;
     readonly raw?: boolean;
     readonly signal?: AbortSignal;
@@ -668,7 +676,9 @@ export interface SessionRunHost {
     readonly origin: "open" | "exec";
     readonly target?: string;
     readonly swarm?: string;
+    readonly swarmExplicit?: boolean;
     readonly appCid?: string;
+    readonly appLocalFallbackPath?: string;
     readonly argv?: readonly string[];
     readonly refresh?: boolean;
     readonly raw?: boolean;
@@ -766,7 +776,7 @@ export interface SessionRegistryOptions {
   readonly maxInlineAssetTotalBytes?: number;
   readonly embedLimits?: Partial<EmbedLimitsConfig>;
   readonly getMaxEmbedsPerParent?: () => number;
-  readonly getBuiltinConsoleCid?: () => string | null;
+  readonly getConfiguredConsoleCid?: () => string | null;
   readonly isRunEmbedCapable?: (runId: string, appCid: string) => boolean;
   readonly resolveScopedTarget?: (
     runId: string,

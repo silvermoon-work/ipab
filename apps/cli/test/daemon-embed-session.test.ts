@@ -28,6 +28,7 @@ import {
   DEFAULT_EMBED_CONTROL_PARAMS,
   DEFAULT_EMBED_LIMITS_CONFIG,
   DEFAULT_STATIC_ASSET_CSP_POLICY,
+  EmbedSessionError,
   IPAB_EMBED_CAPABILITY,
   IPAB_EMBED_CHANNEL_NAME,
   normalizeEmbedSessionOpenRequest,
@@ -986,11 +987,11 @@ describe("daemon-embed-session (TC-E01..TC-E15)", () => {
       ).toThrow(/sizing.width.px/);
       expect(() =>
         resolveEmbedLimitsConfig({ maxEmbedsPerParent: invalid }),
-      ).toThrow(/positive integer/);
+      ).toThrow(/non-negative integer/);
     }
-    expect(() => resolveEmbedLimitsConfig({ maxEmbedsPerParent: 0 })).toThrow(
-      /positive integer/,
-    );
+    expect(
+      resolveEmbedLimitsConfig({ maxEmbedsPerParent: 0 }).maxEmbedsPerParent,
+    ).toBe(0);
   });
 
   it("TC-E02: privileged attach by sessionId returns Open-decoupled handles and 100% HTTP /ui/r/ frameUrls (including inline HTML)", async () => {
@@ -3964,5 +3965,205 @@ describe("daemon-embed-session (TC-E01..TC-E15)", () => {
     expect(quotaSpawnedIds).toEqual([winnerId]);
     expect(registry2.embedManager.getActiveAttachmentCount()).toBe(1);
     expect(registry2.snapshotSession(winnerId)?.status).toBe("active");
+  });
+
+  it("TC-02: resolveEmbedLimitsConfig accepts 0 (unlimited) and rejects invalid values", () => {
+    expect(resolveEmbedLimitsConfig().maxEmbedsPerParent).toBe(4);
+    expect(
+      resolveEmbedLimitsConfig({ maxEmbedsPerParent: 0 }).maxEmbedsPerParent,
+    ).toBe(0);
+    expect(
+      resolveEmbedLimitsConfig({ maxEmbedsPerParent: 10 }).maxEmbedsPerParent,
+    ).toBe(10);
+
+    for (const bad of [
+      -1,
+      1.5,
+      Number.NaN,
+      Number.POSITIVE_INFINITY,
+    ] as const) {
+      let caught: unknown;
+      try {
+        resolveEmbedLimitsConfig({ maxEmbedsPerParent: bad });
+      } catch (error) {
+        caught = error;
+      }
+      expect(caught).toBeInstanceOf(EmbedSessionError);
+      expect(caught).toMatchObject({
+        code: "VALIDATION_ERROR",
+        exitCode: 2,
+      });
+    }
+  });
+
+  it("TC-03: enforces custom positive maxEmbedsPerParent=2, reports actual limit, and frees slot on detach", async () => {
+    const dir = await createWorkDir("tc-03-custom-limit");
+    const consoleCid = await fakeCid("console-tc03");
+    const appCid = await fakeCid("child-tc03");
+    const mocks: ManagedDaemonApp[] = [];
+    for (let i = 0; i < 4; i++)
+      mocks.push((await createMockChannelApp()).managed);
+    let idx = 0;
+    let seq = 0;
+    const registry = new SessionRegistry({
+      stateDir: join(dir, "state"),
+      maxSessions: 8,
+      embedLimits: { maxEmbedsPerParent: 2 },
+      getDaemonPort: () => 41234,
+      getBuiltinConsoleCid: () => consoleCid,
+      isProcessAlive: () => true,
+      runHost: {
+        prepareRun: (params) => {
+          const runId = `run-tc03-${String(++seq)}`;
+          return Promise.resolve(
+            makePreparedRun({
+              runId,
+              origin: params.origin,
+              appCid: params.appCid ?? appCid,
+              dir,
+            }),
+          );
+        },
+        runIpc: () => Promise.resolve(null),
+        finishRun: () => Promise.resolve({ exitCode: 0, record: {} as never }),
+        cancelRun: () => Promise.resolve({ exitCode: 1, record: {} as never }),
+      },
+      startManagedApp: () => mocks[idx++]!,
+    });
+    cleanups.push(async () => {
+      await registry.shutdown();
+    });
+
+    const parent = (await registry.execSession({ app: consoleCid })).session;
+    const s1 = (await registry.execSession({ app: appCid })).session;
+    const s2 = (await registry.execSession({ app: appCid })).session;
+    const s3 = (await registry.execSession({ app: appCid })).session;
+
+    const h1 = await registry.embedManager.openEmbed(
+      parent.sessionId,
+      { kind: "session", sessionId: s1.sessionId },
+      { kind: "privileged-console" },
+    );
+    await registry.embedManager.openEmbed(
+      parent.sessionId,
+      { kind: "session", sessionId: s2.sessionId },
+      { kind: "privileged-console" },
+    );
+    expect(
+      registry.getEmbedSessionRecord(parent.sessionId)?.childEmbedIds.size,
+    ).toBe(2);
+
+    let caught: unknown;
+    try {
+      await registry.embedManager.openEmbed(
+        parent.sessionId,
+        { kind: "session", sessionId: s3.sessionId },
+        { kind: "privileged-console" },
+      );
+    } catch (error) {
+      caught = error;
+    }
+    expect(caught).toBeInstanceOf(EmbedSessionError);
+    expect((caught as EmbedSessionError).code).toBe("EMBED_QUOTA_EXCEEDED");
+    expect((caught as EmbedSessionError).message).toContain("(2)");
+    expect((caught as EmbedSessionError).details).toMatchObject({
+      parentSessionId: parent.sessionId,
+      maxEmbedsPerParent: 2,
+      activeEmbeds: 2,
+    });
+
+    await registry.embedManager.detachEmbed(parent.sessionId, {
+      embedId: h1.embedId,
+    });
+    const h3 = await registry.embedManager.openEmbed(
+      parent.sessionId,
+      { kind: "session", sessionId: s3.sessionId },
+      { kind: "privileged-console" },
+    );
+    expect(h3.childSessionId).toBe(s3.sessionId);
+  });
+
+  it("TC-04: maxEmbedsPerParent=0 disables per-parent cap while preserving cycle detection, detach, and parent cleanup", async () => {
+    const dir = await createWorkDir("tc-04-unlimited");
+    const consoleCid = await fakeCid("console-tc04");
+    const appCid = await fakeCid("child-tc04");
+    const mocks: ManagedDaemonApp[] = [];
+    for (let i = 0; i < 8; i++)
+      mocks.push((await createMockChannelApp()).managed);
+    let idx = 0;
+    let seq = 0;
+    const registry = new SessionRegistry({
+      stateDir: join(dir, "state"),
+      maxSessions: 12,
+      embedLimits: { maxEmbedsPerParent: 0 },
+      getDaemonPort: () => 41234,
+      getBuiltinConsoleCid: () => consoleCid,
+      isProcessAlive: () => true,
+      runHost: {
+        prepareRun: (params) => {
+          const runId = `run-tc04-${String(++seq)}`;
+          return Promise.resolve(
+            makePreparedRun({
+              runId,
+              origin: params.origin,
+              appCid: params.appCid ?? appCid,
+              dir,
+            }),
+          );
+        },
+        runIpc: () => Promise.resolve(null),
+        finishRun: () => Promise.resolve({ exitCode: 0, record: {} as never }),
+        cancelRun: () => Promise.resolve({ exitCode: 1, record: {} as never }),
+      },
+      startManagedApp: () => mocks[idx++]!,
+    });
+    cleanups.push(async () => {
+      await registry.shutdown();
+    });
+
+    const parent = (await registry.execSession({ app: consoleCid })).session;
+    const handles: Array<{ embedId: string; childSessionId: string }> = [];
+    for (let i = 0; i < 6; i++) {
+      const h = await registry.embedManager.openEmbed(
+        parent.sessionId,
+        {
+          kind: "target",
+          target: `ipab://local/unlimited-${String(i)}`,
+          appCid,
+          newSession: true,
+        },
+        { kind: "privileged-console" },
+      );
+      handles.push(h);
+    }
+    expect(
+      registry.getEmbedSessionRecord(parent.sessionId)?.childEmbedIds.size,
+    ).toBe(6);
+
+    // Cycle detection still active when per-parent limit is disabled
+    await expect(
+      registry.embedManager.openEmbed(
+        parent.sessionId,
+        { kind: "session", sessionId: parent.sessionId },
+        { kind: "privileged-console" },
+      ),
+    ).rejects.toMatchObject({ code: "EMBED_CYCLE_DETECTED" });
+
+    // Detach one child
+    await registry.embedManager.detachEmbed(parent.sessionId, {
+      embedId: handles[0]!.embedId,
+    });
+    expect(
+      registry.getEmbedSessionRecord(parent.sessionId)?.childEmbedIds.size,
+    ).toBe(5);
+
+    // Parent cleanup detaches all remaining attachments and reclaims ephemeral children
+    await registry.embedManager.detachAllForParent(parent.sessionId, {
+      graceMs: 0,
+    });
+    expect(
+      registry.getEmbedSessionRecord(parent.sessionId)?.childEmbedIds.size,
+    ).toBe(0);
+    expect(registry.embedManager.getActiveAttachmentCount()).toBe(0);
   });
 });

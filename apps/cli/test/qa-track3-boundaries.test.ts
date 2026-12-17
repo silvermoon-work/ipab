@@ -10,11 +10,6 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { CID } from "multiformats/cid";
 import { sha256 } from "multiformats/hashes/sha2";
-import {
-  readCapabilityDeclaration,
-  resolveEmbedGrant,
-  snapshotEmbedPolicy,
-} from "../src/app-capabilities.js";
 import { createContext, type Port } from "../src/context.js";
 import { createDaemonBrowserHostHandler } from "../src/daemon-browser-host.js";
 import {
@@ -37,8 +32,6 @@ import { normalizeSessionNote } from "../src/session-note.js";
 import { State } from "../src/state.js";
 import { privateDirectory, writePrivate } from "../src/swarm-files.js";
 import { fixture } from "./helpers.js";
-
-const CANONICAL_CAPABILITY = '{"version":1,"capabilities":["session.embed"]}\n';
 
 async function makeSyntheticCid(label: string): Promise<string> {
   const digest = await sha256.digest(Buffer.from(label, "utf8"));
@@ -310,7 +303,10 @@ describe("Track 3 QA boundaries", { tags: ["unit"] }, () => {
             }
           };
           port.on("message", onMsg);
-          port.send({ version: 1, id, operation, args }, () => {});
+          port.send(
+            { version: 1, kind: "rpc.request", id, operation, args },
+            () => {},
+          );
         });
 
       // Case A: Ordinary Open App WITHOUT session.embed grant
@@ -404,37 +400,6 @@ describe("Track 3 QA boundaries", { tags: ["unit"] }, () => {
         closeB();
         await serverB.close();
       }
-    });
-
-    it("revokes session.embed when an allowlisted App is upgraded to a new CID and isolates snapshotted policy", async () => {
-      const v1Cid = await makeSyntheticCid("ordinary-embed-app-v1");
-      const v2Cid = await makeSyntheticCid("ordinary-embed-app-v2");
-      const decl = await readCapabilityDeclaration({
-        files: ["resources/ipab-capabilities.v1.json"],
-        readFile: () =>
-          Promise.resolve(new Response(CANONICAL_CAPABILITY).body!),
-      });
-      expect(decl.status).toBe("declared");
-
-      const env: NodeJS.ProcessEnv = { IPAB_SESSION_EMBED_ALLOWLIST: v1Cid };
-      const policy = snapshotEmbedPolicy(env);
-
-      // v1 granted; upgraded v2 denied as not-listed
-      expect(resolveEmbedGrant(policy, v1Cid, decl)).toEqual({
-        granted: true,
-        reason: "granted",
-      });
-      expect(resolveEmbedGrant(policy, v2Cid, decl)).toEqual({
-        granted: false,
-        reason: "not-listed",
-      });
-
-      // Mutating process env after startup snapshot must not grant v2
-      env.IPAB_SESSION_EMBED_ALLOWLIST = `${v1Cid},${v2Cid}`;
-      expect(resolveEmbedGrant(policy, v2Cid, decl)).toEqual({
-        granted: false,
-        reason: "not-listed",
-      });
     });
 
     it("blocks multi-hop cycles and repeated App identity, and cleans up ephemeral children on parent teardown", async () => {
@@ -703,7 +668,7 @@ describe("Track 3 QA boundaries", { tags: ["unit"] }, () => {
         }
       }
 
-      // Invalid Bearer tokens rejected on /v1/*, /mcp, and /health
+      // Invalid Bearer tokens rejected on /v1/*, /mcp, /health, and /api/status
       for (const badAuth of [
         `Basic ${token}`,
         `Bearer ${token.slice(0, -1)}`,
@@ -721,6 +686,14 @@ describe("Track 3 QA boundaries", { tags: ["unit"] }, () => {
           });
           expect(res.status).toBe(403);
         }
+        const statusRes = await makeRawHttpRequest(port, {
+          path: "/api/status",
+          headers: {
+            host: goodHost,
+            ...(badAuth ? { authorization: badAuth } : {}),
+          },
+        });
+        expect(statusRes.status).toBe(401);
       }
     });
 

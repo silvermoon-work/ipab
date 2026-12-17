@@ -11,6 +11,55 @@ export class HostError extends Error {
   }
 }
 
+export interface PathConflictDetailEntry {
+  readonly path: string;
+  readonly expectedCid: string | null;
+  readonly actualCid: string | null;
+  readonly baseCid: string | null;
+  readonly oursCid: string | null;
+  readonly theirsCid: string | null;
+}
+
+export function pathConflictError(
+  message: string,
+  conflict: {
+    readonly path: string;
+    readonly expectedCid: string | null;
+    readonly actualCid: string | null;
+    readonly oursCid?: string | null;
+    readonly headCid?: string;
+    readonly seq?: number;
+    readonly conflicts?: readonly PathConflictDetailEntry[];
+  },
+): HostError {
+  const baseCid = conflict.expectedCid;
+  const oursCid = conflict.oursCid ?? null;
+  const theirsCid = conflict.actualCid;
+  const entry: PathConflictDetailEntry = {
+    path: conflict.path,
+    expectedCid: conflict.expectedCid,
+    actualCid: conflict.actualCid,
+    baseCid,
+    oursCid,
+    theirsCid,
+  };
+  const conflicts =
+    conflict.conflicts && conflict.conflicts.length > 0
+      ? [...conflict.conflicts]
+      : [entry];
+  return new HostError(message, 3, "PATH_CONFLICT", "publication", {
+    path: conflict.path,
+    expectedCid: conflict.expectedCid,
+    actualCid: conflict.actualCid,
+    baseCid,
+    oursCid,
+    theirsCid,
+    ...(conflict.headCid !== undefined ? { headCid: conflict.headCid } : {}),
+    ...(conflict.seq !== undefined ? { seq: conflict.seq } : {}),
+    conflicts,
+  });
+}
+
 export function syntax(message: string): never {
   throw new HostError(
     `${message} Run ipab --help.`,

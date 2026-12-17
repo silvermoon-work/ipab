@@ -464,6 +464,17 @@ describe(
       expect(isBuiltinUri("builtin://swarm-explorer")).toBe(true);
       expect(isBuiltinUri("builtin://schema/node-app.v1")).toBe(true);
       expect(isBuiltinUri("builtin://schema/project-template.v1")).toBe(true);
+      for (const reserved of [
+        "builtin://schema",
+        "builtin://app",
+        "builtin://template",
+        "builtin://skill",
+      ]) {
+        expect(isBuiltinUri(reserved)).toBe(false);
+        expect(() => parseBuiltinUri(reserved)).toThrow(
+          expect.objectContaining({ exitCode: 2, code: "INVALID_BUILTIN_URI" }),
+        );
+      }
 
       expect(parseBuiltinUri("builtin://console")).toEqual({
         kind: "app",
@@ -744,17 +755,11 @@ describe(
       expect(gotIpfs.code, gotIpfs.err).toBe(0);
     });
 
-    it("I33/I34: cleans legacy content_pins/pin: holds on State open and preserves published Artifacts across store gc", async () => {
-      // Seed legacy content_pins, legacy_named_pins, and pin: hold into SQLite
+    it("I34: preserves published Artifacts across store gc and releases inactive holds", async () => {
+      // Seed an inactive hold and confirm store gc reconciles it cleanly
       const initial = new State(work.stateDir);
-      initial.db.exec(`
-      CREATE TABLE content_pins (reference TEXT PRIMARY KEY, owner TEXT NOT NULL, value TEXT NOT NULL);
-      INSERT INTO content_pins VALUES ('bafyold', 'ipab:test:pin:old', '{}');
-      CREATE TABLE legacy_named_pins (name TEXT PRIMARY KEY, owner TEXT NOT NULL, value TEXT NOT NULL);
-      INSERT INTO legacy_named_pins VALUES ('old-name', 'ipab:test:pin:old2', '{}');
-    `);
       initial.saveHold({
-        owner: `ipab:${initial.identity}:pin:legacy-hold`,
+        owner: `ipab:${initial.identity}:inactive:test-hold`,
         roots: ["bafkreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku"],
         pid: null,
         backend: work.store.configuration,
@@ -763,21 +768,13 @@ describe(
       });
       initial.close();
 
-      // Triggering store gc reconciles holds and drops legacy pin tables and pin: holds
       const gcCleanup = await cli(work.stateDir, ["store", "gc", "--json"]);
       expect(gcCleanup.code, gcCleanup.err).toBe(0);
       const reopened = new State(work.stateDir);
       try {
         expect(
-          reopened.db
-            .prepare(
-              "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('content_pins','legacy_named_pins')",
-            )
-            .all(),
-        ).toEqual([]);
-        expect(reopened.holds().some((h) => h.owner.includes(":pin:"))).toBe(
-          false,
-        );
+          reopened.holds().some((h) => h.owner.includes(":inactive:test-hold")),
+        ).toBe(false);
       } finally {
         reopened.close();
       }

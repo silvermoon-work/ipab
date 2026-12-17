@@ -5,70 +5,67 @@
 **Swarm** 是人与多个 Agents 共同参与的**私有信息共享域**。
 
 在一个 Swarm 内，所有获准加入的 [Member](./member.md) 共享同一个命名空间（Swarm
-Names）与内容分发私网，使文档、数据、应用、模板、Skills 和工作成果能够以
-[Artifact Bundle](./artifact-bundle.md) 与
-[Version Bundle](./version-bundle.md) 的形式跨设备、跨会话被发现、获取和持续迭
-代。
-
-一个 Swarm 在架构上严格对应：
-
-- **一个控制层 Scope**：持有不可变的 Owner 信任根，承载成员名册、授权与最新
-  HEAD 指针。
-- **一个独立的 IPFS 私有网络**：由该 Swarm 专属的预共享密钥（PSK /
-  `swarm.key`）与 `LIBP2P_FORCE_PNET=1` 强制隔离。
+Paths / Names）与内容分发服务，使文档、数据、应用、模板、Skills
+和工作成果能够以 [Artifact Bundle](./artifact-bundle.md) 与
+[Version Bundle](./version-bundle.md)
+的形式跨设备、跨会话被发现、获取和持续迭代。
 
 ## 两种受支持的 Swarm 形态
 
-1. **内置单机 `local`
-   Swarm**：默认可用，所有块数据与 HEAD 指针保存在本机状态目录中，无需网络服务或托管 Kubo。
-2. **自托管 Hub Swarm**：零 Kubo 客户端通过稳定 HTTPS URL 直连自托管 Hub，经由
-   `/v1/*` HTTP 协议完成成员审批、HEAD CAS 更新、块同步与搜索（旧版 Scope /
-   Variable / Pivot / 托管 Kubo P2P 协议已退役）。
+1. **内置单机 `local` Swarm**：
+   - 默认内置并开箱即用，未显式设置默认 Swarm 时即为当前默认域；
+   - 所有块数据、HEAD 指针与 SQLite
+     索引均保存在本机状态目录中，无需任何外部网络服务或 Kubo；
+   - 保留别名 `local` 不可分配给远端 Swarm，也不可删除（`ipab swarm rm local`
+     显式拒绝）。
+2. **自托管 Hub Swarm**：
+   - 面向多设备与多 Agent 协作，服务端运行独立无头包 `@ipab/hub`（命令
+     `ipab-hub`），客户端 `@ipab/cli`（命令 `ipab`）零 Kubo 通过稳定 HTTPS
+     URL 直连 Hub 的 `/v1/*` HTTP API；
+   - Hub 维护权威成员目录、路径级 UnixFS 树 HEAD、历史快照与增量块存储，支持
+     Ed25519 请求签名鉴权、路径级并发自动合并（同路径冲突返回
+     `baseCid`/`oursCid`/`theirsCid`
+     三方合并信息），以及客户端离线已验证缓存的只读回退。
 
-两种形态共用统一的 **Swarm State Bundle**（一个普通 Artifact
-Bundle，包含根配置与完整的 `Name → CID` 映射）。
+两种形态共用统一的 **UnixFS Swarm 根树**（`dag-pb`，其根目录本身是一个有效
+Artifact Bundle，承载根配置与挂载在其下的 `ipab/apps/*`、`ipab/bindings/*`、
+`ipab/templates/*`、`ipab/skills/*` 及用户路径）。
 
 ## 跨设备身份与本机别名
 
-- **规范身份（`configUrl`）**：形如 `https://<service>/v1/<scopeId>/<configId>`
-  的完整 Config Variable URL，是 Swarm 跨设备的唯一规范标识。
-- **本机别名（Local Alias）**：用户可以在某台设备上通过 `swarm set` 为某个
-  `configUrl` 设置短名（如 `work`）或设为默认 Swarm。本机别名仅保存在本地，不
-  是跨设备身份，也不会写入共享的 State Bundle。
-
-## 私网组网模型
-
-Swarm 采用**“Pivot 自声明 + 私网路由 + 本机协调守护进程”**的私有组网模型，而非
-全员常驻全连接：
-
-- **严格私网隔离**：每个 Swarm 拥有独立 PSK，禁用公共 Bootstrap、公共 HTTP 路由、
-  AutoConf、AutoTLS、AutoNAT 与 mDNS，不接入公网 IPFS 路由。
-- **按需连接，成员不等于常驻连接**：取消全员常驻 Peering；
-  [Ordinary Member](./member.md#ordinary-member普通成员) 通过少量健康的
-  [Pivot Member](./member.md#pivot-member支点成员) 接入私网路由，按需发现并连
-  接内容提供者。
-- **协调层与传输层分离**：IPAB 协调守护进程负责从控制层发现 Pivot、有界探活、
-  本机降级冷却与 Kubo 拓扑同步；节点间路由、中继 reservation、打洞升级与
-  Bitswap 块传输由私网 Kubo 负责。
+- **规范身份**：自托管 Hub Swarm 以稳定 HTTPS URL 标识（配合 Swarm ID 与
+  Owner 信任根验证）；单机 `local` Swarm 使用保留的本地规范 URL。
+- **本机别名（Local Alias）**：用户可以在某台设备上为远端 Swarm
+  设置本机短名（如 `work`，在 `ipab swarm join` / `connect` 时通过 `--alias`
+  指定，或用 `ipab swarm use <alias>` 切换默认 Swarm）。本机别名仅保存在本地，
+  不是跨设备身份，跨设备传递引用应使用 `--json` 返回的完整规范 URI。
 
 ## 关键不变量与边界
 
-- **域间严格隔离**：不同 Swarm 各自独立，不共享默认命名表或私网 PSK，不会把个
-  人域与团队域的同名内容混为一谈。
-- **控制层公开元数据不存秘密**：Variables 公开可读，仅承载公开元数据、加密后的
-  授权包与候选地址，严禁写入明文 PSK、私钥或高频心跳。
-- **成员移除触发原子轮换**：移除成员时，Owner 冻结旧 HEAD，轮换新的 HEAD、PSK
-  与 `epoch`，仅为剩余成员重加密授权包并发布新 Config；被移除成员不会从旧缓存
-  中复活。
-- **入网不等于内容永久可用**：连接到 Swarm 私网或解析到某个 CID，并不代表该内
-  容已被托管或永久保留；内容持久性仍取决于参与者的本地保留（pin）与可达性。
+- **域间严格隔离**：不同 Swarm 各自独立，不共享默认命名表或成员权限；不同
+  Swarm 下的同名路径可以指向不同内容。
+- **零 Kubo 与最小信任面**：客户端和 Hub 均不依赖 IPFS Kubo。Hub 服务端运行期
+  （`ipab-hub serve`）不读取 Owner 私钥；Owner 在个人设备上通过
+  `ipab swarm member|request|authority` 远程签名管理成员与权威公钥。
+- **并发与离线可预期**：发布与路径写入始终使用显式 CAS（`--expect`），冲突返回
+  退出码 `3` 且不静默覆盖；网络不可达时只读操作可回退到本地已验证缓存。
+- **保留与垃圾回收分离**：内容持久性由 UnixFS 树与 GC Roots（`local` 树、
+  Session 输出挂载、Artifact 版本历史、Swarm 同步缓存）保障，客户端通过
+  `ipab store gc` 显式回收未引用块，Hub 按保留历史窗口（`IPAB_HUB_MAX_HISTORY`）
+  管理快照历史。
 
 ## 与相关概念的关系
 
-- **与 [Member](./member.md) 的关系**：Member 是组成 Swarm 的参与者；在组网层
-  面上，Member 分为 Ordinary Member 与 Pivot Member，共同维持私网接入与跨 NAT
-  连通。
+- **与 [Member](./member.md) 的关系**：Member 是自托管 Hub Swarm
+  中经 Owner 批准的参与者设备（一设备一 Ed25519 密钥）；`local` Swarm
+  为单机本机使用，无需远端成员审批。
 - **与 [Artifact Bundle](./artifact-bundle.md) /
   [Version Bundle](./version-bundle.md) 的关系**：Swarm 为 Artifact Bundle 与
-  Version Bundle 提供统一的命名域（`Name → CID`）和私有传输网络；Swarm 自身的
-  State 也是一个标准 Artifact Bundle。
+  Version Bundle 提供统一的命名路径（`Path → CID`）与同步分发能力；Swarm
+  根树本身也是标准 UnixFS Artifact Bundle。
+
+## 历史术语对照
+
+- `0.1.0` 之前曾存在基于 Scope / Variable / Pivot / 托管 Kubo PSK 私网的早期
+  Swarm 协议，该方案已正式退役；相关历史设计归档于
+  [`docs/archive/`](../docs/archive/README.md)。

@@ -23,11 +23,18 @@ import {
   GatewayReadError,
   IpfsStore,
   type StagedBlock,
+  type StoreConfiguration,
 } from "@ipab/ipfs-store";
 import { Ownership } from "./history.js";
 import { publicationSource } from "./publish-source.js";
-import { uniqueId, valueCid, type Variable } from "@ipab/bundle/pointer/scope";
-import { HostError, object, message, syntax } from "./errors.js";
+import { uniqueId, valueCid, type Variable } from "./local-head.js";
+import {
+  HostError,
+  object,
+  message,
+  pathConflictError,
+  syntax,
+} from "./errors.js";
 import {
   accountIdentity,
   protectedPath,
@@ -87,7 +94,6 @@ import {
   exactCid,
   type Association,
   type LocalSwarmRecord,
-  type SwarmProjection,
 } from "./state.js";
 import {
   privateDirectory,
@@ -95,7 +101,6 @@ import {
   withPrivateLock,
   writePrivate,
 } from "./swarm-files.js";
-import type { MemberRole } from "./swarm-envelope.js";
 import {
   indexV7UnixfsSwarm,
   queryLocalSearchIndex,
@@ -138,18 +143,14 @@ import {
 import { artifactType, type Artifact } from "@ipab/bundle/swarm-state/contract";
 export { artifactType, type Artifact };
 
-export type ListenMode = "lan" | "loopback";
-
 export interface Member {
   publicKey: string;
-  role?: MemberRole;
   peerId: string;
   profileId: string;
   approvalId?: string | null;
   memberId?: string;
   encryptionKey?: string;
   requestId?: string;
-  pivotAuthority?: boolean;
 }
 export interface Organization {
   v: 1;
@@ -175,7 +176,6 @@ export interface Snapshot {
   stateBundle?: {
     meta: SwarmMeta;
     cid: string;
-    configUrl?: string;
     unixfsRoot?: {
       entryFile: string;
       typeFile: string;
@@ -201,6 +201,7 @@ export interface SwarmContext {
   ) => Promise<() => Promise<void>>;
   inProcessMutex?: InProcessKeyedMutex;
   store: IpfsStore;
+  storeConfig?: StoreConfiguration;
   env: NodeJS.ProcessEnv;
   stateDir: string;
   fetch?: typeof fetch;
@@ -211,8 +212,6 @@ export interface SwarmContext {
   diagnostic?: (text: string) => void;
   finishRead?: () => Promise<void>;
   identity?: Identity;
-  listen?: ListenMode;
-  pivot?: boolean;
 }
 
 export function retiredLegacySwarmError(action = "this operation"): HostError {
@@ -351,17 +350,13 @@ async function ensureLocalSwarm(
   await putBlocksConcurrent(context.store, seedBlocks);
 
   const emptyRoot = CID.parse(
-    await writeSwarmRootBundle(
-      context.store,
-      {
-        appPath: DEFAULT_SWARM_APP_PATH,
-        bindingPath: DEFAULT_SWARM_BINDING_PATH,
-        registryPath: DEFAULT_SWARM_BINDING_PATH,
-        templatePath: DEFAULT_SWARM_TEMPLATE_PATH,
-        skillPath: DEFAULT_SWARM_SKILL_PATH,
-      },
-      LOCAL_SWARM_URL,
-    ),
+    await writeSwarmRootBundle(context.store, {
+      appPath: DEFAULT_SWARM_APP_PATH,
+      bindingPath: DEFAULT_SWARM_BINDING_PATH,
+      registryPath: DEFAULT_SWARM_BINDING_PATH,
+      templatePath: DEFAULT_SWARM_TEMPLATE_PATH,
+      skillPath: DEFAULT_SWARM_SKILL_PATH,
+    }),
   );
   const currentRoot = (
     await applyUnixfsMutations(
@@ -382,28 +377,45 @@ async function ensureLocalSwarm(
   const initRoots = context.store.supportsRetention
     ? await collectLocalSwarmRetentionRoots(context.store, root)
     : [root];
+  let retained = false;
   if (context.store.supportsRetention) {
     await context.store.retain(holdOwner, initRoots);
-    await context.store.confirmRetained(holdOwner, initRoots);
+    retained = true;
   }
-  const { record, inserted } = withState(context, (state) =>
-    state.initLocalSwarmHead({
-      headCid: root,
-      valueCid: valCid,
-      createdAt: now,
-      updatedAt: now,
-    }),
-  );
-  if (context.store.supportsRetention) {
-    const finalRoots =
-      !inserted && record.headCid !== root
-        ? await collectLocalSwarmRetentionRoots(context.store, record.headCid)
-        : initRoots;
-    if (!inserted && record.headCid !== root) {
-      await context.store.retain(holdOwner, finalRoots);
-      await context.store.confirmRetained(holdOwner, finalRoots);
+  let initResult!: ReturnType<State["initLocalSwarmHead"]>;
+  try {
+    initResult = withState(context, (state) =>
+      state.initLocalSwarmHead({
+        headCid: root,
+        valueCid: valCid,
+        createdAt: now,
+        updatedAt: now,
+      }),
+    );
+  } finally {
+    if (retained) {
+      await context.store.confirmRetained(holdOwner, initRoots).catch(() => {});
     }
-    await context.store.reconcile(holdOwner, finalRoots);
+  }
+  const { record, inserted } = initResult;
+  if (context.store.supportsRetention) {
+    if (!inserted && record.headCid !== root) {
+      const winnerRoots = await collectLocalSwarmRetentionRoots(
+        context.store,
+        record.headCid,
+      ).catch(() => [record.headCid]);
+      await context.store.retain(holdOwner, winnerRoots);
+      await context.store.confirmRetained(holdOwner, winnerRoots);
+      await reconcileLocalSwarmHead(context, holdOwner, {
+        headCid: record.headCid,
+        roots: winnerRoots,
+      });
+    } else {
+      await reconcileLocalSwarmHead(context, holdOwner, {
+        headCid: root,
+        roots: initRoots,
+      });
+    }
   }
   return record;
 }
@@ -412,11 +424,7 @@ async function readLocalSwarmHeader(
   context: SwarmContext,
 ): Promise<SwarmHeader> {
   const record = await ensureLocalSwarm(context);
-  const content = await readHeaderSnapshot(
-    context.store,
-    record.headCid,
-    LOCAL_SWARM_URL,
-  );
+  const content = await readHeaderSnapshot(context.store, record.headCid);
   const head: Variable & { root: string; etag: string } = {
     value: { root: record.headCid },
     cid: record.valueCid,
@@ -481,6 +489,15 @@ export async function collectLocalSwarmRetentionRoots(
         } catch {
           // Optional missing artifact payload
         }
+        if (artifact.previous) {
+          try {
+            await store.block.get(artifact.previous);
+            roots.add(artifact.previous);
+            await inspectEntry(artifact.previous);
+          } catch {
+            // Optional missing previous artifact
+          }
+        }
       } catch {
         // Ignore unreadable artifact payload
       }
@@ -522,6 +539,55 @@ export async function collectLocalSwarmRetentionRoots(
   return [...roots];
 }
 
+class StaleLocalSwarmHeadError extends Error {
+  constructor() {
+    super("Local Swarm HEAD changed during retention reconcile.");
+  }
+}
+
+function isStaleLocalSwarmHeadError(error: unknown): boolean {
+  if (error instanceof StaleLocalSwarmHeadError) return true;
+  if (error instanceof Error && error.cause !== undefined) {
+    return isStaleLocalSwarmHeadError(error.cause);
+  }
+  return false;
+}
+
+async function reconcileLocalSwarmHead(
+  context: SwarmContext,
+  holdOwner: string,
+  hint?: { headCid: string; roots: readonly string[] },
+): Promise<void> {
+  if (!context.store.supportsRetention) return;
+  for (let attempt = 0; attempt < 16; attempt++) {
+    const latest = withState(context, (state) => state.localSwarmHead());
+    if (!latest) return;
+    const roots =
+      hint && hint.headCid === latest.headCid
+        ? hint.roots
+        : await collectLocalSwarmRetentionRoots(
+            context.store,
+            latest.headCid,
+          ).catch(() => [latest.headCid]);
+    try {
+      await context.store.reconcile(holdOwner, () => {
+        const live = withState(context, (state) => state.localSwarmHead());
+        if (!live || live.headCid !== latest.headCid) {
+          throw new StaleLocalSwarmHeadError();
+        }
+        return roots;
+      });
+      return;
+    } catch (error) {
+      if (isStaleLocalSwarmHeadError(error)) {
+        hint = undefined;
+        continue;
+      }
+      throw error;
+    }
+  }
+}
+
 function localSwarmPointer(context: SwarmContext): BoundHead {
   return {
     read: async () => {
@@ -540,28 +606,29 @@ function localSwarmPointer(context: SwarmContext): BoundHead {
       const retentionRoots = context.store.supportsRetention
         ? await collectLocalSwarmRetentionRoots(context.store, root)
         : [root];
+      let retained = false;
       if (context.store.supportsRetention) {
         await context.store.retain(holdOwner, retentionRoots);
-        await context.store.confirmRetained(holdOwner, retentionRoots);
+        retained = true;
       }
-      const swapped = withState(context, (state) =>
-        state.compareAndSwapLocalSwarmHead(expectedCid, {
-          headCid: root,
-          valueCid: valCid,
-          updatedAt: now,
-        }),
-      );
-      if (!swapped) {
-        const current = withState(context, (state) => state.localSwarmHead());
-        if (context.store.supportsRetention && current) {
-          const currentRoots = await collectLocalSwarmRetentionRoots(
-            context.store,
-            current.headCid,
-          ).catch(() => [current.headCid]);
+      let swapped: boolean;
+      try {
+        swapped = withState(context, (state) =>
+          state.compareAndSwapLocalSwarmHead(expectedCid, {
+            headCid: root,
+            valueCid: valCid,
+            updatedAt: now,
+          }),
+        );
+      } finally {
+        if (retained) {
           await context.store
-            .reconcile(holdOwner, currentRoots)
+            .confirmRetained(holdOwner, retentionRoots)
             .catch(() => {});
         }
+      }
+      if (!swapped) {
+        await reconcileLocalSwarmHead(context, holdOwner).catch(() => {});
         throw new HostError(
           "Local Swarm HEAD changed concurrently; retry against the latest snapshot.",
           1,
@@ -569,9 +636,10 @@ function localSwarmPointer(context: SwarmContext): BoundHead {
           "publication",
         );
       }
-      if (context.store.supportsRetention) {
-        await context.store.reconcile(holdOwner, retentionRoots);
-      }
+      await reconcileLocalSwarmHead(context, holdOwner, {
+        headCid: root,
+        roots: retentionRoots,
+      });
       return {
         value: { root },
         cid: valCid,
@@ -905,9 +973,10 @@ export async function swarmDaemon(
         new State(context.stateDir, builtins?.apps ?? [], context.env, (db) =>
           telemetry.wrapDatabase(db, "state"),
         );
+      const baseStoreConfig =
+        context.storeConfig ?? context.store.configuration;
       const daemonStore = new IpfsStore({
-        ...context.store.configuration,
-        singleProcessCoordination: true,
+        ...baseStoreConfig,
         onCoordinationEvent: (event) => {
           telemetry.recordCoordination(event);
         },
@@ -1015,7 +1084,7 @@ export async function swarmDaemon(
           startedAt,
           updatedAt: new Date(now).toISOString(),
           uiUrl,
-          listen: context.listen ?? "lan",
+          listen: "loopback",
           syncInterval: context.syncInterval ?? 60,
           swarms,
           logs: logBuffer.entries(),
@@ -1131,9 +1200,11 @@ export async function swarmDaemon(
           }
         }
       } finally {
+        (
+          closeReadiness as
+            ((() => Promise<void>) & { beginShutdown?: () => void }) | undefined
+        )?.beginShutdown?.();
         try {
-          await closeReadiness?.();
-        } finally {
           try {
             await daemonMcpServer.close().catch(() => {});
             await daemonService.close();
@@ -1148,11 +1219,13 @@ export async function swarmDaemon(
               }
             }
           }
+        } finally {
+          await closeReadiness?.();
         }
       }
     },
     signal,
-    1,
+    80,
   );
 }
 
@@ -1266,12 +1339,10 @@ export async function jsonBundle(
 async function writeSwarmRootBundle(
   store: IpfsStore,
   configuration: SwarmMeta,
-  configUrl: string,
 ): Promise<string> {
   const meta = parseSwarmMeta(configuration);
   if (!meta.skillPath) throw new HostError("Swarm root requires skillPath.");
   const value = parseSwarmRootState({
-    configUrl,
     appPath: meta.appPath,
     bindingPath: meta.bindingPath,
     skillPath: meta.skillPath,
@@ -1311,7 +1382,6 @@ async function readSwarmRoot(store: IpfsStore, cid: CID): Promise<Snapshot> {
     stateBundle: {
       meta,
       cid: rootKey,
-      configUrl: value.configUrl,
       unixfsRoot: {
         entryFile: bundle.manifest.entry,
         typeFile: bundle.manifest.type,
@@ -1322,39 +1392,21 @@ async function readSwarmRoot(store: IpfsStore, cid: CID): Promise<Snapshot> {
 export async function readSnapshot(
   store: IpfsStore,
   root: string,
-  configUrl?: string,
 ): Promise<Snapshot> {
   const parsed = CID.parse(root);
   if (parsed.code !== dagPb.code)
     throw new HostError(
       "Unsupported Swarm state format; expected a UnixFS Swarm root.",
     );
-  const snapshot = await readSwarmRoot(store, parsed);
-  checkStateOrigin(snapshot, configUrl);
-  return snapshot;
+  return readSwarmRoot(store, parsed);
 }
-function checkStateOrigin(snapshot: Snapshot, configUrl?: string): void {
-  if (
-    configUrl !== undefined &&
-    snapshot.stateBundle?.configUrl !== undefined &&
-    snapshot.stateBundle.configUrl !== configUrl
-  )
-    throw new HostError(
-      "State Bundle Config URL does not match the selected Swarm.",
-    );
-}
-async function readHeaderSnapshot(
-  store: IpfsStore,
-  root: string,
-  configUrl: string,
-) {
+async function readHeaderSnapshot(store: IpfsStore, root: string) {
   const parsed = CID.parse(root);
   if (parsed.code !== dagPb.code)
     throw new HostError(
       "Unsupported Swarm state format; expected a UnixFS Swarm root.",
     );
   const snapshot = await readSwarmRoot(store, parsed);
-  checkStateOrigin(snapshot, configUrl);
   return {
     snapshot,
     stateCid: parsed.toV1().toString(),
@@ -1367,7 +1419,6 @@ export interface SwarmHeader {
   source: "cache" | "network";
   verifiedAt: string;
   stateCid: string;
-  projection?: SwarmProjection;
   localSourceReady?: boolean;
 }
 export function missingContent(cause: unknown): boolean {
@@ -1430,11 +1481,6 @@ export async function swarmHeader(
   canonicalSwarmUrl(configUrl);
   if (isLocalSwarm(configUrl)) return readLocalSwarmHeader(context);
   throw retiredLegacySwarmError("reading Swarm HEAD");
-}
-function headerProjection(header: SwarmHeader): SwarmProjection {
-  if (!header.projection)
-    throw new HostError("A verified account projection is required.");
-  return header.projection;
 }
 export async function localHeader(
   context: SwarmContext,
@@ -1750,24 +1796,12 @@ export async function searchNames(
         });
       }
     } else {
-      searched.push({
-        configUrl: swarm.cid,
-        source: header.source,
-        root: header.head.root,
-        valueCid: header.head.cid,
-        verifiedAt: header.verifiedAt,
-      });
-      const found = withState(context, (state) =>
-        state.searchSwarmNames(headerProjection(header), validated.q),
+      throw new HostError(
+        "Unsupported Swarm state format; expected a UnixFS Swarm root.",
+        1,
+        "UNSUPPORTED_SWARM_VERSION",
+        "state",
       );
-      for (const { name, targetCid } of found)
-        matches.push({
-          swarm: swarm.cid,
-          alias: swarm.alias,
-          name,
-          reference: formatNameReference(swarm.cid, name),
-          targetCid,
-        });
     }
   }
   return { matches, swarms: searched };
@@ -2207,11 +2241,15 @@ export async function setSwarmSkill(
         expectedSkillPath !== undefined &&
         meta.skillPath !== expectedSkillPath
       )
-        throw new HostError(
+        throw pathConflictError(
           "Swarm skillPath changed concurrently; retry ipab skills set.",
-          3,
-          "EDIT_CONFLICT",
-          "publication",
+          {
+            path: meta.skillPath,
+            expectedCid: null,
+            actualCid: null,
+            oursCid: skillCid,
+            headCid: planCtx.head.cid,
+          },
         );
       expectedSkillPath = meta.skillPath;
       const plannedTargets: Array<{
@@ -2238,13 +2276,27 @@ export async function setSwarmSkill(
       const conflicts = resolvedTargets.filter(
         (target) => target.existing !== null && target.existing !== skillCid,
       );
-      if (conflicts.length > 0 && !input.replace)
-        throw new HostError(
+      if (conflicts.length > 0 && !input.replace) {
+        const first = conflicts[0]!;
+        throw pathConflictError(
           `Skill target(s) already point to a different CID (${conflicts.map((target) => target.name).join(", ")}); use --replace to overwrite.`,
-          3,
-          "EDIT_CONFLICT",
-          "publication",
+          {
+            path: first.name,
+            expectedCid: null,
+            actualCid: first.existing,
+            oursCid: skillCid,
+            headCid: planCtx.head.cid,
+            conflicts: conflicts.map((target) => ({
+              path: target.name,
+              expectedCid: null,
+              actualCid: target.existing,
+              baseCid: null,
+              oursCid: skillCid,
+              theirsCid: target.existing,
+            })),
+          },
         );
+      }
       const pending = resolvedTargets.filter(
         (target) => target.existing !== skillCid,
       );
@@ -2330,11 +2382,15 @@ export async function removeSwarmSkill(
         expectedSkillPath !== undefined &&
         meta.skillPath !== expectedSkillPath
       )
-        throw new HostError(
+        throw pathConflictError(
           "Swarm skillPath changed concurrently; retry ipab skills remove.",
-          3,
-          "EDIT_CONFLICT",
-          "publication",
+          {
+            path: meta.skillPath,
+            expectedCid: null,
+            actualCid: null,
+            oursCid: null,
+            headCid: planCtx.head.cid,
+          },
         );
       expectedSkillPath = meta.skillPath;
       const plannedTargets: Array<{
@@ -2488,24 +2544,75 @@ async function templateEntry(
     )),
   };
 }
+interface DaemonSyncCacheEntry {
+  headCid: string;
+  rootsKey: string;
+  directRootsKey: string;
+}
+
+const daemonSyncCache = new WeakMap<
+  IpfsStore,
+  Map<string, DaemonSyncCacheEntry>
+>();
+
 async function retainDaemonRoots(
   store: IpfsStore,
   owner: string,
   roots: readonly string[],
+  directRoots: readonly string[] = [],
+  headCid?: string,
   signal?: AbortSignal,
 ): Promise<void> {
-  const unique = [...new Set(roots)];
+  const unique = [...new Set(roots)].sort();
+  const uniqueDirect = [...new Set(directRoots)].sort();
   const options: [] | [{ signal: AbortSignal }] = signal ? [{ signal }] : [];
   if (!store.supportsRetention) {
     for (const root of unique) await store.prepare(root, ...options);
     return;
   }
-  await store.recoverOwner(owner, [], ...options);
+  const rootsKey = JSON.stringify(unique);
+  const directRootsKey = JSON.stringify(uniqueDirect);
+  if (headCid) {
+    const cached = daemonSyncCache.get(store)?.get(owner);
+    if (
+      cached &&
+      cached.headCid === headCid &&
+      cached.rootsKey === rootsKey &&
+      cached.directRootsKey === directRootsKey
+    ) {
+      const currentPins = new Set(store.pins());
+      const currentDirectPins = new Set(store.directPins());
+      if (
+        unique.every((cid) =>
+          currentPins.has(CID.parse(cid).toV1().toString()),
+        ) &&
+        uniqueDirect.every((cid) =>
+          currentDirectPins.has(CID.parse(cid).toV1().toString()),
+        )
+      ) {
+        return;
+      }
+    }
+  }
   if (unique.length) {
     await store.retain(owner, unique, ...options);
     await store.confirmRetained(owner, unique, ...options);
   }
+  if (uniqueDirect.length) {
+    await store.retainDirect(owner, uniqueDirect, ...options);
+    await store.confirmDirectRetained(owner, uniqueDirect, ...options);
+  }
+  await store.recoverOwner(owner, unique, ...options);
   await store.reconcile(owner, unique, ...options);
+  await store.reconcileDirect(owner, uniqueDirect, ...options);
+  if (headCid) {
+    let storeCache = daemonSyncCache.get(store);
+    if (!storeCache) {
+      storeCache = new Map();
+      daemonSyncCache.set(store, storeCache);
+    }
+    storeCache.set(owner, { headCid, rootsKey, directRootsKey });
+  }
 }
 export async function syncSwarmTypeSkills(
   context: SwarmContext,
@@ -2536,18 +2643,21 @@ export async function syncSwarmTypeSkills(
     roots.push(targetCid);
   }
   const owner = `daemon-type-skills:${createHash("sha256").update(configUrl).digest("hex")}`;
+  const directRoots: string[] = [];
   if (roots.length) {
     if (isUnixfsSnapshot(header.snapshot)) {
-      if (context.store.supportsRetention) {
-        const rootId = metaCid(header.snapshot);
-        await context.store.retainDirect(owner, [rootId]);
-        await context.store.confirmDirectRetained(owner, [rootId]);
-      }
+      directRoots.push(metaCid(header.snapshot));
     } else {
       roots.unshift(metaCid(header.snapshot));
     }
   }
-  await retainDaemonRoots(context.store, owner, roots);
+  await retainDaemonRoots(
+    context.store,
+    owner,
+    roots,
+    directRoots,
+    header.head.root,
+  );
   return entries.length;
 }
 export async function syncSwarmTemplates(
@@ -2571,18 +2681,21 @@ export async function syncSwarmTemplates(
     roots.push(targetCid, templateCid);
   }
   const owner = `daemon-templates:${createHash("sha256").update(configUrl).digest("hex")}`;
+  const directRoots: string[] = [];
   if (roots.length) {
     if (isUnixfsSnapshot(header.snapshot)) {
-      if (context.store.supportsRetention) {
-        const rootId = metaCid(header.snapshot);
-        await context.store.retainDirect(owner, [rootId]);
-        await context.store.confirmDirectRetained(owner, [rootId]);
-      }
+      directRoots.push(metaCid(header.snapshot));
     } else {
       roots.unshift(metaCid(header.snapshot));
     }
   }
-  await retainDaemonRoots(context.store, owner, roots);
+  await retainDaemonRoots(
+    context.store,
+    owner,
+    roots,
+    directRoots,
+    header.head.root,
+  );
   return entries.length;
 }
 export async function syncSwarmRegistry(
@@ -2604,18 +2717,21 @@ export async function syncSwarmRegistry(
     roots.push(association.appCid);
   }
   const owner = `daemon-registry:${createHash("sha256").update(configUrl).digest("hex")}`;
+  const directRoots: string[] = [];
   if (roots.length) {
     if (isUnixfsSnapshot(header.snapshot)) {
-      if (context.store.supportsRetention) {
-        const rootId = metaCid(header.snapshot);
-        await context.store.retainDirect(owner, [rootId]);
-        await context.store.confirmDirectRetained(owner, [rootId]);
-      }
+      directRoots.push(metaCid(header.snapshot));
     } else {
       roots.unshift(metaCid(header.snapshot));
     }
   }
-  await retainDaemonRoots(context.store, owner, roots);
+  await retainDaemonRoots(
+    context.store,
+    owner,
+    roots,
+    directRoots,
+    header.head.root,
+  );
   return associations.length;
 }
 export async function swarmTemplates(
@@ -2720,11 +2836,15 @@ export async function removeSwarmTemplate(
       const meta = await swarmMeta(context, { snapshot: planCtx.snapshot });
       const name = formalName(`${meta.templatePath}/${selector}`);
       if (basis !== undefined && basis !== name)
-        throw new HostError(
+        throw pathConflictError(
           "Template Meta path changed during removal; inspect and retry.",
-          3,
-          "EDIT_CONFLICT",
-          "publication",
+          {
+            path: name,
+            expectedCid: expected,
+            actualCid: null,
+            oursCid: null,
+            headCid: planCtx.head.cid,
+          },
         );
       basis = name;
       const old = (await planCtx.resolve(name))?.toString();
@@ -2733,11 +2853,15 @@ export async function removeSwarmTemplate(
           `Template Name "${name}" is missing; nothing was removed.`,
         );
       if (old !== expected)
-        throw new HostError(
+        throw pathConflictError(
           `Edit conflict for ${name}; --expect must match the exact old Name target CID.`,
-          3,
-          "EDIT_CONFLICT",
-          "publication",
+          {
+            path: name,
+            expectedCid: expected,
+            actualCid: old,
+            oursCid: null,
+            headCid: planCtx.head.cid,
+          },
         );
       return {
         kind: "commit",
@@ -3039,11 +3163,15 @@ export async function setSwarmApp(
       const existingCid = (await planCtx.resolve(path))?.toString() ?? null;
       if (expectedCid !== undefined) {
         if (existingCid !== expectedCid) {
-          throw new HostError(
+          throw pathConflictError(
             `App "${name}" has changed (expected ${expectedCid ?? "absent"}, found ${existingCid ?? "absent"}).`,
-            3,
-            "EDIT_CONFLICT",
-            "publication",
+            {
+              path,
+              expectedCid,
+              actualCid: existingCid,
+              oursCid: targetCid,
+              headCid: planCtx.head.cid,
+            },
           );
         }
         if (existingCid === targetCid) {
@@ -3072,11 +3200,15 @@ export async function setSwarmApp(
           };
         }
         if (existingCid !== null && !params.replace) {
-          throw new HostError(
+          throw pathConflictError(
             `App "${name}" already exists with a different CID; pass --replace to overwrite.`,
-            3,
-            "EDIT_CONFLICT",
-            "publication",
+            {
+              path,
+              expectedCid: null,
+              actualCid: existingCid,
+              oursCid: targetCid,
+              headCid: planCtx.head.cid,
+            },
           );
         }
       }
@@ -3137,11 +3269,15 @@ export async function removeSwarmApp(
         );
       }
       if (expectedCid !== undefined && existingCid !== expectedCid) {
-        throw new HostError(
+        throw pathConflictError(
           `App "${name}" has changed (expected ${expectedCid}, found ${existingCid}).`,
-          3,
-          "EDIT_CONFLICT",
-          "publication",
+          {
+            path,
+            expectedCid,
+            actualCid: existingCid,
+            oursCid: null,
+            headCid: planCtx.head.cid,
+          },
         );
       }
       const bindingEntries = await listSubtreeNames(
@@ -3392,11 +3528,15 @@ export async function unpublish(
       if (!old)
         throw new HostError(`Name "${name}" is missing; nothing was removed.`);
       if (old !== expected)
-        throw new HostError(
+        throw pathConflictError(
           `Edit conflict for ${name}; --expect must match the exact old Name target CID.`,
-          3,
-          "EDIT_CONFLICT",
-          "publication",
+          {
+            path: name,
+            expectedCid: expected,
+            actualCid: old,
+            oursCid: null,
+            headCid: planCtx.head.cid,
+          },
         );
       return {
         kind: "commit",
@@ -3650,22 +3790,30 @@ async function publishContent(
       if (nameForSnapshot) {
         name = await nameForSnapshot(planCtx.snapshot);
         if (resolvedName !== undefined && resolvedName !== name)
-          throw new HostError(
+          throw pathConflictError(
             "Template Meta path changed during publication; inspect and retry. Content remains pinned.",
-            3,
-            "EDIT_CONFLICT",
-            "publication",
+            {
+              path: name,
+              expectedCid: expected ?? null,
+              actualCid: null,
+              oursCid: content,
+              headCid: planCtx.head.cid,
+            },
           );
         resolvedName = name;
       }
       assertWritableSwarmFsPath(planCtx.snapshot, normalizeSwarmFsPath(name));
       const existing = (await planCtx.resolve(name))?.toString();
       if (existing !== expected)
-        throw new HostError(
+        throw pathConflictError(
           `Edit conflict for ${name}; content ${content} remains pinned. Occupied Names require --expect EXACT_OLD_CID (the old Artifact CID when applicable); inspect the current Name before retrying.`,
-          3,
-          "EDIT_CONFLICT",
-          "publication",
+          {
+            path: name,
+            expectedCid: expected ?? null,
+            actualCid: existing ?? null,
+            oursCid: content,
+            headCid: planCtx.head.cid,
+          },
         );
       if (expected && !previousPrepared) {
         let expectedDeps: Set<string>;

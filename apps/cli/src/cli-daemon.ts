@@ -1,8 +1,4 @@
-import {
-  spawn,
-  type ChildProcess,
-  type SpawnOptions,
-} from "node:child_process";
+import { spawn, type ChildProcess } from "node:child_process";
 import { lstat } from "node:fs/promises";
 import { isAbsolute, resolve } from "node:path";
 import { PassThrough } from "node:stream";
@@ -13,8 +9,6 @@ import type {
   ShutdownRequestFrame,
   ShutdownResponseFrame,
 } from "@ipab/app-protocol/protocol";
-import type * as BundleOpen from "@ipab/bundle/open";
-import type { OpenDescriptor } from "@ipab/bundle/open";
 import { CID } from "multiformats/cid";
 import { isBuiltinReference, parseBuiltinUri } from "./builtin-uri.js";
 import {
@@ -36,6 +30,7 @@ import { DaemonClient, type PreparedRun } from "./daemon-client.js";
 import { HostError } from "./host-error.js";
 import { parseNameReference } from "./name-reference.js";
 import type { ExecutionLogs as ExecutionLogsType } from "./logs.js";
+import { isProcessAlive, killProcessTreeAsync } from "./process-kill.js";
 import type { RegisteredSwarm } from "./state.js";
 
 export interface CliClientHandle {
@@ -451,7 +446,6 @@ export interface RunPreparedAppOptions {
 
 type AppRunnerDeps = {
   protocol: typeof AppProtocol;
-  bundleOpen: typeof BundleOpen;
   context: typeof ContextModule;
 };
 
@@ -460,11 +454,9 @@ let appRunnerDepsPromise: Promise<AppRunnerDeps> | undefined;
 function loadAppRunnerDeps(): Promise<AppRunnerDeps> {
   appRunnerDepsPromise ??= Promise.all([
     import("@ipab/app-protocol/protocol"),
-    import("@ipab/bundle/open"),
     import("./context.js"),
-  ]).then(([protocol, bundleOpen, context]) => ({
+  ]).then(([protocol, context]) => ({
     protocol,
-    bundleOpen,
     context,
   }));
   return appRunnerDepsPromise;
@@ -476,13 +468,14 @@ export async function runPreparedApp(
   diagnostic: (text: string, progress?: boolean) => void,
   options: RunPreparedAppOptions = {},
 ): Promise<number> {
-  const [{ message }, { ExecutionLogs }, { protocol, bundleOpen, context }] =
+  const [{ message }, { ExecutionLogs }, { protocol, context }] =
     await Promise.all([
       import("./errors.js"),
       import("./logs.js"),
       loadAppRunnerDeps(),
     ]);
   const {
+    IPAB_CHANNEL_MAX_IN_FLIGHT,
     IPAB_CHANNEL_PRE_LISTENER_BUFFER,
     IPAB_SHUTDOWN_GRACE_MAX_MS,
     IPAB_SHUTDOWN_GRACE_MIN_MS,
@@ -491,7 +484,6 @@ export async function runPreparedApp(
     isChannelMessageFrame,
     isShutdownResponseFrame,
   } = protocol;
-  const { parseOpenDescriptor } = bundleOpen;
   const { requestFrame } = context;
   let child: ChildProcess | undefined;
   let timer: NodeJS.Timeout | undefined;
@@ -506,7 +498,6 @@ export async function runPreparedApp(
   const ipcTasks = new Set<Promise<void>>();
 
   let registeredSessionId: string | undefined;
-  let registerPromise: Promise<void> | undefined;
   let heartbeatInFlight = false;
   let sessionUnregistered = false;
   let childSupportsShutdownFrames = false;
@@ -536,7 +527,13 @@ export async function runPreparedApp(
     if (child && child.exitCode === null && child.signalCode === null) {
       child.kill(code === 130 ? "SIGINT" : "SIGTERM");
       timer ??= setTimeout(() => {
-        child?.kill("SIGKILL");
+        if (child && child.exitCode === null && child.signalCode === null) {
+          if (child.pid !== undefined && isProcessAlive(child.pid)) {
+            void killProcessTreeAsync(child.pid, child).catch(() => {});
+          } else {
+            child.kill("SIGKILL");
+          }
+        }
       }, 2000);
       timer.unref();
     }
@@ -547,6 +544,7 @@ export async function runPreparedApp(
     {
       name: string;
       sendChain: Promise<void>;
+      pendingSends: number;
       closeStream: () => void;
       closed: boolean;
     }
@@ -768,49 +766,6 @@ export async function runPreparedApp(
     heartbeatTimer.unref();
   };
 
-  const registerCliSession = (descriptor: OpenDescriptor) => {
-    if (registerPromise || mcpChannelId || sessionUnregistered) return;
-    registerPromise = client.sessions
-      .register({
-        mode: prepared.origin === "open" ? "open" : "exec",
-        runId: prepared.runId,
-        mcpUrl: descriptor.interfaces.mcp?.url ?? null,
-        webUrl: descriptor.interfaces.web?.url ?? null,
-        target: options.target ?? prepared.targetCid ?? null,
-        bundleCid: descriptor.bundleCid,
-        appCid: descriptor.appCid,
-        pid: child?.pid ?? null,
-        readOnly: prepared.origin === "exec",
-        capabilities: [IPAB_SHUTDOWN_NEGOTIATION_CAPABILITY],
-      })
-      .then((summary) => {
-        registeredSessionId = summary.sessionId;
-        if (sessionUnregistered || ipcClosed) return;
-        if (!descriptor.interfaces.web?.url && descriptor.interfaces.mcp?.url) {
-          void Promise.all([
-            client.resolveEndpoint(),
-            client.sessions.uiUrl(summary.sessionId),
-          ])
-            .then(([endpoint, uiUrl]) => {
-              if (!uiUrl.path) return;
-              const fullUrl = `http://127.0.0.1:${endpoint.port}${uiUrl.path}`;
-              diagnostic(`Browser UI: ${fullUrl}`);
-              if (options.openBrowser !== false) {
-                const opener = options.openUrl ?? openBrowserSessionUrl;
-                opener(fullUrl);
-              }
-            })
-            .catch(() => {
-              // Best-effort browser launch.
-            });
-        }
-        startCliSessionHeartbeat();
-      })
-      .catch(() => {
-        // Best-effort session registration; CLI execution continues normally.
-      });
-  };
-
   const unregisterCliSession = async (params: {
     readonly saved?: boolean;
     readonly outputCid?: string | null;
@@ -824,9 +779,6 @@ export async function runPreparedApp(
     sessionUnregistered = true;
     stopHeartbeat();
     pendingShutdown?.settle(null);
-    if (registerPromise) {
-      await registerPromise.catch(() => {});
-    }
     if (!registeredSessionId) return;
     await client.sessions
       .unregister(registeredSessionId, params)
@@ -873,18 +825,36 @@ export async function runPreparedApp(
       if (ipcClosed) return;
       const ch = activeChannels.get(frame.channelId);
       if (!ch || ch.closed) return;
-      ch.sendChain = ch.sendChain.then(() =>
-        client.runs
-          .channelMessage(prepared.runId, frame.channelId, frame.payload)
-          .then(() => {})
-          .catch(() => {
-            if (!ch.closed) {
-              ch.closed = true;
-              ch.closeStream();
-              activeChannels.delete(frame.channelId);
-            }
-          }),
-      );
+      if (ch.pendingSends >= IPAB_CHANNEL_MAX_IN_FLIGHT) {
+        ch.closed = true;
+        ch.closeStream();
+        activeChannels.delete(frame.channelId);
+        void client.runs
+          .channelClose(
+            prepared.runId,
+            frame.channelId,
+            `Channel send queue limit (${IPAB_CHANNEL_MAX_IN_FLIGHT}) exceeded.`,
+          )
+          .catch(() => {});
+        return;
+      }
+      ch.pendingSends += 1;
+      ch.sendChain = ch.sendChain
+        .then(() =>
+          client.runs
+            .channelMessage(prepared.runId, frame.channelId, frame.payload)
+            .then(() => {})
+            .catch(() => {
+              if (!ch.closed) {
+                ch.closed = true;
+                ch.closeStream();
+                activeChannels.delete(frame.channelId);
+              }
+            }),
+        )
+        .finally(() => {
+          ch.pendingSends = Math.max(0, ch.pendingSends - 1);
+        });
       return;
     }
     if (isChannelCloseFrame(frame)) {
@@ -906,8 +876,10 @@ export async function runPreparedApp(
     if (ipcClosed) {
       reply({
         version: 1,
+        kind: "rpc.reply",
         id: frame.id,
         error: "Context server is closed.",
+        errorCode: "OPERATION_FAILED",
       });
       return;
     }
@@ -997,6 +969,7 @@ export async function runPreparedApp(
         activeChannels.set(opened.channelId, {
           name,
           sendChain: Promise.resolve(),
+          pendingSends: 0,
           closeStream: () => {
             stream.close();
           },
@@ -1101,13 +1074,19 @@ export async function runPreparedApp(
     const task = executeRequest()
       .then(
         (result) => {
-          reply({ version: 1, id: frame.id, result });
+          reply({ version: 1, kind: "rpc.reply", id: frame.id, result });
           flushChannelFrames?.();
         },
         (error: unknown) => {
-          const errorCode = error instanceof HostError ? error.code : undefined;
+          const errorCode =
+            error instanceof protocol.IpabAbiError
+              ? error.code
+              : error instanceof HostError
+                ? error.code
+                : undefined;
           reply({
             version: 1,
+            kind: "rpc.reply",
             id: frame.id,
             error: message(error),
             ...(errorCode ? { errorCode } : {}),
@@ -1141,9 +1120,10 @@ export async function runPreparedApp(
       ],
       {
         stdio: ["inherit", "pipe", logs ? "pipe" : "inherit", "ipc"],
-        env: { ...process.env, IPAB_SESSION_EMBED_ALLOWLIST: undefined },
+        env: { ...process.env },
         serialization: "advanced",
         shell: false,
+        detached: process.platform !== "win32",
       },
     );
     spawned = true;
@@ -1162,23 +1142,6 @@ export async function runPreparedApp(
       );
     }
 
-    // Sniff the first stdout line for an OpenDescriptor without delaying or
-    // altering normal stdout forwarding.
-    let firstLineDone = false;
-    let firstLineBytes = 0;
-    const firstLineChunks: Buffer[] = [];
-    const tryParseDescriptorLine = (rawLine: string) => {
-      const trimmed = rawLine.trim();
-      if (!trimmed.startsWith("{")) return;
-      try {
-        const parsed: unknown = JSON.parse(trimmed);
-        const descriptor = parseOpenDescriptor(parsed);
-        registerCliSession(descriptor);
-      } catch {
-        // Not an OpenDescriptor; normal CLI stdout.
-      }
-    };
-
     child.stdout?.on("data", (rawChunk: Buffer | string) => {
       const chunk =
         typeof rawChunk === "string" ? Buffer.from(rawChunk, "utf8") : rawChunk;
@@ -1187,41 +1150,9 @@ export async function runPreparedApp(
       } else {
         process.stdout.write(chunk);
       }
-
-      if (firstLineDone) return;
-      const newlineIndex = chunk.indexOf(0x0a);
-      if (newlineIndex === -1) {
-        firstLineBytes += chunk.length;
-        if (firstLineBytes > MAX_OPEN_DESCRIPTOR_LINE_BYTES) {
-          firstLineDone = true;
-          firstLineChunks.length = 0;
-          return;
-        }
-        firstLineChunks.push(chunk);
-        return;
-      }
-
-      const linePart = chunk.subarray(0, newlineIndex);
-      firstLineDone = true;
-      if (firstLineBytes + linePart.length <= MAX_OPEN_DESCRIPTOR_LINE_BYTES) {
-        firstLineChunks.push(linePart);
-        const rawLine = Buffer.concat(firstLineChunks)
-          .toString("utf8")
-          .replace(/\r$/, "");
-        tryParseDescriptorLine(rawLine);
-      }
-      firstLineChunks.length = 0;
     });
 
     child.stdout?.on("end", () => {
-      if (!firstLineDone && firstLineChunks.length > 0) {
-        firstLineDone = true;
-        const rawLine = Buffer.concat(firstLineChunks)
-          .toString("utf8")
-          .replace(/\r$/, "");
-        firstLineChunks.length = 0;
-        tryParseDescriptorLine(rawLine);
-      }
       stdoutForLogs?.end();
     });
 
@@ -1350,502 +1281,6 @@ export async function runPreparedApp(
     process.off("SIGINT", interrupt);
     process.off("SIGTERM", terminate);
   }
-}
-
-export const MAX_OPEN_DESCRIPTOR_LINE_BYTES = 64 * 1024;
-export const DEFAULT_MANAGED_APP_GRACE_MS = 2_000;
-
-export interface ManagedAppExit {
-  readonly code: number | null;
-  readonly signal: NodeJS.Signals | null;
-  readonly exitCode: number;
-  readonly cancelled: boolean;
-}
-
-export interface ManagedAppCloseOptions {
-  readonly cancel?: boolean;
-  readonly reason?: string;
-}
-
-export interface ManagedPreparedApp {
-  readonly ready: Promise<OpenDescriptor>;
-  readonly exited: Promise<ManagedAppExit>;
-  close(options?: ManagedAppCloseOptions): Promise<void>;
-}
-
-export interface StartManagedPreparedAppOptions {
-  readonly sessionId: string;
-  readonly openBrowser?: boolean;
-  readonly stderr?: NodeJS.WritableStream;
-  readonly onDiagnostic?: (text: string, progress?: boolean) => void;
-  readonly graceMs?: number;
-  readonly spawnChild?: (
-    command: string,
-    args: readonly string[],
-    options: SpawnOptions,
-  ) => ChildProcess;
-}
-
-function createPrefixedLineWriter(
-  output: NodeJS.WritableStream,
-  prefix: string,
-): { push(chunk: string): void; flush(): void } {
-  let buffer = "";
-  return {
-    push(chunk: string) {
-      buffer += chunk;
-      for (;;) {
-        const idx = buffer.indexOf("\n");
-        if (idx === -1) break;
-        const line = buffer.slice(0, idx).replace(/\r$/, "");
-        buffer = buffer.slice(idx + 1);
-        output.write(`${prefix}${line}\n`);
-      }
-    },
-    flush() {
-      if (buffer.length > 0) {
-        output.write(`${prefix}${buffer.replace(/\r$/, "")}\n`);
-        buffer = "";
-      }
-    },
-  };
-}
-
-export function startManagedPreparedApp(
-  client: DaemonClient,
-  prepared: PreparedRun,
-  options: StartManagedPreparedAppOptions,
-): ManagedPreparedApp {
-  const stderrOut = options.stderr ?? process.stderr;
-  const prefix = `[ipab-mcp][${options.sessionId}] `;
-  const graceMs = options.graceMs ?? DEFAULT_MANAGED_APP_GRACE_MS;
-  const spawnFn =
-    options.spawnChild ??
-    ((command: string, args: readonly string[], spawnOptions: SpawnOptions) =>
-      spawn(command, [...args], spawnOptions));
-  const diagnostic =
-    options.onDiagnostic ??
-    ((text: string) => {
-      stderrOut.write(`${prefix}${text}\n`);
-    });
-
-  const appArgv = options.openBrowser
-    ? [...prepared.argv]
-    : prepared.argv.includes("--no-open")
-      ? [...prepared.argv]
-      : [...prepared.argv, "--no-open"];
-
-  let resolveReady!: (descriptor: OpenDescriptor) => void;
-  let rejectReady!: (error: Error) => void;
-  let readySettled = false;
-  const ready = new Promise<OpenDescriptor>((resolvePromise, rejectPromise) => {
-    resolveReady = (descriptor) => {
-      if (!readySettled) {
-        readySettled = true;
-        resolvePromise(descriptor);
-      }
-    };
-    rejectReady = (error) => {
-      if (!readySettled) {
-        readySettled = true;
-        rejectPromise(error);
-      }
-    };
-  });
-  // Prevent unhandled rejection if caller only awaits exited or close().
-  ready.catch(() => {});
-
-  let resolveExited!: (exit: ManagedAppExit) => void;
-  const exited = new Promise<ManagedAppExit>((resolvePromise) => {
-    resolveExited = resolvePromise;
-  });
-
-  const runnerDeps = loadAppRunnerDeps();
-  let messageChain: Promise<void> = Promise.resolve();
-  let pendingDescriptor: Promise<void> | undefined;
-
-  const stdoutWriter = createPrefixedLineWriter(stderrOut, prefix);
-  const stderrWriter = createPrefixedLineWriter(stderrOut, prefix);
-  const ipcRequests = new Map<number, AbortController>();
-  const ipcTasks = new Set<Promise<void>>();
-
-  let child: ChildProcess | undefined;
-  let graceTimer: NodeJS.Timeout | undefined;
-  let ipcClosed = false;
-  let fatalError: Error | undefined;
-  let cancellation = 0;
-  let finalizeStarted = false;
-  let childExited = false;
-
-  const formatError = (error: unknown): string =>
-    error instanceof Error ? error.message : String(error);
-
-  const terminateChild = (cancel: boolean, error?: Error) => {
-    if (cancel) {
-      if (!cancellation) cancellation = 130;
-    } else if (error) {
-      fatalError ??= error;
-    }
-    if (error) {
-      for (const req of ipcRequests.values()) req.abort(error);
-    }
-    if (
-      child &&
-      !childExited &&
-      child.exitCode === null &&
-      child.signalCode === null
-    ) {
-      child.kill("SIGTERM");
-      if (!graceTimer) {
-        graceTimer = setTimeout(() => {
-          if (
-            child &&
-            !childExited &&
-            child.exitCode === null &&
-            child.signalCode === null
-          ) {
-            child.kill("SIGKILL");
-          }
-        }, graceMs);
-        graceTimer.unref();
-      }
-    }
-  };
-
-  const reply = (frame: Reply) => {
-    if (child?.connected) {
-      child.send(frame, (error) => {
-        if (error && !ipcClosed) {
-          terminateChild(false, error);
-        }
-      });
-    }
-  };
-
-  const handleMessage = (frame: unknown, deps: AppRunnerDeps) => {
-    if (deps.protocol.isShutdownResponseFrame(frame)) {
-      return;
-    }
-    if (!deps.context.requestFrame(frame)) {
-      terminateChild(false, new HostError("Invalid IPAB context frame."));
-      return;
-    }
-    if (ipcClosed) {
-      reply({
-        version: 1,
-        id: frame.id,
-        error: "Context server is closed.",
-      });
-      return;
-    }
-    if (frame.operation === "cancel") {
-      ipcRequests
-        .get(Number(frame.args))
-        ?.abort(new HostError("Context operation cancelled."));
-      return;
-    }
-    if (ipcRequests.size >= 32 || ipcRequests.has(frame.id)) {
-      terminateChild(
-        false,
-        new HostError("Context request capacity or identity violation."),
-      );
-      return;
-    }
-    const controller = new AbortController();
-    ipcRequests.set(frame.id, controller);
-    const task = client.runs
-      .ipc(prepared.runId, frame.operation, frame.args, {
-        signal: controller.signal,
-      })
-      .then(
-        (result) => {
-          reply({ version: 1, id: frame.id, result });
-        },
-        (error: unknown) => {
-          const errorCode = error instanceof HostError ? error.code : undefined;
-          reply({
-            version: 1,
-            id: frame.id,
-            error: formatError(error),
-            ...(errorCode ? { errorCode } : {}),
-          });
-        },
-      )
-      .finally(() => {
-        ipcRequests.delete(frame.id);
-        ipcTasks.delete(task);
-      });
-    ipcTasks.add(task);
-  };
-
-  const onMessage = (frame: unknown) => {
-    messageChain = messageChain.then(async () => {
-      const deps = await runnerDeps;
-      handleMessage(frame, deps);
-    });
-  };
-
-  const finalize = (
-    code: number | null,
-    signal: NodeJS.Signals | null,
-    spawnError?: Error,
-  ) => {
-    if (finalizeStarted) return;
-    finalizeStarted = true;
-    childExited = true;
-    if (graceTimer) {
-      clearTimeout(graceTimer);
-      graceTimer = undefined;
-    }
-    if (spawnError) {
-      fatalError ??= spawnError;
-    }
-
-    stdoutWriter.flush();
-    stderrWriter.flush();
-
-    ipcClosed = true;
-    child?.off("message", onMessage);
-    const drainError = new HostError(
-      cancellation ? "Open App cancelled." : "Open App finished.",
-      cancellation || 1,
-      cancellation ? "CANCELLED" : "CLOSED",
-      "execution",
-    );
-    for (const req of ipcRequests.values()) {
-      req.abort(drainError);
-    }
-
-    const rejectEarlyIfUnsettled = () => {
-      if (!readySettled) {
-        rejectReady(
-          spawnError ??
-            fatalError ??
-            new HostError(
-              `Open App exited before emitting OpenDescriptor (code=${String(code)}, signal=${String(signal)}).`,
-              code ?? 1,
-              "APP_EXITED_EARLY",
-              "execution",
-            ),
-        );
-      }
-    };
-    if (pendingDescriptor && !readySettled) {
-      void pendingDescriptor.finally(rejectEarlyIfUnsettled);
-    } else {
-      rejectEarlyIfUnsettled();
-    }
-
-    void (async () => {
-      await pendingDescriptor?.catch(() => {});
-      await messageChain.catch(() => {});
-      await Promise.allSettled([...ipcTasks]);
-      let exitCode = code ?? (cancellation || (signal ? 143 : 1));
-      try {
-        const finished = await client.runs.finish(
-          prepared.runId,
-          {
-            code,
-            signal,
-            ...(fatalError ? { fatalError: formatError(fatalError) } : {}),
-            ...(cancellation ? { cancellation } : {}),
-          },
-          { ndjson: true, onDiagnostic: diagnostic },
-        );
-        exitCode = finished.exitCode;
-      } catch (finishError) {
-        stderrOut.write(
-          `${prefix}Failed to finish run ${prepared.runId}: ${formatError(finishError)}\n`,
-        );
-      }
-      resolveExited({
-        code,
-        signal,
-        exitCode,
-        cancelled: cancellation !== 0,
-      });
-    })();
-  };
-
-  try {
-    child = spawnFn(
-      process.execPath,
-      [
-        fileURLToPath(new URL("../dist/child.js", import.meta.url)),
-        prepared.entryPath,
-        ...appArgv,
-      ],
-      {
-        stdio: ["ignore", "pipe", "pipe", "ipc"],
-        serialization: "advanced",
-        shell: false,
-        windowsHide: true,
-      },
-    );
-  } catch (error) {
-    const err = error instanceof Error ? error : new Error(String(error));
-    finalize(null, null, err);
-    return {
-      ready,
-      exited,
-      close: async () => {
-        await exited;
-      },
-    };
-  }
-
-  child.on("message", onMessage);
-
-  // Capture first stdout line (<= 64 KiB) as OpenDescriptor; forward all
-  // subsequent stdout and all stderr to bridge stderr with session prefix.
-  let firstLineDone = false;
-  let firstLineBytes = 0;
-  const firstLineChunks: Buffer[] = [];
-
-  const handleFirstLineFailure = (error: HostError) => {
-    firstLineDone = true;
-    rejectReady(error);
-    terminateChild(false, error);
-  };
-
-  const parseAndResolveDescriptor = (rawLine: string) => {
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(rawLine);
-    } catch (error) {
-      handleFirstLineFailure(
-        new HostError(
-          `Invalid OpenDescriptor from Open App: ${formatError(error)}`,
-          1,
-          "INVALID_OPEN_DESCRIPTOR",
-          "execution",
-        ),
-      );
-      return;
-    }
-    pendingDescriptor = runnerDeps.then(({ bundleOpen }) => {
-      if (readySettled) return;
-      try {
-        const descriptor = bundleOpen.parseOpenDescriptor(parsed);
-        resolveReady(descriptor);
-      } catch (error) {
-        handleFirstLineFailure(
-          new HostError(
-            `Invalid OpenDescriptor from Open App: ${formatError(error)}`,
-            1,
-            "INVALID_OPEN_DESCRIPTOR",
-            "execution",
-          ),
-        );
-      }
-    });
-  };
-
-  child.stdout?.on("data", (rawChunk: Buffer | string) => {
-    const chunk =
-      typeof rawChunk === "string" ? Buffer.from(rawChunk, "utf8") : rawChunk;
-    if (firstLineDone) {
-      stdoutWriter.push(chunk.toString("utf8"));
-      return;
-    }
-
-    const newlineIndex = chunk.indexOf(0x0a);
-    if (newlineIndex === -1) {
-      firstLineBytes += chunk.length;
-      if (firstLineBytes > MAX_OPEN_DESCRIPTOR_LINE_BYTES) {
-        handleFirstLineFailure(
-          new HostError(
-            `Open App descriptor line exceeded ${MAX_OPEN_DESCRIPTOR_LINE_BYTES} byte limit.`,
-            1,
-            "DESCRIPTOR_TOO_LARGE",
-            "execution",
-          ),
-        );
-        return;
-      }
-      firstLineChunks.push(chunk);
-      return;
-    }
-
-    const linePart = chunk.subarray(0, newlineIndex);
-    const totalLineBytes = firstLineBytes + linePart.length;
-    if (totalLineBytes > MAX_OPEN_DESCRIPTOR_LINE_BYTES) {
-      handleFirstLineFailure(
-        new HostError(
-          `Open App descriptor line exceeded ${MAX_OPEN_DESCRIPTOR_LINE_BYTES} byte limit.`,
-          1,
-          "DESCRIPTOR_TOO_LARGE",
-          "execution",
-        ),
-      );
-      return;
-    }
-
-    firstLineChunks.push(linePart);
-    firstLineDone = true;
-    const rawLine = Buffer.concat(firstLineChunks)
-      .toString("utf8")
-      .replace(/\r$/, "");
-    firstLineChunks.length = 0;
-
-    parseAndResolveDescriptor(rawLine);
-
-    const remainder = chunk.subarray(newlineIndex + 1);
-    if (remainder.length > 0) {
-      stdoutWriter.push(remainder.toString("utf8"));
-    }
-  });
-
-  child.stdout?.on("end", () => {
-    if (!firstLineDone && !readySettled) {
-      firstLineDone = true;
-      if (firstLineChunks.length > 0) {
-        const rawLine = Buffer.concat(firstLineChunks)
-          .toString("utf8")
-          .replace(/\r$/, "");
-        firstLineChunks.length = 0;
-        parseAndResolveDescriptor(rawLine);
-        return;
-      }
-    }
-    stdoutWriter.flush();
-  });
-
-  child.stderr?.on("data", (rawChunk: Buffer | string) => {
-    const text =
-      typeof rawChunk === "string" ? rawChunk : rawChunk.toString("utf8");
-    stderrWriter.push(text);
-  });
-
-  child.stderr?.on("end", () => {
-    stderrWriter.flush();
-  });
-
-  child.once("error", (error) => {
-    finalize(null, null, error);
-  });
-
-  child.once("close", (code, signal) => {
-    finalize(code, signal);
-  });
-
-  return {
-    ready,
-    exited,
-    close: async (closeOptions?: ManagedAppCloseOptions) => {
-      const cancel = Boolean(closeOptions?.cancel);
-      const reason =
-        closeOptions?.reason ??
-        (cancel ? "Open App cancelled by host." : "Open App closed by host.");
-      terminateChild(
-        cancel,
-        cancel
-          ? new HostError(reason, 130, "CANCELLED", "execution")
-          : undefined,
-      );
-      await exited;
-    },
-  };
 }
 
 export interface RunDaemonOpenSessionParams {

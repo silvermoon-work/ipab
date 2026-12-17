@@ -9,8 +9,8 @@ import {
   secureNew,
   protectedPaths,
 } from "../src/identity.js";
-import { generateKeyPair } from "@ipab/bundle/pointer/crypto";
-import * as protectedFiles from "@ipab/bundle/pointer/protected-files";
+import { generateKeyPair } from "@ipab/hub-protocol/crypto";
+import * as protectedFiles from "@ipab/hub-protocol/node/protected-files";
 import * as files from "node:fs/promises";
 
 vi.mock("node:fs/promises", async (original) => ({

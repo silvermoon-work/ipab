@@ -1,5 +1,9 @@
 import { encodeSchema, parseData } from "@ipab/bundle";
 import { CID } from "multiformats/cid";
+import {
+  BUILTIN_PROJECT_TEMPLATE_SCHEMA_CID,
+  BUILTIN_PROJECT_TEMPLATE_SCHEMA_URI,
+} from "./builtin-uri.js";
 import { HostError, object } from "./errors.js";
 
 const parameterSchema = {
@@ -58,10 +62,8 @@ export const templateSchema = {
   },
 } as const;
 
-export const templateBuiltinAlias = "builtin://schema/project-template.v1";
-export const templateSchemaCid = CID.parse(
-  "bafyreieosvcalrhqa3brr3zmxuoryztfmqez2y5ugb37kgrsamvq6n6v5u",
-);
+export const templateBuiltinAlias = BUILTIN_PROJECT_TEMPLATE_SCHEMA_URI;
+export const templateSchemaCid = CID.parse(BUILTIN_PROJECT_TEMPLATE_SCHEMA_CID);
 export async function builtinTemplateSchema() {
   const block = await encodeSchema(templateSchema);
   if (!block.cid.equals(templateSchemaCid))

@@ -624,12 +624,15 @@ describe(
       });
       f.calls.length = 0;
       const bundle = await openBundle(f.root, { ...f, shallow: true });
+      expect(bundle.shallow).toBe(true);
       expect(bundle.schemaKey).toBe(f.schemaCid.toString());
-      expect(bundle.files).toEqual([
+      expect(bundle.loadedFiles).toEqual([
         ".bundle-type.yaml",
         ".bundle.yaml",
         "data.json",
       ]);
+      expect("files" in bundle).toBe(false);
+      expect("preview" in bundle).toBe(false);
       expect(f.calls).not.toContain(siblingCid.toString());
       expect(f.calls).not.toContain(otherCid.toString());
       expect(
@@ -918,6 +921,89 @@ describe("closed schema profile and safe parsing", { tags: ["unit"] }, () => {
     expect(changed.schemaCid.equals(original.schemaCid)).toBe(true);
     expect(changed.root.equals(original.root)).toBe(false);
   });
+  it("supports optional version: 0 on .bundle.yaml and .bundle-type.yaml, rejects unknown versions, enforces CIDv1+SHA-256 on openBundle, and never leaks urn:typebox:root", async () => {
+    const baseManifest = manifest();
+    expect(parseBundleManifest(json({ ...baseManifest, version: 0 }))).toEqual({
+      version: 0,
+      title: baseManifest.title,
+      description: "",
+      entry: baseManifest.entry,
+      type: baseManifest.type,
+    });
+    for (const badVersion of [1, -1, 0.5, "0", null, true]) {
+      expect(() =>
+        parseBundleManifest(json({ ...baseManifest, version: badVersion })),
+      ).toThrow(/version/i);
+      expect(() =>
+        parseBundleType(
+          json({ version: badVersion, contentType: "application/json" }),
+        ),
+      ).toThrow();
+    }
+    const implicitType = await encodeSchema({
+      contentType: "application/json",
+      schema: { type: "object" },
+    });
+    const explicitV0Type = await encodeSchema({
+      version: 0,
+      contentType: "application/json",
+      schema: { type: "object" },
+    });
+    expect(explicitV0Type.cid.equals(implicitType.cid)).toBe(true);
+
+    const f = await tree({
+      ".bundle.yaml": json({ ...baseManifest, version: 0 }),
+      ".bundle-type.yaml": json({
+        version: 0,
+        contentType: "application/json",
+        schema: { type: "object", required: ["ok"] },
+      }),
+      "data.json": json({ ok: true }),
+    });
+    const opened = await openBundle(f.root, f);
+    expect(opened.shallow).toBe(false);
+    expect(opened.manifest.version).toBe(0);
+
+    // Reject CIDv0 on openBundle
+    const cidV0 = f.root.toV0();
+    await expect(openBundle(cidV0, f)).rejects.toMatchObject({
+      code: "CONTENT_INVALID",
+    });
+
+    // Reject non-SHA-256 multihash on openBundle
+    const fakeNonSha256 = CID.createV1(0x70, {
+      code: 0x00,
+      size: 3,
+      digest: new Uint8Array([1, 2, 3]),
+      bytes: new Uint8Array([0x00, 0x03, 1, 2, 3]),
+    });
+    await expect(openBundle(fakeNonSha256, f)).rejects.toMatchObject({
+      code: "CONTENT_INVALID",
+    });
+
+    // Verify schema error messages never leak internal "urn:typebox:root"
+    const invalidRefSchema = {
+      type: "object",
+      properties: { a: { $ref: "#/$defs/missing" } },
+    };
+    try {
+      inspectSchema(invalidRefSchema);
+      expect.unreachable();
+    } catch (err) {
+      expect(String(err)).not.toContain("urn:typebox:root");
+    }
+    const defs = inspectSchema({
+      type: "object",
+      required: ["count"],
+      properties: { count: { type: "integer" } },
+    });
+    try {
+      validateSchemaValue(defs, { count: "nope" }, { depth: 32, charge() {} });
+      expect.unreachable();
+    } catch (err) {
+      expect(String(err)).not.toContain("urn:typebox:root");
+    }
+  });
   it("separates instance metadata and paths from formatting-invariant type identity", async () => {
     const type = {
       contentType: "application/json",
@@ -1092,6 +1178,15 @@ describe("closed schema profile and safe parsing", { tags: ["unit"] }, () => {
     "x:y",
     "x?y",
     "x#y",
+    "x*y",
+    'x"y',
+    "x<y",
+    "x>y",
+    "x|y",
+    "x.",
+    "x ",
+    "x./y",
+    "x /y",
     "x\u0000y",
     "x\u007fy",
     "\uD800",

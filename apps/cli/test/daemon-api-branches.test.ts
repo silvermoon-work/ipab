@@ -655,7 +655,7 @@ describe(
         "/v1/swarms/governance/request",
         { swarm: "local", role: "superuser" },
       );
-      expect(badRole.json.code).toBe("LEGACY_SWARM_RETIRED");
+      expect(badRole.json.code).toBe("UNKNOWN_ACTION");
 
       const missingApprove = await reqJson(
         env.baseUrl,
@@ -663,7 +663,7 @@ describe(
         "/v1/swarms/governance/approve",
         {},
       );
-      expect(missingApprove.json.code).toBe("LEGACY_SWARM_RETIRED");
+      expect(missingApprove.json.code).toBe("UNKNOWN_ACTION");
 
       const profileUpdate = await reqJson(
         env.baseUrl,
@@ -820,8 +820,7 @@ describe(
         "DELETE",
         "/v1/host/config/store.rpc",
       );
-      expect(delLegacy.status).toBe(200);
-      expect(delLegacy.json.legacyReset).toBe(true);
+      expect(delLegacy.status).toBe(400);
 
       const delLimit = await reqJson(
         env.baseUrl,
@@ -991,14 +990,14 @@ describe(
       expect(typeof synced.headCid).toBe("string");
 
       const updatedProfile = await backend.profileUpdate({
-        displayName: "MCP User",
-        bio: "Bio line",
+        name: "MCP User",
+        description: "Bio line",
       });
       expect(updatedProfile.updated).toBe(true);
 
       const profile = await backend.profileGet();
       expect(profile.swarmsCount).toBeGreaterThanOrEqual(2);
-      expect(profile.displayName).toBe("MCP User");
+      expect(profile.name).toBe("MCP User");
 
       const allConfig = await backend.configGet({});
       expect((allConfig.items as unknown[]).length).toBeGreaterThan(0);
@@ -1051,21 +1050,21 @@ describe(
       });
       expect(statRel.exists).toBe(true);
 
-      // fsGet metadata only, full file, and truncated file
-      const getMeta = await backend.fsGet({
+      // bundleInspect metadata only, full file, and truncated file
+      const getMeta = await backend.bundleInspect({
         target: "ipab://local/docs/greeting",
       });
       expect(getMeta.cid).toBe(doc.root);
       expect(getMeta.schemaCid).toBe(doc.schema);
 
-      const getFull = await backend.fsGet({
+      const getFull = await backend.bundleInspect({
         target: "ipab://local/docs/greeting",
         filePath: "data.json",
       });
       expect(getFull.truncated).toBe(false);
       expect(getFull.content).toContain("hello world");
 
-      const getTrunc = await backend.fsGet({
+      const getTrunc = await backend.bundleInspect({
         target: doc.root,
         filePath: "data.json",
         maxBytes: 8,
@@ -1073,14 +1072,14 @@ describe(
       expect(getTrunc.truncated).toBe(true);
       expect((getTrunc.content as string).length).toBeLessThanOrEqual(8);
 
-      // fsGet with ipfs://<CID> (metadata + filePath + case-insensitive scheme)
-      const getIpfsMeta = await backend.fsGet({
+      // bundleInspect with ipfs://<CID> (metadata + filePath + case-insensitive scheme)
+      const getIpfsMeta = await backend.bundleInspect({
         target: `ipfs://${doc.root}`,
       });
       expect(getIpfsMeta.cid).toBe(doc.root);
       expect(getIpfsMeta.schemaCid).toBe(doc.schema);
 
-      const getIpfsFile = await backend.fsGet({
+      const getIpfsFile = await backend.bundleInspect({
         target: `IPFS://${doc.root}`,
         filePath: "data.json",
       });
@@ -1094,7 +1093,9 @@ describe(
         "ipfs://not-a-cid",
         `ipfs://${doc.root}/data.json`,
       ]) {
-        await expect(backend.fsGet({ target: badUri })).rejects.toMatchObject({
+        await expect(
+          backend.bundleInspect({ target: badUri }),
+        ).rejects.toMatchObject({
           code: "INVALID_ARGUMENT",
         });
       }
@@ -1107,15 +1108,15 @@ describe(
       });
       expect((searchRes.items as unknown[]).length).toBeGreaterThanOrEqual(1);
 
-      // fsRm with expectCid
+      // fsRm with expectedCid
       const rmRes = await backend.fsRm({
         target: "ipab://local/docs/greeting",
-        expectCid: doc.root,
+        expectedCid: doc.root,
       });
       expect(rmRes.target).toBe("ipab://local/docs/greeting");
 
-      // fsHistory
-      const hist = await backend.fsHistory({
+      // historyList
+      const hist = await backend.historyList({
         limit: 5,
         target: "nonexistent",
         status: "succeeded",
@@ -1123,7 +1124,7 @@ describe(
       expect(hist.runs).toEqual([]);
     });
 
-    it("covers appAssociate, appList, appResolve, templateSet/List/Inspect, and skillSet/List/Get", async () => {
+    it("covers bindingSet/Rm, appList, bindingResolve, templateSet/Rm/List/Inspect, and skillSet/Rm/List/Get", async () => {
       const backend = env.service.createMcpBackend();
       const doc = await content(env.store, { title: "Note" });
       const encodedSchema = await encodeSchema(doc.definition);
@@ -1137,13 +1138,7 @@ describe(
         cid: doc.root,
       });
 
-      // appAssociate validation + set + list + resolve (by schema and by target) + remove + not found
-      await expect(
-        backend.appAssociate({ action: "set", schemaCid: doc.schema }),
-      ).rejects.toMatchObject({ code: "VALIDATION_ERROR" });
-
-      const assoc = await backend.appAssociate({
-        action: "set",
+      const assoc = await backend.bindingSet({
         schemaCid: doc.schema,
         appRef: appCid,
         swarm: "local",
@@ -1155,39 +1150,34 @@ describe(
         (apps.apps as Array<{ cid?: string }>).some((a) => a.cid === appCid),
       ).toBe(true);
 
-      await expect(backend.appResolve({})).rejects.toMatchObject({
+      await expect(backend.bindingResolve({})).rejects.toMatchObject({
         code: "VALIDATION_ERROR",
       });
 
-      const resolvedBySchema = await backend.appResolve({
+      const resolvedBySchema = await backend.bindingResolve({
         schemaCid: doc.schema,
         swarm: "local",
       });
       expect(resolvedBySchema.appCid).toBe(appCid);
 
-      const resolvedByTarget = await backend.appResolve({
+      const resolvedByTarget = await backend.bindingResolve({
         target: "ipab://local/notes/one",
         swarm: "local",
       });
       expect(resolvedByTarget.appCid).toBe(appCid);
 
-      await backend.appAssociate({
-        action: "remove",
+      await backend.bindingRm({
         schemaCid: doc.schema,
         swarm: "local",
       });
       await expect(
-        backend.appResolve({ schemaCid: doc.schema, swarm: "local" }),
+        backend.bindingResolve({ schemaCid: doc.schema, swarm: "local" }),
       ).rejects.toMatchObject({ code: "NOT_FOUND" });
 
-      // templateSet validation + set + list + inspect (by CID & by name) + remove + not found
+      // templateSet + list + inspect (by CID & by name) + templateRm + not found
       const tplCid = await seedTemplate(env.store, "starter");
-      await expect(
-        backend.templateSet({ action: "set", name: "starter" }),
-      ).rejects.toMatchObject({ code: "VALIDATION_ERROR" });
 
       const tplSet = await backend.templateSet({
-        action: "set",
         name: "starter",
         cid: tplCid,
         swarm: "local",
@@ -1209,39 +1199,31 @@ describe(
       });
       expect(tplByName.cid).toBe(tplCid);
 
-      const tplRm = await backend.templateSet({
-        action: "remove",
+      const tplRm = await backend.templateRm({
         name: "starter",
         swarm: "local",
       });
       expect(tplRm.updated).toBe(true);
 
       await expect(
-        backend.templateSet({
-          action: "remove",
+        backend.templateRm({
           name: "nonexistent-tpl",
           swarm: "local",
         }),
       ).rejects.toMatchObject({ code: "NOT_FOUND" });
     });
 
-    it("covers skillSet, skillList, and skillGet branches", async () => {
+    it("covers skillSet, skillRm, skillList, and skillGet branches", async () => {
       const backend = env.service.createMcpBackend();
       const doc = await content(env.store, { title: "SkillTarget" });
       const skillCid = await seedSkill(env.store, "helper-skill");
 
-      await expect(
-        backend.skillSet({ action: "set", name: "helper-skill" }),
-      ).rejects.toMatchObject({ code: "VALIDATION_ERROR" });
-
       await backend.skillSet({
-        action: "set",
         name: "helper-skill",
         cid: skillCid,
         swarm: "local",
       });
       await backend.skillSet({
-        action: "set",
         name: "helper-skill",
         cid: skillCid,
         schemaCid: doc.schema,
@@ -1284,14 +1266,12 @@ describe(
         }),
       ).rejects.toThrow(/not found/i);
 
-      await backend.skillSet({
-        action: "remove",
+      await backend.skillRm({
         name: "helper-skill",
         schemaCid: doc.schema,
         swarm: "local",
       });
-      await backend.skillSet({
-        action: "remove",
+      await backend.skillRm({
         name: "helper-skill",
         swarm: "local",
       });
@@ -1589,13 +1569,13 @@ describe(
       expect(getRun.json.id).toBe(runIdOk);
 
       const backend = env.service.createMcpBackend();
-      const histAll = await backend.fsHistory({ limit: 10 });
+      const histAll = await backend.historyList({ limit: 10 });
       expect(
         (histAll.runs as Array<{ runId?: string }>).some(
           (r) => r.runId === runIdOk,
         ),
       ).toBe(true);
-      const histFiltered = await backend.fsHistory({ target: doc.root });
+      const histFiltered = await backend.historyList({ target: doc.root });
       expect(
         (histFiltered.runs as Array<{ runId?: string }>).some(
           (r) => r.runId === runIdOk,
@@ -1707,10 +1687,10 @@ describe(
         expect(searchRes.swarm).toBe(LOCAL_SWARM_URL);
         expect(Array.isArray(searchRes.items)).toBe(true);
 
-        // fsRm with expectCid
+        // fsRm with expectedCid
         const rmRes = await mcp.fsRm({
           target: "ipab://local/mcp-test/item",
-          expectCid: fileCid,
+          expectedCid: fileCid,
         });
         expect(rmRes.removedCid).toBe(fileCid);
 
@@ -1727,10 +1707,10 @@ describe(
           1,
         );
 
-        // fsHistory with target, status, and limit filters
-        const histAll = await mcp.fsHistory({ limit: 5 });
+        // historyList with target, status, and limit filters
+        const histAll = await mcp.historyList({ limit: 5 });
         expect(Array.isArray(histAll.runs)).toBe(true);
-        const histFiltered = await mcp.fsHistory({
+        const histFiltered = await mcp.historyList({
           limit: 5,
           status: "succeeded",
           target: "nonexistent-cid",
@@ -1915,30 +1895,28 @@ describe(
         const bundleSchema = (
           await mcp.fsStat({ target: `ipfs://${pinnedBundle.root}` })
         ).schemaCid as string;
+        await expect(mcp.bindingResolve({})).rejects.toThrow(
+          /target.*schemaCid/i,
+        );
         await expect(
-          mcp.appAssociate({ action: "set", schemaCid: bundleSchema }),
-        ).rejects.toThrow(/appRef/i);
-        await expect(mcp.appResolve({})).rejects.toThrow(/target.*schemaCid/i);
-        await expect(
-          mcp.appResolve({ schemaCid: bundleSchema }),
+          mcp.bindingResolve({ schemaCid: bundleSchema }),
         ).rejects.toThrow(/No App registered/i);
 
-        await mcp.appAssociate({
-          action: "set",
+        await mcp.bindingSet({
           schemaCid: bundleSchema,
           appRef: appCid,
         });
         const appListRes = await mcp.appList({});
         expect((appListRes.apps as unknown[]).length).toBeGreaterThanOrEqual(1);
-        const resolvedBySchema = await mcp.appResolve({
+        const resolvedBySchema = await mcp.bindingResolve({
           schemaCid: bundleSchema,
         });
         expect(resolvedBySchema.appCid).toBe(appCid);
-        const resolvedByTarget = await mcp.appResolve({
+        const resolvedByTarget = await mcp.bindingResolve({
           target: pinnedBundle.root,
         });
         expect(resolvedByTarget.appCid).toBe(appCid);
-        await mcp.appAssociate({ action: "remove", schemaCid: bundleSchema });
+        await mcp.bindingRm({ schemaCid: bundleSchema });
 
         const tplList = await mcp.templateList({});
         const tplItems = tplList.templates as Array<{
@@ -1953,10 +1931,7 @@ describe(
         const tplByCid = await mcp.templateInspect({ template: firstTpl.cid });
         expect(tplByCid.cid).toBe(firstTpl.cid);
         await expect(
-          mcp.templateSet({ action: "set", name: "missing-cid" }),
-        ).rejects.toThrow(/cid/i);
-        await expect(
-          mcp.templateSet({ action: "remove", name: "no-such-template-xyz" }),
+          mcp.templateRm({ name: "no-such-template-xyz" }),
         ).rejects.toThrow(/was not found/i);
 
         const skillListAll = await mcp.skillList({});
@@ -2085,11 +2060,7 @@ describe(
         );
         expect(prepUnsupported.status).toBe(400);
 
-        // Config swarm.listen=loopback & swarm.pivot=true -> exercises daemon-api L1043 & L1046
-        env.service.state.setConfig("swarm.listen", "loopback");
-        env.service.state.setConfig("swarm.pivot", true);
-        await mcp.appAssociate({
-          action: "set",
+        await mcp.bindingSet({
           schemaCid: bundleSchema,
           appRef: appCid,
         });

@@ -18,7 +18,7 @@ import {
 } from "@modelcontextprotocol/sdk/types.js";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { z } from "zod";
-import { MAX_OPEN_DESCRIPTOR_LINE_BYTES } from "../src/cli-daemon.js";
+
 import { HostError } from "../src/host-error.js";
 import {
   EmbedSessionError,
@@ -104,24 +104,8 @@ function makeSimpleClient(
   };
 }
 
-describe("owned legacy App startup failures", { tags: ["unit"] }, () => {
+describe("owned App startup failures", { tags: ["unit"] }, () => {
   it.each([
-    {
-      name: "invalid descriptor",
-      script:
-        'process.stdout.write("not-json\\n"); setInterval(() => {}, 1000);',
-      message: "Invalid OpenDescriptor",
-    },
-    {
-      name: "oversized unterminated descriptor",
-      script: `process.stdout.write("x".repeat(${String(MAX_OPEN_DESCRIPTOR_LINE_BYTES + 1)})); setInterval(() => {}, 1000);`,
-      message: "descriptor line exceeded",
-    },
-    {
-      name: "oversized complete descriptor",
-      script: `process.stdout.write("x".repeat(${String(MAX_OPEN_DESCRIPTOR_LINE_BYTES + 1)}) + "\\n"); setInterval(() => {}, 1000);`,
-      message: "descriptor line exceeded",
-    },
     {
       name: "invalid IPC frame",
       script: 'process.send("invalid-frame"); setInterval(() => {}, 1000);',
@@ -130,19 +114,19 @@ describe("owned legacy App startup failures", { tags: ["unit"] }, () => {
     {
       name: "duplicate pending request",
       script:
-        'const frame = { version: 1, id: 100, operation: "wait" }; process.send(frame); process.send(frame); setInterval(() => {}, 1000);',
+        'const frame = { version: 1, kind: "rpc.request", id: 100, operation: "wait" }; process.send(frame); process.send(frame); setInterval(() => {}, 1000);',
       message: "capacity or identity violation",
     },
     {
       name: "request capacity exceeded",
       script:
-        'for (let id = 100; id < 133; id++) process.send({ version: 1, id, operation: "wait" }); setInterval(() => {}, 1000);',
+        'for (let id = 100; id < 133; id++) process.send({ version: 1, kind: "rpc.request", id, operation: "wait" }); setInterval(() => {}, 1000);',
       message: "capacity or identity violation",
     },
     {
       name: "early process exit",
       script: "process.exit(7);",
-      message: "App exited before emitting OpenDescriptor",
+      message: "App exited before opening ipab.mcp channel",
     },
     {
       name: "classified IPC error",
@@ -154,9 +138,9 @@ describe("owned legacy App startup failures", { tags: ["unit"] }, () => {
           assert.equal(frame.errorCode, "FIXTURE_REJECTED");
           process.exit(7);
         });
-        process.send({ version: 1, id: 100, operation: "reject" });
+        process.send({ version: 1, kind: "rpc.request", id: 100, operation: "reject" });
       `,
-      message: "App exited before emitting OpenDescriptor",
+      message: "App exited before opening ipab.mcp channel",
     },
   ])(
     "rejects $name and finalizes only its owned run",
@@ -1787,81 +1771,10 @@ describe(
       };
     }
 
-    it("handles IPC requests, errors, cancel, split descriptor stdout, stderr diagnostics, and clean finish", async () => {
-      const dir = await makeTempDir("child-happy");
-      const entry = await writeChildScript(
-        dir,
-        "happy.cjs",
-        `
-        // Send a failing IPC call and a cancel frame before emitting descriptor
-        process.send({ version: 1, id: 100, operation: "fail_op", args: null });
-        process.send({ version: 1, id: 101, operation: "slow_op", args: null });
-        process.send({ version: 1, id: 102, operation: "cancel", args: 101 });
-        process.stderr.write("child diagnostic line\\n");
-        const desc = JSON.stringify({
-          version: 1,
-          appCid: ${JSON.stringify(FAKE_APP_CID)},
-          bundleCid: ${JSON.stringify(FAKE_BUNDLE_CID)},
-          interfaces: { web: { url: "http://127.0.0.1:4321/" } }
-        });
-        const half = Math.floor(desc.length / 2);
-        process.stdout.write(desc.slice(0, half));
-        setTimeout(() => {
-          process.stdout.write(desc.slice(half) + "\\r\\nignored-second-line\\n");
-        }, 10);
-        const keepAlive = setInterval(() => {}, 1000);
-        globalThis.ipab.onShutdownRequest(() => ({
-          accepted: true,
-          finalize: () => clearInterval(keepAlive),
-        }));
-        `,
-      );
-      const diagnostics: string[] = [];
-      let slowAborted = false;
-      const runHost = makeChildRunHost(entry, {
-        argv: ["--no-open"],
-        finishOutputCid: FAKE_BUNDLE_CID,
-        onIpc: (op, _args, signal) => {
-          if (op === "fail_op") return Promise.reject(new Error("ipc failed"));
-          if (op === "slow_op") {
-            return new Promise((_res, rej) => {
-              signal.addEventListener("abort", () => {
-                slowAborted = true;
-                rej(new Error("aborted"));
-              });
-            });
-          }
-          return Promise.resolve("ok");
-        },
-      });
-      const reg = new SessionRegistry({
-        stateDir: dir,
-        graceMs: 300,
-        runHost,
-        resolveTarget: (x) => Promise.resolve(x),
-        onDiagnostic: (t) => diagnostics.push(t),
-      });
-
-      const opened = await reg.openSession({ target: FAKE_BUNDLE_CID });
-      expect(opened.session.status).toBe("active");
-      expect(opened.session.pid).toBeGreaterThan(0);
-      expect(diagnostics.some((d) => d.includes("child diagnostic line"))).toBe(
-        true,
-      );
-      expect(slowAborted).toBe(true);
-
-      const closed = await reg.closeSession({
-        sessionId: opened.session.sessionId,
-      });
-      expect(closed.status).toBe("finished");
-      expect(closed.outputCid).toBe(FAKE_BUNDLE_CID);
-      expect(runHost.finished).toHaveLength(1);
-    });
-
-    it("rejects early exit, invalid JSON descriptor, and oversized descriptor lines", async () => {
+    it("rejects early exit before opening ipab.mcp channel", async () => {
       const dir = await makeTempDir("child-bad-desc");
 
-      // 1. Early exit
+      // Early exit before opening channel
       const earlyEntry = await writeChildScript(
         dir,
         "early.cjs",
@@ -1876,54 +1789,6 @@ describe(
       await expect(
         regEarly.openSession({ target: FAKE_BUNDLE_CID, openBrowser: true }),
       ).rejects.toMatchObject({ code: "APP_EXITED_EARLY" });
-
-      // 2. Invalid JSON on first line
-      const badJsonEntry = await writeChildScript(
-        dir,
-        "bad-json.cjs",
-        `process.stdout.write("not-json\\n");`,
-      );
-      const regBadJson = new SessionRegistry({
-        stateDir: dir,
-        graceMs: 100,
-        runHost: makeChildRunHost(badJsonEntry),
-        resolveTarget: (x) => Promise.resolve(x),
-      });
-      await expect(
-        regBadJson.openSession({ target: FAKE_BUNDLE_CID }),
-      ).rejects.toMatchObject({ code: "INVALID_OPEN_DESCRIPTOR" });
-
-      // 3. Oversized line without newline
-      const bigNoNlEntry = await writeChildScript(
-        dir,
-        "big-no-nl.cjs",
-        `process.stdout.write("x".repeat(${MAX_OPEN_DESCRIPTOR_LINE_BYTES + 16})); setInterval(() => {}, 1000);`,
-      );
-      const regBig1 = new SessionRegistry({
-        stateDir: dir,
-        graceMs: 100,
-        runHost: makeChildRunHost(bigNoNlEntry),
-        resolveTarget: (x) => Promise.resolve(x),
-      });
-      await expect(
-        regBig1.openSession({ target: FAKE_BUNDLE_CID }),
-      ).rejects.toMatchObject({ code: "DESCRIPTOR_TOO_LARGE" });
-
-      // 4. Oversized line with newline
-      const bigWithNlEntry = await writeChildScript(
-        dir,
-        "big-nl.cjs",
-        `process.stdout.write("y".repeat(${MAX_OPEN_DESCRIPTOR_LINE_BYTES + 16}) + "\\n"); setInterval(() => {}, 1000);`,
-      );
-      const regBig2 = new SessionRegistry({
-        stateDir: dir,
-        graceMs: 100,
-        runHost: makeChildRunHost(bigWithNlEntry),
-        resolveTarget: (x) => Promise.resolve(x),
-      });
-      await expect(
-        regBig2.openSession({ target: FAKE_BUNDLE_CID }),
-      ).rejects.toMatchObject({ code: "DESCRIPTOR_TOO_LARGE" });
     });
 
     it("terminates child on invalid IPC frame, duplicate IPC id, and logs finish/cancelRun errors", async () => {
@@ -1958,8 +1823,8 @@ describe(
         dir,
         "dup-id.cjs",
         `
-        process.send({ version: 1, id: 77, operation: "hang", args: null });
-        process.send({ version: 1, id: 77, operation: "hang", args: null });
+        process.send({ version: 1, kind: "rpc.request", id: 77, operation: "hang", args: null });
+        process.send({ version: 1, kind: "rpc.request", id: 77, operation: "hang", args: null });
         setInterval(() => {}, 1000);
         `,
       );
@@ -1982,53 +1847,16 @@ describe(
         regDup.openSession({ target: FAKE_BUNDLE_CID }),
       ).rejects.toThrow(/capacity or identity violation/);
 
-      // 3. Unhandled legacy non-MCP child never silently SIGKILLs on graceful close; explicit killSession kills it
-      const stubbornEntry = await writeChildScript(
-        dir,
-        "stubborn.cjs",
-        `
-        process.on("SIGTERM", () => {});
-        process.stdout.write(JSON.stringify({
-          version: 1,
-          appCid: ${JSON.stringify(FAKE_APP_CID)},
-          bundleCid: ${JSON.stringify(FAKE_BUNDLE_CID)},
-          interfaces: { web: { url: "http://127.0.0.1:4322/" } }
-        }) + "\\n");
-        setInterval(() => {}, 1000);
-        `,
-      );
-      const regStubborn = new SessionRegistry({
-        stateDir: dir,
-        shutdownNegotiationTimeoutMs: 80,
-        graceMs: 60,
-        runHost: makeChildRunHost(stubbornEntry, {
-          failFinish: true,
-          failCancel: true,
-        }),
-        resolveTarget: (x) => Promise.resolve(x),
-        onDiagnostic: (t) => diagnostics.push(t),
-      });
-      const opened = await regStubborn.openSession({ target: FAKE_BUNDLE_CID });
-      const legacyTimedOut = await regStubborn.closeSession({
-        sessionId: opened.session.sessionId,
-      });
-      expect(legacyTimedOut.negotiation.outcome).toBe("timed_out");
-      expect(legacyTimedOut.negotiation.usedLegacyFallback).toBe(true);
-      await regStubborn.killSession(opened.session.sessionId);
-      expect(
-        diagnostics.some((d) => d.includes("Failed to finalize run")),
-      ).toBe(true);
-
-      // 4. Read-only snapshots & reportOpenSessionMetadata validation guards
-      expect(regStubborn.snapshotSession("nonexistent-session")).toBeNull();
-      const allSnaps = regStubborn.snapshotSessions({ includeFinished: true });
-      expect(allSnaps.length).toBeGreaterThanOrEqual(1);
-      const activeOnlySnaps = regStubborn.snapshotSessions({
+      // 3. Read-only snapshots & reportOpenSessionMetadata validation guards
+      expect(regDup.snapshotSession("nonexistent-session")).toBeNull();
+      const allSnaps = regDup.snapshotSessions({ includeFinished: true });
+      expect(Array.isArray(allSnaps)).toBe(true);
+      const activeOnlySnaps = regDup.snapshotSessions({
         includeFinished: false,
       });
       expect(activeOnlySnaps.every((s) => s.status !== "finished")).toBe(true);
       expect(
-        regStubborn.reportOpenSessionMetadata("nonexistent-run", {
+        regDup.reportOpenSessionMetadata("nonexistent-run", {
           sequence: 1,
           revision: 0,
           dirty: false,
@@ -2038,14 +1866,6 @@ describe(
           changedFromInput: false,
         }),
       ).toBe(false);
-
-      // readSessionResource on finished session throws SESSION_NOT_CALLABLE
-      await expect(
-        regStubborn.readSessionResource(
-          opened.session.sessionId,
-          "ui://test/view",
-        ),
-      ).rejects.toMatchObject({ code: "SESSION_NOT_CALLABLE" });
     });
 
     it("covers channel-mode open-v1 lifecycle, channel onClose, openBrowser diagnostic on error, and normal vs crashed exit", async () => {

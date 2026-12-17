@@ -4,7 +4,8 @@ Standalone self-hosted IPAB Swarm Hub server and headless CLI.
 
 For full deployment instructions (HTTPS via Cloudflare Tunnel / Tailscale Serve
 / Caddy / Nginx, Owner key separation, `systemd` service setup, and client
-onboarding), see [Self-Hosted Hub Guide](../../docs/self-hosted-hub.md).
+onboarding), see
+[Self-Hosted Hub Guide](https://github.com/silvermoon-work/ipab/blob/main/docs/self-hosted-hub.md).
 
 ## Usage
 

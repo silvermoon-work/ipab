@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
-import { encodeSchema, type BundleType } from "@ipab/bundle/data";
+import { encodeSchema, type BundleType } from "@ipab/bundle";
 import { IpfsStore } from "@ipab/ipfs-store";
 import { LOCAL_SWARM_URL } from "../src/config.js";
 import { createDaemonBrowserHostHandler } from "../src/daemon-browser-host.js";
@@ -212,8 +212,7 @@ describe(
         const signal = new AbortController().signal;
 
         try {
-          await mcp.appAssociate({
-            action: "set",
+          await mcp.bindingSet({
             schemaCid,
             appRef: openApp,
             swarm: LOCAL_SWARM_URL,
@@ -400,8 +399,7 @@ describe(
         const signal = new AbortController().signal;
 
         try {
-          await mcp.appAssociate({
-            action: "set",
+          await mcp.bindingSet({
             schemaCid,
             appRef: openApp,
             swarm: LOCAL_SWARM_URL,
@@ -436,7 +434,7 @@ describe(
           await mcp.fsSet({
             target: "ipab://local/demo/doc",
             cid: remoteDoc.root,
-            expectCid: baseDoc.root,
+            expectedCid: baseDoc.root,
           });
 
           // Attempt save with stale expectCid -> structured conflict

@@ -795,9 +795,6 @@ describe(
         CREATE TABLE config (key TEXT PRIMARY KEY, value TEXT NOT NULL);
         CREATE TABLE swarms (cid TEXT PRIMARY KEY, alias TEXT UNIQUE);
         CREATE TABLE swarm_headers (account TEXT NOT NULL, swarm TEXT NOT NULL, value TEXT NOT NULL, PRIMARY KEY (account,swarm));
-        CREATE TABLE swarm_projection_checkpoints (account TEXT NOT NULL, swarm TEXT NOT NULL, version INTEGER NOT NULL, state_cid TEXT NOT NULL, binding TEXT NOT NULL, PRIMARY KEY (account,swarm));
-        CREATE TABLE swarm_projection_names (account TEXT NOT NULL, swarm TEXT NOT NULL, version INTEGER NOT NULL, name TEXT NOT NULL, normalized TEXT NOT NULL, target_cid TEXT NOT NULL, PRIMARY KEY (account,swarm,name));
-        CREATE TABLE swarm_projection_registrations (account TEXT NOT NULL, swarm TEXT NOT NULL, version INTEGER NOT NULL, schema_cid TEXT NOT NULL, app_cid TEXT NOT NULL, argv TEXT NOT NULL, PRIMARY KEY (account,swarm,schema_cid));
         CREATE TABLE swarm_search_state (swarm TEXT PRIMARY KEY, head_cid TEXT NOT NULL, indexed_at TEXT NOT NULL);
         CREATE TABLE swarm_search_entries (swarm TEXT NOT NULL, path TEXT NOT NULL, cid TEXT NOT NULL, kind TEXT NOT NULL, title TEXT, description TEXT, schema_cid TEXT, path_lower TEXT NOT NULL, title_lower TEXT, description_lower TEXT, PRIMARY KEY (swarm,path));
         CREATE TABLE runs (id TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -1855,7 +1852,7 @@ describe(
         "--expect-version",
         "1",
       ]);
-      expect(conflict.code).toBe(1);
+      expect(conflict.code).toBe(3);
       expect(conflict.err).toContain("NOTE_VERSION_CONFLICT");
       expect(conflict.err).toContain("版本一致更新");
       expect(conflict.err).toContain("2");
@@ -1879,7 +1876,7 @@ describe(
         "--expect-version",
         "2",
       ]);
-      expect(clearedConflict.code).toBe(1);
+      expect(clearedConflict.code).toBe(3);
       expect(clearedConflict.err).toContain(
         "current version is 3 (current note: (none))",
       );

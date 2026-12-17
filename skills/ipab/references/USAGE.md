@@ -180,10 +180,11 @@ CID 与
 `builtin://<app>`。带 `--swarm work`
 获取裸 CID 时，可从指定远端 Swarm 拉取本机缺失块。
 不指定 `-o` / `--output`
-时创建独立临时目录并在 stdout 输出绝对路径；指定输出目录时须为
-新目录或空目录。JSON 结果的 `cid` 是实际内容，`targetCid`
-是原始目标（指向 Artifact 时
-两者不同，迭代时保留 `targetCid` 作为 `--expect` 基线）。
+时创建独立临时目录，默认文本输出为
+`Exported <kind> (<N> file(s), <size>) to <path>`（缺少统计时直接输出目标路径）；
+指定 `-o` 目录时须为新目录或空目录。脚本解析导出路径应使用 `--json` 的
+`destination` 字段；JSON 结果的 `cid` 是实际内容，`targetCid` 是原始目标
+（指向 Artifact 时两者不同，迭代时保留 `targetCid` 作为 `--expect` 基线）。
 
 `bundle inspect` 接受目录、CAR、CID 或 `ipab://` URI；其返回的
 `schemaCid`（文本输出中的
@@ -232,10 +233,12 @@ ipab fs publish notes/hello ./note --swarm work
 ipab fs publish notes/hello NEXT_CONTENT_CID --expect OLD_TARGET_CID --swarm work
 ```
 
-`fs publish NAME SOURCE` 为有效 Content
+`fs publish NAME SOURCE` 在 `local` 与 Remote
+Hub 上语义完全一致：均为有效 Content
 Bundle（含 App 与 Meta）建立 Artifact 版本；`SOURCE`
 支持已导入的内容 CID、本地 Bundle 目录、`.car` 文件或 `ipab://` URI；
-名称须未占用，迭代须提供准确旧目标 CID（同名或 CAS 冲突退出码
+名称须未占用，迭代须显式提供准确旧目标 CID（`--expect OLD_TARGET_CID`，同名或 CAS 冲突统一返回
+`PATH_CONFLICT` 与退出码
 `3`，冲突后须重新获取
 当前版本处理差异，不直接覆盖）。注意 JSON 字段区分：`ipab fs get --json` 返回
 `{ cid, targetCid }`（`targetCid` 是目标/Artifact CID），而
@@ -320,7 +323,8 @@ ipab session rm <session-id> --delete-output --yes
     `--args-file PATH`）；需要保存可编辑会话的确认产出时，先调用 App 暴露的
     `save` 工具（`ipab session call <session-id> save`）；
   - `session close` 发起协商优雅关闭（不接受
-    `--save`/`--discard`/`--publish`；未确认草稿不会泄漏为最终 `outputCid`）；
+    `--save`/`--discard`，支持可选 `--publish TARGET`
+    将已确认产出发布到目标路径；未确认草稿不会泄漏为最终 `outputCid`）；
   - `session kill` 跨平台强杀卡死进程树（不保存，归因为 `interrupted`）；
   - `session rm` 清理已结束/中断/崩溃记录（同步清理关联便签与历史；普通清理无需
     `--yes`，仅在传入 `--delete-output` 连带卸载输出挂载且处于非 TTY 时需要
@@ -364,17 +368,28 @@ App 可在 Bundle 内声明可选静态发现元数据 `resources/ipab-discovery
 - `summary`：面向人与 Agent 的简明用途摘要（非空字符串，最多 280 字符，或
   `null`）。
 
-对应 MCP 发现与目录工具（可通过 `ipab mcp` 直接调用）：
+对应 MCP 工具（可通过 `ipab mcp` 直接调用，命名与参数与 CLI/Hub 统一）：
 
+- `swarm_list` / `swarm_status` / `swarm_members` / `swarm_meta` / `swarm_sync`
+  / `swarm_join` / `swarm_connect` / `swarm_rm` /
+  `swarm_profile_update`（Profile 参数统一使用 `name` / `description`）；
+- `fs_ls` / `fs_stat` / `fs_cat` / `fs_set` / `fs_rm` / `fs_search` /
+  `bundle_inspect` / `history_list`（乐观锁 CAS 参数统一为
+  `expectedCid`，`bundle_inspect`
+  检查 Bundle 结构与文件并自动解包 Artifact，`history_list` 查询运行历史）；
 - `app_list` /
   `app_inspect`：列出或查看 Swarm 中的 App 元数据、发现提示及支持类型（`registry-only`
   App 可直接传完整 App CID 给 `app_inspect`）；
 - `app_set` / `app_rm`：在 `ipab/apps/<name>` 登记、更新或移除 App（`app_set` 的
-  `appRef` 支持 CID、`ipab://`、`builtin://` 及本地 `.car` / 目录路径）；
-- `binding_list` /
-  `binding_inspect`：列出 Bundle 类型与默认/候选 App 映射（`binding_list` 默认
-  `onlyBound: false` 包含候选类型），或按 `schemaCid` / `target` 展开完整 JSON
-  Schema、候选 App 与 Type Skill 摘要。
+  `appRef` 支持 CID、`ipab://`、`builtin://` 及本地 `.car`
+  / 目录路径，CAS 参数统一为 `expectedCid`）；
+- `binding_list` / `binding_inspect` / `binding_resolve` / `binding_set` /
+  `binding_rm`：列出、详查、解析、设置或移除 Schema → App 默认绑定；
+- `template_list` / `template_inspect` / `template_set` / `template_rm` 与
+  `skill_list` / `skill_get` / `skill_set` / `skill_rm` /
+  `skill_sync`：模板与 Skill 的查询、登记、移除与同步；
+- `profile_get` / `profile_update`（`name` /
+  `description`）、`config_get`、`daemon_status`。
 
 ### 类型绑定（`binding`）
 

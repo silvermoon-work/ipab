@@ -5,7 +5,7 @@ import { CID } from "multiformats/cid";
 import * as rawCodec from "multiformats/codecs/raw";
 import { sha256 } from "multiformats/hashes/sha2";
 import { afterEach, describe, expect, it } from "vitest";
-import { generateKeyPair } from "@ipab/bundle/pointer/crypto";
+import { generateKeyPair } from "@ipab/hub-protocol/crypto";
 import {
   MAX_JOIN_REQUEST_BODY_BYTES,
   decodeDagCborBlock,
@@ -596,7 +596,7 @@ describe(
         });
         expect(staleParentDel.status).toBe(409);
 
-        // Parent-file vs child-dir: place file at `docs/leaf`, then attempt `docs/leaf/sub.txt` -> 400 with zero partial overwrite
+        // Parent-file vs child-dir: place file at `docs/leaf`, then attempt `docs/leaf/sub.txt` -> 409 PATH_CONFLICT with zero partial overwrite
         await server.engine.mutateFs(alice.publicKey, {
           idempotencyKey: "create-leaf",
           ops: [
@@ -633,7 +633,19 @@ describe(
             ],
           },
         });
-        expect(childUnderFile.status).toBe(400);
+        expect(childUnderFile.status).toBe(409);
+        const childUnderFileJson = (await childUnderFile.json()) as {
+          error: { code: string; details: { conflicts: HubPathConflict[] } };
+        };
+        expect(childUnderFileJson.error.code).toBe("PATH_CONFLICT");
+        expect(childUnderFileJson.error.details.conflicts[0]).toEqual({
+          path: "docs/leaf/sub.txt",
+          expectedCid: null,
+          actualCid: v1.cid.toString(),
+          baseCid: null,
+          oursCid: v2.cid.toString(),
+          theirsCid: v1.cid.toString(),
+        });
         expect(server.engine.seq).toBe(seqBeforeLeafErr);
         expect(
           await resolveCurrentPath(server, "docs/unrelated.txt"),
@@ -1140,6 +1152,7 @@ describe(
         },
       });
 
+      let committedTargetCid!: string;
       try {
         await server.engine.mutateMember(owner.publicKey, {
           op: "set",
@@ -1333,6 +1346,7 @@ describe(
         ]);
 
         // Upload validBlk and commit so we can verify persistence across restart
+        committedTargetCid = validBlk.cid.toString();
         await server.engine.putBlocksCar(
           alice.publicKey,
           encodeBlocksToCar([validBlk]),
@@ -1344,7 +1358,7 @@ describe(
               op: "set",
               path: "persisted/a.txt",
               expectedCid: null,
-              targetCid: validBlk.cid.toString(),
+              targetCid: committedTargetCid,
             },
           ],
         });
@@ -1392,8 +1406,34 @@ describe(
         },
       );
       const ready = await readyPromise;
-      // Verify persisted state & idempotency survived restart
+      // Verify persisted state & idempotency survived restart (same payload -> 200; different payload -> 409)
       const replayAfterRestart = await signedFetch({
+        url: ready.url,
+        method: "POST",
+        path: "/v1/fs/mutate",
+        swarmId: init.swarmId,
+        identity: alice,
+        body: {
+          idempotencyKey: "persist-check",
+          ops: [
+            {
+              op: "set",
+              path: "persisted/a.txt",
+              expectedCid: null,
+              targetCid: committedTargetCid,
+            },
+          ],
+        },
+      });
+      expect(replayAfterRestart.status).toBe(200);
+      expect(
+        (await replayAfterRestart.json()) as { seq: number },
+      ).toMatchObject({
+        seq: ready.seq,
+        headCid: ready.headCid,
+      });
+
+      const conflictAfterRestart = await signedFetch({
         url: ready.url,
         method: "POST",
         path: "/v1/fs/mutate",
@@ -1412,13 +1452,11 @@ describe(
           ],
         },
       });
-      expect(replayAfterRestart.status).toBe(200);
+      expect(conflictAfterRestart.status).toBe(409);
       expect(
-        (await replayAfterRestart.json()) as { seq: number },
-      ).toMatchObject({
-        seq: ready.seq,
-        headCid: ready.headCid,
-      });
+        ((await conflictAfterRestart.json()) as { error: { code: string } })
+          .error.code,
+      ).toBe("IDEMPOTENCY_KEY_CONFLICT");
 
       ac.abort();
       expect(await cliServe).toBe(0);

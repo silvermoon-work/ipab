@@ -37,6 +37,14 @@
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"
     },
+    "./crypto": {
+      "types": "./dist/crypto.d.ts",
+      "import": "./dist/crypto.js"
+    },
+    "./node/protected-files": {
+      "types": "./dist/node/protected-files.d.ts",
+      "import": "./dist/node/protected-files.js"
+    },
     "./unixfs": {
       "types": "./dist/unixfs.d.ts",
       "import": "./dist/unixfs.js"

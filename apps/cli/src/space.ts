@@ -9,6 +9,7 @@ import {
   openBundle,
   safePath,
   type ContentBundle,
+  type ShallowContentBundle,
 } from "@ipab/bundle";
 import { stringify as stringifyYaml } from "yaml";
 import { isSwarmRootSchema } from "./swarm-meta.js";
@@ -18,10 +19,6 @@ import { randomUUID } from "node:crypto";
 import { ReadableStream as NodeReadableStream } from "node:stream/web";
 import { appDescription, appSchemaCid } from "./app-definition.js";
 import { readSupportedSchemas } from "./supported-schemas.js";
-import {
-  readCapabilityDeclaration,
-  type AppCapabilityDeclaration,
-} from "./app-capabilities.js";
 export { appSchema, appSchemaCid } from "./app-definition.js";
 import { CHUNK_BYTES, relativePath } from "./space-path.js";
 export {
@@ -73,7 +70,7 @@ export async function validatedBundle(
   store: IpfsStore,
   owner: Ownership,
   signal?: AbortSignal,
-): Promise<ContentBundle> {
+): Promise<ContentBundle | ShallowContentBundle> {
   const cid = CID.parse(root);
   const shallow = await openBundle(cid, {
     ...(signal ? { signal } : {}),
@@ -92,7 +89,6 @@ export interface LoadedApp {
   readonly path: string;
   readonly source: Uint8Array;
   readonly supportedSchemas: ReadonlySet<string>;
-  readonly capabilityDeclaration: AppCapabilityDeclaration;
 }
 
 export async function loadApp(
@@ -103,6 +99,7 @@ export async function loadApp(
 ): Promise<LoadedApp> {
   const bundle = await validatedBundle(root, store, owner, signal);
   if (
+    bundle.shallow ||
     bundle.schemaKey !== appSchemaCid.toString() ||
     bundle.schema.type.contentType !== "application/json"
   )
@@ -151,7 +148,6 @@ export async function loadApp(
   return {
     path,
     supportedSchemas,
-    capabilityDeclaration: await readCapabilityDeclaration(bundle, signal),
     source: await bytes(await bundle.readFile(path), 8 * 1024 * 1024),
   };
 }
@@ -163,8 +159,6 @@ interface CachedValidatedApp {
   readonly path: string;
   readonly source: Uint8Array;
   readonly supportedSchemas: readonly string[];
-  readonly capabilityStatus: AppCapabilityDeclaration["status"];
-  readonly capabilityRequested: readonly string[];
 }
 
 export class ValidatedAppCache {
@@ -189,10 +183,6 @@ export class ValidatedAppCache {
       path: entry.path,
       source: Uint8Array.from(entry.source),
       supportedSchemas: new Set(entry.supportedSchemas),
-      capabilityDeclaration: {
-        status: entry.capabilityStatus,
-        requested: new Set(entry.capabilityRequested),
-      },
     };
   }
 
@@ -208,8 +198,6 @@ export class ValidatedAppCache {
       path: loaded.path,
       source: Uint8Array.from(loaded.source),
       supportedSchemas: [...loaded.supportedSchemas],
-      capabilityStatus: loaded.capabilityDeclaration.status,
-      capabilityRequested: [...loaded.capabilityDeclaration.requested],
     };
     while (
       this.entries.size >= this.maxEntries ||
@@ -249,10 +237,6 @@ export class ValidatedAppCache {
       path: loaded.path,
       source: Uint8Array.from(loaded.source),
       supportedSchemas: new Set(loaded.supportedSchemas),
-      capabilityDeclaration: {
-        status: loaded.capabilityDeclaration.status,
-        requested: new Set(loaded.capabilityDeclaration.requested),
-      },
     };
   }
 }
@@ -318,6 +302,8 @@ export async function deriveBundle(
   }
   const input = CID.parse(inputCid).toV1().toString();
   const original = await validatedBundle(input, store, owner, signal);
+  if (original.shallow)
+    throw new HostError("Cannot derive from a shallow Swarm root bundle.");
   for (const [path] of changes) {
     if (
       pathsConflict(path, ".bundle.yaml") ||

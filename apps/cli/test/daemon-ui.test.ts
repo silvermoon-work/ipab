@@ -242,12 +242,35 @@ describe("daemon read-only status WebUI", { tags: ["unit"] }, () => {
     });
     expect(headRoot.status).toBe(403);
 
+    const unauthApi = await rawRequest({
+      port,
+      path: "/api/status",
+      headers: {
+        host: `localhost:${port}`,
+        origin: `http://localhost:${port}`,
+      },
+    });
+    expect(unauthApi.status).toBe(401);
+    expect(unauthApi.headers["www-authenticate"]).toContain("Bearer");
+    expect(unauthApi.body).not.toContain(stateDir);
+
+    const badTokenApi = await rawRequest({
+      port,
+      path: "/api/status",
+      headers: {
+        host: `localhost:${port}`,
+        authorization: `Bearer ${secretToken}x`,
+      },
+    });
+    expect(badTokenApi.status).toBe(401);
+
     const api = await rawRequest({
       port,
       path: "/api/status",
       headers: {
         host: `localhost:${port}`,
         origin: `http://localhost:${port}`,
+        authorization: `Bearer ${secretToken}`,
       },
     });
     expect(api.status).toBe(200);
@@ -305,7 +328,10 @@ describe("daemon read-only status WebUI", { tags: ["unit"] }, () => {
       port,
       method: "POST",
       path: "/api/status",
-      headers: { host: `127.0.0.1:${port}` },
+      headers: {
+        host: `127.0.0.1:${port}`,
+        authorization: `Bearer ${secretToken}`,
+      },
     });
     expect(postApi.status).toBe(405);
     expect(postApi.headers.allow).toBe("GET, HEAD");

@@ -1,5 +1,6 @@
 import { isMap, isSeq, parseAllDocuments } from "yaml";
 import { ContentBundleError } from "./errors.js";
+import { isSafeRelativePath } from "./safe-path.js";
 import type {
   BundleManifest,
   BundleType,
@@ -35,18 +36,7 @@ export function record(value: unknown): value is Record<string, unknown> {
 }
 
 export function safePath(path: string): string {
-  if (
-    !path ||
-    path.length > 1024 ||
-    path.split("/").some((part) => !part || part === "." || part === "..") ||
-    /[\\:%?#]/u.test(path) ||
-    /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/u.test(
-      path,
-    ) ||
-    [...path].some(
-      (char) => char.charCodeAt(0) < 32 || char.charCodeAt(0) === 127,
-    )
-  )
+  if (!isSafeRelativePath(path, 1024))
     throw new ContentBundleError(
       "PATH_INVALID",
       "Unsafe bundle-relative path.",
@@ -326,12 +316,22 @@ export function parseData(
   }
 }
 
+export const BUNDLE_MANIFEST_VERSION = 0 as const;
+export const BUNDLE_TYPE_VERSION = 0 as const;
+
 export function normalizeBundleManifest(value: unknown): BundleManifest {
   if (
     !record(value) ||
     Object.keys(value).some(
       (key) =>
-        !["title", "description", "entry", "type", "preview"].includes(key),
+        ![
+          "version",
+          "title",
+          "description",
+          "entry",
+          "type",
+          "preview",
+        ].includes(key),
     ) ||
     typeof value.title !== "string" ||
     !value.title.trim() ||
@@ -342,8 +342,16 @@ export function normalizeBundleManifest(value: unknown): BundleManifest {
     (Object.hasOwn(value, "preview") && typeof value.preview !== "string")
   )
     throw new Error(
-      "Expected title, optional description, entry, type and optional preview file paths.",
+      "Expected optional version, title, optional description, entry, type and optional preview file paths.",
     );
+  let version: 0 | undefined;
+  if (Object.hasOwn(value, "version")) {
+    if (value.version !== BUNDLE_MANIFEST_VERSION)
+      throw new Error(
+        `Unsupported bundle manifest version; expected ${String(BUNDLE_MANIFEST_VERSION)}.`,
+      );
+    version = BUNDLE_MANIFEST_VERSION;
+  }
   const entry = safePath(value.entry);
   const type = safePath(value.type);
   let preview: string | undefined;
@@ -374,6 +382,7 @@ export function normalizeBundleManifest(value: unknown): BundleManifest {
   )
     throw new Error("Required file paths conflict.");
   return Object.freeze({
+    ...(version === undefined ? {} : { version }),
     title: value.title,
     description: value.description ?? "",
     entry,
@@ -385,11 +394,19 @@ export function normalizeBundleManifest(value: unknown): BundleManifest {
 export function normalizeBundleType(value: unknown): BundleType {
   if (
     !record(value) ||
-    Object.keys(value).some((key) => !["contentType", "schema"].includes(key))
+    Object.keys(value).some(
+      (key) => !["version", "contentType", "schema"].includes(key),
+    )
   )
     throw new Error(
-      "Expected a pure type definition with contentType and optional schema.",
+      "Expected a pure type definition with optional version, contentType and optional schema.",
     );
+  if (Object.hasOwn(value, "version")) {
+    if (value.version !== BUNDLE_TYPE_VERSION)
+      throw new Error(
+        `Unsupported bundle type version; expected ${String(BUNDLE_TYPE_VERSION)}.`,
+      );
+  }
   const { schema, contentType } = value;
   if (
     (schema !== undefined && typeof schema !== "boolean" && !record(schema)) ||

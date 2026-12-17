@@ -8,7 +8,6 @@ import * as dagCbor from "@ipld/dag-cbor";
 import { CID } from "multiformats/cid";
 import { sha256 } from "multiformats/hashes/sha2";
 import * as bundleExports from "../src/index.js";
-import * as dataExports from "../src/data.js";
 import {
   ALLOWED_SNAPSHOT_MIME_TYPES,
   ALLOWED_THUMBNAIL_MIME_TYPES,
@@ -436,10 +435,7 @@ describe(
       expect(cardB.degradedReason).toBeNull();
 
       // No implicit default preview filename constant exported
-      const allExportNames = [
-        ...Object.keys(bundleExports),
-        ...Object.keys(dataExports),
-      ];
+      const allExportNames = Object.keys(bundleExports);
       expect(allExportNames.some((name) => /DEFAULT_PREVIEW/i.test(name))).toBe(
         false,
       );
@@ -587,8 +583,7 @@ describe(
       expect(() => parseBundlePreview(text("title: Long\n"), 4)).toThrow(
         expect.objectContaining({ code: "LIMIT_EXCEEDED" }),
       );
-      // Data subpath re-exports pure helpers cleanly
-      expect(dataExports.parseBundlePreview(fullYaml).title).toBe(
+      expect(bundleExports.parseBundlePreview(fullYaml).title).toBe(
         "Q2 产品里程碑计划",
       );
     });
@@ -1757,9 +1752,23 @@ describe(
         ...missingBlocks,
         shallow: true,
       });
-      expect(shallowBundle.preview).toBeNull();
+      expect(shallowBundle.shallow).toBe(true);
+      expect("preview" in shallowBundle).toBe(false);
       expect(missingBlocks.calls).not.toContain(thumbCid);
       expect(missingBlocks.calls).not.toContain(previewCid);
+
+      // Preview manifest optional version: 0 support and unknown version rejection
+      expect(
+        parseBundlePreview(text("version: 0\ntitle: Versioned Preview\n")),
+      ).toEqual({
+        version: 0,
+        title: "Versioned Preview",
+      });
+      for (const bad of ["version: 1\n", "version: -1\n", 'version: "0"\n']) {
+        expect(() => parseBundlePreview(text(bad))).toThrow(
+          expect.objectContaining({ code: "MANIFEST_INVALID" }),
+        );
+      }
     });
 
     it("handles abort signals, invalid options, non-directory roots, and readBundleThumbnail edge cases", async () => {

@@ -4,6 +4,7 @@ import type { ContentBundleError } from "./errors.js";
 export type JsonSchema = boolean | { readonly [key: string]: unknown };
 export type ContentType = string;
 export interface BundleManifest {
+  readonly version?: 0;
   readonly title: string;
   readonly description: string;
   readonly entry: string;
@@ -29,6 +30,7 @@ export interface BundlePreviewSnapshot {
   readonly height?: number;
 }
 export interface BundlePreviewMetadata {
+  readonly version?: 0;
   readonly title?: string;
   readonly description?: string;
   readonly layout?: BundleCardLayout;
@@ -97,6 +99,7 @@ export interface BundleSnapshotData {
   readonly bytes: Uint8Array;
 }
 export interface BundleType {
+  readonly version?: 0;
   readonly contentType: ContentType;
   readonly schema?: JsonSchema;
 }
@@ -135,6 +138,12 @@ export interface OpenBundleOptions {
   /** Read only .bundle.yaml, manifest.type and manifest.entry without enumerating sibling files/subtrees. */
   shallow?: boolean;
 }
+export type ShallowOpenBundleOptions = Omit<OpenBundleOptions, "shallow"> & {
+  readonly shallow: true;
+};
+export type FullOpenBundleOptions = Omit<OpenBundleOptions, "shallow"> & {
+  readonly shallow?: false;
+};
 export interface ReadBundleCardPreviewOptions {
   resolveCid(cid: CID, options: { signal?: AbortSignal }): Promise<Uint8Array>;
   signal?: AbortSignal;
@@ -165,8 +174,23 @@ export interface ReadBundleSnapshotOptions {
   signal?: AbortSignal;
   limits?: Partial<BundleLimits>;
 }
+export interface ShallowContentBundle {
+  readonly kind: "content";
+  readonly shallow: true;
+  readonly cid: CID;
+  readonly manifest: BundleManifest;
+  readonly schemaKey: string;
+  readonly schema: SchemaBlock;
+  readonly validation: EntryValidation;
+  readonly loadedFiles: readonly string[];
+  readFile(
+    path: string,
+    options?: { signal?: AbortSignal },
+  ): Promise<ReadableStream<Uint8Array>>;
+}
 export interface ContentBundle {
   readonly kind: "content";
+  readonly shallow: false;
   readonly cid: CID;
   readonly manifest: BundleManifest;
   readonly preview: BundlePreviewMetadata | null;

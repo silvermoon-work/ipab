@@ -1,4 +1,9 @@
-import { randomBytes, randomUUID } from "node:crypto";
+import {
+  createHash,
+  randomBytes,
+  randomUUID,
+  timingSafeEqual,
+} from "node:crypto";
 import {
   mkdir,
   readdir,
@@ -21,8 +26,8 @@ import * as dagCbor from "@ipld/dag-cbor";
 import * as dagPb from "@ipld/dag-pb";
 import { CID } from "multiformats/cid";
 import { bundleLimits } from "@ipab/bundle";
-import { generateKeyPair } from "@ipab/bundle/pointer/crypto";
-import { protectAccountOnly } from "@ipab/bundle/pointer/protected-files";
+import { generateKeyPair } from "@ipab/hub-protocol/crypto";
+import { protectAccountOnly } from "@ipab/hub-protocol/node/protected-files";
 import {
   DEFAULT_SWARM_APP_PATH,
   DEFAULT_SWARM_BINDING_PATH,
@@ -41,6 +46,7 @@ import {
   DEFAULT_REQUEST_TTL_MS,
   DEFAULT_STAGING_TTL_MS,
   MAX_JOIN_REQUEST_BODY_BYTES,
+  NONCE_PRUNE_INTERVAL_MS,
   HubError,
   NonceReplayCache,
   bootstrapAuthScope,
@@ -48,6 +54,7 @@ import {
   decodeDagCborBlock,
   encodeBlocksToCar,
   encodeDagCborBlock,
+  hashFsMutationOps,
   parseHubPermissions,
   signHubAuthority,
   signHubHeadAttestation,
@@ -74,6 +81,8 @@ import {
 import {
   applyUnixfsMutations,
   createJsonBundle,
+  extractBundleReferencedCids,
+  findNonDirectoryAncestor,
   listUnixfsDirectory,
   normalizeSwarmFsPath,
   resolveUnixfsPath,
@@ -88,6 +97,13 @@ const DEFAULT_PROTECTED_ROOT_FILES = new Set([
   "data.json",
 ]);
 
+const MAX_IDEMPOTENCY_PER_MEMBER = 128;
+const MAX_IDEMPOTENCY_GLOBAL = 2048;
+
+interface PersistedIdempotencyEntry extends HubHeadReceipt {
+  requestHash?: string;
+}
+
 interface PersistedHubState {
   v: 1;
   swarmId: string;
@@ -98,7 +114,7 @@ interface PersistedHubState {
   headCid: string;
   maxHistory: number;
   pendingRequests: HubPendingRequest[];
-  idempotency: Record<string, HubHeadReceipt>;
+  idempotency: Record<string, PersistedIdempotencyEntry>;
 }
 
 export interface InitHubOptions {
@@ -126,8 +142,9 @@ export interface HubServerOptions {
   hubDir: string;
   host?: string;
   port?: number;
+  publicHost?: string;
   limits?: Partial<HubLimits>;
-  trustProxy?: boolean;
+  trustProxy?: boolean | "cloudflare";
   allowJoinRequests?: boolean;
   joinCode?: string;
   maxPendingRequests?: number;
@@ -152,6 +169,54 @@ async function atomicWriteJson(path: string, value: unknown): Promise<void> {
   const tmp = `${path}.${randomUUID()}.tmp`;
   await writeFile(tmp, `${JSON.stringify(value, null, 2)}\n`, "utf8");
   await rename(tmp, path);
+}
+
+function constantTimeEqual(a: string, b: string): boolean {
+  const digestA = createHash("sha256").update(a, "utf8").digest();
+  const digestB = createHash("sha256").update(b, "utf8").digest();
+  return timingSafeEqual(digestA, digestB);
+}
+
+function normalizePublicHost(raw: string): string {
+  const trimmed = raw.trim().toLowerCase();
+  if (
+    !trimmed ||
+    trimmed.includes("://") ||
+    trimmed.includes("/") ||
+    trimmed.includes("@") ||
+    /\s/.test(trimmed)
+  ) {
+    throw new HubError(
+      400,
+      "INVALID_REQUEST",
+      `Invalid publicHost "${raw}". Expected host or host:port.`,
+    );
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(`http://${trimmed}`);
+  } catch {
+    throw new HubError(
+      400,
+      "INVALID_REQUEST",
+      `Invalid publicHost "${raw}". Expected host or host:port.`,
+    );
+  }
+  if (
+    parsed.pathname !== "/" ||
+    parsed.username ||
+    parsed.password ||
+    parsed.search ||
+    parsed.hash ||
+    !parsed.hostname
+  ) {
+    throw new HubError(
+      400,
+      "INVALID_REQUEST",
+      `Invalid publicHost "${raw}". Expected host or host:port.`,
+    );
+  }
+  return trimmed;
 }
 
 async function generateEd25519Identity(): Promise<Identity> {
@@ -193,12 +258,10 @@ export async function initHub(options: InitHubOptions): Promise<InitHubResult> {
 
   const store = new IpfsStore({ dataDir: join(options.hubDir, "blocks") });
   try {
-    const configUrl = `https://example.invalid/v1/${swarmId}/${swarmId}`;
     const fsRootStr = await createJsonBundle(
       store,
       swarmRootType,
       parseSwarmRootState({
-        configUrl,
         appPath: DEFAULT_SWARM_APP_PATH,
         bindingPath: DEFAULT_SWARM_BINDING_PATH,
         skillPath: DEFAULT_SWARM_SKILL_PATH,
@@ -288,6 +351,7 @@ class SlidingWindowRateLimiter {
   constructor(
     private readonly maxRequests: number,
     private readonly windowMs: number,
+    private readonly maxKeys = 4096,
   ) {}
 
   consume(
@@ -295,7 +359,19 @@ class SlidingWindowRateLimiter {
     nowMs: number,
   ): { allowed: boolean; retryAfterSeconds: number } {
     const cutoff = nowMs - this.windowMs;
-    const list = (this.hits.get(key) ?? []).filter((t) => t > cutoff);
+    const existing = this.hits.get(key);
+    if (existing === undefined && this.hits.size >= this.maxKeys) {
+      for (const [k, entries] of this.hits) {
+        if (!entries.some((t) => t > cutoff)) this.hits.delete(k);
+      }
+      if (this.hits.size >= this.maxKeys) {
+        return {
+          allowed: false,
+          retryAfterSeconds: Math.max(1, Math.ceil(this.windowMs / 1000)),
+        };
+      }
+    }
+    const list = (existing ?? []).filter((t) => t > cutoff);
     if (list.length >= this.maxRequests) {
       const oldest = list[0]!;
       const retryAfterSeconds = Math.max(
@@ -307,11 +383,6 @@ class SlidingWindowRateLimiter {
     }
     list.push(nowMs);
     this.hits.set(key, list);
-    if (this.hits.size > 4096) {
-      for (const [k, entries] of this.hits) {
-        if (!entries.some((t) => t > cutoff)) this.hits.delete(k);
-      }
-    }
     return { allowed: true, retryAfterSeconds: 0 };
   }
 }
@@ -322,9 +393,17 @@ export class HubEngine {
   private state: PersistedHubState;
   private readonly hubIdentity: Identity;
   private readonly statePath: string;
+  private readonly stagingPath: string;
   private readonly nonceCache = new NonceReplayCache();
+  private readonly joinNonceCache = new NonceReplayCache(
+    4096,
+    NONCE_PRUNE_INTERVAL_MS,
+    64,
+  );
   private readonly rateLimiter: SlidingWindowRateLimiter;
-  private readonly trustProxy: boolean;
+  private readonly trustProxy: boolean | "cloudflare";
+  private readonly publicHost: string | undefined;
+  private boundBootstrapHosts: ReadonlySet<string> | undefined;
   private readonly allowJoinRequests: boolean;
   private readonly joinCode: string | undefined;
   private readonly maxPendingRequests: number;
@@ -346,8 +425,13 @@ export class HubEngine {
     this.hubIdentity = options.hubIdentityOverride ?? hubIdentity;
     this.store = store;
     this.statePath = join(hubDir, "hub-state.json");
+    this.stagingPath = join(hubDir, "hub-staging.json");
     this.limits = { ...DEFAULT_HUB_LIMITS, ...(options.limits ?? {}) };
     this.trustProxy = options.trustProxy ?? false;
+    this.publicHost =
+      options.publicHost !== undefined
+        ? normalizePublicHost(options.publicHost)
+        : undefined;
     this.allowJoinRequests = options.allowJoinRequests ?? true;
     this.joinCode = options.joinCode;
     this.maxPendingRequests =
@@ -374,7 +458,15 @@ export class HubEngine {
     );
     const hubIdentity = JSON.parse(identityText) as Identity;
     const store = new IpfsStore({ dataDir: join(options.hubDir, "blocks") });
-    return new HubEngine(options.hubDir, state, hubIdentity, store, options);
+    const engine = new HubEngine(
+      options.hubDir,
+      state,
+      hubIdentity,
+      store,
+      options,
+    );
+    await engine.loadStaging();
+    return engine;
   }
 
   get swarmId(): string {
@@ -397,6 +489,37 @@ export class HubEngine {
     return this.nonceCache.size;
   }
 
+  get joinNonceCacheSize(): number {
+    return this.joinNonceCache.size;
+  }
+
+  setBoundListenAddress(host: string, port: number): void {
+    if (this.publicHost !== undefined || this.trustProxy) {
+      return;
+    }
+    const normalized = host.trim().toLowerCase();
+    if (normalized === "0.0.0.0" || normalized === "::" || normalized === "") {
+      return;
+    }
+    const allowed = new Set<string>();
+    if (normalized === "127.0.0.1") {
+      allowed.add(`127.0.0.1:${port}`);
+      allowed.add(`localhost:${port}`);
+    } else if (normalized === "localhost") {
+      allowed.add(`localhost:${port}`);
+      allowed.add(`127.0.0.1:${port}`);
+      allowed.add(`[::1]:${port}`);
+    } else if (normalized === "::1" || normalized === "[::1]") {
+      allowed.add(`[::1]:${port}`);
+      allowed.add(`localhost:${port}`);
+    } else if (normalized.includes(":") && !normalized.startsWith("[")) {
+      allowed.add(`[${normalized}]:${port}`);
+    } else {
+      allowed.add(`${normalized}:${port}`);
+    }
+    this.boundBootstrapHosts = allowed;
+  }
+
   async close(): Promise<void> {
     await this.writeChain.catch(() => {});
     await this.store.close();
@@ -413,9 +536,23 @@ export class HubEngine {
     }
   }
 
-  private recordNonce(publicKey: string, nonce: string): void {
-    if (!this.nonceCache.checkAndRecord(publicKey, nonce, this.now())) {
+  private recordNonce(
+    publicKey: string,
+    nonce: string,
+    cache: NonceReplayCache = this.nonceCache,
+  ): void {
+    const outcome = cache.checkAndRecordDetailed(publicKey, nonce, this.now());
+    if (outcome === "replayed") {
       throw new HubError(401, "UNAUTHORIZED", "Replayed request nonce.");
+    }
+    if (outcome === "capacity_exceeded") {
+      throw new HubError(
+        429,
+        "RATE_LIMITED",
+        "Too many requests in the replay window. Retry later.",
+        undefined,
+        1,
+      );
     }
   }
 
@@ -436,6 +573,91 @@ export class HubEngine {
 
   private async saveState(): Promise<void> {
     await atomicWriteJson(this.statePath, this.state);
+  }
+
+  private async loadStaging(): Promise<void> {
+    let raw: string;
+    try {
+      raw = await readFile(this.stagingPath, "utf8");
+    } catch (cause) {
+      if (
+        typeof cause === "object" &&
+        cause !== null &&
+        "code" in cause &&
+        (cause as { code?: unknown }).code === "ENOENT"
+      ) {
+        return;
+      }
+      throw cause;
+    }
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return;
+    for (const [cidKey, uploadedAt] of Object.entries(
+      parsed as Record<string, unknown>,
+    )) {
+      if (typeof uploadedAt === "number" && Number.isFinite(uploadedAt)) {
+        this.stagedBlocks.set(cidKey, uploadedAt);
+      }
+    }
+  }
+
+  private async saveStaging(): Promise<void> {
+    await atomicWriteJson(
+      this.stagingPath,
+      Object.fromEntries(this.stagedBlocks.entries()),
+    );
+  }
+
+  private recordIdempotencyEntry(
+    callerPublicKey: string,
+    scopedKey: string,
+    receipt: HubHeadReceipt,
+    requestHash: string,
+  ): void {
+    this.state.idempotency[scopedKey] = {
+      seq: receipt.seq,
+      headCid: receipt.headCid,
+      requestHash,
+    };
+    const memberPrefix = `${callerPublicKey}:`;
+    const memberKeys = Object.keys(this.state.idempotency).filter((key) =>
+      key.startsWith(memberPrefix),
+    );
+    if (memberKeys.length > MAX_IDEMPOTENCY_PER_MEMBER) {
+      for (const old of memberKeys.slice(
+        0,
+        memberKeys.length - MAX_IDEMPOTENCY_PER_MEMBER,
+      )) {
+        delete this.state.idempotency[old];
+      }
+    }
+    const allKeys = Object.keys(this.state.idempotency);
+    if (allKeys.length > MAX_IDEMPOTENCY_GLOBAL) {
+      const byMember = new Map<string, string[]>();
+      for (const key of allKeys) {
+        const sep = key.indexOf(":");
+        const member = sep === -1 ? key : key.slice(0, sep);
+        let list = byMember.get(member);
+        if (!list) {
+          list = [];
+          byMember.set(member, list);
+        }
+        list.push(key);
+      }
+      let excess = allKeys.length - MAX_IDEMPOTENCY_GLOBAL;
+      while (excess > 0) {
+        let largestList: string[] | undefined;
+        for (const list of byMember.values()) {
+          if (!largestList || list.length > largestList.length) {
+            largestList = list;
+          }
+        }
+        if (!largestList || largestList.length === 0) break;
+        const oldest = largestList.shift()!;
+        delete this.state.idempotency[oldest];
+        excess -= 1;
+      }
+    }
   }
 
   private async loadHeadAndSnapshot(): Promise<{
@@ -475,12 +697,15 @@ export class HubEngine {
     });
   }
 
-  private async advanceSnapshot(patch: {
-    fsRootCid?: CID;
-    authorityCid?: CID;
-    membershipCid?: CID;
-    profilesCid?: CID;
-  }): Promise<HubHeadReceipt> {
+  private async advanceSnapshot(
+    patch: {
+      fsRootCid?: CID;
+      authorityCid?: CID;
+      membershipCid?: CID;
+      profilesCid?: CID;
+    },
+    onBeforeSave?: (receipt: HubHeadReceipt) => void,
+  ): Promise<HubHeadReceipt> {
     const { head, snapshot } = await this.loadHeadAndSnapshot();
     const nextSeq = this.state.seq + 1;
     const nowIso = new Date(this.now()).toISOString();
@@ -510,10 +735,25 @@ export class HubEngine {
       this.store.put(headBlock.cid, headBlock.bytes),
     ]);
 
-    this.state.seq = nextSeq;
-    this.state.headCid = headBlock.cid.toString();
-    await this.saveState();
-    return { seq: this.state.seq, headCid: this.state.headCid };
+    const prevSeq = this.state.seq;
+    const prevHeadCid = this.state.headCid;
+    const prevIdempotency = { ...this.state.idempotency };
+    const receipt: HubHeadReceipt = {
+      seq: nextSeq,
+      headCid: headBlock.cid.toString(),
+    };
+    try {
+      this.state.seq = receipt.seq;
+      this.state.headCid = receipt.headCid;
+      onBeforeSave?.(receipt);
+      await this.saveState();
+      return receipt;
+    } catch (error) {
+      this.state.seq = prevSeq;
+      this.state.headCid = prevHeadCid;
+      this.state.idempotency = prevIdempotency;
+      throw error;
+    }
   }
 
   private async hasLocalBlock(cid: CID): Promise<boolean> {
@@ -642,7 +882,6 @@ export class HubEngine {
         rate.retryAfterSeconds,
       );
     }
-    onRateLimitPassed?.();
     if (!body || typeof body !== "object" || Array.isArray(body)) {
       throw new HubError(400, "INVALID_REQUEST", "Expected JSON object body.");
     }
@@ -671,7 +910,7 @@ export class HubEngine {
     if (this.joinCode !== undefined) {
       if (
         typeof input.joinCode !== "string" ||
-        input.joinCode !== this.joinCode
+        !constantTimeEqual(input.joinCode, this.joinCode)
       ) {
         throw new HubError(
           403,
@@ -680,6 +919,7 @@ export class HubEngine {
         );
       }
     }
+    onRateLimitPassed?.();
 
     return this.withWriteLock(async () => {
       const { membership } = await this.loadHeadAndSnapshot();
@@ -1026,47 +1266,57 @@ export class HubEngine {
       );
     }
     const blocks = await decodeBlocksFromCar(carBytes, this.limits);
-    const nowMs = this.now();
-    let stored = 0;
-    let alreadyPresent = 0;
-    const toStore: Array<{ key: string; cid: CID; bytes: Uint8Array }> = [];
-    const seen = new Set<string>();
-    for (const block of blocks) {
-      const key = block.cid.toV1().toString();
-      if (seen.has(key) || (await this.hasLocalBlock(block.cid))) {
-        alreadyPresent += 1;
-        if (this.stagedBlocks.has(key)) {
+    return this.withWriteLock(async () => {
+      await this.requireMember(callerPublicKey, "write");
+      const nowMs = this.now();
+      let stored = 0;
+      let alreadyPresent = 0;
+      const toStore: Array<{ key: string; cid: CID; bytes: Uint8Array }> = [];
+      const seen = new Set<string>();
+      const batchKeys: string[] = [];
+      for (const block of blocks) {
+        const key = block.cid.toV1().toString();
+        batchKeys.push(key);
+        if (seen.has(key) || (await this.hasLocalBlock(block.cid))) {
+          alreadyPresent += 1;
+        } else {
+          seen.add(key);
+          toStore.push({ key, cid: block.cid, bytes: block.bytes });
+        }
+      }
+      // Register ALL blocks (including already-present renewals) in staging
+      // and persist before writing any block to disk so concurrent or post-restart
+      // GC can never delete freshly uploaded blocks.
+      if (batchKeys.length > 0) {
+        for (const key of batchKeys) {
           this.stagedBlocks.set(key, nowMs);
         }
-      } else {
-        seen.add(key);
-        toStore.push({ key, cid: block.cid, bytes: block.bytes });
+        await this.saveStaging();
       }
-    }
-    if (toStore.length > 0) {
-      const failures: unknown[] = [];
-      let index = 0;
-      const workerCount = Math.min(16, toStore.length);
-      await Promise.all(
-        Array.from({ length: workerCount }, async () => {
-          while (failures.length === 0) {
-            const current = index++;
-            if (current >= toStore.length) return;
-            const item = toStore[current]!;
-            try {
-              await this.store.put(item.cid, item.bytes);
-              this.stagedBlocks.set(item.key, nowMs);
-              stored += 1;
-            } catch (error) {
-              failures.push(error);
-              return;
+      if (toStore.length > 0) {
+        const failures: unknown[] = [];
+        let index = 0;
+        const workerCount = Math.min(16, toStore.length);
+        await Promise.all(
+          Array.from({ length: workerCount }, async () => {
+            while (failures.length === 0) {
+              const current = index++;
+              if (current >= toStore.length) return;
+              const item = toStore[current]!;
+              try {
+                await this.store.put(item.cid, item.bytes);
+                stored += 1;
+              } catch (error) {
+                failures.push(error);
+                return;
+              }
             }
-          }
-        }),
-      );
-      if (failures.length > 0) throw failures[0];
-    }
-    return { stored, alreadyPresent };
+          }),
+        );
+        if (failures.length > 0) throw failures[0];
+      }
+      return { stored, alreadyPresent };
+    });
   }
 
   private async verifyBlockClosurePresent(
@@ -1075,12 +1325,20 @@ export class HubEngine {
     missing: Set<string>,
     visited: Set<string>,
     depth = 0,
+    refHops = 0,
   ): Promise<void> {
     if (depth > bundleLimits.depth) {
       throw new HubError(
         400,
         "INVALID_REQUEST",
         `DAG depth exceeds limit (${bundleLimits.depth}).`,
+      );
+    }
+    if (refHops > 256) {
+      throw new HubError(
+        400,
+        "INVALID_REQUEST",
+        "Bundle CID reference chain depth exceeds limit (256).",
       );
     }
     const cid = rootCid.toV1();
@@ -1110,6 +1368,22 @@ export class HubEngine {
           missing,
           visited,
           depth + 1,
+          refHops,
+        );
+      }
+      const referencedCids = await extractBundleReferencedCids(
+        reader,
+        cid,
+        node,
+      );
+      for (const refCid of referencedCids) {
+        await this.verifyBlockClosurePresent(
+          reader,
+          refCid,
+          missing,
+          visited,
+          0,
+          refHops + 1,
         );
       }
     } else if (cid.code === dagCbor.code) {
@@ -1139,6 +1413,7 @@ export class HubEngine {
             missing,
             visited,
             depth + 1,
+            refHops,
           );
         } else if (Array.isArray(val)) {
           for (const item of val) await scan(item, subDepth + 1);
@@ -1280,12 +1555,28 @@ export class HubEngine {
       }
     }
 
+    const requestHash = hashFsMutationOps(parsedOps.map(({ op }) => op));
+
     return this.withWriteLock(async () => {
       await this.requireMember(callerPublicKey, "write");
       const scopedKey = `${callerPublicKey}:${idempotencyKey}`;
       const existingReceipt = this.state.idempotency[scopedKey];
       if (existingReceipt) {
-        return existingReceipt;
+        if (
+          existingReceipt.requestHash !== undefined &&
+          existingReceipt.requestHash !== requestHash
+        ) {
+          throw new HubError(
+            409,
+            "IDEMPOTENCY_KEY_CONFLICT",
+            "Idempotency key was already used with a different mutation payload.",
+            { idempotencyKey },
+          );
+        }
+        return {
+          seq: existingReceipt.seq,
+          headCid: existingReceipt.headCid,
+        };
       }
 
       return this.withReadStore(async (reader) => {
@@ -1314,10 +1605,29 @@ export class HubEngine {
         const { snapshot } = await this.loadHeadAndSnapshot();
         const currentFsRoot = snapshot.fsRootCid.toV1();
 
-        // Check per-path expectedCid optimistic locks atomically.
+        // Check per-path expectedCid optimistic locks and Dir-vs-File ancestor conflicts atomically.
         const conflicts: HubPathConflict[] = [];
         const missingDeletes: string[] = [];
         for (const { op, normalizedPath } of parsedOps) {
+          if (op.op === "set") {
+            const blockingAncestor = await findNonDirectoryAncestor(
+              reader,
+              currentFsRoot,
+              normalizedPath,
+            );
+            if (blockingAncestor) {
+              const ancestorCid = blockingAncestor.cid.toV1().toString();
+              conflicts.push({
+                path: normalizedPath,
+                expectedCid: op.expectedCid,
+                actualCid: ancestorCid,
+                baseCid: op.expectedCid,
+                oursCid: op.targetCid,
+                theirsCid: ancestorCid,
+              });
+              continue;
+            }
+          }
           const actual = await resolveUnixfsPath(
             reader,
             currentFsRoot,
@@ -1367,20 +1677,46 @@ export class HubEngine {
           currentFsRoot,
           unixfsOps,
         );
-        const receipt = await this.advanceSnapshot({
-          fsRootCid: applied.newRootCid.toV1(),
-        });
-        for (const committedCid of visited) {
-          this.stagedBlocks.delete(committedCid);
+        let receipt: HubHeadReceipt;
+        if (!applied.changed) {
+          receipt = { seq: this.state.seq, headCid: this.state.headCid };
+          const prevIdempotency = { ...this.state.idempotency };
+          try {
+            this.recordIdempotencyEntry(
+              callerPublicKey,
+              scopedKey,
+              receipt,
+              requestHash,
+            );
+            await this.saveState();
+          } catch (error) {
+            this.state.idempotency = prevIdempotency;
+            throw error;
+          }
+        } else {
+          receipt = await this.advanceSnapshot(
+            {
+              fsRootCid: applied.newRootCid.toV1(),
+            },
+            (nextReceipt) => {
+              this.recordIdempotencyEntry(
+                callerPublicKey,
+                scopedKey,
+                nextReceipt,
+                requestHash,
+              );
+            },
+          );
         }
-        this.state.idempotency[scopedKey] = receipt;
-        const keys = Object.keys(this.state.idempotency);
-        if (keys.length > 512) {
-          for (const old of keys.slice(0, keys.length - 512)) {
-            delete this.state.idempotency[old];
+        let stagingChanged = false;
+        for (const committedCid of visited) {
+          if (this.stagedBlocks.delete(committedCid)) {
+            stagingChanged = true;
           }
         }
-        await this.saveState();
+        if (stagingChanged) {
+          await this.saveStaging();
+        }
         return receipt;
       });
     });
@@ -1390,10 +1726,15 @@ export class HubEngine {
   async gc(): Promise<{ removedBlocks: number; reclaimedBytes: number }> {
     return this.withWriteLock(async () => {
       const nowMs = this.now();
+      let stagingPruned = false;
       for (const [cidKey, uploadedAt] of this.stagedBlocks) {
         if (nowMs - uploadedAt >= this.stagingTtlMs) {
           this.stagedBlocks.delete(cidKey);
+          stagingPruned = true;
         }
+      }
+      if (stagingPruned) {
+        await this.saveStaging();
       }
       const reachable = new Set<string>();
       const missing = new Set<string>();
@@ -1405,6 +1746,14 @@ export class HubEngine {
           reachable,
         );
       });
+      if (missing.size > 0) {
+        throw new HubError(
+          500,
+          "INCOMPLETE_CLOSURE",
+          `Aborting GC: ${missing.size} reachable block(s) are missing from Hub storage.`,
+          { missingCids: [...missing] },
+        );
+      }
       const blocksDir = join(this.hubDir, "blocks", "blocks");
       let entries: string[];
       try {
@@ -1480,9 +1829,11 @@ export class HubEngine {
   }
 
   private extractClientIp(req: IncomingMessage): string {
-    if (this.trustProxy) {
+    if (this.trustProxy === "cloudflare") {
       const cfIp = req.headers["cf-connecting-ip"];
       if (typeof cfIp === "string" && cfIp.trim()) return cfIp.trim();
+    }
+    if (this.trustProxy === true || this.trustProxy === "cloudflare") {
       const xff = req.headers["x-forwarded-for"];
       if (typeof xff === "string" && xff.trim()) {
         const parts = xff
@@ -1522,10 +1873,26 @@ export class HubEngine {
         typeof req.headers.host === "string" && req.headers.host.trim()
           ? req.headers.host.trim()
           : undefined;
-      const bootstrapScope =
-        (isJoinCreate || isInfoGet) && hostHeader
-          ? bootstrapAuthScope(this.state.owner, hostHeader)
-          : undefined;
+      let bootstrapScope: string | undefined;
+      if (isJoinCreate || isInfoGet) {
+        if (this.publicHost !== undefined) {
+          bootstrapScope = bootstrapAuthScope(
+            this.state.owner,
+            this.publicHost,
+          );
+        } else if (hostHeader) {
+          const normalizedHost = hostHeader.toLowerCase();
+          if (
+            !this.boundBootstrapHosts ||
+            this.boundBootstrapHosts.has(normalizedHost)
+          ) {
+            bootstrapScope = bootstrapAuthScope(
+              this.state.owner,
+              normalizedHost,
+            );
+          }
+        }
+      }
 
       const auth = await verifyHubHttpRequestSignature({
         authorizationHeader:
@@ -1578,7 +1945,7 @@ export class HubEngine {
           this.extractClientIp(req),
           parseJsonBody(),
           () => {
-            this.recordNonce(auth.publicKey, auth.nonce);
+            this.recordNonce(auth.publicKey, auth.nonce, this.joinNonceCache);
           },
         );
         sendJson(res, 202, result);
@@ -1748,6 +2115,7 @@ export async function startHubServer(
   });
   const addr = server.address() as AddressInfo;
   const actualPort = addr.port;
+  engine.setBoundListenAddress(host, actualPort);
   const url = `http://${host}:${actualPort}`;
   return {
     url,

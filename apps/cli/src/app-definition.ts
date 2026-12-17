@@ -1,13 +1,15 @@
 import { CID } from "multiformats/cid";
 import { encodeSchema } from "@ipab/bundle";
-import { isBuiltinReference, parseBuiltinUri } from "./builtin-uri.js";
-import { HostError, object } from "./errors.js";
 import {
-  templateBuiltinAlias,
-  templateSchemaCid,
-} from "./template-definition.js";
+  BUILTIN_NODE_APP_SCHEMA_CID,
+  BUILTIN_NODE_APP_SCHEMA_URI,
+  BUILTIN_SCHEMA_CIDS,
+  isBuiltinReference,
+  parseBuiltinUri,
+} from "./builtin-uri.js";
+import { HostError, object } from "./errors.js";
 
-export const appBuiltinAlias = "builtin://schema/node-app.v1";
+export const appBuiltinAlias = BUILTIN_NODE_APP_SCHEMA_URI;
 export const appSchema = {
   contentType: "application/json",
   schema: {
@@ -51,13 +53,8 @@ export const appSchema = {
 } as const;
 
 // This is the canonical full definition, not a separate identity for the alias.
-export const appSchemaCid = CID.parse(
-  "bafyreifualoac4ddlzl63jlfstz4xsq75cai5t6ywu3j3khhyukoccmybm",
-);
-export const builtinTypes: ReadonlyMap<string, string> = new Map([
-  [appBuiltinAlias, appSchemaCid.toString()],
-  [templateBuiltinAlias, templateSchemaCid.toString()],
-]);
+export const appSchemaCid = CID.parse(BUILTIN_NODE_APP_SCHEMA_CID);
+export const builtinTypes: ReadonlyMap<string, string> = BUILTIN_SCHEMA_CIDS;
 export async function builtinAppSchema() {
   const block = await encodeSchema(appSchema);
   if (!block.cid.equals(appSchemaCid))

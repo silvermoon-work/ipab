@@ -232,4 +232,79 @@ describe("swarmDaemon lifecycle on local Swarm", { tags: ["unit"] }, () => {
       }
     },
   );
+
+  it("retries startup lock when a second swarmDaemon starts while the first is shutting down", async () => {
+    const c1 = new AbortController();
+    const c2 = new AbortController();
+    let d1Ready!: () => void;
+    const d1ReadyPromise = new Promise<void>((resolve) => {
+      d1Ready = resolve;
+    });
+    let d2Ready!: () => void;
+    const d2ReadyPromise = new Promise<void>((resolve) => {
+      d2Ready = resolve;
+    });
+
+    const run1 = swarmDaemon(
+      {
+        ...wf.context,
+        storeConfig: wf.context.store.configuration,
+        syncInterval: 0,
+        daemonReady: async (status, onListen, extra) => {
+          const close = await serveDaemon(wf.stateDir, {
+            port: 0,
+            env: wf.context.env,
+            ...(status ? { status } : {}),
+            ...(onListen ? { onListen } : {}),
+            ...(extra ?? {}),
+          });
+          d1Ready();
+          return close;
+        },
+      },
+      c1.signal,
+    );
+
+    const run1Result = run1.then(
+      () => "resolved" as const,
+      () => "aborted" as const,
+    );
+
+    await d1ReadyPromise;
+    // Start a competing daemon while the first daemon is being aborted/shutting down.
+    let d2Started = false;
+    const run2 = swarmDaemon(
+      {
+        ...wf.context,
+        storeConfig: wf.context.store.configuration,
+        syncInterval: 0,
+        daemonReady: async (status, onListen, extra) => {
+          const close = await serveDaemon(wf.stateDir, {
+            port: 0,
+            env: wf.context.env,
+            ...(status ? { status } : {}),
+            ...(onListen ? { onListen } : {}),
+            ...(extra ?? {}),
+          });
+          d2Started = true;
+          d2Ready();
+          return close;
+        },
+      },
+      c2.signal,
+    );
+    const run2Result = run2.then(
+      () => "resolved" as const,
+      () => "aborted" as const,
+    );
+
+    setTimeout(() => {
+      c1.abort();
+    }, 150);
+
+    await d2ReadyPromise;
+    expect(d2Started).toBe(true);
+    c2.abort();
+    await Promise.all([run1Result, run2Result]);
+  });
 });

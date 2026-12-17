@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { IpfsStore } from "@ipab/ipfs-store";
 import { CID } from "multiformats/cid";
 import {
@@ -222,5 +223,34 @@ describe("template command syntax", { tags: ["unit"] }, () => {
       ].map((name) => ["templates", "show", name]),
     ])
       expect(() => parse(args), args.join(" ")).toThrow();
+  });
+
+  it("uses inline DOM confirmation instead of native modals in open-app template", async () => {
+    const webMainPath = fileURLToPath(
+      new URL(
+        "../../../templates/open-app/project/src/web/main.ts",
+        import.meta.url,
+      ),
+    );
+    const prebuildPath = fileURLToPath(
+      new URL(
+        "../../../templates/open-app/project/scripts/ipab-prebuild.mjs",
+        import.meta.url,
+      ),
+    );
+    const [webMain, prebuild] = await Promise.all([
+      readFile(webMainPath, "utf8"),
+      readFile(prebuildPath, "utf8"),
+    ]);
+    for (const source of [webMain, prebuild]) {
+      expect(source).not.toMatch(/\bwindow\.(confirm|alert|prompt)\s*\(/);
+      expect(source).not.toMatch(/\b(?:confirm|alert|prompt)\s*\(/);
+    }
+    expect(prebuild).toContain('id="confirm-bar"');
+    expect(prebuild).toContain('id="confirm-accept-btn"');
+    expect(prebuild).toContain('id="confirm-cancel-btn"');
+    expect(webMain).toContain("#confirm-bar");
+    expect(webMain).toContain("Overwrite Remote");
+    expect(webMain).toContain("Close Anyway");
   });
 });

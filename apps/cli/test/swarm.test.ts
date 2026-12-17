@@ -3,7 +3,8 @@ import * as dagCbor from "@ipld/dag-cbor";
 import { CID } from "multiformats/cid";
 import { sha256 } from "multiformats/hashes/sha2";
 import { IpfsStore } from "@ipab/ipfs-store";
-import { uniqueId, uniqueResourceId } from "@ipab/bundle/pointer/scope";
+import { randomBytes, toHex } from "@ipab/hub-protocol/crypto";
+import { uniqueId } from "../src/local-head.js";
 import {
   canonicalSwarmUrl,
   formalName,
@@ -25,9 +26,9 @@ import {
 } from "../src/swarm.js";
 import { appSchema, appSchemaCid } from "../src/app-definition.js";
 import {
+  SWARM_ROOT_SCHEMA_CID,
   legacySwarmMetaType,
   swarmMetaType,
-  swarmRootSchema,
   swarmRootType,
 } from "../src/swarm-meta.js";
 import { LOCAL_SWARM_URL } from "../src/config.js";
@@ -38,6 +39,7 @@ import { app, content, fixture, importFiles } from "./helpers.js";
 
 describe("onboarding protocol and content", { tags: ["unit"] }, () => {
   it("accepts configuration URLs and encoded cross-device references without lowercasing identity", () => {
+    const uniqueResourceId = () => toHex(randomBytes(8));
     const url = `https://service.example/v1/${uniqueResourceId()}/${uniqueResourceId()}`;
     expect(canonicalSwarmUrl(url)).toBe(url);
     expect(
@@ -83,7 +85,21 @@ describe("onboarding protocol and content", { tags: ["unit"] }, () => {
       uniqueId(),
     ])
       expect(() => canonicalSwarmUrl(invalid)).toThrow();
-    expect(() => formalName("builtin:hello")).toThrow();
+    expect(() => formalName("builtin:hello")).toThrow(
+      expect.objectContaining({ exitCode: 2 }),
+    );
+    const longPath = `${"a".repeat(200)}/${"b".repeat(200)}`;
+    expect(formalName(longPath)).toBe(longPath);
+    expect(parseNameReference(`ipab://local/${longPath}`)).toEqual({
+      swarm: "local",
+      name: longPath,
+    });
+    expect(() => parseNameReference("name:hello")).toThrow(
+      expect.objectContaining({ exitCode: 2 }),
+    );
+    expect(() => formalName("a/b#c")).toThrow(
+      expect.objectContaining({ exitCode: 2 }),
+    );
   });
   it("keeps names as CID links in State and rejects old metadata or malformed publications", async () => {
     const store = IpfsStore.fromClient({
@@ -97,23 +113,14 @@ describe("onboarding protocol and content", { tags: ["unit"] }, () => {
     };
     try {
       const rootCid = await jsonBundle(store, swarmRootType, {
-        configUrl: LOCAL_SWARM_URL,
         appPath: "ipab/apps",
         bindingPath: "ipab/bindings",
         skillPath: "ipab/skills",
         templatePath: "ipab/templates",
       });
-      const restored = await readSnapshot(store, rootCid, LOCAL_SWARM_URL);
+      const restored = await readSnapshot(store, rootCid);
       expect(restored.v).toBe(1);
       expect(restored.stateBundle?.cid).toBe(rootCid);
-      expect(restored.stateBundle?.configUrl).toBe(LOCAL_SWARM_URL);
-      await expect(
-        readSnapshot(
-          store,
-          rootCid,
-          "https://scope.example/v1/aaaaaaaaaaaaaaaa/bbbbbbbbbbbbbbbb",
-        ),
-      ).rejects.toThrow("Config URL");
 
       const cborRoot = await block({ v: 1, names: {} });
       await expect(readSnapshot(store, cborRoot.toString())).rejects.toThrow(
@@ -235,7 +242,6 @@ describe("onboarding protocol and content", { tags: ["unit"] }, () => {
         });
         expect(await artifactValue(store, artifact)).toBe(current);
         const emptyRoot = await jsonBundle(store, swarmRootType, {
-          configUrl: LOCAL_SWARM_URL,
           appPath: "ipab/apps",
           bindingPath: "ipab/bindings",
           skillPath: "ipab/skills",
@@ -288,12 +294,11 @@ describe(
           shallow: true,
           resolveCid: (cid) => work.store.block.get(cid.toString()),
         });
-        expect(bundle.schemaKey).toBe(swarmRootSchema.cid.toString());
+        expect(bundle.schemaKey).toBe(SWARM_ROOT_SCHEMA_CID);
         const entry = JSON.parse(
           await new Response(await bundle.readFile("entry.json")).text(),
         ) as Record<string, unknown>;
         expect(entry).toEqual({
-          configUrl: LOCAL_SWARM_URL,
           appPath: "ipab/apps",
           bindingPath: "ipab/bindings",
           skillPath: "ipab/skills",
@@ -378,7 +383,7 @@ describe(
 
         await expect(
           setSwarmApp(ctx, LOCAL_SWARM_URL, { name: "editor", cid: appB }),
-        ).rejects.toMatchObject({ code: "EDIT_CONFLICT", exitCode: 3 });
+        ).rejects.toMatchObject({ code: "PATH_CONFLICT", exitCode: 3 });
 
         const replaced = await setSwarmApp(ctx, LOCAL_SWARM_URL, {
           name: "editor",
@@ -396,7 +401,7 @@ describe(
             cid: appA,
             expect: appA,
           }),
-        ).rejects.toMatchObject({ code: "EDIT_CONFLICT", exitCode: 3 });
+        ).rejects.toMatchObject({ code: "PATH_CONFLICT", exitCode: 3 });
 
         const casUpdated = await setSwarmApp(ctx, LOCAL_SWARM_URL, {
           name: "editor",
@@ -442,7 +447,7 @@ describe(
             name: "editor",
             expect: appB,
           }),
-        ).rejects.toMatchObject({ code: "EDIT_CONFLICT", exitCode: 3 });
+        ).rejects.toMatchObject({ code: "PATH_CONFLICT", exitCode: 3 });
 
         const rmBound = await removeSwarmApp(ctx, LOCAL_SWARM_URL, {
           name: "editor",

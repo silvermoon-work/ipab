@@ -6,7 +6,7 @@ execute Apps you trust.
 
 Node >=22.20.0 is required.
 
-## Command Architecture (15 Top-Level Entrypoints)
+## Command Architecture (16 Top-Level Entrypoints)
 
 All command groups use singular nouns and all removal actions use `rm`.
 Top-level options are `-h/--help`, `--version`, and `--state-dir PATH`

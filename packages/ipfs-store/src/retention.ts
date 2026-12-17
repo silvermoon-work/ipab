@@ -9,6 +9,23 @@ import { abortError, ContentError } from "./errors.js";
 
 const coordinationQueues = new Map<string, Promise<void>>();
 
+function isSqliteBusyError(error: unknown): boolean {
+  if (typeof error !== "object" || error === null) return false;
+  const errcode = (error as { errcode?: unknown }).errcode;
+  if (typeof errcode === "number" && (errcode & 0xff) === 5) return true;
+  return error instanceof Error && error.message.includes("database is locked");
+}
+
+function rollbackAndCloseMutex(mutex: DatabaseSync): void {
+  try {
+    mutex.exec("ROLLBACK");
+  } catch {
+    // Best-effort rollback before closing mutex handle.
+  } finally {
+    mutex.close();
+  }
+}
+
 function queueKeyFor(mutexPath: string): string {
   return resolve(mutexPath);
 }
@@ -208,6 +225,10 @@ export class Retention {
     const values = this.roots(
       replace ? roots : [...this.readOwner(owner, table), ...roots],
     );
+    if (replace && values.length === 0) {
+      this.queryRun(`DELETE FROM ${table} WHERE id=?`, owner);
+      return;
+    }
     this.queryRun(
       `INSERT INTO ${table} VALUES (?,?)
         ON CONFLICT(id) DO UPDATE SET roots=excluded.roots
@@ -224,7 +245,11 @@ export class Retention {
         this.db.exec("COMMIT");
         return result;
       } catch (error) {
-        this.db.exec("ROLLBACK");
+        try {
+          this.db.exec("ROLLBACK");
+        } catch {
+          // Preserve original error if SQLite already rolled back.
+        }
         throw error;
       }
     });
@@ -323,14 +348,16 @@ export class Retention {
       errorMessage = error instanceof Error ? error.message : String(error);
       throw error;
     } finally {
-      mutex.exec("ROLLBACK");
-      mutex.close();
-      this.emitCoordination({
-        op,
-        phase: "hold",
-        durationMs: performance.now() - holdStart,
-        ...(errorMessage !== undefined ? { error: errorMessage } : {}),
-      });
+      try {
+        rollbackAndCloseMutex(mutex);
+      } finally {
+        this.emitCoordination({
+          op,
+          phase: "hold",
+          durationMs: performance.now() - holdStart,
+          ...(errorMessage !== undefined ? { error: errorMessage } : {}),
+        });
+      }
     }
   }
   private track<T>(operation: Promise<T>): Promise<T> {
@@ -443,10 +470,7 @@ export class Retention {
             this.begin(mutex);
             break;
           } catch (error) {
-            if (
-              (error as { errcode?: number }).errcode !== 5 ||
-              Date.now() >= deadline
-            )
+            if (!isSqliteBusyError(error) || Date.now() >= deadline)
               throw new ContentError(
                 "retention_unfinished",
                 "Retention coordination is unavailable.",
@@ -478,14 +502,16 @@ export class Retention {
         holdError = error instanceof Error ? error.message : String(error);
         return this.wrapUnfinished(error, signal);
       } finally {
-        mutex.exec("ROLLBACK");
-        mutex.close();
-        this.emitCoordination({
-          op,
-          phase: "hold",
-          durationMs: performance.now() - holdStart,
-          ...(holdError !== undefined ? { error: holdError } : {}),
-        });
+        try {
+          rollbackAndCloseMutex(mutex);
+        } finally {
+          this.emitCoordination({
+            op,
+            phase: "hold",
+            durationMs: performance.now() - holdStart,
+            ...(holdError !== undefined ? { error: holdError } : {}),
+          });
+        }
       }
     } finally {
       release();
@@ -541,18 +567,50 @@ export class Retention {
       });
     }
   }
+  private rollbackTransientPinPending(
+    root: string,
+    table: "pins" | "direct_pins",
+  ): void {
+    if (this.pinPhase(root, table) !== "pin-pending") return;
+    if (table === "pins") {
+      if (this.allOwnerAndIntentRoots().includes(root)) return;
+      const staged = this.queryGet(
+        "SELECT 1 FROM stages WHERE cid=? LIMIT 1",
+        root,
+      );
+      if (staged) {
+        this.phase(root, "staged", "pins");
+      } else {
+        this.queryRun("DELETE FROM pins WHERE cid=?", root);
+      }
+      return;
+    }
+    if (this.allDirectRoots().includes(root)) return;
+    this.queryRun("DELETE FROM direct_pins WHERE cid=?", root);
+  }
   pin(root: string, signal?: AbortSignal, port?: RetentionPort): Promise<void> {
     root = this.roots([root])[0]!;
     return this.track(
       (async () => {
-        await this.lock("pin", signal, () => {
+        const wasPinned = await this.lock("pin", signal, () =>
           this.transaction(() => {
-            if (this.pinPhase(root, "pins") !== "pinned") {
-              this.phase(root, "pin-pending", "pins");
-            }
-          });
-        });
-        await this.runPrepare("pin", root, signal, port, false);
+            if (this.pinPhase(root, "pins") === "pinned") return true;
+            this.phase(root, "pin-pending", "pins");
+            return false;
+          }),
+        );
+        try {
+          await this.runPrepare("pin", root, signal, port, false);
+        } catch (error) {
+          if (!wasPinned) {
+            await this.lock("pin:rollback", undefined, () => {
+              this.transaction(() => {
+                this.rollbackTransientPinPending(root, "pins");
+              });
+            }).catch(() => {});
+          }
+          throw error;
+        }
         await this.lock("pin", signal, () => {
           this.transaction(() => {
             if (this.pinPhase(root, "pins") !== undefined) {
@@ -571,14 +629,25 @@ export class Retention {
     root = this.roots([root])[0]!;
     return this.track(
       (async () => {
-        await this.lock("pinDirect", signal, () => {
+        const wasPinned = await this.lock("pinDirect", signal, () =>
           this.transaction(() => {
-            if (this.pinPhase(root, "direct_pins") !== "pinned") {
-              this.phase(root, "pin-pending", "direct_pins");
-            }
-          });
-        });
-        await this.runPrepare("pinDirect", root, signal, port, true);
+            if (this.pinPhase(root, "direct_pins") === "pinned") return true;
+            this.phase(root, "pin-pending", "direct_pins");
+            return false;
+          }),
+        );
+        try {
+          await this.runPrepare("pinDirect", root, signal, port, true);
+        } catch (error) {
+          if (!wasPinned) {
+            await this.lock("pinDirect:rollback", undefined, () => {
+              this.transaction(() => {
+                this.rollbackTransientPinPending(root, "direct_pins");
+              });
+            }).catch(() => {});
+          }
+          throw error;
+        }
         await this.lock("pinDirect", signal, () => {
           this.transaction(() => {
             if (this.pinPhase(root, "direct_pins") !== undefined) {
@@ -750,9 +819,27 @@ export class Retention {
       root,
     );
   }
+  private cleanupSessionStages(session: string): void {
+    const stagedCids = this.queryAll(
+      "SELECT cid FROM stages WHERE id=?",
+      session,
+    ).map((row) => String(row.cid));
+    this.queryRun("DELETE FROM stages WHERE id=?", session);
+    if (stagedCids.length === 0) return;
+    const referenced = new Set(this.allRoots());
+    for (const cid of stagedCids) {
+      if (referenced.has(cid)) continue;
+      const phase = this.pinPhase(cid, "pins");
+      if (phase === "staged" || phase === "stage-pending") {
+        this.queryRun("DELETE FROM pins WHERE cid=?", cid);
+      }
+    }
+  }
   discard(session: string, signal?: AbortSignal): Promise<void> {
     return this.locked("discard", signal, () => {
-      this.queryRun("DELETE FROM stages WHERE id=?", session);
+      this.transaction(() => {
+        this.cleanupSessionStages(session);
+      });
     });
   }
   recover(
@@ -772,7 +859,7 @@ export class Retention {
         this.queryRun("DELETE FROM intents WHERE id=?", owner);
         for (const row of this.queryAll("SELECT DISTINCT id FROM stages"))
           if (String(row.id).startsWith(`${owner}/`))
-            this.queryRun("DELETE FROM stages WHERE id=?", String(row.id));
+            this.cleanupSessionStages(String(row.id));
       });
     });
   }
@@ -894,24 +981,35 @@ export class Retention {
     root = this.roots([root])[0]!;
     return this.track(
       (async () => {
-        await this.lock("finish", signal, () => {
+        const wasPinned = await this.lock("finish", signal, () =>
           this.transaction(() => {
             if (owner) {
               this.publish(owner, [root]);
               this.intent(owner, root);
             }
-            if (this.pinPhase(root, "pins") !== "pinned") {
-              this.phase(root, "pin-pending");
-            }
-          });
-        });
-        await this.runPrepare("finish", root, signal, port, false);
+            if (this.pinPhase(root, "pins") === "pinned") return true;
+            this.phase(root, "pin-pending");
+            return false;
+          }),
+        );
+        try {
+          await this.runPrepare("finish", root, signal, port, false);
+        } catch (error) {
+          if (!owner && !wasPinned) {
+            await this.lock("finish:rollback", undefined, () => {
+              this.transaction(() => {
+                this.rollbackTransientPinPending(root, "pins");
+              });
+            }).catch(() => {});
+          }
+          throw error;
+        }
         await this.lock("finish", signal, () => {
           this.transaction(() => {
             if (!owner || this.allRoots().includes(root)) {
               this.phase(root, "pinned");
             }
-            this.queryRun("DELETE FROM stages WHERE id=?", session);
+            this.cleanupSessionStages(session);
           });
         });
       })(),
@@ -960,21 +1058,27 @@ export class Retention {
           });
         });
         await this.runPrepare("importBatch", root, signal, port, false);
-        await this.lock("importBatch", signal, async () => {
+        await this.lock("importBatch", signal, () => {
           this.transaction(() => {
             if (!owner || this.allRoots().includes(root)) {
               this.phase(root, "pinned");
             }
-            this.queryRun("DELETE FROM stages WHERE id=?", session);
+            this.cleanupSessionStages(session);
           });
-          if (owner && onRetained) {
-            signal?.throwIfAborted();
+        });
+        if (owner && onRetained) {
+          signal?.throwIfAborted();
+          try {
             await onRetained();
+          } catch (error) {
+            this.wrapUnfinished(error, signal);
+          }
+          await this.lock("importBatch", signal, () => {
             this.transaction(() => {
               this.decrementIntent(owner, root);
             });
-          }
-        });
+          });
+        }
       })(),
     );
   }
@@ -1011,12 +1115,17 @@ export class Retention {
       this.remove(root, signal, "direct_pins");
     });
   }
-  private allRoots(): string[] {
+  private allOwnerAndIntentRoots(): string[] {
     return this.roots([
       ...this.queryAll("SELECT id FROM owners").flatMap((row) =>
         this.readOwner(String(row.id)),
       ),
       ...this.queryAll("SELECT cid FROM intents").map((row) => String(row.cid)),
+    ]);
+  }
+  private allRoots(): string[] {
+    return this.roots([
+      ...this.allOwnerAndIntentRoots(),
       ...this.queryAll("SELECT cid FROM stages").map((row) => String(row.cid)),
     ]);
   }
@@ -1093,10 +1202,13 @@ export class Retention {
               this.roots([...ownerRoots, ...ownerIntents]),
             );
             const allMarked = direct ? this.allDirectRoots() : this.allRoots();
+            const prepareCandidates = direct
+              ? allMarked
+              : this.allOwnerAndIntentRoots();
             const phases = this.pinPhases(pinTable);
             const toPrepareOwn: string[] = [];
             const toPrepareOther: string[] = [];
-            for (const root of allMarked) {
+            for (const root of prepareCandidates) {
               const phase = phases.get(root);
               if (phase === "pinned" || phase === "stage-pending") continue;
               if (ownSet.has(root)) toPrepareOwn.push(root);
@@ -1218,39 +1330,45 @@ export class Retention {
     action: (snapshot: RetentionSnapshot) => Promise<T>,
     signal?: AbortSignal,
   ): Promise<T> {
-    return this.locked("maintain", signal, () => {
-      const owners = this.queryAll("SELECT id FROM owners ORDER BY id").map(
-        (row) => {
-          const id = String(row.id);
-          return { id, roots: this.readOwner(id) };
-        },
-      );
-      const directOwners = this.queryAll(
-        "SELECT id FROM direct_owners ORDER BY id",
-      ).map((row) => {
-        const id = String(row.id);
-        return { id, roots: this.readOwner(id, "direct_owners") };
-      });
-      return action({
-        pinned: this.pins(),
-        directPinned: this.directPins(),
-        owners,
-        directOwners,
-        intents: this.roots(
-          this.queryAll("SELECT cid FROM intents").map((row) =>
-            String(row.cid),
-          ),
-        ),
-        directIntents: this.roots(
-          this.queryAll("SELECT cid FROM direct_intents").map((row) =>
-            String(row.cid),
-          ),
-        ),
-        staged: this.queryAll(
-          "SELECT DISTINCT cid FROM stages ORDER BY cid",
-        ).map((row) => String(row.cid)),
-      });
-    });
+    return this.track(
+      (async () => {
+        const snapshot = await this.lock("observe", signal, () => {
+          const owners = this.queryAll("SELECT id FROM owners ORDER BY id").map(
+            (row) => {
+              const id = String(row.id);
+              return { id, roots: this.readOwner(id) };
+            },
+          );
+          const directOwners = this.queryAll(
+            "SELECT id FROM direct_owners ORDER BY id",
+          ).map((row) => {
+            const id = String(row.id);
+            return { id, roots: this.readOwner(id, "direct_owners") };
+          });
+          return {
+            pinned: this.pins(),
+            directPinned: this.directPins(),
+            owners,
+            directOwners,
+            intents: this.roots(
+              this.queryAll("SELECT cid FROM intents").map((row) =>
+                String(row.cid),
+              ),
+            ),
+            directIntents: this.roots(
+              this.queryAll("SELECT cid FROM direct_intents").map((row) =>
+                String(row.cid),
+              ),
+            ),
+            staged: this.queryAll(
+              "SELECT DISTINCT cid FROM stages ORDER BY cid",
+            ).map((row) => String(row.cid)),
+          };
+        });
+        signal?.throwIfAborted();
+        return await action(snapshot);
+      })(),
+    );
   }
   async close(): Promise<void> {
     this.closed = true;

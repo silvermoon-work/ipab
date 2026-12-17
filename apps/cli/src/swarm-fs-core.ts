@@ -3,9 +3,9 @@ import * as dagPb from "@ipld/dag-pb";
 import { UnixFS } from "ipfs-unixfs";
 import { CID } from "multiformats/cid";
 import type { IpfsStore } from "@ipab/ipfs-store";
-import type { Variable } from "@ipab/bundle/pointer/scope";
+import type { Variable } from "./local-head.js";
 import { isLocalSwarm } from "./config.js";
-import { HostError, message, syntax } from "./errors.js";
+import { HostError, message, pathConflictError, syntax } from "./errors.js";
 import { exactCid } from "./state.js";
 import {
   BINARY_SNIFF_BYTES,
@@ -1342,26 +1342,6 @@ export function createSwarmFs(transport: SwarmFsTransport): SwarmFs {
       const removedCids = applied.removedCids;
       const nextRoot = applied.newRootCid.toString();
 
-      if (
-        isLocal &&
-        planned.retainedRecursive !== undefined &&
-        context.store.supportsRetention
-      ) {
-        const retained = [...new Set(planned.retainedRecursive)];
-        const owner = `publication:${nextRoot}`;
-        if (retained.length) {
-          await context.store.retain(
-            owner,
-            retained,
-            options.signal ? { signal: options.signal } : {},
-          );
-        }
-        await context.store.confirmRetained(
-          owner,
-          retained,
-          options.signal ? { signal: options.signal } : {},
-        );
-      }
       if (!isLocal) {
         throw new HostError(
           `Legacy Scope/Pivot Swarm writes are retired (${configUrl}). Use a self-hosted Hub (ipab hub / ipab swarm join / ipab swarm connect) or the built-in local Swarm.`,
@@ -1481,13 +1461,17 @@ export function createSwarmFs(transport: SwarmFsTransport): SwarmFs {
 
           if (expected !== undefined) {
             if (existing !== expected) {
-              throw new HostError(
+              throw pathConflictError(
                 existing
                   ? `Edit conflict for "${normalized.path}": expected ${expected}, found ${existing}.`
                   : `Edit conflict for "${normalized.path}": expected ${expected}, but path does not exist.`,
-                3,
-                "EDIT_CONFLICT",
-                "publication",
+                {
+                  path: normalized.path,
+                  expectedCid: expected,
+                  actualCid: existing ?? null,
+                  oursCid: canonicalTarget,
+                  headCid: planCtx.head.cid,
+                },
               );
             }
             if (existing === canonicalTarget) {
@@ -1501,11 +1485,15 @@ export function createSwarmFs(transport: SwarmFsTransport): SwarmFs {
             if (existing === canonicalTarget) {
               return { kind: "noop", result: { previousCid: existing } };
             }
-            throw new HostError(
+            throw pathConflictError(
               `Path "${normalized.path}" already exists with CID ${existing}; use --expect ${existing} or --replace.`,
-              3,
-              "EDIT_CONFLICT",
-              "publication",
+              {
+                path: normalized.path,
+                expectedCid: null,
+                actualCid: existing,
+                oursCid: canonicalTarget,
+                headCid: planCtx.head.cid,
+              },
             );
           }
 
@@ -1571,11 +1559,15 @@ export function createSwarmFs(transport: SwarmFsTransport): SwarmFs {
 
           if (!existing) {
             if (expected !== undefined) {
-              throw new HostError(
+              throw pathConflictError(
                 `Edit conflict for "${normalized.path}": path does not exist.`,
-                3,
-                "EDIT_CONFLICT",
-                "publication",
+                {
+                  path: normalized.path,
+                  expectedCid: expected,
+                  actualCid: null,
+                  oursCid: null,
+                  headCid: planCtx.head.cid,
+                },
               );
             }
             throw new HostError(
@@ -1587,11 +1579,15 @@ export function createSwarmFs(transport: SwarmFsTransport): SwarmFs {
           }
 
           if (expected !== undefined && existing !== expected) {
-            throw new HostError(
+            throw pathConflictError(
               `Edit conflict for "${normalized.path}": expected ${expected}, found ${existing}.`,
-              3,
-              "EDIT_CONFLICT",
-              "publication",
+              {
+                path: normalized.path,
+                expectedCid: expected,
+                actualCid: existing,
+                oursCid: null,
+                headCid: planCtx.head.cid,
+              },
             );
           }
 

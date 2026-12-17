@@ -1,4 +1,9 @@
-import { readBundleCardPreview, type BundleCardPreview } from "@ipab/bundle";
+import {
+  encodeSchema,
+  readBundleCardPreview,
+  type BundleCardPreview,
+} from "@ipab/bundle";
+import { artifactType } from "@ipab/bundle/swarm-state/contract";
 import type { IpfsStore } from "@ipab/ipfs-store";
 import { CID } from "multiformats/cid";
 import {
@@ -16,6 +21,7 @@ import {
 } from "./search-index.js";
 import type { State } from "./state.js";
 import { inspectBlockMetadata } from "./swarm-fs-core.js";
+import { artifactValue } from "./swarm.js";
 import {
   consoleError,
   type ConsoleCardPreview,
@@ -108,6 +114,36 @@ function pathBasename(path: string): string {
   if (!path) return "";
   const slash = path.lastIndexOf("/");
   return slash === -1 ? path : path.slice(slash + 1);
+}
+
+async function readConsoleBundlePreview(
+  store: IpfsStore,
+  cid: CID,
+  name: string,
+  signal: AbortSignal | undefined,
+  previewContext?: ConsoleFsPreviewContext,
+): Promise<BundleCardPreview> {
+  const preview = await readCardPreviewWithContext(
+    store,
+    cid,
+    signal,
+    previewContext,
+  );
+  if (preview.schemaCid !== (await encodeSchema(artifactType)).cid.toString())
+    return preview;
+
+  const valueCid = await artifactValue(store, cid.toString());
+  signal?.throwIfAborted();
+  const contentPreview = await readCardPreviewWithContext(
+    store,
+    CID.parse(valueCid),
+    signal,
+    previewContext,
+  );
+  return {
+    ...contentPreview,
+    title: contentPreview.title.trim() || name,
+  };
 }
 
 function parentPathOf(path: string): string | null {
@@ -203,9 +239,10 @@ export async function inspectConsoleFsEntry(
   if (meta.kind === "directory") {
     if (meta.isBundle) {
       try {
-        const preview = await readCardPreviewWithContext(
+        const preview = await readConsoleBundlePreview(
           store,
           canonical,
+          name,
           signal,
           previewContext,
         );
@@ -512,28 +549,21 @@ async function searchMatchToConsoleFsEntry(
   signal: AbortSignal | undefined,
   previewContext?: ConsoleFsPreviewContext,
 ): Promise<ConsoleFsEntry> {
-  let cardPreview: ConsoleCardPreview | null = null;
-  let title = match.bundle ? match.bundle.title.trim() || null : null;
-  let description = match.bundle
+  const title = match.bundle ? match.bundle.title.trim() || null : null;
+  const description = match.bundle
     ? match.bundle.description.trim() || null
     : null;
-  let schemaCid = match.bundle?.schemaCid || null;
+  const schemaCid = match.bundle?.schemaCid || null;
 
   if (match.kind === "bundle" && match.cid) {
-    try {
-      const preview = await readCardPreviewWithContext(
-        store,
-        CID.parse(match.cid).toV1(),
-        signal,
-        previewContext,
-      );
-      cardPreview = formatConsoleCardPreview(preview, previewContext);
-      title = preview.title.trim() || title;
-      description = preview.description.trim() || description;
-      schemaCid = preview.schemaCid || schemaCid;
-    } catch {
-      signal?.throwIfAborted();
-    }
+    return inspectConsoleFsEntry(
+      store,
+      pathBasename(match.path),
+      match.path,
+      CID.parse(match.cid),
+      signal,
+      previewContext,
+    );
   }
 
   return {
@@ -549,7 +579,7 @@ async function searchMatchToConsoleFsEntry(
     entryCount: null,
     available: true,
     unavailableReason: null,
-    cardPreview,
+    cardPreview: null,
   };
 }
 
@@ -621,233 +651,5 @@ export async function searchV7ConsoleFs(params: {
     hasMore: result.hasMore,
     nextOffset: result.nextOffset,
     matches,
-  };
-}
-
-export async function listLegacyConsoleFs(params: {
-  readonly store: IpfsStore;
-  readonly rootCid: string;
-  readonly names: Readonly<Record<string, CID>>;
-  readonly path: string;
-  readonly limit: number;
-  readonly cursor?: string;
-  readonly source: ConsoleFsSource;
-  readonly signal?: AbortSignal;
-  readonly previewContext?: ConsoleFsPreviewContext;
-}): Promise<ConsoleFsListPayload> {
-  const {
-    store,
-    rootCid,
-    names,
-    path,
-    limit,
-    cursor,
-    source,
-    signal,
-    previewContext,
-  } = params;
-  const offset = decodeFsLsCursor(cursor);
-  const prefix = path ? `${path}/` : "";
-  const directLeaves = new Map<string, CID>();
-  const virtualDirCounts = new Map<string, number>();
-
-  for (const [name, cid] of Object.entries(names)) {
-    if (path && !name.startsWith(prefix)) continue;
-    const rest = path ? name.slice(prefix.length) : name;
-    if (!rest) continue;
-    const slash = rest.indexOf("/");
-    if (slash === -1) {
-      directLeaves.set(rest, cid);
-    } else {
-      const seg = rest.slice(0, slash);
-      virtualDirCounts.set(seg, (virtualDirCounts.get(seg) ?? 0) + 1);
-    }
-  }
-
-  if (path && directLeaves.size === 0 && virtualDirCounts.size === 0) {
-    if (Object.hasOwn(names, path)) {
-      throw consoleError(
-        "CONSOLE_INVALID_ARGUMENT",
-        `Path "${path}" is not a directory.`,
-      );
-    }
-    throw pathNotFound(path);
-  }
-
-  const entries: ConsoleFsEntry[] = [];
-  for (const [seg, count] of virtualDirCounts) {
-    if (directLeaves.has(seg)) continue;
-    entries.push({
-      name: seg,
-      path: path ? `${path}/${seg}` : seg,
-      kind: "dir",
-      cid: null,
-      contentLink: null,
-      title: null,
-      description: null,
-      schemaCid: null,
-      size: null,
-      entryCount: count,
-      available: true,
-      unavailableReason: null,
-      cardPreview: null,
-    });
-  }
-  for (const [seg, cid] of directLeaves) {
-    const childPath = path ? `${path}/${seg}` : seg;
-    entries.push(
-      await inspectConsoleFsEntry(
-        store,
-        seg,
-        childPath,
-        cid,
-        signal,
-        previewContext,
-      ),
-    );
-  }
-  entries.sort(compareConsoleFsEntries);
-
-  const total = entries.length;
-  const page = entries.slice(offset, offset + limit);
-  const truncated = offset + limit < total;
-  const nextCursor = truncated ? encodeFsLsCursor(offset + limit) : null;
-
-  return {
-    path,
-    cid: path ? null : rootCid,
-    parentPath: parentPathOf(path),
-    isInsideBundle: false,
-    entries: page,
-    total,
-    truncated,
-    nextCursor,
-    source,
-  };
-}
-
-export async function statLegacyConsoleFs(params: {
-  readonly store: IpfsStore;
-  readonly rootCid: string;
-  readonly names: Readonly<Record<string, CID>>;
-  readonly path: string;
-  readonly source: ConsoleFsSource;
-  readonly signal?: AbortSignal;
-  readonly previewContext?: ConsoleFsPreviewContext;
-}): Promise<ConsoleFsStatPayload> {
-  const { store, rootCid, names, path, source, signal, previewContext } =
-    params;
-  if (!path) {
-    return {
-      entry: {
-        name: "",
-        path: "",
-        kind: "dir",
-        cid: rootCid,
-        contentLink: rootCid ? `ipfs://${rootCid}` : null,
-        title: null,
-        description: null,
-        schemaCid: null,
-        size: null,
-        entryCount: Object.keys(names).length,
-        available: true,
-        unavailableReason: null,
-        cardPreview: null,
-      },
-      source,
-    };
-  }
-
-  if (Object.hasOwn(names, path)) {
-    const entry = await inspectConsoleFsEntry(
-      store,
-      pathBasename(path),
-      path,
-      names[path]!,
-      signal,
-      previewContext,
-    );
-    return { entry, source };
-  }
-
-  const prefix = `${path}/`;
-  let childCount = 0;
-  for (const name of Object.keys(names)) {
-    if (name.startsWith(prefix)) childCount++;
-  }
-  if (childCount > 0) {
-    return {
-      entry: {
-        name: pathBasename(path),
-        path,
-        kind: "dir",
-        cid: null,
-        contentLink: null,
-        title: null,
-        description: null,
-        schemaCid: null,
-        size: null,
-        entryCount: childCount,
-        available: true,
-        unavailableReason: null,
-        cardPreview: null,
-      },
-      source,
-    };
-  }
-
-  throw pathNotFound(path);
-}
-
-export async function searchLegacyConsoleFs(params: {
-  readonly store: IpfsStore;
-  readonly names: Readonly<Record<string, CID>>;
-  readonly verifiedAt: string | null;
-  readonly q: string;
-  readonly kind: SearchFilterKind;
-  readonly limit: number;
-  readonly offset: number;
-  readonly signal?: AbortSignal;
-  readonly previewContext?: ConsoleFsPreviewContext;
-}): Promise<ConsoleFsSearchPayload> {
-  const {
-    store,
-    names,
-    verifiedAt,
-    q,
-    kind,
-    limit,
-    offset,
-    signal,
-    previewContext,
-  } = params;
-  const qLower = q.toLowerCase();
-  const candidates = Object.entries(names)
-    .filter(([name]) => name.toLowerCase().includes(qLower))
-    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
-
-  const inspected: ConsoleFsEntry[] = [];
-  for (const [name, cid] of candidates) {
-    const entry = await inspectConsoleFsEntry(
-      store,
-      pathBasename(name),
-      name,
-      cid,
-      signal,
-      previewContext,
-    );
-    if (kind !== "all" && entry.kind !== kind) continue;
-    inspected.push(entry);
-  }
-
-  const total = inspected.length;
-  const page = inspected.slice(offset, offset + limit);
-  const hasMore = offset + page.length < total;
-  return {
-    indexedAt: verifiedAt,
-    total,
-    hasMore,
-    nextOffset: hasMore ? offset + page.length : null,
-    matches: page,
   };
 }

@@ -779,8 +779,8 @@ describe("Idea 202612100543e9be: exec output access, fs cat, direct ipfs://, and
         swarm: LOCAL_SWARM_URL,
       });
 
-      // fs_history includes outputPath
-      const hist = await mcp.fsHistory({ limit: 10 });
+      // history_list includes outputPath
+      const hist = await mcp.historyList({ limit: 10 });
       expect(hist.runs).toEqual(
         expect.arrayContaining([
           expect.objectContaining({
@@ -1146,18 +1146,15 @@ describe("Idea 202612100543e9be: exec output access, fs cat, direct ipfs://, and
       expect(r.code).toBe(0);
     }
 
-    // Exempt recovery: config reset store.rpc (text and --json)
-    const resetText = await cli(ws.stateDir, ["config", "reset", "store.rpc"], {
-      env: ws.env,
-    });
-    expect(resetText.code).toBe(0);
-    const resetJson = await cli(
+    // Unknown legacy config key store.rpc is rejected
+    const resetLegacy = await cli(
       ws.stateDir,
-      ["config", "reset", "store.rpc", "--json"],
-      { env: ws.env },
+      ["config", "reset", "store.rpc"],
+      {
+        env: ws.env,
+      },
     );
-    expect(resetJson.code).toBe(0);
-    expect(JSON.parse(resetJson.out)).toEqual({ reset: ["store.rpc"] });
+    expect(resetLegacy.code).toBe(2);
 
     // history remove --delete-output interactive confirm & overwrite guard (modified mount skipped)
     const runId = "run-guard-001";

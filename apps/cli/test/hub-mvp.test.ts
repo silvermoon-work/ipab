@@ -3,14 +3,16 @@ import { existsSync, mkdirSync } from "node:fs";
 import { mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createServer } from "node:http";
 import * as dagPb from "@ipld/dag-pb";
 import { importer } from "ipfs-unixfs-importer";
 import { CID } from "multiformats/cid";
 import { sha256 } from "multiformats/hashes/sha2";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { generateKeyPair } from "@ipab/bundle/pointer/crypto";
+import { generateKeyPair } from "@ipab/hub-protocol/crypto";
+import { artifactType } from "@ipab/bundle/swarm-state/contract";
+import { createJsonBundle } from "@ipab/hub-protocol/unixfs";
 import { IpfsStore } from "@ipab/ipfs-store";
+import { appSchema } from "../src/app-definition.js";
 import { help, runCli, type IO } from "../src/cli.js";
 import {
   HubClient,
@@ -56,8 +58,6 @@ import { initHub, startHubServer, type RunningHubServer } from "@ipab/hub";
 import type * as IdentityModule from "../src/identity.js";
 import type { Identity } from "../src/identity.js";
 import * as identities from "../src/identity.js";
-import { ExplorerHost } from "../src/explorer-host.js";
-import { builtinContent } from "../src/builtins.js";
 import { State } from "../src/state.js";
 import {
   encodeUnixfsDirectory,
@@ -223,157 +223,6 @@ describe(
         permissions,
       });
     }
-
-    it("Explorer keeps local-only reads offline and separates verified HEAD, metadata fetch and retention records", async () => {
-      const { root, owner, server } = await startTestHub();
-      const builtins = await builtinContent();
-      const state = new State(join(root, "explorer-state"), builtins.apps);
-      let gatewayRequests = 0;
-      const gateway = createServer((_request, response) => {
-        gatewayRequests++;
-        response.writeHead(500).end("Unexpected Explorer gateway request");
-      });
-      await new Promise<void>((resolve, reject) => {
-        gateway.once("error", reject);
-        gateway.listen(0, "127.0.0.1", resolve);
-      });
-      const address = gateway.address();
-      if (!address || typeof address === "string")
-        throw new Error("Missing gateway address");
-      const store = new IpfsStore({
-        dataDir: join(root, "explorer-blocks"),
-        gateway: `http://127.0.0.1:${String(address.port)}`,
-      });
-      const fetcher = vi.fn<typeof fetch>((...args) => fetch(...args));
-      const identity = vi
-        .spyOn(identities, "accountIdentity")
-        .mockResolvedValue(owner);
-      const syntheticBuiltinBytes = new Uint8Array(70_000);
-      const syntheticBuiltinCid = CID.createV1(
-        0x55,
-        await sha256.digest(syntheticBuiltinBytes),
-      ).toString();
-      const builtinsWithApp = {
-        ...builtins,
-        apps: [
-          {
-            name: "fixture-builtin",
-            uri: "builtin://fixture-builtin",
-            cid: syntheticBuiltinCid,
-            owner: "builtin://fixture-builtin",
-            title: "Fixture Builtin",
-            schemaCid: [...builtins.blocks.keys()][0]!,
-          },
-        ],
-        blocks: new Map([
-          ...builtins.blocks,
-          [syntheticBuiltinCid, syntheticBuiltinBytes],
-        ]),
-      };
-      const explorer = new ExplorerHost(
-        state,
-        store,
-        builtinsWithApp,
-        {},
-        fetcher,
-      );
-      const signal = new AbortController().signal;
-      const source = { url: server.url, owner: owner.publicKey };
-      try {
-        await saveHubSwarm(state.directory, {
-          ...source,
-          alias: "explorer",
-          knownAuthorityEpoch: 1,
-        });
-        const registrations = await readFile(
-          hubSwarmsPath(state.directory),
-          "utf8",
-        );
-        expect(
-          await explorer.handle({ operation: "sources" }, signal),
-        ).toMatchObject([{ ...source, alias: "explorer" }]);
-        expect(fetcher).not.toHaveBeenCalled();
-        await expect(
-          explorer.handle({ operation: "check", source }, signal),
-        ).rejects.toThrow("authorization");
-        const observed = (await explorer.handle(
-          { operation: "check", source, allowNetwork: true },
-          signal,
-        )) as Record<string, unknown>;
-        expect(observed.seq).toBe(1);
-        expect(observed.headCid).not.toBe(observed.snapshotCid);
-        expect(observed.snapshotCid).not.toBe(observed.fsRootCid);
-        const count = fetcher.mock.calls.length;
-        const rootCid = observed.fsRootCid;
-        const missing = await explorer.handle(
-          { operation: "status", cid: rootCid },
-          signal,
-        );
-        expect(missing).toMatchObject({
-          availability: "missing",
-          builtin: false,
-          retentionConfirmation: "recorded-only",
-        });
-        await expect(
-          explorer.handle({ operation: "inspect", cid: rootCid }, signal),
-        ).rejects.toThrow();
-        expect(fetcher).toHaveBeenCalledTimes(count);
-        const inspected = await explorer.handle(
-          { operation: "inspect", cid: rootCid, source, allowNetwork: true },
-          signal,
-        );
-        expect(inspected).toHaveProperty("cid", rootCid);
-        const fetched = fetcher.mock.calls.length;
-        expect(
-          await explorer.handle({ operation: "inspect", cid: rootCid }, signal),
-        ).toEqual(inspected);
-        expect(fetcher).toHaveBeenCalledTimes(fetched);
-        expect(
-          await explorer.handle({ operation: "status", cid: rootCid }, signal),
-        ).toMatchObject({ availability: "complete", pins: [], holds: [] });
-        expect(fetcher).toHaveBeenCalledTimes(fetched);
-        await expect(
-          explorer.handle(
-            { operation: "status", cid: rootCid, source, allowNetwork: true },
-            signal,
-          ),
-        ).rejects.toThrow("local-only");
-        await expect(
-          explorer.handle({ operation: "block", cid: rootCid, source }, signal),
-        ).rejects.toThrow("Local-only");
-        await expect(
-          explorer.handle(
-            {
-              operation: "block",
-              cid: rootCid,
-              source: { ...source, url: "http://127.0.0.1:8" },
-              allowNetwork: true,
-            },
-            signal,
-          ),
-        ).rejects.toThrow("Verify");
-        expect(
-          await explorer.handle(
-            { operation: "status", cid: syntheticBuiltinCid },
-            signal,
-          ),
-        ).toMatchObject({ builtin: true, availability: "unknown" });
-        expect(gatewayRequests).toBe(0);
-        expect(await readFile(hubSwarmsPath(state.directory), "utf8")).toBe(
-          registrations,
-        );
-      } finally {
-        identity.mockRestore();
-        state.close();
-        await store.close();
-        await new Promise<void>((resolve, reject) => {
-          gateway.close((error) => {
-            if (error) reject(error);
-            else resolve();
-          });
-        });
-      }
-    });
 
     it("TC-01: verifies /v1/info exact schema and 2-hop trust chain across Hub switch and rejects untrusted/tampered Hubs", async () => {
       const hubA = await newIdentity();
@@ -988,7 +837,7 @@ describe(
             hubTrustProxy.server.url,
             u1,
             { name: "U1" },
-            { "cf-connecting-ip": "198.51.100.1" },
+            { "x-forwarded-for": "198.51.100.1" },
           )
         ).status,
       ).toBe(202);
@@ -998,7 +847,7 @@ describe(
             hubTrustProxy.server.url,
             u2,
             { name: "U2" },
-            { "cf-connecting-ip": "198.51.100.2" },
+            { "x-forwarded-for": "198.51.100.2" },
           )
         ).status,
       ).toBe(202);
@@ -1006,7 +855,7 @@ describe(
         hubTrustProxy.server.url,
         u3,
         { name: "U3" },
-        { "cf-connecting-ip": "198.51.100.3" },
+        { "x-forwarded-for": "198.51.100.3" },
       );
       expect(queueFullRes.status).toBe(429);
       expect(
@@ -1018,7 +867,7 @@ describe(
         hubTrustProxy.server.url,
         u3,
         { name: "Huge", note: "x".repeat(5000) },
-        { "cf-connecting-ip": "198.51.100.4" },
+        { "x-forwarded-for": "198.51.100.4" },
       );
       expect(hugeRes.status).toBe(413);
       expect(
@@ -1030,7 +879,7 @@ describe(
         hubTrustProxy.server.url,
         approved,
         { name: "Already" },
-        { "cf-connecting-ip": "198.51.100.5" },
+        { "x-forwarded-for": "198.51.100.5" },
       );
       expect(alreadyRes.status).toBe(409);
       expect(
@@ -2168,7 +2017,10 @@ describe(
         aliceEnv,
       );
       expect(pubRes.code, pubRes.err).toBe(0);
-      const pubJson = JSON.parse(pubRes.out) as { cid: string };
+      const pubJson = JSON.parse(pubRes.out) as {
+        cid: string;
+        contentCid: string;
+      };
 
       // 1. Read single-file Bundle entry directly via fs cat <path> --swarm <alias>
       const catBundleRes = await invoke(
@@ -2199,6 +2051,10 @@ describe(
         aliceEnv,
       );
       expect(pubBinRes.code, pubBinRes.err).toBe(0);
+      const pubBinJson = JSON.parse(pubBinRes.out) as {
+        cid: string;
+        contentCid: string;
+      };
 
       const catUtf8 = await invoke(
         [
@@ -2219,14 +2075,26 @@ describe(
       expect(catUtf8.bytes.toString("utf8")).toBe("Hello Hub");
 
       const catBin = await invoke(
-        ["fs", "cat", "docs/bin/payload.txt", "--swarm", "work"],
+        [
+          "fs",
+          "cat",
+          `ipfs://${pubBinJson.contentCid}/payload.txt`,
+          "--swarm",
+          "work",
+        ],
         aliceState,
         aliceEnv,
       );
       expect(catBin.code, catBin.err).toBe(0);
 
       const catBinTty = await invoke(
-        ["fs", "cat", "docs/bin/payload.txt", "--swarm", "work"],
+        [
+          "fs",
+          "cat",
+          `ipfs://${pubBinJson.contentCid}/payload.txt`,
+          "--swarm",
+          "work",
+        ],
         aliceState,
         aliceEnv,
         { tty: true },
@@ -2235,7 +2103,14 @@ describe(
       expect(catBinTty.err).toContain("binary content");
 
       const catBinRawTty = await invoke(
-        ["fs", "cat", "docs/bin/payload.txt", "--swarm", "work", "--raw"],
+        [
+          "fs",
+          "cat",
+          `ipfs://${pubBinJson.contentCid}/payload.txt`,
+          "--swarm",
+          "work",
+          "--raw",
+        ],
         aliceState,
         aliceEnv,
         { tty: true },
@@ -2253,7 +2128,13 @@ describe(
       expect(catPastEof.bytes.byteLength).toBe(0);
 
       const catByCid = await invoke(
-        ["fs", "cat", `ipfs://${pubJson.cid}/note.md`, "--swarm", "work"],
+        [
+          "fs",
+          "cat",
+          `ipfs://${pubJson.contentCid}/note.md`,
+          "--swarm",
+          "work",
+        ],
         aliceState,
         aliceEnv,
       );
@@ -2305,9 +2186,29 @@ describe(
       );
       expect(catConflict.code).toBe(2);
 
-      // 2. Read nested file directly inside the Bundle directory
+      // 2. Read nested file directly inside a directly-bound Bundle directory and Artifact entry.json
+      const catArtifactEntry = await invoke(
+        ["fs", "cat", "docs/note/entry.json", "--swarm", "work"],
+        aliceState,
+        aliceEnv,
+      );
+      expect(catArtifactEntry.code, catArtifactEntry.err).toBe(0);
+      expect(
+        (
+          JSON.parse(catArtifactEntry.bytes.toString("utf8")) as {
+            value: string;
+          }
+        ).value,
+      ).toBe(pubJson.contentCid);
+
       const catFileRes = await invoke(
-        ["fs", "cat", "docs/note/note.md", "--swarm", "work"],
+        [
+          "fs",
+          "cat",
+          `ipfs://${pubJson.contentCid}/note.md`,
+          "--swarm",
+          "work",
+        ],
         aliceState,
         aliceEnv,
       );
@@ -2323,7 +2224,7 @@ describe(
       expect(catUriRes.code, catUriRes.err).toBe(0);
       expect(catUriRes.bytes.toString("utf8")).toBe("Hello Hub");
 
-      // 4. Read with --raw
+      // 4. Read with --raw (reads raw Artifact entry.json without unwrapping)
       const catRawRes = await invoke(
         ["fs", "cat", "docs/note", "--swarm", "work", "--raw"],
         aliceState,
@@ -2331,7 +2232,10 @@ describe(
         { tty: true },
       );
       expect(catRawRes.code, catRawRes.err).toBe(0);
-      expect(catRawRes.bytes.toString("utf8")).toBe(mdContent);
+      expect(
+        (JSON.parse(catRawRes.bytes.toString("utf8")) as { value: string })
+          .value,
+      ).toBe(pubJson.contentCid);
 
       // 5. Assert zero Kubo artifacts were ever created (unified Daemon handles Hub without Kubo)
       expect(existsSync(join(aliceState, "kubo"))).toBe(false);
@@ -2728,7 +2632,7 @@ describe(
         }),
       ).rejects.toMatchObject({ code: "INVALID_REQUEST" });
 
-      // NonceReplayCache pruning & maxEntries eviction + verifyHubHttpRequest
+      // NonceReplayCache pruning & fail-closed maxEntries + verifyHubHttpRequest
       const cache = new NonceReplayCache(2, 100);
       expect(cache.checkAndRecord("k1", "aaaaaaaa11111111", 1000, 50)).toBe(
         true,
@@ -2739,8 +2643,9 @@ describe(
       expect(cache.checkAndRecord("k1", "bbbbbbbb22222222", 1020, 500)).toBe(
         true,
       );
+      // Full capacity with unexpired entries fails closed (does not evict)
       expect(cache.checkAndRecord("k1", "cccccccc33333333", 1030, 500)).toBe(
-        true,
+        false,
       );
       expect(cache.size).toBe(2);
       // After TTL expiry, pruneExpired clears old entries
@@ -3672,7 +3577,8 @@ describe(
         expect: pubExpectNull.cid,
         signal: ac.signal,
       });
-      expect(pubExpectCid.cid).toBe(pubExpectNull.cid);
+      expect(pubExpectCid.contentCid).toBe(pubExpectNull.contentCid);
+      expect(pubExpectCid.cid).not.toBe(pubExpectNull.cid);
       await mClient.ls("pub", { signal: ac.signal });
       await mClient.stat("pub/v1", { signal: ac.signal });
       await mClient.setPathCid(
@@ -3783,13 +3689,19 @@ describe(
       );
       expect(rootExported.directory).toBe(rootExportOut);
 
-      // publishSource overwrite without explicit expect (auto-reads current CID)
-      await bigClient.publishSource("docs/over", plainFile);
+      // publishSource overwrite without explicit --expect is rejected with 409 PATH_CONFLICT; explicit --expect succeeds
+      const firstOver = await bigClient.publishSource("docs/over", plainFile);
+      await expect(
+        bigClient.publishSource("docs/over", plainFile),
+      ).rejects.toMatchObject({ status: 409, code: "PATH_CONFLICT" });
       const overwriteRes = await bigClient.publishSource(
         "docs/over",
         plainFile,
+        { expect: firstOver.cid },
       );
-      expect(overwriteRes.expectedCid).toBeTruthy();
+      expect(overwriteRes.expectedCid).toBe(firstOver.cid);
+      expect(overwriteRes.cid).not.toBe(firstOver.cid);
+      expect(overwriteRes.contentCid).toBe(firstOver.contentCid);
 
       // fetchVerifiedInfo with non-object limits ("bad")
       const nonObjLimitsClient = clientFor(
@@ -3821,6 +3733,110 @@ describe(
       await expect(
         nonObjLimitsClient.fetchVerifiedInfo(),
       ).rejects.toMatchObject({ status: 400, code: "INVALID_REQUEST" });
+
+      // ARCH-006: fetchVerifiedInfo rejects rolled-back seq, same-seq conflicting headCid, and stale/invalid signedAt
+      const freshVerified = await bigClient.fetchVerifiedInfo();
+      const rollbackSeqClient = clientFor(
+        bigHub.server,
+        owner,
+        member,
+        join(bigHub.root, "rollback-seq"),
+        { knownSeq: freshVerified.info.seq + 1 },
+      );
+      await expect(rollbackSeqClient.fetchVerifiedInfo()).rejects.toMatchObject(
+        { status: 409, code: "HEAD_ROLLBACK" },
+      );
+
+      const conflictHeadClient = clientFor(
+        bigHub.server,
+        owner,
+        member,
+        join(bigHub.root, "conflict-head"),
+        {
+          knownSeq: freshVerified.info.seq,
+          knownHeadCid:
+            "bafkreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku",
+        },
+      );
+      await expect(
+        conflictHeadClient.fetchVerifiedInfo(),
+      ).rejects.toMatchObject({ status: 409, code: "HEAD_ROLLBACK" });
+
+      const staleSignedAtClient = clientFor(
+        bigHub.server,
+        owner,
+        member,
+        join(bigHub.root, "stale-signed-at"),
+        {
+          now: () => Date.now() + 10 * 60 * 1000,
+        },
+      );
+      await expect(
+        staleSignedAtClient.fetchVerifiedInfo(),
+      ).rejects.toMatchObject({ status: 401, code: "UNAUTHORIZED" });
+
+      // ARCH-009: HubClient.uploadDag traverses Artifact value/previous and App source.cid JSON references
+      const localStore = new IpfsStore({
+        dataDir: join(bigHub.root, "arch009-local-store"),
+      });
+      try {
+        const plainType = { contentType: "application/json" } as const;
+        const sourceCid = await createJsonBundle(localStore, plainType, {
+          src: "app-source-v1",
+        });
+        const prevContentCid = await createJsonBundle(localStore, plainType, {
+          version: 1,
+        });
+        const prevArtifactCid = await createJsonBundle(
+          localStore,
+          artifactType,
+          {
+            value: prevContentCid,
+            timestamp: "2026-12-17T00:00:00.000Z",
+          },
+        );
+        const appCid = await createJsonBundle(localStore, appSchema, {
+          name: "closure-app",
+          version: "1.0.0",
+          entry: "index.js",
+          source: { cid: sourceCid },
+        });
+        const latestArtifactCid = await createJsonBundle(
+          localStore,
+          artifactType,
+          {
+            value: appCid,
+            previous: prevArtifactCid,
+            timestamp: "2026-12-17T00:05:00.000Z",
+          },
+        );
+
+        const uploadRes = await bigClient.uploadDag(
+          localStore,
+          latestArtifactCid,
+        );
+        expect(uploadRes.uploadedBlocks).toBeGreaterThanOrEqual(5);
+        await bigClient.mutateFs([
+          {
+            op: "set",
+            path: "artifacts/closure-app",
+            expectedCid: null,
+            targetCid: latestArtifactCid,
+          },
+        ]);
+        for (const cidToCheck of [
+          latestArtifactCid,
+          appCid,
+          sourceCid,
+          prevArtifactCid,
+          prevContentCid,
+        ]) {
+          const check = await bigClient.hasBlocks([cidToCheck]);
+          expect(check.missing).toEqual([]);
+        }
+      } finally {
+        await localStore.close();
+      }
     });
 
     it("covers hub-cli.ts hub init, hub serve, hub ui, connect, and membership admin human outputs", async () => {
@@ -3952,7 +3968,7 @@ describe(
       expect(connHuman.code, connHuman.err).toBe(0);
       expect(connHuman.out).toContain('Connected to Hub Swarm "Human Hub"');
 
-      // Alias conflict on swarm connect with different owner
+      // Alias conflict on swarm connect with different owner -> exitCode 3
       const otherOwner = await newIdentity();
       expect(
         (
@@ -3962,7 +3978,7 @@ describe(
             ownerEnv,
           )
         ).code,
-      ).toBe(1);
+      ).toBe(3);
 
       // Set default swarm (human) and launch hub ui via default swarm & --swarm
       const useHuman = await invoke(
@@ -4012,7 +4028,7 @@ describe(
       expect(joinHuman.code, joinHuman.err).toBe(0);
       expect(joinHuman.out).toContain("Submitted join request");
 
-      // Alias conflict on swarm join with different owner
+      // Alias conflict on swarm join with different owner -> exitCode 3
       expect(
         (
           await invoke(
@@ -4021,7 +4037,7 @@ describe(
             bobEnv,
           )
         ).code,
-      ).toBe(1);
+      ).toBe(3);
 
       // Owner lists requests (human), rejects Bob (human), Bob re-joins, Owner approves with invalid perm -> syntax, then valid --permissions read,write
       const reqHuman = await invoke(
@@ -4264,7 +4280,9 @@ describe(
         ownerEnv,
       );
       expect(pubByCid.code, pubByCid.err).toBe(0);
-      expect(pubByCid.out.trim()).toBe(docCid);
+      const copyArtifactCid = pubByCid.out.trim();
+      expect(copyArtifactCid).toBeTruthy();
+      expect(copyArtifactCid).not.toBe(docCid);
 
       const getByCidOut = join(cliRoot, "get-by-cid");
       const getByCid = await invoke(
@@ -4283,7 +4301,7 @@ describe(
       expect(getByPath.code, getByPath.err).toBe(0);
 
       const rmHuman = await invoke(
-        ["fs", "rm", "docs/copy.txt", "--expect", docCid],
+        ["fs", "rm", "docs/copy.txt", "--expect", copyArtifactCid],
         ownerState,
         ownerEnv,
       );
@@ -4389,9 +4407,10 @@ describe(
         ownerEnv,
       );
       expect(pubNamed.code, pubNamed.err).toBe(0);
+      const namedArtifactCid = pubNamed.out.trim();
 
       const pubExpect = await invoke(
-        ["fs", "publish", "docs/named", docCid, "--expect", docCid],
+        ["fs", "publish", "docs/named", docCid, "--expect", namedArtifactCid],
         ownerState,
         ownerEnv,
       );

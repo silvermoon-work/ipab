@@ -146,7 +146,12 @@ describe("Bundle result protocol", { tags: ["mock"] }, () => {
         const req = frame as Request;
         sent.push(req);
         callback(null);
-        emitter.emit("message", { version: 1, id: req.id, result });
+        emitter.emit("message", {
+          version: 1,
+          kind: "rpc.reply",
+          id: req.id,
+          result,
+        });
       },
       on(event, listener) {
         emitter.on(event, listener);

@@ -45,7 +45,10 @@ export const ALLOWED_SNAPSHOT_MIME_TYPES: readonly SafeSnapshotMimeType[] =
     "image/svg+xml",
   ]);
 
+export const PREVIEW_MANIFEST_VERSION = 0 as const;
+
 const PREVIEW_ALLOWED_KEYS = new Set([
+  "version",
   "title",
   "description",
   "layout",
@@ -555,6 +558,17 @@ function normalizeBundlePreviewCore(
       );
   }
 
+  let version: 0 | undefined;
+  if (Object.hasOwn(value, "version")) {
+    if (value.version !== PREVIEW_MANIFEST_VERSION)
+      throw new ContentBundleError(
+        "MANIFEST_INVALID",
+        `Unsupported preview manifest version; expected ${String(PREVIEW_MANIFEST_VERSION)}.`,
+        path,
+      );
+    version = PREVIEW_MANIFEST_VERSION;
+  }
+
   let title: string | undefined;
   if (Object.hasOwn(value, "title")) {
     title = assertValidString(
@@ -669,6 +683,7 @@ function normalizeBundlePreviewCore(
   }
 
   const preview: BundlePreviewMetadata = Object.freeze({
+    ...(version === undefined ? {} : { version }),
     ...(title === undefined ? {} : { title }),
     ...(description === undefined ? {} : { description }),
     ...(layout === undefined ? {} : { layout }),

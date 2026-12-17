@@ -234,6 +234,7 @@ export function buildStaticAssetCsp(
   const frameSrc =
     frameSrcParts.length > 0 ? frameSrcParts.join(" ") : "'none'";
   return (
+    `sandbox allow-scripts allow-forms; ` +
     `default-src 'none'; ` +
     `script-src 'unsafe-inline' 'wasm-unsafe-eval' ${scopedSource}; ` +
     `style-src 'unsafe-inline' ${scopedSource}; ` +
@@ -270,7 +271,9 @@ function writePlain(
   response
     .writeHead(statusCode, {
       "content-type": "text/plain; charset=utf-8",
-      "content-security-policy": "default-src 'none'; frame-src 'none';",
+      "content-security-policy":
+        "default-src 'none'; frame-src 'none'; frame-ancestors 'none';",
+      "x-frame-options": "DENY",
       "cache-control": "no-store",
       "referrer-policy": "no-referrer",
       "x-content-type-options": "nosniff",
@@ -468,6 +471,12 @@ export async function handleStaticAssetRequest(
   }
   const cspPolicy = resolveStaticAssetCspPolicy(cspPolicyInput);
 
+  // 200 OK /ui/r/<cid>/ responses intentionally omit X-Frame-Options and
+  // frame-ancestors so MCP Agent Hosts (VS Code / Claude Desktop) and
+  // ipab.embed child frames inside opaque-origin sandboxed parents can mount
+  // them, while HTTP CSP `sandbox allow-scripts allow-forms` (without
+  // allow-same-origin) enforces opaque-origin isolation on top-level and
+  // unsandboxed-iframe loads alike.
   const headers: Record<string, string> = {
     "content-type": mimeTypeForAssetPath(relPath),
     "content-length": String(result.bytes.byteLength),

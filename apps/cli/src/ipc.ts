@@ -29,7 +29,6 @@ import {
   type ShutdownRequestFrame,
   type ShutdownResponseFrame,
 } from "@ipab/app-protocol/protocol";
-import { IPAB_EMBED_CHANNEL_NAME } from "./daemon-embed-session.js";
 import { isSwarmRootSchema } from "./swarm-meta.js";
 import { CID } from "multiformats/cid";
 import { HostError, message, object } from "./errors.js";
@@ -153,10 +152,6 @@ export interface ContextHandlerOptions {
     swarm?: string,
   ) => Promise<Pick<BundleInspection, "cid" | "targetCid" | "swarm">>;
   readonly supportedTypes?: ReadonlySet<string>;
-  readonly explorerRead?: (
-    request: unknown,
-    signal: AbortSignal,
-  ) => Promise<unknown>;
   readonly consoleHandlers?: ContextConsoleHandlers;
   readonly reportOpenSession?: (
     report: unknown,
@@ -199,8 +194,6 @@ export class ContextHandler {
       ) => Promise<Pick<BundleInspection, "cid" | "targetCid" | "swarm">>)
     | undefined;
   readonly supportedTypes?: ReadonlySet<string> | undefined;
-  readonly explorerRead?:
-    ((request: unknown, signal: AbortSignal) => Promise<unknown>) | undefined;
   readonly consoleHandlers?: ContextConsoleHandlers | undefined;
   readonly reportOpenSession?:
     ((report: unknown, signal: AbortSignal) => Promise<void>) | undefined;
@@ -249,7 +242,6 @@ export class ContextHandler {
     this.appCid = options.appCid;
     this.resolveBundleReference = options.resolveBundleReference;
     this.supportedTypes = options.supportedTypes;
-    this.explorerRead = options.explorerRead;
     this.consoleHandlers = options.consoleHandlers;
     this.reportOpenSession = options.reportOpenSession;
     this.getOpenTarget = options.getOpenTarget;
@@ -342,10 +334,22 @@ export class ContextHandler {
     if (this.closed) throw new HostError("Context handler is closed.");
     signal.throwIfAborted();
     if (operation === "handshake") {
-      const clientCaps =
+      const handshakeData =
         args && typeof args === "object" && !Array.isArray(args)
-          ? (args as Record<string, unknown>).clientCapabilities
+          ? (args as Record<string, unknown>)
           : undefined;
+      const clientAbiVersion = handshakeData?.clientAbiVersion;
+      if (
+        typeof clientAbiVersion !== "number" ||
+        !Number.isSafeInteger(clientAbiVersion) ||
+        clientAbiVersion !== IPAB_ABI_VERSION
+      ) {
+        throw new IpabAbiError(
+          "ABI_UNSUPPORTED",
+          `Unsupported client ABI version: ${String(clientAbiVersion)}. Expected ${String(IPAB_ABI_VERSION)}.`,
+        );
+      }
+      const clientCaps = handshakeData?.clientCapabilities;
       this._supportsShutdownNegotiation =
         Array.isArray(clientCaps) &&
         clientCaps.some((cap) => cap === IPAB_SHUTDOWN_NEGOTIATION_CAPABILITY);
@@ -504,13 +508,6 @@ export class ContextHandler {
         cid: nodeCid,
         ...(Number.isSafeInteger(numericSize) ? { size: numericSize } : {}),
       };
-    }
-    if (operation === "explorerRead") {
-      if (!this.explorerRead)
-        throw new HostError(
-          "This host does not support local-only Explorer reads.",
-        );
-      return this.explorerRead(args, signal);
     }
     if (
       operation === "consoleQuery" ||
@@ -768,7 +765,7 @@ export class ContextHandler {
         resolveCid: (cid, options) =>
           this.store.block.get(cid.toString(), options),
       });
-      let bundle = shallow;
+      let bundle: Awaited<ReturnType<typeof openBundle>> = shallow;
       if (isSwarmRootSchema(shallow.schemaKey)) {
         this.shallowRoots.add(resolved.cid);
       } else {
@@ -786,7 +783,7 @@ export class ContextHandler {
         entry: bundle.manifest.entry,
         contentType: bundle.schema.type.contentType,
         schemaCid: bundle.schemaKey,
-        files: [...bundle.files],
+        files: bundle.shallow ? [...bundle.loadedFiles] : [...bundle.files],
       };
       if (Buffer.byteLength(JSON.stringify(result)) > 1024 * 1024)
         throw new HostError("Bundle inspection exceeds 1 MiB.");
@@ -1023,10 +1020,6 @@ export interface ContextServerOptions {
     swarm?: string,
   ) => Promise<Pick<BundleInspection, "cid" | "targetCid" | "swarm">>;
   readonly supportedTypes?: ReadonlySet<string>;
-  readonly explorerRead?: (
-    request: unknown,
-    signal: AbortSignal,
-  ) => Promise<unknown>;
   readonly consoleHandlers?: ContextConsoleHandlers;
   readonly reportOpenSession?: (
     report: unknown,
@@ -1134,9 +1127,6 @@ export class ContextServer {
       ...(options.supportedTypes !== undefined
         ? { supportedTypes: options.supportedTypes }
         : {}),
-      ...(options.explorerRead !== undefined
-        ? { explorerRead: options.explorerRead }
-        : {}),
       ...(options.consoleHandlers !== undefined
         ? { consoleHandlers: options.consoleHandlers }
         : {}),
@@ -1161,7 +1151,7 @@ export class ContextServer {
       ...(options.onDerivedBundle !== undefined
         ? { onDerivedBundle: options.onDerivedBundle }
         : {}),
-      enableChannels: true,
+      enableChannels: Boolean(options.channels && options.channels.size > 0),
       grantedCapabilities: this.grantedCapabilities,
     });
     this.child.on("message", this.receive);
@@ -1515,10 +1505,7 @@ export class ContextServer {
     result: { channelId: string; maxFrameBytes: number; sessionId?: string };
   }> {
     const data = object(args, "channel open request");
-    if (
-      typeof data.name !== "string" ||
-      (!isValidChannelName(data.name) && data.name !== IPAB_EMBED_CHANNEL_NAME)
-    ) {
+    if (typeof data.name !== "string" || !isValidChannelName(data.name)) {
       throw new IpabAbiError(
         "OPERATION_FAILED",
         `Invalid channel name: ${String(data.name)}.`,
@@ -1634,8 +1621,10 @@ export class ContextServer {
     if (this.closed) {
       this.reply({
         version: 1,
+        kind: "rpc.reply",
         id: frame.id,
         error: "Context server is closed.",
+        errorCode: "OPERATION_FAILED",
       });
       return;
     }
@@ -1711,7 +1700,7 @@ export class ContextServer {
       })
       .then(
         (result) => {
-          this.reply({ version: 1, id: frame.id, result });
+          this.reply({ version: 1, kind: "rpc.reply", id: frame.id, result });
           openedChannel?.markOpenReplySent();
         },
         (error: unknown) => {
@@ -1727,6 +1716,7 @@ export class ContextServer {
               : undefined;
           this.reply({
             version: 1,
+            kind: "rpc.reply",
             id: frame.id,
             error: message(error),
             ...(errorCode ? { errorCode } : {}),

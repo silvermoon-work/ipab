@@ -81,16 +81,14 @@ export interface DaemonMcpBackend {
     readonly alias?: string;
     readonly swarmId?: string;
   }): Promise<Record<string, unknown>>;
-  swarmRemove(params: {
-    readonly swarm: string;
-  }): Promise<Record<string, unknown>>;
+  swarmRm(params: { readonly swarm: string }): Promise<Record<string, unknown>>;
   swarmProfileUpdate(params: {
     readonly swarm: string;
-    readonly displayName?: string;
-    readonly bio?: string;
+    readonly name?: string;
+    readonly description?: string;
   }): Promise<Record<string, unknown>>;
 
-  // File System
+  // File System & Bundles
   fsLs(params: {
     readonly target?: string;
     readonly swarm?: string;
@@ -111,7 +109,7 @@ export interface DaemonMcpBackend {
     readonly maxBytes?: number;
     readonly raw?: boolean;
   }): Promise<Record<string, unknown>>;
-  fsGet(params: {
+  bundleInspect(params: {
     readonly target: string;
     readonly filePath?: string;
     readonly maxBytes?: number;
@@ -119,18 +117,18 @@ export interface DaemonMcpBackend {
   fsSet(params: {
     readonly target: string;
     readonly cid: string;
-    readonly expectCid?: string;
+    readonly expectedCid?: string;
   }): Promise<Record<string, unknown>>;
   fsRm(params: {
     readonly target: string;
-    readonly expectCid?: string;
+    readonly expectedCid?: string;
   }): Promise<Record<string, unknown>>;
   fsSearch(params: {
     readonly query: string;
     readonly swarm?: string;
     readonly limit?: number;
   }): Promise<Record<string, unknown>>;
-  fsHistory(params: {
+  historyList(params: {
     readonly limit?: number;
     readonly target?: string;
     readonly status?: string;
@@ -166,8 +164,8 @@ export interface DaemonMcpBackend {
   // Profile & Host
   profileGet(): Promise<Record<string, unknown>>;
   profileUpdate(params: {
-    readonly displayName?: string;
-    readonly bio?: string;
+    readonly name?: string;
+    readonly description?: string;
   }): Promise<Record<string, unknown>>;
   configGet(params: {
     readonly key?: string;
@@ -187,12 +185,12 @@ export interface DaemonMcpBackend {
     readonly appRef: string;
     readonly swarm?: string;
     readonly replace?: boolean;
-    readonly expectCid?: string;
+    readonly expectedCid?: string;
   }): Promise<Record<string, unknown>>;
   appRm(params: {
     readonly name: string;
     readonly swarm?: string;
-    readonly expectCid?: string;
+    readonly expectedCid?: string;
   }): Promise<Record<string, unknown>>;
   bindingList(params: {
     readonly swarm?: string;
@@ -204,15 +202,18 @@ export interface DaemonMcpBackend {
     readonly target?: string;
     readonly swarm?: string;
   }): Promise<Record<string, unknown>>;
-  appResolve(params: {
+  bindingResolve(params: {
     readonly target?: string;
     readonly schemaCid?: string;
     readonly swarm?: string;
   }): Promise<Record<string, unknown>>;
-  appAssociate(params: {
-    readonly action: "set" | "remove";
+  bindingSet(params: {
     readonly schemaCid: string;
-    readonly appRef?: string;
+    readonly appRef: string;
+    readonly swarm?: string;
+  }): Promise<Record<string, unknown>>;
+  bindingRm(params: {
+    readonly schemaCid: string;
     readonly swarm?: string;
   }): Promise<Record<string, unknown>>;
 
@@ -225,10 +226,14 @@ export interface DaemonMcpBackend {
     readonly swarm?: string;
   }): Promise<Record<string, unknown>>;
   templateSet(params: {
-    readonly action: "set" | "remove";
     readonly name: string;
-    readonly cid?: string;
+    readonly cid: string;
     readonly swarm?: string;
+  }): Promise<Record<string, unknown>>;
+  templateRm(params: {
+    readonly name: string;
+    readonly swarm?: string;
+    readonly expectedCid?: string;
   }): Promise<Record<string, unknown>>;
 
   // Skills
@@ -241,9 +246,13 @@ export interface DaemonMcpBackend {
     readonly swarm?: string;
   }): Promise<Record<string, unknown>>;
   skillSet(params: {
-    readonly action: "set" | "remove";
     readonly name: string;
-    readonly cid?: string;
+    readonly cid: string;
+    readonly schemaCid?: string;
+    readonly swarm?: string;
+  }): Promise<Record<string, unknown>>;
+  skillRm(params: {
+    readonly name: string;
     readonly schemaCid?: string;
     readonly swarm?: string;
   }): Promise<Record<string, unknown>>;
@@ -257,6 +266,9 @@ export interface DaemonMcpServerOptions {
   readonly serverInfo?: { readonly name: string; readonly version: string };
   readonly maxBodyBytes?: number;
   readonly enableJsonResponse?: boolean;
+  readonly viewportIdleTimeoutMs?: number;
+  readonly viewportSweepIntervalMs?: number;
+  readonly maxViewports?: number;
 }
 
 const SESSION_UI_META: Record<string, unknown> = {
@@ -274,6 +286,13 @@ export const DAEMON_STATIC_TOOLS: readonly Tool[] = [
       properties: {},
       additionalProperties: false,
     },
+    outputSchema: {
+      type: "object",
+      properties: {
+        swarms: { type: "array" },
+        defaultSwarm: { type: "string" },
+      },
+    },
     annotations: { readOnlyHint: true },
   },
   {
@@ -285,10 +304,18 @@ export const DAEMON_STATIC_TOOLS: readonly Tool[] = [
         swarm: {
           type: "string",
           description:
-            "Swarm alias or URL (defaults to current default Swarm).",
+            "Optional Swarm alias or URL (defaults to current default Swarm).",
         },
       },
       additionalProperties: false,
+    },
+    outputSchema: {
+      type: "object",
+      properties: {
+        swarm: { type: "string" },
+        reachable: { type: "boolean" },
+        headCid: { type: ["string", "null"] },
+      },
     },
     annotations: { readOnlyHint: true },
   },
@@ -301,10 +328,17 @@ export const DAEMON_STATIC_TOOLS: readonly Tool[] = [
         swarm: {
           type: "string",
           description:
-            "Swarm alias or URL (defaults to current default Swarm).",
+            "Optional Swarm alias or URL (defaults to current default Swarm).",
         },
       },
       additionalProperties: false,
+    },
+    outputSchema: {
+      type: "object",
+      properties: {
+        swarm: { type: "string" },
+        members: { type: "array" },
+      },
     },
     annotations: { readOnlyHint: true },
   },
@@ -318,10 +352,17 @@ export const DAEMON_STATIC_TOOLS: readonly Tool[] = [
         swarm: {
           type: "string",
           description:
-            "Swarm alias or URL (defaults to current default Swarm).",
+            "Optional Swarm alias or URL (defaults to current default Swarm).",
         },
       },
       additionalProperties: false,
+    },
+    outputSchema: {
+      type: "object",
+      properties: {
+        swarm: { type: "string" },
+        headCid: { type: ["string", "null"] },
+      },
     },
     annotations: { readOnlyHint: true },
   },
@@ -334,10 +375,18 @@ export const DAEMON_STATIC_TOOLS: readonly Tool[] = [
         swarm: {
           type: "string",
           description:
-            "Swarm alias or URL (defaults to current default Swarm).",
+            "Optional Swarm alias or URL (defaults to current default Swarm).",
         },
       },
       additionalProperties: false,
+    },
+    outputSchema: {
+      type: "object",
+      properties: {
+        swarm: { type: "string" },
+        updated: { type: "boolean" },
+        headCid: { type: ["string", "null"] },
+      },
     },
   },
   {
@@ -379,6 +428,14 @@ export const DAEMON_STATIC_TOOLS: readonly Tool[] = [
       required: ["url", "owner"],
       additionalProperties: false,
     },
+    outputSchema: {
+      type: "object",
+      properties: {
+        requestId: { type: "string" },
+        url: { type: "string" },
+        alias: { type: "string" },
+      },
+    },
   },
   {
     name: "swarm_connect",
@@ -407,9 +464,18 @@ export const DAEMON_STATIC_TOOLS: readonly Tool[] = [
       required: ["url", "owner"],
       additionalProperties: false,
     },
+    outputSchema: {
+      type: "object",
+      properties: {
+        alias: { type: "string" },
+        url: { type: "string" },
+        seq: { type: "number" },
+        headCid: { type: "string" },
+      },
+    },
   },
   {
-    name: "swarm_remove",
+    name: "swarm_rm",
     description:
       'Remove a locally registered Remote Hub Swarm entry. Only removes local registration; never deletes remote Hub data. Refuses to remove the built-in "local" Swarm.',
     inputSchema: {
@@ -424,11 +490,19 @@ export const DAEMON_STATIC_TOOLS: readonly Tool[] = [
       required: ["swarm"],
       additionalProperties: false,
     },
+    outputSchema: {
+      type: "object",
+      properties: {
+        removed: { type: "string" },
+        url: { type: "string" },
+        localRegistrationOnly: { type: "boolean" },
+      },
+    },
   },
   {
     name: "swarm_profile_update",
     description:
-      "Update the current account's member display profile on a specific Remote Hub Swarm.",
+      "Update the current account's member profile (name and/or description) on a specific Remote Hub Swarm.",
     inputSchema: {
       type: "object",
       properties: {
@@ -436,22 +510,27 @@ export const DAEMON_STATIC_TOOLS: readonly Tool[] = [
           type: "string",
           description: "Remote Hub Swarm alias, URL, or swarmId.",
         },
-        displayName: {
+        name: {
           type: "string",
           description: "Member display name on this Remote Hub Swarm.",
         },
-        bio: {
+        description: {
           type: "string",
-          description:
-            "Optional member bio / description on this Remote Hub Swarm.",
+          description: "Optional member description on this Remote Hub Swarm.",
         },
       },
       required: ["swarm"],
       additionalProperties: false,
     },
+    outputSchema: {
+      type: "object",
+      properties: {
+        updated: { type: "boolean" },
+      },
+    },
   },
 
-  // ---- 2. File System ----
+  // ---- 2. File System & Bundles ----
   {
     name: "fs_ls",
     description:
@@ -464,7 +543,11 @@ export const DAEMON_STATIC_TOOLS: readonly Tool[] = [
           description:
             "Optional target URI (ipab://<swarm>/<path> or ipfs://<CID>[/<subpath>]) or path.",
         },
-        swarm: { type: "string", description: "Swarm alias or URL." },
+        swarm: {
+          type: "string",
+          description:
+            "Optional Swarm alias or URL (defaults to current default Swarm).",
+        },
         path: {
           type: "string",
           description: "Directory path inside the Swarm (default: /).",
@@ -480,12 +563,19 @@ export const DAEMON_STATIC_TOOLS: readonly Tool[] = [
       },
       additionalProperties: false,
     },
+    outputSchema: {
+      type: "object",
+      properties: {
+        entries: { type: "array" },
+        path: { type: "string" },
+      },
+    },
     annotations: { readOnlyHint: true },
   },
   {
     name: "fs_stat",
     description:
-      "Read metadata and current bound target CID for a Swarm path, ipab:// URI, or ipfs://<CID>[/<subpath>] URI (supports ordinary files, directories, raw/cbor blocks, and Bundles). Use fs_stat.cid as expectCid for fs_set and fs_rm optimistic locking.",
+      "Read metadata and current bound target CID for a Swarm path, ipab:// URI, or ipfs://<CID>[/<subpath>] URI (supports ordinary files, directories, raw/cbor blocks, and Bundles). Use fs_stat.cid as expectedCid for fs_set and fs_rm optimistic locking.",
     inputSchema: {
       type: "object",
       properties: {
@@ -494,10 +584,22 @@ export const DAEMON_STATIC_TOOLS: readonly Tool[] = [
           description:
             "Target URI (ipab://<swarm>/<path>, ipfs://<CID>[/<subpath>]), CID, or path.",
         },
-        swarm: { type: "string", description: "Swarm alias or URL." },
+        swarm: {
+          type: "string",
+          description:
+            "Optional Swarm alias or URL (defaults to current default Swarm).",
+        },
         path: { type: "string", description: "Path inside the Swarm." },
       },
       additionalProperties: false,
+    },
+    outputSchema: {
+      type: "object",
+      properties: {
+        target: { type: "string" },
+        exists: { type: "boolean" },
+        cid: { type: ["string", "null"] },
+      },
     },
     annotations: { readOnlyHint: true },
   },
@@ -513,7 +615,11 @@ export const DAEMON_STATIC_TOOLS: readonly Tool[] = [
           description:
             "Target URI (ipab://<swarm>/<path> or ipfs://<CID>[/<subpath>]) or path.",
         },
-        swarm: { type: "string", description: "Optional Swarm alias or URL." },
+        swarm: {
+          type: "string",
+          description:
+            "Optional Swarm alias or URL (defaults to current default Swarm).",
+        },
         path: { type: "string", description: "Path inside the Swarm." },
         offset: {
           type: "integer",
@@ -533,12 +639,21 @@ export const DAEMON_STATIC_TOOLS: readonly Tool[] = [
       },
       additionalProperties: false,
     },
+    outputSchema: {
+      type: "object",
+      properties: {
+        cid: { type: "string" },
+        bytesRead: { type: "number" },
+        encoding: { type: "string" },
+        truncated: { type: "boolean" },
+      },
+    },
     annotations: { readOnlyHint: true },
   },
   {
-    name: "fs_get",
+    name: "bundle_inspect",
     description:
-      "Inspect a Bundle's structure and manifest or read a file inside a Bundle by target URI, CID, or builtin:// URI. Note: fs_get unwraps published Artifacts to their inner Content Bundle CID (use fs_stat.cid, not fs_get.cid, for expectCid CAS checks). For ordinary non-Bundle UnixFS files or raw blocks, use fs_cat instead.",
+      "Inspect a Bundle's structure and manifest or read a file inside a Bundle by target URI, CID, or builtin:// URI. Note: bundle_inspect unwraps published Artifacts to their inner Content Bundle CID (use fs_stat.cid, not bundle_inspect.cid, for expectedCid CAS checks). For ordinary non-Bundle UnixFS files or raw blocks, use fs_cat instead.",
     inputSchema: {
       type: "object",
       properties: {
@@ -560,12 +675,19 @@ export const DAEMON_STATIC_TOOLS: readonly Tool[] = [
       required: ["target"],
       additionalProperties: false,
     },
+    outputSchema: {
+      type: "object",
+      properties: {
+        cid: { type: "string" },
+        schemaCid: { type: ["string", "null"] },
+      },
+    },
     annotations: { readOnlyHint: true },
   },
   {
     name: "fs_set",
     description:
-      "Bind a CID to a Swarm path (supports optimistic locking via expectCid; pass fs_stat.cid as expectCid).",
+      "Bind a CID to a Swarm path (supports optimistic locking via expectedCid; pass fs_stat.cid as expectedCid).",
     inputSchema: {
       type: "object",
       properties: {
@@ -574,7 +696,7 @@ export const DAEMON_STATIC_TOOLS: readonly Tool[] = [
           description: "Target URI (ipab://<swarm>/<path>).",
         },
         cid: { type: "string", description: "Content CID to bind." },
-        expectCid: {
+        expectedCid: {
           type: "string",
           description:
             "Optional expected current bound target CID from fs_stat.cid for CAS check.",
@@ -583,11 +705,20 @@ export const DAEMON_STATIC_TOOLS: readonly Tool[] = [
       required: ["target", "cid"],
       additionalProperties: false,
     },
+    outputSchema: {
+      type: "object",
+      properties: {
+        target: { type: "string" },
+        cid: { type: "string" },
+        previousCid: { type: ["string", "null"] },
+        headCid: { type: ["string", "null"] },
+      },
+    },
   },
   {
     name: "fs_rm",
     description:
-      "Remove a path binding from a Swarm namespace (supports optimistic locking via expectCid; pass fs_stat.cid as expectCid).",
+      "Remove a path binding from a Swarm namespace (supports optimistic locking via expectedCid; pass fs_stat.cid as expectedCid).",
     inputSchema: {
       type: "object",
       properties: {
@@ -595,7 +726,7 @@ export const DAEMON_STATIC_TOOLS: readonly Tool[] = [
           type: "string",
           description: "Target URI (ipab://<swarm>/<path>).",
         },
-        expectCid: {
+        expectedCid: {
           type: "string",
           description:
             "Optional expected current bound target CID from fs_stat.cid for CAS check.",
@@ -603,6 +734,14 @@ export const DAEMON_STATIC_TOOLS: readonly Tool[] = [
       },
       required: ["target"],
       additionalProperties: false,
+    },
+    outputSchema: {
+      type: "object",
+      properties: {
+        target: { type: "string" },
+        removedCid: { type: ["string", "null"] },
+        headCid: { type: ["string", "null"] },
+      },
     },
   },
   {
@@ -613,7 +752,11 @@ export const DAEMON_STATIC_TOOLS: readonly Tool[] = [
       type: "object",
       properties: {
         query: { type: "string", description: "Search query string." },
-        swarm: { type: "string", description: "Swarm alias or URL." },
+        swarm: {
+          type: "string",
+          description:
+            "Optional Swarm alias or URL (defaults to current default Swarm).",
+        },
         limit: {
           type: "integer",
           minimum: 1,
@@ -624,10 +767,17 @@ export const DAEMON_STATIC_TOOLS: readonly Tool[] = [
       required: ["query"],
       additionalProperties: false,
     },
+    outputSchema: {
+      type: "object",
+      properties: {
+        items: { type: "array" },
+        swarm: { type: "string" },
+      },
+    },
     annotations: { readOnlyHint: true },
   },
   {
-    name: "fs_history",
+    name: "history_list",
     description: "Query execution run history and output CIDs.",
     inputSchema: {
       type: "object",
@@ -648,6 +798,12 @@ export const DAEMON_STATIC_TOOLS: readonly Tool[] = [
         },
       },
       additionalProperties: false,
+    },
+    outputSchema: {
+      type: "object",
+      properties: {
+        runs: { type: "array" },
+      },
     },
     annotations: { readOnlyHint: true },
   },
@@ -692,14 +848,14 @@ export const DAEMON_STATIC_TOOLS: readonly Tool[] = [
   {
     name: "session_exec",
     description:
-      'Run a standalone App Bundle as an active Session and directly render its embedded MCP Apps UI in the host (openBrowser defaults to false). Do NOT call session_view immediately afterward; this tool already renders the UI panel. Use "builtin://console" for the interactive System Console once installed from silvermoon-work/ipab-apps and configured via console.cid.',
+      'Run a standalone App Bundle as an active Session and directly render its embedded MCP Apps UI in the host (openBrowser defaults to false). Do NOT call session_view immediately afterward; this tool already renders the UI panel. Use "builtin://console" for the interactive System Console once installed from silvermoon-work/ipab-apps and configured via console.cid. Apps declaring session.singleton reuse their active/detached Daemon session; ordinary Apps start independently. The result includes reused.',
     inputSchema: {
       type: "object",
       properties: {
         app: {
           type: "string",
           description:
-            'App CID, ipab:// URI, local path, or builtin:// URI (e.g. "builtin://console" for the System Console when console.cid is configured).',
+            'App CID, ipab:// URI, ipfs:// CID URI, local path, or builtin:// URI (e.g. "builtin://console" for the System Console when console.cid is configured).',
         },
         swarm: { type: "string", description: "Optional Swarm alias or URL." },
         argv: {
@@ -768,11 +924,19 @@ export const DAEMON_STATIC_TOOLS: readonly Tool[] = [
         sessionId: {
           type: "string",
           description:
-            "Canonical Run/Session UUID (e.g. 550e8400-e29b-41d4-a716-446655440000); legacy sN IDs are also resolved for compatibility.",
+            "Canonical Run/Session UUID (e.g. 550e8400-e29b-41d4-a716-446655440000).",
         },
       },
       required: ["sessionId"],
       additionalProperties: false,
+    },
+    outputSchema: {
+      type: "object",
+      properties: {
+        session: { type: "object" },
+        tools: { type: "array" },
+        views: { type: "array" },
+      },
     },
     annotations: { readOnlyHint: true },
   },
@@ -785,8 +949,7 @@ export const DAEMON_STATIC_TOOLS: readonly Tool[] = [
       properties: {
         sessionId: {
           type: "string",
-          description:
-            "Canonical Run/Session UUID (legacy sN IDs are also resolved for compatibility).",
+          description: "Canonical Run/Session UUID.",
         },
         note: {
           type: ["string", "null"],
@@ -803,6 +966,15 @@ export const DAEMON_STATIC_TOOLS: readonly Tool[] = [
       required: ["sessionId", "note", "expectedNoteVersion"],
       additionalProperties: false,
     },
+    outputSchema: {
+      type: "object",
+      properties: {
+        sessionId: { type: "string" },
+        note: { type: ["string", "null"] },
+        noteVersion: { type: "number" },
+        changed: { type: "boolean" },
+      },
+    },
     annotations: {
       readOnlyHint: false,
       destructiveHint: false,
@@ -818,8 +990,7 @@ export const DAEMON_STATIC_TOOLS: readonly Tool[] = [
       properties: {
         sessionId: {
           type: "string",
-          description:
-            "Canonical Run/Session UUID (legacy sN IDs are also resolved for compatibility).",
+          description: "Canonical Run/Session UUID.",
         },
         limit: {
           type: "integer",
@@ -1012,18 +1183,39 @@ export const DAEMON_STATIC_TOOLS: readonly Tool[] = [
       properties: {},
       additionalProperties: false,
     },
+    outputSchema: {
+      type: "object",
+      properties: {
+        identityId: { type: "string" },
+        name: { type: "string" },
+        description: { type: "string" },
+        swarmsCount: { type: "number" },
+      },
+    },
     annotations: { readOnlyHint: true },
   },
   {
     name: "profile_update",
-    description: "Update user profile fields (displayName and/or bio).",
+    description: "Update user profile fields (name and/or description).",
     inputSchema: {
       type: "object",
       properties: {
-        displayName: { type: "string", description: "Display name." },
-        bio: { type: "string", description: "Short bio / description." },
+        name: { type: "string", description: "Display name." },
+        description: {
+          type: "string",
+          description: "Short profile description.",
+        },
       },
       additionalProperties: false,
+    },
+    outputSchema: {
+      type: "object",
+      properties: {
+        identityId: { type: "string" },
+        name: { type: "string" },
+        description: { type: "string" },
+        updated: { type: "boolean" },
+      },
     },
   },
   {
@@ -1037,6 +1229,12 @@ export const DAEMON_STATIC_TOOLS: readonly Tool[] = [
       },
       additionalProperties: false,
     },
+    outputSchema: {
+      type: "object",
+      properties: {
+        items: { type: "array" },
+      },
+    },
     annotations: { readOnlyHint: true },
   },
   {
@@ -1047,6 +1245,15 @@ export const DAEMON_STATIC_TOOLS: readonly Tool[] = [
       type: "object",
       properties: {},
       additionalProperties: false,
+    },
+    outputSchema: {
+      type: "object",
+      properties: {
+        pid: { type: "number" },
+        stateDir: { type: "string" },
+        startedAt: { type: "string" },
+        activeSessions: { type: "number" },
+      },
     },
     annotations: { readOnlyHint: true },
   },
@@ -1059,7 +1266,11 @@ export const DAEMON_STATIC_TOOLS: readonly Tool[] = [
     inputSchema: {
       type: "object",
       properties: {
-        swarm: { type: "string", description: "Swarm alias or URL." },
+        swarm: {
+          type: "string",
+          description:
+            "Optional Swarm alias or URL (defaults to current default Swarm).",
+        },
         query: {
           type: "string",
           description:
@@ -1067,6 +1278,12 @@ export const DAEMON_STATIC_TOOLS: readonly Tool[] = [
         },
       },
       additionalProperties: false,
+    },
+    outputSchema: {
+      type: "object",
+      properties: {
+        apps: { type: "array" },
+      },
     },
     annotations: { readOnlyHint: true },
   },
@@ -1082,10 +1299,20 @@ export const DAEMON_STATIC_TOOLS: readonly Tool[] = [
           description:
             "App name in ipab/apps/<name>, ipab:// URI, or exact App Bundle CID (use the full App CID directly for registry-only Apps).",
         },
-        swarm: { type: "string", description: "Swarm alias or URL." },
+        swarm: {
+          type: "string",
+          description:
+            "Optional Swarm alias or URL (defaults to current default Swarm).",
+        },
       },
       required: ["app"],
       additionalProperties: false,
+    },
+    outputSchema: {
+      type: "object",
+      properties: {
+        app: { type: "object" },
+      },
     },
     annotations: { readOnlyHint: true },
   },
@@ -1105,13 +1332,17 @@ export const DAEMON_STATIC_TOOLS: readonly Tool[] = [
           description:
             "App Bundle CID, ipab:// URI, builtin:// reference, local .car file path, or local Bundle directory path.",
         },
-        swarm: { type: "string", description: "Swarm alias or URL." },
+        swarm: {
+          type: "string",
+          description:
+            "Optional Swarm alias or URL (defaults to current default Swarm).",
+        },
         replace: {
           type: "boolean",
           description:
-            "Overwrite an existing App entry with a different CID (mutually exclusive with expectCid).",
+            "Overwrite an existing App entry with a different CID (mutually exclusive with expectedCid).",
         },
-        expectCid: {
+        expectedCid: {
           type: "string",
           description:
             "Expected current CID for CAS protection (mutually exclusive with replace).",
@@ -1119,6 +1350,15 @@ export const DAEMON_STATIC_TOOLS: readonly Tool[] = [
       },
       required: ["name", "appRef"],
       additionalProperties: false,
+    },
+    outputSchema: {
+      type: "object",
+      properties: {
+        name: { type: "string" },
+        path: { type: "string" },
+        cid: { type: "string" },
+        updated: { type: "boolean" },
+      },
     },
   },
   {
@@ -1132,14 +1372,25 @@ export const DAEMON_STATIC_TOOLS: readonly Tool[] = [
           type: "string",
           description: "Short App name to remove.",
         },
-        swarm: { type: "string", description: "Swarm alias or URL." },
-        expectCid: {
+        swarm: {
+          type: "string",
+          description:
+            "Optional Swarm alias or URL (defaults to current default Swarm).",
+        },
+        expectedCid: {
           type: "string",
           description: "Optional expected current CID for CAS protection.",
         },
       },
       required: ["name"],
       additionalProperties: false,
+    },
+    outputSchema: {
+      type: "object",
+      properties: {
+        name: { type: "string" },
+        removedCid: { type: "string" },
+      },
     },
   },
   {
@@ -1149,7 +1400,11 @@ export const DAEMON_STATIC_TOOLS: readonly Tool[] = [
     inputSchema: {
       type: "object",
       properties: {
-        swarm: { type: "string", description: "Swarm alias or URL." },
+        swarm: {
+          type: "string",
+          description:
+            "Optional Swarm alias or URL (defaults to current default Swarm).",
+        },
         query: {
           type: "string",
           description:
@@ -1162,6 +1417,12 @@ export const DAEMON_STATIC_TOOLS: readonly Tool[] = [
         },
       },
       additionalProperties: false,
+    },
+    outputSchema: {
+      type: "object",
+      properties: {
+        items: { type: "array" },
+      },
     },
     annotations: { readOnlyHint: true },
   },
@@ -1182,14 +1443,24 @@ export const DAEMON_STATIC_TOOLS: readonly Tool[] = [
           description:
             "Target Bundle CID or ipab:// URI whose Schema should be inspected (mutually exclusive with schemaCid).",
         },
-        swarm: { type: "string", description: "Swarm alias or URL." },
+        swarm: {
+          type: "string",
+          description:
+            "Optional Swarm alias or URL (defaults to current default Swarm).",
+        },
       },
       additionalProperties: false,
+    },
+    outputSchema: {
+      type: "object",
+      properties: {
+        schemaCid: { type: "string" },
+      },
     },
     annotations: { readOnlyHint: true },
   },
   {
-    name: "app_resolve",
+    name: "binding_resolve",
     description:
       "Resolve the default Open App (and candidate Apps / Schema / Type Skill metadata) for a target Bundle or Schema CID.",
     inputSchema: {
@@ -1204,23 +1475,29 @@ export const DAEMON_STATIC_TOOLS: readonly Tool[] = [
           description:
             'Explicit Schema CID or builtin://schema/<name> URI (e.g. "builtin://schema/node-app.v1").',
         },
-        swarm: { type: "string", description: "Swarm alias or URL." },
+        swarm: {
+          type: "string",
+          description:
+            "Optional Swarm alias or URL (defaults to current default Swarm).",
+        },
       },
       additionalProperties: false,
+    },
+    outputSchema: {
+      type: "object",
+      properties: {
+        schemaCid: { type: "string" },
+        appCid: { type: ["string", "null"] },
+      },
     },
     annotations: { readOnlyHint: true },
   },
   {
-    name: "app_associate",
-    description: "Set or remove a Schema-to-App default binding in a Swarm.",
+    name: "binding_set",
+    description: "Set a Schema-to-App default binding in a Swarm.",
     inputSchema: {
       type: "object",
       properties: {
-        action: {
-          type: "string",
-          enum: ["set", "remove"],
-          description: "Association action.",
-        },
         schemaCid: {
           type: "string",
           description:
@@ -1229,12 +1506,52 @@ export const DAEMON_STATIC_TOOLS: readonly Tool[] = [
         appRef: {
           type: "string",
           description:
-            "App name in ipab/apps/<name>, App CID, ipab:// URI, or builtin:// reference (required for set).",
+            "App name in ipab/apps/<name>, App CID, ipab:// URI, or builtin:// reference.",
         },
-        swarm: { type: "string", description: "Swarm alias or URL." },
+        swarm: {
+          type: "string",
+          description:
+            "Optional Swarm alias or URL (defaults to current default Swarm).",
+        },
       },
-      required: ["action", "schemaCid"],
+      required: ["schemaCid", "appRef"],
       additionalProperties: false,
+    },
+    outputSchema: {
+      type: "object",
+      properties: {
+        schemaCid: { type: "string" },
+        appCid: { type: "string" },
+        updated: { type: "boolean" },
+      },
+    },
+  },
+  {
+    name: "binding_rm",
+    description: "Remove a Schema-to-App default binding in a Swarm.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        schemaCid: {
+          type: "string",
+          description:
+            'Schema CID or builtin://schema/<name> URI (e.g. "builtin://schema/node-app.v1").',
+        },
+        swarm: {
+          type: "string",
+          description:
+            "Optional Swarm alias or URL (defaults to current default Swarm).",
+        },
+      },
+      required: ["schemaCid"],
+      additionalProperties: false,
+    },
+    outputSchema: {
+      type: "object",
+      properties: {
+        schemaCid: { type: "string" },
+        updated: { type: "boolean" },
+      },
     },
   },
 
@@ -1245,9 +1562,19 @@ export const DAEMON_STATIC_TOOLS: readonly Tool[] = [
     inputSchema: {
       type: "object",
       properties: {
-        swarm: { type: "string", description: "Swarm alias or URL." },
+        swarm: {
+          type: "string",
+          description:
+            "Optional Swarm alias or URL (defaults to current default Swarm).",
+        },
       },
       additionalProperties: false,
+    },
+    outputSchema: {
+      type: "object",
+      properties: {
+        templates: { type: "array" },
+      },
     },
     annotations: { readOnlyHint: true },
   },
@@ -1262,34 +1589,79 @@ export const DAEMON_STATIC_TOOLS: readonly Tool[] = [
           description:
             "Template name (short name or full Swarm path from template_list), CID, or ipab:// URI.",
         },
-        swarm: { type: "string", description: "Swarm alias or URL." },
+        swarm: {
+          type: "string",
+          description:
+            "Optional Swarm alias or URL (defaults to current default Swarm).",
+        },
       },
       required: ["template"],
       additionalProperties: false,
+    },
+    outputSchema: {
+      type: "object",
+      properties: {
+        name: { type: "string" },
+        cid: { type: "string" },
+      },
     },
     annotations: { readOnlyHint: true },
   },
   {
     name: "template_set",
-    description: "Register or remove a template binding in a Swarm.",
+    description: "Register or update a template binding in a Swarm.",
     inputSchema: {
       type: "object",
       properties: {
-        action: {
-          type: "string",
-          enum: ["set", "remove"],
-          description: "Template action.",
-        },
         name: { type: "string", description: "Template name." },
         cid: {
           type: "string",
-          description:
-            "Template Bundle CID or local source (required for set).",
+          description: "Template Bundle CID or local source.",
         },
-        swarm: { type: "string", description: "Swarm alias or URL." },
+        swarm: {
+          type: "string",
+          description:
+            "Optional Swarm alias or URL (defaults to current default Swarm).",
+        },
       },
-      required: ["action", "name"],
+      required: ["name", "cid"],
       additionalProperties: false,
+    },
+    outputSchema: {
+      type: "object",
+      properties: {
+        name: { type: "string" },
+        cid: { type: "string" },
+        updated: { type: "boolean" },
+      },
+    },
+  },
+  {
+    name: "template_rm",
+    description: "Remove a template binding from a Swarm.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        name: { type: "string", description: "Template name to remove." },
+        swarm: {
+          type: "string",
+          description:
+            "Optional Swarm alias or URL (defaults to current default Swarm).",
+        },
+        expectedCid: {
+          type: "string",
+          description: "Optional expected current CID for CAS protection.",
+        },
+      },
+      required: ["name"],
+      additionalProperties: false,
+    },
+    outputSchema: {
+      type: "object",
+      properties: {
+        name: { type: "string" },
+        updated: { type: "boolean" },
+      },
     },
   },
 
@@ -1300,13 +1672,23 @@ export const DAEMON_STATIC_TOOLS: readonly Tool[] = [
     inputSchema: {
       type: "object",
       properties: {
-        swarm: { type: "string", description: "Swarm alias or URL." },
+        swarm: {
+          type: "string",
+          description:
+            "Optional Swarm alias or URL (defaults to current default Swarm).",
+        },
         schemaCid: {
           type: "string",
           description: "Optional Schema CID to filter type-bound skills.",
         },
       },
       additionalProperties: false,
+    },
+    outputSchema: {
+      type: "object",
+      properties: {
+        skills: { type: "array" },
+      },
     },
     annotations: { readOnlyHint: true },
   },
@@ -1321,37 +1703,84 @@ export const DAEMON_STATIC_TOOLS: readonly Tool[] = [
           description:
             "Skill name (short name or full Swarm path from skill_list), CID, or ipab:// URI.",
         },
-        swarm: { type: "string", description: "Swarm alias or URL." },
+        swarm: {
+          type: "string",
+          description:
+            "Optional Swarm alias or URL (defaults to current default Swarm).",
+        },
       },
       required: ["skill"],
       additionalProperties: false,
+    },
+    outputSchema: {
+      type: "object",
+      properties: {
+        name: { type: "string" },
+        cid: { type: "string" },
+        content: { type: "string" },
+      },
     },
     annotations: { readOnlyHint: true },
   },
   {
     name: "skill_set",
-    description: "Register or remove a skill binding in a Swarm.",
+    description: "Register or update a skill binding in a Swarm.",
     inputSchema: {
       type: "object",
       properties: {
-        action: {
-          type: "string",
-          enum: ["set", "remove"],
-          description: "Skill action.",
-        },
         name: { type: "string", description: "Skill name." },
         cid: {
           type: "string",
-          description: "Skill Bundle CID or source (required for set).",
+          description: "Skill Bundle CID or source.",
         },
         schemaCid: {
           type: "string",
           description: "Optional Schema CID for type-bound skill.",
         },
-        swarm: { type: "string", description: "Swarm alias or URL." },
+        swarm: {
+          type: "string",
+          description:
+            "Optional Swarm alias or URL (defaults to current default Swarm).",
+        },
       },
-      required: ["action", "name"],
+      required: ["name", "cid"],
       additionalProperties: false,
+    },
+    outputSchema: {
+      type: "object",
+      properties: {
+        name: { type: "string" },
+        cid: { type: "string" },
+        updated: { type: "boolean" },
+      },
+    },
+  },
+  {
+    name: "skill_rm",
+    description: "Remove a skill binding from a Swarm.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        name: { type: "string", description: "Skill name to remove." },
+        schemaCid: {
+          type: "string",
+          description: "Optional Schema CID for type-bound skill.",
+        },
+        swarm: {
+          type: "string",
+          description:
+            "Optional Swarm alias or URL (defaults to current default Swarm).",
+        },
+      },
+      required: ["name"],
+      additionalProperties: false,
+    },
+    outputSchema: {
+      type: "object",
+      properties: {
+        name: { type: "string" },
+        updated: { type: "boolean" },
+      },
     },
   },
   {
@@ -1360,9 +1789,19 @@ export const DAEMON_STATIC_TOOLS: readonly Tool[] = [
     inputSchema: {
       type: "object",
       properties: {
-        swarm: { type: "string", description: "Swarm alias or URL." },
+        swarm: {
+          type: "string",
+          description:
+            "Optional Swarm alias or URL (defaults to current default Swarm).",
+        },
       },
       additionalProperties: false,
+    },
+    outputSchema: {
+      type: "object",
+      properties: {
+        synced: { type: "array" },
+      },
     },
   },
 ];
@@ -1564,11 +2003,6 @@ function normalizeErrorCode(cause: unknown): {
 
 function errResult(cause: unknown): CallToolResult {
   const normalized = normalizeErrorCode(cause);
-  const errorPayload: Record<string, unknown> = {
-    code: normalized.code,
-    message: normalized.message,
-    ...(normalized.details ?? {}),
-  };
   return {
     isError: true,
     content: [
@@ -1583,7 +2017,6 @@ function errResult(cause: unknown): CallToolResult {
       ...(normalized.details !== undefined
         ? { details: normalized.details }
         : {}),
-      error: errorPayload,
     },
   };
 }
@@ -1626,11 +2059,17 @@ async function readMcpJsonBody(
   }
 }
 
+const DEFAULT_VIEWPORT_IDLE_TIMEOUT_MS = 15 * 60 * 1000;
+const DEFAULT_MAX_VIEWPORTS = 64;
+
 interface ActiveViewport {
   readonly mcpSessionId: string;
   readonly server: Server;
   readonly transport: StreamableHTTPServerTransport;
   readonly createdAt: string;
+  lastActivityAt: number;
+  activeStreams: number;
+  readonly cleanup: () => void;
 }
 
 export class DaemonMcpServer {
@@ -1641,7 +2080,11 @@ export class DaemonMcpServer {
   };
   private readonly maxBodyBytes: number;
   private readonly enableJsonResponse: boolean;
+  private readonly viewportIdleTimeoutMs: number;
+  private readonly viewportSweepIntervalMs: number;
+  private readonly maxViewports: number;
   private readonly viewports = new Map<string, ActiveViewport>();
+  private sweepTimer: NodeJS.Timeout | undefined;
 
   constructor(options: DaemonMcpServerOptions) {
     this.backend = options.backend;
@@ -1651,13 +2094,100 @@ export class DaemonMcpServer {
     };
     this.maxBodyBytes = options.maxBodyBytes ?? MAX_MCP_BODY_BYTES;
     this.enableJsonResponse = options.enableJsonResponse ?? true;
+    const rawIdle =
+      options.viewportIdleTimeoutMs ?? DEFAULT_VIEWPORT_IDLE_TIMEOUT_MS;
+    this.viewportIdleTimeoutMs =
+      Number.isFinite(rawIdle) && rawIdle >= 0
+        ? Math.floor(rawIdle)
+        : DEFAULT_VIEWPORT_IDLE_TIMEOUT_MS;
+    const defaultSweep =
+      this.viewportIdleTimeoutMs > 0
+        ? Math.min(
+            30_000,
+            Math.max(50, Math.floor(this.viewportIdleTimeoutMs / 4)),
+          )
+        : 0;
+    const rawSweep = options.viewportSweepIntervalMs ?? defaultSweep;
+    this.viewportSweepIntervalMs =
+      Number.isFinite(rawSweep) && rawSweep > 0 ? Math.floor(rawSweep) : 0;
+    const rawMax = options.maxViewports ?? DEFAULT_MAX_VIEWPORTS;
+    this.maxViewports =
+      Number.isFinite(rawMax) && rawMax >= 1
+        ? Math.floor(rawMax)
+        : DEFAULT_MAX_VIEWPORTS;
+  }
+
+  private ensureSweepTimer(): void {
+    if (
+      this.sweepTimer ||
+      this.viewportIdleTimeoutMs <= 0 ||
+      this.viewportSweepIntervalMs <= 0 ||
+      this.viewports.size === 0
+    ) {
+      return;
+    }
+    this.sweepTimer = setInterval(() => {
+      void this.sweepIdleViewports();
+    }, this.viewportSweepIntervalMs);
+    this.sweepTimer.unref();
+  }
+
+  private stopSweepTimer(): void {
+    if (this.sweepTimer) {
+      clearInterval(this.sweepTimer);
+      this.sweepTimer = undefined;
+    }
+  }
+
+  private evictExpiredViewports(now = Date.now()): ActiveViewport[] {
+    if (this.viewportIdleTimeoutMs <= 0 || this.viewports.size === 0) {
+      return [];
+    }
+    const expired: ActiveViewport[] = [];
+    for (const vp of this.viewports.values()) {
+      if (
+        vp.activeStreams === 0 &&
+        now - vp.lastActivityAt >= this.viewportIdleTimeoutMs
+      ) {
+        expired.push(vp);
+      }
+    }
+    for (const vp of expired) {
+      vp.cleanup();
+    }
+    if (this.viewports.size === 0) {
+      this.stopSweepTimer();
+    }
+    return expired;
+  }
+
+  async sweepIdleViewports(now = Date.now()): Promise<number> {
+    const expired = this.evictExpiredViewports(now);
+    if (expired.length === 0) return 0;
+    await Promise.allSettled(
+      expired.map(async (vp) => {
+        await vp.transport.close().catch(() => {});
+        await vp.server.close().catch(() => {});
+      }),
+    );
+    return expired.length;
   }
 
   hasActiveViewports(): boolean {
+    const expired = this.evictExpiredViewports();
+    for (const vp of expired) {
+      void vp.transport.close().catch(() => {});
+      void vp.server.close().catch(() => {});
+    }
     return this.viewports.size > 0;
   }
 
   activeViewportCount(): number {
+    const expired = this.evictExpiredViewports();
+    for (const vp of expired) {
+      void vp.transport.close().catch(() => {});
+      void vp.server.close().catch(() => {});
+    }
     return this.viewports.size;
   }
 
@@ -1823,9 +2353,9 @@ export class DaemonMcpServer {
           data,
         );
       }
-      case "swarm_remove": {
+      case "swarm_rm": {
         const swarm = strArg(args, "swarm", true);
-        const data = await backend.swarmRemove({ swarm });
+        const data = await backend.swarmRm({ swarm });
         return okResult(
           `Removed local registration for Remote Hub Swarm ${displayVal(data.removed)} (remote data untouched).`,
           data,
@@ -1833,12 +2363,12 @@ export class DaemonMcpServer {
       }
       case "swarm_profile_update": {
         const swarm = strArg(args, "swarm", true);
-        const displayName = strArg(args, "displayName");
-        const bio = strArg(args, "bio");
+        const profileName = strArg(args, "name");
+        const description = strArg(args, "description");
         const data = await backend.swarmProfileUpdate({
           swarm,
-          ...(displayName !== undefined ? { displayName } : {}),
-          ...(bio !== undefined ? { bio } : {}),
+          ...(profileName !== undefined ? { name: profileName } : {}),
+          ...(description !== undefined ? { description } : {}),
         });
         return okResult(
           `Updated member profile on Hub Swarm ${displayVal(data.alias, swarm)} (seq=${displayVal(data.seq)}, headCid=${displayVal(data.headCid)}).`,
@@ -1908,11 +2438,11 @@ export class DaemonMcpServer {
           data,
         );
       }
-      case "fs_get": {
+      case "bundle_inspect": {
         const target = strArg(args, "target", true);
         const filePath = strArg(args, "filePath");
         const maxBytes = numArg(args, "maxBytes");
-        const data = await backend.fsGet({
+        const data = await backend.bundleInspect({
           target,
           ...(filePath !== undefined ? { filePath } : {}),
           ...(maxBytes !== undefined ? { maxBytes } : {}),
@@ -1927,11 +2457,11 @@ export class DaemonMcpServer {
       case "fs_set": {
         const target = strArg(args, "target", true);
         const cid = strArg(args, "cid", true);
-        const expectCid = strArg(args, "expectCid");
+        const expectedCid = strArg(args, "expectedCid");
         const data = await backend.fsSet({
           target,
           cid,
-          ...(expectCid !== undefined ? { expectCid } : {}),
+          ...(expectedCid !== undefined ? { expectedCid } : {}),
         });
         return okResult(
           `Bound ${displayVal(data.target, target)} to ${displayVal(data.cid, cid)}.`,
@@ -1940,10 +2470,10 @@ export class DaemonMcpServer {
       }
       case "fs_rm": {
         const target = strArg(args, "target", true);
-        const expectCid = strArg(args, "expectCid");
+        const expectedCid = strArg(args, "expectedCid");
         const data = await backend.fsRm({
           target,
-          ...(expectCid !== undefined ? { expectCid } : {}),
+          ...(expectedCid !== undefined ? { expectedCid } : {}),
         });
         return okResult(
           `Removed ${displayVal(data.target, target)} (removedCid=${displayVal(data.removedCid, "none")}).`,
@@ -1965,11 +2495,11 @@ export class DaemonMcpServer {
           data,
         );
       }
-      case "fs_history": {
+      case "history_list": {
         const limit = numArg(args, "limit");
         const target = strArg(args, "target");
         const status = strArg(args, "status");
-        const data = await backend.fsHistory({
+        const data = await backend.historyList({
           ...(limit !== undefined ? { limit } : {}),
           ...(target !== undefined ? { target } : {}),
           ...(status !== undefined ? { status } : {}),
@@ -2054,6 +2584,7 @@ export class DaemonMcpServer {
         const payload: Record<string, unknown> = {
           sessionId: s.sessionId,
           mode: "exec",
+          reused: launched.reused,
           status: s.status,
           appCid: s.appCid,
           readOnly: s.readOnly,
@@ -2067,7 +2598,7 @@ export class DaemonMcpServer {
             ? " Embedded MCP Apps UI is already rendered in the host (do not call session_view)."
             : "";
         return okResult(
-          `Started exec session ${s.sessionId} (${s.appCid ?? app}). Tools: ${toolNames}.${uiNotice}${s.webUrl ? ` Web UI: ${s.webUrl}` : ""}`,
+          `${launched.reused ? "Reused" : "Started"} exec session ${s.sessionId} (${s.appCid ?? app}). Tools: ${toolNames}.${uiNotice}${s.webUrl ? ` Web UI: ${s.webUrl}` : ""}`,
           payload,
           true,
         );
@@ -2458,16 +2989,16 @@ export class DaemonMcpServer {
       case "profile_get": {
         const data = await backend.profileGet();
         return okResult(
-          `Identity ${displayVal(data.identityId)} (${displayVal(data.displayName, "unnamed")}).`,
+          `Identity ${displayVal(data.identityId)} (${displayVal(data.name, "unnamed")}).`,
           data,
         );
       }
       case "profile_update": {
-        const displayName = strArg(args, "displayName");
-        const bio = strArg(args, "bio");
+        const profileName = strArg(args, "name");
+        const description = strArg(args, "description");
         const data = await backend.profileUpdate({
-          ...(displayName !== undefined ? { displayName } : {}),
-          ...(bio !== undefined ? { bio } : {}),
+          ...(profileName !== undefined ? { name: profileName } : {}),
+          ...(description !== undefined ? { description } : {}),
         });
         return okResult(
           `Updated profile for ${displayVal(data.identityId)}.`,
@@ -2535,19 +3066,19 @@ export class DaemonMcpServer {
           "appRef",
           "swarm",
           "replace",
-          "expectCid",
+          "expectedCid",
         ]);
         const appName = strArg(args, "name", true);
         const appRef = strArg(args, "appRef", true);
         const swarm = strArg(args, "swarm");
         const replace = boolArg(args, "replace");
-        const expectCid = strArg(args, "expectCid");
+        const expectedCid = strArg(args, "expectedCid");
         const data = await backend.appSet({
           name: appName,
           appRef,
           ...(swarm !== undefined ? { swarm } : {}),
           ...(replace !== undefined ? { replace } : {}),
-          ...(expectCid !== undefined ? { expectCid } : {}),
+          ...(expectedCid !== undefined ? { expectedCid } : {}),
         });
         return okResult(
           `App "${appName}" set to ${displayVal(data.cid)} at ${displayVal(data.path)} (updated=${displayVal(data.updated, "true")}).`,
@@ -2555,14 +3086,14 @@ export class DaemonMcpServer {
         );
       }
       case "app_rm": {
-        assertAllowedArgs(args, ["name", "swarm", "expectCid"]);
+        assertAllowedArgs(args, ["name", "swarm", "expectedCid"]);
         const appName = strArg(args, "name", true);
         const swarm = strArg(args, "swarm");
-        const expectCid = strArg(args, "expectCid");
+        const expectedCid = strArg(args, "expectedCid");
         const data = await backend.appRm({
           name: appName,
           ...(swarm !== undefined ? { swarm } : {}),
-          ...(expectCid !== undefined ? { expectCid } : {}),
+          ...(expectedCid !== undefined ? { expectedCid } : {}),
         });
         const warnSuffix =
           typeof data.warning === "string" && data.warning.length > 0
@@ -2617,12 +3148,12 @@ export class DaemonMcpServer {
           data,
         );
       }
-      case "app_resolve": {
+      case "binding_resolve": {
         assertAllowedArgs(args, ["target", "schemaCid", "swarm"]);
         const target = strArg(args, "target");
         const schemaCid = strArg(args, "schemaCid");
         const swarm = strArg(args, "swarm");
-        const data = await backend.appResolve({
+        const data = await backend.bindingResolve({
           ...(target !== undefined ? { target } : {}),
           ...(schemaCid !== undefined ? { schemaCid } : {}),
           ...(swarm !== undefined ? { swarm } : {}),
@@ -2632,30 +3163,30 @@ export class DaemonMcpServer {
           data,
         );
       }
-      case "app_associate": {
-        assertAllowedArgs(args, ["action", "schemaCid", "appRef", "swarm"]);
-        const action = strArg(args, "action", true);
-        if (action !== "set" && action !== "remove") {
-          throw new SessionRegistryError(
-            "VALIDATION_ERROR",
-            'Parameter "action" must be "set" or "remove".',
-            { field: "action" },
-            2,
-          );
-        }
+      case "binding_set": {
+        assertAllowedArgs(args, ["schemaCid", "appRef", "swarm"]);
         const schemaCid = strArg(args, "schemaCid", true);
-        const appRef = strArg(args, "appRef");
+        const appRef = strArg(args, "appRef", true);
         const swarm = strArg(args, "swarm");
-        const data = await backend.appAssociate({
-          action,
+        const data = await backend.bindingSet({
           schemaCid,
-          ...(appRef !== undefined ? { appRef } : {}),
+          appRef,
           ...(swarm !== undefined ? { swarm } : {}),
         });
         return okResult(
-          `App association "${action}" completed for schema ${schemaCid}.`,
+          `Binding set for schema ${schemaCid} -> ${displayVal(data.appCid, appRef)}.`,
           data,
         );
+      }
+      case "binding_rm": {
+        assertAllowedArgs(args, ["schemaCid", "swarm"]);
+        const schemaCid = strArg(args, "schemaCid", true);
+        const swarm = strArg(args, "swarm");
+        const data = await backend.bindingRm({
+          schemaCid,
+          ...(swarm !== undefined ? { swarm } : {}),
+        });
+        return okResult(`Binding removed for schema ${schemaCid}.`, data);
       }
 
       // ---- 6. Templates ----
@@ -2680,25 +3211,28 @@ export class DaemonMcpServer {
         );
       }
       case "template_set": {
-        const action = strArg(args, "action", true);
-        if (action !== "set" && action !== "remove") {
-          throw new SessionRegistryError(
-            "VALIDATION_ERROR",
-            'Parameter "action" must be "set" or "remove".',
-            { field: "action" },
-            2,
-          );
-        }
+        assertAllowedArgs(args, ["name", "cid", "swarm"]);
         const tplName = strArg(args, "name", true);
-        const cid = strArg(args, "cid");
+        const cid = strArg(args, "cid", true);
         const swarm = strArg(args, "swarm");
         const data = await backend.templateSet({
-          action,
           name: tplName,
-          ...(cid !== undefined ? { cid } : {}),
+          cid,
           ...(swarm !== undefined ? { swarm } : {}),
         });
-        return okResult(`Template "${tplName}" ${action} completed.`, data);
+        return okResult(`Template "${tplName}" set completed.`, data);
+      }
+      case "template_rm": {
+        assertAllowedArgs(args, ["name", "swarm", "expectedCid"]);
+        const tplName = strArg(args, "name", true);
+        const swarm = strArg(args, "swarm");
+        const expectedCid = strArg(args, "expectedCid");
+        const data = await backend.templateRm({
+          name: tplName,
+          ...(swarm !== undefined ? { swarm } : {}),
+          ...(expectedCid !== undefined ? { expectedCid } : {}),
+        });
+        return okResult(`Template "${tplName}" removed.`, data);
       }
 
       // ---- 7. Skills ----
@@ -2725,27 +3259,30 @@ export class DaemonMcpServer {
         );
       }
       case "skill_set": {
-        const action = strArg(args, "action", true);
-        if (action !== "set" && action !== "remove") {
-          throw new SessionRegistryError(
-            "VALIDATION_ERROR",
-            'Parameter "action" must be "set" or "remove".',
-            { field: "action" },
-            2,
-          );
-        }
+        assertAllowedArgs(args, ["name", "cid", "schemaCid", "swarm"]);
         const skillName = strArg(args, "name", true);
-        const cid = strArg(args, "cid");
+        const cid = strArg(args, "cid", true);
         const schemaCid = strArg(args, "schemaCid");
         const swarm = strArg(args, "swarm");
         const data = await backend.skillSet({
-          action,
           name: skillName,
-          ...(cid !== undefined ? { cid } : {}),
+          cid,
           ...(schemaCid !== undefined ? { schemaCid } : {}),
           ...(swarm !== undefined ? { swarm } : {}),
         });
-        return okResult(`Skill "${skillName}" ${action} completed.`, data);
+        return okResult(`Skill "${skillName}" set completed.`, data);
+      }
+      case "skill_rm": {
+        assertAllowedArgs(args, ["name", "schemaCid", "swarm"]);
+        const skillName = strArg(args, "name", true);
+        const schemaCid = strArg(args, "schemaCid");
+        const swarm = strArg(args, "swarm");
+        const data = await backend.skillRm({
+          name: skillName,
+          ...(schemaCid !== undefined ? { schemaCid } : {}),
+          ...(swarm !== undefined ? { swarm } : {}),
+        });
+        return okResult(`Skill "${skillName}" removed.`, data);
       }
       case "skill_sync": {
         const swarm = strArg(args, "swarm");
@@ -2817,6 +3354,8 @@ export class DaemonMcpServer {
         return true;
       }
 
+      viewport.lastActivityAt = Date.now();
+
       if (method === "POST") {
         let parsedBody: unknown;
         try {
@@ -2845,6 +3384,28 @@ export class DaemonMcpServer {
           return true;
         }
         await viewport.transport.handleRequest(request, response, parsedBody);
+        viewport.lastActivityAt = Date.now();
+        return true;
+      }
+
+      if (method === "GET") {
+        viewport.activeStreams += 1;
+        let released = false;
+        const releaseStream = () => {
+          if (released) return;
+          released = true;
+          viewport.activeStreams = Math.max(0, viewport.activeStreams - 1);
+          viewport.lastActivityAt = Date.now();
+        };
+        response.once("close", releaseStream);
+        response.once("finish", releaseStream);
+        try {
+          await viewport.transport.handleRequest(request, response);
+        } finally {
+          if (response.writableEnded || response.destroyed) {
+            releaseStream();
+          }
+        }
         return true;
       }
 
@@ -2918,12 +3479,37 @@ export class DaemonMcpServer {
       return true;
     }
 
+    if (this.viewports.size >= this.maxViewports) {
+      await this.sweepIdleViewports();
+    }
+    if (this.viewports.size >= this.maxViewports) {
+      response
+        .writeHead(429, {
+          "content-type": "application/json; charset=utf-8",
+          "cache-control": "no-store",
+        })
+        .end(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            error: {
+              code: -32000,
+              message: `Too many active MCP viewports (max ${this.maxViewports}). Close unused MCP clients and retry.`,
+            },
+            id: null,
+          }),
+        );
+      return true;
+    }
+
     let assignedSessionId: string | undefined;
     let cleanedUp = false;
     const cleanupViewport = (sid: string | undefined) => {
       if (cleanedUp || !sid) return;
       cleanedUp = true;
       this.viewports.delete(sid);
+      if (this.viewports.size === 0) {
+        this.stopSweepTimer();
+      }
       void this.backend.sessionRegistry.onViewportDisconnected(sid);
     };
 
@@ -2933,12 +3519,19 @@ export class DaemonMcpServer {
       enableJsonResponse: this.enableJsonResponse,
       onsessioninitialized: (sid) => {
         assignedSessionId = sid;
+        const now = Date.now();
         this.viewports.set(sid, {
           mcpSessionId: sid,
           server,
           transport,
-          createdAt: new Date().toISOString(),
+          createdAt: new Date(now).toISOString(),
+          lastActivityAt: now,
+          activeStreams: 0,
+          cleanup: () => {
+            cleanupViewport(sid);
+          },
         });
+        this.ensureSweepTimer();
       },
       onsessionclosed: (sid) => {
         cleanupViewport(sid);
@@ -2955,6 +3548,7 @@ export class DaemonMcpServer {
   }
 
   async close(): Promise<void> {
+    this.stopSweepTimer();
     const active = [...this.viewports.values()];
     this.viewports.clear();
     await Promise.allSettled(

@@ -1,12 +1,13 @@
 import { describe, expect, it } from "vitest";
 import {
+  SWARM_ROOT_SCHEMA_CID,
+  getSwarmRootSchema,
   isSwarmRootSchema,
   parseSwarmMeta,
-  swarmRootSchema,
 } from "../src/swarm-meta.js";
 
 describe("Swarm Meta paths", { tags: ["unit"] }, () => {
-  it("accepts only current-Swarm flat Name prefixes and normalizes root paths", () => {
+  it("accepts only current-Swarm flat Name prefixes and normalizes root paths", async () => {
     expect(
       parseSwarmMeta({
         templatePath: "custom/templates",
@@ -45,6 +46,8 @@ describe("Swarm Meta paths", { tags: ["unit"] }, () => {
       templatePath: "custom/templates",
       skillPath: "custom/skills",
     });
+    const swarmRootSchema = await getSwarmRootSchema();
+    expect(isSwarmRootSchema(SWARM_ROOT_SCHEMA_CID)).toBe(true);
     expect(isSwarmRootSchema(swarmRootSchema.cid.toString())).toBe(true);
     expect(
       isSwarmRootSchema(

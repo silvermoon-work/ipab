@@ -1,19 +1,22 @@
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, unlink, writeFile } from "node:fs/promises";
+import { request as httpRequest } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import * as dagPb from "@ipld/dag-pb";
 import { CID } from "multiformats/cid";
 import * as rawCodec from "multiformats/codecs/raw";
 import { sha256 } from "multiformats/hashes/sha2";
 import { afterEach, describe, expect, it } from "vitest";
-import { openBundle } from "@ipab/bundle";
-import { generateKeyPair } from "@ipab/bundle/pointer/crypto";
+import { openBundle, type BundleType } from "@ipab/bundle";
+import { generateKeyPair } from "@ipab/hub-protocol/crypto";
 import {
   DEFAULT_SWARM_APP_PATH,
   DEFAULT_SWARM_BINDING_PATH,
   DEFAULT_SWARM_SKILL_PATH,
   DEFAULT_SWARM_TEMPLATE_PATH,
+  SWARM_ROOT_SCHEMA_CID,
+  artifactType,
   parseSwarmRootState,
-  swarmRootSchema,
 } from "@ipab/bundle/swarm-state";
 import { IpfsStore } from "@ipab/ipfs-store";
 import {
@@ -29,6 +32,7 @@ import {
   type HubSnapshot,
   type Identity,
 } from "@ipab/hub-protocol";
+import { createJsonBundle } from "@ipab/hub-protocol/unixfs";
 import { loadOrCreateOwnerIdentity } from "../src/identity.js";
 import { initHub, startHubServer } from "../src/server.js";
 
@@ -935,7 +939,7 @@ describe(
         const rootBundle = await openBundle(snapshot.fsRootCid, {
           resolveCid: async (cid) => scoped.block.get(cid.toString()),
         });
-        expect(rootBundle.schemaKey).toBe(swarmRootSchema.cid.toString());
+        expect(rootBundle.schemaKey).toBe(SWARM_ROOT_SCHEMA_CID);
         expect(rootBundle.validation.status).toBe("validated");
 
         const entryText = await new Response(
@@ -943,7 +947,6 @@ describe(
         ).text();
         const rootState = parseSwarmRootState(JSON.parse(entryText));
         expect(rootState).toEqual({
-          configUrl: `https://example.invalid/v1/${init.swarmId}/${init.swarmId}`,
           appPath: DEFAULT_SWARM_APP_PATH,
           bindingPath: DEFAULT_SWARM_BINDING_PATH,
           skillPath: DEFAULT_SWARM_SKILL_PATH,
@@ -1083,6 +1086,824 @@ describe(
         expect(after.entryText).toBe(before.entryText);
       } finally {
         await server.close();
+      }
+    });
+
+    it("rejects idempotencyKey reuse with different ops (409 IDEMPOTENCY_KEY_CONFLICT) and isolates member quotas (ARCH-006)", async () => {
+      const dir = await makeTempDir();
+      const hubDir = join(dir, "hub-idem");
+      const owner = await createIdentity();
+      const alice = await createIdentity();
+      const bob = await createIdentity();
+
+      const init = await initHub({
+        hubDir,
+        name: "Idem Hub",
+        ownerIdentity: owner,
+      });
+      const server = await startHubServer({
+        hubDir,
+        host: "127.0.0.1",
+        port: 0,
+      });
+
+      try {
+        await server.engine.mutateMember(owner.publicKey, {
+          op: "set",
+          publicKey: alice.publicKey,
+          permissions: ["write"],
+        });
+        await server.engine.mutateMember(owner.publicKey, {
+          op: "set",
+          publicKey: bob.publicKey,
+          permissions: ["write"],
+        });
+
+        const b1 = await rawBlock("payload-1");
+        const b2 = await rawBlock("payload-2");
+        await server.engine.putBlocksCar(
+          alice.publicKey,
+          encodeBlocksToCar([b1, b2]),
+        );
+
+        const firstOps = [
+          {
+            op: "set" as const,
+            path: "docs/a.txt",
+            expectedCid: null,
+            targetCid: b1.cid.toString(),
+          },
+        ];
+        const firstRes = await signedFetch({
+          url: server.url,
+          method: "POST",
+          path: "/v1/fs/mutate",
+          swarmId: init.swarmId,
+          identity: alice,
+          body: { idempotencyKey: "k-shared", ops: firstOps },
+        });
+        expect(firstRes.status).toBe(200);
+        const firstReceipt = (await firstRes.json()) as {
+          seq: number;
+          headCid: string;
+        };
+
+        // Replaying exact same ops returns the original receipt
+        const replayRes = await signedFetch({
+          url: server.url,
+          method: "POST",
+          path: "/v1/fs/mutate",
+          swarmId: init.swarmId,
+          identity: alice,
+          body: { idempotencyKey: "k-shared", ops: firstOps },
+        });
+        expect(replayRes.status).toBe(200);
+        expect(await replayRes.json()).toEqual(firstReceipt);
+
+        // Reusing same idempotencyKey with different ops is rejected with 409 IDEMPOTENCY_KEY_CONFLICT
+        const conflictRes = await signedFetch({
+          url: server.url,
+          method: "POST",
+          path: "/v1/fs/mutate",
+          swarmId: init.swarmId,
+          identity: alice,
+          body: {
+            idempotencyKey: "k-shared",
+            ops: [
+              {
+                op: "set",
+                path: "docs/b.txt",
+                expectedCid: null,
+                targetCid: b2.cid.toString(),
+              },
+            ],
+          },
+        });
+        expect(conflictRes.status).toBe(409);
+        const conflictErr = (await conflictRes.json()) as {
+          error: { code: string };
+        };
+        expect(conflictErr.error.code).toBe("IDEMPOTENCY_KEY_CONFLICT");
+
+        // Per-member quota isolation: Bob flooding 140 keys does NOT evict Alice's key
+        for (let i = 0; i < 140; i++) {
+          const blk = await rawBlock(`bob-flood-${i}`);
+          await server.engine.putBlocksCar(
+            bob.publicKey,
+            encodeBlocksToCar([blk]),
+          );
+          await server.engine.mutateFs(bob.publicKey, {
+            idempotencyKey: `bob-flood-${i}`,
+            ops: [
+              {
+                op: "set",
+                path: `flood/f-${i}.txt`,
+                expectedCid: null,
+                targetCid: blk.cid.toString(),
+              },
+            ],
+          });
+        }
+        const aliceReplayAfterFlood = await signedFetch({
+          url: server.url,
+          method: "POST",
+          path: "/v1/fs/mutate",
+          swarmId: init.swarmId,
+          identity: alice,
+          body: { idempotencyKey: "k-shared", ops: firstOps },
+        });
+        expect(aliceReplayAfterFlood.status).toBe(200);
+        expect(await aliceReplayAfterFlood.json()).toEqual(firstReceipt);
+      } finally {
+        await server.close();
+      }
+    });
+
+    it("returns 409 PATH_CONFLICT for Dir-vs-File collisions, short-circuits no-op mutations, and atomically persists idempotency with snapshot (ARCH-011)", async () => {
+      const dir = await makeTempDir();
+      const hubDir = join(dir, "hub-arch011");
+      const owner = await createIdentity();
+      const init = await initHub({
+        hubDir,
+        name: "ARCH-011 Hub",
+        ownerIdentity: owner,
+      });
+      const server = await startHubServer({
+        hubDir,
+        host: "127.0.0.1",
+        port: 0,
+      });
+
+      try {
+        const fileBlk = await rawBlock("docs-as-file");
+        const childBlk = await rawBlock("readme-content");
+        await server.engine.putBlocksCar(
+          owner.publicKey,
+          encodeBlocksToCar([fileBlk, childBlk]),
+        );
+
+        const setFile = await server.engine.mutateFs(owner.publicKey, {
+          idempotencyKey: "set-docs-file",
+          ops: [
+            {
+              op: "set",
+              path: "docs",
+              expectedCid: null,
+              targetCid: fileBlk.cid.toString(),
+            },
+          ],
+        });
+        expect(setFile.seq).toBe(2);
+
+        // Verify persisted hub-state.json atomically has both seq=2 and idempotency entry
+        const stateAfterSet = JSON.parse(
+          await readFile(join(hubDir, "hub-state.json"), "utf8"),
+        ) as {
+          seq: number;
+          headCid: string;
+          idempotency: Record<string, { seq: number; headCid: string }>;
+        };
+        expect(stateAfterSet.seq).toBe(2);
+        expect(
+          stateAfterSet.idempotency[`${owner.publicKey}:set-docs-file`],
+        ).toMatchObject({ seq: 2, headCid: setFile.headCid });
+
+        // Dir-vs-File: setting docs/readme.md when docs is a file returns 409 PATH_CONFLICT
+        const dirVsFile = await signedFetch({
+          url: server.url,
+          method: "POST",
+          path: "/v1/fs/mutate",
+          swarmId: init.swarmId,
+          identity: owner,
+          body: {
+            idempotencyKey: "dir-vs-file",
+            ops: [
+              {
+                op: "set",
+                path: "docs/readme.md",
+                expectedCid: null,
+                targetCid: childBlk.cid.toString(),
+              },
+            ],
+          },
+        });
+        expect(dirVsFile.status).toBe(409);
+        const dirVsFileErr = (await dirVsFile.json()) as {
+          error: {
+            code: string;
+            details: {
+              conflicts: Array<{
+                path: string;
+                expectedCid: string | null;
+                actualCid: string | null;
+              }>;
+            };
+          };
+        };
+        expect(dirVsFileErr.error.code).toBe("PATH_CONFLICT");
+        expect(dirVsFileErr.error.details.conflicts[0]).toMatchObject({
+          path: "docs/readme.md",
+          expectedCid: null,
+          actualCid: fileBlk.cid.toString(),
+        });
+
+        // No-op mutation (setting docs to the same CID it already holds) does NOT advance seq
+        const noopReceipt = await server.engine.mutateFs(owner.publicKey, {
+          idempotencyKey: "noop-set",
+          ops: [
+            {
+              op: "set",
+              path: "docs",
+              expectedCid: fileBlk.cid.toString(),
+              targetCid: fileBlk.cid.toString(),
+            },
+          ],
+        });
+        expect(noopReceipt).toEqual(setFile);
+        expect(server.engine.seq).toBe(2);
+      } finally {
+        await server.close();
+      }
+    });
+
+    it("enforces Artifact/App JSON CID closure in verifyBlockClosurePresent and gc, aborts gc on missing blocks, and persists staging across restart (ARCH-009)", async () => {
+      const dir = await makeTempDir();
+      const hubDir = join(dir, "hub-arch009");
+      const localStoreDir = join(dir, "local-store");
+      const owner = await createIdentity();
+      await initHub({
+        hubDir,
+        name: "ARCH-009 Hub",
+        ownerIdentity: owner,
+      });
+
+      const appBundleType: BundleType = {
+        contentType: "application/json",
+        schema: {
+          $id: "urn:ipab:node-app.v1",
+          type: "object",
+          additionalProperties: false,
+          required: ["name", "version", "entry"],
+          properties: {
+            name: { type: "string" },
+            version: { type: "string" },
+            description: { type: "string" },
+            entry: { type: "string" },
+            source: {
+              type: "object",
+              additionalProperties: false,
+              required: ["cid"],
+              properties: { cid: { type: "string" } },
+            },
+            supportedSchemas: { type: "string" },
+            author: {
+              type: "object",
+              additionalProperties: false,
+              required: ["name"],
+              properties: {
+                name: { type: "string" },
+                email: { type: "string" },
+              },
+            },
+            license: { type: "string" },
+            icon: { type: "string" },
+            i18n: {
+              type: "object",
+              additionalProperties: {
+                type: "object",
+                additionalProperties: false,
+                properties: {
+                  name: { type: "string" },
+                  description: { type: "string" },
+                },
+              },
+            },
+          },
+        },
+      };
+      const plainType: BundleType = { contentType: "application/json" };
+
+      // Build Artifact v2 -> { value: App Bundle (source.cid -> Source Bundle), previous: Artifact v1 (value -> Content v1) }
+      const localStore = new IpfsStore({ dataDir: localStoreDir });
+      let sourceCid: string;
+      let contentV1Cid: string;
+      let artifactV1Cid: string;
+      let appCid: string;
+      let artifactV2Cid: string;
+      const collectDagOnly = async (
+        rootCidStr: string,
+      ): Promise<Array<{ cid: CID; bytes: Uint8Array }>> => {
+        const seen = new Set<string>();
+        const out: Array<{ cid: CID; bytes: Uint8Array }> = [];
+        const walk = async (c: CID): Promise<void> => {
+          const v1 = c.toV1();
+          const k = v1.toString();
+          if (seen.has(k)) return;
+          seen.add(k);
+          const bytes = await localStore.block.get(k);
+          out.push({ cid: v1, bytes });
+          if (v1.code === dagPb.code) {
+            for (const link of dagPb.decode(bytes).Links) {
+              await walk(link.Hash);
+            }
+          }
+        };
+        await walk(CID.parse(rootCidStr));
+        return out;
+      };
+
+      let blocksByBundle: {
+        artifactV2: Array<{ cid: CID; bytes: Uint8Array }>;
+        all: Array<{ cid: CID; bytes: Uint8Array }>;
+      };
+      try {
+        sourceCid = await createJsonBundle(localStore, plainType, {
+          sourceCode: "console.log('hi')",
+        });
+        contentV1Cid = await createJsonBundle(localStore, plainType, {
+          v: 1,
+        });
+        artifactV1Cid = await createJsonBundle(localStore, artifactType, {
+          value: contentV1Cid,
+          timestamp: "2026-12-17T00:00:00.000Z",
+        });
+        appCid = await createJsonBundle(localStore, appBundleType, {
+          name: "demo-app",
+          version: "1.0.0",
+          entry: "index.js",
+          source: { cid: sourceCid },
+        });
+        artifactV2Cid = await createJsonBundle(localStore, artifactType, {
+          value: appCid,
+          previous: artifactV1Cid,
+          timestamp: "2026-12-17T00:01:00.000Z",
+        });
+        const allMap = new Map<string, { cid: CID; bytes: Uint8Array }>();
+        for (const root of [
+          sourceCid,
+          contentV1Cid,
+          artifactV1Cid,
+          appCid,
+          artifactV2Cid,
+        ]) {
+          for (const blk of await collectDagOnly(root)) {
+            allMap.set(blk.cid.toString(), blk);
+          }
+        }
+        blocksByBundle = {
+          artifactV2: await collectDagOnly(artifactV2Cid),
+          all: [...allMap.values()],
+        };
+      } finally {
+        await localStore.close();
+      }
+
+      let nowMs = Date.now();
+      const server = await startHubServer({
+        hubDir,
+        host: "127.0.0.1",
+        port: 0,
+        stagingTtlMs: 60_000,
+        now: () => nowMs,
+      });
+
+      try {
+        // 1. Uploading ONLY Artifact v2 without referenced value/previous/source blocks -> 422 MISSING_BLOCKS
+        await server.engine.putBlocksCar(
+          owner.publicKey,
+          encodeBlocksToCar(blocksByBundle.artifactV2),
+        );
+        let missingErr: unknown;
+        try {
+          await server.engine.mutateFs(owner.publicKey, {
+            idempotencyKey: "missing-artifact-refs",
+            ops: [
+              {
+                op: "set",
+                path: "releases/app",
+                expectedCid: null,
+                targetCid: artifactV2Cid,
+              },
+            ],
+          });
+        } catch (cause) {
+          missingErr = cause;
+        }
+        expect(missingErr).toBeInstanceOf(HubError);
+        const missingHubErr = missingErr as HubError;
+        expect(missingHubErr.status).toBe(422);
+        expect(missingHubErr.code).toBe("MISSING_BLOCKS");
+        expect(missingHubErr.details?.missingCids).toContain(appCid);
+        expect(missingHubErr.details?.missingCids).toContain(artifactV1Cid);
+
+        // 2. Upload all referenced blocks -> mutateFs succeeds and ALL JSON-referenced payloads survive GC
+        await server.engine.putBlocksCar(
+          owner.publicKey,
+          encodeBlocksToCar(blocksByBundle.all),
+        );
+        await server.engine.mutateFs(owner.publicKey, {
+          idempotencyKey: "complete-artifact-refs",
+          ops: [
+            {
+              op: "set",
+              path: "releases/app",
+              expectedCid: null,
+              targetCid: artifactV2Cid,
+            },
+          ],
+        });
+
+        const orphan = await rawBlock("unrelated-orphan");
+        await server.engine.putBlocksCar(
+          owner.publicKey,
+          encodeBlocksToCar([orphan]),
+        );
+
+        // Expire staging TTL and run GC: orphan is deleted, Artifact/App/Source/Previous payloads survive!
+        nowMs += 120_000;
+        const gcRes = await server.engine.gc();
+        expect(gcRes.removedBlocks).toBeGreaterThanOrEqual(1);
+        const checkAfterGc = await server.engine.hasBlocks(owner.publicKey, {
+          cids: [
+            artifactV2Cid,
+            appCid,
+            sourceCid,
+            artifactV1Cid,
+            contentV1Cid,
+            orphan.cid.toString(),
+          ],
+        });
+        expect(checkAfterGc.present).toEqual([
+          artifactV2Cid,
+          appCid,
+          sourceCid,
+          artifactV1Cid,
+          contentV1Cid,
+        ]);
+        expect(checkAfterGc.missing).toEqual([orphan.cid.toString()]);
+
+        // 3. Concurrent putBlocksCar + gc() never deletes freshly staged block
+        const concurrentBlk = await rawBlock("concurrent-upload-block");
+        await Promise.all([
+          server.engine.putBlocksCar(
+            owner.publicKey,
+            encodeBlocksToCar([concurrentBlk]),
+          ),
+          server.engine.gc(),
+        ]);
+        expect(
+          (
+            await server.engine.hasBlocks(owner.publicKey, {
+              cids: [concurrentBlk.cid.toString()],
+            })
+          ).present,
+        ).toEqual([concurrentBlk.cid.toString()]);
+      } finally {
+        await server.close();
+      }
+
+      // 4. Restart Hub: previously staged block survives GC within stagingTtlMs
+      const restarted = await startHubServer({
+        hubDir,
+        host: "127.0.0.1",
+        port: 0,
+        stagingTtlMs: 60_000,
+        now: () => nowMs + 10_000,
+      });
+      try {
+        await restarted.engine.gc();
+        const concurrentBlk = await rawBlock("concurrent-upload-block");
+        expect(
+          (
+            await restarted.engine.hasBlocks(owner.publicKey, {
+              cids: [concurrentBlk.cid.toString()],
+            })
+          ).present,
+        ).toEqual([concurrentBlk.cid.toString()]);
+
+        // 5. Missing reachable block causes gc() to abort with INCOMPLETE_CLOSURE and delete ZERO blocks
+        const keepOrphan = await rawBlock("must-not-delete-when-incomplete");
+        await restarted.engine.putBlocksCar(
+          owner.publicKey,
+          encodeBlocksToCar([keepOrphan]),
+        );
+        // Simulate corrupted/missing reachable block (sourceCid) on disk
+        await unlink(join(hubDir, "blocks", "blocks", sourceCid));
+        nowMs += 200_000;
+        let gcErr: unknown;
+        try {
+          await restarted.engine.gc();
+        } catch (cause) {
+          gcErr = cause;
+        }
+        expect(gcErr).toBeInstanceOf(HubError);
+        const gcHubErr = gcErr as HubError;
+        expect(gcHubErr.status).toBe(500);
+        expect(gcHubErr.code).toBe("INCOMPLETE_CLOSURE");
+        expect(gcHubErr.details?.missingCids).toContain(sourceCid);
+        expect(
+          (
+            await restarted.engine.hasBlocks(owner.publicKey, {
+              cids: [keepOrphan.cid.toString(), artifactV2Cid, appCid],
+            })
+          ).present,
+        ).toEqual([keepOrphan.cid.toString(), artifactV2Cid, appCid]);
+      } finally {
+        await restarted.close();
+      }
+    });
+
+    it("ignores spoofed CF-Connecting-IP under --trust-proxy, honors it under cloudflare mode, and isolates join nonces until joinCode passes (ARCH-039)", async () => {
+      const dir = await makeTempDir();
+      const hubDir = join(dir, "hub-arch039");
+      const owner = await createIdentity();
+      const u1 = await createIdentity();
+      const u2 = await createIdentity();
+      const u3 = await createIdentity();
+
+      await initHub({
+        hubDir,
+        name: "ARCH-039 Hub",
+        ownerIdentity: owner,
+      });
+
+      // 1. trustProxy: true ignores spoofed CF-Connecting-IP (rate-limits by socket / XFF)
+      const proxyServer = await startHubServer({
+        hubDir,
+        host: "127.0.0.1",
+        port: 0,
+        trustProxy: true,
+        joinCode: "top-secret",
+        rateLimitMax: 2,
+      });
+      try {
+        // Wrong joinCode must NOT record nonce in joinNonceCache or member nonceCache
+        const badCode1 = await signedFetch({
+          url: proxyServer.url,
+          method: "POST",
+          path: "/v1/membership/requests/create",
+          owner: owner.publicKey,
+          identity: u1,
+          body: { name: "U1", joinCode: "wrong" },
+          headers: { "cf-connecting-ip": "198.51.100.1" },
+        });
+        expect(badCode1.status).toBe(403);
+        expect(proxyServer.engine.joinNonceCacheSize).toBe(0);
+        expect(proxyServer.engine.nonceCacheSize).toBe(0);
+
+        // Valid joinCode records nonce ONLY in joinNonceCache (not member nonceCache)
+        const okJoin = await signedFetch({
+          url: proxyServer.url,
+          method: "POST",
+          path: "/v1/membership/requests/create",
+          owner: owner.publicKey,
+          identity: u2,
+          body: { name: "U2", joinCode: "top-secret" },
+          headers: { "cf-connecting-ip": "198.51.100.2" },
+        });
+        expect(okJoin.status).toBe(202);
+        expect(proxyServer.engine.joinNonceCacheSize).toBe(1);
+        expect(proxyServer.engine.nonceCacheSize).toBe(0);
+
+        // 3rd request from same socket with a DIFFERENT spoofed CF-Connecting-IP must STILL hit 429 RATE_LIMITED!
+        const spoofedCf = await signedFetch({
+          url: proxyServer.url,
+          method: "POST",
+          path: "/v1/membership/requests/create",
+          owner: owner.publicKey,
+          identity: u3,
+          body: { name: "U3", joinCode: "top-secret" },
+          headers: { "cf-connecting-ip": "198.51.100.99" },
+        });
+        expect(spoofedCf.status).toBe(429);
+        expect(
+          ((await spoofedCf.json()) as { error: { code: string } }).error.code,
+        ).toBe("RATE_LIMITED");
+      } finally {
+        await proxyServer.close();
+      }
+
+      // 2. trustProxy: "cloudflare" honors CF-Connecting-IP for distinct IP buckets
+      const cfServer = await startHubServer({
+        hubDir,
+        host: "127.0.0.1",
+        port: 0,
+        trustProxy: "cloudflare",
+        joinCode: "top-secret",
+        rateLimitMax: 1,
+      });
+      try {
+        const cf1 = await signedFetch({
+          url: cfServer.url,
+          method: "POST",
+          path: "/v1/membership/requests/create",
+          owner: owner.publicKey,
+          identity: u1,
+          body: { name: "CF1", joinCode: "top-secret" },
+          headers: { "cf-connecting-ip": "203.0.113.1" },
+        });
+        expect(cf1.status).toBe(202);
+
+        const cf2 = await signedFetch({
+          url: cfServer.url,
+          method: "POST",
+          path: "/v1/membership/requests/create",
+          owner: owner.publicKey,
+          identity: u3,
+          body: { name: "CF2", joinCode: "top-secret" },
+          headers: { "cf-connecting-ip": "203.0.113.2" },
+        });
+        expect(cf2.status).toBe(202);
+      } finally {
+        await cfServer.close();
+      }
+    });
+
+    it("prevents cross-Hub bootstrap replay via publicHost and bound listen host, and compares joinCode in constant time (ARCH-043)", async () => {
+      const dir = await makeTempDir();
+      const hubADir = join(dir, "hub-a");
+      const hubBDir = join(dir, "hub-b");
+      const owner = await createIdentity();
+      const applicant = await createIdentity();
+
+      await initHub({ hubDir: hubADir, name: "Hub A", ownerIdentity: owner });
+      await initHub({ hubDir: hubBDir, name: "Hub B", ownerIdentity: owner });
+
+      const sendRawHttp = (
+        port: number,
+        method: "GET" | "POST",
+        path: string,
+        headers: Record<string, string>,
+        body?: Buffer,
+      ): Promise<{ status: number; text: string }> =>
+        new Promise((resolve, reject) => {
+          const req = httpRequest(
+            { hostname: "127.0.0.1", port, method, path, headers },
+            (res) => {
+              const chunks: Buffer[] = [];
+              res.on("data", (c: Buffer) => chunks.push(c));
+              res.on("end", () => {
+                resolve({
+                  status: res.statusCode ?? 0,
+                  text: Buffer.concat(chunks).toString("utf8"),
+                });
+              });
+            },
+          );
+          req.on("error", reject);
+          if (body) req.write(body);
+          req.end();
+        });
+
+      // 1. Explicit publicHost binds bootstrapScope regardless of attacker-supplied Host header
+      const hubA = await startHubServer({
+        hubDir: hubADir,
+        host: "127.0.0.1",
+        port: 0,
+        publicHost: "hub-a.example.com",
+        joinCode: "exact-secret-code",
+      });
+      const hubB = await startHubServer({
+        hubDir: hubBDir,
+        host: "127.0.0.1",
+        port: 0,
+        publicHost: "hub-b.example.com",
+        joinCode: "exact-secret-code",
+      });
+      try {
+        const bodyBytes = Buffer.from(
+          JSON.stringify({ name: "Bob", joinCode: "exact-secret-code" }),
+          "utf8",
+        );
+        const signedForHubA = await signHubHttpRequest({
+          method: "POST",
+          pathAndQuery: "/v1/membership/requests/create",
+          owner: owner.publicKey,
+          host: "hub-a.example.com",
+          bodyBytes,
+          identity: applicant,
+        });
+
+        // Succeeds on Hub A
+        const onA = await sendRawHttp(
+          hubA.port,
+          "POST",
+          "/v1/membership/requests/create",
+          {
+            host: "hub-a.example.com",
+            authorization: signedForHubA,
+            "content-type": "application/json",
+            "content-length": String(bodyBytes.byteLength),
+          },
+          bodyBytes,
+        );
+        expect(onA.status).toBe(202);
+
+        // Replaying the EXACT signed request to Hub B with spoofed Host: hub-a.example.com -> 401 UNAUTHORIZED!
+        const replayedOnB = await sendRawHttp(
+          hubB.port,
+          "POST",
+          "/v1/membership/requests/create",
+          {
+            host: "hub-a.example.com",
+            authorization: signedForHubA,
+            "content-type": "application/json",
+            "content-length": String(bodyBytes.byteLength),
+          },
+          bodyBytes,
+        );
+        expect(replayedOnB.status).toBe(401);
+
+        // Legitimate request signed for hub-b.example.com succeeds on Hub B even behind a proxy rewriting Host
+        const signedForHubB = await signHubHttpRequest({
+          method: "POST",
+          pathAndQuery: "/v1/membership/requests/create",
+          owner: owner.publicKey,
+          host: "hub-b.example.com",
+          bodyBytes,
+          identity: applicant,
+        });
+        const legitimateOnB = await sendRawHttp(
+          hubB.port,
+          "POST",
+          "/v1/membership/requests/create",
+          {
+            host: `127.0.0.1:${hubB.port}`,
+            authorization: signedForHubB,
+            "content-type": "application/json",
+            "content-length": String(bodyBytes.byteLength),
+          },
+          bodyBytes,
+        );
+        expect(legitimateOnB.status).toBe(202);
+
+        // Constant-time joinCode rejects both shorter and same-length wrong codes
+        for (const wrongCode of ["short", "exact-secret-codx"]) {
+          const wrongBody = Buffer.from(
+            JSON.stringify({ name: "Bob", joinCode: wrongCode }),
+            "utf8",
+          );
+          const wrongSig = await signHubHttpRequest({
+            method: "POST",
+            pathAndQuery: "/v1/membership/requests/create",
+            owner: owner.publicKey,
+            host: "hub-b.example.com",
+            bodyBytes: wrongBody,
+            identity: applicant,
+          });
+          const res = await sendRawHttp(
+            hubB.port,
+            "POST",
+            "/v1/membership/requests/create",
+            {
+              host: "hub-b.example.com",
+              authorization: wrongSig,
+              "content-type": "application/json",
+              "content-length": String(wrongBody.byteLength),
+            },
+            wrongBody,
+          );
+          expect(res.status).toBe(403);
+        }
+      } finally {
+        await hubA.close();
+        await hubB.close();
+      }
+
+      // 2. Without publicHost on loopback servers, Hub B still rejects spoofed Host matching Hub A's port
+      const localA = await startHubServer({
+        hubDir: hubADir,
+        host: "127.0.0.1",
+        port: 0,
+      });
+      const localB = await startHubServer({
+        hubDir: hubBDir,
+        host: "127.0.0.1",
+        port: 0,
+      });
+      try {
+        const infoSigA = await signHubHttpRequest({
+          method: "GET",
+          pathAndQuery: "/v1/info",
+          owner: owner.publicKey,
+          host: `127.0.0.1:${localA.port}`,
+          bodyBytes: new Uint8Array(),
+          identity: owner,
+        });
+        const okA = await sendRawHttp(localA.port, "GET", "/v1/info", {
+          host: `127.0.0.1:${localA.port}`,
+          authorization: infoSigA,
+        });
+        expect(okA.status).toBe(200);
+
+        const spoofedOnB = await sendRawHttp(localB.port, "GET", "/v1/info", {
+          host: `127.0.0.1:${localA.port}`,
+          authorization: infoSigA,
+        });
+        expect(spoofedOnB.status).toBe(401);
+      } finally {
+        await localA.close();
+        await localB.close();
       }
     });
   },

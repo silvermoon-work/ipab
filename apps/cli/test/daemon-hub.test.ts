@@ -264,6 +264,7 @@ describe(
       const published = await client.request<{
         path: string;
         cid: string;
+        contentCid: string;
         seq: number;
         headCid: string;
       }>("POST", "/v1/publish", {
@@ -272,6 +273,7 @@ describe(
         source: srcFile,
       });
       expect(published.path).toBe("docs/hello");
+      expect(published.cid).not.toBe(published.contentCid);
 
       const lsRes = await client.swarms.fsLs({ swarm: "work", path: "docs" });
       expect(lsRes.entries.map((e) => e.name)).toEqual(["hello"]);
@@ -290,15 +292,16 @@ describe(
       expect(Buffer.concat(chunks).toString("utf8")).toBe("Hello Daemon Hub!");
 
       const exportDir = join(root, "exported");
-      const getRes = await client.request<{ cid: string; directory: string }>(
-        "POST",
-        "/v1/get",
-        {
-          ref: "ipab://work/docs/hello",
-          destination: exportDir,
-        },
-      );
-      expect(getRes.cid).toBe(published.cid);
+      const getRes = await client.request<{
+        cid: string;
+        targetCid: string;
+        directory: string;
+      }>("POST", "/v1/get", {
+        ref: "ipab://work/docs/hello",
+        destination: exportDir,
+      });
+      expect(getRes.targetCid).toBe(published.cid);
+      expect(getRes.cid).toBe(published.contentCid);
       expect(await readFile(join(exportDir, "hello.txt"), "utf8")).toBe(
         "Hello Daemon Hub!",
       );
@@ -432,8 +435,8 @@ describe(
 
       const prof = await mcp.swarmProfileUpdate({
         swarm: "team",
-        displayName: "Agent One",
-        bio: "MCP worker",
+        name: "Agent One",
+        description: "MCP worker",
       });
       expect(prof.updated).toBe(true);
 
@@ -482,11 +485,11 @@ describe(
       const rmRes = await mcp.fsRm({ target: "ipab://team/notes/mcp-doc" });
       expect(rmRes.removedCid).toBe(fileCid);
 
-      // 4. swarm_remove refuses "local" and removes "team" locally only.
-      await expect(mcp.swarmRemove({ swarm: "local" })).rejects.toMatchObject({
+      // 4. swarm_rm refuses "local" and removes "team" locally only.
+      await expect(mcp.swarmRm({ swarm: "local" })).rejects.toMatchObject({
         code: "INVALID_ARGUMENT",
       });
-      const rmSwarm = await mcp.swarmRemove({ swarm: "team" });
+      const rmSwarm = await mcp.swarmRm({ swarm: "team" });
       expect(rmSwarm.removed).toBe("team");
       expect(rmSwarm.localRegistrationOnly).toBe(true);
     }, 30_000);
@@ -1272,15 +1275,15 @@ describe(
         text: "Hello from Streamable HTTP MCP",
       });
 
-      const getRes = await callTool("fs_get", {
+      const getRes = await callTool("bundle_inspect", {
         target: "ipab://team/docs/hello",
       });
       expect(getRes.cid).toBe(docCid);
 
       const profRes = await callTool("swarm_profile_update", {
         swarm: "team",
-        displayName: "Streamable Agent",
-        bio: "Verified via /mcp",
+        name: "Streamable Agent",
+        description: "Verified via /mcp",
       });
       expect(profRes.updated).toBe(true);
 
@@ -1354,14 +1357,14 @@ describe(
         ).items.some((s) => s.alias === "team" && s.write === "ok"),
       ).toBe(true);
 
-      // 5. swarm_remove refuses "local" and removes "team".
+      // 5. swarm_rm refuses "local" and removes "team".
       const removeLocal = (await mcpClient.callTool({
-        name: "swarm_remove",
+        name: "swarm_rm",
         arguments: { swarm: "local" },
       })) as { isError?: boolean };
       expect(removeLocal.isError).toBe(true);
 
-      const removeTeam = await callTool("swarm_remove", { swarm: "team" });
+      const removeTeam = await callTool("swarm_rm", { swarm: "team" });
       expect(removeTeam.removed).toBe("team");
     }, 30_000);
 
@@ -1644,14 +1647,16 @@ describe(
       expect(pubCid.code).toBe(0);
       const pubCidJson = JSON.parse(pubCid.out) as {
         cid: string;
+        contentCid: string;
         path: string;
       };
-      expect(pubCidJson.cid).toBe(localNote.root);
+      expect(pubCidJson.contentCid).toBe(localNote.root);
+      expect(pubCidJson.cid).not.toBe(localNote.root);
       expect(pubCidJson.path).toBe("notes/from-cid");
 
       const catCid = await client.swarms.fsCat({
         swarm: "team",
-        target: "ipab://team/notes/from-cid/data.json",
+        target: `ipfs://${pubCidJson.contentCid}/data.json`,
       });
       const cidChunks: Uint8Array[] = [];
       for await (const chunk of catCid.stream) cidChunks.push(chunk);
@@ -1672,14 +1677,16 @@ describe(
       expect(pubUri.code).toBe(0);
       const pubUriJson = JSON.parse(pubUri.out) as {
         cid: string;
+        contentCid: string;
         path: string;
       };
-      expect(pubUriJson.cid).toBe(localRunOutput.root);
+      expect(pubUriJson.contentCid).toBe(localRunOutput.root);
+      expect(pubUriJson.cid).not.toBe(localRunOutput.root);
       expect(pubUriJson.path).toBe("notes/from-uri");
 
       const catUri = await client.swarms.fsCat({
         swarm: "team",
-        target: "ipab://team/notes/from-uri/data.json",
+        target: `ipfs://${pubUriJson.contentCid}/data.json`,
       });
       const uriChunks: Uint8Array[] = [];
       for await (const chunk of catUri.stream) uriChunks.push(chunk);
@@ -2223,7 +2230,6 @@ describe(
       expect(onlineStatus.meta).toEqual({
         appPath: "ipab/apps",
         bindingPath: "ipab/bindings",
-        registryPath: "ipab/bindings",
         skillPath: "ipab/skills",
         templatePath: "ipab/templates",
       });
@@ -2270,7 +2276,7 @@ describe(
           cid: appB,
           sourceStore: store,
         }),
-      ).rejects.toMatchObject({ code: "EDIT_CONFLICT", exitCode: 3 });
+      ).rejects.toMatchObject({ code: "PATH_CONFLICT", exitCode: 3 });
 
       await expect(
         service.hubManager.setApp("team", {
@@ -2323,7 +2329,6 @@ describe(
       expect(offlineStatus.meta).toEqual({
         appPath: "ipab/apps",
         bindingPath: "ipab/bindings",
-        registryPath: "ipab/bindings",
         skillPath: "ipab/skills",
         templatePath: "ipab/templates",
       });

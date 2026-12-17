@@ -4,23 +4,24 @@ import {
   type SpawnOptions,
 } from "node:child_process";
 import { randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
-import { appendFile, mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import type { Readable } from "node:stream";
 import { fileURLToPath } from "node:url";
 import {
   IPAB_SHUTDOWN_GRACE_MAX_MS,
   IPAB_SHUTDOWN_GRACE_MIN_MS,
   IPAB_SHUTDOWN_NEGOTIATION_CAPABILITY,
   IpabAbiError,
+  type OpenSessionReport,
   type ShutdownRequestReason,
 } from "@ipab/app-protocol";
 import {
+  IPAB_MCP_CHANNEL_NAME,
   isShutdownResponseFrame,
   type ShutdownCancelFrame,
   type ShutdownRequestFrame,
   type ShutdownResponseFrame,
 } from "@ipab/app-protocol/protocol";
-import { parseOpenDescriptor, type OpenDescriptor } from "@ipab/bundle/open";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
@@ -37,10 +38,7 @@ import {
 } from "@modelcontextprotocol/sdk/types.js";
 import { CID } from "multiformats/cid";
 import { sha256 } from "multiformats/hashes/sha2";
-import {
-  MAX_OPEN_DESCRIPTOR_LINE_BYTES,
-  resolveLocalPathIfPresent,
-} from "./cli-daemon.js";
+import { resolveLocalPathIfPresent } from "./cli-daemon.js";
 import {
   requestFrame,
   type OpenPendingDraftDescriptor,
@@ -78,7 +76,12 @@ import {
 } from "./daemon-static-content.js";
 import { isBuiltinReference, parseBuiltinUri } from "./builtin-uri.js";
 import { HostError } from "./host-error.js";
-import { killProcessTree } from "./process-kill.js";
+import { ExecutionLogs } from "./logs.js";
+import {
+  killProcessTreeAsync,
+  waitForProcessExit,
+  type KillProcessTreeResult,
+} from "./process-kill.js";
 import type {
   ContextServer,
   KernelChannelEndpoint,
@@ -112,7 +115,7 @@ function canonicalizeSwarmTarget(
   }
 }
 
-export const IPAB_MCP_CHANNEL_NAME = "ipab.mcp" as const;
+export { IPAB_MCP_CHANNEL_NAME };
 
 export const DEFAULT_MAX_MANAGED_SESSIONS = 8;
 export const DEFAULT_STARTUP_TIMEOUT_MS = 15_000;
@@ -394,35 +397,7 @@ export interface SessionWaitResult {
   readonly error: string | null;
 }
 
-export interface OpenSessionMetadataReportInput {
-  readonly sequence: number;
-  readonly revision: number;
-  readonly status:
-    | "open"
-    | "finishing"
-    | "finished"
-    | "cancelled"
-    | "closing"
-    | "closed"
-    | "aborted";
-  readonly inputCid: string;
-  readonly confirmedCid?: string;
-  readonly lastSavedRevision?: number | null;
-  readonly dirty: boolean;
-  readonly changedFromInput: boolean;
-  readonly targetBaseCid?: string | null;
-  readonly checkpoint?: {
-    readonly bundleCid: string;
-    readonly revision: number;
-  };
-  readonly outcome?:
-    | {
-        readonly status: "finished" | "closed";
-        readonly bundleCid: string;
-        readonly revision: number;
-      }
-    | { readonly status: "cancelled" | "closed" | "aborted" };
-}
+export type OpenSessionMetadataReportInput = OpenSessionReport;
 
 export type ShutdownNegotiationOutcome =
   "exited_gracefully" | "rejected" | "timed_out" | "exited_abnormally";
@@ -630,12 +605,21 @@ export interface ManagedDaemonAppExit {
   readonly error?: string | null;
 }
 
+export interface ManagedAppEndpointReady {
+  readonly version?: 1;
+  readonly appCid?: string;
+  readonly bundleCid?: string;
+  readonly interfaces: {
+    readonly mcp?: {
+      readonly transport: "streamable-http";
+      readonly url: string;
+    };
+    readonly web?: { readonly url: string };
+  };
+}
+
 export type ManagedAppReadyResult =
-  | OpenDescriptor
-  | {
-      readonly kind: "descriptor";
-      readonly descriptor: OpenDescriptor;
-    }
+  | ManagedAppEndpointReady
   | {
       readonly kind: "channel";
       readonly endpoint: KernelChannelEndpoint;
@@ -671,6 +655,7 @@ export interface ManagedDaemonApp {
     readonly reason?: string;
   }): Promise<void>;
   kill?(reason?: string): Promise<void>;
+  didCancelRun?(): boolean;
 }
 
 export interface ResolvedAppAssetsBundle {
@@ -691,6 +676,12 @@ export interface VerifiedViewGrant {
 }
 
 export interface SessionRunHost {
+  resolveExecAppReference?(params: {
+    readonly app: string;
+    readonly swarm?: string;
+    readonly refresh?: boolean;
+  }): Promise<string>;
+  readExecAppSessionPolicy?(appCid: string): Promise<boolean>;
   resolveAppAssetsBundle?(
     appCid: string,
     assetRoot?: string,
@@ -800,12 +791,23 @@ export interface SessionRegistryOptions {
     options: { readonly signal?: AbortSignal; readonly timeoutMs?: number },
   ) => Promise<DownstreamMcpClient>;
   readonly isProcessAlive?: (pid: number) => boolean;
-  readonly killProcessTree?: typeof killProcessTree;
+  readonly killProcessTree?: (
+    pid: number,
+    child?: Pick<ChildProcess, "kill">,
+  ) => KillProcessTreeResult | Promise<KillProcessTreeResult>;
   readonly onDiagnostic?: (text: string) => void;
   readonly getDaemonPort?: () => number | null;
   readonly openBrowserUrl?: (url: string) => void;
   readonly getRunRecord?: (runId: string) => RunRecord | undefined;
+  readonly getPendingDraft?: (session: {
+    readonly target: string | null;
+    readonly bundleCid: string | null;
+    readonly appCid: string | null;
+  }) => OpenPendingDraftDescriptor | null;
+  readonly maxPersistedTerminalSessions?: number;
+  readonly maxPersistedSessionsBytes?: number;
   readonly embedLimits?: Partial<EmbedLimitsConfig>;
+  readonly getMaxEmbedsPerParent?: () => number;
   readonly getBuiltinConsoleCid?: () => string | null;
   readonly isRunEmbedCapable?: (runId: string, appCid: string) => boolean;
   readonly resolveScopedTarget?: (
@@ -958,6 +960,7 @@ interface InternalSession {
   candidateOutputCid?: string | null | undefined;
   metadataSource?: "sdk-report" | "mcp-tool" | "none" | undefined;
   reuseKey: string | null;
+  execArgv?: readonly string[];
   targetBaseCid: string | null;
   eventSeq: number;
   eventListeners: Set<(event: SessionStateEvent) => void>;
@@ -1674,8 +1677,6 @@ export function startInProcessManagedApp(
   const useContextServer = typeof runHost.attachContextServer === "function";
   let contextServer: ContextServer | undefined;
   let mcpChannelEndpoint: KernelChannelEndpoint | undefined;
-  let channelOpened = false;
-  let descriptorReceived = false;
   let childSupportsShutdownFrames = false;
   let openSessionActivated = false;
   let pendingShutdown:
@@ -1688,47 +1689,53 @@ export function startInProcessManagedApp(
 
   const ipcRequests = new Map<number, AbortController>();
   const ipcTasks = new Set<Promise<void>>();
-  let logChain: Promise<void> = Promise.resolve();
   let logFailed = false;
-  let stdoutLogPath: string | undefined;
-  let stderrLogPath: string | undefined;
-  if (prepared.logConfig.enabled) {
-    const logDir = join(
-      prepared.logConfig.stateDir,
-      "logs",
-      prepared.logConfig.runId,
-    );
-    stdoutLogPath = join(logDir, "stdout.log");
-    stderrLogPath = join(logDir, "stderr.log");
-    const outPath = stdoutLogPath;
-    const errPath = stderrLogPath;
-    logChain = mkdir(logDir, { recursive: true, mode: 0o700 })
-      .then(() =>
-        Promise.all([
-          writeFile(outPath, "", { mode: 0o600 }),
-          writeFile(errPath, "", { mode: 0o600 }),
-        ]),
+  let executionLogs: ExecutionLogs | undefined;
+  const earlyLogChunks: Array<{
+    readonly stream: "stdout" | "stderr";
+    readonly chunk: Buffer;
+  }> = [];
+  let earlyLogBytes = 0;
+  const MAX_EARLY_LOG_BYTES = 256 * 1024;
+  const logsReady: Promise<void> = prepared.logConfig.enabled
+    ? ExecutionLogs.create(
+        prepared.logConfig.stateDir,
+        prepared.logConfig.runId,
       )
-      .then(() => undefined)
-      .catch(() => {
-        logFailed = true;
-      });
-  }
+        .then((opened) => {
+          executionLogs = opened;
+          for (const pending of earlyLogChunks.splice(0)) {
+            opened.enqueue(pending.stream, pending.chunk);
+          }
+          earlyLogBytes = 0;
+        })
+        .catch(() => {
+          logFailed = true;
+          earlyLogChunks.length = 0;
+          earlyLogBytes = 0;
+        })
+    : Promise.resolve();
   const appendLogChunk = (
-    targetPath: string | undefined,
+    stream: "stdout" | "stderr",
     chunk: Buffer,
+    source?: Readable | null,
   ): void => {
-    if (!targetPath) return;
-    logChain = logChain
-      .then(() => appendFile(targetPath, chunk))
-      .catch(() => {
-        logFailed = true;
-      });
+    if (!prepared.logConfig.enabled || logFailed) return;
+    if (executionLogs) {
+      executionLogs.enqueue(stream, chunk, source);
+      return;
+    }
+    if (earlyLogBytes + chunk.byteLength <= MAX_EARLY_LOG_BYTES) {
+      earlyLogChunks.push({ stream, chunk });
+      earlyLogBytes += chunk.byteLength;
+    }
   };
   let child: ChildProcess | undefined;
   let ipcClosed = false;
   let fatalError: Error | undefined;
   let cancellation = 0;
+  let killReason: string | undefined;
+  let runCancelStarted = false;
   let finalizeStarted = false;
   let childExited = false;
 
@@ -1866,7 +1873,13 @@ export function startInProcessManagedApp(
       return;
     }
     if (ipcClosed) {
-      reply({ version: 1, id: frame.id, error: "Context server is closed." });
+      reply({
+        version: 1,
+        kind: "rpc.reply",
+        id: frame.id,
+        error: "Context server is closed.",
+        errorCode: "OPERATION_FAILED",
+      });
       return;
     }
     if (frame.operation === "cancel") {
@@ -1912,12 +1925,23 @@ export function startInProcessManagedApp(
               ],
             };
           }
-          reply({ version: 1, id: frame.id, result: outResult });
-        },
-        (error: unknown) => {
-          const errorCode = error instanceof HostError ? error.code : undefined;
           reply({
             version: 1,
+            kind: "rpc.reply",
+            id: frame.id,
+            result: outResult,
+          });
+        },
+        (error: unknown) => {
+          const errorCode =
+            error instanceof IpabAbiError
+              ? error.code
+              : error instanceof HostError
+                ? error.code
+                : undefined;
+          reply({
+            version: 1,
+            kind: "rpc.reply",
             id: frame.id,
             error: formatError(error),
             ...(errorCode ? { errorCode } : {}),
@@ -1965,7 +1989,7 @@ export function startInProcessManagedApp(
           spawnError ??
             fatalError ??
             new HostError(
-              `App exited before emitting OpenDescriptor (code=${String(code)}, signal=${String(signal)}).`,
+              `App exited before opening ${IPAB_MCP_CHANNEL_NAME} channel (code=${String(code)}, signal=${String(signal)}).`,
               code ?? 1,
               "APP_EXITED_EARLY",
               "execution",
@@ -1975,7 +1999,12 @@ export function startInProcessManagedApp(
     }
 
     void (async () => {
-      await logChain;
+      await logsReady;
+      if (executionLogs) {
+        await executionLogs.close().catch(() => {
+          logFailed = true;
+        });
+      }
       if (contextServer) {
         await contextServer.close().catch(() => {});
       }
@@ -1988,9 +2017,12 @@ export function startInProcessManagedApp(
         : null;
       try {
         if (cancellation) {
+          runCancelStarted = true;
           const cancelled = await runHost.cancelRun(prepared.runId, {
             exitCode: cancellation,
-            reason: fatalError ? formatError(fatalError) : "Session cancelled.",
+            reason:
+              killReason ??
+              (fatalError ? formatError(fatalError) : "Session cancelled."),
           });
           exitCode = cancelled.exitCode;
           outputCid = null;
@@ -2001,7 +2033,9 @@ export function startInProcessManagedApp(
             code,
             signal,
             ...(fatalError ? { fatalError: formatError(fatalError) } : {}),
-            ...(prepared.logConfig.enabled ? { logComplete: !logFailed } : {}),
+            ...(prepared.logConfig.enabled
+              ? { logComplete: !(logFailed || executionLogs?.failed) }
+              : {}),
           });
           exitCode = finished.exitCode;
           outputCid = finished.record.outputCid ?? null;
@@ -2036,9 +2070,10 @@ export function startInProcessManagedApp(
       ],
       {
         stdio: ["ignore", "pipe", "pipe", "ipc"],
-        env: { ...process.env, IPAB_SESSION_EMBED_ALLOWLIST: undefined },
+        env: { ...process.env },
         serialization: "advanced",
         shell: false,
+        detached: process.platform !== "win32",
         windowsHide: true,
       },
     );
@@ -2061,13 +2096,6 @@ export function startInProcessManagedApp(
         IPAB_MCP_CHANNEL_NAME,
         {
           onOpen(endpoint, ctx) {
-            if (descriptorReceived) {
-              throw new IpabAbiError(
-                "CHANNEL_ALREADY_OPEN",
-                `Conflicting MCP registration: OpenDescriptor was already emitted for session "${options.sessionId}".`,
-              );
-            }
-            channelOpened = true;
             mcpChannelEndpoint = endpoint;
             resolveReady({
               kind: "channel",
@@ -2107,143 +2135,39 @@ export function startInProcessManagedApp(
       };
     }
 
-    // With ContextServer enabled, ordinary non-OpenDescriptor stdout text MUST NOT kill the child.
-    let lineChunks: Buffer[] = [];
-    let lineBytes = 0;
-    let lineOversized = false;
-
-    const processStdoutLine = (rawLine: string) => {
-      const trimmed = rawLine.trim();
-      if (!trimmed) return;
-      if (trimmed.startsWith("{")) {
-        try {
-          const parsed: unknown = JSON.parse(trimmed);
-          const descriptor = parseOpenDescriptor(parsed);
-          if (channelOpened) {
-            options.onDiagnostic(
-              `[session][${options.sessionId}] Ignoring conflicting OpenDescriptor after ipab.mcp channel already opened.`,
-            );
-            return;
-          }
-          if (!descriptorReceived) {
-            descriptorReceived = true;
-            resolveReady({ kind: "descriptor", descriptor });
-          }
-          return;
-        } catch {
-          // Ordinary JSON-looking stdout line; ignore cleanly.
-        }
-      }
-      options.onDiagnostic(
-        `[session][${options.sessionId}][stdout] ${trimmed}`,
-      );
-    };
-
     child.stdout?.on("data", (rawChunk: Buffer | string) => {
       const chunk =
         typeof rawChunk === "string" ? Buffer.from(rawChunk, "utf8") : rawChunk;
-      appendLogChunk(stdoutLogPath, chunk);
-      let offset = 0;
-      while (offset < chunk.length) {
-        const nlIndex = chunk.indexOf(0x0a, offset);
-        if (nlIndex === -1) {
-          const slice = chunk.subarray(offset);
-          if (!lineOversized) {
-            lineBytes += slice.length;
-            if (lineBytes > MAX_OPEN_DESCRIPTOR_LINE_BYTES) {
-              lineOversized = true;
-              lineChunks = [];
-            } else {
-              lineChunks.push(slice);
-            }
-          }
-          break;
-        }
-        const slice = chunk.subarray(offset, nlIndex);
-        if (!lineOversized) {
-          if (lineBytes + slice.length <= MAX_OPEN_DESCRIPTOR_LINE_BYTES) {
-            lineChunks.push(slice);
-            const rawLine = Buffer.concat(lineChunks)
-              .toString("utf8")
-              .replace(/\r$/, "");
-            processStdoutLine(rawLine);
+      appendLogChunk("stdout", chunk, child.stdout);
+      const text = chunk.toString("utf8").trim();
+      if (text) {
+        for (const line of text.split(/\r?\n/)) {
+          const trimmed = line.trim();
+          if (trimmed) {
+            options.onDiagnostic(
+              `[session][${options.sessionId}][stdout] ${trimmed}`,
+            );
           }
         }
-        lineChunks = [];
-        lineBytes = 0;
-        lineOversized = false;
-        offset = nlIndex + 1;
       }
     });
   } else {
     child.on("message", onMessage);
 
-    let firstLineDone = false;
-    let firstLineBytes = 0;
-    const firstLineChunks: Buffer[] = [];
-
-    const handleFirstLineFailure = (error: HostError) => {
-      firstLineDone = true;
-      rejectReady(error);
-      terminateChild(false, error);
-    };
-
     child.stdout?.on("data", (rawChunk: Buffer | string) => {
       const chunk =
         typeof rawChunk === "string" ? Buffer.from(rawChunk, "utf8") : rawChunk;
-      appendLogChunk(stdoutLogPath, chunk);
-      if (firstLineDone) {
-        return;
-      }
-      const newlineIndex = chunk.indexOf(0x0a);
-      if (newlineIndex === -1) {
-        firstLineBytes += chunk.length;
-        if (firstLineBytes > MAX_OPEN_DESCRIPTOR_LINE_BYTES) {
-          handleFirstLineFailure(
-            new HostError(
-              `Open App descriptor line exceeded ${MAX_OPEN_DESCRIPTOR_LINE_BYTES} byte limit.`,
-              1,
-              "DESCRIPTOR_TOO_LARGE",
-              "execution",
-            ),
-          );
-          return;
+      appendLogChunk("stdout", chunk, child.stdout);
+      const text = chunk.toString("utf8").trim();
+      if (text) {
+        for (const line of text.split(/\r?\n/)) {
+          const trimmed = line.trim();
+          if (trimmed) {
+            options.onDiagnostic(
+              `[session][${options.sessionId}][stdout] ${trimmed}`,
+            );
+          }
         }
-        firstLineChunks.push(chunk);
-        return;
-      }
-      const linePart = chunk.subarray(0, newlineIndex);
-      if (firstLineBytes + linePart.length > MAX_OPEN_DESCRIPTOR_LINE_BYTES) {
-        handleFirstLineFailure(
-          new HostError(
-            `Open App descriptor line exceeded ${MAX_OPEN_DESCRIPTOR_LINE_BYTES} byte limit.`,
-            1,
-            "DESCRIPTOR_TOO_LARGE",
-            "execution",
-          ),
-        );
-        return;
-      }
-      firstLineChunks.push(linePart);
-      firstLineDone = true;
-      const rawLine = Buffer.concat(firstLineChunks)
-        .toString("utf8")
-        .replace(/\r$/, "");
-      firstLineChunks.length = 0;
-
-      try {
-        const parsed: unknown = JSON.parse(rawLine);
-        const descriptor = parseOpenDescriptor(parsed);
-        resolveReady(descriptor);
-      } catch (error) {
-        handleFirstLineFailure(
-          new HostError(
-            `Invalid OpenDescriptor from App: ${formatError(error)}`,
-            1,
-            "INVALID_OPEN_DESCRIPTOR",
-            "execution",
-          ),
-        );
       }
     });
   }
@@ -2251,7 +2175,7 @@ export function startInProcessManagedApp(
   child.stderr?.on("data", (rawChunk: Buffer | string) => {
     const chunk =
       typeof rawChunk === "string" ? Buffer.from(rawChunk, "utf8") : rawChunk;
-    appendLogChunk(stderrLogPath, chunk);
+    appendLogChunk("stderr", chunk, child.stderr);
     const text = chunk.toString("utf8");
     const trimmed = text.trim();
     if (trimmed) {
@@ -2316,17 +2240,13 @@ export function startInProcessManagedApp(
     },
     async kill(reasonText?: string) {
       cancellation = 137;
+      killReason = reasonText ?? "Killed by user.";
       pendingShutdown?.settle(null);
-      const err = new HostError(
-        reasonText ?? "Killed by user.",
-        137,
-        "CANCELLED",
-        "execution",
-      );
+      const err = new HostError(killReason, 137, "CANCELLED", "execution");
       for (const req of ipcRequests.values()) req.abort(err);
       if (!childExited) {
         if (child.pid !== undefined) {
-          killProcessTree(child.pid, child);
+          await killProcessTreeAsync(child.pid, child);
         } else {
           try {
             child.kill("SIGKILL");
@@ -2342,6 +2262,9 @@ export function startInProcessManagedApp(
           t.unref();
         }),
       ]);
+    },
+    didCancelRun() {
+      return runCancelStarted;
     },
   };
 }
@@ -2379,12 +2302,20 @@ export class SessionRegistry implements EmbedRegistryHost {
     options: { readonly signal?: AbortSignal; readonly timeoutMs?: number },
   ) => Promise<DownstreamMcpClient>;
   private readonly isProcessAlive: (pid: number) => boolean;
-  private readonly killProcessTreeFn: typeof killProcessTree;
+  private readonly killProcessTreeFn: (
+    pid: number,
+    child?: Pick<ChildProcess, "kill">,
+  ) => KillProcessTreeResult | Promise<KillProcessTreeResult>;
   private readonly onDiagnostic: (text: string) => void;
   private readonly getDaemonPortFn: (() => number | null) | undefined;
   private readonly openBrowserUrlFn: ((url: string) => void) | undefined;
   private readonly getRunRecord:
     ((runId: string) => RunRecord | undefined) | undefined;
+  private readonly getPendingDraftFn: SessionRegistryOptions["getPendingDraft"];
+  private readonly maxPersistedTerminalSessions: number;
+  private readonly maxPersistedSessionsBytes: number;
+  private readonly getMaxEmbedsPerParentFn: (() => number) | undefined;
+  private readonly hasExplicitMaxEmbedsPerParent: boolean;
   private readonly getBuiltinConsoleCidFn: (() => string | null) | undefined;
   private readonly isRunEmbedCapableFn: SessionRegistryOptions["isRunEmbedCapable"];
   private readonly resolveScopedTarget: SessionRegistryOptions["resolveScopedTarget"];
@@ -2409,12 +2340,34 @@ export class SessionRegistry implements EmbedRegistryHost {
       readonly attachWaiter?: (signal?: AbortSignal) => void;
     }
   >();
+  private readonly inFlightSingletonByCid = new Map<
+    string,
+    {
+      readonly promise: Promise<{
+        readonly session: SessionSummary;
+        readonly tools: AppToolInlineSummary[];
+        readonly views: readonly AppViewSpec[];
+      }>;
+      readonly argv: readonly string[];
+    }
+  >();
   private pendingSessionStarts = 0;
   private persistChain: Promise<void> = Promise.resolve();
 
   constructor(options: SessionRegistryOptions) {
     this.stateDir = options.stateDir;
     this.getRunRecord = options.getRunRecord;
+    this.getPendingDraftFn = options.getPendingDraft;
+    const rawMaxTerminal = options.maxPersistedTerminalSessions ?? 200;
+    this.maxPersistedTerminalSessions =
+      Number.isFinite(rawMaxTerminal) && rawMaxTerminal >= 0
+        ? Math.floor(rawMaxTerminal)
+        : 200;
+    const rawMaxBytes = options.maxPersistedSessionsBytes ?? 1_536 * 1024;
+    this.maxPersistedSessionsBytes =
+      Number.isFinite(rawMaxBytes) && rawMaxBytes >= 1024
+        ? Math.floor(rawMaxBytes)
+        : 1_536 * 1024;
     this.maxSessions = parseMaxSessions(
       options.maxSessions,
       options.env ?? process.env,
@@ -2440,10 +2393,13 @@ export class SessionRegistry implements EmbedRegistryHost {
       options.createDownstreamClientFromChannel ??
       defaultCreateDownstreamClientFromChannel;
     this.isProcessAlive = options.isProcessAlive ?? defaultIsProcessAlive;
-    this.killProcessTreeFn = options.killProcessTree ?? killProcessTree;
+    this.killProcessTreeFn = options.killProcessTree ?? killProcessTreeAsync;
     this.onDiagnostic = options.onDiagnostic ?? (() => {});
     this.getDaemonPortFn = options.getDaemonPort;
     this.openBrowserUrlFn = options.openBrowserUrl;
+    this.getMaxEmbedsPerParentFn = options.getMaxEmbedsPerParent;
+    this.hasExplicitMaxEmbedsPerParent =
+      options.embedLimits?.maxEmbedsPerParent !== undefined;
     this.getBuiltinConsoleCidFn = options.getBuiltinConsoleCid;
     this.isRunEmbedCapableFn = options.isRunEmbedCapable;
     this.resolveScopedTarget = options.resolveScopedTarget;
@@ -2594,6 +2550,19 @@ export class SessionRegistry implements EmbedRegistryHost {
       const sourceUpdatedAt =
         typeof item.updatedAt === "string" ? item.updatedAt : now;
 
+      const targetValue = typeof item.target === "string" ? item.target : null;
+      const bundleCidValue =
+        typeof item.bundleCid === "string" ? item.bundleCid : null;
+      const appCidValue = typeof item.appCid === "string" ? item.appCid : null;
+      const restoredPendingDraft =
+        mode === "open"
+          ? (this.getPendingDraftFn?.({
+              target: targetValue,
+              bundleCid: bundleCidValue,
+              appCid: appCidValue,
+            }) ?? null)
+          : null;
+
       const session: InternalSession = {
         sessionId: canonicalId,
         uiToken: randomBytes(32).toString("hex"),
@@ -2612,10 +2581,10 @@ export class SessionRegistry implements EmbedRegistryHost {
           : run?.outputCid
             ? { outputCid: run.outputCid }
             : {}),
-        target: typeof item.target === "string" ? item.target : null,
+        target: targetValue,
         swarm: null,
-        bundleCid: typeof item.bundleCid === "string" ? item.bundleCid : null,
-        appCid: typeof item.appCid === "string" ? item.appCid : null,
+        bundleCid: bundleCidValue,
+        appCid: appCidValue,
         assetsBundleCids: [],
         primaryAssetsBundleCid: null,
         resolvedAssetBundles: new Map(),
@@ -2646,10 +2615,9 @@ export class SessionRegistry implements EmbedRegistryHost {
         ephemeralLifecycle: { kind: "managed" },
         lastActivityAt: Date.now(),
         detachedAt: null,
-        confirmedCid:
-          typeof item.bundleCid === "string" ? item.bundleCid : null,
+        confirmedCid: bundleCidValue,
         dirty: false,
-        pendingDraft: null,
+        pendingDraft: restoredPendingDraft,
         cliCapabilities: new Set<string>(),
         cliAckWaiters: [],
         cliCloseWaiters: [],
@@ -2692,40 +2660,83 @@ export class SessionRegistry implements EmbedRegistryHost {
   private buildPersistedPayload(
     sessions: Iterable<InternalSession>,
   ): PersistedSessionsFile {
-    const records: PersistedSessionRecord[] = [];
+    const active: InternalSession[] = [];
+    const terminal: InternalSession[] = [];
     for (const s of sessions) {
-      records.push({
-        sessionId: s.sessionId,
-        mode: s.mode,
-        origin: s.origin,
-        status: s.status,
-        target: s.target,
-        bundleCid: s.bundleCid,
-        appCid: s.appCid,
-        runId: s.runId,
-        readOnly: s.readOnly,
-        webUrl: s.webUrl,
-        mcpUrl: s.mcpUrl,
-        viewUri: s.viewUri,
-        pid: s.pid,
-        revision: s.revision,
-        checkpoints: [...s.checkpoints],
-        openedAt: s.openedAt,
-        updatedAt: s.updatedAt,
-        ...(s.error !== undefined ? { error: s.error } : {}),
-        ...(s.reason ? { reason: s.reason } : {}),
-        ...(s.endedAt !== undefined ? { endedAt: s.endedAt } : {}),
-        ...(s.saved !== undefined ? { saved: s.saved } : {}),
-        ...(s.outputCid !== undefined ? { outputCid: s.outputCid } : {}),
-      });
+      if (isSessionTerminal(s.status)) {
+        terminal.push(s);
+      } else {
+        active.push(s);
+      }
     }
-    return {
+    const sortKey = (s: InternalSession): string => s.endedAt ?? s.updatedAt;
+    terminal.sort((a, b) => sortKey(b).localeCompare(sortKey(a)));
+    const keptTerminal = terminal.slice(0, this.maxPersistedTerminalSessions);
+
+    const toRecord = (s: InternalSession): PersistedSessionRecord => ({
+      sessionId: s.sessionId,
+      mode: s.mode,
+      origin: s.origin,
+      status: s.status,
+      target: s.target,
+      bundleCid: s.bundleCid,
+      appCid: s.appCid,
+      runId: s.runId,
+      readOnly: s.readOnly,
+      webUrl: s.webUrl,
+      mcpUrl: s.mcpUrl,
+      viewUri: s.viewUri,
+      pid: s.pid,
+      revision: s.revision,
+      checkpoints: s.checkpoints.slice(-50),
+      openedAt: s.openedAt,
+      updatedAt: s.updatedAt,
+      ...(s.error !== undefined ? { error: s.error } : {}),
+      ...(s.reason ? { reason: s.reason } : {}),
+      ...(s.endedAt !== undefined ? { endedAt: s.endedAt } : {}),
+      ...(s.saved !== undefined ? { saved: s.saved } : {}),
+      ...(s.outputCid !== undefined ? { outputCid: s.outputCid } : {}),
+    });
+
+    const activeRecords = active.map(toRecord);
+    const terminalRecords = keptTerminal.map(toRecord);
+
+    // Guarantee serialized sessions.json stays strictly below readPrivate's 2 MiB limit.
+    let payload: PersistedSessionsFile = {
       v: 1,
-      sessions: records,
+      sessions: [...activeRecords, ...terminalRecords],
     };
+    while (
+      terminalRecords.length > 0 &&
+      Buffer.byteLength(JSON.stringify(payload), "utf8") >
+        this.maxPersistedSessionsBytes
+    ) {
+      terminalRecords.pop();
+      payload = {
+        v: 1,
+        sessions: [...activeRecords, ...terminalRecords],
+      };
+    }
+    return payload;
+  }
+
+  private pruneExcessTerminalSessions(): void {
+    const terminal: InternalSession[] = [];
+    for (const s of this.sessions.values()) {
+      if (isSessionTerminal(s.status)) {
+        terminal.push(s);
+      }
+    }
+    if (terminal.length <= this.maxPersistedTerminalSessions) return;
+    const sortKey = (s: InternalSession): string => s.endedAt ?? s.updatedAt;
+    terminal.sort((a, b) => sortKey(b).localeCompare(sortKey(a)));
+    for (const stale of terminal.slice(this.maxPersistedTerminalSessions)) {
+      this.sessions.delete(stale.sessionId);
+    }
   }
 
   private persist(): Promise<void> {
+    this.pruneExcessTerminalSessions();
     const payload = this.buildPersistedPayload(this.sessions.values());
     this.persistChain = this.persistChain
       .then(() =>
@@ -4326,6 +4337,80 @@ export class SessionRegistry implements EmbedRegistryHost {
     return undefined;
   }
 
+  private async resolveExecSingletonApp(params: SessionExecParams): Promise<{
+    readonly cid: string;
+    readonly singleton: boolean;
+  } | null> {
+    const app = params.app.trim();
+    const direct = canonicalizeCid(app);
+    const ipfs = /^ipfs:\/\//i.test(app)
+      ? canonicalizeCid(app.slice("ipfs://".length))
+      : null;
+    let resolved = direct ?? ipfs;
+    if (!resolved && this.runHost?.resolveExecAppReference) {
+      resolved = canonicalizeCid(
+        await this.runHost.resolveExecAppReference({
+          app,
+          ...(params.swarm !== undefined ? { swarm: params.swarm } : {}),
+          ...(params.refresh !== undefined ? { refresh: params.refresh } : {}),
+        }),
+      );
+    }
+    if (!resolved) return null;
+    return {
+      cid: resolved,
+      singleton:
+        (await this.runHost?.readExecAppSessionPolicy?.(resolved)) ?? false,
+    };
+  }
+
+  private findReusableSingletonSession(
+    cid: string,
+  ): InternalSession | undefined {
+    let selected: InternalSession | undefined;
+    for (const session of this.sessions.values()) {
+      if (
+        session.mode !== "exec" ||
+        session.origin !== "daemon" ||
+        !session.owned ||
+        (session.status !== "active" && session.status !== "detached") ||
+        !session.appCid ||
+        canonicalizeCid(session.appCid) !== cid ||
+        (session.pid !== null && !this.isProcessAlive(session.pid))
+      ) {
+        continue;
+      }
+      if (
+        !selected ||
+        (session.status === "active" && selected.status !== "active") ||
+        (session.status === selected.status &&
+          (session.openedAt < selected.openedAt ||
+            (session.openedAt === selected.openedAt &&
+              session.sessionId < selected.sessionId)))
+      ) {
+        selected = session;
+      }
+    }
+    return selected;
+  }
+
+  private assertSingletonExecArgv(
+    requested: readonly string[] | undefined,
+    running: readonly string[] | undefined,
+  ): void {
+    if (
+      requested?.length &&
+      running !== undefined &&
+      (requested.length !== running.length ||
+        requested.some((arg, index) => arg !== running[index]))
+    ) {
+      throw new SessionRegistryError(
+        "SESSION_ID_CONFLICT",
+        "This singleton App already has an active session with different App arguments; close it explicitly before starting with new arguments.",
+      );
+    }
+  }
+
   private async attachReusableSession(
     session: InternalSession,
     options: {
@@ -4375,6 +4460,7 @@ export class SessionRegistry implements EmbedRegistryHost {
       readonly targetBaseCid?: string | null;
       readonly ephemeralLifecycle?: EphemeralSessionLifecycle;
       readonly signal?: AbortSignal;
+      readonly execArgv?: readonly string[];
     },
     releaseReservedSlot?: () => void,
   ): Promise<{
@@ -4447,6 +4533,7 @@ export class SessionRegistry implements EmbedRegistryHost {
       cliAckWaiters: [],
       cliCloseWaiters: [],
       reuseKey: meta.reuseKey ?? null,
+      ...(meta.execArgv !== undefined ? { execArgv: meta.execArgv } : {}),
       targetBaseCid:
         meta.targetBaseCid ?? prepared.openTarget?.initialCid ?? null,
       eventSeq: 0,
@@ -4550,7 +4637,7 @@ export class SessionRegistry implements EmbedRegistryHost {
           views: [],
         };
       }
-      if ("kind" in readyResult && readyResult.kind === "channel") {
+      if ("kind" in readyResult) {
         session.webUrl = null;
         session.mcpUrl = null;
         session.channelEndpoint = readyResult.endpoint;
@@ -4575,12 +4662,10 @@ export class SessionRegistry implements EmbedRegistryHost {
         });
         await this.ensureDownstreamConnected(session);
       } else {
-        const descriptor =
-          "kind" in readyResult ? readyResult.descriptor : readyResult;
-        session.webUrl = descriptor.interfaces.web?.url ?? null;
-        session.mcpUrl = descriptor.interfaces.mcp?.url ?? null;
-        if (descriptor.bundleCid) session.bundleCid = descriptor.bundleCid;
-        if (descriptor.appCid) session.appCid = descriptor.appCid;
+        session.webUrl = readyResult.interfaces.web?.url ?? null;
+        session.mcpUrl = readyResult.interfaces.mcp?.url ?? null;
+        if (readyResult.bundleCid) session.bundleCid = readyResult.bundleCid;
+        if (readyResult.appCid) session.appCid = readyResult.appCid;
 
         if (session.mcpUrl) {
           await this.ensureDownstreamConnected(session);
@@ -4791,6 +4876,7 @@ export class SessionRegistry implements EmbedRegistryHost {
     readonly session: SessionSummary;
     readonly tools: AppToolInlineSummary[];
     readonly views: readonly AppViewSpec[];
+    readonly reused: boolean;
   }> {
     if (!this.runHost) {
       throw new SessionRegistryError(
@@ -4798,63 +4884,119 @@ export class SessionRegistry implements EmbedRegistryHost {
         "SessionRegistry is not configured with a runHost.",
       );
     }
-    const releaseSlot = this.reserveCapacitySlot();
-    let prepared: PreparedRun | undefined;
-    let handedOff = false;
-    try {
-      const normalizedApp = params.app.trim();
-      let resolvedApp: string;
-      if (isBuiltinReference(normalizedApp)) {
-        const parsed = parseBuiltinUri(normalizedApp)!;
-        if (parsed.kind !== "app") {
-          throw new HostError(
-            `Expected a builtin App URI (builtin://<app>), got "${normalizedApp}".`,
-            2,
-            "INVALID_BUILTIN_URI",
-          );
-        }
-        resolvedApp = parsed.uri;
-      } else {
-        resolvedApp = await this.resolveTarget(params.app);
-      }
-      prepared = await this.runHost.prepareRun({
-        origin: "exec",
-        appCid: resolvedApp,
-        ...(params.swarm !== undefined ? { swarm: params.swarm } : {}),
-        ...(params.argv !== undefined ? { argv: params.argv } : {}),
-        ...(params.refresh !== undefined ? { refresh: params.refresh } : {}),
-        ...(params.log !== undefined ? { log: params.log } : {}),
-        history: true,
-        retain: true,
-      });
-      handedOff = true;
-      return await this.launchDaemonSession(
-        "exec",
-        prepared,
-        {
-          target: null,
-          swarm: params.swarm ?? null,
-          reuseKey: null,
-          targetBaseCid: null,
+    const singletonApp = await this.resolveExecSingletonApp(params);
+    const attach = async (result: {
+      readonly session: SessionSummary;
+      readonly tools: AppToolInlineSummary[];
+      readonly views: readonly AppViewSpec[];
+    }) => {
+      const session = this.sessions.get(result.session.sessionId);
+      if (
+        session &&
+        (session.status === "active" || session.status === "detached")
+      ) {
+        return this.attachReusableSession(session, {
+          ...(viewportId !== undefined ? { viewportId } : {}),
           ...(params.openBrowser !== undefined
             ? { openBrowser: params.openBrowser }
             : {}),
-          ...(viewportId !== undefined ? { viewportId } : {}),
-        },
-        releaseSlot,
-      );
-    } catch (cause) {
-      if (prepared && !handedOff) {
-        await this.runHost
-          .cancelRun(prepared.runId, {
+        });
+      }
+      return { ...result, reused: true };
+    };
+    if (singletonApp?.singleton) {
+      const existing = this.findReusableSingletonSession(singletonApp.cid);
+      if (existing) {
+        this.assertSingletonExecArgv(params.argv, existing.execArgv);
+        return attach({
+          session: this.toSummary(existing),
+          tools: summarizeToolsForInline(this.modelVisibleTools(existing)),
+          views: [...existing.views],
+        });
+      }
+      const inFlight = this.inFlightSingletonByCid.get(singletonApp.cid);
+      if (inFlight) {
+        this.assertSingletonExecArgv(params.argv, inFlight.argv);
+        return attach(await inFlight.promise);
+      }
+    }
+    const launch = async () => {
+      const releaseSlot = this.reserveCapacitySlot();
+      let prepared: PreparedRun | undefined;
+      let handedOff = false;
+      try {
+        const normalizedApp = params.app.trim();
+        let resolvedApp: string;
+        if (singletonApp) {
+          resolvedApp = singletonApp.cid;
+        } else if (isBuiltinReference(normalizedApp)) {
+          const parsed = parseBuiltinUri(normalizedApp)!;
+          if (parsed.kind !== "app") {
+            throw new HostError(
+              `Expected a builtin App URI (builtin://<app>), got "${normalizedApp}".`,
+              2,
+              "INVALID_BUILTIN_URI",
+            );
+          }
+          resolvedApp = parsed.uri;
+        } else if (
+          /^ipfs:\/\//i.test(normalizedApp) &&
+          canonicalizeCid(normalizedApp.slice("ipfs://".length))
+        ) {
+          resolvedApp = canonicalizeCid(normalizedApp.slice("ipfs://".length))!;
+        } else {
+          resolvedApp = await this.resolveTarget(params.app);
+        }
+        prepared = await this.runHost!.prepareRun({
+          origin: "exec",
+          appCid: resolvedApp,
+          ...(params.swarm !== undefined ? { swarm: params.swarm } : {}),
+          ...(params.argv !== undefined ? { argv: params.argv } : {}),
+          ...(params.refresh !== undefined ? { refresh: params.refresh } : {}),
+          ...(params.log !== undefined ? { log: params.log } : {}),
+          history: true,
+          retain: true,
+        });
+        handedOff = true;
+        return await this.launchDaemonSession(
+          "exec",
+          prepared,
+          {
+            target: null,
+            swarm: params.swarm ?? null,
+            reuseKey: null,
+            targetBaseCid: null,
+            ...(singletonApp?.singleton
+              ? { execArgv: [...(params.argv ?? [])] }
+              : {}),
+            ...(params.openBrowser !== undefined
+              ? { openBrowser: params.openBrowser }
+              : {}),
+            ...(viewportId !== undefined ? { viewportId } : {}),
+          },
+          releaseSlot,
+        );
+      } catch (cause) {
+        if (prepared && !handedOff) {
+          await this.runHost!.cancelRun(prepared.runId, {
             exitCode: 1,
             reason: formatError(cause),
-          })
-          .catch(() => {});
+          }).catch(() => {});
+        }
+        throw cause;
+      } finally {
+        releaseSlot();
       }
-      throw cause;
+    };
+    if (!singletonApp?.singleton) return { ...(await launch()), reused: false };
+    const entry = { promise: launch(), argv: [...(params.argv ?? [])] };
+    this.inFlightSingletonByCid.set(singletonApp.cid, entry);
+    try {
+      return { ...(await entry.promise), reused: false };
     } finally {
-      releaseSlot();
+      if (this.inFlightSingletonByCid.get(singletonApp.cid) === entry) {
+        this.inFlightSingletonByCid.delete(singletonApp.cid);
+      }
     }
   }
 
@@ -5205,21 +5347,33 @@ export class SessionRegistry implements EmbedRegistryHost {
   }> {
     const session = this.requireSession(sessionId);
     session.updatedAt = new Date().toISOString();
-    if (params.revision !== undefined) session.revision = params.revision;
-    if (params.webUrl !== undefined) session.webUrl = params.webUrl;
-    if (params.mcpUrl !== undefined) session.mcpUrl = params.mcpUrl;
+    let durableChanged = false;
+    if (params.revision !== undefined && params.revision !== session.revision) {
+      session.revision = params.revision;
+      durableChanged = true;
+    }
+    if (params.webUrl !== undefined && params.webUrl !== session.webUrl) {
+      session.webUrl = params.webUrl;
+      durableChanged = true;
+    }
+    if (params.mcpUrl !== undefined && params.mcpUrl !== session.mcpUrl) {
+      session.mcpUrl = params.mcpUrl;
+      durableChanged = true;
+    }
     if (params.checkpoint) {
       session.checkpoints.push({
         bundleCid: params.checkpoint.bundleCid,
         revision: params.checkpoint.revision,
         createdAt: session.updatedAt,
       });
+      durableChanged = true;
     }
     if (
       params.shutdownAck &&
       session.pendingCloseRequest?.requestId === params.shutdownAck.requestId
     ) {
       session.cliShutdownAck = params.shutdownAck;
+      durableChanged = true;
       if (
         params.shutdownAck.decision === "rejected" ||
         (params.shutdownAck.decision === "unhandled" &&
@@ -5233,8 +5387,11 @@ export class SessionRegistry implements EmbedRegistryHost {
     const cancelRequestId = session.pendingCancelRequestId ?? null;
     if (session.pendingCancelRequestId !== undefined) {
       session.pendingCancelRequestId = undefined;
+      durableChanged = true;
     }
-    await this.persist();
+    if (durableChanged) {
+      await this.persist();
+    }
     return {
       ok: true,
       status: session.status,
@@ -6324,6 +6481,7 @@ export class SessionRegistry implements EmbedRegistryHost {
     }
 
     const alreadyInPhase2Closing = session.status === "closing";
+    const capturedClosingNegotiationMeta = session.closingNegotiationMeta;
     const requestId = randomUUID();
     const requestedAt = new Date().toISOString();
     const controller = new AbortController();
@@ -6444,12 +6602,13 @@ export class SessionRegistry implements EmbedRegistryHost {
           const getSettledExit = (): ManagedDaemonAppExit | undefined =>
             session.settledExit;
           const app = session.managedApp;
-          const existingPhase2Meta = session.closingNegotiationMeta ?? {
-            decision: "accepted" as const,
-            appReason: null,
-            appCode: null,
-            usedLegacyFallback: false,
-          };
+          const existingPhase2Meta = capturedClosingNegotiationMeta ??
+            session.closingNegotiationMeta ?? {
+              decision: "accepted" as const,
+              appReason: null,
+              appCode: null,
+              usedLegacyFallback: false,
+            };
           const alreadySettled = getSettledExit();
           if (alreadySettled) {
             return finalizeDaemonExit(
@@ -6898,12 +7057,13 @@ export class SessionRegistry implements EmbedRegistryHost {
         };
 
         if (alreadyInPhase2Closing) {
-          cliPhase2Meta = session.closingNegotiationMeta ?? {
-            decision: "accepted",
-            appReason: null,
-            appCode: null,
-            usedLegacyFallback: false,
-          };
+          cliPhase2Meta = capturedClosingNegotiationMeta ??
+            session.closingNegotiationMeta ?? {
+              decision: "accepted",
+              appReason: null,
+              appCode: null,
+              usedLegacyFallback: false,
+            };
         } else {
           session.cliShutdownAck = undefined;
           session.cliUnregisterOutcome = undefined;
@@ -7468,13 +7628,13 @@ export class SessionRegistry implements EmbedRegistryHost {
         await app.kill("Killed by user.");
         killed = true;
       } else if (session.pid !== null) {
-        killed = this.killProcessTreeFn(session.pid).killed;
+        killed = (await this.killProcessTreeFn(session.pid)).killed;
       }
     } else if (session.pid !== null) {
-      killed = this.killProcessTreeFn(session.pid).killed;
+      killed = (await this.killProcessTreeFn(session.pid)).killed;
     }
 
-    if (session.runId && this.runHost) {
+    if (session.runId && this.runHost && !app?.didCancelRun?.()) {
       await this.runHost
         .cancelRun(session.runId, {
           exitCode: 137,
@@ -7483,8 +7643,14 @@ export class SessionRegistry implements EmbedRegistryHost {
         .catch(() => {});
     }
 
-    // Honest liveness check: never fabricate SIGKILL / processExited if PID is still alive.
-    const stillAlive = session.pid !== null && this.isProcessAlive(session.pid);
+    // Honest liveness check with short exit-confirmation poll so Windows kernel
+    // process teardown lag does not falsely report status="uncertain".
+    const exitedCleanly =
+      session.pid === null ||
+      (await waitForProcessExit(session.pid, 300, 25, (pid) =>
+        this.isProcessAlive(pid),
+      ));
+    const stillAlive = !exitedCleanly;
     if (stillAlive) {
       session.error =
         "Force kill signal sent, but target process PID still appears alive.";
@@ -7711,11 +7877,15 @@ export class SessionRegistry implements EmbedRegistryHost {
           session.pid !== process.pid &&
           this.isProcessAlive(session.pid)
         ) {
-          try {
-            this.killProcessTreeFn(session.pid);
-          } catch {
-            // Best-effort orphan cleanup on forced shutdown.
-          }
+          const pidToKill = session.pid;
+          cleanupTasks.push(
+            Promise.resolve()
+              .then(() => this.killProcessTreeFn(pidToKill))
+              .then(() => undefined)
+              .catch(() => {
+                // Best-effort orphan cleanup on forced shutdown.
+              }),
+          );
         }
       }
     }
@@ -7732,6 +7902,16 @@ export class SessionRegistry implements EmbedRegistryHost {
 
   getDaemonPort(): number | null {
     return this.getDaemonPortFn?.() ?? null;
+  }
+
+  getMaxEmbedsPerParent(): number {
+    if (this.hasExplicitMaxEmbedsPerParent) {
+      return this.embedManager.limits.maxEmbedsPerParent;
+    }
+    if (this.getMaxEmbedsPerParentFn) {
+      return this.getMaxEmbedsPerParentFn();
+    }
+    return this.embedManager.limits.maxEmbedsPerParent;
   }
 
   getBuiltinConsoleCid(): string | null {

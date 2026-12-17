@@ -76,15 +76,49 @@ export async function removeLogs(
   }
 }
 
+export const DEFAULT_MAX_EXECUTION_LOG_BYTES = 16 * 1024 * 1024;
+export const DEFAULT_LOG_HIGH_WATER_BYTES = 256 * 1024;
+
+export interface ExecutionLogsOptions {
+  readonly maxBytesPerStream?: number;
+  readonly highWaterBytes?: number;
+}
+
 export class ExecutionLogs {
+  private readonly maxBytesPerStream: number;
+  private readonly highWaterBytes: number;
+  private readonly writtenBytes = { stdout: 0, stderr: 0 };
+  private readonly queuedBytes = { stdout: 0, stderr: 0 };
+  private readonly truncated = { stdout: false, stderr: false };
+  private readonly pausedSources = new Map<"stdout" | "stderr", Readable>();
+  private readonly chains: Record<"stdout" | "stderr", Promise<void>> = {
+    stdout: Promise.resolve(),
+    stderr: Promise.resolve(),
+  };
+  private hasFailure = false;
+  private closed = false;
+
   private constructor(
     private readonly stdout: FileHandle,
     private readonly stderr: FileHandle,
-  ) {}
+    options: ExecutionLogsOptions = {},
+  ) {
+    const rawMax = options.maxBytesPerStream ?? DEFAULT_MAX_EXECUTION_LOG_BYTES;
+    this.maxBytesPerStream =
+      Number.isFinite(rawMax) && rawMax >= 0
+        ? Math.floor(rawMax)
+        : DEFAULT_MAX_EXECUTION_LOG_BYTES;
+    const rawHwm = options.highWaterBytes ?? DEFAULT_LOG_HIGH_WATER_BYTES;
+    this.highWaterBytes =
+      Number.isFinite(rawHwm) && rawHwm >= 1
+        ? Math.floor(rawHwm)
+        : DEFAULT_LOG_HIGH_WATER_BYTES;
+  }
 
   static async create(
     stateDirectory: string,
     id: string,
+    options?: ExecutionLogsOptions,
   ): Promise<ExecutionLogs> {
     const parent = join(stateDirectory, "logs");
     await mkdir(parent, { recursive: true, mode: 0o700 });
@@ -96,11 +130,84 @@ export class ExecutionLogs {
       return new ExecutionLogs(
         stdout,
         await open(join(path, "stderr.log"), "wx", 0o600),
+        options,
       );
     } catch (error) {
       await stdout.close();
       throw error;
     }
+  }
+
+  get failed(): boolean {
+    return this.hasFailure;
+  }
+
+  isTruncated(stream: "stdout" | "stderr"): boolean {
+    return this.truncated[stream];
+  }
+
+  private sliceWithinBudget(
+    stream: "stdout" | "stderr",
+    chunk: Buffer,
+  ): Buffer | null {
+    const remaining = this.maxBytesPerStream - this.writtenBytes[stream];
+    if (remaining <= 0) {
+      this.truncated[stream] = true;
+      return null;
+    }
+    if (chunk.byteLength <= remaining) {
+      this.writtenBytes[stream] += chunk.byteLength;
+      return chunk;
+    }
+    this.writtenBytes[stream] += remaining;
+    this.truncated[stream] = true;
+    return chunk.subarray(0, remaining);
+  }
+
+  enqueue(
+    stream: "stdout" | "stderr",
+    chunk: Buffer,
+    source?: Readable | null,
+  ): void {
+    if (this.closed || this.hasFailure || chunk.byteLength === 0) return;
+    const toWrite = this.sliceWithinBudget(stream, chunk);
+    if (!toWrite || toWrite.byteLength === 0) return;
+
+    this.queuedBytes[stream] += toWrite.byteLength;
+    if (
+      source &&
+      this.queuedBytes[stream] >= this.highWaterBytes &&
+      !this.pausedSources.has(stream)
+    ) {
+      this.pausedSources.set(stream, source);
+      source.pause();
+    }
+
+    const bytes = toWrite.byteLength;
+    this.chains[stream] = this.chains[stream]
+      .then(async () => {
+        if (this.closed) return;
+        await this[stream].write(toWrite);
+      })
+      .catch(() => {
+        this.hasFailure = true;
+      })
+      .finally(() => {
+        this.queuedBytes[stream] = Math.max(
+          0,
+          this.queuedBytes[stream] - bytes,
+        );
+        const paused = this.pausedSources.get(stream);
+        if (
+          paused &&
+          (this.queuedBytes[stream] <= Math.floor(this.highWaterBytes / 2) ||
+            this.closed ||
+            this.hasFailure)
+        ) {
+          this.pausedSources.delete(stream);
+          paused.resume();
+        }
+      });
   }
 
   async forward(
@@ -111,7 +218,10 @@ export class ExecutionLogs {
     for await (const chunk of source) {
       if (!Buffer.isBuffer(chunk))
         throw new HostError("Invalid execution output bytes.");
-      await this[stream].writeFile(chunk);
+      const toWrite = this.sliceWithinBudget(stream, chunk);
+      if (toWrite && toWrite.byteLength > 0) {
+        await this[stream].write(toWrite);
+      }
       await new Promise<void>((resolve, reject) => {
         destination.write(chunk, (error) => {
           if (error) reject(error);
@@ -122,6 +232,12 @@ export class ExecutionLogs {
   }
 
   async close(): Promise<void> {
+    await Promise.allSettled([this.chains.stdout, this.chains.stderr]);
+    this.closed = true;
+    for (const [stream, paused] of this.pausedSources) {
+      this.pausedSources.delete(stream);
+      paused.resume();
+    }
     const results = await Promise.allSettled([
       this.stdout.close(),
       this.stderr.close(),

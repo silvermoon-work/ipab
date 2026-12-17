@@ -148,9 +148,22 @@ function errorOf(result: unknown): {
   availableTools?: string[];
   inputSchema?: Record<string, unknown>;
 } {
-  const structured = (result as { structuredContent?: { error?: unknown } })
-    .structuredContent;
-  return structured?.error ?? {};
+  const structured = (
+    result as {
+      structuredContent?: {
+        code?: string;
+        message?: string;
+        details?: Record<string, unknown>;
+      };
+    }
+  ).structuredContent;
+  return {
+    ...(structured?.details ?? {}),
+    ...(structured?.code !== undefined ? { code: structured.code } : {}),
+    ...(structured?.message !== undefined
+      ? { message: structured.message }
+      : {}),
+  };
 }
 
 async function open(

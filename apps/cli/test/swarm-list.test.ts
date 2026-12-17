@@ -15,9 +15,6 @@ vi.mock("../src/builtins.js", () => {
 vi.mock("../src/swarm.js", () => {
   throw new Error("swarm list must not load Swarm networking");
 });
-vi.mock("../src/runtime.js", () => {
-  throw new Error("swarm list must not load App execution");
-});
 vi.mock("../src/state-storage.js", () => ({
   openStateStorage(directory: string) {
     mkdirSync(directory, { recursive: true });

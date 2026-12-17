@@ -140,6 +140,7 @@ describe(
         transport.client.on("message", listener);
         transport.emit("message", {
           version: 1,
+          kind: "rpc.request",
           id,
           operation,
           args,
@@ -809,7 +810,12 @@ describe(
         send(frame, callback) {
           callback(null);
           if ("id" in frame)
-            replies.emit("message", { version: 1, id: frame.id, result: null });
+            replies.emit("message", {
+              version: 1,
+              kind: "rpc.reply",
+              id: frame.id,
+              result: null,
+            });
         },
       });
       await expect(invalid.initialize()).rejects.toThrow("Invalid IPAB");
@@ -938,6 +944,7 @@ describe(
             queueMicrotask(() => {
               inbound.emit("message", {
                 version: 1,
+                kind: "rpc.reply",
                 id: frame.id,
                 result: {
                   abiVersion: IPAB_ABI_VERSION,

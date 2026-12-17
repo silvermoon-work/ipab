@@ -80,6 +80,8 @@ describe(
         const retainSpy = vi.spyOn(owner, "retain");
 
         const bundle = await validatedBundle(rootCid, store, owner);
+        expect(bundle.shallow).toBe(false);
+        if (bundle.shallow) throw new Error("expected full bundle");
         expect(bundle.files.length).toBe(45);
         expect(retainSpy).toHaveBeenCalledTimes(1);
         expect(retainSpy).toHaveBeenCalledWith([rootCid], undefined);
@@ -146,10 +148,6 @@ describe(
             path: "resources/app.cjs",
             source: new TextEncoder().encode(`source:${root}`),
             supportedSchemas: new Set([schema.cid.toString()]),
-            capabilityDeclaration: {
-              status: "declared" as const,
-              requested: new Set(["session.embed"]),
-            },
           };
         };
 
@@ -168,7 +166,6 @@ describe(
 
         // Mutate returned structures to verify defensive isolation
         (first.supportedSchemas as Set<string>).add("forged-schema");
-        (first.capabilityDeclaration.requested as Set<string>).add("forged");
         first.source[0] = 0xff;
 
         const second = await cache.load(
@@ -183,9 +180,7 @@ describe(
         expect(retain2Spy).toHaveBeenCalledWith([appCidA], undefined);
         expect(state.hold(owner2.owner)?.roots).toContain(appCidA);
         expect(second.supportedSchemas.has("forged-schema")).toBe(false);
-        expect(second.capabilityDeclaration.requested.has("forged")).toBe(
-          false,
-        );
+        expect("capabilityDeclaration" in second).toBe(false);
         expect(new TextDecoder().decode(second.source)).toBe(
           `source:${appCidA}`,
         );
@@ -704,21 +699,21 @@ const PARENT_CONTAINER_APP_SOURCE = `
 })();
 `;
 
-async function importAppWithCapability(
+async function importAppFixture(
   store: IpfsStore,
   source: string,
   supportedSchemas: Uint8Array,
-  declareEmbed: boolean,
+  isContainer: boolean,
 ): Promise<string> {
   return importFiles(store, {
     ".bundle.yaml": canonicalJson({
-      title: declareEmbed ? "Parent Container App" : "Child Editor App",
+      title: isContainer ? "Parent Container App" : "Child Editor App",
       entry: "app.json",
       type: ".bundle-type.yaml",
     }),
     ".bundle-type.yaml": canonicalJson(appSchema),
     "app.json": JSON.stringify({
-      name: declareEmbed ? "Parent Container App" : "Child Editor App",
+      name: isContainer ? "Parent Container App" : "Child Editor App",
       version: "1.0.0",
       description: "",
       entry: "resources/app.cjs",
@@ -726,12 +721,6 @@ async function importAppWithCapability(
     }),
     "resources/app.cjs": source,
     "resources/supported-schemas.car": supportedSchemas,
-    ...(declareEmbed
-      ? {
-          "resources/ipab-capabilities.v1.json":
-            '{"version":1,"capabilities":["session.embed"]}\n',
-        }
-      : {}),
   });
 }
 
@@ -753,7 +742,7 @@ describe(
       });
       try {
         const schema = await encodeSchema(DOC_TYPE);
-        const scannerAppCid = await importAppWithCapability(
+        const scannerAppCid = await importAppFixture(
           store,
           MULTI_DIR_SCANNER_APP_SOURCE,
           schemaCar([schema.cid], [schema]),
@@ -807,7 +796,7 @@ describe(
       }
     }, 60_000);
 
-    it("TC-13: completes third-party IPAB_SESSION_EMBED_ALLOWLIST cold embed_open -> embed_rpc -> save -> retainedBundleCid readback and distinguishes timeout vs revocation", async () => {
+    it("TC-13: completes third-party default session.embed cold embed_open -> embed_rpc -> save -> retainedBundleCid readback and distinguishes timeout vs revocation", async () => {
       const work = await makeTempDir("tc13-embed-e2e");
       const stateDir = join(work, "state");
       const store = new IpfsStore({
@@ -816,13 +805,13 @@ describe(
       });
       const schema = await encodeSchema(DOC_TYPE);
       const schemas = schemaCar([schema.cid], [schema]);
-      const parentAppCid = await importAppWithCapability(
+      const parentAppCid = await importAppFixture(
         store,
         PARENT_CONTAINER_APP_SOURCE,
         schemas,
         true,
       );
-      const childAppCid = await importAppWithCapability(
+      const childAppCid = await importAppFixture(
         store,
         CHILD_EDITOR_APP_SOURCE,
         schemas,
@@ -838,10 +827,7 @@ describe(
       const service = await DaemonService.create({
         stateDir,
         store,
-        env: {
-          ...process.env,
-          IPAB_SESSION_EMBED_ALLOWLIST: parentAppCid,
-        },
+        env: { ...process.env },
       });
       try {
         const parentSession = await service.sessionRegistry.openSession({
@@ -878,7 +864,7 @@ describe(
             setInterval(() => {}, 60000);
           })();
         `;
-        const slowChildAppCid = await importAppWithCapability(
+        const slowChildAppCid = await importAppFixture(
           store,
           slowChildSource,
           schemas,

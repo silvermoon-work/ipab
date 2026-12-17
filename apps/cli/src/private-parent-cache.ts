@@ -9,6 +9,11 @@ export interface CachedPrivateParent {
 
 const privateParents = new Map<string, CachedPrivateParent>();
 
+function cacheKey(path: string): string {
+  const resolved = resolve(path);
+  return process.platform === "win32" ? resolved.toLowerCase() : resolved;
+}
+
 export function directoryIdentity(stat: {
   dev: number;
   ino: number;
@@ -20,21 +25,22 @@ export function directoryIdentity(stat: {
 export function getPrivateParent(
   path: string,
 ): CachedPrivateParent | undefined {
-  return privateParents.get(path);
+  return privateParents.get(cacheKey(path));
 }
 
 export function setPrivateParent(
   path: string,
   entry: CachedPrivateParent,
 ): void {
-  privateParents.set(path, entry);
+  privateParents.set(cacheKey(path), entry);
 }
 
 export function deletePrivateParent(
   path: string,
   expected: CachedPrivateParent,
 ): void {
-  if (privateParents.get(path) === expected) privateParents.delete(path);
+  const key = cacheKey(path);
+  if (privateParents.get(key) === expected) privateParents.delete(key);
 }
 
 export function recordVerifiedPrivateDirectorySync(path: string): void {
@@ -42,7 +48,7 @@ export function recordVerifiedPrivateDirectorySync(path: string): void {
   const resolved = resolve(path);
   const stat = lstatSync(resolved, { throwIfNoEntry: false });
   if (!stat || stat.isSymbolicLink() || !stat.isDirectory()) return;
-  privateParents.set(resolved, {
+  privateParents.set(cacheKey(resolved), {
     identity: directoryIdentity(stat),
     checked: Promise.resolve(),
   });
@@ -55,7 +61,7 @@ export async function recordVerifiedPrivateDirectory(
   const resolved = resolve(path);
   const stat = await lstat(resolved);
   if (stat.isSymbolicLink() || !stat.isDirectory()) return;
-  privateParents.set(resolved, {
+  privateParents.set(cacheKey(resolved), {
     identity: directoryIdentity(stat),
     checked: Promise.resolve(),
   });
@@ -66,7 +72,7 @@ export async function isVerifiedPrivateDirectory(
 ): Promise<boolean> {
   if (process.platform !== "win32") return false;
   const resolved = resolve(path);
-  const saved = privateParents.get(resolved);
+  const saved = privateParents.get(cacheKey(resolved));
   if (!saved) return false;
   try {
     const stat = await lstat(resolved);

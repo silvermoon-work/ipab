@@ -15,6 +15,7 @@ import {
   type HubMemberSummary,
   type HubSnapshot,
 } from "@ipab/hub-protocol";
+import { extractBundleReferencedCids } from "@ipab/hub-protocol/unixfs";
 import { IpfsStore } from "@ipab/ipfs-store";
 import { appSchemaCid } from "./app-definition.js";
 import { LOCAL_SWARM_ALIAS, LOCAL_SWARM_URL } from "./config.js";
@@ -25,7 +26,7 @@ import {
   type HubHealthObservation,
 } from "./diagnostics-journal.js";
 import { exportFsTarget, type FsExportResult } from "./fs-export.js";
-import { HostError, syntax } from "./host-error.js";
+import { HostError, pathConflictError, syntax } from "./host-error.js";
 import {
   HubClient,
   type HubFsCatResult,
@@ -47,6 +48,7 @@ import {
 import { accountIdentity } from "./identity.js";
 import { bytes as readStreamBytes } from "./space.js";
 import { createAssociation, exactCid, type Association } from "./state.js";
+import { artifactValue } from "./swarm.js";
 import { normalizeSwarmFsPath } from "./swarm-fs-path.js";
 import {
   DEFAULT_SWARM_APP_PATH,
@@ -246,8 +248,17 @@ export async function copyReachableBlocks(
     copied += 1;
 
     if (cid.code === dagPb.code) {
-      for (const link of dagPb.decode(bytes).Links) {
+      const node = dagPb.decode(bytes);
+      for (const link of node.Links) {
         await visit(link.Hash);
+      }
+      for (const refCid of await extractBundleReferencedCids(
+        sourceStore,
+        cid,
+        node,
+        signal,
+      )) {
+        await visit(refCid);
       }
     } else if (cid.code === dagCbor.code) {
       const scan = async (val: unknown): Promise<void> => {
@@ -614,6 +625,10 @@ export class DaemonHubManager {
       cacheDir: this.cacheDir,
       ...(entry.swarmId ? { swarmId: entry.swarmId } : {}),
       knownAuthorityEpoch: entry.knownAuthorityEpoch,
+      ...(entry.lastSeq !== undefined ? { knownSeq: entry.lastSeq } : {}),
+      ...(entry.lastHeadCid !== undefined
+        ? { knownHeadCid: entry.lastHeadCid }
+        : {}),
       ...(this.fetchImpl ? { fetchImpl: this.fetchImpl } : {}),
       onObservation: (obs) => {
         const now = new Date().toISOString();
@@ -697,6 +712,15 @@ export class DaemonHubManager {
               await this.mutex.run(HUB_REGISTRY_LOCK, async () => {
                 const current =
                   (await getHubSwarm(this.stateDir, entry.alias)) ?? entry;
+                const keepExistingHead =
+                  current.lastSeq !== undefined &&
+                  verified.seq < current.lastSeq;
+                const nextSeq = keepExistingHead
+                  ? current.lastSeq
+                  : verified.seq;
+                const nextHeadCid = keepExistingHead
+                  ? current.lastHeadCid
+                  : verified.headCid;
                 await saveHubSwarm(this.stateDir, {
                   ...current,
                   swarmId: verified.swarmId,
@@ -704,8 +728,10 @@ export class DaemonHubManager {
                     current.knownAuthorityEpoch,
                     verified.authorityEpoch,
                   ),
-                  lastSeq: verified.seq,
-                  lastHeadCid: verified.headCid,
+                  ...(nextSeq !== undefined ? { lastSeq: nextSeq } : {}),
+                  ...(nextHeadCid !== undefined
+                    ? { lastHeadCid: nextHeadCid }
+                    : {}),
                 });
               });
             },
@@ -741,7 +767,7 @@ export class DaemonHubManager {
       if (preExisting && preExisting.owner !== owner) {
         throw new HostError(
           `Hub Swarm alias "${alias}" is already bound to a different Owner (${preExisting.owner}). Remove it first with "ipab swarm rm ${alias}" or choose a different --alias.`,
-          1,
+          3,
           "ALIAS_CONFLICT",
           "hub",
         );
@@ -767,7 +793,7 @@ export class DaemonHubManager {
         if (current && current.owner !== owner) {
           throw new HostError(
             `Hub Swarm alias "${alias}" is already bound to a different Owner (${current.owner}). Remove it first with "ipab swarm rm ${alias}" or choose a different --alias.`,
-            1,
+            3,
             "ALIAS_CONFLICT",
             "hub",
           );
@@ -823,7 +849,7 @@ export class DaemonHubManager {
       if (preExisting && preExisting.owner !== owner) {
         throw new HostError(
           `Hub Swarm alias "${alias}" is already bound to a different Owner (${preExisting.owner}). Remove it first with "ipab swarm rm ${alias}" or choose a different --alias.`,
-          1,
+          3,
           "ALIAS_CONFLICT",
           "hub",
         );
@@ -838,6 +864,12 @@ export class DaemonHubManager {
         cacheDir: this.cacheDir,
         ...(pinnedSwarmId ? { swarmId: pinnedSwarmId } : {}),
         knownAuthorityEpoch: preExisting?.knownAuthorityEpoch ?? 1,
+        ...(preExisting?.lastSeq !== undefined
+          ? { knownSeq: preExisting.lastSeq }
+          : {}),
+        ...(preExisting?.lastHeadCid !== undefined
+          ? { knownHeadCid: preExisting.lastHeadCid }
+          : {}),
         ...(this.fetchImpl ? { fetchImpl: this.fetchImpl } : {}),
       });
 
@@ -871,7 +903,7 @@ export class DaemonHubManager {
         if (current && current.owner !== owner) {
           throw new HostError(
             `Hub Swarm alias "${alias}" is already bound to a different Owner (${current.owner}). Remove it first with "ipab swarm rm ${alias}" or choose a different --alias.`,
-            1,
+            3,
             "ALIAS_CONFLICT",
             "hub",
           );
@@ -1757,7 +1789,22 @@ export class DaemonHubManager {
                 if (classified.kind === "directory") {
                   let resolvedEntryCid: CID | undefined;
                   try {
-                    const bundle = await openBundle(targetCid, {
+                    let bundleRoot = targetCid;
+                    if (!raw) {
+                      try {
+                        const unwrapped = await artifactValue(
+                          offline.store,
+                          targetCid.toString(),
+                        );
+                        const unwrappedCid = CID.parse(unwrapped).toV1();
+                        if (!unwrappedCid.equals(targetCid)) {
+                          bundleRoot = unwrappedCid;
+                        }
+                      } catch {
+                        // Not an Artifact bundle; inspect targetCid directly.
+                      }
+                    }
+                    const bundle = await openBundle(bundleRoot, {
                       resolveCid: (cid, req) =>
                         offline.store.block.get(cid.toString(), {
                           ...(req.signal ? { signal: req.signal } : {}),
@@ -1774,7 +1821,7 @@ export class DaemonHubManager {
                     ) {
                       const candidate = await resolveUnixfsPath(
                         offline.store,
-                        targetCid,
+                        bundleRoot,
                         bundle.manifest.entry,
                       );
                       if (candidate) {
@@ -1986,7 +2033,6 @@ export class DaemonHubManager {
         });
         return {
           ...result,
-          contentCid: result.cid,
           swarm: entry.url,
           alias: entry.alias,
         };
@@ -2277,7 +2323,6 @@ export class DaemonHubManager {
     const paths: ResolvedSwarmRootPaths = {
       appPath: statusResult.meta?.appPath ?? DEFAULT_SWARM_APP_PATH,
       bindingPath,
-      registryPath: bindingPath,
       skillPath: statusResult.meta?.skillPath ?? DEFAULT_SWARM_SKILL_PATH,
       templatePath:
         statusResult.meta?.templatePath ?? DEFAULT_SWARM_TEMPLATE_PATH,
@@ -2624,11 +2669,14 @@ export class DaemonHubManager {
 
     if (expectedCid !== undefined) {
       if (existingCid !== expectedCid) {
-        throw new HostError(
+        throw pathConflictError(
           `App "${name}" has changed (expected ${expectedCid ?? "absent"}, found ${existingCid ?? "absent"}).`,
-          3,
-          "EDIT_CONFLICT",
-          "publication",
+          {
+            path: appEntryPath,
+            expectedCid,
+            actualCid: existingCid,
+            oursCid: canonicalApp,
+          },
         );
       }
       if (existingCid === canonicalApp) {
@@ -2653,11 +2701,14 @@ export class DaemonHubManager {
         };
       }
       if (existingCid !== null && !params.replace) {
-        throw new HostError(
+        throw pathConflictError(
           `App "${name}" already exists with a different CID; pass --replace to overwrite.`,
-          3,
-          "EDIT_CONFLICT",
-          "publication",
+          {
+            path: appEntryPath,
+            expectedCid: null,
+            actualCid: existingCid,
+            oursCid: canonicalApp,
+          },
         );
       }
     }
@@ -2720,11 +2771,14 @@ export class DaemonHubManager {
       throw cause;
     }
     if (expectedCid !== undefined && existingCid !== expectedCid) {
-      throw new HostError(
+      throw pathConflictError(
         `App "${name}" has changed (expected ${expectedCid}, found ${existingCid}).`,
-        3,
-        "EDIT_CONFLICT",
-        "publication",
+        {
+          path: appEntryPath,
+          expectedCid,
+          actualCid: existingCid,
+          oursCid: null,
+        },
       );
     }
 

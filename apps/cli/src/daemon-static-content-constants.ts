@@ -1,5 +1,7 @@
+import { IPAB_STATIC_CHANNEL_NAME } from "@ipab/app-protocol/protocol";
+
 export const STATIC_CONTENT_ROUTE_PREFIX = "/ui/s/" as const;
-export const IPAB_STATIC_CHANNEL_NAME = "ipab.static" as const;
+export { IPAB_STATIC_CHANNEL_NAME };
 
 export const DEFAULT_MAX_STATIC_MOUNTS_PER_SESSION = 32;
 export const DEFAULT_MAX_GLOBAL_STATIC_MOUNTS = 512;

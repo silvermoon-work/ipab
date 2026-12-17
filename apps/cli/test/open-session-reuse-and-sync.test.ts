@@ -4,7 +4,7 @@ import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join, sep } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { encodeSchema, type BundleType } from "@ipab/bundle/data";
+import { encodeSchema, type BundleType } from "@ipab/bundle";
 import { IpfsStore } from "@ipab/ipfs-store";
 import { buildBundle } from "../src/authoring.js";
 import {
@@ -213,8 +213,7 @@ async function setupDaemonApiForReuse(options?: {
 
   // Bind note to ipab://local/demo/note and register appA for NOTE_SCHEMA
   const mcp = api.createMcpBackend();
-  await mcp.appAssociate({
-    action: "set",
+  await mcp.bindingSet({
     schemaCid,
     appRef: appA,
     swarm: LOCAL_SWARM_URL,

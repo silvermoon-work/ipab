@@ -19,14 +19,14 @@ import {
 } from "@ipld/car/buffer-writer";
 import { importer } from "ipfs-unixfs-importer";
 import type { CID } from "multiformats/cid";
-import { appSchema, appSchemaCid } from "../src/space.js";
+import { appSchema } from "../src/space.js";
 import type { RunRecord, State } from "../src/state.js";
 import { runCli, type IO } from "../src/cli.js";
 import {
   execute,
   type ExecutionOptions,
   type Invocation,
-} from "../src/runtime.js";
+} from "./runtime-helper.js";
 
 export async function fixture(signal?: AbortSignal): Promise<{
   root: string;
@@ -165,6 +165,7 @@ export async function app(
   source: string,
   supportedSchemas?: Uint8Array,
   entry = "app.json",
+  sessionSingleton?: boolean,
 ): Promise<string> {
   return importFiles(store, {
     ".bundle.yaml": canonicalJson({
@@ -186,10 +187,18 @@ export async function app(
     ...(supportedSchemas
       ? { "resources/supported-schemas.car": supportedSchemas }
       : {}),
+    ...(sessionSingleton !== undefined
+      ? {
+          "resources/ipab-session.v1.json": `{"version":1,"singleton":${sessionSingleton}}\n`,
+        }
+      : {}),
   });
 }
 
-export async function consoleFixtureApp(store: IpfsStore): Promise<string> {
+export async function consoleFixtureApp(
+  store: IpfsStore,
+  sessionSingleton = true,
+): Promise<string> {
   const source = `
     async function main() {
       globalThis.ipab.onShutdownRequest(() => ({
@@ -313,7 +322,7 @@ export async function consoleFixtureApp(store: IpfsStore): Promise<string> {
       process.exit(1);
     });
   `;
-  return app(store, source);
+  return app(store, source, undefined, undefined, sessionSingleton);
 }
 
 export function record(
@@ -335,23 +344,6 @@ export function record(
     retention: { owned: false, state: "none" },
     ...overrides,
   };
-}
-
-export function seedDisplayPin(state: State, name: string, cid: string): void {
-  const pin = {
-    name,
-    cid,
-    owner: `display-fixture:${name}`,
-    status: "ready",
-    metadata: {
-      kind: "bundle",
-      title: "Fixture App",
-      schemaCid: appSchemaCid.toString(),
-    },
-  };
-  state.db
-    .prepare("INSERT INTO legacy_named_pins VALUES (?,?,?)")
-    .run(name, pin.owner, JSON.stringify(pin));
 }
 
 export async function cli(

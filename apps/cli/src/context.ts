@@ -23,6 +23,8 @@ import {
   isChannelCloseFrame,
   isChannelMessageFrame,
   isIpabAbiErrorCode,
+  isRpcReplyFrame,
+  isRpcRequestFrame,
   isShutdownCancelFrame,
   isShutdownRequestFrame,
   isValidChannelName,
@@ -31,17 +33,19 @@ import {
   validateChannelPayload,
   type ChannelCloseFrame,
   type ChannelMessageFrame,
+  type RpcReplyFrame,
+  type RpcRequestFrame,
   type ShutdownCancelFrame,
   type ShutdownRequestFrame,
   type ShutdownResponseFrame,
 } from "@ipab/app-protocol/protocol";
-import { IPAB_EMBED_CHANNEL_NAME } from "./daemon-embed-session.js";
 import { HostError } from "./host-error.js";
 import { CHUNK_BYTES, relativePath } from "./space-path.js";
 
 import type {
   BundleInspection,
   OpenPendingDraftDescriptor,
+  OpenSessionReport,
   OpenTargetDescriptor,
   SaveOpenDraftResult,
   SaveOpenTargetResult,
@@ -49,6 +53,7 @@ import type {
 export type {
   BundleInspection,
   OpenPendingDraftDescriptor,
+  OpenSessionReport,
   OpenTargetDescriptor,
   SaveOpenDraftResult,
   SaveOpenTargetResult,
@@ -108,15 +113,10 @@ export interface AppContext
     IpabOpenSessionExtension,
     IpabRawBlockExtension,
     IpabShutdownNegotiationExtension {
-  explorerRead?(
-    this: void,
-    request: unknown,
-    options?: { signal?: AbortSignal },
-  ): Promise<unknown>;
   systemConsole?: SystemConsoleContext;
   reportOpenSession?(
     this: void,
-    report: unknown,
+    report: OpenSessionReport,
     options?: { signal?: AbortSignal },
   ): Promise<void>;
   getOpenTarget?(
@@ -188,20 +188,8 @@ export interface AppContext
     ): Promise<void>;
   };
 }
-export interface Request {
-  version: 1;
-  id: number;
-  operation: string;
-  args: unknown;
-}
-export interface Reply {
-  version: 1;
-  id: number;
-  result?: unknown;
-  error?: string;
-  errorCode?: string;
-  errorDetails?: Record<string, unknown>;
-}
+export type Request = RpcRequestFrame;
+export type Reply = RpcReplyFrame;
 export interface Port {
   send(
     frame:
@@ -220,15 +208,7 @@ export interface Port {
   unref?(): void;
 }
 export function requestFrame(value: unknown): value is Request {
-  if (!value || typeof value !== "object") return false;
-  const frame = value as Partial<Request>;
-  return (
-    frame.version === 1 &&
-    Number.isSafeInteger(frame.id) &&
-    Number(frame.id) > 0 &&
-    typeof frame.operation === "string" &&
-    frame.operation.length <= 32
-  );
+  return isRpcRequestFrame(value);
 }
 
 function toAbiError(error: unknown, signal?: AbortSignal): IpabAbiError {
@@ -593,7 +573,12 @@ export function createContext(port: Port): {
     channelsByName.clear();
     openingChannelNames.clear();
     for (const entry of pending.values())
-      entry.reject(new HostError("IPAB context channel disconnected."));
+      entry.reject(
+        new IpabAbiError(
+          "OPERATION_FAILED",
+          "IPAB context channel disconnected.",
+        ),
+      );
     pending.clear();
     port.off("message", receive);
     port.off("disconnect", close);
@@ -618,36 +603,27 @@ export function createContext(port: Port): {
       activeChannels.get(value.channelId)?.closeLocally(value.reason, false);
       return;
     }
-    if (!value || typeof value !== "object") return;
-    const frame = value as {
-      version?: unknown;
-      id?: number;
-      result?: unknown;
-      error?: unknown;
-      errorCode?: unknown;
-      errorDetails?: unknown;
-    };
-    if (frame.version !== 1 || !Number.isSafeInteger(frame.id)) return;
-    const entry = pending.get(frame.id!);
+    if (!isRpcReplyFrame(value)) return;
+    const entry = pending.get(value.id);
     if (!entry) return;
-    pending.delete(frame.id!);
-    if (typeof frame.error === "string") {
+    pending.delete(value.id);
+    if (typeof value.error === "string") {
       maybeUnrefPort();
-      if (isIpabAbiErrorCode(frame.errorCode)) {
-        entry.reject(new IpabAbiError(frame.errorCode, frame.error));
+      if (isIpabAbiErrorCode(value.errorCode)) {
+        entry.reject(new IpabAbiError(value.errorCode, value.error));
       } else {
         const errorDetails =
-          frame.errorDetails &&
-          typeof frame.errorDetails === "object" &&
-          !Array.isArray(frame.errorDetails)
-            ? (frame.errorDetails as Record<string, unknown>)
+          value.errorDetails &&
+          typeof value.errorDetails === "object" &&
+          !Array.isArray(value.errorDetails)
+            ? value.errorDetails
             : undefined;
         entry.reject(
           new HostError(
-            frame.error,
+            value.error,
             1,
-            typeof frame.errorCode === "string"
-              ? frame.errorCode
+            typeof value.errorCode === "string"
+              ? value.errorCode
               : "OPERATION_FAILED",
             "state",
             errorDetails,
@@ -655,9 +631,9 @@ export function createContext(port: Port): {
         );
       }
     } else {
-      entry.onResolveSync?.(frame.result);
+      entry.onResolveSync?.(value.result);
       maybeUnrefPort();
-      entry.resolve(frame.result);
+      entry.resolve(value.result);
     }
   };
   port.on("message", receive);
@@ -672,15 +648,27 @@ export function createContext(port: Port): {
   ): Promise<unknown> => {
     signal?.throwIfAborted();
     if (contextClosed)
-      throw new HostError("IPAB context channel disconnected.");
+      throw new IpabAbiError(
+        "OPERATION_FAILED",
+        "IPAB context channel disconnected.",
+      );
     if (pending.size >= 32)
-      throw new HostError("IPAB context request capacity exceeded.");
+      throw new IpabAbiError(
+        "OPERATION_FAILED",
+        "IPAB context request capacity exceeded.",
+      );
     const id = ++sequence;
     refPort();
     const cancellation = () => {
       if (!contextClosed) {
         port.send(
-          { version: 1, id: ++sequence, operation: "cancel", args: id },
+          {
+            version: 1,
+            kind: "rpc.request",
+            id: ++sequence,
+            operation: "cancel",
+            args: id,
+          },
           () => {},
         );
       }
@@ -693,13 +681,16 @@ export function createContext(port: Port): {
           reject,
           ...(onResolveSync ? { onResolveSync } : {}),
         });
-        port.send({ version: 1, id, operation, args }, (error) => {
-          if (error) {
-            pending.delete(id);
-            maybeUnrefPort();
-            reject(error);
-          }
-        });
+        port.send(
+          { version: 1, kind: "rpc.request", id, operation, args },
+          (error) => {
+            if (error) {
+              pending.delete(id);
+              maybeUnrefPort();
+              reject(error);
+            }
+          },
+        );
       });
     } finally {
       signal?.removeEventListener("abort", cancellation);
@@ -724,7 +715,10 @@ export function createContext(port: Port): {
         const item = await reader.read();
         if (item.done) break;
         if (!(item.value instanceof Uint8Array))
-          throw new HostError("Output stream must contain bytes.");
+          throw new IpabAbiError(
+            "OPERATION_FAILED",
+            "Output stream must contain bytes.",
+          );
         for (let offset = 0; offset < item.value.length; offset += CHUNK_BYTES)
           await rpc(
             "chunk",
@@ -1119,10 +1113,7 @@ export function createContext(port: Port): {
       name: string,
       options?: OpenChannelOptions,
     ): Promise<IpabChannel> {
-      if (
-        typeof name !== "string" ||
-        (!isValidChannelName(name) && name !== IPAB_EMBED_CHANNEL_NAME)
-      ) {
+      if (typeof name !== "string" || !isValidChannelName(name)) {
         throw new IpabAbiError(
           "OPERATION_FAILED",
           `Invalid channel name: ${String(name)}.`,
@@ -1217,8 +1208,6 @@ export function createContext(port: Port): {
         openingChannelNames.delete(name);
       }
     },
-    explorerRead: (request, options = {}) =>
-      rpc("explorerRead", request, options.signal),
     systemConsole: {
       query: (request, options = {}) =>
         rpc("consoleQuery", request, options.signal),
@@ -1240,10 +1229,19 @@ export function createContext(port: Port): {
         rpc("consoleEmbedEvents", request, options.signal),
     },
     async reportOpenSession(report, options = {}) {
-      await rpc("reportOpenSession", report, options.signal);
+      try {
+        await rpc("reportOpenSession", report, options.signal);
+      } catch (error) {
+        throw toAbiError(error, options.signal);
+      }
     },
     async getOpenTarget(options = {}) {
-      const result = await rpc("getOpenTarget", null, options.signal);
+      let result: unknown;
+      try {
+        result = await rpc("getOpenTarget", null, options.signal);
+      } catch (error) {
+        throw toAbiError(error, options.signal);
+      }
       if (result === null || result === undefined) return null;
       if (typeof result !== "object" || Array.isArray(result)) {
         throw new IpabAbiError(
@@ -1422,54 +1420,83 @@ export function createContext(port: Port): {
       }
     },
     async beginOpenSession(inputCid, options = {}) {
-      await rpc(
-        "beginOpenSession",
-        {
-          inputCid,
-          ...(options.supportedTypes === undefined
-            ? {}
-            : { supportedTypes: options.supportedTypes }),
-        },
-        options.signal,
-      );
+      try {
+        await rpc(
+          "beginOpenSession",
+          {
+            inputCid,
+            ...(options.supportedTypes === undefined
+              ? {}
+              : { supportedTypes: options.supportedTypes }),
+          },
+          options.signal,
+        );
+      } catch (error) {
+        throw toAbiError(error, options.signal);
+      }
     },
     async cancelOpenSession(options = {}) {
-      await rpc("cancelOpenSession", null, options.signal);
+      try {
+        await rpc("cancelOpenSession", null, options.signal);
+      } catch (error) {
+        throw toAbiError(error, options.signal);
+      }
     },
     async deriveBundle(inputCid, replacements, options = {}) {
-      const result = await rpc(
-        "deriveBundle",
-        {
-          inputCid,
-          replacements,
-          ...(options.previewPath !== undefined
-            ? { previewPath: options.previewPath }
-            : {}),
-        },
-        options.signal,
-      );
+      let result: unknown;
+      try {
+        result = await rpc(
+          "deriveBundle",
+          {
+            inputCid,
+            replacements,
+            ...(options.previewPath !== undefined
+              ? { previewPath: options.previewPath }
+              : {}),
+          },
+          options.signal,
+        );
+      } catch (error) {
+        throw toAbiError(error, options.signal);
+      }
       if (typeof result !== "string" || !result)
-        throw new HostError("Invalid derived Bundle response.");
+        throw new IpabAbiError(
+          "OPERATION_FAILED",
+          "Invalid derived Bundle response.",
+        );
       return result;
     },
     async submitBundleResult(cid, options = {}) {
-      await rpc("submitBundleResult", { cid }, options.signal);
+      try {
+        await rpc("submitBundleResult", { cid }, options.signal);
+      } catch (error) {
+        throw toAbiError(error, options.signal);
+      }
     },
     async inspectBundle(reference, options = {}) {
       if (!reference || reference.length > 2048)
-        throw new HostError(
+        throw new IpabAbiError(
+          "OPERATION_FAILED",
           "Bundle reference must contain 1..2048 characters.",
         );
-      const result = await rpc(
-        "inspectBundle",
-        {
-          reference,
-          ...(options.swarm ? { swarm: options.swarm } : {}),
-        },
-        options.signal,
-      );
+      let result: unknown;
+      try {
+        result = await rpc(
+          "inspectBundle",
+          {
+            reference,
+            ...(options.swarm ? { swarm: options.swarm } : {}),
+          },
+          options.signal,
+        );
+      } catch (error) {
+        throw toAbiError(error, options.signal);
+      }
       if (!result || typeof result !== "object")
-        throw new HostError("Invalid Bundle inspection response.");
+        throw new IpabAbiError(
+          "OPERATION_FAILED",
+          "Invalid Bundle inspection response.",
+        );
       const data = result as Partial<BundleInspection>;
       if (
         ![
@@ -1485,16 +1512,30 @@ export function createContext(port: Port): {
         !data.files.every((path) => typeof path === "string") ||
         (data.swarm !== undefined && typeof data.swarm !== "string")
       )
-        throw new HostError("Invalid Bundle inspection response.");
+        throw new IpabAbiError(
+          "OPERATION_FAILED",
+          "Invalid Bundle inspection response.",
+        );
       return data as BundleInspection;
     },
     async readBlock(cid, options = {}) {
       const maxBytes = options.maxBytes ?? 65536;
       if (!Number.isSafeInteger(maxBytes) || maxBytes < 1 || maxBytes > 65536)
-        throw new HostError("Block read limit must be 1..65536 bytes.");
-      const result = await rpc("readBlock", { cid, maxBytes }, options.signal);
+        throw new IpabAbiError(
+          "OPERATION_FAILED",
+          "Block read limit must be 1..65536 bytes.",
+        );
+      let result: unknown;
+      try {
+        result = await rpc("readBlock", { cid, maxBytes }, options.signal);
+      } catch (error) {
+        throw toAbiError(error, options.signal);
+      }
       if (!(result instanceof Uint8Array) || result.byteLength > maxBytes)
-        throw new HostError("Invalid bounded block response.");
+        throw new IpabAbiError(
+          "OPERATION_FAILED",
+          "Invalid bounded block response.",
+        );
       return result;
     },
     async readFile(rootCid, path, options = {}) {

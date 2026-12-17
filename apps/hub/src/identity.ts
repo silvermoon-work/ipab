@@ -7,8 +7,8 @@ import {
   importPublicKeyRaw,
   signEd25519,
   verifyEd25519,
-} from "@ipab/bundle/pointer/crypto";
-import { protectAccountOnly } from "@ipab/bundle/pointer/protected-files";
+} from "@ipab/hub-protocol/crypto";
+import { protectAccountOnly } from "@ipab/hub-protocol/node/protected-files";
 import { HubError, type Identity } from "@ipab/hub-protocol";
 
 function isEnoent(cause: unknown): boolean {

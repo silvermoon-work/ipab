@@ -10,6 +10,7 @@ import {
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { lstat, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import * as dagPb from "@ipld/dag-pb";
 import { encodeSchema, type BundleType } from "@ipab/bundle";
 import {
@@ -18,7 +19,7 @@ import {
   streamChunks,
 } from "@ipab/bundle-builder";
 import { CarBlockIterator } from "@ipld/car/iterator";
-import type { IpfsStore } from "@ipab/ipfs-store";
+import { IpfsStore } from "@ipab/ipfs-store";
 import type * as StateStorageModule from "../src/state-storage.js";
 import type * as IdentityModule from "../src/identity.js";
 import type * as BundledSkillsModule from "../src/bundled-skills.js";
@@ -29,12 +30,21 @@ import {
   isReservedLocalHost,
 } from "../src/config.js";
 import { State } from "../src/state.js";
+import {
+  DaemonService,
+  KeyedMutex,
+  LOCAL_SWARM_MUTEX_KEY,
+  swarmFsMutexKey,
+} from "../src/daemon-api.js";
 import { doctorDevice } from "../src/doctor.js";
 import {
   LOCAL_SWARM_HOLD_OWNER,
   inspectSwarmStatus,
+  localSwarmHoldOwner,
   publish,
   searchNames,
+  swarmHeader,
+  syncSwarmTemplates,
   unpublish,
   type SwarmContext,
 } from "../src/swarm.js";
@@ -678,7 +688,6 @@ describe("built-in local Swarm", { tags: ["mock"] }, () => {
             state,
             store: work.store,
             env,
-            listen: "loopback",
             syncInterval: 60,
           },
           LOCAL_SWARM_URL,
@@ -1108,6 +1117,388 @@ describe(
       } finally {
         reopenedState.close();
         await reopenedStore.close();
+      }
+    }, 30000);
+
+    it("ARCH-007: DaemonService.getStore() enforces cross-process mutex.sqlite coordination by default", async () => {
+      const homeDir = join(work.root, "arch007-home");
+      const stateDir = join(work.root, "arch007-daemon-state");
+      await mkdir(homeDir, { recursive: true });
+      const testEnv: NodeJS.ProcessEnv = {
+        ...process.env,
+        HOME: homeDir,
+        USERPROFILE: homeDir,
+        LOCALAPPDATA: join(homeDir, "AppData", "Local"),
+        XDG_CONFIG_HOME: join(homeDir, ".config"),
+      };
+      const service = await DaemonService.create({ stateDir, env: testEnv });
+      let externalMutex: DatabaseSync | undefined;
+      try {
+        const daemonStore = await service.getStore();
+        expect(daemonStore.configuration.singleProcessCoordination).not.toBe(
+          true,
+        );
+        // Trigger retention coordinator creation so mutex.sqlite exists
+        await daemonStore.registerOwnerAsync("arch007-init", []);
+
+        const mutexPath = join(
+          daemonStore.configuration.dataDir,
+          "retention",
+          "mutex.sqlite",
+        );
+        externalMutex = new DatabaseSync(mutexPath);
+        externalMutex.exec("PRAGMA busy_timeout=0");
+        externalMutex.exec("BEGIN IMMEDIATE");
+
+        // Synchronous registerOwner must respect external mutex.sqlite lock
+        expect(() => {
+          daemonStore.registerOwner("arch007-sync-contend", []);
+        }).toThrow(/coordination is unavailable/i);
+
+        // Async registerOwnerAsync must wait until external mutex releases
+        let asyncFinished = false;
+        const pending = daemonStore
+          .registerOwnerAsync("arch007-async-contend", [])
+          .then(() => {
+            asyncFinished = true;
+          });
+        await new Promise((res) => setTimeout(res, 60));
+        expect(asyncFinished).toBe(false);
+
+        externalMutex.exec("ROLLBACK");
+        await pending;
+        expect(asyncFinished).toBe(true);
+      } finally {
+        try {
+          externalMutex?.close();
+        } catch {
+          // ignore
+        }
+        await service.close();
+      }
+    }, 30000);
+
+    it("ARCH-008: concurrent Local Swarm HEAD writes never overwrite owners with stale snapshot and Daemon mutex keys are unified", async () => {
+      // 1) Daemon mutex key unity check
+      expect(LOCAL_SWARM_MUTEX_KEY).toBe(swarmFsMutexKey(LOCAL_SWARM_URL));
+      const mutex = new KeyedMutex();
+      const order: string[] = [];
+      let releaseFirst!: () => void;
+      const firstGate = new Promise<void>((res) => {
+        releaseFirst = res;
+      });
+      const first = mutex.run(LOCAL_SWARM_MUTEX_KEY, async () => {
+        order.push("mount:start");
+        await firstGate;
+        order.push("mount:end");
+      });
+      const second = mutex.run(swarmFsMutexKey(LOCAL_SWARM_URL), () => {
+        order.push("fs:write");
+        return Promise.resolve();
+      });
+      await new Promise((res) => setTimeout(res, 20));
+      expect(order).toEqual(["mount:start"]);
+      releaseFirst();
+      await Promise.all([first, second]);
+      expect(order).toEqual(["mount:start", "mount:end", "fs:write"]);
+
+      // 2) Concurrent CAS race on localSwarmPointer.write()
+      const stateDir = join(work.root, "arch008-state");
+      const state = new State(stateDir, [], env);
+      const holdOwner = localSwarmHoldOwner(stateDir);
+      try {
+        const ctx: SwarmContext = {
+          store: work.store,
+          env,
+          stateDir,
+          state,
+          fetch: () => Promise.reject(new Error("offline")),
+        };
+
+        const note0 = await content(work.store, "arch008-v0", {
+          title: "v0",
+          description: "seed",
+        });
+        await publish(ctx, note0.root, {
+          swarm: LOCAL_SWARM_URL,
+          name: "notes/v0",
+        });
+
+        const note1 = await content(work.store, "arch008-v1", {
+          title: "v1",
+          description: "writer A",
+        });
+        const note2 = await content(work.store, "arch008-v2", {
+          title: "v2",
+          description: "writer B",
+        });
+
+        // Intercept Writer A's first reconcile for holdOwner so Writer B advances
+        // HEAD (H1 -> H2) while Writer A is paused right before reconcile.
+        const originalReconcile = work.store.reconcile.bind(work.store);
+        let pausedWriterA = false;
+        let writerAPaused!: () => void;
+        const writerAReachedReconcile = new Promise<void>((res) => {
+          writerAPaused = res;
+        });
+        let resumeWriterA!: () => void;
+        const writerAGate = new Promise<void>((res) => {
+          resumeWriterA = res;
+        });
+        const spy = vi
+          .spyOn(work.store, "reconcile")
+          .mockImplementation(async (owner, roots, options) => {
+            if (owner === holdOwner && !pausedWriterA) {
+              pausedWriterA = true;
+              writerAPaused();
+              await writerAGate;
+            }
+            return originalReconcile(owner, roots, options);
+          });
+
+        const writerA = publish(ctx, note1.root, {
+          swarm: LOCAL_SWARM_URL,
+          name: "notes/a",
+        });
+        await writerAReachedReconcile;
+
+        // Writer B now advances HEAD to H2 and reconciles H2
+        const writerBResult = await publish(ctx, note2.root, {
+          swarm: LOCAL_SWARM_URL,
+          name: "notes/b",
+        });
+        const headH2 = state.localSwarmHead()!.headCid;
+
+        // Resume Writer A — its stale H1 reconcile must NOT overwrite H2!
+        resumeWriterA();
+        await writerA;
+        spy.mockRestore();
+
+        expect(state.localSwarmHead()!.headCid).toBe(headH2);
+
+        // Run GC: H2 and Writer B's artifact must survive completely intact!
+        await work.store.gc();
+        expect(work.store.pins()).toContain(headH2);
+        expect((await work.store.block.get(headH2)).byteLength).toBeGreaterThan(
+          0,
+        );
+        expect(
+          (await work.store.block.get(writerBResult)).byteLength,
+        ).toBeGreaterThan(0);
+      } finally {
+        state.close();
+      }
+    }, 30000);
+
+    it("ARCH-021: Local Swarm publish, unpublish, and CAS conflict retries never leak publication:* owners and allow GC reclamation", async () => {
+      const stateDir = join(work.root, "arch021-state");
+      const state = new State(stateDir, [], env);
+      try {
+        const ctx: SwarmContext = {
+          store: work.store,
+          env,
+          stateDir,
+          state,
+          fetch: () => Promise.reject(new Error("offline")),
+        };
+
+        const noteA = await content(work.store, "arch021-a", {
+          title: "Note A",
+          description: "publish and unpublish",
+        });
+        const noteB = await content(work.store, "arch021-b", {
+          title: "Note B",
+          description: "cas retry payload",
+        });
+
+        // Initial publish
+        const artifactA = await publish(ctx, noteA.root, {
+          swarm: LOCAL_SWARM_URL,
+          name: "docs/ephemeral",
+        });
+
+        // Force one CAS conflict on the next publish so commitSwarmPaths retries
+        const origCas = state.compareAndSwapLocalSwarmHead.bind(state);
+        let forcedConflict = false;
+        const casSpy = vi
+          .spyOn(state, "compareAndSwapLocalSwarmHead")
+          .mockImplementation((expected, next) => {
+            if (!forcedConflict) {
+              forcedConflict = true;
+              return false;
+            }
+            return origCas(expected, next);
+          });
+
+        const artifactB = await publish(ctx, noteB.root, {
+          swarm: LOCAL_SWARM_URL,
+          name: "docs/ephemeral",
+          expect: artifactA,
+        });
+        casSpy.mockRestore();
+        expect(forcedConflict).toBe(true);
+
+        // Release the test-helper "fixtures" owner so only local-swarm-head retains them.
+        await work.store.reconcile("fixtures", []);
+
+        // Unpublish the path completely
+        await unpublish(ctx, {
+          swarm: LOCAL_SWARM_URL,
+          name: "docs/ephemeral",
+          expect: artifactB,
+        });
+
+        const retentionDb = new DatabaseSync(
+          join(
+            work.store.configuration.dataDir,
+            "retention",
+            "retention.sqlite",
+          ),
+          { readOnly: true },
+        );
+        try {
+          const leakedOwners = retentionDb
+            .prepare(
+              "SELECT id, roots FROM owners WHERE id LIKE 'publication:%'",
+            )
+            .all();
+          expect(leakedOwners).toEqual([]);
+          const emptyOwners = retentionDb
+            .prepare("SELECT id FROM owners WHERE roots = '[]'")
+            .all();
+          expect(emptyOwners).toEqual([]);
+        } finally {
+          retentionDb.close();
+        }
+
+        // GC must actually reclaim the unpublished artifacts and content blocks from disk
+        const gcResult = await work.store.gc();
+        expect(gcResult.removedBlocks).toBeGreaterThan(0);
+        const freshStore = new IpfsStore({
+          dataDir: work.store.configuration.dataDir,
+        });
+        try {
+          await expect(freshStore.block.get(artifactA)).rejects.toThrow();
+          await expect(freshStore.block.get(artifactB)).rejects.toThrow();
+          await expect(freshStore.block.get(noteA.root)).rejects.toThrow();
+          await expect(freshStore.block.get(noteB.root)).rejects.toThrow();
+        } finally {
+          await freshStore.close();
+        }
+      } finally {
+        state.close();
+      }
+    }, 30000);
+
+    it("ARCH-022: retainDaemonRoots avoids GC vacuum, reconciles direct_owners across HEAD updates, and skips unchanged HEAD", async () => {
+      const stateDir = join(work.root, "arch022-state");
+      const state = new State(stateDir, [], env);
+      try {
+        const ctx: SwarmContext = {
+          store: work.store,
+          env,
+          stateDir,
+          state,
+          fetch: () => Promise.reject(new Error("offline")),
+        };
+
+        const header1 = await swarmHeader(ctx, LOCAL_SWARM_URL, true);
+        const head1 = header1.head.root;
+
+        const callOrder: string[] = [];
+        const recoverSpy = vi
+          .spyOn(work.store, "recoverOwner")
+          .mockImplementation(async function (
+            this: IpfsStore,
+            owner,
+            roots,
+            opts,
+          ) {
+            const list = typeof roots === "function" ? roots() : roots;
+            callOrder.push(`recover:${list.length}`);
+            return IpfsStore.prototype.recoverOwner.call(
+              work.store,
+              owner,
+              roots,
+              opts,
+            );
+          });
+        const retainSpy = vi
+          .spyOn(work.store, "retain")
+          .mockImplementation(async function (
+            this: IpfsStore,
+            owner,
+            roots,
+            opts,
+          ) {
+            callOrder.push(`retain:${roots.length}`);
+            return IpfsStore.prototype.retain.call(
+              work.store,
+              owner,
+              roots,
+              opts,
+            );
+          });
+
+        const count1 = await syncSwarmTemplates(ctx, LOCAL_SWARM_URL, header1);
+        expect(count1).toBeGreaterThan(0);
+        // Must retain BEFORE recoverOwner, and recoverOwner must never receive [] when templates exist!
+        expect(callOrder[0]).toMatch(/^retain:[1-9]/);
+        expect(callOrder[1]).toMatch(/^recover:[1-9]/);
+
+        // Idempotent repeat sync on the exact same unchanged HEAD skips redundant retain/recover
+        callOrder.length = 0;
+        const count1Repeat = await syncSwarmTemplates(
+          ctx,
+          LOCAL_SWARM_URL,
+          header1,
+        );
+        expect(count1Repeat).toBe(count1);
+        expect(callOrder).toEqual([]);
+
+        recoverSpy.mockRestore();
+        retainSpy.mockRestore();
+
+        // Advance Local Swarm HEAD and re-sync templates: direct_owners must replace head1 with head2
+        const note = await content(work.store, "arch022-bump", {
+          title: "Bump",
+          description: "advance HEAD",
+        });
+        await publish(ctx, note.root, {
+          swarm: LOCAL_SWARM_URL,
+          name: "notes/bump",
+        });
+        const header2 = await swarmHeader(ctx, LOCAL_SWARM_URL, true);
+        const head2 = header2.head.root;
+        expect(head2).not.toBe(head1);
+
+        await syncSwarmTemplates(ctx, LOCAL_SWARM_URL, header2);
+
+        const retentionDb = new DatabaseSync(
+          join(
+            work.store.configuration.dataDir,
+            "retention",
+            "retention.sqlite",
+          ),
+          { readOnly: true },
+        );
+        try {
+          const directRows = retentionDb
+            .prepare(
+              "SELECT id, roots FROM direct_owners WHERE id LIKE 'daemon-templates:%'",
+            )
+            .all() as Array<{ id: string; roots: string }>;
+          expect(directRows).toHaveLength(1);
+          const directRoots = JSON.parse(directRows[0]!.roots) as string[];
+          expect(directRoots).toEqual([head2]);
+          expect(directRoots).not.toContain(head1);
+        } finally {
+          retentionDb.close();
+        }
+        expect(work.store.directPins()).toContain(head2);
+        expect(work.store.directPins()).not.toContain(head1);
+      } finally {
+        state.close();
       }
     }, 30000);
   },

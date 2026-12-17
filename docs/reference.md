@@ -35,14 +35,19 @@ IPAB CLI 将所有能力收敛为
   `--swarm`；其他单域命令重复传入会返回退出码 `2`。
 - **URI 与 `--swarm` 冲突**：当 `ipab://<swarm>/<path>` 的 Swarm 与显式
   `--swarm` 指向不同 Swarm 时，直接报参数冲突（退出码 `2`）。
-- **`--json` 限制**：`fs cat`、`mcp`、`daemon run` 将 `stdout`
-  保留给原始字节流或 MCP JSON-RPC，不支持 `--json`。
+- **`--json` 契约**：`fs cat`、`mcp`、`daemon run` 将 `stdout`
+  保留给原始字节流或 MCP JSON-RPC，不支持 `--json`。其他命令在 `--json`
+  模式下发生任何错误时均向 `stdout` 输出结构化 JSON 错误信封（含
+  `code`、`error`、`exitCode`、`phase` 及冲突明细）。
 - **内置 URI**：统一使用
-  `builtin://<app>`（`builtin://console`、`builtin://swarm-explorer`）与
+  `builtin://<app>`（`builtin://console`，按需导入独立应用并配置
+  `console.cid` 或 `IPAB_CONSOLE_CID` 后可用）与
   `builtin://schema/<name>`（`builtin://schema/node-app.v1`、`builtin://schema/project-template.v1`）。
 - **退出码契约**：`0` 成功，`1` 运行时错误（含 `daemon status`/`stop`
   未运行、`session call` 返回工具错误），`2` 参数/语法/用法错误，`3`
-  CAS 或命名冲突，`130`/`143` 信号中断。
+  全部 409 冲突（含
+  `PATH_CONFLICT`、`NOTE_VERSION_CONFLICT`、`ALIAS_CONFLICT`），`130`/`143`
+  信号中断。
 
 ## 使用
 
@@ -117,9 +122,10 @@ ipab fs rm PATH [--expect OLD_CID]
 - **`fs get`**：通用导出本地副本，支持普通 UnixFS 文件/目录（如
   `runs/.../output`）、Bundle/Artifact（默认解包，`--raw`
   导出原始节点）、`ipfs://` CID 与 `builtin://<app>`。省略 `-o` / `--output`
-  时创建独立临时目录并在 stdout 输出绝对路径；`--json` 返回
-  `{ cid, targetCid, directory }`（迭代时保留 `targetCid` 作为 `--expect`
-  基线）。
+  时创建独立临时目录，默认文本输出为
+  `Exported <kind> (<N> file(s), <size>) to <path>`（缺少统计时输出目标路径）；
+  `--json` 返回 `{ cid, targetCid, destination, ... }`（脚本解析路径请使用
+  `destination`；迭代时保留 `targetCid` 作为 `--expect` 基线）。
 - **`fs search`**：按关键字检索当前 Swarm（`--all-swarms` 检索所有已登记
   Swarm，不能与 `--swarm` 或 `--current` 同用），支持
   `--prefix`、`--kind`、`--schema`（含
@@ -128,9 +134,10 @@ ipab fs rm PATH [--expect OLD_CID]
 - **`fs set`**：直接绑定原始 CID 或本地 `--source`
   到路径，不包装/解包 Artifact；覆盖已有不同路径须 `--expect OLD_CID` 或
   `--replace`（否则退出码 `3`）。
-- **`fs publish`**：为有效 Content
-  Bundle（含 App 与 Meta）创建版本化 Artifact；已有路径必须提供
-  `--expect OLD_TARGET_CID`（冲突返回退出码 `3`）。JSON 返回
+- **`fs publish`**：在 `local` 与 Remote Hub 上行为统一，均为有效 Content
+  Bundle（含 App 与 Meta）创建版本化 Artifact；已有路径必须显式提供
+  `--expect OLD_TARGET_CID`（冲突统一返回 `409 PATH_CONFLICT` 与退出码
+  `3`）。JSON 返回
   `{ cid, contentCid }`（`cid` 为新 Artifact CID）。
 - **`fs rm`**：移除路径并自动裁剪空父目录（永不删除 `/`
   或受保护的根元数据文件）；传 `--expect OLD_CID` 时校验当前 CID 匹配。
@@ -177,7 +184,15 @@ ipab exec --no-browser --wait ./dist/app.car --help
   `--browser`，传 `--no-browser` 抑制弹浏览器，传 `--wait` 等待退出，传
   `--log` 记录 stdout/stderr 日志）。`open`
   接受 Swarm 路径、URI、CID 或本地 Bundle 目录/`.car` 快照。`exec` 在 `APP`
-  之后的所有参数原样透传给 App。
+  之后的所有参数原样透传给 App。App 可在 `ipab.yaml` 声明
+  `session: { singleton: true }`；同一 Daemon 下，相同规范 App CID（含显式
+  CID／`ipfs://<CID>`、解析到同一 CID 的 `ipab://` URI）共用活跃或 detached
+  会话，并发启动只创建一个实例。System Console 自声明此行为，`console.cid`
+  仅负责信任与 `builtin://console` 导航。MCP `session_exec` 与 CLI `--json` 返回
+  `reused`；关闭后可重新启动。
+  未传 App 参数时复用已有实例；再次传不同的非空参数会明确报错，须先显式关闭
+  原会话，避免静默丢弃参数。普通 exec App 保持每次独立启动。已有重复实例不会
+  自动关闭：优先复用活跃实例（否则优先最早打开的 detached 实例）。
 
 ### 模板管理（`ipab template`）
 
@@ -359,10 +374,10 @@ Web App 模板的所有来源均须显式提供 `webAppDependency`，例如已�
 
 ```powershell
 ipab template render web-app dashboard `
-  --param 'webAppDependency=file:D:/Code/ipab/packages/web-app-sdk'
+  --param 'webAppDependency=<version>'
 ipab bundle build .\templates\web-app --no-import
 ipab template render .\templates\web-app\dist\bundle.car dashboard `
-  --param 'webAppDependency=file:D:/Code/ipab/packages/web-app-sdk'
+  --param 'webAppDependency=<version>'
 ```
 
 模板 CAR 只包含模板数据和项目文件，不包含构建后的 Web App、框架依赖或自己的
@@ -479,7 +494,7 @@ ipab exec --no-browser <返回的App CID>
 运行不需要 Vite dev server 或 node_modules。前端与后端分开构建、通过框架通信；
 IPAB 仍只执行 Node 入口，不新增 Browser profile。框架不解释 Viewer／Task 业务。
 框架 API、请求校验及页面生命周期见
-[Web App SDK](../packages/web-app-sdk/README.md)。
+[Web App SDK](https://github.com/silvermoon-work/ipab-sdk/blob/main/packages/web-app-sdk/README.md)。
 
 项目准备工具默认使用当前项目，
 默认 Node 策略读取以下数据配置，不加载 JS 配置、npm lifecycle hooks 或用户插件；
@@ -489,7 +504,6 @@ IPAB 仍只执行 Node 入口，不新增 Browser profile。框架不解释 View
 entry: src/main.ts
 resources: []
 supportedSchemas: []
-# capabilities: [session.embed]
 build:
   includeSource: true
 app:
@@ -521,20 +535,16 @@ App 身份。不加载 JS 配置、不执行 hooks。
   280 字符）。构建时确定性输出为 `resources/ipab-discovery.v1.json`（含
   `version: 1`），`config.resources`
   不得与该路径冲突。缺失或损坏时聚合器平滑降级，不阻断发现。
-- 可选顶层 `capabilities` 仅接受 `[]`（等同省略）或 `[session.embed]`。
+- `ipab.yaml` 顶层不再接受 `capabilities` 字段；普通 App
+  在活跃运行期间默认开放受限子会话嵌入（`ipab.embed/v1`、`scoped-app`），
+  无需静态声明或宿主白名单配置，见
+  [嵌入子会话](open-app.md#embedding-child-sessions)。
+- 可选独立顶层 `session: { singleton: true }` 声明 exec 单例，`false` 或省略
+  保持独立；构建写入规范 `resources/ipab-session.v1.json`，不是权限。
   默认 Node 与 `ipab-prebuild` 策略都经 `@ipab/cli/devtools` 的 `prepareApp`
   生成声明，再执行
   `ipab bundle assemble dist/prepared-app --output dist/app.car`。
   `ipab bundle build SOURCE` 面向已展开的 Bundle 目录，不编译 `ipab.yaml`。
-  `app.capabilities`、重复、旧名、大小写变体及其他权限均被拒绝。
-  请求嵌入时保留 `resources/ipab-capabilities.v1.json`：即使只是大小写不同，
-  资源文件和目录也不得占据该位置。未请求时不生成、也不覆盖已有资源。
-  独立制包时该普通文件必须是 UTF-8
-  `{"version":1,"capabilities":["session.embed"]}` 加一个 LF，不带 BOM。
-  宿主只认已验证 App 根下的规范字节；缺失、非规范或超过 1 KiB 都不授予能力。
-  不改 `app.json`、`node-app.v1` 或类型绑定。还需将最终 **App CID** 加入
-  Daemon 的 `IPAB_SESSION_EMBED_ALLOWLIST` 并重启，见
-  [嵌入与授权](open-app.md#embedding-child-sessions)。
 - 入口必须是 `src/` 下的 `.ts` 文件，并实际包含于项目 `tsconfig.json`。
   显式执行项目 `node_modules/typescript/bin/tsc`，强制严格检查与 noEmit，
   不允许 noCheck 跳过检查；缺依赖时失败并提示显式安装，不回退全局 tsc。
@@ -903,15 +913,16 @@ ipab daemon run      # 前台运行（不支持 --json）
 `store.gateway` 为可选只读 HTTP(S) Gateway URL（`IPAB_STORE_GATEWAY` / 用户配置
 `ipab config set store.gateway <URL>`），仅用于本地缺块时校验拉取。
 
-| 配置键               | 默认      | 值域／环境变量                                              |
-| -------------------- | --------- | ----------------------------------------------------------- |
-| `swarm.default`      | `local`   | 默认 Swarm 别名或 URL                                       |
-| `swarm.syncInterval` | `60`      | 同步间隔秒数，1–86400；`IPAB_SWARM_SYNC_INTERVAL`           |
-| `store.gateway`      | `null`    | 只读 HTTP(S) Gateway URL 或 `default`；`IPAB_STORE_GATEWAY` |
-| `history.enabled`    | `true`    | `true/false`；`IPAB_HISTORY_ENABLED`                        |
-| `history.limit`      | `20`      | 正的安全整数；`IPAB_HISTORY_LIMIT`                          |
-| `output.retention`   | `history` | `history/none`；`IPAB_OUTPUT_RETENTION`                     |
-| `bundle.outputDir`   | `dist`    | 非空目录路径；`IPAB_BUNDLE_OUTPUT_DIR`                      |
+| 配置键               | 默认      | 值域／环境变量                                                                                                                         |
+| -------------------- | --------- | -------------------------------------------------------------------------------------------------------------------------------------- |
+| `embed.maxPerParent` | `4`       | 单父会话最大并发嵌入数（非负安全整数，`0` 或 `unlimited` 关闭上限，`default` 恢复默认，修改后免重启生效）；`IPAB_EMBED_MAX_PER_PARENT` |
+| `swarm.default`      | `local`   | 默认 Swarm 别名或 URL                                                                                                                  |
+| `swarm.syncInterval` | `60`      | 同步间隔秒数，1–86400；`IPAB_SWARM_SYNC_INTERVAL`                                                                                      |
+| `store.gateway`      | `null`    | 只读 HTTP(S) Gateway URL 或 `default`；`IPAB_STORE_GATEWAY`                                                                            |
+| `history.enabled`    | `true`    | `true/false`；`IPAB_HISTORY_ENABLED`                                                                                                   |
+| `history.limit`      | `20`      | 正的安全整数；`IPAB_HISTORY_LIMIT`                                                                                                     |
+| `output.retention`   | `history` | `history/none`；`IPAB_OUTPUT_RETENTION`                                                                                                |
+| `bundle.outputDir`   | `dist`    | 非空目录路径；`IPAB_BUNDLE_OUTPUT_DIR`                                                                                                 |
 
 `config get [KEY]` 显示有效值与 `flag/env/user/default`
 来源；`config set KEY VALUE`
@@ -936,7 +947,7 @@ ipab session note clear SESSION_ID [--expect-version N]
 ipab session note history SESSION_ID [--limit N] [--order asc|desc] [--before-seq SEQ | --after-seq SEQ]
 ipab session view SESSION_ID [--view-uri URI] [--browser | --no-browser]
 ipab session call SESSION_ID TOOL [--args JSON | --args-file PATH]
-ipab session close SESSION_ID [--save | --discard] [--publish TARGET]
+ipab session close SESSION_ID [--publish TARGET]
 ipab session kill SESSION_ID
 ipab session rm (SESSION_ID... | FILTERS) [--delete-output] [--yes]
 ```
@@ -963,8 +974,9 @@ ipab session rm (SESSION_ID... | FILTERS) [--delete-output] [--yes]
   `--no-browser` 仅输出 URL）。
 - `session call` 调用活跃会话暴露的领域工具（工具返回 `isError: true` 时退出码
   `1`）。
-- `session close` 优雅关闭会话（可编辑会话显式指定 `--save`、`--discard` 或
-  `--publish TARGET`）。
+- `session close` 发起协商优雅关闭（不接受 `--save` /
+  `--discard`，可编辑会话需要保存时应先调用 App 的 `save` 工具，支持可选
+  `--publish TARGET` 将已确认产出发布到目标路径）。
 - `session kill` 跨平台强制终止会话进程树（不保存、不等待优雅退出，终态归因为
   `interrupted`）。
 - `session rm` 删除已结束/中断/崩溃记录（支持指定 ID 或按

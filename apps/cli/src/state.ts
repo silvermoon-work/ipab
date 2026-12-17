@@ -65,17 +65,6 @@ export interface LocalSwarmRecord {
   createdAt: string;
   updatedAt: string;
 }
-export interface SwarmProjection {
-  account: string;
-  swarm: string;
-  stateCid: string;
-  root: string;
-  valueCid: string;
-  verifiedAt: number;
-  headId: string;
-  epoch: number;
-  membership: string;
-}
 export type SearchEntryKind = "bundle" | "dir" | "file";
 export type SearchFilterKind = "all" | SearchEntryKind;
 export interface SearchIndexState {
@@ -122,7 +111,6 @@ export interface SearchIndexQueryResult {
   total: number;
   matches: SearchIndexMatch[];
 }
-const projectionVersion = 1;
 export function swarmAlias(value: string): void {
   if (isBuiltinReference(value))
     syntax("Built-in names are reserved and cannot be used as a Swarm alias.");
@@ -177,13 +165,7 @@ export function exactCid(value: string, schema = false): string {
 function persistedHold(value: string, owner: string): Hold {
   try {
     const data = object(JSON.parse(value) as unknown, "retention metadata");
-    const backend = object(data.backend, "original Store configuration");
-    if (backend.backend === "kubo")
-      throw new HostError(
-        "This retention record belongs to the removed Kubo RPC Store. It is not migrated or released. Create a new local pin and manage the old daemon pin independently.",
-        1,
-        "LEGACY_STORE",
-      );
+    object(data.backend, "original Store configuration");
     if (
       data.owner !== owner ||
       !Array.isArray(data.roots) ||
@@ -196,9 +178,7 @@ function persistedHold(value: string, owner: string): Hold {
       throw new Error("Invalid retention fields.");
     for (const root of data.roots as string[]) exactCid(root);
     return data as unknown as Hold;
-  } catch (error) {
-    if (error instanceof HostError && error.code === "LEGACY_STORE")
-      throw error;
+  } catch {
     throw new HostError(
       "Invalid persisted retention metadata; cleanup is blocked.",
       1,
@@ -279,9 +259,6 @@ export class State {
       CREATE TABLE IF NOT EXISTS config (key TEXT PRIMARY KEY, value TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS swarms (cid TEXT PRIMARY KEY, alias TEXT UNIQUE);
       CREATE TABLE IF NOT EXISTS swarm_headers (account TEXT NOT NULL, swarm TEXT NOT NULL, value TEXT NOT NULL, PRIMARY KEY (account,swarm));
-      CREATE TABLE IF NOT EXISTS swarm_projection_checkpoints (account TEXT NOT NULL, swarm TEXT NOT NULL, version INTEGER NOT NULL, state_cid TEXT NOT NULL, binding TEXT NOT NULL, PRIMARY KEY (account,swarm));
-      CREATE TABLE IF NOT EXISTS swarm_projection_names (account TEXT NOT NULL, swarm TEXT NOT NULL, version INTEGER NOT NULL, name TEXT NOT NULL, normalized TEXT NOT NULL, target_cid TEXT NOT NULL, PRIMARY KEY (account,swarm,name));
-      CREATE TABLE IF NOT EXISTS swarm_projection_registrations (account TEXT NOT NULL, swarm TEXT NOT NULL, version INTEGER NOT NULL, schema_cid TEXT NOT NULL, app_cid TEXT NOT NULL, argv TEXT NOT NULL, PRIMARY KEY (account,swarm,schema_cid));
       CREATE TABLE IF NOT EXISTS swarm_search_state (swarm TEXT PRIMARY KEY, head_cid TEXT NOT NULL, indexed_at TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS swarm_search_entries (swarm TEXT NOT NULL, path TEXT NOT NULL, cid TEXT NOT NULL, kind TEXT NOT NULL, title TEXT, description TEXT, schema_cid TEXT, path_lower TEXT NOT NULL, title_lower TEXT, description_lower TEXT, PRIMARY KEY (swarm,path));
       CREATE INDEX IF NOT EXISTS idx_swarm_search_entries_swarm_kind ON swarm_search_entries (swarm,kind);
@@ -330,10 +307,6 @@ export class State {
   > {
     void includeSecrets;
     const entries = this.db.prepare("SELECT key,value FROM config").all();
-    if (entries.some((row) => row.key === "store.rpc"))
-      throw new HostError(
-        "store.rpc is no longer supported. Run ipab config reset store.rpc, then configure store.gateway with an HTTP gateway URL. Existing Kubo pins are not migrated or released.",
-      );
     try {
       return validateUserConfig(
         Object.fromEntries(
@@ -354,7 +327,7 @@ export class State {
       .prepare("INSERT OR REPLACE INTO config VALUES (?,?)")
       .run(key, JSON.stringify(value));
   }
-  resetConfig(key: ConfigKey | "store.rpc"): void {
+  resetConfig(key: ConfigKey): void {
     this.db.prepare("DELETE FROM config WHERE key=?").run(key);
   }
   localSwarmHead(): LocalSwarmRecord | undefined {
@@ -578,147 +551,6 @@ export class State {
   }
   private deleteSwarmCache(swarm: string): void {
     this.db.prepare("DELETE FROM swarm_headers WHERE swarm=?").run(swarm);
-    for (const table of [
-      "swarm_projection_checkpoints",
-      "swarm_projection_names",
-      "swarm_projection_registrations",
-    ])
-      this.db.prepare(`DELETE FROM ${table} WHERE swarm=?`).run(swarm);
-  }
-  private checkProjectionHeader(binding: SwarmProjection): void {
-    const cached = this.swarmHeader(binding.account, binding.swarm) as
-      | {
-          head: { root: string; cid: string };
-          stateCid?: string;
-          verifiedAt: number;
-          headId: string;
-          epoch?: number;
-        }
-      | undefined;
-    if (
-      !cached ||
-      cached.head.root !== binding.root ||
-      cached.head.cid !== binding.valueCid ||
-      cached.verifiedAt !== binding.verifiedAt ||
-      cached.headId !== binding.headId ||
-      (cached.epoch !== undefined && cached.epoch !== binding.epoch) ||
-      (cached.stateCid !== undefined && cached.stateCid !== binding.stateCid)
-    )
-      throw new HostError("Swarm header changed; retry the verified read.");
-  }
-  projectSwarm(
-    binding: SwarmProjection,
-    names: Readonly<Record<string, CID>>,
-    registrations: () => readonly Association[],
-  ): void {
-    this.transaction(() => {
-      this.checkProjectionHeader(binding);
-      const cached = this.swarmHeader(binding.account, binding.swarm) as Record<
-        string,
-        unknown
-      >;
-      if (cached.stateCid === undefined)
-        this.saveSwarmHeader(binding.account, binding.swarm, {
-          ...cached,
-          stateCid: binding.stateCid,
-        });
-      const old = this.db
-        .prepare(
-          "SELECT version,state_cid,binding FROM swarm_projection_checkpoints WHERE account=? AND swarm=?",
-        )
-        .get(binding.account, binding.swarm);
-      const encoded = JSON.stringify(binding);
-      if (old?.version === projectionVersion && old.binding === encoded) return;
-      // A new Publication may reference the same State: only provenance changes.
-      if (
-        old?.version !== projectionVersion ||
-        old.state_cid !== binding.stateCid
-      ) {
-        for (const table of [
-          "swarm_projection_names",
-          "swarm_projection_registrations",
-        ])
-          this.db
-            .prepare(`DELETE FROM ${table} WHERE account=? AND swarm=?`)
-            .run(binding.account, binding.swarm);
-        const insertName = this.db.prepare(
-          "INSERT INTO swarm_projection_names VALUES (?,?,?,?,?,?)",
-        );
-        for (const [name, target] of Object.entries(names))
-          insertName.run(
-            binding.account,
-            binding.swarm,
-            projectionVersion,
-            name,
-            name.toLowerCase(),
-            target.toString(),
-          );
-        const insertRegistration = this.db.prepare(
-          "INSERT INTO swarm_projection_registrations VALUES (?,?,?,?,?,?)",
-        );
-        for (const item of registrations())
-          insertRegistration.run(
-            binding.account,
-            binding.swarm,
-            projectionVersion,
-            item.schemaCid,
-            item.appCid,
-            JSON.stringify(item.argv),
-          );
-      }
-      this.db
-        .prepare(
-          "INSERT OR REPLACE INTO swarm_projection_checkpoints VALUES (?,?,?,?,?)",
-        )
-        .run(
-          binding.account,
-          binding.swarm,
-          projectionVersion,
-          binding.stateCid,
-          encoded,
-        );
-    });
-  }
-  private checkProjection(binding: SwarmProjection): void {
-    this.checkProjectionHeader(binding);
-    if (
-      !this.db
-        .prepare(
-          "SELECT 1 FROM swarm_projection_checkpoints WHERE account=? AND swarm=? AND version=? AND binding=?",
-        )
-        .get(
-          binding.account,
-          binding.swarm,
-          projectionVersion,
-          JSON.stringify(binding),
-        )
-    )
-      throw new HostError("Swarm projection changed; retry the verified read.");
-  }
-  searchSwarmNames(
-    binding: SwarmProjection,
-    query: string,
-  ): { name: string; targetCid: string }[] {
-    return this.transaction(() => {
-      this.checkProjection(binding);
-      return this.db
-        .prepare(
-          "SELECT name,target_cid FROM swarm_projection_names WHERE account=? AND swarm=? AND version=? AND instr(normalized,?)>0",
-        )
-        .all(
-          binding.account,
-          binding.swarm,
-          projectionVersion,
-          query.toLowerCase(),
-        )
-        .map((row) => ({
-          name: String(row.name),
-          targetCid: String(row.target_cid),
-        }))
-        .sort((left, right) =>
-          left.name < right.name ? -1 : left.name > right.name ? 1 : 0,
-        );
-    });
   }
   searchIndexState(swarm: string): SearchIndexState | null {
     const row = this.db
@@ -885,38 +717,6 @@ export class State {
       throw error;
     }
   }
-  projectedSwarmRegistrations(
-    binding: SwarmProjection,
-    schemaCid?: string,
-  ): Association[] {
-    return this.transaction(() => {
-      this.checkProjection(binding);
-      const rows =
-        schemaCid === undefined
-          ? this.db
-              .prepare(
-                "SELECT schema_cid,app_cid,argv FROM swarm_projection_registrations WHERE account=? AND swarm=? AND version=?",
-              )
-              .all(binding.account, binding.swarm, projectionVersion)
-          : this.db
-              .prepare(
-                "SELECT schema_cid,app_cid,argv FROM swarm_projection_registrations WHERE account=? AND swarm=? AND version=? AND schema_cid=?",
-              )
-              .all(
-                binding.account,
-                binding.swarm,
-                projectionVersion,
-                schemaCid,
-              );
-      return rows
-        .map((row) => ({
-          schemaCid: String(row.schema_cid),
-          appCid: String(row.app_cid),
-          argv: JSON.parse(String(row.argv)) as string[],
-        }))
-        .sort((left, right) => left.schemaCid.localeCompare(right.schemaCid));
-    });
-  }
   resolve(value: string, schema = false): string {
     try {
       return exactCid(value, schema);
@@ -951,19 +751,6 @@ export class State {
     return this.builtins.find(
       (entry) => entry.uri === uriOrName || entry.name === uriOrName,
     );
-  }
-  isLegacyPinHoldOwner(owner: string): boolean {
-    return (
-      owner.startsWith(`ipab:${this.identity}:pin:`) ||
-      /^ipab:[^:]+:pin:/i.test(owner)
-    );
-  }
-  dropLegacyPinTables(): void {
-    this.db.exec(`
-      DROP TABLE IF EXISTS content_pins;
-      DROP TABLE IF EXISTS legacy_named_pins;
-      DROP TABLE IF EXISTS named_pins;
-    `);
   }
   runs(): RunRecord[] {
     return this.db
@@ -1173,7 +960,7 @@ export class State {
         if (currentVersion !== expectedNoteVersion) {
           throw new HostError(
             `Session note version conflict for "${sessionId}": expected ${String(expectedNoteVersion)}, current ${String(currentVersion)}.`,
-            1,
+            3,
             "NOTE_VERSION_CONFLICT",
             "session",
             {

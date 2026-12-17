@@ -34,19 +34,7 @@ const files = [
   `${diagnosticsDatabase}-shm`,
   "hub-swarms.json",
 ];
-const directories = [
-  "runtime",
-  "logs",
-  "kubo-bin",
-  "kubo-cache",
-  "swarm-nodes",
-  "swarm-credentials",
-  "swarm-daemon",
-  "swarm-inspections",
-  "swarm-observations",
-  "hub",
-  "hub-cache",
-];
+const directories = ["runtime", "logs", "swarm-daemon", "hub", "hub-cache"];
 const windows = () => process.platform === "win32";
 const windowsShortName = /^[^\\/:*?"<>|.]{1,8}(?:\.[^\\/:*?"<>|.]{1,3})?$/;
 const windowsShortTilde = /~\d+(?:\.|$)/;
@@ -356,11 +344,7 @@ function access(directory: string, initialize: boolean, sealed = false): void {
         join(directory, database),
         names.includes(`${database}-wal`),
       ));
-  if (
-    !managed &&
-    entries.some((e) => e.name !== "kubo-bin" && e.name !== "swarm-daemon")
-  )
-    unsafe();
+  if (!managed && entries.some((e) => e.name !== "swarm-daemon")) unsafe();
 
   if (windows()) {
     const verifiedSubdirs: string[] = [];

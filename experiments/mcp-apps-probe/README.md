@@ -28,9 +28,7 @@ Desktop、Cursor 及本地浏览器**中实测 **MCP Apps（`io.modelcontextprot
     "mcp-apps-probe": {
       "type": "stdio",
       "command": "node",
-      "args": [
-        "D:\\Code\\ipab.worktrees\\mcp-apps-research-experiments\\experiments\\mcp-apps-probe\\server.mjs"
-      ]
+      "args": ["<path-to-ipab-repo>/experiments/mcp-apps-probe/server.mjs"]
     }
   }
 }
@@ -65,9 +63,7 @@ Desktop、Cursor 及本地浏览器**中实测 **MCP Apps（`io.modelcontextprot
   "mcpServers": {
     "mcp-apps-probe": {
       "command": "node",
-      "args": [
-        "D:\\Code\\ipab.worktrees\\mcp-apps-research-experiments\\experiments\\mcp-apps-probe\\server.mjs"
-      ]
+      "args": ["<path-to-ipab-repo>/experiments/mcp-apps-probe/server.mjs"]
     }
   }
 }

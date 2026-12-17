@@ -737,7 +737,7 @@ describe("Daemon Browser Host (Phase 3 TC-05, TC-06, TC-07)", () => {
     },
   );
 
-  it("allows explicit CSP domains without accepting malformed directives", () => {
+  it("allows explicit external https:// CSP domains while rejecting wildcards, bare schemes, non-https, and loopback hosts", () => {
     const csp = buildAppViewCsp({
       ui: {
         csp: {
@@ -746,7 +746,37 @@ describe("Daemon Browser Host (Phase 3 TC-05, TC-06, TC-07)", () => {
             "",
             " ",
             "https://assets.example",
+            "https://assets.example/",
+            "https://cdn.example.com:8443",
+            "https://cdn.example.com/lib/",
             "https://evil.example; script-src *",
+            "*",
+            "*.example.com",
+            "https://*.example.com",
+            "https://example.com/*",
+            "http:",
+            "https:",
+            "data:",
+            "blob:",
+            "ws:",
+            "'unsafe-eval'",
+            "'self'",
+            "http://example.com",
+            "http://127.0.0.1:4321",
+            "https://127.0.0.1:4321",
+            "https://127.0.0.2",
+            "https://localhost:4321",
+            "https://sub.localhost",
+            "https://localhost.",
+            "https://[::1]:4321",
+            "https://[::ffff:127.0.0.1]",
+            "https://0.0.0.0",
+            "https://[::]",
+            "https://2130706433",
+            "https://0x7f000001",
+            "https://user:pass@example.com",
+            "https://example.com?a=1",
+            "https://example.com#frag",
           ],
           connectDomains: "https://not-an-array.example",
           frameDomains: ["https://frames.example"],
@@ -754,12 +784,25 @@ describe("Daemon Browser Host (Phase 3 TC-05, TC-06, TC-07)", () => {
         },
       },
     });
-    expect(csp).toContain("script-src 'unsafe-inline' https://assets.example;");
+    expect(csp).toContain("sandbox allow-scripts allow-forms;");
+    expect(csp).not.toContain("allow-same-origin");
+    expect(csp).toContain(
+      "script-src 'unsafe-inline' https://assets.example https://cdn.example.com:8443 https://cdn.example.com/lib/;",
+    );
     expect(csp).toContain("connect-src 'none';");
     expect(csp).toContain("frame-src https://frames.example;");
+    expect(csp).toContain("object-src 'none';");
     expect(csp).toContain("base-uri https://base.example;");
+    expect(csp).toContain("frame-ancestors 'self'");
     expect(csp).not.toContain("evil.example");
     expect(csp).not.toContain("not-an-array.example");
+    expect(csp).not.toContain("127.0.0.");
+    expect(csp).not.toContain("localhost");
+    expect(csp).not.toContain("::1");
+    expect(csp).not.toContain("0.0.0.0");
+    expect(csp).not.toContain("*");
+    expect(csp).not.toContain("http://");
+    expect(csp).not.toContain("user:pass");
   });
 
   it("keeps unavailable View errors escaped inside the sandbox and renders crashed sessions without a live iframe", async () => {
@@ -1502,6 +1545,13 @@ describe("Daemon Browser Host (Phase 3 TC-05, TC-06, TC-07)", () => {
     });
     expect(primaryViewPage.status).toBe(200);
     expect(primaryViewPage.body).toContain("PRIMARY VIEW");
+    expect(primaryViewPage.headers["x-frame-options"]).toBe("SAMEORIGIN");
+    const primaryViewCsp = String(
+      primaryViewPage.headers["content-security-policy"] ?? "",
+    );
+    expect(primaryViewCsp).toContain("sandbox allow-scripts allow-forms;");
+    expect(primaryViewCsp).not.toContain("allow-same-origin");
+    expect(primaryViewCsp).toContain("frame-ancestors 'self'");
 
     // Verify buildAppViewCsp derives view CSP from _meta.ui.csp and drops unsafe directives
     const customCsp = buildAppViewCsp({

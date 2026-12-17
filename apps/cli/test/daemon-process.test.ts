@@ -149,6 +149,7 @@ describe(
         fakeChild.stderr.emit("data", Buffer.from("final-stderr-line\n"));
         fakeChild.exitCode = 0;
         fakeChild.emit("close", 0, null);
+        managed.ready.catch(() => {});
 
         const exit = await managed.exited;
         expect(exit.code).toBe(0);

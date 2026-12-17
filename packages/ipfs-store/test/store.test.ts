@@ -1257,7 +1257,7 @@ test(
       reclaimedBytes: parentBytes.length + childBytes.length,
     });
 
-    // importBlocks stages, pins, retains, runs onRetained, and confirms under one lock.
+    // importBlocks stages, pins, retains, runs onRetained outside the coordination lock, and confirms.
     let onRetainedSawLock = false;
     await store.importBlocks(
       "import-session",
@@ -1285,7 +1285,7 @@ test(
         },
       },
     );
-    assert.equal(onRetainedSawLock, true);
+    assert.equal(onRetainedSawLock, false);
     assert.deepEqual(store.pins(), [parent.toString()]);
     assert.deepEqual(await store.gc(), { removedBlocks: 0, reclaimedBytes: 0 });
 

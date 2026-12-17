@@ -1,4 +1,5 @@
 import { readFileSync } from "node:fs";
+import { readFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { DEFAULT_MAX_HISTORY, HubError } from "@ipab/hub-protocol";
 import { loadOrCreateOwnerIdentity, resolveHomeDir } from "./identity.js";
@@ -64,18 +65,21 @@ const INIT_HELP = [
 ].join("\n");
 
 const SERVE_HELP = [
-  "Usage: ipab-hub serve [--dir DIR] [--listen HOST:PORT] [--trust-proxy] [--join-code CODE | --no-join-requests] [--json]",
+  "Usage: ipab-hub serve [--dir DIR] [--listen HOST:PORT] [--public-host HOST[:PORT]] [--trust-proxy | --trust-cloudflare] [--join-code CODE | --join-code-file PATH | --no-join-requests] [--json]",
   "",
   "Start the headless Hub HTTP API server (never mounts a Web UI).",
   "",
   "Options:",
-  "  --dir DIR            Hub data directory (env: IPAB_HUB_DIR, default: ~/.ipab/hub)",
-  "  --listen HOST:PORT   Listen address (env: IPAB_HUB_LISTEN, default: 127.0.0.1:8787)",
-  "  --trust-proxy        Trust reverse-proxy client IP headers (env: IPAB_HUB_TRUST_PROXY)",
-  "  --join-code CODE     Require join code for join requests (env: IPAB_HUB_JOIN_CODE)",
-  "  --no-join-requests   Disable join requests (env: IPAB_HUB_NO_JOIN_REQUESTS)",
-  "  --json               Emit machine-readable JSON output",
-  "  -h, --help           Show help",
+  "  --dir DIR               Hub data directory (env: IPAB_HUB_DIR, default: ~/.ipab/hub)",
+  "  --listen HOST:PORT      Listen address (env: IPAB_HUB_LISTEN, default: 127.0.0.1:8787)",
+  "  --public-host HOST      Expected public host[:port] for bootstrap auth scope (env: IPAB_HUB_PUBLIC_HOST)",
+  "  --trust-proxy           Trust reverse-proxy X-Forwarded-For client IP header (env: IPAB_HUB_TRUST_PROXY)",
+  "  --trust-cloudflare      Trust Cloudflare CF-Connecting-IP and X-Forwarded-For headers (env: IPAB_HUB_TRUST_CLOUDFLARE)",
+  "  --join-code CODE        Require join code (prefer env IPAB_HUB_JOIN_CODE or --join-code-file over argv)",
+  "  --join-code-file PATH   Read join code from file (env: IPAB_HUB_JOIN_CODE_FILE)",
+  "  --no-join-requests      Disable join requests (env: IPAB_HUB_NO_JOIN_REQUESTS)",
+  "  --json                  Emit machine-readable JSON output",
+  "  -h, --help              Show help",
 ].join("\n");
 
 function parseEnvBool(value: string | undefined): boolean {
@@ -187,13 +191,52 @@ function parseInitArgs(args: readonly string[]): ParsedInitArgs {
   return result;
 }
 
+function validatePublicHostArg(raw: string): string {
+  const trimmed = raw.trim().toLowerCase();
+  if (
+    !trimmed ||
+    trimmed.includes("://") ||
+    trimmed.includes("/") ||
+    trimmed.includes("@") ||
+    /\s/.test(trimmed)
+  ) {
+    throw new CliUsageError(
+      `Invalid --public-host "${raw}". Expected host or host:port.`,
+    );
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(`http://${trimmed}`);
+  } catch {
+    throw new CliUsageError(
+      `Invalid --public-host "${raw}". Expected host or host:port.`,
+    );
+  }
+  if (
+    parsed.pathname !== "/" ||
+    parsed.username ||
+    parsed.password ||
+    parsed.search ||
+    parsed.hash ||
+    !parsed.hostname
+  ) {
+    throw new CliUsageError(
+      `Invalid --public-host "${raw}". Expected host or host:port.`,
+    );
+  }
+  return trimmed;
+}
+
 interface ParsedServeArgs {
   help: boolean;
   json: boolean;
   dir?: string;
   listen?: string;
+  publicHost?: string;
   trustProxy: boolean;
+  trustCloudflare: boolean;
   joinCode?: string;
+  joinCodeFile?: string;
   noJoinRequests: boolean;
 }
 
@@ -202,6 +245,7 @@ function parseServeArgs(args: readonly string[]): ParsedServeArgs {
     help: false,
     json: false,
     trustProxy: false,
+    trustCloudflare: false,
     noJoinRequests: false,
   };
   for (let i = 0; i < args.length; i++) {
@@ -218,11 +262,21 @@ function parseServeArgs(args: readonly string[]): ParsedServeArgs {
       result.trustProxy = true;
       continue;
     }
+    if (token === "--trust-cloudflare") {
+      result.trustCloudflare = true;
+      continue;
+    }
     if (token === "--no-join-requests") {
       result.noJoinRequests = true;
       continue;
     }
-    if (token === "--dir" || token === "--listen" || token === "--join-code") {
+    if (
+      token === "--dir" ||
+      token === "--listen" ||
+      token === "--public-host" ||
+      token === "--join-code" ||
+      token === "--join-code-file"
+    ) {
       const value = args[++i];
       if (value === undefined || value.startsWith("-")) {
         throw new CliUsageError(`Option ${token} requires a value.`);
@@ -230,7 +284,9 @@ function parseServeArgs(args: readonly string[]): ParsedServeArgs {
       const checked = requireNonEmptyOptionValue(token, value);
       if (token === "--dir") result.dir = checked;
       else if (token === "--listen") result.listen = checked;
-      else result.joinCode = checked;
+      else if (token === "--public-host") result.publicHost = checked;
+      else if (token === "--join-code") result.joinCode = checked;
+      else result.joinCodeFile = checked;
       continue;
     }
     if (token.startsWith("--dir=")) {
@@ -247,10 +303,24 @@ function parseServeArgs(args: readonly string[]): ParsedServeArgs {
       );
       continue;
     }
+    if (token.startsWith("--public-host=")) {
+      result.publicHost = requireNonEmptyOptionValue(
+        "--public-host",
+        token.slice("--public-host=".length),
+      );
+      continue;
+    }
     if (token.startsWith("--join-code=")) {
       result.joinCode = requireNonEmptyOptionValue(
         "--join-code",
         token.slice("--join-code=".length),
+      );
+      continue;
+    }
+    if (token.startsWith("--join-code-file=")) {
+      result.joinCodeFile = requireNonEmptyOptionValue(
+        "--join-code-file",
+        token.slice("--join-code-file=".length),
       );
       continue;
     }
@@ -386,16 +456,48 @@ export async function runHubCli(
       const envListen = env.IPAB_HUB_LISTEN?.trim() || undefined;
       const listenRaw = parsed.listen ?? envListen ?? "127.0.0.1:8787";
       const listen = parseListenAddress(listenRaw);
-      const trustProxy =
-        parsed.trustProxy || parseEnvBool(env.IPAB_HUB_TRUST_PROXY);
+      const envPublicHost = env.IPAB_HUB_PUBLIC_HOST?.trim() || undefined;
+      const publicHostRaw = parsed.publicHost ?? envPublicHost;
+      const effectivePublicHost =
+        publicHostRaw !== undefined
+          ? validatePublicHostArg(publicHostRaw)
+          : undefined;
+      const trustCloudflare =
+        parsed.trustCloudflare || parseEnvBool(env.IPAB_HUB_TRUST_CLOUDFLARE);
+      const trustProxy: boolean | "cloudflare" = trustCloudflare
+        ? "cloudflare"
+        : parsed.trustProxy || parseEnvBool(env.IPAB_HUB_TRUST_PROXY);
+      if (parsed.joinCode !== undefined && parsed.joinCodeFile !== undefined) {
+        throw new CliUsageError(
+          "Cannot combine --join-code with --join-code-file.",
+        );
+      }
+      const envJoinCodeFile = env.IPAB_HUB_JOIN_CODE_FILE?.trim() || undefined;
       const envJoinCode = env.IPAB_HUB_JOIN_CODE?.trim() || undefined;
-      const effectiveJoinCode = parsed.joinCode ?? envJoinCode;
+      const effectiveJoinCodeFile =
+        parsed.joinCode !== undefined
+          ? undefined
+          : (parsed.joinCodeFile ?? envJoinCodeFile);
+      let effectiveJoinCode =
+        parsed.joinCode ??
+        (effectiveJoinCodeFile === undefined ? envJoinCode : undefined);
+      if (effectiveJoinCodeFile !== undefined) {
+        const rawCode = (
+          await readFile(resolve(effectiveJoinCodeFile), "utf8")
+        ).replace(/\r?\n$/, "");
+        if (!rawCode.trim()) {
+          throw new CliUsageError(
+            `Join code file "${effectiveJoinCodeFile}" is empty.`,
+          );
+        }
+        effectiveJoinCode = rawCode;
+      }
       const effectiveNoJoinRequests =
         parsed.noJoinRequests || parseEnvBool(env.IPAB_HUB_NO_JOIN_REQUESTS);
 
       if (effectiveJoinCode !== undefined && effectiveNoJoinRequests) {
         throw new CliUsageError(
-          "Cannot combine --join-code (or IPAB_HUB_JOIN_CODE) with --no-join-requests (or IPAB_HUB_NO_JOIN_REQUESTS).",
+          "Cannot combine --join-code / --join-code-file (or IPAB_HUB_JOIN_CODE / IPAB_HUB_JOIN_CODE_FILE) with --no-join-requests (or IPAB_HUB_NO_JOIN_REQUESTS).",
         );
       }
 
@@ -403,6 +505,9 @@ export async function runHubCli(
         hubDir,
         host: listen.host,
         port: listen.port,
+        ...(effectivePublicHost !== undefined
+          ? { publicHost: effectivePublicHost }
+          : {}),
         trustProxy,
         allowJoinRequests: !effectiveNoJoinRequests,
         ...(effectiveJoinCode !== undefined

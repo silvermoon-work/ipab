@@ -1,9 +1,6 @@
-import type { ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { EventEmitter } from "node:events";
 import { mkdir, rm, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
-import { PassThrough, Writable } from "node:stream";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type * as DaemonModule from "../src/daemon.js";
 
@@ -28,15 +25,11 @@ vi.mock("../src/daemon.js", async (importOriginal) => {
 });
 
 import {
-  DEFAULT_CLI_SESSION_HEARTBEAT_MS,
-  DEFAULT_MANAGED_APP_GRACE_MS,
-  MAX_OPEN_DESCRIPTOR_LINE_BYTES,
   openCliClient,
   resolveLocalPathIfPresent,
   resolveOpenOrExecTarget,
   resolveSwarmFromList,
   runPreparedApp,
-  startManagedPreparedApp,
 } from "../src/cli-daemon.js";
 import { LOCAL_SWARM_URL } from "../src/config.js";
 import { serveDaemon } from "../src/daemon.js";
@@ -80,87 +73,6 @@ function makePreparedRun(overrides: Partial<PreparedRun> = {}): PreparedRun {
     supportedSchemas: [],
     logConfig: { enabled: false },
     ...overrides,
-  };
-}
-
-interface FakeChild extends EventEmitter {
-  stdout: PassThrough;
-  stderr: PassThrough;
-  connected: boolean;
-  exitCode: number | null;
-  signalCode: NodeJS.Signals | null;
-  pid: number;
-  killedSignals: Array<NodeJS.Signals | number | undefined>;
-  sentFrames: unknown[];
-  sendError: Error | null;
-  autoCloseOnSignal: boolean;
-  send(frame: unknown, callback?: (error: Error | null) => void): boolean;
-  kill(signal?: NodeJS.Signals | number): boolean;
-  emitClose(code: number | null, signal: NodeJS.Signals | null): void;
-}
-
-function createFakeChild(options?: {
-  autoCloseOnSignal?: boolean;
-  sendError?: Error | null;
-}): FakeChild {
-  const emitter = new EventEmitter() as FakeChild;
-  emitter.stdout = new PassThrough();
-  emitter.stderr = new PassThrough();
-  emitter.connected = true;
-  emitter.exitCode = null;
-  emitter.signalCode = null;
-  emitter.pid = 42424;
-  emitter.killedSignals = [];
-  emitter.sentFrames = [];
-  emitter.sendError = options?.sendError ?? null;
-  emitter.autoCloseOnSignal = options?.autoCloseOnSignal ?? true;
-  emitter.send = (frame, callback) => {
-    emitter.sentFrames.push(frame);
-    if (callback) {
-      queueMicrotask(() => {
-        callback(emitter.sendError);
-      });
-    }
-    return true;
-  };
-  emitter.kill = (signal) => {
-    emitter.killedSignals.push(signal);
-    if (emitter.autoCloseOnSignal) {
-      const sig = typeof signal === "string" ? signal : "SIGTERM";
-      emitter.emitClose(null, sig);
-    }
-    return true;
-  };
-  emitter.emitClose = (code, signal) => {
-    if (emitter.exitCode !== null || emitter.signalCode !== null) return;
-    emitter.exitCode = code;
-    emitter.signalCode = signal;
-    emitter.connected = false;
-    emitter.stdout.end();
-    emitter.stderr.end();
-    queueMicrotask(() => {
-      emitter.emit("close", code, signal);
-    });
-  };
-  return emitter;
-}
-
-function createCollectorStream(): {
-  stream: Writable;
-  text: () => string;
-} {
-  const chunks: string[] = [];
-  const stream = new Writable({
-    write(chunk, _encoding, callback) {
-      chunks.push(
-        typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf8"),
-      );
-      callback();
-    },
-  });
-  return {
-    stream,
-    text: () => chunks.join(""),
   };
 }
 
@@ -588,450 +500,6 @@ describe("openCliClient", { tags: ["unit"] }, () => {
   });
 });
 
-describe("startManagedPreparedApp", { tags: ["unit"] }, () => {
-  it("exports expected constants and manages argv --no-open branches", async () => {
-    expect(DEFAULT_CLI_SESSION_HEARTBEAT_MS).toBe(500);
-    expect(MAX_OPEN_DESCRIPTOR_LINE_BYTES).toBe(64 * 1024);
-    expect(DEFAULT_MANAGED_APP_GRACE_MS).toBe(2000);
-
-    const mock = createMockDaemonClient();
-    const seenArgs: string[][] = [];
-
-    const cases: Array<{
-      argv: string[];
-      openBrowser?: boolean;
-      expectNoOpen: number;
-    }> = [
-      { argv: [SAMPLE_CID], openBrowser: false, expectNoOpen: 1 },
-      { argv: [SAMPLE_CID, "--no-open"], openBrowser: false, expectNoOpen: 1 },
-      { argv: [SAMPLE_CID], openBrowser: true, expectNoOpen: 0 },
-    ];
-
-    for (const testCase of cases) {
-      const child = createFakeChild();
-      const stderr = createCollectorStream();
-      const managed = startManagedPreparedApp(
-        mock.client,
-        makePreparedRun({ argv: testCase.argv }),
-        {
-          sessionId: "sess-argv",
-          ...(testCase.openBrowser !== undefined
-            ? { openBrowser: testCase.openBrowser }
-            : {}),
-          stderr: stderr.stream,
-          spawnChild: (_cmd, args) => {
-            seenArgs.push([...args]);
-            return child as unknown as ChildProcess;
-          },
-        },
-      );
-      child.stdout.write(`${JSON.stringify(VALID_DESCRIPTOR)}\n`);
-      await expect(managed.ready).resolves.toEqual(VALID_DESCRIPTOR);
-      child.emitClose(0, null);
-      const exited = await managed.exited;
-      expect(exited.exitCode).toBe(0);
-      expect(exited.cancelled).toBe(false);
-    }
-
-    expect(seenArgs[0]!.filter((arg) => arg === "--no-open").length).toBe(1);
-    expect(seenArgs[1]!.filter((arg) => arg === "--no-open").length).toBe(1);
-    expect(seenArgs[2]!.filter((arg) => arg === "--no-open").length).toBe(0);
-  });
-
-  it("parses multi-chunk descriptor with CRLF, forwards remainder stdout and stderr with prefix, and flushes on end", async () => {
-    const mock = createMockDaemonClient();
-    const child = createFakeChild();
-    const stderr = createCollectorStream();
-
-    const managed = startManagedPreparedApp(mock.client, makePreparedRun(), {
-      sessionId: "s-1",
-      stderr: stderr.stream,
-      spawnChild: () => child as unknown as ChildProcess,
-    });
-
-    const jsonLine = JSON.stringify(VALID_DESCRIPTOR);
-    const half = Math.floor(jsonLine.length / 2);
-    child.stdout.write(jsonLine.slice(0, half));
-    child.stdout.write(
-      `${jsonLine.slice(half)}\r\nhello stdout\r\npartial-out`,
-    );
-    child.stdout.write("-tail\nnext-line");
-    child.stderr.write("err line 1\r\npartial-err");
-
-    await expect(managed.ready).resolves.toEqual(VALID_DESCRIPTOR);
-
-    child.emitClose(0, null);
-    const exited = await managed.exited;
-    expect(exited).toEqual({
-      code: 0,
-      signal: null,
-      exitCode: 0,
-      cancelled: false,
-    });
-
-    const out = stderr.text();
-    expect(out).toContain("[ipab-mcp][s-1] hello stdout\n");
-    expect(out).toContain("[ipab-mcp][s-1] partial-out-tail\n");
-    expect(out).toContain("[ipab-mcp][s-1] next-line\n");
-    expect(out).toContain("[ipab-mcp][s-1] err line 1\n");
-    expect(out).toContain("[ipab-mcp][s-1] partial-err\n");
-    expect(out).toContain("[ipab-mcp][s-1] finishing run\n");
-  });
-
-  it("parses descriptor on stdout end without trailing newline", async () => {
-    const mock = createMockDaemonClient();
-    const child = createFakeChild();
-    const stderr = createCollectorStream();
-
-    const managed = startManagedPreparedApp(mock.client, makePreparedRun(), {
-      sessionId: "s-eof",
-      stderr: stderr.stream,
-      spawnChild: () => child as unknown as ChildProcess,
-    });
-
-    child.stdout.write(`${JSON.stringify(VALID_DESCRIPTOR)}\r`);
-    child.stdout.end();
-
-    await expect(managed.ready).resolves.toEqual(VALID_DESCRIPTOR);
-    child.emitClose(0, null);
-    await expect(managed.exited).resolves.toMatchObject({ exitCode: 0 });
-  });
-
-  it("rejects invalid OpenDescriptor on newline and on EOF", async () => {
-    for (const withNewline of [true, false]) {
-      const mock = createMockDaemonClient();
-      const child = createFakeChild();
-      const stderr = createCollectorStream();
-
-      const managed = startManagedPreparedApp(mock.client, makePreparedRun(), {
-        sessionId: "s-invalid",
-        stderr: stderr.stream,
-        spawnChild: () => child as unknown as ChildProcess,
-      });
-
-      child.stdout.write(withNewline ? '{"version":999}\n' : "not-json");
-      if (!withNewline) child.stdout.end();
-
-      await expect(managed.ready).rejects.toMatchObject({
-        code: "INVALID_OPEN_DESCRIPTOR",
-      });
-      await managed.exited;
-      expect(child.killedSignals).toContain("SIGTERM");
-    }
-  });
-
-  it("rejects oversized OpenDescriptor line before newline and at newline", async () => {
-    for (const withNewline of [false, true]) {
-      const mock = createMockDaemonClient();
-      const child = createFakeChild();
-      const stderr = createCollectorStream();
-
-      const managed = startManagedPreparedApp(mock.client, makePreparedRun(), {
-        sessionId: "s-big",
-        stderr: stderr.stream,
-        spawnChild: () => child as unknown as ChildProcess,
-      });
-
-      if (!withNewline) {
-        child.stdout.write("a".repeat(MAX_OPEN_DESCRIPTOR_LINE_BYTES + 1));
-      } else {
-        child.stdout.write("a".repeat(MAX_OPEN_DESCRIPTOR_LINE_BYTES - 5));
-        child.stdout.write(`${"b".repeat(10)}\n`);
-      }
-
-      await expect(managed.ready).rejects.toMatchObject({
-        code: "DESCRIPTOR_TOO_LARGE",
-      });
-      await managed.exited;
-    }
-  });
-
-  it("handles synchronous spawn failure (Error and non-Error)", async () => {
-    for (const thrown of [new Error("spawn boom"), "string boom"]) {
-      const mock = createMockDaemonClient();
-      const stderr = createCollectorStream();
-
-      const managed = startManagedPreparedApp(mock.client, makePreparedRun(), {
-        sessionId: "s-spawn-fail",
-        stderr: stderr.stream,
-        spawnChild: () => {
-          // eslint-disable-next-line @typescript-eslint/only-throw-error
-          throw thrown;
-        },
-      });
-
-      await expect(managed.ready).rejects.toThrow(/boom/);
-      await managed.close();
-      const exited = await managed.exited;
-      expect(exited.code).toBeNull();
-      expect(exited.cancelled).toBe(false);
-    }
-  });
-
-  it("handles early exit before descriptor and child error event", async () => {
-    const mock = createMockDaemonClient();
-    const child1 = createFakeChild();
-    const stderr1 = createCollectorStream();
-    const m1 = startManagedPreparedApp(mock.client, makePreparedRun(), {
-      sessionId: "s-early",
-      stderr: stderr1.stream,
-      spawnChild: () => child1 as unknown as ChildProcess,
-    });
-    child1.emitClose(2, null);
-    await expect(m1.ready).rejects.toMatchObject({
-      code: "APP_EXITED_EARLY",
-    });
-    await m1.exited;
-
-    const child2 = createFakeChild();
-    const stderr2 = createCollectorStream();
-    const m2 = startManagedPreparedApp(mock.client, makePreparedRun(), {
-      sessionId: "s-err",
-      stderr: stderr2.stream,
-      spawnChild: () => child2 as unknown as ChildProcess,
-    });
-    child2.emit("error", new Error("child crashed"));
-    // Second finalize via close should be ignored idempotently.
-    child2.emit("close", 1, null);
-    await expect(m2.ready).rejects.toThrow("child crashed");
-    await m2.exited;
-  });
-
-  it("handles IPC success, error, cancel, invalid frame, duplicate id, send error, and post-close frame", async () => {
-    const mock = createMockDaemonClient();
-    let resolveSlow!: (v: unknown) => void;
-    let slowSignal: AbortSignal | undefined;
-    mock.ipcMock.mockImplementation(
-      (
-        _runId: string,
-        operation: string,
-        _args?: unknown,
-        opts?: { signal?: AbortSignal },
-      ): Promise<unknown> => {
-        if (operation === "ok") return Promise.resolve({ answer: 42 });
-        if (operation === "fail") return Promise.reject(new Error("ipc boom"));
-        if (operation === "failStr")
-          // eslint-disable-next-line @typescript-eslint/prefer-promise-reject-errors
-          return Promise.reject("raw-error");
-        if (operation === "slow") {
-          slowSignal = opts?.signal;
-          return new Promise((res) => {
-            resolveSlow = res;
-          });
-        }
-        return Promise.resolve(null);
-      },
-    );
-
-    const child = createFakeChild();
-    const stderr = createCollectorStream();
-    const managed = startManagedPreparedApp(mock.client, makePreparedRun(), {
-      sessionId: "s-ipc",
-      stderr: stderr.stream,
-      spawnChild: () => child as unknown as ChildProcess,
-    });
-
-    child.stdout.write(`${JSON.stringify(VALID_DESCRIPTOR)}\n`);
-    await managed.ready;
-
-    child.emit("message", { version: 1, id: 1, operation: "ok", args: null });
-    child.emit("message", { version: 1, id: 2, operation: "fail", args: null });
-    child.emit("message", {
-      version: 1,
-      id: 3,
-      operation: "failStr",
-      args: null,
-    });
-    child.emit("message", { version: 1, id: 4, operation: "slow", args: null });
-    child.emit("message", { version: 1, id: 5, operation: "cancel", args: 4 });
-
-    await vi.waitFor(() => {
-      expect(child.sentFrames.length).toBeGreaterThanOrEqual(3);
-    });
-    expect(slowSignal?.aborted).toBe(true);
-    expect(child.sentFrames).toContainEqual({
-      version: 1,
-      id: 1,
-      result: { answer: 42 },
-    });
-    expect(child.sentFrames).toContainEqual({
-      version: 1,
-      id: 2,
-      error: "ipc boom",
-    });
-    expect(child.sentFrames).toContainEqual({
-      version: 1,
-      id: 3,
-      error: "raw-error",
-    });
-
-    // Duplicate in-flight id triggers termination.
-    child.emit("message", { version: 1, id: 4, operation: "ok", args: null });
-    resolveSlow("done");
-    await managed.exited;
-    expect(child.killedSignals).toContain("SIGTERM");
-  });
-
-  it("terminates on invalid IPC frame and child.send callback error", async () => {
-    const mock1 = createMockDaemonClient();
-    const child1 = createFakeChild();
-    const m1 = startManagedPreparedApp(mock1.client, makePreparedRun(), {
-      sessionId: "s-bad-frame",
-      stderr: createCollectorStream().stream,
-      spawnChild: () => child1 as unknown as ChildProcess,
-    });
-    child1.stdout.write(`${JSON.stringify(VALID_DESCRIPTOR)}\n`);
-    await m1.ready;
-    child1.emit("message", { bad: true });
-    await m1.exited;
-    expect(child1.killedSignals).toContain("SIGTERM");
-
-    const mock2 = createMockDaemonClient();
-    const child2 = createFakeChild({ sendError: new Error("pipe broken") });
-    const m2 = startManagedPreparedApp(mock2.client, makePreparedRun(), {
-      sessionId: "s-send-err",
-      stderr: createCollectorStream().stream,
-      spawnChild: () => child2 as unknown as ChildProcess,
-    });
-    child2.stdout.write(`${JSON.stringify(VALID_DESCRIPTOR)}\n`);
-    await m2.ready;
-    child2.emit("message", { version: 1, id: 1, operation: "ok", args: null });
-    await m2.exited;
-    expect(child2.killedSignals).toContain("SIGTERM");
-  });
-
-  it("escalates SIGTERM to SIGKILL after graceMs and handles finish failure fallback exit codes", async () => {
-    const mock = createMockDaemonClient();
-    mock.finishMock.mockRejectedValue(new Error("daemon gone"));
-
-    const child = createFakeChild({ autoCloseOnSignal: false });
-    const stderr = createCollectorStream();
-    const managed = startManagedPreparedApp(mock.client, makePreparedRun(), {
-      sessionId: "s-grace",
-      stderr: stderr.stream,
-      graceMs: 25,
-      spawnChild: () => child as unknown as ChildProcess,
-    });
-
-    child.stdout.write(`${JSON.stringify(VALID_DESCRIPTOR)}\n`);
-    await managed.ready;
-
-    const closePromise = managed.close({
-      cancel: true,
-      reason: "User cancelled",
-    });
-
-    await vi.waitFor(() => {
-      expect(child.killedSignals).toEqual(["SIGTERM", "SIGKILL"]);
-    });
-
-    child.emitClose(null, "SIGKILL");
-    await closePromise;
-
-    const exited = await managed.exited;
-    expect(exited).toEqual({
-      code: null,
-      signal: "SIGKILL",
-      exitCode: 130,
-      cancelled: true,
-    });
-    expect(stderr.text()).toContain("Failed to finish run");
-  });
-
-  it("closes gracefully without cancel and falls back to signal/1 exit code on finish failure", async () => {
-    const mock = createMockDaemonClient();
-    mock.finishMock.mockRejectedValue("finish failed");
-
-    const child = createFakeChild();
-    const stderr = createCollectorStream();
-    const managed = startManagedPreparedApp(mock.client, makePreparedRun(), {
-      sessionId: "s-close-ok",
-      stderr: stderr.stream,
-      spawnChild: () => child as unknown as ChildProcess,
-    });
-
-    child.stdout.write(`${JSON.stringify(VALID_DESCRIPTOR)}\n`);
-    await managed.ready;
-
-    await managed.close();
-    const exited = await managed.exited;
-    expect(exited).toEqual({
-      code: null,
-      signal: "SIGTERM",
-      exitCode: 143,
-      cancelled: false,
-    });
-    expect(stderr.text()).toContain("finish failed");
-  });
-
-  it("supports string chunks on stdout/stderr when streams decode as utf8", async () => {
-    const mock = createMockDaemonClient();
-    const child = createFakeChild();
-    child.stdout.setEncoding("utf8");
-    child.stderr.setEncoding("utf8");
-    const stderr = createCollectorStream();
-
-    const managed = startManagedPreparedApp(mock.client, makePreparedRun(), {
-      sessionId: "s-str",
-      stderr: stderr.stream,
-      spawnChild: () => child as unknown as ChildProcess,
-    });
-
-    child.stdout.write(`${JSON.stringify(VALID_DESCRIPTOR)}\nstr-out\n`);
-    child.stderr.write("str-err\n");
-    await expect(managed.ready).resolves.toEqual(VALID_DESCRIPTOR);
-    child.emitClose(0, null);
-    await managed.exited;
-
-    expect(stderr.text()).toContain("[ipab-mcp][s-str] str-out\n");
-    expect(stderr.text()).toContain("[ipab-mcp][s-str] str-err\n");
-  });
-
-  it("uses default spawnChild, default process.stderr, custom onDiagnostic, default cancel reason, and exitCode=1 fallback", async () => {
-    const dir = await makeTempDir("cli-daemon-managed-real");
-    const entryPath = join(dir, "app.cjs");
-    await writeFile(
-      entryPath,
-      `process.stdout.write(${JSON.stringify(JSON.stringify(VALID_DESCRIPTOR) + "\n")});
-       setInterval(() => {}, 1000);`,
-      "utf8",
-    );
-
-    const mock = createMockDaemonClient();
-    const diag: string[] = [];
-    vi.spyOn(process.stderr, "write").mockImplementation(() => true);
-
-    const managed = startManagedPreparedApp(
-      mock.client,
-      makePreparedRun({ entryPath }),
-      {
-        sessionId: "s-real",
-        onDiagnostic: (text) => diag.push(text),
-      },
-    );
-
-    await expect(managed.ready).resolves.toEqual(VALID_DESCRIPTOR);
-    await managed.close({ cancel: true });
-    const exited = await managed.exited;
-    expect(exited.cancelled).toBe(true);
-    expect(diag).toContain("finishing run");
-
-    // Also cover finish failure fallback exitCode = 1 when code=null, signal=null, cancellation=0
-    const mock2 = createMockDaemonClient();
-    mock2.finishMock.mockRejectedValueOnce(new Error("finish err"));
-    const child2 = createFakeChild();
-    const m2 = startManagedPreparedApp(mock2.client, makePreparedRun(), {
-      sessionId: "s-fallback-1",
-      stderr: createCollectorStream().stream,
-      spawnChild: () => child2 as unknown as ChildProcess,
-    });
-    child2.emit("error", new Error("spawn err"));
-    await expect(m2.ready).rejects.toThrow("spawn err");
-    const ex2 = await m2.exited;
-    expect(ex2.exitCode).toBe(1);
-  });
-});
-
 describe("runPreparedApp", { tags: ["unit"] }, () => {
   async function writeChildScript(code: string): Promise<string> {
     const dir = await makeTempDir("cli-daemon-run");
@@ -1042,9 +510,7 @@ describe("runPreparedApp", { tags: ["unit"] }, () => {
 
   it("TC-06: starts the prepared browser only on MCP after an embed-first reservation", async () => {
     const entryPath = await writeChildScript(`
-      const assert = require("node:assert/strict");
       (async()=>{
-        assert.equal(process.env.IPAB_SESSION_EMBED_ALLOWLIST,undefined);
         const embed=await globalThis.ipab.openChannel("ipab.embed/v1");
         const mcp=await globalThis.ipab.openChannel("ipab.mcp");
         await embed.close();
@@ -1060,19 +526,14 @@ describe("runPreparedApp", { tags: ["unit"] }, () => {
       browserHostPath: "/must-not-open",
     });
     const openUrl = vi.fn();
-    vi.stubEnv("IPAB_SESSION_EMBED_ALLOWLIST", SAMPLE_APP_CID);
-    try {
-      expect(
-        await runPreparedApp(
-          mock.client,
-          makePreparedRun({ entryPath, origin: "exec" }),
-          () => {},
-          { openUrl },
-        ),
-      ).toBe(0);
-    } finally {
-      vi.unstubAllEnvs();
-    }
+    expect(
+      await runPreparedApp(
+        mock.client,
+        makePreparedRun({ entryPath, origin: "exec" }),
+        () => {},
+        { openUrl },
+      ),
+    ).toBe(0);
     expect(mock.channelOpenMock.mock.calls.map((call) => call[1].name)).toEqual(
       ["ipab.embed/v1", "ipab.mcp"],
     );
@@ -1103,7 +564,7 @@ describe("runPreparedApp", { tags: ["unit"] }, () => {
             resolve();
           }));
           process.send({
-            version: 1, id: 900, operation: "channelClose",
+            version: 1, kind: "rpc.request", id: 900, operation: "channelClose",
             args: { channelId: channel.channelId, reason: "App finished" }
           });
           await closed;
@@ -1193,7 +654,7 @@ describe("runPreparedApp", { tags: ["unit"] }, () => {
           resolve(frame);
         };
         process.on("message", listener);
-        process.send({ version: 1, id, operation, args });
+        process.send({ version: 1, kind: "rpc.request", id, operation, args });
       });
       (async () => {
         const rejected = await rpc(100, "channelOpen", []);
@@ -1294,7 +755,7 @@ describe("runPreparedApp", { tags: ["unit"] }, () => {
     expect(mock.closeStreamMock).toHaveBeenCalledExactlyOnceWith();
   });
 
-  it("runs a child app with logs enabled, sniffs OpenDescriptor, runs IPC & cancel, and unregisters on completion", async () => {
+  it("runs a child app with logs enabled, forwards stdout cleanly without OpenDescriptor sniffing, and runs IPC & cancel", async () => {
     const stateDir = await makeTempDir("cli-daemon-logs");
     const entryPath = await writeChildScript(`
       const desc = ${JSON.stringify(VALID_DESCRIPTOR)};
@@ -1377,14 +838,7 @@ describe("runPreparedApp", { tags: ["unit"] }, () => {
 
     expect(code).toBe(0);
     expect(diagnostics).toContain("Starting App...");
-    expect(mock.registerMock).toHaveBeenCalledTimes(1);
-    expect(mock.unregisterMock).toHaveBeenCalledWith("sess-1", {
-      saved: true,
-      outputCid: SAMPLE_CID,
-      exitCode: 0,
-      signal: null,
-      cancelled: false,
-    });
+    expect(mock.registerMock).not.toHaveBeenCalled();
     expect(mock.finishMock).toHaveBeenCalledWith(
       expect.any(String),
       expect.objectContaining({ code: 0, logComplete: true }),
@@ -1395,6 +849,7 @@ describe("runPreparedApp", { tags: ["unit"] }, () => {
   it("TC-06 & TC-22: forwards heartbeat closeRequest as ShutdownRequestFrame, relays shutdownAck and cancelRequestId, and passes authoritative exit evidence", async () => {
     const entryPath = await writeChildScript(`
       const timer = setInterval(() => {}, 1000);
+      let channel;
       globalThis.ipab.onShutdownRequest((req) => {
         if (req.requestId === "req-reject") {
           return { accepted: false, code: "BUSY", reason: "compiling" };
@@ -1424,11 +879,14 @@ describe("runPreparedApp", { tags: ["unit"] }, () => {
             accepted: true,
             finalize: () => {
               clearInterval(timer);
+              void channel?.close();
             },
           };
         }
       });
-      process.stdout.write(${JSON.stringify(JSON.stringify(VALID_DESCRIPTOR) + "\n")});
+      void globalThis.ipab.openChannel("ipab.mcp").then((ch) => {
+        channel = ch;
+      });
     `);
 
     const mock = createMockDaemonClient();
@@ -1499,12 +957,10 @@ describe("runPreparedApp", { tags: ["unit"] }, () => {
     );
 
     expect(code).toBe(0);
-    expect(mock.registerMock).toHaveBeenCalledWith(
-      expect.objectContaining({
-        mode: "exec",
-        readOnly: true,
-        capabilities: ["shutdown-negotiation"],
-      }),
+    expect(mock.channelOpenMock).toHaveBeenCalledWith(
+      expect.any(String),
+      expect.objectContaining({ name: "ipab.mcp" }),
+      expect.anything(),
     );
     expect(acks).toEqual([
       {
@@ -1527,8 +983,8 @@ describe("runPreparedApp", { tags: ["unit"] }, () => {
     });
   });
 
-  it("handles descriptor without trailing newline, non-JSON/invalid JSON stdout, and oversized first line", async () => {
-    // 1. Valid descriptor without trailing newline + failed finish status
+  it("forwards JSON, non-JSON, and oversized stdout cleanly without registering OpenDescriptor sessions", async () => {
+    // 1. JSON stdout without trailing newline + failed finish status
     const entry1 = await writeChildScript(`
       process.stdout.write(${JSON.stringify(JSON.stringify(VALID_DESCRIPTOR))});
     `);
@@ -1548,15 +1004,9 @@ describe("runPreparedApp", { tags: ["unit"] }, () => {
       () => {},
     );
     expect(code1).toBe(1);
-    expect(mock1.unregisterMock).toHaveBeenCalledWith("sess-1", {
-      crashed: true,
-      exitCode: 0,
-      signal: null,
-      cancelled: false,
-      error: "app failed",
-    });
+    expect(mock1.registerMock).not.toHaveBeenCalled();
 
-    // 2. Invalid JSON starting with '{' + register rejection ignored
+    // 2. Invalid JSON starting with '{'
     const entry2 = await writeChildScript(`
       process.stdout.write("{not valid json\\nsecond line\\n");
     `);
@@ -1571,7 +1021,7 @@ describe("runPreparedApp", { tags: ["unit"] }, () => {
 
     // 3. Oversized first line (> 64 KiB without newline)
     const entry3 = await writeChildScript(`
-      process.stdout.write("x".repeat(${MAX_OPEN_DESCRIPTOR_LINE_BYTES + 16}));
+      process.stdout.write("x".repeat(65552));
     `);
     const mock3 = createMockDaemonClient();
     const code3 = await runPreparedApp(
@@ -1643,19 +1093,10 @@ describe("runPreparedApp", { tags: ["unit"] }, () => {
     expect(mock2.cancelMock).toHaveBeenCalled();
   });
 
-  it("handles session register/unregister failures, web-only descriptor, duplicate IPC id, log forward error, and fallback failure messages", async () => {
-    // 1. Register rejects + unregister not called + completed with outputCid: null
-    const webOnlyDesc = {
-      version: 1 as const,
-      appCid: SAMPLE_APP_CID,
-      bundleCid: SAMPLE_CID,
-      interfaces: { web: { url: "http://127.0.0.1:43211/" } },
-    };
-    const entry1 = await writeChildScript(
-      `process.stdout.write(${JSON.stringify(JSON.stringify(webOnlyDesc) + "\n")});`,
-    );
+  it("handles session unregister failure, duplicate IPC id, log forward error, and fallback failure messages", async () => {
+    // 1. Completed with outputCid: null when targetCid is omitted
+    const entry1 = await writeChildScript(`process.stdout.write("done\\n");`);
     const mock1 = createMockDaemonClient();
-    mock1.registerMock.mockRejectedValueOnce(new Error("register down"));
     mock1.finishMock.mockResolvedValueOnce({
       exitCode: 0,
       record: { status: "completed", outputCid: null },
@@ -1669,23 +1110,14 @@ describe("runPreparedApp", { tags: ["unit"] }, () => {
     expect(
       await runPreparedApp(mock1.client, preparedWithoutTarget, () => {}),
     ).toBe(0);
-    expect(mock1.registerMock).toHaveBeenCalled();
 
-    // 2. Unregister rejects + failed finish with no error.message + mcp-only descriptor
-    const mcpOnlyDesc = {
-      version: 1 as const,
-      appCid: SAMPLE_APP_CID,
-      bundleCid: SAMPLE_CID,
-      interfaces: {
-        mcp: {
-          transport: "streamable-http" as const,
-          url: "http://127.0.0.1:43212/mcp",
-        },
-      },
-    };
-    const entry2 = await writeChildScript(
-      `process.stdout.write(${JSON.stringify(JSON.stringify(mcpOnlyDesc) + "\n")});`,
-    );
+    // 2. Unregister rejects + failed finish with no error.message after channel open
+    const entry2 = await writeChildScript(`
+      (async () => {
+        await globalThis.ipab.openChannel("ipab.mcp");
+        process.exit(0);
+      })();
+    `);
     const mock2 = createMockDaemonClient();
     mock2.unregisterMock.mockRejectedValueOnce(new Error("unregister down"));
     mock2.finishMock.mockResolvedValueOnce({
@@ -1709,10 +1141,10 @@ describe("runPreparedApp", { tags: ["unit"] }, () => {
 
     // 3. Duplicate IPC frame id + oversized line ending with newline
     const entry3 = await writeChildScript(`
-      process.stdout.write("a".repeat(${MAX_OPEN_DESCRIPTOR_LINE_BYTES - 2}));
+      process.stdout.write("a".repeat(65534));
       process.stdout.write("bbbbb\\n");
-      process.send({ version: 1, id: 77, operation: "slow", args: null });
-      process.send({ version: 1, id: 77, operation: "slow", args: null });
+      process.send({ version: 1, kind: "rpc.request", id: 77, operation: "slow", args: null });
+      process.send({ version: 1, kind: "rpc.request", id: 77, operation: "slow", args: null });
       setTimeout(() => {}, 1000);
     `);
     const mock3 = createMockDaemonClient();
@@ -1843,7 +1275,7 @@ describe("runPreparedApp", { tags: ["unit"] }, () => {
           setTimeout(() => process.exit(0), 250);
         }
       });
-      process.stdout.write(${JSON.stringify(JSON.stringify(VALID_DESCRIPTOR) + "\n")});
+      void globalThis.ipab.openChannel("ipab.static");
       setInterval(() => {}, 1000);
     `);
     const mock = createMockDaemonClient();
@@ -1910,6 +1342,7 @@ describe("runPreparedApp", { tags: ["unit"] }, () => {
         if (frame.id === 1) {
           process.send({
             version: 1,
+            kind: "rpc.request",
             id: 2,
             operation: "channelOpen",
             args: { name: "ipab.mcp" },
@@ -1920,6 +1353,7 @@ describe("runPreparedApp", { tags: ["unit"] }, () => {
           openSent = true;
           process.send({
             version: 1,
+            kind: "rpc.request",
             id: 3,
             operation: "beginOpenSession",
             args: {},
@@ -1938,6 +1372,7 @@ describe("runPreparedApp", { tags: ["unit"] }, () => {
       });
       process.send({
         version: 1,
+        kind: "rpc.request",
         id: 1,
         operation: "handshake",
         args: { clientAbiVersion: 1 },
@@ -2011,6 +1446,7 @@ describe("runPreparedApp", { tags: ["unit"] }, () => {
         if (frame.id === 1) {
           process.send({
             version: 1,
+            kind: "rpc.request",
             id: 2,
             operation: "channelOpen",
             args: { name: "ipab.mcp" },
@@ -2034,6 +1470,7 @@ describe("runPreparedApp", { tags: ["unit"] }, () => {
       });
       process.send({
         version: 1,
+        kind: "rpc.request",
         id: 1,
         operation: "handshake",
         args: { clientAbiVersion: 1 },

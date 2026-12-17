@@ -82,6 +82,8 @@ describe("@ipab/hub-protocol/unixfs (TC-02)", { tags: ["unit"] }, () => {
     expect(() => normalizeSwarmFsPath("docs/a.")).toThrow(HubError);
     expect(() => normalizeSwarmFsPath("docs/a ")).toThrow(HubError);
     expect(() => normalizeSwarmFsPath("docs/a\x00b")).toThrow(HubError);
+    expect(() => normalizeSwarmFsPath("docs/a#b")).toThrow(HubError);
+    expect(() => normalizeSwarmFsPath("docs/\uD800")).toThrow(HubError);
     expect(() => normalizeSwarmFsPath("a".repeat(1025))).toThrow(HubError);
 
     // Custom error callback
@@ -98,8 +100,6 @@ describe("@ipab/hub-protocol/unixfs (TC-02)", { tags: ["unit"] }, () => {
     const store = await createTempStore();
     try {
       const state = parseSwarmRootState({
-        configUrl:
-          "https://example.invalid/v1/0123456789abcdef/0123456789abcdef",
         appPath: "ipab/apps",
         bindingPath: "ipab/bindings",
         templatePath: "ipab/templates",

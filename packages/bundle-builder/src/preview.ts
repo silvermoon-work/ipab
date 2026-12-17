@@ -201,6 +201,7 @@ async function readUpdatedManifestBytes(
   let updated: BundleManifest;
   try {
     updated = normalizeBundleManifest({
+      ...(existing.version === undefined ? {} : { version: existing.version }),
       title: existing.title,
       description: existing.description,
       entry: existing.entry,

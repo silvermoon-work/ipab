@@ -71,7 +71,6 @@ import {
 } from "../src/system-console-sessions.js";
 import {
   listV7ConsoleFs,
-  searchLegacyConsoleFs,
   searchV7ConsoleFs,
   statV7ConsoleFs,
 } from "../src/system-console-fs.js";
@@ -2864,12 +2863,31 @@ describe(
         try {
           const consoleCid = await consoleFixtureApp(harness.store);
           service.state.setConfig("console.cid", consoleCid);
+          await harness.client.swarms.fsSet({
+            swarm: "local",
+            path: "apps/console-singleton",
+            cid: consoleCid,
+          });
           await service.sessionRegistry.init();
           const started = await service.sessionRegistry.execSession({
             app: "builtin://console",
             openBrowser: false,
           });
           expect(started.session.appCid).toBe(consoleCid);
+          expect(started.reused).toBe(false);
+          const reused = await Promise.all([
+            harness.client.sessions.exec({ app: consoleCid }),
+            harness.client.sessions.exec({ app: `ipfs://${consoleCid}` }),
+            harness.client.sessions.exec({
+              app: "ipab://local/apps/console-singleton",
+            }),
+          ]);
+          expect(reused.map((item) => item.session.sessionId)).toEqual([
+            started.session.sessionId,
+            started.session.sessionId,
+            started.session.sessionId,
+          ]);
+          expect(reused.map((item) => item.reused)).toEqual([true, true, true]);
           expect(
             started.views.some((v) => v.uri === "ui://ipab/system-console"),
           ).toBe(true);
@@ -4569,13 +4587,12 @@ describe(
                 signal: sig,
               });
             }
-            return searchLegacyConsoleFs({
+            return searchV7ConsoleFs({
+              state,
               store,
-              names: {
-                "legacy/design-kit": designKit.cid,
-                "legacy/tokens/color.json": colorJson.cid,
-              },
-              verifiedAt: "2026-12-08T01:00:00.000Z",
+              indexKey: params.target.identityKey,
+              fsRootCid: localRoot.cid,
+              skipRootFiles: new Set(),
               q: params.q,
               kind: params.kind,
               limit: params.limit,
@@ -4679,9 +4696,9 @@ describe(
           signal,
         )) as ConsoleFsSearchResponse;
         expect(legacyRes.scope).toBe("entire-swarm");
-        expect(legacyRes.total).toBe(1);
+        expect(legacyRes.total).toBeGreaterThanOrEqual(1);
         expect(legacyRes.matches[0]).toMatchObject({
-          path: "legacy/design-kit",
+          path: "projects/alpha/design-kit",
           kind: "bundle",
           title: "UI Design Kit",
         });

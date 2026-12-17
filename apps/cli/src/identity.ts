@@ -5,14 +5,14 @@ import {
   protectAccountOnly,
   requireAccountOnlyMany,
   requireAccountOnlyDirectory,
-} from "@ipab/bundle/pointer/protected-files";
+} from "@ipab/hub-protocol/node/protected-files";
 import {
   generateKeyPair,
   importPrivateKeyPkcs8,
   importPublicKeyRaw,
   signEd25519,
   verifyEd25519,
-} from "@ipab/bundle/pointer/crypto";
+} from "@ipab/hub-protocol/crypto";
 import { HostError, object } from "./host-error.js";
 import {
   deletePrivateParent,

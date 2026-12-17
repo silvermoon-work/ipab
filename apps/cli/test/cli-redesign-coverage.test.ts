@@ -18,7 +18,13 @@ import { HostError } from "../src/host-error.js";
 import { HubError } from "@ipab/hub-protocol";
 import { LOCAL_SWARM_URL } from "../src/config.js";
 import { accountIdentity } from "../src/identity.js";
-import { isProcessAlive, killProcessTree } from "../src/process-kill.js";
+import {
+  isProcessAlive,
+  killProcessTree,
+  killProcessTreeAsync,
+  waitForProcessExit,
+  windowsTaskkillPath,
+} from "../src/process-kill.js";
 import { parseBuiltinUri } from "../src/builtin-uri.js";
 import { readSecretStream } from "../src/config-secret.js";
 import {
@@ -27,7 +33,6 @@ import {
   recordDiagnosticEvent,
 } from "../src/diagnostics-journal.js";
 import { exportFsTarget } from "../src/fs-export.js";
-import { ExplorerHost } from "../src/explorer-host.js";
 import { filters as historyFilters, listHistory } from "../src/history.js";
 import { HubClient } from "../src/hub-client.js";
 import { State } from "../src/state.js";
@@ -126,6 +131,81 @@ describe(
             throw err;
           });
         expect(() => killProcessTree(12345)).toThrow("EINVAL");
+      } finally {
+        killSpy.mockRestore();
+        if (origPlatform) {
+          Object.defineProperty(process, "platform", origPlatform);
+        }
+      }
+    });
+
+    it("covers killProcessTreeAsync, waitForProcessExit, and absolute windowsTaskkillPath", async () => {
+      expect(
+        windowsTaskkillPath({ SystemRoot: "D:\\Win" }).toLowerCase(),
+      ).toContain("system32");
+      expect(windowsTaskkillPath({}).toLowerCase()).toContain("taskkill.exe");
+
+      // waitForProcessExit transitions from alive to dead within poll budget
+      let checks = 0;
+      const exited = await waitForProcessExit(12345, 200, 10, () => {
+        checks += 1;
+        return checks < 3;
+      });
+      expect(exited).toBe(true);
+      expect(checks).toBe(3);
+
+      // already exited PID
+      expect(await killProcessTreeAsync(99999999)).toEqual({
+        killed: false,
+        method: "already_exited",
+      });
+
+      // Real child process tree killed asynchronously without blocking event loop
+      const { spawn } = await import("node:child_process");
+      const child = spawn(
+        process.execPath,
+        ["-e", "setInterval(() => {}, 10000)"],
+        {
+          stdio: "ignore",
+          windowsHide: true,
+          detached: process.platform !== "win32",
+        },
+      );
+      expect(child.pid).toBeGreaterThan(0);
+      const res = await killProcessTreeAsync(child.pid!, child);
+      expect(res.killed).toBe(true);
+      expect(isProcessAlive(child.pid!)).toBe(false);
+
+      // POSIX async pgroup + ESRCH fallback
+      const origPlatform = Object.getOwnPropertyDescriptor(process, "platform");
+      const killSpy = vi.spyOn(process, "kill");
+      try {
+        Object.defineProperty(process, "platform", {
+          value: "linux",
+          configurable: true,
+        });
+        let aliveCalls = 0;
+        killSpy.mockImplementation((pid, sig) => {
+          if (sig === 0) {
+            aliveCalls += 1;
+            if (aliveCalls === 1) return true;
+            const err = new Error("ESRCH") as NodeJS.ErrnoException;
+            err.code = "ESRCH";
+            throw err;
+          }
+          if (pid === -12345) {
+            const err = new Error("ESRCH") as NodeJS.ErrnoException;
+            err.code = "ESRCH";
+            throw err;
+          }
+          return true;
+        });
+        expect(
+          await killProcessTreeAsync(12345, undefined, { pollTimeoutMs: 50 }),
+        ).toEqual({
+          killed: true,
+          method: "pid",
+        });
       } finally {
         killSpy.mockRestore();
         if (origPlatform) {
@@ -2559,14 +2639,14 @@ describe(
           const pGet = await mcp.profileGet();
           expect(typeof pGet.identityId).toBe("string");
           const pUpd = await mcp.profileUpdate({
-            displayName: "Sweep Account",
-            bio: "Sweep Bio",
+            name: "Sweep Account",
+            description: "Sweep Bio",
           });
-          expect(pUpd.displayName).toBe("Sweep Account");
+          expect(pUpd.name).toBe("Sweep Account");
           const swProf = await mcp.swarmProfileUpdate({
             swarm: "swp",
-            displayName: "Sweep Member",
-            bio: "Hub Bio",
+            name: "Sweep Member",
+            description: "Hub Bio",
           });
           expect(swProf.name).toBe("Sweep Member");
 
@@ -2700,22 +2780,20 @@ describe(
             });
           }
 
-          // appList / appAssociate / appResolve (local + hub)
-          await mcp.appAssociate({
-            action: "set",
+          // appList / bindingSet / bindingResolve / bindingRm (local + hub)
+          await mcp.bindingSet({
             schemaCid: note.schema,
             appRef: appCid,
             swarm: "local",
           });
           const appsLocal = await mcp.appList({ swarm: "local" });
           expect(appsLocal).toBeDefined();
-          const resLocal = await mcp.appResolve({
+          const resLocal = await mcp.bindingResolve({
             target: "ipab://local/docs/note",
             swarm: "local",
           });
           expect(resLocal.appCid).toBe(appCid);
-          await mcp.appAssociate({
-            action: "remove",
+          await mcp.bindingRm({
             schemaCid: note.schema,
             swarm: "local",
           });
@@ -2951,75 +3029,6 @@ describe(
 
             // mcp.profileUpdate with omitted fields
             await mcp.profileUpdate({});
-
-            // ExplorerHost edge cases: invalid CID, swarmId mismatch, seq rollback & same-seq head conflict
-            const expState = new State(ownerState);
-            try {
-              const explorer = new ExplorerHost(
-                expState,
-                work.store,
-                service.builtins,
-                ownerEnv,
-                (input, initReq) => fetch(input, initReq),
-              );
-              const expSig = new AbortController().signal;
-              await expect(
-                explorer.handle({ operation: "block", cid: 123 }, expSig),
-              ).rejects.toThrow(/canonical CID/i);
-              await expect(
-                explorer.handle(
-                  {
-                    operation: "check",
-                    allowNetwork: true,
-                    source: {
-                      url: hub.url,
-                      owner: init.owner,
-                      swarmId: `${init.swarmId[0] === "a" ? "b" : "a"}${init.swarmId.slice(1)}`,
-                    },
-                  },
-                  expSig,
-                ),
-              ).rejects.toThrow(/Swarm ID changed/i);
-
-              const swpCur = await mgr.resolve("swp");
-              // Rollback (lastSeq > hub seq)
-              await saveHubSwarm(ownerState, {
-                ...swpCur!,
-                lastSeq: 9999,
-              });
-              await expect(
-                explorer.handle(
-                  {
-                    operation: "check",
-                    allowNetwork: true,
-                    source: { url: hub.url, owner: init.owner },
-                  },
-                  expSig,
-                ),
-              ).rejects.toThrow(/rollback/i);
-
-              // Same-seq conflicting headCid
-              await saveHubSwarm(ownerState, {
-                ...swpCur!,
-                lastHeadCid:
-                  "bafkreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku",
-              });
-              await expect(
-                explorer.handle(
-                  {
-                    operation: "check",
-                    allowNetwork: true,
-                    source: { url: hub.url, owner: init.owner },
-                  },
-                  expSig,
-                ),
-              ).rejects.toThrow(/rollback|conflicting/i);
-
-              // Restore swpCur
-              await saveHubSwarm(ownerState, swpCur!);
-            } finally {
-              expState.close();
-            }
 
             // POST /v1/swarms/update with ipab://local/... app reference (daemon-api L4139)
             await mcp.fsSet({
@@ -3379,8 +3388,8 @@ describe(
             );
             expect(stPartialMeta.code, stPartialMeta.err).toBe(0);
 
-            // MCP fsGet + invalid maxBytes
-            const gotFile = await mcp.fsGet({
+            // MCP bundleInspect + invalid maxBytes
+            const gotFile = await mcp.bundleInspect({
               target: note.root,
               maxBytes: 100,
             });
@@ -3661,11 +3670,9 @@ describe(
             expect(otherRaw.bytes.byteLength).toBe(3);
 
             // CLI config set & skill show --refresh
-            await cli(
-              ownerState,
-              ["config", "set", "swarm.listen", "loopback"],
-              { env: ownerEnv },
-            );
+            await cli(ownerState, ["config", "set", "swarm.cacheTtl", "120"], {
+              env: ownerEnv,
+            });
             await cli(ownerState, ["skill", "list", "--refresh"], {
               env: ownerEnv,
             });

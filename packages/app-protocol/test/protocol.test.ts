@@ -12,17 +12,23 @@ import {
   IPAB_CHANNEL_MAX_IN_FLIGHT,
   IPAB_CHANNEL_NAME_PATTERN,
   IPAB_CHANNEL_PRE_LISTENER_BUFFER,
+  IPAB_EMBED_CHANNEL_NAME,
+  IPAB_MCP_CHANNEL_NAME,
   IPAB_SHUTDOWN_CODE_PATTERN,
   IPAB_SHUTDOWN_REQUEST_ID_MAX_CHARS,
+  IPAB_STATIC_CHANNEL_NAME,
   isChannelCloseFrame,
   isChannelMessageFrame,
   isIpabAbiErrorCode,
   isReservedIpabChannel,
+  isRpcReplyFrame,
+  isRpcRequestFrame,
   isShutdownCancelFrame,
   isShutdownRequestFrame,
   isShutdownRequestReason,
   isShutdownResponseFrame,
   isValidChannelName,
+  parseAppCapabilityDeclaration,
   sanitizeShutdownCode,
   sanitizeShutdownReason,
   validateChannelPayload,
@@ -45,10 +51,13 @@ describe("application IPC protocol utilities", { tags: ["unit"] }, () => {
 
   it("validates channel names and reserved ipab.* prefix", () => {
     const valid = [
-      "ipab.mcp",
+      IPAB_MCP_CHANNEL_NAME,
+      IPAB_STATIC_CHANNEL_NAME,
+      IPAB_EMBED_CHANNEL_NAME,
       "ipab.test.echo",
       "ipab.sys.sessions",
       "acme.ext_1-beta",
+      "acme.ext_1-beta/v2",
       "a",
       `a${"b".repeat(63)}`,
     ];
@@ -62,6 +71,8 @@ describe("application IPC protocol utilities", { tags: ["unit"] }, () => {
       "1chan",
       "ipab mcp",
       "ipab/mcp",
+      "ipab.embed/v0",
+      "ipab.embed/v1/extra",
       ".leading",
       `a${"b".repeat(64)}`,
     ];
@@ -69,10 +80,106 @@ describe("application IPC protocol utilities", { tags: ["unit"] }, () => {
       expect(isValidChannelName(name)).toBe(false);
     }
 
-    expect(isReservedIpabChannel("ipab.mcp")).toBe(true);
+    expect(isReservedIpabChannel(IPAB_MCP_CHANNEL_NAME)).toBe(true);
+    expect(isReservedIpabChannel(IPAB_EMBED_CHANNEL_NAME)).toBe(true);
+    expect(isReservedIpabChannel(IPAB_STATIC_CHANNEL_NAME)).toBe(true);
     expect(isReservedIpabChannel("ipab.sys.daemon")).toBe(true);
     expect(isReservedIpabChannel("acme.channel")).toBe(false);
     expect(isReservedIpabChannel("ipab")).toBe(false);
+  });
+
+  it("validates RPC request and reply frames with kind discriminators", () => {
+    expect(
+      isRpcRequestFrame({
+        version: 1,
+        kind: "rpc.request",
+        id: 1,
+        operation: "handshake",
+        args: { clientAbiVersion: 1 },
+      }),
+    ).toBe(true);
+    expect(
+      isRpcRequestFrame({
+        version: 1,
+        id: 1,
+        operation: "handshake",
+        args: {},
+      }),
+    ).toBe(false);
+    expect(
+      isRpcRequestFrame({
+        version: 1,
+        kind: "rpc.request",
+        id: 0,
+        operation: "handshake",
+        args: {},
+      }),
+    ).toBe(false);
+    expect(
+      isRpcReplyFrame({
+        version: 1,
+        kind: "rpc.reply",
+        id: 1,
+        result: { ok: true },
+      }),
+    ).toBe(true);
+    expect(
+      isRpcReplyFrame({
+        version: 1,
+        kind: "rpc.reply",
+        id: 1,
+        error: "Unsupported",
+        errorCode: "ABI_UNSUPPORTED",
+      }),
+    ).toBe(true);
+    expect(
+      isRpcReplyFrame({
+        version: 1,
+        id: 1,
+        result: null,
+      }),
+    ).toBe(false);
+  });
+
+  it("parses App capability declarations semantically and preserves extensibility", () => {
+    expect(
+      parseAppCapabilityDeclaration({
+        version: 1,
+        capabilities: ["session.embed"],
+      }),
+    ).toEqual({
+      version: 1,
+      capabilities: ["session.embed"],
+    });
+    expect(
+      parseAppCapabilityDeclaration({
+        capabilities: ["session.embed", "acme.future_cap-1"],
+        version: 1,
+      }),
+    ).toEqual({
+      version: 1,
+      capabilities: ["session.embed", "acme.future_cap-1"],
+    });
+    expect(
+      parseAppCapabilityDeclaration({ version: 1, capabilities: [] }),
+    ).toEqual({
+      version: 1,
+      capabilities: [],
+    });
+    for (const bad of [
+      null,
+      [],
+      { version: 2, capabilities: ["session.embed"] },
+      { version: 1, capabilities: ["session.embed"], extra: true },
+      { version: 1 },
+      { capabilities: [] },
+      { version: 1, capabilities: "session.embed" },
+      { version: 1, capabilities: ["INVALID"] },
+      { version: 1, capabilities: ["session.embed", "session.embed"] },
+      { version: 1, capabilities: [123] },
+    ]) {
+      expect(() => parseAppCapabilityDeclaration(bad)).toThrow(IpabAbiError);
+    }
   });
 
   it("validates IpabAbiErrorCode values", () => {

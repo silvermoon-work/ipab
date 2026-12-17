@@ -9,14 +9,13 @@ import { CID } from "multiformats/cid";
 import * as raw from "multiformats/codecs/raw";
 import { sha256 } from "multiformats/hashes/sha2";
 import { afterEach, describe, expect, it } from "vitest";
+import { BundleCardPreviewCache } from "../src/daemon-preview-assets.js";
 import { State } from "../src/state.js";
+import { artifactType, jsonBundle } from "../src/swarm.js";
 import {
   inspectConsoleFsEntry,
-  listLegacyConsoleFs,
   listV7ConsoleFs,
-  searchLegacyConsoleFs,
   searchV7ConsoleFs,
-  statLegacyConsoleFs,
   statV7ConsoleFs,
 } from "../src/system-console-fs.js";
 import type { ConsoleFsSource } from "../src/system-console.js";
@@ -68,7 +67,10 @@ async function createEnv(): Promise<{
   return { dir, store, state };
 }
 
-async function createValidBundle(store: IpfsStore): Promise<CID> {
+async function createValidBundle(
+  store: IpfsStore,
+  title = "Sample Bundle",
+): Promise<CID> {
   const schema = await encodeSchema({
     contentType: "application/json",
   });
@@ -78,7 +80,7 @@ async function createValidBundle(store: IpfsStore): Promise<CID> {
   const manifestCid = await putRaw(
     store,
     [
-      'title: "Sample Bundle"',
+      `title: ${JSON.stringify(title)}`,
       'description: "Sample description"',
       "type: .bundle-type.yaml",
       "entry: data.json",
@@ -92,6 +94,135 @@ async function createValidBundle(store: IpfsStore): Promise<CID> {
 }
 
 describe("system-console-fs", { tags: ["unit"] }, () => {
+  it("shows current Artifact content across list, stat and search without changing identity", async () => {
+    const { store, state } = await createEnv();
+    try {
+      const oldContent = await createValidBundle(store, "Old report");
+      const previous = await jsonBundle(store, artifactType, {
+        value: oldContent.toString(),
+        timestamp: VERIFIED_AT,
+      });
+      const previewContext = { previewCache: new BundleCardPreviewCache() };
+      for (const title of ["Current report", "Updated report", "   "]) {
+        const content = await createValidBundle(
+          store,
+          title.trim() || "Untitled report",
+        );
+        if (!title.trim()) {
+          // Valid manifests require titles; exercise missing display metadata at the cache boundary.
+          const preview = await previewContext.previewCache.getOrRead(content, {
+            resolveCid: (cid) => store.block.get(cid.toString()),
+          });
+          previewContext.previewCache.set({ ...preview, title });
+        }
+        const artifact = await jsonBundle(store, artifactType, {
+          value: content.toString(),
+          previous,
+          timestamp: VERIFIED_AT,
+        });
+        const root = await putDir(store, {
+          report: { cid: CID.parse(artifact), size: 200 },
+        });
+        const params = {
+          store,
+          fsRootCid: root,
+          skipRootFiles: new Set<string>(),
+          source: SOURCE,
+          previewContext,
+        };
+        const list = await listV7ConsoleFs({
+          ...params,
+          path: "",
+          limit: 10,
+        });
+        const stat = await statV7ConsoleFs({ ...params, path: "report" });
+        const search = await searchV7ConsoleFs({
+          ...params,
+          state,
+          indexKey: "artifact-titles",
+          q: "report",
+          kind: "bundle",
+          limit: 10,
+          offset: 0,
+        });
+        for (const entry of [
+          list.entries[0],
+          stat.entry,
+          search.matches.find((match) => match.path === "report"),
+        ]) {
+          expect(entry).toMatchObject({
+            name: "report",
+            path: "report",
+            cid: artifact,
+            contentLink: `ipfs://${artifact}`,
+            title: title.trim() || "report",
+            description: "Sample description",
+            available: true,
+            cardPreview: { title: title.trim() || "report" },
+          });
+        }
+      }
+    } finally {
+      state.close();
+      await store.close();
+    }
+  });
+
+  it("marks unreadable current Artifact content unavailable instead of using previous metadata", async () => {
+    const { store, state } = await createEnv();
+    try {
+      const previous = await jsonBundle(store, artifactType, {
+        value: (await createValidBundle(store, "Old report")).toString(),
+        timestamp: VERIFIED_AT,
+      });
+      const missing = CID.createV1(
+        dagPb.code,
+        await sha256.digest(new TextEncoder().encode("unavailable content")),
+      );
+      const artifact = await jsonBundle(store, artifactType, {
+        value: missing.toString(),
+        previous,
+        timestamp: VERIFIED_AT,
+      });
+      const root = await putDir(store, {
+        report: { cid: CID.parse(artifact), size: 200 },
+      });
+      const params = {
+        store,
+        fsRootCid: root,
+        skipRootFiles: new Set<string>(),
+        source: SOURCE,
+      };
+      const list = await listV7ConsoleFs({ ...params, path: "", limit: 10 });
+      const stat = await statV7ConsoleFs({ ...params, path: "report" });
+      const search = await searchV7ConsoleFs({
+        ...params,
+        state,
+        indexKey: "unavailable-artifact",
+        q: "report",
+        kind: "bundle",
+        limit: 10,
+        offset: 0,
+      });
+      for (const entry of [
+        list.entries[0],
+        stat.entry,
+        search.matches.find((match) => match.path === "report"),
+      ]) {
+        expect(entry).toMatchObject({
+          cid: artifact,
+          available: false,
+          title: null,
+          cardPreview: null,
+        });
+        expect(entry?.unavailableReason).toBeTruthy();
+      }
+    } finally {
+      state.close();
+      await store.close();
+    }
+  });
+
   it("inspects missing blocks, plain files, directories, valid bundles, and broken bundles", async () => {
     const { store, state } = await createEnv();
     try {
@@ -423,177 +554,6 @@ describe("system-console-fs", { tags: ["unit"] }, () => {
           offset: 0,
         }),
       ).rejects.toMatchObject({ code: "CONSOLE_UNAVAILABLE" });
-    } finally {
-      state.close();
-      await store.close();
-    }
-  });
-
-  it("lists, stats, and searches legacy flat-name namespaces including virtual dirs and pagination", async () => {
-    const { store, state } = await createEnv();
-    try {
-      const fileA = await putRaw(store, "one");
-      const fileB = await putRaw(store, "two");
-      const bundleCid = await createValidBundle(store);
-      const names: Record<string, CID> = {
-        "notes/a.txt": fileA,
-        "notes/sub/b.txt": fileB,
-        "apps/sample": bundleCid,
-        "readme.md": fileA,
-      };
-
-      const rootList = await listLegacyConsoleFs({
-        store,
-        rootCid: "bafy-legacy-root",
-        names,
-        path: "",
-        limit: 2,
-        source: SOURCE,
-      });
-      expect(rootList.total).toBe(3);
-      expect(rootList.truncated).toBe(true);
-      expect(rootList.entries.map((entry) => entry.name)).toEqual([
-        "apps",
-        "notes",
-      ]);
-
-      const rootListPage2 = await listLegacyConsoleFs({
-        store,
-        rootCid: "bafy-legacy-root",
-        names,
-        path: "",
-        limit: 2,
-        cursor: rootList.nextCursor!,
-        source: SOURCE,
-      });
-      expect(rootListPage2.truncated).toBe(false);
-      expect(rootListPage2.entries.map((entry) => entry.name)).toEqual([
-        "readme.md",
-      ]);
-
-      const notesList = await listLegacyConsoleFs({
-        store,
-        rootCid: "bafy-legacy-root",
-        names,
-        path: "notes",
-        limit: 10,
-        source: SOURCE,
-      });
-      expect(notesList.cid).toBeNull();
-      expect(notesList.parentPath).toBe("");
-      expect(notesList.entries.map((entry) => entry.name)).toEqual([
-        "sub",
-        "a.txt",
-      ]);
-
-      await expect(
-        listLegacyConsoleFs({
-          store,
-          rootCid: "bafy-legacy-root",
-          names,
-          path: "readme.md",
-          limit: 10,
-          source: SOURCE,
-        }),
-      ).rejects.toMatchObject({ code: "CONSOLE_INVALID_ARGUMENT" });
-
-      await expect(
-        listLegacyConsoleFs({
-          store,
-          rootCid: "bafy-legacy-root",
-          names,
-          path: "does/not/exist",
-          limit: 10,
-          source: SOURCE,
-        }),
-      ).rejects.toMatchObject({ code: "PATH_NOT_FOUND" });
-
-      const rootStat = await statLegacyConsoleFs({
-        store,
-        rootCid: "bafy-legacy-root",
-        names,
-        path: "",
-        source: SOURCE,
-      });
-      expect(rootStat.entry).toMatchObject({
-        kind: "dir",
-        cid: "bafy-legacy-root",
-        entryCount: 4,
-      });
-
-      const emptyRootStat = await statLegacyConsoleFs({
-        store,
-        rootCid: "",
-        names,
-        path: "",
-        source: SOURCE,
-      });
-      expect(emptyRootStat.entry.contentLink).toBeNull();
-
-      const leafStat = await statLegacyConsoleFs({
-        store,
-        rootCid: "bafy-legacy-root",
-        names,
-        path: "apps/sample",
-        source: SOURCE,
-      });
-      expect(leafStat.entry).toMatchObject({
-        name: "sample",
-        kind: "bundle",
-        title: "Sample Bundle",
-      });
-
-      const virtualDirStat = await statLegacyConsoleFs({
-        store,
-        rootCid: "bafy-legacy-root",
-        names,
-        path: "notes",
-        source: SOURCE,
-      });
-      expect(virtualDirStat.entry).toMatchObject({
-        name: "notes",
-        kind: "dir",
-        cid: null,
-        entryCount: 2,
-      });
-
-      await expect(
-        statLegacyConsoleFs({
-          store,
-          rootCid: "bafy-legacy-root",
-          names,
-          path: "unknown",
-          source: SOURCE,
-        }),
-      ).rejects.toMatchObject({ code: "PATH_NOT_FOUND" });
-
-      const searchAll = await searchLegacyConsoleFs({
-        store,
-        names,
-        verifiedAt: VERIFIED_AT,
-        q: "txt",
-        kind: "all",
-        limit: 1,
-        offset: 0,
-      });
-      expect(searchAll.total).toBe(2);
-      expect(searchAll.hasMore).toBe(true);
-      expect(searchAll.nextOffset).toBe(1);
-
-      const searchBundles = await searchLegacyConsoleFs({
-        store,
-        names,
-        verifiedAt: VERIFIED_AT,
-        q: "a",
-        kind: "bundle",
-        limit: 10,
-        offset: 0,
-      });
-      expect(searchBundles.matches.map((match) => match.path)).toEqual([
-        "apps/sample",
-      ]);
-      expect(searchBundles.hasMore).toBe(false);
-      expect(searchBundles.nextOffset).toBeNull();
     } finally {
       state.close();
       await store.close();

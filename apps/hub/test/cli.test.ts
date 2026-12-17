@@ -2,7 +2,7 @@ import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { generateKeyPair } from "@ipab/bundle/pointer/crypto";
+import { generateKeyPair } from "@ipab/hub-protocol/crypto";
 import { signHubHttpRequest, type Identity } from "@ipab/hub-protocol";
 import { runHubCli } from "../src/cli.js";
 
@@ -413,6 +413,120 @@ describe(
       expect(ready.swarmId).toBe(initJson.swarmId);
       expect(ready.url).toMatch(/^http:\/\/127\.0\.0\.1:\d+$/);
       ac.abort();
+      expect(await servePromise).toBe(0);
+    });
+
+    it("supports --public-host, --join-code-file, --trust-cloudflare, and rejects invalid/conflicting flags (ARCH-039, ARCH-043)", async () => {
+      const homeDir = await makeTempDir();
+      const hubDir = join(homeDir, "arch043-hub");
+      const joinCodeFile = join(homeDir, "join-code.txt");
+      const emptyCodeFile = join(homeDir, "empty-code.txt");
+      await writeFile(joinCodeFile, "file-secret-123\n", "utf8");
+      await writeFile(emptyCodeFile, "   \n", "utf8");
+
+      const initOut = captureIO();
+      expect(
+        await runHubCli(["init", "--dir", hubDir, "--json"], {
+          io: initOut.io,
+          env: { HOME: homeDir },
+        }),
+      ).toBe(0);
+      const initJson = JSON.parse(initOut.stdout.join("\n")) as {
+        owner: string;
+        swarmId: string;
+      };
+
+      // Invalid --public-host and conflicting join-code flags -> exit code 2
+      for (const badArgv of [
+        ["serve", "--dir", hubDir, "--public-host", "https://bad.example.com"],
+        ["serve", "--dir", hubDir, "--public-host", "bad/path"],
+        [
+          "serve",
+          "--dir",
+          hubDir,
+          "--join-code",
+          "a",
+          "--join-code-file",
+          joinCodeFile,
+        ],
+        ["serve", "--dir", hubDir, "--join-code-file", emptyCodeFile],
+        [
+          "serve",
+          "--dir",
+          hubDir,
+          "--join-code-file",
+          joinCodeFile,
+          "--no-join-requests",
+        ],
+      ]) {
+        const c = captureIO();
+        expect(
+          await runHubCli(badArgv, { io: c.io, env: { HOME: homeDir } }),
+          badArgv.join(" "),
+        ).toBe(2);
+      }
+
+      // Serve with --public-host + --join-code-file + --trust-cloudflare
+      const ac = new AbortController();
+      let resolveReady!: (payload: { url: string }) => void;
+      const readyPromise = new Promise<{ url: string }>((res) => {
+        resolveReady = res;
+      });
+      const servePromise = runHubCli(
+        [
+          "serve",
+          "--dir",
+          hubDir,
+          "--listen",
+          "127.0.0.1:0",
+          "--public-host",
+          "hub.example.com",
+          "--join-code-file",
+          joinCodeFile,
+          "--trust-cloudflare",
+          "--json",
+        ],
+        {
+          io: {
+            out: (text) => {
+              resolveReady(JSON.parse(text) as { url: string });
+            },
+            err: () => {},
+          },
+          env: { HOME: homeDir },
+          signal: ac.signal,
+        },
+      );
+      const ready = await readyPromise;
+      try {
+        const pair = await generateKeyPair();
+        const applicant: Identity = {
+          publicKey: pair.publicRaw,
+          privateKey: pair.privatePkcs8,
+        };
+        const okBody = new TextEncoder().encode(
+          JSON.stringify({ name: "Alice", joinCode: "file-secret-123" }),
+        );
+        const okAuth = await signHubHttpRequest({
+          method: "POST",
+          pathAndQuery: "/v1/membership/requests/create",
+          owner: initJson.owner,
+          host: "hub.example.com",
+          bodyBytes: okBody,
+          identity: applicant,
+        });
+        const resp = await fetch(`${ready.url}/v1/membership/requests/create`, {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            authorization: okAuth,
+          },
+          body: okBody,
+        });
+        expect(resp.status).toBe(202);
+      } finally {
+        ac.abort();
+      }
       expect(await servePromise).toBe(0);
     });
   },

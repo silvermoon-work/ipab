@@ -99,7 +99,7 @@ must reject `null`, validate their own domain `viewId`, and render from that
 supplied model rather than re-reading mutable state. Delayed results still
 identify the captured revision, not the latest UI state. Cancellation rejects
 the result without advancing revision. See the
-[query context contract](../packages/open-sdk/README.md#authoritative-query-snapshot-context)
+[query context contract](https://github.com/silvermoon-work/ipab-sdk/blob/main/packages/open-sdk/README.md#authoritative-query-snapshot-context)
 for concurrency, compatibility and consumption details.
 
 ### Native multimodal input/output
@@ -140,7 +140,7 @@ versions instead of guessing from business `sessionId`, `model`, `result` or
 not promoted into text or model context.
 
 See the
-[SDK examples and executable local protocol fixture](../packages/open-sdk/README.md#native-tool-results-and-image-arguments).
+[SDK examples and executable local protocol fixture](https://github.com/silvermoon-work/ipab-sdk/blob/main/packages/open-sdk/README.md#native-tool-results-and-image-arguments).
 Actual Host attachment mapping, image rendering and model vision require
 separate manual verification on a capable Host/model. Protocol tests do not
 establish visual understanding or the user's final Deployment consensus.
@@ -344,36 +344,39 @@ startup failures, unexpected channel disconnects, and exceptional exits always
 abort via `cancelOpenSession()` and never submit an `outputCid`.
 
 When opened from the CLI (`ipab open <target>`, `ipab exec <app>`,
-`ipab exec builtin://swarm-explorer`, `ipab exec builtin://console`), both
-`ipab open` and `ipab exec` delegate to the IPAB Daemon and **return immediately
-(exit code 0)** once the managed Session is ready (printing `sessionId`,
-`webUrl`, `reused`, etc. and opening the browser unless `--no-browser`). New
-managed Sessions directly reuse their Run UUID (`sessionId === runId`, with no
-separate `sN` numbering); legacy `sN` IDs from migrated state remain resolvable
-for backwards compatibility only, and `GET /ui/sessions/:legacyId` returns a
-`302` redirect to `/ui/sessions/<canonicalUuid>` after token validation. Pass
-`--wait` to block until the managed Session closes and return its exit status
-and `outputCid` (Ctrl+C during `--wait` only detaches the CLI without
-terminating the shared Session). The Daemon serves a local loopback **Standalone
-MCP App Host** (pseudo Agent Host) on `127.0.0.1` protected by Host/Origin
-checks and a per-session `uiToken` (stripped from the URL via
-`history.replaceState` after establishing a scoped `HttpOnly; SameSite=Strict`
-cookie). The Browser Host top bar provides a unified **Close Session** button:
-when `dirty === false` it closes immediately; when `dirty === true` it prompts
-for **Save & Close**, **Discard & Close**, or **Cancel**. The App's `ui://` View
-runs inside a sandboxed `<iframe sandbox="allow-scripts" srcdoc="...">`
-communicating over postMessage, same-origin `/ui/sessions/<sessionId>/rpc`, and
-same-origin SSE `/ui/sessions/<sessionId>/events`, which connect directly to the
-Session's `ipab.mcp` channel and `SessionRegistry` event stream. The Daemon HTTP
-API also exposes `GET /v1/sessions/:id/note`, `PUT /v1/sessions/:id/note`
-(requiring `expectedNoteVersion`, returning `409 NOTE_VERSION_CONFLICT` on
-concurrent edit mismatch), and `GET /v1/sessions/:id/note/history` to maintain
-SQLite-persisted (`state.sqlite`) free-text handoff notes across the full
-Session/Run lifecycle—including ended historical records—without affecting
-runtime state, idle reclamation, reuse matching, or close/unsaved-data guards.
-No remote identity/authentication system is implied; local clients share the
-user's trust boundary. IPAB Node Apps are **not a sandbox**: only run trusted
-Apps.
+`ipab exec builtin://console`), both `ipab open` and `ipab exec` delegate to the
+IPAB Daemon and **return immediately (exit code 0)** once the managed Session is
+ready (printing `sessionId`, `webUrl`, `reused`, etc. and opening the browser
+unless `--no-browser`). New managed Sessions directly reuse their Run UUID
+(`sessionId === runId`, with no separate `sN` numbering); legacy `sN` IDs from
+migrated state remain resolvable for backwards compatibility only, and
+`GET /ui/sessions/:legacyId` returns a `302` redirect to
+`/ui/sessions/<canonicalUuid>` after token validation. Pass `--wait` to block
+until the managed Session closes and return its exit status and `outputCid`
+(Ctrl+C during `--wait` only detaches the CLI without terminating the shared
+Session). The Daemon serves a local loopback **Standalone MCP App Host** (pseudo
+Agent Host) on `127.0.0.1` protected by Host/Origin checks and a per-session
+`uiToken` (stripped from the URL via `history.replaceState` after establishing a
+scoped `HttpOnly; SameSite=Strict` cookie). The Browser Host top bar provides a
+unified **Close Session** button: when `dirty === false` it closes immediately;
+when `dirty === true` it prompts for **Save & Close**, **Discard & Close**, or
+**Cancel**. The App's `ui://` View runs inside a sandboxed
+`<iframe sandbox="allow-scripts" srcdoc="...">` (without `allow-modals`,
+matching standard MCP Apps hosts: native browser modal APIs such as
+`window.alert()`, `window.confirm()`, and `window.prompt()` are silently blocked
+/ return `false` by the HTML sandbox spec, so `ui://` Views must render inline
+DOM confirmation flows instead of calling native modals) communicating over
+postMessage, same-origin `/ui/sessions/<sessionId>/rpc`, and same-origin SSE
+`/ui/sessions/<sessionId>/events`, which connect directly to the Session's
+`ipab.mcp` channel and `SessionRegistry` event stream. The Daemon HTTP API also
+exposes `GET /v1/sessions/:id/note`, `PUT /v1/sessions/:id/note` (requiring
+`expectedNoteVersion`, returning `409 NOTE_VERSION_CONFLICT` on concurrent edit
+mismatch), and `GET /v1/sessions/:id/note/history` to maintain SQLite-persisted
+(`state.sqlite`) free-text handoff notes across the full Session/Run
+lifecycle—including ended historical records—without affecting runtime state,
+idle reclamation, reuse matching, or close/unsaved-data guards. No remote
+identity/authentication system is implied; local clients share the user's trust
+boundary. IPAB Node Apps are **not a sandbox**: only run trusted Apps.
 
 ## MCP Apps and `ipab mcp` stdio bridge
 
@@ -461,31 +464,23 @@ surface human-readable summaries.
 
 ## Embedding child Sessions
 
-An ordinary container needs **both** a request in its immutable App Bundle and
-approval from the host. Add `capabilities: [session.embed]` at the top level of
-`ipab.yaml` alongside `entry` and `resources`, then run the project's App build
-(see the [build reference](reference.md)). This is the only public request. It
-does not change the App type, register a binding or grant access to a Swarm.
-Neither an input Bundle, UI metadata nor a parent grant can make the request on
-the App's behalf.
+Ordinary Open Apps have scoped child-Session embedding (`scoped-app`) enabled by
+default during an active run. Authors do **not** declare top-level
+`capabilities` in `ipab.yaml` (the top-level `capabilities` field is no longer
+supported), and hosts do **not** configure an allowlist or restart the Daemon
+when an App is upgraded to a new CID.
 
-Review the built App before listing its final CID, not its name, input CID,
-asset CID or type CID. In PowerShell, from the project directory:
+Runtime safety boundaries remain strictly enforced for ordinary Apps:
 
-```powershell
-$app = ipab bundle inspect .\dist\app.car --json | ConvertFrom-Json
-if (-not $app.cid) { throw "Missing App CID" }
-$env:IPAB_SESSION_EMBED_ALLOWLIST = $app.cid
-ipab daemon restart
-```
-
-Use a comma-separated list of canonical CIDv1 strings for multiple Apps.
-Surrounding whitespace is ignored. An unset or blank list disables ordinary
-embedding. An empty entry, alias, wildcard or noncanonical CID disables the
-**whole** list with a warning. The Daemon snapshots this policy at startup;
-restart after changes and review each new App CID after upgrades. The list is
-host configuration, not an App argument. This API gate is not a Node process
-sandbox.
+- Only `kind: "target"` is allowed (attaching by arbitrary `sessionId` via
+  `kind: "session"` is reserved for `builtin://console` and rejected with
+  `EMBED_FORBIDDEN`).
+- Targets must be a readable immutable CID or an `ipab://` URI inside the
+  parent's authorized Swarm; local file paths, arbitrary URLs, Console Apps,
+  direct self-embedding, and multi-hop cycles are rejected.
+- Concurrency quotas, sandboxed iframes, run-scoped `viewGrant` tokens, and
+  cascade teardown when the parent run ends are always enforced.
+- Ordinary Apps never receive `builtin://console` privileges (`console.*`).
 
 ### Open, mount and detach
 
@@ -508,8 +503,8 @@ sandbox.
    Use a readable immutable CID or an `ipab://` URI in the parent's authorized
    Swarm. Omit `appCid` for type binding, or specify a readable compatible App
    CID. No local filenames, arbitrary URLs, Console Apps or attachment by
-   Session ID. `newSession: true` skips reuse. Each intermediate container needs
-   its own approval; cycles and direct self-embedding are rejected.
+   Session ID. `newSession: true` skips reuse. Cycles and direct self-embedding
+   are rejected.
 
 2. Expose only attachment-scoped operations through this container's own
    App-visible MCP tools. Pass the `open` result to
@@ -545,8 +540,9 @@ already committed CAS was not rolled back.
 
 Distinguish an outer channel failure from the inner JSON-RPC tool response.
 `CHANNEL_UNSUPPORTED` or `CHANNEL_NOT_FOUND` can indicate an old host or
-disabled transport. For `CHANNEL_FORBIDDEN`, check the declaration, final App
-CID and restarted Daemon policy. **Do not retry via Console.** `EMBED_FORBIDDEN`
+disabled transport. For `CHANNEL_FORBIDDEN`, verify the channel is opened from
+an active ordinary run (the built-in Console uses its own privileged port
+instead of `ipab.embed/v1`). **Do not retry via Console.** `EMBED_FORBIDDEN`
 means scope or ownership was denied; `EMBED_REVOKED` means the attachment or
 embedding scope was revoked and is no longer usable; `EMBED_INIT_TIMEOUT` means
 `open` exceeded its initialization budget (cold target spawns inherit the host's
@@ -554,8 +550,12 @@ child startup budget plus `initHandshakeTimeoutMs`, while attaching an existing
 session uses `initHandshakeTimeoutMs`) without revoking the parent embedding
 scope—check child startup health before retrying. Check type bindings for
 `EMBED_NO_APP_BOUND`, the selected view for `EMBED_NO_UI`, and release unneeded
-attachments for `EMBED_QUOTA_EXCEEDED`. New hosts do not impose a depth limit;
-old configuration and errors are compatibility data only.
+attachments for `EMBED_QUOTA_EXCEEDED` (or adjust the per-parent concurrent
+embed limit via `embed.maxPerParent` / `IPAB_EMBED_MAX_PER_PARENT`, using `0` or
+`unlimited` to disable the limit without restarting the Daemon; this resource
+limit is independent of the `IPAB_SESSION_EMBED_ALLOWLIST` capability
+authorization gate). New hosts do not impose a depth limit; old configuration
+and errors are compatibility data only.
 
 These names are **internal host grants for the built-in Console**, not an author
 permission menu. Legacy spellings and mixed invalid arrays are rejected. There
@@ -572,15 +572,15 @@ generation; ordinary Apps never receive its privileged port.
 
 ## Example and verification
 
-[Open Note](../bundles/open-note/README.md) is a runnable single-track
-two-format Editor built with `defineEditor`, `runEditor`, and `bootEditorView`.
-Its build produces App, source and both Note Content CARs, without importing,
-registering or publishing. SDK unit tests cover exact dispatch, duplicate
-rejection, isolated Sessions, transaction ordering, unified `save` &
-`confirmedCid`, graceful `close`, passive suspend & local draft recovery,
-read-only codecs, and channel drain. Real App Bundle tests exercise shared
-queries/operators, `save`, `close`, and cleanup; these are `release-e2e`, not
-disguised as daily unit tests.
+[Open Note](https://github.com/silvermoon-work/ipab-apps/tree/main/bundles/open-note)
+is a runnable single-track two-format Editor built with `defineEditor`,
+`runEditor`, and `bootEditorView`. Its build produces App, source and both Note
+Content CARs, without importing, registering or publishing. SDK unit tests cover
+exact dispatch, duplicate rejection, isolated Sessions, transaction ordering,
+unified `save` & `confirmedCid`, graceful `close`, passive suspend & local draft
+recovery, read-only codecs, and channel drain. Real App Bundle tests exercise
+shared queries/operators, `save`, `close`, and cleanup; these are `release-e2e`,
+not disguised as daily unit tests.
 
 ```sh
 pnpm exec turbo run build typecheck test --filter=@ipab/open-sdk --filter=@ipab/open-note

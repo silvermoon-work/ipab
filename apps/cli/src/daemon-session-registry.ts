@@ -22,6 +22,11 @@ import {
   type ShutdownRequestFrame,
   type ShutdownResponseFrame,
 } from "@ipab/app-protocol/protocol";
+import {
+  clampShutdownGraceMs,
+  classifyLegacyUnhandledShutdown,
+  raceWithTimeout,
+} from "./shutdown-negotiation.js";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
@@ -2341,6 +2346,7 @@ export class SessionRegistry implements EmbedRegistryHost {
   private readonly sessionDisposedListeners = new Set<
     (sessionId: string) => void
   >();
+  private readonly pendingEmbedCleanups = new Set<Promise<void>>();
   private readonly maxInlineAssetViewBytes: number;
   private readonly maxInlineAssetTotalBytes: number;
   private shuttingDown = false;
@@ -2349,6 +2355,23 @@ export class SessionRegistry implements EmbedRegistryHost {
 
   isShuttingDown(): boolean {
     return this.shuttingDown;
+  }
+
+  private trackEmbedCleanup(task: Promise<void>): Promise<void> {
+    const tracked = task
+      .catch(() => {})
+      .finally(() => {
+        this.pendingEmbedCleanups.delete(tracked);
+      });
+    this.pendingEmbedCleanups.add(tracked);
+    return tracked;
+  }
+
+  async drainPendingEmbedCleanups(): Promise<void> {
+    while (this.pendingEmbedCleanups.size > 0) {
+      await Promise.allSettled([...this.pendingEmbedCleanups]);
+    }
+    await this.embedManager.drainPendingCleanups();
   }
 
   private readonly sessions = new Map<string, InternalSession>();
@@ -2840,16 +2863,18 @@ export class SessionRegistry implements EmbedRegistryHost {
       if (session.embeddedViewports.size > 0) {
         this.embedManager.revokeAllForChild(session.sessionId, status);
       }
-      void this.embedManager
-        .detachAllForParent(session.sessionId, {
-          graceMs: 0,
-          dirtyPolicy: "negotiate-close",
-        })
-        .catch((cause: unknown) => {
-          this.onDiagnostic(
-            `[session][${session.sessionId}] Cascade embed cleanup failed: ${formatError(cause)}`,
-          );
-        });
+      void this.trackEmbedCleanup(
+        this.embedManager
+          .detachAllForParent(session.sessionId, {
+            graceMs: 0,
+            dirtyPolicy: "negotiate-close",
+          })
+          .catch((cause: unknown) => {
+            this.onDiagnostic(
+              `[session][${session.sessionId}] Cascade embed cleanup failed: ${formatError(cause)}`,
+            );
+          }),
+      );
     }
   }
 
@@ -3580,19 +3605,47 @@ export class SessionRegistry implements EmbedRegistryHost {
     }
   }
 
+  renewViewGrantsForEmbed(
+    sessionId: string,
+    embedId: string,
+    expiresAtMs: number,
+  ): void {
+    for (const g of this.viewGrants.values()) {
+      if (
+        g.sessionId === sessionId &&
+        g.embedId === embedId &&
+        expiresAtMs > g.expires
+      ) {
+        g.expires = expiresAtMs;
+      }
+    }
+  }
+
+  sweepExpiredViewGrants(nowMs = Date.now()): number {
+    let removed = 0;
+    for (const [key, g] of this.viewGrants) {
+      if (g.expires <= nowMs) {
+        this.viewGrants.delete(key);
+        removed += 1;
+      }
+    }
+    return removed;
+  }
+
   resolveViewGrant(key: string, path: string): VerifiedViewGrant | null {
     const g = this.viewGrants.get(key);
     if (!g || g.path !== path) return null;
+    const nowMs = Date.now();
     const s = this.sessions.get(g.sessionId);
     const att = g.embedId ? s?.embeddedViewports.get(g.embedId) : undefined;
     if (
       !s ||
       s.runId !== g.runId ||
-      g.expires <= Date.now() ||
+      g.expires <= nowMs ||
       (g.embedId &&
         (att?.viewUri !== g.viewUri ||
           att.surfaceToken.kind !== "scoped-token" ||
-          att.surfaceToken.expiresAtMs <= Date.now())) ||
+          att.surfaceToken.expiresAtMs <= nowMs)) ||
       !s.views.some((view) => view.uri === g.viewUri) ||
       this.assetEntryPath(g.sessionId, g.viewUri) !== path
     ) {
@@ -3615,6 +3668,13 @@ export class SessionRegistry implements EmbedRegistryHost {
       this.viewGrants.delete(key);
       return null;
     }
+    // Slide viewGrant TTL on valid access in lockstep with embedToken's sliding window.
+    const slidingExpires = nowMs + this.embedManager.limits.surfaceTokenTtlMs;
+    const embedExpires =
+      att?.surfaceToken.kind === "scoped-token"
+        ? att.surfaceToken.expiresAtMs
+        : 0;
+    g.expires = Math.max(g.expires, slidingExpires, embedExpires);
     return {
       allowEmbedFrames,
       ...(staticGrant?.assetsPrefix !== undefined
@@ -3783,8 +3843,18 @@ export class SessionRegistry implements EmbedRegistryHost {
       return null;
     const staticSessionToken = staticGrant?.sessionToken;
     const staticModesKey = staticGrant?.modesKey ?? "";
+    const nowMs = Date.now();
+    const att = embedId ? s.embeddedViewports.get(embedId) : undefined;
+    const embedExpires =
+      att?.surfaceToken.kind === "scoped-token"
+        ? att.surfaceToken.expiresAtMs
+        : 0;
+    const nextExpires = Math.max(
+      nowMs + this.embedManager.limits.surfaceTokenTtlMs,
+      embedExpires,
+    );
     for (const [key, g] of this.viewGrants) {
-      if (g.expires <= Date.now()) this.viewGrants.delete(key);
+      if (g.expires <= nowMs) this.viewGrants.delete(key);
       else if (
         g.sessionId === s.sessionId &&
         g.viewUri === uri &&
@@ -3792,8 +3862,10 @@ export class SessionRegistry implements EmbedRegistryHost {
         g.path === path &&
         (g.staticSessionToken ?? undefined) === staticSessionToken &&
         (g.staticModesKey ?? "") === staticModesKey
-      )
+      ) {
+        g.expires = Math.max(g.expires, nextExpires);
         return `${path}?viewGrant=${key}`;
+      }
     }
     const key = randomBytes(24).toString("base64url");
     this.viewGrants.set(key, {
@@ -3804,7 +3876,7 @@ export class SessionRegistry implements EmbedRegistryHost {
       ...(embedId ? { embedId } : {}),
       ...(staticSessionToken !== undefined ? { staticSessionToken } : {}),
       ...(staticModesKey.length > 0 ? { staticModesKey } : {}),
-      expires: Date.now() + this.embedManager.limits.surfaceTokenTtlMs,
+      expires: nextExpires,
     });
     return `${path}?viewGrant=${key}`;
   }
@@ -5679,6 +5751,7 @@ export class SessionRegistry implements EmbedRegistryHost {
     const waiters = session.cliCloseWaiters.splice(0);
     for (const wake of waiters) wake();
 
+    await this.drainPendingEmbedCleanups();
     await this.persist();
     this.emitSessionState(session);
     return this.toSummary(session);
@@ -6433,10 +6506,7 @@ export class SessionRegistry implements EmbedRegistryHost {
         Math.trunc(options.exitGraceMs ?? this.graceMs),
       ),
     );
-    const frameGraceMs = Math.min(
-      IPAB_SHUTDOWN_GRACE_MAX_MS,
-      Math.max(IPAB_SHUTDOWN_GRACE_MIN_MS, negotiationTimeoutMs),
-    );
+    const frameGraceMs = clampShutdownGraceMs(negotiationTimeoutMs);
 
     // Startup guard: wait for launchDaemonSession startupPromise (including downstream + asset setup)
     // before negotiating so booting apps are never raced or misclassified.
@@ -6461,23 +6531,13 @@ export class SessionRegistry implements EmbedRegistryHost {
           },
         };
       }
-      let startTimer: NodeJS.Timeout | undefined;
-      const startWait = await Promise.race([
-        startup.then(() => ({ kind: "settled" as const })),
-        new Promise<{ kind: "timeout" }>((resolve) => {
-          startTimer = setTimeout(() => {
-            resolve({ kind: "timeout" });
-          }, negotiationTimeoutMs);
-          startTimer.unref();
-        }),
-      ]);
-      if (startTimer) clearTimeout(startTimer);
+      const startWait = await raceWithTimeout(startup, negotiationTimeoutMs);
 
       const statusAfterStartup: SessionStatus = (
         session as { status: SessionStatus }
       ).status;
       if (
-        startWait.kind === "timeout" ||
+        startWait.timedOut ||
         statusAfterStartup === "starting" ||
         !this.sessions.has(session.sessionId)
       ) {
@@ -6935,9 +6995,12 @@ export class SessionRegistry implements EmbedRegistryHost {
 
             if (decision === "unhandled") {
               usedLegacyFallback = true;
-              const openSessionActivated = Boolean(app.hasActivatedOpenSession);
-              // Category A1: Legacy Open session with activated open-session — NEVER close ipab.mcp!
-              if (openSessionActivated) {
+              const channelEndpoint = session.channelEndpoint;
+              const legacy = classifyLegacyUnhandledShutdown({
+                openSessionActivated: Boolean(app.hasActivatedOpenSession),
+                hasMcpChannel: Boolean(channelEndpoint),
+              });
+              if (legacy.action === "reject") {
                 await restoreRunningStatus();
                 return {
                   sessionId: session.sessionId,
@@ -6947,9 +7010,8 @@ export class SessionRegistry implements EmbedRegistryHost {
                   negotiation: {
                     outcome: "rejected",
                     decision: "unhandled",
-                    appReason:
-                      "该存量 Open 应用未注册协商退出处理器，直接断开通道可能导致未保存编辑丢失；请回到应用内手动关闭，或显式执行「强制终止」。",
-                    appCode: "LEGACY_APP_NO_SHUTDOWN_HANDLER",
+                    appReason: legacy.reason,
+                    appCode: legacy.code,
                     timeoutPhase: null,
                     usedLegacyFallback: true,
                     exitCode: null,
@@ -6957,18 +7019,16 @@ export class SessionRegistry implements EmbedRegistryHost {
                   },
                 };
               }
-              // Category A2: Stateless/ordinary legacy MCP App with ipab.mcp channel.
-              const channelEndpoint = session.channelEndpoint;
-              if (channelEndpoint) {
+              if (legacy.action === "close_channel") {
                 await teardownEmbedsAndDownstream();
                 session.channelEndpoint = undefined;
                 if (typeof app.fallbackCloseChannel === "function") {
                   await app
-                    .fallbackCloseChannel("graceful_shutdown_fallback")
+                    .fallbackCloseChannel(legacy.closeReason)
                     .catch(() => {});
-                } else {
+                } else if (channelEndpoint) {
                   await channelEndpoint
-                    .close("graceful_shutdown_fallback")
+                    .close(legacy.closeReason)
                     .catch(() => {});
                 }
               } else {
@@ -6983,9 +7043,8 @@ export class SessionRegistry implements EmbedRegistryHost {
                   negotiation: {
                     outcome: "timed_out",
                     decision: "unhandled",
-                    appReason:
-                      "该存量应用未注册协商退出处理器且无安全关闭通道，进程仍在运行；请手动结束或显式执行「强制终止」。",
-                    appCode: "LEGACY_APP_NO_SHUTDOWN_HANDLER",
+                    appReason: legacy.reason,
+                    appCode: legacy.daemonCode,
                     timeoutPhase: "negotiation_response",
                     usedLegacyFallback: true,
                     exitCode: null,
@@ -7761,6 +7820,7 @@ export class SessionRegistry implements EmbedRegistryHost {
     );
     session.saved = false;
     session.outputCid = null;
+    await this.drainPendingEmbedCleanups();
     await this.persist();
     this.emitSessionState(session);
 
@@ -7801,6 +7861,7 @@ export class SessionRegistry implements EmbedRegistryHost {
     const runId = session.runId;
     this.clearIdleTimer(session);
     this.releaseSessionScope(session);
+    await this.drainPendingEmbedCleanups();
     this.sessions.delete(canonicalId);
     await this.persist();
     return { removed: true, runId };
@@ -8005,6 +8066,9 @@ export class SessionRegistry implements EmbedRegistryHost {
         }
       }
       await Promise.allSettled(cleanupTasks);
+      this.embedManager.stop();
+      await this.drainPendingEmbedCleanups();
+      this.sweepExpiredViewGrants();
       this.shutdownCompleted = true;
       await this.persist();
       return {
@@ -8087,10 +8151,12 @@ export class SessionRegistry implements EmbedRegistryHost {
     });
   }
 
-  endEmbedScope(sessionId: string): void {
+  endEmbedScope(sessionId: string): Promise<void> {
     this.revokeViewGrants(sessionId);
     this.embedManager.revokeAllForChild(sessionId, "run ended");
-    void this.embedManager.detachAllForParent(sessionId);
+    return this.trackEmbedCleanup(
+      this.embedManager.detachAllForParent(sessionId),
+    );
   }
 
   hasActiveSessionClients(sessionId: string): boolean {

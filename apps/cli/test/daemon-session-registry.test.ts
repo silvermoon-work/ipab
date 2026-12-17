@@ -2944,5 +2944,58 @@ describe(
       );
       expect(reg.snapshotSession(cli.sessionId)?.status).toBe("finished");
     });
+
+    it("classifies legacy unhandled shutdown categories A1/A2/B and bounds grace/timeout helpers consistently (ARCH-038)", async () => {
+      const {
+        clampShutdownGraceMs,
+        classifyLegacyUnhandledShutdown,
+        raceWithTimeout,
+      } = await import("../src/shutdown-negotiation.js");
+
+      expect(
+        classifyLegacyUnhandledShutdown({
+          openSessionActivated: true,
+          hasMcpChannel: true,
+        }),
+      ).toMatchObject({
+        category: "A1_open_session",
+        action: "reject",
+        code: "LEGACY_APP_NO_SHUTDOWN_HANDLER",
+      });
+
+      expect(
+        classifyLegacyUnhandledShutdown({
+          openSessionActivated: false,
+          hasMcpChannel: true,
+        }),
+      ).toEqual({
+        category: "A2_mcp_channel",
+        action: "close_channel",
+        closeReason: "graceful_shutdown_fallback",
+      });
+
+      expect(
+        classifyLegacyUnhandledShutdown({
+          openSessionActivated: false,
+          hasMcpChannel: false,
+        }),
+      ).toMatchObject({
+        category: "B_non_mcp",
+        action: "unhandled_no_channel",
+        cliCode: "LEGACY_NON_MCP_NO_CHANNEL",
+        daemonCode: "LEGACY_APP_NO_SHUTDOWN_HANDLER",
+      });
+
+      expect(clampShutdownGraceMs(1)).toBeGreaterThanOrEqual(100);
+      expect(clampShutdownGraceMs(999_999)).toBeLessThanOrEqual(60_000);
+
+      expect(await raceWithTimeout(Promise.resolve("ok"), 100)).toEqual({
+        timedOut: false,
+        value: "ok",
+      });
+      expect(await raceWithTimeout(new Promise(() => {}), 15)).toEqual({
+        timedOut: true,
+      });
+    });
   },
 );

@@ -9652,7 +9652,7 @@ export class DaemonService {
     const fatalError = optionalString(body, "fatalError");
     const cancellation = optionalNumber(body, "cancellation") ?? 0;
     session.finished = true;
-    this.sessionRegistry.endEmbedScope(session.id);
+    const embedCleanup = this.sessionRegistry.endEmbedScope(session.id);
 
     const { record, output, handler } = session;
     record.appExitCode = code;
@@ -9660,6 +9660,7 @@ export class DaemonService {
     let phase = "execution";
 
     try {
+      await embedCleanup;
       if (session.log) {
         if (logFailure) {
           throw new HostError(
@@ -9768,7 +9769,7 @@ export class DaemonService {
       );
     }
     session.finished = true;
-    this.sessionRegistry.endEmbedScope(session.id);
+    const embedCleanup = this.sessionRegistry.endEmbedScope(session.id);
     const error = new HostError(reason, cancelCode, "CANCELLED", "execution");
     session.controller.abort(error);
     session.record.status = "cancelled";
@@ -9778,6 +9779,7 @@ export class DaemonService {
       message: reason,
     };
     diagnostic?.(`Error: ${reason}`);
+    await embedCleanup;
     await this.finalizeRunCleanup(session, diagnostic);
     await this.sessionRegistry.reconcileCliRun(session.record);
     return { exitCode: cancelCode, record: session.record };

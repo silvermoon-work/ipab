@@ -5,10 +5,14 @@ import { PassThrough } from "node:stream";
 import { fileURLToPath } from "node:url";
 import type * as AppProtocol from "@ipab/app-protocol/protocol";
 import type {
-  ShutdownCancelFrame,
   ShutdownRequestFrame,
   ShutdownResponseFrame,
 } from "@ipab/app-protocol/protocol";
+import {
+  classifyLegacyUnhandledShutdown,
+  createShutdownCancelFrame,
+  createShutdownRequestFrame,
+} from "./shutdown-negotiation.js";
 import { CID } from "multiformats/cid";
 import { isBuiltinReference, parseBuiltinUri } from "./builtin-uri.js";
 import {
@@ -477,8 +481,6 @@ export async function runPreparedApp(
   const {
     IPAB_CHANNEL_MAX_IN_FLIGHT,
     IPAB_CHANNEL_PRE_LISTENER_BUFFER,
-    IPAB_SHUTDOWN_GRACE_MAX_MS,
-    IPAB_SHUTDOWN_GRACE_MIN_MS,
     IPAB_SHUTDOWN_NEGOTIATION_CAPABILITY,
     isChannelCloseFrame,
     isChannelMessageFrame,
@@ -581,18 +583,12 @@ export async function runPreparedApp(
     const rawGraceMs = Number.isFinite(closeReq.graceMs)
       ? Math.trunc(closeReq.graceMs)
       : 5_000;
-    const graceMs = Math.min(
-      IPAB_SHUTDOWN_GRACE_MAX_MS,
-      Math.max(IPAB_SHUTDOWN_GRACE_MIN_MS, rawGraceMs),
-    );
-    const frame: ShutdownRequestFrame = {
-      version: 1,
-      kind: "lifecycle.shutdown.request",
+    const frame = createShutdownRequestFrame({
       requestId: closeReq.requestId,
       reason: closeReq.reason,
-      graceMs,
+      graceMs: rawGraceMs,
       requestedAt: closeReq.requestedAt,
-    };
+    });
     let settled = false;
     let resolvePromise!: (response: ShutdownResponseFrame | null) => void;
     const settle = (response: ShutdownResponseFrame | null) => {
@@ -624,12 +620,7 @@ export async function runPreparedApp(
       pendingShutdown.settle(null);
     }
     if (ipcClosed || !child?.connected) return;
-    const cancelFrame: ShutdownCancelFrame = {
-      version: 1,
-      kind: "lifecycle.shutdown.cancel",
-      requestId,
-    };
-    child.send(cancelFrame, () => {});
+    child.send(createShutdownCancelFrame(requestId), () => {});
   };
 
   const handleCloseRequest = (closeReq: {
@@ -643,27 +634,30 @@ export async function runPreparedApp(
     void requestChildShutdown(closeReq).then((response) => {
       if (!response || sessionUnregistered || ipcClosed) return;
       if (response.decision === "unhandled") {
-        // Safe legacy fallback matching Daemon-origin categories A1 / A2 / B (ZERO SIGKILL / SIGTERM).
-        if (openSessionActivated) {
-          // Category A1: Legacy Open app — never close ipab.mcp or send signals.
+        // Shared Category A1 / A2 / B classifier (ZERO SIGKILL / SIGTERM).
+        const mcpChannel = mcpChannelId
+          ? activeChannels.get(mcpChannelId)
+          : undefined;
+        const legacy = classifyLegacyUnhandledShutdown({
+          openSessionActivated,
+          hasMcpChannel: Boolean(
+            mcpChannelId && mcpChannel && !mcpChannel.closed,
+          ),
+        });
+        if (legacy.action === "reject") {
           void client.sessions
             .heartbeat(sid, {
               shutdownAck: {
                 requestId: response.requestId,
                 decision: "rejected",
-                code: "LEGACY_APP_NO_SHUTDOWN_HANDLER",
-                reason:
-                  "该存量 Open 应用未注册协商退出处理器，直接断开通道可能导致未保存编辑丢失；请回到应用内手动关闭，或显式执行「强制终止」。",
+                code: legacy.code,
+                reason: legacy.reason,
               },
             })
             .catch(() => {});
           return;
         }
-        const mcpChannel = mcpChannelId
-          ? activeChannels.get(mcpChannelId)
-          : undefined;
-        if (mcpChannelId && mcpChannel && !mcpChannel.closed) {
-          // Category A2: Stateless legacy MCP app — ack unhandled and close ipab.mcp channel safely.
+        if (legacy.action === "close_channel") {
           void client.sessions
             .heartbeat(sid, {
               shutdownAck: {
@@ -676,34 +670,29 @@ export async function runPreparedApp(
               },
             })
             .catch(() => {});
-          mcpChannel.closed = true;
-          mcpChannel.closeStream();
-          activeChannels.delete(mcpChannelId);
-          sendToChild({
-            version: 1,
-            kind: "channel.close",
-            channelId: mcpChannelId,
-            reason: "graceful_shutdown_fallback",
-          });
-          void client.runs
-            .channelClose(
-              prepared.runId,
-              mcpChannelId,
-              "graceful_shutdown_fallback",
-            )
-            .catch(() => {});
+          if (mcpChannelId && mcpChannel) {
+            mcpChannel.closed = true;
+            mcpChannel.closeStream();
+            activeChannels.delete(mcpChannelId);
+            sendToChild({
+              version: 1,
+              kind: "channel.close",
+              channelId: mcpChannelId,
+              reason: legacy.closeReason,
+            });
+            void client.runs
+              .channelClose(prepared.runId, mcpChannelId, legacy.closeReason)
+              .catch(() => {});
+          }
           return;
         }
-        // Category B (no ipab.mcp channel): never send SIGTERM or SIGKILL on Windows or POSIX;
-        // notify Daemon immediately that CLI did not close the child so Daemon restores running status.
         void client.sessions
           .heartbeat(sid, {
             shutdownAck: {
               requestId: response.requestId,
               decision: "unhandled",
-              code: "LEGACY_NON_MCP_NO_CHANNEL",
-              reason:
-                "该存量应用未注册协商退出处理器且无安全关闭通道，进程仍在运行；请手动结束或显式执行「强制终止」。",
+              code: legacy.cliCode,
+              reason: legacy.reason,
             },
           })
           .catch(() => {});

@@ -33,6 +33,11 @@ import {
   type SessionRegistry,
   type SessionStatus,
 } from "./daemon-session-registry.js";
+import {
+  extractRequestId,
+  REQUEST_ID_HEADER,
+  type DaemonTelemetry,
+} from "./daemon-telemetry.js";
 import { HostError } from "./host-error.js";
 import { visibleOutputCid } from "./space-path.js";
 
@@ -263,6 +268,7 @@ export interface DaemonMcpBackend {
 
 export interface DaemonMcpServerOptions {
   readonly backend: DaemonMcpBackend;
+  readonly telemetry?: DaemonTelemetry;
   readonly serverInfo?: { readonly name: string; readonly version: string };
   readonly maxBodyBytes?: number;
   readonly enableJsonResponse?: boolean;
@@ -653,14 +659,13 @@ export const DAEMON_STATIC_TOOLS: readonly Tool[] = [
   {
     name: "bundle_inspect",
     description:
-      "Inspect a Bundle's structure and manifest or read a file inside a Bundle by target URI, CID, or builtin:// URI. Note: bundle_inspect unwraps published Artifacts to their inner Content Bundle CID (use fs_stat.cid, not bundle_inspect.cid, for expectedCid CAS checks). For ordinary non-Bundle UnixFS files or raw blocks, use fs_cat instead.",
+      "Inspect a Bundle's structure and manifest or read a file inside a Bundle by target URI or CID. Note: bundle_inspect unwraps published Artifacts to their inner Content Bundle CID (use fs_stat.cid, not bundle_inspect.cid, for expectedCid CAS checks). For ordinary non-Bundle UnixFS files or raw blocks, use fs_cat instead.",
     inputSchema: {
       type: "object",
       properties: {
         target: {
           type: "string",
-          description:
-            "Bundle CID, ipab://<swarm>/<path>, ipfs://<CID>, or builtin://<name> URI.",
+          description: "Bundle CID, ipab://<swarm>/<path>, or ipfs://<CID>.",
         },
         filePath: {
           type: "string",
@@ -823,7 +828,8 @@ export const DAEMON_STATIC_TOOLS: readonly Tool[] = [
         swarm: { type: "string", description: "Optional Swarm alias or URL." },
         app: {
           type: "string",
-          description: "Optional explicit App CID or reference.",
+          description:
+            "Optional explicit App reference: App name in ipab/apps/<name>, App CID, ipab:// URI, ipfs:// CID URI, or explicit local path.",
         },
         refresh: {
           type: "boolean",
@@ -848,14 +854,14 @@ export const DAEMON_STATIC_TOOLS: readonly Tool[] = [
   {
     name: "session_exec",
     description:
-      'Run a standalone App Bundle as an active Session and directly render its embedded MCP Apps UI in the host (openBrowser defaults to false). Do NOT call session_view immediately afterward; this tool already renders the UI panel. Use "builtin://console" for the interactive System Console once installed from silvermoon-work/ipab-apps and configured via console.cid. Apps declaring session.singleton reuse their active/detached Daemon session; ordinary Apps start independently. The result includes reused.',
+      'Run a standalone App Bundle as an active Session and directly render its embedded MCP Apps UI in the host (openBrowser defaults to false). Do NOT call session_view immediately afterward; this tool already renders the UI panel. Use "console" for the interactive System Console once installed from silvermoon-work/ipab-apps into ipab/apps/console and configured via console.cid. Apps declaring session.singleton reuse their active/detached Daemon session; ordinary Apps start independently. The result includes reused.',
     inputSchema: {
       type: "object",
       properties: {
         app: {
           type: "string",
           description:
-            'App CID, ipab:// URI, ipfs:// CID URI, local path, or builtin:// URI (e.g. "builtin://console" for the System Console when console.cid is configured).',
+            'App name in ipab/apps/<name> (e.g. "console"), App CID, ipab:// URI, ipfs:// CID URI, or explicit local path.',
         },
         swarm: { type: "string", description: "Optional Swarm alias or URL." },
         argv: {
@@ -1267,7 +1273,7 @@ export const DAEMON_STATIC_TOOLS: readonly Tool[] = [
   {
     name: "daemon_status",
     description:
-      'Read-only Daemon runtime status data (PID, stateDir, active/detached session counts). When System Console is installed from silvermoon-work/ipab-apps and configured via console.cid, call session_exec with app "builtin://console" (openBrowser: false) for the interactive System Console.',
+      'Read-only Daemon runtime status data (PID, stateDir, active/detached session counts). When System Console is installed from silvermoon-work/ipab-apps into ipab/apps/console and configured via console.cid, call session_exec with app "console" (openBrowser: false) for the interactive System Console.',
     inputSchema: {
       type: "object",
       properties: {},
@@ -1324,7 +1330,7 @@ export const DAEMON_STATIC_TOOLS: readonly Tool[] = [
         app: {
           type: "string",
           description:
-            "App name in ipab/apps/<name>, ipab:// URI, or exact App Bundle CID (use the full App CID directly for registry-only Apps).",
+            "App name in ipab/apps/<name>, ipab:// URI, exact App Bundle CID, or explicit local path (use the full App CID directly for registry-only Apps).",
         },
         swarm: {
           type: "string",
@@ -1357,7 +1363,7 @@ export const DAEMON_STATIC_TOOLS: readonly Tool[] = [
         appRef: {
           type: "string",
           description:
-            "App Bundle CID, ipab:// URI, builtin:// reference, local .car file path, or local Bundle directory path.",
+            "App Bundle CID, ipab:// URI, local .car file path, or local Bundle directory path.",
         },
         swarm: {
           type: "string",
@@ -1533,7 +1539,7 @@ export const DAEMON_STATIC_TOOLS: readonly Tool[] = [
         appRef: {
           type: "string",
           description:
-            "App name in ipab/apps/<name>, App CID, ipab:// URI, or builtin:// reference.",
+            "App name in ipab/apps/<name>, App CID, ipab:// URI, or explicit local path.",
         },
         swarm: {
           type: "string",
@@ -2101,6 +2107,7 @@ interface ActiveViewport {
 
 export class DaemonMcpServer {
   private readonly backend: DaemonMcpBackend;
+  private readonly telemetry: DaemonTelemetry | undefined;
   private readonly serverInfo: {
     readonly name: string;
     readonly version: string;
@@ -2115,6 +2122,7 @@ export class DaemonMcpServer {
 
   constructor(options: DaemonMcpServerOptions) {
     this.backend = options.backend;
+    this.telemetry = options.telemetry;
     this.serverInfo = options.serverInfo ?? {
       name: "ipab-daemon",
       version: "0.1.0",
@@ -2266,7 +2274,7 @@ export class DaemonMcpServer {
       },
     );
 
-    server.setRequestHandler(CallToolRequestSchema, async (request) => {
+    server.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
       const name = request.params.name;
       const args = isRecord(request.params.arguments)
         ? request.params.arguments
@@ -2274,7 +2282,7 @@ export class DaemonMcpServer {
       const viewportId = getViewportId();
 
       try {
-        return await this.dispatchTool(name, args, viewportId);
+        return await this.dispatchTool(name, args, viewportId, extra.signal);
       } catch (cause) {
         return errResult(cause);
       }
@@ -2287,6 +2295,32 @@ export class DaemonMcpServer {
     name: string,
     args: Record<string, unknown>,
     viewportId?: string,
+    signal?: AbortSignal,
+  ): Promise<CallToolResult> {
+    if (!this.telemetry) {
+      return this.executeTool(name, args, viewportId, signal);
+    }
+    const swarm =
+      typeof args.swarm === "string" && args.swarm.trim().length > 0
+        ? args.swarm.trim()
+        : null;
+    const inheritedRequestId = this.telemetry.currentContext()?.requestId;
+    return this.telemetry.runWithContext(
+      {
+        source: "mcp",
+        operation: `mcp.tool:${name}`,
+        swarm,
+        ...(inheritedRequestId ? { requestId: inheritedRequestId } : {}),
+      },
+      () => this.executeTool(name, args, viewportId, signal),
+    );
+  }
+
+  private async executeTool(
+    name: string,
+    args: Record<string, unknown>,
+    viewportId?: string,
+    signal?: AbortSignal,
   ): Promise<CallToolResult> {
     const backend = this.backend;
     const registry = backend.sessionRegistry;
@@ -2547,6 +2581,7 @@ export class DaemonMcpServer {
           {
             target,
             ...(swarm !== undefined ? { swarm } : {}),
+            swarmExplicit: swarm !== undefined,
             ...(app !== undefined ? { app } : {}),
             ...(refresh !== undefined ? { refresh } : {}),
             ...(openBrowser !== undefined ? { openBrowser } : {}),
@@ -2595,6 +2630,7 @@ export class DaemonMcpServer {
           {
             app,
             ...(swarm !== undefined ? { swarm } : {}),
+            swarmExplicit: swarm !== undefined,
             ...(argv !== undefined ? { argv } : {}),
             ...(refresh !== undefined ? { refresh } : {}),
             ...(openBrowser !== undefined ? { openBrowser } : {}),
@@ -3067,6 +3103,7 @@ export class DaemonMcpServer {
           sessionId,
           afterSeq,
           timeoutMs,
+          signal,
         );
         const ev = waited.event;
         return okResult(
@@ -3428,7 +3465,21 @@ export class DaemonMcpServer {
     request: IncomingMessage,
     response: ServerResponse,
   ): Promise<boolean> {
+    const requestId = extractRequestId(request.headers) ?? randomUUID();
+    if (!response.headersSent) {
+      response.setHeader(REQUEST_ID_HEADER, requestId);
+    }
     const method = (request.method ?? "GET").toUpperCase();
+    const runTraced = <T>(
+      operation: string,
+      fn: () => Promise<T>,
+    ): Promise<T> =>
+      this.telemetry
+        ? this.telemetry.runWithContext(
+            { source: "mcp", operation, requestId },
+            fn,
+          )
+        : fn();
     if (method !== "POST" && method !== "GET" && method !== "DELETE") {
       response
         .writeHead(405, {
@@ -3505,7 +3556,9 @@ export class DaemonMcpServer {
             );
           return true;
         }
-        await viewport.transport.handleRequest(request, response, parsedBody);
+        await runTraced("POST /mcp", () =>
+          viewport.transport.handleRequest(request, response, parsedBody),
+        );
         viewport.lastActivityAt = Date.now();
         return true;
       }
@@ -3537,7 +3590,9 @@ export class DaemonMcpServer {
         return true;
       }
 
-      await viewport.transport.handleRequest(request, response);
+      await runTraced(`${method} /mcp`, () =>
+        viewport.transport.handleRequest(request, response),
+      );
       return true;
     }
 
@@ -3671,7 +3726,9 @@ export class DaemonMcpServer {
     };
 
     await server.connect(transport);
-    await transport.handleRequest(request, response, parsedBody);
+    await runTraced("POST /mcp#initialize", () =>
+      transport.handleRequest(request, response, parsedBody),
+    );
     return true;
   }
 

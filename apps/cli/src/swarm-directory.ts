@@ -26,6 +26,7 @@ import {
 } from "./swarm.js";
 import { createSwarmFs } from "./swarm-fs-core.js";
 import type { DaemonHubManager } from "./daemon-hub.js";
+import { decodeUnixfsDirectory } from "./unixfs-tree.js";
 
 export type {
   AppDiscoveryCapability,
@@ -36,7 +37,10 @@ export type {
 const MAX_LIST_DESCRIPTION_LENGTH = 240;
 const MAX_QUERY_TOKENS = 16;
 const TIER1_MAX_ENTRIES = 256;
+const TIER1_APP_MAX_BYTES = 8 * 1024 * 1024;
+const TIER1_SKILL_MAX_BYTES = 1 * 1024 * 1024;
 const TIER2_MAX_ENTRIES = 32;
+export const DEFAULT_HUB_DIRECTORY_HEAD_TTL_MS = 2_000;
 
 export interface SchemaSummary {
   readonly schemaCid: string;
@@ -130,7 +134,6 @@ export interface BindingInspectResult {
   readonly defaultApp: AppCompactSummary | null;
   readonly candidateApps: readonly AppCompactSummary[];
   readonly skill: (TypeSkillSummary & { readonly getHint: string }) | null;
-  readonly builtinDefault: boolean;
   readonly metadataAvailable: boolean;
   readonly degradedReason?: string | null;
 }
@@ -184,11 +187,17 @@ export interface SwarmDirectoryRawSnapshot {
     cid: string,
     signal?: AbortSignal,
   ) => Promise<Uint8Array>;
+  readonly prefetchBlocks?: (
+    cids: readonly (string | CID)[],
+    signal?: AbortSignal,
+  ) => Promise<void>;
   readonly close?: () => Promise<void>;
 }
 
 export interface SwarmDirectorySource {
   readonly swarmUrl: string;
+  /** Optional short-TTL freshness window (ms) for hot-cache hits to skip remote readHead(). */
+  readonly headTtlMs?: number;
   readHead(options?: {
     readonly refresh?: boolean;
     readonly signal?: AbortSignal;
@@ -197,6 +206,12 @@ export interface SwarmDirectorySource {
     readonly refresh?: boolean;
     readonly signal?: AbortSignal;
   }): Promise<SwarmDirectoryRawSnapshot>;
+}
+
+export interface SwarmDirectoryAggregatorOptions {
+  readonly appCacheMaxBytes?: number;
+  readonly skillCacheMaxBytes?: number;
+  readonly now?: () => number;
 }
 
 interface DecodedAppStaticInfo {
@@ -245,30 +260,70 @@ interface BuiltSwarmDirectorySnapshot {
 }
 
 class LruCache<K, V> {
-  private readonly map = new Map<K, V>();
+  private readonly map = new Map<K, { value: V; bytes: number }>();
   private readonly maxEntries: number;
+  private readonly maxBytes: number | undefined;
+  private readonly estimateBytes: ((value: V) => number) | undefined;
+  private totalBytes = 0;
 
-  constructor(maxEntries: number) {
+  constructor(
+    maxEntries: number,
+    options?: {
+      readonly maxBytes?: number;
+      readonly estimateBytes?: (value: V) => number;
+    },
+  ) {
     this.maxEntries = maxEntries;
+    this.maxBytes = options?.maxBytes;
+    this.estimateBytes = options?.estimateBytes;
+  }
+
+  get size(): number {
+    return this.map.size;
+  }
+
+  get currentBytes(): number {
+    return this.totalBytes;
   }
 
   get(key: K): V | undefined {
-    const value = this.map.get(key);
-    if (value === undefined) return undefined;
+    const entry = this.map.get(key);
+    if (entry === undefined) return undefined;
     this.map.delete(key);
-    this.map.set(key, value);
-    return value;
+    this.map.set(key, entry);
+    return entry.value;
+  }
+
+  has(key: K): boolean {
+    return this.map.has(key);
   }
 
   set(key: K, value: V): void {
-    if (this.map.has(key)) {
+    const prev = this.map.get(key);
+    if (prev !== undefined) {
+      this.totalBytes = Math.max(0, this.totalBytes - prev.bytes);
       this.map.delete(key);
     }
-    this.map.set(key, value);
-    if (this.map.size > this.maxEntries) {
-      const oldest = this.map.keys().next().value;
-      if (oldest !== undefined) {
-        this.map.delete(oldest);
+    const bytes = this.estimateBytes
+      ? Math.max(1, this.estimateBytes(value))
+      : 0;
+    if (this.maxBytes !== undefined && bytes > this.maxBytes) {
+      return;
+    }
+    this.map.set(key, { value, bytes });
+    this.totalBytes += bytes;
+    while (
+      this.map.size > this.maxEntries ||
+      (this.maxBytes !== undefined &&
+        this.totalBytes > this.maxBytes &&
+        this.map.size > 0)
+    ) {
+      const oldestKey = this.map.keys().next().value;
+      if (oldestKey === undefined) break;
+      const oldest = this.map.get(oldestKey);
+      this.map.delete(oldestKey);
+      if (oldest) {
+        this.totalBytes = Math.max(0, this.totalBytes - oldest.bytes);
       }
     }
   }
@@ -276,14 +331,80 @@ class LruCache<K, V> {
   deletePrefix(prefix: string): void {
     for (const key of [...this.map.keys()]) {
       if (typeof key === "string" && key.startsWith(prefix)) {
+        const entry = this.map.get(key);
         this.map.delete(key);
+        if (entry) {
+          this.totalBytes = Math.max(0, this.totalBytes - entry.bytes);
+        }
       }
     }
   }
 
   clear(): void {
     this.map.clear();
+    this.totalBytes = 0;
   }
+}
+
+function estimateAppDecodeBytes(info: DecodedAppStaticInfo): number {
+  let bytes =
+    256 +
+    info.cid.length * 2 +
+    (info.title?.length ?? 0) * 2 +
+    (info.fullDescription?.length ?? 0) * 2 +
+    (info.version?.length ?? 0) * 2 +
+    (info.license?.length ?? 0) * 2 +
+    (info.icon?.length ?? 0) * 2 +
+    (info.sourceCid?.length ?? 0) * 2 +
+    (info.discoveryError?.length ?? 0) * 2;
+  if (info.discovery) {
+    bytes += JSON.stringify(info.discovery).length * 2;
+  }
+  if (info.i18n) {
+    bytes += JSON.stringify(info.i18n).length * 2;
+  }
+  for (const [schemaCid, bundleType] of info.supportedSchemaBlocks) {
+    bytes += schemaCid.length * 2 + JSON.stringify(bundleType).length * 2;
+  }
+  return bytes;
+}
+
+function estimateSkillDecodeBytes(info: CachedSkillStaticInfo): number {
+  return (
+    128 +
+    info.cid.length * 2 +
+    info.name.length * 2 +
+    info.description.length * 2
+  );
+}
+
+async function raceWithAbortSignal<T>(
+  promise: Promise<T>,
+  signal?: AbortSignal,
+): Promise<T> {
+  if (!signal) return promise;
+  signal.throwIfAborted();
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => {
+      const reason: unknown = signal.reason;
+      reject(
+        reason instanceof Error
+          ? reason
+          : new Error(typeof reason === "string" ? reason : "Aborted"),
+      );
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(value);
+      },
+      (error: unknown) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(error instanceof Error ? error : new Error(String(error)));
+      },
+    );
+  });
 }
 
 function codePointCompare(a: string, b: string): number {
@@ -585,26 +706,62 @@ async function decodeTypeSkillStatic(
 }
 
 export class SwarmDirectoryAggregator {
-  private readonly appDecodeCache = new LruCache<string, DecodedAppStaticInfo>(
-    TIER1_MAX_ENTRIES,
-  );
-  private readonly skillDecodeCache = new LruCache<
-    string,
-    CachedSkillStaticInfo
-  >(TIER1_MAX_ENTRIES);
+  private readonly appDecodeCache: LruCache<string, DecodedAppStaticInfo>;
+  private readonly skillDecodeCache: LruCache<string, CachedSkillStaticInfo>;
   private readonly snapshotCache = new LruCache<
     string,
     BuiltSwarmDirectorySnapshot
   >(TIER2_MAX_ENTRIES);
+  private readonly headFreshness = new Map<
+    string,
+    { readonly snapshotKey: string; readonly expiresAt: number }
+  >();
+  private readonly inFlightHead = new Map<
+    string,
+    Promise<SwarmDirectoryHeadInfo>
+  >();
+  private readonly inFlightSnapshots = new Map<
+    string,
+    Promise<BuiltSwarmDirectorySnapshot>
+  >();
+  private readonly now: () => number;
+
+  constructor(options?: SwarmDirectoryAggregatorOptions) {
+    this.now = options?.now ?? (() => Date.now());
+    this.appDecodeCache = new LruCache<string, DecodedAppStaticInfo>(
+      TIER1_MAX_ENTRIES,
+      {
+        maxBytes: options?.appCacheMaxBytes ?? TIER1_APP_MAX_BYTES,
+        estimateBytes: estimateAppDecodeBytes,
+      },
+    );
+    this.skillDecodeCache = new LruCache<string, CachedSkillStaticInfo>(
+      TIER1_MAX_ENTRIES,
+      {
+        maxBytes: options?.skillCacheMaxBytes ?? TIER1_SKILL_MAX_BYTES,
+        estimateBytes: estimateSkillDecodeBytes,
+      },
+    );
+  }
+
+  get appCacheEntries(): number {
+    return this.appDecodeCache.size;
+  }
+
+  get appCacheBytes(): number {
+    return this.appDecodeCache.currentBytes;
+  }
 
   invalidateSwarm(swarmUrl: string): void {
     this.snapshotCache.deletePrefix(`${swarmUrl}@`);
+    this.headFreshness.delete(swarmUrl);
   }
 
   clearAll(): void {
     this.appDecodeCache.clear();
     this.skillDecodeCache.clear();
     this.snapshotCache.clear();
+    this.headFreshness.clear();
   }
 
   private async getOrDecodeApp(
@@ -654,31 +811,173 @@ export class SwarmDirectoryAggregator {
     return decoded;
   }
 
+  private async readHeadSingleflight(
+    source: SwarmDirectorySource,
+    refresh: boolean,
+    signal?: AbortSignal,
+  ): Promise<SwarmDirectoryHeadInfo> {
+    const key = `${source.swarmUrl}:${refresh ? "refresh" : "normal"}`;
+    const existing = this.inFlightHead.get(key);
+    if (existing) {
+      return raceWithAbortSignal(existing, signal);
+    }
+    const promise = source
+      .readHead({
+        refresh,
+        ...(signal ? { signal } : {}),
+      })
+      .finally(() => {
+        if (this.inFlightHead.get(key) === promise) {
+          this.inFlightHead.delete(key);
+        }
+      });
+    this.inFlightHead.set(key, promise);
+    return raceWithAbortSignal(promise, signal);
+  }
+
   private async getOrBuildSnapshot(
     source: SwarmDirectorySource,
     options?: { readonly refresh?: boolean; readonly signal?: AbortSignal },
   ): Promise<BuiltSwarmDirectorySnapshot> {
     const refresh = Boolean(options?.refresh);
-    const head = await source.readHead({
-      refresh,
-      ...(options?.signal ? { signal: options.signal } : {}),
-    });
+    const signal = options?.signal;
+    signal?.throwIfAborted();
+
+    const ttlMs = source.headTtlMs ?? 0;
+    if (!refresh && ttlMs > 0) {
+      const fresh = this.headFreshness.get(source.swarmUrl);
+      if (fresh && this.now() < fresh.expiresAt) {
+        const hotKey = `${source.swarmUrl}@${fresh.snapshotKey}`;
+        const hotCached = this.snapshotCache.get(hotKey);
+        if (hotCached) return hotCached;
+      }
+    }
+
+    const head = await this.readHeadSingleflight(source, refresh, signal);
     const cacheKey = `${source.swarmUrl}@${head.snapshotKey}`;
     if (!refresh) {
       const cached = this.snapshotCache.get(cacheKey);
-      if (cached) return cached;
+      if (cached) {
+        if (ttlMs > 0) {
+          this.headFreshness.set(source.swarmUrl, {
+            snapshotKey: head.snapshotKey,
+            expiresAt: this.now() + ttlMs,
+          });
+        }
+        return cached;
+      }
     }
 
-    const raw = await source.readSnapshot({
-      refresh,
-      ...(options?.signal ? { signal: options.signal } : {}),
+    const flightKey = refresh ? `${cacheKey}:refresh` : cacheKey;
+    const existingFlight = this.inFlightSnapshots.get(flightKey);
+    if (existingFlight) {
+      return raceWithAbortSignal(existingFlight, signal);
+    }
+
+    const buildPromise = (async () => {
+      const raw = await source.readSnapshot({
+        refresh,
+        ...(signal ? { signal } : {}),
+      });
+      try {
+        const built = await this.buildSnapshot(raw, signal);
+        this.snapshotCache.set(`${source.swarmUrl}@${raw.snapshotKey}`, built);
+        if (ttlMs > 0) {
+          this.headFreshness.set(source.swarmUrl, {
+            snapshotKey: raw.snapshotKey,
+            expiresAt: this.now() + ttlMs,
+          });
+        }
+        return built;
+      } finally {
+        await raw.close?.();
+      }
+    })().finally(() => {
+      if (this.inFlightSnapshots.get(flightKey) === buildPromise) {
+        this.inFlightSnapshots.delete(flightKey);
+      }
     });
-    try {
-      const built = await this.buildSnapshot(raw, options?.signal);
-      this.snapshotCache.set(`${source.swarmUrl}@${raw.snapshotKey}`, built);
-      return built;
-    } finally {
-      await raw.close?.();
+
+    this.inFlightSnapshots.set(flightKey, buildPromise);
+    return raceWithAbortSignal(buildPromise, signal);
+  }
+
+  private async prefetchDirectoryMetadataBlocks(
+    raw: SwarmDirectoryRawSnapshot,
+    appCids: readonly string[],
+    skillCids: readonly string[],
+    signal?: AbortSignal,
+  ): Promise<void> {
+    if (!raw.prefetchBlocks) return;
+    const uncachedApps = appCids.filter((cid) => !this.appDecodeCache.has(cid));
+    const uncachedSkills = skillCids.filter(
+      (cid) => !this.skillDecodeCache.has(cid),
+    );
+    const rootCids = [...new Set([...uncachedApps, ...uncachedSkills])];
+    if (rootCids.length === 0) return;
+
+    await raw.prefetchBlocks(rootCids, signal).catch(() => {});
+
+    // Collect immediate bundle metadata children from each fetched root directory
+    // (.bundle.yaml, .bundle-type.yaml, app.json, SKILL.md, resources/) in a single batch.
+    const level1Children = new Set<string>();
+    const resourceDirCids: string[] = [];
+    const interestingRootFiles = new Set([
+      ".bundle.yaml",
+      ".bundle-type.yaml",
+      "app.json",
+      "SKILL.md",
+      "resources",
+    ]);
+
+    await Promise.all(
+      rootCids.map(async (rootCid) => {
+        try {
+          const bytes = await raw.readBlock(rootCid, signal);
+          const dir = decodeUnixfsDirectory(bytes);
+          for (const [name, link] of dir.links) {
+            if (interestingRootFiles.has(name)) {
+              const childCid = link.Hash.toV1().toString();
+              level1Children.add(childCid);
+              if (name === "resources") {
+                resourceDirCids.push(childCid);
+              }
+            }
+          }
+        } catch {
+          // Ignore unavailable/non-directory roots; decodeAppStatic handles degradation.
+        }
+      }),
+    );
+
+    if (level1Children.size > 0) {
+      await raw.prefetchBlocks([...level1Children], signal).catch(() => {});
+    }
+
+    if (resourceDirCids.length > 0) {
+      const resourceChildren = new Set<string>();
+      const interestingResourceFiles = new Set([
+        "ipab-discovery.v1.json",
+        "supported-schemas.car",
+      ]);
+      await Promise.all(
+        resourceDirCids.map(async (resCid) => {
+          try {
+            const bytes = await raw.readBlock(resCid, signal);
+            const dir = decodeUnixfsDirectory(bytes);
+            for (const [name, link] of dir.links) {
+              if (interestingResourceFiles.has(name)) {
+                resourceChildren.add(link.Hash.toV1().toString());
+              }
+            }
+          } catch {
+            // Ignore non-directory resources entries.
+          }
+        }),
+      );
+      if (resourceChildren.size > 0) {
+        await raw.prefetchBlocks([...resourceChildren], signal).catch(() => {});
+      }
     }
   }
 
@@ -726,6 +1025,20 @@ export class SwarmDirectoryAggregator {
       schemas.add(canonicalSchema);
     }
 
+    // Collect all unique appCids across appPath/* and bindingPath/*.
+    const allAppCids = new Set<string>([
+      ...appNamesByCid.keys(),
+      ...boundSchemasByAppCid.keys(),
+    ]);
+
+    // Batch-prefetch all uncached App & Type Skill root/metadata blocks before parallel decode.
+    await this.prefetchDirectoryMetadataBlocks(
+      raw,
+      [...allAppCids],
+      raw.typeSkills.map((entry) => entry.cid),
+      signal,
+    );
+
     // Decode Type Skills in parallel.
     const typeSkillBySchema = new Map<string, TypeSkillSummary>();
     await Promise.all(
@@ -745,12 +1058,6 @@ export class SwarmDirectoryAggregator {
         typeSkillBySchema.set(canonicalSchema, summary);
       }),
     );
-
-    // Collect all unique appCids across appPath/* and bindingPath/*.
-    const allAppCids = new Set<string>([
-      ...appNamesByCid.keys(),
-      ...boundSchemasByAppCid.keys(),
-    ]);
 
     // Decode all unique App Bundles statically.
     const decodedApps = new Map<string, DecodedAppStaticInfo>();
@@ -1189,7 +1496,6 @@ export class SwarmDirectoryAggregator {
     schemaCid: string,
     options?: {
       readonly target?: string | null;
-      readonly builtinDefault?: boolean;
       readonly refresh?: boolean;
       readonly signal?: AbortSignal;
     },
@@ -1232,7 +1538,6 @@ export class SwarmDirectoryAggregator {
       defaultApp: existing?.defaultApp ?? null,
       candidateApps: existing?.candidateApps ?? [],
       skill,
-      builtinDefault: Boolean(options?.builtinDefault),
       metadataAvailable: existing?.metadataAvailable ?? bundleType !== null,
       degradedReason:
         existing?.degradedReason ??
@@ -1283,7 +1588,6 @@ export function inspectBindingDirectory(
   schemaCid: string,
   options?: {
     readonly target?: string | null;
-    readonly builtinDefault?: boolean;
     readonly refresh?: boolean;
     readonly signal?: AbortSignal;
   },
@@ -1409,28 +1713,51 @@ export function createHubDirectorySource(
   ref: string,
   swarmUrl: string,
   alias: string | null = null,
+  options?: { readonly headTtlMs?: number },
 ): SwarmDirectorySource {
   return {
     swarmUrl,
-    async readHead(options) {
-      const status = await hubManager.status(ref, options);
+    headTtlMs: options?.headTtlMs ?? DEFAULT_HUB_DIRECTORY_HEAD_TTL_MS,
+    async readHead(readOptions) {
+      const status = await hubManager.status(ref, readOptions);
       return {
         swarm: status.url,
         alias: alias ?? status.alias,
         snapshotKey: status.fsRootCid,
       };
     },
-    async readSnapshot(options) {
+    async readSnapshot(readOptions) {
+      if (typeof hubManager.openVerifiedDirectorySession === "function") {
+        const session = await hubManager.openVerifiedDirectorySession(
+          ref,
+          readOptions,
+        );
+        return {
+          swarm: session.swarm,
+          alias: alias ?? session.alias,
+          snapshotKey: session.snapshotKey,
+          paths: session.paths,
+          appEntries: session.appEntries,
+          bindings: session.bindings,
+          typeSkills: session.typeSkills,
+          readBlock: session.readBlock,
+          ...(session.prefetchBlocks
+            ? { prefetchBlocks: session.prefetchBlocks }
+            : {}),
+          close: session.close,
+        };
+      }
+
       const resolved: {
         readonly entry: { readonly alias: string; readonly url: string };
         readonly paths: ResolvedSwarmRootPaths;
         readonly fsRootCid: string;
-      } = await hubManager.resolveSwarmPaths(ref, options);
+      } = await hubManager.resolveSwarmPaths(ref, readOptions);
 
       const [appsResult, bindingsResult, typeSkillsResult] = await Promise.all([
-        hubManager.listApps(resolved.entry.alias, options),
-        hubManager.listBindings(resolved.entry.alias, options),
-        hubManager.listTypeSkills(resolved.entry.alias, options),
+        hubManager.listApps(resolved.entry.alias, readOptions),
+        hubManager.listBindings(resolved.entry.alias, readOptions),
+        hubManager.listTypeSkills(resolved.entry.alias, readOptions),
       ]);
 
       return {
@@ -1451,7 +1778,7 @@ export function createHubDirectorySource(
           const entry = await hubManager.requireEntry(resolved.entry.alias);
           return hubManager.withVerifiedFsStore(
             entry,
-            signal ?? options?.signal,
+            signal ?? readOptions?.signal,
             ({ store }) =>
               store.block.get(cid, signal ? { signal } : undefined),
           );

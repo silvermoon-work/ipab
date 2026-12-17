@@ -63,7 +63,7 @@ async function resolveDefaultHubEntry(
   env: NodeJS.ProcessEnv,
 ): Promise<HubSwarmEntry | undefined> {
   if (existsSync(join(stateDir, "state.sqlite"))) {
-    const localState = new State(stateDir, [], env);
+    const localState = new State(stateDir, env);
     try {
       const savedDefault = localState.config({ includeSecrets: false })[
         "swarm.default"

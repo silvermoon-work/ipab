@@ -229,3 +229,73 @@ export function windowsStateAccess(
   }
   return false;
 }
+
+const protectPrivateFilesScript = `
+$ErrorActionPreference = 'Stop'
+$identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+$sid = $identity.User
+$sidType = [Security.Principal.SecurityIdentifier]
+$entries = @(([string]$env:IPAB_PRIVATE_FILES).Split('|',[StringSplitOptions]::RemoveEmptyEntries))
+foreach ($b64 in $entries) {
+  $path = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($b64))
+  if (![IO.File]::Exists($path)) { continue }
+  $attrs = [IO.File]::GetAttributes($path)
+  if ($attrs -band [IO.FileAttributes]::ReparsePoint) { throw 'Invalid diagnostics path' }
+  if ($attrs -band [IO.FileAttributes]::Directory) { throw 'Invalid diagnostics type' }
+  $acl = [IO.File]::GetAccessControl($path)
+  $ok = $acl.GetOwner($sidType).Value -eq $sid.Value -and $acl.AreAccessRulesProtected
+  if ($ok) {
+    $raw = [Security.AccessControl.RawSecurityDescriptor]::new($acl.GetSecurityDescriptorBinaryForm(),0)
+    $hasFull = $false
+    foreach ($ace in $raw.DiscretionaryAcl) {
+      if ($ace.AceType -ne 'AccessAllowed' -or $ace.SecurityIdentifier.Value -ne $sid.Value) { $ok = $false; break }
+      if ($ace.AccessMask -eq [int][Security.AccessControl.FileSystemRights]::FullControl) { $hasFull = $true }
+    }
+    if (!$hasFull) { $ok = $false }
+  }
+  if (!$ok) {
+    $next = [Security.AccessControl.FileSecurity]::new()
+    $next.SetAccessRuleProtection($true,$false)
+    $rule = [Security.AccessControl.FileSystemAccessRule]::new($sid,'FullControl','Allow')
+    $next.AddAccessRule($rule)
+    [IO.File]::SetAccessControl($path,$next)
+  }
+}
+`;
+
+const ENCODED_PROTECT_FILES_SCRIPT = Buffer.from(
+  protectPrivateFilesScript,
+  "utf16le",
+).toString("base64");
+
+export function protectWindowsPrivateFiles(paths: readonly string[]): void {
+  if (process.platform !== "win32" || paths.length === 0) return;
+  const systemRoot = resolveWindowsSystemRoot(process.env);
+  const encodedPaths = paths
+    .map((target) => Buffer.from(target, "utf8").toString("base64"))
+    .join("|");
+  execFileSync(
+    join(systemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe"),
+    [
+      "-NoLogo",
+      "-NoProfile",
+      "-NonInteractive",
+      "-EncodedCommand",
+      ENCODED_PROTECT_FILES_SCRIPT,
+    ],
+    {
+      windowsHide: true,
+      cwd: systemRoot || tmpdir(),
+      encoding: "utf8",
+      env: {
+        ...Object.fromEntries(
+          Object.entries(process.env).filter(
+            ([key]) => key.toLowerCase() !== "psmodulepath",
+          ),
+        ),
+        IPAB_PRIVATE_FILES: encodedPaths,
+      },
+      stdio: ["ignore", "pipe", "pipe"],
+    },
+  );
+}

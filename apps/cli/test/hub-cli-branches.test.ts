@@ -31,6 +31,7 @@ vi.mock("../src/state-storage-windows.js", () => ({
     if (action === "prepare") mkdirSync(root, { recursive: true });
     return false;
   },
+  protectWindowsPrivateFiles: () => {},
 }));
 
 const cleanupDirs: string[] = [];
@@ -271,7 +272,7 @@ describe(
         IPAB_STATE_DIR: guest2State,
       };
       // Initialize State first on an empty ownerState so it is marked as managed
-      const initOwnerState = new State(ownerState, [], ownerEnv);
+      const initOwnerState = new State(ownerState, ownerEnv);
       ownerStateFixture = initOwnerState;
 
       const ownerId = await accountIdentity(ownerEnv, true);

@@ -66,7 +66,7 @@ export async function builtinAppSchema() {
 export function schemaAlias(source: string): string {
   if (!isBuiltinReference(source)) return source;
   const parsed = parseBuiltinUri(source);
-  if (!parsed || parsed.kind !== "schema")
+  if (!parsed)
     throw new HostError(
       `Invalid builtin schema URI: ${source}. Use builtin://schema/<name>.`,
       2,

@@ -1,9 +1,12 @@
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync } from "node:fs";
 import { createRequire } from "node:module";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import type * as sqlite from "node:sqlite";
 import type { DatabaseSync } from "node:sqlite";
+import { isVerifiedPrivateDirectorySync } from "./private-parent-cache.js";
+import { redactText } from "./redaction.js";
+import { protectWindowsPrivateFiles } from "./state-storage-windows.js";
 
 export type DiagnosticStatus = "succeeded" | "conflict" | "failed";
 export type DiagnosticMergeEvidence = "unknown" | "explicit";
@@ -74,6 +77,83 @@ export const DIAGNOSTICS_SCHEMA_VERSION = 1;
 export const DIAGNOSTICS_BUSY_TIMEOUT_MS = 250;
 
 const require = createRequire(import.meta.url);
+const protectedDiagnosticsIdentities = new Map<string, string>();
+
+function diagnosticsFileCacheKey(path: string): string {
+  const resolved = resolve(path);
+  return process.platform === "win32" ? resolved.toLowerCase() : resolved;
+}
+
+function diagnosticsFileIdentity(stat: {
+  dev: number;
+  ino: number;
+  birthtimeMs: number;
+}): string {
+  return `${stat.dev}:${stat.ino}:${stat.birthtimeMs}`;
+}
+
+export function clearProtectedDiagnosticsCache(): void {
+  protectedDiagnosticsIdentities.clear();
+}
+
+function ensureDiagnosticsFilePermissions(
+  dbPath: string,
+  existedBefore: boolean,
+  parentVerified: boolean,
+): void {
+  const candidates = [dbPath, `${dbPath}-wal`, `${dbPath}-shm`];
+  if (process.platform !== "win32") {
+    for (const candidate of candidates) {
+      const info = lstatSync(candidate, { throwIfNoEntry: false });
+      if (!info) continue;
+      if (info.isSymbolicLink() || !info.isFile()) {
+        throw new Error(
+          `Diagnostics journal path is not a regular file: ${candidate}`,
+        );
+      }
+      if ((info.mode & 0o077) !== 0) {
+        chmodSync(candidate, 0o600);
+      }
+    }
+    return;
+  }
+
+  const dbInfo = lstatSync(dbPath, { throwIfNoEntry: false });
+  if (!dbInfo) return;
+  if (dbInfo.isSymbolicLink() || !dbInfo.isFile()) {
+    throw new Error(
+      `Diagnostics journal path is not a regular file: ${dbPath}`,
+    );
+  }
+  const dbKey = diagnosticsFileCacheKey(dbPath);
+  const dbIdentity = diagnosticsFileIdentity(dbInfo);
+
+  // When the parent stateDir already passed Windows inheritable account-only ACL
+  // verification, newly created DB and ephemeral WAL/SHM sidecars inherit that ACL.
+  if (parentVerified && !existedBefore) {
+    protectedDiagnosticsIdentities.set(dbKey, dbIdentity);
+    return;
+  }
+  if (protectedDiagnosticsIdentities.get(dbKey) === dbIdentity) {
+    return;
+  }
+
+  const toProtect: string[] = [];
+  for (const candidate of candidates) {
+    const info = lstatSync(candidate, { throwIfNoEntry: false });
+    if (!info) continue;
+    if (info.isSymbolicLink() || !info.isFile()) {
+      throw new Error(
+        `Diagnostics journal path is not a regular file: ${candidate}`,
+      );
+    }
+    toProtect.push(candidate);
+  }
+  if (toProtect.length > 0) {
+    protectWindowsPrivateFiles(toProtect);
+  }
+  protectedDiagnosticsIdentities.set(dbKey, dbIdentity);
+}
 
 export function diagnosticsJournalPath(stateDir: string): string {
   return join(stateDir, "console-diagnostics.sqlite");
@@ -82,6 +162,12 @@ export function diagnosticsJournalPath(stateDir: string): string {
 function openJournalDb(stateDir: string): DatabaseSync {
   const path = diagnosticsJournalPath(stateDir);
   mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+  const preInfo = lstatSync(path, { throwIfNoEntry: false });
+  if (preInfo && (preInfo.isSymbolicLink() || !preInfo.isFile())) {
+    throw new Error(`Diagnostics journal path is not a regular file: ${path}`);
+  }
+  const existedBefore = Boolean(preInfo);
+  const parentVerified = isVerifiedPrivateDirectorySync(stateDir);
   const { DatabaseSync: DbCtor } = require("node:sqlite") as typeof sqlite;
   const db = new DbCtor(path);
   try {
@@ -98,28 +184,28 @@ function openJournalDb(stateDir: string): DatabaseSync {
       db.prepare("PRAGMA journal_mode").get() as
         { journal_mode?: unknown } | undefined
     )?.journal_mode;
-    if (schemaVersion === DIAGNOSTICS_SCHEMA_VERSION && journalMode === "wal") {
-      return db;
+    if (schemaVersion !== DIAGNOSTICS_SCHEMA_VERSION || journalMode !== "wal") {
+      db.exec(`
+        PRAGMA journal_mode = WAL;
+        CREATE TABLE IF NOT EXISTS diagnostics_meta (
+          key TEXT PRIMARY KEY,
+          value TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS diagnostics_events (
+          event_id TEXT PRIMARY KEY,
+          observed_at TEXT NOT NULL,
+          payload TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_diagnostics_events_order
+          ON diagnostics_events(observed_at DESC, event_id DESC);
+        CREATE TABLE IF NOT EXISTS hub_health_observations (
+          key TEXT PRIMARY KEY,
+          payload TEXT NOT NULL
+        );
+        PRAGMA user_version = ${String(DIAGNOSTICS_SCHEMA_VERSION)};
+      `);
     }
-    db.exec(`
-      PRAGMA journal_mode = WAL;
-      CREATE TABLE IF NOT EXISTS diagnostics_meta (
-        key TEXT PRIMARY KEY,
-        value TEXT NOT NULL
-      );
-      CREATE TABLE IF NOT EXISTS diagnostics_events (
-        event_id TEXT PRIMARY KEY,
-        observed_at TEXT NOT NULL,
-        payload TEXT NOT NULL
-      );
-      CREATE INDEX IF NOT EXISTS idx_diagnostics_events_order
-        ON diagnostics_events(observed_at DESC, event_id DESC);
-      CREATE TABLE IF NOT EXISTS hub_health_observations (
-        key TEXT PRIMARY KEY,
-        payload TEXT NOT NULL
-      );
-      PRAGMA user_version = ${String(DIAGNOSTICS_SCHEMA_VERSION)};
-    `);
+    ensureDiagnosticsFilePermissions(path, existedBefore, parentVerified);
     return db;
   } catch (error) {
     db.close();
@@ -138,10 +224,16 @@ function truncateUtf8(value: string, maxBytes: number): string {
 function sanitizeOptionalString(
   value: unknown,
   maxBytes: number,
+  knownSecrets: readonly (string | undefined)[] = [],
+  redact = true,
 ): string | null {
   if (typeof value !== "string") return null;
   const trimmed = value.trim();
-  return trimmed ? truncateUtf8(trimmed, maxBytes) : null;
+  if (!trimmed) return null;
+  const clean = redact
+    ? redactText(trimmed, knownSecrets, { placeholder: "[REDACTED]" })
+    : trimmed;
+  return truncateUtf8(clean, maxBytes);
 }
 
 function sanitizeSeq(value: unknown): number | null {
@@ -152,28 +244,32 @@ function sanitizeSeq(value: unknown): number | null {
 
 export function projectDiagnosticEntry(
   input: DiagnosticJournalInput,
+  knownSecrets: readonly (string | undefined)[] = [],
 ): DiagnosticJournalEntry {
   const base: DiagnosticJournalEntry = {
     schemaVersion: 1,
-    eventId: sanitizeOptionalString(input.eventId, 128) ?? randomUUID(),
+    eventId:
+      sanitizeOptionalString(input.eventId, 128, [], false) ?? randomUUID(),
     observedAt:
-      sanitizeOptionalString(input.observedAt, 64) ?? new Date().toISOString(),
+      sanitizeOptionalString(input.observedAt, 64, [], false) ??
+      new Date().toISOString(),
     source: input.source,
     swarm: {
-      alias: sanitizeOptionalString(input.swarm.alias, 128),
-      url: sanitizeOptionalString(input.swarm.url, 512),
-      owner: sanitizeOptionalString(input.swarm.owner, 256),
-      swarmId: sanitizeOptionalString(input.swarm.swarmId, 64),
+      alias: sanitizeOptionalString(input.swarm.alias, 128, knownSecrets),
+      url: sanitizeOptionalString(input.swarm.url, 512, knownSecrets),
+      owner: sanitizeOptionalString(input.swarm.owner, 256, knownSecrets),
+      swarmId: sanitizeOptionalString(input.swarm.swarmId, 64, [], false),
     },
-    operation: sanitizeOptionalString(input.operation, 128) ?? "unknown",
+    operation:
+      sanitizeOptionalString(input.operation, 128, knownSecrets) ?? "unknown",
     status: input.status,
-    path: sanitizeOptionalString(input.path, 1024),
-    expectedCid: sanitizeOptionalString(input.expectedCid, 128),
-    actualCid: sanitizeOptionalString(input.actualCid, 128),
+    path: sanitizeOptionalString(input.path, 1024, knownSecrets),
+    expectedCid: sanitizeOptionalString(input.expectedCid, 128, [], false),
+    actualCid: sanitizeOptionalString(input.actualCid, 128, [], false),
     seq: sanitizeSeq(input.seq),
-    headCid: sanitizeOptionalString(input.headCid, 128),
-    code: sanitizeOptionalString(input.code, 128),
-    message: sanitizeOptionalString(input.message, 2048),
+    headCid: sanitizeOptionalString(input.headCid, 128, [], false),
+    code: sanitizeOptionalString(input.code, 128, knownSecrets),
+    message: sanitizeOptionalString(input.message, 2048, knownSecrets),
     mergeEvidence: input.mergeEvidence === "explicit" ? "explicit" : "unknown",
   };
   if (
@@ -192,9 +288,12 @@ export function projectDiagnosticEntry(
 export function recordDiagnosticEvent(
   stateDir: string,
   input: DiagnosticJournalInput,
-  options: { onDiagnostic?: (message: string) => void } = {},
+  options: {
+    onDiagnostic?: (message: string) => void;
+    secrets?: readonly (string | undefined)[];
+  } = {},
 ): DiagnosticJournalEntry | null {
-  const entry = projectDiagnosticEntry(input);
+  const entry = projectDiagnosticEntry(input, options.secrets);
   let db: DatabaseSync | undefined;
   try {
     db = openJournalDb(stateDir);
@@ -323,14 +422,29 @@ export function queryDiagnosticEvents(
 export function recordHubHealthObservation(
   stateDir: string,
   observation: HubHealthObservation,
-  options: { onDiagnostic?: (message: string) => void } = {},
+  options: {
+    onDiagnostic?: (message: string) => void;
+    secrets?: readonly (string | undefined)[];
+  } = {},
 ): void {
+  const secrets = options.secrets ?? [];
+  const sanitized: HubHealthObservation = {
+    ...observation,
+    url:
+      sanitizeOptionalString(observation.url, 512, secrets) ?? observation.url,
+    errorCode: sanitizeOptionalString(observation.errorCode, 128, secrets),
+    errorMessage: sanitizeOptionalString(
+      observation.errorMessage,
+      2048,
+      secrets,
+    ),
+  };
   let db: DatabaseSync | undefined;
   try {
     db = openJournalDb(stateDir);
     db.prepare(
       "INSERT OR REPLACE INTO hub_health_observations(key, payload) VALUES(?, ?)",
-    ).run(observation.key, JSON.stringify(observation));
+    ).run(sanitized.key, JSON.stringify(sanitized));
   } catch (error) {
     options.onDiagnostic?.(
       `Hub health observation write failed: ${error instanceof Error ? error.message : String(error)}`,

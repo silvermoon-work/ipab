@@ -27,6 +27,8 @@ import {
   listUnixfsDirectoryLinks,
   normalizeSwarmFsPath,
   resolveUnixfsPath,
+  walkUnixfsNames,
+  walkUnixfsTree,
 } from "../src/unixfs.js";
 
 const tempDirs: string[] = [];
@@ -608,6 +610,133 @@ describe("@ipab/hub-protocol/unixfs (TC-02)", { tags: ["unit"] }, () => {
         aCid.toString(),
         bCid.toString(),
       ]);
+    } finally {
+      await store.close();
+    }
+  });
+
+  it("walks UnixFS names and full trees with bundle boundaries, unreachable subtrees, and depth/node limits (ARCH-027)", async () => {
+    const store = await createTempStore();
+    try {
+      const manifest = await putRaw(store, "title: sample\n");
+      const type = await putRaw(store, "contentType: application/json\n");
+      const data = await putRaw(store, '{"ok":true}');
+      const innerDir = await encodeUnixfsDirectory([
+        { Name: ".bundle.yaml", Hash: manifest, Tsize: 14 },
+        { Name: ".bundle-type.yaml", Hash: type, Tsize: 30 },
+        { Name: "data.json", Hash: data, Tsize: 11 },
+      ]);
+      await store.put(innerDir.cid, innerDir.bytes);
+
+      const outerDir = await encodeUnixfsDirectory([
+        { Name: ".bundle.yaml", Hash: manifest, Tsize: 14 },
+        { Name: ".bundle-type.yaml", Hash: type, Tsize: 30 },
+        { Name: "nested", Hash: innerDir.cid, Tsize: innerDir.tsize },
+      ]);
+      await store.put(outerDir.cid, outerDir.bytes);
+
+      const pbFileBytes = dagPb.encode(
+        dagPb.prepare({
+          Data: new UnixFS({
+            type: "file",
+            data: new TextEncoder().encode("chunk"),
+          }).marshal(),
+          Links: [],
+        }),
+      );
+      const pbFileCid = CID.createV1(
+        dagPb.code,
+        await sha256.digest(pbFileBytes),
+      );
+      await store.put(pbFileCid, pbFileBytes);
+
+      const cborBytes = new TextEncoder().encode("cbor");
+      const cborCid = CID.createV1(0x71, await sha256.digest(cborBytes));
+      await store.put(cborCid, cborBytes);
+
+      const plainPbBytes = dagPb.encode(dagPb.prepare({ Links: [] }));
+      const plainPbCid = CID.createV1(
+        dagPb.code,
+        await sha256.digest(plainPbBytes),
+      );
+      await store.put(plainPbCid, plainPbBytes);
+
+      const missingCid = CID.createV1(
+        dagPb.code,
+        await sha256.digest(new TextEncoder().encode("missing-subtree")),
+      );
+
+      const root = await encodeUnixfsDirectory([
+        { Name: ".bundle.yaml", Hash: manifest, Tsize: 14 },
+        { Name: "bundle", Hash: outerDir.cid, Tsize: outerDir.tsize },
+        { Name: "chunked", Hash: pbFileCid, Tsize: pbFileBytes.byteLength },
+        { Name: "cbor", Hash: cborCid, Tsize: cborBytes.byteLength },
+        { Name: "plain", Hash: plainPbCid, Tsize: plainPbBytes.byteLength },
+        { Name: "raw.txt", Hash: data, Tsize: 11 },
+        { Name: "offline", Hash: missingCid, Tsize: 42 },
+      ]);
+      await store.put(root.cid, root.bytes);
+
+      const namesFull = await walkUnixfsNames(store, root.cid, {
+        skipRootFiles: new Set([".bundle.yaml"]),
+      });
+      expect(namesFull.skippedSubtrees).toBe(1);
+      expect(namesFull.truncated).toBe(false);
+      expect(namesFull.entries.map((e) => e.name)).toEqual([
+        "bundle",
+        "bundle/nested",
+        "cbor",
+        "chunked",
+        "plain",
+        "raw.txt",
+      ]);
+
+      const namesStopped = await walkUnixfsNames(store, root.cid, {
+        skipRootFiles: new Set([".bundle.yaml"]),
+        prefix: "p",
+        stopAtBundle: true,
+      });
+      expect(namesStopped.entries.map((e) => e.name)).toEqual([
+        "p/bundle",
+        "p/cbor",
+        "p/chunked",
+        "p/plain",
+        "p/raw.txt",
+      ]);
+
+      expect(
+        (await walkUnixfsNames(store, root.cid, { maxDepth: -1 })).truncated,
+      ).toBe(true);
+      expect((await walkUnixfsNames(store, missingCid)).skippedSubtrees).toBe(
+        1,
+      );
+      expect((await walkUnixfsNames(store, pbFileCid)).entries).toEqual([]);
+
+      const tree = await walkUnixfsTree(store, root.cid, {
+        skipRootFiles: new Set([".bundle.yaml"]),
+        prefix: "root",
+      });
+      expect(tree.skippedSubtrees).toBe(1);
+      expect(tree.truncated).toBe(false);
+      expect(tree.entries.map((e) => [e.path, e.kind])).toEqual([
+        ["root/bundle", "directory"],
+        ["root/bundle/.bundle-type.yaml", "raw"],
+        ["root/bundle/.bundle.yaml", "raw"],
+        ["root/bundle/nested", "directory"],
+        ["root/bundle/nested/.bundle-type.yaml", "raw"],
+        ["root/bundle/nested/.bundle.yaml", "raw"],
+        ["root/bundle/nested/data.json", "raw"],
+        ["root/cbor", "other"],
+        ["root/chunked", "file"],
+        ["root/plain", "other"],
+        ["root/raw.txt", "raw"],
+      ]);
+
+      expect(
+        (await walkUnixfsTree(store, root.cid, { maxDepth: 0 })).truncated,
+      ).toBe(true);
+      expect((await walkUnixfsTree(store, missingCid)).skippedSubtrees).toBe(1);
+      expect((await walkUnixfsTree(store, pbFileCid)).entries).toEqual([]);
     } finally {
       await store.close();
     }

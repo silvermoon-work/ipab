@@ -88,6 +88,7 @@ vi.mock("../src/state-storage-windows.js", () => ({
     if (action === "prepare") mkdirSync(root, { recursive: true });
     return false;
   },
+  protectWindowsPrivateFiles: () => {},
 }));
 
 async function newIdentity(): Promise<Identity> {

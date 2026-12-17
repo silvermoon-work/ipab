@@ -55,10 +55,11 @@ ipab fs publish notes/welcome ./README.md
 ipab fs ls --recursive
 ipab fs stat notes/welcome
 
-# 如需系统控制台（System Console），从 silvermoon-work/ipab-apps Releases 下载 app.console.car 导入后配置：
-# ipab bundle import ./app.console.car
+# 如需系统控制台（System Console），从 silvermoon-work/ipab-apps Releases 下载 app.console.car 作为普通 App 安装到 local Swarm：
+# ipab app set console ./app.console.car --swarm local
+# 可选：授予该精确规范 CID 本地宿主控制面特权（ipab/apps/console 本身绝不授予特权）：
 # ipab config set console.cid <CID>
-# ipab exec builtin://console
+# ipab exec console
 ```
 
 ### 3. 接入 AI Agent（MCP Server）
@@ -181,7 +182,21 @@ ipab profile set --name "Alice (Work)" --swarm work
   默认开放受限 `scoped-app` 路径，无需声明顶层 `capabilities`、配置白名单或因
   App 升级重启 Daemon；运行时严格限制为 `kind: "target"`（可读 CID 或已授权
   Swarm `ipab://` URI）、禁止自嵌入与成环、强制沙箱 iframe 与父会话级联回收，
-  且绝不授予 `builtin://console` 系统控制台权限。
+  且绝不授予系统控制台控制面特权（仅本地宿主配置 `console.cid` /
+  `IPAB_CONSOLE_CID` 与启动的规范 App CID 精确匹配时，才授予
+  `daemon.observe`、`session.close`、`session.note.edit` 与
+  `privileged-console` `session.embed`；`ipab/apps/console` 本身绝不授予特权）。
+- 全 App 引用入口（`ipab exec`、`session_exec`、`ipab open --app`、
+  `session_open(app)`、`ipab app inspect`、`app_inspect`、`ipab binding set`、
+  `binding_set`）均统一支持裸 `<name>` App 短名（先识别
+  `ipab://`、`ipfs://<CID>`、
+  精确 CID 与显式本地路径 `./`/`../`/绝对路径/`*.car`，合法裸 `<name>` 优先解析
+  `ipab/apps/<name>` 而不被 CLI 当前目录同名文件夹劫持；启动入口未显式指定
+  `--swarm`/`swarm` 且默认 Swarm 非 `local` 未命中时回退 `local` Swarm 的
+  `ipab/apps/<name>`，再回退 CLI 当前目录同名文件夹）。`builtin://`
+  严格仅用于随包分发的内核 Schema（`builtin://schema/node-app.v1`、`builtin://schema/project-template.v1`），任何
+  `builtin://<app>`（含 `builtin://console`）均被拒绝并返回
+  `INVALID_BUILTIN_URI`。
 - `exec` 在 `APP` 之后的所有参数原样透传给 App（IPAB 自身选项须放在 `APP`
   之前）。
 
@@ -204,8 +219,11 @@ ipab profile set --name "Alice (Work)" --swarm work
   `@ipab/bundle-preview-ui`）。SDK 的 App 侧薄运行时依赖并兼容重导出核心
   `@ipab/app-protocol`；CLI／Daemon 生产只依赖协议，不依赖 SDK 实现。
 - [`silvermoon-work/ipab-apps`](https://github.com/silvermoon-work/ipab-apps)：官方
-  Apps（经 GitHub Releases 独立交付 `app.console.car` 等，用户按需下载导入并通
-  过 `ipab config set console.cid <CID>` 启用 `builtin://console`；`skills/ipab`
+  Apps（经 GitHub Releases 独立交付 `app.console.car` 等，用户按需作为普通 App
+  安装至 `local` Swarm：`ipab app set console ./app.console.car --swarm local`，
+  可选配置 `ipab config set console.cid <CID>`（或 `IPAB_CONSOLE_CID`）授予精确
+  CID 级本地宿主控制面特权后直接通过 `ipab exec console` 或 MCP
+  `session_exec({ app: "console", openBrowser: false })` 启动；`skills/ipab`
   直接随核心仓离线打包进 `@ipab/cli`）。
 - [`silvermoon-work/ipab-testlab`](https://github.com/silvermoon-work/ipab-testlab)：离线
   Docker Testlab 与跨设备集成验收环境。

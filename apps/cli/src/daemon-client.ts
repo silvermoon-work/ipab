@@ -1,9 +1,11 @@
+import { randomUUID } from "node:crypto";
 import { request as httpRequest } from "node:http";
 import {
   daemonClientEndpoint,
   ensureDaemon,
   type DaemonClientEndpointInfo,
 } from "./daemon.js";
+import { REQUEST_ID_HEADER } from "./daemon-telemetry.js";
 import {
   decodeIpcValue,
   encodeIpcValue,
@@ -92,6 +94,7 @@ export type BindingRequest =
       swarm: string;
       schema: string;
       app: string;
+      appLocalFallbackPath?: string | undefined;
       argv?: string[];
       replace?: boolean;
     } & ({ swarms?: never } | { swarms: [string, ...string[]] }))
@@ -134,6 +137,7 @@ export interface DaemonClientOptions {
 export interface DaemonRequestOptions {
   signal?: AbortSignal;
   ndjson?: boolean;
+  requestId?: string;
   onDiagnostic?: (text: string, progress?: boolean) => void;
 }
 
@@ -251,9 +255,11 @@ export class DaemonClient {
     options: DaemonRequestOptions = {},
   ): Promise<T> {
     const endpoint = await this.resolveEndpoint();
+    const requestId = options.requestId ?? randomUUID();
     const headers: Record<string, string> = {
       host: `127.0.0.1:${endpoint.port}`,
       authorization: `Bearer ${endpoint.token}`,
+      [REQUEST_ID_HEADER]: requestId,
       accept: options.ndjson
         ? "application/x-ndjson, application/json"
         : "application/json",
@@ -314,9 +320,11 @@ export class DaemonClient {
     abort: () => void;
   }> {
     const endpoint = await this.resolveEndpoint();
+    const requestId = options.requestId ?? randomUUID();
     const headers: Record<string, string> = {
       host: `127.0.0.1:${endpoint.port}`,
       authorization: `Bearer ${endpoint.token}`,
+      [REQUEST_ID_HEADER]: requestId,
       accept: "application/octet-stream, application/json",
     };
     let serializedBody: string | undefined;
@@ -1154,6 +1162,7 @@ export class DaemonClient {
       params: {
         swarm: string;
         app: string;
+        appLocalFallbackPath?: string | undefined;
         refresh?: boolean | undefined;
       },
       options?: DaemonRequestOptions,
@@ -1252,7 +1261,6 @@ export class DaemonClient {
         appTitle?: string | null;
         appDescription?: string | null;
         source: string;
-        builtinDefault: boolean;
         schema?: SchemaSummary;
         defaultApp?: AppCompactSummary | null;
         candidateApps?: readonly AppCompactSummary[];
@@ -1799,7 +1807,9 @@ export class DaemonClient {
       params: {
         target: string;
         swarm?: string;
+        swarmExplicit?: boolean;
         app?: string;
+        appLocalFallbackPath?: string;
         openBrowser?: boolean;
         refresh?: boolean;
         newSession?: boolean;
@@ -1819,8 +1829,10 @@ export class DaemonClient {
     exec: (
       params: {
         app: string;
+        appLocalFallbackPath?: string;
         argv?: readonly string[];
         swarm?: string;
+        swarmExplicit?: boolean;
         openBrowser?: boolean;
         refresh?: boolean;
         log?: boolean;

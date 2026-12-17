@@ -34,7 +34,6 @@ import { ContextHandler, ContextServer } from "../src/ipc.js";
 import { Ownership } from "../src/history.js";
 import { appSchemaCid, CHUNK_BYTES, OutputSpace } from "../src/space.js";
 import { State } from "../src/state.js";
-import { builtinContent } from "../src/builtins.js";
 import { fixture, importFiles } from "./helpers.js";
 
 class MockIpcTransport extends EventEmitter {
@@ -185,7 +184,7 @@ describe(
 
     beforeEach(async () => {
       work = await fixture();
-      state = new State(work.stateDir, (await builtinContent()).apps);
+      state = new State(work.stateDir);
       owner = await Ownership.create(state, work.store, "abi-ipc", "abi-stage");
       output = new OutputSpace(work.store, owner, "abi-stage");
       transport = new MockIpcTransport();

@@ -23,7 +23,7 @@ import {
   isBuiltinUri,
   parseBuiltinUri,
 } from "../src/builtin-uri.js";
-import { builtinContent, resolveReservedBuiltinApp } from "../src/builtins.js";
+import { builtinContent } from "../src/builtins.js";
 import { DaemonService, createDaemonApiHandler } from "../src/daemon-api.js";
 import { serveDaemon, stopDaemon } from "../src/daemon.js";
 import { accountIdentity } from "../src/identity.js";
@@ -198,7 +198,7 @@ describe(
         ["fs", "search", "q", "--all"],
         ["open", cid, "--open"],
         ["open", cid, "--no-open"],
-        ["exec", "--no-open", "builtin://console"],
+        ["exec", "--no-open", "console"],
         ["session", "view", "s1", "--no-open"],
         ["profile", "--name", "Alice"],
         ["profile", "set"],
@@ -419,7 +419,7 @@ describe(
         "local",
         "--wait",
         "--no-browser",
-        "builtin://console",
+        "console",
         "--json",
         "--swarm",
         "other",
@@ -438,7 +438,7 @@ describe(
       });
       expect(execParsed.help).toBe(false);
       expect(execParsed.positional).toEqual([
-        "builtin://console",
+        "console",
         "--json",
         "--swarm",
         "other",
@@ -459,28 +459,25 @@ describe(
       ).toThrow(expect.objectContaining({ exitCode: 2 }));
     });
 
-    it("I29/I30: parses builtin:// URIs and rejects legacy builtin: prefixes", async () => {
-      expect(isBuiltinUri("builtin://console")).toBe(true);
-      expect(isBuiltinUri("builtin://swarm-explorer")).toBe(true);
+    it("I29/I30: parses builtin://schema/* URIs and rejects builtin://<app> and legacy builtin: prefixes", async () => {
+      expect(isBuiltinUri("builtin://console")).toBe(false);
+      expect(isBuiltinUri("builtin://swarm-explorer")).toBe(false);
       expect(isBuiltinUri("builtin://schema/node-app.v1")).toBe(true);
       expect(isBuiltinUri("builtin://schema/project-template.v1")).toBe(true);
-      for (const reserved of [
+      for (const disallowed of [
+        "builtin://console",
+        "builtin://swarm-explorer",
         "builtin://schema",
         "builtin://app",
         "builtin://template",
         "builtin://skill",
       ]) {
-        expect(isBuiltinUri(reserved)).toBe(false);
-        expect(() => parseBuiltinUri(reserved)).toThrow(
+        expect(isBuiltinUri(disallowed)).toBe(false);
+        expect(() => parseBuiltinUri(disallowed)).toThrow(
           expect.objectContaining({ exitCode: 2, code: "INVALID_BUILTIN_URI" }),
         );
       }
 
-      expect(parseBuiltinUri("builtin://console")).toEqual({
-        kind: "app",
-        name: "console",
-        uri: "builtin://console",
-      });
       expect(parseBuiltinUri("builtin://schema/node-app.v1")).toEqual({
         kind: "schema",
         name: "node-app.v1",
@@ -493,9 +490,8 @@ describe(
       ).toBeTruthy();
 
       const builtins = await builtinContent();
-      expect(
-        resolveReservedBuiltinApp("builtin://console", builtins),
-      ).toBeNull();
+      expect(Object.keys(builtins)).toEqual(["blocks"]);
+      expect(builtins.blocks.size).toBe(2);
 
       // Legacy builtin: prefixes are recognized as builtin references and rejected with INVALID_BUILTIN_URI
       for (const legacy of [
@@ -539,9 +535,41 @@ describe(
       ]) {
         expect(combined).not.toContain(forbidden);
       }
-      expect(combined).toContain("builtin://console");
+      expect(combined).toContain("ipab exec console");
       expect(combined).toContain("ipab fs get");
       expect(combined).toContain("ipab session list");
+    });
+
+    it("DR-07: CLI root and subcommand help omit builtin://<app> while preserving builtin://schema/*", () => {
+      const paths = [
+        "",
+        "fs get",
+        "open",
+        "exec",
+        "session list",
+        "session rm",
+        "app inspect",
+        "app set",
+        "binding set",
+      ] as const;
+
+      for (const path of paths) {
+        const rendered = help(path);
+        expect(rendered, path || "root").not.toContain("builtin://console");
+        expect(rendered, path || "root").not.toContain("builtin://<app>");
+        expect(rendered, path || "root").not.toContain("builtin://<name>");
+      }
+
+      const rootHelp = help("");
+      expect(rootHelp).toContain("builtin://schema/node-app.v1");
+      expect(rootHelp).toContain("builtin://schema/project-template.v1");
+
+      expect(help("exec")).toContain("ipab exec console");
+      expect(help("exec")).toContain("ipab/apps/<name>");
+      expect(help("open")).toContain("ipab/apps/<name>");
+      expect(help("app inspect")).toContain("ipab/apps/<name>");
+      expect(help("binding set")).toContain("console");
+      expect(help("fs get")).toContain("builtin://schema/<name>");
     });
   },
 );
@@ -721,26 +749,41 @@ describe(
         raw: true,
       });
 
-      // 6. I12: Export builtin://console via configured console.cid
+      // 6. I12: Export installed Console via ipab://local/ipab/apps/console and reject builtin://console
       const consoleCid = await consoleFixtureApp(work.store);
-      const setConsole = await cli(work.stateDir, [
-        "config",
+      const installConsole = await cli(work.stateDir, [
+        "app",
         "set",
-        "console.cid",
+        "console",
         consoleCid,
+        "--swarm",
+        "local",
       ]);
-      expect(setConsole.code, setConsole.err).toBe(0);
-      const consoleOut = join(work.root, "builtin-console-out");
+      expect(installConsole.code, installConsole.err).toBe(0);
+      const consoleOut = join(work.root, "installed-console-out");
       const gotConsole = await cli(work.stateDir, [
         "fs",
         "get",
-        "builtin://console",
+        "ipab://local/ipab/apps/console",
         "-o",
         consoleOut,
         "--json",
       ]);
       expect(gotConsole.code, gotConsole.err).toBe(0);
       expect(existsSync(join(consoleOut, ".bundle.yaml"))).toBe(true);
+
+      const rejectedBuiltin = await cli(work.stateDir, [
+        "fs",
+        "get",
+        "builtin://console",
+        "-o",
+        join(work.root, "rejected-builtin-out"),
+        "--json",
+      ]);
+      expect(rejectedBuiltin.code).toBe(2);
+      expect(JSON.parse(rejectedBuiltin.out)).toMatchObject({
+        code: "INVALID_BUILTIN_URI",
+      });
 
       // 7. I09 step 5: ipfs://<fileCid> export
       const ipfsOut = join(work.root, "ipfs-out");
@@ -1050,12 +1093,24 @@ describe(
         try {
           const consoleCid = await consoleFixtureApp(harness.store);
           harness.service.state.setConfig("console.cid", consoleCid);
-          // 1. Launch builtin://console via CLI exec --no-browser --json
+          expect(
+            (
+              await cli(harness.stateDir, [
+                "app",
+                "set",
+                "console",
+                consoleCid,
+                "--swarm",
+                "local",
+              ])
+            ).code,
+          ).toBe(0);
+          // 1. Launch installed console via CLI exec --no-browser --json console
           const launched = await cli(harness.stateDir, [
             "exec",
             "--no-browser",
             "--json",
-            "builtin://console",
+            "console",
           ]);
           expect(launched.code, launched.err).toBe(0);
           const sessionId = (JSON.parse(launched.out) as { sessionId: string })
@@ -1133,7 +1188,7 @@ describe(
             "exec",
             "--no-browser",
             "--json",
-            "builtin://console",
+            "console",
           ]);
           expect(launched2.code, launched2.err).toBe(0);
           const sessionId2 = (
@@ -1154,7 +1209,7 @@ describe(
           const mcpClient = await harness.connectClient({ name: "i40-test" });
           const launched3 = await mcpClient.callTool({
             name: "session_exec",
-            arguments: { app: "builtin://console", openBrowser: false },
+            arguments: { app: "console", openBrowser: false },
           });
           expect(launched3.isError).toBeFalsy();
           const sessionId3 = (

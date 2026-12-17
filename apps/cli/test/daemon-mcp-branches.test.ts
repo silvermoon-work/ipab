@@ -2615,5 +2615,47 @@ describe(
       expect(mcpServer.activeViewportCount()).toBe(1);
       await mcpServer.close();
     });
+
+    it("forwards AbortSignal from session_ui_wait to registry.waitForSessionEvent (ARCH-037)", async () => {
+      const waitForSessionEvent = vi.fn(
+        (
+          sessionId: string,
+          _afterSeq?: number,
+          _timeoutMs?: number,
+          signal?: AbortSignal,
+        ) =>
+          Promise.resolve({
+            event: {
+              sessionId,
+              eventSeq: 1,
+              status: "active" as const,
+              revision: 0,
+              targetBaseCid: null,
+              saved: false,
+              outputCid: null,
+              error: null,
+              updatedAt: "2026-12-17T00:00:00.000Z",
+            },
+            changed: Boolean(signal?.aborted),
+          }),
+      );
+      const { backend } = createStubBackend({
+        sessionRegistry: { waitForSessionEvent },
+      });
+      const mcpServer = new DaemonMcpServer({ backend });
+      const abortController = new AbortController();
+      await mcpServer.dispatchTool(
+        "session_ui_wait",
+        { sessionId: "s-wait", afterSeq: 0, timeoutMs: 5_000 },
+        "vp-1",
+        abortController.signal,
+      );
+      expect(waitForSessionEvent).toHaveBeenCalledExactlyOnceWith(
+        "s-wait",
+        0,
+        5_000,
+        abortController.signal,
+      );
+    });
   },
 );

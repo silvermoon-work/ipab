@@ -13,7 +13,10 @@ import { parse as parseYaml } from "yaml";
 import {
   allowedLoopbackHost,
   normalizeRelativeAssetPath,
+  parseHttpRangeHeader,
+  type ParsedHttpRange,
 } from "./daemon-static-assets.js";
+export { parseHttpRangeHeader, type ParsedHttpRange };
 import {
   DEFAULT_MAX_GLOBAL_STATIC_MOUNTS,
   DEFAULT_MAX_STATIC_EXCLUDE_PATHS,
@@ -177,16 +180,6 @@ export interface StaticContentHttpHandlerOptions {
   readonly getPort?: (() => number | null) | undefined;
 }
 
-export type ParsedHttpRange =
-  | { readonly kind: "full" }
-  | {
-      readonly kind: "partial";
-      readonly start: number;
-      readonly end: number;
-      readonly length: number;
-    }
-  | { readonly kind: "unsatisfiable" };
-
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
@@ -228,86 +221,6 @@ export function mimeTypeForStaticContent(
   const table =
     mode === "document" ? DOCUMENT_MIME_BY_EXTENSION : ASSETS_MIME_BY_EXTENSION;
   return table[ext] ?? null;
-}
-
-/**
- * Parses an HTTP `Range` request header according to RFC 9110 §14.1.2.
- *
- * - Missing header -> `full` (`200 OK`)
- * - Multi-range (comma-separated) -> `full` (`200 OK`, ignored per RFC 9110)
- * - 0-byte representation with any single range -> `unsatisfiable` (`416`)
- * - Single valid byte range -> `partial` (`206 Partial Content`)
- * - Syntactically invalid or out-of-bounds single range -> `unsatisfiable` (`416`)
- */
-export function parseHttpRangeHeader(
-  header: string | undefined,
-  totalSize: number,
-): ParsedHttpRange {
-  if (header === undefined) {
-    return { kind: "full" };
-  }
-  const trimmed = header.trim();
-  if (!/^bytes=/i.test(trimmed)) {
-    return { kind: "unsatisfiable" };
-  }
-  const spec = trimmed.slice(6).trim();
-  if (spec.length === 0) {
-    return { kind: "unsatisfiable" };
-  }
-  const parts = spec.split(",");
-  if (parts.length > 1) {
-    return { kind: "full" };
-  }
-  if (totalSize === 0) {
-    return { kind: "unsatisfiable" };
-  }
-  const single = parts[0]!.trim();
-  const match = /^(\d*)-(\d*)$/.exec(single);
-  if (!match) {
-    return { kind: "unsatisfiable" };
-  }
-  const startRaw = match[1]!;
-  const endRaw = match[2]!;
-  if (startRaw.length === 0 && endRaw.length === 0) {
-    return { kind: "unsatisfiable" };
-  }
-
-  let start: number;
-  let end: number;
-  if (startRaw.length === 0) {
-    const suffix = Number(endRaw);
-    if (!Number.isSafeInteger(suffix) || suffix <= 0) {
-      return { kind: "unsatisfiable" };
-    }
-    start = Math.max(0, totalSize - suffix);
-    end = totalSize - 1;
-  } else if (endRaw.length === 0) {
-    start = Number(startRaw);
-    if (!Number.isSafeInteger(start) || start < 0 || start >= totalSize) {
-      return { kind: "unsatisfiable" };
-    }
-    end = totalSize - 1;
-  } else {
-    start = Number(startRaw);
-    end = Number(endRaw);
-    if (
-      !Number.isSafeInteger(start) ||
-      !Number.isSafeInteger(end) ||
-      start < 0 ||
-      start >= totalSize ||
-      end < start
-    ) {
-      return { kind: "unsatisfiable" };
-    }
-    end = Math.min(end, totalSize - 1);
-  }
-
-  return {
-    kind: "partial",
-    start,
-    end,
-    length: end - start + 1,
-  };
 }
 
 export function buildDocumentStaticContentCsp(

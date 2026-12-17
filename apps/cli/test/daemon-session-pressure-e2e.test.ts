@@ -609,6 +609,11 @@ describe(
           stateDir: harness.stateDir,
           autoStart: false,
         });
+        await client.swarms.fsSet({
+          swarm: "local",
+          path: "ipab/apps/console",
+          cid: consoleCid,
+        });
 
         // 1. Launch 2 real Node App sessions: A (accepts shutdown) & B (rejects shutdown)
         const sA = await client.sessions.exec({
@@ -740,7 +745,7 @@ describe(
         ).toBe(true);
 
         // 4. Retain D as well -> all 2 normal slots are background_retained; ordinary App fails with 429,
-        //    but builtin://console succeeds via canonical reserved management slot!
+        //    but bare "console" App succeeds via canonical reserved management slot!
         await client.setSessionRetention(idD, {
           reason: "Operator holding D",
           ttlSeconds: 600,
@@ -764,7 +769,7 @@ describe(
         });
 
         const consoleSession = await client.sessions.exec({
-          app: "builtin://console",
+          app: "console",
           openBrowser: false,
         });
         expect(consoleSession.session.sessionId).toBeTruthy();

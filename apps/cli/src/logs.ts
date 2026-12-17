@@ -9,6 +9,7 @@ import {
 import { join } from "node:path";
 import type { Readable, Writable } from "node:stream";
 import { HostError } from "./errors.js";
+import { redactText, redactWindowSlice } from "./redaction.js";
 
 async function directory(path: string): Promise<boolean> {
   try {
@@ -249,112 +250,28 @@ export class ExecutionLogs {
 
 export const LOG_PAGE_MAX_BYTES = 16 * 1024;
 export const LOG_SUMMARY_MAX_BYTES = 2 * 1024;
-const LOG_OVERLAP_BYTES = 512;
-const SENSITIVE_KEY_PATTERN =
-  /((?:authorization|bearer|token|secret|password|passwd|api[_-]?key|private[_-]?key|x-ipab-web)\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s,;]+)/gi;
-const BEARER_PATTERN = /\b(Bearer\s+)[A-Za-z0-9._~+/=-]{4,}/gi;
+const LOG_OVERLAP_BYTES = 2560;
 
 export function redactSensitiveText(
   input: string,
   knownSecrets: readonly string[] = [],
 ): string {
-  // Check ultra-long sensitive lines first before regex replacements shorten them.
-  let output = input
-    .split("\n")
-    .map((line) => {
-      if (
-        line.length > 2048 &&
-        /(?:bearer|token|secret|password|authorization|private[_-]?key)/i.test(
-          line,
-        )
-      ) {
-        return "[REDACTED_LONG_SENSITIVE_LINE]";
-      }
-      return line;
-    })
-    .join("\n");
-  for (const secret of knownSecrets) {
-    if (secret && secret.length >= 4 && output.includes(secret)) {
-      output = output.split(secret).join("[REDACTED]");
-    }
-  }
-  output = output.replace(BEARER_PATTERN, "$1[REDACTED]");
-  output = output.replace(SENSITIVE_KEY_PATTERN, "$1[REDACTED]");
-  return output;
+  return redactText(input, knownSecrets, { placeholder: "[REDACTED]" });
 }
 
-function findSensitiveRanges(
-  text: string,
-  knownSecrets: readonly string[],
-): Array<{ start: number; end: number }> {
-  const ranges: Array<{ start: number; end: number }> = [];
-  for (const secret of knownSecrets) {
-    if (!secret || secret.length < 4) continue;
-    let from = 0;
-    for (;;) {
-      const idx = text.indexOf(secret, from);
-      if (idx < 0) break;
-      ranges.push({ start: idx, end: idx + secret.length });
-      from = idx + secret.length;
-    }
-  }
-  for (const pattern of [BEARER_PATTERN, SENSITIVE_KEY_PATTERN]) {
-    const regex = new RegExp(pattern.source, pattern.flags);
-    for (const match of text.matchAll(regex)) {
-      const prefixLen = match[1]?.length ?? 0;
-      const start = match.index + prefixLen;
-      const end = match.index + match[0].length;
-      if (end > start) ranges.push({ start, end });
-    }
-  }
-  if (ranges.length <= 1) return ranges;
-  ranges.sort((a, b) => a.start - b.start || a.end - b.end);
-  const merged: Array<{ start: number; end: number }> = [ranges[0]!];
-  for (let i = 1; i < ranges.length; i++) {
-    const prev = merged[merged.length - 1]!;
-    const cur = ranges[i]!;
-    if (cur.start <= prev.end) {
-      prev.end = Math.max(prev.end, cur.end);
-    } else {
-      merged.push(cur);
-    }
-  }
-  return merged;
+function utf8LeadExpectedLength(byte: number): number {
+  if ((byte & 0x80) === 0) return 1;
+  if ((byte & 0xe0) === 0xc0) return 2;
+  if ((byte & 0xf0) === 0xe0) return 3;
+  if ((byte & 0xf8) === 0xf0) return 4;
+  return 1;
 }
 
-function sliceRedactedWindow(
-  fullText: string,
-  coreStart: number,
-  coreEnd: number,
-  knownSecrets: readonly string[],
-): string {
-  const ranges = findSensitiveRanges(fullText, knownSecrets);
-  let cursor = coreStart;
-  let out = "";
-  for (const range of ranges) {
-    if (range.end <= coreStart) continue;
-    if (range.start >= coreEnd) break;
-    if (range.start > cursor) {
-      out += fullText.slice(cursor, Math.min(range.start, coreEnd));
-    }
-    // Emit [REDACTED] once when the sensitive span starts inside this window,
-    // or at window start if a boundary-spanning secret started in the overlap prefix.
-    if (range.start >= coreStart || cursor === coreStart) {
-      out += "[REDACTED]";
-    }
-    cursor = Math.min(coreEnd, range.end);
-  }
-  if (cursor < coreEnd) {
-    out += fullText.slice(cursor, coreEnd);
-  }
-  return out;
-}
-
-function trimUtf8Boundaries(
+function utf8BoundaryOffsets(
   buf: Buffer,
   trimStart: boolean,
   trimEnd: boolean,
-): Buffer {
+): { start: number; end: number } {
   let start = 0;
   let end = buf.length;
   if (trimStart) {
@@ -366,13 +283,18 @@ function trimUtf8Boundaries(
     while (lead > start && end - lead < 4 && (buf[lead]! & 0xc0) === 0x80) {
       lead--;
     }
-    const byte = buf[lead]!;
-    let expected = 1;
-    if ((byte & 0xe0) === 0xc0) expected = 2;
-    else if ((byte & 0xf0) === 0xe0) expected = 3;
-    else if ((byte & 0xf8) === 0xf0) expected = 4;
+    const expected = utf8LeadExpectedLength(buf[lead]!);
     if (lead + expected > end) end = lead;
   }
+  return { start, end };
+}
+
+function trimUtf8Boundaries(
+  buf: Buffer,
+  trimStart: boolean,
+  trimEnd: boolean,
+): Buffer {
+  const { start, end } = utf8BoundaryOffsets(buf, trimStart, trimEnd);
   return buf.subarray(start, end);
 }
 
@@ -501,41 +423,55 @@ export async function readRedactedLogPage(
         bytesRead,
         prefixBytes + (windowEnd - offset),
       );
+      const coreRaw = actual.subarray(prefixBytes, coreEndInBuf);
+      const coreTrim = utf8BoundaryOffsets(
+        coreRaw,
+        offset > 0,
+        windowEnd < totalBytes,
+      );
+      let coreStartInBuf = prefixBytes + coreTrim.start;
+      let coreAlignedEndInBuf = prefixBytes + coreTrim.end;
+      // Guarantee forward progress when limitBytes is smaller than a single multi-byte UTF-8 char.
+      if (
+        coreAlignedEndInBuf === coreStartInBuf &&
+        coreStartInBuf < bytesRead
+      ) {
+        const expected = utf8LeadExpectedLength(actual[coreStartInBuf]!);
+        coreAlignedEndInBuf = Math.min(bytesRead, coreStartInBuf + expected);
+      }
+      if (coreAlignedEndInBuf === coreStartInBuf) {
+        coreStartInBuf = prefixBytes;
+        coreAlignedEndInBuf = coreEndInBuf;
+      }
+
       const prefixStr = trimUtf8Boundaries(
-        actual.subarray(0, prefixBytes),
+        actual.subarray(0, coreStartInBuf),
         readStart > 0,
         true,
       ).toString("utf8");
-      const coreStr = trimUtf8Boundaries(
-        actual.subarray(prefixBytes, coreEndInBuf),
-        offset > 0,
-        windowEnd < totalBytes,
-      ).toString("utf8");
+      const coreStr = actual
+        .subarray(coreStartInBuf, coreAlignedEndInBuf)
+        .toString("utf8");
       const suffixStr = trimUtf8Boundaries(
-        actual.subarray(coreEndInBuf),
-        true,
+        actual.subarray(coreAlignedEndInBuf),
+        false,
         readEnd < totalBytes,
       ).toString("utf8");
       const combined = `${prefixStr}${coreStr}${suffixStr}`;
-      let text = sliceRedactedWindow(
+      const text = redactWindowSlice(
         combined,
         prefixStr.length,
         prefixStr.length + coreStr.length,
         options.knownSecrets ?? [],
+        "[REDACTED]",
       );
-      if (Buffer.byteLength(text, "utf8") > limit) {
-        text = trimUtf8Boundaries(
-          Buffer.from(text, "utf8").subarray(0, limit),
-          false,
-          true,
-        ).toString("utf8");
-      }
-      const truncated = windowEnd < totalBytes;
+      const consumedEnd = Math.min(totalBytes, readStart + coreAlignedEndInBuf);
+      const truncated = consumedEnd < totalBytes;
       return {
         state: "ok",
         text,
         offsetBytes: offset,
-        nextOffsetBytes: truncated ? windowEnd : null,
+        nextOffsetBytes: truncated ? consumedEnd : null,
         totalBytes,
         truncated,
         error: null,

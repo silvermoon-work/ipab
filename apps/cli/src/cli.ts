@@ -5,6 +5,7 @@ import { join, resolve } from "node:path";
 import type { IpfsStore } from "@ipab/ipfs-store";
 import { CID } from "multiformats/cid";
 import stringWidth from "string-width";
+import { rejectBuiltinAppReference } from "./app-reference.js";
 import { isBuiltinReference, parseBuiltinUri } from "./builtin-uri.js";
 import {
   COMMAND_SPECS,
@@ -60,6 +61,7 @@ import {
 import { readSecretStream } from "./config-secret.js";
 import {
   openCliClient,
+  prepareCliAppReference,
   resolveLocalBindingTarget,
   resolveLocalPathIfPresent,
   resolveOpenOrExecTarget,
@@ -341,7 +343,7 @@ function assertSwarmTargetConsistent(
 function validateSchemaRef(schema: string): void {
   if (isBuiltinReference(schema)) {
     const parsed = parseBuiltinUri(schema);
-    if (!parsed || parsed.kind !== "schema") {
+    if (!parsed) {
       syntax(
         `Invalid Schema reference "${schema}". Use a Schema CID or builtin://schema/<name>.`,
       );
@@ -1313,18 +1315,15 @@ async function performCli(
 
     if (parsed.path === "daemon run") {
       const [
-        { builtinContent },
-        { serveDaemon },
+        { createDaemonSignalShutdownHandler, serveDaemon },
         { swarmDaemon },
         { syncDaemonSwarm },
       ] = await Promise.all([
-        import("./builtins.js"),
         import("./daemon.js"),
         import("./swarm.js"),
         import("./skills.js"),
       ]);
-      const builtins = await builtinContent();
-      const bootState = new State(stateDir, builtins.apps, env);
+      const bootState = new State(stateDir, env);
       let items;
       try {
         items = effectiveConfig(
@@ -1365,11 +1364,38 @@ async function performCli(
         },
       };
       const controller = new AbortController();
-      const interrupt = () => {
-        controller.abort();
+      let signalHandler:
+        ((signalName: "SIGINT" | "SIGTERM") => void) | undefined;
+      context.onShutdownController = (shutdownCtrl) => {
+        signalHandler = shutdownCtrl
+          ? createDaemonSignalShutdownHandler({
+              requestShutdown: shutdownCtrl.requestShutdown,
+              onAccepted: shutdownCtrl.stop,
+              onForce: () => {
+                controller.abort();
+              },
+              onDiagnostic: (text) => {
+                io.err(text);
+              },
+            })
+          : undefined;
       };
-      process.once("SIGINT", interrupt);
-      process.once("SIGTERM", interrupt);
+      const onSigInt = () => {
+        if (signalHandler) {
+          signalHandler("SIGINT");
+        } else {
+          controller.abort();
+        }
+      };
+      const onSigTerm = () => {
+        if (signalHandler) {
+          signalHandler("SIGTERM");
+        } else {
+          controller.abort();
+        }
+      };
+      process.on("SIGINT", onSigInt);
+      process.on("SIGTERM", onSigTerm);
       try {
         await swarmDaemon(context, controller.signal, (ctx, url, report) =>
           syncDaemonSwarm(ctx, url, undefined, report),
@@ -1377,8 +1403,8 @@ async function performCli(
       } catch (cause) {
         if (!controller.signal.aborted) throw cause;
       } finally {
-        process.removeListener("SIGINT", interrupt);
-        process.removeListener("SIGTERM", interrupt);
+        process.off("SIGINT", onSigInt);
+        process.off("SIGTERM", onSigTerm);
       }
       return 0;
     }
@@ -1396,7 +1422,7 @@ async function performCli(
         Record<ConfigKey, string | number | boolean | null>
       > = {};
       if (existsSync(join(stateDir, "state.sqlite"))) {
-        const localState = new State(stateDir, [], env);
+        const localState = new State(stateDir, env);
         try {
           savedConfig = localState.config({ includeSecrets: false });
         } finally {
@@ -1980,7 +2006,7 @@ async function performCli(
       }
 
       if (parsed.path === "app inspect") {
-        const appRef = await resolveLocalPathIfPresent(first!);
+        const preparedApp = await prepareCliAppReference(first!);
         const named = parseNameReference(first!);
         assertSwarmTargetConsistent(
           named?.swarm,
@@ -1991,7 +2017,10 @@ async function performCli(
         const result = await client.swarms.appsInspect(
           {
             swarm,
-            app: appRef,
+            app: preparedApp.app,
+            ...(preparedApp.appLocalFallbackPath !== undefined
+              ? { appLocalFallbackPath: preparedApp.appLocalFallbackPath }
+              : {}),
             ...(explicitRefresh !== undefined
               ? { refresh: explicitRefresh }
               : {}),
@@ -2057,6 +2086,9 @@ async function performCli(
 
       if (parsed.path === "app set") {
         const cid = requireSwarm();
+        if (isBuiltinReference(second!.trim())) {
+          rejectBuiltinAppReference(second!.trim());
+        }
         const sourceRef = await resolveLocalPathIfPresent(second!);
         const expect =
           typeof parsed.options.expect === "string"
@@ -2143,7 +2175,7 @@ async function performCli(
           ...(inspected.schemaDescription
             ? [`Description: ${printable(inspected.schemaDescription)}`]
             : []),
-          `Default App: ${inspected.defaultApp ? `${printable(inspected.defaultApp.name)} (${inspected.defaultApp.cid})` : inspected.builtinDefault ? "(built-in default)" : "(none)"}`,
+          `Default App: ${inspected.defaultApp ? `${printable(inspected.defaultApp.name)} (${inspected.defaultApp.cid})` : "(none)"}`,
           ...(inspected.candidateApps.length
             ? [
                 "Candidate Apps:",
@@ -2205,7 +2237,7 @@ async function performCli(
             ...(resolved.appName && resolved.appName !== resolved.appCid
               ? [`App: ${printable(resolved.appName)}`]
               : []),
-            `Source: ${displaySwarm(resolved.source)}${resolved.builtinDefault ? " (built-in default)" : ""}`,
+            `Source: ${displaySwarm(resolved.source)}`,
             ...(resolved.candidateApps && resolved.candidateApps.length > 0
               ? [
                   `Candidates: ${resolved.candidateApps.map((app) => printable(app.appName ?? app.name)).join(", ")}`,
@@ -2239,9 +2271,9 @@ async function performCli(
       )[] = [];
       const completed: string[] = [];
       const human: string[] = [];
-      const resolvedApp =
+      const preparedBindingApp =
         parsed.path === "binding set"
-          ? await resolveLocalPathIfPresent(second!)
+          ? await prepareCliAppReference(second!)
           : undefined;
       if (parsed.path === "binding set" && targets.length > 1) {
         const batch = await client.swarms.fsSet(
@@ -2250,7 +2282,12 @@ async function performCli(
             swarms: [targets[0]!, ...targets.slice(1)],
             kind: "register",
             schema: first!,
-            app: resolvedApp!,
+            app: preparedBindingApp!.app,
+            ...(preparedBindingApp?.appLocalFallbackPath !== undefined
+              ? {
+                  appLocalFallbackPath: preparedBindingApp.appLocalFallbackPath,
+                }
+              : {}),
             argv: ["%"],
             replace: Boolean(parsed.options.replace),
           },
@@ -2331,7 +2368,13 @@ async function performCli(
                 swarm: configUrl,
                 kind: "register",
                 schema: first!,
-                app: resolvedApp!,
+                app: preparedBindingApp!.app,
+                ...(preparedBindingApp?.appLocalFallbackPath !== undefined
+                  ? {
+                      appLocalFallbackPath:
+                        preparedBindingApp.appLocalFallbackPath,
+                    }
+                  : {}),
                 argv: ["%"],
                 replace: Boolean(parsed.options.replace),
               },
@@ -4397,10 +4440,7 @@ async function performCli(
             "Execution logging requires history.enabled=true.",
           );
         }
-        const resolvedFirst = await resolveOpenOrExecTarget(
-          first!,
-          parsed.flags.swarm,
-        );
+        const swarmExplicit = parsed.flags.swarm !== undefined;
         const waitForExit = Boolean(parsed.options.wait);
 
         const waitWithDetach = async (sessionId: string) => {
@@ -4443,23 +4483,30 @@ async function performCli(
         };
 
         if (parsed.path === "open") {
-          const resolvedApp =
+          const resolvedFirst = await resolveOpenOrExecTarget(
+            first!,
+            parsed.flags.swarm,
+          );
+          const preparedApp =
             typeof parsed.options.app === "string"
-              ? await resolveOpenOrExecTarget(
-                  parsed.options.app,
-                  parsed.flags.swarm,
-                )
+              ? await prepareCliAppReference(parsed.options.app, {
+                  verifyExplicitPathExists: true,
+                })
               : undefined;
           const opened = await client.sessions.open({
             target: resolvedFirst,
             ...(selectedSwarm &&
-            (parsed.flags.swarm !== undefined ||
+            (swarmExplicit ||
               !(
                 resolvedFirst.startsWith("/") && !resolvedFirst.startsWith("//")
               ))
               ? { swarm: selectedSwarm }
               : {}),
-            ...(resolvedApp !== undefined ? { app: resolvedApp } : {}),
+            swarmExplicit,
+            ...(preparedApp !== undefined ? { app: preparedApp.app } : {}),
+            ...(preparedApp?.appLocalFallbackPath !== undefined
+              ? { appLocalFallbackPath: preparedApp.appLocalFallbackPath }
+              : {}),
             ...(explicitRefresh !== undefined
               ? { refresh: explicitRefresh }
               : {}),
@@ -4532,12 +4579,19 @@ async function performCli(
         }
 
         // exec
+        const preparedApp = await prepareCliAppReference(first!, {
+          verifyExplicitPathExists: true,
+        });
         const appArgv = parsed.positional.slice(1);
         const execNoBrowser = Boolean(parsed.options["no-browser"]);
         const launched = await client.sessions.exec({
-          app: resolvedFirst,
+          app: preparedApp.app,
+          ...(preparedApp.appLocalFallbackPath !== undefined
+            ? { appLocalFallbackPath: preparedApp.appLocalFallbackPath }
+            : {}),
           ...(appArgv.length ? { argv: appArgv } : {}),
           ...(selectedSwarm ? { swarm: selectedSwarm } : {}),
+          swarmExplicit,
           ...(explicitRefresh !== undefined
             ? { refresh: explicitRefresh }
             : {}),
@@ -4669,11 +4723,7 @@ async function performCli(
         };
         io.out(JSON.stringify(payload));
       }
-      io.err(
-        error.code === "CONSOLE_NOT_CONFIGURED"
-          ? `Error: [${error.code}] ${error.message}`
-          : `Error: ${error.message}`,
-      );
+      io.err(`Error: ${error.message}`);
       return error.exitCode;
     }
     const { message } = await import("./errors.js");

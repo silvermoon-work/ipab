@@ -1,14 +1,14 @@
-# 调研范围
+# 调研范围：System Console 回归普通 App（移除 `builtin://console` 与 `builtin://<app>`，支持裸 `<name>` 解析）
 
-> 本文件是 `research-scope`
-> 阶段的主入口模板（非机器强制），可按需调整或在本目录增设支撑文档。默认
-> `consensus`：只列出需要调研的关键问题列表（不写技术风险、不确定点或调研结论），提交后请用户逐项确认是否关注，并补充用户关注的其他问题。
+> Idea：`202612171222c1f3`；alias：`console-as-normal-app`。
 
 ## 待调研关键问题
 
-<!-- 在“用户关注”列标记 [x]（用户关注）或 [ ]（Agent 补充调研），用户可直接勾选或追加新行。 -->
-
-| 用户关注 | 调研问题        |
-| -------- | --------------- |
-| [ ]      | <!-- 问题 1 --> |
-| [ ]      | <!-- 问题 2 --> |
+| 用户关注 | 编号 | 调研问题                                                                                                                                                                                                                       |
+| -------- | ---- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| [x]      | Q1   | 统一 App 引用解析顺序与 CLI/Daemon 传参边界：如何避免 CLI `resolveLocalPathIfPresent` 提前 `lstat` 劫持裸 `<name>`，以及 `ipab/apps/<name>` 未命中时的精确回退链、`*.car` 等边界应如何处理？                                   |
+| [x]      | Q2   | 当默认 Swarm 非 `local`（如已切换至远程 Hub Swarm）且未显式传 `--swarm` 时，裸 `<name>` 在目标 Swarm `ipab/apps` 未命中时的作用域与回退策略应采用严格单 Swarm 还是回退 `local` Swarm？                                         |
+| [x]      | Q3   | 移除 `builtin://console` 后，`console.cid` / `IPAB_CONSOLE_CID` 的职责收敛、特权授予防提权边界，以及 `EmbedSessionManager` / `resolveScopedTarget` 去除 `BUILTIN_CONSOLE_URI` 哨兵后的防嵌套与防自嵌入身份识别机制应如何设计？ |
+| [x]      | Q4   | `builtin://` URI 与内置基础设施的彻底瘦身范围：`builtin-uri.ts`、`builtin-apps.ts`、`builtins.ts`、`state.ts`、绑定逻辑中的 `builtinDefault` 等哪些必须清理，哪些 `builtin://schema/*` 必须保留？                              |
+| [ ]      | Q5   | `ipab doctor` 的 `system-console` 检查语义与引导文案应如何调整，以同时准确反映 `local` Swarm `ipab/apps` 安装状态与 `console.cid` 特权授权状态？                                                                               |
+| [ ]      | Q6   | `fs get` / `bundle export` / `session_exec` / `session_open` / `app_inspect` / `app_associate` / `daemon_status` 与 CLI help、用户文档、Agent Skill 的受影响清单及对应错误码/文案更新策略是什么？                              |

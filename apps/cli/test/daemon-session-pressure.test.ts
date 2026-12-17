@@ -29,7 +29,6 @@ import {
   type Reply,
   type Request,
 } from "../src/context.js";
-import { BUILTIN_CONSOLE_URI } from "../src/daemon-embed-session.js";
 import {
   DEFAULT_LAUNCH_ATTACH_GRACE_MS,
   DEFAULT_RECLAIM_COOLDOWN_MS,
@@ -1817,9 +1816,18 @@ describe(
 
       const baseHost = createPreservingRunHost();
       const host = createPreservingRunHost({
+        resolveExecAppReference: ({ app }) =>
+          Promise.resolve(
+            app === "console" || app === "ipab://local/ipab/apps/console"
+              ? consoleCid
+              : app,
+          ),
         prepareRun: (p) => {
           const resolvedCid =
-            p.appCid === BUILTIN_CONSOLE_URI ? consoleCid : p.appCid;
+            p.appCid === "console" ||
+            p.appCid === "ipab://local/ipab/apps/console"
+              ? consoleCid
+              : p.appCid;
           return baseHost.prepareRun({
             ...p,
             ...(resolvedCid !== undefined ? { appCid: resolvedCid } : {}),
@@ -1832,7 +1840,7 @@ describe(
       const reg = new SessionRegistry({
         stateDir,
         now: () => clock,
-        getBuiltinConsoleCid: () => consoleCid,
+        getConfiguredConsoleCid: () => consoleCid,
         getSessionPolicyConfig: () => ({
           ...DEFAULT_SESSION_POLICY_CONFIG,
           maxManaged,
@@ -1873,8 +1881,13 @@ describe(
         { code: "MAX_SESSIONS_REACHED" },
       );
 
-      // 1. builtin://console succeeds via 1 reserved management slot
-      const c1 = (await reg.execSession({ app: BUILTIN_CONSOLE_URI })).session;
+      // Legacy builtin://console URI MUST be rejected with INVALID_BUILTIN_URI
+      await expect(
+        reg.execSession({ app: "builtin://console" }),
+      ).rejects.toMatchObject({ code: "INVALID_BUILTIN_URI" });
+
+      // 1. Bare "console" App name succeeds via 1 reserved management slot
+      const c1 = (await reg.execSession({ app: "console" })).session;
       expect(c1.status).toBe("active");
 
       // 2. Second non-singleton legacy Console MUST go through normal quota -> blocked!
@@ -1882,10 +1895,10 @@ describe(
         code: "MAX_SESSIONS_REACHED",
       });
 
-      // Close c1, then test raw CID and ipab://<CID> AND lowered maxManaged=1 (< 2 normal slots!)
+      // Close c1, then test ipfs://<CID> AND lowered maxManaged=1 (< 2 normal slots!)
       await reg.closeSession({ sessionId: c1.sessionId });
       maxManaged = 1;
-      const c2 = (await reg.execSession({ app: `ipab://${consoleCid}` }))
+      const c2 = (await reg.execSession({ app: `ipfs://${consoleCid}` }))
         .session;
       expect(c2.status).toBe("active");
 

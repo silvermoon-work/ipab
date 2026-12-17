@@ -48,6 +48,7 @@ import {
 
 const APP_SDK_URL = import.meta.resolve("@ipab/app-sdk");
 const MCP_APPS_SDK_URL = import.meta.resolve("@ipab/mcp-apps-sdk");
+const BUNDLE_URL = import.meta.resolve("@ipab/bundle");
 const ZOD_URL = new URL(
   `file:///${fileURLToPath(new URL("../node_modules/zod/index.js", import.meta.url)).replace(/\\/g, "/")}`,
 ).href;
@@ -86,7 +87,7 @@ function createNativeImageAppSource(): string {
   });
   const modelSchema = z.object({ title: z.string(), privateSentinel: z.string() }).strict();
   const type = { contentType: "application/json" };
-  const { encodeSchema } = await import(${JSON.stringify(new URL("../../../packages/bundle/dist/data.js", import.meta.url).href)});
+  const { encodeSchema } = await import(${JSON.stringify(BUNDLE_URL)});
   const typeCid = (await encodeSchema(type)).cid.toString();
   const base = {
     name: viewer ? "image-viewer" : "image-editor", version: "1",

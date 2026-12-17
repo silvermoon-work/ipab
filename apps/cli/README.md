@@ -22,7 +22,7 @@ subcommand (and before `APP` for `exec`, where IPAB option parsing stops at
     terminals from binary output unless `--raw` is passed).
   - `fs get TARGET [-o DIRECTORY] [--raw]` exports any Swarm path, ordinary
     UnixFS file/directory (such as `runs/.../output`), Bundle/Artifact,
-    `ipfs://` CID, or `builtin://<app>` locally.
+    `ipfs://` CID, or `builtin://schema/<name>` locally.
   - `fs publish NAME SOURCE [--expect OLD_TARGET_CID]` publishes versioned
     Artifacts; `fs set PATH (CID | --source SOURCE) [--expect | --replace]`
     binds raw UnixFS paths directly.
@@ -32,6 +32,16 @@ subcommand (and before `APP` for `exec`, where IPAB option parsing stops at
 - **Layer 2 — Processes & Sessions (`open`, `exec`, `session`, `mcp`)**:
   - `ipab open CONTENT [--app APP] [--new] [--wait] [--browser | --no-browser] [--log] [--raw]`
   - `ipab exec [--wait] [--browser | --no-browser] [--log] APP [APP_ARGS...]`
+  - **Unified App reference resolution** across `ipab exec`, `session_exec`,
+    `ipab open --app`, `session_open(app)`, `ipab app inspect`, `app_inspect`,
+    `ipab binding set`, and `binding_set`: explicit forms (`ipab://`,
+    `ipfs://<CID>`, exact CID, and explicit local paths such as `./`, `../`,
+    absolute paths, or `*.car`) are matched first; a valid bare `<name>`
+    prioritizes `ipab/apps/<name>` (never hijacked by a same-named directory in
+    the CLI cwd); for launch commands without an explicit `--swarm` / `swarm`,
+    if the default Swarm is not `local` and does not contain `ipab/apps/<name>`,
+    resolution falls back to the `local` Swarm's `ipab/apps/<name>`, then to a
+    CLI cwd fallback directory if present.
   - `ipab session list [--all] | show | note get|set|clear|history | view | call | close | kill | rm`
     unifies live sessions and archived run history under the 8-state
     SessionStatus v2 model (`starting`, `active`, `detached`, `disconnected`,
@@ -57,7 +67,8 @@ subcommand (and before `APP` for `exec`, where IPAB option parsing stops at
     `-q|--query` scenario filtering and static discovery hints)
   - `binding list|inspect|resolve|set|rm` (Schema-to-App bindings under
     `ipab/bindings/<schemaCid>`, supporting `-q|--query`, `--all`,
-    `builtin://schema/<name>`, `ipab/apps/<name>`, and `builtin://<app>`)
+    `builtin://schema/<name>`, bare App `<name>` via `ipab/apps/<name>`, CID,
+    `ipab://` URI, or explicit local path)
   - `template list|show|publish|rm|render`
   - `skill list|resolve|set|rm [NAME] [--schema SCHEMA]...|sync [NAMES...] [--agent AGENT]... [--replace] [--dry-run] [--yes]`
   - `bundle build|assemble|inspect|import`
@@ -69,15 +80,24 @@ subcommand (and before `APP` for `exec`, where IPAB option parsing stops at
   - `config get|set|reset`
   - `doctor [--fix [--yes]]`
   - `daemon start|stop|restart|run|status` (bare `ipab daemon` prints help;
-    after installing `app.console.car` from `silvermoon-work/ipab-apps` and
-    setting `console.cid`, open System Console with
-    `ipab exec builtin://console`)
+    install System Console as a normal App with
+    `ipab app set console ./app.console.car --swarm local`, optionally authorize
+    host control-plane privileges with `ipab config set console.cid <CID>`, and
+    launch with `ipab exec console`)
 
-Built-in URIs use `builtin://console` (resolves to the user-configured
-`console.cid` after installing `app.console.car` from
-`silvermoon-work/ipab-apps`) and `builtin://schema/<name>`
-(`builtin://schema/node-app.v1`, `builtin://schema/project-template.v1`).
-`skills/ipab` is bundled offline inside `@ipab/cli`.
+`builtin://` URIs are strictly reserved for packaged kernel schemas
+(`builtin://schema/node-app.v1`, `builtin://schema/project-template.v1`); any
+`builtin://<app>` URI (including `builtin://console`) is rejected with
+`INVALID_BUILTIN_URI`. System Console is distributed separately by
+`silvermoon-work/ipab-apps` and installed as a normal App under
+`ipab/apps/console` (`ipab app set console ./app.console.car --swarm local`),
+then launched via `ipab exec console` or MCP
+`session_exec({ app: "console", openBrowser: false })`. Local host config
+`console.cid` (or `IPAB_CONSOLE_CID`) **only** authorizes local host
+control-plane privileges (`daemon.observe`, `session.close`,
+`session.note.edit`, and `privileged-console` `session.embed`) for that exact
+canonical CID—`ipab/apps/console` alone never grants privileges. `skills/ipab`
+is bundled offline inside `@ipab/cli`.
 
 ## Explicit Bundle results
 
@@ -135,11 +155,11 @@ unexpected failure. A normal Daemon shutdown or explicit cancellation finishes
 the Session with its cancellation reason, not a crash. `finished` does not
 itself mean saved: inspect `saved`, `outputCid` and the associated Run outcome.
 
-The System Console (`ipab exec builtin://console`) keeps disconnected,
-interrupted and crashed records in **Needs attention**, separate from
-**Active**. Details retain the reason, observation source and exit evidence.
-`session-only` means no Run history, not another failure. Archiving a dead
-record does not kill a process, publish content or delete checkpoints.
+The System Console (`ipab exec console`) keeps disconnected, interrupted and
+crashed records in **Needs attention**, separate from **Active**. Details retain
+the reason, observation source and exit evidence. `session-only` means no Run
+history, not another failure. Archiving a dead record does not kill a process,
+publish content or delete checkpoints.
 
 Session API/MCP results advertise `sessionStatusVersion: 2` on listing and
 Daemon MCP status. `session_list` and `GET /v1/sessions` accept an optional
@@ -155,7 +175,8 @@ ipab --help
 ipab doctor
 ipab doctor --fix --yes
 ipab daemon status
-ipab exec builtin://console
+# After installing app.console.car (`ipab app set console ./app.console.car --swarm local`):
+ipab exec console
 ```
 
 See the [user guide](https://github.com/silvermoon-work/ipab#readme) and

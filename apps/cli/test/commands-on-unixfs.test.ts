@@ -54,7 +54,7 @@ import {
   type SwarmMeta,
 } from "../src/swarm-meta.js";
 import { templateSchema } from "../src/template-definition.js";
-import { setUnixfsPath } from "../src/unixfs-tree.js";
+import { applyUnixfsMutations } from "../src/unixfs-tree.js";
 
 const REMOTE_SWARM_URL = LOCAL_SWARM_URL;
 const READ_REMOTE_URL =
@@ -255,9 +255,17 @@ async function createV7RootSnapshot(
   let rootCid = CID.parse(
     await createJsonBundle(store, swarmRootType, rootValue),
   );
-  for (const item of entries) {
+  if (entries.length > 0) {
     rootCid = (
-      await setUnixfsPath(store, rootCid, item.path, CID.parse(item.cid))
+      await applyUnixfsMutations(
+        store,
+        rootCid,
+        entries.map((item) => ({
+          op: "set" as const,
+          path: item.path,
+          targetCid: CID.parse(item.cid),
+        })),
+      )
     ).newRootCid;
   }
   const rootStr = rootCid.toV1().toString();

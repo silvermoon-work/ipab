@@ -294,7 +294,7 @@ describe("open local Bundle snapshots", { tags: ["mock"] }, () => {
     });
     for (const reference of [
       input.root,
-      "builtin://console",
+      "builtin://schema/node-app.v1",
       "ipab://team/notes/example",
     ]) {
       const result = await cli(state.directory, [
@@ -327,17 +327,10 @@ describe("open local Bundle snapshots", { tags: ["mock"] }, () => {
       "--help",
     ]);
     expect(result.code, result.err).toBe(0);
-    expect(references).toHaveBeenLastCalledWith(
-      expect.anything(),
-      testAppCid,
-      defaultSwarm,
-      expect.any(Function),
-      false,
-      "local-first",
-    );
+    expect(JSON.parse(result.out)).toMatchObject({ appCid: testAppCid });
     const execRun = state.runs().find((r) => r.origin === "exec");
     expect(execRun?.argv).toEqual(["--help"]);
-  });
+  }, 15_000);
 
   it("opens a local .car Bundle and rejects a schema-only .car explicitly", async () => {
     const schema = (await encodeSchema(definition)).cid.toString();

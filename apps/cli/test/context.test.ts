@@ -28,7 +28,6 @@ import { Ownership } from "../src/history.js";
 import { appSchemaCid, bytes, CHUNK_BYTES, OutputSpace } from "../src/space.js";
 import { State } from "../src/state.js";
 import { fixture, importFiles } from "./helpers.js";
-import { builtinContent } from "../src/builtins.js";
 
 it.each(["context", "state"])(
   "loads the %s entry point without host Bundle or Store modules",
@@ -100,7 +99,7 @@ describe(
     let fatal: ReturnType<typeof vi.fn<(error: Error) => void>>;
     beforeEach(async () => {
       work = await fixture();
-      state = new State(work.stateDir, (await builtinContent()).apps);
+      state = new State(work.stateDir);
       owner = await Ownership.create(state, work.store, "ipc", "ipc-stage");
       output = new OutputSpace(work.store, owner, "ipc-stage");
       transport = new Transport();

@@ -33,10 +33,10 @@ import { jsonBundle } from "../src/swarm.js";
 import { exportFsTarget } from "../src/fs-export.js";
 import { privateDirectory, writePrivate } from "../src/swarm-files.js";
 import {
+  applyUnixfsMutations,
   decodeUnixfsDirectory,
   encodeUnixfsDirectory,
   listUnixfsDirectory,
-  setUnixfsPath,
   walkUnixfsNames,
 } from "../src/unixfs-tree.js";
 
@@ -520,11 +520,13 @@ describe("unixfs-tree, ipc, and buildChain guards", { tags: ["unit"] }, () => {
     const emptyRoot = await encodeUnixfsDirectory([]);
     await store.put(emptyRoot.cid, emptyRoot.bytes);
 
-    let root = emptyRoot.cid;
-    root = (await setUnixfsPath(store, root, "a-raw", rawCid)).newRootCid;
-    root = (await setUnixfsPath(store, root, "b-file", fileCid)).newRootCid;
-    root = (await setUnixfsPath(store, root, "c-bundle", bundleDir.cid))
-      .newRootCid;
+    const root = (
+      await applyUnixfsMutations(store, emptyRoot.cid, [
+        { op: "set", path: "a-raw", targetCid: rawCid },
+        { op: "set", path: "b-file", targetCid: fileCid },
+        { op: "set", path: "c-bundle", targetCid: bundleDir.cid },
+      ])
+    ).newRootCid;
 
     // Manually attach a missing dag-pb child to trigger skippedSubtrees
     const rootDecoded = decodeUnixfsDirectory(
@@ -676,20 +678,7 @@ describe("unixfs-tree, ipc, and buildChain guards", { tags: ["unit"] }, () => {
         "bafybeigw4cqy237dk2fk4ke2v3kaywvbr2vd7c7vc564ynrgskkvu2xoui";
       const schemaCid =
         "bafkreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku";
-      const state = new State(
-        stateDir,
-        [
-          {
-            uri: "builtin://demo",
-            name: "demo",
-            cid: appCid,
-            schemaCid,
-            title: "Demo App",
-            owner: "builtin:demo",
-          },
-        ],
-        process.env,
-      );
+      const state = new State(stateDir, process.env);
       try {
         // initLocalSwarmHead idempotency (inserted: true then false)
         const now = new Date().toISOString();
@@ -729,11 +718,7 @@ describe("unixfs-tree, ipc, and buildChain guards", { tags: ["unit"] }, () => {
           url2,
         );
 
-        // resolve() builtin app (schema=false and schema=true), builtin schema, and unknown builtin
-        expect(state.resolve("builtin://demo", false)).toBe(appCid);
-        expect(state.resolve("builtin://demo", true)).toBe(schemaCid);
-        expect(state.builtinApp("builtin://demo")?.name).toBe("demo");
-        expect(state.builtinApp("demo")?.uri).toBe("builtin://demo");
+        // resolve() builtin schema succeeds; builtin://<app> and unknown builtin schema throw
         expect(
           state.resolve("builtin://schema/project-template.v1", true),
         ).toMatch(/^baf/);
@@ -741,7 +726,7 @@ describe("unixfs-tree, ipc, and buildChain guards", { tags: ["unit"] }, () => {
           /Unknown CID/,
         );
         expect(() => state.resolve("builtin://nonexistent")).toThrow(
-          /Unknown CID/,
+          expect.objectContaining({ code: "INVALID_BUILTIN_URI" }),
         );
 
         // swarms() rejects persisted reserved .invalid URL and reserved local alias

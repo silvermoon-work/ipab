@@ -1362,7 +1362,7 @@ export function createSwarmFs(transport: SwarmFsTransport): SwarmFs {
 
         if (!isLocal) {
           throw new HostError(
-            `Legacy Scope/Pivot Swarm writes are retired (${configUrl}). Use a self-hosted Hub (ipab hub / ipab swarm join / ipab swarm connect) or the built-in local Swarm.`,
+            `Legacy Scope/Pivot Swarm writes are retired (${configUrl}). Use a self-hosted Hub (ipab-hub / ipab swarm join / ipab swarm connect) or the built-in local Swarm.`,
             1,
             "LEGACY_SWARM_RETIRED",
             "publication",

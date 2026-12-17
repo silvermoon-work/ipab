@@ -157,7 +157,7 @@ export async function saveHubSwarm(
     const prev = file.swarms[idx]!;
     if (prev.owner !== normalized.owner) {
       throw new HostError(
-        `Hub Swarm alias "${normalized.alias}" is already bound to a different Owner (${prev.owner}). Remove it first with "ipab swarm remove ${normalized.alias}" or choose a different --alias.`,
+        `Hub Swarm alias "${normalized.alias}" is already bound to a different Owner (${prev.owner}). Remove it first with "ipab swarm rm ${normalized.alias}" or choose a different --alias.`,
         3,
         "ALIAS_CONFLICT",
       );
@@ -168,7 +168,7 @@ export async function saveHubSwarm(
       prev.swarmId !== normalized.swarmId
     ) {
       throw new HostError(
-        `Hub Swarm alias "${normalized.alias}" is already bound to swarmId "${prev.swarmId}" (got "${normalized.swarmId}"). Remove it first with "ipab swarm remove ${normalized.alias}" or choose a different --alias.`,
+        `Hub Swarm alias "${normalized.alias}" is already bound to swarmId "${prev.swarmId}" (got "${normalized.swarmId}"). Remove it first with "ipab swarm rm ${normalized.alias}" or choose a different --alias.`,
         3,
         "ALIAS_CONFLICT",
       );

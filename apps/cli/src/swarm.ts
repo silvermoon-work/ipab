@@ -216,7 +216,7 @@ export interface SwarmContext {
 
 export function retiredLegacySwarmError(action = "this operation"): HostError {
   return new HostError(
-    `The legacy Scope/Pivot Swarm protocol has been retired and is no longer supported for ${action}. Use a self-hosted Hub (ipab hub / ipab swarm join / ipab swarm connect) or the ${LOCAL_SWARM_ALIAS} Swarm.`,
+    `The legacy Scope/Pivot Swarm protocol has been retired and is no longer supported for ${action}. Use a self-hosted Hub (ipab-hub / ipab swarm join / ipab swarm connect) or the ${LOCAL_SWARM_ALIAS} Swarm.`,
     1,
     "LEGACY_SWARM_RETIRED",
     "swarm",

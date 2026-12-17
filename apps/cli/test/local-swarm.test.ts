@@ -43,6 +43,8 @@ import {
   localSwarmHoldOwner,
   publish,
   searchNames,
+  swarmHeader,
+  syncSwarmTemplates,
   unpublish,
   type SwarmContext,
 } from "../src/swarm.js";
@@ -1378,6 +1380,104 @@ describe(
         } finally {
           await freshStore.close();
         }
+      } finally {
+        state.close();
+      }
+    }, 30000);
+
+    it("ARCH-022: retainDaemonRoots avoids GC vacuum, reconciles direct_owners across HEAD updates, and skips unchanged HEAD", async () => {
+      const stateDir = join(work.root, "arch022-state");
+      const state = new State(stateDir, [], env);
+      try {
+        const ctx: SwarmContext = {
+          store: work.store,
+          env,
+          stateDir,
+          state,
+          fetch: () => Promise.reject(new Error("offline")),
+        };
+
+        const header1 = await swarmHeader(ctx, LOCAL_SWARM_URL, true);
+        const head1 = header1.head.root;
+
+        const callOrder: string[] = [];
+        const recoverSpy = vi
+          .spyOn(work.store, "recoverOwner")
+          .mockImplementation(async function (this: IpfsStore, owner, roots, opts) {
+            const list = typeof roots === "function" ? roots() : roots;
+            callOrder.push(`recover:${list.length}`);
+            return IpfsStore.prototype.recoverOwner.call(
+              work.store,
+              owner,
+              roots,
+              opts,
+            );
+          });
+        const retainSpy = vi
+          .spyOn(work.store, "retain")
+          .mockImplementation(async function (this: IpfsStore, owner, roots, opts) {
+            callOrder.push(`retain:${roots.length}`);
+            return IpfsStore.prototype.retain.call(
+              work.store,
+              owner,
+              roots,
+              opts,
+            );
+          });
+
+        const count1 = await syncSwarmTemplates(ctx, LOCAL_SWARM_URL, header1);
+        expect(count1).toBeGreaterThan(0);
+        // Must retain BEFORE recoverOwner, and recoverOwner must never receive [] when templates exist!
+        expect(callOrder[0]).toMatch(/^retain:[1-9]/);
+        expect(callOrder[1]).toMatch(/^recover:[1-9]/);
+
+        // Idempotent repeat sync on the exact same unchanged HEAD skips redundant retain/recover
+        callOrder.length = 0;
+        const count1Repeat = await syncSwarmTemplates(
+          ctx,
+          LOCAL_SWARM_URL,
+          header1,
+        );
+        expect(count1Repeat).toBe(count1);
+        expect(callOrder).toEqual([]);
+
+        recoverSpy.mockRestore();
+        retainSpy.mockRestore();
+
+        // Advance Local Swarm HEAD and re-sync templates: direct_owners must replace head1 with head2
+        const note = await content(work.store, "arch022-bump", {
+          title: "Bump",
+          description: "advance HEAD",
+        });
+        await publish(ctx, note.root, {
+          swarm: LOCAL_SWARM_URL,
+          name: "notes/bump",
+        });
+        const header2 = await swarmHeader(ctx, LOCAL_SWARM_URL, true);
+        const head2 = header2.head.root;
+        expect(head2).not.toBe(head1);
+
+        await syncSwarmTemplates(ctx, LOCAL_SWARM_URL, header2);
+
+        const retentionDb = new DatabaseSync(
+          join(work.store.configuration.dataDir, "retention", "retention.sqlite"),
+          { readOnly: true },
+        );
+        try {
+          const directRows = retentionDb
+            .prepare(
+              "SELECT id, roots FROM direct_owners WHERE id LIKE 'daemon-templates:%'",
+            )
+            .all() as Array<{ id: string; roots: string }>;
+          expect(directRows).toHaveLength(1);
+          const directRoots = JSON.parse(directRows[0]!.roots) as string[];
+          expect(directRoots).toEqual([head2]);
+          expect(directRoots).not.toContain(head1);
+        } finally {
+          retentionDb.close();
+        }
+        expect(work.store.directPins()).toContain(head2);
+        expect(work.store.directPins()).not.toContain(head1);
       } finally {
         state.close();
       }

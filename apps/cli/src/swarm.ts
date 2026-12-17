@@ -2566,24 +2566,73 @@ async function templateEntry(
     )),
   };
 }
+interface DaemonSyncCacheEntry {
+  headCid: string;
+  rootsKey: string;
+  directRootsKey: string;
+}
+
+const daemonSyncCache = new WeakMap<
+  IpfsStore,
+  Map<string, DaemonSyncCacheEntry>
+>();
+
 async function retainDaemonRoots(
   store: IpfsStore,
   owner: string,
   roots: readonly string[],
+  directRoots: readonly string[] = [],
+  headCid?: string,
   signal?: AbortSignal,
 ): Promise<void> {
-  const unique = [...new Set(roots)];
+  const unique = [...new Set(roots)].sort();
+  const uniqueDirect = [...new Set(directRoots)].sort();
   const options: [] | [{ signal: AbortSignal }] = signal ? [{ signal }] : [];
   if (!store.supportsRetention) {
     for (const root of unique) await store.prepare(root, ...options);
     return;
   }
-  await store.recoverOwner(owner, [], ...options);
+  const rootsKey = JSON.stringify(unique);
+  const directRootsKey = JSON.stringify(uniqueDirect);
+  if (headCid) {
+    const cached = daemonSyncCache.get(store)?.get(owner);
+    if (
+      cached &&
+      cached.headCid === headCid &&
+      cached.rootsKey === rootsKey &&
+      cached.directRootsKey === directRootsKey
+    ) {
+      const currentPins = new Set(store.pins());
+      const currentDirectPins = new Set(store.directPins());
+      if (
+        unique.every((cid) => currentPins.has(CID.parse(cid).toV1().toString())) &&
+        uniqueDirect.every((cid) =>
+          currentDirectPins.has(CID.parse(cid).toV1().toString()),
+        )
+      ) {
+        return;
+      }
+    }
+  }
   if (unique.length) {
     await store.retain(owner, unique, ...options);
     await store.confirmRetained(owner, unique, ...options);
   }
+  if (uniqueDirect.length) {
+    await store.retainDirect(owner, uniqueDirect, ...options);
+    await store.confirmDirectRetained(owner, uniqueDirect, ...options);
+  }
+  await store.recoverOwner(owner, unique, ...options);
   await store.reconcile(owner, unique, ...options);
+  await store.reconcileDirect(owner, uniqueDirect, ...options);
+  if (headCid) {
+    let storeCache = daemonSyncCache.get(store);
+    if (!storeCache) {
+      storeCache = new Map();
+      daemonSyncCache.set(store, storeCache);
+    }
+    storeCache.set(owner, { headCid, rootsKey, directRootsKey });
+  }
 }
 export async function syncSwarmTypeSkills(
   context: SwarmContext,
@@ -2614,18 +2663,21 @@ export async function syncSwarmTypeSkills(
     roots.push(targetCid);
   }
   const owner = `daemon-type-skills:${createHash("sha256").update(configUrl).digest("hex")}`;
+  const directRoots: string[] = [];
   if (roots.length) {
     if (isUnixfsSnapshot(header.snapshot)) {
-      if (context.store.supportsRetention) {
-        const rootId = metaCid(header.snapshot);
-        await context.store.retainDirect(owner, [rootId]);
-        await context.store.confirmDirectRetained(owner, [rootId]);
-      }
+      directRoots.push(metaCid(header.snapshot));
     } else {
       roots.unshift(metaCid(header.snapshot));
     }
   }
-  await retainDaemonRoots(context.store, owner, roots);
+  await retainDaemonRoots(
+    context.store,
+    owner,
+    roots,
+    directRoots,
+    header.head.root,
+  );
   return entries.length;
 }
 export async function syncSwarmTemplates(
@@ -2649,18 +2701,21 @@ export async function syncSwarmTemplates(
     roots.push(targetCid, templateCid);
   }
   const owner = `daemon-templates:${createHash("sha256").update(configUrl).digest("hex")}`;
+  const directRoots: string[] = [];
   if (roots.length) {
     if (isUnixfsSnapshot(header.snapshot)) {
-      if (context.store.supportsRetention) {
-        const rootId = metaCid(header.snapshot);
-        await context.store.retainDirect(owner, [rootId]);
-        await context.store.confirmDirectRetained(owner, [rootId]);
-      }
+      directRoots.push(metaCid(header.snapshot));
     } else {
       roots.unshift(metaCid(header.snapshot));
     }
   }
-  await retainDaemonRoots(context.store, owner, roots);
+  await retainDaemonRoots(
+    context.store,
+    owner,
+    roots,
+    directRoots,
+    header.head.root,
+  );
   return entries.length;
 }
 export async function syncSwarmRegistry(
@@ -2682,18 +2737,21 @@ export async function syncSwarmRegistry(
     roots.push(association.appCid);
   }
   const owner = `daemon-registry:${createHash("sha256").update(configUrl).digest("hex")}`;
+  const directRoots: string[] = [];
   if (roots.length) {
     if (isUnixfsSnapshot(header.snapshot)) {
-      if (context.store.supportsRetention) {
-        const rootId = metaCid(header.snapshot);
-        await context.store.retainDirect(owner, [rootId]);
-        await context.store.confirmDirectRetained(owner, [rootId]);
-      }
+      directRoots.push(metaCid(header.snapshot));
     } else {
       roots.unshift(metaCid(header.snapshot));
     }
   }
-  await retainDaemonRoots(context.store, owner, roots);
+  await retainDaemonRoots(
+    context.store,
+    owner,
+    roots,
+    directRoots,
+    header.head.root,
+  );
   return associations.length;
 }
 export async function swarmTemplates(

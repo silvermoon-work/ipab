@@ -7,14 +7,13 @@ import { UnixFS } from "ipfs-unixfs";
 import { CID } from "multiformats/cid";
 import { sha256 } from "multiformats/hashes/sha2";
 import { IpfsStore } from "@ipab/ipfs-store";
+import * as unixfsTreeModule from "../src/unixfs-tree.js";
 import {
   applyUnixfsMutations,
-  deleteUnixfsPath,
   encodeUnixfsDirectory,
   listUnixfsDirectory,
   listUnixfsDirectoryLinks,
   resolveUnixfsPath,
-  setUnixfsPath,
   walkUnixfsNames,
   walkUnixfsTree,
 } from "../src/unixfs-tree.js";
@@ -62,12 +61,10 @@ describe("shallow O(depth) UnixFS tree operations", { tags: ["unit"] }, () => {
       await store.put(initial.cid, initial.bytes);
 
       const docV1 = await miniBundle(store, "v1");
-      const { newRootCid: root1, createdDirCids: dirs1 } = await setUnixfsPath(
-        store,
-        initial.cid,
-        "docs/guides/intro",
-        docV1,
-      );
+      const { newRootCid: root1, createdDirCids: dirs1 } =
+        await applyUnixfsMutations(store, initial.cid, [
+          { op: "set", path: "docs/guides/intro", targetCid: docV1 },
+        ]);
       expect(dirs1.length).toBe(3); // root, docs, guides
       expect(dirs1[0]).toBe(root1.toString());
 
@@ -85,12 +82,9 @@ describe("shallow O(depth) UnixFS tree operations", { tags: ["unit"] }, () => {
 
       // Replace with v2
       const docV2 = await miniBundle(store, "v2");
-      const { newRootCid: root2 } = await setUnixfsPath(
-        store,
-        root1,
-        "docs/guides/intro",
-        docV2,
-      );
+      const { newRootCid: root2 } = await applyUnixfsMutations(store, root1, [
+        { op: "set", path: "docs/guides/intro", targetCid: docV2 },
+      ]);
       expect(
         (
           await resolveUnixfsPath(store, root2, "docs/guides/intro")
@@ -100,10 +94,14 @@ describe("shallow O(depth) UnixFS tree operations", { tags: ["unit"] }, () => {
       // Delete prunes empty intermediate directories (guides, docs) up to root
       const {
         newRootCid: root3,
-        removedCid,
+        removedCids,
         createdDirCids: dirs3,
-      } = await deleteUnixfsPath(store, root2, "docs/guides/intro");
-      expect(removedCid.toString()).toBe(docV2.toString());
+      } = await applyUnixfsMutations(store, root2, [
+        { op: "delete", path: "docs/guides/intro" },
+      ]);
+      expect(removedCids.get("docs/guides/intro")?.toString()).toBe(
+        docV2.toString(),
+      );
       expect(dirs3).toEqual([root3.toString()]);
       expect(
         await resolveUnixfsPath(store, root3, "docs/guides/intro"),
@@ -128,15 +126,16 @@ describe("shallow O(depth) UnixFS tree operations", { tags: ["unit"] }, () => {
       const empty = await encodeUnixfsDirectory([]);
       await store.put(empty.cid, empty.bytes);
       const fileCid = await rawBlock(store, "plain file");
-      const { newRootCid: root1 } = await setUnixfsPath(
+      const { newRootCid: root1 } = await applyUnixfsMutations(
         store,
         empty.cid,
-        "a",
-        fileCid,
+        [{ op: "set", path: "a", targetCid: fileCid }],
       );
       const childCid = await rawBlock(store, "child");
       await expect(
-        setUnixfsPath(store, root1, "a/b", childCid),
+        applyUnixfsMutations(store, root1, [
+          { op: "set", path: "a/b", targetCid: childCid },
+        ]),
       ).rejects.toThrow(/not a directory/);
     } finally {
       await store.close();
@@ -165,18 +164,14 @@ describe("shallow O(depth) UnixFS tree operations", { tags: ["unit"] }, () => {
       const outer = await miniBundle(store, "outer");
       const inner = await miniBundle(store, "inner");
       // Mount inner inside outer -> nested Bundle!
-      const { newRootCid: nestedOuter } = await setUnixfsPath(
+      const { newRootCid: nestedOuter } = await applyUnixfsMutations(
         store,
         outer,
-        "sub/inner",
-        inner,
+        [{ op: "set", path: "sub/inner", targetCid: inner }],
       );
-      const { newRootCid: root } = await setUnixfsPath(
-        store,
-        base.cid,
-        "docs/outer",
-        nestedOuter,
-      );
+      const { newRootCid: root } = await applyUnixfsMutations(store, base.cid, [
+        { op: "set", path: "docs/outer", targetCid: nestedOuter },
+      ]);
 
       const walked = await walkUnixfsNames(store, root, {
         skipRootFiles: new Set([".bundle.yaml", "swarm.json"]),
@@ -206,11 +201,10 @@ describe("shallow O(depth) UnixFS tree operations", { tags: ["unit"] }, () => {
       ]);
       await store.put(base.cid, base.bytes);
       const bundle = await miniBundle(store, "item");
-      const { newRootCid, createdDirCids } = await setUnixfsPath(
+      const { newRootCid, createdDirCids } = await applyUnixfsMutations(
         store,
         base.cid,
-        "items/one",
-        bundle,
+        [{ op: "set", path: "items/one", targetCid: bundle }],
       );
 
       const car = await shallowContentCar(store, createdDirCids, [
@@ -230,12 +224,17 @@ describe("shallow O(depth) UnixFS tree operations", { tags: ["unit"] }, () => {
     try {
       const inner = await miniBundle(store, "inner-template");
       const outer = await miniBundle(store, "outer-template");
-      const withNested = (await setUnixfsPath(store, outer, "project", inner))
-        .newRootCid;
+      const withNested = (
+        await applyUnixfsMutations(store, outer, [
+          { op: "set", path: "project", targetCid: inner },
+        ])
+      ).newRootCid;
       const empty = await encodeUnixfsDirectory([]);
       await store.put(empty.cid, empty.bytes);
       const tree = (
-        await setUnixfsPath(store, empty.cid, "ipab/templates/node", withNested)
+        await applyUnixfsMutations(store, empty.cid, [
+          { op: "set", path: "ipab/templates/node", targetCid: withNested },
+        ])
       ).newRootCid;
 
       const templatesDir = (await resolveUnixfsPath(
@@ -358,11 +357,17 @@ describe("shallow O(depth) UnixFS tree operations", { tags: ["unit"] }, () => {
 
       expect(await resolveUnixfsPath(store, rawCid, "a")).toBeUndefined();
       await expect(
-        setUnixfsPath(store, rawCid, "a", rawCid2),
+        applyUnixfsMutations(store, rawCid, [
+          { op: "set", path: "a", targetCid: rawCid2 },
+        ]),
       ).rejects.toThrow();
-      await expect(deleteUnixfsPath(store, rawCid, "a")).rejects.toThrow();
       await expect(
-        deleteUnixfsPath(store, noTsizeDir.cid, "missing"),
+        applyUnixfsMutations(store, rawCid, [{ op: "delete", path: "a" }]),
+      ).rejects.toThrow();
+      await expect(
+        applyUnixfsMutations(store, noTsizeDir.cid, [
+          { op: "delete", path: "missing" },
+        ]),
       ).rejects.toThrow("Path does not exist");
 
       const noPrefixWalk = await walkUnixfsNames(store, noTsizeDir.cid);
@@ -422,11 +427,13 @@ describe("shallow O(depth) UnixFS tree operations", { tags: ["unit"] }, () => {
       const cid1 = await rawBlock(store, "new-1");
       const cid2 = await rawBlock(store, "new-2");
 
-      let root = (await setUnixfsPath(store, empty.cid, "keep/a", keepCid))
-        .newRootCid;
-      root = (await setUnixfsPath(store, root, "replace/old", oldCid))
-        .newRootCid;
-      root = (await setUnixfsPath(store, root, "del/x/y", delCid)).newRootCid;
+      const root = (
+        await applyUnixfsMutations(store, empty.cid, [
+          { op: "set", path: "keep/a", targetCid: keepCid },
+          { op: "set", path: "replace/old", targetCid: oldCid },
+          { op: "set", path: "del/x/y", targetCid: delCid },
+        ])
+      ).newRootCid;
 
       const applied = await applyUnixfsMutations(store, root, [
         { op: "set", path: "add/nested/f1", targetCid: cid1 },
@@ -596,9 +603,12 @@ describe("shallow O(depth) UnixFS tree operations", { tags: ["unit"] }, () => {
       const c2 = await rawBlock(store, "c2");
 
       // Tree A: a/b/c and a/keep
-      let treeA = (await setUnixfsPath(store, empty.cid, "a/b/c", c1))
-        .newRootCid;
-      treeA = (await setUnixfsPath(store, treeA, "a/keep", c2)).newRootCid;
+      const treeA = (
+        await applyUnixfsMutations(store, empty.cid, [
+          { op: "set", path: "a/b/c", targetCid: c1 },
+          { op: "set", path: "a/keep", targetCid: c2 },
+        ])
+      ).newRootCid;
       const resA = await applyUnixfsMutations(store, treeA, [
         { op: "delete", path: "a/b/c" },
       ]);
@@ -610,8 +620,11 @@ describe("shallow O(depth) UnixFS tree operations", { tags: ["unit"] }, () => {
       ).toBe(c2.toString());
 
       // Tree B: only a/b/c
-      const treeB = (await setUnixfsPath(store, empty.cid, "a/b/c", c1))
-        .newRootCid;
+      const treeB = (
+        await applyUnixfsMutations(store, empty.cid, [
+          { op: "set", path: "a/b/c", targetCid: c1 },
+        ])
+      ).newRootCid;
       const resB = await applyUnixfsMutations(store, treeB, [
         { op: "delete", path: "a/b/c" },
       ]);
@@ -742,8 +755,11 @@ describe("shallow O(depth) UnixFS tree operations", { tags: ["unit"] }, () => {
       const empty = await encodeUnixfsDirectory([]);
       await store.put(empty.cid, empty.bytes);
       const cid1 = await rawBlock(store, "same");
-      const root = (await setUnixfsPath(store, empty.cid, "docs/a", cid1))
-        .newRootCid;
+      const root = (
+        await applyUnixfsMutations(store, empty.cid, [
+          { op: "set", path: "docs/a", targetCid: cid1 },
+        ])
+      ).newRootCid;
 
       const putSpy = vi.spyOn(store, "put");
       const res = await applyUnixfsMutations(store, root, [
@@ -957,7 +973,9 @@ describe("shallow O(depth) UnixFS tree operations", { tags: ["unit"] }, () => {
       let deepRoot = (await encodeUnixfsDirectory([])).cid;
       await store.put(deepRoot, (await encodeUnixfsDirectory([])).bytes);
       deepRoot = (
-        await setUnixfsPath(store, deepRoot, "d1/d2/d3/d4/d5/leaf", bundleIndex)
+        await applyUnixfsMutations(store, deepRoot, [
+          { op: "set", path: "d1/d2/d3/d4/d5/leaf", targetCid: bundleIndex },
+        ])
       ).newRootCid;
       const depthTrunc = await walkUnixfsTree(store, deepRoot, { maxDepth: 2 });
       expect(depthTrunc.truncated).toBe(true);
@@ -966,6 +984,10 @@ describe("shallow O(depth) UnixFS tree operations", { tags: ["unit"] }, () => {
       const nodeTrunc = await walkUnixfsTree(store, deepRoot, { maxNodes: 3 });
       expect(nodeTrunc.truncated).toBe(true);
       expect(nodeTrunc.skippedSubtrees).toBeGreaterThan(0);
+
+      // ARCH-027: cli unixfs-tree facade converges on @ipab/hub-protocol/unixfs without direct writers
+      expect("setUnixfsPath" in unixfsTreeModule).toBe(false);
+      expect("deleteUnixfsPath" in unixfsTreeModule).toBe(false);
     } finally {
       await store.close();
       await rm(dir, { recursive: true, force: true });

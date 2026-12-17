@@ -123,11 +123,13 @@ describe(
       expect(await daemonClientEndpoint(stateDir)).toBeNull();
 
       // 2. Non-exempt local command auto-starts background daemon and succeeds.
+      // First-time autostart notice must go to stderr, never polluting --json stdout.
       const configRes = await runDistCli(
         ["--state-dir", stateDir, "config", "get", "history.limit", "--json"],
         env,
       );
       expect(configRes.code, configRes.stderr).toBe(0);
+      expect(configRes.stderr).toContain("IPAB daemon is running");
       const parsedConfig = JSON.parse(configRes.stdout) as {
         items: { key: string; value: number }[];
       };
@@ -210,6 +212,63 @@ describe(
       expect(await client.daemon.shutdown()).toEqual({ ok: true });
       await waitForDaemonExit(stateDir, live!.pid);
       expect(existsSync(endpointPath)).toBe(false);
+    }, 30_000);
+
+    it("propagates --store-data-dir to auto-started daemon and attaches daemon.log tail on startup failure (ARCH-070)", async () => {
+      const isolatedStore = join(workDir, "isolated-store");
+      const env: NodeJS.ProcessEnv = {
+        ...process.env,
+        IPAB_DAEMON_IDLE_TIMEOUT_MS: "30000",
+      };
+      delete env.VITEST;
+
+      // Trigger daemon startup failure via invalid IPAB_STORE_GATEWAY so daemon exits early and writes to daemon.log
+      const failedStart = await runDistCli(
+        [
+          "--state-dir",
+          stateDir,
+          "--store-data-dir",
+          isolatedStore,
+          "daemon",
+          "start",
+        ],
+        { ...env, IPAB_STORE_GATEWAY: "not-a-valid-url" },
+      );
+      expect(failedStart.code).toBe(1);
+      expect(failedStart.stderr).toContain("daemon.log");
+      expect(failedStart.stderr).toContain("Recent daemon.log output:");
+
+      // Clean start with --store-data-dir isolates blocks into isolatedStore
+      const cleanStart = await runDistCli(
+        [
+          "--state-dir",
+          stateDir,
+          "--store-data-dir",
+          isolatedStore,
+          "daemon",
+          "start",
+          "--json",
+        ],
+        env,
+      );
+      expect(cleanStart.code, cleanStart.stderr).toBe(0);
+      const started = JSON.parse(cleanStart.stdout) as { pid: number };
+      spawnedPids.push(started.pid);
+
+      const usage = await runDistCli(
+        [
+          "--state-dir",
+          stateDir,
+          "--store-data-dir",
+          isolatedStore,
+          "store",
+          "usage",
+          "--json",
+        ],
+        env,
+      );
+      expect(usage.code, usage.stderr).toBe(0);
+      expect(existsSync(isolatedStore)).toBe(true);
     }, 30_000);
   },
 );

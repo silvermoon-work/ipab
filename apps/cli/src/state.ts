@@ -32,7 +32,7 @@ import {
   type SessionNoteSnapshot,
   type SetSessionNoteResult,
 } from "./session-note.js";
-import { openStateStorage } from "./state-storage.js";
+import { openStateStorage, refreshVerifiedStateRoot } from "./state-storage.js";
 
 export interface Association {
   schemaCid: string;
@@ -221,11 +221,14 @@ export interface OpenDraftRecord {
 }
 
 export const STATE_SCHEMA_VERSION = 1;
+export const STATE_BUSY_TIMEOUT_MS = 500;
 
 export class State {
   readonly db: DatabaseSync;
   readonly identity: string;
   readonly directory: string;
+  private transactionDepth = 0;
+  private searchFtsReady = false;
   constructor(
     directory: string,
     env: NodeJS.ProcessEnv = process.env,
@@ -235,7 +238,9 @@ export class State {
     const rawDb = new DatabaseSync(openStateStorage(this.directory, env));
     this.db = wrapDb ? wrapDb(rawDb) : rawDb;
     try {
-      this.db.exec("PRAGMA busy_timeout=5000; PRAGMA synchronous=FULL;");
+      this.db.exec(
+        `PRAGMA busy_timeout=${String(STATE_BUSY_TIMEOUT_MS)}; PRAGMA synchronous=FULL;`,
+      );
       const schemaVersion = Number(
         this.db.prepare("PRAGMA user_version").get()?.user_version ?? 0,
       );
@@ -261,6 +266,17 @@ export class State {
       CREATE TABLE IF NOT EXISTS swarm_search_entries (swarm TEXT NOT NULL, path TEXT NOT NULL, cid TEXT NOT NULL, kind TEXT NOT NULL, title TEXT, description TEXT, schema_cid TEXT, path_lower TEXT NOT NULL, title_lower TEXT, description_lower TEXT, PRIMARY KEY (swarm,path));
       CREATE INDEX IF NOT EXISTS idx_swarm_search_entries_swarm_kind ON swarm_search_entries (swarm,kind);
       CREATE INDEX IF NOT EXISTS idx_swarm_search_entries_swarm_schema ON swarm_search_entries (swarm,schema_cid);
+      CREATE VIRTUAL TABLE IF NOT EXISTS swarm_search_fts USING fts5(path_lower, title_lower, description_lower, content='swarm_search_entries', content_rowid='rowid', tokenize='trigram');
+      CREATE TRIGGER IF NOT EXISTS swarm_search_entries_ai AFTER INSERT ON swarm_search_entries BEGIN
+        INSERT INTO swarm_search_fts(rowid, path_lower, title_lower, description_lower) VALUES (new.rowid, new.path_lower, new.title_lower, new.description_lower);
+      END;
+      CREATE TRIGGER IF NOT EXISTS swarm_search_entries_ad AFTER DELETE ON swarm_search_entries BEGIN
+        INSERT INTO swarm_search_fts(swarm_search_fts, rowid, path_lower, title_lower, description_lower) VALUES ('delete', old.rowid, old.path_lower, old.title_lower, old.description_lower);
+      END;
+      CREATE TRIGGER IF NOT EXISTS swarm_search_entries_au AFTER UPDATE ON swarm_search_entries BEGIN
+        INSERT INTO swarm_search_fts(swarm_search_fts, rowid, path_lower, title_lower, description_lower) VALUES ('delete', old.rowid, old.path_lower, old.title_lower, old.description_lower);
+        INSERT INTO swarm_search_fts(rowid, path_lower, title_lower, description_lower) VALUES (new.rowid, new.path_lower, new.title_lower, new.description_lower);
+      END;
       CREATE TABLE IF NOT EXISTS runs (id TEXT PRIMARY KEY, value TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS holds (owner TEXT PRIMARY KEY, value TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS local_swarm (id INTEGER PRIMARY KEY CHECK (id = 1), head_cid TEXT NOT NULL, value_cid TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
@@ -284,9 +300,14 @@ export class State {
   }
   close(): void {
     this.db.close();
+    refreshVerifiedStateRoot(this.directory);
   }
   transaction<T>(operation: () => T): T {
+    if (this.transactionDepth > 0) {
+      return operation();
+    }
     this.db.exec("BEGIN IMMEDIATE");
+    this.transactionDepth++;
     try {
       const result = operation();
       this.db.exec("COMMIT");
@@ -298,6 +319,29 @@ export class State {
         // Preserve original write failure if rollback also fails on a broken connection.
       }
       throw error;
+    } finally {
+      this.transactionDepth--;
+    }
+  }
+  readTransaction<T>(operation: () => T): T {
+    if (this.transactionDepth > 0) {
+      return operation();
+    }
+    this.db.exec("BEGIN DEFERRED");
+    this.transactionDepth++;
+    try {
+      const result = operation();
+      this.db.exec("COMMIT");
+      return result;
+    } catch (error) {
+      try {
+        this.db.exec("ROLLBACK");
+      } catch {
+        // Preserve original read failure if rollback also fails on a broken connection.
+      }
+      throw error;
+    } finally {
+      this.transactionDepth--;
     }
   }
   config({ includeSecrets = true }: { includeSecrets?: boolean } = {}): Partial<
@@ -521,6 +565,7 @@ export class State {
       const entry = this.registeredSwarm(reference);
       this.db.prepare("DELETE FROM swarms WHERE cid=?").run(entry.cid);
       this.deleteSwarmCache(entry.cid);
+      this.deleteSearchIndex(entry.cid);
       if (this.config({ includeSecrets: false })["swarm.default"] === entry.cid)
         this.resetConfig("swarm.default");
       return entry.cid;
@@ -550,6 +595,64 @@ export class State {
   private deleteSwarmCache(swarm: string): void {
     this.db.prepare("DELETE FROM swarm_headers WHERE swarm=?").run(swarm);
   }
+  private ensureSearchFts(): void {
+    if (this.searchFtsReady) return;
+    const exists = this.db
+      .prepare(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'swarm_search_fts'",
+      )
+      .get();
+    if (!exists) {
+      this.transaction(() => {
+        this.db.exec(`
+          CREATE VIRTUAL TABLE IF NOT EXISTS swarm_search_fts USING fts5(path_lower, title_lower, description_lower, content='swarm_search_entries', content_rowid='rowid', tokenize='trigram');
+          CREATE TRIGGER IF NOT EXISTS swarm_search_entries_ai AFTER INSERT ON swarm_search_entries BEGIN
+            INSERT INTO swarm_search_fts(rowid, path_lower, title_lower, description_lower) VALUES (new.rowid, new.path_lower, new.title_lower, new.description_lower);
+          END;
+          CREATE TRIGGER IF NOT EXISTS swarm_search_entries_ad AFTER DELETE ON swarm_search_entries BEGIN
+            INSERT INTO swarm_search_fts(swarm_search_fts, rowid, path_lower, title_lower, description_lower) VALUES ('delete', old.rowid, old.path_lower, old.title_lower, old.description_lower);
+          END;
+          CREATE TRIGGER IF NOT EXISTS swarm_search_entries_au AFTER UPDATE ON swarm_search_entries BEGIN
+            INSERT INTO swarm_search_fts(swarm_search_fts, rowid, path_lower, title_lower, description_lower) VALUES ('delete', old.rowid, old.path_lower, old.title_lower, old.description_lower);
+            INSERT INTO swarm_search_fts(rowid, path_lower, title_lower, description_lower) VALUES (new.rowid, new.path_lower, new.title_lower, new.description_lower);
+          END;
+          INSERT INTO swarm_search_fts(swarm_search_fts) VALUES('rebuild');
+        `);
+      });
+    }
+    this.searchFtsReady = true;
+  }
+  deleteSearchIndex(swarm: string): void {
+    this.ensureSearchFts();
+    this.transaction(() => {
+      this.db
+        .prepare("DELETE FROM swarm_search_entries WHERE swarm = ?")
+        .run(swarm);
+      this.db
+        .prepare("DELETE FROM swarm_search_state WHERE swarm = ?")
+        .run(swarm);
+    });
+  }
+  deleteSearchIndexByPrefix(prefix: string): void {
+    this.ensureSearchFts();
+    this.transaction(() => {
+      const escaped = prefix
+        .replaceAll("\\", "\\\\")
+        .replaceAll("%", "\\%")
+        .replaceAll("_", "\\_");
+      const pattern = `${escaped}%`;
+      this.db
+        .prepare(
+          "DELETE FROM swarm_search_entries WHERE swarm LIKE ? ESCAPE '\\'",
+        )
+        .run(pattern);
+      this.db
+        .prepare(
+          "DELETE FROM swarm_search_state WHERE swarm LIKE ? ESCAPE '\\'",
+        )
+        .run(pattern);
+    });
+  }
   searchIndexState(swarm: string): SearchIndexState | null {
     const row = this.db
       .prepare(
@@ -563,6 +666,7 @@ export class State {
     };
   }
   applySearchIndexDelta(swarm: string, delta: SearchIndexDelta): void {
+    this.ensureSearchFts();
     this.transaction(() => {
       if (delta.fullReset) {
         this.db
@@ -610,25 +714,33 @@ export class State {
     swarm: string,
     params: SearchIndexQuery,
   ): SearchIndexQueryResult | null {
-    this.db.exec("BEGIN");
-    try {
+    this.ensureSearchFts();
+    return this.readTransaction(() => {
       const stateRow = this.db
         .prepare(
           "SELECT head_cid, indexed_at FROM swarm_search_state WHERE swarm = ?",
         )
         .get(swarm);
       if (!stateRow) {
-        this.db.exec("COMMIT");
         return null;
       }
       const needle = params.q.toLowerCase();
-      const conditions: string[] = [
-        "swarm = ?",
-        "(instr(path_lower, ?) > 0 OR (title_lower IS NOT NULL AND instr(title_lower, ?) > 0) OR (description_lower IS NOT NULL AND instr(description_lower, ?) > 0))",
-      ];
-      const whereValues: (string | number)[] = [swarm, needle, needle, needle];
+      const useFts = [...needle].length >= 3;
+      const conditions: string[] = ["e.swarm = ?"];
+      const whereValues: (string | number)[] = [swarm];
+      if (useFts) {
+        const ftsMatch = `"${needle.replaceAll('"', '""')}"`;
+        conditions.push(
+          "e.rowid IN (SELECT rowid FROM swarm_search_fts WHERE swarm_search_fts MATCH ?)",
+        );
+        whereValues.push(ftsMatch);
+      }
+      conditions.push(
+        "(instr(e.path_lower, ?) > 0 OR (e.title_lower IS NOT NULL AND instr(e.title_lower, ?) > 0) OR (e.description_lower IS NOT NULL AND instr(e.description_lower, ?) > 0))",
+      );
+      whereValues.push(needle, needle, needle);
       if (params.prefix !== undefined) {
-        conditions.push("(path = ? OR (path >= ? AND path < ?))");
+        conditions.push("(e.path = ? OR (e.path >= ? AND e.path < ?))");
         whereValues.push(
           params.prefix,
           `${params.prefix}/`,
@@ -636,37 +748,31 @@ export class State {
         );
       }
       if (params.kind !== "all") {
-        conditions.push("kind = ?");
+        conditions.push("e.kind = ?");
         whereValues.push(params.kind);
       }
       if (params.schemaCid !== undefined) {
-        conditions.push("schema_cid = ?");
+        conditions.push("e.schema_cid = ?");
         whereValues.push(params.schemaCid);
       }
       const whereSql = conditions.join(" AND ");
-      const countRow = this.db
-        .prepare(
-          `SELECT COUNT(*) AS total FROM swarm_search_entries WHERE ${whereSql}`,
-        )
-        .get(...whereValues);
-      const total = Number(countRow?.total ?? 0);
       const needleLen = needle.length;
       const rows = this.db
         .prepare(
-          `SELECT path, cid, kind, title, description, schema_cid
-           FROM swarm_search_entries
+          `SELECT e.path, e.cid, e.kind, e.title, e.description, e.schema_cid, COUNT(*) OVER() AS total_count
+           FROM swarm_search_entries e
            WHERE ${whereSql}
            ORDER BY
              CASE
-               WHEN path_lower = ? THEN 0
-               WHEN substr(path_lower, 1, ?) = ? THEN 1
-               WHEN title_lower IS NOT NULL AND title_lower = ? THEN 2
-               WHEN title_lower IS NOT NULL AND substr(title_lower, 1, ?) = ? THEN 3
-               WHEN instr(path_lower, ?) > 0 THEN 4
-               WHEN title_lower IS NOT NULL AND instr(title_lower, ?) > 0 THEN 5
+               WHEN e.path_lower = ? THEN 0
+               WHEN substr(e.path_lower, 1, ?) = ? THEN 1
+               WHEN e.title_lower IS NOT NULL AND e.title_lower = ? THEN 2
+               WHEN e.title_lower IS NOT NULL AND substr(e.title_lower, 1, ?) = ? THEN 3
+               WHEN instr(e.path_lower, ?) > 0 THEN 4
+               WHEN e.title_lower IS NOT NULL AND instr(e.title_lower, ?) > 0 THEN 5
                ELSE 6
              END ASC,
-             path ASC
+             e.path ASC
            LIMIT ? OFFSET ?`,
         )
         .all(
@@ -682,7 +788,19 @@ export class State {
           params.limit,
           params.offset,
         );
-      this.db.exec("COMMIT");
+      let total: number;
+      if (rows.length > 0) {
+        total = Number(rows[0]!.total_count ?? 0);
+      } else if (params.offset === 0) {
+        total = 0;
+      } else {
+        const countRow = this.db
+          .prepare(
+            `SELECT COUNT(*) AS total FROM swarm_search_entries e WHERE ${whereSql}`,
+          )
+          .get(...whereValues);
+        total = Number(countRow?.total ?? 0);
+      }
       const matches: SearchIndexMatch[] = rows.map((row) => {
         const kind = String(row.kind) as SearchEntryKind;
         const match: SearchIndexMatch = {
@@ -710,10 +828,7 @@ export class State {
         total,
         matches,
       };
-    } catch (error) {
-      this.db.exec("ROLLBACK");
-      throw error;
-    }
+    });
   }
   resolve(value: string, schema = false): string {
     try {
@@ -1023,73 +1138,77 @@ export class State {
     params: SessionNoteHistoryParams = {},
   ): SessionNoteHistoryResponse {
     const normalized = normalizeSessionNoteHistoryParams(params);
-    const current = this.getSessionNote(sessionId);
-    const countRow = this.db
-      .prepare(
-        "SELECT COUNT(*) AS count FROM session_note_events WHERE session_id = ?",
-      )
-      .get(sessionId);
-    const totalEvents = Number(countRow?.count ?? 0);
+    return this.readTransaction(() => {
+      const current = this.getSessionNote(sessionId);
+      const countRow = this.db
+        .prepare(
+          "SELECT COUNT(*) AS count FROM session_note_events WHERE session_id = ?",
+        )
+        .get(sessionId);
+      const totalEvents = Number(countRow?.count ?? 0);
 
-    const fetchLimit = normalized.limit + 1;
-    let rawRows: Record<string, unknown>[];
-    if (normalized.order === "desc") {
-      if (normalized.beforeSeq !== undefined) {
+      const fetchLimit = normalized.limit + 1;
+      let rawRows: Record<string, unknown>[];
+      if (normalized.order === "desc") {
+        if (normalized.beforeSeq !== undefined) {
+          rawRows = this.db
+            .prepare(
+              "SELECT seq, created_at, previous_note, next_note FROM session_note_events WHERE session_id = ? AND seq < ? ORDER BY seq DESC LIMIT ?",
+            )
+            .all(sessionId, normalized.beforeSeq, fetchLimit);
+        } else {
+          rawRows = this.db
+            .prepare(
+              "SELECT seq, created_at, previous_note, next_note FROM session_note_events WHERE session_id = ? ORDER BY seq DESC LIMIT ?",
+            )
+            .all(sessionId, fetchLimit);
+        }
+      } else if (normalized.afterSeq !== undefined) {
         rawRows = this.db
           .prepare(
-            "SELECT seq, created_at, previous_note, next_note FROM session_note_events WHERE session_id = ? AND seq < ? ORDER BY seq DESC LIMIT ?",
+            "SELECT seq, created_at, previous_note, next_note FROM session_note_events WHERE session_id = ? AND seq > ? ORDER BY seq ASC LIMIT ?",
           )
-          .all(sessionId, normalized.beforeSeq, fetchLimit);
+          .all(sessionId, normalized.afterSeq, fetchLimit);
       } else {
         rawRows = this.db
           .prepare(
-            "SELECT seq, created_at, previous_note, next_note FROM session_note_events WHERE session_id = ? ORDER BY seq DESC LIMIT ?",
+            "SELECT seq, created_at, previous_note, next_note FROM session_note_events WHERE session_id = ? ORDER BY seq ASC LIMIT ?",
           )
           .all(sessionId, fetchLimit);
       }
-    } else if (normalized.afterSeq !== undefined) {
-      rawRows = this.db
-        .prepare(
-          "SELECT seq, created_at, previous_note, next_note FROM session_note_events WHERE session_id = ? AND seq > ? ORDER BY seq ASC LIMIT ?",
-        )
-        .all(sessionId, normalized.afterSeq, fetchLimit);
-    } else {
-      rawRows = this.db
-        .prepare(
-          "SELECT seq, created_at, previous_note, next_note FROM session_note_events WHERE session_id = ? ORDER BY seq ASC LIMIT ?",
-        )
-        .all(sessionId, fetchLimit);
-    }
 
-    const hasMore = rawRows.length > normalized.limit;
-    const sliced = hasMore ? rawRows.slice(0, normalized.limit) : rawRows;
-    const events: SessionNoteEvent[] = sliced.map((row) => ({
-      seq: Number(row.seq),
-      createdAt: String(row.created_at),
-      previousNote:
-        typeof row.previous_note === "string" ? row.previous_note : null,
-      nextNote: typeof row.next_note === "string" ? row.next_note : null,
-    }));
-    const nextCursorSeq =
-      hasMore && events.length > 0 ? events.at(-1)!.seq : null;
+      const hasMore = rawRows.length > normalized.limit;
+      const sliced = hasMore ? rawRows.slice(0, normalized.limit) : rawRows;
+      const events: SessionNoteEvent[] = sliced.map((row) => ({
+        seq: Number(row.seq),
+        createdAt: String(row.created_at),
+        previousNote:
+          typeof row.previous_note === "string" ? row.previous_note : null,
+        nextNote: typeof row.next_note === "string" ? row.next_note : null,
+      }));
+      const nextCursorSeq =
+        hasMore && events.length > 0 ? events.at(-1)!.seq : null;
 
-    return {
-      sessionId,
-      note: current.note,
-      noteUpdatedAt: current.noteUpdatedAt,
-      noteVersion: current.noteVersion,
-      totalEvents,
-      order: normalized.order,
-      events,
-      nextCursorSeq,
-    };
+      return {
+        sessionId,
+        note: current.note,
+        noteUpdatedAt: current.noteUpdatedAt,
+        noteVersion: current.noteVersion,
+        totalEvents,
+        order: normalized.order,
+        events,
+        nextCursorSeq,
+      };
+    });
   }
   deleteSessionNotes(sessionId: string): void {
-    this.db
-      .prepare("DELETE FROM session_notes WHERE session_id = ?")
-      .run(sessionId);
-    this.db
-      .prepare("DELETE FROM session_note_events WHERE session_id = ?")
-      .run(sessionId);
+    this.transaction(() => {
+      this.db
+        .prepare("DELETE FROM session_notes WHERE session_id = ?")
+        .run(sessionId);
+      this.db
+        .prepare("DELETE FROM session_note_events WHERE session_id = ?")
+        .run(sessionId);
+    });
   }
 }

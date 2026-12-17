@@ -39,6 +39,8 @@
     "dist",
     "src"
   ],
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
   "exports": {
     "./devtools": {
       "types": "./dist/app-authoring.d.ts",

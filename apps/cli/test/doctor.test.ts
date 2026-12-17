@@ -306,6 +306,9 @@ describe("doctor command", { tags: ["mock"] }, () => {
       "swarm-registry",
       "ipab-skill",
       "system-console",
+      "daemon",
+      "sessions",
+      "console-diagnostics",
     ]);
     expect(
       report.checks.some((item) => item.id.toLowerCase().includes("kubo")),
@@ -450,6 +453,9 @@ describe("doctor command", { tags: ["mock"] }, () => {
       "swarm-registry",
       "ipab-skill",
       "system-console",
+      "daemon",
+      "sessions",
+      "console-diagnostics",
     ]);
     expect(
       parsed.checks.every(
@@ -658,8 +664,8 @@ describe("doctor command", { tags: ["mock"] }, () => {
     expect(missingCheck?.message).toContain(consoleCid);
     expect(missingCheck?.guidance).toContain("app.console.car");
 
-    // 3. Configured console.cid with root block present in local store -> ok
-    await writeFile(join(blocksDir, consoleCid), new Uint8Array([1, 2, 3]));
+    // 3. Configured console.cid with valid block closure in local store -> ok
+    await writeFile(join(blocksDir, consoleCid), dagPb.encode({ Links: [] }));
     const presentBlock = await doctorDevice(
       state,
       { ...baseEnv, IPAB_CONSOLE_CID: consoleCid },
@@ -1242,5 +1248,170 @@ describe("doctor command", { tags: ["mock"] }, () => {
       repairable: false,
       guidance: "Resolve local state issues first.",
     });
+  });
+
+  it("accepts a registered Hub Swarm as swarm.default, checks Hub health, and rejects Hub alias collisions (ARCH-053)", async () => {
+    await healthy();
+    const stateFile = join(state, "state.sqlite");
+    const db = new DatabaseSync(stateFile);
+    try {
+      db.exec(
+        "CREATE TABLE config (key TEXT PRIMARY KEY, value TEXT NOT NULL); CREATE TABLE swarms (cid TEXT PRIMARY KEY, alias TEXT);",
+      );
+      db.prepare("INSERT INTO config VALUES (?, ?)").run(
+        "swarm.default",
+        JSON.stringify("https://hub.example.test"),
+      );
+    } finally {
+      db.close();
+    }
+    await writeFile(
+      join(state, "hub-swarms.json"),
+      JSON.stringify({
+        v: 1,
+        defaultAlias: "work",
+        swarms: [
+          {
+            alias: "work",
+            url: "https://hub.example.test",
+            owner: "A".repeat(43),
+            knownAuthorityEpoch: 1,
+          },
+        ],
+      }),
+    );
+
+    const healthyFetch = vi
+      .fn<typeof fetch>()
+      .mockResolvedValue(
+        new Response(JSON.stringify({ ok: true }), { status: 200 }),
+      );
+    const okReport = await doctorDevice(
+      state,
+      { HOME: home },
+      { ...options(), fetch: healthyFetch },
+    );
+    expect(okReport.ready).toBe(true);
+    expect(okReport.checks.find((c) => c.id === "swarm-registry")?.status).toBe(
+      "ok",
+    );
+    expect(okReport.checks.find((c) => c.id === "hub-health")?.status).toBe(
+      "ok",
+    );
+    expect(healthyFetch).toHaveBeenCalledWith(
+      "https://hub.example.test/v1/info",
+      expect.objectContaining({ method: "GET" }),
+    );
+
+    // Offline Hub degrades hub-health to warning without failing ready
+    const offlineReport = await doctorDevice(state, { HOME: home }, options());
+    expect(offlineReport.ready).toBe(true);
+    expect(
+      offlineReport.checks.find((c) => c.id === "hub-health")?.status,
+    ).toBe("warning");
+
+    // Duplicate alias across hub-swarms.json and state.sqlite swarms table is caught
+    const db2 = new DatabaseSync(stateFile);
+    try {
+      db2
+        .prepare("INSERT INTO swarms (cid, alias) VALUES (?, ?)")
+        .run(
+          "https://legacy.example/v1/0123456789abcdef/0123456789abcdef",
+          "work",
+        );
+    } finally {
+      db2.close();
+    }
+    const dupReport = await doctorDevice(state, { HOME: home }, options());
+    expect(
+      dupReport.checks.find((c) => c.id === "swarm-registry")?.status,
+    ).toBe("invalid");
+    expect(dupReport.ready).toBe(false);
+  });
+
+  it("verifies system-console DAG closure, stale daemon endpoint, sessions.json, and console-diagnostics (ARCH-053)", async () => {
+    const { blocksDir, baseEnv } = await setupLocalSwarmFixture();
+    const missingChild = await encodeRawBlock("missing-console-child");
+    const rootWithMissingChild = await encodeDagPbBlock([
+      {
+        Name: "app.js",
+        Tsize: missingChild.bytes.length,
+        Hash: missingChild.cid,
+      },
+    ]);
+    // Write ONLY root block, omit child -> closure is incomplete
+    await writeFile(
+      join(blocksDir, rootWithMissingChild.cid.toString()),
+      rootWithMissingChild.bytes,
+    );
+
+    // Seed stale/invalid daemon endpoint, malformed sessions.json, and corrupt console-diagnostics.sqlite
+    await mkdir(join(state, "swarm-daemon"), { recursive: true });
+    await writeFile(
+      join(state, "swarm-daemon", "endpoint.json"),
+      JSON.stringify({ pid: 999999, port: 1, token: "bad" }),
+    );
+    await writeFile(join(state, "sessions.json"), "{broken-json");
+    await writeFile(
+      join(state, "console-diagnostics.sqlite"),
+      "not-a-valid-sqlite-db",
+    );
+
+    const report = await doctorDevice(
+      state,
+      { ...baseEnv, IPAB_CONSOLE_CID: rootWithMissingChild.cid.toString() },
+      options(),
+    );
+    expect(report.checks.find((c) => c.id === "system-console")).toMatchObject({
+      status: "warning",
+    });
+    expect(
+      report.checks.find((c) => c.id === "system-console")?.message,
+    ).toContain("closure is incomplete");
+    expect(report.checks.find((c) => c.id === "daemon")?.status).toBe(
+      "warning",
+    );
+    expect(report.checks.find((c) => c.id === "sessions")?.status).toBe(
+      "warning",
+    );
+    expect(
+      report.checks.find((c) => c.id === "console-diagnostics")?.status,
+    ).toBe("warning");
+
+    // Once child block is present and sessions.json + console-diagnostics are valid, checks report ok
+    await writeFile(
+      join(blocksDir, missingChild.cid.toString()),
+      missingChild.bytes,
+    );
+    await rm(join(state, "swarm-daemon", "endpoint.json"));
+    await writeFile(
+      join(state, "sessions.json"),
+      JSON.stringify({ sessions: [] }),
+    );
+    await rm(join(state, "console-diagnostics.sqlite"));
+    const diagDb = new DatabaseSync(join(state, "console-diagnostics.sqlite"));
+    try {
+      diagDb.exec("CREATE TABLE events (id INTEGER PRIMARY KEY);");
+    } finally {
+      diagDb.close();
+    }
+
+    const cleanReport = await doctorDevice(
+      state,
+      { ...baseEnv, IPAB_CONSOLE_CID: rootWithMissingChild.cid.toString() },
+      options(),
+    );
+    expect(
+      cleanReport.checks.find((c) => c.id === "system-console")?.status,
+    ).toBe("ok");
+    expect(cleanReport.checks.find((c) => c.id === "daemon")?.status).toBe(
+      "ok",
+    );
+    expect(cleanReport.checks.find((c) => c.id === "sessions")?.status).toBe(
+      "ok",
+    );
+    expect(
+      cleanReport.checks.find((c) => c.id === "console-diagnostics")?.status,
+    ).toBe("ok");
   });
 });

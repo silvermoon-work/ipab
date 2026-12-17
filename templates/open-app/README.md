@@ -8,13 +8,14 @@ with the minimal `@ipab/open-sdk/editor` Editor API (`defineEditor` +
 ## Render
 
 ```sh
-ipab template render open-app my-open-app \
-  --param openSdkDependency=<version>
+ipab template render open-app my-open-app
 ```
 
 Optional parameters:
 
 - `description`: Package and bundle description (default `""`).
+- `openSdkDependency`: `@ipab/open-sdk` dependency version (default defined in
+  `template.yaml`, synced with `apps/cli/template-sdk-versions.json`).
 - `cliDependency`: `@ipab/cli` devDependency version (default defined in
   `template.yaml`).
 

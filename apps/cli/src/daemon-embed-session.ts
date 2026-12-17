@@ -466,6 +466,12 @@ export interface EmbedRegistryHost {
     viewUri?: string,
     embedId?: string | null,
   ): string | null;
+  renewViewGrantsForEmbed?(
+    sessionId: string,
+    embedId: string,
+    expiresAtMs: number,
+  ): void;
+  sweepExpiredViewGrants?(nowMs?: number): number;
   registerInlineAssetHtml(
     sessionId: string,
     viewUri: string,
@@ -994,10 +1000,82 @@ export class EmbedSessionManager {
   >();
   private readonly saves = new Map<string, Promise<void>>();
   private readonly parentSaves = new Map<string, Set<Promise<void>>>();
-  private readonly cachedModelContext = new Map<
-    string,
-    Record<string, unknown>
-  >();
+  private readonly pendingCleanups = new Set<Promise<void>>();
+  private sweepTimer: NodeJS.Timeout | undefined;
+
+  private trackCleanup(task: Promise<void>): Promise<void> {
+    const tracked = task
+      .catch(() => {})
+      .finally(() => {
+        this.pendingCleanups.delete(tracked);
+      });
+    this.pendingCleanups.add(tracked);
+    return tracked;
+  }
+
+  private ensureSweepTimer(): void {
+    if (this.sweepTimer || this.runtimes.size === 0) return;
+    const intervalMs = Math.min(
+      60_000,
+      Math.max(1_000, Math.floor(this.limits.surfaceTokenTtlMs / 2)),
+    );
+    this.sweepTimer = setInterval(() => {
+      void this.sweepExpiredTokens().catch(() => {});
+    }, intervalMs);
+    this.sweepTimer.unref();
+  }
+
+  private stopSweepTimerIfIdle(): void {
+    if (this.runtimes.size === 0 && this.sweepTimer) {
+      clearInterval(this.sweepTimer);
+      this.sweepTimer = undefined;
+    }
+  }
+
+  stop(): void {
+    if (this.sweepTimer) {
+      clearInterval(this.sweepTimer);
+      this.sweepTimer = undefined;
+    }
+  }
+
+  async drainPendingCleanups(): Promise<void> {
+    while (this.pendingCleanups.size > 0) {
+      await Promise.allSettled([...this.pendingCleanups]);
+    }
+  }
+
+  async sweepExpiredTokens(nowMs = Date.now()): Promise<number> {
+    this.host.sweepExpiredViewGrants?.(nowMs);
+    const expired: Array<{ parentSessionId: string; embedId: string }> = [];
+    for (const runtime of this.runtimes.values()) {
+      const att = runtime.attachment;
+      if (
+        att.surfaceToken.kind === "scoped-token" &&
+        nowMs >= att.surfaceToken.expiresAtMs
+      ) {
+        expired.push({
+          parentSessionId: att.parentSessionId,
+          embedId: att.embedId,
+        });
+      }
+    }
+    if (expired.length === 0) {
+      this.stopSweepTimerIfIdle();
+      return 0;
+    }
+    await Promise.allSettled(
+      expired.map((item) =>
+        this.trackCleanup(
+          this.detachEmbed(item.parentSessionId, {
+            embedId: item.embedId,
+          }).then(() => undefined),
+        ),
+      ),
+    );
+    this.stopSweepTimerIfIdle();
+    return expired.length;
+  }
 
   constructor(
     host: EmbedRegistryHost,
@@ -1274,6 +1352,7 @@ export class EmbedSessionManager {
       pollWaiters: new Set(),
     };
     this.runtimes.set(embedId, runtime);
+    this.ensureSweepTimer();
 
     runtime.unsubscribe = this.host.subscribeSessionEvents(
       params.child.sessionId,
@@ -2008,7 +2087,7 @@ export class EmbedSessionManager {
         .then((childId) => {
           launch.child = childId;
           if (!launch.refs) {
-            void cleanupOrphan(childId);
+            void this.trackCleanup(cleanupOrphan(childId));
           }
         })
         .catch(() => {});
@@ -2068,6 +2147,7 @@ export class EmbedSessionManager {
     const att = runtime.attachment;
     att.surfaceToken = { kind: "none" };
     this.runtimes.delete(att.embedId);
+    this.stopSweepTimerIfIdle();
 
     runtime.unsubscribe?.();
     runtime.unsubscribe = null;
@@ -2582,7 +2662,6 @@ export class EmbedSessionManager {
       }
 
       if (method === "ui/update-model-context") {
-        this.cachedModelContext.set(child.sessionId, rpcParams);
         return {
           embedId: att.embedId,
           payload: {
@@ -2790,9 +2869,11 @@ export class EmbedSessionManager {
       }
 
       if (nowMs >= att.surfaceToken.expiresAtMs) {
-        void this.detachEmbed(att.parentSessionId, {
-          embedId: att.embedId,
-        }).catch(() => {});
+        void this.trackCleanup(
+          this.detachEmbed(att.parentSessionId, {
+            embedId: att.embedId,
+          }).then(() => undefined),
+        );
         return {
           ok: false,
           code: "EMBED_REVOKED",
@@ -2825,11 +2906,17 @@ export class EmbedSessionManager {
       }
 
       att.lastActivityAt = nowMs;
+      const nextExpiresAtMs = nowMs + this.limits.surfaceTokenTtlMs;
       att.surfaceToken = {
         kind: "scoped-token",
         tokenHash: att.surfaceToken.tokenHash,
-        expiresAtMs: nowMs + this.limits.surfaceTokenTtlMs,
+        expiresAtMs: nextExpiresAtMs,
       };
+      this.host.renewViewGrantsForEmbed?.(
+        att.childSessionId,
+        att.embedId,
+        nextExpiresAtMs,
+      );
       return { ok: true, attachment: att };
     }
 

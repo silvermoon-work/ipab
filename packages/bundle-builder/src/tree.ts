@@ -27,11 +27,14 @@ export async function listTree(
   options.signal?.throwIfAborted();
   const entries = await tree.list(path, options);
   const names = new Set<string>();
+  const lowerNames = new Set<string>();
   for (const entry of entries) {
     safePath(entry.name);
+    const lower = entry.name.toLowerCase();
     if (
       entry.name.includes("/") ||
       names.has(entry.name) ||
+      lowerNames.has(lower) ||
       !["file", "directory"].includes(entry.kind)
     )
       throw new ContentBundleError(
@@ -40,6 +43,7 @@ export async function listTree(
         path,
       );
     names.add(entry.name);
+    lowerNames.add(lower);
   }
   return [...entries].sort((a, b) =>
     a.name < b.name ? -1 : a.name > b.name ? 1 : 0,
@@ -71,6 +75,7 @@ export function fileTree(
   const directories = new Map<string, Map<string, TreeEntry>>([
     ["", new Map()],
   ]);
+  const lowerChildren = new Map<string, Map<string, string>>([["", new Map()]]);
   for (const path of readers.keys()) {
     safePath(path);
     let parent = "";
@@ -78,6 +83,15 @@ export function fileTree(
     for (const [index, name] of parts.entries()) {
       const kind = index === parts.length - 1 ? "file" : "directory";
       const children = directories.get(parent)!;
+      const lowerMap = lowerChildren.get(parent)!;
+      const lower = name.toLowerCase();
+      const existingName = lowerMap.get(lower);
+      if (existingName !== undefined && existingName !== name)
+        throw new ContentBundleError(
+          "PATH_INVALID",
+          "Case-insensitive sibling path collision.",
+          path,
+        );
       const previous = children.get(name);
       if (previous && previous.kind !== kind)
         throw new ContentBundleError(
@@ -85,10 +99,12 @@ export function fileTree(
           "File/directory collision.",
           path,
         );
+      lowerMap.set(lower, name);
       children.set(name, { name, kind });
       if (kind === "directory") {
         parent = parent ? `${parent}/${name}` : name;
         if (!directories.has(parent)) directories.set(parent, new Map());
+        if (!lowerChildren.has(parent)) lowerChildren.set(parent, new Map());
       }
     }
   }

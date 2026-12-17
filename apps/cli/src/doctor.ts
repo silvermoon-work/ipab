@@ -1,4 +1,12 @@
-import { lstat, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
+import {
+  chmod,
+  lstat,
+  mkdtemp,
+  readFile,
+  rm,
+  writeFile,
+} from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -7,10 +15,12 @@ import * as dagPb from "@ipld/dag-pb";
 import { openBundle } from "@ipab/bundle";
 import { CID } from "multiformats/cid";
 import { requireAccountOnlyMany } from "@ipab/hub-protocol/node/protected-files";
+import { SWARM_ROOT_METADATA_FILES } from "@ipab/hub-protocol/unixfs";
 import { valueCid } from "./local-head.js";
 import { IpfsStore } from "@ipab/ipfs-store";
 import { nodeError } from "./authoring.js";
-import { accountIdentity, protectedPath, secureNew } from "./identity.js";
+import { daemonClientEndpoint } from "./daemon.js";
+import { accountIdentity, protectedPath } from "./identity.js";
 import {
   LOCAL_SWARM_ALIAS,
   effectiveConfig,
@@ -22,7 +32,7 @@ import {
   type ConfigKey,
   type ConfigValue,
 } from "./config.js";
-import { listHubSwarms } from "./hub-store.js";
+import { listHubSwarms, type HubSwarmEntry } from "./hub-store.js";
 import { State, swarmAlias } from "./state.js";
 import {
   LOCAL_SWARM_HOLD_OWNER,
@@ -118,6 +128,19 @@ async function present(path: string): Promise<boolean> {
     throw cause;
   }
 }
+const BASE_CHECK_IDS = new Set([
+  "state",
+  "ipab-skill",
+  "system-console",
+  "daemon",
+  "sessions",
+  "console-diagnostics",
+]);
+
+const SESSIONS_MAX_BYTES = 2 * 1024 * 1024;
+const SESSIONS_WARN_BYTES = Math.floor(1.5 * 1024 * 1024);
+const HUB_HEALTH_TIMEOUT_MS = 2_000;
+
 function check(
   id: string,
   status: CheckStatus,
@@ -127,10 +150,7 @@ function check(
 ): DoctorCheck {
   return {
     id,
-    capability:
-      id === "state" || id === "ipab-skill" || id === "system-console"
-        ? "base"
-        : "swarm",
+    capability: BASE_CHECK_IDS.has(id) ? "base" : "swarm",
     required: id === "state",
     status,
     message,
@@ -148,14 +168,19 @@ function ready(report: DoctorReport): boolean {
     ) && !report.repairs.some((item) => item.status === "failed")
   );
 }
-async function stateSnapshot(file: string, signal?: AbortSignal) {
+async function withStableSqliteSnapshot<T>(
+  file: string,
+  label: string,
+  signal: AbortSignal | undefined,
+  inspectDb: (db: DatabaseSync) => T | Promise<T>,
+): Promise<T> {
   const read = async () => {
     if (
       (await present(`${file}-journal`)) &&
       (await lstat(`${file}-journal`)).size > 0
     )
       throw new HostError(
-        "A rollback transaction appeared during snapshot capture; preserve its journal and retry.",
+        `A rollback transaction appeared during ${label} snapshot capture; preserve its journal and retry.`,
         1,
         "STATE_SNAPSHOT_BUSY",
       );
@@ -163,7 +188,7 @@ async function stateSnapshot(file: string, signal?: AbortSignal) {
       if (!(await present(path))) continue;
       if ((await lstat(path)).size > 256 * 1024 * 1024)
         throw new HostError(
-          "State exceeds the 256 MiB per-file diagnostic snapshot budget.",
+          `${label} exceeds the 256 MiB per-file diagnostic snapshot budget.`,
           1,
           "STATE_SNAPSHOT_BUSY",
         );
@@ -192,44 +217,18 @@ async function stateSnapshot(file: string, signal?: AbortSignal) {
         : second.wal === undefined || !first.wal.equals(second.wal))
     )
       continue;
-    const directory = await mkdtemp(join(tmpdir(), "ipab-doctor-state-"));
+    const directory = await mkdtemp(join(tmpdir(), "ipab-doctor-snapshot-"));
     let db: DatabaseSync | undefined;
     try {
-      await secureNew(directory, true);
-      const copy = join(directory, "state.sqlite");
+      if (process.platform !== "win32") await chmod(directory, 0o700);
+      const copy = join(directory, "snapshot.sqlite");
       await writeFile(copy, first.main, { mode: 0o600 });
       if (first.wal) await writeFile(`${copy}-wal`, first.wal, { mode: 0o600 });
       // Only the disposable copy may create SHM or checkpoint committed WAL.
       db = new DatabaseSync(copy);
       if (db.prepare("PRAGMA quick_check").get()?.quick_check !== "ok")
-        throw new Error("Invalid database snapshot.");
-      const tables = db
-        .prepare("SELECT name FROM sqlite_master WHERE type='table'")
-        .all();
-      if (
-        !tables.some((row) => row.name === "config") ||
-        !tables.some((row) => row.name === "swarms")
-      )
-        throw new Error("Invalid state schema.");
-      const hasLocalSwarm = tables.some((row) => row.name === "local_swarm");
-      const localSwarmRow = hasLocalSwarm
-        ? db
-            .prepare("SELECT head_cid, value_cid FROM local_swarm WHERE id = 1")
-            .get()
-        : undefined;
-      return {
-        config: db.prepare("SELECT key,value FROM config").all(),
-        swarms: db.prepare("SELECT cid,alias FROM swarms").all(),
-        localSwarm:
-          localSwarmRow &&
-          typeof localSwarmRow.head_cid === "string" &&
-          typeof localSwarmRow.value_cid === "string"
-            ? {
-                headCid: localSwarmRow.head_cid,
-                valueCid: localSwarmRow.value_cid,
-              }
-            : undefined,
-      };
+        throw new Error(`Invalid ${label} database snapshot.`);
+      return await inspectDb(db);
     } finally {
       try {
         db?.close();
@@ -239,16 +238,43 @@ async function stateSnapshot(file: string, signal?: AbortSignal) {
     }
   }
   throw new HostError(
-    "State changed during snapshot capture; retry when writes have settled.",
+    `${label} changed during snapshot capture; retry when writes have settled.`,
     1,
     "STATE_SNAPSHOT_BUSY",
   );
 }
-const SWARM_ROOT_META_NAMES = new Set([
-  ".bundle.yaml",
-  ".bundle-type.yaml",
-  "entry.json",
-]);
+async function stateSnapshot(file: string, signal?: AbortSignal) {
+  return withStableSqliteSnapshot(file, "State", signal, (db) => {
+    const tables = db
+      .prepare("SELECT name FROM sqlite_master WHERE type='table'")
+      .all();
+    if (
+      !tables.some((row) => row.name === "config") ||
+      !tables.some((row) => row.name === "swarms")
+    )
+      throw new Error("Invalid state schema.");
+    const hasLocalSwarm = tables.some((row) => row.name === "local_swarm");
+    const localSwarmRow = hasLocalSwarm
+      ? db
+          .prepare("SELECT head_cid, value_cid FROM local_swarm WHERE id = 1")
+          .get()
+      : undefined;
+    return {
+      config: db.prepare("SELECT key,value FROM config").all(),
+      swarms: db.prepare("SELECT cid,alias FROM swarms").all(),
+      localSwarm:
+        localSwarmRow &&
+        typeof localSwarmRow.head_cid === "string" &&
+        typeof localSwarmRow.value_cid === "string"
+          ? {
+              headCid: localSwarmRow.head_cid,
+              valueCid: localSwarmRow.value_cid,
+            }
+          : undefined,
+    };
+  });
+}
+const SWARM_ROOT_META_NAMES = SWARM_ROOT_METADATA_FILES;
 
 function extractDagCborCids(value: unknown, out: CID[]): void {
   const cid = CID.asCID(value);
@@ -520,64 +546,48 @@ async function inspectLocalSwarmRetention(
   const canonicalHead = CID.parse(headCid).toV1().toString();
   const scopedOwner = localSwarmHoldOwner(stateDir);
   const blocksDir = join(dataDir, "blocks");
-  const directory = await mkdtemp(join(tmpdir(), "ipab-doctor-retention-"));
-  let db: DatabaseSync | undefined;
-  try {
-    await secureNew(directory, true);
-    const copy = join(directory, "retention.sqlite");
-    await writeFile(copy, await readFile(retentionFile, { signal }), {
-      mode: 0o600,
-    });
-    if (await present(`${retentionFile}-wal`)) {
-      await writeFile(
-        `${copy}-wal`,
-        await readFile(`${retentionFile}-wal`, { signal }),
-        { mode: 0o600 },
-      );
-    }
-    db = new DatabaseSync(copy);
-    const readOwnerRoots = (owner: string): string[] => {
-      const row = db!
-        .prepare("SELECT roots FROM owners WHERE id = ?")
-        .get(owner);
-      if (!row || typeof row.roots !== "string") return [];
-      const parsed: unknown = JSON.parse(row.roots);
-      return Array.isArray(parsed)
-        ? parsed.filter((v): v is string => typeof v === "string")
-        : [];
-    };
-    const readOwnerIntents = (owner: string): string[] =>
-      db!
-        .prepare("SELECT cid FROM intents WHERE id = ?")
-        .all(owner)
-        .map((r) => String(r.cid));
+  return withStableSqliteSnapshot(
+    retentionFile,
+    "Retention",
+    signal,
+    async (db) => {
+      const readOwnerRoots = (owner: string): string[] => {
+        const row = db
+          .prepare("SELECT roots FROM owners WHERE id = ?")
+          .get(owner);
+        if (!row || typeof row.roots !== "string") return [];
+        const parsed: unknown = JSON.parse(row.roots);
+        return Array.isArray(parsed)
+          ? parsed.filter((v): v is string => typeof v === "string")
+          : [];
+      };
+      const readOwnerIntents = (owner: string): string[] =>
+        db
+          .prepare("SELECT cid FROM intents WHERE id = ?")
+          .all(owner)
+          .map((r) => String(r.cid));
 
-    const scopedRoots = readOwnerRoots(scopedOwner);
-    const scopedIntents = readOwnerIntents(scopedOwner);
-    const missingHeadProtection = !scopedRoots.includes(canonicalHead);
-    const hasScopedStuckIntents = scopedIntents.length > 0;
+      const scopedRoots = readOwnerRoots(scopedOwner);
+      const scopedIntents = readOwnerIntents(scopedOwner);
+      const missingHeadProtection = !scopedRoots.includes(canonicalHead);
+      const hasScopedStuckIntents = scopedIntents.length > 0;
 
-    const legacyRoots = readOwnerRoots(LOCAL_SWARM_HOLD_OWNER);
-    const legacyIntents = readOwnerIntents(LOCAL_SWARM_HOLD_OWNER);
-    let hasLegacyBrokenState = false;
-    for (const cid of new Set([...legacyRoots, ...legacyIntents])) {
-      if (!(await isLocalClosureComplete(blocksDir, cid, signal, cache))) {
-        hasLegacyBrokenState = true;
-        break;
+      const legacyRoots = readOwnerRoots(LOCAL_SWARM_HOLD_OWNER);
+      const legacyIntents = readOwnerIntents(LOCAL_SWARM_HOLD_OWNER);
+      let hasLegacyBrokenState = false;
+      for (const cid of new Set([...legacyRoots, ...legacyIntents])) {
+        if (!(await isLocalClosureComplete(blocksDir, cid, signal, cache))) {
+          hasLegacyBrokenState = true;
+          break;
+        }
       }
-    }
-    return {
-      missingHeadProtection,
-      hasScopedStuckIntents,
-      hasLegacyBrokenState,
-    };
-  } finally {
-    try {
-      db?.close();
-    } finally {
-      await rm(directory, { recursive: true, force: true });
-    }
-  }
+      return {
+        missingHeadProtection,
+        hasScopedStuckIntents,
+        hasLegacyBrokenState,
+      };
+    },
+  );
 }
 
 async function repairLocalSwarm(
@@ -612,32 +622,57 @@ async function repairLocalSwarm(
 
     let finalHeadCid = record.headCid;
     if (dag.brokenPaths.length > 0) {
-      const mutated = await applyUnixfsMutations(
-        store,
-        CID.parse(record.headCid),
-        dag.brokenPaths.map((path) => ({ op: "delete" as const, path })),
-      );
-      finalHeadCid = mutated.newRootCid.toV1().toString();
-      const newValCid = await valueCid({ root: finalHeadCid });
-      const repairedRoots = await collectLocalSwarmRetentionRoots(
-        store,
-        finalHeadCid,
-      );
-      await store.recoverOwner(scopedOwner, repairedRoots, {
-        ...(signal ? { signal } : {}),
-      });
-      await store.reconcile(scopedOwner, repairedRoots, {
-        ...(signal ? { signal } : {}),
-      });
-      const swapped = state.compareAndSwapLocalSwarmHead(record.valueCid, {
-        headCid: finalHeadCid,
-        valueCid: newValCid,
-        updatedAt: new Date().toISOString(),
-      });
-      if (!swapped) {
-        throw new HostError(
-          "Local Swarm HEAD changed concurrently during repair; retry ipab doctor --fix.",
+      const stageSession = store.supportsRetention
+        ? `doctor-repair:${randomUUID()}`
+        : undefined;
+      let stageUsed = false;
+      try {
+        const stagedBlocks: { cid: CID; bytes: Uint8Array }[] = [];
+        const mutated = await applyUnixfsMutations(
+          store,
+          CID.parse(record.headCid),
+          dag.brokenPaths.map((path) => ({ op: "delete" as const, path })),
+          stageSession
+            ? (cid, bytes) => {
+                stagedBlocks.push({ cid, bytes });
+                return Promise.resolve();
+              }
+            : undefined,
         );
+        if (stageSession && stagedBlocks.length > 0) {
+          stageUsed = true;
+          await store.stageBlocks(
+            stageSession,
+            stagedBlocks,
+            signal ? { signal } : {},
+          );
+        }
+        finalHeadCid = mutated.newRootCid.toV1().toString();
+        const newValCid = await valueCid({ root: finalHeadCid });
+        const repairedRoots = await collectLocalSwarmRetentionRoots(
+          store,
+          finalHeadCid,
+        );
+        await store.recoverOwner(scopedOwner, repairedRoots, {
+          ...(signal ? { signal } : {}),
+        });
+        await store.reconcile(scopedOwner, repairedRoots, {
+          ...(signal ? { signal } : {}),
+        });
+        const swapped = state.compareAndSwapLocalSwarmHead(record.valueCid, {
+          headCid: finalHeadCid,
+          valueCid: newValCid,
+          updatedAt: new Date().toISOString(),
+        });
+        if (!swapped) {
+          throw new HostError(
+            "Local Swarm HEAD changed concurrently during repair; retry ipab doctor --fix.",
+          );
+        }
+      } finally {
+        if (stageUsed && stageSession) {
+          await store.discardImport(stageSession).catch(() => {});
+        }
       }
     } else {
       const roots = await collectLocalSwarmRetentionRoots(store, finalHeadCid);
@@ -817,9 +852,13 @@ async function inspect(
       ),
     );
   }
+  let hubSwarms: HubSwarmEntry[] = [];
   try {
     const urls = new Set<string>(),
       aliases = new Set<string>();
+    if (checks[0]?.status === "ok") {
+      hubSwarms = await listHubSwarms(stateDir);
+    }
     if (registry) {
       for (const row of registry) {
         if (
@@ -843,16 +882,22 @@ async function inspect(
           aliases.add(row.alias);
         }
       }
-      if (
-        typeof user["swarm.default"] === "string" &&
-        !isLocalSwarm(user["swarm.default"]) &&
-        !urls.has(user["swarm.default"])
-      )
-        throw new Error("Unregistered default.");
     }
-    const hubSwarms =
-      checks[0]?.status === "ok" ? await listHubSwarms(stateDir) : [];
-    const totalSwarms = urls.size + hubSwarms.length;
+    for (const entry of hubSwarms) {
+      swarmAlias(entry.alias);
+      if (entry.alias === LOCAL_SWARM_ALIAS || aliases.has(entry.alias))
+        throw new Error("Duplicate alias.");
+      aliases.add(entry.alias);
+      urls.add(entry.url);
+    }
+    if (
+      (registry || checks[0]?.status === "ok") &&
+      typeof user["swarm.default"] === "string" &&
+      !isLocalSwarm(user["swarm.default"]) &&
+      !urls.has(user["swarm.default"])
+    )
+      throw new Error("Unregistered default.");
+    const totalSwarms = urls.size;
     if (registry || checks[0]?.status === "ok") {
       checks.push(
         check(
@@ -878,6 +923,7 @@ async function inspect(
         ),
       );
   } catch {
+    hubSwarms = [];
     checks.push(
       check(
         "swarm-registry",
@@ -962,12 +1008,28 @@ async function inspect(
               "Re-install app.console.car from https://github.com/silvermoon-work/ipab-apps/releases with `ipab app set console ./app.console.car --swarm local --replace`, or update `console.cid` via `ipab config set console.cid <CID>`.",
             ),
           );
+        } else if (
+          !(await isLocalClosureComplete(
+            blocksDir,
+            canonicalConsoleCid,
+            options.signal,
+          ))
+        ) {
+          checks.push(
+            check(
+              "system-console",
+              "warning",
+              `System Console (${canonicalConsoleCid}) is configured via console.cid, but its block closure is incomplete in the local store.`,
+              false,
+              "Re-install app.console.car from https://github.com/silvermoon-work/ipab-apps/releases with `ipab app set console ./app.console.car --swarm local --replace`, or update `console.cid` via `ipab config set console.cid <CID>`.",
+            ),
+          );
         } else if (installedCid === canonicalConsoleCid) {
           checks.push(
             check(
               "system-console",
               "ok",
-              `System Console (${canonicalConsoleCid}) is installed at ipab/apps/console in the local Swarm, authorized via console.cid, and present in the local store.`,
+              `System Console (${canonicalConsoleCid}) is installed at ipab/apps/console in the local Swarm, authorized via console.cid, and its full block closure is present in the local store.`,
             ),
           );
         } else if (installedCid === null) {
@@ -975,7 +1037,7 @@ async function inspect(
             check(
               "system-console",
               "ok",
-              `System Console (${canonicalConsoleCid}) is configured via console.cid and present in the local store; no short name is registered at ipab/apps/console in the local Swarm.`,
+              `System Console (${canonicalConsoleCid}) is configured via console.cid and its full block closure is present in the local store; no short name is registered at ipab/apps/console in the local Swarm.`,
               false,
               `To launch by short name (\`ipab exec console\`), register it with \`ipab app set console ${canonicalConsoleCid} --swarm local\`.`,
             ),
@@ -1010,6 +1072,224 @@ async function inspect(
         "system-console",
         "not-checked",
         "System Console configuration cannot be checked while local state is unavailable.",
+        false,
+        "Resolve local state issues first.",
+      ),
+    );
+  }
+  if (checks[0]?.status === "ok") {
+    const endpointPath = join(stateDir, "swarm-daemon", "endpoint.json");
+    if (!(await present(endpointPath))) {
+      checks.push(
+        check(
+          "daemon",
+          "ok",
+          "Background IPAB daemon is not running (auto-starts on demand).",
+        ),
+      );
+    } else {
+      try {
+        const live = await daemonClientEndpoint(stateDir);
+        checks.push(
+          live
+            ? check(
+                "daemon",
+                "ok",
+                `Background IPAB daemon is running (pid ${live.pid}, port ${live.port}).`,
+              )
+            : check(
+                "daemon",
+                "warning",
+                "Stale or unresponsive daemon endpoint found in swarm-daemon/endpoint.json.",
+                false,
+                "Run ipab daemon status or ipab daemon restart to recover.",
+              ),
+        );
+      } catch (cause) {
+        options.signal?.throwIfAborted();
+        checks.push(
+          check(
+            "daemon",
+            "warning",
+            `Daemon endpoint is invalid: ${message(cause)}`,
+            false,
+            "Inspect swarm-daemon/endpoint.json or run ipab daemon restart.",
+          ),
+        );
+      }
+    }
+    const sessionsPath = join(stateDir, "sessions.json");
+    if (!(await present(sessionsPath))) {
+      checks.push(
+        check(
+          "sessions",
+          "ok",
+          "No persisted session registry (sessions.json).",
+        ),
+      );
+    } else {
+      try {
+        const stat = await lstat(sessionsPath);
+        if (!stat.isFile() || stat.isSymbolicLink()) {
+          checks.push(
+            check(
+              "sessions",
+              "warning",
+              "Persisted sessions.json is not a regular file.",
+              false,
+              "Inspect sessions.json before restarting the daemon.",
+            ),
+          );
+        } else if (stat.size > SESSIONS_MAX_BYTES) {
+          checks.push(
+            check(
+              "sessions",
+              "warning",
+              `Persisted sessions.json (${stat.size} bytes) exceeds the 2 MiB limit.`,
+              false,
+              "Prune old sessions with ipab session rm or back up and inspect sessions.json.",
+            ),
+          );
+        } else {
+          JSON.parse(
+            await readFile(sessionsPath, {
+              encoding: "utf8",
+              signal: options.signal,
+            }),
+          );
+          checks.push(
+            stat.size > SESSIONS_WARN_BYTES
+              ? check(
+                  "sessions",
+                  "warning",
+                  `Persisted sessions.json is approaching the 2 MiB limit (${stat.size} bytes).`,
+                  false,
+                  "Prune old sessions with ipab session rm.",
+                )
+              : check(
+                  "sessions",
+                  "ok",
+                  `Persisted sessions.json is valid (${stat.size} bytes).`,
+                ),
+          );
+        }
+      } catch (cause) {
+        options.signal?.throwIfAborted();
+        checks.push(
+          check(
+            "sessions",
+            "warning",
+            `Persisted sessions.json is unreadable or malformed: ${message(cause)}`,
+            false,
+            "Back up and inspect sessions.json before restarting the daemon.",
+          ),
+        );
+      }
+    }
+    const diagnosticsPath = join(stateDir, "console-diagnostics.sqlite");
+    if (!(await present(diagnosticsPath))) {
+      checks.push(
+        check(
+          "console-diagnostics",
+          "ok",
+          "No console diagnostics journal yet.",
+        ),
+      );
+    } else {
+      try {
+        await withStableSqliteSnapshot(
+          diagnosticsPath,
+          "Console diagnostics",
+          options.signal,
+          () => true,
+        );
+        checks.push(
+          check(
+            "console-diagnostics",
+            "ok",
+            "Console diagnostics journal is valid.",
+          ),
+        );
+      } catch (cause) {
+        options.signal?.throwIfAborted();
+        checks.push(
+          check(
+            "console-diagnostics",
+            "warning",
+            `Console diagnostics journal could not be verified: ${message(cause)}`,
+            false,
+            "Back up and inspect console-diagnostics.sqlite.",
+          ),
+        );
+      }
+    }
+    if (hubSwarms.length > 0) {
+      const fetchImpl = options.fetch ?? fetch;
+      const unreachable: string[] = [];
+      for (const entry of hubSwarms) {
+        options.signal?.throwIfAborted();
+        const probeController = new AbortController();
+        const timer = setTimeout(() => {
+          probeController.abort(new Error("Hub health check timed out."));
+        }, HUB_HEALTH_TIMEOUT_MS);
+        const onParentAbort = () => {
+          probeController.abort(options.signal?.reason);
+        };
+        options.signal?.addEventListener("abort", onParentAbort, {
+          once: true,
+        });
+        try {
+          const response = await fetchImpl(`${entry.url}/v1/info`, {
+            method: "GET",
+            signal: probeController.signal,
+          });
+          if (!response.ok) {
+            unreachable.push(`${entry.alias} (HTTP ${response.status})`);
+          }
+        } catch {
+          options.signal?.throwIfAborted();
+          unreachable.push(entry.alias);
+        } finally {
+          clearTimeout(timer);
+          options.signal?.removeEventListener("abort", onParentAbort);
+        }
+      }
+      checks.push(
+        unreachable.length === 0
+          ? check(
+              "hub-health",
+              "ok",
+              `All ${hubSwarms.length} registered Hub Swarm(s) are reachable.`,
+            )
+          : check(
+              "hub-health",
+              "warning",
+              `Hub Swarm(s) unreachable: ${unreachable.join(", ")} (verified offline cache remains readable).`,
+              false,
+              "Check network connectivity or run ipab swarm status.",
+            ),
+      );
+    }
+  } else {
+    checks.push(
+      check(
+        "daemon",
+        "not-checked",
+        "Daemon status cannot be checked while local state is unavailable.",
+        false,
+        "Resolve local state issues first.",
+      ),
+      check(
+        "sessions",
+        "not-checked",
+        "Persisted session registry cannot be checked while local state is unavailable.",
+        false,
+        "Resolve local state issues first.",
+      ),
+      check(
+        "console-diagnostics",
+        "not-checked",
+        "Console diagnostics journal cannot be checked while local state is unavailable.",
         false,
         "Resolve local state issues first.",
       ),

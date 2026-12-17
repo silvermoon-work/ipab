@@ -2861,5 +2861,141 @@ describe(
         updatedAt: "2026-12-17T00:00:00.000Z",
       });
     });
+
+    it("includes negotiable CLI sessions in shutdown(), deduplicates repeated shutdown(), and ignores post-shutdown disconnectSession (ARCH-036)", async () => {
+      const stateDir = await makeTempDir("arch-036-cli-shutdown");
+      const reg = new SessionRegistry({
+        stateDir,
+        shutdownNegotiationTimeoutMs: 500,
+        graceMs: 300,
+        isProcessAlive: () => true,
+      });
+
+      const cli = await reg.registerCliSession({
+        mode: "open",
+        pid: 62001,
+        capabilities: ["shutdown-negotiation"],
+      });
+
+      // 1. CLI session rejects graceful daemon shutdown -> shutdown() refuses
+      const shutRejectP = reg.shutdown();
+      await vi.waitFor(async () => {
+        const hb = await reg.heartbeatCliSession(cli.sessionId);
+        expect(hb.closeRequest).not.toBeNull();
+        await reg.heartbeatCliSession(cli.sessionId, {
+          shutdownAck: {
+            requestId: hb.closeRequest!.requestId,
+            decision: "rejected",
+            reason: "dirty buffer",
+            code: "UNSAVED_CHANGES",
+          },
+        });
+      });
+      const shutReject = await shutRejectP;
+      expect(shutReject.accepted).toBe(false);
+      expect(shutReject.rejectedSessions).toEqual([
+        expect.objectContaining({
+          sessionId: cli.sessionId,
+          outcome: "rejected",
+          appReason: "dirty buffer",
+          appCode: "UNSAVED_CHANGES",
+        }),
+      ]);
+      expect(reg.isShuttingDown()).toBe(false);
+
+      // 2. CLI session accepts graceful daemon shutdown -> shutdown() succeeds and is idempotent
+      const shutAcceptP = reg.shutdown();
+      const shutConcurrentP = reg.shutdown();
+      await vi.waitFor(async () => {
+        const hb = await reg.heartbeatCliSession(cli.sessionId);
+        expect(hb.closeRequest).not.toBeNull();
+        await reg.heartbeatCliSession(cli.sessionId, {
+          shutdownAck: {
+            requestId: hb.closeRequest!.requestId,
+            decision: "accepted",
+          },
+        });
+        await reg.unregisterCliSession(cli.sessionId, {
+          exitCode: 0,
+          signal: null,
+        });
+      });
+      const [shutAccept, shutConcurrent] = await Promise.all([
+        shutAcceptP,
+        shutConcurrentP,
+      ]);
+      expect(shutAccept.accepted).toBe(true);
+      expect(shutConcurrent.accepted).toBe(true);
+      expect(reg.isShuttingDown()).toBe(true);
+      expect(reg.snapshotSession(cli.sessionId)?.status).toBe("finished");
+
+      // Repeated shutdown() short-circuits idempotently without throwing or re-persisting
+      const shutRepeat = await reg.shutdown({ force: true });
+      expect(shutRepeat).toEqual({
+        accepted: true,
+        rejectedSessions: [],
+        timedOutSessions: [],
+      });
+
+      // Post-shutdown disconnectSession is a no-op and preserves daemon_shutdown state
+      await reg.disconnectSession(
+        cli.sessionId,
+        "CLI channel stream disconnected.",
+      );
+      expect(reg.snapshotSession(cli.sessionId)?.status).toBe("finished");
+    });
+
+    it("classifies legacy unhandled shutdown categories A1/A2/B and bounds grace/timeout helpers consistently (ARCH-038)", async () => {
+      const {
+        clampShutdownGraceMs,
+        classifyLegacyUnhandledShutdown,
+        raceWithTimeout,
+      } = await import("../src/shutdown-negotiation.js");
+
+      expect(
+        classifyLegacyUnhandledShutdown({
+          openSessionActivated: true,
+          hasMcpChannel: true,
+        }),
+      ).toMatchObject({
+        category: "A1_open_session",
+        action: "reject",
+        code: "LEGACY_APP_NO_SHUTDOWN_HANDLER",
+      });
+
+      expect(
+        classifyLegacyUnhandledShutdown({
+          openSessionActivated: false,
+          hasMcpChannel: true,
+        }),
+      ).toEqual({
+        category: "A2_mcp_channel",
+        action: "close_channel",
+        closeReason: "graceful_shutdown_fallback",
+      });
+
+      expect(
+        classifyLegacyUnhandledShutdown({
+          openSessionActivated: false,
+          hasMcpChannel: false,
+        }),
+      ).toMatchObject({
+        category: "B_non_mcp",
+        action: "unhandled_no_channel",
+        cliCode: "LEGACY_NON_MCP_NO_CHANNEL",
+        daemonCode: "LEGACY_APP_NO_SHUTDOWN_HANDLER",
+      });
+
+      expect(clampShutdownGraceMs(1)).toBeGreaterThanOrEqual(100);
+      expect(clampShutdownGraceMs(999_999)).toBeLessThanOrEqual(60_000);
+
+      expect(await raceWithTimeout(Promise.resolve("ok"), 100)).toEqual({
+        timedOut: false,
+        value: "ok",
+      });
+      expect(await raceWithTimeout(new Promise(() => {}), 15)).toEqual({
+        timedOut: true,
+      });
+    });
   },
 );

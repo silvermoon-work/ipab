@@ -5,6 +5,7 @@ import { randomUUID } from "node:crypto";
 import { join, resolve } from "node:path";
 import type * as ChildProcess from "node:child_process";
 import {
+  createDaemonSignalShutdownHandler,
   daemonResponsive,
   ensureDaemon,
   rotateDaemonLogIfOversized,
@@ -28,7 +29,11 @@ vi.mock("node:child_process", async (original) => ({
 }));
 vi.mock("../src/identity.js", async (original) => {
   const identity = await original<typeof Identity>();
-  return { ...identity, secureNew: identity.protectedPath };
+  return {
+    ...identity,
+    secureNew: identity.protectedPath,
+    verifyAccountOnlyPaths: () => Promise.resolve(),
+  };
 });
 
 describe("on-demand daemon lifecycle", { tags: ["release-e2e"] }, () => {
@@ -488,6 +493,28 @@ describe("on-demand daemon lifecycle", { tags: ["release-e2e"] }, () => {
     );
     openLoopbackUrl("http://127.0.0.1:4321/");
     expect(fakeChild.unref).toHaveBeenCalledOnce();
+    expect(fakeChild.listenerCount("error")).toBeGreaterThan(0);
+    expect(() => {
+      fakeChild.emit(
+        "error",
+        Object.assign(new Error("spawn xdg-open ENOENT"), { code: "ENOENT" }),
+      );
+    }).not.toThrow();
+
+    const { openBrowserSessionUrl } = await import("../src/daemon.js");
+    const sessionChild = Object.assign(new EventEmitter(), { unref: vi.fn() });
+    mocks.spawn.mockReturnValueOnce(
+      sessionChild as unknown as ChildProcess.ChildProcess,
+    );
+    openBrowserSessionUrl("http://127.0.0.1:4321/ui/sessions/s-err", {});
+    expect(sessionChild.unref).toHaveBeenCalledOnce();
+    expect(sessionChild.listenerCount("error")).toBeGreaterThan(0);
+    expect(() => {
+      sessionChild.emit(
+        "error",
+        Object.assign(new Error("spawn xdg-open ENOENT"), { code: "ENOENT" }),
+      );
+    }).not.toThrow();
 
     await expect(serveDaemon(stateDir, { port: 70000 })).rejects.toThrow();
 
@@ -800,5 +827,67 @@ describe("on-demand daemon lifecycle", { tags: ["release-e2e"] }, () => {
     await readiness();
     close = undefined;
     expect(await readPrivate(daemonDir, "endpoint.json")).toBeUndefined();
+  });
+
+  it("enforces beforeShutdown rejection gate on idle timeout and defers signal shutdown until second signal (ARCH-036)", async () => {
+    let allowIdle = false;
+    const beforeShutdown = vi.fn(({ force }: { force: boolean }) => ({
+      accepted: force || allowIdle,
+    }));
+    const onShutdown = vi.fn();
+    close = await serveDaemon(stateDir, {
+      env: { IPAB_DAEMON_IDLE_TIMEOUT_MS: "50" },
+      beforeShutdown,
+      onShutdown,
+    });
+
+    await vi.waitFor(() => {
+      expect(beforeShutdown).toHaveBeenCalled();
+    });
+    expect(beforeShutdown).toHaveBeenCalledWith({ force: false });
+    expect(onShutdown).not.toHaveBeenCalled();
+
+    allowIdle = true;
+    await vi.waitFor(() => {
+      expect(onShutdown).toHaveBeenCalledOnce();
+    });
+
+    // Signal shutdown handler: first SIGINT negotiates and defers on rejection; second SIGINT forces.
+    const diagnostics: string[] = [];
+    const onAccepted = vi.fn();
+    const onForce = vi.fn();
+    const requestShutdown = vi.fn(() =>
+      Promise.resolve({
+        accepted: false,
+        rejectedSessions: [
+          {
+            sessionId: "sess-cli-1",
+            outcome: "rejected",
+            appCode: "UNSAVED_WORK",
+            appReason: "unsaved draft",
+          },
+        ],
+        timedOutSessions: [],
+      }),
+    );
+    const onSignal = createDaemonSignalShutdownHandler({
+      requestShutdown,
+      onAccepted,
+      onForce,
+      onDiagnostic: (text) => diagnostics.push(text),
+    });
+
+    onSignal("SIGINT");
+    await vi.waitFor(() => {
+      expect(requestShutdown).toHaveBeenCalledExactlyOnceWith({ force: false });
+      expect(diagnostics).toHaveLength(1);
+    });
+    expect(diagnostics[0]).toContain("sess-cli-1");
+    expect(onAccepted).not.toHaveBeenCalled();
+    expect(onForce).not.toHaveBeenCalled();
+
+    onSignal("SIGINT");
+    expect(onForce).toHaveBeenCalledOnce();
+    expect(onAccepted).not.toHaveBeenCalled();
   });
 });

@@ -6,7 +6,7 @@ import {
 } from "@silvermoon-work/ipfs-payload/dag-cbor";
 import { CID } from "multiformats/cid";
 import { sha256 } from "multiformats/hashes/sha2";
-import type { IpfsClient } from "./index.js";
+import type { IpfsClient } from "./gateway.js";
 import { abortError, ContentError } from "./errors.js";
 import { isVerifiedClient, markVerifiedClient } from "./verified.js";
 
@@ -160,7 +160,12 @@ export async function acquireBlock(
 /** One owner per scope; immutable bytes, unique-CID storage accounting, no implicit source. */
 export class ContentBlocks implements IpfsClient {
   readonly blocks = new Map<string, Uint8Array>();
-  private readonly pending = new Map<string, Promise<Uint8Array>>();
+  private readonly pendingLocal = new Map<string, Promise<Uint8Array>>();
+  private readonly pendingBySource = new WeakMap<
+    IpfsClient,
+    Map<string, Promise<Uint8Array>>
+  >();
+  private readonly activeReads = new Set<Promise<Uint8Array>>();
   private readonly lifetime = new AbortController();
   readonly limits: ContentLimits;
   retainedBytes = 0;
@@ -182,6 +187,17 @@ export class ContentBlocks implements IpfsClient {
         throw new Error("Invalid content capacity.");
     markVerifiedClient(this);
   }
+  private pendingMapFor(
+    source: IpfsClient | undefined,
+  ): Map<string, Promise<Uint8Array>> {
+    if (!source) return this.pendingLocal;
+    let map = this.pendingBySource.get(source);
+    if (!map) {
+      map = new Map<string, Promise<Uint8Array>>();
+      this.pendingBySource.set(source, map);
+    }
+    return map;
+  }
   readonly block = {
     get: async (
       value: string,
@@ -201,7 +217,8 @@ export class ContentBlocks implements IpfsClient {
       key = cid.toV1().toString();
     let bytes = this.blocks.get(key);
     if (!bytes) {
-      let operation = this.pending.get(key);
+      const pending = this.pendingMapFor(source);
+      let operation = pending.get(key);
       if (!operation) {
         operation = (async () => {
           if (!source)
@@ -216,8 +233,14 @@ export class ContentBlocks implements IpfsClient {
           await this.put(cid, fetched, { signal: this.lifetime.signal });
           return this.blocks.get(key)!;
         })();
-        this.pending.set(key, operation);
-        void operation.finally(() => this.pending.delete(key)).catch(() => {});
+        pending.set(key, operation);
+        this.activeReads.add(operation);
+        void operation
+          .finally(() => {
+            pending.delete(key);
+            this.activeReads.delete(operation!);
+          })
+          .catch(() => {});
       }
       let abort = () => {};
       try {
@@ -240,7 +263,7 @@ export class ContentBlocks implements IpfsClient {
   }
   async close(): Promise<void> {
     this.lifetime.abort(new Error("Content blocks are closed."));
-    await Promise.allSettled([...this.pending.values()]);
+    await Promise.allSettled([...this.activeReads]);
   }
   async put(
     cid: CID,

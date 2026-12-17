@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { lstat, mkdir } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
@@ -109,8 +110,15 @@ import {
   type SearchEntryKind,
   type SearchFilterKind,
 } from "./search-index.js";
-import { DaemonTelemetry, telemetryLogFilename } from "./daemon-telemetry.js";
+import {
+  DaemonTelemetry,
+  extractRequestId,
+  telemetryLogFilename,
+} from "./daemon-telemetry.js";
 import type { DaemonApiHandler } from "./daemon.js";
+import type { DaemonShutdownResult } from "./daemon-session-registry.js";
+import { listHubHealthObservations } from "./diagnostics-journal.js";
+import { hubSwarmsPath, type HubSwarmEntry } from "./hub-store.js";
 import {
   DaemonLogBuffer,
   emptySyncState,
@@ -192,6 +200,13 @@ export interface SwarmContext {
     status?: () => DaemonStatusSnapshot,
     onListen?: (info: { port: number; url: string }) => void,
     options?: {
+      onEndpoint?: (info: {
+        pid: number;
+        port: number;
+        url: string;
+        stateDir: string;
+        token: string;
+      }) => void;
       apiHandler?: DaemonApiHandler;
       mcpHandler?: DaemonApiHandler;
       browserHostHandler?: DaemonApiHandler;
@@ -212,11 +227,19 @@ export interface SwarmContext {
   diagnostic?: (text: string) => void;
   finishRead?: () => Promise<void>;
   identity?: Identity;
+  onShutdownController?: (
+    controller: {
+      readonly requestShutdown: (options: {
+        readonly force: boolean;
+      }) => Promise<DaemonShutdownResult>;
+      readonly stop: () => void;
+    } | null,
+  ) => void;
 }
 
 export function retiredLegacySwarmError(action = "this operation"): HostError {
   return new HostError(
-    `The legacy Scope/Pivot Swarm protocol has been retired and is no longer supported for ${action}. Use a self-hosted Hub (ipab hub / ipab swarm join / ipab swarm connect) or the ${LOCAL_SWARM_ALIAS} Swarm.`,
+    `The legacy Scope/Pivot Swarm protocol has been retired and is no longer supported for ${action}. Use a self-hosted Hub (ipab-hub / ipab swarm join / ipab swarm connect) or the ${LOCAL_SWARM_ALIAS} Swarm.`,
     1,
     "LEGACY_SWARM_RETIRED",
     "swarm",
@@ -347,77 +370,126 @@ async function ensureLocalSwarm(
   for (const [cid, data] of skill.blocks)
     seedBlocks.push([CID.parse(cid), data]);
   names["ipab/skills/global/ipab"] = CID.parse(skill.cid);
-  await putBlocksConcurrent(context.store, seedBlocks);
-
-  const emptyRoot = CID.parse(
-    await writeSwarmRootBundle(context.store, {
-      appPath: DEFAULT_SWARM_APP_PATH,
-      bindingPath: DEFAULT_SWARM_BINDING_PATH,
-      registryPath: DEFAULT_SWARM_BINDING_PATH,
-      templatePath: DEFAULT_SWARM_TEMPLATE_PATH,
-      skillPath: DEFAULT_SWARM_SKILL_PATH,
-    }),
-  );
-  const currentRoot = (
-    await applyUnixfsMutations(
-      context.store,
-      emptyRoot,
-      Object.entries(names).map(([path, targetCid]) => ({
-        op: "set" as const,
-        path,
-        targetCid,
-      })),
-    )
-  ).newRootCid;
-  const root = currentRoot.toString();
-  const valCid = await valueCid({ root });
-  const now = new Date().toISOString();
-
-  const holdOwner = localSwarmHoldOwner(context.stateDir);
-  const initRoots = context.store.supportsRetention
-    ? await collectLocalSwarmRetentionRoots(context.store, root)
-    : [root];
-  let retained = false;
-  if (context.store.supportsRetention) {
-    await context.store.retain(holdOwner, initRoots);
-    retained = true;
-  }
-  let initResult!: ReturnType<State["initLocalSwarmHead"]>;
+  const stageSession = context.store.supportsRetention
+    ? `local-swarm-init:${randomUUID()}`
+    : undefined;
+  let stageFinished = false;
   try {
-    initResult = withState(context, (state) =>
-      state.initLocalSwarmHead({
-        headCid: root,
-        valueCid: valCid,
-        createdAt: now,
-        updatedAt: now,
-      }),
-    );
-  } finally {
-    if (retained) {
-      await context.store.confirmRetained(holdOwner, initRoots).catch(() => {});
-    }
-  }
-  const { record, inserted } = initResult;
-  if (context.store.supportsRetention) {
-    if (!inserted && record.headCid !== root) {
-      const winnerRoots = await collectLocalSwarmRetentionRoots(
-        context.store,
-        record.headCid,
-      ).catch(() => [record.headCid]);
-      await context.store.retain(holdOwner, winnerRoots);
-      await context.store.confirmRetained(holdOwner, winnerRoots);
-      await reconcileLocalSwarmHead(context, holdOwner, {
-        headCid: record.headCid,
-        roots: winnerRoots,
-      });
+    if (stageSession) {
+      const uniqueSeed = new Map<string, StagedBlock>();
+      for (const [cid, bytes] of seedBlocks) {
+        const canonical = cid.toV1();
+        const key = canonical.toString();
+        if (!uniqueSeed.has(key))
+          uniqueSeed.set(key, { cid: canonical, bytes });
+      }
+      if (uniqueSeed.size > 0) {
+        await context.store.stageBlocks(stageSession, [...uniqueSeed.values()]);
+      }
     } else {
-      await reconcileLocalSwarmHead(context, holdOwner, {
-        headCid: root,
-        roots: initRoots,
-      });
+      await putBlocksConcurrent(context.store, seedBlocks);
+    }
+
+    const emptyRoot = CID.parse(
+      await writeSwarmRootBundle(
+        context.store,
+        {
+          appPath: DEFAULT_SWARM_APP_PATH,
+          bindingPath: DEFAULT_SWARM_BINDING_PATH,
+          registryPath: DEFAULT_SWARM_BINDING_PATH,
+          templatePath: DEFAULT_SWARM_TEMPLATE_PATH,
+          skillPath: DEFAULT_SWARM_SKILL_PATH,
+        },
+        stageSession,
+      ),
+    );
+    const dirBlocks: StagedBlock[] = [];
+    const currentRoot = (
+      await applyUnixfsMutations(
+        context.store,
+        emptyRoot,
+        Object.entries(names).map(([path, targetCid]) => ({
+          op: "set" as const,
+          path,
+          targetCid,
+        })),
+        stageSession
+          ? (cid, bytes) => {
+              dirBlocks.push({ cid, bytes });
+              return Promise.resolve();
+            }
+          : undefined,
+      )
+    ).newRootCid;
+    if (stageSession && dirBlocks.length > 0) {
+      await context.store.stageBlocks(stageSession, dirBlocks);
+    }
+    const root = currentRoot.toString();
+    const valCid = await valueCid({ root });
+    const now = new Date().toISOString();
+
+    const holdOwner = localSwarmHoldOwner(context.stateDir);
+    const initRoots = context.store.supportsRetention
+      ? await collectLocalSwarmRetentionRoots(context.store, root)
+      : [root];
+    let retainedRoots: readonly string[] | undefined;
+    if (stageSession) {
+      await context.store.finishImport(stageSession, root, holdOwner);
+      stageFinished = true;
+      if (initRoots.some((candidate) => candidate !== root)) {
+        await context.store.confirmRetained(holdOwner, [root]);
+        await context.store.retain(holdOwner, initRoots);
+        retainedRoots = initRoots;
+      } else {
+        retainedRoots = [root];
+      }
+    } else if (context.store.supportsRetention) {
+      await context.store.retain(holdOwner, initRoots);
+      retainedRoots = initRoots;
+    }
+    let initResult!: ReturnType<State["initLocalSwarmHead"]>;
+    try {
+      initResult = withState(context, (state) =>
+        state.initLocalSwarmHead({
+          headCid: root,
+          valueCid: valCid,
+          createdAt: now,
+          updatedAt: now,
+        }),
+      );
+    } finally {
+      if (retainedRoots) {
+        await context.store
+          .confirmRetained(holdOwner, retainedRoots)
+          .catch(() => {});
+      }
+    }
+    const { record, inserted } = initResult;
+    if (context.store.supportsRetention) {
+      if (!inserted && record.headCid !== root) {
+        const winnerRoots = await collectLocalSwarmRetentionRoots(
+          context.store,
+          record.headCid,
+        ).catch(() => [record.headCid]);
+        await context.store.retain(holdOwner, winnerRoots);
+        await context.store.confirmRetained(holdOwner, winnerRoots);
+        await reconcileLocalSwarmHead(context, holdOwner, {
+          headCid: record.headCid,
+          roots: winnerRoots,
+        });
+      } else {
+        await reconcileLocalSwarmHead(context, holdOwner, {
+          headCid: root,
+          roots: initRoots,
+        });
+      }
+    }
+    return record;
+  } finally {
+    if (stageSession && !stageFinished) {
+      await context.store.discardImport(stageSession).catch(() => {});
     }
   }
-  return record;
 }
 
 async function readLocalSwarmHeader(
@@ -929,6 +1001,134 @@ async function raceAbort<T>(
   }
 }
 
+function normalizeBrowserOperation(pathname: string): string {
+  if (pathname.startsWith("/ui/sessions/")) {
+    const rest = pathname.slice("/ui/sessions/".length);
+    const slash = rest.indexOf("/");
+    return slash >= 0
+      ? `/ui/sessions/:id${rest.slice(slash)}`
+      : "/ui/sessions/:id";
+  }
+  if (pathname.startsWith("/ui/r/")) return "/ui/r/:token";
+  if (pathname.startsWith("/ui/s/")) return "/ui/s/:grant/*";
+  if (pathname.startsWith("/ui/preview/thumbnail/")) {
+    return "/ui/preview/thumbnail/:id";
+  }
+  if (pathname.startsWith("/ui/preview/snapshot/")) {
+    return "/ui/preview/snapshot/:id";
+  }
+  return pathname || "/";
+}
+
+function readRegisteredHubSwarmsSync(stateDir: string): HubSwarmEntry[] {
+  try {
+    const raw = JSON.parse(
+      readFileSync(hubSwarmsPath(stateDir), "utf8"),
+    ) as unknown;
+    if (
+      !raw ||
+      typeof raw !== "object" ||
+      !Array.isArray((raw as { swarms?: unknown }).swarms)
+    ) {
+      return [];
+    }
+    const entries: HubSwarmEntry[] = [];
+    for (const item of (raw as { swarms: unknown[] }).swarms) {
+      if (!item || typeof item !== "object") continue;
+      const rec = item as Partial<HubSwarmEntry>;
+      if (
+        typeof rec.alias !== "string" ||
+        typeof rec.url !== "string" ||
+        typeof rec.owner !== "string"
+      ) {
+        continue;
+      }
+      entries.push({
+        alias: rec.alias,
+        url: rec.url,
+        owner: rec.owner,
+        knownAuthorityEpoch:
+          typeof rec.knownAuthorityEpoch === "number" &&
+          Number.isSafeInteger(rec.knownAuthorityEpoch) &&
+          rec.knownAuthorityEpoch >= 1
+            ? rec.knownAuthorityEpoch
+            : 1,
+        ...(typeof rec.swarmId === "string" ? { swarmId: rec.swarmId } : {}),
+        ...(typeof rec.lastSeq === "number" ? { lastSeq: rec.lastSeq } : {}),
+        ...(typeof rec.lastHeadCid === "string"
+          ? { lastHeadCid: rec.lastHeadCid }
+          : {}),
+      });
+    }
+    return entries;
+  } catch {
+    return [];
+  }
+}
+
+export function buildHubSwarmStatuses(
+  stateDir: string,
+  redact: (value: string | null) => string | null = (value) =>
+    value === null ? null : redactDaemonText(value),
+): DaemonSwarmStatus[] {
+  const hubSwarms = readRegisteredHubSwarmsSync(stateDir);
+  if (hubSwarms.length === 0) return [];
+  let healthMap: ReturnType<typeof listHubHealthObservations>;
+  try {
+    healthMap = listHubHealthObservations(stateDir);
+  } catch {
+    healthMap = new Map();
+  }
+  return hubSwarms.map((hub) => {
+    const obs = healthMap.get(`${hub.url}\n${hub.owner}`);
+    const lastHeadCid = obs?.lastHeadCid ?? hub.lastHeadCid ?? null;
+    const lastSeq = obs?.lastSeq ?? hub.lastSeq ?? null;
+    const redactedError = redact(obs?.errorMessage ?? null);
+    return {
+      transport: "hub",
+      url: hub.url,
+      alias: hub.alias,
+      name: hub.alias,
+      swarmId: obs?.swarmId ?? hub.swarmId ?? null,
+      owner: hub.owner,
+      knownAuthorityEpoch: hub.knownAuthorityEpoch,
+      lastSeq,
+      lastHeadCid,
+      running: obs ? obs.reachability === "ok" : false,
+      updatedAt: obs?.observedAt ?? null,
+      verifiedAt: obs?.lastSuccessAt ?? null,
+      error: redactedError,
+      health: obs
+        ? {
+            observedAt: obs.observedAt,
+            reachability: obs.reachability,
+            trust: obs.trust,
+            read: obs.read,
+            write: obs.write,
+            lastSeq: obs.lastSeq,
+            lastHeadCid: obs.lastHeadCid,
+            lastSuccessAt: obs.lastSuccessAt,
+            lastFailureAt: obs.lastFailureAt,
+            errorCode: obs.errorCode,
+            errorMessage: redactedError,
+          }
+        : null,
+      sync: {
+        ...emptySyncState(),
+        headCid: lastHeadCid,
+        lastAttemptAt: obs?.observedAt ?? null,
+        lastSuccessAt: obs?.lastSuccessAt ?? null,
+        status: !obs
+          ? "idle"
+          : obs.reachability === "ok" && !redactedError
+            ? "ok"
+            : "error",
+        error: redactedError,
+      },
+    };
+  });
+}
+
 export async function swarmDaemon(
   context: SwarmContext,
   signal: AbortSignal,
@@ -945,10 +1145,14 @@ export async function swarmDaemon(
       const startedAt = new Date().toISOString();
       const logBuffer = new DaemonLogBuffer();
       let uiUrl = "";
+      let daemonToken: string | undefined;
       let localSync: DaemonSyncState = emptySyncState();
       let nextLocalSync = Date.now() + (context.syncInterval ?? 60) * 1000;
+      let collectRuntimeSecrets: () => readonly string[] = () => [];
       const collectSecrets = (): (string | undefined)[] => [
         context.identity?.privateKey,
+        daemonToken,
+        ...collectRuntimeSecrets(),
       ];
       const telemetry = new DaemonTelemetry({
         env: context.env,
@@ -1018,6 +1222,7 @@ export async function swarmDaemon(
         onSwarmChange: wakeDaemonLoop,
         ...(context.fetch ? { fetch: context.fetch } : {}),
       });
+      collectRuntimeSecrets = () => daemonService.collectRuntimeSecrets();
       const shutdownController = new AbortController();
       const shutdownRequested = () => shutdownController.signal.aborted;
       const effectiveSignal = AbortSignal.any([
@@ -1028,30 +1233,20 @@ export async function swarmDaemon(
         const now = Date.now();
         const swarms: DaemonSwarmStatus[] = [
           {
+            transport: "local",
             url: LOCAL_SWARM_URL,
             alias: LOCAL_SWARM_ALIAS,
             name: LOCAL_SWARM_NAME,
-            scopeId: LOCAL_SWARM_ORG.scopeId,
-            epoch: LOCAL_SWARM_ORG.epoch,
-            account: "local",
-            peerId: null,
-            role: "member",
+            swarmId: null,
+            owner: null,
+            knownAuthorityEpoch: null,
+            lastSeq: null,
+            lastHeadCid: localSync.headCid,
             running: true,
-            receiptRpc: {
-              active: false,
-              protocol: "",
-              epoch: null,
-              headId: null,
-            },
             updatedAt: localSync.lastAttemptAt,
             verifiedAt: localSync.lastSuccessAt,
             error: redact(localSync.error),
-            pivots: [],
-            connections: {
-              observedAt: null,
-              error: null,
-              peers: [],
-            },
+            health: null,
             sync: {
               ...localSync,
               error: redact(localSync.error),
@@ -1073,6 +1268,7 @@ export async function swarmDaemon(
               },
             },
           },
+          ...buildHubSwarmStatuses(context.stateDir, redact),
         ];
         return {
           v: 1,
@@ -1090,7 +1286,29 @@ export async function swarmDaemon(
       };
       const daemonMcpServer = new DaemonMcpServer({
         backend: daemonService.createMcpBackend(),
+        telemetry,
       });
+      const rawBrowserHostHandler = createDaemonBrowserHostHandler(
+        daemonService.sessionRegistry,
+        {
+          previewRegistry: daemonService.previewThumbnailRegistry,
+          resolvePreviewCid: (cid, opts) =>
+            daemonService.resolvePreviewCid(cid, opts),
+        },
+      );
+      const browserHostHandler: DaemonApiHandler = (request, response) => {
+        const pathname = (request.url ?? "/").split("?", 1)[0] ?? "/";
+        const method = (request.method ?? "GET").toUpperCase();
+        const requestId = extractRequestId(request.headers);
+        return telemetry.runWithContext(
+          {
+            source: "browser",
+            operation: `${method} ${normalizeBrowserOperation(pathname)}`,
+            ...(requestId ? { requestId } : {}),
+          },
+          () => rawBrowserHostHandler(request, response),
+        );
+      };
       const closeReadiness = await context.daemonReady?.(
         buildStatusSnapshot,
         ({ port, url }) => {
@@ -1098,16 +1316,12 @@ export async function swarmDaemon(
           daemonService.setDaemonPort(port);
         },
         {
+          onEndpoint: (info) => {
+            daemonToken = info.token;
+          },
           apiHandler: createDaemonApiHandler(daemonService),
           mcpHandler: createDaemonMcpHandler(daemonMcpServer),
-          browserHostHandler: createDaemonBrowserHostHandler(
-            daemonService.sessionRegistry,
-            {
-              previewRegistry: daemonService.previewThumbnailRegistry,
-              resolvePreviewCid: (cid, opts) =>
-                daemonService.resolvePreviewCid(cid, opts),
-            },
-          ),
+          browserHostHandler,
           onShutdown: () => {
             shutdownController.abort(
               new HostError(
@@ -1123,6 +1337,19 @@ export async function swarmDaemon(
             daemonMcpServer.hasActiveViewports(),
         },
       );
+      context.onShutdownController?.({
+        requestShutdown: (opts) => daemonService.requestShutdown(opts),
+        stop: () => {
+          shutdownController.abort(
+            new HostError(
+              "Daemon shutdown requested.",
+              0,
+              "SHUTDOWN",
+              "daemon",
+            ),
+          );
+        },
+      });
       emitDiagnostic(
         `IPAB daemon running in foreground; Ctrl-C stops daemon.${uiUrl ? ` Status UI: ${uiUrl}` : ""}`,
       );
@@ -1133,11 +1360,19 @@ export async function swarmDaemon(
             localSync.lastAttemptAt = attemptAt;
             let reported: DaemonSyncSummary | undefined;
             try {
-              const summary = await raceAbort(
-                synchronize(daemonContext, LOCAL_SWARM_URL, (partial) => {
-                  reported = partial;
-                }),
-                effectiveSignal,
+              const summary = await telemetry.runWithContext(
+                {
+                  source: "daemon-bg",
+                  operation: "swarm-sync",
+                  swarm: LOCAL_SWARM_ALIAS,
+                },
+                () =>
+                  raceAbort(
+                    synchronize(daemonContext, LOCAL_SWARM_URL, (partial) => {
+                      reported = partial;
+                    }),
+                    effectiveSignal,
+                  ),
               );
               const applied = summary ?? reported;
               localSync = {
@@ -1197,6 +1432,7 @@ export async function swarmDaemon(
           }
         }
       } finally {
+        context.onShutdownController?.(null);
         (
           closeReadiness as
             ((() => Promise<void>) & { beginShutdown?: () => void }) | undefined
@@ -1283,6 +1519,7 @@ export async function jsonBundle(
   type: BundleType,
   value: unknown,
   operation?: PublicationOperation,
+  stageSession?: string,
 ): Promise<string> {
   const encoded = await encodeBundleCar(
     memoryTree(
@@ -1324,6 +1561,10 @@ export async function jsonBundle(
         throw cause;
       }
     }
+    if (stageSession && store.supportsRetention) {
+      await store.stageBlocks(stageSession, blocks);
+      return encoded.cid.toString();
+    }
     await putBlocksConcurrent(
       store,
       blocks.map((block) => [block.cid, block.bytes] as const),
@@ -1336,6 +1577,7 @@ export async function jsonBundle(
 async function writeSwarmRootBundle(
   store: IpfsStore,
   configuration: SwarmMeta,
+  stageSession?: string,
 ): Promise<string> {
   const meta = parseSwarmMeta(configuration);
   if (!meta.skillPath) throw new HostError("Swarm root requires skillPath.");
@@ -1345,7 +1587,7 @@ async function writeSwarmRootBundle(
     skillPath: meta.skillPath,
     templatePath: meta.templatePath,
   });
-  return jsonBundle(store, swarmRootType, value);
+  return jsonBundle(store, swarmRootType, value, undefined, stageSession);
 }
 async function readSwarmRoot(store: IpfsStore, cid: CID): Promise<Snapshot> {
   const canonical = cid.toV1();

@@ -1138,7 +1138,7 @@ describe("Daemon Browser Host (Phase 3 TC-05, TC-06, TC-07)", () => {
   });
 
   it.each(["saved", "crashed", "SIGINT", "SIGTERM"] as const)(
-    "cleans up CLI session polling after %s and requests cancellation only once",
+    "waits via sessions.wait without polling after %s and cleans up signal listeners",
     async (outcome) => {
       activeHarness = await startBrowserHostHarness();
       const { client, service } = activeHarness;
@@ -1148,14 +1148,6 @@ describe("Daemon Browser Host (Phase 3 TC-05, TC-06, TC-07)", () => {
         swarm: LOCAL_SWARM_URL,
         openBrowser: false,
       });
-      const inspected = await service.sessionRegistry.inspectSession(
-        opened.session.sessionId,
-      );
-      const detail = {
-        ...inspected,
-        tools: [...inspected.tools],
-        views: [...inspected.views],
-      };
       const signalCounts = [
         process.listenerCount("SIGINT"),
         process.listenerCount("SIGTERM"),
@@ -1165,29 +1157,61 @@ describe("Daemon Browser Host (Phase 3 TC-05, TC-06, TC-07)", () => {
         views: [...opened.views],
         browserHostPath: null,
       });
+      const inspect = vi.spyOn(client.sessions, "inspect");
+      let resolveWait!: (value: {
+        sessionId: string;
+        status: "finished" | "crashed" | "interrupted" | "disconnected";
+        exitCode: number;
+        saved: boolean;
+        outputCid: string | null;
+        error: string | null;
+      }) => void;
       const close = vi
         .spyOn(client.sessions, "close")
-        .mockRejectedValue(new Error("Daemon disconnected while cancelling"));
-      let interrupted = false;
-      const inspect = vi
-        .spyOn(client.sessions, "inspect")
         .mockImplementation(() => {
-          if ((outcome === "SIGINT" || outcome === "SIGTERM") && !interrupted) {
-            interrupted = true;
-            process.emit(outcome);
-            process.emit(outcome);
-            return Promise.resolve(detail);
-          }
+          resolveWait({
+            sessionId: opened.session.sessionId,
+            status: "finished",
+            exitCode: 0,
+            saved: false,
+            outputCid: null,
+            error: null,
+          });
           return Promise.resolve({
-            ...detail,
-            session: {
-              ...detail.session,
-              status: outcome === "crashed" ? "crashed" : "finished",
-              saved: outcome === "saved",
-              outputCid: outcome === "saved" ? FAKE_BUNDLE_CID : null,
+            sessionId: opened.session.sessionId,
+            status: "finished",
+            saved: false,
+            outputCid: null,
+            negotiation: {
+              outcome: "exited_gracefully",
+              decision: "accepted",
+              appReason: null,
+              appCode: null,
+              timeoutPhase: null,
+              usedLegacyFallback: false,
+              exitCode: 0,
+              signal: null,
             },
           });
         });
+      const wait = vi.spyOn(client.sessions, "wait").mockImplementation(() => {
+        if (outcome === "SIGINT" || outcome === "SIGTERM") {
+          return new Promise((resolve) => {
+            resolveWait = resolve;
+            queueMicrotask(() => {
+              process.emit(outcome);
+            });
+          });
+        }
+        return Promise.resolve({
+          sessionId: opened.session.sessionId,
+          status: outcome === "crashed" ? "crashed" : "finished",
+          exitCode: outcome === "crashed" ? 1 : 0,
+          saved: outcome === "saved",
+          outputCid: outcome === "saved" ? FAKE_BUNDLE_CID : null,
+          error: null,
+        });
+      });
       const output = vi.fn();
       try {
         const finished = await runDaemonOpenSession(
@@ -1195,6 +1219,8 @@ describe("Daemon Browser Host (Phase 3 TC-05, TC-06, TC-07)", () => {
           { target: FAKE_BUNDLE_CID, app: FAKE_APP_CID, refresh: true },
           { onOutputCid: output },
         );
+        expect(inspect).not.toHaveBeenCalled();
+        expect(wait).toHaveBeenCalledOnce();
         expect(finished).toMatchObject({
           browserHostUrl: null,
           status: outcome === "crashed" ? "crashed" : "finished",
@@ -1216,7 +1242,6 @@ describe("Daemon Browser Host (Phase 3 TC-05, TC-06, TC-07)", () => {
         if (outcome === "SIGINT" || outcome === "SIGTERM") {
           expect(close).toHaveBeenCalledExactlyOnceWith(
             opened.session.sessionId,
-            { save: false },
           );
         } else {
           expect(close).not.toHaveBeenCalled();
@@ -1229,9 +1254,77 @@ describe("Daemon Browser Host (Phase 3 TC-05, TC-06, TC-07)", () => {
         open.mockRestore();
         close.mockRestore();
         inspect.mockRestore();
+        wait.mockRestore();
       }
     },
   );
+
+  it("reports close rejection on first Ctrl+C and detaches cleanly on second Ctrl+C without hanging (ARCH-036)", async () => {
+    activeHarness = await startBrowserHostHarness();
+    const { client, service } = activeHarness;
+    activeHarness.queueApp(await createChannelMcpApp());
+    const opened = await service.sessionRegistry.openSession({
+      target: FAKE_BUNDLE_CID,
+      swarm: LOCAL_SWARM_URL,
+      openBrowser: false,
+    });
+    const open = vi.spyOn(client.sessions, "open").mockResolvedValue({
+      ...opened,
+      views: [...opened.views],
+      browserHostPath: null,
+    });
+    const close = vi
+      .spyOn(client.sessions, "close")
+      .mockRejectedValue(new Error("Unsaved changes block close."));
+    const diagnostics: string[] = [];
+    try {
+      const running = runDaemonOpenSession(
+        client,
+        { target: FAKE_BUNDLE_CID, openBrowser: false },
+        {
+          onDiagnostic: (text) => {
+            diagnostics.push(text);
+          },
+        },
+      );
+      await vi.waitFor(() => {
+        expect(open).toHaveBeenCalledOnce();
+      });
+      await new Promise((r) => setTimeout(r, 15));
+
+      // First SIGINT requests close; rejection is reported and CLI remains responsive.
+      process.emit("SIGINT");
+      await vi.waitFor(() => {
+        expect(close).toHaveBeenCalledExactlyOnceWith(opened.session.sessionId);
+        expect(
+          diagnostics.some((line) =>
+            line.includes("Unsaved changes block close."),
+          ),
+        ).toBe(true);
+      });
+
+      // Second SIGINT detaches cleanly instead of hanging forever.
+      process.emit("SIGINT");
+      const result = await running;
+      expect(result).toMatchObject({
+        sessionId: opened.session.sessionId,
+        status: "interrupted",
+        saved: false,
+        outputCid: null,
+        exitCode: 130,
+      });
+      expect(
+        diagnostics.some((line) => line.includes("Detaching CLI from session")),
+      ).toBe(true);
+      expect(
+        service.sessionRegistry.snapshotSession(opened.session.sessionId)
+          ?.status,
+      ).toBe("active");
+    } finally {
+      open.mockRestore();
+      close.mockRestore();
+    }
+  });
 
   it("TC-05: enforces per-session uiToken, loopback Host/Origin, HttpOnly SameSite=Strict cookie, nonce CSP, and sandboxed iframe", async () => {
     activeHarness = await startBrowserHostHarness();
@@ -1678,6 +1771,8 @@ describe("Daemon Browser Host (Phase 3 TC-05, TC-06, TC-07)", () => {
           serverTools: {},
           serverResources: {},
           updateModelContext: {},
+          message: {},
+          openLinks: {},
           sizeChanged: {},
           embeddedViews: { srcdoc: true },
         },
@@ -2510,6 +2605,234 @@ describe(
       expect(okBody.outputCid).toBe(FAKE_BUNDLE_CID);
 
       spy.mockRestore();
+    });
+
+    it("enforces Browser Host SSE connection quota, cleans viewTokens on disposal, and supports ui/open-link + ui/message RPCs (ARCH-037)", async () => {
+      activeHarness = await startBrowserHostHarness();
+      const { endpoint, service } = activeHarness;
+      const registry = service.sessionRegistry;
+      const app = await createChannelMcpApp();
+      activeHarness.queueApp(app);
+      const opened = await registry.openSession({
+        target: FAKE_BUNDLE_CID,
+        swarm: LOCAL_SWARM_URL,
+        openBrowser: false,
+      });
+      const sessionId = opened.session.sessionId;
+      const token = registry.getSessionUiToken(sessionId)!;
+      const hostHeader = `127.0.0.1:${String(endpoint.port)}`;
+      const rpcHeaders = {
+        host: hostHeader,
+        [UI_RPC_HEADER_NAME]: "1",
+        "content-type": "application/json",
+        cookie: `${UI_SESSION_COOKIE_NAME}=${token}`,
+      };
+
+      // 1. ui/open-link accepts https:// URL and rejects javascript: URL with -32602
+      const okLink = await sendRawHttp({
+        port: endpoint.port,
+        method: "POST",
+        path: `/ui/sessions/${sessionId}/rpc`,
+        headers: rpcHeaders,
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: "link-1",
+          method: "ui/open-link",
+          params: { url: "https://example.com/docs" },
+        }),
+      });
+      expect(okLink.status).toBe(200);
+      expect(JSON.parse(okLink.body)).toEqual({
+        jsonrpc: "2.0",
+        id: "link-1",
+        result: { accepted: true, url: "https://example.com/docs" },
+      });
+
+      const badLink = await sendRawHttp({
+        port: endpoint.port,
+        method: "POST",
+        path: `/ui/sessions/${sessionId}/rpc`,
+        headers: rpcHeaders,
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: "link-2",
+          method: "ui/open-link",
+          params: { url: "javascript:alert(1)" },
+        }),
+      });
+      expect(badLink.status).toBe(200);
+      expect(JSON.parse(badLink.body)).toMatchObject({
+        jsonrpc: "2.0",
+        id: "link-2",
+        error: { code: -32602 },
+      });
+
+      // 2. ui/message accepts valid content and rejects missing content with -32602
+      const okMsg = await sendRawHttp({
+        port: endpoint.port,
+        method: "POST",
+        path: `/ui/sessions/${sessionId}/rpc`,
+        headers: rpcHeaders,
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: "msg-1",
+          method: "ui/message",
+          params: {
+            role: "user",
+            content: [{ type: "text", text: "Hello host" }],
+          },
+        }),
+      });
+      expect(okMsg.status).toBe(200);
+      expect(JSON.parse(okMsg.body)).toEqual({
+        jsonrpc: "2.0",
+        id: "msg-1",
+        result: { accepted: true, isError: false },
+      });
+
+      const badMsg = await sendRawHttp({
+        port: endpoint.port,
+        method: "POST",
+        path: `/ui/sessions/${sessionId}/rpc`,
+        headers: rpcHeaders,
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: "msg-2",
+          method: "ui/message",
+          params: {},
+        }),
+      });
+      expect(badMsg.status).toBe(200);
+      expect(JSON.parse(badMsg.body)).toMatchObject({
+        jsonrpc: "2.0",
+        id: "msg-2",
+        error: { code: -32602 },
+      });
+
+      // 3. Dedicated handler with maxSseConnections: 1 rejects 2nd SSE with 503 and releases on close
+      const { createServer } = await import("node:http");
+      const { createDaemonBrowserHostHandler } =
+        await import("../src/daemon-browser-host.js");
+      const sseServer = createServer((req, res) => {
+        void cappedHandler(req, res);
+      });
+      let cappedPort = 0;
+      const cappedHandler = createDaemonBrowserHostHandler(registry, {
+        getPort: () => cappedPort,
+        maxSseConnections: 1,
+      });
+      await new Promise<void>((resolve) => {
+        sseServer.listen(0, "127.0.0.1", () => {
+          const addr = sseServer.address();
+          cappedPort = typeof addr === "object" && addr ? addr.port : 0;
+          resolve();
+        });
+      });
+      try {
+        const { request: httpRequest } = await import("node:http");
+        const firstStream = await new Promise<{
+          status: number;
+          close: () => void;
+        }>((resolve, reject) => {
+          const req = httpRequest(
+            {
+              host: "127.0.0.1",
+              port: cappedPort,
+              path: `/ui/sessions/${sessionId}/events`,
+              method: "GET",
+              headers: {
+                host: `127.0.0.1:${String(cappedPort)}`,
+                cookie: `${UI_SESSION_COOKIE_NAME}=${token}`,
+              },
+            },
+            (res) => {
+              resolve({
+                status: res.statusCode ?? 0,
+                close: () => {
+                  res.destroy();
+                  req.destroy();
+                },
+              });
+            },
+          );
+          req.on("error", reject);
+          req.end();
+        });
+        expect(firstStream.status).toBe(200);
+
+        const secondRes = await sendRawHttp({
+          port: cappedPort,
+          method: "GET",
+          path: `/ui/sessions/${sessionId}/events`,
+          headers: {
+            host: `127.0.0.1:${String(cappedPort)}`,
+            cookie: `${UI_SESSION_COOKIE_NAME}=${token}`,
+          },
+        });
+        expect(secondRes.status).toBe(503);
+        expect(secondRes.headers["retry-after"]).toBe("5");
+        expect(JSON.parse(secondRes.body)).toMatchObject({
+          code: "SSE_CONNECTION_LIMIT",
+        });
+
+        firstStream.close();
+        await vi.waitFor(async () => {
+          const reopened = await new Promise<{
+            status: number;
+            close: () => void;
+          }>((resolve, reject) => {
+            const req = httpRequest(
+              {
+                host: "127.0.0.1",
+                port: cappedPort,
+                path: `/ui/sessions/${sessionId}/events`,
+                method: "GET",
+                headers: {
+                  host: `127.0.0.1:${String(cappedPort)}`,
+                  cookie: `${UI_SESSION_COOKIE_NAME}=${token}`,
+                },
+              },
+              (res) => {
+                resolve({
+                  status: res.statusCode ?? 0,
+                  close: () => {
+                    res.destroy();
+                    req.destroy();
+                  },
+                });
+              },
+            );
+            req.on("error", reject);
+            req.end();
+          });
+          expect(reopened.status).toBe(200);
+          reopened.close();
+        });
+
+        // 4. Disposing session cleans up viewTokens so stale view token is rejected on subsequent access
+        const viewBefore = await sendRawHttp({
+          port: cappedPort,
+          method: "GET",
+          path: `/ui/sessions/${sessionId}`,
+          headers: {
+            host: `127.0.0.1:${String(cappedPort)}`,
+            cookie: `${UI_SESSION_COOKIE_NAME}=${token}`,
+          },
+        });
+        expect(viewBefore.status).toBe(200);
+        const disposed = vi.fn();
+        const unsub = registry.onSessionDisposed(disposed);
+        await registry.closeSession({ sessionId });
+        unsub();
+        expect(disposed).toHaveBeenCalledWith(sessionId);
+      } finally {
+        sseServer.closeAllConnections();
+        await new Promise<void>((resolve) => {
+          sseServer.close(() => {
+            resolve();
+          });
+        });
+      }
     });
   },
 );

@@ -1,8 +1,10 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
-import { mkdir, open, rename, stat } from "node:fs/promises";
+import { mkdir, open, rename, stat, unlink } from "node:fs/promises";
+import type { IncomingHttpHeaders } from "node:http";
 import { dirname } from "node:path";
 import { performance } from "node:perf_hooks";
+import { setTimeout as delay } from "node:timers/promises";
 import type { DatabaseSync, StatementSync } from "node:sqlite";
 import {
   redactDaemonText,
@@ -17,6 +19,7 @@ import {
   type TelemetryRequestStatus,
   type TelemetrySource,
 } from "./daemon-ui.js";
+import { redactText } from "./redaction.js";
 
 export type {
   DaemonActiveTask,
@@ -40,6 +43,23 @@ export const defaultSqlStatSnapshotLimit = 50;
 export const defaultMaxSqlStatKeys = 1000;
 export const defaultTelemetryLogMaxBytes = 5 * 1024 * 1024;
 export const telemetryLogFilename = "telemetry.log";
+export const REQUEST_ID_HEADER = "x-request-id";
+
+const SAFE_REQUEST_ID_PATTERN = /^[A-Za-z0-9._:@/-]{1,128}$/;
+
+export function extractRequestId(
+  headers:
+    | IncomingHttpHeaders
+    | Record<string, string | string[] | undefined>
+    | undefined,
+): string | undefined {
+  if (!headers) return undefined;
+  const raw = headers[REQUEST_ID_HEADER] ?? headers["X-Request-Id"];
+  const candidate = Array.isArray(raw) ? raw[0] : raw;
+  if (typeof candidate !== "string") return undefined;
+  const trimmed = candidate.trim();
+  return SAFE_REQUEST_ID_PATTERN.test(trimmed) ? trimmed : undefined;
+}
 
 export interface RequestTraceContext {
   readonly requestId: string;
@@ -186,15 +206,66 @@ function pushBounded<T>(items: T[], entry: T, limit: number): void {
   }
 }
 
+function isTransientRenameError(cause: unknown): boolean {
+  const code =
+    typeof cause === "object" && cause !== null && "code" in cause
+      ? (cause as { code?: unknown }).code
+      : undefined;
+  return code === "EPERM" || code === "EBUSY" || code === "EACCES";
+}
+
+export async function rotateLogFileWithRetry(
+  sourcePath: string,
+  rotatedPath: string,
+  options: {
+    readonly maxAttempts?: number;
+    readonly baseDelayMs?: number;
+    readonly renameFn?: (from: string, to: string) => Promise<void>;
+    readonly unlinkFn?: (target: string) => Promise<void>;
+    readonly sleepFn?: (ms: number) => Promise<void>;
+  } = {},
+): Promise<void> {
+  const maxAttempts = Math.max(1, options.maxAttempts ?? 5);
+  const baseDelayMs = Math.max(0, options.baseDelayMs ?? 20);
+  const doRename = options.renameFn ?? rename;
+  const doUnlink = options.unlinkFn ?? unlink;
+  const doSleep =
+    options.sleepFn ??
+    (async (ms: number) => {
+      if (ms > 0) await delay(ms);
+    });
+
+  let lastError: unknown;
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      await doRename(sourcePath, rotatedPath);
+      return;
+    } catch (cause) {
+      lastError = cause;
+      if (!isTransientRenameError(cause) || attempt >= maxAttempts) {
+        throw cause;
+      }
+      // On Windows, replacing an existing rotated log file can transiently fail with EPERM/EBUSY.
+      try {
+        await doUnlink(rotatedPath);
+      } catch {
+        // Ignore missing/locked rotated file and retry rename after backoff.
+      }
+      await doSleep(baseDelayMs * attempt);
+    }
+  }
+  throw lastError;
+}
+
 export class DaemonTelemetry {
   readonly thresholds: DaemonTelemetryThresholds;
 
   private readonly storage = new AsyncLocalStorage<RequestTraceContext>();
-  private readonly activeTasks = new Map<string, RequestTraceContext>();
+  private readonly activeTasks = new Map<number, RequestTraceContext>();
   private readonly recentRequests: DaemonRequestSummary[] = [];
   private readonly slowEvents: DaemonSlowEvent[] = [];
   private readonly sqlStats = new Map<string, DaemonSqlStat>();
-  private readonly wrappedDatabases = new WeakSet<object>();
+  private readonly wrappedDatabases = new WeakMap<object, DatabaseSync>();
 
   private readonly logPath: string | undefined;
   private readonly maxLogBytes: number;
@@ -203,6 +274,7 @@ export class DaemonTelemetry {
   private readonly maxSqlStats: number;
   private readonly getSecrets: () => readonly (string | undefined)[];
 
+  private taskSeq = 0;
   private eventSeq = 0;
   private writeChain: Promise<void> = Promise.resolve();
 
@@ -251,7 +323,8 @@ export class DaemonTelemetry {
       prepareDurationMs: 0,
     };
 
-    this.activeTasks.set(ctx.requestId, ctx);
+    const taskKey = ++this.taskSeq;
+    this.activeTasks.set(taskKey, ctx);
     let status: TelemetryRequestStatus = "ok";
     let errorText: string | null = null;
     try {
@@ -261,7 +334,7 @@ export class DaemonTelemetry {
       errorText = this.sanitize(formatError(cause));
       throw cause;
     } finally {
-      this.activeTasks.delete(ctx.requestId);
+      this.activeTasks.delete(taskKey);
       const finishedAtMs = Date.now();
       const durationMs = roundMs(performance.now() - ctx.startedAtPerf);
       const summary: DaemonRequestSummary = {
@@ -396,7 +469,8 @@ export class DaemonTelemetry {
   }
 
   wrapDatabase<T extends DatabaseSync>(db: T, dbName: TelemetryDbName): T {
-    if (this.wrappedDatabases.has(db)) return db;
+    const existing = this.wrappedDatabases.get(db);
+    if (existing) return existing as T;
 
     const wrapStatement = (
       statement: StatementSync,
@@ -539,7 +613,8 @@ export class DaemonTelemetry {
       },
     });
 
-    this.wrappedDatabases.add(proxy);
+    this.wrappedDatabases.set(db, proxy);
+    this.wrappedDatabases.set(proxy, proxy);
     return proxy;
   }
 
@@ -628,7 +703,7 @@ export class DaemonTelemetry {
     if (!targetPath) return;
 
     const rawLine = JSON.stringify(record);
-    const sanitizedLine = `${redactDaemonText(rawLine, this.getSecrets())}\n`;
+    const sanitizedLine = `${redactText(rawLine, this.getSecrets(), { placeholder: "[redacted]", redactLongLines: false })}\n`;
     const byteLength = Buffer.byteLength(sanitizedLine, "utf8");
 
     this.writeChain = this.writeChain.then(async () => {
@@ -637,10 +712,10 @@ export class DaemonTelemetry {
         try {
           const info = await stat(targetPath);
           if (info.size > 0 && info.size + byteLength > this.maxLogBytes) {
-            await rename(targetPath, `${targetPath}.1`);
+            await rotateLogFileWithRetry(targetPath, `${targetPath}.1`);
           }
         } catch {
-          // File does not exist yet or cannot be stat'd; proceed to append.
+          // File does not exist yet or cannot be rotated; proceed to append.
         }
         const handle = await open(targetPath, "a", 0o600);
         try {

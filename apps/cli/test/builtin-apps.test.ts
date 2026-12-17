@@ -138,6 +138,8 @@ describe(
       expect(
         snapshot.blocks.get(BUILTIN_PROJECT_TEMPLATE_SCHEMA_CID)!.byteLength,
       ).toBeGreaterThan(0);
+      // Cached snapshot is reused across calls.
+      expect(await builtinContent()).toBe(snapshot);
 
       expect("loadBuiltinApps" in builtinsModule).toBe(false);
       expect("resolveReservedBuiltinApp" in builtinsModule).toBe(false);

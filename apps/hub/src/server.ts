@@ -4,14 +4,15 @@ import {
   randomUUID,
   timingSafeEqual,
 } from "node:crypto";
+import { once } from "node:events";
 import {
   mkdir,
+  open,
   readdir,
   readFile,
   rename,
   stat,
   unlink,
-  writeFile,
 } from "node:fs/promises";
 import {
   createServer,
@@ -22,12 +23,16 @@ import {
 import type { AddressInfo } from "node:net";
 import { join } from "node:path";
 import { blockLength, headerLength } from "@ipld/car/buffer-writer";
+import { CarWriter } from "@ipld/car/writer";
 import * as dagCbor from "@ipld/dag-cbor";
 import * as dagPb from "@ipld/dag-pb";
 import { CID } from "multiformats/cid";
 import { bundleLimits } from "@ipab/bundle";
 import { generateKeyPair } from "@ipab/hub-protocol/crypto";
-import { protectAccountOnly } from "@ipab/hub-protocol/node/protected-files";
+import {
+  protectAccountOnly,
+  requireAccountOnly,
+} from "@ipab/hub-protocol/node/protected-files";
 import {
   DEFAULT_SWARM_APP_PATH,
   DEFAULT_SWARM_BINDING_PATH,
@@ -55,11 +60,12 @@ import {
   encodeBlocksToCar,
   encodeDagCborBlock,
   hashFsMutationOps,
+  parseHubHttpAuthorizationHeader,
   parseHubPermissions,
   signHubAuthority,
   signHubHeadAttestation,
   verifyHubAuthority,
-  verifyHubHttpRequestSignature,
+  verifyHubHttpRequestSignatureFromDigest,
   verifyHubMemberProfile,
   type HubAuthority,
   type HubBlock,
@@ -79,6 +85,7 @@ import {
   type Identity,
 } from "@ipab/hub-protocol";
 import {
+  DEFAULT_PROTECTED_ROOT_FILES,
   applyUnixfsMutations,
   createJsonBundle,
   extractBundleReferencedCids,
@@ -89,16 +96,101 @@ import {
   type UnixfsMutation,
 } from "@ipab/hub-protocol/unixfs";
 
-const DEFAULT_PROTECTED_ROOT_FILES = new Set([
-  ".bundle.yaml",
-  ".bundle-type.yaml",
-  "entry.json",
-  "index.json",
-  "data.json",
-]);
-
 const MAX_IDEMPOTENCY_PER_MEMBER = 128;
 const MAX_IDEMPOTENCY_GLOBAL = 2048;
+const MAX_VERIFIED_CLOSURE_CACHE = 16_384;
+const CLOSURE_VERIFY_CONCURRENCY = 16;
+const EMPTY_BYTES = new Uint8Array(0);
+const EMPTY_SHA256_HEX = createHash("sha256").update(EMPTY_BYTES).digest("hex");
+
+export const DEFAULT_HEADERS_TIMEOUT_MS = 15_000;
+export const DEFAULT_REQUEST_TIMEOUT_MS = 60_000;
+export const DEFAULT_KEEP_ALIVE_TIMEOUT_MS = 5_000;
+export const DEFAULT_SHUTDOWN_TIMEOUT_MS = 10_000;
+export const DEFAULT_API_RATE_LIMIT_MAX = 600;
+export const DEFAULT_API_RATE_LIMIT_WINDOW_MS = 60_000;
+export const DEFAULT_MAX_CONCURRENT_REQUESTS = 128;
+export const DEFAULT_GC_INTERVAL_MS = 6 * 60 * 60 * 1000;
+
+export interface HubRequestLogEntry {
+  ts: string;
+  method: string;
+  path: string;
+  status: number;
+  durationMs: number;
+  clientIp: string;
+  callerKey?: string;
+  errorCode?: string;
+}
+
+export interface HubHealthStatus {
+  ok: boolean;
+  status: "ok" | "shutting_down";
+  uptimeMs: number;
+}
+
+interface HeadSnapshotBundle {
+  readonly headCid: string;
+  readonly head: HubHead;
+  readonly snapshot: HubSnapshot;
+  readonly authority: HubAuthority;
+  readonly membership: HubMembership;
+  readonly profiles: HubProfilesMap;
+}
+
+interface VerifiedClosureStats {
+  readonly complete: boolean;
+  readonly maxSubDepth: number;
+  readonly maxSubRefHops: number;
+}
+
+async function runBounded<T>(
+  items: readonly T[],
+  concurrency: number,
+  fn: (item: T) => Promise<void>,
+): Promise<void> {
+  if (items.length === 0) return;
+  let index = 0;
+  const failures: unknown[] = [];
+  const workerCount = Math.min(concurrency, items.length);
+  await Promise.all(
+    Array.from({ length: workerCount }, async () => {
+      while (failures.length === 0) {
+        const current = index++;
+        if (current >= items.length) return;
+        try {
+          await fn(items[current]!);
+        } catch (error) {
+          failures.push(error);
+          return;
+        }
+      }
+    }),
+  );
+  if (failures.length > 0) throw failures[0];
+}
+
+function collectDagCborCids(val: unknown, subDepth: number, out: CID[]): void {
+  if (subDepth > bundleLimits.depth) {
+    throw new HubError(
+      400,
+      "INVALID_REQUEST",
+      `DAG-CBOR nesting depth exceeds limit (${bundleLimits.depth}).`,
+    );
+  }
+  const linked = CID.asCID(val);
+  if (linked) {
+    out.push(linked);
+    return;
+  }
+  if (Array.isArray(val)) {
+    for (const item of val) collectDagCborCids(item, subDepth + 1, out);
+  } else if (val && typeof val === "object" && !(val instanceof Uint8Array)) {
+    for (const item of Object.values(val)) {
+      collectDagCborCids(item, subDepth + 1, out);
+    }
+  }
+}
 
 interface PersistedIdempotencyEntry extends HubHeadReceipt {
   requestHash?: string;
@@ -151,10 +243,24 @@ export interface HubServerOptions {
   requestTtlMs?: number;
   rateLimitMax?: number;
   rateLimitWindowMs?: number;
+  apiRateLimitMax?: number;
+  apiRateLimitWindowMs?: number;
+  maxConcurrentRequests?: number;
+  maxStorageBytes?: number;
+  gcIntervalMs?: number;
+  headersTimeoutMs?: number;
+  requestTimeoutMs?: number;
+  keepAliveTimeoutMs?: number;
+  shutdownTimeoutMs?: number;
   stagingTtlMs?: number;
   now?: () => number;
   hubIdentityOverride?: Identity;
   onBlocksGet?: (cids: string[]) => void;
+  onRequestLog?: (entry: HubRequestLogEntry) => void;
+  onGcComplete?: (result: {
+    removedBlocks: number;
+    reclaimedBytes: number;
+  }) => void;
 }
 
 export interface RunningHubServer {
@@ -162,13 +268,151 @@ export interface RunningHubServer {
   host: string;
   port: number;
   engine: HubEngine;
+  server: Server;
   close(): Promise<void>;
+}
+
+const WINDOWS_RENAME_RETRY_CODES = new Set(["EPERM", "EACCES", "EBUSY"]);
+const RENAME_MAX_ATTEMPTS = 8;
+const LOCK_STALE_MS = 30_000;
+const LOCK_TIMEOUT_MS = 10_000;
+
+function isProcessAlive(pid: number): boolean {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (cause) {
+    const code = (cause as NodeJS.ErrnoException | undefined)?.code;
+    return code === "EPERM";
+  }
+}
+
+async function sleepMs(ms: number): Promise<void> {
+  await new Promise<void>((resolve) => {
+    setTimeout(resolve, ms);
+  });
+}
+
+async function renameReplacingWithRetry(
+  src: string,
+  dest: string,
+  renameFn: (from: string, to: string) => Promise<void> = rename,
+): Promise<void> {
+  let delayMs = 10;
+  for (let attempt = 1; ; attempt++) {
+    try {
+      await renameFn(src, dest);
+      return;
+    } catch (cause) {
+      const code = (cause as NodeJS.ErrnoException | undefined)?.code;
+      if (
+        attempt >= RENAME_MAX_ATTEMPTS ||
+        !code ||
+        !WINDOWS_RENAME_RETRY_CODES.has(code)
+      ) {
+        throw cause;
+      }
+      await sleepMs(delayMs);
+      delayMs = Math.min(delayMs * 2, 100);
+    }
+  }
+}
+
+async function withFileLock<T>(
+  lockPath: string,
+  fn: () => Promise<T>,
+): Promise<T> {
+  const deadline = Date.now() + LOCK_TIMEOUT_MS;
+  let delayMs = 10;
+  let acquired = false;
+  while (!acquired) {
+    try {
+      const handle = await open(lockPath, "wx", 0o600);
+      try {
+        await handle.writeFile(
+          JSON.stringify({ pid: process.pid, createdAt: Date.now() }),
+          "utf8",
+        );
+      } finally {
+        await handle.close();
+      }
+      acquired = true;
+    } catch (cause) {
+      const code = (cause as NodeJS.ErrnoException | undefined)?.code;
+      if (code !== "EEXIST") throw cause;
+      let stale = false;
+      try {
+        const info = await stat(lockPath);
+        if (Date.now() - info.mtimeMs >= LOCK_STALE_MS) {
+          stale = true;
+        } else {
+          const text = await readFile(lockPath, "utf8").catch(() => "");
+          if (text) {
+            try {
+              const parsed = JSON.parse(text) as { pid?: unknown };
+              if (
+                typeof parsed.pid === "number" &&
+                !isProcessAlive(parsed.pid)
+              ) {
+                stale = true;
+              }
+            } catch {
+              // Lock file may still be mid-write; retry shortly.
+            }
+          }
+        }
+      } catch (statCause) {
+        const statCode = (statCause as NodeJS.ErrnoException | undefined)?.code;
+        if (statCode === "ENOENT") continue;
+      }
+      if (stale) {
+        await unlink(lockPath).catch(() => {});
+        continue;
+      }
+      if (Date.now() >= deadline) {
+        throw new HubError(
+          503,
+          "HUB_UNAVAILABLE",
+          `Timed out waiting for Hub state lock ${lockPath}.`,
+        );
+      }
+      await sleepMs(delayMs);
+      delayMs = Math.min(delayMs * 2, 100);
+    }
+  }
+  try {
+    return await fn();
+  } finally {
+    await unlink(lockPath).catch(() => {});
+  }
 }
 
 async function atomicWriteJson(path: string, value: unknown): Promise<void> {
   const tmp = `${path}.${randomUUID()}.tmp`;
-  await writeFile(tmp, `${JSON.stringify(value, null, 2)}\n`, "utf8");
-  await rename(tmp, path);
+  const handle = await open(tmp, "wx", 0o600);
+  try {
+    await handle.writeFile(`${JSON.stringify(value, null, 2)}\n`, "utf8");
+    await handle.sync();
+  } catch (cause) {
+    await handle.close().catch(() => {});
+    await unlink(tmp).catch(() => {});
+    throw cause;
+  }
+  await handle.close();
+  try {
+    await renameReplacingWithRetry(tmp, path);
+  } catch (cause) {
+    await unlink(tmp).catch(() => {});
+    throw cause;
+  }
+}
+
+async function atomicWriteProtectedJson(
+  path: string,
+  value: unknown,
+): Promise<void> {
+  await atomicWriteJson(path, value);
 }
 
 function constantTimeEqual(a: string, b: string): boolean {
@@ -251,10 +495,11 @@ export async function initHub(options: InitHubOptions): Promise<InitHubResult> {
   }
   const hubIdentity = options.hubIdentity ?? (await generateEd25519Identity());
 
-  await mkdir(options.hubDir, { recursive: true });
+  await mkdir(options.hubDir, { recursive: true, mode: 0o700 });
+  await protectAccountOnly(options.hubDir);
   const identityPath = join(options.hubDir, "hub-identity.json");
-  await atomicWriteJson(identityPath, hubIdentity);
-  await protectAccountOnly(identityPath).catch(() => {});
+  await atomicWriteProtectedJson(identityPath, hubIdentity);
+  await requireAccountOnly(identityPath);
 
   const store = new IpfsStore({ dataDir: join(options.hubDir, "blocks") });
   try {
@@ -401,6 +646,9 @@ export class HubEngine {
     64,
   );
   private readonly rateLimiter: SlidingWindowRateLimiter;
+  private readonly apiRateLimiter: SlidingWindowRateLimiter | undefined;
+  private readonly maxConcurrentRequests: number;
+  private readonly maxStorageBytes: number | undefined;
   private readonly trustProxy: boolean | "cloudflare";
   private readonly publicHost: string | undefined;
   private boundBootstrapHosts: ReadonlySet<string> | undefined;
@@ -410,8 +658,25 @@ export class HubEngine {
   private readonly requestTtlMs: number;
   private readonly stagingTtlMs: number;
   private readonly stagedBlocks = new Map<string, number>();
+  private readonly verifiedClosures = new Map<
+    string,
+    { maxSubDepth: number; maxSubRefHops: number }
+  >();
+  private gcEpoch = 0;
+  private headSnapshotCache: HeadSnapshotBundle | null = null;
+  private headSnapshotInFlight: {
+    headCid: string;
+    promise: Promise<HeadSnapshotBundle>;
+  } | null = null;
+  private metadataDiskLoadCount = 0;
+  private cachedStorageBytes: number | undefined;
+  private shuttingDown = false;
+  private activeRequests = 0;
+  private readonly startedAtMs: number;
   private readonly now: () => number;
   private readonly onBlocksGet: ((cids: string[]) => void) | undefined;
+  private readonly onRequestLog:
+    ((entry: HubRequestLogEntry) => void) | undefined;
   private writeChain: Promise<void> = Promise.resolve();
 
   private constructor(
@@ -439,11 +704,35 @@ export class HubEngine {
     this.requestTtlMs = options.requestTtlMs ?? DEFAULT_REQUEST_TTL_MS;
     this.stagingTtlMs = options.stagingTtlMs ?? DEFAULT_STAGING_TTL_MS;
     this.now = options.now ?? (() => Date.now());
+    this.startedAtMs = this.now();
     this.onBlocksGet = options.onBlocksGet;
+    this.onRequestLog = options.onRequestLog;
     this.rateLimiter = new SlidingWindowRateLimiter(
       options.rateLimitMax ?? DEFAULT_REQUEST_RATE_LIMIT_MAX,
       options.rateLimitWindowMs ?? DEFAULT_REQUEST_RATE_LIMIT_WINDOW_MS,
     );
+    const apiRateLimitMax =
+      options.apiRateLimitMax ?? DEFAULT_API_RATE_LIMIT_MAX;
+    if (apiRateLimitMax > 0) {
+      this.apiRateLimiter = new SlidingWindowRateLimiter(
+        apiRateLimitMax,
+        options.apiRateLimitWindowMs ?? DEFAULT_API_RATE_LIMIT_WINDOW_MS,
+      );
+    }
+    this.maxConcurrentRequests =
+      options.maxConcurrentRequests ?? DEFAULT_MAX_CONCURRENT_REQUESTS;
+    if (
+      options.maxStorageBytes !== undefined &&
+      (!Number.isSafeInteger(options.maxStorageBytes) ||
+        options.maxStorageBytes < 1)
+    ) {
+      throw new HubError(
+        400,
+        "INVALID_REQUEST",
+        "maxStorageBytes must be a positive integer.",
+      );
+    }
+    this.maxStorageBytes = options.maxStorageBytes;
   }
 
   static async open(options: HubServerOptions): Promise<HubEngine> {
@@ -452,10 +741,9 @@ export class HubEngine {
       "utf8",
     );
     const state = JSON.parse(stateText) as PersistedHubState;
-    const identityText = await readFile(
-      join(options.hubDir, "hub-identity.json"),
-      "utf8",
-    );
+    const identityPath = join(options.hubDir, "hub-identity.json");
+    await requireAccountOnly(identityPath);
+    const identityText = await readFile(identityPath, "utf8");
     const hubIdentity = JSON.parse(identityText) as Identity;
     const store = new IpfsStore({ dataDir: join(options.hubDir, "blocks") });
     const engine = new HubEngine(
@@ -491,6 +779,71 @@ export class HubEngine {
 
   get joinNonceCacheSize(): number {
     return this.joinNonceCache.size;
+  }
+
+  get verifiedClosureCacheSize(): number {
+    return this.verifiedClosures.size;
+  }
+
+  get metadataLoadCount(): number {
+    return this.metadataDiskLoadCount;
+  }
+
+  get stagedBlockCount(): number {
+    return this.stagedBlocks.size;
+  }
+
+  beginShutdown(): void {
+    this.shuttingDown = true;
+  }
+
+  getHealth(): HubHealthStatus {
+    return {
+      ok: !this.shuttingDown,
+      status: this.shuttingDown ? "shutting_down" : "ok",
+      uptimeMs: Math.max(0, this.now() - this.startedAtMs),
+    };
+  }
+
+  /** Capture a point-in-time consistent state snapshot aligned with the current immutable headCid. */
+  async getConsistentBackupPoint(): Promise<{
+    swarmId: string;
+    seq: number;
+    headCid: string;
+    state: PersistedHubState;
+    stagedBlocks: Record<string, number>;
+  }> {
+    return this.withWriteLock(() =>
+      Promise.resolve({
+        swarmId: this.state.swarmId,
+        seq: this.state.seq,
+        headCid: this.state.headCid,
+        state: structuredClone(this.state),
+        stagedBlocks: Object.fromEntries(this.stagedBlocks.entries()),
+      }),
+    );
+  }
+
+  private getCachedClosure(
+    key: string,
+  ): { maxSubDepth: number; maxSubRefHops: number } | undefined {
+    const entry = this.verifiedClosures.get(key);
+    if (!entry) return undefined;
+    this.verifiedClosures.delete(key);
+    this.verifiedClosures.set(key, entry);
+    return entry;
+  }
+
+  private setCachedClosure(
+    key: string,
+    stats: { maxSubDepth: number; maxSubRefHops: number },
+  ): void {
+    this.verifiedClosures.delete(key);
+    if (this.verifiedClosures.size >= MAX_VERIFIED_CLOSURE_CACHE) {
+      const oldestKey = this.verifiedClosures.keys().next().value!;
+      this.verifiedClosures.delete(oldestKey);
+    }
+    this.verifiedClosures.set(key, stats);
   }
 
   setBoundListenAddress(host: string, port: number): void {
@@ -572,7 +925,9 @@ export class HubEngine {
   }
 
   private async saveState(): Promise<void> {
-    await atomicWriteJson(this.statePath, this.state);
+    await withFileLock(`${this.statePath}.lock`, () =>
+      atomicWriteJson(this.statePath, this.state),
+    );
   }
 
   private async loadStaging(): Promise<void> {
@@ -602,10 +957,48 @@ export class HubEngine {
   }
 
   private async saveStaging(): Promise<void> {
-    await atomicWriteJson(
-      this.stagingPath,
-      Object.fromEntries(this.stagedBlocks.entries()),
+    await withFileLock(`${this.stagingPath}.lock`, () =>
+      atomicWriteJson(
+        this.stagingPath,
+        Object.fromEntries(this.stagedBlocks.entries()),
+      ),
     );
+  }
+
+  private pruneExpiredStaging(nowMs: number): boolean {
+    let pruned = false;
+    for (const [cidKey, uploadedAt] of this.stagedBlocks) {
+      if (nowMs - uploadedAt >= this.stagingTtlMs) {
+        this.stagedBlocks.delete(cidKey);
+        pruned = true;
+      }
+    }
+    return pruned;
+  }
+
+  private async getStorageBytes(): Promise<number> {
+    if (this.cachedStorageBytes !== undefined) {
+      return this.cachedStorageBytes;
+    }
+    const blocksDir = join(this.hubDir, "blocks", "blocks");
+    let entries: string[];
+    try {
+      entries = await readdir(blocksDir);
+    } catch {
+      this.cachedStorageBytes = 0;
+      return 0;
+    }
+    let total = 0;
+    for (const name of entries) {
+      try {
+        const info = await stat(join(blocksDir, name));
+        if (info.isFile()) total += info.size;
+      } catch {
+        // Ignore concurrent removals during initial scan.
+      }
+    }
+    this.cachedStorageBytes = total;
+    return total;
   }
 
   private recordIdempotencyEntry(
@@ -660,15 +1053,17 @@ export class HubEngine {
     }
   }
 
-  private async loadHeadAndSnapshot(): Promise<{
-    head: HubHead;
-    snapshot: HubSnapshot;
-    authority: HubAuthority;
-    membership: HubMembership;
-    profiles: HubProfilesMap;
-  }> {
-    return this.withReadStore(async (reader) => {
-      const headCid = CID.parse(this.state.headCid).toV1();
+  private async loadHeadAndSnapshot(): Promise<HeadSnapshotBundle> {
+    const targetHeadCid = this.state.headCid;
+    if (this.headSnapshotCache?.headCid === targetHeadCid) {
+      return this.headSnapshotCache;
+    }
+    if (this.headSnapshotInFlight?.headCid === targetHeadCid) {
+      return this.headSnapshotInFlight.promise;
+    }
+    const promise = this.withReadStore(async (reader) => {
+      this.metadataDiskLoadCount += 1;
+      const headCid = CID.parse(targetHeadCid).toV1();
       const head = decodeDagCborBlock<HubHead>(
         headCid,
         await reader.block.get(headCid.toString()),
@@ -679,34 +1074,61 @@ export class HubEngine {
         await reader.block.get(snapshotCid.toString()),
       );
       const authorityCid = snapshot.authorityCid.toV1();
+      const membershipCid = snapshot.membershipCid.toV1();
+      const profilesCid = snapshot.profilesCid.toV1();
+      const [authorityBytes, membershipBytes, profilesBytes] =
+        await Promise.all([
+          reader.block.get(authorityCid.toString()),
+          reader.block.get(membershipCid.toString()),
+          reader.block.get(profilesCid.toString()),
+        ]);
       const authority = decodeDagCborBlock<HubAuthority>(
         authorityCid,
-        await reader.block.get(authorityCid.toString()),
+        authorityBytes,
       );
-      const membershipCid = snapshot.membershipCid.toV1();
       const membership = decodeDagCborBlock<HubMembership>(
         membershipCid,
-        await reader.block.get(membershipCid.toString()),
+        membershipBytes,
       );
-      const profilesCid = snapshot.profilesCid.toV1();
       const profiles = decodeDagCborBlock<HubProfilesMap>(
         profilesCid,
-        await reader.block.get(profilesCid.toString()),
+        profilesBytes,
       );
-      return { head, snapshot, authority, membership, profiles };
+      const bundle: HeadSnapshotBundle = {
+        headCid: targetHeadCid,
+        head,
+        snapshot,
+        authority,
+        membership,
+        profiles,
+      };
+      if (this.state.headCid === targetHeadCid) {
+        this.headSnapshotCache = bundle;
+      }
+      return bundle;
+    }).finally(() => {
+      if (this.headSnapshotInFlight?.promise === promise) {
+        this.headSnapshotInFlight = null;
+      }
     });
+    this.headSnapshotInFlight = { headCid: targetHeadCid, promise };
+    return promise;
   }
 
   private async advanceSnapshot(
     patch: {
       fsRootCid?: CID;
       authorityCid?: CID;
+      authority?: HubAuthority;
       membershipCid?: CID;
+      membership?: HubMembership;
       profilesCid?: CID;
+      profiles?: HubProfilesMap;
     },
     onBeforeSave?: (receipt: HubHeadReceipt) => void,
   ): Promise<HubHeadReceipt> {
-    const { head, snapshot } = await this.loadHeadAndSnapshot();
+    const current = await this.loadHeadAndSnapshot();
+    const { head, snapshot } = current;
     const nextSeq = this.state.seq + 1;
     const nowIso = new Date(this.now()).toISOString();
     const nextSnapshot: HubSnapshot = {
@@ -747,6 +1169,14 @@ export class HubEngine {
       this.state.headCid = receipt.headCid;
       onBeforeSave?.(receipt);
       await this.saveState();
+      this.headSnapshotCache = {
+        headCid: receipt.headCid,
+        head: nextHead,
+        snapshot: nextSnapshot,
+        authority: patch.authority ?? current.authority,
+        membership: patch.membership ?? current.membership,
+        profiles: patch.profiles ?? current.profiles,
+      };
       return receipt;
     } catch (error) {
       this.state.seq = prevSeq;
@@ -854,7 +1284,10 @@ export class HubEngine {
       }
       const block = await encodeDagCborBlock(candidate);
       await this.store.put(block.cid, block.bytes);
-      return this.advanceSnapshot({ authorityCid: block.cid });
+      return this.advanceSnapshot({
+        authorityCid: block.cid,
+        authority: candidate,
+      });
     });
   }
 
@@ -975,6 +1408,13 @@ export class HubEngine {
     callerPublicKey: string,
   ): Promise<{ requests: HubPendingRequest[] }> {
     await this.requireMember(callerPublicKey, "owner");
+    const nowMs = this.now();
+    const hasExpired = this.state.pendingRequests.some(
+      (req) => Date.parse(req.expiresAt) <= nowMs,
+    );
+    if (!hasExpired) {
+      return { requests: [...this.state.pendingRequests] };
+    }
     return this.withWriteLock(async () => {
       const before = this.state.pendingRequests.length;
       this.pruneExpiredRequests(this.now());
@@ -1039,7 +1479,10 @@ export class HubEngine {
       };
       const block = await encodeDagCborBlock(nextMembership);
       await this.store.put(block.cid, block.bytes);
-      return this.advanceSnapshot({ membershipCid: block.cid });
+      return this.advanceSnapshot({
+        membershipCid: block.cid,
+        membership: nextMembership,
+      });
     });
   }
 
@@ -1127,12 +1570,16 @@ export class HubEngine {
       } else {
         delete nextMembers[publicKey];
       }
-      const block = await encodeDagCborBlock({
+      const nextMembership: HubMembership = {
         v: 1,
         members: nextMembers,
-      } satisfies HubMembership);
+      };
+      const block = await encodeDagCborBlock(nextMembership);
       await this.store.put(block.cid, block.bytes);
-      return this.advanceSnapshot({ membershipCid: block.cid });
+      return this.advanceSnapshot({
+        membershipCid: block.cid,
+        membership: nextMembership,
+      });
     });
   }
 
@@ -1192,7 +1639,10 @@ export class HubEngine {
         this.store.put(profileBlock.cid, profileBlock.bytes),
         this.store.put(mapBlock.cid, mapBlock.bytes),
       ]);
-      return this.advanceSnapshot({ profilesCid: mapBlock.cid });
+      return this.advanceSnapshot({
+        profilesCid: mapBlock.cid,
+        profiles: nextProfiles,
+      });
     });
   }
 
@@ -1212,6 +1662,40 @@ export class HubEngine {
     return { present, missing };
   }
 
+  private async *iterBoundedBlocks(
+    reader: IpfsStore,
+    cids: readonly CID[],
+  ): AsyncGenerator<HubBlock> {
+    let totalBytes = headerLength({ roots: [] });
+    for (const cid of cids) {
+      const v1 = cid.toV1();
+      const key = v1.toString();
+      const blockPath = join(this.hubDir, "blocks", "blocks", key);
+      let fileSize: number;
+      try {
+        const info = await stat(blockPath);
+        if (!info.isFile()) continue;
+        fileSize = info.size;
+      } catch {
+        continue;
+      }
+      const estimatedEntryBytes = blockLength({
+        cid: v1,
+        bytes: { byteLength: fileSize } as Uint8Array,
+      });
+      if (totalBytes + estimatedEntryBytes > this.limits.maxBatchBytes) {
+        break;
+      }
+      const bytes = await reader.block.get(key);
+      const actualEntryBytes = blockLength({ cid: v1, bytes });
+      if (totalBytes + actualEntryBytes > this.limits.maxBatchBytes) {
+        break;
+      }
+      totalBytes += actualEntryBytes;
+      yield { cid: v1, bytes };
+    }
+  }
+
   async getBlocksCar(
     callerPublicKey: string,
     body: unknown,
@@ -1221,36 +1705,52 @@ export class HubEngine {
     this.onBlocksGet?.(cids.map((cid) => cid.toV1().toString()));
     return this.withReadStore(async (reader) => {
       const blocks: HubBlock[] = [];
-      let totalBytes = headerLength({ roots: [] });
-      for (const cid of cids) {
-        const v1 = cid.toV1();
-        const key = v1.toString();
-        const blockPath = join(this.hubDir, "blocks", "blocks", key);
-        let fileSize: number;
-        try {
-          const info = await stat(blockPath);
-          if (!info.isFile()) continue;
-          fileSize = info.size;
-        } catch {
-          continue;
-        }
-        const estimatedEntryBytes = blockLength({
-          cid: v1,
-          bytes: { byteLength: fileSize } as Uint8Array,
-        });
-        if (totalBytes + estimatedEntryBytes > this.limits.maxBatchBytes) {
-          break;
-        }
-        const bytes = await reader.block.get(key);
-        const actualEntryBytes = blockLength({ cid: v1, bytes });
-        if (totalBytes + actualEntryBytes > this.limits.maxBatchBytes) {
-          break;
-        }
-        totalBytes += actualEntryBytes;
-        blocks.push({ cid: v1, bytes });
+      for await (const block of this.iterBoundedBlocks(reader, cids)) {
+        blocks.push(block);
       }
       return encodeBlocksToCar(blocks, this.limits.maxBatchBytes);
     });
+  }
+
+  private async streamBlocksCar(
+    body: unknown,
+    res: ServerResponse,
+  ): Promise<number> {
+    const cids = this.parseCidBatch(body);
+    this.onBlocksGet?.(cids.map((cid) => cid.toV1().toString()));
+    const { writer, out } = CarWriter.create([]);
+    res.writeHead(200, {
+      "content-type": "application/vnd.ipld.car; version=1",
+      "cache-control": "no-store",
+    });
+
+    let writtenBytes = 0;
+    const drain = (async () => {
+      for await (const chunk of out) {
+        if (res.destroyed) continue;
+        writtenBytes += chunk.byteLength;
+        if (!res.write(chunk)) {
+          await once(res, "drain");
+        }
+      }
+    })();
+
+    const produce = this.withReadStore(async (reader) => {
+      try {
+        for await (const block of this.iterBoundedBlocks(reader, cids)) {
+          if (res.destroyed) break;
+          await writer.put(block);
+        }
+      } finally {
+        await writer.close();
+      }
+    });
+
+    await Promise.all([produce, drain]);
+    if (!res.destroyed) {
+      res.end();
+    }
+    return writtenBytes;
   }
 
   async putBlocksCar(
@@ -1284,10 +1784,32 @@ export class HubEngine {
           toStore.push({ key, cid: block.cid, bytes: block.bytes });
         }
       }
+      // Enforce storage quota before persisting new blocks.
+      if (this.maxStorageBytes !== undefined && toStore.length > 0) {
+        const usedBytes = await this.getStorageBytes();
+        const incomingBytes = toStore.reduce(
+          (sum, item) => sum + item.bytes.byteLength,
+          0,
+        );
+        if (usedBytes + incomingBytes > this.maxStorageBytes) {
+          throw new HubError(
+            507,
+            "STORAGE_QUOTA_EXCEEDED",
+            `Storage quota exceeded (${usedBytes + incomingBytes} > ${this.maxStorageBytes} bytes).`,
+            {
+              usedBytes,
+              incomingBytes,
+              maxStorageBytes: this.maxStorageBytes,
+            },
+          );
+        }
+      }
+      // Lazily prune expired staging entries alongside new staging registrations.
+      const stagingPruned = this.pruneExpiredStaging(nowMs);
       // Register ALL blocks (including already-present renewals) in staging
       // and persist before writing any block to disk so concurrent or post-restart
       // GC can never delete freshly uploaded blocks.
-      if (batchKeys.length > 0) {
+      if (batchKeys.length > 0 || stagingPruned) {
         for (const key of batchKeys) {
           this.stagedBlocks.set(key, nowMs);
         }
@@ -1306,6 +1828,9 @@ export class HubEngine {
               try {
                 await this.store.put(item.cid, item.bytes);
                 stored += 1;
+                if (this.cachedStorageBytes !== undefined) {
+                  this.cachedStorageBytes += item.bytes.byteLength;
+                }
               } catch (error) {
                 failures.push(error);
                 return;
@@ -1324,9 +1849,16 @@ export class HubEngine {
     rootCid: CID,
     missing: Set<string>,
     visited: Set<string>,
-    depth = 0,
-    refHops = 0,
-  ): Promise<void> {
+    options: {
+      useCache: boolean;
+      cacheEpoch?: number;
+      inFlight?: Map<string, Promise<VerifiedClosureStats>>;
+      depth?: number;
+      refHops?: number;
+    } = { useCache: false },
+  ): Promise<VerifiedClosureStats> {
+    const depth = options.depth ?? 0;
+    const refHops = options.refHops ?? 0;
     if (depth > bundleLimits.depth) {
       throw new HubError(
         400,
@@ -1343,90 +1875,180 @@ export class HubEngine {
     }
     const cid = rootCid.toV1();
     const key = cid.toString();
-    if (visited.has(key)) return;
     visited.add(key);
-    if (!(await this.hasLocalBlock(cid))) {
-      missing.add(key);
-      return;
+
+    const checkStatsLimits = (stats: {
+      maxSubDepth: number;
+      maxSubRefHops: number;
+    }): void => {
+      if (depth + stats.maxSubDepth > bundleLimits.depth) {
+        throw new HubError(
+          400,
+          "INVALID_REQUEST",
+          `DAG depth exceeds limit (${bundleLimits.depth}).`,
+        );
+      }
+      if (refHops + stats.maxSubRefHops > 256) {
+        throw new HubError(
+          400,
+          "INVALID_REQUEST",
+          "Bundle CID reference chain depth exceeds limit (256).",
+        );
+      }
+    };
+
+    if (options.useCache) {
+      const cached = this.getCachedClosure(key);
+      if (cached) {
+        checkStatsLimits(cached);
+        return {
+          complete: true,
+          maxSubDepth: cached.maxSubDepth,
+          maxSubRefHops: cached.maxSubRefHops,
+        };
+      }
     }
-    const bytes = await reader.block.get(key);
-    if (cid.code === dagPb.code) {
-      let node: dagPb.PBNode;
-      try {
-        node = dagPb.decode(bytes);
-      } catch {
-        throw new HubError(
-          400,
-          "INVALID_REQUEST",
-          `Invalid DAG-PB block ${key}.`,
-        );
+
+    const inFlight =
+      options.inFlight ?? new Map<string, Promise<VerifiedClosureStats>>();
+    const existingWork = inFlight.get(key);
+    if (existingWork) {
+      const stats = await existingWork;
+      checkStatsLimits(stats);
+      return stats;
+    }
+
+    const work = (async (): Promise<VerifiedClosureStats> => {
+      if (!(await this.hasLocalBlock(cid))) {
+        missing.add(key);
+        return { complete: false, maxSubDepth: 0, maxSubRefHops: 0 };
       }
-      for (const link of node.Links) {
-        await this.verifyBlockClosurePresent(
-          reader,
-          link.Hash,
-          missing,
-          visited,
-          depth + 1,
-          refHops,
-        );
-      }
-      const referencedCids = await extractBundleReferencedCids(
-        reader,
-        cid,
-        node,
-      );
-      for (const refCid of referencedCids) {
-        await this.verifyBlockClosurePresent(
-          reader,
-          refCid,
-          missing,
-          visited,
-          0,
-          refHops + 1,
-        );
-      }
-    } else if (cid.code === dagCbor.code) {
-      let decoded: unknown;
-      try {
-        decoded = dagCbor.decode(bytes);
-      } catch {
-        throw new HubError(
-          400,
-          "INVALID_REQUEST",
-          `Invalid DAG-CBOR block ${key}.`,
-        );
-      }
-      const scan = async (val: unknown, subDepth: number): Promise<void> => {
-        if (subDepth > bundleLimits.depth) {
+      const bytes = await reader.block.get(key);
+      const result = { complete: true, maxSubDepth: 0, maxSubRefHops: 0 };
+      const cacheEpoch = options.cacheEpoch ?? this.gcEpoch;
+
+      if (cid.code === dagPb.code) {
+        let node: dagPb.PBNode;
+        try {
+          node = dagPb.decode(bytes);
+        } catch {
           throw new HubError(
             400,
             "INVALID_REQUEST",
-            `DAG-CBOR nesting depth exceeds limit (${bundleLimits.depth}).`,
+            `Invalid DAG-PB block ${key}.`,
           );
         }
-        const linked = CID.asCID(val);
-        if (linked) {
-          await this.verifyBlockClosurePresent(
-            reader,
-            linked,
-            missing,
-            visited,
-            depth + 1,
-            refHops,
+        await runBounded(
+          node.Links,
+          CLOSURE_VERIFY_CONCURRENCY,
+          async (link) => {
+            const child = await this.verifyBlockClosurePresent(
+              reader,
+              link.Hash,
+              missing,
+              visited,
+              {
+                useCache: options.useCache,
+                cacheEpoch,
+                inFlight,
+                depth: depth + 1,
+                refHops,
+              },
+            );
+            if (!child.complete) result.complete = false;
+            result.maxSubDepth = Math.max(
+              result.maxSubDepth,
+              child.maxSubDepth + 1,
+            );
+            result.maxSubRefHops = Math.max(
+              result.maxSubRefHops,
+              child.maxSubRefHops,
+            );
+          },
+        );
+        const referencedCids = await extractBundleReferencedCids(
+          reader,
+          cid,
+          node,
+        );
+        await runBounded(
+          referencedCids,
+          CLOSURE_VERIFY_CONCURRENCY,
+          async (refCid) => {
+            const child = await this.verifyBlockClosurePresent(
+              reader,
+              refCid,
+              missing,
+              visited,
+              {
+                useCache: options.useCache,
+                cacheEpoch,
+                inFlight,
+                depth: 0,
+                refHops: refHops + 1,
+              },
+            );
+            if (!child.complete) result.complete = false;
+            result.maxSubRefHops = Math.max(
+              result.maxSubRefHops,
+              child.maxSubRefHops + 1,
+            );
+          },
+        );
+      } else if (cid.code === dagCbor.code) {
+        let decoded: unknown;
+        try {
+          decoded = dagCbor.decode(bytes);
+        } catch {
+          throw new HubError(
+            400,
+            "INVALID_REQUEST",
+            `Invalid DAG-CBOR block ${key}.`,
           );
-        } else if (Array.isArray(val)) {
-          for (const item of val) await scan(item, subDepth + 1);
-        } else if (
-          val &&
-          typeof val === "object" &&
-          !(val instanceof Uint8Array)
-        ) {
-          for (const item of Object.values(val)) await scan(item, subDepth + 1);
         }
-      };
-      await scan(decoded, 0);
-    }
+        const linkedCids: CID[] = [];
+        collectDagCborCids(decoded, 0, linkedCids);
+        await runBounded(
+          linkedCids,
+          CLOSURE_VERIFY_CONCURRENCY,
+          async (linked) => {
+            const child = await this.verifyBlockClosurePresent(
+              reader,
+              linked,
+              missing,
+              visited,
+              {
+                useCache: options.useCache,
+                cacheEpoch,
+                inFlight,
+                depth: depth + 1,
+                refHops,
+              },
+            );
+            if (!child.complete) result.complete = false;
+            result.maxSubDepth = Math.max(
+              result.maxSubDepth,
+              child.maxSubDepth + 1,
+            );
+            result.maxSubRefHops = Math.max(
+              result.maxSubRefHops,
+              child.maxSubRefHops,
+            );
+          },
+        );
+      }
+
+      if (options.useCache && result.complete && this.gcEpoch === cacheEpoch) {
+        this.setCachedClosure(key, {
+          maxSubDepth: result.maxSubDepth,
+          maxSubRefHops: result.maxSubRefHops,
+        });
+      }
+      return result;
+    })();
+
+    inFlight.set(key, work);
+    return work;
   }
 
   async mutateFs(
@@ -1556,52 +2178,83 @@ export class HubEngine {
     }
 
     const requestHash = hashFsMutationOps(parsedOps.map(({ op }) => op));
+    const scopedKey = `${callerPublicKey}:${idempotencyKey}`;
+
+    const checkIdempotency = (): HubHeadReceipt | undefined => {
+      const existingReceipt = this.state.idempotency[scopedKey];
+      if (!existingReceipt) return undefined;
+      if (
+        existingReceipt.requestHash !== undefined &&
+        existingReceipt.requestHash !== requestHash
+      ) {
+        throw new HubError(
+          409,
+          "IDEMPOTENCY_KEY_CONFLICT",
+          "Idempotency key was already used with a different mutation payload.",
+          { idempotencyKey },
+        );
+      }
+      return {
+        seq: existingReceipt.seq,
+        headCid: existingReceipt.headCid,
+      };
+    };
+
+    const fastReceipt = checkIdempotency();
+    if (fastReceipt) return fastReceipt;
+
+    const targetCids: CID[] = [];
+    for (const { op } of parsedOps) {
+      if (op.op === "set") targetCids.push(CID.parse(op.targetCid));
+    }
+
+    const verifyTargets = async (): Promise<Set<string>> => {
+      const missing = new Set<string>();
+      const visited = new Set<string>();
+      if (targetCids.length > 0) {
+        const cacheEpoch = this.gcEpoch;
+        const inFlight = new Map<string, Promise<VerifiedClosureStats>>();
+        await this.withReadStore(async (reader) => {
+          await runBounded(
+            targetCids,
+            CLOSURE_VERIFY_CONCURRENCY,
+            async (cid) => {
+              await this.verifyBlockClosurePresent(
+                reader,
+                cid,
+                missing,
+                visited,
+                { useCache: true, cacheEpoch, inFlight },
+              );
+            },
+          );
+        });
+      }
+      if (missing.size > 0) {
+        throw new HubError(
+          422,
+          "MISSING_BLOCKS",
+          `Missing ${missing.size} referenced block(s) on Hub.`,
+          { missingCids: [...missing] },
+        );
+      }
+      return visited;
+    };
+
+    // Verify immutable DAG closure OUTSIDE the write lock so large publishes never starve other writers.
+    const preLockGcEpoch = this.gcEpoch;
+    let visited = await verifyTargets();
 
     return this.withWriteLock(async () => {
       await this.requireMember(callerPublicKey, "write");
-      const scopedKey = `${callerPublicKey}:${idempotencyKey}`;
-      const existingReceipt = this.state.idempotency[scopedKey];
-      if (existingReceipt) {
-        if (
-          existingReceipt.requestHash !== undefined &&
-          existingReceipt.requestHash !== requestHash
-        ) {
-          throw new HubError(
-            409,
-            "IDEMPOTENCY_KEY_CONFLICT",
-            "Idempotency key was already used with a different mutation payload.",
-            { idempotencyKey },
-          );
-        }
-        return {
-          seq: existingReceipt.seq,
-          headCid: existingReceipt.headCid,
-        };
+      const existingReceipt = checkIdempotency();
+      if (existingReceipt) return existingReceipt;
+
+      if (this.gcEpoch !== preLockGcEpoch) {
+        visited = await verifyTargets();
       }
 
       return this.withReadStore(async (reader) => {
-        // Verify full DAG closure exists locally for every set targetCid.
-        const missing = new Set<string>();
-        const visited = new Set<string>();
-        for (const { op } of parsedOps) {
-          if (op.op === "set") {
-            await this.verifyBlockClosurePresent(
-              reader,
-              CID.parse(op.targetCid),
-              missing,
-              visited,
-            );
-          }
-        }
-        if (missing.size > 0) {
-          throw new HubError(
-            422,
-            "MISSING_BLOCKS",
-            `Missing ${missing.size} referenced block(s) on Hub.`,
-            { missingCids: [...missing] },
-          );
-        }
-
         const { snapshot } = await this.loadHeadAndSnapshot();
         const currentFsRoot = snapshot.fsRootCid.toV1();
 
@@ -1726,14 +2379,7 @@ export class HubEngine {
   async gc(): Promise<{ removedBlocks: number; reclaimedBytes: number }> {
     return this.withWriteLock(async () => {
       const nowMs = this.now();
-      let stagingPruned = false;
-      for (const [cidKey, uploadedAt] of this.stagedBlocks) {
-        if (nowMs - uploadedAt >= this.stagingTtlMs) {
-          this.stagedBlocks.delete(cidKey);
-          stagingPruned = true;
-        }
-      }
-      if (stagingPruned) {
+      if (this.pruneExpiredStaging(nowMs)) {
         await this.saveStaging();
       }
       const reachable = new Set<string>();
@@ -1744,6 +2390,7 @@ export class HubEngine {
           CID.parse(this.state.headCid),
           missing,
           reachable,
+          { useCache: false },
         );
       });
       if (missing.size > 0) {
@@ -1775,9 +2422,23 @@ export class HubEngine {
         const full = join(blocksDir, name);
         const info = await stat(full);
         if (!info.isFile()) continue;
+        if (removedBlocks === 0) {
+          this.gcEpoch += 1;
+          this.verifiedClosures.clear();
+        }
         await unlink(full);
         removedBlocks += 1;
         reclaimedBytes += info.size;
+      }
+      if (removedBlocks > 0) {
+        this.gcEpoch += 1;
+        this.verifiedClosures.clear();
+        if (this.cachedStorageBytes !== undefined) {
+          this.cachedStorageBytes = Math.max(
+            0,
+            this.cachedStorageBytes - reclaimedBytes,
+          );
+        }
       }
       return { removedBlocks, reclaimedBytes };
     });
@@ -1848,33 +2509,254 @@ export class HubEngine {
     return req.socket.remoteAddress ?? "unknown";
   }
 
+  private resolveRoute(
+    method: string,
+    pathname: string,
+  ):
+    | {
+        kind: "join";
+        maxBodyBytes: number;
+        allowsBootstrap: true;
+      }
+    | {
+        kind: "member";
+        permission: HubPermission | "owner";
+        maxBodyBytes: number;
+        allowsBootstrap?: boolean;
+        routeKey:
+          | "info"
+          | "authority_update"
+          | "requests_list"
+          | "requests_review"
+          | "members_list"
+          | "members_mutate"
+          | "profile_update"
+          | "blocks_has"
+          | "blocks_get"
+          | "blocks_put"
+          | "fs_mutate";
+      }
+    | undefined {
+    const jsonMaxBytes = 1024 * 1024;
+    if (method === "GET") {
+      if (pathname === "/v1/info") {
+        return {
+          kind: "member",
+          permission: "read",
+          maxBodyBytes: jsonMaxBytes,
+          allowsBootstrap: true,
+          routeKey: "info",
+        };
+      }
+      if (pathname === "/v1/membership/requests") {
+        return {
+          kind: "member",
+          permission: "owner",
+          maxBodyBytes: jsonMaxBytes,
+          routeKey: "requests_list",
+        };
+      }
+      if (pathname === "/v1/membership/members") {
+        return {
+          kind: "member",
+          permission: "read",
+          maxBodyBytes: jsonMaxBytes,
+          routeKey: "members_list",
+        };
+      }
+      return undefined;
+    }
+    if (method === "POST") {
+      switch (pathname) {
+        case "/v1/membership/requests/create":
+          return {
+            kind: "join",
+            maxBodyBytes: MAX_JOIN_REQUEST_BODY_BYTES,
+            allowsBootstrap: true,
+          };
+        case "/v1/authority/update":
+          return {
+            kind: "member",
+            permission: "owner",
+            maxBodyBytes: jsonMaxBytes,
+            routeKey: "authority_update",
+          };
+        case "/v1/membership/requests/review":
+          return {
+            kind: "member",
+            permission: "owner",
+            maxBodyBytes: jsonMaxBytes,
+            routeKey: "requests_review",
+          };
+        case "/v1/membership/members/mutate":
+          return {
+            kind: "member",
+            permission: "owner",
+            maxBodyBytes: jsonMaxBytes,
+            routeKey: "members_mutate",
+          };
+        case "/v1/profile/update":
+          return {
+            kind: "member",
+            permission: "read",
+            maxBodyBytes: jsonMaxBytes,
+            routeKey: "profile_update",
+          };
+        case "/v1/blocks/has":
+          return {
+            kind: "member",
+            permission: "write",
+            maxBodyBytes: jsonMaxBytes,
+            routeKey: "blocks_has",
+          };
+        case "/v1/blocks/get":
+          return {
+            kind: "member",
+            permission: "read",
+            maxBodyBytes: jsonMaxBytes,
+            routeKey: "blocks_get",
+          };
+        case "/v1/blocks/put":
+          return {
+            kind: "member",
+            permission: "write",
+            maxBodyBytes: this.limits.maxBatchBytes,
+            routeKey: "blocks_put",
+          };
+        case "/v1/fs/mutate":
+          return {
+            kind: "member",
+            permission: "write",
+            maxBodyBytes: jsonMaxBytes,
+            routeKey: "fs_mutate",
+          };
+        default:
+          return undefined;
+      }
+    }
+    return undefined;
+  }
+
   async handleHttpRequest(
     req: IncomingMessage,
     res: ServerResponse,
   ): Promise<void> {
+    const startedAtMs = this.now();
+    const method = (req.method ?? "GET").toUpperCase();
+    const rawUrl = req.url ?? "/";
+    let pathname = rawUrl;
+    const clientIp = this.extractClientIp(req);
+    let status = 200;
+    let callerKey: string | undefined;
+    let errorCode: string | undefined;
+    let enteredConcurrencySlot = false;
+
     try {
-      const method = (req.method ?? "GET").toUpperCase();
-      const rawUrl = req.url ?? "/";
       const parsed = new URL(rawUrl, "http://127.0.0.1");
-      const pathname = parsed.pathname;
+      pathname = parsed.pathname;
 
-      const isJoinCreate =
-        method === "POST" && pathname === "/v1/membership/requests/create";
-      const isInfoGet = method === "GET" && pathname === "/v1/info";
-      const isBlocksPut = method === "POST" && pathname === "/v1/blocks/put";
-      const maxBodyBytes = isJoinCreate
-        ? MAX_JOIN_REQUEST_BODY_BYTES
-        : isBlocksPut
-          ? this.limits.maxBatchBytes
-          : 1024 * 1024;
+      if (pathname === "/healthz" && (method === "GET" || method === "HEAD")) {
+        const health = this.getHealth();
+        status = health.ok ? 200 : 503;
+        const extraHeaders: Record<string, string> = health.ok
+          ? {}
+          : { connection: "close" };
+        if (method === "HEAD") {
+          res.writeHead(status, {
+            "content-type": "application/json; charset=utf-8",
+            "cache-control": "no-store",
+            ...extraHeaders,
+          });
+          res.end();
+        } else {
+          sendJson(res, status, health, extraHeaders);
+        }
+        return;
+      }
 
-      const bodyBytes = await readBoundedBytes(req, maxBodyBytes);
+      if (this.shuttingDown) {
+        throw new HubError(
+          503,
+          "SERVICE_UNAVAILABLE",
+          "Hub server is shutting down.",
+          undefined,
+          1,
+        );
+      }
+
+      if (
+        this.maxConcurrentRequests > 0 &&
+        this.activeRequests >= this.maxConcurrentRequests
+      ) {
+        throw new HubError(
+          503,
+          "SERVICE_UNAVAILABLE",
+          "Too many concurrent requests. Retry later.",
+          undefined,
+          1,
+        );
+      }
+      this.activeRequests += 1;
+      enteredConcurrencySlot = true;
+
+      const nowMs = this.now();
+
+      // Pre-body auth header + timestamp validation before buffering any bytes.
+      const parsedAuth = parseHubHttpAuthorizationHeader(
+        typeof req.headers.authorization === "string"
+          ? req.headers.authorization
+          : undefined,
+        nowMs,
+      );
+      callerKey = parsedAuth.publicKey;
+
+      const route = this.resolveRoute(method, pathname);
+      if (!route) {
+        throw new HubError(
+          404,
+          "NOT_FOUND",
+          `Unknown endpoint ${method} ${pathname}.`,
+        );
+      }
+
+      // Apply all-endpoint API rate limiting on member routes before buffering body.
+      if (route.kind === "member" && this.apiRateLimiter) {
+        const rate = this.apiRateLimiter.consume(clientIp, nowMs);
+        if (!rate.allowed) {
+          throw new HubError(
+            429,
+            "RATE_LIMITED",
+            "Too many requests from this IP. Try again later.",
+            undefined,
+            rate.retryAfterSeconds,
+          );
+        }
+      }
+
+      // Pre-body eligibility check so unauthorized or read-only callers cannot trigger 16 MiB body buffering.
+      if (route.kind === "join") {
+        if (!this.allowJoinRequests) {
+          throw new HubError(
+            403,
+            "FORBIDDEN",
+            "Join requests are disabled on this Hub.",
+          );
+        }
+      } else {
+        await this.requireMember(parsedAuth.publicKey, route.permission);
+      }
+
+      const { bytes: bodyBytes, sha256Hex } = await readBoundedBytesWithSha256(
+        req,
+        route.maxBodyBytes,
+      );
+
       const hostHeader =
         typeof req.headers.host === "string" && req.headers.host.trim()
           ? req.headers.host.trim()
           : undefined;
       let bootstrapScope: string | undefined;
-      if (isJoinCreate || isInfoGet) {
+      if (route.allowsBootstrap) {
         if (this.publicHost !== undefined) {
           bootstrapScope = bootstrapAuthScope(
             this.state.owner,
@@ -1894,17 +2776,13 @@ export class HubEngine {
         }
       }
 
-      const auth = await verifyHubHttpRequestSignature({
-        authorizationHeader:
-          typeof req.headers.authorization === "string"
-            ? req.headers.authorization
-            : undefined,
+      const auth = await verifyHubHttpRequestSignatureFromDigest({
+        parsedAuth,
         method,
         pathAndQuery: rawUrl,
         swarmId: this.state.swarmId,
         ...(bootstrapScope !== undefined ? { bootstrapScope } : {}),
-        bodyBytes,
-        nowMs: this.now(),
+        bodySha256: sha256Hex,
       });
 
       const parseJsonBody = (): unknown => {
@@ -1918,121 +2796,101 @@ export class HubEngine {
         }
       };
 
-      const authorizeAndRecordNonce = async (
-        permission: HubPermission | "owner",
-      ): Promise<void> => {
-        await this.requireMember(auth.publicKey, permission);
-        this.recordNonce(auth.publicKey, auth.nonce);
-      };
-
-      if (isInfoGet) {
-        await authorizeAndRecordNonce("read");
-        sendJson(res, 200, await this.getInfo(auth.publicKey));
-        return;
-      }
-      if (method === "POST" && pathname === "/v1/authority/update") {
-        await authorizeAndRecordNonce("owner");
-        sendJson(
-          res,
-          200,
-          await this.updateAuthority(auth.publicKey, parseJsonBody()),
-        );
-        return;
-      }
-      if (isJoinCreate) {
+      if (route.kind === "join") {
         const result = await this.createJoinRequest(
           auth.publicKey,
-          this.extractClientIp(req),
+          clientIp,
           parseJsonBody(),
           () => {
             this.recordNonce(auth.publicKey, auth.nonce, this.joinNonceCache);
           },
         );
+        status = 202;
         sendJson(res, 202, result);
         return;
       }
-      if (method === "GET" && pathname === "/v1/membership/requests") {
-        await authorizeAndRecordNonce("owner");
-        sendJson(res, 200, await this.listJoinRequests(auth.publicKey));
-        return;
-      }
-      if (method === "POST" && pathname === "/v1/membership/requests/review") {
-        await authorizeAndRecordNonce("owner");
-        sendJson(
-          res,
-          200,
-          await this.reviewJoinRequest(auth.publicKey, parseJsonBody()),
-        );
-        return;
-      }
-      if (method === "GET" && pathname === "/v1/membership/members") {
-        await authorizeAndRecordNonce("read");
-        sendJson(res, 200, await this.listMembers(auth.publicKey));
-        return;
-      }
-      if (method === "POST" && pathname === "/v1/membership/members/mutate") {
-        await authorizeAndRecordNonce("owner");
-        sendJson(
-          res,
-          200,
-          await this.mutateMember(auth.publicKey, parseJsonBody()),
-        );
-        return;
-      }
-      if (method === "POST" && pathname === "/v1/profile/update") {
-        await authorizeAndRecordNonce("read");
-        sendJson(
-          res,
-          200,
-          await this.updateProfile(auth.publicKey, parseJsonBody()),
-        );
-        return;
-      }
-      if (method === "POST" && pathname === "/v1/blocks/has") {
-        await authorizeAndRecordNonce("write");
-        sendJson(
-          res,
-          200,
-          await this.hasBlocks(auth.publicKey, parseJsonBody()),
-        );
-        return;
-      }
-      if (method === "POST" && pathname === "/v1/blocks/get") {
-        await authorizeAndRecordNonce("read");
-        const car = await this.getBlocksCar(auth.publicKey, parseJsonBody());
-        res.writeHead(200, {
-          "content-type": "application/vnd.ipld.car; version=1",
-          "content-length": String(car.byteLength),
-          "cache-control": "no-store",
-        });
-        res.end(car);
-        return;
-      }
-      if (isBlocksPut) {
-        await authorizeAndRecordNonce("write");
-        sendJson(res, 200, await this.putBlocksCar(auth.publicKey, bodyBytes));
-        return;
-      }
-      if (method === "POST" && pathname === "/v1/fs/mutate") {
-        await authorizeAndRecordNonce("write");
-        sendJson(
-          res,
-          200,
-          await this.mutateFs(auth.publicKey, parseJsonBody()),
-        );
-        return;
-      }
 
-      throw new HubError(
-        404,
-        "NOT_FOUND",
-        `Unknown endpoint ${method} ${pathname}.`,
-      );
+      this.recordNonce(auth.publicKey, auth.nonce);
+
+      switch (route.routeKey) {
+        case "info":
+          sendJson(res, 200, await this.getInfo(auth.publicKey));
+          return;
+        case "authority_update":
+          sendJson(
+            res,
+            200,
+            await this.updateAuthority(auth.publicKey, parseJsonBody()),
+          );
+          return;
+        case "requests_list":
+          sendJson(res, 200, await this.listJoinRequests(auth.publicKey));
+          return;
+        case "requests_review":
+          sendJson(
+            res,
+            200,
+            await this.reviewJoinRequest(auth.publicKey, parseJsonBody()),
+          );
+          return;
+        case "members_list":
+          sendJson(res, 200, await this.listMembers(auth.publicKey));
+          return;
+        case "members_mutate":
+          sendJson(
+            res,
+            200,
+            await this.mutateMember(auth.publicKey, parseJsonBody()),
+          );
+          return;
+        case "profile_update":
+          sendJson(
+            res,
+            200,
+            await this.updateProfile(auth.publicKey, parseJsonBody()),
+          );
+          return;
+        case "blocks_has":
+          sendJson(
+            res,
+            200,
+            await this.hasBlocks(auth.publicKey, parseJsonBody()),
+          );
+          return;
+        case "blocks_get":
+          await this.streamBlocksCar(parseJsonBody(), res);
+          return;
+        case "blocks_put":
+          sendJson(
+            res,
+            200,
+            await this.putBlocksCar(auth.publicKey, bodyBytes),
+          );
+          return;
+        case "fs_mutate":
+          sendJson(
+            res,
+            200,
+            await this.mutateFs(auth.publicKey, parseJsonBody()),
+          );
+          return;
+      }
     } catch (cause) {
+      if (res.headersSent) {
+        status = 500;
+        errorCode = "HUB_UNAVAILABLE";
+        res.destroy();
+        return;
+      }
       if (cause instanceof HubError) {
+        status = cause.status;
+        errorCode = cause.code;
         const headers: Record<string, string> = {};
         if (cause.retryAfterSeconds !== undefined) {
           headers["retry-after"] = String(cause.retryAfterSeconds);
+        }
+        if (this.shuttingDown) {
+          headers.connection = "close";
         }
         sendJson(
           res,
@@ -2048,22 +2906,53 @@ export class HubEngine {
         );
         return;
       }
+      status = 500;
+      errorCode = "HUB_UNAVAILABLE";
       sendJson(res, 500, {
         error: {
           code: "HUB_UNAVAILABLE",
           message: cause instanceof Error ? cause.message : String(cause),
         },
       });
+    } finally {
+      if (enteredConcurrencySlot) {
+        this.activeRequests -= 1;
+      }
+      if (this.onRequestLog) {
+        const finishedAtMs = this.now();
+        this.onRequestLog({
+          ts: new Date(finishedAtMs).toISOString(),
+          method,
+          path: pathname,
+          status,
+          durationMs: Math.max(0, finishedAtMs - startedAtMs),
+          clientIp,
+          ...(callerKey !== undefined ? { callerKey } : {}),
+          ...(errorCode !== undefined ? { errorCode } : {}),
+        });
+      }
     }
   }
 }
 
-async function readBoundedBytes(
+async function readBoundedBytesWithSha256(
   req: IncomingMessage,
   maxBytes: number,
-): Promise<Uint8Array> {
+): Promise<{ bytes: Uint8Array; sha256Hex: string }> {
+  const rawContentLength = req.headers["content-length"];
+  if (typeof rawContentLength === "string" && rawContentLength.trim() !== "") {
+    const declared = Number(rawContentLength.trim());
+    if (Number.isFinite(declared) && declared > maxBytes) {
+      throw new HubError(
+        413,
+        "PAYLOAD_TOO_LARGE",
+        `Request body exceeds ${maxBytes} bytes.`,
+      );
+    }
+  }
   const chunks: Buffer[] = [];
   let total = 0;
+  let hash: ReturnType<typeof createHash> | undefined;
   for await (const chunk of req) {
     const buf = Buffer.isBuffer(chunk)
       ? chunk
@@ -2076,9 +2965,15 @@ async function readBoundedBytes(
         `Request body exceeds ${maxBytes} bytes.`,
       );
     }
+    hash ??= createHash("sha256");
+    hash.update(buf);
     chunks.push(buf);
   }
-  return Buffer.concat(chunks, total);
+  if (total === 0) {
+    return { bytes: EMPTY_BYTES, sha256Hex: EMPTY_SHA256_HEX };
+  }
+  const bytes = chunks.length === 1 ? chunks[0]! : Buffer.concat(chunks, total);
+  return { bytes, sha256Hex: hash!.digest("hex") };
 }
 
 function sendJson(
@@ -2106,6 +3001,15 @@ export async function startHubServer(
   const server: Server = createServer((req, res) => {
     void engine.handleHttpRequest(req, res);
   });
+  server.keepAliveTimeout =
+    options.keepAliveTimeoutMs ?? DEFAULT_KEEP_ALIVE_TIMEOUT_MS;
+  server.headersTimeout =
+    options.headersTimeoutMs ?? DEFAULT_HEADERS_TIMEOUT_MS;
+  server.requestTimeout =
+    options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
+  const shutdownTimeoutMs =
+    options.shutdownTimeoutMs ?? DEFAULT_SHUTDOWN_TIMEOUT_MS;
+
   await new Promise<void>((resolve, reject) => {
     server.once("error", reject);
     server.listen(port, host, () => {
@@ -2117,19 +3021,62 @@ export async function startHubServer(
   const actualPort = addr.port;
   engine.setBoundListenAddress(host, actualPort);
   const url = `http://${host}:${actualPort}`;
+
+  const gcIntervalMs = options.gcIntervalMs ?? DEFAULT_GC_INTERVAL_MS;
+  let gcTimer: NodeJS.Timeout | undefined;
+  let gcRunning = false;
+  if (gcIntervalMs > 0) {
+    gcTimer = setInterval(() => {
+      if (gcRunning) return;
+      gcRunning = true;
+      void engine
+        .gc()
+        .then((result) => {
+          options.onGcComplete?.(result);
+        })
+        .catch(() => {
+          // Suppress background GC rejections; callers inspect via onGcComplete or manual gc.
+        })
+        .finally(() => {
+          gcRunning = false;
+        });
+    }, gcIntervalMs);
+    gcTimer.unref();
+  }
+
+  let closePromise: Promise<void> | undefined;
   return {
     url,
     host,
     port: actualPort,
     engine,
-    async close() {
-      await new Promise<void>((resolve, reject) => {
-        server.close((err) => {
-          if (err) reject(err);
-          else resolve();
+    server,
+    close() {
+      if (closePromise) return closePromise;
+      closePromise = (async () => {
+        if (gcTimer) {
+          clearInterval(gcTimer);
+          gcTimer = undefined;
+        }
+        engine.beginShutdown();
+        await new Promise<void>((resolve, reject) => {
+          let forceTimer: NodeJS.Timeout | undefined;
+          if (shutdownTimeoutMs > 0) {
+            forceTimer = setTimeout(() => {
+              server.closeAllConnections();
+            }, shutdownTimeoutMs);
+            forceTimer.unref();
+          }
+          server.close((err) => {
+            if (forceTimer) clearTimeout(forceTimer);
+            if (err) reject(err);
+            else resolve();
+          });
+          server.closeIdleConnections();
         });
-      });
-      await engine.close();
+        await engine.close();
+      })();
+      return closePromise;
     },
   };
 }

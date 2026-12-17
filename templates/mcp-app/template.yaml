@@ -11,7 +11,7 @@ parameters:
     default: ""
   mcpAppsSdkDependency:
     type: string
-    required: true
+    default: "0.1.0-rc.3"
   cliDependency:
     type: string
     default: "0.1.0"

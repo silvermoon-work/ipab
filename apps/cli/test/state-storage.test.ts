@@ -315,10 +315,20 @@ describe(
         });
     });
 
-    it("reopens initialized state without scanning backups or repairing existing permissions", () => {
+    it("reopens private initialized state without scanning backups and rejects broadened permissions without repairing them (ARCH-042)", () => {
       const first = new State(dir);
       first.setConfig("bundle.outputDir", key);
       first.close();
+      const backup = join(dir, "manual-backup.sqlite");
+      writeFileSync(backup, "backup sentinel");
+      const reopened = new State(dir);
+      try {
+        expect(reopened.config()["bundle.outputDir"]).toBe(key);
+        reopened.setConfig("history.limit", 30);
+        expect(reopened.config()["history.limit"]).toBe(30);
+      } finally {
+        reopened.close();
+      }
       const database = join(dir, "state.sqlite");
       if (isWindows)
         acl(
@@ -334,17 +344,8 @@ describe(
           ? acl([database], "$acl.GetSecurityDescriptorSddlForm('Access')")
           : lstatSync(database).mode;
       const before = permissions();
-      const backup = join(dir, "manual-backup.sqlite");
-      writeFileSync(backup, "backup sentinel");
-      const reopened = new State(dir);
-      try {
-        expect(reopened.config()["bundle.outputDir"]).toBe(key);
-        reopened.setConfig("history.limit", 30);
-        expect(reopened.config()["history.limit"]).toBe(30);
-        expect(permissions()).toBe(before);
-      } finally {
-        reopened.close();
-      }
+      expect(() => new State(dir)).toThrow("dedicated");
+      expect(permissions()).toBe(before);
     });
 
     it("recognizes an old database before its first WAL checkpoint", () => {

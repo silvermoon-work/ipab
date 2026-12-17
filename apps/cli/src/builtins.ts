@@ -11,13 +11,12 @@ async function loadBuiltins(): Promise<BuiltinContentSnapshot> {
     await builtinAppSchema(),
     await builtinTemplateSchema(),
   ]) {
-    const cid = schema.cid.toString();
-    blocks.set(cid, schema.bytes);
+    blocks.set(schema.cid.toString(), schema.bytes);
   }
   return { blocks };
 }
 
-let loaded: ReturnType<typeof loadBuiltins> | undefined;
+let loaded: Promise<BuiltinContentSnapshot> | undefined;
 export function builtinContent(): Promise<BuiltinContentSnapshot> {
   return (loaded ??= loadBuiltins());
 }

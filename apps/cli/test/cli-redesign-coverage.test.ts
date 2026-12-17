@@ -41,8 +41,7 @@ import {
   type SwarmsResponse,
 } from "../src/system-console.js";
 import {
-  deleteUnixfsPath,
-  setUnixfsPath,
+  applyUnixfsMutations,
   walkUnixfsNames,
   walkUnixfsTree,
 } from "../src/unixfs-tree.js";
@@ -562,15 +561,25 @@ describe(
           await stStore.put(c1, b1);
 
           let root = CID.parse(await importFiles(stStore, { "init.txt": "0" }));
-          for (const p of ["z.txt", "a.txt", "m/z.txt", "m/a.txt", "b/c.txt"]) {
-            root = (await setUnixfsPath(stStore, root, p, c1)).newRootCid;
-          }
+          root = (
+            await applyUnixfsMutations(
+              stStore,
+              root,
+              ["z.txt", "a.txt", "m/z.txt", "m/a.txt", "b/c.txt"].map((p) => ({
+                op: "set" as const,
+                path: p,
+                targetCid: c1,
+              })),
+            )
+          ).newRootCid;
           const names = await walkUnixfsNames(stStore, root);
           expect(names).toBeDefined();
           const tree = await walkUnixfsTree(stStore, root);
           expect(tree).toBeDefined();
-          // Delete one nested child so parent dir updates (childUpdate branch)
-          const delRes = await deleteUnixfsPath(stStore, root, "m/z.txt");
+          // Delete one nested child so parent dir updates
+          const delRes = await applyUnixfsMutations(stStore, root, [
+            { op: "delete", path: "m/z.txt" },
+          ]);
           expect(delRes.newRootCid).toBeDefined();
         } finally {
           await stStore.close();

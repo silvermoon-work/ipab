@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import * as dagCbor from "@ipld/dag-cbor";
 import * as dagPb from "@ipld/dag-pb";
 import { UnixFS } from "ipfs-unixfs";
@@ -222,6 +223,8 @@ export interface SwarmFsStatResult {
   size: number | null;
   entryCount?: number;
   isBundle?: boolean;
+  entryFile?: string;
+  title?: string;
   virtual: boolean;
   readOnly: boolean;
   snapshotVersion: "unixfs" | "cid";
@@ -1308,99 +1311,121 @@ export function createSwarmFs(transport: SwarmFsTransport): SwarmFs {
         });
         assertWritableSwarmFsPath(snapshot, normalized);
       }
-      const bufferedBlocks: { cid: CID; bytes: Uint8Array }[] = [];
-      const blockWriter = options.writeBlocks
-        ? (cid: CID, bytes: Uint8Array): Promise<void> => {
-            bufferedBlocks.push({ cid, bytes });
-            return Promise.resolve();
+      const useAutoStaging =
+        !options.writeBlock &&
+        !options.writeBlocks &&
+        context.store.supportsRetention;
+      const autoStageSession = useAutoStaging
+        ? `swarm-commit:${randomUUID()}`
+        : undefined;
+      let autoStageUsed = false;
+      try {
+        const bufferedBlocks: { cid: CID; bytes: Uint8Array }[] = [];
+        const blockWriter =
+          options.writeBlocks || useAutoStaging
+            ? (cid: CID, bytes: Uint8Array): Promise<void> => {
+                bufferedBlocks.push({ cid, bytes });
+                return Promise.resolve();
+              }
+            : options.writeBlock;
+        const applied = await applyUnixfsMutations(
+          context.store,
+          CID.parse(snapshot.stateBundle!.cid),
+          planned.operations,
+          blockWriter,
+        );
+        if (!applied.changed) {
+          return {
+            swarm: configUrl,
+            previousHeadCid: currentHead.cid,
+            previousRootCid: currentHead.root,
+            headCid: currentHead.cid,
+            rootCid: currentHead.root,
+            changed: false,
+            attempts: attempt + 1,
+            createdDirCids: [],
+            removedCids: new Map(),
+            result: planned.result,
+          };
+        }
+        if (options.writeBlocks && bufferedBlocks.length > 0) {
+          await options.writeBlocks(bufferedBlocks);
+        } else if (autoStageSession && bufferedBlocks.length > 0) {
+          autoStageUsed = true;
+          await context.store.stageBlocks(
+            autoStageSession,
+            bufferedBlocks,
+            options.signal ? { signal: options.signal } : {},
+          );
+        }
+        const createdDirCids = applied.createdDirCids;
+        const removedCids = applied.removedCids;
+        const nextRoot = applied.newRootCid.toString();
+
+        if (!isLocal) {
+          throw new HostError(
+            `Legacy Scope/Pivot Swarm writes are retired (${configUrl}). Use a self-hosted Hub (ipab-hub / ipab swarm join / ipab swarm connect) or the built-in local Swarm.`,
+            1,
+            "LEGACY_SWARM_RETIRED",
+            "publication",
+          );
+        }
+
+        let written: Variable;
+        options.signal?.throwIfAborted();
+        try {
+          written = await transport.writeNamesHead(
+            context,
+            configUrl,
+            head,
+            nextRoot,
+            currentHead.cid,
+          );
+        } catch (cause) {
+          if (cause instanceof HostError && cause.code === "HEAD_CONFLICT")
+            continue;
+          throw new HostError(
+            options.messages?.unconfirmed?.(cause, configUrl) ??
+              `HEAD update could not be confirmed for ${configUrl}: ${message(cause)}. Inspect HEAD before retrying.`,
+            1,
+            "HEAD_UNCONFIRMED",
+            "publication",
+          );
+        }
+
+        if (options.refreshAfterCommit !== false) {
+          try {
+            options.signal?.throwIfAborted();
+            await transport.swarmHeader(context, configUrl, true);
+            options.signal?.throwIfAborted();
+          } catch (cause) {
+            throw new HostError(
+              options.messages?.pinStale?.(cause, configUrl) ??
+                `HEAD updated for ${configUrl}, but local refresh failed: ${message(cause)}.`,
+              1,
+              "PIN_STALE",
+              "publication",
+            );
           }
-        : options.writeBlock;
-      const applied = await applyUnixfsMutations(
-        context.store,
-        CID.parse(snapshot.stateBundle!.cid),
-        planned.operations,
-        blockWriter,
-      );
-      if (!applied.changed) {
+        }
+
         return {
           swarm: configUrl,
           previousHeadCid: currentHead.cid,
           previousRootCid: currentHead.root,
-          headCid: currentHead.cid,
-          rootCid: currentHead.root,
-          changed: false,
+          headCid: written.cid,
+          rootCid: nextRoot,
+          changed: true,
           attempts: attempt + 1,
-          createdDirCids: [],
-          removedCids: new Map(),
+          createdDirCids,
+          removedCids,
           result: planned.result,
         };
-      }
-      if (options.writeBlocks && bufferedBlocks.length > 0) {
-        await options.writeBlocks(bufferedBlocks);
-      }
-      const createdDirCids = applied.createdDirCids;
-      const removedCids = applied.removedCids;
-      const nextRoot = applied.newRootCid.toString();
-
-      if (!isLocal) {
-        throw new HostError(
-          `Legacy Scope/Pivot Swarm writes are retired (${configUrl}). Use a self-hosted Hub (ipab hub / ipab swarm join / ipab swarm connect) or the built-in local Swarm.`,
-          1,
-          "LEGACY_SWARM_RETIRED",
-          "publication",
-        );
-      }
-
-      let written: Variable;
-      options.signal?.throwIfAborted();
-      try {
-        written = await transport.writeNamesHead(
-          context,
-          configUrl,
-          head,
-          nextRoot,
-          currentHead.cid,
-        );
-      } catch (cause) {
-        if (cause instanceof HostError && cause.code === "HEAD_CONFLICT")
-          continue;
-        throw new HostError(
-          options.messages?.unconfirmed?.(cause, configUrl) ??
-            `HEAD update could not be confirmed for ${configUrl}: ${message(cause)}. Inspect HEAD before retrying.`,
-          1,
-          "HEAD_UNCONFIRMED",
-          "publication",
-        );
-      }
-
-      if (options.refreshAfterCommit !== false) {
-        try {
-          options.signal?.throwIfAborted();
-          await transport.swarmHeader(context, configUrl, true);
-          options.signal?.throwIfAborted();
-        } catch (cause) {
-          throw new HostError(
-            options.messages?.pinStale?.(cause, configUrl) ??
-              `HEAD updated for ${configUrl}, but local refresh failed: ${message(cause)}.`,
-            1,
-            "PIN_STALE",
-            "publication",
-          );
+      } finally {
+        if (autoStageUsed && autoStageSession) {
+          await context.store.discardImport(autoStageSession).catch(() => {});
         }
       }
-
-      return {
-        swarm: configUrl,
-        previousHeadCid: currentHead.cid,
-        previousRootCid: currentHead.root,
-        headCid: written.cid,
-        rootCid: nextRoot,
-        changed: true,
-        attempts: attempt + 1,
-        createdDirCids,
-        removedCids,
-        result: planned.result,
-      };
     }
 
     throw new HostError(

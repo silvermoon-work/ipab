@@ -1781,6 +1781,101 @@ describe(
           await store.close();
         }
       });
+
+      it("coalesces concurrent getOrBuildSnapshot via singleflight, honors headTtlMs, and enforces byte-budget LRU (ARCH-050)", async () => {
+        const store = createMemoryStore();
+        try {
+          const app1 = await createAppBundle(store, {
+            name: "Alpha App",
+            description: "X".repeat(600),
+          });
+          const app2 = await createAppBundle(store, {
+            name: "Beta App",
+            description: "Y".repeat(600),
+          });
+
+          let headCalls = 0;
+          let snapshotCalls = 0;
+          let clock = 10_000;
+
+          const source: SwarmDirectorySource = {
+            swarmUrl: "https://ttl-hub.example",
+            headTtlMs: 2_000,
+            async readHead() {
+              headCalls += 1;
+              await new Promise((r) => setTimeout(r, 15));
+              return {
+                swarm: "https://ttl-hub.example",
+                alias: "ttl",
+                snapshotKey: "snap-sf-1",
+              };
+            },
+            async readSnapshot() {
+              snapshotCalls += 1;
+              await new Promise((r) => setTimeout(r, 15));
+              return {
+                swarm: "https://ttl-hub.example",
+                alias: "ttl",
+                snapshotKey: "snap-sf-1",
+                paths: {
+                  appPath: "ipab/apps",
+                  bindingPath: "ipab/bindings",
+                  skillPath: "ipab/skills",
+                  templatePath: "ipab/templates",
+                },
+                appEntries: [
+                  { name: "alpha", cid: app1 },
+                  { name: "beta", cid: app2 },
+                ],
+                bindings: [],
+                typeSkills: [],
+                readBlock: (cid) => store.block.get(cid),
+              };
+            },
+          };
+
+          const agg = new SwarmDirectoryAggregator({
+            now: () => clock,
+            // Byte budget small enough to retain only 1 of the 2 decoded apps (~1.5KB each)
+            appCacheMaxBytes: 2_200,
+          });
+
+          // 1. Concurrent listApps + listBindings + inspectApp coalesce into 1 readHead + 1 readSnapshot
+          const [appsRes, bindingsRes, inspected] = await Promise.all([
+            agg.listApps(source),
+            agg.listBindings(source),
+            agg.inspectApp(source, "alpha"),
+          ]);
+          expect(appsRes.apps).toHaveLength(2);
+          expect(bindingsRes.items).toHaveLength(0);
+          expect(inspected.app.cid).toBe(app1);
+          expect(headCalls).toBe(1);
+          expect(snapshotCalls).toBe(1);
+          // Byte budget evicted oldest app entry
+          expect(agg.appCacheEntries).toBeLessThanOrEqual(1);
+          expect(agg.appCacheBytes).toBeLessThanOrEqual(2_200);
+
+          // 2. Within headTtlMs: hot cache hit triggers ZERO readHead() calls
+          clock += 1_000;
+          await agg.listApps(source);
+          expect(headCalls).toBe(1);
+          expect(snapshotCalls).toBe(1);
+
+          // 3. After TTL expires: calls readHead() again, reuses snapshot if snapshotKey unchanged
+          clock += 2_000;
+          await agg.listApps(source);
+          expect(headCalls).toBe(2);
+          expect(snapshotCalls).toBe(1);
+
+          // 4. invalidateSwarm clears TTL immediately
+          agg.invalidateSwarm("https://ttl-hub.example");
+          await agg.listApps(source);
+          expect(headCalls).toBe(3);
+          expect(snapshotCalls).toBe(2);
+        } finally {
+          await store.close();
+        }
+      });
     });
   },
 );

@@ -14,7 +14,11 @@ import { CID } from "multiformats/cid";
 import type { IpfsStore } from "@ipab/ipfs-store";
 import { scaffoldFiles, nodeError } from "./authoring.js";
 import { HostError } from "./errors.js";
-import { relativePath } from "./space.js";
+import {
+  CaseCollisionTracker,
+  isWindowsReservedDeviceName,
+  relativePath,
+} from "./space-path.js";
 import { artifactValue } from "./swarm.js";
 
 export type FsExportKind = "directory" | "bundle" | "file" | "raw" | "cbor";
@@ -44,7 +48,8 @@ function assertSafeChildSegment(name: string): void {
     name === ".." ||
     name.includes("/") ||
     name.includes("\\") ||
-    name.includes("\0")
+    name.includes("\0") ||
+    isWindowsReservedDeviceName(name)
   ) {
     throw new HostError(`Unsafe export path segment "${name}".`);
   }
@@ -151,6 +156,7 @@ export async function exportFsTarget(
   } else {
     const rootNode = await store.read(exportCid, readOptions);
     if (rootNode.type === "directory") {
+      const seenPaths = new CaseCollisionTracker("export path");
       const visit = async (
         root: CID,
         relPath: string,
@@ -161,6 +167,7 @@ export async function exportFsTarget(
         }
         const node = await store.read(root, readOptions);
         if (node.type === "directory") {
+          if (relPath) seenPaths.add(relPath, "directory");
           for await (const item of node.entries()) {
             assertSafeChildSegment(item.name);
             const nextPath = relPath ? `${relPath}/${item.name}` : item.name;
@@ -168,6 +175,7 @@ export async function exportFsTarget(
             await visit(item.cid, nextPath, depth + 1);
           }
         } else {
+          seenPaths.add(relPath, "file");
           files.set(relPath, track(node.content()));
         }
       };

@@ -1,11 +1,23 @@
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import {
+  mkdir,
+  mkdtemp,
+  open,
+  readdir,
+  readFile,
+  rm,
+  utimes,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 import * as dagCbor from "@ipld/dag-cbor";
 import { CID } from "multiformats/cid";
 import { sha256 } from "multiformats/hashes/sha2";
 import { ContentError, IpfsStore } from "../src/index.js";
+import { ContentBlocks } from "../src/dag.js";
+import { SharedContent } from "../src/node.js";
 
 const tempDirs: string[] = [];
 
@@ -342,6 +354,317 @@ describe("ipfs-store QA edge cases", { tags: ["unit"] }, () => {
       const secondCid = await rawBlock(secondBytes);
       await store.put(secondCid, secondBytes);
       expect(await store.block.get(secondCid.toString())).toEqual(secondBytes);
+    } finally {
+      await store.close();
+    }
+  });
+
+  it("keeps src/ module import graph strictly acyclic with index.ts as a pure barrel (ARCH-026)", async () => {
+    const srcDir = resolve(dirname(fileURLToPath(import.meta.url)), "../src");
+    const files = (await readdir(srcDir)).filter((name) =>
+      name.endsWith(".ts"),
+    );
+    const graph = new Map<string, string[]>();
+    const specifierRe =
+      /(?:from\s+["'](\.\/[^"']+)["']|import\(\s*["'](\.\/[^"']+)["']\s*\))/g;
+
+    for (const file of files) {
+      const content = await readFile(join(srcDir, file), "utf8");
+      const deps: string[] = [];
+      for (const match of content.matchAll(specifierRe)) {
+        const spec = match[1] ?? match[2];
+        if (!spec) continue;
+        deps.push(spec.replace(/^\.\//, "").replace(/\.js$/, ".ts"));
+      }
+      graph.set(file, deps);
+      if (file === "index.ts") {
+        // Pure barrel: no local value imports or function/class declarations.
+        expect(content).not.toMatch(/^\s*import\s+/m);
+        expect(content).not.toMatch(
+          /^\s*(?:export\s+)?(?:async\s+)?(?:function|class)\s+/m,
+        );
+      }
+    }
+
+    const visiting = new Set<string>();
+    const visited = new Set<string>();
+    const dfs = (node: string, stack: string[]): void => {
+      if (visiting.has(node)) {
+        throw new Error(
+          `Circular import detected: ${[...stack, node].join(" -> ")}`,
+        );
+      }
+      if (visited.has(node)) return;
+      visiting.add(node);
+      for (const dep of graph.get(node) ?? []) {
+        dfs(dep, [...stack, node]);
+      }
+      visiting.delete(node);
+      visited.add(node);
+    };
+
+    for (const file of files) dfs(file, []);
+  });
+
+  it("self-heals bitrot blocks on put() while keeping readBlock() fail-closed (ARCH-029)", async () => {
+    const dataDir = await makeTempDir("ipab-ipfs-qa-self-heal-");
+    const validBytes = new TextEncoder().encode("valid-block-payload");
+    const cid = await rawBlock(validBytes);
+    const blockPath = join(dataDir, "blocks", cid.toV1().toString());
+
+    const localOnly = new SharedContent(dataDir, undefined, 64);
+    try {
+      await localOnly.put(cid, validBytes);
+      // Simulate on-disk bitrot (wrong hash).
+      await writeFile(blockPath, new TextEncoder().encode("bitrot-bytes!"));
+
+      // readBlock() fails closed on corrupted local block.
+      await expect(localOnly.readBlock(cid.toString())).rejects.toThrow(
+        /verification/,
+      );
+
+      // Publishing verified bytes atomically heals the corrupted regular file.
+      await localOnly.put(cid, validBytes);
+      expect(await localOnly.readBlock(cid.toString())).toEqual(validBytes);
+
+      // Simulate oversized corrupted regular file (> blockBytes).
+      await writeFile(blockPath, new Uint8Array(128).fill(0x5a));
+      await expect(localOnly.readBlock(cid.toString())).rejects.toMatchObject({
+        code: "capacity_exceeded",
+      });
+      await localOnly.put(cid, validBytes);
+      expect(await localOnly.readBlock(cid.toString())).toEqual(validBytes);
+
+      // Heal a corrupted block even while a reader holds an open handle to it.
+      await writeFile(blockPath, new TextEncoder().encode("locked-bitrot"));
+      const handle = await open(blockPath, "r");
+      try {
+        await localOnly.put(cid, validBytes);
+        expect(await localOnly.readBlock(cid.toString())).toEqual(validBytes);
+      } finally {
+        await handle.close();
+      }
+      await localOnly.cleanupTempFiles(new AbortController().signal);
+
+      // Non-file target (directory) at destination must never be overwritten.
+      await rm(blockPath);
+      await mkdir(blockPath);
+      await expect(localOnly.put(cid, validBytes)).rejects.toThrow(
+        /Invalid shared content block/,
+      );
+    } finally {
+      await localOnly.close();
+    }
+  });
+
+  it("cleans up stale .pending-* and .gc-trash-* files during gc() while preserving fresh .pending-* (ARCH-029)", async () => {
+    const dataDir = await makeTempDir("ipab-ipfs-qa-temp-cleanup-");
+    const store = new IpfsStore({ dataDir });
+    try {
+      // GC before blocks/ directory exists returns 0 cleanly.
+      expect(await store.gc()).toEqual({ removedBlocks: 0, reclaimedBytes: 0 });
+
+      const bytes = new TextEncoder().encode("pinned-block");
+      const cid = await rawBlock(bytes);
+      await store.put(cid, bytes);
+      await store.pin(cid);
+
+      const blocksDir = join(dataDir, "blocks");
+      const stalePending = join(blocksDir, ".pending-crashed-old");
+      const freshPending = join(blocksDir, ".pending-inflight-new");
+      const leftoverTrash = join(blocksDir, ".gc-trash-leftover");
+      const pendingDir = join(blocksDir, ".pending-subdir");
+      await writeFile(stalePending, "stale");
+      await writeFile(freshPending, "fresh");
+      await writeFile(leftoverTrash, "trash");
+      await mkdir(pendingDir);
+
+      const oneHourAgo = new Date(Date.now() - 60 * 60 * 1000);
+      await utimes(stalePending, oneHourAgo, oneHourAgo);
+
+      const result = await store.gc();
+      expect(result).toEqual({ removedBlocks: 0, reclaimedBytes: 0 });
+
+      const remaining = await readdir(blocksDir);
+      expect(remaining).toContain(cid.toV1().toString());
+      expect(remaining).toContain(".pending-inflight-new");
+      expect(remaining).toContain(".pending-subdir");
+      expect(remaining).not.toContain(".pending-crashed-old");
+      expect(remaining).not.toContain(".gc-trash-leftover");
+    } finally {
+      await store.close();
+    }
+  });
+
+  it("isolates readBlock() singleflight entries by source so distinct sources do not share failures (ARCH-029)", async () => {
+    const dataDir = await makeTempDir("ipab-ipfs-qa-singleflight-source-");
+    const payload = new TextEncoder().encode("source-specific-block");
+    const cid = await rawBlock(payload);
+    let releaseSlow!: () => void;
+    const slowGate = new Promise<void>((resolveGate) => {
+      releaseSlow = resolveGate;
+    });
+    const slowFailingSource = {
+      block: {
+        get: async () => {
+          await slowGate;
+          throw new Error("primary source failed");
+        },
+      },
+    };
+    const fastGoodSource = {
+      block: {
+        get: () => Promise.resolve(Uint8Array.from(payload)),
+      },
+    };
+    const shared = new SharedContent(dataDir, slowFailingSource);
+    try {
+      const slowRead = shared.readBlock(cid.toString(), {}, slowFailingSource);
+      const fastRead = shared.readBlock(cid.toString(), {}, fastGoodSource);
+
+      // Fast distinct source succeeds immediately without blocking on or failing with slowFailingSource.
+      expect(await fastRead).toEqual(payload);
+      releaseSlow();
+      await expect(slowRead).rejects.toThrow(/primary source failed/);
+    } finally {
+      releaseSlow();
+      await shared.close();
+    }
+
+    // ContentBlocks also isolates singleflight entries per source.
+    let releaseMemSlow!: () => void;
+    const memSlowGate = new Promise<void>((resolveGate) => {
+      releaseMemSlow = resolveGate;
+    });
+    const memSlowSource = {
+      block: {
+        get: async () => {
+          await memSlowGate;
+          throw new Error("mem primary failed");
+        },
+      },
+    };
+    const memBlocks = new ContentBlocks(memSlowSource);
+    try {
+      const slowMemRead = memBlocks.readBlock(
+        cid.toString(),
+        {},
+        memSlowSource,
+      );
+      const fastMemRead = memBlocks.readBlock(
+        cid.toString(),
+        {},
+        fastGoodSource,
+      );
+      expect(await fastMemRead).toEqual(payload);
+      releaseMemSlow();
+      await expect(slowMemRead).rejects.toThrow(/mem primary failed/);
+    } finally {
+      releaseMemSlow();
+      await memBlocks.close();
+    }
+  });
+
+  it("allows immediate re-publication after gc() removeBlock() even while a reader holds an open file handle (ARCH-029)", async () => {
+    const dataDir = await makeTempDir("ipab-ipfs-qa-delete-read-race-");
+    const store = new IpfsStore({ dataDir });
+    const payload = new TextEncoder().encode("concurrent-read-delete-payload");
+    const cid = await rawBlock(payload);
+    const blockPath = join(dataDir, "blocks", cid.toV1().toString());
+    let readerHandle: Awaited<ReturnType<typeof open>> | undefined;
+    try {
+      await store.put(cid, payload);
+      readerHandle = await open(blockPath, "r");
+
+      // GC removes the unpinned block while readerHandle is still open.
+      const gcResult = await store.gc();
+      expect(gcResult).toEqual({
+        removedBlocks: 1,
+        reclaimedBytes: payload.byteLength,
+      });
+
+      // Re-publishing the same CID while the old handle is still open must succeed
+      // without NTFS STATUS_DELETE_PENDING (EPERM/EACCES).
+      await store.put(cid, payload);
+      expect(await store.block.get(cid.toString())).toEqual(payload);
+    } finally {
+      await readerHandle?.close();
+      await store.gc().catch(() => {});
+      await store.close();
+    }
+  });
+
+  it("stages multi-block putContent() writes against concurrent gc() and cleans up temporary stage sessions (ARCH-020)", async () => {
+    const dataDir = await makeTempDir("ipab-ipfs-qa-putcontent-gc-");
+    const store = new IpfsStore({ dataDir });
+    try {
+      const chunkA = new Uint8Array(300_000).fill(0x31);
+      const chunkB = new Uint8Array(300_000).fill(0x32);
+      let step = 0;
+      const stream = new ReadableStream<Uint8Array>({
+        async pull(controller) {
+          if (step === 0) {
+            step = 1;
+            controller.enqueue(chunkA);
+          } else if (step === 1) {
+            // Trigger gc() mid-stream after earlier chunks have been written.
+            const midGc = await store.gc();
+            expect(midGc.removedBlocks).toBe(0);
+            step = 2;
+            controller.enqueue(chunkB);
+          } else {
+            controller.close();
+          }
+        },
+      });
+
+      const cid = await store.putContent(stream);
+      const node = await store.readContent(cid);
+      expect(node.kind).toBe("file");
+
+      // Temporary stage session was cleaned up; unpinned blocks are now reclaimable.
+      const afterGc = await store.gc();
+      expect(afterGc.removedBlocks).toBeGreaterThan(0);
+
+      // Caller-owned stageSession preserves blocks across gc() until discarded.
+      const callerSession = "caller-stage-session";
+      const stagedCid = await store.putContent(
+        new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(new TextEncoder().encode("staged-for-caller"));
+            controller.close();
+          },
+        }),
+        { stageSession: callerSession },
+      );
+      expect((await store.gc()).removedBlocks).toBe(0);
+      expect(await store.block.get(stagedCid.toString())).toEqual(
+        new TextEncoder().encode("staged-for-caller"),
+      );
+      await store.discardImport(callerSession);
+      expect((await store.gc()).removedBlocks).toBe(1);
+
+      // Non-retention source-adapted store falls back cleanly to direct put().
+      const adapted = IpfsStore.fromClient({
+        block: {
+          get: () => Promise.reject(new Error("unexpected fetch")),
+        },
+      });
+      try {
+        const adaptedCid = await adapted.putContent(
+          new ReadableStream<Uint8Array>({
+            start(controller) {
+              controller.enqueue(new TextEncoder().encode("adapted-bytes"));
+              controller.close();
+            },
+          }),
+        );
+        expect(await adapted.block.get(adaptedCid.toString())).toEqual(
+          new TextEncoder().encode("adapted-bytes"),
+        );
+      } finally {
+        await adapted.close();
+      }
     } finally {
       await store.close();
     }

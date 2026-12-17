@@ -391,6 +391,7 @@ async function operation(
           path,
         );
       directories.add(path);
+      const seenLower = new Set<string>();
       for await (const child of node.entries()) {
         if (child.name.includes("/"))
           throw new ContentBundleError(
@@ -398,7 +399,16 @@ async function operation(
             "Unsafe directory name.",
             path,
           );
-        await index(join(path, child.name), depth + 1);
+        const childPath = join(path, child.name);
+        const lower = child.name.toLowerCase();
+        if (seenLower.has(lower))
+          throw new ContentBundleError(
+            "PATH_INVALID",
+            "Case-insensitive sibling path collision.",
+            childPath,
+          );
+        seenLower.add(lower);
+        await index(childPath, depth + 1);
       }
     } else {
       if (!path || files.has(path))

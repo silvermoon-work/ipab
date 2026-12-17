@@ -23,6 +23,7 @@ import {
   parseValue,
   stateLocation,
   storeConfiguration,
+  storeDataDirOverride,
   visibleConfig,
   type ConfigKey,
   type GlobalOptions,
@@ -419,6 +420,7 @@ export function parse(argv: readonly string[]): Parsed {
   const swarms: string[] = [];
   let jsonSeen = false;
   let stateDirSeen = false;
+  let storeDataDirSeen = false;
 
   const readOptionValue = (
     name: string,
@@ -443,6 +445,14 @@ export function parse(argv: readonly string[]): Parsed {
     flags.stateDir = readOptionValue("state-dir", inlineValue);
   };
 
+  const consumeStoreDataDir = (inlineValue: string | undefined): void => {
+    if (storeDataDirSeen) {
+      syntax("Duplicate option --store-data-dir.");
+    }
+    storeDataDirSeen = true;
+    flags.storeDataDir = readOptionValue("store-data-dir", inlineValue);
+  };
+
   const consumeCommandScopedOption = (
     token: string,
     spec: (typeof COMMAND_SPECS)[string],
@@ -452,6 +462,10 @@ export function parse(argv: readonly string[]): Parsed {
     const name = rawName.slice(2);
     if (name === "state-dir") {
       consumeStateDir(inlineValue);
+      return true;
+    }
+    if (name === "store-data-dir") {
+      consumeStoreDataDir(inlineValue);
       return true;
     }
     if (name === "json" && spec.acceptsJson) {
@@ -517,6 +531,11 @@ export function parse(argv: readonly string[]): Parsed {
       if (rawName === "--state-dir") {
         tokens.shift();
         consumeStateDir(inlineValue);
+        continue;
+      }
+      if (rawName === "--store-data-dir") {
+        tokens.shift();
+        consumeStoreDataDir(inlineValue);
         continue;
       }
     }
@@ -1090,6 +1109,10 @@ async function performCli(
     };
 
     const stateDir = stateLocation(parsed.flags, env).path;
+    const resolvedStoreDataDir = storeDataDirOverride(parsed.flags, env);
+    if (resolvedStoreDataDir !== undefined) {
+      env = { ...env, IPAB_STORE_DIR: resolvedStoreDataDir };
+    }
 
     // ---- Exempt command: doctor (never auto-starts Daemon) ----
     if (parsed.path === "doctor") {
@@ -1203,12 +1226,15 @@ async function performCli(
     }
 
     if (parsed.path === "daemon run") {
-      const [{ serveDaemon }, { swarmDaemon }, { syncDaemonSwarm }] =
-        await Promise.all([
-          import("./daemon.js"),
-          import("./swarm.js"),
-          import("./skills.js"),
-        ]);
+      const [
+        { createDaemonSignalShutdownHandler, serveDaemon },
+        { swarmDaemon },
+        { syncDaemonSwarm },
+      ] = await Promise.all([
+        import("./daemon.js"),
+        import("./swarm.js"),
+        import("./skills.js"),
+      ]);
       const bootState = new State(stateDir, env);
       let items;
       try {
@@ -1250,11 +1276,38 @@ async function performCli(
         },
       };
       const controller = new AbortController();
-      const interrupt = () => {
-        controller.abort();
+      let signalHandler:
+        ((signalName: "SIGINT" | "SIGTERM") => void) | undefined;
+      context.onShutdownController = (shutdownCtrl) => {
+        signalHandler = shutdownCtrl
+          ? createDaemonSignalShutdownHandler({
+              requestShutdown: shutdownCtrl.requestShutdown,
+              onAccepted: shutdownCtrl.stop,
+              onForce: () => {
+                controller.abort();
+              },
+              onDiagnostic: (text) => {
+                io.err(text);
+              },
+            })
+          : undefined;
       };
-      process.once("SIGINT", interrupt);
-      process.once("SIGTERM", interrupt);
+      const onSigInt = () => {
+        if (signalHandler) {
+          signalHandler("SIGINT");
+        } else {
+          controller.abort();
+        }
+      };
+      const onSigTerm = () => {
+        if (signalHandler) {
+          signalHandler("SIGTERM");
+        } else {
+          controller.abort();
+        }
+      };
+      process.on("SIGINT", onSigInt);
+      process.on("SIGTERM", onSigTerm);
       try {
         await swarmDaemon(context, controller.signal, (ctx, url, report) =>
           syncDaemonSwarm(ctx, url, undefined, report),
@@ -1262,8 +1315,8 @@ async function performCli(
       } catch (cause) {
         if (!controller.signal.aborted) throw cause;
       } finally {
-        process.removeListener("SIGINT", interrupt);
-        process.removeListener("SIGTERM", interrupt);
+        process.off("SIGINT", onSigInt);
+        process.off("SIGTERM", onSigTerm);
       }
       return 0;
     }
@@ -2871,6 +2924,8 @@ async function performCli(
           size: number | null;
           isBundle?: boolean;
           entryCount?: number;
+          entryFile?: string;
+          title?: string;
           swarm?: string;
           alias?: string;
           rootCid?: string;
@@ -2887,6 +2942,8 @@ async function performCli(
           statRecord.isBundle !== undefined
             ? [`Bundle: ${statRecord.isBundle ? "yes" : "no"}`]
             : []),
+          ...(statRecord.title ? [`Title: ${statRecord.title}`] : []),
+          ...(statRecord.entryFile ? [`Entry: ${statRecord.entryFile}`] : []),
           ...(statRecord.kind === "directory" &&
           statRecord.entryCount !== undefined
             ? [`Entries: ${statRecord.entryCount}`]
@@ -2917,6 +2974,7 @@ async function performCli(
           allowRoot: true,
           allowTrailingSlash: false,
         });
+        const entry = Boolean(parsed.options.entry);
         const raw = Boolean(parsed.options.raw);
         const offset =
           typeof parsed.options.offset === "string"
@@ -2968,6 +3026,7 @@ async function performCli(
           ...requestParams,
           ...(offset !== undefined ? { offset } : {}),
           ...(bytes !== undefined ? { limit: bytes } : {}),
+          ...(entry ? { entry: true } : {}),
           raw,
           ...(explicitRefresh !== undefined
             ? { refresh: explicitRefresh }

@@ -6,13 +6,16 @@ Official project template for Layer 1 local Web Apps built with
 ## Render
 
 ```sh
-ipab template render web-app my-web-app \
-  --param webAppDependency=<version>
+ipab template render web-app my-web-app
 ```
 
 Optional parameters:
 
 - `description`: Package and bundle description (default `""`).
+- `webAppDependency`: `@ipab/web-app-sdk` dependency version (default defined in
+  `template.yaml`, synced with `apps/cli/template-sdk-versions.json`).
+- `cliDependency`: `@ipab/cli` devDependency version (default defined in
+  `template.yaml`).
 
 ## Build
 

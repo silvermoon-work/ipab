@@ -9,3 +9,6 @@ parameters:
   description:
     type: string
     default: ""
+  cliDependency:
+    type: string
+    default: "0.1.0"

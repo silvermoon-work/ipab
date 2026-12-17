@@ -13,7 +13,7 @@ await buildNode({
   outfile: join(output, "app.cjs"),
   platform: "node",
   format: "cjs",
-  target: "node22.15",
+  target: "node22.20",
   bundle: true,
 });
 await buildWeb({

@@ -28,19 +28,25 @@ CLI 采用四层 OS 心智模型，共 16 个顶层入口，所有命令组均�
 
 ## 顶层选项与命令级选项规则
 
-顶层全局选项仅包括 `-h/--help`、`--version`、`--state-dir PATH`（`--state-dir`
-也支持放在子命令之后，`exec` 须放在 `APP` 之前）。`--swarm URL_OR_ALIAS` 与
+顶层全局选项包括 `-h/--help`、`--version`、`--state-dir PATH` 与
+`--store-data-dir PATH`（`--state-dir` 与 `--store-data-dir`
+也支持放在子命令之后，`exec` 须放在 `APP` 之前；亦可通过 `IPAB_STATE_DIR` /
+`IPAB_STORE_DIR` 环境变量隔离状态与 Content Store）。`--swarm URL_OR_ALIAS` 与
 `--json` 为命令级选项，放在子命令之后（例如 `ipab fs ls --swarm work --json`）。
 如需配置只读上游 Gateway，使用 `ipab config set store.gateway <URL>` 或环境变量
 `IPAB_STORE_GATEWAY`。
 
 - **命令级选项位置**：`--swarm` 与 `--json`
   必须放在子命令之后，不再作为顶层选项放在 `ipab` 紧后。
-- **`--state-dir`
-  路径要求**：必须使用当前用户独占的普通目录（不能包含符号链接；Windows 下不要手动预先
-  `mkdir`
-  新目录以免继承父目录宽泛 ACL，直接交给 IPAB 首次运行时自动创建）。若 Daemon 启动失败，优先查看
-  `<state-dir>/swarm-daemon/daemon.log`。
+- **`--state-dir` 与 `--store-data-dir` 路径要求**：`--state-dir`
+  必须使用当前用户独占的普通目录（不能包含符号链接；Windows 下不要手动预先
+  `mkdir` 新目录以免继承父目录宽泛 ACL，直接交给 IPAB
+  首次运行时自动创建）。如需隔离本机共享 Content Store（默认
+  `~/.silvermoon.work/content`），请使用 `--store-data-dir PATH`
+  或 `IPAB_STORE_DIR`（无需依赖未公开的 `TASK_CONTENT_CONFIG`）。Daemon
+  首次自启诊断始终输出到 `stderr`（不污染 `--json` `stdout`）；若 Daemon
+  启动失败，错误信息会自动附带 `<state-dir>/swarm-daemon/daemon.log`
+  末尾诊断行。
 - **`exec` 例外**：`ipab exec` 在遇到第一个位置参数 `APP`
   后立即停止解析 IPAB 选项，并将后续所有参数（包括
   `--json`、`--swarm`、`--help`）原样透传给 App；IPAB 自身选项（如
@@ -162,6 +168,8 @@ ipab fs get CONTENT_CID --swarm work
 ipab bundle import content.car
 ipab fs ls ipab://local/runs
 ipab fs stat ipab://local/runs/<YYYY-MM-DD>/<runId>/output
+ipab fs cat ipab://work/notes/hello
+ipab fs cat ipab://work/notes/hello --entry
 ipab fs cat runs/<YYYY-MM-DD>/<runId>/output/result.txt --offset 0 --bytes 4096
 ipab fs cat ipfs://<CID>/result.txt
 ipab fs cat ipfs://<CID> --raw > output.bin
@@ -169,18 +177,17 @@ ipab fs cat ipfs://<CID> --raw > output.bin
 
 `fs ls` / `fs stat` / `fs cat` 支持 Swarm 路径、`ipab://<swarm>/<path>` URI 以及
 不可变内容直读 `ipfs://<CID>[/<subpath>]`（直接按 CID 读取时须带 `ipfs://`
-前缀）。**注意：`fs ls` / `fs stat` / `fs cat`
-直接读取原始 UnixFS 树，不会自动解包经 `fs publish` 包装的 Artifact。**若要直接
-`fs cat` 读取已发布 Artifact 内部的文件（如 `note.md`），先从
-`fs publish --json`（`contentCid`）、`fs get --json`（`cid`）或
-`bundle inspect --json` 获取内容 CID，再执行
-`ipab fs cat ipfs://<CONTENT_CID>/note.md`（或用 `fs get` 自动解包导出到本地）。
-`fs cat` 将文件内容或原始 IPLD 块字节流式输出到 stdout：支持 `--offset N`、
-`--bytes N`（1..67108864）、`--raw`（允许在 TTY 输出二进制内容及读取 `dag-cbor`
-等非
-UnixFS 原始块）与 `--refresh` / `--no-refresh`；不支持 `--json`（退出码
-`2`），且向终端
-（TTY）输出二进制内容时默认拒绝（需重定向、管道或显式 `--raw`）。
+前缀）。对于经 `fs publish` 发布的 Artifact 或直接绑定的 Content Bundle，
+`ipab fs cat <bundle-path>`（或显式 `--entry`）会**自动解包并流式输出
+`manifest.entry` 正文到 stdout**，免去临时目录落盘；传入 `--raw`（且不带
+`--entry`）时保留原始目录/块视图语义。`fs stat --json` 与 `fs get --json`
+对 Bundle 目标均附带 `entryFile` 与 `title` 字段，便于直接定位入口文件与标题。
+`fs cat` 将文件内容或原始 IPLD 块字节流式输出到 stdout：支持 `--entry`、
+`--offset N`、`--bytes N`（1..67108864）、`--raw`（保留原始视图，允许在 TTY
+输出二进制内容及读取 `dag-cbor` 等非 UnixFS 原始块；与 `--entry`
+联用时允许向 TTY 输出二进制入口文件）与 `--refresh` / `--no-refresh`；不支持
+`--json`（退出码 `2`），且向终端（TTY）输出二进制内容时默认拒绝（需重定向、
+管道或显式 `--raw`）。
 
 `fs get` 通用导出本地副本，支持普通 UnixFS 文件/目录（如 `runs/.../output`）、
 Bundle/Artifact（默认验证并解包，`--raw` 导出原始 Artifact 节点）、`ipfs://`

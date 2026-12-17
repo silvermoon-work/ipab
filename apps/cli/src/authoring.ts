@@ -52,6 +52,7 @@ import { filesystemTree } from "@ipab/bundle-builder/node";
 import type { IpfsStore, StagedBlock } from "@ipab/ipfs-store";
 import { HostError, message } from "./errors.js";
 import type { Ownership } from "./history.js";
+import { CaseCollisionTracker, relativePath } from "./space-path.js";
 import { builtinAppSchema, schemaAlias } from "./app-definition.js";
 import {
   builtinTemplateSchema,
@@ -745,6 +746,11 @@ export async function scaffoldFiles(
   files: ReadonlyMap<string, string | Uint8Array | AsyncIterable<Uint8Array>>,
   options: AuthoringOptions = {},
 ): Promise<string> {
+  const seenPaths = new CaseCollisionTracker("scaffold path");
+  for (const path of files.keys()) {
+    const validated = relativePath(path);
+    seenPaths.add(validated, "file");
+  }
   const root = resolve(directory);
   const stat = await existing(root);
   if (

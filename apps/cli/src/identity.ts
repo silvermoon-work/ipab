@@ -70,6 +70,113 @@ async function regularPath(path: string, directory: boolean): Promise<void> {
     );
 }
 
+interface CachedVerifiedPath {
+  fingerprint: string;
+  checked: Promise<void>;
+}
+
+const verifiedPermissionPaths = new Map<string, CachedVerifiedPath>();
+
+function permissionCacheKey(path: string): string {
+  const resolved = resolve(path);
+  return process.platform === "win32" ? resolved.toLowerCase() : resolved;
+}
+
+function permissionFingerprint(stat: {
+  dev: number;
+  ino: number;
+  mode: number;
+  uid: number;
+  ctimeMs: number;
+  mtimeMs: number;
+}): string {
+  return `${stat.dev}:${stat.ino}:${stat.mode}:${stat.uid}:${stat.ctimeMs}:${stat.mtimeMs}`;
+}
+
+export function clearVerifiedPathPermissionsCache(): void {
+  verifiedPermissionPaths.clear();
+}
+
+async function recordVerifiedPathPermissions(path: string): Promise<void> {
+  try {
+    const stat = await lstat(path);
+    if (stat.isSymbolicLink() || (!stat.isFile() && !stat.isDirectory())) {
+      return;
+    }
+    verifiedPermissionPaths.set(permissionCacheKey(path), {
+      fingerprint: permissionFingerprint(stat),
+      checked: Promise.resolve(),
+    });
+  } catch {
+    // Ignore transient stat failures; next verification will inspect freshly.
+  }
+}
+
+export async function verifyAccountOnlyPaths(
+  paths: readonly string[],
+  options: { force?: boolean } = {},
+): Promise<void> {
+  if (paths.length === 0) return;
+  const inspected: { path: string; key: string; fingerprint: string }[] = [];
+  for (const path of paths) {
+    const stat = await lstat(path);
+    if (stat.isSymbolicLink() || (!stat.isFile() && !stat.isDirectory())) {
+      throw new HostError(
+        "Credential path is not a regular account-owned file/directory.",
+      );
+    }
+    inspected.push({
+      path,
+      key: permissionCacheKey(path),
+      fingerprint: permissionFingerprint(stat),
+    });
+  }
+  if (options.force) {
+    await requireAccountOnlyMany(inspected.map((item) => item.path));
+    for (const item of inspected) {
+      verifiedPermissionPaths.set(item.key, {
+        fingerprint: item.fingerprint,
+        checked: Promise.resolve(),
+      });
+    }
+    return;
+  }
+
+  const pendingChecks: Promise<void>[] = [];
+  const uncached: { path: string; key: string; fingerprint: string }[] = [];
+  for (const item of inspected) {
+    const saved = verifiedPermissionPaths.get(item.key);
+    if (saved && saved.fingerprint === item.fingerprint) {
+      pendingChecks.push(saved.checked);
+    } else {
+      uncached.push(item);
+    }
+  }
+  if (uncached.length > 0) {
+    const batchPromise = requireAccountOnlyMany(
+      uncached.map((item) => item.path),
+    );
+    const entries = uncached.map((item) => {
+      const entry: CachedVerifiedPath = {
+        fingerprint: item.fingerprint,
+        checked: batchPromise,
+      };
+      verifiedPermissionPaths.set(item.key, entry);
+      return { key: item.key, entry };
+    });
+    const guarded = batchPromise.catch((cause: unknown) => {
+      for (const { key, entry } of entries) {
+        if (verifiedPermissionPaths.get(key) === entry) {
+          verifiedPermissionPaths.delete(key);
+        }
+      }
+      throw cause;
+    });
+    pendingChecks.push(guarded);
+  }
+  await Promise.all(pendingChecks);
+}
+
 export async function secureNew(
   path: string,
   directory = false,
@@ -79,10 +186,12 @@ export async function secureNew(
   if (options.inherit && process.platform === "win32") {
     await inheritingParent(dirname(resolve(path)));
     if (directory) await recordVerifiedPrivateDirectory(path);
+    await recordVerifiedPathPermissions(path);
     return;
   }
   await protectAccountOnly(path);
   if (directory) await recordVerifiedPrivateDirectory(path);
+  await recordVerifiedPathPermissions(path);
 }
 
 async function inheritingParent(path: string): Promise<void> {
@@ -106,6 +215,7 @@ async function inheritingParent(path: string): Promise<void> {
 
 export async function readIdentityFile(path: string): Promise<Identity> {
   await protectedPath(path);
+  await verifyAccountOnlyPaths([path]);
   return decodeIdentityFile(path);
 }
 async function decodeIdentityFile(path: string): Promise<Identity> {
@@ -146,11 +256,14 @@ async function decodeIdentityFile(path: string): Promise<Identity> {
 export async function accountIdentity(
   env: NodeJS.ProcessEnv,
   initialize = false,
-  verifyPermissions = false,
+  verifyPermissions?: boolean,
 ): Promise<Identity> {
   const home = resolve(env.HOME ?? env.USERPROFILE ?? homedir());
   const parent = join(home, ".ipab");
   const directory = join(parent, "identity");
+  const shouldVerify = verifyPermissions !== false;
+  const forceVerify = verifyPermissions === true;
+  let createdNow = false;
   try {
     await lstat(directory);
   } catch (cause) {
@@ -161,7 +274,11 @@ export async function accountIdentity(
       );
     const created = await mkdir(parent, { recursive: true, mode: 0o700 });
     if (created) await secureNew(parent, true);
-    else await protectedPath(parent, true);
+    else {
+      await protectedPath(parent, true);
+      if (shouldVerify)
+        await verifyAccountOnlyPaths([parent], { force: forceVerify });
+    }
     if ((await lstat(parent)).isSymbolicLink())
       throw new HostError("Identity parent must not be a symbolic link.");
     await mkdir(directory, { mode: 0o700 });
@@ -181,12 +298,24 @@ export async function accountIdentity(
       await handle.close();
     }
     await secureNew(file, false, { inherit: true });
+    // Creating child entries updates parent directory timestamps; refresh cached fingerprints.
+    await recordVerifiedPathPermissions(parent);
+    await recordVerifiedPathPermissions(directory);
+    createdNow = true;
   }
   const file = join(directory, "key.json");
   await regularPath(parent, true);
   await regularPath(directory, true);
   await regularPath(file, false);
-  if (verifyPermissions)
-    await requireAccountOnlyMany([parent, directory, file]);
-  return decodeIdentityFile(file);
+  if (shouldVerify) {
+    await verifyAccountOnlyPaths([parent, directory, file], {
+      force: forceVerify,
+    });
+  }
+  const identity = await decodeIdentityFile(file);
+  if (createdNow) {
+    // Capture settled post-read metadata (e.g. NTFS initial ctimeMs flush) for freshly created keys.
+    await recordVerifiedPathPermissions(file);
+  }
+  return identity;
 }

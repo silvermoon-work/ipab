@@ -34,7 +34,7 @@ import {
 import { LOCAL_SWARM_URL } from "../src/config.js";
 import { openBundle } from "@ipab/bundle";
 import { State, createAssociation } from "../src/state.js";
-import { setUnixfsPath } from "../src/unixfs-tree.js";
+import { applyUnixfsMutations } from "../src/unixfs-tree.js";
 import { app, content, fixture, importFiles } from "./helpers.js";
 
 describe("onboarding protocol and content", { tags: ["unit"] }, () => {
@@ -247,11 +247,10 @@ describe("onboarding protocol and content", { tags: ["unit"] }, () => {
           skillPath: "ipab/skills",
           templatePath: "ipab/templates",
         });
-        const { newRootCid } = await setUnixfsPath(
+        const { newRootCid } = await applyUnixfsMutations(
           store,
           CID.parse(emptyRoot),
-          "apps/current",
-          CID.parse(artifact),
+          [{ op: "set", path: "apps/current", targetCid: CID.parse(artifact) }],
         );
         expect(
           await frozenPublicationClosure(store, newRootCid.toString()),

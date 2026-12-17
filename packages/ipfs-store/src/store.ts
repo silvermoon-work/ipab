@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { CID } from "multiformats/cid";
 import { unixfs } from "@helia/unixfs";
 import type {
@@ -8,13 +9,11 @@ import type {
 import type { ExportContentOptions, UnixFSEntry } from "ipfs-unixfs-exporter";
 import {
   createIpfsGatewayClient,
-  contentStore,
-  openContent,
-  prepareContent,
   withGatewayHints,
   type GatewayClient,
   type IpfsClient,
-} from "./index.js";
+} from "./gateway.js";
+import { contentStore, openContent, prepareContent } from "./content.js";
 import {
   ContentBlocks,
   contentLinks,
@@ -51,6 +50,9 @@ export interface IpfsReadOptions {
   signal?: AbortSignal;
   hints?: readonly string[];
   allowGateway?: (url: URL) => boolean;
+}
+export interface PutContentOptions extends IpfsReadOptions {
+  stageSession?: string;
 }
 export interface StagedBlock {
   cid: CID;
@@ -858,6 +860,7 @@ export class IpfsStore implements IpfsClient, IpfsAccess {
           reclaimedBytes += await backend.removeBlock(key, signal);
           removedBlocks++;
         }
+        await backend.cleanupTempFiles(signal);
         return { removedBlocks, reclaimedBytes };
       },
       signal,
@@ -1025,7 +1028,7 @@ export class IpfsStore implements IpfsClient, IpfsAccess {
   }
   async putContent(
     content: ReadableStream<Uint8Array>,
-    options: IpfsReadOptions = {},
+    options: PutContentOptions = {},
   ): Promise<CID> {
     const signal = this.signal(options);
     signal.throwIfAborted();
@@ -1036,8 +1039,14 @@ export class IpfsStore implements IpfsClient, IpfsAccess {
       );
     const reader = content.getReader();
     let imported = 0;
+    const manageStage = this.supportsRetention && !options.stageSession;
+    const stageSession = this.supportsRetention
+      ? (options.stageSession ?? `put-content:${randomUUID()}`)
+      : undefined;
+    const stageState = { staged: false };
     const getBlock = this.block.get;
     const putBlock = this.put.bind(this);
+    const stageBlock = this.stageBlock.bind(this);
     const limits = this.limits;
     const blockstore = {
       get: async function* (cid: CID) {
@@ -1055,7 +1064,12 @@ export class IpfsStore implements IpfsClient, IpfsAccess {
             "capacity_exceeded",
             "IPFS block byte capacity exceeded.",
           );
-        await putBlock(cid, bytes, options);
+        if (stageSession !== undefined) {
+          stageState.staged = true;
+          await stageBlock(stageSession, cid, bytes, options);
+        } else {
+          await putBlock(cid, bytes, options);
+        }
         return cid;
       },
       has: async (cid: CID) => {
@@ -1098,9 +1112,15 @@ export class IpfsStore implements IpfsClient, IpfsAccess {
       return cid;
     } finally {
       try {
-        await reader.cancel();
+        try {
+          await reader.cancel();
+        } finally {
+          reader.releaseLock();
+        }
       } finally {
-        reader.releaseLock();
+        if (manageStage && stageState.staged && stageSession) {
+          await this.discardImport(stageSession).catch(() => {});
+        }
       }
     }
   }

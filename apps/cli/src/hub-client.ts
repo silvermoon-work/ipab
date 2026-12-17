@@ -41,7 +41,10 @@ import {
   type HubProfilesMap,
   type HubSnapshot,
 } from "@ipab/hub-protocol";
-import { extractBundleReferencedCids } from "@ipab/hub-protocol/unixfs";
+import {
+  DEFAULT_PROTECTED_ROOT_FILES,
+  extractBundleReferencedCids,
+} from "@ipab/hub-protocol/unixfs";
 import {
   getDefaultHubSwarmAlias,
   getHubSwarm,
@@ -75,13 +78,102 @@ export {
   type HubSwarmEntry,
 };
 
-const ROOT_METADATA_FILES = new Set([
-  ".bundle.yaml",
-  ".bundle-type.yaml",
-  "entry.json",
-  "index.json",
-  "data.json",
+const ROOT_METADATA_FILES = DEFAULT_PROTECTED_ROOT_FILES;
+
+export const DEFAULT_HUB_REQUEST_TIMEOUT_MS = 30_000;
+export const DEFAULT_HUB_MAX_RETRIES = 3;
+export const DEFAULT_HUB_RETRY_BASE_DELAY_MS = 250;
+export const DEFAULT_HUB_RETRY_MAX_DELAY_MS = 5_000;
+
+const RETRYABLE_HTTP_STATUSES = new Set([429, 502, 503, 504]);
+const RETRYABLE_NETWORK_ERROR_CODES = new Set([
+  "ECONNRESET",
+  "ETIMEDOUT",
+  "EPIPE",
+  "EAI_AGAIN",
+  "UND_ERR_SOCKET",
+  "UND_ERR_CONNECT_TIMEOUT",
+  "UND_ERR_HEADERS_TIMEOUT",
+  "UND_ERR_BODY_TIMEOUT",
+  "ERR_SOCKET_CLOSED",
 ]);
+
+function isRetryableNetworkError(
+  cause: unknown,
+  timeoutSignal?: AbortSignal,
+): boolean {
+  if (timeoutSignal?.aborted) return true;
+  const seen = new Set<unknown>();
+  let current: unknown = cause;
+  while (current && typeof current === "object" && !seen.has(current)) {
+    seen.add(current);
+    const code = (current as { code?: unknown }).code;
+    if (typeof code === "string" && RETRYABLE_NETWORK_ERROR_CODES.has(code)) {
+      return true;
+    }
+    if (current instanceof Error) {
+      if (current.name === "TimeoutError") return true;
+      for (const retryCode of RETRYABLE_NETWORK_ERROR_CODES) {
+        if (current.message.includes(retryCode)) return true;
+      }
+    }
+    current = (current as { cause?: unknown }).cause;
+  }
+  return false;
+}
+
+function abortReasonToError(reason: unknown): Error {
+  if (reason instanceof Error) return reason;
+  return new Error(typeof reason === "string" ? reason : "Aborted");
+}
+
+async function sleepWithSignal(
+  ms: number,
+  signal?: AbortSignal,
+): Promise<void> {
+  if (ms <= 0) {
+    signal?.throwIfAborted();
+    return;
+  }
+  signal?.throwIfAborted();
+  await new Promise<void>((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(abortReasonToError(signal!.reason));
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    if (signal) {
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
+  });
+}
+
+async function raceWithAbort<T>(
+  promise: Promise<T>,
+  signal?: AbortSignal,
+): Promise<T> {
+  if (!signal) return promise;
+  signal.throwIfAborted();
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => {
+      reject(abortReasonToError(signal.reason));
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(value);
+      },
+      (error: unknown) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(error instanceof Error ? error : new Error(String(error)));
+      },
+    );
+  });
+}
 
 export interface HubClientObservation {
   readonly operation: string;
@@ -111,6 +203,13 @@ export interface HubClientOptions {
   now?: () => number;
   maxInfoClockSkewMs?: number;
   fetchImpl?: typeof fetch;
+  requestTimeoutMs?: number;
+  maxRetries?: number;
+  retryBaseDelayMs?: number;
+  retryMaxDelayMs?: number;
+  random?: () => number;
+  sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
+  onBlocksCached?: (cids: readonly string[]) => void;
   onVerifiedHead?: (state: {
     swarmId: string;
     authorityEpoch: number;
@@ -223,7 +322,49 @@ function tryParseCidV1(input: string): string | undefined {
 export function createHubBlockClient(
   client: HubClient,
   cacheDir?: string,
+  options?: {
+    readonly cacheStore?: IpfsStore;
+    readonly onBlocksCached?: (cids: readonly string[]) => void;
+  },
 ): HubBlockClient {
+  const inFlight = new Map<string, Promise<Uint8Array | undefined>>();
+
+  const persistBlocks = async (
+    received: ReadonlyMap<string, Uint8Array>,
+  ): Promise<void> => {
+    if (!cacheDir || received.size === 0) return;
+    const ownsStore = !options?.cacheStore;
+    const cacheStore =
+      options?.cacheStore ?? new IpfsStore({ dataDir: cacheDir });
+    try {
+      const entries = [...received.entries()];
+      let index = 0;
+      const workerCount = Math.min(16, entries.length);
+      const failures: unknown[] = [];
+      await Promise.all(
+        Array.from({ length: workerCount }, async () => {
+          while (failures.length === 0) {
+            const current = index++;
+            if (current >= entries.length) return;
+            const [cidV1, bytes] = entries[current]!;
+            try {
+              await cacheStore.put(CID.parse(cidV1), bytes);
+            } catch (error) {
+              failures.push(error);
+              return;
+            }
+          }
+        }),
+      );
+      if (failures.length > 0) throw failures[0];
+      options?.onBlocksCached?.([...received.keys()]);
+    } finally {
+      if (ownsStore) {
+        await cacheStore.close();
+      }
+    }
+  };
+
   const fetchMissingViaCar = async (
     cids: readonly string[],
     signal?: AbortSignal,
@@ -259,15 +400,73 @@ export function createHubBlockClient(
     return fetched;
   };
 
+  const startSingleflightBatch = (
+    keys: readonly string[],
+    persist: boolean,
+  ): Map<string, Promise<Uint8Array | undefined>> => {
+    const deferreds = new Map<
+      string,
+      {
+        resolve: (value: Uint8Array | undefined) => void;
+        reject: (reason?: unknown) => void;
+      }
+    >();
+    const promises = new Map<string, Promise<Uint8Array | undefined>>();
+    for (const key of keys) {
+      let resolve!: (value: Uint8Array | undefined) => void;
+      let reject!: (reason?: unknown) => void;
+      const promise = new Promise<Uint8Array | undefined>((res, rej) => {
+        resolve = res;
+        reject = rej;
+      });
+      // Prevent unhandled rejection when no caller attaches immediately.
+      void promise.catch(() => {});
+      deferreds.set(key, { resolve, reject });
+      promises.set(key, promise);
+      inFlight.set(key, promise);
+    }
+
+    void (async () => {
+      try {
+        const received = await fetchMissingViaCar(keys);
+        if (persist && received.size > 0) {
+          await persistBlocks(received);
+        }
+        for (const key of keys) {
+          deferreds.get(key)!.resolve(received.get(key));
+        }
+      } catch (error) {
+        for (const key of keys) {
+          deferreds.get(key)!.reject(error);
+        }
+      } finally {
+        for (const key of keys) {
+          if (inFlight.get(key) === promises.get(key)) {
+            inFlight.delete(key);
+          }
+        }
+      }
+    })();
+
+    return promises;
+  };
+
   return {
     block: {
       async get(
         cidStr: string,
-        options?: { signal?: AbortSignal },
+        getOptions?: { signal?: AbortSignal },
       ): Promise<Uint8Array> {
         const key = CID.parse(cidStr).toV1().toString();
-        const blocks = await fetchMissingViaCar([key], options?.signal);
-        const bytes = blocks.get(key);
+        getOptions?.signal?.throwIfAborted();
+        let pending = inFlight.get(key);
+        if (!pending) {
+          // Single-block gets invoked through SharedContent will persist via SharedContent.
+          // Notify cache accounting when bytes arrive.
+          const batch = startSingleflightBatch([key], false);
+          pending = batch.get(key)!;
+        }
+        const bytes = await raceWithAbort(pending, getOptions?.signal);
         if (!bytes) {
           throw new HubError(
             404,
@@ -275,13 +474,15 @@ export function createHubBlockClient(
             `Block ${key} not found on Hub.`,
           );
         }
+        options?.onBlocksCached?.([key]);
         return bytes;
       },
     },
     async prefetchBlocks(
       rawCids: readonly (string | CID)[],
-      options?: { signal?: AbortSignal },
+      prefetchOptions?: { signal?: AbortSignal },
     ): Promise<{ fetched: number; cached: number; missing: string[] }> {
+      prefetchOptions?.signal?.throwIfAborted();
       const unique = [
         ...new Set(
           rawCids.map((item) =>
@@ -292,47 +493,65 @@ export function createHubBlockClient(
         ),
       ];
       const toFetch: string[] = [];
+      const awaitingInFlight: Array<{
+        readonly key: string;
+        readonly promise: Promise<Uint8Array | undefined>;
+      }> = [];
       let cached = 0;
+      const cachedKeys: string[] = [];
       for (const cidV1 of unique) {
         if (cacheDir && (await hasCachedBlock(cacheDir, cidV1))) {
           cached += 1;
+          cachedKeys.push(cidV1);
         } else {
-          toFetch.push(cidV1);
+          const existing = inFlight.get(cidV1);
+          if (existing) {
+            awaitingInFlight.push({ key: cidV1, promise: existing });
+          } else {
+            toFetch.push(cidV1);
+          }
         }
       }
-      if (toFetch.length === 0) {
+      if (cachedKeys.length > 0) {
+        options?.onBlocksCached?.(cachedKeys);
+      }
+      if (toFetch.length === 0 && awaitingInFlight.length === 0) {
         return { fetched: 0, cached, missing: [] };
       }
-      const received = await fetchMissingViaCar(toFetch, options?.signal);
-      if (cacheDir && received.size > 0) {
-        const cacheStore = new IpfsStore({ dataDir: cacheDir });
-        try {
-          const entries = [...received.entries()];
-          let index = 0;
-          const workerCount = Math.min(16, entries.length);
-          const failures: unknown[] = [];
-          await Promise.all(
-            Array.from({ length: workerCount }, async () => {
-              while (failures.length === 0) {
-                const current = index++;
-                if (current >= entries.length) return;
-                const [cidV1, bytes] = entries[current]!;
-                try {
-                  await cacheStore.put(CID.parse(cidV1), bytes, options);
-                } catch (error) {
-                  failures.push(error);
-                  return;
-                }
-              }
-            }),
-          );
-          if (failures.length > 0) throw failures[0];
-        } finally {
-          await cacheStore.close();
+
+      const newlyStarted =
+        toFetch.length > 0
+          ? startSingleflightBatch(toFetch, Boolean(cacheDir))
+          : new Map<string, Promise<Uint8Array | undefined>>();
+
+      const allWaiters = [
+        ...awaitingInFlight,
+        ...[...newlyStarted.entries()].map(([key, promise]) => ({
+          key,
+          promise,
+        })),
+      ];
+
+      const settled = await raceWithAbort(
+        Promise.all(
+          allWaiters.map(async ({ key, promise }) => ({
+            key,
+            bytes: await promise,
+          })),
+        ),
+        prefetchOptions?.signal,
+      );
+
+      let fetchedCount = 0;
+      const missing: string[] = [];
+      for (const entry of settled) {
+        if (entry.bytes) {
+          fetchedCount += 1;
+        } else {
+          missing.push(entry.key);
         }
       }
-      const missing = toFetch.filter((cidV1) => !received.has(cidV1));
-      return { fetched: received.size, cached, missing };
+      return { fetched: fetchedCount, cached, missing };
     },
   };
 }
@@ -344,51 +563,179 @@ export function createHubStore(
   return IpfsStore.fromClient(blockClient, {}, cacheDir);
 }
 
-async function collectReachableBlocks(
+function collectDagCborLinks(val: unknown, out: string[]): void {
+  const linked = CID.asCID(val);
+  if (linked) {
+    out.push(linked.toV1().toString());
+    return;
+  }
+  if (Array.isArray(val)) {
+    for (const item of val) collectDagCborLinks(item, out);
+  } else if (val && typeof val === "object" && !(val instanceof Uint8Array)) {
+    for (const item of Object.values(val)) collectDagCborLinks(item, out);
+  }
+}
+
+export async function prefetchDagBlocks(
+  store: IpfsStore,
+  blockClient: Pick<HubBlockClient, "prefetchBlocks">,
+  rootCids: readonly (string | CID)[],
+  options?: {
+    readonly includeBundleRefs?: boolean;
+    readonly includeDagCbor?: boolean;
+    readonly maxDepth?: number;
+    readonly maxBlocks?: number;
+    readonly signal?: AbortSignal;
+  },
+): Promise<{ readonly visited: number; readonly fetched: number }> {
+  const signal = options?.signal;
+  const maxDepth = options?.maxDepth ?? 64;
+  const maxBlocks = options?.maxBlocks ?? 65_536;
+  const includeBundleRefs = Boolean(options?.includeBundleRefs);
+  const includeDagCbor = Boolean(options?.includeDagCbor);
+
+  const visited = new Set<string>();
+  let frontier: string[] = [];
+  for (const item of rootCids) {
+    const key =
+      typeof item === "string"
+        ? CID.parse(item).toV1().toString()
+        : item.toV1().toString();
+    if (!visited.has(key)) {
+      visited.add(key);
+      frontier.push(key);
+    }
+  }
+
+  let totalFetched = 0;
+  let depth = 0;
+  while (frontier.length > 0 && depth <= maxDepth) {
+    signal?.throwIfAborted();
+    const res = await blockClient.prefetchBlocks(
+      frontier,
+      signal ? { signal } : undefined,
+    );
+    totalFetched += res.fetched;
+    if (depth >= maxDepth) break;
+
+    const nextFrontierSet = new Set<string>();
+    const currentLevel = frontier;
+    let index = 0;
+    const workerCount = Math.min(16, currentLevel.length);
+    await Promise.all(
+      Array.from({ length: workerCount }, async () => {
+        for (;;) {
+          signal?.throwIfAborted();
+          const current = index++;
+          if (current >= currentLevel.length) return;
+          const key = currentLevel[current]!;
+          const cid = CID.parse(key).toV1();
+          if (
+            cid.code !== dagPb.code &&
+            !(includeDagCbor && cid.code === dagCbor.code)
+          ) {
+            continue;
+          }
+          let bytes: Uint8Array;
+          try {
+            bytes = await store.block.get(key, signal ? { signal } : undefined);
+          } catch {
+            signal?.throwIfAborted();
+            continue;
+          }
+          const childKeys: string[] = [];
+          if (cid.code === dagPb.code) {
+            try {
+              const node = dagPb.decode(bytes);
+              for (const link of node.Links) {
+                childKeys.push(link.Hash.toV1().toString());
+              }
+              if (includeBundleRefs) {
+                const refs = await extractBundleReferencedCids(
+                  store,
+                  cid,
+                  node,
+                  signal,
+                ).catch(() => [] as CID[]);
+                for (const refCid of refs) {
+                  childKeys.push(refCid.toV1().toString());
+                }
+              }
+            } catch {
+              // Ignore non-dag-pb malformed blocks during best-effort prefetch.
+            }
+          } else {
+            try {
+              collectDagCborLinks(dagCbor.decode(bytes), childKeys);
+            } catch {
+              // Ignore malformed dag-cbor blocks during best-effort prefetch.
+            }
+          }
+          for (const childKey of childKeys) {
+            if (!visited.has(childKey) && visited.size < maxBlocks) {
+              visited.add(childKey);
+              nextFrontierSet.add(childKey);
+            }
+          }
+        }
+      }),
+    );
+
+    frontier = [...nextFrontierSet];
+    depth += 1;
+  }
+
+  return { visited: visited.size, fetched: totalFetched };
+}
+
+async function collectReachableCids(
   store: IpfsStore,
   rootCid: CID,
-): Promise<HubBlock[]> {
+  maxBlockBytes: number,
+  signal?: AbortSignal,
+): Promise<string[]> {
   const visited = new Set<string>();
-  const collected: HubBlock[] = [];
+  const ordered: string[] = [];
   const visit = async (cidInput: CID): Promise<void> => {
+    signal?.throwIfAborted();
     const cid = cidInput.toV1();
     const key = cid.toString();
     if (visited.has(key)) return;
     visited.add(key);
-    const bytes = await store.block.get(key);
-    collected.push({ cid, bytes: Uint8Array.from(bytes) });
+    const bytes = await store.block.get(key, signal ? { signal } : undefined);
+    if (bytes.byteLength > maxBlockBytes) {
+      throw new HubError(
+        413,
+        "BLOCK_TOO_LARGE",
+        `Block ${key} exceeds maxBlockBytes (${maxBlockBytes}).`,
+      );
+    }
+    ordered.push(key);
     if (cid.code === dagPb.code) {
       const node = dagPb.decode(bytes);
-      for (const link of node.Links) {
-        await visit(link.Hash);
-      }
-      for (const refCid of await extractBundleReferencedCids(
+      const childLinks = node.Links.map((link) => link.Hash);
+      const refCids = await extractBundleReferencedCids(
         store,
         cid,
         node,
-      )) {
+        signal,
+      );
+      for (const child of childLinks) {
+        await visit(child);
+      }
+      for (const refCid of refCids) {
         await visit(refCid);
       }
     } else if (cid.code === dagCbor.code) {
-      const scan = async (val: unknown): Promise<void> => {
-        const linked = CID.asCID(val);
-        if (linked) {
-          await visit(linked);
-        } else if (Array.isArray(val)) {
-          for (const item of val) await scan(item);
-        } else if (
-          val &&
-          typeof val === "object" &&
-          !(val instanceof Uint8Array)
-        ) {
-          for (const item of Object.values(val)) await scan(item);
-        }
-      };
-      await scan(dagCbor.decode(bytes));
+      const cborLinks: string[] = [];
+      collectDagCborLinks(dagCbor.decode(bytes), cborLinks);
+      for (const childKey of cborLinks) {
+        await visit(CID.parse(childKey));
+      }
     }
   };
   await visit(rootCid);
-  return collected;
+  return ordered;
 }
 
 function classifyUnixfsBlock(
@@ -459,6 +806,14 @@ export class HubClient {
   private readonly now: () => number;
   private readonly maxInfoClockSkewMs: number;
   private readonly fetchImpl: typeof fetch;
+  private readonly requestTimeoutMs: number;
+  private readonly maxRetries: number;
+  private readonly retryBaseDelayMs: number;
+  private readonly retryMaxDelayMs: number;
+  private readonly random: () => number;
+  private readonly sleep: (ms: number, signal?: AbortSignal) => Promise<void>;
+  private readonly onBlocksCached:
+    ((cids: readonly string[]) => void) | undefined;
   private readonly onVerifiedHead:
     | ((state: {
         swarmId: string;
@@ -469,6 +824,8 @@ export class HubClient {
     | undefined;
   private readonly onObservation:
     ((observation: HubClientObservation) => void) | undefined;
+  private sharedBlockClient: HubBlockClient | undefined;
+  private sharedCacheStore: IpfsStore | undefined;
 
   constructor(options: HubClientOptions) {
     this.url = normalizeHubUrl(options.url);
@@ -483,6 +840,16 @@ export class HubClient {
     this.maxInfoClockSkewMs =
       options.maxInfoClockSkewMs ?? AUTH_TIMESTAMP_SKEW_MS;
     this.fetchImpl = options.fetchImpl ?? globalThis.fetch;
+    this.requestTimeoutMs =
+      options.requestTimeoutMs ?? DEFAULT_HUB_REQUEST_TIMEOUT_MS;
+    this.maxRetries = options.maxRetries ?? DEFAULT_HUB_MAX_RETRIES;
+    this.retryBaseDelayMs =
+      options.retryBaseDelayMs ?? DEFAULT_HUB_RETRY_BASE_DELAY_MS;
+    this.retryMaxDelayMs =
+      options.retryMaxDelayMs ?? DEFAULT_HUB_RETRY_MAX_DELAY_MS;
+    this.random = options.random ?? (() => Math.random());
+    this.sleep = options.sleep ?? sleepWithSignal;
+    this.onBlocksCached = options.onBlocksCached;
     this.onVerifiedHead = options.onVerifiedHead;
     this.onObservation = options.onObservation;
   }
@@ -555,13 +922,42 @@ export class HubClient {
   }
 
   createBlockClient(): HubBlockClient {
-    return createHubBlockClient(this, this.cacheDir);
+    this.sharedBlockClient ??= createHubBlockClient(this, this.cacheDir, {
+      ...(this.onBlocksCached ? { onBlocksCached: this.onBlocksCached } : {}),
+    });
+    return this.sharedBlockClient;
   }
 
   createHubStore(): { store: IpfsStore; blockClient: HubBlockClient } {
     const blockClient = this.createBlockClient();
-    const store = createHubStore(blockClient, this.cacheDir);
-    return { store, blockClient };
+    this.sharedCacheStore ??= createHubStore(blockClient, this.cacheDir);
+    return { store: this.sharedCacheStore.scope(), blockClient };
+  }
+
+  async close(): Promise<void> {
+    const store = this.sharedCacheStore;
+    this.sharedCacheStore = undefined;
+    this.sharedBlockClient = undefined;
+    if (store) {
+      await store.close();
+    }
+  }
+
+  private computeRetryDelayMs(
+    attempt: number,
+    retryAfterSeconds?: number,
+  ): number {
+    if (
+      retryAfterSeconds !== undefined &&
+      Number.isFinite(retryAfterSeconds) &&
+      retryAfterSeconds >= 0
+    ) {
+      return Math.min(retryAfterSeconds * 1000, this.retryMaxDelayMs);
+    }
+    const exp = this.retryBaseDelayMs * 2 ** attempt;
+    const capped = Math.min(exp, this.retryMaxDelayMs);
+    const jitter = 0.5 + 0.5 * this.random();
+    return Math.max(0, Math.round(capped * jitter));
   }
 
   private async signedFetch(
@@ -577,75 +973,114 @@ export class HubClient {
     const isBootstrap =
       (method === "GET" && endpointPath === "/v1/info") ||
       (method === "POST" && endpointPath === "/v1/membership/requests/create");
+    const isNetworkRetrySafe =
+      endpointPath !== "/v1/membership/requests/create";
     let scopeSwarmId = this.pinnedSwarmId ?? this.sessionSwarmId;
     if (!scopeSwarmId && !isBootstrap) {
       const info = await this.getInfo(signal);
       scopeSwarmId = info.swarmId;
     }
-    const authorization = await signHubHttpRequest({
-      method,
-      pathAndQuery,
-      ...(scopeSwarmId
-        ? { swarmId: scopeSwarmId }
-        : { owner: this.owner, host: parsed.host }),
-      bodyBytes,
-      identity: this.identity,
-    });
-    const headers: Record<string, string> = {
-      authorization,
-      ...(contentType ? { "content-type": contentType } : {}),
-    };
-    const init: RequestInit = {
-      method,
-      headers,
-      ...(method === "POST" ? { body: Buffer.from(bodyBytes) } : {}),
-      ...(signal ? { signal } : {}),
-    };
-    let response: Response;
-    try {
-      response = await this.fetchImpl(fullUrl, init);
-    } catch (cause) {
-      throw new HubError(
-        503,
-        "HUB_UNAVAILABLE",
-        `Hub unreachable at ${this.url}: ${cause instanceof Error ? cause.message : String(cause)}`,
-      );
-    }
-    if (!response.ok) {
-      let code = "HUB_UNAVAILABLE";
-      let msg = `Hub HTTP ${response.status} ${response.statusText}`;
-      let details: Record<string, unknown> | undefined;
-      try {
-        const parsedErr = (await response.json()) as
-          | {
-              error?: {
-                code?: string;
-                message?: string;
-                details?: Record<string, unknown>;
-              };
-            }
-          | null
-          | undefined;
-        if (parsedErr?.error?.code) code = parsedErr.error.code;
-        if (parsedErr?.error?.message) msg = parsedErr.error.message;
-        if (parsedErr?.error?.details) details = parsedErr.error.details;
-      } catch {
-        // Non-JSON error response; keep status summary.
-      }
-      const retryAfterRaw = response.headers.get("retry-after");
-      const retryAfterSeconds =
-        retryAfterRaw && /^\d+$/.test(retryAfterRaw)
-          ? Number(retryAfterRaw)
+
+    for (let attempt = 0; ; attempt++) {
+      signal?.throwIfAborted();
+      const authorization = await signHubHttpRequest({
+        method,
+        pathAndQuery,
+        ...(scopeSwarmId
+          ? { swarmId: scopeSwarmId }
+          : { owner: this.owner, host: parsed.host }),
+        bodyBytes,
+        identity: this.identity,
+      });
+      const headers: Record<string, string> = {
+        authorization,
+        ...(contentType ? { "content-type": contentType } : {}),
+      };
+      const timeoutSignal =
+        this.requestTimeoutMs > 0
+          ? AbortSignal.timeout(this.requestTimeoutMs)
           : undefined;
-      throw new HubError(
-        response.status,
-        code,
-        msg,
-        details,
-        retryAfterSeconds,
-      );
+      const attemptSignal =
+        signal && timeoutSignal
+          ? AbortSignal.any([signal, timeoutSignal])
+          : (signal ?? timeoutSignal);
+      const init: RequestInit = {
+        method,
+        headers,
+        ...(method === "POST" ? { body: Buffer.from(bodyBytes) } : {}),
+        ...(attemptSignal ? { signal: attemptSignal } : {}),
+      };
+      let response: Response;
+      try {
+        response = await this.fetchImpl(fullUrl, init);
+      } catch (cause) {
+        if (signal?.aborted) {
+          throw new HubError(
+            503,
+            "HUB_UNAVAILABLE",
+            `Hub request aborted at ${this.url}: ${cause instanceof Error ? cause.message : String(cause)}`,
+          );
+        }
+        const canRetryNetwork =
+          isNetworkRetrySafe &&
+          attempt < this.maxRetries &&
+          isRetryableNetworkError(cause, timeoutSignal);
+        if (canRetryNetwork) {
+          await this.sleep(this.computeRetryDelayMs(attempt), signal);
+          continue;
+        }
+        throw new HubError(
+          503,
+          "HUB_UNAVAILABLE",
+          `Hub unreachable at ${this.url}: ${cause instanceof Error ? cause.message : String(cause)}`,
+        );
+      }
+      if (!response.ok) {
+        let code = "HUB_UNAVAILABLE";
+        let msg = `Hub HTTP ${response.status} ${response.statusText}`;
+        let details: Record<string, unknown> | undefined;
+        try {
+          const parsedErr = (await response.json()) as
+            | {
+                error?: {
+                  code?: string;
+                  message?: string;
+                  details?: Record<string, unknown>;
+                };
+              }
+            | null
+            | undefined;
+          if (parsedErr?.error?.code) code = parsedErr.error.code;
+          if (parsedErr?.error?.message) msg = parsedErr.error.message;
+          if (parsedErr?.error?.details) details = parsedErr.error.details;
+        } catch {
+          // Non-JSON error response; keep status summary.
+        }
+        const retryAfterRaw = response.headers.get("retry-after");
+        const retryAfterSeconds =
+          retryAfterRaw && /^\d+$/.test(retryAfterRaw)
+            ? Number(retryAfterRaw)
+            : undefined;
+        if (
+          RETRYABLE_HTTP_STATUSES.has(response.status) &&
+          attempt < this.maxRetries
+        ) {
+          await this.sleep(
+            this.computeRetryDelayMs(attempt, retryAfterSeconds),
+            signal,
+          );
+          continue;
+        }
+        throw new HubError(
+          response.status,
+          code,
+          msg,
+          details,
+          retryAfterSeconds,
+        );
+      }
+      return response;
     }
-    return response;
   }
 
   private async requestJson<T>(
@@ -925,20 +1360,13 @@ export class HubClient {
   ): Promise<HubUploadDagResult> {
     const root =
       typeof rootCid === "string" ? CID.parse(rootCid).toV1() : rootCid.toV1();
-    const blocks = await collectReachableBlocks(store, root);
-    const byKey = new Map<string, HubBlock>();
-    for (const block of blocks) {
-      if (block.bytes.byteLength > this.limits.maxBlockBytes) {
-        throw new HubError(
-          413,
-          "BLOCK_TOO_LARGE",
-          `Block ${block.cid.toString()} exceeds maxBlockBytes (${this.limits.maxBlockBytes}).`,
-        );
-      }
-      byKey.set(block.cid.toV1().toString(), block);
-    }
+    const allKeys = await collectReachableCids(
+      store,
+      root,
+      this.limits.maxBlockBytes,
+      options?.signal,
+    );
 
-    const allKeys = [...byKey.keys()];
     const missingKeys: string[] = [];
     for (let i = 0; i < allKeys.length; i += this.limits.maxBatchCids) {
       const batch = allKeys.slice(i, i + this.limits.maxBatchCids);
@@ -966,7 +1394,20 @@ export class HubClient {
     };
 
     for (const key of missingKeys) {
-      const block = byKey.get(key)!;
+      options?.signal?.throwIfAborted();
+      const cid = CID.parse(key).toV1();
+      const bytes = await store.block.get(
+        key,
+        options?.signal ? { signal: options.signal } : undefined,
+      );
+      if (bytes.byteLength > this.limits.maxBlockBytes) {
+        throw new HubError(
+          413,
+          "BLOCK_TOO_LARGE",
+          `Block ${key} exceeds maxBlockBytes (${this.limits.maxBlockBytes}).`,
+        );
+      }
+      const block: HubBlock = { cid, bytes: Uint8Array.from(bytes) };
       const entryBytes = blockLength({ cid: block.cid, bytes: block.bytes });
       if (baseHeaderBytes + entryBytes > this.limits.maxBatchBytes) {
         throw new HubError(
@@ -988,7 +1429,7 @@ export class HubClient {
 
     return {
       rootCid: root.toString(),
-      totalBlocks: blocks.length,
+      totalBlocks: allKeys.length,
       uploadedBlocks,
       alreadyPresent,
       batches,
@@ -1379,10 +1820,9 @@ export class HubClient {
         );
       }
       if (classified.links.length > 0) {
-        await blockClient.prefetchBlocks(
-          classified.links.map((link) => link.Hash),
-          ...(options?.signal ? [{ signal: options.signal }] : []),
-        );
+        await prefetchDagBlocks(store, blockClient, [targetCid], {
+          ...(options?.signal ? { signal: options.signal } : {}),
+        });
       }
       const node = await store.read(targetCid, {
         ...(options?.signal ? { signal: options.signal } : {}),
@@ -1599,10 +2039,9 @@ export class HubClient {
       }
 
       if (classified.links.length > 0) {
-        await blockClient.prefetchBlocks(
-          classified.links.map((link) => link.Hash),
-          ...(options?.signal ? [{ signal: options.signal }] : []),
-        );
+        await prefetchDagBlocks(store, blockClient, [fileCid], {
+          ...(options?.signal ? { signal: options.signal } : {}),
+        });
       }
       const node = await store.read(fileCid, {
         ...(options?.signal ? { signal: options.signal } : {}),
@@ -1647,7 +2086,7 @@ export class HubClient {
     const { info, snapshot } = await this.fetchVerifiedInfo({
       ...(options?.signal ? { signal: options.signal } : {}),
     });
-    const { store } = this.createHubStore();
+    const { store, blockClient } = this.createHubStore();
     try {
       let targetCid: CID;
       let sourcePath: string | undefined;
@@ -1676,6 +2115,24 @@ export class HubClient {
         }
         targetCid = resolved.toV1();
       }
+
+      // Level-order BFS batch prefetch of the full target subtree (and unwrapped artifact payload)
+      // to eliminate N+1 serial RTTs during exportFsTarget.
+      const prefetchRoots: CID[] = [targetCid];
+      if (!options?.raw) {
+        try {
+          const unwrapped = await artifactValue(store, targetCid.toString());
+          const unwrappedCid = CID.parse(unwrapped).toV1();
+          if (!unwrappedCid.equals(targetCid)) {
+            prefetchRoots.push(unwrappedCid);
+          }
+        } catch {
+          // Not an artifact bundle; prefetch targetCid directly.
+        }
+      }
+      await prefetchDagBlocks(store, blockClient, prefetchRoots, {
+        ...(options?.signal ? { signal: options.signal } : {}),
+      });
 
       const exported = await exportFsTarget(store, targetCid.toString(), {
         ...(outputDir !== undefined ? { output: outputDir } : {}),

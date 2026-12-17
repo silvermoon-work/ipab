@@ -33,6 +33,11 @@ import {
   type SessionRegistry,
   type SessionStatus,
 } from "./daemon-session-registry.js";
+import {
+  extractRequestId,
+  REQUEST_ID_HEADER,
+  type DaemonTelemetry,
+} from "./daemon-telemetry.js";
 import { HostError } from "./host-error.js";
 import { visibleOutputCid } from "./space-path.js";
 
@@ -263,6 +268,7 @@ export interface DaemonMcpBackend {
 
 export interface DaemonMcpServerOptions {
   readonly backend: DaemonMcpBackend;
+  readonly telemetry?: DaemonTelemetry;
   readonly serverInfo?: { readonly name: string; readonly version: string };
   readonly maxBodyBytes?: number;
   readonly enableJsonResponse?: boolean;
@@ -2074,6 +2080,7 @@ interface ActiveViewport {
 
 export class DaemonMcpServer {
   private readonly backend: DaemonMcpBackend;
+  private readonly telemetry: DaemonTelemetry | undefined;
   private readonly serverInfo: {
     readonly name: string;
     readonly version: string;
@@ -2088,6 +2095,7 @@ export class DaemonMcpServer {
 
   constructor(options: DaemonMcpServerOptions) {
     this.backend = options.backend;
+    this.telemetry = options.telemetry;
     this.serverInfo = options.serverInfo ?? {
       name: "ipab-daemon",
       version: "0.1.0",
@@ -2239,7 +2247,7 @@ export class DaemonMcpServer {
       },
     );
 
-    server.setRequestHandler(CallToolRequestSchema, async (request) => {
+    server.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
       const name = request.params.name;
       const args = isRecord(request.params.arguments)
         ? request.params.arguments
@@ -2247,7 +2255,7 @@ export class DaemonMcpServer {
       const viewportId = getViewportId();
 
       try {
-        return await this.dispatchTool(name, args, viewportId);
+        return await this.dispatchTool(name, args, viewportId, extra.signal);
       } catch (cause) {
         return errResult(cause);
       }
@@ -2260,6 +2268,32 @@ export class DaemonMcpServer {
     name: string,
     args: Record<string, unknown>,
     viewportId?: string,
+    signal?: AbortSignal,
+  ): Promise<CallToolResult> {
+    if (!this.telemetry) {
+      return this.executeTool(name, args, viewportId, signal);
+    }
+    const swarm =
+      typeof args.swarm === "string" && args.swarm.trim().length > 0
+        ? args.swarm.trim()
+        : null;
+    const inheritedRequestId = this.telemetry.currentContext()?.requestId;
+    return this.telemetry.runWithContext(
+      {
+        source: "mcp",
+        operation: `mcp.tool:${name}`,
+        swarm,
+        ...(inheritedRequestId ? { requestId: inheritedRequestId } : {}),
+      },
+      () => this.executeTool(name, args, viewportId, signal),
+    );
+  }
+
+  private async executeTool(
+    name: string,
+    args: Record<string, unknown>,
+    viewportId?: string,
+    signal?: AbortSignal,
   ): Promise<CallToolResult> {
     const backend = this.backend;
     const registry = backend.sessionRegistry;
@@ -2968,6 +3002,7 @@ export class DaemonMcpServer {
           sessionId,
           afterSeq,
           timeoutMs,
+          signal,
         );
         const ev = waited.event;
         return okResult(
@@ -3308,7 +3343,21 @@ export class DaemonMcpServer {
     request: IncomingMessage,
     response: ServerResponse,
   ): Promise<boolean> {
+    const requestId = extractRequestId(request.headers) ?? randomUUID();
+    if (!response.headersSent) {
+      response.setHeader(REQUEST_ID_HEADER, requestId);
+    }
     const method = (request.method ?? "GET").toUpperCase();
+    const runTraced = <T>(
+      operation: string,
+      fn: () => Promise<T>,
+    ): Promise<T> =>
+      this.telemetry
+        ? this.telemetry.runWithContext(
+            { source: "mcp", operation, requestId },
+            fn,
+          )
+        : fn();
     if (method !== "POST" && method !== "GET" && method !== "DELETE") {
       response
         .writeHead(405, {
@@ -3385,7 +3434,9 @@ export class DaemonMcpServer {
             );
           return true;
         }
-        await viewport.transport.handleRequest(request, response, parsedBody);
+        await runTraced("POST /mcp", () =>
+          viewport.transport.handleRequest(request, response, parsedBody),
+        );
         viewport.lastActivityAt = Date.now();
         return true;
       }
@@ -3411,7 +3462,9 @@ export class DaemonMcpServer {
         return true;
       }
 
-      await viewport.transport.handleRequest(request, response);
+      await runTraced(`${method} /mcp`, () =>
+        viewport.transport.handleRequest(request, response),
+      );
       return true;
     }
 
@@ -3545,7 +3598,9 @@ export class DaemonMcpServer {
     };
 
     await server.connect(transport);
-    await transport.handleRequest(request, response, parsedBody);
+    await runTraced("POST /mcp#initialize", () =>
+      transport.handleRequest(request, response, parsedBody),
+    );
     return true;
   }
 

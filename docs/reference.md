@@ -18,11 +18,15 @@ IPAB CLI 将所有能力收敛为
 
 ### 顶层选项与命令级选项规则
 
-顶层全局选项仅包括 `-h/--help`、`--version`、`--state-dir PATH`（`--state-dir`
-也支持放在子命令之后，`exec` 须放在 `APP` 之前）。`--swarm URL_OR_ALIAS` 与
-`--json` 为命令级选项，放在子命令之后（例如 `ipab fs ls --swarm work --json`）。
-只读上游 Gateway 通过 `ipab config set store.gateway <URL>` 或环境变量
-`IPAB_STORE_GATEWAY` 配置（不再提供 `--store-gateway` CLI 选项）：
+顶层全局选项包括 `-h/--help`、`--version`、`--state-dir PATH` 与
+`--store-data-dir PATH`（`--state-dir` 与 `--store-data-dir`
+也支持放在子命令之后，`exec` 须放在 `APP` 之前；亦可通过环境变量
+`IPAB_STATE_DIR` / `IPAB_STORE_DIR` 隔离本机状态与 Content
+Store）。`--swarm URL_OR_ALIAS` 与 `--json` 为命令级选项，放在子命令之后（例如
+`ipab fs ls --swarm work --json`）。只读上游 Gateway 通过
+`ipab config set store.gateway <URL>` 或环境变量 `IPAB_STORE_GATEWAY`
+配置（不再提供 `--store-gateway` CLI
+选项）：
 
 - **命令级选项位置**：`--swarm` 与 `--json` 必须放在子命令之后，不再放在顶层
   `ipab` 紧后。
@@ -108,7 +112,7 @@ Swarm HEAD 直接指向 UnixFS 根目录（`dag-pb`）。`ipab fs`
 ```sh
 ipab fs ls [TARGET] [--all] [--recursive] [--refresh | --no-refresh]
 ipab fs stat TARGET [--refresh | --no-refresh]
-ipab fs cat TARGET [--offset N] [--bytes N] [--raw] [--refresh | --no-refresh]
+ipab fs cat TARGET [--entry] [--offset N] [--bytes N] [--raw] [--refresh | --no-refresh]
 ipab fs get TARGET [-o DIRECTORY] [--raw] [--refresh | --no-refresh]
 ipab fs search QUERY [--all-swarms | --current] [--prefix PATH] [--kind all|bundle|dir|file] [--schema CID] [--limit N] [--offset N] [--refresh | --no-refresh]
 ipab fs set PATH (CID | --source SOURCE) [--expect OLD_CID | --replace]
@@ -117,18 +121,21 @@ ipab fs rm PATH [--expect OLD_CID]
 ```
 
 - **`fs ls` / `fs stat` / `fs cat`**：支持 Swarm 路径、`ipab://<swarm>/<path>`
-  URI 及不可变内容直读 `ipfs://<CID>[/<subpath>]`。`fs cat` 支持
-  `--offset N`、`--bytes N`（1..67108864）与
-  `--raw`（允许向 TTY 输出二进制及读取原始 IPLD 块），不支持 `--json`（退出码
-  `2`）。
+  URI 及不可变内容直读 `ipfs://<CID>[/<subpath>]`。对 Artifact 或 Content Bundle
+  路径执行 `fs cat`（或显式 `--entry`）时，默认自动解包并流式输出
+  `manifest.entry` 正文（传入 `--raw` 且不带 `--entry` 时保留原始视图）；同时
+  支持 `--offset N`、`--bytes N`（1..67108864）与 `--raw`（允许向 TTY
+  输出二进制及读取原始 IPLD 块），不支持 `--json`（退出码
+  `2`）。`fs stat --json` 对 Bundle 目标额外返回 `entryFile` 与 `title`。
 - **`fs get`**：通用导出本地副本，支持普通 UnixFS 文件/目录（如
   `runs/.../output`）、Bundle/Artifact（默认解包，`--raw`
   导出原始节点）、`ipfs://` CID 与 `builtin://schema/<name>`。省略 `-o` /
   `--output`
   时创建独立临时目录，默认文本输出为
   `Exported <kind> (<N> file(s), <size>) to <path>`（缺少统计时输出目标路径）；
-  `--json` 返回 `{ cid, targetCid, destination, ... }`（脚本解析路径请使用
-  `destination`；迭代时保留 `targetCid` 作为 `--expect` 基线）。
+  `--json` 返回 `{ cid, targetCid, destination, entryFile?, title?, ... }`
+  （Bundle 目标附带 `entryFile` 与 `title`；脚本解析路径请使用 `destination`；
+  迭代时保留 `targetCid` 作为 `--expect` 基线）。
 - **`fs search`**：按关键字检索当前 Swarm（`--all-swarms` 检索所有已登记
   Swarm，不能与 `--swarm` 或 `--current` 同用），支持
   `--prefix`、`--kind`、`--schema`（含
@@ -395,27 +402,24 @@ Bundle，包含 Vite + 原生 TypeScript 前端、自包含 Node 后端和
 `mcp-app`／`open-app` 是所选 Swarm 模板前缀下的普通 Names。
 短选择器与目录／CAR／CID 使用相同校验及展开协议，
 `templateCid` 报告准确内容身份。
-Web App 模板的所有来源均须显式提供 `webAppDependency`，例如已发布
-`0.1.0-rc.0` 或本地开发时的 `file:...`，不隐式引用 CLI 所安装版本。
+四套官方模板均在 `template.yaml` 中内置与 `apps/cli/template-sdk-versions.json`
+和 `@ipab/cli` 版本同步的默认 SDK / `cliDependency` 参数，支持直接运行
+`ipab template render open-app my-open-app` 开箱即用；需要指定其他版本或本地
+`file:...` 路径时仍可通过 `--param` 显式覆盖：
 
 ```powershell
-ipab template render web-app dashboard `
-  --param 'webAppDependency=<version>'
+ipab template render web-app dashboard
+ipab template render web-app dashboard --param 'webAppDependency=<version>'
 ipab bundle build .\templates\web-app --no-import
-ipab template render .\templates\web-app\dist\bundle.car dashboard `
-  --param 'webAppDependency=<version>'
+ipab template render .\templates\web-app\dist\bundle.car dashboard
 ```
 
 模板 CAR 只包含模板数据和项目文件，不包含构建后的 Web App、框架依赖或自己的
 `dist/` 输出。使用本地框架时先构建框架，再在生成项目内显式安装依赖。
 
-无 `.bundle.yaml` 的显式本地目录仍支持独立 `ipab-template.json` v1 文件映射：
-`files: [{source, target, render?}]`，`render: true` 使用 `{{name}}` 替换，
-其他文件保留原始字节。它不解析 Bundle profile，不接受 `--param`，不执行脚本。
-输出须包含 package.json/ipab.json，路径／大小写碰撞、符号链接与既有字节预算仍检查。
-只要 `.bundle.yaml`
-存在，就严格使用拆分 Bundle 协议；旧／非法 manifest 或缺失类型文件
-不能降级到映射。
+所有本地目录、CAR 与远端模板均严格要求完整的 Template Bundle 结构
+（`.bundle.yaml`、`template.yaml`、`.bundle-type.yaml` 与 `project/`）；早期的
+`ipab-template.json` v1 文件映射格式已退役并不再支持。
 
 ### 项目 `ipab-prebuild` 策略
 
@@ -960,7 +964,10 @@ ipab daemon run      # 前台运行（不支持 --json）
 来源；`config set KEY VALUE`
 保存用户层配置；`config reset KEY` 移除单键用户覆盖。优先级为
 `flag > env > user > default`。
-状态目录由 `--state-dir` / `IPAB_STATE_DIR` 引导。
+状态目录由 `--state-dir` / `IPAB_STATE_DIR` 引导；Content Store 数据目录由
+`--store-data-dir` / `IPAB_STORE_DIR` 引导（用于沙箱隔离，无需依赖未公开的
+`TASK_CONTENT_CONFIG`）。Daemon 首次自启提示严格输出到 `stderr`；若启动失败，
+错误消息自动附带 `<state-dir>/swarm-daemon/daemon.log` 末尾诊断行。
 
 ## 会话、运行历史与隐私
 

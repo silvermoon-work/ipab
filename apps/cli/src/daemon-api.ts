@@ -1,13 +1,22 @@
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { lstat, mkdir, rmdir, unlink, writeFile } from "node:fs/promises";
+import {
+  lstat,
+  mkdir,
+  readFile,
+  rmdir,
+  unlink,
+  writeFile,
+} from "node:fs/promises";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { join, resolve } from "node:path";
 import { CID } from "multiformats/cid";
 import {
+  bundleLimits,
   ContentBundleError,
   decodeSchema,
   openBundle,
+  parseBundleManifest,
   type BundleCardPreview,
 } from "@ipab/bundle";
 import {
@@ -131,7 +140,11 @@ import {
   type ConfigKey,
   type ConfigValue,
 } from "./config.js";
-import { DaemonTelemetry } from "./daemon-telemetry.js";
+import {
+  DaemonTelemetry,
+  extractRequestId,
+  REQUEST_ID_HEADER,
+} from "./daemon-telemetry.js";
 import {
   decodeIpcValue,
   encodeIpcValue,
@@ -187,7 +200,7 @@ import {
   statSwarmFsPath,
   swarmRootSkipFiles,
 } from "./swarm-fs.js";
-import type { UnixfsMutation } from "./unixfs-tree.js";
+import { resolveUnixfsPath, type UnixfsMutation } from "./unixfs-tree.js";
 import {
   accountProfile,
   artifactType,
@@ -223,7 +236,6 @@ import {
   SwarmDirectoryAggregator,
   createHubDirectorySource,
   createLocalDirectorySource,
-  invalidateSwarmDirectoryCache,
   type AppCompactSummary,
   type AppInspectResult,
   type AppsDirectoryListResult,
@@ -232,6 +244,13 @@ import {
   type SchemaSummary,
   type TypeSkillSummary,
 } from "./swarm-directory.js";
+import {
+  hubSearchIndexKey,
+  hubSearchIndexPrefix,
+  indexV7UnixfsSwarm,
+  queryLocalSearchIndex,
+  validateSearchParams,
+} from "./search-index.js";
 import { OutputSpace, ValidatedAppCache, validatedBundle } from "./space.js";
 import {
   createAssociation,
@@ -262,6 +281,7 @@ import {
   isSessionStatus,
   isExternalInterruption,
   SessionRegistryError,
+  type DaemonShutdownResult,
   type SessionMode,
   type SessionRunHost,
 } from "./daemon-session-registry.js";
@@ -1056,6 +1076,135 @@ export type DaemonCardPreviewBatchItem =
       readonly error: { readonly code: string; readonly message: string };
     };
 
+type ResolvedBundleEntry =
+  | {
+      readonly kind: "bundle";
+      readonly title: string;
+      readonly entryFile: string;
+      readonly contentCid: string;
+      readonly entryCid: string | null;
+      readonly unwrapped: boolean;
+    }
+  | {
+      readonly kind: "direct-file";
+      readonly contentCid: string;
+      readonly entryCid: string;
+      readonly unwrapped: true;
+    };
+
+async function readSmallUnixfsFile(
+  store: IpfsStore,
+  cidStr: string,
+  maxBytes: number,
+  signal?: AbortSignal,
+): Promise<Uint8Array | null> {
+  try {
+    const cidObj = CID.parse(cidStr);
+    const blockBytes = await store.block.get(
+      cidStr,
+      signal ? { signal } : undefined,
+    );
+    const meta = inspectBlockMetadata(cidObj, blockBytes);
+    if (meta.kind !== "file" && meta.kind !== "raw") return null;
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    for await (const chunk of readCatStream(store, cidStr, meta.kind, {
+      limit: maxBytes + 1,
+      ...(signal ? { signal } : {}),
+    })) {
+      total += chunk.byteLength;
+      if (total > maxBytes) return null;
+      chunks.push(chunk);
+    }
+    return Buffer.concat(chunks);
+  } catch {
+    return null;
+  }
+}
+
+async function inspectBundleEntry(
+  store: IpfsStore,
+  targetCid: string,
+  options: { unwrapArtifact: boolean; signal?: AbortSignal },
+): Promise<ResolvedBundleEntry | null> {
+  let currentCid: CID;
+  try {
+    currentCid = CID.parse(targetCid).toV1();
+  } catch {
+    return null;
+  }
+  let unwrapped = false;
+  if (options.unwrapArtifact) {
+    try {
+      const value = await artifactValue(store, currentCid.toString());
+      const resolvedCid = CID.parse(value).toV1();
+      if (!resolvedCid.equals(currentCid)) {
+        currentCid = resolvedCid;
+        unwrapped = true;
+      }
+    } catch {
+      // Not an IPAB Artifact pointer wrapper; inspect currentCid directly.
+    }
+  }
+  try {
+    const manifestCid = await resolveUnixfsPath(
+      store,
+      currentCid,
+      ".bundle.yaml",
+    );
+    if (!manifestCid) {
+      if (unwrapped) {
+        const blockBytes = await store.block.get(
+          currentCid.toString(),
+          options.signal ? { signal: options.signal } : undefined,
+        );
+        const meta = inspectBlockMetadata(currentCid, blockBytes);
+        if (meta.kind === "file" || meta.kind === "raw") {
+          return {
+            kind: "direct-file",
+            contentCid: currentCid.toString(),
+            entryCid: currentCid.toString(),
+            unwrapped: true,
+          };
+        }
+      }
+      return null;
+    }
+    const manifestBytes = await readSmallUnixfsFile(
+      store,
+      manifestCid.toV1().toString(),
+      bundleLimits.manifestBytes,
+      options.signal,
+    );
+    if (!manifestBytes) return null;
+    const manifest = parseBundleManifest(manifestBytes);
+    const entryCid = await resolveUnixfsPath(store, currentCid, manifest.entry);
+    return {
+      kind: "bundle",
+      title: manifest.title,
+      entryFile: manifest.entry,
+      contentCid: currentCid.toString(),
+      entryCid: entryCid ? entryCid.toV1().toString() : null,
+      unwrapped,
+    };
+  } catch {
+    return null;
+  }
+}
+
+async function readExportedBundleManifest(
+  destination: string,
+): Promise<{ entryFile: string; title: string } | null> {
+  try {
+    const bytes = await readFile(join(destination, ".bundle.yaml"));
+    if (bytes.byteLength > bundleLimits.manifestBytes) return null;
+    const manifest = parseBundleManifest(bytes);
+    return { entryFile: manifest.entry, title: manifest.title };
+  } catch {
+    return null;
+  }
+}
+
 export class DaemonService {
   readonly stateDir: string;
   readonly startedAt: string;
@@ -1089,6 +1238,9 @@ export class DaemonService {
   private readonly activeRequests = new Map<AbortController, Promise<void>>();
   private readonly sessionNoteDeleteMutex = new KeyedMutex();
   private readonly deletingSessionCounts = new Map<string, number>();
+  private readonly runtimeSecrets = new Set<string>();
+  private closing = false;
+  private closePromise: Promise<void> | undefined;
 
   private constructor(
     stateDir: string,
@@ -1120,12 +1272,63 @@ export class DaemonService {
     this.diagnostic = diagnostic;
     this.ensureDaemonFn = ensureDaemonFn;
     this.onSwarmChange = onSwarmChange;
+    const baseHubFetch = customFetch ?? globalThis.fetch;
+    const instrumentedHubFetch: typeof fetch = (input, init) => {
+      const method = (
+        init?.method ??
+        (input instanceof Request ? input.method : undefined) ??
+        "GET"
+      ).toUpperCase();
+      const rawUrl =
+        typeof input === "string"
+          ? input
+          : input instanceof URL
+            ? input.toString()
+            : input.url;
+      let swarmOrigin: string | null = null;
+      let opPath = rawUrl;
+      try {
+        const parsed = new URL(rawUrl);
+        swarmOrigin = parsed.origin;
+        opPath = parsed.pathname;
+      } catch {
+        // Keep raw URL string when non-URL input is passed by mock fetchers.
+      }
+      const headers = new Headers(
+        init?.headers ?? (input instanceof Request ? input.headers : undefined),
+      );
+      const inheritedRequestId =
+        this.telemetry.currentContext()?.requestId ??
+        extractRequestId({
+          [REQUEST_ID_HEADER]: headers.get(REQUEST_ID_HEADER) ?? undefined,
+        }) ??
+        randomUUID();
+      if (!headers.has(REQUEST_ID_HEADER)) {
+        headers.set(REQUEST_ID_HEADER, inheritedRequestId);
+      }
+      const nextInit: RequestInit = { ...init, headers };
+      return this.telemetry.runWithContext(
+        {
+          source: "hub",
+          operation: `${method} ${opPath}`,
+          swarm: swarmOrigin,
+          requestId: inheritedRequestId,
+        },
+        () => baseHubFetch(input, nextInit),
+      );
+    };
     this.hubManager = new DaemonHubManager({
       stateDir,
       env,
       mutex,
-      ...(customFetch ? { fetchImpl: customFetch } : {}),
+      fetchImpl: instrumentedHubFetch,
       ...(diagnostic ? { onDiagnostic: diagnostic } : {}),
+      onSwarmRemoved: (removedEntry) => {
+        this.invalidateSwarmDirectory(removedEntry.url);
+        this.state.deleteSearchIndexByPrefix(
+          hubSearchIndexPrefix(removedEntry),
+        );
+      },
     });
     this.sessionRegistry = new SessionRegistry({
       stateDir,
@@ -1349,6 +1552,20 @@ export class DaemonService {
     await service.pruneStaleOpenDrafts().catch(() => {});
     await service.sessionRegistry.init();
     return service;
+  }
+
+  rememberRuntimeSecret(value: string | undefined): void {
+    if (!value || value.length < 4) return;
+    if (this.runtimeSecrets.has(value)) return;
+    if (this.runtimeSecrets.size >= 64) {
+      const oldest = this.runtimeSecrets.values().next().value;
+      if (oldest !== undefined) this.runtimeSecrets.delete(oldest);
+    }
+    this.runtimeSecrets.add(value);
+  }
+
+  collectRuntimeSecrets(): readonly string[] {
+    return [...this.runtimeSecrets];
   }
 
   async pruneStaleOpenDrafts(
@@ -1606,10 +1823,26 @@ export class DaemonService {
     return this.hasActiveRuns() || this.sessionRegistry.hasActiveWork();
   }
 
+  requestShutdown(
+    options: { readonly force?: boolean } = {},
+  ): Promise<DaemonShutdownResult> {
+    return this.sessionRegistry.shutdown(options);
+  }
+
   async close(): Promise<void> {
+    if (this.closePromise) return this.closePromise;
+    this.closing = true;
+    const task = this.closeInternal();
+    this.closePromise = task;
+    return task;
+  }
+
+  private async closeInternal(): Promise<void> {
     this.previewThumbnailRegistry.clear();
     this.sessionRegistry.staticContentRegistry.clear();
-    await this.sessionRegistry.shutdown({ force: true }).catch(() => {});
+    if (!this.sessionRegistry.isShuttingDown()) {
+      await this.sessionRegistry.shutdown({ force: true }).catch(() => {});
+    }
     this.abortActiveRequests(
       new HostError("Daemon shutting down.", 143, "CANCELLED", "daemon"),
     );
@@ -1627,6 +1860,7 @@ export class DaemonService {
         this.hubCacheStore = undefined;
         await hubStore.close().catch(() => {});
       }
+      await this.hubManager.close().catch(() => {});
       if (!this.ownsStore && this.builtinBaseStore)
         await this.sharedStore?.close();
       if (this.ownsStore) {
@@ -2548,11 +2782,11 @@ export class DaemonService {
       return this.hubManager.withVerifiedFsStore(
         hubEntry,
         signal,
-        ({ store, fsRootCid }) =>
+        ({ store, fsRootCid, prefetchBlocks }) =>
           searchV7ConsoleFs({
             state: this.state,
             store,
-            indexKey: target.identityKey,
+            indexKey: hubSearchIndexKey(hubEntry),
             fsRootCid,
             skipRootFiles: HUB_ROOT_METADATA_FILES,
             q,
@@ -2561,6 +2795,7 @@ export class DaemonService {
             offset,
             signal,
             previewContext,
+            ...(prefetchBlocks ? { prefetchBlocks } : {}),
           }),
       );
     }
@@ -2610,6 +2845,10 @@ export class DaemonService {
     request: IncomingMessage,
     response: ServerResponse,
   ): Promise<boolean> {
+    const requestId = extractRequestId(request.headers) ?? randomUUID();
+    if (!response.headersSent) {
+      response.setHeader(REQUEST_ID_HEADER, requestId);
+    }
     const method = (request.method ?? "GET").toUpperCase();
     const parsedUrl = new URL(request.url ?? "/", "http://127.0.0.1");
     const pathname = parsedUrl.pathname;
@@ -2716,6 +2955,7 @@ export class DaemonService {
             source: "cli",
             operation: "POST /v1/swarms/fs/cat",
             swarm: swarmLabel,
+            requestId,
           },
           () =>
             this.handleSwarmFsCatStream(
@@ -2733,6 +2973,7 @@ export class DaemonService {
           source: "cli",
           operation: `${method} ${route!.pattern}`,
           swarm: swarmLabel,
+          requestId,
         },
         () =>
           route!.handler({
@@ -2844,7 +3085,20 @@ export class DaemonService {
         handler: async () => {
           const store = await this.getStore();
           await recoverInactive(this.state, storeFactoryFor(store));
-          return store.gc();
+          const [storeGc, hubCacheGc] = await Promise.all([
+            store.gc(),
+            this.hubManager.gcCache().catch(() => ({
+              removedBlocks: 0,
+              reclaimedBytes: 0,
+              retainedBlocks: 0,
+              retainedBytes: 0,
+            })),
+          ]);
+          return {
+            removedBlocks: storeGc.removedBlocks + hubCacheGc.removedBlocks,
+            reclaimedBytes: storeGc.reclaimedBytes + hubCacheGc.reclaimedBytes,
+            hubCache: hubCacheGc,
+          };
         },
       };
     }
@@ -2904,6 +3158,7 @@ export class DaemonService {
           const name = optionalString(body, "name");
           const note = optionalString(body, "note");
           const joinCode = optionalString(body, "joinCode");
+          this.rememberRuntimeSecret(joinCode);
           const alias = optionalString(body, "alias");
           const swarmId = optionalString(body, "swarmId");
           const result = await this.hubManager.join({
@@ -3020,7 +3275,7 @@ export class DaemonService {
         params: {},
         handler: async ({ body }) => {
           const force = optionalBoolean(body, "force") ?? false;
-          const res = await this.sessionRegistry.shutdown({ force });
+          const res = await this.requestShutdown({ force });
           if (!res.accepted) {
             const allBlocking = [
               ...res.rejectedSessions,
@@ -3144,8 +3399,8 @@ export class DaemonService {
       return {
         pattern: "/v1/swarms/search",
         params: {},
-        handler: ({ body, diagnostic }) =>
-          this.handleSwarmSearch(body, diagnostic),
+        handler: ({ body, diagnostic, signal }) =>
+          this.handleSwarmSearch(body, diagnostic, signal),
       };
     }
     if (method === "POST" && pathname === "/v1/swarms/members") {
@@ -4784,9 +5039,16 @@ export class DaemonService {
             ...(refresh !== undefined ? { refresh } : {}),
             signal,
           });
+          const bundleMeta =
+            exported.kind === "bundle"
+              ? await readExportedBundleManifest(exported.destination)
+              : null;
           return {
             target,
             ...exported,
+            ...(bundleMeta
+              ? { entryFile: bundleMeta.entryFile, title: bundleMeta.title }
+              : {}),
           };
         }
       }
@@ -4878,10 +5140,20 @@ export class DaemonService {
           ...(sourcePath !== undefined ? { sourcePath } : {}),
           signal,
         });
+        const bundleMeta =
+          exported.kind === "bundle"
+            ? await inspectBundleEntry(source, exported.cid, {
+                unwrapArtifact: false,
+                signal,
+              })
+            : null;
         return {
           target,
           swarm: resolvedSwarm,
           ...exported,
+          ...(bundleMeta?.kind === "bundle"
+            ? { entryFile: bundleMeta.entryFile, title: bundleMeta.title }
+            : {}),
           directory: exported.destination,
         };
       } finally {
@@ -4894,7 +5166,6 @@ export class DaemonService {
 
   private invalidateSwarmDirectory(swarmUrl: string): void {
     this.swarmDirectory.invalidateSwarm(swarmUrl);
-    invalidateSwarmDirectoryCache(swarmUrl);
   }
 
   private async withDirectorySource<T>(
@@ -5145,12 +5416,12 @@ export class DaemonService {
                     ),
                 }),
             };
-          const tempAggregator = new SwarmDirectoryAggregator();
-          const inspected = await tempAggregator.inspectApp(
+          const inspected = await this.swarmDirectory.inspectApp(
             syntheticSource,
             localCid,
             { ...(signal ? { signal } : {}) },
           );
+          this.swarmDirectory.invalidateSwarm(syntheticSource.swarmUrl);
           return {
             swarm: baseBindings.swarm,
             alias: baseBindings.alias,
@@ -6449,6 +6720,8 @@ export class DaemonService {
         truncated: boolean;
         seq: number;
         headCid: string;
+        entryFile?: string;
+        title?: string;
         offline?: true;
       }
     | {
@@ -6462,6 +6735,8 @@ export class DaemonService {
         offset: number;
         limit: number | undefined;
         raw: boolean;
+        entryFile?: string;
+        title?: string;
       }
   > {
     const resolved = await this.resolveFsReadRequest(body, {
@@ -6492,8 +6767,13 @@ export class DaemonService {
       }
       limit = rawLimit;
     }
+    const entry = optionalBoolean(body, "entry") ?? false;
     const raw = optionalBoolean(body, "raw") ?? false;
     const refresh = optionalBoolean(body, "refresh");
+    const isSwarmRootPath =
+      resolved.mode === "swarm" &&
+      (resolved.path === "" || resolved.path === "/");
+    const unwrapBundleEntry = entry || (!raw && !isSwarmRootPath);
 
     if (
       (resolved.mode === "swarm" && resolved.target.kind === "hub") ||
@@ -6508,36 +6788,104 @@ export class DaemonService {
               }
             ).entry
           : resolved.hubHint!;
-      const catResult = await this.hubManager.fsCat(hubEntry.alias, {
-        ...(resolved.mode === "cid"
-          ? {
-              cid: resolved.rootCid,
-              ...(resolved.subpath ? { subpath: resolved.subpath } : {}),
+      try {
+        const catResult = await this.hubManager.fsCat(hubEntry.alias, {
+          ...(resolved.mode === "cid"
+            ? {
+                cid: resolved.rootCid,
+                ...(resolved.subpath ? { subpath: resolved.subpath } : {}),
+              }
+            : { path: resolved.path }),
+          offset,
+          ...(limit !== undefined ? { limit } : {}),
+          raw,
+          ...(refresh !== undefined ? { refresh } : {}),
+          ...(signal ? { signal } : {}),
+        });
+        return {
+          mode: "hub",
+          bytes: catResult.bytes,
+          cid: catResult.cid,
+          kind: catResult.kind,
+          size: catResult.size,
+          path: catResult.path,
+          swarm: catResult.swarm,
+          alias: catResult.alias,
+          offset: catResult.offset,
+          limit,
+          raw,
+          truncated: catResult.truncated,
+          seq: catResult.seq,
+          headCid: catResult.headCid,
+          ...(catResult.offline ? { offline: true as const } : {}),
+        };
+      } catch (hubErr) {
+        if (
+          unwrapBundleEntry &&
+          hubErr instanceof HostError &&
+          hubErr.code === "IS_DIRECTORY" &&
+          resolved.mode === "swarm"
+        ) {
+          const hubStat = await this.hubManager.fsStat(hubEntry.alias, {
+            path: resolved.path,
+            ...(refresh !== undefined ? { refresh } : {}),
+            ...(signal ? { signal } : {}),
+          });
+          if (hubStat.kind === "directory" && hubStat.isBundle && hubStat.cid) {
+            const ctx = await this.createSwarmContext(diagnostic, {
+              forceRefresh: refresh,
+            });
+            try {
+              await this.hubManager.bridgeCidToStore(
+                hubEntry,
+                hubStat.cid,
+                ctx.store,
+                ...(signal ? [{ signal }] : []),
+              );
+              const bundleEntry = await inspectBundleEntry(
+                ctx.store,
+                hubStat.cid,
+                {
+                  unwrapArtifact: true,
+                  ...(signal ? { signal } : {}),
+                },
+              );
+              if (bundleEntry?.entryCid) {
+                const entryCidObj = CID.parse(bundleEntry.entryCid);
+                const blockBytes = await ctx.store.block.get(
+                  bundleEntry.entryCid,
+                  signal ? { signal } : undefined,
+                );
+                const meta = inspectBlockMetadata(entryCidObj, blockBytes);
+                if (meta.kind === "file" || meta.kind === "raw") {
+                  return {
+                    mode: "local",
+                    ctx,
+                    cid: bundleEntry.entryCid,
+                    kind: meta.kind,
+                    size: meta.fileSize ?? meta.size,
+                    path: hubStat.path,
+                    swarm: hubEntry.url,
+                    offset,
+                    limit,
+                    raw,
+                    ...(bundleEntry.kind === "bundle"
+                      ? {
+                          entryFile: bundleEntry.entryFile,
+                          title: bundleEntry.title,
+                        }
+                      : {}),
+                  };
+                }
+              }
+            } catch {
+              // Fall through to original IS_DIRECTORY error after cleanup.
             }
-          : { path: resolved.path }),
-        offset,
-        ...(limit !== undefined ? { limit } : {}),
-        raw,
-        ...(refresh !== undefined ? { refresh } : {}),
-        ...(signal ? { signal } : {}),
-      });
-      return {
-        mode: "hub",
-        bytes: catResult.bytes,
-        cid: catResult.cid,
-        kind: catResult.kind,
-        size: catResult.size,
-        path: catResult.path,
-        swarm: catResult.swarm,
-        alias: catResult.alias,
-        offset: catResult.offset,
-        limit,
-        raw,
-        truncated: catResult.truncated,
-        seq: catResult.seq,
-        headCid: catResult.headCid,
-        ...(catResult.offline ? { offline: true as const } : {}),
-      };
+            await this.finishSwarmContext(ctx);
+          }
+        }
+        throw hubErr;
+      }
     }
 
     const ctx = await this.createSwarmContext(diagnostic, {
@@ -6564,6 +6912,54 @@ export class DaemonService {
       }
 
       if (stat.kind === "directory") {
+        if (unwrapBundleEntry && stat.isBundle && stat.cid) {
+          const bundleEntry = await inspectBundleEntry(ctx.store, stat.cid, {
+            unwrapArtifact: true,
+            ...(signal ? { signal } : {}),
+          });
+          if (bundleEntry?.entryCid) {
+            const entryCidObj = CID.parse(bundleEntry.entryCid);
+            const blockBytes = await ctx.store.block.get(
+              bundleEntry.entryCid,
+              signal ? { signal } : undefined,
+            );
+            const meta = inspectBlockMetadata(entryCidObj, blockBytes);
+            if (meta.kind === "directory") {
+              throw new HostError(
+                `Bundle entry "${bundleEntry.kind === "bundle" ? bundleEntry.entryFile : bundleEntry.entryCid}" is a directory. Use "ipab fs ls ${resolved.displayTarget}" to list entries.`,
+                1,
+                "IS_DIRECTORY",
+                "state",
+              );
+            }
+            if ((meta.kind === "cbor" || meta.kind === "other") && !raw) {
+              throw new HostError(
+                `Target is a ${meta.kind} IPLD block, not a UnixFS file. Pass --raw to output raw block bytes.`,
+                1,
+                "NOT_A_FILE",
+                "state",
+              );
+            }
+            return {
+              mode: "local",
+              ctx,
+              cid: bundleEntry.entryCid,
+              kind: meta.kind,
+              size: meta.fileSize ?? meta.size,
+              path: stat.path,
+              swarm: stat.swarm,
+              offset,
+              limit,
+              raw,
+              ...(bundleEntry.kind === "bundle"
+                ? {
+                    entryFile: bundleEntry.entryFile,
+                    title: bundleEntry.title,
+                  }
+                : {}),
+            };
+          }
+        }
         throw new HostError(
           `Target is a directory. Use "ipab fs ls ${resolved.displayTarget}" to list entries.`,
           1,
@@ -6653,6 +7049,12 @@ export class DaemonService {
         "x-ipab-swarm": resolved.swarm
           ? encodeURIComponent(resolved.swarm)
           : "",
+        ...(resolved.entryFile
+          ? { "x-ipab-entry-file": encodeURIComponent(resolved.entryFile) }
+          : {}),
+        ...(resolved.title
+          ? { "x-ipab-title": encodeURIComponent(resolved.title) }
+          : {}),
       });
 
       for await (const chunk of readCatStream(
@@ -6962,27 +7364,55 @@ export class DaemonService {
         allowEmpty: true,
       });
       if (resolved.mode === "swarm" && resolved.target.kind === "hub") {
-        return await this.hubManager.fsStat(resolved.target.entry.alias, {
-          path: resolved.path,
-          ...(refresh !== undefined ? { refresh } : {}),
-        });
-      }
-      if (resolved.mode === "cid") {
-        return await statDirectCidPath(
-          ctx,
-          resolved.rootCid,
-          resolved.subpath,
+        const hubStat = await this.hubManager.fsStat(
+          resolved.target.entry.alias,
           {
-            ...(resolved.swarmHint !== undefined
-              ? { swarmHint: resolved.swarmHint }
-              : {}),
+            path: resolved.path,
+            ...(refresh !== undefined ? { refresh } : {}),
           },
         );
+        if (hubStat.kind === "directory" && hubStat.isBundle && hubStat.cid) {
+          const bundleMeta = await inspectBundleEntry(ctx.store, hubStat.cid, {
+            unwrapArtifact: true,
+          });
+          if (bundleMeta?.kind === "bundle") {
+            return {
+              ...hubStat,
+              entryFile: bundleMeta.entryFile,
+              title: bundleMeta.title,
+            };
+          }
+        }
+        return hubStat;
       }
-      return await statSwarmFsPath(ctx, resolved.url, resolved.path, {
-        mode: "local-first",
-        ...defined({ forceRefresh: refresh }),
-      });
+      const statResult =
+        resolved.mode === "cid"
+          ? await statDirectCidPath(ctx, resolved.rootCid, resolved.subpath, {
+              ...(resolved.swarmHint !== undefined
+                ? { swarmHint: resolved.swarmHint }
+                : {}),
+            })
+          : await statSwarmFsPath(ctx, resolved.url, resolved.path, {
+              mode: "local-first",
+              ...defined({ forceRefresh: refresh }),
+            });
+      if (
+        statResult.kind === "directory" &&
+        statResult.isBundle &&
+        statResult.cid
+      ) {
+        const bundleMeta = await inspectBundleEntry(ctx.store, statResult.cid, {
+          unwrapArtifact: true,
+        });
+        if (bundleMeta?.kind === "bundle") {
+          return {
+            ...statResult,
+            entryFile: bundleMeta.entryFile,
+            title: bundleMeta.title,
+          };
+        }
+      }
+      return statResult;
     } finally {
       await this.finishSwarmContext(ctx);
     }
@@ -7803,6 +8233,7 @@ export class DaemonService {
   private async handleSwarmSearch(
     body: Record<string, unknown>,
     diagnostic: (text: string, progress?: boolean) => void,
+    signal?: AbortSignal,
   ): Promise<unknown> {
     const swarmsParam = optionalStringArray(body, "swarms");
     const singleSwarm = optionalString(body, "swarm");
@@ -7814,34 +8245,7 @@ export class DaemonService {
     const candidateRefs = swarmsParam?.length
       ? swarmsParam
       : [singleSwarm!.trim()];
-    for (const ref of candidateRefs) {
-      if (await this.hubManager.resolve(ref)) {
-        throw new HostError(
-          `Full-text search is not supported on Remote Hub Swarm "${ref}" yet.`,
-          1,
-          "UNSUPPORTED_OPERATION",
-          "hub",
-        );
-      }
-    }
-    const allRegistered = this.state.allSwarms();
-    const scope = swarmsParam?.length
-      ? swarmsParam.map((ref) => {
-          const url = this.state.resolveSwarm(ref);
-          const found = allRegistered.find((entry) => entry.cid === url);
-          return found
-            ? {
-                cid: found.cid,
-                alias: found.alias,
-                ...(found.local ? { local: true as const } : {}),
-              }
-            : { cid: url, alias: null };
-        })
-      : (() => {
-          const url = this.state.resolveSwarm(singleSwarm!.trim());
-          const found = allRegistered.find((entry) => entry.cid === url);
-          return [{ cid: url, alias: found?.alias ?? null }];
-        })();
+
     const q = optionalString(body, "q") ?? "";
     const prefix = optionalString(body, "prefix");
     const kind = optionalString(body, "kind") as
@@ -7870,22 +8274,154 @@ export class DaemonService {
               : Number.NaN
             : syntax('Field "offset" must be a number.');
     const refresh = optionalBoolean(body, "refresh");
-    const ctx = await this.createSwarmContext(diagnostic, {
-      forceRefresh: refresh,
-    });
-    try {
-      const searchOptions: Parameters<typeof searchNames>[3] = {};
-      if (prefix !== undefined) searchOptions.prefix = prefix;
-      if (kind !== undefined) searchOptions.kind = kind;
-      if (schemaCid !== undefined) searchOptions.schemaCid = schemaCid;
-      if (limit !== undefined) searchOptions.limit = limit;
-      if (offset !== undefined) searchOptions.offset = offset;
-      return Object.keys(searchOptions).length
-        ? await searchNames(ctx, q, scope, searchOptions)
-        : await searchNames(ctx, q, scope);
-    } finally {
-      await this.finishSwarmContext(ctx);
+
+    const resolvedHubs = new Map<string, HubSwarmEntry>();
+    const nonHubRefs: string[] = [];
+    for (const ref of candidateRefs) {
+      const hubEntry = await this.hubManager.resolve(ref);
+      if (hubEntry) {
+        resolvedHubs.set(ref, hubEntry);
+      } else {
+        nonHubRefs.push(ref);
+      }
     }
+
+    const searchOptions: Parameters<typeof searchNames>[3] = {};
+    if (prefix !== undefined) searchOptions.prefix = prefix;
+    if (kind !== undefined) searchOptions.kind = kind;
+    if (schemaCid !== undefined) searchOptions.schemaCid = schemaCid;
+    if (limit !== undefined) searchOptions.limit = limit;
+    if (offset !== undefined) searchOptions.offset = offset;
+
+    if (resolvedHubs.size === 0) {
+      const allRegistered = this.state.allSwarms();
+      const scope = candidateRefs.map((ref) => {
+        const url = this.state.resolveSwarm(ref);
+        const found = allRegistered.find((entry) => entry.cid === url);
+        return found
+          ? {
+              cid: found.cid,
+              alias: found.alias,
+              ...(found.local ? { local: true as const } : {}),
+            }
+          : { cid: url, alias: null };
+      });
+      const ctx = await this.createSwarmContext(diagnostic, {
+        forceRefresh: refresh,
+      });
+      try {
+        return Object.keys(searchOptions).length
+          ? await searchNames(ctx, q, scope, searchOptions)
+          : await searchNames(ctx, q, scope);
+      } finally {
+        await this.finishSwarmContext(ctx);
+      }
+    }
+
+    const validated = validateSearchParams({ q, ...searchOptions });
+    const allRegistered = this.state.allSwarms();
+    const matches: Array<{
+      swarm: string;
+      alias: string | null;
+      name: string;
+      reference: string;
+      targetCid: string;
+      kind?: "bundle" | "dir" | "file";
+      bundle?: {
+        title: string;
+        description: string;
+        schemaCid: string;
+      };
+    }> = [];
+    const searched: Array<Record<string, unknown>> = [];
+
+    if (nonHubRefs.length > 0) {
+      const scope = nonHubRefs.map((ref) => {
+        const url = this.state.resolveSwarm(ref);
+        const found = allRegistered.find((entry) => entry.cid === url);
+        return found
+          ? {
+              cid: found.cid,
+              alias: found.alias,
+              ...(found.local ? { local: true as const } : {}),
+            }
+          : { cid: url, alias: null };
+      });
+      const ctx = await this.createSwarmContext(diagnostic, {
+        forceRefresh: refresh,
+      });
+      try {
+        const localRes = Object.keys(searchOptions).length
+          ? await searchNames(ctx, q, scope, searchOptions)
+          : await searchNames(ctx, q, scope);
+        matches.push(...localRes.matches);
+        searched.push(...localRes.swarms);
+      } finally {
+        await this.finishSwarmContext(ctx);
+      }
+    }
+
+    for (const ref of candidateRefs) {
+      const hubEntry = resolvedHubs.get(ref);
+      if (!hubEntry) continue;
+      const hubRes = await this.hubManager.withVerifiedFsStore(
+        hubEntry,
+        signal,
+        async ({ store, fsRootCid, source, prefetchBlocks }) => {
+          const freshEntry =
+            (await this.hubManager.resolve(hubEntry.alias)) ?? hubEntry;
+          const indexKey = hubSearchIndexKey(freshEntry);
+          const rootStr = fsRootCid.toV1().toString();
+          await indexV7UnixfsSwarm(this.state, store, indexKey, rootStr, {
+            skipRootFiles: HUB_ROOT_METADATA_FILES,
+            ...(signal ? { signal } : {}),
+            ...(prefetchBlocks ? { prefetchBlocks } : {}),
+          });
+          const queryResult = queryLocalSearchIndex(
+            this.state,
+            indexKey,
+            validated,
+          );
+          if (!queryResult) {
+            throw new HostError("Hub Swarm search index is unavailable.");
+          }
+          return {
+            entry: freshEntry,
+            rootStr,
+            source,
+            queryResult,
+          };
+        },
+        ...(refresh !== undefined ? [{ refresh }] : []),
+      );
+      searched.push({
+        configUrl: hubRes.entry.url,
+        source: hubRes.source === "network" ? "network" : "cache",
+        root: hubRes.rootStr,
+        valueCid: hubRes.entry.lastHeadCid ?? hubRes.rootStr,
+        verifiedAt: hubRes.queryResult.indexedAt,
+        headCid: hubRes.queryResult.headCid,
+        indexedAt: hubRes.queryResult.indexedAt,
+        offset: hubRes.queryResult.offset,
+        limit: hubRes.queryResult.limit,
+        total: hubRes.queryResult.total,
+        hasMore: hubRes.queryResult.hasMore,
+        nextOffset: hubRes.queryResult.nextOffset,
+      });
+      for (const item of hubRes.queryResult.matches) {
+        matches.push({
+          swarm: hubRes.entry.url,
+          alias: hubRes.entry.alias,
+          name: item.path,
+          reference: formatNameReference(hubRes.entry.alias, item.path),
+          targetCid: item.cid,
+          kind: item.kind,
+          ...(item.bundle ? { bundle: item.bundle } : {}),
+        });
+      }
+    }
+
+    return { matches, swarms: searched };
   }
 
   private async handleSwarmGovernance(
@@ -8871,12 +9407,21 @@ export class DaemonService {
               liveOpenTarget.swarmUrl,
             );
             if (hubEntry) {
-              const newArtifactCid = await jsonBundle(store, artifactType, {
-                value: canonicalCid,
-                previous: canonicalExpectCid,
-                timestamp: new Date().toISOString(),
-              });
-              await owner.retain([newArtifactCid], reqSignal);
+              const newArtifactCid = await jsonBundle(
+                store,
+                artifactType,
+                {
+                  value: canonicalCid,
+                  previous: canonicalExpectCid,
+                  timestamp: new Date().toISOString(),
+                },
+                {
+                  owner,
+                  session: `save-artifact:${randomUUID()}`,
+                  signal: reqSignal,
+                  recoveryRequired: false,
+                },
+              );
               await this.hubManager.publishArtifact(hubEntry.alias, {
                 path: liveOpenTarget.path,
                 contentCid: canonicalCid,
@@ -9510,7 +10055,12 @@ export class DaemonService {
     await channel.attachStream(response, combinedSignal);
     if (!session!.finished && signal.aborted) {
       channel.closeFromRemote("CLI channel stream disconnected.");
-      if (channel.name === IPAB_MCP_CHANNEL_NAME && channel.sessionId) {
+      if (
+        channel.name === IPAB_MCP_CHANNEL_NAME &&
+        channel.sessionId &&
+        !this.closing &&
+        !this.sessionRegistry.isShuttingDown()
+      ) {
         await this.sessionRegistry.disconnectSession(
           channel.sessionId,
           "CLI channel stream disconnected.",
@@ -9593,7 +10143,7 @@ export class DaemonService {
     const fatalError = optionalString(body, "fatalError");
     const cancellation = optionalNumber(body, "cancellation") ?? 0;
     session.finished = true;
-    this.sessionRegistry.endEmbedScope(session.id);
+    const embedCleanup = this.sessionRegistry.endEmbedScope(session.id);
 
     const { record, output, handler } = session;
     record.appExitCode = code;
@@ -9601,6 +10151,7 @@ export class DaemonService {
     let phase = "execution";
 
     try {
+      await embedCleanup;
       if (session.log) {
         if (logFailure) {
           throw new HostError(
@@ -9709,7 +10260,7 @@ export class DaemonService {
       );
     }
     session.finished = true;
-    this.sessionRegistry.endEmbedScope(session.id);
+    const embedCleanup = this.sessionRegistry.endEmbedScope(session.id);
     const error = new HostError(reason, cancelCode, "CANCELLED", "execution");
     session.controller.abort(error);
     session.record.status = "cancelled";
@@ -9719,6 +10270,7 @@ export class DaemonService {
       message: reason,
     };
     diagnostic?.(`Error: ${reason}`);
+    await embedCleanup;
     await this.finalizeRunCleanup(session, diagnostic);
     await this.sessionRegistry.reconcileCliRun(session.record);
     return { exitCode: cancelCode, record: session.record };
@@ -10616,6 +11168,7 @@ export class DaemonService {
     }
     const maxBytes = options?.maxBytes ?? DEFAULT_MAX_STATIC_ASSET_BYTES;
     const readOptions = options?.signal ? { signal: options.signal } : {};
+    options?.signal?.throwIfAborted();
     const store = await this.getStore();
     let node: Awaited<ReturnType<IpfsStore["read"]>>;
     try {
@@ -10630,9 +11183,30 @@ export class DaemonService {
       return { kind: "directory" };
     }
     if ("size" in node && typeof node.size === "bigint") {
-      if (node.size > BigInt(maxBytes)) {
+      if (
+        node.size > BigInt(maxBytes) ||
+        node.size > BigInt(Number.MAX_SAFE_INTEGER)
+      ) {
         return { kind: "too-large", maxBytes };
       }
+      return {
+        kind: "stream",
+        size: Number(node.size),
+        openStream: (streamOptions) =>
+          node.content({
+            ...(streamOptions?.offset !== undefined
+              ? { offset: streamOptions.offset }
+              : {}),
+            ...(streamOptions?.length !== undefined
+              ? { length: streamOptions.length }
+              : {}),
+            ...(streamOptions?.signal
+              ? { signal: streamOptions.signal }
+              : options?.signal
+                ? { signal: options.signal }
+                : {}),
+          }),
+      };
     }
     const chunks: Uint8Array[] = [];
     let total = 0;
@@ -11071,6 +11645,7 @@ export class DaemonService {
       },
 
       swarmJoin: async (params) => {
+        this.rememberRuntimeSecret(params.joinCode);
         const result = await this.hubManager.join(params);
         this.onSwarmChange?.(result.url);
         return { ...result };
@@ -12191,10 +12766,17 @@ export function createDaemonApiHandler(service: DaemonService): ((
   response: ServerResponse,
 ) => Promise<boolean>) & {
   readonly handlesDaemonShutdown: true;
+  readonly beforeIdleShutdown: () => Promise<boolean>;
 } {
   const handler = (request: IncomingMessage, response: ServerResponse) =>
     service.handleRequest(request, response);
-  return Object.assign(handler, { handlesDaemonShutdown: true as const });
+  return Object.assign(handler, {
+    handlesDaemonShutdown: true as const,
+    beforeIdleShutdown: async () => {
+      const res = await service.requestShutdown({ force: false });
+      return res.accepted;
+    },
+  });
 }
 
 export { isLocalSwarm };

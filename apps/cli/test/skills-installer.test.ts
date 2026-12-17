@@ -317,15 +317,35 @@ describe("Skills installer failure cleanup", { tags: ["mock"] }, () => {
       await checked;
     },
   );
-  it("does not hide unexpected npx filesystem errors", async () => {
+  it("skips inaccessible PATH entries on EACCES while still propagating unexpected filesystem errors", async () => {
     if (process.platform !== "win32") return;
+    vi.mocked(lstat).mockRejectedValueOnce(
+      Object.assign(new Error("npx I/O error"), { code: "EIO" }),
+    );
+    await expect(
+      officialSkillsPort.install("local", "hello", "github-copilot", {}),
+    ).rejects.toThrow("npx I/O error");
+    expect(mocks.spawn).not.toHaveBeenCalled();
+
+    const child = Object.assign(new EventEmitter(), {
+      stdout: new EventEmitter(),
+      stderr: new EventEmitter(),
+      kill: vi.fn(),
+    });
+    mocks.spawn.mockImplementationOnce(() => {
+      setImmediate(() => {
+        child.stdout.emit("data", Buffer.from("[]"));
+        child.emit("close", 0);
+      });
+      return child as unknown as ChildProcess.ChildProcess;
+    });
     vi.mocked(lstat).mockRejectedValueOnce(
       Object.assign(new Error("npx access denied"), { code: "EACCES" }),
     );
     await expect(
       officialSkillsPort.install("local", "hello", "github-copilot", {}),
-    ).rejects.toThrow("npx access denied");
-    expect(mocks.spawn).not.toHaveBeenCalled();
+    ).resolves.toEqual({ code: 0, stdout: "[]", stderr: "" });
+    expect(mocks.spawn).toHaveBeenCalledOnce();
   });
   it("normalizes non-Error stream failures and preserves their cause", async () => {
     const child = Object.assign(new EventEmitter(), {

@@ -1,9 +1,11 @@
+import { randomUUID } from "node:crypto";
 import { request as httpRequest } from "node:http";
 import {
   daemonClientEndpoint,
   ensureDaemon,
   type DaemonClientEndpointInfo,
 } from "./daemon.js";
+import { REQUEST_ID_HEADER } from "./daemon-telemetry.js";
 import {
   decodeIpcValue,
   encodeIpcValue,
@@ -128,6 +130,7 @@ export interface DaemonClientOptions {
 export interface DaemonRequestOptions {
   signal?: AbortSignal;
   ndjson?: boolean;
+  requestId?: string;
   onDiagnostic?: (text: string, progress?: boolean) => void;
 }
 
@@ -245,9 +248,11 @@ export class DaemonClient {
     options: DaemonRequestOptions = {},
   ): Promise<T> {
     const endpoint = await this.resolveEndpoint();
+    const requestId = options.requestId ?? randomUUID();
     const headers: Record<string, string> = {
       host: `127.0.0.1:${endpoint.port}`,
       authorization: `Bearer ${endpoint.token}`,
+      [REQUEST_ID_HEADER]: requestId,
       accept: options.ndjson
         ? "application/x-ndjson, application/json"
         : "application/json",
@@ -308,9 +313,11 @@ export class DaemonClient {
     abort: () => void;
   }> {
     const endpoint = await this.resolveEndpoint();
+    const requestId = options.requestId ?? randomUUID();
     const headers: Record<string, string> = {
       host: `127.0.0.1:${endpoint.port}`,
       authorization: `Bearer ${endpoint.token}`,
+      [REQUEST_ID_HEADER]: requestId,
       accept: "application/octet-stream, application/json",
     };
     let serializedBody: string | undefined;
@@ -885,6 +892,8 @@ export class DaemonClient {
         directory?: string;
         filesWritten?: number;
         bytesWritten?: number;
+        entryFile?: string;
+        title?: string;
       }>("POST", "/v1/store/export", params, options),
 
     usage: (options?: DaemonRequestOptions) =>
@@ -1053,6 +1062,7 @@ export class DaemonClient {
         path?: string | undefined;
         offset?: number | undefined;
         limit?: number | undefined;
+        entry?: boolean | undefined;
         raw?: boolean | undefined;
         refresh?: boolean | undefined;
       },

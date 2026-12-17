@@ -34,10 +34,138 @@ const files = [
   `${diagnosticsDatabase}-shm`,
   "hub-swarms.json",
 ];
-const directories = ["runtime", "logs", "swarm-daemon", "hub", "hub-cache"];
+export const STATE_STORAGE_DIRECTORIES = [
+  "runtime",
+  "logs",
+  "swarm-daemon",
+  "hub",
+  "hub-cache",
+] as const;
+const directories: readonly string[] = STATE_STORAGE_DIRECTORIES;
 const windows = () => process.platform === "win32";
 const windowsShortName = /^[^\\/:*?"<>|.]{1,8}(?:\.[^\\/:*?"<>|.]{1,3})?$/;
 const windowsShortTilde = /~\d+(?:\.|$)/;
+interface CachedStateRoot {
+  rootIdentity: string;
+  rootCtimeMs: number;
+  rootMtimeMs: number;
+  markerFingerprint: string;
+  dbIdentity: string;
+  dbCtimeMs: number;
+  dbMtimeMs: number;
+}
+
+const verifiedStateRoots = new Map<string, CachedStateRoot>();
+
+function stateCacheKey(directory: string): string {
+  const resolved = resolve(directory);
+  return windows() ? resolved.toLowerCase() : resolved;
+}
+
+function fileIdentity(stat: Stats): string {
+  return `${stat.dev}:${stat.ino}:${stat.mode}:${stat.uid}:${stat.birthtimeMs}`;
+}
+
+function markerFingerprint(stat: Stats): string {
+  return `${fileIdentity(stat)}:${stat.ctimeMs}:${stat.mtimeMs}`;
+}
+
+function captureStateRoot(
+  root: Stats,
+  markerInfo: Stats,
+  dbInfo: Stats,
+): CachedStateRoot {
+  return {
+    rootIdentity: fileIdentity(root),
+    rootCtimeMs: root.ctimeMs,
+    rootMtimeMs: root.mtimeMs,
+    markerFingerprint: markerFingerprint(markerInfo),
+    dbIdentity: fileIdentity(dbInfo),
+    dbCtimeMs: dbInfo.ctimeMs,
+    dbMtimeMs: dbInfo.mtimeMs,
+  };
+}
+
+function matchesCachedStateRoot(
+  cached: CachedStateRoot,
+  root: Stats,
+  markerInfo: Stats,
+  dbInfo: Stats,
+): boolean {
+  if (
+    cached.rootIdentity !== fileIdentity(root) ||
+    cached.markerFingerprint !== markerFingerprint(markerInfo) ||
+    cached.dbIdentity !== fileIdentity(dbInfo)
+  ) {
+    return false;
+  }
+  // A ctimeMs change with unchanged mtimeMs (or ctimeMs significantly ahead of mtimeMs)
+  // indicates a metadata/ACL change rather than an ordinary SQLite data write.
+  if (
+    root.ctimeMs !== cached.rootCtimeMs &&
+    (root.mtimeMs === cached.rootMtimeMs || root.ctimeMs > root.mtimeMs + 50)
+  ) {
+    return false;
+  }
+  if (
+    dbInfo.ctimeMs !== cached.dbCtimeMs &&
+    (dbInfo.mtimeMs === cached.dbMtimeMs ||
+      dbInfo.ctimeMs > dbInfo.mtimeMs + 50)
+  ) {
+    return false;
+  }
+  cached.rootCtimeMs = root.ctimeMs;
+  cached.rootMtimeMs = root.mtimeMs;
+  cached.dbCtimeMs = dbInfo.ctimeMs;
+  cached.dbMtimeMs = dbInfo.mtimeMs;
+  return true;
+}
+
+export function refreshVerifiedStateRoot(directory: string): void {
+  if (!windows()) return;
+  const key = stateCacheKey(directory);
+  const cached = verifiedStateRoots.get(key);
+  if (!cached) return;
+  const root = lstatSync(directory, { throwIfNoEntry: false });
+  const markerInfo = lstatSync(join(directory, marker), {
+    throwIfNoEntry: false,
+  });
+  const dbInfo = lstatSync(join(directory, database), {
+    throwIfNoEntry: false,
+  });
+  if (!root || !markerInfo || !dbInfo) return;
+  if (
+    cached.rootIdentity !== fileIdentity(root) ||
+    cached.markerFingerprint !== markerFingerprint(markerInfo) ||
+    cached.dbIdentity !== fileIdentity(dbInfo)
+  ) {
+    verifiedStateRoots.delete(key);
+    return;
+  }
+  cached.rootCtimeMs = root.ctimeMs;
+  cached.rootMtimeMs = root.mtimeMs;
+  cached.dbCtimeMs = dbInfo.ctimeMs;
+  cached.dbMtimeMs = dbInfo.mtimeMs;
+}
+
+function recordVerifiedStateRoot(directory: string): void {
+  const root = lstatSync(directory, { throwIfNoEntry: false });
+  const markerInfo = lstatSync(join(directory, marker), {
+    throwIfNoEntry: false,
+  });
+  const dbInfo = lstatSync(join(directory, database), {
+    throwIfNoEntry: false,
+  });
+  if (!root || !markerInfo || !dbInfo) return;
+  verifiedStateRoots.set(
+    stateCacheKey(directory),
+    captureStateRoot(root, markerInfo, dbInfo),
+  );
+}
+
+export function clearVerifiedStateStorageCache(): void {
+  verifiedStateRoots.clear();
+}
 
 function unsafe(reason?: string): never {
   throw new HostError(
@@ -335,7 +463,14 @@ function access(directory: string, initialize: boolean, sealed = false): void {
   if (!initialize && (!marked || !hasDb)) unsafe();
   const names = entries.map((e) => e.name);
   if (windows() && !marked && hasDb) {
-    windowsStateAccess(directory, names, "owners", false);
+    windowsStateAccess(
+      directory,
+      names,
+      "owners",
+      false,
+      undefined,
+      STATE_STORAGE_DIRECTORIES,
+    );
   }
   const managed =
     marked ||
@@ -357,6 +492,7 @@ function access(directory: string, initialize: boolean, sealed = false): void {
         (dirs) => {
           verifiedSubdirs.push(...dirs);
         },
+        STATE_STORAGE_DIRECTORIES,
       )
     ) {
       if (sealed) unsafe();
@@ -375,8 +511,6 @@ function access(directory: string, initialize: boolean, sealed = false): void {
       { name: "", directory: true, info: root },
       ...entries,
     ]) {
-      if (entry.directory && !["", "runtime", "logs"].includes(entry.name))
-        continue;
       const mode = entry.directory ? 0o700 : 0o600;
       if ((entry.info.mode & 0o7777) === mode) continue;
       if (!initialize) unsafe();
@@ -413,6 +547,7 @@ export function prepareStateStorage(
     createFile(join(directory, marker));
     const path = join(directory, database);
     createFile(path);
+    recordVerifiedStateRoot(directory);
     return path;
   } catch (cause) {
     if (cause instanceof HostError && cause.code === "UNSAFE_STATE_STORAGE")
@@ -431,17 +566,40 @@ export function openStateStorage(
   });
   if (!markerInfo) return prepareStateStorage(directory, env);
   const root = lstatSync(directory);
-  if (
-    !root.isDirectory() ||
-    !markerInfo.isFile() ||
-    markerInfo.nlink !== 1 ||
-    markerInfo.size !== 0
-  )
-    unsafe();
+  inspect(root, true);
+  inspect(markerInfo, false);
+  if (markerInfo.size !== 0) unsafe();
   const path = join(directory, database);
   const info = lstatSync(path, { throwIfNoEntry: false });
   if (!info) return prepareStateStorage(directory, env);
-  if (!info.isFile() || info.nlink !== 1) unsafe();
+  inspect(info, false);
+  if (windows()) {
+    const key = stateCacheKey(directory);
+    const cached = verifiedStateRoots.get(key);
+    if (!cached || !matchesCachedStateRoot(cached, root, markerInfo, info)) {
+      try {
+        windowsStateAccess(
+          directory,
+          [marker, database],
+          "verify",
+          true,
+          undefined,
+          STATE_STORAGE_DIRECTORIES,
+        );
+      } catch (cause) {
+        if (cause instanceof HostError && cause.code === "UNSAFE_STATE_STORAGE")
+          throw cause;
+        unsafe();
+      }
+      verifiedStateRoots.set(key, captureStateRoot(root, markerInfo, info));
+    }
+  } else if (
+    (root.mode & 0o077) !== 0 ||
+    (markerInfo.mode & 0o077) !== 0 ||
+    (info.mode & 0o077) !== 0
+  ) {
+    unsafe();
+  }
   return path;
 }
 
@@ -450,8 +608,10 @@ export function verifyStateStorage(
   env: NodeJS.ProcessEnv = process.env,
 ): void {
   try {
-    checkLocation(resolve(directory), env);
-    access(directory, false);
+    const resolved = resolve(directory);
+    checkLocation(resolved, env);
+    access(resolved, false);
+    recordVerifiedStateRoot(resolved);
   } catch (cause) {
     if (cause instanceof HostError && cause.code === "UNSAFE_STATE_STORAGE")
       throw cause;

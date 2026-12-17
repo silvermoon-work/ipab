@@ -117,6 +117,7 @@ vi.mock("../src/identity.js", async (original) => {
   return {
     ...identity,
     secureNew: identity.protectedPath,
+    verifyAccountOnlyPaths: () => Promise.resolve(),
   };
 });
 

@@ -3,6 +3,7 @@ import type * as FilesModule from "node:fs";
 import type * as PathModule from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
+  clearVerifiedStateStorageCache,
   prepareStateStorage,
   openStateStorage,
   verifyStateStorage,
@@ -184,6 +185,7 @@ describe("cross-platform state storage preflight", { tags: ["mock"] }, () => {
     return bytes;
   }
   beforeEach(() => {
+    clearVerifiedStateStorageCache();
     disk.entries.clear();
     disk.handles.clear();
     disk.chmodFails = false;
@@ -360,24 +362,67 @@ describe("cross-platform state storage preflight", { tags: ["mock"] }, () => {
     expect(() => prepareStateStorage(path)).toThrow("account-only");
   });
 
-  it("opens initialized state without ACL checks, permission repairs or a directory-wide scan", () => {
-    for (const platform of ["linux", "win32"]) {
-      disk.platform = platform;
-      const path = platform === "win32" ? "C:\\fixtures\\state" : root;
-      put(path, true, 0o775);
-      put(join(path, ".ipab-state-v1"), false, 0o644);
-      put(join(path, "state.sqlite"), false, 0o664);
-      put(join(path, "backup"), false);
-      disk.acl.mockImplementation(() => {
-        throw new Error("unexpected ACL preflight");
-      });
-      expect(openStateStorage(path)).toBe(join(path, "state.sqlite"));
-      expect(disk.acl).not.toHaveBeenCalled();
-      expect(disk.entries.get(path)?.mode).toBe(0o775);
-      expect(disk.entries.get(join(path, "state.sqlite"))?.mode).toBe(0o664);
-      expect(() => prepareStateStorage(path)).toThrow("Unexpected entry");
-      disk.entries.clear();
+  it("enforces runtime permissions on openStateStorage without scanning backups or repairing permissions (ARCH-042)", () => {
+    // POSIX: private state opens without directory-wide scan; degraded mode or foreign owner is rejected without repair.
+    disk.platform = "linux";
+    put(root, true, 0o700);
+    put(join(root, ".ipab-state-v1"), false, 0o600);
+    put(join(root, "state.sqlite"), false, 0o600);
+    put(join(root, "backup"), false);
+    expect(openStateStorage(root)).toBe(join(root, "state.sqlite"));
+    expect(() => prepareStateStorage(root)).toThrow("Unexpected entry");
+
+    disk.entries.get(join(root, "state.sqlite"))!.mode = 0o664;
+    expect(() => openStateStorage(root)).toThrow("account-only");
+    expect(disk.entries.get(join(root, "state.sqlite"))?.mode).toBe(0o664);
+
+    disk.entries.get(join(root, "state.sqlite"))!.mode = 0o600;
+    disk.entries.get(root)!.uid = 2;
+    expect(() => openStateStorage(root)).toThrow("account-only");
+
+    // Windows: verifies targeted [marker, state.sqlite] ACL once, caches fingerprint, rejects ACL failure without scanning backups.
+    disk.entries.clear();
+    clearVerifiedStateStorageCache();
+    disk.platform = "win32";
+    const winPath = "C:\\fixtures\\state";
+    put(winPath, true, 0o700);
+    put(join(winPath, ".ipab-state-v1"), false, 0o600);
+    put(join(winPath, "state.sqlite"), false, 0o600);
+    put(join(winPath, "backup"), false);
+    disk.acl.mockReset();
+    disk.acl.mockReturnValue(false);
+    expect(openStateStorage(winPath)).toBe(join(winPath, "state.sqlite"));
+    expect(disk.acl).toHaveBeenCalledTimes(1);
+    expect(disk.acl.mock.calls[0]?.[1]).toEqual([
+      ".ipab-state-v1",
+      "state.sqlite",
+    ]);
+    // Second open with unchanged stat fingerprint hits cache without spawning ACL preflight.
+    expect(openStateStorage(winPath)).toBe(join(winPath, "state.sqlite"));
+    expect(disk.acl).toHaveBeenCalledTimes(1);
+
+    // Cache invalidation or failure rejects fail-closed.
+    clearVerifiedStateStorageCache();
+    disk.acl.mockImplementationOnce(() => {
+      throw new Error("broad ACL");
+    });
+    expect(() => openStateStorage(winPath)).toThrow("account-only");
+  });
+
+  it("enforces 0o700 on swarm-daemon, hub, and hub-cache subdirectories on POSIX (ARCH-042)", () => {
+    disk.platform = "linux";
+    managed();
+    for (const subdir of ["swarm-daemon", "hub", "hub-cache"]) {
+      put(join(root, subdir), true, 0o755);
+      expect(() => {
+        verifyStateStorage(root);
+      }).toThrow("account-only");
+      expect(prepareStateStorage(root)).toBe(db);
+      expect(disk.entries.get(join(root, subdir))?.mode).toBe(0o700);
     }
+    expect(() => {
+      verifyStateStorage(root);
+    }).not.toThrow();
   });
 
   it("still rejects a linked or malformed initialized database", () => {

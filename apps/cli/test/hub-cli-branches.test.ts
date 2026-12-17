@@ -20,13 +20,18 @@ import { State } from "../src/state.js";
 
 vi.mock("../src/identity.js", async (original) => {
   const identity = await original<typeof IdentityModule>();
-  return { ...identity, secureNew: identity.protectedPath };
+  return {
+    ...identity,
+    secureNew: identity.protectedPath,
+    verifyAccountOnlyPaths: () => Promise.resolve(),
+  };
 });
 vi.mock("../src/state-storage-windows.js", () => ({
   windowsStateAccess: (root: string, _entries: string[], action: string) => {
     if (action === "prepare") mkdirSync(root, { recursive: true });
     return false;
   },
+  protectWindowsPrivateFiles: () => {},
 }));
 
 const cleanupDirs: string[] = [];

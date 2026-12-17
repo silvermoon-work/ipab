@@ -6,13 +6,15 @@ Official project template for Layer 1 zero-port MCP Apps built with
 ## Render
 
 ```sh
-ipab template render mcp-app my-mcp-app \
-  --param mcpAppsSdkDependency=<version>
+ipab template render mcp-app my-mcp-app
 ```
 
 Optional parameters:
 
 - `description`: Package and bundle description (default `""`).
+- `mcpAppsSdkDependency`: `@ipab/mcp-apps-sdk` dependency version (default
+  defined in `template.yaml`, synced with
+  `apps/cli/template-sdk-versions.json`).
 - `cliDependency`: `@ipab/cli` devDependency version (default defined in
   `template.yaml`).
 

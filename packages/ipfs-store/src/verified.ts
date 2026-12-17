@@ -1,4 +1,4 @@
-import type { IpfsClient } from "./index.js";
+import type { IpfsClient } from "./gateway.js";
 
 const verifiedClients = new WeakSet<IpfsClient>();
 

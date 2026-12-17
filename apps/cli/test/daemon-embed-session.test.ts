@@ -4315,4 +4315,120 @@ describe("daemon-embed-session (TC-E01..TC-E15)", () => {
       ).rejects.toMatchObject({ code: "EMBED_FORBIDDEN" });
     }
   }, 20_000);
+
+  it("tracks and awaits cascade embed cleanup, sweeps expired embed tokens, and aligns embedToken/viewGrant sliding TTL (ARCH-038)", async () => {
+    const dir = await createWorkDir("arch-038-lifecycle");
+    const consoleCid = await fakeCid("console-arch038");
+    const appCid = await fakeCid("child-arch038");
+    const assetCid = await fakeCid("assets-arch038");
+    const mocks: ManagedDaemonApp[] = [];
+    for (let i = 0; i < 4; i++)
+      mocks.push((await createMockChannelApp()).managed);
+    let idx = 0;
+    let seq = 0;
+    const registry = new SessionRegistry({
+      stateDir: join(dir, "state"),
+      maxSessions: 8,
+      embedLimits: { surfaceTokenTtlMs: 80 },
+      getDaemonPort: () => 41235,
+      getConfiguredConsoleCid: () => consoleCid,
+      isRunEmbedCapable: () => true,
+      isProcessAlive: () => true,
+      runHost: {
+        prepareRun: (params) => {
+          const runId = `run-arch038-${String(++seq)}`;
+          return Promise.resolve(
+            makePreparedRun({
+              runId,
+              origin: params.origin,
+              appCid: params.appCid ?? appCid,
+              dir,
+            }),
+          );
+        },
+        resolveAppAssetsBundle: () =>
+          Promise.resolve({
+            assetsBundleCid: assetCid,
+            htmlEntries: ["index.html"],
+          }),
+        runIpc: () => Promise.resolve(null),
+        finishRun: () => Promise.resolve({ exitCode: 0, record: {} as never }),
+        cancelRun: () => Promise.resolve({ exitCode: 1, record: {} as never }),
+      },
+      startManagedApp: () => mocks[idx++]!,
+    });
+    cleanups.push(async () => {
+      await registry.shutdown({ force: true });
+    });
+
+    const parent = (await registry.execSession({ app: consoleCid })).session;
+    const child = (await registry.execSession({ app: appCid })).session;
+    const handle = await registry.embedManager.openEmbed(
+      parent.sessionId,
+      { kind: "session", sessionId: child.sessionId },
+      { kind: "privileged-console" },
+    );
+
+    // 1. Sliding TTL alignment: verifying embedToken renews viewGrant past initial 80ms TTL
+    if (!("embedShellUrl" in handle)) {
+      throw new Error("Expected mcp-app embed handle.");
+    }
+    const embedToken = new URL(handle.embedShellUrl).searchParams.get(
+      "embedToken",
+    );
+    expect(embedToken).toBeTruthy();
+    const initialFramePath = registry.resolveViewFramePath(
+      child.sessionId,
+      handle.viewUri,
+      handle.embedId,
+    );
+    expect(initialFramePath).toContain("?viewGrant=");
+    const [grantPath, grantQuery] = initialFramePath!.split("?");
+    const grantKey = new URLSearchParams(grantQuery).get("viewGrant")!;
+
+    await new Promise((r) => setTimeout(r, 45));
+    const verifiedMid = registry.embedManager.verifyEmbedToken(
+      child.sessionId,
+      embedToken,
+    );
+    expect(verifiedMid.ok).toBe(true);
+
+    // Cross the original 80ms deadline (45 + 50 = 95ms > 80ms); both embedToken & viewGrant remain valid!
+    await new Promise((r) => setTimeout(r, 50));
+    expect(registry.resolveViewGrant(grantKey, grantPath!)).not.toBeNull();
+
+    // 2. After idling past the renewed TTL, sweepExpiredTokens proactively detaches expired attachments & clears viewGrants
+    await new Promise((r) => setTimeout(r, 110));
+    const swept = await registry.embedManager.sweepExpiredTokens();
+    expect(swept).toBe(1);
+    expect(registry.embedManager.getActiveAttachmentCount()).toBe(0);
+    expect(registry.resolveViewGrant(grantKey, grantPath!)).toBeNull();
+
+    // 3. Cascade embed cleanup triggered by endEmbedScope() / setStatus() is tracked and awaited
+    const handle2 = await registry.embedManager.openEmbed(
+      parent.sessionId,
+      { kind: "session", sessionId: child.sessionId },
+      { kind: "privileged-console" },
+    );
+    expect(registry.embedManager.getActiveAttachmentCount()).toBe(1);
+    let detachFinished = false;
+    const origDetach = registry.embedManager.detachAllForParent.bind(
+      registry.embedManager,
+    );
+    const detachSpy = vi
+      .spyOn(registry.embedManager, "detachAllForParent")
+      .mockImplementation(async (...args) => {
+        await new Promise((r) => setTimeout(r, 30));
+        await origDetach(...args);
+        detachFinished = true;
+      });
+    try {
+      await registry.endEmbedScope(parent.sessionId);
+      expect(detachFinished).toBe(true);
+      expect(registry.embedManager.getActiveAttachmentCount()).toBe(0);
+      expect(handle2.embedId).toBeTruthy();
+    } finally {
+      detachSpy.mockRestore();
+    }
+  });
 });

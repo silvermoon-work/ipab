@@ -20,6 +20,7 @@ vi.mock("../src/state-storage.js", () => ({
     mkdirSync(directory, { recursive: true });
     return join(directory, "state.sqlite");
   },
+  refreshVerifiedStateRoot() {},
 }));
 
 describe("lightweight swarm list", { tags: ["mock"] }, () => {

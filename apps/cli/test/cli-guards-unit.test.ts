@@ -33,10 +33,10 @@ import { jsonBundle } from "../src/swarm.js";
 import { exportFsTarget } from "../src/fs-export.js";
 import { privateDirectory, writePrivate } from "../src/swarm-files.js";
 import {
+  applyUnixfsMutations,
   decodeUnixfsDirectory,
   encodeUnixfsDirectory,
   listUnixfsDirectory,
-  setUnixfsPath,
   walkUnixfsNames,
 } from "../src/unixfs-tree.js";
 
@@ -161,7 +161,7 @@ describe("app-templates guards", { tags: ["unit"] }, () => {
     return memoryTree(all);
   };
 
-  it("rejects unknown templates, invalid legacy app names, and --param on legacy templates", async () => {
+  it("rejects unknown templates and retired ipab-template.json directories without .bundle.yaml", async () => {
     await expect(
       appTemplate(join(work, "missing-template"), "demo", {}),
     ).rejects.toThrow('Unknown template "');
@@ -170,17 +170,15 @@ describe("app-templates guards", { tags: ["unit"] }, () => {
     await mkdir(legacyDir);
     await writeFile(
       join(legacyDir, "ipab-template.json"),
-      JSON.stringify({ version: 1, files: [] }),
+      JSON.stringify({
+        version: 1,
+        files: [
+          { source: "package.txt", target: "package.json", render: true },
+        ],
+      }),
     );
-    await expect(appTemplate(legacyDir, "BadName", {})).rejects.toThrow(
-      "unscoped lowercase npm package name",
-    );
-    await expect(appTemplate(legacyDir, "node_modules", {})).rejects.toThrow(
-      "unscoped lowercase npm package name",
-    );
-    await expect(
-      appTemplate(legacyDir, "good-name", { parameters: ["a=b"] }),
-    ).rejects.toThrow("--param requires a Template Bundle");
+    await writeFile(join(legacyDir, "package.txt"), '{"name":"{{name}}"}');
+    await expect(appTemplate(legacyDir, "good-name", {})).rejects.toThrow();
   });
 
   it("enforces depth, path count, and Liquid rendering step limits in renderTemplate", async () => {
@@ -522,11 +520,13 @@ describe("unixfs-tree, ipc, and buildChain guards", { tags: ["unit"] }, () => {
     const emptyRoot = await encodeUnixfsDirectory([]);
     await store.put(emptyRoot.cid, emptyRoot.bytes);
 
-    let root = emptyRoot.cid;
-    root = (await setUnixfsPath(store, root, "a-raw", rawCid)).newRootCid;
-    root = (await setUnixfsPath(store, root, "b-file", fileCid)).newRootCid;
-    root = (await setUnixfsPath(store, root, "c-bundle", bundleDir.cid))
-      .newRootCid;
+    const root = (
+      await applyUnixfsMutations(store, emptyRoot.cid, [
+        { op: "set", path: "a-raw", targetCid: rawCid },
+        { op: "set", path: "b-file", targetCid: fileCid },
+        { op: "set", path: "c-bundle", targetCid: bundleDir.cid },
+      ])
+    ).newRootCid;
 
     // Manually attach a missing dag-pb child to trigger skippedSubtrees
     const rootDecoded = decodeUnixfsDirectory(

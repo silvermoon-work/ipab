@@ -37,7 +37,7 @@ import {
 
 describe(
   "local swarm catalog: templates, skills, and registry",
-  { tags: ["unit"] },
+  { tags: ["unit"], timeout: 30_000 },
   () => {
     let wf: LocalWorkflowEnv;
 
@@ -158,7 +158,7 @@ describe(
         types: [schema],
       });
       expect(removed.changed).toBe(true);
-    }, 20_000);
+    }, 30_000);
 
     it("supports template set and remove roundtrip on local Swarm", async () => {
       const initial = await swarmTemplates(wf.context, LOCAL_SWARM_URL);

@@ -48,6 +48,7 @@ import {
   unpublish,
   type SwarmContext,
 } from "../src/swarm.js";
+import { removeSwarmFsPath, setSwarmFsPath } from "../src/swarm-fs.js";
 import * as templateSources from "../src/template-source.js";
 import * as skillSources from "../src/skill-source.js";
 import { seedTemplateNames } from "../src/template-source.js";
@@ -675,11 +676,11 @@ describe("built-in local Swarm", { tags: ["mock"] }, () => {
     }
   });
 
-  it("propagates store.put failures cleanly during concurrent local Swarm seeding without persisting partial HEAD", async () => {
+  it("propagates stageBlocks failures cleanly during concurrent local Swarm seeding without persisting partial HEAD", async () => {
     const state = new State(work.stateDir);
     try {
-      vi.spyOn(work.store, "put").mockRejectedValueOnce(
-        new Error("simulated seed put failure"),
+      vi.spyOn(work.store, "stageBlocks").mockRejectedValueOnce(
+        new Error("simulated seed stage failure"),
       );
       await expect(
         inspectSwarmStatus(
@@ -692,8 +693,64 @@ describe("built-in local Swarm", { tags: ["mock"] }, () => {
           },
           LOCAL_SWARM_URL,
         ),
-      ).rejects.toThrow("simulated seed put failure");
+      ).rejects.toThrow("simulated seed stage failure");
       expect(state.localSwarmHead()).toBeUndefined();
+    } finally {
+      state.close();
+    }
+  });
+
+  it("stages blocks across ensureLocalSwarm, setSwarmFsPath, and removeSwarmFsPath to survive concurrent store.gc() (ARCH-020)", async () => {
+    const state = new State(work.stateDir);
+    try {
+      const ctx = localContext(work.store, state);
+      const rawPutSpy = vi.spyOn(work.store, "put");
+      const origStageBlocks = work.store.stageBlocks.bind(work.store);
+      let gcTriggeredDuringStage = 0;
+      vi.spyOn(work.store, "stageBlocks").mockImplementation(
+        async (session, blocks, options) => {
+          await origStageBlocks(session, blocks, options);
+          // Simulate concurrent POST /v1/store/gc right after staging blocks,
+          // before retain/HEAD commit finishes.
+          gcTriggeredDuringStage++;
+          await work.store.gc();
+        },
+      );
+
+      // 1. ensureLocalSwarm initializes via stageBlocks and survives mid-init gc().
+      const status = await inspectSwarmStatus(ctx, LOCAL_SWARM_URL);
+      expect(status.mode).toBe("local");
+      expect(gcTriggeredDuringStage).toBeGreaterThan(0);
+
+      // Prepare a pinned target block for setSwarmFsPath (--cid path).
+      const note = await content(work.store, "gc-race-note", {
+        title: "GC Race Note",
+      });
+      await work.store.pin(note.root);
+      rawPutSpy.mockClear();
+      const stageCountBeforeSet = gcTriggeredDuringStage;
+
+      // 2. setSwarmFsPath uses commitSwarmPaths auto-staging and survives concurrent gc().
+      const setRes = await setSwarmFsPath(
+        ctx,
+        LOCAL_SWARM_URL,
+        "notes/gc-race",
+        note.root,
+      );
+      expect(setRes.changed).toBe(true);
+      expect(gcTriggeredDuringStage).toBeGreaterThan(stageCountBeforeSet);
+      expect(rawPutSpy).not.toHaveBeenCalled();
+
+      // 3. removeSwarmFsPath uses commitSwarmPaths auto-staging and survives concurrent gc().
+      const stageCountBeforeRm = gcTriggeredDuringStage;
+      const rmRes = await removeSwarmFsPath(
+        ctx,
+        LOCAL_SWARM_URL,
+        "notes/gc-race",
+      );
+      expect(rmRes.changed).toBe(true);
+      expect(gcTriggeredDuringStage).toBeGreaterThan(stageCountBeforeRm);
+      expect(rawPutSpy).not.toHaveBeenCalled();
     } finally {
       state.close();
     }

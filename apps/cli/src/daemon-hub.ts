@@ -1,3 +1,4 @@
+import { link, lstat, mkdir } from "node:fs/promises";
 import { join } from "node:path";
 import * as dagCbor from "@ipld/dag-cbor";
 import * as dagPb from "@ipld/dag-pb";
@@ -15,7 +16,10 @@ import {
   type HubMemberSummary,
   type HubSnapshot,
 } from "@ipab/hub-protocol";
-import { extractBundleReferencedCids } from "@ipab/hub-protocol/unixfs";
+import {
+  DEFAULT_PROTECTED_ROOT_FILES,
+  extractBundleReferencedCids,
+} from "@ipab/hub-protocol/unixfs";
 import { IpfsStore } from "@ipab/ipfs-store";
 import { appSchemaCid } from "./app-definition.js";
 import { LOCAL_SWARM_ALIAS, LOCAL_SWARM_URL } from "./config.js";
@@ -28,12 +32,20 @@ import {
 import { exportFsTarget, type FsExportResult } from "./fs-export.js";
 import { HostError, pathConflictError, syntax } from "./host-error.js";
 import {
+  HubCacheManager,
+  type HubCacheGcResult,
+  type HubCacheReclaimResult,
+} from "./hub-cache.js";
+import {
   HubClient,
+  prefetchDagBlocks,
+  type HubBlockClient,
   type HubFsCatResult,
   type HubFsListEntry,
   type HubFsListResult,
   type HubFsStatResult,
   type HubUploadDagResult,
+  type VerifiedHubInfo,
 } from "./hub-client.js";
 import {
   getDefaultHubSwarmAlias,
@@ -71,13 +83,8 @@ import {
   resolveUnixfsPath,
 } from "./unixfs-tree.js";
 
-export const HUB_ROOT_METADATA_FILES = new Set([
-  ".bundle.yaml",
-  ".bundle-type.yaml",
-  "entry.json",
-  "index.json",
-  "data.json",
-]);
+export const HUB_ROOT_METADATA_FILES: ReadonlySet<string> =
+  DEFAULT_PROTECTED_ROOT_FILES;
 const ROOT_METADATA_FILES = HUB_ROOT_METADATA_FILES;
 
 const HUB_REGISTRY_LOCK = "hub-registry";
@@ -224,14 +231,72 @@ async function storeHasBlock(
   }
 }
 
+const HEALTH_WRITE_THROTTLE_MS = 30_000;
+const DEFAULT_HUB_BACKGROUND_SYNC_INTERVAL_MS = 60_000;
+
+async function tryHardlinkBlock(
+  sourceDataDir: string,
+  targetDataDir: string,
+  cidV1: string,
+): Promise<boolean> {
+  const srcPath = join(sourceDataDir, "blocks", cidV1);
+  const dstDir = join(targetDataDir, "blocks");
+  const dstPath = join(dstDir, cidV1);
+  try {
+    const dstInfo = await lstat(dstPath);
+    if (dstInfo.isFile() && !dstInfo.isSymbolicLink()) {
+      return true;
+    }
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException | undefined)?.code !== "ENOENT") {
+      return false;
+    }
+  }
+  try {
+    await mkdir(dstDir, { recursive: true });
+    await link(srcPath, dstPath);
+    return true;
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException | undefined)?.code;
+    if (code === "EEXIST") {
+      return true;
+    }
+    // EXDEV (cross-volume), EPERM, ENOTSUP, ENOENT -> fall back to targetStore.put().
+    return false;
+  }
+}
+
 export async function copyReachableBlocks(
   sourceStore: IpfsStore,
   targetStore: IpfsStore,
   rootCid: CID,
   signal?: AbortSignal,
+  options?: {
+    readonly prefetchBlocks?: HubBlockClient["prefetchBlocks"];
+    readonly hardlinkFromDir?: string;
+    readonly targetDataDir?: string;
+  },
 ): Promise<number> {
+  if (options?.prefetchBlocks) {
+    await prefetchDagBlocks(
+      sourceStore,
+      { prefetchBlocks: options.prefetchBlocks },
+      [rootCid],
+      {
+        includeBundleRefs: true,
+        includeDagCbor: true,
+        ...(signal ? { signal } : {}),
+      },
+    );
+  }
+
   const visited = new Set<string>();
   let copied = 0;
+  const canHardlink = Boolean(
+    options?.hardlinkFromDir &&
+    options.targetDataDir &&
+    options.hardlinkFromDir !== options.targetDataDir,
+  );
 
   const visit = async (cidInput: CID): Promise<void> => {
     signal?.throwIfAborted();
@@ -244,7 +309,17 @@ export async function copyReachableBlocks(
       key,
       signal ? { signal } : undefined,
     );
-    await targetStore.put(cid, bytes, signal ? { signal } : undefined);
+    let linked = false;
+    if (canHardlink) {
+      linked = await tryHardlinkBlock(
+        options!.hardlinkFromDir!,
+        options!.targetDataDir!,
+        key,
+      );
+    }
+    if (!linked) {
+      await targetStore.put(cid, bytes, signal ? { signal } : undefined);
+    }
     copied += 1;
 
     if (cid.code === dagPb.code) {
@@ -289,6 +364,42 @@ export interface DaemonHubManagerOptions {
   readonly mutex: InProcessKeyedMutex;
   readonly fetchImpl?: typeof fetch;
   readonly onDiagnostic?: (text: string) => void;
+  readonly maxCacheBytes?: number;
+  readonly requestTimeoutMs?: number;
+  readonly maxRetries?: number;
+  readonly retryBaseDelayMs?: number;
+  readonly retryMaxDelayMs?: number;
+  readonly onSwarmRemoved?: (entry: HubSwarmEntry) => void;
+}
+
+export interface HubVerifiedDirectorySession {
+  readonly swarm: string;
+  readonly alias: string;
+  readonly snapshotKey: string;
+  readonly paths: ResolvedSwarmRootPaths;
+  readonly appEntries: ReadonlyArray<{
+    readonly name: string;
+    readonly cid: string;
+  }>;
+  readonly bindings: ReadonlyArray<{
+    readonly schemaCid: string;
+    readonly appCid: string;
+  }>;
+  readonly typeSkills: ReadonlyArray<{
+    readonly schemaCid: string;
+    readonly cid: string;
+    readonly path: string;
+  }>;
+  readonly offline: boolean;
+  readonly readBlock: (
+    cid: string,
+    signal?: AbortSignal,
+  ) => Promise<Uint8Array>;
+  readonly prefetchBlocks?: (
+    cids: readonly (string | CID)[],
+    signal?: AbortSignal,
+  ) => Promise<void>;
+  readonly close: () => Promise<void>;
 }
 
 export interface HubJoinResult {
@@ -404,10 +515,41 @@ interface OfflineVerifiedState {
 
 export class DaemonHubManager {
   readonly stateDir: string;
+  readonly cacheManager: HubCacheManager;
   private readonly env: NodeJS.ProcessEnv;
   private readonly mutex: InProcessKeyedMutex;
   private readonly fetchImpl: typeof fetch | undefined;
   private readonly onDiagnostic: ((text: string) => void) | undefined;
+  private readonly requestTimeoutMs: number | undefined;
+  private readonly maxRetries: number | undefined;
+  private readonly retryBaseDelayMs: number | undefined;
+  private readonly retryMaxDelayMs: number | undefined;
+  private readonly onSwarmRemoved: ((entry: HubSwarmEntry) => void) | undefined;
+  private readonly clientPool = new Map<string, HubClient>();
+  private readonly inFlightVerifiedInfo = new Map<
+    string,
+    Promise<VerifiedHubInfo>
+  >();
+  private readonly lastPersistedHeadByAlias = new Map<
+    string,
+    {
+      readonly swarmId: string;
+      readonly authorityEpoch: number;
+      readonly seq: number;
+      readonly headCid: string;
+    }
+  >();
+  private readonly lastHealthyWriteByKey = new Map<
+    string,
+    {
+      readonly writtenAt: number;
+      readonly swarmId: string;
+      readonly seq: number;
+      readonly headCid: string;
+    }
+  >();
+  private bgSyncTimer: ReturnType<typeof setInterval> | undefined;
+  private bgSyncRunning = false;
 
   constructor(options: DaemonHubManagerOptions) {
     this.stateDir = options.stateDir;
@@ -415,18 +557,97 @@ export class DaemonHubManager {
     this.mutex = options.mutex;
     this.fetchImpl = options.fetchImpl;
     this.onDiagnostic = options.onDiagnostic;
+    this.requestTimeoutMs = options.requestTimeoutMs;
+    this.maxRetries = options.maxRetries;
+    this.retryBaseDelayMs = options.retryBaseDelayMs;
+    this.retryMaxDelayMs = options.retryMaxDelayMs;
+    this.onSwarmRemoved = options.onSwarmRemoved;
+    this.cacheManager = new HubCacheManager({
+      cacheDir: join(this.stateDir, "hub-cache"),
+      ...(options.maxCacheBytes !== undefined
+        ? { maxBytes: options.maxCacheBytes }
+        : {}),
+      env: this.env,
+    });
   }
 
   get cacheDir(): string {
     return join(this.stateDir, "hub-cache");
   }
 
-  private cacheLockKey(entry: { url: string; owner: string }): string {
-    return `hub-cache:${entry.url}\n${entry.owner}`;
+  private writeLockKey(entry: { url: string; owner: string }): string {
+    return `hub-write:${entry.url}\n${entry.owner}`;
   }
 
   private healthKey(entry: { url: string; owner: string }): string {
     return `${entry.url}\n${entry.owner}`;
+  }
+
+  private clientPoolKey(
+    entry: { url: string; owner: string; alias: string },
+    publicKey: string,
+    source: "daemon-hub" | "daemon-probe",
+  ): string {
+    return `${source}\n${entry.alias}\n${entry.url}\n${entry.owner}\n${publicKey}`;
+  }
+
+  private invalidateInMemorySwarm(entry: {
+    alias: string;
+    url: string;
+    owner: string;
+  }): void {
+    const hKey = this.healthKey(entry);
+    this.lastPersistedHeadByAlias.delete(entry.alias);
+    this.lastHealthyWriteByKey.delete(hKey);
+    for (const [key, client] of this.clientPool) {
+      if (key.includes(`\n${entry.url}\n${entry.owner}\n`)) {
+        this.clientPool.delete(key);
+        void client.close().catch(() => {});
+      }
+    }
+  }
+
+  private fetchVerifiedInfoCoalesced(
+    entry: HubSwarmEntry,
+    client: HubClient,
+    signal?: AbortSignal,
+  ): Promise<VerifiedHubInfo> {
+    const key = this.healthKey(entry);
+    const existing = this.inFlightVerifiedInfo.get(key);
+    if (existing) {
+      if (!signal) return existing;
+      signal.throwIfAborted();
+      return new Promise<VerifiedHubInfo>((resolve, reject) => {
+        const onAbort = () => {
+          const reason: unknown = signal.reason;
+          reject(
+            reason instanceof Error
+              ? reason
+              : new Error(typeof reason === "string" ? reason : "Aborted"),
+          );
+        };
+        signal.addEventListener("abort", onAbort, { once: true });
+        existing.then(
+          (val) => {
+            signal.removeEventListener("abort", onAbort);
+            resolve(val);
+          },
+          (err: unknown) => {
+            signal.removeEventListener("abort", onAbort);
+            reject(err instanceof Error ? err : new Error(String(err)));
+          },
+        );
+      });
+    }
+    const promise = client
+      .fetchVerifiedInfo(signal ? { signal } : undefined)
+      .finally(() => {
+        if (this.inFlightVerifiedInfo.get(key) === promise) {
+          this.inFlightVerifiedInfo.delete(key);
+        }
+      });
+    this.inFlightVerifiedInfo.set(key, promise);
+    return promise;
   }
 
   async list(): Promise<HubSwarmEntry[]> {
@@ -506,6 +727,7 @@ export class DaemonHubManager {
     const now = new Date().toISOString();
     const errMsg =
       cause instanceof Error ? cause.message : "Hub unreachable (offline).";
+    this.lastHealthyWriteByKey.delete(this.healthKey(entry));
     recordDiagnosticEvent(
       this.stateDir,
       {
@@ -618,7 +840,26 @@ export class DaemonHubManager {
       options?.createIdentity ?? false,
     );
     const healthKey = this.healthKey(entry);
-    return new HubClient({
+    const poolKey = !options?.skipOnVerifiedHead
+      ? this.clientPoolKey(entry, identity.publicKey, source)
+      : undefined;
+    if (poolKey) {
+      const existing = this.clientPool.get(poolKey);
+      if (existing) {
+        if (entry.knownAuthorityEpoch > existing.knownAuthorityEpoch) {
+          existing.knownAuthorityEpoch = entry.knownAuthorityEpoch;
+        }
+        if (
+          entry.lastSeq !== undefined &&
+          (existing.knownSeq === undefined || entry.lastSeq > existing.knownSeq)
+        ) {
+          existing.knownSeq = entry.lastSeq;
+          existing.knownHeadCid = entry.lastHeadCid;
+        }
+        return existing;
+      }
+    }
+    const client = new HubClient({
       url: entry.url,
       owner: entry.owner,
       identity,
@@ -630,8 +871,24 @@ export class DaemonHubManager {
         ? { knownHeadCid: entry.lastHeadCid }
         : {}),
       ...(this.fetchImpl ? { fetchImpl: this.fetchImpl } : {}),
+      ...(this.requestTimeoutMs !== undefined
+        ? { requestTimeoutMs: this.requestTimeoutMs }
+        : {}),
+      ...(this.maxRetries !== undefined ? { maxRetries: this.maxRetries } : {}),
+      ...(this.retryBaseDelayMs !== undefined
+        ? { retryBaseDelayMs: this.retryBaseDelayMs }
+        : {}),
+      ...(this.retryMaxDelayMs !== undefined
+        ? { retryMaxDelayMs: this.retryMaxDelayMs }
+        : {}),
+      onBlocksCached: (cids) => {
+        this.cacheManager.recordAccess(healthKey, cids);
+      },
       onObservation: (obs) => {
         const now = new Date().toISOString();
+        if (obs.status !== "succeeded") {
+          this.lastHealthyWriteByKey.delete(healthKey);
+        }
         recordDiagnosticEvent(
           this.stateDir,
           {
@@ -693,22 +950,71 @@ export class DaemonHubManager {
       ...(!options?.skipOnVerifiedHead
         ? {
             onVerifiedHead: async (verified) => {
-              const now = new Date().toISOString();
-              this.recordMergedHealth({
-                key: healthKey,
-                url: entry.url,
-                owner: entry.owner,
-                swarmId: verified.swarmId,
-                observedAt: now,
-                reachability: "ok",
-                trust: "ok",
-                read: "ok",
-                lastSeq: verified.seq,
-                lastHeadCid: verified.headCid,
-                outcome: "success",
-                errorCode: null,
-                errorMessage: null,
-              });
+              const nowMs = Date.now();
+              const prevHealthy = this.lastHealthyWriteByKey.get(healthKey);
+              const healthChanged =
+                !prevHealthy ||
+                prevHealthy.swarmId !== verified.swarmId ||
+                prevHealthy.seq !== verified.seq ||
+                prevHealthy.headCid !== verified.headCid ||
+                nowMs - prevHealthy.writtenAt >= HEALTH_WRITE_THROTTLE_MS;
+              if (healthChanged) {
+                const now = new Date(nowMs).toISOString();
+                this.recordMergedHealth({
+                  key: healthKey,
+                  url: entry.url,
+                  owner: entry.owner,
+                  swarmId: verified.swarmId,
+                  observedAt: now,
+                  reachability: "ok",
+                  trust: "ok",
+                  read: "ok",
+                  lastSeq: verified.seq,
+                  lastHeadCid: verified.headCid,
+                  outcome: "success",
+                  errorCode: null,
+                  errorMessage: null,
+                });
+                this.lastHealthyWriteByKey.set(healthKey, {
+                  writtenAt: nowMs,
+                  swarmId: verified.swarmId,
+                  seq: verified.seq,
+                  headCid: verified.headCid,
+                });
+              }
+
+              const prevPersisted = this.lastPersistedHeadByAlias.get(
+                entry.alias,
+              );
+              const entryAlreadyMatches =
+                entry.swarmId === verified.swarmId &&
+                entry.knownAuthorityEpoch >= verified.authorityEpoch &&
+                entry.lastSeq !== undefined &&
+                entry.lastSeq >= verified.seq &&
+                (entry.lastSeq > verified.seq ||
+                  entry.lastHeadCid === verified.headCid);
+              const cacheAlreadyMatches =
+                prevPersisted !== undefined &&
+                prevPersisted.swarmId === verified.swarmId &&
+                prevPersisted.authorityEpoch >= verified.authorityEpoch &&
+                prevPersisted.seq >= verified.seq &&
+                (prevPersisted.seq > verified.seq ||
+                  prevPersisted.headCid === verified.headCid);
+              if (entryAlreadyMatches || cacheAlreadyMatches) {
+                if (!prevPersisted) {
+                  this.lastPersistedHeadByAlias.set(entry.alias, {
+                    swarmId: verified.swarmId,
+                    authorityEpoch: Math.max(
+                      entry.knownAuthorityEpoch,
+                      verified.authorityEpoch,
+                    ),
+                    seq: entry.lastSeq ?? verified.seq,
+                    headCid: entry.lastHeadCid ?? verified.headCid,
+                  });
+                }
+                return;
+              }
+
               await this.mutex.run(HUB_REGISTRY_LOCK, async () => {
                 const current =
                   (await getHubSwarm(this.stateDir, entry.alias)) ?? entry;
@@ -721,23 +1027,43 @@ export class DaemonHubManager {
                 const nextHeadCid = keepExistingHead
                   ? current.lastHeadCid
                   : verified.headCid;
-                await saveHubSwarm(this.stateDir, {
-                  ...current,
-                  swarmId: verified.swarmId,
-                  knownAuthorityEpoch: Math.max(
-                    current.knownAuthorityEpoch,
-                    verified.authorityEpoch,
-                  ),
-                  ...(nextSeq !== undefined ? { lastSeq: nextSeq } : {}),
-                  ...(nextHeadCid !== undefined
-                    ? { lastHeadCid: nextHeadCid }
-                    : {}),
-                });
+                const nextEpoch = Math.max(
+                  current.knownAuthorityEpoch,
+                  verified.authorityEpoch,
+                );
+                const unchanged =
+                  current.swarmId === verified.swarmId &&
+                  current.knownAuthorityEpoch === nextEpoch &&
+                  current.lastSeq === nextSeq &&
+                  current.lastHeadCid === nextHeadCid;
+                if (!unchanged) {
+                  await saveHubSwarm(this.stateDir, {
+                    ...current,
+                    swarmId: verified.swarmId,
+                    knownAuthorityEpoch: nextEpoch,
+                    ...(nextSeq !== undefined ? { lastSeq: nextSeq } : {}),
+                    ...(nextHeadCid !== undefined
+                      ? { lastHeadCid: nextHeadCid }
+                      : {}),
+                  });
+                }
+                if (nextSeq !== undefined && nextHeadCid !== undefined) {
+                  this.lastPersistedHeadByAlias.set(entry.alias, {
+                    swarmId: verified.swarmId,
+                    authorityEpoch: nextEpoch,
+                    seq: nextSeq,
+                    headCid: nextHeadCid,
+                  });
+                }
               });
             },
           }
         : {}),
     });
+    if (poolKey) {
+      this.clientPool.set(poolKey, client);
+    }
+    return client;
   }
 
   async join(params: {
@@ -857,6 +1183,7 @@ export class DaemonHubManager {
 
       const identity = await accountIdentity(this.env, true);
       const pinnedSwarmId = swarmIdOpt ?? preExisting?.swarmId;
+      const healthKey = this.healthKey({ url, owner });
       const client = new HubClient({
         url,
         owner,
@@ -871,15 +1198,42 @@ export class DaemonHubManager {
           ? { knownHeadCid: preExisting.lastHeadCid }
           : {}),
         ...(this.fetchImpl ? { fetchImpl: this.fetchImpl } : {}),
+        ...(this.requestTimeoutMs !== undefined
+          ? { requestTimeoutMs: this.requestTimeoutMs }
+          : {}),
+        ...(this.maxRetries !== undefined
+          ? { maxRetries: this.maxRetries }
+          : {}),
+        ...(this.retryBaseDelayMs !== undefined
+          ? { retryBaseDelayMs: this.retryBaseDelayMs }
+          : {}),
+        ...(this.retryMaxDelayMs !== undefined
+          ? { retryMaxDelayMs: this.retryMaxDelayMs }
+          : {}),
+        onBlocksCached: (cids) => {
+          this.cacheManager.recordAccess(healthKey, cids);
+        },
       });
 
-      const verified = await this.mutex.run(
-        this.cacheLockKey({ url, owner }),
-        () =>
-          client.fetchVerifiedInfo(
-            params.signal ? { signal: params.signal } : undefined,
-          ),
-      );
+      let verified: VerifiedHubInfo;
+      try {
+        verified = await this.mutex.run(
+          this.writeLockKey({ url, owner }),
+          async () => {
+            const v = await client.fetchVerifiedInfo(
+              params.signal ? { signal: params.signal } : undefined,
+            );
+            await this.prefetchFsRootForOffline(
+              client,
+              v.snapshot.fsRootCid.toV1(),
+              params.signal,
+            ).catch(() => {});
+            return v;
+          },
+        );
+      } finally {
+        await client.close().catch(() => {});
+      }
 
       const now = new Date().toISOString();
       this.recordMergedHealth({
@@ -956,15 +1310,20 @@ export class DaemonHubManager {
         "hub",
       );
     }
-    return this.mutex.run(HUB_REGISTRY_LOCK, async () => {
-      const removed = await removeHubSwarm(this.stateDir, trimmed);
-      if (!removed) return undefined;
-      return {
-        removed: removed.alias,
-        url: removed.url,
-        hub: true,
-      };
-    });
+    const removed = await this.mutex.run(HUB_REGISTRY_LOCK, () =>
+      removeHubSwarm(this.stateDir, trimmed),
+    );
+    if (!removed) return undefined;
+    this.invalidateInMemorySwarm(removed);
+    await this.cacheManager
+      .reclaimSwarm(this.healthKey(removed))
+      .catch(() => {});
+    this.onSwarmRemoved?.(removed);
+    return {
+      removed: removed.alias,
+      url: removed.url,
+      hub: true,
+    };
   }
 
   async updateProfile(
@@ -977,7 +1336,7 @@ export class DaemonHubManager {
       syntax("Hub Swarm profile update requires a non-empty name.");
     }
     try {
-      return await this.mutex.run(this.cacheLockKey(entry), async () => {
+      return await this.mutex.run(this.writeLockKey(entry), async () => {
         const client = await this.createClient(entry, "daemon-hub");
         const receipt = await client.updateProfile({
           name,
@@ -1079,49 +1438,15 @@ export class DaemonHubManager {
     }
   }
 
-  private async readHubSwarmMetaOnline(
-    client: HubClient,
-    signal?: AbortSignal,
-  ): Promise<NonNullable<HubStatusResult["meta"]> | null> {
-    try {
-      const entryCat = await client.catTarget(
-        { path: "entry.json" },
-        signal ? { signal } : undefined,
-      );
-      const parsedEntry: unknown = JSON.parse(
-        new TextDecoder("utf-8", { fatal: true }).decode(entryCat.bytes),
-      );
-      const rootState = parseSwarmRootState(parsedEntry);
-      return resolveSwarmRootPaths(rootState);
-    } catch {
-      // Fall through to legacy .ipab/meta fallback.
-    }
-    try {
-      const metaCat = await client.catTarget(
-        { path: ".ipab/meta" },
-        signal ? { signal } : undefined,
-      );
-      return this.parseLegacyDotIpabMeta(metaCat.bytes);
-    } catch {
-      return null;
-    }
-  }
-
-  private async readOfflineUnixfsFile(
-    offline: OfflineVerifiedState,
+  private async readUnixfsFileFromStore(
+    store: IpfsStore,
+    fsRootCid: CID,
     path: string,
     signal?: AbortSignal,
   ): Promise<Uint8Array | null> {
-    const fileCid = await resolveUnixfsPath(
-      offline.store,
-      offline.fsRootCid,
-      path,
-    );
+    const fileCid = await resolveUnixfsPath(store, fsRootCid, path);
     if (!fileCid) return null;
-    const node = await offline.store.read(
-      fileCid,
-      signal ? { signal } : undefined,
-    );
+    const node = await store.read(fileCid, signal ? { signal } : undefined);
     if (node.type === "directory") return null;
     const chunks: Uint8Array[] = [];
     let total = 0;
@@ -1136,6 +1461,109 @@ export class DaemonHubManager {
       pos += chunk.byteLength;
     }
     return merged;
+  }
+
+  private async readHubSwarmMetaFromStore(
+    store: IpfsStore,
+    fsRootCid: CID,
+    signal?: AbortSignal,
+  ): Promise<NonNullable<HubStatusResult["meta"]> | null> {
+    try {
+      const entryBytes = await this.readUnixfsFileFromStore(
+        store,
+        fsRootCid,
+        "entry.json",
+        signal,
+      );
+      if (entryBytes) {
+        const parsedEntry: unknown = JSON.parse(
+          new TextDecoder("utf-8", { fatal: true }).decode(entryBytes),
+        );
+        const rootState = parseSwarmRootState(parsedEntry);
+        return resolveSwarmRootPaths(rootState);
+      }
+    } catch {
+      // Fall through to legacy .ipab/meta fallback.
+    }
+    try {
+      const metaBytes = await this.readUnixfsFileFromStore(
+        store,
+        fsRootCid,
+        ".ipab/meta",
+        signal,
+      );
+      return metaBytes ? this.parseLegacyDotIpabMeta(metaBytes) : null;
+    } catch {
+      return null;
+    }
+  }
+
+  /** Prefetch fsRootCid directory block and root metadata files so offline fallback remains usable after sync(). */
+  private async prefetchFsRootForOffline(
+    client: HubClient,
+    fsRootCid: CID,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    const { store, blockClient } = client.createHubStore();
+    try {
+      const rootCidV1 = fsRootCid.toV1();
+      await blockClient.prefetchBlocks(
+        [rootCidV1],
+        signal ? { signal } : undefined,
+      );
+      const rootBytes = await store.block.get(
+        rootCidV1.toString(),
+        signal ? { signal } : undefined,
+      );
+      const rootDir = decodeUnixfsDirectory(rootBytes);
+      // Prefetch all immediate children of fsRootCid (including entry.json, .bundle.yaml,
+      // .bundle-type.yaml, .ipab, and top-level entries) in a single batch so offline
+      // status() and root fsLs("") remain usable immediately after sync().
+      const immediateChildCids: CID[] = [];
+      for (const link of rootDir.links.values()) {
+        immediateChildCids.push(link.Hash.toV1());
+      }
+      if (immediateChildCids.length > 0) {
+        await blockClient.prefetchBlocks(
+          immediateChildCids,
+          signal ? { signal } : undefined,
+        );
+      }
+      const dotIpabLink = rootDir.links.get(".ipab");
+      if (dotIpabLink) {
+        try {
+          const dotIpabBytes = await store.block.get(
+            dotIpabLink.Hash.toV1().toString(),
+            signal ? { signal } : undefined,
+          );
+          const dotIpabDir = decodeUnixfsDirectory(dotIpabBytes);
+          const metaLink = dotIpabDir.links.get("meta");
+          if (metaLink) {
+            await blockClient.prefetchBlocks(
+              [metaLink.Hash.toV1()],
+              signal ? { signal } : undefined,
+            );
+          }
+        } catch {
+          // Best-effort legacy .ipab/meta prefetch.
+        }
+      }
+    } finally {
+      await store.close();
+    }
+  }
+
+  private async readOfflineUnixfsFile(
+    offline: OfflineVerifiedState,
+    path: string,
+    signal?: AbortSignal,
+  ): Promise<Uint8Array | null> {
+    return this.readUnixfsFileFromStore(
+      offline.store,
+      offline.fsRootCid,
+      path,
+      signal,
+    );
   }
 
   private async readHubSwarmMetaOffline(
@@ -1198,73 +1626,81 @@ export class DaemonHubManager {
   ): Promise<HubStatusResult> {
     const entry = await this.requireEntry(ref);
     try {
-      return await this.mutex.run(this.cacheLockKey(entry), async () => {
-        const client = await this.createClient(entry, "daemon-hub");
+      const client = await this.createClient(entry, "daemon-hub");
+      try {
+        const verified = await this.fetchVerifiedInfoCoalesced(
+          entry,
+          client,
+          options?.signal,
+        );
+        const fsRootCid = verified.snapshot.fsRootCid.toV1();
+        const { store } = client.createHubStore();
+        let meta: NonNullable<HubStatusResult["meta"]> | null;
         try {
-          const verified = await client.fetchVerifiedInfo(
-            options?.signal ? { signal: options.signal } : undefined,
-          );
-          const meta = await this.readHubSwarmMetaOnline(
-            client,
+          meta = await this.readHubSwarmMetaFromStore(
+            store,
+            fsRootCid,
             options?.signal,
           );
-          return {
-            mode: "hub" as const,
-            alias: entry.alias,
-            url: entry.url,
-            swarmId: verified.info.swarmId,
-            name: verified.info.name,
-            owner: verified.info.owner,
-            hubPublicKey: verified.info.hubPublicKey,
-            authorityEpoch: verified.authority.authorityEpoch,
-            seq: verified.info.seq,
-            headCid: verified.info.headCid,
-            fsRootCid: verified.snapshot.fsRootCid.toV1().toString(),
-            limits: verified.info.limits,
-            meta,
-          };
-        } catch (cause) {
-          if (!options?.refresh && isHubUnavailable(cause)) {
-            const offline = await this.openOfflineVerifiedState(
-              entry,
-              options?.signal,
-            );
-            if (offline) {
-              try {
-                const meta = await this.readHubSwarmMetaOffline(
-                  offline,
-                  options?.signal,
-                );
-                this.recordOfflineFallbackObservation(
-                  entry,
-                  "swarm.status",
-                  offline,
-                  cause,
-                );
-                return {
-                  mode: "hub" as const,
-                  alias: entry.alias,
-                  url: entry.url,
-                  swarmId: offline.swarmId,
-                  name: entry.alias,
-                  owner: entry.owner,
-                  hubPublicKey: null,
-                  authorityEpoch: offline.authority.authorityEpoch,
-                  seq: offline.seq,
-                  headCid: offline.headCid,
-                  fsRootCid: offline.fsRootCid.toString(),
-                  limits: { ...DEFAULT_HUB_LIMITS },
-                  meta,
-                  offline: true as const,
-                };
-              } finally {
-                await offline.store.close();
-              }
+        } finally {
+          await store.close();
+        }
+        return {
+          mode: "hub" as const,
+          alias: entry.alias,
+          url: entry.url,
+          swarmId: verified.info.swarmId,
+          name: verified.info.name,
+          owner: verified.info.owner,
+          hubPublicKey: verified.info.hubPublicKey,
+          authorityEpoch: verified.authority.authorityEpoch,
+          seq: verified.info.seq,
+          headCid: verified.info.headCid,
+          fsRootCid: fsRootCid.toString(),
+          limits: verified.info.limits,
+          meta,
+        };
+      } catch (cause) {
+        if (!options?.refresh && isHubUnavailable(cause)) {
+          const offline = await this.openOfflineVerifiedState(
+            entry,
+            options?.signal,
+          );
+          if (offline) {
+            try {
+              const meta = await this.readHubSwarmMetaOffline(
+                offline,
+                options?.signal,
+              );
+              this.recordOfflineFallbackObservation(
+                entry,
+                "swarm.status",
+                offline,
+                cause,
+              );
+              return {
+                mode: "hub" as const,
+                alias: entry.alias,
+                url: entry.url,
+                swarmId: offline.swarmId,
+                name: entry.alias,
+                owner: entry.owner,
+                hubPublicKey: null,
+                authorityEpoch: offline.authority.authorityEpoch,
+                seq: offline.seq,
+                headCid: offline.headCid,
+                fsRootCid: offline.fsRootCid.toString(),
+                limits: { ...DEFAULT_HUB_LIMITS },
+                meta,
+                offline: true as const,
+              };
+            } finally {
+              await offline.store.close();
             }
           }
-          throw cause;
         }
-      });
+        throw cause;
+      }
     } catch (cause) {
       wrapHubError(cause);
     }
@@ -1276,19 +1712,15 @@ export class DaemonHubManager {
   ): Promise<HubMembersResult> {
     const entry = await this.requireEntry(ref);
     try {
-      return await this.mutex.run(this.cacheLockKey(entry), async () => {
-        const client = await this.createClient(entry, "daemon-hub");
-        await client.fetchVerifiedInfo(
-          options?.signal ? { signal: options.signal } : undefined,
-        );
-        const result = await client.listMembers();
-        return {
-          mode: "hub" as const,
-          alias: entry.alias,
-          url: entry.url,
-          members: result.members,
-        };
-      });
+      const client = await this.createClient(entry, "daemon-hub");
+      await this.fetchVerifiedInfoCoalesced(entry, client, options?.signal);
+      const result = await client.listMembers();
+      return {
+        mode: "hub" as const,
+        alias: entry.alias,
+        url: entry.url,
+        members: result.members,
+      };
     } catch (cause) {
       wrapHubError(cause);
     }
@@ -1339,10 +1771,15 @@ export class DaemonHubManager {
     const entry = await this.requireEntry(ref);
     const previousHeadCid = entry.lastHeadCid ?? null;
     try {
-      return await this.mutex.run(this.cacheLockKey(entry), async () => {
+      return await this.mutex.run(this.writeLockKey(entry), async () => {
         const client = await this.createClient(entry, "daemon-hub");
         const verified = await client.fetchVerifiedInfo(
           options?.signal ? { signal: options.signal } : undefined,
+        );
+        await this.prefetchFsRootForOffline(
+          client,
+          verified.snapshot.fsRootCid.toV1(),
+          options?.signal,
         );
         return {
           swarm: entry.url,
@@ -1380,122 +1817,120 @@ export class DaemonHubManager {
   > {
     const entry = await this.requireEntry(ref);
     try {
-      return await this.mutex.run(this.cacheLockKey(entry), async () => {
-        const client = await this.createClient(entry, "daemon-hub");
-        try {
-          const result = await client.ls(params.path, {
-            all: Boolean(params.all),
-            recursive: Boolean(params.recursive),
-            ...(params.signal ? { signal: params.signal } : {}),
-          });
-          return {
-            ...result,
-            swarm: entry.url,
-            alias: entry.alias,
-            rootCid: result.fsRootCid,
-            all: Boolean(params.all),
-          };
-        } catch (cause) {
-          if (!params.refresh && isHubUnavailable(cause)) {
-            const offline = await this.openOfflineVerifiedState(
-              entry,
-              params.signal,
-            );
-            if (offline) {
-              try {
-                const normalized = normalizeSwarmFsPath(params.path ?? "", {
-                  allowRoot: true,
-                  allowTrailingSlash: true,
-                });
-                const targetCid = normalized.isRoot
-                  ? offline.fsRootCid
-                  : await resolveUnixfsPath(
-                      offline.store,
-                      offline.fsRootCid,
-                      normalized.path,
-                    );
-                if (!targetCid) {
-                  throw new HubError(
-                    404,
-                    "NOT_FOUND",
-                    `Path "${normalized.path}" does not exist.`,
-                  );
-                }
-                const entries: HubFsListEntry[] = [];
-                const walk = async (
-                  dirCid: CID,
-                  prefix: string,
-                ): Promise<void> => {
-                  const links = await listUnixfsDirectoryLinks(
+      const client = await this.createClient(entry, "daemon-hub");
+      try {
+        const result = await client.ls(params.path, {
+          all: Boolean(params.all),
+          recursive: Boolean(params.recursive),
+          ...(params.signal ? { signal: params.signal } : {}),
+        });
+        return {
+          ...result,
+          swarm: entry.url,
+          alias: entry.alias,
+          rootCid: result.fsRootCid,
+          all: Boolean(params.all),
+        };
+      } catch (cause) {
+        if (!params.refresh && isHubUnavailable(cause)) {
+          const offline = await this.openOfflineVerifiedState(
+            entry,
+            params.signal,
+          );
+          if (offline) {
+            try {
+              const normalized = normalizeSwarmFsPath(params.path ?? "", {
+                allowRoot: true,
+                allowTrailingSlash: true,
+              });
+              const targetCid = normalized.isRoot
+                ? offline.fsRootCid
+                : await resolveUnixfsPath(
                     offline.store,
-                    dirCid,
+                    offline.fsRootCid,
+                    normalized.path,
                   );
-                  const childEntries = [...links.entries()]
-                    .filter(
-                      ([name]) =>
-                        prefix !== "" ||
-                        Boolean(params.all) ||
-                        !ROOT_METADATA_FILES.has(name),
-                    )
-                    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
-                  for (const [name, link] of childEntries) {
-                    const entryPath = prefix ? `${prefix}/${name}` : name;
-                    const bytes = await offline.store.block.get(
-                      link.cid.toString(),
-                      params.signal ? { signal: params.signal } : undefined,
-                    );
-                    const classified = classifyUnixfsBlock(link.cid, bytes);
-                    entries.push({
-                      name,
-                      path: entryPath,
-                      cid: link.cid.toString(),
-                      kind: classified.kind,
-                      size: classified.size,
-                    });
-                    if (params.recursive && classified.kind === "directory") {
-                      await walk(link.cid, entryPath);
-                    }
-                  }
-                };
-                await walk(targetCid.toV1(), normalized.path);
-                this.recordOfflineFallbackObservation(
-                  entry,
-                  "fs.ls",
-                  offline,
-                  cause,
+              if (!targetCid) {
+                throw new HubError(
+                  404,
+                  "NOT_FOUND",
+                  `Path "${normalized.path}" does not exist.`,
                 );
-                return {
-                  path: normalized.path,
-                  kind: "directory" as const,
-                  entries,
-                  recursive: Boolean(params.recursive),
-                  truncated: false,
-                  skippedSubtrees: 0,
-                  seq: offline.seq,
-                  headCid: offline.headCid,
-                  fsRootCid: offline.fsRootCid.toString(),
-                  swarm: entry.url,
-                  alias: entry.alias,
-                  rootCid: offline.fsRootCid.toString(),
-                  all: Boolean(params.all),
-                  offline: true as const,
-                };
-              } catch (offlineErr) {
-                if (
-                  offlineErr instanceof HubError &&
-                  offlineErr.code === "NOT_FOUND"
-                ) {
-                  throw offlineErr;
-                }
-                // Missing cached blocks -> fall through to original HUB_UNAVAILABLE.
-              } finally {
-                await offline.store.close();
               }
+              const entries: HubFsListEntry[] = [];
+              const walk = async (
+                dirCid: CID,
+                prefix: string,
+              ): Promise<void> => {
+                const links = await listUnixfsDirectoryLinks(
+                  offline.store,
+                  dirCid,
+                );
+                const childEntries = [...links.entries()]
+                  .filter(
+                    ([name]) =>
+                      prefix !== "" ||
+                      Boolean(params.all) ||
+                      !ROOT_METADATA_FILES.has(name),
+                  )
+                  .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+                for (const [name, link] of childEntries) {
+                  const entryPath = prefix ? `${prefix}/${name}` : name;
+                  const bytes = await offline.store.block.get(
+                    link.cid.toString(),
+                    params.signal ? { signal: params.signal } : undefined,
+                  );
+                  const classified = classifyUnixfsBlock(link.cid, bytes);
+                  entries.push({
+                    name,
+                    path: entryPath,
+                    cid: link.cid.toString(),
+                    kind: classified.kind,
+                    size: classified.size,
+                  });
+                  if (params.recursive && classified.kind === "directory") {
+                    await walk(link.cid, entryPath);
+                  }
+                }
+              };
+              await walk(targetCid.toV1(), normalized.path);
+              this.recordOfflineFallbackObservation(
+                entry,
+                "fs.ls",
+                offline,
+                cause,
+              );
+              return {
+                path: normalized.path,
+                kind: "directory" as const,
+                entries,
+                recursive: Boolean(params.recursive),
+                truncated: false,
+                skippedSubtrees: 0,
+                seq: offline.seq,
+                headCid: offline.headCid,
+                fsRootCid: offline.fsRootCid.toString(),
+                swarm: entry.url,
+                alias: entry.alias,
+                rootCid: offline.fsRootCid.toString(),
+                all: Boolean(params.all),
+                offline: true as const,
+              };
+            } catch (offlineErr) {
+              if (
+                offlineErr instanceof HubError &&
+                offlineErr.code === "NOT_FOUND"
+              ) {
+                throw offlineErr;
+              }
+              // Missing cached blocks -> fall through to original HUB_UNAVAILABLE.
+            } finally {
+              await offline.store.close();
             }
           }
-          throw cause;
         }
-      });
+        throw cause;
+      }
     } catch (cause) {
       wrapHubError(cause);
     }
@@ -1519,81 +1954,65 @@ export class DaemonHubManager {
   > {
     const entry = await this.requireEntry(ref);
     try {
-      return await this.mutex.run(this.cacheLockKey(entry), async () => {
-        const client = await this.createClient(entry, "daemon-hub");
-        try {
-          const result = await client.stat(
-            params.path,
-            params.signal ? { signal: params.signal } : undefined,
+      const client = await this.createClient(entry, "daemon-hub");
+      try {
+        const result = await client.stat(
+          params.path,
+          params.signal ? { signal: params.signal } : undefined,
+        );
+        return {
+          ...result,
+          swarm: entry.url,
+          alias: entry.alias,
+          rootCid: result.fsRootCid,
+          snapshotVersion: "hub" as const,
+        };
+      } catch (cause) {
+        if (!params.refresh && isHubUnavailable(cause)) {
+          const offline = await this.openOfflineVerifiedState(
+            entry,
+            params.signal,
           );
-          return {
-            ...result,
-            swarm: entry.url,
-            alias: entry.alias,
-            rootCid: result.fsRootCid,
-            snapshotVersion: "hub" as const,
-          };
-        } catch (cause) {
-          if (!params.refresh && isHubUnavailable(cause)) {
-            const offline = await this.openOfflineVerifiedState(
-              entry,
-              params.signal,
-            );
-            if (offline) {
-              try {
-                const normalized = normalizeSwarmFsPath(params.path, {
-                  allowRoot: true,
-                  allowTrailingSlash: true,
-                });
-                const targetCid = normalized.isRoot
-                  ? offline.fsRootCid
-                  : await resolveUnixfsPath(
-                      offline.store,
-                      offline.fsRootCid,
-                      normalized.path,
-                    );
-                if (!targetCid) {
-                  throw new HubError(
-                    404,
-                    "NOT_FOUND",
-                    `Path "${normalized.path}" does not exist.`,
+          if (offline) {
+            try {
+              const normalized = normalizeSwarmFsPath(params.path, {
+                allowRoot: true,
+                allowTrailingSlash: true,
+              });
+              const targetCid = normalized.isRoot
+                ? offline.fsRootCid
+                : await resolveUnixfsPath(
+                    offline.store,
+                    offline.fsRootCid,
+                    normalized.path,
                   );
-                }
-                const bytes = await offline.store.block.get(
-                  targetCid.toString(),
-                  params.signal ? { signal: params.signal } : undefined,
+              if (!targetCid) {
+                throw new HubError(
+                  404,
+                  "NOT_FOUND",
+                  `Path "${normalized.path}" does not exist.`,
                 );
-                const classified = classifyUnixfsBlock(targetCid, bytes);
-                this.recordOfflineFallbackObservation(
-                  entry,
-                  "fs.stat",
-                  offline,
-                  cause,
-                );
-                if (classified.kind === "directory") {
-                  const dir = decodeUnixfsDirectory(bytes);
-                  return {
-                    path: normalized.path,
-                    cid: targetCid.toString(),
-                    kind: "directory" as const,
-                    size: null,
-                    isBundle: dir.links.has(".bundle.yaml"),
-                    entryCount: dir.links.size,
-                    seq: offline.seq,
-                    headCid: offline.headCid,
-                    fsRootCid: offline.fsRootCid.toString(),
-                    swarm: entry.url,
-                    alias: entry.alias,
-                    rootCid: offline.fsRootCid.toString(),
-                    snapshotVersion: "hub" as const,
-                    offline: true as const,
-                  };
-                }
+              }
+              const bytes = await offline.store.block.get(
+                targetCid.toString(),
+                params.signal ? { signal: params.signal } : undefined,
+              );
+              const classified = classifyUnixfsBlock(targetCid, bytes);
+              this.recordOfflineFallbackObservation(
+                entry,
+                "fs.stat",
+                offline,
+                cause,
+              );
+              if (classified.kind === "directory") {
+                const dir = decodeUnixfsDirectory(bytes);
                 return {
                   path: normalized.path,
                   cid: targetCid.toString(),
-                  kind: "file" as const,
-                  size: classified.size,
+                  kind: "directory" as const,
+                  size: null,
+                  isBundle: dir.links.has(".bundle.yaml"),
+                  entryCount: dir.links.size,
                   seq: offline.seq,
                   headCid: offline.headCid,
                   fsRootCid: offline.fsRootCid.toString(),
@@ -1603,21 +2022,35 @@ export class DaemonHubManager {
                   snapshotVersion: "hub" as const,
                   offline: true as const,
                 };
-              } catch (offlineErr) {
-                if (
-                  offlineErr instanceof HubError &&
-                  offlineErr.code === "NOT_FOUND"
-                ) {
-                  throw offlineErr;
-                }
-              } finally {
-                await offline.store.close();
               }
+              return {
+                path: normalized.path,
+                cid: targetCid.toString(),
+                kind: "file" as const,
+                size: classified.size,
+                seq: offline.seq,
+                headCid: offline.headCid,
+                fsRootCid: offline.fsRootCid.toString(),
+                swarm: entry.url,
+                alias: entry.alias,
+                rootCid: offline.fsRootCid.toString(),
+                snapshotVersion: "hub" as const,
+                offline: true as const,
+              };
+            } catch (offlineErr) {
+              if (
+                offlineErr instanceof HubError &&
+                offlineErr.code === "NOT_FOUND"
+              ) {
+                throw offlineErr;
+              }
+            } finally {
+              await offline.store.close();
             }
           }
-          throw cause;
         }
-      });
+        throw cause;
+      }
     } catch (cause) {
       wrapHubError(cause);
     }
@@ -1644,241 +2077,131 @@ export class DaemonHubManager {
   > {
     const entry = await this.requireEntry(ref);
     try {
-      return await this.mutex.run(this.cacheLockKey(entry), async () => {
-        const client = await this.createClient(entry, "daemon-hub");
-        const target = params.cid
-          ? {
-              cid: params.cid,
-              ...(params.subpath ? { subpath: params.subpath } : {}),
-            }
-          : { path: params.path ?? "" };
-        try {
-          const result = await client.catTarget(target, {
-            ...(params.offset !== undefined ? { offset: params.offset } : {}),
-            ...(params.limit !== undefined ? { limit: params.limit } : {}),
-            ...(params.raw !== undefined ? { raw: params.raw } : {}),
-            ...(params.signal ? { signal: params.signal } : {}),
-          });
-          return {
-            ...result,
-            swarm: entry.url,
-            alias: entry.alias,
-          };
-        } catch (cause) {
-          if (!params.refresh && isHubUnavailable(cause)) {
-            const offline = await this.openOfflineVerifiedState(
-              entry,
-              params.signal,
-            );
-            if (offline) {
-              try {
-                const offset = params.offset ?? 0;
-                const limit = params.limit;
-                const raw = Boolean(params.raw);
-                let targetCid: CID;
-                let displayPath: string;
-                if (params.cid) {
-                  const rootCid = CID.parse(params.cid).toV1();
-                  if (params.subpath) {
-                    const normalizedSub = normalizeSwarmFsPath(params.subpath, {
-                      allowRoot: false,
-                      allowTrailingSlash: false,
-                    });
-                    const resolved = await resolveUnixfsPath(
-                      offline.store,
-                      rootCid,
-                      normalizedSub.path,
-                    );
-                    if (!resolved) {
-                      throw new HubError(
-                        404,
-                        "NOT_FOUND",
-                        `Path "${normalizedSub.path}" does not exist under ${rootCid.toString()}.`,
-                      );
-                    }
-                    targetCid = resolved.toV1();
-                    displayPath = `ipfs://${rootCid.toString()}/${normalizedSub.path}`;
-                  } else {
-                    targetCid = rootCid;
-                    displayPath = `ipfs://${rootCid.toString()}`;
-                  }
-                } else {
-                  const normalized = normalizeSwarmFsPath(params.path ?? "", {
-                    allowRoot: true,
+      const client = await this.createClient(entry, "daemon-hub");
+      const target = params.cid
+        ? {
+            cid: params.cid,
+            ...(params.subpath ? { subpath: params.subpath } : {}),
+          }
+        : { path: params.path ?? "" };
+      try {
+        const result = await client.catTarget(target, {
+          ...(params.offset !== undefined ? { offset: params.offset } : {}),
+          ...(params.limit !== undefined ? { limit: params.limit } : {}),
+          ...(params.raw !== undefined ? { raw: params.raw } : {}),
+          ...(params.signal ? { signal: params.signal } : {}),
+        });
+        return {
+          ...result,
+          swarm: entry.url,
+          alias: entry.alias,
+        };
+      } catch (cause) {
+        if (!params.refresh && isHubUnavailable(cause)) {
+          const offline = await this.openOfflineVerifiedState(
+            entry,
+            params.signal,
+          );
+          if (offline) {
+            try {
+              const offset = params.offset ?? 0;
+              const limit = params.limit;
+              const raw = Boolean(params.raw);
+              let targetCid: CID;
+              let displayPath: string;
+              if (params.cid) {
+                const rootCid = CID.parse(params.cid).toV1();
+                if (params.subpath) {
+                  const normalizedSub = normalizeSwarmFsPath(params.subpath, {
+                    allowRoot: false,
                     allowTrailingSlash: false,
                   });
-                  displayPath = normalized.path || "/";
-                  if (normalized.isRoot) {
-                    targetCid = offline.fsRootCid;
-                  } else {
-                    const resolved = await resolveUnixfsPath(
-                      offline.store,
-                      offline.fsRootCid,
-                      normalized.path,
+                  const resolved = await resolveUnixfsPath(
+                    offline.store,
+                    rootCid,
+                    normalizedSub.path,
+                  );
+                  if (!resolved) {
+                    throw new HubError(
+                      404,
+                      "NOT_FOUND",
+                      `Path "${normalizedSub.path}" does not exist under ${rootCid.toString()}.`,
                     );
-                    if (!resolved) {
-                      throw new HubError(
-                        404,
-                        "NOT_FOUND",
-                        `Path "${normalized.path}" does not exist.`,
-                      );
-                    }
-                    targetCid = resolved.toV1();
                   }
+                  targetCid = resolved.toV1();
+                  displayPath = `ipfs://${rootCid.toString()}/${normalizedSub.path}`;
+                } else {
+                  targetCid = rootCid;
+                  displayPath = `ipfs://${rootCid.toString()}`;
                 }
+              } else {
+                const normalized = normalizeSwarmFsPath(params.path ?? "", {
+                  allowRoot: true,
+                  allowTrailingSlash: false,
+                });
+                displayPath = normalized.path || "/";
+                if (normalized.isRoot) {
+                  targetCid = offline.fsRootCid;
+                } else {
+                  const resolved = await resolveUnixfsPath(
+                    offline.store,
+                    offline.fsRootCid,
+                    normalized.path,
+                  );
+                  if (!resolved) {
+                    throw new HubError(
+                      404,
+                      "NOT_FOUND",
+                      `Path "${normalized.path}" does not exist.`,
+                    );
+                  }
+                  targetCid = resolved.toV1();
+                }
+              }
 
-                const sliceResult = (
-                  fullBytes: Uint8Array,
-                  cid: CID,
-                  kind: "file" | "cbor" | "other",
-                  entryPath?: string,
-                ) => {
-                  const end = limit !== undefined ? offset + limit : undefined;
-                  const sliced =
-                    offset >= fullBytes.byteLength
-                      ? new Uint8Array(0)
-                      : fullBytes.subarray(offset, end);
-                  const truncated =
-                    end !== undefined && end < fullBytes.byteLength;
-                  return {
-                    bytes: sliced,
-                    cid: cid.toString(),
-                    kind,
-                    path: displayPath,
-                    size: fullBytes.byteLength,
-                    offset,
-                    truncated,
-                    seq: offline.seq,
-                    headCid: offline.headCid,
-                    ...(entryPath !== undefined ? { entryPath } : {}),
-                    swarm: entry.url,
-                    alias: entry.alias,
-                    offline: true as const,
-                  };
+              const sliceResult = (
+                fullBytes: Uint8Array,
+                cid: CID,
+                kind: "file" | "cbor" | "other",
+                entryPath?: string,
+              ) => {
+                const end = limit !== undefined ? offset + limit : undefined;
+                const sliced =
+                  offset >= fullBytes.byteLength
+                    ? new Uint8Array(0)
+                    : fullBytes.subarray(offset, end);
+                const truncated =
+                  end !== undefined && end < fullBytes.byteLength;
+                return {
+                  bytes: sliced,
+                  cid: cid.toString(),
+                  kind,
+                  path: displayPath,
+                  size: fullBytes.byteLength,
+                  offset,
+                  truncated,
+                  seq: offline.seq,
+                  headCid: offline.headCid,
+                  ...(entryPath !== undefined ? { entryPath } : {}),
+                  swarm: entry.url,
+                  alias: entry.alias,
+                  offline: true as const,
                 };
+              };
 
-                const rootBytes = await offline.store.block.get(
-                  targetCid.toString(),
-                  params.signal ? { signal: params.signal } : undefined,
-                );
-                if (targetCid.code !== 0x55 && targetCid.code !== dagPb.code) {
-                  const kind =
-                    targetCid.code === dagCbor.code ? "cbor" : "other";
-                  if (!raw) {
-                    throw new HostError(
-                      `Target is a ${kind} IPLD block, not a UnixFS file. Pass --raw to output raw block bytes.`,
-                      1,
-                      "NOT_A_FILE",
-                      "state",
-                    );
-                  }
-                  this.recordOfflineFallbackObservation(
-                    entry,
-                    "fs.cat",
-                    offline,
-                    cause,
-                  );
-                  return sliceResult(rootBytes, targetCid, kind);
-                }
-
-                let fileCid = targetCid;
-                let fileBlockBytes = rootBytes;
-                let classified = classifyUnixfsBlock(fileCid, fileBlockBytes);
-                let entryPath: string | undefined;
-
-                if (classified.kind === "directory") {
-                  let resolvedEntryCid: CID | undefined;
-                  try {
-                    let bundleRoot = targetCid;
-                    if (!raw) {
-                      try {
-                        const unwrapped = await artifactValue(
-                          offline.store,
-                          targetCid.toString(),
-                        );
-                        const unwrappedCid = CID.parse(unwrapped).toV1();
-                        if (!unwrappedCid.equals(targetCid)) {
-                          bundleRoot = unwrappedCid;
-                        }
-                      } catch {
-                        // Not an Artifact bundle; inspect targetCid directly.
-                      }
-                    }
-                    const bundle = await openBundle(bundleRoot, {
-                      resolveCid: (cid, req) =>
-                        offline.store.block.get(cid.toString(), {
-                          ...(req.signal ? { signal: req.signal } : {}),
-                        }),
-                      ...(params.signal ? { signal: params.signal } : {}),
-                    });
-                    const contentFiles = bundle.files.filter(
-                      (file) =>
-                        file !== ".bundle.yaml" && file !== ".bundle-type.yaml",
-                    );
-                    if (
-                      contentFiles.length === 1 &&
-                      contentFiles[0] === bundle.manifest.entry
-                    ) {
-                      const candidate = await resolveUnixfsPath(
-                        offline.store,
-                        bundleRoot,
-                        bundle.manifest.entry,
-                      );
-                      if (candidate) {
-                        resolvedEntryCid = candidate.toV1();
-                        entryPath = bundle.manifest.entry;
-                      }
-                    }
-                  } catch {
-                    resolvedEntryCid = undefined;
-                  }
-                  if (!resolvedEntryCid) {
-                    throw new HostError(
-                      `Target is a directory. Use "ipab fs ls ${displayPath}" to list entries.`,
-                      1,
-                      "IS_DIRECTORY",
-                      "state",
-                    );
-                  }
-                  fileCid = resolvedEntryCid;
-                  fileBlockBytes = await offline.store.block.get(
-                    fileCid.toString(),
-                    params.signal ? { signal: params.signal } : undefined,
-                  );
-                  classified = classifyUnixfsBlock(fileCid, fileBlockBytes);
-                  if (classified.kind === "directory") {
-                    throw new HostError(
-                      `Target is a directory. Use "ipab fs ls ${displayPath}" to list entries.`,
-                      1,
-                      "IS_DIRECTORY",
-                      "state",
-                    );
-                  }
-                }
-
-                const node = await offline.store.read(
-                  fileCid,
-                  params.signal ? { signal: params.signal } : undefined,
-                );
-                if (node.type === "directory") {
+              const rootBytes = await offline.store.block.get(
+                targetCid.toString(),
+                params.signal ? { signal: params.signal } : undefined,
+              );
+              if (targetCid.code !== 0x55 && targetCid.code !== dagPb.code) {
+                const kind = targetCid.code === dagCbor.code ? "cbor" : "other";
+                if (!raw) {
                   throw new HostError(
-                    `Target is a directory. Use "ipab fs ls ${displayPath}" to list entries.`,
+                    `Target is a ${kind} IPLD block, not a UnixFS file. Pass --raw to output raw block bytes.`,
                     1,
-                    "IS_DIRECTORY",
+                    "NOT_A_FILE",
                     "state",
                   );
-                }
-                const chunks: Uint8Array[] = [];
-                let total = 0;
-                for await (const chunk of node.content()) {
-                  chunks.push(chunk);
-                  total += chunk.byteLength;
-                }
-                const fullBytes = new Uint8Array(total);
-                let pos = 0;
-                for (const chunk of chunks) {
-                  fullBytes.set(chunk, pos);
-                  pos += chunk.byteLength;
                 }
                 this.recordOfflineFallbackObservation(
                   entry,
@@ -1886,23 +2209,130 @@ export class DaemonHubManager {
                   offline,
                   cause,
                 );
-                return sliceResult(fullBytes, fileCid, "file", entryPath);
-              } catch (offlineErr) {
-                if (
-                  offlineErr instanceof HostError ||
-                  (offlineErr instanceof HubError &&
-                    offlineErr.code === "NOT_FOUND")
-                ) {
-                  throw offlineErr;
-                }
-              } finally {
-                await offline.store.close();
+                return sliceResult(rootBytes, targetCid, kind);
               }
+
+              let fileCid = targetCid;
+              let fileBlockBytes = rootBytes;
+              let classified = classifyUnixfsBlock(fileCid, fileBlockBytes);
+              let entryPath: string | undefined;
+
+              if (classified.kind === "directory") {
+                let resolvedEntryCid: CID | undefined;
+                try {
+                  let bundleRoot = targetCid;
+                  if (!raw) {
+                    try {
+                      const unwrapped = await artifactValue(
+                        offline.store,
+                        targetCid.toString(),
+                      );
+                      const unwrappedCid = CID.parse(unwrapped).toV1();
+                      if (!unwrappedCid.equals(targetCid)) {
+                        bundleRoot = unwrappedCid;
+                      }
+                    } catch {
+                      // Not an Artifact bundle; inspect targetCid directly.
+                    }
+                  }
+                  const bundle = await openBundle(bundleRoot, {
+                    resolveCid: (cid, req) =>
+                      offline.store.block.get(cid.toString(), {
+                        ...(req.signal ? { signal: req.signal } : {}),
+                      }),
+                    ...(params.signal ? { signal: params.signal } : {}),
+                  });
+                  const contentFiles = bundle.files.filter(
+                    (file) =>
+                      file !== ".bundle.yaml" && file !== ".bundle-type.yaml",
+                  );
+                  if (
+                    contentFiles.length === 1 &&
+                    contentFiles[0] === bundle.manifest.entry
+                  ) {
+                    const candidate = await resolveUnixfsPath(
+                      offline.store,
+                      bundleRoot,
+                      bundle.manifest.entry,
+                    );
+                    if (candidate) {
+                      resolvedEntryCid = candidate.toV1();
+                      entryPath = bundle.manifest.entry;
+                    }
+                  }
+                } catch {
+                  resolvedEntryCid = undefined;
+                }
+                if (!resolvedEntryCid) {
+                  throw new HostError(
+                    `Target is a directory. Use "ipab fs ls ${displayPath}" to list entries.`,
+                    1,
+                    "IS_DIRECTORY",
+                    "state",
+                  );
+                }
+                fileCid = resolvedEntryCid;
+                fileBlockBytes = await offline.store.block.get(
+                  fileCid.toString(),
+                  params.signal ? { signal: params.signal } : undefined,
+                );
+                classified = classifyUnixfsBlock(fileCid, fileBlockBytes);
+                if (classified.kind === "directory") {
+                  throw new HostError(
+                    `Target is a directory. Use "ipab fs ls ${displayPath}" to list entries.`,
+                    1,
+                    "IS_DIRECTORY",
+                    "state",
+                  );
+                }
+              }
+
+              const node = await offline.store.read(
+                fileCid,
+                params.signal ? { signal: params.signal } : undefined,
+              );
+              if (node.type === "directory") {
+                throw new HostError(
+                  `Target is a directory. Use "ipab fs ls ${displayPath}" to list entries.`,
+                  1,
+                  "IS_DIRECTORY",
+                  "state",
+                );
+              }
+              const chunks: Uint8Array[] = [];
+              let total = 0;
+              for await (const chunk of node.content()) {
+                chunks.push(chunk);
+                total += chunk.byteLength;
+              }
+              const fullBytes = new Uint8Array(total);
+              let pos = 0;
+              for (const chunk of chunks) {
+                fullBytes.set(chunk, pos);
+                pos += chunk.byteLength;
+              }
+              this.recordOfflineFallbackObservation(
+                entry,
+                "fs.cat",
+                offline,
+                cause,
+              );
+              return sliceResult(fullBytes, fileCid, "file", entryPath);
+            } catch (offlineErr) {
+              if (
+                offlineErr instanceof HostError ||
+                (offlineErr instanceof HubError &&
+                  offlineErr.code === "NOT_FOUND")
+              ) {
+                throw offlineErr;
+              }
+            } finally {
+              await offline.store.close();
             }
           }
-          throw cause;
         }
-      });
+        throw cause;
+      }
     } catch (cause) {
       wrapHubError(cause);
     }
@@ -1930,7 +2360,7 @@ export class DaemonHubManager {
   }> {
     const entry = await this.requireEntry(ref);
     try {
-      return await this.mutex.run(this.cacheLockKey(entry), async () => {
+      return await this.mutex.run(this.writeLockKey(entry), async () => {
         const client = await this.createClient(entry, "daemon-hub");
         // When writing a CID that exists in Daemon's local IpfsStore (e.g. App Session outputCid
         // or previously imported content), upload its reachable DAG blocks to the Hub first.
@@ -1985,7 +2415,7 @@ export class DaemonHubManager {
   }> {
     const entry = await this.requireEntry(ref);
     try {
-      return await this.mutex.run(this.cacheLockKey(entry), async () => {
+      return await this.mutex.run(this.writeLockKey(entry), async () => {
         const client = await this.createClient(entry, "daemon-hub");
         const result = await client.removePath(params.path, {
           ...(params.expect !== undefined ? { expect: params.expect } : {}),
@@ -2024,7 +2454,7 @@ export class DaemonHubManager {
   }> {
     const entry = await this.requireEntry(ref);
     try {
-      return await this.mutex.run(this.cacheLockKey(entry), async () => {
+      return await this.mutex.run(this.writeLockKey(entry), async () => {
         const client = await this.createClient(entry, "daemon-hub");
         const result = await client.publishSource(params.path, params.source, {
           ...(params.expect !== undefined ? { expect: params.expect } : {}),
@@ -2063,7 +2493,7 @@ export class DaemonHubManager {
   }> {
     const entry = await this.requireEntry(ref);
     try {
-      return await this.mutex.run(this.cacheLockKey(entry), async () => {
+      return await this.mutex.run(this.writeLockKey(entry), async () => {
         const client = await this.createClient(entry, "daemon-hub");
         const contentCidV1 = CID.parse(params.contentCid).toV1().toString();
         const artifactCidV1 = CID.parse(params.artifactCid).toV1().toString();
@@ -2122,103 +2552,101 @@ export class DaemonHubManager {
   > {
     const entry = await this.requireEntry(ref);
     try {
-      return await this.mutex.run(this.cacheLockKey(entry), async () => {
-        const client = await this.createClient(entry, "daemon-hub");
-        const target: { path?: string; cid?: string } = {
-          ...(params.path !== undefined ? { path: params.path } : {}),
-          ...(params.cid !== undefined ? { cid: params.cid } : {}),
+      const client = await this.createClient(entry, "daemon-hub");
+      const target: { path?: string; cid?: string } = {
+        ...(params.path !== undefined ? { path: params.path } : {}),
+        ...(params.cid !== undefined ? { cid: params.cid } : {}),
+      };
+      try {
+        const result = await client.exportTarget(target, params.destination, {
+          ...(params.raw !== undefined ? { raw: params.raw } : {}),
+          ...(params.signal ? { signal: params.signal } : {}),
+        });
+        return {
+          ...result,
+          destination: result.destination,
+          directory: result.directory,
+          swarm: entry.url,
+          alias: entry.alias,
         };
-        try {
-          const result = await client.exportTarget(target, params.destination, {
-            ...(params.raw !== undefined ? { raw: params.raw } : {}),
-            ...(params.signal ? { signal: params.signal } : {}),
-          });
-          return {
-            ...result,
-            destination: result.destination,
-            directory: result.directory,
-            swarm: entry.url,
-            alias: entry.alias,
-          };
-        } catch (cause) {
-          if (!params.refresh && isHubUnavailable(cause)) {
-            const offline = await this.openOfflineVerifiedState(
-              entry,
-              params.signal,
-            );
-            if (offline) {
-              try {
-                let targetCid: CID;
-                let sourcePath: string | undefined;
-                if (params.cid) {
-                  targetCid = CID.parse(params.cid).toV1();
-                  sourcePath = params.path;
-                } else {
-                  const normalized = normalizeSwarmFsPath(params.path ?? "", {
-                    allowRoot: true,
-                    allowTrailingSlash: true,
-                  });
-                  sourcePath = normalized.path;
-                  const resolved = normalized.isRoot
-                    ? offline.fsRootCid
-                    : await resolveUnixfsPath(
-                        offline.store,
-                        offline.fsRootCid,
-                        normalized.path,
-                      );
-                  if (!resolved) {
-                    throw new HubError(
-                      404,
-                      "NOT_FOUND",
-                      `Path "${normalized.path}" does not exist.`,
+      } catch (cause) {
+        if (!params.refresh && isHubUnavailable(cause)) {
+          const offline = await this.openOfflineVerifiedState(
+            entry,
+            params.signal,
+          );
+          if (offline) {
+            try {
+              let targetCid: CID;
+              let sourcePath: string | undefined;
+              if (params.cid) {
+                targetCid = CID.parse(params.cid).toV1();
+                sourcePath = params.path;
+              } else {
+                const normalized = normalizeSwarmFsPath(params.path ?? "", {
+                  allowRoot: true,
+                  allowTrailingSlash: true,
+                });
+                sourcePath = normalized.path;
+                const resolved = normalized.isRoot
+                  ? offline.fsRootCid
+                  : await resolveUnixfsPath(
+                      offline.store,
+                      offline.fsRootCid,
+                      normalized.path,
                     );
-                  }
-                  targetCid = resolved.toV1();
+                if (!resolved) {
+                  throw new HubError(
+                    404,
+                    "NOT_FOUND",
+                    `Path "${normalized.path}" does not exist.`,
+                  );
                 }
-
-                const exported = await exportFsTarget(
-                  offline.store,
-                  targetCid.toString(),
-                  {
-                    ...(params.destination !== undefined
-                      ? { output: params.destination }
-                      : {}),
-                    ...(params.raw !== undefined ? { raw: params.raw } : {}),
-                    ...(sourcePath !== undefined ? { sourcePath } : {}),
-                    ...(params.signal ? { signal: params.signal } : {}),
-                  },
-                );
-                this.recordOfflineFallbackObservation(
-                  entry,
-                  "get",
-                  offline,
-                  cause,
-                );
-                return {
-                  ...exported,
-                  directory: exported.destination,
-                  seq: offline.seq,
-                  headCid: offline.headCid,
-                  swarm: entry.url,
-                  alias: entry.alias,
-                  offline: true as const,
-                };
-              } catch (offlineErr) {
-                if (
-                  offlineErr instanceof HostError ||
-                  (offlineErr instanceof HubError &&
-                    offlineErr.code === "NOT_FOUND")
-                ) {
-                  throw offlineErr;
-                }
-              } finally {
-                await offline.store.close();
+                targetCid = resolved.toV1();
               }
+
+              const exported = await exportFsTarget(
+                offline.store,
+                targetCid.toString(),
+                {
+                  ...(params.destination !== undefined
+                    ? { output: params.destination }
+                    : {}),
+                  ...(params.raw !== undefined ? { raw: params.raw } : {}),
+                  ...(sourcePath !== undefined ? { sourcePath } : {}),
+                  ...(params.signal ? { signal: params.signal } : {}),
+                },
+              );
+              this.recordOfflineFallbackObservation(
+                entry,
+                "get",
+                offline,
+                cause,
+              );
+              return {
+                ...exported,
+                directory: exported.destination,
+                seq: offline.seq,
+                headCid: offline.headCid,
+                swarm: entry.url,
+                alias: entry.alias,
+                offline: true as const,
+              };
+            } catch (offlineErr) {
+              if (
+                offlineErr instanceof HostError ||
+                (offlineErr instanceof HubError &&
+                  offlineErr.code === "NOT_FOUND")
+              ) {
+                throw offlineErr;
+              }
+            } finally {
+              await offline.store.close();
             }
           }
-          throw cause;
         }
-      });
+        throw cause;
+      }
     } catch (cause) {
       wrapHubError(cause);
     }
@@ -2266,40 +2694,49 @@ export class DaemonHubManager {
         : entryOrRef;
     const rootCid =
       typeof cid === "string" ? CID.parse(cid).toV1() : cid.toV1();
+    const targetDataDir = targetStore.configuration.dataDir;
     try {
-      return await this.mutex.run(this.cacheLockKey(entry), async () => {
-        const client = await this.createClient(entry, "daemon-hub");
-        const { store: hubStore } = client.createHubStore();
-        try {
-          const copiedBlocks = await copyReachableBlocks(
-            hubStore,
-            targetStore,
-            rootCid,
-            options?.signal,
-          );
-          return { cid: rootCid.toString(), copiedBlocks };
-        } catch (cause) {
-          if (isHubUnavailable(cause)) {
-            const offlineStore = new IpfsStore({ dataDir: this.cacheDir });
-            try {
-              const copiedBlocks = await copyReachableBlocks(
-                offlineStore,
-                targetStore,
-                rootCid,
-                options?.signal,
-              );
-              return { cid: rootCid.toString(), copiedBlocks };
-            } catch {
-              // Fall through to original HUB_UNAVAILABLE.
-            } finally {
-              await offlineStore.close();
-            }
+      const client = await this.createClient(entry, "daemon-hub");
+      const { store: hubStore, blockClient } = client.createHubStore();
+      try {
+        const copiedBlocks = await copyReachableBlocks(
+          hubStore,
+          targetStore,
+          rootCid,
+          options?.signal,
+          {
+            prefetchBlocks: (cids, opts) =>
+              blockClient.prefetchBlocks(cids, opts),
+            hardlinkFromDir: this.cacheDir,
+            targetDataDir,
+          },
+        );
+        return { cid: rootCid.toString(), copiedBlocks };
+      } catch (cause) {
+        if (isHubUnavailable(cause)) {
+          const offlineStore = new IpfsStore({ dataDir: this.cacheDir });
+          try {
+            const copiedBlocks = await copyReachableBlocks(
+              offlineStore,
+              targetStore,
+              rootCid,
+              options?.signal,
+              {
+                hardlinkFromDir: this.cacheDir,
+                targetDataDir,
+              },
+            );
+            return { cid: rootCid.toString(), copiedBlocks };
+          } catch {
+            // Fall through to original HUB_UNAVAILABLE.
+          } finally {
+            await offlineStore.close();
           }
-          throw cause;
-        } finally {
-          await hubStore.close();
         }
-      });
+        throw cause;
+      } finally {
+        await hubStore.close();
+      }
     } catch (cause) {
       wrapHubError(cause);
     }
@@ -2874,16 +3311,205 @@ export class DaemonHubManager {
     readonly headCid: string;
     readonly authorityEpoch: number;
   }> {
-    return this.mutex.run(this.cacheLockKey(entry), async () => {
-      const client = await this.createClient(entry, "daemon-probe");
-      const verified = await client.fetchVerifiedInfo({ signal });
-      return {
-        swarmId: verified.info.swarmId,
-        seq: verified.snapshot.seq,
-        headCid: verified.info.headCid,
-        authorityEpoch: verified.authority.authorityEpoch,
-      };
-    });
+    const client = await this.createClient(entry, "daemon-probe");
+    const verified = await this.fetchVerifiedInfoCoalesced(
+      entry,
+      client,
+      signal,
+    );
+    return {
+      swarmId: verified.info.swarmId,
+      seq: verified.snapshot.seq,
+      headCid: verified.info.headCid,
+      authorityEpoch: verified.authority.authorityEpoch,
+    };
+  }
+
+  async openVerifiedDirectorySession(
+    ref: string,
+    options?: { readonly refresh?: boolean; readonly signal?: AbortSignal },
+  ): Promise<HubVerifiedDirectorySession> {
+    const entry = await this.requireEntry(ref);
+    const signal = options?.signal;
+    try {
+      const client = await this.createClient(entry, "daemon-hub");
+      let sessionStore: IpfsStore;
+      let fsRootCid: CID;
+      let offline = false;
+      let blockClient: HubBlockClient | undefined;
+      let meta: NonNullable<HubStatusResult["meta"]> | null;
+
+      try {
+        const verified = await this.fetchVerifiedInfoCoalesced(
+          entry,
+          client,
+          signal,
+        );
+        fsRootCid = verified.snapshot.fsRootCid.toV1();
+        const hubStore = client.createHubStore();
+        sessionStore = hubStore.store;
+        blockClient = hubStore.blockClient;
+        meta = await this.readHubSwarmMetaFromStore(
+          sessionStore,
+          fsRootCid,
+          signal,
+        );
+      } catch (cause) {
+        if (!options?.refresh && isHubUnavailable(cause)) {
+          const offlineState = await this.openOfflineVerifiedState(
+            entry,
+            signal,
+          );
+          if (offlineState) {
+            offline = true;
+            sessionStore = offlineState.store;
+            fsRootCid = offlineState.fsRootCid;
+            this.recordOfflineFallbackObservation(
+              entry,
+              "swarm.directory",
+              offlineState,
+              cause,
+            );
+            meta = await this.readHubSwarmMetaOffline(offlineState, signal);
+          } else {
+            throw cause;
+          }
+        } else {
+          throw cause;
+        }
+      }
+
+      try {
+        const bindingPath =
+          meta?.bindingPath ?? meta?.registryPath ?? DEFAULT_SWARM_BINDING_PATH;
+        const paths: ResolvedSwarmRootPaths = {
+          appPath: meta?.appPath ?? DEFAULT_SWARM_APP_PATH,
+          bindingPath,
+          skillPath: meta?.skillPath ?? DEFAULT_SWARM_SKILL_PATH,
+          templatePath: meta?.templatePath ?? DEFAULT_SWARM_TEMPLATE_PATH,
+        };
+        const typesPath = `${paths.skillPath}/types`;
+
+        const listDirectoryLinksSafe = async (
+          dirPath: string,
+        ): Promise<Map<string, { cid: CID; tsize: number | undefined }>> => {
+          try {
+            const targetCid = await resolveUnixfsPath(
+              sessionStore,
+              fsRootCid,
+              dirPath,
+            );
+            if (!targetCid) return new Map();
+            return await listUnixfsDirectoryLinks(sessionStore, targetCid);
+          } catch {
+            signal?.throwIfAborted();
+            return new Map();
+          }
+        };
+
+        const [appLinks, bindingLinks, typeSkillLinks] = await Promise.all([
+          listDirectoryLinksSafe(paths.appPath),
+          listDirectoryLinksSafe(paths.bindingPath),
+          listDirectoryLinksSafe(typesPath),
+        ]);
+
+        const appEntries: Array<{ name: string; cid: string }> = [];
+        for (const [name, link] of appLinks) {
+          try {
+            validateAppName(name);
+          } catch {
+            continue;
+          }
+          appEntries.push({ name, cid: link.cid.toV1().toString() });
+        }
+        appEntries.sort((a, b) =>
+          a.name < b.name ? -1 : a.name > b.name ? 1 : 0,
+        );
+
+        const bindings: Array<{ schemaCid: string; appCid: string }> = [];
+        for (const [name, link] of bindingLinks) {
+          let canonicalSchema: string;
+          try {
+            canonicalSchema = exactCid(name, true);
+          } catch {
+            continue;
+          }
+          if (canonicalSchema !== name) continue;
+          bindings.push({
+            schemaCid: canonicalSchema,
+            appCid: link.cid.toV1().toString(),
+          });
+        }
+        bindings.sort((a, b) => a.schemaCid.localeCompare(b.schemaCid));
+
+        const typeSkills: Array<{
+          schemaCid: string;
+          cid: string;
+          path: string;
+        }> = [];
+        for (const [name, link] of typeSkillLinks) {
+          let canonicalSchema: string;
+          try {
+            canonicalSchema = exactCid(name, true);
+          } catch {
+            continue;
+          }
+          if (canonicalSchema !== name) continue;
+          typeSkills.push({
+            schemaCid: canonicalSchema,
+            cid: link.cid.toV1().toString(),
+            path: `${typesPath}/${canonicalSchema}`,
+          });
+        }
+        typeSkills.sort((a, b) =>
+          a.schemaCid < b.schemaCid ? -1 : a.schemaCid > b.schemaCid ? 1 : 0,
+        );
+
+        let closed = false;
+        return {
+          swarm: entry.url,
+          alias: entry.alias,
+          snapshotKey: fsRootCid.toString(),
+          paths,
+          appEntries,
+          bindings,
+          typeSkills,
+          offline,
+          readBlock: (cid, blockSignal) => {
+            const effectiveSignal = blockSignal ?? signal;
+            return sessionStore.block.get(
+              cid,
+              effectiveSignal ? { signal: effectiveSignal } : undefined,
+            );
+          },
+          ...(blockClient
+            ? {
+                prefetchBlocks: async (
+                  cids: readonly (string | CID)[],
+                  prefetchSignal?: AbortSignal,
+                ) => {
+                  const effectiveSignal = prefetchSignal ?? signal;
+                  await blockClient.prefetchBlocks(
+                    cids,
+                    effectiveSignal ? { signal: effectiveSignal } : undefined,
+                  );
+                },
+              }
+            : {}),
+          close: async () => {
+            if (closed) return;
+            closed = true;
+            await sessionStore.close().catch(() => {});
+          },
+        };
+      } catch (error) {
+        await sessionStore.close().catch(() => {});
+        throw error;
+      }
+    } catch (cause) {
+      if (cause instanceof HostError) throw cause;
+      wrapHubError(cause);
+    }
   }
 
   async withVerifiedFsStore<T>(
@@ -2893,49 +3519,162 @@ export class DaemonHubManager {
       readonly store: IpfsStore;
       readonly fsRootCid: CID;
       readonly source: "network" | "offline-cache";
+      readonly prefetchBlocks?: HubBlockClient["prefetchBlocks"];
     }) => Promise<T>,
+    options?: { readonly refresh?: boolean },
   ): Promise<T> {
     try {
-      return await this.mutex.run(this.cacheLockKey(entry), async () => {
-        const client = await this.createClient(entry, "daemon-hub");
+      const client = await this.createClient(entry, "daemon-hub");
+      try {
+        const verified = options?.refresh
+          ? await client.fetchVerifiedInfo(signal ? { signal } : undefined)
+          : await this.fetchVerifiedInfoCoalesced(entry, client, signal);
+        const fsRootCid = verified.snapshot.fsRootCid.toV1();
+        const { store, blockClient } = client.createHubStore();
         try {
-          const verified = await client.fetchVerifiedInfo(
-            signal ? { signal } : undefined,
-          );
-          const fsRootCid = verified.snapshot.fsRootCid.toV1();
-          const { store } = client.createHubStore();
-          try {
-            return await action({ store, fsRootCid, source: "network" });
-          } finally {
-            await store.close();
-          }
-        } catch (cause) {
-          if (isHubUnavailable(cause)) {
-            const offline = await this.openOfflineVerifiedState(entry, signal);
-            if (offline) {
-              try {
-                this.recordOfflineFallbackObservation(
-                  entry,
-                  "console.fs",
-                  offline,
-                  cause,
-                );
-                return await action({
-                  store: offline.store,
-                  fsRootCid: offline.fsRootCid,
-                  source: "offline-cache",
-                });
-              } finally {
-                await offline.store.close();
-              }
+          return await action({
+            store,
+            fsRootCid,
+            source: "network",
+            prefetchBlocks: (cids, opts) =>
+              blockClient.prefetchBlocks(cids, opts),
+          });
+        } finally {
+          await store.close();
+        }
+      } catch (cause) {
+        if (!options?.refresh && isHubUnavailable(cause)) {
+          const offline = await this.openOfflineVerifiedState(entry, signal);
+          if (offline) {
+            try {
+              this.recordOfflineFallbackObservation(
+                entry,
+                "console.fs",
+                offline,
+                cause,
+              );
+              return await action({
+                store: offline.store,
+                fsRootCid: offline.fsRootCid,
+                source: "offline-cache",
+              });
+            } finally {
+              await offline.store.close();
             }
           }
-          throw cause;
         }
-      });
+        throw cause;
+      }
     } catch (cause) {
       if (cause instanceof HostError) throw cause;
       wrapHubError(cause);
     }
+  }
+
+  async gcCache(options?: {
+    readonly maxBytes?: number;
+  }): Promise<HubCacheGcResult> {
+    const entries = await this.list();
+    const activeSwarmKeys = new Set<string>();
+    const protectedCids = new Set<string>();
+
+    const offlineStore = new IpfsStore({ dataDir: this.cacheDir });
+    try {
+      for (const entry of entries) {
+        activeSwarmKeys.add(this.healthKey(entry));
+        if (!entry.lastHeadCid) continue;
+        try {
+          const headCid = CID.parse(entry.lastHeadCid).toV1();
+          protectedCids.add(headCid.toString());
+          const headBytes = await offlineStore.block.get(headCid.toString());
+          const head = decodeDagCborBlock<HubHead>(headCid, headBytes);
+          if (CID.asCID(head.current)) {
+            const snapshotCid = head.current.toV1();
+            protectedCids.add(snapshotCid.toString());
+            const snapshotBytes = await offlineStore.block.get(
+              snapshotCid.toString(),
+            );
+            const snapshot = decodeDagCborBlock<HubSnapshot>(
+              snapshotCid,
+              snapshotBytes,
+            );
+            if (CID.asCID(snapshot.authorityCid)) {
+              protectedCids.add(snapshot.authorityCid.toV1().toString());
+            }
+            if (CID.asCID(snapshot.fsRootCid)) {
+              protectedCids.add(snapshot.fsRootCid.toV1().toString());
+            }
+          }
+        } catch {
+          // Skip incomplete or uncached head pointers.
+        }
+      }
+    } finally {
+      await offlineStore.close().catch(() => {});
+    }
+
+    return this.cacheManager.gc({
+      activeSwarmKeys,
+      protectedCids,
+      ...(options?.maxBytes !== undefined
+        ? { maxBytes: options.maxBytes }
+        : {}),
+    });
+  }
+
+  async reclaimSwarmCache(entry: {
+    url: string;
+    owner: string;
+  }): Promise<HubCacheReclaimResult> {
+    return this.cacheManager.reclaimSwarm(this.healthKey(entry));
+  }
+
+  startBackgroundSync(options?: {
+    readonly intervalMs?: number;
+    readonly onHeadChanged?: (result: HubSyncResult) => void;
+  }): void {
+    this.stopBackgroundSync();
+    const intervalMs =
+      options?.intervalMs ?? DEFAULT_HUB_BACKGROUND_SYNC_INTERVAL_MS;
+    if (!Number.isFinite(intervalMs) || intervalMs <= 0) return;
+    this.bgSyncTimer = setInterval(() => {
+      if (this.bgSyncRunning) return;
+      this.bgSyncRunning = true;
+      void (async () => {
+        try {
+          const entries = await this.list();
+          for (const entry of entries) {
+            try {
+              const res = await this.sync(entry.alias);
+              if (res.updated) {
+                options?.onHeadChanged?.(res);
+              }
+            } catch {
+              // Background sync is best-effort; errors are already recorded in diagnostics/health.
+            }
+          }
+        } catch {
+          // Ignore registry read failures during background tick.
+        } finally {
+          this.bgSyncRunning = false;
+        }
+      })();
+    }, intervalMs);
+    this.bgSyncTimer.unref();
+  }
+
+  stopBackgroundSync(): void {
+    if (this.bgSyncTimer) {
+      clearInterval(this.bgSyncTimer);
+      this.bgSyncTimer = undefined;
+    }
+  }
+
+  async close(): Promise<void> {
+    this.stopBackgroundSync();
+    const clients = [...this.clientPool.values()];
+    this.clientPool.clear();
+    await Promise.allSettled(clients.map((client) => client.close()));
+    await this.cacheManager.close();
   }
 }

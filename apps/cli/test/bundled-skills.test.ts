@@ -26,7 +26,11 @@ vi.mock("../src/skill-source.js", () => ({
 }));
 vi.mock("../src/identity.js", async (original) => {
   const identity = await original<typeof Identity>();
-  return { ...identity, secureNew: identity.protectedPath };
+  return {
+    ...identity,
+    secureNew: identity.protectedPath,
+    verifyAccountOnlyPaths: () => Promise.resolve(),
+  };
 });
 
 describe("bundled IPAB Skill setup", { tags: ["mock"] }, () => {

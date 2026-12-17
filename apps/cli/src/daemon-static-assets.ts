@@ -1,6 +1,98 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
+import { Readable } from "node:stream";
+import { pipeline } from "node:stream/promises";
 import { CID } from "multiformats/cid";
 import type { SessionRegistry } from "./daemon-session-registry.js";
+
+export type ParsedHttpRange =
+  | { readonly kind: "full" }
+  | {
+      readonly kind: "partial";
+      readonly start: number;
+      readonly end: number;
+      readonly length: number;
+    }
+  | { readonly kind: "unsatisfiable" };
+
+/**
+ * Parses an HTTP `Range` request header according to RFC 9110 §14.1.2.
+ *
+ * - Missing header -> `full` (`200 OK`)
+ * - Multi-range (comma-separated) -> `full` (`200 OK`, ignored per RFC 9110)
+ * - 0-byte representation with any single range -> `unsatisfiable` (`416`)
+ * - Single valid byte range -> `partial` (`206 Partial Content`)
+ * - Syntactically invalid or out-of-bounds single range -> `unsatisfiable` (`416`)
+ */
+export function parseHttpRangeHeader(
+  header: string | undefined,
+  totalSize: number,
+): ParsedHttpRange {
+  if (header === undefined) {
+    return { kind: "full" };
+  }
+  const trimmed = header.trim();
+  if (!/^bytes=/i.test(trimmed)) {
+    return { kind: "unsatisfiable" };
+  }
+  const spec = trimmed.slice(6).trim();
+  if (spec.length === 0) {
+    return { kind: "unsatisfiable" };
+  }
+  const parts = spec.split(",");
+  if (parts.length > 1) {
+    return { kind: "full" };
+  }
+  if (totalSize === 0) {
+    return { kind: "unsatisfiable" };
+  }
+  const single = parts[0]!.trim();
+  const match = /^(\d*)-(\d*)$/.exec(single);
+  if (!match) {
+    return { kind: "unsatisfiable" };
+  }
+  const startRaw = match[1]!;
+  const endRaw = match[2]!;
+  if (startRaw.length === 0 && endRaw.length === 0) {
+    return { kind: "unsatisfiable" };
+  }
+
+  let start: number;
+  let end: number;
+  if (startRaw.length === 0) {
+    const suffix = Number(endRaw);
+    if (!Number.isSafeInteger(suffix) || suffix <= 0) {
+      return { kind: "unsatisfiable" };
+    }
+    start = Math.max(0, totalSize - suffix);
+    end = totalSize - 1;
+  } else if (endRaw.length === 0) {
+    start = Number(startRaw);
+    if (!Number.isSafeInteger(start) || start < 0 || start >= totalSize) {
+      return { kind: "unsatisfiable" };
+    }
+    end = totalSize - 1;
+  } else {
+    start = Number(startRaw);
+    end = Number(endRaw);
+    if (
+      !Number.isSafeInteger(start) ||
+      !Number.isSafeInteger(end) ||
+      start < 0 ||
+      start >= totalSize ||
+      end < start
+    ) {
+      return { kind: "unsatisfiable" };
+    }
+    end = Math.min(end, totalSize - 1);
+  }
+
+  return {
+    kind: "partial",
+    start,
+    end,
+    length: end - start + 1,
+  };
+}
 
 export const STATIC_ASSET_ROUTE_PREFIX = "/ui/r/" as const;
 const PREVIEW_THUMBNAIL_CSP_PREFIX = "/ui/preview/thumbnail/" as const;
@@ -439,61 +531,164 @@ export async function handleStaticAssetRequest(
   }
 
   const maxBytes = options.maxBytes ?? DEFAULT_MAX_STATIC_ASSET_BYTES;
-  const result = await registry.readActiveAssetBundleFile(
-    canonicalCid,
-    relPath,
-    { maxBytes },
-  );
-
-  if (result.kind === "not-found" || result.kind === "directory") {
-    writePlain(response, 404, "Not Found");
-    return true;
-  }
-  if (result.kind === "too-large") {
-    writePlain(response, 413, "Payload Too Large");
-    return true;
-  }
-
-  let cspPolicyInput: Partial<StaticAssetCspPolicy> = {
-    allowEmbedFrames: false,
+  const abortController = new AbortController();
+  const onDisconnect = () => {
+    if (!response.writableEnded) {
+      abortController.abort(new Error("Client disconnected."));
+    }
   };
-  if (hasGrantParam) {
-    const resolvedGrant = resolveGrant();
-    if (resolvedGrant === null) {
+  if (typeof request.on === "function") {
+    request.on("close", onDisconnect);
+  }
+  if (typeof response.on === "function") {
+    response.on("close", onDisconnect);
+  }
+
+  try {
+    let result: Awaited<
+      ReturnType<SessionRegistry["readActiveAssetBundleFile"]>
+    >;
+    try {
+      result = await registry.readActiveAssetBundleFile(canonicalCid, relPath, {
+        maxBytes,
+        signal: abortController.signal,
+      });
+    } catch (cause) {
+      if (abortController.signal.aborted) {
+        return true;
+      }
+      throw cause;
+    }
+
+    if (abortController.signal.aborted) {
+      return true;
+    }
+
+    if (result.kind === "not-found" || result.kind === "directory") {
       writePlain(response, 404, "Not Found");
       return true;
     }
-    cspPolicyInput = {
-      allowEmbedFrames: resolvedGrant.allowEmbedFrames,
-      staticAssetsPrefix: resolvedGrant.staticAssetsPrefix,
-      staticDocumentPrefix: resolvedGrant.staticDocumentPrefix,
+    if (result.kind === "too-large") {
+      writePlain(response, 413, "Payload Too Large");
+      return true;
+    }
+
+    const totalSize =
+      result.kind === "file" ? result.bytes.byteLength : result.size;
+    if (totalSize > maxBytes) {
+      writePlain(response, 413, "Payload Too Large");
+      return true;
+    }
+
+    let cspPolicyInput: Partial<StaticAssetCspPolicy> = {
+      allowEmbedFrames: false,
     };
+    if (hasGrantParam) {
+      const resolvedGrant = resolveGrant();
+      if (resolvedGrant === null) {
+        writePlain(response, 404, "Not Found");
+        return true;
+      }
+      cspPolicyInput = {
+        allowEmbedFrames: resolvedGrant.allowEmbedFrames,
+        staticAssetsPrefix: resolvedGrant.staticAssetsPrefix,
+        staticDocumentPrefix: resolvedGrant.staticDocumentPrefix,
+      };
+    }
+    const cspPolicy = resolveStaticAssetCspPolicy(cspPolicyInput);
+
+    const rangeHeader =
+      typeof request.headers.range === "string"
+        ? request.headers.range
+        : undefined;
+    const parsedRange = parseHttpRangeHeader(rangeHeader, totalSize);
+    if (parsedRange.kind === "unsatisfiable") {
+      writePlain(response, 416, "Range Not Satisfiable", {
+        "accept-ranges": "bytes",
+        "content-range": `bytes */${String(totalSize)}`,
+      });
+      return true;
+    }
+
+    const statusCode = parsedRange.kind === "partial" ? 206 : 200;
+    const offset = parsedRange.kind === "partial" ? parsedRange.start : 0;
+    const contentLength =
+      parsedRange.kind === "partial" ? parsedRange.length : totalSize;
+
+    // 200/206 /ui/r/<cid>/ responses intentionally omit X-Frame-Options and
+    // frame-ancestors so MCP Agent Hosts (VS Code / Claude Desktop) and
+    // ipab.embed child frames inside opaque-origin sandboxed parents can mount
+    // them, while HTTP CSP `sandbox allow-scripts allow-forms` (without
+    // allow-same-origin) enforces opaque-origin isolation on top-level and
+    // unsandboxed-iframe loads alike.
+    const headers: Record<string, string> = {
+      "content-type": mimeTypeForAssetPath(relPath),
+      "content-length": String(contentLength),
+      "accept-ranges": "bytes",
+      ...(parsedRange.kind === "partial"
+        ? {
+            "content-range": `bytes ${String(parsedRange.start)}-${String(parsedRange.end)}/${String(totalSize)}`,
+          }
+        : {}),
+      "cache-control": cspPolicy.cacheControl,
+      "referrer-policy": "no-referrer",
+      "x-content-type-options": "nosniff",
+      "access-control-allow-origin": "*",
+      "access-control-allow-methods": "GET, HEAD, OPTIONS",
+      "content-security-policy": buildStaticAssetCsp(
+        port,
+        request.headers.host,
+        canonicalCid,
+        cspPolicy,
+      ),
+    };
+
+    response.writeHead(statusCode, headers);
+    if (method === "HEAD" || contentLength === 0) {
+      response.end();
+      return true;
+    }
+
+    if (result.kind === "file") {
+      const slice =
+        parsedRange.kind === "partial"
+          ? result.bytes.subarray(offset, offset + contentLength)
+          : result.bytes;
+      response.end(slice);
+      return true;
+    }
+
+    const boundedStream = (async function* (): AsyncIterable<Uint8Array> {
+      let emitted = 0;
+      for await (const chunk of result.openStream({
+        offset,
+        length: contentLength,
+        signal: abortController.signal,
+      })) {
+        abortController.signal.throwIfAborted();
+        emitted += chunk.byteLength;
+        if (emitted > contentLength || emitted > maxBytes) {
+          throw new Error("Static asset stream exceeded declared byte bound.");
+        }
+        yield chunk;
+      }
+    })();
+
+    const source = Readable.from(boundedStream);
+    try {
+      await pipeline(source, response);
+    } catch {
+      if (!response.destroyed) {
+        response.destroy();
+      }
+    }
+    return true;
+  } finally {
+    if (typeof request.off === "function") {
+      request.off("close", onDisconnect);
+    }
+    if (typeof response.off === "function") {
+      response.off("close", onDisconnect);
+    }
   }
-  const cspPolicy = resolveStaticAssetCspPolicy(cspPolicyInput);
-
-  // 200 OK /ui/r/<cid>/ responses intentionally omit X-Frame-Options and
-  // frame-ancestors so MCP Agent Hosts (VS Code / Claude Desktop) and
-  // ipab.embed child frames inside opaque-origin sandboxed parents can mount
-  // them, while HTTP CSP `sandbox allow-scripts allow-forms` (without
-  // allow-same-origin) enforces opaque-origin isolation on top-level and
-  // unsandboxed-iframe loads alike.
-  const headers: Record<string, string> = {
-    "content-type": mimeTypeForAssetPath(relPath),
-    "content-length": String(result.bytes.byteLength),
-    "cache-control": cspPolicy.cacheControl,
-    "referrer-policy": "no-referrer",
-    "x-content-type-options": "nosniff",
-    "access-control-allow-origin": "*",
-    "access-control-allow-methods": "GET, HEAD, OPTIONS",
-    "content-security-policy": buildStaticAssetCsp(
-      port,
-      request.headers.host,
-      canonicalCid,
-      cspPolicy,
-    ),
-  };
-
-  response.writeHead(200, headers);
-  response.end(method === "HEAD" ? undefined : result.bytes);
-  return true;
 }

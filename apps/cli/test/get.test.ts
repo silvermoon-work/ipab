@@ -12,7 +12,11 @@ import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { IpfsStore, type IpfsStoreOptions } from "@ipab/ipfs-store";
 import type * as StoreModule from "@ipab/ipfs-store";
+import { CID } from "multiformats/cid";
+import { sha256 } from "multiformats/hashes/sha2";
 import { jsonBundle, artifactType } from "../src/swarm.js";
+import { exportFsTarget } from "../src/fs-export.js";
+import { encodeUnixfsDirectory } from "../src/unixfs-tree.js";
 import * as authoring from "../src/authoring.js";
 import { cli } from "./helpers.js";
 
@@ -162,5 +166,96 @@ describe("get with a mocked content Store", { tags: ["mock"] }, () => {
     expect(result.code).toBe(1);
     expect(result.out).toBe("");
     expect(result.err).toContain("Store close failed");
+  });
+  it("rejects Windows reserved device names and case-colliding entries before writing (ARCH-056)", async () => {
+    const payload = new TextEncoder().encode("hello");
+    const fileCid = CID.createV1(0x55, await sha256.digest(payload));
+    await store.put(fileCid, payload);
+
+    const reservedDir = await encodeUnixfsDirectory([
+      { Name: "CON.txt", Hash: fileCid, Tsize: payload.byteLength },
+    ]);
+    await store.put(reservedDir.cid, reservedDir.bytes);
+    const reservedRoot = await encodeUnixfsDirectory([
+      {
+        Name: "docs",
+        Hash: reservedDir.cid,
+        Tsize: reservedDir.bytes.byteLength,
+      },
+    ]);
+    await store.put(reservedRoot.cid, reservedRoot.bytes);
+    const reservedOut = join(work, "out-reserved");
+    await expect(
+      exportFsTarget(store, reservedRoot.cid.toString(), {
+        output: reservedOut,
+      }),
+    ).rejects.toThrow(/Unsafe export path segment/i);
+    expect(existsSync(reservedOut)).toBe(false);
+
+    const collisionRoot = await encodeUnixfsDirectory([
+      { Name: "README.md", Hash: fileCid, Tsize: payload.byteLength },
+      { Name: "readme.md", Hash: fileCid, Tsize: payload.byteLength },
+    ]);
+    await store.put(collisionRoot.cid, collisionRoot.bytes);
+    const collisionOut = join(work, "out-collision");
+    await expect(
+      exportFsTarget(store, collisionRoot.cid.toString(), {
+        output: collisionOut,
+      }),
+    ).rejects.toThrow(/Case-colliding/i);
+    expect(existsSync(collisionOut)).toBe(false);
+
+    const dirUpper = await encodeUnixfsDirectory([
+      { Name: "a.txt", Hash: fileCid, Tsize: payload.byteLength },
+    ]);
+    await store.put(dirUpper.cid, dirUpper.bytes);
+    const dirLower = await encodeUnixfsDirectory([
+      { Name: "b.txt", Hash: fileCid, Tsize: payload.byteLength },
+    ]);
+    await store.put(dirLower.cid, dirLower.bytes);
+    const dirCollisionRoot = await encodeUnixfsDirectory([
+      { Name: "Dir", Hash: dirUpper.cid, Tsize: dirUpper.bytes.byteLength },
+      { Name: "dir", Hash: dirLower.cid, Tsize: dirLower.bytes.byteLength },
+    ]);
+    await store.put(dirCollisionRoot.cid, dirCollisionRoot.bytes);
+    const dirCollisionOut = join(work, "out-dir-collision");
+    await expect(
+      exportFsTarget(store, dirCollisionRoot.cid.toString(), {
+        output: dirCollisionOut,
+      }),
+    ).rejects.toThrow(/Case-colliding/i);
+    expect(existsSync(dirCollisionOut)).toBe(false);
+
+    // Single-file export with reserved sourcePath falls back safely to <cid>.bin
+    const singleDir = join(work, "out-single-fallback");
+    const single = await exportFsTarget(store, fileCid.toString(), {
+      output: `${singleDir}/`,
+      sourcePath: "docs/CON.txt",
+    });
+    expect(single.destination).toBe(
+      join(singleDir, `${fileCid.toString()}.bin`),
+    );
+
+    // scaffoldFiles also rejects reserved names and case collisions before touching disk
+    const scaffoldReserved = join(work, "scaffold-reserved");
+    await expect(
+      authoring.scaffoldFiles(
+        scaffoldReserved,
+        new Map([["nested/NUL.txt", "x"]]),
+      ),
+    ).rejects.toThrow(/reserved device/i);
+    expect(existsSync(scaffoldReserved)).toBe(false);
+
+    const scaffoldCollision = join(work, "scaffold-collision");
+    await expect(
+      authoring.scaffoldFiles(
+        scaffoldCollision,
+        new Map([
+          ["Notes.md", "a"],
+          ["notes.md", "b"],
+        ]),
+      ),
+    ).rejects.toThrow(/Case-colliding/i);
+    expect(existsSync(scaffoldCollision)).toBe(false);
   });
 });

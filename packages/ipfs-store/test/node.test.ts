@@ -87,8 +87,8 @@ test(
       /verification/,
     );
     await writeFile(path, "damaged publication");
-    await assert.rejects(store.put(cid, bytes), /verification/);
-    assert.equal(vi.mocked(filesystem.link).mock.calls.length, 1);
+    await store.put(cid, bytes);
+    assert.deepEqual(await readFile(path), bytes);
     await rm(path);
     await store.put(cid, bytes);
     assert.equal(vi.mocked(filesystem.link).mock.calls.length, 2);

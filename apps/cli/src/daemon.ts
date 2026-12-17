@@ -1,7 +1,7 @@
 import { spawn } from "node:child_process";
-import { randomBytes, timingSafeEqual } from "node:crypto";
+import { randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { realpathSync } from "node:fs";
-import { lstat, mkdir, open, rename, unlink } from "node:fs/promises";
+import { lstat, mkdir, open, readFile, rename, unlink } from "node:fs/promises";
 import {
   createServer,
   request as httpRequest,
@@ -14,7 +14,9 @@ import { fileURLToPath } from "node:url";
 import { HostError, object } from "./host-error.js";
 import { protectedPath, secureNew } from "./identity.js";
 import { isProcessAlive, killProcessTreeAsync } from "./process-kill.js";
+import { extractRequestId, REQUEST_ID_HEADER } from "./daemon-telemetry.js";
 import { type DaemonStatusSnapshot } from "./daemon-ui.js";
+import { redactText } from "./redaction.js";
 
 const PREVIEW_THUMBNAIL_ROUTE_PREFIX = "/ui/preview/thumbnail/" as const;
 const PREVIEW_SNAPSHOT_ROUTE_PREFIX = "/ui/preview/snapshot/" as const;
@@ -130,7 +132,10 @@ export interface ServeDaemonOptions {
   onListen?: (info: { port: number; url: string }) => void;
   onEndpoint?: (info: DaemonClientEndpointInfo) => void;
   publishEndpoint?: boolean;
-  apiHandler?: DaemonApiHandler & { readonly handlesDaemonShutdown?: boolean };
+  apiHandler?: DaemonApiHandler & {
+    readonly handlesDaemonShutdown?: boolean;
+    readonly beforeIdleShutdown?: () => Promise<boolean> | boolean;
+  };
   mcpHandler?: DaemonApiHandler;
   browserHostHandler?: DaemonApiHandler;
   previewAssetsHandler?: DaemonApiHandler;
@@ -140,6 +145,84 @@ export interface ServeDaemonOptions {
   onShutdown?: () => void;
   hasActiveWork?: () => boolean;
   env?: NodeJS.ProcessEnv;
+}
+
+export interface DaemonSignalBlockingSession {
+  readonly sessionId: string;
+  readonly outcome?: string;
+  readonly appCode?: string | null;
+  readonly appReason?: string | null;
+}
+
+export interface DaemonSignalShutdownGateResult {
+  readonly accepted: boolean;
+  readonly rejectedSessions?: readonly DaemonSignalBlockingSession[];
+  readonly timedOutSessions?: readonly DaemonSignalBlockingSession[];
+}
+
+export interface DaemonSignalShutdownControllerOptions {
+  readonly requestShutdown: (options: {
+    readonly force: boolean;
+  }) =>
+    Promise<DaemonSignalShutdownGateResult> | DaemonSignalShutdownGateResult;
+  readonly onAccepted: () => void;
+  readonly onForce: () => void;
+  readonly onDiagnostic?: (text: string) => void;
+}
+
+/**
+ * Coordinates SIGINT/SIGTERM for the foreground daemon so the first signal runs
+ * the graceful shutdown rejection gate and a second signal forces termination.
+ */
+export function createDaemonSignalShutdownHandler(
+  options: DaemonSignalShutdownControllerOptions,
+): (signalName: "SIGINT" | "SIGTERM") => void {
+  let state: "idle" | "negotiating" | "rejected" | "stopping" = "idle";
+  return (signalName: "SIGINT" | "SIGTERM") => {
+    if (state === "stopping") return;
+    if (state === "negotiating" || state === "rejected") {
+      state = "stopping";
+      options.onDiagnostic?.(
+        `Received second ${signalName}; forcing daemon shutdown.`,
+      );
+      options.onForce();
+      return;
+    }
+    state = "negotiating";
+    void Promise.resolve(options.requestShutdown({ force: false }))
+      .then((result) => {
+        if (state !== "negotiating") return;
+        if (result.accepted) {
+          state = "stopping";
+          options.onAccepted();
+          return;
+        }
+        state = "rejected";
+        const blocking = [
+          ...(result.rejectedSessions ?? []),
+          ...(result.timedOutSessions ?? []),
+        ];
+        const summary =
+          blocking.length > 0
+            ? blocking
+                .map(
+                  (item) =>
+                    `${item.sessionId} (${item.appCode ?? item.outcome ?? "rejected"}: ${item.appReason ?? "no reason"})`,
+                )
+                .join("; ")
+            : "active session(s) rejected graceful shutdown";
+        options.onDiagnostic?.(
+          `Daemon shutdown deferred on ${signalName}: ${summary}. Resolve active sessions or press Ctrl-C / send ${signalName} again to force shutdown.`,
+        );
+      })
+      .catch((cause: unknown) => {
+        if (state !== "negotiating") return;
+        state = "rejected";
+        options.onDiagnostic?.(
+          `Daemon graceful shutdown check failed on ${signalName}: ${cause instanceof Error ? cause.message : String(cause)}. Send ${signalName} again to force shutdown.`,
+        );
+      });
+  };
 }
 
 function bearerMatches(
@@ -348,22 +431,35 @@ export async function daemonResponsive(stateDir: string): Promise<boolean> {
   return (await daemonEndpoint(stateDir)) !== null;
 }
 
-export function openLoopbackUrl(url: string): void {
-  if (!/^http:\/\/127\.0\.0\.1:\d+\/$/.test(url))
-    throw new HostError("Refusing to open a non-loopback daemon status URL.");
+function spawnBrowserOpener(url: string): void {
   const [command, args]: [string, string[]] =
     process.platform === "win32"
       ? ["rundll32.exe", ["url.dll,FileProtocolHandler", url]]
       : process.platform === "darwin"
         ? ["open", [url]]
         : ["xdg-open", [url]];
-  const child = spawn(command, args, {
-    detached: true,
-    windowsHide: true,
-    shell: false,
-    stdio: "ignore",
-  });
-  child.unref();
+  try {
+    const child = spawn(command, args, {
+      detached: true,
+      windowsHide: true,
+      shell: false,
+      stdio: "ignore",
+    });
+    if (typeof child.on === "function") {
+      child.on("error", () => {
+        // Degrade gracefully when the OS opener (e.g. xdg-open on headless Linux/WSL) is unavailable.
+      });
+    }
+    child.unref();
+  } catch {
+    // Ignore synchronous spawn failures when launching a best-effort browser window.
+  }
+}
+
+export function openLoopbackUrl(url: string): void {
+  if (!/^http:\/\/127\.0\.0\.1:\d+\/$/.test(url))
+    throw new HostError("Refusing to open a non-loopback daemon status URL.");
+  spawnBrowserOpener(url);
 }
 
 export function openBrowserSessionUrl(
@@ -382,19 +478,7 @@ export function openBrowserSessionUrl(
   if (env.IPAB_NO_OPEN_BROWSER === "1" || env.VITEST === "true") {
     return;
   }
-  const [command, args]: [string, string[]] =
-    process.platform === "win32"
-      ? ["rundll32.exe", ["url.dll,FileProtocolHandler", url]]
-      : process.platform === "darwin"
-        ? ["open", [url]]
-        : ["xdg-open", [url]];
-  const child = spawn(command, args, {
-    detached: true,
-    windowsHide: true,
-    shell: false,
-    stdio: "ignore",
-  });
-  child.unref();
+  spawnBrowserOpener(url);
 }
 
 // Called only after acquiring the daemon's lifetime lock, before network work.
@@ -455,6 +539,27 @@ export async function serveDaemon(
         scheduleIdleShutdown();
         return;
       }
+      const gateFn = options.beforeShutdown
+        ? async () => (await options.beforeShutdown!({ force: false })).accepted
+        : options.apiHandler?.beforeIdleShutdown
+          ? async () => Boolean(await options.apiHandler!.beforeIdleShutdown!())
+          : undefined;
+      if (gateFn) {
+        void Promise.resolve(gateFn())
+          .then((accepted) => {
+            if (shuttingDown) return;
+            if (!accepted || activeRequests > 0 || options.hasActiveWork?.()) {
+              scheduleIdleShutdown();
+              return;
+            }
+            shuttingDown = true;
+            options.onShutdown?.();
+          })
+          .catch(() => {
+            if (!shuttingDown) scheduleIdleShutdown();
+          });
+        return;
+      }
       shuttingDown = true;
       options.onShutdown?.();
     }, idleTimeoutMs);
@@ -493,6 +598,10 @@ export async function serveDaemon(
     };
     response.once("finish", onRequestDone);
     response.once("close", onRequestDone);
+
+    const requestId = extractRequestId(request.headers) ?? randomUUID();
+    request.headers[REQUEST_ID_HEADER] = requestId;
+    response.setHeader(REQUEST_ID_HEADER, requestId);
 
     const pathname = (request.url ?? "").split("?", 1)[0] ?? "";
     if (shuttingDown) {
@@ -584,7 +693,10 @@ export async function serveDaemon(
       response.setHeader("x-frame-options", "DENY");
       response.setHeader("content-type", "application/json; charset=utf-8");
       const snapshot = options.status ? options.status() : defaultSnapshot();
-      const payload = JSON.stringify(snapshot).split(token).join("[redacted]");
+      const payload = redactText(JSON.stringify(snapshot), [token], {
+        placeholder: "[redacted]",
+        redactLongLines: false,
+      });
       response.writeHead(200);
       response.end(request.method === "HEAD" ? undefined : payload);
       return;
@@ -1081,6 +1193,25 @@ export async function serveDaemon(
   return closeReadiness;
 }
 
+async function readDaemonLogTail(
+  logfile: string,
+  maxLines = 10,
+  maxBytes = 16 * 1024,
+): Promise<string> {
+  try {
+    const content = await readFile(logfile, "utf8");
+    const slice =
+      content.length > maxBytes ? content.slice(-maxBytes) : content;
+    const lines = slice
+      .split(/\r?\n/)
+      .map((line) => line.trimEnd())
+      .filter((line) => line.length > 0);
+    return lines.slice(-maxLines).join("\n");
+  } catch {
+    return "";
+  }
+}
+
 export async function ensureDaemon(
   stateDir: string,
   env: NodeJS.ProcessEnv,
@@ -1162,8 +1293,9 @@ export async function ensureDaemon(
           child.kill();
         }
       }
+      const logTail = await readDaemonLogTail(logfile, 10);
       throw new HostError(
-        `Could not start background IPAB daemon. Inspect ${logfile}. ${cause instanceof Error ? cause.message : String(cause)}`,
+        `Could not start background IPAB daemon. Inspect ${logfile}. ${cause instanceof Error ? cause.message : String(cause)}${logTail ? `\nRecent daemon.log output:\n${logTail}` : ""}`,
       );
     } finally {
       child.removeListener("error", onError);

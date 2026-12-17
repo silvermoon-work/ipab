@@ -23,7 +23,7 @@
     "url": "git+https://github.com/silvermoon-work/ipab.git",
     "directory": "packages/app-protocol"
   },
-  "homepage": "https://github.com/silvermoon-work/ipab/tree/main/packages/app-protocol#readme",
+  "homepage": "https://github.com/silvermoon-work/ipab#readme",
   "bugs": {
     "url": "https://github.com/silvermoon-work/ipab/issues"
   },
@@ -34,6 +34,8 @@
   "engines": {
     "node": ">=22.20.0"
   },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
   "exports": {
     ".": {
       "types": "./dist/index.d.ts",

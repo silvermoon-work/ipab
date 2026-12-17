@@ -5,6 +5,7 @@ import { resolve } from "node:path";
 export interface CachedPrivateParent {
   identity: string;
   checked: Promise<void>;
+  verifiedSync?: boolean;
 }
 
 const privateParents = new Map<string, CachedPrivateParent>();
@@ -51,7 +52,25 @@ export function recordVerifiedPrivateDirectorySync(path: string): void {
   privateParents.set(cacheKey(resolved), {
     identity: directoryIdentity(stat),
     checked: Promise.resolve(),
+    verifiedSync: true,
   });
+}
+
+export function isVerifiedPrivateDirectorySync(path: string): boolean {
+  if (process.platform !== "win32") return false;
+  const resolved = resolve(path);
+  const saved = privateParents.get(cacheKey(resolved));
+  if (!saved || !saved.verifiedSync) return false;
+  const stat = lstatSync(resolved, { throwIfNoEntry: false });
+  if (
+    !stat ||
+    stat.isSymbolicLink() ||
+    !stat.isDirectory() ||
+    saved.identity !== directoryIdentity(stat)
+  ) {
+    return false;
+  }
+  return true;
 }
 
 export async function recordVerifiedPrivateDirectory(

@@ -1,4 +1,4 @@
-import { lstat, mkdir, open, readFile } from "node:fs/promises";
+import { lstat, mkdir, open, readFile, unlink } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import {
@@ -8,7 +8,10 @@ import {
   signEd25519,
   verifyEd25519,
 } from "@ipab/hub-protocol/crypto";
-import { protectAccountOnly } from "@ipab/hub-protocol/node/protected-files";
+import {
+  protectAccountOnly,
+  requireAccountOnly,
+} from "@ipab/hub-protocol/node/protected-files";
 import { HubError, type Identity } from "@ipab/hub-protocol";
 
 function isEnoent(cause: unknown): boolean {
@@ -114,12 +117,8 @@ export async function loadOrCreateOwnerIdentity(
   const createdDir = await mkdir(dir, { recursive: true, mode: 0o700 });
   let dirProtectedOnWin = false;
   if (createdDir) {
-    try {
-      await protectAccountOnly(dir);
-      dirProtectedOnWin = process.platform === "win32";
-    } catch {
-      // Best-effort ACL protection when supported by the host filesystem.
-    }
+    await protectAccountOnly(dir);
+    dirProtectedOnWin = process.platform === "win32";
   }
 
   const pair = await generateKeyPair();
@@ -136,9 +135,16 @@ export async function loadOrCreateOwnerIdentity(
     await handle.close();
   }
   // On Windows, a newly created directory already applies ContainerInherit,ObjectInherit
-  // account-only FullControl, so avoid spawning a redundant PowerShell ACL process.
-  if (!dirProtectedOnWin) {
-    await protectAccountOnly(keyPath).catch(() => {});
+  // account-only FullControl, so verify without spawning a redundant protect pass.
+  try {
+    if (dirProtectedOnWin) {
+      await requireAccountOnly(keyPath);
+    } else {
+      await protectAccountOnly(keyPath);
+    }
+  } catch (cause) {
+    await unlink(keyPath).catch(() => {});
+    throw cause;
   }
 
   return { publicKey: pair.publicRaw, privateKey: pair.privatePkcs8 };

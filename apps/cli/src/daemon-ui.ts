@@ -1,4 +1,6 @@
-﻿export const daemonLogLimit = 200;
+import { redactText } from "./redaction.js";
+
+export const daemonLogLimit = 200;
 
 export interface DaemonLogEntry {
   seq: number;
@@ -30,51 +32,39 @@ export interface DaemonSyncState extends DaemonSyncSummary {
   error: string | null;
 }
 
-export interface DaemonPivotStatus {
-  peerId: string;
-  selected: boolean;
-  probe: "success" | "failure" | "unknown";
-  probedAt: string | null;
-  failures: number;
-  retryAt: string | null;
-  cooldown: boolean;
-  addresses: string[];
-  error: string | null;
+export interface DaemonHubHealthSnapshot {
+  observedAt: string;
+  reachability: "ok" | "error" | "unknown";
+  trust: "ok" | "denied" | "error" | "unknown";
+  read: "ok" | "denied" | "error" | "unknown";
+  write: "ok" | "denied" | "error" | "unknown";
+  lastSeq: number | null;
+  lastHeadCid: string | null;
+  lastSuccessAt: string | null;
+  lastFailureAt: string | null;
+  errorCode: string | null;
+  errorMessage: string | null;
 }
 
 export interface DaemonSwarmStatus {
+  transport: "local" | "hub";
   url: string;
   alias: string | null;
   name: string | null;
-  scopeId: string | null;
-  epoch: number | null;
-  account: string | null;
-  peerId: string | null;
-  role: "pivot" | "member" | "unknown";
+  swarmId: string | null;
+  owner: string | null;
+  knownAuthorityEpoch: number | null;
+  lastSeq: number | null;
+  lastHeadCid: string | null;
   running: boolean;
-  receiptRpc: {
-    active: boolean;
-    protocol: string;
-    epoch: number | null;
-    headId: string | null;
-  };
   updatedAt: string | null;
   verifiedAt: string | null;
   error: string | null;
-  pivots: DaemonPivotStatus[];
-  connections: {
-    observedAt: string | null;
-    error: string | null;
-    peers: {
-      peerId: string;
-      address: string;
-      transport: "direct" | "relay";
-    }[];
-  };
+  health: DaemonHubHealthSnapshot | null;
   sync: DaemonSyncState;
 }
 
-export type TelemetrySource = "cli" | "daemon-bg" | "pivot-rpc";
+export type TelemetrySource = "cli" | "daemon-bg" | "mcp" | "browser" | "hub";
 
 export type TelemetryRequestStatus = "ok" | "error" | "cancelled";
 
@@ -185,14 +175,10 @@ export function redactDaemonText(
   text: string,
   secrets: readonly (string | undefined)[] = [],
 ): string {
-  let sanitized = text;
-  for (const secret of secrets)
-    if (secret) sanitized = sanitized.split(secret).join("[redacted]");
-  sanitized = sanitized.replace(
-    /Bearer\s+[A-Za-z0-9._~+/=-]{8,}/gi,
-    "Bearer [redacted]",
-  );
-  return sanitized.slice(0, 2048);
+  return redactText(text, secrets, {
+    placeholder: "[redacted]",
+    maxLength: 2048,
+  });
 }
 
 export class DaemonLogBuffer {

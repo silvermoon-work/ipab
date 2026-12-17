@@ -1,14 +1,32 @@
-import { mkdtemp, readFile, rm, unlink, writeFile } from "node:fs/promises";
-import { request as httpRequest } from "node:http";
+import { execFile } from "node:child_process";
+import {
+  chmod,
+  mkdir,
+  mkdtemp,
+  readdir,
+  readFile,
+  rm,
+  stat,
+  unlink,
+  writeFile,
+} from "node:fs/promises";
+import {
+  Agent as HttpAgent,
+  request as httpRequest,
+  type IncomingMessage,
+  type ServerResponse,
+} from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { promisify } from "node:util";
 import * as dagPb from "@ipld/dag-pb";
 import { CID } from "multiformats/cid";
 import * as rawCodec from "multiformats/codecs/raw";
 import { sha256 } from "multiformats/hashes/sha2";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { openBundle, type BundleType } from "@ipab/bundle";
 import { generateKeyPair } from "@ipab/hub-protocol/crypto";
+import { requireAccountOnly } from "@ipab/hub-protocol/node/protected-files";
 import {
   DEFAULT_SWARM_APP_PATH,
   DEFAULT_SWARM_BINDING_PATH,
@@ -34,7 +52,17 @@ import {
 } from "@ipab/hub-protocol";
 import { createJsonBundle } from "@ipab/hub-protocol/unixfs";
 import { loadOrCreateOwnerIdentity } from "../src/identity.js";
-import { initHub, startHubServer } from "../src/server.js";
+import {
+  DEFAULT_HEADERS_TIMEOUT_MS,
+  DEFAULT_KEEP_ALIVE_TIMEOUT_MS,
+  DEFAULT_REQUEST_TIMEOUT_MS,
+  HubEngine,
+  initHub,
+  startHubServer,
+  type HubRequestLogEntry,
+} from "../src/server.js";
+
+const execFileAsync = promisify(execFile);
 
 const tempDirs: string[] = [];
 
@@ -1904,6 +1932,988 @@ describe(
       } finally {
         await localA.close();
         await localB.close();
+      }
+    });
+
+    it("writes hub-identity.json without TOCTOU, enforces fail-closed permissions in HubEngine.open, and cleans up failed writes (ARCH-042)", async () => {
+      const dir = await makeTempDir();
+      const hubDir = join(dir, "hub-arch042");
+      const owner = await createIdentity();
+
+      await initHub({ hubDir, name: "ARCH-042 Hub", ownerIdentity: owner });
+      const identityPath = join(hubDir, "hub-identity.json");
+
+      // Both hubDir and hub-identity.json must satisfy account-only protection immediately after initHub
+      await expect(requireAccountOnly(hubDir)).resolves.toBeUndefined();
+      await expect(requireAccountOnly(identityPath)).resolves.toBeUndefined();
+      if (process.platform !== "win32") {
+        expect((await stat(identityPath)).mode & 0o077).toBe(0);
+        expect((await stat(hubDir)).mode & 0o077).toBe(0);
+      }
+
+      // Opening with intact permissions succeeds
+      const engine = await HubEngine.open({ hubDir });
+      await engine.close();
+
+      // Degrade permissions on hub-identity.json -> HubEngine.open MUST reject fail-closed
+      if (process.platform === "win32") {
+        await execFileAsync(
+          "icacls.exe",
+          [identityPath, "/grant", "*S-1-1-0:(R)"],
+          { windowsHide: true },
+        );
+      } else {
+        await chmod(identityPath, 0o644);
+      }
+      await expect(HubEngine.open({ hubDir })).rejects.toThrow(
+        /accessible only by the current OS account/i,
+      );
+
+      // Failed rename during initHub propagates error and leaves zero plaintext .tmp files behind
+      const badHubDir = join(dir, "hub-arch042-fail");
+      await mkdir(join(badHubDir, "hub-identity.json"), { recursive: true });
+      await expect(
+        initHub({ hubDir: badHubDir, name: "Fail Hub", ownerIdentity: owner }),
+      ).rejects.toThrow();
+      const leftovers = (await readdir(badHubDir)).filter((name) =>
+        name.endsWith(".tmp"),
+      );
+      expect(leftovers).toEqual([]);
+
+      // loadOrCreateOwnerIdentity creates an account-only owner key without swallowing protection errors
+      const ownerKeyPath = join(dir, "nested-owner", "key.json");
+      await loadOrCreateOwnerIdentity({
+        IPAB_HUB_OWNER_KEY_FILE: ownerKeyPath,
+      });
+      await expect(requireAccountOnly(ownerKeyPath)).resolves.toBeUndefined();
+    });
+
+    it("caches verified immutable DAG closures, verifies outside write lock, and invalidates cache on GC (ARCH-051)", async () => {
+      const dir = await makeTempDir();
+      const hubDir = join(dir, "hub-arch051");
+      const owner = await createIdentity();
+      await initHub({ hubDir, name: "ARCH-051 Hub", ownerIdentity: owner });
+
+      let nowMs = Date.now();
+      const server = await startHubServer({
+        hubDir,
+        host: "127.0.0.1",
+        port: 0,
+        stagingTtlMs: 1000,
+        now: () => nowMs,
+      });
+
+      try {
+        // Build a shared diamond DAG-PB + raw leaf blocks + an orphan block
+        const sharedLeaf = await rawBlock("shared-leaf-content");
+        const leaf2 = await rawBlock("leaf-2-content");
+        const orphan = await rawBlock("orphan-to-reclaim");
+        const parentBytes = dagPb.encode({
+          Links: [
+            {
+              Name: "a",
+              Hash: sharedLeaf.cid,
+              Tsize: sharedLeaf.bytes.byteLength,
+            },
+            {
+              Name: "b",
+              Hash: sharedLeaf.cid,
+              Tsize: sharedLeaf.bytes.byteLength,
+            },
+            { Name: "c", Hash: leaf2.cid, Tsize: leaf2.bytes.byteLength },
+          ],
+        });
+        const parentCid = CID.createV1(
+          dagPb.code,
+          await sha256.digest(parentBytes),
+        );
+
+        await server.engine.putBlocksCar(
+          owner.publicKey,
+          encodeBlocksToCar([
+            sharedLeaf,
+            leaf2,
+            orphan,
+            { cid: parentCid, bytes: parentBytes },
+          ]),
+        );
+
+        // First mutateFs verifies the full DAG closure and populates verifiedClosureCache
+        expect(server.engine.verifiedClosureCacheSize).toBe(0);
+        await server.engine.mutateFs(owner.publicKey, {
+          idempotencyKey: "m1",
+          ops: [
+            {
+              op: "set",
+              path: "dag/first",
+              expectedCid: null,
+              targetCid: parentCid.toString(),
+            },
+          ],
+        });
+        expect(server.engine.verifiedClosureCacheSize).toBeGreaterThanOrEqual(
+          3,
+        );
+
+        // Second mutateFs referencing the SAME immutable parentCid hits verifiedClosureCache:
+        // zero disk reads for leaf blocks, and parentCid is read at most once (by applyUnixfsMutations for Tsize)
+        const targetBlockReads: string[] = [];
+        const trackedCids = new Set([
+          parentCid.toString(),
+          sharedLeaf.cid.toString(),
+          leaf2.cid.toString(),
+        ]);
+        const origScope = server.engine.store.scope.bind(server.engine.store);
+        const scopeSpy = vi
+          .spyOn(server.engine.store, "scope")
+          .mockImplementation(() => {
+            const scoped = origScope();
+            const origGet = scoped.block.get.bind(scoped.block);
+            scoped.block.get = async (cidStr: string) => {
+              if (trackedCids.has(cidStr)) targetBlockReads.push(cidStr);
+              return origGet(cidStr);
+            };
+            return scoped;
+          });
+        try {
+          await server.engine.mutateFs(owner.publicKey, {
+            idempotencyKey: "m2",
+            ops: [
+              {
+                op: "set",
+                path: "dag/second",
+                expectedCid: null,
+                targetCid: parentCid.toString(),
+              },
+            ],
+          });
+          expect(targetBlockReads).not.toContain(sharedLeaf.cid.toString());
+          expect(targetBlockReads).not.toContain(leaf2.cid.toString());
+          expect(
+            targetBlockReads.filter((cid) => cid === parentCid.toString()),
+          ).toHaveLength(1);
+        } finally {
+          scopeSpy.mockRestore();
+        }
+
+        // GC reclaiming orphan block clears verifiedClosureCache and bumps gcEpoch
+        nowMs += 5_000;
+        const gcRes = await server.engine.gc();
+        expect(gcRes.removedBlocks).toBeGreaterThanOrEqual(1);
+        expect(server.engine.verifiedClosureCacheSize).toBe(0);
+
+        // Subsequent mutateFs re-verifies cleanly and repopulates cache
+        await server.engine.mutateFs(owner.publicKey, {
+          idempotencyKey: "m3",
+          ops: [
+            {
+              op: "set",
+              path: "dag/third",
+              expectedCid: null,
+              targetCid: parentCid.toString(),
+            },
+          ],
+        });
+        expect(server.engine.verifiedClosureCacheSize).toBeGreaterThanOrEqual(
+          3,
+        );
+
+        // Fast-path idempotency replay and concurrent same-key race return same receipt without advancing seq
+        const seqBeforeReplay = server.engine.seq;
+        const replay = await server.engine.mutateFs(owner.publicKey, {
+          idempotencyKey: "m3",
+          ops: [
+            {
+              op: "set",
+              path: "dag/third",
+              expectedCid: null,
+              targetCid: parentCid.toString(),
+            },
+          ],
+        });
+        expect(replay.seq).toBe(seqBeforeReplay);
+
+        // Concurrent duplicate mutateFs with same idempotencyKey coalesces safely inside write lock
+        const [dupA, dupB] = await Promise.all([
+          server.engine.mutateFs(owner.publicKey, {
+            idempotencyKey: "m-dup-concurrent",
+            ops: [
+              {
+                op: "set",
+                path: "dag/fourth",
+                expectedCid: null,
+                targetCid: parentCid.toString(),
+              },
+            ],
+          }),
+          server.engine.mutateFs(owner.publicKey, {
+            idempotencyKey: "m-dup-concurrent",
+            ops: [
+              {
+                op: "set",
+                path: "dag/fourth",
+                expectedCid: null,
+                targetCid: parentCid.toString(),
+              },
+            ],
+          }),
+        ]);
+        expect(dupA).toEqual(dupB);
+        expect(server.engine.seq).toBe(seqBeforeReplay + 1);
+      } finally {
+        await server.close();
+      }
+    });
+
+    it("rejects unauthorized/oversized requests before buffering body, caches head metadata, streams /v1/blocks/get, and avoids write lock in read-only listJoinRequests (ARCH-045)", async () => {
+      const dir = await makeTempDir();
+      const hubDir = join(dir, "hub-arch045");
+      const owner = await createIdentity();
+      const reader = await createIdentity();
+      const writer = await createIdentity();
+      const outsider = await createIdentity();
+
+      const init = await initHub({
+        hubDir,
+        name: "ARCH-045 Hub",
+        ownerIdentity: owner,
+      });
+
+      let nowMs = Date.now();
+      const server = await startHubServer({
+        hubDir,
+        host: "127.0.0.1",
+        port: 0,
+        requestTtlMs: 60_000,
+        now: () => nowMs,
+      });
+
+      try {
+        await server.engine.mutateMember(owner.publicKey, {
+          op: "set",
+          publicKey: reader.publicKey,
+          permissions: ["read"],
+        });
+        await server.engine.mutateMember(owner.publicKey, {
+          op: "set",
+          publicKey: writer.publicKey,
+          permissions: ["write"],
+        });
+
+        // 1. Pre-body rejection: body iterator MUST NEVER be consumed on 401/403/404/413 preflight failures
+        const invokeMockHttp = async (input: {
+          method: string;
+          url: string;
+          headers: Record<string, string>;
+        }): Promise<{ status: number; bodyConsumed: boolean }> => {
+          let bodyConsumed = false;
+          let status = 0;
+          const req = {
+            method: input.method,
+            url: input.url,
+            headers: input.headers,
+            socket: { remoteAddress: "127.0.0.1" },
+            [Symbol.asyncIterator]: () => ({
+              next: () => {
+                bodyConsumed = true;
+                return Promise.resolve({ done: true, value: undefined });
+              },
+            }),
+          } as unknown as IncomingMessage;
+          let headersSent = false;
+          const res = {
+            get headersSent() {
+              return headersSent;
+            },
+            destroyed: false,
+            writeHead: (code: number) => {
+              status = code;
+              headersSent = true;
+              return res;
+            },
+            end: () => res,
+            destroy: () => res,
+          } as unknown as ServerResponse;
+          await server.engine.handleHttpRequest(req, res);
+          return { status, bodyConsumed };
+        };
+
+        // Missing Authorization on /v1/blocks/put -> 401, body never read
+        expect(
+          await invokeMockHttp({
+            method: "POST",
+            url: "/v1/blocks/put",
+            headers: { "content-length": String(10 * 1024 * 1024) },
+          }),
+        ).toEqual({ status: 401, bodyConsumed: false });
+
+        // Expired timestamp on /v1/blocks/put -> 401, body never read
+        const expiredAuth = await signHubHttpRequest({
+          method: "POST",
+          pathAndQuery: "/v1/blocks/put",
+          swarmId: init.swarmId,
+          bodyBytes: new Uint8Array(),
+          identity: writer,
+          ts: nowMs - 300_000,
+        });
+        expect(
+          await invokeMockHttp({
+            method: "POST",
+            url: "/v1/blocks/put",
+            headers: { authorization: expiredAuth },
+          }),
+        ).toEqual({ status: 401, bodyConsumed: false });
+
+        // Read-only member on /v1/blocks/put -> 403, body never read
+        const readerPutAuth = await signHubHttpRequest({
+          method: "POST",
+          pathAndQuery: "/v1/blocks/put",
+          swarmId: init.swarmId,
+          bodyBytes: new Uint8Array(),
+          identity: reader,
+          ts: nowMs,
+        });
+        expect(
+          await invokeMockHttp({
+            method: "POST",
+            url: "/v1/blocks/put",
+            headers: { authorization: readerPutAuth },
+          }),
+        ).toEqual({ status: 403, bodyConsumed: false });
+
+        // Non-member on /v1/blocks/put -> 403, body never read
+        const outsiderPutAuth = await signHubHttpRequest({
+          method: "POST",
+          pathAndQuery: "/v1/blocks/put",
+          swarmId: init.swarmId,
+          bodyBytes: new Uint8Array(),
+          identity: outsider,
+          ts: nowMs,
+        });
+        expect(
+          await invokeMockHttp({
+            method: "POST",
+            url: "/v1/blocks/put",
+            headers: { authorization: outsiderPutAuth },
+          }),
+        ).toEqual({ status: 403, bodyConsumed: false });
+
+        // Authorized writer with declared Content-Length > maxBatchBytes -> 413, body never read
+        const writerPutAuth = await signHubHttpRequest({
+          method: "POST",
+          pathAndQuery: "/v1/blocks/put",
+          swarmId: init.swarmId,
+          bodyBytes: new Uint8Array(),
+          identity: writer,
+          ts: nowMs,
+        });
+        expect(
+          await invokeMockHttp({
+            method: "POST",
+            url: "/v1/blocks/put",
+            headers: {
+              authorization: writerPutAuth,
+              "content-length": String(server.engine.limits.maxBatchBytes + 1),
+            },
+          }),
+        ).toEqual({ status: 413, bodyConsumed: false });
+
+        // Unknown route with valid auth header -> 404, body never read
+        const unknownAuth = await signHubHttpRequest({
+          method: "POST",
+          pathAndQuery: "/v1/no-such-route",
+          swarmId: init.swarmId,
+          bodyBytes: new Uint8Array(),
+          identity: writer,
+          ts: nowMs,
+        });
+        expect(
+          await invokeMockHttp({
+            method: "POST",
+            url: "/v1/no-such-route",
+            headers: { authorization: unknownAuth },
+          }),
+        ).toEqual({ status: 404, bodyConsumed: false });
+
+        // 2. Metadata block cache: concurrent cold loads coalesce into a single disk load,
+        //    and repeated member requests do ZERO extra metadata disk loads
+        const freshEngine = await HubEngine.open({ hubDir });
+        try {
+          await Promise.all([
+            freshEngine.listMembers(owner.publicKey),
+            freshEngine.listMembers(owner.publicKey),
+          ]);
+          expect(freshEngine.metadataLoadCount).toBe(1);
+        } finally {
+          await freshEngine.close();
+        }
+
+        const loadsBefore = server.engine.metadataLoadCount;
+        for (let i = 0; i < 5; i++) {
+          const r = await signedFetch({
+            url: server.url,
+            method: "GET",
+            path: "/v1/info",
+            swarmId: init.swarmId,
+            identity: writer,
+            ts: nowMs,
+          });
+          expect(r.status).toBe(200);
+        }
+        expect(server.engine.metadataLoadCount).toBe(loadsBefore);
+
+        // Revoking writer immediately updates cache (0 extra disk loads) and blocks next request
+        await server.engine.mutateMember(owner.publicKey, {
+          op: "remove",
+          publicKey: writer.publicKey,
+        });
+        expect(server.engine.metadataLoadCount).toBe(loadsBefore);
+        const revokedInfo = await signedFetch({
+          url: server.url,
+          method: "GET",
+          path: "/v1/info",
+          swarmId: init.swarmId,
+          identity: writer,
+          ts: nowMs,
+        });
+        expect(revokedInfo.status).toBe(403);
+
+        // 3. Streaming /v1/blocks/get returns valid CARv1 bytes
+        const b1 = await rawBlock("stream-block-1");
+        const b2 = await rawBlock("stream-block-2");
+        const putRes = await signedFetch({
+          url: server.url,
+          method: "POST",
+          path: "/v1/blocks/put",
+          swarmId: init.swarmId,
+          identity: owner,
+          rawBody: encodeBlocksToCar([b1, b2]),
+          ts: nowMs,
+        });
+        expect(putRes.status).toBe(200);
+        const streamRes = await signedFetch({
+          url: server.url,
+          method: "POST",
+          path: "/v1/blocks/get",
+          swarmId: init.swarmId,
+          identity: reader,
+          body: { cids: [b1.cid.toString(), b2.cid.toString()] },
+          ts: nowMs,
+        });
+        expect(streamRes.status).toBe(200);
+        expect(streamRes.headers.get("content-type")).toBe(
+          "application/vnd.ipld.car; version=1",
+        );
+        const streamedBlocks = await decodeBlocksFromCar(
+          new Uint8Array(await streamRes.arrayBuffer()),
+          DEFAULT_HUB_LIMITS,
+        );
+        expect(streamedBlocks.map((b) => b.cid.toString())).toEqual([
+          b1.cid.toString(),
+          b2.cid.toString(),
+        ]);
+
+        // Chunked body (no Content-Length) exceeding maxBytes mid-stream -> 413 PAYLOAD_TOO_LARGE
+        const chunkedAuth = await signHubHttpRequest({
+          method: "POST",
+          pathAndQuery: "/v1/membership/requests/create",
+          owner: owner.publicKey,
+          host: "127.0.0.1",
+          bodyBytes: new Uint8Array(),
+          identity: outsider,
+          ts: nowMs,
+        });
+        let chunkedStatus = 0;
+        const chunkedChunks = [Buffer.alloc(3000, 65), Buffer.alloc(3000, 66)];
+        let chunkedIdx = 0;
+        const chunkedReq = {
+          method: "POST",
+          url: "/v1/membership/requests/create",
+          headers: { authorization: chunkedAuth, host: "127.0.0.1" },
+          socket: { remoteAddress: "127.0.0.1" },
+          [Symbol.asyncIterator]: () => ({
+            next: () =>
+              chunkedIdx < chunkedChunks.length
+                ? Promise.resolve({
+                    done: false,
+                    value: chunkedChunks[chunkedIdx++]!,
+                  })
+                : Promise.resolve({ done: true, value: undefined }),
+          }),
+        } as unknown as IncomingMessage;
+        let chunkedHeadersSent = false;
+        const chunkedRes = {
+          get headersSent() {
+            return chunkedHeadersSent;
+          },
+          destroyed: false,
+          writeHead: (code: number) => {
+            chunkedStatus = code;
+            chunkedHeadersSent = true;
+            return chunkedRes;
+          },
+          end: () => chunkedRes,
+          destroy: () => chunkedRes,
+        } as unknown as ServerResponse;
+        await server.engine.handleHttpRequest(chunkedReq, chunkedRes);
+        expect(chunkedStatus).toBe(413);
+
+        // Multi-chunk valid JSON body on /v1/blocks/has succeeds
+        const hasBodyBytes = Buffer.from(JSON.stringify({ cids: [] }), "utf8");
+        const multiChunkAuth = await signHubHttpRequest({
+          method: "POST",
+          pathAndQuery: "/v1/blocks/has",
+          swarmId: init.swarmId,
+          bodyBytes: hasBodyBytes,
+          identity: owner,
+          ts: nowMs,
+        });
+        let multiStatus = 0;
+        const multiChunks = [
+          hasBodyBytes.subarray(0, 4),
+          hasBodyBytes.subarray(4),
+        ];
+        let multiIdx = 0;
+        const multiReq = {
+          method: "POST",
+          url: "/v1/blocks/has",
+          headers: { authorization: multiChunkAuth },
+          socket: { remoteAddress: "127.0.0.1" },
+          [Symbol.asyncIterator]: () => ({
+            next: () =>
+              multiIdx < multiChunks.length
+                ? Promise.resolve({
+                    done: false,
+                    value: multiChunks[multiIdx++]!,
+                  })
+                : Promise.resolve({ done: true, value: undefined }),
+          }),
+        } as unknown as IncomingMessage;
+        let multiHeadersSent = false;
+        const multiRes = {
+          get headersSent() {
+            return multiHeadersSent;
+          },
+          destroyed: false,
+          writeHead: (code: number) => {
+            multiStatus = code;
+            multiHeadersSent = true;
+            return multiRes;
+          },
+          end: () => multiRes,
+          destroy: () => multiRes,
+        } as unknown as ServerResponse;
+        await server.engine.handleHttpRequest(multiReq, multiRes);
+        expect(multiStatus).toBe(200);
+
+        // Streaming /v1/blocks/get truncates cleanly at maxBatchBytes
+        const smallBatchServer = await startHubServer({
+          hubDir,
+          host: "127.0.0.1",
+          port: 0,
+          limits: { maxBatchBytes: 80 },
+          apiRateLimitMax: 0,
+          maxConcurrentRequests: 0,
+          gcIntervalMs: 0,
+          now: () => nowMs,
+        });
+        try {
+          const truncRes = await signedFetch({
+            url: smallBatchServer.url,
+            method: "POST",
+            path: "/v1/blocks/get",
+            swarmId: init.swarmId,
+            identity: reader,
+            body: { cids: [b1.cid.toString(), b2.cid.toString()] },
+            ts: nowMs,
+          });
+          expect(truncRes.status).toBe(200);
+          const truncBlocks = await decodeBlocksFromCar(
+            new Uint8Array(await truncRes.arrayBuffer()),
+            DEFAULT_HUB_LIMITS,
+          );
+          expect(truncBlocks.length).toBeLessThan(2);
+        } finally {
+          await smallBatchServer.close();
+        }
+
+        // Pre-body 403 when allowJoinRequests is disabled
+        const closedJoinServer = await startHubServer({
+          hubDir,
+          host: "127.0.0.1",
+          port: 0,
+          allowJoinRequests: false,
+          gcIntervalMs: 0,
+          now: () => nowMs,
+        });
+        try {
+          const closedResp = await signedFetch({
+            url: closedJoinServer.url,
+            method: "POST",
+            path: "/v1/membership/requests/create",
+            owner: owner.publicKey,
+            identity: outsider,
+            body: { name: "Blocked" },
+            ts: nowMs,
+          });
+          expect(closedResp.status).toBe(403);
+        } finally {
+          await closedJoinServer.close();
+        }
+
+        // 4. Read-only listJoinRequests returns immediately without writing hub-state.json when unexpired,
+        //    and prunes + persists when expired
+        await server.engine.createJoinRequest(outsider.publicKey, "127.0.0.1", {
+          name: "Outsider",
+        });
+        const statePath = join(hubDir, "hub-state.json");
+        const mtimeBefore = (await stat(statePath)).mtimeMs;
+        const activeReqs = await server.engine.listJoinRequests(
+          owner.publicKey,
+        );
+        expect(activeReqs.requests).toHaveLength(1);
+        expect((await stat(statePath)).mtimeMs).toBe(mtimeBefore);
+
+        // Advance past requestTtlMs -> prunes and persists
+        nowMs += 120_000;
+        const prunedReqs = await server.engine.listJoinRequests(
+          owner.publicKey,
+        );
+        expect(prunedReqs.requests).toHaveLength(0);
+        const persisted = JSON.parse(await readFile(statePath, "utf8")) as {
+          pendingRequests: unknown[];
+        };
+        expect(persisted.pendingRequests).toHaveLength(0);
+      } finally {
+        await server.close();
+      }
+    });
+
+    it("enforces HTTP timeouts, keep-alive graceful shutdown, /healthz, structured logs, all-route rate/concurrency limits, storage quota, lazy staging prune, backup point, and auto-GC (ARCH-044)", async () => {
+      const dir = await makeTempDir();
+      const hubDir = join(dir, "hub-arch044");
+      const owner = await createIdentity();
+      const init = await initHub({
+        hubDir,
+        name: "ARCH-044 Hub",
+        ownerIdentity: owner,
+      });
+
+      // Invalid maxStorageBytes rejected
+      await expect(
+        startHubServer({
+          hubDir,
+          host: "127.0.0.1",
+          port: 0,
+          maxStorageBytes: 0,
+        }),
+      ).rejects.toThrow(HubError);
+
+      // 1. Default HTTP timeouts, /healthz, structured request logs, all-route rate limit, keep-alive close
+      const logs: HubRequestLogEntry[] = [];
+      const server = await startHubServer({
+        hubDir,
+        host: "localhost",
+        port: 0,
+        apiRateLimitMax: 2,
+        apiRateLimitWindowMs: 60_000,
+        gcIntervalMs: 0,
+        onRequestLog: (entry) => logs.push(entry),
+      });
+
+      const keepAliveAgent = new HttpAgent({ keepAlive: true });
+      try {
+        expect(server.server.headersTimeout).toBe(DEFAULT_HEADERS_TIMEOUT_MS);
+        expect(server.server.requestTimeout).toBe(DEFAULT_REQUEST_TIMEOUT_MS);
+        expect(server.server.keepAliveTimeout).toBe(
+          DEFAULT_KEEP_ALIVE_TIMEOUT_MS,
+        );
+
+        // GET & HEAD /healthz (unauthenticated, no swarmId leak)
+        const healthGet = await new Promise<{ status: number; body: string }>(
+          (resolve, reject) => {
+            const req = httpRequest(
+              {
+                hostname: server.host,
+                port: server.port,
+                method: "GET",
+                path: "/healthz",
+                agent: keepAliveAgent,
+              },
+              (res) => {
+                const chunks: Buffer[] = [];
+                res.on("data", (c: Buffer) => chunks.push(c));
+                res.on("end", () => {
+                  resolve({
+                    status: res.statusCode ?? 0,
+                    body: Buffer.concat(chunks).toString("utf8"),
+                  });
+                });
+              },
+            );
+            req.on("error", reject);
+            req.end();
+          },
+        );
+        expect(healthGet.status).toBe(200);
+        const healthJson = JSON.parse(healthGet.body) as {
+          ok: boolean;
+          status: string;
+          uptimeMs: number;
+          swarmId?: string;
+        };
+        expect(healthJson.ok).toBe(true);
+        expect(healthJson.status).toBe("ok");
+        expect(healthJson.uptimeMs).toBeGreaterThanOrEqual(0);
+        expect(healthJson.swarmId).toBeUndefined();
+
+        const healthHead = await fetch(`${server.url}/healthz`, {
+          method: "HEAD",
+        });
+        expect(healthHead.status).toBe(200);
+
+        // All-route API rate limiting on /v1/info & /v1/blocks/get
+        const r1 = await signedFetch({
+          url: server.url,
+          method: "GET",
+          path: "/v1/info",
+          swarmId: init.swarmId,
+          identity: owner,
+        });
+        expect(r1.status).toBe(200);
+        const r2 = await signedFetch({
+          url: server.url,
+          method: "POST",
+          path: "/v1/blocks/get",
+          swarmId: init.swarmId,
+          identity: owner,
+          body: { cids: [] },
+        });
+        expect(r2.status).toBe(200);
+        const r3 = await signedFetch({
+          url: server.url,
+          method: "GET",
+          path: "/v1/info",
+          swarmId: init.swarmId,
+          identity: owner,
+        });
+        expect(r3.status).toBe(429);
+        expect(r3.headers.get("retry-after")).toBeTruthy();
+
+        // Structured request logs recorded every call with status, clientIp, callerKey & errorCode
+        expect(
+          logs.some((l) => l.path === "/healthz" && l.status === 200),
+        ).toBe(true);
+        expect(
+          logs.some(
+            (l) =>
+              l.path === "/v1/info" &&
+              l.status === 429 &&
+              l.errorCode === "RATE_LIMITED" &&
+              l.callerKey === owner.publicKey,
+          ),
+        ).toBe(true);
+
+        // Consistent backup point aligns with current headCid
+        const backup = await server.engine.getConsistentBackupPoint();
+        expect(backup.swarmId).toBe(init.swarmId);
+        expect(backup.headCid).toBe(server.engine.headCid);
+        expect(backup.seq).toBe(server.engine.seq);
+
+        // setBoundListenAddress handles wildcard, IPv6 loopback, and explicit host formats cleanly
+        server.engine.setBoundListenAddress("0.0.0.0", 8787);
+        server.engine.setBoundListenAddress("::1", 8787);
+        server.engine.setBoundListenAddress("2001:db8::1", 8787);
+        server.engine.setBoundListenAddress("hub.internal", 8787);
+
+        // beginShutdown switches /healthz and API endpoints to 503 with Connection: close
+        server.engine.beginShutdown();
+        const shuttingHealth = await fetch(`${server.url}/healthz`);
+        expect(shuttingHealth.status).toBe(503);
+        expect(
+          (await shuttingHealth.json()) as { status: string },
+        ).toMatchObject({ ok: false, status: "shutting_down" });
+        const shuttingApi = await signedFetch({
+          url: server.url,
+          method: "GET",
+          path: "/v1/info",
+          swarmId: init.swarmId,
+          identity: owner,
+        });
+        expect(shuttingApi.status).toBe(503);
+
+        // Keep-Alive idle socket MUST NOT hang server.close() (drains rapidly + close() is idempotent)
+        const closeStart = Date.now();
+        await Promise.all([server.close(), server.close()]);
+        expect(Date.now() - closeStart).toBeLessThan(3_000);
+      } finally {
+        keepAliveAgent.destroy();
+        await server.close();
+      }
+
+      // 2. Storage quota (507), lazy staging pruning, auto-GC scheduling, and concurrency limit (503)
+      let nowMs = Date.now();
+      const gcEvents: Array<{ removedBlocks: number; reclaimedBytes: number }> =
+        [];
+      const quotaServer = await startHubServer({
+        hubDir,
+        host: "127.0.0.1",
+        port: 0,
+        stagingTtlMs: 1_000,
+        maxStorageBytes: 12_000,
+        maxConcurrentRequests: 1,
+        gcIntervalMs: 30,
+        shutdownTimeoutMs: 50,
+        now: () => nowMs,
+        onGcComplete: (result) => gcEvents.push(result),
+      });
+      try {
+        const blkSmall = await rawBlock("small-orphan");
+        const blkLarge = await rawBlock("x".repeat(15_000));
+        await quotaServer.engine.putBlocksCar(
+          owner.publicKey,
+          encodeBlocksToCar([blkSmall]),
+        );
+        expect(quotaServer.engine.stagedBlockCount).toBe(1);
+
+        // Exceeding maxStorageBytes -> 507 STORAGE_QUOTA_EXCEEDED
+        await expect(
+          quotaServer.engine.putBlocksCar(
+            owner.publicKey,
+            encodeBlocksToCar([blkLarge]),
+          ),
+        ).rejects.toMatchObject({
+          status: 507,
+          code: "STORAGE_QUOTA_EXCEEDED",
+        });
+
+        // Lazy staging pruning during putBlocksCar clears expired staging entries (even on empty CAR upload)
+        nowMs += 5_000;
+        const emptyPutRes = await quotaServer.engine.putBlocksCar(
+          owner.publicKey,
+          encodeBlocksToCar([]),
+        );
+        expect(emptyPutRes).toEqual({ stored: 0, alreadyPresent: 0 });
+        expect(quotaServer.engine.stagedBlockCount).toBe(0);
+
+        const blkNext = await rawBlock("fresh-after-expiry");
+        await quotaServer.engine.putBlocksCar(
+          owner.publicKey,
+          encodeBlocksToCar([blkNext]),
+        );
+        expect(quotaServer.engine.stagedBlockCount).toBe(1);
+
+        // Advance clock past stagingTtlMs and wait for auto-GC interval to reclaim orphans automatically
+        nowMs += 5_000;
+        const totalRemoved = () =>
+          gcEvents.reduce((sum, e) => sum + e.removedBlocks, 0);
+        await new Promise<void>((resolve) => {
+          const started = Date.now();
+          const poll = () => {
+            if (totalRemoved() >= 2 || Date.now() - started > 3_000) {
+              resolve();
+              return;
+            }
+            setTimeout(poll, 20);
+          };
+          poll();
+        });
+        expect(totalRemoved()).toBeGreaterThanOrEqual(2);
+
+        // Concurrency saturation (maxConcurrentRequests: 1) rejects concurrent 2nd request with 503
+        let releaseBody!: () => void;
+        const bodyBlocker = new Promise<void>((r) => {
+          releaseBody = r;
+        });
+        const validAuth = await signHubHttpRequest({
+          method: "POST",
+          pathAndQuery: "/v1/blocks/has",
+          swarmId: init.swarmId,
+          bodyBytes: new Uint8Array(),
+          identity: owner,
+          ts: nowMs,
+        });
+        let slowStatus = 0;
+        const slowReq = {
+          method: "POST",
+          url: "/v1/blocks/has",
+          headers: { authorization: validAuth },
+          socket: { remoteAddress: "127.0.0.1" },
+          [Symbol.asyncIterator]: () => {
+            let done = false;
+            return {
+              next: async () => {
+                if (done) return { done: true, value: undefined };
+                await bodyBlocker;
+                done = true;
+                return { done: true, value: undefined };
+              },
+            };
+          },
+        } as unknown as IncomingMessage;
+        let slowHeadersSent = false;
+        const slowRes = {
+          get headersSent() {
+            return slowHeadersSent;
+          },
+          destroyed: false,
+          writeHead: (code: number) => {
+            slowStatus = code;
+            slowHeadersSent = true;
+            return slowRes;
+          },
+          end: () => slowRes,
+          destroy: () => slowRes,
+        } as unknown as ServerResponse;
+
+        const firstInFlight = quotaServer.engine.handleHttpRequest(
+          slowReq,
+          slowRes,
+        );
+        // Wait a tick for slowReq to enter concurrency slot
+        await new Promise((r) => setTimeout(r, 10));
+        const saturated = await signedFetch({
+          url: quotaServer.url,
+          method: "GET",
+          path: "/v1/info",
+          swarmId: init.swarmId,
+          identity: owner,
+          ts: nowMs,
+        });
+        expect(saturated.status).toBe(503);
+        expect(saturated.headers.get("retry-after")).toBe("1");
+        releaseBody();
+        await firstInFlight;
+        expect(slowStatus).toBe(400);
+
+        // Forced closeAllConnections fallback: an active unfinished HTTP request cannot hang server.close() past shutdownTimeoutMs
+        const hangingAuth = await signHubHttpRequest({
+          method: "POST",
+          pathAndQuery: "/v1/blocks/put",
+          swarmId: init.swarmId,
+          bodyBytes: new Uint8Array(),
+          identity: owner,
+          ts: nowMs,
+        });
+        const hangingReq = httpRequest({
+          hostname: "127.0.0.1",
+          port: quotaServer.port,
+          method: "POST",
+          path: "/v1/blocks/put",
+          headers: {
+            authorization: hangingAuth,
+            "transfer-encoding": "chunked",
+          },
+        });
+        hangingReq.on("error", () => {});
+        hangingReq.write("partial-");
+        await new Promise((r) => setTimeout(r, 20));
+        const forceCloseStart = Date.now();
+        await quotaServer.close();
+        expect(Date.now() - forceCloseStart).toBeLessThan(3_000);
+        hangingReq.destroy();
+      } finally {
+        await quotaServer.close();
       }
     });
   },

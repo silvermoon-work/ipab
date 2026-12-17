@@ -4,3 +4,7 @@
 {"at":"2026-12-17T12:24:37.576Z","mode":"delegated","object":"research-scope","type":"setCheckpointAcceptance"}
 {"at":"2026-12-17T12:24:37.591Z","mode":"delegated","object":"technical-spec","type":"setCheckpointAcceptance"}
 {"at":"2026-12-17T12:24:37.607Z","mode":"delegated","object":"test-scope","type":"setCheckpointAcceptance"}
+{"at":"2026-12-17T12:32:30.578Z","object":"requirements","revision":"17959b95189accf5d4b845b06c411a9115c13d25","type":"submit","upstream":null}
+{"at":"2026-12-17T12:32:30.600Z","authority":"delegate","object":"requirements","revision":"17959b95189accf5d4b845b06c411a9115c13d25","type":"accept","upstream":null}
+{"at":"2026-12-17T12:32:30.615Z","object":"research-scope","revision":"069a7f71f3825ff536cf25145195c566ae7ca20a","type":"submit","upstream":"17959b95189accf5d4b845b06c411a9115c13d25"}
+{"at":"2026-12-17T12:32:30.631Z","authority":"delegate","object":"research-scope","revision":"069a7f71f3825ff536cf25145195c566ae7ca20a","type":"accept","upstream":"17959b95189accf5d4b845b06c411a9115c13d25"}

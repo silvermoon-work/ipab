@@ -1,4 +1,9 @@
-import { readBundleCardPreview, type BundleCardPreview } from "@ipab/bundle";
+import {
+  encodeSchema,
+  readBundleCardPreview,
+  type BundleCardPreview,
+} from "@ipab/bundle";
+import { artifactType } from "@ipab/bundle/swarm-state/contract";
 import type { IpfsStore } from "@ipab/ipfs-store";
 import { CID } from "multiformats/cid";
 import {
@@ -16,6 +21,7 @@ import {
 } from "./search-index.js";
 import type { State } from "./state.js";
 import { inspectBlockMetadata } from "./swarm-fs-core.js";
+import { artifactValue } from "./swarm.js";
 import {
   consoleError,
   type ConsoleCardPreview,
@@ -108,6 +114,36 @@ function pathBasename(path: string): string {
   if (!path) return "";
   const slash = path.lastIndexOf("/");
   return slash === -1 ? path : path.slice(slash + 1);
+}
+
+async function readConsoleBundlePreview(
+  store: IpfsStore,
+  cid: CID,
+  name: string,
+  signal: AbortSignal | undefined,
+  previewContext?: ConsoleFsPreviewContext,
+): Promise<BundleCardPreview> {
+  const preview = await readCardPreviewWithContext(
+    store,
+    cid,
+    signal,
+    previewContext,
+  );
+  if (preview.schemaCid !== (await encodeSchema(artifactType)).cid.toString())
+    return preview;
+
+  const valueCid = await artifactValue(store, cid.toString());
+  signal?.throwIfAborted();
+  const contentPreview = await readCardPreviewWithContext(
+    store,
+    CID.parse(valueCid),
+    signal,
+    previewContext,
+  );
+  return {
+    ...contentPreview,
+    title: contentPreview.title.trim() || name,
+  };
 }
 
 function parentPathOf(path: string): string | null {
@@ -203,9 +239,10 @@ export async function inspectConsoleFsEntry(
   if (meta.kind === "directory") {
     if (meta.isBundle) {
       try {
-        const preview = await readCardPreviewWithContext(
+        const preview = await readConsoleBundlePreview(
           store,
           canonical,
+          name,
           signal,
           previewContext,
         );
@@ -512,28 +549,21 @@ async function searchMatchToConsoleFsEntry(
   signal: AbortSignal | undefined,
   previewContext?: ConsoleFsPreviewContext,
 ): Promise<ConsoleFsEntry> {
-  let cardPreview: ConsoleCardPreview | null = null;
-  let title = match.bundle ? match.bundle.title.trim() || null : null;
-  let description = match.bundle
+  const title = match.bundle ? match.bundle.title.trim() || null : null;
+  const description = match.bundle
     ? match.bundle.description.trim() || null
     : null;
-  let schemaCid = match.bundle?.schemaCid || null;
+  const schemaCid = match.bundle?.schemaCid || null;
 
   if (match.kind === "bundle" && match.cid) {
-    try {
-      const preview = await readCardPreviewWithContext(
-        store,
-        CID.parse(match.cid).toV1(),
-        signal,
-        previewContext,
-      );
-      cardPreview = formatConsoleCardPreview(preview, previewContext);
-      title = preview.title.trim() || title;
-      description = preview.description.trim() || description;
-      schemaCid = preview.schemaCid || schemaCid;
-    } catch {
-      signal?.throwIfAborted();
-    }
+    return inspectConsoleFsEntry(
+      store,
+      pathBasename(match.path),
+      match.path,
+      CID.parse(match.cid),
+      signal,
+      previewContext,
+    );
   }
 
   return {
@@ -549,7 +579,7 @@ async function searchMatchToConsoleFsEntry(
     entryCount: null,
     available: true,
     unavailableReason: null,
-    cardPreview,
+    cardPreview: null,
   };
 }
 

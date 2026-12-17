@@ -28,6 +28,7 @@ import {
   buildDiscoveryDeclaration,
   discoveryResource,
 } from "./app-discovery.js";
+import { buildAppSessionDeclaration, sessionResource } from "./app-session.js";
 import { relativePath } from "./space.js";
 import {
   buildSupportedSchemas,
@@ -307,6 +308,7 @@ export async function buildApp(
           "resources",
           "supportedSchemas",
           "discovery",
+          "session",
           "app",
           "build",
         ].includes(key),
@@ -315,9 +317,10 @@ export async function buildApp(
       !Array.isArray(config.supportedSchemas))
   )
     throw new HostError(
-      `${configPath} requires entry and an explicit resources array, with optional supportedSchemas, discovery, and app metadata overrides; unknown fields are not supported.`,
+      `${configPath} requires entry and an explicit resources array, with optional supportedSchemas, discovery, session, and app metadata overrides; unknown fields are not supported.`,
     );
   const discoveryDeclaration = buildDiscoveryDeclaration(config.discovery);
+  const sessionDeclaration = buildAppSessionDeclaration(config.session);
   const prebuild = projectBuild(config.build);
   const buildOptions =
     config.build === undefined ? {} : object(config.build, "App build");
@@ -344,6 +347,10 @@ export async function buildApp(
     )
       throw new HostError(
         `App resource conflicts with generated resources/${discoveryResource}.`,
+      );
+    if (path.split("/")[0]!.toLowerCase() === sessionResource)
+      throw new HostError(
+        `App resource conflicts with generated resources/${sessionResource}.`,
       );
     if (
       (!prebuild && !path.startsWith("assets/")) ||
@@ -549,6 +556,12 @@ export async function buildApp(
           flag: "wx",
           signal: options.signal,
         },
+      );
+    if (sessionDeclaration)
+      await writeFile(
+        join(bundleStage, "resources", sessionResource),
+        sessionDeclaration,
+        { flag: "wx", signal: options.signal },
       );
     await writeFile(
       join(bundleStage, ".bundle.yaml"),

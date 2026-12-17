@@ -1717,6 +1717,7 @@ export class DaemonClient {
         session: SessionSummary;
         tools: Array<{ name: string; description: string }>;
         views: AppViewSpec[];
+        reused: boolean;
         browserHostPath: string | null;
       }>("POST", "/v1/sessions/exec", params, options),
 

@@ -16,6 +16,10 @@ import { CarBlockIterator } from "@ipld/car/iterator";
 import { encodeSchema } from "@ipab/bundle";
 import { parse, stringify } from "yaml";
 import { appSchemaCid } from "../src/app-definition.js";
+import {
+  readAppSessionDeclaration,
+  sessionResourcePath,
+} from "../src/app-session.js";
 import { readSupportedSchemas } from "../src/supported-schemas.js";
 import { buildApp, prepareApp } from "../src/app-authoring.js";
 import { object } from "../src/errors.js";
@@ -65,6 +69,65 @@ describe("App-first authoring prebuild", { tags: ["release-e2e"] }, () => {
     vi.unstubAllEnvs();
     await work.cleanup();
   });
+
+  it(
+    "generates canonical singleton metadata independently of embed capabilities",
+    { timeout: 30_000 },
+    async () => {
+      await dualEntryProject(project, buildSignal);
+      await mkdir(join(project, "dist"), { recursive: true });
+      const configPath = join(project, "ipab.yaml");
+      const config = object(
+        parse(await readFile(configPath, "utf8")) as unknown,
+        "config",
+      );
+      await writeFile(
+        configPath,
+        stringify({
+          ...config,
+          session: { singleton: true },
+          capabilities: ["session.embed"],
+        }),
+      );
+      const prepared = await prepareApp(project, {
+        includeSource: false,
+        replace: true,
+        signal: buildSignal,
+      });
+      const path = join(prepared.directory, sessionResourcePath);
+      expect(await readFile(path, "utf8")).toBe(
+        '{"version":1,"singleton":true}\n',
+      );
+      expect(
+        await readAppSessionDeclaration({
+          files: [sessionResourcePath],
+          readFile: () =>
+            readFile(path).then((value) => new Response(value).body!),
+        }),
+      ).toBe(true);
+      expect(
+        await readFile(
+          join(prepared.directory, "resources/ipab-capabilities.v1.json"),
+          "utf8",
+        ),
+      ).toBe('{"version":1,"capabilities":["session.embed"]}\n');
+      await writeFile(
+        configPath,
+        stringify({
+          ...config,
+          session: { singleton: true },
+          resources: ["ipab-session.v1.json"],
+        }),
+      );
+      await expect(
+        prepareApp(project, {
+          includeSource: false,
+          replace: true,
+          signal: buildSignal,
+        }),
+      ).rejects.toThrow(/conflicts/);
+    },
+  );
 
   it.each(["node", "ipab-prebuild"])(
     "TC-07: rejects top-level capabilities while preserving discovery.capabilities and omitting ipab-capabilities.v1.json with %s",

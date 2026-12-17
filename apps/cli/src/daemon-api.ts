@@ -28,6 +28,7 @@ import {
 } from "@ipab/ipfs-store";
 import { assembleBundle } from "./assembly.js";
 import { initApp } from "./app-authoring.js";
+import { readAppSessionDeclaration } from "./app-session.js";
 import {
   buildBundle,
   importBundle,
@@ -1547,6 +1548,82 @@ export class DaemonService {
       if (consoleCid) return consoleCid;
     }
     return this.state.resolve(reference, schemaOnly);
+  }
+
+  private async resolveExecAppReference(
+    params: {
+      readonly app: string;
+      readonly swarm?: string;
+      readonly refresh?: boolean;
+      readonly raw?: boolean;
+      readonly signal?: AbortSignal;
+    },
+    context?: SwarmContext,
+    store?: IpfsStore,
+  ): Promise<string> {
+    if (isBuiltinReference(params.app)) {
+      return (
+        this.resolveConsoleBuiltinApp(params.app) ??
+        resolveReservedBuiltinApp(params.app, this.builtins) ??
+        params.app
+      );
+    }
+    const named = parseNameReference(params.app);
+    if (!named) return params.app;
+    const swarmRef = named.swarm ?? params.swarm;
+    const hubs = swarmRef ? await this.hubManager.list() : [];
+    const hub = swarmRef
+      ? hubs.find(
+          (entry) =>
+            entry.alias === swarmRef ||
+            entry.url === swarmRef ||
+            entry.swarmId === swarmRef,
+        )
+      : undefined;
+    if (hub) {
+      const resolved = await this.hubManager.resolvePath(
+        hub.alias,
+        named.name,
+        {
+          ...(params.refresh !== undefined ? { refresh: params.refresh } : {}),
+          ...(params.signal !== undefined ? { signal: params.signal } : {}),
+        },
+      );
+      await this.hubManager.bridgeCidToStore(
+        hub,
+        resolved.cid,
+        store ?? (await this.getStore()),
+        params.signal !== undefined ? { signal: params.signal } : {},
+      );
+      return resolved.cid;
+    }
+    const lookup = context ?? (await this.createSwarmContext());
+    try {
+      const swarmIsHub = params.swarm
+        ? hubs.some(
+            (entry) =>
+              entry.alias === params.swarm ||
+              entry.url === params.swarm ||
+              entry.swarmId === params.swarm,
+          )
+        : false;
+      const fallback =
+        params.swarm && !swarmIsHub
+          ? this.state.resolveSwarm(params.swarm)
+          : undefined;
+      return (
+        await resolveReference(
+          lookup,
+          params.app,
+          fallback,
+          (localRef) => this.state.resolve(localRef),
+          params.raw ?? false,
+          "local-first",
+        )
+      ).cid;
+    } finally {
+      if (!context) await this.finishSwarmContext(lookup);
+    }
   }
 
   private async createSwarmContext(
@@ -8040,32 +8117,21 @@ export class DaemonService {
             });
           } else {
             const appNamed = parseNameReference(appCid);
-            const appSwarmRef = appNamed?.swarm ?? swarm;
-            const hubList = appSwarmRef ? await this.hubManager.list() : [];
-            const appHubEntry = appSwarmRef
-              ? hubList.find(
-                  (entry) =>
-                    entry.alias === appSwarmRef ||
-                    entry.url === appSwarmRef ||
-                    entry.swarmId === appSwarmRef,
-                )
-              : undefined;
-            if (appNamed && appHubEntry) {
-              const resolved = await this.hubManager.resolvePath(
-                appHubEntry.alias,
-                appNamed.name,
-                { ...(refresh !== undefined ? { refresh } : {}), signal },
-              );
-              await this.hubManager.bridgeCidToStore(
-                appHubEntry,
-                resolved.cid,
+            if (appNamed) {
+              appCid = await this.resolveExecAppReference(
+                {
+                  app: appCid,
+                  ...(swarm !== undefined ? { swarm } : {}),
+                  ...(refresh !== undefined ? { refresh } : {}),
+                  raw,
+                  signal,
+                },
+                swarmCtx,
                 store,
-                { signal },
               );
-              appCid = resolved.cid;
             } else {
               const swarmIsHub = swarm
-                ? hubList.some(
+                ? (await this.hubManager.list()).some(
                     (entry) =>
                       entry.alias === swarm ||
                       entry.url === swarm ||
@@ -10213,6 +10279,15 @@ export class DaemonService {
       this.diagnostic?.(text);
     };
     return {
+      resolveExecAppReference: (params) => this.resolveExecAppReference(params),
+      readExecAppSessionPolicy: async (appCid) => {
+        const store = await this.getStore();
+        const bundle = await openBundle(CID.parse(appCid), {
+          resolveCid: (key, options) =>
+            store.block.get(key.toString(), options),
+        });
+        return readAppSessionDeclaration(bundle);
+      },
       resolveAppAssetsBundle: (appCid, assetRoot) =>
         this.resolveAppAssetsBundleFromStore(appCid, assetRoot),
       readAssetBundleFile: (assetsBundleCid, relativePath, options) =>

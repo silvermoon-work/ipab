@@ -427,21 +427,19 @@ export class NonceReplayCache {
   }
 }
 
-export async function verifyHubHttpRequestSignature(input: {
-  authorizationHeader: string | undefined;
-  method: string;
-  pathAndQuery: string;
-  swarmId: string;
-  bootstrapScope?: string;
-  bodyBytes: Uint8Array;
-  nowMs?: number;
-}): Promise<{
+export interface ParsedHubHttpAuthHeader {
   publicKey: string;
   ts: number;
+  tsStr: string;
   nonce: string;
-  usedBootstrap: boolean;
-}> {
-  const raw = input.authorizationHeader?.trim();
+  sig: string;
+}
+
+export function parseHubHttpAuthorizationHeader(
+  authorizationHeader: string | undefined,
+  nowMs = Date.now(),
+): ParsedHubHttpAuthHeader {
+  const raw = authorizationHeader?.trim();
   if (!raw || !raw.startsWith("IPAB-Ed25519 ")) {
     throw new HubError(
       401,
@@ -487,7 +485,6 @@ export async function verifyHubHttpRequestSignature(input: {
     );
   }
   const ts = Number(tsStr);
-  const nowMs = input.nowMs ?? Date.now();
   if (
     !Number.isSafeInteger(ts) ||
     Math.abs(nowMs - ts) > AUTH_TIMESTAMP_SKEW_MS
@@ -498,7 +495,23 @@ export async function verifyHubHttpRequestSignature(input: {
       "Request timestamp is outside the allowed 120s window.",
     );
   }
-  const bodySha256 = sha256Hex(input.bodyBytes);
+  return { publicKey: key, ts, tsStr, nonce, sig };
+}
+
+export async function verifyHubHttpRequestSignatureFromDigest(input: {
+  parsedAuth: ParsedHubHttpAuthHeader;
+  method: string;
+  pathAndQuery: string;
+  swarmId: string;
+  bootstrapScope?: string;
+  bodySha256: string;
+}): Promise<{
+  publicKey: string;
+  ts: number;
+  nonce: string;
+  usedBootstrap: boolean;
+}> {
+  const { publicKey: key, ts, tsStr, nonce, sig } = input.parsedAuth;
   let valid = false;
   let usedBootstrap = false;
   try {
@@ -509,7 +522,7 @@ export async function verifyHubHttpRequestSignature(input: {
       scope: input.swarmId,
       ts: tsStr,
       nonce,
-      bodySha256,
+      bodySha256: input.bodySha256,
     });
     valid = await verifyEd25519(pub, sig, primaryMsg);
     if (!valid && input.bootstrapScope) {
@@ -519,7 +532,7 @@ export async function verifyHubHttpRequestSignature(input: {
         scope: input.bootstrapScope,
         ts: tsStr,
         nonce,
-        bodySha256,
+        bodySha256: input.bodySha256,
       });
       valid = await verifyEd25519(pub, sig, bootstrapMsg);
       if (valid) usedBootstrap = true;
@@ -535,6 +548,36 @@ export async function verifyHubHttpRequestSignature(input: {
     );
   }
   return { publicKey: key, ts, nonce, usedBootstrap };
+}
+
+export async function verifyHubHttpRequestSignature(input: {
+  authorizationHeader: string | undefined;
+  method: string;
+  pathAndQuery: string;
+  swarmId: string;
+  bootstrapScope?: string;
+  bodyBytes: Uint8Array;
+  nowMs?: number;
+}): Promise<{
+  publicKey: string;
+  ts: number;
+  nonce: string;
+  usedBootstrap: boolean;
+}> {
+  const parsedAuth = parseHubHttpAuthorizationHeader(
+    input.authorizationHeader,
+    input.nowMs,
+  );
+  return verifyHubHttpRequestSignatureFromDigest({
+    parsedAuth,
+    method: input.method,
+    pathAndQuery: input.pathAndQuery,
+    swarmId: input.swarmId,
+    ...(input.bootstrapScope !== undefined
+      ? { bootstrapScope: input.bootstrapScope }
+      : {}),
+    bodySha256: sha256Hex(input.bodyBytes),
+  });
 }
 
 export async function verifyHubHttpRequest(input: {

@@ -4,6 +4,7 @@ import {
   randomUUID,
   timingSafeEqual,
 } from "node:crypto";
+import { once } from "node:events";
 import {
   mkdir,
   open,
@@ -23,6 +24,7 @@ import {
 import type { AddressInfo } from "node:net";
 import { join } from "node:path";
 import { blockLength, headerLength } from "@ipld/car/buffer-writer";
+import { CarWriter } from "@ipld/car/writer";
 import * as dagCbor from "@ipld/dag-cbor";
 import * as dagPb from "@ipld/dag-pb";
 import { CID } from "multiformats/cid";
@@ -59,11 +61,12 @@ import {
   encodeBlocksToCar,
   encodeDagCborBlock,
   hashFsMutationOps,
+  parseHubHttpAuthorizationHeader,
   parseHubPermissions,
   signHubAuthority,
   signHubHeadAttestation,
   verifyHubAuthority,
-  verifyHubHttpRequestSignature,
+  verifyHubHttpRequestSignatureFromDigest,
   verifyHubMemberProfile,
   type HubAuthority,
   type HubBlock,
@@ -105,6 +108,17 @@ const MAX_IDEMPOTENCY_PER_MEMBER = 128;
 const MAX_IDEMPOTENCY_GLOBAL = 2048;
 const MAX_VERIFIED_CLOSURE_CACHE = 16_384;
 const CLOSURE_VERIFY_CONCURRENCY = 16;
+const EMPTY_BYTES = new Uint8Array(0);
+const EMPTY_SHA256_HEX = createHash("sha256").update(EMPTY_BYTES).digest("hex");
+
+interface HeadSnapshotBundle {
+  readonly headCid: string;
+  readonly head: HubHead;
+  readonly snapshot: HubSnapshot;
+  readonly authority: HubAuthority;
+  readonly membership: HubMembership;
+  readonly profiles: HubProfilesMap;
+}
 
 interface VerifiedClosureStats {
   readonly complete: boolean;
@@ -500,6 +514,12 @@ export class HubEngine {
     { maxSubDepth: number; maxSubRefHops: number }
   >();
   private gcEpoch = 0;
+  private headSnapshotCache: HeadSnapshotBundle | null = null;
+  private headSnapshotInFlight: {
+    headCid: string;
+    promise: Promise<HeadSnapshotBundle>;
+  } | null = null;
+  private metadataDiskLoadCount = 0;
   private readonly now: () => number;
   private readonly onBlocksGet: ((cids: string[]) => void) | undefined;
   private writeChain: Promise<void> = Promise.resolve();
@@ -584,6 +604,10 @@ export class HubEngine {
 
   get verifiedClosureCacheSize(): number {
     return this.verifiedClosures.size;
+  }
+
+  get metadataLoadCount(): number {
+    return this.metadataDiskLoadCount;
   }
 
   private getCachedClosure(
@@ -778,15 +802,17 @@ export class HubEngine {
     }
   }
 
-  private async loadHeadAndSnapshot(): Promise<{
-    head: HubHead;
-    snapshot: HubSnapshot;
-    authority: HubAuthority;
-    membership: HubMembership;
-    profiles: HubProfilesMap;
-  }> {
-    return this.withReadStore(async (reader) => {
-      const headCid = CID.parse(this.state.headCid).toV1();
+  private async loadHeadAndSnapshot(): Promise<HeadSnapshotBundle> {
+    const targetHeadCid = this.state.headCid;
+    if (this.headSnapshotCache?.headCid === targetHeadCid) {
+      return this.headSnapshotCache;
+    }
+    if (this.headSnapshotInFlight?.headCid === targetHeadCid) {
+      return this.headSnapshotInFlight.promise;
+    }
+    const promise = this.withReadStore(async (reader) => {
+      this.metadataDiskLoadCount += 1;
+      const headCid = CID.parse(targetHeadCid).toV1();
       const head = decodeDagCborBlock<HubHead>(
         headCid,
         await reader.block.get(headCid.toString()),
@@ -797,34 +823,61 @@ export class HubEngine {
         await reader.block.get(snapshotCid.toString()),
       );
       const authorityCid = snapshot.authorityCid.toV1();
+      const membershipCid = snapshot.membershipCid.toV1();
+      const profilesCid = snapshot.profilesCid.toV1();
+      const [authorityBytes, membershipBytes, profilesBytes] =
+        await Promise.all([
+          reader.block.get(authorityCid.toString()),
+          reader.block.get(membershipCid.toString()),
+          reader.block.get(profilesCid.toString()),
+        ]);
       const authority = decodeDagCborBlock<HubAuthority>(
         authorityCid,
-        await reader.block.get(authorityCid.toString()),
+        authorityBytes,
       );
-      const membershipCid = snapshot.membershipCid.toV1();
       const membership = decodeDagCborBlock<HubMembership>(
         membershipCid,
-        await reader.block.get(membershipCid.toString()),
+        membershipBytes,
       );
-      const profilesCid = snapshot.profilesCid.toV1();
       const profiles = decodeDagCborBlock<HubProfilesMap>(
         profilesCid,
-        await reader.block.get(profilesCid.toString()),
+        profilesBytes,
       );
-      return { head, snapshot, authority, membership, profiles };
+      const bundle: HeadSnapshotBundle = {
+        headCid: targetHeadCid,
+        head,
+        snapshot,
+        authority,
+        membership,
+        profiles,
+      };
+      if (this.state.headCid === targetHeadCid) {
+        this.headSnapshotCache = bundle;
+      }
+      return bundle;
+    }).finally(() => {
+      if (this.headSnapshotInFlight?.promise === promise) {
+        this.headSnapshotInFlight = null;
+      }
     });
+    this.headSnapshotInFlight = { headCid: targetHeadCid, promise };
+    return promise;
   }
 
   private async advanceSnapshot(
     patch: {
       fsRootCid?: CID;
       authorityCid?: CID;
+      authority?: HubAuthority;
       membershipCid?: CID;
+      membership?: HubMembership;
       profilesCid?: CID;
+      profiles?: HubProfilesMap;
     },
     onBeforeSave?: (receipt: HubHeadReceipt) => void,
   ): Promise<HubHeadReceipt> {
-    const { head, snapshot } = await this.loadHeadAndSnapshot();
+    const current = await this.loadHeadAndSnapshot();
+    const { head, snapshot } = current;
     const nextSeq = this.state.seq + 1;
     const nowIso = new Date(this.now()).toISOString();
     const nextSnapshot: HubSnapshot = {
@@ -865,6 +918,14 @@ export class HubEngine {
       this.state.headCid = receipt.headCid;
       onBeforeSave?.(receipt);
       await this.saveState();
+      this.headSnapshotCache = {
+        headCid: receipt.headCid,
+        head: nextHead,
+        snapshot: nextSnapshot,
+        authority: patch.authority ?? current.authority,
+        membership: patch.membership ?? current.membership,
+        profiles: patch.profiles ?? current.profiles,
+      };
       return receipt;
     } catch (error) {
       this.state.seq = prevSeq;
@@ -972,7 +1033,10 @@ export class HubEngine {
       }
       const block = await encodeDagCborBlock(candidate);
       await this.store.put(block.cid, block.bytes);
-      return this.advanceSnapshot({ authorityCid: block.cid });
+      return this.advanceSnapshot({
+        authorityCid: block.cid,
+        authority: candidate,
+      });
     });
   }
 
@@ -1093,6 +1157,13 @@ export class HubEngine {
     callerPublicKey: string,
   ): Promise<{ requests: HubPendingRequest[] }> {
     await this.requireMember(callerPublicKey, "owner");
+    const nowMs = this.now();
+    const hasExpired = this.state.pendingRequests.some(
+      (req) => Date.parse(req.expiresAt) <= nowMs,
+    );
+    if (!hasExpired) {
+      return { requests: [...this.state.pendingRequests] };
+    }
     return this.withWriteLock(async () => {
       const before = this.state.pendingRequests.length;
       this.pruneExpiredRequests(this.now());
@@ -1157,7 +1228,10 @@ export class HubEngine {
       };
       const block = await encodeDagCborBlock(nextMembership);
       await this.store.put(block.cid, block.bytes);
-      return this.advanceSnapshot({ membershipCid: block.cid });
+      return this.advanceSnapshot({
+        membershipCid: block.cid,
+        membership: nextMembership,
+      });
     });
   }
 
@@ -1245,12 +1319,16 @@ export class HubEngine {
       } else {
         delete nextMembers[publicKey];
       }
-      const block = await encodeDagCborBlock({
+      const nextMembership: HubMembership = {
         v: 1,
         members: nextMembers,
-      } satisfies HubMembership);
+      };
+      const block = await encodeDagCborBlock(nextMembership);
       await this.store.put(block.cid, block.bytes);
-      return this.advanceSnapshot({ membershipCid: block.cid });
+      return this.advanceSnapshot({
+        membershipCid: block.cid,
+        membership: nextMembership,
+      });
     });
   }
 
@@ -1310,7 +1388,10 @@ export class HubEngine {
         this.store.put(profileBlock.cid, profileBlock.bytes),
         this.store.put(mapBlock.cid, mapBlock.bytes),
       ]);
-      return this.advanceSnapshot({ profilesCid: mapBlock.cid });
+      return this.advanceSnapshot({
+        profilesCid: mapBlock.cid,
+        profiles: nextProfiles,
+      });
     });
   }
 
@@ -1369,6 +1450,77 @@ export class HubEngine {
       }
       return encodeBlocksToCar(blocks, this.limits.maxBatchBytes);
     });
+  }
+
+  private async streamBlocksCar(
+    body: unknown,
+    res: ServerResponse,
+  ): Promise<number> {
+    const cids = this.parseCidBatch(body);
+    this.onBlocksGet?.(cids.map((cid) => cid.toV1().toString()));
+    const { writer, out } = CarWriter.create([]);
+    res.writeHead(200, {
+      "content-type": "application/vnd.ipld.car; version=1",
+      "cache-control": "no-store",
+    });
+
+    let writtenBytes = 0;
+    const drain = (async () => {
+      for await (const chunk of out) {
+        if (res.destroyed) continue;
+        writtenBytes += chunk.byteLength;
+        if (!res.write(chunk)) {
+          await once(res, "drain");
+        }
+      }
+    })();
+
+    const produce = this.withReadStore(async (reader) => {
+      let totalBytes = headerLength({ roots: [] });
+      try {
+        for (const cid of cids) {
+          if (res.destroyed) break;
+          const v1 = cid.toV1();
+          const key = v1.toString();
+          const blockPath = join(this.hubDir, "blocks", "blocks", key);
+          let fileSize: number;
+          try {
+            const info = await stat(blockPath);
+            if (!info.isFile()) continue;
+            fileSize = info.size;
+          } catch {
+            continue;
+          }
+          const estimatedEntryBytes = blockLength({
+            cid: v1,
+            bytes: { byteLength: fileSize } as Uint8Array,
+          });
+          if (totalBytes + estimatedEntryBytes > this.limits.maxBatchBytes) {
+            break;
+          }
+          let bytes: Uint8Array;
+          try {
+            bytes = await reader.block.get(key);
+          } catch {
+            continue;
+          }
+          const actualEntryBytes = blockLength({ cid: v1, bytes });
+          if (totalBytes + actualEntryBytes > this.limits.maxBatchBytes) {
+            break;
+          }
+          totalBytes += actualEntryBytes;
+          await writer.put({ cid: v1, bytes });
+        }
+      } finally {
+        await writer.close();
+      }
+    });
+
+    await Promise.all([produce, drain]);
+    if (!res.destroyed) {
+      res.end();
+    }
+    return writtenBytes;
   }
 
   async putBlocksCar(
@@ -2087,6 +2239,134 @@ export class HubEngine {
     return req.socket.remoteAddress ?? "unknown";
   }
 
+  private resolveRoute(
+    method: string,
+    pathname: string,
+  ):
+    | {
+        kind: "join";
+        maxBodyBytes: number;
+        allowsBootstrap: true;
+      }
+    | {
+        kind: "member";
+        permission: HubPermission | "owner";
+        maxBodyBytes: number;
+        allowsBootstrap?: boolean;
+        routeKey:
+          | "info"
+          | "authority_update"
+          | "requests_list"
+          | "requests_review"
+          | "members_list"
+          | "members_mutate"
+          | "profile_update"
+          | "blocks_has"
+          | "blocks_get"
+          | "blocks_put"
+          | "fs_mutate";
+      }
+    | undefined {
+    const jsonMaxBytes = 1024 * 1024;
+    if (method === "GET") {
+      if (pathname === "/v1/info") {
+        return {
+          kind: "member",
+          permission: "read",
+          maxBodyBytes: jsonMaxBytes,
+          allowsBootstrap: true,
+          routeKey: "info",
+        };
+      }
+      if (pathname === "/v1/membership/requests") {
+        return {
+          kind: "member",
+          permission: "owner",
+          maxBodyBytes: jsonMaxBytes,
+          routeKey: "requests_list",
+        };
+      }
+      if (pathname === "/v1/membership/members") {
+        return {
+          kind: "member",
+          permission: "read",
+          maxBodyBytes: jsonMaxBytes,
+          routeKey: "members_list",
+        };
+      }
+      return undefined;
+    }
+    if (method === "POST") {
+      switch (pathname) {
+        case "/v1/membership/requests/create":
+          return {
+            kind: "join",
+            maxBodyBytes: MAX_JOIN_REQUEST_BODY_BYTES,
+            allowsBootstrap: true,
+          };
+        case "/v1/authority/update":
+          return {
+            kind: "member",
+            permission: "owner",
+            maxBodyBytes: jsonMaxBytes,
+            routeKey: "authority_update",
+          };
+        case "/v1/membership/requests/review":
+          return {
+            kind: "member",
+            permission: "owner",
+            maxBodyBytes: jsonMaxBytes,
+            routeKey: "requests_review",
+          };
+        case "/v1/membership/members/mutate":
+          return {
+            kind: "member",
+            permission: "owner",
+            maxBodyBytes: jsonMaxBytes,
+            routeKey: "members_mutate",
+          };
+        case "/v1/profile/update":
+          return {
+            kind: "member",
+            permission: "read",
+            maxBodyBytes: jsonMaxBytes,
+            routeKey: "profile_update",
+          };
+        case "/v1/blocks/has":
+          return {
+            kind: "member",
+            permission: "write",
+            maxBodyBytes: jsonMaxBytes,
+            routeKey: "blocks_has",
+          };
+        case "/v1/blocks/get":
+          return {
+            kind: "member",
+            permission: "read",
+            maxBodyBytes: jsonMaxBytes,
+            routeKey: "blocks_get",
+          };
+        case "/v1/blocks/put":
+          return {
+            kind: "member",
+            permission: "write",
+            maxBodyBytes: this.limits.maxBatchBytes,
+            routeKey: "blocks_put",
+          };
+        case "/v1/fs/mutate":
+          return {
+            kind: "member",
+            permission: "write",
+            maxBodyBytes: jsonMaxBytes,
+            routeKey: "fs_mutate",
+          };
+        default:
+          return undefined;
+      }
+    }
+    return undefined;
+  }
+
   async handleHttpRequest(
     req: IncomingMessage,
     res: ServerResponse,
@@ -2096,24 +2376,49 @@ export class HubEngine {
       const rawUrl = req.url ?? "/";
       const parsed = new URL(rawUrl, "http://127.0.0.1");
       const pathname = parsed.pathname;
+      const nowMs = this.now();
 
-      const isJoinCreate =
-        method === "POST" && pathname === "/v1/membership/requests/create";
-      const isInfoGet = method === "GET" && pathname === "/v1/info";
-      const isBlocksPut = method === "POST" && pathname === "/v1/blocks/put";
-      const maxBodyBytes = isJoinCreate
-        ? MAX_JOIN_REQUEST_BODY_BYTES
-        : isBlocksPut
-          ? this.limits.maxBatchBytes
-          : 1024 * 1024;
+      // Pre-body auth header + timestamp validation before buffering any bytes.
+      const parsedAuth = parseHubHttpAuthorizationHeader(
+        typeof req.headers.authorization === "string"
+          ? req.headers.authorization
+          : undefined,
+        nowMs,
+      );
 
-      const bodyBytes = await readBoundedBytes(req, maxBodyBytes);
+      const route = this.resolveRoute(method, pathname);
+      if (!route) {
+        throw new HubError(
+          404,
+          "NOT_FOUND",
+          `Unknown endpoint ${method} ${pathname}.`,
+        );
+      }
+
+      // Pre-body eligibility check so unauthorized or read-only callers cannot trigger 16 MiB body buffering.
+      if (route.kind === "join") {
+        if (!this.allowJoinRequests) {
+          throw new HubError(
+            403,
+            "FORBIDDEN",
+            "Join requests are disabled on this Hub.",
+          );
+        }
+      } else {
+        await this.requireMember(parsedAuth.publicKey, route.permission);
+      }
+
+      const { bytes: bodyBytes, sha256Hex } = await readBoundedBytesWithSha256(
+        req,
+        route.maxBodyBytes,
+      );
+
       const hostHeader =
         typeof req.headers.host === "string" && req.headers.host.trim()
           ? req.headers.host.trim()
           : undefined;
       let bootstrapScope: string | undefined;
-      if (isJoinCreate || isInfoGet) {
+      if (route.allowsBootstrap) {
         if (this.publicHost !== undefined) {
           bootstrapScope = bootstrapAuthScope(
             this.state.owner,
@@ -2133,17 +2438,13 @@ export class HubEngine {
         }
       }
 
-      const auth = await verifyHubHttpRequestSignature({
-        authorizationHeader:
-          typeof req.headers.authorization === "string"
-            ? req.headers.authorization
-            : undefined,
+      const auth = await verifyHubHttpRequestSignatureFromDigest({
+        parsedAuth,
         method,
         pathAndQuery: rawUrl,
         swarmId: this.state.swarmId,
         ...(bootstrapScope !== undefined ? { bootstrapScope } : {}),
-        bodyBytes,
-        nowMs: this.now(),
+        bodySha256: sha256Hex,
       });
 
       const parseJsonBody = (): unknown => {
@@ -2157,28 +2458,7 @@ export class HubEngine {
         }
       };
 
-      const authorizeAndRecordNonce = async (
-        permission: HubPermission | "owner",
-      ): Promise<void> => {
-        await this.requireMember(auth.publicKey, permission);
-        this.recordNonce(auth.publicKey, auth.nonce);
-      };
-
-      if (isInfoGet) {
-        await authorizeAndRecordNonce("read");
-        sendJson(res, 200, await this.getInfo(auth.publicKey));
-        return;
-      }
-      if (method === "POST" && pathname === "/v1/authority/update") {
-        await authorizeAndRecordNonce("owner");
-        sendJson(
-          res,
-          200,
-          await this.updateAuthority(auth.publicKey, parseJsonBody()),
-        );
-        return;
-      }
-      if (isJoinCreate) {
+      if (route.kind === "join") {
         const result = await this.createJoinRequest(
           auth.publicKey,
           this.extractClientIp(req),
@@ -2190,84 +2470,77 @@ export class HubEngine {
         sendJson(res, 202, result);
         return;
       }
-      if (method === "GET" && pathname === "/v1/membership/requests") {
-        await authorizeAndRecordNonce("owner");
-        sendJson(res, 200, await this.listJoinRequests(auth.publicKey));
-        return;
-      }
-      if (method === "POST" && pathname === "/v1/membership/requests/review") {
-        await authorizeAndRecordNonce("owner");
-        sendJson(
-          res,
-          200,
-          await this.reviewJoinRequest(auth.publicKey, parseJsonBody()),
-        );
-        return;
-      }
-      if (method === "GET" && pathname === "/v1/membership/members") {
-        await authorizeAndRecordNonce("read");
-        sendJson(res, 200, await this.listMembers(auth.publicKey));
-        return;
-      }
-      if (method === "POST" && pathname === "/v1/membership/members/mutate") {
-        await authorizeAndRecordNonce("owner");
-        sendJson(
-          res,
-          200,
-          await this.mutateMember(auth.publicKey, parseJsonBody()),
-        );
-        return;
-      }
-      if (method === "POST" && pathname === "/v1/profile/update") {
-        await authorizeAndRecordNonce("read");
-        sendJson(
-          res,
-          200,
-          await this.updateProfile(auth.publicKey, parseJsonBody()),
-        );
-        return;
-      }
-      if (method === "POST" && pathname === "/v1/blocks/has") {
-        await authorizeAndRecordNonce("write");
-        sendJson(
-          res,
-          200,
-          await this.hasBlocks(auth.publicKey, parseJsonBody()),
-        );
-        return;
-      }
-      if (method === "POST" && pathname === "/v1/blocks/get") {
-        await authorizeAndRecordNonce("read");
-        const car = await this.getBlocksCar(auth.publicKey, parseJsonBody());
-        res.writeHead(200, {
-          "content-type": "application/vnd.ipld.car; version=1",
-          "content-length": String(car.byteLength),
-          "cache-control": "no-store",
-        });
-        res.end(car);
-        return;
-      }
-      if (isBlocksPut) {
-        await authorizeAndRecordNonce("write");
-        sendJson(res, 200, await this.putBlocksCar(auth.publicKey, bodyBytes));
-        return;
-      }
-      if (method === "POST" && pathname === "/v1/fs/mutate") {
-        await authorizeAndRecordNonce("write");
-        sendJson(
-          res,
-          200,
-          await this.mutateFs(auth.publicKey, parseJsonBody()),
-        );
-        return;
-      }
 
-      throw new HubError(
-        404,
-        "NOT_FOUND",
-        `Unknown endpoint ${method} ${pathname}.`,
-      );
+      this.recordNonce(auth.publicKey, auth.nonce);
+
+      switch (route.routeKey) {
+        case "info":
+          sendJson(res, 200, await this.getInfo(auth.publicKey));
+          return;
+        case "authority_update":
+          sendJson(
+            res,
+            200,
+            await this.updateAuthority(auth.publicKey, parseJsonBody()),
+          );
+          return;
+        case "requests_list":
+          sendJson(res, 200, await this.listJoinRequests(auth.publicKey));
+          return;
+        case "requests_review":
+          sendJson(
+            res,
+            200,
+            await this.reviewJoinRequest(auth.publicKey, parseJsonBody()),
+          );
+          return;
+        case "members_list":
+          sendJson(res, 200, await this.listMembers(auth.publicKey));
+          return;
+        case "members_mutate":
+          sendJson(
+            res,
+            200,
+            await this.mutateMember(auth.publicKey, parseJsonBody()),
+          );
+          return;
+        case "profile_update":
+          sendJson(
+            res,
+            200,
+            await this.updateProfile(auth.publicKey, parseJsonBody()),
+          );
+          return;
+        case "blocks_has":
+          sendJson(
+            res,
+            200,
+            await this.hasBlocks(auth.publicKey, parseJsonBody()),
+          );
+          return;
+        case "blocks_get":
+          await this.streamBlocksCar(parseJsonBody(), res);
+          return;
+        case "blocks_put":
+          sendJson(
+            res,
+            200,
+            await this.putBlocksCar(auth.publicKey, bodyBytes),
+          );
+          return;
+        case "fs_mutate":
+          sendJson(
+            res,
+            200,
+            await this.mutateFs(auth.publicKey, parseJsonBody()),
+          );
+          return;
+      }
     } catch (cause) {
+      if (res.headersSent) {
+        res.destroy();
+        return;
+      }
       if (cause instanceof HubError) {
         const headers: Record<string, string> = {};
         if (cause.retryAfterSeconds !== undefined) {
@@ -2297,16 +2570,29 @@ export class HubEngine {
   }
 }
 
-async function readBoundedBytes(
+async function readBoundedBytesWithSha256(
   req: IncomingMessage,
   maxBytes: number,
-): Promise<Uint8Array> {
+): Promise<{ bytes: Uint8Array; sha256Hex: string }> {
+  const rawContentLength = req.headers["content-length"];
+  if (typeof rawContentLength === "string" && rawContentLength.trim() !== "") {
+    const declared = Number(rawContentLength.trim());
+    if (Number.isFinite(declared) && declared > maxBytes) {
+      throw new HubError(
+        413,
+        "PAYLOAD_TOO_LARGE",
+        `Request body exceeds ${maxBytes} bytes.`,
+      );
+    }
+  }
   const chunks: Buffer[] = [];
   let total = 0;
+  let hash: ReturnType<typeof createHash> | undefined;
   for await (const chunk of req) {
     const buf = Buffer.isBuffer(chunk)
       ? chunk
       : Buffer.from(chunk as Uint8Array);
+    if (buf.byteLength === 0) continue;
     total += buf.byteLength;
     if (total > maxBytes) {
       throw new HubError(
@@ -2315,9 +2601,15 @@ async function readBoundedBytes(
         `Request body exceeds ${maxBytes} bytes.`,
       );
     }
+    hash ??= createHash("sha256");
+    hash.update(buf);
     chunks.push(buf);
   }
-  return Buffer.concat(chunks, total);
+  if (total === 0) {
+    return { bytes: EMPTY_BYTES, sha256Hex: EMPTY_SHA256_HEX };
+  }
+  const bytes = chunks.length === 1 ? chunks[0]! : Buffer.concat(chunks, total);
+  return { bytes, sha256Hex: hash!.digest("hex") };
 }
 
 function sendJson(

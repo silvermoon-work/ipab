@@ -10,7 +10,11 @@ import {
   unlink,
   writeFile,
 } from "node:fs/promises";
-import { request as httpRequest } from "node:http";
+import {
+  request as httpRequest,
+  type IncomingMessage,
+  type ServerResponse,
+} from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
@@ -2119,6 +2123,270 @@ describe(
           ],
         });
         expect(replay.seq).toBe(seqBeforeReplay);
+      } finally {
+        await server.close();
+      }
+    });
+
+    it("rejects unauthorized/oversized requests before buffering body, caches head metadata, streams /v1/blocks/get, and avoids write lock in read-only listJoinRequests (ARCH-045)", async () => {
+      const dir = await makeTempDir();
+      const hubDir = join(dir, "hub-arch045");
+      const owner = await createIdentity();
+      const reader = await createIdentity();
+      const writer = await createIdentity();
+      const outsider = await createIdentity();
+
+      const init = await initHub({
+        hubDir,
+        name: "ARCH-045 Hub",
+        ownerIdentity: owner,
+      });
+
+      let nowMs = Date.now();
+      const server = await startHubServer({
+        hubDir,
+        host: "127.0.0.1",
+        port: 0,
+        requestTtlMs: 60_000,
+        now: () => nowMs,
+      });
+
+      try {
+        await server.engine.mutateMember(owner.publicKey, {
+          op: "set",
+          publicKey: reader.publicKey,
+          permissions: ["read"],
+        });
+        await server.engine.mutateMember(owner.publicKey, {
+          op: "set",
+          publicKey: writer.publicKey,
+          permissions: ["write"],
+        });
+
+        // 1. Pre-body rejection: body iterator MUST NEVER be consumed on 401/403/404/413 preflight failures
+        const invokeMockHttp = async (input: {
+          method: string;
+          url: string;
+          headers: Record<string, string>;
+        }): Promise<{ status: number; bodyConsumed: boolean }> => {
+          let bodyConsumed = false;
+          let status = 0;
+          const req = {
+            method: input.method,
+            url: input.url,
+            headers: input.headers,
+            socket: { remoteAddress: "127.0.0.1" },
+            [Symbol.asyncIterator]: () => ({
+              next: () => {
+                bodyConsumed = true;
+                return Promise.resolve({ done: true, value: undefined });
+              },
+            }),
+          } as unknown as IncomingMessage;
+          let headersSent = false;
+          const res = {
+            get headersSent() {
+              return headersSent;
+            },
+            destroyed: false,
+            writeHead: (code: number) => {
+              status = code;
+              headersSent = true;
+              return res;
+            },
+            end: () => res,
+            destroy: () => res,
+          } as unknown as ServerResponse;
+          await server.engine.handleHttpRequest(req, res);
+          return { status, bodyConsumed };
+        };
+
+        // Missing Authorization on /v1/blocks/put -> 401, body never read
+        expect(
+          await invokeMockHttp({
+            method: "POST",
+            url: "/v1/blocks/put",
+            headers: { "content-length": String(10 * 1024 * 1024) },
+          }),
+        ).toEqual({ status: 401, bodyConsumed: false });
+
+        // Expired timestamp on /v1/blocks/put -> 401, body never read
+        const expiredAuth = await signHubHttpRequest({
+          method: "POST",
+          pathAndQuery: "/v1/blocks/put",
+          swarmId: init.swarmId,
+          bodyBytes: new Uint8Array(),
+          identity: writer,
+          ts: nowMs - 300_000,
+        });
+        expect(
+          await invokeMockHttp({
+            method: "POST",
+            url: "/v1/blocks/put",
+            headers: { authorization: expiredAuth },
+          }),
+        ).toEqual({ status: 401, bodyConsumed: false });
+
+        // Read-only member on /v1/blocks/put -> 403, body never read
+        const readerPutAuth = await signHubHttpRequest({
+          method: "POST",
+          pathAndQuery: "/v1/blocks/put",
+          swarmId: init.swarmId,
+          bodyBytes: new Uint8Array(),
+          identity: reader,
+          ts: nowMs,
+        });
+        expect(
+          await invokeMockHttp({
+            method: "POST",
+            url: "/v1/blocks/put",
+            headers: { authorization: readerPutAuth },
+          }),
+        ).toEqual({ status: 403, bodyConsumed: false });
+
+        // Non-member on /v1/blocks/put -> 403, body never read
+        const outsiderPutAuth = await signHubHttpRequest({
+          method: "POST",
+          pathAndQuery: "/v1/blocks/put",
+          swarmId: init.swarmId,
+          bodyBytes: new Uint8Array(),
+          identity: outsider,
+          ts: nowMs,
+        });
+        expect(
+          await invokeMockHttp({
+            method: "POST",
+            url: "/v1/blocks/put",
+            headers: { authorization: outsiderPutAuth },
+          }),
+        ).toEqual({ status: 403, bodyConsumed: false });
+
+        // Authorized writer with declared Content-Length > maxBatchBytes -> 413, body never read
+        const writerPutAuth = await signHubHttpRequest({
+          method: "POST",
+          pathAndQuery: "/v1/blocks/put",
+          swarmId: init.swarmId,
+          bodyBytes: new Uint8Array(),
+          identity: writer,
+          ts: nowMs,
+        });
+        expect(
+          await invokeMockHttp({
+            method: "POST",
+            url: "/v1/blocks/put",
+            headers: {
+              authorization: writerPutAuth,
+              "content-length": String(server.engine.limits.maxBatchBytes + 1),
+            },
+          }),
+        ).toEqual({ status: 413, bodyConsumed: false });
+
+        // Unknown route with valid auth header -> 404, body never read
+        const unknownAuth = await signHubHttpRequest({
+          method: "POST",
+          pathAndQuery: "/v1/no-such-route",
+          swarmId: init.swarmId,
+          bodyBytes: new Uint8Array(),
+          identity: writer,
+          ts: nowMs,
+        });
+        expect(
+          await invokeMockHttp({
+            method: "POST",
+            url: "/v1/no-such-route",
+            headers: { authorization: unknownAuth },
+          }),
+        ).toEqual({ status: 404, bodyConsumed: false });
+
+        // 2. Metadata block cache: repeated member requests do ZERO extra metadata disk loads
+        const loadsBefore = server.engine.metadataLoadCount;
+        for (let i = 0; i < 5; i++) {
+          const r = await signedFetch({
+            url: server.url,
+            method: "GET",
+            path: "/v1/info",
+            swarmId: init.swarmId,
+            identity: writer,
+            ts: nowMs,
+          });
+          expect(r.status).toBe(200);
+        }
+        expect(server.engine.metadataLoadCount).toBe(loadsBefore);
+
+        // Revoking writer immediately updates cache (0 extra disk loads) and blocks next request
+        await server.engine.mutateMember(owner.publicKey, {
+          op: "remove",
+          publicKey: writer.publicKey,
+        });
+        expect(server.engine.metadataLoadCount).toBe(loadsBefore);
+        const revokedInfo = await signedFetch({
+          url: server.url,
+          method: "GET",
+          path: "/v1/info",
+          swarmId: init.swarmId,
+          identity: writer,
+          ts: nowMs,
+        });
+        expect(revokedInfo.status).toBe(403);
+
+        // 3. Streaming /v1/blocks/get returns valid CARv1 bytes
+        const b1 = await rawBlock("stream-block-1");
+        const b2 = await rawBlock("stream-block-2");
+        const putRes = await signedFetch({
+          url: server.url,
+          method: "POST",
+          path: "/v1/blocks/put",
+          swarmId: init.swarmId,
+          identity: owner,
+          rawBody: encodeBlocksToCar([b1, b2]),
+          ts: nowMs,
+        });
+        expect(putRes.status).toBe(200);
+        const streamRes = await signedFetch({
+          url: server.url,
+          method: "POST",
+          path: "/v1/blocks/get",
+          swarmId: init.swarmId,
+          identity: reader,
+          body: { cids: [b1.cid.toString(), b2.cid.toString()] },
+          ts: nowMs,
+        });
+        expect(streamRes.status).toBe(200);
+        expect(streamRes.headers.get("content-type")).toBe(
+          "application/vnd.ipld.car; version=1",
+        );
+        const streamedBlocks = await decodeBlocksFromCar(
+          new Uint8Array(await streamRes.arrayBuffer()),
+          DEFAULT_HUB_LIMITS,
+        );
+        expect(streamedBlocks.map((b) => b.cid.toString())).toEqual([
+          b1.cid.toString(),
+          b2.cid.toString(),
+        ]);
+
+        // 4. Read-only listJoinRequests returns immediately without writing hub-state.json when unexpired,
+        //    and prunes + persists when expired
+        await server.engine.createJoinRequest(outsider.publicKey, "127.0.0.1", {
+          name: "Outsider",
+        });
+        const statePath = join(hubDir, "hub-state.json");
+        const mtimeBefore = (await stat(statePath)).mtimeMs;
+        const activeReqs = await server.engine.listJoinRequests(
+          owner.publicKey,
+        );
+        expect(activeReqs.requests).toHaveLength(1);
+        expect((await stat(statePath)).mtimeMs).toBe(mtimeBefore);
+
+        // Advance past requestTtlMs -> prunes and persists
+        nowMs += 120_000;
+        const prunedReqs = await server.engine.listJoinRequests(
+          owner.publicKey,
+        );
+        expect(prunedReqs.requests).toHaveLength(0);
+        const persisted = JSON.parse(await readFile(statePath, "utf8")) as {
+          pendingRequests: unknown[];
+        };
+        expect(persisted.pendingRequests).toHaveLength(0);
       } finally {
         await server.close();
       }

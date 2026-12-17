@@ -956,21 +956,18 @@ export async function swarmDaemon(
         secrets: () => collectSecrets(),
       });
       const [
-        { builtinContent },
         { DaemonService, KeyedMutex, createDaemonApiHandler },
         { DaemonMcpServer, createDaemonMcpHandler },
         { createDaemonBrowserHostHandler },
       ] = await Promise.all([
-        import("./builtins.js"),
         import("./daemon-api.js"),
         import("./daemon-mcp.js"),
         import("./daemon-browser-host.js"),
       ]);
       const ownsDaemonState = !context.state;
-      const builtins = ownsDaemonState ? await builtinContent() : undefined;
       const daemonState =
         context.state ??
-        new State(context.stateDir, builtins?.apps ?? [], context.env, (db) =>
+        new State(context.stateDir, context.env, (db) =>
           telemetry.wrapDatabase(db, "state"),
         );
       const baseStoreConfig =
@@ -2968,33 +2965,8 @@ export async function swarmAssociation(
     : findAssociation(ctx.header);
 }
 
-const APP_NAME_PATTERN = /^[a-z0-9](?:[a-z0-9._-]{0,62}[a-z0-9])?$/;
-
-function tryParseCidV1(raw: string): CID | null {
-  try {
-    const parsed = CID.parse(raw);
-    return parsed.version === 1 ? parsed : null;
-  } catch {
-    return null;
-  }
-}
-
-export function validateAppName(raw: string): string {
-  if (
-    typeof raw !== "string" ||
-    !APP_NAME_PATTERN.test(raw) ||
-    raw.includes("..") ||
-    tryParseCidV1(raw) !== null
-  ) {
-    throw new HostError(
-      `Invalid App name "${raw}". Use 1..64 lowercase ASCII letters, digits, ".", "_", or "-" starting and ending with an alphanumeric character (not a CID or URI).`,
-      2,
-      "VALIDATION_ERROR",
-      "validation",
-    );
-  }
-  return raw;
-}
+import { validateAppName } from "./app-reference.js";
+export { validateAppName };
 
 export async function validateAppBundle(
   store: IpfsStore,

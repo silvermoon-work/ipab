@@ -37,8 +37,9 @@ export {
 export { IPAB_EMBED_CHANNEL_NAME };
 export const IPAB_EMBED_CAPABILITY = "session.embed" as const;
 export const EMBED_SHELL_PROTOCOL = "ipab:embed/v1" as const;
-export const BUILTIN_CONSOLE_URI = "builtin://console" as const;
 export const EMBED_TOKEN_HEADER_NAME = "x-ipab-embed-token" as const;
+
+const CONFIGURED_CONSOLE_IDENTITY = Symbol("ipab.configuredConsole");
 
 export type EmbedAttachMode = "attach" | "ephemeral_spawn";
 export type EmbedUiKind = "mcp-app" | "web-app" | "none";
@@ -454,7 +455,7 @@ export interface EmbedRegistryHost {
   ): boolean;
   getEmbedSessionRecord(sessionId: string): EmbedHostSessionRecord | null;
   getDaemonPort(): number | null;
-  getBuiltinConsoleCid(): string | null;
+  getConfiguredConsoleCid(): string | null;
   isConsoleSession(sessionId: string): boolean;
   hasActiveSessionClients(sessionId: string): boolean;
   getSessionBrowserSnapshot(sessionId: string): SessionBrowserSnapshot | null;
@@ -884,7 +885,6 @@ function normalizeAppRef(value: string | null | undefined): string | null {
   if (!value) return null;
   const trimmed = value.trim();
   if (!trimmed) return null;
-  if (trimmed === BUILTIN_CONSOLE_URI) return BUILTIN_CONSOLE_URI;
   try {
     return CID.parse(trimmed).toV1().toString();
   } catch {
@@ -1050,9 +1050,10 @@ export class EmbedSessionManager {
   private isConsoleRef(appRef: string | null | undefined): boolean {
     const normalized = normalizeAppRef(appRef);
     if (!normalized) return false;
-    if (normalized === BUILTIN_CONSOLE_URI) return true;
-    const builtinConsoleCid = normalizeAppRef(this.host.getBuiltinConsoleCid());
-    return builtinConsoleCid !== null && normalized === builtinConsoleCid;
+    const configuredConsoleCid = normalizeAppRef(
+      this.host.getConfiguredConsoleCid(),
+    );
+    return configuredConsoleCid !== null && normalized === configuredConsoleCid;
   }
 
   private isConsoleSessionRecord(session: EmbedHostSessionRecord): boolean {
@@ -1060,6 +1061,16 @@ export class EmbedSessionManager {
       this.host.isConsoleSession(session.sessionId) ||
       this.isConsoleRef(session.appCid)
     );
+  }
+
+  private embedAppIdentity(
+    record: EmbedHostSessionRecord | null | undefined,
+  ): string | symbol | null {
+    if (!record) return null;
+    if (this.isConsoleSessionRecord(record)) {
+      return CONFIGURED_CONSOLE_IDENTITY;
+    }
+    return normalizeAppRef(record.appCid);
   }
 
   private collectAncestors(sessionId: string): Set<string> {
@@ -1114,17 +1125,14 @@ export class EmbedSessionManager {
     }
   }
 
-  private ancestorApps(parent: EmbedHostSessionRecord): Set<string> {
-    const apps = new Set<string>();
+  private ancestorApps(parent: EmbedHostSessionRecord): Set<string | symbol> {
+    const apps = new Set<string | symbol>();
     const ids = this.collectAncestors(parent.sessionId);
     ids.add(parent.sessionId);
     for (const id of ids) {
       const record = this.host.getEmbedSessionRecord(id);
-      const app =
-        record && this.isConsoleSessionRecord(record)
-          ? BUILTIN_CONSOLE_URI
-          : normalizeAppRef(record?.appCid);
-      if (app) apps.add(app);
+      const app = this.embedAppIdentity(record);
+      if (app !== null) apps.add(app);
     }
     return apps;
   }
@@ -1165,10 +1173,8 @@ export class EmbedSessionManager {
       const current = queue.pop()!;
       if (seen.has(current.sessionId)) continue;
       seen.add(current.sessionId);
-      const app = this.isConsoleSessionRecord(current)
-        ? BUILTIN_CONSOLE_URI
-        : normalizeAppRef(current.appCid);
-      if (app && apps.has(app))
+      const app = this.embedAppIdentity(current);
+      if (app !== null && apps.has(app))
         throw new EmbedSessionError(
           "EMBED_SELF_APP_FORBIDDEN",
           "The same App cannot recur on an embed path.",

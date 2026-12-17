@@ -1,6 +1,5 @@
 import { openBundle } from "@ipab/bundle";
 import { CID } from "multiformats/cid";
-import type { BuiltinAppEntry } from "./builtins.js";
 import { LOCAL_SWARM_URL } from "./config.js";
 import { redactSensitiveText } from "./logs.js";
 import { inspectBlockMetadata } from "./swarm-fs-core.js";
@@ -17,7 +16,6 @@ export interface LocalBundleMeta {
 }
 
 export interface LocalBundleMetaResolverOptions {
-  readonly builtinApps?: () => readonly BuiltinAppEntry[];
   readonly getLocalBlock?: (
     cid: string,
     options?: { readonly signal?: AbortSignal },
@@ -105,21 +103,6 @@ export class LocalBundleMetaResolver {
     }
   }
 
-  private findBuiltinApp(canonical: string): BuiltinAppEntry | undefined {
-    const apps = this.options.builtinApps?.();
-    if (!apps) return undefined;
-    for (const app of apps) {
-      const appCid = canonicalizeCid(app.cid);
-      if (appCid && appCid.toString() === canonical) {
-        return app;
-      }
-      if (app.cid === canonical) {
-        return app;
-      }
-    }
-    return undefined;
-  }
-
   async resolve(
     rawCid: string,
     signal?: AbortSignal,
@@ -134,18 +117,6 @@ export class LocalBundleMetaResolver {
     const cached = this.getCached(canonical);
     if (cached) {
       return cached;
-    }
-
-    const builtin = this.findBuiltinApp(canonical);
-    if (builtin) {
-      const meta: LocalBundleMeta = {
-        title: builtin.title.trim() || null,
-        description: null,
-        schemaCid: builtin.schemaCid || null,
-        available: true,
-      };
-      this.setCached(canonical, meta);
-      return meta;
     }
 
     const getLocalBlock = this.options.getLocalBlock;

@@ -513,6 +513,38 @@ describe(
       // The proxy exited cleanly; a later daemon viewport query sees no session.
       expect(harness.registry.listSessions()).toHaveLength(0);
     });
+
+    it("DR-07: mcp-bridge drops legacy app_associate and classifies app/binding read vs write tools accurately", () => {
+      const toolCall = (name: string) => ({
+        jsonrpc: "2.0" as const,
+        id: 1,
+        method: "tools/call",
+        params: { name, arguments: {} },
+      });
+
+      for (const readOnly of [
+        "app_inspect",
+        "binding_list",
+        "binding_inspect",
+        "binding_resolve",
+      ]) {
+        expect(isIdempotentMcpMessage(toolCall(readOnly)), readOnly).toBe(true);
+      }
+
+      for (const writeTool of [
+        "app_set",
+        "app_rm",
+        "binding_set",
+        "binding_rm",
+      ]) {
+        expect(isIdempotentMcpMessage(toolCall(writeTool)), writeTool).toBe(
+          false,
+        );
+      }
+
+      // Legacy removed tool name is never classified as an idempotent tool
+      expect(isIdempotentMcpMessage(toolCall("app_associate"))).toBe(false);
+    });
   },
 );
 

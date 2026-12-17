@@ -37,7 +37,7 @@ describe("snapshot doctor state inspection", { tags: ["release-e2e"] }, () => {
     await mkdir(home, { recursive: true });
     stateDir = join(root, "state");
     env = { HOME: home, USERPROFILE: home };
-    state = new State(stateDir, [], env);
+    state = new State(stateDir, env);
   });
   afterEach(async () => {
     state?.close();

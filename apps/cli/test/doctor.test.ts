@@ -730,7 +730,7 @@ describe("doctor command", { tags: ["mock"] }, () => {
   ): Promise<void> {
     const valCid = await valueCid({ root: headCid });
     const now = new Date().toISOString();
-    const st = new State(state, [], baseEnv);
+    const st = new State(state, baseEnv);
     try {
       const existing = st.localSwarmHead();
       if (existing) {
@@ -1080,5 +1080,167 @@ describe("doctor command", { tags: ["mock"] }, () => {
     expect(failed.repairs).toContainEqual(
       expect.objectContaining({ id: "local-swarm", status: "failed" }),
     );
+  });
+
+  it("DR-01–DR-06: evaluates all 8 system-console matrix states accurately", async () => {
+    const { blocksDir, storeConfigPath, baseEnv } =
+      await setupLocalSwarmFixture();
+    const meta = await encodeRawBlock("title: Local\n");
+    const consoleBlockA = await encodeRawBlock("console-app-a");
+    const consoleBlockB = await encodeRawBlock("console-app-b");
+    const consoleCidA = consoleBlockA.cid.toString();
+    const consoleCidB = consoleBlockB.cid.toString();
+
+    const writeLocalSwarm = async (installedConsoleCid: string | null) => {
+      await writeFile(join(blocksDir, meta.cid.toString()), meta.bytes);
+      const rootLinks: Array<{ Name: string; Tsize: number; Hash: CID }> = [
+        { Name: ".bundle.yaml", Tsize: meta.bytes.length, Hash: meta.cid },
+      ];
+      if (installedConsoleCid) {
+        const appsDir = await encodeDagPbBlock([
+          {
+            Name: "console",
+            Tsize: 13,
+            Hash: CID.parse(installedConsoleCid),
+          },
+        ]);
+        const ipabDir = await encodeDagPbBlock([
+          { Name: "apps", Tsize: appsDir.bytes.length, Hash: appsDir.cid },
+        ]);
+        await writeFile(join(blocksDir, appsDir.cid.toString()), appsDir.bytes);
+        await writeFile(join(blocksDir, ipabDir.cid.toString()), ipabDir.bytes);
+        rootLinks.push({
+          Name: "ipab",
+          Tsize: ipabDir.bytes.length,
+          Hash: ipabDir.cid,
+        });
+      }
+      const rootNode = await encodeDagPbBlock(rootLinks);
+      await writeFile(join(blocksDir, rootNode.cid.toString()), rootNode.bytes);
+      await setLocalSwarmHead(baseEnv, rootNode.cid.toString());
+    };
+
+    const setConsoleCid = (cid: string | null) => {
+      const st = new State(state, baseEnv);
+      try {
+        if (cid === null) st.resetConfig("console.cid");
+        else st.setConfig("console.cid", cid);
+      } finally {
+        st.close();
+      }
+    };
+
+    // State 1 (DR-01): console.cid unset & ipab/apps/console not installed -> warning
+    await writeLocalSwarm(null);
+    setConsoleCid(null);
+    const s1 = await doctorDevice(state, baseEnv, options());
+    const c1 = s1.checks.find((c) => c.id === "system-console");
+    expect(c1).toMatchObject({
+      status: "warning",
+      required: false,
+      repairable: false,
+    });
+    expect(c1?.guidance).toContain(
+      "ipab app set console ./app.console.car --swarm local",
+    );
+
+    // State 2 (DR-02): console.cid unset & ipab/apps/console installed -> warning with authorize guidance
+    await writeFile(join(blocksDir, consoleCidA), consoleBlockA.bytes);
+    await writeLocalSwarm(consoleCidA);
+    setConsoleCid(null);
+    const s2 = await doctorDevice(state, baseEnv, options());
+    const c2 = s2.checks.find((c) => c.id === "system-console");
+    expect(c2).toMatchObject({
+      status: "warning",
+      required: false,
+      repairable: false,
+    });
+    expect(c2?.message).toContain(consoleCidA);
+    expect(c2?.guidance).toContain(
+      `ipab config set console.cid ${consoleCidA}`,
+    );
+
+    // State 3 (DR-03): console.cid set & root block missing from local store -> warning
+    await rm(join(blocksDir, consoleCidA), { force: true });
+    setConsoleCid(consoleCidA);
+    const s3 = await doctorDevice(state, baseEnv, options());
+    const c3 = s3.checks.find((c) => c.id === "system-console");
+    expect(c3).toMatchObject({
+      status: "warning",
+      required: false,
+      repairable: false,
+    });
+    expect(c3?.message).toContain("missing from the local store");
+    expect(c3?.guidance).toContain("--replace");
+
+    // State 4 (DR-04): console.cid set & root block present & local ipab/apps/console === console.cid -> ok, empty guidance
+    await writeFile(join(blocksDir, consoleCidA), consoleBlockA.bytes);
+    await writeLocalSwarm(consoleCidA);
+    setConsoleCid(consoleCidA);
+    const s4 = await doctorDevice(state, baseEnv, options());
+    expect(s4.checks.find((c) => c.id === "system-console")).toMatchObject({
+      status: "ok",
+      required: false,
+      repairable: false,
+      guidance: "",
+    });
+
+    // State 5 (DR-06): console.cid set & root block present & ipab/apps/console NOT registered -> ok with short-name guidance
+    await writeLocalSwarm(null);
+    setConsoleCid(consoleCidA);
+    const s5 = await doctorDevice(state, baseEnv, options());
+    const c5 = s5.checks.find((c) => c.id === "system-console");
+    expect(c5).toMatchObject({
+      status: "ok",
+      required: false,
+      repairable: false,
+    });
+    expect(c5?.guidance).toContain(
+      `ipab app set console ${consoleCidA} --swarm local`,
+    );
+
+    // State 6 (DR-05): console.cid set & root block present & ipab/apps/console !== console.cid -> warning with alignment guidance
+    await writeFile(join(blocksDir, consoleCidB), consoleBlockB.bytes);
+    await writeLocalSwarm(consoleCidB);
+    setConsoleCid(consoleCidA);
+    const s6 = await doctorDevice(state, baseEnv, options());
+    const c6 = s6.checks.find((c) => c.id === "system-console");
+    expect(c6).toMatchObject({
+      status: "warning",
+      required: false,
+      repairable: false,
+    });
+    expect(c6?.message).toContain("without System Console privileges");
+    expect(c6?.guidance).toContain(
+      `ipab config set console.cid ${consoleCidB}`,
+    );
+    expect(c6?.guidance).toContain(
+      `ipab app set console ${consoleCidA} --swarm local --replace`,
+    );
+
+    // State 7: Non-abort exception during check (corrupt store config JSON) -> warning
+    await writeFile(storeConfigPath, "{bad-json");
+    const s7 = await doctorDevice(state, baseEnv, options());
+    const c7 = s7.checks.find((c) => c.id === "system-console");
+    expect(c7).toMatchObject({
+      status: "warning",
+      required: false,
+      repairable: false,
+    });
+    expect(c7?.message).toContain(
+      "Could not verify System Console configuration",
+    );
+
+    // State 8: Local state unavailable (invalid state file) -> not-checked
+    const badStateDir = join(root, "corrupt-state-dir");
+    await mkdir(badStateDir, { recursive: true });
+    await writeFile(join(badStateDir, "state.sqlite"), "not-a-sqlite-db");
+    const s8 = await doctorDevice(badStateDir, baseEnv, options());
+    expect(s8.checks.find((c) => c.id === "system-console")).toMatchObject({
+      status: "not-checked",
+      required: false,
+      repairable: false,
+      guidance: "Resolve local state issues first.",
+    });
   });
 });

@@ -182,7 +182,7 @@ describe(
       expect(help("binding list")).toContain("-q, --query");
       expect(help("binding list")).toContain("--all");
       expect(help("binding list")).toContain("--refresh");
-      expect(help("binding set")).toContain("ipab/apps/<NAME>");
+      expect(help("binding set")).toContain("ipab/apps/<name>");
       expect(help("binding inspect")).toContain("TARGET_OR_SCHEMA");
     });
 

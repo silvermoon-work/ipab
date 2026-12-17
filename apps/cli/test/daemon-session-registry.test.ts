@@ -205,7 +205,7 @@ describe(
       const grant = createConsoleGrant({
         runId: "run-console-live",
         appCid,
-        currentBuiltinConsoleCid: appCid,
+        currentConfiguredConsoleCid: appCid,
         generation: service.generation,
       })!;
       (

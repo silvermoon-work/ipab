@@ -40,7 +40,7 @@ describe("real background daemon", { tags: ["release-e2e"] }, () => {
       let pid: number | undefined;
       await mkdir(home);
       const env = { ...process.env, HOME: home, USERPROFILE: home };
-      const state = new State(stateDir, [], env);
+      const state = new State(stateDir, env);
       state.close();
       try {
         await ensureDaemon(stateDir, env);

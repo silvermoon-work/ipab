@@ -245,13 +245,13 @@ describe("Round 2 QA: Area 1 — console.cid / IPAB_CONSOLE_CID / doctor system-
     });
   }, 15_000);
 
-  it("never grants consoleGrant when unconfigured and returns CONSOLE_NOT_CONFIGURED without crashing daemon", async () => {
+  it("never grants consoleGrant when unconfigured and rejects builtin://console with INVALID_BUILTIN_URI without crashing daemon", async () => {
     const arbitraryCid = await makeCidV1("untrusted-app");
     expect(
       createConsoleGrant({
         runId: "run-1",
         appCid: arbitraryCid,
-        currentBuiltinConsoleCid: null,
+        currentConfiguredConsoleCid: null,
         generation: "gen-1",
       }),
     ).toBeNull();
@@ -259,7 +259,7 @@ describe("Round 2 QA: Area 1 — console.cid / IPAB_CONSOLE_CID / doctor system-
     const harness = await startHarness();
     const mcpClient = await harness.connectClient();
     try {
-      // Unconfigured console.cid: session_exec("builtin://console") -> CONSOLE_NOT_CONFIGURED
+      // builtin://console is rejected cleanly with INVALID_BUILTIN_URI
       const res = await mcpClient.callTool({
         name: "session_exec",
         arguments: {
@@ -269,19 +269,14 @@ describe("Round 2 QA: Area 1 — console.cid / IPAB_CONSOLE_CID / doctor system-
       });
       expect(res.isError).toBe(true);
       expect(res.structuredContent).toMatchObject({
-        code: "CONSOLE_NOT_CONFIGURED",
+        code: "INVALID_BUILTIN_URI",
       });
       const mcpText = (res.content as Array<{ type: string; text?: string }>)[0]
         ?.text;
-      expect(mcpText).toContain(
-        "[CONSOLE_NOT_CONFIGURED] System Console is not configured (installed separately from @ipab/cli)",
-      );
-      expect(mcpText).toContain("ipab config set console.cid <CID>");
-      expect(mcpText).toContain("IPAB_CONSOLE_CID");
-      expect(mcpText).not.toContain("no longer bundled");
-      expect(mcpText).not.toContain("ipab doctor");
+      expect(mcpText).toContain("INVALID_BUILTIN_URI");
+      expect(mcpText).toContain("console");
 
-      // CLI exec --json builtin://console returns CONSOLE_NOT_CONFIGURED on stderr and structured JSON on stdout
+      // CLI exec --json builtin://console returns INVALID_BUILTIN_URI with exitCode 2
       const cliOut: string[] = [];
       const cliErr: string[] = [];
       const cliCode = await runCli(
@@ -304,46 +299,38 @@ describe("Round 2 QA: Area 1 — console.cid / IPAB_CONSOLE_CID / doctor system-
           confirm: () => Promise.resolve(false),
         },
       );
-      expect(cliCode).toBe(1);
-      expect(cliErr.join("\n")).toContain("[CONSOLE_NOT_CONFIGURED]");
-      expect(cliErr.join("\n")).toContain(
-        "System Console is not configured (installed separately from @ipab/cli)",
-      );
-      expect(cliErr.join("\n")).toContain("IPAB_CONSOLE_CID");
-      expect(cliErr.join("\n")).not.toContain("no longer bundled");
+      expect(cliCode).toBe(2);
+      expect(cliErr.join("\n")).toContain("Invalid builtin URI");
       const parsedCliJson = JSON.parse(cliOut.join("\n")) as {
         code: string;
         exitCode: number;
         error: string;
       };
       expect(parsedCliJson).toMatchObject({
-        code: "CONSOLE_NOT_CONFIGURED",
-        exitCode: 1,
+        code: "INVALID_BUILTIN_URI",
+        exitCode: 2,
       });
-      expect(parsedCliJson.error).toContain(
-        "System Console is not configured (installed separately from @ipab/cli)",
-      );
 
-      // Daemon remains healthy after CONSOLE_NOT_CONFIGURED
+      // Daemon remains healthy after INVALID_BUILTIN_URI
       const statusRes = await mcpClient.callTool({
         name: "daemon_status",
         arguments: {},
       });
       expect(statusRes.isError).not.toBe(true);
 
-      // Configured console.cid with missing local blocks -> fails cleanly without crashing daemon
+      // Configured console.cid with missing local blocks -> direct CID exec fails cleanly without crashing daemon
       const missingBlockCid = await makeCidV1("missing-console-blocks");
       harness.service.state.setConfig("console.cid", missingBlockCid);
       const missingRes = await mcpClient.callTool({
         name: "session_exec",
         arguments: {
-          app: "builtin://console",
+          app: missingBlockCid,
           openBrowser: false,
         },
       });
       expect(missingRes.isError).toBe(true);
       expect(missingRes.structuredContent).not.toMatchObject({
-        code: "CONSOLE_NOT_CONFIGURED",
+        code: "INVALID_BUILTIN_URI",
       });
 
       // Daemon still healthy and no console session was created

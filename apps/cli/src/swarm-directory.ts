@@ -130,7 +130,6 @@ export interface BindingInspectResult {
   readonly defaultApp: AppCompactSummary | null;
   readonly candidateApps: readonly AppCompactSummary[];
   readonly skill: (TypeSkillSummary & { readonly getHint: string }) | null;
-  readonly builtinDefault: boolean;
   readonly metadataAvailable: boolean;
   readonly degradedReason?: string | null;
 }
@@ -1189,7 +1188,6 @@ export class SwarmDirectoryAggregator {
     schemaCid: string,
     options?: {
       readonly target?: string | null;
-      readonly builtinDefault?: boolean;
       readonly refresh?: boolean;
       readonly signal?: AbortSignal;
     },
@@ -1232,7 +1230,6 @@ export class SwarmDirectoryAggregator {
       defaultApp: existing?.defaultApp ?? null,
       candidateApps: existing?.candidateApps ?? [],
       skill,
-      builtinDefault: Boolean(options?.builtinDefault),
       metadataAvailable: existing?.metadataAvailable ?? bundleType !== null,
       degradedReason:
         existing?.degradedReason ??
@@ -1283,7 +1280,6 @@ export function inspectBindingDirectory(
   schemaCid: string,
   options?: {
     readonly target?: string | null;
-    readonly builtinDefault?: boolean;
     readonly refresh?: boolean;
     readonly signal?: AbortSignal;
   },

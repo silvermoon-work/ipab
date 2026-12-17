@@ -18,7 +18,6 @@ import {
 import { CID } from "multiformats/cid";
 import { sha256 } from "multiformats/hashes/sha2";
 import { afterEach, describe, expect, it } from "vitest";
-import { builtinContent } from "../src/builtins.js";
 import { createDaemonApiHandler, DaemonService } from "../src/daemon-api.js";
 import {
   createDaemonBrowserHostHandler,
@@ -453,7 +452,7 @@ async function initializeStaticAssetHarness(
   const store = new IpfsStore({ dataDir: join(workDir, "store") });
   own(() => store.close());
   const env = { ...process.env, IPAB_NO_OPEN_BROWSER: "1" };
-  const state = new State(stateDir, (await builtinContent()).apps, env);
+  const state = new State(stateDir, env);
   own(() => {
     state.close();
   });

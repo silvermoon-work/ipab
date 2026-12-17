@@ -872,8 +872,8 @@ describe(
       const stateDirA = join(work.root, "shared-store-state-a");
       const stateDirB = join(work.root, "shared-store-state-b");
 
-      const stateA = new State(stateDirA, [], env);
-      const stateB = new State(stateDirB, [], env);
+      const stateA = new State(stateDirA, env);
+      const stateB = new State(stateDirB, env);
       try {
         const ctxA: SwarmContext = {
           store: work.store,
@@ -942,7 +942,7 @@ describe(
     }, 20000);
 
     it("detects and repairs missing local-swarm subtree blocks and poisoned intents via doctor --fix", async () => {
-      const state = new State(work.stateDir, [], env);
+      const state = new State(work.stateDir, env);
       try {
         const ctx: SwarmContext = {
           store: work.store,
@@ -1057,7 +1057,7 @@ describe(
       const reopenedStore = new StoreCtor({
         dataDir: work.store.configuration.dataDir,
       });
-      const reopenedState = new State(work.stateDir, [], env);
+      const reopenedState = new State(work.stateDir, env);
       try {
         const reopenedCtx: SwarmContext = {
           store: reopenedStore,
@@ -1204,7 +1204,7 @@ describe(
 
       // 2) Concurrent CAS race on localSwarmPointer.write()
       const stateDir = join(work.root, "arch008-state");
-      const state = new State(stateDir, [], env);
+      const state = new State(stateDir, env);
       const holdOwner = localSwarmHoldOwner(stateDir);
       try {
         const ctx: SwarmContext = {
@@ -1292,7 +1292,7 @@ describe(
 
     it("ARCH-021: Local Swarm publish, unpublish, and CAS conflict retries never leak publication:* owners and allow GC reclamation", async () => {
       const stateDir = join(work.root, "arch021-state");
-      const state = new State(stateDir, [], env);
+      const state = new State(stateDir, env);
       try {
         const ctx: SwarmContext = {
           store: work.store,
@@ -1392,7 +1392,7 @@ describe(
 
     it("ARCH-022: retainDaemonRoots avoids GC vacuum, reconciles direct_owners across HEAD updates, and skips unchanged HEAD", async () => {
       const stateDir = join(work.root, "arch022-state");
-      const state = new State(stateDir, [], env);
+      const state = new State(stateDir, env);
       try {
         const ctx: SwarmContext = {
           store: work.store,

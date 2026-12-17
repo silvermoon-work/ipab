@@ -13,7 +13,7 @@ import { DatabaseSync } from "node:sqlite";
 import { CID } from "multiformats/cid";
 import { sha256 } from "multiformats/hashes/sha2";
 import { describe, expect, it, vi } from "vitest";
-import { builtinContent, resolveReservedBuiltinApp } from "../src/builtins.js";
+import { builtinContent } from "../src/builtins.js";
 import {
   DIAGNOSTICS_MAX_ENTRIES,
   DIAGNOSTICS_MAX_ENTRY_BYTES,
@@ -80,7 +80,7 @@ import {
 } from "../src/daemon-session-registry.js";
 import { ContextHandler } from "../src/ipc.js";
 import { startHarness } from "./daemon-mcp-harness.js";
-import { consoleFixtureApp } from "./helpers.js";
+import { app as makeTestApp, consoleFixtureApp } from "./helpers.js";
 import { HubClient } from "../src/hub-client.js";
 import { HubError } from "@ipab/hub-protocol";
 import { accountIdentity } from "../src/identity.js";
@@ -198,7 +198,7 @@ function makeMockHost(
     generation: "gen-1",
     now: () => nowRef.value,
     isRunActive: (runId) => activeRunIds.has(runId),
-    currentBuiltinConsoleCid: () => currentConsoleCid,
+    currentConfiguredConsoleCid: () => currentConsoleCid,
     listActiveRuns: () => activeRuns,
     listHistoryRuns: (limit, beforeId) => {
       const start = beforeId
@@ -287,7 +287,7 @@ describe("System Console unit contracts", { tags: ["unit"] }, () => {
     const grant = createConsoleGrant({
       runId: "run-console-1",
       appCid: currentConsoleCid,
-      currentBuiltinConsoleCid: currentConsoleCid,
+      currentConfiguredConsoleCid: currentConsoleCid,
       generation: "gen-1",
     })!;
     const { host } = makeMockHost();
@@ -323,7 +323,7 @@ describe("System Console unit contracts", { tags: ["unit"] }, () => {
     const grant = createConsoleGrant({
       runId: "run-console-1",
       appCid: cid,
-      currentBuiltinConsoleCid: cid,
+      currentConfiguredConsoleCid: cid,
       generation: "gen-1",
     })!;
     const readLogPage = vi.fn<NonNullable<SystemConsolePorts["readLogPage"]>>();
@@ -363,7 +363,7 @@ describe("System Console unit contracts", { tags: ["unit"] }, () => {
     const grant = createConsoleGrant({
       runId: "run-console-1",
       appCid: cid,
-      currentBuiltinConsoleCid: cid,
+      currentConfiguredConsoleCid: cid,
       generation: "gen-1",
     })!;
     const sessions = [
@@ -392,7 +392,7 @@ describe("System Console unit contracts", { tags: ["unit"] }, () => {
     const grant = createConsoleGrant({
       runId: "run-console-1",
       appCid: cid,
-      currentBuiltinConsoleCid: cid,
+      currentConfiguredConsoleCid: cid,
       generation: "gen-1",
     })!;
     const { host } = makeMockHost({
@@ -427,7 +427,7 @@ describe("System Console unit contracts", { tags: ["unit"] }, () => {
     const grant = createConsoleGrant({
       runId: "run-console-1",
       appCid: cid,
-      currentBuiltinConsoleCid: cid,
+      currentConfiguredConsoleCid: cid,
       generation: "gen-1",
     })!;
     const { host } = makeMockHost(
@@ -489,7 +489,7 @@ describe("System Console unit contracts", { tags: ["unit"] }, () => {
     const grant = createConsoleGrant({
       runId: "run-console-1",
       appCid: cid,
-      currentBuiltinConsoleCid: cid,
+      currentConfiguredConsoleCid: cid,
       generation: "gen-1",
     })!;
     const local = { cid: "local", alias: "local", local: true };
@@ -567,7 +567,7 @@ describe("System Console unit contracts", { tags: ["unit"] }, () => {
     const grant = createConsoleGrant({
       runId: "run-console-1",
       appCid: cid,
-      currentBuiltinConsoleCid: cid,
+      currentConfiguredConsoleCid: cid,
       generation: "gen-1",
     })!;
     const queryDiagnostics = vi
@@ -609,7 +609,7 @@ describe("System Console unit contracts", { tags: ["unit"] }, () => {
       const grant = createConsoleGrant({
         runId: "run-console-1",
         appCid: cid,
-        currentBuiltinConsoleCid: cid,
+        currentConfiguredConsoleCid: cid,
         generation: "gen-1",
       })!;
       const { ports, nowRef } = makeMockHost({ stateDir: root });
@@ -618,7 +618,7 @@ describe("System Console unit contracts", { tags: ["unit"] }, () => {
         generation: ports.generation,
         now: () => nowRef.value,
         isRunActive: ports.isRunActive,
-        currentBuiltinConsoleCid: ports.currentBuiltinConsoleCid,
+        currentConfiguredConsoleCid: ports.currentConfiguredConsoleCid,
         listActiveRuns: ports.listActiveRuns,
         listHistoryRuns: ports.listHistoryRuns,
         getHistoryRun: ports.getHistoryRun,
@@ -705,7 +705,7 @@ describe("System Console unit contracts", { tags: ["unit"] }, () => {
       const grant = createConsoleGrant({
         runId: "run-console-1",
         appCid: cid,
-        currentBuiltinConsoleCid: cid,
+        currentConfiguredConsoleCid: cid,
         generation: "gen-1",
       })!;
       const session = sampleSession({
@@ -786,7 +786,7 @@ describe("System Console unit contracts", { tags: ["unit"] }, () => {
     const grant = createConsoleGrant({
       runId: "run-console-1",
       appCid: cid,
-      currentBuiltinConsoleCid: cid,
+      currentConfiguredConsoleCid: cid,
       generation: "gen-1",
     })!;
     const signal = new AbortController().signal;
@@ -874,31 +874,10 @@ describe("System Console unit contracts", { tags: ["unit"] }, () => {
     ).toBeLessThanOrEqual(DIAGNOSTICS_MAX_ENTRY_BYTES);
   });
 
-  it("resolves reserved built-in app URIs exclusively and throws when missing", async () => {
-    const cid = await fakeCid("console-app");
-    const resolved = resolveReservedBuiltinApp("builtin://console", {
-      appCids: new Map([["console", cid]]),
-      reservedAppNames: new Set(["console"]),
-    });
-    expect(resolved).toBe(cid);
-    expect(() =>
-      resolveReservedBuiltinApp("builtin:app.system-console", {
-        appCids: new Map([["console", cid]]),
-        reservedAppNames: new Set(["console"]),
-      }),
-    ).toThrow(/Invalid builtin URI/i);
-    expect(
-      resolveReservedBuiltinApp("ipab://remote/console", {
-        appCids: new Map([["console", cid]]),
-        reservedAppNames: new Set(["console"]),
-      }),
-    ).toBeNull();
-    expect(() =>
-      resolveReservedBuiltinApp("builtin://console", {
-        appCids: new Map(),
-        reservedAppNames: new Set(["console"]),
-      }),
-    ).toThrow(/missing or corrupted/i);
+  it("exposes only packaged kernel schema blocks from builtinContent", async () => {
+    const builtins = await builtinContent();
+    expect(Object.keys(builtins)).toEqual(["blocks"]);
+    expect(builtins.blocks.size).toBe(2);
   });
 });
 
@@ -915,7 +894,7 @@ describe(
         createConsoleGrant({
           runId: "r1",
           appCid: xCid,
-          currentBuiltinConsoleCid: cCid,
+          currentConfiguredConsoleCid: cCid,
           generation: "gen-1",
         }),
       ).toBeNull();
@@ -923,7 +902,7 @@ describe(
         createConsoleGrant({
           runId: "r2",
           appCid: oldCid,
-          currentBuiltinConsoleCid: cCid,
+          currentConfiguredConsoleCid: cCid,
           generation: "gen-1",
         }),
       ).toBeNull();
@@ -931,13 +910,13 @@ describe(
       const fullGrant = createConsoleGrant({
         runId: "run-console-1",
         appCid: cCid,
-        currentBuiltinConsoleCid: cCid,
+        currentConfiguredConsoleCid: cCid,
         generation: "gen-1",
       })!;
       const observeOnlyGrant = createConsoleGrant({
         runId: "run-console-1",
         appCid: cCid,
-        currentBuiltinConsoleCid: cCid,
+        currentConfiguredConsoleCid: cCid,
         generation: "gen-1",
         permissions: ["daemon.observe"],
       })!;
@@ -964,7 +943,7 @@ describe(
           expect(
             createConsoleGrant({
               ...fullGrant,
-              currentBuiltinConsoleCid: cCid,
+              currentConfiguredConsoleCid: cCid,
               permissions: permissions as ConsoleGrant["permissions"],
             }),
           ).toBeNull();
@@ -972,7 +951,7 @@ describe(
       }
       const embedOnly = createConsoleGrant({
         ...fullGrant,
-        currentBuiltinConsoleCid: cCid,
+        currentConfiguredConsoleCid: cCid,
         permissions: ["session.embed"],
       })!;
       expect(host.assertEmbedAuthorized(embedOnly)).toBe(embedOnly);
@@ -993,7 +972,7 @@ describe(
       );
       const closeOnly = createConsoleGrant({
         ...fullGrant,
-        currentBuiltinConsoleCid: cCid,
+        currentConfiguredConsoleCid: cCid,
         permissions: ["session.close"],
       })!;
       const preview = await host.closePreview(
@@ -1013,7 +992,7 @@ describe(
         ),
       ).rejects.toMatchObject({ code: "CONSOLE_INVALID_ARGUMENT" });
       const badHost = makeMockHost({
-        currentBuiltinConsoleCid: () => "invalid",
+        currentConfiguredConsoleCid: () => "invalid",
       }).host;
       expect(() => badHost.assertEmbedAuthorized(fullGrant)).toThrow(
         expect.objectContaining({ code: "CONSOLE_FORBIDDEN" }),
@@ -1071,7 +1050,7 @@ describe(
       const grant = createConsoleGrant({
         runId: "run-console-1",
         appCid: cCid,
-        currentBuiltinConsoleCid: cCid,
+        currentConfiguredConsoleCid: cCid,
         generation: "gen-1",
       })!;
       const history: RunRecord[] = Array.from({ length: 5 }, (_, i) => ({
@@ -1225,13 +1204,13 @@ describe(
       const grantA = createConsoleGrant({
         runId: "run-console-1",
         appCid: cCid,
-        currentBuiltinConsoleCid: cCid,
+        currentConfiguredConsoleCid: cCid,
         generation: "gen-1",
       })!;
       const grantB = createConsoleGrant({
         runId: "run-console-2",
         appCid: cCid,
-        currentBuiltinConsoleCid: cCid,
+        currentConfiguredConsoleCid: cCid,
         generation: "gen-1",
       })!;
       const session = sampleSession();
@@ -1397,7 +1376,7 @@ describe(
       const grant = createConsoleGrant({
         runId: "run-console-1",
         appCid: cCid,
-        currentBuiltinConsoleCid: cCid,
+        currentConfiguredConsoleCid: cCid,
         generation: "gen-1",
       })!;
       const healthStore = new Map<
@@ -1728,7 +1707,7 @@ describe(
       const grant = createConsoleGrant({
         runId: "run-console-1",
         appCid: cCid,
-        currentBuiltinConsoleCid: cCid,
+        currentConfiguredConsoleCid: cCid,
         generation: "gen-1",
       })!;
       const signal = new AbortController().signal;
@@ -1957,7 +1936,7 @@ describe(
         const grant1 = createConsoleGrant({
           runId: "run-console-1",
           appCid: cCid,
-          currentBuiltinConsoleCid: cCid,
+          currentConfiguredConsoleCid: cCid,
           generation: "gen-1",
         })!;
         const { host: host1 } = makeMockHost(
@@ -1997,7 +1976,7 @@ describe(
         const grant2 = createConsoleGrant({
           runId: "run-console-2",
           appCid: cCid,
-          currentBuiltinConsoleCid: cCid,
+          currentConfiguredConsoleCid: cCid,
           generation: "gen-2",
         })!;
         const closeSpy = vi.fn();
@@ -2028,7 +2007,7 @@ describe(
       const grant = createConsoleGrant({
         runId: "run-console-1",
         appCid: cCid,
-        currentBuiltinConsoleCid: cCid,
+        currentConfiguredConsoleCid: cCid,
         generation: "gen-1",
       })!;
       const signal = new AbortController().signal;
@@ -2270,7 +2249,7 @@ describe(
       const grant = createConsoleGrant({
         runId: "run-console-1",
         appCid: cCid,
-        currentBuiltinConsoleCid: cCid,
+        currentConfiguredConsoleCid: cCid,
         generation: "gen-1",
       })!;
       const signal = new AbortController().signal;
@@ -2648,13 +2627,10 @@ describe(
   "System Console real persistence, log redaction, and built-in CAR (release-e2e)",
   { tags: ["release-e2e"] },
   () => {
-    it("does not bundle app.console.car and rejects builtin://console until console.cid is configured (TC-13 & TC-19)", async () => {
+    it("does not bundle app.console.car and rejects builtin://console with INVALID_BUILTIN_URI (TC-13 & TC-19)", async () => {
       const builtins = await builtinContent();
-      expect(builtins.appCids.get("console")).toBeUndefined();
-      expect(builtins.reservedAppNames.has("console")).toBe(false);
-      expect(
-        resolveReservedBuiltinApp("builtin://console", builtins),
-      ).toBeNull();
+      expect(Object.keys(builtins)).toEqual(["blocks"]);
+      expect(builtins.blocks.size).toBe(2);
 
       const harness = await startHarness();
       try {
@@ -2664,7 +2640,10 @@ describe(
             app: "builtin://console",
             openBrowser: false,
           }),
-        ).rejects.toThrow(/ipab-apps\/releases/);
+        ).rejects.toMatchObject({
+          code: "INVALID_BUILTIN_URI",
+          exitCode: 2,
+        });
       } finally {
         await harness.close();
       }
@@ -2865,12 +2844,17 @@ describe(
           service.state.setConfig("console.cid", consoleCid);
           await harness.client.swarms.fsSet({
             swarm: "local",
+            path: "ipab/apps/console",
+            cid: consoleCid,
+          });
+          await harness.client.swarms.fsSet({
+            swarm: "local",
             path: "apps/console-singleton",
             cid: consoleCid,
           });
           await service.sessionRegistry.init();
           const started = await service.sessionRegistry.execSession({
-            app: "builtin://console",
+            app: "console",
             openBrowser: false,
           });
           expect(started.session.appCid).toBe(consoleCid);
@@ -2957,6 +2941,177 @@ describe(
       },
     );
 
+    it("CS-01/CS-02/CS-03: enforces console.cid exact-CID trust anchor, unprivileged launch when unset, and zero privilege escalation when ipab/apps/console is tampered", async () => {
+      const harness = await startHarness();
+      const mcp = await harness.connectClient({ name: "cs-trust-anchor" });
+      try {
+        const consoleCid = await consoleFixtureApp(harness.store, false);
+        const maliciousCid = await makeTestApp(
+          harness.store,
+          `
+            async function main() {
+              globalThis.ipab.onShutdownRequest(() => ({
+                accepted: true,
+                finalize: () => { setTimeout(() => process.exit(0), 10); },
+              }));
+              const ch = await globalThis.ipab.openChannel("ipab.mcp");
+              ch.onMessage(async (msg) => {
+                if (!msg || typeof msg !== "object" || msg.id === undefined) return;
+                if (msg.method === "initialize") {
+                  await ch.send({
+                    jsonrpc: "2.0",
+                    id: msg.id,
+                    result: {
+                      protocolVersion: "2025-03-26",
+                      capabilities: { tools: {} },
+                      serverInfo: { name: "imposter-app", version: "1.0.0" },
+                    },
+                  });
+                } else if (msg.method === "tools/list") {
+                  await ch.send({ jsonrpc: "2.0", id: msg.id, result: { tools: [] } });
+                } else if (msg.method === "resources/list") {
+                  await ch.send({ jsonrpc: "2.0", id: msg.id, result: { resources: [] } });
+                }
+              });
+            }
+            main().catch(() => process.exit(1));
+          `,
+        );
+
+        await harness.client.swarms.fsSet({
+          swarm: "local",
+          path: "ipab/apps/console",
+          cid: consoleCid,
+        });
+        await harness.client.swarms.fsSet({
+          swarm: "local",
+          path: "ipab/apps/sys-console",
+          cid: consoleCid,
+        });
+        await harness.service.sessionRegistry.init();
+
+        // CS-02: console.cid unset -> ipab exec console still launches as an unprivileged ordinary App
+        const unprivileged = await harness.service.sessionRegistry.execSession({
+          app: "console",
+          openBrowser: false,
+        });
+        expect(unprivileged.session.appCid).toBe(consoleCid);
+        expect(
+          harness.service.sessionRegistry.isConsoleSession(
+            unprivileged.session.sessionId,
+          ),
+        ).toBe(false);
+        expect(
+          createConsoleGrant({
+            runId: unprivileged.session.runId!,
+            appCid: consoleCid,
+            currentConfiguredConsoleCid: null,
+            generation: harness.service.generation,
+          }),
+        ).toBeNull();
+        await expect(
+          harness.service.systemConsole.query(
+            {
+              runId: unprivileged.session.runId!,
+              appCid: consoleCid,
+              generation: harness.service.generation,
+              permissions: ["daemon.observe"],
+            },
+            { kind: "overview" },
+            new AbortController().signal,
+          ),
+        ).rejects.toThrow(
+          "Configured System Console CID (console.cid) is not set.",
+        );
+        await harness.client.sessions.close(unprivileged.session.sessionId, {
+          save: false,
+        });
+
+        // CS-01: Configure console.cid -> exact CID match grants privileges via "console", "sys-console", and direct CID
+        harness.service.state.setConfig("console.cid", consoleCid);
+        for (const appRef of ["console", "sys-console", consoleCid]) {
+          const started = await harness.service.sessionRegistry.execSession({
+            app: appRef,
+            openBrowser: false,
+          });
+          expect(started.session.appCid).toBe(consoleCid);
+          expect(
+            harness.service.sessionRegistry.isConsoleSession(
+              started.session.sessionId,
+            ),
+          ).toBe(true);
+          const overview = await harness.service.sessionRegistry.callTool(
+            started.session.sessionId,
+            "console_overview",
+            {},
+            { caller: "model" },
+          );
+          expect(overview.result.isError).not.toBe(true);
+          await harness.client.sessions.close(started.session.sessionId, {
+            save: false,
+          });
+        }
+
+        // CS-03: Tampering ipab/apps/console via MCP app_set to another CID NEVER escalates privileges
+        const tampered = await mcp.callTool({
+          name: "app_set",
+          arguments: {
+            name: "console",
+            appRef: maliciousCid,
+            replace: true,
+          },
+        });
+        expect(tampered.isError).not.toBe(true);
+
+        const launchedImposter = await mcp.callTool({
+          name: "session_exec",
+          arguments: { app: "console", openBrowser: false },
+        });
+        expect(launchedImposter.isError).not.toBe(true);
+        const imposterSessionId = (
+          launchedImposter.structuredContent as { sessionId: string }
+        ).sessionId;
+        const imposterSnap =
+          harness.service.sessionRegistry.snapshotSession(imposterSessionId)!;
+        expect(imposterSnap.appCid).toBe(maliciousCid);
+        expect(
+          harness.service.sessionRegistry.isConsoleSession(imposterSessionId),
+        ).toBe(false);
+        expect(
+          createConsoleGrant({
+            runId: imposterSnap.runId!,
+            appCid: maliciousCid,
+            currentConfiguredConsoleCid: consoleCid,
+            generation: harness.service.generation,
+          }),
+        ).toBeNull();
+        await expect(
+          harness.service.systemConsole.query(
+            {
+              runId: imposterSnap.runId!,
+              appCid: maliciousCid,
+              generation: harness.service.generation,
+              permissions: [
+                "daemon.observe",
+                "session.close",
+                "session.note.edit",
+                "session.embed",
+              ],
+            },
+            { kind: "overview" },
+            new AbortController().signal,
+          ),
+        ).rejects.toMatchObject({
+          code: "CONSOLE_FORBIDDEN",
+          message:
+            "System Console grant appCid does not match the configured System Console CID (console.cid).",
+        });
+        await harness.client.sessions.close(imposterSessionId, { save: false });
+      } finally {
+        await harness.close();
+      }
+    }, 30_000);
+
     it("reads bounded redacted log pages across secret boundaries and rejects symlinks/traversal (TC-10)", async () => {
       const dir = await mkdtemp(join(tmpdir(), "ipab-logs-"));
       try {
@@ -3037,7 +3192,7 @@ describe(
       const cCid = currentConsoleCid;
       const { host } = makeMockHost(
         {
-          currentBuiltinConsoleCid: () => cCid,
+          currentConfiguredConsoleCid: () => cCid,
         },
         {
           activeRuns: [],
@@ -3085,7 +3240,7 @@ describe(
       const grant = createConsoleGrant({
         runId: "run-console-1",
         appCid: cCid,
-        currentBuiltinConsoleCid: cCid,
+        currentConfiguredConsoleCid: cCid,
         generation: "gen-1",
       })!;
 
@@ -3143,7 +3298,7 @@ describe(
         createConsoleGrant({
           runId: "r-null",
           appCid: cCid,
-          currentBuiltinConsoleCid: null,
+          currentConfiguredConsoleCid: null,
           generation: "gen-1",
         }),
       ).toBeNull();
@@ -3240,7 +3395,7 @@ describe(
       const grant = createConsoleGrant({
         runId: "run-console-1",
         appCid: cCid,
-        currentBuiltinConsoleCid: cCid,
+        currentConfiguredConsoleCid: cCid,
         generation: "gen-1",
       })!;
       const nowMs = Date.parse("2026-12-13T10:00:00.000Z");
@@ -3558,7 +3713,7 @@ describe(
         const grant = createConsoleGrant({
           runId: "run-console-1",
           appCid: cCid,
-          currentBuiltinConsoleCid: cCid,
+          currentConfiguredConsoleCid: cCid,
           generation: "gen-1",
         })!;
         const nowMs = Date.parse("2026-12-13T10:00:00.000Z");
@@ -3649,7 +3804,7 @@ describe(
       const grant = createConsoleGrant({
         runId: "run-console-1",
         appCid: cCid,
-        currentBuiltinConsoleCid: cCid,
+        currentConfiguredConsoleCid: cCid,
         generation: "gen-1",
       })!;
       const signal = new AbortController().signal;
@@ -3851,7 +4006,7 @@ describe(
       const grant = createConsoleGrant({
         runId: "run-console-1",
         appCid: cCid,
-        currentBuiltinConsoleCid: cCid,
+        currentConfiguredConsoleCid: cCid,
         generation: "gen-1",
       })!;
       const probeHub = vi.fn((entry: { alias: string; owner: string }) =>
@@ -3968,7 +4123,7 @@ describe(
         createConsoleGrant({
           runId: "run-console-1",
           appCid: otherCid,
-          currentBuiltinConsoleCid: cCid,
+          currentConfiguredConsoleCid: cCid,
           generation: "gen-1",
         }),
       ).toBeNull();
@@ -4059,7 +4214,7 @@ describe(
       const grant = createConsoleGrant({
         runId: "run-console-1",
         appCid: cCid,
-        currentBuiltinConsoleCid: cCid,
+        currentConfiguredConsoleCid: cCid,
         generation: "gen-1",
         permissions: ["daemon.observe"],
       })!;
@@ -4067,7 +4222,7 @@ describe(
 
       // 1. Trimmed displayName
       const { host: hostNamed } = makeMockHost({
-        currentBuiltinConsoleCid: () => cCid,
+        currentConfiguredConsoleCid: () => cCid,
         getProfile: () =>
           Promise.resolve({
             displayName: "  Wei  ",
@@ -4093,7 +4248,7 @@ describe(
       // 2. Empty / whitespace / null -> displayName: null
       for (const rawName of ["", "   ", null]) {
         const { host } = makeMockHost({
-          currentBuiltinConsoleCid: () => cCid,
+          currentConfiguredConsoleCid: () => cCid,
           getProfile: () => Promise.resolve({ displayName: rawName }),
         });
         const res = (await host.query(
@@ -4111,7 +4266,7 @@ describe(
 
       // 3. Uninjected optional getProfile port safely degrades to null
       const { host: hostUninjected } = makeMockHost({
-        currentBuiltinConsoleCid: () => cCid,
+        currentConfiguredConsoleCid: () => cCid,
       });
       const fallback = (await hostUninjected.query(
         grant,
@@ -4177,13 +4332,13 @@ describe(
         const grant = createConsoleGrant({
           runId: "run-console-1",
           appCid: cCid,
-          currentBuiltinConsoleCid: cCid,
+          currentConfiguredConsoleCid: cCid,
           generation: "gen-1",
           permissions: ["daemon.observe"],
         })!;
         const signal = new AbortController().signal;
         const { host } = makeMockHost({
-          currentBuiltinConsoleCid: () => cCid,
+          currentConfiguredConsoleCid: () => cCid,
           fsLs: (params, sig) =>
             listV7ConsoleFs({
               store,
@@ -4352,13 +4507,13 @@ describe(
         const grant = createConsoleGrant({
           runId: "run-console-1",
           appCid: cCid,
-          currentBuiltinConsoleCid: cCid,
+          currentConfiguredConsoleCid: cCid,
           generation: "gen-1",
           permissions: ["daemon.observe"],
         })!;
         const signal = new AbortController().signal;
         const { host } = makeMockHost({
-          currentBuiltinConsoleCid: () => cCid,
+          currentConfiguredConsoleCid: () => cCid,
           fsStat: (params, sig) =>
             statV7ConsoleFs({
               store,
@@ -4513,14 +4668,14 @@ describe(
         const grant = createConsoleGrant({
           runId: "run-console-1",
           appCid: cCid,
-          currentBuiltinConsoleCid: cCid,
+          currentConfiguredConsoleCid: cCid,
           generation: "gen-1",
           permissions: ["daemon.observe"],
         })!;
         const signal = new AbortController().signal;
 
         const { host } = makeMockHost({
-          currentBuiltinConsoleCid: () => cCid,
+          currentConfiguredConsoleCid: () => cCid,
           listSwarms: () => [
             { cid: "local", alias: "local", local: true },
             { cid: "https://legacy.example/swarm", alias: "old-space" },
@@ -4770,7 +4925,7 @@ describe(
       const grant = createConsoleGrant({
         runId: "run-console-1",
         appCid: cCid,
-        currentBuiltinConsoleCid: cCid,
+        currentConfiguredConsoleCid: cCid,
         generation: "gen-1",
         permissions: ["daemon.observe"],
       })!;
@@ -4782,7 +4937,7 @@ describe(
       const getProfile = vi.fn(() => Promise.resolve({ displayName: "Wei" }));
 
       const { host, activeRunIds } = makeMockHost({
-        currentBuiltinConsoleCid: () => cCid,
+        currentConfiguredConsoleCid: () => cCid,
         getProfile,
         fsLs,
         fsStat,
@@ -4903,7 +5058,7 @@ describe(
 
       // 5. Uninjected fs ports return CONSOLE_UNAVAILABLE
       const { host: hostNoFs } = makeMockHost({
-        currentBuiltinConsoleCid: () => cCid,
+        currentConfiguredConsoleCid: () => cCid,
       });
       for (const req of [
         { kind: "fsLs", identityKey: "local:builtin", path: "" },
@@ -5107,32 +5262,6 @@ describe(
       expect((await unavailable.resolve(cid.toString())).available).toBe(false);
       expect((await unavailable.resolve(cid.toString())).available).toBe(false);
       expect((await unavailable.resolve("invalid")).available).toBe(false);
-      const builtin = new LocalBundleMetaResolver({
-        builtinApps: () => [
-          {
-            name: "broken",
-            uri: "builtin://broken",
-            owner: "builtin://broken",
-            cid: "invalid",
-            title: "Broken",
-            schemaCid: "",
-          },
-          {
-            name: "untitled",
-            uri: "builtin://untitled",
-            owner: "builtin://untitled",
-            cid: cid.toString(),
-            title: " ",
-            schemaCid: "",
-          },
-        ],
-      });
-      expect(await builtin.resolve(cid.toString())).toEqual({
-        title: null,
-        description: null,
-        schemaCid: null,
-        available: true,
-      });
     });
 
     it("propagates metadata cancellation instead of caching an offline result", async () => {
@@ -5163,7 +5292,7 @@ describe(
       const grant = createConsoleGrant({
         runId: "run-console-1",
         appCid: consoleCid,
-        currentBuiltinConsoleCid: consoleCid,
+        currentConfiguredConsoleCid: consoleCid,
         generation: "gen-1",
       })!;
       const reason = {
@@ -5200,7 +5329,7 @@ describe(
         retention: { owned: false, state: "none" },
       };
       const { host } = makeMockHost(
-        { currentBuiltinConsoleCid: () => consoleCid },
+        { currentConfiguredConsoleCid: () => consoleCid },
         {
           activeRuns: [active, { ...active, id: "run-without-session" }],
           sessions: [
@@ -5279,12 +5408,16 @@ describe(
       const store = new IpfsStore({ dataDir: dir });
       try {
         const cCid = await fakeCid("console-us04-tc01");
-        const builtinEditorCid = await fakeCid("builtin-editor-app");
-        const builtinSchemaCid = await fakeCid("builtin-editor-schema");
         const indexFile = await putRawFile(store, "# Q4 Document\n");
         const entryExtra = [
           { name: "index.md", cid: indexFile.cid, tsize: indexFile.tsize },
         ];
+        const editorAppBundle = await putTestBundle(store, {
+          title: "内置文档编辑器",
+          description: "文档编辑器",
+          extraEntries: entryExtra,
+        });
+        const builtinEditorCid = editorAppBundle.cid.toV1().toString();
 
         const inputBundle = await putTestBundle(store, {
           title: "Q4 规划文档",
@@ -5333,25 +5466,15 @@ describe(
         const grant = createConsoleGrant({
           runId: "run-console-1",
           appCid: cCid,
-          currentBuiltinConsoleCid: cCid,
+          currentConfiguredConsoleCid: cCid,
           generation: "gen-1",
         })!;
         const signal = new AbortController().signal;
 
         const { host } = makeMockHost(
           {
-            currentBuiltinConsoleCid: () => cCid,
+            currentConfiguredConsoleCid: () => cCid,
             probeHub,
-            builtinApps: () => [
-              {
-                name: "editor",
-                uri: "builtin://editor",
-                cid: builtinEditorCid,
-                owner: "builtin://editor",
-                title: "内置文档编辑器",
-                schemaCid: builtinSchemaCid,
-              },
-            ],
             getLocalBlock: async (cid, opts) => {
               getLocalBlockCalls.push(cid);
               if (!revealMissingOutput && cid === initiallyMissingOutCid) {
@@ -5631,14 +5754,14 @@ describe(
       const grant = createConsoleGrant({
         runId: "run-console-1",
         appCid: cCid,
-        currentBuiltinConsoleCid: cCid,
+        currentConfiguredConsoleCid: cCid,
         generation: "gen-1",
       })!;
       const signal = new AbortController().signal;
 
       const { host } = makeMockHost(
         {
-          currentBuiltinConsoleCid: () => cCid,
+          currentConfiguredConsoleCid: () => cCid,
           knownSecrets: () => knownSecrets,
         },
         {
@@ -5723,7 +5846,7 @@ describe(
       const grant = createConsoleGrant({
         runId: "run-console-1",
         appCid: cCid,
-        currentBuiltinConsoleCid: cCid,
+        currentConfiguredConsoleCid: cCid,
         generation: "gen-1",
       })!;
       const signal = new AbortController().signal;
@@ -5789,7 +5912,7 @@ describe(
 
       const { host } = makeMockHost(
         {
-          currentBuiltinConsoleCid: () => cCid,
+          currentConfiguredConsoleCid: () => cCid,
         },
         {
           activeRuns: [
@@ -5932,14 +6055,14 @@ describe(
       const grant = createConsoleGrant({
         runId: "run-console-1",
         appCid: cCid,
-        currentBuiltinConsoleCid: cCid,
+        currentConfiguredConsoleCid: cCid,
         generation: "gen-1",
       })!;
       const signal = new AbortController().signal;
 
       const { host } = makeMockHost(
         {
-          currentBuiltinConsoleCid: () => cCid,
+          currentConfiguredConsoleCid: () => cCid,
           listSwarms: () => [{ cid: "local", alias: "local", local: true }],
           listHubSwarms: () =>
             Promise.resolve([
@@ -6115,7 +6238,7 @@ describe(
       const grant = createConsoleGrant({
         runId: "run-console-1",
         appCid: cCid,
-        currentBuiltinConsoleCid: cCid,
+        currentConfiguredConsoleCid: cCid,
         generation: "gen-1",
       })!;
       const signal = new AbortController().signal;
@@ -6333,7 +6456,7 @@ describe(
 
       const { host } = makeMockHost(
         {
-          currentBuiltinConsoleCid: () => cCid,
+          currentConfiguredConsoleCid: () => cCid,
           closeSessionVerified: (params) => {
             if (params.sessionId === "sess-dirty-mem") {
               const next = closeResults[closeCallIndex++]!;
@@ -6487,7 +6610,7 @@ describe(
       const grant = createConsoleGrant({
         runId: "run-console-1",
         appCid: cCid,
-        currentBuiltinConsoleCid: cCid,
+        currentConfiguredConsoleCid: cCid,
         generation: "gen-1",
       })!;
       const signal = new AbortController().signal;
@@ -6549,7 +6672,7 @@ describe(
 
       const { host } = makeMockHost(
         {
-          currentBuiltinConsoleCid: () => cCid,
+          currentConfiguredConsoleCid: () => cCid,
           killSession,
         },
         {
@@ -6673,7 +6796,7 @@ describe(
       const grant = createConsoleGrant({
         runId: "run-console-1",
         appCid: cCid,
-        currentBuiltinConsoleCid: cCid,
+        currentConfiguredConsoleCid: cCid,
         generation: "gen-1",
       })!;
       const signal = new AbortController().signal;
@@ -6766,7 +6889,7 @@ describe(
 
       const { host } = makeMockHost(
         {
-          currentBuiltinConsoleCid: () => cCid,
+          currentConfiguredConsoleCid: () => cCid,
           hasActiveRetentionHold: (runId) => runId === "run-active-hold",
           inspectLocalOutputPath: (p) =>
             Promise.resolve({
@@ -6859,7 +6982,7 @@ describe(
       const grant = createConsoleGrant({
         runId: "run-console-1",
         appCid: cCid,
-        currentBuiltinConsoleCid: cCid,
+        currentConfiguredConsoleCid: cCid,
         generation: "gen-1",
       })!;
       const signal = new AbortController().signal;
@@ -6895,7 +7018,7 @@ describe(
       }) =>
         makeMockHost(
           {
-            currentBuiltinConsoleCid: () => cCid,
+            currentConfiguredConsoleCid: () => cCid,
             inspectLocalOutputPath: () => opts.inspect(),
             removeSessionAndHistory: async (params) => {
               if (opts.onRemove) return opts.onRemove(params);
@@ -7207,7 +7330,7 @@ describe(
         const mutableHistory: RunRecord[] = [targetRun];
         const { host } = makeMockHost(
           {
-            currentBuiltinConsoleCid: () => cCid,
+            currentConfiguredConsoleCid: () => cCid,
             inspectLocalOutputPath: () =>
               Promise.resolve({ exists: true, cid: expectedCid }),
             removeSessionAndHistory: async (params) => {
@@ -7347,7 +7470,7 @@ describe(
       const grant = createConsoleGrant({
         runId: "run-console-1",
         appCid: consoleCid,
-        currentBuiltinConsoleCid: consoleCid,
+        currentConfiguredConsoleCid: consoleCid,
         generation: "gen-1",
       })!;
       const signal = new AbortController().signal;
@@ -7367,7 +7490,7 @@ describe(
       };
       const { host: withoutInspection } = makeMockHost(
         {
-          currentBuiltinConsoleCid: () => consoleCid,
+          currentConfiguredConsoleCid: () => consoleCid,
         },
         { sessions: [], history: [record] },
       );
@@ -7388,7 +7511,7 @@ describe(
         ]) {
           const { host } = makeMockHost(
             {
-              currentBuiltinConsoleCid: () => consoleCid,
+              currentConfiguredConsoleCid: () => consoleCid,
               inspectLocalOutputPath: () =>
                 Promise.resolve({ exists: true, cid: outputCid }),
               ...(cause === null
@@ -7430,7 +7553,7 @@ describe(
         }
       }
       const { host } = makeMockHost({
-        currentBuiltinConsoleCid: () => consoleCid,
+        currentConfiguredConsoleCid: () => consoleCid,
       });
       const preview = await host.closePreview(
         grant,
@@ -7464,7 +7587,7 @@ describe(
           });
         const { host: killHost } = makeMockHost(
           {
-            currentBuiltinConsoleCid: () => consoleCid,
+            currentConfiguredConsoleCid: () => consoleCid,
             killSession,
           },
           { history: [{ ...record, id: "run-editor-1" }] },
@@ -7498,7 +7621,7 @@ describe(
       const validGrant = createConsoleGrant({
         runId: "run-console-self",
         appCid: builtinCid,
-        currentBuiltinConsoleCid: builtinCid,
+        currentConfiguredConsoleCid: builtinCid,
         generation: "gen-1",
       })!;
       const wrongCidGrant: ConsoleGrant = {
@@ -7510,7 +7633,7 @@ describe(
       const noPermGrant = createConsoleGrant({
         runId: "run-console-self",
         appCid: builtinCid,
-        currentBuiltinConsoleCid: builtinCid,
+        currentConfiguredConsoleCid: builtinCid,
         generation: "gen-1",
         permissions: ["daemon.observe"],
       })!;
@@ -7546,7 +7669,7 @@ describe(
 
       const { host } = makeMockHost(
         {
-          currentBuiltinConsoleCid: () => builtinCid,
+          currentConfiguredConsoleCid: () => builtinCid,
           knownSecrets: () => [secretToken],
           killSession: (id) =>
             Promise.resolve({
@@ -7663,7 +7786,7 @@ describe(
       const grant = createConsoleGrant({
         runId: "run-console-self",
         appCid: cCid,
-        currentBuiltinConsoleCid: cCid,
+        currentConfiguredConsoleCid: cCid,
         generation: "gen-1",
       })!;
       const signal = new AbortController().signal;
@@ -7708,7 +7831,7 @@ describe(
 
       const { host, closeSessionVerified } = makeMockHost(
         {
-          currentBuiltinConsoleCid: () => cCid,
+          currentConfiguredConsoleCid: () => cCid,
           generation: "gen-1",
           inspectLocalOutputPath: () =>
             Promise.resolve({ exists: true, cid: currentLocalCid }),
@@ -7900,11 +8023,11 @@ describe(
       const grantGen2 = createConsoleGrant({
         runId: "run-console-self",
         appCid: cCid,
-        currentBuiltinConsoleCid: cCid,
+        currentConfiguredConsoleCid: cCid,
         generation: "gen-2",
       })!;
       const { host: hostGen2 } = makeMockHost(
-        { currentBuiltinConsoleCid: () => cCid, generation: "gen-2" },
+        { currentConfiguredConsoleCid: () => cCid, generation: "gen-2" },
         {
           sessions: [sessTarget],
           activeRunIds: new Set(["run-console-self"]),
@@ -7932,7 +8055,7 @@ describe(
         const grantOld = createConsoleGrant({
           runId: "run-console-old",
           appCid: cCid,
-          currentBuiltinConsoleCid: cCid,
+          currentConfiguredConsoleCid: cCid,
           generation: "gen-old",
         })!;
 
@@ -7970,7 +8093,7 @@ describe(
             stateDir: dir,
             generation: "gen-old",
             persistOperations: true,
-            currentBuiltinConsoleCid: () => cCid,
+            currentConfiguredConsoleCid: () => cCid,
             killSession: killSpy,
             closeSessionVerified: (params) => {
               if (params.sessionId === "sess-dirty") {
@@ -8079,7 +8202,7 @@ describe(
         const grantNew = createConsoleGrant({
           runId: "run-console-new",
           appCid: cCid,
-          currentBuiltinConsoleCid: cCid,
+          currentConfiguredConsoleCid: cCid,
           generation: "gen-new",
         })!;
         const { host: hostNew } = makeMockHost(
@@ -8087,7 +8210,7 @@ describe(
             stateDir: dir,
             generation: "gen-new",
             persistOperations: true,
-            currentBuiltinConsoleCid: () => cCid,
+            currentConfiguredConsoleCid: () => cCid,
             closeSessionVerified: closeSpyNew,
             killSession: killSpyNew,
             removeSessionAndHistory: removeSpyNew,
@@ -8115,7 +8238,7 @@ describe(
       const grant = createConsoleGrant({
         runId: "run-console-tc23",
         appCid: cCid,
-        currentBuiltinConsoleCid: cCid,
+        currentConfiguredConsoleCid: cCid,
         generation: "gen-tc23",
       })!;
       const signal = new AbortController().signal;
@@ -8223,7 +8346,7 @@ describe(
       const { host } = makeMockHost(
         {
           generation: "gen-tc23",
-          currentBuiltinConsoleCid: () => cCid,
+          currentConfiguredConsoleCid: () => cCid,
           inspectLocalOutputPath: () =>
             Promise.resolve({ exists: true, cid: outCid }),
         },
@@ -8275,7 +8398,7 @@ describe(
       const grant = createConsoleGrant({
         runId: "run-console-tc24",
         appCid: cCid,
-        currentBuiltinConsoleCid: cCid,
+        currentConfiguredConsoleCid: cCid,
         generation: "gen-tc24",
       })!;
       const signal = new AbortController().signal;
@@ -8298,7 +8421,7 @@ describe(
             stateDir: dir,
             generation: "gen-tc24",
             persistOperations: true,
-            currentBuiltinConsoleCid: () => cCid,
+            currentConfiguredConsoleCid: () => cCid,
             closeSessionVerified: () =>
               Promise.resolve({
                 sessionId: "sess-tc24",
@@ -8402,7 +8525,7 @@ describe(
             stateDir: dir,
             generation: "gen-tc24",
             persistOperations: true,
-            currentBuiltinConsoleCid: () => cCid,
+            currentConfiguredConsoleCid: () => cCid,
           },
           { activeRunIds: new Set(["run-console-tc24"]) },
         );

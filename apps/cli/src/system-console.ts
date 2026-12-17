@@ -12,7 +12,6 @@ import type {
   SafeThumbnailMimeType,
 } from "@ipab/bundle";
 import { CID } from "multiformats/cid";
-import type { BuiltinAppEntry } from "./builtins.js";
 import { HostError } from "./host-error.js";
 import { LOCAL_SWARM_URL } from "./config.js";
 import {
@@ -583,7 +582,7 @@ export interface SystemConsolePorts {
   readonly generation: string;
   readonly now?: () => number;
   readonly isRunActive: (runId: string, appCid: string) => boolean;
-  readonly currentBuiltinConsoleCid: () => string | null;
+  readonly currentConfiguredConsoleCid: () => string | null;
   readonly listActiveRuns: () => readonly ActiveRunSnapshot[];
   readonly listHistoryRuns: (
     limit: number,
@@ -638,7 +637,6 @@ export interface SystemConsolePorts {
     readonly names: readonly string[];
     readonly totalBlockBytes: number;
   };
-  readonly builtinApps?: () => readonly BuiltinAppEntry[];
   readonly getLocalBlock?: (
     cid: string,
     options?: { readonly signal?: AbortSignal },
@@ -1125,25 +1123,25 @@ function validConsolePermissions(
 export function createConsoleGrant(params: {
   readonly runId: string;
   readonly appCid: string;
-  readonly currentBuiltinConsoleCid: string | null;
+  readonly currentConfiguredConsoleCid: string | null;
   readonly generation: string;
   readonly permissions?: readonly ConsolePermission[];
 }): ConsoleGrant | null {
-  if (!params.currentBuiltinConsoleCid) return null;
+  if (!params.currentConfiguredConsoleCid) return null;
   const permissions =
     params.permissions === undefined ? consolePermissions : params.permissions;
   if (!validConsolePermissions(permissions)) return null;
   let normalizedApp: string;
-  let normalizedBuiltin: string;
+  let normalizedConfigured: string;
   try {
     normalizedApp = CID.parse(params.appCid).toV1().toString();
-    normalizedBuiltin = CID.parse(params.currentBuiltinConsoleCid)
+    normalizedConfigured = CID.parse(params.currentConfiguredConsoleCid)
       .toV1()
       .toString();
   } catch {
     return null;
   }
-  if (normalizedApp !== normalizedBuiltin) return null;
+  if (normalizedApp !== normalizedConfigured) return null;
   return Object.freeze({
     runId: params.runId,
     appCid: normalizedApp,
@@ -1404,7 +1402,6 @@ export class SystemConsoleHost {
       ports.generation,
     );
     this.bundleMetaResolver = new LocalBundleMetaResolver({
-      ...(ports.builtinApps ? { builtinApps: ports.builtinApps } : {}),
       ...(ports.getLocalBlock ? { getLocalBlock: ports.getLocalBlock } : {}),
       now: this.now,
     });
@@ -1432,28 +1429,28 @@ export class SystemConsoleHost {
         "System Console grant is no longer active because the run has ended.",
       );
     }
-    const expectedBuiltinCid = this.ports.currentBuiltinConsoleCid();
-    if (!expectedBuiltinCid) {
+    const expectedConsoleCid = this.ports.currentConfiguredConsoleCid();
+    if (!expectedConsoleCid) {
       throw consoleError(
         "CONSOLE_FORBIDDEN",
-        "Built-in System Console CID is unavailable.",
+        "Configured System Console CID (console.cid) is not set.",
       );
     }
     let normalizedExpected: string;
     let normalizedGrant: string;
     try {
-      normalizedExpected = CID.parse(expectedBuiltinCid).toV1().toString();
+      normalizedExpected = CID.parse(expectedConsoleCid).toV1().toString();
       normalizedGrant = CID.parse(grant.appCid).toV1().toString();
     } catch {
       throw consoleError(
         "CONSOLE_FORBIDDEN",
-        "Invalid System Console grant or built-in App CID.",
+        "Invalid System Console grant or configured console.cid.",
       );
     }
     if (normalizedGrant !== normalizedExpected) {
       throw consoleError(
         "CONSOLE_FORBIDDEN",
-        "System Console grant appCid does not match the current built-in System Console CID.",
+        "System Console grant appCid does not match the configured System Console CID (console.cid).",
       );
     }
     if (

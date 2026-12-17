@@ -10,6 +10,11 @@ import type {
   ShutdownResponseFrame,
 } from "@ipab/app-protocol/protocol";
 import { CID } from "multiformats/cid";
+import {
+  classifyAppReference,
+  invalidAppReferenceError,
+  rejectBuiltinAppReference,
+} from "./app-reference.js";
 import { isBuiltinReference, parseBuiltinUri } from "./builtin-uri.js";
 import {
   isLocalSwarm,
@@ -81,7 +86,7 @@ export async function openCliClient(
         import("./hub-store.js"),
       ]);
       const state = existsSync(join(stateDir, "state.sqlite"))
-        ? new State(stateDir, [], effectiveEnv)
+        ? new State(stateDir, effectiveEnv)
         : undefined;
       let closeServer: (() => Promise<void>) | undefined;
       let endpoint: DaemonClientEndpointInfo | undefined;
@@ -297,6 +302,55 @@ export async function openCliClient(
     }),
     close: async () => {},
   };
+}
+
+export interface PreparedCliAppReference {
+  readonly app: string;
+  readonly appLocalFallbackPath?: string;
+}
+
+export async function prepareCliAppReference(
+  input: string,
+  options: { readonly verifyExplicitPathExists?: boolean } = {},
+): Promise<PreparedCliAppReference> {
+  const classified = classifyAppReference(input);
+  switch (classified.kind) {
+    case "builtin":
+      return rejectBuiltinAppReference(classified.raw);
+    case "ipab-uri":
+    case "ipfs-cid":
+    case "cid":
+      return { app: classified.raw };
+    case "explicit-local-path": {
+      const candidate = resolve(classified.raw);
+      if (options.verifyExplicitPathExists) {
+        try {
+          await lstat(candidate);
+        } catch {
+          throw new HostError(
+            `Local path does not exist: ${candidate}.`,
+            1,
+            "ENOENT",
+          );
+        }
+      }
+      return { app: candidate };
+    }
+    case "bare-app-name": {
+      const candidate = resolve(classified.name);
+      try {
+        const stat = await lstat(candidate);
+        if (stat.isDirectory() && !stat.isSymbolicLink()) {
+          return { app: classified.name, appLocalFallbackPath: candidate };
+        }
+      } catch {
+        /* No local fallback directory. */
+      }
+      return { app: classified.name };
+    }
+    case "invalid":
+      throw invalidAppReferenceError(classified.raw);
+  }
 }
 
 export async function resolveLocalPathIfPresent(

@@ -85,6 +85,7 @@ export type BindingRequest =
       swarm: string;
       schema: string;
       app: string;
+      appLocalFallbackPath?: string | undefined;
       argv?: string[];
       replace?: boolean;
     } & ({ swarms?: never } | { swarms: [string, ...string[]] }))
@@ -1144,6 +1145,7 @@ export class DaemonClient {
       params: {
         swarm: string;
         app: string;
+        appLocalFallbackPath?: string | undefined;
         refresh?: boolean | undefined;
       },
       options?: DaemonRequestOptions,
@@ -1242,7 +1244,6 @@ export class DaemonClient {
         appTitle?: string | null;
         appDescription?: string | null;
         source: string;
-        builtinDefault: boolean;
         schema?: SchemaSummary;
         defaultApp?: AppCompactSummary | null;
         candidateApps?: readonly AppCompactSummary[];
@@ -1789,7 +1790,9 @@ export class DaemonClient {
       params: {
         target: string;
         swarm?: string;
+        swarmExplicit?: boolean;
         app?: string;
+        appLocalFallbackPath?: string;
         openBrowser?: boolean;
         refresh?: boolean;
         newSession?: boolean;
@@ -1809,8 +1812,10 @@ export class DaemonClient {
     exec: (
       params: {
         app: string;
+        appLocalFallbackPath?: string;
         argv?: readonly string[];
         swarm?: string;
+        swarmExplicit?: boolean;
         openBrowser?: boolean;
         refresh?: boolean;
         log?: boolean;

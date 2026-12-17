@@ -4,6 +4,7 @@ import { join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import * as dagCbor from "@ipld/dag-cbor";
 import * as dagPb from "@ipld/dag-pb";
+import { openBundle } from "@ipab/bundle";
 import { CID } from "multiformats/cid";
 import { requireAccountOnlyMany } from "@ipab/hub-protocol/node/protected-files";
 import { valueCid } from "./local-head.js";
@@ -28,6 +29,12 @@ import {
   collectLocalSwarmRetentionRoots,
   localSwarmHoldOwner,
 } from "./swarm.js";
+import {
+  DEFAULT_SWARM_APP_PATH,
+  parseSwarmRootState,
+  resolveSwarmRootPaths,
+} from "./swarm-meta.js";
+import { bytes } from "./space.js";
 import { applyUnixfsMutations } from "./unixfs-tree.js";
 import {
   prepareStateStorage,
@@ -336,6 +343,76 @@ async function isLocalClosureComplete(
   return true;
 }
 
+async function inspectLocalSwarmConsoleApp(
+  blocksDir: string,
+  headCid: string,
+  signal?: AbortSignal,
+): Promise<{ readonly installedCid: string | null }> {
+  try {
+    signal?.throwIfAborted();
+    const canonicalHead = CID.parse(headCid).toV1();
+    const headBytes = await readLocalBlockBytes(
+      blocksDir,
+      canonicalHead.toString(),
+      signal,
+    );
+    if (!headBytes) return { installedCid: null };
+
+    let appPath = DEFAULT_SWARM_APP_PATH;
+    try {
+      const rootBundle = await openBundle(canonicalHead, {
+        shallow: true,
+        resolveCid: async (key, req) => {
+          const cidStr = key.toV1().toString();
+          const data = await readLocalBlockBytes(
+            blocksDir,
+            cidStr,
+            req.signal ?? signal,
+          );
+          if (!data) throw new Error(`Missing block ${cidStr}`);
+          return data;
+        },
+        ...(signal ? { signal } : {}),
+      });
+      const rawEntry: unknown = JSON.parse(
+        new TextDecoder("utf-8", { fatal: true }).decode(
+          await bytes(
+            await rootBundle.readFile(rootBundle.manifest.entry),
+            1024 * 1024,
+          ),
+        ),
+      );
+      const paths = resolveSwarmRootPaths(parseSwarmRootState(rawEntry));
+      if (paths.appPath) appPath = paths.appPath;
+    } catch {
+      signal?.throwIfAborted();
+    }
+
+    const segments = [...appPath.split("/").filter(Boolean), "console"];
+    let currentCid = canonicalHead.toString();
+    let currentBytes: Uint8Array | undefined = headBytes;
+    for (let i = 0; i < segments.length; i++) {
+      signal?.throwIfAborted();
+      if (!currentBytes) return { installedCid: null };
+      if (CID.parse(currentCid).code !== dagPb.code) {
+        return { installedCid: null };
+      }
+      const node = dagPb.decode(currentBytes);
+      const link = node.Links.find((item) => item.Name === segments[i]);
+      if (!link) return { installedCid: null };
+      currentCid = link.Hash.toV1().toString();
+      if (i < segments.length - 1) {
+        currentBytes = await readLocalBlockBytes(blocksDir, currentCid, signal);
+      }
+    }
+    return { installedCid: currentCid };
+  } catch (cause) {
+    signal?.throwIfAborted();
+    void cause;
+    return { installedCid: null };
+  }
+}
+
 interface LocalSwarmDagInspection {
   rootMissing: boolean;
   rootMetadataBroken: boolean;
@@ -515,7 +592,7 @@ async function repairLocalSwarm(
   const storeConfig = await storeConfiguration(gateway, env);
   const blocksDir = join(storeConfig.dataDir, "blocks");
   const scopedOwner = localSwarmHoldOwner(stateDir);
-  const state = new State(stateDir, [], env);
+  const state = new State(stateDir, env);
   const store = new IpfsStore(storeConfig);
   try {
     const record = state.localSwarmHead();
@@ -840,42 +917,80 @@ async function inspect(
       const consoleCid = items.find(
         (item) => item.key === "console.cid",
       )?.value;
+      const gateway =
+        items.find((item) => item.key === "store.gateway")?.value ?? null;
+      const storeConfig = await storeConfiguration(gateway, env);
+      const blocksDir = join(storeConfig.dataDir, "blocks");
+      const { installedCid } = localSwarm
+        ? await inspectLocalSwarmConsoleApp(
+            blocksDir,
+            localSwarm.headCid,
+            options.signal,
+          )
+        : { installedCid: null };
+
       if (typeof consoleCid !== "string" || !consoleCid) {
         checks.push(
-          check(
-            "system-console",
-            "warning",
-            "System Console is not configured (optional; installed separately from @ipab/cli).",
-            false,
-            "Download app.console.car from https://github.com/silvermoon-work/ipab-apps/releases, import or publish it (e.g. ipab bundle import ./app.console.car), then run ipab config set console.cid <CID>.",
-          ),
-        );
-      } else {
-        const gateway =
-          items.find((item) => item.key === "store.gateway")?.value ?? null;
-        const storeConfig = await storeConfiguration(gateway, env);
-        const blockPath = join(
-          storeConfig.dataDir,
-          "blocks",
-          CID.parse(consoleCid).toV1().toString(),
-        );
-        const hasBlock =
-          (await present(blockPath)) && (await lstat(blockPath)).isFile();
-        checks.push(
-          hasBlock
+          installedCid
             ? check(
                 "system-console",
-                "ok",
-                `System Console (${consoleCid}) is configured and present in the local store.`,
+                "warning",
+                `System Console app (${installedCid}) is installed at ipab/apps/console in the local Swarm, but console.cid is not configured to grant host control-plane privileges.`,
+                false,
+                `Run \`ipab config set console.cid ${installedCid}\` to authorize host privileges for the installed System Console, then launch it with \`ipab exec console\`.`,
               )
             : check(
                 "system-console",
                 "warning",
-                `System Console (${consoleCid}) is configured, but its root block is missing from the local store.`,
+                "System Console is not configured (optional; installed separately from @ipab/cli).",
                 false,
-                "Re-import app.console.car from https://github.com/silvermoon-work/ipab-apps/releases (e.g. ipab bundle import ./app.console.car) or update console.cid with ipab config set console.cid <CID>.",
+                "Download app.console.car from https://github.com/silvermoon-work/ipab-apps/releases, install it with `ipab app set console ./app.console.car --swarm local`, then authorize host privileges with `ipab config set console.cid <CID>`.",
               ),
         );
+      } else {
+        const canonicalConsoleCid = CID.parse(consoleCid).toV1().toString();
+        const blockPath = join(blocksDir, canonicalConsoleCid);
+        const hasBlock =
+          (await present(blockPath)) && (await lstat(blockPath)).isFile();
+        if (!hasBlock) {
+          checks.push(
+            check(
+              "system-console",
+              "warning",
+              `System Console (${canonicalConsoleCid}) is configured via console.cid, but its root block is missing from the local store.`,
+              false,
+              "Re-install app.console.car from https://github.com/silvermoon-work/ipab-apps/releases with `ipab app set console ./app.console.car --swarm local --replace`, or update `console.cid` via `ipab config set console.cid <CID>`.",
+            ),
+          );
+        } else if (installedCid === canonicalConsoleCid) {
+          checks.push(
+            check(
+              "system-console",
+              "ok",
+              `System Console (${canonicalConsoleCid}) is installed at ipab/apps/console in the local Swarm, authorized via console.cid, and present in the local store.`,
+            ),
+          );
+        } else if (installedCid === null) {
+          checks.push(
+            check(
+              "system-console",
+              "ok",
+              `System Console (${canonicalConsoleCid}) is configured via console.cid and present in the local store; no short name is registered at ipab/apps/console in the local Swarm.`,
+              false,
+              `To launch by short name (\`ipab exec console\`), register it with \`ipab app set console ${canonicalConsoleCid} --swarm local\`.`,
+            ),
+          );
+        } else {
+          checks.push(
+            check(
+              "system-console",
+              "warning",
+              `Host privilege anchor console.cid (${canonicalConsoleCid}) differs from local Swarm ipab/apps/console (${installedCid}); running \`ipab exec console\` will launch without System Console privileges.`,
+              false,
+              `Align both references: either authorize the installed version with \`ipab config set console.cid ${installedCid}\` or update the alias with \`ipab app set console ${canonicalConsoleCid} --swarm local --replace\`.`,
+            ),
+          );
+        }
       }
     } catch (cause) {
       options.signal?.throwIfAborted();
@@ -885,7 +1000,7 @@ async function inspect(
           "warning",
           `Could not verify System Console configuration: ${message(cause)}`,
           false,
-          "Inspect console.cid and local store settings, or re-import app.console.car from https://github.com/silvermoon-work/ipab-apps/releases.",
+          "Inspect console.cid and local store settings, or re-install app.console.car with `ipab app set console ./app.console.car --swarm local`.",
         ),
       );
     }

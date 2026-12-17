@@ -40,13 +40,17 @@ import { CID } from "multiformats/cid";
 import { sha256 } from "multiformats/hashes/sha2";
 import { resolveLocalPathIfPresent } from "./cli-daemon.js";
 import {
+  classifyAppReference,
+  invalidAppReferenceError,
+  rejectBuiltinAppReference,
+} from "./app-reference.js";
+import {
   requestFrame,
   type OpenPendingDraftDescriptor,
   type Reply,
 } from "./context.js";
 import type { PreparedOpenTargetInfo, PreparedRun } from "./daemon-client.js";
 import {
-  BUILTIN_CONSOLE_URI,
   createEmbedKernelChannelHandler,
   EmbedSessionError,
   EmbedSessionManager,
@@ -74,7 +78,6 @@ import {
   IPAB_STATIC_CHANNEL_NAME,
   SessionStaticContentRegistry,
 } from "./daemon-static-content.js";
-import { isBuiltinReference, parseBuiltinUri } from "./builtin-uri.js";
 import { HostError } from "./host-error.js";
 import { ExecutionLogs } from "./logs.js";
 import {
@@ -508,7 +511,9 @@ export interface SessionFetchViewResult {
 export interface SessionOpenParams {
   readonly target: string;
   readonly swarm?: string;
+  readonly swarmExplicit?: boolean;
   readonly app?: string;
+  readonly appLocalFallbackPath?: string;
   readonly refresh?: boolean;
   readonly openBrowser?: boolean;
   readonly newSession?: boolean;
@@ -518,7 +523,9 @@ export interface SessionOpenParams {
 
 export interface SessionExecParams {
   readonly app: string;
+  readonly appLocalFallbackPath?: string;
   readonly swarm?: string;
+  readonly swarmExplicit?: boolean;
   readonly argv?: readonly string[];
   readonly refresh?: boolean;
   readonly openBrowser?: boolean;
@@ -678,7 +685,9 @@ export interface VerifiedViewGrant {
 export interface SessionRunHost {
   resolveExecAppReference?(params: {
     readonly app: string;
+    readonly appLocalFallbackPath?: string;
     readonly swarm?: string;
+    readonly swarmExplicit?: boolean;
     readonly refresh?: boolean;
   }): Promise<string>;
   readExecAppSessionPolicy?(appCid: string): Promise<boolean>;
@@ -703,7 +712,9 @@ export interface SessionRunHost {
   resolveOpenTarget?(params: {
     readonly target: string;
     readonly swarm?: string;
+    readonly swarmExplicit?: boolean;
     readonly appCid?: string;
+    readonly appLocalFallbackPath?: string;
     readonly refresh?: boolean;
     readonly raw?: boolean;
     readonly signal?: AbortSignal;
@@ -712,7 +723,9 @@ export interface SessionRunHost {
     readonly origin: "open" | "exec";
     readonly target?: string;
     readonly swarm?: string;
+    readonly swarmExplicit?: boolean;
     readonly appCid?: string;
+    readonly appLocalFallbackPath?: string;
     readonly argv?: readonly string[];
     readonly refresh?: boolean;
     readonly raw?: boolean;
@@ -808,7 +821,7 @@ export interface SessionRegistryOptions {
   readonly maxPersistedSessionsBytes?: number;
   readonly embedLimits?: Partial<EmbedLimitsConfig>;
   readonly getMaxEmbedsPerParent?: () => number;
-  readonly getBuiltinConsoleCid?: () => string | null;
+  readonly getConfiguredConsoleCid?: () => string | null;
   readonly isRunEmbedCapable?: (runId: string, appCid: string) => boolean;
   readonly resolveScopedTarget?: (
     runId: string,
@@ -2316,7 +2329,7 @@ export class SessionRegistry implements EmbedRegistryHost {
   private readonly maxPersistedSessionsBytes: number;
   private readonly getMaxEmbedsPerParentFn: (() => number) | undefined;
   private readonly hasExplicitMaxEmbedsPerParent: boolean;
-  private readonly getBuiltinConsoleCidFn: (() => string | null) | undefined;
+  private readonly getConfiguredConsoleCidFn: (() => string | null) | undefined;
   private readonly isRunEmbedCapableFn: SessionRegistryOptions["isRunEmbedCapable"];
   private readonly resolveScopedTarget: SessionRegistryOptions["resolveScopedTarget"];
   readonly retainEmbedSave?: NonNullable<EmbedRegistryHost["retainEmbedSave"]>;
@@ -2400,7 +2413,7 @@ export class SessionRegistry implements EmbedRegistryHost {
     this.getMaxEmbedsPerParentFn = options.getMaxEmbedsPerParent;
     this.hasExplicitMaxEmbedsPerParent =
       options.embedLimits?.maxEmbedsPerParent !== undefined;
-    this.getBuiltinConsoleCidFn = options.getBuiltinConsoleCid;
+    this.getConfiguredConsoleCidFn = options.getConfiguredConsoleCid;
     this.isRunEmbedCapableFn = options.isRunEmbedCapable;
     this.resolveScopedTarget = options.resolveScopedTarget;
     if (options.retainEmbedSave) this.retainEmbedSave = options.retainEmbedSave;
@@ -4341,17 +4354,31 @@ export class SessionRegistry implements EmbedRegistryHost {
     readonly cid: string;
     readonly singleton: boolean;
   } | null> {
-    const app = params.app.trim();
-    const direct = canonicalizeCid(app);
-    const ipfs = /^ipfs:\/\//i.test(app)
-      ? canonicalizeCid(app.slice("ipfs://".length))
-      : null;
-    let resolved = direct ?? ipfs;
+    const classified = classifyAppReference(params.app);
+    if (classified.kind === "builtin") {
+      rejectBuiltinAppReference(classified.raw);
+    }
+    if (classified.kind === "invalid") {
+      throw invalidAppReferenceError(classified.raw);
+    }
+    if (classified.kind === "explicit-local-path") {
+      return null;
+    }
+    let resolved: string | null =
+      classified.kind === "cid" || classified.kind === "ipfs-cid"
+        ? classified.cid
+        : null;
     if (!resolved && this.runHost?.resolveExecAppReference) {
       resolved = canonicalizeCid(
         await this.runHost.resolveExecAppReference({
-          app,
+          app: classified.raw,
+          ...(params.appLocalFallbackPath !== undefined
+            ? { appLocalFallbackPath: params.appLocalFallbackPath }
+            : {}),
           ...(params.swarm !== undefined ? { swarm: params.swarm } : {}),
+          ...(params.swarmExplicit !== undefined
+            ? { swarmExplicit: params.swarmExplicit }
+            : {}),
           ...(params.refresh !== undefined ? { refresh: params.refresh } : {}),
         }),
       );
@@ -4747,17 +4774,20 @@ export class SessionRegistry implements EmbedRegistryHost {
     }
 
     const resolvedTarget = await this.resolveTarget(params.target);
-    const resolvedApp =
-      params.app !== undefined
-        ? await this.resolveTarget(params.app)
-        : undefined;
+    const rawApp = params.app;
 
     let preResolved: ResolvedOpenTarget | undefined;
     if (this.runHost.resolveOpenTarget) {
       preResolved = await this.runHost.resolveOpenTarget({
         target: resolvedTarget,
         ...(params.swarm !== undefined ? { swarm: params.swarm } : {}),
-        ...(resolvedApp !== undefined ? { appCid: resolvedApp } : {}),
+        ...(params.swarmExplicit !== undefined
+          ? { swarmExplicit: params.swarmExplicit }
+          : {}),
+        ...(rawApp !== undefined ? { appCid: rawApp } : {}),
+        ...(params.appLocalFallbackPath !== undefined
+          ? { appLocalFallbackPath: params.appLocalFallbackPath }
+          : {}),
         ...(params.refresh !== undefined ? { refresh: params.refresh } : {}),
         ...(params.raw !== undefined ? { raw: params.raw } : {}),
       });
@@ -4813,7 +4843,13 @@ export class SessionRegistry implements EmbedRegistryHost {
           origin: "open",
           target: preResolved?.normalizedTarget ?? resolvedTarget,
           ...(params.swarm !== undefined ? { swarm: params.swarm } : {}),
-          ...(resolvedApp !== undefined ? { appCid: resolvedApp } : {}),
+          ...(params.swarmExplicit !== undefined
+            ? { swarmExplicit: params.swarmExplicit }
+            : {}),
+          ...(rawApp !== undefined ? { appCid: rawApp } : {}),
+          ...(params.appLocalFallbackPath !== undefined
+            ? { appLocalFallbackPath: params.appLocalFallbackPath }
+            : {}),
           ...(params.refresh !== undefined ? { refresh: params.refresh } : {}),
           ...(params.raw !== undefined ? { raw: params.raw } : {}),
           ...(params.log !== undefined ? { log: params.log } : {}),
@@ -4925,32 +4961,17 @@ export class SessionRegistry implements EmbedRegistryHost {
       let prepared: PreparedRun | undefined;
       let handedOff = false;
       try {
-        const normalizedApp = params.app.trim();
-        let resolvedApp: string;
-        if (singletonApp) {
-          resolvedApp = singletonApp.cid;
-        } else if (isBuiltinReference(normalizedApp)) {
-          const parsed = parseBuiltinUri(normalizedApp)!;
-          if (parsed.kind !== "app") {
-            throw new HostError(
-              `Expected a builtin App URI (builtin://<app>), got "${normalizedApp}".`,
-              2,
-              "INVALID_BUILTIN_URI",
-            );
-          }
-          resolvedApp = parsed.uri;
-        } else if (
-          /^ipfs:\/\//i.test(normalizedApp) &&
-          canonicalizeCid(normalizedApp.slice("ipfs://".length))
-        ) {
-          resolvedApp = canonicalizeCid(normalizedApp.slice("ipfs://".length))!;
-        } else {
-          resolvedApp = await this.resolveTarget(params.app);
-        }
+        const resolvedApp = singletonApp ? singletonApp.cid : params.app.trim();
         prepared = await this.runHost!.prepareRun({
           origin: "exec",
           appCid: resolvedApp,
+          ...(params.appLocalFallbackPath !== undefined
+            ? { appLocalFallbackPath: params.appLocalFallbackPath }
+            : {}),
           ...(params.swarm !== undefined ? { swarm: params.swarm } : {}),
+          ...(params.swarmExplicit !== undefined
+            ? { swarmExplicit: params.swarmExplicit }
+            : {}),
           ...(params.argv !== undefined ? { argv: params.argv } : {}),
           ...(params.refresh !== undefined ? { refresh: params.refresh } : {}),
           ...(params.log !== undefined ? { log: params.log } : {}),
@@ -7914,8 +7935,8 @@ export class SessionRegistry implements EmbedRegistryHost {
     return this.embedManager.limits.maxEmbedsPerParent;
   }
 
-  getBuiltinConsoleCid(): string | null {
-    return this.getBuiltinConsoleCidFn?.() ?? null;
+  getConfiguredConsoleCid(): string | null {
+    return this.getConfiguredConsoleCidFn?.() ?? null;
   }
 
   getSessionEventSeq(sessionId: string): number {
@@ -7925,12 +7946,12 @@ export class SessionRegistry implements EmbedRegistryHost {
   isConsoleSession(sessionId: string): boolean {
     const session = this.lookupSession(sessionId);
     if (!session || !session.appCid) return false;
-    if (session.appCid === BUILTIN_CONSOLE_URI) return true;
-    const builtinCid = this.getBuiltinConsoleCid();
-    if (!builtinCid) return false;
+    const configuredCid = this.getConfiguredConsoleCid();
+    if (!configuredCid) return false;
     const normalizedApp = canonicalizeCid(session.appCid) ?? session.appCid;
-    const normalizedBuiltin = canonicalizeCid(builtinCid) ?? builtinCid;
-    return normalizedApp === normalizedBuiltin;
+    const normalizedConfigured =
+      canonicalizeCid(configuredCid) ?? configuredCid;
+    return normalizedApp === normalizedConfigured;
   }
 
   isSessionEmbedCapable(sessionId: string): boolean {
@@ -8040,12 +8061,7 @@ export class SessionRegistry implements EmbedRegistryHost {
     }
     const resolvedTarget = await this.resolveTarget(spec.target);
     signal?.throwIfAborted();
-    const resolvedApp =
-      spec.appCid !== null
-        ? isBuiltinReference(spec.appCid)
-          ? spec.appCid
-          : await this.resolveTarget(spec.appCid)
-        : undefined;
+    const resolvedApp = spec.appCid !== null ? spec.appCid : undefined;
     signal?.throwIfAborted();
 
     if (!this.runHost.resolveOpenTarget) {
@@ -8202,11 +8218,7 @@ export class SessionRegistry implements EmbedRegistryHost {
         sharedController.signal.throwIfAborted();
         const resolvedApp =
           preResolved?.appCid ??
-          (spec.appCid !== null
-            ? isBuiltinReference(spec.appCid)
-              ? spec.appCid
-              : await this.resolveTarget(spec.appCid)
-            : undefined);
+          (spec.appCid !== null ? spec.appCid : undefined);
         sharedController.signal.throwIfAborted();
         prepared = await this.runHost!.prepareRun({
           origin: "open",

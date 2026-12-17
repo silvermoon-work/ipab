@@ -5,6 +5,12 @@ import {
   parseFsReadTarget,
   tryExtractBareCidPath,
 } from "../src/swarm-fs-path.js";
+import {
+  CaseCollisionTracker,
+  hasWindowsReservedDeviceName,
+  isWindowsReservedDeviceName,
+  relativePath,
+} from "../src/space-path.js";
 
 describe("swarm-fs-path", { tags: ["unit"] }, () => {
   const sampleCid =
@@ -199,6 +205,79 @@ describe("swarm-fs-path", { tags: ["unit"] }, () => {
         path: "runs/abc/output",
         fromUri: false,
       });
+    });
+  });
+
+  describe("Windows reserved device names and case collisions (ARCH-056)", () => {
+    it("rejects Windows reserved device names across segments while allowing safe prefixes", () => {
+      for (const reserved of [
+        "CON",
+        "con.txt",
+        "PRN",
+        "AUX.json",
+        "NUL",
+        "nul.tar.gz",
+        "COM0",
+        "com1.log",
+        "COM9",
+        "LPT0",
+        "lpt1.md",
+        "LPT9",
+      ]) {
+        expect(isWindowsReservedDeviceName(reserved)).toBe(true);
+        expect(hasWindowsReservedDeviceName(`nested/${reserved}`)).toBe(true);
+        expect(() => relativePath(`nested/${reserved}`)).toThrow(
+          /reserved device/i,
+        );
+      }
+
+      for (const safe of [
+        "console.txt",
+        "auxiliary.md",
+        "null.json",
+        "com10.txt",
+        "lpt10.txt",
+        "my-con.txt",
+      ]) {
+        expect(isWindowsReservedDeviceName(safe)).toBe(false);
+        expect(relativePath(`nested/${safe}`)).toBe(`nested/${safe}`);
+      }
+    });
+
+    it("detects file/directory case collisions and file-vs-directory overlaps", () => {
+      const ok = new CaseCollisionTracker("export path");
+      ok.add("src/a.ts", "file");
+      ok.add("src/b.ts", "file");
+
+      const dupFile = new CaseCollisionTracker("export path");
+      dupFile.add("README.md", "file");
+      expect(() => {
+        dupFile.add("readme.md", "file");
+      }).toThrow(/Case-colliding/i);
+
+      const dupDir = new CaseCollisionTracker("export path");
+      dupDir.add("Dir", "directory");
+      expect(() => {
+        dupDir.add("dir", "directory");
+      }).toThrow(/Case-colliding/i);
+
+      const dupAncestor = new CaseCollisionTracker("export path");
+      dupAncestor.add("Src/a.ts", "file");
+      expect(() => {
+        dupAncestor.add("src/b.ts", "file");
+      }).toThrow(/Case-colliding/i);
+
+      const fileThenDir = new CaseCollisionTracker("export path");
+      fileThenDir.add("docs", "file");
+      expect(() => {
+        fileThenDir.add("DOCS/guide.md", "file");
+      }).toThrow(/overlapping/i);
+
+      const dirThenFile = new CaseCollisionTracker("export path");
+      dirThenFile.add("docs/guide.md", "file");
+      expect(() => {
+        dirThenFile.add("DOCS", "file");
+      }).toThrow(/overlapping/i);
     });
   });
 });

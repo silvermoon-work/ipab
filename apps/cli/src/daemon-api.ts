@@ -1170,7 +1170,34 @@ export class DaemonService {
         this.previewThumbnailRegistry.revokeScope(sessionId);
         if (runId) {
           this.previewThumbnailRegistry.revokeScope(runId);
+          this.runDraftTargets.delete(runId);
         }
+      },
+      getPendingDraft: (session) => {
+        const drafts = this.state.listOpenDrafts();
+        const matched = drafts.find((draft) => {
+          if (
+            session.appCid &&
+            draft.appCid &&
+            draft.appCid !== session.appCid
+          ) {
+            return false;
+          }
+          if (session.target && draft.targetUri === session.target) {
+            return true;
+          }
+          if (session.bundleCid && draft.baseCid === session.bundleCid) {
+            return true;
+          }
+          return false;
+        });
+        if (!matched) return null;
+        return {
+          baseCid: matched.baseCid,
+          draftCid: matched.draftCid,
+          remoteCid: matched.baseCid,
+          updatedAt: matched.updatedAt,
+        };
       },
     });
     this.systemConsole = new SystemConsoleHost({
@@ -1321,8 +1348,45 @@ export class DaemonService {
       options.ensureDaemon,
       options.onSwarmChange,
     );
+    await service.pruneStaleOpenDrafts().catch(() => {});
     await service.sessionRegistry.init();
     return service;
+  }
+
+  async pruneStaleOpenDrafts(
+    maxAgeMs = 7 * 24 * 60 * 60 * 1000,
+    nowMs = Date.now(),
+  ): Promise<number> {
+    if (!Number.isFinite(maxAgeMs) || maxAgeMs < 0) return 0;
+    const noopDiagnostic = (text: string) => {
+      this.diagnostic?.(text);
+    };
+    let removed = 0;
+    for (const draft of this.state.listOpenDrafts()) {
+      const updatedMs = Date.parse(draft.updatedAt);
+      if (Number.isFinite(updatedMs) && nowMs - updatedMs < maxAgeMs) {
+        continue;
+      }
+      this.state.deleteOpenDraft(draft.targetKey);
+      try {
+        await this.handleSwarmFsRm(
+          {
+            kind: "fs",
+            swarm: LOCAL_SWARM_ALIAS,
+            path: draft.draftPath,
+          },
+          noopDiagnostic,
+        );
+      } catch (cause) {
+        if (!(cause instanceof HostError && cause.code === "PATH_NOT_FOUND")) {
+          this.diagnostic?.(
+            `[draft] Failed to remove stale draft ${draft.draftPath}: ${message(cause)}`,
+          );
+        }
+      }
+      removed += 1;
+    }
+    return removed;
   }
 
   async getStore(): Promise<IpfsStore> {
@@ -8681,6 +8745,7 @@ export class DaemonService {
           diagnostic,
           reqSignal,
         );
+        const updatedAt = new Date().toISOString();
         this.state.upsertOpenDraft({
           targetKey: draftTarget.targetKey,
           draftPath: draftTarget.draftPath,
@@ -8689,7 +8754,18 @@ export class DaemonService {
           baseCid: canonicalBaseCid,
           draftCid: canonicalDraftCid,
           revision: params.revision,
-          updatedAt: new Date().toISOString(),
+          updatedAt,
+        });
+        const remoteCid =
+          liveOpenTarget?.baseCid ??
+          (resolvedTargetCid
+            ? CID.parse(resolvedTargetCid).toV1().toString()
+            : canonicalBaseCid);
+        this.sessionRegistry.notifyPendingDraft(id, {
+          baseCid: canonicalBaseCid,
+          draftCid: canonicalDraftCid,
+          remoteCid,
+          updatedAt,
         });
         return {
           status: "saved",

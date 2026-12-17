@@ -814,6 +814,13 @@ export interface SessionRegistryOptions {
   readonly getDaemonPort?: () => number | null;
   readonly openBrowserUrl?: (url: string) => void;
   readonly getRunRecord?: (runId: string) => RunRecord | undefined;
+  readonly getPendingDraft?: (session: {
+    readonly target: string | null;
+    readonly bundleCid: string | null;
+    readonly appCid: string | null;
+  }) => OpenPendingDraftDescriptor | null;
+  readonly maxPersistedTerminalSessions?: number;
+  readonly maxPersistedSessionsBytes?: number;
   readonly embedLimits?: Partial<EmbedLimitsConfig>;
   readonly getBuiltinConsoleCid?: () => string | null;
   readonly isRunEmbedCapable?: (runId: string, appCid: string) => boolean;
@@ -2413,6 +2420,9 @@ export class SessionRegistry implements EmbedRegistryHost {
   private readonly openBrowserUrlFn: ((url: string) => void) | undefined;
   private readonly getRunRecord:
     ((runId: string) => RunRecord | undefined) | undefined;
+  private readonly getPendingDraftFn: SessionRegistryOptions["getPendingDraft"];
+  private readonly maxPersistedTerminalSessions: number;
+  private readonly maxPersistedSessionsBytes: number;
   private readonly getBuiltinConsoleCidFn: (() => string | null) | undefined;
   private readonly isRunEmbedCapableFn: SessionRegistryOptions["isRunEmbedCapable"];
   private readonly resolveScopedTarget: SessionRegistryOptions["resolveScopedTarget"];
@@ -2443,6 +2453,17 @@ export class SessionRegistry implements EmbedRegistryHost {
   constructor(options: SessionRegistryOptions) {
     this.stateDir = options.stateDir;
     this.getRunRecord = options.getRunRecord;
+    this.getPendingDraftFn = options.getPendingDraft;
+    const rawMaxTerminal = options.maxPersistedTerminalSessions ?? 200;
+    this.maxPersistedTerminalSessions =
+      Number.isFinite(rawMaxTerminal) && rawMaxTerminal >= 0
+        ? Math.floor(rawMaxTerminal)
+        : 200;
+    const rawMaxBytes = options.maxPersistedSessionsBytes ?? 1_536 * 1024;
+    this.maxPersistedSessionsBytes =
+      Number.isFinite(rawMaxBytes) && rawMaxBytes >= 1024
+        ? Math.floor(rawMaxBytes)
+        : 1_536 * 1024;
     this.maxSessions = parseMaxSessions(
       options.maxSessions,
       options.env ?? process.env,
@@ -2622,6 +2643,19 @@ export class SessionRegistry implements EmbedRegistryHost {
       const sourceUpdatedAt =
         typeof item.updatedAt === "string" ? item.updatedAt : now;
 
+      const targetValue = typeof item.target === "string" ? item.target : null;
+      const bundleCidValue =
+        typeof item.bundleCid === "string" ? item.bundleCid : null;
+      const appCidValue = typeof item.appCid === "string" ? item.appCid : null;
+      const restoredPendingDraft =
+        mode === "open"
+          ? (this.getPendingDraftFn?.({
+              target: targetValue,
+              bundleCid: bundleCidValue,
+              appCid: appCidValue,
+            }) ?? null)
+          : null;
+
       const session: InternalSession = {
         sessionId: canonicalId,
         uiToken: randomBytes(32).toString("hex"),
@@ -2640,10 +2674,10 @@ export class SessionRegistry implements EmbedRegistryHost {
           : run?.outputCid
             ? { outputCid: run.outputCid }
             : {}),
-        target: typeof item.target === "string" ? item.target : null,
+        target: targetValue,
         swarm: null,
-        bundleCid: typeof item.bundleCid === "string" ? item.bundleCid : null,
-        appCid: typeof item.appCid === "string" ? item.appCid : null,
+        bundleCid: bundleCidValue,
+        appCid: appCidValue,
         assetsBundleCids: [],
         primaryAssetsBundleCid: null,
         resolvedAssetBundles: new Map(),
@@ -2674,10 +2708,9 @@ export class SessionRegistry implements EmbedRegistryHost {
         ephemeralLifecycle: { kind: "managed" },
         lastActivityAt: Date.now(),
         detachedAt: null,
-        confirmedCid:
-          typeof item.bundleCid === "string" ? item.bundleCid : null,
+        confirmedCid: bundleCidValue,
         dirty: false,
-        pendingDraft: null,
+        pendingDraft: restoredPendingDraft,
         cliCapabilities: new Set<string>(),
         cliAckWaiters: [],
         cliCloseWaiters: [],
@@ -2720,40 +2753,83 @@ export class SessionRegistry implements EmbedRegistryHost {
   private buildPersistedPayload(
     sessions: Iterable<InternalSession>,
   ): PersistedSessionsFile {
-    const records: PersistedSessionRecord[] = [];
+    const active: InternalSession[] = [];
+    const terminal: InternalSession[] = [];
     for (const s of sessions) {
-      records.push({
-        sessionId: s.sessionId,
-        mode: s.mode,
-        origin: s.origin,
-        status: s.status,
-        target: s.target,
-        bundleCid: s.bundleCid,
-        appCid: s.appCid,
-        runId: s.runId,
-        readOnly: s.readOnly,
-        webUrl: s.webUrl,
-        mcpUrl: s.mcpUrl,
-        viewUri: s.viewUri,
-        pid: s.pid,
-        revision: s.revision,
-        checkpoints: [...s.checkpoints],
-        openedAt: s.openedAt,
-        updatedAt: s.updatedAt,
-        ...(s.error !== undefined ? { error: s.error } : {}),
-        ...(s.reason ? { reason: s.reason } : {}),
-        ...(s.endedAt !== undefined ? { endedAt: s.endedAt } : {}),
-        ...(s.saved !== undefined ? { saved: s.saved } : {}),
-        ...(s.outputCid !== undefined ? { outputCid: s.outputCid } : {}),
-      });
+      if (isSessionTerminal(s.status)) {
+        terminal.push(s);
+      } else {
+        active.push(s);
+      }
     }
-    return {
+    const sortKey = (s: InternalSession): string => s.endedAt ?? s.updatedAt;
+    terminal.sort((a, b) => sortKey(b).localeCompare(sortKey(a)));
+    const keptTerminal = terminal.slice(0, this.maxPersistedTerminalSessions);
+
+    const toRecord = (s: InternalSession): PersistedSessionRecord => ({
+      sessionId: s.sessionId,
+      mode: s.mode,
+      origin: s.origin,
+      status: s.status,
+      target: s.target,
+      bundleCid: s.bundleCid,
+      appCid: s.appCid,
+      runId: s.runId,
+      readOnly: s.readOnly,
+      webUrl: s.webUrl,
+      mcpUrl: s.mcpUrl,
+      viewUri: s.viewUri,
+      pid: s.pid,
+      revision: s.revision,
+      checkpoints: s.checkpoints.slice(-50),
+      openedAt: s.openedAt,
+      updatedAt: s.updatedAt,
+      ...(s.error !== undefined ? { error: s.error } : {}),
+      ...(s.reason ? { reason: s.reason } : {}),
+      ...(s.endedAt !== undefined ? { endedAt: s.endedAt } : {}),
+      ...(s.saved !== undefined ? { saved: s.saved } : {}),
+      ...(s.outputCid !== undefined ? { outputCid: s.outputCid } : {}),
+    });
+
+    const activeRecords = active.map(toRecord);
+    const terminalRecords = keptTerminal.map(toRecord);
+
+    // Guarantee serialized sessions.json stays strictly below readPrivate's 2 MiB limit.
+    let payload: PersistedSessionsFile = {
       v: 1,
-      sessions: records,
+      sessions: [...activeRecords, ...terminalRecords],
     };
+    while (
+      terminalRecords.length > 0 &&
+      Buffer.byteLength(JSON.stringify(payload), "utf8") >
+        this.maxPersistedSessionsBytes
+    ) {
+      terminalRecords.pop();
+      payload = {
+        v: 1,
+        sessions: [...activeRecords, ...terminalRecords],
+      };
+    }
+    return payload;
+  }
+
+  private pruneExcessTerminalSessions(): void {
+    const terminal: InternalSession[] = [];
+    for (const s of this.sessions.values()) {
+      if (isSessionTerminal(s.status)) {
+        terminal.push(s);
+      }
+    }
+    if (terminal.length <= this.maxPersistedTerminalSessions) return;
+    const sortKey = (s: InternalSession): string => s.endedAt ?? s.updatedAt;
+    terminal.sort((a, b) => sortKey(b).localeCompare(sortKey(a)));
+    for (const stale of terminal.slice(this.maxPersistedTerminalSessions)) {
+      this.sessions.delete(stale.sessionId);
+    }
   }
 
   private persist(): Promise<void> {
+    this.pruneExcessTerminalSessions();
     const payload = this.buildPersistedPayload(this.sessions.values());
     this.persistChain = this.persistChain
       .then(() =>
@@ -5233,21 +5309,33 @@ export class SessionRegistry implements EmbedRegistryHost {
   }> {
     const session = this.requireSession(sessionId);
     session.updatedAt = new Date().toISOString();
-    if (params.revision !== undefined) session.revision = params.revision;
-    if (params.webUrl !== undefined) session.webUrl = params.webUrl;
-    if (params.mcpUrl !== undefined) session.mcpUrl = params.mcpUrl;
+    let durableChanged = false;
+    if (params.revision !== undefined && params.revision !== session.revision) {
+      session.revision = params.revision;
+      durableChanged = true;
+    }
+    if (params.webUrl !== undefined && params.webUrl !== session.webUrl) {
+      session.webUrl = params.webUrl;
+      durableChanged = true;
+    }
+    if (params.mcpUrl !== undefined && params.mcpUrl !== session.mcpUrl) {
+      session.mcpUrl = params.mcpUrl;
+      durableChanged = true;
+    }
     if (params.checkpoint) {
       session.checkpoints.push({
         bundleCid: params.checkpoint.bundleCid,
         revision: params.checkpoint.revision,
         createdAt: session.updatedAt,
       });
+      durableChanged = true;
     }
     if (
       params.shutdownAck &&
       session.pendingCloseRequest?.requestId === params.shutdownAck.requestId
     ) {
       session.cliShutdownAck = params.shutdownAck;
+      durableChanged = true;
       if (
         params.shutdownAck.decision === "rejected" ||
         (params.shutdownAck.decision === "unhandled" &&
@@ -5261,8 +5349,11 @@ export class SessionRegistry implements EmbedRegistryHost {
     const cancelRequestId = session.pendingCancelRequestId ?? null;
     if (session.pendingCancelRequestId !== undefined) {
       session.pendingCancelRequestId = undefined;
+      durableChanged = true;
     }
-    await this.persist();
+    if (durableChanged) {
+      await this.persist();
+    }
     return {
       ok: true,
       status: session.status,
@@ -6352,6 +6443,7 @@ export class SessionRegistry implements EmbedRegistryHost {
     }
 
     const alreadyInPhase2Closing = session.status === "closing";
+    const capturedClosingNegotiationMeta = session.closingNegotiationMeta;
     const requestId = randomUUID();
     const requestedAt = new Date().toISOString();
     const controller = new AbortController();
@@ -6472,12 +6564,13 @@ export class SessionRegistry implements EmbedRegistryHost {
           const getSettledExit = (): ManagedDaemonAppExit | undefined =>
             session.settledExit;
           const app = session.managedApp;
-          const existingPhase2Meta = session.closingNegotiationMeta ?? {
-            decision: "accepted" as const,
-            appReason: null,
-            appCode: null,
-            usedLegacyFallback: false,
-          };
+          const existingPhase2Meta = capturedClosingNegotiationMeta ??
+            session.closingNegotiationMeta ?? {
+              decision: "accepted" as const,
+              appReason: null,
+              appCode: null,
+              usedLegacyFallback: false,
+            };
           const alreadySettled = getSettledExit();
           if (alreadySettled) {
             return finalizeDaemonExit(
@@ -6926,12 +7019,13 @@ export class SessionRegistry implements EmbedRegistryHost {
         };
 
         if (alreadyInPhase2Closing) {
-          cliPhase2Meta = session.closingNegotiationMeta ?? {
-            decision: "accepted",
-            appReason: null,
-            appCode: null,
-            usedLegacyFallback: false,
-          };
+          cliPhase2Meta = capturedClosingNegotiationMeta ??
+            session.closingNegotiationMeta ?? {
+              decision: "accepted",
+              appReason: null,
+              appCode: null,
+              usedLegacyFallback: false,
+            };
         } else {
           session.cliShutdownAck = undefined;
           session.cliUnregisterOutcome = undefined;

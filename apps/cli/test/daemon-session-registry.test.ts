@@ -1,6 +1,6 @@
 import { EventEmitter } from "node:events";
 import { randomUUID } from "node:crypto";
-import { mkdir, rm, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import type { ChildProcess } from "node:child_process";
 import type { KernelChannelEndpoint } from "@ipab/app-protocol/protocol";
@@ -17,6 +17,7 @@ import {
   type SessionRunHost,
 } from "../src/daemon-session-registry.js";
 import { createConsoleGrant } from "../src/system-console.js";
+import { privateDirectory } from "../src/swarm-files.js";
 import {
   FAKE_APP_CID,
   FAKE_BUNDLE_CID,
@@ -2778,6 +2779,85 @@ describe(
       const cliThird = await cliThirdP;
       expect(cliThird.status).toBe("finished");
       expect(cliThird.negotiation.outcome).toBe("exited_gracefully");
+    });
+
+    it("bounds persisted terminal sessions, skips no-op heartbeat disk writes, and restores pendingDraft on init", async () => {
+      const stateDir = await makeTempDir("arch-031-persist");
+      const daemonDir = await privateDirectory(stateDir, "swarm-daemon");
+
+      const reg = new SessionRegistry({
+        stateDir,
+        maxPersistedTerminalSessions: 3,
+        maxPersistedSessionsBytes: 4096,
+      });
+
+      // Register 5 CLI sessions and finish all 5; retention keeps at most 3 terminal sessions
+      for (let i = 0; i < 5; i++) {
+        const s = await reg.registerCliSession({
+          mode: "open",
+          target: `ipab://local/doc-${i}`,
+          bundleCid: FAKE_BUNDLE_CID,
+          pid: 60000 + i,
+        });
+        await reg.unregisterCliSession(s.sessionId, {
+          exitCode: 0,
+          signal: null,
+        });
+      }
+
+      // Register 1 active CLI session and verify no-op heartbeats do not rewrite sessions.json
+      const active = await reg.registerCliSession({
+        mode: "open",
+        target: "ipab://local/live-doc",
+        bundleCid: FAKE_BUNDLE_CID,
+        appCid: FAKE_APP_CID,
+        pid: 61000,
+      });
+      const sessionsFile = join(daemonDir, "sessions.json");
+      const beforeHb = await readFile(sessionsFile, "utf8");
+      const parsedBefore = JSON.parse(beforeHb) as {
+        sessions: Array<{ sessionId: string; status: string }>;
+      };
+      expect(parsedBefore.sessions).toHaveLength(4); // 1 active + 3 terminal
+
+      await reg.heartbeatCliSession(active.sessionId);
+      await reg.heartbeatCliSession(active.sessionId);
+      const afterNoopHb = await readFile(sessionsFile, "utf8");
+      expect(afterNoopHb).toBe(beforeHb);
+
+      // Heartbeat with revision change DOES persist
+      await reg.heartbeatCliSession(active.sessionId, { revision: 7 });
+      const afterChangedHb = JSON.parse(
+        await readFile(sessionsFile, "utf8"),
+      ) as {
+        sessions: Array<{ sessionId: string; revision: number | null }>;
+      };
+      expect(
+        afterChangedHb.sessions.find((s) => s.sessionId === active.sessionId)
+          ?.revision,
+      ).toBe(7);
+
+      // Restarting SessionRegistry restores pendingDraft via getPendingDraft callback
+      const restored = new SessionRegistry({
+        stateDir,
+        isProcessAlive: () => false,
+        getPendingDraft: (session) =>
+          session.target === "ipab://local/live-doc"
+            ? {
+                baseCid: FAKE_BUNDLE_CID,
+                draftCid: FAKE_BUNDLE_CID,
+                remoteCid: FAKE_BUNDLE_CID,
+                updatedAt: "2026-12-17T00:00:00.000Z",
+              }
+            : null,
+      });
+      await restored.init();
+      const restoredSnap = restored.snapshotSession(active.sessionId);
+      expect(restoredSnap?.pendingDraft).toEqual({
+        baseCid: FAKE_BUNDLE_CID,
+        draftCid: FAKE_BUNDLE_CID,
+        updatedAt: "2026-12-17T00:00:00.000Z",
+      });
     });
   },
 );

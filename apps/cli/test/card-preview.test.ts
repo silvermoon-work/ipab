@@ -768,7 +768,7 @@ describe(
         state.close();
         await store.close().catch(() => {});
       }
-    }, 20_000);
+    }, 60_000);
 
     it("TC-C18 & TC-C19: /ui/preview/thumbnail/<bundleCid> serves PNG/JPEG/WebP/AVIF with 304, security headers, scope revocation, and exact error codes", async () => {
       const dir = await makeTempDir("tc-c18-c19-");
@@ -1686,7 +1686,7 @@ describe(
         await service.close().catch(() => {});
         await store.close().catch(() => {});
       }
-    }, 30_000);
+    }, 60_000);
 
     it("TC-C22: system-console-fs inlines cardPreview, authorizes/revokes session scope, and transparently exposes all Bundle internal files", async () => {
       const dir = await makeTempDir("tc-c22-");

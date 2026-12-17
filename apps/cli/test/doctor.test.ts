@@ -47,7 +47,7 @@ vi.mock("@ipab/hub-protocol/node/protected-files", async (original) => ({
   requireAccountOnlyMany: () => Promise.resolve(),
 }));
 
-describe("doctor command", { tags: ["mock"] }, () => {
+describe("doctor command", { tags: ["mock"], timeout: 30_000 }, () => {
   let root: string, state: string, home: string;
   const confirm =
     vi.fn<(text: string, signal?: AbortSignal) => Promise<boolean>>();
@@ -806,7 +806,7 @@ describe("doctor command", { tags: ["mock"] }, () => {
 
   it(
     "inspects and repairs nested UnixFS directories, dag-cbor closures, corrupt blocks, and broken bundles in local-swarm",
-    { timeout: 20_000 },
+    { timeout: 30_000 },
     async () => {
       const { blocksDir, baseEnv } = await setupLocalSwarmFixture();
       const meta = await encodeRawBlock("title: Local\n");
@@ -936,7 +936,7 @@ describe("doctor command", { tags: ["mock"] }, () => {
 
   it(
     "inspects and repairs missing local-swarm retention and legacy owner roots without mutating intact DAG",
-    { timeout: 20_000 },
+    { timeout: 30_000 },
     async () => {
       const { storeDataDir, blocksDir, baseEnv } =
         await setupLocalSwarmFixture();

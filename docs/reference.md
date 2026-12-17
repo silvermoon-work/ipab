@@ -383,13 +383,9 @@ ipab template render .\templates\web-app\dist\bundle.car dashboard `
 模板 CAR 只包含模板数据和项目文件，不包含构建后的 Web App、框架依赖或自己的
 `dist/` 输出。使用本地框架时先构建框架，再在生成项目内显式安装依赖。
 
-无 `.bundle.yaml` 的显式本地目录仍支持独立 `ipab-template.json` v1 文件映射：
-`files: [{source, target, render?}]`，`render: true` 使用 `{{name}}` 替换，
-其他文件保留原始字节。它不解析 Bundle profile，不接受 `--param`，不执行脚本。
-输出须包含 package.json/ipab.json，路径／大小写碰撞、符号链接与既有字节预算仍检查。
-只要 `.bundle.yaml`
-存在，就严格使用拆分 Bundle 协议；旧／非法 manifest 或缺失类型文件
-不能降级到映射。
+所有本地目录、CAR 与远端模板均严格要求完整的 Template Bundle 结构
+（`.bundle.yaml`、`template.yaml`、`.bundle-type.yaml` 与 `project/`）；早期的
+`ipab-template.json` v1 文件映射格式已退役并不再支持。
 
 ### 项目 `ipab-prebuild` 策略
 

@@ -161,7 +161,7 @@ describe("app-templates guards", { tags: ["unit"] }, () => {
     return memoryTree(all);
   };
 
-  it("rejects unknown templates, invalid legacy app names, and --param on legacy templates", async () => {
+  it("rejects unknown templates and retired ipab-template.json directories without .bundle.yaml", async () => {
     await expect(
       appTemplate(join(work, "missing-template"), "demo", {}),
     ).rejects.toThrow('Unknown template "');
@@ -170,17 +170,15 @@ describe("app-templates guards", { tags: ["unit"] }, () => {
     await mkdir(legacyDir);
     await writeFile(
       join(legacyDir, "ipab-template.json"),
-      JSON.stringify({ version: 1, files: [] }),
+      JSON.stringify({
+        version: 1,
+        files: [
+          { source: "package.txt", target: "package.json", render: true },
+        ],
+      }),
     );
-    await expect(appTemplate(legacyDir, "BadName", {})).rejects.toThrow(
-      "unscoped lowercase npm package name",
-    );
-    await expect(appTemplate(legacyDir, "node_modules", {})).rejects.toThrow(
-      "unscoped lowercase npm package name",
-    );
-    await expect(
-      appTemplate(legacyDir, "good-name", { parameters: ["a=b"] }),
-    ).rejects.toThrow("--param requires a Template Bundle");
+    await writeFile(join(legacyDir, "package.txt"), '{"name":"{{name}}"}');
+    await expect(appTemplate(legacyDir, "good-name", {})).rejects.toThrow();
   });
 
   it("enforces depth, path count, and Liquid rendering step limits in renderTemplate", async () => {

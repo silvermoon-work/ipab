@@ -662,14 +662,6 @@ describe("App-first authoring", { tags: ["release-e2e"] }, () => {
   it("extends init with explicit data-only local templates and preserves binary files", async () => {
     const template = join(work.root, "template");
     await mkdir(join(template, "project", "assets"), { recursive: true });
-    const definition = {
-      version: 1,
-      files: [
-        { source: "package.txt", target: "package.json", render: true },
-        { source: "config.json", target: "ipab.json" },
-        { source: "image.bin", target: "assets/image.bin" },
-      ],
-    };
     await writeFile(
       join(template, ".bundle.yaml"),
       stringify({
@@ -731,7 +723,13 @@ describe("App-first authoring", { tags: ["release-e2e"] }, () => {
     await mkdir(legacy);
     await writeFile(
       join(legacy, "ipab-template.json"),
-      JSON.stringify(definition),
+      JSON.stringify({
+        version: 1,
+        files: [
+          { source: "package.txt", target: "package.json", render: true },
+          { source: "config.json", target: "ipab.json" },
+        ],
+      }),
     );
     await writeFile(
       join(legacy, "package.txt"),
@@ -741,37 +739,11 @@ describe("App-first authoring", { tags: ["release-e2e"] }, () => {
       join(legacy, "config.json"),
       '{"entry":"src/main.ts","resources":[]}',
     );
-    await writeFile(join(legacy, "image.bin"), new Uint8Array([0, 255, 128]));
-    const legacyProject = join(work.root, "legacy-project");
-    const mapped = await initApp("legacy", legacyProject, { template: legacy });
-    expect(mapped.templateCid).toBeNull();
-    const legacyCli = await cli(work.stateDir, [
-      "template",
-      "render",
-      legacy,
-      "legacy-cli",
-      "-o",
-      join(work.root, "legacy-cli"),
-      "--json",
-    ]);
-    expect(legacyCli.code, legacyCli.err).toBe(0);
-    expect(result(legacyCli.out)).toMatchObject({
-      kind: "project-init",
-      name: "legacy-cli",
-      templateCid: null,
-    });
-    expect(
-      JSON.parse(await readFile(join(legacyProject, "package.json"), "utf8")),
-    ).toMatchObject({ name: "legacy" });
-    expect(await readFile(join(legacyProject, "assets", "image.bin"))).toEqual(
-      Buffer.from([0, 255, 128]),
-    );
     await expect(
-      initApp("invalid", join(work.root, "invalid"), {
+      initApp("legacy", join(work.root, "legacy-project"), {
         template: legacy,
-        parameters: ["description=unused"],
       }),
-    ).rejects.toThrow("--param requires a Template Bundle");
+    ).rejects.toThrow();
     for (const manifest of [
       "name: Old profile\nentry: {path: template.yaml, contentType: application/yaml}\n",
       "title: Incomplete\nentry: template.yaml\ntype: .bundle-type.yaml\n",
@@ -781,39 +753,6 @@ describe("App-first authoring", { tags: ["release-e2e"] }, () => {
         initApp("invalid", join(work.root, "invalid"), { template: legacy }),
       ).rejects.toThrow();
     }
-    await unlink(join(legacy, ".bundle.yaml"));
-    for (const files of [
-      [{ source: "../outside", target: "package.json" }],
-      [{ source: "package.txt", target: "../outside" }],
-      [{ source: "package.txt", target: "node_modules/foo" }],
-      [
-        { source: "package.txt", target: "package.json" },
-        { source: "config.json", target: "PACKAGE.JSON" },
-      ],
-      [
-        { source: "package.txt", target: "package.json" },
-        { source: "config.json", target: "package.json/child" },
-      ],
-      [{ source: "package.txt", target: "package.json", unknown: true }],
-      [{ source: "package.txt", target: "package.json", render: "true" }],
-      [{ source: "package.txt", target: "package.json" }],
-    ]) {
-      await writeFile(
-        join(legacy, "ipab-template.json"),
-        JSON.stringify({ version: 1, files }),
-      );
-      await expect(
-        initApp("invalid", join(work.root, "invalid"), { template: legacy }),
-      ).rejects.toThrow();
-    }
-    await writeFile(
-      join(legacy, "ipab-template.json"),
-      JSON.stringify(definition),
-    );
-    await writeFile(join(legacy, "package.txt"), "{{unknown}}");
-    await expect(
-      initApp("invalid", join(work.root, "invalid"), { template: legacy }),
-    ).rejects.toThrow("Unknown template variable");
     await writeFile(
       join(template, "project", "package.json.liquid"),
       "{{unknown}}",

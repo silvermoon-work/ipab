@@ -1,5 +1,3 @@
-import { resolve } from "node:path";
-import { lstat } from "node:fs/promises";
 import { Liquid, type Template } from "liquidjs";
 import { parseBundleManifest } from "@ipab/bundle";
 import {
@@ -8,10 +6,8 @@ import {
   type ReadonlyFileTree,
   type TreeEntry,
 } from "@ipab/bundle-builder";
-import { filesystemTree } from "@ipab/bundle-builder/node";
-import { HostError, object } from "./errors.js";
+import { HostError } from "./errors.js";
 import type { AuthoringOptions } from "./authoring.js";
-import { relativePath } from "./space.js";
 import {
   templateDefinition,
   templateParameters,
@@ -19,103 +15,6 @@ import {
 import { templateSource } from "./template-source.js";
 import { addTemplateOutputPath, templateOutputPath } from "./template-paths.js";
 import { nodeError } from "./authoring.js";
-
-function appName(name: string) {
-  if (
-    !/^[a-z0-9][a-z0-9._-]*$/.test(name) ||
-    name.length > 214 ||
-    ["node_modules", "favicon.ico"].includes(name)
-  )
-    throw new HostError(
-      "App NAME must be an unscoped lowercase npm package name.",
-    );
-}
-
-async function legacyTemplate(
-  selector: string,
-  name: string,
-  options: AuthoringOptions,
-): Promise<Map<string, string | Uint8Array>> {
-  const directory = resolve(selector);
-  const tree = await filesystemTree(directory);
-  const definition = object(
-    JSON.parse(
-      new TextDecoder("utf-8", { fatal: true }).decode(
-        await readBytes(tree, "ipab-template.json", 64 * 1024, options),
-      ),
-    ) as unknown,
-    "App template",
-  );
-  if (
-    definition.version !== 1 ||
-    !Array.isArray(definition.files) ||
-    !definition.files.length ||
-    definition.files.length > 256 ||
-    Object.keys(definition).some((key) => !["version", "files"].includes(key))
-  )
-    throw new HostError(
-      "Template requires version 1 and 1..256 explicit files.",
-    );
-  const variables: Record<string, string> = { name };
-  const files = new Map<string, string | Uint8Array>();
-  let total = 0;
-  for (const value of definition.files) {
-    const item = object(value, "Template file");
-    if (
-      typeof item.source !== "string" ||
-      typeof item.target !== "string" ||
-      (item.render !== undefined && typeof item.render !== "boolean") ||
-      Object.keys(item).some(
-        (key) => !["source", "target", "render"].includes(key),
-      )
-    )
-      throw new HostError(
-        "Template file requires source, target and optional render.",
-      );
-    const source = relativePath(item.source);
-    const target = relativePath(item.target);
-    const forbidden = (path: string) =>
-      path
-        .split("/")
-        .some((part) => ["node_modules", ".git", "dist"].includes(part));
-    if (
-      forbidden(source) ||
-      forbidden(target) ||
-      [...files.keys()].some(
-        (existing) =>
-          existing.toLowerCase() === target.toLowerCase() ||
-          existing.toLowerCase().startsWith(`${target.toLowerCase()}/`) ||
-          target.toLowerCase().startsWith(`${existing.toLowerCase()}/`),
-      )
-    )
-      throw new HostError("Unsafe, duplicate or overlapping template paths.");
-    const bytes = await readBytes(tree, source, 1024 * 1024, options);
-    total += bytes.length;
-    if (total > 8 * 1024 * 1024)
-      throw new HostError("Template exceeds the 8 MiB total byte limit.");
-    files.set(
-      target,
-      item.render
-        ? new TextDecoder("utf-8", { fatal: true })
-            .decode(bytes)
-            .replace(
-              /\{\{([A-Za-z][A-Za-z0-9]*)\}\}/g,
-              (_match: string, key: string) => {
-                const value = variables[key];
-                if (value === undefined)
-                  throw new HostError(`Unknown template variable ${key}.`);
-                return value;
-              },
-            )
-        : bytes,
-    );
-  }
-  if (!files.has("package.json") || !files.has("ipab.json"))
-    throw new HostError(
-      "App template must produce package.json and ipab.json.",
-    );
-  return files;
-}
 
 function templateEngine() {
   const engine = new Liquid({
@@ -300,29 +199,8 @@ export async function appTemplate(
   selector: string,
   name: string,
   options: AuthoringOptions & { parameters?: readonly string[] },
-): Promise<{ files: Map<string, string | Uint8Array>; cid: string | null }> {
+): Promise<{ files: Map<string, string | Uint8Array>; cid: string }> {
   options.signal?.throwIfAborted();
-  let legacy = false;
-  try {
-    await lstat(resolve(selector, ".bundle.yaml"));
-  } catch (error) {
-    if (!nodeError(error, "ENOENT") && !nodeError(error, "ENOTDIR"))
-      throw error;
-    try {
-      legacy = (await lstat(resolve(selector, "ipab-template.json"))).isFile();
-    } catch (error) {
-      if (!nodeError(error, "ENOENT") && !nodeError(error, "ENOTDIR"))
-        throw error;
-    }
-  }
-  if (legacy) {
-    appName(name);
-    if (options.parameters?.length)
-      throw new HostError(
-        "--param requires a Template Bundle, not a legacy mapping.",
-      );
-    return { files: await legacyTemplate(selector, name, options), cid: null };
-  }
   try {
     const loaded = await templateSource(selector, options);
     return {

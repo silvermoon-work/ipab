@@ -1226,7 +1226,7 @@ async function performCli(
     if (parsed.path === "daemon run") {
       const [
         { builtinContent },
-        { serveDaemon },
+        { createDaemonSignalShutdownHandler, serveDaemon },
         { swarmDaemon },
         { syncDaemonSwarm },
       ] = await Promise.all([
@@ -1277,11 +1277,38 @@ async function performCli(
         },
       };
       const controller = new AbortController();
-      const interrupt = () => {
-        controller.abort();
+      let signalHandler:
+        ((signalName: "SIGINT" | "SIGTERM") => void) | undefined;
+      context.onShutdownController = (shutdownCtrl) => {
+        signalHandler = shutdownCtrl
+          ? createDaemonSignalShutdownHandler({
+              requestShutdown: shutdownCtrl.requestShutdown,
+              onAccepted: shutdownCtrl.stop,
+              onForce: () => {
+                controller.abort();
+              },
+              onDiagnostic: (text) => {
+                io.err(text);
+              },
+            })
+          : undefined;
       };
-      process.once("SIGINT", interrupt);
-      process.once("SIGTERM", interrupt);
+      const onSigInt = () => {
+        if (signalHandler) {
+          signalHandler("SIGINT");
+        } else {
+          controller.abort();
+        }
+      };
+      const onSigTerm = () => {
+        if (signalHandler) {
+          signalHandler("SIGTERM");
+        } else {
+          controller.abort();
+        }
+      };
+      process.on("SIGINT", onSigInt);
+      process.on("SIGTERM", onSigTerm);
       try {
         await swarmDaemon(context, controller.signal, (ctx, url, report) =>
           syncDaemonSwarm(ctx, url, undefined, report),
@@ -1289,8 +1316,8 @@ async function performCli(
       } catch (cause) {
         if (!controller.signal.aborted) throw cause;
       } finally {
-        process.removeListener("SIGINT", interrupt);
-        process.removeListener("SIGTERM", interrupt);
+        process.off("SIGINT", onSigInt);
+        process.off("SIGTERM", onSigTerm);
       }
       return 0;
     }

@@ -1314,7 +1314,6 @@ export async function runDaemonOpenSession(
   params: RunDaemonOpenSessionParams,
   options: RunDaemonOpenSessionOptions = {},
 ): Promise<RunDaemonOpenSessionResult> {
-  const pollIntervalMs = options.pollIntervalMs ?? 200;
   const openBrowser = params.openBrowser !== false;
   const opened = await client.sessions.open({
     target: params.target,
@@ -1336,26 +1335,79 @@ export async function runDaemonOpenSession(
     }
   }
 
-  const cancelState: { exitCode: number | null; requested: boolean } = {
+  const waitController = new AbortController();
+  const cancelState: {
+    exitCode: number | null;
+    phase: "idle" | "closing" | "rejected" | "detaching";
+  } = {
     exitCode: null,
-    requested: false,
+    phase: "idle",
+  };
+  let waitSettled = false;
+
+  const detachCli = (code: number, reasonText: string) => {
+    if (waitSettled || cancelState.phase === "detaching") return;
+    cancelState.phase = "detaching";
+    cancelState.exitCode = code;
+    options.onDiagnostic?.(reasonText);
+    waitController.abort(
+      new HostError(reasonText, code, "CANCELLED", "session"),
+    );
   };
 
-  const requestCancel = (code: number) => {
-    if (cancelState.requested) return;
-    cancelState.requested = true;
+  const requestCancel = (code: number, source: "signal" | "abort") => {
+    if (waitSettled) return;
+    if (cancelState.phase === "detaching") return;
+    if (cancelState.phase === "closing" || cancelState.phase === "rejected") {
+      detachCli(
+        code,
+        `Detaching CLI from session "${sessionId}". The session remains active in the daemon; run "ipab session close ${sessionId}" or "ipab session kill ${sessionId}" to stop it.`,
+      );
+      return;
+    }
+
+    cancelState.phase = "closing";
     cancelState.exitCode = code;
-    void client.sessions.close(sessionId, { save: false }).catch(() => {});
+    void client.sessions
+      .close(sessionId)
+      .then((res) => {
+        if (waitSettled || cancelState.phase !== "closing") return;
+        const outcome = res.negotiation.outcome;
+        if (outcome === "rejected" || outcome === "timed_out") {
+          cancelState.phase = "rejected";
+          cancelState.exitCode = null;
+          const detail =
+            res.negotiation.appReason ?? res.negotiation.appCode ?? outcome;
+          const feedback = `Session "${sessionId}" did not close (${detail}). Press Ctrl-C again to detach from this session, or run "ipab session kill ${sessionId}" to force stop.`;
+          if (source === "abort") {
+            detachCli(code, feedback);
+            return;
+          }
+          options.onDiagnostic?.(feedback);
+        }
+      })
+      .catch((cause: unknown) => {
+        if (waitSettled || cancelState.phase !== "closing") return;
+        cancelState.phase = "rejected";
+        cancelState.exitCode = null;
+        const detail = cause instanceof Error ? cause.message : String(cause);
+        const feedback = `Graceful close for session "${sessionId}" was rejected or failed (${detail}). Press Ctrl-C again to detach from this session, or run "ipab session kill ${sessionId}" to force stop.`;
+        if (source === "abort") {
+          detachCli(code, feedback);
+          return;
+        }
+        options.onDiagnostic?.(feedback);
+      });
   };
 
   const onSigInt = () => {
-    requestCancel(130);
+    requestCancel(130, "signal");
   };
   const onSigTerm = () => {
-    requestCancel(143);
+    requestCancel(143, "signal");
   };
   const onAbort = () => {
-    requestCancel(130);
+    requestCancel(130, "abort");
   };
 
   process.on("SIGINT", onSigInt);
@@ -1363,47 +1415,47 @@ export async function runDaemonOpenSession(
   options.signal?.addEventListener("abort", onAbort, { once: true });
 
   try {
-    for (;;) {
-      const inspected = await client.sessions.inspect(sessionId);
-      const session = inspected.session;
-      if (
-        session.status === "finished" ||
-        session.status === "crashed" ||
-        session.status === "interrupted" ||
-        session.status === "disconnected"
-      ) {
-        const saved = Boolean(session.saved);
-        const outputCid = session.outputCid ?? null;
-        if (saved && outputCid) {
-          options.onOutputCid?.(outputCid);
-        }
-        const exitCode =
-          cancelState.exitCode !== null
-            ? cancelState.exitCode
-            : session.status !== "finished"
-              ? 1
-              : 0;
+    let waited;
+    try {
+      waited = await client.sessions.wait(sessionId, {
+        signal: waitController.signal,
+      });
+    } catch (cause) {
+      if (cancelState.phase === "detaching") {
+        waitSettled = true;
         return {
           sessionId,
           browserHostUrl,
-          status:
-            session.status === "finished"
-              ? "finished"
-              : session.status === "interrupted"
-                ? "interrupted"
-                : session.status === "disconnected"
-                  ? "disconnected"
-                  : "crashed",
-          saved,
-          outputCid,
-          exitCode,
+          status: "interrupted",
+          saved: false,
+          outputCid: null,
+          exitCode: cancelState.exitCode ?? 130,
         };
       }
-      await new Promise((resolveDelay) =>
-        setTimeout(resolveDelay, pollIntervalMs),
-      );
+      throw cause;
     }
+    waitSettled = true;
+    const saved = Boolean(waited.saved);
+    const outputCid = waited.outputCid ?? null;
+    if (saved && outputCid) {
+      options.onOutputCid?.(outputCid);
+    }
+    const exitCode =
+      cancelState.exitCode !== null
+        ? cancelState.exitCode
+        : waited.status !== "finished"
+          ? 1
+          : 0;
+    return {
+      sessionId,
+      browserHostUrl,
+      status: waited.status,
+      saved,
+      outputCid,
+      exitCode,
+    };
   } finally {
+    waitSettled = true;
     process.off("SIGINT", onSigInt);
     process.off("SIGTERM", onSigTerm);
     options.signal?.removeEventListener("abort", onAbort);

@@ -132,7 +132,10 @@ export interface ServeDaemonOptions {
   onListen?: (info: { port: number; url: string }) => void;
   onEndpoint?: (info: DaemonClientEndpointInfo) => void;
   publishEndpoint?: boolean;
-  apiHandler?: DaemonApiHandler & { readonly handlesDaemonShutdown?: boolean };
+  apiHandler?: DaemonApiHandler & {
+    readonly handlesDaemonShutdown?: boolean;
+    readonly beforeIdleShutdown?: () => Promise<boolean> | boolean;
+  };
   mcpHandler?: DaemonApiHandler;
   browserHostHandler?: DaemonApiHandler;
   previewAssetsHandler?: DaemonApiHandler;
@@ -142,6 +145,84 @@ export interface ServeDaemonOptions {
   onShutdown?: () => void;
   hasActiveWork?: () => boolean;
   env?: NodeJS.ProcessEnv;
+}
+
+export interface DaemonSignalBlockingSession {
+  readonly sessionId: string;
+  readonly outcome?: string;
+  readonly appCode?: string | null;
+  readonly appReason?: string | null;
+}
+
+export interface DaemonSignalShutdownGateResult {
+  readonly accepted: boolean;
+  readonly rejectedSessions?: readonly DaemonSignalBlockingSession[];
+  readonly timedOutSessions?: readonly DaemonSignalBlockingSession[];
+}
+
+export interface DaemonSignalShutdownControllerOptions {
+  readonly requestShutdown: (options: {
+    readonly force: boolean;
+  }) =>
+    Promise<DaemonSignalShutdownGateResult> | DaemonSignalShutdownGateResult;
+  readonly onAccepted: () => void;
+  readonly onForce: () => void;
+  readonly onDiagnostic?: (text: string) => void;
+}
+
+/**
+ * Coordinates SIGINT/SIGTERM for the foreground daemon so the first signal runs
+ * the graceful shutdown rejection gate and a second signal forces termination.
+ */
+export function createDaemonSignalShutdownHandler(
+  options: DaemonSignalShutdownControllerOptions,
+): (signalName: "SIGINT" | "SIGTERM") => void {
+  let state: "idle" | "negotiating" | "rejected" | "stopping" = "idle";
+  return (signalName: "SIGINT" | "SIGTERM") => {
+    if (state === "stopping") return;
+    if (state === "negotiating" || state === "rejected") {
+      state = "stopping";
+      options.onDiagnostic?.(
+        `Received second ${signalName}; forcing daemon shutdown.`,
+      );
+      options.onForce();
+      return;
+    }
+    state = "negotiating";
+    void Promise.resolve(options.requestShutdown({ force: false }))
+      .then((result) => {
+        if (state !== "negotiating") return;
+        if (result.accepted) {
+          state = "stopping";
+          options.onAccepted();
+          return;
+        }
+        state = "rejected";
+        const blocking = [
+          ...(result.rejectedSessions ?? []),
+          ...(result.timedOutSessions ?? []),
+        ];
+        const summary =
+          blocking.length > 0
+            ? blocking
+                .map(
+                  (item) =>
+                    `${item.sessionId} (${item.appCode ?? item.outcome ?? "rejected"}: ${item.appReason ?? "no reason"})`,
+                )
+                .join("; ")
+            : "active session(s) rejected graceful shutdown";
+        options.onDiagnostic?.(
+          `Daemon shutdown deferred on ${signalName}: ${summary}. Resolve active sessions or press Ctrl-C / send ${signalName} again to force shutdown.`,
+        );
+      })
+      .catch((cause: unknown) => {
+        if (state !== "negotiating") return;
+        state = "rejected";
+        options.onDiagnostic?.(
+          `Daemon graceful shutdown check failed on ${signalName}: ${cause instanceof Error ? cause.message : String(cause)}. Send ${signalName} again to force shutdown.`,
+        );
+      });
+  };
 }
 
 function bearerMatches(
@@ -456,6 +537,27 @@ export async function serveDaemon(
       if (shuttingDown) return;
       if (activeRequests > 0 || options.hasActiveWork?.()) {
         scheduleIdleShutdown();
+        return;
+      }
+      const gateFn = options.beforeShutdown
+        ? async () => (await options.beforeShutdown!({ force: false })).accepted
+        : options.apiHandler?.beforeIdleShutdown
+          ? async () => Boolean(await options.apiHandler!.beforeIdleShutdown!())
+          : undefined;
+      if (gateFn) {
+        void Promise.resolve(gateFn())
+          .then((accepted) => {
+            if (shuttingDown) return;
+            if (!accepted || activeRequests > 0 || options.hasActiveWork?.()) {
+              scheduleIdleShutdown();
+              return;
+            }
+            shuttingDown = true;
+            options.onShutdown?.();
+          })
+          .catch(() => {
+            if (!shuttingDown) scheduleIdleShutdown();
+          });
         return;
       }
       shuttingDown = true;

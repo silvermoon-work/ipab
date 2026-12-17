@@ -2325,6 +2325,12 @@ export class SessionRegistry implements EmbedRegistryHost {
   private readonly onSessionScopeReleased:
     ((sessionId: string, runId: string | null) => void) | undefined;
   private shuttingDown = false;
+  private shutdownCompleted = false;
+  private inFlightShutdown: Promise<DaemonShutdownResult> | undefined;
+
+  isShuttingDown(): boolean {
+    return this.shuttingDown;
+  }
 
   private readonly sessions = new Map<string, InternalSession>();
   private readonly inFlightOpenByKey = new Map<
@@ -2952,6 +2958,7 @@ export class SessionRegistry implements EmbedRegistryHost {
   }
 
   async disconnectSession(sessionId: string, reason: string): Promise<void> {
+    if (this.shuttingDown) return;
     const session = this.requireSession(sessionId);
     if (isSessionTerminal(session.status) || session.status === "closing")
       return;
@@ -7727,175 +7734,219 @@ export class SessionRegistry implements EmbedRegistryHost {
     options: { readonly force?: boolean } = {},
   ): Promise<DaemonShutdownResult> {
     const force = options.force === true;
-    const negotiationBudgetMs = Math.min(
-      this.shutdownNegotiationTimeoutMs,
-      4_000,
-    );
-    const exitBudgetMs = Math.min(this.graceMs, 2_000);
-    const combinedBudgetMs = negotiationBudgetMs + exitBudgetMs;
-
-    const candidates: InternalSession[] = [];
-    for (const session of this.sessions.values()) {
-      this.clearIdleTimer(session);
-      this.clearEphemeralGraceTimer(session);
-      if (
-        !isSessionTerminal(session.status) &&
-        session.origin === "daemon" &&
-        (session.managedApp || session.closingPromise)
-      ) {
-        candidates.push(session);
+    if (this.shutdownCompleted) {
+      return {
+        accepted: true,
+        rejectedSessions: [],
+        timedOutSessions: [],
+      };
+    }
+    if (this.inFlightShutdown) {
+      const pending = this.inFlightShutdown;
+      if (this.shuttingDown || !force) {
+        return pending;
+      }
+      const prior = await pending;
+      if (prior.accepted) {
+        return prior;
       }
     }
 
-    const rejectedSessions: DaemonShutdownRejectedSession[] = [];
-    const timedOutSessions: DaemonShutdownRejectedSession[] = [];
+    const runShutdown = async (): Promise<DaemonShutdownResult> => {
+      const negotiationBudgetMs = Math.min(
+        this.shutdownNegotiationTimeoutMs,
+        4_000,
+      );
+      const exitBudgetMs = Math.min(this.graceMs, 2_000);
+      const combinedBudgetMs = negotiationBudgetMs + exitBudgetMs;
 
-    if (candidates.length > 0) {
-      await Promise.allSettled(
-        candidates.map(async (session) => {
-          try {
-            let result: SessionCloseResult | null = null;
-            if (session.closingPromise) {
-              // Reuse in-flight closingPromise without sending a duplicate ShutdownRequestFrame.
-              result = await Promise.race([
-                session.closingPromise,
-                new Promise<null>((resolve) => {
-                  const t = setTimeout(() => {
-                    resolve(null);
-                  }, combinedBudgetMs);
-                  t.unref();
-                }),
-              ]);
-              if (result === null) {
+      const candidates: InternalSession[] = [];
+      for (const session of this.sessions.values()) {
+        this.clearIdleTimer(session);
+        this.clearEphemeralGraceTimer(session);
+        if (isSessionTerminal(session.status)) continue;
+        const isNegotiableDaemon =
+          session.origin === "daemon" &&
+          Boolean(session.managedApp || session.closingPromise);
+        const isNegotiableCli =
+          session.origin === "cli" &&
+          (session.cliCapabilities.has(IPAB_SHUTDOWN_NEGOTIATION_CAPABILITY) ||
+            Boolean(session.closingPromise));
+        if (isNegotiableDaemon || isNegotiableCli) {
+          candidates.push(session);
+        }
+      }
+
+      const rejectedSessions: DaemonShutdownRejectedSession[] = [];
+      const timedOutSessions: DaemonShutdownRejectedSession[] = [];
+
+      if (candidates.length > 0) {
+        await Promise.allSettled(
+          candidates.map(async (session) => {
+            try {
+              let result: SessionCloseResult | null = null;
+              if (session.closingPromise) {
+                // Reuse in-flight closingPromise without sending a duplicate ShutdownRequestFrame.
+                result = await Promise.race([
+                  session.closingPromise,
+                  new Promise<null>((resolve) => {
+                    const t = setTimeout(() => {
+                      resolve(null);
+                    }, combinedBudgetMs);
+                    t.unref();
+                  }),
+                ]);
+                if (result === null) {
+                  timedOutSessions.push({
+                    sessionId: session.sessionId,
+                    outcome: "timed_out",
+                    appReason:
+                      "In-flight session close did not complete within daemon shutdown budget.",
+                    appCode: "DAEMON_SHUTDOWN_TIMEOUT",
+                    timeoutPhase: "process_exit",
+                  });
+                  return;
+                }
+              } else {
+                result = await this.requestGracefulShutdown(session.sessionId, {
+                  reason: "daemon_shutdown",
+                  negotiationTimeoutMs: negotiationBudgetMs,
+                  exitGraceMs: exitBudgetMs,
+                });
+              }
+
+              if (result.negotiation.outcome === "rejected") {
+                rejectedSessions.push({
+                  sessionId: session.sessionId,
+                  outcome: "rejected",
+                  appReason: result.negotiation.appReason,
+                  appCode: result.negotiation.appCode,
+                  timeoutPhase: null,
+                });
+              } else if (result.negotiation.outcome === "timed_out") {
                 timedOutSessions.push({
                   sessionId: session.sessionId,
                   outcome: "timed_out",
-                  appReason:
-                    "In-flight session close did not complete within daemon shutdown budget.",
-                  appCode: "DAEMON_SHUTDOWN_TIMEOUT",
-                  timeoutPhase: "process_exit",
+                  appReason: result.negotiation.appReason,
+                  appCode: result.negotiation.appCode,
+                  timeoutPhase: result.negotiation.timeoutPhase,
                 });
-                return;
               }
-            } else {
-              result = await this.requestGracefulShutdown(session.sessionId, {
-                reason: "daemon_shutdown",
-                negotiationTimeoutMs: negotiationBudgetMs,
-                exitGraceMs: exitBudgetMs,
-              });
-            }
-
-            if (result.negotiation.outcome === "rejected") {
-              rejectedSessions.push({
-                sessionId: session.sessionId,
-                outcome: "rejected",
-                appReason: result.negotiation.appReason,
-                appCode: result.negotiation.appCode,
-                timeoutPhase: null,
-              });
-            } else if (result.negotiation.outcome === "timed_out") {
+            } catch (cause) {
+              this.onDiagnostic(
+                `[session][${session.sessionId}] Shutdown negotiation failed: ${formatError(cause)}`,
+              );
               timedOutSessions.push({
                 sessionId: session.sessionId,
                 outcome: "timed_out",
-                appReason: result.negotiation.appReason,
-                appCode: result.negotiation.appCode,
-                timeoutPhase: result.negotiation.timeoutPhase,
+                appReason: formatError(cause),
+                appCode: "DAEMON_SHUTDOWN_ERROR",
+                timeoutPhase: "negotiation_response",
               });
             }
-          } catch (cause) {
-            this.onDiagnostic(
-              `[session][${session.sessionId}] Shutdown negotiation failed: ${formatError(cause)}`,
-            );
-            timedOutSessions.push({
-              sessionId: session.sessionId,
-              outcome: "timed_out",
-              appReason: formatError(cause),
-              appCode: "DAEMON_SHUTDOWN_ERROR",
-              timeoutPhase: "negotiation_response",
-            });
-          }
-        }),
-      );
-    }
+          }),
+        );
+      }
 
-    if (
-      !force &&
-      (rejectedSessions.length > 0 || timedOutSessions.length > 0)
-    ) {
-      // Refuse Daemon shutdown to avoid breaking IPC pipes and killing live sessions!
+      if (
+        !force &&
+        (rejectedSessions.length > 0 || timedOutSessions.length > 0)
+      ) {
+        // Refuse Daemon shutdown to avoid breaking IPC pipes and killing live sessions!
+        for (const session of this.sessions.values()) {
+          if (!isSessionTerminal(session.status)) {
+            this.scheduleIdleTimer(session);
+          }
+        }
+        await this.persist();
+        return {
+          accepted: false,
+          rejectedSessions,
+          timedOutSessions,
+        };
+      }
+
+      this.shuttingDown = true;
+      const cleanupTasks: Promise<void>[] = [];
       for (const session of this.sessions.values()) {
-        if (!isSessionTerminal(session.status)) {
-          this.scheduleIdleTimer(session);
+        this.clearIdleTimer(session);
+        this.clearEphemeralGraceTimer(session);
+        this.releaseSessionScope(session);
+        if (isSessionTerminal(session.status)) continue;
+
+        session.unsubChannelClose?.();
+        session.unsubChannelClose = undefined;
+        session.channelEndpoint = undefined;
+        session.pendingCloseRequest = undefined;
+        const client = session.downstreamClient;
+        session.downstreamClient = undefined;
+        if (client) {
+          cleanupTasks.push(client.close().catch(() => {}));
+        }
+        if (session.origin === "daemon") {
+          const app = session.managedApp;
+          session.managedApp = undefined;
+          this.setStatus(
+            session,
+            "disconnected",
+            "daemon_shutdown",
+            "daemon",
+            "Daemon forced shutdown.",
+          );
+          if (app?.kill) {
+            cleanupTasks.push(
+              app.kill("Daemon forced shutdown.").catch(() => {}),
+            );
+          } else if (app) {
+            cleanupTasks.push(
+              app
+                .close({ cancel: true, reason: "Daemon forced shutdown." })
+                .catch(() => {}),
+            );
+          } else if (
+            session.pid !== null &&
+            session.pid !== process.pid &&
+            this.isProcessAlive(session.pid)
+          ) {
+            const pidToKill = session.pid;
+            cleanupTasks.push(
+              Promise.resolve()
+                .then(() => this.killProcessTreeFn(pidToKill))
+                .then(() => undefined)
+                .catch(() => {
+                  // Best-effort orphan cleanup on forced shutdown.
+                }),
+            );
+          }
+        } else {
+          this.setStatus(
+            session,
+            "disconnected",
+            "daemon_shutdown",
+            "daemon",
+            "Daemon forced shutdown.",
+          );
         }
       }
+      await Promise.allSettled(cleanupTasks);
+      this.shutdownCompleted = true;
       await this.persist();
       return {
-        accepted: false,
+        accepted: true,
         rejectedSessions,
         timedOutSessions,
       };
-    }
-
-    this.shuttingDown = true;
-    const cleanupTasks: Promise<void>[] = [];
-    for (const session of this.sessions.values()) {
-      this.clearIdleTimer(session);
-      this.clearEphemeralGraceTimer(session);
-      this.releaseSessionScope(session);
-      if (isSessionTerminal(session.status)) continue;
-
-      session.unsubChannelClose?.();
-      session.unsubChannelClose = undefined;
-      session.channelEndpoint = undefined;
-      const client = session.downstreamClient;
-      session.downstreamClient = undefined;
-      if (client) {
-        cleanupTasks.push(client.close().catch(() => {}));
-      }
-      if (session.origin === "daemon") {
-        const app = session.managedApp;
-        session.managedApp = undefined;
-        this.setStatus(
-          session,
-          "disconnected",
-          "daemon_shutdown",
-          "daemon",
-          "Daemon forced shutdown.",
-        );
-        if (app?.kill) {
-          cleanupTasks.push(
-            app.kill("Daemon forced shutdown.").catch(() => {}),
-          );
-        } else if (app) {
-          cleanupTasks.push(
-            app
-              .close({ cancel: true, reason: "Daemon forced shutdown." })
-              .catch(() => {}),
-          );
-        } else if (
-          session.pid !== null &&
-          session.pid !== process.pid &&
-          this.isProcessAlive(session.pid)
-        ) {
-          const pidToKill = session.pid;
-          cleanupTasks.push(
-            Promise.resolve()
-              .then(() => this.killProcessTreeFn(pidToKill))
-              .then(() => undefined)
-              .catch(() => {
-                // Best-effort orphan cleanup on forced shutdown.
-              }),
-          );
-        }
-      }
-    }
-    await Promise.allSettled(cleanupTasks);
-    await this.persist();
-    return {
-      accepted: true,
-      rejectedSessions,
-      timedOutSessions,
     };
+
+    const task = runShutdown();
+    this.inFlightShutdown = task;
+    try {
+      return await task;
+    } finally {
+      if (this.inFlightShutdown === task) {
+        this.inFlightShutdown = undefined;
+      }
+    }
   }
 
   // --- Embedded App Session host integration (EmbedRegistryHost) ---

@@ -271,6 +271,7 @@ import {
   isSessionStatus,
   isExternalInterruption,
   SessionRegistryError,
+  type DaemonShutdownResult,
   type SessionMode,
   type SessionRunHost,
 } from "./daemon-session-registry.js";
@@ -1228,6 +1229,8 @@ export class DaemonService {
   private readonly sessionNoteDeleteMutex = new KeyedMutex();
   private readonly deletingSessionCounts = new Map<string, number>();
   private readonly runtimeSecrets = new Set<string>();
+  private closing = false;
+  private closePromise: Promise<void> | undefined;
 
   private constructor(
     stateDir: string,
@@ -1807,10 +1810,26 @@ export class DaemonService {
     return this.hasActiveRuns() || this.sessionRegistry.hasActiveWork();
   }
 
+  requestShutdown(
+    options: { readonly force?: boolean } = {},
+  ): Promise<DaemonShutdownResult> {
+    return this.sessionRegistry.shutdown(options);
+  }
+
   async close(): Promise<void> {
+    if (this.closePromise) return this.closePromise;
+    this.closing = true;
+    const task = this.closeInternal();
+    this.closePromise = task;
+    return task;
+  }
+
+  private async closeInternal(): Promise<void> {
     this.previewThumbnailRegistry.clear();
     this.sessionRegistry.staticContentRegistry.clear();
-    await this.sessionRegistry.shutdown({ force: true }).catch(() => {});
+    if (!this.sessionRegistry.isShuttingDown()) {
+      await this.sessionRegistry.shutdown({ force: true }).catch(() => {});
+    }
     this.abortActiveRequests(
       new HostError("Daemon shutting down.", 143, "CANCELLED", "daemon"),
     );
@@ -2942,7 +2961,7 @@ export class DaemonService {
         params: {},
         handler: async ({ body }) => {
           const force = optionalBoolean(body, "force") ?? false;
-          const res = await this.sessionRegistry.shutdown({ force });
+          const res = await this.requestShutdown({ force });
           if (!res.accepted) {
             const allBlocking = [
               ...res.rejectedSessions,
@@ -9545,7 +9564,12 @@ export class DaemonService {
     await channel.attachStream(response, combinedSignal);
     if (!session!.finished && signal.aborted) {
       channel.closeFromRemote("CLI channel stream disconnected.");
-      if (channel.name === IPAB_MCP_CHANNEL_NAME && channel.sessionId) {
+      if (
+        channel.name === IPAB_MCP_CHANNEL_NAME &&
+        channel.sessionId &&
+        !this.closing &&
+        !this.sessionRegistry.isShuttingDown()
+      ) {
         await this.sessionRegistry.disconnectSession(
           channel.sessionId,
           "CLI channel stream disconnected.",
@@ -12232,10 +12256,17 @@ export function createDaemonApiHandler(service: DaemonService): ((
   response: ServerResponse,
 ) => Promise<boolean>) & {
   readonly handlesDaemonShutdown: true;
+  readonly beforeIdleShutdown: () => Promise<boolean>;
 } {
   const handler = (request: IncomingMessage, response: ServerResponse) =>
     service.handleRequest(request, response);
-  return Object.assign(handler, { handlesDaemonShutdown: true as const });
+  return Object.assign(handler, {
+    handlesDaemonShutdown: true as const,
+    beforeIdleShutdown: async () => {
+      const res = await service.requestShutdown({ force: false });
+      return res.accepted;
+    },
+  });
 }
 
 export { isLocalSwarm };

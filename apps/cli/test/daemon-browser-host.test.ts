@@ -1138,7 +1138,7 @@ describe("Daemon Browser Host (Phase 3 TC-05, TC-06, TC-07)", () => {
   });
 
   it.each(["saved", "crashed", "SIGINT", "SIGTERM"] as const)(
-    "cleans up CLI session polling after %s and requests cancellation only once",
+    "waits via sessions.wait without polling after %s and cleans up signal listeners",
     async (outcome) => {
       activeHarness = await startBrowserHostHarness();
       const { client, service } = activeHarness;
@@ -1148,14 +1148,6 @@ describe("Daemon Browser Host (Phase 3 TC-05, TC-06, TC-07)", () => {
         swarm: LOCAL_SWARM_URL,
         openBrowser: false,
       });
-      const inspected = await service.sessionRegistry.inspectSession(
-        opened.session.sessionId,
-      );
-      const detail = {
-        ...inspected,
-        tools: [...inspected.tools],
-        views: [...inspected.views],
-      };
       const signalCounts = [
         process.listenerCount("SIGINT"),
         process.listenerCount("SIGTERM"),
@@ -1165,29 +1157,61 @@ describe("Daemon Browser Host (Phase 3 TC-05, TC-06, TC-07)", () => {
         views: [...opened.views],
         browserHostPath: null,
       });
+      const inspect = vi.spyOn(client.sessions, "inspect");
+      let resolveWait!: (value: {
+        sessionId: string;
+        status: "finished" | "crashed" | "interrupted" | "disconnected";
+        exitCode: number;
+        saved: boolean;
+        outputCid: string | null;
+        error: string | null;
+      }) => void;
       const close = vi
         .spyOn(client.sessions, "close")
-        .mockRejectedValue(new Error("Daemon disconnected while cancelling"));
-      let interrupted = false;
-      const inspect = vi
-        .spyOn(client.sessions, "inspect")
         .mockImplementation(() => {
-          if ((outcome === "SIGINT" || outcome === "SIGTERM") && !interrupted) {
-            interrupted = true;
-            process.emit(outcome);
-            process.emit(outcome);
-            return Promise.resolve(detail);
-          }
+          resolveWait({
+            sessionId: opened.session.sessionId,
+            status: "finished",
+            exitCode: 0,
+            saved: false,
+            outputCid: null,
+            error: null,
+          });
           return Promise.resolve({
-            ...detail,
-            session: {
-              ...detail.session,
-              status: outcome === "crashed" ? "crashed" : "finished",
-              saved: outcome === "saved",
-              outputCid: outcome === "saved" ? FAKE_BUNDLE_CID : null,
+            sessionId: opened.session.sessionId,
+            status: "finished",
+            saved: false,
+            outputCid: null,
+            negotiation: {
+              outcome: "exited_gracefully",
+              decision: "accepted",
+              appReason: null,
+              appCode: null,
+              timeoutPhase: null,
+              usedLegacyFallback: false,
+              exitCode: 0,
+              signal: null,
             },
           });
         });
+      const wait = vi.spyOn(client.sessions, "wait").mockImplementation(() => {
+        if (outcome === "SIGINT" || outcome === "SIGTERM") {
+          return new Promise((resolve) => {
+            resolveWait = resolve;
+            queueMicrotask(() => {
+              process.emit(outcome);
+            });
+          });
+        }
+        return Promise.resolve({
+          sessionId: opened.session.sessionId,
+          status: outcome === "crashed" ? "crashed" : "finished",
+          exitCode: outcome === "crashed" ? 1 : 0,
+          saved: outcome === "saved",
+          outputCid: outcome === "saved" ? FAKE_BUNDLE_CID : null,
+          error: null,
+        });
+      });
       const output = vi.fn();
       try {
         const finished = await runDaemonOpenSession(
@@ -1195,6 +1219,8 @@ describe("Daemon Browser Host (Phase 3 TC-05, TC-06, TC-07)", () => {
           { target: FAKE_BUNDLE_CID, app: FAKE_APP_CID, refresh: true },
           { onOutputCid: output },
         );
+        expect(inspect).not.toHaveBeenCalled();
+        expect(wait).toHaveBeenCalledOnce();
         expect(finished).toMatchObject({
           browserHostUrl: null,
           status: outcome === "crashed" ? "crashed" : "finished",
@@ -1216,7 +1242,6 @@ describe("Daemon Browser Host (Phase 3 TC-05, TC-06, TC-07)", () => {
         if (outcome === "SIGINT" || outcome === "SIGTERM") {
           expect(close).toHaveBeenCalledExactlyOnceWith(
             opened.session.sessionId,
-            { save: false },
           );
         } else {
           expect(close).not.toHaveBeenCalled();
@@ -1229,9 +1254,77 @@ describe("Daemon Browser Host (Phase 3 TC-05, TC-06, TC-07)", () => {
         open.mockRestore();
         close.mockRestore();
         inspect.mockRestore();
+        wait.mockRestore();
       }
     },
   );
+
+  it("reports close rejection on first Ctrl+C and detaches cleanly on second Ctrl+C without hanging (ARCH-036)", async () => {
+    activeHarness = await startBrowserHostHarness();
+    const { client, service } = activeHarness;
+    activeHarness.queueApp(await createChannelMcpApp());
+    const opened = await service.sessionRegistry.openSession({
+      target: FAKE_BUNDLE_CID,
+      swarm: LOCAL_SWARM_URL,
+      openBrowser: false,
+    });
+    const open = vi.spyOn(client.sessions, "open").mockResolvedValue({
+      ...opened,
+      views: [...opened.views],
+      browserHostPath: null,
+    });
+    const close = vi
+      .spyOn(client.sessions, "close")
+      .mockRejectedValue(new Error("Unsaved changes block close."));
+    const diagnostics: string[] = [];
+    try {
+      const running = runDaemonOpenSession(
+        client,
+        { target: FAKE_BUNDLE_CID, openBrowser: false },
+        {
+          onDiagnostic: (text) => {
+            diagnostics.push(text);
+          },
+        },
+      );
+      await vi.waitFor(() => {
+        expect(open).toHaveBeenCalledOnce();
+      });
+      await new Promise((r) => setTimeout(r, 15));
+
+      // First SIGINT requests close; rejection is reported and CLI remains responsive.
+      process.emit("SIGINT");
+      await vi.waitFor(() => {
+        expect(close).toHaveBeenCalledExactlyOnceWith(opened.session.sessionId);
+        expect(
+          diagnostics.some((line) =>
+            line.includes("Unsaved changes block close."),
+          ),
+        ).toBe(true);
+      });
+
+      // Second SIGINT detaches cleanly instead of hanging forever.
+      process.emit("SIGINT");
+      const result = await running;
+      expect(result).toMatchObject({
+        sessionId: opened.session.sessionId,
+        status: "interrupted",
+        saved: false,
+        outputCid: null,
+        exitCode: 130,
+      });
+      expect(
+        diagnostics.some((line) => line.includes("Detaching CLI from session")),
+      ).toBe(true);
+      expect(
+        service.sessionRegistry.snapshotSession(opened.session.sessionId)
+          ?.status,
+      ).toBe("active");
+    } finally {
+      open.mockRestore();
+      close.mockRestore();
+    }
+  });
 
   it("TC-05: enforces per-session uiToken, loopback Host/Origin, HttpOnly SameSite=Strict cookie, nonce CSP, and sandboxed iframe", async () => {
     activeHarness = await startBrowserHostHarness();

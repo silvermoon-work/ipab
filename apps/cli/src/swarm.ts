@@ -116,6 +116,7 @@ import {
   telemetryLogFilename,
 } from "./daemon-telemetry.js";
 import type { DaemonApiHandler } from "./daemon.js";
+import type { DaemonShutdownResult } from "./daemon-session-registry.js";
 import { listHubHealthObservations } from "./diagnostics-journal.js";
 import { hubSwarmsPath, type HubSwarmEntry } from "./hub-store.js";
 import {
@@ -226,6 +227,14 @@ export interface SwarmContext {
   diagnostic?: (text: string) => void;
   finishRead?: () => Promise<void>;
   identity?: Identity;
+  onShutdownController?: (
+    controller: {
+      readonly requestShutdown: (options: {
+        readonly force: boolean;
+      }) => Promise<DaemonShutdownResult>;
+      readonly stop: () => void;
+    } | null,
+  ) => void;
 }
 
 export function retiredLegacySwarmError(action = "this operation"): HostError {
@@ -1331,6 +1340,19 @@ export async function swarmDaemon(
             daemonMcpServer.hasActiveViewports(),
         },
       );
+      context.onShutdownController?.({
+        requestShutdown: (opts) => daemonService.requestShutdown(opts),
+        stop: () => {
+          shutdownController.abort(
+            new HostError(
+              "Daemon shutdown requested.",
+              0,
+              "SHUTDOWN",
+              "daemon",
+            ),
+          );
+        },
+      });
       emitDiagnostic(
         `IPAB daemon running in foreground; Ctrl-C stops daemon.${uiUrl ? ` Status UI: ${uiUrl}` : ""}`,
       );
@@ -1413,6 +1435,7 @@ export async function swarmDaemon(
           }
         }
       } finally {
+        context.onShutdownController?.(null);
         (
           closeReadiness as
             ((() => Promise<void>) & { beginShutdown?: () => void }) | undefined

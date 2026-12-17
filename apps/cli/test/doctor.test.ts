@@ -12,6 +12,7 @@ import { sha256 } from "multiformats/hashes/sha2";
 import { valueCid } from "@ipab/bundle/pointer/scope";
 import { IpfsStore } from "@ipab/ipfs-store";
 import { doctorDevice, doctorText } from "../src/doctor.js";
+import { HostError } from "../src/errors.js";
 import { State } from "../src/state.js";
 import { LOCAL_SWARM_HOLD_OWNER } from "../src/swarm.js";
 import { processIO, runCli } from "../src/cli.js";
@@ -96,6 +97,65 @@ describe("doctor command", { tags: ["mock"] }, () => {
     ports.prepare(state);
     await mkdir(join(home, ".ipab", "identity"), { recursive: true });
   }
+
+  it.each([false, true])(
+    "preserves actionable state errors in CLI output (json=%s)",
+    async (json) => {
+      await healthy();
+      const reason =
+        'Unexpected entry "silvermoon-injected.json" in the state directory. Move backups or unrelated entries outside this directory.';
+      ports.verify.mockImplementation(() => {
+        throw new HostError(reason, 1, "UNSAFE_STATE_STORAGE");
+      });
+      const out = vi.fn(),
+        err = vi.fn();
+      expect(
+        await runCli(
+          ["--state-dir", state, "doctor", ...(json ? ["--json"] : [])],
+          { tty: false, out, err, confirm },
+          { HOME: home },
+        ),
+      ).toBe(1);
+      expect(out).toHaveBeenCalledTimes(1);
+      const output = String(out.mock.calls[0]?.[0]);
+      if (json) {
+        const report: unknown = JSON.parse(output);
+        expect(report).toMatchObject({
+          ready: false,
+          checks: expect.arrayContaining([
+            expect.objectContaining({
+              id: "state",
+              status: "invalid",
+              message: reason,
+              repairable: false,
+            }),
+          ]) as unknown,
+        });
+      } else {
+        expect(output).toContain(reason);
+        expect(output).toContain("INVALID");
+      }
+      expect(err).not.toHaveBeenCalled();
+      expect(confirm).not.toHaveBeenCalled();
+    },
+  );
+
+  it("does not expose unclassified state errors", async () => {
+    await healthy();
+    ports.verify.mockImplementation(() => {
+      throw new Error("NEVER-OUTPUT");
+    });
+    const report = await doctorDevice(state, { HOME: home }, options());
+    expect(report.ready).toBe(false);
+    expect(report.checks).toContainEqual(
+      expect.objectContaining({
+        id: "state",
+        status: "invalid",
+        message: "Local state or configuration is invalid or unprotected.",
+      }),
+    );
+    expect(JSON.stringify(report)).not.toContain("NEVER-OUTPUT");
+  });
 
   it("checks bundled Skills without installation and repairs only after consent", async () => {
     await healthy();

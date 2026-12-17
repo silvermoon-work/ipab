@@ -165,7 +165,37 @@ describe("snapshot doctor state inspection", { tags: ["release-e2e"] }, () => {
       report.checks.find((item) => item.id === "swarm-registry")?.status,
     ).toBe("invalid");
     expect(JSON.stringify(report)).not.toMatch(/SECRET|bad-secret-url/);
+    expect(
+      report.checks.find((item) => item.id === "state")?.message,
+    ).toContain("Malformed user configuration");
     expect(await snapshot()).toEqual(before);
+  });
+  it("identifies unexpected state entries without modifying files or attempting repairs", async () => {
+    state!.close();
+    state = undefined;
+    await writeFile(join(stateDir, "silvermoon-injected.json"), "{}", {
+      mode: 0o600,
+    });
+    const before = await snapshot();
+    const report = await doctorDevice(stateDir, env, {
+      ...options(),
+      fix: true,
+      yes: true,
+    });
+    expect(report.ready).toBe(false);
+    expect(report.checks).toContainEqual(
+      expect.objectContaining({
+        id: "state",
+        status: "invalid",
+        message: expect.stringContaining(
+          'Unexpected entry "silvermoon-injected.json"',
+        ) as unknown,
+        repairable: false,
+      }),
+    );
+    expect(report.repairs).toEqual([]);
+    expect(await snapshot()).toEqual(before);
+    expect(confirm).not.toHaveBeenCalled();
   });
   it("detects an unregistered default without removing registrations or changing configuration", async () => {
     state!.setConfig(

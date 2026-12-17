@@ -52,6 +52,9 @@ IPAB CLI 将所有能力收敛为
 Skill，不修改文件也不启动 Daemon。
 `ipab doctor --fix [--yes]` 经授权后补齐缺失状态并全局安装或更新随包 IPAB
 Skill（来源标记为 `bundled:ipab`，不覆盖自定义内容或 Swarm 管理的 Skill）。
+状态检查失败时，文本输出与 `--json` 报告的 `state.message` 均保留已分类
+`HostError` 的具体原因（如未预期文件名与处理建议）；未知异常仍使用通用提示，
+不输出原始异常或堆栈。无效状态不会被自动修复。
 
 ```sh
 pnpm link-cli

@@ -695,7 +695,7 @@ async function inspect(
         cause instanceof HostError && cause.code === "STATE_SNAPSHOT_BUSY"
           ? "blocked"
           : "invalid",
-        cause instanceof HostError && cause.code === "STATE_SNAPSHOT_BUSY"
+        cause instanceof HostError
           ? cause.message
           : "Local state or configuration is invalid or unprotected.",
         false,

@@ -856,6 +856,7 @@ export class IpfsStore implements IpfsClient, IpfsAccess {
           reclaimedBytes += await backend.removeBlock(key, signal);
           removedBlocks++;
         }
+        await backend.cleanupTempFiles(signal);
         return { removedBlocks, reclaimedBytes };
       },
       signal,

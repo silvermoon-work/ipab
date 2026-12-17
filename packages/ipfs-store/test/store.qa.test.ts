@@ -1,4 +1,12 @@
-import { mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import {
+  mkdtemp,
+  open,
+  readdir,
+  readFile,
+  rm,
+  utimes,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -7,6 +15,7 @@ import * as dagCbor from "@ipld/dag-cbor";
 import { CID } from "multiformats/cid";
 import { sha256 } from "multiformats/hashes/sha2";
 import { ContentError, IpfsStore } from "../src/index.js";
+import { SharedContent } from "../src/node.js";
 
 const tempDirs: string[] = [];
 
@@ -393,5 +402,136 @@ describe("ipfs-store QA edge cases", { tags: ["unit"] }, () => {
     };
 
     for (const file of files) dfs(file, []);
+  });
+
+  it("self-heals bitrot blocks on put() while keeping readBlock() fail-closed (ARCH-029)", async () => {
+    const dataDir = await makeTempDir("ipab-ipfs-qa-self-heal-");
+    const validBytes = new TextEncoder().encode("valid-block-payload");
+    const cid = await rawBlock(validBytes);
+    const blockPath = join(dataDir, "blocks", cid.toV1().toString());
+
+    const localOnly = new SharedContent(dataDir, undefined, 64);
+    try {
+      await localOnly.put(cid, validBytes);
+      // Simulate on-disk bitrot (wrong hash).
+      await writeFile(blockPath, new TextEncoder().encode("bitrot-bytes!"));
+
+      // readBlock() fails closed on corrupted local block.
+      await expect(localOnly.readBlock(cid.toString())).rejects.toThrow(
+        /verification/,
+      );
+
+      // Publishing verified bytes atomically heals the corrupted regular file.
+      await localOnly.put(cid, validBytes);
+      expect(await localOnly.readBlock(cid.toString())).toEqual(validBytes);
+
+      // Simulate oversized corrupted regular file (> blockBytes).
+      await writeFile(blockPath, new Uint8Array(128).fill(0x5a));
+      await expect(localOnly.readBlock(cid.toString())).rejects.toMatchObject({
+        code: "capacity_exceeded",
+      });
+      await localOnly.put(cid, validBytes);
+      expect(await localOnly.readBlock(cid.toString())).toEqual(validBytes);
+    } finally {
+      await localOnly.close();
+    }
+  });
+
+  it("cleans up stale .pending-* and .gc-trash-* files during gc() while preserving fresh .pending-* (ARCH-029)", async () => {
+    const dataDir = await makeTempDir("ipab-ipfs-qa-temp-cleanup-");
+    const store = new IpfsStore({ dataDir });
+    try {
+      const bytes = new TextEncoder().encode("pinned-block");
+      const cid = await rawBlock(bytes);
+      await store.put(cid, bytes);
+      await store.pin(cid);
+
+      const blocksDir = join(dataDir, "blocks");
+      const stalePending = join(blocksDir, ".pending-crashed-old");
+      const freshPending = join(blocksDir, ".pending-inflight-new");
+      const leftoverTrash = join(blocksDir, ".gc-trash-leftover");
+      await writeFile(stalePending, "stale");
+      await writeFile(freshPending, "fresh");
+      await writeFile(leftoverTrash, "trash");
+
+      const oneHourAgo = new Date(Date.now() - 60 * 60 * 1000);
+      await utimes(stalePending, oneHourAgo, oneHourAgo);
+
+      const result = await store.gc();
+      expect(result).toEqual({ removedBlocks: 0, reclaimedBytes: 0 });
+
+      const remaining = await readdir(blocksDir);
+      expect(remaining).toContain(cid.toV1().toString());
+      expect(remaining).toContain(".pending-inflight-new");
+      expect(remaining).not.toContain(".pending-crashed-old");
+      expect(remaining).not.toContain(".gc-trash-leftover");
+    } finally {
+      await store.close();
+    }
+  });
+
+  it("isolates readBlock() singleflight entries by source so distinct sources do not share failures (ARCH-029)", async () => {
+    const dataDir = await makeTempDir("ipab-ipfs-qa-singleflight-source-");
+    const payload = new TextEncoder().encode("source-specific-block");
+    const cid = await rawBlock(payload);
+    let releaseSlow!: () => void;
+    const slowGate = new Promise<void>((resolveGate) => {
+      releaseSlow = resolveGate;
+    });
+    const slowFailingSource = {
+      block: {
+        get: async () => {
+          await slowGate;
+          throw new Error("primary source failed");
+        },
+      },
+    };
+    const fastGoodSource = {
+      block: {
+        get: () => Promise.resolve(Uint8Array.from(payload)),
+      },
+    };
+    const shared = new SharedContent(dataDir, slowFailingSource);
+    try {
+      const slowRead = shared.readBlock(cid.toString(), {}, slowFailingSource);
+      const fastRead = shared.readBlock(cid.toString(), {}, fastGoodSource);
+
+      // Fast distinct source succeeds immediately without blocking on or failing with slowFailingSource.
+      expect(await fastRead).toEqual(payload);
+      releaseSlow();
+      await expect(slowRead).rejects.toThrow(/primary source failed/);
+    } finally {
+      releaseSlow();
+      await shared.close();
+    }
+  });
+
+  it("allows immediate re-publication after gc() removeBlock() even while a reader holds an open file handle (ARCH-029)", async () => {
+    const dataDir = await makeTempDir("ipab-ipfs-qa-delete-read-race-");
+    const store = new IpfsStore({ dataDir });
+    const payload = new TextEncoder().encode("concurrent-read-delete-payload");
+    const cid = await rawBlock(payload);
+    const blockPath = join(dataDir, "blocks", cid.toV1().toString());
+    let readerHandle: Awaited<ReturnType<typeof open>> | undefined;
+    try {
+      await store.put(cid, payload);
+      readerHandle = await open(blockPath, "r");
+
+      // GC removes the unpinned block while readerHandle is still open.
+      const gcResult = await store.gc();
+      expect(gcResult).toEqual({
+        removedBlocks: 1,
+        reclaimedBytes: payload.byteLength,
+      });
+
+      // Re-publishing the same CID while the old handle is still open must succeed
+      // without NTFS STATUS_DELETE_PENDING (EPERM/EACCES).
+      await store.put(cid, payload);
+      expect(await store.block.get(cid.toString())).toEqual(payload);
+    } finally {
+      await readerHandle?.close();
+      await store.gc().catch(() => {});
+      await store.close();
+    }
   });
 });

@@ -4314,6 +4314,7 @@ async function performCli(
           sessionId: launched.session.sessionId,
           runId: launched.session.runId,
           mode: "exec" as const,
+          reused: launched.reused,
           status: launched.session.status,
           appCid: launched.session.appCid,
           webUrl: effectiveWebUrl,
@@ -4325,7 +4326,7 @@ async function performCli(
         if (!waitForExit) {
           emit(
             basePayload,
-            `Started exec session ${launched.session.sessionId} (${launched.session.status})${effectiveWebUrl ? `: ${effectiveWebUrl}` : ""}`,
+            `${launched.reused ? "Reused" : "Started"} exec session ${launched.session.sessionId} (${launched.session.status})${effectiveWebUrl ? `: ${effectiveWebUrl}` : ""}`,
           );
           return 0;
         }

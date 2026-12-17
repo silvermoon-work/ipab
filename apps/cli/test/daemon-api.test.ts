@@ -2081,9 +2081,12 @@ describe("daemon HTTP loopback API and client", { tags: ["unit"] }, () => {
       views: [],
       reused: false,
     });
-    const exec = vi
-      .spyOn(registry, "execSession")
-      .mockResolvedValue({ session: registered, tools: [], views: [] });
+    const exec = vi.spyOn(registry, "execSession").mockResolvedValue({
+      session: registered,
+      tools: [],
+      views: [],
+      reused: false,
+    });
     try {
       const options = {
         swarm: "local",

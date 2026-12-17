@@ -178,7 +178,15 @@ ipab exec --no-browser --wait ./dist/app.car --help
   `--browser`，传 `--no-browser` 抑制弹浏览器，传 `--wait` 等待退出，传
   `--log` 记录 stdout/stderr 日志）。`open`
   接受 Swarm 路径、URI、CID 或本地 Bundle 目录/`.car` 快照。`exec` 在 `APP`
-  之后的所有参数原样透传给 App。
+  之后的所有参数原样透传给 App。App 可在 `ipab.yaml` 声明
+  `session: { singleton: true }`；同一 Daemon 下，相同规范 App CID（含显式
+  CID／`ipfs://<CID>`、解析到同一 CID 的 `ipab://` URI）共用活跃或 detached
+  会话，并发启动只创建一个实例。System Console 自声明此行为，`console.cid`
+  仅负责信任与 `builtin://console` 导航。MCP `session_exec` 与 CLI `--json` 返回
+  `reused`；关闭后可重新启动。
+  未传 App 参数时复用已有实例；再次传不同的非空参数会明确报错，须先显式关闭
+  原会话，避免静默丢弃参数。普通 exec App 保持每次独立启动。已有重复实例不会
+  自动关闭：优先复用活跃实例（否则优先最早打开的 detached 实例）。
 
 ### 模板管理（`ipab template`）
 
@@ -523,6 +531,8 @@ App 身份。不加载 JS 配置、不执行 hooks。
   `version: 1`），`config.resources`
   不得与该路径冲突。缺失或损坏时聚合器平滑降级，不阻断发现。
 - 可选顶层 `capabilities` 仅接受 `[]`（等同省略）或 `[session.embed]`。
+  可选独立顶层 `session: { singleton: true }` 声明 exec 单例，`false` 或省略
+  保持独立；构建写入规范 `resources/ipab-session.v1.json`，不是权限。
   默认 Node 与 `ipab-prebuild` 策略都经 `@ipab/cli/devtools` 的 `prepareApp`
   生成声明，再执行
   `ipab bundle assemble dist/prepared-app --output dist/app.car`。

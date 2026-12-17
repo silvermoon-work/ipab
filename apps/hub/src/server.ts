@@ -1,4 +1,9 @@
-import { randomBytes, randomUUID } from "node:crypto";
+import {
+  createHash,
+  randomBytes,
+  randomUUID,
+  timingSafeEqual,
+} from "node:crypto";
 import {
   mkdir,
   readdir,
@@ -137,6 +142,7 @@ export interface HubServerOptions {
   hubDir: string;
   host?: string;
   port?: number;
+  publicHost?: string;
   limits?: Partial<HubLimits>;
   trustProxy?: boolean | "cloudflare";
   allowJoinRequests?: boolean;
@@ -163,6 +169,54 @@ async function atomicWriteJson(path: string, value: unknown): Promise<void> {
   const tmp = `${path}.${randomUUID()}.tmp`;
   await writeFile(tmp, `${JSON.stringify(value, null, 2)}\n`, "utf8");
   await rename(tmp, path);
+}
+
+function constantTimeEqual(a: string, b: string): boolean {
+  const digestA = createHash("sha256").update(a, "utf8").digest();
+  const digestB = createHash("sha256").update(b, "utf8").digest();
+  return timingSafeEqual(digestA, digestB);
+}
+
+function normalizePublicHost(raw: string): string {
+  const trimmed = raw.trim().toLowerCase();
+  if (
+    !trimmed ||
+    trimmed.includes("://") ||
+    trimmed.includes("/") ||
+    trimmed.includes("@") ||
+    /\s/.test(trimmed)
+  ) {
+    throw new HubError(
+      400,
+      "INVALID_REQUEST",
+      `Invalid publicHost "${raw}". Expected host or host:port.`,
+    );
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(`http://${trimmed}`);
+  } catch {
+    throw new HubError(
+      400,
+      "INVALID_REQUEST",
+      `Invalid publicHost "${raw}". Expected host or host:port.`,
+    );
+  }
+  if (
+    parsed.pathname !== "/" ||
+    parsed.username ||
+    parsed.password ||
+    parsed.search ||
+    parsed.hash ||
+    !parsed.hostname
+  ) {
+    throw new HubError(
+      400,
+      "INVALID_REQUEST",
+      `Invalid publicHost "${raw}". Expected host or host:port.`,
+    );
+  }
+  return trimmed;
 }
 
 async function generateEd25519Identity(): Promise<Identity> {
@@ -350,6 +404,8 @@ export class HubEngine {
   );
   private readonly rateLimiter: SlidingWindowRateLimiter;
   private readonly trustProxy: boolean | "cloudflare";
+  private readonly publicHost: string | undefined;
+  private boundBootstrapHosts: ReadonlySet<string> | undefined;
   private readonly allowJoinRequests: boolean;
   private readonly joinCode: string | undefined;
   private readonly maxPendingRequests: number;
@@ -374,6 +430,10 @@ export class HubEngine {
     this.stagingPath = join(hubDir, "hub-staging.json");
     this.limits = { ...DEFAULT_HUB_LIMITS, ...(options.limits ?? {}) };
     this.trustProxy = options.trustProxy ?? false;
+    this.publicHost =
+      options.publicHost !== undefined
+        ? normalizePublicHost(options.publicHost)
+        : undefined;
     this.allowJoinRequests = options.allowJoinRequests ?? true;
     this.joinCode = options.joinCode;
     this.maxPendingRequests =
@@ -433,6 +493,33 @@ export class HubEngine {
 
   get joinNonceCacheSize(): number {
     return this.joinNonceCache.size;
+  }
+
+  setBoundListenAddress(host: string, port: number): void {
+    if (this.publicHost !== undefined || this.trustProxy) {
+      return;
+    }
+    const normalized = host.trim().toLowerCase();
+    if (normalized === "0.0.0.0" || normalized === "::" || normalized === "") {
+      return;
+    }
+    const allowed = new Set<string>();
+    if (normalized === "127.0.0.1") {
+      allowed.add(`127.0.0.1:${port}`);
+      allowed.add(`localhost:${port}`);
+    } else if (normalized === "localhost") {
+      allowed.add(`localhost:${port}`);
+      allowed.add(`127.0.0.1:${port}`);
+      allowed.add(`[::1]:${port}`);
+    } else if (normalized === "::1" || normalized === "[::1]") {
+      allowed.add(`[::1]:${port}`);
+      allowed.add(`localhost:${port}`);
+    } else if (normalized.includes(":") && !normalized.startsWith("[")) {
+      allowed.add(`[${normalized}]:${port}`);
+    } else {
+      allowed.add(`${normalized}:${port}`);
+    }
+    this.boundBootstrapHosts = allowed;
   }
 
   async close(): Promise<void> {
@@ -825,7 +912,7 @@ export class HubEngine {
     if (this.joinCode !== undefined) {
       if (
         typeof input.joinCode !== "string" ||
-        input.joinCode !== this.joinCode
+        !constantTimeEqual(input.joinCode, this.joinCode)
       ) {
         throw new HubError(
           403,
@@ -1788,10 +1875,26 @@ export class HubEngine {
         typeof req.headers.host === "string" && req.headers.host.trim()
           ? req.headers.host.trim()
           : undefined;
-      const bootstrapScope =
-        (isJoinCreate || isInfoGet) && hostHeader
-          ? bootstrapAuthScope(this.state.owner, hostHeader)
-          : undefined;
+      let bootstrapScope: string | undefined;
+      if (isJoinCreate || isInfoGet) {
+        if (this.publicHost !== undefined) {
+          bootstrapScope = bootstrapAuthScope(
+            this.state.owner,
+            this.publicHost,
+          );
+        } else if (hostHeader) {
+          const normalizedHost = hostHeader.toLowerCase();
+          if (
+            !this.boundBootstrapHosts ||
+            this.boundBootstrapHosts.has(normalizedHost)
+          ) {
+            bootstrapScope = bootstrapAuthScope(
+              this.state.owner,
+              normalizedHost,
+            );
+          }
+        }
+      }
 
       const auth = await verifyHubHttpRequestSignature({
         authorizationHeader:
@@ -2014,6 +2117,7 @@ export async function startHubServer(
   });
   const addr = server.address() as AddressInfo;
   const actualPort = addr.port;
+  engine.setBoundListenAddress(host, actualPort);
   const url = `http://${host}:${actualPort}`;
   return {
     url,

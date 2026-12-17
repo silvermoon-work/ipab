@@ -1,4 +1,5 @@
 import { mkdtemp, readFile, rm, unlink, writeFile } from "node:fs/promises";
+import { request as httpRequest } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import * as dagPb from "@ipld/dag-pb";
@@ -1473,8 +1474,9 @@ describe(
           owner.publicKey,
           encodeBlocksToCar(blocksByBundle.artifactV2),
         );
-        await expect(
-          server.engine.mutateFs(owner.publicKey, {
+        let missingErr: unknown;
+        try {
+          await server.engine.mutateFs(owner.publicKey, {
             idempotencyKey: "missing-artifact-refs",
             ops: [
               {
@@ -1484,14 +1486,16 @@ describe(
                 targetCid: artifactV2Cid,
               },
             ],
-          }),
-        ).rejects.toMatchObject({
-          status: 422,
-          code: "MISSING_BLOCKS",
-          details: {
-            missingCids: expect.arrayContaining([appCid, artifactV1Cid]),
-          },
-        });
+          });
+        } catch (cause) {
+          missingErr = cause;
+        }
+        expect(missingErr).toBeInstanceOf(HubError);
+        const missingHubErr = missingErr as HubError;
+        expect(missingHubErr.status).toBe(422);
+        expect(missingHubErr.code).toBe("MISSING_BLOCKS");
+        expect(missingHubErr.details?.missingCids).toContain(appCid);
+        expect(missingHubErr.details?.missingCids).toContain(artifactV1Cid);
 
         // 2. Upload all referenced blocks -> mutateFs succeeds and ALL JSON-referenced payloads survive GC
         await server.engine.putBlocksCar(
@@ -1587,11 +1591,17 @@ describe(
         // Simulate corrupted/missing reachable block (sourceCid) on disk
         await unlink(join(hubDir, "blocks", "blocks", sourceCid));
         nowMs += 200_000;
-        await expect(restarted.engine.gc()).rejects.toMatchObject({
-          status: 500,
-          code: "INCOMPLETE_CLOSURE",
-          details: { missingCids: expect.arrayContaining([sourceCid]) },
-        });
+        let gcErr: unknown;
+        try {
+          await restarted.engine.gc();
+        } catch (cause) {
+          gcErr = cause;
+        }
+        expect(gcErr).toBeInstanceOf(HubError);
+        const gcHubErr = gcErr as HubError;
+        expect(gcHubErr.status).toBe(500);
+        expect(gcHubErr.code).toBe("INCOMPLETE_CLOSURE");
+        expect(gcHubErr.details?.missingCids).toContain(sourceCid);
         expect(
           (
             await restarted.engine.hasBlocks(owner.publicKey, {
@@ -1707,6 +1717,194 @@ describe(
         expect(cf2.status).toBe(202);
       } finally {
         await cfServer.close();
+      }
+    });
+
+    it("prevents cross-Hub bootstrap replay via publicHost and bound listen host, and compares joinCode in constant time (ARCH-043)", async () => {
+      const dir = await makeTempDir();
+      const hubADir = join(dir, "hub-a");
+      const hubBDir = join(dir, "hub-b");
+      const owner = await createIdentity();
+      const applicant = await createIdentity();
+
+      await initHub({ hubDir: hubADir, name: "Hub A", ownerIdentity: owner });
+      await initHub({ hubDir: hubBDir, name: "Hub B", ownerIdentity: owner });
+
+      const sendRawHttp = (
+        port: number,
+        method: "GET" | "POST",
+        path: string,
+        headers: Record<string, string>,
+        body?: Buffer,
+      ): Promise<{ status: number; text: string }> =>
+        new Promise((resolve, reject) => {
+          const req = httpRequest(
+            { hostname: "127.0.0.1", port, method, path, headers },
+            (res) => {
+              const chunks: Buffer[] = [];
+              res.on("data", (c: Buffer) => chunks.push(c));
+              res.on("end", () => {
+                resolve({
+                  status: res.statusCode ?? 0,
+                  text: Buffer.concat(chunks).toString("utf8"),
+                });
+              });
+            },
+          );
+          req.on("error", reject);
+          if (body) req.write(body);
+          req.end();
+        });
+
+      // 1. Explicit publicHost binds bootstrapScope regardless of attacker-supplied Host header
+      const hubA = await startHubServer({
+        hubDir: hubADir,
+        host: "127.0.0.1",
+        port: 0,
+        publicHost: "hub-a.example.com",
+        joinCode: "exact-secret-code",
+      });
+      const hubB = await startHubServer({
+        hubDir: hubBDir,
+        host: "127.0.0.1",
+        port: 0,
+        publicHost: "hub-b.example.com",
+        joinCode: "exact-secret-code",
+      });
+      try {
+        const bodyBytes = Buffer.from(
+          JSON.stringify({ name: "Bob", joinCode: "exact-secret-code" }),
+          "utf8",
+        );
+        const signedForHubA = await signHubHttpRequest({
+          method: "POST",
+          pathAndQuery: "/v1/membership/requests/create",
+          owner: owner.publicKey,
+          host: "hub-a.example.com",
+          bodyBytes,
+          identity: applicant,
+        });
+
+        // Succeeds on Hub A
+        const onA = await sendRawHttp(
+          hubA.port,
+          "POST",
+          "/v1/membership/requests/create",
+          {
+            host: "hub-a.example.com",
+            authorization: signedForHubA,
+            "content-type": "application/json",
+            "content-length": String(bodyBytes.byteLength),
+          },
+          bodyBytes,
+        );
+        expect(onA.status).toBe(202);
+
+        // Replaying the EXACT signed request to Hub B with spoofed Host: hub-a.example.com -> 401 UNAUTHORIZED!
+        const replayedOnB = await sendRawHttp(
+          hubB.port,
+          "POST",
+          "/v1/membership/requests/create",
+          {
+            host: "hub-a.example.com",
+            authorization: signedForHubA,
+            "content-type": "application/json",
+            "content-length": String(bodyBytes.byteLength),
+          },
+          bodyBytes,
+        );
+        expect(replayedOnB.status).toBe(401);
+
+        // Legitimate request signed for hub-b.example.com succeeds on Hub B even behind a proxy rewriting Host
+        const signedForHubB = await signHubHttpRequest({
+          method: "POST",
+          pathAndQuery: "/v1/membership/requests/create",
+          owner: owner.publicKey,
+          host: "hub-b.example.com",
+          bodyBytes,
+          identity: applicant,
+        });
+        const legitimateOnB = await sendRawHttp(
+          hubB.port,
+          "POST",
+          "/v1/membership/requests/create",
+          {
+            host: `127.0.0.1:${hubB.port}`,
+            authorization: signedForHubB,
+            "content-type": "application/json",
+            "content-length": String(bodyBytes.byteLength),
+          },
+          bodyBytes,
+        );
+        expect(legitimateOnB.status).toBe(202);
+
+        // Constant-time joinCode rejects both shorter and same-length wrong codes
+        for (const wrongCode of ["short", "exact-secret-codx"]) {
+          const wrongBody = Buffer.from(
+            JSON.stringify({ name: "Bob", joinCode: wrongCode }),
+            "utf8",
+          );
+          const wrongSig = await signHubHttpRequest({
+            method: "POST",
+            pathAndQuery: "/v1/membership/requests/create",
+            owner: owner.publicKey,
+            host: "hub-b.example.com",
+            bodyBytes: wrongBody,
+            identity: applicant,
+          });
+          const res = await sendRawHttp(
+            hubB.port,
+            "POST",
+            "/v1/membership/requests/create",
+            {
+              host: "hub-b.example.com",
+              authorization: wrongSig,
+              "content-type": "application/json",
+              "content-length": String(wrongBody.byteLength),
+            },
+            wrongBody,
+          );
+          expect(res.status).toBe(403);
+        }
+      } finally {
+        await hubA.close();
+        await hubB.close();
+      }
+
+      // 2. Without publicHost on loopback servers, Hub B still rejects spoofed Host matching Hub A's port
+      const localA = await startHubServer({
+        hubDir: hubADir,
+        host: "127.0.0.1",
+        port: 0,
+      });
+      const localB = await startHubServer({
+        hubDir: hubBDir,
+        host: "127.0.0.1",
+        port: 0,
+      });
+      try {
+        const infoSigA = await signHubHttpRequest({
+          method: "GET",
+          pathAndQuery: "/v1/info",
+          owner: owner.publicKey,
+          host: `127.0.0.1:${localA.port}`,
+          bodyBytes: new Uint8Array(),
+          identity: owner,
+        });
+        const okA = await sendRawHttp(localA.port, "GET", "/v1/info", {
+          host: `127.0.0.1:${localA.port}`,
+          authorization: infoSigA,
+        });
+        expect(okA.status).toBe(200);
+
+        const spoofedOnB = await sendRawHttp(localB.port, "GET", "/v1/info", {
+          host: `127.0.0.1:${localA.port}`,
+          authorization: infoSigA,
+        });
+        expect(spoofedOnB.status).toBe(401);
+      } finally {
+        await localA.close();
+        await localB.close();
       }
     });
   },

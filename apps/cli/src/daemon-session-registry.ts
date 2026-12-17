@@ -2044,7 +2044,7 @@ export function startInProcessManagedApp(
       ],
       {
         stdio: ["ignore", "pipe", "pipe", "ipc"],
-        env: { ...process.env, IPAB_SESSION_EMBED_ALLOWLIST: undefined },
+        env: { ...process.env },
         serialization: "advanced",
         shell: false,
         windowsHide: true,

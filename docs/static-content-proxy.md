@@ -123,16 +123,20 @@ App 后端通过标准 ABI v1 `context.openChannel("ipab.static", { metadata })`
 
 ### 3.3 与 `/ui/r/` 视图 `viewGrant` 的联动
 
-- 未使用 `ipab.static` 且未启用 `session.embed`
-  的普通 App：**100% 保持原样**（无
-  `?viewGrant`、`Cache-Control: private, max-age=31536000, immutable`、`frame-src 'none'`）。
-- 启用 `ipab.static` 的会话自动签发绑定 `sessionId`、`runId`、`viewUri` 与
-  `path` 的 `?viewGrant=<key>`，读文件前后均校验，返回
+- 裸 `/ui/r/<cid>/...`（不带
+  `?viewGrant=`，含所有 JS/CSS/WASM/图片等子资源）**100% 保持原样**（`Cache-Control: private, max-age=31536000, immutable`、`frame-src 'none'`）；非法、过期、跨路径或已吊销的
+  `?viewGrant=` 统一返回 `404` + `no-store` + `frame-src 'none'`。
+- 普通活跃会话默认具备受限嵌入能力（`allowEmbedFrames: true`），HTML 入口携带绑定
+  `sessionId`、`runId`、`viewUri` 与 `path` 的 `?viewGrant=<key>`，返回
+  `Cache-Control: private, no-cache`，仅将 `frame-src` 放行至当前端口的回环
+  `/ui/r/`，不包含 `/ui/s/`。
+- 启用 `ipab.static` 的会话自动刷新
+  `?viewGrant=<key>`（读文件前后均校验），缓存策略升级为
   `Cache-Control: private, no-store`：
   - `assets` 档：仅在 `img-src` / `media-src` / `font-src` / `connect-src`
-    中追加本会话 `/ui/s/<token>/a/` 前缀，**`frame-src` 保持 `'none'`**。
+    中追加本会话 `/ui/s/<token>/a/` 前缀，不额外放行 `/ui/s/` 的 `frame-src`。
   - `document` 档：仅在 `frame-src` 中精确追加本会话 `/ui/s/<token>/d/`
-    前缀（不放行 `/ui/r/`）。
+    前缀（与 `allowEmbedFrames` 的 `/ui/r/` 放行彼此独立、互不提权）。
   - 当请求 `Host` 为 `localhost:<port>` 时，CSP 同时覆盖
     `http://localhost:<port>/ui/s/...` 与 `http://127.0.0.1:<port>/ui/s/...`。
 - 打开或关闭 `ipab.static` 通道时，旧的 `viewGrant` 自动失效并刷新。

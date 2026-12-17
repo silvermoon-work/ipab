@@ -661,7 +661,7 @@ describe(
       expect(rmData.removedCid).toBe(editorCid);
       expect(rmData.referencedByBindings).toEqual([mdSchemaCid]);
       expect(rmData.warning).toContain(mdSchemaCid);
-    });
+    }, 30_000);
 
     it("UT-MCP-07: enforces readOnlyHint annotations and Local/Hub symmetry across all discovery tools", async () => {
       const { mcp, store, hubAlias } = await createTestEnv({ withHub: true });

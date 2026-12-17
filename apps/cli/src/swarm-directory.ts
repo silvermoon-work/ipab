@@ -1,6 +1,5 @@
 import { CID } from "multiformats/cid";
 import { decodeSchema, openBundle, type BundleType } from "@ipab/bundle";
-import { readCapabilityDeclaration } from "./app-capabilities.js";
 import { appDescription, appSchemaCid } from "./app-definition.js";
 import {
   readDiscoveryDeclaration,
@@ -115,7 +114,6 @@ export interface AppInspectResult {
       { readonly name?: string; readonly description?: string }
     > | null;
     readonly sourceCid: string | null;
-    readonly embedCapability: "declared" | "missing" | "invalid";
   };
 }
 
@@ -217,7 +215,6 @@ interface DecodedAppStaticInfo {
   readonly discovery: AppStaticDiscovery | null;
   readonly discoveryStatus: "declared" | "missing" | "invalid";
   readonly discoveryError: string | null;
-  readonly embedCapability: "declared" | "missing" | "invalid";
   readonly supportedSchemaBlocks: ReadonlyMap<string, BundleType>;
   readonly metadataAvailable: boolean;
   readonly degradedReason: string | null;
@@ -437,7 +434,6 @@ async function decodeAppStatic(
     discovery: null,
     discoveryStatus: "missing",
     discoveryError: null,
-    embedCapability: "missing",
     supportedSchemaBlocks: new Map(),
     metadataAvailable: false,
     degradedReason: reason,
@@ -507,7 +503,6 @@ async function decodeAppStatic(
   const discoveryResult = await readDiscoveryDeclaration(bundle, signal);
   const discoveryError =
     discoveryResult.status === "invalid" ? discoveryResult.error : null;
-  const capabilityResult = await readCapabilityDeclaration(bundle, signal);
 
   let supportedSchemaBlocks: ReadonlyMap<string, BundleType> = new Map();
   let metadataAvailable = true;
@@ -546,7 +541,6 @@ async function decodeAppStatic(
     discovery: discoveryResult.discovery,
     discoveryStatus: discoveryResult.status,
     discoveryError,
-    embedCapability: capabilityResult.status,
     supportedSchemaBlocks,
     metadataAvailable,
     degradedReason,
@@ -932,7 +926,6 @@ export class SwarmDirectoryAggregator {
         icon: decoded.icon,
         i18n: decoded.i18n,
         sourceCid: decoded.sourceCid,
-        embedCapability: decoded.embedCapability,
       });
     }
 

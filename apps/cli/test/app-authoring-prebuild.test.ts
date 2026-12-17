@@ -130,7 +130,7 @@ describe("App-first authoring prebuild", { tags: ["release-e2e"] }, () => {
   );
 
   it.each(["node", "ipab-prebuild"])(
-    "builds the exact optional embed declaration with %s",
+    "TC-07: rejects top-level capabilities while preserving discovery.capabilities and omitting ipab-capabilities.v1.json with %s",
     { timeout: 90_000 },
     async (strategy) => {
       const prebuilt = strategy === "ipab-prebuild";
@@ -142,7 +142,8 @@ describe("App-first authoring prebuild", { tags: ["release-e2e"] }, () => {
         parse(await readFile(configPath, "utf8")) as unknown,
         "config",
       );
-      const path = "resources/ipab-capabilities.v1.json";
+      const capabilityPath = "resources/ipab-capabilities.v1.json";
+      const discoveryPath = "resources/ipab-discovery.v1.json";
       const build = async (overrides: Record<string, unknown>) => {
         await writeFile(configPath, stringify({ ...config, ...overrides }));
         const prepared = await prepareApp(project, {
@@ -181,71 +182,58 @@ describe("App-first authoring prebuild", { tags: ["release-e2e"] }, () => {
         expect(bundle.cid.toString()).toBe(assembled.cid.toString());
         return bundle;
       };
+
+      // Variant C: standard build generates no ipab-capabilities.v1.json
       const baseline = await build({});
-      const empty = await build({ capabilities: [] });
-      expect(empty.cid.toString()).toBe(baseline.cid.toString());
-      expect(empty.files).not.toContain(path);
-      const requested = await build({ capabilities: ["session.embed"] });
-      expect(requested.files).toEqual([...baseline.files, path].sort());
-      expect(requested.schemaKey).toBe(appSchemaCid.toString());
-      const contents = async (bundle: typeof requested, name: string) =>
-        Buffer.from(
-          await new Response(await bundle.readFile(name)).arrayBuffer(),
-        );
-      expect(await contents(requested, path)).toEqual(
-        Buffer.from('{"version":1,"capabilities":["session.embed"]}\n'),
-      );
-      for (const file of baseline.files)
-        expect(await contents(requested, file)).toEqual(
-          await contents(baseline, file),
-        );
-      if (!prebuilt) return;
-      const name = "ipab-capabilities.v1.json";
-      const script = join(project, "compile.cjs");
-      await writeFile(
-        script,
-        `${await readFile(script, "utf8")}\nwriteFileSync(join(out, "${name}"),"legacy");`,
-      );
-      const legacy = await build({ resources: [name] });
-      expect((await contents(legacy, path)).toString()).toBe("legacy");
+      expect(baseline.schemaKey).toBe(appSchemaCid.toString());
+      expect(baseline.files).not.toContain(capabilityPath);
+
+      // Variant B: discovery.capabilities is preserved and ipab-capabilities.v1.json is not generated
+      const withDiscovery = await build({
+        discovery: { capabilities: ["read", "edit"] },
+      });
+      expect(withDiscovery.files).toContain(discoveryPath);
+      expect(withDiscovery.files).not.toContain(capabilityPath);
+      const discoveryText = await new Response(
+        await withDiscovery.readFile(discoveryPath),
+      ).text();
+      expect(JSON.parse(discoveryText)).toMatchObject({
+        capabilities: ["edit", "read"],
+      });
     },
   );
 
-  it("rejects invalid and nested declarations and resource root conflicts before prebuild", async () => {
+  it("TC-07: rejects top-level and nested capabilities fields in ipab.yaml before prebuild", async () => {
     await dualEntryProject(project, buildSignal);
     const configPath = join(project, "ipab.yaml");
     const config = object(
       parse(await readFile(configPath, "utf8")) as unknown,
       "config",
     );
-    const reject = async (overrides: Record<string, unknown>) => {
+    const reject = async (
+      overrides: Record<string, unknown>,
+      pattern: RegExp,
+    ) => {
       await writeFile(configPath, stringify({ ...config, ...overrides }));
       await expect(buildProject({ includeSource: false })).rejects.toThrow(
-        /capabilit|Invalid App metadata fields/i,
+        pattern,
       );
     };
-    for (const capabilities of [
-      null,
-      "session.embed",
-      [true],
-      ["session.embed", "session.embed"],
-      ["Session.embed"],
-      ["unknown"],
-      ["embed-session"],
-      ["daemon.observe"],
-      ["session.close"],
-      ["session.note.edit"],
-      ["session.open"],
-      ["session.spawn"],
-    ])
-      await reject({ capabilities });
-    await reject({ app: { capabilities: ["session.embed"] } });
-    for (const name of [
-      "ipab-capabilities.v1.json",
-      "IPAB-Capabilities.v1.JSON",
-      "ipab-capabilities.v1.json/index.html",
-    ])
-      await reject({ capabilities: ["session.embed"], resources: [name] });
+    for (const capabilities of [[], ["session.embed"], null, "session.embed"]) {
+      await writeFile(configPath, stringify({ ...config, capabilities }));
+      try {
+        await buildProject({ includeSource: false });
+        expect.unreachable("expected top-level capabilities to be rejected");
+      } catch (error) {
+        const msg = error instanceof Error ? error.message : String(error);
+        expect(msg).toMatch(/unknown fields are not supported/i);
+        expect(msg).not.toMatch(/optional[^\n]*capabilities/i);
+      }
+    }
+    await reject(
+      { app: { capabilities: ["session.embed"] } },
+      /Invalid App metadata fields/i,
+    );
   });
 
   it(

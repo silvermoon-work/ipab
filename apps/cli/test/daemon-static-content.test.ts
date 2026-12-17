@@ -422,7 +422,9 @@ describe(
       }
     });
 
-    async function setupHarness() {
+    async function setupHarness(options?: {
+      readonly isRunEmbedCapable?: (runId: string, appCid: string) => boolean;
+    }) {
       const workDir = await mkdtemp(join(tmpdir(), "ipab-static-content-"));
       const store = new IpfsStore({ dataDir: join(workDir, "store") });
       const retainedCids: Array<{ runId: string; cid: string }> = [];
@@ -431,6 +433,9 @@ describe(
       const registry = new SessionRegistry({
         stateDir: join(workDir, "state"),
         getDaemonPort: () => port,
+        ...(options?.isRunEmbedCapable
+          ? { isRunEmbedCapable: options.isRunEmbedCapable }
+          : {}),
         runHost: {
           readStaticContentNode: async (path, options) => {
             try {
@@ -963,6 +968,129 @@ describe(
       expect(registry.resolveViewFramePath("sess-1", "ui://app/main")).toBe(
         barePath,
       );
+    });
+
+    it("TC-06: combines startup default allowEmbedFrames with ipab.static document mode and revokes grants on channel transitions", async () => {
+      const { store, registry, port } = await setupHarness({
+        isRunEmbedCapable: () => true,
+      });
+      const assetBundleCid = await putUnixfsDirectory(store, {
+        "index.html": Buffer.from("<!doctype html><p>embed+static</p>", "utf8"),
+      });
+
+      const sessionsMap = (
+        registry as unknown as {
+          sessions: Map<string, Record<string, unknown>>;
+        }
+      ).sessions;
+      sessionsMap.set("sess-embed", {
+        sessionId: "sess-embed",
+        runId: "sess-embed",
+        mode: "open",
+        origin: "daemon",
+        status: "active",
+        appCid: assetBundleCid.toV1().toString(),
+        assetsBundleCid: assetBundleCid.toV1().toString(),
+        assetsBundleCids: [assetBundleCid.toV1().toString()],
+        views: [
+          {
+            uri: "ui://app/main",
+            name: "Main",
+            assetEntry: "index.html",
+          },
+        ],
+        invalidAssetRootViewUris: new Set<string>(),
+        resolvedAssetBundles: new Map([
+          [
+            "resources/mcp",
+            {
+              assetsBundleCid: assetBundleCid.toV1().toString(),
+              htmlEntries: ["index.html"],
+            },
+          ],
+        ]),
+        inlineAssetViews: new Map<string, { cid: string; bytes: Uint8Array }>(),
+        embeddedViewports: new Map(),
+      });
+
+      (
+        registry as unknown as {
+          runHost: {
+            readAssetBundleFile?: (
+              cid: string,
+              rel: string,
+            ) => Promise<{ kind: "file"; bytes: Uint8Array }>;
+          };
+        }
+      ).runHost.readAssetBundleFile = async (cid, rel) => {
+        const node = await store.read(`${cid}/${rel}`);
+        if (node.type === "directory") throw new Error("dir");
+        const chunks: Uint8Array[] = [];
+        for await (const c of node.content()) chunks.push(c);
+        return { kind: "file", bytes: Buffer.concat(chunks) };
+      };
+
+      // Step 1: Startup default allowEmbedFrames -> ?viewGrant=<grant1>, private, no-cache, /ui/r/ only
+      const grant1Path = registry.resolveViewFramePath(
+        "sess-embed",
+        "ui://app/main",
+      );
+      expect(grant1Path).toContain("?viewGrant=");
+      const res1 = await rawHttpGet(port, grant1Path!);
+      expect(res1.status).toBe(200);
+      expect(res1.headers["cache-control"]).toBe("private, no-cache");
+      const csp1 = String(res1.headers["content-security-policy"]);
+      expect(csp1).toContain(`http://127.0.0.1:${String(port)}/ui/r/`);
+      expect(csp1).toContain(`http://localhost:${String(port)}/ui/r/`);
+      expect(csp1).not.toContain("/ui/s/");
+
+      // Step 2: Open ipab.static document mode -> grant1 revoked (404 + no-store), grant2 gets private, no-store + /ui/r/ + /ui/s/<token>/d/
+      const channel = createMockChannelPair();
+      await registry
+        .createStaticContentChannel("sess-embed", "sess-embed")
+        .onOpen(channel.serverEndpoint, {
+          appCid: assetBundleCid.toString(),
+          metadata: { modes: ["assets", "document"] },
+          signal: new AbortController().signal,
+        });
+      const grant1Revoked = await rawHttpGet(port, grant1Path!);
+      expect(grant1Revoked.status).toBe(404);
+      expect(grant1Revoked.headers["cache-control"]).toBe("no-store");
+
+      const grant2Path = registry.resolveViewFramePath(
+        "sess-embed",
+        "ui://app/main",
+      );
+      expect(grant2Path).toContain("?viewGrant=");
+      expect(grant2Path).not.toBe(grant1Path);
+      const grantInfo =
+        registry.staticContentRegistry.getSessionGrantInfo("sess-embed")!;
+      const res2 = await rawHttpGet(port, grant2Path!);
+      expect(res2.status).toBe(200);
+      expect(res2.headers["cache-control"]).toBe("private, no-store");
+      const csp2 = String(res2.headers["content-security-policy"]);
+      expect(csp2).toContain(`http://127.0.0.1:${String(port)}/ui/r/`);
+      expect(csp2).toContain(
+        `http://127.0.0.1:${String(port)}${grantInfo.documentPrefix!}`,
+      );
+
+      // Step 3: Close ipab.static -> grant2 revoked (404 + no-store), grant3 falls back to private, no-cache + /ui/r/ only
+      await channel.close();
+      const grant2Revoked = await rawHttpGet(port, grant2Path!);
+      expect(grant2Revoked.status).toBe(404);
+      expect(grant2Revoked.headers["cache-control"]).toBe("no-store");
+
+      const grant3Path = registry.resolveViewFramePath(
+        "sess-embed",
+        "ui://app/main",
+      );
+      expect(grant3Path).toContain("?viewGrant=");
+      const res3 = await rawHttpGet(port, grant3Path!);
+      expect(res3.status).toBe(200);
+      expect(res3.headers["cache-control"]).toBe("private, no-cache");
+      const csp3 = String(res3.headers["content-security-policy"]);
+      expect(csp3).toContain(`http://127.0.0.1:${String(port)}/ui/r/`);
+      expect(csp3).not.toContain("/ui/s/");
     });
 
     it("enforces per-session mount limits and immediately revokes on session termination", async () => {

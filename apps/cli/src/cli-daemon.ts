@@ -1141,7 +1141,7 @@ export async function runPreparedApp(
       ],
       {
         stdio: ["inherit", "pipe", logs ? "pipe" : "inherit", "ipc"],
-        env: { ...process.env, IPAB_SESSION_EMBED_ALLOWLIST: undefined },
+        env: { ...process.env },
         serialization: "advanced",
         shell: false,
       },

@@ -107,7 +107,7 @@ async function createAppBundle(
     readonly rawDiscovery?: string;
     readonly author?: { name: string; email?: string };
     readonly license?: string;
-    readonly embedCapability?: boolean;
+    readonly extraFiles?: Readonly<Record<string, string | Uint8Array>>;
   },
 ): Promise<string> {
   const files: Record<string, string | Uint8Array> = {
@@ -147,9 +147,8 @@ async function createAppBundle(
     if (decl) files[discoveryResourcePath] = decl;
   }
 
-  if (options.embedCapability) {
-    files["resources/ipab-capabilities.v1.json"] =
-      '{"version":1,"capabilities":["session.embed"]}\n';
+  if (options.extraFiles) {
+    Object.assign(files, options.extraFiles);
   }
 
   files["app.json"] = JSON.stringify({
@@ -771,7 +770,6 @@ describe(
           supportedTypes: [richType],
           author: { name: "Alice", email: "alice@example.com" },
           license: "MIT",
-          embedCapability: true,
         });
         const skillCid = await createSkillBundle(store, {
           name: "rich-skill",
@@ -811,7 +809,7 @@ describe(
           email: "alice@example.com",
         });
         expect(appInspect.app.license).toBe("MIT");
-        expect(appInspect.app.embedCapability).toBe("declared");
+        expect("embedCapability" in appInspect.app).toBe(false);
 
         const bindingInspect = await agg.inspectBinding(
           source,

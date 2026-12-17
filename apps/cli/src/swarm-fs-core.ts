@@ -223,6 +223,8 @@ export interface SwarmFsStatResult {
   size: number | null;
   entryCount?: number;
   isBundle?: boolean;
+  entryFile?: string;
+  title?: string;
   virtual: boolean;
   readOnly: boolean;
   snapshotVersion: "unixfs" | "cid";

@@ -884,6 +884,8 @@ export class DaemonClient {
         directory?: string;
         filesWritten?: number;
         bytesWritten?: number;
+        entryFile?: string;
+        title?: string;
       }>("POST", "/v1/store/export", params, options),
 
     usage: (options?: DaemonRequestOptions) =>
@@ -1052,6 +1054,7 @@ export class DaemonClient {
         path?: string | undefined;
         offset?: number | undefined;
         limit?: number | undefined;
+        entry?: boolean | undefined;
         raw?: boolean | undefined;
         refresh?: boolean | undefined;
       },

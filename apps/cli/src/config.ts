@@ -23,6 +23,7 @@ export type Source = "flag" | "env" | "user" | "default";
 export interface GlobalOptions {
   swarm?: string;
   stateDir?: string;
+  storeDataDir?: string;
   json: boolean;
 }
 export interface ConfigItem {
@@ -425,12 +426,31 @@ export function effectiveConfig(
   return result;
 }
 
+export function storeDataDirOverride(
+  flags?: Pick<GlobalOptions, "storeDataDir">,
+  env: NodeJS.ProcessEnv = process.env,
+): string | undefined {
+  const fromFlag = flags?.storeDataDir?.trim();
+  if (fromFlag) return resolve(fromFlag);
+  const fromEnv = env.IPAB_STORE_DIR?.trim();
+  if (fromEnv) return resolve(fromEnv);
+  return undefined;
+}
+
 export async function storeConfiguration(
   gateway: ConfigValue,
   env: NodeJS.ProcessEnv = process.env,
+  storeDataDir?: string,
 ): Promise<StoreConfiguration> {
+  const dataDir = storeDataDirOverride(
+    storeDataDir !== undefined ? { storeDataDir } : undefined,
+    env,
+  );
   const config = await readContentConfiguration(
-    gateway === null ? {} : { gateway: publicUrl(String(gateway)) },
+    {
+      ...(gateway === null ? {} : { gateway: publicUrl(String(gateway)) }),
+      ...(dataDir !== undefined ? { dataDir } : {}),
+    },
     undefined,
     env,
   );

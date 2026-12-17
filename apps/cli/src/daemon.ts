@@ -1,7 +1,7 @@
 import { spawn } from "node:child_process";
 import { randomBytes, timingSafeEqual } from "node:crypto";
 import { realpathSync } from "node:fs";
-import { lstat, mkdir, open, rename, unlink } from "node:fs/promises";
+import { lstat, mkdir, open, readFile, rename, unlink } from "node:fs/promises";
 import {
   createServer,
   request as httpRequest,
@@ -1082,6 +1082,25 @@ export async function serveDaemon(
   return closeReadiness;
 }
 
+async function readDaemonLogTail(
+  logfile: string,
+  maxLines = 10,
+  maxBytes = 16 * 1024,
+): Promise<string> {
+  try {
+    const content = await readFile(logfile, "utf8");
+    const slice =
+      content.length > maxBytes ? content.slice(-maxBytes) : content;
+    const lines = slice
+      .split(/\r?\n/)
+      .map((line) => line.trimEnd())
+      .filter((line) => line.length > 0);
+    return lines.slice(-maxLines).join("\n");
+  } catch {
+    return "";
+  }
+}
+
 export async function ensureDaemon(
   stateDir: string,
   env: NodeJS.ProcessEnv,
@@ -1163,8 +1182,9 @@ export async function ensureDaemon(
           child.kill();
         }
       }
+      const logTail = await readDaemonLogTail(logfile, 10);
       throw new HostError(
-        `Could not start background IPAB daemon. Inspect ${logfile}. ${cause instanceof Error ? cause.message : String(cause)}`,
+        `Could not start background IPAB daemon. Inspect ${logfile}. ${cause instanceof Error ? cause.message : String(cause)}${logTail ? `\nRecent daemon.log output:\n${logTail}` : ""}`,
       );
     } finally {
       child.removeListener("error", onError);

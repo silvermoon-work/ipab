@@ -1,13 +1,22 @@
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { lstat, mkdir, rmdir, unlink, writeFile } from "node:fs/promises";
+import {
+  lstat,
+  mkdir,
+  readFile,
+  rmdir,
+  unlink,
+  writeFile,
+} from "node:fs/promises";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { join, resolve } from "node:path";
 import { CID } from "multiformats/cid";
 import {
+  bundleLimits,
   ContentBundleError,
   decodeSchema,
   openBundle,
+  parseBundleManifest,
   type BundleCardPreview,
 } from "@ipab/bundle";
 import {
@@ -182,7 +191,7 @@ import {
   statSwarmFsPath,
   swarmRootSkipFiles,
 } from "./swarm-fs.js";
-import type { UnixfsMutation } from "./unixfs-tree.js";
+import { resolveUnixfsPath, type UnixfsMutation } from "./unixfs-tree.js";
 import {
   accountProfile,
   artifactType,
@@ -1051,6 +1060,135 @@ export type DaemonCardPreviewBatchItem =
       readonly cardPreview: null;
       readonly error: { readonly code: string; readonly message: string };
     };
+
+type ResolvedBundleEntry =
+  | {
+      readonly kind: "bundle";
+      readonly title: string;
+      readonly entryFile: string;
+      readonly contentCid: string;
+      readonly entryCid: string | null;
+      readonly unwrapped: boolean;
+    }
+  | {
+      readonly kind: "direct-file";
+      readonly contentCid: string;
+      readonly entryCid: string;
+      readonly unwrapped: true;
+    };
+
+async function readSmallUnixfsFile(
+  store: IpfsStore,
+  cidStr: string,
+  maxBytes: number,
+  signal?: AbortSignal,
+): Promise<Uint8Array | null> {
+  try {
+    const cidObj = CID.parse(cidStr);
+    const blockBytes = await store.block.get(
+      cidStr,
+      signal ? { signal } : undefined,
+    );
+    const meta = inspectBlockMetadata(cidObj, blockBytes);
+    if (meta.kind !== "file" && meta.kind !== "raw") return null;
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    for await (const chunk of readCatStream(store, cidStr, meta.kind, {
+      limit: maxBytes + 1,
+      ...(signal ? { signal } : {}),
+    })) {
+      total += chunk.byteLength;
+      if (total > maxBytes) return null;
+      chunks.push(chunk);
+    }
+    return Buffer.concat(chunks);
+  } catch {
+    return null;
+  }
+}
+
+async function inspectBundleEntry(
+  store: IpfsStore,
+  targetCid: string,
+  options: { unwrapArtifact: boolean; signal?: AbortSignal },
+): Promise<ResolvedBundleEntry | null> {
+  let currentCid: CID;
+  try {
+    currentCid = CID.parse(targetCid).toV1();
+  } catch {
+    return null;
+  }
+  let unwrapped = false;
+  if (options.unwrapArtifact) {
+    try {
+      const value = await artifactValue(store, currentCid.toString());
+      const resolvedCid = CID.parse(value).toV1();
+      if (!resolvedCid.equals(currentCid)) {
+        currentCid = resolvedCid;
+        unwrapped = true;
+      }
+    } catch {
+      // Not an IPAB Artifact pointer wrapper; inspect currentCid directly.
+    }
+  }
+  try {
+    const manifestCid = await resolveUnixfsPath(
+      store,
+      currentCid,
+      ".bundle.yaml",
+    );
+    if (!manifestCid) {
+      if (unwrapped) {
+        const blockBytes = await store.block.get(
+          currentCid.toString(),
+          options.signal ? { signal: options.signal } : undefined,
+        );
+        const meta = inspectBlockMetadata(currentCid, blockBytes);
+        if (meta.kind === "file" || meta.kind === "raw") {
+          return {
+            kind: "direct-file",
+            contentCid: currentCid.toString(),
+            entryCid: currentCid.toString(),
+            unwrapped: true,
+          };
+        }
+      }
+      return null;
+    }
+    const manifestBytes = await readSmallUnixfsFile(
+      store,
+      manifestCid.toV1().toString(),
+      bundleLimits.manifestBytes,
+      options.signal,
+    );
+    if (!manifestBytes) return null;
+    const manifest = parseBundleManifest(manifestBytes);
+    const entryCid = await resolveUnixfsPath(store, currentCid, manifest.entry);
+    return {
+      kind: "bundle",
+      title: manifest.title,
+      entryFile: manifest.entry,
+      contentCid: currentCid.toString(),
+      entryCid: entryCid ? entryCid.toV1().toString() : null,
+      unwrapped,
+    };
+  } catch {
+    return null;
+  }
+}
+
+async function readExportedBundleManifest(
+  destination: string,
+): Promise<{ entryFile: string; title: string } | null> {
+  try {
+    const bytes = await readFile(join(destination, ".bundle.yaml"));
+    if (bytes.byteLength > bundleLimits.manifestBytes) return null;
+    const manifest = parseBundleManifest(bytes);
+    return { entryFile: manifest.entry, title: manifest.title };
+  } catch {
+    return null;
+  }
+}
 
 export class DaemonService {
   readonly stateDir: string;
@@ -4480,9 +4618,16 @@ export class DaemonService {
             ...(refresh !== undefined ? { refresh } : {}),
             signal,
           });
+          const bundleMeta =
+            exported.kind === "bundle"
+              ? await readExportedBundleManifest(exported.destination)
+              : null;
           return {
             target,
             ...exported,
+            ...(bundleMeta
+              ? { entryFile: bundleMeta.entryFile, title: bundleMeta.title }
+              : {}),
           };
         }
       }
@@ -4598,10 +4743,20 @@ export class DaemonService {
           ...(sourcePath !== undefined ? { sourcePath } : {}),
           signal,
         });
+        const bundleMeta =
+          exported.kind === "bundle"
+            ? await inspectBundleEntry(source, exported.cid, {
+                unwrapArtifact: false,
+                signal,
+              })
+            : null;
         return {
           target,
           swarm: resolvedSwarm,
           ...exported,
+          ...(bundleMeta?.kind === "bundle"
+            ? { entryFile: bundleMeta.entryFile, title: bundleMeta.title }
+            : {}),
           directory: exported.destination,
         };
       } finally {
@@ -6140,6 +6295,8 @@ export class DaemonService {
         truncated: boolean;
         seq: number;
         headCid: string;
+        entryFile?: string;
+        title?: string;
         offline?: true;
       }
     | {
@@ -6153,6 +6310,8 @@ export class DaemonService {
         offset: number;
         limit: number | undefined;
         raw: boolean;
+        entryFile?: string;
+        title?: string;
       }
   > {
     const resolved = await this.resolveFsReadRequest(body, {
@@ -6183,8 +6342,10 @@ export class DaemonService {
       }
       limit = rawLimit;
     }
+    const entry = optionalBoolean(body, "entry") ?? false;
     const raw = optionalBoolean(body, "raw") ?? false;
     const refresh = optionalBoolean(body, "refresh");
+    const unwrapBundleEntry = entry || !raw;
 
     if (
       (resolved.mode === "swarm" && resolved.target.kind === "hub") ||
@@ -6199,36 +6360,104 @@ export class DaemonService {
               }
             ).entry
           : resolved.hubHint!;
-      const catResult = await this.hubManager.fsCat(hubEntry.alias, {
-        ...(resolved.mode === "cid"
-          ? {
-              cid: resolved.rootCid,
-              ...(resolved.subpath ? { subpath: resolved.subpath } : {}),
+      try {
+        const catResult = await this.hubManager.fsCat(hubEntry.alias, {
+          ...(resolved.mode === "cid"
+            ? {
+                cid: resolved.rootCid,
+                ...(resolved.subpath ? { subpath: resolved.subpath } : {}),
+              }
+            : { path: resolved.path }),
+          offset,
+          ...(limit !== undefined ? { limit } : {}),
+          raw,
+          ...(refresh !== undefined ? { refresh } : {}),
+          ...(signal ? { signal } : {}),
+        });
+        return {
+          mode: "hub",
+          bytes: catResult.bytes,
+          cid: catResult.cid,
+          kind: catResult.kind,
+          size: catResult.size,
+          path: catResult.path,
+          swarm: catResult.swarm,
+          alias: catResult.alias,
+          offset: catResult.offset,
+          limit,
+          raw,
+          truncated: catResult.truncated,
+          seq: catResult.seq,
+          headCid: catResult.headCid,
+          ...(catResult.offline ? { offline: true as const } : {}),
+        };
+      } catch (hubErr) {
+        if (
+          unwrapBundleEntry &&
+          hubErr instanceof HostError &&
+          hubErr.code === "IS_DIRECTORY" &&
+          resolved.mode === "swarm"
+        ) {
+          const hubStat = await this.hubManager.fsStat(hubEntry.alias, {
+            path: resolved.path,
+            ...(refresh !== undefined ? { refresh } : {}),
+            ...(signal ? { signal } : {}),
+          });
+          if (hubStat.kind === "directory" && hubStat.isBundle && hubStat.cid) {
+            const ctx = await this.createSwarmContext(diagnostic, {
+              forceRefresh: refresh,
+            });
+            try {
+              await this.hubManager.bridgeCidToStore(
+                hubEntry,
+                hubStat.cid,
+                ctx.store,
+                ...(signal ? [{ signal }] : []),
+              );
+              const bundleEntry = await inspectBundleEntry(
+                ctx.store,
+                hubStat.cid,
+                {
+                  unwrapArtifact: true,
+                  ...(signal ? { signal } : {}),
+                },
+              );
+              if (bundleEntry?.entryCid) {
+                const entryCidObj = CID.parse(bundleEntry.entryCid);
+                const blockBytes = await ctx.store.block.get(
+                  bundleEntry.entryCid,
+                  signal ? { signal } : undefined,
+                );
+                const meta = inspectBlockMetadata(entryCidObj, blockBytes);
+                if (meta.kind === "file" || meta.kind === "raw") {
+                  return {
+                    mode: "local",
+                    ctx,
+                    cid: bundleEntry.entryCid,
+                    kind: meta.kind,
+                    size: meta.fileSize ?? meta.size,
+                    path: hubStat.path,
+                    swarm: hubEntry.url,
+                    offset,
+                    limit,
+                    raw,
+                    ...(bundleEntry.kind === "bundle"
+                      ? {
+                          entryFile: bundleEntry.entryFile,
+                          title: bundleEntry.title,
+                        }
+                      : {}),
+                  };
+                }
+              }
+            } catch {
+              // Fall through to original IS_DIRECTORY error after cleanup.
             }
-          : { path: resolved.path }),
-        offset,
-        ...(limit !== undefined ? { limit } : {}),
-        raw,
-        ...(refresh !== undefined ? { refresh } : {}),
-        ...(signal ? { signal } : {}),
-      });
-      return {
-        mode: "hub",
-        bytes: catResult.bytes,
-        cid: catResult.cid,
-        kind: catResult.kind,
-        size: catResult.size,
-        path: catResult.path,
-        swarm: catResult.swarm,
-        alias: catResult.alias,
-        offset: catResult.offset,
-        limit,
-        raw,
-        truncated: catResult.truncated,
-        seq: catResult.seq,
-        headCid: catResult.headCid,
-        ...(catResult.offline ? { offline: true as const } : {}),
-      };
+            await this.finishSwarmContext(ctx);
+          }
+        }
+        throw hubErr;
+      }
     }
 
     const ctx = await this.createSwarmContext(diagnostic, {
@@ -6255,6 +6484,54 @@ export class DaemonService {
       }
 
       if (stat.kind === "directory") {
+        if (unwrapBundleEntry && stat.isBundle && stat.cid) {
+          const bundleEntry = await inspectBundleEntry(ctx.store, stat.cid, {
+            unwrapArtifact: true,
+            ...(signal ? { signal } : {}),
+          });
+          if (bundleEntry?.entryCid) {
+            const entryCidObj = CID.parse(bundleEntry.entryCid);
+            const blockBytes = await ctx.store.block.get(
+              bundleEntry.entryCid,
+              signal ? { signal } : undefined,
+            );
+            const meta = inspectBlockMetadata(entryCidObj, blockBytes);
+            if (meta.kind === "directory") {
+              throw new HostError(
+                `Bundle entry "${bundleEntry.kind === "bundle" ? bundleEntry.entryFile : bundleEntry.entryCid}" is a directory. Use "ipab fs ls ${resolved.displayTarget}" to list entries.`,
+                1,
+                "IS_DIRECTORY",
+                "state",
+              );
+            }
+            if ((meta.kind === "cbor" || meta.kind === "other") && !raw) {
+              throw new HostError(
+                `Target is a ${meta.kind} IPLD block, not a UnixFS file. Pass --raw to output raw block bytes.`,
+                1,
+                "NOT_A_FILE",
+                "state",
+              );
+            }
+            return {
+              mode: "local",
+              ctx,
+              cid: bundleEntry.entryCid,
+              kind: meta.kind,
+              size: meta.fileSize ?? meta.size,
+              path: stat.path,
+              swarm: stat.swarm,
+              offset,
+              limit,
+              raw,
+              ...(bundleEntry.kind === "bundle"
+                ? {
+                    entryFile: bundleEntry.entryFile,
+                    title: bundleEntry.title,
+                  }
+                : {}),
+            };
+          }
+        }
         throw new HostError(
           `Target is a directory. Use "ipab fs ls ${resolved.displayTarget}" to list entries.`,
           1,
@@ -6344,6 +6621,12 @@ export class DaemonService {
         "x-ipab-swarm": resolved.swarm
           ? encodeURIComponent(resolved.swarm)
           : "",
+        ...(resolved.entryFile
+          ? { "x-ipab-entry-file": encodeURIComponent(resolved.entryFile) }
+          : {}),
+        ...(resolved.title
+          ? { "x-ipab-title": encodeURIComponent(resolved.title) }
+          : {}),
       });
 
       for await (const chunk of readCatStream(
@@ -6653,27 +6936,55 @@ export class DaemonService {
         allowEmpty: true,
       });
       if (resolved.mode === "swarm" && resolved.target.kind === "hub") {
-        return await this.hubManager.fsStat(resolved.target.entry.alias, {
-          path: resolved.path,
-          ...(refresh !== undefined ? { refresh } : {}),
-        });
-      }
-      if (resolved.mode === "cid") {
-        return await statDirectCidPath(
-          ctx,
-          resolved.rootCid,
-          resolved.subpath,
+        const hubStat = await this.hubManager.fsStat(
+          resolved.target.entry.alias,
           {
-            ...(resolved.swarmHint !== undefined
-              ? { swarmHint: resolved.swarmHint }
-              : {}),
+            path: resolved.path,
+            ...(refresh !== undefined ? { refresh } : {}),
           },
         );
+        if (hubStat.kind === "directory" && hubStat.isBundle && hubStat.cid) {
+          const bundleMeta = await inspectBundleEntry(ctx.store, hubStat.cid, {
+            unwrapArtifact: true,
+          });
+          if (bundleMeta?.kind === "bundle") {
+            return {
+              ...hubStat,
+              entryFile: bundleMeta.entryFile,
+              title: bundleMeta.title,
+            };
+          }
+        }
+        return hubStat;
       }
-      return await statSwarmFsPath(ctx, resolved.url, resolved.path, {
-        mode: "local-first",
-        ...defined({ forceRefresh: refresh }),
-      });
+      const statResult =
+        resolved.mode === "cid"
+          ? await statDirectCidPath(ctx, resolved.rootCid, resolved.subpath, {
+              ...(resolved.swarmHint !== undefined
+                ? { swarmHint: resolved.swarmHint }
+                : {}),
+            })
+          : await statSwarmFsPath(ctx, resolved.url, resolved.path, {
+              mode: "local-first",
+              ...defined({ forceRefresh: refresh }),
+            });
+      if (
+        statResult.kind === "directory" &&
+        statResult.isBundle &&
+        statResult.cid
+      ) {
+        const bundleMeta = await inspectBundleEntry(ctx.store, statResult.cid, {
+          unwrapArtifact: true,
+        });
+        if (bundleMeta?.kind === "bundle") {
+          return {
+            ...statResult,
+            entryFile: bundleMeta.entryFile,
+            title: bundleMeta.title,
+          };
+        }
+      }
+      return statResult;
     } finally {
       await this.finishSwarmContext(ctx);
     }

@@ -268,30 +268,34 @@ export const COMMAND_SPECS: Readonly<Record<string, CommandSpec>> = {
   "fs cat": {
     path: "fs cat",
     usage:
-      "ipab fs cat TARGET [--offset N] [--bytes N] [--raw] [--refresh | --no-refresh]",
-    summary: "Stream file content from a Swarm path or ipfs:// CID to stdout",
-    booleans: ["raw", "refresh", "no-refresh"],
+      "ipab fs cat TARGET [--entry] [--offset N] [--bytes N] [--raw] [--refresh | --no-refresh]",
+    summary:
+      "Stream file or Artifact/Content Bundle entry content from a Swarm path or ipfs:// CID to stdout",
+    booleans: ["entry", "raw", "refresh", "no-refresh"],
     values: ["offset", "bytes"],
     repeatableValues: [],
     positionalRange: [1, 1],
     acceptsSwarm: "single",
     acceptsJson: false,
     arguments: [
-      "TARGET  Swarm path, ipab://<swarm>/<path>, or ipfs://<cid>[/<subpath>]",
+      "TARGET  Swarm path, Bundle path, ipab://<swarm>/<path>, or ipfs://<cid>[/<subpath>]",
     ],
     options: [
+      "--entry        Explicitly unwrap Artifact/Content Bundle and stream manifest.entry (also works with --raw)",
       "--offset N     Start reading at byte offset N (non-negative integer)",
       "--bytes N      Maximum number of bytes to output (1..67108864)",
-      "--raw          Allow writing binary bytes directly to a TTY",
+      "--raw          Preserve raw view (do not unwrap Bundle directories; allow binary/block bytes to TTY)",
       "--refresh      Force refresh from remote Swarm before reading",
       "--no-refresh   Use cached Swarm state without remote refresh",
     ],
     examples: [
       "ipab fs cat docs/README.md",
+      "ipab fs cat notes/welcome",
       "ipab fs cat ipab://local/runs/2026-12-11/r1/output/log.txt --bytes 4096",
     ],
     notes: [
       "--json is not supported for fs cat because stdout is reserved for raw file content.",
+      "On an Artifact or Content Bundle path, fs cat automatically streams manifest.entry unless --raw is specified without --entry.",
     ],
   },
   "fs get": {
@@ -1686,6 +1690,7 @@ export function renderHelp(path = ""): string {
       "",
       "Options:",
       "  --state-dir PATH       Override local IPAB state directory",
+      "  --store-data-dir PATH  Override local Content Store data directory (or set IPAB_STORE_DIR)",
       "  -h, --help             Show help for ipab or a command",
       "  --version              Show CLI version",
       "",
@@ -1717,6 +1722,11 @@ export function renderHelp(path = ""): string {
     if (!hasOption("--state-dir")) {
       optionLines.push(
         "--state-dir PATH      Override local IPAB state directory",
+      );
+    }
+    if (!hasOption("--store-data-dir")) {
+      optionLines.push(
+        "--store-data-dir PATH Override local Content Store data directory",
       );
     }
     return [

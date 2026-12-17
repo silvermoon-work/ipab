@@ -21,7 +21,7 @@ import {
 } from "@ipab/bundle-builder";
 import { CarBlockIterator } from "@ipld/car/iterator";
 import { IpfsStore } from "@ipab/ipfs-store";
-import { LOCAL_SWARM_URL } from "../src/config.js";
+import { LOCAL_SWARM_URL, storeConfiguration } from "../src/config.js";
 import { HostError } from "../src/errors.js";
 import { createDaemonApiHandler, DaemonService } from "../src/daemon-api.js";
 import { serveDaemon } from "../src/daemon.js";
@@ -829,6 +829,171 @@ describe("ipab fs CLI contract", { tags: ["unit"] }, () => {
           .code,
       ).toBe(1);
       expect(finishErr).toHaveBeenCalledTimes(1);
+    } finally {
+      await work.cleanup();
+    }
+  });
+
+  it("supports direct fs cat on single-file Artifact/Content Bundles, --entry/--raw, entryFile/title in stat/get, and --store-data-dir / IPAB_STORE_DIR isolation (ARCH-070)", async () => {
+    // 1. CLI parsing & help for --store-data-dir and fs cat --entry
+    expect(help("")).toContain("--store-data-dir PATH");
+    expect(help("fs cat")).toContain("--entry");
+    expect(
+      parse([
+        "--store-data-dir",
+        "/tmp/store",
+        "fs",
+        "cat",
+        "notes/a",
+        "--entry",
+      ]),
+    ).toMatchObject({
+      path: "fs cat",
+      flags: { storeDataDir: "/tmp/store" },
+      options: { entry: true },
+    });
+    expect(parse(["fs", "ls", "--store-data-dir=/tmp/store"])).toMatchObject({
+      path: "fs ls",
+      flags: { storeDataDir: "/tmp/store" },
+    });
+    expect(() =>
+      parse([
+        "--store-data-dir",
+        "/tmp/a",
+        "fs",
+        "ls",
+        "--store-data-dir",
+        "/tmp/b",
+      ]),
+    ).toThrow("Duplicate option --store-data-dir");
+
+    // 2. IPAB_STORE_DIR overrides ambient TASK_CONTENT_CONFIG
+    const work = await createCliWorkspace();
+    const isolatedStore = join(work.root, "isolated-store");
+    try {
+      const cfg = await storeConfiguration(null, {
+        ...work.env,
+        IPAB_STORE_DIR: isolatedStore,
+      });
+      expect(cfg.dataDir).toBe(isolatedStore);
+
+      const mdFile = join(work.root, "note.md");
+      await writeFile(mdFile, "# Hello ARCH-070\nDirect cat works!\n");
+
+      // Publish single-file Artifact Bundle using --store-data-dir
+      const pub = await cli(
+        work.stateDir,
+        [
+          "--store-data-dir",
+          isolatedStore,
+          "fs",
+          "publish",
+          "notes/hello",
+          mdFile,
+          "--json",
+        ],
+        { env: work.env },
+      );
+      expect(pub.code, pub.err).toBe(0);
+
+      // Direct fs cat streams manifest.entry without temp dir
+      const directCat = await cli(
+        work.stateDir,
+        ["--store-data-dir", isolatedStore, "fs", "cat", "notes/hello"],
+        { env: work.env },
+      );
+      expect(directCat.code, directCat.err).toBe(0);
+      expect(directCat.outBytes.toString("utf8")).toBe(
+        "# Hello ARCH-070\nDirect cat works!\n",
+      );
+
+      // Explicit --entry with --offset / --bytes slices entry file
+      const slicedCat = await cli(
+        work.stateDir,
+        [
+          "--store-data-dir",
+          isolatedStore,
+          "fs",
+          "cat",
+          "notes/hello",
+          "--entry",
+          "--offset",
+          "2",
+          "--bytes",
+          "5",
+        ],
+        { env: work.env },
+      );
+      expect(slicedCat.code, slicedCat.err).toBe(0);
+      expect(slicedCat.outBytes.toString("utf8")).toBe("Hello");
+
+      // --raw without --entry preserves raw directory view (rejects with IS_DIRECTORY)
+      const rawCat = await cli(
+        work.stateDir,
+        [
+          "--store-data-dir",
+          isolatedStore,
+          "fs",
+          "cat",
+          "notes/hello",
+          "--raw",
+        ],
+        { env: work.env },
+      );
+      expect(rawCat.code).toBe(1);
+      expect(rawCat.err).toContain("Target is a directory");
+
+      // Plain non-bundle directory still rejects with IS_DIRECTORY
+      const plainDirCat = await cli(
+        work.stateDir,
+        ["--store-data-dir", isolatedStore, "fs", "cat", "notes"],
+        { env: work.env },
+      );
+      expect(plainDirCat.code).toBe(1);
+      expect(plainDirCat.err).toContain("Target is a directory");
+
+      // fs stat --json includes entryFile & title
+      const statJson = await cli(
+        work.stateDir,
+        [
+          "--store-data-dir",
+          isolatedStore,
+          "fs",
+          "stat",
+          "notes/hello",
+          "--json",
+        ],
+        { env: work.env },
+      );
+      expect(statJson.code, statJson.err).toBe(0);
+      expect(JSON.parse(statJson.out)).toMatchObject({
+        isBundle: true,
+        entryFile: "note.md",
+        title: "note.md",
+      });
+
+      // fs get --json includes entryFile & title
+      const getOutDir = join(work.root, "exported-hello");
+      const getJson = await cli(
+        work.stateDir,
+        [
+          "--store-data-dir",
+          isolatedStore,
+          "fs",
+          "get",
+          "notes/hello",
+          "-o",
+          getOutDir,
+          "--json",
+        ],
+        { env: work.env },
+      );
+      expect(getJson.code, getJson.err).toBe(0);
+      expect(JSON.parse(getJson.out)).toMatchObject({
+        kind: "bundle",
+        entryFile: "note.md",
+        title: "note.md",
+      });
     } finally {
       await work.cleanup();
     }

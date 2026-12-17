@@ -28,7 +28,7 @@ on:
         required: true
         type: string
       sha:
-        description: Exact main SHA matching this dispatch
+        description: Exact release branch commit SHA matching this dispatch
         required: true
         type: string
 permissions:
@@ -52,6 +52,10 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+      - name: Fetch release/* branches for ancestry verification
+        run: >-
+          git fetch --no-tags origin
+          "+refs/heads/release/*:refs/remotes/origin/release/*"
       - uses: actions/setup-node@v7
         with:
           node-version-file: .node-version
@@ -67,9 +71,16 @@ jobs:
         run: |
           test "$(git rev-parse HEAD)" = "$TARGET_SHA"
           if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then
-            test "$GITHUB_REF" = refs/heads/main
+            case "$GITHUB_REF" in
+              refs/heads/release/*) ;;
+              *)
+                echo "::error::Releases publish exclusively from release/* branches (never directly from main)."
+                exit 1
+                ;;
+            esac
+            test "$TARGET_SHA" = "$GITHUB_SHA"
           fi
-          target="$(pnpm exec publish-gate target --json)"
+          target="$(node scripts/lib/publish-gate.mjs target --json)"
           if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then
             test "$(printf '%s' "$target" | jq -r .version)" = "$TARGET_VERSION"
           fi
@@ -83,6 +94,8 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
           PACKAGE_INPUT: ${{ steps.target.outputs.name }}
           PACKAGE_DIR: ${{ steps.target.outputs.directory }}
+          TARGET_SHA: ${{ inputs.sha || github.sha }}
+          TARGET_VERSION: ${{ inputs.version || steps.target.outputs.version }}
           PNPM_CONFIG_REGISTRY: https://registry.npmjs.org/
           PNPM_CONFIG_ACCESS: public
           PNPM_CONFIG_TAG: ${{ steps.target.outputs.channel }}

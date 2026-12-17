@@ -133,10 +133,10 @@
 1. **直接工具命令而非全量同名包装脚本**：
    - 根编排使用固定 `npm-run-all2@8.0.4`（`run-s`/`run-p`，兼容 Node 22.20，
      首项失败即停）与 `turbo`；代码包直接调用 `tsc`、`vitest`、`publint`，不
-     新增仅作命令转发的 `scripts/<same-name>.mjs` 或 `scripts/lib/`。
-   - 根 `scripts/` 仅保留具实际项目逻辑的入口脚本：`install-hooks.mjs`、
-     `link-cli.mjs`、`package-smoke.mjs`、`prepare.mjs`（单元测试置于
-     `scripts/test/`）。
+     新增仅作命令转发的 `scripts/<same-name>.mjs` 包装脚本。
+   - 根 `scripts/` 仅保留具实际项目逻辑的脚本：顶层入口 `install-hooks.mjs`、
+     `link-cli.mjs`、`package-smoke.mjs`、`prepare.mjs`，以及共享发布分支门禁
+     `scripts/lib/publish-gate.mjs`（单元测试均置于 `scripts/test/`）。
    - `prepare.mjs` 在 `pnpm install` 期间采用**软安装模式**：在 `CI` 环境、非
      Git 目录、已配置自定义 `core.hooksPath` 或存在第三方 `pre-push` 时输出
      提示 warning 并退出 `0`，不阻断依赖安装；显式执行 `pnpm install-hooks`
@@ -170,20 +170,40 @@
 
 ## 7. 发布分支、CI 与 npm Trusted Publishing
 
-- **日常 CI（`ci.yaml`）**：对 `main` 推送与目标为 `main` 的 PR 运行默认 Node
-  （Linux + Windows）与 Node `22.20.0` / `24.11.1` 矩阵，全部通过才产生
-  `CI verification (v2)`。
-- **发布分支与完整验证（`release-validation.yaml`）**：发版从最新 `origin/main`
-  拉出 `release/<target>` 锁定基线，在分支上修复门禁并通过目标为 `main` 的 PR
-  验证，合并回 `main` 后对最终准确 `main` SHA 手动触发三环境（默认 Node、
-  `22.20.0`、`24.11.1`）× 三分组（`static`、`cli`、`workspace`）完整验证
-  （含四项 90% 覆盖率、全部 E2E 与 7 包安装 smoke），9 项全部成功才产生
-  `Release verification (v2)`。
-- **单包 npm 发布（`publish-npm.yaml`）**：7 个交付包均配置 `deliverable.yaml`
-  （`type: npm`）与
-  `prepublishOnly: publish-gate check --workflow ci.yaml --workflow release-validation.yaml`
-  （固定 `@silvermoon-work/devtool.publish-gate@0.2.0`）。仅在明确授权准确版本
-  与 `main` SHA 后，按依赖顺序逐包推送准确 tag（`@ipab/<pkg>@<version>`），经
-  GitHub `npm` environment OIDC Trusted Publishing 直接发布（`x.y.z` 用
-  `latest`，
-  `x.y.z-rc.n` 用 `rc`）；手动 dispatch 始终 dry-run。
+- **发布分支策略（`release/*` 专用发布）**：所有正式版与 RC npm 发布**仅从专用
+  `release/*` 分支（如 `release/0.1.1`、`release/0.2.0`）执行，绝不直接从
+  `main` 发布**。`release/*` 分支不合并回 `main`；发布分支上的缺陷修复按需选择性
+  `cherry-pick` 回 `main`。
+- **日常 CI（`ci.yaml`）**：对 `main` 与 `release/*` 的 `push` / `pull_request`
+  均运行默认 Node（Linux + Windows）与 Node `22.20.0` / `24.11.1`
+  矩阵，全部通过才产生 `CI verification (v2)`；本地 `pre-push` hook 仅检查包含
+  远端 `refs/heads/main` 更新的推送。
+- **发布分支完整验证（`release-validation.yaml`）**：发版从基线拉出独立
+  `release/<x.y.z>` 分支完成版本准备与 gate failure 修复，仅允许从 `release/*`
+  分支对准确提交 SHA 手动触发三环境（默认 Node、`22.20.0`、`24.11.1`）× 三分组
+  （`static`、`cli`、`workspace`）完整验证（显式拒绝 `main` 及其他非发布分支），
+  核对 `inputs.sha === GITHUB_SHA === HEAD` 及 `origin/${GITHUB_REF_NAME}` 祖先
+  关系，覆盖四项 90% 覆盖率、全部 E2E 与 7 包安装 smoke，9 项全部成功才产生
+  `Release verification (v2)`；日常 `CI verification (v2)` 与旧
+  `Release verification (v1)` 不是完整发布证据。
+- **单包 npm 发布（`publish-npm.yaml`）**：全部 7 个交付包均配置
+  `deliverable.yaml`（`type: npm`）与
+  `prepublishOnly: node ../../scripts/lib/publish-gate.mjs check --workflow ci.yaml --workflow release-validation.yaml`
+  （共享门禁实现位于 `scripts/lib/publish-gate.mjs`，单元测试位于
+  `scripts/test/publish-gate.test.mjs`）。`publish-npm.yaml` 在 checkout 后显式
+  拉取 `+refs/heads/release/*:refs/remotes/origin/release/*`，通过
+  `node scripts/lib/publish-gate.mjs target --json` 选择唯一包，构建／lint 后由
+  native pnpm 目录发布执行真实 `prepublishOnly` 生命周期（不得发布 tarball 绕过
+  钩子）。门禁强制校验干净工作区、准确 SHA、`origin/release/*` 祖先关系、同仓库
+  同精确 SHA 最新 `ci.yaml`（`release/*` `push`）与
+  `release-validation.yaml`（`release/*`）整体 `completed/success`（含 TOCTOU
+  复核；旧成功后的新 run/rerun 失败直接阻断，不搜索历史成功替代）、npm Trusted
+  Publishing OIDC（拒绝保存的 `NPM_TOKEN` / `NODE_AUTH_TOKEN`）、fail-closed
+  registry 目标版本缺失与全部 runtime/optional/peer 依赖（含解析后的
+  `workspace:*`
+  与
+  `catalog:`）可用性。仅在明确授权准确版本与发布分支 SHA 后，按依赖顺序逐包推送
+  准确 tag（`@ipab/<pkg>@<version>`），经 GitHub `npm` environment OIDC 直接发布
+  （`x.y.z` 用 `latest`，`x.y.z-rc.n` 从 `rc.0` 连续增长用 `rc`）；手动
+  `workflow_dispatch` 仅接受 `release/*` 分支且始终 `--dry-run`（显式拒绝 `main`
+  及其他非发布分支），不自动发版、推 tag 或修改已有 dist-tag。

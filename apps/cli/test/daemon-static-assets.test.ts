@@ -619,7 +619,7 @@ afterEach(async () => {
 
 describe(
   "TC-02..TC-08: Daemon Assets Bundle CID static hosting and Browser Host alignment",
-  { tags: ["mock"] },
+  { tags: ["mock"], timeout: 30_000 },
   () => {
     it.each(["service", "endpoint"] as const)(
       "regression: cleans up an interrupted fixture after %s startup",

@@ -86,6 +86,7 @@ import {
   type Identity,
 } from "@ipab/hub-protocol";
 import {
+  DEFAULT_PROTECTED_ROOT_FILES,
   applyUnixfsMutations,
   createJsonBundle,
   extractBundleReferencedCids,
@@ -95,14 +96,6 @@ import {
   resolveUnixfsPath,
   type UnixfsMutation,
 } from "@ipab/hub-protocol/unixfs";
-
-const DEFAULT_PROTECTED_ROOT_FILES = new Set([
-  ".bundle.yaml",
-  ".bundle-type.yaml",
-  "entry.json",
-  "index.json",
-  "data.json",
-]);
 
 const MAX_IDEMPOTENCY_PER_MEMBER = 128;
 const MAX_IDEMPOTENCY_GLOBAL = 2048;

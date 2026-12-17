@@ -41,7 +41,10 @@ import {
   type HubProfilesMap,
   type HubSnapshot,
 } from "@ipab/hub-protocol";
-import { extractBundleReferencedCids } from "@ipab/hub-protocol/unixfs";
+import {
+  DEFAULT_PROTECTED_ROOT_FILES,
+  extractBundleReferencedCids,
+} from "@ipab/hub-protocol/unixfs";
 import {
   getDefaultHubSwarmAlias,
   getHubSwarm,
@@ -75,13 +78,7 @@ export {
   type HubSwarmEntry,
 };
 
-const ROOT_METADATA_FILES = new Set([
-  ".bundle.yaml",
-  ".bundle-type.yaml",
-  "entry.json",
-  "index.json",
-  "data.json",
-]);
+const ROOT_METADATA_FILES = DEFAULT_PROTECTED_ROOT_FILES;
 
 export interface HubClientObservation {
   readonly operation: string;

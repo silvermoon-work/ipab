@@ -15,7 +15,10 @@ import {
   type HubMemberSummary,
   type HubSnapshot,
 } from "@ipab/hub-protocol";
-import { extractBundleReferencedCids } from "@ipab/hub-protocol/unixfs";
+import {
+  DEFAULT_PROTECTED_ROOT_FILES,
+  extractBundleReferencedCids,
+} from "@ipab/hub-protocol/unixfs";
 import { IpfsStore } from "@ipab/ipfs-store";
 import { appSchemaCid } from "./app-definition.js";
 import { LOCAL_SWARM_ALIAS, LOCAL_SWARM_URL } from "./config.js";
@@ -71,13 +74,8 @@ import {
   resolveUnixfsPath,
 } from "./unixfs-tree.js";
 
-export const HUB_ROOT_METADATA_FILES = new Set([
-  ".bundle.yaml",
-  ".bundle-type.yaml",
-  "entry.json",
-  "index.json",
-  "data.json",
-]);
+export const HUB_ROOT_METADATA_FILES: ReadonlySet<string> =
+  DEFAULT_PROTECTED_ROOT_FILES;
 const ROOT_METADATA_FILES = HUB_ROOT_METADATA_FILES;
 
 const HUB_REGISTRY_LOCK = "hub-registry";

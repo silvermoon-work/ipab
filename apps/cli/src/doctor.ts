@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import {
   chmod,
   lstat,
@@ -13,6 +14,7 @@ import * as dagCbor from "@ipld/dag-cbor";
 import * as dagPb from "@ipld/dag-pb";
 import { CID } from "multiformats/cid";
 import { requireAccountOnlyMany } from "@ipab/hub-protocol/node/protected-files";
+import { SWARM_ROOT_METADATA_FILES } from "@ipab/hub-protocol/unixfs";
 import { valueCid } from "./local-head.js";
 import { IpfsStore } from "@ipab/ipfs-store";
 import { nodeError } from "./authoring.js";
@@ -265,11 +267,7 @@ async function stateSnapshot(file: string, signal?: AbortSignal) {
     };
   });
 }
-const SWARM_ROOT_META_NAMES = new Set([
-  ".bundle.yaml",
-  ".bundle-type.yaml",
-  "entry.json",
-]);
+const SWARM_ROOT_META_NAMES = SWARM_ROOT_METADATA_FILES;
 
 function extractDagCborCids(value: unknown, out: CID[]): void {
   const cid = CID.asCID(value);
@@ -547,32 +545,57 @@ async function repairLocalSwarm(
 
     let finalHeadCid = record.headCid;
     if (dag.brokenPaths.length > 0) {
-      const mutated = await applyUnixfsMutations(
-        store,
-        CID.parse(record.headCid),
-        dag.brokenPaths.map((path) => ({ op: "delete" as const, path })),
-      );
-      finalHeadCid = mutated.newRootCid.toV1().toString();
-      const newValCid = await valueCid({ root: finalHeadCid });
-      const repairedRoots = await collectLocalSwarmRetentionRoots(
-        store,
-        finalHeadCid,
-      );
-      await store.recoverOwner(scopedOwner, repairedRoots, {
-        ...(signal ? { signal } : {}),
-      });
-      await store.reconcile(scopedOwner, repairedRoots, {
-        ...(signal ? { signal } : {}),
-      });
-      const swapped = state.compareAndSwapLocalSwarmHead(record.valueCid, {
-        headCid: finalHeadCid,
-        valueCid: newValCid,
-        updatedAt: new Date().toISOString(),
-      });
-      if (!swapped) {
-        throw new HostError(
-          "Local Swarm HEAD changed concurrently during repair; retry ipab doctor --fix.",
+      const stageSession = store.supportsRetention
+        ? `doctor-repair:${randomUUID()}`
+        : undefined;
+      let stageUsed = false;
+      try {
+        const stagedBlocks: { cid: CID; bytes: Uint8Array }[] = [];
+        const mutated = await applyUnixfsMutations(
+          store,
+          CID.parse(record.headCid),
+          dag.brokenPaths.map((path) => ({ op: "delete" as const, path })),
+          stageSession
+            ? (cid, bytes) => {
+                stagedBlocks.push({ cid, bytes });
+                return Promise.resolve();
+              }
+            : undefined,
         );
+        if (stageSession && stagedBlocks.length > 0) {
+          stageUsed = true;
+          await store.stageBlocks(
+            stageSession,
+            stagedBlocks,
+            signal ? { signal } : {},
+          );
+        }
+        finalHeadCid = mutated.newRootCid.toV1().toString();
+        const newValCid = await valueCid({ root: finalHeadCid });
+        const repairedRoots = await collectLocalSwarmRetentionRoots(
+          store,
+          finalHeadCid,
+        );
+        await store.recoverOwner(scopedOwner, repairedRoots, {
+          ...(signal ? { signal } : {}),
+        });
+        await store.reconcile(scopedOwner, repairedRoots, {
+          ...(signal ? { signal } : {}),
+        });
+        const swapped = state.compareAndSwapLocalSwarmHead(record.valueCid, {
+          headCid: finalHeadCid,
+          valueCid: newValCid,
+          updatedAt: new Date().toISOString(),
+        });
+        if (!swapped) {
+          throw new HostError(
+            "Local Swarm HEAD changed concurrently during repair; retry ipab doctor --fix.",
+          );
+        }
+      } finally {
+        if (stageUsed && stageSession) {
+          await store.discardImport(stageSession).catch(() => {});
+        }
       }
     } else {
       const roots = await collectLocalSwarmRetentionRoots(store, finalHeadCid);

@@ -138,6 +138,26 @@ const html = `<!doctype html>
         font-size: 12px;
         color: var(--muted);
       }
+      .confirm-bar {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        flex-wrap: wrap;
+        margin-top: 12px;
+        padding: 10px 12px;
+        border: 1px solid var(--border);
+        border-radius: 6px;
+        background: var(--bg);
+        font-size: 12px;
+      }
+      .confirm-bar[hidden] {
+        display: none;
+      }
+      .confirm-actions {
+        display: flex;
+        gap: 6px;
+      }
     </style>
   </head>
   <body>
@@ -156,6 +176,21 @@ const html = `<!doctype html>
         </button>
         <button id="save-btn" type="button" disabled>Save Checkpoint</button>
         <button id="close-btn" type="button" disabled>Close</button>
+      </div>
+      <div
+        id="confirm-bar"
+        class="confirm-bar"
+        role="alertdialog"
+        aria-live="polite"
+        hidden
+      >
+        <span id="confirm-message"></span>
+        <div class="confirm-actions">
+          <button id="confirm-accept-btn" type="button" class="primary">
+            Confirm
+          </button>
+          <button id="confirm-cancel-btn" type="button">Cancel</button>
+        </div>
       </div>
       <p id="status" class="status" role="status">Loading document...</p>
     </main>

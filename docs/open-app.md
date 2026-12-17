@@ -361,19 +361,22 @@ checks and a per-session `uiToken` (stripped from the URL via
 cookie). The Browser Host top bar provides a unified **Close Session** button:
 when `dirty === false` it closes immediately; when `dirty === true` it prompts
 for **Save & Close**, **Discard & Close**, or **Cancel**. The App's `ui://` View
-runs inside a sandboxed `<iframe sandbox="allow-scripts" srcdoc="...">`
-communicating over postMessage, same-origin `/ui/sessions/<sessionId>/rpc`, and
-same-origin SSE `/ui/sessions/<sessionId>/events`, which connect directly to the
-Session's `ipab.mcp` channel and `SessionRegistry` event stream. The Daemon HTTP
-API also exposes `GET /v1/sessions/:id/note`, `PUT /v1/sessions/:id/note`
-(requiring `expectedNoteVersion`, returning `409 NOTE_VERSION_CONFLICT` on
-concurrent edit mismatch), and `GET /v1/sessions/:id/note/history` to maintain
-SQLite-persisted (`state.sqlite`) free-text handoff notes across the full
-Session/Run lifecycle—including ended historical records—without affecting
-runtime state, idle reclamation, reuse matching, or close/unsaved-data guards.
-No remote identity/authentication system is implied; local clients share the
-user's trust boundary. IPAB Node Apps are **not a sandbox**: only run trusted
-Apps.
+runs inside a sandboxed `<iframe sandbox="allow-scripts" srcdoc="...">` (without
+`allow-modals`, matching standard MCP Apps hosts: native browser modal APIs such
+as `window.alert()`, `window.confirm()`, and `window.prompt()` are silently
+blocked / return `false` by the HTML sandbox spec, so `ui://` Views must render
+inline DOM confirmation flows instead of calling native modals) communicating
+over postMessage, same-origin `/ui/sessions/<sessionId>/rpc`, and same-origin
+SSE `/ui/sessions/<sessionId>/events`, which connect directly to the Session's
+`ipab.mcp` channel and `SessionRegistry` event stream. The Daemon HTTP API also
+exposes `GET /v1/sessions/:id/note`, `PUT /v1/sessions/:id/note` (requiring
+`expectedNoteVersion`, returning `409 NOTE_VERSION_CONFLICT` on concurrent edit
+mismatch), and `GET /v1/sessions/:id/note/history` to maintain SQLite-persisted
+(`state.sqlite`) free-text handoff notes across the full Session/Run
+lifecycle—including ended historical records—without affecting runtime state,
+idle reclamation, reuse matching, or close/unsaved-data guards. No remote
+identity/authentication system is implied; local clients share the user's trust
+boundary. IPAB Node Apps are **not a sandbox**: only run trusted Apps.
 
 ## MCP Apps and `ipab mcp` stdio bridge
 

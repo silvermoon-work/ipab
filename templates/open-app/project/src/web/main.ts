@@ -29,7 +29,88 @@ export const mountDocumentView: EditorViewMount<DocumentModel, HTMLElement> = (
     return;
   }
 
+  type PendingConfirmation =
+    | {
+        readonly kind: "overwrite";
+        readonly uri: string;
+        readonly remoteCid: string;
+      }
+    | { readonly kind: "close" };
+
+  let confirmBar = container.querySelector<HTMLElement>("#confirm-bar");
+  let confirmMessage = container.querySelector<HTMLElement>("#confirm-message");
+  let confirmAcceptBtn = container.querySelector<HTMLButtonElement>(
+    "#confirm-accept-btn",
+  );
+  let confirmCancelBtn = container.querySelector<HTMLButtonElement>(
+    "#confirm-cancel-btn",
+  );
+
+  if (
+    !confirmBar ||
+    !confirmMessage ||
+    !confirmAcceptBtn ||
+    !confirmCancelBtn
+  ) {
+    const doc = container.ownerDocument;
+    confirmBar = doc.createElement("div");
+    confirmBar.id = "confirm-bar";
+    confirmBar.className = "confirm-bar";
+    confirmBar.setAttribute("role", "alertdialog");
+    confirmBar.setAttribute("aria-live", "polite");
+    confirmBar.hidden = true;
+
+    confirmMessage = doc.createElement("span");
+    confirmMessage.id = "confirm-message";
+
+    const actions = doc.createElement("div");
+    actions.className = "confirm-actions";
+
+    confirmAcceptBtn = doc.createElement("button");
+    confirmAcceptBtn.id = "confirm-accept-btn";
+    confirmAcceptBtn.type = "button";
+    confirmAcceptBtn.className = "primary";
+
+    confirmCancelBtn = doc.createElement("button");
+    confirmCancelBtn.id = "confirm-cancel-btn";
+    confirmCancelBtn.type = "button";
+
+    actions.append(confirmAcceptBtn, confirmCancelBtn);
+    confirmBar.append(confirmMessage, actions);
+    container.insertBefore(confirmBar, statusEl);
+  }
+
   let busy = false;
+  let pendingConfirmation: PendingConfirmation | null = null;
+
+  function renderConfirmation(isOpen: boolean): void {
+    if (!pendingConfirmation || !isOpen) {
+      pendingConfirmation = null;
+      confirmBar!.hidden = true;
+      confirmMessage!.textContent = "";
+      confirmAcceptBtn!.disabled = true;
+      confirmCancelBtn!.disabled = true;
+      return;
+    }
+    confirmBar!.hidden = false;
+    if (pendingConfirmation.kind === "overwrite") {
+      confirmMessage!.textContent = `Remote target changed (${pendingConfirmation.remoteCid}). Overwrite remote with your local version?`;
+      confirmAcceptBtn!.textContent = "Overwrite Remote";
+      confirmCancelBtn!.textContent = "Cancel";
+    } else {
+      confirmMessage!.textContent =
+        "You have unsaved changes that will not be committed. Close session anyway?";
+      confirmAcceptBtn!.textContent = "Close Anyway";
+      confirmCancelBtn!.textContent = "Keep Editing";
+    }
+    confirmAcceptBtn!.disabled = busy;
+    confirmCancelBtn!.disabled = busy;
+  }
+
+  function setConfirmation(next: PendingConfirmation | null): void {
+    pendingConfirmation = next;
+    renderConfirmation(runtime.current.meta.status === "open");
+  }
 
   function render(state: OpenSessionViewState<DocumentModel>): void {
     const { model, meta } = state;
@@ -50,9 +131,11 @@ export const mountDocumentView: EditorViewMount<DocumentModel, HTMLElement> = (
     saveBtn!.textContent =
       meta.target?.writable === true ? "Save to Target" : "Save Checkpoint";
     closeBtn!.disabled = busy || !isOpen;
+    renderConfirmation(isOpen);
   }
 
   const runAction = (label: string, action: () => Promise<void>) => {
+    pendingConfirmation = null;
     busy = true;
     render(runtime.current);
     statusEl.textContent = `${label}...`;
@@ -91,36 +174,61 @@ export const mountDocumentView: EditorViewMount<DocumentModel, HTMLElement> = (
         statusEl.textContent = `No changes to save (${result.bundleCid}).`;
         return;
       }
-      if (
-        result.remoteCid !== null &&
-        window.confirm(
-          `Remote target changed (${result.remoteCid}). Overwrite remote with your local version?`,
-        )
-      ) {
-        const forced = await runtime.save({ expectCid: result.remoteCid });
-        statusEl.textContent =
-          forced.status === "saved"
-            ? `Saved to ${result.uri}: ${forced.bundleCid}`
-            : `Save status: ${forced.status}`;
+      if (result.remoteCid !== null) {
+        setConfirmation({
+          kind: "overwrite",
+          uri: result.uri,
+          remoteCid: result.remoteCid,
+        });
+        statusEl.textContent = `Save conflict on ${result.uri} (remote: ${result.remoteCid}). Confirm overwrite below or cancel.`;
       } else {
-        statusEl.textContent = `Save conflict on ${result.uri} (remote: ${result.remoteCid ?? "missing"}).`;
+        statusEl.textContent = `Save conflict on ${result.uri} (remote: missing).`;
       }
     });
   });
 
   closeBtn.addEventListener("click", () => {
-    if (
-      runtime.current.meta.dirty &&
-      !window.confirm(
-        "You have unsaved changes that will not be committed. Close session anyway?",
-      )
-    ) {
+    if (runtime.current.meta.dirty) {
+      setConfirmation({ kind: "close" });
+      statusEl.textContent =
+        "Unsaved changes detected. Confirm closing below or keep editing.";
       return;
     }
     runAction("Closing session", async () => {
       await runtime.close();
       statusEl.textContent = `Session closed (confirmed: ${runtime.current.meta.confirmedCid}).`;
     });
+  });
+
+  confirmAcceptBtn.addEventListener("click", () => {
+    const confirmation = pendingConfirmation;
+    if (!confirmation) return;
+    if (confirmation.kind === "overwrite") {
+      runAction("Overwriting remote", async () => {
+        const forced = await runtime.save({
+          expectCid: confirmation.remoteCid,
+        });
+        statusEl.textContent =
+          forced.status === "saved"
+            ? `Saved to ${confirmation.uri}: ${forced.bundleCid}`
+            : `Save status: ${forced.status}`;
+      });
+      return;
+    }
+    runAction("Closing session", async () => {
+      await runtime.close();
+      statusEl.textContent = `Session closed (confirmed: ${runtime.current.meta.confirmedCid}).`;
+    });
+  });
+
+  confirmCancelBtn.addEventListener("click", () => {
+    const confirmation = pendingConfirmation;
+    if (!confirmation) return;
+    setConfirmation(null);
+    statusEl.textContent =
+      confirmation.kind === "overwrite"
+        ? `Save conflict on ${confirmation.uri} (remote: ${confirmation.remoteCid}). Overwrite cancelled.`
+        : "Close cancelled. Your edits remain in session memory.";
   });
 
   const unsubscribe = runtime.subscribe((state) => {

@@ -3945,7 +3945,20 @@ export class DaemonService {
     const builtinSource = isBuiltinReference(ref)
       ? this.state.builtinApp(parseBuiltinUri(ref)!.uri)
       : undefined;
-    const targetRef = builtinSource ? builtinSource.cid : ref;
+    let targetRef = builtinSource ? builtinSource.cid : ref;
+    const trimmedTargetRef = targetRef.trim();
+    if (/^ipfs:/i.test(trimmedTargetRef)) {
+      const parsed = parseFsReadTarget(trimmedTargetRef, {
+        allowRoot: true,
+        allowTrailingSlash: false,
+      });
+      if (parsed.mode !== "cid" || parsed.subpath) {
+        syntax(
+          `Invalid IPFS URI "${ref}"; expected ipfs://<CID> without a subpath.`,
+        );
+      }
+      targetRef = parsed.rootCid;
+    }
     const named = parseNameReference(targetRef);
     if (named) {
       if (!named.swarm && !swarm) {

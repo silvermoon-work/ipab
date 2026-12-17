@@ -616,6 +616,47 @@ describe("TC-06: fs_ls, fs_stat and fs_get reads", { tags: ["unit"] }, () => {
     };
     expect(truncatedBody.truncated).toBe(true);
     expect((truncatedBody.content ?? "").length).toBeLessThanOrEqual(4);
+
+    // ipfs://<CID> URI in metadata mode and filePath mode
+    const ipfsMeta = await client.callTool({
+      name: "fs_get",
+      arguments: { target: `ipfs://${fixture.root}` },
+    });
+    expect(ipfsMeta.isError, textOf(ipfsMeta)).toBeFalsy();
+    const ipfsMetaBody = ipfsMeta.structuredContent as {
+      cid?: string;
+      schemaCid?: string;
+    };
+    expect(ipfsMetaBody.cid).toBe(fixture.root);
+    expect(ipfsMetaBody.schemaCid).toBe(fixture.schema);
+
+    const ipfsFile = await client.callTool({
+      name: "fs_get",
+      arguments: { target: `ipfs://${fixture.root}`, filePath: "data.json" },
+    });
+    expect(ipfsFile.isError, textOf(ipfsFile)).toBeFalsy();
+    const ipfsFileBody = ipfsFile.structuredContent as {
+      cid?: string;
+      content?: string;
+    };
+    expect(ipfsFileBody.cid).toBe(fixture.root);
+    expect(ipfsFileBody.content).toContain("hello world");
+
+    // Invalid ipfs:// URIs return clean INVALID_ARGUMENT errors
+    for (const badUri of [
+      "ipfs://",
+      "ipfs://not-a-cid",
+      `ipfs://${fixture.root}/data.json`,
+    ]) {
+      const bad = await client.callTool({
+        name: "fs_get",
+        arguments: { target: badUri },
+      });
+      expect(bad.isError).toBe(true);
+      expect(textOf(bad)).toContain("INVALID_ARGUMENT");
+      expect(textOf(bad)).not.toContain("INTERNAL_ERROR");
+      expect(textOf(bad)).not.toContain("ENOENT");
+    }
   });
 });
 

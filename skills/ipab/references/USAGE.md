@@ -64,30 +64,33 @@ ipab doctor --fix --yes
 ipab swarm list
 ipab swarm use work
 ipab swarm use local
-ipab fs search hello --swarm work
+ipab fs search hello
 ipab fs search hello --json
 ipab fs search hello --all-swarms
 ```
 
 `doctor` 只读检查本机状态、HOME 身份、Swarm 登记、随包 IPAB Skill 与可选的
 `system-console`（`console.cid`
-配置与本地块可用性，完全零 Kubo；只要任一检查项处于 `missing` / `invalid` 导致
-`ready: false` 时返回退出码 `1`，含非必填的 `ipab-skill`
-检测到非 IPAB 托管的本地冲突）；
-`doctor --fix --yes`
-经授权补齐缺失的本机状态或身份组件，并全局安装或更新随包 IPAB
-Skill（无需先加入 Swarm，不覆盖自定义内容或 Swarm 管理的 Skill）。
+配置与本地块可用性，完全零 Kubo）。仅当任一必填检查项（如 `state`）处于
+`missing` / `invalid` / `blocked`，或任一检查项处于 `invalid` / `blocked`（例如
+`ipab-skill` 检测到非 IPAB 托管的本地冲突），或修复步骤失败时，才返回
+`ready: false` 与退出码 `1`；可选检查项处于 `missing`（如尚未安装 `ipab-skill`
+或未配置可选 `system-console`）仍返回 `ready: true` 与退出码 `0`。
+`doctor --fix` 经授权补齐缺失的本机状态或身份组件，并全局安装或更新随包 IPAB
+Skill（无需先加入 Swarm，不覆盖自定义内容或 Swarm 管理的 Skill）；在非 TTY
+环境下运行 `doctor --fix` 时须显式传入 `--yes`（即 `ipab doctor --fix --yes`）。
 
-`fs search QUERY`
-要求必填关键字（1..256 字符），默认检索当前 Swarm（未保存默认时为
-`local`；匹配路径及直接挂载 Bundle 的
-`title`/`description`，非正文全文搜索——注意经 `fs publish`
-包装的 Artifact 路径索引的是路径与外层 Artifact 元数据，不索引内层 Content
-Bundle 的 `title`/`description`）；`--all-swarms`
-检索所有
-已登记 Swarm，不能与 `--swarm` 或 `--current` 同用。支持 `--prefix PATH`、
-`--kind all|bundle|dir|file`、`--schema CID`（支持 `builtin://schema/<name>`）、
-`--limit N`（1..100）、`--offset N` 及 `--refresh` / `--no-refresh`。
+`fs search QUERY` 要求必填关键字（1..256 字符）。在 0.1.x 中，`fs search`
+面向本地 `local` Swarm 检索（默认检索当前 Swarm，未保存默认时为 `local`；显式传
+`--swarm <hub>` 对远端 Hub Swarm 暂不支持；`--all-swarms`
+会跳过尚未支持全文检索的远端 Hub Swarm 并输出告警，且不能与 `--swarm` 或
+`--current` 同用）。检索匹配路径及直接挂载 Bundle 的
+`title`/`description`，非正文全文搜索——注意在
+`local` Swarm 中经 `fs publish` 包装的 Artifact 路径索引的是路径与外层 Artifact
+包装元数据（包括 `--schema`），不索引内层 Content Bundle 的
+`title`/`description`。支持 `--prefix PATH`、`--kind all|bundle|dir|file`、
+`--schema CID`（支持 `builtin://schema/<name>`）、`--limit N`（1..100）、
+`--offset N` 及 `--refresh` / `--no-refresh`。
 
 `ipab://work/notes/hello` 使用本机别名，`ipab:///notes/hello` 使用显式 `--swarm`
 或当前默认 Swarm；空路径 `ipab:///` 或 `ipab://work/`
@@ -106,10 +109,13 @@ Bundle 的 `title`/`description`）；`--all-swarms`
 ipab-hub init --name "Work"
 ipab-hub serve --listen 127.0.0.1:8787
 
-# 2. 新设备接入已有 Hub Swarm（需通过反向代理/Tunnel/Tailscale 提供 HTTPS URL）
+# 2. Owner 在个人设备先连接并登记该 Hub Swarm（注册别名 work 后方可通过 --swarm work 管理）
+ipab swarm connect https://hub.example.com --owner-key <OWNER_PUBKEY> --alias work
+
+# 3. 新设备接入已有 Hub Swarm（需通过反向代理/Tunnel/Tailscale 提供 HTTPS URL）
 ipab swarm join https://hub.example.com --owner-key <OWNER_PUBKEY> --alias work --name "Alice"
 
-# 3. Owner 在个人设备查看并批准入群请求、管理成员或更新 Hub 权威公钥
+# 4. Owner 在个人设备查看并批准入群请求、管理成员或更新 Hub 权威公钥；新设备获批后完成连接并拉取最新 HEAD
 ipab swarm request list --swarm work
 ipab swarm request approve <REQUEST_ID> --permissions read,write --swarm work
 ipab swarm request reject <REQUEST_ID> --swarm work
@@ -118,7 +124,7 @@ ipab swarm member set <MEMBER_PUBKEY> --permissions read,write --swarm work
 ipab swarm member rm <MEMBER_PUBKEY> --swarm work
 ipab swarm authority update <HUB_PUBKEY> --swarm work
 
-# 4. 新设备获批后完成连接并拉取最新 HEAD
+# 新设备获批后完成连接并拉取最新 HEAD
 ipab swarm connect https://hub.example.com --owner-key <OWNER_PUBKEY> --alias work
 ipab swarm status --swarm work
 ipab swarm sync --swarm work
@@ -233,18 +239,27 @@ ipab fs publish notes/hello ./note --swarm work
 ipab fs publish notes/hello NEXT_CONTENT_CID --expect OLD_TARGET_CID --swarm work
 ```
 
-`fs publish NAME SOURCE` 为有效 Content
-Bundle（含 App 与 Meta）建立 Artifact 版本；`SOURCE`
-支持已导入的内容 CID、本地 Bundle 目录、`.car` 文件或 `ipab://` URI；
-名称须未占用，迭代须提供准确旧目标 CID（同名或 CAS 冲突退出码
-`3`，冲突后须重新获取
-当前版本处理差异，不直接覆盖）。注意 JSON 字段区分：`ipab fs get --json` 返回
-`{ cid, targetCid }`（`targetCid` 是目标/Artifact CID），而
-`ipab fs publish --json`
-返回 `{ cid, contentCid }`（这里的 `cid` 即新目标/Artifact CID，可直接作为下次
-`--expect` 的值）。
+`fs publish NAME SOURCE` 发布有效 Content Bundle（含 App 与 Meta），`SOURCE`
+支持已导入的内容 CID、本地 Bundle 目录、`.car` 文件或 `ipab://` URI。在 0.1.x
+中，两种 Swarm 的绑定行为区分如下：
 
-需要原始直接路径绑定（不包装/解包 Artifact）时使用 `fs set` / `fs rm`：
+- **内置 `local` Swarm**：将有效 Content
+  Bundle 包装为版本化 Artifact（`fs search`
+  与 `--schema` 索引的是外层 Artifact 包装元数据）；`ipab fs get --json` 返回
+  `{ cid, targetCid }`（`targetCid` 是外层 Artifact CID），而
+  `ipab fs publish --json` 返回 `{ cid, contentCid }`（这里的 `cid` 即新目标
+  Artifact CID，可直接作为下次 `--expect` 的值；不要把内层 payload `contentCid`
+  当作 `--expect` 基线）。
+- **远端 Hub Swarm**：直接将 Content Bundle CID 绑定到目标路径（不额外包装
+  Artifact），同时严格执行 CAS——首次发布要求路径未被占用，更新已有路径必须传入准确的
+  `--expect OLD_TARGET_CID`，否则返回退出码 `3`。
+
+无论哪种 Swarm，同名或 CAS 冲突均返回退出码
+`3`；冲突后须重新获取当前版本处理差异，
+不要直接覆写。
+
+需要原始直接路径绑定（不包装/解包 Artifact，或显式使用 `--replace` 覆写）时使用
+`fs set` / `fs rm`：
 
 ```sh
 ipab fs set apps/reader --source ./app.car
@@ -257,9 +272,15 @@ ipab fs rm notes/raw --expect RAW_CID
 树、Session 输出挂载、Artifact 版本历史、Swarm
 同步缓存）统一保障，无需手动 pin/unpin；清理未引用块使用 `ipab store gc`。
 
-`bundle build` 直接打包单目录内容 Bundle；`bundle assemble [SOURCE]` 按
-`ipab.yaml` / `ipab.build.yaml` 组装多来源配方（不负责代码编译）。应用开发可从
-`ipab template render --help` 与 `ipab bundle assemble --help` 开始。
+`bundle build` 直接打包单目录内容 Bundle；`bundle assemble [SOURCE]`
+读取已准备好的
+`ipab.build.yaml` 配方组装多来源 Bundle
+CAR（不负责代码编译，也不直接接受未经准备的旧式
+App `ipab.yaml`）。通过内置 App 模板渲染出的项目应先安装依赖再运行
+`pnpm build`（会先执行
+`scripts/prepare.mjs` 生成 `dist/prepared-app/ipab.build.yaml`，再调用
+`ipab bundle assemble`）。应用开发可从 `ipab template render --help` 与
+`ipab bundle assemble --help` 开始。
 
 ## 应用执行、运行态 Session 与 MCP
 
@@ -267,6 +288,7 @@ ipab fs rm notes/raw --expect RAW_CID
 ipab open ipab://work/notes/hello
 ipab open ./note --no-browser --wait
 ipab open CONTENT_CID --app md-editor --swarm work
+ipab exec --no-browser --swarm work md-editor
 ipab exec --no-browser builtin://console
 ipab exec --no-browser --wait ./dist/app.car --help
 ipab exec ipab://work/apps/reader CONTENT_CID
@@ -293,7 +315,10 @@ ipab session rm <session-id> --delete-output --yes
   `--browser`，
   传 `--no-browser` 禁用自动弹浏览器，传 `--wait`
   等待退出，Ctrl-C 仅分离不杀进程，传 `--log`
-  记录日志）。`exec` 在 `APP` 之后的所有参数原样透传给 App（无需 `--`）。
+  记录日志）。`open CONTENT --app <name>` 与 `exec <name>` 均支持按所选 Swarm
+  中已登记的 App 短名（`ipab/apps/<name>`）解析应用（除短名外也支持 CID、
+  `ipab://` URI、本地路径与 `builtin://<app>`）。`exec` 在 `APP`
+  之后的所有参数原样透传给 App（无需 `--`）。
 - 新建 Session 直接沿用所属 Run 的规范 UUID（`sessionId === runId`）。
 - 产出自动挂载到 `ipab://local/runs/<YYYY-MM-DD>/<runId>/output`，可用
   `session show`
@@ -302,8 +327,9 @@ ipab session rm <session-id> --delete-output --yes
   统一覆盖运行态与历史终态（8 种 SessionStatus 状态：`starting`、`active`、
   `detached`、`disconnected`、`closing`、`finished`、`interrupted`、`crashed`）：
   - `session list` 默认列出活跃及未清理的非终态/中断/崩溃会话，`--all`
-    包含已归档 `finished` 会话；表格含 `NOTE` 列（`--json` 含
-    `note`、`noteUpdatedAt`、`noteVersion`）；
+    包含所有已归档历史运行记录（包括 `finished`
+    以及启动前崩溃/启动超时等已归档记录）；表格含
+    `NOTE` 列（`--json` 含 `note`、`noteUpdatedAt`、`noteVersion`）；
   - `session show`
     查看活跃态视图/工具 Schema 或终态退出码/耗时/日志/输出挂载，并独立展示当前便签
     `note`、`noteUpdatedAt` 与 `noteVersion`；
@@ -313,7 +339,8 @@ ipab session rm <session-id> --delete-output --yes
     读取、更新、清空或查看便签变更历史（新会话初始 `noteVersion` 为
     `0`）；只要 Session /
     Run 记录仍被保留（含已结束历史记录）即可随时维护，采用乐观锁（`expectedNoteVersion`
-    / `409 NOTE_VERSION_CONFLICT`），数据原子持久化在本地
+    / HTTP `409 NOTE_VERSION_CONFLICT`，CLI 返回退出码
+    `3`），数据原子持久化在本地
     `state.sqlite`，且绝不影响运行状态、结束时间、闲置计时或关闭保护；
   - `session view` 重新打开或获取会话 UI URL（默认 `--browser`
     会弹出浏览器，无头环境或仅取 URL 时务必传 `--no-browser --json`）；
@@ -408,15 +435,35 @@ ipab template publish starter ./templates/starter
 ipab template rm starter --expect OLD_TARGET_CID
 ipab template render node hello
 ipab template render web-app dashboard -o ./my-dashboard --param webAppDependency=<version>
+ipab template render mcp-app tool-ui -o ./my-mcp-app --param mcpAppsSdkDependency=<version>
+ipab template render open-app doc-editor -o ./my-open-app --param openSdkDependency=<version>
 ```
 
+内置 `local` Swarm 预置 4 个官方模板（可通过 `ipab template show <name>`
+查看完整参数列表）：
+
+- `node`：无额外必填 `--param`。用于一次性/脚本型最小 Node
+  App；默认不建立持久交互
+  Session，也不会完成托管 Session 就绪握手。若需长期运行的交互式托管会话（支持就绪握手、
+  `session view`/`call`/`close` 与优雅关闭协商，避免 `exec`
+  15 秒启动就绪超时），请使用下方带
+  SDK 的应用模板：
+- `web-app`：必填 `--param webAppDependency=<version>`，基于 `@ipab/web-app-sdk`
+  的本地 Web App；
+- `mcp-app`：必填 `--param mcpAppsSdkDependency=<version>`（可选
+  `--param cliDependency=<version>`），基于 `@ipab/mcp-apps-sdk` 的零端口 MCP
+  App；
+- `open-app`：必填 `--param openSdkDependency=<version>`（可选
+  `--param cliDependency=<version>`），基于 `@ipab/open-sdk` 的可编辑 Open App。
+
 `template list` / `show` / `render` 通过所选 Swarm 根配置的 `templatePath`
-解析模板。
-`template render TEMPLATE NAME [-o|--output DIR]` 省略 `-o`/`--output`
-时默认输出到
-`./NAME`（须为新目录或空目录），
-只渲染 `project/`，支持 `--description TEXT` 和重复
-`--param KEY=VALUE`，不运行 hooks 或安装依赖。
+解析模板。`template render TEMPLATE NAME [-o|--output DIR]` 省略 `-o`/`--output`
+时默认输出到 `./NAME`（须为新目录或空目录），只渲染 `project/`，支持
+`--description TEXT` 和重复 `--param KEY=VALUE`，不运行 hooks 或安装依赖。
+渲染出 App 项目后，在项目目录中先执行 `pnpm install`，再运行
+`pnpm build`（内部先由
+`scripts/prepare.mjs` 生成 `ipab.build.yaml`，再调用 `ipab bundle assemble`
+生成 `dist/app.car`）。
 
 ### Skill 管理与同步（`skill`）
 
@@ -424,21 +471,23 @@ ipab template render web-app dashboard -o ./my-dashboard --param webAppDependenc
 `ipab/skills`）下分为两个扁平子目录：
 
 - `<skillPath>/global/<skill-name>`：全局通用 Skill，随 `skill sync`
-  同步安装到本机 Agent；
-  新 Swarm 与内置 `local` Swarm 的首个 HEAD 包含
-  `ipab/skills/global/ipab`（随包 Skill 同时用于
-  `doctor --fix` 的 Agent 引导安装，来源标记为 `bundled:ipab`）。
+  同步安装到本机 Agent；在 0.1.x 中，**仅内置 `local` Swarm** 的首个 HEAD 预置
+  `ipab/skills/global/ipab`（全新初始化的自托管 Hub Swarm 不会预置该 Skill；随包
+  Skill 同时用于 `doctor --fix` 的 Agent 引导安装，来源标记为 `bundled:ipab`）。
 - `<skillPath>/types/<schemaCid>`：按 Bundle 类型 1:1 关联的专用 Skill Bundle
-  CID，供 Agent
-  按类型通过 `skill resolve` 发现。
+  CID，供 Agent 按类型通过 `skill resolve` 发现。
+
+> **0.1.x 边界**：`skill list`（以及 `skill`
+> 域内发现/管理命令）在 0.1.x 中面向本地
+> `local` Swarm，暂不支持远端 Hub Swarm。
 
 ```sh
-ipab skill list --swarm work
-ipab skill resolve SCHEMA_OR_CONTENT --swarm work
-ipab skill set SKILL_CID --global --schema SCHEMA_CID --replace --swarm work
-ipab skill rm my-skill --swarm work
-ipab skill rm --schema builtin://schema/node-app.v1 --swarm work
-ipab skill rm my-skill --schema SCHEMA_CID --swarm work
+ipab skill list
+ipab skill resolve SCHEMA_OR_CONTENT
+ipab skill set SKILL_CID --global --schema SCHEMA_CID --replace
+ipab skill rm my-skill
+ipab skill rm --schema builtin://schema/node-app.v1
+ipab skill rm my-skill --schema SCHEMA_CID
 ipab skill sync --dry-run
 ipab skill sync ipab code-review --agent github-copilot --yes
 ipab skill sync ipab --replace --yes
@@ -480,5 +529,6 @@ ipab daemon run
   打开。未配置时返回 `CONSOLE_NOT_CONFIGURED`。
 - **退出码契约**：`0` 成功，`1` 运行时错误（含 `daemon status`/`stop`
   未运行、`session call` 返回工具错误），
-  `2` 参数/语法/用法错误，`3` CAS 或命名冲突，`130`/`143` 信号中断。
+  `2` 参数/语法/用法错误，`3` CAS、命名或版本冲突（含 `fs publish` 路径/CAS
+  冲突与 `session note` `NOTE_VERSION_CONFLICT`），`130`/`143` 信号中断。
   按需查看 `ipab --help` 及各命令 `--help`。

@@ -20,10 +20,12 @@ Bench**）是面向人与 Agents 共同创作的内容寻址工作台，
 协作 Swarm 则让多台设备与多位参与者共享内容，并使用统一的名称到内容映射。
 名称提供共同的发现入口，CID 标识准确的内容版本。
 
-`fs publish NAME SOURCE` 为所有有效 Content Bundle 建立 Artifact 版本；
-需要原始直接绑定时用 `fs set PATH CID` 或互斥的
-`fs set PATH --source SOURCE`。App／Meta 的新版 Publish 同样版本化；
-不要把 payload CID 当作旧 Artifact 的 `--expect` 基线。
+在 `local` Swarm 中，`fs publish NAME SOURCE` 为有效 Content
+Bundle 建立 Artifact
+版本（不要把 payload CID 当作旧 Artifact 的 `--expect` 基线）；在远端 Hub Swarm
+中则直接绑定 Content Bundle CID 并强制 CAS（更新已有路径须传 `--expect`）。
+需要原始直接绑定（无版本包装或强制覆写）时用 `fs set PATH CID` 或互斥的
+`fs set PATH --source SOURCE`。
 
 - **获取共同上下文**：任务所需的信息、Artifacts、应用、模板和 Skills 可以从
   Swarm 中发现、读取和复用。

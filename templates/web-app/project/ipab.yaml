@@ -3,8 +3,7 @@ resources:
   - web
 supportedSchemas: []
 build:
-  # Include the source Bundle DAG in app.car; disable to ship without source.
-  # CLI --with-source / --without-source overrides this default.
+  # Include the source Bundle DAG in app.car; set to false to ship without source.
   includeSource: true
   strategy: ipab-prebuild
   typecheck:

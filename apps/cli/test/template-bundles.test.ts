@@ -272,11 +272,20 @@ describe("Data-only Template Bundles", { tags: ["release-e2e"] }, () => {
           ),
         ).toEqual(Buffer.from(bytes));
         const parameters = parametersByTemplate[selector];
-        expect(
-          await renderTemplate(bundled.tree, "offline-demo", { parameters }),
-        ).toEqual(
+        const rendered = await renderTemplate(bundled.tree, "offline-demo", {
+          parameters,
+        });
+        expect(rendered).toEqual(
           await renderTemplate(local.tree, "offline-demo", { parameters }),
         );
+        const ipabYaml = rendered.get("ipab.yaml");
+        const ipabYamlText =
+          typeof ipabYaml === "string"
+            ? ipabYaml
+            : new TextDecoder("utf-8", { fatal: true }).decode(ipabYaml);
+        expect(ipabYamlText, selector).not.toContain("ipab build");
+        expect(ipabYamlText, selector).not.toContain("--with-source");
+        expect(ipabYamlText, selector).not.toContain("--without-source");
       } finally {
         await rebuilt.close();
       }

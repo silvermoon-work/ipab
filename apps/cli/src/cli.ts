@@ -3619,7 +3619,7 @@ async function performCli(
               (files.includes("ipab.yaml") || files.includes("ipab.json"))
             ) {
               io.err(
-                `Next: install declared dependencies in ${JSON.stringify(directory)}; run pnpm build or ipab bundle assemble.`,
+                `Next: install declared dependencies in ${JSON.stringify(directory)} (e.g. pnpm install), then run pnpm build.`,
               );
             } else if (files.includes(".bundle.yaml")) {
               io.err(`Next: ipab bundle build ${JSON.stringify(directory)}`);

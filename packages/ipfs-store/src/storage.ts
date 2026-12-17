@@ -190,20 +190,16 @@ export class SharedContent implements GatewayClient {
     const metadata = await lstat(path);
     if (!metadata.isFile() || metadata.isSymbolicLink())
       throw new Error("Invalid shared content block.");
-    if (process.platform === "win32") {
-      // Rename away first so the live CID path is immediately reusable even if
-      // a lockless reader holds an open handle (avoids NTFS STATUS_DELETE_PENDING).
-      const trash = join(directory, `.gc-trash-${randomUUID()}`);
-      await rename(path, trash);
-      try {
-        await unlink(trash);
-      } catch (error) {
-        const code = (error as NodeJS.ErrnoException).code;
-        if (code !== "ENOENT" && !isWindowsLockError(error)) throw error;
-      }
-      return metadata.size;
+    // Rename away first so the live CID path is immediately reusable even if a
+    // lockless reader holds an open handle (avoids Windows STATUS_DELETE_PENDING).
+    const trash = join(directory, `.gc-trash-${randomUUID()}`);
+    await rename(path, trash);
+    try {
+      await unlink(trash);
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code !== "ENOENT" && !isWindowsLockError(error)) throw error;
     }
-    await unlink(path);
     return metadata.size;
   }
   async cleanupTempFiles(
@@ -215,9 +211,6 @@ export class SharedContent implements GatewayClient {
     const directory = join(this.directory, "blocks");
     let entries: string[];
     try {
-      const metadata = await lstat(directory);
-      if (!metadata.isDirectory() || metadata.isSymbolicLink())
-        throw new Error("Invalid shared content directory.");
       entries = await readdir(directory);
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === "ENOENT") return 0;
@@ -228,9 +221,8 @@ export class SharedContent implements GatewayClient {
     for (const name of entries) {
       signal.throwIfAborted();
       this.lifetime.signal.throwIfAborted();
-      const isTrash = name.startsWith(".gc-trash-");
-      const isPending = !isTrash && name.startsWith(".pending-");
-      if (!isTrash && !isPending) continue;
+      const isPending = name.startsWith(".pending-");
+      if (!isPending && !name.startsWith(".gc-trash-")) continue;
       const entryPath = join(directory, name);
       try {
         const stat = await lstat(entryPath);
@@ -251,13 +243,9 @@ export class SharedContent implements GatewayClient {
     temporary: string,
     destination: string,
   ): Promise<void> {
-    try {
-      const stat = await lstat(destination);
-      if (!stat.isFile() || stat.isSymbolicLink())
-        throw new Error("Invalid shared content block.");
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-    }
+    const stat = await lstat(destination);
+    if (!stat.isFile() || stat.isSymbolicLink())
+      throw new Error("Invalid shared content block.");
     try {
       await rename(temporary, destination);
     } catch (error) {

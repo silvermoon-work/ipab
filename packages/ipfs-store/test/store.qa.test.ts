@@ -1,4 +1,5 @@
 import {
+  mkdir,
   mkdtemp,
   open,
   readdir,
@@ -13,6 +14,7 @@ import * as dagCbor from "@ipld/dag-cbor";
 import { CID } from "multiformats/cid";
 import { sha256 } from "multiformats/hashes/sha2";
 import { ContentError, IpfsStore } from "../src/index.js";
+import { ContentBlocks } from "../src/dag.js";
 import { SharedContent } from "../src/node.js";
 
 const tempDirs: string[] = [];
@@ -383,6 +385,24 @@ describe("ipfs-store QA edge cases", { tags: ["unit"] }, () => {
       });
       await localOnly.put(cid, validBytes);
       expect(await localOnly.readBlock(cid.toString())).toEqual(validBytes);
+
+      // Heal a corrupted block even while a reader holds an open handle to it.
+      await writeFile(blockPath, new TextEncoder().encode("locked-bitrot"));
+      const handle = await open(blockPath, "r");
+      try {
+        await localOnly.put(cid, validBytes);
+        expect(await localOnly.readBlock(cid.toString())).toEqual(validBytes);
+      } finally {
+        await handle.close();
+      }
+      await localOnly.cleanupTempFiles(new AbortController().signal);
+
+      // Non-file target (directory) at destination must never be overwritten.
+      await rm(blockPath);
+      await mkdir(blockPath);
+      await expect(localOnly.put(cid, validBytes)).rejects.toThrow(
+        /Invalid shared content block/,
+      );
     } finally {
       await localOnly.close();
     }
@@ -392,6 +412,9 @@ describe("ipfs-store QA edge cases", { tags: ["unit"] }, () => {
     const dataDir = await makeTempDir("ipab-ipfs-qa-temp-cleanup-");
     const store = new IpfsStore({ dataDir });
     try {
+      // GC before blocks/ directory exists returns 0 cleanly.
+      expect(await store.gc()).toEqual({ removedBlocks: 0, reclaimedBytes: 0 });
+
       const bytes = new TextEncoder().encode("pinned-block");
       const cid = await rawBlock(bytes);
       await store.put(cid, bytes);
@@ -401,9 +424,11 @@ describe("ipfs-store QA edge cases", { tags: ["unit"] }, () => {
       const stalePending = join(blocksDir, ".pending-crashed-old");
       const freshPending = join(blocksDir, ".pending-inflight-new");
       const leftoverTrash = join(blocksDir, ".gc-trash-leftover");
+      const pendingDir = join(blocksDir, ".pending-subdir");
       await writeFile(stalePending, "stale");
       await writeFile(freshPending, "fresh");
       await writeFile(leftoverTrash, "trash");
+      await mkdir(pendingDir);
 
       const oneHourAgo = new Date(Date.now() - 60 * 60 * 1000);
       await utimes(stalePending, oneHourAgo, oneHourAgo);
@@ -414,6 +439,7 @@ describe("ipfs-store QA edge cases", { tags: ["unit"] }, () => {
       const remaining = await readdir(blocksDir);
       expect(remaining).toContain(cid.toV1().toString());
       expect(remaining).toContain(".pending-inflight-new");
+      expect(remaining).toContain(".pending-subdir");
       expect(remaining).not.toContain(".pending-crashed-old");
       expect(remaining).not.toContain(".gc-trash-leftover");
     } finally {
@@ -454,6 +480,39 @@ describe("ipfs-store QA edge cases", { tags: ["unit"] }, () => {
     } finally {
       releaseSlow();
       await shared.close();
+    }
+
+    // ContentBlocks also isolates singleflight entries per source.
+    let releaseMemSlow!: () => void;
+    const memSlowGate = new Promise<void>((resolveGate) => {
+      releaseMemSlow = resolveGate;
+    });
+    const memSlowSource = {
+      block: {
+        get: async () => {
+          await memSlowGate;
+          throw new Error("mem primary failed");
+        },
+      },
+    };
+    const memBlocks = new ContentBlocks(memSlowSource);
+    try {
+      const slowMemRead = memBlocks.readBlock(
+        cid.toString(),
+        {},
+        memSlowSource,
+      );
+      const fastMemRead = memBlocks.readBlock(
+        cid.toString(),
+        {},
+        fastGoodSource,
+      );
+      expect(await fastMemRead).toEqual(payload);
+      releaseMemSlow();
+      await expect(slowMemRead).rejects.toThrow(/mem primary failed/);
+    } finally {
+      releaseMemSlow();
+      await memBlocks.close();
     }
   });
 

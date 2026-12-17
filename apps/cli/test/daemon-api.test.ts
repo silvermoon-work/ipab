@@ -2536,13 +2536,9 @@ describe("daemon HTTP loopback API and client", { tags: ["unit"] }, () => {
         }),
         {
           "resources/app.cjs": "void 0;",
-          "resources/ipab-capabilities.v1.json":
-            '{"version":1,"capabilities":["session.embed"]}\n',
         },
       );
-      const env = { IPAB_SESSION_EMBED_ALLOWLIST: ` ${appCid} ` };
-      const { client } = await mountDaemon({ env });
-      env.IPAB_SESSION_EMBED_ALLOWLIST = "";
+      const { client } = await mountDaemon();
       const prepared = await client.runs.prepare({
         origin: "exec",
         appCid: path,
@@ -2551,6 +2547,11 @@ describe("daemon HTTP loopback API and client", { tags: ["unit"] }, () => {
       expect(prepared.appCid).toBe(appCid);
       const run = prepared.runId;
       const registry = service!.sessionRegistry;
+      const activeRun = service!["activeRuns"].get(run)!;
+      expect(activeRun.consoleGrant).toBeNull();
+      expect(activeRun.handler.grantedCapabilities.has("session.embed")).toBe(
+        true,
+      );
       const open = (name: string) =>
         client.runs.channelOpen(run, {
           name,
@@ -2652,6 +2653,77 @@ describe("daemon HTTP loopback API and client", { tags: ["unit"] }, () => {
       expect(registry.isSessionEmbedCapable(run)).toBe(false);
     },
   );
+
+  it("TC-02/TC-08: keeps scoped session.embed working across App CID upgrades without restarting Daemon and loads legacy capability bundles", async () => {
+    const { client } = await mountDaemon();
+    const v1Path = join(workDir, "container-v1.car");
+    const v2Path = join(workDir, "container-v2.car");
+    const legacyPath = join(workDir, "container-legacy.car");
+    const cidV1 = await writeBindingCar(
+      v1Path,
+      appSchema,
+      JSON.stringify({
+        name: "Container",
+        version: "1.0.0",
+        description: "",
+        entry: "resources/app.cjs",
+      }),
+      { "resources/app.cjs": "/* v1 */ void 0;" },
+    );
+    const cidV2 = await writeBindingCar(
+      v2Path,
+      appSchema,
+      JSON.stringify({
+        name: "Container",
+        version: "2.0.0",
+        description: "",
+        entry: "resources/app.cjs",
+      }),
+      { "resources/app.cjs": "/* v2 */ void 0;" },
+    );
+    const legacyCid = await writeBindingCar(
+      legacyPath,
+      appSchema,
+      JSON.stringify({
+        name: "Legacy Container",
+        version: "0.9.0",
+        description: "",
+        entry: "resources/app.cjs",
+      }),
+      {
+        "resources/app.cjs": "/* legacy */ void 0;",
+        "resources/ipab-capabilities.v1.json":
+          '{"version":1,"capabilities":["session.embed"]}\n',
+      },
+    );
+    expect(cidV1).not.toBe(cidV2);
+
+    const registry = service!.sessionRegistry;
+    for (const [carPath, expectedCid] of [
+      [v1Path, cidV1],
+      [v2Path, cidV2],
+      [legacyPath, legacyCid],
+    ] as const) {
+      const prepared = await client.runs.prepare({
+        origin: "exec",
+        appCid: carPath,
+        enableChannels: true,
+      });
+      expect(prepared.appCid).toBe(expectedCid);
+      const run = prepared.runId;
+      try {
+        const embed = await client.runs.channelOpen(run, {
+          name: "ipab.embed/v1",
+        });
+        expect(embed.sessionId).toBe(run);
+        expect(registry.isSessionEmbedCapable(run)).toBe(true);
+        await client.runs.channelClose(run, embed.channelId);
+      } finally {
+        await client.runs.finish(run, { code: 0 });
+      }
+      expect(registry.isSessionEmbedCapable(run)).toBe(false);
+    }
+  });
 
   it.each(["same", "separate"])(
     "TC-16: retains only verified child derivations across child release, %s store",
@@ -3076,11 +3148,22 @@ describe("daemon HTTP loopback API and client", { tags: ["unit"] }, () => {
     for (const [name, code] of [
       ["invalid name", "INVALID_CHANNEL_NAME"],
       ["another.channel", "CHANNEL_NOT_FOUND"],
-      ["ipab.embed/v1", "CHANNEL_FORBIDDEN"],
     ] as const) {
       await expect(
         client.runs.channelOpen(prepared.runId, { name }),
       ).rejects.toMatchObject({ code });
+    }
+    const activeRun = service!["activeRuns"].get(prepared.runId)!;
+    const savedCapabilities = new Set(activeRun.handler.grantedCapabilities);
+    (activeRun.handler.grantedCapabilities as Set<string>).clear();
+    try {
+      await expect(
+        client.runs.channelOpen(prepared.runId, { name: "ipab.embed/v1" }),
+      ).rejects.toMatchObject({ code: "CHANNEL_FORBIDDEN" });
+    } finally {
+      for (const cap of savedCapabilities) {
+        (activeRun.handler.grantedCapabilities as Set<string>).add(cap);
+      }
     }
     register.mockRejectedValueOnce(new Error("Session persistence failed"));
     await expect(

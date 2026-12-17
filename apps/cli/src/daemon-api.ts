@@ -243,7 +243,6 @@ import { manageSkills, syncDaemonSkills } from "./skills.js";
 import { inspectTemplate } from "./templates.js";
 import { templateOutputTree } from "./template-presentation.js";
 import { appSchemaCid, schemaAlias } from "./app-definition.js";
-import { resolveEmbedGrant, snapshotEmbedPolicy } from "./app-capabilities.js";
 import type { PreparedRun } from "./daemon-client.js";
 import type { DaemonMcpBackend } from "./daemon-mcp.js";
 import {
@@ -963,7 +962,6 @@ export class DaemonService {
   readonly startedAt: string;
   readonly generation: string;
   readonly env: NodeJS.ProcessEnv;
-  private readonly embedPolicy: NodeJS.ProcessEnv;
   readonly state: State;
   readonly telemetry: DaemonTelemetry;
   readonly mutex: InProcessKeyedMutex;
@@ -1012,7 +1010,6 @@ export class DaemonService {
     this.startedAt = new Date().toISOString();
     this.generation = randomUUID();
     this.env = env;
-    this.embedPolicy = snapshotEmbedPolicy(env);
     this.state = state;
     this.ownsState = ownsState;
     this.sharedStore = store;
@@ -8214,24 +8211,6 @@ export class DaemonService {
         currentBuiltinConsoleCid: this.configuredConsoleCid(),
         generation: this.generation,
       });
-      const decision = consoleGrant
-        ? { granted: false, reason: "builtin-console" }
-        : resolveEmbedGrant(
-            this.embedPolicy,
-            appCid,
-            app.capabilityDeclaration,
-          );
-      this.diagnostic?.(
-        `[session.embed] ${JSON.stringify({
-          generation: this.generation,
-          runId: id,
-          appCid,
-          declaration: app.capabilityDeclaration.status,
-          source: consoleGrant ? "console" : "scoped-app",
-          granted: Boolean(consoleGrant) || decision.granted,
-          reason: decision.reason,
-        })}`,
-      );
       const resolveConsoleParentSessionId = (): string => {
         const session = this.sessionRegistry.findSessionByRunId(id);
         if (!session) {
@@ -8687,7 +8666,7 @@ export class DaemonService {
         onDerivedBundle,
         enableChannels: managed || enableChannels,
         grantedCapabilities: new Set(
-          decision.granted ? [IPAB_EMBED_CAPABILITY] : [],
+          consoleGrant ? [] : [IPAB_EMBED_CAPABILITY],
         ),
       });
 

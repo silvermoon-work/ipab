@@ -461,31 +461,23 @@ surface human-readable summaries.
 
 ## Embedding child Sessions
 
-An ordinary container needs **both** a request in its immutable App Bundle and
-approval from the host. Add `capabilities: [session.embed]` at the top level of
-`ipab.yaml` alongside `entry` and `resources`, then run the project's App build
-(see the [build reference](reference.md)). This is the only public request. It
-does not change the App type, register a binding or grant access to a Swarm.
-Neither an input Bundle, UI metadata nor a parent grant can make the request on
-the App's behalf.
+Ordinary Open Apps have scoped child-Session embedding (`scoped-app`) enabled by
+default during an active run. Authors do **not** declare top-level
+`capabilities` in `ipab.yaml` (the top-level `capabilities` field is no longer
+supported), and hosts do **not** configure an allowlist or restart the Daemon
+when an App is upgraded to a new CID.
 
-Review the built App before listing its final CID, not its name, input CID,
-asset CID or type CID. In PowerShell, from the project directory:
+Runtime safety boundaries remain strictly enforced for ordinary Apps:
 
-```powershell
-$app = ipab bundle inspect .\dist\app.car --json | ConvertFrom-Json
-if (-not $app.cid) { throw "Missing App CID" }
-$env:IPAB_SESSION_EMBED_ALLOWLIST = $app.cid
-ipab daemon restart
-```
-
-Use a comma-separated list of canonical CIDv1 strings for multiple Apps.
-Surrounding whitespace is ignored. An unset or blank list disables ordinary
-embedding. An empty entry, alias, wildcard or noncanonical CID disables the
-**whole** list with a warning. The Daemon snapshots this policy at startup;
-restart after changes and review each new App CID after upgrades. The list is
-host configuration, not an App argument. This API gate is not a Node process
-sandbox.
+- Only `kind: "target"` is allowed (attaching by arbitrary `sessionId` via
+  `kind: "session"` is reserved for `builtin://console` and rejected with
+  `EMBED_FORBIDDEN`).
+- Targets must be a readable immutable CID or an `ipab://` URI inside the
+  parent's authorized Swarm; local file paths, arbitrary URLs, Console Apps,
+  direct self-embedding, and multi-hop cycles are rejected.
+- Concurrency quotas, sandboxed iframes, run-scoped `viewGrant` tokens, and
+  cascade teardown when the parent run ends are always enforced.
+- Ordinary Apps never receive `builtin://console` privileges (`console.*`).
 
 ### Open, mount and detach
 
@@ -508,8 +500,8 @@ sandbox.
    Use a readable immutable CID or an `ipab://` URI in the parent's authorized
    Swarm. Omit `appCid` for type binding, or specify a readable compatible App
    CID. No local filenames, arbitrary URLs, Console Apps or attachment by
-   Session ID. `newSession: true` skips reuse. Each intermediate container needs
-   its own approval; cycles and direct self-embedding are rejected.
+   Session ID. `newSession: true` skips reuse. Cycles and direct self-embedding
+   are rejected.
 
 2. Expose only attachment-scoped operations through this container's own
    App-visible MCP tools. Pass the `open` result to
@@ -545,8 +537,9 @@ already committed CAS was not rolled back.
 
 Distinguish an outer channel failure from the inner JSON-RPC tool response.
 `CHANNEL_UNSUPPORTED` or `CHANNEL_NOT_FOUND` can indicate an old host or
-disabled transport. For `CHANNEL_FORBIDDEN`, check the declaration, final App
-CID and restarted Daemon policy. **Do not retry via Console.** `EMBED_FORBIDDEN`
+disabled transport. For `CHANNEL_FORBIDDEN`, verify the channel is opened from
+an active ordinary run (the built-in Console uses its own privileged port
+instead of `ipab.embed/v1`). **Do not retry via Console.** `EMBED_FORBIDDEN`
 means scope or ownership was denied; `EMBED_REVOKED` means the attachment or
 embedding scope was revoked and is no longer usable; `EMBED_INIT_TIMEOUT` means
 `open` exceeded its initialization budget (cold target spawns inherit the host's

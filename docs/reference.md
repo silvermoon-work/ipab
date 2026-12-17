@@ -117,9 +117,10 @@ ipab fs rm PATH [--expect OLD_CID]
 - **`fs get`**：通用导出本地副本，支持普通 UnixFS 文件/目录（如
   `runs/.../output`）、Bundle/Artifact（默认解包，`--raw`
   导出原始节点）、`ipfs://` CID 与 `builtin://<app>`。省略 `-o` / `--output`
-  时创建独立临时目录并在 stdout 输出绝对路径；`--json` 返回
-  `{ cid, targetCid, directory }`（迭代时保留 `targetCid` 作为 `--expect`
-  基线）。
+  时创建独立临时目录，默认文本输出为
+  `Exported <kind> (<N> file(s), <size>) to <path>`（缺少统计时输出目标路径）；
+  `--json` 返回 `{ cid, targetCid, destination, ... }`（脚本解析路径请使用
+  `destination`；迭代时保留 `targetCid` 作为 `--expect` 基线）。
 - **`fs search`**：按关键字检索当前 Swarm（`--all-swarms` 检索所有已登记
   Swarm，不能与 `--swarm` 或 `--current` 同用），支持
   `--prefix`、`--kind`、`--schema`（含
@@ -936,7 +937,7 @@ ipab session note clear SESSION_ID [--expect-version N]
 ipab session note history SESSION_ID [--limit N] [--order asc|desc] [--before-seq SEQ | --after-seq SEQ]
 ipab session view SESSION_ID [--view-uri URI] [--browser | --no-browser]
 ipab session call SESSION_ID TOOL [--args JSON | --args-file PATH]
-ipab session close SESSION_ID [--save | --discard] [--publish TARGET]
+ipab session close SESSION_ID [--publish TARGET]
 ipab session kill SESSION_ID
 ipab session rm (SESSION_ID... | FILTERS) [--delete-output] [--yes]
 ```
@@ -963,8 +964,9 @@ ipab session rm (SESSION_ID... | FILTERS) [--delete-output] [--yes]
   `--no-browser` 仅输出 URL）。
 - `session call` 调用活跃会话暴露的领域工具（工具返回 `isError: true` 时退出码
   `1`）。
-- `session close` 优雅关闭会话（可编辑会话显式指定 `--save`、`--discard` 或
-  `--publish TARGET`）。
+- `session close` 发起协商优雅关闭（不接受 `--save` /
+  `--discard`，可编辑会话需要保存时应先调用 App 的 `save` 工具，支持可选
+  `--publish TARGET` 将已确认产出发布到目标路径）。
 - `session kill` 跨平台强制终止会话进程树（不保存、不等待优雅退出，终态归因为
   `interrupted`）。
 - `session rm` 删除已结束/中断/崩溃记录（支持指定 ID 或按

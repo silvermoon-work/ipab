@@ -180,10 +180,11 @@ CID 与
 `builtin://<app>`。带 `--swarm work`
 获取裸 CID 时，可从指定远端 Swarm 拉取本机缺失块。
 不指定 `-o` / `--output`
-时创建独立临时目录并在 stdout 输出绝对路径；指定输出目录时须为
-新目录或空目录。JSON 结果的 `cid` 是实际内容，`targetCid`
-是原始目标（指向 Artifact 时
-两者不同，迭代时保留 `targetCid` 作为 `--expect` 基线）。
+时创建独立临时目录，默认文本输出为
+`Exported <kind> (<N> file(s), <size>) to <path>`（缺少统计时直接输出目标路径）；
+指定 `-o` 目录时须为新目录或空目录。脚本解析导出路径应使用 `--json` 的
+`destination` 字段；JSON 结果的 `cid` 是实际内容，`targetCid` 是原始目标
+（指向 Artifact 时两者不同，迭代时保留 `targetCid` 作为 `--expect` 基线）。
 
 `bundle inspect` 接受目录、CAR、CID 或 `ipab://` URI；其返回的
 `schemaCid`（文本输出中的
@@ -320,7 +321,8 @@ ipab session rm <session-id> --delete-output --yes
     `--args-file PATH`）；需要保存可编辑会话的确认产出时，先调用 App 暴露的
     `save` 工具（`ipab session call <session-id> save`）；
   - `session close` 发起协商优雅关闭（不接受
-    `--save`/`--discard`/`--publish`；未确认草稿不会泄漏为最终 `outputCid`）；
+    `--save`/`--discard`，支持可选 `--publish TARGET`
+    将已确认产出发布到目标路径；未确认草稿不会泄漏为最终 `outputCid`）；
   - `session kill` 跨平台强杀卡死进程树（不保存，归因为 `interrupted`）；
   - `session rm` 清理已结束/中断/崩溃记录（同步清理关联便签与历史；普通清理无需
     `--yes`，仅在传入 `--delete-output` 连带卸载输出挂载且处于非 TTY 时需要

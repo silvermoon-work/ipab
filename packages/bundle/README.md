@@ -36,8 +36,10 @@ consumption protocol: `OpenDescriptor` and runtime
 least one Web URL or `streamable-http` MCP URL, without executing an App or
 importing the optional SDK. It rejects unknown fields, invalid CIDs and
 credential/fragment/non-HTTP URLs. This is endpoint discovery, not a new Bundle
-type or CLI JSON mode. See [Open SDK](../open-sdk) and
-[real App example](../../bundles/open-note).
+type or CLI JSON mode. See
+[Open SDK](https://github.com/silvermoon-work/ipab-sdk/tree/main/packages/open-sdk)
+and
+[Open Note example](https://github.com/silvermoon-work/ipab-apps/tree/main/bundles/open-note).
 
 `@ipab/bundle/swarm-state` shares the Swarm Root Bundle type (`swarmRootType`),
 its encoded schema (`swarmRootSchema`), `parseSwarmRootState(unknown)`, and
@@ -260,5 +262,6 @@ onboarding: public reads, immutable Scope Owner, exact-ID nonexpiring
 certificates with subject possession, canonical DAG-CBOR JSON value CIDs,
 content CAS (including ABA), and irreversible freeze/delete. It supplies one
 canonical signing-message implementation shared by Worker and CLI. The former
-Pointer v2 HTTP protocol is intentionally unsupported by the service; there is
-no authentication fallback. See [the protocol](../../docs/onboarding.md).
+The former Pointer v2 HTTP protocol is intentionally unsupported by the service;
+there is no authentication fallback. See the archived Scope onboarding spec at
+[`docs/archive/onboarding.md`](https://github.com/silvermoon-work/ipab/blob/main/docs/archive/onboarding.md).

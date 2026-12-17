@@ -223,7 +223,7 @@ GC Roots 统一保障；解除路径后可显式 `ipab store gc` 回收。
   `local`、`swarm status`/`swarm member list` 渲染适配、帮助文本更新。
 - `apps/cli/test/*`：补充完整单元与集成测试，并调整假设 `swarm.default === null`
   的存量测试。
-- 文档更新：`README.md`、`apps/cli/README.md`、`docs/onboarding.md`（按需更新相关段落）。
+- 文档更新：`README.md`、`apps/cli/README.md`、`docs/self-hosted-hub.md`（按需更新相关段落）。
 
 ## 4. 测试与验证计划
 

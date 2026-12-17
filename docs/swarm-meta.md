@@ -9,8 +9,8 @@ contains configuration and the complete Names mapping together. A user Name
 configuration. There is no recursive Meta lookup, external prefix URI or
 cross-Swarm prefix.
 
-For the read-only App scope, UI, explicit current-State checks and future write
-workflow, see [Swarm Explorer requirements and design](swarm-explorer.md).
+> Historical note: the former built-in Swarm Explorer app has been retired
+> (archived design: [Swarm Explorer](archive/swarm-explorer.md)).
 
 ## Exact State Bundle type
 

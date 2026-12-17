@@ -38,7 +38,8 @@ IPAB CLI 将所有能力收敛为
 - **`--json` 限制**：`fs cat`、`mcp`、`daemon run` 将 `stdout`
   保留给原始字节流或 MCP JSON-RPC，不支持 `--json`。
 - **内置 URI**：统一使用
-  `builtin://<app>`（`builtin://console`、`builtin://swarm-explorer`）与
+  `builtin://<app>`（`builtin://console`，按需导入独立应用并配置
+  `console.cid` 或 `IPAB_CONSOLE_CID` 后可用）与
   `builtin://schema/<name>`（`builtin://schema/node-app.v1`、`builtin://schema/project-template.v1`）。
 - **退出码契约**：`0` 成功，`1` 运行时错误（含 `daemon status`/`stop`
   未运行、`session call` 返回工具错误），`2` 参数/语法/用法错误，`3`
@@ -480,7 +481,7 @@ ipab exec --no-browser <返回的App CID>
 运行不需要 Vite dev server 或 node_modules。前端与后端分开构建、通过框架通信；
 IPAB 仍只执行 Node 入口，不新增 Browser profile。框架不解释 Viewer／Task 业务。
 框架 API、请求校验及页面生命周期见
-[Web App SDK](../packages/web-app-sdk/README.md)。
+[Web App SDK](https://github.com/silvermoon-work/ipab-sdk/blob/main/packages/web-app-sdk/README.md)。
 
 项目准备工具默认使用当前项目，
 默认 Node 策略读取以下数据配置，不加载 JS 配置、npm lifecycle hooks 或用户插件；

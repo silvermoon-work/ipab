@@ -168,18 +168,15 @@ ipab profile set --name "Alice (Work)" --swarm work
 ```
 
 - `open` 与 `exec` 默认由 Daemon 托管后台 Session 并在浏览器打开 UI（可传
-  `--no-browser`、`--wait`、`--log`）。新建 Session 直接沿用所属 Run 的 UUID
-  （`sessionId === runId`，不再分配新的 `sN` 编号；历史旧 `sN` 仅保留只读兼容
-  查找与 `/ui/sessions/:legacyId` 302 跳转）。可通过 `ipab session note`（以及
-  Daemon HTTP `/v1/sessions/:id/note*`、MCP `session_note_set` /
-  `session_note_history` 与系统控制台）在全生命周期（含已结束历史记录）维护可
-  编辑交接便签，持久化在本地 SQLite 且不影响运行状态或关闭保护。Open App 通过
-  显式 **`save`** 产生确认 Checkpoint（有可写 Swarm URI 时以 CAS 写回远端，无
-  目标 URI 时落盘本机 Store 并推进 `confirmedCid`），优雅退出统一使用
-  **`ipab session close`**，未确认草稿不会泄漏为最终
-  `outputCid`；本地运行产出自动挂载至
-  `ipab://local/runs/<YYYY-MM-DD>/<runId>/output`，也可通过 `ipab fs publish`
-  直接从本地 CID 或 `ipab://local/...` URI 共享至远端 Hub。
+  `--no-browser`、`--wait`、`--log`）。新建 Session 直接沿用所属 Run 的规范 UUID
+  （`sessionId === runId`），可通过 `ipab session note`（以及 Daemon HTTP
+  `/v1/sessions/:id/note*`、MCP `session_note_set` / `session_note_history`
+  与系统控制台）在全生命周期（含已结束历史记录）维护可编辑交接便签。Open App
+  通过显式 **`save`** 产生确认 Checkpoint（有可写 Swarm URI 时以 CAS 写回远端，
+  无目标 URI 时落盘本机 Store 并推进 `confirmedCid`），优雅退出统一使用
+  **`ipab session close`**，未确认草稿不会泄漏为最终 `outputCid`；本地运行产出
+  自动挂载至 `ipab://local/runs/<YYYY-MM-DD>/<runId>/output`，也可通过
+  `ipab fs publish` 直接从本地 CID 或 `ipab://local/...` URI 共享至远端 Hub。
 - 普通 Open App [嵌入子会话](docs/open-app.md#embedding-child-sessions)
   默认关闭。作者在 `ipab.yaml` 顶层声明 `capabilities: [session.embed]`，
   宿主审核后将最终 App CID 加入 `IPAB_SESSION_EMBED_ALLOWLIST` 并重启 Daemon。
@@ -230,17 +227,18 @@ ipab profile set --name "Alice (Work)" --swarm work
 
 ## 更多文档
 
-- [愿景（Vision）](VISION.md)：人机协作工作台的长期场景与边界。
+- [愿景（Vision）](VISION.md) 与
+  [核心概念 Wiki](wiki/README.md)：长期场景、术语与边界。
 - [命令参考](docs/reference.md)：16 顶层入口完整命令手册、全局选项与退出码。
-- [自托管 Hub 指南](docs/self-hosted-hub.md)：`@ipab/hub` 两步启动、HTTPS
-  接入与 Owner 私钥分离。
-- [内置单机 Local Swarm](docs/local-swarm.md) 与
-  [Swarm Onboarding](docs/onboarding.md)：本地与远程 Swarm 接入说明。
-- [App SDK 分层](docs/design-overview.md#app-sdk-分层) 与
-  [标准 Open App 协议](docs/open-app.md)：开发面向 MCP Apps 与本地 Web
-  的统一应用。
-- [Swarm Meta](docs/swarm-meta.md)：命名域元数据规范。
-- [正式版路线图与仓库拆分](docs/release-roadmap.md)：里程碑演进与交付边界。
+- [自托管 Hub 指南](docs/self-hosted-hub.md) 与
+  [内置单机 Local Swarm](docs/local-swarm.md)：跨设备 Hub 部署、HTTPS 接入、Owner 私钥分离与单机本地 Swarm 说明。
+- [App SDK 分层](docs/design-overview.md#app-sdk-分层)、
+  [标准 Open App 协议](docs/open-app.md) 与
+  [会话级静态资源代理](docs/static-content-proxy.md)：开发面向 MCP
+  Apps 与本地 Web 的统一应用。
+- [Swarm Meta](docs/swarm-meta.md)：Swarm 根树与命名域元数据规范。
+- [正式版路线图与仓库拆分](docs/release-roadmap.md)：里程碑演进与交付边界（历史退役文档归档于
+  [`docs/archive/`](docs/archive/README.md)）。
 
 ---
 

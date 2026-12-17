@@ -490,20 +490,118 @@ describe("on-demand daemon lifecycle", { tags: ["release-e2e"] }, () => {
     await expect(serveDaemon(stateDir, { port: 70000 })).rejects.toThrow();
 
     let boundPort = 0;
+    let boundToken = "";
     close = await serveDaemon(stateDir, {
       onListen: (info) => {
         boundPort = info.port;
+      },
+      onEndpoint: (info) => {
+        boundToken = info.token;
       },
     });
     const base = `http://127.0.0.1:${boundPort}`;
     expect((await fetch(`${base}/`, { method: "HEAD" })).status).toBe(403);
     expect((await fetch(`${base}/api/status`, { method: "HEAD" })).status).toBe(
-      200,
+      401,
     );
+    expect(
+      (
+        await fetch(`${base}/api/status`, {
+          method: "HEAD",
+          headers: { authorization: `Bearer ${boundToken}` },
+        })
+      ).status,
+    ).toBe(200);
     expect((await fetch(`${base}/forbidden`)).status).toBe(403);
     await expect(serveDaemon(stateDir, { port: boundPort })).rejects.toThrow(
       "already in use",
     );
+  });
+
+  it("rejects oversized beforeShutdown request bodies with 413 without invoking beforeShutdown", async () => {
+    const beforeShutdown = vi.fn(() => ({ accepted: true }));
+    let port = 0;
+    let token = "";
+    close = await serveDaemon(stateDir, {
+      beforeShutdown,
+      onEndpoint: (info) => {
+        port = info.port;
+        token = info.token;
+      },
+    });
+
+    // 1. Oversized body with explicit Content-Length (> 64 KiB)
+    const oversizedPayload = JSON.stringify({
+      force: true,
+      pad: "x".repeat(65 * 1024),
+    });
+    const resFixed = await fetch(
+      `http://127.0.0.1:${port}/v1/daemon/shutdown`,
+      {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${token}`,
+          "content-type": "application/json",
+        },
+        body: oversizedPayload,
+      },
+    );
+    expect(resFixed.status).toBe(413);
+    await expect(resFixed.json()).resolves.toMatchObject({
+      code: "PAYLOAD_TOO_LARGE",
+    });
+    expect(beforeShutdown).not.toHaveBeenCalled();
+
+    // 2. Oversized body sent with chunked Transfer-Encoding (no Content-Length)
+    const { request: httpRequest } = await import("node:http");
+    const chunkedResult = await new Promise<{ status: number; body: string }>(
+      (resolveReq, rejectReq) => {
+        const req = httpRequest(
+          {
+            host: "127.0.0.1",
+            port,
+            path: "/v1/daemon/shutdown",
+            method: "POST",
+            headers: {
+              authorization: `Bearer ${token}`,
+              "transfer-encoding": "chunked",
+            },
+          },
+          (res) => {
+            const chunks: Buffer[] = [];
+            res.on("data", (chunk: Buffer) => chunks.push(chunk));
+            res.on("end", () => {
+              resolveReq({
+                status: res.statusCode ?? 0,
+                body: Buffer.concat(chunks).toString("utf8"),
+              });
+            });
+          },
+        );
+        req.on("error", rejectReq);
+        req.write("a".repeat(40 * 1024));
+        req.write("b".repeat(30 * 1024));
+        req.end();
+      },
+    );
+    expect(chunkedResult.status).toBe(413);
+    expect(JSON.parse(chunkedResult.body)).toMatchObject({
+      code: "PAYLOAD_TOO_LARGE",
+    });
+    expect(beforeShutdown).not.toHaveBeenCalled();
+
+    // 3. Valid small body still succeeds after 413 rejections
+    const okRes = await fetch(`http://127.0.0.1:${port}/v1/daemon/shutdown`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${token}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ force: true }),
+    });
+    expect(okRes.status).toBe(200);
+    expect(beforeShutdown).toHaveBeenCalledOnce();
+    expect(beforeShutdown).toHaveBeenCalledWith({ force: true });
   });
 
   it("validates browser session URLs, suppresses browser launch in test/headless env, and spawns when enabled", async () => {

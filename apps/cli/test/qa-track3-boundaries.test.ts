@@ -703,7 +703,7 @@ describe("Track 3 QA boundaries", { tags: ["unit"] }, () => {
         }
       }
 
-      // Invalid Bearer tokens rejected on /v1/*, /mcp, and /health
+      // Invalid Bearer tokens rejected on /v1/*, /mcp, /health, and /api/status
       for (const badAuth of [
         `Basic ${token}`,
         `Bearer ${token.slice(0, -1)}`,
@@ -721,6 +721,14 @@ describe("Track 3 QA boundaries", { tags: ["unit"] }, () => {
           });
           expect(res.status).toBe(403);
         }
+        const statusRes = await makeRawHttpRequest(port, {
+          path: "/api/status",
+          headers: {
+            host: goodHost,
+            ...(badAuth ? { authorization: badAuth } : {}),
+          },
+        });
+        expect(statusRes.status).toBe(401);
       }
     });
 

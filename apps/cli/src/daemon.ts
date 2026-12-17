@@ -18,6 +18,55 @@ import { type DaemonStatusSnapshot } from "./daemon-ui.js";
 const PREVIEW_THUMBNAIL_ROUTE_PREFIX = "/ui/preview/thumbnail/" as const;
 const PREVIEW_SNAPSHOT_ROUTE_PREFIX = "/ui/preview/snapshot/" as const;
 const STATIC_CONTENT_ROUTE_PREFIX = "/ui/s/" as const;
+const MAX_SHUTDOWN_BODY_BYTES = 64 * 1024;
+
+class ShutdownBodyTooLargeError extends Error {
+  constructor(maxBytes: number) {
+    super(`Daemon shutdown request body exceeds ${String(maxBytes)} bytes.`);
+    this.name = "ShutdownBodyTooLargeError";
+  }
+}
+
+function readBoundedBody(
+  request: IncomingMessage,
+  maxBytes: number,
+): Promise<string> {
+  const rawLength = request.headers["content-length"];
+  const declaredLength =
+    typeof rawLength === "string" ? Number.parseInt(rawLength, 10) : Number.NaN;
+  if (Number.isFinite(declaredLength) && declaredLength > maxBytes) {
+    request.resume();
+    return Promise.reject(new ShutdownBodyTooLargeError(maxBytes));
+  }
+  return new Promise((resolveBody, rejectBody) => {
+    const chunks: Buffer[] = [];
+    let total = 0;
+    let settled = false;
+    request.on("data", (rawChunk: Buffer | string) => {
+      if (settled) return;
+      const chunk =
+        typeof rawChunk === "string" ? Buffer.from(rawChunk, "utf8") : rawChunk;
+      total += chunk.length;
+      if (total > maxBytes) {
+        settled = true;
+        request.resume();
+        rejectBody(new ShutdownBodyTooLargeError(maxBytes));
+        return;
+      }
+      chunks.push(chunk);
+    });
+    request.on("end", () => {
+      if (settled) return;
+      settled = true;
+      resolveBody(Buffer.concat(chunks).toString("utf8"));
+    });
+    request.on("error", (error) => {
+      if (settled) return;
+      settled = true;
+      rejectBody(error);
+    });
+  });
+}
 import {
   privateDirectory,
   readPrivate,
@@ -429,6 +478,24 @@ export async function serveDaemon(
           .end("Forbidden: invalid Host or Origin header.");
         return;
       }
+      if (!bearerMatches(request.headers.authorization, token)) {
+        response
+          .writeHead(401, {
+            "www-authenticate": 'Bearer realm="ipab-daemon"',
+            "content-type": "application/json; charset=utf-8",
+            "cache-control": "no-store",
+            "x-content-type-options": "nosniff",
+          })
+          .end(
+            JSON.stringify({
+              code: "UNAUTHORIZED",
+              message: "Unauthorized: valid Bearer token required.",
+              exitCode: 1,
+              phase: "daemon",
+            }),
+          );
+        return;
+      }
       if (request.method !== "GET" && request.method !== "HEAD") {
         response
           .writeHead(405, {
@@ -551,16 +618,34 @@ export async function serveDaemon(
         }
         if (options.beforeShutdown) {
           void (async () => {
-            const chunks: Buffer[] = [];
-            for await (const chunk of request) {
-              chunks.push(
-                typeof chunk === "string"
-                  ? Buffer.from(chunk, "utf8")
-                  : (chunk as Buffer),
+            let rawBodyText: string;
+            try {
+              rawBodyText = await readBoundedBody(
+                request,
+                MAX_SHUTDOWN_BODY_BYTES,
               );
+            } catch (cause) {
+              if (cause instanceof ShutdownBodyTooLargeError) {
+                response
+                  .writeHead(413, {
+                    "content-type": "application/json; charset=utf-8",
+                    "cache-control": "no-store",
+                    "x-content-type-options": "nosniff",
+                  })
+                  .end(
+                    JSON.stringify({
+                      code: "PAYLOAD_TOO_LARGE",
+                      message: cause.message,
+                      exitCode: 1,
+                      phase: "daemon",
+                    }),
+                  );
+                return;
+              }
+              throw cause;
             }
             let force = false;
-            const rawBody = Buffer.concat(chunks).toString("utf8").trim();
+            const rawBody = rawBodyText.trim();
             if (rawBody.length > 0) {
               try {
                 const parsed = JSON.parse(rawBody) as {

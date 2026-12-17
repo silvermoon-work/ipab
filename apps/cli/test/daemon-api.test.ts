@@ -1757,11 +1757,21 @@ describe("daemon HTTP loopback API and client", { tags: ["unit"] }, () => {
     });
     expect(ok.status).toBe(200);
 
-    // 6. /api/status never leaks token and records observability for the API request
-    const statusRes = await rawRequest({
+    // 6. /api/status requires Bearer auth, never leaks token, and records observability for the API request
+    const unauthStatusRes = await rawRequest({
       port: endpoint.port,
       path: "/api/status",
       headers: { host: `127.0.0.1:${endpoint.port}` },
+    });
+    expect(unauthStatusRes.status).toBe(401);
+
+    const statusRes = await rawRequest({
+      port: endpoint.port,
+      path: "/api/status",
+      headers: {
+        host: `127.0.0.1:${endpoint.port}`,
+        authorization: `Bearer ${endpoint.token}`,
+      },
     });
     expect(statusRes.status).toBe(200);
     expect(statusRes.body).not.toContain(endpoint.token);

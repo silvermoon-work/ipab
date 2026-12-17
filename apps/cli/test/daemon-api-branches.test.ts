@@ -1073,6 +1073,32 @@ describe(
       expect(getTrunc.truncated).toBe(true);
       expect((getTrunc.content as string).length).toBeLessThanOrEqual(8);
 
+      // fsGet with ipfs://<CID> (metadata + filePath + case-insensitive scheme)
+      const getIpfsMeta = await backend.fsGet({
+        target: `ipfs://${doc.root}`,
+      });
+      expect(getIpfsMeta.cid).toBe(doc.root);
+      expect(getIpfsMeta.schemaCid).toBe(doc.schema);
+
+      const getIpfsFile = await backend.fsGet({
+        target: `IPFS://${doc.root}`,
+        filePath: "data.json",
+      });
+      expect(getIpfsFile.cid).toBe(doc.root);
+      expect(getIpfsFile.truncated).toBe(false);
+      expect(getIpfsFile.content).toContain("hello world");
+
+      // Invalid ipfs:// URIs fail with INVALID_ARGUMENT, not ENOENT/INTERNAL_ERROR
+      for (const badUri of [
+        "ipfs://",
+        "ipfs://not-a-cid",
+        `ipfs://${doc.root}/data.json`,
+      ]) {
+        await expect(backend.fsGet({ target: badUri })).rejects.toMatchObject({
+          code: "INVALID_ARGUMENT",
+        });
+      }
+
       // fsSearch
       const searchRes = await backend.fsSearch({
         query: "greeting",

@@ -26,7 +26,7 @@ import {
   execute,
   type ExecutionOptions,
   type Invocation,
-} from "../src/runtime.js";
+} from "./runtime-helper.js";
 
 export async function fixture(signal?: AbortSignal): Promise<{
   root: string;

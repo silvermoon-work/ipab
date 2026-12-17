@@ -4,15 +4,15 @@ import { mkdir, writeFile, unlink, rmdir } from "node:fs/promises";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { IpfsStore } from "@ipab/ipfs-store";
-import { LOCAL_SWARM_URL } from "./config.js";
-import { HostError, message } from "./errors.js";
-import { Ownership, runOutputPath, saveHistory } from "./history.js";
-import { ContextServer } from "./ipc.js";
-import { loadApp, OutputSpace } from "./space.js";
-import type { RunRecord, State } from "./state.js";
-import { setSwarmFsPath } from "./swarm-fs.js";
-import { ExecutionLogs } from "./logs.js";
-import type { BundleInspection } from "./context.js";
+import { LOCAL_SWARM_URL } from "../src/config.js";
+import { HostError, message } from "../src/errors.js";
+import { Ownership, runOutputPath, saveHistory } from "../src/history.js";
+import { ContextServer } from "../src/ipc.js";
+import { loadApp, OutputSpace } from "../src/space.js";
+import type { RunRecord, State } from "../src/state.js";
+import { setSwarmFsPath } from "../src/swarm-fs.js";
+import { ExecutionLogs } from "../src/logs.js";
+import type { BundleInspection } from "../src/context.js";
 
 export interface Invocation {
   origin: "exec" | "open";

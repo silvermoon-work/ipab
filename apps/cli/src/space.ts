@@ -9,6 +9,7 @@ import {
   openBundle,
   safePath,
   type ContentBundle,
+  type ShallowContentBundle,
 } from "@ipab/bundle";
 import { stringify as stringifyYaml } from "yaml";
 import { isSwarmRootSchema } from "./swarm-meta.js";
@@ -73,7 +74,7 @@ export async function validatedBundle(
   store: IpfsStore,
   owner: Ownership,
   signal?: AbortSignal,
-): Promise<ContentBundle> {
+): Promise<ContentBundle | ShallowContentBundle> {
   const cid = CID.parse(root);
   const shallow = await openBundle(cid, {
     ...(signal ? { signal } : {}),
@@ -103,6 +104,7 @@ export async function loadApp(
 ): Promise<LoadedApp> {
   const bundle = await validatedBundle(root, store, owner, signal);
   if (
+    bundle.shallow ||
     bundle.schemaKey !== appSchemaCid.toString() ||
     bundle.schema.type.contentType !== "application/json"
   )
@@ -318,6 +320,8 @@ export async function deriveBundle(
   }
   const input = CID.parse(inputCid).toV1().toString();
   const original = await validatedBundle(input, store, owner, signal);
+  if (original.shallow)
+    throw new HostError("Cannot derive from a shallow Swarm root bundle.");
   for (const [path] of changes) {
     if (
       pathsConflict(path, ".bundle.yaml") ||

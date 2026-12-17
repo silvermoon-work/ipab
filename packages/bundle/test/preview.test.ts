@@ -1752,9 +1752,23 @@ describe(
         ...missingBlocks,
         shallow: true,
       });
-      expect(shallowBundle.preview).toBeNull();
+      expect(shallowBundle.shallow).toBe(true);
+      expect("preview" in shallowBundle).toBe(false);
       expect(missingBlocks.calls).not.toContain(thumbCid);
       expect(missingBlocks.calls).not.toContain(previewCid);
+
+      // Preview manifest optional version: 0 support and unknown version rejection
+      expect(
+        parseBundlePreview(text("version: 0\ntitle: Versioned Preview\n")),
+      ).toEqual({
+        version: 0,
+        title: "Versioned Preview",
+      });
+      for (const bad of ["version: 1\n", "version: -1\n", 'version: "0"\n']) {
+        expect(() => parseBundlePreview(text(bad))).toThrow(
+          expect.objectContaining({ code: "MANIFEST_INVALID" }),
+        );
+      }
     });
 
     it("handles abort signals, invalid options, non-directory roots, and readBundleThumbnail edge cases", async () => {

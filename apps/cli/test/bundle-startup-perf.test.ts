@@ -80,6 +80,8 @@ describe(
         const retainSpy = vi.spyOn(owner, "retain");
 
         const bundle = await validatedBundle(rootCid, store, owner);
+        expect(bundle.shallow).toBe(false);
+        if (bundle.shallow) throw new Error("expected full bundle");
         expect(bundle.files.length).toBe(45);
         expect(retainSpy).toHaveBeenCalledTimes(1);
         expect(retainSpy).toHaveBeenCalledWith([rootCid], undefined);

@@ -37,8 +37,11 @@ import type {
   BundleLimits,
   BundlePreviewMetadata,
   ContentBundle,
+  FullOpenBundleOptions,
   OpenBundleOptions,
   SchemaBlock,
+  ShallowContentBundle,
+  ShallowOpenBundleOptions,
 } from "./types.js";
 
 export const bundleLimits: Readonly<BundleLimits> = Object.freeze({
@@ -265,7 +268,7 @@ async function operation(
   rootCid: CID,
   options: OpenBundleOptions,
   expected?: SchemaBlock,
-): Promise<ContentBundle> {
+): Promise<ContentBundle | ShallowContentBundle> {
   const limits = resolveBundleLimits(options.limits);
   if (typeof options.resolveCid !== "function")
     throw new ContentBundleError(
@@ -273,10 +276,10 @@ async function operation(
       "A CID block resolver is required.",
     );
   const cid = CID.decode(Uint8Array.from(rootCid.bytes));
-  if (cid.code !== 0x70)
+  if (cid.version !== 1 || cid.code !== 0x70 || cid.multihash.code !== 0x12)
     throw new ContentBundleError(
       "CONTENT_INVALID",
-      "Bundle root must be a UnixFS directory CID.",
+      "Bundle root must be a CIDv1 DAG-PB SHA-256 UnixFS directory CID.",
     );
   const seen = new Set<string>();
   let bytesRead = 0;
@@ -577,8 +580,24 @@ async function operation(
       }
       preview = parsedPreview;
     }
+    if (shallow) {
+      return Object.freeze({
+        kind: "content",
+        shallow: true,
+        get cid() {
+          return CID.decode(Uint8Array.from(cid.bytes));
+        },
+        manifest,
+        schemaKey: schema.cid.toString(),
+        schema,
+        validation,
+        loadedFiles: Object.freeze([...files].sort()),
+        readFile: reader(cid, undefined, options, limits),
+      });
+    }
     return Object.freeze({
       kind: "content",
+      shallow: false,
       get cid() {
         return CID.decode(Uint8Array.from(cid.bytes));
       },
@@ -588,7 +607,7 @@ async function operation(
       schema,
       validation,
       files: Object.freeze([...files].sort()),
-      readFile: reader(cid, shallow ? undefined : files, options, limits),
+      readFile: reader(cid, files, options, limits),
     });
   } catch (cause) {
     throw contextual(cause, cid.toString(), "", [], options.signal);
@@ -596,8 +615,20 @@ async function operation(
 }
 export async function openBundle(
   root: CID,
+  options: ShallowOpenBundleOptions,
+): Promise<ShallowContentBundle>;
+export async function openBundle(
+  root: CID,
+  options: FullOpenBundleOptions,
+): Promise<ContentBundle>;
+export async function openBundle(
+  root: CID,
   options: OpenBundleOptions,
-): Promise<ContentBundle> {
+): Promise<ContentBundle | ShallowContentBundle>;
+export async function openBundle(
+  root: CID,
+  options: OpenBundleOptions,
+): Promise<ContentBundle | ShallowContentBundle> {
   return operation(root, options);
 }
 export async function openSchema(
@@ -651,7 +682,22 @@ export async function openSchema(
 export async function validateContentBundle(
   root: CID,
   schema: SchemaBlock,
+  options: ShallowOpenBundleOptions,
+): Promise<ShallowContentBundle>;
+export async function validateContentBundle(
+  root: CID,
+  schema: SchemaBlock,
+  options: FullOpenBundleOptions,
+): Promise<ContentBundle>;
+export async function validateContentBundle(
+  root: CID,
+  schema: SchemaBlock,
   options: OpenBundleOptions,
-): Promise<ContentBundle> {
+): Promise<ContentBundle | ShallowContentBundle>;
+export async function validateContentBundle(
+  root: CID,
+  schema: SchemaBlock,
+  options: OpenBundleOptions,
+): Promise<ContentBundle | ShallowContentBundle> {
   return operation(root, options, schema);
 }

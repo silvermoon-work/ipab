@@ -74,14 +74,18 @@ const annotations = new Set([
   "~kind",
   "~refine",
 ]);
+const ROOT_SCHEMA_BASE = "urn:ipab:schema:root";
 function schemaUri(reference: string, base: string): URL {
   return URL.canParse(reference, base)
     ? new URL(reference, base)
     : new URL(
-        base === "urn:typebox:root"
+        base === ROOT_SCHEMA_BASE
           ? `${base}:${reference}`
           : `${base.slice(0, base.lastIndexOf(":"))}:${reference}`,
       );
+}
+function sanitizeSchemaMessage(text: string): string {
+  return text.replaceAll("urn:typebox:root", "#");
 }
 
 export function inspectSchema(
@@ -126,7 +130,7 @@ export function inspectSchema(
     pointer: string,
     depth: number,
     resource = "#",
-    base = "urn:typebox:root",
+    base = ROOT_SCHEMA_BASE,
   ): void => {
     charge();
     if (depth > (options.depth ?? 64))
@@ -492,7 +496,9 @@ export function validateValue(
     const error = errors[0];
     throw new ContentBundleError(
       "CONTENT_INVALID",
-      error?.message ?? "Data does not satisfy its schema.",
+      sanitizeSchemaMessage(
+        error?.message ?? "Data does not satisfy its schema.",
+      ),
       "",
       error?.instancePath ?? "",
     );

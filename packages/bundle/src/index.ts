@@ -6,6 +6,8 @@ export {
   resolveBundleLimits,
 } from "./bundle.js";
 export {
+  BUNDLE_MANIFEST_VERSION,
+  BUNDLE_TYPE_VERSION,
   normalizeBundleManifest,
   parseBundleManifest,
   parseBundleType,
@@ -18,6 +20,7 @@ export {
   ALLOWED_SNAPSHOT_MIME_TYPES,
   PREVIEW_MANIFEST_DEFAULT_BYTES,
   PREVIEW_MANIFEST_MAX_BYTES,
+  PREVIEW_MANIFEST_VERSION,
   PREVIEW_THUMBNAIL_DEFAULT_BYTES,
   PREVIEW_THUMBNAIL_MAX_BYTES,
   DEFAULT_MAX_PREVIEW_SNAPSHOTS,
@@ -65,8 +68,11 @@ export type { SchemaOptions, ValidationContext } from "./schema.js";
 export { ContentBundleError } from "./errors.js";
 export type {
   ContentBundle,
+  ShallowContentBundle,
   EntryValidation,
   OpenBundleOptions,
+  ShallowOpenBundleOptions,
+  FullOpenBundleOptions,
   BundleLimits,
   BundleManifest,
   BundleCardLayout,

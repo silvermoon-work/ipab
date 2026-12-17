@@ -160,11 +160,13 @@ describe(
         shallow: true,
       });
 
+      expect(shallow.shallow).toBe(true);
       expect(shallow.schemaKey).toBe(full.schemaKey);
       expect(shallow.manifest).toEqual(full.manifest);
+      expect(full.shallow).toBe(false);
       expect(full.preview?.title).toBe("Preview Title");
       expect(full.preview?.snapshots).toHaveLength(1);
-      expect(shallow.preview).toBeNull();
+      expect("preview" in shallow).toBe(false);
 
       // If preview snapshot is broken (unsafe SVG), full openBundle rejects while shallow openBundle still opens core entry
       const brokenPreviewFixture = await buildBundleTree({
@@ -204,8 +206,9 @@ describe(
         resolveCid: brokenPreviewFixture.resolveCid,
         shallow: true,
       });
+      expect(shallowBroken.shallow).toBe(true);
       expect(shallowBroken.manifest.title).toBe("Broken Preview Bundle");
-      expect(shallowBroken.preview).toBeNull();
+      expect("preview" in shallowBroken).toBe(false);
     });
 
     it("rejects path traversal, hidden segments, and manifest path conflicts for thumbnails and snapshots", () => {

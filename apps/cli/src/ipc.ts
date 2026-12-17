@@ -754,7 +754,7 @@ export class ContextHandler {
         resolveCid: (cid, options) =>
           this.store.block.get(cid.toString(), options),
       });
-      let bundle = shallow;
+      let bundle: Awaited<ReturnType<typeof openBundle>> = shallow;
       if (isSwarmRootSchema(shallow.schemaKey)) {
         this.shallowRoots.add(resolved.cid);
       } else {
@@ -772,7 +772,7 @@ export class ContextHandler {
         entry: bundle.manifest.entry,
         contentType: bundle.schema.type.contentType,
         schemaCid: bundle.schemaKey,
-        files: [...bundle.files],
+        files: bundle.shallow ? [...bundle.loadedFiles] : [...bundle.files],
       };
       if (Buffer.byteLength(JSON.stringify(result)) > 1024 * 1024)
         throw new HostError("Bundle inspection exceeds 1 MiB.");

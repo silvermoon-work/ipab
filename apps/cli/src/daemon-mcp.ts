@@ -1087,6 +1087,33 @@ export const DAEMON_STATIC_TOOLS: readonly Tool[] = [
     },
   },
   {
+    name: "session_retention_set",
+    description:
+      "Declare, renew, or release an operator background retention lease for a Daemon-managed Session. Pass a non-empty reason (1..256 chars) to protect the session from automatic background reclamation for ttlSeconds, or reason: null to release retention.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        sessionId: {
+          type: "string",
+          description: "Target Daemon-managed Session ID.",
+        },
+        reason: {
+          type: ["string", "null"],
+          description:
+            "Non-empty reason (1..256 chars) to declare or renew operator retention, or null to release retention.",
+        },
+        ttlSeconds: {
+          type: "integer",
+          minimum: 1,
+          description:
+            "Optional retention TTL in seconds (bounded by session.retentionMaxTtlSeconds; defaults to session.retentionDefaultTtlSeconds).",
+        },
+      },
+      required: ["sessionId", "reason"],
+      additionalProperties: false,
+    },
+  },
+  {
     name: "session_ui_fetch",
     description:
       "Internal MCP App shell tool: fetch HTML for a Session's ui:// view.",
@@ -2902,10 +2929,80 @@ export class DaemonMcpServer {
           },
         );
       }
+      case "session_retention_set": {
+        assertAllowedArgs(args, ["sessionId", "reason", "ttlSeconds"]);
+        const sessionId = strArg(args, "sessionId", true);
+        if (!Object.hasOwn(args, "reason")) {
+          throw new SessionRegistryError(
+            "VALIDATION_ERROR",
+            'Parameter "reason" is required (non-empty string or null).',
+            { field: "reason" },
+            2,
+          );
+        }
+        const rawReason = args.reason;
+        if (rawReason === null) {
+          const released = registry.releaseSessionRetention(sessionId, {
+            owner: "operator",
+          });
+          return okResult(
+            released.released
+              ? `Released background retention for session ${released.sessionId} (tier=${String(released.lifecycleTier ?? "none")}).`
+              : `Session ${released.sessionId} had no active background retention (tier=${String(released.lifecycleTier ?? "none")}).`,
+            {
+              sessionId: released.sessionId,
+              retention: null,
+              released: released.released,
+              lifecycleTier: released.lifecycleTier,
+            },
+          );
+        }
+        if (typeof rawReason !== "string") {
+          throw new SessionRegistryError(
+            "VALIDATION_ERROR",
+            'Parameter "reason" must be a non-empty string or null.',
+            { field: "reason" },
+            2,
+          );
+        }
+        let ttlSeconds: number | undefined;
+        if (args.ttlSeconds !== undefined) {
+          if (
+            typeof args.ttlSeconds !== "number" ||
+            !Number.isSafeInteger(args.ttlSeconds) ||
+            args.ttlSeconds < 1
+          ) {
+            throw new SessionRegistryError(
+              "VALIDATION_ERROR",
+              'Parameter "ttlSeconds" must be a positive integer.',
+              { field: "ttlSeconds" },
+              2,
+            );
+          }
+          ttlSeconds = args.ttlSeconds;
+        }
+        const retained = registry.setSessionRetention(sessionId, {
+          reason: rawReason,
+          ...(ttlSeconds !== undefined ? { ttlSeconds } : {}),
+          owner: "operator",
+        });
+        return okResult(
+          `Retained session ${retained.sessionId} until ${retained.retention.expiresAt} (tier=${String(retained.lifecycleTier ?? "none")}, reason=${retained.retention.reason}).`,
+          {
+            sessionId: retained.sessionId,
+            retention: retained.retention,
+            lifecycleTier: retained.lifecycleTier,
+          },
+        );
+      }
       case "session_ui_fetch": {
         const sessionId = strArg(args, "sessionId", true);
         const viewUri = strArg(args, "viewUri");
-        const fetched = await registry.fetchViewHtml(sessionId, viewUri);
+        const fetched = await registry.fetchViewHtml(
+          sessionId,
+          viewUri,
+          viewportId,
+        );
         const frameUrl =
           fetched.frameUrl ??
           registry.resolveViewFrameUrl(fetched.sessionId, fetched.viewUri);
@@ -2937,7 +3034,11 @@ export class DaemonMcpServer {
       case "session_ui_read_resource": {
         const sessionId = strArg(args, "sessionId", true);
         const uri = strArg(args, "uri", true);
-        const resource = await registry.readSessionResource(sessionId, uri);
+        const resource = await registry.readSessionResource(
+          sessionId,
+          uri,
+          viewportId,
+        );
         return {
           content: [
             {
@@ -3016,6 +3117,13 @@ export class DaemonMcpServer {
       }
       case "daemon_status": {
         const counts = registry.counts();
+        const getPressureSnapshot = (
+          registry as Partial<Pick<SessionRegistry, "getPressureSnapshot">>
+        ).getPressureSnapshot;
+        const pressure =
+          typeof getPressureSnapshot === "function"
+            ? await getPressureSnapshot.call(registry, { sampleMemory: false })
+            : null;
         const payload: Record<string, unknown> = {
           pid: process.pid,
           stateDir: backend.stateDir,
@@ -3027,9 +3135,23 @@ export class DaemonMcpServer {
           interruptedSessions: counts.interruptedSessions,
           sessionStatusVersion: 2,
           activeViewports: this.viewports.size,
+          ...(pressure
+            ? {
+                maxSessions: pressure.maxSessions,
+                activeSlots: pressure.activeSlots,
+                normalActiveSlots: pressure.normalActiveSlots,
+                managementSlotInUse: pressure.consoleReservedActive,
+                tierCounts: pressure.tierCounts,
+                memoryPressure: pressure.memoryPressure,
+                recentReclaimsCount: pressure.recentReclaims.length,
+                recentReclaims: pressure.recentReclaims,
+              }
+            : {}),
         };
         return okResult(
-          `Daemon pid=${process.pid}, activeSessions=${counts.activeSessions}, detachedSessions=${counts.detachedSessions}, activeViewports=${this.viewports.size}.`,
+          pressure
+            ? `Daemon pid=${process.pid}, activeSessions=${counts.activeSessions}, detachedSessions=${counts.detachedSessions}, activeSlots=${pressure.activeSlots}/${pressure.maxSessions}, memoryPressure=${pressure.memoryPressure.state}, activeViewports=${this.viewports.size}.`
+            : `Daemon pid=${process.pid}, activeSessions=${counts.activeSessions}, detachedSessions=${counts.detachedSessions}, activeViewports=${this.viewports.size}.`,
           payload,
         );
       }
@@ -3399,10 +3521,16 @@ export class DaemonMcpServer {
         };
         response.once("close", releaseStream);
         response.once("finish", releaseStream);
+        response.once("error", releaseStream);
+        request.once("close", releaseStream);
         try {
           await viewport.transport.handleRequest(request, response);
         } finally {
-          if (response.writableEnded || response.destroyed) {
+          if (
+            response.writableEnded ||
+            response.destroyed ||
+            response.socket?.destroyed
+          ) {
             releaseStream();
           }
         }

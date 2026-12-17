@@ -1,10 +1,13 @@
 import {
   IPAB_ABI_VERSION,
+  IPAB_BACKGROUND_RETENTION_CAPABILITY,
   IPAB_CHANNEL_DEFAULT_MAX_FRAME_BYTES,
+  IPAB_RETENTION_MIN_TTL_MS,
   IPAB_SHUTDOWN_NEGOTIATION_CAPABILITY,
   IpabAbiError,
   type DirEntry,
   type IpabAppContext,
+  type IpabBackgroundRetentionExtension,
   type IpabChannel,
   type IpabOpenSessionExtension,
   type IpabRawBlockExtension,
@@ -12,6 +15,8 @@ import {
   type JsonRpcMessage,
   type OpenChannelOptions,
   type OutputContent,
+  type SessionBackgroundRetention,
+  type SetBackgroundRetentionParams,
   type ShutdownDecision,
   type ShutdownRequest,
   type ShutdownRequestHandler,
@@ -23,16 +28,21 @@ import {
   isChannelCloseFrame,
   isChannelMessageFrame,
   isIpabAbiErrorCode,
+  isRetentionResponseFrame,
   isRpcReplyFrame,
   isRpcRequestFrame,
   isShutdownCancelFrame,
   isShutdownRequestFrame,
   isValidChannelName,
+  isValidRetentionReason,
   sanitizeShutdownCode,
   sanitizeShutdownReason,
   validateChannelPayload,
   type ChannelCloseFrame,
   type ChannelMessageFrame,
+  type RetentionReleaseFrame,
+  type RetentionResponseFrame,
+  type RetentionSetFrame,
   type RpcReplyFrame,
   type RpcRequestFrame,
   type ShutdownCancelFrame,
@@ -57,7 +67,12 @@ export type {
   OpenTargetDescriptor,
   SaveOpenDraftResult,
   SaveOpenTargetResult,
+  SessionBackgroundRetention,
+  SessionRetentionOwner,
+  SetBackgroundRetentionParams,
 } from "./context-types.js";
+
+const MAX_HOST_RETENTION_TTL_MS = 604_800_000;
 
 export interface SystemConsoleContext {
   query(
@@ -112,7 +127,8 @@ export interface AppContext
     IpabAppContext,
     IpabOpenSessionExtension,
     IpabRawBlockExtension,
-    IpabShutdownNegotiationExtension {
+    IpabShutdownNegotiationExtension,
+    IpabBackgroundRetentionExtension {
   systemConsole?: SystemConsoleContext;
   reportOpenSession?(
     this: void,
@@ -197,7 +213,9 @@ export interface Port {
       | Reply
       | ChannelMessageFrame
       | ChannelCloseFrame
-      | ShutdownResponseFrame,
+      | ShutdownResponseFrame
+      | RetentionSetFrame
+      | RetentionReleaseFrame,
     callback: (error: Error | null) => void,
   ): void;
   on(event: "message", listener: (frame: unknown) => void): void;
@@ -272,6 +290,13 @@ export function createContext(port: Port): {
       onResolveSync?: (value: unknown) => void;
     }
   >();
+  const pendingRetention = new Map<
+    string,
+    {
+      resolve: (frame: RetentionResponseFrame) => void;
+      reject: (error: Error) => void;
+    }
+  >();
   const activeChannels = new Map<string, InternalClientChannel>();
   const channelsByName = new Map<string, string>();
   const openingChannelNames = new Set<string>();
@@ -294,6 +319,7 @@ export function createContext(port: Port): {
   const maybeUnrefPort = () => {
     if (
       pending.size === 0 &&
+      pendingRetention.size === 0 &&
       activeChannels.size === 0 &&
       activeShutdownCount === 0
     ) {
@@ -580,6 +606,14 @@ export function createContext(port: Port): {
         ),
       );
     pending.clear();
+    for (const entry of pendingRetention.values())
+      entry.reject(
+        new IpabAbiError(
+          "OPERATION_FAILED",
+          "IPAB context channel disconnected.",
+        ),
+      );
+    pendingRetention.clear();
     port.off("message", receive);
     port.off("disconnect", close);
     reffed = false;
@@ -593,6 +627,14 @@ export function createContext(port: Port): {
     }
     if (isShutdownCancelFrame(value)) {
       handleShutdownCancel(value);
+      return;
+    }
+    if (isRetentionResponseFrame(value, MAX_HOST_RETENTION_TTL_MS)) {
+      const entry = pendingRetention.get(value.requestId);
+      if (!entry) return;
+      pendingRetention.delete(value.requestId);
+      maybeUnrefPort();
+      entry.resolve(value);
       return;
     }
     if (isChannelMessageFrame(value)) {
@@ -695,6 +737,71 @@ export function createContext(port: Port): {
     } finally {
       signal?.removeEventListener("abort", cancellation);
     }
+  };
+
+  const sendRetentionFrame = (
+    frame: RetentionSetFrame | RetentionReleaseFrame,
+    signal?: AbortSignal,
+  ): Promise<RetentionResponseFrame> => {
+    if (pendingRetention.size >= 32) {
+      return Promise.reject(
+        new IpabAbiError(
+          "OPERATION_FAILED",
+          "IPAB context retention request capacity exceeded.",
+        ),
+      );
+    }
+    refPort();
+    return new Promise<RetentionResponseFrame>((resolve, reject) => {
+      let settled = false;
+      const cleanup = () => {
+        signal?.removeEventListener("abort", onAbort);
+      };
+      const onAbort = () => {
+        if (settled) return;
+        settled = true;
+        pendingRetention.delete(frame.requestId);
+        maybeUnrefPort();
+        cleanup();
+        reject(
+          new IpabAbiError(
+            "OPERATION_ABORTED",
+            "Background retention request aborted.",
+            { cause: signal?.reason },
+          ),
+        );
+      };
+      if (signal) {
+        signal.addEventListener("abort", onAbort, { once: true });
+      }
+      pendingRetention.set(frame.requestId, {
+        resolve: (response) => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          resolve(response);
+        },
+        reject: (error) => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          reject(error);
+        },
+      });
+      port.send(frame, (error) => {
+        if (error && !settled) {
+          settled = true;
+          pendingRetention.delete(frame.requestId);
+          maybeUnrefPort();
+          cleanup();
+          reject(
+            new IpabAbiError("OPERATION_FAILED", error.message, {
+              cause: error,
+            }),
+          );
+        }
+      });
+    });
   };
 
   const writeStream = async (
@@ -1592,6 +1699,123 @@ export function createContext(port: Port): {
         disposed = true;
         shutdownHandlers.delete(handler);
       };
+    },
+    async setBackgroundRetention(
+      params: SetBackgroundRetentionParams,
+      options?: { readonly signal?: AbortSignal },
+    ): Promise<SessionBackgroundRetention> {
+      const signal = options?.signal;
+      if (signal?.aborted) {
+        throw new IpabAbiError(
+          "OPERATION_ABORTED",
+          "setBackgroundRetention aborted.",
+          { cause: signal.reason },
+        );
+      }
+      if (contextClosed) {
+        throw new IpabAbiError(
+          "OPERATION_FAILED",
+          "IPAB context channel disconnected.",
+        );
+      }
+      if (!capabilitiesSet.has(IPAB_BACKGROUND_RETENTION_CAPABILITY)) {
+        throw new IpabAbiError(
+          "OPERATION_FAILED",
+          `Host does not support "${IPAB_BACKGROUND_RETENTION_CAPABILITY}" capability.`,
+        );
+      }
+      if (!isValidRetentionReason(params.reason)) {
+        throw new IpabAbiError(
+          "OPERATION_FAILED",
+          "Background retention reason must be a non-empty string up to 256 characters without control characters.",
+        );
+      }
+      if (
+        params.ttlMs !== undefined &&
+        (typeof params.ttlMs !== "number" ||
+          !Number.isSafeInteger(params.ttlMs) ||
+          params.ttlMs < IPAB_RETENTION_MIN_TTL_MS)
+      ) {
+        throw new IpabAbiError(
+          "OPERATION_FAILED",
+          `Background retention ttlMs must be an integer >= ${String(IPAB_RETENTION_MIN_TTL_MS)}.`,
+        );
+      }
+      const requestId = `ret-${String(++sequence)}`;
+      const frame: RetentionSetFrame = {
+        version: 1,
+        kind: "lifecycle.retention.set",
+        requestId,
+        reason: params.reason,
+        ...(params.ttlMs !== undefined ? { ttlMs: params.ttlMs } : {}),
+      };
+      const response = await sendRetentionFrame(frame, signal);
+      if (!response.ok) {
+        if (isIpabAbiErrorCode(response.code)) {
+          throw new IpabAbiError(
+            response.code,
+            response.error ?? "Background retention request failed.",
+          );
+        }
+        throw new HostError(
+          response.error ?? "Background retention request failed.",
+          1,
+          response.code ?? "OPERATION_FAILED",
+          "session",
+        );
+      }
+      if (!response.retention) {
+        throw new IpabAbiError(
+          "OPERATION_FAILED",
+          "Invalid background retention response: missing retention lease.",
+        );
+      }
+      return response.retention;
+    },
+    async releaseBackgroundRetention(options?: {
+      readonly signal?: AbortSignal;
+    }): Promise<void> {
+      const signal = options?.signal;
+      if (signal?.aborted) {
+        throw new IpabAbiError(
+          "OPERATION_ABORTED",
+          "releaseBackgroundRetention aborted.",
+          { cause: signal.reason },
+        );
+      }
+      if (contextClosed) {
+        throw new IpabAbiError(
+          "OPERATION_FAILED",
+          "IPAB context channel disconnected.",
+        );
+      }
+      if (!capabilitiesSet.has(IPAB_BACKGROUND_RETENTION_CAPABILITY)) {
+        throw new IpabAbiError(
+          "OPERATION_FAILED",
+          `Host does not support "${IPAB_BACKGROUND_RETENTION_CAPABILITY}" capability.`,
+        );
+      }
+      const requestId = `ret-${String(++sequence)}`;
+      const frame: RetentionReleaseFrame = {
+        version: 1,
+        kind: "lifecycle.retention.release",
+        requestId,
+      };
+      const response = await sendRetentionFrame(frame, signal);
+      if (!response.ok) {
+        if (isIpabAbiErrorCode(response.code)) {
+          throw new IpabAbiError(
+            response.code,
+            response.error ?? "Background retention release failed.",
+          );
+        }
+        throw new HostError(
+          response.error ?? "Background retention release failed.",
+          1,
+          response.code ?? "OPERATION_FAILED",
+          "session",
+        );
+      }
     },
     output: {
       writeFile(path, stream, options = {}) {

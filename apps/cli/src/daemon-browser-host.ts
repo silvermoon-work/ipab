@@ -1891,16 +1891,28 @@ export function createDaemonBrowserHostHandler(
         });
 
         keepalive = setInterval(() => {
-          if (response.writableEnded || response.destroyed) {
+          if (
+            response.writableEnded ||
+            response.destroyed ||
+            response.socket?.destroyed
+          ) {
             cleanup();
             return;
           }
-          response.write(": keepalive\n\n");
+          try {
+            response.write(": keepalive\n\n", (error) => {
+              if (error) cleanup();
+            });
+          } catch {
+            cleanup();
+          }
         }, 15_000);
         keepalive.unref();
 
         request.on("close", cleanup);
+        request.on("error", cleanup);
         response.on("close", cleanup);
+        response.on("error", cleanup);
         return true;
       }
 
@@ -2422,28 +2434,33 @@ export function createDaemonBrowserHostHandler(
         "x-content-type-options": "nosniff",
       });
 
-      const writeSseEvent = (ev: SessionStateEvent): void => {
-        if (response.writableEnded || response.destroyed) return;
-        response.write(
-          `id: ${String(ev.eventSeq)}\nevent: session_state\ndata: ${JSON.stringify(ev)}\n\n`,
-        );
-      };
-
-      const initial = registry.getSessionStateEvent(sessionId);
-      if (initial) {
-        writeSseEvent(initial);
-        if (isSessionTerminal(initial.status)) {
-          response.end();
-          return true;
+      const writeSseEvent = (ev: SessionStateEvent): boolean => {
+        if (
+          response.writableEnded ||
+          response.destroyed ||
+          response.socket?.destroyed
+        ) {
+          cleanup();
+          return false;
         }
-      }
-
-      const browserClientId = `browser:${randomBytes(8).toString("hex")}`;
-      registry.attachBrowserClient(sessionId, browserClientId);
+        try {
+          response.write(
+            `id: ${String(ev.eventSeq)}\nevent: session_state\ndata: ${JSON.stringify(ev)}\n\n`,
+            (error) => {
+              if (error) cleanup();
+            },
+          );
+          return true;
+        } catch {
+          cleanup();
+          return false;
+        }
+      };
 
       let closed = false;
       let keepalive: NodeJS.Timeout | undefined;
       let unsubscribe: (() => void) | undefined;
+      let browserClientId: string | null = null;
       const cleanup = (): void => {
         if (closed) return;
         closed = true;
@@ -2453,8 +2470,26 @@ export function createDaemonBrowserHostHandler(
         }
         unsubscribe?.();
         unsubscribe = undefined;
-        void registry.detachBrowserClient(sessionId, browserClientId);
+        if (browserClientId !== null) {
+          const detachedId = browserClientId;
+          browserClientId = null;
+          void registry.detachBrowserClient(sessionId, detachedId);
+        }
       };
+
+      const initial = registry.getSessionStateEvent(sessionId);
+      if (initial) {
+        if (!writeSseEvent(initial)) {
+          return true;
+        }
+        if (isSessionTerminal(initial.status)) {
+          response.end();
+          return true;
+        }
+      }
+
+      browserClientId = `browser:${randomBytes(8).toString("hex")}`;
+      registry.attachBrowserClient(sessionId, browserClientId);
 
       unsubscribe = registry.subscribeSessionEvents(sessionId, (ev) => {
         writeSseEvent(ev);
@@ -2465,16 +2500,28 @@ export function createDaemonBrowserHostHandler(
       });
 
       keepalive = setInterval(() => {
-        if (response.writableEnded || response.destroyed) {
+        if (
+          response.writableEnded ||
+          response.destroyed ||
+          response.socket?.destroyed
+        ) {
           cleanup();
           return;
         }
-        response.write(": keepalive\n\n");
+        try {
+          response.write(": keepalive\n\n", (error) => {
+            if (error) cleanup();
+          });
+        } catch {
+          cleanup();
+        }
       }, 15_000);
       keepalive.unref();
 
       request.on("close", cleanup);
+      request.on("error", cleanup);
       response.on("close", cleanup);
+      response.on("error", cleanup);
       return true;
     }
 

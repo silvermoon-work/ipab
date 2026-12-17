@@ -2954,9 +2954,10 @@ describe("daemon-embed-session (TC-E01..TC-E15)", () => {
     );
     expect(h5.childSessionId).toBe(s5.sessionId);
 
-    // Instance B: maxSessions = 3 (1 parent + 2 spawned children, 3rd spawn rejected)
+    // Instance B: maxSessions = 3 (Console parent uses its 1 dedicated management slot,
+    // so 3 normal spawned children fit and the 4th spawn is rejected with MAX_SESSIONS_REACHED)
     const mocksB: ManagedDaemonApp[] = [];
-    for (let i = 0; i < 4; i++)
+    for (let i = 0; i < 5; i++)
       mocksB.push((await createMockChannelApp()).managed);
     let idxB = 0;
     let seqB = 0;
@@ -3012,10 +3013,15 @@ describe("daemon-embed-session (TC-E01..TC-E15)", () => {
       { kind: "target", target: "ipab://local/b2" },
       { kind: "privileged-console" },
     );
+    await regB.embedManager.openEmbed(
+      parentB.sessionId,
+      { kind: "target", target: "ipab://local/b3" },
+      { kind: "privileged-console" },
+    );
     await expect(
       regB.embedManager.openEmbed(
         parentB.sessionId,
-        { kind: "target", target: "ipab://local/b3" },
+        { kind: "target", target: "ipab://local/b4" },
         { kind: "privileged-console" },
       ),
     ).rejects.toMatchObject({ code: "MAX_SESSIONS_REACHED" });

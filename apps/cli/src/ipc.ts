@@ -3,6 +3,7 @@ import type { IpfsStore } from "@ipab/ipfs-store";
 import { openBundle } from "@ipab/bundle";
 import {
   IPAB_ABI_VERSION,
+  IPAB_BACKGROUND_RETENTION_CAPABILITY,
   IPAB_CHANNEL_DEFAULT_MAX_FRAME_BYTES,
   IPAB_SHUTDOWN_GRACE_MAX_MS,
   IPAB_SHUTDOWN_GRACE_MIN_MS,
@@ -10,13 +11,17 @@ import {
   IpabAbiError,
   type DirEntry,
   type JsonRpcMessage,
+  type SessionBackgroundRetention,
   type ShutdownRequestReason,
 } from "@ipab/app-protocol";
 import {
   IPAB_CHANNEL_MAX_IN_FLIGHT,
   IPAB_CHANNEL_PRE_LISTENER_BUFFER,
+  IPAB_RETENTION_REQUEST_ID_MAX_CHARS,
   isChannelCloseFrame,
   isChannelMessageFrame,
+  isRetentionReleaseFrame,
+  isRetentionSetFrame,
   isShutdownResponseFrame,
   isValidChannelName,
   validateChannelPayload,
@@ -25,6 +30,7 @@ import {
   type KernelChannelEndpoint,
   type KernelChannelHandler,
   type KernelHandshakeResult,
+  type RetentionResponseFrame,
   type ShutdownCancelFrame,
   type ShutdownRequestFrame,
   type ShutdownResponseFrame,
@@ -53,6 +59,54 @@ export type { KernelChannelEndpoint, KernelChannelHandler };
 
 const MAX_DIR_RESPONSE_BYTES = 1_048_576;
 const DIRECTORY_ENTRY_READ_CONCURRENCY = 8;
+const MAX_HOST_RETENTION_TTL_MS = 604_800_000;
+
+export interface ContextRetentionHandler {
+  readonly set: (
+    params: { readonly reason: string; readonly ttlMs?: number },
+    signal: AbortSignal,
+  ) => Promise<SessionBackgroundRetention> | SessionBackgroundRetention;
+  readonly release: (signal: AbortSignal) => Promise<void> | void;
+}
+
+function hasControlChars(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x1f || (code >= 0x7f && code <= 0x9f)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function extractRetentionRequestHeader(frame: unknown): {
+  readonly kind: "lifecycle.retention.set" | "lifecycle.retention.release";
+  readonly requestId: string;
+} | null {
+  if (typeof frame !== "object" || frame === null || Array.isArray(frame)) {
+    return null;
+  }
+  const rec = frame as Record<string, unknown>;
+  if (
+    rec.version !== 1 ||
+    (rec.kind !== "lifecycle.retention.set" &&
+      rec.kind !== "lifecycle.retention.release")
+  ) {
+    return null;
+  }
+  if (
+    typeof rec.requestId !== "string" ||
+    rec.requestId.trim().length === 0 ||
+    rec.requestId.length > IPAB_RETENTION_REQUEST_ID_MAX_CHARS ||
+    hasControlChars(rec.requestId)
+  ) {
+    return null;
+  }
+  return {
+    kind: rec.kind,
+    requestId: rec.requestId,
+  };
+}
 
 class ByteQueue implements AsyncIterable<Uint8Array> {
   private item: { bytes: Uint8Array; consumed: () => void } | undefined;
@@ -178,6 +232,7 @@ export interface ContextHandlerOptions {
   readonly clearOpenDraft?: (signal: AbortSignal) => Promise<void>;
   readonly onDerivedBundle?: (cid: string) => void;
   readonly enableChannels?: boolean;
+  readonly enableBackgroundRetention?: boolean;
   readonly grantedCapabilities?: ReadonlySet<string>;
 }
 
@@ -222,6 +277,7 @@ export class ContextHandler {
     ((signal: AbortSignal) => Promise<void>) | undefined;
   readonly onDerivedBundle?: ((cid: string) => void) | undefined;
   readonly enableChannels: boolean;
+  readonly enableBackgroundRetention: boolean;
   readonly grantedCapabilities: ReadonlySet<string>;
   private readonly reads = new Map<number, ReadStream>();
   private readonly writes = new Map<number, WriteStream>();
@@ -251,6 +307,7 @@ export class ContextHandler {
     this.clearOpenDraft = options.clearOpenDraft;
     this.onDerivedBundle = options.onDerivedBundle;
     this.enableChannels = options.enableChannels ?? false;
+    this.enableBackgroundRetention = options.enableBackgroundRetention ?? false;
     this.grantedCapabilities = options.grantedCapabilities ?? new Set<string>();
   }
 
@@ -275,6 +332,9 @@ export class ContextHandler {
       IPAB_SHUTDOWN_NEGOTIATION_CAPABILITY,
     ]);
     if (this.enableChannels) caps.add("channels");
+    if (this.enableBackgroundRetention) {
+      caps.add(IPAB_BACKGROUND_RETENTION_CAPABILITY);
+    }
     for (const cap of this.grantedCapabilities) caps.add(cap);
     return [...caps];
   }
@@ -1046,6 +1106,7 @@ export interface ContextServerOptions {
   readonly clearOpenDraft?: (signal: AbortSignal) => Promise<void>;
   readonly onDerivedBundle?: (cid: string) => void;
   readonly channels?: ReadonlyMap<string, KernelChannelHandler>;
+  readonly retentionHandler?: ContextRetentionHandler;
   readonly grantedCapabilities?: ReadonlySet<string>;
 }
 
@@ -1086,8 +1147,10 @@ export class ContextServer {
   readonly supportedTypes?: ReadonlySet<string> | undefined;
   private readonly channels?:
     ReadonlyMap<string, KernelChannelHandler> | undefined;
+  private readonly retentionHandler: ContextRetentionHandler | undefined;
   private readonly grantedCapabilities: ReadonlySet<string>;
   private readonly requests = new Map<number, AbortController>();
+  private readonly retentionRequests = new Set<AbortController>();
   private readonly tasks = new Set<Promise<void>>();
   private readonly activeChannels = new Map<string, ServerChannelInternal>();
   private readonly channelsByName = new Map<string, string>();
@@ -1115,6 +1178,7 @@ export class ContextServer {
     this.resolveBundleReference = options.resolveBundleReference;
     this.supportedTypes = options.supportedTypes;
     this.channels = options.channels;
+    this.retentionHandler = options.retentionHandler;
     this.grantedCapabilities = options.grantedCapabilities ?? new Set<string>();
     this.handler = new ContextHandler({
       store: options.store,
@@ -1152,6 +1216,7 @@ export class ContextServer {
         ? { onDerivedBundle: options.onDerivedBundle }
         : {}),
       enableChannels: Boolean(options.channels && options.channels.size > 0),
+      enableBackgroundRetention: Boolean(options.retentionHandler),
       grantedCapabilities: this.grantedCapabilities,
     });
     this.child.on("message", this.receive);
@@ -1276,7 +1341,8 @@ export class ContextServer {
       | ChannelMessageFrame
       | ChannelCloseFrame
       | ShutdownRequestFrame
-      | ShutdownCancelFrame,
+      | ShutdownCancelFrame
+      | RetentionResponseFrame,
     callback?: (error: Error | null) => void,
   ): void {
     if (this.child.connected) {
@@ -1588,12 +1654,163 @@ export class ContextServer {
     }
   }
 
+  private handleRetentionFrame(
+    header: {
+      readonly kind: "lifecycle.retention.set" | "lifecycle.retention.release";
+      readonly requestId: string;
+    },
+    frame: unknown,
+  ): void {
+    const sendRetentionReply = (replyFrame: RetentionResponseFrame): void => {
+      this.sendFrame(replyFrame, () => {});
+    };
+    if (this.closed) {
+      sendRetentionReply({
+        version: 1,
+        kind: "lifecycle.retention.response",
+        requestId: header.requestId,
+        ok: false,
+        code: "OPERATION_FAILED",
+        error: "Context server is closed.",
+      });
+      return;
+    }
+    const handler = this.retentionHandler;
+    if (!handler) {
+      sendRetentionReply({
+        version: 1,
+        kind: "lifecycle.retention.response",
+        requestId: header.requestId,
+        ok: false,
+        code: "OPERATION_FAILED",
+        error: "Background retention is not supported in this execution mode.",
+      });
+      return;
+    }
+    if (header.kind === "lifecycle.retention.set") {
+      if (!isRetentionSetFrame(frame, MAX_HOST_RETENTION_TTL_MS)) {
+        sendRetentionReply({
+          version: 1,
+          kind: "lifecycle.retention.response",
+          requestId: header.requestId,
+          ok: false,
+          code: "VALIDATION_ERROR",
+          error:
+            "Invalid background retention request (reason or ttlMs out of bounds).",
+        });
+        return;
+      }
+      const controller = new AbortController();
+      this.retentionRequests.add(controller);
+      const task = Promise.resolve()
+        .then(() =>
+          handler.set(
+            {
+              reason: frame.reason,
+              ...(frame.ttlMs !== undefined ? { ttlMs: frame.ttlMs } : {}),
+            },
+            controller.signal,
+          ),
+        )
+        .then(
+          (retention) => {
+            if (this.closed) return;
+            sendRetentionReply({
+              version: 1,
+              kind: "lifecycle.retention.response",
+              requestId: header.requestId,
+              ok: true,
+              retention,
+            });
+          },
+          (error: unknown) => {
+            if (this.closed) return;
+            const code =
+              error instanceof IpabAbiError
+                ? error.code
+                : error instanceof HostError
+                  ? error.code
+                  : "OPERATION_FAILED";
+            sendRetentionReply({
+              version: 1,
+              kind: "lifecycle.retention.response",
+              requestId: header.requestId,
+              ok: false,
+              code,
+              error: message(error),
+            });
+          },
+        )
+        .finally(() => {
+          this.retentionRequests.delete(controller);
+          this.tasks.delete(task);
+        });
+      this.tasks.add(task);
+      return;
+    }
+
+    if (!isRetentionReleaseFrame(frame)) {
+      sendRetentionReply({
+        version: 1,
+        kind: "lifecycle.retention.response",
+        requestId: header.requestId,
+        ok: false,
+        code: "VALIDATION_ERROR",
+        error: "Invalid background retention release request.",
+      });
+      return;
+    }
+    const controller = new AbortController();
+    this.retentionRequests.add(controller);
+    const task = Promise.resolve()
+      .then(() => handler.release(controller.signal))
+      .then(
+        () => {
+          if (this.closed) return;
+          sendRetentionReply({
+            version: 1,
+            kind: "lifecycle.retention.response",
+            requestId: header.requestId,
+            ok: true,
+            retention: null,
+          });
+        },
+        (error: unknown) => {
+          if (this.closed) return;
+          const code =
+            error instanceof IpabAbiError
+              ? error.code
+              : error instanceof HostError
+                ? error.code
+                : "OPERATION_FAILED";
+          sendRetentionReply({
+            version: 1,
+            kind: "lifecycle.retention.response",
+            requestId: header.requestId,
+            ok: false,
+            code,
+            error: message(error),
+          });
+        },
+      )
+      .finally(() => {
+        this.retentionRequests.delete(controller);
+        this.tasks.delete(task);
+      });
+    this.tasks.add(task);
+  }
+
   private receive = (frame: unknown): void => {
     if (isShutdownResponseFrame(frame)) {
       if (this.closed) return;
       if (this.pendingShutdown?.requestId === frame.requestId) {
         this.pendingShutdown.settle(frame);
       }
+      return;
+    }
+    const retentionHeader = extractRetentionRequestHeader(frame);
+    if (retentionHeader) {
+      this.handleRetentionFrame(retentionHeader, frame);
       return;
     }
     if (isChannelMessageFrame(frame)) {
@@ -1739,6 +1956,9 @@ export class ContextServer {
     this.pendingShutdown?.settle(null);
     for (const request of this.requests.values())
       request.abort(new HostError("App finished."));
+    for (const request of this.retentionRequests)
+      request.abort(new HostError("App finished."));
+    this.retentionRequests.clear();
     this.closeAllChannels("App finished.", false);
     await this.handler.close(this.tasks);
   }

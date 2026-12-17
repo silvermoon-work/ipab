@@ -294,6 +294,9 @@ ipab session call <session-id> list_items --args '{"limit":10}'
 ipab session call <session-id> save
 ipab session close <session-id>
 ipab session kill <session-id>
+ipab session retain <session-id> --reason "Indexing local workspace" --ttl 1800
+ipab session unretain <session-id>
+ipab session pressure --json
 ipab session rm <session-id>
 ipab session rm <session-id> --delete-output --yes
 ```
@@ -333,6 +336,17 @@ ipab session rm <session-id> --delete-output --yes
     `--save`/`--discard`，支持可选 `--publish TARGET`
     将已确认产出发布到目标路径；未确认草稿不会泄漏为最终 `outputCid`）；
   - `session kill` 跨平台强杀卡死进程树（不保存，归因为 `interrupted`）；
+  - `session retain <id> --reason <TEXT> [--ttl <SECONDS>]` /
+    `session unretain <id>`
+    声明或撤销有界 Operator 后台保留租约，保护后台会话免受自动槽位／普通内存回收（MCP 静态工具
+    `session_retention_set`，HTTP `PUT/DELETE /v1/sessions/:id/retention`）；
+  - `session pressure [--refresh] [--json]` 查看槽位占用、三态分级（`foreground`
+    / `background_retained` /
+    `background_reclaimable`）、内存压力、候选回收顺序与最近回收事件（HTTP
+    `GET /v1/sessions/pressure`，并增量透出到 `ipab daemon status` 与 MCP
+    `daemon_status`）；普通配额满额时自动回收脱离前台的后台会话，已配置的
+    `console.cid` 享有 1 个独立于普通配额之外的专用管理槽位，且支持经
+    `ipab config set session.*` 免重启调控策略；
   - `session rm` 清理已结束/中断/崩溃记录（同步清理关联便签与历史；普通清理无需
     `--yes`，仅在传入 `--delete-output` 连带卸载输出挂载且处于非 TTY 时需要
     `--yes`）。

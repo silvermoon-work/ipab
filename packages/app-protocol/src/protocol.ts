@@ -1,5 +1,10 @@
 import {
+  IPAB_BACKGROUND_RETENTION_CAPABILITY,
   IPAB_CHANNEL_DEFAULT_MAX_FRAME_BYTES,
+  IPAB_RETENTION_DEFAULT_TTL_MS,
+  IPAB_RETENTION_MAX_TTL_MS,
+  IPAB_RETENTION_MIN_TTL_MS,
+  IPAB_RETENTION_REASON_MAX_CHARS,
   IPAB_SHUTDOWN_CODE_MAX_CHARS,
   IPAB_SHUTDOWN_GRACE_MAX_MS,
   IPAB_SHUTDOWN_GRACE_MIN_MS,
@@ -8,16 +13,27 @@ import {
   IpabAbiError,
   type IpabAbiErrorCode,
   type JsonRpcMessage,
+  type SessionBackgroundRetention,
+  type SessionBackgroundRetentionOwner,
+  type SessionRetentionOwner,
   type ShutdownRequestReason,
 } from "./types.js";
 
 export {
   IpabAbiError,
+  IPAB_BACKGROUND_RETENTION_CAPABILITY,
+  IPAB_RETENTION_DEFAULT_TTL_MS,
+  IPAB_RETENTION_MAX_TTL_MS,
+  IPAB_RETENTION_MIN_TTL_MS,
+  IPAB_RETENTION_REASON_MAX_CHARS,
   IPAB_SHUTDOWN_CODE_MAX_CHARS,
   IPAB_SHUTDOWN_GRACE_MAX_MS,
   IPAB_SHUTDOWN_GRACE_MIN_MS,
   IPAB_SHUTDOWN_NEGOTIATION_CAPABILITY,
   IPAB_SHUTDOWN_REASON_MAX_CHARS,
+  type SessionBackgroundRetention,
+  type SessionBackgroundRetentionOwner,
+  type SessionRetentionOwner,
 };
 
 export const IPAB_CHANNEL_MAX_IN_FLIGHT = 64;
@@ -28,6 +44,7 @@ export const IPAB_MCP_CHANNEL_NAME = "ipab.mcp" as const;
 export const IPAB_STATIC_CHANNEL_NAME = "ipab.static" as const;
 export const IPAB_EMBED_CHANNEL_NAME = "ipab.embed/v1" as const;
 export const IPAB_SHUTDOWN_REQUEST_ID_MAX_CHARS = 128;
+export const IPAB_RETENTION_REQUEST_ID_MAX_CHARS = 128;
 export const IPAB_SHUTDOWN_CODE_PATTERN = /^[A-Za-z0-9._-]+$/;
 export const IPAB_CAPABILITY_DECLARATION_VERSION = 1 as const;
 export const IPAB_CAPABILITY_DECLARATION_MAX_BYTES = 16_384;
@@ -41,14 +58,28 @@ export interface AppCapabilityManifest {
 
 const textEncoder = new TextEncoder();
 
-const SHUTDOWN_REQUEST_REASONS: ReadonlySet<string> =
+export const SHUTDOWN_REQUEST_REASONS: ReadonlySet<string> =
   new Set<ShutdownRequestReason>([
     "user_close",
     "idle_timeout",
     "daemon_shutdown",
     "embed_parent_cleanup",
     "host_cancel",
+    "resource_pressure",
   ]);
+
+export const SESSION_RETENTION_OWNERS: ReadonlySet<string> =
+  new Set<SessionRetentionOwner>(["app", "operator"]);
+
+const SESSION_BACKGROUND_RETENTION_KEYS: ReadonlySet<string> = new Set([
+  "active",
+  "reason",
+  "owner",
+  "grantedAt",
+  "updatedAt",
+  "expiresAt",
+  "ttlMs",
+]);
 
 export type ShutdownResponseDecision = "accepted" | "rejected" | "unhandled";
 
@@ -120,6 +151,34 @@ export interface ShutdownResponseFrame {
   readonly requestId: string;
   readonly decision: ShutdownResponseDecision;
   readonly reason?: string;
+  readonly code?: string;
+}
+
+export interface RetentionSetFrame {
+  readonly version: 1;
+  readonly kind: "lifecycle.retention.set";
+  readonly requestId: string;
+  readonly reason: string;
+  readonly ttlMs?: number;
+}
+
+export type RetentionSetRequestFrame = RetentionSetFrame;
+
+export interface RetentionReleaseFrame {
+  readonly version: 1;
+  readonly kind: "lifecycle.retention.release";
+  readonly requestId: string;
+}
+
+export type RetentionReleaseRequestFrame = RetentionReleaseFrame;
+
+export interface RetentionResponseFrame {
+  readonly version: 1;
+  readonly kind: "lifecycle.retention.response";
+  readonly requestId: string;
+  readonly ok: boolean;
+  readonly retention?: SessionBackgroundRetention | null;
+  readonly error?: string;
   readonly code?: string;
 }
 
@@ -470,6 +529,138 @@ export function isShutdownResponseFrame(
     (value.reason === undefined ||
       (typeof value.reason === "string" &&
         value.reason.length <= IPAB_SHUTDOWN_REASON_MAX_CHARS)) &&
+    (value.code === undefined ||
+      (typeof value.code === "string" &&
+        value.code.length > 0 &&
+        value.code.length <= IPAB_SHUTDOWN_CODE_MAX_CHARS &&
+        IPAB_SHUTDOWN_CODE_PATTERN.test(value.code)))
+  );
+}
+
+function hasControlCharacters(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x1f || (code >= 0x7f && code <= 0x9f)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isValidRetentionRequestId(value: unknown): value is string {
+  return (
+    typeof value === "string" &&
+    value.trim().length > 0 &&
+    value.length <= IPAB_RETENTION_REQUEST_ID_MAX_CHARS &&
+    !hasControlCharacters(value)
+  );
+}
+
+function isValidIsoTimestamp(value: unknown): value is string {
+  return (
+    typeof value === "string" &&
+    value.trim().length > 0 &&
+    !hasControlCharacters(value) &&
+    !Number.isNaN(Date.parse(value))
+  );
+}
+
+export function isSessionRetentionOwner(
+  value: unknown,
+): value is SessionRetentionOwner {
+  return typeof value === "string" && SESSION_RETENTION_OWNERS.has(value);
+}
+
+export function isValidRetentionReason(value: unknown): value is string {
+  return (
+    typeof value === "string" &&
+    value.length <= IPAB_RETENTION_REASON_MAX_CHARS &&
+    value.trim().length > 0 &&
+    !hasControlCharacters(value)
+  );
+}
+
+export function isValidRetentionTtlMs(
+  value: unknown,
+  maxTtlMs: number = IPAB_RETENTION_MAX_TTL_MS,
+): value is number {
+  return (
+    typeof value === "number" &&
+    Number.isSafeInteger(value) &&
+    typeof maxTtlMs === "number" &&
+    Number.isSafeInteger(maxTtlMs) &&
+    maxTtlMs >= IPAB_RETENTION_MIN_TTL_MS &&
+    value >= IPAB_RETENTION_MIN_TTL_MS &&
+    value <= maxTtlMs
+  );
+}
+
+export function isSessionBackgroundRetention(
+  value: unknown,
+  maxTtlMs: number = IPAB_RETENTION_MAX_TTL_MS,
+): value is SessionBackgroundRetention {
+  if (!isPlainObject(value)) return false;
+  for (const key of Object.keys(value)) {
+    if (!SESSION_BACKGROUND_RETENTION_KEYS.has(key)) {
+      return false;
+    }
+  }
+  return (
+    value.active === true &&
+    isValidRetentionReason(value.reason) &&
+    isSessionRetentionOwner(value.owner) &&
+    isValidIsoTimestamp(value.grantedAt) &&
+    isValidIsoTimestamp(value.updatedAt) &&
+    isValidIsoTimestamp(value.expiresAt) &&
+    isValidRetentionTtlMs(value.ttlMs, maxTtlMs)
+  );
+}
+
+export function isRetentionSetFrame(
+  value: unknown,
+  maxTtlMs: number = IPAB_RETENTION_MAX_TTL_MS,
+): value is RetentionSetFrame {
+  if (!isPlainObject(value)) return false;
+  return (
+    value.version === 1 &&
+    value.kind === "lifecycle.retention.set" &&
+    isValidRetentionRequestId(value.requestId) &&
+    isValidRetentionReason(value.reason) &&
+    (value.ttlMs === undefined || isValidRetentionTtlMs(value.ttlMs, maxTtlMs))
+  );
+}
+
+export const isRetentionSetRequestFrame = isRetentionSetFrame;
+
+export function isRetentionReleaseFrame(
+  value: unknown,
+): value is RetentionReleaseFrame {
+  if (!isPlainObject(value)) return false;
+  return (
+    value.version === 1 &&
+    value.kind === "lifecycle.retention.release" &&
+    isValidRetentionRequestId(value.requestId)
+  );
+}
+
+export const isRetentionReleaseRequestFrame = isRetentionReleaseFrame;
+
+export function isRetentionResponseFrame(
+  value: unknown,
+  maxTtlMs: number = IPAB_RETENTION_MAX_TTL_MS,
+): value is RetentionResponseFrame {
+  if (!isPlainObject(value)) return false;
+  return (
+    value.version === 1 &&
+    value.kind === "lifecycle.retention.response" &&
+    isValidRetentionRequestId(value.requestId) &&
+    typeof value.ok === "boolean" &&
+    (value.retention === undefined ||
+      value.retention === null ||
+      isSessionBackgroundRetention(value.retention, maxTtlMs)) &&
+    (value.error === undefined ||
+      (typeof value.error === "string" &&
+        value.error.length <= IPAB_SHUTDOWN_REASON_MAX_CHARS)) &&
     (value.code === undefined ||
       (typeof value.code === "string" &&
         value.code.length > 0 &&

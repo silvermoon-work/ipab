@@ -8427,3 +8427,215 @@ describe(
     });
   },
 );
+
+describe(
+  "TC-13 System Console additive pressure & lifecycle metadata ports",
+  { tags: ["unit"] },
+  () => {
+    it("surfaces additive lifecycleTier, reclaimable, backgroundRetention, memoryBytes, and overview pressure observation", async () => {
+      const cCid = await fakeCid("console-pressure-tc13");
+      const grant = createConsoleGrant({
+        runId: "run-console-p1",
+        appCid: cCid,
+        currentBuiltinConsoleCid: cCid,
+        generation: "gen-p1",
+      })!;
+      const signal = new AbortController().signal;
+      const sampledAt = "2026-12-17T15:00:00.000Z";
+      const retention = {
+        active: true as const,
+        reason: "Indexing workspace",
+        owner: "operator" as const,
+        grantedAt: sampledAt,
+        updatedAt: sampledAt,
+        expiresAt: "2026-12-17T15:30:00.000Z",
+        ttlMs: 1_800_000,
+      };
+      const pressureSnapshot = {
+        sampledAt,
+        maxSessions: 8,
+        activeSlots: 2,
+        normalActiveSlots: 2,
+        consoleReservedActive: false,
+        tierCounts: {
+          foreground: 1,
+          backgroundRetained: 1,
+          backgroundReclaimable: 0,
+        },
+        blockedSummary: {
+          foreground: 1,
+          backgroundRetained: 1,
+          cliOrigin: 0,
+          starting: 0,
+          closing: 0,
+          disconnectedOwned: 0,
+        },
+        memoryPressure: {
+          state: "normal" as const,
+          budgetState: "normal" as const,
+          hostState: "normal" as const,
+          sampledAt,
+          daemonRssBytes: 64 * 1024 * 1024,
+          managedSessionsMemoryBytes: 128 * 1024 * 1024,
+          knownMemorySessions: 2,
+          unknownMemorySessions: 0,
+          hostMemoryTotalBytes: 16 * 1024 * 1024 * 1024,
+          hostMemoryAvailableBytes: 8 * 1024 * 1024 * 1024,
+          hostMemoryUsedPercent: 50,
+          hostMemorySource: "os" as const,
+          memoryLimitMb: null,
+          memoryPressureHighPercent: null,
+          memoryPressureLowPercent: 80,
+        },
+        quotaCandidates: [],
+        memoryCandidates: [],
+        recentReclaims: [],
+      };
+
+      const retainedSession = sampleSession({
+        sessionId: "sess-retained",
+        runId: "run-retained",
+        status: "detached",
+        lifecycleTier: "background_retained",
+        reclaimable: false,
+        backgroundRetention: retention,
+        memoryBytes: 64 * 1024 * 1024,
+        memorySampledAt: sampledAt,
+        memorySource: "injected",
+      });
+      const reclaimableSession = sampleSession({
+        sessionId: "sess-reclaimable",
+        runId: null,
+        status: "detached",
+        lifecycleTier: "background_reclaimable",
+        reclaimable: true,
+        backgroundRetention: null,
+        memoryBytes: null,
+        memorySampledAt: sampledAt,
+        memorySource: "unavailable",
+      });
+
+      const { host } = makeMockHost(
+        {
+          generation: "gen-p1",
+          currentBuiltinConsoleCid: () => cCid,
+          observeSessionPressure: () => Promise.resolve(pressureSnapshot),
+        },
+        {
+          activeRunIds: new Set(["run-console-p1", "run-retained"]),
+          activeRuns: [
+            {
+              id: "run-retained",
+              origin: "exec",
+              appCid: cCid,
+              inputCid: null,
+              startedAt: sampledAt,
+              phase: "running",
+              pid: 5101,
+              historyEnabled: true,
+              retainEnabled: true,
+              logEnabled: false,
+              historyWriteError: null,
+            },
+          ],
+          sessions: [retainedSession, reclaimableSession],
+        },
+      );
+
+      const overview = (await host.query(
+        grant,
+        { kind: "overview" },
+        signal,
+      )) as {
+        pressure?: {
+          value: typeof pressureSnapshot | null;
+          source: string;
+          completeness: string;
+          stale: boolean;
+          error: unknown;
+        };
+        pressureSummary?: typeof pressureSnapshot | null;
+      };
+      expect(overview.pressure).toMatchObject({
+        value: pressureSnapshot,
+        source: "session-registry+process-memory",
+        completeness: "complete",
+        stale: false,
+        error: null,
+      });
+      expect(overview.pressureSummary).toEqual(pressureSnapshot);
+
+      const runs = (await host.query(
+        grant,
+        { kind: "runs", scope: "all" },
+        signal,
+      )) as RunsResponse;
+      const runEntry = runs.items.find((i) => i.sessionId === "sess-retained");
+      expect(runEntry).toMatchObject({
+        lifecycleTier: "background_retained",
+        reclaimable: false,
+        backgroundRetention: retention,
+        memoryBytes: 64 * 1024 * 1024,
+        memorySampledAt: sampledAt,
+        memorySource: "injected",
+      });
+      const sessOnlyEntry = runs.items.find(
+        (i) => i.sessionId === "sess-reclaimable",
+      );
+      expect(sessOnlyEntry).toMatchObject({
+        lifecycleTier: "background_reclaimable",
+        reclaimable: true,
+        backgroundRetention: null,
+        memoryBytes: null,
+        memorySource: "unavailable",
+      });
+
+      const detail = (await host.query(
+        grant,
+        { kind: "session", sessionId: "sess-retained" },
+        signal,
+      )) as SessionDetailResponse;
+      expect(detail.session).toMatchObject({
+        lifecycleTier: "background_retained",
+        reclaimable: false,
+        backgroundRetention: retention,
+        memoryBytes: 64 * 1024 * 1024,
+        memorySource: "injected",
+      });
+
+      // Domain isolation: pressure probe failure does not fail overview
+      const { host: failingHost } = makeMockHost(
+        {
+          generation: "gen-p1",
+          currentBuiltinConsoleCid: () => cCid,
+          observeSessionPressure: () =>
+            Promise.reject(new Error("memory sampler unavailable")),
+        },
+        { activeRunIds: new Set(["run-console-p1"]) },
+      );
+      const degradedOverview = (await failingHost.query(
+        grant,
+        { kind: "overview" },
+        signal,
+      )) as {
+        pressure?: {
+          value: unknown;
+          source: string;
+          completeness: string;
+          stale: boolean;
+          error: { code: string; message: string } | null;
+        };
+      };
+      expect(degradedOverview.pressure).toMatchObject({
+        value: null,
+        source: "session-registry+process-memory",
+        completeness: "unknown",
+        stale: true,
+        error: {
+          code: "PRESSURE_UNAVAILABLE",
+          message: "memory sampler unavailable",
+        },
+      });
+    });
+  },
+);

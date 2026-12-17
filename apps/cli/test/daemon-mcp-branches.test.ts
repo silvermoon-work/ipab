@@ -304,7 +304,81 @@ function createStubBackend(overrides?: {
       activeSessions: 1,
       detachedSessions: 2,
       crashedSessions: 0,
+      disconnectedSessions: 0,
+      interruptedSessions: 0,
     })),
+    getPressureSnapshot: vi.fn(() => {
+      calls.push({ method: "getPressureSnapshot", args: [] });
+      return Promise.resolve({
+        sampledAt: "2026-01-01T00:00:00.000Z",
+        maxSessions: 8,
+        activeSlots: 3,
+        normalActiveSlots: 3,
+        consoleReservedActive: false,
+        tierCounts: {
+          foreground: 1,
+          backgroundRetained: 0,
+          backgroundReclaimable: 2,
+        },
+        blockedSummary: {
+          foregroundCount: 1,
+          retainedCount: 0,
+          consoleProtectedCount: 0,
+          cliCount: 0,
+          startingOrClosingCount: 0,
+          disconnectedOwnedCount: 0,
+        },
+        memoryPressure: {
+          state: "normal",
+          budgetState: "normal",
+          hostState: "normal",
+          sampledAt: "2026-01-01T00:00:00.000Z",
+          daemonRssBytes: 64 * 1024 * 1024,
+          managedSessionsMemoryBytes: 0,
+          knownMemorySessions: 0,
+          unknownMemorySessions: 3,
+          hostMemoryTotalBytes: null,
+          hostMemoryAvailableBytes: null,
+          hostMemoryUsedPercent: null,
+          hostMemorySource: "unavailable",
+          memoryLimitMb: null,
+          memoryPressureHighPercent: null,
+          memoryPressureLowPercent: null,
+        },
+        quotaCandidates: [],
+        memoryCandidates: [],
+        recentReclaims: [],
+      });
+    }),
+    setSessionRetention: vi.fn((sessionId: string, params: unknown) => {
+      calls.push({ method: "setSessionRetention", args: [sessionId, params] });
+      const opts = params as { reason: string; ttlSeconds?: number };
+      const ttlMs = (opts.ttlSeconds ?? 3600) * 1000;
+      return {
+        sessionId,
+        retention: {
+          active: true,
+          reason: opts.reason,
+          owner: "operator" as const,
+          grantedAt: "2026-01-01T00:00:00.000Z",
+          updatedAt: "2026-01-01T00:00:00.000Z",
+          expiresAt: "2026-01-01T01:00:00.000Z",
+          ttlMs,
+        },
+        lifecycleTier: "background_retained" as const,
+      };
+    }),
+    releaseSessionRetention: vi.fn((sessionId: string, params?: unknown) => {
+      calls.push({
+        method: "releaseSessionRetention",
+        args: [sessionId, params],
+      });
+      return {
+        sessionId,
+        released: true,
+        lifecycleTier: "background_reclaimable" as const,
+      };
+    }),
     onViewportDisconnected: vi.fn((viewportId: string) => {
       disconnectedViewports.push(viewportId);
       return Promise.resolve();
@@ -1430,6 +1504,23 @@ describe("daemon-mcp dispatchTool branch coverage", { tags: ["unit"] }, () => {
     expect(
       (await server.dispatchTool("daemon_status", {})).isError,
     ).toBeFalsy();
+    expect(
+      (
+        await server.dispatchTool("session_retention_set", {
+          sessionId: "s1",
+          reason: "background sync",
+          ttlSeconds: 300,
+        })
+      ).isError,
+    ).toBeFalsy();
+    expect(
+      (
+        await server.dispatchTool("session_retention_set", {
+          sessionId: "s1",
+          reason: null,
+        })
+      ).isError,
+    ).toBeFalsy();
 
     // 5. Apps & Bindings
     expect((await server.dispatchTool("app_list", {})).isError).toBeFalsy();
@@ -1868,8 +1959,55 @@ describe("daemon-mcp dispatchTool branch coverage", { tags: ["unit"] }, () => {
     await expect(
       server.dispatchTool("skill_set", { name: "k" }),
     ).rejects.toMatchObject({ code: "VALIDATION_ERROR" });
+    await expect(
+      server.dispatchTool("session_retention_set", { sessionId: "s1" }),
+    ).rejects.toMatchObject({ code: "VALIDATION_ERROR" });
+    await expect(
+      server.dispatchTool("session_retention_set", {
+        sessionId: "s1",
+        reason: 123,
+      }),
+    ).rejects.toMatchObject({ code: "VALIDATION_ERROR" });
+    await expect(
+      server.dispatchTool("session_retention_set", {
+        sessionId: "s1",
+        reason: "ok",
+        ttlSeconds: 0,
+      }),
+    ).rejects.toMatchObject({ code: "VALIDATION_ERROR" });
     await expect(server.dispatchTool("no_such_tool", {})).rejects.toMatchObject(
       { code: "TOOL_NOT_FOUND" },
+    );
+
+    // Cover session_retention_set release when released=false & daemon_status without getPressureSnapshot
+    const noPressureStub = createStubBackend({
+      sessionRegistry: {
+        getPressureSnapshot: undefined,
+        releaseSessionRetention: vi.fn((sessionId: string) => ({
+          sessionId,
+          released: false,
+          lifecycleTier: null,
+        })),
+      },
+    });
+    const noPressureServer = new DaemonMcpServer({
+      backend: noPressureStub.backend,
+    });
+    const releaseNone = await noPressureServer.dispatchTool(
+      "session_retention_set",
+      { sessionId: "s1", reason: null },
+    );
+    expect(releaseNone.isError).toBeFalsy();
+    expect((releaseNone.content[0] as { text: string }).text).toContain(
+      "had no active background retention",
+    );
+    const statusNoPressure = await noPressureServer.dispatchTool(
+      "daemon_status",
+      {},
+    );
+    expect(statusNoPressure.isError).toBeFalsy();
+    expect(statusNoPressure.structuredContent).not.toHaveProperty(
+      "memoryPressure",
     );
   });
 });

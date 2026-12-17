@@ -250,7 +250,7 @@ describe(
       const visible = namesA.filter(
         (name) => !(APP_ONLY_TOOLS as readonly string[]).includes(name),
       );
-      expect(visible).toHaveLength(49);
+      expect(visible).toHaveLength(50);
       expect(visible.filter((n) => n.startsWith("swarm_"))).toHaveLength(9);
       expect(visible.filter((n) => n.startsWith("fs_"))).toHaveLength(6);
       expect(visible.filter((n) => n.startsWith("bundle_"))).toHaveLength(1);
@@ -259,7 +259,7 @@ describe(
         visible.filter(
           (n) => n.startsWith("session_") && !n.startsWith("session_ui_"),
         ),
-      ).toHaveLength(10);
+      ).toHaveLength(11);
       expect(
         visible.filter(
           (n) =>
@@ -916,12 +916,34 @@ describe(
         activeSessions?: number;
         detachedSessions?: number;
         activeViewports?: number;
+        maxSessions?: number;
+        activeSlots?: number;
+        tierCounts?: {
+          foreground?: number;
+          backgroundRetained?: number;
+          backgroundReclaimable?: number;
+        };
+        memoryPressure?: {
+          state?: string;
+          daemonRssBytes?: number;
+        };
+        recentReclaims?: unknown[];
       };
       expect(body.pid).toBe(process.pid);
       expect(body.startedAt).toBeTypeOf("string");
       expect(body.activeSessions).toBe(1);
       expect(body.detachedSessions).toBe(0);
       expect(body.activeViewports).toBeGreaterThanOrEqual(1);
+      expect(body.maxSessions).toBeGreaterThanOrEqual(1);
+      expect(body.activeSlots).toBe(1);
+      expect(body.tierCounts).toMatchObject({
+        foreground: 1,
+        backgroundRetained: 0,
+        backgroundReclaimable: 0,
+      });
+      expect(body.memoryPressure?.state).toBe("normal");
+      expect(body.memoryPressure?.daemonRssBytes).toBeGreaterThan(0);
+      expect(Array.isArray(body.recentReclaims)).toBe(true);
     });
   },
 );
@@ -1454,6 +1476,188 @@ describe(
       );
       expect(closedEntry?.status).toBe("finished");
       expect(closedEntry?.archived).toBe(true);
+    });
+  },
+);
+
+describe(
+  "TC-13 / Session retention & viewport liveness via MCP",
+  { tags: ["unit"] },
+  () => {
+    it("declares, renews, and releases operator retention via session_retention_set and surfaces additive fields", async () => {
+      harness = await startHarness({ startupTimeoutMs: 2_000, graceMs: 50 });
+      installFakeSessionBackend(harness.registry);
+      const client = await harness.connectClient({ name: "retention-mcp" });
+
+      const listed = await client.listTools();
+      const retentionTool = listed.tools.find(
+        (t) => t.name === "session_retention_set",
+      );
+      expect(retentionTool).toBeDefined();
+      expect(
+        (retentionTool!.inputSchema as { required?: string[] }).required,
+      ).toEqual(["sessionId", "reason"]);
+
+      const opened = await client.callTool({
+        name: "session_open",
+        arguments: {
+          target: "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi",
+        },
+      });
+      expect(opened.isError, textOf(opened)).toBeFalsy();
+      const sessionId = (opened.structuredContent as { sessionId: string })
+        .sessionId;
+
+      // Invalid ttlSeconds rejected cleanly
+      const badTtl = await client.callTool({
+        name: "session_retention_set",
+        arguments: { sessionId, reason: "test", ttlSeconds: 0 },
+      });
+      expect(badTtl.isError).toBe(true);
+
+      // Declare operator retention
+      const retained = await client.callTool({
+        name: "session_retention_set",
+        arguments: {
+          sessionId,
+          reason: "Long background export",
+          ttlSeconds: 300,
+        },
+      });
+      expect(retained.isError, textOf(retained)).toBeFalsy();
+      const retainedBody = retained.structuredContent as {
+        sessionId: string;
+        retention: {
+          active: boolean;
+          owner: string;
+          reason: string;
+          ttlMs: number;
+        };
+        lifecycleTier: string;
+      };
+      expect(retainedBody.sessionId).toBe(sessionId);
+      expect(retainedBody.retention).toMatchObject({
+        active: true,
+        owner: "operator",
+        reason: "Long background export",
+        ttlMs: 300_000,
+      });
+
+      // session_list & session_inspect expose additive pressure/retention metadata
+      const listedSessions = await client.callTool({
+        name: "session_list",
+        arguments: {},
+      });
+      expect(listedSessions.isError).toBeFalsy();
+      const summary = (
+        listedSessions.structuredContent as {
+          sessions: Array<Record<string, unknown>>;
+        }
+      ).sessions.find((s) => s.sessionId === sessionId);
+      expect(summary).toMatchObject({
+        lifecycleTier: "foreground",
+        reclaimable: false,
+        backgroundRetention: {
+          active: true,
+          owner: "operator",
+          reason: "Long background export",
+        },
+      });
+      expect(typeof summary?.lastActivityAt).toBe("string");
+
+      const inspected = await client.callTool({
+        name: "session_inspect",
+        arguments: { sessionId },
+      });
+      expect(inspected.isError).toBeFalsy();
+      const inspectedSession = (
+        inspected.structuredContent as { session: Record<string, unknown> }
+      ).session;
+      expect(inspectedSession.backgroundRetention).toMatchObject({
+        active: true,
+        owner: "operator",
+        reason: "Long background export",
+      });
+
+      // Release via reason: null
+      const released = await client.callTool({
+        name: "session_retention_set",
+        arguments: { sessionId, reason: null },
+      });
+      expect(released.isError, textOf(released)).toBeFalsy();
+      expect(released.structuredContent).toMatchObject({
+        sessionId,
+        retention: null,
+        released: true,
+      });
+
+      // Second release is idempotent (released: false)
+      const releasedAgain = await client.callTool({
+        name: "session_retention_set",
+        arguments: { sessionId, reason: null },
+      });
+      expect(releasedAgain.isError).toBeFalsy();
+      expect(releasedAgain.structuredContent).toMatchObject({
+        sessionId,
+        retention: null,
+        released: false,
+      });
+    });
+
+    it("passes viewportId on session_ui_fetch and session_ui_read_resource, but not on session_ui_wait", async () => {
+      harness = await startHarness({ startupTimeoutMs: 2_000, graceMs: 50 });
+      installFakeSessionBackend(harness.registry);
+      const client = await harness.connectClient({ name: "vp-liveness" });
+
+      const opened = await client.callTool({
+        name: "session_open",
+        arguments: {
+          target: "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi",
+        },
+      });
+      expect(opened.isError, textOf(opened)).toBeFalsy();
+      const sessionId = (opened.structuredContent as { sessionId: string })
+        .sessionId;
+
+      const touchSpy = vi.spyOn(
+        harness.registry as unknown as {
+          touchSessionViewport: (sid: string, vpId: string) => void;
+        },
+        "touchSessionViewport",
+      );
+
+      // Passive wait must NOT refresh attachedViewports
+      const waited = await client.callTool({
+        name: "session_ui_wait",
+        arguments: { sessionId, afterSeq: 0, timeoutMs: 0 },
+      });
+      expect(waited.isError, textOf(waited)).toBeFalsy();
+      expect(touchSpy).not.toHaveBeenCalled();
+
+      // Passive list / inspect / daemon_status must NOT refresh attachedViewports
+      await client.callTool({ name: "session_list", arguments: {} });
+      await client.callTool({
+        name: "session_inspect",
+        arguments: { sessionId },
+      });
+      await client.callTool({ name: "daemon_status", arguments: {} });
+      expect(touchSpy).not.toHaveBeenCalled();
+
+      // Active UI fetch MUST pass viewportId and touch attachedViewports
+      const fetched = await client.callTool({
+        name: "session_ui_fetch",
+        arguments: { sessionId },
+      });
+      expect(fetched.isError, textOf(fetched)).toBeFalsy();
+      expect(touchSpy).toHaveBeenCalledTimes(1);
+
+      // Active UI resource read MUST pass viewportId and touch attachedViewports
+      const readRes = await client.callTool({
+        name: "session_ui_read_resource",
+        arguments: { sessionId, uri: "ui://fake-app/view" },
+      });
+      expect(readRes.isError, textOf(readRes)).toBeFalsy();
+      expect(touchSpy).toHaveBeenCalledTimes(2);
     });
   },
 );

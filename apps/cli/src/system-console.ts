@@ -43,11 +43,15 @@ import {
 } from "./system-console-sessions.js";
 import {
   isSessionTerminal,
+  type SessionBackgroundRetention,
   type SessionKillResult,
+  type SessionLifecycleTier,
+  type SessionPressureSnapshot,
   type SessionReadOnlySnapshot,
   type ShutdownNegotiationDetail,
   type VerifiedSessionCloseResult,
 } from "./daemon-session-registry.js";
+import type { MemorySampleSource } from "./process-memory.js";
 import type { RegisteredSwarm, RunRecord } from "./state.js";
 import {
   EMPTY_SESSION_NOTE_SNAPSHOT,
@@ -171,6 +175,12 @@ export interface ConsoleRunEntry {
     | "session-only";
   readonly sessionStatus: SessionReadOnlySnapshot["status"] | null;
   readonly sessionReason?: SessionReadOnlySnapshot["reason"];
+  readonly lifecycleTier?: SessionLifecycleTier | null;
+  readonly reclaimable?: boolean;
+  readonly backgroundRetention?: SessionBackgroundRetention | null;
+  readonly memoryBytes?: number | null;
+  readonly memorySampledAt?: string | null;
+  readonly memorySource?: MemorySampleSource | null;
   readonly readOnly: boolean | null;
   readonly startedAt: string | null;
   readonly endedAt: string | null;
@@ -595,6 +605,9 @@ export interface SystemConsolePorts {
   readonly getHistoryRun: (runId: string) => RunRecord | null;
   readonly listSessions: () => readonly SessionReadOnlySnapshot[];
   readonly getSession: (sessionId: string) => SessionReadOnlySnapshot | null;
+  readonly observeSessionPressure?: (
+    signal: AbortSignal,
+  ) => Promise<SessionPressureSnapshot> | SessionPressureSnapshot;
   readonly closeSessionVerified: (params: {
     readonly sessionId: string;
     readonly action: "close" | "cleanup";
@@ -1683,6 +1696,24 @@ export class SystemConsoleHost {
         phase: run.phase,
         sessionStatus: linked?.status ?? null,
         ...(linked?.reason ? { sessionReason: linked.reason } : {}),
+        ...(linked?.lifecycleTier !== undefined
+          ? { lifecycleTier: linked.lifecycleTier }
+          : {}),
+        ...(linked?.reclaimable !== undefined
+          ? { reclaimable: linked.reclaimable }
+          : {}),
+        ...(linked?.backgroundRetention !== undefined
+          ? { backgroundRetention: linked.backgroundRetention }
+          : {}),
+        ...(linked?.memoryBytes !== undefined
+          ? { memoryBytes: linked.memoryBytes }
+          : {}),
+        ...(linked?.memorySampledAt !== undefined
+          ? { memorySampledAt: linked.memorySampledAt }
+          : {}),
+        ...(linked?.memorySource !== undefined
+          ? { memorySource: linked.memorySource }
+          : {}),
         readOnly: linked?.readOnly ?? run.origin === "exec",
         startedAt: run.startedAt || null,
         endedAt: null,
@@ -1764,6 +1795,24 @@ export class SystemConsoleHost {
         phase: historyRec ? historyRec.status : "session-only",
         sessionStatus: session.status,
         ...(session.reason ? { sessionReason: session.reason } : {}),
+        ...(session.lifecycleTier !== undefined
+          ? { lifecycleTier: session.lifecycleTier }
+          : {}),
+        ...(session.reclaimable !== undefined
+          ? { reclaimable: session.reclaimable }
+          : {}),
+        ...(session.backgroundRetention !== undefined
+          ? { backgroundRetention: session.backgroundRetention }
+          : {}),
+        ...(session.memoryBytes !== undefined
+          ? { memoryBytes: session.memoryBytes }
+          : {}),
+        ...(session.memorySampledAt !== undefined
+          ? { memorySampledAt: session.memorySampledAt }
+          : {}),
+        ...(session.memorySource !== undefined
+          ? { memorySource: session.memorySource }
+          : {}),
         readOnly: session.readOnly,
         startedAt: historyRec?.startedAt ?? (session.openedAt || null),
         endedAt: session.endedAt ?? historyRec?.endedAt ?? null,
@@ -1850,6 +1899,24 @@ export class SystemConsoleHost {
         phase: rec.status,
         sessionStatus: linked?.status ?? null,
         ...(linked?.reason ? { sessionReason: linked.reason } : {}),
+        ...(linked?.lifecycleTier !== undefined
+          ? { lifecycleTier: linked.lifecycleTier }
+          : {}),
+        ...(linked?.reclaimable !== undefined
+          ? { reclaimable: linked.reclaimable }
+          : {}),
+        ...(linked?.backgroundRetention !== undefined
+          ? { backgroundRetention: linked.backgroundRetention }
+          : {}),
+        ...(linked?.memoryBytes !== undefined
+          ? { memoryBytes: linked.memoryBytes }
+          : {}),
+        ...(linked?.memorySampledAt !== undefined
+          ? { memorySampledAt: linked.memorySampledAt }
+          : {}),
+        ...(linked?.memorySource !== undefined
+          ? { memorySource: linked.memorySource }
+          : {}),
         readOnly: linked?.readOnly ?? null,
         startedAt: rec.startedAt || null,
         endedAt: rec.endedAt || null,
@@ -2189,6 +2256,38 @@ export class SystemConsoleHost {
           };
         }
 
+        let pressureObs: Observation<SessionPressureSnapshot> | undefined;
+        if (this.ports.observeSessionPressure) {
+          try {
+            const snap = await this.ports.observeSessionPressure(signal);
+            pressureObs = {
+              value: snap,
+              source: "session-registry+process-memory",
+              observedAt: snap.sampledAt,
+              sampledAt,
+              completeness:
+                snap.memoryPressure.unknownMemorySessions > 0
+                  ? "partial"
+                  : "complete",
+              stale: false,
+              error: null,
+            };
+          } catch (error) {
+            pressureObs = {
+              value: null,
+              source: "session-registry+process-memory",
+              observedAt: null,
+              sampledAt,
+              completeness: "unknown",
+              stale: true,
+              error: {
+                code: "PRESSURE_UNAVAILABLE",
+                message: error instanceof Error ? error.message : String(error),
+              },
+            };
+          }
+        }
+
         return {
           snapshotVersion,
           sampledAt,
@@ -2218,6 +2317,12 @@ export class SystemConsoleHost {
           connections: connectionsObs,
           storage: storageObs,
           diagnostics: diagnosticsObs,
+          ...(pressureObs !== undefined
+            ? {
+                pressure: pressureObs,
+                pressureSummary: pressureObs.value,
+              }
+            : {}),
         };
       }
 

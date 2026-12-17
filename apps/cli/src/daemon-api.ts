@@ -130,11 +130,13 @@ import {
   LOCAL_SWARM_ALIAS,
   LOCAL_SWARM_URL,
   parseValue,
+  resolveSessionPolicyConfig,
   storeConfiguration,
   visibleConfig,
   type ConfigKey,
   type ConfigValue,
 } from "./config.js";
+import { createPlatformProcessMemorySampler } from "./process-memory.js";
 import { DaemonTelemetry } from "./daemon-telemetry.js";
 import {
   decodeIpcValue,
@@ -898,7 +900,10 @@ function errorToPayload(cause: unknown): {
               cause.code === "SESSION_CLOSE_TIMEOUT" ||
               cause.code === "SESSION_EXITED_ABNORMALLY" ||
               cause.code === "DAEMON_SHUTDOWN_REJECTED" ||
-              cause.code === "SESSION_ID_CONFLICT"
+              cause.code === "SESSION_ID_CONFLICT" ||
+              cause.code === "SESSION_CLOSED" ||
+              cause.code === "SESSION_DISCONNECTED" ||
+              cause.code === "RETENTION_OWNED_BY_OPERATOR"
             ? 409
             : 400;
     const extraShutdownFields =
@@ -1265,6 +1270,15 @@ export class DaemonService {
       stateDir,
       env,
       runHost: this.createSessionRunHost(),
+      getSessionPolicyConfig: () =>
+        resolveSessionPolicyConfig(
+          this.effectiveItems({ includeSecrets: false }),
+          (warning) => {
+            this.diagnostic?.(`[config] ${warning}`);
+          },
+        ),
+      isConfiguredConsoleApp: (appCid) => this.isConfiguredConsoleApp(appCid),
+      memorySampler: createPlatformProcessMemorySampler(),
       getRunRecord: (runId) => {
         const row = this.state.db
           .prepare("SELECT id FROM runs WHERE id=?")
@@ -1387,6 +1401,8 @@ export class DaemonService {
         this.sessionRegistry.snapshotSessions({ includeFinished: true }),
       getSession: (sessionId) =>
         this.sessionRegistry.snapshotSession(sessionId),
+      observeSessionPressure: (signal) =>
+        this.sessionRegistry.getPressureSnapshot({ signal }),
       closeSessionVerified: (params) =>
         this.sessionRegistry.closeSessionVerified(params),
       killSession: (sessionId) => this.sessionRegistry.killSession(sessionId),
@@ -1746,7 +1762,11 @@ export class DaemonService {
   async close(): Promise<void> {
     this.previewThumbnailRegistry.clear();
     this.sessionRegistry.staticContentRegistry.clear();
-    await this.sessionRegistry.shutdown({ force: true }).catch(() => {});
+    try {
+      await this.sessionRegistry.shutdown({ force: true }).catch(() => {});
+    } finally {
+      this.sessionRegistry.dispose();
+    }
     this.abortActiveRequests(
       new HostError("Daemon shutting down.", 143, "CANCELLED", "daemon"),
     );
@@ -1827,6 +1847,30 @@ export class DaemonService {
   private configuredConsoleCid(): string | null {
     const value = this.configValue("console.cid");
     return typeof value === "string" && value.length > 0 ? value : null;
+  }
+
+  private isConfiguredConsoleApp(appCid: string): boolean {
+    const configured = this.configuredConsoleCid();
+    if (!configured) return false;
+    const trimmed = appCid.trim();
+    if (!trimmed) return false;
+    if (trimmed === "builtin://console") return true;
+    const rawCandidate = trimmed.startsWith("ipfs://")
+      ? trimmed.slice("ipfs://".length)
+      : trimmed.startsWith("ipab://")
+        ? trimmed.slice("ipab://".length)
+        : trimmed;
+    let normalizedConfigured = configured;
+    try {
+      normalizedConfigured = CID.parse(configured).toV1().toString();
+    } catch {
+      // Keep raw configured string as fallback.
+    }
+    try {
+      return CID.parse(rawCandidate).toV1().toString() === normalizedConfigured;
+    } catch {
+      return rawCandidate === normalizedConfigured;
+    }
   }
 
   private resolveConsoleBuiltinApp(reference: string): string | null {
@@ -2904,7 +2948,7 @@ export class DaemonService {
       return {
         pattern: "/v1/daemon/status",
         params: {},
-        handler: () => {
+        handler: async ({ signal }) => {
           const allSessions = this.sessionRegistry.snapshotSessions({
             includeFinished: true,
           });
@@ -2912,6 +2956,10 @@ export class DaemonService {
             (s) => !isSessionTerminal(s.status),
           ).length;
           const startedAtMs = Date.parse(this.startedAt);
+          const pressure = await this.sessionRegistry.getPressureSnapshot({
+            sampleMemory: false,
+            signal,
+          });
           return {
             running: true,
             pid: process.pid,
@@ -2924,6 +2972,15 @@ export class DaemonService {
             activeSessions,
             totalSessions: allSessions.length,
             swarmsCount: this.state.allSwarms().length,
+            maxSessions: pressure.maxSessions,
+            activeSlots: pressure.activeSlots,
+            normalActiveSlots: pressure.normalActiveSlots,
+            managementSlotInUse: pressure.consoleReservedActive,
+            consoleReservedActive: pressure.consoleReservedActive,
+            tierCounts: pressure.tierCounts,
+            memoryPressure: pressure.memoryPressure,
+            recentReclaimsCount: pressure.recentReclaims.length,
+            recentReclaims: pressure.recentReclaims,
           };
         },
       };
@@ -3669,6 +3726,30 @@ export class DaemonService {
         },
       };
     }
+    if (method === "GET" && pathname === "/v1/sessions/pressure") {
+      return {
+        pattern: "/v1/sessions/pressure",
+        params: {},
+        handler: async ({ searchParams, signal }) => {
+          const refreshMemory =
+            searchParams.get("refresh") === "true" ||
+            searchParams.get("bypassCache") === "true";
+          const snapshot = await this.sessionRegistry.getPressureSnapshot({
+            refreshMemory,
+            signal,
+          });
+          return {
+            ...snapshot,
+            managementSlotInUse: snapshot.consoleReservedActive,
+            memory: snapshot.memoryPressure,
+            candidates: {
+              quota: snapshot.quotaCandidates,
+              memory: snapshot.memoryCandidates,
+            },
+          };
+        },
+      };
+    }
     if (pathname.startsWith("/v1/sessions/")) {
       const rest = pathname.slice("/v1/sessions/".length);
       const parts = rest.split("/");
@@ -3735,6 +3816,45 @@ export class DaemonService {
             params: { id },
             handler: ({ body }) =>
               this.setSessionNote(id, body.note, body.expectedNoteVersion),
+          };
+        }
+        if (sub === "retention") {
+          return {
+            pattern: "/v1/sessions/:id/retention",
+            params: { id },
+            handler: ({ body }) => {
+              const reason = requireString(body, "reason");
+              let ttlSeconds: number | undefined;
+              if (body.ttlSeconds !== undefined) {
+                if (
+                  typeof body.ttlSeconds !== "number" ||
+                  !Number.isFinite(body.ttlSeconds)
+                ) {
+                  syntax('Field "ttlSeconds" must be a finite number.');
+                }
+                ttlSeconds = body.ttlSeconds;
+              }
+              return this.sessionRegistry.setSessionRetention(id, {
+                reason,
+                ...(ttlSeconds !== undefined ? { ttlSeconds } : {}),
+                owner: "operator",
+              });
+            },
+          };
+        }
+      }
+      if (parts.length === 2 && method === "DELETE") {
+        const id = decodePathSegment(parts[0]!);
+        const sub = parts[1];
+        if (!id) return null;
+        if (sub === "retention") {
+          return {
+            pattern: "/v1/sessions/:id/retention",
+            params: { id },
+            handler: () =>
+              this.sessionRegistry.releaseSessionRetention(id, {
+                owner: "operator",
+              }),
           };
         }
       }
@@ -10775,6 +10895,9 @@ export class DaemonService {
             : {}),
           ...(options.channels !== undefined
             ? { channels: options.channels }
+            : {}),
+          ...(options.retentionHandler !== undefined
+            ? { retentionHandler: options.retentionHandler }
             : {}),
           grantedCapabilities: h.grantedCapabilities,
         });

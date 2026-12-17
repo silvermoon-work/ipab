@@ -17,6 +17,9 @@ import {
   type ChannelCloseFrame,
   type ChannelMessageFrame,
   type KernelChannelHandler,
+  type RetentionReleaseFrame,
+  type RetentionResponseFrame,
+  type RetentionSetFrame,
   type ShutdownCancelFrame,
   type ShutdownRequestFrame,
   type ShutdownResponseFrame,
@@ -45,6 +48,8 @@ class MockIpcTransport extends EventEmitter {
     | ChannelMessageFrame
     | ChannelCloseFrame
     | ShutdownResponseFrame
+    | RetentionSetFrame
+    | RetentionReleaseFrame
   > = [];
   readonly sentToClient: Array<
     | Reply
@@ -52,6 +57,7 @@ class MockIpcTransport extends EventEmitter {
     | ChannelCloseFrame
     | ShutdownRequestFrame
     | ShutdownCancelFrame
+    | RetentionResponseFrame
   > = [];
   holdClientSends = false;
   private heldClientCallbacks: Array<() => void> = [];
@@ -62,7 +68,8 @@ class MockIpcTransport extends EventEmitter {
       | ChannelMessageFrame
       | ChannelCloseFrame
       | ShutdownRequestFrame
-      | ShutdownCancelFrame,
+      | ShutdownCancelFrame
+      | RetentionResponseFrame,
     callback?: (error: Error | null) => void,
   ): boolean {
     this.sentToClient.push(frame);

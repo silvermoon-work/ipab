@@ -7,6 +7,9 @@ export type {
   SaveOpenDraftResult,
   SaveOpenTargetParams,
   SaveOpenTargetResult,
+  SessionBackgroundRetention,
+  SessionRetentionOwner,
+  SetBackgroundRetentionParams,
 } from "@ipab/app-protocol";
 
 export interface BundleInspection {

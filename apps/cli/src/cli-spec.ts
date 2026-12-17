@@ -704,6 +704,63 @@ export const COMMAND_SPECS: Readonly<Record<string, CommandSpec>> = {
     arguments: ["SESSION_ID  Session ID to kill"],
     examples: ["ipab session kill 550e8400-e29b-41d4-a716-446655440000"],
   },
+  "session retain": {
+    path: "session retain",
+    usage: "ipab session retain SESSION_ID --reason TEXT [--ttl SECONDS]",
+    summary:
+      "Declare or renew an operator background retention lease for a Daemon-managed session",
+    booleans: [],
+    values: ["reason", "ttl"],
+    repeatableValues: [],
+    positionalRange: [1, 1],
+    acceptsSwarm: "none",
+    acceptsJson: true,
+    arguments: ["SESSION_ID  Active or detached Daemon-managed session ID"],
+    options: [
+      "--reason TEXT  Required non-empty reason (1..256 chars) for background retention",
+      "--ttl SECONDS  Optional retention TTL in seconds (bounded by session.retentionMaxTtlSeconds)",
+    ],
+    examples: [
+      'ipab session retain 550e8400-e29b-41d4-a716-446655440000 --reason "Indexing local workspace"',
+      'ipab session retain 550e8400-e29b-41d4-a716-446655440000 --reason "Long export" --ttl 3600 --json',
+    ],
+  },
+  "session unretain": {
+    path: "session unretain",
+    usage: "ipab session unretain SESSION_ID",
+    summary:
+      "Release an active background retention lease on a Daemon-managed session",
+    booleans: [],
+    values: [],
+    repeatableValues: [],
+    positionalRange: [1, 1],
+    acceptsSwarm: "none",
+    acceptsJson: true,
+    arguments: ["SESSION_ID  Active or detached Daemon-managed session ID"],
+    examples: [
+      "ipab session unretain 550e8400-e29b-41d4-a716-446655440000",
+      "ipab session unretain 550e8400-e29b-41d4-a716-446655440000 --json",
+    ],
+  },
+  "session pressure": {
+    path: "session pressure",
+    usage: "ipab session pressure [--refresh]",
+    summary:
+      "Show current session slot usage, memory pressure, reclaim candidates, and recent reclaims",
+    booleans: ["refresh"],
+    values: [],
+    repeatableValues: [],
+    positionalRange: [0, 0],
+    acceptsSwarm: "none",
+    acceptsJson: true,
+    options: [
+      "--refresh  Bypass the short-lived process memory sample cache before evaluating pressure",
+    ],
+    examples: [
+      "ipab session pressure",
+      "ipab session pressure --refresh --json",
+    ],
+  },
   "session rm": {
     path: "session rm",
     usage:

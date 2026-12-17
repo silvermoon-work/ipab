@@ -8,16 +8,25 @@ import { join } from "node:path";
 import type { Readable } from "node:stream";
 import { fileURLToPath } from "node:url";
 import {
+  IPAB_BACKGROUND_RETENTION_CAPABILITY,
+  IPAB_RETENTION_MIN_TTL_MS,
   IPAB_SHUTDOWN_GRACE_MAX_MS,
   IPAB_SHUTDOWN_GRACE_MIN_MS,
   IPAB_SHUTDOWN_NEGOTIATION_CAPABILITY,
   IpabAbiError,
   type OpenSessionReport,
+  type SessionBackgroundRetention,
+  type SessionRetentionOwner,
   type ShutdownRequestReason,
 } from "@ipab/app-protocol";
 import {
   IPAB_MCP_CHANNEL_NAME,
+  IPAB_RETENTION_REQUEST_ID_MAX_CHARS,
+  isRetentionReleaseFrame,
+  isRetentionSetFrame,
   isShutdownResponseFrame,
+  isValidRetentionReason,
+  type RetentionResponseFrame,
   type ShutdownCancelFrame,
   type ShutdownRequestFrame,
   type ShutdownResponseFrame,
@@ -82,7 +91,43 @@ import {
   waitForProcessExit,
   type KillProcessTreeResult,
 } from "./process-kill.js";
+import {
+  createPlatformProcessMemorySampler,
+  type MemorySampleSource,
+  type MemorySnapshotBatch,
+  type ProcessMemorySampler,
+  type SessionMemorySample,
+} from "./process-memory.js";
+import {
+  DEFAULT_LAUNCH_ATTACH_GRACE_MS,
+  DEFAULT_RECLAIM_COOLDOWN_MS,
+  DEFAULT_SESSION_POLICY_CONFIG,
+  DEFAULT_VIEWPORT_IDLE_TTL_MS,
+  DEFAULT_VIEWPORT_SWEEP_INTERVAL_MS,
+  evaluateBudgetHysteresis,
+  evaluateHostHysteresis,
+  MAX_RECENT_RECLAIM_EVENTS,
+  MAX_RECLAIM_PER_CYCLE,
+  MAX_RETAINED_RECLAIM_ON_CRITICAL,
+  maxPressureState,
+  rankReclaimCandidates,
+  type BlockedCapacitySummary,
+  type MemoryPressureState,
+  type ReclaimCandidateEntry,
+  type ReclaimCandidateExplanation,
+  type ReclaimCandidateInput,
+  type ReclaimEventNegotiationSummary,
+  type ReclaimEventRecord,
+  type ReclaimOutcome,
+  type ReclaimTrigger,
+  type SessionLifecycleTier,
+  type SessionPressureMemorySummary,
+  type SessionPressureSnapshot,
+  type SessionTierCounts,
+} from "./session-pressure.js";
+import type { SessionPolicyConfig } from "./config.js";
 import type {
+  ContextRetentionHandler,
   ContextServer,
   KernelChannelEndpoint,
   KernelChannelHandler,
@@ -116,6 +161,31 @@ function canonicalizeSwarmTarget(
 }
 
 export { IPAB_MCP_CHANNEL_NAME };
+export {
+  DEFAULT_LAUNCH_ATTACH_GRACE_MS,
+  DEFAULT_RECLAIM_COOLDOWN_MS,
+  DEFAULT_SESSION_POLICY_CONFIG,
+  DEFAULT_VIEWPORT_IDLE_TTL_MS,
+  DEFAULT_VIEWPORT_SWEEP_INTERVAL_MS,
+  MAX_RECENT_RECLAIM_EVENTS,
+  MAX_RECLAIM_PER_CYCLE,
+  MAX_RETAINED_RECLAIM_ON_CRITICAL,
+  rankReclaimCandidates,
+  type BlockedCapacitySummary,
+  type MemoryPressureState,
+  type ReclaimCandidateEntry,
+  type ReclaimCandidateExplanation,
+  type ReclaimCandidateInput,
+  type ReclaimEventNegotiationSummary,
+  type ReclaimEventRecord,
+  type ReclaimOutcome,
+  type ReclaimTrigger,
+  type SessionLifecycleTier,
+  type SessionPressureMemorySummary,
+  type SessionPressureSnapshot,
+  type SessionTierCounts,
+};
+export type { SessionBackgroundRetention, SessionRetentionOwner };
 
 export const DEFAULT_MAX_MANAGED_SESSIONS = 8;
 export const DEFAULT_STARTUP_TIMEOUT_MS = 15_000;
@@ -145,6 +215,8 @@ export interface SessionStatusReason {
     | "idle_timeout"
     | "embed_parent_cleanup"
     | "daemon_shutdown"
+    | "resource_pressure"
+    | "resource_pressure_killed"
     | "channel_disconnected"
     | "daemon_restart_lost_process"
     | "daemon_restart_lost_ipc"
@@ -212,6 +284,8 @@ const REASON_CODES: readonly SessionStatusReason["code"][] = [
   "idle_timeout",
   "embed_parent_cleanup",
   "daemon_shutdown",
+  "resource_pressure",
+  "resource_pressure_killed",
   "channel_disconnected",
   "daemon_restart_lost_process",
   "daemon_restart_lost_ipc",
@@ -311,6 +385,14 @@ export interface SessionSummary {
   readonly checkpointsCount: number;
   readonly openedAt: string;
   readonly updatedAt: string;
+  readonly lifecycleTier?: SessionLifecycleTier | null;
+  readonly reclaimable?: boolean;
+  readonly backgroundRetention?: SessionBackgroundRetention | null;
+  readonly memoryBytes?: number | null;
+  readonly memorySampledAt?: string | null;
+  readonly memorySource?: MemorySampleSource | null;
+  readonly lastActivityAt?: string;
+  readonly detachedAt?: string | null;
   readonly saved?: boolean;
   readonly outputCid?: string | null;
   readonly error?: string | null;
@@ -735,6 +817,7 @@ export interface SessionRunHost {
       readonly sessionId: string;
       readonly fatal: (error: Error) => void;
       readonly channels?: ReadonlyMap<string, KernelChannelHandler>;
+      readonly retentionHandler?: ContextRetentionHandler;
     },
   ): ContextServer;
   finishRun(
@@ -769,6 +852,14 @@ export interface SessionRegistryOptions {
   readonly shutdownNegotiationTimeoutMs?: number;
   readonly graceMs?: number;
   readonly idleTimeoutMs?: number;
+  readonly viewportIdleTtlMs?: number;
+  readonly launchAttachGraceMs?: number;
+  readonly getSessionPolicyConfig?: () => SessionPolicyConfig;
+  readonly memorySampler?: ProcessMemorySampler;
+  readonly now?: () => number;
+  readonly isConfiguredConsoleApp?: (appCid: string) => boolean;
+  readonly enableBackgroundTimers?: boolean;
+  readonly memoryMonitor?: boolean;
   readonly runHost?: SessionRunHost;
   readonly resolveTarget?: (input: string) => Promise<string>;
   readonly startManagedApp?: (
@@ -778,6 +869,7 @@ export interface SessionRegistryOptions {
       readonly openBrowser?: boolean;
       readonly graceMs: number;
       readonly onDiagnostic: (text: string) => void;
+      readonly retentionHandler?: ContextRetentionHandler;
     },
   ) => ManagedDaemonApp;
   readonly createDownstreamClient?: (
@@ -909,21 +1001,33 @@ interface InternalSession {
   declaredResources: Set<string>;
   supportsOpenSave: boolean;
   toolsLoaded: boolean;
-  attachedViewports: Set<string>;
+  attachedViewports: Map<string, number>;
   attachedBrowserClients: Set<string>;
   embeddedViewports: Map<string, EmbedAttachment>;
   childEmbedIds: Set<string>;
   ephemeralLifecycle: EphemeralSessionLifecycle;
   embedReservation?: boolean;
+  openedAtMs: number;
+  hasEverAttachedClient: boolean;
   lastActivityAt: number;
   detachedAt: number | null;
   idleTimer?: NodeJS.Timeout | undefined;
+  backgroundRetention: SessionBackgroundRetention | null;
+  retentionTimer?: NodeJS.Timeout | undefined;
+  lifecycleEpoch: number;
+  userCloseRequested: boolean;
+  lastUserCloseEpoch: number;
+  userCloseInFlightCount: number;
+  reclaimInProgress: boolean;
+  usedConsoleReservedSlot: boolean;
+  lastMemorySample: SessionMemorySample | null;
   confirmedCid: string | null;
   dirty: boolean;
   pendingDraft: OpenPendingDraftDescriptor | null;
   managedApp?: ManagedDaemonApp | undefined;
   settledExit?: ManagedDaemonAppExit | undefined;
-  killedByUser?: boolean | undefined;
+  pendingKillReasonCode: "user_cancelled" | "resource_pressure_killed" | null;
+  pendingKillError: string | null;
   activeShutdownController?: AbortController | undefined;
   activeShutdownRequestId?: string | undefined;
   channelEndpoint?: KernelChannelEndpoint | undefined;
@@ -1627,6 +1731,44 @@ export function validateJsonSchema(
   return { valid: errors.length === 0, errors };
 }
 
+const MAX_HOST_RETENTION_TTL_MS = 604_800_000;
+
+function hasRetentionControlChars(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x1f || (code >= 0x7f && code <= 0x9f)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function extractFallbackRetentionHeader(frame: unknown): {
+  readonly kind: "lifecycle.retention.set" | "lifecycle.retention.release";
+  readonly requestId: string;
+} | null {
+  if (!isRecord(frame)) return null;
+  if (
+    frame.version !== 1 ||
+    (frame.kind !== "lifecycle.retention.set" &&
+      frame.kind !== "lifecycle.retention.release")
+  ) {
+    return null;
+  }
+  if (
+    typeof frame.requestId !== "string" ||
+    frame.requestId.trim().length === 0 ||
+    frame.requestId.length > IPAB_RETENTION_REQUEST_ID_MAX_CHARS ||
+    hasRetentionControlChars(frame.requestId)
+  ) {
+    return null;
+  }
+  return {
+    kind: frame.kind,
+    requestId: frame.requestId,
+  };
+}
+
 export function startInProcessManagedApp(
   runHost: SessionRunHost,
   prepared: PreparedRun,
@@ -1636,6 +1778,7 @@ export function startInProcessManagedApp(
     readonly graceMs: number;
     readonly onDiagnostic: (text: string) => void;
     readonly extraChannels?: ReadonlyMap<string, KernelChannelHandler>;
+    readonly retentionHandler?: ContextRetentionHandler;
     readonly spawnChild?: (
       command: string,
       args: readonly string[],
@@ -1740,7 +1883,11 @@ export function startInProcessManagedApp(
   let childExited = false;
 
   const sendIpcFrame = (
-    frame: Reply | ShutdownRequestFrame | ShutdownCancelFrame,
+    frame:
+      | Reply
+      | ShutdownRequestFrame
+      | ShutdownCancelFrame
+      | RetentionResponseFrame,
     callback?: (error: Error | null) => void,
   ) => {
     if (child?.connected) {
@@ -1868,6 +2015,143 @@ export function startInProcessManagedApp(
       }
       return;
     }
+    const retentionHeader = extractFallbackRetentionHeader(frame);
+    if (retentionHeader) {
+      const sendRetentionReply = (replyFrame: RetentionResponseFrame): void => {
+        sendIpcFrame(replyFrame, () => {});
+      };
+      if (ipcClosed) {
+        sendRetentionReply({
+          version: 1,
+          kind: "lifecycle.retention.response",
+          requestId: retentionHeader.requestId,
+          ok: false,
+          code: "OPERATION_FAILED",
+          error: "Context server is closed.",
+        });
+        return;
+      }
+      const handler = options.retentionHandler;
+      if (!handler) {
+        sendRetentionReply({
+          version: 1,
+          kind: "lifecycle.retention.response",
+          requestId: retentionHeader.requestId,
+          ok: false,
+          code: "OPERATION_FAILED",
+          error:
+            "Background retention is not supported in this execution mode.",
+        });
+        return;
+      }
+      if (retentionHeader.kind === "lifecycle.retention.set") {
+        if (!isRetentionSetFrame(frame, MAX_HOST_RETENTION_TTL_MS)) {
+          sendRetentionReply({
+            version: 1,
+            kind: "lifecycle.retention.response",
+            requestId: retentionHeader.requestId,
+            ok: false,
+            code: "VALIDATION_ERROR",
+            error:
+              "Invalid background retention request (reason or ttlMs out of bounds).",
+          });
+          return;
+        }
+        const controller = new AbortController();
+        const task = Promise.resolve()
+          .then(() =>
+            handler.set(
+              {
+                reason: frame.reason,
+                ...(frame.ttlMs !== undefined ? { ttlMs: frame.ttlMs } : {}),
+              },
+              controller.signal,
+            ),
+          )
+          .then(
+            (retention) => {
+              if (ipcClosed) return;
+              sendRetentionReply({
+                version: 1,
+                kind: "lifecycle.retention.response",
+                requestId: retentionHeader.requestId,
+                ok: true,
+                retention,
+              });
+            },
+            (error: unknown) => {
+              if (ipcClosed) return;
+              const code =
+                error instanceof IpabAbiError
+                  ? error.code
+                  : error instanceof HostError
+                    ? error.code
+                    : "OPERATION_FAILED";
+              sendRetentionReply({
+                version: 1,
+                kind: "lifecycle.retention.response",
+                requestId: retentionHeader.requestId,
+                ok: false,
+                code,
+                error: formatError(error),
+              });
+            },
+          )
+          .finally(() => {
+            ipcTasks.delete(task);
+          });
+        ipcTasks.add(task);
+        return;
+      }
+      if (!isRetentionReleaseFrame(frame)) {
+        sendRetentionReply({
+          version: 1,
+          kind: "lifecycle.retention.response",
+          requestId: retentionHeader.requestId,
+          ok: false,
+          code: "VALIDATION_ERROR",
+          error: "Invalid background retention release request.",
+        });
+        return;
+      }
+      const controller = new AbortController();
+      const task = Promise.resolve()
+        .then(() => handler.release(controller.signal))
+        .then(
+          () => {
+            if (ipcClosed) return;
+            sendRetentionReply({
+              version: 1,
+              kind: "lifecycle.retention.response",
+              requestId: retentionHeader.requestId,
+              ok: true,
+              retention: null,
+            });
+          },
+          (error: unknown) => {
+            if (ipcClosed) return;
+            const code =
+              error instanceof IpabAbiError
+                ? error.code
+                : error instanceof HostError
+                  ? error.code
+                  : "OPERATION_FAILED";
+            sendRetentionReply({
+              version: 1,
+              kind: "lifecycle.retention.response",
+              requestId: retentionHeader.requestId,
+              ok: false,
+              code,
+              error: formatError(error),
+            });
+          },
+        )
+        .finally(() => {
+          ipcTasks.delete(task);
+        });
+      ipcTasks.add(task);
+      return;
+    }
     if (!requestFrame(frame)) {
       terminateChild(false, new HostError("Invalid IPAB context frame."));
       return;
@@ -1914,15 +2198,21 @@ export function startInProcessManagedApp(
           if (
             frame.operation === "handshake" &&
             isRecord(result) &&
-            Array.isArray(result.capabilities) &&
-            !result.capabilities.includes(IPAB_SHUTDOWN_NEGOTIATION_CAPABILITY)
+            Array.isArray(result.capabilities)
           ) {
+            const caps = [...(result.capabilities as unknown[])];
+            if (!caps.includes(IPAB_SHUTDOWN_NEGOTIATION_CAPABILITY)) {
+              caps.push(IPAB_SHUTDOWN_NEGOTIATION_CAPABILITY);
+            }
+            if (
+              options.retentionHandler &&
+              !caps.includes(IPAB_BACKGROUND_RETENTION_CAPABILITY)
+            ) {
+              caps.push(IPAB_BACKGROUND_RETENTION_CAPABILITY);
+            }
             outResult = {
               ...result,
-              capabilities: [
-                ...(result.capabilities as unknown[]),
-                IPAB_SHUTDOWN_NEGOTIATION_CAPABILITY,
-              ],
+              capabilities: caps,
             };
           }
           reply({
@@ -2120,6 +2410,9 @@ export function startInProcessManagedApp(
           terminateChild(false, error);
         },
         channels,
+        ...(options.retentionHandler
+          ? { retentionHandler: options.retentionHandler }
+          : {}),
       });
     } catch (error) {
       const err = error instanceof Error ? error : new Error(String(error));
@@ -2278,6 +2571,15 @@ export class SessionRegistry implements EmbedRegistryHost {
   private readonly shutdownNegotiationTimeoutMs: number;
   private readonly graceMs: number;
   private readonly idleTimeoutMs: number;
+  private readonly defaultViewportIdleTtlMs: number;
+  private readonly launchAttachGraceMs: number;
+  private readonly getSessionPolicyConfigFn:
+    (() => SessionPolicyConfig) | undefined;
+  private readonly memorySampler: ProcessMemorySampler;
+  private readonly nowFn: () => number;
+  private readonly isConfiguredConsoleAppFn:
+    ((appCid: string) => boolean) | undefined;
+  private readonly enableBackgroundTimers: boolean;
   private readonly runHost: SessionRunHost | undefined;
   private readonly resolveTarget: (input: string) => Promise<string>;
   private readonly startManagedAppFn:
@@ -2288,6 +2590,7 @@ export class SessionRegistry implements EmbedRegistryHost {
           readonly openBrowser?: boolean;
           readonly graceMs: number;
           readonly onDiagnostic: (text: string) => void;
+          readonly retentionHandler?: ContextRetentionHandler;
         },
       ) => ManagedDaemonApp)
     | undefined;
@@ -2325,6 +2628,7 @@ export class SessionRegistry implements EmbedRegistryHost {
   private readonly onSessionScopeReleased:
     ((sessionId: string, runId: string | null) => void) | undefined;
   private shuttingDown = false;
+  private disposed = false;
 
   private readonly sessions = new Map<string, InternalSession>();
   private readonly inFlightOpenByKey = new Map<
@@ -2351,7 +2655,17 @@ export class SessionRegistry implements EmbedRegistryHost {
       readonly argv: readonly string[];
     }
   >();
-  private pendingSessionStarts = 0;
+  private pendingNormalSessionStarts = 0;
+  private pendingConsoleReservedStart = false;
+  private budgetPressureState: MemoryPressureState = "normal";
+  private hostPressureState: MemoryPressureState = "normal";
+  private combinedPressureState: MemoryPressureState = "normal";
+  private lastMemoryReclaimAtMs: number | null = null;
+  private memoryPressureCycleRunning = false;
+  private lastMemoryBatch: MemorySnapshotBatch | null = null;
+  private readonly recentReclaims: ReclaimEventRecord[] = [];
+  private viewportSweepTimer?: NodeJS.Timeout | undefined;
+  private memoryMonitorTimer?: NodeJS.Timeout | undefined;
   private persistChain: Promise<void> = Promise.resolve();
 
   constructor(options: SessionRegistryOptions) {
@@ -2368,10 +2682,8 @@ export class SessionRegistry implements EmbedRegistryHost {
       Number.isFinite(rawMaxBytes) && rawMaxBytes >= 1024
         ? Math.floor(rawMaxBytes)
         : 1_536 * 1024;
-    this.maxSessions = parseMaxSessions(
-      options.maxSessions,
-      options.env ?? process.env,
-    );
+    const env = options.env ?? process.env;
+    this.maxSessions = parseMaxSessions(options.maxSessions, env);
     this.startupTimeoutMs =
       options.startupTimeoutMs ?? DEFAULT_STARTUP_TIMEOUT_MS;
     this.downstreamTimeoutMs =
@@ -2380,10 +2692,31 @@ export class SessionRegistry implements EmbedRegistryHost {
       options.shutdownNegotiationTimeoutMs ??
       DEFAULT_SHUTDOWN_NEGOTIATION_TIMEOUT_MS;
     this.graceMs = options.graceMs ?? DEFAULT_CLOSE_GRACE_MS;
-    this.idleTimeoutMs = parseIdleTimeoutMs(
-      options.idleTimeoutMs,
-      options.env ?? process.env,
-    );
+    this.idleTimeoutMs = parseIdleTimeoutMs(options.idleTimeoutMs, env);
+    const rawViewportTtl = options.viewportIdleTtlMs;
+    this.defaultViewportIdleTtlMs =
+      rawViewportTtl !== undefined &&
+      Number.isSafeInteger(rawViewportTtl) &&
+      rawViewportTtl >= 0
+        ? rawViewportTtl
+        : DEFAULT_VIEWPORT_IDLE_TTL_MS;
+    const rawLaunchGrace = options.launchAttachGraceMs;
+    this.launchAttachGraceMs =
+      rawLaunchGrace !== undefined &&
+      Number.isSafeInteger(rawLaunchGrace) &&
+      rawLaunchGrace >= 0
+        ? rawLaunchGrace
+        : DEFAULT_LAUNCH_ATTACH_GRACE_MS;
+    this.getSessionPolicyConfigFn = options.getSessionPolicyConfig;
+    this.nowFn = options.now ?? (() => Date.now());
+    this.memorySampler =
+      options.memorySampler ??
+      createPlatformProcessMemorySampler({ now: this.nowFn });
+    this.isConfiguredConsoleAppFn = options.isConfiguredConsoleApp;
+    this.enableBackgroundTimers =
+      options.enableBackgroundTimers ??
+      options.memoryMonitor ??
+      env.VITEST !== "true";
     this.runHost = options.runHost;
     this.resolveTarget = options.resolveTarget ?? resolveLocalPathIfPresent;
     this.startManagedAppFn = options.startManagedApp;
@@ -2412,6 +2745,142 @@ export class SessionRegistry implements EmbedRegistryHost {
         this.revokeViewGrants(sessionId);
       },
     });
+    if (this.enableBackgroundTimers) {
+      this.startBackgroundTimers();
+    }
+  }
+
+  private nowMs(): number {
+    return this.nowFn();
+  }
+
+  private getPolicyConfig(): SessionPolicyConfig {
+    if (this.getSessionPolicyConfigFn) {
+      return this.getSessionPolicyConfigFn();
+    }
+    return {
+      ...DEFAULT_SESSION_POLICY_CONFIG,
+      maxManaged: this.maxSessions,
+      idleTimeoutMs: this.idleTimeoutMs,
+      viewportIdleTtlMs: this.defaultViewportIdleTtlMs,
+    };
+  }
+
+  getMaxSessions(): number {
+    return this.getPolicyConfig().maxManaged;
+  }
+
+  private getIdleTimeoutMs(): number {
+    return this.getPolicyConfig().idleTimeoutMs;
+  }
+
+  private getViewportIdleTtlMs(): number {
+    return this.getPolicyConfig().viewportIdleTtlMs;
+  }
+
+  private shouldRunMemoryMonitor(): boolean {
+    return (
+      this.enableBackgroundTimers &&
+      !this.disposed &&
+      !this.shuttingDown &&
+      this.getPolicyConfig().memorySampleIntervalMs > 0
+    );
+  }
+
+  private ensureMemoryMonitorArmed(): void {
+    if (
+      !this.disposed &&
+      !this.shuttingDown &&
+      this.memoryMonitorTimer === undefined &&
+      !this.memoryPressureCycleRunning &&
+      this.shouldRunMemoryMonitor()
+    ) {
+      this.scheduleNextMemoryMonitorTick();
+    }
+  }
+
+  private ensureViewportSweepTimer(): void {
+    if (this.disposed || this.shuttingDown) return;
+    if (this.viewportSweepTimer !== undefined) return;
+    this.viewportSweepTimer = setInterval(() => {
+      if (this.disposed || this.shuttingDown) return;
+      const result = this.pruneStaleViewportAttachments();
+      if (result.changed) {
+        void this.persist();
+      }
+      this.ensureMemoryMonitorArmed();
+    }, DEFAULT_VIEWPORT_SWEEP_INTERVAL_MS);
+    this.viewportSweepTimer.unref();
+  }
+
+  private startBackgroundTimers(): void {
+    if (this.disposed || this.shuttingDown) return;
+    this.stopBackgroundTimers();
+    this.ensureViewportSweepTimer();
+    this.scheduleNextMemoryMonitorTick();
+  }
+
+  private scheduleNextMemoryMonitorTick(): void {
+    if (this.memoryMonitorTimer !== undefined) {
+      clearTimeout(this.memoryMonitorTimer);
+      this.memoryMonitorTimer = undefined;
+    }
+    if (this.disposed || this.shuttingDown || !this.shouldRunMemoryMonitor()) {
+      return;
+    }
+    const policy = this.getPolicyConfig();
+    const intervalMs = policy.memorySampleIntervalMs;
+    if (intervalMs <= 0) return;
+    this.memoryMonitorTimer = setTimeout(() => {
+      this.memoryMonitorTimer = undefined;
+      if (this.disposed || this.shuttingDown) return;
+      const latestPolicy = this.getPolicyConfig();
+      const triggersEnabled =
+        latestPolicy.memoryLimitMb !== null ||
+        latestPolicy.memoryPressureHighPercent !== null;
+      const hasLiveDaemonSession = [...this.sessions.values()].some(
+        (s) => s.origin === "daemon" && !isSessionTerminal(s.status),
+      );
+      if (triggersEnabled && hasLiveDaemonSession) {
+        void this.evaluateMemoryPressure()
+          .catch((cause: unknown) => {
+            this.onDiagnostic(
+              `[session] Memory pressure cycle failed: ${formatError(cause)}`,
+            );
+          })
+          .finally(() => {
+            this.scheduleNextMemoryMonitorTick();
+          });
+      } else {
+        this.scheduleNextMemoryMonitorTick();
+      }
+    }, intervalMs);
+    this.memoryMonitorTimer.unref();
+  }
+
+  private stopBackgroundTimers(): void {
+    if (this.viewportSweepTimer !== undefined) {
+      clearInterval(this.viewportSweepTimer);
+      this.viewportSweepTimer = undefined;
+    }
+    if (this.memoryMonitorTimer !== undefined) {
+      clearTimeout(this.memoryMonitorTimer);
+      this.memoryMonitorTimer = undefined;
+    }
+  }
+
+  private isDisposed(): boolean {
+    return this.disposed;
+  }
+
+  dispose(): void {
+    this.disposed = true;
+    this.stopBackgroundTimers();
+    for (const session of this.sessions.values()) {
+      this.clearIdleTimer(session);
+      this.clearRetentionTimer(session);
+      this.clearEphemeralGraceTimer(session);
+    }
   }
 
   /** Restore observations without inferring an App crash from lost control. */
@@ -2608,13 +3077,27 @@ export class SessionRegistry implements EmbedRegistryHost {
         declaredResources: new Set<string>(),
         supportsOpenSave: mode === "open",
         toolsLoaded: false,
-        attachedViewports: new Set<string>(),
+        attachedViewports: new Map<string, number>(),
         attachedBrowserClients: new Set<string>(),
         embeddedViewports: new Map<string, EmbedAttachment>(),
         childEmbedIds: new Set<string>(),
         ephemeralLifecycle: { kind: "managed" },
-        lastActivityAt: Date.now(),
+        openedAtMs: Number.isFinite(Date.parse(openedAt))
+          ? Date.parse(openedAt)
+          : this.nowMs(),
+        hasEverAttachedClient: false,
+        lastActivityAt: this.nowMs(),
         detachedAt: null,
+        backgroundRetention: null,
+        lifecycleEpoch: 0,
+        userCloseRequested: false,
+        lastUserCloseEpoch: -1,
+        userCloseInFlightCount: 0,
+        reclaimInProgress: false,
+        usedConsoleReservedSlot: false,
+        lastMemorySample: null,
+        pendingKillReasonCode: null,
+        pendingKillError: null,
         confirmedCid: bundleCidValue,
         dirty: false,
         pendingDraft: restoredPendingDraft,
@@ -2788,7 +3271,9 @@ export class SessionRegistry implements EmbedRegistryHost {
     session.error = error;
     if (isSessionTerminal(status) || status === "disconnected") {
       this.clearIdleTimer(session);
+      this.clearRetentionTimer(session);
       this.clearEphemeralGraceTimer(session);
+      session.backgroundRetention = null;
       session.detachedAt = null;
       session.exitCode = status === "finished" ? 0 : exit?.code || 1;
     } else if (status === "closing") {
@@ -2849,18 +3334,463 @@ export class SessionRegistry implements EmbedRegistryHost {
     }
   }
 
-  private hasAttachedClients(session: InternalSession): boolean {
+  private clearRetentionTimer(session: InternalSession): void {
+    if (session.retentionTimer !== undefined) {
+      clearTimeout(session.retentionTimer);
+      session.retentionTimer = undefined;
+    }
+  }
+
+  private scheduleRetentionTimer(session: InternalSession): void {
+    this.clearRetentionTimer(session);
+    const retention = session.backgroundRetention;
+    if (!retention || this.disposed || this.shuttingDown) return;
+    const expiresAtMs = Date.parse(retention.expiresAt);
+    if (!Number.isFinite(expiresAtMs)) return;
+    const delayMs = Math.max(0, expiresAtMs - this.nowMs());
+    const timer = setTimeout(() => {
+      session.retentionTimer = undefined;
+      if (this.disposed || this.shuttingDown || !session.backgroundRetention) {
+        return;
+      }
+      const now = this.nowMs();
+      if (Date.parse(session.backgroundRetention.expiresAt) > now) {
+        this.scheduleRetentionTimer(session);
+        return;
+      }
+      session.backgroundRetention = null;
+      session.updatedAt = new Date(now).toISOString();
+      this.onDiagnostic(
+        `[session][${session.sessionId}] Background retention lease expired.`,
+      );
+      if (
+        session.status === "detached" &&
+        !this.isSessionEffectivelyForeground(session, now)
+      ) {
+        session.detachedAt = now;
+        this.scheduleIdleTimer(session);
+      }
+      this.emitSessionState(session);
+    }, delayMs);
+    timer.unref();
+    session.retentionTimer = timer;
+  }
+
+  private hasActiveBackgroundRetention(
+    session: InternalSession,
+    now = this.nowMs(),
+  ): boolean {
+    const retention = session.backgroundRetention;
+    if (!retention) return false;
+    const expiresAtMs = Date.parse(retention.expiresAt);
+    if (!Number.isFinite(expiresAtMs) || expiresAtMs <= now) {
+      this.clearRetentionTimer(session);
+      session.backgroundRetention = null;
+      this.onDiagnostic(
+        `[session][${session.sessionId}] Background retention lease expired (lazy check).`,
+      );
+      if (
+        session.status === "detached" &&
+        !this.isSessionEffectivelyForeground(session, now)
+      ) {
+        session.detachedAt = now;
+        this.scheduleIdleTimer(session);
+      }
+      return false;
+    }
+    return true;
+  }
+
+  private hasRetainedParent(
+    session: InternalSession,
+    now: number,
+    visited: Set<string> = new Set(),
+  ): boolean {
+    if (visited.has(session.sessionId)) return false;
+    visited.add(session.sessionId);
+    for (const embedEntry of session.embeddedViewports.values()) {
+      const parent = this.sessions.get(embedEntry.parentSessionId);
+      if (!parent || isSessionTerminal(parent.status)) continue;
+      if (this.hasActiveBackgroundRetention(parent, now)) {
+        return true;
+      }
+      if (this.hasRetainedParent(parent, now, visited)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  isSessionEffectivelyForeground(
+    sessionOrId: InternalSession | string,
+    now = this.nowMs(),
+    visited: Set<string> = new Set(),
+  ): boolean {
+    const session =
+      typeof sessionOrId === "string"
+        ? this.lookupSession(sessionOrId)
+        : sessionOrId;
+    if (!session) return false;
+    if (visited.has(session.sessionId)) {
+      return false;
+    }
+    visited.add(session.sessionId);
+
+    if (session.attachedBrowserClients.size > 0) {
+      return true;
+    }
+
+    const ttlMs = this.getViewportIdleTtlMs();
+    for (const lastActiveAtMs of session.attachedViewports.values()) {
+      if (ttlMs === 0 || now - lastActiveAtMs < ttlMs) {
+        return true;
+      }
+    }
+
+    for (const embedEntry of session.embeddedViewports.values()) {
+      const parent = this.sessions.get(embedEntry.parentSessionId);
+      if (
+        parent &&
+        !isSessionTerminal(parent.status) &&
+        (this.isSessionEffectivelyForeground(parent, now, visited) ||
+          this.isWithinLaunchAttachGrace(parent, now))
+      ) {
+        return true;
+      }
+    }
+
+    return false;
+  }
+
+  private isWithinLaunchAttachGrace(
+    session: InternalSession,
+    now: number,
+  ): boolean {
     return (
-      session.attachedViewports.size > 0 ||
-      session.attachedBrowserClients.size > 0 ||
-      session.embeddedViewports.size > 0
+      session.origin === "daemon" &&
+      session.status === "active" &&
+      !session.hasEverAttachedClient &&
+      session.detachedAt === null &&
+      this.launchAttachGraceMs > 0 &&
+      now - session.openedAtMs < this.launchAttachGraceMs
     );
   }
 
+  classifySessionTier(
+    sessionOrId: InternalSession | string,
+    now = this.nowMs(),
+  ): SessionLifecycleTier | null {
+    const session =
+      typeof sessionOrId === "string"
+        ? this.lookupSession(sessionOrId)
+        : sessionOrId;
+    if (!session) return null;
+    if (
+      isSessionTerminal(session.status) ||
+      session.status === "disconnected"
+    ) {
+      return null;
+    }
+    if (session.origin === "cli") {
+      return "foreground";
+    }
+    if (session.status === "starting" || session.status === "closing") {
+      return "foreground";
+    }
+    if (
+      this.isSessionEffectivelyForeground(session, now) ||
+      this.isWithinLaunchAttachGrace(session, now)
+    ) {
+      return "foreground";
+    }
+    if (
+      this.hasActiveBackgroundRetention(session, now) ||
+      this.hasRetainedParent(session, now)
+    ) {
+      return "background_retained";
+    }
+    return "background_reclaimable";
+  }
+
+  pruneStaleViewportAttachments(now = this.nowMs()): {
+    readonly changed: boolean;
+    readonly prunedViewports: number;
+    readonly detachedSessions: readonly string[];
+    readonly expiredRetentions: readonly string[];
+  } {
+    const ttlMs = this.getViewportIdleTtlMs();
+    let prunedViewports = 0;
+    const detachedSessions: string[] = [];
+    const expiredRetentions: string[] = [];
+
+    for (const session of this.sessions.values()) {
+      if (isSessionTerminal(session.status)) continue;
+
+      if (session.backgroundRetention) {
+        if (!this.hasActiveBackgroundRetention(session, now)) {
+          expiredRetentions.push(session.sessionId);
+          session.updatedAt = new Date(now).toISOString();
+          this.emitSessionState(session);
+        }
+      }
+
+      let removedFromSession = false;
+      if (ttlMs > 0 && session.attachedViewports.size > 0) {
+        for (const [viewportId, lastActiveAtMs] of [
+          ...session.attachedViewports.entries(),
+        ]) {
+          if (now - lastActiveAtMs >= ttlMs) {
+            session.attachedViewports.delete(viewportId);
+            prunedViewports += 1;
+            removedFromSession = true;
+          }
+        }
+      }
+
+      if (
+        session.origin === "daemon" &&
+        session.status === "active" &&
+        !this.isSessionEffectivelyForeground(session, now) &&
+        !this.isWithinLaunchAttachGrace(session, now)
+      ) {
+        if (this.maybeTransitionToDetached(session, now, removedFromSession)) {
+          detachedSessions.push(session.sessionId);
+        }
+      }
+    }
+
+    return {
+      changed:
+        prunedViewports > 0 ||
+        detachedSessions.length > 0 ||
+        expiredRetentions.length > 0,
+      prunedViewports,
+      detachedSessions,
+      expiredRetentions,
+    };
+  }
+
+  setSessionRetention(
+    sessionId: string,
+    params: {
+      readonly reason: string;
+      readonly ttlMs?: number;
+      readonly ttlSeconds?: number;
+      readonly owner: SessionRetentionOwner;
+    },
+  ): {
+    readonly sessionId: string;
+    readonly retention: SessionBackgroundRetention;
+    readonly lifecycleTier: SessionLifecycleTier | null;
+  } {
+    const session = this.requireSession(sessionId);
+    if (isSessionTerminal(session.status)) {
+      throw new SessionRegistryError(
+        "SESSION_CLOSED",
+        `Session "${session.sessionId}" is in terminal status "${session.status}" and cannot be retained.`,
+        { sessionId: session.sessionId, status: session.status },
+      );
+    }
+    if (session.status === "disconnected") {
+      throw new SessionRegistryError(
+        "SESSION_DISCONNECTED",
+        `Session "${session.sessionId}" is disconnected and cannot be retained.`,
+        { sessionId: session.sessionId, status: session.status },
+      );
+    }
+    if (session.origin !== "daemon") {
+      throw new SessionRegistryError(
+        "VALIDATION_ERROR",
+        `Background retention only applies to Daemon-managed sessions (session "${session.sessionId}" has origin "${session.origin}").`,
+        { sessionId: session.sessionId, origin: session.origin },
+        2,
+      );
+    }
+
+    if (!isValidRetentionReason(params.reason)) {
+      throw new SessionRegistryError(
+        "VALIDATION_ERROR",
+        "Background retention reason must be a non-empty string up to 256 characters without control characters.",
+        { sessionId: session.sessionId },
+        2,
+      );
+    }
+    const cleanReason = params.reason.trim();
+
+    const policy = this.getPolicyConfig();
+    const maxTtlMs = Math.max(
+      IPAB_RETENTION_MIN_TTL_MS,
+      policy.retentionMaxTtlSeconds * 1000,
+    );
+    const defaultTtlMs = Math.min(
+      maxTtlMs,
+      Math.max(
+        IPAB_RETENTION_MIN_TTL_MS,
+        policy.retentionDefaultTtlSeconds * 1000,
+      ),
+    );
+
+    let ttlMs: number;
+    if (params.ttlMs !== undefined) {
+      if (
+        typeof params.ttlMs !== "number" ||
+        !Number.isSafeInteger(params.ttlMs) ||
+        params.ttlMs < IPAB_RETENTION_MIN_TTL_MS ||
+        params.ttlMs > maxTtlMs
+      ) {
+        throw new SessionRegistryError(
+          "VALIDATION_ERROR",
+          `Background retention ttlMs must be a safe integer between ${String(IPAB_RETENTION_MIN_TTL_MS)} and ${String(maxTtlMs)}.`,
+          { sessionId: session.sessionId, maxTtlMs },
+          2,
+        );
+      }
+      ttlMs = params.ttlMs;
+    } else if (params.ttlSeconds !== undefined) {
+      if (
+        typeof params.ttlSeconds !== "number" ||
+        !Number.isSafeInteger(params.ttlSeconds) ||
+        params.ttlSeconds < 1 ||
+        params.ttlSeconds * 1000 > maxTtlMs
+      ) {
+        throw new SessionRegistryError(
+          "VALIDATION_ERROR",
+          `Background retention ttlSeconds must be a safe integer between 1 and ${String(Math.floor(maxTtlMs / 1000))}.`,
+          { sessionId: session.sessionId, maxTtlMs },
+          2,
+        );
+      }
+      ttlMs = params.ttlSeconds * 1000;
+    } else {
+      ttlMs = defaultTtlMs;
+    }
+
+    const now = this.nowMs();
+    this.hasActiveBackgroundRetention(session, now);
+
+    if (
+      params.owner === "app" &&
+      session.backgroundRetention &&
+      session.backgroundRetention.owner === "operator"
+    ) {
+      throw new SessionRegistryError(
+        "RETENTION_OWNED_BY_OPERATOR",
+        `Background retention on session "${session.sessionId}" is currently owned by an operator and cannot be overwritten by the app.`,
+        { sessionId: session.sessionId },
+      );
+    }
+
+    const nowIso = new Date(now).toISOString();
+    const grantedAt =
+      session.backgroundRetention &&
+      session.backgroundRetention.owner === params.owner
+        ? session.backgroundRetention.grantedAt
+        : nowIso;
+    const expiresAt = new Date(now + ttlMs).toISOString();
+    const retention: SessionBackgroundRetention = {
+      active: true,
+      reason: cleanReason,
+      owner: params.owner,
+      grantedAt,
+      updatedAt: nowIso,
+      expiresAt,
+      ttlMs,
+    };
+
+    session.backgroundRetention = retention;
+    session.lifecycleEpoch += 1;
+    session.updatedAt = nowIso;
+    this.clearIdleTimer(session);
+    this.scheduleRetentionTimer(session);
+    this.onDiagnostic(
+      `[session][${session.sessionId}] Background retention set by ${params.owner} (ttlMs=${String(ttlMs)}): ${cleanReason}`,
+    );
+    this.emitSessionState(session);
+
+    return {
+      sessionId: session.sessionId,
+      retention,
+      lifecycleTier: this.classifySessionTier(session, now),
+    };
+  }
+
+  releaseSessionRetention(
+    sessionId: string,
+    params: { readonly owner: SessionRetentionOwner },
+  ): {
+    readonly sessionId: string;
+    readonly released: boolean;
+    readonly lifecycleTier: SessionLifecycleTier | null;
+  } {
+    const session = this.requireSession(sessionId);
+    if (isSessionTerminal(session.status)) {
+      throw new SessionRegistryError(
+        "SESSION_CLOSED",
+        `Session "${session.sessionId}" is in terminal status "${session.status}".`,
+        { sessionId: session.sessionId, status: session.status },
+      );
+    }
+    if (session.status === "disconnected") {
+      throw new SessionRegistryError(
+        "SESSION_DISCONNECTED",
+        `Session "${session.sessionId}" is disconnected.`,
+        { sessionId: session.sessionId, status: session.status },
+      );
+    }
+
+    const now = this.nowMs();
+    if (!this.hasActiveBackgroundRetention(session, now)) {
+      return {
+        sessionId: session.sessionId,
+        released: false,
+        lifecycleTier: this.classifySessionTier(session, now),
+      };
+    }
+
+    if (
+      params.owner === "app" &&
+      session.backgroundRetention?.owner === "operator"
+    ) {
+      throw new SessionRegistryError(
+        "RETENTION_OWNED_BY_OPERATOR",
+        `Background retention on session "${session.sessionId}" is owned by an operator and cannot be released by the app.`,
+        { sessionId: session.sessionId },
+      );
+    }
+
+    this.clearRetentionTimer(session);
+    session.backgroundRetention = null;
+    session.updatedAt = new Date(now).toISOString();
+    this.onDiagnostic(
+      `[session][${session.sessionId}] Background retention released by ${params.owner}.`,
+    );
+    if (
+      session.status === "detached" &&
+      !this.isSessionEffectivelyForeground(session, now)
+    ) {
+      session.detachedAt = now;
+      this.scheduleIdleTimer(session);
+    }
+    this.emitSessionState(session);
+
+    return {
+      sessionId: session.sessionId,
+      released: true,
+      lifecycleTier: this.classifySessionTier(session, now),
+    };
+  }
+
+  private hasAttachedClients(session: InternalSession): boolean {
+    return this.isSessionEffectivelyForeground(session, this.nowMs());
+  }
+
   private isIdleTimeoutEligible(session: InternalSession): boolean {
+    const now = this.nowMs();
     return (
       session.origin === "daemon" &&
-      !this.hasAttachedClients(session) &&
+      !this.isSessionEffectivelyForeground(session, now) &&
+      !this.hasActiveBackgroundRetention(session, now) &&
+      !this.hasRetainedParent(session, now) &&
       (session.status === "detached" ||
         (session.mode === "open" && session.status === "active"))
     );
@@ -2877,20 +3807,29 @@ export class SessionRegistry implements EmbedRegistryHost {
     overrideDelayMs?: number,
   ): void {
     this.clearIdleTimer(session);
-    if (this.shuttingDown || this.idleTimeoutMs <= 0) return;
+    const idleTimeoutMs = this.getIdleTimeoutMs();
+    if (this.disposed || this.shuttingDown || idleTimeoutMs <= 0) return;
     if (!this.isIdleTimeoutEligible(session)) return;
     const baseline = this.idleBaselineMs(session);
     const remaining =
       overrideDelayMs !== undefined
         ? Math.max(0, overrideDelayMs)
-        : Math.max(0, this.idleTimeoutMs - (Date.now() - baseline));
+        : Math.max(0, idleTimeoutMs - (this.nowMs() - baseline));
     const timer = setTimeout(() => {
       session.idleTimer = undefined;
-      if (this.shuttingDown || !this.isIdleTimeoutEligible(session)) return;
+      if (
+        this.disposed ||
+        this.shuttingDown ||
+        !this.isIdleTimeoutEligible(session)
+      ) {
+        return;
+      }
+      const latestIdleTimeoutMs = this.getIdleTimeoutMs();
+      if (latestIdleTimeoutMs <= 0) return;
       const latestBaseline = this.idleBaselineMs(session);
       if (
         overrideDelayMs === undefined &&
-        Date.now() - latestBaseline < this.idleTimeoutMs
+        this.nowMs() - latestBaseline < latestIdleTimeoutMs
       ) {
         this.scheduleIdleTimer(session);
         return;
@@ -2920,14 +3859,14 @@ export class SessionRegistry implements EmbedRegistryHost {
   }
 
   private activateSession(session: InternalSession): boolean {
-    session.lastActivityAt = Date.now();
+    session.lastActivityAt = this.nowMs();
     session.detachedAt = null;
     let reactivated = false;
     if (session.status === "detached") {
       session.status = "active";
       reactivated = true;
     }
-    if (this.hasAttachedClients(session)) {
+    if (this.isSessionEffectivelyForeground(session, session.lastActivityAt)) {
       this.clearIdleTimer(session);
     } else {
       this.scheduleIdleTimer(session);
@@ -2935,16 +3874,22 @@ export class SessionRegistry implements EmbedRegistryHost {
     return reactivated;
   }
 
-  private maybeTransitionToDetached(session: InternalSession): boolean {
+  private maybeTransitionToDetached(
+    session: InternalSession,
+    now = this.nowMs(),
+    forceResetIdleTimer = true,
+  ): boolean {
     if (
       session.origin === "daemon" &&
       session.status === "active" &&
-      !this.hasAttachedClients(session)
+      !this.isSessionEffectivelyForeground(session, now)
     ) {
       session.status = "detached";
-      session.detachedAt = Date.now();
-      session.updatedAt = new Date().toISOString();
-      this.scheduleIdleTimer(session);
+      session.detachedAt = now;
+      session.updatedAt = new Date(now).toISOString();
+      if (forceResetIdleTimer || session.idleTimer === undefined) {
+        this.scheduleIdleTimer(session);
+      }
       this.emitSessionState(session);
       return true;
     }
@@ -3048,60 +3993,1274 @@ export class SessionRegistry implements EmbedRegistryHost {
     for (const session of changed) this.emitSessionState(session);
   }
 
-  private activeSlotCount(): number {
-    let count = this.pendingSessionStarts;
+  private normalizeAppCidCandidate(
+    appRef: string | null | undefined,
+  ): string | null {
+    if (!appRef) return null;
+    const trimmed = appRef.trim();
+    if (!trimmed) return null;
+    if (trimmed === BUILTIN_CONSOLE_URI) {
+      const configured = this.getBuiltinConsoleCid();
+      return configured ? (canonicalizeCid(configured) ?? configured) : null;
+    }
+    const stripped = /^(?:ipfs|ipab):\/\//i.test(trimmed)
+      ? trimmed.replace(/^(?:ipfs|ipab):\/\//i, "")
+      : trimmed;
+    return canonicalizeCid(stripped) ?? stripped;
+  }
+
+  isConfiguredConsoleApp(appCid: string | null | undefined): boolean {
+    if (!appCid) return false;
+    const trimmed = appCid.trim();
+    if (!trimmed) return false;
+    const normalized = this.normalizeAppCidCandidate(trimmed);
+    if (this.isConfiguredConsoleAppFn) {
+      return (
+        this.isConfiguredConsoleAppFn(trimmed) ||
+        (normalized !== null &&
+          normalized !== trimmed &&
+          this.isConfiguredConsoleAppFn(normalized))
+      );
+    }
+    const builtinCid = this.getBuiltinConsoleCid();
+    if (!builtinCid) return false;
+    if (trimmed === BUILTIN_CONSOLE_URI) return true;
+    const normalizedBuiltin = canonicalizeCid(builtinCid) ?? builtinCid;
+    return normalized !== null && normalized === normalizedBuiltin;
+  }
+
+  private isSessionConsumingSlot(s: InternalSession): boolean {
+    return (
+      s.status === "starting" ||
+      s.status === "active" ||
+      s.status === "detached" ||
+      s.status === "closing" ||
+      (s.status === "disconnected" && Boolean(s.owned))
+    );
+  }
+
+  private findConsoleReservedSessionId(): string | null {
     for (const s of this.sessions.values()) {
+      if (!this.isSessionConsumingSlot(s)) continue;
+      if (s.usedConsoleReservedSlot) {
+        return s.sessionId;
+      }
+    }
+    return null;
+  }
+
+  private hasActiveConfiguredConsoleSession(): boolean {
+    for (const s of this.sessions.values()) {
+      if (!this.isSessionConsumingSlot(s)) continue;
+      if (this.isConfiguredConsoleApp(s.appCid)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private isProtectedConsoleSession(s: InternalSession): boolean {
+    if (!this.isSessionConsumingSlot(s)) return false;
+    if (!this.isConfiguredConsoleApp(s.appCid)) return false;
+    if (s.usedConsoleReservedSlot) return true;
+    // Also protect the primary (earliest) configured Console session from automatic eviction.
+    let earliest: InternalSession | null = null;
+    for (const candidate of this.sessions.values()) {
+      if (!this.isSessionConsumingSlot(candidate)) continue;
+      if (!this.isConfiguredConsoleApp(candidate.appCid)) continue;
       if (
-        s.status === "starting" ||
-        s.status === "active" ||
-        s.status === "detached" ||
-        s.status === "closing" ||
-        (s.status === "disconnected" && s.owned)
+        !earliest ||
+        candidate.openedAtMs < earliest.openedAtMs ||
+        (candidate.openedAtMs === earliest.openedAtMs &&
+          candidate.sessionId < earliest.sessionId)
       ) {
-        count++;
+        earliest = candidate;
+      }
+    }
+    return earliest?.sessionId === s.sessionId;
+  }
+
+  private normalActiveSlotCount(): number {
+    const reservedConsoleId = this.findConsoleReservedSessionId();
+    let count = this.pendingNormalSessionStarts;
+    for (const s of this.sessions.values()) {
+      if (!this.isSessionConsumingSlot(s)) continue;
+      if (reservedConsoleId !== null && s.sessionId === reservedConsoleId) {
+        continue;
+      }
+      count += 1;
+    }
+    return count;
+  }
+
+  private activeSlotCount(): number {
+    let count =
+      this.pendingNormalSessionStarts +
+      (this.pendingConsoleReservedStart ? 1 : 0);
+    for (const s of this.sessions.values()) {
+      if (this.isSessionConsumingSlot(s)) {
+        count += 1;
       }
     }
     return count;
   }
 
-  private enforceCapacity(): void {
+  private computeBlockedCapacitySummary(now: number): BlockedCapacitySummary {
+    const reservedConsoleId = this.findConsoleReservedSessionId();
+    let foreground = 0;
+    let backgroundRetained = 0;
+    let cliOrigin = 0;
+    let starting = 0;
+    let closing = 0;
+    let disconnectedOwned = 0;
+
+    for (const s of this.sessions.values()) {
+      if (!this.isSessionConsumingSlot(s)) continue;
+      if (reservedConsoleId !== null && s.sessionId === reservedConsoleId) {
+        continue;
+      }
+      if (s.origin === "cli") {
+        cliOrigin += 1;
+        continue;
+      }
+      if (s.status === "starting") {
+        starting += 1;
+        continue;
+      }
+      if (s.status === "closing") {
+        closing += 1;
+        continue;
+      }
+      if (s.status === "disconnected" && s.owned) {
+        disconnectedOwned += 1;
+        continue;
+      }
+      const tier = this.classifySessionTier(s, now);
+      if (tier === "foreground") {
+        foreground += 1;
+      } else if (tier === "background_retained") {
+        backgroundRetained += 1;
+      }
+    }
+
+    return {
+      foreground,
+      backgroundRetained,
+      cliOrigin,
+      starting,
+      closing,
+      disconnectedOwned,
+    };
+  }
+
+  private computeTierCounts(now: number): SessionTierCounts {
+    let foreground = 0;
+    let backgroundRetained = 0;
+    let backgroundReclaimable = 0;
+
+    for (const s of this.sessions.values()) {
+      const tier = this.classifySessionTier(s, now);
+      if (tier === "foreground") foreground += 1;
+      else if (tier === "background_retained") backgroundRetained += 1;
+      else if (tier === "background_reclaimable") backgroundReclaimable += 1;
+    }
+
+    return { foreground, backgroundRetained, backgroundReclaimable };
+  }
+
+  private collectReclaimCandidateInputs(now: number): ReclaimCandidateInput[] {
+    const reservedConsoleId = this.findConsoleReservedSessionId();
+    const result: ReclaimCandidateInput[] = [];
+    for (const s of this.sessions.values()) {
+      const isConsoleReserved = this.isProtectedConsoleSession(s);
+      const excludedFromNormalSlots =
+        reservedConsoleId !== null && s.sessionId === reservedConsoleId;
+      const tier = this.classifySessionTier(s, now);
+      const sample = s.lastMemorySample;
+      const idleSinceMs = s.detachedAt ?? s.lastActivityAt;
+      result.push({
+        sessionId: s.sessionId,
+        origin: s.origin,
+        status: s.status,
+        hasManagedApp: Boolean(s.managedApp),
+        reclaimInProgress: s.reclaimInProgress,
+        isConsoleReserved,
+        lifecycleTier: tier,
+        consumesSlot:
+          this.isSessionConsumingSlot(s) && !excludedFromNormalSlots,
+        memoryBytes: sample ? sample.memoryBytes : null,
+        memorySource: sample ? sample.source : "unavailable",
+        idleSinceMs,
+      });
+    }
+    return result;
+  }
+
+  private async refreshSessionMemorySamples(options?: {
+    readonly bypassCache?: boolean | undefined;
+    readonly signal?: AbortSignal | undefined;
+  }): Promise<MemorySnapshotBatch> {
+    const pidSet = new Set<number>();
+    for (const s of this.sessions.values()) {
+      if (
+        !isSessionTerminal(s.status) &&
+        s.pid !== null &&
+        Number.isSafeInteger(s.pid) &&
+        s.pid > 0
+      ) {
+        pidSet.add(s.pid);
+      }
+    }
+    const batch = await this.memorySampler.sample([...pidSet], options);
+    this.lastMemoryBatch = batch;
+    for (const s of this.sessions.values()) {
+      if (isSessionTerminal(s.status) || s.pid === null) {
+        continue;
+      }
+      const sample = batch.sessions.get(s.pid);
+      if (sample) {
+        s.lastMemorySample = sample;
+      }
+    }
+    return batch;
+  }
+
+  private recordReclaimEvent(record: ReclaimEventRecord): void {
+    this.recentReclaims.push(record);
+    while (this.recentReclaims.length > MAX_RECENT_RECLAIM_EVENTS) {
+      this.recentReclaims.shift();
+    }
+    this.onDiagnostic(
+      `[session][${record.sessionId}] Reclaim event (${record.trigger} -> ${record.outcome}, finalStatus=${record.finalStatus}, tier=${String(record.lifecycleTier)}, memoryBytes=${String(record.memoryBytes)})${record.error ? `: ${record.error}` : ""}`,
+    );
+  }
+
+  getRecentReclaims(): readonly ReclaimEventRecord[] {
+    return [...this.recentReclaims];
+  }
+
+  async reclaimSession(
+    sessionId: string,
+    options: {
+      readonly trigger: ReclaimTrigger;
+      readonly claimedEpoch?: number;
+      readonly reclaimRetainedOnCritical?: boolean;
+      readonly alreadyClaimed?: boolean;
+    },
+  ): Promise<{
+    readonly outcome: ReclaimOutcome;
+    readonly event: ReclaimEventRecord;
+  }> {
+    const session = this.lookupSession(sessionId);
+    const eventTimestamp = new Date(this.nowMs()).toISOString();
+    if (!session) {
+      const event: ReclaimEventRecord = {
+        eventId: randomUUID(),
+        timestamp: eventTimestamp,
+        sessionId,
+        appCid: null,
+        trigger: options.trigger,
+        lifecycleTier: null,
+        memoryBytes: null,
+        memorySource: "unavailable",
+        negotiation: null,
+        outcome: "skipped_ineligible",
+        finalStatus: "missing",
+        error: "Session not found.",
+      };
+      this.recordReclaimEvent(event);
+      return { outcome: "skipped_ineligible", event };
+    }
+
+    if (!options.alreadyClaimed) {
+      if (session.reclaimInProgress) {
+        const event: ReclaimEventRecord = {
+          eventId: randomUUID(),
+          timestamp: eventTimestamp,
+          sessionId: session.sessionId,
+          appCid: session.appCid,
+          trigger: options.trigger,
+          lifecycleTier: this.classifySessionTier(session),
+          memoryBytes: session.lastMemorySample?.memoryBytes ?? null,
+          memorySource: session.lastMemorySample?.source ?? "unavailable",
+          negotiation: null,
+          outcome: "skipped_ineligible",
+          finalStatus: session.status,
+          error: "Reclamation already in progress for this session.",
+        };
+        this.recordReclaimEvent(event);
+        return { outcome: "skipped_ineligible", event };
+      }
+      session.reclaimInProgress = true;
+    }
+
+    try {
+      // Step 1: Pre-negotiation guard (short synchronous check)
+      const now = this.nowMs();
+      this.pruneStaleViewportAttachments(now);
+      const claimedEpoch = options.claimedEpoch ?? session.lifecycleEpoch;
+      const tier = this.classifySessionTier(session, now);
+      const isConsoleReserved = this.isProtectedConsoleSession(session);
+      const allowRetained =
+        options.trigger === "manual" ||
+        (options.trigger === "memory_critical" &&
+          options.reclaimRetainedOnCritical === true);
+      const tierEligible =
+        tier === "background_reclaimable" ||
+        (allowRetained && tier === "background_retained");
+
+      const memoryBytes = session.lastMemorySample?.memoryBytes ?? null;
+      const memorySource: MemorySampleSource =
+        session.lastMemorySample?.source ?? "unavailable";
+
+      if (
+        session.origin !== "daemon" ||
+        isSessionTerminal(session.status) ||
+        session.status === "starting" ||
+        session.status === "closing" ||
+        session.status === "disconnected" ||
+        !session.managedApp ||
+        session.closingPromise !== undefined ||
+        isConsoleReserved ||
+        session.lifecycleEpoch !== claimedEpoch ||
+        session.userCloseRequested ||
+        session.lastUserCloseEpoch > claimedEpoch ||
+        this.isSessionEffectivelyForeground(session, now) ||
+        !tierEligible
+      ) {
+        const event: ReclaimEventRecord = {
+          eventId: randomUUID(),
+          timestamp: new Date(this.nowMs()).toISOString(),
+          sessionId: session.sessionId,
+          appCid: session.appCid,
+          trigger: options.trigger,
+          lifecycleTier: tier,
+          memoryBytes,
+          memorySource,
+          negotiation: null,
+          outcome: "skipped_ineligible",
+          finalStatus: session.status,
+          error: null,
+        };
+        this.recordReclaimEvent(event);
+        return { outcome: "skipped_ineligible", event };
+      }
+
+      // Step 2: Bounded negotiation strictly outside any capacity lock
+      const policy = this.getPolicyConfig();
+      const closeRes = await this.requestGracefulShutdown(session.sessionId, {
+        reason: "resource_pressure",
+        negotiationTimeoutMs: policy.reclaimNegotiationTimeoutMs,
+        exitGraceMs: policy.reclaimExitGraceMs,
+      });
+
+      const neg = closeRes.negotiation;
+      const negSummary: ReclaimEventNegotiationSummary = {
+        outcome: neg.outcome,
+        decision: neg.decision,
+        appReason: neg.appReason,
+        appCode: neg.appCode,
+        timeoutPhase: neg.timeoutPhase,
+        usedLegacyFallback: neg.usedLegacyFallback,
+      };
+
+      // Step 3: Branch on negotiation outcome
+      if (neg.outcome === "exited_gracefully") {
+        const event: ReclaimEventRecord = {
+          eventId: randomUUID(),
+          timestamp: new Date(this.nowMs()).toISOString(),
+          sessionId: session.sessionId,
+          appCid: session.appCid,
+          trigger: options.trigger,
+          lifecycleTier: tier,
+          memoryBytes,
+          memorySource,
+          negotiation: negSummary,
+          outcome: "graceful",
+          finalStatus: session.status,
+          error: null,
+        };
+        this.recordReclaimEvent(event);
+        return { outcome: "graceful", event };
+      }
+
+      if (neg.outcome === "exited_abnormally") {
+        const event: ReclaimEventRecord = {
+          eventId: randomUUID(),
+          timestamp: new Date(this.nowMs()).toISOString(),
+          sessionId: session.sessionId,
+          appCid: session.appCid,
+          trigger: options.trigger,
+          lifecycleTier: tier,
+          memoryBytes,
+          memorySource,
+          negotiation: negSummary,
+          outcome: "exited_abnormally",
+          finalStatus: session.status,
+          error: session.error ?? null,
+        };
+        this.recordReclaimEvent(event);
+        return { outcome: "exited_abnormally", event };
+      }
+
+      // Step 4: Pre-kill atomic secondary guard
+      const preKillNow = this.nowMs();
+      this.pruneStaleViewportAttachments(preKillNow);
+
+      if (isSessionTerminal(session.status)) {
+        const terminalOutcome: ReclaimOutcome =
+          session.status === "finished" ? "graceful" : "exited_abnormally";
+        const event: ReclaimEventRecord = {
+          eventId: randomUUID(),
+          timestamp: new Date(preKillNow).toISOString(),
+          sessionId: session.sessionId,
+          appCid: session.appCid,
+          trigger: options.trigger,
+          lifecycleTier: tier,
+          memoryBytes,
+          memorySource,
+          negotiation: negSummary,
+          outcome: terminalOutcome,
+          finalStatus: session.status,
+          error: session.error ?? null,
+        };
+        this.recordReclaimEvent(event);
+        return { outcome: terminalOutcome, event };
+      }
+
+      if (this.isUserCloseActive(session, claimedEpoch)) {
+        const event: ReclaimEventRecord = {
+          eventId: randomUUID(),
+          timestamp: new Date(preKillNow).toISOString(),
+          sessionId: session.sessionId,
+          appCid: session.appCid,
+          trigger: options.trigger,
+          lifecycleTier: this.classifySessionTier(session, preKillNow),
+          memoryBytes,
+          memorySource,
+          negotiation: negSummary,
+          outcome: "aborted_user_close",
+          finalStatus: session.status,
+          error:
+            "Force-kill escalation aborted: concurrent user_close preempted reclamation.",
+        };
+        this.recordReclaimEvent(event);
+        return { outcome: "aborted_user_close", event };
+      }
+
+      if (this.isSessionEffectivelyForeground(session, preKillNow)) {
+        const event: ReclaimEventRecord = {
+          eventId: randomUUID(),
+          timestamp: new Date(preKillNow).toISOString(),
+          sessionId: session.sessionId,
+          appCid: session.appCid,
+          trigger: options.trigger,
+          lifecycleTier: "foreground",
+          memoryBytes,
+          memorySource,
+          negotiation: negSummary,
+          outcome: "aborted_reattached",
+          finalStatus: session.status,
+          error:
+            "Force-kill escalation aborted: session re-attached to foreground during negotiation.",
+        };
+        this.recordReclaimEvent(event);
+        return { outcome: "aborted_reattached", event };
+      }
+
+      const preKillHasRetention =
+        this.hasActiveBackgroundRetention(session, preKillNow) ||
+        this.hasRetainedParent(session, preKillNow);
+      const retentionProtectsNow =
+        preKillHasRetention &&
+        (!allowRetained || session.lifecycleEpoch !== claimedEpoch);
+      if (retentionProtectsNow) {
+        const event: ReclaimEventRecord = {
+          eventId: randomUUID(),
+          timestamp: new Date(preKillNow).toISOString(),
+          sessionId: session.sessionId,
+          appCid: session.appCid,
+          trigger: options.trigger,
+          lifecycleTier: "background_retained",
+          memoryBytes,
+          memorySource,
+          negotiation: negSummary,
+          outcome: "aborted_retained",
+          finalStatus: session.status,
+          error:
+            "Force-kill escalation aborted: active background retention lease granted or renewed during negotiation.",
+        };
+        this.recordReclaimEvent(event);
+        return { outcome: "aborted_retained", event };
+      }
+
+      if (session.lifecycleEpoch !== claimedEpoch) {
+        const event: ReclaimEventRecord = {
+          eventId: randomUUID(),
+          timestamp: new Date(preKillNow).toISOString(),
+          sessionId: session.sessionId,
+          appCid: session.appCid,
+          trigger: options.trigger,
+          lifecycleTier: this.classifySessionTier(session, preKillNow),
+          memoryBytes,
+          memorySource,
+          negotiation: negSummary,
+          outcome: "aborted_reattached",
+          finalStatus: session.status,
+          error:
+            "Force-kill escalation aborted: session lifecycleEpoch advanced during negotiation.",
+        };
+        this.recordReclaimEvent(event);
+        return { outcome: "aborted_reattached", event };
+      }
+
+      const legacyHint =
+        neg.appCode === "LEGACY_APP_NO_SHUTDOWN_HANDLER" ||
+        neg.usedLegacyFallback
+          ? " [LEGACY_APP_NO_SHUTDOWN_HANDLER: upgrade @ipab/app-protocol and register onShutdownRequest / optional setBackgroundRetention]"
+          : "";
+      const detailParts = [
+        `Force-killed under ${options.trigger} pressure after negotiation ${neg.outcome} (decision=${neg.decision}`,
+      ];
+      if (neg.appCode) detailParts.push(`, code=${neg.appCode}`);
+      if (neg.timeoutPhase) detailParts.push(`, phase=${neg.timeoutPhase}`);
+      detailParts.push(")");
+      if (neg.appReason) detailParts.push(`: ${neg.appReason}`);
+      detailParts.push(legacyHint);
+      const errorDetail = detailParts.join("");
+
+      // Atomically claim force-kill attribution before invoking kill
+      session.pendingKillReasonCode = "resource_pressure_killed";
+      session.pendingKillError = errorDetail;
+
+      // Step 5: Controlled force kill outside capacity lock
+      const killResult = await this.killSessionInternal(session, {
+        reasonCode: "resource_pressure_killed",
+        errorDetail,
+      });
+
+      if (!killResult.processExited) {
+        const event: ReclaimEventRecord = {
+          eventId: randomUUID(),
+          timestamp: new Date(this.nowMs()).toISOString(),
+          sessionId: session.sessionId,
+          appCid: session.appCid,
+          trigger: options.trigger,
+          lifecycleTier: tier,
+          memoryBytes,
+          memorySource,
+          negotiation: negSummary,
+          outcome: "uncertain",
+          finalStatus: session.status,
+          error:
+            "Force kill signal sent under resource pressure, but root PID exit could not be verified within timeout.",
+        };
+        this.recordReclaimEvent(event);
+        return { outcome: "uncertain", event };
+      }
+
+      const event: ReclaimEventRecord = {
+        eventId: randomUUID(),
+        timestamp: new Date(this.nowMs()).toISOString(),
+        sessionId: session.sessionId,
+        appCid: session.appCid,
+        trigger: options.trigger,
+        lifecycleTier: tier,
+        memoryBytes,
+        memorySource,
+        negotiation: negSummary,
+        outcome: "force_killed",
+        finalStatus: session.status,
+        error: errorDetail,
+      };
+      this.recordReclaimEvent(event);
+      return { outcome: "force_killed", event };
+    } finally {
+      if (!options.alreadyClaimed) {
+        session.reclaimInProgress = false;
+      }
+    }
+  }
+
+  private async killSessionInternal(
+    session: InternalSession,
+    options: {
+      readonly reasonCode: "user_cancelled" | "resource_pressure_killed";
+      readonly errorDetail: string;
+    },
+  ): Promise<{ readonly killed: boolean; readonly processExited: boolean }> {
+    session.pendingKillReasonCode = options.reasonCode;
+    session.pendingKillError = options.errorDetail;
+
+    const activeRequestId = session.activeShutdownRequestId;
+    if (activeRequestId) {
+      if (session.origin === "daemon") {
+        session.managedApp?.cancelShutdown?.(activeRequestId);
+      } else {
+        session.pendingCancelRequestId = activeRequestId;
+        session.pendingCloseRequest = undefined;
+      }
+    }
+    session.activeShutdownController?.abort(
+      new HostError(options.errorDetail, 137, "CANCELLED", "session"),
+    );
+
+    session.unsubChannelClose?.();
+    session.unsubChannelClose = undefined;
+    session.channelEndpoint = undefined;
+    session.attachedViewports.clear();
+    if (session.embeddedViewports.size > 0) {
+      this.embedManager.revokeAllForChild(session.sessionId, "killed");
+    }
+    this.revokeViewGrants(session.sessionId);
+    await this.embedManager.detachAllForParent(session.sessionId, {
+      graceMs: 0,
+      dirtyPolicy: "negotiate-close",
+    });
+
+    const client = session.downstreamClient;
+    session.downstreamClient = undefined;
+    await client?.close().catch(() => {});
+
+    let killed = false;
+    const app = session.managedApp;
+    if (app) {
+      if (app.kill) {
+        await app.kill(options.errorDetail);
+        killed = true;
+      } else if (session.pid !== null) {
+        killed = (await this.killProcessTreeFn(session.pid)).killed;
+      }
+    } else if (session.pid !== null) {
+      killed = (await this.killProcessTreeFn(session.pid)).killed;
+    }
+
+    if (session.runId && this.runHost && !app?.didCancelRun?.()) {
+      await this.runHost
+        .cancelRun(session.runId, {
+          exitCode: 137,
+          reason: options.errorDetail,
+        })
+        .catch(() => {});
+    }
+
+    const exitedCleanly =
+      session.pid === null ||
+      (await waitForProcessExit(session.pid, 300, 25, (pid) =>
+        this.isProcessAlive(pid),
+      ));
+    if (!exitedCleanly) {
+      if (
+        options.reasonCode === "resource_pressure_killed" &&
+        session.status !== "closing" &&
+        !isSessionTerminal(session.status)
+      ) {
+        session.status = "disconnected";
+        session.owned = true;
+      }
+      session.error =
+        options.reasonCode === "resource_pressure_killed"
+          ? "Force kill signal sent under resource pressure, but target process PID still appears alive."
+          : "Force kill signal sent, but target process PID still appears alive.";
+      session.updatedAt = new Date(this.nowMs()).toISOString();
+      await this.persist();
+      this.emitSessionState(session);
+      return { killed, processExited: false };
+    }
+
+    session.managedApp = undefined;
+    if (!isSessionTerminal(session.status)) {
+      this.setStatus(
+        session,
+        "interrupted",
+        options.reasonCode,
+        "daemon",
+        options.errorDetail,
+        { code: null, signal: "SIGKILL" },
+      );
+      session.saved = false;
+      session.outputCid = null;
+    }
+    await this.persist();
+    this.emitSessionState(session);
+    return { killed, processExited: true };
+  }
+
+  private async acquireCapacitySlot(
+    options: {
+      readonly resolvedAppCid?: string | null | undefined;
+      readonly signal?: AbortSignal | undefined;
+    } = {},
+  ): Promise<{
+    readonly release: () => void;
+    readonly consoleReserved: boolean;
+  }> {
+    options.signal?.throwIfAborted();
     if (this.shuttingDown) {
       throw new SessionRegistryError(
         "DAEMON_SHUTTING_DOWN",
         "Daemon is shutting down; retry after it restarts.",
       );
     }
-    if (this.activeSlotCount() >= this.maxSessions) {
-      throw new SessionRegistryError(
-        "MAX_SESSIONS_REACHED",
-        `Maximum concurrent managed sessions (${this.maxSessions}) reached. Close an existing session with session_close first.`,
-        { maxSessions: this.maxSessions, activeCount: this.activeSlotCount() },
-      );
+
+    this.ensureMemoryMonitorArmed();
+
+    const maxAttempts = Math.max(1, this.getMaxSessions());
+    let reclaimedCount = 0;
+    const attemptedSessionIds = new Set<string>();
+    const reclaimFailures: Array<{
+      readonly sessionId: string;
+      readonly outcome: ReclaimOutcome;
+    }> = [];
+
+    for (let attempt = 0; attempt <= maxAttempts; attempt++) {
+      options.signal?.throwIfAborted();
+      if (this.isShuttingDown()) {
+        throw new SessionRegistryError(
+          "DAEMON_SHUTTING_DOWN",
+          "Daemon is shutting down; retry after it restarts.",
+        );
+      }
+
+      // Phase 1: Synchronous critical section (no awaits inside)
+      const now = this.nowMs();
+      const prune = this.pruneStaleViewportAttachments(now);
+      if (prune.changed) {
+        void this.persist();
+      }
+
+      // Grant the 1 dedicated Console management slot before consuming normal quota,
+      // if this is the configured Console app and no configured Console is currently running.
+      if (
+        this.isConfiguredConsoleApp(options.resolvedAppCid) &&
+        !this.pendingConsoleReservedStart &&
+        !this.hasActiveConfiguredConsoleSession()
+      ) {
+        this.pendingConsoleReservedStart = true;
+        let released = false;
+        return {
+          consoleReserved: true,
+          release: () => {
+            if (!released) {
+              released = true;
+              this.pendingConsoleReservedStart = false;
+            }
+          },
+        };
+      }
+
+      const maxSessions = this.getMaxSessions();
+      if (this.normalActiveSlotCount() < maxSessions) {
+        this.pendingNormalSessionStarts += 1;
+        let released = false;
+        return {
+          consoleReserved: false,
+          release: () => {
+            if (!released) {
+              released = true;
+              this.pendingNormalSessionStarts = Math.max(
+                0,
+                this.pendingNormalSessionStarts - 1,
+              );
+            }
+          },
+        };
+      }
+
+      if (attempt >= maxAttempts) {
+        break;
+      }
+
+      const preCandidates = rankReclaimCandidates(
+        this.collectReclaimCandidateInputs(now),
+        { trigger: "quota" },
+      ).filter((c) => !attemptedSessionIds.has(c.sessionId));
+      if (preCandidates.length === 0) {
+        break;
+      }
+
+      // Refresh memory snapshot outside synchronous critical section
+      await this.refreshSessionMemorySamples({ signal: options.signal });
+      options.signal?.throwIfAborted();
+      if (this.isShuttingDown()) {
+        throw new SessionRegistryError(
+          "DAEMON_SHUTTING_DOWN",
+          "Daemon is shutting down; retry after it restarts.",
+        );
+      }
+
+      // Re-enter Phase 1 synchronous section after memory sampling
+      const nowAfterSample = this.nowMs();
+      const pruneAfter = this.pruneStaleViewportAttachments(nowAfterSample);
+      if (pruneAfter.changed) {
+        void this.persist();
+      }
+
+      if (
+        this.isConfiguredConsoleApp(options.resolvedAppCid) &&
+        !this.pendingConsoleReservedStart &&
+        !this.hasActiveConfiguredConsoleSession()
+      ) {
+        this.pendingConsoleReservedStart = true;
+        let released = false;
+        return {
+          consoleReserved: true,
+          release: () => {
+            if (!released) {
+              released = true;
+              this.pendingConsoleReservedStart = false;
+            }
+          },
+        };
+      }
+
+      if (this.normalActiveSlotCount() < this.getMaxSessions()) {
+        this.pendingNormalSessionStarts += 1;
+        let released = false;
+        return {
+          consoleReserved: false,
+          release: () => {
+            if (!released) {
+              released = true;
+              this.pendingNormalSessionStarts = Math.max(
+                0,
+                this.pendingNormalSessionStarts - 1,
+              );
+            }
+          },
+        };
+      }
+
+      const ranked = rankReclaimCandidates(
+        this.collectReclaimCandidateInputs(nowAfterSample),
+        { trigger: "quota" },
+      ).filter((c) => !attemptedSessionIds.has(c.sessionId));
+      const top = ranked[0];
+      if (!top) {
+        break;
+      }
+      const victim = this.sessions.get(top.sessionId);
+      if (!victim || victim.reclaimInProgress) {
+        attemptedSessionIds.add(top.sessionId);
+        continue;
+      }
+
+      victim.reclaimInProgress = true;
+      attemptedSessionIds.add(victim.sessionId);
+      const claimedEpoch = victim.lifecycleEpoch;
+
+      // Phase 2: Async reclamation strictly outside capacity lock
+      let outcome: ReclaimOutcome;
+      try {
+        const res = await this.reclaimSession(victim.sessionId, {
+          trigger: "quota",
+          claimedEpoch,
+          alreadyClaimed: true,
+        });
+        outcome = res.outcome;
+      } finally {
+        // Phase 3: Synchronously release victim claim
+        victim.reclaimInProgress = false;
+      }
+
+      if (
+        outcome === "graceful" ||
+        outcome === "force_killed" ||
+        outcome === "exited_abnormally"
+      ) {
+        reclaimedCount += 1;
+      } else {
+        reclaimFailures.push({ sessionId: victim.sessionId, outcome });
+      }
     }
+
+    const finalNow = this.nowMs();
+    const maxSessions = this.getMaxSessions();
+    const activeCount = this.normalActiveSlotCount();
+    const blockedSummary = this.computeBlockedCapacitySummary(finalNow);
+    throw new SessionRegistryError(
+      "MAX_SESSIONS_REACHED",
+      `Maximum concurrent managed sessions (${String(maxSessions)}) reached (${String(activeCount)} active, no reclaimable background sessions available). Inspect with session_list, close a session with session_close, or release background retention with session_retention_set.`,
+      {
+        maxSessions,
+        activeCount,
+        reclaimAttempted: true,
+        reclaimedCount,
+        reclaimFailures,
+        blockedSummary,
+      },
+    );
   }
 
-  private reserveCapacitySlot(): () => void {
-    this.enforceCapacity();
-    this.pendingSessionStarts++;
-    let released = false;
-    return () => {
-      if (!released) {
-        released = true;
-        this.pendingSessionStarts--;
+  private evaluatePressureFromBatch(
+    batch: MemorySnapshotBatch,
+    policy: SessionPolicyConfig,
+  ): SessionPressureMemorySummary {
+    let managedSessionsMemoryBytes = 0;
+    let knownMemorySessions = 0;
+    let unknownMemorySessions = 0;
+
+    for (const s of this.sessions.values()) {
+      if (s.origin !== "daemon" || isSessionTerminal(s.status)) continue;
+      const sample =
+        s.pid !== null
+          ? (batch.sessions.get(s.pid) ?? s.lastMemorySample)
+          : null;
+      if (sample && sample.memoryBytes !== null) {
+        managedSessionsMemoryBytes += sample.memoryBytes;
+        knownMemorySessions += 1;
+      } else {
+        unknownMemorySessions += 1;
       }
+    }
+
+    const nextBudgetState = evaluateBudgetHysteresis(
+      this.budgetPressureState,
+      managedSessionsMemoryBytes,
+      policy.memoryLimitMb,
+    );
+    const nextHostState = evaluateHostHysteresis(
+      this.hostPressureState,
+      batch.host.usedPercent,
+      policy.memoryPressureHighPercent,
+      policy.memoryPressureLowPercent,
+    );
+    const nextCombined = maxPressureState(nextBudgetState, nextHostState);
+
+    if (nextCombined !== this.combinedPressureState) {
+      this.onDiagnostic(
+        `[session] Memory pressure state transition: ${this.combinedPressureState} -> ${nextCombined} (budget=${nextBudgetState}, host=${nextHostState}, managedBytes=${String(managedSessionsMemoryBytes)}, hostUsedPercent=${String(batch.host.usedPercent)})`,
+      );
+    }
+
+    this.budgetPressureState = nextBudgetState;
+    this.hostPressureState = nextHostState;
+    this.combinedPressureState = nextCombined;
+
+    return {
+      state: nextCombined,
+      budgetState: nextBudgetState,
+      hostState: nextHostState,
+      sampledAt: batch.sampledAt,
+      daemonRssBytes: batch.daemonRssBytes,
+      managedSessionsMemoryBytes,
+      knownMemorySessions,
+      unknownMemorySessions,
+      hostMemoryTotalBytes: batch.host.totalBytes,
+      hostMemoryAvailableBytes: batch.host.availableBytes,
+      hostMemoryUsedPercent: batch.host.usedPercent,
+      hostMemorySource: batch.host.source,
+      memoryLimitMb: policy.memoryLimitMb,
+      memoryPressureHighPercent: policy.memoryPressureHighPercent,
+      memoryPressureLowPercent: policy.memoryPressureLowPercent,
     };
   }
 
-  hasActiveWork(): boolean {
-    if (this.pendingSessionStarts > 0) return true;
-    for (const s of this.sessions.values()) {
+  private buildPressureSnapshotFromSummary(
+    memoryPressure: SessionPressureMemorySummary,
+    now: number,
+    policy: SessionPolicyConfig,
+  ): SessionPressureSnapshot {
+    const candidates = this.collectReclaimCandidateInputs(now);
+    const quotaCandidates = rankReclaimCandidates(candidates, {
+      trigger: "quota",
+    });
+    const memoryTrigger: ReclaimTrigger =
+      memoryPressure.state === "critical"
+        ? "memory_critical"
+        : "memory_pressure";
+    const memoryCandidates = rankReclaimCandidates(candidates, {
+      trigger: memoryTrigger,
+      reclaimRetainedOnCritical: policy.reclaimRetainedOnCritical,
+    });
+    const consoleReservedActive =
+      this.findConsoleReservedSessionId() !== null ||
+      this.pendingConsoleReservedStart;
+
+    return {
+      sampledAt: memoryPressure.sampledAt,
+      maxSessions: policy.maxManaged,
+      activeSlots: this.activeSlotCount(),
+      normalActiveSlots: this.normalActiveSlotCount(),
+      consoleReservedActive,
+      tierCounts: this.computeTierCounts(now),
+      blockedSummary: this.computeBlockedCapacitySummary(now),
+      memoryPressure,
+      quotaCandidates,
+      memoryCandidates,
+      recentReclaims: this.getRecentReclaims(),
+    };
+  }
+
+  async getPressureSnapshot(options?: {
+    readonly refreshMemory?: boolean;
+    readonly sampleMemory?: boolean;
+    readonly signal?: AbortSignal;
+  }): Promise<SessionPressureSnapshot> {
+    this.ensureMemoryMonitorArmed();
+    const now = this.nowMs();
+    const prune = this.pruneStaleViewportAttachments(now);
+    if (prune.changed) {
+      void this.persist();
+    }
+    const policy = this.getPolicyConfig();
+    const batch =
+      options?.sampleMemory === false
+        ? (this.lastMemoryBatch ?? {
+            sampledAt: new Date(now).toISOString(),
+            daemonRssBytes: process.memoryUsage().rss,
+            host: {
+              totalBytes: null,
+              availableBytes: null,
+              usedPercent: null,
+              sampledAt: new Date(now).toISOString(),
+              source: "unavailable" as const,
+            },
+            sessions: new Map(),
+          })
+        : await this.refreshSessionMemorySamples({
+            bypassCache: options?.refreshMemory === true,
+            signal: options?.signal,
+          });
+    const memoryPressure = this.evaluatePressureFromBatch(batch, policy);
+    return this.buildPressureSnapshotFromSummary(
+      memoryPressure,
+      this.nowMs(),
+      policy,
+    );
+  }
+
+  async evaluateMemoryPressure(options?: {
+    readonly bypassCache?: boolean;
+    readonly signal?: AbortSignal;
+  }): Promise<{
+    readonly skipped: boolean;
+    readonly state: MemoryPressureState;
+    readonly reclaimed: readonly ReclaimEventRecord[];
+    readonly snapshot: SessionPressureSnapshot;
+  }> {
+    if (this.memoryPressureCycleRunning || this.disposed || this.shuttingDown) {
+      const now = this.nowMs();
+      const policy = this.getPolicyConfig();
+      const fallbackBatch: MemorySnapshotBatch = this.lastMemoryBatch ?? {
+        sampledAt: new Date(now).toISOString(),
+        daemonRssBytes: process.memoryUsage().rss,
+        host: {
+          totalBytes: null,
+          availableBytes: null,
+          usedPercent: null,
+          sampledAt: new Date(now).toISOString(),
+          source: "unavailable",
+        },
+        sessions: new Map(),
+      };
+      const memoryPressure = this.evaluatePressureFromBatch(
+        fallbackBatch,
+        policy,
+      );
+      return {
+        skipped: true,
+        state: this.combinedPressureState,
+        reclaimed: [],
+        snapshot: this.buildPressureSnapshotFromSummary(
+          memoryPressure,
+          now,
+          policy,
+        ),
+      };
+    }
+
+    this.memoryPressureCycleRunning = true;
+    try {
+      const initialSnapshot = await this.getPressureSnapshot({
+        refreshMemory: options?.bypassCache ?? true,
+        ...(options?.signal ? { signal: options.signal } : {}),
+      });
+
+      let currentState = initialSnapshot.memoryPressure.state;
+      if (currentState === "normal") {
+        return {
+          skipped: false,
+          state: "normal",
+          reclaimed: [],
+          snapshot: initialSnapshot,
+        };
+      }
+
+      const now = this.nowMs();
       if (
-        s.status === "starting" ||
-        s.status === "active" ||
-        s.status === "detached" ||
-        s.status === "closing" ||
-        (s.status === "disconnected" && s.owned)
+        this.lastMemoryReclaimAtMs !== null &&
+        now - this.lastMemoryReclaimAtMs < DEFAULT_RECLAIM_COOLDOWN_MS
       ) {
+        return {
+          skipped: true,
+          state: currentState,
+          reclaimed: [],
+          snapshot: initialSnapshot,
+        };
+      }
+
+      const reclaimed: ReclaimEventRecord[] = [];
+      let normalReclaimed = 0;
+      let retainedReclaimed = 0;
+      let attemptedAny = false;
+      const attemptedSessionIds = new Set<string>();
+
+      for (;;) {
+        if (
+          this.isDisposed() ||
+          this.isShuttingDown() ||
+          options?.signal?.aborted
+        ) {
+          break;
+        }
+
+        if (attemptedAny) {
+          const updatedBatch = await this.refreshSessionMemorySamples({
+            bypassCache: true,
+            ...(options?.signal ? { signal: options.signal } : {}),
+          });
+          const updatedPressure = this.evaluatePressureFromBatch(
+            updatedBatch,
+            this.getPolicyConfig(),
+          );
+          currentState = updatedPressure.state;
+          if (currentState === "normal") {
+            break;
+          }
+        }
+
+        const latestPolicy = this.getPolicyConfig();
+        const cycleNow = this.nowMs();
+        const prune = this.pruneStaleViewportAttachments(cycleNow);
+        if (prune.changed) {
+          void this.persist();
+        }
+
+        const candidates = this.collectReclaimCandidateInputs(cycleNow);
+        const normalRanked = rankReclaimCandidates(candidates, {
+          trigger: "memory_pressure",
+        }).filter((c) => !attemptedSessionIds.has(c.sessionId));
+
+        let selected: ReclaimCandidateExplanation | undefined;
+        let selectedTier: "background_reclaimable" | "background_retained" =
+          "background_reclaimable";
+
+        if (
+          normalReclaimed < MAX_RECLAIM_PER_CYCLE &&
+          normalRanked.length > 0
+        ) {
+          selected = normalRanked[0];
+          selectedTier = "background_reclaimable";
+        } else if (
+          currentState === "critical" &&
+          latestPolicy.reclaimRetainedOnCritical &&
+          retainedReclaimed < MAX_RETAINED_RECLAIM_ON_CRITICAL
+        ) {
+          const allNormalRemaining = rankReclaimCandidates(candidates, {
+            trigger: "memory_pressure",
+          });
+          if (allNormalRemaining.length === 0) {
+            const criticalRanked = rankReclaimCandidates(candidates, {
+              trigger: "memory_critical",
+              reclaimRetainedOnCritical: true,
+            }).filter(
+              (c) =>
+                c.lifecycleTier === "background_retained" &&
+                !attemptedSessionIds.has(c.sessionId),
+            );
+            selected = criticalRanked[0];
+            selectedTier = "background_retained";
+          }
+        }
+
+        if (!selected) {
+          break;
+        }
+
+        const victim = this.sessions.get(selected.sessionId);
+        if (!victim || victim.reclaimInProgress) {
+          attemptedSessionIds.add(selected.sessionId);
+          continue;
+        }
+
+        victim.reclaimInProgress = true;
+        const claimedEpoch = victim.lifecycleEpoch;
+        attemptedAny = true;
+        attemptedSessionIds.add(victim.sessionId);
+
+        let res: {
+          readonly outcome: ReclaimOutcome;
+          readonly event: ReclaimEventRecord;
+        };
+        try {
+          res = await this.reclaimSession(victim.sessionId, {
+            trigger:
+              currentState === "critical"
+                ? "memory_critical"
+                : "memory_pressure",
+            claimedEpoch,
+            reclaimRetainedOnCritical: latestPolicy.reclaimRetainedOnCritical,
+            alreadyClaimed: true,
+          });
+        } finally {
+          victim.reclaimInProgress = false;
+        }
+
+        reclaimed.push(res.event);
+        if (
+          res.outcome === "graceful" ||
+          res.outcome === "force_killed" ||
+          res.outcome === "exited_abnormally"
+        ) {
+          if (selectedTier === "background_retained") {
+            retainedReclaimed += 1;
+          } else {
+            normalReclaimed += 1;
+          }
+        }
+      }
+
+      if (attemptedAny) {
+        this.lastMemoryReclaimAtMs = this.nowMs();
+      }
+
+      const finalSnapshot = await this.getPressureSnapshot({
+        refreshMemory: false,
+        ...(options?.signal ? { signal: options.signal } : {}),
+      });
+      return {
+        skipped: false,
+        state: finalSnapshot.memoryPressure.state,
+        reclaimed,
+        snapshot: finalSnapshot,
+      };
+    } finally {
+      this.memoryPressureCycleRunning = false;
+    }
+  }
+
+  runMemoryPressureCycle(options?: {
+    readonly bypassCache?: boolean;
+    readonly signal?: AbortSignal;
+  }): Promise<{
+    readonly skipped: boolean;
+    readonly state: MemoryPressureState;
+    readonly reclaimed: readonly ReclaimEventRecord[];
+    readonly snapshot: SessionPressureSnapshot;
+  }> {
+    return this.evaluateMemoryPressure(options);
+  }
+
+  hasActiveWork(): boolean {
+    if (
+      this.pendingNormalSessionStarts > 0 ||
+      this.pendingConsoleReservedStart
+    ) {
+      return true;
+    }
+    for (const s of this.sessions.values()) {
+      if (this.isSessionConsumingSlot(s)) {
         return true;
       }
     }
@@ -3137,6 +5296,12 @@ export class SessionRegistry implements EmbedRegistryHost {
   }
 
   private toSummary(s: InternalSession): SessionSummary {
+    const now = this.nowMs();
+    const lifecycleTier = this.classifySessionTier(s, now);
+    const activeRetention = this.hasActiveBackgroundRetention(s, now)
+      ? s.backgroundRetention
+      : null;
+    const sample = s.lastMemorySample;
     return {
       sessionId: s.sessionId,
       mode: s.mode,
@@ -3155,6 +5320,15 @@ export class SessionRegistry implements EmbedRegistryHost {
       checkpointsCount: s.checkpoints.length,
       openedAt: s.openedAt,
       updatedAt: s.updatedAt,
+      lifecycleTier,
+      reclaimable: lifecycleTier === "background_reclaimable",
+      backgroundRetention: activeRetention,
+      memoryBytes: sample ? sample.memoryBytes : null,
+      memorySampledAt: sample ? sample.sampledAt : null,
+      memorySource: sample ? sample.source : null,
+      lastActivityAt: new Date(s.lastActivityAt).toISOString(),
+      detachedAt:
+        s.detachedAt !== null ? new Date(s.detachedAt).toISOString() : null,
       ...(s.reason ? { reason: s.reason } : {}),
       ...(s.endedAt !== undefined ? { endedAt: s.endedAt } : {}),
       ...(s.saved !== undefined ? { saved: s.saved } : {}),
@@ -3168,7 +5342,7 @@ export class SessionRegistry implements EmbedRegistryHost {
       ...this.toSummary(s),
       mcpUrl: s.mcpUrl,
       checkpoints: [...s.checkpoints],
-      attachedViewports: [...s.attachedViewports],
+      attachedViewports: [...s.attachedViewports.keys()],
       ...(s.published !== undefined ? { published: s.published } : {}),
     };
   }
@@ -4258,17 +6432,50 @@ export class SessionRegistry implements EmbedRegistryHost {
     return connectTask;
   }
 
+  private isShuttingDown(): boolean {
+    return this.shuttingDown;
+  }
+
+  private isUserCloseActive(
+    session: InternalSession,
+    claimedEpoch: number,
+  ): boolean {
+    return (
+      session.userCloseRequested || session.lastUserCloseEpoch > claimedEpoch
+    );
+  }
+
+  private createSessionRetentionHandler(
+    sessionId: string,
+  ): ContextRetentionHandler {
+    return {
+      set: (params) => {
+        const res = this.setSessionRetention(sessionId, {
+          reason: params.reason,
+          ...(params.ttlMs !== undefined ? { ttlMs: params.ttlMs } : {}),
+          owner: "app",
+        });
+        return res.retention;
+      },
+      release: () => {
+        this.releaseSessionRetention(sessionId, { owner: "app" });
+      },
+    };
+  }
+
   private startManagedAppFor(
     prepared: PreparedRun,
     sessionId: string,
     openBrowser?: boolean,
   ): ManagedDaemonApp {
+    const retentionHandler = this.createSessionRetentionHandler(sessionId);
     if (this.startManagedAppFn) {
       return this.startManagedAppFn(prepared, {
         sessionId,
         ...(openBrowser !== undefined ? { openBrowser } : {}),
         graceMs: this.graceMs,
         onDiagnostic: this.onDiagnostic,
+        retentionHandler,
       });
     }
     if (!this.runHost) {
@@ -4292,6 +6499,7 @@ export class SessionRegistry implements EmbedRegistryHost {
       graceMs: this.graceMs,
       onDiagnostic: this.onDiagnostic,
       extraChannels,
+      retentionHandler,
     });
   }
 
@@ -4346,7 +6554,10 @@ export class SessionRegistry implements EmbedRegistryHost {
     const ipfs = /^ipfs:\/\//i.test(app)
       ? canonicalizeCid(app.slice("ipfs://".length))
       : null;
-    let resolved = direct ?? ipfs;
+    const ipab = /^ipab:\/\//i.test(app)
+      ? canonicalizeCid(app.slice("ipab://".length))
+      : null;
+    let resolved = direct ?? ipfs ?? ipab;
     if (!resolved && this.runHost?.resolveExecAppReference) {
       resolved = canonicalizeCid(
         await this.runHost.resolveExecAppReference({
@@ -4355,6 +6566,9 @@ export class SessionRegistry implements EmbedRegistryHost {
           ...(params.refresh !== undefined ? { refresh: params.refresh } : {}),
         }),
       );
+    }
+    if (!resolved && app === BUILTIN_CONSOLE_URI) {
+      resolved = this.normalizeAppCidCandidate(app);
     }
     if (!resolved) return null;
     return {
@@ -4425,13 +6639,16 @@ export class SessionRegistry implements EmbedRegistryHost {
   }> {
     let changed = false;
     this.promoteEphemeralSession(session.sessionId);
+    const now = this.nowMs();
     if (options.viewportId) {
-      session.attachedViewports.add(options.viewportId);
+      session.attachedViewports.set(options.viewportId, now);
+      session.hasEverAttachedClient = true;
+      session.lifecycleEpoch += 1;
     }
     if (this.activateSession(session)) {
       changed = true;
     }
-    session.updatedAt = new Date().toISOString();
+    session.updatedAt = new Date(now).toISOString();
     if (changed) {
       await this.persist();
       this.emitSessionState(session);
@@ -4462,30 +6679,47 @@ export class SessionRegistry implements EmbedRegistryHost {
       readonly signal?: AbortSignal;
       readonly execArgv?: readonly string[];
     },
-    releaseReservedSlot?: () => void,
+    reservedSlot?: {
+      readonly release: () => void;
+      readonly consoleReserved: boolean;
+    },
   ): Promise<{
     readonly session: SessionSummary;
     readonly tools: AppToolInlineSummary[];
     readonly views: readonly AppViewSpec[];
   }> {
-    if (!releaseReservedSlot) {
-      this.enforceCapacity();
+    let localSlot:
+      | { readonly release: () => void; readonly consoleReserved: boolean }
+      | undefined;
+    if (!reservedSlot) {
+      localSlot = await this.acquireCapacitySlot({
+        resolvedAppCid: prepared.appCid,
+        signal: meta.signal,
+      });
     }
+    const effectiveSlot = reservedSlot ?? localSlot;
     const sessionId = prepared.runId.trim();
     if (!sessionId) {
+      localSlot?.release();
       throw new SessionRegistryError(
         "VALIDATION_ERROR",
         "Prepared run is missing a canonical runId.",
       );
     }
     if (this.sessions.has(sessionId)) {
+      localSlot?.release();
       throw new SessionRegistryError(
         "SESSION_ID_CONFLICT",
         `Session "${sessionId}" already exists in registry.`,
         { sessionId },
       );
     }
-    const now = new Date().toISOString();
+    const nowMs = this.nowMs();
+    const now = new Date(nowMs).toISOString();
+    const initialViewports = new Map<string, number>();
+    if (meta.viewportId) {
+      initialViewports.set(meta.viewportId, nowMs);
+    }
 
     const session: InternalSession = {
       sessionId,
@@ -4519,13 +6753,25 @@ export class SessionRegistry implements EmbedRegistryHost {
       declaredResources: new Set<string>(),
       supportsOpenSave: mode === "open",
       toolsLoaded: false,
-      attachedViewports: new Set(meta.viewportId ? [meta.viewportId] : []),
+      attachedViewports: initialViewports,
       attachedBrowserClients: new Set<string>(),
       embeddedViewports: new Map<string, EmbedAttachment>(),
       childEmbedIds: new Set<string>(),
       ephemeralLifecycle: meta.ephemeralLifecycle ?? { kind: "managed" },
-      lastActivityAt: Date.now(),
+      openedAtMs: nowMs,
+      hasEverAttachedClient: Boolean(meta.viewportId),
+      lastActivityAt: nowMs,
       detachedAt: null,
+      backgroundRetention: null,
+      lifecycleEpoch: 0,
+      userCloseRequested: false,
+      lastUserCloseEpoch: -1,
+      userCloseInFlightCount: 0,
+      reclaimInProgress: false,
+      usedConsoleReservedSlot: effectiveSlot?.consoleReserved === true,
+      lastMemorySample: null,
+      pendingKillReasonCode: null,
+      pendingKillError: null,
       confirmedCid: prepared.targetCid ?? null,
       dirty: false,
       pendingDraft: null,
@@ -4547,7 +6793,7 @@ export class SessionRegistry implements EmbedRegistryHost {
     });
     session.startupPromise = startupPromise;
 
-    releaseReservedSlot?.();
+    effectiveSlot?.release();
     this.sessions.set(sessionId, session);
     await this.persist();
 
@@ -4675,11 +6921,15 @@ export class SessionRegistry implements EmbedRegistryHost {
       await this.ensureAppAssetsBundleResolved(session);
       if (session.settledExit && !isSessionTerminal(session.status)) {
         this.applyManagedAppExit(session, session.settledExit);
-      } else if (session.status === "starting" && !session.killedByUser) {
+      } else if (
+        session.status === "starting" &&
+        session.pendingKillReasonCode === null
+      ) {
+        const activeNow = this.nowMs();
         session.status = "active";
-        session.lastActivityAt = Date.now();
-        session.updatedAt = new Date().toISOString();
-        if (!this.hasAttachedClients(session)) {
+        session.lastActivityAt = activeNow;
+        session.updatedAt = new Date(activeNow).toISOString();
+        if (!this.isSessionEffectivelyForeground(session, activeNow)) {
           this.scheduleIdleTimer(session);
         }
         await this.persist();
@@ -4698,7 +6948,7 @@ export class SessionRegistry implements EmbedRegistryHost {
     } catch (cause) {
       const takenOverByCloseOrKill =
         session.closingPromise !== undefined ||
-        session.killedByUser === true ||
+        session.pendingKillReasonCode !== null ||
         session.status !== "starting";
       if (!takenOverByCloseOrKill) {
         session.unsubChannelClose?.();
@@ -4805,10 +7055,15 @@ export class SessionRegistry implements EmbedRegistryHost {
       readonly views: readonly AppViewSpec[];
       readonly reused: boolean;
     }> => {
-      const releaseSlot = this.reserveCapacitySlot();
+      let slot:
+        | { readonly release: () => void; readonly consoleReserved: boolean }
+        | undefined;
       let prepared: PreparedRun | undefined;
       let handedOff = false;
       try {
+        slot = await this.acquireCapacitySlot({
+          resolvedAppCid: preResolved?.appCid ?? resolvedApp,
+        });
         prepared = await this.runHost!.prepareRun({
           origin: "open",
           target: preResolved?.normalizedTarget ?? resolvedTarget,
@@ -4838,7 +7093,7 @@ export class SessionRegistry implements EmbedRegistryHost {
               : {}),
             ...(viewportId !== undefined ? { viewportId } : {}),
           },
-          releaseSlot,
+          slot,
         );
         return { ...launched, reused: false };
       } catch (cause) {
@@ -4850,7 +7105,7 @@ export class SessionRegistry implements EmbedRegistryHost {
         }
         throw cause;
       } finally {
-        releaseSlot();
+        slot?.release();
       }
     })();
 
@@ -4921,7 +7176,9 @@ export class SessionRegistry implements EmbedRegistryHost {
       }
     }
     const launch = async () => {
-      const releaseSlot = this.reserveCapacitySlot();
+      let slot:
+        | { readonly release: () => void; readonly consoleReserved: boolean }
+        | undefined;
       let prepared: PreparedRun | undefined;
       let handedOff = false;
       try {
@@ -4940,13 +7197,18 @@ export class SessionRegistry implements EmbedRegistryHost {
           }
           resolvedApp = parsed.uri;
         } else if (
-          /^ipfs:\/\//i.test(normalizedApp) &&
-          canonicalizeCid(normalizedApp.slice("ipfs://".length))
+          /^(?:ipfs|ipab):\/\//i.test(normalizedApp) &&
+          canonicalizeCid(normalizedApp.replace(/^(?:ipfs|ipab):\/\//i, ""))
         ) {
-          resolvedApp = canonicalizeCid(normalizedApp.slice("ipfs://".length))!;
+          resolvedApp = canonicalizeCid(
+            normalizedApp.replace(/^(?:ipfs|ipab):\/\//i, ""),
+          )!;
         } else {
           resolvedApp = await this.resolveTarget(params.app);
         }
+        slot = await this.acquireCapacitySlot({
+          resolvedAppCid: resolvedApp,
+        });
         prepared = await this.runHost!.prepareRun({
           origin: "exec",
           appCid: resolvedApp,
@@ -4974,7 +7236,7 @@ export class SessionRegistry implements EmbedRegistryHost {
               : {}),
             ...(viewportId !== undefined ? { viewportId } : {}),
           },
-          releaseSlot,
+          slot,
         );
       } catch (cause) {
         if (prepared && !handedOff) {
@@ -4985,7 +7247,7 @@ export class SessionRegistry implements EmbedRegistryHost {
         }
         throw cause;
       } finally {
-        releaseSlot();
+        slot?.release();
       }
     };
     if (!singletonApp?.singleton) return { ...(await launch()), reused: false };
@@ -5082,74 +7344,103 @@ export class SessionRegistry implements EmbedRegistryHost {
         { sessionId },
       );
     }
-    this.enforceCapacity();
-    const now = new Date().toISOString();
-
-    const session: InternalSession = {
-      sessionId,
-      uiToken: randomBytes(32).toString("hex"),
-      mode: params.mode,
-      origin: "cli",
-      status: "active",
-      owned: true,
-      embedReservation: reservation,
-      target: params.target ?? null,
-      swarm: null,
-      bundleCid: params.bundleCid ?? null,
-      appCid: params.appCid ?? null,
-      assetsBundleCids: [],
-      primaryAssetsBundleCid: null,
-      resolvedAssetBundles: new Map(),
-      inlineAssetViews: new Map(),
-      assetsBundleResolvedRoots: new Set(),
-      invalidAssetRootViewUris: new Set(),
-      assetsBundleResolvedForAppCid: null,
-      runId,
-      readOnly: params.readOnly ?? params.mode === "exec",
-      webUrl: params.webUrl ?? null,
-      mcpUrl: params.mcpUrl ?? null,
-      viewUri: null,
-      pid: params.pid ?? null,
-      revision: params.revision ?? null,
-      checkpoints: [],
-      openedAt: now,
-      updatedAt: now,
-      allTools: [],
-      views: [],
-      declaredResources: new Set<string>(),
-      supportsOpenSave: params.mode === "open",
-      toolsLoaded: false,
-      attachedViewports: new Set<string>(),
-      attachedBrowserClients: new Set<string>(),
-      embeddedViewports: new Map<string, EmbedAttachment>(),
-      childEmbedIds: new Set<string>(),
-      ephemeralLifecycle: { kind: "managed" },
-      lastActivityAt: Date.now(),
-      detachedAt: null,
-      confirmedCid: params.bundleCid ?? null,
-      dirty: false,
-      pendingDraft: null,
-      cliCapabilities: new Set<string>(params.capabilities ?? []),
-      cliAckWaiters: [],
-      cliCloseWaiters: [],
-      reuseKey: null,
-      targetBaseCid: null,
-      eventSeq: 0,
-      eventListeners: new Set(),
-      exitCode: null,
-      exitWaiters: new Set(),
-    };
-    this.sessions.set(sessionId, session);
-    if (session.mcpUrl) {
-      await this.ensureDownstreamConnected(session).catch((cause: unknown) => {
-        this.onDiagnostic(
-          `[session][${sessionId}] Deferred downstream MCP discovery: ${formatError(cause)}`,
+    const slot = await this.acquireCapacitySlot({
+      resolvedAppCid: params.appCid ?? undefined,
+    });
+    try {
+      if (this.sessions.has(sessionId)) {
+        throw new SessionRegistryError(
+          "SESSION_ID_CONFLICT",
+          `Session "${sessionId}" already exists in registry.`,
+          { sessionId },
         );
-      });
+      }
+      const nowMs = this.nowMs();
+      const now = new Date(nowMs).toISOString();
+
+      const session: InternalSession = {
+        sessionId,
+        uiToken: randomBytes(32).toString("hex"),
+        mode: params.mode,
+        origin: "cli",
+        status: "active",
+        owned: true,
+        embedReservation: reservation,
+        target: params.target ?? null,
+        swarm: null,
+        bundleCid: params.bundleCid ?? null,
+        appCid: params.appCid ?? null,
+        assetsBundleCids: [],
+        primaryAssetsBundleCid: null,
+        resolvedAssetBundles: new Map(),
+        inlineAssetViews: new Map(),
+        assetsBundleResolvedRoots: new Set(),
+        invalidAssetRootViewUris: new Set(),
+        assetsBundleResolvedForAppCid: null,
+        runId,
+        readOnly: params.readOnly ?? params.mode === "exec",
+        webUrl: params.webUrl ?? null,
+        mcpUrl: params.mcpUrl ?? null,
+        viewUri: null,
+        pid: params.pid ?? null,
+        revision: params.revision ?? null,
+        checkpoints: [],
+        openedAt: now,
+        updatedAt: now,
+        allTools: [],
+        views: [],
+        declaredResources: new Set<string>(),
+        supportsOpenSave: params.mode === "open",
+        toolsLoaded: false,
+        attachedViewports: new Map<string, number>(),
+        attachedBrowserClients: new Set<string>(),
+        embeddedViewports: new Map<string, EmbedAttachment>(),
+        childEmbedIds: new Set<string>(),
+        ephemeralLifecycle: { kind: "managed" },
+        openedAtMs: nowMs,
+        hasEverAttachedClient: false,
+        lastActivityAt: nowMs,
+        detachedAt: null,
+        backgroundRetention: null,
+        lifecycleEpoch: 0,
+        userCloseRequested: false,
+        lastUserCloseEpoch: -1,
+        userCloseInFlightCount: 0,
+        reclaimInProgress: false,
+        usedConsoleReservedSlot: slot.consoleReserved,
+        lastMemorySample: null,
+        pendingKillReasonCode: null,
+        pendingKillError: null,
+        confirmedCid: params.bundleCid ?? null,
+        dirty: false,
+        pendingDraft: null,
+        cliCapabilities: new Set<string>(params.capabilities ?? []),
+        cliAckWaiters: [],
+        cliCloseWaiters: [],
+        reuseKey: null,
+        targetBaseCid: null,
+        eventSeq: 0,
+        eventListeners: new Set(),
+        exitCode: null,
+        exitWaiters: new Set(),
+      };
+      this.sessions.set(sessionId, session);
+      slot.release();
+      if (session.mcpUrl) {
+        await this.ensureDownstreamConnected(session).catch(
+          (cause: unknown) => {
+            this.onDiagnostic(
+              `[session][${sessionId}] Deferred downstream MCP discovery: ${formatError(cause)}`,
+            );
+          },
+        );
+      }
+      await this.ensureAppAssetsBundleResolved(session);
+      await this.persist();
+      return this.toSummary(session);
+    } finally {
+      slot.release();
     }
-    await this.ensureAppAssetsBundleResolved(session);
-    await this.persist();
-    return this.toSummary(session);
   }
 
   async registerCliChannelSession(
@@ -5186,60 +7477,93 @@ export class SessionRegistry implements EmbedRegistryHost {
       );
     }
     const sessionId = runId;
-    const now = new Date().toISOString();
     const existing = this.sessions.get(sessionId);
     if (existing) {
-      if (
-        existing.origin === "cli" &&
-        existing.runId === runId &&
-        (existing.status === "disconnected" ||
-          (existing.status === "active" &&
-            existing.embedReservation &&
-            existing.mode === params.mode)) &&
-        (!existing.channelEndpoint || existing.channelEndpoint.closed)
-      ) {
+      const isEligibleForReconnect = (candidate: InternalSession): boolean =>
+        candidate.origin === "cli" &&
+        candidate.runId === runId &&
+        (candidate.status === "disconnected" ||
+          (candidate.status === "active" &&
+            Boolean(candidate.embedReservation) &&
+            candidate.mode === params.mode)) &&
+        (!candidate.channelEndpoint || candidate.channelEndpoint.closed);
+
+      if (isEligibleForReconnect(existing)) {
+        let reconnectSlot:
+          | { readonly release: () => void; readonly consoleReserved: boolean }
+          | undefined;
         if (!existing.owned) {
-          this.enforceCapacity();
+          reconnectSlot = await this.acquireCapacitySlot({
+            resolvedAppCid: existing.appCid ?? params.appCid ?? undefined,
+          });
         }
-        existing.unsubChannelClose?.();
-        delete existing.embedReservation;
-        existing.pid = params.pid ?? existing.pid;
-        for (const cap of params.capabilities ?? [])
-          existing.cliCapabilities.add(cap);
-        if (
-          isRecord(params.metadata) &&
-          isRecord(params.metadata.lifecycle) &&
-          params.metadata.lifecycle.kind === "open-v1"
-        )
-          existing.supportsOpenSave = true;
-        existing.channelEndpoint = params.channelEndpoint;
-        existing.downstreamClient = undefined;
-        existing.toolsLoaded = false;
-        existing.status = "active";
-        existing.owned = true;
-        delete existing.reason;
-        existing.error = null;
-        existing.exitCode = null;
-        existing.updatedAt = now;
-        existing.unsubChannelClose = params.channelEndpoint.onClose(() => {
-          if (existing.status === "active" || existing.status === "detached") {
-            void this.disconnectSession(
-              sessionId,
-              "CLI channel stream disconnected.",
-            ).catch((cause: unknown) => {
-              this.onDiagnostic(
-                `[session][${sessionId}] ${formatError(cause)}`,
+        try {
+          if (reconnectSlot) {
+            if (this.sessions.get(sessionId) !== existing) {
+              throw new SessionRegistryError(
+                "SESSION_NOT_FOUND",
+                `Session "${sessionId}" no longer exists in registry.`,
+                { sessionId },
               );
-            });
+            }
+            if (existing.owned || !isEligibleForReconnect(existing)) {
+              throw new SessionRegistryError(
+                "SESSION_ID_CONFLICT",
+                `Session "${sessionId}" is no longer eligible for unowned reconnect.`,
+                { sessionId },
+              );
+            }
           }
-        });
-        await this.ensureAppAssetsBundleResolved(existing);
-        await this.persist();
-        this.emitSessionState(existing);
-        return {
-          session: this.toSummary(existing),
-          browserHostPath: this.getSessionBrowserHostPath(sessionId),
-        };
+          const now = new Date(this.nowMs()).toISOString();
+          existing.unsubChannelClose?.();
+          delete existing.embedReservation;
+          existing.pid = params.pid ?? existing.pid;
+          for (const cap of params.capabilities ?? [])
+            existing.cliCapabilities.add(cap);
+          if (
+            isRecord(params.metadata) &&
+            isRecord(params.metadata.lifecycle) &&
+            params.metadata.lifecycle.kind === "open-v1"
+          )
+            existing.supportsOpenSave = true;
+          existing.channelEndpoint = params.channelEndpoint;
+          existing.downstreamClient = undefined;
+          existing.toolsLoaded = false;
+          existing.status = "active";
+          existing.owned = true;
+          if (reconnectSlot) {
+            existing.usedConsoleReservedSlot = reconnectSlot.consoleReserved;
+          }
+          delete existing.reason;
+          existing.error = null;
+          existing.exitCode = null;
+          existing.updatedAt = now;
+          reconnectSlot?.release();
+          existing.unsubChannelClose = params.channelEndpoint.onClose(() => {
+            if (
+              existing.status === "active" ||
+              existing.status === "detached"
+            ) {
+              void this.disconnectSession(
+                sessionId,
+                "CLI channel stream disconnected.",
+              ).catch((cause: unknown) => {
+                this.onDiagnostic(
+                  `[session][${sessionId}] ${formatError(cause)}`,
+                );
+              });
+            }
+          });
+          await this.ensureAppAssetsBundleResolved(existing);
+          await this.persist();
+          this.emitSessionState(existing);
+          return {
+            session: this.toSummary(existing),
+            browserHostPath: this.getSessionBrowserHostPath(sessionId),
+          };
+        } finally {
+          reconnectSlot?.release();
+        }
       }
       throw new SessionRegistryError(
         "SESSION_ID_CONFLICT",
@@ -5247,83 +7571,111 @@ export class SessionRegistry implements EmbedRegistryHost {
         { sessionId },
       );
     }
-    this.enforceCapacity();
-    const hasOpenV1Lifecycle =
-      isRecord(params.metadata) &&
-      isRecord(params.metadata.lifecycle) &&
-      params.metadata.lifecycle.kind === "open-v1";
-
-    const session: InternalSession = {
-      sessionId,
-      uiToken: randomBytes(32).toString("hex"),
-      mode: params.mode,
-      origin: "cli",
-      status: "active",
-      target: params.target ?? null,
-      swarm: null,
-      bundleCid: params.bundleCid ?? null,
-      appCid: params.appCid ?? null,
-      assetsBundleCids: [],
-      primaryAssetsBundleCid: null,
-      resolvedAssetBundles: new Map(),
-      inlineAssetViews: new Map(),
-      assetsBundleResolvedRoots: new Set(),
-      invalidAssetRootViewUris: new Set(),
-      assetsBundleResolvedForAppCid: null,
-      runId,
-      readOnly: params.readOnly ?? params.mode === "exec",
-      webUrl: null,
-      mcpUrl: null,
-      channelEndpoint: params.channelEndpoint,
-      viewUri: null,
-      pid: params.pid ?? null,
-      revision: null,
-      checkpoints: [],
-      openedAt: now,
-      updatedAt: now,
-      allTools: [],
-      views: [],
-      declaredResources: new Set<string>(),
-      supportsOpenSave: params.mode === "open" || hasOpenV1Lifecycle,
-      toolsLoaded: false,
-      attachedViewports: new Set<string>(),
-      attachedBrowserClients: new Set<string>(),
-      embeddedViewports: new Map<string, EmbedAttachment>(),
-      childEmbedIds: new Set<string>(),
-      ephemeralLifecycle: { kind: "managed" },
-      lastActivityAt: Date.now(),
-      detachedAt: null,
-      confirmedCid: params.bundleCid ?? null,
-      dirty: false,
-      pendingDraft: null,
-      cliCapabilities: new Set<string>(params.capabilities ?? []),
-      cliAckWaiters: [],
-      cliCloseWaiters: [],
-      reuseKey: null,
-      targetBaseCid: null,
-      eventSeq: 0,
-      eventListeners: new Set(),
-      exitCode: null,
-      exitWaiters: new Set(),
-    };
-    session.unsubChannelClose = params.channelEndpoint.onClose(() => {
-      if (session.status === "active" || session.status === "detached") {
-        void this.disconnectSession(
-          sessionId,
-          "CLI channel stream disconnected.",
-        ).catch((cause: unknown) => {
-          this.onDiagnostic(`[session][${sessionId}] ${formatError(cause)}`);
-        });
-      }
+    const slot = await this.acquireCapacitySlot({
+      resolvedAppCid: params.appCid ?? undefined,
     });
-    this.sessions.set(sessionId, session);
-    session.owned = true;
-    await this.ensureAppAssetsBundleResolved(session);
-    await this.persist();
-    return {
-      session: this.toSummary(session),
-      browserHostPath: this.getSessionBrowserHostPath(sessionId),
-    };
+    try {
+      if (this.sessions.has(sessionId)) {
+        throw new SessionRegistryError(
+          "SESSION_ID_CONFLICT",
+          `Session "${sessionId}" already exists in registry.`,
+          { sessionId },
+        );
+      }
+      const nowMs = this.nowMs();
+      const now = new Date(nowMs).toISOString();
+      const hasOpenV1Lifecycle =
+        isRecord(params.metadata) &&
+        isRecord(params.metadata.lifecycle) &&
+        params.metadata.lifecycle.kind === "open-v1";
+
+      const session: InternalSession = {
+        sessionId,
+        uiToken: randomBytes(32).toString("hex"),
+        mode: params.mode,
+        origin: "cli",
+        status: "active",
+        target: params.target ?? null,
+        swarm: null,
+        bundleCid: params.bundleCid ?? null,
+        appCid: params.appCid ?? null,
+        assetsBundleCids: [],
+        primaryAssetsBundleCid: null,
+        resolvedAssetBundles: new Map(),
+        inlineAssetViews: new Map(),
+        assetsBundleResolvedRoots: new Set(),
+        invalidAssetRootViewUris: new Set(),
+        assetsBundleResolvedForAppCid: null,
+        runId,
+        readOnly: params.readOnly ?? params.mode === "exec",
+        webUrl: null,
+        mcpUrl: null,
+        channelEndpoint: params.channelEndpoint,
+        viewUri: null,
+        pid: params.pid ?? null,
+        revision: null,
+        checkpoints: [],
+        openedAt: now,
+        updatedAt: now,
+        allTools: [],
+        views: [],
+        declaredResources: new Set<string>(),
+        supportsOpenSave: params.mode === "open" || hasOpenV1Lifecycle,
+        toolsLoaded: false,
+        attachedViewports: new Map<string, number>(),
+        attachedBrowserClients: new Set<string>(),
+        embeddedViewports: new Map<string, EmbedAttachment>(),
+        childEmbedIds: new Set<string>(),
+        ephemeralLifecycle: { kind: "managed" },
+        openedAtMs: nowMs,
+        hasEverAttachedClient: false,
+        lastActivityAt: nowMs,
+        detachedAt: null,
+        backgroundRetention: null,
+        lifecycleEpoch: 0,
+        userCloseRequested: false,
+        lastUserCloseEpoch: -1,
+        userCloseInFlightCount: 0,
+        reclaimInProgress: false,
+        usedConsoleReservedSlot: slot.consoleReserved,
+        lastMemorySample: null,
+        pendingKillReasonCode: null,
+        pendingKillError: null,
+        confirmedCid: params.bundleCid ?? null,
+        dirty: false,
+        pendingDraft: null,
+        cliCapabilities: new Set<string>(params.capabilities ?? []),
+        cliAckWaiters: [],
+        cliCloseWaiters: [],
+        reuseKey: null,
+        targetBaseCid: null,
+        eventSeq: 0,
+        eventListeners: new Set(),
+        exitCode: null,
+        exitWaiters: new Set(),
+      };
+      session.unsubChannelClose = params.channelEndpoint.onClose(() => {
+        if (session.status === "active" || session.status === "detached") {
+          void this.disconnectSession(
+            sessionId,
+            "CLI channel stream disconnected.",
+          ).catch((cause: unknown) => {
+            this.onDiagnostic(`[session][${sessionId}] ${formatError(cause)}`);
+          });
+        }
+      });
+      this.sessions.set(sessionId, session);
+      session.owned = true;
+      slot.release();
+      await this.ensureAppAssetsBundleResolved(session);
+      await this.persist();
+      return {
+        session: this.toSummary(session),
+        browserHostPath: this.getSessionBrowserHostPath(sessionId),
+      };
+    } finally {
+      slot.release();
+    }
   }
 
   async ensureSessionReady(sessionId: string): Promise<void> {
@@ -5638,25 +7990,35 @@ export class SessionRegistry implements EmbedRegistryHost {
     };
   }
 
-  attachViewport(sessionId: string, viewportId: string): void {
+  touchSessionViewport(sessionId: string, viewportId: string): void {
     const session = this.lookupSession(sessionId);
     if (!session) return;
+    const now = this.nowMs();
     this.promoteEphemeralSession(session.sessionId);
-    session.attachedViewports.add(viewportId);
+    session.attachedViewports.set(viewportId, now);
+    session.hasEverAttachedClient = true;
+    session.lifecycleEpoch += 1;
     if (this.activateSession(session)) {
-      session.updatedAt = new Date().toISOString();
+      session.updatedAt = new Date(now).toISOString();
       this.emitSessionState(session);
       void this.persist();
     }
   }
 
+  attachViewport(sessionId: string, viewportId: string): void {
+    this.touchSessionViewport(sessionId, viewportId);
+  }
+
   attachBrowserClient(sessionId: string, clientId: string): void {
     const session = this.lookupSession(sessionId);
     if (!session) return;
+    const now = this.nowMs();
     this.promoteEphemeralSession(session.sessionId);
     session.attachedBrowserClients.add(clientId);
+    session.hasEverAttachedClient = true;
+    session.lifecycleEpoch += 1;
     if (this.activateSession(session)) {
-      session.updatedAt = new Date().toISOString();
+      session.updatedAt = new Date(now).toISOString();
       this.emitSessionState(session);
       void this.persist();
     }
@@ -5677,8 +8039,11 @@ export class SessionRegistry implements EmbedRegistryHost {
   touchSessionActivity(sessionId: string): void {
     const session = this.lookupSession(sessionId);
     if (!session) return;
-    session.lastActivityAt = Date.now();
-    if (!this.hasAttachedClients(session)) {
+    const now = this.nowMs();
+    session.lastActivityAt = now;
+    if (this.isSessionEffectivelyForeground(session, now)) {
+      session.lifecycleEpoch += 1;
+    } else {
       this.scheduleIdleTimer(session);
     }
   }
@@ -5732,13 +8097,16 @@ export class SessionRegistry implements EmbedRegistryHost {
     }
 
     let changed = false;
+    const now = this.nowMs();
     if (viewportId) {
-      session.attachedViewports.add(viewportId);
+      session.attachedViewports.set(viewportId, now);
+      session.hasEverAttachedClient = true;
+      session.lifecycleEpoch += 1;
     }
     if (this.activateSession(session)) {
       changed = true;
     }
-    session.updatedAt = new Date().toISOString();
+    session.updatedAt = new Date(now).toISOString();
     if (changed) {
       await this.persist();
       this.emitSessionState(session);
@@ -5764,6 +8132,7 @@ export class SessionRegistry implements EmbedRegistryHost {
   async fetchViewHtml(
     sessionId: string,
     viewUri?: string,
+    viewportId?: string,
   ): Promise<SessionFetchViewResult> {
     const session = this.requireSession(sessionId);
     if (session.status !== "active" && session.status !== "detached") {
@@ -5772,6 +8141,11 @@ export class SessionRegistry implements EmbedRegistryHost {
         `Session "${sessionId}" is in status "${session.status}" and cannot serve UI views.`,
         { sessionId, status: session.status },
       );
+    }
+    if (viewportId) {
+      this.touchSessionViewport(sessionId, viewportId);
+    } else {
+      session.lastActivityAt = this.nowMs();
     }
     const client = await this.ensureDownstreamConnected(session);
     const resolvedUri = viewUri ?? session.viewUri ?? session.views[0]?.uri;
@@ -5910,6 +8284,7 @@ export class SessionRegistry implements EmbedRegistryHost {
   async readSessionResource(
     sessionId: string,
     uri: string,
+    viewportId?: string,
   ): Promise<ReadResourceResult> {
     const session = this.requireSession(sessionId);
     if (session.status !== "active" && session.status !== "detached") {
@@ -5918,6 +8293,11 @@ export class SessionRegistry implements EmbedRegistryHost {
         `Session "${sessionId}" is in status "${session.status}" and cannot read resources.`,
         { sessionId, status: session.status },
       );
+    }
+    if (viewportId) {
+      this.touchSessionViewport(sessionId, viewportId);
+    } else {
+      session.lastActivityAt = this.nowMs();
     }
     const client = await this.ensureDownstreamConnected(session);
     if (!session.declaredResources.has(uri)) {
@@ -5970,13 +8350,16 @@ export class SessionRegistry implements EmbedRegistryHost {
       this.promoteEphemeralSession(sessionId);
     }
     let statusChanged = false;
+    const callNow = this.nowMs();
     if (options.viewportId) {
-      session.attachedViewports.add(options.viewportId);
+      session.attachedViewports.set(options.viewportId, callNow);
+      session.hasEverAttachedClient = true;
+      session.lifecycleEpoch += 1;
     }
     if (this.activateSession(session)) {
       statusChanged = true;
     }
-    session.updatedAt = new Date().toISOString();
+    session.updatedAt = new Date(callNow).toISOString();
 
     const client = await this.ensureDownstreamConnected(session);
 
@@ -6023,11 +8406,15 @@ export class SessionRegistry implements EmbedRegistryHost {
     );
 
     this.syncObservationsFromResult(session, toolName, result);
-    session.lastActivityAt = Date.now();
-    if (!this.hasAttachedClients(session)) {
+    const doneNow = this.nowMs();
+    session.lastActivityAt = doneNow;
+    if (options.viewportId) {
+      session.attachedViewports.set(options.viewportId, doneNow);
+    }
+    if (!this.isSessionEffectivelyForeground(session, doneNow)) {
       this.scheduleIdleTimer(session);
     }
-    session.updatedAt = new Date().toISOString();
+    session.updatedAt = new Date(doneNow).toISOString();
     if (
       statusChanged ||
       session.revision !== null ||
@@ -6088,6 +8475,7 @@ export class SessionRegistry implements EmbedRegistryHost {
     if (reason === "idle_timeout") return "idle_timeout";
     if (reason === "daemon_shutdown") return "daemon_shutdown";
     if (reason === "embed_parent_cleanup") return "embed_parent_cleanup";
+    if (reason === "resource_pressure") return "resource_pressure";
     if (reason === "host_cancel") return "user_cancelled";
     return "completed";
   }
@@ -6107,15 +8495,17 @@ export class SessionRegistry implements EmbedRegistryHost {
     session.managedApp = undefined;
     session.exitCode = exit.exitCode;
 
-    if (session.killedByUser) {
-      this.setStatus(
-        session,
-        "interrupted",
-        "user_cancelled",
-        "daemon",
-        "Killed by user.",
-        { code: exit.code, signal: exit.signal ?? "SIGKILL" },
-      );
+    if (session.pendingKillReasonCode !== null) {
+      const killCode = session.pendingKillReasonCode;
+      const killError =
+        session.pendingKillError ??
+        (killCode === "resource_pressure_killed"
+          ? "Session was force-killed due to resource pressure."
+          : "Killed by user.");
+      this.setStatus(session, "interrupted", killCode, "daemon", killError, {
+        code: exit.code,
+        signal: exit.signal ?? "SIGKILL",
+      });
       session.saved = false;
       session.outputCid = null;
     } else if (isGracefulManagedExit(exit)) {
@@ -6124,7 +8514,8 @@ export class SessionRegistry implements EmbedRegistryHost {
         ? this.mapShutdownReasonToStatusCode(closeReason)
         : session.reason?.code === "idle_timeout" ||
             session.reason?.code === "daemon_shutdown" ||
-            session.reason?.code === "embed_parent_cleanup"
+            session.reason?.code === "embed_parent_cleanup" ||
+            session.reason?.code === "resource_pressure"
           ? session.reason.code
           : "completed";
       const source: SessionStatusReason["source"] =
@@ -6190,10 +8581,11 @@ export class SessionRegistry implements EmbedRegistryHost {
     }
 
     session.exitCode =
-      !session.killedByUser && isCleanCancelledManagedExit(exit)
+      session.pendingKillReasonCode === null &&
+      isCleanCancelledManagedExit(exit)
         ? 0
         : exit.exitCode;
-    session.updatedAt = new Date().toISOString();
+    session.updatedAt = new Date(this.nowMs()).toISOString();
     void this.persist();
     this.emitSessionState(session);
   }
@@ -6246,7 +8638,35 @@ export class SessionRegistry implements EmbedRegistryHost {
     options: GracefulShutdownOptions = {},
   ): Promise<SessionCloseResult> {
     const session = this.requireSession(sessionId);
+    const isUserClose = (options.reason ?? "user_close") === "user_close";
+    if (isUserClose) {
+      session.lifecycleEpoch += 1;
+      session.lastUserCloseEpoch = session.lifecycleEpoch;
+      session.userCloseInFlightCount += 1;
+      session.userCloseRequested = true;
+    }
+    const releaseUserCloseFlag = () => {
+      if (!isUserClose) return;
+      session.userCloseInFlightCount = Math.max(
+        0,
+        session.userCloseInFlightCount - 1,
+      );
+      if (session.userCloseInFlightCount === 0) {
+        session.userCloseRequested = false;
+      }
+    };
 
+    try {
+      return await this.requestGracefulShutdownCore(session, options);
+    } finally {
+      releaseUserCloseFlag();
+    }
+  }
+
+  private async requestGracefulShutdownCore(
+    session: InternalSession,
+    options: GracefulShutdownOptions = {},
+  ): Promise<SessionCloseResult> {
     if (session.status === "finished") {
       return {
         sessionId: session.sessionId,
@@ -6419,7 +8839,7 @@ export class SessionRegistry implements EmbedRegistryHost {
       if (isSessionTerminal(statusAfterStartup)) {
         const settled = session.settledExit;
         const graceful =
-          !session.killedByUser &&
+          session.pendingKillReasonCode === null &&
           statusAfterStartup === "finished" &&
           (!settled || isCleanManagedExit(settled));
         const published = graceful
@@ -6502,20 +8922,31 @@ export class SessionRegistry implements EmbedRegistryHost {
     session.activeShutdownRequestId = requestId;
 
     const restoreRunningStatus = async (): Promise<void> => {
-      if (isSessionTerminal(session.status) || session.killedByUser) return;
-      const nextStatus: SessionStatus = this.hasAttachedClients(session)
+      if (
+        isSessionTerminal(session.status) ||
+        session.pendingKillReasonCode !== null
+      ) {
+        return;
+      }
+      const nowMs = this.nowMs();
+      const nextStatus: SessionStatus = this.isSessionEffectivelyForeground(
+        session,
+        nowMs,
+      )
         ? "active"
         : "detached";
       session.status = nextStatus;
       delete session.reason;
-      session.updatedAt = new Date().toISOString();
+      session.updatedAt = new Date(nowMs).toISOString();
       if (nextStatus === "detached") {
-        const nowMs = Date.now();
         session.detachedAt = nowMs;
         if (reason === "idle_timeout") {
           session.lastActivityAt = nowMs;
           // Back off by at least full idleTimeoutMs (>= 60s) to avoid tight retry loops.
-          this.scheduleIdleTimer(session, Math.max(this.idleTimeoutMs, 60_000));
+          this.scheduleIdleTimer(
+            session,
+            Math.max(this.getIdleTimeoutMs(), 60_000),
+          );
         } else {
           this.scheduleIdleTimer(session);
         }
@@ -6566,7 +8997,8 @@ export class SessionRegistry implements EmbedRegistryHost {
     ): Promise<SessionCloseResult> => {
       session.settledExit = exit;
       this.applyManagedAppExit(session, exit, { closeReason: reason });
-      const graceful = !session.killedByUser && isCleanManagedExit(exit);
+      const graceful =
+        session.pendingKillReasonCode === null && isCleanManagedExit(exit);
       const published = graceful
         ? await this.publishSessionOutputIfRequested(
             session,
@@ -6710,7 +9142,10 @@ export class SessionRegistry implements EmbedRegistryHost {
               ]);
               if (p1Timer) clearTimeout(p1Timer);
 
-              if (p1.kind === "aborted" || session.killedByUser) {
+              if (
+                p1.kind === "aborted" ||
+                session.pendingKillReasonCode !== null
+              ) {
                 const latestExit = getSettledExit();
                 return {
                   sessionId: session.sessionId,
@@ -6720,8 +9155,14 @@ export class SessionRegistry implements EmbedRegistryHost {
                   negotiation: {
                     outcome: "exited_abnormally",
                     decision: "no_response",
-                    appReason: "Shutdown preempted by explicit Force Kill.",
-                    appCode: "KILLED_BY_USER",
+                    appReason:
+                      session.pendingKillError ??
+                      "Shutdown preempted by explicit Force Kill.",
+                    appCode:
+                      session.pendingKillReasonCode ===
+                      "resource_pressure_killed"
+                        ? "RESOURCE_PRESSURE_KILLED"
+                        : "KILLED_BY_USER",
                     timeoutPhase: null,
                     usedLegacyFallback: false,
                     exitCode: latestExit
@@ -6943,7 +9384,7 @@ export class SessionRegistry implements EmbedRegistryHost {
           ]);
           if (p2Timer) clearTimeout(p2Timer);
 
-          if (p2.kind === "aborted" || session.killedByUser) {
+          if (p2.kind === "aborted" || session.pendingKillReasonCode !== null) {
             const latestExit = getSettledExit();
             return {
               sessionId: session.sessionId,
@@ -7023,7 +9464,8 @@ export class SessionRegistry implements EmbedRegistryHost {
         }): Promise<SessionCloseResult> => {
           const outcome = session.cliUnregisterOutcome;
           const graceful =
-            !session.killedByUser && session.status === "finished";
+            session.pendingKillReasonCode === null &&
+            session.status === "finished";
           const published = graceful
             ? await this.publishSessionOutputIfRequested(
                 session,
@@ -7133,7 +9575,10 @@ export class SessionRegistry implements EmbedRegistryHost {
             cliP1Timer.unref();
           });
 
-          if (cliP1.kind === "aborted" || session.killedByUser) {
+          if (
+            cliP1.kind === "aborted" ||
+            session.pendingKillReasonCode !== null
+          ) {
             session.pendingCloseRequest = undefined;
             session.pendingCancelRequestId = requestId;
             return {
@@ -7144,8 +9589,13 @@ export class SessionRegistry implements EmbedRegistryHost {
               negotiation: {
                 outcome: "exited_abnormally",
                 decision: "no_response",
-                appReason: "Shutdown preempted by explicit Force Kill.",
-                appCode: "KILLED_BY_USER",
+                appReason:
+                  session.pendingKillError ??
+                  "Shutdown preempted by explicit Force Kill.",
+                appCode:
+                  session.pendingKillReasonCode === "resource_pressure_killed"
+                    ? "RESOURCE_PRESSURE_KILLED"
+                    : "KILLED_BY_USER",
                 timeoutPhase: null,
                 usedLegacyFallback: false,
                 exitCode: session.exitCode,
@@ -7297,7 +9747,10 @@ export class SessionRegistry implements EmbedRegistryHost {
           return buildCliTerminalResult(cliPhase2Meta);
         }
 
-        if (controller.signal.aborted || session.killedByUser) {
+        if (
+          controller.signal.aborted ||
+          session.pendingKillReasonCode !== null
+        ) {
           return {
             sessionId: session.sessionId,
             status: session.status,
@@ -7589,104 +10042,17 @@ export class SessionRegistry implements EmbedRegistryHost {
       };
     }
 
-    // Preempt any in-flight graceful shutdown negotiation immediately.
-    session.killedByUser = true;
-    const activeRequestId = session.activeShutdownRequestId;
-    if (activeRequestId) {
-      if (session.origin === "daemon") {
-        session.managedApp?.cancelShutdown?.(activeRequestId);
-      } else {
-        session.pendingCancelRequestId = activeRequestId;
-        session.pendingCloseRequest = undefined;
-      }
-    }
-    session.activeShutdownController?.abort(
-      new HostError("Killed by user.", 137, "CANCELLED", "session"),
-    );
-
-    session.unsubChannelClose?.();
-    session.unsubChannelClose = undefined;
-    session.channelEndpoint = undefined;
-    session.attachedViewports.clear();
-    if (session.embeddedViewports.size > 0) {
-      this.embedManager.revokeAllForChild(session.sessionId, "killed");
-    }
-    this.revokeViewGrants(session.sessionId);
-    await this.embedManager.detachAllForParent(session.sessionId, {
-      graceMs: 0,
-      dirtyPolicy: "negotiate-close",
+    const res = await this.killSessionInternal(session, {
+      reasonCode: "user_cancelled",
+      errorDetail: "Killed by user.",
     });
-
-    const client = session.downstreamClient;
-    session.downstreamClient = undefined;
-    await client?.close().catch(() => {});
-
-    let killed = false;
-    const app = session.managedApp;
-    if (app) {
-      if (app.kill) {
-        await app.kill("Killed by user.");
-        killed = true;
-      } else if (session.pid !== null) {
-        killed = (await this.killProcessTreeFn(session.pid)).killed;
-      }
-    } else if (session.pid !== null) {
-      killed = (await this.killProcessTreeFn(session.pid)).killed;
-    }
-
-    if (session.runId && this.runHost && !app?.didCancelRun?.()) {
-      await this.runHost
-        .cancelRun(session.runId, {
-          exitCode: 137,
-          reason: "Killed by user.",
-        })
-        .catch(() => {});
-    }
-
-    // Honest liveness check with short exit-confirmation poll so Windows kernel
-    // process teardown lag does not falsely report status="uncertain".
-    const exitedCleanly =
-      session.pid === null ||
-      (await waitForProcessExit(session.pid, 300, 25, (pid) =>
-        this.isProcessAlive(pid),
-      ));
-    const stillAlive = !exitedCleanly;
-    if (stillAlive) {
-      session.error =
-        "Force kill signal sent, but target process PID still appears alive.";
-      session.updatedAt = new Date().toISOString();
-      await this.persist();
-      this.emitSessionState(session);
-      return {
-        sessionId: session.sessionId,
-        status: "uncertain",
-        pid: session.pid,
-        killed,
-        processExited: false,
-        reason: session.reason ?? null,
-      };
-    }
-
-    session.managedApp = undefined;
-    this.setStatus(
-      session,
-      "interrupted",
-      "user_cancelled",
-      "daemon",
-      "Killed by user.",
-      { code: null, signal: "SIGKILL" },
-    );
-    session.saved = false;
-    session.outputCid = null;
-    await this.persist();
-    this.emitSessionState(session);
 
     return {
       sessionId: session.sessionId,
-      status: session.status,
+      status: res.processExited ? session.status : "uncertain",
       pid: session.pid,
-      killed,
-      processExited: true,
+      killed: res.killed,
+      processExited: res.processExited,
       reason: session.reason ?? null,
     };
   }
@@ -7717,6 +10083,7 @@ export class SessionRegistry implements EmbedRegistryHost {
     }
     const runId = session.runId;
     this.clearIdleTimer(session);
+    this.clearRetentionTimer(session);
     this.releaseSessionScope(session);
     this.sessions.delete(canonicalId);
     await this.persist();
@@ -7837,9 +10204,11 @@ export class SessionRegistry implements EmbedRegistryHost {
     }
 
     this.shuttingDown = true;
+    this.stopBackgroundTimers();
     const cleanupTasks: Promise<void>[] = [];
     for (const session of this.sessions.values()) {
       this.clearIdleTimer(session);
+      this.clearRetentionTimer(session);
       this.clearEphemeralGraceTimer(session);
       this.releaseSessionScope(session);
       if (isSessionTerminal(session.status)) continue;
@@ -7968,7 +10337,15 @@ export class SessionRegistry implements EmbedRegistryHost {
 
   hasActiveSessionClients(sessionId: string): boolean {
     const session = this.lookupSession(sessionId);
-    return session ? this.hasAttachedClients(session) : false;
+    if (!session) return false;
+    if (this.hasAttachedClients(session)) return true;
+    for (const embedEntry of session.embeddedViewports.values()) {
+      const parent = this.sessions.get(embedEntry.parentSessionId);
+      if (parent && !isSessionTerminal(parent.status)) {
+        return true;
+      }
+    }
+    return false;
   }
 
   getEmbedSessionRecord(sessionId: string): EmbedHostSessionRecord | null {
@@ -7997,8 +10374,10 @@ export class SessionRegistry implements EmbedRegistryHost {
   async activateSessionForEmbed(sessionId: string): Promise<void> {
     const session = this.lookupSession(sessionId);
     if (!session) return;
+    session.hasEverAttachedClient = true;
+    session.lifecycleEpoch += 1;
     const changed = this.activateSession(session);
-    session.updatedAt = new Date().toISOString();
+    session.updatedAt = new Date(this.nowMs()).toISOString();
     await this.ensureAppAssetsBundleResolved(session);
     if (changed) {
       await this.persist();
@@ -8192,7 +10571,9 @@ export class SessionRegistry implements EmbedRegistryHost {
       readonly reused: boolean;
     }> => {
       sharedController.signal.throwIfAborted();
-      const releaseSlot = this.reserveCapacitySlot();
+      let slot:
+        | { readonly release: () => void; readonly consoleReserved: boolean }
+        | undefined;
       let prepared: PreparedRun | undefined;
       let handedOff = false;
       try {
@@ -8207,6 +10588,11 @@ export class SessionRegistry implements EmbedRegistryHost {
               ? spec.appCid
               : await this.resolveTarget(spec.appCid)
             : undefined);
+        sharedController.signal.throwIfAborted();
+        slot = await this.acquireCapacitySlot({
+          resolvedAppCid: resolvedApp,
+          signal: sharedController.signal,
+        });
         sharedController.signal.throwIfAborted();
         prepared = await this.runHost!.prepareRun({
           origin: "open",
@@ -8237,7 +10623,7 @@ export class SessionRegistry implements EmbedRegistryHost {
             },
             signal: sharedController.signal,
           },
-          releaseSlot,
+          slot,
         );
         return { ...launched, reused: false };
       } catch (cause) {
@@ -8254,7 +10640,7 @@ export class SessionRegistry implements EmbedRegistryHost {
           cleanup();
         }
         waiterCleanups.length = 0;
-        releaseSlot();
+        slot?.release();
       }
     })();
 

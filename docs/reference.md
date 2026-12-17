@@ -917,16 +917,28 @@ ipab daemon run      # 前台运行（不支持 --json）
 `store.gateway` 为可选只读 HTTP(S) Gateway URL（`IPAB_STORE_GATEWAY` / 用户配置
 `ipab config set store.gateway <URL>`），仅用于本地缺块时校验拉取。
 
-| 配置键               | 默认      | 值域／环境变量                                                                                                                         |
-| -------------------- | --------- | -------------------------------------------------------------------------------------------------------------------------------------- |
-| `embed.maxPerParent` | `4`       | 单父会话最大并发嵌入数（非负安全整数，`0` 或 `unlimited` 关闭上限，`default` 恢复默认，修改后免重启生效）；`IPAB_EMBED_MAX_PER_PARENT` |
-| `swarm.default`      | `local`   | 默认 Swarm 别名或 URL                                                                                                                  |
-| `swarm.syncInterval` | `60`      | 同步间隔秒数，1–86400；`IPAB_SWARM_SYNC_INTERVAL`                                                                                      |
-| `store.gateway`      | `null`    | 只读 HTTP(S) Gateway URL 或 `default`；`IPAB_STORE_GATEWAY`                                                                            |
-| `history.enabled`    | `true`    | `true/false`；`IPAB_HISTORY_ENABLED`                                                                                                   |
-| `history.limit`      | `20`      | 正的安全整数；`IPAB_HISTORY_LIMIT`                                                                                                     |
-| `output.retention`   | `history` | `history/none`；`IPAB_OUTPUT_RETENTION`                                                                                                |
-| `bundle.outputDir`   | `dist`    | 非空目录路径；`IPAB_BUNDLE_OUTPUT_DIR`                                                                                                 |
+| 配置键                                | 默认      | 值域／环境变量                                                                                                                         |
+| ------------------------------------- | --------- | -------------------------------------------------------------------------------------------------------------------------------------- |
+| `embed.maxPerParent`                  | `4`       | 单父会话最大并发嵌入数（非负安全整数，`0` 或 `unlimited` 关闭上限，`default` 恢复默认，修改后免重启生效）；`IPAB_EMBED_MAX_PER_PARENT` |
+| `session.maxManaged`                  | `8`       | 普通托管会话并发配额上限（正安全整数 `>= 1`，修改后免重启生效）；`IPAB_MAX_MANAGED_SESSIONS`                                           |
+| `session.idleTimeoutMs`               | `600000`  | 脱离前台后的空闲协商超时毫秒数（`>= 0`，`0` 关闭，跳过已保留会话）；`IPAB_SESSION_IDLE_TIMEOUT_MS`                                     |
+| `session.viewportIdleTtlMs`           | `300000`  | 单会话 MCP Viewport 附着空闲 TTL 毫秒数（`>= 0`，`0` 关闭，到期仅解除该会话附着不杀传输）；`IPAB_SESSION_VIEWPORT_IDLE_TTL_MS`         |
+| `session.memoryLimitMb`               | `null`    | 托管会话总内存预算（正整数 MB，默认 Opt-in 关闭）；`IPAB_SESSION_MEMORY_LIMIT_MB`                                                      |
+| `session.memoryPressureHighPercent`   | `null`    | 宿主机内存高压水位百分比（`50..99`，默认 Opt-in 关闭）；`IPAB_SESSION_MEMORY_PRESSURE_HIGH_PERCENT`                                    |
+| `session.memoryPressureLowPercent`    | `80`      | 宿主机内存退出高压滞回水位百分比（`40..98`，`< high`）；`IPAB_SESSION_MEMORY_PRESSURE_LOW_PERCENT`                                     |
+| `session.memorySampleIntervalMs`      | `30000`   | 内存压力后台采样周期毫秒数（`0` 关闭或 `5000..300000`）；`IPAB_SESSION_MEMORY_SAMPLE_INTERVAL_MS`                                      |
+| `session.reclaimNegotiationTimeoutMs` | `3000`    | `resource_pressure` 协商等待毫秒数（`500..30000`）；`IPAB_SESSION_RECLAIM_NEGOTIATION_TIMEOUT_MS`                                      |
+| `session.reclaimExitGraceMs`          | `2000`    | 协商接受后的退出宽限毫秒数（`500..30000`）；`IPAB_SESSION_RECLAIM_EXIT_GRACE_MS`                                                       |
+| `session.retentionDefaultTtlSeconds`  | `1800`    | 后台保留租约默认 TTL 秒数（`1..86400`）；`IPAB_SESSION_RETENTION_DEFAULT_TTL_SECONDS`                                                  |
+| `session.retentionMaxTtlSeconds`      | `86400`   | 后台保留租约上限 TTL 秒数（`60..604800`）；`IPAB_SESSION_RETENTION_MAX_TTL_SECONDS`                                                    |
+| `session.reclaimRetainedOnCritical`   | `false`   | 极端内存压力且无普通可回收候选时是否允许回收 `background_retained` 会话；`IPAB_SESSION_RECLAIM_RETAINED_ON_CRITICAL`                   |
+| `swarm.default`                       | `local`   | 默认 Swarm 别名或 URL                                                                                                                  |
+| `swarm.syncInterval`                  | `60`      | 同步间隔秒数，1–86400；`IPAB_SWARM_SYNC_INTERVAL`                                                                                      |
+| `store.gateway`                       | `null`    | 只读 HTTP(S) Gateway URL 或 `default`；`IPAB_STORE_GATEWAY`                                                                            |
+| `history.enabled`                     | `true`    | `true/false`；`IPAB_HISTORY_ENABLED`                                                                                                   |
+| `history.limit`                       | `20`      | 正的安全整数；`IPAB_HISTORY_LIMIT`                                                                                                     |
+| `output.retention`                    | `history` | `history/none`；`IPAB_OUTPUT_RETENTION`                                                                                                |
+| `bundle.outputDir`                    | `dist`    | 非空目录路径；`IPAB_BUNDLE_OUTPUT_DIR`                                                                                                 |
 
 `config get [KEY]` 显示有效值与 `flag/env/user/default`
 来源；`config set KEY VALUE`
@@ -956,6 +968,9 @@ ipab session view SESSION_ID [--view-uri URI] [--browser | --no-browser]
 ipab session call SESSION_ID TOOL [--args JSON | --args-file PATH]
 ipab session close SESSION_ID [--publish TARGET]
 ipab session kill SESSION_ID
+ipab session retain SESSION_ID --reason TEXT [--ttl SECONDS]
+ipab session unretain SESSION_ID
+ipab session pressure [--refresh]
 ipab session rm (SESSION_ID... | FILTERS) [--delete-output] [--yes]
 ```
 
@@ -986,6 +1001,22 @@ ipab session rm (SESSION_ID... | FILTERS) [--delete-output] [--yes]
   `--publish TARGET` 将已确认产出发布到目标路径）。
 - `session kill` 跨平台强制终止会话进程树（不保存、不等待优雅退出，终态归因为
   `interrupted`）。
+- `session retain` / `session unretain` 为 Daemon 托管会话声明、续期或撤销有界
+  Operator 后台保留租约（`--reason TEXT` 必填，`--ttl SECONDS` 受
+  `session.retentionMaxTtlSeconds` 约束；亦可经
+  `PUT/DELETE /v1/sessions/:id/retention`
+  或 MCP `session_retention_set` 调用）。
+- `session pressure`
+  查询当前槽位占用、三态分级计数、宿主机与托管会话内存、回收候选排序与最近回收事件（`--refresh`
+  绕过 5 秒采样缓存；对应 HTTP `GET /v1/sessions/pressure`，并增量聚合至
+  `GET /v1/daemon/status` 与 MCP `daemon_status`）。
+- **OS 风格后台回收与 Console 预留管理槽位**：活跃托管会话按三态运行期分级
+  （`foreground`、`background_retained`、`background_reclaimable`）管理。配额满额或开启内存压力阈值触发回收时，系统按可释放内存优先 +
+  LRU 顺序仅对后台可回收候选发起有界 `resource_pressure`
+  协商，超时或拒绝经二次复核升级为受控强杀（终态 `resource_pressure` /
+  `resource_pressure_killed`，保留历史与便签，不代写 Swarm；`user_close`
+  始终隔离永不强杀）。已配置的 `console.cid` 在普通配额之外享有 **1 个**
+  专用管理槽位，确保配额满额时仍可打开 System Console。
 - `session rm` 删除已结束/中断/崩溃记录（支持指定 ID 或按
   `--app`/`--status`/`--since`/`--until` 筛选，非 TTY 需
   `--yes`），并在同事务清理对应便签与变更历史。

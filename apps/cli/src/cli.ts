@@ -919,6 +919,29 @@ export function parse(argv: readonly string[]): Parsed {
       }
       break;
     }
+    case "session retain": {
+      if (
+        typeof result.options.reason !== "string" ||
+        result.options.reason.trim().length === 0
+      ) {
+        syntax("session retain requires a non-empty --reason TEXT.");
+      }
+      if (typeof result.options.ttl === "string") {
+        const raw = result.options.ttl.trim();
+        if (!/^[1-9]\d*$/.test(raw)) {
+          syntax(
+            'Option "--ttl" must be a positive integer number of seconds.',
+          );
+        }
+        const parsedTtl = Number(raw);
+        if (!Number.isSafeInteger(parsedTtl) || parsedTtl < 1) {
+          syntax(
+            'Option "--ttl" must be a positive integer number of seconds.',
+          );
+        }
+      }
+      break;
+    }
     case "session rm": {
       if (typeof result.options.status === "string") {
         validateSessionStatus(result.options.status);
@@ -1207,19 +1230,84 @@ async function performCli(
         );
         return 1;
       }
-      emitDirect(
-        status,
-        [
-          "Daemon is running",
-          `  PID: ${status.pid}`,
-          `  Port: ${status.port}`,
-          `  State Dir: ${status.stateDir}`,
-          `  Started At: ${status.startedAt}`,
-          `  Uptime: ${Math.floor(status.uptimeMs / 1000)}s`,
-          `  Sessions: ${status.activeSessions} active / ${status.totalSessions} total`,
-          `  Swarms: ${status.swarmsCount}`,
-        ].join("\n"),
-      );
+      let enrichedStatus: Record<string, unknown> = { ...status };
+      try {
+        const { DaemonClient } = await import("./daemon-client.js");
+        const directClient = new DaemonClient({
+          stateDir,
+          env,
+          autoStart: false,
+        });
+        const full = await directClient.daemon.status();
+        enrichedStatus = { ...status, ...full };
+      } catch {
+        // Fallback to basic daemonStatus result when direct fetch fails.
+      }
+      const lines = [
+        "Daemon is running",
+        `  PID: ${status.pid}`,
+        `  Port: ${status.port}`,
+        `  State Dir: ${status.stateDir}`,
+        `  Started At: ${status.startedAt}`,
+        `  Uptime: ${Math.floor(status.uptimeMs / 1000)}s`,
+        `  Sessions: ${status.activeSessions} active / ${status.totalSessions} total`,
+      ];
+      if (
+        typeof enrichedStatus.activeSlots === "number" &&
+        typeof enrichedStatus.maxSessions === "number"
+      ) {
+        const mgmt = enrichedStatus.managementSlotInUse
+          ? " (+1 management slot)"
+          : "";
+        lines.push(
+          `  Slots: ${String(enrichedStatus.activeSlots)}/${String(enrichedStatus.maxSessions)}${mgmt}`,
+        );
+      }
+      const tiers = enrichedStatus.tierCounts as
+        | {
+            foreground?: number;
+            backgroundRetained?: number;
+            backgroundReclaimable?: number;
+          }
+        | undefined;
+      if (tiers && typeof tiers.foreground === "number") {
+        lines.push(
+          `  Tiers: foreground=${String(tiers.foreground)}, background_retained=${String(tiers.backgroundRetained ?? 0)}, background_reclaimable=${String(tiers.backgroundReclaimable ?? 0)}`,
+        );
+      }
+      const mp = enrichedStatus.memoryPressure as
+        | {
+            state?: string;
+            managedSessionsMemoryBytes?: number;
+            daemonRssBytes?: number;
+            unknownMemorySessions?: number;
+          }
+        | undefined;
+      if (mp && typeof mp.state === "string") {
+        const managedMiB =
+          typeof mp.managedSessionsMemoryBytes === "number"
+            ? `${(mp.managedSessionsMemoryBytes / (1024 * 1024)).toFixed(1)} MiB`
+            : "unknown";
+        const daemonMiB =
+          typeof mp.daemonRssBytes === "number"
+            ? `${(mp.daemonRssBytes / (1024 * 1024)).toFixed(1)} MiB`
+            : "unknown";
+        const unknownNote =
+          typeof mp.unknownMemorySessions === "number" &&
+          mp.unknownMemorySessions > 0
+            ? `, unknown=${String(mp.unknownMemorySessions)}`
+            : "";
+        lines.push(
+          `  Memory Pressure: ${mp.state} (managed=${managedMiB}, daemonRss=${daemonMiB}${unknownNote})`,
+        );
+      }
+      if (typeof enrichedStatus.recentReclaimsCount === "number") {
+        lines.push(
+          `  Recent Reclaims: ${String(enrichedStatus.recentReclaimsCount)}`,
+        );
+      }
+      lines.push(`  Swarms: ${status.swarmsCount}`);
+      emitDirect(enrichedStatus, lines.join("\n"));
       return 0;
     }
 
@@ -3705,14 +3793,53 @@ async function performCli(
             ? { before: parsed.options.before }
             : {}),
         });
+        const formatSessionMemory = (
+          bytes: unknown,
+          status: string,
+        ): string => {
+          if (typeof bytes === "number" && Number.isFinite(bytes)) {
+            return `${(bytes / (1024 * 1024)).toFixed(1)} MiB`;
+          }
+          if (
+            status === "finished" ||
+            status === "interrupted" ||
+            status === "crashed"
+          ) {
+            return "-";
+          }
+          return "unknown";
+        };
+        const formatSessionTier = (s: Record<string, unknown>): string => {
+          const tier =
+            typeof s.lifecycleTier === "string" ? s.lifecycleTier : "-";
+          const ret = s.backgroundRetention as
+            | { readonly active?: boolean; readonly owner?: string }
+            | null
+            | undefined;
+          if (ret?.active) {
+            return `${tier} (retained:${ret.owner ?? "operator"})`;
+          }
+          return tier;
+        };
         emit(
           page,
           table(
-            ["SESSION", "MODE", "STATUS", "APP CID", "TARGET", "NOTE"],
+            [
+              "SESSION",
+              "MODE",
+              "STATUS",
+              "TIER",
+              "MEMORY",
+              "APP CID",
+              "TARGET",
+              "NOTE",
+            ],
             page.sessions.map((s) => [
               s.sessionId,
               s.mode,
               s.status,
+              formatSessionTier(s),
+              formatSessionMemory(s.memoryBytes, s.status),
               s.appCid ?? "-",
               s.target ?? "-",
               formatNoteSummary(s.note),
@@ -3729,10 +3856,32 @@ async function performCli(
       case "session show": {
         const detail = await client.sessions.inspect(first!);
         const s = detail.session;
+        const formatBytesMiB = (bytes: number | null | undefined): string =>
+          typeof bytes === "number" && Number.isFinite(bytes)
+            ? `${(bytes / (1024 * 1024)).toFixed(1)} MiB`
+            : "unknown";
         const lines: string[] = [
           `Session: ${s.sessionId}`,
           `Mode: ${s.mode}`,
           `Status: ${s.status}`,
+          ...(s.lifecycleTier !== undefined && s.lifecycleTier !== null
+            ? [`Lifecycle Tier: ${s.lifecycleTier}`]
+            : []),
+          ...(typeof s.reclaimable === "boolean"
+            ? [`Reclaimable: ${s.reclaimable ? "yes" : "no"}`]
+            : []),
+          ...(s.backgroundRetention
+            ? [
+                `Background Retention: active (owner=${s.backgroundRetention.owner}, until=${s.backgroundRetention.expiresAt}, reason=${s.backgroundRetention.reason})`,
+              ]
+            : []),
+          ...(s.memoryBytes !== undefined || s.memorySource !== undefined
+            ? [
+                `Memory: ${formatBytesMiB(s.memoryBytes)}${s.memorySource ? ` (${s.memorySource})` : ""}`,
+              ]
+            : []),
+          ...(s.lastActivityAt ? [`Last Activity: ${s.lastActivityAt}`] : []),
+          ...(s.detachedAt ? [`Detached At: ${s.detachedAt}`] : []),
           ...(s.reason ? [`Reason: ${s.reason.code}`] : []),
           ...(s.endedAt ? [`Ended At: ${s.endedAt}`] : []),
           ...(s.pid !== null ? [`PID: ${s.pid}`] : []),
@@ -4053,6 +4202,92 @@ async function performCli(
             ? `Killed session ${result.sessionId} (status: ${result.status}).`
             : `Session ${result.sessionId} was already ${result.status}.`,
         );
+        break;
+      }
+
+      case "session retain": {
+        const reason = String(parsed.options.reason);
+        const ttlSeconds =
+          typeof parsed.options.ttl === "string"
+            ? Number(parsed.options.ttl.trim())
+            : undefined;
+        const result = await client.setSessionRetention(first!, {
+          reason,
+          ...(ttlSeconds !== undefined ? { ttlSeconds } : {}),
+        });
+        emit(
+          result,
+          `Retained session ${result.sessionId} until ${result.retention.expiresAt} (tier: ${String(result.lifecycleTier ?? "none")}, reason: ${result.retention.reason}).`,
+        );
+        break;
+      }
+
+      case "session unretain": {
+        const result = await client.releaseSessionRetention(first!);
+        emit(
+          result,
+          result.released
+            ? `Released background retention for session ${result.sessionId} (tier: ${String(result.lifecycleTier ?? "none")}).`
+            : `Session ${result.sessionId} had no active background retention (tier: ${String(result.lifecycleTier ?? "none")}).`,
+        );
+        break;
+      }
+
+      case "session pressure": {
+        const snapshot = await client.getSessionPressure({
+          refresh: Boolean(parsed.options.refresh),
+        });
+        const formatMiB = (bytes: number | null): string =>
+          bytes === null
+            ? "unknown"
+            : `${(bytes / (1024 * 1024)).toFixed(1)} MiB`;
+        const mp = snapshot.memoryPressure;
+        const lines: string[] = [
+          `Session Pressure (${snapshot.sampledAt})`,
+          `  Slots: ${String(snapshot.activeSlots)}/${String(snapshot.maxSessions)} (normal=${String(snapshot.normalActiveSlots)}, managementSlotInUse=${snapshot.managementSlotInUse ? "yes" : "no"})`,
+          `  Tiers: foreground=${String(snapshot.tierCounts.foreground)}, background_retained=${String(snapshot.tierCounts.backgroundRetained)}, background_reclaimable=${String(snapshot.tierCounts.backgroundReclaimable)}`,
+          `  Memory State: ${mp.state} (budget=${mp.budgetState}, host=${mp.hostState})`,
+          `  Daemon RSS: ${formatMiB(mp.daemonRssBytes)}`,
+          `  Managed Sessions Memory: ${formatMiB(mp.managedSessionsMemoryBytes)} (known=${String(mp.knownMemorySessions)}, unknown=${String(mp.unknownMemorySessions)}${mp.memoryLimitMb !== null ? `, limit=${String(mp.memoryLimitMb)} MiB` : ""})`,
+          `  Host Memory: available=${formatMiB(mp.hostMemoryAvailableBytes)} / total=${formatMiB(mp.hostMemoryTotalBytes)}${mp.hostMemoryUsedPercent !== null ? ` (${mp.hostMemoryUsedPercent.toFixed(1)}% used)` : " (unknown)"}`,
+        ];
+        if (snapshot.quotaCandidates.length > 0) {
+          lines.push(
+            "",
+            "Quota Reclaim Candidates:",
+            table(
+              ["RANK", "SESSION", "TIER", "MEMORY", "REASON"],
+              snapshot.quotaCandidates.map((c) => [
+                String(c.rank),
+                c.sessionId,
+                c.lifecycleTier,
+                formatMiB(c.memoryBytes),
+                c.reasonSummary,
+              ]),
+              "No quota reclaim candidates.",
+            ),
+          );
+        }
+        if (snapshot.recentReclaims.length > 0) {
+          lines.push(
+            "",
+            `Recent Reclaims (${String(snapshot.recentReclaims.length)}):`,
+            table(
+              ["TIME", "SESSION", "TRIGGER", "OUTCOME", "MEMORY"],
+              snapshot.recentReclaims
+                .slice(-10)
+                .map((r) => [
+                  r.timestamp,
+                  r.sessionId,
+                  r.trigger,
+                  r.outcome,
+                  formatMiB(r.memoryBytes),
+                ]),
+              "No recent reclaims.",
+            ),
+          );
+        }
+        emit(snapshot, lines.join("\n"));
         break;
       }
 

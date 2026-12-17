@@ -7,6 +7,8 @@ import type * as ChildProcess from "node:child_process";
 import {
   daemonResponsive,
   ensureDaemon,
+  rotateDaemonLogIfOversized,
+  sameStateDir,
   serveDaemon,
   stopDaemon,
   type DaemonApiHandler,
@@ -758,5 +760,45 @@ describe("on-demand daemon lifecycle", { tags: ["release-e2e"] }, () => {
     });
     expect(shutRes.status).toBe(200);
     expect(shutdown2).toHaveBeenCalledOnce();
+  });
+
+  it("normalizes Windows stateDir casing, rotates oversized daemon.log, and rejects requests during shutdown before unlinking endpoint.json", async () => {
+    if (process.platform === "win32") {
+      expect(sameStateDir(stateDir.toLowerCase(), stateDir.toUpperCase())).toBe(
+        true,
+      );
+    } else {
+      expect(sameStateDir(stateDir, stateDir)).toBe(true);
+    }
+
+    const daemonDir = await privateDirectory(stateDir, "swarm-daemon");
+    const logfile = join(daemonDir, "daemon.log");
+    await writeFile(logfile, "small");
+    expect(await rotateDaemonLogIfOversized(logfile, 64)).toBe(false);
+    await writeFile(logfile, "x".repeat(128));
+    expect(await rotateDaemonLogIfOversized(logfile, 64)).toBe(true);
+    expect(await readFile(`${logfile}.1`, "utf8")).toBe("x".repeat(128));
+
+    let boundPort = 0;
+    let boundToken = "";
+    const readiness = (await serveDaemon(stateDir, {
+      onEndpoint: (info) => {
+        boundPort = info.port;
+        boundToken = info.token;
+      },
+    })) as (() => Promise<void>) & { beginShutdown?: () => void };
+    close = readiness;
+
+    // beginShutdown rejects new requests with 503 while preserving endpoint.json until close() runs
+    readiness.beginShutdown?.();
+    const res = await fetch(`http://127.0.0.1:${boundPort}/health`, {
+      headers: { authorization: `Bearer ${boundToken}` },
+    });
+    expect(res.status).toBe(503);
+    expect(await readPrivate(daemonDir, "endpoint.json")).toBeDefined();
+
+    await readiness();
+    close = undefined;
+    expect(await readPrivate(daemonDir, "endpoint.json")).toBeUndefined();
   });
 });

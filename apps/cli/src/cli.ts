@@ -1202,13 +1202,11 @@ async function performCli(
 
     if (parsed.path === "daemon run") {
       const [
-        { IpfsStore },
         { builtinContent },
         { serveDaemon },
         { swarmDaemon },
         { syncDaemonSwarm },
       ] = await Promise.all([
-        import("@ipab/ipfs-store"),
         import("./builtins.js"),
         import("./daemon.js"),
         import("./swarm.js"),
@@ -1229,9 +1227,7 @@ async function performCli(
       }
       const val = (key: ConfigKey) =>
         items.find((item) => item.key === key)!.value;
-      daemonStore = new IpfsStore(
-        await storeConfiguration(val("store.gateway"), env),
-      );
+      const storeConfig = await storeConfiguration(val("store.gateway"), env);
       const context: SwarmContext = {
         get store() {
           return daemonStore!;
@@ -1239,6 +1235,7 @@ async function performCli(
         set store(next) {
           daemonStore = next;
         },
+        storeConfig,
         env,
         stateDir,
         cacheTtl: Number(val("swarm.cacheTtl")),

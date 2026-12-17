@@ -23,6 +23,7 @@ import {
   GatewayReadError,
   IpfsStore,
   type StagedBlock,
+  type StoreConfiguration,
 } from "@ipab/ipfs-store";
 import { Ownership } from "./history.js";
 import { publicationSource } from "./publish-source.js";
@@ -201,6 +202,7 @@ export interface SwarmContext {
   ) => Promise<() => Promise<void>>;
   inProcessMutex?: InProcessKeyedMutex;
   store: IpfsStore;
+  storeConfig?: StoreConfiguration;
   env: NodeJS.ProcessEnv;
   stateDir: string;
   fetch?: typeof fetch;
@@ -982,8 +984,10 @@ export async function swarmDaemon(
         new State(context.stateDir, builtins?.apps ?? [], context.env, (db) =>
           telemetry.wrapDatabase(db, "state"),
         );
+      const baseStoreConfig =
+        context.storeConfig ?? context.store.configuration;
       const daemonStore = new IpfsStore({
-        ...context.store.configuration,
+        ...baseStoreConfig,
         onCoordinationEvent: (event) => {
           telemetry.recordCoordination(event);
         },
@@ -1207,9 +1211,11 @@ export async function swarmDaemon(
           }
         }
       } finally {
+        (
+          closeReadiness as
+            ((() => Promise<void>) & { beginShutdown?: () => void }) | undefined
+        )?.beginShutdown?.();
         try {
-          await closeReadiness?.();
-        } finally {
           try {
             await daemonMcpServer.close().catch(() => {});
             await daemonService.close();
@@ -1224,11 +1230,13 @@ export async function swarmDaemon(
               }
             }
           }
+        } finally {
+          await closeReadiness?.();
         }
       }
     },
     signal,
-    1,
+    80,
   );
 }
 

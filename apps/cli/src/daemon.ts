@@ -1,6 +1,7 @@
 import { spawn } from "node:child_process";
 import { randomBytes, timingSafeEqual } from "node:crypto";
-import { lstat, mkdir, open, unlink } from "node:fs/promises";
+import { realpathSync } from "node:fs";
+import { lstat, mkdir, open, rename, unlink } from "node:fs/promises";
 import {
   createServer,
   request as httpRequest,
@@ -12,7 +13,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { HostError, object } from "./host-error.js";
 import { protectedPath, secureNew } from "./identity.js";
-import { isProcessAlive } from "./process-kill.js";
+import { isProcessAlive, killProcessTreeAsync } from "./process-kill.js";
 import { type DaemonStatusSnapshot } from "./daemon-ui.js";
 
 const PREVIEW_THUMBNAIL_ROUTE_PREFIX = "/ui/preview/thumbnail/" as const;
@@ -181,6 +182,54 @@ function allowedLoopbackOrigin(
   );
 }
 
+export function sameStateDir(left: string, right: string): boolean {
+  const a = resolve(left);
+  const b = resolve(right);
+  if (a === b) return true;
+  if (process.platform !== "win32") return false;
+  if (a.toLowerCase() === b.toLowerCase()) return true;
+  const canonical = (target: string): string => {
+    try {
+      return realpathSync.native(target);
+    } catch {
+      return target;
+    }
+  };
+  return canonical(a).toLowerCase() === canonical(b).toLowerCase();
+}
+
+export const MAX_DAEMON_LOG_BYTES = 5 * 1024 * 1024;
+
+export async function rotateDaemonLogIfOversized(
+  logfile: string,
+  maxBytes = MAX_DAEMON_LOG_BYTES,
+): Promise<boolean> {
+  if (!Number.isFinite(maxBytes) || maxBytes <= 0) return false;
+  let stat;
+  try {
+    stat = await lstat(logfile);
+  } catch (cause) {
+    if (nodeError(cause, "ENOENT")) return false;
+    throw cause;
+  }
+  if (!stat.isFile() || stat.isSymbolicLink() || stat.size < maxBytes) {
+    return false;
+  }
+  const rotated = `${logfile}.1`;
+  try {
+    await rename(logfile, rotated);
+    return true;
+  } catch (cause) {
+    if (
+      process.platform === "win32" &&
+      (nodeError(cause, "EPERM") || nodeError(cause, "EBUSY"))
+    ) {
+      return false;
+    }
+    throw cause;
+  }
+}
+
 export async function daemonClientEndpoint(
   stateDir: string,
 ): Promise<DaemonClientEndpointInfo | null> {
@@ -260,7 +309,12 @@ export async function daemonClientEndpoint(
   if (typeof health !== "object" || health === null || Array.isArray(health))
     return null;
   const record = health as Record<string, unknown>;
-  if (record.pid !== pid || record.stateDir !== resolvedDir) return null;
+  if (
+    record.pid !== pid ||
+    typeof record.stateDir !== "string" ||
+    !sameStateDir(record.stateDir, resolvedDir)
+  )
+    return null;
   if (record.api !== "v1")
     throw new HostError(
       `An older IPAB daemon (pid ${pid}) is running for this state directory without the v1 loopback API. Stop or restart the daemon and retry.`,
@@ -441,6 +495,23 @@ export async function serveDaemon(
     response.once("close", onRequestDone);
 
     const pathname = (request.url ?? "").split("?", 1)[0] ?? "";
+    if (shuttingDown) {
+      response
+        .writeHead(503, {
+          "content-type": "application/json; charset=utf-8",
+          "cache-control": "no-store",
+          "x-content-type-options": "nosniff",
+        })
+        .end(
+          JSON.stringify({
+            code: "DAEMON_SHUTTING_DOWN",
+            message: "IPAB daemon is shutting down; retry shortly.",
+            exitCode: 1,
+            phase: "daemon",
+          }),
+        );
+      return;
+    }
     if (pathname === "/health") {
       applyShortTimeout(request, response);
       if (
@@ -986,7 +1057,9 @@ export async function serveDaemon(
     if (server.listening) await close();
     throw cause;
   }
-  return async () => {
+  const closeReadiness: (() => Promise<void>) & {
+    beginShutdown?: () => void;
+  } = async () => {
     shuttingDown = true;
     clearIdleTimer();
     try {
@@ -1001,6 +1074,11 @@ export async function serveDaemon(
       await close();
     }
   };
+  closeReadiness.beginShutdown = () => {
+    shuttingDown = true;
+    clearIdleTimer();
+  };
+  return closeReadiness;
 }
 
 export async function ensureDaemon(
@@ -1015,6 +1093,7 @@ export async function ensureDaemon(
   await withPrivateLock(launch, async () => {
     if (await daemonResponsive(stateDir)) return;
     const logfile = join(directory, "daemon.log");
+    await rotateDaemonLogIfOversized(logfile);
     let log;
     let created = false;
     try {
@@ -1076,8 +1155,13 @@ export async function ensureDaemon(
       } while (Date.now() < deadline);
       throw new HostError("Timed out waiting for daemon readiness.");
     } catch (cause) {
-      if (child.pid && child.exitCode === null && child.signalCode === null)
-        child.kill();
+      if (child.pid && child.exitCode === null && child.signalCode === null) {
+        if (isProcessAlive(child.pid)) {
+          await killProcessTreeAsync(child.pid, child).catch(() => {});
+        } else {
+          child.kill();
+        }
+      }
       throw new HostError(
         `Could not start background IPAB daemon. Inspect ${logfile}. ${cause instanceof Error ? cause.message : String(cause)}`,
       );

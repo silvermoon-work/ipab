@@ -3,9 +3,29 @@ import { UnixFS } from "ipfs-unixfs";
 import { CID } from "multiformats/cid";
 import * as rawCodec from "multiformats/codecs/raw";
 import { sha256 } from "multiformats/hashes/sha2";
-import type { BundleType } from "@ipab/bundle";
+import {
+  encodeSchema,
+  parseBundleManifest,
+  parseBundleType,
+  type BundleType,
+} from "@ipab/bundle";
+import { artifactType } from "@ipab/bundle/swarm-state/contract";
 import type { IpfsStore } from "@ipab/ipfs-store";
 import { HubError } from "./protocol.js";
+
+const APP_SCHEMA_CID =
+  "bafyreifualoac4ddlzl63jlfstz4xsq75cai5t6ywu3j3khhyukoccmybm";
+const MAX_BUNDLE_METADATA_BYTES = 256 * 1024;
+const MAX_BUNDLE_ENTRY_JSON_BYTES = 1024 * 1024;
+
+let artifactSchemaCidPromise: Promise<string> | undefined;
+
+async function getArtifactSchemaCid(): Promise<string> {
+  artifactSchemaCidPromise ??= encodeSchema(artifactType).then((block) =>
+    block.cid.toString(),
+  );
+  return artifactSchemaCidPromise;
+}
 
 const DIRECTORY_DATA = new UnixFS({ type: "directory" }).marshal();
 // eslint-disable-next-line no-control-regex
@@ -651,4 +671,159 @@ export async function createJsonBundle(
   const root = await encodeUnixfsDirectory(links);
   await store.put(root.cid, root.bytes);
   return root.cid.toString();
+}
+
+async function readUnixfsFileBounded(
+  store: IpfsStore,
+  fileCid: CID,
+  maxBytes: number,
+  signal?: AbortSignal,
+): Promise<Uint8Array> {
+  const node = await store.read(
+    fileCid.toV1(),
+    signal ? { signal } : undefined,
+  );
+  if (node.type === "directory") {
+    throw new HubError(400, "INVALID_REQUEST", "Expected a regular file node.");
+  }
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  for await (const chunk of node.content()) {
+    total += chunk.byteLength;
+    if (total > maxBytes) {
+      throw new HubError(
+        400,
+        "INVALID_REQUEST",
+        `Bundle metadata file exceeds ${maxBytes} bytes.`,
+      );
+    }
+    chunks.push(chunk);
+  }
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    out.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return out;
+}
+
+/**
+ * Extracts additional CID references stored as JSON string fields inside known
+ * IPAB Content Bundles:
+ * - Artifact Version Bundles (`entry.json`: `value`, optional `previous`)
+ * - App Bundles (`app` entry JSON: `source.cid`)
+ *
+ * Returns an empty array for non-directory nodes, non-bundle directories,
+ * other bundle schemas, or bundles whose metadata blocks are unavailable.
+ */
+export async function extractBundleReferencedCids(
+  store: IpfsStore,
+  dirCid: CID,
+  node: dagPb.PBNode,
+  signal?: AbortSignal,
+): Promise<CID[]> {
+  if (!node.Data) return [];
+  let unixfs: UnixFS;
+  try {
+    unixfs = UnixFS.unmarshal(node.Data);
+  } catch {
+    return [];
+  }
+  if (unixfs.type !== "directory") return [];
+
+  const manifestLink = node.Links.find((link) => link.Name === ".bundle.yaml");
+  if (!manifestLink) return [];
+
+  let manifest: ReturnType<typeof parseBundleManifest>;
+  try {
+    const manifestBytes = await readUnixfsFileBounded(
+      store,
+      manifestLink.Hash,
+      MAX_BUNDLE_METADATA_BYTES,
+      signal,
+    );
+    manifest = parseBundleManifest(manifestBytes, MAX_BUNDLE_METADATA_BYTES);
+  } catch {
+    return [];
+  }
+
+  let schemaKey: string;
+  try {
+    const typeCid = await resolveUnixfsPath(store, dirCid, manifest.type);
+    if (!typeCid) return [];
+    const typeBytes = await readUnixfsFileBounded(
+      store,
+      typeCid,
+      MAX_BUNDLE_METADATA_BYTES,
+      signal,
+    );
+    const bundleType = parseBundleType(typeBytes, MAX_BUNDLE_METADATA_BYTES);
+    schemaKey = (await encodeSchema(bundleType)).cid.toString();
+  } catch {
+    return [];
+  }
+
+  const artifactSchemaCid = await getArtifactSchemaCid();
+  const isArtifact = schemaKey === artifactSchemaCid;
+  const isApp = schemaKey === APP_SCHEMA_CID;
+  if (!isArtifact && !isApp) return [];
+
+  let entryData: unknown;
+  try {
+    const entryCid = await resolveUnixfsPath(store, dirCid, manifest.entry);
+    if (!entryCid) return [];
+    const entryBytes = await readUnixfsFileBounded(
+      store,
+      entryCid,
+      MAX_BUNDLE_ENTRY_JSON_BYTES,
+      signal,
+    );
+    entryData = JSON.parse(
+      new TextDecoder("utf-8", { fatal: true }).decode(entryBytes),
+    );
+  } catch {
+    return [];
+  }
+
+  if (!entryData || typeof entryData !== "object" || Array.isArray(entryData)) {
+    return [];
+  }
+  const record = entryData as Record<string, unknown>;
+  const rawCids: string[] = [];
+  if (isArtifact) {
+    if (typeof record.value === "string") rawCids.push(record.value);
+    if (typeof record.previous === "string") rawCids.push(record.previous);
+  } else if (isApp) {
+    const source = record.source;
+    if (
+      source &&
+      typeof source === "object" &&
+      !Array.isArray(source) &&
+      typeof (source as Record<string, unknown>).cid === "string"
+    ) {
+      rawCids.push((source as { cid: string }).cid);
+    }
+  }
+
+  const refs: CID[] = [];
+  const seen = new Set<string>();
+  for (const rawCid of rawCids) {
+    let parsed: CID;
+    try {
+      parsed = CID.parse(rawCid).toV1();
+    } catch {
+      throw new HubError(
+        400,
+        "INVALID_REQUEST",
+        `Invalid CID "${rawCid}" referenced by bundle ${dirCid.toV1().toString()}.`,
+      );
+    }
+    const key = parsed.toString();
+    if (!seen.has(key)) {
+      seen.add(key);
+      refs.push(parsed);
+    }
+  }
+  return refs;
 }

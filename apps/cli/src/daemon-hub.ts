@@ -15,6 +15,7 @@ import {
   type HubMemberSummary,
   type HubSnapshot,
 } from "@ipab/hub-protocol";
+import { extractBundleReferencedCids } from "@ipab/hub-protocol/unixfs";
 import { IpfsStore } from "@ipab/ipfs-store";
 import { appSchemaCid } from "./app-definition.js";
 import { LOCAL_SWARM_ALIAS, LOCAL_SWARM_URL } from "./config.js";
@@ -246,8 +247,17 @@ export async function copyReachableBlocks(
     copied += 1;
 
     if (cid.code === dagPb.code) {
-      for (const link of dagPb.decode(bytes).Links) {
+      const node = dagPb.decode(bytes);
+      for (const link of node.Links) {
         await visit(link.Hash);
+      }
+      for (const refCid of await extractBundleReferencedCids(
+        sourceStore,
+        cid,
+        node,
+        signal,
+      )) {
+        await visit(refCid);
       }
     } else if (cid.code === dagCbor.code) {
       const scan = async (val: unknown): Promise<void> => {

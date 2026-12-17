@@ -41,6 +41,7 @@ import {
   type HubProfilesMap,
   type HubSnapshot,
 } from "@ipab/hub-protocol";
+import { extractBundleReferencedCids } from "@ipab/hub-protocol/unixfs";
 import {
   getDefaultHubSwarmAlias,
   getHubSwarm,
@@ -356,8 +357,16 @@ async function collectReachableBlocks(
     const bytes = await store.block.get(key);
     collected.push({ cid, bytes: Uint8Array.from(bytes) });
     if (cid.code === dagPb.code) {
-      for (const link of dagPb.decode(bytes).Links) {
+      const node = dagPb.decode(bytes);
+      for (const link of node.Links) {
         await visit(link.Hash);
+      }
+      for (const refCid of await extractBundleReferencedCids(
+        store,
+        cid,
+        node,
+      )) {
+        await visit(refCid);
       }
     } else if (cid.code === dagCbor.code) {
       const scan = async (val: unknown): Promise<void> => {

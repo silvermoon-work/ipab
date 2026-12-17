@@ -1,17 +1,19 @@
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import * as dagPb from "@ipld/dag-pb";
 import { CID } from "multiformats/cid";
 import * as rawCodec from "multiformats/codecs/raw";
 import { sha256 } from "multiformats/hashes/sha2";
 import { afterEach, describe, expect, it } from "vitest";
-import { openBundle } from "@ipab/bundle";
+import { openBundle, type BundleType } from "@ipab/bundle";
 import { generateKeyPair } from "@ipab/bundle/pointer/crypto";
 import {
   DEFAULT_SWARM_APP_PATH,
   DEFAULT_SWARM_BINDING_PATH,
   DEFAULT_SWARM_SKILL_PATH,
   DEFAULT_SWARM_TEMPLATE_PATH,
+  artifactType,
   parseSwarmRootState,
   swarmRootSchema,
 } from "@ipab/bundle/swarm-state";
@@ -29,6 +31,7 @@ import {
   type HubSnapshot,
   type Identity,
 } from "@ipab/hub-protocol";
+import { createJsonBundle } from "@ipab/hub-protocol/unixfs";
 import { loadOrCreateOwnerIdentity } from "../src/identity.js";
 import { initHub, startHubServer } from "../src/server.js";
 
@@ -1320,6 +1323,284 @@ describe(
         expect(server.engine.seq).toBe(2);
       } finally {
         await server.close();
+      }
+    });
+
+    it("enforces Artifact/App JSON CID closure in verifyBlockClosurePresent and gc, aborts gc on missing blocks, and persists staging across restart (ARCH-009)", async () => {
+      const dir = await makeTempDir();
+      const hubDir = join(dir, "hub-arch009");
+      const localStoreDir = join(dir, "local-store");
+      const owner = await createIdentity();
+      await initHub({
+        hubDir,
+        name: "ARCH-009 Hub",
+        ownerIdentity: owner,
+      });
+
+      const appBundleType: BundleType = {
+        contentType: "application/json",
+        schema: {
+          $id: "urn:ipab:node-app.v1",
+          type: "object",
+          additionalProperties: false,
+          required: ["name", "version", "entry"],
+          properties: {
+            name: { type: "string" },
+            version: { type: "string" },
+            description: { type: "string" },
+            entry: { type: "string" },
+            source: {
+              type: "object",
+              additionalProperties: false,
+              required: ["cid"],
+              properties: { cid: { type: "string" } },
+            },
+            supportedSchemas: { type: "string" },
+            author: {
+              type: "object",
+              additionalProperties: false,
+              required: ["name"],
+              properties: {
+                name: { type: "string" },
+                email: { type: "string" },
+              },
+            },
+            license: { type: "string" },
+            icon: { type: "string" },
+            i18n: {
+              type: "object",
+              additionalProperties: {
+                type: "object",
+                additionalProperties: false,
+                properties: {
+                  name: { type: "string" },
+                  description: { type: "string" },
+                },
+              },
+            },
+          },
+        },
+      };
+      const plainType: BundleType = { contentType: "application/json" };
+
+      // Build Artifact v2 -> { value: App Bundle (source.cid -> Source Bundle), previous: Artifact v1 (value -> Content v1) }
+      const localStore = new IpfsStore({ dataDir: localStoreDir });
+      let sourceCid: string;
+      let contentV1Cid: string;
+      let artifactV1Cid: string;
+      let appCid: string;
+      let artifactV2Cid: string;
+      const collectDagOnly = async (
+        rootCidStr: string,
+      ): Promise<Array<{ cid: CID; bytes: Uint8Array }>> => {
+        const seen = new Set<string>();
+        const out: Array<{ cid: CID; bytes: Uint8Array }> = [];
+        const walk = async (c: CID): Promise<void> => {
+          const v1 = c.toV1();
+          const k = v1.toString();
+          if (seen.has(k)) return;
+          seen.add(k);
+          const bytes = await localStore.block.get(k);
+          out.push({ cid: v1, bytes });
+          if (v1.code === dagPb.code) {
+            for (const link of dagPb.decode(bytes).Links) {
+              await walk(link.Hash);
+            }
+          }
+        };
+        await walk(CID.parse(rootCidStr));
+        return out;
+      };
+
+      let blocksByBundle: {
+        artifactV2: Array<{ cid: CID; bytes: Uint8Array }>;
+        all: Array<{ cid: CID; bytes: Uint8Array }>;
+      };
+      try {
+        sourceCid = await createJsonBundle(localStore, plainType, {
+          sourceCode: "console.log('hi')",
+        });
+        contentV1Cid = await createJsonBundle(localStore, plainType, {
+          v: 1,
+        });
+        artifactV1Cid = await createJsonBundle(localStore, artifactType, {
+          value: contentV1Cid,
+          timestamp: "2026-12-17T00:00:00.000Z",
+        });
+        appCid = await createJsonBundle(localStore, appBundleType, {
+          name: "demo-app",
+          version: "1.0.0",
+          entry: "index.js",
+          source: { cid: sourceCid },
+        });
+        artifactV2Cid = await createJsonBundle(localStore, artifactType, {
+          value: appCid,
+          previous: artifactV1Cid,
+          timestamp: "2026-12-17T00:01:00.000Z",
+        });
+        const allMap = new Map<string, { cid: CID; bytes: Uint8Array }>();
+        for (const root of [
+          sourceCid,
+          contentV1Cid,
+          artifactV1Cid,
+          appCid,
+          artifactV2Cid,
+        ]) {
+          for (const blk of await collectDagOnly(root)) {
+            allMap.set(blk.cid.toString(), blk);
+          }
+        }
+        blocksByBundle = {
+          artifactV2: await collectDagOnly(artifactV2Cid),
+          all: [...allMap.values()],
+        };
+      } finally {
+        await localStore.close();
+      }
+
+      let nowMs = Date.now();
+      const server = await startHubServer({
+        hubDir,
+        host: "127.0.0.1",
+        port: 0,
+        stagingTtlMs: 60_000,
+        now: () => nowMs,
+      });
+
+      try {
+        // 1. Uploading ONLY Artifact v2 without referenced value/previous/source blocks -> 422 MISSING_BLOCKS
+        await server.engine.putBlocksCar(
+          owner.publicKey,
+          encodeBlocksToCar(blocksByBundle.artifactV2),
+        );
+        await expect(
+          server.engine.mutateFs(owner.publicKey, {
+            idempotencyKey: "missing-artifact-refs",
+            ops: [
+              {
+                op: "set",
+                path: "releases/app",
+                expectedCid: null,
+                targetCid: artifactV2Cid,
+              },
+            ],
+          }),
+        ).rejects.toMatchObject({
+          status: 422,
+          code: "MISSING_BLOCKS",
+          details: {
+            missingCids: expect.arrayContaining([appCid, artifactV1Cid]),
+          },
+        });
+
+        // 2. Upload all referenced blocks -> mutateFs succeeds and ALL JSON-referenced payloads survive GC
+        await server.engine.putBlocksCar(
+          owner.publicKey,
+          encodeBlocksToCar(blocksByBundle.all),
+        );
+        await server.engine.mutateFs(owner.publicKey, {
+          idempotencyKey: "complete-artifact-refs",
+          ops: [
+            {
+              op: "set",
+              path: "releases/app",
+              expectedCid: null,
+              targetCid: artifactV2Cid,
+            },
+          ],
+        });
+
+        const orphan = await rawBlock("unrelated-orphan");
+        await server.engine.putBlocksCar(
+          owner.publicKey,
+          encodeBlocksToCar([orphan]),
+        );
+
+        // Expire staging TTL and run GC: orphan is deleted, Artifact/App/Source/Previous payloads survive!
+        nowMs += 120_000;
+        const gcRes = await server.engine.gc();
+        expect(gcRes.removedBlocks).toBeGreaterThanOrEqual(1);
+        const checkAfterGc = await server.engine.hasBlocks(owner.publicKey, {
+          cids: [
+            artifactV2Cid,
+            appCid,
+            sourceCid,
+            artifactV1Cid,
+            contentV1Cid,
+            orphan.cid.toString(),
+          ],
+        });
+        expect(checkAfterGc.present).toEqual([
+          artifactV2Cid,
+          appCid,
+          sourceCid,
+          artifactV1Cid,
+          contentV1Cid,
+        ]);
+        expect(checkAfterGc.missing).toEqual([orphan.cid.toString()]);
+
+        // 3. Concurrent putBlocksCar + gc() never deletes freshly staged block
+        const concurrentBlk = await rawBlock("concurrent-upload-block");
+        await Promise.all([
+          server.engine.putBlocksCar(
+            owner.publicKey,
+            encodeBlocksToCar([concurrentBlk]),
+          ),
+          server.engine.gc(),
+        ]);
+        expect(
+          (
+            await server.engine.hasBlocks(owner.publicKey, {
+              cids: [concurrentBlk.cid.toString()],
+            })
+          ).present,
+        ).toEqual([concurrentBlk.cid.toString()]);
+      } finally {
+        await server.close();
+      }
+
+      // 4. Restart Hub: previously staged block survives GC within stagingTtlMs
+      const restarted = await startHubServer({
+        hubDir,
+        host: "127.0.0.1",
+        port: 0,
+        stagingTtlMs: 60_000,
+        now: () => nowMs + 10_000,
+      });
+      try {
+        await restarted.engine.gc();
+        const concurrentBlk = await rawBlock("concurrent-upload-block");
+        expect(
+          (
+            await restarted.engine.hasBlocks(owner.publicKey, {
+              cids: [concurrentBlk.cid.toString()],
+            })
+          ).present,
+        ).toEqual([concurrentBlk.cid.toString()]);
+
+        // 5. Missing reachable block causes gc() to abort with INCOMPLETE_CLOSURE and delete ZERO blocks
+        const keepOrphan = await rawBlock("must-not-delete-when-incomplete");
+        await restarted.engine.putBlocksCar(
+          owner.publicKey,
+          encodeBlocksToCar([keepOrphan]),
+        );
+        // Simulate corrupted/missing reachable block (sourceCid) on disk
+        await unlink(join(hubDir, "blocks", "blocks", sourceCid));
+        nowMs += 200_000;
+        await expect(restarted.engine.gc()).rejects.toMatchObject({
+          status: 500,
+          code: "INCOMPLETE_CLOSURE",
+          details: { missingCids: expect.arrayContaining([sourceCid]) },
+        });
+        expect(
+          (
+            await restarted.engine.hasBlocks(owner.publicKey, {
+              cids: [keepOrphan.cid.toString(), artifactV2Cid, appCid],
+            })
+          ).present,
+        ).toEqual([keepOrphan.cid.toString(), artifactV2Cid, appCid]);
+      } finally {
+        await restarted.close();
       }
     });
   },

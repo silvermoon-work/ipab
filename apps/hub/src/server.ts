@@ -75,6 +75,7 @@ import {
 import {
   applyUnixfsMutations,
   createJsonBundle,
+  extractBundleReferencedCids,
   findNonDirectoryAncestor,
   listUnixfsDirectory,
   normalizeSwarmFsPath,
@@ -331,6 +332,7 @@ export class HubEngine {
   private state: PersistedHubState;
   private readonly hubIdentity: Identity;
   private readonly statePath: string;
+  private readonly stagingPath: string;
   private readonly nonceCache = new NonceReplayCache();
   private readonly rateLimiter: SlidingWindowRateLimiter;
   private readonly trustProxy: boolean;
@@ -355,6 +357,7 @@ export class HubEngine {
     this.hubIdentity = options.hubIdentityOverride ?? hubIdentity;
     this.store = store;
     this.statePath = join(hubDir, "hub-state.json");
+    this.stagingPath = join(hubDir, "hub-staging.json");
     this.limits = { ...DEFAULT_HUB_LIMITS, ...(options.limits ?? {}) };
     this.trustProxy = options.trustProxy ?? false;
     this.allowJoinRequests = options.allowJoinRequests ?? true;
@@ -383,7 +386,15 @@ export class HubEngine {
     );
     const hubIdentity = JSON.parse(identityText) as Identity;
     const store = new IpfsStore({ dataDir: join(options.hubDir, "blocks") });
-    return new HubEngine(options.hubDir, state, hubIdentity, store, options);
+    const engine = new HubEngine(
+      options.hubDir,
+      state,
+      hubIdentity,
+      store,
+      options,
+    );
+    await engine.loadStaging();
+    return engine;
   }
 
   get swarmId(): string {
@@ -445,6 +456,39 @@ export class HubEngine {
 
   private async saveState(): Promise<void> {
     await atomicWriteJson(this.statePath, this.state);
+  }
+
+  private async loadStaging(): Promise<void> {
+    let raw: string;
+    try {
+      raw = await readFile(this.stagingPath, "utf8");
+    } catch (cause) {
+      if (
+        typeof cause === "object" &&
+        cause !== null &&
+        "code" in cause &&
+        (cause as { code?: unknown }).code === "ENOENT"
+      ) {
+        return;
+      }
+      throw cause;
+    }
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return;
+    for (const [cidKey, uploadedAt] of Object.entries(
+      parsed as Record<string, unknown>,
+    )) {
+      if (typeof uploadedAt === "number" && Number.isFinite(uploadedAt)) {
+        this.stagedBlocks.set(cidKey, uploadedAt);
+      }
+    }
+  }
+
+  private async saveStaging(): Promise<void> {
+    await atomicWriteJson(
+      this.stagingPath,
+      Object.fromEntries(this.stagedBlocks.entries()),
+    );
   }
 
   private recordIdempotencyEntry(
@@ -1105,47 +1149,57 @@ export class HubEngine {
       );
     }
     const blocks = await decodeBlocksFromCar(carBytes, this.limits);
-    const nowMs = this.now();
-    let stored = 0;
-    let alreadyPresent = 0;
-    const toStore: Array<{ key: string; cid: CID; bytes: Uint8Array }> = [];
-    const seen = new Set<string>();
-    for (const block of blocks) {
-      const key = block.cid.toV1().toString();
-      if (seen.has(key) || (await this.hasLocalBlock(block.cid))) {
-        alreadyPresent += 1;
-        if (this.stagedBlocks.has(key)) {
+    return this.withWriteLock(async () => {
+      await this.requireMember(callerPublicKey, "write");
+      const nowMs = this.now();
+      let stored = 0;
+      let alreadyPresent = 0;
+      const toStore: Array<{ key: string; cid: CID; bytes: Uint8Array }> = [];
+      const seen = new Set<string>();
+      const batchKeys: string[] = [];
+      for (const block of blocks) {
+        const key = block.cid.toV1().toString();
+        batchKeys.push(key);
+        if (seen.has(key) || (await this.hasLocalBlock(block.cid))) {
+          alreadyPresent += 1;
+        } else {
+          seen.add(key);
+          toStore.push({ key, cid: block.cid, bytes: block.bytes });
+        }
+      }
+      // Register ALL blocks (including already-present renewals) in staging
+      // and persist before writing any block to disk so concurrent or post-restart
+      // GC can never delete freshly uploaded blocks.
+      if (batchKeys.length > 0) {
+        for (const key of batchKeys) {
           this.stagedBlocks.set(key, nowMs);
         }
-      } else {
-        seen.add(key);
-        toStore.push({ key, cid: block.cid, bytes: block.bytes });
+        await this.saveStaging();
       }
-    }
-    if (toStore.length > 0) {
-      const failures: unknown[] = [];
-      let index = 0;
-      const workerCount = Math.min(16, toStore.length);
-      await Promise.all(
-        Array.from({ length: workerCount }, async () => {
-          while (failures.length === 0) {
-            const current = index++;
-            if (current >= toStore.length) return;
-            const item = toStore[current]!;
-            try {
-              await this.store.put(item.cid, item.bytes);
-              this.stagedBlocks.set(item.key, nowMs);
-              stored += 1;
-            } catch (error) {
-              failures.push(error);
-              return;
+      if (toStore.length > 0) {
+        const failures: unknown[] = [];
+        let index = 0;
+        const workerCount = Math.min(16, toStore.length);
+        await Promise.all(
+          Array.from({ length: workerCount }, async () => {
+            while (failures.length === 0) {
+              const current = index++;
+              if (current >= toStore.length) return;
+              const item = toStore[current]!;
+              try {
+                await this.store.put(item.cid, item.bytes);
+                stored += 1;
+              } catch (error) {
+                failures.push(error);
+                return;
+              }
             }
-          }
-        }),
-      );
-      if (failures.length > 0) throw failures[0];
-    }
-    return { stored, alreadyPresent };
+          }),
+        );
+        if (failures.length > 0) throw failures[0];
+      }
+      return { stored, alreadyPresent };
+    });
   }
 
   private async verifyBlockClosurePresent(
@@ -1154,12 +1208,20 @@ export class HubEngine {
     missing: Set<string>,
     visited: Set<string>,
     depth = 0,
+    refHops = 0,
   ): Promise<void> {
     if (depth > bundleLimits.depth) {
       throw new HubError(
         400,
         "INVALID_REQUEST",
         `DAG depth exceeds limit (${bundleLimits.depth}).`,
+      );
+    }
+    if (refHops > 256) {
+      throw new HubError(
+        400,
+        "INVALID_REQUEST",
+        "Bundle CID reference chain depth exceeds limit (256).",
       );
     }
     const cid = rootCid.toV1();
@@ -1189,6 +1251,22 @@ export class HubEngine {
           missing,
           visited,
           depth + 1,
+          refHops,
+        );
+      }
+      const referencedCids = await extractBundleReferencedCids(
+        reader,
+        cid,
+        node,
+      );
+      for (const refCid of referencedCids) {
+        await this.verifyBlockClosurePresent(
+          reader,
+          refCid,
+          missing,
+          visited,
+          0,
+          refHops + 1,
         );
       }
     } else if (cid.code === dagCbor.code) {
@@ -1218,6 +1296,7 @@ export class HubEngine {
             missing,
             visited,
             depth + 1,
+            refHops,
           );
         } else if (Array.isArray(val)) {
           for (const item of val) await scan(item, subDepth + 1);
@@ -1512,8 +1591,14 @@ export class HubEngine {
             },
           );
         }
+        let stagingChanged = false;
         for (const committedCid of visited) {
-          this.stagedBlocks.delete(committedCid);
+          if (this.stagedBlocks.delete(committedCid)) {
+            stagingChanged = true;
+          }
+        }
+        if (stagingChanged) {
+          await this.saveStaging();
         }
         return receipt;
       });
@@ -1524,10 +1609,15 @@ export class HubEngine {
   async gc(): Promise<{ removedBlocks: number; reclaimedBytes: number }> {
     return this.withWriteLock(async () => {
       const nowMs = this.now();
+      let stagingPruned = false;
       for (const [cidKey, uploadedAt] of this.stagedBlocks) {
         if (nowMs - uploadedAt >= this.stagingTtlMs) {
           this.stagedBlocks.delete(cidKey);
+          stagingPruned = true;
         }
+      }
+      if (stagingPruned) {
+        await this.saveStaging();
       }
       const reachable = new Set<string>();
       const missing = new Set<string>();
@@ -1539,6 +1629,14 @@ export class HubEngine {
           reachable,
         );
       });
+      if (missing.size > 0) {
+        throw new HubError(
+          500,
+          "INCOMPLETE_CLOSURE",
+          `Aborting GC: ${missing.size} reachable block(s) are missing from Hub storage.`,
+          { missingCids: [...missing] },
+        );
+      }
       const blocksDir = join(this.hubDir, "blocks", "blocks");
       let entries: string[];
       try {

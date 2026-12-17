@@ -10,7 +10,10 @@ import { CID } from "multiformats/cid";
 import { sha256 } from "multiformats/hashes/sha2";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { generateKeyPair } from "@ipab/bundle/pointer/crypto";
+import { artifactType } from "@ipab/bundle/swarm-state/contract";
+import { createJsonBundle } from "@ipab/hub-protocol/unixfs";
 import { IpfsStore } from "@ipab/ipfs-store";
+import { appSchema } from "../src/app-definition.js";
 import { help, runCli, type IO } from "../src/cli.js";
 import {
   HubClient,
@@ -3862,6 +3865,69 @@ describe(
       await expect(
         staleSignedAtClient.fetchVerifiedInfo(),
       ).rejects.toMatchObject({ status: 401, code: "UNAUTHORIZED" });
+
+      // ARCH-009: HubClient.uploadDag traverses Artifact value/previous and App source.cid JSON references
+      const localStore = new IpfsStore({
+        dataDir: join(bigHub.root, "arch009-local-store"),
+      });
+      try {
+        const plainType = { contentType: "application/json" } as const;
+        const sourceCid = await createJsonBundle(localStore, plainType, {
+          src: "app-source-v1",
+        });
+        const prevContentCid = await createJsonBundle(localStore, plainType, {
+          version: 1,
+        });
+        const prevArtifactCid = await createJsonBundle(
+          localStore,
+          artifactType,
+          {
+            value: prevContentCid,
+            timestamp: "2026-12-17T00:00:00.000Z",
+          },
+        );
+        const appCid = await createJsonBundle(localStore, appSchema, {
+          name: "closure-app",
+          version: "1.0.0",
+          entry: "index.js",
+          source: { cid: sourceCid },
+        });
+        const latestArtifactCid = await createJsonBundle(
+          localStore,
+          artifactType,
+          {
+            value: appCid,
+            previous: prevArtifactCid,
+            timestamp: "2026-12-17T00:05:00.000Z",
+          },
+        );
+
+        const uploadRes = await bigClient.uploadDag(
+          localStore,
+          latestArtifactCid,
+        );
+        expect(uploadRes.uploadedBlocks).toBeGreaterThanOrEqual(5);
+        await bigClient.mutateFs([
+          {
+            op: "set",
+            path: "artifacts/closure-app",
+            expectedCid: null,
+            targetCid: latestArtifactCid,
+          },
+        ]);
+        for (const cidToCheck of [
+          latestArtifactCid,
+          appCid,
+          sourceCid,
+          prevArtifactCid,
+          prevContentCid,
+        ]) {
+          const check = await bigClient.hasBlocks([cidToCheck]);
+          expect(check.missing).toEqual([]);
+        }
+      } finally {
+        await localStore.close();
+      }
     });
 
     it("covers hub-cli.ts hub init, hub serve, hub ui, connect, and membership admin human outputs", async () => {

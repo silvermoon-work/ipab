@@ -360,10 +360,10 @@ Web App 模板的所有来源均须显式提供 `webAppDependency`，例如已�
 
 ```powershell
 ipab template render web-app dashboard `
-  --param 'webAppDependency=file:D:/Code/ipab/packages/web-app-sdk'
+  --param 'webAppDependency=<version>'
 ipab bundle build .\templates\web-app --no-import
 ipab template render .\templates\web-app\dist\bundle.car dashboard `
-  --param 'webAppDependency=file:D:/Code/ipab/packages/web-app-sdk'
+  --param 'webAppDependency=<version>'
 ```
 
 模板 CAR 只包含模板数据和项目文件，不包含构建后的 Web App、框架依赖或自己的

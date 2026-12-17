@@ -1,6 +1,4 @@
 import { spawn, type ChildProcess } from "node:child_process";
-import { lstat } from "node:fs/promises";
-import { isAbsolute, resolve } from "node:path";
 import { PassThrough } from "node:stream";
 import { fileURLToPath } from "node:url";
 import type * as AppProtocol from "@ipab/app-protocol/protocol";
@@ -13,8 +11,6 @@ import {
   createShutdownCancelFrame,
   createShutdownRequestFrame,
 } from "./shutdown-negotiation.js";
-import { CID } from "multiformats/cid";
-import { isBuiltinReference, parseBuiltinUri } from "./builtin-uri.js";
 import {
   isLocalSwarm,
   LOCAL_SWARM_URL,
@@ -32,7 +28,11 @@ import {
 } from "./daemon.js";
 import { DaemonClient, type PreparedRun } from "./daemon-client.js";
 import { HostError } from "./host-error.js";
-import { parseNameReference } from "./name-reference.js";
+export {
+  resolveLocalBindingTarget,
+  resolveLocalPathIfPresent,
+  resolveOpenOrExecTarget,
+} from "./local-path-resolve.js";
 import type { ExecutionLogs as ExecutionLogsType } from "./logs.js";
 import { isProcessAlive, killProcessTreeAsync } from "./process-kill.js";
 import type { RegisteredSwarm } from "./state.js";
@@ -301,116 +301,6 @@ export async function openCliClient(
     }),
     close: async () => {},
   };
-}
-
-export async function resolveLocalPathIfPresent(
-  input: string,
-): Promise<string> {
-  if (/^(ipab|ipfs):\/\//i.test(input)) return input;
-  if (isBuiltinReference(input)) {
-    return parseBuiltinUri(input)!.uri;
-  }
-  if (parseNameReference(input)) return input;
-  try {
-    CID.parse(input);
-    return input;
-  } catch {
-    /* Not a CID. */
-  }
-  const candidate = resolve(input);
-  if (
-    input.toLowerCase().endsWith(".car") ||
-    input.startsWith("./") ||
-    input.startsWith("../") ||
-    input.startsWith(".\\") ||
-    input.startsWith("..\\") ||
-    input === "." ||
-    input === ".." ||
-    (isAbsolute(input) && !(input.startsWith("/") && !input.startsWith("//")))
-  ) {
-    return candidate;
-  }
-  try {
-    await lstat(candidate);
-    return candidate;
-  } catch {
-    return input;
-  }
-}
-
-export function resolveLocalBindingTarget(input: string): string {
-  if (/^(ipab|ipfs):\/\//i.test(input)) return input;
-  if (isBuiltinReference(input)) {
-    return parseBuiltinUri(input)?.uri ?? input;
-  }
-  if (parseNameReference(input)) return input;
-  try {
-    CID.parse(input);
-    return input;
-  } catch {
-    /* Not a CID. */
-  }
-  return resolve(input);
-}
-
-export async function resolveOpenOrExecTarget(
-  input: string,
-  explicitSwarm?: string,
-): Promise<string> {
-  if (/^(ipab|ipfs):\/\//i.test(input)) return input;
-  if (isBuiltinReference(input)) {
-    return parseBuiltinUri(input)!.uri;
-  }
-  if (parseNameReference(input)) return input;
-  try {
-    CID.parse(input);
-    return input;
-  } catch {
-    /* Not a CID. */
-  }
-  const candidate = resolve(input);
-  if (
-    input.toLowerCase().endsWith(".car") ||
-    input.startsWith("./") ||
-    input.startsWith("../") ||
-    input.startsWith(".\\") ||
-    input.startsWith("..\\") ||
-    input === "." ||
-    input === ".." ||
-    (isAbsolute(input) && !(input.startsWith("/") && !input.startsWith("//")))
-  ) {
-    try {
-      await lstat(candidate);
-    } catch {
-      throw new HostError(
-        `Local path does not exist: ${candidate}.`,
-        1,
-        "ENOENT",
-      );
-    }
-    return candidate;
-  }
-  if (input.startsWith("/") && !input.startsWith("//")) {
-    try {
-      await lstat(candidate);
-      return candidate;
-    } catch {
-      if (!explicitSwarm) {
-        throw new HostError(
-          `Local path does not exist: ${candidate}. To target a Swarm path, use ipab://<swarm>${input} or pass --swarm.`,
-          1,
-          "ENOENT",
-        );
-      }
-      return input.replace(/^\/+/, "");
-    }
-  }
-  try {
-    await lstat(candidate);
-    return candidate;
-  } catch {
-    return input;
-  }
 }
 
 export function resolveSwarmFromList(

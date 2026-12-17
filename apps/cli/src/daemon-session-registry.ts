@@ -43,7 +43,7 @@ import {
 } from "@modelcontextprotocol/sdk/types.js";
 import { CID } from "multiformats/cid";
 import { sha256 } from "multiformats/hashes/sha2";
-import { resolveLocalPathIfPresent } from "./cli-daemon.js";
+import { resolveLocalPathIfPresent } from "./local-path-resolve.js";
 import {
   requestFrame,
   type OpenPendingDraftDescriptor,

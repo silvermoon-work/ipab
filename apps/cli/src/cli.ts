@@ -1232,7 +1232,7 @@ async function performCli(
       ] = await Promise.all([
         import("./builtins.js"),
         import("./daemon.js"),
-        import("./swarm.js"),
+        import("./daemon-bootstrap.js"),
         import("./skills.js"),
       ]);
       const builtins = await builtinContent();

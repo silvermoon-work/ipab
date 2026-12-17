@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { LOCAL_SWARM_ALIAS, LOCAL_SWARM_URL } from "../src/config.js";
 import { daemonClientEndpoint, serveDaemon } from "../src/daemon.js";
 import { DaemonClient } from "../src/daemon-client.js";
-import { swarmDaemon } from "../src/swarm.js";
+import { swarmDaemon } from "../src/daemon-bootstrap.js";
 import { emptySyncState, type DaemonStatusSnapshot } from "../src/daemon-ui.js";
 import {
   createLocalWorkflowEnv,

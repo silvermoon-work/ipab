@@ -3,7 +3,6 @@ import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 import {
-  isVerifiedPrivateDirectory,
   protectedPath,
   protectedPaths,
   secureNew,
@@ -31,8 +30,7 @@ export async function privateDirectory(
     if (!nodeError(cause, "ENOENT")) throw cause;
     try {
       await mkdir(path, { mode: 0o700 });
-      const inherit = await isVerifiedPrivateDirectory(parent);
-      await secureNew(path, true, inherit ? { inherit: true } : undefined);
+      await secureNew(path, true);
     } catch (error) {
       if (!nodeError(error, "EEXIST")) throw error;
     }

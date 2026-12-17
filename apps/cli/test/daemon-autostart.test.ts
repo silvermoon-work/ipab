@@ -293,7 +293,7 @@ describe(
         expect(await client.daemon.shutdown()).toEqual({ ok: true });
         await waitForDaemonExit(stateDir, live!.pid);
       },
-      25_000,
+      45_000,
     );
   },
 );

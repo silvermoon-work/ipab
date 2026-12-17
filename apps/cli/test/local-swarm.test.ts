@@ -688,7 +688,6 @@ describe("built-in local Swarm", { tags: ["mock"] }, () => {
             state,
             store: work.store,
             env,
-            listen: "loopback",
             syncInterval: 60,
           },
           LOCAL_SWARM_URL,

@@ -3674,7 +3674,7 @@ describe(
             // CLI config set & skill show --refresh
             await cli(
               ownerState,
-              ["config", "set", "swarm.listen", "loopback"],
+              ["config", "set", "swarm.cacheTtl", "120"],
               { env: ownerEnv },
             );
             await cli(ownerState, ["skill", "list", "--refresh"], {

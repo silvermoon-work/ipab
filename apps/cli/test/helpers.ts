@@ -337,23 +337,6 @@ export function record(
   };
 }
 
-export function seedDisplayPin(state: State, name: string, cid: string): void {
-  const pin = {
-    name,
-    cid,
-    owner: `display-fixture:${name}`,
-    status: "ready",
-    metadata: {
-      kind: "bundle",
-      title: "Fixture App",
-      schemaCid: appSchemaCid.toString(),
-    },
-  };
-  state.db
-    .prepare("INSERT INTO legacy_named_pins VALUES (?,?,?)")
-    .run(name, pin.owner, JSON.stringify(pin));
-}
-
 export async function cli(
   directory: string,
   args: string[],

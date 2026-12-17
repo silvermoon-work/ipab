@@ -9,8 +9,6 @@ export type ConfigKey =
   | "console.cid"
   | "daemon.uiPort"
   | "swarm.default"
-  | "swarm.listen"
-  | "swarm.pivot"
   | "swarm.cacheTtl"
   | "swarm.syncInterval"
   | "swarm.forceRefresh"
@@ -52,8 +50,6 @@ export const defaults: Record<ConfigKey, ConfigValue> = {
   "console.cid": null,
   "daemon.uiPort": 0,
   "swarm.default": LOCAL_SWARM_URL,
-  "swarm.listen": "lan",
-  "swarm.pivot": false,
   "swarm.cacheTtl": 300,
   "swarm.syncInterval": 60,
   "swarm.forceRefresh": false,
@@ -66,8 +62,6 @@ export const defaults: Record<ConfigKey, ConfigValue> = {
 const environments: Partial<Record<ConfigKey, string>> = {
   "console.cid": "IPAB_CONSOLE_CID",
   "daemon.uiPort": "IPAB_DAEMON_UI_PORT",
-  "swarm.listen": "IPAB_SWARM_LISTEN",
-  "swarm.pivot": "IPAB_SWARM_PIVOT",
   "swarm.cacheTtl": "IPAB_SWARM_CACHE_TTL",
   "swarm.syncInterval": "IPAB_SWARM_SYNC_INTERVAL",
   "swarm.forceRefresh": "IPAB_SWARM_FORCE_REFRESH",
@@ -145,16 +139,10 @@ export function parseValue(
       return key === "swarm.default" ||
         key === "swarm.cacheTtl" ||
         key === "swarm.syncInterval" ||
-        key === "swarm.forceRefresh" ||
-        key === "swarm.pivot" ||
-        key === "swarm.listen"
+        key === "swarm.forceRefresh"
         ? defaults[key]
         : null;
-    if (
-      key === "history.enabled" ||
-      key === "swarm.forceRefresh" ||
-      key === "swarm.pivot"
-    ) {
+    if (key === "history.enabled" || key === "swarm.forceRefresh") {
       if (value === "true") return true;
       if (value === "false") return false;
     }
@@ -214,13 +202,9 @@ export function parseValue(
       `${key} requires an integer number of seconds from ${minimum} to 86400.`,
     );
   }
-  if (key === "swarm.forceRefresh" || key === "swarm.pivot") {
+  if (key === "swarm.forceRefresh") {
     if (typeof value === "boolean") return value;
     syntax(`${key} requires true or false.`);
-  }
-  if (key === "swarm.listen") {
-    if (value === "lan" || value === "loopback") return value;
-    syntax("swarm.listen requires lan or loopback.");
   }
   if (key.startsWith("swarm.") && value === null) return null;
   if (key === "swarm.default" && typeof value === "string") {

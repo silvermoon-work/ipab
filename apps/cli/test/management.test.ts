@@ -1148,32 +1148,16 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
     const res = await cli(work.stateDir, args);
     expect(res.code).toBe(2);
   });
-  it("rejects removed RPC flags and environment, and explicitly resets legacy configuration", async () => {
+  it("rejects removed RPC flags, config keys, and environment variables", async () => {
     const configPath = join(work.root, "store.json");
     await writeFile(configPath, JSON.stringify(work.store.configuration));
     vi.stubEnv("TASK_CONTENT_CONFIG", configPath);
-    const state = new State(work.stateDir);
-    state.db
-      .prepare("INSERT INTO config VALUES (?,?)")
-      .run("store.rpc", JSON.stringify("http://localhost:5001"));
-    state.close();
-    const unsupported = await cli(work.stateDir, ["store", "usage"]);
-    expect(unsupported.code).toBe(1);
-    expect(unsupported.err).toContain("ipab config reset store.rpc");
-    const reset = await cli(work.stateDir, [
+    const resetLegacy = await cli(work.stateDir, [
       "config",
       "reset",
       "store.rpc",
-      "--json",
     ]);
-    expect(reset.code).toBe(0);
-    expect(JSON.parse(reset.out) as unknown).toEqual({ reset: ["store.rpc"] });
-    const reopened = new State(work.stateDir);
-    try {
-      expect(reopened.config()).toEqual({});
-    } finally {
-      reopened.close();
-    }
+    expect(resetLegacy.code).toBe(2);
     expect((await cli(work.stateDir, ["store", "usage"])).code).toBe(0);
     expect(() =>
       parse(["--store-rpc", "http://localhost:5001", "store", "gc"]),

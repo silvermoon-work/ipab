@@ -3846,11 +3846,9 @@ describe("daemon HTTP loopback API and client", { tags: ["unit"] }, () => {
         client.request("PUT", "/v1/host/config/history.limit", { value: {} }),
       ).rejects.toMatchObject({ exitCode: 2 });
 
-      const legacyReset = await client.host.resetConfig("store.rpc");
-      expect(legacyReset).toMatchObject({
-        key: "store.rpc",
-        legacyReset: true,
-      });
+      await expect(
+        client.request("DELETE", "/v1/host/config/store.rpc"),
+      ).rejects.toMatchObject({ exitCode: 2 });
 
       // /v1/swarms/set was removed
       const swarmUrl =
@@ -4000,10 +3998,10 @@ describe("daemon HTTP loopback API and client", { tags: ["unit"] }, () => {
         client.request("POST", "/v1/swarms/governance/request", {
           swarm: swarmUrl,
         }),
-      ).rejects.toMatchObject({ code: "LEGACY_SWARM_RETIRED" });
+      ).rejects.toMatchObject({ code: "UNKNOWN_ACTION" });
       await expect(
         client.request("POST", "/v1/swarms/governance/approve", {}),
-      ).rejects.toMatchObject({ code: "LEGACY_SWARM_RETIRED" });
+      ).rejects.toMatchObject({ code: "UNKNOWN_ACTION" });
 
       const metaSpy = vi.spyOn(swarmModule, "swarmHeader");
       const abortErr = new Error("aborted");
@@ -4138,10 +4136,10 @@ describe("daemon HTTP loopback API and client", { tags: ["unit"] }, () => {
       "https://pointer.example/v1/1212121212121212/3434343434343434";
     service!.state.registerSwarm(swarmUrl, "beta");
 
-    // 1. /v1/swarms/replicate is retired
+    // 1. /v1/swarms/replicate has been removed
     await expect(
       client.request("POST", "/v1/swarms/replicate", { swarm: swarmUrl }),
-    ).rejects.toMatchObject({ code: "LEGACY_SWARM_RETIRED" });
+    ).rejects.toMatchObject({ code: "NOT_FOUND" });
 
     // 2. /v1/host/skills/sync daemonSync & quietPreview modes
     const daemonSyncSpy = vi
@@ -4337,7 +4335,7 @@ describe("daemon HTTP loopback API and client", { tags: ["unit"] }, () => {
         client.request("POST", `/v1/swarms/governance/${action}`, {
           swarm: swarmUrl,
         }),
-      ).rejects.toMatchObject({ code: "LEGACY_SWARM_RETIRED" });
+      ).rejects.toMatchObject({ code: "UNKNOWN_ACTION" });
     }
     await expect(
       client.swarms.governance("profile", {

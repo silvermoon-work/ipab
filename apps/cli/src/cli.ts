@@ -1008,10 +1008,7 @@ export function parse(argv: readonly string[]): Parsed {
     case "config set":
     case "config reset": {
       if (result.positional[0] !== undefined) {
-        if (
-          !(path === "config get" && result.positional[0] === "state-dir") &&
-          !(path === "config reset" && result.positional[0] === "store.rpc")
-        ) {
+        if (!(path === "config get" && result.positional[0] === "state-dir")) {
           configKey(result.positional[0]);
         }
       }
@@ -1240,11 +1237,6 @@ async function performCli(
         stateDir,
         cacheTtl: Number(val("swarm.cacheTtl")),
         syncInterval: Number(val("swarm.syncInterval")),
-        listen: val("swarm.listen") === "loopback" ? "loopback" : "lan",
-        ...(items.find((item) => item.key === "swarm.pivot")!.source ===
-        "default"
-          ? {}
-          : { pivot: Boolean(val("swarm.pivot")) }),
         daemonReady: (status, onListen, extra) =>
           serveDaemon(stateDir, {
             port: Number(val("daemon.uiPort")),
@@ -1274,24 +1266,6 @@ async function performCli(
         process.removeListener("SIGINT", interrupt);
         process.removeListener("SIGTERM", interrupt);
       }
-      return 0;
-    }
-
-    // ---- Exempt recovery: config reset store.rpc ----
-    if (
-      parsed.path === "config reset" &&
-      parsed.positional[0] === "store.rpc"
-    ) {
-      const localState = new State(stateDir, [], env);
-      try {
-        localState.resetConfig("store.rpc");
-      } finally {
-        localState.close();
-      }
-      emitDirect(
-        { reset: ["store.rpc"] },
-        "Removed legacy store.rpc configuration.",
-      );
       return 0;
     }
 

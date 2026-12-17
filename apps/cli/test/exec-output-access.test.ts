@@ -1146,18 +1146,11 @@ describe("Idea 202612100543e9be: exec output access, fs cat, direct ipfs://, and
       expect(r.code).toBe(0);
     }
 
-    // Exempt recovery: config reset store.rpc (text and --json)
-    const resetText = await cli(ws.stateDir, ["config", "reset", "store.rpc"], {
+    // Unknown legacy config key store.rpc is rejected
+    const resetLegacy = await cli(ws.stateDir, ["config", "reset", "store.rpc"], {
       env: ws.env,
     });
-    expect(resetText.code).toBe(0);
-    const resetJson = await cli(
-      ws.stateDir,
-      ["config", "reset", "store.rpc", "--json"],
-      { env: ws.env },
-    );
-    expect(resetJson.code).toBe(0);
-    expect(JSON.parse(resetJson.out)).toEqual({ reset: ["store.rpc"] });
+    expect(resetLegacy.code).toBe(2);
 
     // history remove --delete-output interactive confirm & overwrite guard (modified mount skipped)
     const runId = "run-guard-001";

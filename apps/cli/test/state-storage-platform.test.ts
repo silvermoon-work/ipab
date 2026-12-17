@@ -400,11 +400,7 @@ describe("cross-platform state storage preflight", { tags: ["mock"] }, () => {
       put(path, true);
       put(join(path, ".ipab-state-v1"), false);
       put(join(path, "state.sqlite"), false);
-      for (const name of [
-        "swarm-daemon",
-        "swarm-inspections",
-        "swarm-observations",
-      ])
+      for (const name of ["swarm-daemon", "hub", "hub-cache"])
         put(join(path, name), true);
       expect(() => {
         verifyStateStorage(path);
@@ -450,7 +446,7 @@ describe("cross-platform state storage preflight", { tags: ["mock"] }, () => {
     put(join(root, "runtime"), true, 0o775);
     put(join(root, "logs"), true, 0o775);
     put(join(root, "logs", "existing.log"), false, 0o644);
-    put(join(root, "swarm-nodes"), true, 0o700);
+    put(join(root, "hub"), true, 0o700);
     disk.entries.get(root)!.mode = 0o775;
     disk.entries.get(db)!.mode = 0o664;
     expect(prepareStateStorage(root)).toBe(db);

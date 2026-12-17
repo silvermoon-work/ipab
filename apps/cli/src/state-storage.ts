@@ -37,13 +37,7 @@ const files = [
 const directories = [
   "runtime",
   "logs",
-  "kubo-bin",
-  "kubo-cache",
-  "swarm-nodes",
-  "swarm-credentials",
   "swarm-daemon",
-  "swarm-inspections",
-  "swarm-observations",
   "hub",
   "hub-cache",
 ];
@@ -356,11 +350,7 @@ function access(directory: string, initialize: boolean, sealed = false): void {
         join(directory, database),
         names.includes(`${database}-wal`),
       ));
-  if (
-    !managed &&
-    entries.some((e) => e.name !== "kubo-bin" && e.name !== "swarm-daemon")
-  )
-    unsafe();
+  if (!managed && entries.some((e) => e.name !== "swarm-daemon")) unsafe();
 
   if (windows()) {
     const verifiedSubdirs: string[] = [];

@@ -71,7 +71,6 @@ import {
 } from "../src/system-console-sessions.js";
 import {
   listV7ConsoleFs,
-  searchLegacyConsoleFs,
   searchV7ConsoleFs,
   statV7ConsoleFs,
 } from "../src/system-console-fs.js";
@@ -4569,13 +4568,12 @@ describe(
                 signal: sig,
               });
             }
-            return searchLegacyConsoleFs({
+            return searchV7ConsoleFs({
+              state,
               store,
-              names: {
-                "legacy/design-kit": designKit.cid,
-                "legacy/tokens/color.json": colorJson.cid,
-              },
-              verifiedAt: "2026-12-08T01:00:00.000Z",
+              indexKey: params.target.identityKey,
+              fsRootCid: localRoot.cid,
+              skipRootFiles: new Set(),
               q: params.q,
               kind: params.kind,
               limit: params.limit,
@@ -4681,7 +4679,7 @@ describe(
         expect(legacyRes.scope).toBe("entire-swarm");
         expect(legacyRes.total).toBe(1);
         expect(legacyRes.matches[0]).toMatchObject({
-          path: "legacy/design-kit",
+          path: "projects/alpha/design-kit",
           kind: "bundle",
           title: "UI Design Kit",
         });

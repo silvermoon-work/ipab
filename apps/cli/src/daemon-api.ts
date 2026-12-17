@@ -65,11 +65,8 @@ import {
 } from "./system-console.js";
 import { isProcessAlive } from "./process-kill.js";
 import {
-  listLegacyConsoleFs,
   listV7ConsoleFs,
-  searchLegacyConsoleFs,
   searchV7ConsoleFs,
-  statLegacyConsoleFs,
   statV7ConsoleFs,
   type ConsoleFsPreviewContext,
 } from "./system-console-fs.js";
@@ -175,7 +172,6 @@ import {
 } from "./swarm-fs-core.js";
 import {
   commitSwarmPaths,
-  isUnixfsSnapshot,
   listDirectCidPath,
   listSwarmFsPath,
   readSwarmFsSnapshot,
@@ -1722,7 +1718,6 @@ export class DaemonService {
     const items = this.effectiveItems({ includeSecrets });
     const value = (key: ConfigKey) =>
       items.find((item) => item.key === key)!.value;
-    const pivotItem = items.find((item) => item.key === "swarm.pivot")!;
     const store = await this.getStore();
     return {
       store: store.scope(),
@@ -1731,10 +1726,6 @@ export class DaemonService {
       stateDir: this.stateDir,
       cacheTtl: Number(value("swarm.cacheTtl")),
       syncInterval: Number(value("swarm.syncInterval")),
-      listen: value("swarm.listen") === "loopback" ? "loopback" : "lan",
-      ...(pivotItem.source === "default"
-        ? {}
-        : { pivot: Boolean(pivotItem.value) }),
       forceRefresh:
         options.forceRefresh ?? Boolean(value("swarm.forceRefresh")),
       diagnostic: (text) => {
@@ -1833,26 +1824,13 @@ export class DaemonService {
       const snapCtx = await readSwarmFsSnapshot(ctx, configUrl, {
         mode: "local-first",
       });
-      if (isUnixfsSnapshot(snapCtx.snapshot) && snapCtx.snapshot.stateBundle) {
-        return listV7ConsoleFs({
-          store: ctx.store,
-          fsRootCid: CID.parse(snapCtx.snapshot.stateBundle.cid),
-          path,
-          limit,
-          ...(cursor !== undefined ? { cursor } : {}),
-          skipRootFiles: swarmRootSkipFiles(snapCtx.snapshot),
-          source: snapCtx.source,
-          signal,
-          previewContext,
-        });
-      }
-      return listLegacyConsoleFs({
+      return listV7ConsoleFs({
         store: ctx.store,
-        rootCid: snapCtx.rootCid,
-        names: snapCtx.snapshot.names,
+        fsRootCid: CID.parse(snapCtx.snapshot.stateBundle!.cid),
         path,
         limit,
         ...(cursor !== undefined ? { cursor } : {}),
+        skipRootFiles: swarmRootSkipFiles(snapCtx.snapshot),
         source: snapCtx.source,
         signal,
         previewContext,
@@ -1884,24 +1862,14 @@ export class DaemonService {
         const snapCtx = await readSwarmFsSnapshot(ctx, LOCAL_SWARM_URL, {
           mode: "local-first",
         });
-        const statResult =
-          isUnixfsSnapshot(snapCtx.snapshot) && snapCtx.snapshot.stateBundle
-            ? await statV7ConsoleFs({
-                store: ctx.store,
-                fsRootCid: CID.parse(snapCtx.snapshot.stateBundle.cid),
-                path: normalizedPath,
-                skipRootFiles: swarmRootSkipFiles(snapCtx.snapshot),
-                source: snapCtx.source,
-                signal: signal ?? new AbortController().signal,
-              })
-            : await statLegacyConsoleFs({
-                store: ctx.store,
-                rootCid: snapCtx.rootCid,
-                names: snapCtx.snapshot.names,
-                path: normalizedPath,
-                source: snapCtx.source,
-                signal: signal ?? new AbortController().signal,
-              });
+        const statResult = await statV7ConsoleFs({
+          store: ctx.store,
+          fsRootCid: CID.parse(snapCtx.snapshot.stateBundle!.cid),
+          path: normalizedPath,
+          skipRootFiles: swarmRootSkipFiles(snapCtx.snapshot),
+          source: snapCtx.source,
+          signal: signal ?? new AbortController().signal,
+        });
         return {
           exists: true,
           cid: statResult.entry.cid ?? null,
@@ -2183,22 +2151,11 @@ export class DaemonService {
       const snapCtx = await readSwarmFsSnapshot(ctx, configUrl, {
         mode: "local-first",
       });
-      if (isUnixfsSnapshot(snapCtx.snapshot) && snapCtx.snapshot.stateBundle) {
-        return statV7ConsoleFs({
-          store: ctx.store,
-          fsRootCid: CID.parse(snapCtx.snapshot.stateBundle.cid),
-          path,
-          skipRootFiles: swarmRootSkipFiles(snapCtx.snapshot),
-          source: snapCtx.source,
-          signal,
-          previewContext,
-        });
-      }
-      return statLegacyConsoleFs({
+      return statV7ConsoleFs({
         store: ctx.store,
-        rootCid: snapCtx.rootCid,
-        names: snapCtx.snapshot.names,
+        fsRootCid: CID.parse(snapCtx.snapshot.stateBundle!.cid),
         path,
+        skipRootFiles: swarmRootSkipFiles(snapCtx.snapshot),
         source: snapCtx.source,
         signal,
         previewContext,
@@ -2253,25 +2210,12 @@ export class DaemonService {
       const snapCtx = await readSwarmFsSnapshot(ctx, configUrl, {
         mode: "local-first",
       });
-      if (isUnixfsSnapshot(snapCtx.snapshot) && snapCtx.snapshot.stateBundle) {
-        return searchV7ConsoleFs({
-          state: this.state,
-          store: ctx.store,
-          indexKey: configUrl,
-          fsRootCid: CID.parse(snapCtx.snapshot.stateBundle.cid),
-          skipRootFiles: swarmRootSkipFiles(snapCtx.snapshot),
-          q,
-          kind,
-          limit,
-          offset,
-          signal,
-          previewContext,
-        });
-      }
-      return searchLegacyConsoleFs({
+      return searchV7ConsoleFs({
+        state: this.state,
         store: ctx.store,
-        names: snapCtx.snapshot.names,
-        verifiedAt: snapCtx.verifiedAt,
+        indexKey: configUrl,
+        fsRootCid: CID.parse(snapCtx.snapshot.stateBundle!.cid),
+        skipRootFiles: swarmRootSkipFiles(snapCtx.snapshot),
         q,
         kind,
         limit,
@@ -3025,15 +2969,6 @@ export class DaemonService {
           this.handleStoreExport({ ...body, mode: "get" }, signal, diagnostic),
       };
     }
-    if (method === "POST" && pathname === "/v1/swarms/replicate") {
-      return {
-        pattern: "/v1/swarms/replicate",
-        params: {},
-        handler: () => {
-          throw retiredLegacySwarmError("swarm replicate");
-        },
-      };
-    }
     if (method === "POST" && pathname.startsWith("/v1/swarms/governance/")) {
       const action = decodePathSegment(
         pathname.slice("/v1/swarms/governance/".length),
@@ -3247,15 +3182,6 @@ export class DaemonService {
           pattern: "/v1/host/config/:key",
           params: { key: rawKey },
           handler: () => {
-            if (rawKey === "store.rpc") {
-              this.state.resetConfig("store.rpc");
-              return {
-                key: "store.rpc",
-                value: null,
-                source: "default",
-                legacyReset: true,
-              };
-            }
             const key = configKey(rawKey);
             this.state.resetConfig(key);
             const updated = this.effectiveItems().find(
@@ -7513,14 +7439,6 @@ export class DaemonService {
     diagnostic: (text: string, progress?: boolean) => void,
   ): Promise<unknown> {
     switch (action) {
-      case "create":
-      case "request":
-      case "approve":
-      case "pivot-grant":
-      case "export":
-      case "exclude":
-      case "resume":
-        throw retiredLegacySwarmError(`swarm ${action}`);
       case "profile": {
         const swarm = optionalString(body, "swarm");
         if (swarm) throw retiredLegacySwarmError("swarm profile");

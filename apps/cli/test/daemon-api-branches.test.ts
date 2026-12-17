@@ -655,7 +655,7 @@ describe(
         "/v1/swarms/governance/request",
         { swarm: "local", role: "superuser" },
       );
-      expect(badRole.json.code).toBe("LEGACY_SWARM_RETIRED");
+      expect(badRole.json.code).toBe("UNKNOWN_ACTION");
 
       const missingApprove = await reqJson(
         env.baseUrl,
@@ -663,7 +663,7 @@ describe(
         "/v1/swarms/governance/approve",
         {},
       );
-      expect(missingApprove.json.code).toBe("LEGACY_SWARM_RETIRED");
+      expect(missingApprove.json.code).toBe("UNKNOWN_ACTION");
 
       const profileUpdate = await reqJson(
         env.baseUrl,
@@ -820,8 +820,7 @@ describe(
         "DELETE",
         "/v1/host/config/store.rpc",
       );
-      expect(delLegacy.status).toBe(200);
-      expect(delLegacy.json.legacyReset).toBe(true);
+      expect(delLegacy.status).toBe(400);
 
       const delLimit = await reqJson(
         env.baseUrl,
@@ -2085,9 +2084,6 @@ describe(
         );
         expect(prepUnsupported.status).toBe(400);
 
-        // Config swarm.listen=loopback & swarm.pivot=true -> exercises daemon-api L1043 & L1046
-        env.service.state.setConfig("swarm.listen", "loopback");
-        env.service.state.setConfig("swarm.pivot", true);
         await mcp.appAssociate({
           action: "set",
           schemaCid: bundleSchema,

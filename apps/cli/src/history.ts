@@ -283,13 +283,9 @@ export async function recoverInactive(
   state: State,
   factory: StoreFactory = createStore,
 ): Promise<void> {
-  let hasActiveLegacyPinHold = false;
   for (const hold of state.holds()) {
     if (hold.recordId) continue;
-    if (hold.pid !== null && alive(hold.pid)) {
-      if (state.isLegacyPinHoldOwner(hold.owner)) hasActiveLegacyPinHold = true;
-      continue;
-    }
+    if (hold.pid !== null && alive(hold.pid)) continue;
     const store = factory(hold.backend);
     try {
       await store.recoverOwner(
@@ -309,9 +305,6 @@ export async function recoverInactive(
     } finally {
       await store.close();
     }
-  }
-  if (!hasActiveLegacyPinHold) {
-    state.dropLegacyPinTables();
   }
 }
 

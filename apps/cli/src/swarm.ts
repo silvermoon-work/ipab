@@ -88,7 +88,6 @@ import {
   exactCid,
   type Association,
   type LocalSwarmRecord,
-  type SwarmProjection,
 } from "./state.js";
 import {
   privateDirectory,
@@ -96,7 +95,6 @@ import {
   withPrivateLock,
   writePrivate,
 } from "./swarm-files.js";
-import type { MemberRole } from "./swarm-envelope.js";
 import {
   indexV7UnixfsSwarm,
   queryLocalSearchIndex,
@@ -139,18 +137,14 @@ import {
 import { artifactType, type Artifact } from "@ipab/bundle/swarm-state/contract";
 export { artifactType, type Artifact };
 
-export type ListenMode = "lan" | "loopback";
-
 export interface Member {
   publicKey: string;
-  role?: MemberRole;
   peerId: string;
   profileId: string;
   approvalId?: string | null;
   memberId?: string;
   encryptionKey?: string;
   requestId?: string;
-  pivotAuthority?: boolean;
 }
 export interface Organization {
   v: 1;
@@ -212,8 +206,6 @@ export interface SwarmContext {
   diagnostic?: (text: string) => void;
   finishRead?: () => Promise<void>;
   identity?: Identity;
-  listen?: ListenMode;
-  pivot?: boolean;
 }
 
 export function retiredLegacySwarmError(action = "this operation"): HostError {
@@ -1086,7 +1078,7 @@ export async function swarmDaemon(
           startedAt,
           updatedAt: new Date(now).toISOString(),
           uiUrl,
-          listen: context.listen ?? "lan",
+          listen: "loopback",
           syncInterval: context.syncInterval ?? 60,
           swarms,
           logs: logBuffer.entries(),
@@ -1421,7 +1413,6 @@ export interface SwarmHeader {
   source: "cache" | "network";
   verifiedAt: string;
   stateCid: string;
-  projection?: SwarmProjection;
   localSourceReady?: boolean;
 }
 export function missingContent(cause: unknown): boolean {
@@ -1484,11 +1475,6 @@ export async function swarmHeader(
   canonicalSwarmUrl(configUrl);
   if (isLocalSwarm(configUrl)) return readLocalSwarmHeader(context);
   throw retiredLegacySwarmError("reading Swarm HEAD");
-}
-function headerProjection(header: SwarmHeader): SwarmProjection {
-  if (!header.projection)
-    throw new HostError("A verified account projection is required.");
-  return header.projection;
 }
 export async function localHeader(
   context: SwarmContext,
@@ -1804,24 +1790,12 @@ export async function searchNames(
         });
       }
     } else {
-      searched.push({
-        configUrl: swarm.cid,
-        source: header.source,
-        root: header.head.root,
-        valueCid: header.head.cid,
-        verifiedAt: header.verifiedAt,
-      });
-      const found = withState(context, (state) =>
-        state.searchSwarmNames(headerProjection(header), validated.q),
+      throw new HostError(
+        "Unsupported Swarm state format; expected a UnixFS Swarm root.",
+        1,
+        "UNSUPPORTED_SWARM_VERSION",
+        "state",
       );
-      for (const { name, targetCid } of found)
-        matches.push({
-          swarm: swarm.cid,
-          alias: swarm.alias,
-          name,
-          reference: formatNameReference(swarm.cid, name),
-          targetCid,
-        });
     }
   }
   return { matches, swarms: searched };

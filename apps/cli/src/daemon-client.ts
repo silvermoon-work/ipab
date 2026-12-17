@@ -1666,10 +1666,7 @@ export class DaemonClient {
         options,
       ),
 
-    resetConfig: (
-      key: ConfigKey | "store.rpc",
-      options?: DaemonRequestOptions,
-    ) =>
+    resetConfig: (key: ConfigKey, options?: DaemonRequestOptions) =>
       this.request<ConfigItem & { legacyReset?: boolean }>(
         "DELETE",
         `/v1/host/config/${encodeURIComponent(key)}`,

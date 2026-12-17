@@ -58,7 +58,7 @@ function Check-Path($path) {
     if ($attrs -band [IO.FileAttributes]::ReparsePoint) { throw 'Invalid state path' }
     $dir = [bool]($attrs -band [IO.FileAttributes]::Directory)
     $leaf = [IO.Path]::GetFileName($path)
-    $isDir = $path -eq $root -or $leaf -in 'runtime','logs','kubo-bin','kubo-cache','swarm-nodes','swarm-credentials','swarm-daemon','swarm-inspections','swarm-observations','hub','hub-cache'
+    $isDir = $path -eq $root -or $leaf -in 'runtime','logs','swarm-daemon','hub','hub-cache'
     if ($dir -ne $isDir) { throw 'Invalid state type' }
     if ($dir) { $acl = [IO.Directory]::GetAccessControl($path) }
     else { $acl = [IO.File]::GetAccessControl($path) }

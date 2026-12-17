@@ -1248,7 +1248,6 @@ export class DaemonService {
         const baseConfig = await storeConfiguration(gateway ?? null, this.env);
         const created = new IpfsStore({
           ...baseConfig,
-          singleProcessCoordination: true,
           onCoordinationEvent: (event) => {
             this.telemetry.recordCoordination(event);
           },

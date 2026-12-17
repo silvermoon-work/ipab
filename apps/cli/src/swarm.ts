@@ -907,7 +907,6 @@ export async function swarmDaemon(
         );
       const daemonStore = new IpfsStore({
         ...context.store.configuration,
-        singleProcessCoordination: true,
         onCoordinationEvent: (event) => {
           telemetry.recordCoordination(event);
         },

@@ -10,6 +10,7 @@ import {
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { lstat, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import * as dagPb from "@ipld/dag-pb";
 import { encodeSchema, type BundleType } from "@ipab/bundle";
 import {
@@ -29,6 +30,7 @@ import {
   isReservedLocalHost,
 } from "../src/config.js";
 import { State } from "../src/state.js";
+import { DaemonService } from "../src/daemon-api.js";
 import { doctorDevice } from "../src/doctor.js";
 import {
   LOCAL_SWARM_HOLD_OWNER,
@@ -1108,6 +1110,64 @@ describe(
       } finally {
         reopenedState.close();
         await reopenedStore.close();
+      }
+    }, 30000);
+
+    it("ARCH-007: DaemonService.getStore() enforces cross-process mutex.sqlite coordination by default", async () => {
+      const homeDir = join(work.root, "arch007-home");
+      const stateDir = join(work.root, "arch007-daemon-state");
+      await mkdir(homeDir, { recursive: true });
+      const testEnv: NodeJS.ProcessEnv = {
+        ...process.env,
+        HOME: homeDir,
+        USERPROFILE: homeDir,
+        LOCALAPPDATA: join(homeDir, "AppData", "Local"),
+        XDG_CONFIG_HOME: join(homeDir, ".config"),
+      };
+      const service = await DaemonService.create({ stateDir, env: testEnv });
+      let externalMutex: DatabaseSync | undefined;
+      try {
+        const daemonStore = await service.getStore();
+        expect(daemonStore.configuration.singleProcessCoordination).not.toBe(
+          true,
+        );
+        // Trigger retention coordinator creation so mutex.sqlite exists
+        await daemonStore.registerOwnerAsync("arch007-init", []);
+
+        const mutexPath = join(
+          daemonStore.configuration.dataDir,
+          "retention",
+          "mutex.sqlite",
+        );
+        externalMutex = new DatabaseSync(mutexPath);
+        externalMutex.exec("PRAGMA busy_timeout=0");
+        externalMutex.exec("BEGIN IMMEDIATE");
+
+        // Synchronous registerOwner must respect external mutex.sqlite lock
+        expect(() => {
+          daemonStore.registerOwner("arch007-sync-contend", []);
+        }).toThrow(/coordination is unavailable/i);
+
+        // Async registerOwnerAsync must wait until external mutex releases
+        let asyncFinished = false;
+        const pending = daemonStore
+          .registerOwnerAsync("arch007-async-contend", [])
+          .then(() => {
+            asyncFinished = true;
+          });
+        await new Promise((res) => setTimeout(res, 60));
+        expect(asyncFinished).toBe(false);
+
+        externalMutex.exec("ROLLBACK");
+        await pending;
+        expect(asyncFinished).toBe(true);
+      } finally {
+        try {
+          externalMutex?.close();
+        } catch {
+          // ignore
+        }
+        await service.close();
       }
     }, 30000);
   },

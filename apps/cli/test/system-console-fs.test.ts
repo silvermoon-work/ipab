@@ -9,7 +9,9 @@ import { CID } from "multiformats/cid";
 import * as raw from "multiformats/codecs/raw";
 import { sha256 } from "multiformats/hashes/sha2";
 import { afterEach, describe, expect, it } from "vitest";
+import { BundleCardPreviewCache } from "../src/daemon-preview-assets.js";
 import { State } from "../src/state.js";
+import { artifactType, jsonBundle } from "../src/swarm.js";
 import {
   inspectConsoleFsEntry,
   listLegacyConsoleFs,
@@ -68,7 +70,10 @@ async function createEnv(): Promise<{
   return { dir, store, state };
 }
 
-async function createValidBundle(store: IpfsStore): Promise<CID> {
+async function createValidBundle(
+  store: IpfsStore,
+  title = "Sample Bundle",
+): Promise<CID> {
   const schema = await encodeSchema({
     contentType: "application/json",
   });
@@ -78,7 +83,7 @@ async function createValidBundle(store: IpfsStore): Promise<CID> {
   const manifestCid = await putRaw(
     store,
     [
-      'title: "Sample Bundle"',
+      `title: ${JSON.stringify(title)}`,
       'description: "Sample description"',
       "type: .bundle-type.yaml",
       "entry: data.json",
@@ -92,6 +97,135 @@ async function createValidBundle(store: IpfsStore): Promise<CID> {
 }
 
 describe("system-console-fs", { tags: ["unit"] }, () => {
+  it("shows current Artifact content across list, stat and search without changing identity", async () => {
+    const { store, state } = await createEnv();
+    try {
+      const oldContent = await createValidBundle(store, "Old report");
+      const previous = await jsonBundle(store, artifactType, {
+        value: oldContent.toString(),
+        timestamp: VERIFIED_AT,
+      });
+      const previewContext = { previewCache: new BundleCardPreviewCache() };
+      for (const title of ["Current report", "Updated report", "   "]) {
+        const content = await createValidBundle(
+          store,
+          title.trim() || "Untitled report",
+        );
+        if (!title.trim()) {
+          // Valid manifests require titles; exercise missing display metadata at the cache boundary.
+          const preview = await previewContext.previewCache.getOrRead(content, {
+            resolveCid: (cid) => store.block.get(cid.toString()),
+          });
+          previewContext.previewCache.set({ ...preview, title });
+        }
+        const artifact = await jsonBundle(store, artifactType, {
+          value: content.toString(),
+          previous,
+          timestamp: VERIFIED_AT,
+        });
+        const root = await putDir(store, {
+          report: { cid: CID.parse(artifact), size: 200 },
+        });
+        const params = {
+          store,
+          fsRootCid: root,
+          skipRootFiles: new Set<string>(),
+          source: SOURCE,
+          previewContext,
+        };
+        const list = await listV7ConsoleFs({
+          ...params,
+          path: "",
+          limit: 10,
+        });
+        const stat = await statV7ConsoleFs({ ...params, path: "report" });
+        const search = await searchV7ConsoleFs({
+          ...params,
+          state,
+          indexKey: "artifact-titles",
+          q: "report",
+          kind: "bundle",
+          limit: 10,
+          offset: 0,
+        });
+        for (const entry of [
+          list.entries[0],
+          stat.entry,
+          search.matches.find((match) => match.path === "report"),
+        ]) {
+          expect(entry).toMatchObject({
+            name: "report",
+            path: "report",
+            cid: artifact,
+            contentLink: `ipfs://${artifact}`,
+            title: title.trim() || "report",
+            description: "Sample description",
+            available: true,
+            cardPreview: { title: title.trim() || "report" },
+          });
+        }
+      }
+    } finally {
+      state.close();
+      await store.close();
+    }
+  });
+
+  it("marks unreadable current Artifact content unavailable instead of using previous metadata", async () => {
+    const { store, state } = await createEnv();
+    try {
+      const previous = await jsonBundle(store, artifactType, {
+        value: (await createValidBundle(store, "Old report")).toString(),
+        timestamp: VERIFIED_AT,
+      });
+      const missing = CID.createV1(
+        dagPb.code,
+        await sha256.digest(new TextEncoder().encode("unavailable content")),
+      );
+      const artifact = await jsonBundle(store, artifactType, {
+        value: missing.toString(),
+        previous,
+        timestamp: VERIFIED_AT,
+      });
+      const root = await putDir(store, {
+        report: { cid: CID.parse(artifact), size: 200 },
+      });
+      const params = {
+        store,
+        fsRootCid: root,
+        skipRootFiles: new Set<string>(),
+        source: SOURCE,
+      };
+      const list = await listV7ConsoleFs({ ...params, path: "", limit: 10 });
+      const stat = await statV7ConsoleFs({ ...params, path: "report" });
+      const search = await searchV7ConsoleFs({
+        ...params,
+        state,
+        indexKey: "unavailable-artifact",
+        q: "report",
+        kind: "bundle",
+        limit: 10,
+        offset: 0,
+      });
+      for (const entry of [
+        list.entries[0],
+        stat.entry,
+        search.matches.find((match) => match.path === "report"),
+      ]) {
+        expect(entry).toMatchObject({
+          cid: artifact,
+          available: false,
+          title: null,
+          cardPreview: null,
+        });
+        expect(entry?.unavailableReason).toBeTruthy();
+      }
+    } finally {
+      state.close();
+      await store.close();
+    }
+  });
+
   it("inspects missing blocks, plain files, directories, valid bundles, and broken bundles", async () => {
     const { store, state } = await createEnv();
     try {

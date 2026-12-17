@@ -43,7 +43,7 @@ describe(
             if (prop === "exec") {
               return (sql: string) => {
                 executedSql.push(sql);
-                return target.exec(sql);
+                target.exec(sql);
               };
             }
             if (prop === "prepare") {

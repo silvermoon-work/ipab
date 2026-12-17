@@ -3633,13 +3633,18 @@ describe(
       );
       expect(rootExported.directory).toBe(rootExportOut);
 
-      // publishSource overwrite without explicit expect (auto-reads current CID)
-      await bigClient.publishSource("docs/over", plainFile);
+      // publishSource without explicit expect refuses to silently overwrite an occupied path (ISS-004)
+      const firstPub = await bigClient.publishSource("docs/over", plainFile);
+      expect(firstPub.expectedCid).toBeNull();
+      await expect(
+        bigClient.publishSource("docs/over", plainFile),
+      ).rejects.toMatchObject({ status: 409, code: "PATH_CONFLICT" });
       const overwriteRes = await bigClient.publishSource(
         "docs/over",
         plainFile,
+        { expect: firstPub.cid },
       );
-      expect(overwriteRes.expectedCid).toBeTruthy();
+      expect(overwriteRes.expectedCid).toBe(firstPub.cid);
 
       // fetchVerifiedInfo with non-object limits ("bad")
       const nonObjLimitsClient = clientFor(
@@ -4219,6 +4224,82 @@ describe(
       );
       expect(pubByCid.code, pubByCid.err).toBe(0);
       expect(pubByCid.out.trim()).toBe(docCid);
+
+      // ISS-004: publishing to an occupied Hub path without --expect must fail with exit 3 (PATH_CONFLICT)
+      const pubConflict = await invoke(
+        ["fs", "publish", "docs/copy.txt", cliFile],
+        ownerState,
+        ownerEnv,
+      );
+      expect(pubConflict.code).toBe(3);
+      expect(pubConflict.err).toContain("PATH_CONFLICT");
+
+      const pubWithExpect = await invoke(
+        ["fs", "publish", "docs/copy.txt", cliFile, "--expect", docCid],
+        ownerState,
+        ownerEnv,
+      );
+      expect(pubWithExpect.code, pubWithExpect.err).toBe(0);
+      expect(pubWithExpect.out.trim()).toBe(docCid);
+
+      // ISS-005: fs search --all-swarms skips Remote Hub Swarms instead of aborting, while explicit --swarm <hub> still fails
+      const localSeedFile = join(cliRoot, "local-searchable.txt");
+      await writeFile(localSeedFile, "local-hub-mixed-search", "utf8");
+      const seedLocal = await invoke(
+        [
+          "fs",
+          "set",
+          "notes/hub-mixed-search.txt",
+          "--source",
+          localSeedFile,
+          "--swarm",
+          "local",
+        ],
+        ownerState,
+        ownerEnv,
+      );
+      expect(seedLocal.code, seedLocal.err).toBe(0);
+
+      const allSwarmsHuman = await invoke(
+        ["fs", "search", "hub-mixed-search", "--all-swarms"],
+        ownerState,
+        ownerEnv,
+      );
+      expect(allSwarmsHuman.code, allSwarmsHuman.err).toBe(0);
+      expect(allSwarmsHuman.out).toContain("notes/hub-mixed-search.txt");
+      expect(allSwarmsHuman.err).toContain(
+        'skipped Remote Hub Swarm "127-0-0-1"',
+      );
+
+      const allSwarmsJson = await invoke(
+        ["fs", "search", "hub-mixed-search", "--all-swarms", "--json"],
+        ownerState,
+        ownerEnv,
+      );
+      expect(allSwarmsJson.code, allSwarmsJson.err).toBe(0);
+      const parsedAllSearch = JSON.parse(allSwarmsJson.out) as {
+        matches: Array<{ name: string }>;
+        skipped?: Array<{ alias: string | null; code: string }>;
+      };
+      expect(
+        parsedAllSearch.matches.some(
+          (m) => m.name === "notes/hub-mixed-search.txt",
+        ),
+      ).toBe(true);
+      expect(parsedAllSearch.skipped).toEqual([
+        expect.objectContaining({
+          alias: "127-0-0-1",
+          code: "UNSUPPORTED_OPERATION",
+        }),
+      ]);
+
+      const explicitHubSearch = await invoke(
+        ["fs", "search", "hub-mixed-search", "--swarm", "127-0-0-1"],
+        ownerState,
+        ownerEnv,
+      );
+      expect(explicitHubSearch.code).toBe(1);
+      expect(explicitHubSearch.err).toContain("not supported");
 
       const getByCidOut = join(cliRoot, "get-by-cid");
       const getByCid = await invoke(

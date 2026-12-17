@@ -2118,6 +2118,25 @@ describe("runPreparedApp", { tags: ["unit"] }, () => {
       ),
     ).rejects.toThrow(/Local path does not exist/i);
 
+    // ISS-008: non-existent relative paths resolve against caller CWD, while allowAppShortName passes valid short App names through
+    await expect(
+      resolveOpenOrExecTarget("missing-rel-dir/app-bundle", undefined, {
+        allowAppShortName: true,
+      }),
+    ).rejects.toThrow(
+      `Local path does not exist: ${resolve("missing-rel-dir/app-bundle")}.`,
+    );
+    await expect(
+      resolveOpenOrExecTarget("definitely-nonexistent-short-target"),
+    ).rejects.toThrow(
+      `Local path does not exist: ${resolve("definitely-nonexistent-short-target")}.`,
+    );
+    expect(
+      await resolveOpenOrExecTarget("md-editor", "work", {
+        allowAppShortName: true,
+      }),
+    ).toBe("md-editor");
+
     // resolveSwarmFromList: byTrimmedUrl and bySwarmId
     const swarms = [
       {

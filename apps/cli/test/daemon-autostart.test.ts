@@ -211,5 +211,69 @@ describe(
       await waitForDaemonExit(stateDir, live!.pid);
       expect(existsSync(endpointPath)).toBe(false);
     }, 30_000);
+
+    it.skipIf(process.platform !== "win32")(
+      "ISS-010: Start-Process -Wait -RedirectStandardOutput does not hang after `daemon start --json` on Windows",
+      async () => {
+        const outFile = join(workDir, "start-out.txt");
+        const errFile = join(workDir, "start-err.txt");
+        const env: NodeJS.ProcessEnv = {
+          ...process.env,
+          IPAB_DAEMON_IDLE_TIMEOUT_MS: "30000",
+        };
+        delete env.VITEST;
+
+        const psCommand = [
+          "Start-Process",
+          `'${process.execPath.replace(/'/g, "''")}'`,
+          `-ArgumentList @('${mainPath.replace(/'/g, "''")}', '--state-dir', '${stateDir.replace(/'/g, "''")}', 'daemon', 'start', '--json')`,
+          "-Wait",
+          `-RedirectStandardOutput '${outFile.replace(/'/g, "''")}'`,
+          `-RedirectStandardError '${errFile.replace(/'/g, "''")}'`,
+          "-WindowStyle Hidden",
+        ].join(" ");
+
+        const psExit = await new Promise<number | null>((accept, reject) => {
+          const ps = spawn(
+            "powershell.exe",
+            ["-NoProfile", "-NonInteractive", "-Command", psCommand],
+            {
+              env,
+              shell: false,
+              windowsHide: true,
+              stdio: ["ignore", "pipe", "pipe"],
+            },
+          );
+          ps.once("error", reject);
+          ps.once("close", (code) => {
+            accept(code);
+          });
+        });
+        expect(psExit).toBe(0);
+
+        const { readFile } = await import("node:fs/promises");
+        const started = JSON.parse(await readFile(outFile, "utf8")) as {
+          status: string;
+          pid: number;
+          port: number;
+        };
+        spawnedPids.push(started.pid);
+        expect(started.status).toBe("started");
+        expect(started.port).toBeGreaterThan(0);
+
+        const live = await daemonClientEndpoint(stateDir);
+        expect(live).not.toBeNull();
+        expect(live!.pid).toBe(started.pid);
+
+        const client = new DaemonClient({
+          stateDir,
+          endpoint: live!,
+          autoStart: false,
+        });
+        expect(await client.daemon.shutdown()).toEqual({ ok: true });
+        await waitForDaemonExit(stateDir, live!.pid);
+      },
+      25_000,
+    );
   },
 );

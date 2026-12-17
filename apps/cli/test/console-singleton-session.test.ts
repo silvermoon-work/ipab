@@ -268,7 +268,7 @@ describe(
           app: env.consoleCid,
           argv: ["--different"],
         }),
-      ).rejects.toMatchObject({ code: "SESSION_ID_CONFLICT" });
+      ).rejects.toMatchObject({ code: "SESSION_ID_CONFLICT", exitCode: 3 });
       expect(env.prepare).toHaveBeenCalledTimes(2);
     });
 

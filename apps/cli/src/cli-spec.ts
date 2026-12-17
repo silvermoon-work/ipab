@@ -443,7 +443,7 @@ export const COMMAND_SPECS: Readonly<Record<string, CommandSpec>> = {
       "CONTENT  Swarm path, ipab:// URI, ipfs:// URI, CID, or local path",
     ],
     options: [
-      "--app APP      Override the bound App (CID, path, or builtin://<app>)",
+      "--app APP      Override the bound App (name, CID, URI, local path, or builtin://<app>)",
       "--new          Start a new session instead of reusing an existing one",
       "--wait         Wait for the session to exit (Ctrl-C detaches)",
       "--browser      Open the session UI in the browser (default: --browser; pass --no-browser to suppress browser launch)",

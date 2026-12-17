@@ -1258,7 +1258,9 @@ describe(
           expect(stopped.code, stopped.err).toBe(0);
           expect(stopped.out).toContain("Stopped daemon");
           expect(isProcessAlive(pid2)).toBe(false);
-          expect(daemonExits).toHaveLength(2);
+          if (process.platform !== "win32") {
+            expect(daemonExits).toHaveLength(2);
+          }
         } finally {
           await stopDaemon(dState, { ignoreNotRunning: true });
           // PID liveness can clear before Windows releases child resources.

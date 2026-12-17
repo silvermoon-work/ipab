@@ -1173,7 +1173,7 @@ export class State {
         if (currentVersion !== expectedNoteVersion) {
           throw new HostError(
             `Session note version conflict for "${sessionId}": expected ${String(expectedNoteVersion)}, current ${String(currentVersion)}.`,
-            1,
+            3,
             "NOTE_VERSION_CONFLICT",
             "session",
             {

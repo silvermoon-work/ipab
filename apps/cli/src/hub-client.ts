@@ -1699,7 +1699,7 @@ export class HubClient {
       allowRoot: false,
       allowTrailingSlash: false,
     });
-    const { snapshot } = await this.fetchVerifiedInfo({
+    await this.fetchVerifiedInfo({
       ...(options?.signal ? { signal: options.signal } : {}),
     });
 
@@ -1708,19 +1708,10 @@ export class HubClient {
     let targetCid: string;
     let upload: HubUploadDagResult;
     try {
-      if (options?.expect !== undefined) {
-        expectedCid =
-          options.expect === null
-            ? null
-            : CID.parse(options.expect).toV1().toString();
-      } else {
-        const current = await resolveUnixfsPath(
-          store,
-          snapshot.fsRootCid.toV1(),
-          normalized.path,
-        );
-        expectedCid = current ? current.toV1().toString() : null;
-      }
+      expectedCid =
+        options?.expect !== undefined && options.expect !== null
+          ? CID.parse(options.expect).toV1().toString()
+          : null;
 
       const parsedCid = tryParseCidV1(sourcePath);
       if (

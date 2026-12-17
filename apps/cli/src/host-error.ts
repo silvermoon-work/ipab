@@ -12,12 +12,12 @@ export class HostError extends Error {
 }
 
 export function syntax(message: string): never {
-  throw new HostError(
-    `${message} Run ipab --help.`,
-    2,
-    "INVALID_ARGUMENT",
-    "arguments",
-  );
+  const fullMessage = /Run 'ipab(?: [^']+)? --help' for details\.$/u.test(
+    message,
+  )
+    ? message
+    : `${message} Run ipab --help.`;
+  throw new HostError(fullMessage, 2, "INVALID_ARGUMENT", "arguments");
 }
 
 export function object(value: unknown, label: string): Record<string, unknown> {

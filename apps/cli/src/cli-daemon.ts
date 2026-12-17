@@ -355,9 +355,25 @@ export function resolveLocalBindingTarget(input: string): string {
   return resolve(input);
 }
 
+const APP_SHORT_NAME_PATTERN = /^[a-z0-9](?:[a-z0-9._-]{0,62}[a-z0-9])?$/;
+
+function isValidAppShortName(input: string): boolean {
+  if (!APP_SHORT_NAME_PATTERN.test(input) || input.includes("..")) return false;
+  try {
+    return CID.parse(input).version !== 1;
+  } catch {
+    return true;
+  }
+}
+
+export interface ResolveOpenOrExecTargetOptions {
+  readonly allowAppShortName?: boolean;
+}
+
 export async function resolveOpenOrExecTarget(
   input: string,
   explicitSwarm?: string,
+  options?: ResolveOpenOrExecTargetOptions,
 ): Promise<string> {
   if (/^(ipab|ipfs):\/\//i.test(input)) return input;
   if (isBuiltinReference(input)) {
@@ -411,7 +427,17 @@ export async function resolveOpenOrExecTarget(
     await lstat(candidate);
     return candidate;
   } catch {
-    return input;
+    if (options?.allowAppShortName && isValidAppShortName(input)) {
+      return input;
+    }
+    if (input.includes(":")) {
+      return input;
+    }
+    throw new HostError(
+      `Local path does not exist: ${candidate}.`,
+      1,
+      "ENOENT",
+    );
   }
 }
 

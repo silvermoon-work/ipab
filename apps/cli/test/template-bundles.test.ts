@@ -892,6 +892,12 @@ describe("Template rendering", { tags: ["unit"] }, () => {
         flag: { type: "boolean", required: true },
       },
     });
+    expect(() => templateParameters(parsed, "demo", [])).toThrow(
+      expect.objectContaining({
+        exitCode: 2,
+        code: "INVALID_ARGUMENT",
+      }),
+    );
     for (const inputs of [
       [],
       ["unknown=x"],

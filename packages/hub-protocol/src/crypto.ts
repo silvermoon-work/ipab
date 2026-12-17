@@ -81,7 +81,7 @@ interface SubtleEd25519 {
     algorithm: { name: string },
     extractable: boolean,
     usages: string[],
-  ): Promise<CryptoKeyPair>;
+  ): Promise<{ publicKey: CryptoKey; privateKey: CryptoKey }>;
   exportKey(format: string, key: CryptoKey): Promise<ArrayBuffer>;
   importKey(
     format: string,
@@ -211,7 +211,7 @@ async function parseTrustAnchor(
   let raw: Uint8Array;
 
   if (text.startsWith("{")) {
-    const jwk = JSON.parse(text) as JsonWebKey;
+    const jwk = JSON.parse(text) as { kty?: string; crv?: string; x?: string };
     if (jwk.kty !== "OKP" || jwk.crv !== "Ed25519" || !jwk.x) {
       throw new Error("JWK must be an Ed25519 OKP public key");
     }

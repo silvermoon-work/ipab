@@ -13,7 +13,7 @@ import {
   importPublicKeyRaw,
   signEd25519,
   verifyEd25519,
-} from "@ipab/bundle/pointer/crypto";
+} from "./crypto.js";
 
 export interface Identity {
   publicKey: string;

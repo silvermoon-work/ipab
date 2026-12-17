@@ -8,7 +8,7 @@ import { importer } from "ipfs-unixfs-importer";
 import { CID } from "multiformats/cid";
 import { sha256 } from "multiformats/hashes/sha2";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { generateKeyPair } from "@ipab/bundle/pointer/crypto";
+import { generateKeyPair } from "@ipab/hub-protocol/crypto";
 import { artifactType } from "@ipab/bundle/swarm-state/contract";
 import { createJsonBundle } from "@ipab/hub-protocol/unixfs";
 import { IpfsStore } from "@ipab/ipfs-store";

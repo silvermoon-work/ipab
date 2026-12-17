@@ -8,7 +8,7 @@ import * as rawCodec from "multiformats/codecs/raw";
 import { sha256 } from "multiformats/hashes/sha2";
 import { afterEach, describe, expect, it } from "vitest";
 import { openBundle, type BundleType } from "@ipab/bundle";
-import { generateKeyPair } from "@ipab/bundle/pointer/crypto";
+import { generateKeyPair } from "@ipab/hub-protocol/crypto";
 import {
   DEFAULT_SWARM_APP_PATH,
   DEFAULT_SWARM_BINDING_PATH,

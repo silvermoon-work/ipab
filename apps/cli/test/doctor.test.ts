@@ -9,7 +9,7 @@ import * as dagPb from "@ipld/dag-pb";
 import * as rawCodec from "multiformats/codecs/raw";
 import { CID } from "multiformats/cid";
 import { sha256 } from "multiformats/hashes/sha2";
-import { valueCid } from "@ipab/bundle/pointer/scope";
+import { valueCid } from "../src/local-head.js";
 import { IpfsStore } from "@ipab/ipfs-store";
 import { doctorDevice, doctorText } from "../src/doctor.js";
 import { State } from "../src/state.js";
@@ -17,7 +17,7 @@ import { LOCAL_SWARM_HOLD_OWNER } from "../src/swarm.js";
 import { processIO, runCli } from "../src/cli.js";
 import type * as Identities from "../src/identity.js";
 import type * as StateStorage from "../src/state-storage.js";
-import type * as Protection from "@ipab/bundle/pointer/protected-files";
+import type * as Protection from "@ipab/hub-protocol/node/protected-files";
 import type * as BundledSkills from "../src/bundled-skills.js";
 
 vi.mock("../src/bundled-skills.js", () => ({
@@ -42,7 +42,7 @@ vi.mock("../src/state-storage.js", async (original) => ({
   prepareStateStorage: ports.prepare,
   openStateStorage: ports.prepare,
 }));
-vi.mock("@ipab/bundle/pointer/protected-files", async (original) => ({
+vi.mock("@ipab/hub-protocol/node/protected-files", async (original) => ({
   ...(await original<typeof Protection>()),
   requireAccountOnlyMany: () => Promise.resolve(),
 }));

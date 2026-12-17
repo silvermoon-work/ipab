@@ -2,7 +2,7 @@ import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { generateKeyPair } from "@ipab/bundle/pointer/crypto";
+import { generateKeyPair } from "@ipab/hub-protocol/crypto";
 import { signHubHttpRequest, type Identity } from "@ipab/hub-protocol";
 import { runHubCli } from "../src/cli.js";
 

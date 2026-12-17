@@ -8,8 +8,8 @@ import {
   readProtected,
   saveProtected,
   type FileAccessIO,
-} from "../src/pointer/protected-files.js";
-import { runtime } from "../src/pointer/node-runtime.js";
+} from "../src/node/protected-files.js";
+import { runtime } from "../src/node/node-runtime.js";
 
 vi.mock("node:fs/promises", () => ({
   lstat: vi.fn(),

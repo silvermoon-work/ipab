@@ -27,7 +27,7 @@ import {
 } from "@ipab/ipfs-store";
 import { Ownership } from "./history.js";
 import { publicationSource } from "./publish-source.js";
-import { uniqueId, valueCid, type Variable } from "@ipab/bundle/pointer/scope";
+import { uniqueId, valueCid, type Variable } from "./local-head.js";
 import { HostError, object, message, syntax } from "./errors.js";
 import {
   accountIdentity,

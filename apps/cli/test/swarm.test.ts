@@ -3,7 +3,8 @@ import * as dagCbor from "@ipld/dag-cbor";
 import { CID } from "multiformats/cid";
 import { sha256 } from "multiformats/hashes/sha2";
 import { IpfsStore } from "@ipab/ipfs-store";
-import { uniqueId, uniqueResourceId } from "@ipab/bundle/pointer/scope";
+import { randomBytes, toHex } from "@ipab/hub-protocol/crypto";
+import { uniqueId } from "../src/local-head.js";
 import {
   canonicalSwarmUrl,
   formalName,
@@ -38,6 +39,7 @@ import { app, content, fixture, importFiles } from "./helpers.js";
 
 describe("onboarding protocol and content", { tags: ["unit"] }, () => {
   it("accepts configuration URLs and encoded cross-device references without lowercasing identity", () => {
+    const uniqueResourceId = () => toHex(randomBytes(8));
     const url = `https://service.example/v1/${uniqueResourceId()}/${uniqueResourceId()}`;
     expect(canonicalSwarmUrl(url)).toBe(url);
     expect(

@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { CID } from "multiformats/cid";
 import * as rawCodec from "multiformats/codecs/raw";
 import { sha256 } from "multiformats/hashes/sha2";
-import { generateKeyPair } from "@ipab/bundle/pointer/crypto";
+import { generateKeyPair } from "../src/crypto.js";
 import {
   AUTH_TIMESTAMP_SKEW_MS,
   DEFAULT_HUB_LIMITS,

@@ -9,9 +9,9 @@ import {
   requireAccountOnlyDirectory,
   requireAccountOnlyMany,
   type FileAccessIO,
-} from "../src/pointer/protected-files.js";
+} from "../src/node/protected-files.js";
 
-vi.mock("../src/pointer/node-runtime.js", () => ({
+vi.mock("../src/node/node-runtime.js", () => ({
   runtime: {
     process: {
       platform: "win32",

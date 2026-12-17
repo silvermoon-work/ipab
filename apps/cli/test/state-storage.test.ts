@@ -24,7 +24,7 @@ import { isVerifiedPrivateDirectory } from "../src/private-parent-cache.js";
 import {
   protectAccountOnly,
   requireAccountOnlyMany,
-} from "@ipab/bundle/pointer/protected-files";
+} from "@ipab/hub-protocol/node/protected-files";
 
 const isWindows = process.platform === "win32";
 const sqlite = ["state.sqlite", "state.sqlite-wal", "state.sqlite-shm"];

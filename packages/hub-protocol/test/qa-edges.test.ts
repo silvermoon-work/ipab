@@ -5,7 +5,7 @@ import { CID } from "multiformats/cid";
 import * as rawCodec from "multiformats/codecs/raw";
 import { sha256 } from "multiformats/hashes/sha2";
 import { afterEach, describe, expect, it } from "vitest";
-import { generateKeyPair } from "@ipab/bundle/pointer/crypto";
+import { generateKeyPair } from "../src/crypto.js";
 import { IpfsStore } from "@ipab/ipfs-store";
 import {
   AUTH_TIMESTAMP_SKEW_MS,

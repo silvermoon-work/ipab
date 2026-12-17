@@ -26,8 +26,8 @@ import * as dagCbor from "@ipld/dag-cbor";
 import * as dagPb from "@ipld/dag-pb";
 import { CID } from "multiformats/cid";
 import { bundleLimits } from "@ipab/bundle";
-import { generateKeyPair } from "@ipab/bundle/pointer/crypto";
-import { protectAccountOnly } from "@ipab/bundle/pointer/protected-files";
+import { generateKeyPair } from "@ipab/hub-protocol/crypto";
+import { protectAccountOnly } from "@ipab/hub-protocol/node/protected-files";
 import {
   DEFAULT_SWARM_APP_PATH,
   DEFAULT_SWARM_BINDING_PATH,

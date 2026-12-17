@@ -3,7 +3,7 @@ import * as dagPb from "@ipld/dag-pb";
 import { UnixFS } from "ipfs-unixfs";
 import { CID } from "multiformats/cid";
 import type { IpfsStore } from "@ipab/ipfs-store";
-import type { Variable } from "@ipab/bundle/pointer/scope";
+import type { Variable } from "./local-head.js";
 import { isLocalSwarm } from "./config.js";
 import { HostError, message, syntax } from "./errors.js";
 import { exactCid } from "./state.js";

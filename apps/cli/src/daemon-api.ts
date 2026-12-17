@@ -6345,7 +6345,10 @@ export class DaemonService {
     const entry = optionalBoolean(body, "entry") ?? false;
     const raw = optionalBoolean(body, "raw") ?? false;
     const refresh = optionalBoolean(body, "refresh");
-    const unwrapBundleEntry = entry || !raw;
+    const isSwarmRootPath =
+      resolved.mode === "swarm" &&
+      (resolved.path === "" || resolved.path === "/");
+    const unwrapBundleEntry = entry || (!raw && !isSwarmRootPath);
 
     if (
       (resolved.mode === "swarm" && resolved.target.kind === "hub") ||

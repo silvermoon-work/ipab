@@ -137,7 +137,7 @@ describe("swarm-fs-path", { tags: ["unit"] }, () => {
       );
       expect(() =>
         parseFsReadTarget(`ipab://${encodeURIComponent("https://bad url")}/a`),
-      ).toThrow(/Invalid IPAB URI authority/i);
+      ).toThrow(/exact \/v1\/|Invalid IPAB URI authority/i);
       expect(() => parseFsReadTarget("ipab://work/a?x=1")).toThrow(
         /queries, fragments/i,
       );

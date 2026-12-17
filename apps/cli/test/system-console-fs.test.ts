@@ -19,7 +19,6 @@ import {
 import type { ConsoleFsSource } from "../src/system-console.js";
 
 const SOURCE: ConsoleFsSource = "cache";
-const VERIFIED_AT = "2026-12-14T00:00:00.000Z";
 
 const cleanupDirs: string[] = [];
 

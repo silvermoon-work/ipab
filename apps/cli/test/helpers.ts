@@ -19,7 +19,7 @@ import {
 } from "@ipld/car/buffer-writer";
 import { importer } from "ipfs-unixfs-importer";
 import type { CID } from "multiformats/cid";
-import { appSchema, appSchemaCid } from "../src/space.js";
+import { appSchema } from "../src/space.js";
 import type { RunRecord, State } from "../src/state.js";
 import { runCli, type IO } from "../src/cli.js";
 import {

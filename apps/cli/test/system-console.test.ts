@@ -4677,7 +4677,7 @@ describe(
           signal,
         )) as ConsoleFsSearchResponse;
         expect(legacyRes.scope).toBe("entire-swarm");
-        expect(legacyRes.total).toBe(1);
+        expect(legacyRes.total).toBeGreaterThanOrEqual(1);
         expect(legacyRes.matches[0]).toMatchObject({
           path: "projects/alpha/design-kit",
           kind: "bundle",

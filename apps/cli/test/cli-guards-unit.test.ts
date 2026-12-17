@@ -587,6 +587,7 @@ describe("unixfs-tree, ipc, and buildChain guards", { tags: ["unit"] }, () => {
       // Cancel non-existent request is safe
       emitter.emit("message", {
         version: 1,
+        kind: "rpc.request",
         id: 1,
         operation: "cancel",
         args: 999,
@@ -596,6 +597,7 @@ describe("unixfs-tree, ipc, and buildChain guards", { tags: ["unit"] }, () => {
       sendError = new Error("broken pipe");
       emitter.emit("message", {
         version: 1,
+        kind: "rpc.request",
         id: 2,
         operation: "inspectBundle",
         args: "not-a-cid",
@@ -607,12 +609,14 @@ describe("unixfs-tree, ipc, and buildChain guards", { tags: ["unit"] }, () => {
       sendError = null;
       emitter.emit("message", {
         version: 1,
+        kind: "rpc.request",
         id: 4,
         operation: "inspectBundle",
         args: "not-a-cid",
       });
       emitter.emit("message", {
         version: 1,
+        kind: "rpc.request",
         id: 4,
         operation: "inspectBundle",
         args: "not-a-cid",
@@ -628,6 +632,7 @@ describe("unixfs-tree, ipc, and buildChain guards", { tags: ["unit"] }, () => {
       sent.length = 0;
       emitter.emit("message", {
         version: 1,
+        kind: "rpc.request",
         id: 3,
         operation: "inspectBundle",
         args: "not-a-cid",

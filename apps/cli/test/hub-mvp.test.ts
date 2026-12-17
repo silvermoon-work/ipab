@@ -3968,7 +3968,7 @@ describe(
       expect(connHuman.code, connHuman.err).toBe(0);
       expect(connHuman.out).toContain('Connected to Hub Swarm "Human Hub"');
 
-      // Alias conflict on swarm connect with different owner
+      // Alias conflict on swarm connect with different owner -> exitCode 3
       const otherOwner = await newIdentity();
       expect(
         (
@@ -3978,7 +3978,7 @@ describe(
             ownerEnv,
           )
         ).code,
-      ).toBe(1);
+      ).toBe(3);
 
       // Set default swarm (human) and launch hub ui via default swarm & --swarm
       const useHuman = await invoke(
@@ -4028,7 +4028,7 @@ describe(
       expect(joinHuman.code, joinHuman.err).toBe(0);
       expect(joinHuman.out).toContain("Submitted join request");
 
-      // Alias conflict on swarm join with different owner
+      // Alias conflict on swarm join with different owner -> exitCode 3
       expect(
         (
           await invoke(
@@ -4037,7 +4037,7 @@ describe(
             bobEnv,
           )
         ).code,
-      ).toBe(1);
+      ).toBe(3);
 
       // Owner lists requests (human), rejects Bob (human), Bob re-joins, Owner approves with invalid perm -> syntax, then valid --permissions read,write
       const reqHuman = await invoke(

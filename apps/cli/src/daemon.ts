@@ -15,6 +15,7 @@ import { HostError, object } from "./host-error.js";
 import { protectedPath, secureNew } from "./identity.js";
 import { isProcessAlive, killProcessTreeAsync } from "./process-kill.js";
 import { type DaemonStatusSnapshot } from "./daemon-ui.js";
+import { redactText } from "./redaction.js";
 
 const PREVIEW_THUMBNAIL_ROUTE_PREFIX = "/ui/preview/thumbnail/" as const;
 const PREVIEW_SNAPSHOT_ROUTE_PREFIX = "/ui/preview/snapshot/" as const;
@@ -585,7 +586,9 @@ export async function serveDaemon(
       response.setHeader("x-frame-options", "DENY");
       response.setHeader("content-type", "application/json; charset=utf-8");
       const snapshot = options.status ? options.status() : defaultSnapshot();
-      const payload = JSON.stringify(snapshot).split(token).join("[redacted]");
+      const payload = redactText(JSON.stringify(snapshot), [token], {
+        placeholder: "[redacted]",
+      });
       response.writeHead(200);
       response.end(request.method === "HEAD" ? undefined : payload);
       return;

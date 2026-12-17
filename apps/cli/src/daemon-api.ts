@@ -1223,6 +1223,7 @@ export class DaemonService {
   private readonly activeRequests = new Map<AbortController, Promise<void>>();
   private readonly sessionNoteDeleteMutex = new KeyedMutex();
   private readonly deletingSessionCounts = new Map<string, number>();
+  private readonly runtimeSecrets = new Set<string>();
 
   private constructor(
     stateDir: string,
@@ -1486,6 +1487,20 @@ export class DaemonService {
     await service.pruneStaleOpenDrafts().catch(() => {});
     await service.sessionRegistry.init();
     return service;
+  }
+
+  rememberRuntimeSecret(value: string | undefined): void {
+    if (!value || value.length < 4) return;
+    if (this.runtimeSecrets.has(value)) return;
+    if (this.runtimeSecrets.size >= 64) {
+      const oldest = this.runtimeSecrets.values().next().value;
+      if (oldest !== undefined) this.runtimeSecrets.delete(oldest);
+    }
+    this.runtimeSecrets.add(value);
+  }
+
+  collectRuntimeSecrets(): readonly string[] {
+    return [...this.runtimeSecrets];
   }
 
   async pruneStaleOpenDrafts(
@@ -2759,6 +2774,7 @@ export class DaemonService {
           const name = optionalString(body, "name");
           const note = optionalString(body, "note");
           const joinCode = optionalString(body, "joinCode");
+          this.rememberRuntimeSecret(joinCode);
           const alias = optionalString(body, "alias");
           const swarmId = optionalString(body, "swarmId");
           const result = await this.hubManager.join({
@@ -11048,6 +11064,7 @@ export class DaemonService {
       },
 
       swarmJoin: async (params) => {
+        this.rememberRuntimeSecret(params.joinCode);
         const result = await this.hubManager.join(params);
         this.onSwarmChange?.(result.url);
         return { ...result };

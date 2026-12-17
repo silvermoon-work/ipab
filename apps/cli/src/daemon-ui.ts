@@ -1,4 +1,6 @@
-﻿export const daemonLogLimit = 200;
+import { redactText } from "./redaction.js";
+
+export const daemonLogLimit = 200;
 
 export interface DaemonLogEntry {
   seq: number;
@@ -185,14 +187,10 @@ export function redactDaemonText(
   text: string,
   secrets: readonly (string | undefined)[] = [],
 ): string {
-  let sanitized = text;
-  for (const secret of secrets)
-    if (secret) sanitized = sanitized.split(secret).join("[redacted]");
-  sanitized = sanitized.replace(
-    /Bearer\s+[A-Za-z0-9._~+/=-]{8,}/gi,
-    "Bearer [redacted]",
-  );
-  return sanitized.slice(0, 2048);
+  return redactText(text, secrets, {
+    placeholder: "[redacted]",
+    maxLength: 2048,
+  });
 }
 
 export class DaemonLogBuffer {

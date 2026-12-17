@@ -112,6 +112,18 @@ describe("daemon read-only status WebUI", { tags: ["unit"] }, () => {
         ["secret-key"],
       ),
     ).toBe("failed with [redacted] and Bearer [redacted]");
+    const runtimeRedacted = redactDaemonText(
+      "joinCode=jc_secret_01 daemonToken=dt_secret_02 x-ipab-embed-token: emb_secret_03 http://127.0.0.1:9/ui/s/a?viewGrant=vg_secret_04&token=bt_secret_05",
+    );
+    for (const secret of [
+      "jc_secret_01",
+      "dt_secret_02",
+      "emb_secret_03",
+      "vg_secret_04",
+      "bt_secret_05",
+    ]) {
+      expect(runtimeRedacted).not.toContain(secret);
+    }
 
     const buffer = new DaemonLogBuffer(3);
     buffer.push(

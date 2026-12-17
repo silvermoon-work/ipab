@@ -1,16 +1,27 @@
-import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import {
+  mkdirSync,
+  mkdtempSync,
+  realpathSync,
+  rmSync,
+  statSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
+  clearProtectedDiagnosticsCache,
   DIAGNOSTICS_BUSY_TIMEOUT_MS,
   DIAGNOSTICS_SCHEMA_VERSION,
   diagnosticsJournalPath,
+  listHubHealthObservations,
   queryDiagnosticEvents,
   recordDiagnosticEvent,
+  recordHubHealthObservation,
 } from "../src/diagnostics-journal.js";
 import { State, STATE_BUSY_TIMEOUT_MS } from "../src/state.js";
+import { resolveWindowsSystemRoot } from "../src/state-storage-windows.js";
 
 describe(
   "State transaction boundaries and diagnostics-journal gating (ARCH-025)",
@@ -167,6 +178,134 @@ describe(
       expect(page.items).toHaveLength(1);
       expect(page.totalRetained).toBe(2);
       expect(page.nextCursor).not.toBeNull();
+    });
+
+    it("redacts secrets in diagnostics-journal and hub health observations and enforces account-only file permissions (ARCH-059)", () => {
+      mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+      clearProtectedDiagnosticsCache();
+
+      const rawJoinCode = "jc-live-secret-code-9876";
+      const rawBearer = "tok_diag_secret_123456";
+      const rawEmbed = "emb_diag_secret_654321";
+
+      const recorded = recordDiagnosticEvent(
+        stateDir,
+        {
+          source: "daemon-hub",
+          swarm: {
+            alias: "team",
+            url: "https://alice:pw_secret@hub.example.test/?token=url_tok_999",
+            owner: "ed25519:owner",
+            swarmId: "swarm-1",
+          },
+          operation: "hub.join",
+          status: "failed",
+          message: `join failed: Bearer ${rawBearer} joinCode=${rawJoinCode} x-ipab-embed-token: ${rawEmbed}`,
+        },
+        { secrets: [rawJoinCode] },
+      );
+      expect(recorded).not.toBeNull();
+      expect(recorded?.message).not.toContain(rawBearer);
+      expect(recorded?.message).not.toContain(rawJoinCode);
+      expect(recorded?.message).not.toContain(rawEmbed);
+      expect(recorded?.swarm.url).not.toContain("pw_secret");
+      expect(recorded?.swarm.url).not.toContain("url_tok_999");
+
+      recordHubHealthObservation(stateDir, {
+        key: "https://hub.example.test\ned25519:owner",
+        url: "https://hub.example.test/?viewGrant=vg_secret_555",
+        owner: "ed25519:owner",
+        swarmId: "swarm-1",
+        observedAt: new Date().toISOString(),
+        reachability: "error",
+        trust: "denied",
+        read: "denied",
+        write: "unknown",
+        lastSeq: null,
+        lastHeadCid: null,
+        lastSuccessAt: null,
+        lastFailureAt: new Date().toISOString(),
+        errorCode: "UNAUTHORIZED",
+        errorMessage: `rejected joinCode=${rawJoinCode} Bearer ${rawBearer}`,
+      });
+
+      const obs = listHubHealthObservations(stateDir).get(
+        "https://hub.example.test\ned25519:owner",
+      );
+      expect(obs?.url).not.toContain("vg_secret_555");
+      expect(obs?.errorMessage).not.toContain(rawJoinCode);
+      expect(obs?.errorMessage).not.toContain(rawBearer);
+
+      // Verify raw SQLite rows on disk contain zero plaintext secrets.
+      const dbPath = diagnosticsJournalPath(stateDir);
+      const db = new DatabaseSync(dbPath);
+      try {
+        const eventRows = db
+          .prepare("SELECT payload FROM diagnostics_events")
+          .all() as { payload: string }[];
+        const healthRows = db
+          .prepare("SELECT payload FROM hub_health_observations")
+          .all() as { payload: string }[];
+        const allPayloads = [...eventRows, ...healthRows]
+          .map((row) => row.payload)
+          .join("\n");
+        for (const leaked of [
+          rawJoinCode,
+          rawBearer,
+          rawEmbed,
+          "pw_secret",
+          "url_tok_999",
+          "vg_secret_555",
+        ]) {
+          expect(allPayloads).not.toContain(leaked);
+        }
+      } finally {
+        db.close();
+      }
+
+      if (process.platform !== "win32") {
+        expect(statSync(dbPath).mode & 0o777).toBe(0o600);
+      } else {
+        const systemRoot = resolveWindowsSystemRoot(process.env);
+        const checkScript = `
+$ErrorActionPreference = 'Stop'
+$sid = [Security.Principal.WindowsIdentity]::GetCurrent().User
+$sidType = [Security.Principal.SecurityIdentifier]
+$acl = [IO.File]::GetAccessControl($env:IPAB_CHECK_FILE)
+if ($acl.GetOwner($sidType).Value -ne $sid.Value) { throw 'wrong owner' }
+if (!$acl.AreAccessRulesProtected) { throw 'unprotected acl' }
+$rules = $acl.GetAccessRules($true, $true, $sidType)
+if ($rules.Count -eq 0) { throw 'no rules' }
+foreach ($rule in $rules) {
+  if ($rule.AccessControlType -ne 'Allow' -or $rule.IdentityReference.Value -ne $sid.Value) {
+    throw 'foreign ace'
+  }
+}
+'OK'
+`;
+        const output = execFileSync(
+          join(
+            systemRoot,
+            "System32",
+            "WindowsPowerShell",
+            "v1.0",
+            "powershell.exe",
+          ),
+          [
+            "-NoLogo",
+            "-NoProfile",
+            "-NonInteractive",
+            "-EncodedCommand",
+            Buffer.from(checkScript, "utf16le").toString("base64"),
+          ],
+          {
+            windowsHide: true,
+            encoding: "utf8",
+            env: { ...process.env, IPAB_CHECK_FILE: dbPath },
+          },
+        );
+        expect(output.trim()).toBe("OK");
+      }
     });
   },
 );

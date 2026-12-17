@@ -1,8 +1,9 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
-import { mkdir, open, rename, stat } from "node:fs/promises";
+import { mkdir, open, rename, stat, unlink } from "node:fs/promises";
 import { dirname } from "node:path";
 import { performance } from "node:perf_hooks";
+import { setTimeout as delay } from "node:timers/promises";
 import type { DatabaseSync, StatementSync } from "node:sqlite";
 import {
   redactDaemonText,
@@ -17,6 +18,7 @@ import {
   type TelemetryRequestStatus,
   type TelemetrySource,
 } from "./daemon-ui.js";
+import { redactText } from "./redaction.js";
 
 export type {
   DaemonActiveTask,
@@ -184,6 +186,57 @@ function pushBounded<T>(items: T[], entry: T, limit: number): void {
   if (items.length > limit) {
     items.splice(0, items.length - limit);
   }
+}
+
+function isTransientRenameError(cause: unknown): boolean {
+  const code =
+    typeof cause === "object" && cause !== null && "code" in cause
+      ? (cause as { code?: unknown }).code
+      : undefined;
+  return code === "EPERM" || code === "EBUSY" || code === "EACCES";
+}
+
+export async function rotateLogFileWithRetry(
+  sourcePath: string,
+  rotatedPath: string,
+  options: {
+    readonly maxAttempts?: number;
+    readonly baseDelayMs?: number;
+    readonly renameFn?: (from: string, to: string) => Promise<void>;
+    readonly unlinkFn?: (target: string) => Promise<void>;
+    readonly sleepFn?: (ms: number) => Promise<void>;
+  } = {},
+): Promise<void> {
+  const maxAttempts = Math.max(1, options.maxAttempts ?? 5);
+  const baseDelayMs = Math.max(0, options.baseDelayMs ?? 20);
+  const doRename = options.renameFn ?? rename;
+  const doUnlink = options.unlinkFn ?? unlink;
+  const doSleep =
+    options.sleepFn ??
+    (async (ms: number) => {
+      if (ms > 0) await delay(ms);
+    });
+
+  let lastError: unknown;
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      await doRename(sourcePath, rotatedPath);
+      return;
+    } catch (cause) {
+      lastError = cause;
+      if (!isTransientRenameError(cause) || attempt >= maxAttempts) {
+        throw cause;
+      }
+      // On Windows, replacing an existing rotated log file can transiently fail with EPERM/EBUSY.
+      try {
+        await doUnlink(rotatedPath);
+      } catch {
+        // Ignore missing/locked rotated file and retry rename after backoff.
+      }
+      await doSleep(baseDelayMs * attempt);
+    }
+  }
+  throw lastError;
 }
 
 export class DaemonTelemetry {
@@ -628,7 +681,7 @@ export class DaemonTelemetry {
     if (!targetPath) return;
 
     const rawLine = JSON.stringify(record);
-    const sanitizedLine = `${redactDaemonText(rawLine, this.getSecrets())}\n`;
+    const sanitizedLine = `${redactText(rawLine, this.getSecrets(), { placeholder: "[redacted]" })}\n`;
     const byteLength = Buffer.byteLength(sanitizedLine, "utf8");
 
     this.writeChain = this.writeChain.then(async () => {
@@ -637,10 +690,10 @@ export class DaemonTelemetry {
         try {
           const info = await stat(targetPath);
           if (info.size > 0 && info.size + byteLength > this.maxLogBytes) {
-            await rename(targetPath, `${targetPath}.1`);
+            await rotateLogFileWithRetry(targetPath, `${targetPath}.1`);
           }
         } catch {
-          // File does not exist yet or cannot be stat'd; proceed to append.
+          // File does not exist yet or cannot be rotated; proceed to append.
         }
         const handle = await open(targetPath, "a", 0o600);
         try {

@@ -192,6 +192,13 @@ export interface SwarmContext {
     status?: () => DaemonStatusSnapshot,
     onListen?: (info: { port: number; url: string }) => void,
     options?: {
+      onEndpoint?: (info: {
+        pid: number;
+        port: number;
+        url: string;
+        stateDir: string;
+        token: string;
+      }) => void;
       apiHandler?: DaemonApiHandler;
       mcpHandler?: DaemonApiHandler;
       browserHostHandler?: DaemonApiHandler;
@@ -994,10 +1001,14 @@ export async function swarmDaemon(
       const startedAt = new Date().toISOString();
       const logBuffer = new DaemonLogBuffer();
       let uiUrl = "";
+      let daemonToken: string | undefined;
       let localSync: DaemonSyncState = emptySyncState();
       let nextLocalSync = Date.now() + (context.syncInterval ?? 60) * 1000;
+      let collectRuntimeSecrets: () => readonly string[] = () => [];
       const collectSecrets = (): (string | undefined)[] => [
         context.identity?.privateKey,
+        daemonToken,
+        ...collectRuntimeSecrets(),
       ];
       const telemetry = new DaemonTelemetry({
         env: context.env,
@@ -1070,6 +1081,7 @@ export async function swarmDaemon(
         onSwarmChange: wakeDaemonLoop,
         ...(context.fetch ? { fetch: context.fetch } : {}),
       });
+      collectRuntimeSecrets = () => daemonService.collectRuntimeSecrets();
       const shutdownController = new AbortController();
       const shutdownRequested = () => shutdownController.signal.aborted;
       const effectiveSignal = AbortSignal.any([
@@ -1150,6 +1162,9 @@ export async function swarmDaemon(
           daemonService.setDaemonPort(port);
         },
         {
+          onEndpoint: (info) => {
+            daemonToken = info.token;
+          },
           apiHandler: createDaemonApiHandler(daemonService),
           mcpHandler: createDaemonMcpHandler(daemonMcpServer),
           browserHostHandler: createDaemonBrowserHostHandler(

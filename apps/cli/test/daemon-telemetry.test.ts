@@ -7,6 +7,7 @@ import {
   DaemonTelemetry,
   normalizeSqlFingerprint,
   resolveTelemetryThresholds,
+  rotateLogFileWithRetry,
   telemetryLogFilename,
 } from "../src/daemon-telemetry.js";
 
@@ -314,6 +315,54 @@ describe(
       expect(
         (JSON.parse(activeLog.trim().split("\n")[0]!) as { kind: string }).kind,
       ).toBe("sql");
+    });
+
+    it("retries transient Windows EBUSY/EPERM rename failures during telemetry log rotation (ARCH-059)", async () => {
+      let renameCalls = 0;
+      let unlinkCalls = 0;
+      const sleeps: number[] = [];
+
+      await rotateLogFileWithRetry("telemetry.log", "telemetry.log.1", {
+        maxAttempts: 4,
+        baseDelayMs: 5,
+        renameFn: () => {
+          renameCalls++;
+          if (renameCalls < 3) {
+            const err = new Error("busy") as NodeJS.ErrnoException;
+            err.code = renameCalls === 1 ? "EBUSY" : "EPERM";
+            return Promise.reject(err);
+          }
+          return Promise.resolve();
+        },
+        unlinkFn: () => {
+          unlinkCalls++;
+          return Promise.resolve();
+        },
+        sleepFn: (ms) => {
+          sleeps.push(ms);
+          return Promise.resolve();
+        },
+      });
+
+      expect(renameCalls).toBe(3);
+      expect(unlinkCalls).toBe(2);
+      expect(sleeps).toEqual([5, 10]);
+
+      // Non-transient errors fail immediately without retry.
+      let nonTransientCalls = 0;
+      await expect(
+        rotateLogFileWithRetry("a", "b", {
+          maxAttempts: 3,
+          renameFn: () => {
+            nonTransientCalls++;
+            const err = new Error("missing") as NodeJS.ErrnoException;
+            err.code = "ENOENT";
+            return Promise.reject(err);
+          },
+          sleepFn: () => Promise.resolve(),
+        }),
+      ).rejects.toThrow("missing");
+      expect(nonTransientCalls).toBe(1);
     });
 
     it("covers long SQL fingerprint truncation, coordination errors, and statement error paths", async () => {

@@ -2,7 +2,7 @@ import { openBundle } from "@ipab/bundle";
 import { CID } from "multiformats/cid";
 import type { BuiltinAppEntry } from "./builtins.js";
 import { LOCAL_SWARM_URL } from "./config.js";
-import { redactSensitiveText } from "./logs.js";
+import { redactText } from "./redaction.js";
 import { inspectBlockMetadata } from "./swarm-fs-core.js";
 
 export const LOCAL_BUNDLE_META_CACHE_MAX_ENTRIES = 256;
@@ -274,53 +274,15 @@ const SENSITIVE_SEPARATE_FLAGS = new Set([
   "-p",
   "--passphrase",
   "--private-key",
+  "--join-code",
+  "--joincode",
 ]);
-
-const LONG_SENSITIVE_ARG_PATTERN =
-  /(?:bearer|token|secret|password|passwd|passphrase|cookie|authorization|auth|api[_-]?key|private[_-]?key)/i;
-
-const URL_USERINFO_PATTERN = /([a-zA-Z][a-zA-Z0-9+.-]*:\/\/)([^@\s/]+)@/g;
-
-const LAUNCH_ARG_BEARER_PATTERN = /\b(Bearer\s+)(?!\[REDACTED\])[^\s,;]+/gi;
-
-const LAUNCH_ARG_SENSITIVE_KV_PATTERN =
-  /((?:authorization|auth|bearer|token|secret|password|passwd|passphrase|cookie|api[_-]?key|private[_-]?key|x-ipab-web)\s*[:=]\s*)(?!bearer\s+)(?:"[^"]*"|'[^']*'|[^\s,;]+)/gi;
-
-const AUTH_BEARER_HEADER_PATTERN =
-  /((?:authorization|auth)\s*[:=]\s*)(Bearer\s+\[REDACTED\])/gi;
-
-const AUTH_BEARER_PLACEHOLDER = "__IPAB_BEARER_REDACTED_PLACEHOLDER__";
 
 function redactSingleLaunchArg(
   arg: string,
   knownSecrets: readonly string[],
 ): string {
-  if (arg.length > 2048 && LONG_SENSITIVE_ARG_PATTERN.test(arg)) {
-    return "[REDACTED_LONG_SENSITIVE_LINE]";
-  }
-
-  let output = arg.replace(URL_USERINFO_PATTERN, "$1[REDACTED]@");
-  output = output.replace(LAUNCH_ARG_BEARER_PATTERN, "$1[REDACTED]");
-
-  // Protect "Authorization: Bearer [REDACTED]" from having "Bearer" clobbered
-  // by redactSensitiveText's generic authorization key-value regex.
-  const preservedBearerHeaders: string[] = [];
-  output = output.replace(AUTH_BEARER_HEADER_PATTERN, (full) => {
-    const idx = preservedBearerHeaders.push(full) - 1;
-    return `${AUTH_BEARER_PLACEHOLDER}${idx}__`;
-  });
-
-  output = redactSensitiveText(output, knownSecrets);
-
-  if (preservedBearerHeaders.length > 0) {
-    output = output.replace(
-      new RegExp(`${AUTH_BEARER_PLACEHOLDER}(\\d+)__`, "g"),
-      (_m, indexStr: string) => preservedBearerHeaders[Number(indexStr)] ?? "",
-    );
-  }
-
-  output = output.replace(LAUNCH_ARG_SENSITIVE_KV_PATTERN, "$1[REDACTED]");
-  return output;
+  return redactText(arg, knownSecrets, { placeholder: "[REDACTED]" });
 }
 
 export function redactLaunchArgs(

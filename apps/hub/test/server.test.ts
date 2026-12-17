@@ -1603,5 +1603,111 @@ describe(
         await restarted.close();
       }
     });
+
+    it("ignores spoofed CF-Connecting-IP under --trust-proxy, honors it under cloudflare mode, and isolates join nonces until joinCode passes (ARCH-039)", async () => {
+      const dir = await makeTempDir();
+      const hubDir = join(dir, "hub-arch039");
+      const owner = await createIdentity();
+      const u1 = await createIdentity();
+      const u2 = await createIdentity();
+      const u3 = await createIdentity();
+
+      await initHub({
+        hubDir,
+        name: "ARCH-039 Hub",
+        ownerIdentity: owner,
+      });
+
+      // 1. trustProxy: true ignores spoofed CF-Connecting-IP (rate-limits by socket / XFF)
+      const proxyServer = await startHubServer({
+        hubDir,
+        host: "127.0.0.1",
+        port: 0,
+        trustProxy: true,
+        joinCode: "top-secret",
+        rateLimitMax: 2,
+      });
+      try {
+        // Wrong joinCode must NOT record nonce in joinNonceCache or member nonceCache
+        const badCode1 = await signedFetch({
+          url: proxyServer.url,
+          method: "POST",
+          path: "/v1/membership/requests/create",
+          owner: owner.publicKey,
+          identity: u1,
+          body: { name: "U1", joinCode: "wrong" },
+          headers: { "cf-connecting-ip": "198.51.100.1" },
+        });
+        expect(badCode1.status).toBe(403);
+        expect(proxyServer.engine.joinNonceCacheSize).toBe(0);
+        expect(proxyServer.engine.nonceCacheSize).toBe(0);
+
+        // Valid joinCode records nonce ONLY in joinNonceCache (not member nonceCache)
+        const okJoin = await signedFetch({
+          url: proxyServer.url,
+          method: "POST",
+          path: "/v1/membership/requests/create",
+          owner: owner.publicKey,
+          identity: u2,
+          body: { name: "U2", joinCode: "top-secret" },
+          headers: { "cf-connecting-ip": "198.51.100.2" },
+        });
+        expect(okJoin.status).toBe(202);
+        expect(proxyServer.engine.joinNonceCacheSize).toBe(1);
+        expect(proxyServer.engine.nonceCacheSize).toBe(0);
+
+        // 3rd request from same socket with a DIFFERENT spoofed CF-Connecting-IP must STILL hit 429 RATE_LIMITED!
+        const spoofedCf = await signedFetch({
+          url: proxyServer.url,
+          method: "POST",
+          path: "/v1/membership/requests/create",
+          owner: owner.publicKey,
+          identity: u3,
+          body: { name: "U3", joinCode: "top-secret" },
+          headers: { "cf-connecting-ip": "198.51.100.99" },
+        });
+        expect(spoofedCf.status).toBe(429);
+        expect(
+          ((await spoofedCf.json()) as { error: { code: string } }).error.code,
+        ).toBe("RATE_LIMITED");
+      } finally {
+        await proxyServer.close();
+      }
+
+      // 2. trustProxy: "cloudflare" honors CF-Connecting-IP for distinct IP buckets
+      const cfServer = await startHubServer({
+        hubDir,
+        host: "127.0.0.1",
+        port: 0,
+        trustProxy: "cloudflare",
+        joinCode: "top-secret",
+        rateLimitMax: 1,
+      });
+      try {
+        const cf1 = await signedFetch({
+          url: cfServer.url,
+          method: "POST",
+          path: "/v1/membership/requests/create",
+          owner: owner.publicKey,
+          identity: u1,
+          body: { name: "CF1", joinCode: "top-secret" },
+          headers: { "cf-connecting-ip": "203.0.113.1" },
+        });
+        expect(cf1.status).toBe(202);
+
+        const cf2 = await signedFetch({
+          url: cfServer.url,
+          method: "POST",
+          path: "/v1/membership/requests/create",
+          owner: owner.publicKey,
+          identity: u3,
+          body: { name: "CF2", joinCode: "top-secret" },
+          headers: { "cf-connecting-ip": "203.0.113.2" },
+        });
+        expect(cf2.status).toBe(202);
+      } finally {
+        await cfServer.close();
+      }
+    });
   },
 );

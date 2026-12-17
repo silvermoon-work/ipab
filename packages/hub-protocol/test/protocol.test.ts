@@ -271,24 +271,40 @@ describe("@ipab/hub-protocol (TC-01)", { tags: ["unit"] }, () => {
     ).rejects.toMatchObject({ status: 401, code: "UNAUTHORIZED" });
   });
 
-  it("enforces NonceReplayCache TTL expiration and capacity eviction", async () => {
+  it("enforces NonceReplayCache TTL expiration, fail-closed capacity, and per-key isolation", async () => {
     const cache = new NonceReplayCache(2, 100);
     expect(cache.checkAndRecord("k1", "n1", 1000, 500)).toBe(true);
     expect(cache.checkAndRecord("k1", "n1", 1200, 500)).toBe(false);
     expect(cache.size).toBe(1);
 
-    // Fill to capacity and trigger oldest eviction
+    // Fill to capacity: unexpired nonces must NEVER be evicted (fail-closed)
     expect(cache.checkAndRecord("k1", "n2", 1200, 500)).toBe(true);
-    expect(cache.checkAndRecord("k1", "n3", 1200, 500)).toBe(true);
+    expect(cache.checkAndRecordDetailed("k1", "n3", 1200, 500)).toBe(
+      "capacity_exceeded",
+    );
+    expect(cache.checkAndRecord("k1", "n3", 1200, 500)).toBe(false);
     expect(cache.size).toBe(2);
+    // Original n1 must still be rejected as replayed (not evicted!)
+    expect(cache.checkAndRecordDetailed("k1", "n1", 1200, 500)).toBe(
+      "replayed",
+    );
 
-    // After TTL expiration, nonce can be accepted again
+    // Per-key bucket isolation: k1 hitting its per-key cap cannot starve k2
+    const isolated = new NonceReplayCache(4, 100, 2);
+    expect(isolated.checkAndRecord("k1", "a", 1000, 500)).toBe(true);
+    expect(isolated.checkAndRecord("k1", "b", 1000, 500)).toBe(true);
+    expect(isolated.checkAndRecordDetailed("k1", "c", 1000, 500)).toBe(
+      "capacity_exceeded",
+    );
+    expect(isolated.checkAndRecord("k2", "a", 1000, 500)).toBe(true);
+
+    // After TTL expiration, expired entries are pruned and capacity opens again
     expect(cache.checkAndRecord("k1", "n2", 2000, 500)).toBe(true);
 
-    // verifyHubHttpRequest rejects replayed nonces
+    // verifyHubHttpRequest rejects replayed nonces (401) and saturated cache (429)
     const identity = await createIdentity();
     const now = 1_700_000_000_000;
-    const reqCache = new NonceReplayCache();
+    const reqCache = new NonceReplayCache(1, 100, 1);
     const header = await signHubHttpRequest({
       method: "GET",
       pathAndQuery: "/v1/info",
@@ -321,6 +337,27 @@ describe("@ipab/hub-protocol (TC-01)", { tags: ["unit"] }, () => {
         nonceCache: reqCache,
       }),
     ).rejects.toThrow("Replayed request nonce.");
+
+    const secondHeader = await signHubHttpRequest({
+      method: "GET",
+      pathAndQuery: "/v1/info",
+      swarmId: "0123456789abcdef",
+      bodyBytes: new Uint8Array(),
+      identity,
+      ts: now,
+      nonce: "second-nonce",
+    });
+    await expect(
+      verifyHubHttpRequest({
+        authorizationHeader: secondHeader,
+        method: "GET",
+        pathAndQuery: "/v1/info",
+        swarmId: "0123456789abcdef",
+        bodyBytes: new Uint8Array(),
+        nowMs: now,
+        nonceCache: reqCache,
+      }),
+    ).rejects.toMatchObject({ status: 429, code: "RATE_LIMITED" });
   });
 
   it("signs and verifies HubAuthority, HubMemberProfile, and HubHeadAttestation", async () => {

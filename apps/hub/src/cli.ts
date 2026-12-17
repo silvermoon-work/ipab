@@ -64,14 +64,15 @@ const INIT_HELP = [
 ].join("\n");
 
 const SERVE_HELP = [
-  "Usage: ipab-hub serve [--dir DIR] [--listen HOST:PORT] [--trust-proxy] [--join-code CODE | --no-join-requests] [--json]",
+  "Usage: ipab-hub serve [--dir DIR] [--listen HOST:PORT] [--trust-proxy | --trust-cloudflare] [--join-code CODE | --no-join-requests] [--json]",
   "",
   "Start the headless Hub HTTP API server (never mounts a Web UI).",
   "",
   "Options:",
   "  --dir DIR            Hub data directory (env: IPAB_HUB_DIR, default: ~/.ipab/hub)",
   "  --listen HOST:PORT   Listen address (env: IPAB_HUB_LISTEN, default: 127.0.0.1:8787)",
-  "  --trust-proxy        Trust reverse-proxy client IP headers (env: IPAB_HUB_TRUST_PROXY)",
+  "  --trust-proxy        Trust reverse-proxy X-Forwarded-For client IP header (env: IPAB_HUB_TRUST_PROXY)",
+  "  --trust-cloudflare   Trust Cloudflare CF-Connecting-IP and X-Forwarded-For headers (env: IPAB_HUB_TRUST_CLOUDFLARE)",
   "  --join-code CODE     Require join code for join requests (env: IPAB_HUB_JOIN_CODE)",
   "  --no-join-requests   Disable join requests (env: IPAB_HUB_NO_JOIN_REQUESTS)",
   "  --json               Emit machine-readable JSON output",
@@ -193,6 +194,7 @@ interface ParsedServeArgs {
   dir?: string;
   listen?: string;
   trustProxy: boolean;
+  trustCloudflare: boolean;
   joinCode?: string;
   noJoinRequests: boolean;
 }
@@ -202,6 +204,7 @@ function parseServeArgs(args: readonly string[]): ParsedServeArgs {
     help: false,
     json: false,
     trustProxy: false,
+    trustCloudflare: false,
     noJoinRequests: false,
   };
   for (let i = 0; i < args.length; i++) {
@@ -216,6 +219,10 @@ function parseServeArgs(args: readonly string[]): ParsedServeArgs {
     }
     if (token === "--trust-proxy") {
       result.trustProxy = true;
+      continue;
+    }
+    if (token === "--trust-cloudflare") {
+      result.trustCloudflare = true;
       continue;
     }
     if (token === "--no-join-requests") {
@@ -386,8 +393,11 @@ export async function runHubCli(
       const envListen = env.IPAB_HUB_LISTEN?.trim() || undefined;
       const listenRaw = parsed.listen ?? envListen ?? "127.0.0.1:8787";
       const listen = parseListenAddress(listenRaw);
-      const trustProxy =
-        parsed.trustProxy || parseEnvBool(env.IPAB_HUB_TRUST_PROXY);
+      const trustCloudflare =
+        parsed.trustCloudflare || parseEnvBool(env.IPAB_HUB_TRUST_CLOUDFLARE);
+      const trustProxy: boolean | "cloudflare" = trustCloudflare
+        ? "cloudflare"
+        : parsed.trustProxy || parseEnvBool(env.IPAB_HUB_TRUST_PROXY);
       const envJoinCode = env.IPAB_HUB_JOIN_CODE?.trim() || undefined;
       const effectiveJoinCode = parsed.joinCode ?? envJoinCode;
       const effectiveNoJoinRequests =

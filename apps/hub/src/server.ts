@@ -41,6 +41,7 @@ import {
   DEFAULT_REQUEST_TTL_MS,
   DEFAULT_STAGING_TTL_MS,
   MAX_JOIN_REQUEST_BODY_BYTES,
+  NONCE_PRUNE_INTERVAL_MS,
   HubError,
   NonceReplayCache,
   bootstrapAuthScope,
@@ -137,7 +138,7 @@ export interface HubServerOptions {
   host?: string;
   port?: number;
   limits?: Partial<HubLimits>;
-  trustProxy?: boolean;
+  trustProxy?: boolean | "cloudflare";
   allowJoinRequests?: boolean;
   joinCode?: string;
   maxPendingRequests?: number;
@@ -298,6 +299,7 @@ class SlidingWindowRateLimiter {
   constructor(
     private readonly maxRequests: number,
     private readonly windowMs: number,
+    private readonly maxKeys = 4096,
   ) {}
 
   consume(
@@ -305,7 +307,19 @@ class SlidingWindowRateLimiter {
     nowMs: number,
   ): { allowed: boolean; retryAfterSeconds: number } {
     const cutoff = nowMs - this.windowMs;
-    const list = (this.hits.get(key) ?? []).filter((t) => t > cutoff);
+    const existing = this.hits.get(key);
+    if (existing === undefined && this.hits.size >= this.maxKeys) {
+      for (const [k, entries] of this.hits) {
+        if (!entries.some((t) => t > cutoff)) this.hits.delete(k);
+      }
+      if (this.hits.size >= this.maxKeys) {
+        return {
+          allowed: false,
+          retryAfterSeconds: Math.max(1, Math.ceil(this.windowMs / 1000)),
+        };
+      }
+    }
+    const list = (existing ?? []).filter((t) => t > cutoff);
     if (list.length >= this.maxRequests) {
       const oldest = list[0]!;
       const retryAfterSeconds = Math.max(
@@ -317,11 +331,6 @@ class SlidingWindowRateLimiter {
     }
     list.push(nowMs);
     this.hits.set(key, list);
-    if (this.hits.size > 4096) {
-      for (const [k, entries] of this.hits) {
-        if (!entries.some((t) => t > cutoff)) this.hits.delete(k);
-      }
-    }
     return { allowed: true, retryAfterSeconds: 0 };
   }
 }
@@ -334,8 +343,13 @@ export class HubEngine {
   private readonly statePath: string;
   private readonly stagingPath: string;
   private readonly nonceCache = new NonceReplayCache();
+  private readonly joinNonceCache = new NonceReplayCache(
+    4096,
+    NONCE_PRUNE_INTERVAL_MS,
+    64,
+  );
   private readonly rateLimiter: SlidingWindowRateLimiter;
-  private readonly trustProxy: boolean;
+  private readonly trustProxy: boolean | "cloudflare";
   private readonly allowJoinRequests: boolean;
   private readonly joinCode: string | undefined;
   private readonly maxPendingRequests: number;
@@ -417,6 +431,10 @@ export class HubEngine {
     return this.nonceCache.size;
   }
 
+  get joinNonceCacheSize(): number {
+    return this.joinNonceCache.size;
+  }
+
   async close(): Promise<void> {
     await this.writeChain.catch(() => {});
     await this.store.close();
@@ -433,9 +451,23 @@ export class HubEngine {
     }
   }
 
-  private recordNonce(publicKey: string, nonce: string): void {
-    if (!this.nonceCache.checkAndRecord(publicKey, nonce, this.now())) {
+  private recordNonce(
+    publicKey: string,
+    nonce: string,
+    cache: NonceReplayCache = this.nonceCache,
+  ): void {
+    const outcome = cache.checkAndRecordDetailed(publicKey, nonce, this.now());
+    if (outcome === "replayed") {
       throw new HubError(401, "UNAUTHORIZED", "Replayed request nonce.");
+    }
+    if (outcome === "capacity_exceeded") {
+      throw new HubError(
+        429,
+        "RATE_LIMITED",
+        "Too many requests in the replay window. Retry later.",
+        undefined,
+        1,
+      );
     }
   }
 
@@ -765,7 +797,6 @@ export class HubEngine {
         rate.retryAfterSeconds,
       );
     }
-    onRateLimitPassed?.();
     if (!body || typeof body !== "object" || Array.isArray(body)) {
       throw new HubError(400, "INVALID_REQUEST", "Expected JSON object body.");
     }
@@ -803,6 +834,7 @@ export class HubEngine {
         );
       }
     }
+    onRateLimitPassed?.();
 
     return this.withWriteLock(async () => {
       const { membership } = await this.loadHeadAndSnapshot();
@@ -1712,9 +1744,11 @@ export class HubEngine {
   }
 
   private extractClientIp(req: IncomingMessage): string {
-    if (this.trustProxy) {
+    if (this.trustProxy === "cloudflare") {
       const cfIp = req.headers["cf-connecting-ip"];
       if (typeof cfIp === "string" && cfIp.trim()) return cfIp.trim();
+    }
+    if (this.trustProxy === true || this.trustProxy === "cloudflare") {
       const xff = req.headers["x-forwarded-for"];
       if (typeof xff === "string" && xff.trim()) {
         const parts = xff
@@ -1810,7 +1844,7 @@ export class HubEngine {
           this.extractClientIp(req),
           parseJsonBody(),
           () => {
-            this.recordNonce(auth.publicKey, auth.nonce);
+            this.recordNonce(auth.publicKey, auth.nonce, this.joinNonceCache);
           },
         );
         sendJson(res, 202, result);

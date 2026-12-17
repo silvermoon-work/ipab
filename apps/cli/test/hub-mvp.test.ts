@@ -991,7 +991,7 @@ describe(
             hubTrustProxy.server.url,
             u1,
             { name: "U1" },
-            { "cf-connecting-ip": "198.51.100.1" },
+            { "x-forwarded-for": "198.51.100.1" },
           )
         ).status,
       ).toBe(202);
@@ -1001,7 +1001,7 @@ describe(
             hubTrustProxy.server.url,
             u2,
             { name: "U2" },
-            { "cf-connecting-ip": "198.51.100.2" },
+            { "x-forwarded-for": "198.51.100.2" },
           )
         ).status,
       ).toBe(202);
@@ -1009,7 +1009,7 @@ describe(
         hubTrustProxy.server.url,
         u3,
         { name: "U3" },
-        { "cf-connecting-ip": "198.51.100.3" },
+        { "x-forwarded-for": "198.51.100.3" },
       );
       expect(queueFullRes.status).toBe(429);
       expect(
@@ -1021,7 +1021,7 @@ describe(
         hubTrustProxy.server.url,
         u3,
         { name: "Huge", note: "x".repeat(5000) },
-        { "cf-connecting-ip": "198.51.100.4" },
+        { "x-forwarded-for": "198.51.100.4" },
       );
       expect(hugeRes.status).toBe(413);
       expect(
@@ -1033,7 +1033,7 @@ describe(
         hubTrustProxy.server.url,
         approved,
         { name: "Already" },
-        { "cf-connecting-ip": "198.51.100.5" },
+        { "x-forwarded-for": "198.51.100.5" },
       );
       expect(alreadyRes.status).toBe(409);
       expect(
@@ -2731,7 +2731,7 @@ describe(
         }),
       ).rejects.toMatchObject({ code: "INVALID_REQUEST" });
 
-      // NonceReplayCache pruning & maxEntries eviction + verifyHubHttpRequest
+      // NonceReplayCache pruning & fail-closed maxEntries + verifyHubHttpRequest
       const cache = new NonceReplayCache(2, 100);
       expect(cache.checkAndRecord("k1", "aaaaaaaa11111111", 1000, 50)).toBe(
         true,
@@ -2742,8 +2742,9 @@ describe(
       expect(cache.checkAndRecord("k1", "bbbbbbbb22222222", 1020, 500)).toBe(
         true,
       );
+      // Full capacity with unexpired entries fails closed (does not evict)
       expect(cache.checkAndRecord("k1", "cccccccc33333333", 1030, 500)).toBe(
-        true,
+        false,
       );
       expect(cache.size).toBe(2);
       // After TTL expiry, pruneExpired clears old entries

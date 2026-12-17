@@ -46,7 +46,10 @@ export const AUTH_TIMESTAMP_SKEW_MS = 120 * 1000;
 export const MAX_NONCE_LENGTH = 64;
 export const NONCE_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
 export const MAX_NONCE_CACHE_ENTRIES = 16_384;
+export const MAX_NONCE_CACHE_ENTRIES_PER_KEY = 2048;
 export const NONCE_PRUNE_INTERVAL_MS = 10_000;
+
+export type NonceCheckOutcome = "accepted" | "replayed" | "capacity_exceeded";
 export const DEFAULT_STAGING_TTL_MS = 24 * 60 * 60 * 1000;
 export const MAX_CLIENT_BLOCK_BYTES = 16 * 1024 * 1024;
 export const MAX_CLIENT_BATCH_CIDS = 4096;
@@ -326,23 +329,90 @@ export async function signHubHttpRequest(input: {
 }
 
 export class NonceReplayCache {
-  private readonly seen = new Map<string, number>();
+  private readonly buckets = new Map<string, Map<string, number>>();
+  private totalSize = 0;
   private nextPruneAt = 0;
+  private readonly maxEntriesPerKey: number;
 
   constructor(
     private readonly maxEntries = MAX_NONCE_CACHE_ENTRIES,
     private readonly pruneIntervalMs = NONCE_PRUNE_INTERVAL_MS,
-  ) {}
+    maxEntriesPerKey?: number,
+  ) {
+    this.maxEntriesPerKey = Math.min(
+      this.maxEntries,
+      maxEntriesPerKey ?? MAX_NONCE_CACHE_ENTRIES_PER_KEY,
+    );
+  }
 
   get size(): number {
-    return this.seen.size;
+    return this.totalSize;
+  }
+
+  private pruneBucket(
+    publicKey: string,
+    bucket: Map<string, number>,
+    nowMs: number,
+  ): void {
+    for (const [nonce, exp] of bucket) {
+      if (exp < nowMs) {
+        bucket.delete(nonce);
+        this.totalSize -= 1;
+      }
+    }
+    if (bucket.size === 0) {
+      this.buckets.delete(publicKey);
+    }
   }
 
   private pruneExpired(nowMs: number): void {
-    for (const [k, exp] of this.seen) {
-      if (exp < nowMs) this.seen.delete(k);
+    for (const [publicKey, bucket] of this.buckets) {
+      this.pruneBucket(publicKey, bucket, nowMs);
     }
     this.nextPruneAt = nowMs + this.pruneIntervalMs;
+  }
+
+  checkAndRecordDetailed(
+    publicKey: string,
+    nonce: string,
+    nowMs: number,
+    ttlMs = AUTH_TIMESTAMP_SKEW_MS * 2 + 1000,
+  ): NonceCheckOutcome {
+    if (nowMs >= this.nextPruneAt || this.totalSize >= this.maxEntries) {
+      this.pruneExpired(nowMs);
+    }
+    let bucket = this.buckets.get(publicKey);
+    if (bucket) {
+      const existing = bucket.get(nonce);
+      if (existing !== undefined) {
+        if (existing >= nowMs) {
+          return "replayed";
+        }
+        bucket.delete(nonce);
+        this.totalSize -= 1;
+      }
+      if (bucket.size >= this.maxEntriesPerKey) {
+        this.pruneBucket(publicKey, bucket, nowMs);
+        bucket = this.buckets.get(publicKey);
+        if (bucket && bucket.size >= this.maxEntriesPerKey) {
+          return "capacity_exceeded";
+        }
+      }
+    }
+    if (this.totalSize >= this.maxEntries) {
+      this.pruneExpired(nowMs);
+      if (this.totalSize >= this.maxEntries) {
+        return "capacity_exceeded";
+      }
+      bucket = this.buckets.get(publicKey);
+    }
+    if (!bucket) {
+      bucket = new Map<string, number>();
+      this.buckets.set(publicKey, bucket);
+    }
+    bucket.set(nonce, nowMs + ttlMs);
+    this.totalSize += 1;
+    return "accepted";
   }
 
   checkAndRecord(
@@ -351,20 +421,9 @@ export class NonceReplayCache {
     nowMs: number,
     ttlMs = AUTH_TIMESTAMP_SKEW_MS * 2 + 1000,
   ): boolean {
-    if (nowMs >= this.nextPruneAt || this.seen.size >= this.maxEntries) {
-      this.pruneExpired(nowMs);
-    }
-    const compound = `${publicKey}:${nonce}`;
-    const existing = this.seen.get(compound);
-    if (existing !== undefined && existing >= nowMs) {
-      return false;
-    }
-    if (this.seen.size >= this.maxEntries) {
-      const oldest = this.seen.keys().next().value;
-      if (oldest !== undefined) this.seen.delete(oldest);
-    }
-    this.seen.set(compound, nowMs + ttlMs);
-    return true;
+    return (
+      this.checkAndRecordDetailed(publicKey, nonce, nowMs, ttlMs) === "accepted"
+    );
   }
 }
 
@@ -490,10 +549,22 @@ export async function verifyHubHttpRequest(input: {
 }): Promise<{ publicKey: string; ts: number; nonce: string }> {
   const verified = await verifyHubHttpRequestSignature(input);
   const nowMs = input.nowMs ?? Date.now();
-  if (
-    !input.nonceCache.checkAndRecord(verified.publicKey, verified.nonce, nowMs)
-  ) {
+  const outcome = input.nonceCache.checkAndRecordDetailed(
+    verified.publicKey,
+    verified.nonce,
+    nowMs,
+  );
+  if (outcome === "replayed") {
     throw new HubError(401, "UNAUTHORIZED", "Replayed request nonce.");
+  }
+  if (outcome === "capacity_exceeded") {
+    throw new HubError(
+      429,
+      "RATE_LIMITED",
+      "Nonce replay cache capacity exceeded. Retry later.",
+      undefined,
+      1,
+    );
   }
   return verified;
 }

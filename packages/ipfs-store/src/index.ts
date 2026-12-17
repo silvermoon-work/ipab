@@ -4,6 +4,7 @@ export {
   IpfsStore,
   type IpfsStoreOptions,
   type IpfsReadOptions,
+  type PutContentOptions,
   type StagedBlock,
   type ImportBlocksOptions,
   type UnixfsNode,

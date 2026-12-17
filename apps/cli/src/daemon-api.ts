@@ -8518,12 +8518,21 @@ export class DaemonService {
               liveOpenTarget.swarmUrl,
             );
             if (hubEntry) {
-              const newArtifactCid = await jsonBundle(store, artifactType, {
-                value: canonicalCid,
-                previous: canonicalExpectCid,
-                timestamp: new Date().toISOString(),
-              });
-              await owner.retain([newArtifactCid], reqSignal);
+              const newArtifactCid = await jsonBundle(
+                store,
+                artifactType,
+                {
+                  value: canonicalCid,
+                  previous: canonicalExpectCid,
+                  timestamp: new Date().toISOString(),
+                },
+                {
+                  owner,
+                  session: `save-artifact:${randomUUID()}`,
+                  signal: reqSignal,
+                  recoveryRequired: false,
+                },
+              );
               await this.hubManager.publishArtifact(hubEntry.alias, {
                 path: liveOpenTarget.path,
                 contentCid: canonicalCid,

@@ -534,4 +534,58 @@ describe("ipfs-store QA edge cases", { tags: ["unit"] }, () => {
       await store.close();
     }
   });
+
+  it("stages multi-block putContent() writes against concurrent gc() and cleans up temporary stage sessions (ARCH-020)", async () => {
+    const dataDir = await makeTempDir("ipab-ipfs-qa-putcontent-gc-");
+    const store = new IpfsStore({ dataDir });
+    try {
+      const chunkA = new Uint8Array(300_000).fill(0x31);
+      const chunkB = new Uint8Array(300_000).fill(0x32);
+      let step = 0;
+      const stream = new ReadableStream<Uint8Array>({
+        async pull(controller) {
+          if (step === 0) {
+            step = 1;
+            controller.enqueue(chunkA);
+          } else if (step === 1) {
+            // Trigger gc() mid-stream after earlier chunks have been written.
+            const midGc = await store.gc();
+            expect(midGc.removedBlocks).toBe(0);
+            step = 2;
+            controller.enqueue(chunkB);
+          } else {
+            controller.close();
+          }
+        },
+      });
+
+      const cid = await store.putContent(stream);
+      const node = await store.readContent(cid);
+      expect(node.kind).toBe("file");
+
+      // Temporary stage session was cleaned up; unpinned blocks are now reclaimable.
+      const afterGc = await store.gc();
+      expect(afterGc.removedBlocks).toBeGreaterThan(0);
+
+      // Caller-owned stageSession preserves blocks across gc() until discarded.
+      const callerSession = "caller-stage-session";
+      const stagedCid = await store.putContent(
+        new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(new TextEncoder().encode("staged-for-caller"));
+            controller.close();
+          },
+        }),
+        { stageSession: callerSession },
+      );
+      expect((await store.gc()).removedBlocks).toBe(0);
+      expect(await store.block.get(stagedCid.toString())).toEqual(
+        new TextEncoder().encode("staged-for-caller"),
+      );
+      await store.discardImport(callerSession);
+      expect((await store.gc()).removedBlocks).toBe(1);
+    } finally {
+      await store.close();
+    }
+  });
 });

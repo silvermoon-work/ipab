@@ -347,77 +347,126 @@ async function ensureLocalSwarm(
   for (const [cid, data] of skill.blocks)
     seedBlocks.push([CID.parse(cid), data]);
   names["ipab/skills/global/ipab"] = CID.parse(skill.cid);
-  await putBlocksConcurrent(context.store, seedBlocks);
-
-  const emptyRoot = CID.parse(
-    await writeSwarmRootBundle(context.store, {
-      appPath: DEFAULT_SWARM_APP_PATH,
-      bindingPath: DEFAULT_SWARM_BINDING_PATH,
-      registryPath: DEFAULT_SWARM_BINDING_PATH,
-      templatePath: DEFAULT_SWARM_TEMPLATE_PATH,
-      skillPath: DEFAULT_SWARM_SKILL_PATH,
-    }),
-  );
-  const currentRoot = (
-    await applyUnixfsMutations(
-      context.store,
-      emptyRoot,
-      Object.entries(names).map(([path, targetCid]) => ({
-        op: "set" as const,
-        path,
-        targetCid,
-      })),
-    )
-  ).newRootCid;
-  const root = currentRoot.toString();
-  const valCid = await valueCid({ root });
-  const now = new Date().toISOString();
-
-  const holdOwner = localSwarmHoldOwner(context.stateDir);
-  const initRoots = context.store.supportsRetention
-    ? await collectLocalSwarmRetentionRoots(context.store, root)
-    : [root];
-  let retained = false;
-  if (context.store.supportsRetention) {
-    await context.store.retain(holdOwner, initRoots);
-    retained = true;
-  }
-  let initResult!: ReturnType<State["initLocalSwarmHead"]>;
+  const stageSession = context.store.supportsRetention
+    ? `local-swarm-init:${randomUUID()}`
+    : undefined;
+  let stageFinished = false;
   try {
-    initResult = withState(context, (state) =>
-      state.initLocalSwarmHead({
-        headCid: root,
-        valueCid: valCid,
-        createdAt: now,
-        updatedAt: now,
-      }),
-    );
-  } finally {
-    if (retained) {
-      await context.store.confirmRetained(holdOwner, initRoots).catch(() => {});
-    }
-  }
-  const { record, inserted } = initResult;
-  if (context.store.supportsRetention) {
-    if (!inserted && record.headCid !== root) {
-      const winnerRoots = await collectLocalSwarmRetentionRoots(
-        context.store,
-        record.headCid,
-      ).catch(() => [record.headCid]);
-      await context.store.retain(holdOwner, winnerRoots);
-      await context.store.confirmRetained(holdOwner, winnerRoots);
-      await reconcileLocalSwarmHead(context, holdOwner, {
-        headCid: record.headCid,
-        roots: winnerRoots,
-      });
+    if (stageSession) {
+      const uniqueSeed = new Map<string, StagedBlock>();
+      for (const [cid, bytes] of seedBlocks) {
+        const canonical = cid.toV1();
+        const key = canonical.toString();
+        if (!uniqueSeed.has(key))
+          uniqueSeed.set(key, { cid: canonical, bytes });
+      }
+      if (uniqueSeed.size > 0) {
+        await context.store.stageBlocks(stageSession, [...uniqueSeed.values()]);
+      }
     } else {
-      await reconcileLocalSwarmHead(context, holdOwner, {
-        headCid: root,
-        roots: initRoots,
-      });
+      await putBlocksConcurrent(context.store, seedBlocks);
+    }
+
+    const emptyRoot = CID.parse(
+      await writeSwarmRootBundle(
+        context.store,
+        {
+          appPath: DEFAULT_SWARM_APP_PATH,
+          bindingPath: DEFAULT_SWARM_BINDING_PATH,
+          registryPath: DEFAULT_SWARM_BINDING_PATH,
+          templatePath: DEFAULT_SWARM_TEMPLATE_PATH,
+          skillPath: DEFAULT_SWARM_SKILL_PATH,
+        },
+        stageSession,
+      ),
+    );
+    const dirBlocks: StagedBlock[] = [];
+    const currentRoot = (
+      await applyUnixfsMutations(
+        context.store,
+        emptyRoot,
+        Object.entries(names).map(([path, targetCid]) => ({
+          op: "set" as const,
+          path,
+          targetCid,
+        })),
+        stageSession
+          ? (cid, bytes) => {
+              dirBlocks.push({ cid, bytes });
+              return Promise.resolve();
+            }
+          : undefined,
+      )
+    ).newRootCid;
+    if (stageSession && dirBlocks.length > 0) {
+      await context.store.stageBlocks(stageSession, dirBlocks);
+    }
+    const root = currentRoot.toString();
+    const valCid = await valueCid({ root });
+    const now = new Date().toISOString();
+
+    const holdOwner = localSwarmHoldOwner(context.stateDir);
+    const initRoots = context.store.supportsRetention
+      ? await collectLocalSwarmRetentionRoots(context.store, root)
+      : [root];
+    let retainedRoots: readonly string[] | undefined;
+    if (stageSession) {
+      await context.store.finishImport(stageSession, root, holdOwner);
+      stageFinished = true;
+      if (initRoots.some((candidate) => candidate !== root)) {
+        await context.store.confirmRetained(holdOwner, [root]);
+        await context.store.retain(holdOwner, initRoots);
+        retainedRoots = initRoots;
+      } else {
+        retainedRoots = [root];
+      }
+    } else if (context.store.supportsRetention) {
+      await context.store.retain(holdOwner, initRoots);
+      retainedRoots = initRoots;
+    }
+    let initResult!: ReturnType<State["initLocalSwarmHead"]>;
+    try {
+      initResult = withState(context, (state) =>
+        state.initLocalSwarmHead({
+          headCid: root,
+          valueCid: valCid,
+          createdAt: now,
+          updatedAt: now,
+        }),
+      );
+    } finally {
+      if (retainedRoots) {
+        await context.store
+          .confirmRetained(holdOwner, retainedRoots)
+          .catch(() => {});
+      }
+    }
+    const { record, inserted } = initResult;
+    if (context.store.supportsRetention) {
+      if (!inserted && record.headCid !== root) {
+        const winnerRoots = await collectLocalSwarmRetentionRoots(
+          context.store,
+          record.headCid,
+        ).catch(() => [record.headCid]);
+        await context.store.retain(holdOwner, winnerRoots);
+        await context.store.confirmRetained(holdOwner, winnerRoots);
+        await reconcileLocalSwarmHead(context, holdOwner, {
+          headCid: record.headCid,
+          roots: winnerRoots,
+        });
+      } else {
+        await reconcileLocalSwarmHead(context, holdOwner, {
+          headCid: root,
+          roots: initRoots,
+        });
+      }
+    }
+    return record;
+  } finally {
+    if (stageSession && !stageFinished) {
+      await context.store.discardImport(stageSession).catch(() => {});
     }
   }
-  return record;
 }
 
 async function readLocalSwarmHeader(
@@ -1286,6 +1335,7 @@ export async function jsonBundle(
   type: BundleType,
   value: unknown,
   operation?: PublicationOperation,
+  stageSession?: string,
 ): Promise<string> {
   const encoded = await encodeBundleCar(
     memoryTree(
@@ -1327,6 +1377,10 @@ export async function jsonBundle(
         throw cause;
       }
     }
+    if (stageSession && store.supportsRetention) {
+      await store.stageBlocks(stageSession, blocks);
+      return encoded.cid.toString();
+    }
     await putBlocksConcurrent(
       store,
       blocks.map((block) => [block.cid, block.bytes] as const),
@@ -1339,6 +1393,7 @@ export async function jsonBundle(
 async function writeSwarmRootBundle(
   store: IpfsStore,
   configuration: SwarmMeta,
+  stageSession?: string,
 ): Promise<string> {
   const meta = parseSwarmMeta(configuration);
   if (!meta.skillPath) throw new HostError("Swarm root requires skillPath.");
@@ -1348,7 +1403,7 @@ async function writeSwarmRootBundle(
     skillPath: meta.skillPath,
     templatePath: meta.templatePath,
   });
-  return jsonBundle(store, swarmRootType, value);
+  return jsonBundle(store, swarmRootType, value, undefined, stageSession);
 }
 async function readSwarmRoot(store: IpfsStore, cid: CID): Promise<Snapshot> {
   const canonical = cid.toV1();

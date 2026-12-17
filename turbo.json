@@ -25,7 +25,7 @@
     },
     "test": {
       "dependsOn": ["^build"],
-      "env": ["VITEST_MAX_WORKERS", "IPAB_TEST_KUBO_ARCHIVE"],
+      "env": ["VITEST_MAX_WORKERS"],
       "outputs": []
     },
     "test-ci": {
@@ -35,7 +35,7 @@
     },
     "test-coverage": {
       "dependsOn": ["^build"],
-      "env": ["VITEST_MAX_WORKERS", "IPAB_TEST_KUBO_ARCHIVE"],
+      "env": ["VITEST_MAX_WORKERS"],
       "outputs": ["coverage/**"]
     },
     "lint-package": {
@@ -68,18 +68,6 @@
     "@ipab/ipfs-store#lint-package": {
       "dependsOn": ["build"],
       "outputs": []
-    },
-    "dev": {
-      "cache": false,
-      "persistent": true
-    },
-    "native-test": {
-      "dependsOn": ["build"],
-      "cache": false
-    },
-    "smoke": {
-      "dependsOn": ["build"],
-      "cache": false
     }
   }
 }

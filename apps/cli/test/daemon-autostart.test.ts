@@ -8,6 +8,7 @@ import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { daemonClientEndpoint } from "../src/daemon.js";
 import { DaemonClient } from "../src/daemon-client.js";
+import { resolveWindowsSystemRoot } from "../src/state-storage-windows.js";
 
 const mainPath = fileURLToPath(new URL("../dist/main.js", import.meta.url));
 
@@ -218,11 +219,22 @@ describe(
         const outFile = join(workDir, "start-out.txt");
         const errFile = join(workDir, "start-err.txt");
         const env: NodeJS.ProcessEnv = {
-          ...process.env,
+          ...Object.fromEntries(
+            Object.entries(process.env).filter(
+              ([key]) => key.toLowerCase() !== "psmodulepath",
+            ),
+          ),
           IPAB_DAEMON_IDLE_TIMEOUT_MS: "30000",
         };
         delete env.VITEST;
 
+        const psExe = join(
+          resolveWindowsSystemRoot(process.env),
+          "System32",
+          "WindowsPowerShell",
+          "v1.0",
+          "powershell.exe",
+        );
         const psCommand = [
           "$p = Start-Process",
           `'${process.execPath.replace(/'/g, "''")}'`,
@@ -237,12 +249,13 @@ describe(
 
         const psRes = await new Promise<{
           code: number | null;
+          timedOut: boolean;
           stdout: string;
           stderr: string;
         }>((accept, reject) => {
           const ps = spawn(
-            "powershell.exe",
-            ["-NoProfile", "-NonInteractive", "-Command", psCommand],
+            psExe,
+            ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", psCommand],
             {
               env,
               shell: false,
@@ -252,12 +265,22 @@ describe(
           );
           const out: Buffer[] = [];
           const err: Buffer[] = [];
+          let timedOut = false;
+          const timer = setTimeout(() => {
+            timedOut = true;
+            ps.kill();
+          }, 30_000);
           ps.stdout.on("data", (chunk: Buffer) => out.push(chunk));
           ps.stderr.on("data", (chunk: Buffer) => err.push(chunk));
-          ps.once("error", reject);
+          ps.once("error", (error) => {
+            clearTimeout(timer);
+            reject(error);
+          });
           ps.once("close", (code) => {
+            clearTimeout(timer);
             accept({
               code,
+              timedOut,
               stdout: Buffer.concat(out).toString("utf8"),
               stderr: Buffer.concat(err).toString("utf8"),
             });
@@ -267,9 +290,17 @@ describe(
         const { readFile } = await import("node:fs/promises");
         const outText = await readFile(outFile, "utf8").catch(() => "");
         const errText = await readFile(errFile, "utf8").catch(() => "");
+        const daemonLog = await readFile(
+          join(stateDir, "swarm-daemon", "daemon.log"),
+          "utf8",
+        ).catch(() => "");
+        expect(
+          psRes.timedOut,
+          `Start-Process hung (>30s): psStdout=${psRes.stdout} psStderr=${psRes.stderr} childStdout=${outText} childStderr=${errText} daemonLog=${daemonLog}`,
+        ).toBe(false);
         expect(
           psRes.code,
-          `daemon start failed: psStderr=${psRes.stderr} childStderr=${errText} childStdout=${outText}`,
+          `daemon start failed: psStderr=${psRes.stderr} childStderr=${errText} childStdout=${outText} daemonLog=${daemonLog}`,
         ).toBe(0);
 
         const started = JSON.parse(outText) as {

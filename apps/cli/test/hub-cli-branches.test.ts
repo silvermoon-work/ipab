@@ -31,6 +31,7 @@ vi.mock("../src/state-storage-windows.js", () => ({
     if (action === "prepare") mkdirSync(root, { recursive: true });
     return false;
   },
+  protectWindowsPrivateFiles: () => {},
 }));
 
 const cleanupDirs: string[] = [];

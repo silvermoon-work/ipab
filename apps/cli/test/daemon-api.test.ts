@@ -434,6 +434,7 @@ vi.mock("../src/state-storage-windows.js", () => ({
     if (action === "prepare") mkdirSync(root, { recursive: true });
     return false;
   },
+  protectWindowsPrivateFiles: () => {},
 }));
 
 function rawRequest(options: {
@@ -4302,7 +4303,7 @@ describe("daemon HTTP loopback API and client", { tags: ["unit"] }, () => {
     expect(searchSpy).toHaveBeenLastCalledWith(
       expect.anything(),
       "hello",
-      [{ cid: LOCAL_SWARM_URL, alias: "local" }],
+      [{ cid: LOCAL_SWARM_URL, alias: "local", local: true }],
       { limit: 5, offset: 2 },
     );
     await client.swarms.search({
@@ -4314,7 +4315,7 @@ describe("daemon HTTP loopback API and client", { tags: ["unit"] }, () => {
     expect(searchSpy).toHaveBeenLastCalledWith(
       expect.anything(),
       "hello",
-      [{ cid: LOCAL_SWARM_URL, alias: "local" }],
+      [{ cid: LOCAL_SWARM_URL, alias: "local", local: true }],
       { limit: Number.NaN, offset: Number.NaN },
     );
     searchSpy.mockRestore();

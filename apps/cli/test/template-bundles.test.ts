@@ -729,21 +729,21 @@ describe("Data-only Template Bundles", { tags: ["release-e2e"] }, () => {
 
 describe("Template rendering", { tags: ["unit"] }, () => {
   it.each([
-    { selector: "node" as const, parameters: [], expectedCli: "0.1.0" },
+    { selector: "node" as const, parameters: [], expectedCli: "0.1.1" },
     {
       selector: "web-app" as const,
       parameters: ["webAppDependency=0.1.0-rc.2"],
-      expectedCli: "0.1.0",
+      expectedCli: "0.1.1",
     },
     {
       selector: "mcp-app" as const,
       parameters: ["mcpAppsSdkDependency=0.1.0-rc.2"],
-      expectedCli: "0.1.0",
+      expectedCli: "0.1.1",
     },
     {
       selector: "open-app" as const,
       parameters: ["openSdkDependency=0.1.0-rc.5"],
-      expectedCli: "0.1.0",
+      expectedCli: "0.1.1",
     },
   ])(
     "renders a $selector project with its local build tools and only esbuild install scripts approved",

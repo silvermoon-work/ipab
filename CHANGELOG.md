@@ -8,12 +8,68 @@ and this project adheres to
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-17
+
+### Added
+
+- **App-declared singleton `exec` sessions**: Apps can declare
+  `session: { singleton: true }` (emitted to `resources/ipab-session.v1.json`)
+  so `ipab exec` reuses an active singleton session instead of spawning
+  duplicate instances.
+
 ### Fixed
 
-- Console filesystem lists, details and search results display the current
-  Artifact content's title and preview instead of version-wrapper metadata,
-  while preserving the Artifact CID and history. Untitled content uses the path
-  basename; unreadable current content is explicitly unavailable.
+- **Hub security & closure hardening**:
+  - Bound idempotency keys to operation digests, persisted idempotency records
+    atomically, and enforced `/v1/info` anti-rollback checks.
+  - Returned `409 PATH_CONFLICT` on directory-vs-file collisions.
+  - Tracked Artifact and App JSON CID closure, hardened `putBlocksCar` and `gc`
+    locking, and lazy-loaded `@ipab/bundle` in `@ipab/hub-protocol` to preserve
+    the CLI cold-start boundary.
+  - Hardened `NonceReplayCache`, isolated join nonces, restricted
+    `CF-Connecting-IP` trust, bound bootstrap auth scope host, and switched
+    `joinCode` verification to constant-time comparison.
+  - Protected `fs publish` with CAS checks even when `--expect` is omitted.
+- **Content Store & Local Swarm lock/retention hardening**:
+  - Hardened SQLite lock handling, lock-free `observe`, and out-of-lock
+    `onRetained` callbacks.
+  - Restored cross-process `mutex.sqlite` coordination on the shared Content
+    Store and unified Daemon mutex keys.
+  - Prevented reconcile from upgrading staged blocks to pin-pending and from
+    overwriting Local Swarm HEAD with stale values.
+  - Eliminated `retainDaemonRoots` GC vacuum, reconciled `direct_owners`,
+    stopped leaking Local Swarm publication owners, and pruned empty owner rows.
+- **Daemon & CLI stability, security, and UX**:
+  - Hardened Daemon shutdown ordering, lock retry, Windows `stateDir`
+    normalization, detached handle isolation, single `IpfsStore` reuse, and
+    bounded log rotation.
+  - Bounded `sessions.json` retention, throttled heartbeat persistence, synced
+    open drafts, bounded managed App logs with backpressure/close handling,
+    normalized Windows cache keys, and reaped idle MCP viewports.
+  - Made process-tree termination async, POSIX-detached, and consistent.
+  - Required Bearer authentication on `/api/status`, capped `beforeShutdown`
+    request body size, and enforced the Loopback HTTP CSP sandbox with strict
+    CSP domain sanitization.
+  - Console filesystem lists, details, and search results display the current
+    Artifact content's title and preview instead of version-wrapper metadata,
+    while preserving the Artifact CID and history. Untitled content uses the
+    path basename; unreadable current content is explicitly unavailable.
+  - Accepted `ipfs://<CID>` URIs in `store inspect` and MCP `fs_get`.
+  - Resolved registered App short names and caller-CWD paths in `open --app` and
+    `exec`.
+  - Mapped `NOTE_VERSION_CONFLICT` and `SESSION_ID_CONFLICT` to exit code `3`.
+  - Skipped Hub swarms gracefully during `fs search --all-swarms`.
+  - Replaced `window.confirm()` with inline DOM confirmation in the `open-app`
+    template.
+  - Aligned root `engines.node`, made the `prepare` git-hook setup non-blocking
+    in custom-hook or non-git environments, and aligned bundled Skill docs,
+    templates, and CLI help text.
+
+### Removed
+
+- Retired `ExplorerHost` and `explorerRead` IPC surfaces from `@ipab/cli`.
+- Unused `@noble/curves` dependency from `@ipab/cli`.
+- Broken `examples/embedded-view-demo/` example and unused build configuration.
 
 ## [0.1.0] - 2026-12-16
 

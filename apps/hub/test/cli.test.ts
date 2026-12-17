@@ -529,5 +529,140 @@ describe(
       }
       expect(await servePromise).toBe(0);
     });
+
+    it("supports ipab-hub gc subcommand and serve ops flags (--gc-interval-ms, --max-storage-bytes, --api-rate-limit-max, --max-concurrent-requests, --log-requests) (ARCH-044)", async () => {
+      const homeDir = await makeTempDir();
+      const hubDir = join(homeDir, "arch044-cli-hub");
+
+      // gc --help
+      const rGcHelp = captureIO();
+      expect(await runHubCli(["gc", "--help"], { io: rGcHelp.io })).toBe(0);
+      expect(rGcHelp.stdout.join("\n")).toContain("ipab-hub gc");
+
+      // Invalid gc & serve ops flags -> exit code 2
+      for (const badArgv of [
+        ["gc", "--dir"],
+        ["gc", "--unknown"],
+        ["serve", "--gc-interval-ms", "-1"],
+        ["serve", "--gc-interval-ms", "abc"],
+        ["serve", "--max-storage-bytes", "0"],
+        ["serve", "--api-rate-limit-max", "not-a-num"],
+        ["serve", "--max-concurrent-requests", ""],
+      ]) {
+        const c = captureIO();
+        expect(
+          await runHubCli(badArgv, { io: c.io, env: { HOME: homeDir } }),
+          badArgv.join(" "),
+        ).toBe(2);
+      }
+
+      // init then run gc in both --json and human modes
+      const rInit = captureIO();
+      expect(
+        await runHubCli(["init", "--dir", hubDir, "--json"], {
+          io: rInit.io,
+          env: { HOME: homeDir },
+        }),
+      ).toBe(0);
+
+      const rGcJson = captureIO();
+      expect(
+        await runHubCli(["gc", "--dir", hubDir, "--json"], {
+          io: rGcJson.io,
+          env: { HOME: homeDir },
+        }),
+      ).toBe(0);
+      const gcPayload = JSON.parse(rGcJson.stdout.join("\n")) as {
+        dir: string;
+        removedBlocks: number;
+        reclaimedBytes: number;
+      };
+      expect(gcPayload.dir).toBe(hubDir);
+      expect(gcPayload.removedBlocks).toBe(0);
+      expect(gcPayload.reclaimedBytes).toBe(0);
+
+      const rGcHuman = captureIO();
+      expect(
+        await runHubCli(["gc"], {
+          io: rGcHuman.io,
+          env: { HOME: homeDir, IPAB_HUB_DIR: hubDir },
+        }),
+      ).toBe(0);
+      expect(rGcHuman.stdout.join("\n")).toContain("GC completed for");
+
+      const rGcEq = captureIO();
+      expect(
+        await runHubCli(["gc", `--dir=${hubDir}`], {
+          io: rGcEq.io,
+          env: { HOME: homeDir },
+        }),
+      ).toBe(0);
+
+      // gc on missing directory -> exit code 1
+      const rGcMissing = captureIO();
+      expect(
+        await runHubCli(["gc", "--dir", join(homeDir, "missing-hub")], {
+          io: rGcMissing.io,
+          env: { HOME: homeDir },
+        }),
+      ).toBe(1);
+
+      // serve with ops flags + --log-requests emits structured JSON access logs on stderr
+      const ac = new AbortController();
+      const errLogs: string[] = [];
+      let resolveReady!: (payload: { url: string }) => void;
+      const readyPromise = new Promise<{ url: string }>((res) => {
+        resolveReady = res;
+      });
+      const servePromise = runHubCli(
+        [
+          "serve",
+          "--dir",
+          hubDir,
+          "--listen",
+          "127.0.0.1:0",
+          "--gc-interval-ms",
+          "0",
+          "--max-storage-bytes=10485760",
+          "--api-rate-limit-max",
+          "100",
+          "--max-concurrent-requests",
+          "16",
+          "--log-requests",
+          "--json",
+        ],
+        {
+          io: {
+            out: (text) => {
+              resolveReady(JSON.parse(text) as { url: string });
+            },
+            err: (text) => {
+              errLogs.push(text);
+            },
+          },
+          env: { HOME: homeDir },
+          signal: ac.signal,
+        },
+      );
+      const ready = await readyPromise;
+      try {
+        const healthResp = await fetch(`${ready.url}/healthz`);
+        expect(healthResp.status).toBe(200);
+        expect(errLogs.length).toBeGreaterThanOrEqual(1);
+        const logEntry = JSON.parse(errLogs[0]!) as {
+          method: string;
+          path: string;
+          status: number;
+        };
+        expect(logEntry).toMatchObject({
+          method: "GET",
+          path: "/healthz",
+          status: 200,
+        });
+      } finally {
+        ac.abort();
+      }
+      expect(await servePromise).toBe(0);
+    });
   },
 );

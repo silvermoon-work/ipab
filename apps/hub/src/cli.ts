@@ -3,7 +3,7 @@ import { readFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { DEFAULT_MAX_HISTORY, HubError } from "@ipab/hub-protocol";
 import { loadOrCreateOwnerIdentity, resolveHomeDir } from "./identity.js";
-import { initHub, startHubServer } from "./server.js";
+import { HubEngine, initHub, startHubServer } from "./server.js";
 
 export interface HubCliIO {
   out(text: string): void;
@@ -38,6 +38,7 @@ const ROOT_HELP = [
   "Commands:",
   "  init   Initialize a new Swarm Hub data directory",
   "  serve  Start the headless Hub HTTP API server",
+  "  gc     Collect unreachable blocks from a Hub data directory",
   "",
   "Global options:",
   "  --json        Emit machine-readable JSON output",
@@ -65,21 +66,37 @@ const INIT_HELP = [
 ].join("\n");
 
 const SERVE_HELP = [
-  "Usage: ipab-hub serve [--dir DIR] [--listen HOST:PORT] [--public-host HOST[:PORT]] [--trust-proxy | --trust-cloudflare] [--join-code CODE | --join-code-file PATH | --no-join-requests] [--json]",
+  "Usage: ipab-hub serve [--dir DIR] [--listen HOST:PORT] [--public-host HOST[:PORT]] [--trust-proxy | --trust-cloudflare] [--join-code CODE | --join-code-file PATH | --no-join-requests] [--gc-interval-ms MS] [--max-storage-bytes BYTES] [--api-rate-limit-max N] [--max-concurrent-requests N] [--log-requests] [--json]",
   "",
   "Start the headless Hub HTTP API server (never mounts a Web UI).",
   "",
   "Options:",
-  "  --dir DIR               Hub data directory (env: IPAB_HUB_DIR, default: ~/.ipab/hub)",
-  "  --listen HOST:PORT      Listen address (env: IPAB_HUB_LISTEN, default: 127.0.0.1:8787)",
-  "  --public-host HOST      Expected public host[:port] for bootstrap auth scope (env: IPAB_HUB_PUBLIC_HOST)",
-  "  --trust-proxy           Trust reverse-proxy X-Forwarded-For client IP header (env: IPAB_HUB_TRUST_PROXY)",
-  "  --trust-cloudflare      Trust Cloudflare CF-Connecting-IP and X-Forwarded-For headers (env: IPAB_HUB_TRUST_CLOUDFLARE)",
-  "  --join-code CODE        Require join code (prefer env IPAB_HUB_JOIN_CODE or --join-code-file over argv)",
-  "  --join-code-file PATH   Read join code from file (env: IPAB_HUB_JOIN_CODE_FILE)",
-  "  --no-join-requests      Disable join requests (env: IPAB_HUB_NO_JOIN_REQUESTS)",
-  "  --json                  Emit machine-readable JSON output",
-  "  -h, --help              Show help",
+  "  --dir DIR                      Hub data directory (env: IPAB_HUB_DIR, default: ~/.ipab/hub)",
+  "  --listen HOST:PORT             Listen address (env: IPAB_HUB_LISTEN, default: 127.0.0.1:8787)",
+  "  --public-host HOST             Expected public host[:port] for bootstrap auth scope (env: IPAB_HUB_PUBLIC_HOST)",
+  "  --trust-proxy                  Trust reverse-proxy X-Forwarded-For client IP header (env: IPAB_HUB_TRUST_PROXY)",
+  "  --trust-cloudflare             Trust Cloudflare CF-Connecting-IP and X-Forwarded-For headers (env: IPAB_HUB_TRUST_CLOUDFLARE)",
+  "  --join-code CODE               Require join code (prefer env IPAB_HUB_JOIN_CODE or --join-code-file over argv)",
+  "  --join-code-file PATH          Read join code from file (env: IPAB_HUB_JOIN_CODE_FILE)",
+  "  --no-join-requests             Disable join requests (env: IPAB_HUB_NO_JOIN_REQUESTS)",
+  "  --gc-interval-ms MS            Auto-GC interval in ms, 0 disables (env: IPAB_HUB_GC_INTERVAL_MS, default: 21600000)",
+  "  --max-storage-bytes BYTES      Maximum block storage quota in bytes (env: IPAB_HUB_MAX_STORAGE_BYTES)",
+  "  --api-rate-limit-max N         Max API requests per IP per minute, 0 disables (env: IPAB_HUB_API_RATE_LIMIT_MAX, default: 600)",
+  "  --max-concurrent-requests N    Max concurrent in-flight requests, 0 disables (env: IPAB_HUB_MAX_CONCURRENT_REQUESTS, default: 128)",
+  "  --log-requests                 Emit structured JSON request logs to stderr (env: IPAB_HUB_LOG_REQUESTS)",
+  "  --json                         Emit machine-readable JSON output",
+  "  -h, --help                     Show help",
+].join("\n");
+
+const GC_HELP = [
+  "Usage: ipab-hub gc [--dir DIR] [--json]",
+  "",
+  "Collect unreachable blocks from a Hub data directory.",
+  "",
+  "Options:",
+  "  --dir DIR     Hub data directory (env: IPAB_HUB_DIR, default: ~/.ipab/hub)",
+  "  --json        Emit machine-readable JSON output",
+  "  -h, --help    Show help",
 ].join("\n");
 
 function parseEnvBool(value: string | undefined): boolean {
@@ -131,6 +148,22 @@ function parseMaxHistoryEnv(raw: string | undefined): number {
   if (!Number.isSafeInteger(parsed) || parsed < 1) {
     throw new CliUsageError(
       `IPAB_HUB_MAX_HISTORY must be a positive integer, got "${raw}".`,
+    );
+  }
+  return parsed;
+}
+
+function parseIntOption(label: string, raw: string, min: number): number {
+  const trimmed = raw.trim();
+  if (!/^\d+$/.test(trimmed)) {
+    throw new CliUsageError(
+      `${label} must be an integer >= ${min}, got "${raw}".`,
+    );
+  }
+  const parsed = Number(trimmed);
+  if (!Number.isSafeInteger(parsed) || parsed < min) {
+    throw new CliUsageError(
+      `${label} must be an integer >= ${min}, got "${raw}".`,
     );
   }
   return parsed;
@@ -238,7 +271,35 @@ interface ParsedServeArgs {
   joinCode?: string;
   joinCodeFile?: string;
   noJoinRequests: boolean;
+  gcIntervalMs?: string;
+  maxStorageBytes?: string;
+  apiRateLimitMax?: string;
+  maxConcurrentRequests?: string;
+  logRequests: boolean;
 }
+
+const SERVE_VALUE_OPTIONS: ReadonlyMap<
+  string,
+  | "dir"
+  | "listen"
+  | "publicHost"
+  | "joinCode"
+  | "joinCodeFile"
+  | "gcIntervalMs"
+  | "maxStorageBytes"
+  | "apiRateLimitMax"
+  | "maxConcurrentRequests"
+> = new Map([
+  ["--dir", "dir"],
+  ["--listen", "listen"],
+  ["--public-host", "publicHost"],
+  ["--join-code", "joinCode"],
+  ["--join-code-file", "joinCodeFile"],
+  ["--gc-interval-ms", "gcIntervalMs"],
+  ["--max-storage-bytes", "maxStorageBytes"],
+  ["--api-rate-limit-max", "apiRateLimitMax"],
+  ["--max-concurrent-requests", "maxConcurrentRequests"],
+]);
 
 function parseServeArgs(args: readonly string[]): ParsedServeArgs {
   const result: ParsedServeArgs = {
@@ -247,6 +308,7 @@ function parseServeArgs(args: readonly string[]): ParsedServeArgs {
     trustProxy: false,
     trustCloudflare: false,
     noJoinRequests: false,
+    logRequests: false,
   };
   for (let i = 0; i < args.length; i++) {
     const token = args[i]!;
@@ -270,23 +332,60 @@ function parseServeArgs(args: readonly string[]): ParsedServeArgs {
       result.noJoinRequests = true;
       continue;
     }
-    if (
-      token === "--dir" ||
-      token === "--listen" ||
-      token === "--public-host" ||
-      token === "--join-code" ||
-      token === "--join-code-file"
-    ) {
+    if (token === "--log-requests") {
+      result.logRequests = true;
+      continue;
+    }
+    const directKey = SERVE_VALUE_OPTIONS.get(token);
+    if (directKey !== undefined) {
       const value = args[++i];
       if (value === undefined || value.startsWith("-")) {
         throw new CliUsageError(`Option ${token} requires a value.`);
       }
-      const checked = requireNonEmptyOptionValue(token, value);
-      if (token === "--dir") result.dir = checked;
-      else if (token === "--listen") result.listen = checked;
-      else if (token === "--public-host") result.publicHost = checked;
-      else if (token === "--join-code") result.joinCode = checked;
-      else result.joinCodeFile = checked;
+      result[directKey] = requireNonEmptyOptionValue(token, value);
+      continue;
+    }
+    const eqIndex = token.indexOf("=");
+    if (eqIndex > 0) {
+      const flag = token.slice(0, eqIndex);
+      const eqKey = SERVE_VALUE_OPTIONS.get(flag);
+      if (eqKey !== undefined) {
+        result[eqKey] = requireNonEmptyOptionValue(
+          flag,
+          token.slice(eqIndex + 1),
+        );
+        continue;
+      }
+    }
+    throw new CliUsageError(`Unknown argument for 'ipab-hub serve': ${token}`);
+  }
+  return result;
+}
+
+interface ParsedGcArgs {
+  help: boolean;
+  json: boolean;
+  dir?: string;
+}
+
+function parseGcArgs(args: readonly string[]): ParsedGcArgs {
+  const result: ParsedGcArgs = { help: false, json: false };
+  for (let i = 0; i < args.length; i++) {
+    const token = args[i]!;
+    if (token === "-h" || token === "--help") {
+      result.help = true;
+      continue;
+    }
+    if (token === "--json") {
+      result.json = true;
+      continue;
+    }
+    if (token === "--dir") {
+      const value = args[++i];
+      if (value === undefined || value.startsWith("-")) {
+        throw new CliUsageError("Option --dir requires a value.");
+      }
+      result.dir = requireNonEmptyOptionValue("--dir", value);
       continue;
     }
     if (token.startsWith("--dir=")) {
@@ -296,35 +395,7 @@ function parseServeArgs(args: readonly string[]): ParsedServeArgs {
       );
       continue;
     }
-    if (token.startsWith("--listen=")) {
-      result.listen = requireNonEmptyOptionValue(
-        "--listen",
-        token.slice("--listen=".length),
-      );
-      continue;
-    }
-    if (token.startsWith("--public-host=")) {
-      result.publicHost = requireNonEmptyOptionValue(
-        "--public-host",
-        token.slice("--public-host=".length),
-      );
-      continue;
-    }
-    if (token.startsWith("--join-code=")) {
-      result.joinCode = requireNonEmptyOptionValue(
-        "--join-code",
-        token.slice("--join-code=".length),
-      );
-      continue;
-    }
-    if (token.startsWith("--join-code-file=")) {
-      result.joinCodeFile = requireNonEmptyOptionValue(
-        "--join-code-file",
-        token.slice("--join-code-file=".length),
-      );
-      continue;
-    }
-    throw new CliUsageError(`Unknown argument for 'ipab-hub serve': ${token}`);
+    throw new CliUsageError(`Unknown argument for 'ipab-hub gc': ${token}`);
   }
   return result;
 }
@@ -501,6 +572,37 @@ export async function runHubCli(
         );
       }
 
+      const gcIntervalRaw =
+        parsed.gcIntervalMs ??
+        (env.IPAB_HUB_GC_INTERVAL_MS?.trim() || undefined);
+      const gcIntervalMs =
+        gcIntervalRaw !== undefined
+          ? parseIntOption("--gc-interval-ms", gcIntervalRaw, 0)
+          : undefined;
+      const maxStorageRaw =
+        parsed.maxStorageBytes ??
+        (env.IPAB_HUB_MAX_STORAGE_BYTES?.trim() || undefined);
+      const maxStorageBytes =
+        maxStorageRaw !== undefined
+          ? parseIntOption("--max-storage-bytes", maxStorageRaw, 1)
+          : undefined;
+      const apiRateRaw =
+        parsed.apiRateLimitMax ??
+        (env.IPAB_HUB_API_RATE_LIMIT_MAX?.trim() || undefined);
+      const apiRateLimitMax =
+        apiRateRaw !== undefined
+          ? parseIntOption("--api-rate-limit-max", apiRateRaw, 0)
+          : undefined;
+      const maxConcurrentRaw =
+        parsed.maxConcurrentRequests ??
+        (env.IPAB_HUB_MAX_CONCURRENT_REQUESTS?.trim() || undefined);
+      const maxConcurrentRequests =
+        maxConcurrentRaw !== undefined
+          ? parseIntOption("--max-concurrent-requests", maxConcurrentRaw, 0)
+          : undefined;
+      const logRequests =
+        parsed.logRequests || parseEnvBool(env.IPAB_HUB_LOG_REQUESTS);
+
       const server = await startHubServer({
         hubDir,
         host: listen.host,
@@ -512,6 +614,19 @@ export async function runHubCli(
         allowJoinRequests: !effectiveNoJoinRequests,
         ...(effectiveJoinCode !== undefined
           ? { joinCode: effectiveJoinCode }
+          : {}),
+        ...(gcIntervalMs !== undefined ? { gcIntervalMs } : {}),
+        ...(maxStorageBytes !== undefined ? { maxStorageBytes } : {}),
+        ...(apiRateLimitMax !== undefined ? { apiRateLimitMax } : {}),
+        ...(maxConcurrentRequests !== undefined
+          ? { maxConcurrentRequests }
+          : {}),
+        ...(logRequests
+          ? {
+              onRequestLog: (entry) => {
+                io.err(JSON.stringify(entry));
+              },
+            }
           : {}),
       });
 
@@ -542,6 +657,32 @@ export async function runHubCli(
         await waitForShutdown(options.signal);
       } finally {
         await server.close();
+      }
+      return 0;
+    }
+
+    if (first === "gc") {
+      const parsed = parseGcArgs(rest);
+      const emitJson = globalJson || parsed.json;
+      if (parsed.help) {
+        io.out(GC_HELP);
+        return 0;
+      }
+      const hubDir = parsed.dir
+        ? resolve(parsed.dir)
+        : resolveDefaultHubDir(env);
+      const engine = await HubEngine.open({ hubDir });
+      try {
+        const result = await engine.gc();
+        if (emitJson) {
+          io.out(JSON.stringify({ dir: hubDir, ...result }));
+        } else {
+          io.out(
+            `GC completed for ${hubDir}: removed ${result.removedBlocks} block(s), reclaimed ${result.reclaimedBytes} byte(s).`,
+          );
+        }
+      } finally {
+        await engine.close();
       }
       return 0;
     }

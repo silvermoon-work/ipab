@@ -111,6 +111,32 @@ const CLOSURE_VERIFY_CONCURRENCY = 16;
 const EMPTY_BYTES = new Uint8Array(0);
 const EMPTY_SHA256_HEX = createHash("sha256").update(EMPTY_BYTES).digest("hex");
 
+export const DEFAULT_HEADERS_TIMEOUT_MS = 15_000;
+export const DEFAULT_REQUEST_TIMEOUT_MS = 60_000;
+export const DEFAULT_KEEP_ALIVE_TIMEOUT_MS = 5_000;
+export const DEFAULT_SHUTDOWN_TIMEOUT_MS = 10_000;
+export const DEFAULT_API_RATE_LIMIT_MAX = 600;
+export const DEFAULT_API_RATE_LIMIT_WINDOW_MS = 60_000;
+export const DEFAULT_MAX_CONCURRENT_REQUESTS = 128;
+export const DEFAULT_GC_INTERVAL_MS = 6 * 60 * 60 * 1000;
+
+export interface HubRequestLogEntry {
+  ts: string;
+  method: string;
+  path: string;
+  status: number;
+  durationMs: number;
+  clientIp: string;
+  callerKey?: string;
+  errorCode?: string;
+}
+
+export interface HubHealthStatus {
+  ok: boolean;
+  status: "ok" | "shutting_down";
+  uptimeMs: number;
+}
+
 interface HeadSnapshotBundle {
   readonly headCid: string;
   readonly head: HubHead;
@@ -133,27 +159,23 @@ async function runBounded<T>(
 ): Promise<void> {
   if (items.length === 0) return;
   let index = 0;
-  let firstError: unknown;
-  let hasError = false;
+  const failures: unknown[] = [];
   const workerCount = Math.min(concurrency, items.length);
   await Promise.all(
     Array.from({ length: workerCount }, async () => {
-      while (!hasError) {
+      while (failures.length === 0) {
         const current = index++;
         if (current >= items.length) return;
         try {
           await fn(items[current]!);
         } catch (error) {
-          if (!hasError) {
-            hasError = true;
-            firstError = error;
-          }
+          failures.push(error);
           return;
         }
       }
     }),
   );
-  if (hasError) throw firstError;
+  if (failures.length > 0) throw failures[0];
 }
 
 function collectDagCborCids(val: unknown, subDepth: number, out: CID[]): void {
@@ -229,10 +251,24 @@ export interface HubServerOptions {
   requestTtlMs?: number;
   rateLimitMax?: number;
   rateLimitWindowMs?: number;
+  apiRateLimitMax?: number;
+  apiRateLimitWindowMs?: number;
+  maxConcurrentRequests?: number;
+  maxStorageBytes?: number;
+  gcIntervalMs?: number;
+  headersTimeoutMs?: number;
+  requestTimeoutMs?: number;
+  keepAliveTimeoutMs?: number;
+  shutdownTimeoutMs?: number;
   stagingTtlMs?: number;
   now?: () => number;
   hubIdentityOverride?: Identity;
   onBlocksGet?: (cids: string[]) => void;
+  onRequestLog?: (entry: HubRequestLogEntry) => void;
+  onGcComplete?: (result: {
+    removedBlocks: number;
+    reclaimedBytes: number;
+  }) => void;
 }
 
 export interface RunningHubServer {
@@ -240,6 +276,7 @@ export interface RunningHubServer {
   host: string;
   port: number;
   engine: HubEngine;
+  server: Server;
   close(): Promise<void>;
 }
 
@@ -500,6 +537,9 @@ export class HubEngine {
     64,
   );
   private readonly rateLimiter: SlidingWindowRateLimiter;
+  private readonly apiRateLimiter: SlidingWindowRateLimiter | undefined;
+  private readonly maxConcurrentRequests: number;
+  private readonly maxStorageBytes: number | undefined;
   private readonly trustProxy: boolean | "cloudflare";
   private readonly publicHost: string | undefined;
   private boundBootstrapHosts: ReadonlySet<string> | undefined;
@@ -520,8 +560,14 @@ export class HubEngine {
     promise: Promise<HeadSnapshotBundle>;
   } | null = null;
   private metadataDiskLoadCount = 0;
+  private cachedStorageBytes: number | undefined;
+  private shuttingDown = false;
+  private activeRequests = 0;
+  private readonly startedAtMs: number;
   private readonly now: () => number;
   private readonly onBlocksGet: ((cids: string[]) => void) | undefined;
+  private readonly onRequestLog:
+    ((entry: HubRequestLogEntry) => void) | undefined;
   private writeChain: Promise<void> = Promise.resolve();
 
   private constructor(
@@ -549,11 +595,35 @@ export class HubEngine {
     this.requestTtlMs = options.requestTtlMs ?? DEFAULT_REQUEST_TTL_MS;
     this.stagingTtlMs = options.stagingTtlMs ?? DEFAULT_STAGING_TTL_MS;
     this.now = options.now ?? (() => Date.now());
+    this.startedAtMs = this.now();
     this.onBlocksGet = options.onBlocksGet;
+    this.onRequestLog = options.onRequestLog;
     this.rateLimiter = new SlidingWindowRateLimiter(
       options.rateLimitMax ?? DEFAULT_REQUEST_RATE_LIMIT_MAX,
       options.rateLimitWindowMs ?? DEFAULT_REQUEST_RATE_LIMIT_WINDOW_MS,
     );
+    const apiRateLimitMax =
+      options.apiRateLimitMax ?? DEFAULT_API_RATE_LIMIT_MAX;
+    if (apiRateLimitMax > 0) {
+      this.apiRateLimiter = new SlidingWindowRateLimiter(
+        apiRateLimitMax,
+        options.apiRateLimitWindowMs ?? DEFAULT_API_RATE_LIMIT_WINDOW_MS,
+      );
+    }
+    this.maxConcurrentRequests =
+      options.maxConcurrentRequests ?? DEFAULT_MAX_CONCURRENT_REQUESTS;
+    if (
+      options.maxStorageBytes !== undefined &&
+      (!Number.isSafeInteger(options.maxStorageBytes) ||
+        options.maxStorageBytes < 1)
+    ) {
+      throw new HubError(
+        400,
+        "INVALID_REQUEST",
+        "maxStorageBytes must be a positive integer.",
+      );
+    }
+    this.maxStorageBytes = options.maxStorageBytes;
   }
 
   static async open(options: HubServerOptions): Promise<HubEngine> {
@@ -610,6 +680,41 @@ export class HubEngine {
     return this.metadataDiskLoadCount;
   }
 
+  get stagedBlockCount(): number {
+    return this.stagedBlocks.size;
+  }
+
+  beginShutdown(): void {
+    this.shuttingDown = true;
+  }
+
+  getHealth(): HubHealthStatus {
+    return {
+      ok: !this.shuttingDown,
+      status: this.shuttingDown ? "shutting_down" : "ok",
+      uptimeMs: Math.max(0, this.now() - this.startedAtMs),
+    };
+  }
+
+  /** Capture a point-in-time consistent state snapshot aligned with the current immutable headCid. */
+  async getConsistentBackupPoint(): Promise<{
+    swarmId: string;
+    seq: number;
+    headCid: string;
+    state: PersistedHubState;
+    stagedBlocks: Record<string, number>;
+  }> {
+    return this.withWriteLock(() =>
+      Promise.resolve({
+        swarmId: this.state.swarmId,
+        seq: this.state.seq,
+        headCid: this.state.headCid,
+        state: structuredClone(this.state),
+        stagedBlocks: Object.fromEntries(this.stagedBlocks.entries()),
+      }),
+    );
+  }
+
   private getCachedClosure(
     key: string,
   ): { maxSubDepth: number; maxSubRefHops: number } | undefined {
@@ -624,13 +729,10 @@ export class HubEngine {
     key: string,
     stats: { maxSubDepth: number; maxSubRefHops: number },
   ): void {
-    if (this.verifiedClosures.has(key)) {
-      this.verifiedClosures.delete(key);
-    } else if (this.verifiedClosures.size >= MAX_VERIFIED_CLOSURE_CACHE) {
-      const oldestKey = this.verifiedClosures.keys().next().value;
-      if (oldestKey !== undefined) {
-        this.verifiedClosures.delete(oldestKey);
-      }
+    this.verifiedClosures.delete(key);
+    if (this.verifiedClosures.size >= MAX_VERIFIED_CLOSURE_CACHE) {
+      const oldestKey = this.verifiedClosures.keys().next().value!;
+      this.verifiedClosures.delete(oldestKey);
     }
     this.verifiedClosures.set(key, stats);
   }
@@ -748,6 +850,42 @@ export class HubEngine {
       this.stagingPath,
       Object.fromEntries(this.stagedBlocks.entries()),
     );
+  }
+
+  private pruneExpiredStaging(nowMs: number): boolean {
+    let pruned = false;
+    for (const [cidKey, uploadedAt] of this.stagedBlocks) {
+      if (nowMs - uploadedAt >= this.stagingTtlMs) {
+        this.stagedBlocks.delete(cidKey);
+        pruned = true;
+      }
+    }
+    return pruned;
+  }
+
+  private async getStorageBytes(): Promise<number> {
+    if (this.cachedStorageBytes !== undefined) {
+      return this.cachedStorageBytes;
+    }
+    const blocksDir = join(this.hubDir, "blocks", "blocks");
+    let entries: string[];
+    try {
+      entries = await readdir(blocksDir);
+    } catch {
+      this.cachedStorageBytes = 0;
+      return 0;
+    }
+    let total = 0;
+    for (const name of entries) {
+      try {
+        const info = await stat(join(blocksDir, name));
+        if (info.isFile()) total += info.size;
+      } catch {
+        // Ignore concurrent removals during initial scan.
+      }
+    }
+    this.cachedStorageBytes = total;
+    return total;
   }
 
   private recordIdempotencyEntry(
@@ -1411,6 +1549,40 @@ export class HubEngine {
     return { present, missing };
   }
 
+  private async *iterBoundedBlocks(
+    reader: IpfsStore,
+    cids: readonly CID[],
+  ): AsyncGenerator<HubBlock> {
+    let totalBytes = headerLength({ roots: [] });
+    for (const cid of cids) {
+      const v1 = cid.toV1();
+      const key = v1.toString();
+      const blockPath = join(this.hubDir, "blocks", "blocks", key);
+      let fileSize: number;
+      try {
+        const info = await stat(blockPath);
+        if (!info.isFile()) continue;
+        fileSize = info.size;
+      } catch {
+        continue;
+      }
+      const estimatedEntryBytes = blockLength({
+        cid: v1,
+        bytes: { byteLength: fileSize } as Uint8Array,
+      });
+      if (totalBytes + estimatedEntryBytes > this.limits.maxBatchBytes) {
+        break;
+      }
+      const bytes = await reader.block.get(key);
+      const actualEntryBytes = blockLength({ cid: v1, bytes });
+      if (totalBytes + actualEntryBytes > this.limits.maxBatchBytes) {
+        break;
+      }
+      totalBytes += actualEntryBytes;
+      yield { cid: v1, bytes };
+    }
+  }
+
   async getBlocksCar(
     callerPublicKey: string,
     body: unknown,
@@ -1420,33 +1592,8 @@ export class HubEngine {
     this.onBlocksGet?.(cids.map((cid) => cid.toV1().toString()));
     return this.withReadStore(async (reader) => {
       const blocks: HubBlock[] = [];
-      let totalBytes = headerLength({ roots: [] });
-      for (const cid of cids) {
-        const v1 = cid.toV1();
-        const key = v1.toString();
-        const blockPath = join(this.hubDir, "blocks", "blocks", key);
-        let fileSize: number;
-        try {
-          const info = await stat(blockPath);
-          if (!info.isFile()) continue;
-          fileSize = info.size;
-        } catch {
-          continue;
-        }
-        const estimatedEntryBytes = blockLength({
-          cid: v1,
-          bytes: { byteLength: fileSize } as Uint8Array,
-        });
-        if (totalBytes + estimatedEntryBytes > this.limits.maxBatchBytes) {
-          break;
-        }
-        const bytes = await reader.block.get(key);
-        const actualEntryBytes = blockLength({ cid: v1, bytes });
-        if (totalBytes + actualEntryBytes > this.limits.maxBatchBytes) {
-          break;
-        }
-        totalBytes += actualEntryBytes;
-        blocks.push({ cid: v1, bytes });
+      for await (const block of this.iterBoundedBlocks(reader, cids)) {
+        blocks.push(block);
       }
       return encodeBlocksToCar(blocks, this.limits.maxBatchBytes);
     });
@@ -1476,40 +1623,10 @@ export class HubEngine {
     })();
 
     const produce = this.withReadStore(async (reader) => {
-      let totalBytes = headerLength({ roots: [] });
       try {
-        for (const cid of cids) {
+        for await (const block of this.iterBoundedBlocks(reader, cids)) {
           if (res.destroyed) break;
-          const v1 = cid.toV1();
-          const key = v1.toString();
-          const blockPath = join(this.hubDir, "blocks", "blocks", key);
-          let fileSize: number;
-          try {
-            const info = await stat(blockPath);
-            if (!info.isFile()) continue;
-            fileSize = info.size;
-          } catch {
-            continue;
-          }
-          const estimatedEntryBytes = blockLength({
-            cid: v1,
-            bytes: { byteLength: fileSize } as Uint8Array,
-          });
-          if (totalBytes + estimatedEntryBytes > this.limits.maxBatchBytes) {
-            break;
-          }
-          let bytes: Uint8Array;
-          try {
-            bytes = await reader.block.get(key);
-          } catch {
-            continue;
-          }
-          const actualEntryBytes = blockLength({ cid: v1, bytes });
-          if (totalBytes + actualEntryBytes > this.limits.maxBatchBytes) {
-            break;
-          }
-          totalBytes += actualEntryBytes;
-          await writer.put({ cid: v1, bytes });
+          await writer.put(block);
         }
       } finally {
         await writer.close();
@@ -1554,10 +1671,32 @@ export class HubEngine {
           toStore.push({ key, cid: block.cid, bytes: block.bytes });
         }
       }
+      // Enforce storage quota before persisting new blocks.
+      if (this.maxStorageBytes !== undefined && toStore.length > 0) {
+        const usedBytes = await this.getStorageBytes();
+        const incomingBytes = toStore.reduce(
+          (sum, item) => sum + item.bytes.byteLength,
+          0,
+        );
+        if (usedBytes + incomingBytes > this.maxStorageBytes) {
+          throw new HubError(
+            507,
+            "STORAGE_QUOTA_EXCEEDED",
+            `Storage quota exceeded (${usedBytes + incomingBytes} > ${this.maxStorageBytes} bytes).`,
+            {
+              usedBytes,
+              incomingBytes,
+              maxStorageBytes: this.maxStorageBytes,
+            },
+          );
+        }
+      }
+      // Lazily prune expired staging entries alongside new staging registrations.
+      const stagingPruned = this.pruneExpiredStaging(nowMs);
       // Register ALL blocks (including already-present renewals) in staging
       // and persist before writing any block to disk so concurrent or post-restart
       // GC can never delete freshly uploaded blocks.
-      if (batchKeys.length > 0) {
+      if (batchKeys.length > 0 || stagingPruned) {
         for (const key of batchKeys) {
           this.stagedBlocks.set(key, nowMs);
         }
@@ -1576,6 +1715,9 @@ export class HubEngine {
               try {
                 await this.store.put(item.cid, item.bytes);
                 stored += 1;
+                if (this.cachedStorageBytes !== undefined) {
+                  this.cachedStorageBytes += item.bytes.byteLength;
+                }
               } catch (error) {
                 failures.push(error);
                 return;
@@ -1669,9 +1811,7 @@ export class HubEngine {
         return { complete: false, maxSubDepth: 0, maxSubRefHops: 0 };
       }
       const bytes = await reader.block.get(key);
-      let complete = true;
-      let maxSubDepth = 0;
-      let maxSubRefHops = 0;
+      const result = { complete: true, maxSubDepth: 0, maxSubRefHops: 0 };
       const cacheEpoch = options.cacheEpoch ?? this.gcEpoch;
 
       if (cid.code === dagPb.code) {
@@ -1702,9 +1842,15 @@ export class HubEngine {
                 refHops,
               },
             );
-            if (!child.complete) complete = false;
-            maxSubDepth = Math.max(maxSubDepth, child.maxSubDepth + 1);
-            maxSubRefHops = Math.max(maxSubRefHops, child.maxSubRefHops);
+            if (!child.complete) result.complete = false;
+            result.maxSubDepth = Math.max(
+              result.maxSubDepth,
+              child.maxSubDepth + 1,
+            );
+            result.maxSubRefHops = Math.max(
+              result.maxSubRefHops,
+              child.maxSubRefHops,
+            );
           },
         );
         const referencedCids = await extractBundleReferencedCids(
@@ -1729,8 +1875,11 @@ export class HubEngine {
                 refHops: refHops + 1,
               },
             );
-            if (!child.complete) complete = false;
-            maxSubRefHops = Math.max(maxSubRefHops, child.maxSubRefHops + 1);
+            if (!child.complete) result.complete = false;
+            result.maxSubRefHops = Math.max(
+              result.maxSubRefHops,
+              child.maxSubRefHops + 1,
+            );
           },
         );
       } else if (cid.code === dagCbor.code) {
@@ -1763,17 +1912,26 @@ export class HubEngine {
                 refHops,
               },
             );
-            if (!child.complete) complete = false;
-            maxSubDepth = Math.max(maxSubDepth, child.maxSubDepth + 1);
-            maxSubRefHops = Math.max(maxSubRefHops, child.maxSubRefHops);
+            if (!child.complete) result.complete = false;
+            result.maxSubDepth = Math.max(
+              result.maxSubDepth,
+              child.maxSubDepth + 1,
+            );
+            result.maxSubRefHops = Math.max(
+              result.maxSubRefHops,
+              child.maxSubRefHops,
+            );
           },
         );
       }
 
-      if (options.useCache && complete && this.gcEpoch === cacheEpoch) {
-        this.setCachedClosure(key, { maxSubDepth, maxSubRefHops });
+      if (options.useCache && result.complete && this.gcEpoch === cacheEpoch) {
+        this.setCachedClosure(key, {
+          maxSubDepth: result.maxSubDepth,
+          maxSubRefHops: result.maxSubRefHops,
+        });
       }
-      return { complete, maxSubDepth, maxSubRefHops };
+      return result;
     })();
 
     inFlight.set(key, work);
@@ -2108,14 +2266,7 @@ export class HubEngine {
   async gc(): Promise<{ removedBlocks: number; reclaimedBytes: number }> {
     return this.withWriteLock(async () => {
       const nowMs = this.now();
-      let stagingPruned = false;
-      for (const [cidKey, uploadedAt] of this.stagedBlocks) {
-        if (nowMs - uploadedAt >= this.stagingTtlMs) {
-          this.stagedBlocks.delete(cidKey);
-          stagingPruned = true;
-        }
-      }
-      if (stagingPruned) {
+      if (this.pruneExpiredStaging(nowMs)) {
         await this.saveStaging();
       }
       const reachable = new Set<string>();
@@ -2169,6 +2320,12 @@ export class HubEngine {
       if (removedBlocks > 0) {
         this.gcEpoch += 1;
         this.verifiedClosures.clear();
+        if (this.cachedStorageBytes !== undefined) {
+          this.cachedStorageBytes = Math.max(
+            0,
+            this.cachedStorageBytes - reclaimedBytes,
+          );
+        }
       }
       return { removedBlocks, reclaimedBytes };
     });
@@ -2371,11 +2528,64 @@ export class HubEngine {
     req: IncomingMessage,
     res: ServerResponse,
   ): Promise<void> {
+    const startedAtMs = this.now();
+    const method = (req.method ?? "GET").toUpperCase();
+    const rawUrl = req.url ?? "/";
+    let pathname = rawUrl;
+    const clientIp = this.extractClientIp(req);
+    let status = 200;
+    let callerKey: string | undefined;
+    let errorCode: string | undefined;
+    let enteredConcurrencySlot = false;
+
     try {
-      const method = (req.method ?? "GET").toUpperCase();
-      const rawUrl = req.url ?? "/";
       const parsed = new URL(rawUrl, "http://127.0.0.1");
-      const pathname = parsed.pathname;
+      pathname = parsed.pathname;
+
+      if (pathname === "/healthz" && (method === "GET" || method === "HEAD")) {
+        const health = this.getHealth();
+        status = health.ok ? 200 : 503;
+        const extraHeaders: Record<string, string> = health.ok
+          ? {}
+          : { connection: "close" };
+        if (method === "HEAD") {
+          res.writeHead(status, {
+            "content-type": "application/json; charset=utf-8",
+            "cache-control": "no-store",
+            ...extraHeaders,
+          });
+          res.end();
+        } else {
+          sendJson(res, status, health, extraHeaders);
+        }
+        return;
+      }
+
+      if (this.shuttingDown) {
+        throw new HubError(
+          503,
+          "SERVICE_UNAVAILABLE",
+          "Hub server is shutting down.",
+          undefined,
+          1,
+        );
+      }
+
+      if (
+        this.maxConcurrentRequests > 0 &&
+        this.activeRequests >= this.maxConcurrentRequests
+      ) {
+        throw new HubError(
+          503,
+          "SERVICE_UNAVAILABLE",
+          "Too many concurrent requests. Retry later.",
+          undefined,
+          1,
+        );
+      }
+      this.activeRequests += 1;
+      enteredConcurrencySlot = true;
+
       const nowMs = this.now();
 
       // Pre-body auth header + timestamp validation before buffering any bytes.
@@ -2385,6 +2595,7 @@ export class HubEngine {
           : undefined,
         nowMs,
       );
+      callerKey = parsedAuth.publicKey;
 
       const route = this.resolveRoute(method, pathname);
       if (!route) {
@@ -2393,6 +2604,20 @@ export class HubEngine {
           "NOT_FOUND",
           `Unknown endpoint ${method} ${pathname}.`,
         );
+      }
+
+      // Apply all-endpoint API rate limiting on member routes before buffering body.
+      if (route.kind === "member" && this.apiRateLimiter) {
+        const rate = this.apiRateLimiter.consume(clientIp, nowMs);
+        if (!rate.allowed) {
+          throw new HubError(
+            429,
+            "RATE_LIMITED",
+            "Too many requests from this IP. Try again later.",
+            undefined,
+            rate.retryAfterSeconds,
+          );
+        }
       }
 
       // Pre-body eligibility check so unauthorized or read-only callers cannot trigger 16 MiB body buffering.
@@ -2461,12 +2686,13 @@ export class HubEngine {
       if (route.kind === "join") {
         const result = await this.createJoinRequest(
           auth.publicKey,
-          this.extractClientIp(req),
+          clientIp,
           parseJsonBody(),
           () => {
             this.recordNonce(auth.publicKey, auth.nonce, this.joinNonceCache);
           },
         );
+        status = 202;
         sendJson(res, 202, result);
         return;
       }
@@ -2538,13 +2764,20 @@ export class HubEngine {
       }
     } catch (cause) {
       if (res.headersSent) {
+        status = 500;
+        errorCode = "HUB_UNAVAILABLE";
         res.destroy();
         return;
       }
       if (cause instanceof HubError) {
+        status = cause.status;
+        errorCode = cause.code;
         const headers: Record<string, string> = {};
         if (cause.retryAfterSeconds !== undefined) {
           headers["retry-after"] = String(cause.retryAfterSeconds);
+        }
+        if (this.shuttingDown) {
+          headers.connection = "close";
         }
         sendJson(
           res,
@@ -2560,12 +2793,31 @@ export class HubEngine {
         );
         return;
       }
+      status = 500;
+      errorCode = "HUB_UNAVAILABLE";
       sendJson(res, 500, {
         error: {
           code: "HUB_UNAVAILABLE",
           message: cause instanceof Error ? cause.message : String(cause),
         },
       });
+    } finally {
+      if (enteredConcurrencySlot) {
+        this.activeRequests -= 1;
+      }
+      if (this.onRequestLog) {
+        const finishedAtMs = this.now();
+        this.onRequestLog({
+          ts: new Date(finishedAtMs).toISOString(),
+          method,
+          path: pathname,
+          status,
+          durationMs: Math.max(0, finishedAtMs - startedAtMs),
+          clientIp,
+          ...(callerKey !== undefined ? { callerKey } : {}),
+          ...(errorCode !== undefined ? { errorCode } : {}),
+        });
+      }
     }
   }
 }
@@ -2592,7 +2844,6 @@ async function readBoundedBytesWithSha256(
     const buf = Buffer.isBuffer(chunk)
       ? chunk
       : Buffer.from(chunk as Uint8Array);
-    if (buf.byteLength === 0) continue;
     total += buf.byteLength;
     if (total > maxBytes) {
       throw new HubError(
@@ -2637,6 +2888,15 @@ export async function startHubServer(
   const server: Server = createServer((req, res) => {
     void engine.handleHttpRequest(req, res);
   });
+  server.keepAliveTimeout =
+    options.keepAliveTimeoutMs ?? DEFAULT_KEEP_ALIVE_TIMEOUT_MS;
+  server.headersTimeout =
+    options.headersTimeoutMs ?? DEFAULT_HEADERS_TIMEOUT_MS;
+  server.requestTimeout =
+    options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
+  const shutdownTimeoutMs =
+    options.shutdownTimeoutMs ?? DEFAULT_SHUTDOWN_TIMEOUT_MS;
+
   await new Promise<void>((resolve, reject) => {
     server.once("error", reject);
     server.listen(port, host, () => {
@@ -2648,19 +2908,62 @@ export async function startHubServer(
   const actualPort = addr.port;
   engine.setBoundListenAddress(host, actualPort);
   const url = `http://${host}:${actualPort}`;
+
+  const gcIntervalMs = options.gcIntervalMs ?? DEFAULT_GC_INTERVAL_MS;
+  let gcTimer: NodeJS.Timeout | undefined;
+  let gcRunning = false;
+  if (gcIntervalMs > 0) {
+    gcTimer = setInterval(() => {
+      if (gcRunning) return;
+      gcRunning = true;
+      void engine
+        .gc()
+        .then((result) => {
+          options.onGcComplete?.(result);
+        })
+        .catch(() => {
+          // Suppress background GC rejections; callers inspect via onGcComplete or manual gc.
+        })
+        .finally(() => {
+          gcRunning = false;
+        });
+    }, gcIntervalMs);
+    gcTimer.unref();
+  }
+
+  let closePromise: Promise<void> | undefined;
   return {
     url,
     host,
     port: actualPort,
     engine,
-    async close() {
-      await new Promise<void>((resolve, reject) => {
-        server.close((err) => {
-          if (err) reject(err);
-          else resolve();
+    server,
+    close() {
+      if (closePromise) return closePromise;
+      closePromise = (async () => {
+        if (gcTimer) {
+          clearInterval(gcTimer);
+          gcTimer = undefined;
+        }
+        engine.beginShutdown();
+        await new Promise<void>((resolve, reject) => {
+          let forceTimer: NodeJS.Timeout | undefined;
+          if (shutdownTimeoutMs > 0) {
+            forceTimer = setTimeout(() => {
+              server.closeAllConnections();
+            }, shutdownTimeoutMs);
+            forceTimer.unref();
+          }
+          server.close((err) => {
+            if (forceTimer) clearTimeout(forceTimer);
+            if (err) reject(err);
+            else resolve();
+          });
+          server.closeIdleConnections();
         });
-      });
-      await engine.close();
+        await engine.close();
+      })();
+      return closePromise;
     },
   };
 }

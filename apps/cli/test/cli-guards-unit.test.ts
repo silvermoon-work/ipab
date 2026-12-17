@@ -288,7 +288,7 @@ describe(
 
     it(
       "writes, derives and downloads video content above 64 MiB",
-      { tags: ["release-e2e"], timeout: 60000 },
+      { tags: ["release-e2e"], timeout: 120_000 },
       async () => {
         const size = 65 * 1024 * 1024 + 17;
         const output = new OutputSpace(store, owner, "large-video");

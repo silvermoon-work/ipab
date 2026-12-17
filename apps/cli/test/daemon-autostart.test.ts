@@ -224,16 +224,22 @@ describe(
         delete env.VITEST;
 
         const psCommand = [
-          "Start-Process",
+          "$p = Start-Process",
           `'${process.execPath.replace(/'/g, "''")}'`,
           `-ArgumentList @('${mainPath.replace(/'/g, "''")}', '--state-dir', '${stateDir.replace(/'/g, "''")}', 'daemon', 'start', '--json')`,
+          "-PassThru",
           "-Wait",
           `-RedirectStandardOutput '${outFile.replace(/'/g, "''")}'`,
           `-RedirectStandardError '${errFile.replace(/'/g, "''")}'`,
-          "-WindowStyle Hidden",
+          "-WindowStyle Hidden;",
+          "exit $p.ExitCode",
         ].join(" ");
 
-        const psExit = await new Promise<number | null>((accept, reject) => {
+        const psRes = await new Promise<{
+          code: number | null;
+          stdout: string;
+          stderr: string;
+        }>((accept, reject) => {
           const ps = spawn(
             "powershell.exe",
             ["-NoProfile", "-NonInteractive", "-Command", psCommand],
@@ -244,15 +250,29 @@ describe(
               stdio: ["ignore", "pipe", "pipe"],
             },
           );
+          const out: Buffer[] = [];
+          const err: Buffer[] = [];
+          ps.stdout.on("data", (chunk: Buffer) => out.push(chunk));
+          ps.stderr.on("data", (chunk: Buffer) => err.push(chunk));
           ps.once("error", reject);
           ps.once("close", (code) => {
-            accept(code);
+            accept({
+              code,
+              stdout: Buffer.concat(out).toString("utf8"),
+              stderr: Buffer.concat(err).toString("utf8"),
+            });
           });
         });
-        expect(psExit).toBe(0);
 
         const { readFile } = await import("node:fs/promises");
-        const started = JSON.parse(await readFile(outFile, "utf8")) as {
+        const outText = await readFile(outFile, "utf8").catch(() => "");
+        const errText = await readFile(errFile, "utf8").catch(() => "");
+        expect(
+          psRes.code,
+          `daemon start failed: psStderr=${psRes.stderr} childStderr=${errText} childStdout=${outText}`,
+        ).toBe(0);
+
+        const started = JSON.parse(outText) as {
           status: string;
           pid: number;
           port: number;

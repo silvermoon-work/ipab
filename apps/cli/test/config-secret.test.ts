@@ -10,7 +10,6 @@ import {
   writeFileSync,
   readFileSync,
 } from "node:fs";
-import { execFileSync } from "node:child_process";
 import { join, resolve } from "node:path";
 import {
   prepareStateStorage,
@@ -18,20 +17,112 @@ import {
   verifyStateStorage,
 } from "../src/state-storage.js";
 import {
+  closeWindowsStateWorker,
   resolveWindowsSystemRoot,
   windowsStateAccess,
 } from "../src/state-storage-windows.js";
 
-vi.mock("node:child_process", () => ({ execFileSync: vi.fn() }));
+interface MockWorkerMessage {
+  frame: string;
+  sab: SharedArrayBuffer;
+}
+
+interface MockWorkerData {
+  executable: string;
+  args: string[];
+  cwd: string;
+  env: Record<string, string | undefined>;
+  aliveSab: SharedArrayBuffer;
+  idleTimeoutMs: number;
+}
+
+const workerMock = vi.hoisted(() => {
+  const instances: {
+    url: unknown;
+    workerData: MockWorkerData;
+    frames: string[];
+    unref: ReturnType<typeof vi.fn>;
+    terminate: ReturnType<typeof vi.fn>;
+    emitExit: () => void;
+  }[] = [];
+  let responder: (msg: MockWorkerMessage, alive: Int32Array) => void = (
+    msg,
+  ) => {
+    const ctrl = new Int32Array(msg.sab, 0, 2);
+    const out = new Uint8Array(msg.sab, 8);
+    const bytes = Buffer.from("OK\t0\t", "utf8");
+    out.set(bytes);
+    Atomics.store(ctrl, 1, bytes.length);
+    Atomics.store(ctrl, 0, 1);
+  };
+  return {
+    instances,
+    setResponder(fn: typeof responder) {
+      responder = fn;
+    },
+    getResponder() {
+      return responder;
+    },
+  };
+});
+
+vi.mock("node:worker_threads", async () => {
+  const { EventEmitter } = await import("node:events");
+  class MockWorker extends EventEmitter {
+    readonly unref = vi.fn();
+    readonly terminate = vi.fn(() => Promise.resolve(0));
+    readonly frames: string[] = [];
+    readonly alive: Int32Array;
+    constructor(url: unknown, options?: { workerData: MockWorkerData }) {
+      super();
+      const workerData = options!.workerData;
+      this.alive = new Int32Array(workerData.aliveSab, 0, 2);
+      workerMock.instances.push({
+        url,
+        workerData,
+        frames: this.frames,
+        unref: this.unref,
+        terminate: this.terminate,
+        emitExit: () => {
+          this.emit("exit", 0);
+        },
+      });
+    }
+    postMessage(msg: MockWorkerMessage): void {
+      this.frames.push(msg.frame);
+      workerMock.getResponder()(msg, this.alive);
+    }
+  }
+  return { Worker: MockWorker };
+});
+
+function writeWorkerResponse(
+  sab: SharedArrayBuffer,
+  status: number,
+  text: string,
+): void {
+  const ctrl = new Int32Array(sab, 0, 2);
+  const out = new Uint8Array(sab, 8);
+  const bytes = Buffer.from(text, "utf8");
+  out.set(bytes);
+  Atomics.store(ctrl, 1, bytes.length);
+  Atomics.store(ctrl, 0, status);
+}
+
 describe("state storage preflight", { tags: ["mock"] }, () => {
   let base: string;
   beforeEach(() => {
-    vi.mocked(execFileSync).mockReturnValue("");
+    closeWindowsStateWorker();
+    workerMock.instances.length = 0;
+    workerMock.setResponder((msg) => {
+      writeWorkerResponse(msg.sab, 1, "OK\t0\t");
+    });
     const root = resolve(".test-work");
     mkdirSync(root, { recursive: true, mode: 0o700 });
     base = mkdtempSync(join(root, "privacy-"));
   });
   afterEach(() => {
+    closeWindowsStateWorker();
     rmSync(base, { recursive: true, force: true });
     vi.resetAllMocks();
   });
@@ -75,7 +166,7 @@ describe("state storage preflight", { tags: ["mock"] }, () => {
       expect(readFileSync(join(state, "state.sqlite"), "utf8")).toBe(
         "database sentinel",
       );
-      expect(execFileSync).not.toHaveBeenCalled();
+      expect(workerMock.instances).toHaveLength(0);
     },
   );
   it("rejects linked or mistyped targets before creating a DB or fixing another path", () => {
@@ -95,35 +186,170 @@ describe("state storage preflight", { tags: ["mock"] }, () => {
     mkdirSync(join(state, "state.sqlite-wal"));
     expect(() => prepareStateStorage(state)).toThrow("account-only");
     expect(existsSync(join(state, "state.sqlite"))).toBe(false);
-    expect(execFileSync).not.toHaveBeenCalled();
+    expect(workerMock.instances).toHaveLength(0);
   });
-  it("batches Windows ACL inspection and keeps paths out of command text", () => {
+  it("reuses one persistent Windows ACL worker, keeps paths out of command text, and handles responses and failures", () => {
     vi.stubEnv("SystemRoot", "C:\\Windows");
+    vi.stubEnv("PSModulePath", "C:\\bad");
     try {
       const state = join(base, "state [a] 'x'");
-      windowsStateAccess(
-        state,
-        ["state.sqlite", "state.sqlite-wal", "state.sqlite-shm"],
-        "verify",
-        true,
-      );
-      expect(execFileSync).toHaveBeenCalledTimes(1);
-      expect(vi.mocked(execFileSync).mock.calls[0]?.[2]).toMatchObject({
-        env: {
-          IPAB_SYSTEM_ROOT: "C:\\Windows",
-          IPAB_STATE_ROOT: state,
-          IPAB_STATE_ENTRIES: "state.sqlite|state.sqlite-wal|state.sqlite-shm",
-          IPAB_STATE_DIRS: STATE_STORAGE_DIRECTORIES.join("|"),
-          IPAB_STATE_ACTION: "verify",
-        },
+      const verified: string[] = [];
+      const b64 = (s: string) => Buffer.from(s, "utf8").toString("base64");
+      workerMock.setResponder((msg) => {
+        writeWorkerResponse(
+          msg.sab,
+          1,
+          `OK\t0\t${b64("swarm-daemon")},${b64("runtime")}`,
+        );
       });
-      const encodedArg = vi.mocked(execFileSync).mock.calls[0]?.[1]?.[4];
+      expect(
+        windowsStateAccess(
+          state,
+          ["state.sqlite", "state.sqlite-wal", "state.sqlite-shm"],
+          "verify",
+          true,
+          (dirs) => {
+            verified.push(...dirs);
+          },
+        ),
+      ).toBe(false);
+      expect(verified).toEqual(["swarm-daemon", "runtime"]);
+      expect(workerMock.instances).toHaveLength(1);
+      const worker = workerMock.instances[0]!;
+      expect(worker.unref).toHaveBeenCalledTimes(1);
+      expect(worker.workerData.cwd).toBe("C:\\Windows");
+      expect(
+        Object.keys(worker.workerData.env).some(
+          (key) => key.toLowerCase() === "psmodulepath",
+        ),
+      ).toBe(false);
+      const decodedFrame = worker.frames[0]!.split("\t");
+      expect(decodedFrame).toEqual([
+        b64("C:\\Windows"),
+        b64(state),
+        b64("state.sqlite|state.sqlite-wal|state.sqlite-shm"),
+        b64(STATE_STORAGE_DIRECTORIES.join("|")),
+        "verify",
+        "1",
+      ]);
+      const encodedArg = worker.workerData.args[4];
       expect(typeof encodedArg).toBe("string");
       const decodedScript = Buffer.from(encodedArg!, "base64").toString(
         "utf16le",
       );
       expect(decodedScript).not.toContain("Add-Type");
       expect(decodedScript).not.toContain("kubo-bin");
+
+      // Subsequent call reuses the same worker instance and reports sealed=true.
+      workerMock.setResponder((msg) => {
+        writeWorkerResponse(msg.sab, 1, "OK\t1\t");
+      });
+      expect(windowsStateAccess(state, [], "prepare", false)).toBe(true);
+      expect(workerMock.instances).toHaveLength(1);
+
+      // Worker exit clears active handle and respawns cleanly on next call.
+      worker.emitExit();
+      workerMock.setResponder((msg, alive) => {
+        Atomics.store(alive, 1, 987654);
+        writeWorkerResponse(msg.sab, 1, "OK\t0\t");
+      });
+      expect(windowsStateAccess(state, [], "owners", false)).toBe(false);
+      expect(workerMock.instances).toHaveLength(2);
+      const killSpy = vi.spyOn(process, "kill").mockImplementation(() => {
+        throw new Error("ESRCH");
+      });
+      try {
+        closeWindowsStateWorker();
+        expect(killSpy).toHaveBeenCalledWith(987654);
+      } finally {
+        killSpy.mockRestore();
+      }
+      // Late exit on an already-closed worker is a safe no-op.
+      workerMock.instances[1]!.emitExit();
+
+      // Retry status respawns once cleanly.
+      let retried = false;
+      workerMock.setResponder((msg) => {
+        if (!retried) {
+          retried = true;
+          writeWorkerResponse(msg.sab, 3, "");
+          return;
+        }
+        writeWorkerResponse(msg.sab, 1, "OK\t0\t");
+      });
+      expect(windowsStateAccess(state, [], "verify", true)).toBe(false);
+      expect(workerMock.instances).toHaveLength(4);
+
+      // Persistent retry exhaustion fails closed.
+      workerMock.setResponder((msg) => {
+        writeWorkerResponse(msg.sab, 3, "");
+      });
+      expect(() => {
+        windowsStateAccess(state, [], "verify", true);
+      }).toThrow("unavailable");
+
+      // Worker timeout closes the handle and fails closed.
+      const waitSpy = vi
+        .spyOn(Atomics, "wait")
+        .mockReturnValueOnce("timed-out");
+      try {
+        expect(() => {
+          windowsStateAccess(state, [], "verify", true);
+        }).toThrow("timed out");
+      } finally {
+        waitSpy.mockRestore();
+      }
+
+      // ACL error frames propagate their decoded message (or fallback) without killing the worker.
+      const beforeErrCount = workerMock.instances.length;
+      workerMock.setResponder((msg) => {
+        writeWorkerResponse(msg.sab, 1, `ERR\t${b64("ACL failed")}`);
+      });
+      expect(() => {
+        windowsStateAccess(state, [], "verify", true);
+      }).toThrow("ACL failed");
+      expect(workerMock.instances.length).toBe(beforeErrCount + 1);
+      workerMock.setResponder((msg) => {
+        writeWorkerResponse(msg.sab, 1, "ERR\t");
+      });
+      expect(() => {
+        windowsStateAccess(state, [], "verify", true);
+      }).toThrow("Windows state ACL check failed");
+
+      // Unexpected protocol response and transport error (with/without message) both fail closed.
+      workerMock.setResponder((msg) => {
+        writeWorkerResponse(msg.sab, 1, "GARBAGE");
+      });
+      expect(() => {
+        windowsStateAccess(state, [], "verify", true);
+      }).toThrow("Unexpected Windows state ACL worker response");
+
+      workerMock.setResponder((msg) => {
+        writeWorkerResponse(msg.sab, 2, "worker crashed");
+      });
+      expect(() => {
+        windowsStateAccess(state, [], "verify", true);
+      }).toThrow("worker crashed");
+
+      workerMock.setResponder((msg) => {
+        writeWorkerResponse(msg.sab, 2, "");
+      });
+      expect(() => {
+        windowsStateAccess(state, [], "verify", true);
+      }).toThrow("Windows state ACL worker failed");
+
+      // Empty verified dirs callback is not invoked when decoded list is empty.
+      const emptyVerified: string[] = [];
+      workerMock.setResponder((msg) => {
+        writeWorkerResponse(msg.sab, 1, "OK\t0\t,");
+      });
+      expect(
+        windowsStateAccess(state, [], "verify", true, (dirs) => {
+          emptyVerified.push(...dirs);
+        }),
+      ).toBe(false);
+      expect(emptyVerified).toEqual([]);
+
       expect(resolveWindowsSystemRoot({ SystemRoot: "D:\\Win" })).toBe(
         "D:\\Win",
       );
@@ -134,12 +360,6 @@ describe("state storage preflight", { tags: ["mock"] }, () => {
         "C:\\Windows",
       );
       expect(resolveWindowsSystemRoot({})).toBe("C:\\Windows");
-      vi.mocked(execFileSync).mockImplementation(() => {
-        throw new Error("ACL failed");
-      });
-      expect(() => {
-        windowsStateAccess(state, [], "verify", true);
-      }).toThrow("ACL failed");
     } finally {
       vi.unstubAllEnvs();
     }

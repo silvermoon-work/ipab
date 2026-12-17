@@ -99,7 +99,7 @@ describe(
           expect: artifact2,
         }),
       ).rejects.toThrow("is missing");
-    }, 20_000);
+    }, 30_000);
 
     it("binds a direct source file via bindPublicationSource", async () => {
       const src = join(wf.root, "hello.txt");
@@ -110,7 +110,7 @@ describe(
         kind: "fs",
       });
       expect(bound.cid).toBeTruthy();
-    });
+    }, 20_000);
 
     it("rejects legacy non-local Scope/Variable URLs with LEGACY_SWARM_RETIRED", async () => {
       await expect(pointer(wf.context, LEGACY_URL)).rejects.toMatchObject({

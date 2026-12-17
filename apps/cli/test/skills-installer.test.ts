@@ -563,7 +563,12 @@ describe(
         }
         await expect(lstat(marker)).rejects.toMatchObject({ code: "ENOENT" });
       } finally {
-        await rm(root, { recursive: true, force: true });
+        await rm(root, {
+          recursive: true,
+          force: true,
+          maxRetries: 5,
+          retryDelay: 100,
+        });
       }
     }, 120_000);
   },

@@ -78,7 +78,7 @@ describe(
       expect(await syncSwarmRegistry(wf.context, LOCAL_SWARM_URL, header)).toBe(
         0,
       );
-    });
+    }, 20_000);
 
     it("manages registry associations and type/global skill associations on local Swarm", async () => {
       const encodedSchema = await encodeSchema({

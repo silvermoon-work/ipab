@@ -29,6 +29,15 @@ export const IPAB_STATIC_CHANNEL_NAME = "ipab.static" as const;
 export const IPAB_EMBED_CHANNEL_NAME = "ipab.embed/v1" as const;
 export const IPAB_SHUTDOWN_REQUEST_ID_MAX_CHARS = 128;
 export const IPAB_SHUTDOWN_CODE_PATTERN = /^[A-Za-z0-9._-]+$/;
+export const IPAB_CAPABILITY_DECLARATION_VERSION = 1 as const;
+export const IPAB_CAPABILITY_DECLARATION_MAX_BYTES = 16_384;
+export const IPAB_CAPABILITY_MAX_COUNT = 64;
+export const IPAB_CAPABILITY_NAME_PATTERN = /^[a-z][a-z0-9._-]{0,63}$/;
+
+export interface AppCapabilityManifest {
+  readonly version: 1;
+  readonly capabilities: readonly string[];
+}
 
 const textEncoder = new TextEncoder();
 
@@ -389,6 +398,63 @@ export function isShutdownCancelFrame(
     value.kind === "lifecycle.shutdown.cancel" &&
     isValidShutdownRequestId(value.requestId)
   );
+}
+
+export function parseAppCapabilityDeclaration(
+  value: unknown,
+): AppCapabilityManifest {
+  if (!isPlainObject(value)) {
+    throw new IpabAbiError(
+      "OPERATION_FAILED",
+      "Capability declaration must be a JSON object.",
+    );
+  }
+  const keys = Object.keys(value);
+  if (
+    keys.some((key) => key !== "version" && key !== "capabilities") ||
+    !Object.hasOwn(value, "version") ||
+    !Object.hasOwn(value, "capabilities")
+  ) {
+    throw new IpabAbiError(
+      "OPERATION_FAILED",
+      "Capability declaration must contain only version and capabilities fields.",
+    );
+  }
+  if (value.version !== IPAB_CAPABILITY_DECLARATION_VERSION) {
+    throw new IpabAbiError(
+      "OPERATION_FAILED",
+      `Unsupported capability declaration version: ${String(value.version)}.`,
+    );
+  }
+  if (
+    !Array.isArray(value.capabilities) ||
+    value.capabilities.length > IPAB_CAPABILITY_MAX_COUNT
+  ) {
+    throw new IpabAbiError(
+      "OPERATION_FAILED",
+      "Capability declaration capabilities must be an array within bounds.",
+    );
+  }
+  const seen = new Set<string>();
+  const capabilities: string[] = [];
+  for (const item of value.capabilities) {
+    if (
+      typeof item !== "string" ||
+      !IPAB_CAPABILITY_NAME_PATTERN.test(item) ||
+      seen.has(item)
+    ) {
+      throw new IpabAbiError(
+        "OPERATION_FAILED",
+        `Invalid or duplicate capability name: ${String(item)}.`,
+      );
+    }
+    seen.add(item);
+    capabilities.push(item);
+  }
+  return Object.freeze({
+    version: IPAB_CAPABILITY_DECLARATION_VERSION,
+    capabilities: Object.freeze(capabilities),
+  });
 }
 
 export function isShutdownResponseFrame(

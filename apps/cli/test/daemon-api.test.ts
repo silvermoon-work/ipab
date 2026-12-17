@@ -57,7 +57,6 @@ import { DaemonClient } from "../src/daemon-client.js";
 import { decodeIpcValue, encodeIpcValue } from "../src/daemon-protocol.js";
 import { DaemonTelemetry } from "../src/daemon-telemetry.js";
 import {
-  MAX_OPEN_DESCRIPTOR_LINE_BYTES,
   openCliClient,
   resolveSwarmFromList,
   runPreparedApp,
@@ -2201,7 +2200,7 @@ describe("daemon HTTP loopback API and client", { tags: ["unit"] }, () => {
             runner === "daemon"
               ? `
             process.stdout.write("\\nApp ready\\n{ordinary-json}\\n");
-            process.stdout.write("x".repeat(${String(MAX_OPEN_DESCRIPTOR_LINE_BYTES + 1)}));
+            process.stdout.write("x".repeat(65_537));
             process.stdout.write("\\n");
             process.stdout.write(JSON.stringify({
               version: 1, appCid: globalThis.ipab.appCid, bundleCid: globalThis.ipab.appCid,

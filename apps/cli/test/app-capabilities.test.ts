@@ -28,15 +28,56 @@ describe("App embed declaration", { tags: ["release-e2e"] }, () => {
       null,
     );
     try {
-      for (const [resources, status] of [
-        [{}, "missing"],
-        [{ ["ui/" + path]: canonical }, "missing"],
-        [{ [path + "/index"]: canonical }, "invalid"],
-        [{ [path]: canonical.trim() }, "invalid"],
-        [{ [path]: canonical.replace("1", "2") }, "invalid"],
-        [{ [path]: canonical.replace("{", '{"extra":true,') }, "invalid"],
-        [{ [path]: canonical.padEnd(1025) }, "invalid"],
-        [{ [path]: canonical }, "declared"],
+      for (const [resources, status, expectEmbedGranted] of [
+        [{}, "missing", false],
+        [{ ["ui/" + path]: canonical }, "missing", false],
+        [{ [path + "/index"]: canonical }, "invalid", false],
+        [{ [path]: canonical.trim() }, "declared", true],
+        [
+          {
+            [path]: JSON.stringify(
+              { capabilities: ["session.embed"], version: 1 },
+              null,
+              2,
+            ),
+          },
+          "declared",
+          true,
+        ],
+        [
+          {
+            [path]: JSON.stringify({
+              version: 1,
+              capabilities: ["session.embed", "future.capability"],
+            }),
+          },
+          "declared",
+          true,
+        ],
+        [
+          {
+            [path]: JSON.stringify({
+              version: 1,
+              capabilities: ["future.capability"],
+            }),
+          },
+          "declared",
+          false,
+        ],
+        [
+          { [path]: JSON.stringify({ version: 1, capabilities: [] }) },
+          "declared",
+          false,
+        ],
+        [{ [path]: canonical.replace("1", "2") }, "invalid", false],
+        [
+          { [path]: canonical.replace("{", '{"extra":true,') },
+          "invalid",
+          false,
+        ],
+        [{ [path]: canonical.padEnd(20_000) }, "invalid", false],
+        [{ [path]: "not-json" }, "invalid", false],
+        [{ [path]: canonical }, "declared", true],
       ] as const) {
         const root = await importFiles(work.store, {
           ".bundle.yaml": JSON.stringify({
@@ -61,7 +102,7 @@ describe("App embed declaration", { tags: ["release-e2e"] }, () => {
             root,
             loaded.capabilityDeclaration,
           ).granted,
-        ).toBe(status === "declared");
+        ).toBe(expectEmbedGranted);
       }
     } finally {
       await owner.release();

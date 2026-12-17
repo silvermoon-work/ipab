@@ -1,3 +1,7 @@
+import {
+  IPAB_CAPABILITY_DECLARATION_MAX_BYTES,
+  parseAppCapabilityDeclaration,
+} from "@ipab/app-protocol/protocol";
 import type { ContentBundle } from "@ipab/bundle";
 import { CID } from "multiformats/cid";
 import { HostError } from "./errors.js";
@@ -5,6 +9,7 @@ import { HostError } from "./errors.js";
 const embed = "session.embed";
 export const capabilityResource = "ipab-capabilities.v1.json";
 const canonicalDeclaration = `{"version":1,"capabilities":["${embed}"]}\n`;
+const utf8Decoder = new TextDecoder("utf-8", { fatal: true });
 
 export interface AppCapabilityDeclaration {
   readonly status: "missing" | "invalid" | "declared";
@@ -37,19 +42,24 @@ export async function readCapabilityDeclaration(
       : { status: "missing", requested: new Set() };
 
   const stream = await bundle.readFile(path, signal ? { signal } : {});
-  const expected = Buffer.from(canonicalDeclaration);
-  let offset = 0;
+  const chunks: Uint8Array[] = [];
+  let totalBytes = 0;
   for await (const part of stream) {
-    if (
-      offset + part.length > expected.length ||
-      !expected.subarray(offset, offset + part.length).equals(part)
-    )
-      return invalid;
-    offset += part.length;
+    totalBytes += part.byteLength;
+    if (totalBytes > IPAB_CAPABILITY_DECLARATION_MAX_BYTES) return invalid;
+    chunks.push(part);
   }
-  return offset === expected.length
-    ? { status: "declared", requested: new Set([embed]) }
-    : invalid;
+  try {
+    const rawText = utf8Decoder.decode(Buffer.concat(chunks));
+    const parsedJson: unknown = JSON.parse(rawText);
+    const manifest = parseAppCapabilityDeclaration(parsedJson);
+    return {
+      status: "declared",
+      requested: new Set(manifest.capabilities),
+    };
+  } catch {
+    return invalid;
+  }
 }
 
 function parseAllowlist(env: NodeJS.ProcessEnv): string[] | null {

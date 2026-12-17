@@ -41,10 +41,6 @@
       "types": "./dist/swarm-state.d.ts",
       "import": "./dist/swarm-state.js"
     },
-    "./open": {
-      "types": "./dist/open.d.ts",
-      "import": "./dist/open.js"
-    },
     ".": {
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"

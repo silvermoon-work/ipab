@@ -28,6 +28,7 @@ import {
   isShutdownRequestReason,
   isShutdownResponseFrame,
   isValidChannelName,
+  parseAppCapabilityDeclaration,
   sanitizeShutdownCode,
   sanitizeShutdownReason,
   validateChannelPayload,
@@ -138,6 +139,47 @@ describe("application IPC protocol utilities", { tags: ["unit"] }, () => {
         result: null,
       }),
     ).toBe(false);
+  });
+
+  it("parses App capability declarations semantically and preserves extensibility", () => {
+    expect(
+      parseAppCapabilityDeclaration({
+        version: 1,
+        capabilities: ["session.embed"],
+      }),
+    ).toEqual({
+      version: 1,
+      capabilities: ["session.embed"],
+    });
+    expect(
+      parseAppCapabilityDeclaration({
+        capabilities: ["session.embed", "acme.future_cap-1"],
+        version: 1,
+      }),
+    ).toEqual({
+      version: 1,
+      capabilities: ["session.embed", "acme.future_cap-1"],
+    });
+    expect(
+      parseAppCapabilityDeclaration({ version: 1, capabilities: [] }),
+    ).toEqual({
+      version: 1,
+      capabilities: [],
+    });
+    for (const bad of [
+      null,
+      [],
+      { version: 2, capabilities: ["session.embed"] },
+      { version: 1, capabilities: ["session.embed"], extra: true },
+      { version: 1 },
+      { capabilities: [] },
+      { version: 1, capabilities: "session.embed" },
+      { version: 1, capabilities: ["INVALID"] },
+      { version: 1, capabilities: ["session.embed", "session.embed"] },
+      { version: 1, capabilities: [123] },
+    ]) {
+      expect(() => parseAppCapabilityDeclaration(bad)).toThrow(IpabAbiError);
+    }
   });
 
   it("validates IpabAbiErrorCode values", () => {

@@ -22,7 +22,6 @@ import {
   type ShutdownRequestFrame,
   type ShutdownResponseFrame,
 } from "@ipab/app-protocol/protocol";
-import { parseOpenDescriptor, type OpenDescriptor } from "@ipab/bundle/open";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
@@ -39,10 +38,7 @@ import {
 } from "@modelcontextprotocol/sdk/types.js";
 import { CID } from "multiformats/cid";
 import { sha256 } from "multiformats/hashes/sha2";
-import {
-  MAX_OPEN_DESCRIPTOR_LINE_BYTES,
-  resolveLocalPathIfPresent,
-} from "./cli-daemon.js";
+import { resolveLocalPathIfPresent } from "./cli-daemon.js";
 import {
   requestFrame,
   type OpenPendingDraftDescriptor,
@@ -609,12 +605,21 @@ export interface ManagedDaemonAppExit {
   readonly error?: string | null;
 }
 
+export interface ManagedAppEndpointReady {
+  readonly version?: 1;
+  readonly appCid?: string;
+  readonly bundleCid?: string;
+  readonly interfaces: {
+    readonly mcp?: {
+      readonly transport: "streamable-http";
+      readonly url: string;
+    };
+    readonly web?: { readonly url: string };
+  };
+}
+
 export type ManagedAppReadyResult =
-  | OpenDescriptor
-  | {
-      readonly kind: "descriptor";
-      readonly descriptor: OpenDescriptor;
-    }
+  | ManagedAppEndpointReady
   | {
       readonly kind: "channel";
       readonly endpoint: KernelChannelEndpoint;
@@ -1664,8 +1669,6 @@ export function startInProcessManagedApp(
   const useContextServer = typeof runHost.attachContextServer === "function";
   let contextServer: ContextServer | undefined;
   let mcpChannelEndpoint: KernelChannelEndpoint | undefined;
-  let channelOpened = false;
-  let descriptorReceived = false;
   let childSupportsShutdownFrames = false;
   let openSessionActivated = false;
   let pendingShutdown:
@@ -1978,7 +1981,7 @@ export function startInProcessManagedApp(
           spawnError ??
             fatalError ??
             new HostError(
-              `App exited before emitting OpenDescriptor (code=${String(code)}, signal=${String(signal)}).`,
+              `App exited before opening ${IPAB_MCP_CHANNEL_NAME} channel (code=${String(code)}, signal=${String(signal)}).`,
               code ?? 1,
               "APP_EXITED_EARLY",
               "execution",
@@ -2085,13 +2088,6 @@ export function startInProcessManagedApp(
         IPAB_MCP_CHANNEL_NAME,
         {
           onOpen(endpoint, ctx) {
-            if (descriptorReceived) {
-              throw new IpabAbiError(
-                "CHANNEL_ALREADY_OPEN",
-                `Conflicting MCP registration: OpenDescriptor was already emitted for session "${options.sessionId}".`,
-              );
-            }
-            channelOpened = true;
             mcpChannelEndpoint = endpoint;
             resolveReady({
               kind: "channel",
@@ -2131,143 +2127,39 @@ export function startInProcessManagedApp(
       };
     }
 
-    // With ContextServer enabled, ordinary non-OpenDescriptor stdout text MUST NOT kill the child.
-    let lineChunks: Buffer[] = [];
-    let lineBytes = 0;
-    let lineOversized = false;
-
-    const processStdoutLine = (rawLine: string) => {
-      const trimmed = rawLine.trim();
-      if (!trimmed) return;
-      if (trimmed.startsWith("{")) {
-        try {
-          const parsed: unknown = JSON.parse(trimmed);
-          const descriptor = parseOpenDescriptor(parsed);
-          if (channelOpened) {
-            options.onDiagnostic(
-              `[session][${options.sessionId}] Ignoring conflicting OpenDescriptor after ipab.mcp channel already opened.`,
-            );
-            return;
-          }
-          if (!descriptorReceived) {
-            descriptorReceived = true;
-            resolveReady({ kind: "descriptor", descriptor });
-          }
-          return;
-        } catch {
-          // Ordinary JSON-looking stdout line; ignore cleanly.
-        }
-      }
-      options.onDiagnostic(
-        `[session][${options.sessionId}][stdout] ${trimmed}`,
-      );
-    };
-
     child.stdout?.on("data", (rawChunk: Buffer | string) => {
       const chunk =
         typeof rawChunk === "string" ? Buffer.from(rawChunk, "utf8") : rawChunk;
       appendLogChunk("stdout", chunk, child.stdout);
-      let offset = 0;
-      while (offset < chunk.length) {
-        const nlIndex = chunk.indexOf(0x0a, offset);
-        if (nlIndex === -1) {
-          const slice = chunk.subarray(offset);
-          if (!lineOversized) {
-            lineBytes += slice.length;
-            if (lineBytes > MAX_OPEN_DESCRIPTOR_LINE_BYTES) {
-              lineOversized = true;
-              lineChunks = [];
-            } else {
-              lineChunks.push(slice);
-            }
-          }
-          break;
-        }
-        const slice = chunk.subarray(offset, nlIndex);
-        if (!lineOversized) {
-          if (lineBytes + slice.length <= MAX_OPEN_DESCRIPTOR_LINE_BYTES) {
-            lineChunks.push(slice);
-            const rawLine = Buffer.concat(lineChunks)
-              .toString("utf8")
-              .replace(/\r$/, "");
-            processStdoutLine(rawLine);
+      const text = chunk.toString("utf8").trim();
+      if (text) {
+        for (const line of text.split(/\r?\n/)) {
+          const trimmed = line.trim();
+          if (trimmed) {
+            options.onDiagnostic(
+              `[session][${options.sessionId}][stdout] ${trimmed}`,
+            );
           }
         }
-        lineChunks = [];
-        lineBytes = 0;
-        lineOversized = false;
-        offset = nlIndex + 1;
       }
     });
   } else {
     child.on("message", onMessage);
 
-    let firstLineDone = false;
-    let firstLineBytes = 0;
-    const firstLineChunks: Buffer[] = [];
-
-    const handleFirstLineFailure = (error: HostError) => {
-      firstLineDone = true;
-      rejectReady(error);
-      terminateChild(false, error);
-    };
-
     child.stdout?.on("data", (rawChunk: Buffer | string) => {
       const chunk =
         typeof rawChunk === "string" ? Buffer.from(rawChunk, "utf8") : rawChunk;
       appendLogChunk("stdout", chunk, child.stdout);
-      if (firstLineDone) {
-        return;
-      }
-      const newlineIndex = chunk.indexOf(0x0a);
-      if (newlineIndex === -1) {
-        firstLineBytes += chunk.length;
-        if (firstLineBytes > MAX_OPEN_DESCRIPTOR_LINE_BYTES) {
-          handleFirstLineFailure(
-            new HostError(
-              `Open App descriptor line exceeded ${MAX_OPEN_DESCRIPTOR_LINE_BYTES} byte limit.`,
-              1,
-              "DESCRIPTOR_TOO_LARGE",
-              "execution",
-            ),
-          );
-          return;
+      const text = chunk.toString("utf8").trim();
+      if (text) {
+        for (const line of text.split(/\r?\n/)) {
+          const trimmed = line.trim();
+          if (trimmed) {
+            options.onDiagnostic(
+              `[session][${options.sessionId}][stdout] ${trimmed}`,
+            );
+          }
         }
-        firstLineChunks.push(chunk);
-        return;
-      }
-      const linePart = chunk.subarray(0, newlineIndex);
-      if (firstLineBytes + linePart.length > MAX_OPEN_DESCRIPTOR_LINE_BYTES) {
-        handleFirstLineFailure(
-          new HostError(
-            `Open App descriptor line exceeded ${MAX_OPEN_DESCRIPTOR_LINE_BYTES} byte limit.`,
-            1,
-            "DESCRIPTOR_TOO_LARGE",
-            "execution",
-          ),
-        );
-        return;
-      }
-      firstLineChunks.push(linePart);
-      firstLineDone = true;
-      const rawLine = Buffer.concat(firstLineChunks)
-        .toString("utf8")
-        .replace(/\r$/, "");
-      firstLineChunks.length = 0;
-
-      try {
-        const parsed: unknown = JSON.parse(rawLine);
-        const descriptor = parseOpenDescriptor(parsed);
-        resolveReady(descriptor);
-      } catch (error) {
-        handleFirstLineFailure(
-          new HostError(
-            `Invalid OpenDescriptor from App: ${formatError(error)}`,
-            1,
-            "INVALID_OPEN_DESCRIPTOR",
-            "execution",
-          ),
-        );
       }
     });
   }
@@ -4645,7 +4537,7 @@ export class SessionRegistry implements EmbedRegistryHost {
           views: [],
         };
       }
-      if ("kind" in readyResult && readyResult.kind === "channel") {
+      if ("kind" in readyResult) {
         session.webUrl = null;
         session.mcpUrl = null;
         session.channelEndpoint = readyResult.endpoint;
@@ -4670,12 +4562,10 @@ export class SessionRegistry implements EmbedRegistryHost {
         });
         await this.ensureDownstreamConnected(session);
       } else {
-        const descriptor =
-          "kind" in readyResult ? readyResult.descriptor : readyResult;
-        session.webUrl = descriptor.interfaces.web?.url ?? null;
-        session.mcpUrl = descriptor.interfaces.mcp?.url ?? null;
-        if (descriptor.bundleCid) session.bundleCid = descriptor.bundleCid;
-        if (descriptor.appCid) session.appCid = descriptor.appCid;
+        session.webUrl = readyResult.interfaces.web?.url ?? null;
+        session.mcpUrl = readyResult.interfaces.mcp?.url ?? null;
+        if (readyResult.bundleCid) session.bundleCid = readyResult.bundleCid;
+        if (readyResult.appCid) session.appCid = readyResult.appCid;
 
         if (session.mcpUrl) {
           await this.ensureDownstreamConnected(session);

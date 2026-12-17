@@ -2017,7 +2017,10 @@ describe(
         aliceEnv,
       );
       expect(pubRes.code, pubRes.err).toBe(0);
-      const pubJson = JSON.parse(pubRes.out) as { cid: string };
+      const pubJson = JSON.parse(pubRes.out) as {
+        cid: string;
+        contentCid: string;
+      };
 
       // 1. Read single-file Bundle entry directly via fs cat <path> --swarm <alias>
       const catBundleRes = await invoke(
@@ -2048,6 +2051,10 @@ describe(
         aliceEnv,
       );
       expect(pubBinRes.code, pubBinRes.err).toBe(0);
+      const pubBinJson = JSON.parse(pubBinRes.out) as {
+        cid: string;
+        contentCid: string;
+      };
 
       const catUtf8 = await invoke(
         [
@@ -2068,14 +2075,26 @@ describe(
       expect(catUtf8.bytes.toString("utf8")).toBe("Hello Hub");
 
       const catBin = await invoke(
-        ["fs", "cat", "docs/bin/payload.txt", "--swarm", "work"],
+        [
+          "fs",
+          "cat",
+          `ipfs://${pubBinJson.contentCid}/payload.txt`,
+          "--swarm",
+          "work",
+        ],
         aliceState,
         aliceEnv,
       );
       expect(catBin.code, catBin.err).toBe(0);
 
       const catBinTty = await invoke(
-        ["fs", "cat", "docs/bin/payload.txt", "--swarm", "work"],
+        [
+          "fs",
+          "cat",
+          `ipfs://${pubBinJson.contentCid}/payload.txt`,
+          "--swarm",
+          "work",
+        ],
         aliceState,
         aliceEnv,
         { tty: true },
@@ -2084,7 +2103,14 @@ describe(
       expect(catBinTty.err).toContain("binary content");
 
       const catBinRawTty = await invoke(
-        ["fs", "cat", "docs/bin/payload.txt", "--swarm", "work", "--raw"],
+        [
+          "fs",
+          "cat",
+          `ipfs://${pubBinJson.contentCid}/payload.txt`,
+          "--swarm",
+          "work",
+          "--raw",
+        ],
         aliceState,
         aliceEnv,
         { tty: true },
@@ -2102,7 +2128,7 @@ describe(
       expect(catPastEof.bytes.byteLength).toBe(0);
 
       const catByCid = await invoke(
-        ["fs", "cat", `ipfs://${pubJson.cid}/note.md`, "--swarm", "work"],
+        ["fs", "cat", `ipfs://${pubJson.contentCid}/note.md`, "--swarm", "work"],
         aliceState,
         aliceEnv,
       );
@@ -2154,9 +2180,20 @@ describe(
       );
       expect(catConflict.code).toBe(2);
 
-      // 2. Read nested file directly inside the Bundle directory
+      // 2. Read nested file directly inside a directly-bound Bundle directory and Artifact entry.json
+      const catArtifactEntry = await invoke(
+        ["fs", "cat", "docs/note/entry.json", "--swarm", "work"],
+        aliceState,
+        aliceEnv,
+      );
+      expect(catArtifactEntry.code, catArtifactEntry.err).toBe(0);
+      expect(
+        (JSON.parse(catArtifactEntry.bytes.toString("utf8")) as { value: string })
+          .value,
+      ).toBe(pubJson.contentCid);
+
       const catFileRes = await invoke(
-        ["fs", "cat", "docs/note/note.md", "--swarm", "work"],
+        ["fs", "cat", `ipfs://${pubJson.contentCid}/note.md`, "--swarm", "work"],
         aliceState,
         aliceEnv,
       );
@@ -2172,7 +2209,7 @@ describe(
       expect(catUriRes.code, catUriRes.err).toBe(0);
       expect(catUriRes.bytes.toString("utf8")).toBe("Hello Hub");
 
-      // 4. Read with --raw
+      // 4. Read with --raw (reads raw Artifact entry.json without unwrapping)
       const catRawRes = await invoke(
         ["fs", "cat", "docs/note", "--swarm", "work", "--raw"],
         aliceState,
@@ -2180,7 +2217,10 @@ describe(
         { tty: true },
       );
       expect(catRawRes.code, catRawRes.err).toBe(0);
-      expect(catRawRes.bytes.toString("utf8")).toBe(mdContent);
+      expect(
+        (JSON.parse(catRawRes.bytes.toString("utf8")) as { value: string })
+          .value,
+      ).toBe(pubJson.contentCid);
 
       // 5. Assert zero Kubo artifacts were ever created (unified Daemon handles Hub without Kubo)
       expect(existsSync(join(aliceState, "kubo"))).toBe(false);
@@ -3522,7 +3562,8 @@ describe(
         expect: pubExpectNull.cid,
         signal: ac.signal,
       });
-      expect(pubExpectCid.cid).toBe(pubExpectNull.cid);
+      expect(pubExpectCid.contentCid).toBe(pubExpectNull.contentCid);
+      expect(pubExpectCid.cid).not.toBe(pubExpectNull.cid);
       await mClient.ls("pub", { signal: ac.signal });
       await mClient.stat("pub/v1", { signal: ac.signal });
       await mClient.setPathCid(
@@ -3633,13 +3674,19 @@ describe(
       );
       expect(rootExported.directory).toBe(rootExportOut);
 
-      // publishSource overwrite without explicit expect (auto-reads current CID)
-      await bigClient.publishSource("docs/over", plainFile);
+      // publishSource overwrite without explicit --expect is rejected with 409 PATH_CONFLICT; explicit --expect succeeds
+      const firstOver = await bigClient.publishSource("docs/over", plainFile);
+      await expect(
+        bigClient.publishSource("docs/over", plainFile),
+      ).rejects.toMatchObject({ status: 409, code: "PATH_CONFLICT" });
       const overwriteRes = await bigClient.publishSource(
         "docs/over",
         plainFile,
+        { expect: firstOver.cid },
       );
-      expect(overwriteRes.expectedCid).toBeTruthy();
+      expect(overwriteRes.expectedCid).toBe(firstOver.cid);
+      expect(overwriteRes.cid).not.toBe(firstOver.cid);
+      expect(overwriteRes.contentCid).toBe(firstOver.contentCid);
 
       // fetchVerifiedInfo with non-object limits ("bad")
       const nonObjLimitsClient = clientFor(
@@ -4218,7 +4265,9 @@ describe(
         ownerEnv,
       );
       expect(pubByCid.code, pubByCid.err).toBe(0);
-      expect(pubByCid.out.trim()).toBe(docCid);
+      const copyArtifactCid = pubByCid.out.trim();
+      expect(copyArtifactCid).toBeTruthy();
+      expect(copyArtifactCid).not.toBe(docCid);
 
       const getByCidOut = join(cliRoot, "get-by-cid");
       const getByCid = await invoke(
@@ -4237,7 +4286,7 @@ describe(
       expect(getByPath.code, getByPath.err).toBe(0);
 
       const rmHuman = await invoke(
-        ["fs", "rm", "docs/copy.txt", "--expect", docCid],
+        ["fs", "rm", "docs/copy.txt", "--expect", copyArtifactCid],
         ownerState,
         ownerEnv,
       );
@@ -4343,9 +4392,10 @@ describe(
         ownerEnv,
       );
       expect(pubNamed.code, pubNamed.err).toBe(0);
+      const namedArtifactCid = pubNamed.out.trim();
 
       const pubExpect = await invoke(
-        ["fs", "publish", "docs/named", docCid, "--expect", docCid],
+        ["fs", "publish", "docs/named", docCid, "--expect", namedArtifactCid],
         ownerState,
         ownerEnv,
       );

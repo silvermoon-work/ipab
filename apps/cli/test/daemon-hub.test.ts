@@ -264,6 +264,7 @@ describe(
       const published = await client.request<{
         path: string;
         cid: string;
+        contentCid: string;
         seq: number;
         headCid: string;
       }>("POST", "/v1/publish", {
@@ -272,6 +273,7 @@ describe(
         source: srcFile,
       });
       expect(published.path).toBe("docs/hello");
+      expect(published.cid).not.toBe(published.contentCid);
 
       const lsRes = await client.swarms.fsLs({ swarm: "work", path: "docs" });
       expect(lsRes.entries.map((e) => e.name)).toEqual(["hello"]);
@@ -290,15 +292,16 @@ describe(
       expect(Buffer.concat(chunks).toString("utf8")).toBe("Hello Daemon Hub!");
 
       const exportDir = join(root, "exported");
-      const getRes = await client.request<{ cid: string; directory: string }>(
-        "POST",
-        "/v1/get",
-        {
-          ref: "ipab://work/docs/hello",
-          destination: exportDir,
-        },
-      );
-      expect(getRes.cid).toBe(published.cid);
+      const getRes = await client.request<{
+        cid: string;
+        targetCid: string;
+        directory: string;
+      }>("POST", "/v1/get", {
+        ref: "ipab://work/docs/hello",
+        destination: exportDir,
+      });
+      expect(getRes.targetCid).toBe(published.cid);
+      expect(getRes.cid).toBe(published.contentCid);
       expect(await readFile(join(exportDir, "hello.txt"), "utf8")).toBe(
         "Hello Daemon Hub!",
       );
@@ -1644,14 +1647,16 @@ describe(
       expect(pubCid.code).toBe(0);
       const pubCidJson = JSON.parse(pubCid.out) as {
         cid: string;
+        contentCid: string;
         path: string;
       };
-      expect(pubCidJson.cid).toBe(localNote.root);
+      expect(pubCidJson.contentCid).toBe(localNote.root);
+      expect(pubCidJson.cid).not.toBe(localNote.root);
       expect(pubCidJson.path).toBe("notes/from-cid");
 
       const catCid = await client.swarms.fsCat({
         swarm: "team",
-        target: "ipab://team/notes/from-cid/data.json",
+        target: `ipfs://${pubCidJson.contentCid}/data.json`,
       });
       const cidChunks: Uint8Array[] = [];
       for await (const chunk of catCid.stream) cidChunks.push(chunk);
@@ -1672,14 +1677,16 @@ describe(
       expect(pubUri.code).toBe(0);
       const pubUriJson = JSON.parse(pubUri.out) as {
         cid: string;
+        contentCid: string;
         path: string;
       };
-      expect(pubUriJson.cid).toBe(localRunOutput.root);
+      expect(pubUriJson.contentCid).toBe(localRunOutput.root);
+      expect(pubUriJson.cid).not.toBe(localRunOutput.root);
       expect(pubUriJson.path).toBe("notes/from-uri");
 
       const catUri = await client.swarms.fsCat({
         swarm: "team",
-        target: "ipab://team/notes/from-uri/data.json",
+        target: `ipfs://${pubUriJson.contentCid}/data.json`,
       });
       const uriChunks: Uint8Array[] = [];
       for await (const chunk of catUri.stream) uriChunks.push(chunk);

@@ -48,6 +48,7 @@ import {
 import { accountIdentity } from "./identity.js";
 import { bytes as readStreamBytes } from "./space.js";
 import { createAssociation, exactCid, type Association } from "./state.js";
+import { artifactValue } from "./swarm.js";
 import { normalizeSwarmFsPath } from "./swarm-fs-path.js";
 import {
   DEFAULT_SWARM_APP_PATH,
@@ -1788,7 +1789,22 @@ export class DaemonHubManager {
                 if (classified.kind === "directory") {
                   let resolvedEntryCid: CID | undefined;
                   try {
-                    const bundle = await openBundle(targetCid, {
+                    let bundleRoot = targetCid;
+                    if (!raw) {
+                      try {
+                        const unwrapped = await artifactValue(
+                          offline.store,
+                          targetCid.toString(),
+                        );
+                        const unwrappedCid = CID.parse(unwrapped).toV1();
+                        if (!unwrappedCid.equals(targetCid)) {
+                          bundleRoot = unwrappedCid;
+                        }
+                      } catch {
+                        // Not an Artifact bundle; inspect targetCid directly.
+                      }
+                    }
+                    const bundle = await openBundle(bundleRoot, {
                       resolveCid: (cid, req) =>
                         offline.store.block.get(cid.toString(), {
                           ...(req.signal ? { signal: req.signal } : {}),
@@ -1805,7 +1821,7 @@ export class DaemonHubManager {
                     ) {
                       const candidate = await resolveUnixfsPath(
                         offline.store,
-                        targetCid,
+                        bundleRoot,
                         bundle.manifest.entry,
                       );
                       if (candidate) {
@@ -2017,7 +2033,6 @@ export class DaemonHubManager {
         });
         return {
           ...result,
-          contentCid: result.cid,
           swarm: entry.url,
           alias: entry.alias,
         };

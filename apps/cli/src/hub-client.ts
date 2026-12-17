@@ -55,6 +55,7 @@ import {
 } from "./hub-store.js";
 import type { Identity } from "./identity.js";
 import { publicationSource } from "./publish-source.js";
+import { artifactType, artifactValue, jsonBundle } from "./swarm.js";
 import { normalizeSwarmFsPath } from "./swarm-fs-path.js";
 import {
   decodeUnixfsDirectory,
@@ -1531,7 +1532,22 @@ export class HubClient {
       if (classified.kind === "directory") {
         let resolvedEntryCid: CID | undefined;
         try {
-          const bundle = await openBundle(targetCid, {
+          let bundleRoot = targetCid;
+          if (!raw) {
+            try {
+              const unwrapped = await artifactValue(
+                store,
+                targetCid.toString(),
+              );
+              const unwrappedCid = CID.parse(unwrapped).toV1();
+              if (!unwrappedCid.equals(targetCid)) {
+                bundleRoot = unwrappedCid;
+              }
+            } catch {
+              // Not an Artifact bundle; inspect targetCid directly.
+            }
+          }
+          const bundle = await openBundle(bundleRoot, {
             resolveCid: (cid, req) =>
               store.block.get(cid.toString(), {
                 ...(req.signal ? { signal: req.signal } : {}),
@@ -1547,7 +1563,7 @@ export class HubClient {
           ) {
             const candidate = await resolveUnixfsPath(
               store,
-              targetCid,
+              bundleRoot,
               bundle.manifest.entry,
             );
             if (candidate) {
@@ -1690,6 +1706,7 @@ export class HubClient {
   ): Promise<{
     path: string;
     cid: string;
+    contentCid: string;
     expectedCid: string | null;
     seq: number;
     headCid: string;
@@ -1699,45 +1716,114 @@ export class HubClient {
       allowRoot: false,
       allowTrailingSlash: false,
     });
-    const { snapshot } = await this.fetchVerifiedInfo({
+    const expectedCid =
+      options?.expect === undefined || options.expect === null
+        ? null
+        : CID.parse(options.expect).toV1().toString();
+    const { info, snapshot } = await this.fetchVerifiedInfo({
       ...(options?.signal ? { signal: options.signal } : {}),
     });
 
     const { store } = this.createHubStore();
-    let expectedCid: string | null;
-    let targetCid: string;
+    let contentCid: string;
+    let artifactCid: string;
     let upload: HubUploadDagResult;
     try {
-      if (options?.expect !== undefined) {
-        expectedCid =
-          options.expect === null
-            ? null
-            : CID.parse(options.expect).toV1().toString();
-      } else {
-        const current = await resolveUnixfsPath(
-          store,
-          snapshot.fsRootCid.toV1(),
-          normalized.path,
+      const current = await resolveUnixfsPath(
+        store,
+        snapshot.fsRootCid.toV1(),
+        normalized.path,
+      );
+      const currentCid = current ? current.toV1().toString() : null;
+      if (currentCid !== expectedCid) {
+        const parsedCid = tryParseCidV1(sourcePath);
+        const oursCid =
+          parsedCid ??
+          (await publicationSource(sourcePath, store)
+            .then((c) => CID.parse(c).toV1().toString())
+            .catch(() => null));
+        throw new HubError(
+          409,
+          "PATH_CONFLICT",
+          `Path "${normalized.path}" conflict: expected ${expectedCid ?? "absent"}, found ${currentCid ?? "absent"}. Occupied paths require --expect EXACT_OLD_CID.`,
+          {
+            seq: info.seq,
+            headCid: info.headCid,
+            path: normalized.path,
+            expectedCid,
+            actualCid: currentCid,
+            baseCid: expectedCid,
+            oursCid,
+            theirsCid: currentCid,
+            conflicts: [
+              {
+                path: normalized.path,
+                expectedCid,
+                actualCid: currentCid,
+                baseCid: expectedCid,
+                oursCid,
+                theirsCid: currentCid,
+              },
+            ],
+          },
         );
-        expectedCid = current ? current.toV1().toString() : null;
       }
 
       const parsedCid = tryParseCidV1(sourcePath);
+      let contentUpload: HubUploadDagResult;
       if (
         parsedCid &&
         options?.sourceStore &&
         (await hasStoreBlock(options.sourceStore, parsedCid, options.signal))
       ) {
-        targetCid = parsedCid;
-        upload = await this.uploadDag(options.sourceStore, targetCid, {
+        contentCid = parsedCid;
+        await openBundle(CID.parse(contentCid), {
+          resolveCid: (cid, req) =>
+            options.sourceStore!.block.get(cid.toString(), {
+              ...(req.signal ? { signal: req.signal } : {}),
+            }),
+          ...(options.signal ? { signal: options.signal } : {}),
+        });
+        contentUpload = await this.uploadDag(options.sourceStore, contentCid, {
           ...(options.signal ? { signal: options.signal } : {}),
         });
       } else {
-        targetCid = await publicationSource(sourcePath, store);
-        upload = await this.uploadDag(store, targetCid, {
+        contentCid = CID.parse(await publicationSource(sourcePath, store))
+          .toV1()
+          .toString();
+        await openBundle(CID.parse(contentCid), {
+          resolveCid: (cid, req) =>
+            store.block.get(cid.toString(), {
+              ...(req.signal ? { signal: req.signal } : {}),
+            }),
+          ...(options?.signal ? { signal: options.signal } : {}),
+        });
+        contentUpload = await this.uploadDag(store, contentCid, {
           ...(options?.signal ? { signal: options.signal } : {}),
         });
       }
+
+      artifactCid = CID.parse(
+        await jsonBundle(store, artifactType, {
+          value: contentCid,
+          ...(expectedCid ? { previous: expectedCid } : {}),
+          timestamp: new Date().toISOString(),
+        }),
+      )
+        .toV1()
+        .toString();
+      const artifactUpload = await this.uploadDag(store, artifactCid, {
+        ...(options?.signal ? { signal: options.signal } : {}),
+      });
+      upload = {
+        rootCid: artifactCid,
+        totalBlocks: contentUpload.totalBlocks + artifactUpload.totalBlocks,
+        uploadedBlocks:
+          contentUpload.uploadedBlocks + artifactUpload.uploadedBlocks,
+        alreadyPresent:
+          contentUpload.alreadyPresent + artifactUpload.alreadyPresent,
+        batches: contentUpload.batches + artifactUpload.batches,
+      };
     } finally {
       await store.close();
     }
@@ -1748,7 +1834,7 @@ export class HubClient {
           op: "set",
           path: normalized.path,
           expectedCid,
-          targetCid: CID.parse(targetCid).toV1().toString(),
+          targetCid: artifactCid,
         },
       ],
       options?.idempotencyKey,
@@ -1756,7 +1842,8 @@ export class HubClient {
 
     return {
       path: normalized.path,
-      cid: CID.parse(targetCid).toV1().toString(),
+      cid: artifactCid,
+      contentCid,
       expectedCid,
       seq: receipt.seq,
       headCid: receipt.headCid,
@@ -1785,86 +1872,132 @@ export class HubClient {
       allowRoot: false,
       allowTrailingSlash: false,
     });
-    const { info, snapshot } = await this.fetchVerifiedInfo({
+    const retryOnConflict =
+      Boolean(options?.replace) && options?.expect === undefined;
+    const maxAttempts = retryOnConflict ? 8 : 1;
+
+    let verified = await this.fetchVerifiedInfo({
       ...(options?.signal ? { signal: options.signal } : {}),
     });
-    const { store } = this.createHubStore();
-    let expectedCid: string | null;
-    let targetCid: string;
-    try {
-      const current = await resolveUnixfsPath(
-        store,
-        snapshot.fsRootCid.toV1(),
-        normalized.path,
-      );
-      const currentCid = current ? current.toV1().toString() : null;
-      if (options?.expect !== undefined) {
-        expectedCid =
-          options.expect === null
-            ? null
-            : CID.parse(options.expect).toV1().toString();
-      } else if (options?.replace) {
-        expectedCid = currentCid;
-      } else {
-        expectedCid = null;
-      }
-      if (rawCidOrSource.source !== undefined) {
-        const parsedCid = tryParseCidV1(rawCidOrSource.source);
-        if (
-          parsedCid &&
-          options?.sourceStore &&
-          (await hasStoreBlock(options.sourceStore, parsedCid, options.signal))
-        ) {
-          targetCid = parsedCid;
-          await this.uploadDag(options.sourceStore, targetCid, {
-            ...(options.signal ? { signal: options.signal } : {}),
-          });
+
+    let targetCid!: string;
+    {
+      const { store } = this.createHubStore();
+      try {
+        if (rawCidOrSource.source !== undefined) {
+          const parsedCid = tryParseCidV1(rawCidOrSource.source);
+          if (
+            parsedCid &&
+            options?.sourceStore &&
+            (await hasStoreBlock(
+              options.sourceStore,
+              parsedCid,
+              options.signal,
+            ))
+          ) {
+            targetCid = parsedCid;
+            await this.uploadDag(options.sourceStore, targetCid, {
+              ...(options.signal ? { signal: options.signal } : {}),
+            });
+          } else {
+            const built = await publicationSource(rawCidOrSource.source, store);
+            targetCid = CID.parse(built).toV1().toString();
+            await this.uploadDag(store, targetCid, {
+              ...(options?.signal ? { signal: options.signal } : {}),
+            });
+          }
         } else {
-          const built = await publicationSource(rawCidOrSource.source, store);
-          targetCid = CID.parse(built).toV1().toString();
-          await this.uploadDag(store, targetCid, {
-            ...(options?.signal ? { signal: options.signal } : {}),
-          });
+          targetCid = CID.parse(rawCidOrSource.cid!).toV1().toString();
+          if (await hasCachedBlock(this.cacheDir, targetCid)) {
+            await this.uploadDag(store, targetCid, {
+              ...(options?.signal ? { signal: options.signal } : {}),
+            });
+          }
         }
-      } else {
-        targetCid = CID.parse(rawCidOrSource.cid!).toV1().toString();
-        if (await hasCachedBlock(this.cacheDir, targetCid)) {
-          await this.uploadDag(store, targetCid, {
-            ...(options?.signal ? { signal: options.signal } : {}),
-          });
-        }
+      } finally {
+        await store.close();
       }
-      if (currentCid === targetCid && expectedCid === currentCid) {
+    }
+
+    for (let attempt = 0; attempt < maxAttempts; attempt++) {
+      if (attempt > 0) {
+        options?.signal?.throwIfAborted();
+        verified = await this.fetchVerifiedInfo({
+          ...(options?.signal ? { signal: options.signal } : {}),
+        });
+      }
+      const { info, snapshot } = verified;
+      const { store } = this.createHubStore();
+      let expectedCid: string | null;
+      try {
+        const current = await resolveUnixfsPath(
+          store,
+          snapshot.fsRootCid.toV1(),
+          normalized.path,
+        );
+        const currentCid = current ? current.toV1().toString() : null;
+        if (options?.expect !== undefined) {
+          expectedCid =
+            options.expect === null
+              ? null
+              : CID.parse(options.expect).toV1().toString();
+        } else if (options?.replace) {
+          expectedCid = currentCid;
+        } else {
+          expectedCid = null;
+        }
+        if (currentCid === targetCid && expectedCid === currentCid) {
+          return {
+            path: normalized.path,
+            cid: targetCid,
+            changed: false,
+            seq: info.seq,
+            headCid: info.headCid,
+          };
+        }
+      } finally {
+        await store.close();
+      }
+
+      try {
+        const receipt = await this.mutateFs(
+          [
+            {
+              op: "set",
+              path: normalized.path,
+              expectedCid,
+              targetCid,
+            },
+          ],
+          retryOnConflict ? undefined : options?.idempotencyKey,
+        );
         return {
           path: normalized.path,
           cid: targetCid,
-          changed: false,
-          seq: info.seq,
-          headCid: info.headCid,
+          changed: true,
+          seq: receipt.seq,
+          headCid: receipt.headCid,
         };
+      } catch (cause) {
+        if (
+          retryOnConflict &&
+          attempt + 1 < maxAttempts &&
+          cause instanceof HubError &&
+          cause.status === 409 &&
+          cause.code === "PATH_CONFLICT"
+        ) {
+          continue;
+        }
+        throw cause;
       }
-    } finally {
-      await store.close();
     }
 
-    const receipt = await this.mutateFs(
-      [
-        {
-          op: "set",
-          path: normalized.path,
-          expectedCid,
-          targetCid,
-        },
-      ],
-      options?.idempotencyKey,
+    throw new HubError(
+      409,
+      "PATH_CONFLICT",
+      `Failed to replace "${normalized.path}" after ${String(maxAttempts)} attempts due to concurrent modifications.`,
+      { path: normalized.path, expectedCid: null, actualCid: null },
     );
-    return {
-      path: normalized.path,
-      cid: targetCid,
-      changed: true,
-      seq: receipt.seq,
-      headCid: receipt.headCid,
-    };
   }
 
   async removePath(

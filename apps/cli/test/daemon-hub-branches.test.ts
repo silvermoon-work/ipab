@@ -392,7 +392,8 @@ describe(
         expect: null,
         sourceStore: localStore,
       });
-      expect(pubRes.contentCid).toBe(pubRes.cid);
+      expect(pubRes.cid).not.toBe(pubRes.contentCid);
+      expect(pubRes.contentCid).toBeTruthy();
 
       // Raw file block at docs/hello.txt
       const rawFileBytes = new TextEncoder().encode("hello offline world!");

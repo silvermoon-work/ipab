@@ -1105,18 +1105,32 @@ function tryLaunchDetachedWindowsDaemon(
   if (!existsSync(powershellPath)) return undefined;
   const commandLine = [executable, ...args].map(quoteWin32Arg).join(" ");
   const launchScript = [
-    "$envList = [string[]]@([System.Environment]::GetEnvironmentVariables().GetEnumerator() | Where-Object { $_.Key -ne 'IPAB_WIN_LAUNCH_CMD' -and $_.Key -ne 'IPAB_WIN_LAUNCH_CWD' } | ForEach-Object { \"$($_.Key)=$($_.Value)\" })",
-    "$startup = New-CimInstance -ClassName Win32_ProcessStartup -Property @{ ShowWindow = [uint16]0; EnvironmentVariables = $envList } -ClientOnly",
-    "$res = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = $env:IPAB_WIN_LAUNCH_CMD; CurrentDirectory = $env:IPAB_WIN_LAUNCH_CWD; ProcessStartupInformation = $startup }",
+    "$ErrorActionPreference = 'Stop'",
+    "$envList = [Collections.Generic.List[string]]::new()",
+    "foreach ($entry in [Environment]::GetEnvironmentVariables().GetEnumerator()) { if ($entry.Key -ne 'IPAB_WIN_LAUNCH_CMD' -and $entry.Key -ne 'IPAB_WIN_LAUNCH_CWD') { $envList.Add(\"$($entry.Key)=$($entry.Value)\") } }",
+    "$startup = ([wmiclass]'Win32_ProcessStartup').CreateInstance()",
+    "$startup.ShowWindow = [uint16]0",
+    "$startup.EnvironmentVariables = $envList.ToArray()",
+    "$res = ([wmiclass]'Win32_Process').Create($env:IPAB_WIN_LAUNCH_CMD, $env:IPAB_WIN_LAUNCH_CWD, $startup)",
     "if ($res.ReturnValue -ne 0 -or -not $res.ProcessId) { exit 1 }",
-    "Write-Output $res.ProcessId",
-  ].join("; ");
+    "[Console]::Out.WriteLine($res.ProcessId)",
+  ].join("\n");
   const result = spawnSync(
     powershellPath,
-    ["-NoProfile", "-NonInteractive", "-Command", launchScript],
+    [
+      "-NoLogo",
+      "-NoProfile",
+      "-NonInteractive",
+      "-EncodedCommand",
+      Buffer.from(launchScript, "utf16le").toString("base64"),
+    ],
     {
       env: {
-        ...env,
+        ...Object.fromEntries(
+          Object.entries(env).filter(
+            ([key]) => key.toLowerCase() !== "psmodulepath",
+          ),
+        ),
         IPAB_DAEMON_LOG_FILE: logfile,
         IPAB_WIN_LAUNCH_CMD: commandLine,
         IPAB_WIN_LAUNCH_CWD: cwd,
@@ -1125,7 +1139,7 @@ function tryLaunchDetachedWindowsDaemon(
       shell: false,
       stdio: ["ignore", "pipe", "pipe"],
       encoding: "utf8",
-      timeout: 10_000,
+      timeout: 15_000,
     },
   );
   if (result.error || result.status !== 0) return undefined;

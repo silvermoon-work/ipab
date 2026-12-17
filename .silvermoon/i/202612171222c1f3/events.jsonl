@@ -1,0 +1,6 @@
+{"at":"2026-12-17T12:22:58.249Z","eventSchemaCid":"bafkreigevpzjuqsea7flnod4thcpkazyq26uzjurq6dxpj6jsotxpgw46e","idea":"202612171222c1f3","language":"zh-CN","type":"created"}
+{"alias":"console-as-normal-app","at":"2026-12-17T12:24:37.531Z","type":"setAlias"}
+{"at":"2026-12-17T12:24:37.561Z","mode":"delegated","object":"requirements","type":"setCheckpointAcceptance"}
+{"at":"2026-12-17T12:24:37.576Z","mode":"delegated","object":"research-scope","type":"setCheckpointAcceptance"}
+{"at":"2026-12-17T12:24:37.591Z","mode":"delegated","object":"technical-spec","type":"setCheckpointAcceptance"}
+{"at":"2026-12-17T12:24:37.607Z","mode":"delegated","object":"test-scope","type":"setCheckpointAcceptance"}

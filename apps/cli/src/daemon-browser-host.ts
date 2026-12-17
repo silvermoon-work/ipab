@@ -83,15 +83,63 @@ function verifyOpaqueToken(
   return timingSafeEqual(a, b);
 }
 
+function isDisallowedCspHostname(rawHostname: string): boolean {
+  const host = rawHostname.toLowerCase().replace(/\.+$/, "");
+  if (!host || host === "localhost" || host.endsWith(".localhost")) {
+    return true;
+  }
+  if (/^127(?:\.\d{1,3}){3}$/.test(host) || /^0(?:\.\d{1,3}){3}$/.test(host)) {
+    return true;
+  }
+  if (host.startsWith("[") && host.endsWith("]")) {
+    const ipv6 = host.slice(1, -1);
+    if (
+      ipv6 === "::1" ||
+      ipv6 === "::" ||
+      ipv6 === "0:0:0:0:0:0:0:1" ||
+      ipv6 === "0:0:0:0:0:0:0:0" ||
+      /^::ffff:(?:7f[0-9a-f]{2}:[0-9a-f]{1,4}|0:0|127\.|0\.)/.test(ipv6)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function sanitizeCspDomains(raw: unknown): readonly string[] {
   if (!Array.isArray(raw)) return [];
   const result: string[] = [];
+  const seen = new Set<string>();
   for (const item of raw) {
     if (typeof item !== "string") continue;
     const trimmed = item.trim();
     if (!trimmed) continue;
-    if (/[\s;,'"`\r\n]/.test(trimmed)) continue;
-    result.push(trimmed);
+    // eslint-disable-next-line no-control-regex -- Reject control chars, CSP delimiters, and wildcards.
+    if (/[\x00-\x1f\x7f\s;,'"`*]/.test(trimmed)) continue;
+    let parsed: URL;
+    try {
+      parsed = new URL(trimmed);
+    } catch {
+      continue;
+    }
+    if (parsed.protocol !== "https:") continue;
+    if (
+      parsed.username !== "" ||
+      parsed.password !== "" ||
+      parsed.search !== "" ||
+      parsed.hash !== ""
+    ) {
+      continue;
+    }
+    if (isDisallowedCspHostname(parsed.hostname)) continue;
+    const normalized =
+      parsed.pathname === "/"
+        ? parsed.origin
+        : `${parsed.origin}${parsed.pathname}`;
+    if (!seen.has(normalized)) {
+      seen.add(normalized);
+      result.push(normalized);
+    }
   }
   return result;
 }
@@ -113,6 +161,7 @@ export function buildAppViewCsp(meta: unknown): string {
     baseUriDomains.length > 0 ? baseUriDomains.join(" ") : "'none'";
 
   return (
+    `sandbox allow-scripts allow-forms; ` +
     `default-src 'none'; ` +
     `script-src 'unsafe-inline'${extraResources}; ` +
     `style-src 'unsafe-inline'${extraResources}; ` +
@@ -121,6 +170,7 @@ export function buildAppViewCsp(meta: unknown): string {
     `media-src data: blob:${extraResources}; ` +
     `connect-src ${connectSrc}; ` +
     `frame-src ${frameSrc}; ` +
+    `object-src 'none'; ` +
     `base-uri ${baseUri}; ` +
     `form-action 'none'; ` +
     `frame-ancestors 'self'`

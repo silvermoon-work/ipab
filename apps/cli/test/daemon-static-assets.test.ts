@@ -1258,6 +1258,10 @@ describe(
         });
         expect(res.status, method).toBe(405);
         expect(res.headers.allow, method).toBe("GET, HEAD, OPTIONS");
+        expect(res.headers["x-frame-options"]).toBe("DENY");
+        expect(String(res.headers["content-security-policy"] ?? "")).toContain(
+          "frame-ancestors 'none'",
+        );
       }
 
       // 3. GET security & caching headers (127.0.0.1 Host, scoped to own CID prefix)
@@ -1279,6 +1283,8 @@ describe(
         expect(res.headers["x-frame-options"]).toBeUndefined();
 
         const csp = String(res.headers["content-security-policy"] ?? "");
+        expect(csp).toContain("sandbox allow-scripts allow-forms;");
+        expect(csp).not.toContain("allow-same-origin");
         expect(csp).not.toContain("frame-ancestors");
         expect(csp).not.toContain("'unsafe-eval'");
         expect(csp).not.toMatch(bareLoopbackOriginPattern);
@@ -2141,6 +2147,8 @@ describe(
         "LOCALHOST:4321",
         FAKE_BUNDLE_CID,
       );
+      expect(localhostCsp).toContain("sandbox allow-scripts allow-forms;");
+      expect(localhostCsp).not.toContain("allow-same-origin");
       expect(localhostCsp).toContain(
         `script-src 'unsafe-inline' 'wasm-unsafe-eval' ${expectedLocalhostScope};`,
       );

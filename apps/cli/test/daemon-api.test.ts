@@ -2656,6 +2656,47 @@ describe("daemon HTTP loopback API and client", { tags: ["unit"] }, () => {
           });
           await expect(lookup()).rejects.toBe(cancelled);
           resolver.mockRestore();
+
+          // Additional resolveScopedTarget boundary guards: unknown run, missing swarm on ipab://, cross-swarm, builtin console refusal, unsupported app schema
+          const freshCtrl = new AbortController();
+          await expect(
+            service!["resolveScopedTarget"](
+              "no-such-run",
+              request,
+              freshCtrl.signal,
+            ),
+          ).rejects.toMatchObject({ code: "EMBED_FORBIDDEN" });
+          await expect(
+            service!["resolveScopedTarget"](
+              run,
+              { ...request, target: "ipab:///notes/only-path", swarm: null },
+              freshCtrl.signal,
+            ),
+          ).rejects.toMatchObject({ code: "EMBED_FORBIDDEN" });
+          await expect(
+            service!["resolveScopedTarget"](
+              run,
+              { ...request, target: "ipab://unknown-swarm/notes/a" },
+              freshCtrl.signal,
+            ),
+          ).rejects.toMatchObject({ code: "EMBED_FORBIDDEN" });
+          const consoleCid = service!.builtins.appCids.get("console");
+          if (consoleCid) {
+            await expect(
+              service!["resolveScopedTarget"](
+                run,
+                { ...request, appCid: consoleCid },
+                freshCtrl.signal,
+              ),
+            ).rejects.toMatchObject({ code: "EMBED_FORBIDDEN" });
+          }
+          await expect(
+            service!["resolveScopedTarget"](
+              run,
+              { ...request, appCid },
+              freshCtrl.signal,
+            ),
+          ).rejects.toMatchObject({ code: "EMBED_FORBIDDEN" });
         }
         for (const [params, code] of [
           [{ kind: "session", sessionId: run }, "EMBED_FORBIDDEN"],

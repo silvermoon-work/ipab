@@ -3,11 +3,12 @@ import { mkdirSync } from "node:fs";
 import { mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { encodeSchema } from "@ipab/bundle";
+import { canonicalJson, encodeSchema } from "@ipab/bundle";
 import { initHub, startHubServer } from "@ipab/hub";
 import { encode as encodeDagCbor } from "@ipld/dag-cbor";
 import { CID } from "multiformats/cid";
 import { sha256 } from "multiformats/hashes/sha2";
+import { appSchema } from "../src/app-definition.js";
 import { parse } from "../src/cli.js";
 import { DaemonService, createDaemonApiHandler } from "../src/daemon-api.js";
 import { daemonStatus, serveDaemon, stopDaemon } from "../src/daemon.js";
@@ -3935,6 +3936,416 @@ describe(
           if (service) await service.close();
           if (hubClose) await hubClose();
           await rm(hRoot, { recursive: true, force: true });
+        }
+      },
+    );
+
+    it(
+      "covers cli PATH_CONFLICT JSON variants, app/binding human formatting, exec reuse/refresh, HubClient mutateFs conflict/observation, process-kill, and fs-export edge cases",
+      { timeout: 30_000 },
+      async () => {
+        // 1. process-kill, validateSchemaRef, & fs-export edge cases
+        expect(() =>
+          parse(["fs", "search", "hello", "--schema", "builtin://console"]),
+        ).toThrow(/Invalid Schema reference/);
+        expect(() =>
+          parse(["fs", "search", "hello", "--schema", "builtin://unknown"]),
+        ).toThrow(/Invalid Schema reference/);
+        expect(() =>
+          parse(["fs", "search", "hello", "--schema", "not-a-schema-cid"]),
+        ).toThrow();
+        expect(
+          parse([
+            "fs",
+            "search",
+            "hello",
+            "--schema",
+            "builtin://schema/node-app.v1",
+          ]).path,
+        ).toBe("fs search");
+        expect(await waitForProcessExit(process.pid, 0)).toBe(false);
+        const emptyDirCid = await importFiles(work.store, {});
+        const emptyOut = join(work.root, "empty-dir-out");
+        const exportedEmpty = await exportFsTarget(work.store, emptyDirCid, {
+          output: emptyOut,
+        });
+        expect(exportedEmpty.filesWritten).toBe(0);
+        // Existing file destination rejects directory export
+        const existingFile = join(work.root, "blocking-file.txt");
+        await writeFile(existingFile, "occupied");
+        await expect(
+          exportFsTarget(work.store, emptyDirCid, { output: existingFile }),
+        ).rejects.toThrow();
+
+        // 2. HubClient mutateFs PATH_CONFLICT enrichment + observeMutation (success, HubError, non-HubError, non-Error) + head(knownSeq)
+        const observations: Array<{ status: string; code: string | null }> = [];
+        const dummyCidA =
+          "bafkreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku";
+        const dummyCidB = (await content(work.store, { v: "b" })).root;
+        const ownerId = await accountIdentity(
+          { HOME: work.root, USERPROFILE: work.root },
+          true,
+        );
+        const makeMockClient = (fetchImpl: typeof fetch): HubClient =>
+          new HubClient({
+            url: "http://127.0.0.1:9999",
+            owner: ownerId.publicKey,
+            identity: ownerId,
+            cacheDir: join(work.root, "mock-hub-cache"),
+            fetchImpl,
+            onObservation: (ev) => {
+              observations.push({ status: ev.status, code: ev.code });
+            },
+          });
+
+        // 2a. PATH_CONFLICT with sparse/rich conflict entries and both set + delete ops
+        const conflictClient = makeMockClient(() =>
+          Promise.resolve(
+            new Response(
+              JSON.stringify({
+                error: {
+                  code: "PATH_CONFLICT",
+                  message: "Conflict",
+                  details: {
+                    seq: 3,
+                    headCid: dummyCidA,
+                    conflicts: [
+                      {
+                        path: "docs/a",
+                        expectedCid: dummyCidA,
+                        actualCid: dummyCidB,
+                      },
+                      {
+                        path: "docs/b",
+                        expectedCid: null,
+                        actualCid: dummyCidA,
+                        baseCid: null,
+                        oursCid: null,
+                        theirsCid: dummyCidA,
+                      },
+                      {
+                        path: "docs/del",
+                        expectedCid: dummyCidA,
+                        actualCid: dummyCidB,
+                      },
+                      {
+                        path: 123,
+                        expectedCid: 456,
+                        actualCid: 789,
+                        baseCid: dummyCidA,
+                        oursCid: dummyCidB,
+                        theirsCid: null,
+                      },
+                    ],
+                  },
+                },
+              }),
+              {
+                status: 409,
+                headers: { "content-type": "application/json" },
+              },
+            ),
+          ),
+        );
+        await expect(
+          conflictClient.mutateFs([
+            {
+              op: "set",
+              path: "docs/a",
+              targetCid: dummyCidB,
+              expectedCid: dummyCidA,
+            },
+            {
+              op: "set",
+              path: "docs/b",
+              targetCid: dummyCidB,
+              expectedCid: null,
+            },
+            { op: "delete", path: "docs/del", expectedCid: dummyCidA },
+          ]),
+        ).rejects.toMatchObject({ code: "PATH_CONFLICT", status: 409 });
+
+        // 2b. PATH_CONFLICT with empty ops & missing details
+        const emptyConflictClient = makeMockClient(() =>
+          Promise.resolve(
+            new Response(
+              JSON.stringify({
+                error: { code: "PATH_CONFLICT", message: "Conflict" },
+              }),
+              {
+                status: 409,
+                headers: { "content-type": "application/json" },
+              },
+            ),
+          ),
+        );
+        await expect(emptyConflictClient.mutateFs([])).rejects.toMatchObject({
+          code: "PATH_CONFLICT",
+        });
+
+        // 2c. Non-HubError failure (malformed JSON on 200 OK) & signedFetch string rejection in observeMutation
+        const netFailClient = makeMockClient(() =>
+          Promise.resolve(
+            new Response("not-json", {
+              status: 200,
+              headers: { "content-type": "application/json" },
+            }),
+          ),
+        );
+        await expect(
+          netFailClient.mutateFs([
+            { op: "delete", path: "docs/x", expectedCid: null },
+          ]),
+        ).rejects.toThrow();
+        const strFailClient = makeMockClient(() =>
+          Promise.reject(new Error("raw-fail")),
+        );
+        await expect(
+          strFailClient.mutateFs([
+            { op: "delete", path: "docs/y", expectedCid: null },
+          ]),
+        ).rejects.toMatchObject({ code: "HUB_UNAVAILABLE", status: 503 });
+        expect(observations.some((o) => o.status === "conflict")).toBe(true);
+        expect(observations.some((o) => o.code === "UNKNOWN_ERROR")).toBe(true);
+
+        // 3. CLI app list/inspect/set/rm human formatting, binding inspect, exec reuse/refresh, and PATH_CONFLICT JSON
+        const harness = await startHarness();
+        const closeServer = await serveDaemon(harness.stateDir, {
+          port: 0,
+          publishEndpoint: true,
+          onEndpoint: (info) => {
+            harness.service.setDaemonPort(info.port);
+          },
+          apiHandler: createDaemonApiHandler(harness.service),
+        });
+        try {
+          const doc = await content(harness.store, { topic: "cli-cov" });
+          const schema = await encodeSchema(doc.definition);
+          // Build a rich App bundle with author (with email), license, aliases, and supportedTypes
+          const richAppCid = await importFiles(harness.store, {
+            ".bundle.yaml": canonicalJson({
+              title: "Rich App",
+              description: "Rich desc",
+              entry: "app.json",
+              type: ".bundle-type.yaml",
+            }),
+            ".bundle-type.yaml": canonicalJson(appSchema),
+            "app.json": JSON.stringify({
+              name: "Rich App",
+              version: "1.2.3",
+              description: "Rich desc",
+              author: { name: "Alice", email: "alice@example.com" },
+              license: "MIT",
+              entry: "resources/app.cjs",
+              supportedSchemas: "resources/supported-schemas.car",
+            }),
+            "resources/app.cjs": "process.exit(0);\n",
+            "resources/supported-schemas.car": schemaCar(
+              [schema.cid],
+              [schema],
+            ),
+          });
+
+          // Build a minimal App bundle without author/license/discovery
+          const minAppCid = await app(
+            harness.store,
+            "process.exit(0);",
+            schemaCar([schema.cid], [schema]),
+          );
+
+          // app set via CID + unchanged re-set + second alias (appNames.length > 1)
+          const setRich1 = await cli(harness.stateDir, [
+            "app",
+            "set",
+            "rich-a",
+            richAppCid,
+          ]);
+          expect(setRich1.code, setRich1.err).toBe(0);
+          const setRichSame = await cli(harness.stateDir, [
+            "app",
+            "set",
+            "rich-a",
+            richAppCid,
+            "--replace",
+          ]);
+          expect(setRichSame.code, setRichSame.err).toBe(0);
+          expect(setRichSame.out).toContain("(unchanged)");
+          const setRichAlias = await cli(harness.stateDir, [
+            "app",
+            "set",
+            "rich-b",
+            richAppCid,
+          ]);
+          expect(setRichAlias.code, setRichAlias.err).toBe(0);
+
+          // app set minimal app + inspect both rich (aliases/author/license) & minimal & unregistered local dir
+          const setMin = await cli(harness.stateDir, [
+            "app",
+            "set",
+            "min-app",
+            minAppCid,
+          ]);
+          expect(setMin.code, setMin.err).toBe(0);
+
+          const appListOut = await cli(harness.stateDir, ["app", "list"]);
+          expect(appListOut.code, appListOut.err).toBe(0);
+          expect(appListOut.out).toContain("rich-a");
+
+          const inspRich = await cli(harness.stateDir, [
+            "app",
+            "inspect",
+            "rich-a",
+          ]);
+          expect(inspRich.code, inspRich.err).toBe(0);
+          expect(inspRich.out).toContain("Aliases:");
+          expect(inspRich.out).toContain("Author: Alice <alice@example.com>");
+          expect(inspRich.out).toContain("License: MIT");
+
+          const inspMin = await cli(harness.stateDir, [
+            "app",
+            "inspect",
+            "min-app",
+          ]);
+          expect(inspMin.code, inspMin.err).toBe(0);
+
+          // app set with --expect & app rm without --expect / without binding warning
+          const rmRichB = await cli(harness.stateDir, ["app", "rm", "rich-b"]);
+          expect(rmRichB.code, rmRichB.err).toBe(0);
+          expect(rmRichB.out).toContain("Removed");
+          expect(rmRichB.out).not.toContain("Warning:");
+
+          // binding set + binding inspect with ipab://local/... --refresh
+          await cli(harness.stateDir, [
+            "fs",
+            "set",
+            "docs/bind-target",
+            doc.root,
+          ]);
+          expect(
+            (
+              await cli(harness.stateDir, [
+                "binding",
+                "set",
+                schema.cid.toString(),
+                minAppCid,
+              ])
+            ).code,
+          ).toBe(0);
+          const bindInsp = await cli(harness.stateDir, [
+            "binding",
+            "inspect",
+            "ipab://local/docs/bind-target",
+            "--refresh",
+          ]);
+          expect(bindInsp.code, bindInsp.err).toBe(0);
+          expect(bindInsp.out).toContain("Default App:");
+
+          // exec --refresh --no-browser twice -> second reuses singleton console session ("Reused exec session")
+          const consoleCid = await consoleFixtureApp(harness.store);
+          harness.service.state.setConfig("console.cid", consoleCid);
+          const ex1 = await cli(harness.stateDir, [
+            "exec",
+            "--refresh",
+            "--no-browser",
+            "builtin://console",
+          ]);
+          expect(ex1.code, ex1.err).toBe(0);
+          const ex2 = await cli(harness.stateDir, [
+            "exec",
+            "--refresh",
+            "--no-browser",
+            "builtin://console",
+          ]);
+          expect(ex2.code, ex2.err).toBe(0);
+          expect(ex2.out).toContain("Reused exec session");
+          const sMatch = /exec session (\S+)/.exec(ex2.out);
+          if (sMatch) {
+            await cli(harness.stateDir, ["session", "kill", sMatch[1]!]);
+          }
+
+          // PATH_CONFLICT --json on local Swarm (wrong --expect) + Hub Swarm (occupied publish without --expect)
+          const doc2 = await content(harness.store, { topic: "cli-cov-2" });
+          const localConflict = await cli(harness.stateDir, [
+            "fs",
+            "set",
+            "docs/bind-target",
+            doc2.root,
+            "--expect",
+            doc2.root,
+            "--json",
+          ]);
+          expect(localConflict.code).toBe(3);
+          expect(localConflict.err).toContain("Error:");
+
+          // Hub PATH_CONFLICT --json via fs publish without --expect (exercises single conflict details extraction)
+          const hubRoot = await mkdtemp(
+            join(await realpath(tmpdir()), "ipab-cli-conflict-hub-"),
+          );
+          const hubDir = join(hubRoot, "hub-data");
+          const hubEnv: NodeJS.ProcessEnv = {
+            HOME: join(hubRoot, "home"),
+            USERPROFILE: join(hubRoot, "home"),
+          };
+          const hOwner = await accountIdentity(hubEnv, true);
+          const hInit = await initHub({
+            hubDir,
+            name: "Conflict Hub",
+            ownerIdentity: hOwner,
+          });
+          const hSrv = await startHubServer({
+            hubDir,
+            host: "127.0.0.1",
+            port: 0,
+          });
+          try {
+            const joined = await harness.service.hubManager.join({
+              url: hSrv.url,
+              owner: hInit.owner,
+              name: "Conflicter",
+              alias: "cfhub",
+            });
+            await hSrv.engine.reviewJoinRequest(hInit.owner, {
+              requestId: joined.requestId,
+              decision: "approve",
+            });
+            await harness.service.hubManager.connect({
+              url: hSrv.url,
+              owner: hInit.owner,
+              alias: "cfhub",
+              swarmId: hInit.swarmId,
+            });
+            const pub1 = await cli(harness.stateDir, [
+              "fs",
+              "publish",
+              "docs/conflict-art",
+              doc.root,
+              "--swarm",
+              "cfhub",
+              "--json",
+            ]);
+            expect(pub1.code, pub1.err).toBe(0);
+            const pubConflict = await cli(harness.stateDir, [
+              "fs",
+              "publish",
+              "docs/conflict-art",
+              doc2.root,
+              "--swarm",
+              "cfhub",
+              "--json",
+            ]);
+            expect(pubConflict.code).toBe(3);
+            expect(JSON.parse(pubConflict.out)).toMatchObject({
+              code: "PATH_CONFLICT",
+              exitCode: 3,
+              path: "docs/conflict-art",
+            });
+          } finally {
+            await hSrv.close();
+            await rm(hubRoot, { recursive: true, force: true });
+          }
+        } finally {
+          await closeServer();
+          await harness.close();
         }
       },
     );

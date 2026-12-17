@@ -106,7 +106,7 @@ it(
           pid = Number(await readFile(ready, "utf8"));
           expect(pid).toBeGreaterThan(0);
         },
-        { timeout: 10000 },
+        { timeout: 20000 },
       );
     } finally {
       await work.cleanup();

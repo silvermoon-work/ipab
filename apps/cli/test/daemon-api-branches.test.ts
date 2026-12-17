@@ -12,6 +12,7 @@ import {
   memoryTree,
   streamChunks,
 } from "@ipab/bundle-builder";
+import { initHub, startHubServer } from "@ipab/hub";
 import { CarBlockIterator } from "@ipld/car/iterator";
 import { IpfsStore } from "@ipab/ipfs-store";
 import { LOCAL_SWARM_URL } from "../src/config.js";
@@ -2259,6 +2260,592 @@ describe(
           { tool: "ping" },
         );
         expect([400, 404]).toContain(noArgsCall.status);
+      },
+    );
+
+    it(
+      "covers 0.1.1 app short-name & URI resolution (local + Hub), apps set/inspect, drafts pruning/lookup, card previews, and errorToPayload status mapping",
+      { timeout: 30_000 },
+      async () => {
+        const doc = await content(env.store, { label: "batch4-doc" });
+        const encodedSchema = await encodeSchema(doc.definition);
+        const toolAppCid = await app(
+          env.store,
+          "process.exit(0);",
+          schemaCar([encodedSchema.cid], [encodedSchema]),
+        );
+
+        // 1. /v1/swarms/apps/set validation branches (0 refs, 2 refs, replace + expect)
+        expect(
+          (
+            await reqJson(env.baseUrl, "POST", "/v1/swarms/apps/set", {
+              swarm: "local",
+              name: "bad-0",
+            })
+          ).status,
+        ).toBe(400);
+        expect(
+          (
+            await reqJson(env.baseUrl, "POST", "/v1/swarms/apps/set", {
+              swarm: "local",
+              name: "bad-2",
+              cid: toolAppCid,
+              source: toolAppCid,
+            })
+          ).status,
+        ).toBe(400);
+        expect(
+          (
+            await reqJson(env.baseUrl, "POST", "/v1/swarms/apps/set", {
+              swarm: "local",
+              name: "bad-conflict",
+              cid: toolAppCid,
+              replace: true,
+              expect: toolAppCid,
+            })
+          ).status,
+        ).toBe(400);
+
+        // Register via cid, then re-register via appRef and ipab:// URI source
+        const setByCid = await reqJson(
+          env.baseUrl,
+          "POST",
+          "/v1/swarms/apps/set",
+          {
+            swarm: "local",
+            name: "short-tool",
+            cid: toolAppCid,
+            replace: true,
+          },
+        );
+        expect(setByCid.status).toBe(200);
+        const setByUri = await reqJson(
+          env.baseUrl,
+          "POST",
+          "/v1/swarms/apps/set",
+          {
+            swarm: "local",
+            name: "short-tool-alias",
+            source: "ipab://local/ipab/apps/short-tool",
+            replace: true,
+          },
+        );
+        expect(setByUri.status).toBe(200);
+        const setByAppRef = await reqJson(
+          env.baseUrl,
+          "POST",
+          "/v1/swarms/apps/set",
+          {
+            swarm: "local",
+            name: "short-tool-ref",
+            appRef: toolAppCid,
+            replace: true,
+          },
+        );
+        expect(setByAppRef.status).toBe(200);
+
+        // 2. /v1/swarms/apps/inspect via ipab:// URI, exact CID, and local unregistered directory (synthetic fallback)
+        const inspUri = await reqJson(
+          env.baseUrl,
+          "POST",
+          "/v1/swarms/apps/inspect",
+          {
+            swarm: "local",
+            app: "ipab://local/ipab/apps/short-tool",
+            refresh: true,
+          },
+        );
+        expect(inspUri.status).toBe(200);
+        const inspCid = await reqJson(
+          env.baseUrl,
+          "POST",
+          "/v1/swarms/apps/inspect",
+          {
+            swarm: "local",
+            app: toolAppCid,
+          },
+        );
+        expect(inspCid.status).toBe(200);
+
+        const localAppDir = join(env.root, "unregistered-local-app");
+        await mkdir(localAppDir, { recursive: true });
+        await writeFile(
+          join(localAppDir, ".bundle.yaml"),
+          JSON.stringify({
+            title: "Unregistered Local App",
+            description: "Local only",
+            entry: "index.js",
+            type: ".bundle-type.yaml",
+          }),
+        );
+        await writeFile(
+          join(localAppDir, ".bundle-type.yaml"),
+          JSON.stringify({ contentType: "application/javascript" }),
+        );
+        await writeFile(join(localAppDir, "index.js"), "process.exit(0);\n");
+        const inspLocal = await reqJson(
+          env.baseUrl,
+          "POST",
+          "/v1/swarms/apps/inspect",
+          {
+            swarm: "local",
+            app: localAppDir,
+          },
+        );
+        expect(inspLocal.status).toBe(200);
+        expect(
+          (inspLocal.json.app as { appName?: string | null }).appName,
+        ).toBeNull();
+
+        // 3. resolveRegisteredAppShortName & resolveExecAppReference on Local Swarm
+        const prepLocalShort = await reqJson(
+          env.baseUrl,
+          "POST",
+          "/v1/runs/prepare",
+          {
+            origin: "exec",
+            appCid: "short-tool",
+            swarm: "local",
+            refresh: true,
+            history: false,
+            retain: false,
+          },
+        );
+        expect(prepLocalShort.status).toBe(200);
+        await reqJson(
+          env.baseUrl,
+          "POST",
+          `/v1/runs/${encodeURIComponent(prepLocalShort.json.runId as string)}/cancel`,
+          { exitCode: 130 },
+        );
+
+        const prepLocalMissing = await reqJson(
+          env.baseUrl,
+          "POST",
+          "/v1/runs/prepare",
+          {
+            origin: "exec",
+            appCid: "no-such-short-tool",
+            swarm: "local",
+            history: false,
+            retain: false,
+          },
+        );
+        expect(prepLocalMissing.status).toBe(404);
+
+        const prepLocalUri = await reqJson(
+          env.baseUrl,
+          "POST",
+          "/v1/runs/prepare",
+          {
+            origin: "exec",
+            appCid: "ipab://local/ipab/apps/short-tool",
+            swarm: "local",
+            refresh: true,
+            history: false,
+            retain: false,
+          },
+        );
+        expect(prepLocalUri.status).toBe(200);
+        await reqJson(
+          env.baseUrl,
+          "POST",
+          `/v1/runs/${encodeURIComponent(prepLocalUri.json.runId as string)}/cancel`,
+          { exitCode: 130 },
+        );
+
+        // 4. resolveRegisteredAppShortName & resolveExecAppReference on Hub Swarm + /v1/bundles/card-previews
+        const hubRoot = await mkdtemp(
+          join(await realpath(tmpdir()), "ipab-api-hub-"),
+        );
+        const ownerHome = join(hubRoot, "owner-home");
+        const hubDir = join(hubRoot, "hub-data");
+        const ownerEnv: NodeJS.ProcessEnv = {
+          HOME: ownerHome,
+          USERPROFILE: ownerHome,
+        };
+        const ownerId = await accountIdentity(ownerEnv, true);
+        const hubInit = await initHub({
+          hubDir,
+          name: "API Branch Hub",
+          ownerIdentity: ownerId,
+        });
+        const hubServer = await startHubServer({
+          hubDir,
+          host: "127.0.0.1",
+          port: 0,
+        });
+        try {
+          const joined = await env.service.hubManager.join({
+            url: hubServer.url,
+            owner: hubInit.owner,
+            name: "Tester",
+            alias: "branchhub",
+          });
+          await hubServer.engine.reviewJoinRequest(hubInit.owner, {
+            requestId: joined.requestId,
+            decision: "approve",
+          });
+          await env.service.hubManager.connect({
+            url: hubServer.url,
+            owner: hubInit.owner,
+            alias: "branchhub",
+            swarmId: hubInit.swarmId,
+          });
+
+          const hubAppSet = await reqJson(
+            env.baseUrl,
+            "POST",
+            "/v1/swarms/apps/set",
+            {
+              swarm: "branchhub",
+              name: "hub-tool",
+              cid: toolAppCid,
+              replace: true,
+            },
+          );
+          expect(hubAppSet.status).toBe(200);
+
+          const prepHubShort = await reqJson(
+            env.baseUrl,
+            "POST",
+            "/v1/runs/prepare",
+            {
+              origin: "exec",
+              appCid: "hub-tool",
+              swarm: "branchhub",
+              refresh: true,
+              history: false,
+              retain: false,
+            },
+          );
+          expect(prepHubShort.status).toBe(200);
+          await reqJson(
+            env.baseUrl,
+            "POST",
+            `/v1/runs/${encodeURIComponent(prepHubShort.json.runId as string)}/cancel`,
+            { exitCode: 130 },
+          );
+
+          const prepHubMissing = await reqJson(
+            env.baseUrl,
+            "POST",
+            "/v1/runs/prepare",
+            {
+              origin: "exec",
+              appCid: "missing-hub-tool",
+              swarm: "branchhub",
+              history: false,
+              retain: false,
+            },
+          );
+          expect(prepHubMissing.status).toBe(404);
+
+          const prepHubUri = await reqJson(
+            env.baseUrl,
+            "POST",
+            "/v1/runs/prepare",
+            {
+              origin: "exec",
+              appCid: "ipab://branchhub/ipab/apps/hub-tool",
+              refresh: true,
+              history: false,
+              retain: false,
+            },
+          );
+          expect(prepHubUri.status).toBe(200);
+          await reqJson(
+            env.baseUrl,
+            "POST",
+            `/v1/runs/${encodeURIComponent(prepHubUri.json.runId as string)}/cancel`,
+            { exitCode: 130 },
+          );
+
+          // Card previews batch validation + mixed local/hub/error targets
+          expect(
+            (
+              await reqJson(env.baseUrl, "POST", "/v1/bundles/card-previews", {
+                targets: [],
+              })
+            ).status,
+          ).toBe(400);
+          expect(
+            (
+              await reqJson(env.baseUrl, "POST", "/v1/bundles/card-previews", {
+                targets: ["   "],
+              })
+            ).status,
+          ).toBe(400);
+          const hubDocSet = await reqJson(
+            env.baseUrl,
+            "POST",
+            "/v1/swarms/fs/set",
+            {
+              kind: "fs",
+              swarm: "branchhub",
+              path: "docs/card",
+              cid: doc.root,
+            },
+          );
+          expect(hubDocSet.status).toBe(200);
+          const cardRes = await reqJson(
+            env.baseUrl,
+            "POST",
+            "/v1/bundles/card-previews",
+            {
+              targets: [
+                doc.root,
+                "ipab://branchhub/docs/card",
+                "ipab://local/no-such-card-target",
+              ],
+            },
+          );
+          expect(cardRes.status).toBe(200);
+          const cardItems = cardRes.json.items as Array<{ ok: boolean }>;
+          expect(cardItems).toHaveLength(3);
+          expect(cardItems[0]?.ok).toBe(true);
+          expect(cardItems[1]?.ok).toBe(true);
+          expect(cardItems[2]?.ok).toBe(false);
+        } finally {
+          await hubServer.close();
+          await rm(hubRoot, { recursive: true, force: true });
+        }
+
+        // 5. pruneStaleOpenDrafts & getPendingDraft (appCid mismatch, targetUri match, bundleCid match, none)
+        expect(await env.service.pruneStaleOpenDrafts(-1)).toBe(0);
+        const now = Date.now();
+        const freshIso = new Date(now).toISOString();
+        const staleIso = new Date(now - 10_000).toISOString();
+        const stalePath = "drafts/stale-note";
+        await reqJson(env.baseUrl, "POST", "/v1/swarms/fs/set", {
+          kind: "fs",
+          swarm: "local",
+          path: stalePath,
+          cid: doc.root,
+        });
+        env.service.state.upsertOpenDraft({
+          targetKey: "local:fresh-note",
+          targetUri: "ipab://local/notes/fresh",
+          baseCid: doc.root,
+          draftPath: "drafts/fresh-note",
+          draftCid: doc.root,
+          appCid: toolAppCid,
+          revision: 1,
+          updatedAt: freshIso,
+        });
+        env.service.state.upsertOpenDraft({
+          targetKey: "local:stale-note",
+          targetUri: "ipab://local/notes/stale",
+          baseCid: doc.root,
+          draftPath: stalePath,
+          draftCid: doc.root,
+          appCid: toolAppCid,
+          revision: 1,
+          updatedAt: staleIso,
+        });
+        env.service.state.upsertOpenDraft({
+          targetKey: "local:stale-missing",
+          targetUri: "ipab://local/notes/stale-missing",
+          baseCid: doc.root,
+          draftPath: "drafts/does-not-exist",
+          draftCid: doc.root,
+          appCid: toolAppCid,
+          revision: 1,
+          updatedAt: staleIso,
+        });
+        expect(await env.service.pruneStaleOpenDrafts(5_000, now)).toBe(2);
+
+        // Exercise getPendingDraft via persisted open session restoration on a second DaemonService
+        const draftRoot = await mkdtemp(
+          join(await realpath(tmpdir()), "ipab-draft-restore-"),
+        );
+        const draftStateDir = join(draftRoot, "state");
+        const svc1 = await DaemonService.create({
+          stateDir: draftStateDir,
+          store: env.store,
+        });
+        try {
+          svc1.state.upsertOpenDraft({
+            targetKey: "local:fresh-note",
+            targetUri: "ipab://local/notes/fresh",
+            baseCid: doc.root,
+            draftPath: "drafts/fresh-note",
+            draftCid: doc.root,
+            appCid: toolAppCid,
+            revision: 1,
+            updatedAt: freshIso,
+          });
+        } finally {
+          await svc1.close();
+        }
+        await mkdir(join(draftStateDir, "swarm-daemon"), { recursive: true });
+        await writeFile(
+          join(draftStateDir, "swarm-daemon", "sessions.json"),
+          JSON.stringify({
+            v: 1,
+            sessions: [
+              {
+                sessionId: "sess-target-match",
+                mode: "open",
+                status: "detached",
+                appCid: toolAppCid,
+                target: "ipab://local/notes/fresh",
+                bundleCid: toolAppCid,
+                openedAt: freshIso,
+                updatedAt: freshIso,
+              },
+              {
+                sessionId: "sess-bundle-match",
+                mode: "open",
+                status: "detached",
+                appCid: toolAppCid,
+                target: "ipab://local/notes/other",
+                bundleCid: doc.root,
+                openedAt: freshIso,
+                updatedAt: freshIso,
+              },
+              {
+                sessionId: "sess-app-mismatch",
+                mode: "open",
+                status: "detached",
+                appCid: doc.root,
+                target: "ipab://local/notes/fresh",
+                bundleCid: doc.root,
+                openedAt: freshIso,
+                updatedAt: freshIso,
+              },
+              {
+                sessionId: "sess-no-match",
+                mode: "open",
+                status: "detached",
+                appCid: toolAppCid,
+                target: "ipab://local/notes/unmatched",
+                bundleCid: toolAppCid,
+                openedAt: freshIso,
+                updatedAt: freshIso,
+              },
+            ],
+          }),
+        );
+        const svc2 = await DaemonService.create({
+          stateDir: draftStateDir,
+          store: env.store,
+        });
+        try {
+          const restored = svc2.sessionRegistry.listSessions({
+            includeCrashed: true,
+          });
+          expect(restored.length).toBeGreaterThanOrEqual(4);
+          expect(
+            svc2.sessionRegistry.getSessionBrowserSnapshot("sess-target-match")
+              ?.pendingDraft?.draftCid,
+          ).toBe(doc.root);
+          expect(
+            svc2.sessionRegistry.getSessionBrowserSnapshot("sess-bundle-match")
+              ?.pendingDraft?.draftCid,
+          ).toBe(doc.root);
+          expect(
+            svc2.sessionRegistry.getSessionBrowserSnapshot("sess-app-mismatch")
+              ?.pendingDraft,
+          ).toBeNull();
+          expect(
+            svc2.sessionRegistry.getSessionBrowserSnapshot("sess-no-match")
+              ?.pendingDraft,
+          ).toBeNull();
+        } finally {
+          await svc2.close();
+          await rm(draftRoot, { recursive: true, force: true });
+          env.service.state.deleteOpenDraft("local:fresh-note");
+        }
+
+        // 6. errorToPayload HTTP status mappings across SessionRegistryError, HostError, and AbortError
+        const errCases: Array<{ err: unknown; expectedStatus: number }> = [
+          {
+            err: new SessionRegistryError("MAX_SESSIONS_REACHED", "too many"),
+            expectedStatus: 429,
+          },
+          {
+            err: new SessionRegistryError("SESSION_ID_CONFLICT", "conflict"),
+            expectedStatus: 409,
+          },
+          {
+            err: new SessionRegistryError(
+              "DAEMON_SHUTDOWN_REJECTED",
+              "rejected",
+              {
+                rejectedSessions: ["s1"],
+                timedOutSessions: ["s2"],
+              },
+            ),
+            expectedStatus: 409,
+          },
+          {
+            err: new SessionRegistryError("INVALID_REQUEST", "bad"),
+            expectedStatus: 400,
+          },
+          {
+            err: new HostError("unauth", 1, "UNAUTHORIZED"),
+            expectedStatus: 401,
+          },
+          {
+            err: new HostError("forbid", 1, "FORBIDDEN"),
+            expectedStatus: 403,
+          },
+          {
+            err: new HostError("unsup", 1, "UNSUPPORTED_OPERATION"),
+            expectedStatus: 501,
+          },
+          {
+            err: new HostError("hub down", 1, "HUB_UNAVAILABLE"),
+            expectedStatus: 503,
+          },
+          {
+            err: new HostError("busy", 1, "NOTE_PERSIST_FAILED", "runtime", {
+              busy: true,
+            }),
+            expectedStatus: 503,
+          },
+          {
+            err: new HostError("db err", 1, "NOTE_PERSIST_FAILED", "runtime", {
+              busy: false,
+            }),
+            expectedStatus: 500,
+          },
+          {
+            err: new HostError(
+              "shutdown",
+              1,
+              "DAEMON_SHUTDOWN_REJECTED",
+              "daemon",
+              {
+                rejectedSessions: ["s1"],
+                timedOutSessions: ["s2"],
+              },
+            ),
+            expectedStatus: 409,
+          },
+          {
+            err: Object.assign(new Error("aborted"), { name: "AbortError" }),
+            expectedStatus: 499,
+          },
+        ];
+        for (const { err, expectedStatus } of errCases) {
+          const spy = vi
+            .spyOn(env.service.sessionRegistry, "getSessionDetail")
+            .mockImplementationOnce(() => {
+              throw err;
+            });
+          try {
+            const res = await reqJson(
+              env.baseUrl,
+              "GET",
+              "/v1/sessions/err-test",
+            );
+            expect(res.status).toBe(expectedStatus);
+          } finally {
+            spy.mockRestore();
+          }
+        }
       },
     );
   },

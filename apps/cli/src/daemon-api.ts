@@ -1797,7 +1797,10 @@ export class DaemonService {
         }
         return stat.cid;
       } catch (cause) {
-        if (cause instanceof HostError && cause.code === "NOT_FOUND") {
+        if (
+          cause instanceof HostError &&
+          (cause.code === "NOT_FOUND" || cause.code === "PATH_NOT_FOUND")
+        ) {
           throw new HostError(
             `App "${validName}" was not found in Swarm "${target.url}".`,
             1,

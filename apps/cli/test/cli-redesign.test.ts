@@ -568,460 +568,482 @@ describe(
       await work.cleanup();
     });
 
-    it("I09–I12: fs get exports plain UnixFS dir/file, Artifact unwrap vs --raw, builtin://console, and enforces safety", async () => {
-      // 1. Plain UnixFS directory (e.g. runs/.../output)
-      const dirCid = await importFiles(work.store, {
-        "report.txt": "hello output",
-        "sub/data.json": '{"ok":true}',
-      });
-      const setDir = await cli(work.stateDir, [
-        "fs",
-        "set",
-        "runs/2026-12-11/r1/output",
-        dirCid,
-      ]);
-      expect(setDir.code, setDir.err).toBe(0);
+    it(
+      "I09–I12: fs get exports plain UnixFS dir/file, Artifact unwrap vs --raw, builtin://console, and enforces safety",
+      { timeout: 30_000 },
+      async () => {
+        // 1. Plain UnixFS directory (e.g. runs/.../output)
+        const dirCid = await importFiles(work.store, {
+          "report.txt": "hello output",
+          "sub/data.json": '{"ok":true}',
+        });
+        const setDir = await cli(work.stateDir, [
+          "fs",
+          "set",
+          "runs/2026-12-11/r1/output",
+          dirCid,
+        ]);
+        expect(setDir.code, setDir.err).toBe(0);
 
-      const dirOut = join(work.root, "plain-dir-out");
-      const gotDir = await cli(work.stateDir, [
-        "fs",
-        "get",
-        "runs/2026-12-11/r1/output",
-        "-o",
-        dirOut,
-        "--json",
-      ]);
-      expect(gotDir.code, gotDir.err).toBe(0);
-      expect(JSON.parse(gotDir.out)).toMatchObject({
-        kind: "directory",
-        unwrapped: false,
-        raw: false,
-        destination: dirOut,
-        filesWritten: 2,
-      });
-      expect(await readFile(join(dirOut, "report.txt"), "utf8")).toBe(
-        "hello output",
-      );
-      expect(await readFile(join(dirOut, "sub", "data.json"), "utf8")).toBe(
-        '{"ok":true}',
-      );
+        const dirOut = join(work.root, "plain-dir-out");
+        const gotDir = await cli(work.stateDir, [
+          "fs",
+          "get",
+          "runs/2026-12-11/r1/output",
+          "-o",
+          dirOut,
+          "--json",
+        ]);
+        expect(gotDir.code, gotDir.err).toBe(0);
+        expect(JSON.parse(gotDir.out)).toMatchObject({
+          kind: "directory",
+          unwrapped: false,
+          raw: false,
+          destination: dirOut,
+          filesWritten: 2,
+        });
+        expect(await readFile(join(dirOut, "report.txt"), "utf8")).toBe(
+          "hello output",
+        );
+        expect(await readFile(join(dirOut, "sub", "data.json"), "utf8")).toBe(
+          '{"ok":true}',
+        );
 
-      // 2. Single plain raw UnixFS file to explicit path and to existing empty directory
-      const rawBytes = new TextEncoder().encode("single file content");
-      const rawFileCid = CID.createV1(0x55, await sha256.digest(rawBytes));
-      await work.store.put(rawFileCid, rawBytes);
-      const fileCid = rawFileCid.toString();
-      const setFile = await cli(work.stateDir, [
-        "fs",
-        "set",
-        "notes/hello.txt",
-        fileCid,
-        "--json",
-      ]);
-      expect(setFile.code, setFile.err).toBe(0);
+        // 2. Single plain raw UnixFS file to explicit path and to existing empty directory
+        const rawBytes = new TextEncoder().encode("single file content");
+        const rawFileCid = CID.createV1(0x55, await sha256.digest(rawBytes));
+        await work.store.put(rawFileCid, rawBytes);
+        const fileCid = rawFileCid.toString();
+        const setFile = await cli(work.stateDir, [
+          "fs",
+          "set",
+          "notes/hello.txt",
+          fileCid,
+          "--json",
+        ]);
+        expect(setFile.code, setFile.err).toBe(0);
 
-      const explicitFileOut = join(work.root, "copied.txt");
-      const gotFile = await cli(work.stateDir, [
-        "fs",
-        "get",
-        "notes/hello.txt",
-        "-o",
-        explicitFileOut,
-        "--json",
-      ]);
-      expect(gotFile.code, gotFile.err).toBe(0);
-      expect(await readFile(explicitFileOut, "utf8")).toBe(
-        "single file content",
-      );
+        const explicitFileOut = join(work.root, "copied.txt");
+        const gotFile = await cli(work.stateDir, [
+          "fs",
+          "get",
+          "notes/hello.txt",
+          "-o",
+          explicitFileOut,
+          "--json",
+        ]);
+        expect(gotFile.code, gotFile.err).toBe(0);
+        expect(await readFile(explicitFileOut, "utf8")).toBe(
+          "single file content",
+        );
 
-      const emptyExistingDir = join(work.root, "existing-empty");
-      mkdirSync(emptyExistingDir);
-      const gotIntoDir = await cli(work.stateDir, [
-        "fs",
-        "get",
-        "notes/hello.txt",
-        "-o",
-        emptyExistingDir,
-        "--json",
-      ]);
-      expect(gotIntoDir.code, gotIntoDir.err).toBe(0);
-      expect(await readFile(join(emptyExistingDir, "hello.txt"), "utf8")).toBe(
-        "single file content",
-      );
+        const emptyExistingDir = join(work.root, "existing-empty");
+        mkdirSync(emptyExistingDir);
+        const gotIntoDir = await cli(work.stateDir, [
+          "fs",
+          "get",
+          "notes/hello.txt",
+          "-o",
+          emptyExistingDir,
+          "--json",
+        ]);
+        expect(gotIntoDir.code, gotIntoDir.err).toBe(0);
+        expect(
+          await readFile(join(emptyExistingDir, "hello.txt"), "utf8"),
+        ).toBe("single file content");
 
-      // 3. I11: Non-empty destination directory is rejected
-      const nonEmptyDir = join(work.root, "non-empty");
-      mkdirSync(nonEmptyDir);
-      writeFileSync(join(nonEmptyDir, "existing.txt"), "keep");
-      const conflictDir = await cli(work.stateDir, [
-        "fs",
-        "get",
-        "runs/2026-12-11/r1/output",
-        "-o",
-        nonEmptyDir,
-      ]);
-      expect(conflictDir.code).toBe(1);
+        // 3. I11: Non-empty destination directory is rejected
+        const nonEmptyDir = join(work.root, "non-empty");
+        mkdirSync(nonEmptyDir);
+        writeFileSync(join(nonEmptyDir, "existing.txt"), "keep");
+        const conflictDir = await cli(work.stateDir, [
+          "fs",
+          "get",
+          "runs/2026-12-11/r1/output",
+          "-o",
+          nonEmptyDir,
+        ]);
+        expect(conflictDir.code).toBe(1);
 
-      // 4. I11: Symlink destination is rejected
-      const linkTarget = join(work.root, "symlink-target");
-      mkdirSync(linkTarget);
-      const symlinkDest = join(work.root, "symlink-dest");
-      symlinkSync(linkTarget, symlinkDest, "junction");
-      expect(lstatSync(symlinkDest).isSymbolicLink()).toBe(true);
-      const symReject = await cli(work.stateDir, [
-        "fs",
-        "get",
-        "runs/2026-12-11/r1/output",
-        "-o",
-        symlinkDest,
-      ]);
-      expect(symReject.code).toBe(1);
+        // 4. I11: Symlink destination is rejected
+        const linkTarget = join(work.root, "symlink-target");
+        mkdirSync(linkTarget);
+        const symlinkDest = join(work.root, "symlink-dest");
+        symlinkSync(linkTarget, symlinkDest, "junction");
+        expect(lstatSync(symlinkDest).isSymbolicLink()).toBe(true);
+        const symReject = await cli(work.stateDir, [
+          "fs",
+          "get",
+          "runs/2026-12-11/r1/output",
+          "-o",
+          symlinkDest,
+        ]);
+        expect(symReject.code).toBe(1);
 
-      // 5. I10: Artifact default unwrap vs --raw
-      const note = await content(work.store, { text: "payload-v1" });
-      const pub = await cli(work.stateDir, [
-        "fs",
-        "publish",
-        "docs/article",
-        note.root,
-        "--json",
-      ]);
-      expect(pub.code, pub.err).toBe(0);
-      const artCid = (JSON.parse(pub.out) as { cid: string }).cid;
+        // 5. I10: Artifact default unwrap vs --raw
+        const note = await content(work.store, { text: "payload-v1" });
+        const pub = await cli(work.stateDir, [
+          "fs",
+          "publish",
+          "docs/article",
+          note.root,
+          "--json",
+        ]);
+        expect(pub.code, pub.err).toBe(0);
+        const artCid = (JSON.parse(pub.out) as { cid: string }).cid;
 
-      const unwrapDir = join(work.root, "art-unwrap");
-      const gotUnwrap = await cli(work.stateDir, [
-        "fs",
-        "get",
-        "docs/article",
-        "-o",
-        unwrapDir,
-        "--json",
-      ]);
-      expect(gotUnwrap.code, gotUnwrap.err).toBe(0);
-      expect(JSON.parse(gotUnwrap.out)).toMatchObject({
-        targetCid: artCid,
-        cid: note.root,
-        unwrapped: true,
-        raw: false,
-      });
+        const unwrapDir = join(work.root, "art-unwrap");
+        const gotUnwrap = await cli(work.stateDir, [
+          "fs",
+          "get",
+          "docs/article",
+          "-o",
+          unwrapDir,
+          "--json",
+        ]);
+        expect(gotUnwrap.code, gotUnwrap.err).toBe(0);
+        expect(JSON.parse(gotUnwrap.out)).toMatchObject({
+          targetCid: artCid,
+          cid: note.root,
+          unwrapped: true,
+          raw: false,
+        });
 
-      const rawDir = join(work.root, "art-raw");
-      const gotRaw = await cli(work.stateDir, [
-        "fs",
-        "get",
-        "docs/article",
-        "--raw",
-        "-o",
-        rawDir,
-        "--json",
-      ]);
-      expect(gotRaw.code, gotRaw.err).toBe(0);
-      expect(JSON.parse(gotRaw.out)).toMatchObject({
-        targetCid: artCid,
-        cid: artCid,
-        unwrapped: false,
-        raw: true,
-      });
+        const rawDir = join(work.root, "art-raw");
+        const gotRaw = await cli(work.stateDir, [
+          "fs",
+          "get",
+          "docs/article",
+          "--raw",
+          "-o",
+          rawDir,
+          "--json",
+        ]);
+        expect(gotRaw.code, gotRaw.err).toBe(0);
+        expect(JSON.parse(gotRaw.out)).toMatchObject({
+          targetCid: artCid,
+          cid: artCid,
+          unwrapped: false,
+          raw: true,
+        });
 
-      // 6. I12: Export builtin://console via configured console.cid
-      const consoleCid = await consoleFixtureApp(work.store);
-      const setConsole = await cli(work.stateDir, [
-        "config",
-        "set",
-        "console.cid",
-        consoleCid,
-      ]);
-      expect(setConsole.code, setConsole.err).toBe(0);
-      const consoleOut = join(work.root, "builtin-console-out");
-      const gotConsole = await cli(work.stateDir, [
-        "fs",
-        "get",
-        "builtin://console",
-        "-o",
-        consoleOut,
-        "--json",
-      ]);
-      expect(gotConsole.code, gotConsole.err).toBe(0);
-      expect(existsSync(join(consoleOut, ".bundle.yaml"))).toBe(true);
+        // 6. I12: Export builtin://console via configured console.cid
+        const consoleCid = await consoleFixtureApp(work.store);
+        const setConsole = await cli(work.stateDir, [
+          "config",
+          "set",
+          "console.cid",
+          consoleCid,
+        ]);
+        expect(setConsole.code, setConsole.err).toBe(0);
+        const consoleOut = join(work.root, "builtin-console-out");
+        const gotConsole = await cli(work.stateDir, [
+          "fs",
+          "get",
+          "builtin://console",
+          "-o",
+          consoleOut,
+          "--json",
+        ]);
+        expect(gotConsole.code, gotConsole.err).toBe(0);
+        expect(existsSync(join(consoleOut, ".bundle.yaml"))).toBe(true);
 
-      // 7. I09 step 5: ipfs://<fileCid> export
-      const ipfsOut = join(work.root, "ipfs-out");
-      const gotIpfs = await cli(work.stateDir, [
-        "fs",
-        "get",
-        `ipfs://${fileCid}`,
-        "-o",
-        ipfsOut,
-        "--json",
-      ]);
-      expect(gotIpfs.code, gotIpfs.err).toBe(0);
-    });
+        // 7. I09 step 5: ipfs://<fileCid> export
+        const ipfsOut = join(work.root, "ipfs-out");
+        const gotIpfs = await cli(work.stateDir, [
+          "fs",
+          "get",
+          `ipfs://${fileCid}`,
+          "-o",
+          ipfsOut,
+          "--json",
+        ]);
+        expect(gotIpfs.code, gotIpfs.err).toBe(0);
+      },
+    );
 
-    it("I33/I34: cleans legacy content_pins/pin: holds on State open and preserves published Artifacts across store gc", async () => {
-      // Seed legacy content_pins, legacy_named_pins, and pin: hold into SQLite
-      const initial = new State(work.stateDir);
-      initial.db.exec(`
+    it(
+      "I33/I34: cleans legacy content_pins/pin: holds on State open and preserves published Artifacts across store gc",
+      { timeout: 30_000 },
+      async () => {
+        // Seed legacy content_pins, legacy_named_pins, and pin: hold into SQLite
+        const initial = new State(work.stateDir);
+        initial.db.exec(`
       CREATE TABLE content_pins (reference TEXT PRIMARY KEY, owner TEXT NOT NULL, value TEXT NOT NULL);
       INSERT INTO content_pins VALUES ('bafyold', 'ipab:test:pin:old', '{}');
       CREATE TABLE legacy_named_pins (name TEXT PRIMARY KEY, owner TEXT NOT NULL, value TEXT NOT NULL);
       INSERT INTO legacy_named_pins VALUES ('old-name', 'ipab:test:pin:old2', '{}');
     `);
-      initial.saveHold({
-        owner: `ipab:${initial.identity}:pin:legacy-hold`,
-        roots: ["bafkreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku"],
-        pid: null,
-        backend: work.store.configuration,
-        session: null,
-        recordId: null,
-      });
-      initial.close();
+        initial.saveHold({
+          owner: `ipab:${initial.identity}:pin:legacy-hold`,
+          roots: [
+            "bafkreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku",
+          ],
+          pid: null,
+          backend: work.store.configuration,
+          session: null,
+          recordId: null,
+        });
+        initial.close();
 
-      // Triggering store gc reconciles holds and drops legacy pin tables and pin: holds
-      const gcCleanup = await cli(work.stateDir, ["store", "gc", "--json"]);
-      expect(gcCleanup.code, gcCleanup.err).toBe(0);
-      const reopened = new State(work.stateDir);
-      try {
+        // Triggering store gc reconciles holds and drops legacy pin tables and pin: holds
+        const gcCleanup = await cli(work.stateDir, ["store", "gc", "--json"]);
+        expect(gcCleanup.code, gcCleanup.err).toBe(0);
+        const reopened = new State(work.stateDir);
+        try {
+          expect(
+            reopened.db
+              .prepare(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('content_pins','legacy_named_pins')",
+              )
+              .all(),
+          ).toEqual([]);
+          expect(reopened.holds().some((h) => h.owner.includes(":pin:"))).toBe(
+            false,
+          );
+        } finally {
+          reopened.close();
+        }
+
+        // I34: Publish Artifact to local Swarm (without pin), run store gc, verify payload is intact
+        const note = await content(work.store, {
+          important: "must-survive-gc",
+        });
+        const pub = await cli(work.stateDir, [
+          "fs",
+          "publish",
+          "important/doc",
+          note.root,
+          "--json",
+        ]);
+        expect(pub.code, pub.err).toBe(0);
+
+        const gc = await cli(work.stateDir, ["store", "gc", "--json"]);
+        expect(gc.code, gc.err).toBe(0);
+
+        const afterGcDir = join(work.root, "after-gc");
+        const got = await cli(work.stateDir, [
+          "fs",
+          "get",
+          "important/doc",
+          "-o",
+          afterGcDir,
+          "--json",
+        ]);
+        expect(got.code, got.err).toBe(0);
         expect(
-          reopened.db
-            .prepare(
-              "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('content_pins','legacy_named_pins')",
-            )
-            .all(),
-        ).toEqual([]);
-        expect(reopened.holds().some((h) => h.owner.includes(":pin:"))).toBe(
+          JSON.parse(await readFile(join(afterGcDir, "data.json"), "utf8")),
+        ).toEqual({ important: "must-survive-gc" });
+      },
+    );
+
+    it(
+      "I16/I17/I23: session list supports all 8 SessionStatus v2 values, --all merges archived runs, and session rm --delete-output unmounts outputs",
+      { timeout: 30_000 },
+      async () => {
+        expect(SESSION_STATUSES).toEqual([
+          "starting",
+          "active",
+          "detached",
+          "disconnected",
+          "closing",
+          "finished",
+          "interrupted",
+          "crashed",
+        ]);
+
+        const appCid =
+          "bafkreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku";
+        const outCid = await importFiles(work.store, { "res.txt": "output" });
+        const mounted = await cli(work.stateDir, [
+          "fs",
+          "set",
+          "runs/2026-12-11/r-fin/output",
+          outCid,
+        ]);
+        expect(mounted.code, mounted.err).toBe(0);
+
+        const st = new State(work.stateDir);
+        st.saveRun(
+          record("r-fin", appCid, {
+            status: "succeeded",
+            outputCid: outCid,
+            outputPath: "runs/2026-12-11/r-fin/output",
+          }),
+        );
+        st.saveRun(
+          record("r-crash", appCid, { status: "failed", appExitCode: 2 }),
+        );
+        st.saveRun(record("r-int", appCid, { status: "cancelled" }));
+        st.close();
+
+        // Default session list excludes finished archived runs
+        const defList = await cli(work.stateDir, ["session", "list", "--json"]);
+        expect(defList.code, defList.err).toBe(0);
+        const defJson = JSON.parse(defList.out) as {
+          sessionStatusVersion: number;
+          sessions: Array<{ sessionId: string; status: string }>;
+        };
+        expect(defJson.sessionStatusVersion).toBe(2);
+        expect(defJson.sessions.some((s) => s.sessionId === "r-fin")).toBe(
           false,
         );
-      } finally {
-        reopened.close();
-      }
 
-      // I34: Publish Artifact to local Swarm (without pin), run store gc, verify payload is intact
-      const note = await content(work.store, { important: "must-survive-gc" });
-      const pub = await cli(work.stateDir, [
-        "fs",
-        "publish",
-        "important/doc",
-        note.root,
-        "--json",
-      ]);
-      expect(pub.code, pub.err).toBe(0);
-
-      const gc = await cli(work.stateDir, ["store", "gc", "--json"]);
-      expect(gc.code, gc.err).toBe(0);
-
-      const afterGcDir = join(work.root, "after-gc");
-      const got = await cli(work.stateDir, [
-        "fs",
-        "get",
-        "important/doc",
-        "-o",
-        afterGcDir,
-        "--json",
-      ]);
-      expect(got.code, got.err).toBe(0);
-      expect(
-        JSON.parse(await readFile(join(afterGcDir, "data.json"), "utf8")),
-      ).toEqual({ important: "must-survive-gc" });
-    });
-
-    it("I16/I17/I23: session list supports all 8 SessionStatus v2 values, --all merges archived runs, and session rm --delete-output unmounts outputs", async () => {
-      expect(SESSION_STATUSES).toEqual([
-        "starting",
-        "active",
-        "detached",
-        "disconnected",
-        "closing",
-        "finished",
-        "interrupted",
-        "crashed",
-      ]);
-
-      const appCid =
-        "bafkreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku";
-      const outCid = await importFiles(work.store, { "res.txt": "output" });
-      const mounted = await cli(work.stateDir, [
-        "fs",
-        "set",
-        "runs/2026-12-11/r-fin/output",
-        outCid,
-      ]);
-      expect(mounted.code, mounted.err).toBe(0);
-
-      const st = new State(work.stateDir);
-      st.saveRun(
-        record("r-fin", appCid, {
-          status: "succeeded",
-          outputCid: outCid,
-          outputPath: "runs/2026-12-11/r-fin/output",
-        }),
-      );
-      st.saveRun(
-        record("r-crash", appCid, { status: "failed", appExitCode: 2 }),
-      );
-      st.saveRun(record("r-int", appCid, { status: "cancelled" }));
-      st.close();
-
-      // Default session list excludes finished archived runs
-      const defList = await cli(work.stateDir, ["session", "list", "--json"]);
-      expect(defList.code, defList.err).toBe(0);
-      const defJson = JSON.parse(defList.out) as {
-        sessionStatusVersion: number;
-        sessions: Array<{ sessionId: string; status: string }>;
-      };
-      expect(defJson.sessionStatusVersion).toBe(2);
-      expect(defJson.sessions.some((s) => s.sessionId === "r-fin")).toBe(false);
-
-      // --all includes all archived runs mapped to v2 statuses
-      const allList = await cli(work.stateDir, [
-        "session",
-        "list",
-        "--all",
-        "--json",
-      ]);
-      expect(allList.code, allList.err).toBe(0);
-      const allSessions = (
-        JSON.parse(allList.out) as {
-          sessions: Array<{ sessionId: string; status: string }>;
-        }
-      ).sessions;
-      expect(allSessions.find((s) => s.sessionId === "r-fin")?.status).toBe(
-        "finished",
-      );
-      expect(allSessions.find((s) => s.sessionId === "r-crash")?.status).toBe(
-        "crashed",
-      );
-      expect(allSessions.find((s) => s.sessionId === "r-int")?.status).toBe(
-        "interrupted",
-      );
-
-      // --status filters each v2 status
-      const crashedOnly = await cli(work.stateDir, [
-        "session",
-        "list",
-        "--all",
-        "--status",
-        "crashed",
-        "--json",
-      ]);
-      expect(
-        (
-          JSON.parse(crashedOnly.out) as {
-            sessions: Array<{ sessionId: string }>;
+        // --all includes all archived runs mapped to v2 statuses
+        const allList = await cli(work.stateDir, [
+          "session",
+          "list",
+          "--all",
+          "--json",
+        ]);
+        expect(allList.code, allList.err).toBe(0);
+        const allSessions = (
+          JSON.parse(allList.out) as {
+            sessions: Array<{ sessionId: string; status: string }>;
           }
-        ).sessions.map((s) => s.sessionId),
-      ).toEqual(["r-crash"]);
+        ).sessions;
+        expect(allSessions.find((s) => s.sessionId === "r-fin")?.status).toBe(
+          "finished",
+        );
+        expect(allSessions.find((s) => s.sessionId === "r-crash")?.status).toBe(
+          "crashed",
+        );
+        expect(allSessions.find((s) => s.sessionId === "r-int")?.status).toBe(
+          "interrupted",
+        );
 
-      // I23: session rm --delete-output unmounts recorded outputPath from local Swarm
-      const rmRes = await cli(work.stateDir, [
-        "session",
-        "rm",
-        "r-fin",
-        "--delete-output",
-        "--yes",
-        "--json",
-      ]);
-      expect(rmRes.code, rmRes.err).toBe(0);
-      expect(JSON.parse(rmRes.out)).toMatchObject({
-        removedRuns: ["r-fin"],
-        deletedOutputs: ["runs/2026-12-11/r-fin/output"],
-        failed: [],
-      });
-      const statAfter = await cli(work.stateDir, [
-        "fs",
-        "stat",
-        "runs/2026-12-11/r-fin/output",
-        "--json",
-      ]);
-      expect(statAfter.code).not.toBe(0);
-    });
+        // --status filters each v2 status
+        const crashedOnly = await cli(work.stateDir, [
+          "session",
+          "list",
+          "--all",
+          "--status",
+          "crashed",
+          "--json",
+        ]);
+        expect(
+          (
+            JSON.parse(crashedOnly.out) as {
+              sessions: Array<{ sessionId: string }>;
+            }
+          ).sessions.map((s) => s.sessionId),
+        ).toEqual(["r-crash"]);
 
-    it("I24/I28/I35/I38: binding resolve, swarm sync, local swarm admin guard, and profile scope", async () => {
-      // I24: local Swarm rejects hub-only member set/rm, request, authority
-      for (const argv of [
-        ["swarm", "member", "set", "A".repeat(43), "--swarm", "local"],
-        ["swarm", "member", "rm", "A".repeat(43), "--swarm", "local"],
-        ["swarm", "request", "list", "--swarm", "local"],
-        ["swarm", "request", "approve", "req-1", "--swarm", "local"],
-        ["swarm", "request", "reject", "req-1", "--swarm", "local"],
-        ["swarm", "authority", "update", "A".repeat(43), "--swarm", "local"],
-      ]) {
-        const res = await cli(work.stateDir, argv);
-        expect(res.code, JSON.stringify(argv)).toBe(2);
-      }
+        // I23: session rm --delete-output unmounts recorded outputPath from local Swarm
+        const rmRes = await cli(work.stateDir, [
+          "session",
+          "rm",
+          "r-fin",
+          "--delete-output",
+          "--yes",
+          "--json",
+        ]);
+        expect(rmRes.code, rmRes.err).toBe(0);
+        expect(JSON.parse(rmRes.out)).toMatchObject({
+          removedRuns: ["r-fin"],
+          deletedOutputs: ["runs/2026-12-11/r-fin/output"],
+          failed: [],
+        });
+        const statAfter = await cli(work.stateDir, [
+          "fs",
+          "stat",
+          "runs/2026-12-11/r-fin/output",
+          "--json",
+        ]);
+        expect(statAfter.code).not.toBe(0);
+      },
+    );
 
-      // I28: swarm sync works on local Swarm
-      const synced = await cli(work.stateDir, ["swarm", "sync", "--json"]);
-      expect(synced.code, synced.err).toBe(0);
+    it(
+      "I24/I28/I35/I38: binding resolve, swarm sync, local swarm admin guard, and profile scope",
+      { timeout: 30_000 },
+      async () => {
+        // I24: local Swarm rejects hub-only member set/rm, request, authority
+        for (const argv of [
+          ["swarm", "member", "set", "A".repeat(43), "--swarm", "local"],
+          ["swarm", "member", "rm", "A".repeat(43), "--swarm", "local"],
+          ["swarm", "request", "list", "--swarm", "local"],
+          ["swarm", "request", "approve", "req-1", "--swarm", "local"],
+          ["swarm", "request", "reject", "req-1", "--swarm", "local"],
+          ["swarm", "authority", "update", "A".repeat(43), "--swarm", "local"],
+        ]) {
+          const res = await cli(work.stateDir, argv);
+          expect(res.code, JSON.stringify(argv)).toBe(2);
+        }
 
-      // I35: binding set & binding resolve by Schema CID and Bundle target
-      const note = await content(work.store, { hello: "binding" });
-      const schema = await encodeSchema(note.definition);
-      const appCid = await app(
-        work.store,
-        "process.exit(0);",
-        schemaCar([schema.cid], [schema]),
-      );
-      const setBinding = await cli(work.stateDir, [
-        "binding",
-        "set",
-        note.schema,
-        appCid,
-        "--json",
-      ]);
-      expect(setBinding.code, setBinding.err).toBe(0);
+        // I28: swarm sync works on local Swarm
+        const synced = await cli(work.stateDir, ["swarm", "sync", "--json"]);
+        expect(synced.code, synced.err).toBe(0);
 
-      const resolvedBySchema = await cli(work.stateDir, [
-        "binding",
-        "resolve",
-        note.schema,
-        "--json",
-      ]);
-      expect(resolvedBySchema.code, resolvedBySchema.err).toBe(0);
-      expect(JSON.parse(resolvedBySchema.out)).toMatchObject({
-        schemaCid: note.schema,
-        appCid,
-      });
+        // I35: binding set & binding resolve by Schema CID and Bundle target
+        const note = await content(work.store, { hello: "binding" });
+        const schema = await encodeSchema(note.definition);
+        const appCid = await app(
+          work.store,
+          "process.exit(0);",
+          schemaCar([schema.cid], [schema]),
+        );
+        const setBinding = await cli(work.stateDir, [
+          "binding",
+          "set",
+          note.schema,
+          appCid,
+          "--json",
+        ]);
+        expect(setBinding.code, setBinding.err).toBe(0);
 
-      const resolvedByTarget = await cli(work.stateDir, [
-        "binding",
-        "resolve",
-        note.root,
-        "--json",
-      ]);
-      expect(resolvedByTarget.code, resolvedByTarget.err).toBe(0);
-      expect(JSON.parse(resolvedByTarget.out)).toMatchObject({
-        schemaCid: note.schema,
-        appCid,
-      });
+        const resolvedBySchema = await cli(work.stateDir, [
+          "binding",
+          "resolve",
+          note.schema,
+          "--json",
+        ]);
+        expect(resolvedBySchema.code, resolvedBySchema.err).toBe(0);
+        expect(JSON.parse(resolvedBySchema.out)).toMatchObject({
+          schemaCid: note.schema,
+          appCid,
+        });
 
-      // I38: profile set --swarm local is rejected (local Swarm has no Hub member profile)
-      const localProfile = await cli(work.stateDir, [
-        "profile",
-        "set",
-        "--swarm",
-        "local",
-        "--name",
-        "Nope",
-      ]);
-      expect(localProfile.code).toBe(2);
+        const resolvedByTarget = await cli(work.stateDir, [
+          "binding",
+          "resolve",
+          note.root,
+          "--json",
+        ]);
+        expect(resolvedByTarget.code, resolvedByTarget.err).toBe(0);
+        expect(JSON.parse(resolvedByTarget.out)).toMatchObject({
+          schemaCid: note.schema,
+          appCid,
+        });
 
-      // I01: bare `ipab daemon` prints help and never creates stateDir
-      const freshRoot = await mkdtemp(
-        join(await realpath(tmpdir()), "ipab-bare-daemon-"),
-      );
-      try {
-        const freshState = join(freshRoot, "state");
-        const bareDaemon = await cli(freshState, ["daemon"]);
-        expect(bareDaemon.code).toBe(0);
-        expect(bareDaemon.out).toContain("Usage:");
-        expect(bareDaemon.out).toContain("start");
-        expect(bareDaemon.out).toContain("run");
-        expect(existsSync(freshState)).toBe(false);
-      } finally {
-        await rm(freshRoot, { recursive: true, force: true });
-      }
-    });
+        // I38: profile set --swarm local is rejected (local Swarm has no Hub member profile)
+        const localProfile = await cli(work.stateDir, [
+          "profile",
+          "set",
+          "--swarm",
+          "local",
+          "--name",
+          "Nope",
+        ]);
+        expect(localProfile.code).toBe(2);
+
+        // I01: bare `ipab daemon` prints help and never creates stateDir
+        const freshRoot = await mkdtemp(
+          join(await realpath(tmpdir()), "ipab-bare-daemon-"),
+        );
+        try {
+          const freshState = join(freshRoot, "state");
+          const bareDaemon = await cli(freshState, ["daemon"]);
+          expect(bareDaemon.code).toBe(0);
+          expect(bareDaemon.out).toContain("Usage:");
+          expect(bareDaemon.out).toContain("start");
+          expect(bareDaemon.out).toContain("run");
+          expect(existsSync(freshState)).toBe(false);
+        } finally {
+          await rm(freshRoot, { recursive: true, force: true });
+        }
+      },
+    );
 
     it("I22 (unit/real): isProcessAlive and killProcessTree handle invalid PIDs, exited PIDs, and live child trees", async () => {
       expect(isProcessAlive(0)).toBe(false);

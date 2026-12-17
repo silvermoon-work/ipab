@@ -801,4 +801,108 @@ describe("on-demand daemon lifecycle", { tags: ["release-e2e"] }, () => {
     close = undefined;
     expect(await readPrivate(daemonDir, "endpoint.json")).toBeUndefined();
   });
+
+  it("covers daemon shutdown rejection details, oversized shutdown body, unknown endpoint 404, EADDRINUSE fallback, and rotate/sameStateDir guards", async () => {
+    expect(sameStateDir(stateDir, `${stateDir}-other`)).toBe(false);
+    expect(
+      await rotateDaemonLogIfOversized(join(stateDir, "none.log"), 0),
+    ).toBe(false);
+    expect(
+      await rotateDaemonLogIfOversized(join(stateDir, "missing.log"), 64),
+    ).toBe(false);
+
+    let boundPort = 0;
+    let boundToken = "";
+    close = await serveDaemon(stateDir, {
+      onEndpoint: (info) => {
+        boundPort = info.port;
+        boundToken = info.token;
+      },
+      beforeShutdown: () => ({
+        accepted: false,
+        statusCode: 409,
+        payload: {
+          code: "DAEMON_SHUTDOWN_REJECTED",
+          message: "busy sessions",
+          rejectedSessions: ["s1"],
+          timedOutSessions: ["s2"],
+        },
+      }),
+    });
+
+    // Unknown /v1/* endpoint without apiHandler -> 404
+    const unknownRes = await fetch(
+      `http://127.0.0.1:${boundPort}/v1/no-such-endpoint`,
+      { headers: { authorization: `Bearer ${boundToken}` } },
+    );
+    expect(unknownRes.status).toBe(404);
+
+    // Oversized /v1/daemon/shutdown body -> 413
+    const bigRes = await fetch(
+      `http://127.0.0.1:${boundPort}/v1/daemon/shutdown`,
+      {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${boundToken}`,
+          "content-type": "application/json",
+        },
+        body: "x".repeat(80 * 1024),
+      },
+    );
+    expect(bigRes.status).toBe(413);
+
+    // EADDRINUSE error: requesting an already-bound explicit port rejects with actionable HostError
+    const secondStateDir = resolve(".test-work", `daemon-dup-${randomUUID()}`);
+    await mkdir(secondStateDir, { recursive: true });
+    try {
+      await expect(
+        serveDaemon(secondStateDir, { port: boundPort }),
+      ).rejects.toThrow(/already in use/i);
+    } finally {
+      await rm(secondStateDir, { recursive: true, force: true });
+    }
+
+    // stopDaemon handles 409 DAEMON_SHUTDOWN_REJECTED (with rejectedSessions/timedOutSessions), 500 error, and network failure
+    const origFetch = globalThis.fetch;
+    try {
+      globalThis.fetch = vi.fn(() =>
+        Promise.resolve(
+          new Response(
+            JSON.stringify({
+              code: "DAEMON_SHUTDOWN_REJECTED",
+              message: "Active sessions rejected shutdown",
+              rejectedSessions: ["s1"],
+              timedOutSessions: ["s2"],
+            }),
+            { status: 409, headers: { "content-type": "application/json" } },
+          ),
+        ),
+      );
+      await expect(stopDaemon(stateDir)).rejects.toMatchObject({
+        code: "DAEMON_SHUTDOWN_REJECTED",
+        details: { rejectedSessions: ["s1"], timedOutSessions: ["s2"] },
+      });
+
+      globalThis.fetch = vi.fn(() =>
+        Promise.resolve(
+          new Response(JSON.stringify({ message: "boom" }), {
+            status: 500,
+            headers: { "content-type": "application/json" },
+          }),
+        ),
+      );
+      await expect(stopDaemon(stateDir)).rejects.toMatchObject({
+        code: "DAEMON_STOP_FAILED",
+      });
+
+      globalThis.fetch = vi.fn(() =>
+        Promise.reject(new Error("network-error")),
+      );
+      await expect(stopDaemon(stateDir)).rejects.toMatchObject({
+        code: "DAEMON_STOP_FAILED",
+      });
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
 });

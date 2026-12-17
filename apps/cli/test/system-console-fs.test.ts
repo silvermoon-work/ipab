@@ -728,6 +728,43 @@ describe("system-console-fs", { tags: ["unit"] }, () => {
       ]);
       expect(searchBundles.hasMore).toBe(false);
       expect(searchBundles.nextOffset).toBeNull();
+
+      // Overlapping direct leaf + child prefix, unsorted names, explicit AbortSignal, and missing-block stat error
+      const ctrl = new AbortController();
+      const leafCid = Object.values(names)[0]!;
+      const overlapNames: Record<string, CID> = {
+        "z/leaf": leafCid,
+        "a/leaf": leafCid,
+        overlap: leafCid,
+        "overlap/child": leafCid,
+      };
+      const overlapList = await listLegacyConsoleFs({
+        store,
+        rootCid: "bafy-legacy-root",
+        names: overlapNames,
+        path: "",
+        limit: 10,
+        source: SOURCE,
+        signal: ctrl.signal,
+      });
+      expect(overlapList.entries.map((e) => e.name)).toEqual([
+        "a",
+        "z",
+        "overlap",
+      ]);
+      const v7MissingRoot = CID.parse(
+        "bafkreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku",
+      );
+      await expect(
+        statV7ConsoleFs({
+          store,
+          fsRootCid: v7MissingRoot,
+          path: "missing/file",
+          skipRootFiles: new Set(),
+          source: SOURCE,
+          signal: ctrl.signal,
+        }),
+      ).rejects.toMatchObject({ code: "PATH_NOT_FOUND" });
     } finally {
       state.close();
       await store.close();

@@ -258,12 +258,10 @@ export async function initHub(options: InitHubOptions): Promise<InitHubResult> {
 
   const store = new IpfsStore({ dataDir: join(options.hubDir, "blocks") });
   try {
-    const configUrl = `https://example.invalid/v1/${swarmId}/${swarmId}`;
     const fsRootStr = await createJsonBundle(
       store,
       swarmRootType,
       parseSwarmRootState({
-        configUrl,
         appPath: DEFAULT_SWARM_APP_PATH,
         bindingPath: DEFAULT_SWARM_BINDING_PATH,
         skillPath: DEFAULT_SWARM_SKILL_PATH,

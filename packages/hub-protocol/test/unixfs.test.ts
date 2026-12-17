@@ -98,8 +98,6 @@ describe("@ipab/hub-protocol/unixfs (TC-02)", { tags: ["unit"] }, () => {
     const store = await createTempStore();
     try {
       const state = parseSwarmRootState({
-        configUrl:
-          "https://example.invalid/v1/0123456789abcdef/0123456789abcdef",
         appPath: "ipab/apps",
         bindingPath: "ipab/bindings",
         templatePath: "ipab/templates",

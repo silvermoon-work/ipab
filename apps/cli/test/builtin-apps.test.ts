@@ -11,7 +11,7 @@ import {
 import { appSchema, appSchemaCid } from "../src/app-definition.js";
 import { fixture, schemaCar } from "./helpers.js";
 import { swarmRootType } from "@ipab/bundle/swarm-state/contract";
-import { encodeSchema } from "@ipab/bundle/data";
+import { encodeSchema } from "@ipab/bundle";
 
 describe("packaged built-in Apps", { tags: ["unit"] }, () => {
   it("ships no bundled apps and retains built-in schemas without runtime template or Skill pins", async () => {
@@ -99,8 +99,6 @@ describe("packaged built-in Apps", { tags: ["unit"] }, () => {
         }),
         ".bundle-type.yaml": JSON.stringify(swarmRootType),
         "entry.json": JSON.stringify({
-          configUrl:
-            "https://example.invalid/v1/0123456789abcdef/0123456789abcdef",
           appPath: "ipab/apps",
           bindingPath: "ipab/bindings",
           templatePath: "templates",

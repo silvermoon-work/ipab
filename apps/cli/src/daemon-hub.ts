@@ -2308,7 +2308,6 @@ export class DaemonHubManager {
     const paths: ResolvedSwarmRootPaths = {
       appPath: statusResult.meta?.appPath ?? DEFAULT_SWARM_APP_PATH,
       bindingPath,
-      registryPath: bindingPath,
       skillPath: statusResult.meta?.skillPath ?? DEFAULT_SWARM_SKILL_PATH,
       templatePath:
         statusResult.meta?.templatePath ?? DEFAULT_SWARM_TEMPLATE_PATH,

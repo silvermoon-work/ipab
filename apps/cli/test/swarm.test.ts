@@ -25,9 +25,9 @@ import {
 } from "../src/swarm.js";
 import { appSchema, appSchemaCid } from "../src/app-definition.js";
 import {
+  SWARM_ROOT_SCHEMA_CID,
   legacySwarmMetaType,
   swarmMetaType,
-  swarmRootSchema,
   swarmRootType,
 } from "../src/swarm-meta.js";
 import { LOCAL_SWARM_URL } from "../src/config.js";
@@ -97,23 +97,14 @@ describe("onboarding protocol and content", { tags: ["unit"] }, () => {
     };
     try {
       const rootCid = await jsonBundle(store, swarmRootType, {
-        configUrl: LOCAL_SWARM_URL,
         appPath: "ipab/apps",
         bindingPath: "ipab/bindings",
         skillPath: "ipab/skills",
         templatePath: "ipab/templates",
       });
-      const restored = await readSnapshot(store, rootCid, LOCAL_SWARM_URL);
+      const restored = await readSnapshot(store, rootCid);
       expect(restored.v).toBe(1);
       expect(restored.stateBundle?.cid).toBe(rootCid);
-      expect(restored.stateBundle?.configUrl).toBe(LOCAL_SWARM_URL);
-      await expect(
-        readSnapshot(
-          store,
-          rootCid,
-          "https://scope.example/v1/aaaaaaaaaaaaaaaa/bbbbbbbbbbbbbbbb",
-        ),
-      ).rejects.toThrow("Config URL");
 
       const cborRoot = await block({ v: 1, names: {} });
       await expect(readSnapshot(store, cborRoot.toString())).rejects.toThrow(
@@ -235,7 +226,6 @@ describe("onboarding protocol and content", { tags: ["unit"] }, () => {
         });
         expect(await artifactValue(store, artifact)).toBe(current);
         const emptyRoot = await jsonBundle(store, swarmRootType, {
-          configUrl: LOCAL_SWARM_URL,
           appPath: "ipab/apps",
           bindingPath: "ipab/bindings",
           skillPath: "ipab/skills",
@@ -288,12 +278,11 @@ describe(
           shallow: true,
           resolveCid: (cid) => work.store.block.get(cid.toString()),
         });
-        expect(bundle.schemaKey).toBe(swarmRootSchema.cid.toString());
+        expect(bundle.schemaKey).toBe(SWARM_ROOT_SCHEMA_CID);
         const entry = JSON.parse(
           await new Response(await bundle.readFile("entry.json")).text(),
         ) as Record<string, unknown>;
         expect(entry).toEqual({
-          configUrl: LOCAL_SWARM_URL,
           appPath: "ipab/apps",
           bindingPath: "ipab/bindings",
           skillPath: "ipab/skills",

@@ -55,7 +55,6 @@ describe("CAR content packaging", { tags: ["mock"] }, () => {
       message: "published payload",
     });
     const emptyRoot = await jsonBundle(store, swarmRootType, {
-      configUrl: "https://scope.example/v1/aaaaaaaaaaaaaaaa/bbbbbbbbbbbbbbbb",
       appPath: "ipab/apps",
       bindingPath: "ipab/bindings",
       skillPath: "ipab/skills",

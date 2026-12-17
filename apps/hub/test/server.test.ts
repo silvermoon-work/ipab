@@ -14,9 +14,9 @@ import {
   DEFAULT_SWARM_BINDING_PATH,
   DEFAULT_SWARM_SKILL_PATH,
   DEFAULT_SWARM_TEMPLATE_PATH,
+  SWARM_ROOT_SCHEMA_CID,
   artifactType,
   parseSwarmRootState,
-  swarmRootSchema,
 } from "@ipab/bundle/swarm-state";
 import { IpfsStore } from "@ipab/ipfs-store";
 import {
@@ -939,7 +939,7 @@ describe(
         const rootBundle = await openBundle(snapshot.fsRootCid, {
           resolveCid: async (cid) => scoped.block.get(cid.toString()),
         });
-        expect(rootBundle.schemaKey).toBe(swarmRootSchema.cid.toString());
+        expect(rootBundle.schemaKey).toBe(SWARM_ROOT_SCHEMA_CID);
         expect(rootBundle.validation.status).toBe("validated");
 
         const entryText = await new Response(
@@ -947,7 +947,6 @@ describe(
         ).text();
         const rootState = parseSwarmRootState(JSON.parse(entryText));
         expect(rootState).toEqual({
-          configUrl: `https://example.invalid/v1/${init.swarmId}/${init.swarmId}`,
           appPath: DEFAULT_SWARM_APP_PATH,
           bindingPath: DEFAULT_SWARM_BINDING_PATH,
           skillPath: DEFAULT_SWARM_SKILL_PATH,

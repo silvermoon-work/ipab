@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
-import { encodeSchema, type BundleType } from "@ipab/bundle/data";
+import { encodeSchema, type BundleType } from "@ipab/bundle";
 import { IpfsStore } from "@ipab/ipfs-store";
 import { LOCAL_SWARM_URL } from "../src/config.js";
 import { createDaemonBrowserHostHandler } from "../src/daemon-browser-host.js";

@@ -247,7 +247,6 @@ async function createV7RootSnapshot(
   includeSkillPath = true,
 ): Promise<{ rootCid: string; snapshot: Snapshot }> {
   const rootValue: Record<string, unknown> = {
-    configUrl: REMOTE_SWARM_URL,
     appPath: meta.appPath,
     bindingPath: meta.bindingPath,
     skillPath: meta.skillPath ?? "ipab/skills",

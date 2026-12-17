@@ -176,7 +176,6 @@ export interface Snapshot {
   stateBundle?: {
     meta: SwarmMeta;
     cid: string;
-    configUrl?: string;
     unixfsRoot?: {
       entryFile: string;
       typeFile: string;
@@ -353,17 +352,13 @@ async function ensureLocalSwarm(
   await putBlocksConcurrent(context.store, seedBlocks);
 
   const emptyRoot = CID.parse(
-    await writeSwarmRootBundle(
-      context.store,
-      {
-        appPath: DEFAULT_SWARM_APP_PATH,
-        bindingPath: DEFAULT_SWARM_BINDING_PATH,
-        registryPath: DEFAULT_SWARM_BINDING_PATH,
-        templatePath: DEFAULT_SWARM_TEMPLATE_PATH,
-        skillPath: DEFAULT_SWARM_SKILL_PATH,
-      },
-      LOCAL_SWARM_URL,
-    ),
+    await writeSwarmRootBundle(context.store, {
+      appPath: DEFAULT_SWARM_APP_PATH,
+      bindingPath: DEFAULT_SWARM_BINDING_PATH,
+      registryPath: DEFAULT_SWARM_BINDING_PATH,
+      templatePath: DEFAULT_SWARM_TEMPLATE_PATH,
+      skillPath: DEFAULT_SWARM_SKILL_PATH,
+    }),
   );
   const currentRoot = (
     await applyUnixfsMutations(
@@ -431,11 +426,7 @@ async function readLocalSwarmHeader(
   context: SwarmContext,
 ): Promise<SwarmHeader> {
   const record = await ensureLocalSwarm(context);
-  const content = await readHeaderSnapshot(
-    context.store,
-    record.headCid,
-    LOCAL_SWARM_URL,
-  );
+  const content = await readHeaderSnapshot(context.store, record.headCid);
   const head: Variable & { root: string; etag: string } = {
     value: { root: record.headCid },
     cid: record.valueCid,
@@ -1350,12 +1341,10 @@ export async function jsonBundle(
 async function writeSwarmRootBundle(
   store: IpfsStore,
   configuration: SwarmMeta,
-  configUrl: string,
 ): Promise<string> {
   const meta = parseSwarmMeta(configuration);
   if (!meta.skillPath) throw new HostError("Swarm root requires skillPath.");
   const value = parseSwarmRootState({
-    configUrl,
     appPath: meta.appPath,
     bindingPath: meta.bindingPath,
     skillPath: meta.skillPath,
@@ -1395,7 +1384,6 @@ async function readSwarmRoot(store: IpfsStore, cid: CID): Promise<Snapshot> {
     stateBundle: {
       meta,
       cid: rootKey,
-      configUrl: value.configUrl,
       unixfsRoot: {
         entryFile: bundle.manifest.entry,
         typeFile: bundle.manifest.type,
@@ -1406,39 +1394,21 @@ async function readSwarmRoot(store: IpfsStore, cid: CID): Promise<Snapshot> {
 export async function readSnapshot(
   store: IpfsStore,
   root: string,
-  configUrl?: string,
 ): Promise<Snapshot> {
   const parsed = CID.parse(root);
   if (parsed.code !== dagPb.code)
     throw new HostError(
       "Unsupported Swarm state format; expected a UnixFS Swarm root.",
     );
-  const snapshot = await readSwarmRoot(store, parsed);
-  checkStateOrigin(snapshot, configUrl);
-  return snapshot;
+  return readSwarmRoot(store, parsed);
 }
-function checkStateOrigin(snapshot: Snapshot, configUrl?: string): void {
-  if (
-    configUrl !== undefined &&
-    snapshot.stateBundle?.configUrl !== undefined &&
-    snapshot.stateBundle.configUrl !== configUrl
-  )
-    throw new HostError(
-      "State Bundle Config URL does not match the selected Swarm.",
-    );
-}
-async function readHeaderSnapshot(
-  store: IpfsStore,
-  root: string,
-  configUrl: string,
-) {
+async function readHeaderSnapshot(store: IpfsStore, root: string) {
   const parsed = CID.parse(root);
   if (parsed.code !== dagPb.code)
     throw new HostError(
       "Unsupported Swarm state format; expected a UnixFS Swarm root.",
     );
   const snapshot = await readSwarmRoot(store, parsed);
-  checkStateOrigin(snapshot, configUrl);
   return {
     snapshot,
     stateCid: parsed.toV1().toString(),

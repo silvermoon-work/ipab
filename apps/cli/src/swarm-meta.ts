@@ -3,15 +3,16 @@ import { HostError, object } from "./errors.js";
 import { relativePath } from "./space.js";
 import {
   DEFAULT_SWARM_APP_PATH,
-  swarmRootSchema,
+  SWARM_ROOT_SCHEMA_CID,
 } from "@ipab/bundle/swarm-state";
 export {
   DEFAULT_SWARM_APP_PATH,
   DEFAULT_SWARM_BINDING_PATH,
   DEFAULT_SWARM_SKILL_PATH,
   DEFAULT_SWARM_TEMPLATE_PATH,
+  SWARM_ROOT_SCHEMA_CID,
+  getSwarmRootSchema,
   swarmRootType,
-  swarmRootSchema,
   parseSwarmRootState,
   resolveSwarmRootPaths,
   type SwarmRootState,
@@ -54,7 +55,7 @@ export interface SwarmMeta {
   skillPath?: string;
 }
 export function isSwarmRootSchema(cid: string): boolean {
-  return cid === swarmRootSchema.cid.toString();
+  return cid === SWARM_ROOT_SCHEMA_CID;
 }
 const allowedMetaKeys = new Set([
   "appPath",

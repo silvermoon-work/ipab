@@ -2223,7 +2223,6 @@ describe(
       expect(onlineStatus.meta).toEqual({
         appPath: "ipab/apps",
         bindingPath: "ipab/bindings",
-        registryPath: "ipab/bindings",
         skillPath: "ipab/skills",
         templatePath: "ipab/templates",
       });
@@ -2323,7 +2322,6 @@ describe(
       expect(offlineStatus.meta).toEqual({
         appPath: "ipab/apps",
         bindingPath: "ipab/bindings",
-        registryPath: "ipab/bindings",
         skillPath: "ipab/skills",
         templatePath: "ipab/templates",
       });

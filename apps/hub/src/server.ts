@@ -6,6 +6,7 @@ import {
 } from "node:crypto";
 import {
   mkdir,
+  open,
   readdir,
   readFile,
   rename,
@@ -27,7 +28,10 @@ import * as dagPb from "@ipld/dag-pb";
 import { CID } from "multiformats/cid";
 import { bundleLimits } from "@ipab/bundle";
 import { generateKeyPair } from "@ipab/hub-protocol/crypto";
-import { protectAccountOnly } from "@ipab/hub-protocol/node/protected-files";
+import {
+  protectAccountOnly,
+  requireAccountOnly,
+} from "@ipab/hub-protocol/node/protected-files";
 import {
   DEFAULT_SWARM_APP_PATH,
   DEFAULT_SWARM_BINDING_PATH,
@@ -171,6 +175,26 @@ async function atomicWriteJson(path: string, value: unknown): Promise<void> {
   await rename(tmp, path);
 }
 
+async function atomicWriteProtectedJson(
+  path: string,
+  value: unknown,
+): Promise<void> {
+  const tmp = `${path}.${randomUUID()}.tmp`;
+  const handle = await open(tmp, "wx", 0o600);
+  try {
+    await handle.writeFile(`${JSON.stringify(value, null, 2)}\n`, "utf8");
+    await handle.sync();
+  } finally {
+    await handle.close();
+  }
+  try {
+    await rename(tmp, path);
+  } catch (cause) {
+    await unlink(tmp).catch(() => {});
+    throw cause;
+  }
+}
+
 function constantTimeEqual(a: string, b: string): boolean {
   const digestA = createHash("sha256").update(a, "utf8").digest();
   const digestB = createHash("sha256").update(b, "utf8").digest();
@@ -251,10 +275,11 @@ export async function initHub(options: InitHubOptions): Promise<InitHubResult> {
   }
   const hubIdentity = options.hubIdentity ?? (await generateEd25519Identity());
 
-  await mkdir(options.hubDir, { recursive: true });
+  await mkdir(options.hubDir, { recursive: true, mode: 0o700 });
+  await protectAccountOnly(options.hubDir);
   const identityPath = join(options.hubDir, "hub-identity.json");
-  await atomicWriteJson(identityPath, hubIdentity);
-  await protectAccountOnly(identityPath).catch(() => {});
+  await atomicWriteProtectedJson(identityPath, hubIdentity);
+  await requireAccountOnly(identityPath);
 
   const store = new IpfsStore({ dataDir: join(options.hubDir, "blocks") });
   try {
@@ -452,10 +477,9 @@ export class HubEngine {
       "utf8",
     );
     const state = JSON.parse(stateText) as PersistedHubState;
-    const identityText = await readFile(
-      join(options.hubDir, "hub-identity.json"),
-      "utf8",
-    );
+    const identityPath = join(options.hubDir, "hub-identity.json");
+    await requireAccountOnly(identityPath);
+    const identityText = await readFile(identityPath, "utf8");
     const hubIdentity = JSON.parse(identityText) as Identity;
     const store = new IpfsStore({ dataDir: join(options.hubDir, "blocks") });
     const engine = new HubEngine(

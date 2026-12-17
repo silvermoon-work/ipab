@@ -1,7 +1,19 @@
-import { mkdtemp, readFile, rm, unlink, writeFile } from "node:fs/promises";
+import { execFile } from "node:child_process";
+import {
+  chmod,
+  mkdir,
+  mkdtemp,
+  readdir,
+  readFile,
+  rm,
+  stat,
+  unlink,
+  writeFile,
+} from "node:fs/promises";
 import { request as httpRequest } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { promisify } from "node:util";
 import * as dagPb from "@ipld/dag-pb";
 import { CID } from "multiformats/cid";
 import * as rawCodec from "multiformats/codecs/raw";
@@ -9,6 +21,7 @@ import { sha256 } from "multiformats/hashes/sha2";
 import { afterEach, describe, expect, it } from "vitest";
 import { openBundle, type BundleType } from "@ipab/bundle";
 import { generateKeyPair } from "@ipab/hub-protocol/crypto";
+import { requireAccountOnly } from "@ipab/hub-protocol/node/protected-files";
 import {
   DEFAULT_SWARM_APP_PATH,
   DEFAULT_SWARM_BINDING_PATH,
@@ -34,7 +47,9 @@ import {
 } from "@ipab/hub-protocol";
 import { createJsonBundle } from "@ipab/hub-protocol/unixfs";
 import { loadOrCreateOwnerIdentity } from "../src/identity.js";
-import { initHub, startHubServer } from "../src/server.js";
+import { HubEngine, initHub, startHubServer } from "../src/server.js";
+
+const execFileAsync = promisify(execFile);
 
 const tempDirs: string[] = [];
 
@@ -1905,6 +1920,59 @@ describe(
         await localA.close();
         await localB.close();
       }
+    });
+
+    it("writes hub-identity.json without TOCTOU, enforces fail-closed permissions in HubEngine.open, and cleans up failed writes (ARCH-042)", async () => {
+      const dir = await makeTempDir();
+      const hubDir = join(dir, "hub-arch042");
+      const owner = await createIdentity();
+
+      await initHub({ hubDir, name: "ARCH-042 Hub", ownerIdentity: owner });
+      const identityPath = join(hubDir, "hub-identity.json");
+
+      // Both hubDir and hub-identity.json must satisfy account-only protection immediately after initHub
+      await expect(requireAccountOnly(hubDir)).resolves.toBeUndefined();
+      await expect(requireAccountOnly(identityPath)).resolves.toBeUndefined();
+      if (process.platform !== "win32") {
+        expect((await stat(identityPath)).mode & 0o077).toBe(0);
+        expect((await stat(hubDir)).mode & 0o077).toBe(0);
+      }
+
+      // Opening with intact permissions succeeds
+      const engine = await HubEngine.open({ hubDir });
+      await engine.close();
+
+      // Degrade permissions on hub-identity.json -> HubEngine.open MUST reject fail-closed
+      if (process.platform === "win32") {
+        await execFileAsync(
+          "icacls.exe",
+          [identityPath, "/grant", "*S-1-1-0:(R)"],
+          { windowsHide: true },
+        );
+      } else {
+        await chmod(identityPath, 0o644);
+      }
+      await expect(HubEngine.open({ hubDir })).rejects.toThrow(
+        /accessible only by the current OS account/i,
+      );
+
+      // Failed rename during initHub propagates error and leaves zero plaintext .tmp files behind
+      const badHubDir = join(dir, "hub-arch042-fail");
+      await mkdir(join(badHubDir, "hub-identity.json"), { recursive: true });
+      await expect(
+        initHub({ hubDir: badHubDir, name: "Fail Hub", ownerIdentity: owner }),
+      ).rejects.toThrow();
+      const leftovers = (await readdir(badHubDir)).filter((name) =>
+        name.endsWith(".tmp"),
+      );
+      expect(leftovers).toEqual([]);
+
+      // loadOrCreateOwnerIdentity creates an account-only owner key without swallowing protection errors
+      const ownerKeyPath = join(dir, "nested-owner", "key.json");
+      await loadOrCreateOwnerIdentity({
+        IPAB_HUB_OWNER_KEY_FILE: ownerKeyPath,
+      });
+      await expect(requireAccountOnly(ownerKeyPath)).resolves.toBeUndefined();
     });
   },
 );

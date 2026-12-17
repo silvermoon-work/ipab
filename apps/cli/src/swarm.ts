@@ -28,7 +28,13 @@ import {
 import { Ownership } from "./history.js";
 import { publicationSource } from "./publish-source.js";
 import { uniqueId, valueCid, type Variable } from "./local-head.js";
-import { HostError, object, message, syntax } from "./errors.js";
+import {
+  HostError,
+  object,
+  message,
+  pathConflictError,
+  syntax,
+} from "./errors.js";
 import {
   accountIdentity,
   protectedPath,
@@ -2235,11 +2241,15 @@ export async function setSwarmSkill(
         expectedSkillPath !== undefined &&
         meta.skillPath !== expectedSkillPath
       )
-        throw new HostError(
+        throw pathConflictError(
           "Swarm skillPath changed concurrently; retry ipab skills set.",
-          3,
-          "EDIT_CONFLICT",
-          "publication",
+          {
+            path: meta.skillPath,
+            expectedCid: null,
+            actualCid: null,
+            oursCid: skillCid,
+            headCid: planCtx.head.cid,
+          },
         );
       expectedSkillPath = meta.skillPath;
       const plannedTargets: Array<{
@@ -2266,13 +2276,27 @@ export async function setSwarmSkill(
       const conflicts = resolvedTargets.filter(
         (target) => target.existing !== null && target.existing !== skillCid,
       );
-      if (conflicts.length > 0 && !input.replace)
-        throw new HostError(
+      if (conflicts.length > 0 && !input.replace) {
+        const first = conflicts[0]!;
+        throw pathConflictError(
           `Skill target(s) already point to a different CID (${conflicts.map((target) => target.name).join(", ")}); use --replace to overwrite.`,
-          3,
-          "EDIT_CONFLICT",
-          "publication",
+          {
+            path: first.name,
+            expectedCid: null,
+            actualCid: first.existing,
+            oursCid: skillCid,
+            headCid: planCtx.head.cid,
+            conflicts: conflicts.map((target) => ({
+              path: target.name,
+              expectedCid: null,
+              actualCid: target.existing,
+              baseCid: null,
+              oursCid: skillCid,
+              theirsCid: target.existing,
+            })),
+          },
         );
+      }
       const pending = resolvedTargets.filter(
         (target) => target.existing !== skillCid,
       );
@@ -2358,11 +2382,15 @@ export async function removeSwarmSkill(
         expectedSkillPath !== undefined &&
         meta.skillPath !== expectedSkillPath
       )
-        throw new HostError(
+        throw pathConflictError(
           "Swarm skillPath changed concurrently; retry ipab skills remove.",
-          3,
-          "EDIT_CONFLICT",
-          "publication",
+          {
+            path: meta.skillPath,
+            expectedCid: null,
+            actualCid: null,
+            oursCid: null,
+            headCid: planCtx.head.cid,
+          },
         );
       expectedSkillPath = meta.skillPath;
       const plannedTargets: Array<{
@@ -2808,11 +2836,15 @@ export async function removeSwarmTemplate(
       const meta = await swarmMeta(context, { snapshot: planCtx.snapshot });
       const name = formalName(`${meta.templatePath}/${selector}`);
       if (basis !== undefined && basis !== name)
-        throw new HostError(
+        throw pathConflictError(
           "Template Meta path changed during removal; inspect and retry.",
-          3,
-          "EDIT_CONFLICT",
-          "publication",
+          {
+            path: name,
+            expectedCid: expected,
+            actualCid: null,
+            oursCid: null,
+            headCid: planCtx.head.cid,
+          },
         );
       basis = name;
       const old = (await planCtx.resolve(name))?.toString();
@@ -2821,11 +2853,15 @@ export async function removeSwarmTemplate(
           `Template Name "${name}" is missing; nothing was removed.`,
         );
       if (old !== expected)
-        throw new HostError(
+        throw pathConflictError(
           `Edit conflict for ${name}; --expect must match the exact old Name target CID.`,
-          3,
-          "EDIT_CONFLICT",
-          "publication",
+          {
+            path: name,
+            expectedCid: expected,
+            actualCid: old,
+            oursCid: null,
+            headCid: planCtx.head.cid,
+          },
         );
       return {
         kind: "commit",
@@ -3127,11 +3163,15 @@ export async function setSwarmApp(
       const existingCid = (await planCtx.resolve(path))?.toString() ?? null;
       if (expectedCid !== undefined) {
         if (existingCid !== expectedCid) {
-          throw new HostError(
+          throw pathConflictError(
             `App "${name}" has changed (expected ${expectedCid ?? "absent"}, found ${existingCid ?? "absent"}).`,
-            3,
-            "EDIT_CONFLICT",
-            "publication",
+            {
+              path,
+              expectedCid,
+              actualCid: existingCid,
+              oursCid: targetCid,
+              headCid: planCtx.head.cid,
+            },
           );
         }
         if (existingCid === targetCid) {
@@ -3160,11 +3200,15 @@ export async function setSwarmApp(
           };
         }
         if (existingCid !== null && !params.replace) {
-          throw new HostError(
+          throw pathConflictError(
             `App "${name}" already exists with a different CID; pass --replace to overwrite.`,
-            3,
-            "EDIT_CONFLICT",
-            "publication",
+            {
+              path,
+              expectedCid: null,
+              actualCid: existingCid,
+              oursCid: targetCid,
+              headCid: planCtx.head.cid,
+            },
           );
         }
       }
@@ -3225,11 +3269,15 @@ export async function removeSwarmApp(
         );
       }
       if (expectedCid !== undefined && existingCid !== expectedCid) {
-        throw new HostError(
+        throw pathConflictError(
           `App "${name}" has changed (expected ${expectedCid}, found ${existingCid}).`,
-          3,
-          "EDIT_CONFLICT",
-          "publication",
+          {
+            path,
+            expectedCid,
+            actualCid: existingCid,
+            oursCid: null,
+            headCid: planCtx.head.cid,
+          },
         );
       }
       const bindingEntries = await listSubtreeNames(
@@ -3480,11 +3528,15 @@ export async function unpublish(
       if (!old)
         throw new HostError(`Name "${name}" is missing; nothing was removed.`);
       if (old !== expected)
-        throw new HostError(
+        throw pathConflictError(
           `Edit conflict for ${name}; --expect must match the exact old Name target CID.`,
-          3,
-          "EDIT_CONFLICT",
-          "publication",
+          {
+            path: name,
+            expectedCid: expected,
+            actualCid: old,
+            oursCid: null,
+            headCid: planCtx.head.cid,
+          },
         );
       return {
         kind: "commit",
@@ -3738,22 +3790,30 @@ async function publishContent(
       if (nameForSnapshot) {
         name = await nameForSnapshot(planCtx.snapshot);
         if (resolvedName !== undefined && resolvedName !== name)
-          throw new HostError(
+          throw pathConflictError(
             "Template Meta path changed during publication; inspect and retry. Content remains pinned.",
-            3,
-            "EDIT_CONFLICT",
-            "publication",
+            {
+              path: name,
+              expectedCid: expected ?? null,
+              actualCid: null,
+              oursCid: content,
+              headCid: planCtx.head.cid,
+            },
           );
         resolvedName = name;
       }
       assertWritableSwarmFsPath(planCtx.snapshot, normalizeSwarmFsPath(name));
       const existing = (await planCtx.resolve(name))?.toString();
       if (existing !== expected)
-        throw new HostError(
+        throw pathConflictError(
           `Edit conflict for ${name}; content ${content} remains pinned. Occupied Names require --expect EXACT_OLD_CID (the old Artifact CID when applicable); inspect the current Name before retrying.`,
-          3,
-          "EDIT_CONFLICT",
-          "publication",
+          {
+            path: name,
+            expectedCid: expected ?? null,
+            actualCid: existing ?? null,
+            oursCid: content,
+            headCid: planCtx.head.cid,
+          },
         );
       if (expected && !previousPrepared) {
         let expectedDeps: Set<string>;

@@ -725,14 +725,41 @@ describe("ipab fs CLI contract", { tags: ["unit"] }, () => {
         ).code,
       ).toBe(2);
 
-      // Exit 3: EDIT_CONFLICT (set without expect/replace, set wrong expect, rm wrong expect, rm missing with expect)
-      expect(
-        (
-          await cli(work.stateDir, ["fs", "set", "p/x", cidB], {
-            env: work.env,
-          })
-        ).code,
-      ).toBe(3);
+      // Exit 3: PATH_CONFLICT (set without expect/replace, set wrong expect, rm wrong expect, rm missing with expect)
+      const jsonConflict = await cli(
+        work.stateDir,
+        ["fs", "set", "p/x", cidB, "--json"],
+        { env: work.env },
+      );
+      expect(jsonConflict.code).toBe(3);
+      expect(JSON.parse(jsonConflict.out)).toMatchObject({
+        code: "PATH_CONFLICT",
+        exitCode: 3,
+        path: "p/x",
+        expectedCid: null,
+        actualCid: cidA,
+        oursCid: cidB,
+      });
+      const jsonNotFound = await cli(
+        work.stateDir,
+        ["fs", "rm", "p/nope", "--json"],
+        { env: work.env },
+      );
+      expect(jsonNotFound.code).toBe(1);
+      expect(JSON.parse(jsonNotFound.out)).toMatchObject({
+        code: "PATH_NOT_FOUND",
+        exitCode: 1,
+      });
+      const jsonSyntax = await cli(
+        work.stateDir,
+        ["fs", "set", "p/x", "not-a-cid", "--json"],
+        { env: work.env },
+      );
+      expect(jsonSyntax.code).toBe(2);
+      expect(JSON.parse(jsonSyntax.out)).toMatchObject({
+        code: "INVALID_ARGUMENT",
+        exitCode: 2,
+      });
       expect(
         (
           await cli(

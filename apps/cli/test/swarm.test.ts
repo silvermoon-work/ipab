@@ -383,7 +383,7 @@ describe(
 
         await expect(
           setSwarmApp(ctx, LOCAL_SWARM_URL, { name: "editor", cid: appB }),
-        ).rejects.toMatchObject({ code: "EDIT_CONFLICT", exitCode: 3 });
+        ).rejects.toMatchObject({ code: "PATH_CONFLICT", exitCode: 3 });
 
         const replaced = await setSwarmApp(ctx, LOCAL_SWARM_URL, {
           name: "editor",
@@ -401,7 +401,7 @@ describe(
             cid: appA,
             expect: appA,
           }),
-        ).rejects.toMatchObject({ code: "EDIT_CONFLICT", exitCode: 3 });
+        ).rejects.toMatchObject({ code: "PATH_CONFLICT", exitCode: 3 });
 
         const casUpdated = await setSwarmApp(ctx, LOCAL_SWARM_URL, {
           name: "editor",
@@ -447,7 +447,7 @@ describe(
             name: "editor",
             expect: appB,
           }),
-        ).rejects.toMatchObject({ code: "EDIT_CONFLICT", exitCode: 3 });
+        ).rejects.toMatchObject({ code: "PATH_CONFLICT", exitCode: 3 });
 
         const rmBound = await removeSwarmApp(ctx, LOCAL_SWARM_URL, {
           name: "editor",

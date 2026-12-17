@@ -2276,7 +2276,7 @@ describe(
           cid: appB,
           sourceStore: store,
         }),
-      ).rejects.toMatchObject({ code: "EDIT_CONFLICT", exitCode: 3 });
+      ).rejects.toMatchObject({ code: "PATH_CONFLICT", exitCode: 3 });
 
       await expect(
         service.hubManager.setApp("team", {

@@ -678,13 +678,13 @@ describe("commands mapped onto Swarm UnixFS layer", { tags: ["unit"] }, () => {
           }),
         ).rejects.toThrow("--snapshot was removed");
 
-        // 4. Occupied Name without --expect or wrong --expect -> exitCode 3 EDIT_CONFLICT
+        // 4. Occupied Name without --expect or wrong --expect -> exitCode 3 PATH_CONFLICT
         await expect(
           publish(env.context, newContent, {
             swarm: REMOTE_SWARM_URL,
             name: "docs/note",
           }),
-        ).rejects.toMatchObject({ code: "EDIT_CONFLICT", exitCode: 3 });
+        ).rejects.toMatchObject({ code: "PATH_CONFLICT", exitCode: 3 });
 
         // 5. Update with exact --expect succeeds
         const publishedArtifact = await publish(env.context, newContent, {
@@ -883,7 +883,7 @@ describe("commands mapped onto Swarm UnixFS layer", { tags: ["unit"] }, () => {
         message: 'Name "demo/missing" is missing; nothing was removed.',
       });
 
-      // 3. Mismatched --expect -> exitCode 3 EDIT_CONFLICT
+      // 3. Mismatched --expect -> exitCode 3 PATH_CONFLICT
       await expect(
         unpublish(env.context, {
           swarm: REMOTE_SWARM_URL,
@@ -892,7 +892,7 @@ describe("commands mapped onto Swarm UnixFS layer", { tags: ["unit"] }, () => {
         }),
       ).rejects.toMatchObject({
         exitCode: 3,
-        code: "EDIT_CONFLICT",
+        code: "PATH_CONFLICT",
         phase: "publication",
       });
 
@@ -1284,7 +1284,7 @@ describe("commands mapped onto Swarm UnixFS layer", { tags: ["unit"] }, () => {
         ),
       ).rejects.toMatchObject({
         exitCode: 3,
-        code: "EDIT_CONFLICT",
+        code: "PATH_CONFLICT",
         phase: "publication",
         message:
           "Template Meta path changed during publication; inspect and retry. Content remains pinned.",
@@ -1312,7 +1312,7 @@ describe("commands mapped onto Swarm UnixFS layer", { tags: ["unit"] }, () => {
         ),
       ).rejects.toMatchObject({
         exitCode: 3,
-        code: "EDIT_CONFLICT",
+        code: "PATH_CONFLICT",
         phase: "publication",
         message:
           "Template Meta path changed during removal; inspect and retry.",
@@ -1357,7 +1357,7 @@ describe("commands mapped onto Swarm UnixFS layer", { tags: ["unit"] }, () => {
         removeSwarmTemplate(env.context, REMOTE_SWARM_URL, "starter", wrongCid),
       ).rejects.toMatchObject({
         exitCode: 3,
-        code: "EDIT_CONFLICT",
+        code: "PATH_CONFLICT",
         phase: "publication",
       });
 

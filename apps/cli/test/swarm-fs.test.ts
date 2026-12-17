@@ -1293,12 +1293,21 @@ describe("Swarm UnixFS operation layer (swarm-fs)", { tags: ["unit"] }, () => {
         }),
       ).rejects.toMatchObject({ code: "INVALID_ARGUMENT", exitCode: 2 });
 
-      // Expect on non-existent path -> EDIT_CONFLICT
+      // Expect on non-existent path -> PATH_CONFLICT
       await expect(
         setSwarmFsPath(env.context, LOCAL_SWARM_URL, "docs/p", cidA, {
           expect: cidA,
         }),
-      ).rejects.toMatchObject({ code: "EDIT_CONFLICT", exitCode: 3 });
+      ).rejects.toMatchObject({
+        code: "PATH_CONFLICT",
+        exitCode: 3,
+        details: {
+          path: "docs/p",
+          expectedCid: cidA,
+          actualCid: null,
+          oursCid: cidA,
+        },
+      });
 
       // 2. Create new path
       const created = await setSwarmFsPath(
@@ -1331,17 +1340,35 @@ describe("Swarm UnixFS operation layer (swarm-fs)", { tags: ["unit"] }, () => {
         ).changed,
       ).toBe(false);
 
-      // 4. Overwrite without expect/replace -> EDIT_CONFLICT (3)
+      // 4. Overwrite without expect/replace -> PATH_CONFLICT (3)
       await expect(
         setSwarmFsPath(env.context, LOCAL_SWARM_URL, "docs/p", cidB),
-      ).rejects.toMatchObject({ code: "EDIT_CONFLICT", exitCode: 3 });
+      ).rejects.toMatchObject({
+        code: "PATH_CONFLICT",
+        exitCode: 3,
+        details: {
+          path: "docs/p",
+          expectedCid: null,
+          actualCid: cidA,
+          oursCid: cidB,
+        },
+      });
 
-      // 6. Wrong expect -> EDIT_CONFLICT (3)
+      // 6. Wrong expect -> PATH_CONFLICT (3)
       await expect(
         setSwarmFsPath(env.context, LOCAL_SWARM_URL, "docs/p", cidB, {
           expect: cidWrong,
         }),
-      ).rejects.toMatchObject({ code: "EDIT_CONFLICT", exitCode: 3 });
+      ).rejects.toMatchObject({
+        code: "PATH_CONFLICT",
+        exitCode: 3,
+        details: {
+          path: "docs/p",
+          expectedCid: cidWrong,
+          actualCid: cidA,
+          oursCid: cidB,
+        },
+      });
 
       // 5. Matching expect -> succeeds
       const updated = await setSwarmFsPath(
@@ -1385,19 +1412,35 @@ describe("Swarm UnixFS operation layer (swarm-fs)", { tags: ["unit"] }, () => {
         removeSwarmFsPath(env.context, LOCAL_SWARM_URL, "missing/x"),
       ).rejects.toMatchObject({ code: "PATH_NOT_FOUND", exitCode: 1 });
 
-      // 3. Missing path with expect -> EDIT_CONFLICT (3)
+      // 3. Missing path with expect -> PATH_CONFLICT (3)
       await expect(
         removeSwarmFsPath(env.context, LOCAL_SWARM_URL, "missing/x", {
           expect: cidA,
         }),
-      ).rejects.toMatchObject({ code: "EDIT_CONFLICT", exitCode: 3 });
+      ).rejects.toMatchObject({
+        code: "PATH_CONFLICT",
+        exitCode: 3,
+        details: {
+          path: "missing/x",
+          expectedCid: cidA,
+          actualCid: null,
+        },
+      });
 
-      // 4. Existing path with mismatched expect -> EDIT_CONFLICT (3)
+      // 4. Existing path with mismatched expect -> PATH_CONFLICT (3)
       await expect(
         removeSwarmFsPath(env.context, LOCAL_SWARM_URL, "a/b/c", {
           expect: cidB,
         }),
-      ).rejects.toMatchObject({ code: "EDIT_CONFLICT", exitCode: 3 });
+      ).rejects.toMatchObject({
+        code: "PATH_CONFLICT",
+        exitCode: 3,
+        details: {
+          path: "a/b/c",
+          expectedCid: cidB,
+          actualCid: cidA,
+        },
+      });
 
       // 1a. Remove without expect -> prunes a/b and a, keeps /
       const removed = await removeSwarmFsPath(

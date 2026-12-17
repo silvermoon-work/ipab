@@ -198,7 +198,7 @@ describe(
             "guarded-copy",
             first.templateCid,
           ),
-        ).rejects.toMatchObject({ code: "EDIT_CONFLICT" });
+        ).rejects.toMatchObject({ code: "PATH_CONFLICT", exitCode: 3 });
         expect(
           (await swarmTemplates(wf.context, LOCAL_SWARM_URL, "guarded-copy"))[0]
             ?.targetCid,
@@ -257,7 +257,7 @@ describe(
             ...input,
             skillCid: second,
           }),
-        ).rejects.toMatchObject({ code: "EDIT_CONFLICT" });
+        ).rejects.toMatchObject({ code: "PATH_CONFLICT", exitCode: 3 });
         expect((await swarmHeader(wf.context, LOCAL_SWARM_URL)).head.root).toBe(
           created.rootCid,
         );

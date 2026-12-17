@@ -836,7 +836,7 @@ describe("daemon HTTP loopback API and client", { tags: ["unit"] }, () => {
             source,
             expect: absentCid,
           }),
-        ).rejects.toMatchObject({ code: "EDIT_CONFLICT", exitCode: 3 });
+        ).rejects.toMatchObject({ code: "PATH_CONFLICT", exitCode: 3 });
       expect(
         (
           await client.swarms.fsStat({
@@ -1035,7 +1035,7 @@ describe("daemon HTTP loopback API and client", { tags: ["unit"] }, () => {
             source,
             expect: direct.cid,
           }),
-        ).rejects.toMatchObject({ code: "EDIT_CONFLICT", exitCode: 3 });
+        ).rejects.toMatchObject({ code: "PATH_CONFLICT", exitCode: 3 });
         expect(
           (
             await client.swarms.fsStat({

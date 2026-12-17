@@ -866,7 +866,7 @@ describe(
       });
       expect(set1.updated).toBe(true);
 
-      // Expect mismatch -> EDIT_CONFLICT
+      // Expect mismatch -> PATH_CONFLICT
       await expect(
         manager.setApp("work", {
           name: "my-app",
@@ -874,7 +874,7 @@ describe(
           expect: app2Cid,
           sourceStore: localStore,
         }),
-      ).rejects.toMatchObject({ code: "EDIT_CONFLICT" });
+      ).rejects.toMatchObject({ code: "PATH_CONFLICT", exitCode: 3 });
 
       // Expect matches and same CID -> updated: false
       const setSameExp = await manager.setApp("work", {
@@ -892,14 +892,14 @@ describe(
       });
       expect(setSameNoExp.updated).toBe(false);
 
-      // No expect, different CID, no replace -> EDIT_CONFLICT
+      // No expect, different CID, no replace -> PATH_CONFLICT
       await expect(
         manager.setApp("work", {
           name: "my-app",
           cid: app2Cid,
           sourceStore: localStore,
         }),
-      ).rejects.toMatchObject({ code: "EDIT_CONFLICT" });
+      ).rejects.toMatchObject({ code: "PATH_CONFLICT", exitCode: 3 });
 
       // Replace with app2Cid (which is currently bound to s1Cid)
       const setReplaced = await manager.setApp("work", {
@@ -922,13 +922,13 @@ describe(
         app2Cid,
       );
 
-      // removeApp: missing -> NOT_FOUND, expect mismatch -> EDIT_CONFLICT, referenced by binding -> warning!
+      // removeApp: missing -> NOT_FOUND, expect mismatch -> PATH_CONFLICT, referenced by binding -> warning!
       await expect(
         manager.removeApp("work", { name: "no-such-app" }),
       ).rejects.toMatchObject({ code: "NOT_FOUND" });
       await expect(
         manager.removeApp("work", { name: "my-app", expect: app1Cid }),
-      ).rejects.toMatchObject({ code: "EDIT_CONFLICT" });
+      ).rejects.toMatchObject({ code: "PATH_CONFLICT", exitCode: 3 });
 
       const removedWithWarn = await manager.removeApp("work", {
         name: "my-app",
@@ -1370,7 +1370,7 @@ describe(
         "zeta-app",
       ]);
 
-      // expect: null when app exists -> EDIT_CONFLICT (covers expectedCid ?? "absent")
+      // expect: null when app exists -> PATH_CONFLICT (covers expectedCid ?? "absent")
       await expect(
         manager.setApp("work", {
           name: "zeta-app",
@@ -1378,8 +1378,8 @@ describe(
           expect: null,
           sourceStore: localStore,
         }),
-      ).rejects.toMatchObject({ code: "EDIT_CONFLICT" });
-      // expect: app1Cid when app does not exist -> EDIT_CONFLICT (covers existingCid ?? "absent")
+      ).rejects.toMatchObject({ code: "PATH_CONFLICT", exitCode: 3 });
+      // expect: app1Cid when app does not exist -> PATH_CONFLICT (covers existingCid ?? "absent")
       await expect(
         manager.setApp("work", {
           name: "absent-app",
@@ -1387,7 +1387,7 @@ describe(
           expect: app1Cid,
           sourceStore: localStore,
         }),
-      ).rejects.toMatchObject({ code: "EDIT_CONFLICT" });
+      ).rejects.toMatchObject({ code: "PATH_CONFLICT", exitCode: 3 });
 
       // Bind 2 schemas to app1Cid and 1 schema to app2Cid, then removeApp("zeta-app") with signal
       const sA = (

@@ -26,7 +26,7 @@ import {
   type HubHealthObservation,
 } from "./diagnostics-journal.js";
 import { exportFsTarget, type FsExportResult } from "./fs-export.js";
-import { HostError, syntax } from "./host-error.js";
+import { HostError, pathConflictError, syntax } from "./host-error.js";
 import {
   HubClient,
   type HubFsCatResult,
@@ -767,7 +767,7 @@ export class DaemonHubManager {
       if (preExisting && preExisting.owner !== owner) {
         throw new HostError(
           `Hub Swarm alias "${alias}" is already bound to a different Owner (${preExisting.owner}). Remove it first with "ipab swarm rm ${alias}" or choose a different --alias.`,
-          1,
+          3,
           "ALIAS_CONFLICT",
           "hub",
         );
@@ -793,7 +793,7 @@ export class DaemonHubManager {
         if (current && current.owner !== owner) {
           throw new HostError(
             `Hub Swarm alias "${alias}" is already bound to a different Owner (${current.owner}). Remove it first with "ipab swarm rm ${alias}" or choose a different --alias.`,
-            1,
+            3,
             "ALIAS_CONFLICT",
             "hub",
           );
@@ -849,7 +849,7 @@ export class DaemonHubManager {
       if (preExisting && preExisting.owner !== owner) {
         throw new HostError(
           `Hub Swarm alias "${alias}" is already bound to a different Owner (${preExisting.owner}). Remove it first with "ipab swarm rm ${alias}" or choose a different --alias.`,
-          1,
+          3,
           "ALIAS_CONFLICT",
           "hub",
         );
@@ -903,7 +903,7 @@ export class DaemonHubManager {
         if (current && current.owner !== owner) {
           throw new HostError(
             `Hub Swarm alias "${alias}" is already bound to a different Owner (${current.owner}). Remove it first with "ipab swarm rm ${alias}" or choose a different --alias.`,
-            1,
+            3,
             "ALIAS_CONFLICT",
             "hub",
           );
@@ -2669,11 +2669,14 @@ export class DaemonHubManager {
 
     if (expectedCid !== undefined) {
       if (existingCid !== expectedCid) {
-        throw new HostError(
+        throw pathConflictError(
           `App "${name}" has changed (expected ${expectedCid ?? "absent"}, found ${existingCid ?? "absent"}).`,
-          3,
-          "EDIT_CONFLICT",
-          "publication",
+          {
+            path: appEntryPath,
+            expectedCid,
+            actualCid: existingCid,
+            oursCid: canonicalApp,
+          },
         );
       }
       if (existingCid === canonicalApp) {
@@ -2698,11 +2701,14 @@ export class DaemonHubManager {
         };
       }
       if (existingCid !== null && !params.replace) {
-        throw new HostError(
+        throw pathConflictError(
           `App "${name}" already exists with a different CID; pass --replace to overwrite.`,
-          3,
-          "EDIT_CONFLICT",
-          "publication",
+          {
+            path: appEntryPath,
+            expectedCid: null,
+            actualCid: existingCid,
+            oursCid: canonicalApp,
+          },
         );
       }
     }
@@ -2765,11 +2771,14 @@ export class DaemonHubManager {
       throw cause;
     }
     if (expectedCid !== undefined && existingCid !== expectedCid) {
-      throw new HostError(
+      throw pathConflictError(
         `App "${name}" has changed (expected ${expectedCid}, found ${existingCid}).`,
-        3,
-        "EDIT_CONFLICT",
-        "publication",
+        {
+          path: appEntryPath,
+          expectedCid,
+          actualCid: existingCid,
+          oursCid: null,
+        },
       );
     }
 

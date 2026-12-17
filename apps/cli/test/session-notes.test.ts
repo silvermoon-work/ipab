@@ -1852,7 +1852,7 @@ describe(
         "--expect-version",
         "1",
       ]);
-      expect(conflict.code).toBe(1);
+      expect(conflict.code).toBe(3);
       expect(conflict.err).toContain("NOTE_VERSION_CONFLICT");
       expect(conflict.err).toContain("版本一致更新");
       expect(conflict.err).toContain("2");
@@ -1876,7 +1876,7 @@ describe(
         "--expect-version",
         "2",
       ]);
-      expect(clearedConflict.code).toBe(1);
+      expect(clearedConflict.code).toBe(3);
       expect(clearedConflict.err).toContain(
         "current version is 3 (current note: (none))",
       );

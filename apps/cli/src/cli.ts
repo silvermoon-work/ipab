@@ -1058,7 +1058,10 @@ async function performCli(
 ): Promise<number> {
   let cliHandle: CliClientHandle | undefined;
   let daemonStore: IpfsStore | undefined;
-  let jsonOutput = false;
+  const doubleDashIndex = argv.indexOf("--");
+  let jsonOutput = (
+    doubleDashIndex === -1 ? argv : argv.slice(0, doubleDashIndex)
+  ).includes("--json");
   try {
     const parsed = parse(argv);
     jsonOutput = Boolean(parsed.flags.json);
@@ -3904,7 +3907,7 @@ async function performCli(
                   : "unknown";
             throw new HostError(
               `NOTE_VERSION_CONFLICT: expected version ${String(expectedNoteVersion)}, current version is ${curVer} (current note: ${curNote}).`,
-              1,
+              3,
               "NOTE_VERSION_CONFLICT",
               "session",
               cause.details,
@@ -4343,7 +4346,7 @@ async function performCli(
     return 0;
   } catch (error) {
     if (error instanceof HostError) {
-      if (jsonOutput && error.code === "PATH_CONFLICT") {
+      if (jsonOutput) {
         const details = error.details ?? {};
         const conflicts = Array.isArray(details.conflicts)
           ? (details.conflicts as Array<Record<string, unknown>>)
@@ -4354,57 +4357,52 @@ async function performCli(
           code: error.code,
           exitCode: error.exitCode,
           phase: error.phase,
-          ...(typeof details.path === "string"
-            ? { path: details.path }
-            : typeof single?.path === "string"
-              ? { path: single.path }
-              : {}),
-          ...(details.baseCid !== undefined
-            ? { baseCid: details.baseCid }
-            : single?.baseCid !== undefined
-              ? { baseCid: single.baseCid }
-              : single?.expectedCid !== undefined
-                ? { baseCid: single.expectedCid }
-                : {}),
-          ...(details.oursCid !== undefined
-            ? { oursCid: details.oursCid }
-            : single?.oursCid !== undefined
-              ? { oursCid: single.oursCid }
-              : {}),
-          ...(details.theirsCid !== undefined
-            ? { theirsCid: details.theirsCid }
-            : single?.theirsCid !== undefined
-              ? { theirsCid: single.theirsCid }
-              : single?.actualCid !== undefined
-                ? { theirsCid: single.actualCid }
-                : {}),
-          ...(details.expectedCid !== undefined
-            ? { expectedCid: details.expectedCid }
-            : single?.expectedCid !== undefined
-              ? { expectedCid: single.expectedCid }
-              : {}),
-          ...(details.actualCid !== undefined
-            ? { actualCid: details.actualCid }
-            : single?.actualCid !== undefined
-              ? { actualCid: single.actualCid }
-              : {}),
-          ...(details.seq !== undefined ? { seq: details.seq } : {}),
-          ...(details.headCid !== undefined
-            ? { headCid: details.headCid }
+          ...(error.code === "PATH_CONFLICT"
+            ? {
+                ...(typeof details.path === "string"
+                  ? { path: details.path }
+                  : typeof single?.path === "string"
+                    ? { path: single.path }
+                    : {}),
+                ...(details.baseCid !== undefined
+                  ? { baseCid: details.baseCid }
+                  : single?.baseCid !== undefined
+                    ? { baseCid: single.baseCid }
+                    : single?.expectedCid !== undefined
+                      ? { baseCid: single.expectedCid }
+                      : {}),
+                ...(details.oursCid !== undefined
+                  ? { oursCid: details.oursCid }
+                  : single?.oursCid !== undefined
+                    ? { oursCid: single.oursCid }
+                    : {}),
+                ...(details.theirsCid !== undefined
+                  ? { theirsCid: details.theirsCid }
+                  : single?.theirsCid !== undefined
+                    ? { theirsCid: single.theirsCid }
+                    : single?.actualCid !== undefined
+                      ? { theirsCid: single.actualCid }
+                      : {}),
+                ...(details.expectedCid !== undefined
+                  ? { expectedCid: details.expectedCid }
+                  : single?.expectedCid !== undefined
+                    ? { expectedCid: single.expectedCid }
+                    : {}),
+                ...(details.actualCid !== undefined
+                  ? { actualCid: details.actualCid }
+                  : single?.actualCid !== undefined
+                    ? { actualCid: single.actualCid }
+                    : {}),
+                ...(details.seq !== undefined ? { seq: details.seq } : {}),
+                ...(details.headCid !== undefined
+                  ? { headCid: details.headCid }
+                  : {}),
+                ...(conflicts.length > 0 ? { conflicts } : {}),
+              }
             : {}),
-          ...(conflicts.length > 0 ? { conflicts } : {}),
           ...(error.details !== undefined ? { details: error.details } : {}),
         };
         io.out(JSON.stringify(payload));
-      } else if (jsonOutput && error.code === "CONSOLE_NOT_CONFIGURED") {
-        io.out(
-          JSON.stringify({
-            error: error.message,
-            code: error.code,
-            exitCode: error.exitCode,
-            phase: error.phase,
-          }),
-        );
       }
       io.err(
         error.code === "CONSOLE_NOT_CONFIGURED"
@@ -4414,7 +4412,18 @@ async function performCli(
       return error.exitCode;
     }
     const { message } = await import("./errors.js");
-    io.err(`Error: ${message(error)}`);
+    const errMessage = message(error);
+    if (jsonOutput) {
+      io.out(
+        JSON.stringify({
+          error: errMessage,
+          code: "INTERNAL_ERROR",
+          exitCode: 1,
+          phase: "cli",
+        }),
+      );
+    }
+    io.err(`Error: ${errMessage}`);
     return 1;
   } finally {
     try {

@@ -1,4 +1,10 @@
-export { HostError, object, syntax } from "./host-error.js";
+export {
+  HostError,
+  object,
+  pathConflictError,
+  syntax,
+  type PathConflictDetailEntry,
+} from "./host-error.js";
 
 function isContentBundleError(
   error: unknown,

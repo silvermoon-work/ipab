@@ -166,7 +166,11 @@ function toHostError(payload: unknown, fallbackStatus: number): HostError {
           : undefined;
       return new HostError(
         record.message,
-        typeof record.exitCode === "number" ? record.exitCode : 1,
+        typeof record.exitCode === "number"
+          ? record.exitCode
+          : fallbackStatus === 409
+            ? 3
+            : 1,
         typeof record.code === "string" ? record.code : "DAEMON_ERROR",
         typeof record.phase === "string" ? record.phase : "daemon",
         details,

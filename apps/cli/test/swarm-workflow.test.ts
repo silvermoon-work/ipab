@@ -68,7 +68,7 @@ describe(
       // Conflict when overwriting without --expect
       await expect(
         publish(wf.context, v2, { swarm: LOCAL_SWARM_URL, name: "docs/note" }),
-      ).rejects.toMatchObject({ code: "EDIT_CONFLICT", exitCode: 3 });
+      ).rejects.toMatchObject({ code: "PATH_CONFLICT", exitCode: 3 });
 
       // Update with exact --expect advances subscription pin
       const artifact2 = await publish(wf.context, v2, {

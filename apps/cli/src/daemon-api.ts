@@ -932,6 +932,7 @@ function errorToPayload(cause: unknown): {
               ? 403
               : cause.code === "CAS_CONFLICT" ||
                   cause.code === "CONFLICT" ||
+                  cause.code === "EDIT_CONFLICT" ||
                   cause.code === "PATH_CONFLICT" ||
                   cause.code === "ALIAS_CONFLICT" ||
                   cause.code === "INVALID_AUTHORITY_EPOCH" ||

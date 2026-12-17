@@ -78,7 +78,11 @@ import {
 } from "./daemon-static-content.js";
 import { isBuiltinReference, parseBuiltinUri } from "./builtin-uri.js";
 import { HostError } from "./host-error.js";
-import { killProcessTree } from "./process-kill.js";
+import {
+  killProcessTreeAsync,
+  waitForProcessExit,
+  type KillProcessTreeResult,
+} from "./process-kill.js";
 import type {
   ContextServer,
   KernelChannelEndpoint,
@@ -671,6 +675,7 @@ export interface ManagedDaemonApp {
     readonly reason?: string;
   }): Promise<void>;
   kill?(reason?: string): Promise<void>;
+  didCancelRun?(): boolean;
 }
 
 export interface ResolvedAppAssetsBundle {
@@ -800,7 +805,10 @@ export interface SessionRegistryOptions {
     options: { readonly signal?: AbortSignal; readonly timeoutMs?: number },
   ) => Promise<DownstreamMcpClient>;
   readonly isProcessAlive?: (pid: number) => boolean;
-  readonly killProcessTree?: typeof killProcessTree;
+  readonly killProcessTree?: (
+    pid: number,
+    child?: Pick<ChildProcess, "kill">,
+  ) => KillProcessTreeResult | Promise<KillProcessTreeResult>;
   readonly onDiagnostic?: (text: string) => void;
   readonly getDaemonPort?: () => number | null;
   readonly openBrowserUrl?: (url: string) => void;
@@ -1729,6 +1737,8 @@ export function startInProcessManagedApp(
   let ipcClosed = false;
   let fatalError: Error | undefined;
   let cancellation = 0;
+  let killReason: string | undefined;
+  let runCancelStarted = false;
   let finalizeStarted = false;
   let childExited = false;
 
@@ -1988,9 +1998,12 @@ export function startInProcessManagedApp(
         : null;
       try {
         if (cancellation) {
+          runCancelStarted = true;
           const cancelled = await runHost.cancelRun(prepared.runId, {
             exitCode: cancellation,
-            reason: fatalError ? formatError(fatalError) : "Session cancelled.",
+            reason:
+              killReason ??
+              (fatalError ? formatError(fatalError) : "Session cancelled."),
           });
           exitCode = cancelled.exitCode;
           outputCid = null;
@@ -2039,6 +2052,7 @@ export function startInProcessManagedApp(
         env: { ...process.env, IPAB_SESSION_EMBED_ALLOWLIST: undefined },
         serialization: "advanced",
         shell: false,
+        detached: process.platform !== "win32",
         windowsHide: true,
       },
     );
@@ -2316,17 +2330,13 @@ export function startInProcessManagedApp(
     },
     async kill(reasonText?: string) {
       cancellation = 137;
+      killReason = reasonText ?? "Killed by user.";
       pendingShutdown?.settle(null);
-      const err = new HostError(
-        reasonText ?? "Killed by user.",
-        137,
-        "CANCELLED",
-        "execution",
-      );
+      const err = new HostError(killReason, 137, "CANCELLED", "execution");
       for (const req of ipcRequests.values()) req.abort(err);
       if (!childExited) {
         if (child.pid !== undefined) {
-          killProcessTree(child.pid, child);
+          await killProcessTreeAsync(child.pid, child);
         } else {
           try {
             child.kill("SIGKILL");
@@ -2342,6 +2352,9 @@ export function startInProcessManagedApp(
           t.unref();
         }),
       ]);
+    },
+    didCancelRun() {
+      return runCancelStarted;
     },
   };
 }
@@ -2379,7 +2392,10 @@ export class SessionRegistry implements EmbedRegistryHost {
     options: { readonly signal?: AbortSignal; readonly timeoutMs?: number },
   ) => Promise<DownstreamMcpClient>;
   private readonly isProcessAlive: (pid: number) => boolean;
-  private readonly killProcessTreeFn: typeof killProcessTree;
+  private readonly killProcessTreeFn: (
+    pid: number,
+    child?: Pick<ChildProcess, "kill">,
+  ) => KillProcessTreeResult | Promise<KillProcessTreeResult>;
   private readonly onDiagnostic: (text: string) => void;
   private readonly getDaemonPortFn: (() => number | null) | undefined;
   private readonly openBrowserUrlFn: ((url: string) => void) | undefined;
@@ -2440,7 +2456,7 @@ export class SessionRegistry implements EmbedRegistryHost {
       options.createDownstreamClientFromChannel ??
       defaultCreateDownstreamClientFromChannel;
     this.isProcessAlive = options.isProcessAlive ?? defaultIsProcessAlive;
-    this.killProcessTreeFn = options.killProcessTree ?? killProcessTree;
+    this.killProcessTreeFn = options.killProcessTree ?? killProcessTreeAsync;
     this.onDiagnostic = options.onDiagnostic ?? (() => {});
     this.getDaemonPortFn = options.getDaemonPort;
     this.openBrowserUrlFn = options.openBrowserUrl;
@@ -7468,13 +7484,13 @@ export class SessionRegistry implements EmbedRegistryHost {
         await app.kill("Killed by user.");
         killed = true;
       } else if (session.pid !== null) {
-        killed = this.killProcessTreeFn(session.pid).killed;
+        killed = (await this.killProcessTreeFn(session.pid)).killed;
       }
     } else if (session.pid !== null) {
-      killed = this.killProcessTreeFn(session.pid).killed;
+      killed = (await this.killProcessTreeFn(session.pid)).killed;
     }
 
-    if (session.runId && this.runHost) {
+    if (session.runId && this.runHost && !app?.didCancelRun?.()) {
       await this.runHost
         .cancelRun(session.runId, {
           exitCode: 137,
@@ -7483,8 +7499,14 @@ export class SessionRegistry implements EmbedRegistryHost {
         .catch(() => {});
     }
 
-    // Honest liveness check: never fabricate SIGKILL / processExited if PID is still alive.
-    const stillAlive = session.pid !== null && this.isProcessAlive(session.pid);
+    // Honest liveness check with short exit-confirmation poll so Windows kernel
+    // process teardown lag does not falsely report status="uncertain".
+    const exitedCleanly =
+      session.pid === null ||
+      (await waitForProcessExit(session.pid, 300, 25, (pid) =>
+        this.isProcessAlive(pid),
+      ));
+    const stillAlive = !exitedCleanly;
     if (stillAlive) {
       session.error =
         "Force kill signal sent, but target process PID still appears alive.";
@@ -7711,11 +7733,15 @@ export class SessionRegistry implements EmbedRegistryHost {
           session.pid !== process.pid &&
           this.isProcessAlive(session.pid)
         ) {
-          try {
-            this.killProcessTreeFn(session.pid);
-          } catch {
-            // Best-effort orphan cleanup on forced shutdown.
-          }
+          const pidToKill = session.pid;
+          cleanupTasks.push(
+            Promise.resolve()
+              .then(() => this.killProcessTreeFn(pidToKill))
+              .then(() => undefined)
+              .catch(() => {
+                // Best-effort orphan cleanup on forced shutdown.
+              }),
+          );
         }
       }
     }

@@ -18,7 +18,13 @@ import { HostError } from "../src/host-error.js";
 import { HubError } from "@ipab/hub-protocol";
 import { LOCAL_SWARM_URL } from "../src/config.js";
 import { accountIdentity } from "../src/identity.js";
-import { isProcessAlive, killProcessTree } from "../src/process-kill.js";
+import {
+  isProcessAlive,
+  killProcessTree,
+  killProcessTreeAsync,
+  waitForProcessExit,
+  windowsTaskkillPath,
+} from "../src/process-kill.js";
 import { parseBuiltinUri } from "../src/builtin-uri.js";
 import { readSecretStream } from "../src/config-secret.js";
 import {
@@ -125,6 +131,81 @@ describe(
             throw err;
           });
         expect(() => killProcessTree(12345)).toThrow("EINVAL");
+      } finally {
+        killSpy.mockRestore();
+        if (origPlatform) {
+          Object.defineProperty(process, "platform", origPlatform);
+        }
+      }
+    });
+
+    it("covers killProcessTreeAsync, waitForProcessExit, and absolute windowsTaskkillPath", async () => {
+      expect(
+        windowsTaskkillPath({ SystemRoot: "D:\\Win" }).toLowerCase(),
+      ).toContain("system32");
+      expect(windowsTaskkillPath({}).toLowerCase()).toContain("taskkill.exe");
+
+      // waitForProcessExit transitions from alive to dead within poll budget
+      let checks = 0;
+      const exited = await waitForProcessExit(12345, 200, 10, () => {
+        checks += 1;
+        return checks < 3;
+      });
+      expect(exited).toBe(true);
+      expect(checks).toBe(3);
+
+      // already exited PID
+      expect(await killProcessTreeAsync(99999999)).toEqual({
+        killed: false,
+        method: "already_exited",
+      });
+
+      // Real child process tree killed asynchronously without blocking event loop
+      const { spawn } = await import("node:child_process");
+      const child = spawn(
+        process.execPath,
+        ["-e", "setInterval(() => {}, 10000)"],
+        {
+          stdio: "ignore",
+          windowsHide: true,
+          detached: process.platform !== "win32",
+        },
+      );
+      expect(child.pid).toBeGreaterThan(0);
+      const res = await killProcessTreeAsync(child.pid!, child);
+      expect(res.killed).toBe(true);
+      expect(isProcessAlive(child.pid!)).toBe(false);
+
+      // POSIX async pgroup + ESRCH fallback
+      const origPlatform = Object.getOwnPropertyDescriptor(process, "platform");
+      const killSpy = vi.spyOn(process, "kill");
+      try {
+        Object.defineProperty(process, "platform", {
+          value: "linux",
+          configurable: true,
+        });
+        let aliveCalls = 0;
+        killSpy.mockImplementation((pid, sig) => {
+          if (sig === 0) {
+            aliveCalls += 1;
+            if (aliveCalls === 1) return true;
+            const err = new Error("ESRCH") as NodeJS.ErrnoException;
+            err.code = "ESRCH";
+            throw err;
+          }
+          if (pid === -12345) {
+            const err = new Error("ESRCH") as NodeJS.ErrnoException;
+            err.code = "ESRCH";
+            throw err;
+          }
+          return true;
+        });
+        expect(
+          await killProcessTreeAsync(12345, undefined, { pollTimeoutMs: 50 }),
+        ).toEqual({
+          killed: true,
+          method: "pid",
+        });
       } finally {
         killSpy.mockRestore();
         if (origPlatform) {

@@ -36,6 +36,7 @@ import { DaemonClient, type PreparedRun } from "./daemon-client.js";
 import { HostError } from "./host-error.js";
 import { parseNameReference } from "./name-reference.js";
 import type { ExecutionLogs as ExecutionLogsType } from "./logs.js";
+import { isProcessAlive, killProcessTreeAsync } from "./process-kill.js";
 import type { RegisteredSwarm } from "./state.js";
 
 export interface CliClientHandle {
@@ -536,7 +537,13 @@ export async function runPreparedApp(
     if (child && child.exitCode === null && child.signalCode === null) {
       child.kill(code === 130 ? "SIGINT" : "SIGTERM");
       timer ??= setTimeout(() => {
-        child?.kill("SIGKILL");
+        if (child && child.exitCode === null && child.signalCode === null) {
+          if (child.pid !== undefined && isProcessAlive(child.pid)) {
+            void killProcessTreeAsync(child.pid, child).catch(() => {});
+          } else {
+            child.kill("SIGKILL");
+          }
+        }
       }, 2000);
       timer.unref();
     }
@@ -1144,6 +1151,7 @@ export async function runPreparedApp(
         env: { ...process.env, IPAB_SESSION_EMBED_ALLOWLIST: undefined },
         serialization: "advanced",
         shell: false,
+        detached: process.platform !== "win32",
       },
     );
     spawned = true;
@@ -1504,7 +1512,11 @@ export function startManagedPreparedApp(
             child.exitCode === null &&
             child.signalCode === null
           ) {
-            child.kill("SIGKILL");
+            if (child.pid !== undefined && isProcessAlive(child.pid)) {
+              void killProcessTreeAsync(child.pid, child).catch(() => {});
+            } else {
+              child.kill("SIGKILL");
+            }
           }
         }, graceMs);
         graceTimer.unref();
@@ -1679,6 +1691,7 @@ export function startManagedPreparedApp(
         stdio: ["ignore", "pipe", "pipe", "ipc"],
         serialization: "advanced",
         shell: false,
+        detached: process.platform !== "win32",
         windowsHide: true,
       },
     );

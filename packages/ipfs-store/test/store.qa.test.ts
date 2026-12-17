@@ -1,6 +1,7 @@
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 import * as dagCbor from "@ipld/dag-cbor";
 import { CID } from "multiformats/cid";
@@ -345,5 +346,52 @@ describe("ipfs-store QA edge cases", { tags: ["unit"] }, () => {
     } finally {
       await store.close();
     }
+  });
+
+  it("keeps src/ module import graph strictly acyclic with index.ts as a pure barrel (ARCH-026)", async () => {
+    const srcDir = resolve(dirname(fileURLToPath(import.meta.url)), "../src");
+    const files = (await readdir(srcDir)).filter((name) =>
+      name.endsWith(".ts"),
+    );
+    const graph = new Map<string, string[]>();
+    const specifierRe =
+      /(?:from\s+["'](\.\/[^"']+)["']|import\(\s*["'](\.\/[^"']+)["']\s*\))/g;
+
+    for (const file of files) {
+      const content = await readFile(join(srcDir, file), "utf8");
+      const deps: string[] = [];
+      for (const match of content.matchAll(specifierRe)) {
+        const spec = match[1] ?? match[2];
+        if (!spec) continue;
+        deps.push(spec.replace(/^\.\//, "").replace(/\.js$/, ".ts"));
+      }
+      graph.set(file, deps);
+      if (file === "index.ts") {
+        // Pure barrel: no local value imports or function/class declarations.
+        expect(content).not.toMatch(/^\s*import\s+/m);
+        expect(content).not.toMatch(
+          /^\s*(?:export\s+)?(?:async\s+)?(?:function|class)\s+/m,
+        );
+      }
+    }
+
+    const visiting = new Set<string>();
+    const visited = new Set<string>();
+    const dfs = (node: string, stack: string[]): void => {
+      if (visiting.has(node)) {
+        throw new Error(
+          `Circular import detected: ${[...stack, node].join(" -> ")}`,
+        );
+      }
+      if (visited.has(node)) return;
+      visiting.add(node);
+      for (const dep of graph.get(node) ?? []) {
+        dfs(dep, [...stack, node]);
+      }
+      visiting.delete(node);
+      visited.add(node);
+    };
+
+    for (const file of files) dfs(file, []);
   });
 });

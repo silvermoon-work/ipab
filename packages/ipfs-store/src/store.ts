@@ -8,13 +8,11 @@ import type {
 import type { ExportContentOptions, UnixFSEntry } from "ipfs-unixfs-exporter";
 import {
   createIpfsGatewayClient,
-  contentStore,
-  openContent,
-  prepareContent,
   withGatewayHints,
   type GatewayClient,
   type IpfsClient,
-} from "./index.js";
+} from "./gateway.js";
+import { contentStore, openContent, prepareContent } from "./content.js";
 import {
   ContentBlocks,
   contentLinks,

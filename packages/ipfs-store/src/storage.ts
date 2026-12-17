@@ -10,7 +10,7 @@ import {
 } from "node:fs/promises";
 import { join } from "node:path";
 import { CID } from "multiformats/cid";
-import type { GatewayClient, IpfsClient } from "./index.js";
+import type { GatewayClient, IpfsClient } from "./gateway.js";
 import { acquireBlock, verifyBlock } from "./dag.js";
 import { abortError, ContentError } from "./errors.js";
 import { markVerifiedClient } from "./verified.js";

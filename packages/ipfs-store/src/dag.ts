@@ -6,7 +6,7 @@ import {
 } from "@silvermoon-work/ipfs-payload/dag-cbor";
 import { CID } from "multiformats/cid";
 import { sha256 } from "multiformats/hashes/sha2";
-import type { IpfsClient } from "./index.js";
+import type { IpfsClient } from "./gateway.js";
 import { abortError, ContentError } from "./errors.js";
 import { isVerifiedClient, markVerifiedClient } from "./verified.js";
 

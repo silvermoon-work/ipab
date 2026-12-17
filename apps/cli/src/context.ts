@@ -684,12 +684,13 @@ export function createContext(port: Port): {
         port.send(
           { version: 1, kind: "rpc.request", id, operation, args },
           (error) => {
-          if (error) {
-            pending.delete(id);
-            maybeUnrefPort();
-            reject(error);
-          }
-        });
+            if (error) {
+              pending.delete(id);
+              maybeUnrefPort();
+              reject(error);
+            }
+          },
+        );
       });
     } finally {
       signal?.removeEventListener("abort", cancellation);

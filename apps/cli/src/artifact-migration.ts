@@ -212,7 +212,7 @@ export async function migrateLegacyLocalSwarmArtifacts(
       continue;
     }
     if (parsedTarget.code !== dagPb.code) continue;
-    let isLegacy = false;
+    let isLegacy: boolean;
     try {
       const shallow = await openBundle(parsedTarget, {
         shallow: true,
@@ -256,7 +256,11 @@ export async function migrateLegacyLocalSwarmArtifacts(
     mutations,
   );
   const nextHeadCid = newRootCid.toV1().toString();
-  await head.write(nextHeadCid, current.cid, `migrate-artifacts:${nextHeadCid}`);
+  await head.write(
+    nextHeadCid,
+    current.cid,
+    `migrate-artifacts:${nextHeadCid}`,
+  );
   return {
     dryRun: false,
     previousHeadCid,

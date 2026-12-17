@@ -334,9 +334,14 @@ export function normalizeBundleManifest(value: unknown): BundleManifest {
     !record(value) ||
     Object.keys(value).some(
       (key) =>
-        !["version", "title", "description", "entry", "type", "preview"].includes(
-          key,
-        ),
+        ![
+          "version",
+          "title",
+          "description",
+          "entry",
+          "type",
+          "preview",
+        ].includes(key),
     ) ||
     typeof value.title !== "string" ||
     !value.title.trim() ||

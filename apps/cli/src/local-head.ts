@@ -4,7 +4,7 @@ import { sha256 } from "multiformats/hashes/sha2";
 import { randomBytes, toBase64Url } from "@ipab/hub-protocol/crypto";
 
 export interface Variable {
-  value: { root: string } | unknown;
+  value: unknown;
   cid: string;
 }
 

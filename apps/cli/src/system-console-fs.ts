@@ -583,6 +583,29 @@ async function searchMatchToConsoleFsEntry(
   };
 }
 
+const SEARCH_PREVIEW_CONCURRENCY = 6;
+
+async function mapBounded<T, R>(
+  items: readonly T[],
+  concurrency: number,
+  fn: (item: T, index: number) => Promise<R>,
+): Promise<R[]> {
+  if (items.length === 0) return [];
+  const results = new Array<R>(items.length);
+  let nextIndex = 0;
+  const workerCount = Math.min(concurrency, items.length);
+  await Promise.all(
+    Array.from({ length: workerCount }, async () => {
+      for (;;) {
+        const current = nextIndex++;
+        if (current >= items.length) return;
+        results[current] = await fn(items[current]!, current);
+      }
+    }),
+  );
+  return results;
+}
+
 export async function searchV7ConsoleFs(params: {
   readonly state: State;
   readonly store: IpfsStore;
@@ -595,6 +618,10 @@ export async function searchV7ConsoleFs(params: {
   readonly offset: number;
   readonly signal?: AbortSignal;
   readonly previewContext?: ConsoleFsPreviewContext;
+  readonly prefetchBlocks?: (
+    cids: readonly (string | CID)[],
+    options?: { signal?: AbortSignal },
+  ) => Promise<unknown>;
 }): Promise<ConsoleFsSearchPayload> {
   const {
     state,
@@ -608,6 +635,7 @@ export async function searchV7ConsoleFs(params: {
     offset,
     signal,
     previewContext,
+    prefetchBlocks,
   } = params;
   try {
     await indexV7UnixfsSwarm(
@@ -618,6 +646,7 @@ export async function searchV7ConsoleFs(params: {
       {
         skipRootFiles,
         ...(signal ? { signal } : {}),
+        ...(prefetchBlocks ? { prefetchBlocks } : {}),
       },
     );
   } catch (error) {
@@ -638,12 +667,23 @@ export async function searchV7ConsoleFs(params: {
     throw consoleError("CONSOLE_UNAVAILABLE", "Search index is unavailable.");
   }
 
-  const matches: ConsoleFsEntry[] = [];
-  for (const match of result.matches) {
-    matches.push(
-      await searchMatchToConsoleFsEntry(store, match, signal, previewContext),
-    );
+  if (prefetchBlocks) {
+    const bundleCids = result.matches
+      .filter((m) => m.kind === "bundle" && m.cid)
+      .map((m) => m.cid);
+    if (bundleCids.length > 0) {
+      await prefetchBlocks(bundleCids, signal ? { signal } : undefined).catch(
+        () => {},
+      );
+    }
   }
+
+  const matches = await mapBounded(
+    result.matches,
+    SEARCH_PREVIEW_CONCURRENCY,
+    (match) =>
+      searchMatchToConsoleFsEntry(store, match, signal, previewContext),
+  );
 
   return {
     indexedAt: result.indexedAt,

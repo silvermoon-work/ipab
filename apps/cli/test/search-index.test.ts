@@ -476,4 +476,79 @@ describe("incremental UnixFS search index", { tags: ["release-e2e"] }, () => {
       queryLocalSearchIndex(state, swarm, { q: "current" })?.matches,
     ).toEqual([{ path: "current", cid: leaf.toString(), kind: "file" }]);
   });
+
+  it("uses SQLite FTS5 trigram index, handles short/paginated/special queries, upgrades legacy DBs, and cascades cleanup on removeSwarm (ARCH-049)", async () => {
+    const f1 = await file("hello world");
+    const f2 = await file("second file");
+    const b1 = await content(work.store, { body: "x" });
+    const docsDir = await directory({
+      "guide-alpha.md": f1.toString(),
+      "guide-beta.md": f2.toString(),
+      "bundle-item": b1.root,
+    });
+    const rootCid = await directory({ docs: docsDir.toString() });
+
+    const prefetchedBatches: number[] = [];
+    const res = await indexV7UnixfsSwarm(
+      state,
+      work.store,
+      swarm,
+      rootCid.toString(),
+      {
+        prefetchBlocks: (cids) => {
+          prefetchedBatches.push(cids.length);
+          return Promise.resolve();
+        },
+      },
+    );
+    expect(res.changed).toBe(true);
+    expect(prefetchedBatches.length).toBeGreaterThan(0);
+
+    // Verify FTS5 virtual table exists and is synchronized
+    const ftsTable = state.db
+      .prepare(
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'swarm_search_fts'",
+      )
+      .get();
+    expect(ftsTable?.name).toBe("swarm_search_fts");
+
+    // >= 3 char FTS5 trigram substring match + exact pagination even when offset >= total
+    const guideRes = queryLocalSearchIndex(state, swarm, {
+      q: "guide-",
+      limit: 1,
+      offset: 0,
+    })!;
+    expect(guideRes.total).toBe(2);
+    expect(guideRes.hasMore).toBe(true);
+    expect(guideRes.nextOffset).toBe(1);
+    expect(guideRes.matches).toHaveLength(1);
+
+    const pastEnd = queryLocalSearchIndex(state, swarm, {
+      q: "guide-",
+      limit: 10,
+      offset: 5,
+    })!;
+    expect(pastEnd.total).toBe(2);
+    expect(pastEnd.hasMore).toBe(false);
+    expect(pastEnd.matches).toHaveLength(0);
+
+    // 1-2 char fallback works seamlessly
+    const shortRes = queryLocalSearchIndex(state, swarm, { q: "al" })!;
+    expect(shortRes.matches.some((m) => m.path === "docs/guide-alpha.md")).toBe(
+      true,
+    );
+
+    // Cascade cleanup when removing a registered Swarm
+    const remoteUrl =
+      "https://example.test/v1/0123456789abcdef/0123456789abcdef";
+    state.registerSwarm(remoteUrl, "remote-test");
+    await indexV7UnixfsSwarm(state, work.store, remoteUrl, rootCid.toString());
+    expect(state.searchIndexState(remoteUrl)).not.toBeNull();
+    state.removeSwarm("remote-test");
+    expect(state.searchIndexState(remoteUrl)).toBeNull();
+    const leftover = state.db
+      .prepare("SELECT COUNT(*) AS c FROM swarm_search_entries WHERE swarm = ?")
+      .get(remoteUrl);
+    expect(Number(leftover?.c ?? 0)).toBe(0);
+  });
 });

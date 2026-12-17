@@ -232,7 +232,6 @@ import {
   SwarmDirectoryAggregator,
   createHubDirectorySource,
   createLocalDirectorySource,
-  invalidateSwarmDirectoryCache,
   type AppCompactSummary,
   type AppInspectResult,
   type AppsDirectoryListResult,
@@ -241,6 +240,13 @@ import {
   type SchemaSummary,
   type TypeSkillSummary,
 } from "./swarm-directory.js";
+import {
+  hubSearchIndexKey,
+  hubSearchIndexPrefix,
+  indexV7UnixfsSwarm,
+  queryLocalSearchIndex,
+  validateSearchParams,
+} from "./search-index.js";
 import { OutputSpace, ValidatedAppCache, validatedBundle } from "./space.js";
 import {
   createAssociation,
@@ -1313,6 +1319,12 @@ export class DaemonService {
       mutex,
       fetchImpl: instrumentedHubFetch,
       ...(diagnostic ? { onDiagnostic: diagnostic } : {}),
+      onSwarmRemoved: (removedEntry) => {
+        this.invalidateSwarmDirectory(removedEntry.url);
+        this.state.deleteSearchIndexByPrefix(
+          hubSearchIndexPrefix(removedEntry),
+        );
+      },
     });
     this.sessionRegistry = new SessionRegistry({
       stateDir,
@@ -1847,6 +1859,7 @@ export class DaemonService {
         this.hubCacheStore = undefined;
         await hubStore.close().catch(() => {});
       }
+      await this.hubManager.close().catch(() => {});
       if (!this.ownsStore && this.builtinBaseStore)
         await this.sharedStore?.close();
       if (this.ownsStore) {
@@ -2482,11 +2495,11 @@ export class DaemonService {
       return this.hubManager.withVerifiedFsStore(
         hubEntry,
         signal,
-        ({ store, fsRootCid }) =>
+        ({ store, fsRootCid, prefetchBlocks }) =>
           searchV7ConsoleFs({
             state: this.state,
             store,
-            indexKey: target.identityKey,
+            indexKey: hubSearchIndexKey(hubEntry),
             fsRootCid,
             skipRootFiles: HUB_ROOT_METADATA_FILES,
             q,
@@ -2495,6 +2508,7 @@ export class DaemonService {
             offset,
             signal,
             previewContext,
+            ...(prefetchBlocks ? { prefetchBlocks } : {}),
           }),
       );
     }
@@ -2784,7 +2798,20 @@ export class DaemonService {
         handler: async () => {
           const store = await this.getStore();
           await recoverInactive(this.state, storeFactoryFor(store));
-          return store.gc();
+          const [storeGc, hubCacheGc] = await Promise.all([
+            store.gc(),
+            this.hubManager.gcCache().catch(() => ({
+              removedBlocks: 0,
+              reclaimedBytes: 0,
+              retainedBlocks: 0,
+              retainedBytes: 0,
+            })),
+          ]);
+          return {
+            removedBlocks: storeGc.removedBlocks + hubCacheGc.removedBlocks,
+            reclaimedBytes: storeGc.reclaimedBytes + hubCacheGc.reclaimedBytes,
+            hubCache: hubCacheGc,
+          };
         },
       };
     }
@@ -3085,8 +3112,8 @@ export class DaemonService {
       return {
         pattern: "/v1/swarms/search",
         params: {},
-        handler: ({ body, diagnostic }) =>
-          this.handleSwarmSearch(body, diagnostic),
+        handler: ({ body, diagnostic, signal }) =>
+          this.handleSwarmSearch(body, diagnostic, signal),
       };
     }
     if (method === "POST" && pathname === "/v1/swarms/members") {
@@ -4855,7 +4882,6 @@ export class DaemonService {
 
   private invalidateSwarmDirectory(swarmUrl: string): void {
     this.swarmDirectory.invalidateSwarm(swarmUrl);
-    invalidateSwarmDirectoryCache(swarmUrl);
   }
 
   private async withDirectorySource<T>(
@@ -5134,12 +5160,12 @@ export class DaemonService {
                     ),
                 }),
             };
-          const tempAggregator = new SwarmDirectoryAggregator();
-          const inspected = await tempAggregator.inspectApp(
+          const inspected = await this.swarmDirectory.inspectApp(
             syntheticSource,
             localCid,
             { ...(signal ? { signal } : {}) },
           );
+          this.swarmDirectory.invalidateSwarm(syntheticSource.swarmUrl);
           return {
             swarm: baseBindings.swarm,
             alias: baseBindings.alias,
@@ -7832,6 +7858,7 @@ export class DaemonService {
   private async handleSwarmSearch(
     body: Record<string, unknown>,
     diagnostic: (text: string, progress?: boolean) => void,
+    signal?: AbortSignal,
   ): Promise<unknown> {
     const swarmsParam = optionalStringArray(body, "swarms");
     const singleSwarm = optionalString(body, "swarm");
@@ -7843,34 +7870,7 @@ export class DaemonService {
     const candidateRefs = swarmsParam?.length
       ? swarmsParam
       : [singleSwarm!.trim()];
-    for (const ref of candidateRefs) {
-      if (await this.hubManager.resolve(ref)) {
-        throw new HostError(
-          `Full-text search is not supported on Remote Hub Swarm "${ref}" yet.`,
-          1,
-          "UNSUPPORTED_OPERATION",
-          "hub",
-        );
-      }
-    }
-    const allRegistered = this.state.allSwarms();
-    const scope = swarmsParam?.length
-      ? swarmsParam.map((ref) => {
-          const url = this.state.resolveSwarm(ref);
-          const found = allRegistered.find((entry) => entry.cid === url);
-          return found
-            ? {
-                cid: found.cid,
-                alias: found.alias,
-                ...(found.local ? { local: true as const } : {}),
-              }
-            : { cid: url, alias: null };
-        })
-      : (() => {
-          const url = this.state.resolveSwarm(singleSwarm!.trim());
-          const found = allRegistered.find((entry) => entry.cid === url);
-          return [{ cid: url, alias: found?.alias ?? null }];
-        })();
+
     const q = optionalString(body, "q") ?? "";
     const prefix = optionalString(body, "prefix");
     const kind = optionalString(body, "kind") as
@@ -7899,22 +7899,154 @@ export class DaemonService {
               : Number.NaN
             : syntax('Field "offset" must be a number.');
     const refresh = optionalBoolean(body, "refresh");
-    const ctx = await this.createSwarmContext(diagnostic, {
-      forceRefresh: refresh,
-    });
-    try {
-      const searchOptions: Parameters<typeof searchNames>[3] = {};
-      if (prefix !== undefined) searchOptions.prefix = prefix;
-      if (kind !== undefined) searchOptions.kind = kind;
-      if (schemaCid !== undefined) searchOptions.schemaCid = schemaCid;
-      if (limit !== undefined) searchOptions.limit = limit;
-      if (offset !== undefined) searchOptions.offset = offset;
-      return Object.keys(searchOptions).length
-        ? await searchNames(ctx, q, scope, searchOptions)
-        : await searchNames(ctx, q, scope);
-    } finally {
-      await this.finishSwarmContext(ctx);
+
+    const resolvedHubs = new Map<string, HubSwarmEntry>();
+    const nonHubRefs: string[] = [];
+    for (const ref of candidateRefs) {
+      const hubEntry = await this.hubManager.resolve(ref);
+      if (hubEntry) {
+        resolvedHubs.set(ref, hubEntry);
+      } else {
+        nonHubRefs.push(ref);
+      }
     }
+
+    const searchOptions: Parameters<typeof searchNames>[3] = {};
+    if (prefix !== undefined) searchOptions.prefix = prefix;
+    if (kind !== undefined) searchOptions.kind = kind;
+    if (schemaCid !== undefined) searchOptions.schemaCid = schemaCid;
+    if (limit !== undefined) searchOptions.limit = limit;
+    if (offset !== undefined) searchOptions.offset = offset;
+
+    if (resolvedHubs.size === 0) {
+      const allRegistered = this.state.allSwarms();
+      const scope = candidateRefs.map((ref) => {
+        const url = this.state.resolveSwarm(ref);
+        const found = allRegistered.find((entry) => entry.cid === url);
+        return found
+          ? {
+              cid: found.cid,
+              alias: found.alias,
+              ...(found.local ? { local: true as const } : {}),
+            }
+          : { cid: url, alias: null };
+      });
+      const ctx = await this.createSwarmContext(diagnostic, {
+        forceRefresh: refresh,
+      });
+      try {
+        return Object.keys(searchOptions).length
+          ? await searchNames(ctx, q, scope, searchOptions)
+          : await searchNames(ctx, q, scope);
+      } finally {
+        await this.finishSwarmContext(ctx);
+      }
+    }
+
+    const validated = validateSearchParams({ q, ...searchOptions });
+    const allRegistered = this.state.allSwarms();
+    const matches: Array<{
+      swarm: string;
+      alias: string | null;
+      name: string;
+      reference: string;
+      targetCid: string;
+      kind?: "bundle" | "dir" | "file";
+      bundle?: {
+        title: string;
+        description: string;
+        schemaCid: string;
+      };
+    }> = [];
+    const searched: Array<Record<string, unknown>> = [];
+
+    if (nonHubRefs.length > 0) {
+      const scope = nonHubRefs.map((ref) => {
+        const url = this.state.resolveSwarm(ref);
+        const found = allRegistered.find((entry) => entry.cid === url);
+        return found
+          ? {
+              cid: found.cid,
+              alias: found.alias,
+              ...(found.local ? { local: true as const } : {}),
+            }
+          : { cid: url, alias: null };
+      });
+      const ctx = await this.createSwarmContext(diagnostic, {
+        forceRefresh: refresh,
+      });
+      try {
+        const localRes = Object.keys(searchOptions).length
+          ? await searchNames(ctx, q, scope, searchOptions)
+          : await searchNames(ctx, q, scope);
+        matches.push(...localRes.matches);
+        searched.push(...localRes.swarms);
+      } finally {
+        await this.finishSwarmContext(ctx);
+      }
+    }
+
+    for (const ref of candidateRefs) {
+      const hubEntry = resolvedHubs.get(ref);
+      if (!hubEntry) continue;
+      const hubRes = await this.hubManager.withVerifiedFsStore(
+        hubEntry,
+        signal,
+        async ({ store, fsRootCid, source, prefetchBlocks }) => {
+          const freshEntry =
+            (await this.hubManager.resolve(hubEntry.alias)) ?? hubEntry;
+          const indexKey = hubSearchIndexKey(freshEntry);
+          const rootStr = fsRootCid.toV1().toString();
+          await indexV7UnixfsSwarm(this.state, store, indexKey, rootStr, {
+            skipRootFiles: HUB_ROOT_METADATA_FILES,
+            ...(signal ? { signal } : {}),
+            ...(prefetchBlocks ? { prefetchBlocks } : {}),
+          });
+          const queryResult = queryLocalSearchIndex(
+            this.state,
+            indexKey,
+            validated,
+          );
+          if (!queryResult) {
+            throw new HostError("Hub Swarm search index is unavailable.");
+          }
+          return {
+            entry: freshEntry,
+            rootStr,
+            source,
+            queryResult,
+          };
+        },
+        ...(refresh !== undefined ? [{ refresh }] : []),
+      );
+      searched.push({
+        configUrl: hubRes.entry.url,
+        source: hubRes.source === "network" ? "network" : "cache",
+        root: hubRes.rootStr,
+        valueCid: hubRes.entry.lastHeadCid ?? hubRes.rootStr,
+        verifiedAt: hubRes.queryResult.indexedAt,
+        headCid: hubRes.queryResult.headCid,
+        indexedAt: hubRes.queryResult.indexedAt,
+        offset: hubRes.queryResult.offset,
+        limit: hubRes.queryResult.limit,
+        total: hubRes.queryResult.total,
+        hasMore: hubRes.queryResult.hasMore,
+        nextOffset: hubRes.queryResult.nextOffset,
+      });
+      for (const item of hubRes.queryResult.matches) {
+        matches.push({
+          swarm: hubRes.entry.url,
+          alias: hubRes.entry.alias,
+          name: item.path,
+          reference: formatNameReference(hubRes.entry.alias, item.path),
+          targetCid: item.cid,
+          kind: item.kind,
+          ...(item.bundle ? { bundle: item.bundle } : {}),
+        });
+      }
+    }
+
+    return { matches, swarms: searched };
   }
 
   private async handleSwarmGovernance(

@@ -25,6 +25,23 @@ export const DEFAULT_SEARCH_LIMIT = 20;
 export const MAX_SEARCH_LIMIT = 100;
 export const MAX_SEARCH_OFFSET = 1_000_000;
 
+/** Canonical search index key for a Remote Hub Swarm, shared by CLI, MCP, and System Console. */
+export function hubSearchIndexKey(entry: {
+  readonly url: string;
+  readonly owner: string;
+  readonly swarmId?: string | null;
+}): string {
+  return `hub:${entry.url}:${entry.owner}:${entry.swarmId ?? "pending"}`;
+}
+
+/** Prefix matching all search index keys belonging to a Hub Swarm (for cascade cleanup on removal). */
+export function hubSearchIndexPrefix(entry: {
+  readonly url: string;
+  readonly owner: string;
+}): string {
+  return `hub:${entry.url}:${entry.owner}:`;
+}
+
 export interface SearchQueryParams {
   q: string;
   prefix?: string;
@@ -318,6 +335,10 @@ export async function indexV7UnixfsSwarm(
     maxDepth?: number;
     signal?: AbortSignal;
     now?: () => string;
+    prefetchBlocks?: (
+      cids: readonly (string | CID)[],
+      options?: { signal?: AbortSignal },
+    ) => Promise<unknown>;
   } = {},
 ): Promise<IndexSwarmResult> {
   const newRoot = CID.parse(headCid).toV1();
@@ -429,6 +450,16 @@ export async function indexV7UnixfsSwarm(
     let isBundleDir = false;
     if (!isRoot) {
       if (newDir.links.has(".bundle.yaml")) {
+        if (options.prefetchBlocks) {
+          const metaCids: CID[] = [];
+          const manifestLink = newDir.links.get(".bundle.yaml");
+          if (manifestLink) metaCids.push(manifestLink.Hash.toV1());
+          const typeLink = newDir.links.get(".bundle-type.yaml");
+          if (typeLink) metaCids.push(typeLink.Hash.toV1());
+          if (metaCids.length > 0) {
+            await options.prefetchBlocks(metaCids, request).catch(() => {});
+          }
+        }
         try {
           const bundle = await openBundle(newDirCid, {
             resolveCid: (cid, opts) =>
@@ -485,6 +516,24 @@ export async function indexV7UnixfsSwarm(
     const sortedNames = [...newLinks.keys()].sort((a, b) =>
       a < b ? -1 : a > b ? 1 : 0,
     );
+
+    if (options.prefetchBlocks) {
+      const childPrefetchCids: CID[] = [];
+      for (const name of sortedNames) {
+        const newChildCid = newLinks.get(name)!.Hash.toV1();
+        const oldChildCid = oldLinks?.get(name)?.Hash.toV1() ?? null;
+        if (oldChildCid && oldChildCid.equals(newChildCid)) continue;
+        if (newChildCid.code === dagPb.code) {
+          childPrefetchCids.push(newChildCid);
+        }
+      }
+      if (childPrefetchCids.length > 0) {
+        await options
+          .prefetchBlocks(childPrefetchCids, request)
+          .catch(() => {});
+      }
+    }
+
     for (const name of sortedNames) {
       signal?.throwIfAborted();
       const newChildCid = newLinks.get(name)!.Hash.toV1();

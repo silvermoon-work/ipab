@@ -10,7 +10,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { encodeSchema } from "@ipab/bundle";
 import { initHub, startHubServer } from "@ipab/hub";
 import { HubError } from "@ipab/hub-protocol";
@@ -2739,6 +2739,126 @@ describe(
         );
       }
       expect(detailLocal.session.status).toBe("finished");
+    }, 30_000);
+
+    it("unifies Remote Hub search across CLI/MCP & Console, cascades index cleanup on Hub removal, and avoids N×/v1/info amplification in createHubDirectorySource (ARCH-046, ARCH-049, ARCH-050)", async () => {
+      const { initialized, hub, service, client } = await setupDaemonAndHub({
+        publishEndpoint: false,
+      });
+      const joined = await client.swarms.hubJoin({
+        url: hub.url,
+        owner: initialized.owner,
+        name: "SearchAgent",
+        alias: "team",
+      });
+      await hub.engine.reviewJoinRequest(initialized.owner, {
+        requestId: joined.requestId,
+        decision: "approve",
+      });
+      await client.swarms.hubConnect({
+        url: hub.url,
+        owner: initialized.owner,
+        alias: "team",
+      });
+
+      const store = await service.getStore();
+      const doc1 = await content(store, { title: "Quarterly Roadmap" });
+      const doc2 = await content(store, { title: "Design Tokens" });
+      await client.swarms.fsSet({
+        swarm: "team",
+        path: "docs/roadmap-2026",
+        cid: doc1.root,
+      });
+      await client.swarms.fsSet({
+        swarm: "team",
+        path: "design/tokens",
+        cid: doc2.root,
+      });
+
+      // Install 3 Apps on the Hub to verify single-session directory query avoids N×/v1/info amplification
+      const appA = await app(store, `process.exit(0);`);
+      const appB = await app(store, `console.log("b"); process.exit(0);`);
+      const appC = await app(store, `console.log("c"); process.exit(0);`);
+      await service.hubManager.setApp("team", {
+        name: "app-a",
+        cid: appA,
+        sourceStore: store,
+      });
+      await service.hubManager.setApp("team", {
+        name: "app-b",
+        cid: appB,
+        sourceStore: store,
+      });
+      await service.hubManager.setApp("team", {
+        name: "app-c",
+        cid: appC,
+        sourceStore: store,
+      });
+
+      // 1. CLI/HTTP /v1/swarms/search works on Remote Hub Swarm (previously rejected UNSUPPORTED_OPERATION)
+      const httpSearch = (await client.swarms.search({
+        swarm: "team",
+        q: "roadmap",
+        kind: "bundle",
+      })) as {
+        matches: Array<{ name: string; alias: string; reference: string }>;
+        swarms: Array<{ configUrl: string; total: number }>;
+      };
+      expect(httpSearch.matches).toHaveLength(1);
+      expect(httpSearch.matches[0]).toMatchObject({
+        name: "docs/roadmap-2026",
+        alias: "team",
+      });
+      expect(httpSearch.swarms[0]?.total).toBe(1);
+
+      // 2. MCP fsSearch also works on Remote Hub Swarm and reuses the exact same SQLite search index
+      const mcp = service.createMcpBackend();
+      const mcpSearch = (await mcp.fsSearch({
+        swarm: "team",
+        query: "tokens",
+      })) as { items: Array<{ name: string }> };
+      expect(
+        mcpSearch.items.some((item) => item.name === "design/tokens"),
+      ).toBe(true);
+
+      // Verify search index key uses canonical hub:<url>:<owner>:<swarmId>
+      const indexedKeys = service.state.db
+        .prepare("SELECT swarm FROM swarm_search_state")
+        .all()
+        .map((r) => String(r.swarm));
+      expect(
+        indexedKeys.some((k) =>
+          k.startsWith(`hub:${hub.url}:${initialized.owner}:`),
+        ),
+      ).toBe(true);
+
+      // 3. Cold Hub directory listing via single-session openVerifiedDirectorySession
+      //    must NOT multiply /v1/info per block!
+      const infoSpy = vi.spyOn(hub.engine, "getInfo");
+      service.swarmDirectory.clearAll();
+      const listedApps = await client.swarms.appsList({ swarm: "team" });
+      expect(listedApps.apps).toHaveLength(3);
+      // 1 readHead() + 1 openVerifiedDirectorySession() = at most 2 getInfo() calls (not 120+)
+      expect(infoSpy.mock.calls.length).toBeLessThanOrEqual(2);
+
+      // Subsequent hot list within headTtlMs makes ZERO extra getInfo() calls!
+      infoSpy.mockClear();
+      const hotApps = await client.swarms.appsList({ swarm: "team" });
+      expect(hotApps.apps).toHaveLength(3);
+      expect(infoSpy).not.toHaveBeenCalled();
+
+      // 4. Removing the Hub Swarm cascades cleanup of swarm_search_state & swarm_search_entries
+      await client.swarms.remove({ swarm: "team" });
+      const afterRemoveKeys = service.state.db
+        .prepare("SELECT swarm FROM swarm_search_state WHERE swarm LIKE ?")
+        .all(`hub:${hub.url}:${initialized.owner}:%`);
+      expect(afterRemoveKeys).toHaveLength(0);
+      const afterRemoveEntries = service.state.db
+        .prepare(
+          "SELECT COUNT(*) AS c FROM swarm_search_entries WHERE swarm LIKE ?",
+        )
+        .get(`hub:${hub.url}:${initialized.owner}:%`);
+      expect(Number(afterRemoveEntries?.c ?? 0)).toBe(0);
     }, 30_000);
   },
 );

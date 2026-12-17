@@ -5,3 +5,5 @@
 {"at":"2026-12-17T13:38:01.000Z","mode":"delegated","object":"research-scope","type":"setCheckpointAcceptance"}
 {"at":"2026-12-17T13:38:02.000Z","mode":"delegated","object":"technical-spec","type":"setCheckpointAcceptance"}
 {"at":"2026-12-17T13:38:03.000Z","mode":"delegated","object":"test-scope","type":"setCheckpointAcceptance"}
+{"at":"2026-12-17T13:43:00.000Z","object":"research-scope","revision":"0d6308e2479a4fa503bfa58056bea27a6333d1c5","type":"submit","upstream":"6fa7e2dec67134953d9e95b608f89942c210318f"}
+{"at":"2026-12-17T13:43:01.000Z","authority":"delegate","object":"research-scope","revision":"0d6308e2479a4fa503bfa58056bea27a6333d1c5","type":"accept","upstream":"6fa7e2dec67134953d9e95b608f89942c210318f"}

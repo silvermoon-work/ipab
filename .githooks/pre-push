@@ -13,5 +13,15 @@ if [ "$check_main" != true ]; then
   exit 0
 fi
 
+if ! command -v pnpm >/dev/null 2>&1; then
+  printf '%s\n' 'pre-push error: pnpm was not found in PATH for this Git shell. Ensure Node and pnpm are on PATH or run pnpm check manually.' >&2
+  exit 1
+fi
+
+if [ -n "$(git status --porcelain)" ]; then
+  printf '%s\n' 'Warning: working tree has uncommitted changes; pnpm check validates the current working tree.' >&2
+fi
+
 printf '%s\n' 'Running pnpm check before pushing to remote main...' >&2
 exec pnpm check </dev/null
+

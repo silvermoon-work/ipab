@@ -23,7 +23,7 @@ import {
   isBuiltinUri,
   parseBuiltinUri,
 } from "../src/builtin-uri.js";
-import { builtinContent, resolveReservedBuiltinApp } from "../src/builtins.js";
+import { builtinContent } from "../src/builtins.js";
 import { DaemonService, createDaemonApiHandler } from "../src/daemon-api.js";
 import { serveDaemon, stopDaemon } from "../src/daemon.js";
 import { accountIdentity } from "../src/identity.js";
@@ -493,9 +493,8 @@ describe(
       ).toBeTruthy();
 
       const builtins = await builtinContent();
-      expect(
-        resolveReservedBuiltinApp("builtin://console", builtins),
-      ).toBeNull();
+      expect(builtins.apps).toHaveLength(0);
+      expect(builtins.reservedAppNames.size).toBe(0);
 
       // Legacy builtin: prefixes are recognized as builtin references and rejected with INVALID_BUILTIN_URI
       for (const legacy of [

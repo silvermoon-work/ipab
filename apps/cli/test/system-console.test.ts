@@ -13,7 +13,7 @@ import { DatabaseSync } from "node:sqlite";
 import { CID } from "multiformats/cid";
 import { sha256 } from "multiformats/hashes/sha2";
 import { describe, expect, it, vi } from "vitest";
-import { builtinContent, resolveReservedBuiltinApp } from "../src/builtins.js";
+import { builtinContent } from "../src/builtins.js";
 import {
   DIAGNOSTICS_MAX_ENTRIES,
   DIAGNOSTICS_MAX_ENTRY_BYTES,
@@ -872,33 +872,6 @@ describe("System Console unit contracts", { tags: ["unit"] }, () => {
     expect(
       Buffer.byteLength(JSON.stringify(projected), "utf8"),
     ).toBeLessThanOrEqual(DIAGNOSTICS_MAX_ENTRY_BYTES);
-  });
-
-  it("resolves reserved built-in app URIs exclusively and throws when missing", async () => {
-    const cid = await fakeCid("console-app");
-    const resolved = resolveReservedBuiltinApp("builtin://console", {
-      appCids: new Map([["console", cid]]),
-      reservedAppNames: new Set(["console"]),
-    });
-    expect(resolved).toBe(cid);
-    expect(() =>
-      resolveReservedBuiltinApp("builtin:app.system-console", {
-        appCids: new Map([["console", cid]]),
-        reservedAppNames: new Set(["console"]),
-      }),
-    ).toThrow(/Invalid builtin URI/i);
-    expect(
-      resolveReservedBuiltinApp("ipab://remote/console", {
-        appCids: new Map([["console", cid]]),
-        reservedAppNames: new Set(["console"]),
-      }),
-    ).toBeNull();
-    expect(() =>
-      resolveReservedBuiltinApp("builtin://console", {
-        appCids: new Map(),
-        reservedAppNames: new Set(["console"]),
-      }),
-    ).toThrow(/missing or corrupted/i);
   });
 });
 
@@ -2652,9 +2625,7 @@ describe(
       const builtins = await builtinContent();
       expect(builtins.appCids.get("console")).toBeUndefined();
       expect(builtins.reservedAppNames.has("console")).toBe(false);
-      expect(
-        resolveReservedBuiltinApp("builtin://console", builtins),
-      ).toBeNull();
+      expect(builtins.apps).toHaveLength(0);
 
       const harness = await startHarness();
       try {

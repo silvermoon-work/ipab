@@ -33,10 +33,10 @@ import { jsonBundle } from "../src/swarm.js";
 import { exportFsTarget } from "../src/fs-export.js";
 import { privateDirectory, writePrivate } from "../src/swarm-files.js";
 import {
+  applyUnixfsMutations,
   decodeUnixfsDirectory,
   encodeUnixfsDirectory,
   listUnixfsDirectory,
-  setUnixfsPath,
   walkUnixfsNames,
 } from "../src/unixfs-tree.js";
 
@@ -520,11 +520,13 @@ describe("unixfs-tree, ipc, and buildChain guards", { tags: ["unit"] }, () => {
     const emptyRoot = await encodeUnixfsDirectory([]);
     await store.put(emptyRoot.cid, emptyRoot.bytes);
 
-    let root = emptyRoot.cid;
-    root = (await setUnixfsPath(store, root, "a-raw", rawCid)).newRootCid;
-    root = (await setUnixfsPath(store, root, "b-file", fileCid)).newRootCid;
-    root = (await setUnixfsPath(store, root, "c-bundle", bundleDir.cid))
-      .newRootCid;
+    const root = (
+      await applyUnixfsMutations(store, emptyRoot.cid, [
+        { op: "set", path: "a-raw", targetCid: rawCid },
+        { op: "set", path: "b-file", targetCid: fileCid },
+        { op: "set", path: "c-bundle", targetCid: bundleDir.cid },
+      ])
+    ).newRootCid;
 
     // Manually attach a missing dag-pb child to trigger skippedSubtrees
     const rootDecoded = decodeUnixfsDirectory(

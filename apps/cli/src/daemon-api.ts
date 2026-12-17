@@ -47,7 +47,7 @@ import {
   resolveLocalBundleInput,
   snapshotLocalBundle,
 } from "./authoring.js";
-import { builtinContent, resolveReservedBuiltinApp } from "./builtins.js";
+import { builtinContent } from "./builtins.js";
 import { isBuiltinReference, parseBuiltinUri } from "./builtin-uri.js";
 import { openBrowserSessionUrl } from "./daemon.js";
 import { exportFsTarget } from "./fs-export.js";
@@ -1929,11 +1929,7 @@ export class DaemonService {
     store?: IpfsStore,
   ): Promise<string> {
     if (isBuiltinReference(params.app)) {
-      return (
-        this.resolveConsoleBuiltinApp(params.app) ??
-        resolveReservedBuiltinApp(params.app, this.builtins) ??
-        params.app
-      );
+      return this.resolveConsoleBuiltinApp(params.app) ?? params.app;
     }
     const named = parseNameReference(params.app);
     if (!named) return params.app;
@@ -8544,9 +8540,7 @@ export class DaemonService {
       // Support reserved built-in names first (never shadowed by local dir or remote Registry),
       // then local directory, CAR, Swarm URI, builtin alias, or exact CID.
       if (origin === "exec" || (explicitAppOverride && !preResolved)) {
-        const reservedCid =
-          this.resolveConsoleBuiltinApp(appCid) ??
-          resolveReservedBuiltinApp(appCid, this.builtins);
+        const reservedCid = this.resolveConsoleBuiltinApp(appCid);
         if (reservedCid) {
           appCid = reservedCid;
         } else {
@@ -10381,9 +10375,7 @@ export class DaemonService {
       }
 
       if (explicitAppOverride) {
-        const reservedCid =
-          this.resolveConsoleBuiltinApp(appCid) ??
-          resolveReservedBuiltinApp(appCid, this.builtins);
+        const reservedCid = this.resolveConsoleBuiltinApp(appCid);
         if (reservedCid) {
           appCid = reservedCid;
         } else {

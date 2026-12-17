@@ -19,7 +19,7 @@ import {
   publish,
   type SwarmContext,
 } from "../src/swarm.js";
-import { setUnixfsPath } from "../src/unixfs-tree.js";
+import { applyUnixfsMutations } from "../src/unixfs-tree.js";
 import { fixture } from "./helpers.js";
 
 describe(
@@ -100,11 +100,16 @@ describe(
         // Bind legacy artifact into Local Swarm tree directly
         const head = await pointer(ctx, LOCAL_SWARM_URL);
         const before = await head.read();
-        const { newRootCid } = await setUnixfsPath(
+        const { newRootCid } = await applyUnixfsMutations(
           work.store,
           CID.parse(before.root),
-          "docs/legacy",
-          CID.parse(legacyHeadCid),
+          [
+            {
+              op: "set",
+              path: "docs/legacy",
+              targetCid: CID.parse(legacyHeadCid),
+            },
+          ],
         );
         await head.write(
           newRootCid.toV1().toString(),

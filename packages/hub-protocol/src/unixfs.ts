@@ -1067,3 +1067,278 @@ export async function extractBundleReferencedCids(
   }
   return refs;
 }
+
+export interface WalkUnixfsNamesOptions {
+  /** Root-level metadata files to skip (e.g. .bundle.yaml, .bundle-type.yaml, entry.json). */
+  skipRootFiles?: ReadonlySet<string>;
+  /** Prefix prepended to discovered paths when walking a subtree. */
+  prefix?: string;
+  /** Maximum directory traversal depth (default: 16). */
+  maxDepth?: number;
+  /** Maximum directory blocks visited (default: 2048). */
+  maxNodes?: number;
+  /** When true, stop descending once a directory containing `.bundle.yaml` is reached. */
+  stopAtBundle?: boolean;
+}
+
+export interface WalkUnixfsNamesResult {
+  entries: Array<{ name: string; targetCid: string }>;
+  truncated: boolean;
+  skippedSubtrees: number;
+}
+
+/**
+ * Bounded best-effort traversal over reachable UnixFS directory blocks.
+ * Does NOT stop descending at `.bundle.yaml` unless `stopAtBundle` is set so nested Bundles are discovered.
+ * Skips unreachable subtrees gracefully rather than failing the whole traversal.
+ */
+export async function walkUnixfsNames(
+  store: IpfsStore,
+  rootCid: CID,
+  options: WalkUnixfsNamesOptions = {},
+): Promise<WalkUnixfsNamesResult> {
+  const skipRoot = options.skipRootFiles ?? new Set<string>();
+  const prefix = options.prefix ?? "";
+  const maxDepth = options.maxDepth ?? 16;
+  const maxNodes = options.maxNodes ?? 2048;
+
+  const entries: Array<{ name: string; targetCid: string }> = [];
+  let visitedNodes = 0;
+  let truncated = false;
+  let skippedSubtrees = 0;
+
+  const visit = async (
+    dirCid: CID,
+    currentPath: string,
+    depth: number,
+    insideBundle: boolean,
+  ): Promise<void> => {
+    if (depth > maxDepth || visitedNodes >= maxNodes) {
+      truncated = true;
+      return;
+    }
+    visitedNodes++;
+    let bytes: Uint8Array;
+    try {
+      bytes = await store.block.get(dirCid.toV1().toString());
+    } catch {
+      skippedSubtrees++;
+      return;
+    }
+    let dir: DecodedUnixfsDirectory;
+    try {
+      dir = decodeUnixfsDirectory(bytes);
+    } catch {
+      return;
+    }
+
+    const isRoot = currentPath === "";
+    const hasBundleManifest = !isRoot && dir.links.has(".bundle.yaml");
+    if (hasBundleManifest) {
+      entries.push({
+        name: prefix ? `${prefix}/${currentPath}` : currentPath,
+        targetCid: dirCid.toV1().toString(),
+      });
+      if (options.stopAtBundle) return;
+    }
+    const nextInsideBundle = insideBundle || hasBundleManifest;
+
+    const sortedNames = [...dir.links.keys()].sort((a, b) =>
+      a < b ? -1 : a > b ? 1 : 0,
+    );
+    for (const name of sortedNames) {
+      if (isRoot && skipRoot.has(name)) continue;
+      if (
+        hasBundleManifest &&
+        (name === ".bundle.yaml" || name === ".bundle-type.yaml")
+      )
+        continue;
+      const link = dir.links.get(name)!;
+      const childCid = link.Hash.toV1();
+      const childPath = currentPath ? `${currentPath}/${name}` : name;
+
+      if (childCid.code !== dagPb.code) {
+        if (!nextInsideBundle) {
+          entries.push({
+            name: prefix ? `${prefix}/${childPath}` : childPath,
+            targetCid: childCid.toString(),
+          });
+        }
+        continue;
+      }
+
+      let childBytes: Uint8Array;
+      try {
+        childBytes = await store.block.get(childCid.toString());
+      } catch {
+        skippedSubtrees++;
+        continue;
+      }
+      let isDir: boolean;
+      try {
+        decodeUnixfsDirectory(childBytes);
+        isDir = true;
+      } catch {
+        isDir = false;
+      }
+      if (isDir) {
+        await visit(childCid, childPath, depth + 1, nextInsideBundle);
+      } else if (!nextInsideBundle) {
+        entries.push({
+          name: prefix ? `${prefix}/${childPath}` : childPath,
+          targetCid: childCid.toString(),
+        });
+      }
+    }
+  };
+
+  await visit(rootCid.toV1(), "", 0, false);
+  entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+  return { entries, truncated, skippedSubtrees };
+}
+
+export interface WalkUnixfsTreeOptions {
+  /** Root-level metadata files to skip (e.g. .bundle.yaml, .bundle-type.yaml, entry.json). */
+  skipRootFiles?: ReadonlySet<string>;
+  /** Prefix prepended to discovered paths when walking a subtree. */
+  prefix?: string;
+  /** Maximum directory traversal depth (default: 16). */
+  maxDepth?: number;
+  /** Maximum directory blocks visited (default: 2048). */
+  maxNodes?: number;
+}
+
+export interface WalkUnixfsTreeEntry {
+  path: string;
+  name: string;
+  cid: string;
+  size: number | undefined;
+  kind: "directory" | "file" | "raw" | "other";
+}
+
+export interface WalkUnixfsTreeResult {
+  entries: WalkUnixfsTreeEntry[];
+  truncated: boolean;
+  skippedSubtrees: number;
+}
+
+function classifyDagPbBlock(bytes: Uint8Array): "directory" | "file" | "other" {
+  let node: dagPb.PBNode;
+  try {
+    node = dagPb.decode(bytes);
+  } catch {
+    return "other";
+  }
+  if (!node.Data) return "other";
+  try {
+    const unixfs = UnixFS.unmarshal(node.Data);
+    if (unixfs.type === "directory") return "directory";
+    if (unixfs.type === "file" || unixfs.type === "raw") return "file";
+    return "other";
+  } catch {
+    return "other";
+  }
+}
+
+/**
+ * Pure UnixFS bounded recursive traversal: does not fold or skip files inside
+ * directories containing `.bundle.yaml`. Unreachable children are counted in
+ * `skippedSubtrees` rather than failing or fabricating a node kind.
+ */
+export async function walkUnixfsTree(
+  store: IpfsStore,
+  rootCid: CID,
+  options: WalkUnixfsTreeOptions = {},
+): Promise<WalkUnixfsTreeResult> {
+  const skipRoot = options.skipRootFiles ?? new Set<string>();
+  const prefix = options.prefix ?? "";
+  const maxDepth = options.maxDepth ?? 16;
+  const maxNodes = options.maxNodes ?? 2048;
+
+  const entries: WalkUnixfsTreeEntry[] = [];
+  let visitedNodes = 0;
+  let truncated = false;
+  let skippedSubtrees = 0;
+
+  const visit = async (
+    dirCid: CID,
+    currentPath: string,
+    depth: number,
+  ): Promise<void> => {
+    if (depth > maxDepth || visitedNodes >= maxNodes) {
+      truncated = true;
+      skippedSubtrees++;
+      return;
+    }
+    visitedNodes++;
+    let bytes: Uint8Array;
+    try {
+      bytes = await store.block.get(dirCid.toV1().toString());
+    } catch {
+      skippedSubtrees++;
+      return;
+    }
+    let dir: DecodedUnixfsDirectory;
+    try {
+      dir = decodeUnixfsDirectory(bytes);
+    } catch {
+      return;
+    }
+
+    const isRoot = currentPath === "";
+    const sortedNames = [...dir.links.keys()].sort((a, b) =>
+      a < b ? -1 : a > b ? 1 : 0,
+    );
+    for (const name of sortedNames) {
+      if (isRoot && skipRoot.has(name)) continue;
+      const link = dir.links.get(name)!;
+      const childCid = link.Hash.toV1();
+      const childPath = currentPath ? `${currentPath}/${name}` : name;
+      const fullPath = prefix ? `${prefix}/${childPath}` : childPath;
+
+      if (childCid.code === rawCodec.code) {
+        entries.push({
+          path: fullPath,
+          name,
+          cid: childCid.toString(),
+          size: link.Tsize,
+          kind: "raw",
+        });
+        continue;
+      }
+      if (childCid.code !== dagPb.code) {
+        entries.push({
+          path: fullPath,
+          name,
+          cid: childCid.toString(),
+          size: link.Tsize,
+          kind: "other",
+        });
+        continue;
+      }
+
+      let childBytes: Uint8Array;
+      try {
+        childBytes = await store.block.get(childCid.toString());
+      } catch {
+        skippedSubtrees++;
+        continue;
+      }
+      const kind = classifyDagPbBlock(childBytes);
+      entries.push({
+        path: fullPath,
+        name,
+        cid: childCid.toString(),
+        size: link.Tsize,
+        kind,
+      });
+      if (kind === "directory") {
+        await visit(childCid, childPath, depth + 1);
+      }
+    }
+  };
+
+  await visit(rootCid.toV1(), "", 0);
+  entries.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+  return { entries, truncated, skippedSubtrees };
+}

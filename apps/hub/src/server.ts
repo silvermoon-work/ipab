@@ -103,6 +103,66 @@ const DEFAULT_PROTECTED_ROOT_FILES = new Set([
 
 const MAX_IDEMPOTENCY_PER_MEMBER = 128;
 const MAX_IDEMPOTENCY_GLOBAL = 2048;
+const MAX_VERIFIED_CLOSURE_CACHE = 16_384;
+const CLOSURE_VERIFY_CONCURRENCY = 16;
+
+interface VerifiedClosureStats {
+  readonly complete: boolean;
+  readonly maxSubDepth: number;
+  readonly maxSubRefHops: number;
+}
+
+async function runBounded<T>(
+  items: readonly T[],
+  concurrency: number,
+  fn: (item: T) => Promise<void>,
+): Promise<void> {
+  if (items.length === 0) return;
+  let index = 0;
+  let firstError: unknown;
+  let hasError = false;
+  const workerCount = Math.min(concurrency, items.length);
+  await Promise.all(
+    Array.from({ length: workerCount }, async () => {
+      while (!hasError) {
+        const current = index++;
+        if (current >= items.length) return;
+        try {
+          await fn(items[current]!);
+        } catch (error) {
+          if (!hasError) {
+            hasError = true;
+            firstError = error;
+          }
+          return;
+        }
+      }
+    }),
+  );
+  if (hasError) throw firstError;
+}
+
+function collectDagCborCids(val: unknown, subDepth: number, out: CID[]): void {
+  if (subDepth > bundleLimits.depth) {
+    throw new HubError(
+      400,
+      "INVALID_REQUEST",
+      `DAG-CBOR nesting depth exceeds limit (${bundleLimits.depth}).`,
+    );
+  }
+  const linked = CID.asCID(val);
+  if (linked) {
+    out.push(linked);
+    return;
+  }
+  if (Array.isArray(val)) {
+    for (const item of val) collectDagCborCids(item, subDepth + 1, out);
+  } else if (val && typeof val === "object" && !(val instanceof Uint8Array)) {
+    for (const item of Object.values(val)) {
+      collectDagCborCids(item, subDepth + 1, out);
+    }
+  }
+}
 
 interface PersistedIdempotencyEntry extends HubHeadReceipt {
   requestHash?: string;
@@ -435,6 +495,11 @@ export class HubEngine {
   private readonly requestTtlMs: number;
   private readonly stagingTtlMs: number;
   private readonly stagedBlocks = new Map<string, number>();
+  private readonly verifiedClosures = new Map<
+    string,
+    { maxSubDepth: number; maxSubRefHops: number }
+  >();
+  private gcEpoch = 0;
   private readonly now: () => number;
   private readonly onBlocksGet: ((cids: string[]) => void) | undefined;
   private writeChain: Promise<void> = Promise.resolve();
@@ -515,6 +580,35 @@ export class HubEngine {
 
   get joinNonceCacheSize(): number {
     return this.joinNonceCache.size;
+  }
+
+  get verifiedClosureCacheSize(): number {
+    return this.verifiedClosures.size;
+  }
+
+  private getCachedClosure(
+    key: string,
+  ): { maxSubDepth: number; maxSubRefHops: number } | undefined {
+    const entry = this.verifiedClosures.get(key);
+    if (!entry) return undefined;
+    this.verifiedClosures.delete(key);
+    this.verifiedClosures.set(key, entry);
+    return entry;
+  }
+
+  private setCachedClosure(
+    key: string,
+    stats: { maxSubDepth: number; maxSubRefHops: number },
+  ): void {
+    if (this.verifiedClosures.has(key)) {
+      this.verifiedClosures.delete(key);
+    } else if (this.verifiedClosures.size >= MAX_VERIFIED_CLOSURE_CACHE) {
+      const oldestKey = this.verifiedClosures.keys().next().value;
+      if (oldestKey !== undefined) {
+        this.verifiedClosures.delete(oldestKey);
+      }
+    }
+    this.verifiedClosures.set(key, stats);
   }
 
   setBoundListenAddress(host: string, port: number): void {
@@ -1348,9 +1442,16 @@ export class HubEngine {
     rootCid: CID,
     missing: Set<string>,
     visited: Set<string>,
-    depth = 0,
-    refHops = 0,
-  ): Promise<void> {
+    options: {
+      useCache: boolean;
+      cacheEpoch?: number;
+      inFlight?: Map<string, Promise<VerifiedClosureStats>>;
+      depth?: number;
+      refHops?: number;
+    } = { useCache: false },
+  ): Promise<VerifiedClosureStats> {
+    const depth = options.depth ?? 0;
+    const refHops = options.refHops ?? 0;
     if (depth > bundleLimits.depth) {
       throw new HubError(
         400,
@@ -1367,90 +1468,164 @@ export class HubEngine {
     }
     const cid = rootCid.toV1();
     const key = cid.toString();
-    if (visited.has(key)) return;
     visited.add(key);
-    if (!(await this.hasLocalBlock(cid))) {
-      missing.add(key);
-      return;
+
+    const checkStatsLimits = (stats: {
+      maxSubDepth: number;
+      maxSubRefHops: number;
+    }): void => {
+      if (depth + stats.maxSubDepth > bundleLimits.depth) {
+        throw new HubError(
+          400,
+          "INVALID_REQUEST",
+          `DAG depth exceeds limit (${bundleLimits.depth}).`,
+        );
+      }
+      if (refHops + stats.maxSubRefHops > 256) {
+        throw new HubError(
+          400,
+          "INVALID_REQUEST",
+          "Bundle CID reference chain depth exceeds limit (256).",
+        );
+      }
+    };
+
+    if (options.useCache) {
+      const cached = this.getCachedClosure(key);
+      if (cached) {
+        checkStatsLimits(cached);
+        return {
+          complete: true,
+          maxSubDepth: cached.maxSubDepth,
+          maxSubRefHops: cached.maxSubRefHops,
+        };
+      }
     }
-    const bytes = await reader.block.get(key);
-    if (cid.code === dagPb.code) {
-      let node: dagPb.PBNode;
-      try {
-        node = dagPb.decode(bytes);
-      } catch {
-        throw new HubError(
-          400,
-          "INVALID_REQUEST",
-          `Invalid DAG-PB block ${key}.`,
-        );
+
+    const inFlight =
+      options.inFlight ?? new Map<string, Promise<VerifiedClosureStats>>();
+    const existingWork = inFlight.get(key);
+    if (existingWork) {
+      const stats = await existingWork;
+      checkStatsLimits(stats);
+      return stats;
+    }
+
+    const work = (async (): Promise<VerifiedClosureStats> => {
+      if (!(await this.hasLocalBlock(cid))) {
+        missing.add(key);
+        return { complete: false, maxSubDepth: 0, maxSubRefHops: 0 };
       }
-      for (const link of node.Links) {
-        await this.verifyBlockClosurePresent(
-          reader,
-          link.Hash,
-          missing,
-          visited,
-          depth + 1,
-          refHops,
-        );
-      }
-      const referencedCids = await extractBundleReferencedCids(
-        reader,
-        cid,
-        node,
-      );
-      for (const refCid of referencedCids) {
-        await this.verifyBlockClosurePresent(
-          reader,
-          refCid,
-          missing,
-          visited,
-          0,
-          refHops + 1,
-        );
-      }
-    } else if (cid.code === dagCbor.code) {
-      let decoded: unknown;
-      try {
-        decoded = dagCbor.decode(bytes);
-      } catch {
-        throw new HubError(
-          400,
-          "INVALID_REQUEST",
-          `Invalid DAG-CBOR block ${key}.`,
-        );
-      }
-      const scan = async (val: unknown, subDepth: number): Promise<void> => {
-        if (subDepth > bundleLimits.depth) {
+      const bytes = await reader.block.get(key);
+      let complete = true;
+      let maxSubDepth = 0;
+      let maxSubRefHops = 0;
+      const cacheEpoch = options.cacheEpoch ?? this.gcEpoch;
+
+      if (cid.code === dagPb.code) {
+        let node: dagPb.PBNode;
+        try {
+          node = dagPb.decode(bytes);
+        } catch {
           throw new HubError(
             400,
             "INVALID_REQUEST",
-            `DAG-CBOR nesting depth exceeds limit (${bundleLimits.depth}).`,
+            `Invalid DAG-PB block ${key}.`,
           );
         }
-        const linked = CID.asCID(val);
-        if (linked) {
-          await this.verifyBlockClosurePresent(
-            reader,
-            linked,
-            missing,
-            visited,
-            depth + 1,
-            refHops,
+        await runBounded(
+          node.Links,
+          CLOSURE_VERIFY_CONCURRENCY,
+          async (link) => {
+            const child = await this.verifyBlockClosurePresent(
+              reader,
+              link.Hash,
+              missing,
+              visited,
+              {
+                useCache: options.useCache,
+                cacheEpoch,
+                inFlight,
+                depth: depth + 1,
+                refHops,
+              },
+            );
+            if (!child.complete) complete = false;
+            maxSubDepth = Math.max(maxSubDepth, child.maxSubDepth + 1);
+            maxSubRefHops = Math.max(maxSubRefHops, child.maxSubRefHops);
+          },
+        );
+        const referencedCids = await extractBundleReferencedCids(
+          reader,
+          cid,
+          node,
+        );
+        await runBounded(
+          referencedCids,
+          CLOSURE_VERIFY_CONCURRENCY,
+          async (refCid) => {
+            const child = await this.verifyBlockClosurePresent(
+              reader,
+              refCid,
+              missing,
+              visited,
+              {
+                useCache: options.useCache,
+                cacheEpoch,
+                inFlight,
+                depth: 0,
+                refHops: refHops + 1,
+              },
+            );
+            if (!child.complete) complete = false;
+            maxSubRefHops = Math.max(maxSubRefHops, child.maxSubRefHops + 1);
+          },
+        );
+      } else if (cid.code === dagCbor.code) {
+        let decoded: unknown;
+        try {
+          decoded = dagCbor.decode(bytes);
+        } catch {
+          throw new HubError(
+            400,
+            "INVALID_REQUEST",
+            `Invalid DAG-CBOR block ${key}.`,
           );
-        } else if (Array.isArray(val)) {
-          for (const item of val) await scan(item, subDepth + 1);
-        } else if (
-          val &&
-          typeof val === "object" &&
-          !(val instanceof Uint8Array)
-        ) {
-          for (const item of Object.values(val)) await scan(item, subDepth + 1);
         }
-      };
-      await scan(decoded, 0);
-    }
+        const linkedCids: CID[] = [];
+        collectDagCborCids(decoded, 0, linkedCids);
+        await runBounded(
+          linkedCids,
+          CLOSURE_VERIFY_CONCURRENCY,
+          async (linked) => {
+            const child = await this.verifyBlockClosurePresent(
+              reader,
+              linked,
+              missing,
+              visited,
+              {
+                useCache: options.useCache,
+                cacheEpoch,
+                inFlight,
+                depth: depth + 1,
+                refHops,
+              },
+            );
+            if (!child.complete) complete = false;
+            maxSubDepth = Math.max(maxSubDepth, child.maxSubDepth + 1);
+            maxSubRefHops = Math.max(maxSubRefHops, child.maxSubRefHops);
+          },
+        );
+      }
+
+      if (options.useCache && complete && this.gcEpoch === cacheEpoch) {
+        this.setCachedClosure(key, { maxSubDepth, maxSubRefHops });
+      }
+      return { complete, maxSubDepth, maxSubRefHops };
+    })();
+
+    inFlight.set(key, work);
+    return work;
   }
 
   async mutateFs(
@@ -1580,52 +1755,83 @@ export class HubEngine {
     }
 
     const requestHash = hashFsMutationOps(parsedOps.map(({ op }) => op));
+    const scopedKey = `${callerPublicKey}:${idempotencyKey}`;
+
+    const checkIdempotency = (): HubHeadReceipt | undefined => {
+      const existingReceipt = this.state.idempotency[scopedKey];
+      if (!existingReceipt) return undefined;
+      if (
+        existingReceipt.requestHash !== undefined &&
+        existingReceipt.requestHash !== requestHash
+      ) {
+        throw new HubError(
+          409,
+          "IDEMPOTENCY_KEY_CONFLICT",
+          "Idempotency key was already used with a different mutation payload.",
+          { idempotencyKey },
+        );
+      }
+      return {
+        seq: existingReceipt.seq,
+        headCid: existingReceipt.headCid,
+      };
+    };
+
+    const fastReceipt = checkIdempotency();
+    if (fastReceipt) return fastReceipt;
+
+    const targetCids: CID[] = [];
+    for (const { op } of parsedOps) {
+      if (op.op === "set") targetCids.push(CID.parse(op.targetCid));
+    }
+
+    const verifyTargets = async (): Promise<Set<string>> => {
+      const missing = new Set<string>();
+      const visited = new Set<string>();
+      if (targetCids.length > 0) {
+        const cacheEpoch = this.gcEpoch;
+        const inFlight = new Map<string, Promise<VerifiedClosureStats>>();
+        await this.withReadStore(async (reader) => {
+          await runBounded(
+            targetCids,
+            CLOSURE_VERIFY_CONCURRENCY,
+            async (cid) => {
+              await this.verifyBlockClosurePresent(
+                reader,
+                cid,
+                missing,
+                visited,
+                { useCache: true, cacheEpoch, inFlight },
+              );
+            },
+          );
+        });
+      }
+      if (missing.size > 0) {
+        throw new HubError(
+          422,
+          "MISSING_BLOCKS",
+          `Missing ${missing.size} referenced block(s) on Hub.`,
+          { missingCids: [...missing] },
+        );
+      }
+      return visited;
+    };
+
+    // Verify immutable DAG closure OUTSIDE the write lock so large publishes never starve other writers.
+    const preLockGcEpoch = this.gcEpoch;
+    let visited = await verifyTargets();
 
     return this.withWriteLock(async () => {
       await this.requireMember(callerPublicKey, "write");
-      const scopedKey = `${callerPublicKey}:${idempotencyKey}`;
-      const existingReceipt = this.state.idempotency[scopedKey];
-      if (existingReceipt) {
-        if (
-          existingReceipt.requestHash !== undefined &&
-          existingReceipt.requestHash !== requestHash
-        ) {
-          throw new HubError(
-            409,
-            "IDEMPOTENCY_KEY_CONFLICT",
-            "Idempotency key was already used with a different mutation payload.",
-            { idempotencyKey },
-          );
-        }
-        return {
-          seq: existingReceipt.seq,
-          headCid: existingReceipt.headCid,
-        };
+      const existingReceipt = checkIdempotency();
+      if (existingReceipt) return existingReceipt;
+
+      if (this.gcEpoch !== preLockGcEpoch) {
+        visited = await verifyTargets();
       }
 
       return this.withReadStore(async (reader) => {
-        // Verify full DAG closure exists locally for every set targetCid.
-        const missing = new Set<string>();
-        const visited = new Set<string>();
-        for (const { op } of parsedOps) {
-          if (op.op === "set") {
-            await this.verifyBlockClosurePresent(
-              reader,
-              CID.parse(op.targetCid),
-              missing,
-              visited,
-            );
-          }
-        }
-        if (missing.size > 0) {
-          throw new HubError(
-            422,
-            "MISSING_BLOCKS",
-            `Missing ${missing.size} referenced block(s) on Hub.`,
-            { missingCids: [...missing] },
-          );
-        }
-
         const { snapshot } = await this.loadHeadAndSnapshot();
         const currentFsRoot = snapshot.fsRootCid.toV1();
 
@@ -1768,6 +1974,7 @@ export class HubEngine {
           CID.parse(this.state.headCid),
           missing,
           reachable,
+          { useCache: false },
         );
       });
       if (missing.size > 0) {
@@ -1799,9 +2006,17 @@ export class HubEngine {
         const full = join(blocksDir, name);
         const info = await stat(full);
         if (!info.isFile()) continue;
+        if (removedBlocks === 0) {
+          this.gcEpoch += 1;
+          this.verifiedClosures.clear();
+        }
         await unlink(full);
         removedBlocks += 1;
         reclaimedBytes += info.size;
+      }
+      if (removedBlocks > 0) {
+        this.gcEpoch += 1;
+        this.verifiedClosures.clear();
       }
       return { removedBlocks, reclaimedBytes };
     });

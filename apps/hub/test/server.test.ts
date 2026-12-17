@@ -18,7 +18,7 @@ import * as dagPb from "@ipld/dag-pb";
 import { CID } from "multiformats/cid";
 import * as rawCodec from "multiformats/codecs/raw";
 import { sha256 } from "multiformats/hashes/sha2";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { openBundle, type BundleType } from "@ipab/bundle";
 import { generateKeyPair } from "@ipab/hub-protocol/crypto";
 import { requireAccountOnly } from "@ipab/hub-protocol/node/protected-files";
@@ -1973,6 +1973,155 @@ describe(
         IPAB_HUB_OWNER_KEY_FILE: ownerKeyPath,
       });
       await expect(requireAccountOnly(ownerKeyPath)).resolves.toBeUndefined();
+    });
+
+    it("caches verified immutable DAG closures, verifies outside write lock, and invalidates cache on GC (ARCH-051)", async () => {
+      const dir = await makeTempDir();
+      const hubDir = join(dir, "hub-arch051");
+      const owner = await createIdentity();
+      await initHub({ hubDir, name: "ARCH-051 Hub", ownerIdentity: owner });
+
+      let nowMs = Date.now();
+      const server = await startHubServer({
+        hubDir,
+        host: "127.0.0.1",
+        port: 0,
+        stagingTtlMs: 1000,
+        now: () => nowMs,
+      });
+
+      try {
+        // Build a shared diamond DAG-PB + raw leaf blocks + an orphan block
+        const sharedLeaf = await rawBlock("shared-leaf-content");
+        const leaf2 = await rawBlock("leaf-2-content");
+        const orphan = await rawBlock("orphan-to-reclaim");
+        const parentBytes = dagPb.encode({
+          Links: [
+            {
+              Name: "a",
+              Hash: sharedLeaf.cid,
+              Tsize: sharedLeaf.bytes.byteLength,
+            },
+            {
+              Name: "b",
+              Hash: sharedLeaf.cid,
+              Tsize: sharedLeaf.bytes.byteLength,
+            },
+            { Name: "c", Hash: leaf2.cid, Tsize: leaf2.bytes.byteLength },
+          ],
+        });
+        const parentCid = CID.createV1(
+          dagPb.code,
+          await sha256.digest(parentBytes),
+        );
+
+        await server.engine.putBlocksCar(
+          owner.publicKey,
+          encodeBlocksToCar([
+            sharedLeaf,
+            leaf2,
+            orphan,
+            { cid: parentCid, bytes: parentBytes },
+          ]),
+        );
+
+        // First mutateFs verifies the full DAG closure and populates verifiedClosureCache
+        expect(server.engine.verifiedClosureCacheSize).toBe(0);
+        await server.engine.mutateFs(owner.publicKey, {
+          idempotencyKey: "m1",
+          ops: [
+            {
+              op: "set",
+              path: "dag/first",
+              expectedCid: null,
+              targetCid: parentCid.toString(),
+            },
+          ],
+        });
+        expect(server.engine.verifiedClosureCacheSize).toBeGreaterThanOrEqual(
+          3,
+        );
+
+        // Second mutateFs referencing the SAME immutable parentCid hits verifiedClosureCache:
+        // zero disk reads for leaf blocks, and parentCid is read at most once (by applyUnixfsMutations for Tsize)
+        const targetBlockReads: string[] = [];
+        const trackedCids = new Set([
+          parentCid.toString(),
+          sharedLeaf.cid.toString(),
+          leaf2.cid.toString(),
+        ]);
+        const origScope = server.engine.store.scope.bind(server.engine.store);
+        const scopeSpy = vi
+          .spyOn(server.engine.store, "scope")
+          .mockImplementation(() => {
+            const scoped = origScope();
+            const origGet = scoped.block.get.bind(scoped.block);
+            scoped.block.get = (async (cidStr: string) => {
+              if (trackedCids.has(cidStr)) targetBlockReads.push(cidStr);
+              return origGet(cidStr);
+            }) as typeof scoped.block.get;
+            return scoped;
+          });
+        try {
+          await server.engine.mutateFs(owner.publicKey, {
+            idempotencyKey: "m2",
+            ops: [
+              {
+                op: "set",
+                path: "dag/second",
+                expectedCid: null,
+                targetCid: parentCid.toString(),
+              },
+            ],
+          });
+          expect(targetBlockReads).not.toContain(sharedLeaf.cid.toString());
+          expect(targetBlockReads).not.toContain(leaf2.cid.toString());
+          expect(
+            targetBlockReads.filter((cid) => cid === parentCid.toString()),
+          ).toHaveLength(1);
+        } finally {
+          scopeSpy.mockRestore();
+        }
+
+        // GC reclaiming orphan block clears verifiedClosureCache and bumps gcEpoch
+        nowMs += 5_000;
+        const gcRes = await server.engine.gc();
+        expect(gcRes.removedBlocks).toBeGreaterThanOrEqual(1);
+        expect(server.engine.verifiedClosureCacheSize).toBe(0);
+
+        // Subsequent mutateFs re-verifies cleanly and repopulates cache
+        await server.engine.mutateFs(owner.publicKey, {
+          idempotencyKey: "m3",
+          ops: [
+            {
+              op: "set",
+              path: "dag/third",
+              expectedCid: null,
+              targetCid: parentCid.toString(),
+            },
+          ],
+        });
+        expect(server.engine.verifiedClosureCacheSize).toBeGreaterThanOrEqual(
+          3,
+        );
+
+        // Fast-path idempotency replay returns same receipt without advancing seq
+        const seqBeforeReplay = server.engine.seq;
+        const replay = await server.engine.mutateFs(owner.publicKey, {
+          idempotencyKey: "m3",
+          ops: [
+            {
+              op: "set",
+              path: "dag/third",
+              expectedCid: null,
+              targetCid: parentCid.toString(),
+            },
+          ],
+        });
+        expect(replay.seq).toBe(seqBeforeReplay);
+      } finally {
+        await server.close();
+      }
     });
   },
 );

@@ -249,9 +249,12 @@ writable Swarm Target URIs. Layer 0 `@ipab/app-sdk` and Layer 1
     `Codec.save` (preserving untouched files by their original UnixFS links,
     including control files and metadata).
   - When `target?.writable === true`, atomically CAS-writes that Content Bundle
-    CID directly to the bound Swarm Path and updates `target.baseCid` on
-    success. When `target` is absent or read-only, retains the local Checkpoint
-    Bundle CID (`uri: null`).
+    CID directly to the bound Swarm Path (or, when the opened URI points to an
+    Artifact path created via `ipab fs publish`, publishes a new Artifact
+    version wrapping the saved Content Bundle CID with `previous` pointing to
+    the prior Artifact CID) and updates `target.baseCid` on success. When
+    `target` is absent or read-only, retains the local Checkpoint Bundle CID
+    (`uri: null`).
   - Returns a discriminated `OpenSaveResult` with `isError: false`:
     - `saved`: `{ status: "saved", bundleCid, revision, uri }` — advances
       `confirmedCid` to `bundleCid`, clears `dirty`, clears any pending draft,

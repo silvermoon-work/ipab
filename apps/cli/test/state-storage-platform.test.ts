@@ -18,6 +18,8 @@ const disk = vi.hoisted(() => ({
       uid: number;
       nlink: number;
       data: Buffer;
+      dev?: number;
+      ino?: number;
     }
   >(),
   handles: new Map<number, string>(),
@@ -74,6 +76,8 @@ vi.mock("node:fs", async (original) => {
         if (property === "size") return found.data.length;
         if (property === "mode" || property === "uid" || property === "nlink")
           return found[property];
+        if (property === "dev" && found.dev !== undefined) return found.dev;
+        if (property === "ino" && found.ino !== undefined) return found.ino;
         const value: unknown = Reflect.get(target, property, receiver);
         return value;
       },
@@ -227,6 +231,75 @@ describe("cross-platform state storage preflight", { tags: ["mock"] }, () => {
     disk.canonical.set(path, "C:\\other\\state");
     expect(() => prepareStateStorage(path)).toThrow("account-only");
     expect(disk.acl).not.toHaveBeenCalled();
+  });
+
+  it("accepts Windows 8.3 short-name aliases on regular ancestors while rejecting redirects and reserved aliases", () => {
+    disk.platform = "win32";
+    const shortParent = "C:\\Users\\LEESCO~1.RED\\AppData\\Local\\Temp";
+    const realParent = "C:\\Users\\leescott.REDMOND\\AppData\\Local\\Temp";
+    const shortRoot = join(shortParent, "ipab-test", "state");
+
+    const seedRegular = (path: string, ino: number) => {
+      disk.entries.set(path, {
+        directory: true,
+        mode: 0o700,
+        uid: 1,
+        nlink: 1,
+        data: Buffer.alloc(0),
+        dev: 1,
+        ino,
+      });
+    };
+    seedRegular("C:\\Users", 10);
+    seedRegular("C:\\Users\\LEESCO~1.RED", 20);
+    seedRegular("C:\\Users\\leescott.REDMOND", 20);
+    seedRegular("C:\\Users\\LEESCO~1.RED\\AppData", 30);
+    seedRegular("C:\\Users\\LEESCO~1.RED\\AppData\\Local", 40);
+    seedRegular(shortParent, 50);
+    disk.canonical.set(shortParent, realParent);
+    disk.canonical.set(
+      "C:\\Users\\LEESCO~1.RED",
+      "C:\\Users\\leescott.REDMOND",
+    );
+
+    // Nonexistent state directory under a Windows 8.3 short-name ancestor succeeds.
+    expect(prepareStateStorage(shortRoot)).toBe(
+      join(shortRoot, "state.sqlite"),
+    );
+    disk.canonical.set(shortRoot, join(realParent, "ipab-test", "state"));
+    expect(() => {
+      verifyStateStorage(shortRoot);
+    }).not.toThrow();
+
+    // Reserved directory accessed via 8.3 short-name alias is still rejected.
+    expect(() =>
+      prepareStateStorage("C:\\Users\\LEESCO~1.RED", {
+        USERPROFILE: "C:\\Users\\leescott.REDMOND",
+      }),
+    ).toThrow("account-only");
+
+    // Cross-drive / SUBST alias is rejected even if a segment looks like 8.3.
+    seedRegular("X:\\Users\\LEESCO~1.RED", 20);
+    disk.canonical.set(
+      "X:\\Users\\LEESCO~1.RED",
+      "C:\\Users\\leescott.REDMOND",
+    );
+    expect(() => prepareStateStorage("X:\\Users\\LEESCO~1.RED\\state")).toThrow(
+      "account-only",
+    );
+
+    // Reparse point with an 8.3-shaped name pointing to a different directory (different ino) is rejected.
+    disk.entries.get("C:\\Users\\LEESCO~1.RED")!.ino = 999;
+    expect(() =>
+      prepareStateStorage(join(shortParent, "other", "state")),
+    ).toThrow("account-only");
+
+    // Symlink/junction with an 8.3-shaped name (not a directory) is rejected.
+    disk.entries.get("C:\\Users\\LEESCO~1.RED")!.ino = 20;
+    disk.entries.get("C:\\Users\\LEESCO~1.RED")!.directory = false;
+    expect(() =>
+      prepareStateStorage(join(shortParent, "other", "state")),
+    ).toThrow("account-only");
   });
 
   it("reinspects Windows state after sealing and refuses repeated or failed ACL repair", () => {

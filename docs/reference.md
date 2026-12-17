@@ -95,7 +95,7 @@ Hub Swarm 的成员资料（单机 `local` 直接使用账号资料，不支持
 
 ### 共享文件系统与发布（`ipab fs`）
 
-自 State v7 起，Swarm HEAD 直接指向 UnixFS 根目录（`dag-pb`）。`ipab fs`
+Swarm HEAD 直接指向 UnixFS 根目录（`dag-pb`）。`ipab fs`
 统一承载原始路径操作、通用导出、搜索与 Artifact 版本链发布：
 
 ```sh
@@ -921,14 +921,11 @@ ipab daemon run      # 前台运行（不支持 --json）
 
 ## 会话、运行历史与隐私
 
-`ipab session` 统一管理活跃运行态会话与已归档历史记录（对齐 SessionStatus v2
-8 状态模型：`starting`、`active`、`detached`、`disconnected`、`closing`、`finished`、
+`ipab session` 统一管理活跃运行态会话与已归档历史记录（8 种 SessionStatus
+状态：`starting`、`active`、`detached`、`disconnected`、`closing`、`finished`、
 `interrupted`、`crashed`）。新建 Session 直接沿用所属 Run 的规范 UUID
-（`sessionId === runId`），不再分配新的 `sN` 编号；运行期、历史视图、CLI、
-Daemon HTTP、MCP、系统控制台与浏览器链接全程共享同一 UUID。已迁移的旧 `sN`
-编号仅保留用于向后兼容查找（返回值统一规范化为 UUID），访问旧浏览器链接
-`GET /ui/sessions/:legacyId` 会校验 token 后返回 `302` 重定向至
-`/ui/sessions/<canonicalUuid>`。
+（`sessionId === runId`）；运行期、历史视图、CLI、Daemon HTTP、MCP、
+系统控制台与浏览器链接全程共享同一 UUID。
 
 ```sh
 ipab session list [--all] [--status STATUS] [--app APP] [--since RFC3339] [--until RFC3339] [--limit N] [--before ID]

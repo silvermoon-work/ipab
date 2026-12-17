@@ -547,7 +547,9 @@ export class Retention {
       (async () => {
         await this.lock("pin", signal, () => {
           this.transaction(() => {
-            this.phase(root, "pin-pending", "pins");
+            if (this.pinPhase(root, "pins") !== "pinned") {
+              this.phase(root, "pin-pending", "pins");
+            }
           });
         });
         await this.runPrepare("pin", root, signal, port, false);
@@ -571,7 +573,9 @@ export class Retention {
       (async () => {
         await this.lock("pinDirect", signal, () => {
           this.transaction(() => {
-            this.phase(root, "pin-pending", "direct_pins");
+            if (this.pinPhase(root, "direct_pins") !== "pinned") {
+              this.phase(root, "pin-pending", "direct_pins");
+            }
           });
         });
         await this.runPrepare("pinDirect", root, signal, port, true);

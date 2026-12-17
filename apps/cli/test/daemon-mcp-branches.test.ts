@@ -1655,10 +1655,17 @@ describe("daemon-mcp dispatchTool branch coverage", { tags: ["unit"] }, () => {
       "No matching sessions",
     );
 
+    await expect(
+      server.dispatchTool("session_call", {
+        sessionId: "s-ro",
+        tool: "fail",
+        arguments: "not-a-record",
+      }),
+    ).rejects.toMatchObject({ code: "VALIDATION_ERROR" });
+
     const called = await server.dispatchTool("session_call", {
       sessionId: "s-ro",
       tool: "fail",
-      arguments: "not-a-record",
     });
     expect(called.isError).toBe(true);
     expect(called).toEqual({
@@ -1669,10 +1676,17 @@ describe("daemon-mcp dispatchTool branch coverage", { tags: ["unit"] }, () => {
       },
     });
 
+    await expect(
+      server.dispatchTool("session_ui_call", {
+        sessionId: "s-ro",
+        tool: "fail",
+        arguments: "not-a-record",
+      }),
+    ).rejects.toMatchObject({ code: "VALIDATION_ERROR" });
+
     const uiCalled = await server.dispatchTool("session_ui_call", {
       sessionId: "s-ro",
       tool: "fail",
-      arguments: "not-a-record",
     });
     expect(uiCalled.isError).toBe(true);
 
@@ -2295,21 +2309,36 @@ describe(
         ).isError,
       ).toBeFalsy();
 
-      // HostError with details (L1259)
+      // HostError with details (L1259) and trailing CLI help text stripping
       const { backend: errDetailsBackend } = createStubBackend({
         backend: {
           swarmList: () =>
             Promise.reject(
-              new HostError("with details", 1, "CONFLICT", "hub", {
-                field: "x",
-              }),
+              new HostError(
+                "with details Run ipab --help.",
+                1,
+                "CONFLICT",
+                "hub",
+                {
+                  field: "x",
+                },
+              ),
             ),
+          fsLs: () =>
+            Promise.resolve({ swarm: "local", path: "", entries: [] }),
         },
       });
       const errDetailsServer = new DaemonMcpServer({
         backend: errDetailsBackend,
         enableJsonResponse: true,
       });
+      const rootLsEmpty = await errDetailsServer.dispatchTool("fs_ls", {});
+      expect((rootLsEmpty.content[0] as { text?: string }).text).toContain(
+        "at / in local",
+      );
+      expect((rootLsEmpty.content[0] as { text?: string }).text).not.toContain(
+        "at  in",
+      );
       await expect(
         errDetailsServer.dispatchTool("swarm_list", {}),
       ).rejects.toThrow("with details");
@@ -2347,6 +2376,9 @@ describe(
         }),
       });
       expect(errCall.status).toBe(200);
+      const errCallText = await errCall.text();
+      expect(errCallText).toContain("with details");
+      expect(errCallText).not.toContain("Run ipab --help.");
       await errDetailsServer.close();
 
       // HTTP batch array initialize (L1290 Array.isArray(body))

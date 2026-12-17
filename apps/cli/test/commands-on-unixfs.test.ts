@@ -49,8 +49,8 @@ import {
 } from "../src/swarm-fs-core.js";
 import {
   legacySwarmMetaType,
-  legacyV7SwarmRootType,
   swarmMetaType,
+  swarmRootType,
   type SwarmMeta,
 } from "../src/swarm-meta.js";
 import { templateSchema } from "../src/template-definition.js";
@@ -247,16 +247,14 @@ async function createV7RootSnapshot(
   includeSkillPath = true,
 ): Promise<{ rootCid: string; snapshot: Snapshot }> {
   const rootValue: Record<string, unknown> = {
-    v: 7,
     configUrl: REMOTE_SWARM_URL,
+    appPath: meta.appPath,
+    bindingPath: meta.bindingPath,
+    skillPath: meta.skillPath ?? "ipab/skills",
     templatePath: meta.templatePath,
-    registryPath: meta.registryPath,
-    ...(includeSkillPath && meta.skillPath
-      ? { skillPath: meta.skillPath }
-      : {}),
   };
   let rootCid = CID.parse(
-    await createJsonBundle(store, legacyV7SwarmRootType, rootValue),
+    await createJsonBundle(store, swarmRootType, rootValue),
   );
   for (const item of entries) {
     rootCid = (
@@ -265,7 +263,7 @@ async function createV7RootSnapshot(
   }
   const rootStr = rootCid.toV1().toString();
   const snapshot: Snapshot = {
-    v: 2,
+    v: 1,
     names: {},
     stateBundle: {
       meta: includeSkillPath
@@ -278,7 +276,6 @@ async function createV7RootSnapshot(
           },
       cid: rootStr,
       unixfsRoot: {
-        version: 7,
         entryFile: "entry.json",
         typeFile: ".bundle-type.yaml",
       },
@@ -421,7 +418,6 @@ describe("commands mapped onto Swarm UnixFS layer", { tags: ["unit"] }, () => {
         localHeader: vi.fn(() => Promise.resolve(undefined)),
         lazyPrivateSource: vi.fn(() => Promise.resolve()),
         invalidateSwarmHeader: vi.fn(),
-        prepareNamesPublication: vi.fn(() => Promise.resolve(rootCid)),
         missingContent,
       };
 
@@ -430,7 +426,7 @@ describe("commands mapped onto Swarm UnixFS layer", { tags: ["unit"] }, () => {
         env.context,
         REMOTE_SWARM_URL,
       );
-      expect(readCtx.isV7).toBe(true);
+      expect(readCtx.isUnixfs).toBe(true);
       expect(readCtx.rootCid).toBe(rootCid);
 
       const committed = await fs.commitSwarmPaths(
@@ -508,7 +504,6 @@ describe("commands mapped onto Swarm UnixFS layer", { tags: ["unit"] }, () => {
         localHeader: localHeaderSpy,
         lazyPrivateSource: lazySpy,
         invalidateSwarmHeader: vi.fn(),
-        prepareNamesPublication: vi.fn(),
         missingContent,
       });
 
@@ -762,55 +757,11 @@ describe("commands mapped onto Swarm UnixFS layer", { tags: ["unit"] }, () => {
     async () => {
       const env = createTestEnv();
       try {
-        const oldMetaCid = await createJsonBundle(env.store, swarmMetaType, {
-          templatePath: "ipab/templates",
-          registryPath: "ipab/registry",
-          skillPath: "ipab/skills",
-        });
-        const newMetaCid = await createJsonBundle(env.store, swarmMetaType, {
-          templatePath: "ipab/templates-v2",
-          registryPath: "ipab/registry",
-          skillPath: "ipab/skills",
-        });
         const noteCid = await createJsonBundle(env.store, NOTE_TYPE, {
           text: "hello",
         });
 
-        // 1. Legacy v2-v6 snapshot: publish ipab META --expect OLD_META_CID succeeds
-        const legacySnapshot: Snapshot = {
-          v: 2,
-          names: { ipab: CID.parse(oldMetaCid) },
-        };
-        const legacyHead = makeHeadState("bafylegacyroot");
-        vi.spyOn(swarmFsTransport, "pointer").mockResolvedValue(
-          legacyHead.head,
-        );
-        vi.spyOn(swarmFsTransport, "readSnapshot").mockResolvedValue(
-          legacySnapshot,
-        );
-        const prepareLegacySpy = vi
-          .spyOn(swarmFsTransport, "prepareNamesPublication")
-          .mockResolvedValue("bafylegacyroot2");
-        vi.spyOn(swarmFsTransport, "writeNamesHead").mockImplementation(
-          async (_ctx, _url, head, nextRoot, prevCid) =>
-            head.write(nextRoot, prevCid, "k"),
-        );
-        vi.spyOn(swarmFsTransport, "swarmHeader").mockResolvedValue(
-          makeFakeHeader(legacySnapshot, "bafylegacyroot2", "network"),
-        );
-
-        const updatedMeta = await publish(env.context, newMetaCid, {
-          swarm: REMOTE_SWARM_URL,
-          name: "ipab",
-          expect: oldMetaCid,
-        });
-        expect(updatedMeta).not.toBe(newMetaCid);
-        expect(prepareLegacySpy).toHaveBeenCalledTimes(1);
-        const passedNames = prepareLegacySpy.mock.calls[0]![3];
-        expect(passedNames.ipab?.toString()).toBe(updatedMeta);
-
-        // 2 & 3. v7 snapshot: normal path and `ipab` succeed; protected root metadata paths fail
-        vi.restoreAllMocks();
+        // UnixFS snapshot: normal path and `ipab` succeed; protected root metadata paths fail
         const { rootCid, snapshot } = await createV7RootSnapshot(env.store);
         let currentV7 = snapshot;
         const v7Head = makeHeadState(rootCid);
@@ -1171,14 +1122,14 @@ describe("commands mapped onto Swarm UnixFS layer", { tags: ["unit"] }, () => {
         skillPath: "ipab/skills",
       });
       const legacySnap: Snapshot = {
-        v: 2,
+        v: 1,
         names: {
           ipab: CID.parse(metaCid),
           [`ipab/registry/${schemaB}`]: CID.parse(appB),
           [`ipab/registry/${schemaA}`]: CID.parse(appA),
         },
       };
-      const noMetaSnap: Snapshot = { v: 2, names: {} };
+      const noMetaSnap: Snapshot = { v: 1, names: {} };
 
       // 1. swarmRegistrations refreshes once when cache lacks Meta and returns sorted list
       const regHeaderSpy = vi
@@ -1501,7 +1452,7 @@ describe("commands mapped onto Swarm UnixFS layer", { tags: ["unit"] }, () => {
         skillPath: "ipab/skills",
       });
       const legacySnap: Snapshot = {
-        v: 2,
+        v: 1,
         names: {
           ipab: CID.parse(metaCid),
           "ipab/templates/team/node": CID.parse(artNode),
@@ -1666,7 +1617,7 @@ describe("commands mapped onto Swarm UnixFS layer", { tags: ["unit"] }, () => {
         { templatePath: "ipab/templates", registryPath: "ipab/registry" },
       );
       const noSkillStateSnap: Snapshot = {
-        v: 2,
+        v: 1,
         names: {},
         stateBundle: {
           meta: {
@@ -1692,7 +1643,7 @@ describe("commands mapped onto Swarm UnixFS layer", { tags: ["unit"] }, () => {
         { templatePath: "ipab/templates", registryPath: "ipab/registry" },
       );
       const legacySnapNoSkill: Snapshot = {
-        v: 2,
+        v: 1,
         names: { ipab: CID.parse(legacyMetaNoSkill) },
       };
       refreshSpy.mockResolvedValueOnce(
@@ -1709,7 +1660,7 @@ describe("commands mapped onto Swarm UnixFS layer", { tags: ["unit"] }, () => {
         skillPath: "ipab/skills",
       });
       const nestedLegacySnap: Snapshot = {
-        v: 2,
+        v: 1,
         names: {
           ipab: CID.parse(fullMetaCid),
           "ipab/skills/global/nested/skill": CID.parse(artA),
@@ -1846,7 +1797,7 @@ describe("commands mapped onto Swarm UnixFS layer", { tags: ["unit"] }, () => {
         skillPath: "ipab/skills",
       });
       const legacySnap: Snapshot = {
-        v: 2,
+        v: 1,
         names: {
           ipab: CID.parse(metaCid),
           "ipab/skills/global/a": CID.parse(artA),

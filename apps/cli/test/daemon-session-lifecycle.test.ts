@@ -674,10 +674,9 @@ describe(
       const directory = await privateDirectory(workDir, "swarm-daemon");
       await writePrivate(directory, "sessions.json", {
         v: 1,
-        nextSessionNumber: 2,
         sessions: [
           {
-            sessionId: "s1",
+            sessionId: "run-1",
             mode: "open",
             origin: "daemon",
             status: "active",
@@ -705,8 +704,7 @@ describe(
       expect(sessions[0]!.status).toBe("interrupted");
       expect(sessions[0]!.reason?.code).toBe("daemon_restart_lost_process");
       expect(sessions[0]!.sessionId).toBe("run-1");
-      expect(sessions[0]!.legacySessionId).toBe("s1");
-      expect(registry.resolveSessionId("s1")).toBe("run-1");
+      expect(registry.resolveSessionId("run-1")).toBe("run-1");
       expect(sessions[0]!.pid).toBe(987654);
       await registry.shutdown();
     });
@@ -721,17 +719,16 @@ describe("Session exit attribution", { tags: ["unit"] }, () => {
     ["failed", 3, "crashed", "app_error", false],
     ["cancelled", null, "finished", "daemon_shutdown", true],
   ] as const)(
-    "uses a persisted %s Run as stronger legacy evidence",
+    "uses a persisted %s Run as stronger exit evidence on startup probe",
     async (status, appExitCode, expectedStatus, reason, shutdownIntent) => {
       workDir = await mkdtemp(join(tmpdir(), "session-run-migration-"));
       const directory = await privateDirectory(workDir, "swarm-daemon");
       await writePrivate(directory, "sessions.json", {
-        v: shutdownIntent ? 2 : 1,
-        nextSessionNumber: 2,
+        v: 1,
         sessions: [
           {
-            sessionId: "s1",
-            status: shutdownIntent ? "closing" : "crashed",
+            sessionId: "run-1",
+            status: shutdownIntent ? "closing" : "active",
             ...(shutdownIntent
               ? {
                   reason: {
@@ -778,9 +775,13 @@ describe("Session exit attribution", { tags: ["unit"] }, () => {
         getRunRecord: () => record,
       });
       await registry.init();
-      expect(registry.snapshotSession("s1")).toMatchObject({
+      expect(registry.snapshotSession("run-1")).toMatchObject({
         status: expectedStatus,
-        reason: { code: reason, source: "migration", exitCode: appExitCode },
+        reason: {
+          code: reason,
+          source: "startup_probe",
+          exitCode: appExitCode,
+        },
         endedAt: record.endedAt,
       });
       await registry.shutdown();
@@ -808,7 +809,7 @@ describe("Session exit attribution", { tags: ["unit"] }, () => {
       nextSessionNumber?: number;
       sessions: Array<{ status: string }>;
     }>(join(current.stateDir, "swarm-daemon"), "sessions.json");
-    expect(persisted?.v).toBe(3);
+    expect(persisted?.v).toBe(1);
     expect(persisted?.nextSessionNumber).toBeUndefined();
     expect(persisted?.sessions[0]?.status).toBe("finished");
     await expect(
@@ -896,20 +897,18 @@ describe("Session exit attribution", { tags: ["unit"] }, () => {
     },
   );
 
-  it("migrates known legacy loss without losing checkpoints or inventing a saved output", async () => {
+  it("recovers non-terminal sessions on restart without losing checkpoints or inventing a saved output", async () => {
     workDir = await mkdtemp(
       join(tmpdir(), `status-migration-${randomUUID()}-`),
     );
     const directory = await privateDirectory(workDir, "swarm-daemon");
     await writePrivate(directory, "sessions.json", {
       v: 1,
-      nextSessionNumber: 3,
       sessions: [
         {
           sessionId: "s1",
-          status: "crashed",
+          status: "active",
           pid: 123,
-          error: "CLI channel stream disconnected.",
           checkpoints: [{ bundleCid: FAKE_BUNDLE_CID, revision: 4 }],
         },
         { sessionId: "s2", status: "active", pid: 456 },

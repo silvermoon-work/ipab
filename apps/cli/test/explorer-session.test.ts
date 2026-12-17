@@ -1,10 +1,9 @@
 import { describe, expect, it } from "vitest";
-import {
-  legacyV7SwarmRootType,
-  swarmStateType,
-} from "@ipab/bundle/swarm-state/contract";
+import { swarmRootType } from "@ipab/bundle/swarm-state/contract";
 import { encodeSchema } from "@ipab/bundle/data";
+import { CID } from "multiformats/cid";
 import { app, fixture, importFiles } from "./helpers.js";
+import { setUnixfsPath } from "../src/unixfs-tree.js";
 import { builtinContent } from "../src/builtins.js";
 import { ExplorerHost } from "../src/explorer-host.js";
 import { accountIdentity } from "../src/identity.js";
@@ -33,11 +32,7 @@ describe(
               ...baseBuiltins,
               defaults: new Map([
                 [
-                  (await encodeSchema(legacyV7SwarmRootType)).cid.toString(),
-                  fallbackAppCid,
-                ],
-                [
-                  (await encodeSchema(swarmStateType)).cid.toString(),
+                  (await encodeSchema(swarmRootType)).cid.toString(),
                   fallbackAppCid,
                 ],
               ]),
@@ -163,51 +158,28 @@ describe(
               ),
             ).toBeNull();
 
-            const v7State = await importFiles(f.store, {
+            const rootState = await importFiles(f.store, {
               ".bundle.yaml": JSON.stringify({
-                title: "V7 Swarm",
+                title: "Swarm Root",
                 entry: "entry.json",
                 type: ".bundle-type.yaml",
               }),
-              ".bundle-type.yaml": JSON.stringify(legacyV7SwarmRootType),
+              ".bundle-type.yaml": JSON.stringify(swarmRootType),
               "entry.json": JSON.stringify({
-                v: 7,
                 configUrl:
                   "https://example.invalid/v1/0123456789abcdef/0123456789abcdef",
-                templatePath: "ipab/template",
-                registryPath: "ipab/registry",
+                appPath: "ipab/apps",
+                bindingPath: "ipab/bindings",
                 skillPath: "ipab/skills",
+                templatePath: "ipab/templates",
               }),
             });
-            const v7Assoc = (await host.handle(
-              { operation: "association", cid: v7State },
+            const rootAssoc = (await host.handle(
+              { operation: "association", cid: rootState },
               signal,
             )) as { custom: boolean; appCid: string };
-            expect(v7Assoc.custom).toBe(false);
-            expect(v7Assoc.appCid).toBeTruthy();
-
-            const v6State = await importFiles(f.store, {
-              ".bundle.yaml": JSON.stringify({
-                title: "V6 Swarm",
-                entry: "entry.json",
-                type: ".bundle-type.yaml",
-              }),
-              ".bundle-type.yaml": JSON.stringify(swarmStateType),
-              "entry.json": JSON.stringify({
-                v: 6,
-                configUrl:
-                  "https://example.invalid/v1/0123456789abcdef/0123456789abcdef",
-                templatePath: "ipab/template",
-                registryPath: "ipab/registry",
-                skillPath: "ipab/skills",
-                names: {},
-              }),
-            });
-            const v6Assoc = (await host.handle(
-              { operation: "association", cid: v6State },
-              signal,
-            )) as { custom: boolean };
-            expect(v6Assoc.custom).toBe(false);
+            expect(rootAssoc.custom).toBe(false);
+            expect(rootAssoc.appCid).toBeTruthy();
 
             // Inspect operation on plain bundle
             const inspected = (await host.handle(
@@ -312,33 +284,26 @@ describe(
             releaseFetch();
             await expect(firstCheck).rejects.toThrow();
 
-            // v6 state with custom registry entry
-            const v6CustomState = await importFiles(f.store, {
-              ".bundle.yaml": JSON.stringify({
-                title: "V6 Custom Swarm",
-                entry: "entry.json",
-                type: ".bundle-type.yaml",
-              }),
-              ".bundle-type.yaml": JSON.stringify(swarmStateType),
-              "entry.json": JSON.stringify({
-                v: 6,
-                configUrl:
-                  "https://example.invalid/v1/0123456789abcdef/0123456789abcdef",
-                templatePath: "ipab/template",
-                registryPath: "ipab/registry",
-                skillPath: "ipab/skills",
-                names: {
-                  [`ipab/registry/${((await host.handle({ operation: "association", cid: v6State }, signal)) as { inputSchema: string }).inputSchema}`]:
-                    plainCid,
-                },
-              }),
-            });
-            const v6CustomAssoc = (await host.handle(
-              { operation: "association", cid: v6CustomState },
+            // Swarm Root with custom binding entry under bindingPath
+            const rootSchemaCid = (
+              await encodeSchema(swarmRootType)
+            ).cid.toString();
+            const customRoot = (
+              await setUnixfsPath(
+                f.store,
+                CID.parse(rootState),
+                `ipab/bindings/${rootSchemaCid}`,
+                CID.parse(plainCid),
+              )
+            ).newRootCid
+              .toV1()
+              .toString();
+            const customAssoc = (await host.handle(
+              { operation: "association", cid: customRoot },
               signal,
             )) as { custom: boolean; appCid: string };
-            expect(v6CustomAssoc.custom).toBe(true);
-            expect(v6CustomAssoc.appCid).toBe(plainCid);
+            expect(customAssoc.custom).toBe(true);
+            expect(customAssoc.appCid).toBe(plainCid);
 
             // sources operation returns empty list cleanly
             expect(await host.handle({ operation: "sources" }, signal)).toEqual(

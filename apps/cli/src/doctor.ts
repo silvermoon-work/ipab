@@ -237,7 +237,7 @@ async function stateSnapshot(file: string, signal?: AbortSignal) {
     "STATE_SNAPSHOT_BUSY",
   );
 }
-const V7_ROOT_META_NAMES = new Set([
+const SWARM_ROOT_META_NAMES = new Set([
   ".bundle.yaml",
   ".bundle-type.yaml",
   "entry.json",
@@ -408,7 +408,7 @@ async function inspectLocalSwarmDag(
   for (const link of headNode.Links) {
     if (!link.Name) continue;
     const childCid = link.Hash.toV1().toString();
-    if (V7_ROOT_META_NAMES.has(link.Name)) {
+    if (SWARM_ROOT_META_NAMES.has(link.Name)) {
       if (!(await isLocalClosureComplete(blocksDir, childCid, signal, cache))) {
         rootMetadataBroken = true;
       }
@@ -985,6 +985,13 @@ async function inspect(
   options.signal?.throwIfAborted();
   return report;
 }
+function formatSkillRepairAction(detail: string): string {
+  const trimmed = detail.trim().replace(/\.+$/, "");
+  const stripped = trimmed.replace(/^Bundled IPAB Skill\b[:\s]*/i, "");
+  return stripped
+    ? `Install/update bundled IPAB Skill: ${stripped}`
+    : "Install/update bundled IPAB Skill";
+}
 export async function doctorDevice(
   stateDir: string,
   env: NodeJS.ProcessEnv,
@@ -1006,7 +1013,7 @@ export async function doctorDevice(
         item.id === "identity"
           ? "Create missing protected HOME account identity"
           : item.id === "ipab-skill"
-            ? `Install/update bundled IPAB Skill: ${item.message}`
+            ? formatSkillRepairAction(item.message)
             : item.id === "local-swarm"
               ? `Repair Local Swarm HEAD & retention: ${item.message}`
               : "Create missing protected local state",
@@ -1101,7 +1108,7 @@ export function doctorText(report: DoctorReport): string {
       (item) => `${item.status.toUpperCase()} ${item.action}`,
     ),
     report.ready
-      ? "Local operations are ready. Optional Swarm readiness is shown above."
+      ? "Local operations are ready. Optional Swarm and System Console readiness is shown above."
       : "Not ready; resolve the reported issues.",
   ].join("\n");
 }

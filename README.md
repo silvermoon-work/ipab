@@ -205,7 +205,6 @@ ipab profile set --name "Alice (Work)" --swarm work
   纯单轨 `@ipab/open-sdk`、独立本地 Web App `@ipab/web-app-sdk`、
   `@ipab/bundle-preview-ui`）。SDK 的 App 侧薄运行时依赖并兼容重导出核心
   `@ipab/app-protocol`；CLI／Daemon 生产只依赖协议，不依赖 SDK 实现。
-  新协议候选尚未发布，跨仓 registry 验证须等待首次授权发布；ABI/wire 不变。
 - [`silvermoon-work/ipab-apps`](https://github.com/silvermoon-work/ipab-apps)：官方
   Apps（经 GitHub Releases 独立交付 `app.console.car` 等，用户按需下载导入并通
   过 `ipab config set console.cid <CID>` 启用 `builtin://console`；`skills/ipab`
@@ -240,8 +239,7 @@ ipab profile set --name "Alice (Work)" --swarm work
 - [App SDK 分层](docs/design-overview.md#app-sdk-分层) 与
   [标准 Open App 协议](docs/open-app.md)：开发面向 MCP Apps 与本地 Web
   的统一应用。
-- [Swarm Explorer](docs/swarm-explorer.md) 与
-  [Swarm Meta](docs/swarm-meta.md)：系统控制面与命名域元数据规范。
+- [Swarm Meta](docs/swarm-meta.md)：命名域元数据规范。
 - [正式版路线图与仓库拆分](docs/release-roadmap.md)：里程碑演进与交付边界。
 
 ---

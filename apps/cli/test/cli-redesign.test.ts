@@ -123,6 +123,26 @@ describe(
           expect(leafHelp, specPath).toContain("--json");
         }
       }
+
+      // Session subcommand help examples use canonical UUIDs, never legacy s1/s2 IDs
+      for (const sub of [
+        "session show",
+        "session note get",
+        "session note set",
+        "session note clear",
+        "session note history",
+        "session view",
+        "session call",
+        "session close",
+        "session kill",
+        "session rm",
+      ]) {
+        const sessionHelp = help(sub);
+        expect(sessionHelp, sub).not.toMatch(/\bs[12]\b/);
+        expect(sessionHelp, sub).toContain(
+          "550e8400-e29b-41d4-a716-446655440000",
+        );
+      }
     });
 
     it("I02: rejects all removed legacy commands and dead flags with exit code 2", () => {

@@ -133,6 +133,7 @@ export interface PreparedOpenTargetInfo {
   readonly path: string;
   readonly writable: boolean;
   readonly initialCid: string;
+  readonly isArtifact?: boolean;
 }
 
 export interface PreparedRun {
@@ -1536,7 +1537,6 @@ export class DaemonClient {
       ): Promise<{
         items: ConfigItem[];
         saved?: Partial<Record<ConfigKey, ConfigValue>>;
-        legacyRegistrationCount?: number;
         stateDir?: string;
       }>;
     },

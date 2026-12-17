@@ -1,8 +1,19 @@
 {
   "name": "@ipab/cli",
-  "version": "0.1.0-rc.25",
+  "version": "0.1.0",
   "private": false,
-  "description": "Node subprocess IPAB host.",
+  "description": "CLI, daemon, and MCP server for IPAB (InterPlanetary Artifact Bench).",
+  "keywords": [
+    "ipab",
+    "cli",
+    "daemon",
+    "mcp",
+    "mcp-apps",
+    "ai-agent",
+    "ipfs",
+    "content-addressed",
+    "artifact"
+  ],
   "type": "module",
   "license": "MIT",
   "repository": {

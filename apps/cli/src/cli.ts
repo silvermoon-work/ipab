@@ -310,8 +310,26 @@ function assertSwarmTargetConsistent(
   resolveSwarmUrl: (ref: string) => string,
 ): void {
   if (uriSwarm === undefined || flagSwarm === undefined) return;
-  const uriUrl = resolveSwarmUrl(uriSwarm);
-  const flagUrl = resolveSwarmUrl(flagSwarm);
+  let uriUrl: string | undefined;
+  let flagUrl: string | undefined;
+  try {
+    uriUrl = resolveSwarmUrl(uriSwarm);
+  } catch {
+    uriUrl = undefined;
+  }
+  try {
+    flagUrl = resolveSwarmUrl(flagSwarm);
+  } catch {
+    flagUrl = undefined;
+  }
+  if (uriUrl === undefined && flagUrl === undefined) {
+    if (uriSwarm !== flagSwarm) {
+      syntax(
+        `Target URI selects Swarm "${uriSwarm}" which conflicts with --swarm "${flagSwarm}".`,
+      );
+    }
+    return;
+  }
   if (uriUrl !== flagUrl) {
     syntax(
       `Target URI selects Swarm "${uriSwarm}" which conflicts with --swarm "${flagSwarm}".`,
@@ -1285,12 +1303,10 @@ async function performCli(
       (parsed.path === "bundle assemble" || parsed.path === "bundle build") &&
       Boolean(parsed.options["no-import"])
     ) {
-      const [{ assembleBundle }, { buildBundle }, { message }] =
-        await Promise.all([
-          import("./assembly.js"),
-          import("./authoring.js"),
-          import("./errors.js"),
-        ]);
+      const [{ assembleBundle }, { buildBundle }] = await Promise.all([
+        import("./assembly.js"),
+        import("./authoring.js"),
+      ]);
       let savedConfig: Partial<
         Record<ConfigKey, string | number | boolean | null>
       > = {};
@@ -1360,6 +1376,7 @@ async function performCli(
         return 0;
       } catch (cause) {
         if (cancelled) {
+          const { message } = await import("./errors.js");
           io.err(message(cause));
           return cancelled;
         }
@@ -1386,10 +1403,7 @@ async function performCli(
           isLocalFile = false;
         }
         if (isLocalFile) {
-          const [{ inspectBundle }, { message }] = await Promise.all([
-            import("./authoring.js"),
-            import("./errors.js"),
-          ]);
+          const { inspectBundle } = await import("./authoring.js");
           const controller = new AbortController();
           let cancelled = 0;
           const interrupt = () => {
@@ -1416,6 +1430,7 @@ async function performCli(
             return 0;
           } catch (cause) {
             if (cancelled) {
+              const { message } = await import("./errors.js");
               io.err(message(cause));
               return cancelled;
             }
@@ -1577,6 +1592,19 @@ async function performCli(
       }
     }
 
+    if (
+      parsed.flags.swarm !== undefined &&
+      (parsed.path === "exec" || parsed.path === "open") &&
+      parsed.positional[0] !== undefined
+    ) {
+      const namedTarget = parseNameReference(parsed.positional[0]);
+      assertSwarmTargetConsistent(
+        namedTarget?.swarm,
+        parsed.flags.swarm,
+        resolveSwarm,
+      );
+    }
+
     const savedConfig = { ...(configSnapshot.saved ?? {}) };
     if (savedConfig["swarm.default"] === undefined) {
       const legacyHubDefault = await getDefaultHubSwarmAlias(stateDir);
@@ -1641,15 +1669,6 @@ async function performCli(
       : parsed.options["no-refresh"]
         ? false
         : undefined;
-
-    const stateDirectory = configSnapshot.stateDir ?? stateDir;
-    if (parsed.path === "open" || parsed.path.startsWith("binding ")) {
-      if (configSnapshot.legacyRegistrationCount) {
-        io.err(
-          `Legacy User registrations are inactive. ${configSnapshot.legacyRegistrationCount} entries are preserved in legacy_user_registrations in the state database under ${stateDirectory}. Use ipab binding set SCHEMA APP --swarm URL_OR_ALIAS to publish intended bindings.`,
-        );
-      }
-    }
 
     const [first, second] = parsed.positional;
 
@@ -2115,7 +2134,6 @@ async function performCli(
         return 0;
       }
 
-      const { message } = await import("./errors.js");
       const references = parsed.bindingSwarms?.length
         ? parsed.bindingSwarms
         : selectedSwarm
@@ -2250,6 +2268,7 @@ async function performCli(
           }
           completed.push(configUrl);
         } catch (cause) {
+          const { message } = await import("./errors.js");
           const displayTarget = displaySwarm(configUrl);
           const displayCompleted = completed.map(displaySwarm);
           throw new HostError(
@@ -2898,9 +2917,7 @@ async function performCli(
                 `Snapshot: ${
                   statRecord.snapshotVersion === "cid"
                     ? "direct CID (read-only)"
-                    : statRecord.snapshotVersion === "legacy"
-                      ? "legacy (read-only virtual)"
-                      : "v7"
+                    : "unixfs"
                 }`,
               ]),
         ];
@@ -3439,7 +3456,6 @@ async function performCli(
       case "bundle build":
       case "bundle inspect":
       case "bundle import": {
-        const { message } = await import("./errors.js");
         const controller = new AbortController();
         let cancelled = 0;
         const interrupt = () => {
@@ -3462,7 +3478,14 @@ async function performCli(
           let result: Record<string, unknown>;
           if (parsed.path === "template render") {
             const template = await resolveLocalPathIfPresent(first!);
-            const destination = outputOpt ?? resolve(second!);
+            let destination: string;
+            if (outputOpt !== undefined) {
+              destination = outputOpt;
+            } else {
+              const { assertSafeDefaultDirectoryName } =
+                await import("./app-authoring.js");
+              destination = resolve(assertSafeDefaultDirectoryName(second!));
+            }
             const parameters = [
               ...(parsed.parameters ?? []),
               ...(typeof parsed.options.description === "string"
@@ -3581,6 +3604,7 @@ async function performCli(
           }
         } catch (cause) {
           if (cancelled) {
+            const { message } = await import("./errors.js");
             throw new HostError(
               message(cause),
               cancelled,
@@ -4114,26 +4138,21 @@ async function performCli(
       // ---- open & exec ----
       case "exec":
       case "open": {
-        const named =
-          parsed.path === "open" ? parseNameReference(first!) : undefined;
+        const named = parseNameReference(first!);
+        assertSwarmTargetConsistent(
+          named?.swarm,
+          parsed.flags.swarm,
+          resolveSwarm,
+        );
         if (parsed.path === "open") {
-          assertSwarmTargetConsistent(
-            named?.swarm,
-            parsed.flags.swarm,
-            resolveSwarm,
-          );
-        }
-        const registrySwarm = named?.swarm
-          ? resolveSwarm(named.swarm)
-          : selectedSwarm;
-        if (
-          parsed.path === "open" &&
-          !registrySwarm &&
-          typeof parsed.options.app !== "string"
-        ) {
-          throw new HostError(
-            "Open requires a selected Swarm. Use ipab://URL_OR_ALIAS/PATH, pass --swarm URL_OR_ALIAS, or save a default with ipab swarm use URL_OR_ALIAS. To select an App directly, use ipab exec.",
-          );
+          const registrySwarm = named?.swarm
+            ? resolveSwarm(named.swarm)
+            : selectedSwarm;
+          if (!registrySwarm && typeof parsed.options.app !== "string") {
+            throw new HostError(
+              "Open requires a selected Swarm. Use ipab://URL_OR_ALIAS/PATH, pass --swarm URL_OR_ALIAS, or save a default with ipab swarm use URL_OR_ALIAS. To select an App directly, use ipab exec.",
+            );
+          }
         }
         if (parsed.options.log && !value("history.enabled")) {
           throw new HostError(
@@ -4406,8 +4425,21 @@ async function performCli(
           ...(error.details !== undefined ? { details: error.details } : {}),
         };
         io.out(JSON.stringify(payload));
+      } else if (jsonOutput && error.code === "CONSOLE_NOT_CONFIGURED") {
+        io.out(
+          JSON.stringify({
+            error: error.message,
+            code: error.code,
+            exitCode: error.exitCode,
+            phase: error.phase,
+          }),
+        );
       }
-      io.err(`Error: ${error.message}`);
+      io.err(
+        error.code === "CONSOLE_NOT_CONFIGURED"
+          ? `Error: [${error.code}] ${error.message}`
+          : `Error: ${error.message}`,
+      );
       return error.exitCode;
     }
     const { message } = await import("./errors.js");

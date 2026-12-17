@@ -614,5 +614,42 @@ describe(
         }
       },
     );
+
+    it.skipIf(!isWindows)(
+      "accepts a Windows 8.3 short-path ancestor while still rejecting NTFS junctions",
+      () => {
+        const shortBase = mkdtempSync(join(tmpdir(), "ipab-shortpath-"));
+        try {
+          const shortStateDir = join(shortBase, "nested", "state");
+          const state = new State(shortStateDir);
+          try {
+            expect(state.identity).toBeTruthy();
+          } finally {
+            state.close();
+          }
+          verifyStateStorage(shortStateDir);
+
+          // An NTFS directory junction (even with an 8.3-shaped name) must still be rejected.
+          const realTarget = join(shortBase, "real-target");
+          mkdirSync(realTarget, { recursive: true });
+          const junction = join(shortBase, "JUNCT~1");
+          execFileSync(
+            process.env.ComSpec ?? "cmd.exe",
+            ["/c", "mklink", "/J", junction, realTarget],
+            { windowsHide: true, stdio: "ignore" },
+          );
+          expect(() => new State(join(junction, "state"))).toThrow(
+            "account-only",
+          );
+        } finally {
+          rmSync(shortBase, {
+            recursive: true,
+            force: true,
+            maxRetries: 5,
+            retryDelay: 100,
+          });
+        }
+      },
+    );
   },
 );

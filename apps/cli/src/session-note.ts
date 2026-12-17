@@ -1,4 +1,3 @@
-import { createHash } from "node:crypto";
 import { HostError } from "./host-error.js";
 
 export const MAX_SESSION_NOTE_CODE_POINTS = 4096;
@@ -68,27 +67,6 @@ export const EMPTY_SESSION_NOTE_SNAPSHOT: SessionNoteSnapshot = Object.freeze({
 
 export function isUuid(value: string): boolean {
   return UUID_PATTERN.test(value);
-}
-
-/**
- * Derive a deterministic RFC 4122 v5-bit UUID for legacy v1/v2 session records
- * that lacked a runId.
- */
-export function deriveLegacySessionUuid(
-  legacySessionId: string,
-  openedAt?: string | null,
-): string {
-  const digest = createHash("sha256")
-    .update(
-      `ipab:legacy-session:v1:${legacySessionId}:${openedAt ?? ""}`,
-      "utf8",
-    )
-    .digest();
-  const bytes = Uint8Array.from(digest.subarray(0, 16));
-  bytes[6] = (bytes[6]! & 0x0f) | 0x50;
-  bytes[8] = (bytes[8]! & 0x3f) | 0x80;
-  const hex = Buffer.from(bytes).toString("hex");
-  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20, 32)}`;
 }
 
 export function normalizeSessionNote(raw: unknown): string | null {

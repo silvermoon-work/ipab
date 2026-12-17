@@ -50,6 +50,7 @@ import { createAssociation, exactCid, type Association } from "./state.js";
 import { normalizeSwarmFsPath } from "./swarm-fs-path.js";
 import {
   DEFAULT_SWARM_APP_PATH,
+  DEFAULT_SWARM_BINDING_PATH,
   DEFAULT_SWARM_SKILL_PATH,
   DEFAULT_SWARM_TEMPLATE_PATH,
   parseSwarmRootState,
@@ -324,7 +325,6 @@ export interface HubStatusResult {
     readonly registryPath?: string;
     readonly skillPath?: string;
     readonly templatePath?: string;
-    readonly rootVersion?: 7 | 8;
   } | null;
   readonly offline?: true;
 }
@@ -355,7 +355,6 @@ export interface HubMetaResult {
     readonly registryPath?: string;
     readonly skillPath?: string;
     readonly templatePath?: string;
-    readonly rootVersion?: 7 | 8;
   };
   readonly offline?: true;
 }
@@ -1296,9 +1295,6 @@ export class DaemonHubManager {
         ...(statusResult.meta?.templatePath !== undefined
           ? { templatePath: statusResult.meta.templatePath }
           : {}),
-        ...(statusResult.meta?.rootVersion !== undefined
-          ? { rootVersion: statusResult.meta.rootVersion }
-          : {}),
       },
       ...(statusResult.offline ? { offline: true as const } : {}),
     };
@@ -2000,6 +1996,64 @@ export class DaemonHubManager {
     }
   }
 
+  async publishArtifact(
+    ref: string,
+    params: {
+      readonly path: string;
+      readonly contentCid: string;
+      readonly artifactCid: string;
+      readonly expect: string;
+      readonly sourceStore: IpfsStore;
+      readonly signal?: AbortSignal;
+    },
+  ): Promise<{
+    readonly path: string;
+    readonly cid: string;
+    readonly changed: boolean;
+    readonly seq: number;
+    readonly headCid: string;
+    readonly swarm: string;
+    readonly alias: string;
+  }> {
+    const entry = await this.requireEntry(ref);
+    try {
+      return await this.mutex.run(this.cacheLockKey(entry), async () => {
+        const client = await this.createClient(entry, "daemon-hub");
+        const contentCidV1 = CID.parse(params.contentCid).toV1().toString();
+        const artifactCidV1 = CID.parse(params.artifactCid).toV1().toString();
+        await client.fetchVerifiedInfo(
+          params.signal ? { signal: params.signal } : undefined,
+        );
+        await client.uploadDag(
+          params.sourceStore,
+          contentCidV1,
+          params.signal ? { signal: params.signal } : undefined,
+        );
+        await client.uploadDag(
+          params.sourceStore,
+          artifactCidV1,
+          params.signal ? { signal: params.signal } : undefined,
+        );
+        const result = await client.setPathCid(
+          params.path,
+          { cid: artifactCidV1 },
+          {
+            expect: params.expect,
+            sourceStore: params.sourceStore,
+            ...(params.signal ? { signal: params.signal } : {}),
+          },
+        );
+        return {
+          ...result,
+          swarm: entry.url,
+          alias: entry.alias,
+        };
+      });
+    } catch (cause) {
+      wrapHubError(cause);
+    }
+  }
+
   async get(
     ref: string,
     params: {
@@ -2219,9 +2273,8 @@ export class DaemonHubManager {
     const bindingPath =
       statusResult.meta?.bindingPath ??
       statusResult.meta?.registryPath ??
-      "ipab/registry";
+      DEFAULT_SWARM_BINDING_PATH;
     const paths: ResolvedSwarmRootPaths = {
-      rootVersion: statusResult.meta?.rootVersion ?? 7,
       appPath: statusResult.meta?.appPath ?? DEFAULT_SWARM_APP_PATH,
       bindingPath,
       registryPath: bindingPath,
@@ -2311,6 +2364,7 @@ export class DaemonHubManager {
       ...(params.argv ?? ["%"]),
     ]);
     const { entry, paths } = await this.resolveSwarmPaths(ref, {
+      refresh: true,
       ...(params.signal ? { signal: params.signal } : {}),
     });
 
@@ -2364,6 +2418,7 @@ export class DaemonHubManager {
     let existingCid: string | null = null;
     try {
       const existing = await this.resolvePath(entry.alias, bindingPath, {
+        refresh: true,
         ...(params.signal ? { signal: params.signal } : {}),
       });
       existingCid = existing.cid;
@@ -2398,12 +2453,14 @@ export class DaemonHubManager {
   ): Promise<{ readonly removed: string }> {
     const canonicalSchema = exactCid(params.schemaCid, true);
     const { entry, paths } = await this.resolveSwarmPaths(ref, {
+      refresh: true,
       ...(params.signal ? { signal: params.signal } : {}),
     });
     const bindingPath = `${paths.bindingPath}/${canonicalSchema}`;
     let existingCid: string;
     try {
       const existing = await this.resolvePath(entry.alias, bindingPath, {
+        refresh: true,
         ...(params.signal ? { signal: params.signal } : {}),
       });
       existingCid = existing.cid;

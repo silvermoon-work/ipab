@@ -14,45 +14,41 @@ workflow, see [Swarm Explorer requirements and design](swarm-explorer.md).
 
 ## Exact State Bundle type
 
-Newly created Swarms use **v7 UnixFS Root** (`dag-pb`, codec `0x70`): HEAD
+Swarms use a **UnixFS Swarm Root Bundle** (`dag-pb`, codec `0x70`): HEAD
 `{ "root": "<HEAD_CID>" }` points **directly** to the UnixFS root directory CID
 with no outer DAG-CBOR publication block. That root directory is itself a valid
-Content Bundle whose entry JSON contains only root configuration (no `names`
+Content Bundle identified by `swarmRootSchema.cid` (with no redundant numeric
+version field), whose entry JSON contains only root configuration (no `names`
 field), while all system and user Names are mounted directly as real UnixFS
-paths under the root (e.g. `ipab/templates/*`, `ipab/skills/global/ipab`,
-`ipab/skills/types/<exactTypeCid>`, `ipab/registry/<exactTypeCid>`,
-`docs/design`):
+paths under the root (e.g. `ipab/apps/*`, `ipab/bindings/<exactTypeCid>`,
+`ipab/skills/global/ipab`, `ipab/skills/types/<exactTypeCid>`,
+`ipab/templates/*`, `docs/design`):
 
 ```yaml
 contentType: application/json
 schema:
   type: object
-  required: [v, configUrl, templatePath, registryPath, skillPath]
+  required: [configUrl, appPath, bindingPath, skillPath, templatePath]
   properties:
-    v: { const: 7 }
     configUrl: { type: string, minLength: 1 }
-    templatePath: { type: string, minLength: 1, maxLength: 196 }
-    registryPath: { type: string, minLength: 1, maxLength: 196 }
+    appPath: { type: string, minLength: 1, maxLength: 196 }
+    bindingPath: { type: string, minLength: 1, maxLength: 196 }
     skillPath: { type: string, minLength: 1, maxLength: 196 }
+    templatePath: { type: string, minLength: 1, maxLength: 196 }
   additionalProperties: false
 ```
 
-v7 follows UnixFS filesystem semantics: descending through a file is rejected,
-nested Bundles (directories containing `.bundle.yaml` inside another Bundle) are
-supported, and deleting/unpublishing a path automatically prunes empty
-intermediate parent directories up to (never removing) `/`. Reading/writing a v7
-path is $O(\text{depth})$ and never fetches sibling subtrees; newly created
-directory blocks are retained/pinned non-recursively (`retainDirect` /
-`pin/add?recursive=false`) while target content uses recursive
+The Swarm root follows UnixFS filesystem semantics: descending through a file is
+rejected, nested Bundles (directories containing `.bundle.yaml` inside another
+Bundle) are supported, and deleting/unpublishing a path automatically prunes
+empty intermediate parent directories up to (never removing) `/`.
+Reading/writing a path is $O(\text{depth})$ and never fetches sibling subtrees;
+newly created directory blocks are retained/pinned non-recursively
+(`retainDirect` / `pin/add?recursive=false`) while target content uses recursive
 retention/pinning. `@ipab/bundle` provides `openBundle(..., { shallow: true })`
-to validate a v7 root's `.bundle.yaml`, type, and entry without traversing
+to validate a Swarm root's `.bundle.yaml`, type, and entry without traversing
 sibling subtrees, and `@ipab/bundle/swarm-state` exports `swarmRootType`,
-`swarmRootSchema`, and `parseSwarmRootState` alongside the existing v5/v6
-exports. On `pivot: true` nodes, `ipab daemon` recursively replicates the full
-v7 HEAD tree, maintains an incremental CID-diff SQLite search index covering all
-files, directories, Bundles, and nested Bundles, and serves `GET /v1/search`
-alongside `POST /v1/receipt` on the unified Kubo P2P stream
-`/x/ipab-pivot/1.0.0` (see [Swarm networking](swarm-networking.md)).
+`swarmRootSchema`, `parseSwarmRootState`, and `resolveSwarmRootPaths`.
 
 Existing v6 and v5 Swarms (`dag-cbor` publication -> State Bundle) remain fully
 readable and writable without implicit migration. Their v6 exact type is:

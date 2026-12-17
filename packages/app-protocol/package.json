@@ -1,8 +1,17 @@
 {
   "name": "@ipab/app-protocol",
-  "version": "0.1.0-rc.0",
+  "version": "0.1.0",
   "private": false,
   "description": "Authoritative IPAB application ABI types, IPC frames, errors and validation.",
+  "keywords": [
+    "ipab",
+    "protocol",
+    "abi",
+    "ipc",
+    "mcp-apps",
+    "ai-agent",
+    "artifact"
+  ],
   "type": "module",
   "license": "MIT",
   "files": [

@@ -138,7 +138,8 @@ test(
         store.retain("owner", [root.toString()]),
         /unfinished/,
       );
-      await assert.rejects(store.reconcile("owner", []), /unfinished/);
+      assert.equal(await store.reconcile("owner", []), 0);
+      assert.ok(store.pins().includes(root.toString()));
       await writeFile(rawPath, stale);
       await assert.rejects(store.pin(root), /unfinished/);
       await writeFile(rawPath, original);

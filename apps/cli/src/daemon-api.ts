@@ -175,7 +175,7 @@ import {
 } from "./swarm-fs-core.js";
 import {
   commitSwarmPaths,
-  isV7Snapshot,
+  isUnixfsSnapshot,
   listDirectCidPath,
   listSwarmFsPath,
   readSwarmFsSnapshot,
@@ -183,14 +183,16 @@ import {
   setSwarmFsPath,
   statDirectCidPath,
   statSwarmFsPath,
-  v7RootSkipFiles,
+  swarmRootSkipFiles,
 } from "./swarm-fs.js";
 import type { UnixfsMutation } from "./unixfs-tree.js";
 import {
   accountProfile,
+  artifactType,
   artifactValue,
   bindPublicationSource,
   inspectSwarmStatus,
+  jsonBundle,
   removeSwarmApp,
   removeSwarmAssociation,
   removeSwarmSkill,
@@ -1536,7 +1538,7 @@ export class DaemonService {
     const configured = this.configuredConsoleCid();
     if (configured) return configured;
     throw new HostError(
-      'System Console is no longer bundled with @ipab/cli. Download "app.console.car" from https://github.com/silvermoon-work/ipab-apps/releases, import or publish it to your local store (e.g. `ipab bundle import ./app.console.car`), and run `ipab config set console.cid <CID>` (or run `ipab doctor` for setup instructions).',
+      'System Console is not configured (installed separately from @ipab/cli). Download "app.console.car" from https://github.com/silvermoon-work/ipab-apps/releases, import or publish it to your local store (e.g. `ipab bundle import ./app.console.car`), and configure it with `ipab config set console.cid <CID>` or `IPAB_CONSOLE_CID`.',
       1,
       "CONSOLE_NOT_CONFIGURED",
     );
@@ -1672,14 +1674,14 @@ export class DaemonService {
       const snapCtx = await readSwarmFsSnapshot(ctx, configUrl, {
         mode: "local-first",
       });
-      if (isV7Snapshot(snapCtx.snapshot) && snapCtx.snapshot.stateBundle) {
+      if (isUnixfsSnapshot(snapCtx.snapshot) && snapCtx.snapshot.stateBundle) {
         return listV7ConsoleFs({
           store: ctx.store,
           fsRootCid: CID.parse(snapCtx.snapshot.stateBundle.cid),
           path,
           limit,
           ...(cursor !== undefined ? { cursor } : {}),
-          skipRootFiles: v7RootSkipFiles(snapCtx.snapshot),
+          skipRootFiles: swarmRootSkipFiles(snapCtx.snapshot),
           source: snapCtx.source,
           signal,
           previewContext,
@@ -1724,12 +1726,12 @@ export class DaemonService {
           mode: "local-first",
         });
         const statResult =
-          isV7Snapshot(snapCtx.snapshot) && snapCtx.snapshot.stateBundle
+          isUnixfsSnapshot(snapCtx.snapshot) && snapCtx.snapshot.stateBundle
             ? await statV7ConsoleFs({
                 store: ctx.store,
                 fsRootCid: CID.parse(snapCtx.snapshot.stateBundle.cid),
                 path: normalizedPath,
-                skipRootFiles: v7RootSkipFiles(snapCtx.snapshot),
+                skipRootFiles: swarmRootSkipFiles(snapCtx.snapshot),
                 source: snapCtx.source,
                 signal: signal ?? new AbortController().signal,
               })
@@ -1897,7 +1899,6 @@ export class DaemonService {
           const committed = await commitSwarmPaths<{
             readonly outcome: "deleted" | "missing" | "modified";
           }>(ctx, LOCAL_SWARM_URL, {
-            allowLegacyNames: false,
             refreshAfterCommit: true,
             plan: async (planCtx) => {
               const bound = await planCtx.resolve(normalizedPath);
@@ -2023,12 +2024,12 @@ export class DaemonService {
       const snapCtx = await readSwarmFsSnapshot(ctx, configUrl, {
         mode: "local-first",
       });
-      if (isV7Snapshot(snapCtx.snapshot) && snapCtx.snapshot.stateBundle) {
+      if (isUnixfsSnapshot(snapCtx.snapshot) && snapCtx.snapshot.stateBundle) {
         return statV7ConsoleFs({
           store: ctx.store,
           fsRootCid: CID.parse(snapCtx.snapshot.stateBundle.cid),
           path,
-          skipRootFiles: v7RootSkipFiles(snapCtx.snapshot),
+          skipRootFiles: swarmRootSkipFiles(snapCtx.snapshot),
           source: snapCtx.source,
           signal,
           previewContext,
@@ -2093,13 +2094,13 @@ export class DaemonService {
       const snapCtx = await readSwarmFsSnapshot(ctx, configUrl, {
         mode: "local-first",
       });
-      if (isV7Snapshot(snapCtx.snapshot) && snapCtx.snapshot.stateBundle) {
+      if (isUnixfsSnapshot(snapCtx.snapshot) && snapCtx.snapshot.stateBundle) {
         return searchV7ConsoleFs({
           state: this.state,
           store: ctx.store,
           indexKey: configUrl,
           fsRootCid: CID.parse(snapCtx.snapshot.stateBundle.cid),
-          skipRootFiles: v7RootSkipFiles(snapCtx.snapshot),
+          skipRootFiles: swarmRootSkipFiles(snapCtx.snapshot),
           q,
           kind,
           limit,
@@ -3017,7 +3018,6 @@ export class DaemonService {
           return {
             items,
             saved: this.state.config({ includeSecrets: false }),
-            legacyRegistrationCount: this.state.legacyRegistrationCount,
             stateDir: this.state.directory,
           };
         },
@@ -5386,7 +5386,7 @@ export class DaemonService {
       if (s.runId) seenRunIds.add(s.runId);
       combined.push({
         ...s,
-        archived: false,
+        archived: s.status === "finished",
         ...(run
           ? {
               startedAt: run.startedAt,
@@ -7496,13 +7496,15 @@ export class DaemonService {
         signal,
       );
       if (!app.supportedSchemas.has(inputSchema)) throw denied;
+      const parentOpenTarget = run.openTarget;
       const writable =
         !spec.readOnly &&
         path !== null &&
-        run.openTarget?.writable === true &&
-        run.openTarget.path === path &&
-        run.openTarget.swarmUrl === selected.url &&
-        run.openTarget.baseCid === bundleCid;
+        parentOpenTarget?.writable === true &&
+        parentOpenTarget.path === path &&
+        parentOpenTarget.swarmUrl === selected.url &&
+        (parentOpenTarget.baseCid === bundleCid ||
+          (parentOpenTarget.isArtifact === true && run.inputCid === bundleCid));
       signal.throwIfAborted();
       return Object.freeze({
         kind: uri ? "uri" : "cid",
@@ -7519,7 +7521,8 @@ export class DaemonService {
                 path,
                 swarmUrl: selected.url,
                 writable,
-                initialCid: bundleCid,
+                initialCid: parentOpenTarget.baseCid,
+                ...(parentOpenTarget.isArtifact ? { isArtifact: true } : {}),
               })
             : null,
         reuseKey: `scoped:${JSON.stringify([this.generation, runId, selected.url, path, bundleCid, inputSchema, appCid, ["%"], spec.readOnly, writable])}`,
@@ -7765,6 +7768,7 @@ export class DaemonService {
             ? explicitSwarmTarget.url
             : undefined;
         const registrySwarm = resolvedSwarmTarget?.url;
+        let resolvedOuterTargetCid: string | undefined;
         if (localInput) {
           localInputUsed = true;
           resolvedLocalPath = localInput.path;
@@ -7792,13 +7796,15 @@ export class DaemonService {
                 signal,
               },
             );
-            await this.hubManager.bridgeCidToStore(
+            const unwrapped = await this.resolveHubOpenCid(
               resolvedSwarmTarget.entry,
               resolved.cid,
               store,
-              { signal },
+              raw,
+              signal,
             );
-            resolvedTargetCid = resolved.cid;
+            resolvedOuterTargetCid = unwrapped.targetCid;
+            resolvedTargetCid = unwrapped.cid;
           } else {
             const bareCid = tryParseCid(effectiveTarget);
             if (bareCid) {
@@ -7818,13 +7824,15 @@ export class DaemonService {
                   signal,
                 },
               );
-              await this.hubManager.bridgeCidToStore(
+              const unwrapped = await this.resolveHubOpenCid(
                 resolvedSwarmTarget.entry,
                 resolved.cid,
                 store,
-                { signal },
+                raw,
+                signal,
               );
-              resolvedTargetCid = resolved.cid;
+              resolvedOuterTargetCid = unwrapped.targetCid;
+              resolvedTargetCid = unwrapped.cid;
             }
           }
         } else if (!appCid && !named && !isBuiltinReference(effectiveTarget)) {
@@ -7839,6 +7847,9 @@ export class DaemonService {
             raw,
             "local-first",
           );
+          resolvedOuterTargetCid = CID.parse(resolved.targetCid)
+            .toV1()
+            .toString();
           resolvedTargetCid = resolved.cid;
         }
         const stateDefault: unknown = !appCid
@@ -7923,12 +7934,18 @@ export class DaemonService {
               }
             }
           }
+          const canonicalBundleCid = CID.parse(resolvedTargetCid)
+            .toV1()
+            .toString();
+          const initialTargetCid = resolvedOuterTargetCid ?? canonicalBundleCid;
+          const isArtifact = !raw && initialTargetCid !== canonicalBundleCid;
           preparedOpenTarget = {
             uri,
             swarmUrl: canonicalSwarmUrl,
             path: normalizedFs.path,
             writable,
-            initialCid: resolvedTargetCid,
+            initialCid: initialTargetCid,
+            ...(isArtifact ? { isArtifact: true } : {}),
           };
         }
 
@@ -8378,27 +8395,69 @@ export class DaemonService {
           );
         }
         try {
-          await this.handleSwarmFsSet(
-            {
-              kind: "fs",
-              swarm: liveOpenTarget.swarmUrl,
-              path: liveOpenTarget.path,
-              cid: canonicalCid,
-              expect: canonicalExpectCid,
-            },
-            diagnostic,
-            reqSignal,
-          );
-          liveOpenTarget.baseCid = canonicalCid;
+          let savedTargetCid: string;
+          if (liveOpenTarget.isArtifact === true) {
+            const hubEntry = await this.hubManager.resolve(
+              liveOpenTarget.swarmUrl,
+            );
+            if (hubEntry) {
+              const newArtifactCid = await jsonBundle(store, artifactType, {
+                value: canonicalCid,
+                previous: canonicalExpectCid,
+                timestamp: new Date().toISOString(),
+              });
+              await owner.retain([newArtifactCid], reqSignal);
+              await this.hubManager.publishArtifact(hubEntry.alias, {
+                path: liveOpenTarget.path,
+                contentCid: canonicalCid,
+                artifactCid: newArtifactCid,
+                expect: canonicalExpectCid,
+                sourceStore: store,
+                signal: reqSignal,
+              });
+              savedTargetCid = CID.parse(newArtifactCid).toV1().toString();
+            } else {
+              const published = (await this.handleSwarmFsSet(
+                {
+                  kind: "publish",
+                  swarm: liveOpenTarget.swarmUrl,
+                  name: liveOpenTarget.path,
+                  source: canonicalCid,
+                  expect: canonicalExpectCid,
+                },
+                diagnostic,
+                reqSignal,
+              )) as { readonly cid: string };
+              savedTargetCid = CID.parse(published.cid).toV1().toString();
+            }
+          } else {
+            await this.handleSwarmFsSet(
+              {
+                kind: "fs",
+                swarm: liveOpenTarget.swarmUrl,
+                path: liveOpenTarget.path,
+                cid: canonicalCid,
+                expect: canonicalExpectCid,
+              },
+              diagnostic,
+              reqSignal,
+            );
+            savedTargetCid = canonicalCid;
+          }
+          liveOpenTarget.baseCid = savedTargetCid;
           const active = this.activeRuns.get(id);
           if (active) active.cas = { cid: canonicalCid };
           lastReportedConfirmedCid = canonicalCid;
-          this.sessionRegistry.notifyOpenTargetSaved(id, canonicalCid);
+          this.sessionRegistry.notifyOpenTargetSaved(
+            id,
+            savedTargetCid,
+            canonicalCid,
+          );
           await clearOpenDraftForTarget().catch(() => {});
           return {
             status: "saved",
             uri: liveOpenTarget.uri,
-            cid: canonicalCid,
+            cid: savedTargetCid,
             previousCid: canonicalExpectCid,
           };
         } catch (cause) {
@@ -8420,11 +8479,13 @@ export class DaemonService {
               }
               if (remoteCid) {
                 const resolvedRemoteCid = remoteCid;
-                await this.hubManager
-                  .bridgeCidToStore(hubEntry.alias, resolvedRemoteCid, store, {
-                    signal: reqSignal,
-                  })
-                  .catch(() => {});
+                await this.resolveHubOpenCid(
+                  hubEntry,
+                  resolvedRemoteCid,
+                  store,
+                  false,
+                  reqSignal,
+                ).catch(() => {});
                 await validatedBundle(
                   resolvedRemoteCid,
                   store,
@@ -9407,7 +9468,6 @@ export class DaemonService {
               unmounted: string[];
               skipped: Array<{ path: string; reason: "missing" | "modified" }>;
             }>(ctx, LOCAL_SWARM_URL, {
-              allowLegacyNames: false,
               refreshAfterCommit: true,
               plan: async (planCtx) => {
                 const ops: UnixfsMutation[] = [];
@@ -9667,6 +9727,7 @@ export class DaemonService {
         resolvedSwarmTarget?.url ?? this.state.resolveSwarm(LOCAL_SWARM_ALIAS);
 
       let resolvedTargetCid: string;
+      let resolvedOuterTargetCid: string | undefined;
       let localDefaultProbe = false;
       if (localInput) {
         resolvedTargetCid = await snapshotLocalBundle(
@@ -9690,13 +9751,15 @@ export class DaemonService {
               signal,
             },
           );
-          await this.hubManager.bridgeCidToStore(
+          const unwrapped = await this.resolveHubOpenCid(
             resolvedSwarmTarget.entry,
             resolved.cid,
             store,
-            { signal },
+            raw,
+            signal,
           );
-          resolvedTargetCid = resolved.cid;
+          resolvedOuterTargetCid = unwrapped.targetCid;
+          resolvedTargetCid = unwrapped.cid;
         } else {
           const bareCid = tryParseCid(effectiveTarget);
           if (bareCid) {
@@ -9718,13 +9781,15 @@ export class DaemonService {
                 signal,
               },
             );
-            await this.hubManager.bridgeCidToStore(
+            const unwrapped = await this.resolveHubOpenCid(
               resolvedSwarmTarget.entry,
               resolved.cid,
               store,
-              { signal },
+              raw,
+              signal,
             );
-            resolvedTargetCid = resolved.cid;
+            resolvedOuterTargetCid = unwrapped.targetCid;
+            resolvedTargetCid = unwrapped.cid;
           }
         }
       } else if (!appCid && !named && !isBuiltinReference(effectiveTarget)) {
@@ -9739,6 +9804,9 @@ export class DaemonService {
           raw,
           "local-first",
         );
+        resolvedOuterTargetCid = CID.parse(resolved.targetCid)
+          .toV1()
+          .toString();
         resolvedTargetCid = resolved.cid;
       }
 
@@ -9949,6 +10017,8 @@ export class DaemonService {
             }
           }
         }
+        const initialTargetCid = resolvedOuterTargetCid ?? canonicalBundleCid;
+        const isArtifact = !raw && initialTargetCid !== canonicalBundleCid;
         return {
           reuseKey: `uri:${canonicalSwarmUrl}:${canonicalPath}::app:${appCid}`,
           kind: "uri",
@@ -9963,7 +10033,8 @@ export class DaemonService {
             swarmUrl: canonicalSwarmUrl,
             path: normalizedFs.path,
             writable,
-            initialCid: canonicalBundleCid,
+            initialCid: initialTargetCid,
+            ...(isArtifact ? { isArtifact: true } : {}),
           },
         };
       }
@@ -9982,6 +10053,40 @@ export class DaemonService {
     } finally {
       await this.finishSwarmContext(swarmCtx);
       await owner.release().catch(() => {});
+    }
+  }
+
+  private async resolveHubOpenCid(
+    entry: HubSwarmEntry,
+    outerCid: string,
+    store: IpfsStore,
+    raw: boolean,
+    signal?: AbortSignal,
+  ): Promise<{ readonly targetCid: string; readonly cid: string }> {
+    const canonicalOuter = CID.parse(outerCid).toV1().toString();
+    await this.hubManager.bridgeCidToStore(entry, canonicalOuter, store, {
+      ...(signal ? { signal } : {}),
+    });
+    if (raw) {
+      return { targetCid: canonicalOuter, cid: canonicalOuter };
+    }
+    try {
+      const unwrapped = await artifactValue(
+        store,
+        canonicalOuter,
+        undefined,
+        async (nextCid) => {
+          await this.hubManager.bridgeCidToStore(entry, nextCid, store, {
+            ...(signal ? { signal } : {}),
+          });
+        },
+      );
+      return { targetCid: canonicalOuter, cid: unwrapped };
+    } catch (cause) {
+      if (cause instanceof ContentBundleError) {
+        return { targetCid: canonicalOuter, cid: canonicalOuter };
+      }
+      throw cause;
     }
   }
 
@@ -10592,14 +10697,48 @@ export class DaemonService {
           body,
           noopDiagnostic,
         )) as Record<string, unknown>;
+        const rawEntries = Array.isArray(result.entries)
+          ? (result.entries as Array<Record<string, unknown>>)
+          : [];
+        const store = rawEntries.some((entry) => entry.kind === "unknown")
+          ? await this.getStore()
+          : undefined;
+        const entries = await Promise.all(
+          rawEntries.map(async (record) => {
+            if (
+              record.kind === "unknown" &&
+              store &&
+              typeof record.cid === "string"
+            ) {
+              try {
+                const parsedCid = CID.parse(record.cid);
+                const bytes = await store.block.get(parsedCid.toString());
+                const meta = inspectBlockMetadata(parsedCid, bytes);
+                return {
+                  ...record,
+                  kind: meta.kind,
+                };
+              } catch {
+                return record;
+              }
+            }
+            return record;
+          }),
+        );
+        const resolvedPath =
+          typeof result.path === "string" && result.path.length > 0
+            ? result.path
+            : path && path.length > 0
+              ? path
+              : "/";
         return {
           swarm: result.swarm ?? null,
           rootCid: result.rootCid ?? null,
-          path: result.path ?? path ?? "/",
+          path: resolvedPath,
           recursive: Boolean(result.recursive),
           all: Boolean(result.all),
           truncated: Boolean(result.truncated),
-          entries: Array.isArray(result.entries) ? result.entries : [],
+          entries,
         };
       },
 
@@ -10849,6 +10988,22 @@ export class DaemonService {
       },
 
       fsSet: async ({ target, cid, expectCid }) => {
+        if (!tryParseCid(cid)) {
+          throw new SessionRegistryError(
+            "VALIDATION_ERROR",
+            'Parameter "cid" must be a valid CID.',
+            { field: "cid" },
+            2,
+          );
+        }
+        if (expectCid !== undefined && !tryParseCid(expectCid)) {
+          throw new SessionRegistryError(
+            "VALIDATION_ERROR",
+            'Parameter "expectCid" must be a valid CID.',
+            { field: "expectCid" },
+            2,
+          );
+        }
         const parsed = await this.parseTargetUriOrPath(
           target,
           undefined,
@@ -10876,6 +11031,14 @@ export class DaemonService {
       },
 
       fsRm: async ({ target, expectCid }) => {
+        if (expectCid !== undefined && !tryParseCid(expectCid)) {
+          throw new SessionRegistryError(
+            "VALIDATION_ERROR",
+            'Parameter "expectCid" must be a valid CID.',
+            { field: "expectCid" },
+            2,
+          );
+        }
         const parsed = await this.parseTargetUriOrPath(
           target,
           undefined,
@@ -11059,9 +11222,13 @@ export class DaemonService {
           },
           noopDiagnostic,
         )) as Record<string, unknown>;
+        const profile =
+          updated.profile && typeof updated.profile === "object"
+            ? (updated.profile as Record<string, unknown>)
+            : updated;
         return {
-          identityId: updated.publicKey ?? updated.account ?? "",
-          displayName: updated.name ?? displayName ?? "",
+          identityId: profile.publicKey ?? profile.account ?? profile.id ?? "",
+          displayName: profile.name ?? displayName ?? "",
           updated: true,
         };
       },
@@ -11254,10 +11421,17 @@ export class DaemonService {
         const url = await this.resolveMcpSwarmUrl(swarm);
         return this.withSwarmContext(async (ctx) => {
           let resolvedCid: string;
-          try {
-            CID.parse(template);
+          if (tryParseCid(template)) {
             resolvedCid = template;
-          } catch {
+          } else if (parseNameReference(template)) {
+            const resolved = await resolveReference(
+              ctx,
+              template,
+              url,
+              (localRef) => this.state.resolve(localRef),
+            );
+            resolvedCid = resolved.cid;
+          } else {
             resolvedCid = await resolveTemplateSelector(ctx, template, url);
           }
           const inspected = await inspectTemplate(ctx.store, resolvedCid);
@@ -11400,25 +11574,50 @@ export class DaemonService {
         return this.withSwarmContext(async (ctx) => {
           let cid: string;
           let skillName = skill;
-          try {
-            CID.parse(skill);
+          if (tryParseCid(skill)) {
             cid = skill;
-          } catch {
+          } else if (parseNameReference(skill)) {
+            const resolved = await resolveReference(
+              ctx,
+              skill,
+              url,
+              (localRef) => this.state.resolve(localRef),
+            );
+            cid = resolved.cid;
+          } else {
             const owner = `mcp-skill-get:${randomUUID()}`;
             try {
-              const list = await swarmSkills(ctx, url, [skill], owner);
-              const found = list.find((s) => s.name === skill);
+              const list = await swarmSkills(ctx, url, [], owner);
+              const found = list.find(
+                (s) => s.name === skill || s.identity === skill,
+              );
               if (found) {
                 cid = found.cid;
-                skillName = found.name;
+                skillName = found.identity || found.name;
               } else {
-                const resolved = await resolveReference(
-                  ctx,
-                  skill,
-                  url,
-                  (localRef) => this.state.resolve(localRef),
+                const typed = await swarmTypeSkills(ctx, url);
+                const foundTyped = typed.find(
+                  (t) => t.name === skill || t.schemaCid === skill,
                 );
-                cid = resolved.cid;
+                if (foundTyped) {
+                  cid = foundTyped.cid;
+                  skillName = foundTyped.name;
+                } else if (skill.startsWith("builtin://")) {
+                  const resolved = await resolveReference(
+                    ctx,
+                    skill,
+                    url,
+                    (localRef) => this.state.resolve(localRef),
+                  );
+                  cid = resolved.cid;
+                } else {
+                  throw new HostError(
+                    `Skill "${skill}" was not found.`,
+                    1,
+                    "NOT_FOUND",
+                    "state",
+                  );
+                }
               }
             } finally {
               await ctx.store.retain(owner, []).catch(() => {});

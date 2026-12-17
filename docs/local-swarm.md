@@ -24,7 +24,7 @@ GC Roots 统一保障；解除路径后可显式 `ipab store gc` 回收。
   `daemon run`、`bundle assemble --no-import` 及纯本地 `.car` 的
   `bundle inspect` 不拉起后台
   daemon）。
-- **完全复用 v7 Swarm 协议与数据模型**：底层仍是标准 v7
+- **完全复用 Swarm 协议与数据模型**：底层仍是标准
   UnixFS 根树（`dag-pb`）和本机 Local
   Store（`@ipab/ipfs-store`），上层命令语义与远端 Swarm 保持一致。
 - **清晰边界**：明确隔离单机 Swarm 与远端协作 Swarm，绝不向 `.invalid`
@@ -100,7 +100,7 @@ GC Roots 统一保障；解除路径后可显式 `ipab store gc` 回收。
      updated_at TEXT NOT NULL
    );
    ```
-   - `head_cid`：当前 v7 UnixFS 根 CID（`dag-pb`）。
+   - `head_cid`：当前 UnixFS 根 CID（`dag-pb`）。
    - `value_cid`：`valueCid({ root: head_cid })`，复用现有 `BoundHead`
      的 CAS 语义。
    - 在 `State` 提供原子读写方法：
@@ -133,8 +133,8 @@ GC Roots 统一保障；解除路径后可显式 `ipab store gc` 回收。
     现有的 seed 逻辑：导入 4 个内置模板 CAR（`seedTemplateNames`）和内置 `ipab`
     Skill（`ipab/skills/global/ipab`）；
   - 不预置任何 App 注册；
-  - 使用 `writeV7RootBundle(store, LOCAL_SWARM_URL, defaultSwarmMeta(), names)`
-    写入标准 v7 UnixFS 根；
+  - 使用 `writeSwarmRootBundle(store, defaultSwarmMeta(), LOCAL_SWARM_URL)`
+    写入标准 UnixFS Swarm 根；
   - 计算 `valueCid({ root })`，先 retain 根 CID，再调用
     `state.initLocalSwarmHead(...)`。若并发进程已率先初始化，则使用已落库的记录并清理本次多余 hold。
 

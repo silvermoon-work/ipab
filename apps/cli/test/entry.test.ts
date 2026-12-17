@@ -151,6 +151,60 @@ describe("executable entry contracts", () => {
   );
 
   it(
+    "main fast-paths bare --version from package.json and falls back to runCli when version cannot be read",
+    { tags: ["mock"] },
+    async () => {
+      const code = process.exitCode;
+      const argv = process.argv;
+      const run = vi.fn().mockResolvedValue(0);
+      const stdout = vi
+        .spyOn(process.stdout, "write")
+        .mockImplementation(() => true);
+      vi.doMock("../src/cli.js", () => ({ runCli: run }));
+      try {
+        // 1. Happy fast-path: reads package.json version and does not invoke runCli
+        vi.resetModules();
+        process.argv = [process.execPath, "main", "--version"];
+        await import("../src/main.js");
+        expect(stdout).toHaveBeenCalledWith(expect.stringMatching(/^\d+\.\d+/));
+        expect(process.exitCode).toBe(0);
+        expect(run).not.toHaveBeenCalled();
+
+        // 2. Non-string version in package.json -> falls back to runCli
+        vi.resetModules();
+        vi.doMock("node:fs/promises", () => ({
+          readFile: vi.fn().mockResolvedValue(JSON.stringify({ version: 123 })),
+        }));
+        await import("../src/main.js");
+        expect(run).toHaveBeenCalledWith(["--version"]);
+
+        // 3. Array JSON in package.json -> falls back to runCli
+        run.mockClear();
+        vi.resetModules();
+        vi.doMock("node:fs/promises", () => ({
+          readFile: vi.fn().mockResolvedValue("[]"),
+        }));
+        await import("../src/main.js");
+        expect(run).toHaveBeenCalledWith(["--version"]);
+
+        // 4. readFile throws -> catches and falls back to runCli
+        run.mockClear();
+        vi.resetModules();
+        vi.doMock("node:fs/promises", () => ({
+          readFile: vi.fn().mockRejectedValue(new Error("read failed")),
+        }));
+        await import("../src/main.js");
+        expect(run).toHaveBeenCalledWith(["--version"]);
+      } finally {
+        process.argv = argv;
+        process.exitCode = code;
+        vi.doUnmock("../src/cli.js");
+        vi.doUnmock("node:fs/promises");
+      }
+    },
+  );
+
+  it(
     "process IO sends primary output and diagnostics to distinct streams; confirmation closes its reader",
     { tags: ["mock"] },
     async () => {
@@ -195,7 +249,15 @@ describe("executable entry contracts", () => {
         await expect(processIO.confirm("delete?")).rejects.toThrow(
           "input failed",
         );
-        expect(close).toHaveBeenCalledTimes(2);
+        const controller = new AbortController();
+        question.mockResolvedValueOnce("y");
+        expect(await processIO.confirm("ok?", controller.signal)).toBe(true);
+        Object.defineProperty(process.stdin, "isTTY", {
+          value: false,
+          configurable: true,
+        });
+        expect(await processIO.confirm("non-tty?")).toBe(false);
+        expect(close).toHaveBeenCalledTimes(3);
       } finally {
         if (origStdinTty)
           Object.defineProperty(process.stdin, "isTTY", origStdinTty);

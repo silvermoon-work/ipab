@@ -727,10 +727,10 @@ describe(
       expect(bindAll.out).not.toContain("Bindings: 1");
       expect(bindAll.out).toContain("--json");
 
-      // swarm status shows Root Version and Apps count
+      // swarm status shows Apps count and omits pre-0.1.0 Root Version
       const statusRes = await cli(stateDir, ["swarm", "status"], { env });
       expect(statusRes.code, statusRes.err).toBe(0);
-      expect(statusRes.out).toContain("Root Version: v8");
+      expect(statusRes.out).not.toContain("Root Version:");
       expect(statusRes.out).toContain("Apps: 1");
 
       // binding set and binding resolve display "local" instead of example.invalid

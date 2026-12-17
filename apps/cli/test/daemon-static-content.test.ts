@@ -1,10 +1,12 @@
+import { EventEmitter } from "node:events";
 import { createServer, request as httpRequest, type Server } from "node:http";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { Writable } from "node:stream";
 import type { JsonRpcMessage } from "@ipab/app-protocol";
 import type { KernelChannelEndpoint } from "@ipab/app-protocol/protocol";
-import { IpfsStore } from "@ipab/ipfs-store";
+import { IpfsStore, type UnixfsNode } from "@ipab/ipfs-store";
 import { importer } from "ipfs-unixfs-importer";
 import type { CID } from "multiformats/cid";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -17,11 +19,15 @@ import {
 import {
   buildDocumentStaticContentCsp,
   createStaticContentKernelChannelHandler,
+  DEFAULT_MAX_STATIC_EXCLUDE_PATHS,
+  handleStaticContentRequest,
   mimeTypeForStaticContent,
   parseHttpRangeHeader,
   SessionStaticContentRegistry,
   STATIC_CONTENT_ASSETS_CSP,
   STATIC_CONTENT_PERMISSIONS_POLICY,
+  type StaticContentChannelHost,
+  type StaticContentRegisterParams,
 } from "../src/daemon-static-content.js";
 
 function createTestBlockstore(store: IpfsStore) {
@@ -274,10 +280,22 @@ describe("daemon-static-content unit helpers", { tags: ["unit"] }, () => {
     expect(parseHttpRangeHeader("bytes=-0", 100)).toEqual({
       kind: "unsatisfiable",
     });
+    expect(parseHttpRangeHeader("bytes=abc-def", 100)).toEqual({
+      kind: "unsatisfiable",
+    });
+    expect(parseHttpRangeHeader("bytes=1-2-3", 100)).toEqual({
+      kind: "unsatisfiable",
+    });
   });
 
   it("enforces MIME whitelists separately for assets and document modes", () => {
     expect(mimeTypeForStaticContent("photo.png", "assets")).toBe("image/png");
+    expect(mimeTypeForStaticContent("nested/dir/photo.png", "assets")).toBe(
+      "image/png",
+    );
+    expect(mimeTypeForStaticContent("README", "assets")).toBeNull();
+    expect(mimeTypeForStaticContent(".hidden", "assets")).toBeNull();
+    expect(mimeTypeForStaticContent("dir/.hidden", "document")).toBeNull();
     expect(mimeTypeForStaticContent("clip.mp4", "assets")).toBe("video/mp4");
     expect(mimeTypeForStaticContent("track.mp3", "assets")).toBe("audio/mpeg");
     expect(mimeTypeForStaticContent("font.woff2", "assets")).toBe("font/woff2");
@@ -369,6 +387,25 @@ describe("daemon-static-content unit helpers", { tags: ["unit"] }, () => {
     expect(docRespCsp).toContain("object-src 'none'");
     expect(docRespCsp).toContain("base-uri 'none'");
     expect(docRespCsp).toContain("form-action 'none'");
+
+    const localhostDocRespCsp = buildDocumentStaticContentCsp(
+      4321,
+      "LOCALHOST:4321",
+      token,
+      mountId,
+    );
+    expect(localhostDocRespCsp).toContain(
+      `script-src 'unsafe-inline' 'wasm-unsafe-eval' http://localhost:4321/ui/s/${token}/d/${mountId}/;`,
+    );
+    const defaultHostDocRespCsp = buildDocumentStaticContentCsp(
+      4321,
+      undefined,
+      token,
+      mountId,
+    );
+    expect(defaultHostDocRespCsp).toContain(
+      `script-src 'unsafe-inline' 'wasm-unsafe-eval' http://127.0.0.1:4321/ui/s/${token}/d/${mountId}/;`,
+    );
   });
 });
 
@@ -978,6 +1015,1038 @@ describe(
       limited.revokeSession("sess-limit");
       expect(limited.mountCount).toBe(0);
       expect(limited.getSessionGrantInfo("sess-limit")).toBeNull();
+    });
+
+    it("validates registerMount parameters, limits, async races, scope lifecycle, and registry helpers", async () => {
+      const { store, port } = await setupHarness();
+      const fileCid = (
+        await putUnixfsFile(store, Buffer.from("png", "utf8"))
+      ).toString();
+      const dirCid = (
+        await putUnixfsDirectory(store, {
+          "index.html": Buffer.from("<html>ok</html>", "utf8"),
+          "sub/page.htm": Buffer.from("<html>sub</html>", "utf8"),
+          "sub/img.png": Buffer.from("img", "utf8"),
+          "plain.txt": Buffer.from("txt", "utf8"),
+        })
+      ).toString();
+
+      const onChanged = vi.fn();
+      const reg = new SessionStaticContentRegistry({
+        maxMountsPerSession: 4,
+        maxGlobalMounts: 2,
+        onSessionGrantChanged: onChanged,
+      });
+
+      // Empty modes defaults to ["assets"]; re-opening merges new modes and is idempotent for existing modes
+      const g1 = reg.openSessionScope("s1", "r1", []);
+      expect(g1.modesKey).toBe("a");
+      expect(g1.assetsPrefix).toBeDefined();
+      expect(g1.documentPrefix).toBeUndefined();
+      expect(reg.hasSessionGrant("s1")).toBe(true);
+      expect(reg.hasSessionGrant("missing")).toBe(false);
+      expect(onChanged).toHaveBeenCalledTimes(1);
+
+      const g1Same = reg.openSessionScope("s1", "r1", ["assets"]);
+      expect(g1Same.sessionToken).toBe(g1.sessionToken);
+      expect(onChanged).toHaveBeenCalledTimes(1);
+
+      const g1Both = reg.openSessionScope("s1", "r1", ["document"]);
+      expect(g1Both.modesKey).toBe("a,d");
+      expect(g1Both.documentPrefix).toBeDefined();
+      expect(onChanged).toHaveBeenCalledTimes(2);
+
+      // Document-only session omits assetsPrefix
+      const gDocOnly = reg.openSessionScope("s-doc", null, ["document"]);
+      expect(gDocOnly.modesKey).toBe("d");
+      expect(gDocOnly.assetsPrefix).toBeUndefined();
+      expect(gDocOnly.documentPrefix).toBeDefined();
+
+      // Lookup/unregister/list edge cases
+      expect(reg.unregisterMount("missing", "a".repeat(32))).toEqual({
+        removed: false,
+      });
+      expect(reg.unregisterMount("s1", "a".repeat(32))).toEqual({
+        removed: false,
+      });
+      expect(reg.listMounts("missing", port)).toEqual({ mounts: [] });
+      expect(reg.lookupMount("short", "assets", "a".repeat(32))).toBeNull();
+      expect(reg.lookupMount(g1.sessionToken, "assets", "short")).toBeNull();
+      expect(
+        reg.lookupMount("f".repeat(48), "assets", "a".repeat(32)),
+      ).toBeNull();
+
+      const makeHost = (
+        overrides: Partial<StaticContentChannelHost> = {},
+      ): StaticContentChannelHost => ({
+        sessionId: "s1",
+        runId: "r1",
+        getPort: () => port,
+        readNode: (path, options) =>
+          store.read(path, options?.signal ? { signal: options.signal } : {}),
+        ...overrides,
+      });
+
+      const expectCode = async (
+        host: StaticContentChannelHost,
+        params: Record<string, unknown>,
+        code: string,
+        signal?: AbortSignal,
+      ) => {
+        await expect(
+          reg.registerMount(
+            host,
+            params as unknown as StaticContentRegisterParams,
+            signal,
+          ),
+        ).rejects.toMatchObject({ code });
+      };
+
+      // Host / scope / mode / CID / subpath / fileName / excludePaths validations
+      await expectCode(
+        makeHost({ getPort: () => null }),
+        { cid: fileCid },
+        "STATIC_HOST_UNAVAILABLE",
+      );
+      await expectCode(
+        makeHost({ sessionId: "unopened" }),
+        { cid: fileCid },
+        "STATIC_HOST_UNAVAILABLE",
+      );
+      await expectCode(
+        makeHost(),
+        { cid: fileCid, mode: "bogus" },
+        "STATIC_INVALID_PARAMS",
+      );
+      await expectCode(makeHost(), { cid: "" }, "STATIC_INVALID_PARAMS");
+      await expectCode(
+        makeHost(),
+        { cid: "not-a-valid-cid" },
+        "STATIC_INVALID_PARAMS",
+      );
+      await expectCode(
+        makeHost(),
+        { cid: dirCid, subpath: "../escape" },
+        "STATIC_INVALID_PARAMS",
+      );
+      for (const badName of [
+        "",
+        "   ",
+        123,
+        "a/b.png",
+        "a\\b.png",
+        "a\x00b.png",
+        ".",
+        "..",
+      ]) {
+        await expectCode(
+          makeHost(),
+          { cid: fileCid, fileName: badName },
+          "STATIC_INVALID_PARAMS",
+        );
+      }
+      await expectCode(
+        makeHost(),
+        { cid: fileCid, fileName: "index.html" },
+        "STATIC_INVALID_PARAMS",
+      );
+      await expectCode(
+        makeHost(),
+        { cid: dirCid, excludePaths: "not-an-array" },
+        "STATIC_INVALID_PARAMS",
+      );
+      await expectCode(
+        makeHost(),
+        {
+          cid: dirCid,
+          excludePaths: Array.from(
+            { length: DEFAULT_MAX_STATIC_EXCLUDE_PATHS + 1 },
+            (_, i) => `f${String(i)}.txt`,
+          ),
+        },
+        "STATIC_INVALID_PARAMS",
+      );
+      await expectCode(
+        makeHost(),
+        { cid: dirCid, excludePaths: ["../bad"] },
+        "STATIC_INVALID_PARAMS",
+      );
+
+      // readNode failures & abort propagation on root CID
+      await expectCode(
+        makeHost({
+          readNode: () => Promise.reject(new Error("store boom")),
+        }),
+        { cid: fileCid },
+        "STATIC_CONTENT_NOT_FOUND",
+      );
+      const abortOnRoot = new AbortController();
+      await expect(
+        reg.registerMount(
+          makeHost({
+            readNode: () => {
+              abortOnRoot.abort(new Error("root-aborted"));
+              return Promise.reject(new Error("root-aborted"));
+            },
+          }),
+          { cid: fileCid },
+          abortOnRoot.signal,
+        ),
+      ).rejects.toThrow("root-aborted");
+
+      // Single-file CID restrictions
+      await expectCode(
+        makeHost(),
+        { cid: fileCid, mode: "document", entry: "index.html" },
+        "STATIC_INVALID_PARAMS",
+      );
+      await expectCode(
+        makeHost(),
+        { cid: fileCid, mode: "assets", entry: "index.html" },
+        "STATIC_INVALID_PARAMS",
+      );
+
+      // Directory CID restrictions
+      await expectCode(
+        makeHost(),
+        { cid: dirCid, mode: "assets", fileName: "img.png" },
+        "STATIC_INVALID_PARAMS",
+      );
+      await expectCode(
+        makeHost(),
+        { cid: dirCid, mode: "assets", subpath: "plain.txt" },
+        "STATIC_CONTENT_NOT_FOUND",
+      );
+      await expectCode(
+        makeHost(),
+        { cid: dirCid, mode: "assets", subpath: "missing-dir" },
+        "STATIC_CONTENT_NOT_FOUND",
+      );
+      const abortOnSub = new AbortController();
+      await expect(
+        reg.registerMount(
+          makeHost({
+            readNode: (path) => {
+              if (path.includes("/sub")) {
+                abortOnSub.abort(new Error("sub-aborted"));
+                return Promise.reject(new Error("sub-aborted"));
+              }
+              return store.read(path);
+            },
+          }),
+          { cid: dirCid, subpath: "sub" },
+          abortOnSub.signal,
+        ),
+      ).rejects.toThrow("sub-aborted");
+
+      // Document entry validations & readNode failure/abort
+      await expectCode(
+        makeHost(),
+        { cid: dirCid, mode: "document" },
+        "STATIC_INVALID_PARAMS",
+      );
+      await expectCode(
+        makeHost(),
+        { cid: dirCid, mode: "document", entry: "plain.txt" },
+        "STATIC_INVALID_PARAMS",
+      );
+      await expectCode(
+        makeHost(),
+        { cid: dirCid, mode: "document", entry: "missing.html" },
+        "STATIC_CONTENT_NOT_FOUND",
+      );
+      const abortOnEntry = new AbortController();
+      await expect(
+        reg.registerMount(
+          makeHost({
+            readNode: (path) => {
+              if (path.endsWith("/index.html")) {
+                abortOnEntry.abort(new Error("entry-aborted"));
+                return Promise.reject(new Error("entry-aborted"));
+              }
+              return store.read(path);
+            },
+          }),
+          { cid: dirCid, mode: "document", entry: "index.html" },
+          abortOnEntry.signal,
+        ),
+      ).rejects.toThrow("entry-aborted");
+
+      // Assets mode rejects entry parameter
+      await expectCode(
+        makeHost(),
+        { cid: dirCid, mode: "assets", entry: "index.html" },
+        "STATIC_INVALID_PARAMS",
+      );
+
+      // excludeControlFiles: false skips manifest reading
+      const noControl = await reg.registerMount(makeHost(), {
+        cid: dirCid,
+        mode: "assets",
+        excludeControlFiles: false,
+      });
+      // Wrong mode lookup returns null
+      expect(
+        reg.lookupMount(g1.sessionToken, "document", noControl.mountId),
+      ).toBeNull();
+      expect(
+        reg.lookupMount(g1.sessionToken, "assets", noControl.mountId),
+      ).not.toBeNull();
+
+      // Global mount limit across sessions
+      const secondMount = await reg.registerMount(
+        makeHost({ sessionId: "s-doc", runId: null }),
+        { cid: dirCid, mode: "document", entry: "sub/page.htm" },
+      );
+      expect(secondMount.entry).toBe("sub/page.htm");
+      await expectCode(
+        makeHost(),
+        { cid: fileCid, fileName: "a.png" },
+        "STATIC_MOUNT_LIMIT_EXCEEDED",
+      );
+
+      // Async race: mount limit filled during retainCid
+      reg.unregisterMount("s1", noControl.mountId);
+      await expectCode(
+        makeHost({
+          retainCid: async () => {
+            await reg.registerMount(makeHost(), {
+              cid: fileCid,
+              fileName: "raced.png",
+            });
+          },
+        }),
+        { cid: fileCid, fileName: "late.png" },
+        "STATIC_MOUNT_LIMIT_EXCEEDED",
+      );
+
+      // Async race: scope revoked during retainCid
+      reg.clear();
+      expect(reg.mountCount).toBe(0);
+      reg.openSessionScope("s-race", null, ["assets"]);
+      await expectCode(
+        makeHost({
+          sessionId: "s-race",
+          retainCid: () => {
+            reg.revokeSession("s-race");
+            return Promise.resolve();
+          },
+        }),
+        { cid: fileCid, fileName: "gone.png" },
+        "STATIC_HOST_UNAVAILABLE",
+      );
+    });
+
+    it("handles .bundle.yaml control-path rebasing and malformed/oversized/failing manifests safely", async () => {
+      const { store, port } = await setupHarness();
+      const reg = new SessionStaticContentRegistry();
+      const grant = reg.openSessionScope("s-manifest", null, [
+        "assets",
+        "document",
+      ]);
+
+      const dirWithRebase = (
+        await putUnixfsDirectory(store, {
+          ".bundle.yaml": Buffer.from(
+            "type: web/schema.json\nentry: other/root-entry.yaml\n",
+            "utf8",
+          ),
+          "web/schema.json": Buffer.from("{}", "utf8"),
+          "web/ok.txt": Buffer.from("ok", "utf8"),
+          "other/root-entry.yaml": Buffer.from("x: 1\n", "utf8"),
+        })
+      ).toString();
+
+      const rebasedMount = await reg.registerMount(
+        {
+          sessionId: "s-manifest",
+          runId: null,
+          getPort: () => port,
+          readNode: (path) => store.read(path),
+        },
+        {
+          cid: dirWithRebase,
+          subpath: "web",
+          excludeManifestEntry: true,
+        },
+      );
+      const rebasedRecord = reg.lookupMount(
+        grant.sessionToken,
+        "assets",
+        rebasedMount.mountId,
+      )!;
+      expect(rebasedRecord.excludedPaths).toEqual(["schema.json"]);
+
+      // Invalid YAML, non-record YAML, invalid type/entry paths in .bundle.yaml
+      const badManifests = [
+        ":::\n  [unclosed",
+        "- item1\n- item2\n",
+        "type: ../escape.json\nentry: ../escape.yaml\n",
+        "type: 123\nentry: 456\n",
+      ];
+      for (const yamlText of badManifests) {
+        const cid = (
+          await putUnixfsDirectory(store, {
+            ".bundle.yaml": Buffer.from(yamlText, "utf8"),
+            "ok.txt": Buffer.from("ok", "utf8"),
+          })
+        ).toString();
+        const m = await reg.registerMount(
+          {
+            sessionId: "s-manifest",
+            runId: null,
+            getPort: () => port,
+            readNode: (path) => store.read(path),
+          },
+          { cid, excludeManifestEntry: true },
+        );
+        expect(
+          reg.lookupMount(grant.sessionToken, "assets", m.mountId)!
+            .excludedPaths,
+        ).toEqual([".bundle.yaml"]);
+      }
+
+      // Synthetic manifest UnixfsNode edge cases: readNode throws, abort, size > 64KiB, stream > 64KiB, stream throws, stream aborts
+      const baseDirCid = (
+        await putUnixfsDirectory(store, { "ok.txt": Buffer.from("ok", "utf8") })
+      ).toString();
+      const makeFakeFileNode = (
+        size: bigint,
+        content: () => AsyncIterable<Uint8Array>,
+      ): UnixfsNode =>
+        ({
+          type: "file",
+          size,
+          content,
+        }) as unknown as UnixfsNode;
+
+      const chunksIterable = (
+        chunks: readonly Uint8Array[],
+      ): AsyncIterable<Uint8Array> => ({
+        [Symbol.asyncIterator]() {
+          let i = 0;
+          return {
+            next() {
+              if (i < chunks.length) {
+                return Promise.resolve({ value: chunks[i++]!, done: false });
+              }
+              return Promise.resolve({
+                value: undefined as unknown as Uint8Array,
+                done: true,
+              });
+            },
+          };
+        },
+      });
+
+      const failingIterable = (
+        createError: () => Error,
+      ): AsyncIterable<Uint8Array> => ({
+        [Symbol.asyncIterator]() {
+          return {
+            next: () => Promise.reject(createError()),
+          };
+        },
+      });
+
+      // 1. readNode throws non-abort error on .bundle.yaml -> falls back to [".bundle.yaml"]
+      const mReadErr = await reg.registerMount(
+        {
+          sessionId: "s-manifest",
+          runId: null,
+          getPort: () => port,
+          readNode: (path) =>
+            path.endsWith("/.bundle.yaml")
+              ? Promise.reject(new Error("manifest unreadable"))
+              : store.read(path),
+        },
+        { cid: baseDirCid },
+      );
+      expect(
+        reg.lookupMount(grant.sessionToken, "assets", mReadErr.mountId)!
+          .excludedPaths,
+      ).toEqual([".bundle.yaml"]);
+
+      // 2. readNode throws when aborted -> propagates abort
+      const abortManifestRead = new AbortController();
+      await expect(
+        reg.registerMount(
+          {
+            sessionId: "s-manifest",
+            runId: null,
+            getPort: () => port,
+            readNode: (path) => {
+              if (path.endsWith("/.bundle.yaml")) {
+                abortManifestRead.abort(new Error("manifest-read-abort"));
+                return Promise.reject(new Error("manifest-read-abort"));
+              }
+              return store.read(path);
+            },
+          },
+          { cid: baseDirCid },
+          abortManifestRead.signal,
+        ),
+      ).rejects.toThrow("manifest-read-abort");
+
+      // 3. Oversized manifest declared size > 64KiB
+      const mBigSize = await reg.registerMount(
+        {
+          sessionId: "s-manifest",
+          runId: null,
+          getPort: () => port,
+          readNode: (path) =>
+            path.endsWith("/.bundle.yaml")
+              ? Promise.resolve(
+                  makeFakeFileNode(BigInt(70 * 1024), () =>
+                    chunksIterable([new Uint8Array(0)]),
+                  ),
+                )
+              : store.read(path),
+        },
+        { cid: baseDirCid },
+      );
+      expect(
+        reg.lookupMount(grant.sessionToken, "assets", mBigSize.mountId)!
+          .excludedPaths,
+      ).toEqual([".bundle.yaml"]);
+
+      // 4. Oversized manifest streamed chunks > 64KiB
+      const mBigStream = await reg.registerMount(
+        {
+          sessionId: "s-manifest",
+          runId: null,
+          getPort: () => port,
+          readNode: (path) =>
+            path.endsWith("/.bundle.yaml")
+              ? Promise.resolve(
+                  makeFakeFileNode(10n, () =>
+                    chunksIterable([
+                      new Uint8Array(40 * 1024),
+                      new Uint8Array(40 * 1024),
+                    ]),
+                  ),
+                )
+              : store.read(path),
+        },
+        { cid: baseDirCid },
+      );
+      expect(
+        reg.lookupMount(grant.sessionToken, "assets", mBigStream.mountId)!
+          .excludedPaths,
+      ).toEqual([".bundle.yaml"]);
+
+      // 5. Stream throws non-abort error -> falls back to [".bundle.yaml"]
+      const mStreamErr = await reg.registerMount(
+        {
+          sessionId: "s-manifest",
+          runId: null,
+          getPort: () => port,
+          readNode: (path) =>
+            path.endsWith("/.bundle.yaml")
+              ? Promise.resolve(
+                  makeFakeFileNode(10n, () =>
+                    failingIterable(() => new Error("stream broken")),
+                  ),
+                )
+              : store.read(path),
+        },
+        { cid: baseDirCid },
+      );
+      expect(
+        reg.lookupMount(grant.sessionToken, "assets", mStreamErr.mountId)!
+          .excludedPaths,
+      ).toEqual([".bundle.yaml"]);
+
+      // 6. Stream throws when aborted -> propagates abort
+      const abortManifestStream = new AbortController();
+      await expect(
+        reg.registerMount(
+          {
+            sessionId: "s-manifest",
+            runId: null,
+            getPort: () => port,
+            readNode: (path) =>
+              path.endsWith("/.bundle.yaml")
+                ? Promise.resolve(
+                    makeFakeFileNode(10n, () =>
+                      failingIterable(() => {
+                        abortManifestStream.abort(new Error("stream-abort"));
+                        return new Error("stream-abort");
+                      }),
+                    ),
+                  )
+                : store.read(path),
+          },
+          { cid: baseDirCid },
+          abortManifestStream.signal,
+        ),
+      ).rejects.toThrow("stream-abort");
+    });
+
+    it("handles kernel channel metadata validation, pre-aborted open, and JSON-RPC protocol edge cases", async () => {
+      const { store, port } = await setupHarness();
+      const fileCid = (
+        await putUnixfsFile(store, Buffer.from("hi", "utf8"))
+      ).toString();
+      const reg = new SessionStaticContentRegistry();
+      let currentPort: number | null = port;
+      let retainBehavior: "ok" | "error" | "string" = "ok";
+
+      const host: StaticContentChannelHost = {
+        sessionId: "sess-rpc",
+        runId: "run-rpc",
+        getPort: () => currentPort,
+        readNode: (path, options) =>
+          store.read(path, options?.signal ? { signal: options.signal } : {}),
+        retainCid: () => {
+          if (retainBehavior === "error") {
+            return Promise.reject(new Error("retain exploded"));
+          }
+          if (retainBehavior === "string") {
+            // eslint-disable-next-line @typescript-eslint/prefer-promise-reject-errors -- Testing non-Error rejection handling.
+            return Promise.reject("raw string failure");
+          }
+          return Promise.resolve();
+        },
+      };
+      const handler = createStaticContentKernelChannelHandler(reg, host);
+
+      // Invalid metadata modes
+      const badMetaCh = createMockChannelPair();
+      expect(() =>
+        handler.onOpen(badMetaCh.serverEndpoint, {
+          appCid: fileCid,
+          metadata: { modes: [] },
+          signal: new AbortController().signal,
+        }),
+      ).toThrow(/modes/);
+      expect(() =>
+        handler.onOpen(badMetaCh.serverEndpoint, {
+          appCid: fileCid,
+          metadata: { modes: ["invalid"] },
+          signal: new AbortController().signal,
+        }),
+      ).toThrow(/Invalid static content mode/);
+
+      // Pre-aborted signal revokes immediately on open
+      const preAborted = new AbortController();
+      preAborted.abort();
+      const abortedCh = createMockChannelPair();
+      await handler.onOpen(abortedCh.serverEndpoint, {
+        appCid: fileCid,
+        metadata: { modes: ["assets", "assets"] },
+        signal: preAborted.signal,
+      });
+      expect(reg.hasSessionGrant("sess-rpc")).toBe(false);
+
+      // Open channel normally and test raw JSON-RPC messages
+      const sent: JsonRpcMessage[] = [];
+      let onMsg: ((msg: JsonRpcMessage) => void) | undefined;
+      let closed = false;
+      const endpoint: KernelChannelEndpoint = {
+        channelId: "ch-raw",
+        name: "ipab.static",
+        get closed() {
+          return closed;
+        },
+        send(msg) {
+          sent.push(msg);
+          return Promise.resolve();
+        },
+        onMessage(fn) {
+          onMsg = fn;
+          return () => {};
+        },
+        onClose() {
+          return () => {};
+        },
+        close() {
+          closed = true;
+          return Promise.resolve();
+        },
+      };
+
+      await handler.onOpen(endpoint, {
+        appCid: fileCid,
+        metadata: { modes: ["assets", "assets"] },
+        signal: new AbortController().signal,
+      });
+
+      const flush = () => new Promise<void>((r) => setTimeout(r, 15));
+
+      // Missing method with string id -> -32600; missing method with no id -> ignored
+      onMsg!({ jsonrpc: "2.0", id: "str-1" });
+      onMsg!({ jsonrpc: "2.0" });
+      // Unknown method with id -> -32601; notification (no id) -> ignored
+      onMsg!({ jsonrpc: "2.0", id: "str-2", method: "static.nope" });
+      onMsg!({ jsonrpc: "2.0", method: "static.nope" });
+      // Non-record params on static.unregister -> STATIC_INVALID_PARAMS
+      onMsg!({
+        jsonrpc: "2.0",
+        id: 10,
+        method: "static.unregister",
+        params: ["not-a-record"],
+      });
+      // static.list with port unavailable -> STATIC_HOST_UNAVAILABLE
+      currentPort = null;
+      onMsg!({ jsonrpc: "2.0", id: 11, method: "static.list" });
+      await flush();
+      currentPort = port;
+
+      // Notification static.list (id: null) succeeds without sending a reply
+      onMsg!({ jsonrpc: "2.0", id: null, method: "static.list" });
+      // Notification static.unregister with error (id: null) swallows error without sending reply
+      onMsg!({ jsonrpc: "2.0", id: null, method: "static.unregister" });
+
+      // Non-StaticContentError Error and non-Error rejections -> -32603
+      retainBehavior = "error";
+      onMsg!({
+        jsonrpc: "2.0",
+        id: 12,
+        method: "static.register",
+        params: { cid: fileCid, fileName: "a.png" },
+      });
+      await flush();
+      retainBehavior = "string";
+      onMsg!({
+        jsonrpc: "2.0",
+        id: 13,
+        method: "static.register",
+        params: { cid: fileCid, fileName: "b.png" },
+      });
+      await flush();
+
+      expect(sent.find((m) => m.id === "str-1")?.error).toMatchObject({
+        code: -32600,
+      });
+      expect(sent.find((m) => m.id === "str-2")?.error).toMatchObject({
+        code: -32601,
+      });
+      expect(sent.find((m) => m.id === 10)?.error).toMatchObject({
+        data: { code: "STATIC_INVALID_PARAMS" },
+      });
+      expect(sent.find((m) => m.id === 11)?.error).toMatchObject({
+        data: { code: "STATIC_HOST_UNAVAILABLE" },
+      });
+      expect(sent.find((m) => m.id === 12)?.error).toMatchObject({
+        code: -32603,
+        message: "retain exploded",
+      });
+      expect(sent.find((m) => m.id === 13)?.error).toMatchObject({
+        code: -32603,
+        message: "raw string failure",
+      });
+      expect(sent.some((m) => m.id === null)).toBe(false);
+    });
+
+    it("covers HTTP routing, OPTIONS, redirects, single-file/directory paths, 405/413/415, disconnect, and stream error branches", async () => {
+      const { store, port } = await setupHarness();
+      const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47]);
+      const fileCid = (await putUnixfsFile(store, pngBytes)).toString();
+      const dirCid = (
+        await putUnixfsDirectory(store, {
+          "index.html": Buffer.from("<html>doc</html>", "utf8"),
+          "sub/pic.png": pngBytes,
+        })
+      ).toString();
+
+      const reg = new SessionStaticContentRegistry();
+      const grant = reg.openSessionScope("s-http", null, [
+        "assets",
+        "document",
+      ]);
+      const host: StaticContentChannelHost = {
+        sessionId: "s-http",
+        runId: null,
+        getPort: () => port,
+        readNode: (path) => store.read(path),
+      };
+
+      const fileMount = await reg.registerMount(host, {
+        cid: fileCid,
+        mode: "assets",
+        fileName: "pic.png",
+      });
+      const namelessFileMount = await reg.registerMount(host, {
+        cid: fileCid,
+        mode: "assets",
+      });
+      const assetsDirMount = await reg.registerMount(host, {
+        cid: dirCid,
+        mode: "assets",
+      });
+      const docDirMount = await reg.registerMount(host, {
+        cid: dirCid,
+        mode: "document",
+        entry: "index.html",
+      });
+
+      const invokeDirect = async (
+        reqOpts: {
+          url?: string;
+          method?: string;
+          headers?: Record<string, string>;
+          localPort?: number;
+        },
+        opts: {
+          readNode?: (
+            path: string,
+            options?: { readonly signal?: AbortSignal },
+          ) => Promise<UnixfsNode | null>;
+          omitGetPort?: boolean;
+        } = {},
+      ) => {
+        const req = new EventEmitter() as EventEmitter & {
+          url?: string | undefined;
+          method?: string | undefined;
+          headers: Record<string, string>;
+          socket: { localPort: number };
+        };
+        req.url = reqOpts.url;
+        req.method = reqOpts.method;
+        req.headers = reqOpts.headers ?? { host: `127.0.0.1:${String(port)}` };
+        req.socket = { localPort: reqOpts.localPort ?? port };
+
+        const chunks: Buffer[] = [];
+        const res = new Writable({
+          write(chunk: Buffer | string, _enc, cb) {
+            chunks.push(
+              typeof chunk === "string"
+                ? Buffer.from(chunk)
+                : Buffer.from(chunk),
+            );
+            cb();
+          },
+        }) as Writable & {
+          statusCode: number;
+          headers: Record<string, string>;
+          chunks: Buffer[];
+          writeHead: (code: number, hdrs?: Record<string, string>) => unknown;
+        };
+        res.statusCode = 0;
+        res.headers = {};
+        res.chunks = chunks;
+        res.writeHead = (code, hdrs) => {
+          res.statusCode = code;
+          res.headers = hdrs ?? {};
+          return res;
+        };
+
+        const handled = await handleStaticContentRequest(
+          req as unknown as Parameters<typeof handleStaticContentRequest>[0],
+          res as unknown as Parameters<typeof handleStaticContentRequest>[1],
+          {
+            registry: reg,
+            readNode: opts.readNode ?? ((p) => store.read(p)),
+            ...(opts.omitGetPort ? {} : { getPort: () => port }),
+          },
+        );
+        return { handled, req, res };
+      };
+
+      // Non-matching path & missing url
+      expect((await invokeDirect({ url: "/other" })).handled).toBe(false);
+      expect((await invokeDirect({})).handled).toBe(false);
+
+      // Unsupported HTTP method -> 405
+      const postRes = await invokeDirect({
+        url: new URL(fileMount.baseUrl).pathname,
+        method: "POST",
+      });
+      expect(postRes.res.statusCode).toBe(405);
+      expect(postRes.res.headers.allow).toBe("GET, HEAD, OPTIONS");
+
+      // Route shape errors (missing slashes / invalid bucket)
+      expect(
+        (await invokeDirect({ url: "/ui/s/notoken" })).res.statusCode,
+      ).toBe(404);
+      expect(
+        (await invokeDirect({ url: `/ui/s/${grant.sessionToken}/a` })).res
+          .statusCode,
+      ).toBe(404);
+      expect(
+        (
+          await invokeDirect({
+            url: `/ui/s/${grant.sessionToken}/x/${fileMount.mountId}`,
+          })
+        ).res.statusCode,
+      ).toBe(404);
+
+      // OPTIONS preflight for assets (*) and document (null)
+      const optAssets = await invokeDirect({
+        url: new URL(fileMount.baseUrl).pathname,
+        method: "OPTIONS",
+      });
+      expect(optAssets.res.statusCode).toBe(204);
+      expect(optAssets.res.headers["access-control-allow-origin"]).toBe("*");
+
+      const optDoc = await invokeDirect({
+        url: new URL(docDirMount.baseUrl).pathname,
+        method: "OPTIONS",
+      });
+      expect(optDoc.res.statusCode).toBe(204);
+      expect(optDoc.res.headers["access-control-allow-origin"]).toBe("null");
+
+      // Single-file mount: trailing slash, nested slash -> 404, invalid percent encoding -> 400, missing fileName -> 415
+      const fileBase = new URL(fileMount.baseUrl).pathname;
+      const fileTrailing = await invokeDirect(
+        { url: `${fileBase}/` },
+        { omitGetPort: true },
+      );
+      expect(fileTrailing.res.statusCode).toBe(200);
+      expect(
+        (await invokeDirect({ url: `${fileBase}/a/b.png` })).res.statusCode,
+      ).toBe(404);
+      expect(
+        (await invokeDirect({ url: `${fileBase}/%E0%A4%A` })).res.statusCode,
+      ).toBe(400);
+      expect(
+        (
+          await invokeDirect({
+            url: new URL(namelessFileMount.baseUrl).pathname,
+          })
+        ).res.statusCode,
+      ).toBe(415);
+
+      // Directory mount: bare path (307 for document, 404 for assets), trailing slash (200 entry for document, 404 for assets), sub trailing slash (404 valid, 400 invalid)
+      const docBase = new URL(docDirMount.baseUrl).pathname; // ends with /
+      const assetsBase = new URL(assetsDirMount.baseUrl).pathname; // ends with /
+      const docRedirect = await invokeDirect({
+        url: docBase.slice(0, -1),
+      });
+      expect(docRedirect.res.statusCode).toBe(307);
+      expect(docRedirect.res.headers.location).toBe(`${docBase}index.html`);
+
+      expect(
+        (await invokeDirect({ url: assetsBase.slice(0, -1) })).res.statusCode,
+      ).toBe(404);
+      expect((await invokeDirect({ url: docBase })).res.statusCode).toBe(200);
+      expect((await invokeDirect({ url: assetsBase })).res.statusCode).toBe(
+        404,
+      );
+      expect(
+        (await invokeDirect({ url: `${assetsBase}sub/` })).res.statusCode,
+      ).toBe(404);
+      expect(
+        (await invokeDirect({ url: `${assetsBase}%E0%A4%A/` })).res.statusCode,
+      ).toBe(400);
+
+      // Directory node requested as file -> 404; readNode throws -> 404; oversized file -> 413
+      expect(
+        (
+          await invokeDirect(
+            { url: `${assetsBase}sub/pic.png` },
+            {
+              readNode: () =>
+                Promise.resolve({ type: "directory" } as unknown as UnixfsNode),
+            },
+          )
+        ).res.statusCode,
+      ).toBe(404);
+      expect(
+        (
+          await invokeDirect(
+            { url: `${assetsBase}sub/pic.png` },
+            { readNode: () => Promise.reject(new Error("read failed")) },
+          )
+        ).res.statusCode,
+      ).toBe(404);
+      expect(
+        (
+          await invokeDirect(
+            { url: `${assetsBase}sub/pic.png` },
+            {
+              readNode: () =>
+                Promise.resolve({
+                  type: "file",
+                  size: BigInt(Number.MAX_SAFE_INTEGER) + 1n,
+                  content: () => ({
+                    [Symbol.asyncIterator]() {
+                      return {
+                        next: () =>
+                          Promise.resolve({
+                            value: undefined as unknown as Uint8Array,
+                            done: true,
+                          }),
+                      };
+                    },
+                  }),
+                } as unknown as UnixfsNode),
+            },
+          )
+        ).res.statusCode,
+      ).toBe(413);
+
+      // Mount revoked while readNode is in flight -> 404
+      const ephemeral = await reg.registerMount(host, {
+        cid: fileCid,
+        fileName: "ephemeral.png",
+      });
+      const revokedMidRead = await invokeDirect(
+        { url: new URL(ephemeral.baseUrl).pathname },
+        {
+          readNode: (p) => {
+            reg.unregisterMount("s-http", ephemeral.mountId);
+            return store.read(p);
+          },
+        },
+      );
+      expect(revokedMidRead.res.statusCode).toBe(404);
+
+      // Client disconnect during readNode aborts cleanly
+      const disconnectReq = new EventEmitter() as EventEmitter & {
+        url: string;
+        method: string;
+        headers: Record<string, string>;
+        socket: { localPort: number };
+      };
+      disconnectReq.url = fileBase;
+      disconnectReq.method = "GET";
+      disconnectReq.headers = { host: `127.0.0.1:${String(port)}` };
+      disconnectReq.socket = { localPort: port };
+      const disconnectRes = new EventEmitter() as EventEmitter & {
+        writableEnded: boolean;
+      };
+      disconnectRes.writableEnded = false;
+      const handledDisconnect = await handleStaticContentRequest(
+        disconnectReq as unknown as Parameters<
+          typeof handleStaticContentRequest
+        >[0],
+        disconnectRes as unknown as Parameters<
+          typeof handleStaticContentRequest
+        >[1],
+        {
+          registry: reg,
+          getPort: () => port,
+          readNode: (_p, opts) => {
+            disconnectReq.emit("close");
+            expect(opts?.signal?.aborted).toBe(true);
+            return Promise.reject(new Error("aborted"));
+          },
+        },
+      );
+      expect(handledDisconnect).toBe(true);
+
+      // Stream pipeline error destroys response
+      const brokenStream = await invokeDirect(
+        { url: fileBase },
+        {
+          readNode: () =>
+            Promise.resolve({
+              type: "file",
+              size: 4n,
+              content: () => ({
+                [Symbol.asyncIterator]() {
+                  return {
+                    next: () => Promise.reject(new Error("mid-stream boom")),
+                  };
+                },
+              }),
+            } as unknown as UnixfsNode),
+        },
+      );
+      expect(brokenStream.res.statusCode).toBe(200);
+      expect(brokenStream.res.destroyed).toBe(true);
     });
   },
 );

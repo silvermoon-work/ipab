@@ -198,7 +198,6 @@ export async function initHub(options: InitHubOptions): Promise<InitHubResult> {
       store,
       swarmRootType,
       parseSwarmRootState({
-        v: 8,
         configUrl,
         appPath: DEFAULT_SWARM_APP_PATH,
         bindingPath: DEFAULT_SWARM_BINDING_PATH,

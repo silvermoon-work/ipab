@@ -423,7 +423,7 @@ describe("App-first authoring prebuild", { tags: ["release-e2e"] }, () => {
             ...scripts,
             build: String(scripts.build).replace(
               "node node_modules/@ipab/cli/dist/main.js bundle assemble ",
-              `node ${JSON.stringify(resolve("dist", "main.js"))} --state-dir ${JSON.stringify(work.stateDir)} --json bundle assemble `,
+              `node ${JSON.stringify(resolve("dist", "main.js"))} --state-dir ${JSON.stringify(work.stateDir)} bundle assemble --json `,
             ),
           },
         }),

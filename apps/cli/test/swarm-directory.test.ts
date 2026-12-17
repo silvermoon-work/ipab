@@ -1,6 +1,7 @@
-import { readFile } from "node:fs/promises";
-import { resolve } from "node:path";
-import { describe, expect, it } from "vitest";
+import { mkdtemp, readFile, realpath, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
 import { CarBlockIterator } from "@ipld/car/iterator";
 import { CID } from "multiformats/cid";
 import { sha256 } from "multiformats/hashes/sha2";
@@ -10,17 +11,30 @@ import {
   memoryTree,
   streamChunks,
 } from "@ipab/bundle-builder";
+import { IpfsStore } from "@ipab/ipfs-store";
 import { appSchema } from "../src/app-definition.js";
 import {
   buildDiscoveryDeclaration,
   discoveryResourcePath,
 } from "../src/app-discovery.js";
+import { LOCAL_SWARM_URL } from "../src/config.js";
+import { HostError } from "../src/errors.js";
 import { skillType } from "../src/skill-definition.js";
 import {
   buildSupportedSchemas,
   supportedSchemasPath,
 } from "../src/supported-schemas.js";
+import { swarmFsTransport, type SwarmContext } from "../src/swarm.js";
+import { createSwarmFs } from "../src/swarm-fs-core.js";
+import type { DaemonHubManager } from "../src/daemon-hub.js";
 import {
+  createHubDirectorySource,
+  createLocalDirectorySource,
+  inspectAppDirectory,
+  inspectBindingDirectory,
+  invalidateSwarmDirectoryCache,
+  listAppsDirectory,
+  listBindingsDirectory,
   SwarmDirectoryAggregator,
   type SwarmDirectoryRawSnapshot,
   type SwarmDirectorySource,
@@ -197,6 +211,7 @@ function makeSource(
   counters?: { headCalls: number; snapshotCalls: number; refreshCalls: number },
 ): SwarmDirectorySource {
   const swarm = state.swarm ?? "ipab://local-swarm";
+  const alias = state.alias === undefined ? "local" : state.alias;
   return {
     swarmUrl: swarm,
     readHead(options) {
@@ -206,7 +221,7 @@ function makeSource(
       }
       return Promise.resolve({
         swarm,
-        alias: state.alias ?? "local",
+        alias,
         snapshotKey: state.snapshotKey,
       });
     },
@@ -217,7 +232,7 @@ function makeSource(
       }
       return Promise.resolve({
         swarm,
-        alias: state.alias ?? "local",
+        alias,
         snapshotKey: state.snapshotKey,
         paths: {
           appPath: "ipab/apps",
@@ -1164,6 +1179,611 @@ describe(
       } finally {
         await store.close();
       }
+    });
+
+    describe("error classification, edge cases, caching, and directory sources", () => {
+      const tempCleanups: Array<() => Promise<void>> = [];
+
+      afterEach(async () => {
+        while (tempCleanups.length > 0) {
+          await tempCleanups.pop()!().catch(() => {});
+        }
+      });
+
+      it("classifies HostError, coded Error, message patterns, non-Error throws, and invalid CIDs in decodeAppStatic", async () => {
+        const store = createMemoryStore();
+        try {
+          const cidHostNotFound = await fakeMissingCid("host-not-found");
+          const cidHostHubUnavail = await fakeMissingCid("host-hub-unavail");
+          const cidHostOther = await fakeMissingCid("host-other");
+          const cidErrEnoent = await fakeMissingCid("err-enoent");
+          const cidErrOffline = await fakeMissingCid("err-offline");
+          const cidErrUnavailable = await fakeMissingCid("err-unavailable");
+          const cidErrNotFoundMsg = await fakeMissingCid("err-not-found-msg");
+          const cidErrCorrupt = await fakeMissingCid("err-corrupt");
+          const cidNonError = await fakeMissingCid("non-error");
+
+          // Valid app bundles whose app.json read fails on the 2nd access (inside bundle.readFile)
+          const badEntryCorruptCid = await createAppBundle(store, {
+            name: "Bad Entry Corrupt App",
+            description: "MARKER_CORRUPT_ENTRY",
+          });
+          const badEntryMissingCid = await createAppBundle(store, {
+            name: "Bad Entry Missing App",
+            description: "MARKER_MISSING_ENTRY",
+          });
+          const appBlockReads = new Map<string, number>();
+
+          const emptyDescAppCid = await importBundleFiles(store, {
+            ".bundle.yaml": JSON.stringify({
+              title: "Manifest Title Fallback",
+              description: "Manifest Desc Fallback",
+              entry: "app.json",
+              type: ".bundle-type.yaml",
+            }),
+            ".bundle-type.yaml": JSON.stringify(appSchema),
+            "resources/app.cjs": "module.exports = {};",
+            "app.json": JSON.stringify({
+              name: "Manifest App",
+              version: "1.0.0",
+              description: "",
+              entry: "resources/app.cjs",
+            }),
+          });
+
+          const errByCid = new Map<string, () => never>([
+            [
+              cidHostNotFound,
+              () => {
+                throw new HostError("gone", 1, "NOT_FOUND", "state");
+              },
+            ],
+            [
+              cidHostHubUnavail,
+              () => {
+                throw new HostError("down", 1, "HUB_UNAVAILABLE", "hub");
+              },
+            ],
+            [
+              cidHostOther,
+              () => {
+                throw new HostError("bad", 2, "VALIDATION_ERROR", "validation");
+              },
+            ],
+            [
+              cidErrEnoent,
+              () => {
+                const err = new Error("disk") as Error & { code?: string };
+                err.code = "ENOENT";
+                throw err;
+              },
+            ],
+            [
+              cidErrOffline,
+              () => {
+                throw new Error("device is OFFLINE");
+              },
+            ],
+            [
+              cidErrUnavailable,
+              () => {
+                throw new Error("block UNAVAILABLE");
+              },
+            ],
+            [
+              cidErrNotFoundMsg,
+              () => {
+                throw new Error("item not found");
+              },
+            ],
+            [
+              cidErrCorrupt,
+              () => {
+                throw new Error("checksum mismatch");
+              },
+            ],
+            [
+              cidNonError,
+              () => {
+                // eslint-disable-next-line @typescript-eslint/only-throw-error
+                throw "non-error-string";
+              },
+            ],
+          ]);
+
+          const controller = new AbortController();
+          const agg = new SwarmDirectoryAggregator();
+          const source = makeSource({
+            snapshotKey: "snap-err-classes",
+            appEntries: [
+              { name: "not-a-valid-cid", cid: "not-a-cid!!!" },
+              { name: "host-nf", cid: cidHostNotFound },
+              { name: "host-hub", cid: cidHostHubUnavail },
+              { name: "host-other", cid: cidHostOther },
+              { name: "err-enoent", cid: cidErrEnoent },
+              { name: "err-offline", cid: cidErrOffline },
+              { name: "err-unavail", cid: cidErrUnavailable },
+              { name: "err-nf-msg", cid: cidErrNotFoundMsg },
+              { name: "err-corrupt", cid: cidErrCorrupt },
+              { name: "non-err", cid: cidNonError },
+              { name: "bad-json", cid: badEntryCorruptCid },
+              { name: "bad-entry-missing", cid: badEntryMissingCid },
+              { name: "manifest-fallback", cid: emptyDescAppCid },
+            ],
+            bindings: [
+              { schemaCid: "invalid-schema-cid", appCid: emptyDescAppCid },
+            ],
+            typeSkills: [
+              {
+                schemaCid: "invalid-schema-cid",
+                cid: emptyDescAppCid,
+                path: "ipab/skills/types/invalid",
+              },
+            ],
+            readBlock: async (cid) => {
+              const thrower = errByCid.get(cid);
+              if (thrower) thrower();
+              const bytes = await store.block.get(cid);
+              const text = new TextDecoder().decode(bytes);
+              // Fail the second read of app.json (after openBundle validates it) to hit bundle.readFile catch
+              if (
+                text.includes('"resources/app.cjs"') &&
+                text.includes("MARKER_CORRUPT_ENTRY")
+              ) {
+                const count = (appBlockReads.get(cid) ?? 0) + 1;
+                appBlockReads.set(cid, count);
+                if (count >= 2) {
+                  throw new Error("corrupt entry stream");
+                }
+              }
+              if (
+                text.includes('"resources/app.cjs"') &&
+                text.includes("MARKER_MISSING_ENTRY")
+              ) {
+                const count = (appBlockReads.get(cid) ?? 0) + 1;
+                appBlockReads.set(cid, count);
+                if (count >= 2) {
+                  throw new Error("entry block not found");
+                }
+              }
+              return bytes;
+            },
+          });
+
+          const res = await agg.listApps(source, { signal: controller.signal });
+          // Invalid CID appEntry was skipped
+          expect(
+            res.apps.find((a) => a.appName === "not-a-valid-cid"),
+          ).toBeUndefined();
+
+          const byName = new Map(res.apps.map((a) => [a.appName, a]));
+          expect(byName.get("host-nf")?.degradedReason).toBe(
+            "BLOCKS_UNAVAILABLE",
+          );
+          expect(byName.get("host-hub")?.degradedReason).toBe(
+            "BLOCKS_UNAVAILABLE",
+          );
+          expect(byName.get("host-other")?.degradedReason).toBe(
+            "INVALID_APP_BUNDLE",
+          );
+          expect(byName.get("err-enoent")?.degradedReason).toBe(
+            "BLOCKS_UNAVAILABLE",
+          );
+          expect(byName.get("err-offline")?.degradedReason).toBe(
+            "BLOCKS_UNAVAILABLE",
+          );
+          expect(byName.get("err-unavail")?.degradedReason).toBe(
+            "BLOCKS_UNAVAILABLE",
+          );
+          expect(byName.get("err-nf-msg")?.degradedReason).toBe(
+            "BLOCKS_UNAVAILABLE",
+          );
+          expect(byName.get("err-corrupt")?.degradedReason).toBe(
+            "INVALID_APP_BUNDLE",
+          );
+          expect(byName.get("non-err")?.degradedReason).toBe(
+            "INVALID_APP_BUNDLE",
+          );
+          expect(byName.get("bad-json")?.degradedReason).toBe(
+            "INVALID_APP_BUNDLE",
+          );
+          expect(byName.get("bad-entry-missing")?.metadataAvailable).toBe(
+            false,
+          );
+          // Fallback to manifest description when app.json description is empty
+          expect(byName.get("manifest-fallback")).toMatchObject({
+            metadataAvailable: true,
+            description: "Manifest Desc Fallback",
+          });
+        } finally {
+          await store.close();
+        }
+      });
+
+      it("handles inspectApp by CIDv1, missing name/CID with/without alias, inspectBinding for unknown schema, skill cache hit, and LRU eviction", async () => {
+        const store = createMemoryStore();
+        try {
+          const sType: BundleType = {
+            contentType: "application/json",
+            schema: { type: "object" },
+          };
+          const sUnboundTypeA: BundleType = {
+            contentType: "text/plain",
+            schema: { title: "Duplicate Unbound", type: "string" },
+          };
+          const sUnboundTypeB: BundleType = {
+            contentType: "text/markdown",
+            schema: { title: "Duplicate Unbound", type: "string" },
+          };
+          const sUnboundTypeC: BundleType = {
+            contentType: "application/xml",
+          };
+          const s1 = await encodeSchema(sType);
+          const s1b = await encodeSchema({
+            contentType: "application/json",
+            schema: { title: "Second Bound For Same App", type: "object" },
+          });
+          const s2 = await encodeSchema({
+            contentType: "text/plain",
+            schema: { type: "string" },
+          });
+          const s3 = await encodeSchema({
+            contentType: "text/csv",
+          });
+          const unknownSchema = await encodeSchema({
+            contentType: "application/octet-stream",
+            schema: { title: "Unknown", type: "object" },
+          });
+          const app1 = await createAppBundle(store, {
+            name: "Inspectable App",
+            supportedTypes: [
+              sType,
+              sUnboundTypeA,
+              sUnboundTypeB,
+              sUnboundTypeC,
+            ],
+          });
+          // Three apps with identical title/name fallback to exercise cid tie-breakers
+          const appSameA = await createAppBundle(store, {
+            name: "Twin App",
+            version: "1.0.1",
+            supportedTypes: [sType],
+          });
+          const appSameB = await createAppBundle(store, {
+            name: "Twin App",
+            version: "1.0.2",
+            supportedTypes: [sType],
+          });
+          const appSameC = await createAppBundle(store, {
+            name: "Twin App",
+            version: "1.0.3",
+            supportedTypes: [sType],
+          });
+          const missingRegOnlyA = await fakeMissingCid("missing-reg-only-a");
+          const missingRegOnlyB = await fakeMissingCid("missing-reg-only-b");
+          const skillCid = await createSkillBundle(store, {
+            name: "cached-skill",
+            description: "Skill cached across snapshots",
+          });
+          const missingAppCid = await fakeMissingCid("unknown-app-cid");
+
+          let skillReads = 0;
+          const state = {
+            swarm: "ipab://inspect-edge",
+            alias: null as string | null,
+            snapshotKey: "snap-edge-1",
+            appEntries: [{ name: "my-app", cid: app1 }],
+            bindings: [
+              { schemaCid: s1.cid.toString(), appCid: appSameA },
+              { schemaCid: s1b.cid.toString(), appCid: appSameA },
+              { schemaCid: s2.cid.toString(), appCid: appSameB },
+              {
+                schemaCid: (
+                  await encodeSchema({ contentType: "text/rtf" })
+                ).cid.toString(),
+                appCid: appSameC,
+              },
+              { schemaCid: s3.cid.toString(), appCid: missingRegOnlyA },
+              {
+                schemaCid: (
+                  await encodeSchema({ contentType: "text/html" })
+                ).cid.toString(),
+                appCid: missingRegOnlyB,
+              },
+            ],
+            typeSkills: [
+              {
+                schemaCid: s1.cid.toString(),
+                cid: skillCid,
+                path: `ipab/skills/types/${s1.cid.toString()}`,
+              },
+            ],
+            readBlock: async (cid: string) => {
+              if (cid === skillCid) skillReads++;
+              return store.block.get(cid);
+            },
+          };
+          const source = makeSource(state);
+          const agg = new SwarmDirectoryAggregator();
+          const controller = new AbortController();
+
+          // inspectApp by CIDv1
+          const byCid = await agg.inspectApp(source, app1, {
+            signal: controller.signal,
+          });
+          expect(byCid.app.cid).toBe(app1);
+
+          // inspectApp not found by name (alias is null -> falls back to swarm url)
+          await expect(
+            agg.inspectApp(source, "does-not-exist"),
+          ).rejects.toMatchObject({ code: "NOT_FOUND" });
+
+          // inspectApp not found by valid CIDv1 (alias is null -> falls back to swarm url)
+          await expect(
+            agg.inspectApp(source, missingAppCid),
+          ).rejects.toMatchObject({ code: "NOT_FOUND" });
+
+          // inspectApp not found with alias set
+          state.alias = "my-alias";
+          state.snapshotKey = "snap-edge-2";
+          await expect(
+            agg.inspectApp(source, "does-not-exist"),
+          ).rejects.toMatchObject({ code: "NOT_FOUND" });
+          await expect(
+            agg.inspectApp(source, missingAppCid),
+          ).rejects.toMatchObject({ code: "NOT_FOUND" });
+
+          // Skill cache hit on snap-edge-2, plus onlyBound filtering and query on unbound bindings
+          const readsAfterSecondSnap = skillReads;
+          state.snapshotKey = "snap-edge-3";
+          const boundOnly = await agg.listBindings(source, {
+            onlyBound: true,
+            query: "cached-skill",
+            signal: controller.signal,
+          });
+          expect(boundOnly.items).toHaveLength(1);
+          const unboundQuery = await agg.listBindings(source, {
+            onlyBound: false,
+            query: "text/plain",
+          });
+          expect(unboundQuery.items.some((b) => b.defaultApp === null)).toBe(
+            true,
+          );
+          expect(skillReads).toBe(readsAfterSecondSnap);
+
+          // inspectBinding for schema not present in snapshot
+          const unknownBinding = await agg.inspectBinding(
+            source,
+            unknownSchema.cid.toString(),
+            {
+              target: "docs/file",
+              builtinDefault: true,
+              signal: controller.signal,
+            },
+          );
+          expect(unknownBinding).toMatchObject({
+            target: "docs/file",
+            builtinDefault: true,
+            metadataAvailable: false,
+            degradedReason: "BLOCKS_UNAVAILABLE",
+            defaultApp: null,
+            candidateApps: [],
+            bundleType: null,
+          });
+
+          // Exercise Tier 2 LRU cache eviction (> 32 entries), non-matching prefix invalidation, and clearAll()
+          for (let i = 0; i < 34; i++) {
+            state.snapshotKey = `snap-lru-${String(i)}`;
+            await agg.listApps(source);
+          }
+          agg.invalidateSwarm("ipab://unrelated-swarm");
+          agg.clearAll();
+
+          // Exercise top-level convenience wrappers
+          const topApps = await listAppsDirectory(source);
+          expect(topApps.apps.length).toBeGreaterThan(0);
+          const topBindings = await listBindingsDirectory(source);
+          expect(topBindings.items.length).toBeGreaterThan(0);
+          const topInspectApp = await inspectAppDirectory(source, "my-app");
+          expect(topInspectApp.app.cid).toBe(app1);
+          const topInspectBinding = await inspectBindingDirectory(
+            source,
+            s1.cid.toString(),
+          );
+          expect(topInspectBinding.schemaCid).toBe(s1.cid.toString());
+          invalidateSwarmDirectoryCache(state.swarm);
+        } finally {
+          await store.close();
+        }
+      });
+
+      it("reads local Swarm directory via createLocalDirectorySource (skipping invalid app/binding/skill entries)", async () => {
+        const root = await mkdtemp(
+          join(await realpath(tmpdir()), "ipab-local-dir-"),
+        );
+        tempCleanups.push(() => rm(root, { recursive: true, force: true }));
+
+        const env: NodeJS.ProcessEnv = { HOME: root, USERPROFILE: root };
+        const stateDir = join(root, "state");
+        const store = new IpfsStore({ dataDir: join(root, "ipfs") });
+        tempCleanups.push(() => store.close());
+
+        const context: SwarmContext = { store, env, stateDir };
+
+        const sType: BundleType = {
+          contentType: "application/json",
+          schema: { title: "Local Note", type: "object" },
+        };
+        const schema = await encodeSchema(sType);
+        const memStore = createMemoryStore();
+        const appCid = await createAppBundle(memStore, {
+          name: "Local Test App",
+          supportedTypes: [sType],
+        });
+        const skillCid = await createSkillBundle(memStore, {
+          name: "local-skill",
+          description: "Local type skill",
+        });
+        for (const [k, v] of memStore.blocks) {
+          await store.put(CID.parse(k), v);
+        }
+
+        const swarmFs = createSwarmFs(swarmFsTransport);
+        const writePath = async (p: string, cid: string) => {
+          await swarmFs.setSwarmFsPath(context, LOCAL_SWARM_URL, p, cid);
+        };
+
+        await writePath("ipab/apps/good-app", appCid);
+        await writePath("ipab/apps/INVALID_NAME!", appCid);
+        await writePath(`ipab/bindings/${schema.cid.toString()}`, appCid);
+        await writePath("ipab/bindings/not-a-cid", appCid);
+        await writePath(`ipab/skills/types/${schema.cid.toString()}`, skillCid);
+        await writePath("ipab/skills/types/not-a-cid", skillCid);
+
+        const localSource = createLocalDirectorySource(
+          context,
+          LOCAL_SWARM_URL,
+          "local",
+        );
+        const head = await localSource.readHead({ refresh: true });
+        expect(head.alias).toBe("local");
+        expect(head.snapshotKey).toBeTruthy();
+
+        const agg = new SwarmDirectoryAggregator();
+        const controller = new AbortController();
+        const appsRes = await agg.listApps(localSource, {
+          refresh: true,
+          signal: controller.signal,
+        });
+        expect(appsRes.apps.map((a) => a.appName)).toEqual(["good-app"]);
+
+        // Also exercise createLocalDirectorySource without AbortSignal
+        const freshAgg = new SwarmDirectoryAggregator();
+        const noSigRes = await freshAgg.listApps(localSource);
+        expect(noSigRes.apps.map((a) => a.appName)).toEqual(["good-app"]);
+
+        const bindingsRes = await agg.listBindings(localSource);
+        const binding = bindingsRes.items.find(
+          (b) => b.schemaCid === schema.cid.toString(),
+        );
+        expect(binding?.defaultApp?.cid).toBe(appCid);
+        expect(binding?.skill?.name).toBe("local-skill");
+      });
+
+      it("reads Hub Swarm directory via createHubDirectorySource (with and without explicit alias)", async () => {
+        const store = createMemoryStore();
+        try {
+          const sType: BundleType = {
+            contentType: "application/json",
+            schema: { title: "Hub Note", type: "object" },
+          };
+          const schema = await encodeSchema(sType);
+          const appCid = await createAppBundle(store, {
+            name: "Hub Test App",
+            supportedTypes: [sType],
+          });
+          const skillCid = await createSkillBundle(store, {
+            name: "hub-skill",
+            description: "Hub type skill",
+          });
+
+          const fakeHubManager = {
+            status: () =>
+              Promise.resolve({
+                url: "http://127.0.0.1:9999",
+                alias: "hub-alias",
+                fsRootCid: "bafy-hub-root",
+              }),
+            resolveSwarmPaths: () =>
+              Promise.resolve({
+                entry: { alias: "hub-alias", url: "http://127.0.0.1:9999" },
+                paths: {
+                  appPath: "ipab/apps",
+                  bindingPath: "ipab/bindings",
+                  registryPath: "ipab/bindings",
+                  skillPath: "ipab/skills",
+                  templatePath: "ipab/templates",
+                },
+                fsRootCid: "bafy-hub-root",
+                offline: false,
+              }),
+            listApps: () =>
+              Promise.resolve({
+                items: [
+                  { name: "hub-app", path: "ipab/apps/hub-app", cid: appCid },
+                ],
+                alias: "hub-alias",
+                appPath: "ipab/apps",
+              }),
+            listBindings: () =>
+              Promise.resolve({
+                items: [
+                  {
+                    schemaCid: schema.cid.toString(),
+                    appCid,
+                    argv: ["%"],
+                  },
+                ],
+                alias: "hub-alias",
+              }),
+            listTypeSkills: () =>
+              Promise.resolve({
+                items: [
+                  {
+                    schemaCid: schema.cid.toString(),
+                    cid: skillCid,
+                    path: `ipab/skills/types/${schema.cid.toString()}`,
+                  },
+                ],
+                alias: "hub-alias",
+              }),
+            requireEntry: () =>
+              Promise.resolve({
+                alias: "hub-alias",
+                url: "http://127.0.0.1:9999",
+                owner: "owner-key",
+                knownAuthorityEpoch: 1,
+              }),
+            withVerifiedFsStore: (
+              _entry: unknown,
+              _signal: unknown,
+              action: (ctx: {
+                store: { block: { get: (cid: string) => Promise<Uint8Array> } };
+              }) => Promise<Uint8Array>,
+            ) => action({ store }),
+          } as unknown as DaemonHubManager;
+
+          const hubSource = createHubDirectorySource(
+            fakeHubManager,
+            "hub-alias",
+            "http://127.0.0.1:9999",
+          );
+          const agg = new SwarmDirectoryAggregator();
+          const controller = new AbortController();
+          const appsRes = await agg.listApps(hubSource, {
+            signal: controller.signal,
+          });
+          expect(appsRes.alias).toBe("hub-alias");
+          expect(appsRes.apps).toHaveLength(1);
+          expect(appsRes.apps[0]?.title).toBe("Hub Test App");
+          expect(appsRes.apps[0]?.supportedTypes[0]?.skill?.name).toBe(
+            "hub-skill",
+          );
+
+          // Also exercise createHubDirectorySource with explicit alias and without AbortSignal
+          const aliasedHubSource = createHubDirectorySource(
+            fakeHubManager,
+            "hub-alias",
+            "http://127.0.0.1:9999",
+            "custom-alias",
+          );
+          const freshAgg = new SwarmDirectoryAggregator();
+          const aliasedRes = await freshAgg.listApps(aliasedHubSource);
+          expect(aliasedRes.alias).toBe("custom-alias");
+        } finally {
+          await store.close();
+        }
+      });
     });
   },
 );

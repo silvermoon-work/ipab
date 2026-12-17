@@ -437,7 +437,7 @@ describe(
         const header = {
           ...base,
           snapshot: {
-            v: 2 as const,
+            v: 1 as const,
             names: {
               ipab: CID.parse(meta),
               "templates/demo": CID.parse(template.templateCid),
@@ -469,7 +469,7 @@ describe(
           await adapter.close();
         }
         expect(header.snapshot.names).toEqual(originalNames);
-        const empty = { ...header, snapshot: { v: 2 as const, names: {} } };
+        const empty = { ...header, snapshot: { v: 1 as const, names: {} } };
         expect(
           await syncSwarmTemplates(wf.context, LOCAL_SWARM_URL, empty),
         ).toBe(0);

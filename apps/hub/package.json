@@ -1,8 +1,18 @@
 {
   "name": "@ipab/hub",
-  "version": "0.1.0-rc.1",
+  "version": "0.1.0",
   "private": false,
   "description": "Standalone self-hosted IPAB Swarm Hub server and CLI.",
+  "keywords": [
+    "ipab",
+    "hub",
+    "server",
+    "swarm",
+    "self-hosted",
+    "ipfs",
+    "content-addressed",
+    "artifact"
+  ],
   "type": "module",
   "license": "MIT",
   "repository": {

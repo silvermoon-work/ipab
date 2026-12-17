@@ -322,7 +322,9 @@ export async function indexV7UnixfsSwarm(
 ): Promise<IndexSwarmResult> {
   const newRoot = CID.parse(headCid).toV1();
   if (newRoot.code !== dagPb.code)
-    throw new HostError("Expected a v7 UnixFS dag-pb root CID for indexing.");
+    throw new HostError(
+      "Expected a UnixFS dag-pb Swarm root CID for indexing.",
+    );
   const canonicalHead = newRoot.toString();
   const previous = state.searchIndexState(configUrl);
   if (previous?.headCid === canonicalHead) {

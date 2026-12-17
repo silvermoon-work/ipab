@@ -165,11 +165,11 @@ describe("bundle development CLI", { tags: ["release-e2e"] }, () => {
       const bytes = Buffer.from([0, 255, 128, 10]);
       await writeFile(join(source, "payload"), bytes);
       const built = await cli(work.stateDir, [
-        "--json",
         "bundle",
         "build",
         source,
         "--no-import",
+        "--json",
       ]);
       expect(built.code, built.err).toBe(0);
       expect(result(built.out).validation).toEqual({
@@ -185,10 +185,10 @@ describe("bundle development CLI", { tags: ["release-e2e"] }, () => {
         ),
       ).toEqual(bytes);
       const inspected = await cli(work.stateDir, [
-        "--json",
         "bundle",
         "inspect",
         source,
+        "--json",
       ]);
       expect(inspected.code, inspected.err).toBe(0);
       expect(result(inspected.out).type).toEqual(entry);
@@ -201,10 +201,10 @@ describe("bundle development CLI", { tags: ["release-e2e"] }, () => {
         },
       });
       const fromCar = await cli(work.stateDir, [
-        "--json",
         "bundle",
         "inspect",
         String(result(built.out).output),
+        "--json",
       ]);
       expect(fromCar.code, fromCar.err).toBe(0);
       expect(result(fromCar.out).validation).toEqual(
@@ -214,10 +214,10 @@ describe("bundle development CLI", { tags: ["release-e2e"] }, () => {
       expect(human.code, human.err).toBe(0);
       expect(human.out).toContain("Entry validation: unsupported");
       const imported = await cli(work.stateDir, [
-        "--json",
         "bundle",
         "import",
         String(result(built.out).output),
+        "--json",
       ]);
       expect(imported.code, imported.err).toBe(0);
       expect(result(imported.out).validation).toEqual(
@@ -246,10 +246,10 @@ describe("bundle development CLI", { tags: ["release-e2e"] }, () => {
     ]);
     expect(valid.code, valid.err).toBe(0);
     const inspected = await cli(work.stateDir, [
-      "--json",
       "bundle",
       "inspect",
       source,
+      "--json",
     ]);
     expect(result(inspected.out).validation).toMatchObject({
       entry: { status: "validated", contentType: "application/json" },
@@ -289,10 +289,10 @@ describe("bundle development CLI", { tags: ["release-e2e"] }, () => {
         }),
       );
       const inspected = await cli(work.stateDir, [
-        "--json",
         "bundle",
         "inspect",
         join(source, ".bundle-type.yaml"),
+        "--json",
       ]);
       expect(inspected.code, inspected.err).toBe(0);
       ids.push(String(result(inspected.out).schemaCid));
@@ -325,10 +325,10 @@ describe("bundle development CLI", { tags: ["release-e2e"] }, () => {
     await writeFile(join(source, "extra.car"), "intentional opaque resource");
     await writeFile(join(source, "private.tmp"), "excluded");
     const first = await cli(work.stateDir, [
-      "--json",
       "bundle",
       "build",
       source,
+      "--json",
     ]);
     expect(first.code, first.err).toBe(0);
     const decoded = await car(join(source, "dist", "bundle.car"));
@@ -347,11 +347,11 @@ describe("bundle development CLI", { tags: ["release-e2e"] }, () => {
         code: "CONTENT_UNAVAILABLE",
       });
     const second = await cli(work.stateDir, [
-      "--json",
       "bundle",
       "build",
       source,
       "--replace",
+      "--json",
     ]);
     expect(second.code, second.err).toBe(0);
     expect(result(second.out).cid).toBe(result(first.out).cid);
@@ -362,17 +362,17 @@ describe("bundle development CLI", { tags: ["release-e2e"] }, () => {
       JSON.stringify({ title: "Untitled" }),
     );
     const first = await cli(work.stateDir, [
-      "--json",
       "bundle",
       "build",
       source,
+      "--json",
     ]);
     const second = await cli(work.stateDir, [
-      "--json",
       "bundle",
       "build",
       source,
       "--replace",
+      "--json",
     ]);
     expect(first.code, first.err).toBe(0);
     expect(second.code, second.err).toBe(0);
@@ -380,10 +380,10 @@ describe("bundle development CLI", { tags: ["release-e2e"] }, () => {
   });
   it("inspects local definitions, directories and both CAR roots without writing or executing Apps", async () => {
     const standalone = await cli(work.stateDir, [
-      "--json",
       "bundle",
       "inspect",
       join(source, ".bundle-type.yaml"),
+      "--json",
     ]);
     expect(standalone.code, standalone.err).toBe(0);
     expect(result(standalone.out)).toMatchObject({
@@ -409,10 +409,10 @@ describe("bundle development CLI", { tags: ["release-e2e"] }, () => {
       ]),
     );
     const directory = await cli(work.stateDir, [
-      "--json",
       "bundle",
       "inspect",
       target,
+      "--json",
     ]);
     expect(result(directory.out)).toMatchObject({
       sourceKind: "directory",
@@ -429,10 +429,10 @@ describe("bundle development CLI", { tags: ["release-e2e"] }, () => {
     ).toBe(0);
     for (const file of ["bundle.car", "schema.car"]) {
       const inspected = await cli(work.stateDir, [
-        "--json",
         "bundle",
         "inspect",
         join(target, "dist", file),
+        "--json",
       ]);
       expect(inspected.code, inspected.err).toBe(0);
       expect(result(inspected.out)).toMatchObject({
@@ -457,11 +457,11 @@ describe("bundle development CLI", { tags: ["release-e2e"] }, () => {
       ).code,
     ).toBe(0);
     const response = await cli(work.stateDir, [
-      "--json",
       "bundle",
       "build",
       source,
       "--schema-only",
+      "--json",
     ]);
     expect(result(response.out).output).toBe(
       join(source, "artifacts", "schema.car"),
@@ -500,10 +500,10 @@ describe("bundle development CLI", { tags: ["release-e2e"] }, () => {
   it("rejects ignored/invalid/missing entries and unsafe output replacement", async () => {
     await writeFile(join(source, "data.json"), '{"title":1}');
     const invalid = await cli(work.stateDir, [
-      "--json",
       "bundle",
       "build",
       source,
+      "--json",
     ]);
     expect(invalid.code).toBe(1);
     expect(invalid.out).toBe("");
@@ -692,12 +692,12 @@ describe("bundle development CLI", { tags: ["release-e2e"] }, () => {
         JSON.stringify({ title: "Untitled" }),
       );
       const built = await cli(work.stateDir, [
-        "--json",
         "bundle",
         "build",
         source,
         "--no-import",
         ...(schemaOnly ? ["--schema-only"] : []),
+        "--json",
       ]);
       expect(built.code, built.err).toBe(0);
       const path = join(
@@ -711,10 +711,10 @@ describe("bundle development CLI", { tags: ["release-e2e"] }, () => {
       await writeFile(config, JSON.stringify(work.store.configuration));
       vi.stubEnv("TASK_CONTENT_CONFIG", config);
       const imported = await cli(work.stateDir, [
-        "--json",
         "bundle",
         "import",
         path,
+        "--json",
       ]);
       expect(imported.code, imported.err).toBe(0);
       expect(result(imported.out)).toEqual({
@@ -743,10 +743,10 @@ describe("bundle development CLI", { tags: ["release-e2e"] }, () => {
         await reopened.close();
       }
       const inspected = await cli(work.stateDir, [
-        "--json",
         "bundle",
         "inspect",
         encoded.root.toString(),
+        "--json",
       ]);
       expect(inspected.code, inspected.err).toBe(0);
       expect(result(inspected.out)).toMatchObject({
@@ -849,10 +849,10 @@ describe("bundle development CLI", { tags: ["release-e2e"] }, () => {
       new Error("write failed"),
     );
     const unfinished = await cli(work.stateDir, [
-      "--json",
       "bundle",
       "import",
       path,
+      "--json",
     ]);
     expect(unfinished.code).toBe(1);
     expect(unfinished.out).toBe("");
@@ -868,19 +868,19 @@ describe("bundle development CLI", { tags: ["release-e2e"] }, () => {
       },
     );
     const failed = await cli(work.stateDir, [
-      "--json",
       "bundle",
       "import",
       path,
+      "--json",
     ]);
     expect(failed.code).toBe(1);
     expect(failed.out).toBe("");
     expect(failed.err).toContain("close failed");
     const retry = await cli(work.stateDir, [
-      "--json",
       "bundle",
       "import",
       path,
+      "--json",
     ]);
     expect(retry.code, retry.err).toBe(0);
   });
@@ -1021,12 +1021,13 @@ describe("bundle development CLI", { tags: ["release-e2e"] }, () => {
         },
       );
       const response = await cli(work.stateDir, [
-        "--json",
         "template",
         "render",
         resolve("..", "..", "templates", "node"),
         "cancelled",
+        "-o",
         target,
+        "--json",
       ]);
       expect(response.code, response.err).toBe(exitCode);
       expect(response.out).toBe("");
@@ -1062,12 +1063,12 @@ describe("bundle development CLI", { tags: ["release-e2e"] }, () => {
       stringify({ ...definition, defaultValue: { title: "Untitled" } }),
     );
     const invalid = await cli(work.stateDir, [
-      "--json",
       "bundle",
       "build",
       source,
       "--schema-only",
       "--replace",
+      "--json",
     ]);
     expect(invalid.code).toBe(1);
     expect(invalid.out).toBe("");

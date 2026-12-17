@@ -42,7 +42,7 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - name: Static checks and unit/mock tests only
         env:
-          VITEST_MAX_WORKERS: "4"
+          VITEST_MAX_WORKERS: "2"
         run: pnpm check-ci
   compatibility:
     name: Node.js ${{ matrix.node-version }}

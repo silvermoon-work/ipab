@@ -544,4 +544,82 @@ describe("ipfs-store QA edge cases", { tags: ["unit"] }, () => {
       await store.close();
     }
   });
+
+  it("handles concurrent put() EEXIST races and rejects non-directory/non-file block paths (ARCH-029)", async () => {
+    const dataDir = await makeTempDir("ipab-ipfs-qa-storage-guards-");
+    const payload = new TextEncoder().encode("concurrent-put-race");
+    const cid = await rawBlock(payload);
+    const key = cid.toV1().toString();
+    const blocksDir = join(dataDir, "blocks");
+    const shared = new SharedContent(dataDir);
+    try {
+      // Concurrent publishes of the same fresh CID resolve EEXIST cleanly.
+      await Promise.all([
+        shared.put(cid, payload),
+        shared.put(cid, payload),
+        shared.put(cid, payload),
+      ]);
+      expect(await shared.readBlock(key)).toEqual(payload);
+
+      // Non-file CID entry (directory) fails closed in inventory() and removeBlock().
+      const fakeCid = await rawBlock(new TextEncoder().encode("dir-entry"));
+      const fakeKey = fakeCid.toV1().toString();
+      await mkdir(join(blocksDir, fakeKey));
+      await expect(
+        shared.inventory(new AbortController().signal),
+      ).rejects.toThrow(/Invalid shared content block/);
+      await expect(
+        shared.removeBlock(fakeKey, new AbortController().signal),
+      ).rejects.toThrow(/Invalid shared content block/);
+
+      // Replacing blocks/ with a regular file fails closed in cleanupTempFiles() and ensureBlocksDir().
+      await rm(blocksDir, { recursive: true, force: true });
+      await writeFile(blocksDir, "not-a-directory");
+      await expect(
+        shared.cleanupTempFiles(new AbortController().signal),
+      ).rejects.toThrow();
+      const nextPayload = new TextEncoder().encode("after-corrupt-dir");
+      const nextCid = await rawBlock(nextPayload);
+      await expect(shared.put(nextCid, nextPayload)).rejects.toThrow(
+        /Invalid shared content directory/,
+      );
+    } finally {
+      await shared.close();
+    }
+
+    // putContent() input and capacity validation edge cases.
+    const store = new IpfsStore({
+      dataDir: await makeTempDir("ipab-ipfs-qa-putcontent-"),
+      limits: { bytes: 8, blockBytes: 8 },
+    });
+    try {
+      await expect(
+        store.putContent("not-a-stream" as never),
+      ).rejects.toMatchObject({
+        code: "unsupported_content",
+      });
+      await expect(
+        store.putContent(
+          new ReadableStream({
+            start(controller) {
+              controller.enqueue("not-bytes" as never);
+              controller.close();
+            },
+          }),
+        ),
+      ).rejects.toMatchObject({ code: "unsupported_content" });
+      await expect(
+        store.putContent(
+          new ReadableStream<Uint8Array>({
+            start(controller) {
+              controller.enqueue(new Uint8Array(32).fill(0x41));
+              controller.close();
+            },
+          }),
+        ),
+      ).rejects.toMatchObject({ code: "capacity_exceeded" });
+    } finally {
+      await store.close();
+    }
+  });
 });

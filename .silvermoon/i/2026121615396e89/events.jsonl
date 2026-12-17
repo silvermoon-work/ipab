@@ -1,3 +1,5 @@
 {"at":"2026-12-16T15:39:27.755Z","eventSchemaCid":"bafkreigevpzjuqsea7flnod4thcpkazyq26uzjurq6dxpj6jsotxpgw46e","idea":"2026121615396e89","language":"zh-CN","type":"created"}
 {"alias":"configurable-embed-limit","at":"2026-12-16T15:40:00.000Z","type":"setAlias"}
 {"at":"2026-12-16T15:41:00.000Z","object":"requirements","revision":"230c1f9115cd980805c99b449a5476782682287b","type":"submit","upstream":null}
+{"at":"2026-12-17T07:24:22.225Z","authority":"user","object":"requirements","revision":"230c1f9115cd980805c99b449a5476782682287b","type":"accept","upstream":null}
+{"at":"2026-12-17T07:33:19.087Z","object":"research-scope","revision":"744f53f27f71a2e47661db3a7268e1990f94e68b","type":"submit","upstream":"230c1f9115cd980805c99b449a5476782682287b"}

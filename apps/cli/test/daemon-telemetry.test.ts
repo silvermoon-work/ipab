@@ -5,6 +5,7 @@ import { DatabaseSync } from "node:sqlite";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   DaemonTelemetry,
+  extractRequestId,
   normalizeSqlFingerprint,
   resolveTelemetryThresholds,
   rotateLogFileWithRetry,
@@ -100,6 +101,7 @@ describe(
 
       const rawDb = new DatabaseSync(":memory:");
       const db = telemetry.wrapDatabase(rawDb, "state");
+      expect(telemetry.wrapDatabase(rawDb, "state")).toBe(db);
       expect(telemetry.wrapDatabase(db, "state")).toBe(db);
 
       try {
@@ -255,7 +257,7 @@ describe(
 
         await expect(
           telemetry.runWithContext(
-            { source: "pivot-rpc", operation: "/v1/search" },
+            { source: "hub", operation: "GET /v1/head" },
             () => {
               const abort = new Error("aborted");
               abort.name = "AbortError";
@@ -454,6 +456,83 @@ describe(
         ).toBe("string");
       } finally {
         db.close();
+      }
+    });
+
+    it("prevents double-wrapping the same raw DatabaseSync and correlates nested mcp/browser/hub spans by X-Request-Id (ARCH-058)", async () => {
+      const telemetry = new DaemonTelemetry({ slowSqlMs: 0, slowOpMs: 5000 });
+      const rawDb = new DatabaseSync(":memory:");
+      const wrappedFirst = telemetry.wrapDatabase(rawDb, "state");
+      const wrappedSecond = telemetry.wrapDatabase(rawDb, "state");
+      expect(wrappedSecond).toBe(wrappedFirst);
+
+      try {
+        wrappedSecond.exec("CREATE TABLE items (id INTEGER PRIMARY KEY)");
+        const insert = wrappedSecond.prepare("INSERT INTO items VALUES (?)");
+
+        let observedNestedActive = 0;
+        const sharedRequestId = "req-corr-arch058-01";
+        await telemetry.runWithContext(
+          {
+            source: "mcp",
+            operation: "mcp.tool:swarm_sync",
+            swarm: "team",
+            requestId: sharedRequestId,
+          },
+          async () => {
+            insert.run(1);
+            await telemetry.runWithContext(
+              {
+                source: "hub",
+                operation: "GET /v1/head",
+                swarm: "https://hub.example.test",
+                requestId: sharedRequestId,
+              },
+              () => {
+                observedNestedActive = telemetry.snapshot().activeTasks.length;
+                return Promise.resolve();
+              },
+            );
+          },
+        );
+
+        await telemetry.runWithContext(
+          {
+            source: "browser",
+            operation: "GET /ui/sessions/:id",
+            requestId: "req-browser-01",
+          },
+          () => "rendered",
+        );
+
+        expect(observedNestedActive).toBe(2);
+        const snap = telemetry.snapshot();
+        const insertStat = snap.sqlStats.find((s) =>
+          s.fingerprint.startsWith("INSERT INTO items"),
+        );
+        expect(insertStat?.count).toBe(1);
+        expect(
+          snap.recentRequests
+            .filter((r) => r.requestId === sharedRequestId)
+            .map((r) => r.source),
+        ).toEqual(["hub", "mcp"]);
+        expect(
+          snap.recentRequests.some(
+            (r) =>
+              r.source === "browser" &&
+              r.operation === "GET /ui/sessions/:id" &&
+              r.requestId === "req-browser-01",
+          ),
+        ).toBe(true);
+
+        expect(extractRequestId({ "x-request-id": " req-123_abc " })).toBe(
+          "req-123_abc",
+        );
+        expect(extractRequestId({ "x-request-id": "bad\r\ninject" })).toBe(
+          undefined,
+        );
+      } finally {
+        wrappedFirst.close();
       }
     });
   },

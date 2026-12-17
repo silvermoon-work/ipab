@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { randomBytes, timingSafeEqual } from "node:crypto";
+import { randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { realpathSync } from "node:fs";
 import { lstat, mkdir, open, readFile, rename, unlink } from "node:fs/promises";
 import {
@@ -14,6 +14,7 @@ import { fileURLToPath } from "node:url";
 import { HostError, object } from "./host-error.js";
 import { protectedPath, secureNew } from "./identity.js";
 import { isProcessAlive, killProcessTreeAsync } from "./process-kill.js";
+import { extractRequestId, REQUEST_ID_HEADER } from "./daemon-telemetry.js";
 import { type DaemonStatusSnapshot } from "./daemon-ui.js";
 import { redactText } from "./redaction.js";
 
@@ -496,6 +497,10 @@ export async function serveDaemon(
     response.once("finish", onRequestDone);
     response.once("close", onRequestDone);
 
+    const requestId = extractRequestId(request.headers) ?? randomUUID();
+    request.headers[REQUEST_ID_HEADER] = requestId;
+    response.setHeader(REQUEST_ID_HEADER, requestId);
+
     const pathname = (request.url ?? "").split("?", 1)[0] ?? "";
     if (shuttingDown) {
       response
@@ -588,6 +593,7 @@ export async function serveDaemon(
       const snapshot = options.status ? options.status() : defaultSnapshot();
       const payload = redactText(JSON.stringify(snapshot), [token], {
         placeholder: "[redacted]",
+        redactLongLines: false,
       });
       response.writeHead(200);
       response.end(request.method === "HEAD" ? undefined : payload);

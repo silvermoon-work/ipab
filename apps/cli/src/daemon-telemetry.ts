@@ -1,6 +1,7 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
 import { mkdir, open, rename, stat, unlink } from "node:fs/promises";
+import type { IncomingHttpHeaders } from "node:http";
 import { dirname } from "node:path";
 import { performance } from "node:perf_hooks";
 import { setTimeout as delay } from "node:timers/promises";
@@ -42,6 +43,23 @@ export const defaultSqlStatSnapshotLimit = 50;
 export const defaultMaxSqlStatKeys = 1000;
 export const defaultTelemetryLogMaxBytes = 5 * 1024 * 1024;
 export const telemetryLogFilename = "telemetry.log";
+export const REQUEST_ID_HEADER = "x-request-id";
+
+const SAFE_REQUEST_ID_PATTERN = /^[A-Za-z0-9._:@/-]{1,128}$/;
+
+export function extractRequestId(
+  headers:
+    | IncomingHttpHeaders
+    | Record<string, string | string[] | undefined>
+    | undefined,
+): string | undefined {
+  if (!headers) return undefined;
+  const raw = headers[REQUEST_ID_HEADER] ?? headers["X-Request-Id"];
+  const candidate = Array.isArray(raw) ? raw[0] : raw;
+  if (typeof candidate !== "string") return undefined;
+  const trimmed = candidate.trim();
+  return SAFE_REQUEST_ID_PATTERN.test(trimmed) ? trimmed : undefined;
+}
 
 export interface RequestTraceContext {
   readonly requestId: string;
@@ -243,11 +261,11 @@ export class DaemonTelemetry {
   readonly thresholds: DaemonTelemetryThresholds;
 
   private readonly storage = new AsyncLocalStorage<RequestTraceContext>();
-  private readonly activeTasks = new Map<string, RequestTraceContext>();
+  private readonly activeTasks = new Map<number, RequestTraceContext>();
   private readonly recentRequests: DaemonRequestSummary[] = [];
   private readonly slowEvents: DaemonSlowEvent[] = [];
   private readonly sqlStats = new Map<string, DaemonSqlStat>();
-  private readonly wrappedDatabases = new WeakSet<object>();
+  private readonly wrappedDatabases = new WeakMap<object, DatabaseSync>();
 
   private readonly logPath: string | undefined;
   private readonly maxLogBytes: number;
@@ -256,6 +274,7 @@ export class DaemonTelemetry {
   private readonly maxSqlStats: number;
   private readonly getSecrets: () => readonly (string | undefined)[];
 
+  private taskSeq = 0;
   private eventSeq = 0;
   private writeChain: Promise<void> = Promise.resolve();
 
@@ -304,7 +323,8 @@ export class DaemonTelemetry {
       prepareDurationMs: 0,
     };
 
-    this.activeTasks.set(ctx.requestId, ctx);
+    const taskKey = ++this.taskSeq;
+    this.activeTasks.set(taskKey, ctx);
     let status: TelemetryRequestStatus = "ok";
     let errorText: string | null = null;
     try {
@@ -314,7 +334,7 @@ export class DaemonTelemetry {
       errorText = this.sanitize(formatError(cause));
       throw cause;
     } finally {
-      this.activeTasks.delete(ctx.requestId);
+      this.activeTasks.delete(taskKey);
       const finishedAtMs = Date.now();
       const durationMs = roundMs(performance.now() - ctx.startedAtPerf);
       const summary: DaemonRequestSummary = {
@@ -449,7 +469,8 @@ export class DaemonTelemetry {
   }
 
   wrapDatabase<T extends DatabaseSync>(db: T, dbName: TelemetryDbName): T {
-    if (this.wrappedDatabases.has(db)) return db;
+    const existing = this.wrappedDatabases.get(db);
+    if (existing) return existing as T;
 
     const wrapStatement = (
       statement: StatementSync,
@@ -592,7 +613,8 @@ export class DaemonTelemetry {
       },
     });
 
-    this.wrappedDatabases.add(proxy);
+    this.wrappedDatabases.set(db, proxy);
+    this.wrappedDatabases.set(proxy, proxy);
     return proxy;
   }
 
@@ -681,7 +703,7 @@ export class DaemonTelemetry {
     if (!targetPath) return;
 
     const rawLine = JSON.stringify(record);
-    const sanitizedLine = `${redactText(rawLine, this.getSecrets(), { placeholder: "[redacted]" })}\n`;
+    const sanitizedLine = `${redactText(rawLine, this.getSecrets(), { placeholder: "[redacted]", redactLongLines: false })}\n`;
     const byteLength = Buffer.byteLength(sanitizedLine, "utf8");
 
     this.writeChain = this.writeChain.then(async () => {

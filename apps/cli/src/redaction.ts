@@ -2,7 +2,7 @@ export const REDACTION_LONG_LINE_MARKER = "[REDACTED_LONG_SENSITIVE_LINE]";
 export const LONG_SENSITIVE_LINE_THRESHOLD = 2048;
 
 const LONG_SENSITIVE_LINE_PATTERN =
-  /(?:bearer|token|secret|password|passwd|passphrase|cookie|authorization|auth|api[_-]?key|apikey|private[_-]?key|privatekey|join[_-]?code|joincode|view[_-]?grant|viewgrant|x-ipab-(?:web|embed-token|token))/i;
+  /(?:bearer|token|secret|password|passwd|passphrase|cookie|authorization|\bauth\b|api[_-]?key|apikey|private[_-]?key|privatekey|join[_-]?code|joincode|view[_-]?grant|viewgrant|x-ipab-(?:web|embed-token|token))/i;
 
 const URL_USERINFO_PATTERN = /([a-zA-Z][a-zA-Z0-9+.-]*:\/\/)([^@\s/]+)@/g;
 
@@ -31,6 +31,7 @@ export interface RedactTextOptions {
   readonly placeholder?: string;
   readonly maxLength?: number;
   readonly minSecretLength?: number;
+  readonly redactLongLines?: boolean;
 }
 
 export interface SensitiveRange {
@@ -67,13 +68,16 @@ export function redactText(
 ): string {
   const placeholder = options.placeholder ?? "[REDACTED]";
   const minSecretLength = options.minSecretLength ?? 4;
+  const redactLongLines = options.redactLongLines ?? true;
 
-  let output = input
-    .split("\n")
-    .map((line) =>
-      isLongSensitiveLine(line) ? REDACTION_LONG_LINE_MARKER : line,
-    )
-    .join("\n");
+  let output = redactLongLines
+    ? input
+        .split("\n")
+        .map((line) =>
+          isLongSensitiveLine(line) ? REDACTION_LONG_LINE_MARKER : line,
+        )
+        .join("\n")
+    : input;
 
   for (const secret of normalizeSecrets(knownSecrets, minSecretLength)) {
     if (output.includes(secret)) {

@@ -1,6 +1,7 @@
 import { request as httpRequest } from "node:http";
-import { mkdir, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, realpath, rm } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
+import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import {
   afterEach,
@@ -20,7 +21,13 @@ import {
   redactDaemonText,
   type DaemonStatusSnapshot,
 } from "../src/daemon-ui.js";
+import { recordHubHealthObservation } from "../src/diagnostics-journal.js";
+import { saveHubSwarm } from "../src/hub-store.js";
+import { buildHubSwarmStatuses } from "../src/swarm.js";
 import { runCli } from "../src/cli.js";
+import { DaemonClient } from "../src/daemon-client.js";
+import { DaemonService, createDaemonApiHandler } from "../src/daemon-api.js";
+import { DaemonMcpServer, createDaemonMcpHandler } from "../src/daemon-mcp.js";
 import { readPrivate } from "../src/swarm-files.js";
 import type * as Identity from "../src/identity.js";
 import type * as ChildProcess from "node:child_process";
@@ -188,26 +195,32 @@ describe("daemon read-only status WebUI", { tags: ["unit"] }, () => {
       syncInterval: 30,
       swarms: [
         {
-          url: "https://example.test/v1/0123456789abcdef/fedcba9876543210",
+          transport: "hub",
+          url: "https://hub.example.test",
           alias: "team",
           name: "Team Swarm",
-          scopeId: "0123456789abcdef",
-          epoch: 2,
-          account: "acc",
-          peerId: "12D3KooWTestPeerId12345678901234567890123456",
-          role: "pivot",
+          swarmId: "0123456789abcdef",
+          owner: "ed25519:owner-pubkey",
+          knownAuthorityEpoch: 2,
+          lastSeq: 14,
+          lastHeadCid: "bafyhead14",
           running: true,
-          receiptRpc: {
-            active: true,
-            protocol: "/x/ipab-pivot/1.0.0",
-            epoch: 2,
-            headId: "fedcba9876543210",
-          },
           updatedAt: new Date(2000).toISOString(),
           verifiedAt: new Date(1900).toISOString(),
           error: secretToken ? `leaked ${secretToken}` : null,
-          pivots: [],
-          connections: { observedAt: null, error: null, peers: [] },
+          health: {
+            observedAt: new Date(2000).toISOString(),
+            reachability: "ok",
+            trust: "ok",
+            read: "ok",
+            write: "ok",
+            lastSeq: 14,
+            lastHeadCid: "bafyhead14",
+            lastSuccessAt: new Date(1900).toISOString(),
+            lastFailureAt: null,
+            errorCode: null,
+            errorMessage: null,
+          },
           sync: emptySyncState(),
         },
       ],
@@ -287,16 +300,24 @@ describe("daemon read-only status WebUI", { tags: ["unit"] }, () => {
         host: `localhost:${port}`,
         origin: `http://localhost:${port}`,
         authorization: `Bearer ${secretToken}`,
+        "x-request-id": "req-status-arch058",
       },
     });
     expect(api.status).toBe(200);
+    expect(api.headers["x-request-id"]).toBe("req-status-arch058");
     expect(api.headers["content-type"]).toContain("application/json");
     expect(api.headers["access-control-allow-origin"]).toBeUndefined();
     expect(api.body).not.toContain(secretToken);
     const parsed = JSON.parse(api.body) as DaemonStatusSnapshot;
     expect(parsed.v).toBe(1);
-    expect(parsed.swarms[0]?.role).toBe("pivot");
-    expect(parsed.swarms[0]?.receiptRpc.active).toBe(true);
+    expect(parsed.swarms[0]?.transport).toBe("hub");
+    expect(parsed.swarms[0]?.health?.reachability).toBe("ok");
+    expect(
+      "pivots" in (parsed.swarms[0] as unknown as Record<string, unknown>),
+    ).toBe(false);
+    expect(
+      "receiptRpc" in (parsed.swarms[0] as unknown as Record<string, unknown>),
+    ).toBe(false);
     expect(parsed.swarms[0]?.error).toBe("leaked [redacted]");
     expect(parsed.observability).toBeDefined();
     expect(parsed.observability?.activeTasks).toEqual([]);
@@ -427,5 +448,181 @@ describe("daemon read-only status WebUI", { tags: ["unit"] }, () => {
       detached: true,
       shell: false,
     });
+  });
+
+  it("includes registered Hub Swarms and health snapshots in status model without Pivot fields or UTF-8 BOM (ARCH-058)", async () => {
+    const rawUiSource = await readFile(resolve("src/daemon-ui.ts"), "utf8");
+    expect(rawUiSource.charCodeAt(0)).not.toBe(0xfeff);
+
+    await mkdir(stateDir, { recursive: true, mode: 0o700 });
+    await saveHubSwarm(stateDir, {
+      alias: "team",
+      url: "https://hub.example.test",
+      owner: "ed25519:owner-abc",
+      swarmId: "swarm-team-1",
+      knownAuthorityEpoch: 3,
+      lastSeq: 41,
+      lastHeadCid: "bafyhead41",
+    });
+    recordHubHealthObservation(stateDir, {
+      key: "https://hub.example.test\ned25519:owner-abc",
+      url: "https://hub.example.test",
+      owner: "ed25519:owner-abc",
+      swarmId: "swarm-team-1",
+      observedAt: "2026-12-17T00:00:00.000Z",
+      reachability: "ok",
+      trust: "ok",
+      read: "ok",
+      write: "ok",
+      lastSeq: 42,
+      lastHeadCid: "bafyhead42",
+      lastSuccessAt: "2026-12-17T00:00:00.000Z",
+      lastFailureAt: null,
+      errorCode: null,
+      errorMessage: null,
+    });
+
+    const statuses = buildHubSwarmStatuses(stateDir);
+    expect(statuses).toHaveLength(1);
+    expect(statuses[0]).toMatchObject({
+      transport: "hub",
+      alias: "team",
+      url: "https://hub.example.test",
+      owner: "ed25519:owner-abc",
+      swarmId: "swarm-team-1",
+      knownAuthorityEpoch: 3,
+      lastSeq: 42,
+      lastHeadCid: "bafyhead42",
+      running: true,
+      health: {
+        reachability: "ok",
+        trust: "ok",
+        read: "ok",
+        write: "ok",
+      },
+    });
+    expect(
+      "pivots" in (statuses[0] as unknown as Record<string, unknown>),
+    ).toBe(false);
+    expect(
+      "receiptRpc" in (statuses[0] as unknown as Record<string, unknown>),
+    ).toBe(false);
+  });
+
+  it("propagates X-Request-Id from CLI DaemonClient through Daemon API and records MCP tool telemetry (ARCH-058)", async () => {
+    const traceBase = await mkdtemp(
+      join(await realpath(tmpdir()), "ipab-ui-trace-"),
+    );
+    const traceStateDir = join(traceBase, "state");
+    const telemetry = new DaemonTelemetry({ slowSqlMs: 0, slowOpMs: 5000 });
+    const service = await DaemonService.create({
+      stateDir: traceStateDir,
+      env: {},
+      telemetry,
+    });
+    const mcpServer = new DaemonMcpServer({
+      backend: service.createMcpBackend(),
+      telemetry,
+    });
+    try {
+      let port = 0;
+      close = await serveDaemon(traceStateDir, {
+        apiHandler: createDaemonApiHandler(service),
+        mcpHandler: createDaemonMcpHandler(mcpServer),
+        onListen: (info) => {
+          port = info.port;
+        },
+      });
+      const saved = (await readPrivate<{ token: string }>(
+        join(traceStateDir, "swarm-daemon"),
+        "endpoint.json",
+      ))!;
+
+      const client = new DaemonClient({
+        stateDir: traceStateDir,
+        autoStart: false,
+        endpoint: {
+          pid: process.pid,
+          port,
+          url: `http://127.0.0.1:${port}/`,
+          stateDir: traceStateDir,
+          token: saved.token,
+        },
+      });
+
+      const cliReqId = "req-e2e-cli-arch058";
+      await client.request("GET", "/v1/swarms", undefined, {
+        requestId: cliReqId,
+      });
+
+      // Also invoke an MCP tool over HTTP with an explicit X-Request-Id.
+      const initReqId = "req-e2e-mcp-init";
+      const initResp = await fetch(`http://127.0.0.1:${port}/mcp`, {
+        method: "POST",
+        headers: {
+          host: `127.0.0.1:${port}`,
+          authorization: `Bearer ${saved.token}`,
+          "content-type": "application/json",
+          accept: "application/json, text/event-stream",
+          "x-request-id": initReqId,
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "initialize",
+          params: {
+            protocolVersion: "2025-03-26",
+            capabilities: {},
+            clientInfo: { name: "test", version: "0.0.0" },
+          },
+        }),
+      });
+      expect(initResp.status).toBe(200);
+      expect(initResp.headers.get("x-request-id")).toBe(initReqId);
+      const mcpSessionId = initResp.headers.get("mcp-session-id");
+      expect(mcpSessionId).toBeTruthy();
+
+      const toolReqId = "req-e2e-mcp-tool";
+      const callResp = await fetch(`http://127.0.0.1:${port}/mcp`, {
+        method: "POST",
+        headers: {
+          host: `127.0.0.1:${port}`,
+          authorization: `Bearer ${saved.token}`,
+          "content-type": "application/json",
+          accept: "application/json, text/event-stream",
+          "mcp-session-id": mcpSessionId!,
+          "x-request-id": toolReqId,
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 2,
+          method: "tools/call",
+          params: { name: "swarm_list", arguments: {} },
+        }),
+      });
+      expect(callResp.status).toBe(200);
+      expect(callResp.headers.get("x-request-id")).toBe(toolReqId);
+
+      const snap = telemetry.snapshot();
+      expect(
+        snap.recentRequests.some(
+          (r) => r.source === "cli" && r.requestId === cliReqId,
+        ),
+      ).toBe(true);
+      expect(
+        snap.recentRequests.some(
+          (r) =>
+            r.source === "mcp" &&
+            r.operation === "mcp.tool:swarm_list" &&
+            r.requestId === toolReqId,
+        ),
+      ).toBe(true);
+    } finally {
+      await close?.();
+      close = undefined;
+      await mcpServer.close();
+      await service.close();
+      await rm(traceBase, { recursive: true, force: true });
+    }
   });
 });

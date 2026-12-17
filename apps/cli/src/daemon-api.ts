@@ -135,7 +135,11 @@ import {
   type ConfigKey,
   type ConfigValue,
 } from "./config.js";
-import { DaemonTelemetry } from "./daemon-telemetry.js";
+import {
+  DaemonTelemetry,
+  extractRequestId,
+  REQUEST_ID_HEADER,
+} from "./daemon-telemetry.js";
 import {
   decodeIpcValue,
   encodeIpcValue,
@@ -1255,11 +1259,56 @@ export class DaemonService {
     this.diagnostic = diagnostic;
     this.ensureDaemonFn = ensureDaemonFn;
     this.onSwarmChange = onSwarmChange;
+    const baseHubFetch = customFetch ?? globalThis.fetch;
+    const instrumentedHubFetch: typeof fetch = (input, init) => {
+      const method = (
+        init?.method ??
+        (input instanceof Request ? input.method : undefined) ??
+        "GET"
+      ).toUpperCase();
+      const rawUrl =
+        typeof input === "string"
+          ? input
+          : input instanceof URL
+            ? input.toString()
+            : input.url;
+      let swarmOrigin: string | null = null;
+      let opPath = rawUrl;
+      try {
+        const parsed = new URL(rawUrl);
+        swarmOrigin = parsed.origin;
+        opPath = parsed.pathname;
+      } catch {
+        // Keep raw URL string when non-URL input is passed by mock fetchers.
+      }
+      const headers = new Headers(
+        init?.headers ?? (input instanceof Request ? input.headers : undefined),
+      );
+      const inheritedRequestId =
+        this.telemetry.currentContext()?.requestId ??
+        extractRequestId({
+          [REQUEST_ID_HEADER]: headers.get(REQUEST_ID_HEADER) ?? undefined,
+        }) ??
+        randomUUID();
+      if (!headers.has(REQUEST_ID_HEADER)) {
+        headers.set(REQUEST_ID_HEADER, inheritedRequestId);
+      }
+      const nextInit: RequestInit = { ...init, headers };
+      return this.telemetry.runWithContext(
+        {
+          source: "hub",
+          operation: `${method} ${opPath}`,
+          swarm: swarmOrigin,
+          requestId: inheritedRequestId,
+        },
+        () => baseHubFetch(input, nextInit),
+      );
+    };
     this.hubManager = new DaemonHubManager({
       stateDir,
       env,
       mutex,
-      ...(customFetch ? { fetchImpl: customFetch } : {}),
+      fetchImpl: instrumentedHubFetch,
       ...(diagnostic ? { onDiagnostic: diagnostic } : {}),
     });
     this.sessionRegistry = new SessionRegistry({
@@ -2480,6 +2529,10 @@ export class DaemonService {
     request: IncomingMessage,
     response: ServerResponse,
   ): Promise<boolean> {
+    const requestId = extractRequestId(request.headers) ?? randomUUID();
+    if (!response.headersSent) {
+      response.setHeader(REQUEST_ID_HEADER, requestId);
+    }
     const method = (request.method ?? "GET").toUpperCase();
     const parsedUrl = new URL(request.url ?? "/", "http://127.0.0.1");
     const pathname = parsedUrl.pathname;
@@ -2586,6 +2639,7 @@ export class DaemonService {
             source: "cli",
             operation: "POST /v1/swarms/fs/cat",
             swarm: swarmLabel,
+            requestId,
           },
           () =>
             this.handleSwarmFsCatStream(
@@ -2603,6 +2657,7 @@ export class DaemonService {
           source: "cli",
           operation: `${method} ${route!.pattern}`,
           swarm: swarmLabel,
+          requestId,
         },
         () =>
           route!.handler({

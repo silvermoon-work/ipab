@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { lstat, mkdir } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
@@ -109,8 +110,14 @@ import {
   type SearchEntryKind,
   type SearchFilterKind,
 } from "./search-index.js";
-import { DaemonTelemetry, telemetryLogFilename } from "./daemon-telemetry.js";
+import {
+  DaemonTelemetry,
+  extractRequestId,
+  telemetryLogFilename,
+} from "./daemon-telemetry.js";
 import type { DaemonApiHandler } from "./daemon.js";
+import { listHubHealthObservations } from "./diagnostics-journal.js";
+import { hubSwarmsPath, type HubSwarmEntry } from "./hub-store.js";
 import {
   DaemonLogBuffer,
   emptySyncState,
@@ -985,6 +992,134 @@ async function raceAbort<T>(
   }
 }
 
+function normalizeBrowserOperation(pathname: string): string {
+  if (pathname.startsWith("/ui/sessions/")) {
+    const rest = pathname.slice("/ui/sessions/".length);
+    const slash = rest.indexOf("/");
+    return slash >= 0
+      ? `/ui/sessions/:id${rest.slice(slash)}`
+      : "/ui/sessions/:id";
+  }
+  if (pathname.startsWith("/ui/r/")) return "/ui/r/:token";
+  if (pathname.startsWith("/ui/s/")) return "/ui/s/:grant/*";
+  if (pathname.startsWith("/ui/preview/thumbnail/")) {
+    return "/ui/preview/thumbnail/:id";
+  }
+  if (pathname.startsWith("/ui/preview/snapshot/")) {
+    return "/ui/preview/snapshot/:id";
+  }
+  return pathname || "/";
+}
+
+function readRegisteredHubSwarmsSync(stateDir: string): HubSwarmEntry[] {
+  try {
+    const raw = JSON.parse(
+      readFileSync(hubSwarmsPath(stateDir), "utf8"),
+    ) as unknown;
+    if (
+      !raw ||
+      typeof raw !== "object" ||
+      !Array.isArray((raw as { swarms?: unknown }).swarms)
+    ) {
+      return [];
+    }
+    const entries: HubSwarmEntry[] = [];
+    for (const item of (raw as { swarms: unknown[] }).swarms) {
+      if (!item || typeof item !== "object") continue;
+      const rec = item as Partial<HubSwarmEntry>;
+      if (
+        typeof rec.alias !== "string" ||
+        typeof rec.url !== "string" ||
+        typeof rec.owner !== "string"
+      ) {
+        continue;
+      }
+      entries.push({
+        alias: rec.alias,
+        url: rec.url,
+        owner: rec.owner,
+        knownAuthorityEpoch:
+          typeof rec.knownAuthorityEpoch === "number" &&
+          Number.isSafeInteger(rec.knownAuthorityEpoch) &&
+          rec.knownAuthorityEpoch >= 1
+            ? rec.knownAuthorityEpoch
+            : 1,
+        ...(typeof rec.swarmId === "string" ? { swarmId: rec.swarmId } : {}),
+        ...(typeof rec.lastSeq === "number" ? { lastSeq: rec.lastSeq } : {}),
+        ...(typeof rec.lastHeadCid === "string"
+          ? { lastHeadCid: rec.lastHeadCid }
+          : {}),
+      });
+    }
+    return entries;
+  } catch {
+    return [];
+  }
+}
+
+export function buildHubSwarmStatuses(
+  stateDir: string,
+  redact: (value: string | null) => string | null = (value) =>
+    value === null ? null : redactDaemonText(value),
+): DaemonSwarmStatus[] {
+  const hubSwarms = readRegisteredHubSwarmsSync(stateDir);
+  if (hubSwarms.length === 0) return [];
+  let healthMap: ReturnType<typeof listHubHealthObservations>;
+  try {
+    healthMap = listHubHealthObservations(stateDir);
+  } catch {
+    healthMap = new Map();
+  }
+  return hubSwarms.map((hub) => {
+    const obs = healthMap.get(`${hub.url}\n${hub.owner}`);
+    const lastHeadCid = obs?.lastHeadCid ?? hub.lastHeadCid ?? null;
+    const lastSeq = obs?.lastSeq ?? hub.lastSeq ?? null;
+    const redactedError = redact(obs?.errorMessage ?? null);
+    return {
+      transport: "hub",
+      url: hub.url,
+      alias: hub.alias,
+      name: hub.alias,
+      swarmId: obs?.swarmId ?? hub.swarmId ?? null,
+      owner: hub.owner,
+      knownAuthorityEpoch: hub.knownAuthorityEpoch,
+      lastSeq,
+      lastHeadCid,
+      running: obs ? obs.reachability === "ok" : false,
+      updatedAt: obs?.observedAt ?? null,
+      verifiedAt: obs?.lastSuccessAt ?? null,
+      error: redactedError,
+      health: obs
+        ? {
+            observedAt: obs.observedAt,
+            reachability: obs.reachability,
+            trust: obs.trust,
+            read: obs.read,
+            write: obs.write,
+            lastSeq: obs.lastSeq,
+            lastHeadCid: obs.lastHeadCid,
+            lastSuccessAt: obs.lastSuccessAt,
+            lastFailureAt: obs.lastFailureAt,
+            errorCode: obs.errorCode,
+            errorMessage: redactedError,
+          }
+        : null,
+      sync: {
+        ...emptySyncState(),
+        headCid: lastHeadCid,
+        lastAttemptAt: obs?.observedAt ?? null,
+        lastSuccessAt: obs?.lastSuccessAt ?? null,
+        status: !obs
+          ? "idle"
+          : obs.reachability === "ok" && !redactedError
+            ? "ok"
+            : "error",
+        error: redactedError,
+      },
+    };
+  });
+}
+
 export async function swarmDaemon(
   context: SwarmContext,
   signal: AbortSignal,
@@ -1092,30 +1227,20 @@ export async function swarmDaemon(
         const now = Date.now();
         const swarms: DaemonSwarmStatus[] = [
           {
+            transport: "local",
             url: LOCAL_SWARM_URL,
             alias: LOCAL_SWARM_ALIAS,
             name: LOCAL_SWARM_NAME,
-            scopeId: LOCAL_SWARM_ORG.scopeId,
-            epoch: LOCAL_SWARM_ORG.epoch,
-            account: "local",
-            peerId: null,
-            role: "member",
+            swarmId: null,
+            owner: null,
+            knownAuthorityEpoch: null,
+            lastSeq: null,
+            lastHeadCid: localSync.headCid,
             running: true,
-            receiptRpc: {
-              active: false,
-              protocol: "",
-              epoch: null,
-              headId: null,
-            },
             updatedAt: localSync.lastAttemptAt,
             verifiedAt: localSync.lastSuccessAt,
             error: redact(localSync.error),
-            pivots: [],
-            connections: {
-              observedAt: null,
-              error: null,
-              peers: [],
-            },
+            health: null,
             sync: {
               ...localSync,
               error: redact(localSync.error),
@@ -1137,6 +1262,7 @@ export async function swarmDaemon(
               },
             },
           },
+          ...buildHubSwarmStatuses(context.stateDir, redact),
         ];
         return {
           v: 1,
@@ -1154,7 +1280,29 @@ export async function swarmDaemon(
       };
       const daemonMcpServer = new DaemonMcpServer({
         backend: daemonService.createMcpBackend(),
+        telemetry,
       });
+      const rawBrowserHostHandler = createDaemonBrowserHostHandler(
+        daemonService.sessionRegistry,
+        {
+          previewRegistry: daemonService.previewThumbnailRegistry,
+          resolvePreviewCid: (cid, opts) =>
+            daemonService.resolvePreviewCid(cid, opts),
+        },
+      );
+      const browserHostHandler: DaemonApiHandler = (request, response) => {
+        const pathname = (request.url ?? "/").split("?", 1)[0] ?? "/";
+        const method = (request.method ?? "GET").toUpperCase();
+        const requestId = extractRequestId(request.headers);
+        return telemetry.runWithContext(
+          {
+            source: "browser",
+            operation: `${method} ${normalizeBrowserOperation(pathname)}`,
+            ...(requestId ? { requestId } : {}),
+          },
+          () => rawBrowserHostHandler(request, response),
+        );
+      };
       const closeReadiness = await context.daemonReady?.(
         buildStatusSnapshot,
         ({ port, url }) => {
@@ -1167,14 +1315,7 @@ export async function swarmDaemon(
           },
           apiHandler: createDaemonApiHandler(daemonService),
           mcpHandler: createDaemonMcpHandler(daemonMcpServer),
-          browserHostHandler: createDaemonBrowserHostHandler(
-            daemonService.sessionRegistry,
-            {
-              previewRegistry: daemonService.previewThumbnailRegistry,
-              resolvePreviewCid: (cid, opts) =>
-                daemonService.resolvePreviewCid(cid, opts),
-            },
-          ),
+          browserHostHandler,
           onShutdown: () => {
             shutdownController.abort(
               new HostError(
@@ -1200,11 +1341,19 @@ export async function swarmDaemon(
             localSync.lastAttemptAt = attemptAt;
             let reported: DaemonSyncSummary | undefined;
             try {
-              const summary = await raceAbort(
-                synchronize(daemonContext, LOCAL_SWARM_URL, (partial) => {
-                  reported = partial;
-                }),
-                effectiveSignal,
+              const summary = await telemetry.runWithContext(
+                {
+                  source: "daemon-bg",
+                  operation: "swarm-sync",
+                  swarm: LOCAL_SWARM_ALIAS,
+                },
+                () =>
+                  raceAbort(
+                    synchronize(daemonContext, LOCAL_SWARM_URL, (partial) => {
+                      reported = partial;
+                    }),
+                    effectiveSignal,
+                  ),
               );
               const applied = summary ?? reported;
               localSync = {

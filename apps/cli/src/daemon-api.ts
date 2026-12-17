@@ -16,6 +16,7 @@ import {
   type JsonRpcMessage,
 } from "@ipab/app-protocol";
 import {
+  IPAB_CHANNEL_MAX_IN_FLIGHT,
   IPAB_CHANNEL_PRE_LISTENER_BUFFER,
   isValidChannelName,
   validateChannelPayload,
@@ -331,14 +332,80 @@ function createBridgedRunChannel(options: {
   const outboundBuffer: string[] = [];
   let streamResponse: ServerResponse | null = null;
   let resolveStreamDone: (() => void) | null = null;
+  let inFlightWrites = 0;
 
-  const writeOutbound = (frame: Record<string, unknown>) => {
+  const waitForDrain = (response: ServerResponse): Promise<void> =>
+    new Promise<void>((resolve, reject) => {
+      const cleanup = () => {
+        response.off("drain", onDrain);
+        response.off("close", onClose);
+        response.off("error", onError);
+      };
+      const onDrain = () => {
+        cleanup();
+        resolve();
+      };
+      const onClose = () => {
+        cleanup();
+        reject(
+          new HostError(
+            `Channel "${name}" stream closed while draining.`,
+            1,
+            "CHANNEL_CLOSED",
+            "execution",
+          ),
+        );
+      };
+      const onError = (error: Error) => {
+        cleanup();
+        reject(error);
+      };
+      response.once("drain", onDrain);
+      response.once("close", onClose);
+      response.once("error", onError);
+    });
+
+  const writeOutbound = (
+    frame: Record<string, unknown>,
+    isControlClose = false,
+  ): Promise<void> => {
     const line = `${JSON.stringify(frame)}\n`;
     if (streamResponse && !streamResponse.writableEnded) {
-      streamResponse.write(line);
-    } else {
-      outboundBuffer.push(line);
+      if (!isControlClose && inFlightWrites >= IPAB_CHANNEL_MAX_IN_FLIGHT) {
+        return Promise.reject(
+          new HostError(
+            `Channel "${name}" outbound backpressure limit (${IPAB_CHANNEL_MAX_IN_FLIGHT}) exceeded.`,
+            1,
+            "CHANNEL_BACKPRESSURE",
+            "execution",
+          ),
+        );
+      }
+      const response = streamResponse;
+      const flushed = response.write(line);
+      if (flushed || isControlClose) {
+        return Promise.resolve();
+      }
+      inFlightWrites += 1;
+      return waitForDrain(response).finally(() => {
+        inFlightWrites = Math.max(0, inFlightWrites - 1);
+      });
     }
+    if (
+      !isControlClose &&
+      outboundBuffer.length >= IPAB_CHANNEL_MAX_IN_FLIGHT
+    ) {
+      return Promise.reject(
+        new HostError(
+          `Channel "${name}" outbound buffer limit (${IPAB_CHANNEL_MAX_IN_FLIGHT}) exceeded.`,
+          1,
+          "CHANNEL_BACKPRESSURE",
+          "execution",
+        ),
+      );
+    }
+    outboundBuffer.push(line);
+    return Promise.resolve();
   };
 
   const closeLocal = (reason: string | undefined, notifyRemote: boolean) => {
@@ -346,12 +413,15 @@ function createBridgedRunChannel(options: {
     closed = true;
     inboundBuffer.length = 0;
     if (notifyRemote) {
-      writeOutbound({
-        version: 1,
-        kind: "channel.close",
-        channelId,
-        ...(reason !== undefined ? { reason } : {}),
-      });
+      void writeOutbound(
+        {
+          version: 1,
+          kind: "channel.close",
+          channelId,
+          ...(reason !== undefined ? { reason } : {}),
+        },
+        true,
+      ).catch(() => {});
     }
     const listeners = [...closeListeners];
     closeListeners.clear();
@@ -395,13 +465,12 @@ function createBridgedRunChannel(options: {
         );
       }
       validateChannelPayload(payload, maxFrameBytes);
-      writeOutbound({
+      return writeOutbound({
         version: 1,
         kind: "channel.message",
         channelId,
         payload,
       });
-      return Promise.resolve();
     },
     onMessage(listener: (payload: JsonRpcMessage) => void): () => void {
       if (closed) return () => {};
@@ -470,24 +539,46 @@ function createBridgedRunChannel(options: {
     closeFromRemote(reason?: string) {
       closeLocal(reason, false);
     },
-    attachStream(response: ServerResponse, signal: AbortSignal): Promise<void> {
+    async attachStream(
+      response: ServerResponse,
+      signal: AbortSignal,
+    ): Promise<void> {
       response.writeHead(200, {
         "content-type": "application/x-ndjson; charset=utf-8",
         "cache-control": "no-store",
         "x-content-type-options": "nosniff",
       });
       response.flushHeaders();
-      if (closed) {
+      const flushBuffered = async () => {
         for (const line of outboundBuffer.splice(0)) {
-          response.write(line);
+          if (signal.aborted || response.writableEnded || response.destroyed) {
+            break;
+          }
+          if (!response.write(line)) {
+            try {
+              await waitForDrain(response);
+            } catch {
+              break;
+            }
+          }
         }
-        response.end();
-        return Promise.resolve();
+      };
+      if (closed) {
+        await flushBuffered();
+        if (!response.writableEnded) response.end();
+        return;
       }
       streamResponse = response;
-      for (const line of outboundBuffer.splice(0)) {
-        if (response.writableEnded) break;
-        response.write(line);
+      await flushBuffered();
+      if (
+        isClosed() ||
+        signal.aborted ||
+        response.writableEnded ||
+        response.destroyed
+      ) {
+        if (streamResponse === response) streamResponse = null;
+        if (!response.writableEnded) response.end();
+        return;
       }
       return new Promise<void>((resolve) => {
         resolveStreamDone = resolve;
@@ -2190,10 +2281,18 @@ export class DaemonService {
     });
     this.activeRequests.set(controller, done);
 
+    const MAX_NDJSON_DIAGNOSTIC_BUFFER_BYTES = 256 * 1024;
     let body: Record<string, unknown> = {};
     let ndjsonStarted = false;
     const writeNdjson = (frame: DaemonNdjsonFrame) => {
-      if (response.writableEnded) return;
+      if (response.writableEnded || response.destroyed) return;
+      if (
+        frame.type === "diagnostic" &&
+        response.writableNeedDrain &&
+        response.writableLength >= MAX_NDJSON_DIAGNOSTIC_BUFFER_BYTES
+      ) {
+        return;
+      }
       if (!ndjsonStarted) {
         ndjsonStarted = true;
         response.writeHead(200, {

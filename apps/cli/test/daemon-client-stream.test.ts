@@ -392,4 +392,53 @@ describe("DaemonClient stream and error branches", { tags: ["unit"] }, () => {
       listClient.requestStream("/v1/swarms/fs/cat", { target: "empty-err" }),
     ).rejects.toThrow(/HTTP 502/);
   });
+
+  it("enforces NDJSON line size caps and rejects abruptly closed NDJSON responses without hanging", async () => {
+    const client = await channelClient((req, res) => {
+      if (req.url === "/v1/oversized-ndjson") {
+        res.writeHead(200, { "content-type": "application/x-ndjson" });
+        res.write(`{"type":"diagnostic","text":"${"x".repeat(256)}"}`);
+        res.end();
+        return;
+      }
+      if (req.url === "/v1/abrupt-ndjson") {
+        res.writeHead(200, { "content-type": "application/x-ndjson" });
+        res.flushHeaders();
+        res.write('{"type":"diagnostic","text":"partial"}\n');
+        setImmediate(() => {
+          res.socket?.destroy();
+        });
+        return;
+      }
+      res.writeHead(200, { "content-type": "application/x-ndjson" });
+      res.flushHeaders();
+      res.write(`${"a".repeat(256)}`);
+    });
+    const boundedClient = new DaemonClient({
+      stateDir: "/tmp/unused",
+      autoStart: false,
+      maxNdjsonLineBytes: 128,
+      endpoint: await client.resolveEndpoint(),
+    });
+
+    await expect(
+      boundedClient.request("GET", "/v1/oversized-ndjson", undefined, {
+        ndjson: true,
+      }),
+    ).rejects.toMatchObject({ code: "DAEMON_PROTOCOL_ERROR" });
+
+    await expect(
+      boundedClient.request("GET", "/v1/abrupt-ndjson", undefined, {
+        ndjson: true,
+      }),
+    ).rejects.toBeInstanceOf(Error);
+
+    const onClose = vi.fn();
+    const stream = await boundedClient.runs.channelStream("r1", "c1", {
+      onFrame: vi.fn(),
+      onClose,
+    });
+    await stream.done;
+    expect(onClose).toHaveBeenCalledExactlyOnceWith();
+  });
 });

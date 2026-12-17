@@ -4,8 +4,8 @@ import {
   type SpawnOptions,
 } from "node:child_process";
 import { randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
-import { appendFile, mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import type { Readable } from "node:stream";
 import { fileURLToPath } from "node:url";
 import {
   IPAB_SHUTDOWN_GRACE_MAX_MS,
@@ -78,6 +78,7 @@ import {
 } from "./daemon-static-content.js";
 import { isBuiltinReference, parseBuiltinUri } from "./builtin-uri.js";
 import { HostError } from "./host-error.js";
+import { ExecutionLogs } from "./logs.js";
 import {
   killProcessTreeAsync,
   waitForProcessExit,
@@ -1696,42 +1697,46 @@ export function startInProcessManagedApp(
 
   const ipcRequests = new Map<number, AbortController>();
   const ipcTasks = new Set<Promise<void>>();
-  let logChain: Promise<void> = Promise.resolve();
   let logFailed = false;
-  let stdoutLogPath: string | undefined;
-  let stderrLogPath: string | undefined;
-  if (prepared.logConfig.enabled) {
-    const logDir = join(
-      prepared.logConfig.stateDir,
-      "logs",
-      prepared.logConfig.runId,
-    );
-    stdoutLogPath = join(logDir, "stdout.log");
-    stderrLogPath = join(logDir, "stderr.log");
-    const outPath = stdoutLogPath;
-    const errPath = stderrLogPath;
-    logChain = mkdir(logDir, { recursive: true, mode: 0o700 })
-      .then(() =>
-        Promise.all([
-          writeFile(outPath, "", { mode: 0o600 }),
-          writeFile(errPath, "", { mode: 0o600 }),
-        ]),
+  let executionLogs: ExecutionLogs | undefined;
+  const earlyLogChunks: Array<{
+    readonly stream: "stdout" | "stderr";
+    readonly chunk: Buffer;
+  }> = [];
+  let earlyLogBytes = 0;
+  const MAX_EARLY_LOG_BYTES = 256 * 1024;
+  const logsReady: Promise<void> = prepared.logConfig.enabled
+    ? ExecutionLogs.create(
+        prepared.logConfig.stateDir,
+        prepared.logConfig.runId,
       )
-      .then(() => undefined)
-      .catch(() => {
-        logFailed = true;
-      });
-  }
+        .then((opened) => {
+          executionLogs = opened;
+          for (const pending of earlyLogChunks.splice(0)) {
+            opened.enqueue(pending.stream, pending.chunk);
+          }
+          earlyLogBytes = 0;
+        })
+        .catch(() => {
+          logFailed = true;
+          earlyLogChunks.length = 0;
+          earlyLogBytes = 0;
+        })
+    : Promise.resolve();
   const appendLogChunk = (
-    targetPath: string | undefined,
+    stream: "stdout" | "stderr",
     chunk: Buffer,
+    source?: Readable | null,
   ): void => {
-    if (!targetPath) return;
-    logChain = logChain
-      .then(() => appendFile(targetPath, chunk))
-      .catch(() => {
-        logFailed = true;
-      });
+    if (!prepared.logConfig.enabled || logFailed) return;
+    if (executionLogs) {
+      executionLogs.enqueue(stream, chunk, source);
+      return;
+    }
+    if (earlyLogBytes + chunk.byteLength <= MAX_EARLY_LOG_BYTES) {
+      earlyLogChunks.push({ stream, chunk });
+      earlyLogBytes += chunk.byteLength;
+    }
   };
   let child: ChildProcess | undefined;
   let ipcClosed = false;
@@ -1985,7 +1990,12 @@ export function startInProcessManagedApp(
     }
 
     void (async () => {
-      await logChain;
+      await logsReady;
+      if (executionLogs) {
+        await executionLogs.close().catch(() => {
+          logFailed = true;
+        });
+      }
       if (contextServer) {
         await contextServer.close().catch(() => {});
       }
@@ -2014,7 +2024,9 @@ export function startInProcessManagedApp(
             code,
             signal,
             ...(fatalError ? { fatalError: formatError(fatalError) } : {}),
-            ...(prepared.logConfig.enabled ? { logComplete: !logFailed } : {}),
+            ...(prepared.logConfig.enabled
+              ? { logComplete: !(logFailed || executionLogs?.failed) }
+              : {}),
           });
           exitCode = finished.exitCode;
           outputCid = finished.record.outputCid ?? null;
@@ -2156,7 +2168,7 @@ export function startInProcessManagedApp(
     child.stdout?.on("data", (rawChunk: Buffer | string) => {
       const chunk =
         typeof rawChunk === "string" ? Buffer.from(rawChunk, "utf8") : rawChunk;
-      appendLogChunk(stdoutLogPath, chunk);
+      appendLogChunk("stdout", chunk, child.stdout);
       let offset = 0;
       while (offset < chunk.length) {
         const nlIndex = chunk.indexOf(0x0a, offset);
@@ -2205,7 +2217,7 @@ export function startInProcessManagedApp(
     child.stdout?.on("data", (rawChunk: Buffer | string) => {
       const chunk =
         typeof rawChunk === "string" ? Buffer.from(rawChunk, "utf8") : rawChunk;
-      appendLogChunk(stdoutLogPath, chunk);
+      appendLogChunk("stdout", chunk, child.stdout);
       if (firstLineDone) {
         return;
       }
@@ -2265,7 +2277,7 @@ export function startInProcessManagedApp(
   child.stderr?.on("data", (rawChunk: Buffer | string) => {
     const chunk =
       typeof rawChunk === "string" ? Buffer.from(rawChunk, "utf8") : rawChunk;
-    appendLogChunk(stderrLogPath, chunk);
+    appendLogChunk("stderr", chunk, child.stderr);
     const text = chunk.toString("utf8");
     const trimmed = text.trim();
     if (trimmed) {

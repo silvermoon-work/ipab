@@ -176,3 +176,33 @@ it(
     expect(files.stdout).toBeTruthy();
   },
 );
+
+it(
+  "bounds managed log enqueue size and applies source pause/resume backpressure",
+  { tags: ["unit"] },
+  async () => {
+    const logs = await ExecutionLogs.create(work.stateDir, "bounded-enqueue", {
+      maxBytesPerStream: 32,
+      highWaterBytes: 16,
+    });
+    const source = new Readable({ read() {} });
+    const pauseSpy = vi.spyOn(source, "pause");
+    const resumeSpy = vi.spyOn(source, "resume");
+
+    logs.enqueue("stdout", Buffer.from("0123456789abcdef"), source);
+    logs.enqueue("stdout", Buffer.from("GHIJKLMNOPQRSTUV"), source);
+    logs.enqueue("stdout", Buffer.from("OVERFLOW-IGNORED"), source);
+    await logs.close();
+
+    expect(pauseSpy).toHaveBeenCalled();
+    expect(resumeSpy).toHaveBeenCalled();
+    expect(logs.isTruncated("stdout")).toBe(true);
+    expect(logs.failed).toBe(false);
+    const written = await readFile(
+      join(work.stateDir, "logs", "bounded-enqueue", "stdout.log"),
+      "utf8",
+    );
+    expect(written).toBe("0123456789abcdefGHIJKLMNOPQRSTUV");
+    expect(Buffer.byteLength(written, "utf8")).toBe(32);
+  },
+);

@@ -484,6 +484,7 @@ export async function runPreparedApp(
       loadAppRunnerDeps(),
     ]);
   const {
+    IPAB_CHANNEL_MAX_IN_FLIGHT,
     IPAB_CHANNEL_PRE_LISTENER_BUFFER,
     IPAB_SHUTDOWN_GRACE_MAX_MS,
     IPAB_SHUTDOWN_GRACE_MIN_MS,
@@ -554,6 +555,7 @@ export async function runPreparedApp(
     {
       name: string;
       sendChain: Promise<void>;
+      pendingSends: number;
       closeStream: () => void;
       closed: boolean;
     }
@@ -880,18 +882,36 @@ export async function runPreparedApp(
       if (ipcClosed) return;
       const ch = activeChannels.get(frame.channelId);
       if (!ch || ch.closed) return;
-      ch.sendChain = ch.sendChain.then(() =>
-        client.runs
-          .channelMessage(prepared.runId, frame.channelId, frame.payload)
-          .then(() => {})
-          .catch(() => {
-            if (!ch.closed) {
-              ch.closed = true;
-              ch.closeStream();
-              activeChannels.delete(frame.channelId);
-            }
-          }),
-      );
+      if (ch.pendingSends >= IPAB_CHANNEL_MAX_IN_FLIGHT) {
+        ch.closed = true;
+        ch.closeStream();
+        activeChannels.delete(frame.channelId);
+        void client.runs
+          .channelClose(
+            prepared.runId,
+            frame.channelId,
+            `Channel send queue limit (${IPAB_CHANNEL_MAX_IN_FLIGHT}) exceeded.`,
+          )
+          .catch(() => {});
+        return;
+      }
+      ch.pendingSends += 1;
+      ch.sendChain = ch.sendChain
+        .then(() =>
+          client.runs
+            .channelMessage(prepared.runId, frame.channelId, frame.payload)
+            .then(() => {})
+            .catch(() => {
+              if (!ch.closed) {
+                ch.closed = true;
+                ch.closeStream();
+                activeChannels.delete(frame.channelId);
+              }
+            }),
+        )
+        .finally(() => {
+          ch.pendingSends = Math.max(0, ch.pendingSends - 1);
+        });
       return;
     }
     if (isChannelCloseFrame(frame)) {
@@ -1004,6 +1024,7 @@ export async function runPreparedApp(
         activeChannels.set(opened.channelId, {
           name,
           sendChain: Promise.resolve(),
+          pendingSends: 0,
           closeStream: () => {
             stream.close();
           },

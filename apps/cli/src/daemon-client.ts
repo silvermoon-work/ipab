@@ -111,11 +111,14 @@ export type BindingResult<T extends BindingRequest> = T extends {
           ? Awaited<ReturnType<typeof setSwarmSkill>>
           : SetSwarmFsPathResult;
 
+export const DEFAULT_MAX_NDJSON_LINE_BYTES = 16 * 1024 * 1024;
+
 export interface DaemonClientOptions {
   stateDir: string;
   env?: NodeJS.ProcessEnv;
   endpoint?: DaemonClientEndpointInfo;
   autoStart?: boolean;
+  maxNdjsonLineBytes?: number;
   onDiagnostic?: (text: string, progress?: boolean) => void;
   onAbortRequest?: (reason: Error) => void;
   fetch?: typeof fetch;
@@ -182,6 +185,7 @@ export class DaemonClient {
   private readonly stateDir: string;
   private readonly env: NodeJS.ProcessEnv;
   private readonly autoStart: boolean;
+  private readonly maxNdjsonLineBytes: number;
   private readonly onDiagnostic:
     ((text: string, progress?: boolean) => void) | undefined;
   private readonly onAbortRequest: ((reason: Error) => void) | undefined;
@@ -192,6 +196,12 @@ export class DaemonClient {
     this.stateDir = options.stateDir;
     this.env = options.env ?? process.env;
     this.autoStart = options.autoStart ?? true;
+    const rawLimit =
+      options.maxNdjsonLineBytes ?? DEFAULT_MAX_NDJSON_LINE_BYTES;
+    this.maxNdjsonLineBytes =
+      Number.isFinite(rawLimit) && rawLimit >= 1
+        ? Math.floor(rawLimit)
+        : DEFAULT_MAX_NDJSON_LINE_BYTES;
     this.onDiagnostic = options.onDiagnostic;
     this.onAbortRequest = options.onAbortRequest;
     this.customFetcher = options.fetch;
@@ -591,9 +601,32 @@ export class DaemonClient {
                 buffer += decoder.decode(chunk, { stream: true });
                 for (;;) {
                   const newlineIndex = buffer.indexOf("\n");
-                  if (newlineIndex === -1) break;
+                  if (newlineIndex === -1) {
+                    if (
+                      Buffer.byteLength(buffer, "utf8") >
+                      this.maxNdjsonLineBytes
+                    ) {
+                      throw new HostError(
+                        `Daemon NDJSON line exceeded maximum size of ${this.maxNdjsonLineBytes} bytes.`,
+                        1,
+                        "DAEMON_PROTOCOL_ERROR",
+                        "daemon",
+                      );
+                    }
+                    break;
+                  }
                   const line = buffer.slice(0, newlineIndex);
                   buffer = buffer.slice(newlineIndex + 1);
+                  if (
+                    Buffer.byteLength(line, "utf8") > this.maxNdjsonLineBytes
+                  ) {
+                    throw new HostError(
+                      `Daemon NDJSON line exceeded maximum size of ${this.maxNdjsonLineBytes} bytes.`,
+                      1,
+                      "DAEMON_PROTOCOL_ERROR",
+                      "daemon",
+                    );
+                  }
                   processLine(line);
                 }
               } catch (cause) {
@@ -609,6 +642,16 @@ export class DaemonClient {
               if (settled) return;
               try {
                 buffer += decoder.decode();
+                if (
+                  Buffer.byteLength(buffer, "utf8") > this.maxNdjsonLineBytes
+                ) {
+                  throw new HostError(
+                    `Daemon NDJSON line exceeded maximum size of ${this.maxNdjsonLineBytes} bytes.`,
+                    1,
+                    "DAEMON_PROTOCOL_ERROR",
+                    "daemon",
+                  );
+                }
                 if (buffer.trim()) processLine(buffer);
                 if (!outcome.hasResult) {
                   throw new HostError(
@@ -628,6 +671,19 @@ export class DaemonClient {
                   );
                 });
               }
+            });
+            res.once("close", () => {
+              if (settled) return;
+              done(() => {
+                reject(
+                  new HostError(
+                    "Daemon NDJSON stream closed unexpectedly.",
+                    1,
+                    "DAEMON_STREAM_CLOSED",
+                    "daemon",
+                  ),
+                );
+              });
             });
             res.on("error", (cause) => {
               done(() => {
@@ -654,6 +710,19 @@ export class DaemonClient {
                 );
               });
             }
+          });
+          res.once("close", () => {
+            if (settled) return;
+            done(() => {
+              reject(
+                new HostError(
+                  "Daemon response closed unexpectedly.",
+                  1,
+                  "DAEMON_STREAM_CLOSED",
+                  "daemon",
+                ),
+              );
+            });
           });
           res.on("error", (cause) => {
             done(() => {
@@ -1326,6 +1395,20 @@ export class DaemonClient {
                 }
                 resolveDone();
               });
+              res.once("close", () => {
+                if (!headerSettled) {
+                  headerSettled = true;
+                  reject(
+                    new HostError(
+                      "Daemon channel stream error response closed unexpectedly.",
+                      1,
+                      "DAEMON_STREAM_CLOSED",
+                      "daemon",
+                    ),
+                  );
+                }
+                resolveDone();
+              });
               return;
             }
 
@@ -1341,6 +1424,14 @@ export class DaemonClient {
               });
             }
 
+            const finishStream = () => {
+              if (!closed) {
+                closed = true;
+                options.onClose?.();
+              }
+              resolveDone();
+            };
+
             const decoder = new TextDecoder("utf-8");
             let buffer = "";
             const processLine = (line: string) => {
@@ -1354,31 +1445,43 @@ export class DaemonClient {
               }
             };
             res.on("data", (chunk: Buffer) => {
+              if (closed) return;
               buffer += decoder.decode(chunk, { stream: true });
               for (;;) {
                 const nl = buffer.indexOf("\n");
-                if (nl === -1) break;
+                if (nl === -1) {
+                  if (
+                    Buffer.byteLength(buffer, "utf8") > this.maxNdjsonLineBytes
+                  ) {
+                    res.destroy();
+                    finishStream();
+                  }
+                  break;
+                }
                 const line = buffer.slice(0, nl);
                 buffer = buffer.slice(nl + 1);
+                if (Buffer.byteLength(line, "utf8") > this.maxNdjsonLineBytes) {
+                  res.destroy();
+                  finishStream();
+                  return;
+                }
                 processLine(line);
               }
             });
             res.on("end", () => {
-              buffer += decoder.decode();
-              if (buffer.trim()) processLine(buffer);
               if (!closed) {
-                closed = true;
-                options.onClose?.();
+                buffer += decoder.decode();
+                if (
+                  buffer.trim() &&
+                  Buffer.byteLength(buffer, "utf8") <= this.maxNdjsonLineBytes
+                ) {
+                  processLine(buffer);
+                }
               }
-              resolveDone();
+              finishStream();
             });
-            res.on("error", () => {
-              if (!closed) {
-                closed = true;
-                options.onClose?.();
-              }
-              resolveDone();
-            });
+            res.once("close", finishStream);
+            res.on("error", finishStream);
           },
         );
 

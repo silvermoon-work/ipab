@@ -441,4 +441,120 @@ describe("DaemonClient stream and error branches", { tags: ["unit"] }, () => {
     await stream.done;
     expect(onClose).toHaveBeenCalledExactlyOnceWith();
   });
+
+  it("handles invalid maxNdjsonLineBytes fallback, missing content-type on custom fetch, requestStream abort reasons, oversized newline frames, and force shutdown", async () => {
+    const receivedBodies: unknown[] = [];
+    const client = await channelClient((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on("data", (c: Buffer) => chunks.push(c));
+      req.on("end", () => {
+        if (req.url === "/v1/daemon/shutdown") {
+          receivedBodies.push(
+            JSON.parse(Buffer.concat(chunks).toString("utf8")),
+          );
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(JSON.stringify({ ok: true }));
+          return;
+        }
+        if (req.url === "/v1/hang-stream") {
+          // Intentionally keep open so client abort triggers onAbort
+          return;
+        }
+        if (req.url === "/v1/empty-text-fail") {
+          res.writeHead(500, { "content-type": "text/plain" });
+          res.end("not-json");
+          return;
+        }
+        if (req.url?.includes("/channels/oversized-nl/stream")) {
+          res.writeHead(200, { "content-type": "application/x-ndjson" });
+          res.write(`${"b".repeat(200)}\n`);
+          res.end();
+          return;
+        }
+        res.writeHead(200);
+        res.end("{}");
+      });
+    });
+
+    const endpoint = await client.resolveEndpoint();
+
+    // NaN maxNdjsonLineBytes falls back to default, and custom fetch without content-type header parses JSON
+    const customFetchClient = new DaemonClient({
+      stateDir: "/tmp/unused",
+      autoStart: false,
+      maxNdjsonLineBytes: Number.NaN,
+      endpoint,
+      fetch: () =>
+        Promise.resolve(
+          new Response(JSON.stringify({ ok: 1 }), { status: 200 }),
+        ),
+    });
+    await expect(
+      customFetchClient.request<{ ok: number }>("GET", "/v1/ping"),
+    ).resolves.toEqual({ ok: 1 });
+
+    // Non-JSON error text on custom fetch
+    const customErrClient = new DaemonClient({
+      stateDir: "/tmp/unused",
+      autoStart: false,
+      endpoint,
+      fetch: () => Promise.resolve(new Response("   ", { status: 503 })),
+    });
+    await expect(
+      customErrClient.request("GET", "/v1/fail"),
+    ).rejects.toMatchObject({ code: "DAEMON_ERROR" });
+
+    // requestStream abort with Error reason vs non-Error string reason
+    const errAbort = new AbortController();
+    const onAbortSpy = vi.fn();
+    const streamClient = new DaemonClient({
+      stateDir: "/tmp/unused",
+      autoStart: false,
+      endpoint,
+      onAbortRequest: onAbortSpy,
+    });
+    const p1 = streamClient.requestStream("/v1/hang-stream", undefined, {
+      signal: errAbort.signal,
+    });
+    setTimeout(() => {
+      errAbort.abort(new Error("custom-abort-err"));
+    }, 20);
+    await expect(p1).rejects.toThrow("custom-abort-err");
+
+    const strAbort = new AbortController();
+    const p2 = streamClient.requestStream("/v1/hang-stream", undefined, {
+      signal: strAbort.signal,
+    });
+    setTimeout(() => {
+      strAbort.abort("non-error-reason");
+    }, 20);
+    await expect(p2).rejects.toMatchObject({ code: "CANCELLED" });
+    expect(onAbortSpy).toHaveBeenCalledTimes(2);
+
+    // channelStream line exceeding maxNdjsonLineBytes with newline delimiter
+    const cappedClient = new DaemonClient({
+      stateDir: "/tmp/unused",
+      autoStart: false,
+      maxNdjsonLineBytes: 64,
+      endpoint,
+    });
+    const onClose = vi.fn();
+    const ch = await cappedClient.runs.channelStream("r1", "oversized-nl", {
+      onFrame: vi.fn(),
+      onClose,
+    });
+    await ch.done;
+    expect(onClose).toHaveBeenCalledExactlyOnceWith();
+
+    // daemon.shutdown with force: true and default {}
+    await client.daemon.shutdown({ force: true });
+    // Re-seed cached endpoint via fresh client to exercise non-force branch
+    const client2 = new DaemonClient({
+      stateDir: "/tmp/unused",
+      autoStart: false,
+      endpoint,
+    });
+    await client2.daemon.shutdown();
+    expect(receivedBodies).toEqual([{ force: true }, {}]);
+  });
 });

@@ -3088,5 +3088,355 @@ describe(
         });
       },
     );
+
+    it("covers inner RPC error forwarding, stale-generation suppression, HTTP error fallback, and missing contentWindow", async () => {
+      const statuses: string[] = [];
+      const errors: string[] = [];
+      const innerMessages: Record<string, unknown>[] = [];
+      const outerDeferred = new Map<
+        string,
+        { resolve: (v: unknown) => void; reject: (e: unknown) => void }
+      >();
+      let allowWindow = true;
+      let throwNonErrorOnFetch = false;
+
+      const innerWin: PostMessageTargetLike = {
+        postMessage: (m: unknown) => {
+          innerMessages.push(m as Record<string, unknown>);
+        },
+      };
+      const innerFrame: SessionHostInnerFrameLike = {
+        get contentWindow() {
+          return allowWindow ? innerWin : null;
+        },
+        setSrcdoc: () => {},
+        setSrc: () => {},
+      };
+      const outer: PostMessageTargetLike = {
+        postMessage: (raw: unknown) => {
+          const msg = raw as {
+            id?: string | number;
+            method?: string;
+            params?: Record<string, unknown>;
+          };
+          if (!msg.method || msg.id === undefined) return;
+          const id = msg.id;
+          const method = msg.method;
+          const params = msg.params ?? {};
+          queueMicrotask(() => {
+            if (method === "ui/initialize") {
+              controller?.handleMessage(
+                {
+                  jsonrpc: "2.0",
+                  id,
+                  result: {
+                    protocolVersion: MCP_APPS_PROTOCOL_VERSION,
+                    hostContext: {},
+                    hostCapabilities: {
+                      updateModelContext: {},
+                      message: {},
+                      openLinks: {},
+                    },
+                  },
+                },
+                outer,
+              );
+              return;
+            }
+            if (method === "tools/call") {
+              const name = typeof params.name === "string" ? params.name : "";
+              const args = (params.arguments ?? {}) as Record<string, unknown>;
+              if (name === "session_ui_fetch") {
+                if (throwNonErrorOnFetch) {
+                  controller?.handleMessage(
+                    {
+                      jsonrpc: "2.0",
+                      id,
+                      error: { code: -32000, message: "fetch failed" },
+                    },
+                    outer,
+                  );
+                } else {
+                  controller?.handleMessage(
+                    {
+                      jsonrpc: "2.0",
+                      id,
+                      result: rpcResult("<html>ok</html>"),
+                    },
+                    outer,
+                  );
+                }
+                return;
+              }
+              if (name === "session_ui_call") {
+                const tool = typeof args.tool === "string" ? args.tool : "";
+                if (tool === "hold-for-stale") {
+                  outerDeferred.set("call", {
+                    resolve: (v) =>
+                      controller?.handleMessage(
+                        { jsonrpc: "2.0", id, result: v },
+                        outer,
+                      ),
+                    reject: (e) =>
+                      controller?.handleMessage(
+                        {
+                          jsonrpc: "2.0",
+                          id,
+                          error: { code: -32000, message: String(e) },
+                        },
+                        outer,
+                      ),
+                  });
+                  return;
+                }
+                controller?.handleMessage(
+                  {
+                    jsonrpc: "2.0",
+                    id,
+                    error: { code: -32000, message: "tool boom" },
+                  },
+                  outer,
+                );
+                return;
+              }
+              if (name === "session_ui_read_resource") {
+                const uri = typeof args.uri === "string" ? args.uri : "";
+                if (uri === "ui://is-error") {
+                  controller?.handleMessage(
+                    {
+                      jsonrpc: "2.0",
+                      id,
+                      result: {
+                        isError: true,
+                        content: [{ type: "text", text: "bad resource" }],
+                      },
+                    },
+                    outer,
+                  );
+                  return;
+                }
+                if (uri === "ui://raw-res") {
+                  controller?.handleMessage(
+                    {
+                      jsonrpc: "2.0",
+                      id,
+                      result: { custom: true },
+                    },
+                    outer,
+                  );
+                  return;
+                }
+                if (uri === "ui://hold-res") {
+                  outerDeferred.set("res", {
+                    resolve: (v) =>
+                      controller?.handleMessage(
+                        { jsonrpc: "2.0", id, result: v },
+                        outer,
+                      ),
+                    reject: (e) =>
+                      controller?.handleMessage(
+                        {
+                          jsonrpc: "2.0",
+                          id,
+                          error: { code: -32000, message: String(e) },
+                        },
+                        outer,
+                      ),
+                  });
+                  return;
+                }
+                controller?.handleMessage(
+                  {
+                    jsonrpc: "2.0",
+                    id,
+                    error: { code: -32000, message: "read boom" },
+                  },
+                  outer,
+                );
+                return;
+              }
+              if (name === "session_wait") {
+                return;
+              }
+            }
+            if (
+              method === "ui/update-model-context" ||
+              method === "ui/message" ||
+              method === "ui/open-link"
+            ) {
+              controller?.handleMessage(
+                {
+                  jsonrpc: "2.0",
+                  id,
+                  error: { code: -32001, message: `${method} denied` },
+                },
+                outer,
+              );
+            }
+          });
+        },
+      };
+
+      controller = createSessionHostController({
+        outerParent: outer,
+        innerFrame,
+        requestTimeoutMs: 500,
+        teardownTimeoutMs: 50,
+        onStatus: (s) => statuses.push(s),
+        onError: (e) => errors.push(e),
+      });
+      void controller.start();
+      await new Promise((r) => setTimeout(r, 20));
+
+      // Trigger HTTP mount then reportFrameError -> falls back to srcdoc mount
+      controller.handleMessage(
+        {
+          jsonrpc: "2.0",
+          method: "ui/notifications/tool-result",
+          params: {
+            _meta: { "io.ipab/session-view": { version: 1 } },
+            structuredContent: {
+              sessionId: "sess-http-fb",
+              viewUri: "ui://fake/view",
+              frameUrl: "http://127.0.0.1:9999/ui/r/sess-http-fb/",
+              webUrl: "http://127.0.0.1:9999/ui/sessions/sess-http-fb",
+            },
+          },
+        },
+        outer,
+      );
+      controller.reportFrameError();
+      await new Promise((r) => setTimeout(r, 30));
+
+      // Inner sends same-session tool-result while not yet initialized (buffers pendingToolResult),
+      // then inner sends ui/notifications/initialized -> fires onStatus and replays pendingToolResult
+      controller.handleMessage(
+        {
+          jsonrpc: "2.0",
+          method: "ui/notifications/tool-result",
+          params: {
+            _meta: { "io.ipab/session-view": { version: 1 } },
+            structuredContent: {
+              sessionId: "sess-http-fb",
+              viewUri: "ui://fake/view",
+            },
+          },
+        },
+        outer,
+      );
+      controller.handleMessage(
+        {
+          jsonrpc: "2.0",
+          method: "ui/notifications/initialized",
+        },
+        innerWin,
+      );
+      expect(statuses.some((s) => s.includes("Connected to session"))).toBe(
+        true,
+      );
+
+      // Exercise tools/call error, resources/read (isError, raw result, error), and ui/* capability rejections
+      for (const req of [
+        { id: "c-err", method: "tools/call", params: { name: "fail" } },
+        {
+          id: "r-iserr",
+          method: "resources/read",
+          params: { uri: "ui://is-error" },
+        },
+        {
+          id: "r-raw",
+          method: "resources/read",
+          params: { uri: "ui://raw-res" },
+        },
+        {
+          id: "r-err",
+          method: "resources/read",
+          params: { uri: "ui://fail" },
+        },
+        {
+          id: "u-ctx",
+          method: "ui/update-model-context",
+          params: { content: [] },
+        },
+        { id: "u-msg", method: "ui/message", params: { role: "user" } },
+        {
+          id: "u-link",
+          method: "ui/open-link",
+          params: { url: "https://example.com" },
+        },
+      ]) {
+        controller.handleMessage({ jsonrpc: "2.0", ...req }, innerWin);
+      }
+      await new Promise((r) => setTimeout(r, 30));
+
+      expect(innerMessages.find((m) => m.id === "c-err")?.error).toBeDefined();
+      expect(
+        innerMessages.find((m) => m.id === "r-iserr")?.error,
+      ).toMatchObject({ code: -32002, message: "bad resource" });
+      expect(innerMessages.find((m) => m.id === "r-raw")?.result).toEqual({
+        custom: true,
+      });
+      expect(innerMessages.find((m) => m.id === "r-err")?.error).toBeDefined();
+      expect(innerMessages.find((m) => m.id === "u-ctx")?.error).toBeDefined();
+      expect(innerMessages.find((m) => m.id === "u-msg")?.error).toBeDefined();
+      expect(innerMessages.find((m) => m.id === "u-link")?.error).toBeDefined();
+
+      // Start deferred tools/call + resources/read, then remount a new session (with fetch failure)
+      // so stale-generation resolution & rejection paths execute safely without replying
+      controller.handleMessage(
+        {
+          jsonrpc: "2.0",
+          id: "stale-call",
+          method: "tools/call",
+          params: { name: "hold-for-stale" },
+        },
+        innerWin,
+      );
+      controller.handleMessage(
+        {
+          jsonrpc: "2.0",
+          id: "stale-res",
+          method: "resources/read",
+          params: { uri: "ui://hold-res" },
+        },
+        innerWin,
+      );
+      await new Promise((r) => setTimeout(r, 15));
+
+      throwNonErrorOnFetch = true;
+      controller.handleMessage(
+        {
+          jsonrpc: "2.0",
+          method: "ui/notifications/tool-result",
+          params: {
+            _meta: { "io.ipab/session-view": { version: 1 } },
+            structuredContent: {
+              sessionId: "sess-next",
+              viewUri: "ui://fake/view2",
+            },
+          },
+        },
+        outer,
+      );
+      await new Promise((r) => setTimeout(r, 20));
+      expect(errors.some((e) => e.includes("fetch failed"))).toBe(true);
+
+      outerDeferred.get("call")?.resolve({ content: [] });
+      outerDeferred.get("res")?.reject("stale-err");
+      await new Promise((r) => setTimeout(r, 15));
+      expect(innerMessages.find((m) => m.id === "stale-call")).toBeUndefined();
+      expect(innerMessages.find((m) => m.id === "stale-res")).toBeUndefined();
+
+      // Missing inner contentWindow returns false safely on postToInner
+      allowWindow = false;
+      controller.handleMessage(
+        {
+          jsonrpc: "2.0",
+          method: "ui/notifications/tool-result",
+          params: { content: [] },
+        },
+        outer,
+      );
+    });
   },
 );

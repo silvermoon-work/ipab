@@ -1,10 +1,16 @@
 import type { ChildProcess } from "node:child_process";
 import { EventEmitter } from "node:events";
-import { createServer, request as httpRequest } from "node:http";
+import {
+  createServer,
+  request as httpRequest,
+  type IncomingMessage,
+  type ServerResponse,
+} from "node:http";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import {
   bundleLimits,
+  ContentBundleError,
   encodeSchema,
   openBundle,
   readBundleCardPreview,
@@ -2474,6 +2480,309 @@ describe(
         ).toBe(true);
         // Zero snapshot content blocks read during list projection
         expect(snapshotBlockReads).toBe(0);
+      } finally {
+        await store.close().catch(() => {});
+      }
+    });
+
+    it("covers preview thumbnail/snapshot handler edge cases (array If-None-Match, undefined url/method, unmapped ContentBundleError, non-Error throws, client disconnect, post-headers error)", async () => {
+      const storeDir = await makeTempDir("preview-edge-");
+      const store = new IpfsStore({ dataDir: storeDir });
+      try {
+        const schema = await encodeSchema({
+          contentType: "application/json",
+        });
+        await store.put(schema.cid, schema.bytes);
+        const manifestText = [
+          "title: Edge Preview",
+          "entry: data.json",
+          "type: .bundle-type.yaml",
+          "preview: .bundle-preview.yaml",
+          "",
+        ].join("\n");
+        const previewYaml = [
+          "thumbnail:",
+          "  path: thumb.png",
+          "snapshots:",
+          "  - id: snap-1",
+          "    path: snap.png",
+          "    title: Snap 1",
+          "",
+        ].join("\n");
+        const rootCid = await putUnixfsFiles(store, {
+          ".bundle.yaml": manifestText,
+          ".bundle-type.yaml": schema.bytes,
+          ".bundle-preview.yaml": previewYaml,
+          "data.json": "{}",
+          "thumb.png": VALID_PNG_A,
+          "snap.png": VALID_PNG_B,
+        });
+        const bundleCid = rootCid.toString();
+
+        const registry = new PreviewThumbnailRegistry();
+        registry.authorize("edge-scope", bundleCid);
+
+        const makeFakeRes = (opts?: {
+          headersSent?: boolean;
+          writableEnded?: boolean;
+          throwOnWriteHead?: Error;
+        }) => {
+          const state = {
+            status: 0,
+            headers: {} as Record<string, string>,
+            body: "" as string | Uint8Array,
+            headersSent: opts?.headersSent ?? false,
+            writableEnded: opts?.writableEnded ?? false,
+            endCalls: 0,
+          };
+          const res = {
+            get headersSent() {
+              return state.headersSent;
+            },
+            get writableEnded() {
+              return state.writableEnded;
+            },
+            writeHead(status: number, headers?: Record<string, string>) {
+              if (opts?.throwOnWriteHead !== undefined) {
+                state.headersSent = true;
+                throw opts.throwOnWriteHead;
+              }
+              state.status = status;
+              state.headers = headers ?? {};
+              state.headersSent = true;
+              return res;
+            },
+            end(chunk?: string | Uint8Array) {
+              state.endCalls += 1;
+              if (chunk !== undefined) state.body = chunk;
+              state.writableEnded = true;
+              return res;
+            },
+          };
+          return { res: res as unknown as ServerResponse, state };
+        };
+
+        const makeFakeReq = (init: {
+          url?: string | undefined;
+          method?: string | undefined;
+          headers?: Record<string, string | string[] | undefined>;
+        }) => {
+          const emitter = new EventEmitter();
+          return Object.assign(emitter, {
+            url: init.url,
+            method: init.method,
+            headers: init.headers ?? { host: "127.0.0.1:4321" },
+            socket: { localPort: 4321 },
+          }) as unknown as IncomingMessage;
+        };
+
+        const resolveFromStore = (cid: CID) =>
+          store.block.get(cid.toV1().toString());
+
+        // 1. Undefined request.url returns false for both handlers
+        expect(
+          await handlePreviewThumbnailRequest(
+            makeFakeReq({ url: undefined }),
+            makeFakeRes().res,
+            { registry, resolveCid: resolveFromStore, getPort: () => 4321 },
+          ),
+        ).toBe(false);
+        expect(
+          await handlePreviewSnapshotRequest(
+            makeFakeReq({ url: undefined }),
+            makeFakeRes().res,
+            { registry, resolveCid: resolveFromStore, getPort: () => 4321 },
+          ),
+        ).toBe(false);
+
+        // 2. Undefined request.method defaults to GET and array If-None-Match triggers 304
+        const thumb304 = makeFakeRes();
+        await handlePreviewThumbnailRequest(
+          makeFakeReq({
+            url: `${PREVIEW_THUMBNAIL_ROUTE_PREFIX}${bundleCid}`,
+            method: undefined,
+            headers: {
+              host: "127.0.0.1:4321",
+              "if-none-match": [`"other"`, `W/"${bundleCid}"`],
+            },
+          }),
+          thumb304.res,
+          { registry, resolveCid: resolveFromStore, getPort: () => 4321 },
+        );
+        expect(thumb304.state.status).toBe(304);
+
+        const snap304 = makeFakeRes();
+        await handlePreviewSnapshotRequest(
+          makeFakeReq({
+            url: `${PREVIEW_SNAPSHOT_ROUTE_PREFIX}${bundleCid}/snap-1`,
+            method: undefined,
+            headers: {
+              host: "127.0.0.1:4321",
+              "if-none-match": [`"${bundleCid}:snap-1"`],
+            },
+          }),
+          snap304.res,
+          { registry, resolveCid: resolveFromStore, getPort: () => 4321 },
+        );
+        expect(snap304.state.status).toBe(304);
+
+        // 3. Unmapped ContentBundleError code -> 400; Error -> 503 with message; non-Error -> 503 fallback
+        const unmappedErr = new ContentBundleError(
+          "UNKNOWN_CUSTOM_CODE" as never,
+          "unmapped detail",
+        );
+        for (const [errVal, expectedStatus, expectedSubstr] of [
+          [unmappedErr, 400, "unmapped detail"],
+          [new Error("store offline"), 503, "store offline"],
+          ["raw-string-throw", 503, "Cannot read bundle preview"],
+        ] as const) {
+          let thrownOnce = false;
+          const makePreHeaderThrowRes = () => {
+            const state = {
+              status: 0,
+              body: "" as string | Uint8Array,
+              headersSent: false,
+              writableEnded: false,
+            };
+            const res = {
+              get headersSent() {
+                return state.headersSent;
+              },
+              get writableEnded() {
+                return state.writableEnded;
+              },
+              writeHead(status: number) {
+                if (!thrownOnce) {
+                  thrownOnce = true;
+                  // eslint-disable-next-line @typescript-eslint/only-throw-error -- Intentionally tests non-Error throw mapping.
+                  throw errVal;
+                }
+                state.status = status;
+                state.headersSent = true;
+                return res;
+              },
+              end(chunk?: string | Uint8Array) {
+                if (chunk !== undefined) state.body = chunk;
+                state.writableEnded = true;
+                return res;
+              },
+            };
+            return { res: res as unknown as ServerResponse, state };
+          };
+
+          const tRes = makePreHeaderThrowRes();
+          await handlePreviewThumbnailRequest(
+            makeFakeReq({
+              url: `${PREVIEW_THUMBNAIL_ROUTE_PREFIX}${bundleCid}`,
+              method: "GET",
+            }),
+            tRes.res,
+            { registry, resolveCid: resolveFromStore, getPort: () => 4321 },
+          );
+          expect(tRes.state.status).toBe(expectedStatus);
+          expect(String(tRes.state.body)).toContain(expectedSubstr);
+
+          thrownOnce = false;
+          const sRes = makePreHeaderThrowRes();
+          await handlePreviewSnapshotRequest(
+            makeFakeReq({
+              url: `${PREVIEW_SNAPSHOT_ROUTE_PREFIX}${bundleCid}/snap-1`,
+              method: "GET",
+            }),
+            sRes.res,
+            { registry, resolveCid: resolveFromStore, getPort: () => 4321 },
+          );
+          expect(sRes.state.status).toBe(expectedStatus);
+          expect(String(sRes.state.body)).toContain(expectedSubstr);
+        }
+
+        // 4. Client disconnect before writableEnded aborts signal in both handlers
+        const thumbDiscReq = makeFakeReq({
+          url: `${PREVIEW_THUMBNAIL_ROUTE_PREFIX}${bundleCid}`,
+          method: "GET",
+        });
+        const thumbDiscRes = makeFakeRes();
+        await handlePreviewThumbnailRequest(thumbDiscReq, thumbDiscRes.res, {
+          registry,
+          resolveCid: async (cid) => {
+            (thumbDiscReq as unknown as EventEmitter).emit("close");
+            return resolveFromStore(cid);
+          },
+          getPort: () => 4321,
+        });
+        expect(thumbDiscRes.state.status).toBe(503);
+        expect(String(thumbDiscRes.state.body)).toContain("ABORTED");
+
+        const snapDiscReq = makeFakeReq({
+          url: `${PREVIEW_SNAPSHOT_ROUTE_PREFIX}${bundleCid}/snap-1`,
+          method: "GET",
+        });
+        const snapDiscRes = makeFakeRes();
+        await handlePreviewSnapshotRequest(snapDiscReq, snapDiscRes.res, {
+          registry,
+          resolveCid: async (cid) => {
+            (snapDiscReq as unknown as EventEmitter).emit("close");
+            return resolveFromStore(cid);
+          },
+          getPort: () => 4321,
+        });
+        expect(snapDiscRes.state.status).toBe(503);
+        expect(String(snapDiscRes.state.body)).toContain("ABORTED");
+
+        // 5. Error thrown after headersSent ends open response (and skips if already ended)
+        const thumbPostHeadersOpen = makeFakeRes({
+          throwOnWriteHead: new Error("socket write failed"),
+        });
+        await handlePreviewThumbnailRequest(
+          makeFakeReq({
+            url: `${PREVIEW_THUMBNAIL_ROUTE_PREFIX}${bundleCid}`,
+            method: "GET",
+          }),
+          thumbPostHeadersOpen.res,
+          { registry, resolveCid: resolveFromStore, getPort: () => 4321 },
+        );
+        expect(thumbPostHeadersOpen.state.endCalls).toBe(1);
+
+        const snapPostHeadersOpen = makeFakeRes({
+          throwOnWriteHead: new Error("socket write failed"),
+        });
+        await handlePreviewSnapshotRequest(
+          makeFakeReq({
+            url: `${PREVIEW_SNAPSHOT_ROUTE_PREFIX}${bundleCid}/snap-1`,
+            method: "GET",
+          }),
+          snapPostHeadersOpen.res,
+          { registry, resolveCid: resolveFromStore, getPort: () => 4321 },
+        );
+        expect(snapPostHeadersOpen.state.endCalls).toBe(1);
+
+        const thumbPostHeadersEnded = makeFakeRes({
+          writableEnded: true,
+          throwOnWriteHead: new Error("already ended"),
+        });
+        await handlePreviewThumbnailRequest(
+          makeFakeReq({
+            url: `${PREVIEW_THUMBNAIL_ROUTE_PREFIX}${bundleCid}`,
+            method: "GET",
+          }),
+          thumbPostHeadersEnded.res,
+          { registry, resolveCid: resolveFromStore, getPort: () => 4321 },
+        );
+        expect(thumbPostHeadersEnded.state.endCalls).toBe(0);
+
+        const snapPostHeadersEnded = makeFakeRes({
+          writableEnded: true,
+          throwOnWriteHead: new Error("already ended"),
+        });
+        await handlePreviewSnapshotRequest(
+          makeFakeReq({
+            url: `${PREVIEW_SNAPSHOT_ROUTE_PREFIX}${bundleCid}/snap-1`,
+            method: "GET",
+          }),
+          snapPostHeadersEnded.res,
+          { registry, resolveCid: resolveFromStore, getPort: () => 4321 },
+        );
+        expect(snapPostHeadersEnded.state.endCalls).toBe(0);
       } finally {
         await store.close().catch(() => {});
       }

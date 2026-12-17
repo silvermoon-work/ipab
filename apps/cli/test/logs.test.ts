@@ -9,7 +9,13 @@ import {
 } from "node:fs/promises";
 import { join } from "node:path";
 import { Readable, Writable } from "node:stream";
-import { ExecutionLogs, logFiles, removeLogs } from "../src/logs.js";
+import {
+  ExecutionLogs,
+  logFiles,
+  readRedactedLogPage,
+  redactSensitiveText,
+  removeLogs,
+} from "../src/logs.js";
 import { State } from "../src/state.js";
 import { removeHistory } from "../src/history.js";
 import { fixture, record } from "./helpers.js";
@@ -204,5 +210,65 @@ it(
     );
     expect(written).toBe("0123456789abcdefGHIJKLMNOPQRSTUV");
     expect(Buffer.byteLength(written, "utf8")).toBe(32);
+  },
+);
+
+it(
+  "normalizes invalid log limits, ignores post-close/empty enqueues, and trims multi-byte UTF-8 log pages with secret redaction",
+  { tags: ["unit"] },
+  async () => {
+    const logs = await ExecutionLogs.create(work.stateDir, "limits-and-utf8", {
+      maxBytesPerStream: -10,
+      highWaterBytes: 0,
+    });
+    logs.enqueue("stdout", Buffer.alloc(0));
+    logs.enqueue(
+      "stdout",
+      Buffer.from("A-中文字-SECRET_TOKEN_XYZ-tail", "utf8"),
+    );
+    await logs.close();
+    // Enqueue after close must be a safe no-op
+    logs.enqueue("stdout", Buffer.from("after-close", "utf8"));
+
+    // Read a tiny page that slices directly across a 3-byte UTF-8 sequence ("中")
+    // and passes both a short (<4 char) ignored secret and a real secret
+    const page1 = await readRedactedLogPage(
+      work.stateDir,
+      "limits-and-utf8",
+      "stdout",
+      {
+        logEnabled: true,
+        offsetBytes: 0,
+        limitBytes: 4,
+        knownSecrets: ["", "abc", "SECRET_TOKEN_XYZ"],
+      },
+    );
+    expect(page1.state).toBe("ok");
+    expect(page1.truncated).toBe(true);
+    expect(page1.text).toBe("A-");
+
+    // Read a later page spanning the secret
+    const page2 = await readRedactedLogPage(
+      work.stateDir,
+      "limits-and-utf8",
+      "stdout",
+      {
+        logEnabled: true,
+        offsetBytes: 3,
+        limitBytes: 64,
+        knownSecrets: ["abc", "SECRET_TOKEN_XYZ"],
+      },
+    );
+    expect(page2.state).toBe("ok");
+    expect(page2.text).toContain("[REDACTED]");
+    expect(page2.text).not.toContain("SECRET_TOKEN_XYZ");
+
+    // Verify redactSensitiveText ignores short secrets and masks real ones
+    expect(
+      redactSensitiveText("keep abc hide MY_SECRET_123", [
+        "abc",
+        "MY_SECRET_123",
+      ]),
+    ).toBe("keep abc hide [REDACTED]");
   },
 );

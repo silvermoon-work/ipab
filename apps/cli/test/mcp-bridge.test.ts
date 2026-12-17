@@ -1870,5 +1870,135 @@ describe(
       await run503;
       expect(frames2.some((f) => f.id === 2 && "error" in f)).toBe(true);
     });
+
+    it("covers AggregateError ECONNREFUSED reconnect, empty JSON body, non-idempotent non-tool call, and non-Error fetch rejection", async () => {
+      const stdin = new PassThrough();
+      const stdout = new PassThrough();
+      const stderr = new PassThrough();
+      const frames = collectFrames(stdout);
+      let call = 0;
+      let refusedOnce = false;
+
+      const proxy = new McpStdioProxy({
+        resolveEndpoint: () => Promise.resolve(stubEndpoint()),
+        fetch: (_input, init) => {
+          call += 1;
+          const body = parseInitBody(init);
+          if (body.method === "initialize") {
+            return Promise.resolve(
+              new Response(
+                JSON.stringify({ jsonrpc: "2.0", id: body.id, result: {} }),
+                {
+                  status: 200,
+                  headers: {
+                    "content-type": "application/json",
+                    "mcp-session-id": `s-${call}`,
+                  },
+                },
+              ),
+            );
+          }
+          if (body.method === "notifications/empty-ok") {
+            // Empty 200 JSON body exercises parseJsonPayloads empty-string branch
+            return Promise.resolve(
+              new Response("   ", {
+                status: 200,
+                headers: { "content-type": "application/json" },
+              }),
+            );
+          }
+          if (body.method === "custom/non-idempotent" && !refusedOnce) {
+            refusedOnce = true;
+            // AggregateError of ECONNREFUSED triggers isConnectRefusedError array branch -> safe automatic retry
+            const e1 = Object.assign(new Error("refused 1"), {
+              code: "ECONNREFUSED",
+            });
+            const e2 = Object.assign(new Error("refused 2"), {
+              code: "ECONNREFUSED",
+            });
+            return Promise.reject(
+              new AggregateError([e1, e2], "ECONNREFUSED connect failed"),
+            );
+          }
+          if (body.method === "custom/non-idempotent-404") {
+            // 404 after bytes reached daemon -> reconnects and returns DAEMON_RESTARTED_RETRYABLE (-32002)
+            return Promise.resolve(
+              new Response("session expired", { status: 404 }),
+            );
+          }
+          if (body.method === "custom/non-object-err") {
+            // Non-object rejection exercises isConnectRefusedError / isReconnectableNetworkError fallback
+            // eslint-disable-next-line @typescript-eslint/prefer-promise-reject-errors -- Intentionally tests non-Error rejection handling.
+            return Promise.reject("string-failure");
+          }
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({
+                jsonrpc: "2.0",
+                id: body.id,
+                result: { ok: true },
+              }),
+              {
+                status: 200,
+                headers: { "content-type": "application/json" },
+              },
+            ),
+          );
+        },
+        stdin,
+        stdout,
+        stderr,
+        registerSignals: false,
+        shutdownTimeoutMs: 50,
+      });
+
+      const runPromise = proxy.run();
+      stdin.write(initializeLine(1));
+      await waitFor(() => frames.some((f) => f.id === 1));
+
+      // Empty JSON 200 response for notification
+      stdin.write(
+        `${JSON.stringify({ jsonrpc: "2.0", method: "notifications/empty-ok" })}\n`,
+      );
+
+      // AggregateError(ECONNREFUSED) -> never reached daemon -> reconnects & retries automatically
+      stdin.write(
+        `${JSON.stringify({ jsonrpc: "2.0", id: 2, method: "custom/non-idempotent", params: {} })}\n`,
+      );
+      await waitFor(() => frames.some((f) => f.id === 2));
+      expect(frames.find((f) => f.id === 2)).toMatchObject({
+        id: 2,
+        result: { ok: true },
+      });
+
+      // Non-idempotent non-tools/call request hitting 404 -> re-establishes session & returns -32002 DAEMON_RESTARTED_RETRYABLE
+      stdin.write(
+        `${JSON.stringify({ jsonrpc: "2.0", id: 4, method: "custom/non-idempotent-404", params: {} })}\n`,
+      );
+      await waitFor(() => frames.some((f) => f.id === 4));
+      const frame4 = frames.find((f) => f.id === 4) as
+        | {
+            error?: {
+              code?: number;
+              data?: { code?: string; reconnected?: boolean };
+            };
+          }
+        | undefined;
+      expect(frame4?.error?.code).toBe(-32002);
+      expect(frame4?.error?.data).toMatchObject({
+        code: DAEMON_RESTARTED_RETRYABLE_CODE,
+        reconnected: true,
+      });
+
+      // Non-object rejection -> JSON-RPC error response
+      stdin.write(
+        `${JSON.stringify({ jsonrpc: "2.0", id: 3, method: "custom/non-object-err", params: {} })}\n`,
+      );
+      await waitFor(() => frames.some((f) => f.id === 3));
+      expect(frames.some((f) => f.id === 3 && "error" in f)).toBe(true);
+
+      stdin.end();
+      await runPromise;
+    });
   },
 );

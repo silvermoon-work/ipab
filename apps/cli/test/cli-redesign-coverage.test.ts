@@ -9,7 +9,8 @@ import { encode as encodeDagCbor } from "@ipld/dag-cbor";
 import { CID } from "multiformats/cid";
 import { sha256 } from "multiformats/hashes/sha2";
 import { appSchema } from "../src/app-definition.js";
-import { parse } from "../src/cli.js";
+import { parse, runCli } from "../src/cli.js";
+import { DaemonClient } from "../src/daemon-client.js";
 import { DaemonService, createDaemonApiHandler } from "../src/daemon-api.js";
 import { daemonStatus, serveDaemon, stopDaemon } from "../src/daemon.js";
 import { DaemonHubManager, wrapHubError } from "../src/daemon-hub.js";
@@ -4349,5 +4350,311 @@ describe(
         }
       },
     );
+
+    it("formats PATH_CONFLICT (all detail shapes) and CONSOLE_NOT_CONFIGURED errors in CLI JSON and text modes", async () => {
+      const work = await fixture();
+      try {
+        const invokeWithError = async (
+          errorToThrow: HostError,
+          extraArgs: readonly string[],
+        ) => {
+          const spy = vi
+            .spyOn(DaemonClient.prototype, "request")
+            .mockRejectedValueOnce(errorToThrow);
+          const out: string[] = [];
+          const err: string[] = [];
+          try {
+            const code = await runCli(
+              ["--state-dir", work.stateDir, ...extraArgs],
+              {
+                out: (line) => out.push(line),
+                err: (line) => err.push(line),
+                confirm: () => Promise.resolve(false),
+                tty: false,
+              },
+              { ...process.env, HOME: work.root, USERPROFILE: work.root },
+            );
+            return { code, out: out.join("\n"), err: err.join("\n") };
+          } finally {
+            spy.mockRestore();
+          }
+        };
+
+        // 1. Top-level full conflict details + conflicts array
+        const fullRes = await invokeWithError(
+          new HostError("full conflict", 3, "PATH_CONFLICT", "swarm", {
+            path: "notes/a",
+            baseCid: "bafybase",
+            oursCid: "bafyours",
+            theirsCid: "bafytheirs",
+            expectedCid: "bafyexp",
+            actualCid: "bafyact",
+            seq: 9,
+            headCid: "bafyhead",
+            conflicts: [{ path: "notes/a" }, { path: "notes/b" }],
+          }),
+          ["session", "list", "--json"],
+        );
+        expect(fullRes.code).toBe(3);
+        expect(JSON.parse(fullRes.out)).toMatchObject({
+          code: "PATH_CONFLICT",
+          path: "notes/a",
+          baseCid: "bafybase",
+          oursCid: "bafyours",
+          theirsCid: "bafytheirs",
+          expectedCid: "bafyexp",
+          actualCid: "bafyact",
+          seq: 9,
+          headCid: "bafyhead",
+        });
+
+        // 2. Single conflict fallback to single.expectedCid / single.actualCid
+        const singleFallbackRes = await invokeWithError(
+          new HostError("single fallback", 3, "PATH_CONFLICT", "swarm", {
+            conflicts: [
+              {
+                path: "docs/one",
+                expectedCid: "bafyexp1",
+                actualCid: "bafyact1",
+              },
+            ],
+          }),
+          ["session", "list", "--json"],
+        );
+        expect(singleFallbackRes.code).toBe(3);
+        expect(JSON.parse(singleFallbackRes.out)).toMatchObject({
+          path: "docs/one",
+          baseCid: "bafyexp1",
+          theirsCid: "bafyact1",
+          expectedCid: "bafyexp1",
+          actualCid: "bafyact1",
+        });
+
+        // 3. Single conflict with explicit baseCid/oursCid/theirsCid
+        const singleTripleRes = await invokeWithError(
+          new HostError("single triple", 3, "PATH_CONFLICT", "swarm", {
+            conflicts: [
+              {
+                path: "docs/two",
+                baseCid: "bafyb2",
+                oursCid: "bafyo2",
+                theirsCid: "bafyt2",
+              },
+            ],
+          }),
+          ["session", "list", "--json"],
+        );
+        expect(singleTripleRes.code).toBe(3);
+        expect(JSON.parse(singleTripleRes.out)).toMatchObject({
+          path: "docs/two",
+          baseCid: "bafyb2",
+          oursCid: "bafyo2",
+          theirsCid: "bafyt2",
+        });
+
+        // 4. PATH_CONFLICT with undefined details
+        const emptyDetailsRes = await invokeWithError(
+          new HostError("bare conflict", 3, "PATH_CONFLICT", "swarm"),
+          ["session", "list", "--json"],
+        );
+        expect(emptyDetailsRes.code).toBe(3);
+        expect(JSON.parse(emptyDetailsRes.out)).toMatchObject({
+          code: "PATH_CONFLICT",
+          exitCode: 3,
+        });
+
+        // 5. CONSOLE_NOT_CONFIGURED in both --json and text modes
+        const consoleJson = await invokeWithError(
+          new HostError(
+            "console missing",
+            1,
+            "CONSOLE_NOT_CONFIGURED",
+            "execution",
+          ),
+          ["session", "list", "--json"],
+        );
+        expect(consoleJson.code).toBe(1);
+        expect(JSON.parse(consoleJson.out)).toMatchObject({
+          code: "CONSOLE_NOT_CONFIGURED",
+          error: "console missing",
+        });
+        expect(consoleJson.err).toContain("[CONSOLE_NOT_CONFIGURED]");
+
+        const consoleText = await invokeWithError(
+          new HostError(
+            "console missing text",
+            1,
+            "CONSOLE_NOT_CONFIGURED",
+            "execution",
+          ),
+          ["session", "list"],
+        );
+        expect(consoleText.code).toBe(1);
+        expect(consoleText.out).toBe("");
+        expect(consoleText.err).toContain("[CONSOLE_NOT_CONFIGURED]");
+      } finally {
+        await work.cleanup();
+      }
+    });
+
+    it("covers HubClient fetchVerifiedInfo validation edges and observeMutation non-Error / non-receipt branches", async () => {
+      const work = await fixture();
+      try {
+        const id = await accountIdentity(
+          { HOME: work.root, USERPROFILE: work.root },
+          true,
+        );
+        const observations: Array<Record<string, unknown>> = [];
+
+        const makeClient = (
+          fetchImpl: typeof fetch,
+          extra?: {
+            swarmId?: string;
+            knownSeq?: number;
+            knownHeadCid?: string;
+          },
+        ) =>
+          new HubClient({
+            url: "http://127.0.0.1:19999",
+            owner: id.publicKey,
+            identity: id,
+            cacheDir: work.stateDir,
+            fetchImpl,
+            onObservation: (obs) =>
+              observations.push(obs as unknown as Record<string, unknown>),
+            ...extra,
+          });
+
+        // 1. swarmId mismatch
+        const mismatchClient = makeClient(
+          () =>
+            Promise.resolve(
+              new Response(
+                JSON.stringify({
+                  owner: id.publicKey,
+                  swarmId: "wrong-swarm",
+                  seq: 1,
+                  headCid: "bafyhead1",
+                  signedAt: new Date().toISOString(),
+                }),
+                {
+                  status: 200,
+                  headers: { "content-type": "application/json" },
+                },
+              ),
+            ),
+          { swarmId: "expected-swarm" },
+        );
+        await expect(mismatchClient.fetchVerifiedInfo()).rejects.toMatchObject({
+          code: "UNAUTHORIZED",
+        });
+
+        // 2. invalid seq (< 1)
+        const badSeqClient = makeClient(() =>
+          Promise.resolve(
+            new Response(
+              JSON.stringify({
+                owner: id.publicKey,
+                swarmId: "sw-1",
+                seq: 0,
+                headCid: "bafyhead1",
+                signedAt: new Date().toISOString(),
+              }),
+              {
+                status: 200,
+                headers: { "content-type": "application/json" },
+              },
+            ),
+          ),
+        );
+        await expect(badSeqClient.fetchVerifiedInfo()).rejects.toMatchObject({
+          code: "INVALID_REQUEST",
+        });
+
+        // 3. non-string signedAt -> NaN -> UNAUTHORIZED
+        const badSignedAtClient = makeClient(() =>
+          Promise.resolve(
+            new Response(
+              JSON.stringify({
+                owner: id.publicKey,
+                swarmId: "sw-1",
+                seq: 1,
+                headCid: "bafyhead1",
+                signedAt: 12345,
+              }),
+              {
+                status: 200,
+                headers: { "content-type": "application/json" },
+              },
+            ),
+          ),
+        );
+        await expect(
+          badSignedAtClient.fetchVerifiedInfo(),
+        ).rejects.toMatchObject({
+          code: "UNAUTHORIZED",
+        });
+
+        // 4. knownSeq override clears implicit knownHeadCid and rejects rollback
+        const rollbackClient = makeClient(
+          () =>
+            Promise.resolve(
+              new Response(
+                JSON.stringify({
+                  owner: id.publicKey,
+                  swarmId: "sw-1",
+                  seq: 2,
+                  headCid: "bafyhead2",
+                  signedAt: new Date().toISOString(),
+                }),
+                {
+                  status: 200,
+                  headers: { "content-type": "application/json" },
+                },
+              ),
+            ),
+          { knownSeq: 1, knownHeadCid: "bafyhead1" },
+        );
+        await expect(
+          rollbackClient.fetchVerifiedInfo({ knownSeq: 5 }),
+        ).rejects.toMatchObject({ code: "HEAD_ROLLBACK" });
+
+        // 5. observeMutation: non-Error rejection + primitive/non-receipt success
+        const nonErrClient = makeClient(() =>
+          // eslint-disable-next-line @typescript-eslint/prefer-promise-reject-errors -- Intentionally tests non-Error rejection handling.
+          Promise.reject("raw-network-string"),
+        );
+        await expect(
+          nonErrClient.mutateFs([
+            { op: "delete", path: "notes/a", expectedCid: null },
+          ]),
+        ).rejects.toMatchObject({ code: "HUB_UNAVAILABLE" });
+        expect(observations.at(-1)).toMatchObject({
+          status: "failed",
+          swarmId: null,
+        });
+
+        const primitiveOkClient = makeClient(
+          () =>
+            Promise.resolve(
+              new Response("null", {
+                status: 200,
+                headers: { "content-type": "application/json" },
+              }),
+            ),
+          { swarmId: "0123456789abcdef" },
+        );
+        await primitiveOkClient.mutateFs([
+          { op: "delete", path: "notes/b", expectedCid: null },
+        ]);
+        expect(observations.at(-1)).toMatchObject({
+          status: "succeeded",
+          seq: null,
+          headCid: null,
+        });
+      } finally {
+        await work.cleanup();
+      }
+    });
   },
 );

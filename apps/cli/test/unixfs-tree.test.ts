@@ -971,4 +971,71 @@ describe("shallow O(depth) UnixFS tree operations", { tags: ["unit"] }, () => {
       await rm(dir, { recursive: true, force: true });
     }
   });
+
+  it("rejects invalid UnixFS paths, classifies dag-pb raw UnixFS nodes as files, and sorts multi-entry trees deterministically", async () => {
+    const dir = resolve(".cache", `unixfs-sort-raw-${randomUUID()}`);
+    const store = new IpfsStore({ dataDir: dir });
+    try {
+      const empty = await encodeUnixfsDirectory([]);
+      await store.put(empty.cid, empty.bytes);
+      const leaf = await rawBlock(store, "leaf");
+
+      for (const badPath of ["", ".", "a/../b", "a//b", "/leading"]) {
+        await expect(
+          setUnixfsPath(store, empty.cid, badPath, leaf),
+        ).rejects.toThrow(/Invalid UnixFS path/);
+      }
+
+      // dag-pb block containing UnixFS("raw") payload -> classified as "file"
+      const rawUnixfs = new UnixFS({
+        type: "raw",
+        data: new Uint8Array([1, 2, 3]),
+      });
+      const rawPbBytes = dagPb.encode({
+        Data: rawUnixfs.marshal(),
+        Links: [],
+      });
+      const rawPbCid = CID.createV1(
+        dagPb.code,
+        await sha256.digest(rawPbBytes),
+      );
+      await store.put(rawPbCid, rawPbBytes);
+
+      const bundleZ = await miniBundle(store, "z-bundle");
+      const bundleA = await miniBundle(store, "a-bundle");
+      const bundleM = await miniBundle(store, "m-bundle");
+
+      // Build multi-entry directory to exercise comparator outcomes in walkUnixfsNames & walkUnixfsTree
+      const rootDir = await encodeUnixfsDirectory([
+        { Name: "zeta", Hash: bundleZ, Tsize: 10 },
+        { Name: "alpha", Hash: bundleA, Tsize: 10 },
+        { Name: "middle", Hash: bundleM, Tsize: 10 },
+        { Name: "raw-pb-file", Hash: rawPbCid, Tsize: rawPbBytes.byteLength },
+        { Name: "beta", Hash: leaf, Tsize: 4 },
+      ]);
+      const rootCid = rootDir.cid;
+      await store.put(rootCid, rootDir.bytes);
+
+      const names = await walkUnixfsNames(store, rootCid);
+      expect(names.entries.map((e) => e.name)).toEqual([
+        "alpha",
+        "beta",
+        "middle",
+        "raw-pb-file",
+        "zeta",
+      ]);
+
+      const tree = await walkUnixfsTree(store, rootCid);
+      const rawPbEntry = tree.entries.find((e) => e.path === "raw-pb-file");
+      expect(rawPbEntry?.kind).toBe("file");
+      expect(tree.entries.map((e) => e.path)).toEqual(
+        [...tree.entries.map((e) => e.path)].sort((a, b) =>
+          a < b ? -1 : a > b ? 1 : 0,
+        ),
+      );
+    } finally {
+      await store.close();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
 });

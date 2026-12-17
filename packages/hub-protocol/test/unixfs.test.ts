@@ -12,10 +12,17 @@ import { parseSwarmRootState, swarmRootType } from "@ipab/bundle/swarm-state";
 import { IpfsStore } from "@ipab/ipfs-store";
 import { HubError } from "../src/index.js";
 import {
+  ALLOWED_SWARM_IPLD_CODECS,
+  DEFAULT_PROTECTED_ROOT_FILES,
+  MUTABLE_UNIXFS_DIRECTORY_TYPES,
+  SUPPORTED_UNIXFS_DIRECTORY_TYPES,
+  SWARM_ROOT_METADATA_FILES,
   applyUnixfsMutations,
   createJsonBundle,
   decodeUnixfsDirectory,
   encodeUnixfsDirectory,
+  extractBundleReferencedCids,
+  findNonDirectoryAncestor,
   listUnixfsDirectory,
   listUnixfsDirectoryLinks,
   normalizeSwarmFsPath,
@@ -329,6 +336,278 @@ describe("@ipab/hub-protocol/unixfs (TC-02)", { tags: ["unit"] }, () => {
       await expect(
         applyUnixfsMutations(store, root.cid, [{ op: "delete", path: "../x" }]),
       ).rejects.toThrow(HubError);
+    } finally {
+      await store.close();
+    }
+  });
+
+  it("exports unified protected root file and UnixFS/IPLD protocol boundary constants (ARCH-028)", () => {
+    expect([...SWARM_ROOT_METADATA_FILES].sort()).toEqual([
+      ".bundle-type.yaml",
+      ".bundle.yaml",
+      "entry.json",
+    ]);
+    expect([...DEFAULT_PROTECTED_ROOT_FILES].sort()).toEqual([
+      ".bundle-type.yaml",
+      ".bundle.yaml",
+      "data.json",
+      "entry.json",
+      "index.json",
+    ]);
+    expect([...ALLOWED_SWARM_IPLD_CODECS].sort((a, b) => a - b)).toEqual([
+      0x55, 0x70, 0x71,
+    ]);
+    expect([...SUPPORTED_UNIXFS_DIRECTORY_TYPES].sort()).toEqual([
+      "directory",
+      "hamt-sharded-directory",
+    ]);
+    expect([...MUTABLE_UNIXFS_DIRECTORY_TYPES]).toEqual(["directory"]);
+  });
+
+  it("reads HAMT-sharded directories (including nested sub-shards) and rejects flat decode/mutation with UNSUPPORTED_HAMT_DIRECTORY (ARCH-028)", async () => {
+    const store = await createTempStore();
+    try {
+      const aCid = await putRaw(store, "file-a");
+      const bCid = await putRaw(store, "file-b");
+      const nestedCid = await putRaw(store, "nested-file");
+
+      const flatSubDir = await encodeUnixfsDirectory([
+        { Name: "leaf.txt", Hash: nestedCid, Tsize: 11 },
+      ]);
+      await store.put(flatSubDir.cid, flatSubDir.bytes);
+
+      const hamtData = new UnixFS({
+        type: "hamt-sharded-directory",
+        fanout: 256n,
+        hashType: 0x22n,
+        data: new Uint8Array(32),
+      }).marshal();
+
+      // Child HAMT shard holding "b.txt" and "sub" directory under bucket "0B".
+      const subShardBytes = dagPb.encode(
+        dagPb.prepare({
+          Data: hamtData,
+          Links: [
+            { Name: "1Fb.txt", Hash: bCid, Tsize: 6 },
+            { Name: "2Asub", Hash: flatSubDir.cid, Tsize: flatSubDir.tsize },
+          ],
+        }),
+      );
+      const subShardCid = CID.createV1(
+        dagPb.code,
+        await sha256.digest(subShardBytes),
+      );
+      await store.put(subShardCid, subShardBytes);
+
+      // Root HAMT shard holding "a.txt" directly and pointing bucket "0B" to subShardCid.
+      const hamtRootBytes = dagPb.encode(
+        dagPb.prepare({
+          Data: hamtData,
+          Links: [
+            { Name: "0Aa.txt", Hash: aCid, Tsize: 6 },
+            { Name: "0B", Hash: subShardCid, Tsize: subShardBytes.byteLength },
+          ],
+        }),
+      );
+      const hamtRootCid = CID.createV1(
+        dagPb.code,
+        await sha256.digest(hamtRootBytes),
+      );
+      await store.put(hamtRootCid, hamtRootBytes);
+
+      // Read helpers seamlessly support HAMT-sharded directories.
+      const entries = await listUnixfsDirectory(store, hamtRootCid);
+      expect([...entries.keys()].sort()).toEqual(["a.txt", "b.txt", "sub"]);
+      expect(entries.get("a.txt")?.toString()).toBe(aCid.toString());
+      expect(entries.get("b.txt")?.toString()).toBe(bCid.toString());
+      expect(entries.get("sub")?.toString()).toBe(flatSubDir.cid.toString());
+
+      expect(
+        (await resolveUnixfsPath(store, hamtRootCid, "a.txt"))?.toString(),
+      ).toBe(aCid.toString());
+      expect(
+        (await resolveUnixfsPath(store, hamtRootCid, "b.txt"))?.toString(),
+      ).toBe(bCid.toString());
+      expect(
+        (
+          await resolveUnixfsPath(store, hamtRootCid, "sub/leaf.txt")
+        )?.toString(),
+      ).toBe(nestedCid.toString());
+
+      // findNonDirectoryAncestor recognizes HAMT directories as valid directories.
+      expect(
+        await findNonDirectoryAncestor(store, hamtRootCid, "sub/leaf.txt"),
+      ).toBeUndefined();
+      expect(
+        await findNonDirectoryAncestor(store, hamtRootCid, "a.txt/child"),
+      ).toEqual({
+        ancestorPath: "a.txt",
+        cid: aCid,
+      });
+
+      // Single-block flat decode and mutations fail explicitly with UNSUPPORTED_HAMT_DIRECTORY.
+      expect(() => decodeUnixfsDirectory(hamtRootBytes)).toThrow(
+        expect.objectContaining({
+          code: "UNSUPPORTED_HAMT_DIRECTORY",
+          status: 400,
+        }),
+      );
+      await expect(
+        applyUnixfsMutations(store, hamtRootCid, [
+          { op: "set", path: "new.txt", targetCid: aCid },
+        ]),
+      ).rejects.toMatchObject({
+        code: "UNSUPPORTED_HAMT_DIRECTORY",
+        status: 400,
+      });
+      await expect(
+        applyUnixfsMutations(store, hamtRootCid, [
+          { op: "delete", path: "a.txt" },
+        ]),
+      ).rejects.toMatchObject({
+        code: "UNSUPPORTED_HAMT_DIRECTORY",
+        status: 400,
+      });
+
+      // Nested HAMT directory inside a flat root also reports UNSUPPORTED_HAMT_DIRECTORY on mutation.
+      const flatRoot = await encodeUnixfsDirectory([
+        { Name: "sharded", Hash: hamtRootCid, Tsize: hamtRootBytes.byteLength },
+      ]);
+      await store.put(flatRoot.cid, flatRoot.bytes);
+      await expect(
+        applyUnixfsMutations(store, flatRoot.cid, [
+          { op: "set", path: "sharded/new.txt", targetCid: aCid },
+        ]),
+      ).rejects.toMatchObject({
+        code: "UNSUPPORTED_HAMT_DIRECTORY",
+        status: 400,
+      });
+      await expect(
+        applyUnixfsMutations(store, flatRoot.cid, [
+          { op: "delete", path: "sharded/a.txt" },
+        ]),
+      ).rejects.toMatchObject({
+        code: "UNSUPPORTED_HAMT_DIRECTORY",
+        status: 400,
+      });
+
+      // Invalid HAMT fanout and non-HAMT sub-shard are rejected cleanly.
+      const badFanoutBytes = dagPb.encode(
+        dagPb.prepare({
+          Data: new UnixFS({
+            type: "hamt-sharded-directory",
+            fanout: 1n,
+            hashType: 0x22n,
+            data: new Uint8Array(1),
+          }).marshal(),
+          Links: [],
+        }),
+      );
+      expect(() => decodeUnixfsDirectory(badFanoutBytes)).toThrow(
+        expect.objectContaining({ code: "INVALID_REQUEST", status: 400 }),
+      );
+
+      const badSubShardBytes = dagPb.encode(
+        dagPb.prepare({
+          Data: hamtData,
+          Links: [{ Name: "0A", Hash: flatSubDir.cid, Tsize: 1 }],
+        }),
+      );
+      const badSubShardCid = CID.createV1(
+        dagPb.code,
+        await sha256.digest(badSubShardBytes),
+      );
+      await store.put(badSubShardCid, badSubShardBytes);
+      await expect(
+        listUnixfsDirectory(store, badSubShardCid),
+      ).rejects.toMatchObject({ code: "INVALID_REQUEST", status: 400 });
+
+      const rawSubShardBytes = dagPb.encode(
+        dagPb.prepare({
+          Data: hamtData,
+          Links: [{ Name: "0A", Hash: aCid, Tsize: 1 }],
+        }),
+      );
+      const rawSubShardCid = CID.createV1(
+        dagPb.code,
+        await sha256.digest(rawSubShardBytes),
+      );
+      await store.put(rawSubShardCid, rawSubShardBytes);
+      await expect(
+        listUnixfsDirectory(store, rawSubShardCid),
+      ).rejects.toMatchObject({ code: "INVALID_REQUEST", status: 400 });
+
+      // extractBundleReferencedCids supports HAMT-sharded artifact bundle roots.
+      const manifestBytes = new TextEncoder().encode(
+        `${JSON.stringify({
+          title: "HAMT Artifact",
+          entry: "entry.json",
+          type: ".bundle-type.yaml",
+        })}\n`,
+      );
+      const manifestCid = CID.createV1(
+        rawCodec.code,
+        await sha256.digest(manifestBytes),
+      );
+      await store.put(manifestCid, manifestBytes);
+      const { artifactType } =
+        await import("@ipab/bundle/swarm-state/contract");
+      const typeBytes = new TextEncoder().encode(
+        `${JSON.stringify(artifactType)}\n`,
+      );
+      const typeCid = CID.createV1(
+        rawCodec.code,
+        await sha256.digest(typeBytes),
+      );
+      await store.put(typeCid, typeBytes);
+      const entryBytes = new TextEncoder().encode(
+        `${JSON.stringify({
+          value: aCid.toString(),
+          previous: bCid.toString(),
+          timestamp: "2026-12-17T00:00:00.000Z",
+        })}\n`,
+      );
+      const entryCid = CID.createV1(
+        rawCodec.code,
+        await sha256.digest(entryBytes),
+      );
+      await store.put(entryCid, entryBytes);
+      const hamtBundleBytes = dagPb.encode(
+        dagPb.prepare({
+          Data: hamtData,
+          Links: [
+            {
+              Name: "0A.bundle.yaml",
+              Hash: manifestCid,
+              Tsize: manifestBytes.byteLength,
+            },
+            {
+              Name: "0B.bundle-type.yaml",
+              Hash: typeCid,
+              Tsize: typeBytes.byteLength,
+            },
+            {
+              Name: "0Centry.json",
+              Hash: entryCid,
+              Tsize: entryBytes.byteLength,
+            },
+          ],
+        }),
+      );
+      const hamtBundleCid = CID.createV1(
+        dagPb.code,
+        await sha256.digest(hamtBundleBytes),
+      );
+      await store.put(hamtBundleCid, hamtBundleBytes);
+      const refs = await extractBundleReferencedCids(
+        store,
+        hamtBundleCid,
+        dagPb.decode(hamtBundleBytes),
+      );
+      expect(refs.map((cid) => cid.toString())).toEqual([
+        aCid.toString(),
+        bCid.toString(),
+      ]);
     } finally {
       await store.close();
     }

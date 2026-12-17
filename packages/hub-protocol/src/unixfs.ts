@@ -17,6 +17,44 @@ const APP_SCHEMA_CID =
   "bafyreifualoac4ddlzl63jlfstz4xsq75cai5t6ywu3j3khhyukoccmybm";
 const MAX_BUNDLE_METADATA_BYTES = 256 * 1024;
 const MAX_BUNDLE_ENTRY_JSON_BYTES = 1024 * 1024;
+const MAX_HAMT_SHARDS = 1024;
+const MAX_HAMT_DEPTH = 16;
+
+/** Allowed IPLD codecs in IPAB Swarm UnixFS / Bundle DAGs (raw, dag-pb, dag-cbor). */
+export const ALLOWED_SWARM_IPLD_CODECS: ReadonlySet<number> = new Set([
+  rawCodec.code, // 0x55
+  dagPb.code, // 0x70
+  0x71, // dag-cbor
+]);
+
+/** UnixFS directory node types readable by Swarm UnixFS read helpers. */
+export const SUPPORTED_UNIXFS_DIRECTORY_TYPES: ReadonlySet<string> = new Set([
+  "directory",
+  "hamt-sharded-directory",
+]);
+
+/** UnixFS directory node types supported by single-block flat mutations. */
+export const MUTABLE_UNIXFS_DIRECTORY_TYPES: ReadonlySet<string> = new Set([
+  "directory",
+]);
+
+/** Canonical Swarm root bundle metadata filenames (UnixFS Swarm Root Bundle). */
+export const SWARM_ROOT_METADATA_FILES: ReadonlySet<string> = new Set([
+  ".bundle.yaml",
+  ".bundle-type.yaml",
+  "entry.json",
+]);
+
+/**
+ * Default protected root-level filenames reserved on Swarm UnixFS roots,
+ * including legacy `index.json` and `data.json` names for backward-compatible
+ * write protection and directory listing filtering across Hub and CLI.
+ */
+export const DEFAULT_PROTECTED_ROOT_FILES: ReadonlySet<string> = new Set([
+  ...SWARM_ROOT_METADATA_FILES,
+  "index.json",
+  "data.json",
+]);
 
 interface BundleHelpers {
   encodeSchema: typeof encodeSchema;
@@ -165,9 +203,27 @@ export interface DecodedUnixfsDirectory {
   links: Map<string, dagPb.PBLink>;
 }
 
-export function decodeUnixfsDirectory(
-  bytes: Uint8Array,
-): DecodedUnixfsDirectory {
+type DecodedDirectoryBlock =
+  | { kind: "directory"; links: Map<string, dagPb.PBLink> }
+  | {
+      kind: "hamt-sharded-directory";
+      prefixLength: number;
+      links: readonly dagPb.PBLink[];
+    };
+
+function hamtBucketPrefixLength(fanout: bigint | number | undefined): number {
+  const value = fanout === undefined ? 256 : Number(fanout);
+  if (!Number.isSafeInteger(value) || value < 2 || value > 65536) {
+    throw new HubError(
+      400,
+      "INVALID_REQUEST",
+      "Invalid HAMT fanout in UnixFS directory block.",
+    );
+  }
+  return (value - 1).toString(16).length;
+}
+
+function decodeUnixfsDirectoryBlock(bytes: Uint8Array): DecodedDirectoryBlock {
   let node: dagPb.PBNode;
   try {
     node = dagPb.decode(bytes);
@@ -195,6 +251,13 @@ export function decodeUnixfsDirectory(
       "Invalid UnixFS metadata in directory block.",
     );
   }
+  if (unixfs.type === "hamt-sharded-directory") {
+    return {
+      kind: "hamt-sharded-directory",
+      prefixLength: hamtBucketPrefixLength(unixfs.fanout),
+      links: node.Links,
+    };
+  }
   if (unixfs.type !== "directory") {
     throw new HubError(
       400,
@@ -211,7 +274,108 @@ export function decodeUnixfsDirectory(
       ...(link.Tsize !== undefined ? { Tsize: link.Tsize } : {}),
     });
   }
-  return { links };
+  return { kind: "directory", links };
+}
+
+function isUnsupportedHamtError(error: unknown): boolean {
+  return (
+    error instanceof HubError && error.code === "UNSUPPORTED_HAMT_DIRECTORY"
+  );
+}
+
+export function decodeUnixfsDirectory(
+  bytes: Uint8Array,
+): DecodedUnixfsDirectory {
+  const decoded = decodeUnixfsDirectoryBlock(bytes);
+  if (decoded.kind === "hamt-sharded-directory") {
+    throw new HubError(
+      400,
+      "UNSUPPORTED_HAMT_DIRECTORY",
+      "HAMT-sharded UnixFS directory blocks are read-only and cannot be decoded or mutated as flat single-block directories.",
+    );
+  }
+  return { links: decoded.links };
+}
+
+async function collectHamtDirectoryLinks(
+  store: IpfsStore,
+  rootCid: CID,
+  rootShard: Extract<DecodedDirectoryBlock, { kind: "hamt-sharded-directory" }>,
+): Promise<Map<string, dagPb.PBLink>> {
+  const links = new Map<string, dagPb.PBLink>();
+  const visited = new Set<string>([rootCid.toV1().toString()]);
+
+  const walk = async (
+    shard: Extract<DecodedDirectoryBlock, { kind: "hamt-sharded-directory" }>,
+    depth: number,
+  ): Promise<void> => {
+    for (const link of shard.links) {
+      if (link.Name === undefined) continue;
+      if (link.Name.length === shard.prefixLength) {
+        if (depth + 1 > MAX_HAMT_DEPTH) {
+          throw new HubError(
+            400,
+            "INVALID_REQUEST",
+            "HAMT-sharded UnixFS directory exceeds maximum shard depth.",
+          );
+        }
+        const subCid = link.Hash.toV1();
+        const key = subCid.toString();
+        if (visited.has(key)) {
+          throw new HubError(
+            400,
+            "INVALID_REQUEST",
+            "HAMT-sharded UnixFS directory contains a shard cycle.",
+          );
+        }
+        if (visited.size >= MAX_HAMT_SHARDS) {
+          throw new HubError(
+            400,
+            "INVALID_REQUEST",
+            "HAMT-sharded UnixFS directory exceeds maximum shard count.",
+          );
+        }
+        if (subCid.code !== dagPb.code) {
+          throw new HubError(
+            400,
+            "INVALID_REQUEST",
+            "Invalid HAMT sub-shard CID codec.",
+          );
+        }
+        visited.add(key);
+        const subBytes = await store.block.get(key);
+        const subDecoded = decodeUnixfsDirectoryBlock(subBytes);
+        if (subDecoded.kind !== "hamt-sharded-directory") {
+          throw new HubError(
+            400,
+            "INVALID_REQUEST",
+            "Expected a HAMT sub-shard block inside HAMT-sharded directory.",
+          );
+        }
+        await walk(subDecoded, depth + 1);
+      } else if (link.Name.length > shard.prefixLength) {
+        const entryName = link.Name.slice(shard.prefixLength);
+        links.set(entryName, {
+          Name: entryName,
+          Hash: link.Hash.toV1(),
+          ...(link.Tsize !== undefined ? { Tsize: link.Tsize } : {}),
+        });
+      }
+    }
+  };
+
+  await walk(rootShard, 0);
+  return links;
+}
+
+async function readUnixfsDirectoryLinks(
+  store: IpfsStore,
+  dirCid: CID,
+): Promise<Map<string, dagPb.PBLink>> {
+  const bytes = await store.block.get(dirCid.toV1().toString());
+  const decoded = decodeUnixfsDirectoryBlock(bytes);
+  if (decoded.kind === "directory") return decoded.links;
+  return collectHamtDirectoryLinks(store, dirCid, decoded);
 }
 
 export async function encodeUnixfsDirectory(
@@ -272,13 +436,17 @@ export async function resolveUnixfsPath(
   for (const segment of segments) {
     if (current.code !== dagPb.code) return undefined;
     const bytes = await store.block.get(current.toString());
-    let dir: DecodedUnixfsDirectory;
+    let decoded: DecodedDirectoryBlock;
     try {
-      dir = decodeUnixfsDirectory(bytes);
+      decoded = decodeUnixfsDirectoryBlock(bytes);
     } catch {
       return undefined;
     }
-    const link = dir.links.get(segment);
+    const links =
+      decoded.kind === "directory"
+        ? decoded.links
+        : await collectHamtDirectoryLinks(store, current, decoded);
+    const link = links.get(segment);
     if (!link) return undefined;
     current = link.Hash.toV1();
   }
@@ -303,13 +471,17 @@ export async function findNonDirectoryAncestor(
       return { ancestorPath: segments.slice(0, i).join("/"), cid: current };
     }
     const bytes = await store.block.get(current.toString());
-    let dir: DecodedUnixfsDirectory;
+    let decoded: DecodedDirectoryBlock;
     try {
-      dir = decodeUnixfsDirectory(bytes);
+      decoded = decodeUnixfsDirectoryBlock(bytes);
     } catch {
       return { ancestorPath: segments.slice(0, i).join("/"), cid: current };
     }
-    const link = dir.links.get(segments[i]!);
+    const links =
+      decoded.kind === "directory"
+        ? decoded.links
+        : await collectHamtDirectoryLinks(store, current, decoded);
+    const link = links.get(segments[i]!);
     if (!link) return undefined;
     const childCid = link.Hash.toV1();
     if (childCid.code !== dagPb.code) {
@@ -320,7 +492,7 @@ export async function findNonDirectoryAncestor(
     }
     const childBytes = await store.block.get(childCid.toString());
     try {
-      decodeUnixfsDirectory(childBytes);
+      decodeUnixfsDirectoryBlock(childBytes);
     } catch {
       return {
         ancestorPath: segments.slice(0, i + 1).join("/"),
@@ -346,7 +518,8 @@ export async function listUnixfsDirectory(
 }
 
 /**
- * Reads direct entries of a single UnixFS directory block (including Tsize) without fetching children.
+ * Reads direct entries of a UnixFS directory (flat or HAMT-sharded, including Tsize)
+ * without fetching child content blocks.
  */
 export async function listUnixfsDirectoryLinks(
   store: IpfsStore,
@@ -359,10 +532,9 @@ export async function listUnixfsDirectoryLinks(
       "Expected a UnixFS directory CID.",
     );
   }
-  const bytes = await store.block.get(dirCid.toV1().toString());
-  const dir = decodeUnixfsDirectory(bytes);
+  const links = await readUnixfsDirectoryLinks(store, dirCid);
   const result = new Map<string, { cid: CID; tsize: number | undefined }>();
-  for (const [name, link] of dir.links) {
+  for (const [name, link] of links) {
     result.set(name, {
       cid: link.Hash.toV1(),
       tsize: link.Tsize,
@@ -477,7 +649,8 @@ export async function applyUnixfsMutations(
   const rootBytes = await store.block.get(canonicalRoot.toString());
   try {
     rootDir = decodeUnixfsDirectory(rootBytes);
-  } catch {
+  } catch (error) {
+    if (isUnsupportedHamtError(error)) throw error;
     const first = parsed[0]!.mutation;
     throw new HubError(
       first.op === "delete" ? 404 : 400,
@@ -520,7 +693,8 @@ export async function applyUnixfsMutations(
             let decoded: DecodedUnixfsDirectory;
             try {
               decoded = decodeUnixfsDirectory(childBytes);
-            } catch {
+            } catch (error) {
+              if (isUnsupportedHamtError(error)) throw error;
               throw new HubError(
                 400,
                 "INVALID_REQUEST",
@@ -580,7 +754,8 @@ export async function applyUnixfsMutations(
           let decoded: DecodedUnixfsDirectory;
           try {
             decoded = decodeUnixfsDirectory(childBytes);
-          } catch {
+          } catch (error) {
+            if (isUnsupportedHamtError(error)) throw error;
             throw new HubError(
               404,
               "NOT_FOUND",
@@ -785,10 +960,14 @@ export async function extractBundleReferencedCids(
   } catch {
     return [];
   }
-  if (unixfs.type !== "directory") return [];
+  if (unixfs.type !== "directory" && unixfs.type !== "hamt-sharded-directory")
+    return [];
 
-  const manifestLink = node.Links.find((link) => link.Name === ".bundle.yaml");
-  if (!manifestLink) return [];
+  const manifestCid =
+    unixfs.type === "directory"
+      ? node.Links.find((link) => link.Name === ".bundle.yaml")?.Hash
+      : await resolveUnixfsPath(store, dirCid, ".bundle.yaml");
+  if (!manifestCid) return [];
 
   const {
     encodeSchema,
@@ -801,7 +980,7 @@ export async function extractBundleReferencedCids(
   try {
     const manifestBytes = await readUnixfsFileBounded(
       store,
-      manifestLink.Hash,
+      manifestCid,
       MAX_BUNDLE_METADATA_BYTES,
       signal,
     );

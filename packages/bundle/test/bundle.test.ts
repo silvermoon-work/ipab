@@ -666,6 +666,52 @@ describe(
         >[1]),
       ).rejects.toMatchObject({ code: "OPTIONS_INVALID" });
     });
+    it("rejects case-insensitive sibling path collisions in root and nested directories (ARCH-028)", async () => {
+      const rootCollision = await fixture(
+        { type: "object" },
+        {},
+        {
+          "Readme.md": text("upper"),
+          "readme.md": text("lower"),
+        },
+      );
+      await expect(
+        openBundle(rootCollision.root, rootCollision),
+      ).rejects.toMatchObject({
+        code: "PATH_INVALID",
+        message: "Case-insensitive sibling path collision.",
+      });
+
+      const nestedDirCollision = await fixture(
+        { type: "object" },
+        {},
+        {
+          "Docs/guide.md": text("a"),
+          "docs/notes.md": text("b"),
+        },
+      );
+      await expect(
+        openBundle(nestedDirCollision.root, nestedDirCollision),
+      ).rejects.toMatchObject({
+        code: "PATH_INVALID",
+        message: "Case-insensitive sibling path collision.",
+      });
+
+      const fileDirCollision = await fixture(
+        { type: "object" },
+        {},
+        {
+          Notes: text("file"),
+          "notes/item.md": text("nested"),
+        },
+      );
+      await expect(
+        openBundle(fileDirCollision.root, fileDirCollision),
+      ).rejects.toMatchObject({
+        code: "PATH_INVALID",
+        message: "Case-insensitive sibling path collision.",
+      });
+    });
     it("canonicalizes object ordering without changing arrays, and enforces the exact encoded block boundary", async () => {
       const a = await encodeSchema(
         definition(

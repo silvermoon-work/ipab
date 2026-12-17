@@ -732,6 +732,37 @@ describe("deterministic bounded UnixFS CAR construction", () => {
           limits: { bytes: 0 },
         }),
       ).rejects.toMatchObject({ code: "OPTIONS_INVALID" });
+      expect(() =>
+        memoryTree(
+          new Map([
+            ...controls,
+            ["Readme.md", text("upper")],
+            ["readme.md", text("lower")],
+          ]),
+        ),
+      ).toThrow(expect.objectContaining({ code: "PATH_INVALID" }));
+      expect(() =>
+        memoryTree(
+          new Map([
+            ...controls,
+            ["Docs/a.txt", text("a")],
+            ["docs/b.txt", text("b")],
+          ]),
+        ),
+      ).toThrow(expect.objectContaining({ code: "PATH_INVALID" }));
+      await expect(
+        listTree(
+          {
+            list: () =>
+              Promise.resolve([
+                { name: "Readme.md", kind: "file" },
+                { name: "readme.md", kind: "file" },
+              ]),
+            read: () => Promise.resolve(memoryFile(text("x"))),
+          },
+          "",
+        ),
+      ).rejects.toMatchObject({ code: "PATH_INVALID" });
     },
   );
   it(

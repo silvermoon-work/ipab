@@ -1222,13 +1222,51 @@ describe("daemon HTTP loopback API and client", { tags: ["unit"] }, () => {
       vi.restoreAllMocks();
       await client.swarms.fsRm({
         swarm: LOCAL_SWARM_URL,
-        path: "versions/item",
-        expect: last.cid,
-      });
-      await client.swarms.fsRm({
-        swarm: LOCAL_SWARM_URL,
         path: "sources/old",
         expect: sourcePin.cid,
+      });
+      await store!.gc();
+      const metadataWhilePublished = new DatabaseSync(
+        join(storeDir, "retention/retention.sqlite"),
+        { readOnly: true },
+      );
+      try {
+        // ARCH-021: no permanent publication:* owners are leaked; local-swarm-head retains the live version chain.
+        expect(
+          metadataWhilePublished
+            .prepare("SELECT id FROM owners WHERE id LIKE 'publication:%'")
+            .all(),
+        ).toEqual([]);
+        expect(
+          metadataWhilePublished.prepare("SELECT * FROM stages").all(),
+        ).toEqual([]);
+        expect(
+          metadataWhilePublished.prepare("SELECT * FROM intents").all(),
+        ).toEqual([]);
+      } finally {
+        metadataWhilePublished.close();
+      }
+      for (const cid of [
+        oldCid,
+        sourcePin.cid,
+        first.cid,
+        first.contentCid,
+        last.cid,
+        last.contentCid,
+      ]) {
+        const bundle = await openBundle(CID.parse(cid), {
+          resolveCid: (key) => store!.block.get(key.toString()),
+        });
+        const file = await bundle.readFile(bundle.manifest.entry);
+        const chunks: Uint8Array[] = [];
+        for await (const chunk of file) chunks.push(chunk);
+        expect(Buffer.concat(chunks).byteLength).toBeGreaterThan(0);
+      }
+      // Once the published path is removed, GC reclaims the unreferenced version chain cleanly.
+      await client.swarms.fsRm({
+        swarm: LOCAL_SWARM_URL,
+        path: "versions/item",
+        expect: last.cid,
       });
       await store!.gc();
       const metadata = new DatabaseSync(
@@ -1236,14 +1274,11 @@ describe("daemon HTTP loopback API and client", { tags: ["unit"] }, () => {
         { readOnly: true },
       );
       try {
-        const historyRoots = metadata
-          .prepare("SELECT roots FROM owners WHERE id LIKE 'publication:%'")
-          .all()
-          .map((row) => String(row.roots))
-          .join("");
-        expect(historyRoots).toContain(oldCid);
-        expect(historyRoots).toContain(sourcePin.cid);
-        expect(historyRoots).not.toContain(last.contentCid);
+        expect(
+          metadata
+            .prepare("SELECT id FROM owners WHERE id LIKE 'publication:%'")
+            .all(),
+        ).toEqual([]);
         expect(metadata.prepare("SELECT * FROM stages").all()).toEqual([]);
         expect(metadata.prepare("SELECT * FROM intents").all()).toEqual([]);
       } finally {
@@ -1255,21 +1290,15 @@ describe("daemon HTTP loopback API and client", { tags: ["unit"] }, () => {
       service = undefined;
       await store!.close();
       store = new IpfsStore({ backend: "local", dataDir: storeDir });
-      await expect(store.block.get(last.contentCid)).rejects.toThrow();
       for (const cid of [
         oldCid,
         sourcePin.cid,
         first.cid,
         first.contentCid,
         last.cid,
+        last.contentCid,
       ]) {
-        const bundle = await openBundle(CID.parse(cid), {
-          resolveCid: (key) => store!.block.get(key.toString()),
-        });
-        const file = await bundle.readFile(bundle.manifest.entry);
-        const chunks: Uint8Array[] = [];
-        for await (const chunk of file) chunks.push(chunk);
-        expect(Buffer.concat(chunks).byteLength).toBeGreaterThan(0);
+        await expect(store.block.get(cid)).rejects.toThrow();
       }
       expect(await readFile(oldSource, "utf8")).toBe("Old App source");
     },

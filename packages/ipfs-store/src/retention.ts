@@ -227,6 +227,10 @@ export class Retention {
     const values = this.roots(
       replace ? roots : [...this.readOwner(owner, table), ...roots],
     );
+    if (replace && values.length === 0) {
+      this.queryRun(`DELETE FROM ${table} WHERE id=?`, owner);
+      return;
+    }
     this.queryRun(
       `INSERT INTO ${table} VALUES (?,?)
         ON CONFLICT(id) DO UPDATE SET roots=excluded.roots

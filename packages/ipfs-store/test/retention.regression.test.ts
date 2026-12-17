@@ -400,3 +400,40 @@ describe(
     });
   },
 );
+
+describe(
+  "ARCH-021: Retention.publish deletes empty owner rows on replace=true",
+  { tags: ["unit"] },
+  () => {
+    it("deletes owners and direct_owners rows when reconciled or recovered to empty roots", async () => {
+      const dir = await makeTempDir("ipab-ipfs-arch021-empty-");
+      const retention = new Retention(dir, {
+        prepare: () => Promise.resolve(),
+      });
+      try {
+        const root = (
+          await rawBlock(new TextEncoder().encode("ephemeral-root"))
+        ).toString();
+        await retention.retain("ephemeral-owner", [root]);
+        await retention.confirm("ephemeral-owner", [root]);
+        await retention.retainDirect("ephemeral-direct", [root]);
+        await retention.confirmDirect("ephemeral-direct", [root]);
+
+        await retention.reconcile("ephemeral-owner", []);
+        await retention.reconcileDirect("ephemeral-direct", []);
+
+        const db = new DatabaseSync(join(dir, "retention.sqlite"), {
+          readOnly: true,
+        });
+        try {
+          expect(db.prepare("SELECT * FROM owners").all()).toEqual([]);
+          expect(db.prepare("SELECT * FROM direct_owners").all()).toEqual([]);
+        } finally {
+          db.close();
+        }
+      } finally {
+        await retention.close();
+      }
+    });
+  },
+);

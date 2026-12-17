@@ -19,7 +19,7 @@ import {
   streamChunks,
 } from "@ipab/bundle-builder";
 import { CarBlockIterator } from "@ipld/car/iterator";
-import type { IpfsStore } from "@ipab/ipfs-store";
+import { IpfsStore } from "@ipab/ipfs-store";
 import type * as StateStorageModule from "../src/state-storage.js";
 import type * as IdentityModule from "../src/identity.js";
 import type * as BundledSkillsModule from "../src/bundled-skills.js";
@@ -1284,6 +1284,100 @@ describe(
         expect(
           (await work.store.block.get(writerBResult)).byteLength,
         ).toBeGreaterThan(0);
+      } finally {
+        state.close();
+      }
+    }, 30000);
+
+    it("ARCH-021: Local Swarm publish, unpublish, and CAS conflict retries never leak publication:* owners and allow GC reclamation", async () => {
+      const stateDir = join(work.root, "arch021-state");
+      const state = new State(stateDir, [], env);
+      try {
+        const ctx: SwarmContext = {
+          store: work.store,
+          env,
+          stateDir,
+          state,
+          fetch: () => Promise.reject(new Error("offline")),
+        };
+
+        const noteA = await content(work.store, "arch021-a", {
+          title: "Note A",
+          description: "publish and unpublish",
+        });
+        const noteB = await content(work.store, "arch021-b", {
+          title: "Note B",
+          description: "cas retry payload",
+        });
+
+        // Initial publish
+        const artifactA = await publish(ctx, noteA.root, {
+          swarm: LOCAL_SWARM_URL,
+          name: "docs/ephemeral",
+        });
+
+        // Force one CAS conflict on the next publish so commitSwarmPaths retries
+        const origCas = state.compareAndSwapLocalSwarmHead.bind(state);
+        let forcedConflict = false;
+        const casSpy = vi
+          .spyOn(state, "compareAndSwapLocalSwarmHead")
+          .mockImplementation((expected, next) => {
+            if (!forcedConflict) {
+              forcedConflict = true;
+              return false;
+            }
+            return origCas(expected, next);
+          });
+
+        const artifactB = await publish(ctx, noteB.root, {
+          swarm: LOCAL_SWARM_URL,
+          name: "docs/ephemeral",
+          expect: artifactA,
+        });
+        casSpy.mockRestore();
+        expect(forcedConflict).toBe(true);
+
+        // Release the test-helper "fixtures" owner so only local-swarm-head retains them.
+        await work.store.reconcile("fixtures", []);
+
+        // Unpublish the path completely
+        await unpublish(ctx, {
+          swarm: LOCAL_SWARM_URL,
+          name: "docs/ephemeral",
+          expect: artifactB,
+        });
+
+        const retentionDb = new DatabaseSync(
+          join(work.store.configuration.dataDir, "retention", "retention.sqlite"),
+          { readOnly: true },
+        );
+        try {
+          const leakedOwners = retentionDb
+            .prepare("SELECT id, roots FROM owners WHERE id LIKE 'publication:%'")
+            .all();
+          expect(leakedOwners).toEqual([]);
+          const emptyOwners = retentionDb
+            .prepare("SELECT id FROM owners WHERE roots = '[]'")
+            .all();
+          expect(emptyOwners).toEqual([]);
+        } finally {
+          retentionDb.close();
+        }
+
+        // GC must actually reclaim the unpublished artifacts and content blocks from disk
+        const gcResult = await work.store.gc();
+        expect(gcResult.removedBlocks).toBeGreaterThan(0);
+        const freshStore = new IpfsStore({
+          dataDir: work.store.configuration.dataDir,
+        });
+        try {
+          await expect(freshStore.block.get(artifactA)).rejects.toThrow();
+          await expect(freshStore.block.get(artifactB)).rejects.toThrow();
+          await expect(freshStore.block.get(noteA.root)).rejects.toThrow();
+          await expect(freshStore.block.get(noteB.root)).rejects.toThrow();
+        } finally {
+          await freshStore.close();
+        }
       } finally {
         state.close();
       }

@@ -500,6 +500,15 @@ export async function collectLocalSwarmRetentionRoots(
         } catch {
           // Optional missing artifact payload
         }
+        if (artifact.previous) {
+          try {
+            await store.block.get(artifact.previous);
+            roots.add(artifact.previous);
+            await inspectEntry(artifact.previous);
+          } catch {
+            // Optional missing previous artifact
+          }
+        }
       } catch {
         // Ignore unreadable artifact payload
       }

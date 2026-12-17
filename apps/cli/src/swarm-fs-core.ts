@@ -1342,26 +1342,6 @@ export function createSwarmFs(transport: SwarmFsTransport): SwarmFs {
       const removedCids = applied.removedCids;
       const nextRoot = applied.newRootCid.toString();
 
-      if (
-        isLocal &&
-        planned.retainedRecursive !== undefined &&
-        context.store.supportsRetention
-      ) {
-        const retained = [...new Set(planned.retainedRecursive)];
-        const owner = `publication:${nextRoot}`;
-        if (retained.length) {
-          await context.store.retain(
-            owner,
-            retained,
-            options.signal ? { signal: options.signal } : {},
-          );
-        }
-        await context.store.confirmRetained(
-          owner,
-          retained,
-          options.signal ? { signal: options.signal } : {},
-        );
-      }
       if (!isLocal) {
         throw new HostError(
           `Legacy Scope/Pivot Swarm writes are retired (${configUrl}). Use a self-hosted Hub (ipab hub / ipab swarm join / ipab swarm connect) or the built-in local Swarm.`,

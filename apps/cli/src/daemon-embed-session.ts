@@ -994,10 +994,6 @@ export class EmbedSessionManager {
   >();
   private readonly saves = new Map<string, Promise<void>>();
   private readonly parentSaves = new Map<string, Set<Promise<void>>>();
-  private readonly cachedModelContext = new Map<
-    string,
-    Record<string, unknown>
-  >();
 
   constructor(
     host: EmbedRegistryHost,
@@ -2576,7 +2572,6 @@ export class EmbedSessionManager {
       }
 
       if (method === "ui/update-model-context") {
-        this.cachedModelContext.set(child.sessionId, rpcParams);
         return {
           embedId: att.embedId,
           payload: {

@@ -663,8 +663,20 @@ export interface ResolvedAppAssetsBundle {
   readonly htmlEntries: readonly string[];
 }
 
+export const DEFAULT_MAX_INLINE_ASSET_VIEW_BYTES = 4 * 1024 * 1024;
+export const DEFAULT_MAX_INLINE_ASSET_TOTAL_BYTES = 16 * 1024 * 1024;
+
 export type ReadAssetBundleFileResult =
   | { readonly kind: "file"; readonly bytes: Uint8Array }
+  | {
+      readonly kind: "stream";
+      readonly size: number;
+      readonly openStream: (options?: {
+        readonly offset?: number;
+        readonly length?: number;
+        readonly signal?: AbortSignal;
+      }) => AsyncIterable<Uint8Array>;
+    }
   | { readonly kind: "not-found" }
   | { readonly kind: "directory" }
   | { readonly kind: "too-large"; readonly maxBytes: number };
@@ -806,6 +818,8 @@ export interface SessionRegistryOptions {
   }) => OpenPendingDraftDescriptor | null;
   readonly maxPersistedTerminalSessions?: number;
   readonly maxPersistedSessionsBytes?: number;
+  readonly maxInlineAssetViewBytes?: number;
+  readonly maxInlineAssetTotalBytes?: number;
   readonly embedLimits?: Partial<EmbedLimitsConfig>;
   readonly getMaxEmbedsPerParent?: () => number;
   readonly getBuiltinConsoleCid?: () => string | null;
@@ -2324,6 +2338,11 @@ export class SessionRegistry implements EmbedRegistryHost {
   readonly staticContentRegistry: SessionStaticContentRegistry;
   private readonly onSessionScopeReleased:
     ((sessionId: string, runId: string | null) => void) | undefined;
+  private readonly sessionDisposedListeners = new Set<
+    (sessionId: string) => void
+  >();
+  private readonly maxInlineAssetViewBytes: number;
+  private readonly maxInlineAssetTotalBytes: number;
   private shuttingDown = false;
   private shutdownCompleted = false;
   private inFlightShutdown: Promise<DaemonShutdownResult> | undefined;
@@ -2374,6 +2393,18 @@ export class SessionRegistry implements EmbedRegistryHost {
       Number.isFinite(rawMaxBytes) && rawMaxBytes >= 1024
         ? Math.floor(rawMaxBytes)
         : 1_536 * 1024;
+    const rawMaxInlineView =
+      options.maxInlineAssetViewBytes ?? DEFAULT_MAX_INLINE_ASSET_VIEW_BYTES;
+    this.maxInlineAssetViewBytes =
+      Number.isFinite(rawMaxInlineView) && rawMaxInlineView >= 1
+        ? Math.floor(rawMaxInlineView)
+        : DEFAULT_MAX_INLINE_ASSET_VIEW_BYTES;
+    const rawMaxInlineTotal =
+      options.maxInlineAssetTotalBytes ?? DEFAULT_MAX_INLINE_ASSET_TOTAL_BYTES;
+    this.maxInlineAssetTotalBytes =
+      Number.isFinite(rawMaxInlineTotal) && rawMaxInlineTotal >= 1
+        ? Math.floor(rawMaxInlineTotal)
+        : DEFAULT_MAX_INLINE_ASSET_TOTAL_BYTES;
     this.maxSessions = parseMaxSessions(
       options.maxSessions,
       options.env ?? process.env,
@@ -2840,12 +2871,27 @@ export class SessionRegistry implements EmbedRegistryHost {
     }
   }
 
+  onSessionDisposed(listener: (sessionId: string) => void): () => void {
+    this.sessionDisposedListeners.add(listener);
+    return () => {
+      this.sessionDisposedListeners.delete(listener);
+    };
+  }
+
   private releaseSessionScope(session: InternalSession): void {
     this.staticContentRegistry.revokeSession(session.sessionId);
     if (session.runId && session.runId !== session.sessionId) {
       this.staticContentRegistry.revokeSession(session.runId);
     }
+    session.inlineAssetViews.clear();
     this.onSessionScopeReleased?.(session.sessionId, session.runId);
+    for (const listener of [...this.sessionDisposedListeners]) {
+      try {
+        listener(session.sessionId);
+      } catch {
+        // Ignore individual listener cleanup errors.
+      }
+    }
   }
 
   private clearIdleTimer(session: InternalSession): void {
@@ -3624,9 +3670,39 @@ export class SessionRegistry implements EmbedRegistryHost {
   ): Promise<string> {
     const session = this.requireSession(sessionId);
     const bytes = new TextEncoder().encode(html);
+    if (bytes.byteLength > this.maxInlineAssetViewBytes) {
+      throw new SessionRegistryError(
+        "INLINE_ASSET_TOO_LARGE",
+        `Inline UI HTML view "${viewUri}" (${String(bytes.byteLength)} bytes) exceeds per-view limit of ${String(this.maxInlineAssetViewBytes)} bytes.`,
+        {
+          sessionId: session.sessionId,
+          viewUri,
+          byteLength: bytes.byteLength,
+          maxBytes: this.maxInlineAssetViewBytes,
+        },
+      );
+    }
+    const previous = session.inlineAssetViews.get(viewUri);
+    let existingTotal = 0;
+    for (const [uri, entry] of session.inlineAssetViews) {
+      if (uri !== viewUri) {
+        existingTotal += entry.bytes.byteLength;
+      }
+    }
+    if (existingTotal + bytes.byteLength > this.maxInlineAssetTotalBytes) {
+      throw new SessionRegistryError(
+        "INLINE_ASSET_TOO_LARGE",
+        `Session "${session.sessionId}" inline UI HTML views (${String(existingTotal + bytes.byteLength)} bytes) exceed per-session limit of ${String(this.maxInlineAssetTotalBytes)} bytes.`,
+        {
+          sessionId: session.sessionId,
+          viewUri,
+          totalBytes: existingTotal + bytes.byteLength,
+          maxTotalBytes: this.maxInlineAssetTotalBytes,
+        },
+      );
+    }
     const digest = await sha256.digest(bytes);
     const cid = CID.createV1(0x55, digest).toString();
-    const previous = session.inlineAssetViews.get(viewUri);
     if (previous && previous.cid !== cid) {
       for (const [key, grant] of this.viewGrants) {
         if (grant.sessionId === session.sessionId && grant.viewUri === viewUri)

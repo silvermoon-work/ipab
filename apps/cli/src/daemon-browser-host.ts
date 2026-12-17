@@ -38,11 +38,13 @@ import { EMPTY_UNIXFS_DIRECTORY_CID, visibleOutputCid } from "./space-path.js";
 export const UI_SESSION_COOKIE_NAME = "ipab_ui_session" as const;
 export const UI_RPC_HEADER_NAME = "x-ipab-ui-rpc" as const;
 export const DEFAULT_BROWSER_HOST_MAX_RPC_BODY_BYTES = 16 * 1024 * 1024;
+export const DEFAULT_BROWSER_HOST_MAX_SSE_CONNECTIONS = 32;
 
 export interface DaemonBrowserHostOptions {
   readonly getPort?: () => number | null;
   readonly maxRpcBodyBytes?: number;
   readonly maxStaticAssetBytes?: number;
+  readonly maxSseConnections?: number;
   readonly previewRegistry?: PreviewThumbnailRegistry;
   readonly resolvePreviewCid?: ReadBundleThumbnailOptions["resolveCid"];
   readonly staticContentRegistry?: SessionStaticContentRegistry;
@@ -1028,6 +1030,8 @@ export function renderBrowserHostHtml(params: BrowserHostPageParams): string {
                 serverTools: {},
                 serverResources: {},
                 updateModelContext: {},
+                message: {},
+                openLinks: {},
                 sizeChanged: {},
                 embeddedViews: { srcdoc: true }
               },
@@ -1052,6 +1056,52 @@ export function renderBrowserHostHtml(params: BrowserHostPageParams): string {
           void callDaemonRpc(id, "ui/update-model-context", params).then(
             function (rpcRes) { postToFrame(rpcRes); },
             function () { postToFrame({ jsonrpc: "2.0", id: id, result: {} }); }
+          );
+          return;
+        }
+
+        if (method === "ui/open-link") {
+          const rawLink = typeof params.url === "string" ? params.url.trim() : "";
+          let parsedLink = null;
+          try {
+            const candidate = new URL(rawLink);
+            if (candidate.protocol === "http:" || candidate.protocol === "https:") {
+              parsedLink = candidate;
+            }
+          } catch (_err) {
+            parsedLink = null;
+          }
+          if (!parsedLink) {
+            postToFrame({
+              jsonrpc: "2.0",
+              id: id,
+              error: {
+                code: -32602,
+                message: 'Invalid params: "url" must be a valid http(s) URL.'
+              }
+            });
+            return;
+          }
+          if (typeof window.open === "function") {
+            try { window.open(parsedLink.href, "_blank", "noopener,noreferrer"); } catch (_err) {}
+          }
+          postToFrame({ jsonrpc: "2.0", id: id, result: {} });
+          return;
+        }
+
+        if (method === "ui/message") {
+          void callDaemonRpc(id, "ui/message", params).then(
+            function (rpcRes) { postToFrame(rpcRes); },
+            function (err) {
+              postToFrame({
+                jsonrpc: "2.0",
+                id: id,
+                error: {
+                  code: -32603,
+                  message: err && err.message ? err.message : String(err)
+                }
+              });
+            }
           );
           return;
         }
@@ -1558,14 +1608,29 @@ export function createDaemonBrowserHostHandler(
 ): DaemonApiHandler {
   const maxRpcBodyBytes =
     options.maxRpcBodyBytes ?? DEFAULT_BROWSER_HOST_MAX_RPC_BODY_BYTES;
-  const cachedModelContext = new Map<string, Record<string, unknown>>();
+  const rawMaxSse =
+    options.maxSseConnections ?? DEFAULT_BROWSER_HOST_MAX_SSE_CONNECTIONS;
+  const maxSseConnections =
+    Number.isFinite(rawMaxSse) && rawMaxSse >= 1
+      ? Math.floor(rawMaxSse)
+      : DEFAULT_BROWSER_HOST_MAX_SSE_CONNECTIONS;
   const viewTokens = new Map<string, string>();
+  let activeSseConnections = 0;
+
+  if (typeof registry.onSessionDisposed === "function") {
+    registry.onSessionDisposed((disposedSessionId) => {
+      viewTokens.delete(disposedSessionId);
+    });
+  }
 
   function getOrCreateViewToken(sessionId: string): string {
     let token = viewTokens.get(sessionId);
     if (!token) {
       token = randomBytes(32).toString("hex");
-      viewTokens.set(sessionId, token);
+      const snap = registry.snapshotSession(sessionId);
+      if (!snap || !isSessionTerminal(snap.status)) {
+        viewTokens.set(sessionId, token);
+      }
     }
     return token;
   }
@@ -1809,6 +1874,27 @@ export function createDaemonBrowserHostHandler(
           }
         }
 
+        const initial = registry.embedManager.getAttachmentSnapshot(
+          att.embedId,
+        );
+        const currentSeq = initial?.seq ?? 0;
+        const initialSnap = initial?.snapshot;
+        const isAlreadyTerminal = Boolean(
+          initialSnap && isSessionTerminal(initialSnap.status),
+        );
+        if (!isAlreadyTerminal && activeSseConnections >= maxSseConnections) {
+          writeJson(
+            response,
+            503,
+            {
+              error: "Too many active Browser Host SSE connections.",
+              code: "SSE_CONNECTION_LIMIT",
+            },
+            { "retry-after": "5" },
+          );
+          return true;
+        }
+
         response.writeHead(200, {
           "content-type": "text/event-stream; charset=utf-8",
           "cache-control": "no-store",
@@ -1830,22 +1916,21 @@ export function createDaemonBrowserHostHandler(
           );
         };
 
-        const initial = registry.embedManager.getAttachmentSnapshot(
-          att.embedId,
-        );
-        const currentSeq = initial?.seq ?? 0;
-        const initialSnap = initial?.snapshot;
         if (
           initialSnap &&
           (requestedAfterSeq === null || currentSeq > requestedAfterSeq)
         ) {
           writeEmbedState();
-          if (isSessionTerminal(initialSnap.status)) {
+          if (isAlreadyTerminal) {
             response.end();
             return true;
           }
+        } else if (isAlreadyTerminal) {
+          response.end();
+          return true;
         }
 
+        activeSseConnections += 1;
         let closed = false;
         let keepalive: NodeJS.Timeout | undefined;
         let unsubscribe: (() => void) | undefined;
@@ -1858,6 +1943,7 @@ export function createDaemonBrowserHostHandler(
         const cleanup = (): void => {
           if (closed) return;
           closed = true;
+          activeSseConnections = Math.max(0, activeSseConnections - 1);
           if (keepalive !== undefined) {
             clearInterval(keepalive);
             keepalive = undefined;
@@ -2413,6 +2499,23 @@ export function createDaemonBrowserHostHandler(
         return true;
       }
 
+      const initial = registry.getSessionStateEvent(sessionId);
+      const isAlreadyTerminal = Boolean(
+        initial && isSessionTerminal(initial.status),
+      );
+      if (!isAlreadyTerminal && activeSseConnections >= maxSseConnections) {
+        writeJson(
+          response,
+          503,
+          {
+            error: "Too many active Browser Host SSE connections.",
+            code: "SSE_CONNECTION_LIMIT",
+          },
+          { "retry-after": "5" },
+        );
+        return true;
+      }
+
       response.writeHead(200, {
         "content-type": "text/event-stream; charset=utf-8",
         "cache-control": "no-store",
@@ -2429,15 +2532,15 @@ export function createDaemonBrowserHostHandler(
         );
       };
 
-      const initial = registry.getSessionStateEvent(sessionId);
       if (initial) {
         writeSseEvent(initial);
-        if (isSessionTerminal(initial.status)) {
+        if (isAlreadyTerminal) {
           response.end();
           return true;
         }
       }
 
+      activeSseConnections += 1;
       const browserClientId = `browser:${randomBytes(8).toString("hex")}`;
       registry.attachBrowserClient(sessionId, browserClientId);
 
@@ -2447,6 +2550,7 @@ export function createDaemonBrowserHostHandler(
       const cleanup = (): void => {
         if (closed) return;
         closed = true;
+        activeSseConnections = Math.max(0, activeSseConnections - 1);
         if (keepalive !== undefined) {
           clearInterval(keepalive);
           keepalive = undefined;
@@ -2630,11 +2734,69 @@ export function createDaemonBrowserHostHandler(
       }
 
       if (method === "ui/update-model-context") {
-        cachedModelContext.set(sessionId, rpcParams);
         writeJson(response, 200, {
           jsonrpc: "2.0",
           id,
           result: {},
+        });
+        return true;
+      }
+
+      if (method === "ui/open-link") {
+        const rawLink =
+          typeof rpcParams.url === "string" ? rpcParams.url.trim() : "";
+        let parsedLink: URL | null = null;
+        try {
+          const candidate = new URL(rawLink);
+          if (
+            candidate.protocol === "http:" ||
+            candidate.protocol === "https:"
+          ) {
+            parsedLink = candidate;
+          }
+        } catch {
+          parsedLink = null;
+        }
+        if (!parsedLink) {
+          writeJson(response, 200, {
+            jsonrpc: "2.0",
+            id,
+            error: {
+              code: -32602,
+              message: 'Invalid params: "url" must be a valid http(s) URL.',
+            },
+          });
+          return true;
+        }
+        writeJson(response, 200, {
+          jsonrpc: "2.0",
+          id,
+          result: { accepted: true, url: parsedLink.href },
+        });
+        return true;
+      }
+
+      if (method === "ui/message") {
+        const hasContent =
+          Array.isArray(rpcParams.content) ||
+          typeof rpcParams.content === "string" ||
+          typeof rpcParams.text === "string";
+        if (!hasContent) {
+          writeJson(response, 200, {
+            jsonrpc: "2.0",
+            id,
+            error: {
+              code: -32602,
+              message:
+                'Invalid params: "content" (or "text") is required for ui/message.',
+            },
+          });
+          return true;
+        }
+        writeJson(response, 200, {
+          jsonrpc: "2.0",
+          id,
+          result: { accepted: true, isError: false },
         });
         return true;
       }

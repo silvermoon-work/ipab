@@ -10686,6 +10686,7 @@ export class DaemonService {
     }
     const maxBytes = options?.maxBytes ?? DEFAULT_MAX_STATIC_ASSET_BYTES;
     const readOptions = options?.signal ? { signal: options.signal } : {};
+    options?.signal?.throwIfAborted();
     const store = await this.getStore();
     let node: Awaited<ReturnType<IpfsStore["read"]>>;
     try {
@@ -10700,9 +10701,30 @@ export class DaemonService {
       return { kind: "directory" };
     }
     if ("size" in node && typeof node.size === "bigint") {
-      if (node.size > BigInt(maxBytes)) {
+      if (
+        node.size > BigInt(maxBytes) ||
+        node.size > BigInt(Number.MAX_SAFE_INTEGER)
+      ) {
         return { kind: "too-large", maxBytes };
       }
+      return {
+        kind: "stream",
+        size: Number(node.size),
+        openStream: (streamOptions) =>
+          node.content({
+            ...(streamOptions?.offset !== undefined
+              ? { offset: streamOptions.offset }
+              : {}),
+            ...(streamOptions?.length !== undefined
+              ? { length: streamOptions.length }
+              : {}),
+            ...(streamOptions?.signal
+              ? { signal: streamOptions.signal }
+              : options?.signal
+                ? { signal: options.signal }
+                : {}),
+          }),
+      };
     }
     const chunks: Uint8Array[] = [];
     let total = 0;

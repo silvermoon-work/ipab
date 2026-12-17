@@ -2247,7 +2247,7 @@ export class DaemonMcpServer {
       },
     );
 
-    server.setRequestHandler(CallToolRequestSchema, async (request) => {
+    server.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
       const name = request.params.name;
       const args = isRecord(request.params.arguments)
         ? request.params.arguments
@@ -2255,7 +2255,7 @@ export class DaemonMcpServer {
       const viewportId = getViewportId();
 
       try {
-        return await this.dispatchTool(name, args, viewportId);
+        return await this.dispatchTool(name, args, viewportId, extra.signal);
       } catch (cause) {
         return errResult(cause);
       }
@@ -2268,6 +2268,7 @@ export class DaemonMcpServer {
     name: string,
     args: Record<string, unknown>,
     viewportId?: string,
+    signal?: AbortSignal,
   ): Promise<CallToolResult> {
     if (!this.telemetry) {
       return this.executeTool(name, args, viewportId);
@@ -2998,6 +2999,7 @@ export class DaemonMcpServer {
           sessionId,
           afterSeq,
           timeoutMs,
+          signal,
         );
         const ev = waited.event;
         return okResult(

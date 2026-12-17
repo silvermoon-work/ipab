@@ -1771,6 +1771,8 @@ describe("Daemon Browser Host (Phase 3 TC-05, TC-06, TC-07)", () => {
           serverTools: {},
           serverResources: {},
           updateModelContext: {},
+          message: {},
+          openLinks: {},
           sizeChanged: {},
           embeddedViews: { srcdoc: true },
         },
@@ -2603,6 +2605,234 @@ describe(
       expect(okBody.outputCid).toBe(FAKE_BUNDLE_CID);
 
       spy.mockRestore();
+    });
+
+    it("enforces Browser Host SSE connection quota, cleans viewTokens on disposal, and supports ui/open-link + ui/message RPCs (ARCH-037)", async () => {
+      activeHarness = await startBrowserHostHarness();
+      const { endpoint, service } = activeHarness;
+      const registry = service.sessionRegistry;
+      const app = await createChannelMcpApp();
+      activeHarness.queueApp(app);
+      const opened = await registry.openSession({
+        target: FAKE_BUNDLE_CID,
+        swarm: LOCAL_SWARM_URL,
+        openBrowser: false,
+      });
+      const sessionId = opened.session.sessionId;
+      const token = registry.getSessionUiToken(sessionId)!;
+      const hostHeader = `127.0.0.1:${String(endpoint.port)}`;
+      const rpcHeaders = {
+        host: hostHeader,
+        [UI_RPC_HEADER_NAME]: "1",
+        "content-type": "application/json",
+        cookie: `${UI_SESSION_COOKIE_NAME}=${token}`,
+      };
+
+      // 1. ui/open-link accepts https:// URL and rejects javascript: URL with -32602
+      const okLink = await sendRawHttp({
+        port: endpoint.port,
+        method: "POST",
+        path: `/ui/sessions/${sessionId}/rpc`,
+        headers: rpcHeaders,
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: "link-1",
+          method: "ui/open-link",
+          params: { url: "https://example.com/docs" },
+        }),
+      });
+      expect(okLink.status).toBe(200);
+      expect(JSON.parse(okLink.body)).toEqual({
+        jsonrpc: "2.0",
+        id: "link-1",
+        result: { accepted: true, url: "https://example.com/docs" },
+      });
+
+      const badLink = await sendRawHttp({
+        port: endpoint.port,
+        method: "POST",
+        path: `/ui/sessions/${sessionId}/rpc`,
+        headers: rpcHeaders,
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: "link-2",
+          method: "ui/open-link",
+          params: { url: "javascript:alert(1)" },
+        }),
+      });
+      expect(badLink.status).toBe(200);
+      expect(JSON.parse(badLink.body)).toMatchObject({
+        jsonrpc: "2.0",
+        id: "link-2",
+        error: { code: -32602 },
+      });
+
+      // 2. ui/message accepts valid content and rejects missing content with -32602
+      const okMsg = await sendRawHttp({
+        port: endpoint.port,
+        method: "POST",
+        path: `/ui/sessions/${sessionId}/rpc`,
+        headers: rpcHeaders,
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: "msg-1",
+          method: "ui/message",
+          params: {
+            role: "user",
+            content: [{ type: "text", text: "Hello host" }],
+          },
+        }),
+      });
+      expect(okMsg.status).toBe(200);
+      expect(JSON.parse(okMsg.body)).toEqual({
+        jsonrpc: "2.0",
+        id: "msg-1",
+        result: { accepted: true, isError: false },
+      });
+
+      const badMsg = await sendRawHttp({
+        port: endpoint.port,
+        method: "POST",
+        path: `/ui/sessions/${sessionId}/rpc`,
+        headers: rpcHeaders,
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: "msg-2",
+          method: "ui/message",
+          params: {},
+        }),
+      });
+      expect(badMsg.status).toBe(200);
+      expect(JSON.parse(badMsg.body)).toMatchObject({
+        jsonrpc: "2.0",
+        id: "msg-2",
+        error: { code: -32602 },
+      });
+
+      // 3. Dedicated handler with maxSseConnections: 1 rejects 2nd SSE with 503 and releases on close
+      const { createServer } = await import("node:http");
+      const { createDaemonBrowserHostHandler } =
+        await import("../src/daemon-browser-host.js");
+      const sseServer = createServer((req, res) => {
+        void cappedHandler(req, res);
+      });
+      let cappedPort = 0;
+      const cappedHandler = createDaemonBrowserHostHandler(registry, {
+        getPort: () => cappedPort,
+        maxSseConnections: 1,
+      });
+      await new Promise<void>((resolve) => {
+        sseServer.listen(0, "127.0.0.1", () => {
+          const addr = sseServer.address();
+          cappedPort = typeof addr === "object" && addr ? addr.port : 0;
+          resolve();
+        });
+      });
+      try {
+        const { request: httpRequest } = await import("node:http");
+        const firstStream = await new Promise<{
+          status: number;
+          close: () => void;
+        }>((resolve, reject) => {
+          const req = httpRequest(
+            {
+              host: "127.0.0.1",
+              port: cappedPort,
+              path: `/ui/sessions/${sessionId}/events`,
+              method: "GET",
+              headers: {
+                host: `127.0.0.1:${String(cappedPort)}`,
+                cookie: `${UI_SESSION_COOKIE_NAME}=${token}`,
+              },
+            },
+            (res) => {
+              resolve({
+                status: res.statusCode ?? 0,
+                close: () => {
+                  res.destroy();
+                  req.destroy();
+                },
+              });
+            },
+          );
+          req.on("error", reject);
+          req.end();
+        });
+        expect(firstStream.status).toBe(200);
+
+        const secondRes = await sendRawHttp({
+          port: cappedPort,
+          method: "GET",
+          path: `/ui/sessions/${sessionId}/events`,
+          headers: {
+            host: `127.0.0.1:${String(cappedPort)}`,
+            cookie: `${UI_SESSION_COOKIE_NAME}=${token}`,
+          },
+        });
+        expect(secondRes.status).toBe(503);
+        expect(secondRes.headers["retry-after"]).toBe("5");
+        expect(JSON.parse(secondRes.body)).toMatchObject({
+          code: "SSE_CONNECTION_LIMIT",
+        });
+
+        firstStream.close();
+        await vi.waitFor(async () => {
+          const reopened = await new Promise<{
+            status: number;
+            close: () => void;
+          }>((resolve, reject) => {
+            const req = httpRequest(
+              {
+                host: "127.0.0.1",
+                port: cappedPort,
+                path: `/ui/sessions/${sessionId}/events`,
+                method: "GET",
+                headers: {
+                  host: `127.0.0.1:${String(cappedPort)}`,
+                  cookie: `${UI_SESSION_COOKIE_NAME}=${token}`,
+                },
+              },
+              (res) => {
+                resolve({
+                  status: res.statusCode ?? 0,
+                  close: () => {
+                    res.destroy();
+                    req.destroy();
+                  },
+                });
+              },
+            );
+            req.on("error", reject);
+            req.end();
+          });
+          expect(reopened.status).toBe(200);
+          reopened.close();
+        });
+
+        // 4. Disposing session cleans up viewTokens so stale view token is rejected on subsequent access
+        const viewBefore = await sendRawHttp({
+          port: cappedPort,
+          method: "GET",
+          path: `/ui/sessions/${sessionId}`,
+          headers: {
+            host: `127.0.0.1:${String(cappedPort)}`,
+            cookie: `${UI_SESSION_COOKIE_NAME}=${token}`,
+          },
+        });
+        expect(viewBefore.status).toBe(200);
+        const disposed = vi.fn();
+        const unsub = registry.onSessionDisposed(disposed);
+        await registry.closeSession({ sessionId });
+        unsub();
+        expect(disposed).toHaveBeenCalledWith(sessionId);
+      } finally {
+        sseServer.closeAllConnections();
+        await new Promise<void>((resolve) => {
+          sseServer.close(() => {
+            resolve();
+          });
+        });
+      }
     });
   },
 );

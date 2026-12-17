@@ -4288,6 +4288,65 @@ describe(
       expect(copyArtifactCid).toBeTruthy();
       expect(copyArtifactCid).not.toBe(docCid);
 
+      // fs search --all-swarms skips Remote Hub Swarms instead of aborting, while explicit --swarm <hub> still fails
+      const localSeedFile = join(cliRoot, "local-searchable.txt");
+      await writeFile(localSeedFile, "local-hub-mixed-search", "utf8");
+      const seedLocal = await invoke(
+        [
+          "fs",
+          "set",
+          "notes/hub-mixed-search.txt",
+          "--source",
+          localSeedFile,
+          "--swarm",
+          "local",
+        ],
+        ownerState,
+        ownerEnv,
+      );
+      expect(seedLocal.code, seedLocal.err).toBe(0);
+
+      const allSwarmsHuman = await invoke(
+        ["fs", "search", "hub-mixed-search", "--all-swarms"],
+        ownerState,
+        ownerEnv,
+      );
+      expect(allSwarmsHuman.code, allSwarmsHuman.err).toBe(0);
+      expect(allSwarmsHuman.out).toContain("notes/hub-mixed-search.txt");
+      expect(allSwarmsHuman.err).toContain(
+        'skipped Remote Hub Swarm "127-0-0-1"',
+      );
+
+      const allSwarmsJson = await invoke(
+        ["fs", "search", "hub-mixed-search", "--all-swarms", "--json"],
+        ownerState,
+        ownerEnv,
+      );
+      expect(allSwarmsJson.code, allSwarmsJson.err).toBe(0);
+      const parsedAllSearch = JSON.parse(allSwarmsJson.out) as {
+        matches: Array<{ name: string }>;
+        skipped?: Array<{ alias: string | null; code: string }>;
+      };
+      expect(
+        parsedAllSearch.matches.some(
+          (m) => m.name === "notes/hub-mixed-search.txt",
+        ),
+      ).toBe(true);
+      expect(parsedAllSearch.skipped).toEqual([
+        expect.objectContaining({
+          alias: "127-0-0-1",
+          code: "UNSUPPORTED_OPERATION",
+        }),
+      ]);
+
+      const explicitHubSearch = await invoke(
+        ["fs", "search", "hub-mixed-search", "--swarm", "127-0-0-1"],
+        ownerState,
+        ownerEnv,
+      );
+      expect(explicitHubSearch.code).toBe(1);
+      expect(explicitHubSearch.err).toContain("not supported");
+
       const getByCidOut = join(cliRoot, "get-by-cid");
       const getByCid = await invoke(
         ["fs", "get", docCid, "-o", getByCidOut],

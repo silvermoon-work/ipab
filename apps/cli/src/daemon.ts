@@ -1,6 +1,6 @@
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { randomBytes, timingSafeEqual } from "node:crypto";
-import { realpathSync } from "node:fs";
+import { existsSync, realpathSync } from "node:fs";
 import { lstat, mkdir, open, readFile, rename, unlink } from "node:fs/promises";
 import {
   createServer,
@@ -1101,6 +1101,60 @@ async function readDaemonLogTail(
   }
 }
 
+function quoteWin32Arg(arg: string): string {
+  if (arg.length > 0 && !/[\s"]/u.test(arg)) return arg;
+  return `"${arg.replace(/(\\*)"/g, '$1$1\\"').replace(/(\\+)$/, "$1$1")}"`;
+}
+
+function tryLaunchDetachedWindowsDaemon(
+  executable: string,
+  args: readonly string[],
+  cwd: string,
+  env: NodeJS.ProcessEnv,
+  logfile: string,
+): number | undefined {
+  const systemRoot = env.SystemRoot ?? env.SYSTEMROOT ?? env.windir;
+  if (!systemRoot) return undefined;
+  const powershellPath = join(
+    systemRoot,
+    "System32",
+    "WindowsPowerShell",
+    "v1.0",
+    "powershell.exe",
+  );
+  if (!existsSync(powershellPath)) return undefined;
+  const commandLine = [executable, ...args].map(quoteWin32Arg).join(" ");
+  const launchScript = [
+    "$envList = [string[]]@([System.Environment]::GetEnvironmentVariables().GetEnumerator() | Where-Object { $_.Key -ne 'IPAB_WIN_LAUNCH_CMD' -and $_.Key -ne 'IPAB_WIN_LAUNCH_CWD' } | ForEach-Object { \"$($_.Key)=$($_.Value)\" })",
+    "$startup = New-CimInstance -ClassName Win32_ProcessStartup -Property @{ ShowWindow = [uint16]0; EnvironmentVariables = $envList } -ClientOnly",
+    "$res = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = $env:IPAB_WIN_LAUNCH_CMD; CurrentDirectory = $env:IPAB_WIN_LAUNCH_CWD; ProcessStartupInformation = $startup }",
+    "if ($res.ReturnValue -ne 0 -or -not $res.ProcessId) { exit 1 }",
+    "Write-Output $res.ProcessId",
+  ].join("; ");
+  const result = spawnSync(
+    powershellPath,
+    ["-NoProfile", "-NonInteractive", "-Command", launchScript],
+    {
+      env: {
+        ...env,
+        IPAB_DAEMON_LOG_FILE: logfile,
+        IPAB_WIN_LAUNCH_CMD: commandLine,
+        IPAB_WIN_LAUNCH_CWD: cwd,
+      },
+      windowsHide: true,
+      shell: false,
+      stdio: ["ignore", "pipe", "pipe"],
+      encoding: "utf8",
+      timeout: 10_000,
+    },
+  );
+  if (result.error || result.status !== 0) return undefined;
+  const parsedPid = Number.parseInt(result.stdout.trim(), 10);
+  return Number.isSafeInteger(parsedPid) && parsedPid > 0
+    ? parsedPid
+    : undefined;
+}
+
 export async function ensureDaemon(
   stateDir: string,
   env: NodeJS.ProcessEnv,
@@ -1130,24 +1184,64 @@ export async function ensureDaemon(
       await log.close();
       throw cause;
     }
-    const child = spawn(
-      process.execPath,
-      [
-        fileURLToPath(new URL("../dist/main.js", import.meta.url)),
-        "--state-dir",
-        resolve(stateDir),
-        "daemon",
-        "run",
-      ],
-      {
-        env,
-        cwd: fileURLToPath(new URL("..", import.meta.url)),
-        detached: true,
-        windowsHide: true,
-        shell: false,
-        stdio: ["ignore", log.fd, log.fd],
-      },
-    );
+    const daemonArgs = [
+      fileURLToPath(new URL("../dist/main.js", import.meta.url)),
+      "--state-dir",
+      resolve(stateDir),
+      "daemon",
+      "run",
+    ];
+    const daemonCwd = fileURLToPath(new URL("..", import.meta.url));
+    const windowsDetachedPid =
+      process.platform === "win32"
+        ? tryLaunchDetachedWindowsDaemon(
+            process.execPath,
+            daemonArgs,
+            daemonCwd,
+            env,
+            logfile,
+          )
+        : undefined;
+    if (windowsDetachedPid !== undefined) {
+      await log.close();
+      try {
+        const deadline = Date.now() + 15_000;
+        do {
+          const live = await daemonEndpoint(stateDir);
+          if (live) {
+            diagnostic?.(
+              `IPAB daemon is running in the background. Log: ${logfile}`,
+            );
+            return;
+          }
+          if (!isProcessAlive(windowsDetachedPid)) {
+            throw new HostError("Daemon exited before readiness.");
+          }
+          await delay(100);
+        } while (Date.now() < deadline);
+        throw new HostError("Timed out waiting for daemon readiness.");
+      } catch (cause) {
+        if (isProcessAlive(windowsDetachedPid)) {
+          await killProcessTreeAsync(windowsDetachedPid).catch(() => {});
+        }
+        const logTail = await readDaemonLogTail(logfile, 10);
+        throw new HostError(
+          `Could not start background IPAB daemon. Inspect ${logfile}. ${cause instanceof Error ? cause.message : String(cause)}${logTail ? `\nRecent daemon.log output:\n${logTail}` : ""}`,
+        );
+      }
+    }
+    const child = spawn(process.execPath, daemonArgs, {
+      env:
+        process.platform === "win32"
+          ? { ...env, IPAB_DAEMON_LOG_FILE: logfile }
+          : env,
+      cwd: daemonCwd,
+      detached: true,
+      windowsHide: true,
+      shell: false,
+      stdio:
+        process.platform === "win32" ? "ignore" : ["ignore", log.fd, log.fd],
+    });
     child.unref();
     let failure: Error | undefined;
     const onError = (error: Error) => {

@@ -146,7 +146,7 @@ export const HELP_LAYERS: readonly HelpLayer[] = [
       {
         command: "session",
         summary:
-          "List, inspect, view, call tools, close, kill, or remove sessions",
+          "List, inspect, note, view, call tools, close, kill, or remove sessions",
       },
       {
         command: "mcp",
@@ -182,7 +182,7 @@ export const HELP_LAYERS: readonly HelpLayer[] = [
       },
       {
         command: "skill",
-        summary: "List, inspect, publish, remove, and sync Skills",
+        summary: "List, resolve, set, rm, and sync Skills",
       },
       {
         command: "bundle",
@@ -392,7 +392,7 @@ export const COMMAND_SPECS: Readonly<Record<string, CommandSpec>> = {
     acceptsJson: true,
     arguments: [
       "NAME    Formal Swarm path name (not a URI or builtin://)",
-      "SOURCE  Local directory, CAR file, or CID",
+      "SOURCE  Local directory, CAR file, CID, or ipab:// URI",
     ],
     options: [
       "--expect OLD_TARGET_CID  Compare-and-swap precondition on existing target CID",
@@ -447,7 +447,7 @@ export const COMMAND_SPECS: Readonly<Record<string, CommandSpec>> = {
       "CONTENT  Swarm path, ipab:// URI, ipfs:// URI, CID, or local path",
     ],
     options: [
-      "--app APP      Override the bound App (CID, path, or builtin://<app>)",
+      "--app APP      Override the bound App (name, CID, URI, local path, or builtin://<app>)",
       "--new          Start a new session instead of reusing an existing one",
       "--wait         Wait for the session to exit (Ctrl-C detaches)",
       "--browser      Open the session UI in the browser (default: --browser; pass --no-browser to suppress browser launch)",
@@ -475,7 +475,7 @@ export const COMMAND_SPECS: Readonly<Record<string, CommandSpec>> = {
     acceptsSwarm: "single",
     acceptsJson: true,
     arguments: [
-      "APP          App reference: builtin://<app>, CID, ipab:// URI, or local path",
+      "APP          App reference: name (ipab/apps/<NAME>), builtin://<app>, CID, ipab:// URI, or local path",
       "APP_ARGS...  Arguments forwarded verbatim to the App (including --json/--swarm/--help)",
     ],
     options: [
@@ -1431,7 +1431,7 @@ export const COMMAND_SPECS: Readonly<Record<string, CommandSpec>> = {
     path: "bundle assemble",
     usage: "ipab bundle assemble [SOURCE] [-o FILE] [--replace] [--no-import]",
     summary:
-      "Assemble a Bundle CAR from an ipab.yaml project without compiling",
+      "Assemble a Bundle CAR from a prepared ipab.build.yaml recipe without compiling",
     booleans: ["replace", "no-import"],
     values: ["output"],
     repeatableValues: [],
@@ -1440,7 +1440,7 @@ export const COMMAND_SPECS: Readonly<Record<string, CommandSpec>> = {
     acceptsSwarm: "none",
     acceptsJson: true,
     arguments: [
-      "SOURCE  Optional project directory containing ipab.yaml (default: cwd)",
+      "SOURCE  Optional prepared ipab.build.yaml file or directory containing it (default: cwd)",
     ],
     options: [
       "-o, --output FILE  Output CAR file path",
@@ -1449,7 +1449,10 @@ export const COMMAND_SPECS: Readonly<Record<string, CommandSpec>> = {
     ],
     examples: [
       "ipab bundle assemble",
-      "ipab bundle assemble ./my-app -o ./my-app.car --replace",
+      "ipab bundle assemble ./dist/prepared-app -o ./dist/app.car --replace",
+    ],
+    notes: [
+      "Expects a prepared ipab.build.yaml recipe (not an unprepared legacy App ipab.yaml). For rendered App projects, run pnpm build to prepare and assemble.",
     ],
   },
   "bundle inspect": {

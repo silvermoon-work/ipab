@@ -1,5 +1,5 @@
 import { createInterface } from "node:readline/promises";
-import { existsSync } from "node:fs";
+import { existsSync, type WriteStream } from "node:fs";
 import { lstat, readFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import type { IpfsStore } from "@ipab/ipfs-store";
@@ -1224,73 +1224,97 @@ async function performCli(
     }
 
     if (parsed.path === "daemon run") {
-      const [
-        { builtinContent },
-        { serveDaemon },
-        { swarmDaemon },
-        { syncDaemonSwarm },
-      ] = await Promise.all([
-        import("./builtins.js"),
-        import("./daemon.js"),
-        import("./swarm.js"),
-        import("./skills.js"),
-      ]);
-      const builtins = await builtinContent();
-      const bootState = new State(stateDir, builtins.apps, env);
-      let items;
-      try {
-        items = effectiveConfig(
-          bootState.config({ includeSecrets: true }),
-          parsed.flags,
-          env,
-          (reference) => bootState.resolveSwarm(reference),
-        );
-      } finally {
-        bootState.close();
+      const daemonLogPath = env.IPAB_DAEMON_LOG_FILE;
+      let logAppendStream: WriteStream | undefined;
+      if (daemonLogPath) {
+        const { createWriteStream } = await import("node:fs");
+        logAppendStream = createWriteStream(daemonLogPath, { flags: "a" });
+        logAppendStream.on("error", () => {});
       }
-      const val = (key: ConfigKey) =>
-        items.find((item) => item.key === key)!.value;
-      const storeConfig = await storeConfiguration(val("store.gateway"), env);
-      const context: SwarmContext = {
-        get store() {
-          return daemonStore!;
-        },
-        set store(next) {
-          daemonStore = next;
-        },
-        storeConfig,
-        env,
-        stateDir,
-        cacheTtl: Number(val("swarm.cacheTtl")),
-        syncInterval: Number(val("swarm.syncInterval")),
-        daemonReady: (status, onListen, extra) =>
-          serveDaemon(stateDir, {
-            port: Number(val("daemon.uiPort")),
-            env,
-            ...(status ? { status } : {}),
-            ...(onListen ? { onListen } : {}),
-            ...(extra ?? {}),
-          }),
-        forceRefresh: Boolean(val("swarm.forceRefresh")),
-        diagnostic: (text) => {
+      const writeDaemonLog = (text: string) => {
+        if (logAppendStream) {
+          logAppendStream.write(`${text}\n`);
+        } else {
           io.err(text);
-        },
+        }
       };
       const controller = new AbortController();
       const interrupt = () => {
         controller.abort();
       };
-      process.once("SIGINT", interrupt);
-      process.once("SIGTERM", interrupt);
       try {
+        const [
+          { builtinContent },
+          { serveDaemon },
+          { swarmDaemon },
+          { syncDaemonSwarm },
+        ] = await Promise.all([
+          import("./builtins.js"),
+          import("./daemon.js"),
+          import("./swarm.js"),
+          import("./skills.js"),
+        ]);
+        const builtins = await builtinContent();
+        const bootState = new State(stateDir, builtins.apps, env);
+        let items;
+        try {
+          items = effectiveConfig(
+            bootState.config({ includeSecrets: true }),
+            parsed.flags,
+            env,
+            (reference) => bootState.resolveSwarm(reference),
+          );
+        } finally {
+          bootState.close();
+        }
+        const val = (key: ConfigKey) =>
+          items.find((item) => item.key === key)!.value;
+        const storeConfig = await storeConfiguration(val("store.gateway"), env);
+        const context: SwarmContext = {
+          get store() {
+            return daemonStore!;
+          },
+          set store(next) {
+            daemonStore = next;
+          },
+          storeConfig,
+          env,
+          stateDir,
+          cacheTtl: Number(val("swarm.cacheTtl")),
+          syncInterval: Number(val("swarm.syncInterval")),
+          daemonReady: (status, onListen, extra) =>
+            serveDaemon(stateDir, {
+              port: Number(val("daemon.uiPort")),
+              env,
+              ...(status ? { status } : {}),
+              ...(onListen ? { onListen } : {}),
+              ...(extra ?? {}),
+            }),
+          forceRefresh: Boolean(val("swarm.forceRefresh")),
+          diagnostic: writeDaemonLog,
+        };
+        process.once("SIGINT", interrupt);
+        process.once("SIGTERM", interrupt);
         await swarmDaemon(context, controller.signal, (ctx, url, report) =>
           syncDaemonSwarm(ctx, url, undefined, report),
         );
       } catch (cause) {
-        if (!controller.signal.aborted) throw cause;
+        if (!controller.signal.aborted) {
+          if (logAppendStream) {
+            const { message } = await import("./errors.js");
+            logAppendStream.write(`Fatal: ${message(cause)}\n`);
+          }
+          throw cause;
+        }
       } finally {
         process.removeListener("SIGINT", interrupt);
         process.removeListener("SIGTERM", interrupt);
+        if (logAppendStream) {
+          const streamToClose = logAppendStream;
+          await new Promise<void>((done) => {
+            streamToClose.end(done);
+          });
+        }
       }
       return 0;
     }
@@ -3120,7 +3144,21 @@ async function performCli(
             refresh: explicitRefresh,
           },
           { ndjson: true },
-        )) as Awaited<ReturnType<typeof searchNames>>;
+        )) as Awaited<ReturnType<typeof searchNames>> & {
+          skipped?: ReadonlyArray<{
+            swarm: string;
+            alias: string | null;
+            reason: string;
+            code: string;
+          }>;
+        };
+        if (!parsed.flags.json && result.skipped && result.skipped.length > 0) {
+          for (const skipped of result.skipped) {
+            io.err(
+              `Warning: skipped Remote Hub Swarm "${skipped.alias ?? skipped.swarm}" (full-text search is not supported yet).`,
+            );
+          }
+        }
         emit(result, formatSearchResults(result.matches));
         break;
       }
@@ -3587,7 +3625,7 @@ async function performCli(
               (files.includes("ipab.yaml") || files.includes("ipab.json"))
             ) {
               io.err(
-                `Next: install declared dependencies in ${JSON.stringify(directory)}; run pnpm build or ipab bundle assemble.`,
+                `Next: install declared dependencies in ${JSON.stringify(directory)} (e.g. pnpm install), then run pnpm build.`,
               );
             } else if (files.includes(".bundle.yaml")) {
               io.err(`Next: ipab bundle build ${JSON.stringify(directory)}`);
@@ -3771,7 +3809,7 @@ async function performCli(
           );
         }
         if (detail.run) {
-          lines.push("", "Run:", runDetails(detail.run));
+          lines.push("", runDetails(detail.run));
         }
         emit(detail, lines.join("\n"));
         break;
@@ -4165,6 +4203,9 @@ async function performCli(
         const resolvedFirst = await resolveOpenOrExecTarget(
           first!,
           parsed.flags.swarm,
+          parsed.path === "exec"
+            ? { allowAppShortName: Boolean(selectedSwarm) }
+            : undefined,
         );
         const waitForExit = Boolean(parsed.options.wait);
 
@@ -4213,6 +4254,7 @@ async function performCli(
               ? await resolveOpenOrExecTarget(
                   parsed.options.app,
                   parsed.flags.swarm,
+                  { allowAppShortName: Boolean(selectedSwarm || named?.swarm) },
                 )
               : undefined;
           const opened = await client.sessions.open({

@@ -828,7 +828,7 @@ export class SessionRegistryError extends HostError {
     code: string,
     messageText: string,
     details?: Record<string, unknown>,
-    exitCode = 1,
+    exitCode = code === "SESSION_ID_CONFLICT" ? 3 : 1,
   ) {
     super(messageText, exitCode, code, "session", details);
     this.name = "SessionRegistryError";

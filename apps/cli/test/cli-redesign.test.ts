@@ -143,6 +143,14 @@ describe(
           "550e8400-e29b-41d4-a716-446655440000",
         );
       }
+
+      // Root & leaf help reflect CLI contracts accurately
+      expect(rootHelp).toMatch(/^\s+session\s+.*\bnote\b/m);
+      expect(rootHelp).toMatch(
+        /^\s+skill\s+List, resolve, set, rm, and sync Skills$/m,
+      );
+      expect(help("fs publish")).toContain("ipab:// URI");
+      expect(help("bundle assemble")).toContain("ipab.build.yaml");
     });
 
     it("I02: rejects all removed legacy commands and dead flags with exit code 2", () => {
@@ -536,12 +544,18 @@ describe(
         "builtin:app.",
         "builtin:node-app.v1",
         "builtin:project-template.v1",
+        "ipab fs search hello --swarm work",
+        "ipab skill list --swarm work",
       ]) {
         expect(combined).not.toContain(forbidden);
       }
       expect(combined).toContain("builtin://console");
       expect(combined).toContain("ipab fs get");
       expect(combined).toContain("ipab session list");
+      expect(usageMd).toContain("webAppDependency");
+      expect(usageMd).toContain("mcpAppsSdkDependency");
+      expect(usageMd).toContain("openSdkDependency");
+      expect(usageMd).toContain("ipab.build.yaml");
     });
   },
 );
@@ -1255,7 +1269,9 @@ describe(
           expect(stopped.code, stopped.err).toBe(0);
           expect(stopped.out).toContain("Stopped daemon");
           expect(isProcessAlive(pid2)).toBe(false);
-          expect(daemonExits).toHaveLength(2);
+          if (process.platform !== "win32") {
+            expect(daemonExits).toHaveLength(2);
+          }
         } finally {
           await stopDaemon(dState, { ignoreNotRunning: true });
           // PID liveness can clear before Windows releases child resources.

@@ -2271,7 +2271,7 @@ export class DaemonMcpServer {
     signal?: AbortSignal,
   ): Promise<CallToolResult> {
     if (!this.telemetry) {
-      return this.executeTool(name, args, viewportId);
+      return this.executeTool(name, args, viewportId, signal);
     }
     const swarm =
       typeof args.swarm === "string" && args.swarm.trim().length > 0
@@ -2285,7 +2285,7 @@ export class DaemonMcpServer {
         swarm,
         ...(inheritedRequestId ? { requestId: inheritedRequestId } : {}),
       },
-      () => this.executeTool(name, args, viewportId),
+      () => this.executeTool(name, args, viewportId, signal),
     );
   }
 
@@ -2293,6 +2293,7 @@ export class DaemonMcpServer {
     name: string,
     args: Record<string, unknown>,
     viewportId?: string,
+    signal?: AbortSignal,
   ): Promise<CallToolResult> {
     const backend = this.backend;
     const registry = backend.sessionRegistry;

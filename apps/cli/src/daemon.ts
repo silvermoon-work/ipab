@@ -348,22 +348,35 @@ export async function daemonResponsive(stateDir: string): Promise<boolean> {
   return (await daemonEndpoint(stateDir)) !== null;
 }
 
-export function openLoopbackUrl(url: string): void {
-  if (!/^http:\/\/127\.0\.0\.1:\d+\/$/.test(url))
-    throw new HostError("Refusing to open a non-loopback daemon status URL.");
+function spawnBrowserOpener(url: string): void {
   const [command, args]: [string, string[]] =
     process.platform === "win32"
       ? ["rundll32.exe", ["url.dll,FileProtocolHandler", url]]
       : process.platform === "darwin"
         ? ["open", [url]]
         : ["xdg-open", [url]];
-  const child = spawn(command, args, {
-    detached: true,
-    windowsHide: true,
-    shell: false,
-    stdio: "ignore",
-  });
-  child.unref();
+  try {
+    const child = spawn(command, args, {
+      detached: true,
+      windowsHide: true,
+      shell: false,
+      stdio: "ignore",
+    });
+    if (typeof child.on === "function") {
+      child.on("error", () => {
+        // Degrade gracefully when the OS opener (e.g. xdg-open on headless Linux/WSL) is unavailable.
+      });
+    }
+    child.unref();
+  } catch {
+    // Ignore synchronous spawn failures when launching a best-effort browser window.
+  }
+}
+
+export function openLoopbackUrl(url: string): void {
+  if (!/^http:\/\/127\.0\.0\.1:\d+\/$/.test(url))
+    throw new HostError("Refusing to open a non-loopback daemon status URL.");
+  spawnBrowserOpener(url);
 }
 
 export function openBrowserSessionUrl(
@@ -382,19 +395,7 @@ export function openBrowserSessionUrl(
   if (env.IPAB_NO_OPEN_BROWSER === "1" || env.VITEST === "true") {
     return;
   }
-  const [command, args]: [string, string[]] =
-    process.platform === "win32"
-      ? ["rundll32.exe", ["url.dll,FileProtocolHandler", url]]
-      : process.platform === "darwin"
-        ? ["open", [url]]
-        : ["xdg-open", [url]];
-  const child = spawn(command, args, {
-    detached: true,
-    windowsHide: true,
-    shell: false,
-    stdio: "ignore",
-  });
-  child.unref();
+  spawnBrowserOpener(url);
 }
 
 // Called only after acquiring the daemon's lifetime lock, before network work.

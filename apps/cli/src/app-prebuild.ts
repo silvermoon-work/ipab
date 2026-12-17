@@ -1,12 +1,18 @@
 import { execFile, spawn } from "node:child_process";
 import { lstat, readFile, realpath } from "node:fs/promises";
-import { basename, delimiter, dirname, join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { promisify } from "node:util";
 import { StringDecoder } from "node:string_decoder";
 import { isBuiltin } from "node:module";
 import { compileFunction } from "node:vm";
 import { HostError, object } from "./errors.js";
 import { nodeError, type AuthoringOptions } from "./authoring.js";
+import {
+  isIgnorableLookupError,
+  parsePathDirectories,
+  runnerNameForEntry,
+  stripSurroundingQuotes,
+} from "./path-tools.js";
 import { relativePath } from "./space.js";
 
 export async function compileAppProgram(
@@ -154,24 +160,20 @@ async function packageManager(pkg: Record<string, unknown>): Promise<{
     throw new HostError(
       "ipab-prebuild supports exact npm or pnpm packageManager declarations.",
     );
-  const inherited = process.env.npm_execpath;
-  const runnerName = (entry: string) => {
-    const file = basename(entry);
-    if (["npm-cli.js", "npm"].includes(file)) return "npm";
-    if (["pnpm.cjs", "pnpm.mjs", "pnpm.js", "pnpm.exe", "pnpm"].includes(file))
-      return "pnpm";
-    return undefined;
-  };
+  const inherited =
+    typeof process.env.npm_execpath === "string"
+      ? stripSurroundingQuotes(process.env.npm_execpath)
+      : undefined;
   const name =
     typeof declaration === "string"
       ? declaration.startsWith("pnpm@")
         ? "pnpm"
         : "npm"
-      : (inherited && runnerName(inherited)) || "npm";
+      : (inherited && runnerNameForEntry(inherited)) || "npm";
   const suffixes = name === "npm" ? ["npm-cli.js"] : ["pnpm.mjs", "pnpm.cjs"];
   const candidates = [
-    ...(inherited && runnerName(inherited) === name ? [inherited] : []),
-    ...[dirname(process.execPath), ...(process.env.PATH ?? "").split(delimiter)]
+    ...(inherited && runnerNameForEntry(inherited) === name ? [inherited] : []),
+    ...[dirname(process.execPath), ...parsePathDirectories(process.env)]
       .filter(Boolean)
       .flatMap((directory) => [
         ...suffixes.map((suffix) =>
@@ -183,9 +185,9 @@ async function packageManager(pkg: Record<string, unknown>): Promise<{
   for (const candidate of candidates) {
     try {
       const entry = await realpath(candidate);
-      if (runnerName(entry) !== name) continue;
+      if (runnerNameForEntry(entry) !== name) continue;
       if ((await lstat(entry)).isFile()) {
-        const native = !/\.(?:js|cjs|mjs)$/.test(entry);
+        const native = !/\.(?:js|cjs|mjs)$/i.test(entry);
         if (!native) {
           const owner = object(
             JSON.parse(
@@ -221,8 +223,7 @@ async function packageManager(pkg: Record<string, unknown>): Promise<{
         return { name, entry, native };
       }
     } catch (error) {
-      if (!nodeError(error, "ENOENT") && !nodeError(error, "ENOTDIR"))
-        throw error;
+      if (!isIgnorableLookupError(error)) throw error;
     }
   }
   throw new HostError(

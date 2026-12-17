@@ -1,14 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { execFile, spawn } from "node:child_process";
 import { lstat, mkdir, readFile, readdir, rm } from "node:fs/promises";
-import {
-  basename,
-  dirname,
-  isAbsolute,
-  join,
-  resolve,
-  delimiter,
-} from "node:path";
+import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { homedir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
@@ -19,6 +12,7 @@ import type { AgentInfo } from "skills";
 import { HostError, message, object } from "./errors.js";
 import type { DaemonSyncSummary } from "./daemon-ui.js";
 import { nodeError, scaffoldFiles } from "./authoring.js";
+import { resolveNpxCommand } from "./path-tools.js";
 import type { bundledSkillSource } from "./skill-source.js";
 import { getBundle } from "./get.js";
 import {
@@ -83,23 +77,8 @@ export function requireSkillsNode(version = process.versions.node): void {
     );
 }
 async function npxCommand(): Promise<{ command: string; prefix: string[] }> {
-  if (process.platform !== "win32") return { command: "npx", prefix: [] };
   // Avoid cmd.exe interpolation of local paths; use npm's actual npx entry.
-  for (const directory of [
-    dirname(process.execPath),
-    ...(process.env.PATH ?? "").split(delimiter),
-  ]) {
-    const entry = join(directory, "node_modules", "npm", "bin", "npx-cli.js");
-    try {
-      if ((await lstat(entry)).isFile())
-        return { command: process.execPath, prefix: [entry] };
-    } catch (cause) {
-      if (!nodeError(cause, "ENOENT")) throw cause;
-    }
-  }
-  throw new HostError(
-    "Cannot locate npm's npx-cli.js. Install npm alongside Node before synchronizing Skills.",
-  );
+  return resolveNpxCommand({ inspect: lstat });
 }
 function resolveSkillsHome(env: NodeJS.ProcessEnv = process.env): string {
   const value = env.HOME || env.USERPROFILE;

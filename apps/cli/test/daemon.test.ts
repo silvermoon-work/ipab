@@ -488,6 +488,28 @@ describe("on-demand daemon lifecycle", { tags: ["release-e2e"] }, () => {
     );
     openLoopbackUrl("http://127.0.0.1:4321/");
     expect(fakeChild.unref).toHaveBeenCalledOnce();
+    expect(fakeChild.listenerCount("error")).toBeGreaterThan(0);
+    expect(() => {
+      fakeChild.emit(
+        "error",
+        Object.assign(new Error("spawn xdg-open ENOENT"), { code: "ENOENT" }),
+      );
+    }).not.toThrow();
+
+    const { openBrowserSessionUrl } = await import("../src/daemon.js");
+    const sessionChild = Object.assign(new EventEmitter(), { unref: vi.fn() });
+    mocks.spawn.mockReturnValueOnce(
+      sessionChild as unknown as ChildProcess.ChildProcess,
+    );
+    openBrowserSessionUrl("http://127.0.0.1:4321/ui/sessions/s-err", {});
+    expect(sessionChild.unref).toHaveBeenCalledOnce();
+    expect(sessionChild.listenerCount("error")).toBeGreaterThan(0);
+    expect(() => {
+      sessionChild.emit(
+        "error",
+        Object.assign(new Error("spawn xdg-open ENOENT"), { code: "ENOENT" }),
+      );
+    }).not.toThrow();
 
     await expect(serveDaemon(stateDir, { port: 70000 })).rejects.toThrow();
 

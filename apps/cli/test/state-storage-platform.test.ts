@@ -341,6 +341,8 @@ describe("cross-platform state storage preflight", { tags: ["mock"] }, () => {
       verifyStateStorage(path);
     }).not.toThrow();
     expect(getPrivateParent(daemonDir)).toBeDefined();
+    expect(getPrivateParent(daemonDir.toLowerCase())).toBeDefined();
+    expect(getPrivateParent(daemonDir.toUpperCase())).toBeDefined();
     expect(getPrivateParent(unknownDir)).toBeUndefined();
   });
 

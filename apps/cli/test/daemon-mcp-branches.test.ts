@@ -2409,5 +2409,73 @@ describe(
       expect([200, 400]).toContain(batchRes.status);
       await mcpHttp.close();
     });
+
+    it("reaps idle MCP viewports after TTL, disconnects them, and enforces maxViewports capacity", async () => {
+      const { backend, disconnectedViewports } = createStubBackend();
+      const mcpServer = new DaemonMcpServer({
+        backend,
+        enableJsonResponse: true,
+        viewportIdleTimeoutMs: 60,
+        viewportSweepIntervalMs: 25,
+        maxViewports: 2,
+      });
+      const { baseUrl } = await startHttpServer(mcpServer);
+
+      const initClient = (id: number) =>
+        fetch(baseUrl, {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            accept: "application/json, text/event-stream",
+          },
+          body: JSON.stringify({
+            jsonrpc: "2.0",
+            id,
+            method: "initialize",
+            params: {
+              protocolVersion: MCP_APPS_PROTOCOL_VERSION,
+              capabilities: {},
+              clientInfo: { name: `client-${id}`, version: "1.0.0" },
+            },
+          }),
+        });
+
+      const r1 = await initClient(1);
+      const r2 = await initClient(2);
+      expect(r1.status).toBe(200);
+      expect(r2.status).toBe(200);
+      const sid1 = r1.headers.get("mcp-session-id")!;
+      const sid2 = r2.headers.get("mcp-session-id")!;
+      expect(mcpServer.activeViewportCount()).toBe(2);
+
+      // Third client is rejected with 429 while both viewports are fresh.
+      const r3 = await initClient(3);
+      expect(r3.status).toBe(429);
+
+      // Wait beyond idle TTL so both viewports expire and get reaped.
+      await new Promise((resolve) => setTimeout(resolve, 120));
+      expect(mcpServer.hasActiveViewports()).toBe(false);
+      expect(mcpServer.activeViewportCount()).toBe(0);
+      expect(disconnectedViewports).toContain(sid1);
+      expect(disconnectedViewports).toContain(sid2);
+
+      // Expired session ID now returns 404.
+      const staleReq = await fetch(baseUrl, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          accept: "application/json, text/event-stream",
+          "mcp-session-id": sid1,
+        },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 9, method: "tools/list" }),
+      });
+      expect(staleReq.status).toBe(404);
+
+      // New client succeeds once stale slots are reaped.
+      const r4 = await initClient(4);
+      expect(r4.status).toBe(200);
+      expect(mcpServer.activeViewportCount()).toBe(1);
+      await mcpServer.close();
+    });
   },
 );

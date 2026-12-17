@@ -257,6 +257,9 @@ export interface DaemonMcpServerOptions {
   readonly serverInfo?: { readonly name: string; readonly version: string };
   readonly maxBodyBytes?: number;
   readonly enableJsonResponse?: boolean;
+  readonly viewportIdleTimeoutMs?: number;
+  readonly viewportSweepIntervalMs?: number;
+  readonly maxViewports?: number;
 }
 
 const SESSION_UI_META: Record<string, unknown> = {
@@ -1626,11 +1629,17 @@ async function readMcpJsonBody(
   }
 }
 
+const DEFAULT_VIEWPORT_IDLE_TIMEOUT_MS = 15 * 60 * 1000;
+const DEFAULT_MAX_VIEWPORTS = 64;
+
 interface ActiveViewport {
   readonly mcpSessionId: string;
   readonly server: Server;
   readonly transport: StreamableHTTPServerTransport;
   readonly createdAt: string;
+  lastActivityAt: number;
+  activeStreams: number;
+  readonly cleanup: () => void;
 }
 
 export class DaemonMcpServer {
@@ -1641,7 +1650,11 @@ export class DaemonMcpServer {
   };
   private readonly maxBodyBytes: number;
   private readonly enableJsonResponse: boolean;
+  private readonly viewportIdleTimeoutMs: number;
+  private readonly viewportSweepIntervalMs: number;
+  private readonly maxViewports: number;
   private readonly viewports = new Map<string, ActiveViewport>();
+  private sweepTimer: NodeJS.Timeout | undefined;
 
   constructor(options: DaemonMcpServerOptions) {
     this.backend = options.backend;
@@ -1651,13 +1664,100 @@ export class DaemonMcpServer {
     };
     this.maxBodyBytes = options.maxBodyBytes ?? MAX_MCP_BODY_BYTES;
     this.enableJsonResponse = options.enableJsonResponse ?? true;
+    const rawIdle =
+      options.viewportIdleTimeoutMs ?? DEFAULT_VIEWPORT_IDLE_TIMEOUT_MS;
+    this.viewportIdleTimeoutMs =
+      Number.isFinite(rawIdle) && rawIdle >= 0
+        ? Math.floor(rawIdle)
+        : DEFAULT_VIEWPORT_IDLE_TIMEOUT_MS;
+    const defaultSweep =
+      this.viewportIdleTimeoutMs > 0
+        ? Math.min(
+            30_000,
+            Math.max(50, Math.floor(this.viewportIdleTimeoutMs / 4)),
+          )
+        : 0;
+    const rawSweep = options.viewportSweepIntervalMs ?? defaultSweep;
+    this.viewportSweepIntervalMs =
+      Number.isFinite(rawSweep) && rawSweep > 0 ? Math.floor(rawSweep) : 0;
+    const rawMax = options.maxViewports ?? DEFAULT_MAX_VIEWPORTS;
+    this.maxViewports =
+      Number.isFinite(rawMax) && rawMax >= 1
+        ? Math.floor(rawMax)
+        : DEFAULT_MAX_VIEWPORTS;
+  }
+
+  private ensureSweepTimer(): void {
+    if (
+      this.sweepTimer ||
+      this.viewportIdleTimeoutMs <= 0 ||
+      this.viewportSweepIntervalMs <= 0 ||
+      this.viewports.size === 0
+    ) {
+      return;
+    }
+    this.sweepTimer = setInterval(() => {
+      void this.sweepIdleViewports();
+    }, this.viewportSweepIntervalMs);
+    this.sweepTimer.unref();
+  }
+
+  private stopSweepTimer(): void {
+    if (this.sweepTimer) {
+      clearInterval(this.sweepTimer);
+      this.sweepTimer = undefined;
+    }
+  }
+
+  private evictExpiredViewports(now = Date.now()): ActiveViewport[] {
+    if (this.viewportIdleTimeoutMs <= 0 || this.viewports.size === 0) {
+      return [];
+    }
+    const expired: ActiveViewport[] = [];
+    for (const vp of this.viewports.values()) {
+      if (
+        vp.activeStreams === 0 &&
+        now - vp.lastActivityAt >= this.viewportIdleTimeoutMs
+      ) {
+        expired.push(vp);
+      }
+    }
+    for (const vp of expired) {
+      vp.cleanup();
+    }
+    if (this.viewports.size === 0) {
+      this.stopSweepTimer();
+    }
+    return expired;
+  }
+
+  async sweepIdleViewports(now = Date.now()): Promise<number> {
+    const expired = this.evictExpiredViewports(now);
+    if (expired.length === 0) return 0;
+    await Promise.allSettled(
+      expired.map(async (vp) => {
+        await vp.transport.close().catch(() => {});
+        await vp.server.close().catch(() => {});
+      }),
+    );
+    return expired.length;
   }
 
   hasActiveViewports(): boolean {
+    const expired = this.evictExpiredViewports();
+    for (const vp of expired) {
+      void vp.transport.close().catch(() => {});
+      void vp.server.close().catch(() => {});
+    }
     return this.viewports.size > 0;
   }
 
   activeViewportCount(): number {
+    const expired = this.evictExpiredViewports();
+    for (const vp of expired) {
+      void vp.transport.close().catch(() => {});
+      void vp.server.close().catch(() => {});
+    }
     return this.viewports.size;
   }
 
@@ -2817,6 +2917,8 @@ export class DaemonMcpServer {
         return true;
       }
 
+      viewport.lastActivityAt = Date.now();
+
       if (method === "POST") {
         let parsedBody: unknown;
         try {
@@ -2845,6 +2947,28 @@ export class DaemonMcpServer {
           return true;
         }
         await viewport.transport.handleRequest(request, response, parsedBody);
+        viewport.lastActivityAt = Date.now();
+        return true;
+      }
+
+      if (method === "GET") {
+        viewport.activeStreams += 1;
+        let released = false;
+        const releaseStream = () => {
+          if (released) return;
+          released = true;
+          viewport.activeStreams = Math.max(0, viewport.activeStreams - 1);
+          viewport.lastActivityAt = Date.now();
+        };
+        response.once("close", releaseStream);
+        response.once("finish", releaseStream);
+        try {
+          await viewport.transport.handleRequest(request, response);
+        } finally {
+          if (response.writableEnded || response.destroyed) {
+            releaseStream();
+          }
+        }
         return true;
       }
 
@@ -2918,12 +3042,37 @@ export class DaemonMcpServer {
       return true;
     }
 
+    if (this.viewports.size >= this.maxViewports) {
+      await this.sweepIdleViewports();
+    }
+    if (this.viewports.size >= this.maxViewports) {
+      response
+        .writeHead(429, {
+          "content-type": "application/json; charset=utf-8",
+          "cache-control": "no-store",
+        })
+        .end(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            error: {
+              code: -32000,
+              message: `Too many active MCP viewports (max ${this.maxViewports}). Close unused MCP clients and retry.`,
+            },
+            id: null,
+          }),
+        );
+      return true;
+    }
+
     let assignedSessionId: string | undefined;
     let cleanedUp = false;
     const cleanupViewport = (sid: string | undefined) => {
       if (cleanedUp || !sid) return;
       cleanedUp = true;
       this.viewports.delete(sid);
+      if (this.viewports.size === 0) {
+        this.stopSweepTimer();
+      }
       void this.backend.sessionRegistry.onViewportDisconnected(sid);
     };
 
@@ -2933,12 +3082,19 @@ export class DaemonMcpServer {
       enableJsonResponse: this.enableJsonResponse,
       onsessioninitialized: (sid) => {
         assignedSessionId = sid;
+        const now = Date.now();
         this.viewports.set(sid, {
           mcpSessionId: sid,
           server,
           transport,
-          createdAt: new Date().toISOString(),
+          createdAt: new Date(now).toISOString(),
+          lastActivityAt: now,
+          activeStreams: 0,
+          cleanup: () => {
+            cleanupViewport(sid);
+          },
         });
+        this.ensureSweepTimer();
       },
       onsessionclosed: (sid) => {
         cleanupViewport(sid);
@@ -2955,6 +3111,7 @@ export class DaemonMcpServer {
   }
 
   async close(): Promise<void> {
+    this.stopSweepTimer();
     const active = [...this.viewports.values()];
     this.viewports.clear();
     await Promise.allSettled(

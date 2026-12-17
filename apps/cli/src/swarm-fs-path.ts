@@ -124,13 +124,7 @@ export function parseFsReadTarget(
           "Invalid IPAB URI authority; use a registered alias or percent-encoded configuration URL.",
         );
       }
-      try {
-        swarmUrl(authority);
-      } catch {
-        syntax(
-          "Invalid IPAB URI authority; use a registered alias or percent-encoded configuration URL.",
-        );
-      }
+      swarmUrl(authority);
     }
     const rawPath = match[2]!;
     if (/[?#\s]/.test(rawPath)) {

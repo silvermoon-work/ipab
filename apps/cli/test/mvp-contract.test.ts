@@ -31,8 +31,8 @@ describe(
       expect(() => parse(["setup", "--yes"])).toThrow("Unknown command");
     });
     it("prints local alias commands while preserving cross-device JSON references", () => {
-      const name = "issues/Hello #1!'()";
-      const path = "issues/Hello%20%231%21%27%28%29";
+      const name = "issues/Hello 1!'()";
+      const path = "issues/Hello%201%21%27%28%29";
       const reference = `ipab://${encodeURIComponent(url)}/${path}`;
       const matches = [
         { swarm: url, alias: "Work", name, reference, targetCid: cid },
@@ -287,7 +287,7 @@ describe(
       const reference =
         "ipab://https://private:secret@service.example/v1/scope/config/notes";
       expect(() => parseNameReference(reference)).toThrow(
-        /unencoded configuration URL.*entire configuration URL.*each Name path segment.*ipab search/i,
+        /unencoded configuration URL.*entire configuration URL.*each path segment/i,
       );
       expect(() => parseNameReference(reference)).not.toThrow(/secret/);
     });
@@ -299,7 +299,7 @@ describe(
       ["ipab://Work/a%C0%AF", "Malformed percent-encoding in IPAB URI path"],
       ["ipab://Work/a%2fb", "Invalid IPAB URI path separator"],
       ["ipab://Work/a%5Cb", "Invalid IPAB URI path separator"],
-      ["ipab://Work/%2e%2e/b", "Invalid IPAB URI path"],
+      ["ipab://Work/%2e%2e/b", "invalid segment"],
       ["ipab://Work/a?b", "Invalid IPAB URI path"],
       ["ipab://user@Work/a", "Invalid IPAB URI authority"],
       [`ipab://${encodeURIComponent(`${url}?secret`)}/a`, "exact /v1/"],
@@ -317,9 +317,12 @@ describe(
         name: "Apps/Hello",
       });
       expect(
-        parseNameReference("ipab:///documents/hello%20%23%E4%B8%96%E7%95%8C"),
+        parseNameReference("ipab:///documents/hello%20%E4%B8%96%E7%95%8C"),
       ).toEqual({
-        name: "documents/hello #世界",
+        name: "documents/hello 世界",
+      });
+      expect(parseNameReference(`ipab:///${"a".repeat(257)}`)).toEqual({
+        name: "a".repeat(257),
       });
       expect(parseNameReference(cid)).toBeUndefined();
       expect(parseNameReference("reader")).toBeUndefined();
@@ -330,6 +333,7 @@ describe(
         "ipab://work",
         "ipab://work/a?query",
         "ipab://work/a#fragment",
+        "ipab://work/a%23hash",
         "ipab://user@work/a",
         "ipab://work:80/a",
         "ipab:///a b",
@@ -342,7 +346,7 @@ describe(
         "ipab:///a%252fb",
         "ipab:///a%",
         "ipab:///a%C0%AF",
-        `ipab:///${"a".repeat(257)}`,
+        `ipab:///${"a".repeat(1025)}`,
       ])
         expect(() => parseNameReference(reference), reference).toThrow();
     });

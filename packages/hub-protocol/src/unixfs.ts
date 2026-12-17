@@ -44,7 +44,45 @@ async function loadBundleHelpers(): Promise<BundleHelpers> {
 
 const DIRECTORY_DATA = new UnixFS({ type: "directory" }).marshal();
 // eslint-disable-next-line no-control-regex
-const FORBIDDEN_PATH_CHARS = /[\\:%*?"<>|\u0000-\u001f\u007f]/;
+const FORBIDDEN_PATH_CHARS = /[\\:%*?"<>|#\u0000-\u001f\u007f]/u;
+const LONE_SURROGATE_RE =
+  /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/u;
+
+export const MAX_SAFE_PATH_LENGTH = 1024;
+
+export interface ValidateSafeRelativePathOptions {
+  maxLength?: number;
+  onError?: (message: string) => never;
+}
+
+/**
+ * Validates a strict relative `/`-separated path (no leading/trailing slash,
+ * no Windows-illegal characters, no `#`/`%`/`:`/control chars/lone surrogates,
+ * no empty/`.`/`..` or trailing dot/space segments).
+ */
+export function validateSafeRelativePath(
+  path: string,
+  options?: ValidateSafeRelativePathOptions,
+): string {
+  const maxLength = options?.maxLength ?? MAX_SAFE_PATH_LENGTH;
+  const fail: (message: string) => never =
+    options?.onError ?? defaultInvalidPath;
+
+  if (!path) fail("Path must not be empty.");
+  if (path.length > maxLength)
+    fail(`Path exceeds maximum length of ${String(maxLength)} characters.`);
+  if (FORBIDDEN_PATH_CHARS.test(path) || LONE_SURROGATE_RE.test(path))
+    fail(`Path "${path}" contains forbidden characters.`);
+  if (
+    path
+      .split("/")
+      .some(
+        (part) => !part || part === "." || part === ".." || /[. ]$/u.test(part),
+      )
+  )
+    fail(`Path "${path}" contains an invalid segment.`);
+  return path;
+}
 
 export interface NormalizedFsPath {
   /** Normalized relative path; empty string for root "/". */
@@ -82,10 +120,12 @@ export function normalizeSwarmFsPath(
     fail("Path must not be empty.");
   }
 
-  if (input.length > 1024)
-    fail("Path exceeds maximum length of 1024 characters.");
+  if (input.length > MAX_SAFE_PATH_LENGTH)
+    fail(
+      `Path exceeds maximum length of ${String(MAX_SAFE_PATH_LENGTH)} characters.`,
+    );
 
-  if (FORBIDDEN_PATH_CHARS.test(input))
+  if (FORBIDDEN_PATH_CHARS.test(input) || LONE_SURROGATE_RE.test(input))
     fail(`Path "${input}" contains forbidden characters.`);
 
   if (input.includes("//"))

@@ -464,6 +464,17 @@ describe(
       expect(isBuiltinUri("builtin://swarm-explorer")).toBe(true);
       expect(isBuiltinUri("builtin://schema/node-app.v1")).toBe(true);
       expect(isBuiltinUri("builtin://schema/project-template.v1")).toBe(true);
+      for (const reserved of [
+        "builtin://schema",
+        "builtin://app",
+        "builtin://template",
+        "builtin://skill",
+      ]) {
+        expect(isBuiltinUri(reserved)).toBe(false);
+        expect(() => parseBuiltinUri(reserved)).toThrow(
+          expect.objectContaining({ exitCode: 2, code: "INVALID_BUILTIN_URI" }),
+        );
+      }
 
       expect(parseBuiltinUri("builtin://console")).toEqual({
         kind: "app",

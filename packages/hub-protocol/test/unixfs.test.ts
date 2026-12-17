@@ -82,6 +82,8 @@ describe("@ipab/hub-protocol/unixfs (TC-02)", { tags: ["unit"] }, () => {
     expect(() => normalizeSwarmFsPath("docs/a.")).toThrow(HubError);
     expect(() => normalizeSwarmFsPath("docs/a ")).toThrow(HubError);
     expect(() => normalizeSwarmFsPath("docs/a\x00b")).toThrow(HubError);
+    expect(() => normalizeSwarmFsPath("docs/a#b")).toThrow(HubError);
+    expect(() => normalizeSwarmFsPath("docs/\uD800")).toThrow(HubError);
     expect(() => normalizeSwarmFsPath("a".repeat(1025))).toThrow(HubError);
 
     // Custom error callback

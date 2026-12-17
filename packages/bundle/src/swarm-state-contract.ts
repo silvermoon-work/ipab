@@ -1,3 +1,4 @@
+import { isSafeRelativePath } from "./safe-path.js";
 import type { BundleType } from "./types.js";
 
 const artifactCidField = {
@@ -83,21 +84,8 @@ export interface ResolvedSwarmRootPaths {
   templatePath: string;
 }
 
-export function swarmStatePath(value: unknown, limit = 256): string {
-  if (
-    typeof value !== "string" ||
-    !value ||
-    value.length > limit ||
-    /[\\%:*?"<>|]/u.test(value) ||
-    [...value].some(
-      (char) => char.charCodeAt(0) < 32 || char.charCodeAt(0) === 127,
-    ) ||
-    value
-      .split("/")
-      .some(
-        (part) => !part || part === "." || part === ".." || /[. ]$/u.test(part),
-      )
-  )
+export function swarmStatePath(value: unknown, limit = 1024): string {
+  if (typeof value !== "string" || !isSafeRelativePath(value, limit))
     throw new Error("Swarm State requires safe current-Swarm Name paths.");
   return value;
 }

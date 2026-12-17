@@ -85,7 +85,21 @@ describe("onboarding protocol and content", { tags: ["unit"] }, () => {
       uniqueId(),
     ])
       expect(() => canonicalSwarmUrl(invalid)).toThrow();
-    expect(() => formalName("builtin:hello")).toThrow();
+    expect(() => formalName("builtin:hello")).toThrow(
+      expect.objectContaining({ exitCode: 2 }),
+    );
+    const longPath = `${"a".repeat(200)}/${"b".repeat(200)}`;
+    expect(formalName(longPath)).toBe(longPath);
+    expect(parseNameReference(`ipab://local/${longPath}`)).toEqual({
+      swarm: "local",
+      name: longPath,
+    });
+    expect(() => parseNameReference("name:hello")).toThrow(
+      expect.objectContaining({ exitCode: 2 }),
+    );
+    expect(() => formalName("a/b#c")).toThrow(
+      expect.objectContaining({ exitCode: 2 }),
+    );
   });
   it("keeps names as CID links in State and rejects old metadata or malformed publications", async () => {
     const store = IpfsStore.fromClient({

@@ -1,5 +1,6 @@
 import { isMap, isSeq, parseAllDocuments } from "yaml";
 import { ContentBundleError } from "./errors.js";
+import { isSafeRelativePath } from "./safe-path.js";
 import type {
   BundleManifest,
   BundleType,
@@ -35,18 +36,7 @@ export function record(value: unknown): value is Record<string, unknown> {
 }
 
 export function safePath(path: string): string {
-  if (
-    !path ||
-    path.length > 1024 ||
-    path.split("/").some((part) => !part || part === "." || part === "..") ||
-    /[\\:%?#]/u.test(path) ||
-    /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/u.test(
-      path,
-    ) ||
-    [...path].some(
-      (char) => char.charCodeAt(0) < 32 || char.charCodeAt(0) === 127,
-    )
-  )
+  if (!isSafeRelativePath(path, 1024))
     throw new ContentBundleError(
       "PATH_INVALID",
       "Unsafe bundle-relative path.",

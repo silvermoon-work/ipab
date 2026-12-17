@@ -111,6 +111,14 @@ describe("state storage preflight", { tags: ["mock"] }, () => {
           IPAB_STATE_ACTION: "verify",
         },
       });
+      const encodedArg = vi.mocked(execFileSync).mock.calls[0]?.[1]?.[4];
+      expect(typeof encodedArg).toBe("string");
+      const decodedScript = Buffer.from(encodedArg!, "base64").toString(
+        "utf16le",
+      );
+      expect(decodedScript).toContain(
+        "(?:state|console-diagnostics)\\.sqlite-(?:wal|shm|journal)$",
+      );
       vi.mocked(execFileSync).mockImplementation(() => {
         throw new Error("ACL failed");
       });

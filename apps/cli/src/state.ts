@@ -222,11 +222,13 @@ export interface OpenDraftRecord {
 }
 
 export const STATE_SCHEMA_VERSION = 1;
+export const STATE_BUSY_TIMEOUT_MS = 500;
 
 export class State {
   readonly db: DatabaseSync;
   readonly identity: string;
   readonly directory: string;
+  private transactionDepth = 0;
   constructor(
     directory: string,
     private readonly builtins: readonly BuiltinAppEntry[] = [],
@@ -237,7 +239,9 @@ export class State {
     const rawDb = new DatabaseSync(openStateStorage(this.directory, env));
     this.db = wrapDb ? wrapDb(rawDb) : rawDb;
     try {
-      this.db.exec("PRAGMA busy_timeout=5000; PRAGMA synchronous=FULL;");
+      this.db.exec(
+        `PRAGMA busy_timeout=${String(STATE_BUSY_TIMEOUT_MS)}; PRAGMA synchronous=FULL;`,
+      );
       const schemaVersion = Number(
         this.db.prepare("PRAGMA user_version").get()?.user_version ?? 0,
       );
@@ -288,7 +292,11 @@ export class State {
     this.db.close();
   }
   transaction<T>(operation: () => T): T {
+    if (this.transactionDepth > 0) {
+      return operation();
+    }
     this.db.exec("BEGIN IMMEDIATE");
+    this.transactionDepth++;
     try {
       const result = operation();
       this.db.exec("COMMIT");
@@ -300,6 +308,29 @@ export class State {
         // Preserve original write failure if rollback also fails on a broken connection.
       }
       throw error;
+    } finally {
+      this.transactionDepth--;
+    }
+  }
+  readTransaction<T>(operation: () => T): T {
+    if (this.transactionDepth > 0) {
+      return operation();
+    }
+    this.db.exec("BEGIN DEFERRED");
+    this.transactionDepth++;
+    try {
+      const result = operation();
+      this.db.exec("COMMIT");
+      return result;
+    } catch (error) {
+      try {
+        this.db.exec("ROLLBACK");
+      } catch {
+        // Preserve original read failure if rollback also fails on a broken connection.
+      }
+      throw error;
+    } finally {
+      this.transactionDepth--;
     }
   }
   config({ includeSecrets = true }: { includeSecrets?: boolean } = {}): Partial<
@@ -1041,73 +1072,77 @@ export class State {
     params: SessionNoteHistoryParams = {},
   ): SessionNoteHistoryResponse {
     const normalized = normalizeSessionNoteHistoryParams(params);
-    const current = this.getSessionNote(sessionId);
-    const countRow = this.db
-      .prepare(
-        "SELECT COUNT(*) AS count FROM session_note_events WHERE session_id = ?",
-      )
-      .get(sessionId);
-    const totalEvents = Number(countRow?.count ?? 0);
+    return this.readTransaction(() => {
+      const current = this.getSessionNote(sessionId);
+      const countRow = this.db
+        .prepare(
+          "SELECT COUNT(*) AS count FROM session_note_events WHERE session_id = ?",
+        )
+        .get(sessionId);
+      const totalEvents = Number(countRow?.count ?? 0);
 
-    const fetchLimit = normalized.limit + 1;
-    let rawRows: Record<string, unknown>[];
-    if (normalized.order === "desc") {
-      if (normalized.beforeSeq !== undefined) {
+      const fetchLimit = normalized.limit + 1;
+      let rawRows: Record<string, unknown>[];
+      if (normalized.order === "desc") {
+        if (normalized.beforeSeq !== undefined) {
+          rawRows = this.db
+            .prepare(
+              "SELECT seq, created_at, previous_note, next_note FROM session_note_events WHERE session_id = ? AND seq < ? ORDER BY seq DESC LIMIT ?",
+            )
+            .all(sessionId, normalized.beforeSeq, fetchLimit);
+        } else {
+          rawRows = this.db
+            .prepare(
+              "SELECT seq, created_at, previous_note, next_note FROM session_note_events WHERE session_id = ? ORDER BY seq DESC LIMIT ?",
+            )
+            .all(sessionId, fetchLimit);
+        }
+      } else if (normalized.afterSeq !== undefined) {
         rawRows = this.db
           .prepare(
-            "SELECT seq, created_at, previous_note, next_note FROM session_note_events WHERE session_id = ? AND seq < ? ORDER BY seq DESC LIMIT ?",
+            "SELECT seq, created_at, previous_note, next_note FROM session_note_events WHERE session_id = ? AND seq > ? ORDER BY seq ASC LIMIT ?",
           )
-          .all(sessionId, normalized.beforeSeq, fetchLimit);
+          .all(sessionId, normalized.afterSeq, fetchLimit);
       } else {
         rawRows = this.db
           .prepare(
-            "SELECT seq, created_at, previous_note, next_note FROM session_note_events WHERE session_id = ? ORDER BY seq DESC LIMIT ?",
+            "SELECT seq, created_at, previous_note, next_note FROM session_note_events WHERE session_id = ? ORDER BY seq ASC LIMIT ?",
           )
           .all(sessionId, fetchLimit);
       }
-    } else if (normalized.afterSeq !== undefined) {
-      rawRows = this.db
-        .prepare(
-          "SELECT seq, created_at, previous_note, next_note FROM session_note_events WHERE session_id = ? AND seq > ? ORDER BY seq ASC LIMIT ?",
-        )
-        .all(sessionId, normalized.afterSeq, fetchLimit);
-    } else {
-      rawRows = this.db
-        .prepare(
-          "SELECT seq, created_at, previous_note, next_note FROM session_note_events WHERE session_id = ? ORDER BY seq ASC LIMIT ?",
-        )
-        .all(sessionId, fetchLimit);
-    }
 
-    const hasMore = rawRows.length > normalized.limit;
-    const sliced = hasMore ? rawRows.slice(0, normalized.limit) : rawRows;
-    const events: SessionNoteEvent[] = sliced.map((row) => ({
-      seq: Number(row.seq),
-      createdAt: String(row.created_at),
-      previousNote:
-        typeof row.previous_note === "string" ? row.previous_note : null,
-      nextNote: typeof row.next_note === "string" ? row.next_note : null,
-    }));
-    const nextCursorSeq =
-      hasMore && events.length > 0 ? events.at(-1)!.seq : null;
+      const hasMore = rawRows.length > normalized.limit;
+      const sliced = hasMore ? rawRows.slice(0, normalized.limit) : rawRows;
+      const events: SessionNoteEvent[] = sliced.map((row) => ({
+        seq: Number(row.seq),
+        createdAt: String(row.created_at),
+        previousNote:
+          typeof row.previous_note === "string" ? row.previous_note : null,
+        nextNote: typeof row.next_note === "string" ? row.next_note : null,
+      }));
+      const nextCursorSeq =
+        hasMore && events.length > 0 ? events.at(-1)!.seq : null;
 
-    return {
-      sessionId,
-      note: current.note,
-      noteUpdatedAt: current.noteUpdatedAt,
-      noteVersion: current.noteVersion,
-      totalEvents,
-      order: normalized.order,
-      events,
-      nextCursorSeq,
-    };
+      return {
+        sessionId,
+        note: current.note,
+        noteUpdatedAt: current.noteUpdatedAt,
+        noteVersion: current.noteVersion,
+        totalEvents,
+        order: normalized.order,
+        events,
+        nextCursorSeq,
+      };
+    });
   }
   deleteSessionNotes(sessionId: string): void {
-    this.db
-      .prepare("DELETE FROM session_notes WHERE session_id = ?")
-      .run(sessionId);
-    this.db
-      .prepare("DELETE FROM session_note_events WHERE session_id = ?")
-      .run(sessionId);
+    this.transaction(() => {
+      this.db
+        .prepare("DELETE FROM session_notes WHERE session_id = ?")
+        .run(sessionId);
+      this.db
+        .prepare("DELETE FROM session_note_events WHERE session_id = ?")
+        .run(sessionId);
+    });
   }
 }

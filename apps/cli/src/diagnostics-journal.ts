@@ -70,6 +70,8 @@ export interface HubHealthObservation {
 
 export const DIAGNOSTICS_MAX_ENTRIES = 200;
 export const DIAGNOSTICS_MAX_ENTRY_BYTES = 8 * 1024;
+export const DIAGNOSTICS_SCHEMA_VERSION = 1;
+export const DIAGNOSTICS_BUSY_TIMEOUT_MS = 250;
 
 const require = createRequire(import.meta.url);
 
@@ -82,27 +84,47 @@ function openJournalDb(stateDir: string): DatabaseSync {
   mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
   const { DatabaseSync: DbCtor } = require("node:sqlite") as typeof sqlite;
   const db = new DbCtor(path);
-  db.exec(`
-    PRAGMA journal_mode = WAL;
-    PRAGMA synchronous = FULL;
-    PRAGMA busy_timeout = 5000;
-    CREATE TABLE IF NOT EXISTS diagnostics_meta (
-      key TEXT PRIMARY KEY,
-      value TEXT NOT NULL
+  try {
+    db.exec(
+      `PRAGMA busy_timeout = ${String(DIAGNOSTICS_BUSY_TIMEOUT_MS)}; PRAGMA synchronous = FULL;`,
     );
-    CREATE TABLE IF NOT EXISTS diagnostics_events (
-      event_id TEXT PRIMARY KEY,
-      observed_at TEXT NOT NULL,
-      payload TEXT NOT NULL
+    const schemaVersion = Number(
+      (
+        db.prepare("PRAGMA user_version").get() as
+          { user_version?: unknown } | undefined
+      )?.user_version ?? 0,
     );
-    CREATE INDEX IF NOT EXISTS idx_diagnostics_events_order
-      ON diagnostics_events(observed_at DESC, event_id DESC);
-    CREATE TABLE IF NOT EXISTS hub_health_observations (
-      key TEXT PRIMARY KEY,
-      payload TEXT NOT NULL
-    );
-  `);
-  return db;
+    const journalMode = (
+      db.prepare("PRAGMA journal_mode").get() as
+        { journal_mode?: unknown } | undefined
+    )?.journal_mode;
+    if (schemaVersion === DIAGNOSTICS_SCHEMA_VERSION && journalMode === "wal") {
+      return db;
+    }
+    db.exec(`
+      PRAGMA journal_mode = WAL;
+      CREATE TABLE IF NOT EXISTS diagnostics_meta (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS diagnostics_events (
+        event_id TEXT PRIMARY KEY,
+        observed_at TEXT NOT NULL,
+        payload TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_diagnostics_events_order
+        ON diagnostics_events(observed_at DESC, event_id DESC);
+      CREATE TABLE IF NOT EXISTS hub_health_observations (
+        key TEXT PRIMARY KEY,
+        payload TEXT NOT NULL
+      );
+      PRAGMA user_version = ${String(DIAGNOSTICS_SCHEMA_VERSION)};
+    `);
+    return db;
+  } catch (error) {
+    db.close();
+    throw error;
+  }
 }
 
 function truncateUtf8(value: string, maxBytes: number): string {
@@ -233,53 +255,66 @@ export function queryDiagnosticEvents(
   let db: DatabaseSync | undefined;
   try {
     db = openJournalDb(stateDir);
-    const metaRow = db
-      .prepare("SELECT value FROM diagnostics_meta WHERE key = 'coverageStart'")
-      .get() as { value?: unknown } | undefined;
-    const coverageStart =
-      typeof metaRow?.value === "string" ? metaRow.value : null;
-    const countRow = db
-      .prepare("SELECT COUNT(*) AS count FROM diagnostics_events")
-      .get() as { count?: unknown } | undefined;
-    const totalRetained = Number(countRow?.count ?? 0);
+    db.exec("BEGIN DEFERRED");
+    try {
+      const metaRow = db
+        .prepare(
+          "SELECT value FROM diagnostics_meta WHERE key = 'coverageStart'",
+        )
+        .get() as { value?: unknown } | undefined;
+      const coverageStart =
+        typeof metaRow?.value === "string" ? metaRow.value : null;
+      const countRow = db
+        .prepare("SELECT COUNT(*) AS count FROM diagnostics_events")
+        .get() as { count?: unknown } | undefined;
+      const totalRetained = Number(countRow?.count ?? 0);
 
-    const rows = options.cursor
-      ? (db
-          .prepare(
-            `SELECT payload FROM diagnostics_events
-             WHERE observed_at < ? OR (observed_at = ? AND event_id < ?)
-             ORDER BY observed_at DESC, event_id DESC
-             LIMIT ?`,
-          )
-          .all(
-            options.cursor.observedAt,
-            options.cursor.observedAt,
-            options.cursor.eventId,
-            limit + 1,
-          ) as { payload: string }[])
-      : (db
-          .prepare(
-            `SELECT payload FROM diagnostics_events
-             ORDER BY observed_at DESC, event_id DESC
-             LIMIT ?`,
-          )
-          .all(limit + 1) as { payload: string }[]);
+      const rows = options.cursor
+        ? (db
+            .prepare(
+              `SELECT payload FROM diagnostics_events
+               WHERE observed_at < ? OR (observed_at = ? AND event_id < ?)
+               ORDER BY observed_at DESC, event_id DESC
+               LIMIT ?`,
+            )
+            .all(
+              options.cursor.observedAt,
+              options.cursor.observedAt,
+              options.cursor.eventId,
+              limit + 1,
+            ) as { payload: string }[])
+        : (db
+            .prepare(
+              `SELECT payload FROM diagnostics_events
+               ORDER BY observed_at DESC, event_id DESC
+               LIMIT ?`,
+            )
+            .all(limit + 1) as { payload: string }[]);
 
-    const hasMore = rows.length > limit;
-    const slice = hasMore ? rows.slice(0, limit) : rows;
-    const items = slice.map(
-      (row) => JSON.parse(row.payload) as DiagnosticJournalEntry,
-    );
-    const last = items[items.length - 1];
-    return {
-      items,
-      nextCursor:
-        hasMore && last
-          ? { observedAt: last.observedAt, eventId: last.eventId }
-          : null,
-      coverageStart,
-      totalRetained,
-    };
+      db.exec("COMMIT");
+      const hasMore = rows.length > limit;
+      const slice = hasMore ? rows.slice(0, limit) : rows;
+      const items = slice.map(
+        (row) => JSON.parse(row.payload) as DiagnosticJournalEntry,
+      );
+      const last = items[items.length - 1];
+      return {
+        items,
+        nextCursor:
+          hasMore && last
+            ? { observedAt: last.observedAt, eventId: last.eventId }
+            : null,
+        coverageStart,
+        totalRetained,
+      };
+    } catch (error) {
+      try {
+        db.exec("ROLLBACK");
+      } catch {
+        // Preserve original query error.
+      }
+      throw error;
+    }
   } finally {
     db?.close();
   }

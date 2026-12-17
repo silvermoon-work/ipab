@@ -64,7 +64,7 @@ function Check-Path($path) {
     else { $acl = [IO.File]::GetAccessControl($path) }
   }
   catch [IO.FileNotFoundException] {
-    if ($path -match 'state\\.sqlite-(wal|shm|journal)$') { return }
+    if ($path -match '(?:state|console-diagnostics)\\.sqlite-(?:wal|shm|journal)$') { return }
     throw
   }
   if ($acl.GetOwner($sidType).Value -ne $sid.Value) { throw 'Invalid owner' }

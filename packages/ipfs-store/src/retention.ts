@@ -13,9 +13,7 @@ function isSqliteBusyError(error: unknown): boolean {
   if (typeof error !== "object" || error === null) return false;
   const errcode = (error as { errcode?: unknown }).errcode;
   if (typeof errcode === "number" && (errcode & 0xff) === 5) return true;
-  return (
-    error instanceof Error && error.message.includes("database is locked")
-  );
+  return error instanceof Error && error.message.includes("database is locked");
 }
 
 function rollbackAndCloseMutex(mutex: DatabaseSync): void {

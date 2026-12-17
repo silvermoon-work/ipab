@@ -241,8 +241,8 @@ describe(
       let injectedBusyAttempts = 0;
       let rollbackThrown = false;
       let closedCount = 0;
-      const originalExec = DatabaseSync.prototype.exec;
-      const originalClose = DatabaseSync.prototype.close;
+      const originalExec = Reflect.get(DatabaseSync.prototype, "exec");
+      const originalClose = Reflect.get(DatabaseSync.prototype, "close");
       const execSpy = vi
         .spyOn(DatabaseSync.prototype, "exec")
         .mockImplementation(function (this: DatabaseSync, sql: string) {
@@ -257,13 +257,13 @@ describe(
             rollbackThrown = true;
             throw new Error("simulated rollback error");
           }
-          return originalExec.call(this, sql);
+          originalExec.call(this, sql);
         });
       const closeSpy = vi
         .spyOn(DatabaseSync.prototype, "close")
         .mockImplementation(function (this: DatabaseSync) {
           closedCount++;
-          return originalClose.call(this);
+          originalClose.call(this);
         });
       try {
         await retention.registerAsync("arch024-owner", []);
@@ -311,7 +311,7 @@ describe(
         const snapshot = await observing;
         expect(snapshot.pinned).toContain(root);
       } finally {
-        releaseObserve?.();
+        releaseObserve();
         await retention.close();
       }
     });
@@ -394,7 +394,7 @@ describe(
           dbAfterFail.close();
         }
       } finally {
-        releaseOnRetained?.();
+        releaseOnRetained();
         await retention.close();
       }
     });

@@ -9478,67 +9478,71 @@ export class DaemonService {
           LOCAL_SWARM_MUTEX_KEY,
           async () => {
             const ctx = await this.createSwarmContext(
-            (text) => {
-              diagnostic?.(text);
-            },
-            { includeSecrets: false },
-          );
-          try {
-            return await commitSwarmPaths<{
-              unmounted: string[];
-              skipped: Array<{ path: string; reason: "missing" | "modified" }>;
-            }>(ctx, LOCAL_SWARM_URL, {
-              refreshAfterCommit: true,
-              plan: async (planCtx) => {
-                const ops: UnixfsMutation[] = [];
-                const plannedUnmounted: string[] = [];
-                const plannedSkipped: Array<{
+              (text) => {
+                diagnostic?.(text);
+              },
+              { includeSecrets: false },
+            );
+            try {
+              return await commitSwarmPaths<{
+                unmounted: string[];
+                skipped: Array<{
                   path: string;
                   reason: "missing" | "modified";
-                }> = [];
-                for (const rec of candidates) {
-                  const bound = await planCtx.resolve(rec.outputPath);
-                  if (!bound) {
-                    plannedSkipped.push({
-                      path: rec.outputPath,
-                      reason: "missing",
-                    });
-                    continue;
+                }>;
+              }>(ctx, LOCAL_SWARM_URL, {
+                refreshAfterCommit: true,
+                plan: async (planCtx) => {
+                  const ops: UnixfsMutation[] = [];
+                  const plannedUnmounted: string[] = [];
+                  const plannedSkipped: Array<{
+                    path: string;
+                    reason: "missing" | "modified";
+                  }> = [];
+                  for (const rec of candidates) {
+                    const bound = await planCtx.resolve(rec.outputPath);
+                    if (!bound) {
+                      plannedSkipped.push({
+                        path: rec.outputPath,
+                        reason: "missing",
+                      });
+                      continue;
+                    }
+                    const expectedCid = CID.parse(rec.outputCid)
+                      .toV1()
+                      .toString();
+                    if (bound.toV1().toString() !== expectedCid) {
+                      plannedSkipped.push({
+                        path: rec.outputPath,
+                        reason: "modified",
+                      });
+                      continue;
+                    }
+                    ops.push({ op: "delete", path: rec.outputPath });
+                    plannedUnmounted.push(rec.outputPath);
                   }
-                  const expectedCid = CID.parse(rec.outputCid)
-                    .toV1()
-                    .toString();
-                  if (bound.toV1().toString() !== expectedCid) {
-                    plannedSkipped.push({
-                      path: rec.outputPath,
-                      reason: "modified",
-                    });
-                    continue;
+                  if (ops.length === 0) {
+                    return {
+                      kind: "noop",
+                      result: { unmounted: [], skipped: plannedSkipped },
+                    };
                   }
-                  ops.push({ op: "delete", path: rec.outputPath });
-                  plannedUnmounted.push(rec.outputPath);
-                }
-                if (ops.length === 0) {
                   return {
-                    kind: "noop",
-                    result: { unmounted: [], skipped: plannedSkipped },
+                    kind: "commit",
+                    operations: ops,
+                    recursiveRoots: [],
+                    result: {
+                      unmounted: plannedUnmounted,
+                      skipped: plannedSkipped,
+                    },
                   };
-                }
-                return {
-                  kind: "commit",
-                  operations: ops,
-                  recursiveRoots: [],
-                  result: {
-                    unmounted: plannedUnmounted,
-                    skipped: plannedSkipped,
-                  },
-                };
-              },
-            });
-          } finally {
-            await this.finishSwarmContext(ctx);
-          }
-        });
+                },
+              });
+            } finally {
+              await this.finishSwarmContext(ctx);
+            }
+          },
+        );
         unmountedPaths.push(...committed.result.unmounted);
         skippedMountPaths.push(...committed.result.skipped);
         for (const skipped of committed.result.skipped) {

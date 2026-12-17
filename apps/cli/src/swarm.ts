@@ -399,9 +399,7 @@ async function ensureLocalSwarm(
     );
   } finally {
     if (retained) {
-      await context.store
-        .confirmRetained(holdOwner, initRoots)
-        .catch(() => {});
+      await context.store.confirmRetained(holdOwner, initRoots).catch(() => {});
     }
   }
   const { record, inserted } = initResult;
@@ -622,7 +620,7 @@ function localSwarmPointer(context: SwarmContext): BoundHead {
         await context.store.retain(holdOwner, retentionRoots);
         retained = true;
       }
-      let swapped = false;
+      let swapped: boolean;
       try {
         swapped = withState(context, (state) =>
           state.compareAndSwapLocalSwarmHead(expectedCid, {
@@ -2605,7 +2603,9 @@ async function retainDaemonRoots(
       const currentPins = new Set(store.pins());
       const currentDirectPins = new Set(store.directPins());
       if (
-        unique.every((cid) => currentPins.has(CID.parse(cid).toV1().toString())) &&
+        unique.every((cid) =>
+          currentPins.has(CID.parse(cid).toV1().toString()),
+        ) &&
         uniqueDirect.every((cid) =>
           currentDirectPins.has(CID.parse(cid).toV1().toString()),
         )

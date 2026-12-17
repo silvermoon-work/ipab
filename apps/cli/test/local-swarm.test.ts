@@ -1350,12 +1350,18 @@ describe(
         });
 
         const retentionDb = new DatabaseSync(
-          join(work.store.configuration.dataDir, "retention", "retention.sqlite"),
+          join(
+            work.store.configuration.dataDir,
+            "retention",
+            "retention.sqlite",
+          ),
           { readOnly: true },
         );
         try {
           const leakedOwners = retentionDb
-            .prepare("SELECT id, roots FROM owners WHERE id LIKE 'publication:%'")
+            .prepare(
+              "SELECT id, roots FROM owners WHERE id LIKE 'publication:%'",
+            )
             .all();
           expect(leakedOwners).toEqual([]);
           const emptyOwners = retentionDb
@@ -1403,7 +1409,12 @@ describe(
         const callOrder: string[] = [];
         const recoverSpy = vi
           .spyOn(work.store, "recoverOwner")
-          .mockImplementation(async function (this: IpfsStore, owner, roots, opts) {
+          .mockImplementation(async function (
+            this: IpfsStore,
+            owner,
+            roots,
+            opts,
+          ) {
             const list = typeof roots === "function" ? roots() : roots;
             callOrder.push(`recover:${list.length}`);
             return IpfsStore.prototype.recoverOwner.call(
@@ -1415,7 +1426,12 @@ describe(
           });
         const retainSpy = vi
           .spyOn(work.store, "retain")
-          .mockImplementation(async function (this: IpfsStore, owner, roots, opts) {
+          .mockImplementation(async function (
+            this: IpfsStore,
+            owner,
+            roots,
+            opts,
+          ) {
             callOrder.push(`retain:${roots.length}`);
             return IpfsStore.prototype.retain.call(
               work.store,
@@ -1460,7 +1476,11 @@ describe(
         await syncSwarmTemplates(ctx, LOCAL_SWARM_URL, header2);
 
         const retentionDb = new DatabaseSync(
-          join(work.store.configuration.dataDir, "retention", "retention.sqlite"),
+          join(
+            work.store.configuration.dataDir,
+            "retention",
+            "retention.sqlite",
+          ),
           { readOnly: true },
         );
         try {

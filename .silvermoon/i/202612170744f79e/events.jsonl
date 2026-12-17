@@ -1,0 +1,6 @@
+{"at":"2026-12-17T07:44:15.679Z","eventSchemaCid":"bafkreigevpzjuqsea7flnod4thcpkazyq26uzjurq6dxpj6jsotxpgw46e","idea":"202612170744f79e","language":"zh-CN","type":"created"}
+{"alias":"default-session-embed","at":"2026-12-17T07:45:00.000Z","type":"setAlias"}
+{"at":"2026-12-17T07:45:01.000Z","mode":"delegated","object":"requirements","type":"setCheckpointAcceptance"}
+{"at":"2026-12-17T07:45:02.000Z","mode":"delegated","object":"research-scope","type":"setCheckpointAcceptance"}
+{"at":"2026-12-17T07:45:03.000Z","mode":"delegated","object":"technical-spec","type":"setCheckpointAcceptance"}
+{"at":"2026-12-17T07:45:04.000Z","mode":"delegated","object":"test-scope","type":"setCheckpointAcceptance"}

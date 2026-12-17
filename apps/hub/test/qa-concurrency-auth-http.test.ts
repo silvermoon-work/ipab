@@ -1140,6 +1140,7 @@ describe(
         },
       });
 
+      let committedTargetCid = "";
       try {
         await server.engine.mutateMember(owner.publicKey, {
           op: "set",
@@ -1333,6 +1334,7 @@ describe(
         ]);
 
         // Upload validBlk and commit so we can verify persistence across restart
+        committedTargetCid = validBlk.cid.toString();
         await server.engine.putBlocksCar(
           alice.publicKey,
           encodeBlocksToCar([validBlk]),
@@ -1344,7 +1346,7 @@ describe(
               op: "set",
               path: "persisted/a.txt",
               expectedCid: null,
-              targetCid: validBlk.cid.toString(),
+              targetCid: committedTargetCid,
             },
           ],
         });
@@ -1392,8 +1394,34 @@ describe(
         },
       );
       const ready = await readyPromise;
-      // Verify persisted state & idempotency survived restart
+      // Verify persisted state & idempotency survived restart (same payload -> 200; different payload -> 409)
       const replayAfterRestart = await signedFetch({
+        url: ready.url,
+        method: "POST",
+        path: "/v1/fs/mutate",
+        swarmId: init.swarmId,
+        identity: alice,
+        body: {
+          idempotencyKey: "persist-check",
+          ops: [
+            {
+              op: "set",
+              path: "persisted/a.txt",
+              expectedCid: null,
+              targetCid: committedTargetCid,
+            },
+          ],
+        },
+      });
+      expect(replayAfterRestart.status).toBe(200);
+      expect(
+        (await replayAfterRestart.json()) as { seq: number },
+      ).toMatchObject({
+        seq: ready.seq,
+        headCid: ready.headCid,
+      });
+
+      const conflictAfterRestart = await signedFetch({
         url: ready.url,
         method: "POST",
         path: "/v1/fs/mutate",
@@ -1412,13 +1440,11 @@ describe(
           ],
         },
       });
-      expect(replayAfterRestart.status).toBe(200);
+      expect(conflictAfterRestart.status).toBe(409);
       expect(
-        (await replayAfterRestart.json()) as { seq: number },
-      ).toMatchObject({
-        seq: ready.seq,
-        headCid: ready.headCid,
-      });
+        ((await conflictAfterRestart.json()) as { error: { code: string } })
+          .error.code,
+      ).toBe("IDEMPOTENCY_KEY_CONFLICT");
 
       ac.abort();
       expect(await cliServe).toBe(0);

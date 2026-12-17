@@ -14,6 +14,7 @@ import {
   decodeDagCborBlock,
   encodeBlocksToCar,
   encodeDagCborBlock,
+  hashFsMutationOps,
   normalizeHubUrl,
   parseHubPermissions,
   sha256Hex,
@@ -46,9 +47,21 @@ describe("@ipab/hub-protocol (TC-01)", { tags: ["unit"] }, () => {
     const b = canonicalJson({ nested: [{ a: 2, z: 1 }], a: 1, b: 2 });
     expect(a).toBe(b);
     expect(canonicalJson(null)).toBe("null");
+    expect(() => canonicalJson(Number.NaN)).toThrow(HubError);
+    expect(() => canonicalJson(Number.POSITIVE_INFINITY)).toThrow(HubError);
+    expect(() => canonicalJson(Number.NEGATIVE_INFINITY)).toThrow(HubError);
+    expect(() => canonicalJson(undefined)).toThrow(HubError);
+    expect(() => canonicalJson([1, undefined])).toThrow(HubError);
     expect(sha256Hex(new TextEncoder().encode("hello"))).toBe(
       "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824",
     );
+    const h1 = hashFsMutationOps([
+      { op: "set", path: "docs/a.txt", expectedCid: null, targetCid: "bafy1" },
+    ]);
+    const h2 = hashFsMutationOps([
+      { op: "set", path: "docs/b.txt", expectedCid: null, targetCid: "bafy1" },
+    ]);
+    expect(h1).not.toBe(h2);
   });
 
   it("normalizes Hub URLs and rejects invalid URLs", () => {
@@ -235,6 +248,27 @@ describe("@ipab/hub-protocol (TC-01)", { tags: ["unit"] }, () => {
         nowMs: now,
       }),
     ).rejects.toThrow(HubError);
+    // Reject duplicate and unknown Authorization header parameters
+    await expect(
+      verifyHubHttpRequestSignature({
+        authorizationHeader: `${header}, extra="1"`,
+        method: "POST",
+        pathAndQuery: "/v1/fs/mutate",
+        swarmId: "0123456789abcdef",
+        bodyBytes,
+        nowMs: now,
+      }),
+    ).rejects.toMatchObject({ status: 401, code: "UNAUTHORIZED" });
+    await expect(
+      verifyHubHttpRequestSignature({
+        authorizationHeader: `${header}, nonce="nonce-1"`,
+        method: "POST",
+        pathAndQuery: "/v1/fs/mutate",
+        swarmId: "0123456789abcdef",
+        bodyBytes,
+        nowMs: now,
+      }),
+    ).rejects.toMatchObject({ status: 401, code: "UNAUTHORIZED" });
   });
 
   it("enforces NonceReplayCache TTL expiration and capacity eviction", async () => {

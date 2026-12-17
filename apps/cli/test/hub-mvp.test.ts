@@ -3821,6 +3821,47 @@ describe(
       await expect(
         nonObjLimitsClient.fetchVerifiedInfo(),
       ).rejects.toMatchObject({ status: 400, code: "INVALID_REQUEST" });
+
+      // ARCH-006: fetchVerifiedInfo rejects rolled-back seq, same-seq conflicting headCid, and stale/invalid signedAt
+      const freshVerified = await bigClient.fetchVerifiedInfo();
+      const rollbackSeqClient = clientFor(
+        bigHub.server,
+        owner,
+        member,
+        join(bigHub.root, "rollback-seq"),
+        { knownSeq: freshVerified.info.seq + 1 },
+      );
+      await expect(
+        rollbackSeqClient.fetchVerifiedInfo(),
+      ).rejects.toMatchObject({ status: 409, code: "HEAD_ROLLBACK" });
+
+      const conflictHeadClient = clientFor(
+        bigHub.server,
+        owner,
+        member,
+        join(bigHub.root, "conflict-head"),
+        {
+          knownSeq: freshVerified.info.seq,
+          knownHeadCid:
+            "bafkreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku",
+        },
+      );
+      await expect(
+        conflictHeadClient.fetchVerifiedInfo(),
+      ).rejects.toMatchObject({ status: 409, code: "HEAD_ROLLBACK" });
+
+      const staleSignedAtClient = clientFor(
+        bigHub.server,
+        owner,
+        member,
+        join(bigHub.root, "stale-signed-at"),
+        {
+          now: () => Date.now() + 10 * 60 * 1000,
+        },
+      );
+      await expect(
+        staleSignedAtClient.fetchVerifiedInfo(),
+      ).rejects.toMatchObject({ status: 401, code: "UNAUTHORIZED" });
     });
 
     it("covers hub-cli.ts hub init, hub serve, hub ui, connect, and membership admin human outputs", async () => {

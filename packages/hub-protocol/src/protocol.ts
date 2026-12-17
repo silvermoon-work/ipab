@@ -180,8 +180,26 @@ export class HubError extends Error {
 }
 
 export function canonicalJson(value: unknown): string {
-  if (value === null || typeof value !== "object") {
+  if (value === null) return "null";
+  if (typeof value === "number") {
+    if (!Number.isFinite(value)) {
+      throw new HubError(
+        400,
+        "INVALID_REQUEST",
+        "Non-finite numbers are not allowed in canonical JSON.",
+      );
+    }
     return JSON.stringify(value);
+  }
+  if (typeof value === "boolean" || typeof value === "string") {
+    return JSON.stringify(value);
+  }
+  if (typeof value !== "object") {
+    throw new HubError(
+      400,
+      "INVALID_REQUEST",
+      `Unsupported value type "${typeof value}" in canonical JSON.`,
+    );
   }
   if (Array.isArray(value)) {
     return `[${value.map((item) => canonicalJson(item)).join(",")}]`;
@@ -194,6 +212,10 @@ export function canonicalJson(value: unknown): string {
     (key) => `${JSON.stringify(key)}:${canonicalJson(record[key])}`,
   );
   return `{${entries.join(",")}}`;
+}
+
+export function hashFsMutationOps(ops: readonly HubFsMutationOp[]): string {
+  return sha256Hex(new TextEncoder().encode(canonicalJson(ops)));
 }
 
 export function normalizeHubUrl(raw: string): string {
@@ -368,6 +390,7 @@ export async function verifyHubHttpRequestSignature(input: {
       "Missing or invalid Authorization header.",
     );
   }
+  const allowedParams = new Set(["key", "ts", "nonce", "sig"]);
   const params: Record<string, string> = {};
   const rest = raw.slice("IPAB-Ed25519 ".length);
   for (const part of rest.split(",")) {
@@ -379,7 +402,15 @@ export async function verifyHubHttpRequestSignature(input: {
         "Malformed Authorization header parameters.",
       );
     }
-    params[match[1]!] = match[2]!;
+    const paramName = match[1]!;
+    if (!allowedParams.has(paramName) || Object.hasOwn(params, paramName)) {
+      throw new HubError(
+        401,
+        "UNAUTHORIZED",
+        "Duplicate or unknown Authorization header parameter.",
+      );
+    }
+    params[paramName] = match[2]!;
   }
   const { key, ts: tsStr, nonce, sig } = params;
   if (

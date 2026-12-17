@@ -1085,5 +1085,135 @@ describe(
         await server.close();
       }
     });
+
+    it("rejects idempotencyKey reuse with different ops (409 IDEMPOTENCY_KEY_CONFLICT) and isolates member quotas (ARCH-006)", async () => {
+      const dir = await makeTempDir();
+      const hubDir = join(dir, "hub-idem");
+      const owner = await createIdentity();
+      const alice = await createIdentity();
+      const bob = await createIdentity();
+
+      const init = await initHub({
+        hubDir,
+        name: "Idem Hub",
+        ownerIdentity: owner,
+      });
+      const server = await startHubServer({
+        hubDir,
+        host: "127.0.0.1",
+        port: 0,
+      });
+
+      try {
+        await server.engine.mutateMember(owner.publicKey, {
+          op: "set",
+          publicKey: alice.publicKey,
+          permissions: ["write"],
+        });
+        await server.engine.mutateMember(owner.publicKey, {
+          op: "set",
+          publicKey: bob.publicKey,
+          permissions: ["write"],
+        });
+
+        const b1 = await rawBlock("payload-1");
+        const b2 = await rawBlock("payload-2");
+        await server.engine.putBlocksCar(
+          alice.publicKey,
+          encodeBlocksToCar([b1, b2]),
+        );
+
+        const firstOps = [
+          {
+            op: "set" as const,
+            path: "docs/a.txt",
+            expectedCid: null,
+            targetCid: b1.cid.toString(),
+          },
+        ];
+        const firstRes = await signedFetch({
+          url: server.url,
+          method: "POST",
+          path: "/v1/fs/mutate",
+          swarmId: init.swarmId,
+          identity: alice,
+          body: { idempotencyKey: "k-shared", ops: firstOps },
+        });
+        expect(firstRes.status).toBe(200);
+        const firstReceipt = (await firstRes.json()) as {
+          seq: number;
+          headCid: string;
+        };
+
+        // Replaying exact same ops returns the original receipt
+        const replayRes = await signedFetch({
+          url: server.url,
+          method: "POST",
+          path: "/v1/fs/mutate",
+          swarmId: init.swarmId,
+          identity: alice,
+          body: { idempotencyKey: "k-shared", ops: firstOps },
+        });
+        expect(replayRes.status).toBe(200);
+        expect(await replayRes.json()).toEqual(firstReceipt);
+
+        // Reusing same idempotencyKey with different ops is rejected with 409 IDEMPOTENCY_KEY_CONFLICT
+        const conflictRes = await signedFetch({
+          url: server.url,
+          method: "POST",
+          path: "/v1/fs/mutate",
+          swarmId: init.swarmId,
+          identity: alice,
+          body: {
+            idempotencyKey: "k-shared",
+            ops: [
+              {
+                op: "set",
+                path: "docs/b.txt",
+                expectedCid: null,
+                targetCid: b2.cid.toString(),
+              },
+            ],
+          },
+        });
+        expect(conflictRes.status).toBe(409);
+        const conflictErr = (await conflictRes.json()) as {
+          error: { code: string };
+        };
+        expect(conflictErr.error.code).toBe("IDEMPOTENCY_KEY_CONFLICT");
+
+        // Per-member quota isolation: Bob flooding 140 keys does NOT evict Alice's key
+        for (let i = 0; i < 140; i++) {
+          const blk = await rawBlock(`bob-flood-${i}`);
+          await server.engine.putBlocksCar(
+            bob.publicKey,
+            encodeBlocksToCar([blk]),
+          );
+          await server.engine.mutateFs(bob.publicKey, {
+            idempotencyKey: `bob-flood-${i}`,
+            ops: [
+              {
+                op: "set",
+                path: `flood/f-${i}.txt`,
+                expectedCid: null,
+                targetCid: blk.cid.toString(),
+              },
+            ],
+          });
+        }
+        const aliceReplayAfterFlood = await signedFetch({
+          url: server.url,
+          method: "POST",
+          path: "/v1/fs/mutate",
+          swarmId: init.swarmId,
+          identity: alice,
+          body: { idempotencyKey: "k-shared", ops: firstOps },
+        });
+        expect(aliceReplayAfterFlood.status).toBe(200);
+        expect(await aliceReplayAfterFlood.json()).toEqual(firstReceipt);
+      } finally {
+        await server.close();
+      }
+    });
   },
 );

@@ -614,6 +614,10 @@ export class DaemonHubManager {
       cacheDir: this.cacheDir,
       ...(entry.swarmId ? { swarmId: entry.swarmId } : {}),
       knownAuthorityEpoch: entry.knownAuthorityEpoch,
+      ...(entry.lastSeq !== undefined ? { knownSeq: entry.lastSeq } : {}),
+      ...(entry.lastHeadCid !== undefined
+        ? { knownHeadCid: entry.lastHeadCid }
+        : {}),
       ...(this.fetchImpl ? { fetchImpl: this.fetchImpl } : {}),
       onObservation: (obs) => {
         const now = new Date().toISOString();
@@ -697,6 +701,15 @@ export class DaemonHubManager {
               await this.mutex.run(HUB_REGISTRY_LOCK, async () => {
                 const current =
                   (await getHubSwarm(this.stateDir, entry.alias)) ?? entry;
+                const keepExistingHead =
+                  current.lastSeq !== undefined &&
+                  verified.seq < current.lastSeq;
+                const nextSeq = keepExistingHead
+                  ? current.lastSeq
+                  : verified.seq;
+                const nextHeadCid = keepExistingHead
+                  ? current.lastHeadCid
+                  : verified.headCid;
                 await saveHubSwarm(this.stateDir, {
                   ...current,
                   swarmId: verified.swarmId,
@@ -704,8 +717,10 @@ export class DaemonHubManager {
                     current.knownAuthorityEpoch,
                     verified.authorityEpoch,
                   ),
-                  lastSeq: verified.seq,
-                  lastHeadCid: verified.headCid,
+                  ...(nextSeq !== undefined ? { lastSeq: nextSeq } : {}),
+                  ...(nextHeadCid !== undefined
+                    ? { lastHeadCid: nextHeadCid }
+                    : {}),
                 });
               });
             },
@@ -838,6 +853,12 @@ export class DaemonHubManager {
         cacheDir: this.cacheDir,
         ...(pinnedSwarmId ? { swarmId: pinnedSwarmId } : {}),
         knownAuthorityEpoch: preExisting?.knownAuthorityEpoch ?? 1,
+        ...(preExisting?.lastSeq !== undefined
+          ? { knownSeq: preExisting.lastSeq }
+          : {}),
+        ...(preExisting?.lastHeadCid !== undefined
+          ? { knownHeadCid: preExisting.lastHeadCid }
+          : {}),
         ...(this.fetchImpl ? { fetchImpl: this.fetchImpl } : {}),
       });
 

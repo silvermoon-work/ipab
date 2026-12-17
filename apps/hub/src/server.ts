@@ -48,6 +48,7 @@ import {
   decodeDagCborBlock,
   encodeBlocksToCar,
   encodeDagCborBlock,
+  hashFsMutationOps,
   parseHubPermissions,
   signHubAuthority,
   signHubHeadAttestation,
@@ -88,6 +89,13 @@ const DEFAULT_PROTECTED_ROOT_FILES = new Set([
   "data.json",
 ]);
 
+const MAX_IDEMPOTENCY_PER_MEMBER = 128;
+const MAX_IDEMPOTENCY_GLOBAL = 2048;
+
+interface PersistedIdempotencyEntry extends HubHeadReceipt {
+  requestHash?: string;
+}
+
 interface PersistedHubState {
   v: 1;
   swarmId: string;
@@ -98,7 +106,7 @@ interface PersistedHubState {
   headCid: string;
   maxHistory: number;
   pendingRequests: HubPendingRequest[];
-  idempotency: Record<string, HubHeadReceipt>;
+  idempotency: Record<string, PersistedIdempotencyEntry>;
 }
 
 export interface InitHubOptions {
@@ -436,6 +444,58 @@ export class HubEngine {
 
   private async saveState(): Promise<void> {
     await atomicWriteJson(this.statePath, this.state);
+  }
+
+  private recordIdempotencyEntry(
+    callerPublicKey: string,
+    scopedKey: string,
+    receipt: HubHeadReceipt,
+    requestHash: string,
+  ): void {
+    this.state.idempotency[scopedKey] = {
+      seq: receipt.seq,
+      headCid: receipt.headCid,
+      requestHash,
+    };
+    const memberPrefix = `${callerPublicKey}:`;
+    const memberKeys = Object.keys(this.state.idempotency).filter((key) =>
+      key.startsWith(memberPrefix),
+    );
+    if (memberKeys.length > MAX_IDEMPOTENCY_PER_MEMBER) {
+      for (const old of memberKeys.slice(
+        0,
+        memberKeys.length - MAX_IDEMPOTENCY_PER_MEMBER,
+      )) {
+        delete this.state.idempotency[old];
+      }
+    }
+    const allKeys = Object.keys(this.state.idempotency);
+    if (allKeys.length > MAX_IDEMPOTENCY_GLOBAL) {
+      const byMember = new Map<string, string[]>();
+      for (const key of allKeys) {
+        const sep = key.indexOf(":");
+        const member = sep === -1 ? key : key.slice(0, sep);
+        let list = byMember.get(member);
+        if (!list) {
+          list = [];
+          byMember.set(member, list);
+        }
+        list.push(key);
+      }
+      let excess = allKeys.length - MAX_IDEMPOTENCY_GLOBAL;
+      while (excess > 0) {
+        let largestList: string[] | undefined;
+        for (const list of byMember.values()) {
+          if (!largestList || list.length > largestList.length) {
+            largestList = list;
+          }
+        }
+        if (!largestList || largestList.length === 0) break;
+        const oldest = largestList.shift()!;
+        delete this.state.idempotency[oldest];
+        excess -= 1;
+      }
+    }
   }
 
   private async loadHeadAndSnapshot(): Promise<{
@@ -1280,12 +1340,28 @@ export class HubEngine {
       }
     }
 
+    const requestHash = hashFsMutationOps(parsedOps.map(({ op }) => op));
+
     return this.withWriteLock(async () => {
       await this.requireMember(callerPublicKey, "write");
       const scopedKey = `${callerPublicKey}:${idempotencyKey}`;
       const existingReceipt = this.state.idempotency[scopedKey];
       if (existingReceipt) {
-        return existingReceipt;
+        if (
+          existingReceipt.requestHash !== undefined &&
+          existingReceipt.requestHash !== requestHash
+        ) {
+          throw new HubError(
+            409,
+            "IDEMPOTENCY_KEY_CONFLICT",
+            "Idempotency key was already used with a different mutation payload.",
+            { idempotencyKey },
+          );
+        }
+        return {
+          seq: existingReceipt.seq,
+          headCid: existingReceipt.headCid,
+        };
       }
 
       return this.withReadStore(async (reader) => {
@@ -1373,13 +1449,12 @@ export class HubEngine {
         for (const committedCid of visited) {
           this.stagedBlocks.delete(committedCid);
         }
-        this.state.idempotency[scopedKey] = receipt;
-        const keys = Object.keys(this.state.idempotency);
-        if (keys.length > 512) {
-          for (const old of keys.slice(0, keys.length - 512)) {
-            delete this.state.idempotency[old];
-          }
-        }
+        this.recordIdempotencyEntry(
+          callerPublicKey,
+          scopedKey,
+          receipt,
+          requestHash,
+        );
         await this.saveState();
         return receipt;
       });

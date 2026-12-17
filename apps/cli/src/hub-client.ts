@@ -11,6 +11,7 @@ import { IpfsStore, type IpfsClient } from "@ipab/ipfs-store";
 import { HostError } from "./errors.js";
 import { exportFsTarget, type FsExportResult } from "./fs-export.js";
 import {
+  AUTH_TIMESTAMP_SKEW_MS,
   DEFAULT_HUB_LIMITS,
   MAX_CLIENT_BATCH_BYTES,
   MAX_CLIENT_BATCH_CIDS,
@@ -103,6 +104,10 @@ export interface HubClientOptions {
   cacheDir: string;
   swarmId?: string;
   knownAuthorityEpoch?: number;
+  knownSeq?: number;
+  knownHeadCid?: string;
+  now?: () => number;
+  maxInfoClockSkewMs?: number;
   fetchImpl?: typeof fetch;
   onVerifiedHead?: (state: {
     swarmId: string;
@@ -439,6 +444,10 @@ export class HubClient {
   private pinnedSwarmId: string | undefined;
   private sessionSwarmId: string | undefined;
   knownAuthorityEpoch: number;
+  knownSeq: number | undefined;
+  knownHeadCid: string | undefined;
+  private readonly now: () => number;
+  private readonly maxInfoClockSkewMs: number;
   private readonly fetchImpl: typeof fetch;
   private readonly onVerifiedHead:
     | ((state: {
@@ -458,6 +467,11 @@ export class HubClient {
     this.cacheDir = options.cacheDir;
     this.pinnedSwarmId = options.swarmId;
     this.knownAuthorityEpoch = options.knownAuthorityEpoch ?? 1;
+    this.knownSeq = options.knownSeq;
+    this.knownHeadCid = options.knownHeadCid;
+    this.now = options.now ?? (() => Date.now());
+    this.maxInfoClockSkewMs =
+      options.maxInfoClockSkewMs ?? AUTH_TIMESTAMP_SKEW_MS;
     this.fetchImpl = options.fetchImpl ?? globalThis.fetch;
     this.onVerifiedHead = options.onVerifiedHead;
     this.onObservation = options.onObservation;
@@ -711,6 +725,8 @@ export class HubClient {
 
   async fetchVerifiedInfo(options?: {
     knownAuthorityEpoch?: number;
+    knownSeq?: number;
+    knownHeadCid?: string;
     signal?: AbortSignal;
   }): Promise<VerifiedHubInfo> {
     const info = await this.getInfo(options?.signal);
@@ -730,6 +746,55 @@ export class HubClient {
         "UNAUTHORIZED",
         `Hub swarmId mismatch: expected ${this.pinnedSwarmId}, got ${info.swarmId}.`,
       );
+    }
+    if (!Number.isSafeInteger(info.seq) || info.seq < 1) {
+      throw new HubError(
+        400,
+        "INVALID_REQUEST",
+        "Hub /v1/info seq must be a positive safe integer.",
+      );
+    }
+    const signedAtMs =
+      typeof info.signedAt === "string" ? Date.parse(info.signedAt) : Number.NaN;
+    if (
+      !Number.isFinite(signedAtMs) ||
+      Math.abs(this.now() - signedAtMs) > this.maxInfoClockSkewMs
+    ) {
+      throw new HubError(
+        401,
+        "UNAUTHORIZED",
+        "Hub /v1/info signedAt timestamp is invalid or outside the allowed freshness window.",
+      );
+    }
+    const minSeq = options?.knownSeq ?? this.knownSeq;
+    const expectedHeadCid =
+      options?.knownHeadCid ??
+      (options?.knownSeq !== undefined ? undefined : this.knownHeadCid);
+    if (minSeq !== undefined) {
+      if (info.seq < minSeq) {
+        throw new HubError(
+          409,
+          "HEAD_ROLLBACK",
+          `Hub HEAD rollback detected: received seq ${info.seq}, known >= ${minSeq}.`,
+          { seq: info.seq, knownSeq: minSeq },
+        );
+      }
+      if (
+        info.seq === minSeq &&
+        expectedHeadCid !== undefined &&
+        info.headCid !== expectedHeadCid
+      ) {
+        throw new HubError(
+          409,
+          "HEAD_ROLLBACK",
+          `Hub HEAD conflict detected at seq ${info.seq}: expected ${expectedHeadCid}, got ${info.headCid}.`,
+          {
+            seq: info.seq,
+            expectedHeadCid,
+            actualHeadCid: info.headCid,
+          },
+        );
+      }
     }
 
     const { store } = this.createHubStore();
@@ -824,6 +889,10 @@ export class HubClient {
         this.knownAuthorityEpoch,
         authority.authorityEpoch,
       );
+      if (this.knownSeq === undefined || info.seq >= this.knownSeq) {
+        this.knownSeq = info.seq;
+        this.knownHeadCid = info.headCid;
+      }
       await this.onVerifiedHead?.({
         swarmId: info.swarmId,
         authorityEpoch: authority.authorityEpoch,

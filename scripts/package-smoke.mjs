@@ -150,19 +150,54 @@ for (const name of names) {
     assert.equal(result.status, 0, result.stderr);
     assert.equal(result.stdout.trim(), pkg.version);
     if (name === "@ipab/cli") {
-      const { readCar } = await import(
-        new URL(
-          "./dist/authoring.js",
-          new URL(`./node_modules/${name}/`, import.meta.url),
-        )
+      const skillCarPath = join(
+        "node_modules",
+        name,
+        "dist",
+        "builtins",
+        "skill.ipab.car",
       );
+      const inspectRes = spawnSync(
+        process.execPath,
+        [
+          join("node_modules", name, entry),
+          "bundle",
+          "inspect",
+          skillCarPath,
+          "--json",
+        ],
+        { encoding: "utf8", shell: false, timeout: 30_000 },
+      );
+      if (inspectRes.error) throw inspectRes.error;
+      assert.equal(inspectRes.status, 0, inspectRes.stderr);
+      const inspected = JSON.parse(inspectRes.stdout);
+      assert.equal(inspected.kind, "content-bundle");
+      assert.equal(inspected.sourceKind, "car");
+      assert.equal(inspected.manifest?.entry, "SKILL.md");
+      assert.equal(inspected.validation?.entry?.status, "validated");
+
+      const { decodeBlocksFromCar } = await import("@ipab/hub-protocol");
       const { openBundle } = await import("@ipab/bundle");
-      const seed = await readCar(
-        join("node_modules", name, "dist", "builtins", "skill.ipab.car"),
-        {},
+      const blocks = await decodeBlocksFromCar(await readFile(skillCarPath), {
+        maxBlockBytes: 2 * 1024 * 1024,
+        maxBatchCids: 1024,
+      });
+      const blockMap = new Map(
+        blocks.map((block) => [block.cid.toV1().toString(), block.bytes]),
       );
-      const skill = await openBundle(seed.root, {
-        resolveCid: seed.resolveCid,
+      const rootBlock = blocks.find(
+        (block) => block.cid.toV1().toString() === inspected.cid,
+      );
+      assert.ok(
+        rootBlock,
+        "skill.ipab.car must contain the inspected root CID",
+      );
+      const skill = await openBundle(rootBlock.cid, {
+        resolveCid: async (cid) => {
+          const bytes = blockMap.get(cid.toV1().toString());
+          if (!bytes) throw new Error(`Missing block ${cid.toString()}`);
+          return bytes;
+        },
       });
       assert.equal(skill.manifest.entry, "SKILL.md");
       assert.equal(skill.validation.status, "validated");

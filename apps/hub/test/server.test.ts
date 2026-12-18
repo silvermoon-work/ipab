@@ -33,7 +33,6 @@ import {
   DEFAULT_SWARM_SKILL_PATH,
   DEFAULT_SWARM_TEMPLATE_PATH,
   SWARM_ROOT_SCHEMA_CID,
-  artifactType,
   parseSwarmRootState,
 } from "@ipab/bundle/swarm-state";
 import { IpfsStore } from "@ipab/ipfs-store";
@@ -1354,7 +1353,7 @@ describe(
       }
     });
 
-    it("enforces Artifact/App JSON CID closure in verifyBlockClosurePresent and gc, aborts gc on missing blocks, and persists staging across restart (ARCH-009)", async () => {
+    it("enforces App JSON CID closure in verifyBlockClosurePresent and gc, aborts gc on missing blocks, and persists staging across restart (ARCH-009)", async () => {
       const dir = await makeTempDir();
       const hubDir = join(dir, "hub-arch009");
       const localStoreDir = join(dir, "local-store");
@@ -1411,13 +1410,10 @@ describe(
       };
       const plainType: BundleType = { contentType: "application/json" };
 
-      // Build Artifact v2 -> { value: App Bundle (source.cid -> Source Bundle), previous: Artifact v1 (value -> Content v1) }
+      // Build App Bundle (source.cid -> Source Bundle)
       const localStore = new IpfsStore({ dataDir: localStoreDir });
       let sourceCid: string;
-      let contentV1Cid: string;
-      let artifactV1Cid: string;
       let appCid: string;
-      let artifactV2Cid: string;
       const collectDagOnly = async (
         rootCidStr: string,
       ): Promise<Array<{ cid: CID; bytes: Uint8Array }>> => {
@@ -1441,19 +1437,12 @@ describe(
       };
 
       let blocksByBundle: {
-        artifactV2: Array<{ cid: CID; bytes: Uint8Array }>;
+        appOnly: Array<{ cid: CID; bytes: Uint8Array }>;
         all: Array<{ cid: CID; bytes: Uint8Array }>;
       };
       try {
         sourceCid = await createJsonBundle(localStore, plainType, {
           sourceCode: "console.log('hi')",
-        });
-        contentV1Cid = await createJsonBundle(localStore, plainType, {
-          v: 1,
-        });
-        artifactV1Cid = await createJsonBundle(localStore, artifactType, {
-          value: contentV1Cid,
-          timestamp: "2026-12-17T00:00:00.000Z",
         });
         appCid = await createJsonBundle(localStore, appBundleType, {
           name: "demo-app",
@@ -1461,25 +1450,14 @@ describe(
           entry: "index.js",
           source: { cid: sourceCid },
         });
-        artifactV2Cid = await createJsonBundle(localStore, artifactType, {
-          value: appCid,
-          previous: artifactV1Cid,
-          timestamp: "2026-12-17T00:01:00.000Z",
-        });
         const allMap = new Map<string, { cid: CID; bytes: Uint8Array }>();
-        for (const root of [
-          sourceCid,
-          contentV1Cid,
-          artifactV1Cid,
-          appCid,
-          artifactV2Cid,
-        ]) {
+        for (const root of [sourceCid, appCid]) {
           for (const blk of await collectDagOnly(root)) {
             allMap.set(blk.cid.toString(), blk);
           }
         }
         blocksByBundle = {
-          artifactV2: await collectDagOnly(artifactV2Cid),
+          appOnly: await collectDagOnly(appCid),
           all: [...allMap.values()],
         };
       } finally {
@@ -1496,21 +1474,21 @@ describe(
       });
 
       try {
-        // 1. Uploading ONLY Artifact v2 without referenced value/previous/source blocks -> 422 MISSING_BLOCKS
+        // 1. Uploading ONLY App without referenced source.cid blocks -> 422 MISSING_BLOCKS
         await server.engine.putBlocksCar(
           owner.publicKey,
-          encodeBlocksToCar(blocksByBundle.artifactV2),
+          encodeBlocksToCar(blocksByBundle.appOnly),
         );
         let missingErr: unknown;
         try {
           await server.engine.mutateFs(owner.publicKey, {
-            idempotencyKey: "missing-artifact-refs",
+            idempotencyKey: "missing-app-refs",
             ops: [
               {
                 op: "set",
                 path: "releases/app",
                 expectedCid: null,
-                targetCid: artifactV2Cid,
+                targetCid: appCid,
               },
             ],
           });
@@ -1521,22 +1499,21 @@ describe(
         const missingHubErr = missingErr as HubError;
         expect(missingHubErr.status).toBe(422);
         expect(missingHubErr.code).toBe("MISSING_BLOCKS");
-        expect(missingHubErr.details?.missingCids).toContain(appCid);
-        expect(missingHubErr.details?.missingCids).toContain(artifactV1Cid);
+        expect(missingHubErr.details?.missingCids).toContain(sourceCid);
 
-        // 2. Upload all referenced blocks -> mutateFs succeeds and ALL JSON-referenced payloads survive GC
+        // 2. Upload all referenced blocks -> mutateFs succeeds and App + Source payloads survive GC
         await server.engine.putBlocksCar(
           owner.publicKey,
           encodeBlocksToCar(blocksByBundle.all),
         );
         await server.engine.mutateFs(owner.publicKey, {
-          idempotencyKey: "complete-artifact-refs",
+          idempotencyKey: "complete-app-refs",
           ops: [
             {
               op: "set",
               path: "releases/app",
               expectedCid: null,
-              targetCid: artifactV2Cid,
+              targetCid: appCid,
             },
           ],
         });
@@ -1547,27 +1524,14 @@ describe(
           encodeBlocksToCar([orphan]),
         );
 
-        // Expire staging TTL and run GC: orphan is deleted, Artifact/App/Source/Previous payloads survive!
+        // Expire staging TTL and run GC: orphan is deleted, App/Source payloads survive!
         nowMs += 120_000;
         const gcRes = await server.engine.gc();
         expect(gcRes.removedBlocks).toBeGreaterThanOrEqual(1);
         const checkAfterGc = await server.engine.hasBlocks(owner.publicKey, {
-          cids: [
-            artifactV2Cid,
-            appCid,
-            sourceCid,
-            artifactV1Cid,
-            contentV1Cid,
-            orphan.cid.toString(),
-          ],
+          cids: [appCid, sourceCid, orphan.cid.toString()],
         });
-        expect(checkAfterGc.present).toEqual([
-          artifactV2Cid,
-          appCid,
-          sourceCid,
-          artifactV1Cid,
-          contentV1Cid,
-        ]);
+        expect(checkAfterGc.present).toEqual([appCid, sourceCid]);
         expect(checkAfterGc.missing).toEqual([orphan.cid.toString()]);
 
         // 3. Concurrent putBlocksCar + gc() never deletes freshly staged block
@@ -1632,10 +1596,10 @@ describe(
         expect(
           (
             await restarted.engine.hasBlocks(owner.publicKey, {
-              cids: [keepOrphan.cid.toString(), artifactV2Cid, appCid],
+              cids: [keepOrphan.cid.toString(), appCid],
             })
           ).present,
-        ).toEqual([keepOrphan.cid.toString(), artifactV2Cid, appCid]);
+        ).toEqual([keepOrphan.cid.toString(), appCid]);
       } finally {
         await restarted.close();
       }

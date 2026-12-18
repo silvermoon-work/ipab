@@ -76,13 +76,6 @@ type FsBinding = {
 export type BindingRequest =
   | FsBinding
   | {
-      kind: "publish";
-      swarm: string;
-      name: string;
-      source: string;
-      expect?: string | undefined;
-    }
-  | {
       kind: "template";
       swarm: string;
       name: string;
@@ -108,18 +101,16 @@ export type BindingRequest =
     };
 
 export type BindingResult<T extends BindingRequest> = T extends {
-  kind: "publish";
+  kind: "template";
 }
-  ? { cid: string; contentCid: string }
-  : T extends { kind: "template" }
-    ? Awaited<ReturnType<typeof setSwarmTemplate>>
-    : T extends { kind: "register"; swarms: string[] }
-      ? { associations: Association[] }
-      : T extends { kind: "register" }
-        ? Association
-        : T extends { kind: "skill" }
-          ? Awaited<ReturnType<typeof setSwarmSkill>>
-          : SetSwarmFsPathResult;
+  ? Awaited<ReturnType<typeof setSwarmTemplate>>
+  : T extends { kind: "register"; swarms: string[] }
+    ? { associations: Association[] }
+    : T extends { kind: "register" }
+      ? Association
+      : T extends { kind: "skill" }
+        ? Awaited<ReturnType<typeof setSwarmSkill>>
+        : SetSwarmFsPathResult;
 
 export const DEFAULT_MAX_NDJSON_LINE_BYTES = 16 * 1024 * 1024;
 
@@ -147,7 +138,6 @@ export interface PreparedOpenTargetInfo {
   readonly path: string;
   readonly writable: boolean;
   readonly initialCid: string;
-  readonly isArtifact?: boolean;
 }
 
 export interface PreparedRun {
@@ -893,7 +883,6 @@ export class DaemonClient {
         targetCid?: string;
         cid: string;
         kind?: FsExportKind;
-        unwrapped?: boolean;
         raw?: boolean;
         destination: string;
         directory?: string;

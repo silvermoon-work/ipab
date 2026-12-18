@@ -131,7 +131,6 @@ import {
   parseSwarmMeta,
   resolveSwarmRootPaths,
   swarmMetaType,
-  swarmMetaSchema,
   swarmRootType,
   parseSwarmRootState,
   isSwarmRootSchema,
@@ -139,8 +138,6 @@ import {
   legacySwarmMetaType,
   legacySwarmMetaSchema,
 } from "./swarm-meta.js";
-import { artifactType, type Artifact } from "@ipab/bundle/swarm-state/contract";
-export { artifactType, type Artifact };
 
 export interface Member {
   publicKey: string;
@@ -511,7 +508,6 @@ export async function collectLocalSwarmRetentionRoots(
 ): Promise<string[]> {
   const roots = new Set<string>([headCid]);
   const visited = new Set<string>();
-  const artifactSchemaKey = (await encodeSchema(artifactType)).cid.toString();
 
   const inspectEntry = async (cidStr: string): Promise<void> => {
     if (visited.has(cidStr)) return;
@@ -538,32 +534,6 @@ export async function collectLocalSwarmRetentionRoots(
         resolveCid: (cid) => store.block.get(cid.toString()),
       });
     } catch {
-      return;
-    }
-    if (shallow.schemaKey === artifactSchemaKey) {
-      try {
-        const artifact = parseArtifact(
-          await typedJson(store, cidStr, artifactType),
-        );
-        try {
-          await store.block.get(artifact.value);
-          roots.add(artifact.value);
-          await inspectEntry(artifact.value);
-        } catch {
-          // Optional missing artifact payload
-        }
-        if (artifact.previous) {
-          try {
-            await store.block.get(artifact.previous);
-            roots.add(artifact.previous);
-            await inspectEntry(artifact.previous);
-          } catch {
-            // Optional missing previous artifact
-          }
-        }
-      } catch {
-        // Ignore unreadable artifact payload
-      }
       return;
     }
     if (shallow.schemaKey === appSchemaCid.toString()) {
@@ -1110,26 +1080,6 @@ export async function typedJson(
     throw new HostError("Expected exact Bundle type CID.");
   return value;
 }
-function parseArtifact(value: unknown): Artifact {
-  const data = object(value, "Artifact");
-  if (
-    Object.keys(data).some(
-      (key) => !["value", "previous", "timestamp"].includes(key),
-    ) ||
-    typeof data.value !== "string" ||
-    typeof data.timestamp !== "string" ||
-    !Number.isFinite(Date.parse(data.timestamp)) ||
-    (data.previous !== undefined && typeof data.previous !== "string")
-  )
-    throw new HostError("Invalid Artifact.");
-  CID.parse(data.value);
-  if (data.previous !== undefined) CID.parse(data.previous);
-  return {
-    value: data.value,
-    timestamp: data.timestamp,
-    ...(data.previous !== undefined ? { previous: data.previous } : {}),
-  };
-}
 export async function jsonBundle(
   store: IpfsStore,
   type: BundleType,
@@ -1428,48 +1378,24 @@ export async function resolveReference(
       throw retiredLegacySwarmError("resolving references");
     targetCid = local(reference);
   }
-  try {
-    const cid = raw ? targetCid : await artifactValue(context.store, targetCid);
-    return { targetCid, cid };
-  } catch (cause) {
-    if (!source) throw cause;
-    return headContentFailure(source.header.head, cause);
+  if (!raw) {
+    try {
+      const parsed = CID.parse(targetCid);
+      const shallow = await openBundle(parsed, {
+        shallow: true,
+        resolveCid: (key) => context.store.block.get(key.toString()),
+      });
+      if (!isSwarmRootSchema(shallow.schemaKey)) {
+        await openBundle(parsed, {
+          resolveCid: (key) => context.store.block.get(key.toString()),
+        });
+      }
+    } catch (cause) {
+      if (!source) throw cause;
+      return headContentFailure(source.header.head, cause);
+    }
   }
-}
-export async function artifactValue(
-  store: IpfsStore,
-  targetCid: string,
-  protect?: (cid: string) => Promise<void>,
-  onNextCid?: (cid: string) => Promise<void>,
-): Promise<string> {
-  let cid = targetCid;
-  const visited = new Set<string>();
-  for (let depth = 0; ; depth++) {
-    if (depth >= 64 || visited.has(cid))
-      throw new HostError(
-        "Artifact resolution exceeds limits or contains a cycle.",
-      );
-    visited.add(cid);
-    const parsed = CID.parse(cid);
-    const shallow = await openBundle(parsed, {
-      shallow: true,
-      resolveCid: (key) => store.block.get(key.toString()),
-    });
-    if (isSwarmRootSchema(shallow.schemaKey)) break;
-    await protect?.(cid);
-    const bundle = await openBundle(parsed, {
-      resolveCid: (key) => store.block.get(key.toString()),
-    });
-    if (bundle.schemaKey !== (await encodeSchema(artifactType)).cid.toString())
-      break;
-    cid = CID.parse(
-      parseArtifact(await typedJson(store, cid, artifactType)).value,
-    )
-      .toV1()
-      .toString();
-    await onNextCid?.(cid);
-  }
-  return cid;
+  return { targetCid, cid: targetCid };
 }
 async function withStateAsync<T>(
   context: SwarmContext,
@@ -1524,13 +1450,7 @@ async function currentDependencies(
   const bundle = await openBundle(parsed, {
     resolveCid: (cid) => store.block.get(cid.toString()),
   });
-  if (bundle.schemaKey === (await encodeSchema(artifactType)).cid.toString()) {
-    await currentDependencies(
-      store,
-      parseArtifact(await typedJson(store, root, artifactType)).value,
-      found,
-    );
-  } else if (bundle.schemaKey === appSchemaCid.toString()) {
+  if (bundle.schemaKey === appSchemaCid.toString()) {
     const app = object((await bundleJson(store, root)).value, "App");
     if (app.source) {
       const source = object(app.source, "source");
@@ -1877,11 +1797,8 @@ export async function swarmSkills(
         throw new HostError(
           `Skill Name "${name}" must be flat under ${globalDir}.`,
         );
-      const cid = await artifactValue(
-        context.store,
-        target.toString(),
-        protect,
-      );
+      const cid = target.toString();
+      await protect(cid);
       const bundle = await openBundle(CID.parse(cid), {
         resolveCid: (key) => context.store.block.get(key.toString()),
       });
@@ -2362,7 +2279,7 @@ export async function resolveTemplateSelector(
     name = resolveTemplateName(meta.templatePath);
     target = await resolveSnapshotName(context.store, ctx.snapshot, name);
   }
-  if (target) return artifactValue(context.store, target.toString());
+  if (target) return target.toString();
   throw new HostError(
     `Template Name "${name}" was not found after refreshing HEAD.`,
   );
@@ -2393,10 +2310,7 @@ async function templateEntry(
     selector,
     reference: formatNameReference(configUrl, name),
     targetCid,
-    ...(await inspectTemplate(
-      context.store,
-      await artifactValue(context.store, targetCid),
-    )),
+    ...(await inspectTemplate(context.store, targetCid)),
   };
 }
 interface DaemonSyncCacheEntry {
@@ -2530,10 +2444,9 @@ export async function syncSwarmTemplates(
   );
   const roots: string[] = [];
   for (const { cid: target } of entries) {
-    const targetCid = target.toString();
-    const templateCid = await artifactValue(context.store, targetCid);
+    const templateCid = target.toString();
     await inspectTemplate(context.store, templateCid);
-    roots.push(targetCid, templateCid);
+    roots.push(templateCid);
   }
   const owner = `daemon-templates:${createHash("sha256").update(configUrl).digest("hex")}`;
   const directRoots: string[] = [];
@@ -2644,34 +2557,79 @@ export async function setSwarmTemplate(
       operation,
     );
     const details = await inspectTemplate(context.store, content);
+    const roots = await dependencies(context.store, content);
+    await retainPublicationRoots(operation, [...roots]);
+    const expected = expect ? CID.parse(expect).toV1().toString() : undefined;
     let location:
       { name: string; templatePath: string; metaCid: string } | undefined;
-    const targetCid = await publishContent(
-      context,
-      content,
-      {
-        swarm: configUrl,
-        name: selector,
-        operation,
-        ...(expect === undefined ? {} : { expect }),
-      },
-      async (current) => {
-        const meta = await swarmMeta(context, { snapshot: current });
+    let resolvedName: string | undefined;
+    const committed = await swarmFs.commitSwarmPaths(context, configUrl, {
+      refreshAfterCommit: true,
+      ...(operation.signal ? { signal: operation.signal } : {}),
+      writeBlocks: (blocks) =>
+        context.store.stageBlocks(
+          operation.session,
+          blocks,
+          operation.signal ? { signal: operation.signal } : {},
+        ),
+      plan: async (planCtx) => {
+        const meta = await swarmMeta(context, { snapshot: planCtx.snapshot });
         const name = formalName(`${meta.templatePath}/${selector}`);
+        if (resolvedName !== undefined && resolvedName !== name)
+          throw pathConflictError(
+            "Template Meta path changed during publication; inspect and retry. Content remains pinned.",
+            {
+              path: name,
+              expectedCid: expected ?? null,
+              actualCid: null,
+              oursCid: content,
+              headCid: planCtx.head.cid,
+            },
+          );
+        resolvedName = name;
         location = {
           name,
           templatePath: meta.templatePath,
-          metaCid: metaCid(current),
+          metaCid: metaCid(planCtx.snapshot),
         };
-        return name;
+        assertWritableSwarmFsPath(planCtx.snapshot, normalizeSwarmFsPath(name));
+        const existing = (await planCtx.resolve(name))?.toString();
+        if (existing !== expected)
+          throw pathConflictError(
+            `Edit conflict for ${name}; content ${content} remains pinned. Occupied Names require --expect EXACT_OLD_CID; inspect the current Name before retrying.`,
+            {
+              path: name,
+              expectedCid: expected ?? null,
+              actualCid: existing ?? null,
+              oursCid: content,
+              headCid: planCtx.head.cid,
+            },
+          );
+        return {
+          kind: "commit",
+          operations: [
+            { op: "set", path: name, targetCid: CID.parse(content) },
+          ],
+          recursiveRoots: roots,
+          retainedRecursive: [...roots],
+          result: content,
+        };
       },
-    );
+      messages: {
+        unconfirmed: (cause) =>
+          `HEAD publication unconfirmed: ${message(cause)}. Content ${content} remains retained; inspect HEAD before retry.`,
+        pinStale: (cause) =>
+          `Publication committed as ${content}, but its HEAD/subscription refresh failed: ${message(cause)}. Published content remains pinned; inspect HEAD and retry the affected Name pin.`,
+        headBusy: () => `HEAD is busy; content ${content} remains retained.`,
+      },
+    });
+    operation.completedCid = committed.result;
     return {
       swarm: configUrl,
       ...location!,
       selector,
       reference: formatNameReference(configUrl, location!.name),
-      targetCid,
+      targetCid: committed.result,
       ...details,
     };
   });
@@ -3296,11 +3254,7 @@ async function dependencies(
   const bundle = await openBundle(parsed, {
     resolveCid: (cid) => store.block.get(cid.toString()),
   });
-  if (bundle.schemaKey === (await encodeSchema(artifactType)).cid.toString()) {
-    const node = parseArtifact(await typedJson(store, root, artifactType));
-    await dependencies(store, node.value, found);
-    if (node.previous) await dependencies(store, node.previous, found);
-  } else if (bundle.schemaKey === appSchemaCid.toString()) {
+  if (bundle.schemaKey === appSchemaCid.toString()) {
     const app = object(
       JSON.parse(
         new TextDecoder().decode(
@@ -3386,35 +3340,6 @@ export async function unpublish(
   });
   return committed.result;
 }
-export async function publish(
-  context: SwarmContext,
-  content: string,
-  options: {
-    swarm?: string;
-    name: string;
-    expect?: string;
-    snapshot?: boolean;
-    operation?: PublicationOperation;
-  },
-): Promise<string> {
-  if (options.snapshot !== undefined)
-    syntax(
-      "--snapshot was removed. For a direct binding use ipab fs set NAME --source SOURCE [--expect OLD_CID].",
-    );
-  if (options.operation)
-    return publishContent(context, content, {
-      ...options,
-      operation: options.operation,
-    });
-  if (!options.swarm)
-    throw new HostError(
-      "Publication requires a selected Swarm configuration URL or alias.",
-    );
-  await swarmFsTransport.pointer(context, options.swarm);
-  return withPublicationOperation(context, (operation) =>
-    publishContent(context, content, { ...options, operation }),
-  );
-}
 
 export interface PublicationOperation {
   owner: Ownership;
@@ -3498,7 +3423,7 @@ export async function bindPublicationSource(
   options: {
     swarm: string;
     name: string;
-    kind: "fs" | "publish";
+    kind: "fs";
     expect?: string;
     replace?: boolean;
     signal?: AbortSignal;
@@ -3518,13 +3443,6 @@ export async function bindPublicationSource(
         },
       });
       options.signal?.throwIfAborted();
-      if (options.kind === "publish") {
-        const cid = await publishContent(context, contentCid, {
-          ...options,
-          operation,
-        });
-        return { cid, contentCid };
-      }
       const roots = await dependencies(context.store, contentCid);
       await retainPublicationRoots(operation, [...roots]);
       options.signal?.throwIfAborted();
@@ -3555,131 +3473,4 @@ export async function bindPublicationSource(
     },
     options.signal,
   );
-}
-
-async function publishContent(
-  context: SwarmContext,
-  content: string,
-  options: {
-    swarm?: string;
-    name: string;
-    expect?: string;
-    operation: PublicationOperation;
-  },
-  nameForSnapshot?: (current: Snapshot) => Promise<string>,
-): Promise<string> {
-  if (!options.swarm)
-    throw new HostError(
-      "Publication requires a selected Swarm configuration URL or alias.",
-    );
-  await swarmFsTransport.pointer(context, options.swarm);
-  const operation = options.operation;
-  operation.signal?.throwIfAborted();
-  const roots = await dependencies(context.store, content);
-  await retainPublicationRoots(operation, [...roots]);
-  operation.signal?.throwIfAborted();
-  let name = formalName(options.name);
-  let resolvedName: string | undefined;
-  const expected = options.expect
-    ? CID.parse(options.expect).toV1().toString()
-    : undefined;
-  const contentBundle = await openBundle(CID.parse(content), {
-    resolveCid: (cid) => context.store.block.get(cid.toString()),
-  });
-  const migration =
-    contentBundle.schemaKey === appSchemaCid.toString() ||
-    contentBundle.schemaKey === swarmMetaSchema.cid.toString() ||
-    contentBundle.schemaKey === legacySwarmMetaSchema.cid.toString();
-  if (migration)
-    context.diagnostic?.(
-      "Publish now creates an Artifact version; target CID will differ from content CID. For a direct binding use ipab fs set NAME --source SOURCE [--expect OLD_CID].",
-    );
-  const candidate = await jsonBundle(
-    context.store,
-    artifactType,
-    {
-      value: content,
-      ...(expected ? { previous: expected } : {}),
-      timestamp: new Date().toISOString(),
-    },
-    operation,
-  );
-  roots.add(candidate);
-  let previousPrepared = false;
-  const retained = [candidate];
-  const committed = await swarmFs.commitSwarmPaths(context, options.swarm, {
-    refreshAfterCommit: true,
-    ...(operation.signal ? { signal: operation.signal } : {}),
-    writeBlocks: (blocks) =>
-      context.store.stageBlocks(
-        operation.session,
-        blocks,
-        operation.signal ? { signal: operation.signal } : {},
-      ),
-    plan: async (planCtx) => {
-      if (nameForSnapshot) {
-        name = await nameForSnapshot(planCtx.snapshot);
-        if (resolvedName !== undefined && resolvedName !== name)
-          throw pathConflictError(
-            "Template Meta path changed during publication; inspect and retry. Content remains pinned.",
-            {
-              path: name,
-              expectedCid: expected ?? null,
-              actualCid: null,
-              oursCid: content,
-              headCid: planCtx.head.cid,
-            },
-          );
-        resolvedName = name;
-      }
-      assertWritableSwarmFsPath(planCtx.snapshot, normalizeSwarmFsPath(name));
-      const existing = (await planCtx.resolve(name))?.toString();
-      if (existing !== expected)
-        throw pathConflictError(
-          `Edit conflict for ${name}; content ${content} remains pinned. Occupied Names require --expect EXACT_OLD_CID (the old Artifact CID when applicable); inspect the current Name before retrying.`,
-          {
-            path: name,
-            expectedCid: expected ?? null,
-            actualCid: existing ?? null,
-            oursCid: content,
-            headCid: planCtx.head.cid,
-          },
-        );
-      if (expected && !previousPrepared) {
-        let expectedDeps: Set<string>;
-        try {
-          expectedDeps = await dependencies(context.store, expected);
-        } catch (cause) {
-          throw new HostError(
-            `Cannot retain the exact previous Bundle ${expected}: ${message(cause)}. Manage non-Bundle targets with ipab fs set.`,
-            1,
-            "INVALID_PREVIOUS",
-            "publication",
-          );
-        }
-        await retainPublicationRoots(operation, [...expectedDeps]);
-        for (const root of expectedDeps) roots.add(root);
-        retained.push(...expectedDeps);
-        previousPrepared = true;
-      }
-      return {
-        kind: "commit",
-        operations: [
-          { op: "set", path: name, targetCid: CID.parse(candidate) },
-        ],
-        recursiveRoots: roots,
-        retainedRecursive: retained,
-        result: candidate,
-      };
-    },
-    messages: {
-      unconfirmed: (cause) =>
-        `HEAD publication unconfirmed: ${message(cause)}. Candidate ${candidate} remains retained; inspect HEAD before retry.`,
-      pinStale: (cause) =>
-        `Publication committed as ${candidate}, but its HEAD/subscription refresh failed: ${message(cause)}. Published content remains pinned; inspect HEAD and retry the affected Name pin.`,
-      headBusy: () => `HEAD is busy; candidate ${candidate} remains retained.`,
-    },
-  });
-  operation.completedCid = committed.result;
-  return committed.result;
 }

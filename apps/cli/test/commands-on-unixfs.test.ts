@@ -21,9 +21,7 @@ import { HostError } from "../src/errors.js";
 import { skillType } from "../src/skill-definition.js";
 import { State } from "../src/state.js";
 import {
-  artifactType,
   missingContent,
-  publish,
   removeSwarmAssociation,
   removeSwarmTemplate,
   resolveTemplateSelector,
@@ -220,18 +218,6 @@ async function createSkillBundle(
     [".bundle-type.yaml", stringify(skillType)],
     ["SKILL.md", md],
   ]);
-}
-
-async function createArtifactBundle(
-  store: IpfsStore,
-  valueCid: string,
-  previous?: string,
-): Promise<string> {
-  return createJsonBundle(store, artifactType, {
-    value: valueCid,
-    ...(previous ? { previous } : {}),
-    timestamp: new Date().toISOString(),
-  });
 }
 
 async function createV7RootSnapshot(
@@ -597,7 +583,7 @@ describe("commands mapped onto Swarm UnixFS layer", { tags: ["unit"] }, () => {
 
   // TC-P1
   it(
-    "I14/I15/TC-P1: separates current payload and old history, versions identical Apps, and preserves publish errors",
+    "I14/I15/TC-P1: enforces direct path CAS and preserves HEAD error contracts",
     { tags: ["release-e2e"] },
     async () => {
       const env = createTestEnv();
@@ -605,42 +591,17 @@ describe("commands mapped onto Swarm UnixFS layer", { tags: ["unit"] }, () => {
         const oldContent = await createJsonBundle(env.store, NOTE_TYPE, {
           text: "v1",
         });
-        const expectedArtifact = await createArtifactBundle(
-          env.store,
-          oldContent,
-        );
         const newContent = await createJsonBundle(env.store, NOTE_TYPE, {
           text: "v2",
         });
         const appCid = await createAppBundle(env.store, "DirectApp");
 
-        // 1. Missing swarm
-        await expect(
-          publish(env.context, newContent, { name: "docs/note" }),
-        ).rejects.toThrow(
-          "Publication requires a selected Swarm configuration URL or alias.",
-        );
-
-        // 2. Invalid/unready swarm fails in pointer pre-check without pinning content
-        const pointerFailSpy = vi
-          .spyOn(swarmFsTransport, "pointer")
-          .mockRejectedValueOnce(new HostError("Swarm not ready."));
-        await expect(
-          publish(env.context, newContent, {
-            swarm: REMOTE_SWARM_URL,
-            name: "docs/note",
-          }),
-        ).rejects.toThrow("Swarm not ready.");
-        expect(pointerFailSpy).toHaveBeenCalledTimes(1);
-        expect(env.state.holds()).toHaveLength(0);
-        pointerFailSpy.mockRestore();
-
-        // Prepare remote v7 swarm with docs/note -> expectedArtifact and apps/direct -> appCid
+        // Prepare remote v7 swarm with docs/note -> oldContent and apps/direct -> appCid
         const { rootCid, snapshot } = await createV7RootSnapshot(
           env.store,
           undefined,
           [
-            { path: "docs/note", cid: expectedArtifact },
+            { path: "docs/note", cid: oldContent },
             { path: "apps/direct", cid: appCid },
           ],
         );
@@ -660,97 +621,70 @@ describe("commands mapped onto Swarm UnixFS layer", { tags: ["unit"] }, () => {
             };
             return head.write(nextRoot, prevCid, "k");
           });
-        const refreshSpy = vi
-          .spyOn(swarmFsTransport, "swarmHeader")
-          .mockImplementation(() =>
-            Promise.resolve(
-              makeFakeHeader(
-                currentSnapshot,
-                headState.getRoot(),
-                "network",
-                headState.getCid(),
-              ),
+        vi.spyOn(swarmFsTransport, "swarmHeader").mockImplementation(() =>
+          Promise.resolve(
+            makeFakeHeader(
+              currentSnapshot,
+              headState.getRoot(),
+              "network",
+              headState.getCid(),
             ),
-          );
+          ),
+        );
         vi.spyOn(swarmFsTransport, "invalidateSwarmHeader").mockImplementation(
           () => {},
         );
 
-        // 3. snapshot && expect rejected
-        await expect(
-          publish(env.context, newContent, {
-            swarm: REMOTE_SWARM_URL,
-            name: "docs/note",
-            snapshot: true,
-            expect: expectedArtifact,
-          }),
-        ).rejects.toThrow("--snapshot was removed");
+        const mockedFs = createSwarmFs(swarmFsTransport);
 
-        // 4. Occupied Name without --expect or wrong --expect -> exitCode 3 PATH_CONFLICT
+        // Occupied Name without --expect or wrong --expect -> exitCode 3 PATH_CONFLICT
         await expect(
-          publish(env.context, newContent, {
-            swarm: REMOTE_SWARM_URL,
-            name: "docs/note",
-          }),
+          mockedFs.setSwarmFsPath(
+            env.context,
+            REMOTE_SWARM_URL,
+            "docs/note",
+            newContent,
+          ),
         ).rejects.toMatchObject({ code: "PATH_CONFLICT", exitCode: 3 });
 
-        // 5. Update with exact --expect succeeds
-        const publishedArtifact = await publish(env.context, newContent, {
-          swarm: REMOTE_SWARM_URL,
-          name: "docs/note",
-          expect: expectedArtifact,
-        });
-        expect(publishedArtifact).not.toBe(expectedArtifact);
+        // Update with exact --expect succeeds directly with newContent CID
+        const updated = await mockedFs.setSwarmFsPath(
+          env.context,
+          REMOTE_SWARM_URL,
+          "docs/note",
+          newContent,
+          { expect: oldContent },
+        );
+        expect(updated.cid).toBe(newContent);
 
-        // Same payload still makes a new version with the exact direct Bundle tail.
-        writeSpy.mockClear();
-        const idempotentCid = await publish(env.context, appCid, {
-          swarm: REMOTE_SWARM_URL,
-          name: "apps/direct",
-          expect: appCid,
-        });
-        expect(idempotentCid).not.toBe(appCid);
-        expect(writeSpy).toHaveBeenCalledTimes(1);
-
-        // 7a. Unconfirmed HEAD write error message
+        // Unconfirmed HEAD write error
         writeSpy.mockRejectedValueOnce(new Error("socket hang up"));
-        const unconfirmedErr = await publish(env.context, newContent, {
-          swarm: REMOTE_SWARM_URL,
-          name: "docs/err-unconfirmed",
-        }).catch((err: unknown) => err);
+        const unconfirmedErr = await mockedFs
+          .setSwarmFsPath(
+            env.context,
+            REMOTE_SWARM_URL,
+            "docs/err-unconfirmed",
+            newContent,
+          )
+          .catch((err: unknown) => err);
         expect(unconfirmedErr).toBeInstanceOf(HostError);
         expect((unconfirmedErr as HostError).exitCode).toBe(1);
         expect((unconfirmedErr as HostError).code).toBe("HEAD_UNCONFIRMED");
-        expect((unconfirmedErr as HostError).message).toContain(
-          "HEAD publication unconfirmed:",
-        );
 
-        // 7b. Post-commit refresh error message
-        refreshSpy.mockRejectedValueOnce(new Error("refresh timeout"));
-        const staleErr = await publish(env.context, newContent, {
-          swarm: REMOTE_SWARM_URL,
-          name: "docs/err-stale",
-        }).catch((err: unknown) => err);
-        expect(staleErr).toBeInstanceOf(HostError);
-        expect((staleErr as HostError).exitCode).toBe(1);
-        expect((staleErr as HostError).code).toBe("PIN_STALE");
-        expect((staleErr as HostError).message).toMatch(
-          /^Publication committed as .*, but its HEAD\/subscription refresh failed:/,
-        );
-
-        // 7c. 8x 412 CAS conflicts -> HEAD is busy
+        // 8x 412 CAS conflicts -> HEAD is busy
         writeSpy.mockRejectedValue(
           new HostError("conflict", 1, "HEAD_CONFLICT", "publication"),
         );
-        const busyErr = await publish(env.context, newContent, {
-          swarm: REMOTE_SWARM_URL,
-          name: "docs/err-busy",
-        }).catch((err: unknown) => err);
+        const busyErr = await mockedFs
+          .setSwarmFsPath(
+            env.context,
+            REMOTE_SWARM_URL,
+            "docs/err-busy",
+            newContent,
+          )
+          .catch((err: unknown) => err);
         expect(busyErr).toBeInstanceOf(HostError);
         expect((busyErr as HostError).exitCode).toBe(1);
-        expect((busyErr as HostError).message).toMatch(
-          /^HEAD is busy; candidate .* remains retained\.$/,
-        );
       } finally {
         await env.cleanup();
       }
@@ -795,17 +729,23 @@ describe("commands mapped onto Swarm UnixFS layer", { tags: ["unit"] }, () => {
           () => {},
         );
 
+        const mockedFs = createSwarmFs(swarmFsTransport);
         await expect(
-          publish(env.context, noteCid, {
-            swarm: REMOTE_SWARM_URL,
-            name: "docs/readme",
-          }),
+          mockedFs.setSwarmFsPath(
+            env.context,
+            REMOTE_SWARM_URL,
+            "docs/readme",
+            noteCid,
+          ),
         ).resolves.toBeTruthy();
         await expect(
-          publish(env.context, noteCid, {
-            swarm: REMOTE_SWARM_URL,
-            name: "ipab",
-          }),
+          mockedFs.setSwarmFsPath(
+            env.context,
+            REMOTE_SWARM_URL,
+            "ipab",
+            noteCid,
+            { replace: true },
+          ),
         ).resolves.toBeTruthy();
 
         for (const forbidden of [
@@ -815,10 +755,12 @@ describe("commands mapped onto Swarm UnixFS layer", { tags: ["unit"] }, () => {
           "entry.json/child",
         ]) {
           await expect(
-            publish(env.context, noteCid, {
-              swarm: REMOTE_SWARM_URL,
-              name: forbidden,
-            }),
+            mockedFs.setSwarmFsPath(
+              env.context,
+              REMOTE_SWARM_URL,
+              forbidden,
+              noteCid,
+            ),
           ).rejects.toMatchObject({
             exitCode: 1,
             code: "PROTECTED_PATH",
@@ -837,8 +779,10 @@ describe("commands mapped onto Swarm UnixFS layer", { tags: ["unit"] }, () => {
       const noteCid = await createJsonBundle(env.store, NOTE_TYPE, {
         text: "item",
       });
-      const oldCid = await createArtifactBundle(env.store, noteCid);
-      const wrongCid = await createArtifactBundle(env.store, noteCid);
+      const oldCid = noteCid;
+      const wrongCid = await createJsonBundle(env.store, NOTE_TYPE, {
+        text: "wrong",
+      });
 
       // 1. Missing swarm
       await expect(
@@ -972,10 +916,14 @@ describe("commands mapped onto Swarm UnixFS layer", { tags: ["unit"] }, () => {
 
       // 6. Local Swarm compatibility (real local pointer, no mocks)
       vi.restoreAllMocks();
-      const localPublished = await publish(env.context, noteCid, {
-        swarm: LOCAL_SWARM_URL,
-        name: "local/item",
-      });
+      const localPublished = (
+        await createSwarmFs(swarmFsTransport).setSwarmFsPath(
+          env.context,
+          LOCAL_SWARM_URL,
+          "local/item",
+          noteCid,
+        )
+      ).cid;
       const localRemoved = await unpublish(env.context, {
         swarm: LOCAL_SWARM_URL,
         name: "local/item",
@@ -1234,8 +1182,9 @@ describe("commands mapped onto Swarm UnixFS layer", { tags: ["unit"] }, () => {
     const env = createTestEnv();
     try {
       const tplA = await createTemplateBundle(env.store, "starter");
-      const oldArtifact = await createArtifactBundle(env.store, tplA);
-      const wrongCid = await createArtifactBundle(env.store, tplA);
+      const tplB = await createTemplateBundle(env.store, "starter-v2");
+      const oldArtifact = tplA;
+      const wrongCid = await createTemplateBundle(env.store, "wrong");
 
       const { rootCid: rootV1, snapshot: snapV1 } = await createV7RootSnapshot(
         env.store,
@@ -1287,7 +1236,7 @@ describe("commands mapped onto Swarm UnixFS layer", { tags: ["unit"] }, () => {
           env.context,
           REMOTE_SWARM_URL,
           "starter",
-          tplA,
+          tplB,
           oldArtifact,
         ),
       ).rejects.toMatchObject({
@@ -1442,8 +1391,8 @@ describe("commands mapped onto Swarm UnixFS layer", { tags: ["unit"] }, () => {
     try {
       const tplNode = await createTemplateBundle(env.store, "node");
       const tplStarter = await createTemplateBundle(env.store, "starter");
-      const artNode = await createArtifactBundle(env.store, tplNode);
-      const artStarter = await createArtifactBundle(env.store, tplStarter);
+      const artNode = tplNode;
+      const artStarter = tplStarter;
 
       const { rootCid: v7Root, snapshot: v7Snap } = await createV7RootSnapshot(
         env.store,
@@ -1568,8 +1517,8 @@ describe("commands mapped onto Swarm UnixFS layer", { tags: ["unit"] }, () => {
     try {
       const skillA = await createSkillBundle(env.store, "skill-a");
       const skillB = await createSkillBundle(env.store, "skill-b");
-      const artA = await createArtifactBundle(env.store, skillA);
-      const artB = await createArtifactBundle(env.store, skillB);
+      const artA = skillA;
+      const artB = skillB;
       const owner = "test-skills-owner";
 
       const { rootCid: cachedRoot, snapshot: cachedSnap } =
@@ -1753,8 +1702,8 @@ describe("commands mapped onto Swarm UnixFS layer", { tags: ["unit"] }, () => {
     try {
       const skillA = await createSkillBundle(env.store, "skill-a");
       const skillB = await createSkillBundle(env.store, "skill-b");
-      const artA = await createArtifactBundle(env.store, skillA);
-      const artB = await createArtifactBundle(env.store, skillB);
+      const artA = skillA;
+      const artB = skillB;
       const owner = "skills-retention-owner";
 
       // 1. v7 snapshot retention

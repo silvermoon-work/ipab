@@ -1046,18 +1046,6 @@ export class DaemonHttpRouter {
         },
       };
     }
-    if (method === "POST" && pathname === "/v1/publish") {
-      return {
-        pattern: "/v1/publish",
-        params: {},
-        handler: ({ body, signal, diagnostic }) =>
-          this.ctx.handleSwarmFsSet(
-            { ...body, kind: "publish" },
-            diagnostic,
-            signal,
-          ),
-      };
-    }
     if (method === "POST" && pathname === "/v1/get") {
       return {
         pattern: "/v1/get",

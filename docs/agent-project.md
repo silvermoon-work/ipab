@@ -119,9 +119,9 @@
     Ajv2020 校验 meta-schema、TypeBox Check 解释执行数据校验；可选卡片预览与
     Safe Static SVG 遵循显式引用与安全白名单边界。详见
     [packages/bundle/README.md](../packages/bundle/README.md)。
-  - `fs publish` 为有效 Content Bundle 建立版本化 Artifact，`fs set` 执行原始
-    直接路径绑定；内容保留由 UnixFS 树与 GC Roots 统一保障，显式 `ipab store gc`
-    仅回收未引用块，绝不自动 GC。
+  - `fs set` 执行统一直接路径绑定（支持 `--source` 导入本地内容与 `--expect` CAS
+    / `--replace`），内核不实现或特判 Artifact 版本链包装；内容保留由 UnixFS 树
+    与 GC Roots 统一保障，显式 `ipab store gc` 仅回收未引用块，绝不自动 GC。
   - `skill sync` 仅扫描 `<skillPath>/global/*`，经显式授权调用固定官方
     `skills@1.9.1` 全局安装（禁用 telemetry/audits/lifecycle hooks），不覆盖
     非 IPAB 托管内容或本地编辑（除非显式 `--replace`）。

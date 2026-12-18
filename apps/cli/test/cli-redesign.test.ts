@@ -149,7 +149,7 @@ describe(
       expect(rootHelp).toMatch(
         /^\s+skill\s+List, resolve, set, rm, and sync Skills$/m,
       );
-      expect(help("fs publish")).toContain("ipab:// URI");
+      expect(help("fs set")).toContain("--source SOURCE");
       expect(help("bundle assemble")).toContain("ipab.build.yaml");
     });
 

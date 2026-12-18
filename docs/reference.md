@@ -107,7 +107,7 @@ Hub Swarm 的成员资料（单机 `local` 直接使用账号资料，不支持
 ### 共享文件系统与发布（`ipab fs`）
 
 Swarm HEAD 直接指向 UnixFS 根目录（`dag-pb`）。`ipab fs`
-统一承载原始路径操作、通用导出、搜索与 Artifact 版本链发布：
+统一承载原始路径操作、通用导出与搜索（内核不做 Artifact 版本链包装）：
 
 ```sh
 ipab fs ls [TARGET] [--all] [--recursive] [--refresh | --no-refresh]
@@ -116,21 +116,19 @@ ipab fs cat TARGET [--entry] [--offset N] [--bytes N] [--raw] [--refresh | --no-
 ipab fs get TARGET [-o DIRECTORY] [--raw] [--refresh | --no-refresh]
 ipab fs search QUERY [--all-swarms | --current] [--prefix PATH] [--kind all|bundle|dir|file] [--schema CID] [--limit N] [--offset N] [--refresh | --no-refresh]
 ipab fs set PATH (CID | --source SOURCE) [--expect OLD_CID | --replace]
-ipab fs publish NAME SOURCE [--expect OLD_TARGET_CID]
 ipab fs rm PATH [--expect OLD_CID]
 ```
 
 - **`fs ls` / `fs stat` / `fs cat`**：支持 Swarm 路径、`ipab://<swarm>/<path>`
-  URI 及不可变内容直读 `ipfs://<CID>[/<subpath>]`。对 Artifact 或 Content Bundle
+  URI 及不可变内容直读 `ipfs://<CID>[/<subpath>]`。对 Content Bundle
   路径执行 `fs cat`（或显式 `--entry`）时，默认自动解包并流式输出
   `manifest.entry` 正文（传入 `--raw` 且不带 `--entry` 时保留原始视图）；同时
   支持 `--offset N`、`--bytes N`（1..67108864）与 `--raw`（允许向 TTY
   输出二进制及读取原始 IPLD 块），不支持 `--json`（退出码
   `2`）。`fs stat --json` 对 Bundle 目标额外返回 `entryFile` 与 `title`。
 - **`fs get`**：通用导出本地副本，支持普通 UnixFS 文件/目录（如
-  `runs/.../output`）、Bundle/Artifact（默认解包，`--raw`
-  导出原始节点）、`ipfs://` CID 与 `builtin://schema/<name>`。省略 `-o` /
-  `--output`
+  `runs/.../output`）、Content Bundle、`ipfs://` CID 与
+  `builtin://schema/<name>`。省略 `-o` / `--output`
   时创建独立临时目录，默认文本输出为
   `Exported <kind> (<N> file(s), <size>) to <path>`（缺少统计时输出目标路径）；
   `--json` 返回 `{ cid, targetCid, destination, entryFile?, title?, ... }`
@@ -142,13 +140,8 @@ ipab fs rm PATH [--expect OLD_CID]
   `builtin://schema/<name>`）、`--limit`（1..100）、`--offset` 及 `--refresh` /
   `--no-refresh`。
 - **`fs set`**：直接绑定原始 CID 或本地 `--source`
-  到路径，不包装/解包 Artifact；覆盖已有不同路径须 `--expect OLD_CID` 或
+  到路径；覆盖已有不同路径须 `--expect OLD_CID` 或
   `--replace`（否则退出码 `3`）。
-- **`fs publish`**：在 `local` 与 Remote Hub 上行为统一，均为有效 Content
-  Bundle（含 App 与 Meta）创建版本化 Artifact；已有路径必须显式提供
-  `--expect OLD_TARGET_CID`（冲突统一返回 `409 PATH_CONFLICT` 与退出码
-  `3`）。JSON 返回
-  `{ cid, contentCid }`（`cid` 为新 Artifact CID）。
 - **`fs rm`**：移除路径并自动裁剪空父目录（永不删除 `/`
   或受保护的根元数据文件）；传 `--expect OLD_CID` 时校验当前 CID 匹配。
 

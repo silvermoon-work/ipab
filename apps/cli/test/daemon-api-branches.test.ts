@@ -719,18 +719,6 @@ describe(
             kind: "fs",
             path: "/a",
             cid: sample.root,
-            wrapArtifact: true,
-          })
-        ).status,
-      ).toBe(400);
-
-      expect(
-        (
-          await reqJson(env.baseUrl, "POST", "/v1/swarms/fs/set", {
-            swarm: "local",
-            kind: "fs",
-            path: "/a",
-            cid: sample.root,
             expect: sample.root,
             replace: true,
           })

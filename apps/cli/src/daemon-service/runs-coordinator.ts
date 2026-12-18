@@ -88,9 +88,6 @@ import {
   type State,
 } from "../state.js";
 import {
-  artifactType,
-  artifactValue,
-  jsonBundle,
   resolveReference,
   swarmAssociation,
   type InProcessKeyedMutex,
@@ -343,8 +340,7 @@ export class DaemonRunsCoordinator {
         parentOpenTarget?.writable === true &&
         parentOpenTarget.path === path &&
         parentOpenTarget.swarmUrl === selected.url &&
-        (parentOpenTarget.baseCid === bundleCid ||
-          (parentOpenTarget.isArtifact === true && run.inputCid === bundleCid));
+        parentOpenTarget.baseCid === bundleCid;
       signal.throwIfAborted();
       return Object.freeze({
         kind: uri ? "uri" : "cid",
@@ -362,7 +358,6 @@ export class DaemonRunsCoordinator {
                 swarmUrl: selected.url,
                 writable,
                 initialCid: parentOpenTarget.baseCid,
-                ...(parentOpenTarget.isArtifact ? { isArtifact: true } : {}),
               })
             : null,
         reuseKey: `scoped:${JSON.stringify([this.ctx.generation, runId, selected.url, path, bundleCid, inputSchema, appCid, ["%"], spec.readOnly, writable])}`,
@@ -748,14 +743,12 @@ export class DaemonRunsCoordinator {
             .toV1()
             .toString();
           const initialTargetCid = resolvedOuterTargetCid ?? canonicalBundleCid;
-          const isArtifact = !raw && initialTargetCid !== canonicalBundleCid;
           preparedOpenTarget = {
             uri,
             swarmUrl: canonicalSwarmUrl,
             path: normalizedFs.path,
             writable,
             initialCid: initialTargetCid,
-            ...(isArtifact ? { isArtifact: true } : {}),
           };
         }
 
@@ -1162,64 +1155,18 @@ export class DaemonRunsCoordinator {
           );
         }
         try {
-          let savedTargetCid: string;
-          if (liveOpenTarget.isArtifact === true) {
-            const hubEntry = await this.ctx.hubManager.resolve(
-              liveOpenTarget.swarmUrl,
-            );
-            if (hubEntry) {
-              const newArtifactCid = await jsonBundle(
-                store,
-                artifactType,
-                {
-                  value: canonicalCid,
-                  previous: canonicalExpectCid,
-                  timestamp: new Date().toISOString(),
-                },
-                {
-                  owner,
-                  session: `save-artifact:${randomUUID()}`,
-                  signal: reqSignal,
-                  recoveryRequired: false,
-                },
-              );
-              await this.ctx.hubManager.publishArtifact(hubEntry.alias, {
-                path: liveOpenTarget.path,
-                contentCid: canonicalCid,
-                artifactCid: newArtifactCid,
-                expect: canonicalExpectCid,
-                sourceStore: store,
-                signal: reqSignal,
-              });
-              savedTargetCid = CID.parse(newArtifactCid).toV1().toString();
-            } else {
-              const published = (await this.ctx.handleSwarmFsSet(
-                {
-                  kind: "publish",
-                  swarm: liveOpenTarget.swarmUrl,
-                  name: liveOpenTarget.path,
-                  source: canonicalCid,
-                  expect: canonicalExpectCid,
-                },
-                diagnostic,
-                reqSignal,
-              )) as { readonly cid: string };
-              savedTargetCid = CID.parse(published.cid).toV1().toString();
-            }
-          } else {
-            await this.ctx.handleSwarmFsSet(
-              {
-                kind: "fs",
-                swarm: liveOpenTarget.swarmUrl,
-                path: liveOpenTarget.path,
-                cid: canonicalCid,
-                expect: canonicalExpectCid,
-              },
-              diagnostic,
-              reqSignal,
-            );
-            savedTargetCid = canonicalCid;
-          }
+          await this.ctx.handleSwarmFsSet(
+            {
+              kind: "fs",
+              swarm: liveOpenTarget.swarmUrl,
+              path: liveOpenTarget.path,
+              cid: canonicalCid,
+              expect: canonicalExpectCid,
+            },
+            diagnostic,
+            reqSignal,
+          );
+          const savedTargetCid = canonicalCid;
           liveOpenTarget.baseCid = savedTargetCid;
           const active = this.ctx.activeRuns.get(id);
           if (active) active.cas = { cid: canonicalCid };
@@ -2759,7 +2706,6 @@ export class DaemonRunsCoordinator {
           }
         }
         const initialTargetCid = resolvedOuterTargetCid ?? canonicalBundleCid;
-        const isArtifact = !raw && initialTargetCid !== canonicalBundleCid;
         return {
           reuseKey: `uri:${canonicalSwarmUrl}:${canonicalPath}::app:${appCid}`,
           kind: "uri",
@@ -2775,7 +2721,6 @@ export class DaemonRunsCoordinator {
             path: normalizedFs.path,
             writable,
             initialCid: initialTargetCid,
-            ...(isArtifact ? { isArtifact: true } : {}),
           },
         };
       }
@@ -2804,31 +2749,12 @@ export class DaemonRunsCoordinator {
     raw: boolean,
     signal?: AbortSignal,
   ): Promise<{ readonly targetCid: string; readonly cid: string }> {
+    void raw;
     const canonicalOuter = CID.parse(outerCid).toV1().toString();
     await this.ctx.hubManager.bridgeCidToStore(entry, canonicalOuter, store, {
       ...(signal ? { signal } : {}),
     });
-    if (raw) {
-      return { targetCid: canonicalOuter, cid: canonicalOuter };
-    }
-    try {
-      const unwrapped = await artifactValue(
-        store,
-        canonicalOuter,
-        undefined,
-        async (nextCid) => {
-          await this.ctx.hubManager.bridgeCidToStore(entry, nextCid, store, {
-            ...(signal ? { signal } : {}),
-          });
-        },
-      );
-      return { targetCid: canonicalOuter, cid: unwrapped };
-    } catch (cause) {
-      if (cause instanceof ContentBundleError) {
-        return { targetCid: canonicalOuter, cid: canonicalOuter };
-      }
-      throw cause;
-    }
+    return { targetCid: canonicalOuter, cid: canonicalOuter };
   }
 
   async resolveAppAssetsBundleFromStore(

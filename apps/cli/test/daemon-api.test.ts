@@ -33,7 +33,7 @@ import {
 import { CarBlockIterator } from "@ipld/car/iterator";
 import { CID } from "multiformats/cid";
 import { appSchema } from "../src/space.js";
-import { artifactType, swarmFsTransport } from "../src/swarm.js";
+import { swarmFsTransport } from "../src/swarm.js";
 import { swarmMetaType } from "../src/swarm-meta.js";
 import { templateSchema } from "../src/template-definition.js";
 import * as templateSources from "../src/template-source.js";
@@ -166,7 +166,7 @@ describe(
       let owned: DaemonClient | undefined;
       try {
         const rejected = await run(
-          ["fs", "publish", "reject", "missing.car", "--snapshot"],
+          ["fs", "set", "reject", "--source", "missing.car", "--snapshot"],
           2,
         );
         expect(rejected.stdout).toBe("");
@@ -254,32 +254,17 @@ describe(
           stateDir,
           api: "v1",
         });
-        const appVersion = await run([
+        const appBound = await run([
           "fs",
-          "publish",
+          "set",
           "versions/app",
+          "--source",
           app,
           "--json",
         ]);
-        expect(appVersion.stderr).toContain(
-          "Publish now creates an Artifact version",
-        );
-        const version = JSON.parse(appVersion.stdout) as {
-          cid: string;
-          contentCid: string;
-        };
-        expect(version.contentCid).toBe(actualAppCid);
-        expect(version.cid).not.toBe(actualAppCid);
-        const metaVersion = await run([
-          "fs",
-          "publish",
-          "versions/meta",
-          meta,
-          "--json",
-        ]);
-        expect(metaVersion.stderr).toContain(
-          "Publish now creates an Artifact version",
-        );
+        const boundApp = JSON.parse(appBound.stdout) as { cid: string };
+        expect(boundApp.cid).toBe(actualAppCid);
+        await run(["fs", "set", "versions/meta", "--source", meta, "--json"]);
         const tail = [
           "--swarm",
           "tail",
@@ -336,7 +321,7 @@ describe(
         ) as { cid: string; targetCid: string };
         expect(payload).toMatchObject({
           cid: actualAppCid,
-          targetCid: version.cid,
+          targetCid: actualAppCid,
         });
         await run([
           "fs",
@@ -348,35 +333,25 @@ describe(
         ]);
         const entry = JSON.parse(
           await readFile(join(rawDir, "entry.json"), "utf8"),
-        ) as { value: string };
-        expect(entry.value).toBe(actualAppCid);
-        const adopted = JSON.parse(
+        ) as { name: string };
+        expect(entry.name).toBe("Echo");
+        const updatedTool = JSON.parse(
           (
             await run([
               "fs",
-              "publish",
+              "set",
               "apps/tool",
-              app,
+              "--source",
+              note,
               "--expect",
               actualAppCid,
               "--json",
             ])
           ).stdout,
         ) as { cid: string };
-        const oldDir = join(root, "adopted");
-        await run([
-          "fs",
-          "get",
-          "ipab://local/apps/tool",
-          "--raw",
-          "--output",
-          oldDir,
-        ]);
-        expect(
-          JSON.parse(await readFile(join(oldDir, "entry.json"), "utf8")),
-        ).toMatchObject({ previous: actualAppCid });
+        expect(updatedTool.cid).toBe(noteCid);
         await run(
-          ["fs", "publish", "apps/tool", app, "--expect", actualAppCid],
+          ["fs", "set", "apps/tool", "--source", app, "--expect", actualAppCid],
           3,
         );
         expect(
@@ -386,7 +361,7 @@ describe(
               path: "apps/tool",
             })
           ).cid,
-        ).toBe(adopted.cid);
+        ).toBe(updatedTool.cid);
         expect((await daemonClientEndpoint(stateDir))?.pid).toBe(endpoint!.pid);
         const homeEntries = (await readdir(home)).filter(
           (entry) => !(process.platform === "win32" && entry === "AppData"),
@@ -696,9 +671,9 @@ describe("daemon HTTP loopback API and client", { tags: ["unit"] }, () => {
       const response = client.swarms
         .fsSet(
           {
-            kind: "publish",
+            kind: "fs",
             swarm: LOCAL_SWARM_URL,
-            name: "http-cancel",
+            path: "http-cancel",
             source,
           },
           { signal: controller.signal, ndjson: true },
@@ -741,9 +716,9 @@ describe("daemon HTTP loopback API and client", { tags: ["unit"] }, () => {
       let failure: unknown;
       try {
         await client.swarms.fsSet({
-          kind: "publish",
+          kind: "fs",
           swarm: LOCAL_SWARM_URL,
-          name: "cleanup/confirmed",
+          path: "cleanup/confirmed",
           source,
         });
       } catch (cause) {
@@ -769,9 +744,9 @@ describe("daemon HTTP loopback API and client", { tags: ["unit"] }, () => {
         .mockRejectedValueOnce(new Error("secondary cleanup sentinel"));
       await expect(
         client.swarms.fsSet({
-          kind: "publish",
+          kind: "fs",
           swarm: LOCAL_SWARM_URL,
-          name: "cleanup/unknown",
+          path: "cleanup/unknown",
           source,
         }),
       ).rejects.toMatchObject({
@@ -821,23 +796,14 @@ describe("daemon HTTP loopback API and client", { tags: ["unit"] }, () => {
         cid: direct.cid,
       });
       expect(raw.cid).toBe(direct.cid);
-      const version = await client.swarms.fsSet({
-        kind: "publish",
-        swarm: LOCAL_SWARM_URL,
-        name: "notes/version",
-        source,
-      });
-      expect(Object.keys(version).sort()).toEqual(["cid", "contentCid"]);
-      expect(version.contentCid).toBe(direct.cid);
-      expect(version.cid).not.toBe(direct.cid);
       const absentCid =
         "bafkreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku";
-      for (const name of ["notes/version", "missing-version"])
+      for (const path of ["notes/direct", "missing-version"])
         await expect(
           client.swarms.fsSet({
-            kind: "publish",
+            kind: "fs",
             swarm: LOCAL_SWARM_URL,
-            name,
+            path,
             source,
             expect: absentCid,
           }),
@@ -846,17 +812,15 @@ describe("daemon HTTP loopback API and client", { tags: ["unit"] }, () => {
         (
           await client.swarms.fsStat({
             swarm: LOCAL_SWARM_URL,
-            path: "notes/version",
+            path: "notes/direct",
           })
         ).cid,
-      ).toBe(version.cid);
+      ).toBe(direct.cid);
       for (const invalid of [
         { kind: "unknown" },
+        { kind: "publish" },
         { kind: "fs" },
         { kind: "fs", cid: direct.cid, source },
-        { kind: "fs", cid: direct.cid, wrapArtifact: true },
-        { kind: "publish", source, name: "x", replace: false },
-        { kind: "publish", source: "missing", name: "x", snapshot: true },
         { kind: "fs", source: "missing", path: "x", snapshot: false },
       ])
         await expect(
@@ -872,28 +836,15 @@ describe("daemon HTTP loopback API and client", { tags: ["unit"] }, () => {
           path: "x",
         }),
       ).rejects.toMatchObject({ exitCode: 2 });
-      await expect(
-        client.request("POST", "/v1/swarms/fs/set", {
-          swarm: LOCAL_SWARM_URL,
-          path: "notes/raw",
-          cid: direct.cid,
-          wrapArtifact: false,
-        }),
-      ).resolves.toMatchObject({ changed: false });
     },
   );
 
   it(
-    "I13/I14/I15: versions every Bundle with exact direct or Artifact previous, including repeated payloads",
+    "I13/I14/I15: binds every Bundle type directly with CAS validation",
     { tags: ["release-e2e"], timeout: 30_000 },
     async () => {
       const { client } = await mountDaemon();
       const noteType = { contentType: "application/json" };
-      const noteCid = await writeBindingCar(
-        join(workDir, "note.car"),
-        noteType,
-        '{"note":true}',
-      );
       const cases: Array<
         [string, BundleType, string, Record<string, string>?]
       > = [
@@ -936,14 +887,6 @@ describe("daemon HTTP loopback API and client", { tags: ["unit"] }, () => {
           skillType,
           "---\nname: binding\ndescription: Test binding\n---\n# Binding\n",
         ],
-        [
-          "artifact",
-          artifactType,
-          JSON.stringify({
-            value: noteCid,
-            timestamp: new Date().toISOString(),
-          }),
-        ],
       ];
       for (const [name, type, value, resources] of cases) {
         const source = join(workDir, `${name}.car`);
@@ -953,92 +896,26 @@ describe("daemon HTTP loopback API and client", { tags: ["unit"] }, () => {
           value,
           resources,
         );
-        if (name === "artifact")
-          await client.swarms.fsSet({
-            swarm: LOCAL_SWARM_URL,
-            path: "note-dependency",
-            source: join(workDir, "note.car"),
-          });
         const direct = await client.swarms.fsSet({
           swarm: LOCAL_SWARM_URL,
           path: `direct/${name}`,
           source,
         });
-        const diagnostics: string[] = [];
-        const initial = await client.swarms.fsSet(
-          {
-            kind: "publish",
-            swarm: LOCAL_SWARM_URL,
-            name: `versions/${name}`,
-            source,
-          },
-          {
-            ndjson: true,
-            onDiagnostic: (text) => {
-              diagnostics.push(text);
-            },
-          },
-        );
-        expect(initial.contentCid).toBe(contentCid);
-        expect(initial.cid).not.toBe(contentCid);
-        const inspect = async (cid: string) => {
-          const bundle = await openBundle(CID.parse(cid), {
-            resolveCid: (key) => store!.block.get(key.toString()),
-          });
-          expect(bundle.schemaKey).toBe(
-            (await encodeSchema(artifactType)).cid.toString(),
-          );
-          return JSON.parse(
-            new TextDecoder().decode(
-              await bundle
-                .readFile(bundle.manifest.entry)
-                .then(async (stream) => {
-                  const chunks: Uint8Array[] = [];
-                  for await (const chunk of stream) chunks.push(chunk);
-                  return Buffer.concat(chunks);
-                }),
-            ),
-          ) as { value: string; previous?: string; timestamp: string };
-        };
-        expect(await inspect(initial.cid)).toEqual({
-          value: contentCid,
-          timestamp: expect.any(String) as unknown,
-        });
-        expect(diagnostics.join("")).toContain(
-          name === "app" || name === "meta"
-            ? "Publish now creates an Artifact version"
-            : "",
-        );
-        const adopted = await client.swarms.fsSet({
-          kind: "publish",
+        expect(direct.cid).toBe(contentCid);
+        const rebind = await client.swarms.fsSet({
           swarm: LOCAL_SWARM_URL,
-          name: `direct/${name}`,
+          path: `direct/${name}`,
           source,
           expect: direct.cid,
         });
-        expect(await inspect(adopted.cid)).toMatchObject({
-          value: contentCid,
-          previous: direct.cid,
-        });
-        const next = await client.swarms.fsSet({
-          kind: "publish",
-          swarm: LOCAL_SWARM_URL,
-          name: `direct/${name}`,
-          source,
-          expect: adopted.cid,
-        });
-        expect(next.cid).not.toBe(adopted.cid);
-        expect(await inspect(next.cid)).toMatchObject({
-          value: contentCid,
-          previous: adopted.cid,
-        });
+        expect(rebind.cid).toBe(contentCid);
         await expect(
           client.swarms.fsSet({
-            kind: "publish",
             swarm: LOCAL_SWARM_URL,
-            name: `direct/${name}`,
+            path: `direct/${name}`,
             source,
-            expect: direct.cid,
+            expect:
+              "bafkreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku",
           }),
         ).rejects.toMatchObject({ code: "PATH_CONFLICT", exitCode: 3 });
         expect(
@@ -1048,7 +925,7 @@ describe("daemon HTTP loopback API and client", { tags: ["unit"] }, () => {
               path: `direct/${name}`,
             })
           ).cid,
-        ).toBe(next.cid);
+        ).toBe(contentCid);
       }
     },
   );
@@ -1206,23 +1083,23 @@ describe("daemon HTTP loopback API and client", { tags: ["unit"] }, () => {
       const current = join(workDir, "current.txt");
       await writeFile(current, "Intermediate unique payload");
       const first = await client.swarms.fsSet({
-        kind: "publish",
+        kind: "fs",
         swarm: LOCAL_SWARM_URL,
-        name: "versions/item",
+        path: "versions/item",
         source: current,
         expect: oldCid,
       });
       await writeFile(current, "Final independently collectible payload");
       const last = await client.swarms.fsSet({
-        kind: "publish",
+        kind: "fs",
         swarm: LOCAL_SWARM_URL,
-        name: "versions/item",
+        path: "versions/item",
         source: current,
         expect: first.cid,
       });
       expect(stagedGc).toBeGreaterThan(0);
-      expect(importedGc).toBe(4);
-      expect(preparedGc).toBe(4);
+      expect(importedGc).toBe(2);
+      expect(preparedGc).toBe(2);
       vi.restoreAllMocks();
       await client.swarms.fsRm({
         swarm: LOCAL_SWARM_URL,
@@ -1235,7 +1112,6 @@ describe("daemon HTTP loopback API and client", { tags: ["unit"] }, () => {
         { readOnly: true },
       );
       try {
-        // ARCH-021: no permanent publication:* owners are leaked; local-swarm-head retains the live version chain.
         expect(
           metadataWhilePublished
             .prepare("SELECT id FROM owners WHERE id LIKE 'publication:%'")
@@ -1250,15 +1126,8 @@ describe("daemon HTTP loopback API and client", { tags: ["unit"] }, () => {
       } finally {
         metadataWhilePublished.close();
       }
-      for (const cid of [
-        oldCid,
-        sourcePin.cid,
-        first.cid,
-        first.contentCid,
-        last.cid,
-        last.contentCid,
-      ]) {
-        const bundle = await openBundle(CID.parse(cid), {
+      {
+        const bundle = await openBundle(CID.parse(last.cid), {
           resolveCid: (key) => store!.block.get(key.toString()),
         });
         const file = await bundle.readFile(bundle.manifest.entry);
@@ -1266,7 +1135,7 @@ describe("daemon HTTP loopback API and client", { tags: ["unit"] }, () => {
         for await (const chunk of file) chunks.push(chunk);
         expect(Buffer.concat(chunks).byteLength).toBeGreaterThan(0);
       }
-      // Once the published path is removed, GC reclaims the unreferenced version chain cleanly.
+      // Once the bound path is removed, GC reclaims it cleanly.
       await client.swarms.fsRm({
         swarm: LOCAL_SWARM_URL,
         path: "versions/item",
@@ -1294,14 +1163,7 @@ describe("daemon HTTP loopback API and client", { tags: ["unit"] }, () => {
       service = undefined;
       await store!.close();
       store = new IpfsStore({ backend: "local", dataDir: storeDir });
-      for (const cid of [
-        oldCid,
-        sourcePin.cid,
-        first.cid,
-        first.contentCid,
-        last.cid,
-        last.contentCid,
-      ]) {
+      for (const cid of [oldCid, sourcePin.cid, first.cid, last.cid]) {
         await expect(store.block.get(cid)).rejects.toThrow();
       }
       expect(await readFile(oldSource, "utf8")).toBe("Old App source");
@@ -1318,9 +1180,9 @@ describe("daemon HTTP loopback API and client", { tags: ["unit"] }, () => {
         .mockRejectedValueOnce(new HostError("permission sentinel"));
       await expect(
         client.swarms.fsSet({
-          kind: "publish",
+          kind: "fs",
           swarm: LOCAL_SWARM_URL,
-          name: "forbidden",
+          path: "forbidden",
           source: "absent.car",
         }),
       ).rejects.toThrow("permission sentinel");
@@ -1348,9 +1210,9 @@ describe("daemon HTTP loopback API and client", { tags: ["unit"] }, () => {
         });
       await expect(
         client.swarms.fsSet({
-          kind: "publish",
+          kind: "fs",
           swarm: LOCAL_SWARM_URL,
-          name: "versions/failure",
+          path: "versions/failure",
           source: file,
         }),
       ).rejects.toThrow("durable intents remain for retry");
@@ -1401,15 +1263,13 @@ describe("daemon HTTP loopback API and client", { tags: ["unit"] }, () => {
         path: "raw-history",
         cid: rawTarget.toString(),
       });
-      await expect(
-        client.swarms.fsSet({
-          kind: "publish",
-          swarm: LOCAL_SWARM_URL,
-          name: "raw-history",
-          source: raw.toString(),
-          expect: rawTarget.toString(),
-        }),
-      ).rejects.toMatchObject({ code: "INVALID_PREVIOUS" });
+      await client.swarms.fsSet({
+        kind: "fs",
+        swarm: LOCAL_SWARM_URL,
+        path: "raw-history",
+        source: raw.toString(),
+        expect: rawTarget.toString(),
+      });
       expect(
         (
           await client.swarms.fsStat({
@@ -1417,44 +1277,7 @@ describe("daemon HTTP loopback API and client", { tags: ["unit"] }, () => {
             path: "raw-history",
           })
         ).cid,
-      ).toBe(rawTarget.toString());
-      const missingAppCar = join(workDir, "missing-source-app.car");
-      const missingApp = await writeBindingCar(
-        missingAppCar,
-        appSchema,
-        JSON.stringify({
-          name: "Missing source App",
-          version: "0.0.0",
-          entry: "resources/app.cjs",
-          source: {
-            cid: "bafkreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku",
-          },
-        }),
-        { "resources/app.cjs": "console.log('never executed')" },
-      );
-      await client.store.import({ path: missingAppCar });
-      await client.swarms.fsSet({
-        swarm: LOCAL_SWARM_URL,
-        path: "missing-app-history",
-        cid: missingApp,
-      });
-      const originalHead = await client.swarms.fsStat({
-        swarm: LOCAL_SWARM_URL,
-        path: "/",
-      });
-      await expect(
-        client.swarms.fsSet({
-          kind: "publish",
-          swarm: LOCAL_SWARM_URL,
-          name: "missing-app-history",
-          source: file,
-          expect: missingApp,
-        }),
-      ).rejects.toMatchObject({ code: "INVALID_PREVIOUS" });
-      expect(
-        (await client.swarms.fsStat({ swarm: LOCAL_SWARM_URL, path: "/" }))
-          .headCid,
-      ).toBe(originalHead.headCid);
+      ).toBe(raw.toString());
     },
   );
 
@@ -1510,7 +1333,7 @@ describe("daemon HTTP loopback API and client", { tags: ["unit"] }, () => {
         return result;
       });
       const writing = swarmModule.bindPublicationSource(context, file, {
-        kind: "publish",
+        kind: "fs",
         swarm: LOCAL_SWARM_URL,
         name: "cancel/preparation",
         signal: controller.signal,
@@ -1573,7 +1396,7 @@ describe("daemon HTTP loopback API and client", { tags: ["unit"] }, () => {
         });
       await expect(
         swarmModule.bindPublicationSource(context, file, {
-          kind: "publish",
+          kind: "fs",
           swarm: LOCAL_SWARM_URL,
           name: "cancel/retry",
           signal: retryController.signal,
@@ -1596,9 +1419,9 @@ describe("daemon HTTP loopback API and client", { tags: ["unit"] }, () => {
         });
       await expect(
         client.swarms.fsSet({
-          kind: "publish",
+          kind: "fs",
           swarm: LOCAL_SWARM_URL,
-          name: "uncertain",
+          path: "uncertain",
           source: file,
         }),
       ).rejects.toMatchObject({ code: "HEAD_UNCONFIRMED", exitCode: 1 });
@@ -1607,16 +1430,16 @@ describe("daemon HTTP loopback API and client", { tags: ["unit"] }, () => {
         swarm: LOCAL_SWARM_URL,
         path: "uncertain",
       });
-      expect(observed.cid).not.toBe(independent.cid);
+      expect(observed.cid).toBe(independent.cid);
 
       const beforeWrite = vi
         .spyOn(swarmFsTransport, "writeNamesHead")
         .mockRejectedValueOnce(new Error("connection lost before CAS"));
       await expect(
         client.swarms.fsSet({
-          kind: "publish",
+          kind: "fs",
           swarm: LOCAL_SWARM_URL,
-          name: "not-written",
+          path: "not-written",
           source: file,
         }),
       ).rejects.toMatchObject({ code: "HEAD_UNCONFIRMED", exitCode: 1 });
@@ -1642,14 +1465,14 @@ describe("daemon HTTP loopback API and client", { tags: ["unit"] }, () => {
         });
       await expect(
         swarmModule.bindPublicationSource(context, file, {
-          kind: "publish",
+          kind: "fs",
           swarm: LOCAL_SWARM_URL,
           name: "cancel/confirmed",
           signal: confirmedController.signal,
         }),
       ).rejects.toMatchObject({
         code: "PIN_STALE",
-        message: expect.stringContaining("committed as") as unknown,
+        message: expect.stringContaining("HEAD updated") as unknown,
       });
       confirmedWrite.mockRestore();
       expect(
@@ -1659,22 +1482,22 @@ describe("daemon HTTP loopback API and client", { tags: ["unit"] }, () => {
             path: "cancel/confirmed",
           })
         ).cid,
-      ).not.toBe(independent.cid);
+      ).toBe(independent.cid);
 
       const refreshPort = vi
         .spyOn(swarmFsTransport, "swarmHeader")
         .mockRejectedValueOnce(new Error("refresh sentinel"));
       await expect(
         client.swarms.fsSet({
-          kind: "publish",
+          kind: "fs",
           swarm: LOCAL_SWARM_URL,
-          name: "confirmed",
+          path: "confirmed",
           source: file,
         }),
       ).rejects.toMatchObject({
         code: "PIN_STALE",
         exitCode: 1,
-        message: expect.stringContaining("committed as") as unknown,
+        message: expect.stringContaining("HEAD updated") as unknown,
       });
       refreshPort.mockRestore();
       expect(
@@ -1684,7 +1507,7 @@ describe("daemon HTTP loopback API and client", { tags: ["unit"] }, () => {
             path: "confirmed",
           })
         ).cid,
-      ).not.toBe(independent.cid);
+      ).toBe(independent.cid);
     },
   );
 

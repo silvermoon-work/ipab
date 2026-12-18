@@ -1,20 +1,12 @@
 import { describe, expect, it } from "vitest";
+import { inspectSchema, validateSchemaValue } from "../src/index.js";
 import {
-  encodeSchema,
-  inspectSchema,
-  validateSchemaValue,
-} from "../src/index.js";
-import {
-  ARTIFACT_SCHEMA_CID,
   DEFAULT_SWARM_APP_PATH,
   DEFAULT_SWARM_BINDING_PATH,
   DEFAULT_SWARM_SKILL_PATH,
   DEFAULT_SWARM_TEMPLATE_PATH,
-  LEGACY_V0_ARTIFACT_SCHEMA_CID,
   SWARM_ROOT_SCHEMA_CID,
-  artifactType,
   getSwarmRootSchema,
-  legacyV0ArtifactType,
   parseSwarmRootState,
   resolveSwarmRootPaths,
   swarmRootType,
@@ -128,47 +120,5 @@ describe("portable Swarm Root State contract", { tags: ["unit"] }, () => {
       skillPath: "custom/skills",
       templatePath: "custom/templates",
     });
-  });
-
-  it("enforces RFC 3339 timestamp pattern on artifactType and preserves LEGACY_V0_ARTIFACT_SCHEMA_CID", async () => {
-    const encodedNew = await encodeSchema(artifactType);
-    const encodedLegacy = await encodeSchema(legacyV0ArtifactType);
-    expect(encodedNew.cid.toString()).toBe(ARTIFACT_SCHEMA_CID);
-    expect(encodedLegacy.cid.toString()).toBe(LEGACY_V0_ARTIFACT_SCHEMA_CID);
-    expect(ARTIFACT_SCHEMA_CID).not.toBe(LEGACY_V0_ARTIFACT_SCHEMA_CID);
-
-    const defs = inspectSchema(artifactType.schema);
-    const validCid =
-      "bafyreid3qonq3i2rjekgz7mtarpu4zbfmgg4uhtcjtpijdgrrhdke5opzq";
-    for (const ts of [
-      "2026-12-17T07:03:23.925Z",
-      "2026-12-11T00:00:00Z",
-      "2026-12-17t15:03:23+08:00",
-      "2026-12-17T15:03:23.123456-05:30",
-    ]) {
-      expect(() => {
-        validateSchemaValue(
-          defs,
-          { value: validCid, timestamp: ts },
-          { depth: 64, charge() {} },
-        );
-      }).not.toThrow();
-    }
-    for (const badTs of [
-      "not-a-date",
-      "2026-13-01T00:00:00Z",
-      "2026-12-17 00:00:00Z",
-      "2026-12-17",
-      "2026-12-17T25:00:00Z",
-      "2026-12-17T00:00:00",
-    ]) {
-      expect(() => {
-        validateSchemaValue(
-          defs,
-          { value: validCid, timestamp: badTs },
-          { depth: 64, charge() {} },
-        );
-      }).toThrow();
-    }
   });
 });

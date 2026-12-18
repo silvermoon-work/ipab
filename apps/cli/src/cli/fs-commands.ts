@@ -3,7 +3,6 @@ import { CID } from "multiformats/cid";
 import { isBuiltinReference } from "../builtin-uri.js";
 import { resolveLocalPathIfPresent } from "../cli-daemon.js";
 import { HostError } from "../host-error.js";
-import { parseNameReference } from "../name-reference.js";
 import type { searchNames } from "../swarm.js";
 import {
   BINARY_SNIFF_BYTES,
@@ -402,28 +401,6 @@ export async function runFsCommand(
           ? `Set ${result.path} -> ${result.cid} (HEAD ${result.headCid})`
           : `Unchanged ${result.path} -> ${result.cid} (HEAD ${result.headCid})`,
       );
-      break;
-    }
-
-    case "fs publish": {
-      const named = parseNameReference(first!);
-      const targetSwarm = named?.swarm
-        ? resolveSwarm(named.swarm)
-        : requireSwarm();
-      const source = await resolveLocalPathIfPresent(second!);
-      const result = await client.swarms.fsSet(
-        {
-          swarm: targetSwarm,
-          kind: "publish",
-          name: first!,
-          source,
-          ...(typeof parsed.options.expect === "string"
-            ? { expect: parsed.options.expect }
-            : {}),
-        },
-        { ndjson: true },
-      );
-      emit(result, result.cid);
       break;
     }
 

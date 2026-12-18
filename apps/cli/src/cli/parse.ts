@@ -10,7 +10,7 @@ import {
 import { configKey, parseValue, type GlobalOptions } from "../config.js";
 import type { SessionStatus } from "../daemon-session-registry.js";
 import { HostError, syntax } from "../host-error.js";
-import { formalName, templateName } from "../name-reference.js";
+import { templateName } from "../name-reference.js";
 import { exactCid } from "../state.js";
 import { normalizeSwarmFsPath, parseFsReadTarget } from "../swarm-fs-path.js";
 import { help } from "./format.js";
@@ -596,13 +596,6 @@ export function parse(argv: readonly string[]): Parsed {
       }
       if (result.options.expect !== undefined && result.options.replace) {
         syntax("--expect and --replace are mutually exclusive.");
-      }
-      break;
-    }
-    case "fs publish": {
-      formalName(result.positional[0]!);
-      if (typeof result.options.expect === "string") {
-        exactCid(result.options.expect);
       }
       break;
     }

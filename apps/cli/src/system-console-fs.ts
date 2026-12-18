@@ -1,9 +1,4 @@
-import {
-  encodeSchema,
-  readBundleCardPreview,
-  type BundleCardPreview,
-} from "@ipab/bundle";
-import { artifactType } from "@ipab/bundle/swarm-state/contract";
+import { readBundleCardPreview, type BundleCardPreview } from "@ipab/bundle";
 import type { IpfsStore } from "@ipab/ipfs-store";
 import { CID } from "multiformats/cid";
 import {
@@ -21,7 +16,6 @@ import {
 } from "./search-index.js";
 import type { State } from "./state.js";
 import { inspectBlockMetadata } from "./swarm-fs-core.js";
-import { artifactValue } from "./swarm.js";
 import {
   consoleError,
   type ConsoleCardPreview,
@@ -129,20 +123,9 @@ async function readConsoleBundlePreview(
     signal,
     previewContext,
   );
-  if (preview.schemaCid !== (await encodeSchema(artifactType)).cid.toString())
-    return preview;
-
-  const valueCid = await artifactValue(store, cid.toString());
-  signal?.throwIfAborted();
-  const contentPreview = await readCardPreviewWithContext(
-    store,
-    CID.parse(valueCid),
-    signal,
-    previewContext,
-  );
   return {
-    ...contentPreview,
-    title: contentPreview.title.trim() || name,
+    ...preview,
+    title: preview.title.trim() || name,
   };
 }
 

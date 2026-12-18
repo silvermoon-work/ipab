@@ -539,10 +539,10 @@ describe("@ipab/hub-protocol/unixfs (TC-02)", { tags: ["unit"] }, () => {
         listUnixfsDirectory(store, rawSubShardCid),
       ).rejects.toMatchObject({ code: "INVALID_REQUEST", status: 400 });
 
-      // extractBundleReferencedCids supports HAMT-sharded artifact bundle roots.
+      // extractBundleReferencedCids treats ordinary JSON bundles (including legacy Artifact wrappers) as opaque.
       const manifestBytes = new TextEncoder().encode(
         `${JSON.stringify({
-          title: "HAMT Artifact",
+          title: "HAMT Generic Bundle",
           entry: "entry.json",
           type: ".bundle-type.yaml",
         })}\n`,
@@ -552,10 +552,20 @@ describe("@ipab/hub-protocol/unixfs (TC-02)", { tags: ["unit"] }, () => {
         await sha256.digest(manifestBytes),
       );
       await store.put(manifestCid, manifestBytes);
-      const { artifactType } =
-        await import("@ipab/bundle/swarm-state/contract");
       const typeBytes = new TextEncoder().encode(
-        `${JSON.stringify(artifactType)}\n`,
+        `${JSON.stringify({
+          contentType: "application/json",
+          schema: {
+            type: "object",
+            additionalProperties: false,
+            required: ["value", "timestamp"],
+            properties: {
+              value: { type: "string", minLength: 1, maxLength: 128 },
+              previous: { type: "string", minLength: 1, maxLength: 128 },
+              timestamp: { type: "string", format: "date-time" },
+            },
+          },
+        })}\n`,
       );
       const typeCid = CID.createV1(
         rawCodec.code,
@@ -606,10 +616,7 @@ describe("@ipab/hub-protocol/unixfs (TC-02)", { tags: ["unit"] }, () => {
         hamtBundleCid,
         dagPb.decode(hamtBundleBytes),
       );
-      expect(refs.map((cid) => cid.toString())).toEqual([
-        aCid.toString(),
-        bCid.toString(),
-      ]);
+      expect(refs).toEqual([]);
     } finally {
       await store.close();
     }

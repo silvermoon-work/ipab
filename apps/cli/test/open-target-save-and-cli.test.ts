@@ -1,7 +1,7 @@
 import { spawn } from "node:child_process";
 import { mkdtemp, mkdir, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 import { encodeSchema, type BundleType } from "@ipab/bundle";
@@ -783,6 +783,98 @@ describe(
         );
         expect(batchWaitFail.code).toBe(5);
         expect(batchWaitFail.err).toContain("Error:");
+
+        // open --app and exec resolve registered App short names (ipab/apps/<name>),
+        // map missing local short names to NOT_FOUND, and report caller CWD for missing relative paths
+        const regOpenApp = await cli(
+          stateDir,
+          ["app", "set", "my-open-app", openAppCid, "--swarm", "local"],
+          { env },
+        );
+        expect(regOpenApp.code, regOpenApp.err).toBe(0);
+        const regBatchApp = await cli(
+          stateDir,
+          ["app", "set", "my-batch-app", batchExecCid, "--swarm", "local"],
+          { env },
+        );
+        expect(regBatchApp.code, regBatchApp.err).toBe(0);
+
+        const openByShortName = await cli(
+          stateDir,
+          [
+            "open",
+            note.root,
+            "--app",
+            "my-open-app",
+            "--swarm",
+            "local",
+            "--no-browser",
+            "--json",
+          ],
+          { env },
+        );
+        expect(openByShortName.code, openByShortName.err).toBe(0);
+        expect(
+          (JSON.parse(openByShortName.out) as { appCid: string }).appCid,
+        ).toBe(openAppCid);
+
+        const execByShortName = await cli(
+          stateDir,
+          [
+            "exec",
+            "--no-browser",
+            "--wait",
+            "--json",
+            "--swarm",
+            "local",
+            "my-batch-app",
+          ],
+          { env },
+        );
+        expect(execByShortName.code, execByShortName.err).toBe(0);
+        expect(
+          JSON.parse(execByShortName.out) as {
+            appCid: string;
+            status: string;
+          },
+        ).toMatchObject({ appCid: batchExecCid, status: "finished" });
+
+        const missingShortApp = await cli(
+          stateDir,
+          [
+            "open",
+            note.root,
+            "--app",
+            "missing-short-app",
+            "--swarm",
+            "local",
+            "--no-browser",
+            "--json",
+          ],
+          { env },
+        );
+        expect(missingShortApp.code).toBe(1);
+        expect(missingShortApp.err).toContain(
+          'App "missing-short-app" was not found',
+        );
+
+        const missingRelApp = await cli(
+          stateDir,
+          [
+            "open",
+            note.root,
+            "--app",
+            "missing-rel-dir/no-such-app",
+            "--swarm",
+            "local",
+            "--no-browser",
+          ],
+          { env },
+        );
+        expect(missingRelApp.code).toBe(1);
+        expect(missingRelApp.err).toContain(
+          resolve("missing-rel-dir/no-such-app"),
+        );
       } finally {
         await stopDaemon();
         await service.close();

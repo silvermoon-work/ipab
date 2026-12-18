@@ -184,7 +184,7 @@ export async function runSessionCommand(
         );
       }
       if (detail.run) {
-        lines.push("", "Run:", runDetails(detail.run));
+        lines.push("", runDetails(detail.run));
       }
       emit(detail, lines.join("\n"));
       break;

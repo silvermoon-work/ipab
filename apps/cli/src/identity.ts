@@ -282,7 +282,7 @@ export async function accountIdentity(
     if ((await lstat(parent)).isSymbolicLink())
       throw new HostError("Identity parent must not be a symbolic link.");
     await mkdir(directory, { mode: 0o700 });
-    await secureNew(directory, true, { inherit: Boolean(created) });
+    await secureNew(directory, true);
     const pair = await generateKeyPair();
     const file = join(directory, "key.json");
     const handle = await open(file, "wx", 0o600);
@@ -297,7 +297,7 @@ export async function accountIdentity(
     } finally {
       await handle.close();
     }
-    await secureNew(file, false, { inherit: true });
+    await secureNew(file, false);
     // Creating child entries updates parent directory timestamps; refresh cached fingerprints.
     await recordVerifiedPathPermissions(parent);
     await recordVerifiedPathPermissions(directory);

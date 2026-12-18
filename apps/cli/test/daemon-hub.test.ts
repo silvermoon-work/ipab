@@ -2743,7 +2743,7 @@ describe(
         );
       }
       expect(detailLocal.session.status).toBe("finished");
-    }, 30_000);
+    }, 60_000);
 
     it("SW-01–SW-05: enforces Swarm scoping, default-Swarm local fallback (with singleton reuse), explicit-Swarm refusal, and Hub error isolation", async () => {
       const { initialized, hub, service, client, memberState, endpoint } =

@@ -70,6 +70,8 @@ import type {
 } from "./session-note.js";
 import { ValidatedAppCache } from "./space.js";
 import { State, type RunRecord } from "./state.js";
+import { openStateStorage } from "./state-storage.js";
+import { privateDirectory } from "./swarm-files.js";
 import {
   resolveReference,
   swarmMeta,
@@ -207,9 +209,16 @@ export class DaemonService {
       });
     const ownsState = !options.state;
     const builtins = await builtinContent();
-    const state =
-      options.state ??
-      new State(stateDir, env, (db) => telemetry.wrapDatabase(db, "state"));
+    let state: State;
+    if (options.state) {
+      state = options.state;
+    } else {
+      openStateStorage(stateDir, env);
+      await privateDirectory(stateDir, "swarm-daemon");
+      state = new State(stateDir, env, (db) =>
+        telemetry.wrapDatabase(db, "state"),
+      );
+    }
     const ownsStore = !options.store;
     const service = new DaemonService(
       stateDir,

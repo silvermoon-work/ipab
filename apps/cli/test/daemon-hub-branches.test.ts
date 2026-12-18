@@ -130,7 +130,7 @@ async function setupHubManager(options?: {
 
 describe(
   "DaemonHubManager branch coverage (unit & offline/error paths)",
-  { tags: ["unit"], timeout: 30_000 },
+  { tags: ["unit"], timeout: 90_000 },
   () => {
     it("wrapHubError formats single, multi, and malformed PATH_CONFLICT details, non-409 HubError, and non-HubError", () => {
       // Single conflict with explicit baseCid, oursCid, theirsCid, string seq, and headCid

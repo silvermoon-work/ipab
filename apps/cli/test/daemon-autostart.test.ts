@@ -8,6 +8,7 @@ import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { daemonClientEndpoint } from "../src/daemon.js";
 import { DaemonClient } from "../src/daemon-client.js";
+import { resolveWindowsSystemRoot } from "../src/state-storage-windows.js";
 
 const mainPath = fileURLToPath(new URL("../dist/main.js", import.meta.url));
 
@@ -270,5 +271,143 @@ describe(
       expect(usage.code, usage.stderr).toBe(0);
       expect(existsSync(isolatedStore)).toBe(true);
     }, 30_000);
+
+    it.skipIf(process.platform !== "win32")(
+      "Start-Process -Wait -RedirectStandardOutput does not hang after `daemon start --json` on Windows",
+      async () => {
+        const outFile = join(workDir, "start-out.txt");
+        const errFile = join(workDir, "start-err.txt");
+        const systemRoot = resolveWindowsSystemRoot(process.env);
+        const env: NodeJS.ProcessEnv = {
+          ...Object.fromEntries(
+            Object.entries(process.env).filter(
+              ([key]) => key.toLowerCase() !== "psmodulepath",
+            ),
+          ),
+          PSModulePath: join(
+            systemRoot,
+            "System32",
+            "WindowsPowerShell",
+            "v1.0",
+            "Modules",
+          ),
+          IPAB_DAEMON_IDLE_TIMEOUT_MS: "30000",
+        };
+        delete env.VITEST;
+
+        const psExe = join(
+          systemRoot,
+          "System32",
+          "WindowsPowerShell",
+          "v1.0",
+          "powershell.exe",
+        );
+        const psCommand = [
+          "$p = Microsoft.PowerShell.Management\\Start-Process",
+          `'${process.execPath.replace(/'/g, "''")}'`,
+          `-ArgumentList @('${mainPath.replace(/'/g, "''")}', '--state-dir', '${stateDir.replace(/'/g, "''")}', 'daemon', 'start', '--json')`,
+          "-PassThru",
+          "-Wait",
+          `-RedirectStandardOutput '${outFile.replace(/'/g, "''")}'`,
+          `-RedirectStandardError '${errFile.replace(/'/g, "''")}'`,
+          "-WindowStyle Hidden;",
+          "exit $p.ExitCode",
+        ].join(" ");
+
+        const psRes = await new Promise<{
+          code: number | null;
+          timedOut: boolean;
+          stdout: string;
+          stderr: string;
+        }>((accept, reject) => {
+          const ps = spawn(
+            psExe,
+            [
+              "-NoLogo",
+              "-NoProfile",
+              "-NonInteractive",
+              "-InputFormat",
+              "None",
+              "-EncodedCommand",
+              Buffer.from(psCommand, "utf16le").toString("base64"),
+            ],
+            {
+              env,
+              cwd: systemRoot,
+              shell: false,
+              windowsHide: true,
+              stdio: ["ignore", "pipe", "pipe"],
+            },
+          );
+          const out: Buffer[] = [];
+          const err: Buffer[] = [];
+          let timedOut = false;
+          const timer = setTimeout(() => {
+            timedOut = true;
+            ps.kill();
+          }, 30_000);
+          ps.stdout.on("data", (chunk: Buffer) => out.push(chunk));
+          ps.stderr.on("data", (chunk: Buffer) => err.push(chunk));
+          ps.once("error", (error) => {
+            clearTimeout(timer);
+            reject(error);
+          });
+          ps.once("close", (code) => {
+            clearTimeout(timer);
+            accept({
+              code,
+              timedOut,
+              stdout: Buffer.concat(out).toString("utf8"),
+              stderr: Buffer.concat(err).toString("utf8"),
+            });
+          });
+        });
+
+        const { readFile } = await import("node:fs/promises");
+        const outText = await readFile(outFile, "utf8").catch((e: unknown) =>
+          e instanceof Error ? `<read err: ${e.message}>` : "",
+        );
+        const errText = await readFile(errFile, "utf8").catch((e: unknown) =>
+          e instanceof Error ? `<read err: ${e.message}>` : "",
+        );
+        const daemonLog = await readFile(
+          join(stateDir, "swarm-daemon", "daemon.log"),
+          "utf8",
+        ).catch(() => "");
+        const endpointExists = existsSync(
+          join(stateDir, "swarm-daemon", "endpoint.json"),
+        );
+        expect(
+          psRes.timedOut,
+          `Start-Process hung (>30s): endpointExists=${String(endpointExists)} psStdout=${psRes.stdout} psStderr=${psRes.stderr} childStdout=${outText} childStderr=${errText} daemonLog=${daemonLog}`,
+        ).toBe(false);
+        expect(
+          psRes.code,
+          `daemon start failed: psStderr=${psRes.stderr} childStderr=${errText} childStdout=${outText} daemonLog=${daemonLog}`,
+        ).toBe(0);
+
+        const started = JSON.parse(outText) as {
+          status: string;
+          pid: number;
+          port: number;
+        };
+        spawnedPids.push(started.pid);
+        expect(started.status).toBe("started");
+        expect(started.port).toBeGreaterThan(0);
+
+        const live = await daemonClientEndpoint(stateDir);
+        expect(live).not.toBeNull();
+        expect(live!.pid).toBe(started.pid);
+
+        const client = new DaemonClient({
+          stateDir,
+          endpoint: live!,
+          autoStart: false,
+        });
+        expect(await client.daemon.shutdown()).toEqual({ ok: true });
+        await waitForDaemonExit(stateDir, live!.pid);
+      },
+      45_000,
+    );
   },
 );

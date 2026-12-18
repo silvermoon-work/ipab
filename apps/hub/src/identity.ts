@@ -8,10 +8,7 @@ import {
   signEd25519,
   verifyEd25519,
 } from "@ipab/hub-protocol/crypto";
-import {
-  protectAccountOnly,
-  requireAccountOnly,
-} from "@ipab/hub-protocol/node/protected-files";
+import { protectAccountOnly } from "@ipab/hub-protocol/node/protected-files";
 import { HubError, type Identity } from "@ipab/hub-protocol";
 
 function isEnoent(cause: unknown): boolean {
@@ -115,10 +112,8 @@ export async function loadOrCreateOwnerIdentity(
 
   const dir = dirname(keyPath);
   const createdDir = await mkdir(dir, { recursive: true, mode: 0o700 });
-  let dirProtectedOnWin = false;
   if (createdDir) {
     await protectAccountOnly(dir);
-    dirProtectedOnWin = process.platform === "win32";
   }
 
   const pair = await generateKeyPair();
@@ -134,14 +129,10 @@ export async function loadOrCreateOwnerIdentity(
   } finally {
     await handle.close();
   }
-  // On Windows, a newly created directory already applies ContainerInherit,ObjectInherit
-  // account-only FullControl, so verify without spawning a redundant protect pass.
+  // Always apply account-only protection on the newly created key file so elevated
+  // Windows runners normalize BUILTIN\Administrators (S-1-5-32-544) owner to the user SID.
   try {
-    if (dirProtectedOnWin) {
-      await requireAccountOnly(keyPath);
-    } else {
-      await protectAccountOnly(keyPath);
-    }
+    await protectAccountOnly(keyPath);
   } catch (cause) {
     await unlink(keyPath).catch(() => {});
     throw cause;

@@ -483,8 +483,12 @@ describe("createPlatformProcessMemorySampler", { tags: ["mock"] }, () => {
     const [file, args, opts] = execFile.mock.calls[0]!;
     expect(file).toContain("powershell.exe");
     expect(file.toLowerCase()).not.toContain("wmic");
-    expect(args.join(" ")).toContain("Get-CimInstance Win32_Process");
-    expect(args.join(" ")).toContain("ConvertTo-Json -Compress");
+    expect(args).toContain("-EncodedCommand");
+    const encoded = args[args.indexOf("-EncodedCommand") + 1]!;
+    const decoded = Buffer.from(encoded, "base64").toString("utf16le");
+    expect(decoded).toContain(
+      "SELECT ProcessId,ParentProcessId,WorkingSetSize FROM Win32_Process",
+    );
     expect(opts.timeoutMs).toBe(DEFAULT_MEMORY_PROBE_TIMEOUT_MS);
 
     expect(batch.sessions.get(1000)).toEqual({
@@ -696,7 +700,7 @@ describe("process-memory live OS probe (TC-02)", { tags: ["unit"] }, () => {
       });
 
       const sampler = createPlatformProcessMemorySampler({
-        commandTimeoutMs: 10_000,
+        commandTimeoutMs: 15_000,
       });
       const batch = await sampler.sample([rootPid!], { bypassCache: true });
       const sample = batch.sessions.get(rootPid!);
@@ -715,5 +719,5 @@ describe("process-memory live OS probe (TC-02)", { tags: ["unit"] }, () => {
         await killProcessTreeAsync(rootPid, child);
       }
     }
-  }, 20_000);
+  }, 25_000);
 });

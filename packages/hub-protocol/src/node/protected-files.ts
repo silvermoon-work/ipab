@@ -11,7 +11,9 @@ const WORKER_REQUEST_TIMEOUT_MS = 10_000;
 // Paths are passed as base64 frames over stdin, never interpolated into shell code.
 const ACL_WORKER_SCRIPT = `
 $ErrorActionPreference = 'Stop'
-$sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
+$identity = [System.Security.Principal.WindowsIdentity]::GetCurrent()
+$sid = $identity.User
+$elevatedAdmin = [bool]($identity.Owner -and $identity.Owner.Value -eq 'S-1-5-32-544')
 $sidType = [System.Security.Principal.SecurityIdentifier]
 [Console]::Out.WriteLine('READY')
 [Console]::Out.Flush()
@@ -31,8 +33,16 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
         $acl = [Security.AccessControl.FileSecurity]::new()
         $rule = [Security.AccessControl.FileSystemAccessRule]::new($sid, 'FullControl', 'Allow')
       }
+      $cur = if ($directory) { [IO.Directory]::GetAccessControl($path) } else { [IO.File]::GetAccessControl($path) }
+      $curOwner = $cur.GetOwner($sidType).Value
+      if ($curOwner -ne $sid.Value -and !($elevatedAdmin -and $curOwner -eq 'S-1-5-32-544')) {
+        throw 'Path must belong to the current OS account'
+      }
       $acl.SetAccessRuleProtection($true, $false)
       $acl.AddAccessRule($rule)
+      if ($curOwner -eq 'S-1-5-32-544') {
+        $acl.SetOwner($sid)
+      }
       if ($directory) {
         [System.IO.Directory]::SetAccessControl($path, $acl)
       } else {
@@ -480,4 +490,5 @@ export async function saveProtected(path: string, text: string): Promise<void> {
     await accessIO().acl(dir, true);
   await requireAccountOnlyDirectory(dir);
   await writeFile(path, text, { mode: 0o600, flag: "wx" });
+  if (runtime.process.platform === "win32") await accessIO().acl(path, true);
 }

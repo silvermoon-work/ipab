@@ -1,4 +1,4 @@
-import { execFile as nodeExecFile } from "node:child_process";
+import { spawn as nodeSpawn } from "node:child_process";
 import { readdir as fsReaddir, readFile as fsReadFile } from "node:fs/promises";
 import { freemem, totalmem } from "node:os";
 import { join } from "node:path";
@@ -85,8 +85,18 @@ export interface PlatformProcessMemorySamplerOptions {
 export const DEFAULT_MEMORY_SNAPSHOT_CACHE_TTL_MS = 5_000;
 export const DEFAULT_MEMORY_PROBE_TIMEOUT_MS = 2_500;
 const DEFAULT_EXEC_MAX_BUFFER = 16 * 1024 * 1024;
-const WINDOWS_CIM_COMMAND =
-  "Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId,WorkingSetSize | ConvertTo-Json -Compress";
+// Module-free .NET WMI query avoids PowerShell CimCmdlets/Utility module auto-loading stalls on Windows CI.
+const WINDOWS_WMI_SCRIPT = [
+  "$ErrorActionPreference = 'Stop'",
+  "$searcher = [wmisearcher]'SELECT ProcessId,ParentProcessId,WorkingSetSize FROM Win32_Process'",
+  "foreach ($p in $searcher.Get()) {",
+  "  [Console]::Out.WriteLine([string]$p['ProcessId'] + ',' + [string]$p['ParentProcessId'] + ',' + [string]$p['WorkingSetSize'])",
+  "}",
+].join("\n");
+const WINDOWS_WMI_ENCODED_COMMAND = Buffer.from(
+  WINDOWS_WMI_SCRIPT,
+  "utf16le",
+).toString("base64");
 const LINUX_PROC_BATCH_SIZE = 32;
 
 function parseSafeNonNegativeInt(raw: unknown): number | null {
@@ -116,12 +126,21 @@ function computeUsedPercent(
   return Math.round(raw * 10) / 10;
 }
 
+function windowsSystemRoot(env: NodeJS.ProcessEnv = process.env): string {
+  const candidate = (env.SystemRoot || env.WINDIR || env.windir || "").trim();
+  return /^[A-Za-z]:\\/.test(candidate) ? candidate : "C:\\Windows";
+}
+
 export function windowsPowerShellPath(
   env: NodeJS.ProcessEnv = process.env,
 ): string {
-  const candidate = (env.SystemRoot || env.WINDIR || env.windir || "").trim();
-  const root = /^[A-Za-z]:\\/.test(candidate) ? candidate : "C:\\Windows";
-  return join(root, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+  return join(
+    windowsSystemRoot(env),
+    "System32",
+    "WindowsPowerShell",
+    "v1.0",
+    "powershell.exe",
+  );
 }
 
 export function parseLinuxProcStat(
@@ -370,24 +389,79 @@ export function aggregateProcessTreeMemory(
 
 const defaultExecFile: ProcessMemoryExecFile = (file, args, options) =>
   new Promise<ProcessMemoryExecResult>((resolve, reject) => {
-    nodeExecFile(
-      file,
-      [...args],
-      {
-        encoding: "utf8",
-        timeout: options.timeoutMs,
-        maxBuffer: options.maxBuffer ?? DEFAULT_EXEC_MAX_BUFFER,
-        windowsHide: true,
-        ...(options.signal ? { signal: options.signal } : {}),
-      },
-      (error, stdout) => {
-        if (error) {
-          reject(new Error(error.message));
-          return;
-        }
-        resolve({ stdout });
-      },
-    );
+    const isWinPs =
+      process.platform === "win32" && /powershell\.exe$/i.test(file);
+    const systemRoot = isWinPs ? windowsSystemRoot(process.env) : undefined;
+    const spawnEnv = isWinPs
+      ? Object.fromEntries(
+          Object.entries(process.env).filter(
+            ([key]) => key.toLowerCase() !== "psmodulepath",
+          ),
+        )
+      : undefined;
+    const maxBuffer = options.maxBuffer ?? DEFAULT_EXEC_MAX_BUFFER;
+    const child = nodeSpawn(file, [...args], {
+      shell: false,
+      windowsHide: true,
+      stdio: ["ignore", "pipe", "pipe"],
+      ...(systemRoot ? { cwd: systemRoot } : {}),
+      ...(spawnEnv ? { env: spawnEnv } : {}),
+    });
+
+    let settled = false;
+    let totalBytes = 0;
+    const chunks: Buffer[] = [];
+    const finish = (error: Error | null, stdout = "") => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      options.signal?.removeEventListener("abort", onAbort);
+      if (error) reject(error);
+      else resolve({ stdout });
+    };
+    const killAndFail = (message: string) => {
+      try {
+        child.kill();
+      } catch {
+        // Ignore teardown errors when process already exited.
+      }
+      finish(new Error(message));
+    };
+    const onAbort = () => {
+      killAndFail("Process memory probe aborted");
+    };
+    if (options.signal?.aborted) {
+      onAbort();
+      return;
+    }
+    options.signal?.addEventListener("abort", onAbort, { once: true });
+    const timer = setTimeout(() => {
+      killAndFail(
+        `Process memory probe timed out after ${String(options.timeoutMs)}ms`,
+      );
+    }, options.timeoutMs);
+
+    child.stdout.on("data", (chunk: Buffer) => {
+      totalBytes += chunk.length;
+      if (totalBytes > maxBuffer) {
+        killAndFail("Process memory probe stdout exceeded maxBuffer");
+        return;
+      }
+      chunks.push(chunk);
+    });
+    child.stderr.resume();
+    child.once("error", (error) => {
+      finish(error);
+    });
+    child.once("close", (code) => {
+      if (code !== 0) {
+        finish(
+          new Error(`Process memory probe exited with code ${String(code)}`),
+        );
+        return;
+      }
+      finish(null, Buffer.concat(chunks).toString("utf8"));
+    });
   });
 
 const defaultFs: ProcessMemoryFs = {
@@ -640,7 +714,15 @@ export function createPlatformProcessMemorySampler(
       try {
         const { stdout } = await execFileFn(
           windowsPowerShellPath(env),
-          ["-NoProfile", "-NonInteractive", "-Command", WINDOWS_CIM_COMMAND],
+          [
+            "-NoLogo",
+            "-NoProfile",
+            "-NonInteractive",
+            "-InputFormat",
+            "None",
+            "-EncodedCommand",
+            WINDOWS_WMI_ENCODED_COMMAND,
+          ],
           {
             timeoutMs: commandTimeoutMs,
             signal,

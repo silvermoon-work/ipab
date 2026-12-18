@@ -1,4 +1,4 @@
-import { existsSync } from "node:fs";
+import { existsSync, type WriteStream } from "node:fs";
 import { lstat } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import type { IpfsStore } from "@ipab/ipfs-store";
@@ -201,71 +201,22 @@ export async function runDirectCommand(
 
   if (parsed.path === "daemon run") {
     let daemonStore: IpfsStore | undefined;
-    const [
-      { createDaemonSignalShutdownHandler, serveDaemon },
-      { swarmDaemon },
-      { syncDaemonSwarm },
-    ] = await Promise.all([
-      import("../daemon.js"),
-      import("../daemon-bootstrap.js"),
-      import("../skills.js"),
-    ]);
-    const bootState = new State(stateDir, env);
-    let items;
-    try {
-      items = effectiveConfig(
-        bootState.config({ includeSecrets: true }),
-        parsed.flags,
-        env,
-        (reference) => bootState.resolveSwarm(reference),
-      );
-    } finally {
-      bootState.close();
+    const daemonLogPath = env.IPAB_DAEMON_LOG_FILE;
+    let logAppendStream: WriteStream | undefined;
+    if (daemonLogPath) {
+      const { createWriteStream } = await import("node:fs");
+      logAppendStream = createWriteStream(daemonLogPath, { flags: "a" });
+      logAppendStream.on("error", () => {});
     }
-    const val = (key: ConfigKey) =>
-      items.find((item) => item.key === key)!.value;
-    const storeConfig = await storeConfiguration(val("store.gateway"), env);
-    const context: SwarmContext = {
-      get store() {
-        return daemonStore!;
-      },
-      set store(next) {
-        daemonStore = next;
-      },
-      storeConfig,
-      env,
-      stateDir,
-      cacheTtl: Number(val("swarm.cacheTtl")),
-      syncInterval: Number(val("swarm.syncInterval")),
-      daemonReady: (status, onListen, extra) =>
-        serveDaemon(stateDir, {
-          port: Number(val("daemon.uiPort")),
-          env,
-          ...(status ? { status } : {}),
-          ...(onListen ? { onListen } : {}),
-          ...(extra ?? {}),
-        }),
-      forceRefresh: Boolean(val("swarm.forceRefresh")),
-      diagnostic: (text) => {
+    const writeDaemonLog = (text: string) => {
+      if (logAppendStream) {
+        logAppendStream.write(`${text}\n`);
+      } else {
         io.err(text);
-      },
+      }
     };
     const controller = new AbortController();
     let signalHandler: ((signalName: "SIGINT" | "SIGTERM") => void) | undefined;
-    context.onShutdownController = (shutdownCtrl) => {
-      signalHandler = shutdownCtrl
-        ? createDaemonSignalShutdownHandler({
-            requestShutdown: shutdownCtrl.requestShutdown,
-            onAccepted: shutdownCtrl.stop,
-            onForce: () => {
-              controller.abort();
-            },
-            onDiagnostic: (text) => {
-              io.err(text);
-            },
-          })
-        : undefined;
-    };
     const onSigInt = () => {
       if (signalHandler) {
         signalHandler("SIGINT");
@@ -280,18 +231,89 @@ export async function runDirectCommand(
         controller.abort();
       }
     };
-    process.on("SIGINT", onSigInt);
-    process.on("SIGTERM", onSigTerm);
     try {
+      const [
+        { createDaemonSignalShutdownHandler, serveDaemon },
+        { swarmDaemon },
+        { syncDaemonSwarm },
+      ] = await Promise.all([
+        import("../daemon.js"),
+        import("../daemon-bootstrap.js"),
+        import("../skills.js"),
+      ]);
+      const bootState = new State(stateDir, env);
+      let items;
+      try {
+        items = effectiveConfig(
+          bootState.config({ includeSecrets: true }),
+          parsed.flags,
+          env,
+          (reference) => bootState.resolveSwarm(reference),
+        );
+      } finally {
+        bootState.close();
+      }
+      const val = (key: ConfigKey) =>
+        items.find((item) => item.key === key)!.value;
+      const storeConfig = await storeConfiguration(val("store.gateway"), env);
+      const context: SwarmContext = {
+        get store() {
+          return daemonStore!;
+        },
+        set store(next) {
+          daemonStore = next;
+        },
+        storeConfig,
+        env,
+        stateDir,
+        cacheTtl: Number(val("swarm.cacheTtl")),
+        syncInterval: Number(val("swarm.syncInterval")),
+        daemonReady: (status, onListen, extra) =>
+          serveDaemon(stateDir, {
+            port: Number(val("daemon.uiPort")),
+            env,
+            ...(status ? { status } : {}),
+            ...(onListen ? { onListen } : {}),
+            ...(extra ?? {}),
+          }),
+        forceRefresh: Boolean(val("swarm.forceRefresh")),
+        diagnostic: writeDaemonLog,
+      };
+      context.onShutdownController = (shutdownCtrl) => {
+        signalHandler = shutdownCtrl
+          ? createDaemonSignalShutdownHandler({
+              requestShutdown: shutdownCtrl.requestShutdown,
+              onAccepted: shutdownCtrl.stop,
+              onForce: () => {
+                controller.abort();
+              },
+              onDiagnostic: writeDaemonLog,
+            })
+          : undefined;
+      };
+      process.on("SIGINT", onSigInt);
+      process.on("SIGTERM", onSigTerm);
       await swarmDaemon(context, controller.signal, (ctx, url, report) =>
         syncDaemonSwarm(ctx, url, undefined, report),
       );
     } catch (cause) {
-      if (!controller.signal.aborted) throw cause;
+      if (!controller.signal.aborted) {
+        if (logAppendStream) {
+          const { message } = await import("../errors.js");
+          logAppendStream.write(`Fatal: ${message(cause)}\n`);
+        }
+        throw cause;
+      }
     } finally {
       process.off("SIGINT", onSigInt);
       process.off("SIGTERM", onSigTerm);
       await closeStore(daemonStore, undefined);
+      if (logAppendStream) {
+        const streamToClose = logAppendStream;
+        await new Promise<void>((done) => {
+          streamToClose.end(done);
+        });
+      }
     }
     return 0;
   }

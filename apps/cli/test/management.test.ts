@@ -1376,6 +1376,17 @@ describe("management contract", { tags: ["release-e2e"] }, () => {
     const details = await cli(work.stateDir, ["session", "show", "run-001"]);
     expect(details.code).toBe(0);
     expect(details.out).toContain("Run: run-001\nOrigin: exec");
+    expect(details.out).not.toContain("Run:\nRun:");
+    const unknownOpt = await cli(work.stateDir, ["session", "show", "--bogus"]);
+    expect(unknownOpt.code).toBe(2);
+    expect(unknownOpt.err).toContain(
+      "Run 'ipab session show --help' for details.",
+    );
+    expect(unknownOpt.err).not.toContain("Run ipab --help.");
+    const unknownCmd = await cli(work.stateDir, ["nonexistent-cmd"]);
+    expect(unknownCmd.code).toBe(2);
+    expect(unknownCmd.err).toContain("Run 'ipab --help' for details.");
+    expect(unknownCmd.err).not.toContain("Run ipab --help.");
     expect(details.out).toContain('Argv: ["multi word",""]');
     expect(details.out).toContain(
       "Status: failed\nApp exit: 7\nOutput CID: none",

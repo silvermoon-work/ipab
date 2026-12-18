@@ -1558,6 +1558,18 @@ describe("runPreparedApp", { tags: ["unit"] }, () => {
       ),
     ).rejects.toThrow(/Local path does not exist/i);
 
+    // Non-existent relative paths resolve against caller CWD
+    await expect(
+      resolveOpenOrExecTarget("missing-rel-dir/app-bundle"),
+    ).rejects.toThrow(
+      `Local path does not exist: ${resolve("missing-rel-dir/app-bundle")}.`,
+    );
+    await expect(
+      resolveOpenOrExecTarget("definitely-nonexistent-short-target"),
+    ).rejects.toThrow(
+      `Local path does not exist: ${resolve("definitely-nonexistent-short-target")}.`,
+    );
+
     // resolveSwarmFromList: byTrimmedUrl and bySwarmId
     const swarms = [
       {

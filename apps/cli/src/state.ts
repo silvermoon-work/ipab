@@ -257,7 +257,8 @@ export class State {
       }
       if (!fastOpen) {
         enableWal(this.db);
-        this.db.exec(`
+        this.transaction(() => {
+          this.db.exec(`
       CREATE TABLE IF NOT EXISTS identity (id TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS config (key TEXT PRIMARY KEY, value TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS swarms (cid TEXT PRIMARY KEY, alias TEXT UNIQUE);
@@ -283,7 +284,6 @@ export class State {
       CREATE TABLE IF NOT EXISTS open_drafts (target_key TEXT PRIMARY KEY, draft_path TEXT NOT NULL, target_uri TEXT, app_cid TEXT NOT NULL, base_cid TEXT NOT NULL, draft_cid TEXT NOT NULL, revision INTEGER NOT NULL, updated_at TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS session_notes (session_id TEXT PRIMARY KEY, note TEXT, updated_at TEXT NOT NULL, version INTEGER NOT NULL CHECK (version >= 1));
       CREATE TABLE IF NOT EXISTS session_note_events (session_id TEXT NOT NULL, seq INTEGER NOT NULL CHECK (seq >= 1), created_at TEXT NOT NULL, previous_note TEXT, next_note TEXT, PRIMARY KEY (session_id, seq));`);
-        this.transaction(() => {
           if (!this.db.prepare("SELECT id FROM identity").get())
             this.db
               .prepare("INSERT INTO identity VALUES (?)")

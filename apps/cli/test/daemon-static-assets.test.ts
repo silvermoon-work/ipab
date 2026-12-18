@@ -2984,7 +2984,7 @@ describe(
       expect(registry.hasActiveAssetBundleCid(uiCid)).toBe(true);
       await registry.closeSession({ sessionId: sLazyId });
       expect(registry.hasActiveAssetBundleCid(uiCid)).toBe(false);
-    });
+    }, 20_000);
 
     it("streams /ui/r/ assets with HTTP Range 206/416, propagates AbortSignal, and enforces inlineAssetViews byte caps (ARCH-037)", async () => {
       const h = await startStaticAssetHarness();

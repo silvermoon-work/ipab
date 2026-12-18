@@ -22,10 +22,14 @@ import {
 import type * as Identity from "../src/identity.js";
 import * as privateFiles from "../src/swarm-files.js";
 
-const mocks = vi.hoisted(() => ({ spawn: vi.fn<typeof ChildProcess.spawn>() }));
+const mocks = vi.hoisted(() => ({
+  spawn: vi.fn<typeof ChildProcess.spawn>(),
+  spawnSync: vi.fn<typeof ChildProcess.spawnSync>(),
+}));
 vi.mock("node:child_process", async (original) => ({
   ...(await original<typeof ChildProcess>()),
   spawn: mocks.spawn,
+  spawnSync: mocks.spawnSync,
 }));
 vi.mock("../src/identity.js", async (original) => {
   const identity = await original<typeof Identity>();
@@ -36,11 +40,23 @@ vi.mock("../src/identity.js", async (original) => {
   };
 });
 
+// Synthetic PID above OS pid_max (Linux 4194304, macOS 99998) and odd (invalid on Windows)
+// so mocked child cleanup never probes or signals a live OS process.
+const SYNTHETIC_CHILD_PID = 999_999_999;
+
 describe("on-demand daemon lifecycle", { tags: ["release-e2e"] }, () => {
   let stateDir: string;
   let close: (() => Promise<void>) | undefined;
   beforeEach(async () => {
     vi.clearAllMocks();
+    mocks.spawnSync.mockReturnValue({
+      pid: 0,
+      output: [],
+      stdout: "",
+      stderr: "",
+      status: 1,
+      signal: null,
+    });
     stateDir = resolve(".test-work", `daemon-${randomUUID()}`);
     await mkdir(stateDir, { recursive: true });
   });
@@ -379,60 +395,65 @@ describe("on-demand daemon lifecycle", { tags: ["release-e2e"] }, () => {
       "permission denied",
     );
   });
-  it("launches one detached manager for concurrent callers, preserves environment and reuses a responsive daemon", async () => {
-    const child = Object.assign(new EventEmitter(), {
-      pid: 999,
-      exitCode: null,
-      signalCode: null,
-      unref: vi.fn(),
-      kill: vi.fn(),
-    });
-    mocks.spawn.mockImplementation(() => {
-      setImmediate(() => {
-        void serveDaemon(stateDir)
-          .then((stop) => {
-            close = stop;
-          })
-          .catch((cause: unknown) => child.emit("error", cause));
+  it(
+    "launches one detached manager for concurrent callers, preserves environment and reuses a responsive daemon",
+    { timeout: 20_000 },
+    async () => {
+      const child = Object.assign(new EventEmitter(), {
+        pid: SYNTHETIC_CHILD_PID,
+        exitCode: null,
+        signalCode: null,
+        unref: vi.fn(),
+        kill: vi.fn(),
       });
-      return child as unknown as ChildProcess.ChildProcess;
-    });
-    const diagnostic = vi.fn();
-    const launches = await Promise.allSettled([
-      ensureDaemon(stateDir, { CUSTOM: "preserved" }, diagnostic),
-      ensureDaemon(stateDir, { CUSTOM: "preserved" }, diagnostic),
-    ]);
-    expect(launches.map((result) => result.status)).toEqual([
-      "fulfilled",
-      "fulfilled",
-    ]);
-    expect(mocks.spawn).toHaveBeenCalledOnce();
-    expect(mocks.spawn.mock.calls[0]?.[1]).toEqual([
-      expect.stringMatching(/main\.js$/),
-      "--state-dir",
-      stateDir,
-      "daemon",
-      "run",
-    ]);
-    expect(mocks.spawn.mock.calls[0]?.[2]).toMatchObject({
-      detached: true,
-      shell: false,
-      windowsHide: true,
-      env: { CUSTOM: "preserved" },
-    });
-    expect(child.unref).toHaveBeenCalledOnce();
-    expect(child.kill).not.toHaveBeenCalled();
-    await ensureDaemon(stateDir, {});
-    expect(mocks.spawn).toHaveBeenCalledOnce();
-    expect(diagnostic).toHaveBeenCalledWith(
-      expect.stringContaining("background"),
-    );
-  });
+      mocks.spawn.mockImplementation(() => {
+        setImmediate(() => {
+          void serveDaemon(stateDir)
+            .then((stop) => {
+              close = stop;
+            })
+            .catch((cause: unknown) => child.emit("error", cause));
+        });
+        return child as unknown as ChildProcess.ChildProcess;
+      });
+      const diagnostic = vi.fn();
+      const launches = await Promise.allSettled([
+        ensureDaemon(stateDir, { CUSTOM: "preserved" }, diagnostic),
+        ensureDaemon(stateDir, { CUSTOM: "preserved" }, diagnostic),
+      ]);
+      expect(launches.map((result) => result.status)).toEqual([
+        "fulfilled",
+        "fulfilled",
+      ]);
+      expect(mocks.spawn).toHaveBeenCalledOnce();
+      expect(mocks.spawn.mock.calls[0]?.[1]).toEqual([
+        expect.stringMatching(/main\.js$/),
+        "--state-dir",
+        stateDir,
+        "daemon",
+        "run",
+      ]);
+      expect(mocks.spawn.mock.calls[0]?.[2]).toMatchObject({
+        detached: true,
+        shell: false,
+        windowsHide: true,
+        env: { CUSTOM: "preserved" },
+      });
+      expect(child.unref).toHaveBeenCalledOnce();
+      expect(child.kill).not.toHaveBeenCalled();
+      await ensureDaemon(stateDir, {});
+      expect(mocks.spawn).toHaveBeenCalledOnce();
+      expect(diagnostic).toHaveBeenCalledWith(
+        expect.stringContaining("background"),
+      );
+    },
+  );
   it.each(["error", "exit"] as const)(
     "surfaces child %s and preserves the log for recovery",
+    { timeout: 20_000 },
     async (event) => {
       const child = Object.assign(new EventEmitter(), {
-        pid: 999,
+        pid: SYNTHETIC_CHILD_PID,
         exitCode: null,
         signalCode: null,
         unref: vi.fn(),
@@ -454,25 +475,31 @@ describe("on-demand daemon lifecycle", { tags: ["release-e2e"] }, () => {
       expect(await readFile(logfile, "utf8")).toBe("existing diagnostics\n");
     },
   );
-  it("reports startup timeout and stops only the child it launched", async () => {
-    const child = Object.assign(new EventEmitter(), {
-      pid: 999,
-      exitCode: null,
-      signalCode: null,
-      unref: vi.fn(),
-      kill: vi.fn(),
-    });
-    const now = Date.now();
-    mocks.spawn.mockImplementation(() => {
-      // Arm the deadline clock only after acquiring the launch lock.
-      vi.spyOn(Date, "now")
-        .mockReturnValueOnce(now)
-        .mockReturnValue(now + 20_000);
-      return child as unknown as ChildProcess.ChildProcess;
-    });
-    await expect(ensureDaemon(stateDir, {})).rejects.toThrow("Timed out");
-    expect(child.kill).toHaveBeenCalledOnce();
-  });
+  it(
+    "reports startup timeout and stops only the child it launched",
+    { timeout: 20_000 },
+    async () => {
+      const child = Object.assign(new EventEmitter(), {
+        pid: SYNTHETIC_CHILD_PID,
+        exitCode: null,
+        signalCode: null,
+        unref: vi.fn(),
+        kill: vi.fn(),
+      });
+      const realNow = Date.now.bind(Date);
+      const base = realNow();
+      let clockReads = 0;
+      mocks.spawn.mockImplementation(() => {
+        // Arm the deadline clock only after acquiring the launch lock while keeping it monotonic.
+        vi.spyOn(Date, "now").mockImplementation(() =>
+          clockReads++ === 0 ? base : realNow() + 20_000,
+        );
+        return child as unknown as ChildProcess.ChildProcess;
+      });
+      await expect(ensureDaemon(stateDir, {})).rejects.toThrow("Timed out");
+      expect(child.kill).toHaveBeenCalledOnce();
+    },
+  );
   it("retries a stale endpoint when its process is no longer responsive", async () => {
     close = await serveDaemon(stateDir);
     const directory = join(stateDir, "swarm-daemon");

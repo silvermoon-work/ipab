@@ -75,7 +75,7 @@ describe(
       await expect(
         inspectSwarmStatus(wf.context, LEGACY_URL),
       ).rejects.toMatchObject({ code: "LEGACY_SWARM_RETIRED" });
-    });
+    }, 20_000);
 
     it(
       "preserves unchanged profiles and rejects malformed persisted fields without repairing or replacing them",

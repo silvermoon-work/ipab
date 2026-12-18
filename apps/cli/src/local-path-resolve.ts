@@ -165,6 +165,13 @@ export async function resolveOpenOrExecTarget(
     await lstat(candidate);
     return candidate;
   } catch {
-    return input;
+    if (input.includes(":")) {
+      return input;
+    }
+    throw new HostError(
+      `Local path does not exist: ${candidate}.`,
+      1,
+      "ENOENT",
+    );
   }
 }

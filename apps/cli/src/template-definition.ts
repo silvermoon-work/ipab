@@ -223,6 +223,9 @@ export function templateParameters(
     else if (declaration.required)
       throw new HostError(
         `Missing template parameter: ${key}. Use --param ${key}=VALUE.`,
+        2,
+        "INVALID_ARGUMENT",
+        "arguments",
       );
     else values[key] = null;
   }

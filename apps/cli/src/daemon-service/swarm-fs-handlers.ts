@@ -1178,7 +1178,7 @@ export class DaemonSwarmFsHandlers {
         return await this.ctx.hubManager.publish(hubAlias, {
           path: targetPath,
           source,
-          ...(expect !== undefined ? { expect } : {}),
+          ...(expect !== undefined ? { expect: exactCid(expect) } : {}),
           sourceStore,
           signal,
         });

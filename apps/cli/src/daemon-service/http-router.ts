@@ -1560,7 +1560,7 @@ export class DaemonHttpRouter {
           ) {
             throw new HostError(
               "Invalid CLI session registration.",
-              1,
+              3,
               "SESSION_ID_CONFLICT",
               "execution",
             );

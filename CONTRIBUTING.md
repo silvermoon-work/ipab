@@ -117,23 +117,68 @@ pnpm exec turbo run typecheck --filter=@ipab/hub
 
 ## CI、发布验证与单包 npm 发布
 
-1. **日常 CI（`.github/workflows/ci.yaml`）**：对 `main` 推送与目标为 `main`
-   的 PR 运行默认 Node（Linux + Windows）及 Node `22.20.0` / `24.11.1` 矩阵的
-   冻结安装与 `pnpm check-ci`，全部通过产生 `CI verification (v2)`。
-2. **发布分支与完整验证（`.github/workflows/release-validation.yaml`）**：
-   发版从最新 `origin/main` 拉出 `release/<target>` 分支锁定基线，门禁修复均在
-   发布分支完成并合并回 `main`。合并后对准确 `main` SHA 手动触发三 Node 环境
-   （默认、`22.20.0`、`24.11.1`）× 三分组（`static`、`cli`、`workspace`）完整
-   验证，覆盖全部 `test-coverage`、E2E 与 7 包安装 smoke，全部通过才产生
+**IPAB 所有 npm 发布仅从专用 `release/*` 分支（如 `release/0.1.1`、
+`release/0.2.0`）执行，绝不直接从 `main` 发布。**`release/*` 分支不合并回
+`main`，发布分支上的缺陷修复按需选择性 `cherry-pick` 回 `main`。
+
+1. **日常 CI（`.github/workflows/ci.yaml`）**：对 `main` 与 `release/*` 的推送
+   以及目标为 `main` / `release/*` 的 PR 运行默认 Node（Linux + Windows）及
+   Node `22.20.0` / `24.11.1` 矩阵的冻结安装与 `pnpm check-ci`，全部通过产生
+   `CI verification (v2)`（日常汇总不是完整发布证据）。
+2. **发布分支完整验证（`.github/workflows/release-validation.yaml`）**：发版从
+   基线拉出独立 `release/<x.y.z>` 分支锁定发布线，在该分支上完成版本准备与 gate
+   failure 修复。准备就绪后，仅允许从目标 `release/*` 分支手动触发完整验证（从
+   `main` 或其他非发布分支触发会被显式拒绝），核对
+   `inputs.sha === GITHUB_SHA === HEAD` 及 `origin/${GITHUB_REF_NAME}`
+   祖先关系，
+   在三 Node 环境（默认、`22.20.0`、`24.11.1`）× 三分组（`static`、`cli`、
+   `workspace`）执行全部 `test-coverage`、E2E 与 7 包安装 smoke，全部通过才产生
    `Release verification (v2)`。
-3. **单包 npm Trusted Publishing（`.github/workflows/publish-npm.yaml`）**：
-   每个交付包均声明 `deliverable.yaml`（`type: npm`）与
-   `prepublishOnly: publish-gate check --workflow ci.yaml --workflow release-validation.yaml`
-   （使用固定 `@silvermoon-work/devtool.publish-gate@0.2.0`）。
-   - 必须具备同一准确 `main` SHA 的最新 `ci.yaml` 与 `release-validation.yaml`
-     整体成功记录，且目标版本不存在、全部内部依赖已在 registry 可用；
-   - 经明确授权后，按依赖顺序逐包推送唯一映射 tag（`@ipab/<pkg>@<version>`），
-     通过 GitHub `npm` environment OIDC Trusted Publishing 直接发布（不使用
-     静态 npm token；稳定版 `x.y.z` 用 `latest`，`x.y.z-rc.n` 用 `rc`）；
-   - 手动 workflow dispatch 固定 `--dry-run`，绝不隐式发布、移动 tag 或批量
-     发包。
+3. **单包 npm Trusted Publishing（`.github/workflows/publish-npm.yaml`）**：经
+   明确授权后，按依赖顺序逐包推送唯一映射 tag（`@ipab/<pkg>@<version>`），通过
+   GitHub `npm` environment OIDC Trusted Publishing 直接发布（不使用静态 npm
+   token；稳定版 `x.y.z` 用 `latest`，`x.y.z-rc.n` 从 `rc.0` 连续增长用 `rc`）。
+   手动 `workflow_dispatch` 仅允许从 `release/*` 分支触发（显式拒绝 `main` 及
+   其他非发布分支）且固定 `--dry-run`，绝不隐式发布、移动 tag 或批量发包。
+
+### 发布分支门禁（`scripts/lib/publish-gate.mjs`）
+
+全部 7 个 npm 交付包（`packages/{app-protocol,ipfs-store,bundle,bundle-builder,hub-protocol}`
+与 `apps/{hub,cli}`）均声明 `deliverable.yaml`（`type: npm`），并在各自
+`package.json` 准确配置：
+
+```json
+{
+  "scripts": {
+    "prepublishOnly": "node ../../scripts/lib/publish-gate.mjs check --workflow ci.yaml --workflow release-validation.yaml"
+  }
+}
+```
+
+`publish-npm.yaml` 在 checkout 后显式拉取
+`+refs/heads/release/*:refs/remotes/origin/release/*`，通过
+`node scripts/lib/publish-gate.mjs target --json` 选择唯一包，构建并 lint 后由
+native pnpm 目录发布执行真实 `prepublishOnly` 生命周期（不能发布 tarball 绕过
+钩子）。门禁强制校验：
+
+- **发布分支专用**：`workflow_dispatch` 仅接受 `refs/heads/release/*` 且要求
+  `inputs.sha === GITHUB_SHA === HEAD`、强制 `--dry-run`；tag 推送要求
+  `HEAD === GITHUB_SHA`、tag 指向精确提交且该提交是至少一个
+  `refs/remotes/origin/release/*` 分支的祖先（显式拒绝 `main` 及非发布分支）。
+- **精确 SHA 双 workflow 证据（AND）**：按文件路径与 API workflow ID 确认身份，
+  要求同仓库、同完整 SHA 的最新 `ci.yaml`（必须为 `release/*` 分支 `push` 事件）
+  与 `release-validation.yaml`（必须在 `release/*` 分支执行）均为
+  `completed/success`，并在 registry 检查前后执行 TOCTOU 复核，拒绝验证期间新增
+  run/rerun/重建及 API/分页失败；旧成功后的新 run/rerun 失败直接阻断，不搜索历史
+  成功替代。
+- **OIDC 与 fail-closed 资格校验**：要求 `id-token: write` OIDC 环境变量并拒绝
+  任何 `NPM_TOKEN` / `NODE_AUTH_TOKEN`；核对干净工作区、非 private 公开包身份、
+  唯一 `deliverable.yaml`（`type: npm`）、`latest`/`rc` 通道、官方 npm registry
+  与无 scope 重定向、npm 目标版本缺失（严格区分 404 与 HTTP 错误，fail-closed）
+  以及全部 runtime / optional / peer 依赖（含解析后的 `workspace:*` 与
+  `catalog:`）
+  已在 npm 上可用。
+
+单元测试位于 `scripts/test/publish-gate.test.mjs`，可通过
+`node --test scripts/test/publish-gate.test.mjs` 验证全部正反向门禁路径。IPAB
+发布仍须另行明确授权，不因门禁检查成功自动发布。

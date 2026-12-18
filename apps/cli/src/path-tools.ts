@@ -1,5 +1,5 @@
 import { lstat } from "node:fs/promises";
-import { basename, dirname, join } from "node:path";
+import { win32 } from "node:path";
 import { HostError } from "./host-error.js";
 
 const IGNORABLE_LOOKUP_CODES = new Set([
@@ -63,7 +63,7 @@ export function parsePathDirectories(
 }
 
 export function runnerNameForEntry(entry: string): "npm" | "pnpm" | undefined {
-  const file = basename(entry).toLowerCase();
+  const file = win32.basename(entry).toLowerCase();
   if (file === "npm-cli.js" || file === "npm" || file === "npm.exe") {
     return "npm";
   }
@@ -100,20 +100,20 @@ export async function resolveNpxCommand(
       ? stripSurroundingQuotes(env.npm_execpath)
       : "";
   if (npmExecPath) {
-    const base = basename(npmExecPath).toLowerCase();
+    const base = win32.basename(npmExecPath).toLowerCase();
     if (base === "npx-cli.js") {
       candidates.push(npmExecPath);
     } else if (base === "npm-cli.js") {
-      candidates.push(join(dirname(npmExecPath), "npx-cli.js"));
+      candidates.push(win32.join(win32.dirname(npmExecPath), "npx-cli.js"));
     }
   }
 
   for (const directory of [
-    dirname(execPath),
+    win32.dirname(execPath),
     ...parsePathDirectories(env, platform),
   ]) {
     candidates.push(
-      join(directory, "node_modules", "npm", "bin", "npx-cli.js"),
+      win32.join(directory, "node_modules", "npm", "bin", "npx-cli.js"),
     );
   }
 

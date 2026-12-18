@@ -505,55 +505,256 @@ describe(
         }
       },
     );
+  },
+);
 
-    it("TC-07, TC-08, TC-09: CLI open/exec immediate return, --new, --wait, SIGINT detach & batch exec", async () => {
-      const work = await makeTempDir("cli-daemon-hosted");
-      const stateDir = join(work, "state");
-      const env: NodeJS.ProcessEnv = {
-        ...process.env,
-        IPAB_NO_OPEN_BROWSER: "1",
-      };
+const BATCH_EXEC_APP_SOURCE = `(async () => {
+  if (process.argv.includes("--fail")) {
+    console.error("batch failed intentionally");
+    process.exit(5);
+  }
+  await ipab.output.writeFile("out.txt", new ReadableStream({
+    start(c) { c.enqueue(Buffer.from("batch-ok")); c.close(); }
+  }));
+})();`;
 
-      // Start a persistent local daemon for this isolated stateDir
-      const state = new State(stateDir);
-      const store = new IpfsStore({
-        backend: "local",
-        dataDir: join(work, "blocks"),
-      });
-      const service = await DaemonService.create({
-        stateDir,
-        state,
-        store,
-        env,
-      });
-      let daemonPort = 0;
-      const baseApiHandler = createDaemonApiHandler(service);
-      let onWaitRequest: (() => void) | undefined;
-      const awaitNextWaitRequest = () =>
-        new Promise<void>((resolve) => {
-          onWaitRequest = resolve;
-        });
-      const stopDaemon = await serveDaemon(stateDir, {
-        env,
-        apiHandler: (req, res) => {
-          if (req.url?.includes("/wait") && onWaitRequest) {
-            const notify = onWaitRequest;
-            onWaitRequest = undefined;
-            notify();
-          }
-          return baseApiHandler(req, res);
-        },
-        browserHostHandler: createDaemonBrowserHostHandler(
-          service.sessionRegistry,
-          { getPort: () => daemonPort },
-        ),
-        onListen: (info) => {
-          daemonPort = info.port;
-          service.setDaemonPort(info.port);
-        },
-        hasActiveWork: () => service.hasActiveWork(),
-      });
-      const client = new DaemonClient({ stateDir });
+async function setupCliDaemonFixture(prefix: string) {
+  const work = await makeTempDir(prefix);
+  const stateDir = join(work, "state");
+  const env: NodeJS.ProcessEnv = {
+    ...process.env,
+    IPAB_NO_OPEN_BROWSER: "1",
+  };
+
+  const state = new State(stateDir);
+  const store = new IpfsStore({
+    backend: "local",
+    dataDir: join(work, "blocks"),
+  });
+  const service = await DaemonService.create({
+    stateDir,
+    state,
+    store,
+    env,
+  });
+  let daemonPort = 0;
+  const baseApiHandler = createDaemonApiHandler(service);
+  let onWaitRequest: (() => void) | undefined;
+  const awaitNextWaitRequest = () =>
+    new Promise<void>((resolveWait) => {
+      onWaitRequest = resolveWait;
+    });
+  const stopDaemon = await serveDaemon(stateDir, {
+    env,
+    apiHandler: (req, res) => {
+      if (req.url?.includes("/wait") && onWaitRequest) {
+        const notify = onWaitRequest;
+        onWaitRequest = undefined;
+        notify();
+      }
+      return baseApiHandler(req, res);
+    },
+    browserHostHandler: createDaemonBrowserHostHandler(
+      service.sessionRegistry,
+      { getPort: () => daemonPort },
+    ),
+    onListen: (info) => {
+      daemonPort = info.port;
+      service.setDaemonPort(info.port);
+    },
+    hasActiveWork: () => service.hasActiveWork(),
+  });
+  const client = new DaemonClient({ stateDir });
+
+  return {
+    stateDir,
+    env,
+    state,
+    store,
+    service,
+    client,
+    awaitNextWaitRequest,
+    close: async () => {
+      await stopDaemon();
+      await service.close();
+      await store.close();
+      state.close();
+    },
+  };
+}
+
+describe(
+  "CLI Daemon-hosted open/exec (release-e2e)",
+  { tags: ["release-e2e"] },
+  () => {
+    it(
+      "TC-07 CLI open immediate return, reuse, --new & app-name resolution",
+      { timeout: 45_000 },
+      async () => {
+        const fixture = await setupCliDaemonFixture("cli-daemon-tc07");
+        const { stateDir, env, store, client } = fixture;
+
+        try {
+          const note = await content(store, { title: "CLI Test" });
+          const schemaCid = note.schema;
+          const schemaEncoded = await encodeSchema(note.definition);
+          const supported = schemaCar([schemaEncoded.cid], [schemaEncoded]);
+          const openAppCid = await app(store, MCP_OPEN_APP_SOURCE, supported);
+
+          // Register app & bind note in local swarm via CLI
+          const regRes = await cli(
+            stateDir,
+            ["binding", "set", schemaCid, openAppCid, "--swarm", "local"],
+            { env },
+          );
+          expect(regRes.code, regRes.err).toBe(0);
+          const setRes = await cli(
+            stateDir,
+            ["fs", "set", "demo/note", note.root, "--swarm", "local"],
+            { env },
+          );
+          expect(setRes.code, setRes.err).toBe(0);
+
+          const openA = await cli(
+            stateDir,
+            ["open", "ipab://local/demo/note", "--no-browser", "--json"],
+            { env },
+          );
+          expect(openA.code, openA.err).toBe(0);
+          const jsonA = JSON.parse(openA.out) as {
+            sessionId: string;
+            mode: string;
+            reused: boolean;
+            status: string;
+            bundleCid: string;
+            appCid: string;
+            webUrl: string | null;
+          };
+          expect(jsonA.mode).toBe("open");
+          expect(jsonA.reused).toBe(false);
+          expect(jsonA.status).toBe("active");
+          expect(jsonA.bundleCid).toBe(note.root);
+          expect(jsonA.appCid).toBe(openAppCid);
+          expect(jsonA.webUrl).toBeTruthy();
+
+          const openB = await cli(
+            stateDir,
+            ["open", "ipab://local/demo/note", "--no-browser", "--json"],
+            { env },
+          );
+          expect(openB.code, openB.err).toBe(0);
+          const jsonB = JSON.parse(openB.out) as {
+            sessionId: string;
+            reused: boolean;
+          };
+          expect(jsonB.sessionId).toBe(jsonA.sessionId);
+          expect(jsonB.reused).toBe(true);
+
+          const openHuman = await cli(
+            stateDir,
+            ["open", "ipab://local/demo/note", "--no-browser"],
+            { env },
+          );
+          expect(openHuman.code, openHuman.err).toBe(0);
+          expect(openHuman.out).toContain(jsonA.sessionId);
+          expect(openHuman.out).toContain("reused");
+
+          const openC = await cli(
+            stateDir,
+            [
+              "open",
+              "ipab://local/demo/note",
+              "--no-browser",
+              "--new",
+              "--json",
+            ],
+            { env },
+          );
+          expect(openC.code, openC.err).toBe(0);
+          const jsonC = JSON.parse(openC.out) as {
+            sessionId: string;
+            reused: boolean;
+          };
+          expect(jsonC.sessionId).not.toBe(jsonA.sessionId);
+          expect(jsonC.reused).toBe(false);
+
+          await client.sessions.close(jsonC.sessionId);
+          await client.sessions.close(jsonA.sessionId);
+
+          // open --app resolves registered App short names (ipab/apps/<name>),
+          // maps missing local short names to NOT_FOUND, and reports caller CWD for missing relative paths
+          const regOpenApp = await cli(
+            stateDir,
+            ["app", "set", "my-open-app", openAppCid, "--swarm", "local"],
+            { env },
+          );
+          expect(regOpenApp.code, regOpenApp.err).toBe(0);
+
+          const openByShortName = await cli(
+            stateDir,
+            [
+              "open",
+              note.root,
+              "--app",
+              "my-open-app",
+              "--swarm",
+              "local",
+              "--no-browser",
+              "--json",
+            ],
+            { env },
+          );
+          expect(openByShortName.code, openByShortName.err).toBe(0);
+          expect(
+            (JSON.parse(openByShortName.out) as { appCid: string }).appCid,
+          ).toBe(openAppCid);
+
+          const missingShortApp = await cli(
+            stateDir,
+            [
+              "open",
+              note.root,
+              "--app",
+              "missing-short-app",
+              "--swarm",
+              "local",
+              "--no-browser",
+              "--json",
+            ],
+            { env },
+          );
+          expect(missingShortApp.code).toBe(1);
+          expect(missingShortApp.err).toContain(
+            'App "missing-short-app" was not found',
+          );
+
+          const missingRelApp = await cli(
+            stateDir,
+            [
+              "open",
+              note.root,
+              "--app",
+              "missing-rel-dir/no-such-app",
+              "--swarm",
+              "local",
+              "--no-browser",
+            ],
+            { env },
+          );
+          expect(missingRelApp.code).toBe(1);
+          expect(missingRelApp.err).toContain(
+            resolve("missing-rel-dir/no-such-app"),
+          );
+        } finally {
+          await fixture.close();
+        }
+      },
+    );
+
+    it("TC-08 CLI --wait & SIGINT detach", { timeout: 45_000 }, async () => {
+      const fixture = await setupCliDaemonFixture("cli-daemon-tc08");
+      const { stateDir, env, store, service, client, awaitNextWaitRequest } =
+        fixture;
 
       try {
         const note = await content(store, { title: "CLI Test" });
@@ -561,96 +762,26 @@ describe(
         const schemaEncoded = await encodeSchema(note.definition);
         const supported = schemaCar([schemaEncoded.cid], [schemaEncoded]);
         const openAppCid = await app(store, MCP_OPEN_APP_SOURCE, supported);
-        const mcpExecCid = await app(store, MCP_EXEC_APP_SOURCE);
-        const batchExecCid = await app(
-          store,
-          `(async () => {
-              if (process.argv.includes("--fail")) {
-                console.error("batch failed intentionally");
-                process.exit(5);
-              }
-              await ipab.output.writeFile("out.txt", new ReadableStream({
-                start(c) { c.enqueue(Buffer.from("batch-ok")); c.close(); }
-              }));
-            })();`,
-        );
 
-        // Register app & bind note in local swarm via CLI
-        const regRes = await cli(
-          stateDir,
-          ["binding", "set", schemaCid, openAppCid, "--swarm", "local"],
-          { env },
-        );
-        expect(regRes.code, regRes.err).toBe(0);
-        const setRes = await cli(
-          stateDir,
-          ["fs", "set", "demo/note", note.root, "--swarm", "local"],
-          { env },
-        );
-        expect(setRes.code, setRes.err).toBe(0);
+        const mcp = service.createMcpBackend();
+        await mcp.bindingSet({
+          schemaCid,
+          appRef: openAppCid,
+          swarm: LOCAL_SWARM_URL,
+        });
+        await mcp.fsSet({
+          target: "ipab://local/demo/note",
+          cid: note.root,
+        });
 
-        // ---- TC-07: CLI open immediate return, reuse & --new ----
         const openA = await cli(
           stateDir,
           ["open", "ipab://local/demo/note", "--no-browser", "--json"],
           { env },
         );
         expect(openA.code, openA.err).toBe(0);
-        const jsonA = JSON.parse(openA.out) as {
-          sessionId: string;
-          mode: string;
-          reused: boolean;
-          status: string;
-          bundleCid: string;
-          appCid: string;
-          webUrl: string | null;
-        };
-        expect(jsonA.mode).toBe("open");
-        expect(jsonA.reused).toBe(false);
-        expect(jsonA.status).toBe("active");
-        expect(jsonA.bundleCid).toBe(note.root);
-        expect(jsonA.appCid).toBe(openAppCid);
-        expect(jsonA.webUrl).toBeTruthy();
+        const jsonA = JSON.parse(openA.out) as { sessionId: string };
 
-        const openB = await cli(
-          stateDir,
-          ["open", "ipab://local/demo/note", "--no-browser", "--json"],
-          { env },
-        );
-        expect(openB.code, openB.err).toBe(0);
-        const jsonB = JSON.parse(openB.out) as {
-          sessionId: string;
-          reused: boolean;
-        };
-        expect(jsonB.sessionId).toBe(jsonA.sessionId);
-        expect(jsonB.reused).toBe(true);
-
-        const openHuman = await cli(
-          stateDir,
-          ["open", "ipab://local/demo/note", "--no-browser"],
-          { env },
-        );
-        expect(openHuman.code, openHuman.err).toBe(0);
-        expect(openHuman.out).toContain(jsonA.sessionId);
-        expect(openHuman.out).toContain("reused");
-
-        const openC = await cli(
-          stateDir,
-          ["open", "ipab://local/demo/note", "--no-browser", "--new", "--json"],
-          { env },
-        );
-        expect(openC.code, openC.err).toBe(0);
-        const jsonC = JSON.parse(openC.out) as {
-          sessionId: string;
-          reused: boolean;
-        };
-        expect(jsonC.sessionId).not.toBe(jsonA.sessionId);
-        expect(jsonC.reused).toBe(false);
-
-        // Close second session s2 so only s1 remains for TC-08
-        await client.sessions.close(jsonC.sessionId);
-
-        // ---- TC-08: CLI open --wait + SIGINT detach + finish ----
         const cliMain = fileURLToPath(
           new URL("../dist/main.js", import.meta.url),
         );
@@ -672,9 +803,9 @@ describe(
         await wait1Attached;
         expect(waitChild1.exitCode).toBeNull();
         waitChild1.kill("SIGINT");
-        await new Promise<void>((resolve) => {
+        await new Promise<void>((resolveClose) => {
           waitChild1.once("close", () => {
-            resolve();
+            resolveClose();
           });
         });
 
@@ -715,172 +846,121 @@ describe(
         expect(waitedJson.sessionId).toBe(jsonA.sessionId);
         expect(waitedJson.status).toBe("finished");
         expect(waitedJson.outputCid).toBe(note.root);
-
-        // ---- TC-09: CLI exec immediate return, no reuse, & batch exec --wait ----
-        const exec1 = await cli(
-          stateDir,
-          ["exec", "--no-browser", "--json", mcpExecCid],
-          { env },
-        );
-        expect(exec1.code, exec1.err).toBe(0);
-        const execJson1 = JSON.parse(exec1.out) as {
-          sessionId: string;
-          runId: string;
-          status: string;
-          webUrl: string | null;
-        };
-        expect(execJson1.status).toBe("active");
-        expect(execJson1.runId).toBeTruthy();
-
-        const exec2 = await cli(
-          stateDir,
-          ["exec", "--no-browser", "--json", mcpExecCid],
-          { env },
-        );
-        expect(exec2.code, exec2.err).toBe(0);
-        const execJson2 = JSON.parse(exec2.out) as { sessionId: string };
-        expect(execJson2.sessionId).not.toBe(execJson1.sessionId);
-
-        await client.sessions.close(execJson1.sessionId);
-        await client.sessions.close(execJson2.sessionId);
-
-        // Non-MCP batch app without --wait
-        const batchImmediate = await cli(
-          stateDir,
-          ["exec", "--no-browser", "--json", batchExecCid],
-          { env },
-        );
-        expect(batchImmediate.code, batchImmediate.err).toBe(0);
-        const batchImmediateJson = JSON.parse(batchImmediate.out) as {
-          sessionId: string;
-          tools: unknown[];
-          views: unknown[];
-        };
-        expect(batchImmediateJson.tools).toEqual([]);
-        expect(batchImmediateJson.views).toEqual([]);
-
-        // Non-MCP batch app with --wait (success)
-        const batchWaitOk = await cli(
-          stateDir,
-          ["exec", "--no-browser", "--wait", "--json", batchExecCid],
-          { env },
-        );
-        expect(batchWaitOk.code, batchWaitOk.err).toBe(0);
-        const batchWaitOkJson = JSON.parse(batchWaitOk.out) as {
-          status: string;
-          exitCode: number;
-          outputCid: string | null;
-        };
-        expect(batchWaitOkJson.status).toBe("finished");
-        expect(batchWaitOkJson.exitCode).toBe(0);
-        expect(batchWaitOkJson.outputCid).toBeTruthy();
-
-        // Non-MCP batch app with --wait (non-zero exit)
-        const batchWaitFail = await cli(
-          stateDir,
-          ["exec", "--no-browser", "--wait", batchExecCid, "--fail"],
-          { env },
-        );
-        expect(batchWaitFail.code).toBe(5);
-        expect(batchWaitFail.err).toContain("Error:");
-
-        // open --app and exec resolve registered App short names (ipab/apps/<name>),
-        // map missing local short names to NOT_FOUND, and report caller CWD for missing relative paths
-        const regOpenApp = await cli(
-          stateDir,
-          ["app", "set", "my-open-app", openAppCid, "--swarm", "local"],
-          { env },
-        );
-        expect(regOpenApp.code, regOpenApp.err).toBe(0);
-        const regBatchApp = await cli(
-          stateDir,
-          ["app", "set", "my-batch-app", batchExecCid, "--swarm", "local"],
-          { env },
-        );
-        expect(regBatchApp.code, regBatchApp.err).toBe(0);
-
-        const openByShortName = await cli(
-          stateDir,
-          [
-            "open",
-            note.root,
-            "--app",
-            "my-open-app",
-            "--swarm",
-            "local",
-            "--no-browser",
-            "--json",
-          ],
-          { env },
-        );
-        expect(openByShortName.code, openByShortName.err).toBe(0);
-        expect(
-          (JSON.parse(openByShortName.out) as { appCid: string }).appCid,
-        ).toBe(openAppCid);
-
-        const execByShortName = await cli(
-          stateDir,
-          [
-            "exec",
-            "--no-browser",
-            "--wait",
-            "--json",
-            "--swarm",
-            "local",
-            "my-batch-app",
-          ],
-          { env },
-        );
-        expect(execByShortName.code, execByShortName.err).toBe(0);
-        expect(
-          JSON.parse(execByShortName.out) as {
-            appCid: string;
-            status: string;
-          },
-        ).toMatchObject({ appCid: batchExecCid, status: "finished" });
-
-        const missingShortApp = await cli(
-          stateDir,
-          [
-            "open",
-            note.root,
-            "--app",
-            "missing-short-app",
-            "--swarm",
-            "local",
-            "--no-browser",
-            "--json",
-          ],
-          { env },
-        );
-        expect(missingShortApp.code).toBe(1);
-        expect(missingShortApp.err).toContain(
-          'App "missing-short-app" was not found',
-        );
-
-        const missingRelApp = await cli(
-          stateDir,
-          [
-            "open",
-            note.root,
-            "--app",
-            "missing-rel-dir/no-such-app",
-            "--swarm",
-            "local",
-            "--no-browser",
-          ],
-          { env },
-        );
-        expect(missingRelApp.code).toBe(1);
-        expect(missingRelApp.err).toContain(
-          resolve("missing-rel-dir/no-such-app"),
-        );
       } finally {
-        await stopDaemon();
-        await service.close();
-        await store.close();
-        state.close();
+        await fixture.close();
       }
-    }, 45_000);
+    });
+
+    it(
+      "TC-09 CLI exec non-reuse & batch exec immediate/wait success/failure",
+      { timeout: 45_000 },
+      async () => {
+        const fixture = await setupCliDaemonFixture("cli-daemon-tc09");
+        const { stateDir, env, store, client } = fixture;
+
+        try {
+          const mcpExecCid = await app(store, MCP_EXEC_APP_SOURCE);
+          const batchExecCid = await app(store, BATCH_EXEC_APP_SOURCE);
+
+          const exec1 = await cli(
+            stateDir,
+            ["exec", "--no-browser", "--json", mcpExecCid],
+            { env },
+          );
+          expect(exec1.code, exec1.err).toBe(0);
+          const execJson1 = JSON.parse(exec1.out) as {
+            sessionId: string;
+            runId: string;
+            status: string;
+            webUrl: string | null;
+          };
+          expect(execJson1.status).toBe("active");
+          expect(execJson1.runId).toBeTruthy();
+
+          const exec2 = await cli(
+            stateDir,
+            ["exec", "--no-browser", "--json", mcpExecCid],
+            { env },
+          );
+          expect(exec2.code, exec2.err).toBe(0);
+          const execJson2 = JSON.parse(exec2.out) as { sessionId: string };
+          expect(execJson2.sessionId).not.toBe(execJson1.sessionId);
+
+          await client.sessions.close(execJson1.sessionId);
+          await client.sessions.close(execJson2.sessionId);
+
+          // Non-MCP batch app without --wait
+          const batchImmediate = await cli(
+            stateDir,
+            ["exec", "--no-browser", "--json", batchExecCid],
+            { env },
+          );
+          expect(batchImmediate.code, batchImmediate.err).toBe(0);
+          const batchImmediateJson = JSON.parse(batchImmediate.out) as {
+            sessionId: string;
+            tools: unknown[];
+            views: unknown[];
+          };
+          expect(batchImmediateJson.tools).toEqual([]);
+          expect(batchImmediateJson.views).toEqual([]);
+
+          // Non-MCP batch app with --wait (success)
+          const batchWaitOk = await cli(
+            stateDir,
+            ["exec", "--no-browser", "--wait", "--json", batchExecCid],
+            { env },
+          );
+          expect(batchWaitOk.code, batchWaitOk.err).toBe(0);
+          const batchWaitOkJson = JSON.parse(batchWaitOk.out) as {
+            status: string;
+            exitCode: number;
+            outputCid: string | null;
+          };
+          expect(batchWaitOkJson.status).toBe("finished");
+          expect(batchWaitOkJson.exitCode).toBe(0);
+          expect(batchWaitOkJson.outputCid).toBeTruthy();
+
+          // Non-MCP batch app with --wait (non-zero exit)
+          const batchWaitFail = await cli(
+            stateDir,
+            ["exec", "--no-browser", "--wait", batchExecCid, "--fail"],
+            { env },
+          );
+          expect(batchWaitFail.code).toBe(5);
+          expect(batchWaitFail.err).toContain("Error:");
+
+          // exec resolves registered App short names (ipab/apps/<name>)
+          const regBatchApp = await cli(
+            stateDir,
+            ["app", "set", "my-batch-app", batchExecCid, "--swarm", "local"],
+            { env },
+          );
+          expect(regBatchApp.code, regBatchApp.err).toBe(0);
+
+          const execByShortName = await cli(
+            stateDir,
+            [
+              "exec",
+              "--no-browser",
+              "--wait",
+              "--json",
+              "--swarm",
+              "local",
+              "my-batch-app",
+            ],
+            { env },
+          );
+          expect(execByShortName.code, execByShortName.err).toBe(0);
+          expect(
+            JSON.parse(execByShortName.out) as {
+              appCid: string;
+              status: string;
+            },
+          ).toMatchObject({ appCid: batchExecCid, status: "finished" });
+        } finally {
+          await fixture.close();
+        }
+      },
+    );
   },
 );

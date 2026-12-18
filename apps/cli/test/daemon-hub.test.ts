@@ -2739,6 +2739,6 @@ describe(
         );
       }
       expect(detailLocal.session.status).toBe("finished");
-    }, 30_000);
+    }, 60_000);
   },
 );

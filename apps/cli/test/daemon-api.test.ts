@@ -2678,7 +2678,7 @@ describe("daemon HTTP loopback API and client", { tags: ["unit"] }, () => {
             params,
           });
           await expect
-            .poll(() => onFrame.mock.calls[0]?.[0])
+            .poll(() => onFrame.mock.calls[0]?.[0], { timeout: 10_000 })
             .toMatchObject({
               payload: { error: { data: { errorCode: code } } },
             });

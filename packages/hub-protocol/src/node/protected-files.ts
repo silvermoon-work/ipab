@@ -31,8 +31,12 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
         $acl = [Security.AccessControl.FileSecurity]::new()
         $rule = [Security.AccessControl.FileSystemAccessRule]::new($sid, 'FullControl', 'Allow')
       }
+      $cur = if ($directory) { [IO.Directory]::GetAccessControl($path) } else { [IO.File]::GetAccessControl($path) }
       $acl.SetAccessRuleProtection($true, $false)
       $acl.AddAccessRule($rule)
+      if ($cur.GetOwner($sidType).Value -eq 'S-1-5-32-544') {
+        $acl.SetOwner($sid)
+      }
       if ($directory) {
         [System.IO.Directory]::SetAccessControl($path, $acl)
       } else {

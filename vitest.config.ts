@@ -11,6 +11,7 @@ function configuredMaxWorkers(): number {
 export default defineConfig({
   test: {
     maxWorkers: configuredMaxWorkers(),
+    testTimeout: process.platform === "win32" ? 30_000 : 5_000,
     setupFiles: [fileURLToPath(new URL("./vitest.setup.ts", import.meta.url))],
     tags: [
       {

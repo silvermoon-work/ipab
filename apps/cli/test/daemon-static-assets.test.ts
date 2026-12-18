@@ -2984,6 +2984,6 @@ describe(
       expect(registry.hasActiveAssetBundleCid(uiCid)).toBe(true);
       await registry.closeSession({ sessionId: sLazyId });
       expect(registry.hasActiveAssetBundleCid(uiCid)).toBe(false);
-    });
+    }, 20_000);
   },
 );

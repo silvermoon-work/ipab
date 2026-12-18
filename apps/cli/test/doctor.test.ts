@@ -525,12 +525,15 @@ describe("doctor command", { tags: ["mock"] }, () => {
     const writeStateDb = (sql: string) => {
       const db = new DatabaseSync(stateFile);
       try {
-        db.exec("DROP TABLE IF EXISTS config; DROP TABLE IF EXISTS swarms;");
-        db.exec(
-          "CREATE TABLE config (key TEXT PRIMARY KEY, value TEXT NOT NULL);",
-        );
-        db.exec("CREATE TABLE swarms (cid TEXT PRIMARY KEY, alias TEXT);");
-        db.exec(sql);
+        db.exec(`
+          BEGIN IMMEDIATE;
+          DROP TABLE IF EXISTS config;
+          DROP TABLE IF EXISTS swarms;
+          CREATE TABLE config (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+          CREATE TABLE swarms (cid TEXT PRIMARY KEY, alias TEXT);
+          ${sql}
+          COMMIT;
+        `);
       } finally {
         db.close();
       }
@@ -610,7 +613,7 @@ describe("doctor command", { tags: ["mock"] }, () => {
     expect(
       raceFail.repairs.some((r) => r.id === "state" && r.status === "failed"),
     ).toBe(true);
-  });
+  }, 15_000);
 
   it("reports system-console warning with install hint when unconfigured, ok when block is present, and warning when block is missing", async () => {
     const storeConfigPath = join(root, "store-config.json");

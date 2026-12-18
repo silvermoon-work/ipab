@@ -118,8 +118,11 @@ export class Retention {
     this.db = new this.Database(join(directory, "retention.sqlite"));
     this.mutexPath = join(directory, "mutex.sqlite");
     this.queueKey = queueKeyFor(this.mutexPath);
-    this
-      .execSql(`PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA busy_timeout=5000;
+    this.execSql(
+      "PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA busy_timeout=5000;",
+    );
+    this.transaction(() => {
+      this.execSql(`
       CREATE TABLE IF NOT EXISTS owners (id TEXT PRIMARY KEY, roots TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS stages (id TEXT NOT NULL, cid TEXT NOT NULL, PRIMARY KEY(id,cid));
       CREATE TABLE IF NOT EXISTS intents (
@@ -129,6 +132,7 @@ export class Retention {
       CREATE TABLE IF NOT EXISTS direct_intents (
         id TEXT NOT NULL, cid TEXT NOT NULL, count INTEGER NOT NULL CHECK(count>0), PRIMARY KEY(id,cid));
       CREATE TABLE IF NOT EXISTS direct_pins (cid TEXT PRIMARY KEY, phase TEXT NOT NULL);`);
+    });
   }
   private emitCoordination(event: RetentionCoordinationEvent): void {
     try {

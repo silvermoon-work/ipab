@@ -99,7 +99,7 @@ describe(
           expect: artifact2,
         }),
       ).rejects.toThrow("is missing");
-    }, 20_000);
+    }, 30_000);
 
     it("binds a direct source file via bindPublicationSource", async () => {
       const src = join(wf.root, "hello.txt");

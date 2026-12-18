@@ -23,7 +23,7 @@ import {
 import { SharedContent } from "./storage.js";
 import { ContentError } from "./errors.js";
 import { markVerifiedClient } from "./verified.js";
-import { composeSignals } from "./signals.js";
+import { composeSignals, withComposedSignal } from "./signals.js";
 import { join } from "node:path";
 
 const LOCAL_CLOSURE_CONCURRENCY = 24;
@@ -214,11 +214,21 @@ export class IpfsStore implements IpfsClient, IpfsAccess {
     reader.retentionStore = this;
     return reader;
   }
+  private throwIfAborted(): void {
+    this.lifetime.signal.throwIfAborted();
+    this.upstream?.throwIfAborted();
+  }
   private composeSignal(options: IpfsReadOptions) {
     return composeSignals(this.lifetime.signal, this.upstream, options.signal);
   }
-  private signal(options: IpfsReadOptions): AbortSignal {
-    return this.composeSignal(options).signal;
+  private withSignal<T>(
+    options: IpfsReadOptions,
+    fn: (signal: AbortSignal) => Promise<T>,
+  ): Promise<T> {
+    return withComposedSignal(
+      [this.lifetime.signal, this.upstream, options.signal],
+      fn,
+    );
   }
   private client(options: IpfsReadOptions): IpfsClient {
     if (!options.hints?.length || !options.allowGateway) return this.backend;
@@ -239,9 +249,9 @@ export class IpfsStore implements IpfsClient, IpfsAccess {
       },
     });
   }
-  private access(options: IpfsReadOptions, signal?: AbortSignal) {
+  private access(signal: AbortSignal) {
     return {
-      signal: signal ?? this.signal(options),
+      signal,
       ...(this.limits.bytes === Infinity && this.limits.blocks === Infinity
         ? { cacheBytes: 16 * 1024 * 1024 }
         : {}),
@@ -257,17 +267,19 @@ export class IpfsStore implements IpfsClient, IpfsAccess {
       cid: string,
       options: { signal?: AbortSignal } = {},
     ): Promise<Uint8Array> => {
-      const access = this.access(options);
-      access.signal.throwIfAborted();
-      const key = CID.parse(cid).toV1().toString();
-      const retained = this.retainedBlocks.get(key);
-      if (retained) return Uint8Array.from(retained);
-      // Low-level reads retain and verify through the same bounded content path as UnixFS reads.
-      for await (const bytes of contentStore(this.backend, access).get(
-        CID.parse(cid),
-      ))
-        return Uint8Array.from(bytes);
-      throw new Error("Missing local content block.");
+      return this.withSignal(options, async (signal) => {
+        const access = this.access(signal);
+        access.signal.throwIfAborted();
+        const key = CID.parse(cid).toV1().toString();
+        const retained = this.retainedBlocks.get(key);
+        if (retained) return Uint8Array.from(retained);
+        // Low-level reads retain and verify through the same bounded content path as UnixFS reads.
+        for await (const bytes of contentStore(this.backend, access).get(
+          CID.parse(cid),
+        ))
+          return Uint8Array.from(bytes);
+        throw new Error("Missing local content block.");
+      });
     },
   };
   async put(
@@ -275,30 +287,39 @@ export class IpfsStore implements IpfsClient, IpfsAccess {
     bytes: Uint8Array,
     options: IpfsReadOptions = {},
   ): Promise<void> {
-    await this.backend.put(cid, bytes, { signal: this.signal(options) });
+    await this.withSignal(options, async (signal) => {
+      await this.backend.put(cid, bytes, { signal });
+    });
   }
   private retentionPort(): RetentionPort {
     return {
       prepare: async (root, signal) => {
-        await prepareContent(this.backend, root, {
-          cacheBlocks: false,
-          signal: signal ?? this.signal({}),
-          maxBlockBytes: this.limits.blockBytes,
-          maxDagBlocks: this.limits.blocks,
-          depth: this.limits.depth,
-          retentionBudget: { bytes: 0, limit: this.limits.bytes },
-          retainedBlocks: new Map(),
-        });
+        await this.withSignal(signal ? { signal } : {}, (effectiveSignal) =>
+          prepareContent(this.backend, root, {
+            cacheBlocks: false,
+            signal: effectiveSignal,
+            maxBlockBytes: this.limits.blockBytes,
+            maxDagBlocks: this.limits.blocks,
+            depth: this.limits.depth,
+            retentionBudget: { bytes: 0, limit: this.limits.bytes },
+            retainedBlocks: new Map(),
+          }),
+        );
       },
       prepareDirect: async (root, signal) => {
-        await this.backend.readBlock(CID.parse(root).toString(), {
-          signal: signal ?? this.signal({}),
-        });
+        await this.withSignal(
+          signal ? { signal } : {},
+          async (effectiveSignal) => {
+            await this.backend.readBlock(CID.parse(root).toString(), {
+              signal: effectiveSignal,
+            });
+          },
+        );
       },
     };
   }
   private coordinator(): Retention {
-    this.signal({}).throwIfAborted();
+    this.throwIfAborted();
     if (!this.supportsRetention)
       throw new ContentError(
         "read_only",
@@ -322,11 +343,11 @@ export class IpfsStore implements IpfsClient, IpfsAccess {
     return this.retention;
   }
   registerOwner(owner: string, roots: readonly string[]): void {
-    this.signal({}).throwIfAborted();
+    this.throwIfAborted();
     this.coordinator().register(owner, roots);
   }
   registerDirectOwner(owner: string, roots: readonly string[]): void {
-    this.signal({}).throwIfAborted();
+    this.throwIfAborted();
     this.coordinator().registerDirect(owner, roots);
   }
   async registerOwnerAsync(
@@ -334,17 +355,17 @@ export class IpfsStore implements IpfsClient, IpfsAccess {
     roots: readonly string[],
     options: IpfsReadOptions = {},
   ): Promise<void> {
-    return this.coordinator().registerAsync(owner, roots, this.signal(options));
+    return this.withSignal(options, (signal) =>
+      this.coordinator().registerAsync(owner, roots, signal),
+    );
   }
   async registerDirectOwnerAsync(
     owner: string,
     roots: readonly string[],
     options: IpfsReadOptions = {},
   ): Promise<void> {
-    return this.coordinator().registerDirectAsync(
-      owner,
-      roots,
-      this.signal(options),
+    return this.withSignal(options, (signal) =>
+      this.coordinator().registerDirectAsync(owner, roots, signal),
     );
   }
   async retain(
@@ -352,11 +373,8 @@ export class IpfsStore implements IpfsClient, IpfsAccess {
     roots: readonly string[],
     options: IpfsReadOptions = {},
   ): Promise<void> {
-    return this.coordinator().retain(
-      owner,
-      roots,
-      this.signal(options),
-      this.retentionPort(),
+    return this.withSignal(options, (signal) =>
+      this.coordinator().retain(owner, roots, signal, this.retentionPort()),
     );
   }
   async retainDirect(
@@ -364,11 +382,13 @@ export class IpfsStore implements IpfsClient, IpfsAccess {
     roots: readonly string[],
     options: IpfsReadOptions = {},
   ): Promise<void> {
-    return this.coordinator().retainDirect(
-      owner,
-      roots,
-      this.signal(options),
-      this.retentionPort(),
+    return this.withSignal(options, (signal) =>
+      this.coordinator().retainDirect(
+        owner,
+        roots,
+        signal,
+        this.retentionPort(),
+      ),
     );
   }
   async confirmRetained(
@@ -376,25 +396,26 @@ export class IpfsStore implements IpfsClient, IpfsAccess {
     roots: readonly string[],
     options: IpfsReadOptions = {},
   ): Promise<void> {
-    return this.coordinator().confirm(owner, roots, this.signal(options));
+    return this.withSignal(options, (signal) =>
+      this.coordinator().confirm(owner, roots, signal),
+    );
   }
   async confirmDirectRetained(
     owner: string,
     roots: readonly string[],
     options: IpfsReadOptions = {},
   ): Promise<void> {
-    return this.coordinator().confirmDirect(owner, roots, this.signal(options));
+    return this.withSignal(options, (signal) =>
+      this.coordinator().confirmDirect(owner, roots, signal),
+    );
   }
   async recoverOwner(
     owner: string,
     roots: readonly string[] | (() => readonly string[]),
     options: IpfsReadOptions & { isIdle?: () => boolean } = {},
   ): Promise<void> {
-    return this.coordinator().recover(
-      owner,
-      roots,
-      this.signal(options),
-      options.isIdle,
+    return this.withSignal(options, (signal) =>
+      this.coordinator().recover(owner, roots, signal, options.isIdle),
     );
   }
   async reconcile(
@@ -402,11 +423,8 @@ export class IpfsStore implements IpfsClient, IpfsAccess {
     roots: readonly string[] | (() => readonly string[]),
     options: IpfsReadOptions = {},
   ): Promise<number> {
-    return this.coordinator().reconcile(
-      owner,
-      roots,
-      this.signal(options),
-      this.retentionPort(),
+    return this.withSignal(options, (signal) =>
+      this.coordinator().reconcile(owner, roots, signal, this.retentionPort()),
     );
   }
   async reconcileDirect(
@@ -414,43 +432,46 @@ export class IpfsStore implements IpfsClient, IpfsAccess {
     roots: readonly string[] | (() => readonly string[]),
     options: IpfsReadOptions = {},
   ): Promise<number> {
-    return this.coordinator().reconcileDirect(
-      owner,
-      roots,
-      this.signal(options),
-      this.retentionPort(),
+    return this.withSignal(options, (signal) =>
+      this.coordinator().reconcileDirect(
+        owner,
+        roots,
+        signal,
+        this.retentionPort(),
+      ),
     );
   }
   async pin(root: CID | string, options: IpfsReadOptions = {}): Promise<void> {
-    return this.coordinator().pin(
-      root.toString(),
-      this.signal(options),
-      this.retentionPort(),
+    return this.withSignal(options, (signal) =>
+      this.coordinator().pin(root.toString(), signal, this.retentionPort()),
     );
   }
   async pinDirect(
     root: CID | string,
     options: IpfsReadOptions = {},
   ): Promise<void> {
-    return this.coordinator().pinDirect(
-      root.toString(),
-      this.signal(options),
-      this.retentionPort(),
+    return this.withSignal(options, (signal) =>
+      this.coordinator().pinDirect(
+        root.toString(),
+        signal,
+        this.retentionPort(),
+      ),
     );
   }
   async unpin(
     root: CID | string,
     options: IpfsReadOptions = {},
   ): Promise<void> {
-    return this.coordinator().unpin(root.toString(), this.signal(options));
+    return this.withSignal(options, (signal) =>
+      this.coordinator().unpin(root.toString(), signal),
+    );
   }
   async unpinDirect(
     root: CID | string,
     options: IpfsReadOptions = {},
   ): Promise<void> {
-    return this.coordinator().unpinDirect(
-      root.toString(),
-      this.signal(options),
+    return this.withSignal(options, (signal) =>
+      this.coordinator().unpinDirect(root.toString(), signal),
     );
   }
   pins(): readonly string[] {
@@ -460,7 +481,7 @@ export class IpfsStore implements IpfsClient, IpfsAccess {
     return this.coordinator().directPins();
   }
   private localMaintenance(): SharedContent {
-    this.signal({}).throwIfAborted();
+    this.throwIfAborted();
     if (!this.supportsRetention || !(this.backend instanceof SharedContent))
       throw new ContentError(
         "unsupported_content",
@@ -575,275 +596,285 @@ export class IpfsStore implements IpfsClient, IpfsAccess {
   }
   async usage(options: IpfsReadOptions = {}): Promise<StoreUsage> {
     const backend = this.localMaintenance();
-    const signal = this.signal(options);
-    return this.coordinator().maintain(async ({ pinned, directPinned }) => {
-      const inventory = await backend.inventory(signal);
-      const blocks = await this.localClosure(backend, pinned, signal);
-      for (const key of directPinned) {
-        const cid = CID.parse(key);
-        const canonical = cid.toV1().toString();
-        if (blocks.has(canonical)) continue;
-        const bytes = await backend.readLocalBlock(cid, signal);
-        blocks.set(canonical, bytes.byteLength);
-      }
-      return {
-        cachedBytes: [...inventory.values()].reduce(
-          (sum, size) => sum + size,
-          0,
-        ),
-        pinnedBytes: [...blocks.values()].reduce((sum, size) => sum + size, 0),
-      };
-    }, signal);
+    return this.withSignal(options, (signal) =>
+      this.coordinator().maintain(async ({ pinned, directPinned }) => {
+        const inventory = await backend.inventory(signal);
+        const blocks = await this.localClosure(backend, pinned, signal);
+        for (const key of directPinned) {
+          const cid = CID.parse(key);
+          const canonical = cid.toV1().toString();
+          if (blocks.has(canonical)) continue;
+          const bytes = await backend.readLocalBlock(cid, signal);
+          blocks.set(canonical, bytes.byteLength);
+        }
+        return {
+          cachedBytes: [...inventory.values()].reduce(
+            (sum, size) => sum + size,
+            0,
+          ),
+          pinnedBytes: [...blocks.values()].reduce(
+            (sum, size) => sum + size,
+            0,
+          ),
+        };
+      }, signal),
+    );
   }
   async observeRetention(
     options: ObserveRetentionOptions = {},
   ): Promise<StoreRetentionObservation> {
     const backend = this.localMaintenance();
-    const signal = this.signal(options);
-    const maxBlocks = options.maxBlocks ?? 100_000;
-    const timeoutMs = options.timeoutMs ?? 5_000;
-    if (
-      !Number.isSafeInteger(maxBlocks) ||
-      maxBlocks < 1 ||
-      !Number.isSafeInteger(timeoutMs) ||
-      timeoutMs < 1
-    ) {
-      throw new ContentError(
-        "capacity_exceeded",
-        "Invalid retention observation limits.",
-      );
-    }
-    const deadline = performance.now() + timeoutMs;
-    return this.coordinator().observe(async (snapshot) => {
-      const sampledAt = new Date().toISOString();
-      const inventory = await backend.inventory(signal);
-      const cachedBytes = [...inventory.values()].reduce(
-        (sum, size) => sum + size,
-        0,
-      );
-      const budget: { truncated: boolean; reason: string | null } = {
-        truncated: false,
-        reason: null,
-      };
-      const decodedLinks = new Map<string, readonly string[]>();
-      const globalVisited = new Set<string>();
+    const { signal, dispose } = this.composeSignal(options);
+    try {
+      const maxBlocks = options.maxBlocks ?? 100_000;
+      const timeoutMs = options.timeoutMs ?? 5_000;
+      if (
+        !Number.isSafeInteger(maxBlocks) ||
+        maxBlocks < 1 ||
+        !Number.isSafeInteger(timeoutMs) ||
+        timeoutMs < 1
+      ) {
+        throw new ContentError(
+          "capacity_exceeded",
+          "Invalid retention observation limits.",
+        );
+      }
+      const deadline = performance.now() + timeoutMs;
+      return this.coordinator().observe(async (snapshot) => {
+        const sampledAt = new Date().toISOString();
+        const inventory = await backend.inventory(signal);
+        const cachedBytes = [...inventory.values()].reduce(
+          (sum, size) => sum + size,
+          0,
+        );
+        const budget: { truncated: boolean; reason: string | null } = {
+          truncated: false,
+          reason: null,
+        };
+        const decodedLinks = new Map<string, readonly string[]>();
+        const globalVisited = new Set<string>();
 
-      const checkBudget = (): boolean => {
-        signal.throwIfAborted();
-        if (budget.truncated) return false;
-        if (performance.now() >= deadline) {
-          budget.truncated = true;
-          budget.reason ??= "timeout";
-          return false;
-        }
-        if (globalVisited.size >= maxBlocks) {
-          budget.truncated = true;
-          budget.reason ??= "block_limit_exceeded";
-          return false;
-        }
-        return true;
-      };
+        const checkBudget = (): boolean => {
+          signal.throwIfAborted();
+          if (budget.truncated) return false;
+          if (performance.now() >= deadline) {
+            budget.truncated = true;
+            budget.reason ??= "timeout";
+            return false;
+          }
+          if (globalVisited.size >= maxBlocks) {
+            budget.truncated = true;
+            budget.reason ??= "block_limit_exceeded";
+            return false;
+          }
+          return true;
+        };
 
-      const readLocalLinks = async (
-        key: string,
-      ): Promise<{ size: number; links: readonly string[] } | null> => {
-        const size = inventory.get(key);
-        if (size === undefined) return null;
-        const cached = decodedLinks.get(key);
-        if (cached) return { size, links: cached };
-        try {
-          const cid = CID.parse(key);
-          const bytes = await backend.readLocalBlock(cid, signal);
-          const links = contentLinks(cid, bytes).map((link) =>
-            link.toV1().toString(),
-          );
-          decodedLinks.set(key, links);
-          return { size: bytes.byteLength, links };
-        } catch (error) {
-          if (error instanceof ContentError && error.code === "missing_block") {
-            return null;
+        const readLocalLinks = async (
+          key: string,
+        ): Promise<{ size: number; links: readonly string[] } | null> => {
+          const size = inventory.get(key);
+          if (size === undefined) return null;
+          const cached = decodedLinks.get(key);
+          if (cached) return { size, links: cached };
+          try {
+            const cid = CID.parse(key);
+            const bytes = await backend.readLocalBlock(cid, signal);
+            const links = contentLinks(cid, bytes).map((link) =>
+              link.toV1().toString(),
+            );
+            decodedLinks.set(key, links);
+            return { size: bytes.byteLength, links };
+          } catch (error) {
+            if (
+              error instanceof ContentError &&
+              error.code === "missing_block"
+            ) {
+              return null;
+            }
+            throw error;
           }
-          throw error;
-        }
-      };
+        };
 
-      const collectClosure = async (
-        recursiveRoots: readonly string[],
-        directRoots: readonly string[],
-      ): Promise<{
-        blocks: Map<string, number>;
-        missingBlocks: string[];
-        complete: boolean;
-      }> => {
-        const blocks = new Map<string, number>();
-        const missing = new Set<string>();
-        const queue: string[] = [];
-        const seen = new Set<string>();
-        for (const root of recursiveRoots) {
-          const key = CID.parse(root).toV1().toString();
-          if (!seen.has(key)) {
-            seen.add(key);
-            queue.push(key);
-          }
-        }
-        for (let idx = 0; idx < queue.length; idx++) {
-          if (!checkBudget()) {
-            return {
-              blocks,
-              missingBlocks: [...missing].sort(),
-              complete: false,
-            };
-          }
-          const key = queue[idx]!;
-          globalVisited.add(key);
-          const entry = await readLocalLinks(key);
-          if (!entry) {
-            missing.add(key);
-            continue;
-          }
-          blocks.set(key, entry.size);
-          for (const link of entry.links) {
-            if (!seen.has(link)) {
-              seen.add(link);
-              queue.push(link);
+        const collectClosure = async (
+          recursiveRoots: readonly string[],
+          directRoots: readonly string[],
+        ): Promise<{
+          blocks: Map<string, number>;
+          missingBlocks: string[];
+          complete: boolean;
+        }> => {
+          const blocks = new Map<string, number>();
+          const missing = new Set<string>();
+          const queue: string[] = [];
+          const seen = new Set<string>();
+          for (const root of recursiveRoots) {
+            const key = CID.parse(root).toV1().toString();
+            if (!seen.has(key)) {
+              seen.add(key);
+              queue.push(key);
             }
           }
-        }
-        for (const root of directRoots) {
-          if (!checkBudget()) {
-            return {
-              blocks,
-              missingBlocks: [...missing].sort(),
-              complete: false,
-            };
+          for (let idx = 0; idx < queue.length; idx++) {
+            if (!checkBudget()) {
+              return {
+                blocks,
+                missingBlocks: [...missing].sort(),
+                complete: false,
+              };
+            }
+            const key = queue[idx]!;
+            globalVisited.add(key);
+            const entry = await readLocalLinks(key);
+            if (!entry) {
+              missing.add(key);
+              continue;
+            }
+            blocks.set(key, entry.size);
+            for (const link of entry.links) {
+              if (!seen.has(link)) {
+                seen.add(link);
+                queue.push(link);
+              }
+            }
           }
-          const key = CID.parse(root).toV1().toString();
-          globalVisited.add(key);
-          const size = inventory.get(key);
-          if (size === undefined) {
-            missing.add(key);
-          } else {
-            blocks.set(key, size);
+          for (const root of directRoots) {
+            if (!checkBudget()) {
+              return {
+                blocks,
+                missingBlocks: [...missing].sort(),
+                complete: false,
+              };
+            }
+            const key = CID.parse(root).toV1().toString();
+            globalVisited.add(key);
+            const size = inventory.get(key);
+            if (size === undefined) {
+              missing.add(key);
+            } else {
+              blocks.set(key, size);
+            }
           }
-        }
-        return {
-          blocks,
-          missingBlocks: [...missing].sort(),
-          complete: missing.size === 0 && !budget.truncated,
+          return {
+            blocks,
+            missingBlocks: [...missing].sort(),
+            complete: missing.size === 0 && !budget.truncated,
+          };
         };
-      };
 
-      const protectedBlocks = new Map<string, number>();
-      const mergeInto = (
-        target: Map<string, number>,
-        source: Map<string, number>,
-      ) => {
-        for (const [k, v] of source) target.set(k, v);
-      };
+        const protectedBlocks = new Map<string, number>();
+        const mergeInto = (
+          target: Map<string, number>,
+          source: Map<string, number>,
+        ) => {
+          for (const [k, v] of source) target.set(k, v);
+        };
 
-      const pinClosure = await collectClosure(
-        snapshot.pinned,
-        snapshot.directPinned,
-      );
-      mergeInto(protectedBlocks, pinClosure.blocks);
-      const pinnedBytes = [...pinClosure.blocks.values()].reduce(
-        (sum, size) => sum + size,
-        0,
-      );
-      if (!pinClosure.complete) {
-        budget.reason ??= "missing_blocks";
-      }
-
-      const ownerMap = new Map<
-        string,
-        { recursiveRoots: string[]; directRoots: string[] }
-      >();
-      for (const entry of snapshot.owners) {
-        ownerMap.set(entry.id, {
-          recursiveRoots: [...entry.roots],
-          directRoots: [],
-        });
-      }
-      for (const entry of snapshot.directOwners) {
-        const existing = ownerMap.get(entry.id);
-        if (existing) existing.directRoots.push(...entry.roots);
-        else
-          ownerMap.set(entry.id, {
-            recursiveRoots: [],
-            directRoots: [...entry.roots],
-          });
-      }
-
-      const owners: StoreRetentionOwnerRow[] = [];
-      for (const ownerId of [...ownerMap.keys()].sort()) {
-        const entry = ownerMap.get(ownerId)!;
-        const result = await collectClosure(
-          entry.recursiveRoots,
-          entry.directRoots,
+        const pinClosure = await collectClosure(
+          snapshot.pinned,
+          snapshot.directPinned,
         );
-        mergeInto(protectedBlocks, result.blocks);
-        if (!result.complete) {
+        mergeInto(protectedBlocks, pinClosure.blocks);
+        const pinnedBytes = [...pinClosure.blocks.values()].reduce(
+          (sum, size) => sum + size,
+          0,
+        );
+        if (!pinClosure.complete) {
           budget.reason ??= "missing_blocks";
         }
-        owners.push({
-          ownerId,
-          recursiveRoots: entry.recursiveRoots,
-          directRoots: entry.directRoots,
-          uniqueLocalBytes: [...result.blocks.values()].reduce(
-            (sum, size) => sum + size,
-            0,
-          ),
-          complete: result.complete,
-          missingBlocks: result.missingBlocks,
-        });
-      }
 
-      const tempClosure = await collectClosure(snapshot.intents, [
-        ...snapshot.directIntents,
-        ...snapshot.staged,
-      ]);
-      mergeInto(protectedBlocks, tempClosure.blocks);
-      if (!tempClosure.complete) {
-        budget.reason ??= "missing_blocks";
-      }
+        const ownerMap = new Map<
+          string,
+          { recursiveRoots: string[]; directRoots: string[] }
+        >();
+        for (const entry of snapshot.owners) {
+          ownerMap.set(entry.id, {
+            recursiveRoots: [...entry.roots],
+            directRoots: [],
+          });
+        }
+        for (const entry of snapshot.directOwners) {
+          const existing = ownerMap.get(entry.id);
+          if (existing) existing.directRoots.push(...entry.roots);
+          else
+            ownerMap.set(entry.id, {
+              recursiveRoots: [],
+              directRoots: [...entry.roots],
+            });
+        }
 
-      const protectedBytes = [...protectedBlocks.values()].reduce(
-        (sum, size) => sum + size,
-        0,
-      );
-      const complete =
-        !budget.truncated &&
-        pinClosure.complete &&
-        tempClosure.complete &&
-        owners.every((row) => row.complete);
+        const owners: StoreRetentionOwnerRow[] = [];
+        for (const ownerId of [...ownerMap.keys()].sort()) {
+          const entry = ownerMap.get(ownerId)!;
+          const result = await collectClosure(
+            entry.recursiveRoots,
+            entry.directRoots,
+          );
+          mergeInto(protectedBlocks, result.blocks);
+          if (!result.complete) {
+            budget.reason ??= "missing_blocks";
+          }
+          owners.push({
+            ownerId,
+            recursiveRoots: entry.recursiveRoots,
+            directRoots: entry.directRoots,
+            uniqueLocalBytes: [...result.blocks.values()].reduce(
+              (sum, size) => sum + size,
+              0,
+            ),
+            complete: result.complete,
+            missingBlocks: result.missingBlocks,
+          });
+        }
 
-      return {
-        sampledAt,
-        cachedBytes,
-        pinnedBytes,
-        protectedBytes,
-        reclaimableBytes: null,
-        complete,
-        incompleteReason: complete ? null : (budget.reason ?? "incomplete"),
-        truncated: budget.truncated,
-        owners,
-        tempProtection: {
-          intentRoots: snapshot.intents.length,
-          directIntentRoots: snapshot.directIntents.length,
-          stagedBlocks: snapshot.staged.length,
-          uniqueLocalBytes: [...tempClosure.blocks.values()].reduce(
-            (sum, size) => sum + size,
-            0,
-          ),
-        },
-      };
-    }, signal);
+        const tempClosure = await collectClosure(snapshot.intents, [
+          ...snapshot.directIntents,
+          ...snapshot.staged,
+        ]);
+        mergeInto(protectedBlocks, tempClosure.blocks);
+        if (!tempClosure.complete) {
+          budget.reason ??= "missing_blocks";
+        }
+
+        const protectedBytes = [...protectedBlocks.values()].reduce(
+          (sum, size) => sum + size,
+          0,
+        );
+        const complete =
+          !budget.truncated &&
+          pinClosure.complete &&
+          tempClosure.complete &&
+          owners.every((row) => row.complete);
+
+        return {
+          sampledAt,
+          cachedBytes,
+          pinnedBytes,
+          protectedBytes,
+          reclaimableBytes: null,
+          complete,
+          incompleteReason: complete ? null : (budget.reason ?? "incomplete"),
+          truncated: budget.truncated,
+          owners,
+          tempProtection: {
+            intentRoots: snapshot.intents.length,
+            directIntentRoots: snapshot.directIntents.length,
+            stagedBlocks: snapshot.staged.length,
+            uniqueLocalBytes: [...tempClosure.blocks.values()].reduce(
+              (sum, size) => sum + size,
+              0,
+            ),
+          },
+        };
+      }, signal);
+    } finally {
+      dispose();
+    }
   }
   async gc(options: IpfsReadOptions = {}): Promise<StoreGcResult> {
     const backend = this.localMaintenance();
-    const signal = this.signal(options);
-    return this.coordinator().maintain(
-      async ({ roots, directRoots, staged }) => {
+    return this.withSignal(options, (signal) =>
+      this.coordinator().maintain(async ({ roots, directRoots, staged }) => {
         const inventory = await backend.inventory(signal);
         const marked = await this.localClosure(backend, roots, signal);
         for (const key of directRoots) {
@@ -865,8 +896,7 @@ export class IpfsStore implements IpfsClient, IpfsAccess {
         }
         await backend.cleanupTempFiles(signal);
         return { removedBlocks, reclaimedBytes };
-      },
-      signal,
+      }, signal),
     );
   }
   async stageBlock(
@@ -875,12 +905,13 @@ export class IpfsStore implements IpfsClient, IpfsAccess {
     bytes: Uint8Array,
     options: IpfsReadOptions = {},
   ): Promise<void> {
-    const signal = this.signal(options);
-    return this.coordinator().stage(
-      session,
-      cid.toString(),
-      () => this.backend.put(cid, bytes, { signal }),
-      signal,
+    return this.withSignal(options, (signal) =>
+      this.coordinator().stage(
+        session,
+        cid.toString(),
+        () => this.backend.put(cid, bytes, { signal }),
+        signal,
+      ),
     );
   }
   async stageBlocks(
@@ -888,14 +919,15 @@ export class IpfsStore implements IpfsClient, IpfsAccess {
     blocks: readonly StagedBlock[],
     options: IpfsReadOptions = {},
   ): Promise<void> {
-    const signal = this.signal(options);
-    return this.coordinator().stageBatch(
-      session,
-      blocks.map(({ cid, bytes }) => ({
-        cid: cid.toString(),
-        write: () => this.backend.put(cid, bytes, { signal }),
-      })),
-      signal,
+    return this.withSignal(options, (signal) =>
+      this.coordinator().stageBatch(
+        session,
+        blocks.map(({ cid, bytes }) => ({
+          cid: cid.toString(),
+          write: () => this.backend.put(cid, bytes, { signal }),
+        })),
+        signal,
+      ),
     );
   }
   async finishImport(
@@ -904,12 +936,14 @@ export class IpfsStore implements IpfsClient, IpfsAccess {
     owner?: string,
     options: IpfsReadOptions = {},
   ): Promise<void> {
-    return this.coordinator().finish(
-      session,
-      root.toString(),
-      owner,
-      this.signal(options),
-      this.retentionPort(),
+    return this.withSignal(options, (signal) =>
+      this.coordinator().finish(
+        session,
+        root.toString(),
+        owner,
+        signal,
+        this.retentionPort(),
+      ),
     );
   }
   async importBlocks(
@@ -919,25 +953,28 @@ export class IpfsStore implements IpfsClient, IpfsAccess {
     owner?: string,
     options: ImportBlocksOptions = {},
   ): Promise<void> {
-    const signal = this.signal(options);
-    return this.coordinator().importBatch(
-      session,
-      blocks.map(({ cid, bytes }) => ({
-        cid: cid.toString(),
-        write: () => this.backend.put(cid, bytes, { signal }),
-      })),
-      root.toString(),
-      owner,
-      signal,
-      options.onRetained,
-      this.retentionPort(),
+    return this.withSignal(options, (signal) =>
+      this.coordinator().importBatch(
+        session,
+        blocks.map(({ cid, bytes }) => ({
+          cid: cid.toString(),
+          write: () => this.backend.put(cid, bytes, { signal }),
+        })),
+        root.toString(),
+        owner,
+        signal,
+        options.onRetained,
+        this.retentionPort(),
+      ),
     );
   }
   async discardImport(
     session: string,
     options: IpfsReadOptions = {},
   ): Promise<void> {
-    return this.coordinator().discard(session, this.signal(options));
+    return this.withSignal(options, (signal) =>
+      this.coordinator().discard(session, signal),
+    );
   }
   async read(
     path: CID | string,
@@ -955,7 +992,7 @@ export class IpfsStore implements IpfsClient, IpfsAccess {
       node = await openContent(
         this.client(options),
         path.toString(),
-        this.access(options, composed.signal),
+        this.access(composed.signal),
       );
     } finally {
       composed.dispose();
@@ -1090,99 +1127,100 @@ export class IpfsStore implements IpfsClient, IpfsAccess {
     content: ReadableStream<Uint8Array>,
     options: PutContentOptions = {},
   ): Promise<CID> {
-    const signal = this.signal(options);
-    signal.throwIfAborted();
-    if (!(content instanceof ReadableStream))
-      throw new ContentError(
-        "unsupported_content",
-        "putContent requires a byte stream.",
-      );
-    const reader = content.getReader();
-    let imported = 0;
-    const manageStage = this.supportsRetention && !options.stageSession;
-    const stageSession = this.supportsRetention
-      ? (options.stageSession ?? `put-content:${randomUUID()}`)
-      : undefined;
-    const stageState = { staged: false };
-    const getBlock = this.block.get;
-    const putBlock = this.put.bind(this);
-    const stageBlock = this.stageBlock.bind(this);
-    const limits = this.limits;
-    const blockstore = {
-      get: async function* (cid: CID) {
-        yield await getBlock(cid.toString(), { signal });
-      },
-      put: async (cid: CID, bytes: Uint8Array) => {
-        signal.throwIfAborted();
-        if (!(bytes instanceof Uint8Array))
-          throw new ContentError(
-            "unsupported_content",
-            "putContent requires bytes.",
-          );
-        if (bytes.byteLength > limits.blockBytes)
-          throw new ContentError(
-            "capacity_exceeded",
-            "IPFS block byte capacity exceeded.",
-          );
-        if (stageSession !== undefined) {
-          stageState.staged = true;
-          await stageBlock(stageSession, cid, bytes, options);
-        } else {
-          await putBlock(cid, bytes, options);
+    return this.withSignal(options, async (signal) => {
+      signal.throwIfAborted();
+      if (!(content instanceof ReadableStream))
+        throw new ContentError(
+          "unsupported_content",
+          "putContent requires a byte stream.",
+        );
+      const reader = content.getReader();
+      let imported = 0;
+      const manageStage = this.supportsRetention && !options.stageSession;
+      const stageSession = this.supportsRetention
+        ? (options.stageSession ?? `put-content:${randomUUID()}`)
+        : undefined;
+      const stageState = { staged: false };
+      const getBlock = this.block.get;
+      const putBlock = this.put.bind(this);
+      const stageBlock = this.stageBlock.bind(this);
+      const limits = this.limits;
+      const blockstore = {
+        get: async function* (cid: CID) {
+          yield await getBlock(cid.toString(), { signal });
+        },
+        put: async (cid: CID, bytes: Uint8Array) => {
+          signal.throwIfAborted();
+          if (!(bytes instanceof Uint8Array))
+            throw new ContentError(
+              "unsupported_content",
+              "putContent requires bytes.",
+            );
+          if (bytes.byteLength > limits.blockBytes)
+            throw new ContentError(
+              "capacity_exceeded",
+              "IPFS block byte capacity exceeded.",
+            );
+          if (stageSession !== undefined) {
+            stageState.staged = true;
+            await stageBlock(stageSession, cid, bytes, options);
+          } else {
+            await putBlock(cid, bytes, options);
+          }
+          return cid;
+        },
+        has: async (cid: CID) => {
+          try {
+            await getBlock(cid.toString(), { signal });
+            return true;
+          } catch {
+            return false;
+          }
+        },
+      };
+      async function* input() {
+        for (;;) {
+          signal.throwIfAborted();
+          const item = await reader.read();
+          if (item.done) return;
+          if (!(item.value instanceof Uint8Array))
+            throw new ContentError(
+              "unsupported_content",
+              "putContent requires bytes.",
+            );
+          imported += item.value.byteLength;
+          if (imported > limits.bytes)
+            throw new ContentError(
+              "capacity_exceeded",
+              "IPFS import byte capacity exceeded.",
+            );
+          for (let offset = 0; offset < item.value.length; offset += 262_144)
+            yield item.value.subarray(offset, offset + 262_144);
         }
-        return cid;
-      },
-      has: async (cid: CID) => {
-        try {
-          await getBlock(cid.toString(), { signal });
-          return true;
-        } catch {
-          return false;
-        }
-      },
-    };
-    async function* input() {
-      for (;;) {
-        signal.throwIfAborted();
-        const item = await reader.read();
-        if (item.done) return;
-        if (!(item.value instanceof Uint8Array))
-          throw new ContentError(
-            "unsupported_content",
-            "putContent requires bytes.",
-          );
-        imported += item.value.byteLength;
-        if (imported > limits.bytes)
-          throw new ContentError(
-            "capacity_exceeded",
-            "IPFS import byte capacity exceeded.",
-          );
-        for (let offset = 0; offset < item.value.length; offset += 262_144)
-          yield item.value.subarray(offset, offset + 262_144);
       }
-    }
-    try {
-      const cid = await unixfs({ blockstore }).addByteStream(input(), {
-        signal,
-        cidVersion: 1,
-        rawLeaves: true,
-        blockWriteConcurrency: 1,
-      });
-      await this.read(cid, options);
-      return cid;
-    } finally {
       try {
-        try {
-          await reader.cancel();
-        } finally {
-          reader.releaseLock();
-        }
+        const cid = await unixfs({ blockstore }).addByteStream(input(), {
+          signal,
+          cidVersion: 1,
+          rawLeaves: true,
+          blockWriteConcurrency: 1,
+        });
+        await this.read(cid, options);
+        return cid;
       } finally {
-        if (manageStage && stageState.staged && stageSession) {
-          await this.discardImport(stageSession).catch(() => {});
+        try {
+          try {
+            await reader.cancel();
+          } finally {
+            reader.releaseLock();
+          }
+        } finally {
+          if (manageStage && stageState.staged && stageSession) {
+            await this.discardImport(stageSession).catch(() => {});
+          }
         }
       }
-    }
+    });
   }
   async resolveContent(
     cid: CID,
@@ -1222,7 +1260,7 @@ export class IpfsStore implements IpfsClient, IpfsAccess {
       await prepareContent(
         this.client(options),
         root.toString(),
-        this.access(options, composed.signal),
+        this.access(composed.signal),
       );
     } finally {
       composed.dispose();

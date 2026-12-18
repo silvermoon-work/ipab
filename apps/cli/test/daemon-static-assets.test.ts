@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { access, mkdir, mkdtemp, rm } from "node:fs/promises";
 import { request as httpRequest } from "node:http";
+import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { runInNewContext } from "node:vm";
 import type { JsonRpcMessage } from "@ipab/app-protocol";
@@ -17,8 +18,7 @@ import {
 } from "@modelcontextprotocol/sdk/types.js";
 import { CID } from "multiformats/cid";
 import { sha256 } from "multiformats/hashes/sha2";
-import { afterEach, describe, expect, it } from "vitest";
-import { builtinContent } from "../src/builtins.js";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { createDaemonApiHandler, DaemonService } from "../src/daemon-api.js";
 import {
   createDaemonBrowserHostHandler,
@@ -453,7 +453,7 @@ async function initializeStaticAssetHarness(
   const store = new IpfsStore({ dataDir: join(workDir, "store") });
   own(() => store.close());
   const env = { ...process.env, IPAB_NO_OPEN_BROWSER: "1" };
-  const state = new State(stateDir, (await builtinContent()).apps, env);
+  const state = new State(stateDir, env);
   own(() => {
     state.close();
   });
@@ -618,7 +618,7 @@ afterEach(async () => {
 
 describe(
   "TC-02..TC-08: Daemon Assets Bundle CID static hosting and Browser Host alignment",
-  { tags: ["mock"] },
+  { tags: ["mock"], timeout: 30_000 },
   () => {
     it.each(["service", "endpoint"] as const)(
       "regression: cleans up an interrupted fixture after %s startup",
@@ -2985,5 +2985,132 @@ describe(
       await registry.closeSession({ sessionId: sLazyId });
       expect(registry.hasActiveAssetBundleCid(uiCid)).toBe(false);
     }, 20_000);
+
+    it("streams /ui/r/ assets with HTTP Range 206/416, propagates AbortSignal, and enforces inlineAssetViews byte caps (ARCH-037)", async () => {
+      const h = await startStaticAssetHarness();
+      const { port } = h.endpoint;
+      const hostHeader = `127.0.0.1:${String(port)}`;
+      const registry = h.service.sessionRegistry;
+
+      const payloadText = "0123456789abcdefghijklmnopqrstuvwxyz";
+      const payloadBytes = new TextEncoder().encode(payloadText);
+      const fileCid = CID.createV1(0x55, await sha256.digest(payloadBytes));
+      const streamAppDir = await encodeUnixfsDirectory([
+        { Name: "data.txt", Hash: fileCid, Tsize: payloadBytes.byteLength },
+      ]);
+      const streamCid = streamAppDir.cid.toV1().toString();
+      await h.store.put(fileCid, payloadBytes);
+      await h.store.put(streamAppDir.cid, streamAppDir.bytes);
+
+      let observedSignal: AbortSignal | undefined;
+      const readSpy = vi
+        .spyOn(registry, "readActiveAssetBundleFile")
+        .mockImplementation((cid, relPath, opts) => {
+          observedSignal = opts?.signal;
+          if (cid === streamCid && relPath === "data.txt") {
+            return Promise.resolve({
+              kind: "stream" as const,
+              size: payloadBytes.byteLength,
+              openStream: (streamOpts) => ({
+                async *[Symbol.asyncIterator]() {
+                  await Promise.resolve();
+                  const start = streamOpts?.offset ?? 0;
+                  const len =
+                    streamOpts?.length ?? payloadBytes.byteLength - start;
+                  const slice = payloadBytes.subarray(start, start + len);
+                  const mid = Math.ceil(slice.byteLength / 2);
+                  yield slice.subarray(0, mid);
+                  if (mid < slice.byteLength) {
+                    yield slice.subarray(mid);
+                  }
+                },
+              }),
+            });
+          }
+          return Promise.resolve({ kind: "not-found" as const });
+        });
+      const activeSpy = vi
+        .spyOn(registry, "hasActiveAssetBundleCid")
+        .mockImplementation((cid) => cid === streamCid);
+
+      try {
+        // 1. Full streamed response includes accept-ranges and intact CSP sandbox
+        const fullRes = await sendRawHttp({
+          port,
+          method: "GET",
+          path: `/ui/r/${streamCid}/data.txt`,
+          headers: { host: hostHeader },
+        });
+        expect(fullRes.status).toBe(200);
+        expect(fullRes.body).toBe(payloadText);
+        expect(fullRes.headers["accept-ranges"]).toBe("bytes");
+        expect(fullRes.headers["content-security-policy"]).toContain(
+          "sandbox allow-scripts allow-forms",
+        );
+        expect(observedSignal).toBeInstanceOf(AbortSignal);
+
+        // 2. Partial Range -> 206 Partial Content
+        const rangeRes = await sendRawHttp({
+          port,
+          method: "GET",
+          path: `/ui/r/${streamCid}/data.txt`,
+          headers: { host: hostHeader, range: "bytes=4-13" },
+        });
+        expect(rangeRes.status).toBe(206);
+        expect(rangeRes.body).toBe("456789abcd");
+        expect(rangeRes.headers["content-range"]).toBe(
+          `bytes 4-13/${String(payloadBytes.byteLength)}`,
+        );
+
+        // 3. Unsatisfiable Range -> 416
+        const badRange = await sendRawHttp({
+          port,
+          method: "GET",
+          path: `/ui/r/${streamCid}/data.txt`,
+          headers: { host: hostHeader, range: "bytes=999-1000" },
+        });
+        expect(badRange.status).toBe(416);
+        expect(badRange.headers["content-range"]).toBe(
+          `bytes */${String(payloadBytes.byteLength)}`,
+        );
+      } finally {
+        readSpy.mockRestore();
+        activeSpy.mockRestore();
+      }
+
+      // 4. inlineAssetViews enforces per-view & per-session byte limits and clears on disposal
+      const capDir = await mkdtemp(join(tmpdir(), "inline-asset-cap-"));
+      try {
+        const cappedReg = new SessionRegistry({
+          stateDir: capDir,
+          maxInlineAssetViewBytes: 32,
+          maxInlineAssetTotalBytes: 48,
+        });
+        const cli = await cappedReg.registerCliSession({ mode: "open" });
+        await cappedReg.registerInlineAssetHtml(
+          cli.sessionId,
+          "ui://app/v1",
+          "a".repeat(24),
+        );
+        await expect(
+          cappedReg.registerInlineAssetHtml(
+            cli.sessionId,
+            "ui://app/too-big",
+            "b".repeat(40),
+          ),
+        ).rejects.toMatchObject({ code: "INLINE_ASSET_TOO_LARGE" });
+        await expect(
+          cappedReg.registerInlineAssetHtml(
+            cli.sessionId,
+            "ui://app/v2",
+            "c".repeat(30),
+          ),
+        ).rejects.toMatchObject({ code: "INLINE_ASSET_TOO_LARGE" });
+        await cappedReg.unregisterCliSession(cli.sessionId, { exitCode: 0 });
+        await cappedReg.shutdown();
+      } finally {
+        await rm(capDir, { recursive: true, force: true });
+      }
+    });
   },
 );

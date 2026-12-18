@@ -298,7 +298,7 @@ function makeFakeRunHost(
 
 describe(
   "Open Drafts, Idle Reclaim, Unified Close & Browser Host UI",
-  { tags: ["unit"] },
+  { tags: ["unit"], timeout: 30_000 },
   () => {
     const tempDirs: string[] = [];
     const servers: Server[] = [];

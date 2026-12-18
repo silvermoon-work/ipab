@@ -30,7 +30,7 @@ export async function createLocalWorkflowEnv(
     USERPROFILE: home,
   };
   const store = new IpfsStore({ dataDir: storeDir });
-  const state = new State(stateDir, [], env);
+  const state = new State(stateDir, env);
   const context: SwarmContext = {
     store,
     state,

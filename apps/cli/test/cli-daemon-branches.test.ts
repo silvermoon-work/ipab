@@ -242,13 +242,16 @@ afterEach(async () => {
 });
 
 describe("resolveLocalPathIfPresent", { tags: ["unit"] }, () => {
-  it("returns name references, builtin prefixes, and valid CIDs unchanged", async () => {
+  it("returns name references, builtin schema URIs, and valid CIDs unchanged while rejecting builtin://<app>", async () => {
     expect(await resolveLocalPathIfPresent("ipab://local/notes/a")).toBe(
       "ipab://local/notes/a",
     );
-    expect(await resolveLocalPathIfPresent("builtin://console")).toBe(
-      "builtin://console",
-    );
+    expect(
+      await resolveLocalPathIfPresent("builtin://schema/node-app.v1"),
+    ).toBe("builtin://schema/node-app.v1");
+    await expect(
+      resolveLocalPathIfPresent("builtin://console"),
+    ).rejects.toMatchObject({ code: "INVALID_BUILTIN_URI", exitCode: 2 });
     await expect(resolveLocalPathIfPresent("builtin:markdown")).rejects.toThrow(
       "Invalid builtin URI",
     );
@@ -349,7 +352,7 @@ describe("openCliClient", { tags: ["unit"] }, () => {
   it("opens a lightweight ephemeral daemon serving /v1/swarms, /v1/host/config, and 404 for unknown routes", async () => {
     const root = await makeTempDir("cli-daemon-lightweight");
     const stateDir = join(root, "state");
-    const seedState = new State(stateDir, [], process.env);
+    const seedState = new State(stateDir, process.env);
     seedState.setConfig("swarm.default", LOCAL_SWARM_URL);
     seedState.close();
 
@@ -1555,11 +1558,9 @@ describe("runPreparedApp", { tags: ["unit"] }, () => {
       ),
     ).rejects.toThrow(/Local path does not exist/i);
 
-    // Non-existent relative paths resolve against caller CWD, while allowAppShortName passes valid short App names through
+    // Non-existent relative paths resolve against caller CWD
     await expect(
-      resolveOpenOrExecTarget("missing-rel-dir/app-bundle", undefined, {
-        allowAppShortName: true,
-      }),
+      resolveOpenOrExecTarget("missing-rel-dir/app-bundle"),
     ).rejects.toThrow(
       `Local path does not exist: ${resolve("missing-rel-dir/app-bundle")}.`,
     );
@@ -1568,11 +1569,6 @@ describe("runPreparedApp", { tags: ["unit"] }, () => {
     ).rejects.toThrow(
       `Local path does not exist: ${resolve("definitely-nonexistent-short-target")}.`,
     );
-    expect(
-      await resolveOpenOrExecTarget("md-editor", "work", {
-        allowAppShortName: true,
-      }),
-    ).toBe("md-editor");
 
     // resolveSwarmFromList: byTrimmedUrl and bySwarmId
     const swarms = [

@@ -434,6 +434,7 @@ vi.mock("../src/state-storage-windows.js", () => ({
     if (action === "prepare") mkdirSync(root, { recursive: true });
     return false;
   },
+  protectWindowsPrivateFiles: () => {},
 }));
 
 function rawRequest(options: {
@@ -2101,14 +2102,19 @@ describe("daemon HTTP loopback API and client", { tags: ["unit"] }, () => {
       expect(open).toHaveBeenCalledExactlyOnceWith({
         target: doc.root,
         ...options,
+        swarmExplicit: true,
       });
       await client.sessions.exec({ ...options, argv: ["--opaque", "value"] });
       expect(exec).toHaveBeenLastCalledWith({
         ...options,
+        swarmExplicit: true,
         argv: ["--opaque", "value"],
       });
       await client.sessions.exec({ app: doc.root });
-      expect(exec).toHaveBeenLastCalledWith({ app: doc.root });
+      expect(exec).toHaveBeenLastCalledWith({
+        app: doc.root,
+        swarmExplicit: false,
+      });
 
       await client.sessions.heartbeat(registered.sessionId, {
         revision: 2,
@@ -4302,7 +4308,7 @@ describe("daemon HTTP loopback API and client", { tags: ["unit"] }, () => {
     expect(searchSpy).toHaveBeenLastCalledWith(
       expect.anything(),
       "hello",
-      [{ cid: LOCAL_SWARM_URL, alias: "local" }],
+      [{ cid: LOCAL_SWARM_URL, alias: "local", local: true }],
       { limit: 5, offset: 2 },
     );
     await client.swarms.search({
@@ -4314,7 +4320,7 @@ describe("daemon HTTP loopback API and client", { tags: ["unit"] }, () => {
     expect(searchSpy).toHaveBeenLastCalledWith(
       expect.anything(),
       "hello",
-      [{ cid: LOCAL_SWARM_URL, alias: "local" }],
+      [{ cid: LOCAL_SWARM_URL, alias: "local", local: true }],
       { limit: Number.NaN, offset: Number.NaN },
     );
     searchSpy.mockRestore();
@@ -4595,15 +4601,7 @@ describe("daemon HTTP loopback API and client", { tags: ["unit"] }, () => {
     extraCleanups.push(() => customStore.close());
     const sample = await makeContentBundle(customStore);
     const customStateDir = join(workDir, "pin-state");
-    const seededPin = {
-      name: "sample-bundle",
-      uri: "builtin://sample-bundle",
-      owner: "builtin:sample-bundle",
-      cid: sample.root,
-      title: "Sample",
-      schemaCid: sample.schema,
-    };
-    const customState = new State(customStateDir, [seededPin], {});
+    const customState = new State(customStateDir, {});
     extraCleanups.push(() => {
       customState.close();
     });
@@ -4631,7 +4629,7 @@ describe("daemon HTTP loopback API and client", { tags: ["unit"] }, () => {
     };
 
     await expect(customClient.runs.list()).resolves.toMatchObject({
-      pinNames: { [sample.root]: "builtin://sample-bundle" },
+      pinNames: {},
     });
 
     // Route 404 edge cases (empty segments & wrong methods)

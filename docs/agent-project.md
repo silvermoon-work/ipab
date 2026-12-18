@@ -5,6 +5,33 @@
 / 托管 Kubo P2P / 旧 5–10 包与历史 RC 流水账）已归档于
 [`docs/archive/`](archive/README.md)。
 
+## 2026-12-17 更新：System Console 回归普通 App 与统一裸 `<name>` 解析
+
+- **`builtin://` 严格收敛为内核 Schema**：`builtin://` URI
+  仅允许随包分发的内核 Schema（`builtin://schema/node-app.v1`、
+  `builtin://schema/project-template.v1`）。彻底移除 `builtin://console`、
+  `builtin://<app>`、`builtin-apps.ts`、`BUILTIN_CONSOLE_URI`、
+  `CONSOLE_NOT_CONFIGURED` 与 `builtinDefault`（不保留兼容垫片）；任何
+  `builtin://<app>` 引用均明确拒绝并返回 `INVALID_BUILTIN_URI`。
+- **Console 回归 `ipab/apps/console` 普通 App，保留精确 CID 特权信任锚**：
+  System Console 通过标准流程安装至 `local` Swarm（
+  `ipab app set console ./app.console.car --swarm local`），通过
+  `ipab exec console` 或 MCP
+  `session_exec({ app: "console", openBrowser: false })` 启动。本地宿主配置
+  `console.cid`（或 `IPAB_CONSOLE_CID`）**仅**作为精确规范 CID
+  级控制面特权信任锚（授予 `daemon.observe`、`session.close`、
+  `session.note.edit` 与 `privileged-console` `session.embed`），绝不依据
+  `ipab/apps/console` 名称或路径授予特权；嵌入图防护基于规范 CID 与私有
+  Symbol 身份阻断普通 App 嵌入 Console 及自嵌入/成环。
+- **全入口统一裸 `<name>` App 短名解析**：覆盖 `ipab exec`、`session_exec`、
+  `ipab open --app`、`session_open(app)`、`ipab app inspect`、`app_inspect`、
+  `ipab binding set`、`binding_set`——先识别无歧义显式形态（`ipab://`、
+  `ipfs://<CID>`、CID、显式本地路径 `./`/`../`/绝对路径/`*.car`），合法裸
+  `<name>` 优先解析 `ipab/apps/<name>`（CLI 绝不因 cwd 同名目录提前 `lstat`
+  劫持）；启动类入口在未显式传 `--swarm` / `swarm` 且默认 Swarm 非 `local`
+  未命中时回退 `local` Swarm 的 `ipab/apps/<name>`，再回退 CLI cwd
+  本地目录（若存在）。
+
 ## 1. 仓库边界与 7 包交付清单
 
 本仓（`silvermoon-work/ipab`）为 IPAB 核心内核与宿主仓，workspace 为
@@ -31,8 +58,13 @@
   离线构建进 `dist/builtins/`（仅作新 Swarm 初始化 seed 及 `doctor --fix`
   引导，运行期不读取源码目录）。System Console（`app.console.car`）由
   [`silvermoon-work/ipab-apps`](https://github.com/silvermoon-work/ipab-apps)
-  独立交付，用户按需导入并配置 `console.cid`（或 `IPAB_CONSOLE_CID`）后启用
-  `builtin://console`；`hub-ui` 与 `builtin://swarm-explorer` 已正式退役。
+  独立交付，用户按需作为普通 App 安装至 `local` Swarm
+  （`ipab app set console ./app.console.car --swarm local`），可选配置
+  `console.cid`（或 `IPAB_CONSOLE_CID`）作为精确规范 CID
+  级本地宿主控制面特权信任锚（`ipab/apps/console`
+  名称或路径本身绝不授予特权）后通过
+  `ipab exec console` 启动；`builtin://` 严格仅保留随包内核 Schema，`hub-ui`
+  与早期 `builtin://<app>` 均已正式退役。
 - **独立生态仓**：离线 Docker Testlab 位于 `silvermoon-work/ipab-testlab`；
   领域生态位于 `silvermoon-work/silvermoon`、`ipab-slides`、`ipab-incubator`。
 - **Hub 最小依赖与密钥隔离**：`@ipab/hub` 与 `@ipab/hub-protocol` 不引入
@@ -68,7 +100,9 @@
     声明 `session: { singleton: true }`（构建生成规范
     `resources/ipab-session.v1.json`）；核心 Daemon `SessionRegistry` 按规范
     App CID 复用活跃／detached 实例并对并发启动去重，普通未声明 exec 保持独立，
-    显式不同的非空 App 参数报冲突；`console.cid` 仅负责信任与别名。
+    显式不同的非空 App 参数报冲突；`console.cid`
+    仅作为精确规范 CID 级本地宿主控制面特权信任锚（`ipab/apps/console`
+    本身绝不授予特权）。
   - **会话级静态资源登记与流式代理（`ipab.static` + `/ui/s/`）**：采用
     “登记制、非提权”设计，与 `session.embed` 解耦，支持 `assets`（纯静态媒体，
     保持 `frame-src 'none'`）与 `document`（沙箱 HTML 整站，无

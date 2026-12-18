@@ -1,6 +1,12 @@
 import { describe, expect, it } from "vitest";
 import {
+  IPAB_ABI_VERSION,
+  IPAB_BACKGROUND_RETENTION_CAPABILITY,
   IPAB_CHANNEL_DEFAULT_MAX_FRAME_BYTES,
+  IPAB_RETENTION_DEFAULT_TTL_MS,
+  IPAB_RETENTION_MAX_TTL_MS,
+  IPAB_RETENTION_MIN_TTL_MS,
+  IPAB_RETENTION_REASON_MAX_CHARS,
   IPAB_SHUTDOWN_CODE_MAX_CHARS,
   IPAB_SHUTDOWN_GRACE_MAX_MS,
   IPAB_SHUTDOWN_GRACE_MIN_MS,
@@ -14,20 +20,32 @@ import {
   IPAB_CHANNEL_PRE_LISTENER_BUFFER,
   IPAB_EMBED_CHANNEL_NAME,
   IPAB_MCP_CHANNEL_NAME,
+  IPAB_RETENTION_REQUEST_ID_MAX_CHARS,
   IPAB_SHUTDOWN_CODE_PATTERN,
   IPAB_SHUTDOWN_REQUEST_ID_MAX_CHARS,
   IPAB_STATIC_CHANNEL_NAME,
+  SESSION_RETENTION_OWNERS,
+  SHUTDOWN_REQUEST_REASONS,
   isChannelCloseFrame,
   isChannelMessageFrame,
   isIpabAbiErrorCode,
   isReservedIpabChannel,
+  isRetentionReleaseFrame,
+  isRetentionReleaseRequestFrame,
+  isRetentionResponseFrame,
+  isRetentionSetFrame,
+  isRetentionSetRequestFrame,
   isRpcReplyFrame,
   isRpcRequestFrame,
+  isSessionBackgroundRetention,
+  isSessionRetentionOwner,
   isShutdownCancelFrame,
   isShutdownRequestFrame,
   isShutdownRequestReason,
   isShutdownResponseFrame,
   isValidChannelName,
+  isValidRetentionReason,
+  isValidRetentionTtlMs,
   parseAppCapabilityDeclaration,
   sanitizeShutdownCode,
   sanitizeShutdownReason,
@@ -358,9 +376,15 @@ describe(
         "daemon_shutdown",
         "embed_parent_cleanup",
         "host_cancel",
+        "resource_pressure",
       ] as const;
 
+      expect(SHUTDOWN_REQUEST_REASONS.size).toBe(reasons.length);
+      expect(SHUTDOWN_REQUEST_REASONS.has("resource_pressure")).toBe(true);
+      expect(SHUTDOWN_REQUEST_REASONS.has("unknown_reason")).toBe(false);
+
       for (const reason of reasons) {
+        expect(SHUTDOWN_REQUEST_REASONS.has(reason)).toBe(true);
         expect(isShutdownRequestReason(reason)).toBe(true);
         const minGraceFrame = {
           version: 1,
@@ -582,6 +606,380 @@ describe(
           code: sanitizedCode,
         }),
       ).toBe(true);
+    });
+  },
+);
+
+describe(
+  "TC-01: background retention ABI v1 constants, frames, and guards",
+  { tags: ["unit"] },
+  () => {
+    const validLease = {
+      active: true as const,
+      reason: "Indexing local workspace",
+      owner: "app" as const,
+      grantedAt: "2026-12-17T00:00:00.000Z",
+      updatedAt: "2026-12-17T00:05:00.000Z",
+      expiresAt: "2026-12-17T00:35:00.000Z",
+      ttlMs: 1_800_000,
+    };
+
+    it("exports ABI v1 background retention constants and owner helpers", () => {
+      expect(IPAB_ABI_VERSION).toBe(1);
+      expect(IPAB_BACKGROUND_RETENTION_CAPABILITY).toBe("background-retention");
+      expect(IPAB_RETENTION_REASON_MAX_CHARS).toBe(256);
+      expect(IPAB_RETENTION_MIN_TTL_MS).toBe(1_000);
+      expect(IPAB_RETENTION_DEFAULT_TTL_MS).toBe(1_800_000);
+      expect(IPAB_RETENTION_MAX_TTL_MS).toBe(86_400_000);
+      expect(IPAB_RETENTION_REQUEST_ID_MAX_CHARS).toBe(128);
+      expect(SESSION_RETENTION_OWNERS.has("app")).toBe(true);
+      expect(SESSION_RETENTION_OWNERS.has("operator")).toBe(true);
+      expect(SESSION_RETENTION_OWNERS.size).toBe(2);
+      expect(isSessionRetentionOwner("app")).toBe(true);
+      expect(isSessionRetentionOwner("operator")).toBe(true);
+      expect(isSessionRetentionOwner("system")).toBe(false);
+      expect(isSessionRetentionOwner(null)).toBe(false);
+      expect(isRetentionSetRequestFrame).toBe(isRetentionSetFrame);
+      expect(isRetentionReleaseRequestFrame).toBe(isRetentionReleaseFrame);
+    });
+
+    it("validates retention reason and ttlMs helper boundaries", () => {
+      expect(isValidRetentionReason("Indexing workspace")).toBe(true);
+      expect(isValidRetentionReason("a".repeat(256))).toBe(true);
+      expect(isValidRetentionReason("  valid reason  ")).toBe(true);
+      for (const badReason of [
+        "",
+        "   ",
+        "\t",
+        "line1\nline2",
+        "bad\x00null",
+        "bad\x7fdel",
+        "bad\u0085c1",
+        "r".repeat(257),
+        123,
+        null,
+      ]) {
+        expect(isValidRetentionReason(badReason)).toBe(false);
+      }
+
+      expect(isValidRetentionTtlMs(1_000)).toBe(true);
+      expect(isValidRetentionTtlMs(1_800_000)).toBe(true);
+      expect(isValidRetentionTtlMs(86_400_000)).toBe(true);
+      expect(isValidRetentionTtlMs(604_800_000, 604_800_000)).toBe(true);
+      for (const badTtl of [
+        0,
+        -1,
+        -1_000,
+        999,
+        1_000.5,
+        Number.NaN,
+        Number.POSITIVE_INFINITY,
+        86_400_001,
+        Number.MAX_SAFE_INTEGER + 1,
+        "30000",
+        null,
+      ]) {
+        expect(isValidRetentionTtlMs(badTtl)).toBe(false);
+      }
+      expect(isValidRetentionTtlMs(60_001, 60_000)).toBe(false);
+      expect(isValidRetentionTtlMs(1_000, 999)).toBe(false);
+      expect(isValidRetentionTtlMs(1_000, Number.NaN)).toBe(false);
+    });
+
+    it("accepts valid lifecycle.retention.set frames and rejects invalid boundary payloads", () => {
+      const validFrames = [
+        {
+          version: 1,
+          kind: "lifecycle.retention.set",
+          requestId: "ret-1",
+          reason: "Indexing workspace",
+        },
+        {
+          version: 1,
+          kind: "lifecycle.retention.set",
+          requestId: "r".repeat(128),
+          reason: "a".repeat(256),
+          ttlMs: 1_000,
+        },
+        {
+          version: 1,
+          kind: "lifecycle.retention.set",
+          requestId: "ret-max",
+          reason: "Long batch sync",
+          ttlMs: 86_400_000,
+        },
+      ];
+
+      for (const frame of validFrames) {
+        expect(isRetentionSetFrame(frame)).toBe(true);
+        expect(isRetentionSetRequestFrame(frame)).toBe(true);
+        expect(isRetentionReleaseFrame(frame)).toBe(false);
+        expect(isRetentionResponseFrame(frame)).toBe(false);
+        expect(isShutdownRequestFrame(frame)).toBe(false);
+      }
+
+      expect(
+        isRetentionSetFrame(
+          {
+            version: 1,
+            kind: "lifecycle.retention.set",
+            requestId: "ret-custom",
+            reason: "Multi-day sync",
+            ttlMs: 172_800_000,
+          },
+          604_800_000,
+        ),
+      ).toBe(true);
+
+      const base = {
+        version: 1,
+        kind: "lifecycle.retention.set",
+        requestId: "ret-1",
+        reason: "Indexing workspace",
+        ttlMs: 30_000,
+      };
+
+      const invalidFrames: unknown[] = [
+        null,
+        undefined,
+        "frame",
+        [],
+        new Date(),
+        { ...base, version: 2 },
+        { ...base, version: "1" },
+        { ...base, kind: "lifecycle.retention.release" },
+        { ...base, requestId: "" },
+        { ...base, requestId: "   " },
+        { ...base, requestId: "x".repeat(129) },
+        { ...base, requestId: "req\n1" },
+        { ...base, requestId: 42 },
+        { ...base, reason: "" },
+        { ...base, reason: "   " },
+        { ...base, reason: "index\nworkspace" },
+        { ...base, reason: "index\x00workspace" },
+        { ...base, reason: "r".repeat(257) },
+        { ...base, reason: 123 },
+        { ...base, ttlMs: 0 },
+        { ...base, ttlMs: -1_000 },
+        { ...base, ttlMs: 999 },
+        { ...base, ttlMs: 1_500.5 },
+        { ...base, ttlMs: Number.NaN },
+        { ...base, ttlMs: Number.POSITIVE_INFINITY },
+        { ...base, ttlMs: 86_400_001 },
+        { ...base, ttlMs: Number.MAX_SAFE_INTEGER + 1 },
+        { ...base, ttlMs: "30000" },
+        { ...base, ttlMs: null },
+      ];
+
+      for (const sample of invalidFrames) {
+        expect(isRetentionSetFrame(sample)).toBe(false);
+      }
+      expect(isRetentionSetFrame({ ...base, ttlMs: 60_001 }, 60_000)).toBe(
+        false,
+      );
+    });
+
+    it("accepts valid lifecycle.retention.release frames and rejects invalid payloads", () => {
+      const validFrames = [
+        {
+          version: 1,
+          kind: "lifecycle.retention.release",
+          requestId: "ret-1",
+        },
+        {
+          version: 1,
+          kind: "lifecycle.retention.release",
+          requestId: "a".repeat(128),
+        },
+      ];
+
+      for (const frame of validFrames) {
+        expect(isRetentionReleaseFrame(frame)).toBe(true);
+        expect(isRetentionReleaseRequestFrame(frame)).toBe(true);
+        expect(isRetentionSetFrame(frame)).toBe(false);
+        expect(isRetentionResponseFrame(frame)).toBe(false);
+      }
+
+      const invalidFrames: unknown[] = [
+        null,
+        undefined,
+        [],
+        {
+          version: 2,
+          kind: "lifecycle.retention.release",
+          requestId: "ret-1",
+        },
+        {
+          version: 1,
+          kind: "lifecycle.retention.set",
+          requestId: "ret-1",
+        },
+        {
+          version: 1,
+          kind: "lifecycle.retention.release",
+        },
+        {
+          version: 1,
+          kind: "lifecycle.retention.release",
+          requestId: "",
+        },
+        {
+          version: 1,
+          kind: "lifecycle.retention.release",
+          requestId: "   ",
+        },
+        {
+          version: 1,
+          kind: "lifecycle.retention.release",
+          requestId: "req\t1",
+        },
+        {
+          version: 1,
+          kind: "lifecycle.retention.release",
+          requestId: "x".repeat(129),
+        },
+        {
+          version: 1,
+          kind: "lifecycle.retention.release",
+          requestId: 123,
+        },
+      ];
+
+      for (const sample of invalidFrames) {
+        expect(isRetentionReleaseFrame(sample)).toBe(false);
+      }
+    });
+
+    it("accepts valid lifecycle.retention.response frames and rejects malformed payloads", () => {
+      const operatorLease = {
+        ...validLease,
+        owner: "operator" as const,
+      };
+      expect(isSessionBackgroundRetention(validLease)).toBe(true);
+      expect(isSessionBackgroundRetention(operatorLease)).toBe(true);
+      expect(
+        isSessionBackgroundRetention(
+          { ...validLease, ttlMs: 604_800_000 },
+          604_800_000,
+        ),
+      ).toBe(true);
+
+      const validResponses = [
+        {
+          version: 1,
+          kind: "lifecycle.retention.response",
+          requestId: "ret-1",
+          ok: true,
+          retention: validLease,
+        },
+        {
+          version: 1,
+          kind: "lifecycle.retention.response",
+          requestId: "ret-2",
+          ok: true,
+          retention: operatorLease,
+        },
+        {
+          version: 1,
+          kind: "lifecycle.retention.response",
+          requestId: "ret-3",
+          ok: true,
+          retention: null,
+        },
+        {
+          version: 1,
+          kind: "lifecycle.retention.response",
+          requestId: "ret-4",
+          ok: true,
+        },
+        {
+          version: 1,
+          kind: "lifecycle.retention.response",
+          requestId: "ret-5",
+          ok: false,
+          code: "RETENTION_OWNED_BY_OPERATOR",
+          error: "Retention lease is currently owned by operator.",
+        },
+        {
+          version: 1,
+          kind: "lifecycle.retention.response",
+          requestId: "ret-6",
+          ok: false,
+          code: "VALIDATION_ERROR",
+          error: "e".repeat(1024),
+        },
+      ];
+
+      for (const frame of validResponses) {
+        expect(isRetentionResponseFrame(frame)).toBe(true);
+        expect(isRetentionSetFrame(frame)).toBe(false);
+        expect(isRetentionReleaseFrame(frame)).toBe(false);
+      }
+
+      const base = {
+        version: 1,
+        kind: "lifecycle.retention.response",
+        requestId: "ret-1",
+        ok: true,
+      };
+
+      const invalidLeases: unknown[] = [
+        "lease",
+        123,
+        [],
+        {},
+        { ...validLease, active: false },
+        { ...validLease, active: "true" },
+        { ...validLease, reason: "" },
+        { ...validLease, reason: "bad\nreason" },
+        { ...validLease, reason: "x".repeat(257) },
+        { ...validLease, owner: "daemon" },
+        { ...validLease, grantedAt: "" },
+        { ...validLease, grantedAt: "not-a-timestamp" },
+        { ...validLease, grantedAt: "2026-12-17T00:00:00.000Z\n" },
+        { ...validLease, updatedAt: "invalid" },
+        { ...validLease, expiresAt: 1700000000000 },
+        { ...validLease, ttlMs: 999 },
+        { ...validLease, ttlMs: 86_400_001 },
+        { ...validLease, ttlMs: 1_500.5 },
+        { ...validLease, forgedExtraField: true },
+      ];
+
+      for (const badLease of invalidLeases) {
+        expect(isSessionBackgroundRetention(badLease)).toBe(false);
+        expect(isRetentionResponseFrame({ ...base, retention: badLease })).toBe(
+          false,
+        );
+      }
+
+      const invalidResponses: unknown[] = [
+        null,
+        undefined,
+        [],
+        { ...base, version: 2 },
+        { ...base, kind: "lifecycle.retention.set" },
+        { version: 1, kind: "lifecycle.retention.response", ok: true },
+        { ...base, requestId: "" },
+        { ...base, requestId: "x".repeat(129) },
+        {
+          version: 1,
+          kind: "lifecycle.retention.response",
+          requestId: "ret-1",
+        },
+        { ...base, ok: "true" },
+        { ...base, ok: 1 },
+        { ...base, ok: null },
+        { ...base, ok: false, error: 123 },
+        { ...base, ok: false, error: "e".repeat(1025) },
+        { ...base, ok: false, code: "" },
+        { ...base, ok: false, code: 123 },
+        { ...base, ok: false, code: "BAD CODE!" },
+        { ...base, ok: false, code: "c".repeat(65) },
+      ];
+
+      for (const sample of invalidResponses) {
+        expect(isRetentionResponseFrame(sample)).toBe(false);
+      }
     });
   },
 );

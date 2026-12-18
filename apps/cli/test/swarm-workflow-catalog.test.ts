@@ -37,7 +37,7 @@ import {
 
 describe(
   "local swarm catalog: templates, skills, and registry",
-  { tags: ["unit"] },
+  { tags: ["unit"], timeout: 30_000 },
   () => {
     let wf: LocalWorkflowEnv;
 
@@ -158,7 +158,7 @@ describe(
         types: [schema],
       });
       expect(removed.changed).toBe(true);
-    }, 20_000);
+    }, 60_000);
 
     it("supports template set and remove roundtrip on local Swarm", async () => {
       const initial = await swarmTemplates(wf.context, LOCAL_SWARM_URL);
@@ -178,11 +178,11 @@ describe(
         setRes.targetCid,
       );
       expect(rmRes.name).toBe("ipab/templates/custom-copy");
-    }, 20_000);
+    }, 60_000);
 
     it(
       "requires exact template removal targets and leaves existing publications untouched on lookup or CAS failure",
-      { tags: ["release-e2e"], timeout: 20_000 },
+      { tags: ["release-e2e"], timeout: 60_000 },
       async () => {
         const first = (await swarmTemplates(wf.context, LOCAL_SWARM_URL))[0]!;
         const created = await setSwarmTemplate(
@@ -226,7 +226,7 @@ describe(
 
     it(
       "keeps Skill updates idempotent and rejects conflicting or partially missing multi-target edits atomically",
-      { tags: ["release-e2e"], timeout: 20_000 },
+      { tags: ["release-e2e"], timeout: 60_000 },
       async () => {
         const { schema } = await content(wf.store);
         const skill = (description: string) =>

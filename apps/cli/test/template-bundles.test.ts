@@ -379,14 +379,8 @@ describe("Data-only Template Bundles", { tags: ["release-e2e"] }, () => {
   });
   it("keeps packaged seeds out of runtime builtin apps and rejects removed builtin references", async () => {
     const builtins = await builtinContent();
-    expect(builtins.apps.every((app) => app.uri.startsWith("builtin://"))).toBe(
-      true,
-    );
-    expect(
-      builtins.apps.some(
-        (app) => app.uri.includes("template") || app.uri.includes("skill"),
-      ),
-    ).toBe(false);
+    expect(Object.keys(builtins)).toEqual(["blocks"]);
+    expect(builtins.blocks.size).toBe(2);
     const offlineEnv = { IPAB_STORE_GATEWAY: "http://127.0.0.1:1" };
     for (const args of [
       ["fs", "get", "builtin:skill.ipab", "--json"],

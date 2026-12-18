@@ -13,12 +13,18 @@ CLI 采用四层 OS 心智模型，共 16 个顶层入口，所有命令组均�
 - **Layer
   4（应用、绑定、模板、Skill、打包与本机运维）**：`app`、`binding`、`template`、`skill`、`bundle`、`store`、`profile`、`config`、`doctor`、`daemon`
 
-内置引用统一使用 `builtin://` URI：
+`builtin://` URI 严格限定为随包分发的内核 Schema：
 
-- 系统控制台引用：`builtin://console`（独立应用，独立安装，不随 CLI 打包；先安装
-  `app.console.car` 并配置 `ipab config set console.cid <CID>` 或
-  `IPAB_CONSOLE_CID` 后可用）
 - 内置 Schema：`builtin://schema/node-app.v1`、`builtin://schema/project-template.v1`
+- 任何 `builtin://<app>` 引用（含历史 `builtin://console`）均明确拒绝并返回
+  `INVALID_BUILTIN_URI`。System Console 作为普通 App 通过
+  `ipab app set console ./app.console.car --swarm local` 安装至
+  `ipab/apps/console`，并以 `ipab exec console` 或 MCP
+  `session_exec({ app: "console", openBrowser: false })` 启动；`console.cid` /
+  `IPAB_CONSOLE_CID` 仅作为精确规范 CID 级本地宿主控制面特权信任锚（授予
+  `daemon.observe`、`session.close`、`session.note.edit` 与
+  `privileged-console` `session.embed`），`ipab/apps/console`
+  名称本身绝不授予特权。
 
 ## 顶层选项与命令级选项规则
 
@@ -70,28 +76,30 @@ ipab doctor --fix --yes
 ipab swarm list
 ipab swarm use work
 ipab swarm use local
-ipab fs search hello
+ipab fs search hello --swarm work
 ipab fs search hello --json
 ipab fs search hello --all-swarms
 ```
 
 `doctor` 只读检查本机状态、HOME 身份、Swarm 登记、随包 IPAB Skill 与可选的
-`system-console`（`console.cid`
-配置与本地块可用性，完全零 Kubo）。仅当任一必填检查项（如 `state`）处于
-`missing` / `invalid` / `blocked`，或任一检查项处于 `invalid` / `blocked`（例如
-`ipab-skill` 检测到非 IPAB 托管的本地冲突），或修复步骤失败时，才返回
-`ready: false` 与退出码 `1`；可选检查项处于 `missing`（如尚未安装 `ipab-skill`
-或未配置可选 `system-console`）仍返回 `ready: true` 与退出码 `0`。
-`doctor --fix` 经授权补齐缺失的本机状态或身份组件，并全局安装或更新随包 IPAB
+`system-console`（`local` Swarm 的 `ipab/apps/console` 安装状态、可选
+`console.cid`
+宿主特权信任锚一致性与本地块可用性，完全零 Kubo）。仅当任一必填检查项（如
+`state`）处于 `missing` / `invalid` / `blocked`，或任一检查项处于 `invalid` /
+`blocked`（例如 `ipab-skill` 检测到非 IPAB
+托管的本地冲突），或修复步骤失败时，才返回 `ready: false` 与退出码
+`1`；可选检查项处于 `missing`（如尚未安装 `ipab-skill` 或未配置可选
+`system-console`）仍返回 `ready: true` 与退出码 `0`。`doctor --fix`
+经授权补齐缺失的本机状态或身份组件，并全局安装或更新随包 IPAB
 Skill（无需先加入 Swarm，不覆盖自定义内容或 Swarm 管理的 Skill）；在非 TTY
 环境下运行 `doctor --fix` 时须显式传入 `--yes`（即 `ipab doctor --fix --yes`）。
 
-`fs search QUERY` 要求必填关键字（1..256 字符）。当前 `fs search`
-面向本地 `local` Swarm 检索（默认检索当前 Swarm，未保存默认时为 `local`；显式传
-`--swarm <hub>` 对远端 Hub Swarm 暂不支持；`--all-swarms`
-会跳过尚未支持全文检索的远端 Hub Swarm 并输出告警，且不能与 `--swarm` 或
-`--current` 同用）。检索匹配路径及直接挂载 Bundle 的
-`title`/`description`，非正文全文搜索——注意经 `fs publish`
+`fs search QUERY`
+要求必填关键字（1..256 字符），默认检索当前 Swarm（未保存默认时为
+`local`；同时支持本地 `local` Swarm 与远端 Hub Swarm）；`--all-swarms`
+检索所有已登记 Swarm，不能与 `--swarm` 或 `--current`
+同用。检索匹配路径及直接挂载
+Bundle 的 `title`/`description`，非正文全文搜索——注意经 `fs publish`
 包装的 Artifact 路径索引的是路径与外层 Artifact 包装元数据（包括
 `--schema`），不索引内层 Content Bundle 的 `title`/`description`。支持
 `--prefix PATH`、`--kind all|bundle|dir|file`、`--schema CID`（支持
@@ -190,7 +198,7 @@ ipab fs cat ipfs://<CID> --raw > output.bin
 `fs get` 通用导出本地副本，支持普通 UnixFS 文件/目录（如 `runs/.../output`）、
 Bundle/Artifact（默认验证并解包，`--raw` 导出原始 Artifact 节点）、`ipfs://`
 CID 与
-`builtin://<app>`。带 `--swarm work`
+`builtin://schema/<name>`。带 `--swarm work`
 获取裸 CID 时，可从指定远端 Swarm 拉取本机缺失块。
 不指定 `-o` / `--output`
 时创建独立临时目录，默认文本输出为
@@ -289,7 +297,7 @@ ipab open ipab://work/notes/hello
 ipab open ./note --no-browser --wait
 ipab open CONTENT_CID --app md-editor --swarm work
 ipab exec --no-browser --swarm work md-editor
-ipab exec --no-browser builtin://console
+ipab exec --no-browser console
 ipab exec --no-browser --wait ./dist/app.car --help
 ipab exec ipab://work/apps/reader CONTENT_CID
 
@@ -307,6 +315,9 @@ ipab session call <session-id> list_items --args '{"limit":10}'
 ipab session call <session-id> save
 ipab session close <session-id>
 ipab session kill <session-id>
+ipab session retain <session-id> --reason "Indexing local workspace" --ttl 1800
+ipab session unretain <session-id>
+ipab session pressure --json
 ipab session rm <session-id>
 ipab session rm <session-id> --delete-output --yes
 ```
@@ -315,10 +326,16 @@ ipab session rm <session-id> --delete-output --yes
   `--browser`，
   传 `--no-browser` 禁用自动弹浏览器，传 `--wait`
   等待退出，Ctrl-C 仅分离不杀进程，传 `--log`
-  记录日志）。`open CONTENT --app <name>` 与 `exec <name>` 均支持按所选 Swarm
-  中已登记的 App 短名（`ipab/apps/<name>`）解析应用（除短名外也支持 CID、
-  `ipab://` URI、本地路径与 `builtin://<app>`）。`exec` 在 `APP`
-  之后的所有参数原样透传给 App（无需 `--`）。
+  记录日志）。`exec` 在 `APP` 之后的所有参数原样透传给 App（无需 `--`）。
+- **统一 App 短名解析**：`ipab exec`、`session_exec`、`ipab open --app`、
+  `session_open(app)`、`ipab app inspect`、`app_inspect`、`ipab binding set`、
+  `binding_set` 均遵循同一解析优先级——显式形态（`ipab://`、`ipfs://<CID>`、
+  精确 CID、显式本地路径 `./`/`../`/绝对路径/`*.car`）最先；合法裸 `<name>`
+  优先解析
+  `ipab/apps/<name>`（绝不被 CLI 当前工作目录同名文件夹劫持）；启动类入口在未显式指定
+  `--swarm`/`swarm` 且默认 Swarm 非 `local` 且未命中时，回退 `local` Swarm 的
+  `ipab/apps/<name>`，仍未命中再回退 CLI 当前目录同名文件夹（若存在）。`builtin://<app>`
+  一律报 `INVALID_BUILTIN_URI`。
 - 新建 Session 直接沿用所属 Run 的规范 UUID（`sessionId === runId`）。
 - 产出自动挂载到 `ipab://local/runs/<YYYY-MM-DD>/<runId>/output`，可用
   `session show`
@@ -351,6 +368,17 @@ ipab session rm <session-id> --delete-output --yes
     `--save`/`--discard`，支持可选 `--publish TARGET`
     将已确认产出发布到目标路径；未确认草稿不会泄漏为最终 `outputCid`）；
   - `session kill` 跨平台强杀卡死进程树（不保存，归因为 `interrupted`）；
+  - `session retain <id> --reason <TEXT> [--ttl <SECONDS>]` /
+    `session unretain <id>`
+    声明或撤销有界 Operator 后台保留租约，保护后台会话免受自动槽位／普通内存回收（MCP 静态工具
+    `session_retention_set`，HTTP `PUT/DELETE /v1/sessions/:id/retention`）；
+  - `session pressure [--refresh] [--json]` 查看槽位占用、三态分级（`foreground`
+    / `background_retained` /
+    `background_reclaimable`）、内存压力、候选回收顺序与最近回收事件（HTTP
+    `GET /v1/sessions/pressure`，并增量透出到 `ipab daemon status` 与 MCP
+    `daemon_status`）；普通配额满额时自动回收脱离前台的后台会话，已配置的
+    `console.cid` 享有 1 个独立于普通配额之外的专用管理槽位，且支持经
+    `ipab config set session.*` 免重启调控策略；
   - `session rm` 清理已结束/中断/崩溃记录（同步清理关联便签与历史；普通清理无需
     `--yes`，仅在传入 `--delete-output` 连带卸载输出挂载且处于非 TTY 时需要
     `--yes`）。
@@ -406,10 +434,12 @@ App 可在 Bundle 内声明可选静态发现元数据 `resources/ipab-discovery
   `app_inspect`：列出或查看 Swarm 中的 App 元数据、发现提示及支持类型（`registry-only`
   App 可直接传完整 App CID 给 `app_inspect`）；
 - `app_set` / `app_rm`：在 `ipab/apps/<name>` 登记、更新或移除 App（`app_set` 的
-  `appRef` 支持 CID、`ipab://`、`builtin://` 及本地 `.car`
-  / 目录路径，CAS 参数统一为 `expectedCid`）；
+  `appRef` 支持 CID、`ipab://` 及本地 `.car` / 目录路径，不支持
+  `builtin://<app>`，CAS 参数统一为 `expectedCid`）；
 - `binding_list` / `binding_inspect` / `binding_resolve` / `binding_set` /
-  `binding_rm`：列出、详查、解析、设置或移除 Schema → App 默认绑定；
+  `binding_rm`：列出、详查、解析、设置或移除 Schema →
+  App 默认绑定（`binding_set` 的 `appRef` 支持裸 `<name>`、CID、`ipab://`
+  或显式本地路径）；
 - `template_list` / `template_inspect` / `template_set` / `template_rm` 与
   `skill_list` / `skill_get` / `skill_set` / `skill_rm` /
   `skill_sync`：模板与 Skill 的查询、登记、移除与同步；
@@ -431,8 +461,10 @@ ipab binding rm SCHEMA_CID --swarm work
 `binding` 管理 Swarm 中的 Schema → App 默认关联（默认路径为
 `ipab/bindings`，省略 `--swarm`
 时使用默认 Swarm）。`SCHEMA` 支持精确 Schema CID 或
-`builtin://schema/<name>`；`APP` 支持已登记的 `ipab/apps/<name>`、App CID、
-Swarm URI、本地 CAR、已组装目录或 `builtin://<app>`。`binding list --all`
+`builtin://schema/<name>`；`APP` 按统一 App 引用顺序支持显式形态（`ipab://`、
+`ipfs://<CID>`、App CID、显式本地 CAR 或已组装目录）与裸短名 `<name>`（优先解析
+`ipab/apps/<name>`；`builtin://<app>` 返回
+`INVALID_BUILTIN_URI`）。`binding list --all`
 同时展示候选 App 声明但尚未设置默认绑定的类型；`binding resolve`
 预检默认解析结果，`binding inspect` 按需展开完整 JSON Schema、备选 App 与
 Type Skill 摘要。替换已有绑定须加 `--replace`。
@@ -531,12 +563,16 @@ ipab daemon run
   `ipab daemon run`，后台生命周期对称提供
   `start`（幂等）、`stop`（优雅排干退出）、`restart`、`status`（只读不自动拉起，未运行时返回退出码
   `1`）。
-- 系统控制台（查看 runs、sessions、connections、storage、diagnostics）：先从
-  `silvermoon-work/ipab-apps` Releases 导入 `app.console.car` 并配置
-  `ipab config set console.cid <CID>`（或环境变量 `IPAB_CONSOLE_CID`），再运行
-  `ipab exec builtin://console`；MCP 宿主通过
-  `session_exec({ app: "builtin://console", openBrowser: false })`
-  打开。未配置时返回 `CONSOLE_NOT_CONFIGURED`。
+- 系统控制台（查看 runs、sessions、connections、storage、diagnostics）：从
+  `silvermoon-work/ipab-apps` Releases 下载 `app.console.car` 并作为普通 App
+  安装到 `local`
+  Swarm（`ipab app set console ./app.console.car --swarm local`）；
+  如需授予该精确规范 CID 本地宿主控制面特权（`daemon.observe`、
+  `session.close`、`session.note.edit` 与 `privileged-console`
+  `session.embed`），再显式配置 `ipab config set console.cid <CID>`（或环境变量
+  `IPAB_CONSOLE_CID`——`ipab/apps/console` 名称本身绝不授予特权）。随后直接运行
+  `ipab exec console`，或在 MCP 宿主中通过
+  `session_exec({ app: "console", openBrowser: false })` 打开。
 - **退出码契约**：`0` 成功，`1` 运行时错误（含 `daemon status`/`stop`
   未运行、`session call` 返回工具错误），
   `2` 参数/语法/用法错误，`3` CAS、命名或版本冲突（含 `fs publish` 路径/CAS

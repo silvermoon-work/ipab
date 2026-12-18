@@ -8,7 +8,6 @@ import {
   isBuiltinReference,
   parseBuiltinUri,
 } from "./builtin-uri.js";
-import type { BuiltinAppEntry } from "./builtins.js";
 import {
   LOCAL_SWARM_ALIAS,
   LOCAL_SWARM_URL,
@@ -229,9 +228,9 @@ export class State {
   readonly identity: string;
   readonly directory: string;
   private transactionDepth = 0;
+  private searchFtsReady = false;
   constructor(
     directory: string,
-    private readonly builtins: readonly BuiltinAppEntry[] = [],
     env: NodeJS.ProcessEnv = process.env,
     wrapDb?: (db: DatabaseSync) => DatabaseSync,
   ) {
@@ -268,6 +267,17 @@ export class State {
       CREATE TABLE IF NOT EXISTS swarm_search_entries (swarm TEXT NOT NULL, path TEXT NOT NULL, cid TEXT NOT NULL, kind TEXT NOT NULL, title TEXT, description TEXT, schema_cid TEXT, path_lower TEXT NOT NULL, title_lower TEXT, description_lower TEXT, PRIMARY KEY (swarm,path));
       CREATE INDEX IF NOT EXISTS idx_swarm_search_entries_swarm_kind ON swarm_search_entries (swarm,kind);
       CREATE INDEX IF NOT EXISTS idx_swarm_search_entries_swarm_schema ON swarm_search_entries (swarm,schema_cid);
+      CREATE VIRTUAL TABLE IF NOT EXISTS swarm_search_fts USING fts5(path_lower, title_lower, description_lower, content='swarm_search_entries', content_rowid='rowid', tokenize='trigram');
+      CREATE TRIGGER IF NOT EXISTS swarm_search_entries_ai AFTER INSERT ON swarm_search_entries BEGIN
+        INSERT INTO swarm_search_fts(rowid, path_lower, title_lower, description_lower) VALUES (new.rowid, new.path_lower, new.title_lower, new.description_lower);
+      END;
+      CREATE TRIGGER IF NOT EXISTS swarm_search_entries_ad AFTER DELETE ON swarm_search_entries BEGIN
+        INSERT INTO swarm_search_fts(swarm_search_fts, rowid, path_lower, title_lower, description_lower) VALUES ('delete', old.rowid, old.path_lower, old.title_lower, old.description_lower);
+      END;
+      CREATE TRIGGER IF NOT EXISTS swarm_search_entries_au AFTER UPDATE ON swarm_search_entries BEGIN
+        INSERT INTO swarm_search_fts(swarm_search_fts, rowid, path_lower, title_lower, description_lower) VALUES ('delete', old.rowid, old.path_lower, old.title_lower, old.description_lower);
+        INSERT INTO swarm_search_fts(rowid, path_lower, title_lower, description_lower) VALUES (new.rowid, new.path_lower, new.title_lower, new.description_lower);
+      END;
       CREATE TABLE IF NOT EXISTS runs (id TEXT PRIMARY KEY, value TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS holds (owner TEXT PRIMARY KEY, value TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS local_swarm (id INTEGER PRIMARY KEY CHECK (id = 1), head_cid TEXT NOT NULL, value_cid TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
@@ -555,6 +565,7 @@ export class State {
       const entry = this.registeredSwarm(reference);
       this.db.prepare("DELETE FROM swarms WHERE cid=?").run(entry.cid);
       this.deleteSwarmCache(entry.cid);
+      this.deleteSearchIndex(entry.cid);
       if (this.config({ includeSecrets: false })["swarm.default"] === entry.cid)
         this.resetConfig("swarm.default");
       return entry.cid;
@@ -584,6 +595,64 @@ export class State {
   private deleteSwarmCache(swarm: string): void {
     this.db.prepare("DELETE FROM swarm_headers WHERE swarm=?").run(swarm);
   }
+  private ensureSearchFts(): void {
+    if (this.searchFtsReady) return;
+    const exists = this.db
+      .prepare(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'swarm_search_fts'",
+      )
+      .get();
+    if (!exists) {
+      this.transaction(() => {
+        this.db.exec(`
+          CREATE VIRTUAL TABLE IF NOT EXISTS swarm_search_fts USING fts5(path_lower, title_lower, description_lower, content='swarm_search_entries', content_rowid='rowid', tokenize='trigram');
+          CREATE TRIGGER IF NOT EXISTS swarm_search_entries_ai AFTER INSERT ON swarm_search_entries BEGIN
+            INSERT INTO swarm_search_fts(rowid, path_lower, title_lower, description_lower) VALUES (new.rowid, new.path_lower, new.title_lower, new.description_lower);
+          END;
+          CREATE TRIGGER IF NOT EXISTS swarm_search_entries_ad AFTER DELETE ON swarm_search_entries BEGIN
+            INSERT INTO swarm_search_fts(swarm_search_fts, rowid, path_lower, title_lower, description_lower) VALUES ('delete', old.rowid, old.path_lower, old.title_lower, old.description_lower);
+          END;
+          CREATE TRIGGER IF NOT EXISTS swarm_search_entries_au AFTER UPDATE ON swarm_search_entries BEGIN
+            INSERT INTO swarm_search_fts(swarm_search_fts, rowid, path_lower, title_lower, description_lower) VALUES ('delete', old.rowid, old.path_lower, old.title_lower, old.description_lower);
+            INSERT INTO swarm_search_fts(rowid, path_lower, title_lower, description_lower) VALUES (new.rowid, new.path_lower, new.title_lower, new.description_lower);
+          END;
+          INSERT INTO swarm_search_fts(swarm_search_fts) VALUES('rebuild');
+        `);
+      });
+    }
+    this.searchFtsReady = true;
+  }
+  deleteSearchIndex(swarm: string): void {
+    this.ensureSearchFts();
+    this.transaction(() => {
+      this.db
+        .prepare("DELETE FROM swarm_search_entries WHERE swarm = ?")
+        .run(swarm);
+      this.db
+        .prepare("DELETE FROM swarm_search_state WHERE swarm = ?")
+        .run(swarm);
+    });
+  }
+  deleteSearchIndexByPrefix(prefix: string): void {
+    this.ensureSearchFts();
+    this.transaction(() => {
+      const escaped = prefix
+        .replaceAll("\\", "\\\\")
+        .replaceAll("%", "\\%")
+        .replaceAll("_", "\\_");
+      const pattern = `${escaped}%`;
+      this.db
+        .prepare(
+          "DELETE FROM swarm_search_entries WHERE swarm LIKE ? ESCAPE '\\'",
+        )
+        .run(pattern);
+      this.db
+        .prepare(
+          "DELETE FROM swarm_search_state WHERE swarm LIKE ? ESCAPE '\\'",
+        )
+        .run(pattern);
+    });
+  }
   searchIndexState(swarm: string): SearchIndexState | null {
     const row = this.db
       .prepare(
@@ -597,6 +666,7 @@ export class State {
     };
   }
   applySearchIndexDelta(swarm: string, delta: SearchIndexDelta): void {
+    this.ensureSearchFts();
     this.transaction(() => {
       if (delta.fullReset) {
         this.db
@@ -644,25 +714,33 @@ export class State {
     swarm: string,
     params: SearchIndexQuery,
   ): SearchIndexQueryResult | null {
-    this.db.exec("BEGIN");
-    try {
+    this.ensureSearchFts();
+    return this.readTransaction(() => {
       const stateRow = this.db
         .prepare(
           "SELECT head_cid, indexed_at FROM swarm_search_state WHERE swarm = ?",
         )
         .get(swarm);
       if (!stateRow) {
-        this.db.exec("COMMIT");
         return null;
       }
       const needle = params.q.toLowerCase();
-      const conditions: string[] = [
-        "swarm = ?",
-        "(instr(path_lower, ?) > 0 OR (title_lower IS NOT NULL AND instr(title_lower, ?) > 0) OR (description_lower IS NOT NULL AND instr(description_lower, ?) > 0))",
-      ];
-      const whereValues: (string | number)[] = [swarm, needle, needle, needle];
+      const useFts = [...needle].length >= 3;
+      const conditions: string[] = ["e.swarm = ?"];
+      const whereValues: (string | number)[] = [swarm];
+      if (useFts) {
+        const ftsMatch = `"${needle.replaceAll('"', '""')}"`;
+        conditions.push(
+          "e.rowid IN (SELECT rowid FROM swarm_search_fts WHERE swarm_search_fts MATCH ?)",
+        );
+        whereValues.push(ftsMatch);
+      }
+      conditions.push(
+        "(instr(e.path_lower, ?) > 0 OR (e.title_lower IS NOT NULL AND instr(e.title_lower, ?) > 0) OR (e.description_lower IS NOT NULL AND instr(e.description_lower, ?) > 0))",
+      );
+      whereValues.push(needle, needle, needle);
       if (params.prefix !== undefined) {
-        conditions.push("(path = ? OR (path >= ? AND path < ?))");
+        conditions.push("(e.path = ? OR (e.path >= ? AND e.path < ?))");
         whereValues.push(
           params.prefix,
           `${params.prefix}/`,
@@ -670,37 +748,31 @@ export class State {
         );
       }
       if (params.kind !== "all") {
-        conditions.push("kind = ?");
+        conditions.push("e.kind = ?");
         whereValues.push(params.kind);
       }
       if (params.schemaCid !== undefined) {
-        conditions.push("schema_cid = ?");
+        conditions.push("e.schema_cid = ?");
         whereValues.push(params.schemaCid);
       }
       const whereSql = conditions.join(" AND ");
-      const countRow = this.db
-        .prepare(
-          `SELECT COUNT(*) AS total FROM swarm_search_entries WHERE ${whereSql}`,
-        )
-        .get(...whereValues);
-      const total = Number(countRow?.total ?? 0);
       const needleLen = needle.length;
       const rows = this.db
         .prepare(
-          `SELECT path, cid, kind, title, description, schema_cid
-           FROM swarm_search_entries
+          `SELECT e.path, e.cid, e.kind, e.title, e.description, e.schema_cid, COUNT(*) OVER() AS total_count
+           FROM swarm_search_entries e
            WHERE ${whereSql}
            ORDER BY
              CASE
-               WHEN path_lower = ? THEN 0
-               WHEN substr(path_lower, 1, ?) = ? THEN 1
-               WHEN title_lower IS NOT NULL AND title_lower = ? THEN 2
-               WHEN title_lower IS NOT NULL AND substr(title_lower, 1, ?) = ? THEN 3
-               WHEN instr(path_lower, ?) > 0 THEN 4
-               WHEN title_lower IS NOT NULL AND instr(title_lower, ?) > 0 THEN 5
+               WHEN e.path_lower = ? THEN 0
+               WHEN substr(e.path_lower, 1, ?) = ? THEN 1
+               WHEN e.title_lower IS NOT NULL AND e.title_lower = ? THEN 2
+               WHEN e.title_lower IS NOT NULL AND substr(e.title_lower, 1, ?) = ? THEN 3
+               WHEN instr(e.path_lower, ?) > 0 THEN 4
+               WHEN e.title_lower IS NOT NULL AND instr(e.title_lower, ?) > 0 THEN 5
                ELSE 6
              END ASC,
-             path ASC
+             e.path ASC
            LIMIT ? OFFSET ?`,
         )
         .all(
@@ -716,7 +788,19 @@ export class State {
           params.limit,
           params.offset,
         );
-      this.db.exec("COMMIT");
+      let total: number;
+      if (rows.length > 0) {
+        total = Number(rows[0]!.total_count ?? 0);
+      } else if (params.offset === 0) {
+        total = 0;
+      } else {
+        const countRow = this.db
+          .prepare(
+            `SELECT COUNT(*) AS total FROM swarm_search_entries e WHERE ${whereSql}`,
+          )
+          .get(...whereValues);
+        total = Number(countRow?.total ?? 0);
+      }
       const matches: SearchIndexMatch[] = rows.map((row) => {
         const kind = String(row.kind) as SearchEntryKind;
         const match: SearchIndexMatch = {
@@ -744,10 +828,7 @@ export class State {
         total,
         matches,
       };
-    } catch (error) {
-      this.db.exec("ROLLBACK");
-      throw error;
-    }
+    });
   }
   resolve(value: string, schema = false): string {
     try {
@@ -758,31 +839,15 @@ export class State {
       } catch {
         if (isBuiltinReference(value)) {
           const parsed = parseBuiltinUri(value)!;
-          if (parsed.kind === "app") {
-            const entry = this.builtinApp(parsed.uri);
-            if (entry) {
-              if (schema) return entry.schemaCid;
-              return exactCid(entry.cid, schema);
-            }
-          } else {
-            const schemaCid = BUILTIN_SCHEMA_CIDS.get(parsed.uri);
-            if (schemaCid) return exactCid(schemaCid, schema);
-          }
+          const schemaCid = BUILTIN_SCHEMA_CIDS.get(parsed.uri);
+          if (schemaCid) return exactCid(schemaCid, schema);
         }
         throw new HostError(
-          `Unknown CID or packaged builtin reference "${value}". Local content aliases are unsupported; use an exact CID, builtin://<app>, builtin://schema/<name>, or a Swarm IPAB URI.`,
+          `Unknown CID or packaged builtin Schema reference "${value}". Local content aliases are unsupported; use an exact CID, builtin://schema/<name>, or a Swarm IPAB URI.`,
         );
       }
       throw error;
     }
-  }
-  builtinApps(): BuiltinAppEntry[] {
-    return [...this.builtins];
-  }
-  builtinApp(uriOrName: string): BuiltinAppEntry | undefined {
-    return this.builtins.find(
-      (entry) => entry.uri === uriOrName || entry.name === uriOrName,
-    );
   }
   runs(): RunRecord[] {
     return this.db

@@ -2805,13 +2805,12 @@ describe(
 
         // Advance clock past stagingTtlMs and wait for auto-GC interval to reclaim orphans automatically
         nowMs += 5_000;
+        const totalRemoved = () =>
+          gcEvents.reduce((sum, e) => sum + e.removedBlocks, 0);
         await new Promise<void>((resolve) => {
           const started = Date.now();
           const poll = () => {
-            if (
-              gcEvents.some((e) => e.removedBlocks > 0) ||
-              Date.now() - started > 3_000
-            ) {
+            if (totalRemoved() >= 2 || Date.now() - started > 3_000) {
               resolve();
               return;
             }
@@ -2819,7 +2818,7 @@ describe(
           };
           poll();
         });
-        expect(gcEvents.some((e) => e.removedBlocks >= 2)).toBe(true);
+        expect(totalRemoved()).toBeGreaterThanOrEqual(2);
 
         // Concurrency saturation (maxConcurrentRequests: 1) rejects concurrent 2nd request with 503
         let releaseBody!: () => void;

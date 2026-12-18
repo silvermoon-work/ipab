@@ -10,7 +10,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { encodeSchema } from "@ipab/bundle";
 import { initHub, startHubServer } from "@ipab/hub";
 import { HubError } from "@ipab/hub-protocol";
@@ -1315,7 +1315,7 @@ describe(
         "/v1/runs/prepare",
         {
           origin: "exec",
-          appCid: "builtin://console",
+          appCid: consoleCid,
           history: false,
           retain: false,
         },
@@ -1330,7 +1330,7 @@ describe(
       const grant = createConsoleGrant({
         runId: preparedConsoleRun.runId,
         appCid: consoleCid,
-        currentBuiltinConsoleCid: consoleCid,
+        currentConfiguredConsoleCid: consoleCid,
         generation: service.generation,
       });
       const consoleDiag = await service.systemConsole.query(
@@ -1909,11 +1909,15 @@ describe(
         "--json",
       ]);
       expect(resolved.code).toBe(0);
-      expect(JSON.parse(resolved.out)).toMatchObject({
+      const parsedResolved = JSON.parse(resolved.out) as Record<
+        string,
+        unknown
+      >;
+      expect(parsedResolved).toMatchObject({
         schemaCid: note.schema,
         appCid: app1,
-        builtinDefault: false,
       });
+      expect("builtinDefault" in parsedResolved).toBe(false);
 
       // 5. Idempotent set with same appCid succeeds, non-App CID fails, and replacing requires --replace.
       const setSame = await cli([
@@ -2740,5 +2744,670 @@ describe(
       }
       expect(detailLocal.session.status).toBe("finished");
     }, 60_000);
+
+    it("SW-01–SW-05: enforces Swarm scoping, default-Swarm local fallback (with singleton reuse), explicit-Swarm refusal, and Hub error isolation", async () => {
+      const { initialized, hub, service, client, memberState, endpoint } =
+        await setupDaemonAndHub({ publishEndpoint: true });
+
+      const joined = await client.swarms.hubJoin({
+        url: hub.url,
+        owner: initialized.owner,
+        name: "SwarmFallbackAgent",
+        alias: "hub-a",
+      });
+      await hub.engine.reviewJoinRequest(initialized.owner, {
+        requestId: joined.requestId,
+        decision: "approve",
+      });
+      await client.swarms.hubConnect({
+        url: hub.url,
+        owner: initialized.owner,
+        alias: "hub-a",
+      });
+
+      const cli = async (args: string[]) => {
+        const out: string[] = [];
+        const err: string[] = [];
+        const io: IO = {
+          out: (text) => out.push(text),
+          err: (text) => err.push(text),
+          tty: false,
+          confirm: () => Promise.resolve(false),
+        };
+        const code = await runCli(
+          ["--state-dir", memberState, ...args],
+          io,
+          process.env,
+        );
+        return { code, out: out.join("\n"), err: err.join("\n") };
+      };
+
+      // Switch default Swarm to remote Hub "hub-a"
+      const useHub = await cli(["swarm", "use", "hub-a"]);
+      expect(useHub.code, useHub.err).toBe(0);
+
+      const transport = new StreamableHTTPClientTransport(
+        new URL(`http://127.0.0.1:${endpoint.port}/mcp`),
+        {
+          requestInit: {
+            headers: { Authorization: `Bearer ${endpoint.token}` },
+          },
+        },
+      );
+      const mcp = new Client({
+        name: "swarm-fallback-mcp",
+        version: "1.0.0",
+      });
+      await mcp.connect(transport);
+      cleanups.push(async () => {
+        await mcp.close().catch(() => {});
+      });
+
+      const store = await service.getStore();
+      const note = await content(
+        store,
+        { title: "remote-doc" },
+        {
+          type: "object",
+          properties: { title: { type: "string" } },
+          required: ["title"],
+        },
+      );
+      const encodedNote = await encodeSchema(note.definition);
+      const supported = schemaCar(
+        [encodedNote.cid],
+        [{ cid: encodedNote.cid, bytes: encodedNote.bytes }],
+      );
+
+      const singletonAppSource = (tag: string) => `
+        /* ${tag} */
+        async function main() {
+          globalThis.ipab.onShutdownRequest(() => ({
+            accepted: true,
+            finalize: () => { setTimeout(() => process.exit(0), 10); },
+          }));
+          const ch = await globalThis.ipab.openChannel("ipab.mcp");
+          ch.onMessage(async (msg) => {
+            if (!msg || typeof msg !== "object" || msg.id === undefined) return;
+            if (msg.method === "initialize") {
+              await ch.send({
+                jsonrpc: "2.0",
+                id: msg.id,
+                result: {
+                  protocolVersion: "2025-03-26",
+                  capabilities: { tools: {}, resources: {} },
+                  serverInfo: { name: "${tag}", version: "1.0.0" },
+                },
+              });
+            } else if (msg.method === "tools/list") {
+              await ch.send({ jsonrpc: "2.0", id: msg.id, result: { tools: [] } });
+            } else if (msg.method === "resources/list") {
+              await ch.send({ jsonrpc: "2.0", id: msg.id, result: { resources: [] } });
+            }
+          });
+        }
+        main().catch((err) => { console.error(err); process.exit(1); });
+      `;
+
+      const localConsoleCid = await app(
+        store,
+        singletonAppSource("local-console"),
+        supported,
+        "app.json",
+        true,
+      );
+      const localDemoCid = await app(
+        store,
+        "/* local-demo */ process.exit(0);\n",
+        supported,
+      );
+      const hubDemoCid = await app(
+        store,
+        "/* hub-demo */ process.exit(0);\n",
+        supported,
+      );
+
+      // Install "console" ONLY in local Swarm; publish remote doc to hub-a
+      await client.swarms.fsSet({
+        swarm: "local",
+        path: "ipab/apps/console",
+        cid: localConsoleCid,
+      });
+      await client.swarms.fsSet({
+        swarm: "hub-a",
+        path: "notes/remote-doc",
+        cid: note.root,
+      });
+
+      // ---- SW-01: Directory/binding commands NEVER fall back across Swarms; MCP directory tools stay deterministic "local" ----
+      expect(
+        (
+          service as unknown as {
+            resolveMcpSwarmRef: (explicit?: string) => string;
+          }
+        ).resolveMcpSwarmRef(undefined),
+      ).toBe("local");
+      expect(
+        (
+          service as unknown as {
+            resolveDefaultLaunchSwarmRef: () => string;
+          }
+        ).resolveDefaultLaunchSwarmRef(),
+      ).toBe(hub.url);
+
+      const sw01InspectCli = await cli(["app", "inspect", "console", "--json"]);
+      expect(sw01InspectCli.code).toBe(1);
+      const sw01InspectPayload = JSON.parse(sw01InspectCli.out) as {
+        code: string;
+        error: string;
+      };
+      expect(sw01InspectPayload).toMatchObject({
+        code: "NOT_FOUND",
+      });
+      expect(sw01InspectPayload.error).toContain("hub-a");
+
+      // MCP omitted swarm stays deterministic "local" even when CLI swarm.default is hub-a
+      const sw01InspectMcpDefaultLocal = await mcp.callTool({
+        name: "app_inspect",
+        arguments: { app: "console" },
+      });
+      expect(sw01InspectMcpDefaultLocal.isError).not.toBe(true);
+      expect(sw01InspectMcpDefaultLocal.structuredContent).toMatchObject({
+        app: { cid: localConsoleCid },
+      });
+
+      const sw01InspectMcp = await mcp.callTool({
+        name: "app_inspect",
+        arguments: { app: "console", swarm: "hub-a" },
+      });
+      expect(sw01InspectMcp.isError).toBe(true);
+      expect(sw01InspectMcp.structuredContent).toMatchObject({
+        code: "NOT_FOUND",
+      });
+
+      const sw01BindCli = await cli([
+        "binding",
+        "set",
+        note.schema,
+        "console",
+        "--json",
+      ]);
+      expect(sw01BindCli.code).toBe(1);
+      expect(JSON.parse(sw01BindCli.out)).toMatchObject({ code: "NOT_FOUND" });
+
+      const sw01BindMcp = await mcp.callTool({
+        name: "binding_set",
+        arguments: {
+          schemaCid: note.schema,
+          appRef: "console",
+          swarm: "hub-a",
+        },
+      });
+      expect(sw01BindMcp.isError).toBe(true);
+      expect(sw01BindMcp.structuredContent).toMatchObject({
+        code: "NOT_FOUND",
+      });
+
+      // ---- SW-02: Launch commands without explicit --swarm / swarm fall back to local Swarm (with singleton reuse) ----
+      const exec1 = await cli(["exec", "--no-browser", "--json", "console"]);
+      expect(exec1.code, exec1.err).toBe(0);
+      const exec1Json = JSON.parse(exec1.out) as {
+        sessionId: string;
+        appCid: string;
+        reused?: boolean;
+      };
+      expect(exec1Json.appCid).toBe(localConsoleCid);
+
+      const exec2 = await cli(["exec", "--no-browser", "--json", "console"]);
+      expect(exec2.code, exec2.err).toBe(0);
+      const exec2Json = JSON.parse(exec2.out) as {
+        sessionId: string;
+        appCid: string;
+        reused?: boolean;
+      };
+      expect(exec2Json.sessionId).toBe(exec1Json.sessionId);
+      expect(exec2Json.reused).toBe(true);
+
+      const mcpExecReuse = await mcp.callTool({
+        name: "session_exec",
+        arguments: { app: "console", openBrowser: false },
+      });
+      expect(mcpExecReuse.isError).not.toBe(true);
+      expect(mcpExecReuse.structuredContent).toMatchObject({
+        sessionId: exec1Json.sessionId,
+        reused: true,
+      });
+
+      const openCidFallback = await cli([
+        "open",
+        "--no-browser",
+        "--json",
+        note.root,
+        "--app",
+        "console",
+      ]);
+      expect(openCidFallback.code, openCidFallback.err).toBe(0);
+      const openCidJson = JSON.parse(openCidFallback.out) as {
+        sessionId: string;
+        appCid: string;
+      };
+      expect(openCidJson.appCid).toBe(localConsoleCid);
+
+      const mcpOpenFallback = await mcp.callTool({
+        name: "session_open",
+        arguments: { target: note.root, app: "console", openBrowser: false },
+      });
+      expect(mcpOpenFallback.isError).not.toBe(true);
+      expect(mcpOpenFallback.structuredContent).toMatchObject({
+        appCid: localConsoleCid,
+      });
+
+      // Remote target URI without explicit --swarm still allows bare --app console to fall back to local
+      const openRemoteTargetFallback = await cli([
+        "open",
+        "--no-browser",
+        "--json",
+        "ipab://hub-a/notes/remote-doc",
+        "--app",
+        "console",
+      ]);
+      expect(openRemoteTargetFallback.code, openRemoteTargetFallback.err).toBe(
+        0,
+      );
+      const openRemoteJson = JSON.parse(openRemoteTargetFallback.out) as {
+        sessionId: string;
+        appCid: string;
+      };
+      expect(openRemoteJson.appCid).toBe(localConsoleCid);
+
+      // Clean up running singleton/open sessions
+      for (const sid of new Set([
+        exec1Json.sessionId,
+        openCidJson.sessionId,
+        openRemoteJson.sessionId,
+      ])) {
+        await client.sessions.close(sid, { save: false }).catch(() => {});
+      }
+
+      // ---- SW-03: Default Swarm wins over local when both have ipab/apps/demo ----
+      await client.swarms.fsSet({
+        swarm: "local",
+        path: "ipab/apps/demo",
+        cid: localDemoCid,
+      });
+      await client.swarms.fsSet({
+        swarm: "hub-a",
+        path: "ipab/apps/demo",
+        cid: hubDemoCid,
+      });
+
+      const sw03ExecCli = await cli([
+        "exec",
+        "--wait",
+        "--no-browser",
+        "--json",
+        "demo",
+      ]);
+      expect(sw03ExecCli.code, sw03ExecCli.err).toBe(0);
+      expect(JSON.parse(sw03ExecCli.out)).toMatchObject({ appCid: hubDemoCid });
+
+      const sw03OpenCli = await cli([
+        "open",
+        "--wait",
+        "--no-browser",
+        "--json",
+        note.root,
+        "--app",
+        "demo",
+      ]);
+      expect(sw03OpenCli.code, sw03OpenCli.err).toBe(0);
+      expect(JSON.parse(sw03OpenCli.out)).toMatchObject({ appCid: hubDemoCid });
+
+      // ---- SW-04: Explicit --swarm / MCP swarm / direct HTTP swarm (omitting swarmExplicit) strictly refuse fallback ----
+      const sw04ExecCli = await cli([
+        "exec",
+        "--swarm",
+        "hub-a",
+        "--no-browser",
+        "--json",
+        "console",
+      ]);
+      expect(sw04ExecCli.code).toBe(1);
+      const sw04ExecPayload = JSON.parse(sw04ExecCli.out) as {
+        code: string;
+        error: string;
+      };
+      expect(sw04ExecPayload).toMatchObject({ code: "NOT_FOUND" });
+      expect(sw04ExecPayload.error).toContain("in Swarm(s): hub-a.");
+
+      const sw04OpenCli = await cli([
+        "open",
+        "--swarm",
+        "hub-a",
+        "--no-browser",
+        "--json",
+        note.root,
+        "--app",
+        "console",
+      ]);
+      expect(sw04OpenCli.code).toBe(1);
+      expect(JSON.parse(sw04OpenCli.out)).toMatchObject({ code: "NOT_FOUND" });
+
+      const sw04ExecMcp = await mcp.callTool({
+        name: "session_exec",
+        arguments: { app: "console", swarm: "hub-a", openBrowser: false },
+      });
+      expect(sw04ExecMcp.isError).toBe(true);
+      expect(sw04ExecMcp.structuredContent).toMatchObject({
+        code: "NOT_FOUND",
+      });
+
+      const sw04OpenMcp = await mcp.callTool({
+        name: "session_open",
+        arguments: {
+          target: note.root,
+          app: "console",
+          swarm: "hub-a",
+          openBrowser: false,
+        },
+      });
+      expect(sw04OpenMcp.isError).toBe(true);
+      expect(sw04OpenMcp.structuredContent).toMatchObject({
+        code: "NOT_FOUND",
+      });
+
+      // Direct HTTP POST /v1/sessions/exec with swarm set and swarmExplicit omitted defaults conservatively to explicit (no fallback)
+      const directHttpRes = await fetch(
+        `http://127.0.0.1:${endpoint.port}/v1/sessions/exec`,
+        {
+          method: "POST",
+          headers: {
+            authorization: `Bearer ${endpoint.token}`,
+            "content-type": "application/json",
+          },
+          body: JSON.stringify({
+            app: "console",
+            swarm: "hub-a",
+            openBrowser: false,
+          }),
+        },
+      );
+      expect(directHttpRes.ok).toBe(false);
+      expect(await directHttpRes.json()).toMatchObject({ code: "NOT_FOUND" });
+
+      // ---- SW-05: Non-NOT_FOUND Hub errors (auth failure, network failure) and missing-block NOT_FOUND during bridgeCidToStore do NOT silently fall back to local ----
+      const resolvePathSpy = vi.spyOn(service.hubManager, "resolvePath");
+      const bridgeCidSpy = vi.spyOn(service.hubManager, "bridgeCidToStore");
+      try {
+        resolvePathSpy.mockRejectedValue(
+          new HostError(
+            "Hub authentication failed (401).",
+            1,
+            "UNAUTHORIZED",
+            "hub",
+          ),
+        );
+        const sw05AuthCli = await cli([
+          "exec",
+          "--no-browser",
+          "--json",
+          "console",
+        ]);
+        expect(sw05AuthCli.code).not.toBe(0);
+        const authPayload = JSON.parse(sw05AuthCli.out) as {
+          code: string;
+          error: string;
+        };
+        expect(authPayload.code).not.toBe("NOT_FOUND");
+        expect(authPayload.error).toContain("--swarm local");
+
+        const sw05AuthMcp = await mcp.callTool({
+          name: "session_exec",
+          arguments: { app: "console", openBrowser: false },
+        });
+        expect(sw05AuthMcp.isError).toBe(true);
+        expect(sw05AuthMcp.structuredContent).not.toMatchObject({
+          code: "NOT_FOUND",
+        });
+
+        resolvePathSpy.mockRejectedValue(
+          new HostError("Hub connection refused.", 1, "HUB_UNAVAILABLE", "hub"),
+        );
+        const sw05NetOpen = await cli([
+          "open",
+          "--no-browser",
+          "--json",
+          note.root,
+          "--app",
+          "console",
+        ]);
+        expect(sw05NetOpen.code).not.toBe(0);
+        const netPayload = JSON.parse(sw05NetOpen.out) as {
+          code: string;
+          error: string;
+        };
+        expect(netPayload.code).not.toBe("NOT_FOUND");
+        expect(netPayload.error).toContain("--swarm local");
+
+        // When resolvePath succeeds for ipab/apps/demo on Hub, a NOT_FOUND missing-block error during bridgeCidToStore must propagate (NOT fall back to localDemoCid)
+        resolvePathSpy.mockRestore();
+        bridgeCidSpy.mockRejectedValue(
+          new HostError(
+            "Hub block missing for ipab/apps/demo.",
+            1,
+            "NOT_FOUND",
+            "hub",
+          ),
+        );
+        const sw05BridgeNotFound = await cli([
+          "exec",
+          "--wait",
+          "--no-browser",
+          "--json",
+          "demo",
+        ]);
+        expect(sw05BridgeNotFound.code).toBe(1);
+        const bridgePayload = JSON.parse(sw05BridgeNotFound.out) as {
+          code: string;
+          error: string;
+        };
+        expect(bridgePayload.code).toBe("NOT_FOUND");
+        expect(bridgePayload.error).toContain(
+          "Hub block missing for ipab/apps/demo.",
+        );
+        expect(bridgePayload.error).toContain("--swarm local");
+      } finally {
+        resolvePathSpy.mockRestore();
+        bridgeCidSpy.mockRestore();
+      }
+
+      // ---- Open target URI embedded Swarm priority when default Swarm is "local" (and --swarm override) ----
+      const useLocal = await cli(["swarm", "use", "local"]);
+      expect(useLocal.code, useLocal.err).toBe(0);
+
+      // Without explicit --swarm, opening ipab://hub-a/... --app demo resolves demo from hub-a first (not local)
+      const openEmbeddedHubApp = await cli([
+        "open",
+        "--wait",
+        "--no-browser",
+        "--json",
+        "ipab://hub-a/notes/remote-doc",
+        "--app",
+        "demo",
+      ]);
+      expect(openEmbeddedHubApp.code, openEmbeddedHubApp.err).toBe(0);
+      expect(JSON.parse(openEmbeddedHubApp.out)).toMatchObject({
+        appCid: hubDemoCid,
+      });
+
+      // Without explicit --swarm, opening ipab://hub-a/... --app console falls back to local when hub-a lacks console
+      const openEmbeddedFallback = await cli([
+        "open",
+        "--no-browser",
+        "--json",
+        "ipab://hub-a/notes/remote-doc",
+        "--app",
+        "console",
+      ]);
+      expect(openEmbeddedFallback.code, openEmbeddedFallback.err).toBe(0);
+      const openEmbeddedFallbackJson = JSON.parse(openEmbeddedFallback.out) as {
+        sessionId: string;
+        appCid: string;
+      };
+      expect(openEmbeddedFallbackJson.appCid).toBe(localConsoleCid);
+      await client.sessions
+        .close(openEmbeddedFallbackJson.sessionId, { save: false })
+        .catch(() => {});
+
+      // With explicit --swarm hub-a, opening ipab://hub-a/... --app console refuses fallback to local
+      const openEmbeddedExplicitRefuse = await cli([
+        "open",
+        "--no-browser",
+        "--json",
+        "ipab://hub-a/notes/remote-doc",
+        "--app",
+        "console",
+        "--swarm",
+        "hub-a",
+      ]);
+      expect(openEmbeddedExplicitRefuse.code).toBe(1);
+      expect(JSON.parse(openEmbeddedExplicitRefuse.out)).toMatchObject({
+        code: "NOT_FOUND",
+      });
+
+      // With explicit swarmExplicit: true + swarm: "local", Daemon honors explicit swarm over target URI's embedded Swarm
+      const openExplicitLocalOverride = await client.sessions.open({
+        target: "ipab://hub-a/notes/remote-doc",
+        app: "demo",
+        swarm: "local",
+        swarmExplicit: true,
+        openBrowser: false,
+        newSession: true,
+      });
+      expect(openExplicitLocalOverride.session.appCid).toBe(localDemoCid);
+      await client.sessions
+        .close(openExplicitLocalOverride.session.sessionId, { save: false })
+        .catch(() => {});
+    }, 60_000);
+
+    it("unifies Remote Hub search across CLI/MCP & Console, cascades index cleanup on Hub removal, and avoids N×/v1/info amplification in createHubDirectorySource (ARCH-046, ARCH-049, ARCH-050)", async () => {
+      const { initialized, hub, service, client } = await setupDaemonAndHub({
+        publishEndpoint: false,
+      });
+      const joined = await client.swarms.hubJoin({
+        url: hub.url,
+        owner: initialized.owner,
+        name: "SearchAgent",
+        alias: "team",
+      });
+      await hub.engine.reviewJoinRequest(initialized.owner, {
+        requestId: joined.requestId,
+        decision: "approve",
+      });
+      await client.swarms.hubConnect({
+        url: hub.url,
+        owner: initialized.owner,
+        alias: "team",
+      });
+
+      const store = await service.getStore();
+      const doc1 = await content(store, { title: "Quarterly Roadmap" });
+      const doc2 = await content(store, { title: "Design Tokens" });
+      await client.swarms.fsSet({
+        swarm: "team",
+        path: "docs/roadmap-2026",
+        cid: doc1.root,
+      });
+      await client.swarms.fsSet({
+        swarm: "team",
+        path: "design/tokens",
+        cid: doc2.root,
+      });
+
+      // Install 3 Apps on the Hub to verify single-session directory query avoids N×/v1/info amplification
+      const appA = await app(store, `process.exit(0);`);
+      const appB = await app(store, `console.log("b"); process.exit(0);`);
+      const appC = await app(store, `console.log("c"); process.exit(0);`);
+      await service.hubManager.setApp("team", {
+        name: "app-a",
+        cid: appA,
+        sourceStore: store,
+      });
+      await service.hubManager.setApp("team", {
+        name: "app-b",
+        cid: appB,
+        sourceStore: store,
+      });
+      await service.hubManager.setApp("team", {
+        name: "app-c",
+        cid: appC,
+        sourceStore: store,
+      });
+
+      // 1. CLI/HTTP /v1/swarms/search works on Remote Hub Swarm (previously rejected UNSUPPORTED_OPERATION)
+      const httpSearch = (await client.swarms.search({
+        swarm: "team",
+        q: "roadmap",
+        kind: "bundle",
+      })) as {
+        matches: Array<{ name: string; alias: string; reference: string }>;
+        swarms: Array<{ configUrl: string; total: number }>;
+      };
+      expect(httpSearch.matches).toHaveLength(1);
+      expect(httpSearch.matches[0]).toMatchObject({
+        name: "docs/roadmap-2026",
+        alias: "team",
+      });
+      expect(httpSearch.swarms[0]?.total).toBe(1);
+
+      // 2. MCP fsSearch also works on Remote Hub Swarm and reuses the exact same SQLite search index
+      const mcp = service.createMcpBackend();
+      const mcpSearch = (await mcp.fsSearch({
+        swarm: "team",
+        query: "tokens",
+      })) as { items: Array<{ name: string }> };
+      expect(
+        mcpSearch.items.some((item) => item.name === "design/tokens"),
+      ).toBe(true);
+
+      // Verify search index key uses canonical hub:<url>:<owner>:<swarmId>
+      const indexedKeys = service.state.db
+        .prepare("SELECT swarm FROM swarm_search_state")
+        .all()
+        .map((r) => String(r.swarm));
+      expect(
+        indexedKeys.some((k) =>
+          k.startsWith(`hub:${hub.url}:${initialized.owner}:`),
+        ),
+      ).toBe(true);
+
+      // 3. Cold Hub directory listing via single-session openVerifiedDirectorySession
+      //    must NOT multiply /v1/info per block!
+      const infoSpy = vi.spyOn(hub.engine, "getInfo");
+      service.swarmDirectory.clearAll();
+      const listedApps = await client.swarms.appsList({ swarm: "team" });
+      expect(listedApps.apps).toHaveLength(3);
+      // 1 readHead() + 1 openVerifiedDirectorySession() = at most 2 getInfo() calls (not 120+)
+      expect(infoSpy.mock.calls.length).toBeLessThanOrEqual(2);
+
+      // Subsequent hot list within headTtlMs makes ZERO extra getInfo() calls!
+      infoSpy.mockClear();
+      const hotApps = await client.swarms.appsList({ swarm: "team" });
+      expect(hotApps.apps).toHaveLength(3);
+      expect(infoSpy).not.toHaveBeenCalled();
+
+      // 4. Removing the Hub Swarm cascades cleanup of swarm_search_state & swarm_search_entries
+      await client.swarms.remove({ swarm: "team" });
+      const afterRemoveKeys = service.state.db
+        .prepare("SELECT swarm FROM swarm_search_state WHERE swarm LIKE ?")
+        .all(`hub:${hub.url}:${initialized.owner}:%`);
+      expect(afterRemoveKeys).toHaveLength(0);
+      const afterRemoveEntries = service.state.db
+        .prepare(
+          "SELECT COUNT(*) AS c FROM swarm_search_entries WHERE swarm LIKE ?",
+        )
+        .get(`hub:${hub.url}:${initialized.owner}:%`);
+      expect(Number(afterRemoveEntries?.c ?? 0)).toBe(0);
+    }, 30_000);
   },
 );

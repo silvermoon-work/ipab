@@ -21,8 +21,10 @@ import { createContext } from "../src/context.js";
 import type { PreparedRun } from "../src/daemon-client.js";
 import { createDaemonBrowserHostHandler } from "../src/daemon-browser-host.js";
 import { createConsoleGrant } from "../src/system-console.js";
+import { startHarness } from "./daemon-mcp-harness.js";
+import { consoleFixtureApp, content } from "./helpers.js";
+import * as embedModule from "../src/daemon-embed-session.js";
 import {
-  BUILTIN_CONSOLE_URI,
   createEmbedKernelChannelHandler,
   DEFAULT_EMBED_AUTO_HEIGHT_SIZING,
   DEFAULT_EMBED_CONTROL_PARAMS,
@@ -1099,7 +1101,7 @@ describe("daemon-embed-session (TC-E01..TC-E15)", () => {
       stateDir: dir,
       runHost,
       getDaemonPort: () => daemonPort,
-      getBuiltinConsoleCid: () => consoleCid,
+      getConfiguredConsoleCid: () => consoleCid,
       isProcessAlive: () => true,
       startManagedApp: (prepared) => mocksByApp.get(prepared.appCid)!.managed,
     });
@@ -1288,7 +1290,7 @@ describe("daemon-embed-session (TC-E01..TC-E15)", () => {
       maxSessions: 12,
       embedLimits: { maxEmbedsPerParent: 12 },
       getDaemonPort: () => 41234,
-      getBuiltinConsoleCid: () => consoleCid,
+      getConfiguredConsoleCid: () => consoleCid,
       isProcessAlive: () => true,
       startManagedApp: () => prebuilt[mockIdx++]!,
     });
@@ -1510,7 +1512,7 @@ describe("daemon-embed-session (TC-E01..TC-E15)", () => {
       stateDir: dir,
       runHost,
       getDaemonPort: () => 41234,
-      getBuiltinConsoleCid: () => consoleCid,
+      getConfiguredConsoleCid: () => consoleCid,
       isProcessAlive: () => true,
       startManagedApp: (prepared) => {
         if (prepared.appCid === consoleCid) return consoleMock.managed;
@@ -1612,7 +1614,7 @@ describe("daemon-embed-session (TC-E01..TC-E15)", () => {
       stateDir: dir,
       idleTimeoutMs: 500,
       getDaemonPort: () => 41234,
-      getBuiltinConsoleCid: () => consoleCid,
+      getConfiguredConsoleCid: () => consoleCid,
       isProcessAlive: () => true,
       runHost: {
         prepareRun: (params) => {
@@ -1712,7 +1714,7 @@ describe("daemon-embed-session (TC-E01..TC-E15)", () => {
       stateDir: dir,
       embedLimits: { ephemeralCleanupGraceMs: 1500 },
       getDaemonPort: () => 41234,
-      getBuiltinConsoleCid: () => consoleCid,
+      getConfiguredConsoleCid: () => consoleCid,
       isProcessAlive: () => true,
       runHost: {
         resolveOpenTarget: (params) =>
@@ -1840,7 +1842,7 @@ describe("daemon-embed-session (TC-E01..TC-E15)", () => {
       stateDir: dir,
       embedLimits: { ephemeralCleanupGraceMs: 1500 },
       getDaemonPort: () => 41234,
-      getBuiltinConsoleCid: () => consoleCid,
+      getConfiguredConsoleCid: () => consoleCid,
       isProcessAlive: () => true,
       runHost: {
         resolveOpenTarget: (params) =>
@@ -1956,7 +1958,7 @@ describe("daemon-embed-session (TC-E01..TC-E15)", () => {
       embedLimits: { ephemeralCleanupGraceMs: 1000 },
       idleTimeoutMs: 60_000,
       getDaemonPort: () => 41234,
-      getBuiltinConsoleCid: () => consoleCid,
+      getConfiguredConsoleCid: () => consoleCid,
       isProcessAlive: () => true,
       runHost: {
         resolveOpenTarget: (params) =>
@@ -2106,7 +2108,7 @@ describe("daemon-embed-session (TC-E01..TC-E15)", () => {
     const registry = new SessionRegistry({
       stateDir: dir,
       getDaemonPort: () => 41234,
-      getBuiltinConsoleCid: () => consoleCid,
+      getConfiguredConsoleCid: () => consoleCid,
       isProcessAlive: () => true,
       runHost: {
         resolveOpenTarget: (params) =>
@@ -2438,7 +2440,7 @@ describe("daemon-embed-session (TC-E01..TC-E15)", () => {
     const registry = new SessionRegistry({
       stateDir: dir,
       getDaemonPort: () => 41234,
-      getBuiltinConsoleCid: () => consoleCid,
+      getConfiguredConsoleCid: () => consoleCid,
       isProcessAlive: () => true,
       runHost: {
         prepareRun: (params) => {
@@ -2531,7 +2533,7 @@ describe("daemon-embed-session (TC-E01..TC-E15)", () => {
     const registry = new SessionRegistry({
       stateDir: dir,
       getDaemonPort: () => 41234,
-      getBuiltinConsoleCid: () => consoleCid,
+      getConfiguredConsoleCid: () => consoleCid,
       isProcessAlive: () => true,
       runHost: {
         prepareRun: (params) =>
@@ -2695,7 +2697,7 @@ describe("daemon-embed-session (TC-E01..TC-E15)", () => {
         stateDir: dir,
         ...(embedLimits ? { embedLimits } : {}),
         getDaemonPort: () => 41234,
-        getBuiltinConsoleCid: () => consoleCid,
+        getConfiguredConsoleCid: () => consoleCid,
         isProcessAlive: () => true,
         runHost: {
           resolveOpenTarget: (params) =>
@@ -2761,7 +2763,7 @@ describe("daemon-embed-session (TC-E01..TC-E15)", () => {
     await expect(
       reg.embedManager.openEmbed(
         console1.sessionId,
-        { kind: "target", target: BUILTIN_CONSOLE_URI },
+        { kind: "target", target: consoleCid },
         { kind: "privileged-console" },
       ),
     ).rejects.toMatchObject({ code: "EMBED_SELF_APP_FORBIDDEN" });
@@ -2883,7 +2885,7 @@ describe("daemon-embed-session (TC-E01..TC-E15)", () => {
       maxSessions: 8,
       embedLimits: { maxEmbedsPerParent: 4 },
       getDaemonPort: () => 41234,
-      getBuiltinConsoleCid: () => consoleCid,
+      getConfiguredConsoleCid: () => consoleCid,
       isProcessAlive: () => true,
       runHost: {
         prepareRun: (params) => {
@@ -2954,9 +2956,10 @@ describe("daemon-embed-session (TC-E01..TC-E15)", () => {
     );
     expect(h5.childSessionId).toBe(s5.sessionId);
 
-    // Instance B: maxSessions = 3 (1 parent + 2 spawned children, 3rd spawn rejected)
+    // Instance B: maxSessions = 3 (Console parent uses its 1 dedicated management slot,
+    // so 3 normal spawned children fit and the 4th spawn is rejected with MAX_SESSIONS_REACHED)
     const mocksB: ManagedDaemonApp[] = [];
-    for (let i = 0; i < 4; i++)
+    for (let i = 0; i < 5; i++)
       mocksB.push((await createMockChannelApp()).managed);
     let idxB = 0;
     let seqB = 0;
@@ -2965,7 +2968,7 @@ describe("daemon-embed-session (TC-E01..TC-E15)", () => {
       maxSessions: 3,
       embedLimits: { maxEmbedsPerParent: 4 },
       getDaemonPort: () => 41234,
-      getBuiltinConsoleCid: () => consoleCid,
+      getConfiguredConsoleCid: () => consoleCid,
       isProcessAlive: () => true,
       runHost: {
         resolveOpenTarget: (params) =>
@@ -3012,10 +3015,15 @@ describe("daemon-embed-session (TC-E01..TC-E15)", () => {
       { kind: "target", target: "ipab://local/b2" },
       { kind: "privileged-console" },
     );
+    await regB.embedManager.openEmbed(
+      parentB.sessionId,
+      { kind: "target", target: "ipab://local/b3" },
+      { kind: "privileged-console" },
+    );
     await expect(
       regB.embedManager.openEmbed(
         parentB.sessionId,
-        { kind: "target", target: "ipab://local/b3" },
+        { kind: "target", target: "ipab://local/b4" },
         { kind: "privileged-console" },
       ),
     ).rejects.toMatchObject({ code: "MAX_SESSIONS_REACHED" });
@@ -3035,7 +3043,7 @@ describe("daemon-embed-session (TC-E01..TC-E15)", () => {
     const registry = new SessionRegistry({
       stateDir: dir,
       getDaemonPort: () => 41234,
-      getBuiltinConsoleCid: () => consoleCid,
+      getConfiguredConsoleCid: () => consoleCid,
       isProcessAlive: () => true,
       runHost: {
         prepareRun: (params) => {
@@ -3166,7 +3174,7 @@ describe("daemon-embed-session (TC-E01..TC-E15)", () => {
     const grant = createConsoleGrant({
       runId: "r-console",
       appCid: consoleCid,
-      currentBuiltinConsoleCid: consoleCid,
+      currentConfiguredConsoleCid: consoleCid,
       generation: "g1",
     });
     expect(grant).not.toBeNull();
@@ -3175,7 +3183,7 @@ describe("daemon-embed-session (TC-E01..TC-E15)", () => {
       createConsoleGrant({
         runId: "r-other",
         appCid: noteCid,
-        currentBuiltinConsoleCid: consoleCid,
+        currentConfiguredConsoleCid: consoleCid,
         generation: "g1",
       }),
     ).toBeNull();
@@ -3241,7 +3249,7 @@ describe("daemon-embed-session (TC-E01..TC-E15)", () => {
       stateDir: dir,
       embedLimits: { maxDiscreteEventsPerEmbed: 32 },
       getDaemonPort: () => 41234,
-      getBuiltinConsoleCid: () => consoleCid,
+      getConfiguredConsoleCid: () => consoleCid,
       isProcessAlive: () => true,
       runHost: {
         prepareRun: (params) => {
@@ -3327,7 +3335,7 @@ describe("daemon-embed-session (TC-E01..TC-E15)", () => {
     const registry = new SessionRegistry({
       stateDir: dir,
       getDaemonPort: () => 45181,
-      getBuiltinConsoleCid: () => consoleCid,
+      getConfiguredConsoleCid: () => consoleCid,
       isProcessAlive: () => true,
       runHost: {
         prepareRun: (params) =>
@@ -3405,7 +3413,7 @@ describe("daemon-embed-session (TC-E01..TC-E15)", () => {
     const registry = new SessionRegistry({
       stateDir: dir,
       getDaemonPort: () => 45182,
-      getBuiltinConsoleCid: () => consoleCid,
+      getConfiguredConsoleCid: () => consoleCid,
       isProcessAlive: () => true,
       runHost: {
         prepareRun: (params) =>
@@ -3575,7 +3583,7 @@ describe("daemon-embed-session (TC-E01..TC-E15)", () => {
       shutdownNegotiationTimeoutMs: 120,
       graceMs: 120,
       getDaemonPort: () => 45183,
-      getBuiltinConsoleCid: () => consoleCid,
+      getConfiguredConsoleCid: () => consoleCid,
       isProcessAlive: () => true,
       runHost: {
         prepareRun: (params) =>
@@ -3697,7 +3705,7 @@ describe("daemon-embed-session (TC-E01..TC-E15)", () => {
     const registry = new SessionRegistry({
       stateDir: dir,
       getDaemonPort: () => 45184,
-      getBuiltinConsoleCid: () => consoleCid,
+      getConfiguredConsoleCid: () => consoleCid,
       isProcessAlive: () => true,
       runHost: {
         prepareRun: (params) =>
@@ -3811,7 +3819,7 @@ describe("daemon-embed-session (TC-E01..TC-E15)", () => {
     const registry = new SessionRegistry({
       stateDir: dir,
       getDaemonPort: () => 45185,
-      getBuiltinConsoleCid: () => consoleCid,
+      getConfiguredConsoleCid: () => consoleCid,
       isProcessAlive: () => true,
       embedLimits: { maxEmbedsPerParent: 1 },
       runHost: {
@@ -3891,7 +3899,7 @@ describe("daemon-embed-session (TC-E01..TC-E15)", () => {
     const registry2 = new SessionRegistry({
       stateDir: dir2,
       getDaemonPort: () => 45186,
-      getBuiltinConsoleCid: () => consoleCid,
+      getConfiguredConsoleCid: () => consoleCid,
       isProcessAlive: () => true,
       embedLimits: { maxEmbedsPerParent: 1 },
       runHost: {
@@ -4010,7 +4018,7 @@ describe("daemon-embed-session (TC-E01..TC-E15)", () => {
       maxSessions: 8,
       embedLimits: { maxEmbedsPerParent: 2 },
       getDaemonPort: () => 41234,
-      getBuiltinConsoleCid: () => consoleCid,
+      getConfiguredConsoleCid: () => consoleCid,
       isProcessAlive: () => true,
       runHost: {
         prepareRun: (params) => {
@@ -4097,7 +4105,7 @@ describe("daemon-embed-session (TC-E01..TC-E15)", () => {
       maxSessions: 12,
       embedLimits: { maxEmbedsPerParent: 0 },
       getDaemonPort: () => 41234,
-      getBuiltinConsoleCid: () => consoleCid,
+      getConfiguredConsoleCid: () => consoleCid,
       isProcessAlive: () => true,
       runHost: {
         prepareRun: (params) => {
@@ -4165,5 +4173,268 @@ describe("daemon-embed-session (TC-E01..TC-E15)", () => {
       registry.getEmbedSessionRecord(parent.sessionId)?.childEmbedIds.size,
     ).toBe(0);
     expect(registry.embedManager.getActiveAttachmentCount()).toBe(0);
+  });
+
+  it("CS-04 & CS-05: drops BUILTIN_CONSOLE_URI sentinel, blocks ordinary App from embedding configured Console CID, and blocks Console -> AppA -> Console indirect recursion", async () => {
+    // CS-05: BUILTIN_CONSOLE_URI is no longer exported
+    expect("BUILTIN_CONSOLE_URI" in embedModule).toBe(false);
+
+    // CS-05: Console -> AppA -> Console indirect recursion blocked via CONFIGURED_CONSOLE_IDENTITY
+    const dir = await mkdtemp(join(resolve("."), ".test-embed-cs05-"));
+    cleanups.push(() => rm(dir, { recursive: true, force: true }));
+    const consoleCid = await fakeCid("cs05-console");
+    const appACid = await fakeCid("cs05-app-a");
+    const bundleCid = await fakeCid("cs05-bundle");
+
+    const mocks: ManagedDaemonApp[] = [];
+    for (let i = 0; i < 4; i++) {
+      mocks.push((await createMockChannelApp()).managed);
+    }
+    let idx = 0;
+    let runSeq = 0;
+    const reg = new SessionRegistry({
+      stateDir: dir,
+      getDaemonPort: () => 41234,
+      getConfiguredConsoleCid: () => consoleCid,
+      isProcessAlive: () => true,
+      runHost: {
+        resolveOpenTarget: (params) =>
+          Promise.resolve({
+            reuseKey: `${params.target}::${params.appCid ?? appACid}`,
+            kind: "uri",
+            targetLabel: params.target,
+            normalizedTarget: params.target,
+            bundleCid,
+            appCid: params.appCid ?? appACid,
+            swarmUrl: null,
+            openTarget: null,
+          }),
+        prepareRun: (params) =>
+          Promise.resolve(
+            makePreparedRun({
+              runId: `cs05-run-${String(++runSeq)}`,
+              origin: params.origin,
+              appCid: params.preResolved?.appCid ?? params.appCid ?? appACid,
+              dir,
+              targetCid: bundleCid,
+            }),
+          ),
+        runIpc: () => Promise.resolve(null),
+        finishRun: () => Promise.resolve({ exitCode: 0, record: {} as never }),
+        cancelRun: () => Promise.resolve({ exitCode: 1, record: {} as never }),
+      },
+      startManagedApp: () => mocks[idx++]!,
+    });
+    cleanups.push(async () => {
+      await reg.shutdown();
+    });
+
+    const console1 = (await reg.execSession({ app: consoleCid })).session;
+    const console2 = (await reg.execSession({ app: consoleCid })).session;
+    const appA = (await reg.execSession({ app: appACid })).session;
+
+    // Console -> AppA succeeds
+    await expect(
+      reg.embedManager.openEmbed(
+        console1.sessionId,
+        { kind: "session", sessionId: appA.sessionId },
+        { kind: "privileged-console" },
+      ),
+    ).resolves.toMatchObject({ childSessionId: appA.sessionId });
+
+    // Console -> AppA -> Console2 is blocked with EMBED_SELF_APP_FORBIDDEN (via CONFIGURED_CONSOLE_IDENTITY)
+    await expect(
+      reg.embedManager.openEmbed(
+        appA.sessionId,
+        { kind: "session", sessionId: console2.sessionId },
+        { kind: "privileged-console" },
+      ),
+    ).rejects.toMatchObject({ code: "EMBED_SELF_APP_FORBIDDEN" });
+
+    // Console -> AppA -> Console1 (ancestor) is blocked with EMBED_CYCLE_DETECTED
+    await expect(
+      reg.embedManager.openEmbed(
+        appA.sessionId,
+        { kind: "session", sessionId: console1.sessionId },
+        { kind: "privileged-console" },
+      ),
+    ).rejects.toMatchObject({ code: "EMBED_CYCLE_DETECTED" });
+
+    // CS-04: Ordinary App cannot embed configured Console CID via direct CID, ipab:// URI, or bare "console"
+    const harness = await startHarness();
+    cleanups.push(() => harness.close());
+    const realConsoleCid = await consoleFixtureApp(harness.store, false);
+    const target = await content(harness.store, "hello", { title: "Hello" });
+    harness.service.state.setConfig("console.cid", realConsoleCid);
+    await harness.client.swarms.fsSet({
+      swarm: "local",
+      path: "ipab/apps/console",
+      cid: realConsoleCid,
+    });
+    await harness.client.swarms.fsSet({
+      swarm: "local",
+      path: "notes/hello",
+      cid: target.root,
+    });
+
+    const activeRuns = (
+      harness.service as unknown as {
+        activeRuns: Map<string, Record<string, unknown>>;
+      }
+    ).activeRuns;
+    activeRuns.set("run-ordinary-parent", {
+      finished: false,
+      selectedSwarm: "local",
+      owner: null,
+      openTarget: null,
+      controller: new AbortController(),
+      handler: {
+        store: harness.store,
+        grantedCapabilities: new Set([IPAB_EMBED_CAPABILITY]),
+        resolveBundleReference: (ref: string) =>
+          Promise.resolve({ cid: ref, swarm: null }),
+      },
+    });
+
+    const resolveScopedTarget = (
+      harness.service as unknown as {
+        resolveScopedTarget: (
+          runId: string,
+          spec: { target: string; appCid?: string },
+          signal: AbortSignal,
+        ) => Promise<unknown>;
+      }
+    ).resolveScopedTarget.bind(harness.service);
+
+    for (const spec of [
+      { target: target.root, appCid: realConsoleCid },
+      { target: "ipab://local/ipab/apps/console" },
+      { target: "console" },
+      { target: target.root, appCid: "console" },
+    ]) {
+      await expect(
+        resolveScopedTarget(
+          "run-ordinary-parent",
+          spec,
+          new AbortController().signal,
+        ),
+      ).rejects.toMatchObject({ code: "EMBED_FORBIDDEN" });
+    }
+  }, 20_000);
+
+  it("tracks and awaits cascade embed cleanup, sweeps expired embed tokens, and aligns embedToken/viewGrant sliding TTL (ARCH-038)", async () => {
+    const dir = await createWorkDir("arch-038-lifecycle");
+    const consoleCid = await fakeCid("console-arch038");
+    const appCid = await fakeCid("child-arch038");
+    const assetCid = await fakeCid("assets-arch038");
+    const mocks: ManagedDaemonApp[] = [];
+    for (let i = 0; i < 4; i++)
+      mocks.push((await createMockChannelApp()).managed);
+    let idx = 0;
+    let seq = 0;
+    const registry = new SessionRegistry({
+      stateDir: join(dir, "state"),
+      maxSessions: 8,
+      embedLimits: { surfaceTokenTtlMs: 80 },
+      getDaemonPort: () => 41235,
+      getConfiguredConsoleCid: () => consoleCid,
+      isRunEmbedCapable: () => true,
+      isProcessAlive: () => true,
+      runHost: {
+        prepareRun: (params) => {
+          const runId = `run-arch038-${String(++seq)}`;
+          return Promise.resolve(
+            makePreparedRun({
+              runId,
+              origin: params.origin,
+              appCid: params.appCid ?? appCid,
+              dir,
+            }),
+          );
+        },
+        resolveAppAssetsBundle: () =>
+          Promise.resolve({
+            assetsBundleCid: assetCid,
+            htmlEntries: ["index.html"],
+          }),
+        runIpc: () => Promise.resolve(null),
+        finishRun: () => Promise.resolve({ exitCode: 0, record: {} as never }),
+        cancelRun: () => Promise.resolve({ exitCode: 1, record: {} as never }),
+      },
+      startManagedApp: () => mocks[idx++]!,
+    });
+    cleanups.push(async () => {
+      await registry.shutdown({ force: true });
+    });
+
+    const parent = (await registry.execSession({ app: consoleCid })).session;
+    const child = (await registry.execSession({ app: appCid })).session;
+    const handle = await registry.embedManager.openEmbed(
+      parent.sessionId,
+      { kind: "session", sessionId: child.sessionId },
+      { kind: "privileged-console" },
+    );
+
+    // 1. Sliding TTL alignment: verifying embedToken renews viewGrant past initial 80ms TTL
+    if (!("embedShellUrl" in handle)) {
+      throw new Error("Expected mcp-app embed handle.");
+    }
+    const embedToken = new URL(handle.embedShellUrl).searchParams.get(
+      "embedToken",
+    );
+    expect(embedToken).toBeTruthy();
+    const initialFramePath = registry.resolveViewFramePath(
+      child.sessionId,
+      handle.viewUri,
+      handle.embedId,
+    );
+    expect(initialFramePath).toContain("?viewGrant=");
+    const [grantPath, grantQuery] = initialFramePath!.split("?");
+    const grantKey = new URLSearchParams(grantQuery).get("viewGrant")!;
+
+    await new Promise((r) => setTimeout(r, 45));
+    const verifiedMid = registry.embedManager.verifyEmbedToken(
+      child.sessionId,
+      embedToken,
+    );
+    expect(verifiedMid.ok).toBe(true);
+
+    // Cross the original 80ms deadline (45 + 50 = 95ms > 80ms); both embedToken & viewGrant remain valid!
+    await new Promise((r) => setTimeout(r, 50));
+    expect(registry.resolveViewGrant(grantKey, grantPath!)).not.toBeNull();
+
+    // 2. After idling past the renewed TTL, sweepExpiredTokens proactively detaches expired attachments & clears viewGrants
+    await new Promise((r) => setTimeout(r, 110));
+    const swept = await registry.embedManager.sweepExpiredTokens();
+    expect(swept).toBe(1);
+    expect(registry.embedManager.getActiveAttachmentCount()).toBe(0);
+    expect(registry.resolveViewGrant(grantKey, grantPath!)).toBeNull();
+
+    // 3. Cascade embed cleanup triggered by endEmbedScope() / setStatus() is tracked and awaited
+    const handle2 = await registry.embedManager.openEmbed(
+      parent.sessionId,
+      { kind: "session", sessionId: child.sessionId },
+      { kind: "privileged-console" },
+    );
+    expect(registry.embedManager.getActiveAttachmentCount()).toBe(1);
+    let detachFinished = false;
+    const origDetach = registry.embedManager.detachAllForParent.bind(
+      registry.embedManager,
+    );
+    const detachSpy = vi
+      .spyOn(registry.embedManager, "detachAllForParent")
+      .mockImplementation(async (...args) => {
+        await new Promise((r) => setTimeout(r, 30));
+        await origDetach(...args);
+        detachFinished = true;
+      });
+    try {
+      await registry.endEmbedScope(parent.sessionId);
+      expect(detachFinished).toBe(true);
+      expect(registry.embedManager.getActiveAttachmentCount()).toBe(0);
+      expect(handle2.embedId).toBeTruthy();
+    } finally {
+      detachSpy.mockRestore();
+    }
   });
 });

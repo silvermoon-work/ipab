@@ -40,7 +40,7 @@ async function setup() {
     return {
       ...prepared,
       appCid:
-        params.appCid === "builtin://console" || params.appCid === alias
+        params.appCid === "console" || params.appCid === alias
           ? consoleCid
           : (params.appCid ?? FAKE_APP_CID),
     };
@@ -48,7 +48,7 @@ async function setup() {
   const resolve = vi.fn<NonNullable<SessionRunHost["resolveExecAppReference"]>>(
     (params) =>
       Promise.resolve(
-        params.app === alias || params.app === "builtin://console"
+        params.app === alias || params.app === "console"
           ? consoleCid
           : params.app,
       ),
@@ -106,12 +106,12 @@ describe(
   "System Console singleton exec sessions",
   { tags: ["unit", "mock"] },
   () => {
-    it("reuses builtin, explicit CID and IPAB/IPFS URIs across MCP and HTTP without starting extra runs", async () => {
+    it("reuses bare App name, explicit CID and IPAB/IPFS URIs across MCP and HTTP without starting extra runs", async () => {
       const env = await setup();
       const mcp = await env.harness.connectClient();
       const first = await mcp.callTool({
         name: "session_exec",
-        arguments: { app: "builtin://console", openBrowser: false },
+        arguments: { app: "console", openBrowser: false },
       });
       expect(first.isError).toBeFalsy();
       expect(first.structuredContent).toMatchObject({ reused: false });
@@ -176,7 +176,7 @@ describe(
         return original(params);
       });
       const first = env.harness.registry.execSession(
-        { app: "builtin://console" },
+        { app: "console" },
         "viewport-a",
       );
       const second = env.harness.registry.execSession(
@@ -226,7 +226,7 @@ describe(
       expect(normal[0].session.sessionId).not.toBe(normal[1].session.sessionId);
       expect(normal.map((item) => item.reused)).toEqual([false, false]);
       const first = await env.harness.registry.execSession({
-        app: "builtin://console",
+        app: "console",
       });
       const closed = await env.harness.registry.closeSession({
         sessionId: first.session.sessionId,
@@ -245,7 +245,7 @@ describe(
       const env = await setup();
       env.prepare.mockRejectedValueOnce(new Error("startup failed"));
       const failed = await Promise.allSettled([
-        env.harness.registry.execSession({ app: "builtin://console" }),
+        env.harness.registry.execSession({ app: "console" }),
         env.harness.registry.execSession({ app: env.consoleCid }),
       ]);
       expect(failed.map((item) => item.status)).toEqual([

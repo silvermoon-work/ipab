@@ -288,7 +288,7 @@ describe("session registry utility helpers", { tags: ["unit"] }, () => {
         failure,
       );
     }
-    for (const appCid of ["builtin://console", FAKE_APP_CID]) {
+    for (const appCid of ["console", FAKE_APP_CID]) {
       resolveOpenTarget.mockResolvedValueOnce(resolved);
       await expect(
         registry.resolveOpenTargetForEmbed({
@@ -303,7 +303,7 @@ describe("session registry utility helpers", { tags: ["unit"] }, () => {
         appCid,
       });
     }
-    expect(resolveTarget).not.toHaveBeenCalledWith("builtin://console");
+    expect(resolveTarget).not.toHaveBeenCalledWith("console");
   });
 
   it("defaultIsProcessAlive handles invalid PIDs, alive/dead PIDs, and EPERM", () => {

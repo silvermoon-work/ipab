@@ -311,7 +311,7 @@ export const COMMAND_SPECS: Readonly<Record<string, CommandSpec>> = {
     acceptsSwarm: "single",
     acceptsJson: true,
     arguments: [
-      "TARGET  Swarm path, ipab://<swarm>/<path>, ipfs://<cid>[/<subpath>], CID, or builtin://<app>",
+      "TARGET  Swarm path, ipab://<swarm>/<path>, ipfs://<cid>[/<subpath>], CID, or builtin://schema/<name>",
     ],
     options: [
       "-o, --output PATH  Destination file or directory (default: temporary directory)",
@@ -322,7 +322,7 @@ export const COMMAND_SPECS: Readonly<Record<string, CommandSpec>> = {
     examples: [
       "ipab fs get runs/2026-12-11/r1/output -o ./out",
       "ipab fs get ipab://team/docs/report.md -o ./report.md",
-      "ipab fs get builtin://console -o ./console-bundle",
+      "ipab fs get ipab://local/ipab/apps/console -o ./console-bundle",
     ],
   },
   "fs search": {
@@ -447,7 +447,7 @@ export const COMMAND_SPECS: Readonly<Record<string, CommandSpec>> = {
       "CONTENT  Swarm path, ipab:// URI, ipfs:// URI, CID, or local path",
     ],
     options: [
-      "--app APP      Override the bound App (name, CID, URI, local path, or builtin://<app>)",
+      "--app APP      Override the bound App (App name in ipab/apps/<name>, CID, ipab:// URI, or local path)",
       "--new          Start a new session instead of reusing an existing one",
       "--wait         Wait for the session to exit (Ctrl-C detaches)",
       "--browser      Open the session UI in the browser (default: --browser; pass --no-browser to suppress browser launch)",
@@ -475,7 +475,7 @@ export const COMMAND_SPECS: Readonly<Record<string, CommandSpec>> = {
     acceptsSwarm: "single",
     acceptsJson: true,
     arguments: [
-      "APP          App reference: name (ipab/apps/<NAME>), builtin://<app>, CID, ipab:// URI, or local path",
+      "APP          App name (ipab/apps/<name>), CID, ipab:// URI, ipfs:// CID URI, or local path",
       "APP_ARGS...  Arguments forwarded verbatim to the App (including --json/--swarm/--help)",
     ],
     options: [
@@ -487,8 +487,8 @@ export const COMMAND_SPECS: Readonly<Record<string, CommandSpec>> = {
       "--no-refresh   Use cached Swarm state without remote refresh",
     ],
     examples: [
-      "ipab exec builtin://console",
-      "ipab exec --no-browser --wait builtin://console --help",
+      "ipab exec console",
+      "ipab exec --no-browser --wait console --help",
       "ipab exec --json --no-browser ./my-app.car --flag-for-app value",
     ],
     notes: [
@@ -509,7 +509,7 @@ export const COMMAND_SPECS: Readonly<Record<string, CommandSpec>> = {
     options: [
       "--all            Include finished and archived run history",
       "--status STATUS  Filter by status: starting|active|detached|disconnected|closing|finished|interrupted|crashed",
-      "--app APP        Filter by App CID or builtin://<app>",
+      "--app APP        Filter by App CID",
       "--since RFC3339  Include sessions updated/ended at or after RFC3339 timestamp",
       "--until RFC3339  Include sessions updated/ended before RFC3339 timestamp",
       "--limit N        Maximum sessions to return",
@@ -704,6 +704,63 @@ export const COMMAND_SPECS: Readonly<Record<string, CommandSpec>> = {
     arguments: ["SESSION_ID  Session ID to kill"],
     examples: ["ipab session kill 550e8400-e29b-41d4-a716-446655440000"],
   },
+  "session retain": {
+    path: "session retain",
+    usage: "ipab session retain SESSION_ID --reason TEXT [--ttl SECONDS]",
+    summary:
+      "Declare or renew an operator background retention lease for a Daemon-managed session",
+    booleans: [],
+    values: ["reason", "ttl"],
+    repeatableValues: [],
+    positionalRange: [1, 1],
+    acceptsSwarm: "none",
+    acceptsJson: true,
+    arguments: ["SESSION_ID  Active or detached Daemon-managed session ID"],
+    options: [
+      "--reason TEXT  Required non-empty reason (1..256 chars) for background retention",
+      "--ttl SECONDS  Optional retention TTL in seconds (bounded by session.retentionMaxTtlSeconds)",
+    ],
+    examples: [
+      'ipab session retain 550e8400-e29b-41d4-a716-446655440000 --reason "Indexing local workspace"',
+      'ipab session retain 550e8400-e29b-41d4-a716-446655440000 --reason "Long export" --ttl 3600 --json',
+    ],
+  },
+  "session unretain": {
+    path: "session unretain",
+    usage: "ipab session unretain SESSION_ID",
+    summary:
+      "Release an active background retention lease on a Daemon-managed session",
+    booleans: [],
+    values: [],
+    repeatableValues: [],
+    positionalRange: [1, 1],
+    acceptsSwarm: "none",
+    acceptsJson: true,
+    arguments: ["SESSION_ID  Active or detached Daemon-managed session ID"],
+    examples: [
+      "ipab session unretain 550e8400-e29b-41d4-a716-446655440000",
+      "ipab session unretain 550e8400-e29b-41d4-a716-446655440000 --json",
+    ],
+  },
+  "session pressure": {
+    path: "session pressure",
+    usage: "ipab session pressure [--refresh]",
+    summary:
+      "Show current session slot usage, memory pressure, reclaim candidates, and recent reclaims",
+    booleans: ["refresh"],
+    values: [],
+    repeatableValues: [],
+    positionalRange: [0, 0],
+    acceptsSwarm: "none",
+    acceptsJson: true,
+    options: [
+      "--refresh  Bypass the short-lived process memory sample cache before evaluating pressure",
+    ],
+    examples: [
+      "ipab session pressure",
+      "ipab session pressure --refresh --json",
+    ],
+  },
   "session rm": {
     path: "session rm",
     usage:
@@ -719,7 +776,7 @@ export const COMMAND_SPECS: Readonly<Record<string, CommandSpec>> = {
       "SESSION_ID...  One or more ended session or run IDs (mutually exclusive with filters)",
     ],
     options: [
-      "--app APP         Match records for App CID or builtin://<app>",
+      "--app APP         Match records for App CID",
       "--status STATUS   Match records by SessionStatus v2",
       "--since RFC3339   Match records at or after RFC3339 timestamp",
       "--until RFC3339   Match records before RFC3339 timestamp",
@@ -1044,7 +1101,7 @@ export const COMMAND_SPECS: Readonly<Record<string, CommandSpec>> = {
     acceptsSwarm: "single",
     acceptsJson: true,
     arguments: [
-      "APP  App name (ipab/apps/<NAME>), App CID, ipab:// URI, or local path",
+      "APP  App name (ipab/apps/<name>), CID, ipab:// URI, or local path",
     ],
     options: [
       "--refresh      Force refresh from remote Swarm",
@@ -1064,7 +1121,7 @@ export const COMMAND_SPECS: Readonly<Record<string, CommandSpec>> = {
     acceptsJson: true,
     arguments: [
       "NAME           Short App name under ipab/apps/<NAME>",
-      "SOURCE_OR_CID  App Bundle CID, ipab:// URI, builtin://<app>, or local path",
+      "SOURCE_OR_CID  App Bundle CID, ipab:// URI, or local path (.car or Bundle directory)",
     ],
     options: [
       "--replace          Overwrite an existing App with a different CID",
@@ -1174,14 +1231,14 @@ export const COMMAND_SPECS: Readonly<Record<string, CommandSpec>> = {
     acceptsJson: true,
     arguments: [
       "SCHEMA  Schema CID or builtin://schema/<name>",
-      "APP     App name (ipab/apps/<NAME>), App CID, local path, or builtin://<app>",
+      "APP     App name (ipab/apps/<name>), App CID, ipab:// URI, or local path",
     ],
     options: [
       "--swarm URL_OR_ALIAS  Target Swarm (repeatable)",
       "--replace             Overwrite an existing binding for SCHEMA",
     ],
     examples: [
-      "ipab binding set builtin://schema/node-app.v1 builtin://console --replace",
+      "ipab binding set builtin://schema/node-app.v1 console --replace",
       "ipab binding set bafy... md-editor --swarm local --swarm team",
     ],
   },
@@ -1697,7 +1754,7 @@ export function renderHelp(path = ""): string {
       "  -h, --help             Show help for ipab or a command",
       "  --version              Show CLI version",
       "",
-      "Built-in URIs: builtin://console (requires console.cid), builtin://schema/node-app.v1, builtin://schema/project-template.v1",
+      "Built-in Schema URIs: builtin://schema/node-app.v1, builtin://schema/project-template.v1",
       "Run 'ipab COMMAND --help' for command details and command-specific options.",
       footer,
     ].join("\n");

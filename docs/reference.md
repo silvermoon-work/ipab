@@ -43,10 +43,11 @@ Store）。`--swarm URL_OR_ALIAS` 与 `--json` 为命令级选项，放在子命
   保留给原始字节流或 MCP JSON-RPC，不支持 `--json`。其他命令在 `--json`
   模式下发生任何错误时均向 `stdout` 输出结构化 JSON 错误信封（含
   `code`、`error`、`exitCode`、`phase` 及冲突明细）。
-- **内置 URI**：统一使用
-  `builtin://<app>`（`builtin://console`，按需导入独立应用并配置
-  `console.cid` 或 `IPAB_CONSOLE_CID` 后可用）与
-  `builtin://schema/<name>`（`builtin://schema/node-app.v1`、`builtin://schema/project-template.v1`）。
+- **内置 Schema URI**：`builtin://` 严格限定为随包分发的内核 Schema
+  （`builtin://schema/node-app.v1`、`builtin://schema/project-template.v1`）。
+  任何 `builtin://<app>` 引用（含历史 `builtin://console`）均明确拒绝并返回
+  `INVALID_BUILTIN_URI`；已安装 App 请使用裸短名 `<name>`（对应
+  `ipab/apps/<name>`）、`ipab://` URI、精确 CID 或显式本地路径。
 - **退出码契约**：`0` 成功，`1` 运行时错误（含 `daemon status`/`stop`
   未运行、`session call` 返回工具错误），`2` 参数/语法/用法错误，`3`
   全部 409 冲突（含
@@ -57,8 +58,9 @@ Store）。`--swarm URL_OR_ALIAS` 与 `--json` 为命令级选项，放在子命
 
 ### 环境诊断（`ipab doctor`）
 
-`ipab doctor` 只读检查本机状态、身份、Swarm 登记与随包 IPAB
-Skill，不修改文件也不启动 Daemon。
+`ipab doctor` 只读检查本机状态、身份、Swarm 登记、随包 IPAB Skill 与可选的
+`system-console`（核对 `local` Swarm 的 `ipab/apps/console` 安装状态、本地
+`console.cid` 特权信任锚一致性与根块可用性），不修改文件也不启动 Daemon。
 `ipab doctor --fix [--yes]` 经授权后补齐缺失状态并全局安装或更新随包 IPAB
 Skill（来源标记为 `bundled:ipab`，不覆盖自定义内容或 Swarm 管理的 Skill）。
 
@@ -127,7 +129,8 @@ ipab fs rm PATH [--expect OLD_CID]
   `2`）。`fs stat --json` 对 Bundle 目标额外返回 `entryFile` 与 `title`。
 - **`fs get`**：通用导出本地副本，支持普通 UnixFS 文件/目录（如
   `runs/.../output`）、Bundle/Artifact（默认解包，`--raw`
-  导出原始节点）、`ipfs://` CID 与 `builtin://<app>`。省略 `-o` / `--output`
+  导出原始节点）、`ipfs://` CID 与 `builtin://schema/<name>`。省略 `-o` /
+  `--output`
   时创建独立临时目录，默认文本输出为
   `Exported <kind> (<N> file(s), <size>) to <path>`（缺少统计时输出目标路径）；
   `--json` 返回 `{ cid, targetCid, destination, entryFile?, title?, ... }`
@@ -168,7 +171,9 @@ ipab binding set <schema-cid> <app-cid> --swarm work --swarm team
 ipab binding rm <schema-cid> --swarm work
 
 ipab open ipab://work/notes/hello [--app APP] [--new] [--wait] [--browser | --no-browser] [--log] [--raw]
-ipab exec [--wait] [--browser | --no-browser] [--log] builtin://console
+ipab app set console ./app.console.car --swarm local
+ipab config set console.cid <CID>   # 可选：授予精确 CID 本地宿主控制面特权
+ipab exec [--wait] [--browser | --no-browser] [--log] console
 ipab exec --no-browser --wait ./dist/app.car --help
 ```
 
@@ -176,14 +181,29 @@ ipab exec --no-browser --wait ./dist/app.car --help
   App Bundle
   CID），提供按 App 视角的 N:M 支持类型与静态发现元数据查询；移除 App 时绝不静默删除默认绑定，并在存在引用时输出明确
   `Warning`。
+- **统一 App 引用解析顺序**（适用于全量 8 个 App 引用入口：`ipab exec`、
+  `session_exec`、`ipab open --app`、`session_open(app)`、`ipab app inspect`、
+  `app_inspect`、`ipab binding set`、`binding_set`）：
+  1. 先识别无歧义显式形态：`ipab://`
+     URI、`ipfs://<CID>`、精确 CID、显式本地路径（`.`、`..`、`./`、`../`、绝对路径、含路径分隔符或
+     `*.car`）；任何 `builtin://<app>` 立即拒绝并返回 `INVALID_BUILTIN_URI`；
+  2. 合法裸 App 短名 `<name>`：**优先解析
+     `ipab/apps/<name>`**（即使 CLI 当前工作目录存在同名文件夹也绝不提前 `lstat`
+     劫持）；
+  3. 未命中时的回退边界：目录／绑定管理入口（`ipab app inspect`、`app_inspect`、`ipab binding set`、`binding_set`）严格限定在指定或当前默认 Swarm，不跨 Swarm 回退；启动入口（`ipab exec`、`session_exec`、`ipab open --app`、`session_open(app)`）在**未显式传入
+     `--swarm` / `swarm`** 且默认 Swarm 非 `local` 且该 Swarm 不含
+     `ipab/apps/<name>` 时，回退查询 `local` Swarm 的
+     `ipab/apps/<name>`，仍未命中再回退 CLI 当前工作目录中存在的同名本地目录。
 - `binding` 管理 Swarm 中的 Schema → App 默认绑定（省略 `--swarm`
   使用默认 Swarm，`set`/`rm` 可重复 `--swarm`）。`binding list`
   默认仅列已绑定类型，传 `--all` 展示候选 App 声明的全部未绑定类型，支持
   `-q`/`--query` 离线多词元 AND 过滤；`binding inspect` 渐进披露完整 JSON
   Schema、默认 App、候选 App 与 Type Skill 摘要。`SCHEMA` 接受规范 CID 或
-  `builtin://schema/<name>`；`APP` 按 `builtin://` → `ipab://` → CID → 本地
-  `.car`/目录 → `ipab/apps/<NAME>` 顺序解析。`binding resolve`
-  预检 Schema 或 Bundle 会解析到哪个绑定 App 及候选／Skill 元数据。
+  `builtin://schema/<name>`；`APP` 按上述统一 App 引用解析顺序解析（显式
+  `ipab://` / `ipfs://<CID>` / CID / 显式本地 `.car` 或目录路径优先，合法裸
+  `<name>` 优先解析 `ipab/apps/<name>`，不接受
+  `builtin://<app>`）。`binding resolve`
+  预检 Schema 或 Bundle 会解析到哪个 Swarm 绑定 App 及候选／Skill 元数据。
 - **Bundle Type Schema 推荐规范**：建议新建类型在 JSON Schema 顶层填写可读
   `title` 与 `description`，以便目录聚合器用于人机展示与 `-q`/`--query`
   检索；存量无标题 Schema 保持完全兼容，无需迁移。
@@ -193,9 +213,15 @@ ipab exec --no-browser --wait ./dist/app.car --help
   接受 Swarm 路径、URI、CID 或本地 Bundle 目录/`.car` 快照。`exec` 在 `APP`
   之后的所有参数原样透传给 App。App 可在 `ipab.yaml` 声明
   `session: { singleton: true }`；同一 Daemon 下，相同规范 App CID（含显式
-  CID／`ipfs://<CID>`、解析到同一 CID 的 `ipab://` URI）共用活跃或 detached
-  会话，并发启动只创建一个实例。System Console 自声明此行为，`console.cid`
-  仅负责信任与 `builtin://console` 导航。MCP `session_exec` 与 CLI `--json` 返回
+  CID／`ipfs://<CID>`、解析到同一 CID 的 `ipab://`
+  URI 或裸短名）共用活跃或 detached
+  会话，并发启动只创建一个实例。System
+  Console 自声明此行为，通过普通 App 流程安装至 `ipab/apps/console` 并以
+  `ipab exec console` 启动；`console.cid`（或环境变量
+  `IPAB_CONSOLE_CID`）**仅**作为精确规范 CID 级本地宿主控制面特权信任锚（仅当启动的规范 CID 精确匹配时才授予
+  `daemon.observe`、`session.close`、`session.note.edit` 与 `privileged-console`
+  `session.embed`），`ipab/apps/console` 名称或路径本身绝不授予特权。MCP
+  `session_exec` 与 CLI `--json` 返回
   `reused`；关闭后可重新启动。
   未传 App 参数时复用已有实例；再次传不同的非空参数会明确报错，须先显式关闭
   原会话，避免静默丢弃参数。普通 exec App 保持每次独立启动。已有重复实例不会
@@ -907,8 +933,13 @@ ipab daemon run      # 前台运行（不支持 --json）
 
 裸 `ipab daemon`
 仅显示帮助。系统控制台（查看 runs、sessions、connections、storage
-与 diagnostics）通过 `ipab exec builtin://console` 打开（MCP 宿主中通过
-`session_exec({ app: "builtin://console", openBrowser: false })` 打开）。
+与 diagnostics）作为普通 App 安装至 `local` Swarm（
+`ipab app set console ./app.console.car --swarm local`），可选通过
+`ipab config set console.cid <CID>`（或 `IPAB_CONSOLE_CID`）为该精确规范 CID
+授予本地宿主控制面特权（`daemon.observe`、`session.close`、
+`session.note.edit` 与 `privileged-console` `session.embed`；`ipab/apps/console`
+本身绝不授予特权），然后通过 `ipab exec console` 打开（MCP 宿主中通过
+`session_exec({ app: "console", openBrowser: false })` 打开）。
 
 ## Store、配置与结果
 
@@ -917,16 +948,29 @@ ipab daemon run      # 前台运行（不支持 --json）
 `store.gateway` 为可选只读 HTTP(S) Gateway URL（`IPAB_STORE_GATEWAY` / 用户配置
 `ipab config set store.gateway <URL>`），仅用于本地缺块时校验拉取。
 
-| 配置键               | 默认      | 值域／环境变量                                                                                                                         |
-| -------------------- | --------- | -------------------------------------------------------------------------------------------------------------------------------------- |
-| `embed.maxPerParent` | `4`       | 单父会话最大并发嵌入数（非负安全整数，`0` 或 `unlimited` 关闭上限，`default` 恢复默认，修改后免重启生效）；`IPAB_EMBED_MAX_PER_PARENT` |
-| `swarm.default`      | `local`   | 默认 Swarm 别名或 URL                                                                                                                  |
-| `swarm.syncInterval` | `60`      | 同步间隔秒数，1–86400；`IPAB_SWARM_SYNC_INTERVAL`                                                                                      |
-| `store.gateway`      | `null`    | 只读 HTTP(S) Gateway URL 或 `default`；`IPAB_STORE_GATEWAY`                                                                            |
-| `history.enabled`    | `true`    | `true/false`；`IPAB_HISTORY_ENABLED`                                                                                                   |
-| `history.limit`      | `20`      | 正的安全整数；`IPAB_HISTORY_LIMIT`                                                                                                     |
-| `output.retention`   | `history` | `history/none`；`IPAB_OUTPUT_RETENTION`                                                                                                |
-| `bundle.outputDir`   | `dist`    | 非空目录路径；`IPAB_BUNDLE_OUTPUT_DIR`                                                                                                 |
+| 配置键                                | 默认      | 值域／环境变量                                                                                                                                                                                |
+| ------------------------------------- | --------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `console.cid`                         | `null`    | 本地宿主控制面特权信任锚（仅当启动的规范 App CID 精确匹配时授予 System Console 控制面与 `privileged-console` `session.embed` 特权；`ipab/apps/console` 本身绝不授予特权）；`IPAB_CONSOLE_CID` |
+| `embed.maxPerParent`                  | `4`       | 单父会话最大并发嵌入数（非负安全整数，`0` 或 `unlimited` 关闭上限，`default` 恢复默认，修改后免重启生效）；`IPAB_EMBED_MAX_PER_PARENT`                                                        |
+| `session.maxManaged`                  | `8`       | 普通托管会话并发配额上限（正安全整数 `>= 1`，修改后免重启生效）；`IPAB_MAX_MANAGED_SESSIONS`                                                                                                  |
+| `session.idleTimeoutMs`               | `600000`  | 脱离前台后的空闲协商超时毫秒数（`>= 0`，`0` 关闭，跳过已保留会话）；`IPAB_SESSION_IDLE_TIMEOUT_MS`                                                                                            |
+| `session.viewportIdleTtlMs`           | `300000`  | 单会话 MCP Viewport 附着空闲 TTL 毫秒数（`>= 0`，`0` 关闭，到期仅解除该会话附着不杀传输）；`IPAB_SESSION_VIEWPORT_IDLE_TTL_MS`                                                                |
+| `session.memoryLimitMb`               | `null`    | 托管会话总内存预算（正整数 MB，默认 Opt-in 关闭）；`IPAB_SESSION_MEMORY_LIMIT_MB`                                                                                                             |
+| `session.memoryPressureHighPercent`   | `null`    | 宿主机内存高压水位百分比（`50..99`，默认 Opt-in 关闭）；`IPAB_SESSION_MEMORY_PRESSURE_HIGH_PERCENT`                                                                                           |
+| `session.memoryPressureLowPercent`    | `80`      | 宿主机内存退出高压滞回水位百分比（`40..98`，`< high`）；`IPAB_SESSION_MEMORY_PRESSURE_LOW_PERCENT`                                                                                            |
+| `session.memorySampleIntervalMs`      | `30000`   | 内存压力后台采样周期毫秒数（`0` 关闭或 `5000..300000`）；`IPAB_SESSION_MEMORY_SAMPLE_INTERVAL_MS`                                                                                             |
+| `session.reclaimNegotiationTimeoutMs` | `3000`    | `resource_pressure` 协商等待毫秒数（`500..30000`）；`IPAB_SESSION_RECLAIM_NEGOTIATION_TIMEOUT_MS`                                                                                             |
+| `session.reclaimExitGraceMs`          | `2000`    | 协商接受后的退出宽限毫秒数（`500..30000`）；`IPAB_SESSION_RECLAIM_EXIT_GRACE_MS`                                                                                                              |
+| `session.retentionDefaultTtlSeconds`  | `1800`    | 后台保留租约默认 TTL 秒数（`1..86400`）；`IPAB_SESSION_RETENTION_DEFAULT_TTL_SECONDS`                                                                                                         |
+| `session.retentionMaxTtlSeconds`      | `86400`   | 后台保留租约上限 TTL 秒数（`60..604800`）；`IPAB_SESSION_RETENTION_MAX_TTL_SECONDS`                                                                                                           |
+| `session.reclaimRetainedOnCritical`   | `false`   | 极端内存压力且无普通可回收候选时是否允许回收 `background_retained` 会话；`IPAB_SESSION_RECLAIM_RETAINED_ON_CRITICAL`                                                                          |
+| `swarm.default`                       | `local`   | 默认 Swarm 别名或 URL                                                                                                                                                                         |
+| `swarm.syncInterval`                  | `60`      | 同步间隔秒数，1–86400；`IPAB_SWARM_SYNC_INTERVAL`                                                                                                                                             |
+| `store.gateway`                       | `null`    | 只读 HTTP(S) Gateway URL 或 `default`；`IPAB_STORE_GATEWAY`                                                                                                                                   |
+| `history.enabled`                     | `true`    | `true/false`；`IPAB_HISTORY_ENABLED`                                                                                                                                                          |
+| `history.limit`                       | `20`      | 正的安全整数；`IPAB_HISTORY_LIMIT`                                                                                                                                                            |
+| `output.retention`                    | `history` | `history/none`；`IPAB_OUTPUT_RETENTION`                                                                                                                                                       |
+| `bundle.outputDir`                    | `dist`    | 非空目录路径；`IPAB_BUNDLE_OUTPUT_DIR`                                                                                                                                                        |
 
 `config get [KEY]` 显示有效值与 `flag/env/user/default`
 来源；`config set KEY VALUE`
@@ -956,6 +1000,9 @@ ipab session view SESSION_ID [--view-uri URI] [--browser | --no-browser]
 ipab session call SESSION_ID TOOL [--args JSON | --args-file PATH]
 ipab session close SESSION_ID [--publish TARGET]
 ipab session kill SESSION_ID
+ipab session retain SESSION_ID --reason TEXT [--ttl SECONDS]
+ipab session unretain SESSION_ID
+ipab session pressure [--refresh]
 ipab session rm (SESSION_ID... | FILTERS) [--delete-output] [--yes]
 ```
 
@@ -986,6 +1033,22 @@ ipab session rm (SESSION_ID... | FILTERS) [--delete-output] [--yes]
   `--publish TARGET` 将已确认产出发布到目标路径）。
 - `session kill` 跨平台强制终止会话进程树（不保存、不等待优雅退出，终态归因为
   `interrupted`）。
+- `session retain` / `session unretain` 为 Daemon 托管会话声明、续期或撤销有界
+  Operator 后台保留租约（`--reason TEXT` 必填，`--ttl SECONDS` 受
+  `session.retentionMaxTtlSeconds` 约束；亦可经
+  `PUT/DELETE /v1/sessions/:id/retention`
+  或 MCP `session_retention_set` 调用）。
+- `session pressure`
+  查询当前槽位占用、三态分级计数、宿主机与托管会话内存、回收候选排序与最近回收事件（`--refresh`
+  绕过 5 秒采样缓存；对应 HTTP `GET /v1/sessions/pressure`，并增量聚合至
+  `GET /v1/daemon/status` 与 MCP `daemon_status`）。
+- **OS 风格后台回收与 Console 预留管理槽位**：活跃托管会话按三态运行期分级
+  （`foreground`、`background_retained`、`background_reclaimable`）管理。配额满额或开启内存压力阈值触发回收时，系统按可释放内存优先 +
+  LRU 顺序仅对后台可回收候选发起有界 `resource_pressure`
+  协商，超时或拒绝经二次复核升级为受控强杀（终态 `resource_pressure` /
+  `resource_pressure_killed`，保留历史与便签，不代写 Swarm；`user_close`
+  始终隔离永不强杀）。已配置的 `console.cid` 在普通配额之外享有 **1 个**
+  专用管理槽位，确保配额满额时仍可打开 System Console。
 - `session rm` 删除已结束/中断/崩溃记录（支持指定 ID 或按
   `--app`/`--status`/`--since`/`--until` 筛选，非 TTY 需
   `--yes`），并在同事务清理对应便签与变更历史。
@@ -1022,7 +1085,7 @@ ipab session rm (SESSION_ID... | FILTERS) [--delete-output] [--yes]
   `expectedNoteVersion`）与 `session_note_history`（入参 `sessionId`
   及可选分页参数）；`session_list`
   与 `session_inspect` 同步返回
-  `note`、`noteUpdatedAt`、`noteVersion`。系统控制台（`builtin://console`）亦提供一致的便签展示、编辑与历史查看入口。
+  `note`、`noteUpdatedAt`、`noteVersion`。系统控制台（`ipab exec console`）亦提供一致的便签展示、编辑与历史查看入口。
 - **本地 SQLite 持久化**：当前值与只追加变更事件原子写入 Daemon 本地
   `state.sqlite`（`session_notes` 与 `session_note_events`
   表），重启不丢失，不因关闭或结束自动删除，随显式删除记录统一清理。

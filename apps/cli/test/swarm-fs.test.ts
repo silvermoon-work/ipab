@@ -26,9 +26,9 @@ import {
   statSwarmFsPath,
 } from "../src/swarm-fs.js";
 import {
+  applyUnixfsMutations,
   encodeUnixfsDirectory,
   resolveUnixfsPath,
-  setUnixfsPath,
 } from "../src/unixfs-tree.js";
 import { LOCAL_SWARM_HOLD_OWNER } from "../src/swarm.js";
 
@@ -1458,12 +1458,9 @@ describe("Swarm UnixFS operation layer (swarm-fs)", { tags: ["unit"] }, () => {
 
       // 1b. Rebuild and remove with matching expect on mocked networked v7 Swarm
       const v7 = await makeV7Root(env.store);
-      const mounted = await setUnixfsPath(
-        env.store,
-        v7.rootCid,
-        "a/b/c",
-        CID.parse(cidA),
-      );
+      const mounted = await applyUnixfsMutations(env.store, v7.rootCid, [
+        { op: "set", path: "a/b/c", targetCid: CID.parse(cidA) },
+      ]);
       const snapWithPath: SwarmModule.Snapshot = {
         ...v7.snapshot,
         stateBundle: {

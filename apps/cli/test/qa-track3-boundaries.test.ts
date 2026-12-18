@@ -155,7 +155,7 @@ function createEmbedFixture(
   const host: EmbedRegistryHost = {
     getEmbedSessionRecord: (id) => records.get(id) ?? null,
     getDaemonPort: () => null,
-    getBuiltinConsoleCid: () => null,
+    getConfiguredConsoleCid: () => null,
     isConsoleSession: () => false,
     hasActiveSessionClients: () => false,
     matchesEmbedScope: () => true,

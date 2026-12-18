@@ -9,6 +9,18 @@ export type ConfigKey =
   | "console.cid"
   | "daemon.uiPort"
   | "embed.maxPerParent"
+  | "session.maxManaged"
+  | "session.idleTimeoutMs"
+  | "session.viewportIdleTtlMs"
+  | "session.memoryLimitMb"
+  | "session.memoryPressureHighPercent"
+  | "session.memoryPressureLowPercent"
+  | "session.memorySampleIntervalMs"
+  | "session.reclaimNegotiationTimeoutMs"
+  | "session.reclaimExitGraceMs"
+  | "session.retentionDefaultTtlSeconds"
+  | "session.retentionMaxTtlSeconds"
+  | "session.reclaimRetainedOnCritical"
   | "swarm.default"
   | "swarm.cacheTtl"
   | "swarm.syncInterval"
@@ -31,6 +43,20 @@ export interface ConfigItem {
   value: ConfigValue;
   source: Source;
 }
+export interface SessionPolicyConfig {
+  readonly maxManaged: number;
+  readonly idleTimeoutMs: number;
+  readonly viewportIdleTtlMs: number;
+  readonly memoryLimitMb: number | null;
+  readonly memoryPressureHighPercent: number | null;
+  readonly memoryPressureLowPercent: number;
+  readonly memorySampleIntervalMs: number;
+  readonly reclaimNegotiationTimeoutMs: number;
+  readonly reclaimExitGraceMs: number;
+  readonly retentionDefaultTtlSeconds: number;
+  readonly retentionMaxTtlSeconds: number;
+  readonly reclaimRetainedOnCritical: boolean;
+}
 export const LOCAL_SWARM_ALIAS = "local";
 export const LOCAL_SWARM_URL =
   "https://example.invalid/v1/0000000000000000/0000000000000000";
@@ -52,6 +78,18 @@ export const defaults: Record<ConfigKey, ConfigValue> = {
   "console.cid": null,
   "daemon.uiPort": 0,
   "embed.maxPerParent": 4,
+  "session.maxManaged": 8,
+  "session.idleTimeoutMs": 600000,
+  "session.viewportIdleTtlMs": 300000,
+  "session.memoryLimitMb": null,
+  "session.memoryPressureHighPercent": null,
+  "session.memoryPressureLowPercent": 80,
+  "session.memorySampleIntervalMs": 30000,
+  "session.reclaimNegotiationTimeoutMs": 3000,
+  "session.reclaimExitGraceMs": 2000,
+  "session.retentionDefaultTtlSeconds": 1800,
+  "session.retentionMaxTtlSeconds": 86400,
+  "session.reclaimRetainedOnCritical": false,
   "swarm.default": LOCAL_SWARM_URL,
   "swarm.cacheTtl": 300,
   "swarm.syncInterval": 60,
@@ -66,6 +104,23 @@ const environments: Partial<Record<ConfigKey, string>> = {
   "console.cid": "IPAB_CONSOLE_CID",
   "daemon.uiPort": "IPAB_DAEMON_UI_PORT",
   "embed.maxPerParent": "IPAB_EMBED_MAX_PER_PARENT",
+  "session.maxManaged": "IPAB_MAX_MANAGED_SESSIONS",
+  "session.idleTimeoutMs": "IPAB_SESSION_IDLE_TIMEOUT_MS",
+  "session.viewportIdleTtlMs": "IPAB_SESSION_VIEWPORT_IDLE_TTL_MS",
+  "session.memoryLimitMb": "IPAB_SESSION_MEMORY_LIMIT_MB",
+  "session.memoryPressureHighPercent":
+    "IPAB_SESSION_MEMORY_PRESSURE_HIGH_PERCENT",
+  "session.memoryPressureLowPercent":
+    "IPAB_SESSION_MEMORY_PRESSURE_LOW_PERCENT",
+  "session.memorySampleIntervalMs": "IPAB_SESSION_MEMORY_SAMPLE_INTERVAL_MS",
+  "session.reclaimNegotiationTimeoutMs":
+    "IPAB_SESSION_RECLAIM_NEGOTIATION_TIMEOUT_MS",
+  "session.reclaimExitGraceMs": "IPAB_SESSION_RECLAIM_EXIT_GRACE_MS",
+  "session.retentionDefaultTtlSeconds":
+    "IPAB_SESSION_RETENTION_DEFAULT_TTL_SECONDS",
+  "session.retentionMaxTtlSeconds": "IPAB_SESSION_RETENTION_MAX_TTL_SECONDS",
+  "session.reclaimRetainedOnCritical":
+    "IPAB_SESSION_RECLAIM_RETAINED_ON_CRITICAL",
   "swarm.cacheTtl": "IPAB_SWARM_CACHE_TTL",
   "swarm.syncInterval": "IPAB_SWARM_SYNC_INTERVAL",
   "swarm.forceRefresh": "IPAB_SWARM_FORCE_REFRESH",
@@ -132,11 +187,213 @@ export function visibleConfig(item: ConfigItem): ConfigItem {
   return item;
 }
 
+type SessionConfigKey = Extract<ConfigKey, `session.${string}`>;
+
+function isSessionConfigKey(key: ConfigKey): key is SessionConfigKey {
+  return key.startsWith("session.");
+}
+
+function parseSessionConfigValue(
+  key: SessionConfigKey,
+  value: unknown,
+  text: boolean,
+): ConfigValue {
+  let normalized: unknown = value;
+  if (text && typeof normalized === "string") {
+    if (normalized === "default") return defaults[key];
+    if (
+      (key === "session.memoryLimitMb" ||
+        key === "session.memoryPressureHighPercent") &&
+      normalized === "null"
+    ) {
+      return null;
+    }
+    if (key === "session.reclaimRetainedOnCritical") {
+      if (normalized === "true") return true;
+      if (normalized === "false") return false;
+    } else if (/^(0|[1-9]\d*)$/.test(normalized)) {
+      normalized = Number(normalized);
+    }
+  }
+
+  switch (key) {
+    case "session.maxManaged":
+      if (
+        typeof normalized === "number" &&
+        Number.isSafeInteger(normalized) &&
+        normalized >= 1
+      ) {
+        return normalized;
+      }
+      return syntax(
+        "session.maxManaged requires a positive safe integer (>= 1) or default.",
+      );
+    case "session.idleTimeoutMs":
+    case "session.viewportIdleTtlMs":
+      if (
+        typeof normalized === "number" &&
+        Number.isSafeInteger(normalized) &&
+        normalized >= 0
+      ) {
+        return normalized;
+      }
+      return syntax(
+        `${key} requires a non-negative safe integer (>= 0) or default.`,
+      );
+    case "session.memoryLimitMb":
+      if (
+        normalized === null ||
+        (typeof normalized === "number" &&
+          Number.isSafeInteger(normalized) &&
+          normalized >= 1)
+      ) {
+        return normalized;
+      }
+      return syntax(
+        "session.memoryLimitMb requires a positive safe integer (MB), null, or default.",
+      );
+    case "session.memoryPressureHighPercent":
+      if (
+        normalized === null ||
+        (typeof normalized === "number" &&
+          Number.isSafeInteger(normalized) &&
+          normalized >= 50 &&
+          normalized <= 99)
+      ) {
+        return normalized;
+      }
+      return syntax(
+        "session.memoryPressureHighPercent requires an integer from 50 to 99, null, or default.",
+      );
+    case "session.memoryPressureLowPercent":
+      if (
+        typeof normalized === "number" &&
+        Number.isSafeInteger(normalized) &&
+        normalized >= 40 &&
+        normalized <= 98
+      ) {
+        return normalized;
+      }
+      return syntax(
+        "session.memoryPressureLowPercent requires an integer from 40 to 98 or default.",
+      );
+    case "session.memorySampleIntervalMs":
+      if (
+        typeof normalized === "number" &&
+        Number.isSafeInteger(normalized) &&
+        (normalized === 0 || (normalized >= 5000 && normalized <= 300000))
+      ) {
+        return normalized;
+      }
+      return syntax(
+        "session.memorySampleIntervalMs requires 0 or an integer from 5000 to 300000.",
+      );
+    case "session.reclaimNegotiationTimeoutMs":
+    case "session.reclaimExitGraceMs":
+      if (
+        typeof normalized === "number" &&
+        Number.isSafeInteger(normalized) &&
+        normalized >= 500 &&
+        normalized <= 30000
+      ) {
+        return normalized;
+      }
+      return syntax(`${key} requires an integer from 500 to 30000.`);
+    case "session.retentionDefaultTtlSeconds":
+      if (
+        typeof normalized === "number" &&
+        Number.isSafeInteger(normalized) &&
+        normalized >= 1 &&
+        normalized <= 86400
+      ) {
+        return normalized;
+      }
+      return syntax(
+        "session.retentionDefaultTtlSeconds requires an integer from 1 to 86400.",
+      );
+    case "session.retentionMaxTtlSeconds":
+      if (
+        typeof normalized === "number" &&
+        Number.isSafeInteger(normalized) &&
+        normalized >= 60 &&
+        normalized <= 604800
+      ) {
+        return normalized;
+      }
+      return syntax(
+        "session.retentionMaxTtlSeconds requires an integer from 60 to 604800.",
+      );
+    case "session.reclaimRetainedOnCritical":
+      if (typeof normalized === "boolean") return normalized;
+      return syntax(
+        "session.reclaimRetainedOnCritical requires true or false.",
+      );
+  }
+}
+
+export function resolveSessionPolicyConfig(
+  items: readonly ConfigItem[],
+  onWarning?: (message: string) => void,
+): SessionPolicyConfig {
+  const byKey = new Map<ConfigKey | "state-dir", ConfigValue>();
+  for (const item of items) byKey.set(item.key, item.value);
+  const get = <T extends ConfigValue>(key: ConfigKey): T =>
+    (byKey.has(key) ? byKey.get(key) : defaults[key]) as T;
+
+  const memoryPressureHighPercent = get<number | null>(
+    "session.memoryPressureHighPercent",
+  );
+  let memoryPressureLowPercent = get<number>(
+    "session.memoryPressureLowPercent",
+  );
+  if (
+    memoryPressureHighPercent !== null &&
+    memoryPressureLowPercent >= memoryPressureHighPercent
+  ) {
+    const clamped = Math.max(40, memoryPressureHighPercent - 5);
+    onWarning?.(
+      `session.memoryPressureLowPercent (${memoryPressureLowPercent}) must be less than session.memoryPressureHighPercent (${memoryPressureHighPercent}); clamped to ${clamped}.`,
+    );
+    memoryPressureLowPercent = clamped;
+  }
+
+  let retentionDefaultTtlSeconds = get<number>(
+    "session.retentionDefaultTtlSeconds",
+  );
+  const retentionMaxTtlSeconds = get<number>("session.retentionMaxTtlSeconds");
+  if (retentionDefaultTtlSeconds > retentionMaxTtlSeconds) {
+    onWarning?.(
+      `session.retentionDefaultTtlSeconds (${retentionDefaultTtlSeconds}) exceeds session.retentionMaxTtlSeconds (${retentionMaxTtlSeconds}); clamped to ${retentionMaxTtlSeconds}.`,
+    );
+    retentionDefaultTtlSeconds = retentionMaxTtlSeconds;
+  }
+
+  return {
+    maxManaged: get<number>("session.maxManaged"),
+    idleTimeoutMs: get<number>("session.idleTimeoutMs"),
+    viewportIdleTtlMs: get<number>("session.viewportIdleTtlMs"),
+    memoryLimitMb: get<number | null>("session.memoryLimitMb"),
+    memoryPressureHighPercent,
+    memoryPressureLowPercent,
+    memorySampleIntervalMs: get<number>("session.memorySampleIntervalMs"),
+    reclaimNegotiationTimeoutMs: get<number>(
+      "session.reclaimNegotiationTimeoutMs",
+    ),
+    reclaimExitGraceMs: get<number>("session.reclaimExitGraceMs"),
+    retentionDefaultTtlSeconds,
+    retentionMaxTtlSeconds,
+    reclaimRetainedOnCritical: get<boolean>(
+      "session.reclaimRetainedOnCritical",
+    ),
+  };
+}
+
 export function parseValue(
   key: ConfigKey,
   value: unknown,
   text = false,
 ): ConfigValue {
+  if (isSessionConfigKey(key)) return parseSessionConfigValue(key, value, text);
   if (text && typeof value === "string") {
     if (key === "daemon.uiPort" && value === "default") return defaults[key];
     if (key === "embed.maxPerParent") {

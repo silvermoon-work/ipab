@@ -41,8 +41,7 @@ import {
   type SwarmsResponse,
 } from "../src/system-console.js";
 import {
-  deleteUnixfsPath,
-  setUnixfsPath,
+  applyUnixfsMutations,
   walkUnixfsNames,
   walkUnixfsTree,
 } from "../src/unixfs-tree.js";
@@ -562,15 +561,25 @@ describe(
           await stStore.put(c1, b1);
 
           let root = CID.parse(await importFiles(stStore, { "init.txt": "0" }));
-          for (const p of ["z.txt", "a.txt", "m/z.txt", "m/a.txt", "b/c.txt"]) {
-            root = (await setUnixfsPath(stStore, root, p, c1)).newRootCid;
-          }
+          root = (
+            await applyUnixfsMutations(
+              stStore,
+              root,
+              ["z.txt", "a.txt", "m/z.txt", "m/a.txt", "b/c.txt"].map((p) => ({
+                op: "set" as const,
+                path: p,
+                targetCid: c1,
+              })),
+            )
+          ).newRootCid;
           const names = await walkUnixfsNames(stStore, root);
           expect(names).toBeDefined();
           const tree = await walkUnixfsTree(stStore, root);
           expect(tree).toBeDefined();
-          // Delete one nested child so parent dir updates (childUpdate branch)
-          const delRes = await deleteUnixfsPath(stStore, root, "m/z.txt");
+          // Delete one nested child so parent dir updates
+          const delRes = await applyUnixfsMutations(stStore, root, [
+            { op: "delete", path: "m/z.txt" },
+          ]);
           expect(delRes.newRootCid).toBeDefined();
         } finally {
           await stStore.close();
@@ -1291,11 +1300,23 @@ describe(
         try {
           const consoleCid = await consoleFixtureApp(harness.store);
           harness.service.state.setConfig("console.cid", consoleCid);
+          expect(
+            (
+              await cli(harness.stateDir, [
+                "app",
+                "set",
+                "console",
+                consoleCid,
+                "--swarm",
+                "local",
+              ])
+            ).code,
+          ).toBe(0);
           const launched = await cli(harness.stateDir, [
             "exec",
             "--no-browser",
             "--json",
-            "builtin://console",
+            "console",
           ]);
           expect(launched.code, launched.err).toBe(0);
           const sid = (JSON.parse(launched.out) as { sessionId: string })
@@ -2083,13 +2104,25 @@ describe(
           expect(bindBuiltinMissing.code).toBe(1);
           const consoleCid = await consoleFixtureApp(harness.store);
           harness.service.state.setConfig("console.cid", consoleCid);
-          const bindSetBuiltin = await cli(harness.stateDir, [
+          expect(
+            (
+              await cli(harness.stateDir, [
+                "app",
+                "set",
+                "console",
+                consoleCid,
+                "--swarm",
+                "local",
+              ])
+            ).code,
+          ).toBe(0);
+          const bindSetBare = await cli(harness.stateDir, [
             "binding",
             "set",
             "builtin://schema/node-app.v1",
-            "builtin://console",
+            "console",
           ]);
-          expect(bindSetBuiltin.code, bindSetBuiltin.err).toBe(0);
+          expect(bindSetBare.code, bindSetBare.err).toBe(0);
           const conflictAppCid = await app(work.store, "process.exit(0);");
           const bindSetConflict = await cli(harness.stateDir, [
             "binding",
@@ -2117,7 +2150,7 @@ describe(
             "exec",
             "--no-browser",
             "--json",
-            "builtin://console",
+            "console",
           ]);
           expect(launched.code, launched.err).toBe(0);
           const sid = (JSON.parse(launched.out) as { sessionId: string })
@@ -2174,7 +2207,7 @@ describe(
             "list",
             "--all",
             "--app",
-            "builtin://console",
+            consoleCid,
             "--since",
             "2020-01-01T00:00:00Z",
             "--until",
@@ -2420,11 +2453,11 @@ describe(
             });
             expect(rmWithRun.status).toBe(200);
 
-            // Exec detached human output (L3782)
+            // Exec detached human output
             const execDetach = await cli(harness.stateDir, [
               "exec",
               "--no-browser",
-              "builtin://console",
+              "console",
             ]);
             expect(execDetach.code, execDetach.err).toBe(0);
             const detachedMatch = /Session\s+(\S+)/i.exec(execDetach.out);
@@ -2434,20 +2467,6 @@ describe(
                 "kill",
                 detachedMatch[1]!,
               ]);
-            }
-
-            // Binding resolve with builtinDefault: true (" (built-in default)" L1827 & daemon-api L2969)
-            const defaultSchemaCid = harness.service.builtins.defaults
-              .keys()
-              .next().value;
-            if (defaultSchemaCid) {
-              const resBuiltinDef = await cli(harness.stateDir, [
-                "binding",
-                "resolve",
-                defaultSchemaCid,
-              ]);
-              expect(resBuiltinDef.code, resBuiltinDef.err).toBe(0);
-              expect(resBuiltinDef.out).toContain("built-in default");
             }
 
             // Exercise mapErrorToHttpStatus for 401, 403, 409 (CAS_CONFLICT/CONFLICT/PATH_CONFLICT), 501
@@ -2701,13 +2720,13 @@ describe(
           const consoleAppCid = await consoleFixtureApp(work.store);
           service.state.setConfig("console.cid", consoleAppCid);
           const consoleExec = await service.sessionRegistry.execSession({
-            app: "builtin://console",
+            app: consoleAppCid,
           });
           try {
             const consoleGrant = createConsoleGrant({
               runId: consoleExec.session.runId!,
               appCid: consoleAppCid,
-              currentBuiltinConsoleCid: consoleAppCid,
+              currentConfiguredConsoleCid: consoleAppCid,
               generation: service.generation,
             })!;
             const consoleSig = new AbortController().signal;
@@ -3067,14 +3086,11 @@ describe(
             });
             expect(lsNoTree.status).toBe(200);
 
-            // mcp.fsStat & mcp.fsLs with target omitted, plus builtins.app("builtin://schema/node-app.v1") -> null
+            // mcp.fsStat & mcp.fsLs with target omitted
             expect(
               await mcp.fsStat({ swarm: "local", path: "docs/fs-rep" }),
             ).toBeDefined();
             expect(await mcp.fsLs({ swarm: "local" })).toBeDefined();
-            expect(
-              service.state.builtinApp("builtin://schema/node-app.v1"),
-            ).toBeUndefined();
 
             // CLI fs ls --refresh on local, fs stat --refresh on local, fs search --swarm local, binding list --swarm local, open with /nonexistent --swarm local
             expect(
@@ -3790,13 +3806,13 @@ describe(
           // Offline consoleFsLs / consoleFsStat / consoleFsSearch via withVerifiedFsStore offline-cache fallback
           const offConsoleAppCid = consoleAppCid;
           const offConsoleExec = await service.sessionRegistry.execSession({
-            app: "builtin://console",
+            app: offConsoleAppCid,
           });
           try {
             const offConsoleGrant = createConsoleGrant({
               runId: offConsoleExec.session.runId!,
               appCid: offConsoleAppCid,
-              currentBuiltinConsoleCid: offConsoleAppCid,
+              currentConfiguredConsoleCid: offConsoleAppCid,
               generation: service.generation,
             })!;
             const offSwarms = (await service.systemConsole.query(

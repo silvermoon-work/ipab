@@ -21,13 +21,26 @@ quoted relative or absolute directory path snapshots a valid local Content
 Bundle into the local Store first, then uses the selected Swarm's exact-type
 binding and passes only that snapshot CID. `ipab exec` and `ipab binding set`
 accept local App `.car` files or assembled App Bundle directories in the same
-way. Local directory snapshots honor `.bundle-ignore` and validate the metadata,
-type and entry using the normal Bundle encoder. They do not compile source,
-generate a CAR in the source directory, publish (except explicit `binding set`),
-or write App edits back to the directory. Temporary ownership protects the
-snapshot through execution or registration and is then released; existing
-history retention rules apply. `--raw` has no additional effect on a local
-snapshot; refresh flags still control the Swarm registry lookup.
+way. All App reference entrypoints (`ipab exec`, `session_exec`,
+`ipab open --app`, `session_open(app)`, `ipab app inspect`, `app_inspect`,
+`ipab binding set`, and `binding_set`) share one unified resolution order:
+explicit forms (`ipab://`, `ipfs://<CID>`, exact CID, and explicit local paths
+such as `./`, `../`, absolute paths, or `*.car`) are classified first; a valid
+bare `<name>` prioritizes `ipab/apps/<name>` (never hijacked by a same-named
+directory in the CLI cwd); for launch commands without an explicit `--swarm` /
+`swarm`, if the default Swarm is not `local` and lacks `ipab/apps/<name>`,
+resolution falls back to the `local` Swarm's `ipab/apps/<name>`, then to a CLI
+cwd fallback directory if present. `builtin://` URIs are strictly reserved for
+packaged kernel schemas (`builtin://schema/node-app.v1`,
+`builtin://schema/project-template.v1`); any `builtin://<app>` URI (including
+`builtin://console`) is rejected with `INVALID_BUILTIN_URI`. Local directory
+snapshots honor `.bundle-ignore` and validate the metadata, type and entry using
+the normal Bundle encoder. They do not compile source, generate a CAR in the
+source directory, publish (except explicit `binding set`), or write App edits
+back to the directory. Temporary ownership protects the snapshot through
+execution or registration and is then released; existing history retention rules
+apply. `--raw` has no additional effect on a local snapshot; refresh flags still
+control the Swarm registry lookup.
 
 Browser preferences and cancellation signals are runtime controls, not
 additional business inputs. Registration stays
@@ -343,9 +356,9 @@ timeout reclamation applies once all clients detach). `SIGINT`/`SIGTERM`,
 startup failures, unexpected channel disconnects, and exceptional exits always
 abort via `cancelOpenSession()` and never submit an `outputCid`.
 
-When opened from the CLI (`ipab open <target>`, `ipab exec <app>`,
-`ipab exec builtin://console`), both `ipab open` and `ipab exec` delegate to the
-IPAB Daemon and **return immediately (exit code 0)** once the managed Session is
+When opened from the CLI (`ipab open <target>`, `ipab exec <app>`, e.g.
+`ipab exec console`), both `ipab open` and `ipab exec` delegate to the IPAB
+Daemon and **return immediately (exit code 0)** once the managed Session is
 ready (printing `sessionId`, `webUrl`, `reused`, etc. and opening the browser
 unless `--no-browser`). New managed Sessions directly reuse their Run UUID
 (`sessionId === runId`, with no separate `sN` numbering); legacy `sN` IDs from
@@ -419,11 +432,13 @@ For chat hosts that expect a fixed stdio MCP server (such as VS Code
   `confirmedCid` (or `inputCid`), never committing unsaved dirty drafts.
   Disconnecting a host detaches its Sessions without saving or stopping their
   Apps.
-- Launches the built-in interactive System Console (runs, sessions, editable
-  session notes & change history, connections, storage, diagnostics, and local
-  Hot Exit drafts) via
-  `session_exec({ app: "builtin://console", openBrowser: false })` inside the
-  embedded MCP Apps UI (`daemon_status` returns read-only status data only).
+- Launches the interactive System Console (installed as a normal App via
+  `ipab app set console ./app.console.car --swarm local`, with optional host
+  control-plane privilege authorization via `ipab config set console.cid <CID>`
+  or `IPAB_CONSOLE_CID`; covers runs, sessions, editable session notes & change
+  history, connections, storage, diagnostics, and local Hot Exit drafts) via
+  `session_exec({ app: "console", openBrowser: false })` inside the embedded MCP
+  Apps UI (`daemon_status` returns read-only status data only).
 - Presents App views through `ui://ipab/session-host`. Calling `session_open` or
   `session_exec` directly renders the embedded MCP Apps UI in the host
   (`openBrowser` defaults to `false`), so callers must not invoke `session_view`
@@ -473,14 +488,18 @@ when an App is upgraded to a new CID.
 Runtime safety boundaries remain strictly enforced for ordinary Apps:
 
 - Only `kind: "target"` is allowed (attaching by arbitrary `sessionId` via
-  `kind: "session"` is reserved for `builtin://console` and rejected with
-  `EMBED_FORBIDDEN`).
+  `kind: "session"` is reserved for the locally authorized System Console whose
+  canonical App CID matches `console.cid` / `IPAB_CONSOLE_CID`, and is otherwise
+  rejected with `EMBED_FORBIDDEN`).
 - Targets must be a readable immutable CID or an `ipab://` URI inside the
   parent's authorized Swarm; local file paths, arbitrary URLs, Console Apps,
   direct self-embedding, and multi-hop cycles are rejected.
 - Concurrency quotas, sandboxed iframes, run-scoped `viewGrant` tokens, and
   cascade teardown when the parent run ends are always enforced.
-- Ordinary Apps never receive `builtin://console` privileges (`console.*`).
+- Ordinary Apps (including any App registered under `ipab/apps/console` whose
+  canonical CID does not match `console.cid` / `IPAB_CONSOLE_CID`) never receive
+  System Console host control-plane privileges (`daemon.observe`,
+  `session.close`, `session.note.edit`, `privileged-console` `session.embed`).
 
 ### Open, mount and detach
 
@@ -541,14 +560,15 @@ already committed CAS was not rolled back.
 Distinguish an outer channel failure from the inner JSON-RPC tool response.
 `CHANNEL_UNSUPPORTED` or `CHANNEL_NOT_FOUND` can indicate an old host or
 disabled transport. For `CHANNEL_FORBIDDEN`, verify the channel is opened from
-an active ordinary run (the built-in Console uses its own privileged port
-instead of `ipab.embed/v1`). **Do not retry via Console.** `EMBED_FORBIDDEN`
-means scope or ownership was denied; `EMBED_REVOKED` means the attachment or
-embedding scope was revoked and is no longer usable; `EMBED_INIT_TIMEOUT` means
-`open` exceeded its initialization budget (cold target spawns inherit the host's
-child startup budget plus `initHandshakeTimeoutMs`, while attaching an existing
-session uses `initHandshakeTimeoutMs`) without revoking the parent embedding
-scope—check child startup health before retrying. Check type bindings for
+an active ordinary run (the locally authorized System Console matching
+`console.cid` / `IPAB_CONSOLE_CID` uses its own privileged port instead of
+`ipab.embed/v1`). **Do not retry via Console.** `EMBED_FORBIDDEN` means scope or
+ownership was denied; `EMBED_REVOKED` means the attachment or embedding scope
+was revoked and is no longer usable; `EMBED_INIT_TIMEOUT` means `open` exceeded
+its initialization budget (cold target spawns inherit the host's child startup
+budget plus `initHandshakeTimeoutMs`, while attaching an existing session uses
+`initHandshakeTimeoutMs`) without revoking the parent embedding scope—check
+child startup health before retrying. Check type bindings for
 `EMBED_NO_APP_BOUND`, the selected view for `EMBED_NO_UI`, and release unneeded
 attachments for `EMBED_QUOTA_EXCEEDED` (or adjust the per-parent concurrent
 embed limit via `embed.maxPerParent` / `IPAB_EMBED_MAX_PER_PARENT`, using `0` or
@@ -557,11 +577,13 @@ limit is independent of the `IPAB_SESSION_EMBED_ALLOWLIST` capability
 authorization gate). New hosts do not impose a depth limit; old configuration
 and errors are compatibility data only.
 
-These names are **internal host grants for the built-in Console**, not an author
-permission menu. Legacy spellings and mixed invalid arrays are rejected. There
-are no persisted grant fields to migrate. The Console's `session.embed` is
-checked independently against its active run, built-in CID and Daemon
-generation; ordinary Apps never receive its privileged port.
+These names are **internal host grants for the locally authorized System
+Console** (whose canonical App CID matches `console.cid` / `IPAB_CONSOLE_CID`),
+not an author permission menu. Legacy spellings and mixed invalid arrays are
+rejected. There are no persisted grant fields to migrate. The Console's
+`session.embed` is checked independently against its active run, configured
+`console.cid` canonical CID, and Daemon generation; `ipab/apps/console` alone
+never grants privileges, and ordinary Apps never receive its privileged port.
 
 | Rejected legacy name | Internal grant      | Checked operation                    |
 | -------------------- | ------------------- | ------------------------------------ |

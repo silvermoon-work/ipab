@@ -8,12 +8,38 @@ export const IPAB_SHUTDOWN_CODE_MAX_CHARS = 64;
 export const IPAB_SHUTDOWN_GRACE_MIN_MS = 500;
 export const IPAB_SHUTDOWN_GRACE_MAX_MS = 30_000;
 
+export const IPAB_BACKGROUND_RETENTION_CAPABILITY =
+  "background-retention" as const;
+export const IPAB_RETENTION_REASON_MAX_CHARS = 256;
+export const IPAB_RETENTION_MIN_TTL_MS = 1_000;
+export const IPAB_RETENTION_DEFAULT_TTL_MS = 1_800_000;
+export const IPAB_RETENTION_MAX_TTL_MS = 86_400_000;
+
 export type ShutdownRequestReason =
   | "user_close"
   | "idle_timeout"
   | "daemon_shutdown"
   | "embed_parent_cleanup"
-  | "host_cancel";
+  | "host_cancel"
+  | "resource_pressure";
+
+export type SessionRetentionOwner = "app" | "operator";
+export type SessionBackgroundRetentionOwner = SessionRetentionOwner;
+
+export interface SessionBackgroundRetention {
+  readonly active: true;
+  readonly reason: string;
+  readonly owner: SessionRetentionOwner;
+  readonly grantedAt: string;
+  readonly updatedAt: string;
+  readonly expiresAt: string;
+  readonly ttlMs: number;
+}
+
+export interface SetBackgroundRetentionParams {
+  readonly reason: string;
+  readonly ttlMs?: number;
+}
 
 export interface ShutdownRequest {
   readonly requestId: string;
@@ -232,6 +258,16 @@ export interface IpabRawBlockExtension {
 
 export interface IpabShutdownNegotiationExtension {
   onShutdownRequest(handler: ShutdownRequestHandler): () => void;
+}
+
+export interface IpabBackgroundRetentionExtension {
+  setBackgroundRetention(
+    params: SetBackgroundRetentionParams,
+    options?: { readonly signal?: AbortSignal },
+  ): Promise<SessionBackgroundRetention>;
+  releaseBackgroundRetention(options?: {
+    readonly signal?: AbortSignal;
+  }): Promise<void>;
 }
 
 export type IpabAbiErrorCode =

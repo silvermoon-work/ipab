@@ -13,7 +13,6 @@ import {
   rename,
   stat,
   unlink,
-  writeFile,
 } from "node:fs/promises";
 import {
   createServer,
@@ -273,30 +272,147 @@ export interface RunningHubServer {
   close(): Promise<void>;
 }
 
+const WINDOWS_RENAME_RETRY_CODES = new Set(["EPERM", "EACCES", "EBUSY"]);
+const RENAME_MAX_ATTEMPTS = 8;
+const LOCK_STALE_MS = 30_000;
+const LOCK_TIMEOUT_MS = 10_000;
+
+function isProcessAlive(pid: number): boolean {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (cause) {
+    const code = (cause as NodeJS.ErrnoException | undefined)?.code;
+    return code === "EPERM";
+  }
+}
+
+async function sleepMs(ms: number): Promise<void> {
+  await new Promise<void>((resolve) => {
+    setTimeout(resolve, ms);
+  });
+}
+
+async function renameReplacingWithRetry(
+  src: string,
+  dest: string,
+  renameFn: (from: string, to: string) => Promise<void> = rename,
+): Promise<void> {
+  let delayMs = 10;
+  for (let attempt = 1; ; attempt++) {
+    try {
+      await renameFn(src, dest);
+      return;
+    } catch (cause) {
+      const code = (cause as NodeJS.ErrnoException | undefined)?.code;
+      if (
+        attempt >= RENAME_MAX_ATTEMPTS ||
+        !code ||
+        !WINDOWS_RENAME_RETRY_CODES.has(code)
+      ) {
+        throw cause;
+      }
+      await sleepMs(delayMs);
+      delayMs = Math.min(delayMs * 2, 100);
+    }
+  }
+}
+
+async function withFileLock<T>(
+  lockPath: string,
+  fn: () => Promise<T>,
+): Promise<T> {
+  const deadline = Date.now() + LOCK_TIMEOUT_MS;
+  let delayMs = 10;
+  let acquired = false;
+  while (!acquired) {
+    try {
+      const handle = await open(lockPath, "wx", 0o600);
+      try {
+        await handle.writeFile(
+          JSON.stringify({ pid: process.pid, createdAt: Date.now() }),
+          "utf8",
+        );
+      } finally {
+        await handle.close();
+      }
+      acquired = true;
+    } catch (cause) {
+      const code = (cause as NodeJS.ErrnoException | undefined)?.code;
+      if (code !== "EEXIST") throw cause;
+      let stale = false;
+      try {
+        const info = await stat(lockPath);
+        if (Date.now() - info.mtimeMs >= LOCK_STALE_MS) {
+          stale = true;
+        } else {
+          const text = await readFile(lockPath, "utf8").catch(() => "");
+          if (text) {
+            try {
+              const parsed = JSON.parse(text) as { pid?: unknown };
+              if (
+                typeof parsed.pid === "number" &&
+                !isProcessAlive(parsed.pid)
+              ) {
+                stale = true;
+              }
+            } catch {
+              // Lock file may still be mid-write; retry shortly.
+            }
+          }
+        }
+      } catch (statCause) {
+        const statCode = (statCause as NodeJS.ErrnoException | undefined)?.code;
+        if (statCode === "ENOENT") continue;
+      }
+      if (stale) {
+        await unlink(lockPath).catch(() => {});
+        continue;
+      }
+      if (Date.now() >= deadline) {
+        throw new HubError(
+          503,
+          "HUB_UNAVAILABLE",
+          `Timed out waiting for Hub state lock ${lockPath}.`,
+        );
+      }
+      await sleepMs(delayMs);
+      delayMs = Math.min(delayMs * 2, 100);
+    }
+  }
+  try {
+    return await fn();
+  } finally {
+    await unlink(lockPath).catch(() => {});
+  }
+}
+
 async function atomicWriteJson(path: string, value: unknown): Promise<void> {
   const tmp = `${path}.${randomUUID()}.tmp`;
-  await writeFile(tmp, `${JSON.stringify(value, null, 2)}\n`, "utf8");
-  await rename(tmp, path);
+  const handle = await open(tmp, "wx", 0o600);
+  try {
+    await handle.writeFile(`${JSON.stringify(value, null, 2)}\n`, "utf8");
+    await handle.sync();
+  } catch (cause) {
+    await handle.close().catch(() => {});
+    await unlink(tmp).catch(() => {});
+    throw cause;
+  }
+  await handle.close();
+  try {
+    await renameReplacingWithRetry(tmp, path);
+  } catch (cause) {
+    await unlink(tmp).catch(() => {});
+    throw cause;
+  }
 }
 
 async function atomicWriteProtectedJson(
   path: string,
   value: unknown,
 ): Promise<void> {
-  const tmp = `${path}.${randomUUID()}.tmp`;
-  const handle = await open(tmp, "wx", 0o600);
-  try {
-    await handle.writeFile(`${JSON.stringify(value, null, 2)}\n`, "utf8");
-    await handle.sync();
-  } finally {
-    await handle.close();
-  }
-  try {
-    await rename(tmp, path);
-  } catch (cause) {
-    await unlink(tmp).catch(() => {});
-    throw cause;
-  }
+  await atomicWriteJson(path, value);
 }
 
 function constantTimeEqual(a: string, b: string): boolean {
@@ -809,7 +925,9 @@ export class HubEngine {
   }
 
   private async saveState(): Promise<void> {
-    await atomicWriteJson(this.statePath, this.state);
+    await withFileLock(`${this.statePath}.lock`, () =>
+      atomicWriteJson(this.statePath, this.state),
+    );
   }
 
   private async loadStaging(): Promise<void> {
@@ -839,9 +957,11 @@ export class HubEngine {
   }
 
   private async saveStaging(): Promise<void> {
-    await atomicWriteJson(
-      this.stagingPath,
-      Object.fromEntries(this.stagedBlocks.entries()),
+    await withFileLock(`${this.stagingPath}.lock`, () =>
+      atomicWriteJson(
+        this.stagingPath,
+        Object.fromEntries(this.stagedBlocks.entries()),
+      ),
     );
   }
 

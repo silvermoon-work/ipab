@@ -1,16 +1,16 @@
 import { spawn, type ChildProcess } from "node:child_process";
-import { lstat } from "node:fs/promises";
-import { isAbsolute, resolve } from "node:path";
 import { PassThrough } from "node:stream";
 import { fileURLToPath } from "node:url";
 import type * as AppProtocol from "@ipab/app-protocol/protocol";
 import type {
-  ShutdownCancelFrame,
   ShutdownRequestFrame,
   ShutdownResponseFrame,
 } from "@ipab/app-protocol/protocol";
-import { CID } from "multiformats/cid";
-import { isBuiltinReference, parseBuiltinUri } from "./builtin-uri.js";
+import {
+  classifyLegacyUnhandledShutdown,
+  createShutdownCancelFrame,
+  createShutdownRequestFrame,
+} from "./shutdown-negotiation.js";
 import {
   isLocalSwarm,
   LOCAL_SWARM_URL,
@@ -28,7 +28,13 @@ import {
 } from "./daemon.js";
 import { DaemonClient, type PreparedRun } from "./daemon-client.js";
 import { HostError } from "./host-error.js";
-import { parseNameReference } from "./name-reference.js";
+export {
+  prepareCliAppReference,
+  resolveLocalBindingTarget,
+  resolveLocalPathIfPresent,
+  resolveOpenOrExecTarget,
+  type PreparedCliAppReference,
+} from "./local-path-resolve.js";
 import type { ExecutionLogs as ExecutionLogsType } from "./logs.js";
 import { isProcessAlive, killProcessTreeAsync } from "./process-kill.js";
 import type { RegisteredSwarm } from "./state.js";
@@ -81,7 +87,7 @@ export async function openCliClient(
         import("./hub-store.js"),
       ]);
       const state = existsSync(join(stateDir, "state.sqlite"))
-        ? new State(stateDir, [], effectiveEnv)
+        ? new State(stateDir, effectiveEnv)
         : undefined;
       let closeServer: (() => Promise<void>) | undefined;
       let endpoint: DaemonClientEndpointInfo | undefined;
@@ -299,142 +305,6 @@ export async function openCliClient(
   };
 }
 
-export async function resolveLocalPathIfPresent(
-  input: string,
-): Promise<string> {
-  if (/^(ipab|ipfs):\/\//i.test(input)) return input;
-  if (isBuiltinReference(input)) {
-    return parseBuiltinUri(input)!.uri;
-  }
-  if (parseNameReference(input)) return input;
-  try {
-    CID.parse(input);
-    return input;
-  } catch {
-    /* Not a CID. */
-  }
-  const candidate = resolve(input);
-  if (
-    input.toLowerCase().endsWith(".car") ||
-    input.startsWith("./") ||
-    input.startsWith("../") ||
-    input.startsWith(".\\") ||
-    input.startsWith("..\\") ||
-    input === "." ||
-    input === ".." ||
-    (isAbsolute(input) && !(input.startsWith("/") && !input.startsWith("//")))
-  ) {
-    return candidate;
-  }
-  try {
-    await lstat(candidate);
-    return candidate;
-  } catch {
-    return input;
-  }
-}
-
-export function resolveLocalBindingTarget(input: string): string {
-  if (/^(ipab|ipfs):\/\//i.test(input)) return input;
-  if (isBuiltinReference(input)) {
-    return parseBuiltinUri(input)?.uri ?? input;
-  }
-  if (parseNameReference(input)) return input;
-  try {
-    CID.parse(input);
-    return input;
-  } catch {
-    /* Not a CID. */
-  }
-  return resolve(input);
-}
-
-const APP_SHORT_NAME_PATTERN = /^[a-z0-9](?:[a-z0-9._-]{0,62}[a-z0-9])?$/;
-
-function isValidAppShortName(input: string): boolean {
-  if (!APP_SHORT_NAME_PATTERN.test(input) || input.includes("..")) return false;
-  try {
-    return CID.parse(input).version !== 1;
-  } catch {
-    return true;
-  }
-}
-
-export interface ResolveOpenOrExecTargetOptions {
-  readonly allowAppShortName?: boolean;
-}
-
-export async function resolveOpenOrExecTarget(
-  input: string,
-  explicitSwarm?: string,
-  options?: ResolveOpenOrExecTargetOptions,
-): Promise<string> {
-  if (/^(ipab|ipfs):\/\//i.test(input)) return input;
-  if (isBuiltinReference(input)) {
-    return parseBuiltinUri(input)!.uri;
-  }
-  if (parseNameReference(input)) return input;
-  try {
-    CID.parse(input);
-    return input;
-  } catch {
-    /* Not a CID. */
-  }
-  const candidate = resolve(input);
-  if (
-    input.toLowerCase().endsWith(".car") ||
-    input.startsWith("./") ||
-    input.startsWith("../") ||
-    input.startsWith(".\\") ||
-    input.startsWith("..\\") ||
-    input === "." ||
-    input === ".." ||
-    (isAbsolute(input) && !(input.startsWith("/") && !input.startsWith("//")))
-  ) {
-    try {
-      await lstat(candidate);
-    } catch {
-      throw new HostError(
-        `Local path does not exist: ${candidate}.`,
-        1,
-        "ENOENT",
-      );
-    }
-    return candidate;
-  }
-  if (input.startsWith("/") && !input.startsWith("//")) {
-    try {
-      await lstat(candidate);
-      return candidate;
-    } catch {
-      if (!explicitSwarm) {
-        throw new HostError(
-          `Local path does not exist: ${candidate}. To target a Swarm path, use ipab://<swarm>${input} or pass --swarm.`,
-          1,
-          "ENOENT",
-        );
-      }
-      return input.replace(/^\/+/, "");
-    }
-  }
-  try {
-    await lstat(candidate);
-    return candidate;
-  } catch {
-    if (options?.allowAppShortName && isValidAppShortName(input)) {
-      return input;
-    }
-    if (input.includes(":")) {
-      return input;
-    }
-    throw new HostError(
-      `Local path does not exist: ${candidate}.`,
-      1,
-      "ENOENT",
-    );
-  }
-}
-
 export function resolveSwarmFromList(
   swarms: readonly (RegisteredSwarm & { swarmId?: string })[],
   reference: string,
@@ -503,8 +373,6 @@ export async function runPreparedApp(
   const {
     IPAB_CHANNEL_MAX_IN_FLIGHT,
     IPAB_CHANNEL_PRE_LISTENER_BUFFER,
-    IPAB_SHUTDOWN_GRACE_MAX_MS,
-    IPAB_SHUTDOWN_GRACE_MIN_MS,
     IPAB_SHUTDOWN_NEGOTIATION_CAPABILITY,
     isChannelCloseFrame,
     isChannelMessageFrame,
@@ -607,18 +475,12 @@ export async function runPreparedApp(
     const rawGraceMs = Number.isFinite(closeReq.graceMs)
       ? Math.trunc(closeReq.graceMs)
       : 5_000;
-    const graceMs = Math.min(
-      IPAB_SHUTDOWN_GRACE_MAX_MS,
-      Math.max(IPAB_SHUTDOWN_GRACE_MIN_MS, rawGraceMs),
-    );
-    const frame: ShutdownRequestFrame = {
-      version: 1,
-      kind: "lifecycle.shutdown.request",
+    const frame = createShutdownRequestFrame({
       requestId: closeReq.requestId,
       reason: closeReq.reason,
-      graceMs,
+      graceMs: rawGraceMs,
       requestedAt: closeReq.requestedAt,
-    };
+    });
     let settled = false;
     let resolvePromise!: (response: ShutdownResponseFrame | null) => void;
     const settle = (response: ShutdownResponseFrame | null) => {
@@ -650,12 +512,7 @@ export async function runPreparedApp(
       pendingShutdown.settle(null);
     }
     if (ipcClosed || !child?.connected) return;
-    const cancelFrame: ShutdownCancelFrame = {
-      version: 1,
-      kind: "lifecycle.shutdown.cancel",
-      requestId,
-    };
-    child.send(cancelFrame, () => {});
+    child.send(createShutdownCancelFrame(requestId), () => {});
   };
 
   const handleCloseRequest = (closeReq: {
@@ -669,27 +526,30 @@ export async function runPreparedApp(
     void requestChildShutdown(closeReq).then((response) => {
       if (!response || sessionUnregistered || ipcClosed) return;
       if (response.decision === "unhandled") {
-        // Safe legacy fallback matching Daemon-origin categories A1 / A2 / B (ZERO SIGKILL / SIGTERM).
-        if (openSessionActivated) {
-          // Category A1: Legacy Open app — never close ipab.mcp or send signals.
+        // Shared Category A1 / A2 / B classifier (ZERO SIGKILL / SIGTERM).
+        const mcpChannel = mcpChannelId
+          ? activeChannels.get(mcpChannelId)
+          : undefined;
+        const legacy = classifyLegacyUnhandledShutdown({
+          openSessionActivated,
+          hasMcpChannel: Boolean(
+            mcpChannelId && mcpChannel && !mcpChannel.closed,
+          ),
+        });
+        if (legacy.action === "reject") {
           void client.sessions
             .heartbeat(sid, {
               shutdownAck: {
                 requestId: response.requestId,
                 decision: "rejected",
-                code: "LEGACY_APP_NO_SHUTDOWN_HANDLER",
-                reason:
-                  "该存量 Open 应用未注册协商退出处理器，直接断开通道可能导致未保存编辑丢失；请回到应用内手动关闭，或显式执行「强制终止」。",
+                code: legacy.code,
+                reason: legacy.reason,
               },
             })
             .catch(() => {});
           return;
         }
-        const mcpChannel = mcpChannelId
-          ? activeChannels.get(mcpChannelId)
-          : undefined;
-        if (mcpChannelId && mcpChannel && !mcpChannel.closed) {
-          // Category A2: Stateless legacy MCP app — ack unhandled and close ipab.mcp channel safely.
+        if (legacy.action === "close_channel") {
           void client.sessions
             .heartbeat(sid, {
               shutdownAck: {
@@ -702,34 +562,29 @@ export async function runPreparedApp(
               },
             })
             .catch(() => {});
-          mcpChannel.closed = true;
-          mcpChannel.closeStream();
-          activeChannels.delete(mcpChannelId);
-          sendToChild({
-            version: 1,
-            kind: "channel.close",
-            channelId: mcpChannelId,
-            reason: "graceful_shutdown_fallback",
-          });
-          void client.runs
-            .channelClose(
-              prepared.runId,
-              mcpChannelId,
-              "graceful_shutdown_fallback",
-            )
-            .catch(() => {});
+          if (mcpChannelId && mcpChannel) {
+            mcpChannel.closed = true;
+            mcpChannel.closeStream();
+            activeChannels.delete(mcpChannelId);
+            sendToChild({
+              version: 1,
+              kind: "channel.close",
+              channelId: mcpChannelId,
+              reason: legacy.closeReason,
+            });
+            void client.runs
+              .channelClose(prepared.runId, mcpChannelId, legacy.closeReason)
+              .catch(() => {});
+          }
           return;
         }
-        // Category B (no ipab.mcp channel): never send SIGTERM or SIGKILL on Windows or POSIX;
-        // notify Daemon immediately that CLI did not close the child so Daemon restores running status.
         void client.sessions
           .heartbeat(sid, {
             shutdownAck: {
               requestId: response.requestId,
               decision: "unhandled",
-              code: "LEGACY_NON_MCP_NO_CHANNEL",
-              reason:
-                "该存量应用未注册协商退出处理器且无安全关闭通道，进程仍在运行；请手动结束或显式执行「强制终止」。",
+              code: legacy.cliCode,
+              reason: legacy.reason,
             },
           })
           .catch(() => {});
@@ -1340,7 +1195,6 @@ export async function runDaemonOpenSession(
   params: RunDaemonOpenSessionParams,
   options: RunDaemonOpenSessionOptions = {},
 ): Promise<RunDaemonOpenSessionResult> {
-  const pollIntervalMs = options.pollIntervalMs ?? 200;
   const openBrowser = params.openBrowser !== false;
   const opened = await client.sessions.open({
     target: params.target,
@@ -1362,26 +1216,79 @@ export async function runDaemonOpenSession(
     }
   }
 
-  const cancelState: { exitCode: number | null; requested: boolean } = {
+  const waitController = new AbortController();
+  const cancelState: {
+    exitCode: number | null;
+    phase: "idle" | "closing" | "rejected" | "detaching";
+  } = {
     exitCode: null,
-    requested: false,
+    phase: "idle",
+  };
+  let waitSettled = false;
+
+  const detachCli = (code: number, reasonText: string) => {
+    if (waitSettled || cancelState.phase === "detaching") return;
+    cancelState.phase = "detaching";
+    cancelState.exitCode = code;
+    options.onDiagnostic?.(reasonText);
+    waitController.abort(
+      new HostError(reasonText, code, "CANCELLED", "session"),
+    );
   };
 
-  const requestCancel = (code: number) => {
-    if (cancelState.requested) return;
-    cancelState.requested = true;
+  const requestCancel = (code: number, source: "signal" | "abort") => {
+    if (waitSettled) return;
+    if (cancelState.phase === "detaching") return;
+    if (cancelState.phase === "closing" || cancelState.phase === "rejected") {
+      detachCli(
+        code,
+        `Detaching CLI from session "${sessionId}". The session remains active in the daemon; run "ipab session close ${sessionId}" or "ipab session kill ${sessionId}" to stop it.`,
+      );
+      return;
+    }
+
+    cancelState.phase = "closing";
     cancelState.exitCode = code;
-    void client.sessions.close(sessionId, { save: false }).catch(() => {});
+    void client.sessions
+      .close(sessionId)
+      .then((res) => {
+        if (waitSettled || cancelState.phase !== "closing") return;
+        const outcome = res.negotiation.outcome;
+        if (outcome === "rejected" || outcome === "timed_out") {
+          cancelState.phase = "rejected";
+          cancelState.exitCode = null;
+          const detail =
+            res.negotiation.appReason ?? res.negotiation.appCode ?? outcome;
+          const feedback = `Session "${sessionId}" did not close (${detail}). Press Ctrl-C again to detach from this session, or run "ipab session kill ${sessionId}" to force stop.`;
+          if (source === "abort") {
+            detachCli(code, feedback);
+            return;
+          }
+          options.onDiagnostic?.(feedback);
+        }
+      })
+      .catch((cause: unknown) => {
+        if (waitSettled || cancelState.phase !== "closing") return;
+        cancelState.phase = "rejected";
+        cancelState.exitCode = null;
+        const detail = cause instanceof Error ? cause.message : String(cause);
+        const feedback = `Graceful close for session "${sessionId}" was rejected or failed (${detail}). Press Ctrl-C again to detach from this session, or run "ipab session kill ${sessionId}" to force stop.`;
+        if (source === "abort") {
+          detachCli(code, feedback);
+          return;
+        }
+        options.onDiagnostic?.(feedback);
+      });
   };
 
   const onSigInt = () => {
-    requestCancel(130);
+    requestCancel(130, "signal");
   };
   const onSigTerm = () => {
-    requestCancel(143);
+    requestCancel(143, "signal");
   };
   const onAbort = () => {
-    requestCancel(130);
+    requestCancel(130, "abort");
   };
 
   process.on("SIGINT", onSigInt);
@@ -1389,47 +1296,47 @@ export async function runDaemonOpenSession(
   options.signal?.addEventListener("abort", onAbort, { once: true });
 
   try {
-    for (;;) {
-      const inspected = await client.sessions.inspect(sessionId);
-      const session = inspected.session;
-      if (
-        session.status === "finished" ||
-        session.status === "crashed" ||
-        session.status === "interrupted" ||
-        session.status === "disconnected"
-      ) {
-        const saved = Boolean(session.saved);
-        const outputCid = session.outputCid ?? null;
-        if (saved && outputCid) {
-          options.onOutputCid?.(outputCid);
-        }
-        const exitCode =
-          cancelState.exitCode !== null
-            ? cancelState.exitCode
-            : session.status !== "finished"
-              ? 1
-              : 0;
+    let waited;
+    try {
+      waited = await client.sessions.wait(sessionId, {
+        signal: waitController.signal,
+      });
+    } catch (cause) {
+      if (cancelState.phase === "detaching") {
+        waitSettled = true;
         return {
           sessionId,
           browserHostUrl,
-          status:
-            session.status === "finished"
-              ? "finished"
-              : session.status === "interrupted"
-                ? "interrupted"
-                : session.status === "disconnected"
-                  ? "disconnected"
-                  : "crashed",
-          saved,
-          outputCid,
-          exitCode,
+          status: "interrupted",
+          saved: false,
+          outputCid: null,
+          exitCode: cancelState.exitCode ?? 130,
         };
       }
-      await new Promise((resolveDelay) =>
-        setTimeout(resolveDelay, pollIntervalMs),
-      );
+      throw cause;
     }
+    waitSettled = true;
+    const saved = Boolean(waited.saved);
+    const outputCid = waited.outputCid ?? null;
+    if (saved && outputCid) {
+      options.onOutputCid?.(outputCid);
+    }
+    const exitCode =
+      cancelState.exitCode !== null
+        ? cancelState.exitCode
+        : waited.status !== "finished"
+          ? 1
+          : 0;
+    return {
+      sessionId,
+      browserHostUrl,
+      status: waited.status,
+      saved,
+      outputCid,
+      exitCode,
+    };
   } finally {
+    waitSettled = true;
     process.off("SIGINT", onSigInt);
     process.off("SIGTERM", onSigTerm);
     options.signal?.removeEventListener("abort", onAbort);

@@ -60,6 +60,7 @@ vi.mock("../src/state-storage-windows.js", () => ({
     if (action === "prepare") mkdirSync(root, { recursive: true });
     return false;
   },
+  protectWindowsPrivateFiles: () => {},
 }));
 
 vi.mock("../src/swarm-fs.js", async (importOriginal) => {

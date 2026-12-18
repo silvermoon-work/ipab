@@ -1,6 +1,6 @@
 import { encodeSchema, type BundleType } from "@ipab/bundle";
 import { HostError, object } from "./errors.js";
-import { relativePath } from "./space.js";
+import { relativePath } from "./space-path.js";
 import {
   DEFAULT_SWARM_APP_PATH,
   SWARM_ROOT_SCHEMA_CID,

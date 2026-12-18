@@ -1,9 +1,11 @@
+import { randomUUID } from "node:crypto";
 import { request as httpRequest } from "node:http";
 import {
   daemonClientEndpoint,
   ensureDaemon,
   type DaemonClientEndpointInfo,
 } from "./daemon.js";
+import { REQUEST_ID_HEADER } from "./daemon-telemetry.js";
 import {
   decodeIpcValue,
   encodeIpcValue,
@@ -42,13 +44,20 @@ import type {
   AppToolSpec,
   AppViewSpec,
   HeartbeatCliSessionParams,
+  ReclaimCandidateExplanation,
+  ReclaimEventRecord,
   RegisterCliSessionParams,
+  SessionBackgroundRetention,
   SessionCloseRequestSignal,
   SessionCloseResult,
   SessionDetail,
   SessionKillResult,
+  SessionLifecycleTier,
+  SessionPressureMemorySummary,
+  SessionPressureSnapshot,
   SessionStatus,
   SessionSummary,
+  SessionTierCounts,
   SessionViewResult,
   SessionWaitResult,
   UnregisterCliSessionParams,
@@ -85,6 +94,7 @@ export type BindingRequest =
       swarm: string;
       schema: string;
       app: string;
+      appLocalFallbackPath?: string | undefined;
       argv?: string[];
       replace?: boolean;
     } & ({ swarms?: never } | { swarms: [string, ...string[]] }))
@@ -127,6 +137,7 @@ export interface DaemonClientOptions {
 export interface DaemonRequestOptions {
   signal?: AbortSignal;
   ndjson?: boolean;
+  requestId?: string;
   onDiagnostic?: (text: string, progress?: boolean) => void;
 }
 
@@ -244,9 +255,11 @@ export class DaemonClient {
     options: DaemonRequestOptions = {},
   ): Promise<T> {
     const endpoint = await this.resolveEndpoint();
+    const requestId = options.requestId ?? randomUUID();
     const headers: Record<string, string> = {
       host: `127.0.0.1:${endpoint.port}`,
       authorization: `Bearer ${endpoint.token}`,
+      [REQUEST_ID_HEADER]: requestId,
       accept: options.ndjson
         ? "application/x-ndjson, application/json"
         : "application/json",
@@ -307,9 +320,11 @@ export class DaemonClient {
     abort: () => void;
   }> {
     const endpoint = await this.resolveEndpoint();
+    const requestId = options.requestId ?? randomUUID();
     const headers: Record<string, string> = {
       host: `127.0.0.1:${endpoint.port}`,
       authorization: `Bearer ${endpoint.token}`,
+      [REQUEST_ID_HEADER]: requestId,
       accept: "application/octet-stream, application/json",
     };
     let serializedBody: string | undefined;
@@ -1147,6 +1162,7 @@ export class DaemonClient {
       params: {
         swarm: string;
         app: string;
+        appLocalFallbackPath?: string | undefined;
         refresh?: boolean | undefined;
       },
       options?: DaemonRequestOptions,
@@ -1245,7 +1261,6 @@ export class DaemonClient {
         appTitle?: string | null;
         appDescription?: string | null;
         source: string;
-        builtinDefault: boolean;
         schema?: SchemaSummary;
         defaultApp?: AppCompactSummary | null;
         candidateApps?: readonly AppCompactSummary[];
@@ -1792,7 +1807,9 @@ export class DaemonClient {
       params: {
         target: string;
         swarm?: string;
+        swarmExplicit?: boolean;
         app?: string;
+        appLocalFallbackPath?: string;
         openBrowser?: boolean;
         refresh?: boolean;
         newSession?: boolean;
@@ -1812,8 +1829,10 @@ export class DaemonClient {
     exec: (
       params: {
         app: string;
+        appLocalFallbackPath?: string;
         argv?: readonly string[];
         swarm?: string;
+        swarmExplicit?: boolean;
         openBrowser?: boolean;
         refresh?: boolean;
         log?: boolean;
@@ -1958,7 +1977,83 @@ export class DaemonClient {
         deletedOutputs: string[];
         failed: Array<{ id: string; error: string }>;
       }>("POST", "/v1/sessions/rm", params, options),
+
+    setRetention: (
+      sessionId: string,
+      params: { reason: string; ttlSeconds?: number },
+      options?: DaemonRequestOptions,
+    ) =>
+      this.request<{
+        sessionId: string;
+        retention: SessionBackgroundRetention;
+        lifecycleTier: SessionLifecycleTier | null;
+      }>(
+        "PUT",
+        `/v1/sessions/${encodeURIComponent(sessionId)}/retention`,
+        params,
+        options,
+      ),
+
+    releaseRetention: (sessionId: string, options?: DaemonRequestOptions) =>
+      this.request<{
+        sessionId: string;
+        released: boolean;
+        lifecycleTier: SessionLifecycleTier | null;
+      }>(
+        "DELETE",
+        `/v1/sessions/${encodeURIComponent(sessionId)}/retention`,
+        undefined,
+        options,
+      ),
+
+    pressure: (
+      params: { refresh?: boolean; bypassCache?: boolean } = {},
+      options?: DaemonRequestOptions,
+    ) => {
+      const qs = new URLSearchParams();
+      if (params.refresh) qs.set("refresh", "true");
+      if (params.bypassCache) qs.set("bypassCache", "true");
+      const suffix = qs.size ? `?${qs.toString()}` : "";
+      return this.request<
+        SessionPressureSnapshot & {
+          managementSlotInUse: boolean;
+          memory: SessionPressureMemorySummary;
+          candidates: {
+            quota: readonly ReclaimCandidateExplanation[];
+            memory: readonly ReclaimCandidateExplanation[];
+          };
+        }
+      >("GET", `/v1/sessions/pressure${suffix}`, undefined, options);
+    },
   };
+
+  setSessionRetention(
+    sessionId: string,
+    params: { reason: string; ttlSeconds?: number },
+    options?: DaemonRequestOptions,
+  ) {
+    return this.sessions.setRetention(sessionId, params, options);
+  }
+
+  releaseSessionRetention(sessionId: string, options?: DaemonRequestOptions) {
+    return this.sessions.releaseRetention(sessionId, options);
+  }
+
+  getSessionPressure(
+    options?: DaemonRequestOptions & {
+      refresh?: boolean;
+      bypassCache?: boolean;
+    },
+  ) {
+    const { refresh, bypassCache, ...reqOpts } = options ?? {};
+    return this.sessions.pressure(
+      {
+        ...(refresh !== undefined ? { refresh } : {}),
+        ...(bypassCache !== undefined ? { bypassCache } : {}),
+      },
+      reqOpts,
+    );
+  }
 
   // ---- 6. /v1/daemon/* ----
 
@@ -1974,6 +2069,15 @@ export class DaemonClient {
         activeSessions: number;
         totalSessions: number;
         swarmsCount: number;
+        maxSessions?: number;
+        activeSlots?: number;
+        normalActiveSlots?: number;
+        managementSlotInUse?: boolean;
+        consoleReservedActive?: boolean;
+        tierCounts?: SessionTierCounts;
+        memoryPressure?: SessionPressureMemorySummary;
+        recentReclaimsCount?: number;
+        recentReclaims?: readonly ReclaimEventRecord[];
       }>("GET", "/v1/daemon/status", undefined, options),
 
     shutdown: async (

@@ -240,7 +240,7 @@ describe(
         grant: createConsoleGrant({
           runId,
           appCid: consoleCid,
-          currentBuiltinConsoleCid: consoleCid,
+          currentConfiguredConsoleCid: consoleCid,
           generation: service.generation,
           ...(permissions ? { permissions } : {}),
         })!,
@@ -263,7 +263,7 @@ describe(
       const work = await fixture();
       tempDirs.push(work.root);
       stores.push(work.store);
-      const state = new State(work.stateDir, [], process.env, options?.wrapDb);
+      const state = new State(work.stateDir, process.env, options?.wrapDb);
       openStates.push(state);
       if (options?.preInitSessionsFile !== undefined) {
         const daemonDir = await privateDirectory(work.stateDir, "swarm-daemon");
@@ -2208,7 +2208,7 @@ describe(
         createConsoleGrant({
           runId: randomUUID(),
           appCid: FAKE_APP_CID,
-          currentBuiltinConsoleCid: consoleCid,
+          currentConfiguredConsoleCid: consoleCid,
           generation: service.generation,
         }),
       ).toBeNull();

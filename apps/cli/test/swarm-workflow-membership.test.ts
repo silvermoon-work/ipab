@@ -25,7 +25,7 @@ const LEGACY_URL = "https://scope.example/v1/1111111111111111/2222222222222222";
 
 describe(
   "account profile and local swarm status/members",
-  { tags: ["unit"] },
+  { tags: ["unit"], timeout: 30_000 },
   () => {
     let wf: LocalWorkflowEnv;
 

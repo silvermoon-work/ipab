@@ -448,6 +448,30 @@ describe("publish-gate pure helpers", () => {
     assert.throws(() => parseYaml("type: npm\ntype: car\n"), /duplicate key/i);
     assert.throws(() => parseYaml("\ttype: npm\n"), /tab indentation/i);
     assert.throws(() => parseYaml("a: &ref 1\nb: *ref\n"), /anchors/i);
+
+    const publishWorkflow = parseYaml(
+      await readFile(
+        join(REPO_ROOT, ".github", "workflows", "publish-npm.yaml"),
+        "utf8",
+      ),
+      "publish-npm.yaml",
+    );
+    const publishStep = publishWorkflow.jobs.publish.steps.find(
+      (step) => step.name === "Publish through the installed lifecycle gate",
+    );
+    assert.ok(publishStep, "publish step must exist in publish-npm.yaml");
+    assert.equal(publishStep.env.PNPM_CONFIG_REGISTRY, REGISTRY);
+    assert.equal(publishStep.env.PNPM_CONFIG_ACCESS, "public");
+    assert.equal(
+      publishStep.env.PNPM_CONFIG_TAG,
+      "${{ steps.target.outputs.channel }}",
+    );
+    assert.equal(publishStep.env.PNPM_CONFIG_PROVENANCE, "true");
+    assert.equal(
+      publishStep.env.PNPM_CONFIG_DRY_RUN,
+      "${{ github.event_name == 'workflow_dispatch' && 'true' || 'false' }}",
+    );
+    assert.match(publishStep.run, /--dry-run/);
   });
 });
 
@@ -786,6 +810,70 @@ describe("publish-gate end-to-end target selection and release/* gate checks", (
           ),
         /dry-run only/,
       );
+
+      // PNPM_CONFIG_DRY_RUN="false" also rejected on workflow_dispatch,
+      // and accepted as non-dry-run on tag push
+      await assert.rejects(
+        () =>
+          checkPublishContext(
+            repo.pkgDir,
+            createBasePublishEnv({
+              sha: repo.releaseSha,
+              eventName: "workflow_dispatch",
+              ref: "refs/heads/release/0.1.1",
+              refType: "branch",
+              dryRun: false,
+              extra: { PNPM_CONFIG_DRY_RUN: "false" },
+            }),
+            ["ci.yaml", "release-validation.yaml"],
+            {
+              fetch: fetchImpl,
+              packageManager: pm,
+              autoFetchReleaseRefs: false,
+            },
+          ),
+        /dry-run only/,
+      );
+
+      const pushExplicitFalseDryRun = await checkPublishContext(
+        repo.pkgDir,
+        createBasePublishEnv({
+          sha: repo.releaseSha,
+          eventName: "push",
+          extra: { PNPM_CONFIG_DRY_RUN: "false" },
+        }),
+        ["ci.yaml", "release-validation.yaml"],
+        { fetch: fetchImpl, packageManager: pm, autoFetchReleaseRefs: false },
+      );
+      assert.equal(pushExplicitFalseDryRun.dryRun, false);
+
+      // Missing/invalid PNPM_CONFIG_* options rejected fail-closed
+      for (const badExtra of [
+        { PNPM_CONFIG_FORCE: "true" },
+        { PNPM_CONFIG_PROVENANCE: undefined },
+        { PNPM_CONFIG_TAG: "rc" },
+        { PNPM_CONFIG_ACCESS: "restricted" },
+        { PNPM_CONFIG_REGISTRY: "https://evil.registry.example/" },
+      ]) {
+        await assert.rejects(
+          () =>
+            checkPublishContext(
+              repo.pkgDir,
+              createBasePublishEnv({
+                sha: repo.releaseSha,
+                eventName: "push",
+                extra: badExtra,
+              }),
+              ["ci.yaml", "release-validation.yaml"],
+              {
+                fetch: fetchImpl,
+                packageManager: pm,
+                autoFetchReleaseRefs: false,
+              },
+            ),
+          /PNPM_CONFIG_\* publishing options/,
+        );
+      }
     });
   });
 

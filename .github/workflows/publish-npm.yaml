@@ -100,9 +100,22 @@ jobs:
           PNPM_CONFIG_ACCESS: public
           PNPM_CONFIG_TAG: ${{ steps.target.outputs.channel }}
           PNPM_CONFIG_PROVENANCE: "true"
+          PNPM_CONFIG_DRY_RUN:
+            ${{ github.event_name == 'workflow_dispatch' && 'true' || 'false' }}
         run: |
           if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then
-            pnpm --dir "$PACKAGE_DIR" publish --no-git-checks --dry-run
+            pnpm --dir "$PACKAGE_DIR" publish \
+              --no-git-checks \
+              --registry "$PNPM_CONFIG_REGISTRY" \
+              --access "$PNPM_CONFIG_ACCESS" \
+              --tag "$PNPM_CONFIG_TAG" \
+              --provenance \
+              --dry-run
           else
-            pnpm --dir "$PACKAGE_DIR" publish --no-git-checks
+            pnpm --dir "$PACKAGE_DIR" publish \
+              --no-git-checks \
+              --registry "$PNPM_CONFIG_REGISTRY" \
+              --access "$PNPM_CONFIG_ACCESS" \
+              --tag "$PNPM_CONFIG_TAG" \
+              --provenance
           fi

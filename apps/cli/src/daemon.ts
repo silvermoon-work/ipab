@@ -1312,7 +1312,7 @@ export async function ensureDaemon(
       log = await open(logfile, "a");
     }
     try {
-      if (created) await secureNew(logfile, false, { inherit: true });
+      if (created) await secureNew(logfile, false);
     } catch (cause) {
       await log.close();
       throw cause;

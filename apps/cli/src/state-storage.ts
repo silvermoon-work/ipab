@@ -547,6 +547,16 @@ export function prepareStateStorage(
     createFile(join(directory, marker));
     const path = join(directory, database);
     createFile(path);
+    if (windows()) {
+      windowsStateAccess(
+        directory,
+        [marker, database],
+        "prepare",
+        true,
+        undefined,
+        STATE_STORAGE_DIRECTORIES,
+      );
+    }
     recordVerifiedStateRoot(directory);
     return path;
   } catch (cause) {

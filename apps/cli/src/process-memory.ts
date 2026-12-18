@@ -370,7 +370,15 @@ export function aggregateProcessTreeMemory(
 
 const defaultExecFile: ProcessMemoryExecFile = (file, args, options) =>
   new Promise<ProcessMemoryExecResult>((resolve, reject) => {
-    nodeExecFile(
+    const spawnEnv =
+      process.platform === "win32" && /powershell\.exe$/i.test(file)
+        ? Object.fromEntries(
+            Object.entries(process.env).filter(
+              ([key]) => key.toLowerCase() !== "psmodulepath",
+            ),
+          )
+        : undefined;
+    const child = nodeExecFile(
       file,
       [...args],
       {
@@ -378,6 +386,7 @@ const defaultExecFile: ProcessMemoryExecFile = (file, args, options) =>
         timeout: options.timeoutMs,
         maxBuffer: options.maxBuffer ?? DEFAULT_EXEC_MAX_BUFFER,
         windowsHide: true,
+        ...(spawnEnv ? { env: spawnEnv } : {}),
         ...(options.signal ? { signal: options.signal } : {}),
       },
       (error, stdout) => {
@@ -388,6 +397,7 @@ const defaultExecFile: ProcessMemoryExecFile = (file, args, options) =>
         resolve({ stdout });
       },
     );
+    child.stdin?.end();
   });
 
 const defaultFs: ProcessMemoryFs = {
@@ -640,7 +650,15 @@ export function createPlatformProcessMemorySampler(
       try {
         const { stdout } = await execFileFn(
           windowsPowerShellPath(env),
-          ["-NoProfile", "-NonInteractive", "-Command", WINDOWS_CIM_COMMAND],
+          [
+            "-NoLogo",
+            "-NoProfile",
+            "-NonInteractive",
+            "-InputFormat",
+            "None",
+            "-Command",
+            WINDOWS_CIM_COMMAND,
+          ],
           {
             timeoutMs: commandTimeoutMs,
             signal,

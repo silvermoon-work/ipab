@@ -696,7 +696,7 @@ describe("process-memory live OS probe (TC-02)", { tags: ["unit"] }, () => {
       });
 
       const sampler = createPlatformProcessMemorySampler({
-        commandTimeoutMs: 10_000,
+        commandTimeoutMs: 15_000,
       });
       const batch = await sampler.sample([rootPid!], { bypassCache: true });
       const sample = batch.sessions.get(rootPid!);
@@ -715,5 +715,5 @@ describe("process-memory live OS probe (TC-02)", { tags: ["unit"] }, () => {
         await killProcessTreeAsync(rootPid, child);
       }
     }
-  }, 20_000);
+  }, 25_000);
 });

@@ -34,6 +34,7 @@ const script = `
 $ErrorActionPreference = 'Stop'
 $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
 $sid = $identity.User
+$elevatedAdmin = [bool]($identity.Owner -and $identity.Owner.Value -eq 'S-1-5-32-544')
 $accountName = $identity.Name
 $sidType = [Security.Principal.SecurityIdentifier]
 function New-PrivateAcl($dir) {
@@ -103,7 +104,15 @@ function Check-Path($path, $ctx) {
     if ($path -match '(?:state|console-diagnostics)\\.sqlite-(?:wal|shm|journal)$') { return }
     throw
   }
-  if ($acl.GetOwner($sidType).Value -ne $sid.Value) { throw 'Invalid owner' }
+  $curOwner = $acl.GetOwner($sidType).Value
+  $needsOwnerFix = $false
+  if ($curOwner -ne $sid.Value) {
+    if ($ctx.repair -and $elevatedAdmin -and $curOwner -eq 'S-1-5-32-544') {
+      $needsOwnerFix = $true
+    } else {
+      throw 'Invalid owner'
+    }
+  }
   if ($ctx.action -eq 'owners') { return }
   $private = $false
   $raw = [Security.AccessControl.RawSecurityDescriptor]::new($acl.GetSecurityDescriptorBinaryForm(),0)
@@ -112,9 +121,9 @@ function Check-Path($path, $ctx) {
     $flags = [int]$ace.AceFlags
     if ($ace.AccessMask -eq [int][Security.AccessControl.FileSystemRights]::FullControl -and !($flags -band 8) -and (!$dir -or ($flags -band 15) -eq 3)) { $private = $true }
   }
-  if (!$private -or ($path -eq $ctx.root -and !$acl.AreAccessRulesProtected)) {
+  if ($needsOwnerFix -or !$private -or ($path -eq $ctx.root -and !$acl.AreAccessRulesProtected)) {
     if (!$ctx.repair -or (!$ctx.managed -and !$private)) { throw 'Not account-only' }
-    return @{path=$path; dir=$dir}
+    return @{path=$path; dir=$dir; setOwner=$needsOwnerFix}
   }
   if ($dir -and $path -ne $ctx.root -and ($ctx.allowedDirs -contains $leaf) -and (Test-InheritablePrivateDir $path $attrs $acl)) {
     [void]$ctx.verifiedPrivateDirs.Add($leaf)
@@ -182,7 +191,13 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
     $wasSealed = $false
     foreach ($c in $changes) {
       $acl = New-PrivateAcl $c.dir
+      if ($c.setOwner) { $acl.SetOwner($sid) }
       if ($c.dir) {
+        if ($c.setOwner) {
+          $ownerOnly = [Security.AccessControl.DirectorySecurity]::new()
+          $ownerOnly.SetOwner($sid)
+          [IO.Directory]::SetAccessControl($c.path,$ownerOnly)
+        }
         Set-DirectoryAclNoPropagate $c.path $acl $ctx
       } else {
         [IO.File]::SetAccessControl($c.path,$acl)

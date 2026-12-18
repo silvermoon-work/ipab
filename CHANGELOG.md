@@ -8,6 +8,12 @@ and this project adheres to
 
 ## [Unreleased]
 
+### Changed
+
+- Align all seven core package versions and four template CLI dependency
+  defaults on `main` at `0.2.0-rc.0`. npm publication remains exclusive to
+  dedicated `release/*` branches.
+
 ### Fixed
 
 - Console filesystem lists, details and search results display the current

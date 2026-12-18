@@ -213,4 +213,89 @@ describe("Safe Static SVG validator (TC-02)", { tags: ["unit"] }, () => {
     expect(tooMany.ok).toBe(false);
     if (!tooMany.ok) expect(tooMany.code).toBe("SVG_INVALID_XML");
   });
+
+  it("TC-02.5: handles XML entities, CSS escapes/comments, url() token boundaries, namespaces, and attribute CSS checks", () => {
+    // Valid svg:-prefixed root and children, XML named/hex/dec entities, benign url identifiers, CSS literal escapes and unclosed trailing comment
+    const validEdgeSvg = [
+      '<svg:svg xmlns:svg="http://www.w3.org/2000/svg">',
+      '  <svg:title data-note="&lt;ok&gt; &amp; &quot;quoted&quot; &apos;s&apos; &unknown; &#x41; &#x0; &#0;">Title</svg:title>',
+      '  <svg:style>.a { content: "curl(x) url not-a-call"; \\-custom: \\0 1; /* trailing unclosed comment</svg:style>',
+      '  <svg:rect x="0" y="0" width="10" height="10" />',
+      "</svg:svg>",
+    ].join("\n");
+    expect(validateSafeStaticSvg(encode(validEdgeSvg))).toEqual({ ok: true });
+
+    // Hex entity obfuscated javascript: URI
+    expect(
+      validateSafeStaticSvg(
+        encode('<svg><use href="&#x6a;avascript:alert(1)"/></svg>'),
+      ),
+    ).toMatchObject({ ok: false, code: "SVG_UNSAFE_URI" });
+
+    // Unsafe fragment characters in href / url()
+    for (const badFrag of [
+      '<svg><use href="#a b"/></svg>',
+      '<svg><use href="#a#b"/></svg>',
+      '<svg><rect fill="url(#a(b))"/></svg>',
+    ]) {
+      expect(validateSafeStaticSvg(encode(badFrag)), badFrag).toMatchObject({
+        ok: false,
+        code: "SVG_UNSAFE_URI",
+      });
+    }
+
+    // vbscript in namespace URI and unsafe CSS constructs in non-style attributes
+    expect(
+      validateSafeStaticSvg(encode('<svg xmlns:x="vbscript:msgbox(1)"/>')),
+    ).toMatchObject({ ok: false, code: "SVG_UNSAFE_URI" });
+
+    for (const attrCss of [
+      '<svg><rect data-x="expression(alert(1))"/></svg>',
+      '<svg><rect data-x="-moz-binding: url(#x)"/></svg>',
+      '<svg><rect data-x="behavior: url(#x)"/></svg>',
+      '<svg><rect data-x="@import url(#x)"/></svg>',
+    ]) {
+      expect(validateSafeStaticSvg(encode(attrCss)), attrCss).toMatchObject({
+        ok: false,
+        code: "SVG_UNSAFE_STYLE",
+      });
+    }
+
+    // Foreign namespace on otherwise allowed element name
+    expect(
+      validateSafeStaticSvg(encode("<svg><foo:rect/></svg>")),
+    ).toMatchObject({ ok: false, code: "SVG_UNSAFE_ELEMENT" });
+  });
+
+  it("TC-02.6: rejects malformed XML declarations, comments, CDATA, tags, attributes, and BOM/non-character edges", () => {
+    const malformedCases = [
+      "<svg>\ufffe</svg>", // illegal XML non-character 0xFFFE
+      "<svg>\uffff</svg>", // illegal XML non-character 0xFFFF
+      "<svg>bad ]]> text</svg>", // ]]> in text
+      "<svg></svg><", // trailing '<' at EOF
+      '<?xml version="1.0"', // unterminated PI
+      "<svg><!-- unterminated comment", // unterminated comment
+      "<svg><style><![CDATA[unterminated", // unterminated CDATA
+      "<svg><!UNKNOWN decl></svg>", // unsupported <! declaration
+      "</svg>", // closing tag with empty stack
+      "<svg></1bad></svg>", // invalid closing tag name
+      "<svg></svg", // malformed closing tag (EOF)
+      "<svg></svg extra>", // malformed closing tag (trailing chars)
+      "<1bad/>", // invalid opening tag name
+      "<svg><:rect/></svg>", // empty namespace prefix
+      "<svg><svg:/></svg>", // empty local name
+      "<svg><a:b:c/></svg>", // multiple colons in element name
+      '<svg width="10"height="20"/>', // missing whitespace before attribute
+      '<svg 1bad="1"/>', // invalid attribute name
+      "<svg width/>", // missing '=' after attribute
+      '<svg width="unterminated/>', // unterminated attribute value
+      "<!-- comment only -->", // missing root <svg>
+    ];
+
+    for (const sample of malformedCases) {
+      const res = validateSafeStaticSvg(encode(sample));
+      expect(res.ok, sample).toBe(false);
+      if (!res.ok) expect(res.code, sample).toBe("SVG_INVALID_XML");
+    }
+  });
 });

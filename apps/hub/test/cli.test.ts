@@ -1,7 +1,7 @@
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { generateKeyPair } from "@ipab/hub-protocol/crypto";
 import { signHubHttpRequest, type Identity } from "@ipab/hub-protocol";
 import { runHubCli } from "../src/cli.js";
@@ -663,6 +663,72 @@ describe(
         ac.abort();
       }
       expect(await servePromise).toBe(0);
+    });
+
+    it("supports default stdio, already-aborted serve signal, and rejects non-regular or oversized owner identity files", async () => {
+      const homeDir = await makeTempDir();
+      const hubDir = join(homeDir, "default-io-hub");
+
+      // defaultIO.out and defaultIO.err when options.io is omitted
+      const outSpy = vi
+        .spyOn(process.stdout, "write")
+        .mockImplementation(() => true);
+      const errSpy = vi
+        .spyOn(process.stderr, "write")
+        .mockImplementation(() => true);
+      try {
+        expect(await runHubCli(["--version"])).toBe(0);
+        expect(outSpy).toHaveBeenCalled();
+        expect(await runHubCli(["unknown-subcommand"])).toBe(2);
+        expect(errSpy).toHaveBeenCalled();
+      } finally {
+        outSpy.mockRestore();
+        errSpy.mockRestore();
+      }
+
+      // Directory as owner key file -> INVALID_IDENTITY (exit 1)
+      const dirKeyPath = join(homeDir, "key-is-dir");
+      await mkdir(dirKeyPath, { recursive: true });
+      const dirKeyOut = captureIO();
+      expect(
+        await runHubCli(["init", "--dir", hubDir], {
+          io: dirKeyOut.io,
+          env: { HOME: homeDir, IPAB_HUB_OWNER_KEY_FILE: dirKeyPath },
+        }),
+      ).toBe(1);
+      expect(dirKeyOut.stderr.join("\n")).toContain("regular file");
+
+      // Oversized (>16 KiB) owner key file -> INVALID_IDENTITY (exit 1)
+      const hugeKeyPath = join(homeDir, "huge-key.json");
+      await writeFile(hugeKeyPath, "x".repeat(20 * 1024), "utf8");
+      const hugeKeyOut = captureIO();
+      expect(
+        await runHubCli(["init", "--dir", hubDir], {
+          io: hugeKeyOut.io,
+          env: { HOME: homeDir, IPAB_HUB_OWNER_KEY_FILE: hugeKeyPath },
+        }),
+      ).toBe(1);
+      expect(hugeKeyOut.stderr.join("\n")).toContain("maximum size");
+
+      // Valid init, then serve with already-aborted signal returns 0 immediately
+      const initOut = captureIO();
+      expect(
+        await runHubCli(["init", "--dir", hubDir, "--json"], {
+          io: initOut.io,
+          env: { HOME: homeDir },
+        }),
+      ).toBe(0);
+      const serveOut = captureIO();
+      expect(
+        await runHubCli(
+          ["serve", "--dir", hubDir, "--listen", "127.0.0.1:0", "--json"],
+          {
+            io: serveOut.io,
+            env: { HOME: homeDir },
+            signal: AbortSignal.abort(),
+          },
+        ),
+      ).toBe(0);
     });
   },
 );

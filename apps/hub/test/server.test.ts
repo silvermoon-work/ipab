@@ -8,6 +8,7 @@ import {
   rm,
   stat,
   unlink,
+  utimes,
   writeFile,
 } from "node:fs/promises";
 import {
@@ -2878,6 +2879,97 @@ describe(
         hangingReq.destroy();
       } finally {
         await quotaServer.close();
+      }
+    });
+
+    it("recovers stale state lock files, clears pending join requests on direct mutateMember, and serves getBlocksCar", async () => {
+      const dir = await makeTempDir();
+      const hubDir = join(dir, "hub-lock-and-blocks");
+      const owner = await createIdentity();
+      const applicant = await createIdentity();
+      await initHub({
+        hubDir,
+        name: "Lock Recovery Hub",
+        ownerIdentity: owner,
+      });
+
+      const engine = await HubEngine.open({ hubDir });
+      try {
+        const lockPath = join(hubDir, "hub-state.json.lock");
+
+        // 1. Stale lock held by dead PID is reclaimed automatically
+        await writeFile(
+          lockPath,
+          JSON.stringify({ pid: 999_999_999, createdAt: Date.now() }),
+          "utf8",
+        );
+        await engine.mutateMember(owner.publicKey, {
+          op: "set",
+          publicKey: applicant.publicKey,
+          permissions: ["read"],
+        });
+
+        // 2. Stale lock with non-positive PID is reclaimed via isProcessAlive guard
+        await writeFile(
+          lockPath,
+          JSON.stringify({ pid: -1, createdAt: Date.now() }),
+          "utf8",
+        );
+        await engine.mutateMember(owner.publicKey, {
+          op: "set",
+          publicKey: applicant.publicKey,
+          permissions: ["write"],
+        });
+
+        // 3. Stale lock older than LOCK_STALE_MS is reclaimed via mtime check
+        await writeFile(
+          lockPath,
+          JSON.stringify({ pid: process.pid, createdAt: Date.now() - 60_000 }),
+          "utf8",
+        );
+        const staleTime = new Date(Date.now() - 60_000);
+        await utimes(lockPath, staleTime, staleTime);
+        await engine.mutateMember(owner.publicKey, {
+          op: "set",
+          publicKey: applicant.publicKey,
+          permissions: ["read"],
+        });
+
+        // 4. Mid-write corrupt lock file retries via sleepMs until released
+        await writeFile(lockPath, "{", "utf8");
+        setTimeout(() => {
+          void unlink(lockPath).catch(() => {});
+        }, 25);
+        await engine.mutateMember(owner.publicKey, {
+          op: "remove",
+          publicKey: applicant.publicKey,
+        });
+
+        // 5. Direct mutateMember(set) removes matching pending join request
+        await engine.createJoinRequest(applicant.publicKey, "127.0.0.1", {
+          name: "Applicant",
+        });
+        expect(
+          (await engine.listJoinRequests(owner.publicKey)).requests,
+        ).toHaveLength(1);
+        await engine.mutateMember(owner.publicKey, {
+          op: "set",
+          publicKey: applicant.publicKey,
+          permissions: ["read"],
+        });
+        expect(
+          (await engine.listJoinRequests(owner.publicKey)).requests,
+        ).toHaveLength(0);
+
+        // 6. Direct engine.getBlocksCar returns a valid CAR containing requested blocks
+        const blk = await rawBlock("direct-car-block");
+        await engine.putBlocksCar(owner.publicKey, encodeBlocksToCar([blk]));
+        const carBytes = await engine.getBlocksCar(owner.publicKey, {
+          cids: [blk.cid.toString()],
+        });
+        expect(carBytes.byteLength).toBeGreaterThan(0);
+      } finally {
+        await engine.close();
       }
     });
   },

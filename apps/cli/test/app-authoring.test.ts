@@ -228,7 +228,7 @@ describe("App-first authoring", { tags: ["release-e2e"] }, () => {
     );
     expect(registered.code).toBe(1);
     expect(registered.err).toContain(
-      "Bundle root must be a UnixFS directory CID",
+      "Bundle root must be a CIDv1 DAG-PB SHA-256 UnixFS directory CID",
     );
     expect(schemaAlias("builtin://schema/node-app.v1")).toBe(
       appSchemaCid.toString(),

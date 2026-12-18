@@ -506,7 +506,12 @@ describe("bundle development CLI", { tags: ["release-e2e"] }, () => {
       "--json",
     ]);
     expect(invalid.code).toBe(1);
-    expect(invalid.out).toBe("");
+    expect(JSON.parse(invalid.out) as unknown).toMatchObject({
+      error: expect.stringContaining("/title") as unknown,
+      code: "INTERNAL_ERROR",
+      exitCode: 1,
+      phase: "daemon",
+    });
     expect(invalid.err).toContain("/title");
     expect(existsSync(join(source, "dist", "bundle.car"))).toBe(false);
     await writeFile(join(source, "data.json"), '{"title":"Valid"}');
@@ -610,7 +615,12 @@ describe("bundle development CLI", { tags: ["release-e2e"] }, () => {
       { env },
     );
     expect(failed.code).toBe(1);
-    expect(failed.out).toBe("");
+    expect(JSON.parse(failed.out) as unknown).toMatchObject({
+      error: "close failed",
+      code: "INTERNAL_ERROR",
+      exitCode: 1,
+      phase: "daemon",
+    });
     expect(failed.err).toContain("close failed");
   });
   it.each([false, true])(
@@ -674,7 +684,12 @@ describe("bundle development CLI", { tags: ["release-e2e"] }, () => {
         env: offlineEnv,
       });
       expect(failed.code).toBe(1);
-      expect(failed.out).toBe("");
+      expect(JSON.parse(failed.out) as unknown).toMatchObject({
+        error: expect.stringContaining("CAR remains at") as unknown,
+        code: "IMPORT_FAILED",
+        exitCode: 1,
+        phase: "authoring",
+      });
       expect(failed.err).toContain("CAR remains at");
       expect(failed.err).toContain("bundle import");
       expect(await readFile(path)).toEqual(original);
@@ -855,7 +870,12 @@ describe("bundle development CLI", { tags: ["release-e2e"] }, () => {
       "--json",
     ]);
     expect(unfinished.code).toBe(1);
-    expect(unfinished.out).toBe("");
+    expect(JSON.parse(unfinished.out) as unknown).toMatchObject({
+      error: "write failed",
+      code: "INTERNAL_ERROR",
+      exitCode: 1,
+      phase: "daemon",
+    });
     expect(unfinished.err).toContain("write failed");
     const descriptor: TypedPropertyDescriptor<IpfsStore["close"]> | undefined =
       Object.getOwnPropertyDescriptor(IpfsStore.prototype, "close");
@@ -874,7 +894,12 @@ describe("bundle development CLI", { tags: ["release-e2e"] }, () => {
       "--json",
     ]);
     expect(failed.code).toBe(1);
-    expect(failed.out).toBe("");
+    expect(JSON.parse(failed.out) as unknown).toMatchObject({
+      error: "close failed",
+      code: "INTERNAL_ERROR",
+      exitCode: 1,
+      phase: "daemon",
+    });
     expect(failed.err).toContain("close failed");
     const retry = await cli(work.stateDir, [
       "bundle",
@@ -1030,7 +1055,12 @@ describe("bundle development CLI", { tags: ["release-e2e"] }, () => {
         "--json",
       ]);
       expect(response.code, response.err).toBe(exitCode);
-      expect(response.out).toBe("");
+      expect(JSON.parse(response.out) as unknown).toMatchObject({
+        error: expect.any(String) as unknown,
+        code: "ABORTED",
+        exitCode,
+        phase: "authoring",
+      });
       expect(existsSync(target)).toBe(false);
       expect(process.listenerCount(signal)).toBe(listeners);
     },
@@ -1071,7 +1101,14 @@ describe("bundle development CLI", { tags: ["release-e2e"] }, () => {
       "--json",
     ]);
     expect(invalid.code).toBe(1);
-    expect(invalid.out).toBe("");
+    expect(JSON.parse(invalid.out) as unknown).toMatchObject({
+      error: expect.stringContaining(
+        "Invalid bundle type definition",
+      ) as unknown,
+      code: "INTERNAL_ERROR",
+      exitCode: 1,
+      phase: "daemon",
+    });
     expect(invalid.err).toContain("Invalid bundle type definition");
   });
 });

@@ -623,6 +623,64 @@ describe("cross-platform state storage preflight", { tags: ["mock"] }, () => {
     expect(prepareStateStorage(root)).toBe(db);
   });
 
+  it.each([false, true])(
+    "recognizes split schema leaves without SQLite (WAL=%s) and rejects invalid children",
+    (inWal) => {
+      const rootPage = page();
+      rootPage.fill(0, 100);
+      rootPage[100] = 5;
+      rootPage.writeUInt16BE(1, 103);
+      rootPage.writeUInt32BE(3, 108);
+      rootPage.writeUInt16BE(500, 112);
+      rootPage.writeUInt32BE(2, 500);
+      const identity = Buffer.alloc(512);
+      identity[0] = 13;
+      identity.write("CREATE TABLE identity (id TEXT NOT NULL)", 100, "latin1");
+      const holds = Buffer.alloc(512);
+      holds[0] = 13;
+      holds.write(
+        "CREATE TABLE holds (owner TEXT PRIMARY KEY, value TEXT NOT NULL)",
+        100,
+        "latin1",
+      );
+      const install = (schemaRoot: Buffer) => {
+        disk.entries.clear();
+        put(root, true);
+        if (!inWal) {
+          put(db, false, 0o600, Buffer.concat([schemaRoot, identity, holds]));
+        } else {
+          const empty = page();
+          empty.fill(0, 100);
+          empty.writeUInt32BE(1, 28);
+          empty[100] = 13;
+          put(db, false, 0o600, empty);
+          const wal = Buffer.alloc(32 + 3 * (24 + 512));
+          wal.writeUInt32BE(0x377f0682, 0);
+          wal.writeUInt32BE(512, 8);
+          for (const [index, data] of [schemaRoot, identity, holds].entries()) {
+            const offset = 32 + index * (24 + 512);
+            wal.writeUInt32BE(index + 1, offset);
+            data.copy(wal, offset + 24);
+          }
+          put(`${db}-wal`, false, 0o600, wal);
+        }
+      };
+      install(rootPage);
+      expect(prepareStateStorage(root)).toBe(db);
+      for (const invalid of [
+        (bytes: Buffer) => bytes.writeUInt16BE(110, 112),
+        (bytes: Buffer) => bytes.writeUInt32BE(1, 108),
+        (bytes: Buffer) => bytes.writeUInt32BE(1000, 108),
+      ]) {
+        const corrupt = Buffer.from(rootPage);
+        invalid(corrupt);
+        install(corrupt);
+        expect(() => prepareStateStorage(root)).toThrow("account-only");
+        expect(disk.handles.size).toBe(0);
+      }
+    },
+  );
+
   it("accepts a legacy first page only from a matching WAL and rejects corrupt frames", () => {
     const empty = page();
     empty.fill(0, 100);

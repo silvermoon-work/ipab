@@ -145,7 +145,7 @@
 
 ## 4. Node 版本与依赖策略
 
-- **开发 Node**：根 `.node-version` 固定为 `26.15.0`（2026-12-15 01:05 UTC
+- **开发 Node**：根 `.node-version` 固定为 `26.15.1`（2026-12-18 04:04 UTC
   核对官方 [index.json](https://nodejs.org/dist/index.json) 与
   [schedule.json](https://raw.githubusercontent.com/nodejs/Release/main/schedule.json)，
   最高稳定 LTS Lithium，v26 支持至 2029-04-30）。升级 `.node-version` 前必须

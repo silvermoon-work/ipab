@@ -11,4 +11,4 @@ parameters:
     default: ""
   cliDependency:
     type: string
-    default: "0.1.0"
+    default: "0.2.0-rc.0"

@@ -828,6 +828,7 @@ describe("Idea 202612100543e9be: exec output access, fs cat, direct ipfs://, and
         writableEnded: boolean;
         ended: boolean;
         destroyedWith: unknown;
+        setHeader: () => unknown;
         writeHead: () => unknown;
         write: () => boolean;
         end: () => unknown;
@@ -837,6 +838,9 @@ describe("Idea 202612100543e9be: exec output access, fs cat, direct ipfs://, and
         writableEnded: false,
         ended: false,
         destroyedWith: undefined,
+        setHeader() {
+          return res1;
+        },
         writeHead() {
           res1.headersSent = true;
           return res1;
@@ -873,6 +877,7 @@ describe("Idea 202612100543e9be: exec output access, fs cat, direct ipfs://, and
         writableEnded: boolean;
         ended: boolean;
         destroyedWith: unknown;
+        setHeader: () => unknown;
         writeHead: () => unknown;
         write: () => boolean;
         end: () => unknown;
@@ -882,6 +887,9 @@ describe("Idea 202612100543e9be: exec output access, fs cat, direct ipfs://, and
         writableEnded: false,
         ended: false,
         destroyedWith: undefined,
+        setHeader() {
+          return res2;
+        },
         writeHead() {
           res2.headersSent = true;
           return res2;

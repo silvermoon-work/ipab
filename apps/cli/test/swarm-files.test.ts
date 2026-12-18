@@ -22,7 +22,7 @@ const ports = vi.hoisted(() => ({
   batch:
     vi.fn<(paths: readonly IdentityModule.ProtectedPath[]) => Promise<void>>(),
   verify: vi.fn<(paths: readonly string[]) => Promise<void>>(),
-  secure: vi.fn<(path: string, directory?: boolean) => Promise<void>>(),
+  secure: vi.fn<typeof IdentityModule.secureNew>(),
   exec: vi.fn<(sql: string) => void>(),
   close: vi.fn<() => void>(),
   inspectError: undefined as Error | undefined,
@@ -136,6 +136,7 @@ describe(
       expect(ports.secure).toHaveBeenLastCalledWith(
         expect.stringContaining(".write-"),
         false,
+        { inherit: true },
       );
       expect(
         JSON.parse(

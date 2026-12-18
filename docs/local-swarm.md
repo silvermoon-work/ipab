@@ -12,6 +12,14 @@ payload 相同也迭代。
 GC Roots 统一保障；解除路径后可显式 `ipab store gc` 回收。
 `fs rm` 不释放其他 owners 或 GC，不触及已有数据／远程协议／用户 daemon。
 
+### 本机状态初始化与私有写入
+
+Daemon 初始化失败时释放自身创建的 State／Store，保留调用方提供的资源并返回
+原始初始化错误。无标记旧状态库仅通过有界只读检查 SQLite schema B-tree 与 WAL
+识别；不为识别任意目录而打开 SQLite，也不绕过目录与文件权限验证。
+Windows 原子私有文件写入先验证父目录的账号独占可继承 ACL，再继承创建文件；
+验证失败不修复父目录或覆盖原文件。POSIX 保留逐文件权限保护。
+
 ## 1. 背景与目标
 
 当前使用 IPAB 的核心能力（`fs publish`、`fs rm`、`fs search`、`binding`、`open`、`template`、`skill`）无需先接入外部服务，开箱即用。

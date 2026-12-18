@@ -220,24 +220,47 @@ export class DaemonService {
       );
     }
     const ownsStore = !options.store;
-    const service = new DaemonService(
-      stateDir,
-      env,
-      state,
-      ownsState,
-      options.store,
-      ownsStore,
-      telemetry,
-      options.inProcessMutex ?? new KeyedMutex(),
-      builtins,
-      options.fetch,
-      options.diagnostic,
-      options.ensureDaemon,
-      options.onSwarmChange,
-    );
-    await service.pruneStaleOpenDrafts().catch(() => {});
-    await service.sessionRegistry.init();
-    return service;
+    let service: DaemonService | undefined;
+    try {
+      service = new DaemonService(
+        stateDir,
+        env,
+        state,
+        ownsState,
+        options.store,
+        ownsStore,
+        telemetry,
+        options.inProcessMutex ?? new KeyedMutex(),
+        builtins,
+        options.fetch,
+        options.diagnostic,
+        options.ensureDaemon,
+        options.onSwarmChange,
+      );
+      await service.pruneStaleOpenDrafts().catch(() => {});
+      await service.sessionRegistry.init();
+      return service;
+    } catch (error) {
+      try {
+        if (service) await service.close();
+        else if (ownsState) state.close();
+      } catch (cleanupError) {
+        try {
+          telemetry.recordCoordination({
+            op: "daemon.startup.cleanup",
+            phase: "prepare",
+            durationMs: 0,
+            error: message(cleanupError),
+          });
+          await telemetry.flush();
+        } catch (diagnosticError) {
+          console.error(
+            `Error: Daemon startup cleanup failed: ${message(cleanupError)}. Cleanup diagnostics failed: ${message(diagnosticError)}`,
+          );
+        }
+      }
+      throw error;
+    }
   }
 
   rememberRuntimeSecret(value: string | undefined): void {

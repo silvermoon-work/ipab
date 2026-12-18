@@ -340,12 +340,10 @@ function schemaPage(page: Buffer): boolean {
   ].every((sql) => schema.includes(sql));
 }
 
-// Older versions have no marker. Recognize their first schema page without
-// opening SQLite (even a read-only WAL connection can write SHM). Before the
-// first checkpoint this page is in the WAL rather than in the main database.
+// Inspect the schema without opening SQLite: even a read-only WAL connection
+// can write SHM. Large schemas have an interior root and multiple leaf pages.
 function legacyDatabase(path: string, hasWal: boolean): boolean {
   const fd = openChecked(path, false);
-  let length: number;
   try {
     const header = Buffer.alloc(100);
     if (
@@ -353,52 +351,105 @@ function legacyDatabase(path: string, hasWal: boolean): boolean {
       header.toString("latin1", 0, 16) !== "SQLite format 3\0"
     )
       return false;
-    length = header.readUInt16BE(16);
+    let length = header.readUInt16BE(16);
     if (length === 1) length = 65536;
     if (length < 512 || (length & (length - 1)) !== 0) return false;
-    const page = Buffer.alloc(length);
-    if (readSync(fd, page, 0, length, 0) !== length) return false;
-    if (schemaPage(page)) return true;
-    if (
-      header.readUInt32BE(28) !== 1 ||
-      header.readUInt32BE(40) !== 0 ||
-      page[100] !== 13 ||
-      page.readUInt16BE(103) !== 0
-    )
+    const readPage = (number: number): Buffer | undefined => {
+      const page = Buffer.alloc(length);
+      return readSync(fd, page, 0, length, (number - 1) * length) === length
+        ? page
+        : undefined;
+    };
+    const first = readPage(1);
+    if (!first) return false;
+    const matches = (read: typeof readPage): boolean => {
+      const pending = [1];
+      const visited = new Set<number>();
+      let identity = false;
+      let holds = false;
+      while (pending.length && visited.size < 64) {
+        const number = pending.pop()!;
+        if (visited.has(number)) continue;
+        visited.add(number);
+        const page = read(number);
+        if (!page) return false;
+        const start = number === 1 ? 100 : 0;
+        if (
+          number === 1 &&
+          page.toString("latin1", 0, 16) !== "SQLite format 3\0"
+        )
+          return false;
+        if (number === 1 && schemaPage(page)) return true;
+        if (page[start] === 13) {
+          const text = page.toString("latin1", start);
+          identity ||= text.includes(
+            "CREATE TABLE identity (id TEXT NOT NULL)",
+          );
+          holds ||= text.includes(
+            "CREATE TABLE holds (owner TEXT PRIMARY KEY, value TEXT NOT NULL)",
+          );
+          if (identity && holds) return true;
+        } else if (page[start] === 5) {
+          const count = page.readUInt16BE(start + 3);
+          if (start + 12 + count * 2 > length) return false;
+          const children = [page.readUInt32BE(start + 8)];
+          for (let cell = 0; cell < count; cell++) {
+            const offset = page.readUInt16BE(start + 12 + cell * 2);
+            if (offset < start + 12 + count * 2 || offset + 4 > length)
+              return false;
+            children.push(page.readUInt32BE(offset));
+          }
+          for (const child of children) {
+            if (child < 2) return false;
+            if (!visited.has(child) && !pending.includes(child)) {
+              if (visited.size + pending.length >= 64) return false;
+              pending.push(child);
+            }
+          }
+        } else return false;
+      }
       return false;
-  } finally {
-    closeSync(fd);
-  }
-  if (!hasWal) return false;
-  const wal = openChecked(`${path}-wal`, false);
-  try {
-    const header = Buffer.alloc(32),
-      frame = Buffer.alloc(24),
-      page = Buffer.alloc(length);
-    if (
-      readSync(wal, header, 0, 32, 0) !== 32 ||
-      ![0x377f0682, 0x377f0683].includes(header.readUInt32BE()) ||
-      header.readUInt32BE(8) !== length
-    )
-      return false;
-    const salt = header.subarray(16, 24);
-    for (let i = 0; i < 128; i++) {
-      const offset = 32 + i * (24 + length);
+    };
+    if (matches(readPage)) return true;
+    const empty =
+      header.readUInt32BE(28) === 1 &&
+      header.readUInt32BE(40) === 0 &&
+      first[100] === 13 &&
+      first.readUInt16BE(103) === 0;
+    if (!hasWal || (!empty && first[100] !== 5)) return false;
+    const wal = openChecked(`${path}-wal`, false);
+    const pages = new Map<number, Buffer>();
+    try {
+      const walHeader = Buffer.alloc(32);
+      const frame = Buffer.alloc(24);
       if (
-        readSync(wal, frame, 0, 24, offset) !== 24 ||
-        !salt.equals(frame.subarray(8, 16))
+        readSync(wal, walHeader, 0, 32, 0) !== 32 ||
+        ![0x377f0682, 0x377f0683].includes(walHeader.readUInt32BE()) ||
+        walHeader.readUInt32BE(8) !== length
       )
         return false;
-      if (
-        frame.readUInt32BE() === 1 &&
-        readSync(wal, page, 0, length, offset + 24) === length &&
-        schemaPage(page)
-      )
-        return true;
+      for (let i = 0; i < 128; i++) {
+        const offset = 32 + i * (24 + length);
+        if (
+          readSync(wal, frame, 0, 24, offset) !== 24 ||
+          !walHeader.subarray(16, 24).equals(frame.subarray(8, 16))
+        )
+          break;
+        const number = frame.readUInt32BE();
+        const page = Buffer.alloc(length);
+        if (
+          number < 1 ||
+          readSync(wal, page, 0, length, offset + 24) !== length
+        )
+          break;
+        pages.set(number, page);
+      }
+    } finally {
+      closeSync(wal);
     }
-    return false;
+    return matches((number) => pages.get(number) ?? readPage(number));
   } finally {
-    closeSync(wal);
+    closeSync(fd);
   }
 }
 

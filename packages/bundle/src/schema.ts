@@ -5,6 +5,7 @@ import { assertJson, record, normalizeBundleType } from "./parsing.js";
 import * as dagCbor from "@ipld/dag-cbor";
 import { CID } from "multiformats/cid";
 import { sha256 } from "multiformats/hashes/sha2";
+import { RFC3339_TIMESTAMP_PATTERN } from "./swarm-state-contract.js";
 import type {
   BundleType,
   JsonSchema,
@@ -448,6 +449,14 @@ export interface ValidationContext {
   charge(this: void): void;
   depth: number;
 }
+function validTimestampCalendar(value: unknown): boolean {
+  if (typeof value !== "string") return false;
+  const date = /^(\d{4})-(\d{2})-(\d{2})[Tt]/u.exec(value);
+  if (!date) return false;
+  const calendar = new Date(0);
+  calendar.setUTCFullYear(Number(date[1]), Number(date[2]), 0);
+  return Number(date[3]) <= calendar.getUTCDate();
+}
 export function validateValue(
   definitions: SchemaDefinitions,
   value: unknown,
@@ -467,9 +476,23 @@ export function validateValue(
       ? [...(value as unknown[])]
       : { ...value };
     const isSchema = schemas.has(value);
+    const timestampSchema =
+      isSchema && Reflect.get(target, "pattern") === RFC3339_TIMESTAMP_PATTERN;
+    // Refine the existing timestamp pattern without changing its encoded CID.
+    if (timestampSchema)
+      Object.assign(target, {
+        "~refine": [
+          {
+            check: validTimestampCalendar,
+            error: () => "Timestamp must contain a valid calendar date.",
+          },
+        ],
+      });
     const proxy = new Proxy(target, {
       get(target, key, receiver): unknown {
         context.charge();
+        if (timestampSchema && key === "~refine")
+          return Reflect.get(target, key, receiver);
         if (isSchema && typeof key === "string" && annotations.has(key))
           return undefined;
         return track(Reflect.get(target, key, receiver));

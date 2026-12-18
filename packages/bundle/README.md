@@ -163,6 +163,11 @@ fields or execute schema-provided code. Unknown extension keywords and `format`
 are annotations, not resource readers or execution hooks; `x-content-ref` has no
 special behavior.
 
+The built-in Artifact timestamp pattern additionally checks Gregorian calendar
+dates at runtime, including leap-year rules. Its encoded schema CID is
+unchanged; lowercase separators, explicit offsets and fractional seconds remain
+supported.
+
 References must resolve to schema nodes within the entry schema document. Local
 JSON Pointers and anchors are supported; external loading is disabled. All
 definitions, including unused ones, are checked. Productive data recursion is

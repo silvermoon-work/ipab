@@ -165,15 +165,26 @@ describe("Bundle result protocol", { tags: ["mock"] }, () => {
       await client.context.beginOpenSession(CID);
       const replacements = { "entry.md": new Uint8Array([0, 255, 17]) };
       expect(await client.context.deriveBundle(CID, replacements)).toBe(CID);
+      expect(
+        await client.context.deriveBundle(CID, replacements, {
+          removals: ["old.md"],
+        }),
+      ).toBe(CID);
       await client.context.submitBundleResult(CID);
       await client.context.cancelOpenSession();
       expect(sent.map((frame) => frame.operation)).toEqual([
         "beginOpenSession",
         "deriveBundle",
+        "deriveBundle",
         "submitBundleResult",
         "cancelOpenSession",
       ]);
       expect(sent[1]?.args).toEqual({ inputCid: CID, replacements });
+      expect(sent[2]?.args).toEqual({
+        inputCid: CID,
+        replacements,
+        removals: ["old.md"],
+      });
       result = null;
       await expect(client.context.deriveBundle(CID, {})).rejects.toThrow(
         "Invalid derived Bundle response",

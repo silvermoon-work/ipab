@@ -319,9 +319,9 @@ The Node host `IpabOpenSessionExtension` provides these explicit IPC operations:
 
 - `beginOpenSession(inputCid, { supportedTypes?, signal? })`: opt into explicit
   completion, validate input and (when supplied) equality with declared types.
-- `deriveBundle(inputCid, replacements, { signal? })`: save byte replacements,
-  retain untouched links, validate exact type and retain the result for this
-  run.
+- `deriveBundle(inputCid, replacements, { previewPath?, removals?, signal? })`:
+  save byte replacements and explicit file removals, retain untouched links,
+  validate exact type and retain the result for this run.
 - `submitBundleResult(cid, { signal? })`: select the authoritative
   `confirmedCid` (which may be `inputCid` if never saved) on graceful `close`.
   It is **not** stdout parsing or output wrapping.

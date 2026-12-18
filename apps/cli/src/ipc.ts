@@ -50,6 +50,7 @@ import {
 import {
   CHUNK_BYTES,
   deriveBundle,
+  type DeriveBundleOptions,
   type OutputSpace,
   relativePath,
 } from "./space.js";
@@ -745,14 +746,33 @@ export class ContextHandler {
         typeof data.previewPath !== "string"
       )
         throw new HostError("Bundle derivation previewPath must be a string.");
+      let removals: readonly string[] | undefined;
+      if (data.removals !== undefined) {
+        if (!Array.isArray(data.removals))
+          throw new HostError(
+            "Bundle derivation removals must be an array of strings.",
+          );
+        for (let i = 0; i < data.removals.length; i += 1) {
+          if (typeof data.removals[i] !== "string")
+            throw new HostError(
+              "Bundle derivation removals must be an array of strings.",
+            );
+        }
+        removals = data.removals as readonly string[];
+      }
+      const deriveOptions: DeriveBundleOptions = {
+        signal,
+        ...(data.previewPath !== undefined
+          ? { previewPath: data.previewPath }
+          : {}),
+        ...(removals !== undefined ? { removals } : {}),
+      };
       const derived = await deriveBundle(
         data.inputCid,
         data.replacements,
         this.store,
         this.owner,
-        data.previewPath !== undefined
-          ? { signal, previewPath: data.previewPath }
-          : signal,
+        deriveOptions,
       );
       this.onDerivedBundle?.(derived);
       return derived;

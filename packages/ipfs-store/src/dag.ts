@@ -9,6 +9,7 @@ import { sha256 } from "multiformats/hashes/sha2";
 import type { IpfsClient } from "./gateway.js";
 import { abortError, ContentError } from "./errors.js";
 import { isVerifiedClient, markVerifiedClient } from "./verified.js";
+import { composeSignals } from "./signals.js";
 
 export interface ContentLimits {
   bytes: number;
@@ -100,11 +101,9 @@ export async function acquireBlock(
   )
     throw new RangeError("Invalid acquisition timeout.");
   const timeout = new AbortController();
-  const signal = AbortSignal.any([
-    timeout.signal,
-    ...(options.signal ? [options.signal] : []),
-  ]);
-  signal.throwIfAborted();
+  const { signal, dispose } = composeSignals(timeout.signal, options.signal);
+  try {
+    signal.throwIfAborted();
   // Unlike AbortSignal.timeout(), this deadline must keep an otherwise idle
   // process alive while an injected source has no active I/O handles.
   const timer = setTimeout(() => {
@@ -154,6 +153,9 @@ export async function acquireBlock(
   } finally {
     clearTimeout(timer);
     signal.removeEventListener("abort", abort);
+  }
+  } finally {
+    dispose();
   }
 }
 

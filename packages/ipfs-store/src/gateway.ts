@@ -1,6 +1,7 @@
 import { CID } from "multiformats/cid";
 import { sha256 } from "multiformats/hashes/sha2";
 import { abortError, ContentError } from "./errors.js";
+import { composeSignals } from "./signals.js";
 
 class GatewayCleanupError extends ContentError {
   constructor() {
@@ -141,66 +142,68 @@ function readClient(plan: ReadPlan): GatewayClient {
     block: {
       async get(cid, request = {}) {
         CID.parse(cid);
-        const requestSignal = AbortSignal.any([
-          lifetime.signal,
-          ...(request.signal ? [request.signal] : []),
-        ]);
-        requestSignal.throwIfAborted();
-        const deadline = performance.now() + plan.timeoutMs;
-        const total = AbortSignal.timeout(plan.timeoutMs);
-        const attempts: GatewayAttempt[] = [];
-        for (const source of plan.sources) {
+        const { signal: requestSignal, dispose: disposeRequest } =
+          composeSignals(lifetime.signal, request.signal);
+        try {
           requestSignal.throwIfAborted();
-          if (total.aborted || performance.now() >= deadline) break;
-          if (source.allowed && !source.allowed(cid)) continue;
-          if (performance.now() >= deadline) break;
-          const attemptDeadline = Math.min(
-            deadline,
-            performance.now() + plan.attemptTimeoutMs,
-          );
-          // Node 22 may collect inline timeout signals composed with AbortSignal.any.
-          const attempt = new AbortController();
-          const timer = setTimeout(
-            () => {
-              attempt.abort(
-                new DOMException("Gateway attempt timed out.", "TimeoutError"),
-              );
-            },
-            Math.max(1, Math.ceil(attemptDeadline - performance.now())),
-          );
-          const signal = AbortSignal.any([
-            total,
-            attempt.signal,
-            requestSignal,
-          ]);
-          try {
-            const bytes = await bounded(
-              () => read(source, cid, signal),
-              signal,
-            );
-            signal.throwIfAborted();
-            if (performance.now() >= attemptDeadline) {
-              attempts.push({ source: source.source, outcome: "timeout" });
-              continue;
-            }
-            return bytes;
-          } catch {
+          const deadline = performance.now() + plan.timeoutMs;
+          const total = AbortSignal.timeout(plan.timeoutMs);
+          const attempts: GatewayAttempt[] = [];
+          for (const source of plan.sources) {
             requestSignal.throwIfAborted();
-            attempts.push({
-              source: source.source,
-              outcome: signal.aborted
-                ? "timeout"
-                : "read_or_verification_failed",
-            });
-          } finally {
-            clearTimeout(timer);
+            if (total.aborted || performance.now() >= deadline) break;
+            if (source.allowed && !source.allowed(cid)) continue;
+            if (performance.now() >= deadline) break;
+            const attemptDeadline = Math.min(
+              deadline,
+              performance.now() + plan.attemptTimeoutMs,
+            );
+            const attempt = new AbortController();
+            const timer = setTimeout(
+              () => {
+                attempt.abort(
+                  new DOMException("Gateway attempt timed out.", "TimeoutError"),
+                );
+              },
+              Math.max(1, Math.ceil(attemptDeadline - performance.now())),
+            );
+            const { signal, dispose: disposeAttempt } = composeSignals(
+              total,
+              attempt.signal,
+              requestSignal,
+            );
+            try {
+              const bytes = await bounded(
+                () => read(source, cid, signal),
+                signal,
+              );
+              signal.throwIfAborted();
+              if (performance.now() >= attemptDeadline) {
+                attempts.push({ source: source.source, outcome: "timeout" });
+                continue;
+              }
+              return bytes;
+            } catch {
+              requestSignal.throwIfAborted();
+              attempts.push({
+                source: source.source,
+                outcome: signal.aborted
+                  ? "timeout"
+                  : "read_or_verification_failed",
+              });
+            } finally {
+              clearTimeout(timer);
+              disposeAttempt();
+            }
           }
+          throw new GatewayReadError(
+            attempts,
+            total.aborted || performance.now() >= deadline,
+            cid,
+          );
+        } finally {
+          disposeRequest();
         }
-        throw new GatewayReadError(
-          attempts,
-          total.aborted || performance.now() >= deadline,
-          cid,
-        );
       },
     },
   };
@@ -310,6 +313,7 @@ function gatewaySource(url: string, allowPath = false): ReadSource {
         import("@helia/routers"),
       ]);
       signal.throwIfAborted();
+      const requestDisposers: Array<() => void> = [];
       const node = await createHeliaHTTP({
         ...isolatedNodeOptions(),
         routers: [
@@ -319,15 +323,19 @@ function gatewaySource(url: string, allowPath = false): ReadSource {
           trustlessGateway({
             allowInsecure: endpoint.protocol === "http:",
             allowLocal: true,
-            transformRequestInit: (init) => ({
-              ...init,
-              redirect: "error",
-              credentials: "omit",
-              signal: AbortSignal.any([
+            transformRequestInit: (init) => {
+              const composed = composeSignals(
                 signal,
-                ...(init.signal ? [init.signal] : []),
-              ]),
-            }),
+                init.signal ?? undefined,
+              );
+              requestDisposers.push(composed.dispose);
+              return {
+                ...init,
+                redirect: "error",
+                credentials: "omit",
+                signal: composed.signal,
+              };
+            },
           }),
         ],
       });
@@ -340,6 +348,7 @@ function gatewaySource(url: string, allowPath = false): ReadSource {
         signal.throwIfAborted();
         return Buffer.concat(parts);
       } finally {
+        for (const dispose of requestDisposers) dispose();
         await stopOwnedNode(node);
       }
     },

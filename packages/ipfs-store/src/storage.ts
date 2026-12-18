@@ -13,6 +13,7 @@ import { join } from "node:path";
 import { CID } from "multiformats/cid";
 import type { GatewayClient, IpfsClient } from "./gateway.js";
 import { acquireBlock, verifyBlock } from "./dag.js";
+import { composeSignals } from "./signals.js";
 import { abortError, ContentError } from "./errors.js";
 import { markVerifiedClient } from "./verified.js";
 
@@ -304,11 +305,12 @@ export class SharedContent implements GatewayClient {
     options: { signal?: AbortSignal },
     verified: boolean,
   ): Promise<void> {
-    const signal = AbortSignal.any([
+    const { signal, dispose } = composeSignals(
       this.lifetime.signal,
-      ...(options.signal ? [options.signal] : []),
-    ]);
-    signal.throwIfAborted();
+      options.signal,
+    );
+    try {
+      signal.throwIfAborted();
     if (bytes.byteLength > this.blockBytes)
       throw new ContentError(
         "capacity_exceeded",
@@ -367,6 +369,9 @@ export class SharedContent implements GatewayClient {
     } finally {
       if (owned) await rm(temporary, { force: true });
     }
+    } finally {
+      dispose();
+    }
   }
   readonly block = {
     get: (
@@ -379,11 +384,12 @@ export class SharedContent implements GatewayClient {
     options: { signal?: AbortSignal } = {},
     source = this.source,
   ): Promise<Uint8Array> {
-    const signal = AbortSignal.any([
+    const { signal, dispose } = composeSignals(
       this.lifetime.signal,
-      ...(options.signal ? [options.signal] : []),
-    ]);
-    signal.throwIfAborted();
+      options.signal,
+    );
+    try {
+      signal.throwIfAborted();
     const cid = CID.parse(value),
       key = cid.toV1().toString();
     const pending = this.pendingMapFor(source);
@@ -432,6 +438,9 @@ export class SharedContent implements GatewayClient {
       return Uint8Array.from(bytes);
     } finally {
       signal.removeEventListener("abort", abort);
+    }
+    } finally {
+      dispose();
     }
   }
   close(): Promise<void> {

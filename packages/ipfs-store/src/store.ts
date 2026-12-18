@@ -23,6 +23,7 @@ import {
 import { SharedContent } from "./storage.js";
 import { ContentError } from "./errors.js";
 import { markVerifiedClient } from "./verified.js";
+import { composeSignals } from "./signals.js";
 import { join } from "node:path";
 
 const LOCAL_CLOSURE_CONCURRENCY = 24;
@@ -120,6 +121,7 @@ export class IpfsStore implements IpfsClient, IpfsAccess {
   private closing?: Promise<void>;
   private ownsBackend = true;
   private upstream?: AbortSignal;
+  private upstreamDispose: () => void = () => {};
   constructor(options: IpfsStoreOptions) {
     this.configuration = validateConfiguration(options);
     const config = this.configuration;
@@ -202,7 +204,9 @@ export class IpfsStore implements IpfsClient, IpfsAccess {
     reader.backend = this.backend;
     reader.source = this.source;
     reader.ownsBackend = false;
-    reader.upstream = this.signal({});
+    const upstreamComposed = this.composeSignal({});
+    reader.upstream = upstreamComposed.signal;
+    reader.upstreamDispose = upstreamComposed.dispose;
     reader.coordinated = this.coordinated;
     Object.defineProperty(reader, "configuration", {
       value: this.configuration,
@@ -210,12 +214,11 @@ export class IpfsStore implements IpfsClient, IpfsAccess {
     reader.retentionStore = this;
     return reader;
   }
+  private composeSignal(options: IpfsReadOptions) {
+    return composeSignals(this.lifetime.signal, this.upstream, options.signal);
+  }
   private signal(options: IpfsReadOptions): AbortSignal {
-    return AbortSignal.any([
-      this.lifetime.signal,
-      ...(this.upstream ? [this.upstream] : []),
-      ...(options.signal ? [options.signal] : []),
-    ]);
+    return this.composeSignal(options).signal;
   }
   private client(options: IpfsReadOptions): IpfsClient {
     if (!options.hints?.length || !options.allowGateway) return this.backend;
@@ -236,9 +239,9 @@ export class IpfsStore implements IpfsClient, IpfsAccess {
       },
     });
   }
-  private access(options: IpfsReadOptions) {
+  private access(options: IpfsReadOptions, signal?: AbortSignal) {
     return {
-      signal: this.signal(options),
+      signal: signal ?? this.signal(options),
       ...(this.limits.bytes === Infinity && this.limits.blocks === Infinity
         ? { cacheBytes: 16 * 1024 * 1024 }
         : {}),
@@ -946,26 +949,42 @@ export class IpfsStore implements IpfsClient, IpfsAccess {
         "unsupported_content",
         "Only regular UnixFS files and directories are supported.",
       );
-    const node = await openContent(
-      this.client(options),
-      path.toString(),
-      this.access(options),
-    );
+    const composed = this.composeSignal(options);
+    let node: UnixFSEntry;
+    try {
+      node = await openContent(
+        this.client(options),
+        path.toString(),
+        this.access(options, composed.signal),
+      );
+    } finally {
+      composed.dispose();
+    }
     if (node.type === "directory") {
-      const ownerSignal = this.signal(options);
+      const baseLifetime = this.lifetime.signal;
+      const baseUpstream = this.upstream;
       return {
         ...node,
         entries: async function* (entryOptions: ExportContentOptions = {}) {
-          const signal = AbortSignal.any([
-            ownerSignal,
-            ...(entryOptions.signal ? [entryOptions.signal] : []),
-          ]);
-          signal.throwIfAborted();
-          for await (const entry of node.entries({ ...entryOptions, signal })) {
+          const { signal, dispose } = composeSignals(
+            baseLifetime,
+            baseUpstream,
+            options.signal,
+            entryOptions.signal,
+          );
+          try {
             signal.throwIfAborted();
-            yield entry;
+            for await (const entry of node.entries({
+              ...entryOptions,
+              signal,
+            })) {
+              signal.throwIfAborted();
+              yield entry;
+            }
+            signal.throwIfAborted();
+          } finally {
+            dispose();
           }
-          signal.throwIfAborted();
         },
       };
     }
@@ -977,28 +996,60 @@ export class IpfsStore implements IpfsClient, IpfsAccess {
         "unsupported_content",
         "Only regular UnixFS files and directories are supported.",
       );
-    return node;
+    const baseLifetime = this.lifetime.signal;
+    const baseUpstream = this.upstream;
+    return {
+      ...node,
+      content: async function* (contentOptions: ExportContentOptions = {}) {
+        const { signal, dispose } = composeSignals(
+          baseLifetime,
+          baseUpstream,
+          options.signal,
+          contentOptions.signal,
+        );
+        try {
+          signal.throwIfAborted();
+          for await (const chunk of node.content({
+            ...contentOptions,
+            signal,
+          })) {
+            signal.throwIfAborted();
+            yield chunk;
+          }
+          signal.throwIfAborted();
+        } finally {
+          dispose();
+        }
+      },
+    };
   }
   async readContent(
     cid: CID,
     options: IpfsReadOptions = {},
   ): Promise<IpfsNode> {
     const lifetime = new AbortController();
-    const signal = AbortSignal.any([
-      lifetime.signal,
-      ...(options.signal ? [options.signal] : []),
-    ]);
-    const node = await this.read(cid, { ...options, signal });
+    const { signal, dispose } = composeSignals(lifetime.signal, options.signal);
+    let node: UnixfsNode;
+    try {
+      node = await this.read(cid, { ...options, signal });
+    } catch (error) {
+      dispose();
+      throw error;
+    }
     if (node.type === "directory") {
       const read = this.read.bind(this);
       const entries = async function* (): AsyncIterable<IpfsEntry> {
-        for await (const entry of node.entries()) {
-          const target = await read(entry.cid, { ...options, signal });
-          yield {
-            name: entry.name,
-            kind: target.type === "directory" ? "directory" : "file",
-            cid: entry.cid,
-          };
+        try {
+          for await (const entry of node.entries()) {
+            const target = await read(entry.cid, { ...options, signal });
+            yield {
+              name: entry.name,
+              kind: target.type === "directory" ? "directory" : "file",
+              cid: entry.cid,
+            };
+          }
+        } finally {
+          dispose();
         }
       };
       return { kind: "directory", entries: entries() };
@@ -1011,15 +1062,24 @@ export class IpfsStore implements IpfsClient, IpfsAccess {
           async pull(controller) {
             try {
               const result = await iterator.next();
-              if (result.done) controller.close();
-              else controller.enqueue(result.value);
+              if (result.done) {
+                dispose();
+                controller.close();
+              } else {
+                controller.enqueue(result.value);
+              }
             } catch (error) {
+              dispose();
               controller.error(error);
             }
           },
           async cancel() {
             lifetime.abort(new Error("IPFS file stream canceled."));
-            await iterator.return();
+            try {
+              await iterator.return();
+            } finally {
+              dispose();
+            }
           },
         },
         { highWaterMark: 0 },
@@ -1153,15 +1213,24 @@ export class IpfsStore implements IpfsClient, IpfsAccess {
     }
     return target;
   }
-  prepare(root: CID | string, options: IpfsReadOptions = {}): Promise<void> {
-    return prepareContent(
-      this.client(options),
-      root.toString(),
-      this.access(options),
-    );
+  async prepare(
+    root: CID | string,
+    options: IpfsReadOptions = {},
+  ): Promise<void> {
+    const composed = this.composeSignal(options);
+    try {
+      await prepareContent(
+        this.client(options),
+        root.toString(),
+        this.access(options, composed.signal),
+      );
+    } finally {
+      composed.dispose();
+    }
   }
   close(): Promise<void> {
     this.closing ??= (async () => {
+      this.upstreamDispose();
       this.lifetime.abort(new Error("IPFS store is closed."));
       if (this.ownsBackend) await this.backend.close();
       if (this.ownsBackend) await this.retention?.close();

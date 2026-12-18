@@ -1496,6 +1496,12 @@ describe(
       // Wait full idleTimeoutMs -> fires idle_timeout (rejected, NOT force killed!)
       await vi.advanceTimersByTimeAsync(60_001);
       await firstIdleDone;
+      // Allow rejected shutdown's async persist & restoreRunningStatus() to finish arming the backoff timer
+      for (let i = 0; i < 200; i++) {
+        if (reg.getSessionDetail(s.sessionId)!.status === "detached") break;
+        await new Promise<void>((r) => setImmediate(r));
+      }
+      expect(reg.getSessionDetail(s.sessionId)!.status).toBe("detached");
       expect(idleRequests).toBe(1);
       expect(apps.get(65001)!.killCalls).toEqual([]);
       expect(apps.get(65001)!.alive).toBe(true);
@@ -1510,9 +1516,9 @@ describe(
       expect(idleRequests).toBe(2);
 
       // Allow rejected shutdown's restoreRunningStatus() to finish before disconnecting
-      for (let i = 0; i < 20; i++) {
+      for (let i = 0; i < 200; i++) {
         if (reg.getSessionDetail(s.sessionId)!.status === "detached") break;
-        await Promise.resolve();
+        await new Promise<void>((r) => setImmediate(r));
       }
       // Terminal & disconnected sessions reject retention
       await reg.disconnectSession(s.sessionId, "disconnected");

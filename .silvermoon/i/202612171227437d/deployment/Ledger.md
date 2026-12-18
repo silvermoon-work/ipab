@@ -75,6 +75,42 @@
 | `D-01` 满额拒绝与 Console 专用管理槽位 | 将 2 个活跃普通会话均通过 `session retain` 锁定，尝试启动第 3 个普通 App，随后执行 `exec --json --no-browser console` 与 `daemon status --json`                                                      | 普通 App 返回退出码 `1`、`code: "MAX_SESSIONS_REACHED"`（含 `reclaimAttempted: true`、`reclaimedCount: 0`、`blockedSummary`），未误杀受保护会话；裸短名 `console` 凭借 1 个专用管理保留槽位成功启动（PID `25888`），`daemon status` 展示 `Slots: 3/2 (+1 management slot)`、`managementSlotInUse: true`、`normalActiveSlots: 2`、`activeSlots: 3`、`recentReclaimsCount: 2`                                                                                                                 | 通过 |
 | 清理与零残留                           | `daemon stop --force --json` → 验证 PID 退出并删除临时目录                                                                                                                                           | Daemon PID `34776` 退出（`daemonPidAliveAfterStop: false`），临时目录 `ipab-deploy-selftest-m2gsSM` 删除完毕（`CLEANUP_EXISTS: false`）                                                                                                                                                                                                                                                                                                                                                     | 通过 |
 
+### 2. Linux 真机跨平台干净检验（`office-ubuntu` / `Linux 7.0.0 x86_64` / Node `v26.13.1`）
+
+在远端 `office-ubuntu` 创建基于
+`origin/main`（`2a9fd35e`）的独立隔离 worktree（`~/.cache/ipab-verify-202612171227437d`，不触碰原
+`~/Code/ipab` 与 `~/.local/share/ipab` 常驻 Daemon，遵循远端
+`registry.npmjs.org`），完成自动化套件与 10 步实机黑盒验收：
+
+- **自动化核心套件（7 文件 /
+  128 用例）**：`module-graph.test.ts`、`process-memory.test.ts`（Linux `/proc`
+  探针）、`session-config.test.ts`、`daemon-session-pressure.test.ts`、`daemon-session-pressure-e2e.test.ts`（真实隔离 Daemon
+  E2E）、`daemon-mcp-tools.test.ts`、`system-console.test.ts` —
+  **128/128 全部通过（8.48s）**；并据此定位修复了
+  `daemon-session-pressure.test.ts` `TC-07` 在高负载下的 `setImmediate`
+  异步落盘竞争。
+- **Linux 实机黑盒 10 步验收（`ALL_LINUX_UAT_PASSED`）**：
+  - 隔离 Daemon PID `864071` 启动后默认
+    `maxSessions: 8`，`config set session.maxManaged 2`
+    免重启在同 PID 即时生效。
+  - `session pressure --refresh --json` 走纯 Linux
+    `procfs`（零子进程）：`hostSource: "procfs"`（64 GiB 宿主机 `9.6%`
+    used）、`daemonRssMB: 190.5`、`App-1`（96 MiB 分配）采样 `164.6 MiB` 排
+    `#1`、`App-2`（4 MiB 分配）采样 `71.8 MiB` 排 `#2`（均
+    `source: "procfs"`）。
+  - Quota `2/2` 下启动 `App-3`：`App-1`（PID
+    `864360`）优雅回收退出（`status: "finished"`、`reason.code: "resource_pressure"`、`saved: false`、交接便签完整保留）。
+  - 真实 App IPC 校验 `background-retention` 能力为 `true` 并自声明
+    `owner: "app"` 租约进入 `background_retained`；在 `2/2` 下启动 `App-5`
+    跳过受保护 `App-2`，对拒绝退出的 `Stubborn App-4`
+    升级强杀（`pidAlive: false`、`status: "interrupted"`、`reason.code: "resource_pressure_killed"`、交接便签完整保留）。
+  - Operator `session retain` 锁满 `2/2` 后：普通 App 返回退出码 `1` +
+    `MAX_SESSIONS_REACHED`；裸短名 `console`
+    凭借专用管理槽启动（`slots: 3/2`、`normalActiveSlots: 2`、`managementSlotInUse: true`）且二次启动命中单例复用（`reused: true`）；`session unretain`
+    正常撤销。
+  - 验收结束后停止临时 Daemon 并删除临时目录与远端临时 worktree（`CLEANUP_EXISTS: false`），原
+    `~/Code/ipab` 与 `~/.local/share/ipab` 零干扰。
+
 ## 用户验收指引
 
 ### 方式 A：隔离状态目录零风险试用（推荐先验）

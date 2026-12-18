@@ -209,4 +209,74 @@ describe("composeSignals (AbortSignal.any leak regression)", () => {
       }
     },
   );
+
+  it(
+    "propagates caller abort while observeRetention is queued behind an active coordinator lock and cleans up listeners",
+    { tags: ["unit"] },
+    async () => {
+      const dir = await mkdtemp(join(tmpdir(), "ipfs-store-observe-abort-"));
+      const store = new IpfsStore({
+        dataDir: dir,
+        singleProcessCoordination: true,
+      });
+      let releaseLock = () => {};
+      const lockHeld = new Promise<void>((resolve) => {
+        releaseLock = resolve;
+      });
+      let enteredLock = () => {};
+      const lockEntered = new Promise<void>((resolve) => {
+        enteredLock = resolve;
+      });
+      try {
+        const coordinator = (
+          store as unknown as {
+            coordinator(): {
+              maintain<T>(
+                fn: () => Promise<T>,
+                signal: AbortSignal,
+              ): Promise<T>;
+            };
+          }
+        ).coordinator();
+
+        const holder = coordinator.maintain(async () => {
+          enteredLock();
+          await lockHeld;
+        }, new AbortController().signal);
+        await lockEntered;
+
+        const req = new AbortController();
+        const queued = store.observeRetention({ signal: req.signal });
+
+        // Abort while observeRetention is still queued waiting for the coordinator lock
+        const reason = new Error("caller-aborted-while-queued");
+        req.abort(reason);
+
+        const raceOutcome = await Promise.race([
+          queued.then(
+            () => "resolved" as const,
+            (err: unknown) => ({ rejected: err }),
+          ),
+          new Promise<"timed_out">((resolve) => {
+            setTimeout(() => {
+              resolve("timed_out");
+            }, 500);
+          }),
+        ]);
+
+        expect(raceOutcome).not.toBe("timed_out");
+        expect(raceOutcome).not.toBe("resolved");
+        expect(
+          getEventListeners(lifetimeOf(store).signal, "abort"),
+        ).toHaveLength(0);
+
+        releaseLock();
+        await holder;
+      } finally {
+        releaseLock();
+        await store.close();
+        await rm(dir, { recursive: true, force: true });
+      }
+    },
+  );
 });

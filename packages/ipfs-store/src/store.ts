@@ -624,8 +624,7 @@ export class IpfsStore implements IpfsClient, IpfsAccess {
     options: ObserveRetentionOptions = {},
   ): Promise<StoreRetentionObservation> {
     const backend = this.localMaintenance();
-    const { signal, dispose } = this.composeSignal(options);
-    try {
+    return this.withSignal(options, (signal) => {
       const maxBlocks = options.maxBlocks ?? 100_000;
       const timeoutMs = options.timeoutMs ?? 5_000;
       if (
@@ -867,9 +866,7 @@ export class IpfsStore implements IpfsClient, IpfsAccess {
           },
         };
       }, signal);
-    } finally {
-      dispose();
-    }
+    });
   }
   async gc(options: IpfsReadOptions = {}): Promise<StoreGcResult> {
     const backend = this.localMaintenance();

@@ -311,4 +311,57 @@ describe("shared account-only batch permissions", { tags: ["mock"] }, () => {
       `check\t1\t${Buffer.from("parent", "utf8").toString("base64")}`,
     );
   });
+
+  it("handles empty batch, empty ERR payload, unexpected worker output, stderr on crash, error event, and close during in-flight request", async () => {
+    // Empty batch does not spawn worker
+    await requireAccountOnlyMany([]);
+    expect(spawn).not.toHaveBeenCalled();
+
+    // Empty ERR payload falls back to default message
+    workerState.responder = (_frame, child) => {
+      queueMicrotask(() => {
+        child.stdout.emit("data", "ERR\t\n");
+      });
+    };
+    await expect(requireAccountOnly("secret")).rejects.toThrow(
+      "Windows ACL check failed",
+    );
+
+    // Unexpected protocol response fails and disposes worker
+    workerState.responder = (_frame, child) => {
+      queueMicrotask(() => {
+        child.stdout.emit("data", "BOGUS\n");
+      });
+    };
+    await expect(requireAccountOnly("secret")).rejects.toThrow(
+      /Unexpected Windows ACL worker response/i,
+    );
+
+    // Worker stderr detail is surfaced on unexpected exit
+    workerState.responder = (_frame, child) => {
+      queueMicrotask(() => {
+        child.stderr.emit("data", "access denied detail\n");
+        child.emit("exit", 1, null);
+      });
+    };
+    await expect(requireAccountOnly("secret")).rejects.toThrow(
+      "access denied detail",
+    );
+
+    // Worker error event rejects pending request
+    workerState.responder = (_frame, child) => {
+      queueMicrotask(() => {
+        child.emit("error", new Error("spawn EACCES"));
+      });
+    };
+    await expect(requireAccountOnly("secret")).rejects.toThrow("spawn EACCES");
+
+    // Closing worker while request is in flight rejects the pending request
+    workerState.responder = () => {
+      queueMicrotask(() => {
+        closeWindowsAclWorker();
+      });
+    };
+    await expect(requireAccountOnly("secret")).rejects.toThrow(/closed/i);
+  });
 });

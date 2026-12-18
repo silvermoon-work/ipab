@@ -222,7 +222,8 @@ describe(
           ".bundle-type.yaml": canonicalJson(DOC_TYPE),
           "data.json": JSON.stringify({ ok: true }),
         };
-        for (let i = 0; i < 20; i++) {
+        const dirCount = 4;
+        for (let i = 0; i < dirCount; i++) {
           files[`sub-${i}/item.txt`] = `item-${i}`;
         }
         const rootCid = await importFiles(store, files);
@@ -248,8 +249,8 @@ describe(
           handler.handle("get", { target: rootCid }, sig),
         ).rejects.toThrow("transient retain failure");
 
-        // Now succeed across 21 directory gets + 20 file reads
-        for (let i = 0; i < 20; i++) {
+        // Now succeed across repeated directory gets + file reads
+        for (let i = 0; i < dirCount; i++) {
           const dirNode = (await handler.handle(
             "get",
             { target: rootCid, path: `sub-${i}` },

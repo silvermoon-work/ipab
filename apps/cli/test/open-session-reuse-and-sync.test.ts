@@ -3,7 +3,15 @@ import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join, sep } from "node:path";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import {
+  afterAll,
+  afterEach,
+  beforeAll,
+  describe,
+  expect,
+  it,
+  vi,
+} from "vitest";
 import { encodeSchema, type BundleType } from "@ipab/bundle";
 import { IpfsStore } from "@ipab/ipfs-store";
 import { buildBundle } from "../src/authoring.js";
@@ -181,15 +189,22 @@ function createMockOpenAppFixture(options?: {
   return { launches, startManagedApp, createDownstreamClient };
 }
 
-async function setupDaemonApiForReuse(options?: {
-  readonly delayMs?: number;
-  readonly failLaunch?: boolean;
-}) {
-  const work = await makeTempDir("reuse");
-  const stateDir = join(work, "state");
-  const storeDir = join(work, "store");
+type SharedDaemonFixture = Awaited<
+  ReturnType<typeof createSharedDaemonFixture>
+>;
+
+async function createSharedDaemonFixture() {
+  const rootWork = await mkdtemp(
+    join(await realpath(tmpdir()), "ipab-reuse-shared-"),
+  );
+  const stateDir = join(rootWork, "state");
+  const storeDir = join(rootWork, "store");
   const state = new State(stateDir);
-  const store = new IpfsStore({ backend: "local", dataDir: storeDir });
+  const store = new IpfsStore({
+    backend: "local",
+    dataDir: storeDir,
+    singleProcessCoordination: true,
+  });
 
   const note = await content(store, { title: "Hello" });
   const schemaCid = note.schema;
@@ -197,11 +212,16 @@ async function setupDaemonApiForReuse(options?: {
   const supported = schemaCar([schemaEncoded.cid], [schemaEncoded]);
 
   const appA = await app(store, `console.log("appA");`, supported);
-  const appB = await app(store, `console.log("appB");`, supported);
-  const standaloneApp = await app(store, `console.log("standalone");`);
-
-  const fixture = createMockOpenAppFixture(options);
-  const browserOpens: string[] = [];
+  let appBCache: string | undefined;
+  let standaloneAppCache: string | undefined;
+  const createAppB = async (): Promise<string> => {
+    appBCache ??= await app(store, `console.log("appB");`, supported);
+    return appBCache;
+  };
+  const createStandaloneApp = async (): Promise<string> => {
+    standaloneAppCache ??= await app(store, `console.log("standalone");`);
+    return standaloneAppCache;
+  };
 
   const api = await DaemonService.create({
     stateDir,
@@ -223,14 +243,47 @@ async function setupDaemonApiForReuse(options?: {
     cid: note.root,
   });
 
-  // Replace registry with mock managed app launcher backed by real runHost
   const runHost = (
     api as unknown as { createSessionRunHost(): SessionRunHost }
   ).createSessionRunHost();
+
+  return {
+    rootWork,
+    state,
+    store,
+    api,
+    runHost,
+    noteCid: note.root,
+    schemaCid,
+    appA,
+    createAppB,
+    createStandaloneApp,
+    close: async () => {
+      await api.close();
+      await store.close();
+      state.close();
+      await rm(rootWork, { recursive: true, force: true }).catch(() => {});
+    },
+  };
+}
+
+let sharedFixture: SharedDaemonFixture | undefined;
+
+async function setupDaemonApiForReuse(options?: {
+  readonly delayMs?: number;
+  readonly failLaunch?: boolean;
+}) {
+  const shared = sharedFixture;
+  if (!shared) {
+    throw new Error("Shared daemon fixture not initialized.");
+  }
+  const work = await makeTempDir("reuse");
+  const fixture = createMockOpenAppFixture(options);
+  const browserOpens: string[] = [];
   const alivePids = new Set<number>();
   const registry = new SessionRegistry({
-    stateDir,
-    runHost,
+    stateDir: work,
+    runHost: shared.runHost,
     startManagedApp: (prepared, opts) => {
       const m = fixture.startManagedApp(prepared, opts);
       if (m.pid !== null) alivePids.add(m.pid);
@@ -249,24 +302,21 @@ async function setupDaemonApiForReuse(options?: {
 
   return {
     work,
-    state,
-    store,
-    api,
+    state: shared.state,
+    store: shared.store,
+    api: shared.api,
     registry,
-    runHost,
-    noteCid: note.root,
-    schemaCid,
-    appA,
-    appB,
-    standaloneApp,
+    runHost: shared.runHost,
+    noteCid: shared.noteCid,
+    schemaCid: shared.schemaCid,
+    appA: shared.appA,
+    createAppB: shared.createAppB,
+    createStandaloneApp: shared.createStandaloneApp,
     launches: fixture.launches,
     browserOpens,
     alivePids,
     close: async () => {
       await registry.shutdown();
-      await api.close();
-      await store.close();
-      state.close();
     },
   };
 }
@@ -285,6 +335,17 @@ describe(
   "Open Session Reuse, Coalescing & Event Sync",
   { tags: ["unit"] },
   () => {
+    beforeAll(async () => {
+      sharedFixture = await createSharedDaemonFixture();
+    });
+
+    afterAll(async () => {
+      if (sharedFixture) {
+        await sharedFixture.close();
+        sharedFixture = undefined;
+      }
+    });
+
     it("TC-01: normalizes equivalent URI forms and reuses the active Open Session", async () => {
       const env = await setupDaemonApiForReuse();
       try {
@@ -372,6 +433,7 @@ describe(
     it("TC-03: does not reuse across different app, changed local snapshot, or finished/crashed/closing sessions", async () => {
       const env = await setupDaemonApiForReuse();
       try {
+        const appB = await env.createAppB();
         // Different App
         const s1 = await env.registry.openSession({
           target: "ipab://local/demo/note",
@@ -379,7 +441,7 @@ describe(
         });
         const s2 = await env.registry.openSession({
           target: "ipab://local/demo/note",
-          app: env.appB,
+          app: appB,
         });
         expect(s2.reused).toBe(false);
         expect(s2.session.sessionId).not.toBe(s1.session.sessionId);
@@ -432,6 +494,7 @@ describe(
     it("TC-04: honors newSession: true and excludes exec sessions from reuse", async () => {
       const env = await setupDaemonApiForReuse();
       try {
+        const standaloneApp = await env.createStandaloneApp();
         const s1 = await env.registry.openSession({
           target: "ipab://local/demo/note",
         });
@@ -442,8 +505,8 @@ describe(
         expect(s2.reused).toBe(false);
         expect(s2.session.sessionId).not.toBe(s1.session.sessionId);
 
-        const e1 = await env.registry.execSession({ app: env.standaloneApp });
-        const e2 = await env.registry.execSession({ app: env.standaloneApp });
+        const e1 = await env.registry.execSession({ app: standaloneApp });
+        const e2 = await env.registry.execSession({ app: standaloneApp });
         expect(e1.session.mode).toBe("exec");
         expect(e2.session.mode).toBe("exec");
         expect(e2.session.sessionId).not.toBe(e1.session.sessionId);
@@ -452,80 +515,80 @@ describe(
       }
     });
 
-    it(
-      "TC-05: coalesces concurrent opens into a single launch with no noisy run history and cleans up on failure",
-      { timeout: 30_000 },
-      async () => {
-        const env = await setupDaemonApiForReuse({ delayMs: 80 });
-        try {
-          const [a, b] = await Promise.all([
-            env.registry.openSession({ target: "ipab://local/demo/note" }),
-            env.registry.openSession({ target: "ipab://local/demo/note" }),
-          ]);
-          expect(a.session.sessionId).toBe(b.session.sessionId);
-          expect([a.reused, b.reused].sort()).toEqual([false, true]);
-          expect(env.launches).toHaveLength(1);
+    it("TC-05a: coalesces concurrent opens into a single launch with no noisy run history", async () => {
+      const env = await setupDaemonApiForReuse({ delayMs: 50 });
+      try {
+        const [a, b] = await Promise.all([
+          env.registry.openSession({ target: "ipab://local/demo/note" }),
+          env.registry.openSession({ target: "ipab://local/demo/note" }),
+        ]);
+        expect(a.session.sessionId).toBe(b.session.sessionId);
+        expect([a.reused, b.reused].sort()).toEqual([false, true]);
+        expect(env.launches).toHaveLength(1);
 
-          const c = await env.registry.openSession({
-            target: "ipab://local/demo/note",
-          });
-          expect(c.reused).toBe(true);
-          expect(c.session.sessionId).toBe(a.session.sessionId);
-          expect(env.launches).toHaveLength(1);
-        } finally {
-          await env.close();
-        }
+        const c = await env.registry.openSession({
+          target: "ipab://local/demo/note",
+        });
+        expect(c.reused).toBe(true);
+        expect(c.session.sessionId).toBe(a.session.sessionId);
+        expect(env.launches).toHaveLength(1);
+      } finally {
+        await env.close();
+      }
+    });
 
-        // Failure cleanup allows subsequent retry
-        let shouldFail = true;
-        const failEnv = await setupDaemonApiForReuse();
-        try {
-          const retryRegistry = new SessionRegistry({
-            stateDir: failEnv.work,
-            runHost: failEnv.runHost,
-            startManagedApp: (prepared, opts) => {
-              if (shouldFail) {
-                return {
-                  pid: null,
-                  ready: Promise.reject(new Error("boom")),
-                  exited: Promise.resolve({
-                    code: 1,
-                    signal: null,
-                    exitCode: 1,
-                    cancelled: true,
-                    outputCid: null,
-                  }),
-                  close: () => Promise.resolve(),
-                };
-              }
+    it("TC-05b: cleans up failed launch state and allows subsequent retry", async () => {
+      // Failure cleanup allows subsequent retry
+      let shouldFail = true;
+      const failEnv = await setupDaemonApiForReuse();
+      try {
+        const retryRegistry = new SessionRegistry({
+          stateDir: failEnv.work,
+          runHost: failEnv.runHost,
+          startManagedApp: (prepared, opts) => {
+            if (shouldFail) {
               return {
-                pid: 99999,
-                ready: Promise.resolve({
-                  version: 1 as const,
-                  bundleCid: prepared.targetCid ?? prepared.appCid,
-                  appCid: prepared.appCid,
-                  interfaces: {
-                    mcp: {
-                      transport: "streamable-http" as const,
-                      url: `http://127.0.0.1:43210/mcp/${opts.sessionId}`,
-                    },
-                  },
+                pid: null,
+                ready: Promise.reject(new Error("boom")),
+                exited: Promise.resolve({
+                  code: 1,
+                  signal: null,
+                  exitCode: 1,
+                  cancelled: true,
+                  outputCid: null,
                 }),
-                exited: new Promise(() => {}),
                 close: () => Promise.resolve(),
               };
-            },
-            createDownstreamClient: () =>
-              Promise.resolve({
-                listTools: () => Promise.resolve({ tools: [] }),
-                listResources: () => Promise.resolve({ resources: [] }),
-                callTool: () => Promise.resolve({ content: [] }),
-                readResource: () => Promise.resolve({ contents: [] }),
-                close: () => Promise.resolve(),
+            }
+            return {
+              pid: 99999,
+              ready: Promise.resolve({
+                version: 1 as const,
+                bundleCid: prepared.targetCid ?? prepared.appCid,
+                appCid: prepared.appCid,
+                interfaces: {
+                  mcp: {
+                    transport: "streamable-http" as const,
+                    url: `http://127.0.0.1:43210/mcp/${opts.sessionId}`,
+                  },
+                },
               }),
-            isProcessAlive: () => true,
-          });
+              exited: new Promise(() => {}),
+              close: () => Promise.resolve(),
+            };
+          },
+          createDownstreamClient: () =>
+            Promise.resolve({
+              listTools: () => Promise.resolve({ tools: [] }),
+              listResources: () => Promise.resolve({ resources: [] }),
+              callTool: () => Promise.resolve({ content: [] }),
+              readResource: () => Promise.resolve({ contents: [] }),
+              close: () => Promise.resolve(),
+            }),
+          isProcessAlive: () => true,
+        });
 
+        try {
           await expect(
             retryRegistry.openSession({ target: "ipab://local/demo/note" }),
           ).rejects.toThrow("boom");
@@ -537,10 +600,12 @@ describe(
           expect(recovered.reused).toBe(false);
           expect(recovered.session.status).toBe("active");
         } finally {
-          await failEnv.close();
+          await retryRegistry.shutdown();
         }
-      },
-    );
+      } finally {
+        await failEnv.close();
+      }
+    });
 
     it("TC-06: merges attachedViewports, restores detached -> active, and honors caller openBrowser", async () => {
       const env = await setupDaemonApiForReuse();

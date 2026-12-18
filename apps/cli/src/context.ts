@@ -171,7 +171,11 @@ export interface AppContext
   deriveBundle(
     inputCid: string,
     replacements: Readonly<Record<string, Uint8Array>>,
-    options?: { signal?: AbortSignal; previewPath?: string },
+    options?: {
+      signal?: AbortSignal;
+      previewPath?: string;
+      removals?: readonly string[];
+    },
   ): Promise<string>;
   /** Select an existing valid Bundle; only a successful process exit commits it. */
   submitBundleResult(
@@ -1559,6 +1563,9 @@ export function createContext(port: Port): {
             replacements,
             ...(options.previewPath !== undefined
               ? { previewPath: options.previewPath }
+              : {}),
+            ...(options.removals !== undefined
+              ? { removals: options.removals }
               : {}),
           },
           options.signal,

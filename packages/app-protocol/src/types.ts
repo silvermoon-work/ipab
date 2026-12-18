@@ -219,6 +219,7 @@ export interface IpabOpenSessionExtension {
     options?: {
       readonly signal?: AbortSignal;
       readonly previewPath?: string;
+      readonly removals?: readonly string[];
     },
   ): Promise<string>;
   submitBundleResult(

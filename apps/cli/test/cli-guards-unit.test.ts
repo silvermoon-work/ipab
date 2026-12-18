@@ -8,9 +8,16 @@ import * as dagPb from "@ipld/dag-pb";
 import { UnixFS } from "ipfs-unixfs";
 import { CID } from "multiformats/cid";
 import { sha256 } from "multiformats/hashes/sha2";
+import { openBundle } from "@ipab/bundle";
 import { memoryTree } from "@ipab/bundle-builder";
 import { IpfsStore } from "@ipab/ipfs-store";
 import { buildChain } from "../src/app-prebuild.js";
+import {
+  createContext,
+  type Port,
+  type Reply,
+  type Request,
+} from "../src/context.js";
 import { daemonEndpoint, openLoopbackUrl, serveDaemon } from "../src/daemon.js";
 import { ContextServer } from "../src/ipc.js";
 import { ExecutionLogs, logFiles, removeLogs } from "../src/logs.js";
@@ -282,6 +289,336 @@ describe(
       await expect(deriveBundle(cid, tooMany, store, owner)).rejects.toThrow(
         "path limit exceeded",
       );
+    });
+
+    it("supports pure, nested, mixed, and previewPath-coordinated deriveBundle removals", async () => {
+      const utf8 = new TextEncoder();
+      const resolveCid = (cid: CID, opts?: { signal?: AbortSignal }) =>
+        store.block.get(cid.toV1().toString(), opts);
+
+      const writeBundleFiles = async (
+        files: Record<string, string | Uint8Array>,
+      ): Promise<string> => {
+        const out = new OutputSpace(store, owner, "seed-bundle");
+        for (const [path, data] of Object.entries(files)) {
+          const bytes = typeof data === "string" ? utf8.encode(data) : data;
+          await out.write(path, ReadableStream.from([bytes]));
+        }
+        return out.finalize();
+      };
+
+      const sourceCid = await writeBundleFiles({
+        ".bundle.yaml": [
+          'title: "Removals Demo"',
+          'entry: "entry.json"',
+          'type: ".bundle-type.yaml"',
+          'preview: "meta/old-preview.yaml"',
+        ].join("\n"),
+        ".bundle-type.yaml": JSON.stringify(noteType),
+        "entry.json": JSON.stringify({ v: 1 }),
+        "keep.txt": "untouched",
+        "remove-me.txt": "obsolete",
+        "nested/deep/a.txt": "a",
+        "nested/deep/b.txt": "b",
+        "meta/old-preview.yaml": 'title: "Old Preview"\n',
+      });
+
+      const untouchedCidBefore = (
+        await store.read(`${sourceCid}/keep.txt`)
+      ).cid.toString();
+
+      // 1. Pure deletion of one file + all files under nested/deep/ (no empty dir left behind).
+      const pureDeletedCid = await deriveBundle(sourceCid, {}, store, owner, {
+        removals: ["remove-me.txt", "nested/deep/a.txt", "nested/deep/b.txt"],
+      });
+      const pureDeleted = await openBundle(CID.parse(pureDeletedCid), {
+        resolveCid,
+      });
+      expect(pureDeleted.files).not.toContain("remove-me.txt");
+      expect(pureDeleted.files).not.toContain("nested/deep/a.txt");
+      expect(pureDeleted.files).not.toContain("nested/deep/b.txt");
+      expect(pureDeleted.files).toContain("keep.txt");
+      expect(
+        (await store.read(`${pureDeletedCid}/keep.txt`)).cid.toString(),
+      ).toBe(untouchedCidBefore);
+      await expect(store.read(`${pureDeletedCid}/nested`)).rejects.toThrow();
+      await expect(
+        store.read(`${pureDeletedCid}/remove-me.txt`),
+      ).rejects.toThrow();
+
+      // 2. Atomic mixed add + replace + delete + previewPath swap deleting old preview.
+      const mixedCid = await deriveBundle(
+        sourceCid,
+        {
+          "entry.json": utf8.encode(JSON.stringify({ v: 2 })),
+          "added/new.txt": utf8.encode("brand-new"),
+          ".bundle-preview.yaml": utf8.encode('title: "New Preview"\n'),
+        },
+        store,
+        owner,
+        {
+          previewPath: ".bundle-preview.yaml",
+          removals: ["remove-me.txt", "meta/old-preview.yaml"],
+        },
+      );
+      const mixed = await openBundle(CID.parse(mixedCid), { resolveCid });
+      expect(mixed.manifest.preview).toBe(".bundle-preview.yaml");
+      expect(mixed.files).toContain("added/new.txt");
+      expect(mixed.files).toContain("keep.txt");
+      expect(mixed.files).toContain(".bundle-preview.yaml");
+      expect(mixed.files).not.toContain("remove-me.txt");
+      expect(mixed.files).not.toContain("meta/old-preview.yaml");
+      expect((await store.read(`${mixedCid}/keep.txt`)).cid.toString()).toBe(
+        untouchedCidBefore,
+      );
+      expect(
+        await new Response(await mixed.readFile("entry.json")).text(),
+      ).toBe(JSON.stringify({ v: 2 }));
+      expect(
+        await new Response(await mixed.readFile("added/new.txt")).text(),
+      ).toBe("brand-new");
+
+      // 3. Removing active manifest.preview without providing a replacement previewPath fails cleanly.
+      await expect(
+        deriveBundle(sourceCid, {}, store, owner, {
+          removals: ["meta/old-preview.yaml"],
+        }),
+      ).rejects.toThrow();
+      expect(
+        state.holds().filter((hold) => hold.owner.includes(":derive:")),
+      ).toEqual([]);
+    });
+
+    it("rejects invalid deriveBundle removals atomically and preserves IPC session state", async () => {
+      const utf8 = new TextEncoder();
+      const out = new OutputSpace(store, owner, "seed-invalid-removals");
+      for (const [path, text] of Object.entries({
+        ".bundle.yaml": JSON.stringify({
+          title: "Guards",
+          entry: "entry.json",
+          type: ".bundle-type.yaml",
+        }),
+        ".bundle-type.yaml": JSON.stringify(noteType),
+        "entry.json": JSON.stringify({ ok: true }),
+        "extra.txt": "extra",
+        "dir/child.txt": "child",
+      })) {
+        await out.write(path, ReadableStream.from([utf8.encode(text)]));
+      }
+      const sourceCid = await out.finalize();
+
+      // Non-array, non-string, and sparse array removals.
+      await expect(
+        deriveBundle(sourceCid, {}, store, owner, {
+          removals: "extra.txt" as unknown as readonly string[],
+        }),
+      ).rejects.toThrow("array of strings");
+      await expect(
+        deriveBundle(sourceCid, {}, store, owner, {
+          removals: [123] as unknown as readonly string[],
+        }),
+      ).rejects.toThrow("array of strings");
+      // eslint-disable-next-line no-sparse-arrays
+      const sparse = [, "extra.txt"] as unknown as readonly string[];
+      await expect(
+        deriveBundle(sourceCid, {}, store, owner, { removals: sparse }),
+      ).rejects.toThrow("array of strings");
+
+      // Unsafe / traversal / absolute / empty paths.
+      for (const badPath of [
+        "../outside.txt",
+        "/abs.txt",
+        "",
+        "dir//child.txt",
+      ]) {
+        await expect(
+          deriveBundle(sourceCid, {}, store, owner, { removals: [badPath] }),
+        ).rejects.toThrow();
+      }
+
+      // Duplicate removal path.
+      await expect(
+        deriveBundle(sourceCid, {}, store, owner, {
+          removals: ["extra.txt", "extra.txt"],
+        }),
+      ).rejects.toThrow("Duplicate Bundle removal path");
+
+      // Missing file & directory prefix.
+      await expect(
+        deriveBundle(sourceCid, {}, store, owner, {
+          removals: ["missing.txt"],
+        }),
+      ).rejects.toThrow("does not exist as a file");
+      await expect(
+        deriveBundle(sourceCid, {}, store, owner, { removals: ["dir"] }),
+      ).rejects.toThrow("does not exist as a file");
+
+      // Protected paths (.bundle.yaml, type, entry).
+      for (const protectedPath of [
+        ".bundle.yaml",
+        ".bundle-type.yaml",
+        "entry.json",
+      ]) {
+        await expect(
+          deriveBundle(sourceCid, {}, store, owner, {
+            removals: [protectedPath],
+          }),
+        ).rejects.toThrow("protected path");
+      }
+
+      // Conflicts / overlaps with replacements (exact, case-insensitive, parent/child).
+      await expect(
+        deriveBundle(
+          sourceCid,
+          { "extra.txt": utf8.encode("x") },
+          store,
+          owner,
+          { removals: ["extra.txt"] },
+        ),
+      ).rejects.toThrow("conflicts with replacement path");
+      await expect(
+        deriveBundle(
+          sourceCid,
+          { "EXTRA.TXT": utf8.encode("x") },
+          store,
+          owner,
+          { removals: ["extra.txt"] },
+        ),
+      ).rejects.toThrow("conflicts with replacement path");
+      await expect(
+        deriveBundle(
+          sourceCid,
+          { "extra.txt/sub.txt": utf8.encode("x") },
+          store,
+          owner,
+          { removals: ["extra.txt"] },
+        ),
+      ).rejects.toThrow("conflicts with replacement path");
+      await expect(
+        deriveBundle(sourceCid, { dir: utf8.encode("x") }, store, owner, {
+          removals: ["dir/child.txt"],
+        }),
+      ).rejects.toThrow("conflicts with replacement path");
+
+      // Combined MAX_PATHS limit across replacements + removals.
+      const half = Math.floor(MAX_PATHS / 2);
+      const manyReplacements: Record<string, Uint8Array> = {};
+      for (let i = 0; i <= half; i += 1) {
+        manyReplacements[`r${i}.txt`] = new Uint8Array();
+      }
+      const manyRemovals: string[] = [];
+      for (let i = 0; i < MAX_PATHS - half; i += 1) {
+        manyRemovals.push(`d${i}.txt`);
+      }
+      await expect(
+        deriveBundle(sourceCid, manyReplacements, store, owner, {
+          removals: manyRemovals,
+        }),
+      ).rejects.toThrow("path limit exceeded");
+
+      // IPC ContextServer + createContext: invalid removals do not trigger onDerivedBundle,
+      // and subsequent valid derivation with removals succeeds.
+      const child = new EventEmitter();
+      const parent = new EventEmitter();
+      const childMock = Object.assign(child, {
+        connected: true,
+        send(message: unknown) {
+          queueMicrotask(() => parent.emit("message", message));
+          return true;
+        },
+      });
+      const port: Port = {
+        send(message: Request) {
+          queueMicrotask(() => child.emit("message", message));
+        },
+        on(event, listener) {
+          parent.on(event, listener);
+        },
+        off(event, listener) {
+          parent.off(event, listener);
+        },
+      };
+      const sendRaw = (id: number, args: unknown): Promise<Reply> =>
+        new Promise((resolveReply) => {
+          const onMessage = (message: unknown): void => {
+            if (
+              typeof message === "object" &&
+              message !== null &&
+              "kind" in message &&
+              message.kind === "rpc.reply" &&
+              "id" in message &&
+              message.id === id
+            ) {
+              parent.off("message", onMessage);
+              resolveReply(message as Reply);
+            }
+          };
+          parent.on("message", onMessage);
+          child.emit("message", {
+            version: 1,
+            kind: "rpc.request",
+            id,
+            operation: "deriveBundle",
+            args,
+          });
+        });
+
+      const derivedCids: string[] = [];
+      const ipcOutput = new OutputSpace(store, owner, "ipc-removals");
+      const server = new ContextServer({
+        child: childMock as unknown as ChildProcess,
+        store,
+        owner,
+        output: ipcOutput,
+        fatal: (err) => {
+          throw err;
+        },
+        appCid: sourceCid,
+        onDerivedBundle: (cid) => {
+          derivedCids.push(cid);
+        },
+      });
+      const client = createContext(port);
+      try {
+        const badNonArray = await sendRaw(7001, {
+          inputCid: sourceCid,
+          replacements: {},
+          removals: "extra.txt",
+        });
+        expect(badNonArray.error).toContain("array of strings");
+
+        const badElement = await sendRaw(7002, {
+          inputCid: sourceCid,
+          replacements: {},
+          removals: [42],
+        });
+        expect(badElement.error).toContain("array of strings");
+
+        await expect(
+          client.context.deriveBundle(sourceCid, {}, { removals: ["missing"] }),
+        ).rejects.toThrow("does not exist as a file");
+        expect(derivedCids).toEqual([]);
+
+        // Subsequent valid derivation with removals succeeds and records provenance.
+        const validDerived = await client.context.deriveBundle(
+          sourceCid,
+          {},
+          { removals: ["extra.txt"] },
+        );
+        expect(derivedCids).toEqual([validDerived]);
+        const derivedBundle = await openBundle(CID.parse(validDerived), {
+          resolveCid: (cid, opts) =>
+            store.block.get(cid.toV1().toString(), opts),
+        });
+        expect(derivedBundle.files).not.toContain("extra.txt");
+        expect(derivedBundle.files).toContain("dir/child.txt");
+      } finally {
+        client.close();
+        await server.close();
+      }
+      expect(
+        state.holds().filter((hold) => hold.owner.includes(":derive:")),
+      ).toEqual([]);
     });
 
     it(

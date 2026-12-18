@@ -888,6 +888,16 @@ describe(
         ).error,
       ).toBeDefined();
       expect(
+        (
+          await raw(transport, 3007, "deriveBundle", {
+            inputCid:
+              "bafybeihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku",
+            replacements: {},
+            removals: ["ok.txt", 123],
+          })
+        ).error,
+      ).toContain("array of strings");
+      expect(
         (await raw(transport, 3005, "submitBundleResult", 42)).error,
       ).toBeDefined();
       expect(

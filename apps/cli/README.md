@@ -117,15 +117,17 @@ host validates the actual input Bundle and its exact type against the App's
 `supportedSchemas`. An optional `supportedTypes` array must have no duplicates
 and match the App declaration's entire set, not just the input type.
 `deriveBundle` accepts safe relative file paths and byte-array replacements,
+plus optional `previewPath` and `removals` (explicit file paths to delete),
 keeps every untouched file's exact UnixFS CID, validates the resulting Bundle,
-and rejects type changes. Replacements can add files but do not delete files;
-they are limited to 4096 replacement paths per call, without a cumulative
-content-byte ceiling. Bundle validation retains parsing, per-block and depth
-protections but has no default total byte or file-count limit. Ordinary App
-outputs likewise have no cumulative byte or file-count ceiling. Replacement
-arrays still need to fit in the caller's memory; large generated outputs should
-use chunked output writes. Bytes travel over the existing advanced IPC
-serialization, not stdout or a JSON result directory.
+and rejects type changes. Replacements can add or overwrite files and `removals`
+can delete existing non-protected files; combined replacement and removal paths
+are limited to 4096 paths per call, without a cumulative content-byte ceiling.
+Bundle validation retains parsing, per-block and depth protections but has no
+default total byte or file-count limit. Ordinary App outputs likewise have no
+cumulative byte or file-count ceiling. Replacement arrays still need to fit in
+the caller's memory; large generated outputs should use chunked output writes.
+Bytes travel over the existing advanced IPC serialization, not stdout or a JSON
+result directory.
 
 Checkpoints are protected against GC by the execution owner until execution
 ends. Each derivation stages under its own recoverable temporary import owner,

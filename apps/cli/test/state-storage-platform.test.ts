@@ -354,8 +354,11 @@ describe("cross-platform state storage preflight", { tags: ["mock"] }, () => {
     put(path, true);
     put(join(path, "state.sqlite"), false, 0o600, page());
     expect(prepareStateStorage(path)).toBe(join(path, "state.sqlite"));
+    // 1) owners check for legacy unmarked DB, 2) prepare existing state dir,
+    // 3) normalize newly created .ipab-state-v1 marker owner on Windows.
     expect(disk.acl.mock.calls.map((call) => call[2])).toEqual([
       "owners",
+      "prepare",
       "prepare",
     ]);
     disk.entries.get(join(path, "state.sqlite"))!.nlink = 2;

@@ -86,7 +86,7 @@ export const DEFAULT_MEMORY_SNAPSHOT_CACHE_TTL_MS = 5_000;
 export const DEFAULT_MEMORY_PROBE_TIMEOUT_MS = 2_500;
 const DEFAULT_EXEC_MAX_BUFFER = 16 * 1024 * 1024;
 const WINDOWS_CIM_COMMAND =
-  "Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId,WorkingSetSize | ConvertTo-Json -Compress";
+  "CimCmdlets\\Get-CimInstance Win32_Process | Microsoft.PowerShell.Utility\\Select-Object ProcessId,ParentProcessId,WorkingSetSize | Microsoft.PowerShell.Utility\\ConvertTo-Json -Compress";
 const LINUX_PROC_BATCH_SIZE = 32;
 
 function parseSafeNonNegativeInt(raw: unknown): number | null {
@@ -116,12 +116,21 @@ function computeUsedPercent(
   return Math.round(raw * 10) / 10;
 }
 
+function windowsSystemRoot(env: NodeJS.ProcessEnv = process.env): string {
+  const candidate = (env.SystemRoot || env.WINDIR || env.windir || "").trim();
+  return /^[A-Za-z]:\\/.test(candidate) ? candidate : "C:\\Windows";
+}
+
 export function windowsPowerShellPath(
   env: NodeJS.ProcessEnv = process.env,
 ): string {
-  const candidate = (env.SystemRoot || env.WINDIR || env.windir || "").trim();
-  const root = /^[A-Za-z]:\\/.test(candidate) ? candidate : "C:\\Windows";
-  return join(root, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+  return join(
+    windowsSystemRoot(env),
+    "System32",
+    "WindowsPowerShell",
+    "v1.0",
+    "powershell.exe",
+  );
 }
 
 export function parseLinuxProcStat(
@@ -370,14 +379,25 @@ export function aggregateProcessTreeMemory(
 
 const defaultExecFile: ProcessMemoryExecFile = (file, args, options) =>
   new Promise<ProcessMemoryExecResult>((resolve, reject) => {
-    const spawnEnv =
-      process.platform === "win32" && /powershell\.exe$/i.test(file)
-        ? Object.fromEntries(
+    const isWinPs =
+      process.platform === "win32" && /powershell\.exe$/i.test(file);
+    const systemRoot = isWinPs ? windowsSystemRoot(process.env) : undefined;
+    const spawnEnv = isWinPs
+      ? {
+          ...Object.fromEntries(
             Object.entries(process.env).filter(
               ([key]) => key.toLowerCase() !== "psmodulepath",
             ),
-          )
-        : undefined;
+          ),
+          PSModulePath: join(
+            systemRoot!,
+            "System32",
+            "WindowsPowerShell",
+            "v1.0",
+            "Modules",
+          ),
+        }
+      : undefined;
     const child = nodeExecFile(
       file,
       [...args],
@@ -386,6 +406,7 @@ const defaultExecFile: ProcessMemoryExecFile = (file, args, options) =>
         timeout: options.timeoutMs,
         maxBuffer: options.maxBuffer ?? DEFAULT_EXEC_MAX_BUFFER,
         windowsHide: true,
+        ...(systemRoot ? { cwd: systemRoot } : {}),
         ...(spawnEnv ? { env: spawnEnv } : {}),
         ...(options.signal ? { signal: options.signal } : {}),
       },

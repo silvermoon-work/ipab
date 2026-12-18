@@ -402,9 +402,11 @@ function legacyDatabase(path: string, hasWal: boolean): boolean {
   }
 }
 
-function createFile(path: string): void {
+function createFile(path: string): boolean {
+  let created = false;
   try {
     const fd = openSync(path, "wx", 0o600);
+    created = true;
     try {
       if (!windows() && (fstatSync(fd).mode & 0o7777) !== 0o600) {
         fchmodSync(fd, 0o600);
@@ -417,6 +419,7 @@ function createFile(path: string): void {
     if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
   }
   inspect(lstatSync(path), false);
+  return created;
 }
 
 interface Entry {
@@ -544,13 +547,14 @@ export function prepareStateStorage(
       mode: 0o700,
     });
     access(directory, true);
-    createFile(join(directory, marker));
+    const createdEntries: string[] = [];
+    if (createFile(join(directory, marker))) createdEntries.push(marker);
     const path = join(directory, database);
-    createFile(path);
-    if (windows()) {
+    if (createFile(path)) createdEntries.push(database);
+    if (windows() && createdEntries.length > 0) {
       windowsStateAccess(
         directory,
-        [marker, database],
+        createdEntries,
         "prepare",
         true,
         undefined,

@@ -438,3 +438,100 @@ test(
     }
   },
 );
+
+test(
+  "SharedContent inventory, removeBlock, cleanupTempFiles, ensureBlocksDir and EEXIST publication handle edge cases",
+  { tags: ["mock"] },
+  async (t) => {
+    const directory = resolve(".cache", `shared-edge-${randomUUID()}`);
+    const store = new SharedContent(directory);
+    const signal = new AbortController().signal;
+    t.onTestFinished(async () => {
+      await store.close();
+      vi.mocked(filesystem.link).mockReset();
+      const original =
+        await vi.importActual<typeof filesystem>("node:fs/promises");
+      vi.mocked(filesystem.link).mockImplementation(original.link);
+      await rm(directory, { recursive: true, force: true });
+    });
+
+    // Missing blocks dir returns empty inventory and 0 cleaned temp files.
+    assert.equal((await store.inventory(signal)).size, 0);
+    assert.equal(await store.cleanupTempFiles(signal), 0);
+
+    const bytesA = Buffer.from("edge-block-a");
+    const cidA = CID.createV1(0x55, await sha256.digest(bytesA));
+    await store.put(cidA, bytesA);
+
+    const blocksDir = join(directory, "blocks");
+    // CIDv0 filename is ignored by inventory (name !== cid.toV1().toString()).
+    const cidV0 = CID.createV0(await sha256.digest(Buffer.from("v0-ignored")));
+    await writeFile(join(blocksDir, cidV0.toString()), Buffer.from("v0"));
+    const inv = await store.inventory(signal);
+    assert.equal(inv.has(cidA.toString()), true);
+    assert.equal(inv.has(cidV0.toString()), false);
+
+    // removeBlock rejects a directory at a CID path.
+    const dirCid = CID.createV1(
+      0x55,
+      await sha256.digest(Buffer.from("dir-target")),
+    );
+    const dirCidPath = join(blocksDir, dirCid.toString());
+    await mkdir(dirCidPath);
+    await assert.rejects(
+      store.removeBlock(dirCid.toString(), signal),
+      /Invalid shared content block/,
+    );
+    await rm(dirCidPath, { recursive: true, force: true });
+
+    // cleanupTempFiles skips fresh .pending-*, non-file .pending-*, removes .gc-trash-* and stale .pending-*.
+    await writeFile(join(blocksDir, ".gc-trash-old"), "trash");
+    await writeFile(join(blocksDir, ".pending-fresh"), "fresh");
+    await mkdir(join(blocksDir, ".pending-dir"));
+    assert.equal(await store.cleanupTempFiles(signal, 60_000), 1);
+    assert.equal(await store.cleanupTempFiles(signal, 0), 1);
+    await rm(join(blocksDir, ".pending-dir"), { recursive: true, force: true });
+
+    // ensureBlocksDir recovers when blocks dir is removed after being verified,
+    // and rejects when replaced by a regular file.
+    await rm(blocksDir, { recursive: true, force: true });
+    await store.put(cidA, bytesA);
+    assert.deepEqual(
+      Buffer.from(await store.readLocalBlock(cidA, signal)),
+      bytesA,
+    );
+    await rm(blocksDir, { recursive: true, force: true });
+    await writeFile(blocksDir, "not-a-directory");
+    await assert.rejects(
+      store.put(cidA, bytesA),
+      /Invalid shared content directory/,
+    );
+    await rm(blocksDir, { force: true });
+    await mkdir(blocksDir, { recursive: true });
+
+    // EEXIST during link: valid existing block succeeds; corrupt existing block is replaced.
+    const bytesB = Buffer.from("eexist-valid");
+    const cidB = CID.createV1(0x55, await sha256.digest(bytesB));
+    const destB = join(blocksDir, cidB.toString());
+    vi.mocked(filesystem.link).mockImplementationOnce(async () => {
+      await writeFile(destB, bytesB);
+      const err = new Error("EEXIST") as NodeJS.ErrnoException;
+      err.code = "EEXIST";
+      throw err;
+    });
+    await store.put(cidB, bytesB);
+    assert.deepEqual(await readFile(destB), bytesB);
+
+    const bytesC = Buffer.from("eexist-corrupt");
+    const cidC = CID.createV1(0x55, await sha256.digest(bytesC));
+    const destC = join(blocksDir, cidC.toString());
+    vi.mocked(filesystem.link).mockImplementationOnce(async () => {
+      await writeFile(destC, Buffer.from("corrupt-race-bytes"));
+      const err = new Error("EEXIST") as NodeJS.ErrnoException;
+      err.code = "EEXIST";
+      throw err;
+    });
+    await store.put(cidC, bytesC);
+    assert.deepEqual(await readFile(destC), bytesC);
+  },
+);

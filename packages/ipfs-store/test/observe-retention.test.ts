@@ -164,3 +164,43 @@ test(
     await store.discardImport("dangling-stage");
   },
 );
+
+test(
+  "observeRetention reports missing pinned blocks and truncates cleanly across direct roots and multiple owners",
+  { tags: ["mock"] },
+  async (t) => {
+    const dataDir = resolve(".cache", `observe-edge-${randomUUID()}`);
+    t.onTestFinished(() => rm(dataDir, { recursive: true, force: true }));
+
+    const blockA = await rawBlock("pinned-block-a");
+    const blockB = await rawBlock("direct-block-b");
+    const blockC = await rawBlock("owner-block-c");
+
+    const store = new IpfsStore({ dataDir });
+    t.onTestFinished(() => store.close());
+
+    await store.put(blockA.cid, blockA.bytes);
+    await store.put(blockB.cid, blockB.bytes);
+    await store.put(blockC.cid, blockC.bytes);
+
+    await store.pin(blockA.cid);
+    await store.pinDirect(blockB.cid);
+    await store.retain("owner-1", [blockC.cid.toString()]);
+    await store.confirmRetained("owner-1", [blockC.cid.toString()]);
+    await store.retainDirect("owner-2", [blockB.cid.toString()]);
+    await store.confirmDirectRetained("owner-2", [blockB.cid.toString()]);
+
+    // Truncate during directRoots loop (1 recursive pin fills maxBlocks=1 before direct pin).
+    const truncDirect = await store.observeRetention({ maxBlocks: 1 });
+    assert.equal(truncDirect.complete, false);
+    assert.equal(truncDirect.truncated, true);
+    assert.equal(truncDirect.incompleteReason, "block_limit_exceeded");
+
+    // Delete pinned blockA from disk to trigger missing_blocks on pinClosure.
+    await rm(resolve(dataDir, "blocks", blockA.cid.toString()));
+    const missingPin = await store.observeRetention();
+    assert.equal(missingPin.complete, false);
+    assert.equal(missingPin.truncated, false);
+    assert.equal(missingPin.incompleteReason, "missing_blocks");
+  },
+);

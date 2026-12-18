@@ -1420,3 +1420,242 @@ test(
     );
   },
 );
+
+test(
+  "IpfsStore validates constructor limits, content ranges, retention capacity, prepare limits, and gateway hints without default gateway",
+  { tags: ["mock"] },
+  async (t) => {
+    const directory = resolve(".cache", `store-edge-${randomUUID()}`);
+    t.onTestFinished(() => rm(directory, { recursive: true, force: true }));
+
+    for (const limits of [
+      { blockBytes: 0 },
+      { depth: 0 },
+      { unknownLimit: 1 } as unknown as Record<string, number>,
+    ]) {
+      assert.throws(
+        () => new IpfsStore({ dataDir: directory, limits }),
+        /Invalid IPFS content capacity|Invalid/,
+      );
+    }
+
+    // Retention capacity exceeded in contentStore when finite block limit is hit.
+    const smallStore = new IpfsStore({
+      dataDir: directory,
+      limits: { blocks: 1, bytes: 1024 },
+    });
+    t.onTestFinished(() => smallStore.close());
+    const b1 = Buffer.from("block-one");
+    const c1 = CID.createV1(0x55, await sha256.digest(b1));
+    const b2 = Buffer.from("block-two");
+    const c2 = CID.createV1(0x55, await sha256.digest(b2));
+    await smallStore.put(c1, b1);
+    await smallStore.put(c2, b2);
+    assert.deepEqual(
+      Buffer.from(await smallStore.block.get(c1.toString())),
+      b1,
+    );
+    await assert.rejects(smallStore.block.get(c2.toString()), {
+      code: "capacity_exceeded",
+    });
+
+    // Invalid UnixFS content ranges rejected by openContent.
+    const node = await smallStore.read(c1);
+    assert.equal(node.type, "raw");
+    for (const badRange of [
+      { offset: -1 },
+      { offset: 0, length: -1 },
+      { offset: 0, length: b1.length + 1 },
+    ]) {
+      await assert.rejects(
+        () => node.content(badRange)[Symbol.asyncIterator]().next(),
+        /Invalid UnixFS content range/,
+      );
+    }
+
+    // prepareContent DAG byte capacity exceeded via retentionPort (cacheBlocks: false).
+    const bigBytes = Buffer.alloc(60, 7);
+    const bigCid = CID.createV1(0x55, await sha256.digest(bigBytes));
+    const tinyByteStore = new IpfsStore({
+      dataDir: join(directory, "tiny-bytes"),
+      limits: { bytes: 32 },
+    });
+    t.onTestFinished(() => tinyByteStore.close());
+    await tinyByteStore.put(bigCid, bigBytes);
+    await assert.rejects(tinyByteStore.pin(bigCid), {
+      code: "retention_unfinished",
+    });
+
+    // prepareContent diamond DAG depth check (depth + known > limit) and localClosure depth check.
+    const leaf = Buffer.from("leaf");
+    const leafCid = CID.createV1(0x55, await sha256.digest(leaf));
+    const midBytes = encodeDagCbor({ leaf: leafCid });
+    const midCid = CID.createV1(0x71, await sha256.digest(midBytes));
+    const branchBytes = encodeDagCbor({ mid: midCid });
+    const branchCid = CID.createV1(0x71, await sha256.digest(branchBytes));
+    const topBytes = encodeDagCbor({ shallow: midCid, deep: branchCid });
+    const topCid = CID.createV1(0x71, await sha256.digest(topBytes));
+
+    const dagDir = join(directory, "dag-depth");
+    const fullStore = new IpfsStore({ dataDir: dagDir });
+    t.onTestFinished(() => fullStore.close());
+    for (const [cid, data] of [
+      [leafCid, leaf],
+      [midCid, midBytes],
+      [branchCid, branchBytes],
+      [topCid, topBytes],
+    ] as const) {
+      await fullStore.put(cid, data);
+    }
+    await fullStore.pin(topCid);
+    // Overlap directPin with recursive pin so gc() skips already-marked directRoots.
+    await fullStore.pinDirect(leafCid);
+    await fullStore.gc();
+
+    const shallowStore = new IpfsStore({
+      dataDir: dagDir,
+      limits: { depth: 2 },
+    });
+    t.onTestFinished(() => shallowStore.close());
+    await assert.rejects(
+      shallowStore.prepare(topCid),
+      /DAG depth capacity exceeded/,
+    );
+    await assert.rejects(shallowStore.usage(), (error: unknown) => {
+      assert.ok(error instanceof Error);
+      assert.equal((error as { code?: string }).code, "retention_unfinished");
+      assert.match(String(error.cause), /DAG depth capacity exceeded/);
+      return true;
+    });
+
+    // Gateway hints work even when IpfsStore has no default gateway configured.
+    const remoteBytes = Buffer.from("fetched-via-hint-only");
+    const remoteCid = CID.createV1(0x55, await sha256.digest(remoteBytes));
+    const server = createServer((_req, res) => {
+      res
+        .writeHead(200, { "content-type": "application/vnd.ipld.raw" })
+        .end(remoteBytes);
+    });
+    await new Promise<void>((done) => server.listen(0, "127.0.0.1", done));
+    t.onTestFinished(
+      () =>
+        new Promise<void>((done) => {
+          server.closeAllConnections();
+          server.close(() => {
+            done();
+          });
+        }),
+    );
+    const addr = server.address();
+    assert.ok(addr && typeof addr !== "string");
+    const hintUrl = `http://127.0.0.1:${addr.port}`;
+    const noGwStore = new IpfsStore({ dataDir: join(directory, "no-gw") });
+    t.onTestFinished(() => noGwStore.close());
+    const hintNode = await noGwStore.read(remoteCid, {
+      hints: [hintUrl],
+      allowGateway: (u) => u.origin === hintUrl,
+    });
+    assert.equal(hintNode.type, "raw");
+    const chunks: Uint8Array[] = [];
+    for await (const chunk of hintNode.content()) chunks.push(chunk);
+    assert.deepEqual(Buffer.concat(chunks), remoteBytes);
+  },
+);
+
+test(
+  "readContent enumerates directories and propagates stream errors; putContent validates streams, chunks and byte limits",
+  { tags: ["mock"] },
+  async (t) => {
+    const directory = resolve(".cache", `content-io-${randomUUID()}`);
+    t.onTestFinished(() => rm(directory, { recursive: true, force: true }));
+    const store = new IpfsStore({
+      dataDir: directory,
+      limits: { bytes: 64, blockBytes: 32 },
+    });
+    t.onTestFinished(() => store.close());
+
+    // Build a directory containing a file and a subdirectory.
+    const graph = new ContentBlocks();
+    t.onTestFinished(() => graph.close());
+    let dirRoot!: CID;
+    for await (const entry of importer(
+      [
+        { path: "hello.txt", content: Buffer.from("hi") },
+        { path: "sub/nested.txt", content: Buffer.from("nested") },
+      ],
+      graph,
+      { cidVersion: 1, rawLeaves: true, wrapWithDirectory: true },
+    )) {
+      dirRoot = entry.cid;
+    }
+    const dirStore = new IpfsStore({ dataDir: join(directory, "dir-store") });
+    t.onTestFinished(() => dirStore.close());
+    for (const [cid, data] of graph.blocks) {
+      await dirStore.put(CID.parse(cid), data);
+    }
+
+    const dirNode = await dirStore.readContent(dirRoot);
+    assert.equal(dirNode.kind, "directory");
+    const listed: Array<{ name: string; kind: string }> = [];
+    for await (const entry of dirNode.entries) {
+      listed.push({ name: entry.name, kind: entry.kind });
+    }
+    listed.sort((a, b) => a.name.localeCompare(b.name));
+    assert.deepEqual(listed, [
+      { name: "hello.txt", kind: "file" },
+      { name: "sub", kind: "directory" },
+    ]);
+
+    // readContent file stream propagates abort error during pull().
+    const fileData = Buffer.from("stream-error-test");
+    const fileCid = CID.createV1(0x55, await sha256.digest(fileData));
+    await dirStore.put(fileCid, fileData);
+    const controller = new AbortController();
+    const fileNode = await dirStore.readContent(fileCid, {
+      signal: controller.signal,
+    });
+    assert.equal(fileNode.kind, "file");
+    controller.abort(new Error("aborted-before-pull"));
+    const reader = fileNode.content.getReader();
+    await assert.rejects(reader.read(), /aborted-before-pull/);
+
+    // putContent rejects non-ReadableStream input.
+    await assert.rejects(
+      store.putContent("not-a-stream" as unknown as ReadableStream<Uint8Array>),
+      { code: "unsupported_content" },
+    );
+
+    // putContent rejects non-Uint8Array chunks.
+    const badChunkStream = new ReadableStream<Uint8Array>({
+      start(c) {
+        c.enqueue("string-chunk" as unknown as Uint8Array);
+        c.close();
+      },
+    });
+    await assert.rejects(store.putContent(badChunkStream), {
+      code: "unsupported_content",
+    });
+
+    // putContent rejects streams exceeding limits.bytes.
+    const tooLargeStream = new ReadableStream<Uint8Array>({
+      start(c) {
+        c.enqueue(new Uint8Array(65));
+        c.close();
+      },
+    });
+    await assert.rejects(store.putContent(tooLargeStream), {
+      code: "capacity_exceeded",
+    });
+
+    // putContent rejects blocks exceeding limits.blockBytes.
+    const tooBigBlockStream = new ReadableStream<Uint8Array>({
+      start(c) {
+        c.enqueue(new Uint8Array(40));
+        c.close();
+      },
+    });
+    await assert.rejects(store.putContent(tooBigBlockStream), {
+      code: "capacity_exceeded",
+    });
+  },
+);

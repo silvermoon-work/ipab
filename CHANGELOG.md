@@ -43,7 +43,9 @@ and this project adheres to
 - Recognize split legacy SQLite schema B-trees and WAL pages through bounded,
   read-only inspection without opening SQLite or weakening storage permissions.
 - Use verified account-only parent ACL inheritance for Windows atomic private
-  writes while retaining POSIX per-file protection and fail-closed validation.
+  writes, normalizing newly created elevated `BUILTIN\Administrators` file
+  owners to the current user SID without sealing inherited DACLs, while
+  retaining POSIX per-file protection and fail-closed validation.
 - Reject impossible Artifact calendar dates while retaining the encoded schema
   identity, supported timezone offsets and fractional-second precision.
 - Include the verified 0.1.1 CLI, template and documentation backports.

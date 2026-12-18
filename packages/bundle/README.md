@@ -1,22 +1,14 @@
 # Bundle runtime
 
-`0.1.0-rc.9` is a release candidate, not yet published. It adds shallow Bundle
-validation, State v7 contracts, delegated Scope write receipts and verified
-Windows ACL inheritance. Node >=22.20.0 is unchanged.
-
-`0.1.0-rc.8` is published on the `rc` channel. It adds the browser-safe
-`swarm-state/contract` and encoded `swarm-state` exports for State v6 and both
-existing v5 types. Runtime requirements remain Node >=22.20.0. State v6 is not
-readable by old clients; existing State roots are not implicitly upgraded.
-
-`0.1.0-rc.7` is published and requires Node >=22.20.0 and retains the separate
-instance manifests, pure type definitions and portable Scope protocol.
+The `0.2.0-rc.0` candidate uses the current Bundle and Swarm Root contracts.
+Node >=22.20.0 is unchanged. Historical Scope/Variable clients and retired
+Bundle subpaths are not part of the current public API.
 
 `@ipab/bundle` validates immutable UnixFS Content Bundles and their complete
 single-block type definitions. Callers own the block resolver/Store. There is no
 upload, pinning, network schema resolution or Schema Bundle directory.
 
-On Windows, `@ipab/bundle/pointer/protected-files` runs PowerShell ACL checks
+On Windows, `@ipab/hub-protocol/node/protected-files` runs PowerShell ACL checks
 and protection with hidden console windows, including batch checks. Account-only
 permissions and error propagation are unchanged. `requireAccountOnlyDirectory`
 checks that an existing directory belongs to the current account and grants only
@@ -24,32 +16,28 @@ that account inheritable FullControl; it does not repair permissions.
 `saveProtected` creates files exclusively under that verified directory and
 inherits its ACL instead of rewriting the new file's ACL.
 
-The current source's Scope client consumes raw Variable JSON bodies plus a
-verified content-CID ETag, keeping `{value,cid}` internally for CAS. Creation
-also validates the Location header; delete resolves without a value on HTTP 204.
-Missing/mismatched ETags fail explicitly. This wire change requires the matching
-Variables Worker; this wire contract was delivered in rc.6.
+Local and self-hosted Hub Swarms use content-addressed Artifacts and the current
+Name/publication contracts. See [Local Swarm](../../docs/local-swarm.md) and
+[self-hosted Hub](../../docs/self-hosted-hub.md).
 
-The independent `@ipab/bundle/open` subpath exports the optional Open
-consumption protocol: `OpenDescriptor` and runtime
-`parseOpenDescriptor(unknown)`. Version 1 identifies `appCid`/`bundleCid` and at
-least one Web URL or `streamable-http` MCP URL, without executing an App or
-importing the optional SDK. It rejects unknown fields, invalid CIDs and
-credential/fragment/non-HTTP URLs. This is endpoint discovery, not a new Bundle
-type or CLI JSON mode. See
-[Open SDK](https://github.com/silvermoon-work/ipab-sdk/tree/main/packages/open-sdk)
-and
-[Open Note example](https://github.com/silvermoon-work/ipab-apps/tree/main/bundles/open-note).
+Open App target and draft contracts, including `OpenTargetDescriptor` and
+`OpenPendingDraftDescriptor`, are defined by `@ipab/app-protocol`. Trusted Apps
+consume an exact content Bundle CID over the `ipab.mcp` channel and use the
+host-managed target/draft methods. The retired `@ipab/bundle/open` endpoint
+discovery API and stdout `OpenDescriptor` are not supported. See
+[Standard Open App](../../docs/open-app.md) and the recommended
+[`@ipab/open-sdk`](https://github.com/silvermoon-work/ipab-sdk/tree/main/packages/open-sdk).
 
 `@ipab/bundle/swarm-state` shares the Swarm Root Bundle type (`swarmRootType`),
-its encoded schema (`swarmRootSchema`), `parseSwarmRootState(unknown)`, and
-`resolveSwarmRootPaths` with CLI and browser consumers. Swarm Root Bundles are
-identified by `swarmRootSchema.cid` without a redundant numeric version field.
-The parser validates stable canonical Config URLs (HTTPS or HTTP loopback,
-matching the Scope service protocol) and safe Name/prefix paths. The
+its lazy encoded schema (`getSwarmRootSchema()`),
+`parseSwarmRootState(unknown)`, and `resolveSwarmRootPaths` with CLI and browser
+consumers. Swarm Root Bundles are identified by `SWARM_ROOT_SCHEMA_CID` without
+a redundant numeric version field. The root contains exactly `appPath`,
+`bindingPath`, `skillPath` and `templatePath`, each a safe current-Swarm Name
+path; Config URLs and `registryPath` are not part of the contract. The
 `@ipab/bundle/swarm-state/contract` subpath provides the same parser, interfaces
-and type descriptors without top-level await for CJS bundlers. See
-[Swarm State](../../docs/swarm-meta.md).
+and type descriptors without schema encoding; neither subpath uses top-level
+await. See [Swarm State](../../docs/swarm-meta.md).
 
 ## Instance manifest and pure type
 
@@ -62,14 +50,16 @@ entry: data.json
 type: .bundle-type.yaml
 ```
 
-Only `title` (required nonblank string), `description` (optional string,
-normalized to `""` when absent), `entry` and `type` are allowed. Both paths are
-required safe relative file paths, cannot overlap each other or control files,
-and must resolve to bundled files. Null descriptions are rejected. The
-referenced type file can use another safe path instead of `.bundle-type.yaml`.
+Only `version` (optional literal `0`), `title` (required nonblank string),
+`description` (optional string, normalized to `""` when absent), `entry`, `type`
+and `preview` (optional file path) are allowed. Required entry/type paths and
+any preview path must be safe relative paths, cannot overlap each other or
+control files, and must resolve to bundled files. Null descriptions are
+rejected. The referenced type file can use another safe path instead of
+`.bundle-type.yaml`.
 
-The type file allows only required legal MIME `contentType` and optional JSON
-Schema `schema`:
+The type file allows only optional literal `version: 0`, required legal MIME
+`contentType` and optional JSON Schema `schema`:
 
 ```yaml
 contentType: application/json
@@ -94,7 +84,7 @@ schema:
   parameterized MIME is legal and currently reports `unsupported`.
 - Entry data is supplied by the author or a general Template Bundle. Schema
   annotations such as `default` never generate or mutate it.
-  `ipab templates render TEMPLATE NAME [DIR]` renders Template Bundles;
+  `ipab template render TEMPLATE NAME [DIR]` renders Template Bundles;
   `bundle init` has been removed.
 
 The pure type object is directly encoded as canonical DAG-CBOR with a
@@ -189,9 +179,10 @@ Draft 2020-12 entry validator used by `openBundle`. Supply definitions from
 budget through `charge`, and a positive validation depth. This validates data
 only; it does not load or verify a storage DAG.
 
-`@ipab/bundle/data` provides parsing, canonical JSON, schema encoding and entry
-validation without importing the Store/DAG runtime. Use it for trusted App
-adapters that already receive file access through an IPAB context.
+The `@ipab/bundle` root exports `parseData`, `canonicalJson`, `encodeSchema` and
+`validateSchemaValue` for trusted App adapters that already receive file access
+through an IPAB context. The retired `@ipab/bundle/data` subpath is not
+exported.
 
 ```ts
 import { encodeSchema, openBundle, parseBundleType } from "@ipab/bundle";
@@ -259,14 +250,3 @@ The split changes canonical type bytes and therefore all existing type CIDs.
 Rebuild definitions and all embedded supported-schema CARs, then explicitly
 update pins/registrations. Template parameter `default` values are separate and
 remain supported.
-
-## Scope protocol
-
-Current source exports `@ipab/bundle/pointer/scope` for Scope / Variable
-onboarding: public reads, immutable Scope Owner, exact-ID nonexpiring
-certificates with subject possession, canonical DAG-CBOR JSON value CIDs,
-content CAS (including ABA), and irreversible freeze/delete. It supplies one
-canonical signing-message implementation shared by Worker and CLI. The former
-The former Pointer v2 HTTP protocol is intentionally unsupported by the service;
-there is no authentication fallback. See the archived Scope onboarding spec at
-[`docs/archive/onboarding.md`](https://github.com/silvermoon-work/ipab/blob/main/docs/archive/onboarding.md).

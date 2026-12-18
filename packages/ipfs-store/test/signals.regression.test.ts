@@ -48,12 +48,10 @@ describe("composeSignals (AbortSignal.any leak regression)", () => {
     const longLived = new AbortController();
     for (let i = 0; i < 10_000; i += 1) {
       const perOp = new AbortController();
-      await withComposedSignal(
-        [longLived.signal, perOp.signal],
-        async (sig) => {
-          sig.throwIfAborted();
-        },
-      );
+      await withComposedSignal([longLived.signal, perOp.signal], (sig) => {
+        sig.throwIfAborted();
+        return Promise.resolve();
+      });
     }
     expect(getEventListeners(longLived.signal, "abort")).toHaveLength(0);
   });
@@ -76,9 +74,11 @@ describe("composeSignals (AbortSignal.any leak regression)", () => {
         const req = new AbortController();
         const node = await store.read(cid, { signal: req.signal });
         if (node.type === "file" || node.type === "raw") {
-          for await (const _chunk of node.content({ signal: req.signal })) {
-            // drain
+          let bytesRead = 0;
+          for await (const chunk of node.content({ signal: req.signal })) {
+            bytesRead += chunk.byteLength;
           }
+          expect(bytesRead).toBe(data.byteLength);
         }
       }
 

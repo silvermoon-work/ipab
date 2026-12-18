@@ -62,7 +62,9 @@ export function composeSignals(
       }
     };
     source.addEventListener("abort", onAbort, { once: true });
-    cleanups.push(() => source.removeEventListener("abort", onAbort));
+    cleanups.push(() => {
+      source.removeEventListener("abort", onAbort);
+    });
   }
 
   return { signal: controller.signal, dispose };

@@ -48,9 +48,12 @@ describe("composeSignals (AbortSignal.any leak regression)", () => {
     const longLived = new AbortController();
     for (let i = 0; i < 10_000; i += 1) {
       const perOp = new AbortController();
-      await withComposedSignal([longLived.signal, perOp.signal], async (sig) => {
-        sig.throwIfAborted();
-      });
+      await withComposedSignal(
+        [longLived.signal, perOp.signal],
+        async (sig) => {
+          sig.throwIfAborted();
+        },
+      );
     }
     expect(getEventListeners(longLived.signal, "abort")).toHaveLength(0);
   });
@@ -79,12 +82,15 @@ describe("composeSignals (AbortSignal.any leak regression)", () => {
         }
       }
 
-      const storeLifetime = (store as unknown as { lifetime: AbortController }).lifetime;
+      const storeLifetime = (store as unknown as { lifetime: AbortController })
+        .lifetime;
       const backendLifetime = (
         store as unknown as { backend: { lifetime: AbortController } }
       ).backend.lifetime;
       expect(getEventListeners(storeLifetime.signal, "abort")).toHaveLength(0);
-      expect(getEventListeners(backendLifetime.signal, "abort")).toHaveLength(0);
+      expect(getEventListeners(backendLifetime.signal, "abort")).toHaveLength(
+        0,
+      );
     } finally {
       await store.close();
       await rm(dir, { recursive: true, force: true });

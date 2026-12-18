@@ -162,7 +162,10 @@ function readClient(plan: ReadPlan): GatewayClient {
             const timer = setTimeout(
               () => {
                 attempt.abort(
-                  new DOMException("Gateway attempt timed out.", "TimeoutError"),
+                  new DOMException(
+                    "Gateway attempt timed out.",
+                    "TimeoutError",
+                  ),
                 );
               },
               Math.max(1, Math.ceil(attemptDeadline - performance.now())),
@@ -324,10 +327,7 @@ function gatewaySource(url: string, allowPath = false): ReadSource {
             allowInsecure: endpoint.protocol === "http:",
             allowLocal: true,
             transformRequestInit: (init) => {
-              const composed = composeSignals(
-                signal,
-                init.signal ?? undefined,
-              );
+              const composed = composeSignals(signal, init.signal ?? undefined);
               requestDisposers.push(composed.dispose);
               return {
                 ...init,

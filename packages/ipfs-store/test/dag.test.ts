@@ -265,3 +265,37 @@ test(
     }
   },
 );
+
+test(
+  "ContentBlocks validates limits, prepare accepts string CIDs, and acquireBlock rejects non-byte returns",
+  { tags: ["unit"] },
+  async () => {
+    for (const badLimits of [
+      { blockBytes: 0 },
+      { depth: -1 },
+      { bytes: -1 },
+      { blocks: 1.5 },
+    ]) {
+      assert.throws(
+        () => new ContentBlocks(undefined, badLimits),
+        /Invalid content capacity/,
+      );
+    }
+
+    const data = Buffer.from("string-cid-prepare");
+    const cid = CID.createV1(0x55, await sha256.digest(data));
+    const blocks = new ContentBlocks();
+    await blocks.put(cid, data);
+    await blocks.prepare(cid.toString());
+
+    const nonByteSource = {
+      block: {
+        get: () => Promise.resolve("not-bytes" as unknown as Uint8Array),
+      },
+    };
+    await assert.rejects(
+      acquireBlock(nonByteSource, cid),
+      /Content source must return bytes/,
+    );
+  },
+);

@@ -23,6 +23,7 @@ import {
   recordVerifiedPrivateDirectorySync,
   setPrivateParent,
 } from "./private-parent-cache.js";
+import { normalizeElevatedWindowsOwner } from "./state-storage-windows.js";
 
 export { isVerifiedPrivateDirectory, recordVerifiedPrivateDirectorySync };
 
@@ -185,6 +186,7 @@ export async function secureNew(
   await regularPath(path, directory);
   if (options.inherit && process.platform === "win32") {
     await inheritingParent(dirname(resolve(path)));
+    normalizeElevatedWindowsOwner(path, directory);
     if (directory) await recordVerifiedPrivateDirectory(path);
     await recordVerifiedPathPermissions(path);
     return;

@@ -1,4 +1,4 @@
-import { join } from "node:path";
+import { win32 } from "node:path";
 import { describe, expect, it } from "vitest";
 import {
   isIgnorableLookupError,
@@ -37,8 +37,12 @@ describe("Windows PATH tool resolution (ARCH-057)", { tags: ["unit"] }, () => {
     expect(runnerNameForEntry("C:\\Volta\\PNPM.EXE")).toBe("pnpm");
     expect(runnerNameForEntry("C:\\Tools\\Pnpm.Cjs")).toBe("pnpm");
     expect(runnerNameForEntry("C:\\Tools\\PNPM.MJS")).toBe("pnpm");
+    expect(runnerNameForEntry("/usr/local/bin/pnpm")).toBe("pnpm");
     expect(runnerNameForEntry("C:\\nodejs\\NPM-CLI.JS")).toBe("npm");
     expect(runnerNameForEntry("C:\\Volta\\NPM.EXE")).toBe("npm");
+    expect(runnerNameForEntry("/usr/lib/node_modules/npm/bin/npm-cli.js")).toBe(
+      "npm",
+    );
     expect(runnerNameForEntry("C:\\Tools\\yarn.exe")).toBeUndefined();
   });
 
@@ -65,7 +69,7 @@ describe("Windows PATH tool resolution (ARCH-057)", { tags: ["unit"] }, () => {
       prefix: [],
     });
 
-    const siblingNpx = join("C:\\custom\\npm\\bin", "npx-cli.js");
+    const siblingNpx = win32.join("C:\\custom\\npm\\bin", "npx-cli.js");
     await expect(
       resolveNpxCommand({
         platform: "win32",
@@ -82,7 +86,7 @@ describe("Windows PATH tool resolution (ARCH-057)", { tags: ["unit"] }, () => {
     });
 
     const quotedDir = "C:\\Program Files\\nodejs";
-    const expectedEntry = join(
+    const expectedEntry = win32.join(
       quotedDir,
       "node_modules",
       "npm",

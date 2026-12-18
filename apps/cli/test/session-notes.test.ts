@@ -40,6 +40,7 @@ import {
   type RunsResponse,
   type SessionDetailResponse,
 } from "../src/system-console.js";
+import { secureNew } from "../src/identity.js";
 import {
   privateDirectory,
   readPrivate,
@@ -644,14 +645,17 @@ describe(
       // Corrupted JSON throws INVALID_SESSION_STATE and does not overwrite file
       const dirBad = await makeDir("auto-04-bad");
       const badDir = await privateDirectory(dirBad, "swarm-daemon");
-      await writeFile(join(badDir, "sessions.json"), "{corrupted json", "utf8");
+      const badFile = join(badDir, "sessions.json");
+      await writeFile(badFile, "{corrupted json", {
+        encoding: "utf8",
+        mode: 0o600,
+      });
+      await secureNew(badFile);
       const regBad = new SessionRegistry({ stateDir: dirBad });
       await expect(regBad.init()).rejects.toMatchObject({
         code: "INVALID_SESSION_STATE",
       });
-      expect(await readFile(join(badDir, "sessions.json"), "utf8")).toBe(
-        "{corrupted json",
-      );
+      expect(await readFile(badFile, "utf8")).toBe("{corrupted json");
 
       // Unsupported version or invalid record structure throws INVALID_SESSION_STATE
       const dirInvalid = await makeDir("auto-04-invalid");

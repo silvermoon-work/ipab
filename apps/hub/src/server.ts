@@ -412,7 +412,24 @@ async function atomicWriteProtectedJson(
   path: string,
   value: unknown,
 ): Promise<void> {
-  await atomicWriteJson(path, value);
+  const tmp = `${path}.${randomUUID()}.tmp`;
+  const handle = await open(tmp, "wx", 0o600);
+  try {
+    await handle.writeFile(`${JSON.stringify(value, null, 2)}\n`, "utf8");
+    await handle.sync();
+  } catch (cause) {
+    await handle.close().catch(() => {});
+    await unlink(tmp).catch(() => {});
+    throw cause;
+  }
+  await handle.close();
+  try {
+    await protectAccountOnly(tmp);
+    await renameReplacingWithRetry(tmp, path);
+  } catch (cause) {
+    await unlink(tmp).catch(() => {});
+    throw cause;
+  }
 }
 
 function constantTimeEqual(a: string, b: string): boolean {

@@ -539,6 +539,7 @@ const protectPrivateFilesScript = `
 $ErrorActionPreference = 'Stop'
 $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
 $sid = $identity.User
+$elevatedAdmin = [bool]($identity.Owner -and $identity.Owner.Value -eq 'S-1-5-32-544')
 $sidType = [Security.Principal.SecurityIdentifier]
 $entries = @(([string]$env:IPAB_PRIVATE_FILES).Split('|',[StringSplitOptions]::RemoveEmptyEntries))
 foreach ($b64 in $entries) {
@@ -548,7 +549,11 @@ foreach ($b64 in $entries) {
   if ($attrs -band [IO.FileAttributes]::ReparsePoint) { throw 'Invalid diagnostics path' }
   if ($attrs -band [IO.FileAttributes]::Directory) { throw 'Invalid diagnostics type' }
   $acl = [IO.File]::GetAccessControl($path)
-  $ok = $acl.GetOwner($sidType).Value -eq $sid.Value -and $acl.AreAccessRulesProtected
+  $curOwner = $acl.GetOwner($sidType).Value
+  if ($curOwner -ne $sid.Value -and !($elevatedAdmin -and $curOwner -eq 'S-1-5-32-544')) {
+    throw 'Invalid owner'
+  }
+  $ok = $curOwner -eq $sid.Value -and $acl.AreAccessRulesProtected
   if ($ok) {
     $raw = [Security.AccessControl.RawSecurityDescriptor]::new($acl.GetSecurityDescriptorBinaryForm(),0)
     $hasFull = $false
@@ -563,6 +568,9 @@ foreach ($b64 in $entries) {
     $next.SetAccessRuleProtection($true,$false)
     $rule = [Security.AccessControl.FileSystemAccessRule]::new($sid,'FullControl','Allow')
     $next.AddAccessRule($rule)
+    if ($curOwner -eq 'S-1-5-32-544') {
+      $next.SetOwner($sid)
+    }
     [IO.File]::SetAccessControl($path,$next)
   }
 }

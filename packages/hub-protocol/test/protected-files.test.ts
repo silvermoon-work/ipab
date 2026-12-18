@@ -1,4 +1,5 @@
 import { EventEmitter } from "node:events";
+import { dirname } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { lstat, mkdir, readFile, writeFile } from "node:fs/promises";
 import { spawn } from "node:child_process";
@@ -168,17 +169,29 @@ describe("account-only secret files", { tags: ["mock"] }, () => {
         isDirectory: () => true,
         isFile: () => false,
       } as Awaited<ReturnType<typeof lstat>>);
+      const keysDir = dirname(".keys\\owner.json");
       await saveProtected(".keys\\owner.json", "private");
       expect(writeFile).toHaveBeenCalledWith(".keys\\owner.json", "private", {
         mode: 0o600,
         flag: "wx",
       });
       expect(spawn).toHaveBeenCalledTimes(1);
-      expect(sentFrames).toHaveLength(2);
+      expect(sentFrames).toEqual([
+        `check\t0\t${Buffer.from("config.json", "utf8").toString("base64")}`,
+        `check\t1\t${Buffer.from(keysDir, "utf8").toString("base64")}`,
+        `protect\t${Buffer.from(".keys\\owner.json", "utf8").toString("base64")}`,
+      ]);
       vi.mocked(mkdir).mockResolvedValue(".keys");
       await saveProtected(".keys\\new.json", "private");
       expect(spawn).toHaveBeenCalledTimes(1);
-      expect(sentFrames).toHaveLength(4);
+      expect(sentFrames).toEqual([
+        `check\t0\t${Buffer.from("config.json", "utf8").toString("base64")}`,
+        `check\t1\t${Buffer.from(keysDir, "utf8").toString("base64")}`,
+        `protect\t${Buffer.from(".keys\\owner.json", "utf8").toString("base64")}`,
+        `protect\t${Buffer.from(keysDir, "utf8").toString("base64")}`,
+        `check\t1\t${Buffer.from(keysDir, "utf8").toString("base64")}`,
+        `protect\t${Buffer.from(".keys\\new.json", "utf8").toString("base64")}`,
+      ]);
     } finally {
       Object.defineProperty(runtime.process, "platform", platform);
     }
@@ -211,6 +224,22 @@ describe("account-only secret files", { tags: ["mock"] }, () => {
       expect(checkIdx).toBeGreaterThan(-1);
       expect(ownerIdx).toBeGreaterThan(checkIdx);
       expect(inheritIdx).toBeGreaterThan(ownerIdx);
+
+      // Protect normalizes elevated BUILTIN\Administrators (S-1-5-32-544) owner for
+      // both files and directories while rejecting foreign owners fail-closed.
+      const protectIdx = decoded.indexOf("if ($op -eq 'protect')");
+      const protectBlock = decoded.slice(protectIdx, checkIdx);
+      expect(decoded).toContain("$identity.Owner.Value -eq 'S-1-5-32-544'");
+      expect(protectBlock).toContain(
+        "if ($curOwner -ne $sid.Value -and !($elevatedAdmin -and $curOwner -eq 'S-1-5-32-544'))",
+      );
+      expect(protectBlock).toContain(
+        "throw 'Path must belong to the current OS account'",
+      );
+      expect(protectBlock).toContain("if ($curOwner -eq 'S-1-5-32-544')");
+      expect(protectBlock).toContain("$acl.SetOwner($sid)");
+      expect(protectBlock).toContain("[System.IO.Directory]::SetAccessControl");
+      expect(protectBlock).toContain("[System.IO.File]::SetAccessControl");
     } finally {
       Object.defineProperty(runtime.process, "platform", platform);
       if (savedSystemRoot !== undefined)

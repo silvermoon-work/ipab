@@ -110,7 +110,7 @@ export async function writePrivate(
   const temporary = join(directory, `.write-${randomUUID()}`);
   const file = await open(temporary, "wx", 0o600);
   try {
-    await secureNew(temporary, false, { inherit: true });
+    await secureNew(temporary, false);
     await file.writeFile(JSON.stringify(value));
     await file.sync();
     await file.close();
@@ -133,7 +133,7 @@ export async function withPrivateLock<T>(
   try {
     const handle = await open(path, "wx", 0o600);
     await handle.close();
-    await secureNew(path, false, { inherit: true });
+    await secureNew(path, false);
   } catch (cause) {
     if (!nodeError(cause, "EEXIST")) throw cause;
   }

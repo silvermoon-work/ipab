@@ -136,7 +136,6 @@ describe(
       expect(ports.secure).toHaveBeenLastCalledWith(
         expect.stringContaining(".write-"),
         false,
-        { inherit: true },
       );
       expect(
         JSON.parse(

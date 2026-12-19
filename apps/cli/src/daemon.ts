@@ -1354,6 +1354,16 @@ function quoteWin32Arg(arg: string): string {
   return `"${arg.replace(/(\\*)"/g, '$1$1\\"').replace(/(\\+)$/, "$1$1")}"`;
 }
 
+const WINDOWS_NULL_PROFILE = "\\\\.\\NUL";
+
+const STRIPPED_WINDOWS_PS_ENV_KEYS = new Set([
+  "psmodulepath",
+  "home",
+  "userprofile",
+  "appdata",
+  "localappdata",
+]);
+
 function tryLaunchDetachedWindowsDaemon(
   executable: string,
   args: readonly string[],
@@ -1377,14 +1387,49 @@ function tryLaunchDetachedWindowsDaemon(
   );
   if (!existsSync(powershellPath)) return undefined;
   const commandLine = [executable, ...args].map(quoteWin32Arg).join(" ");
+  const childEnvEntries = new Map<string, [string, string]>();
+  const mergedEnv: NodeJS.ProcessEnv = {
+    ...env,
+    IPAB_DAEMON_LOG_FILE: logfile,
+  };
+  for (const [key, value] of Object.entries(mergedEnv)) {
+    if (!key || key.startsWith("=") || value === undefined) continue;
+    childEnvEntries.set(key.toLowerCase(), [key, value]);
+  }
+  const encodeLine = (text: string) =>
+    Buffer.from(text, "utf8").toString("base64");
+  const stdinPayload =
+    [
+      encodeLine(commandLine),
+      encodeLine(cwd),
+      ...[...childEnvEntries.values()].map(([key, value]) =>
+        encodeLine(`${key}=${value}`),
+      ),
+    ].join("\n") + "\n";
+  const psEnv: NodeJS.ProcessEnv = {
+    ...Object.fromEntries(
+      Object.entries(env).filter(
+        ([key]) => !STRIPPED_WINDOWS_PS_ENV_KEYS.has(key.toLowerCase()),
+      ),
+    ),
+    // Redirect profile roots to the Windows null device so libuv does not
+    // re-inject USERPROFILE and PowerShell never creates AppData under HOME.
+    HOME: WINDOWS_NULL_PROFILE,
+    USERPROFILE: WINDOWS_NULL_PROFILE,
+    APPDATA: WINDOWS_NULL_PROFILE,
+    LOCALAPPDATA: WINDOWS_NULL_PROFILE,
+  };
   const launchScript = [
     "$ErrorActionPreference = 'Stop'",
+    "$dec = { param($b) [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($b.Trim())) }",
+    "$cmd = & $dec ([Console]::In.ReadLine())",
+    "$cwd = & $dec ([Console]::In.ReadLine())",
     "$envList = [Collections.Generic.List[string]]::new()",
-    "foreach ($entry in [Environment]::GetEnvironmentVariables().GetEnumerator()) { $k = [string]$entry.Key; if ($k -and !$k.StartsWith('=') -and $k -ne 'IPAB_WIN_LAUNCH_CMD' -and $k -ne 'IPAB_WIN_LAUNCH_CWD') { $envList.Add(\"$k=$($entry.Value)\") } }",
+    "while ($null -ne ($line = [Console]::In.ReadLine())) { if ($line.Trim().Length -gt 0) { $envList.Add((& $dec $line)) } }",
     "$startup = ([wmiclass]'Win32_ProcessStartup').CreateInstance()",
     "$startup.ShowWindow = [uint16]0",
     "$startup.EnvironmentVariables = $envList.ToArray()",
-    "$res = ([wmiclass]'Win32_Process').Create($env:IPAB_WIN_LAUNCH_CMD, $env:IPAB_WIN_LAUNCH_CWD, $startup)",
+    "$res = ([wmiclass]'Win32_Process').Create($cmd, $cwd, $startup)",
     "if ($res.ReturnValue -ne 0 -or -not $res.ProcessId) { exit 1 }",
     "[Console]::Out.WriteLine($res.ProcessId)",
   ].join("\n");
@@ -1394,25 +1439,16 @@ function tryLaunchDetachedWindowsDaemon(
       "-NoLogo",
       "-NoProfile",
       "-NonInteractive",
-      "-InputFormat",
-      "None",
       "-EncodedCommand",
       Buffer.from(launchScript, "utf16le").toString("base64"),
     ],
     {
-      env: {
-        ...Object.fromEntries(
-          Object.entries(env).filter(
-            ([key]) => key.toLowerCase() !== "psmodulepath",
-          ),
-        ),
-        IPAB_DAEMON_LOG_FILE: logfile,
-        IPAB_WIN_LAUNCH_CMD: commandLine,
-        IPAB_WIN_LAUNCH_CWD: cwd,
-      },
+      cwd: systemRoot,
+      env: psEnv,
       windowsHide: true,
       shell: false,
-      stdio: ["ignore", "pipe", "pipe"],
+      stdio: ["pipe", "pipe", "pipe"],
+      input: stdinPayload,
       encoding: "utf8",
       timeout: 15_000,
     },

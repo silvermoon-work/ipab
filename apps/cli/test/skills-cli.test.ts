@@ -715,7 +715,7 @@ describe(
     }
 
     it(
-      "keeps private HOME completely unchanged when first command after seed is skill sync --dry-run --json, on repeat, and with preexisting ledger/lock",
+      "keeps completely empty private HOME/USERPROFILE/APPDATA/LOCALAPPDATA untouched (zero entries including AppData) across cold seed, skill list, skill sync --dry-run, repeats, and preexisting ledger/lock",
       { timeout: 120_000 },
       async () => {
         const work = await mkdtemp(
@@ -729,6 +729,8 @@ describe(
           ...process.env,
           HOME: home,
           USERPROFILE: home,
+          APPDATA: join(home, "AppData", "Roaming"),
+          LOCALAPPDATA: join(home, "AppData", "Local"),
           IPAB_DAEMON_IDLE_TIMEOUT_MS: "60000",
         };
         delete env.VITEST;
@@ -747,18 +749,10 @@ describe(
           );
           expect(initRes.code, initRes.stderr).toBe(0);
 
-          const beforeFresh = await snapshotHome(home);
-          expect(
-            beforeFresh.some(
-              (entry) =>
-                entry.rel === ".ipab" ||
-                entry.rel.startsWith(".ipab/") ||
-                entry.rel === ".agents" ||
-                entry.rel.startsWith(".agents/"),
-            ),
-          ).toBe(false);
+          // Strict empty-HOME check: zero entries (no AppData, no .ipab, no .agents).
+          expect(await snapshotHome(home)).toEqual([]);
 
-          // First skill command is skill sync --dry-run --json.
+          // First skill command is skill sync --dry-run --json on completely empty HOME.
           const dry1 = await runBuiltCli(
             [...baseArgs, "skill", "sync", "--dry-run", "--json"],
             env,
@@ -777,17 +771,38 @@ describe(
             true,
           );
           expect(dry1.stderr).toContain("Official installer:");
-          expect(await snapshotHome(home)).toEqual(beforeFresh);
+          expect(await snapshotHome(home)).toEqual([]);
 
-          // Repeat dry-run must also leave HOME completely untouched.
+          // skill list --json on completely empty HOME must also create zero entries.
+          const list1 = await runBuiltCli(
+            [...baseArgs, "skill", "list", "--json"],
+            env,
+          );
+          expect(list1.code, list1.stderr).toBe(0);
+          const list1Json = JSON.parse(list1.stdout) as {
+            items: Array<{ identity: string }>;
+          };
+          expect(list1Json.items.some((item) => item.identity === "ipab")).toBe(
+            true,
+          );
+          expect(await snapshotHome(home)).toEqual([]);
+
+          // Repeat both dry-run and list: HOME must remain strictly empty [].
           const dry2 = await runBuiltCli(
             [...baseArgs, "skill", "sync", "--dry-run", "--json"],
             env,
           );
           expect(dry2.code, dry2.stderr).toBe(0);
-          expect(await snapshotHome(home)).toEqual(beforeFresh);
+          expect(await snapshotHome(home)).toEqual([]);
 
-          // With preexisting protected ledger & lock file bytes, dry-run must leave bytes identical.
+          const list2 = await runBuiltCli(
+            [...baseArgs, "skill", "list", "--json"],
+            env,
+          );
+          expect(list2.code, list2.stderr).toBe(0);
+          expect(await snapshotHome(home)).toEqual([]);
+
+          // With preexisting protected ledger & lock file bytes, dry-run and list must leave bytes identical.
           const dotIpab = await privateDirectory(home, ".ipab");
           const skillsDir = await privateDirectory(dotIpab, "skills");
           await writePrivate(skillsDir, "installations.json", {
@@ -802,6 +817,13 @@ describe(
             env,
           );
           expect(dry3.code, dry3.stderr).toBe(0);
+          expect(await snapshotHome(home)).toEqual(beforeExisting);
+
+          const list3 = await runBuiltCli(
+            [...baseArgs, "skill", "list", "--json"],
+            env,
+          );
+          expect(list3.code, list3.stderr).toBe(0);
           expect(await snapshotHome(home)).toEqual(beforeExisting);
 
           const stopRes = await runBuiltCli(

@@ -436,6 +436,34 @@ export function closeWindowsStateWorker(): void {
   void handle.worker.terminate();
 }
 
+const WINDOWS_NULL_PROFILE = "\\\\.\\NUL";
+
+const STRIPPED_POWERSHELL_ENV_KEYS = new Set([
+  "psmodulepath",
+  "home",
+  "userprofile",
+  "appdata",
+  "localappdata",
+]);
+
+function sanitizeWindowsPowerShellEnv(
+  env: NodeJS.ProcessEnv,
+): NodeJS.ProcessEnv {
+  return {
+    ...Object.fromEntries(
+      Object.entries(env).filter(
+        ([key]) => !STRIPPED_POWERSHELL_ENV_KEYS.has(key.toLowerCase()),
+      ),
+    ),
+    // Redirect profile roots to the Windows null device so libuv does not
+    // re-inject USERPROFILE and PowerShell never creates AppData under HOME.
+    HOME: WINDOWS_NULL_PROFILE,
+    USERPROFILE: WINDOWS_NULL_PROFILE,
+    APPDATA: WINDOWS_NULL_PROFILE,
+    LOCALAPPDATA: WINDOWS_NULL_PROFILE,
+  };
+}
+
 function getWindowsStateWorker(systemRoot: string): ActiveWorker {
   if (
     activeWorker &&
@@ -465,11 +493,7 @@ function getWindowsStateWorker(systemRoot: string): ActiveWorker {
         ENCODED_SCRIPT,
       ],
       cwd: systemRoot,
-      env: Object.fromEntries(
-        Object.entries(process.env).filter(
-          ([key]) => key.toLowerCase() !== "psmodulepath",
-        ),
-      ),
+      env: sanitizeWindowsPowerShellEnv(process.env),
       aliveSab,
       idleTimeoutMs: WORKER_IDLE_TTL_MS,
     },
@@ -669,11 +693,7 @@ export function protectWindowsPrivateFiles(paths: readonly string[]): void {
       cwd: systemRoot || tmpdir(),
       encoding: "utf8",
       env: {
-        ...Object.fromEntries(
-          Object.entries(process.env).filter(
-            ([key]) => key.toLowerCase() !== "psmodulepath",
-          ),
-        ),
+        ...sanitizeWindowsPowerShellEnv(process.env),
         IPAB_PRIVATE_FILES: encodedPaths,
       },
       stdio: ["ignore", "pipe", "pipe"],

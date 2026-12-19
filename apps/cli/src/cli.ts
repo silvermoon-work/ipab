@@ -3,6 +3,8 @@ import type { KernelClient } from "@ipab/kernel-client";
 import { stateLocation } from "./config.js";
 import { HostError, object } from "./host-error.js";
 import { withKernelClient } from "./kernel-content.js";
+import { withL1HostClient } from "./l1-host.js";
+import type { L1IpcClient } from "./l1-ipc.js";
 import { runCatalogCommand } from "./cli/catalog-commands.js";
 import type { CliCommandContext } from "./cli/context.js";
 import { runDirectCommand } from "./cli/direct-commands.js";
@@ -15,6 +17,7 @@ export { help, parse, processIO, type IO, type Parsed };
 
 export interface RunCliOptions {
   readonly kernelClient?: KernelClient;
+  readonly l1Client?: L1IpcClient;
 }
 
 async function performCli(
@@ -61,6 +64,12 @@ async function performCli(
       }
       return withKernelClient({ stateDir, env }, (client) => fn(client));
     };
+    const withL1 = <T>(fn: (client: L1IpcClient) => Promise<T>): Promise<T> => {
+      if (options.l1Client) {
+        return fn(options.l1Client);
+      }
+      return withL1HostClient({ stateDir, env }, (client) => fn(client));
+    };
 
     const ctx: CliCommandContext = {
       parsed,
@@ -69,6 +78,7 @@ async function performCli(
       stateDir,
       emit,
       withKernel,
+      withL1,
       first: parsed.positional[0],
       second: parsed.positional[1],
     };

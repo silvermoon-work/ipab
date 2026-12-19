@@ -53,6 +53,7 @@ export interface ReconcileSnapshotSummary {
   readonly matchedRunIds: readonly string[];
   readonly recoveredStartUnknownIds: readonly string[];
   readonly deduplicatedSessionIds: readonly string[];
+  readonly exitedRunIds: readonly string[];
   readonly lostRunIds: readonly string[];
   readonly unmanagedProcesses: readonly Process[];
 }
@@ -64,6 +65,7 @@ export interface L1ReconcilerOptions {
   readonly reconnectDelayMs?: number;
   readonly maxSnapshotRetries?: number;
   readonly onReconciled?: (summary: ReconcileSnapshotSummary) => void;
+  readonly onRunExited?: (run: RunRecord) => void;
   readonly sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
 }
 
@@ -319,6 +321,7 @@ export async function reconcileSnapshot(
 
   const matchedRunIds: string[] = [];
   const recoveredStartUnknownIds: string[] = [];
+  const exitedRunIds: string[] = [];
   const lostRunIds: string[] = [];
   const unmanagedProcesses: Process[] = [];
   const sessionsToKill: string[] = [];
@@ -380,9 +383,13 @@ export async function reconcileSnapshot(
 
       const wasStartUnknown =
         candidate.status === "start_unknown" || candidate.status === "intent";
+      const wasExited = candidate.status === "exited";
       const updated = applyProcessStateToRun(store, candidate, boot, proc);
       matchedRunIds.push(updated.runId);
       matchedRunIdSet.add(updated.runId);
+      if (!wasExited && updated.status === "exited") {
+        exitedRunIds.push(updated.runId);
+      }
       if (wasStartUnknown && proc.state.kind !== "exited") {
         recoveredStartUnknownIds.push(updated.runId);
       }
@@ -464,6 +471,7 @@ export async function reconcileSnapshot(
     matchedRunIds,
     recoveredStartUnknownIds,
     deduplicatedSessionIds,
+    exitedRunIds,
     lostRunIds,
     unmanagedProcesses,
   };
@@ -484,6 +492,7 @@ export class L1Reconciler {
   private readonly maxSnapshotRetries: number;
   private readonly onReconciled:
     ((summary: ReconcileSnapshotSummary) => void) | undefined;
+  private readonly onRunExited: ((run: RunRecord) => void) | undefined;
   private readonly sleep: (ms: number, signal?: AbortSignal) => Promise<void>;
 
   private abortController: AbortController | null = null;
@@ -499,6 +508,7 @@ export class L1Reconciler {
     this.maxSnapshotRetries =
       options.maxSnapshotRetries ?? DEFAULT_MAX_SNAPSHOT_RETRIES;
     this.onReconciled = options.onReconciled;
+    this.onRunExited = options.onRunExited;
     this.sleep = options.sleep ?? defaultSleep;
   }
 
@@ -507,6 +517,14 @@ export class L1Reconciler {
       maxSnapshotRetries: this.maxSnapshotRetries,
       ...(signal ? { signal } : {}),
     });
+    if (this.onRunExited) {
+      for (const runId of [...summary.exitedRunIds, ...summary.lostRunIds]) {
+        const run = this.store.getRun(runId);
+        if (run) {
+          this.onRunExited(run);
+        }
+      }
+    }
     this.onReconciled?.(summary);
     return summary;
   }
@@ -536,7 +554,8 @@ export class L1Reconciler {
 
   applyEvent(ev: KernelSseEvent): void {
     const cursor = parseCursor(ev.id);
-    this.store.transaction(() => {
+    const exitedRun = this.store.transaction<RunRecord | null>(() => {
+      let newlyExited: RunRecord | null = null;
       if (ev.event === "session.stateChanged") {
         const proc = ev.data;
         const markers = parseLaunchMarkers(proc.argv);
@@ -550,7 +569,16 @@ export class L1Reconciler {
           argvEquals(run.argv, proc.argv) &&
           (run.sessionId === null || run.sessionId === proc.sessionId)
         ) {
-          applyProcessStateToRun(this.store, run, cursor.boot, proc);
+          const wasExited = run.status === "exited";
+          const updated = applyProcessStateToRun(
+            this.store,
+            run,
+            cursor.boot,
+            proc,
+          );
+          if (!wasExited && updated.status === "exited") {
+            newlyExited = updated;
+          }
         }
       }
       if (this.store.getWorkspace()) {
@@ -559,7 +587,11 @@ export class L1Reconciler {
           lastCursor: ev.id,
         });
       }
+      return newlyExited;
     });
+    if (exitedRun) {
+      this.onRunExited?.(exitedRun);
+    }
   }
 
   private isAborted(signal: AbortSignal): boolean {

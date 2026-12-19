@@ -25,7 +25,13 @@ export type OwnerKind = "service" | "activity";
 export type RestartPolicy = "always" | "on-failure" | "never";
 export type ServiceDesired = "running" | "stopped";
 export type ServiceRuntimeStatus =
-  "stopped" | "starting" | "running" | "retrying" | "failed" | "blocked_trust";
+  | "stopped"
+  | "starting"
+  | "running"
+  | "retrying"
+  | "reconciling"
+  | "failed"
+  | "blocked_trust";
 
 export type ActivityLifecycle =
   "active" | "idle" | "stopping" | "stopped" | "blocked_trust";
@@ -184,7 +190,7 @@ export interface OperationRecord {
 export interface NoteRecord {
   readonly activityId: string;
   readonly version: number;
-  readonly content: string;
+  readonly content: string | null;
   readonly author: string;
   readonly operationId: string;
   readonly timestamp: string;
@@ -244,7 +250,7 @@ CREATE TABLE IF NOT EXISTS service_runtime (
   service_id TEXT PRIMARY KEY REFERENCES service(service_id) ON DELETE CASCADE,
   run_generation INTEGER NOT NULL DEFAULT 0 CHECK (run_generation >= 0),
   status TEXT NOT NULL DEFAULT 'stopped'
-    CHECK (status IN ('stopped', 'starting', 'running', 'retrying', 'failed', 'blocked_trust')),
+    CHECK (status IN ('stopped', 'starting', 'running', 'retrying', 'reconciling', 'failed', 'blocked_trust')),
   failure_window_started_at TEXT,
   consecutive_failures INTEGER NOT NULL DEFAULT 0 CHECK (consecutive_failures >= 0),
   total_restarts INTEGER NOT NULL DEFAULT 0 CHECK (total_restarts >= 0),
@@ -336,7 +342,7 @@ CREATE TABLE IF NOT EXISTS operation (
 CREATE TABLE IF NOT EXISTS note_current (
   activity_id TEXT PRIMARY KEY REFERENCES activity(activity_id) ON DELETE CASCADE,
   version INTEGER NOT NULL CHECK (version >= 1),
-  content TEXT NOT NULL,
+  content TEXT,
   author TEXT NOT NULL,
   operation_id TEXT NOT NULL UNIQUE,
   updated_at TEXT NOT NULL
@@ -345,7 +351,7 @@ CREATE TABLE IF NOT EXISTS note_current (
 CREATE TABLE IF NOT EXISTS note_history (
   activity_id TEXT NOT NULL REFERENCES activity(activity_id) ON DELETE CASCADE,
   version INTEGER NOT NULL CHECK (version >= 1),
-  content TEXT NOT NULL,
+  content TEXT,
   author TEXT NOT NULL,
   operation_id TEXT NOT NULL UNIQUE,
   created_at TEXT NOT NULL,
@@ -819,6 +825,13 @@ export class L1Store {
     return rows.map(mapService);
   }
 
+  deleteService(serviceId: string): boolean {
+    const res = this.db
+      .prepare("DELETE FROM service WHERE service_id = ?")
+      .run(serviceId);
+    return Number(res.changes) > 0;
+  }
+
   createLaunchGrant(input: {
     grantId?: string;
     ownerKind: OwnerKind;
@@ -1014,6 +1027,15 @@ export class L1Store {
     return row ? mapActivity(row) : null;
   }
 
+  listActivities(): ActivityRecord[] {
+    const rows = this.db
+      .prepare(
+        "SELECT * FROM activity ORDER BY created_at ASC, activity_id ASC",
+      )
+      .all() as SqlRow[];
+    return rows.map(mapActivity);
+  }
+
   updateActivity(
     activityId: string,
     patch: {
@@ -1102,6 +1124,20 @@ export class L1Store {
     return rows.map(mapAttachment);
   }
 
+  getAttachment(attachmentId: string): AttachmentRecord | null {
+    const row = this.db
+      .prepare("SELECT * FROM attachment WHERE attachment_id = ?")
+      .get(attachmentId) as SqlRow | undefined;
+    return row ? mapAttachment(row) : null;
+  }
+
+  deleteAttachment(attachmentId: string): boolean {
+    const res = this.db
+      .prepare("DELETE FROM attachment WHERE attachment_id = ?")
+      .run(attachmentId);
+    return Number(res.changes) > 0;
+  }
+
   pruneExpiredAttachments(nowIso: string = this.now()): number {
     const res = this.db
       .prepare("DELETE FROM attachment WHERE expires_at <= ?")
@@ -1149,6 +1185,13 @@ export class L1Store {
       .prepare("SELECT * FROM instance_claim WHERE instance_key = ?")
       .get(instanceKey) as SqlRow | undefined;
     return row ? mapInstanceClaim(row) : null;
+  }
+
+  listInstanceClaims(): InstanceClaimRecord[] {
+    const rows = this.db
+      .prepare("SELECT * FROM instance_claim ORDER BY instance_key ASC")
+      .all() as SqlRow[];
+    return rows.map(mapInstanceClaim);
   }
 
   updateInstanceClaimPhase(
@@ -1228,6 +1271,15 @@ export class L1Store {
       .prepare(`SELECT * FROM run WHERE kernel_boot = ? AND session_id = ?`)
       .get(kernelBoot, sessionId) as SqlRow | undefined;
     return row ? mapRun(row) : null;
+  }
+
+  listRunsByOwner(ownerKind: OwnerKind, ownerId: string): RunRecord[] {
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM run WHERE owner_kind = ? AND owner_id = ? ORDER BY run_generation DESC, created_at DESC`,
+      )
+      .all(ownerKind, ownerId) as SqlRow[];
+    return rows.map(mapRun);
   }
 
   listRuns(filter?: {
@@ -1411,7 +1463,7 @@ export class L1Store {
     return {
       activityId: str(row.activity_id),
       version: num(row.version),
-      content: str(row.content),
+      content: optStr(row.content),
       author: str(row.author),
       operationId: str(row.operation_id),
       timestamp: str(row.updated_at),
@@ -1427,7 +1479,7 @@ export class L1Store {
     return rows.map((row) => ({
       activityId: str(row.activity_id),
       version: num(row.version),
-      content: str(row.content),
+      content: optStr(row.content),
       author: str(row.author),
       operationId: str(row.operation_id),
       timestamp: str(row.created_at),
@@ -1437,7 +1489,7 @@ export class L1Store {
   appendNote(input: {
     activityId: string;
     expectedVersion: number;
-    content: string;
+    content: string | null;
     author: string;
     operationId: string;
   }): AppendNoteResult {
@@ -1449,14 +1501,14 @@ export class L1Store {
       if (existingOp) {
         if (
           str(existingOp.activity_id) === input.activityId &&
-          str(existingOp.content) === input.content &&
+          optStr(existingOp.content) === input.content &&
           str(existingOp.author) === input.author
         ) {
           return {
             note: {
               activityId: str(existingOp.activity_id),
               version: num(existingOp.version),
-              content: str(existingOp.content),
+              content: optStr(existingOp.content),
               author: str(existingOp.author),
               operationId: str(existingOp.operation_id),
               timestamp: str(existingOp.created_at),

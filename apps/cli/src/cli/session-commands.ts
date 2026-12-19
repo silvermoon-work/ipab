@@ -1,21 +1,504 @@
-import { HostError } from "../host-error.js";
+import { randomUUID } from "node:crypto";
+import { HostError, syntax } from "../host-error.js";
+import { appInspect, bindingResolve } from "../kernel-content.js";
+import { L1Host } from "../l1-host.js";
+import { L1IpcClient } from "../l1-ipc.js";
+import { runL1McpStdio } from "../l1-mcp.js";
+import type { RestartPolicy } from "../l1-store.js";
 import type { CliCommandContext } from "./context.js";
+import { printable, shortCid, table } from "./format.js";
 
-export function runSessionCommand(
+function parseRestartPolicy(raw: unknown): RestartPolicy | undefined {
+  if (raw === undefined) return undefined;
+  if (raw === "always" || raw === "on-failure" || raw === "never") {
+    return raw;
+  }
+  const label = typeof raw === "string" ? raw : JSON.stringify(raw);
+  syntax(
+    `Invalid --restart-policy "${label}"; expected always, on-failure, or never.`,
+  );
+}
+
+function parseNonNegInt(raw: unknown, flag: string): number {
+  if (typeof raw !== "string" || !/^\d+$/.test(raw)) {
+    syntax(`Invalid ${flag}; expected a non-negative integer.`);
+  }
+  return Number(raw);
+}
+
+export async function runSessionCommand(
   ctx: CliCommandContext,
 ): Promise<number | undefined> {
-  if (
-    ctx.parsed.path.startsWith("session ") ||
-    ctx.parsed.path === "open" ||
-    ctx.parsed.path === "exec"
-  ) {
-    return Promise.reject(
-      new HostError(
-        `Command "${ctx.parsed.path}" is being migrated to the 0.3.0 L1 host shell (Steps 4-5).`,
-        1,
-        "MIGRATION_IN_PROGRESS",
+  const { parsed, env, stateDir, emit, withKernel, withL1, first, second } =
+    ctx;
+  const cmd = parsed.path;
+
+  // ── host ──
+  if (cmd === "host run") {
+    const host = new L1Host({
+      stateDir,
+      env,
+      initTrust: Boolean(parsed.options["init-trust"]),
+    });
+    const status = await host.start();
+    emit(status, `L1 host listening on ${status.endpoint}`);
+    await new Promise<void>((resolve) => {
+      const shutdown = () => {
+        process.off("SIGINT", shutdown);
+        process.off("SIGTERM", shutdown);
+        void host.stop().finally(resolve);
+      };
+      process.on("SIGINT", shutdown);
+      process.on("SIGTERM", shutdown);
+    });
+    return 0;
+  }
+
+  if (cmd === "host status") {
+    const status = await withL1((client) => client.hostStatus());
+    emit(
+      status,
+      [
+        `Endpoint: ${status.endpoint}`,
+        `State Dir: ${status.stateDir}`,
+        `Device ID: ${status.deviceId}`,
+        `Watchdog: ${status.watchdog.state}`,
+        `Trust Unavailable: ${String(status.trustUnavailable)}`,
+      ].join("\n"),
+    );
+    return 0;
+  }
+
+  if (cmd === "host stop") {
+    const client = new L1IpcClient({ stateDir });
+    const res = await client.hostShutdown();
+    emit(res, "L1 host shutdown requested.");
+    return 0;
+  }
+
+  // ── service ──
+  if (cmd === "service register") {
+    const restartPolicy = parseRestartPolicy(parsed.options["restart-policy"]);
+    const contractVersion =
+      typeof parsed.options["contract-version"] === "string"
+        ? parsed.options["contract-version"]
+        : undefined;
+    const argvTemplate = parsed.positional.slice(2);
+    const view = await withL1((client) =>
+      client.serviceRegister({
+        serviceId: first!,
+        appCid: second!,
+        argvTemplate,
+        ...(restartPolicy !== undefined ? { restartPolicy } : {}),
+        ...(contractVersion !== undefined ? { contractVersion } : {}),
+      }),
+    );
+    emit(
+      view,
+      `Registered service ${view.service.serviceId} (enabled=${String(view.service.enabled)}, desired=${view.service.desired}, status=${view.runtime.status})`,
+    );
+    return 0;
+  }
+
+  if (cmd === "service list") {
+    const res = await withL1((client) => client.serviceList());
+    emit(
+      res,
+      table(
+        ["SERVICE", "ENABLED", "DESIRED", "STATUS", "APP CID"],
+        res.services.map((v) => [
+          printable(v.service.serviceId),
+          String(v.service.enabled),
+          v.service.desired,
+          v.runtime.status,
+          shortCid(v.service.appCid),
+        ]),
+        "No resident services registered.",
       ),
     );
+    return 0;
   }
-  return Promise.resolve(undefined);
+
+  if (cmd === "service inspect") {
+    const view = await withL1((client) => client.serviceInspect(first!));
+    emit(
+      view,
+      [
+        `Service: ${view.service.serviceId}`,
+        `App CID: ${view.service.appCid}`,
+        `Enabled: ${String(view.service.enabled)}`,
+        `Desired: ${view.service.desired}`,
+        `Observed: ${view.runtime.status}`,
+        `Restart Policy: ${view.service.restartPolicy}`,
+        `Generation: ${String(view.runtime.runGeneration)}`,
+      ].join("\n"),
+    );
+    return 0;
+  }
+
+  if (cmd === "service enable") {
+    const view = await withL1((client) => client.serviceEnable(first!));
+    emit(view, `Enabled service ${view.service.serviceId}`);
+    return 0;
+  }
+
+  if (cmd === "service disable") {
+    const view = await withL1((client) => client.serviceDisable(first!));
+    emit(view, `Disabled service ${view.service.serviceId}`);
+    return 0;
+  }
+
+  if (cmd === "service start") {
+    const view = await withL1((client) => client.serviceStart(first!));
+    emit(
+      view,
+      `Started service ${view.service.serviceId} (status=${view.runtime.status})`,
+    );
+    return 0;
+  }
+
+  if (cmd === "service stop") {
+    const view = await withL1((client) => client.serviceStop(first!));
+    emit(
+      view,
+      `Stopped service ${view.service.serviceId} (status=${view.runtime.status})`,
+    );
+    return 0;
+  }
+
+  if (cmd === "service restart") {
+    const view = await withL1((client) => client.serviceRestart(first!));
+    emit(
+      view,
+      `Restarted service ${view.service.serviceId} (status=${view.runtime.status})`,
+    );
+    return 0;
+  }
+
+  if (cmd === "service update") {
+    const restartPolicy = parseRestartPolicy(parsed.options["restart-policy"]);
+    const appCid =
+      typeof parsed.options["app-cid"] === "string"
+        ? parsed.options["app-cid"]
+        : undefined;
+    const contractVersion =
+      typeof parsed.options["contract-version"] === "string"
+        ? parsed.options["contract-version"]
+        : undefined;
+    const extraArgs = parsed.positional.slice(1);
+    const view = await withL1((client) =>
+      client.serviceUpdate(first!, {
+        ...(appCid !== undefined ? { appCid } : {}),
+        ...(restartPolicy !== undefined ? { restartPolicy } : {}),
+        ...(contractVersion !== undefined ? { contractVersion } : {}),
+        ...(extraArgs.length > 0 ? { argvTemplate: extraArgs } : {}),
+      }),
+    );
+    emit(
+      view,
+      `Updated service ${view.service.serviceId} (rev=${String(view.service.configRevision)})`,
+    );
+    return 0;
+  }
+
+  if (cmd === "service remove") {
+    const res = await withL1((client) => client.serviceRemove(first!));
+    emit(res, `Removed service ${res.serviceId}`);
+    return 0;
+  }
+
+  if (cmd === "service reset-failed") {
+    const view = await withL1((client) => client.serviceResetFailed(first!));
+    emit(
+      view,
+      `Reset failed state for service ${view.service.serviceId} (status=${view.runtime.status})`,
+    );
+    return 0;
+  }
+
+  // ── session & session note ──
+  if (cmd === "session list") {
+    const res = await withL1((client) => client.activityList());
+    emit(
+      res,
+      table(
+        ["ACTIVITY", "LIFECYCLE", "PROCESS", "LINK", "ATTACHMENTS", "APP CID"],
+        res.activities.map((v) => [
+          v.activity.activityId,
+          v.activity.lifecycle,
+          v.activity.processState,
+          v.activity.linkState,
+          String(v.attachments.length),
+          shortCid(v.activity.appCid),
+        ]),
+        "No interactive activities.",
+      ),
+    );
+    return 0;
+  }
+
+  if (cmd === "session inspect") {
+    const view = await withL1((client) => client.activityInspect(first!));
+    emit(
+      view,
+      [
+        `Activity: ${view.activity.activityId}`,
+        `App CID: ${view.activity.appCid}`,
+        `Lifecycle: ${view.activity.lifecycle}`,
+        `Process: ${view.activity.processState}`,
+        `Link: ${view.activity.linkState}`,
+        `Operation: ${view.activity.operationState}`,
+        `Attachments: ${String(view.attachments.length)}`,
+      ].join("\n"),
+    );
+    return 0;
+  }
+
+  if (cmd === "session attach") {
+    const participantId =
+      typeof parsed.options.participant === "string"
+        ? parsed.options.participant
+        : `cli-${process.pid}`;
+    const att = await withL1((client) =>
+      client.activityAttach({ activityId: first!, participantId }),
+    );
+    emit(
+      att,
+      `Attached ${att.attachmentId} to ${att.activityId} (expires ${att.expiresAt})`,
+    );
+    return 0;
+  }
+
+  if (cmd === "session detach") {
+    const res = await withL1((client) => client.activityDetach(first!));
+    emit(
+      res,
+      `Detached ${res.attachmentId} from ${res.activityId} (remaining=${String(res.remainingAttachments)})`,
+    );
+    return 0;
+  }
+
+  if (cmd === "session suspend") {
+    const view = await withL1((client) => client.activitySuspend(first!));
+    emit(
+      view,
+      `Suspended activity ${view.activity.activityId} (lifecycle=${view.activity.lifecycle})`,
+    );
+    return 0;
+  }
+
+  if (cmd === "session kill") {
+    const view = await withL1((client) => client.activityKill(first!));
+    emit(
+      view,
+      `Killed activity ${view.activity.activityId} (lifecycle=${view.activity.lifecycle})`,
+    );
+    return 0;
+  }
+
+  if (cmd === "session logs") {
+    const offset =
+      typeof parsed.options.offset === "string" ? parsed.options.offset : null;
+    const limit =
+      typeof parsed.options.limit === "string"
+        ? parseNonNegInt(parsed.options.limit, "--limit")
+        : undefined;
+    const logs = await withL1((client) =>
+      client.activityLogs({
+        activityId: first!,
+        offset,
+        ...(limit !== undefined ? { limit } : {}),
+      }),
+    );
+    const decoded = Buffer.from(logs.data, "base64url").toString("utf8");
+    emit(logs, decoded);
+    return 0;
+  }
+
+  if (cmd === "session note get") {
+    const note = await withL1((client) => client.noteGet(first!));
+    emit(
+      note,
+      note.text === null
+        ? `(empty, version ${String(note.version)})`
+        : `[v${String(note.version)}] ${note.text}`,
+    );
+    return 0;
+  }
+
+  if (cmd === "session note set") {
+    const expectedVersion = parseNonNegInt(
+      parsed.options["expected-version"],
+      "--expected-version",
+    );
+    const clear = Boolean(parsed.options.clear);
+    if (clear && second !== undefined) {
+      syntax("Options --clear and TEXT argument are mutually exclusive.");
+    }
+    if (!clear && second === undefined) {
+      syntax("Provide note TEXT or pass --clear.");
+    }
+    const operationId =
+      typeof parsed.options["operation-id"] === "string"
+        ? parsed.options["operation-id"]
+        : randomUUID();
+    const author =
+      typeof parsed.options.author === "string"
+        ? parsed.options.author
+        : undefined;
+    const res = await withL1((client) =>
+      client.noteSet({
+        activityId: first!,
+        expectedVersion,
+        text: clear ? null : second!,
+        operationId,
+        ...(author !== undefined ? { author } : {}),
+      }),
+    );
+    emit(
+      res,
+      `Note v${String(res.note.version)} saved for ${res.note.activityId}${res.idempotentReplay ? " (idempotent replay)" : ""}`,
+    );
+    return 0;
+  }
+
+  if (cmd === "session note history") {
+    const res = await withL1((client) => client.noteHistory(first!));
+    emit(
+      res,
+      table(
+        ["VERSION", "AUTHOR", "TEXT", "TIMESTAMP"],
+        res.entries.map((e) => [
+          String(e.version),
+          printable(e.author),
+          e.text === null ? "(cleared)" : printable(e.text),
+          e.createdAt,
+        ]),
+        "No handoff note history.",
+      ),
+    );
+    return 0;
+  }
+
+  // ── open / exec ──
+  if (cmd === "open") {
+    const target = first!;
+    const explicitApp =
+      typeof parsed.options.app === "string" ? parsed.options.app : undefined;
+    const appCid = explicitApp
+      ? (await withKernel((client) => appInspect(client, explicitApp))).cid
+      : await withKernel(async (client) => {
+          const resolved = await bindingResolve(client, target);
+          if (!resolved.appCid) {
+            throw new HostError(
+              `No App binding found for "${target}". Pass --app to specify an App.`,
+            );
+          }
+          return resolved.appCid;
+        });
+    const participantId =
+      typeof parsed.options.participant === "string"
+        ? parsed.options.participant
+        : `cli-${process.pid}`;
+    const res = await withL1((client) =>
+      client.activityOpen({
+        appCid,
+        targetId: target,
+        canonicalTargetIdentity: target,
+        singleton: Boolean(parsed.options.singleton),
+        forceNew: Boolean(parsed.options["force-new"]),
+        participantId,
+      }),
+    );
+    emit(
+      res,
+      `${res.disposition} activity ${res.activityId} (session=${res.sessionId ?? "pending"}, attachment=${res.attachmentId})`,
+    );
+    return 0;
+  }
+
+  if (cmd === "exec") {
+    const appRef = first!;
+    const app = await withKernel((client) => appInspect(client, appRef));
+    const argv = parsed.positional.slice(1);
+    const participantId =
+      typeof parsed.options.participant === "string"
+        ? parsed.options.participant
+        : `cli-${process.pid}`;
+    const res = await withL1((client) =>
+      client.activityOpen({
+        appCid: app.cid,
+        stableAppIdentity: app.cid,
+        argv,
+        singleton: Boolean(parsed.options.singleton),
+        forceNew: Boolean(parsed.options["force-new"]),
+        participantId,
+      }),
+    );
+    emit(
+      res,
+      `${res.disposition} activity ${res.activityId} (session=${res.sessionId ?? "pending"}, attachment=${res.attachmentId})`,
+    );
+    return 0;
+  }
+
+  // ── trust ──
+  if (cmd === "trust inspect") {
+    const authority = await withL1((client) => client.trustInspect());
+    emit(authority, JSON.stringify(authority, null, 2));
+    return 0;
+  }
+
+  if (cmd === "trust evaluate") {
+    const deviceId =
+      typeof parsed.options["device-id"] === "string"
+        ? parsed.options["device-id"]
+        : undefined;
+    const verdict = await withL1((client) =>
+      client.trustEvaluate({
+        appCid: first!,
+        ...(deviceId !== undefined ? { deviceId } : {}),
+      }),
+    );
+    emit(
+      verdict,
+      `Trusted: ${String(verdict.trusted)} (epoch=${verdict.epoch}, barrier=${verdict.barrier})`,
+    );
+    return 0;
+  }
+
+  if (cmd === "trust list") {
+    const deviceId =
+      typeof parsed.options["device-id"] === "string"
+        ? parsed.options["device-id"]
+        : null;
+    const after =
+      typeof parsed.options.after === "string" ? parsed.options.after : null;
+    const limit =
+      typeof parsed.options.limit === "string"
+        ? parseNonNegInt(parsed.options.limit, "--limit")
+        : 100;
+    const evidence = await withL1((client) =>
+      client.trustList({ appCid: first!, deviceId, after, limit }),
+    );
+    emit(evidence, JSON.stringify(evidence, null, 2));
+    return 0;
+  }
+
+  // ── mcp ──
+  if (cmd === "mcp") {
+    await runL1McpStdio({ stateDir, env, withKernel });
+    return 0;
+  }
+
+  if (
+    cmd.startsWith("host ") ||
+    cmd.startsWith("service ") ||
+    cmd.startsWith("session ") ||
+    cmd.startsWith("trust ")
+  ) {
+    throw new HostError(`Unhandled L1 command "${cmd}".`);
+  }
+
+  return undefined;
 }

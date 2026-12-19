@@ -9,7 +9,6 @@ import {
   readUserConfig,
   writeUserConfig,
 } from "../config.js";
-import { HostError } from "../host-error.js";
 import {
   bundleImportKernel,
   bundleInspectKernel,
@@ -217,20 +216,6 @@ export async function runDirectCommand(
     await writeUserConfig(stateDir, userConfig);
     emit({ key, unset: true }, `Unset ${key}`);
     return 0;
-  }
-
-  if (
-    parsed.path === "daemon status" ||
-    parsed.path === "session list" ||
-    parsed.path === "open" ||
-    parsed.path === "exec" ||
-    parsed.path === "mcp"
-  ) {
-    throw new HostError(
-      `Command "${parsed.path}" is being migrated to the 0.3.0 L1 host shell (Steps 4-5).`,
-      1,
-      "MIGRATION_IN_PROGRESS",
-    );
   }
 
   return undefined;

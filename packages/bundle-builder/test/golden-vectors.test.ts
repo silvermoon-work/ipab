@@ -434,9 +434,12 @@ describe(
       );
     });
 
-    it("verifies encodeBundleCar multi-chunk file CID alignment and documents 0.2.0 single-leaf reduction difference", async () => {
-      const multiChunkBytes = generatePatternBytes(262_145);
+    it("aligns encodeBundleCar file CIDs with ABI §4.1 including <= 256 KiB single-leaf files", async () => {
+      const emptyBytes = generatePatternBytes(0);
       const singleByte = generatePatternBytes(1);
+      const elevenBytes = generatePatternBytes(11);
+      const exactChunkBytes = generatePatternBytes(262_144);
+      const multiChunkBytes = generatePatternBytes(262_145);
       const tree = memoryTree(
         new Map<string, Uint8Array>([
           [
@@ -450,8 +453,11 @@ describe(
             "type.yaml",
             Buffer.from("contentType: application/octet-stream\n", "utf8"),
           ],
-          ["multi.bin", multiChunkBytes],
+          ["zero.bin", emptyBytes],
           ["one.bin", singleByte],
+          ["eleven.bin", elevenBytes],
+          ["exact.bin", exactChunkBytes],
+          ["multi.bin", multiChunkBytes],
         ]),
       );
 
@@ -469,25 +475,120 @@ describe(
         expect(rootBlock).toBeDefined();
         const rootNode = dagPb.decode(rootBlock!.bytes);
 
-        const multiLink = rootNode.Links.find(
-          (link) => link.Name === "multi.bin",
-        );
-        expect(multiLink?.Hash.toString()).toBe(
-          "bafybeiexg2oqkfnj56l7fcmawswqbijt5shq4b5rg6a546uwpkqqzwjioi",
-        );
+        const expectedFiles: readonly [string, string][] = [
+          [
+            "zero.bin",
+            "bafybeif7ztnhq65lumvvtr4ekcwd2ifwgm3awq4zfr3srh462rwyinlb4y",
+          ],
+          [
+            "one.bin",
+            "bafybeiatqrf5qpcdvxj4bh574zy2fjx6u373pnxb3jhnus4mtodpg4w4f4",
+          ],
+          [
+            "eleven.bin",
+            "bafybeifrviu4e2q6bib56h4d7klyvnvdleabzxcsbqb3ef2n4u5hm7i2dy",
+          ],
+          [
+            "exact.bin",
+            "bafybeiflwxkubu2bkxufxwdc3sjquhi6krcctd456qo45f6aars5eyzffi",
+          ],
+          [
+            "multi.bin",
+            "bafybeiexg2oqkfnj56l7fcmawswqbijt5shq4b5rg6a546uwpkqqzwjioi",
+          ],
+        ];
 
-        // Known 0.2.0 vs ipab-kernel ABI §4.1 difference:
-        // encodeBundleCar currently passes `reduceSingleLeafToSelf: true`,
-        // so files <= 256 KiB are stored as bare raw leaves (codec 0x55)
-        // instead of single-link DAG-PB File nodes (`bafybeiatqrf5...`).
-        const oneLink = rootNode.Links.find((link) => link.Name === "one.bin");
-        expect(oneLink?.Hash.code).toBe(0x55);
-        expect(oneLink?.Hash.toString()).not.toBe(
-          "bafybeiatqrf5qpcdvxj4bh574zy2fjx6u373pnxb3jhnus4mtodpg4w4f4",
-        );
+        for (const [name, expectedCid] of expectedFiles) {
+          const link = rootNode.Links.find((item) => item.Name === name);
+          expect(link?.Hash.toString()).toBe(expectedCid);
+          const block = await carReader.get(link!.Hash);
+          expect(block).toBeDefined();
+          const vector = FILE_VECTORS.find((v) => v.rootCid === expectedCid);
+          expect(vector).toBeDefined();
+          expect(Buffer.from(block!.bytes).toString("hex")).toBe(
+            vector!.rootBlockHex,
+          );
+        }
       } finally {
         await car.close();
       }
     });
+
+    it(
+      "aligns encodeBundleCar HAMTShard subdirectory CID with ABI §4.1 importer",
+      { timeout: 60_000 },
+      async () => {
+        // 1,200 entries with 200-byte names exceed the 262,144-byte flat directory threshold
+        // and trigger HAMTShard conversion while keeping disk block writes fast on Windows.
+        const fileBytes = generatePatternBytes(1);
+        const subNames = Array.from(
+          { length: 1_200 },
+          (_, i) => `${"n".repeat(190)}-${String(i).padStart(4, "0")}.bin`,
+        );
+
+        const refStore = createMemoryBlockstore();
+        let expectedSubCid: CID | undefined;
+        for await (const entry of importer(
+          subNames.map((name) => ({ path: name, content: fileBytes })),
+          refStore,
+          {
+            cidVersion: 1,
+            rawLeaves: true,
+            reduceSingleLeafToSelf: false,
+            chunker: fixedSize({ chunkSize: 262_144 }),
+            layout: balanced({ maxChildrenPerNode: 174 }),
+            wrapWithDirectory: true,
+            shardSplitThresholdBytes: 262_144,
+            shardSplitStrategy: "block-bytes",
+            shardFanoutBits: 8,
+          },
+        )) {
+          expectedSubCid = entry.cid;
+        }
+        expect(expectedSubCid).toBeDefined();
+        const expectedSubNode = dagPb.decode(
+          refStore.blocks.get(expectedSubCid!.toString())!,
+        );
+        expect(UnixFS.unmarshal(expectedSubNode.Data!).type).toBe(
+          "hamt-sharded-directory",
+        );
+
+        const entries = new Map<string, Uint8Array>([
+          [
+            ".bundle.yaml",
+            Buffer.from(
+              "title: Hamt\nentry: data.json\ntype: type.yaml\n",
+              "utf8",
+            ),
+          ],
+          ["type.yaml", Buffer.from("contentType: application/json\n", "utf8")],
+          ["data.json", Buffer.from("{}", "utf8")],
+        ]);
+        for (const name of subNames) {
+          entries.set(`sub/${name}`, fileBytes);
+        }
+
+        const car = await encodeBundleCar(memoryTree(entries), {
+          limits: { files: 10_000, blocks: 10_000 },
+        });
+        try {
+          const chunks: Uint8Array[] = [];
+          const reader = car.stream.getReader();
+          for (;;) {
+            const next = await reader.read();
+            if (next.done) break;
+            chunks.push(next.value);
+          }
+          const carReader = await CarReader.fromBytes(Buffer.concat(chunks));
+          const rootBlock = await carReader.get(car.cid);
+          expect(rootBlock).toBeDefined();
+          const rootNode = dagPb.decode(rootBlock!.bytes);
+          const subLink = rootNode.Links.find((link) => link.Name === "sub");
+          expect(subLink?.Hash.toString()).toBe(expectedSubCid!.toString());
+        } finally {
+          await car.close();
+        }
+      },
+    );
   },
 );

@@ -49,10 +49,8 @@ import {
 } from "@ipab/bundle-builder";
 import type { EncodedBundleCar } from "@ipab/bundle-builder";
 import { filesystemTree } from "@ipab/bundle-builder/node";
-import type { IpfsStore, StagedBlock } from "@ipab/ipfs-store";
-import { HostError, message } from "./errors.js";
-import type { Ownership } from "./history.js";
-import { CaseCollisionTracker, relativePath } from "./space-path.js";
+import { HostError } from "./errors.js";
+import { CaseCollisionTracker, relativePath } from "./path-tools.js";
 import { builtinAppSchema, schemaAlias } from "./app-definition.js";
 
 export interface AuthoringOptions {
@@ -86,8 +84,10 @@ export interface ImportResult {
   cid: string;
   schemaCid: string;
   source: string;
-  blocks: number;
-  bytes: number;
+  uploadedBlocks: number;
+  skippedComplete: number;
+  totalBlocks: number;
+  protectedUntil: string;
   validation: EntryValidation | null;
 }
 export function nodeError(error: unknown, code: string): boolean {
@@ -348,69 +348,6 @@ export async function resolveLocalBundleInput(
     `Local bundle input must be a regular Bundle directory or .car file, not a file: ${path}.`,
   );
 }
-export async function snapshotLocalBundle(
-  input: LocalBundleInput,
-  owner: Pick<Ownership, "importBlocks">,
-  session: string,
-  options: AuthoringOptions & {
-    onImportFailure?: (() => void) | undefined;
-  } = {},
-): Promise<string> {
-  try {
-    if (input.kind === "car") {
-      options.diagnostic?.("Validating local Bundle CAR...");
-      const car = await readCar(input.path, options);
-      const loaded = await fromRoot(car.root, car.resolveCid, "car", options);
-      if (loaded.kind !== "content-bundle")
-        throw new HostError(
-          "CAR contains a Bundle type schema, not a Content or App Bundle.",
-        );
-      const blocks: StagedBlock[] = [];
-      for (const [key, blockBytes] of car.blocks)
-        blocks.push({ cid: CID.parse(key), bytes: blockBytes });
-      options.diagnostic?.("Importing local Bundle snapshot...");
-      try {
-        return await owner.importBlocks(
-          session,
-          blocks,
-          car.root.toV1(),
-          options,
-        );
-      } catch (cause) {
-        options.onImportFailure?.();
-        throw cause;
-      }
-    }
-    options.diagnostic?.("Validating and packing local Bundle directory...");
-    const encoded = await encodeBundleCar(
-      await selectedTree(input.path, undefined, undefined, options),
-      options,
-    );
-    try {
-      const iterator = await CarBlockIterator.fromIterable(
-        streamChunks(encoded.stream, options),
-      );
-      const blocks: StagedBlock[] = [];
-      for await (const block of iterator)
-        blocks.push({ cid: block.cid, bytes: block.bytes });
-      options.diagnostic?.("Importing local Bundle snapshot...");
-      try {
-        return await owner.importBlocks(session, blocks, encoded.cid, options);
-      } catch (cause) {
-        options.onImportFailure?.();
-        throw cause;
-      }
-    } finally {
-      await encoded.close();
-    }
-  } catch (cause) {
-    throw new HostError(
-      input.kind === "car"
-        ? `Cannot load local Bundle CAR ${input.path}: ${message(cause)} Ensure the CAR contains a valid single-root Content or App Bundle.`
-        : `Cannot load local Bundle directory ${input.path}: ${message(cause)} Ensure .bundle.yaml, its type definition and entry form a valid Content or App Bundle.`,
-    );
-  }
-}
 async function artifact(source: string, options: AuthoringOptions) {
   if (isBuiltinReference(source)) {
     schemaAlias(source);
@@ -527,72 +464,6 @@ export async function inspectBundle(
       storage: loaded.kind === "content-bundle" ? "verified" : "not-applicable",
       entry: loaded.kind === "content-bundle" ? loaded.validation : null,
     },
-  };
-}
-export async function importBundle(
-  source: string,
-  getStore: () => Promise<IpfsStore>,
-  options: AuthoringOptions = {},
-): Promise<ImportResult> {
-  const path = resolve(source);
-  const stat = await lstat(path);
-  if (stat.isSymbolicLink())
-    throw new HostError(
-      "Import requires a regular .car file or Bundle directory, not a symbolic link.",
-    );
-  if (stat.isDirectory()) {
-    const encoded = await encodeBundleCar(
-      await selectedTree(path, undefined, undefined, options),
-      options,
-    );
-    try {
-      options.signal?.throwIfAborted();
-      const store = await getStore();
-      let blocks = 0;
-      let bytes = 0;
-      const iterator = await CarBlockIterator.fromIterable(
-        streamChunks(encoded.stream, options),
-      );
-      for await (const block of iterator) {
-        options.signal?.throwIfAborted();
-        await store.put(block.cid.toV1(), block.bytes, options);
-        blocks++;
-        bytes += block.bytes.length;
-      }
-      options.signal?.throwIfAborted();
-      return {
-        kind: "bundle-import",
-        cid: encoded.cid.toV1().toString(),
-        schemaCid: encoded.schema.cid.toString(),
-        source: path,
-        validation: encoded.validation,
-        blocks,
-        bytes,
-      };
-    } finally {
-      await encoded.close();
-    }
-  }
-  if (!stat.isFile() || !path.toLowerCase().endsWith(".car"))
-    throw new HostError(
-      "Import requires a regular .car file or Bundle directory.",
-    );
-  const car = await readCar(path, options);
-  const loaded = await fromRoot(car.root, car.resolveCid, "car", options);
-  options.signal?.throwIfAborted();
-  const store = await getStore();
-  const cid = car.root.toV1().toString();
-  for (const [key, bytes] of car.blocks)
-    await store.put(CID.parse(key), bytes, options);
-  options.signal?.throwIfAborted();
-  return {
-    kind: "bundle-import",
-    cid,
-    schemaCid: loaded.schema.cid.toString(),
-    source: path,
-    validation: loaded.kind === "content-bundle" ? loaded.validation : null,
-    blocks: car.blocks.size,
-    bytes: car.bytes,
   };
 }
 export async function outputAvailable(

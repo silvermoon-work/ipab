@@ -1,12 +1,8 @@
 import { createInterface } from "node:readline/promises";
-import type { IpfsStore } from "@ipab/ipfs-store";
 import stringWidth from "string-width";
 import { renderHelp } from "../cli-spec.js";
 import { readSecretStream } from "../config-secret.js";
-import { HostError, syntax } from "../host-error.js";
-import { formatNameReference } from "../name-reference.js";
-import type { RunRecord } from "../state.js";
-import type { searchNames } from "../swarm.js";
+import { syntax } from "../host-error.js";
 
 export interface IO {
   out(text: string): void;
@@ -95,55 +91,6 @@ export function printable(text: string): string {
     .join("");
 }
 
-export function formatSearchResults(
-  matches: Awaited<ReturnType<typeof searchNames>>["matches"],
-): string {
-  return matches.length
-    ? alignedRows(
-        matches.map((match) => [
-          match.alias ?? match.swarm,
-          match.name,
-          match.targetCid,
-        ]),
-      )
-        .map((row, index) => {
-          const match = matches[index]!;
-          return `${row}\n  ipab fs get ${formatNameReference(match.alias ?? match.swarm, match.name)}`;
-        })
-        .join("\n")
-    : "No matching Names.";
-}
-
-export function runTime(value: string, field: "start" | "end"): string {
-  const date = new Date(value);
-  if (!Number.isFinite(date.getTime()))
-    throw new HostError(`Execution record has an invalid ${field} time.`);
-  const pad = (part: number): string => String(part).padStart(2, "0");
-  const day = [
-    String(date.getFullYear()).padStart(4, "0"),
-    pad(date.getMonth() + 1),
-    pad(date.getDate()),
-  ].join("-");
-  const time = [date.getHours(), date.getMinutes(), date.getSeconds()]
-    .map(pad)
-    .join(":");
-  const offset = -date.getTimezoneOffset();
-  const zone = `${offset < 0 ? "-" : "+"}${pad(Math.floor(Math.abs(offset) / 60))}${pad(Math.abs(offset) % 60)}`;
-  return `${day} ${time} ${zone}`;
-}
-
-export function runDuration(
-  record: Pick<RunRecord, "startedAt" | "endedAt">,
-): string {
-  const started = Date.parse(record.startedAt);
-  if (!Number.isFinite(started))
-    throw new HostError("Execution record has an invalid start time.");
-  const duration = Date.parse(record.endedAt) - started;
-  if (!Number.isFinite(duration) || duration < 0)
-    throw new HostError("Execution record has an invalid duration.");
-  return `${Math.floor(duration / 1000)}s`;
-}
-
 export function storageBytes(bytes: number): string {
   const units = ["B", "KB", "MB", "GB", "TB", "PB"];
   let scaled = bytes;
@@ -184,53 +131,4 @@ export function table(
   empty: string,
 ): string {
   return rows.length ? alignedRows([headers, ...rows]).join("\n") : empty;
-}
-
-export function runDetails(record: RunRecord): string {
-  const fields: [string, string][] = [
-    ["Run", record.id],
-    ["Origin", record.origin],
-    ["App CID", record.appCid],
-    ["Argv", JSON.stringify(record.argv)],
-    ["Started", runTime(record.startedAt, "start")],
-    ["Ended", runTime(record.endedAt, "end")],
-    ["Duration", runDuration(record)],
-    ["Status", record.status],
-    [
-      "App exit",
-      record.appExitCode === null ? "unavailable" : String(record.appExitCode),
-    ],
-    ["Output CID", record.outputCid ?? "none"],
-    ["Mount", record.outputPath ? `ipab://local/${record.outputPath}` : "none"],
-    [
-      "Retention",
-      `${record.retention.state} (${record.retention.owned ? "record-owned" : "not record-owned"})`,
-    ],
-    [
-      "Error",
-      record.error
-        ? `${record.error.phase}/${record.error.code}: ${record.error.message}`
-        : "none",
-    ],
-  ];
-  if (record.retention.owner)
-    fields.push(["Retention owner", record.retention.owner]);
-  return fields.map(([key, value]) => `${key}: ${printable(value)}`).join("\n");
-}
-
-export async function closeStore(
-  store: IpfsStore | undefined,
-  appExitCode: number | undefined,
-): Promise<void> {
-  try {
-    await store?.close();
-  } catch (error) {
-    const { message } = await import("../errors.js");
-    throw new HostError(
-      `Store cleanup failed: ${message(error)}`,
-      appExitCode || 1,
-      "CLEANUP_FAILED",
-      "cleanup",
-    );
-  }
 }

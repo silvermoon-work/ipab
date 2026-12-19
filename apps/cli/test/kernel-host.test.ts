@@ -500,11 +500,16 @@ describe("kernel-host lifecycle & error boundaries", { tags: ["mock"] }, () => {
     ).rejects.toThrow("Kernel ping aborted.");
   });
 
-  it("stopKernelProcess escalates to SIGKILL when child ignores SIGTERM and skips exited child", async () => {
+  it("stopKernelProcess escalates to SIGKILL when child ignores SIGTERM and skips exited or unspawned child", async () => {
     const alreadyExited = createFakeChild({ pid: 59_001 });
     alreadyExited.exitCode = 0;
     await stopKernelProcess(alreadyExited as unknown as ChildProcess);
     expect(alreadyExited.kill).not.toHaveBeenCalled();
+
+    const unspawned = createFakeChild({ pid: 59_003 });
+    (unspawned as { pid: number | undefined }).pid = undefined;
+    await stopKernelProcess(unspawned as unknown as ChildProcess);
+    expect(unspawned.kill).not.toHaveBeenCalled();
 
     const stubborn = createFakeChild({ pid: 59_002, exitOnKill: false });
     await stopKernelProcess(stubborn as unknown as ChildProcess, {

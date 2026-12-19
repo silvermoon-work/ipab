@@ -1,6 +1,125 @@
 import { lstat } from "node:fs/promises";
 import { win32 } from "node:path";
-import { HostError } from "./host-error.js";
+import { safePath } from "@ipab/bundle";
+import { CID } from "multiformats/cid";
+import { HostError, syntax } from "./host-error.js";
+
+export const BINARY_SNIFF_BYTES = 8 * 1024;
+
+export function isBinaryBuffer(buffer: Uint8Array): boolean {
+  const len = Math.min(buffer.byteLength, BINARY_SNIFF_BYTES);
+  for (let i = 0; i < len; i++) {
+    if (buffer[i] === 0) return true;
+  }
+  return false;
+}
+
+const WINDOWS_RESERVED_DEVICE_NAME_RE =
+  /^(?:con|prn|aux|nul|com[0-9]|lpt[0-9])(?:\.|$)/i;
+
+export function isWindowsReservedDeviceName(segment: string): boolean {
+  return WINDOWS_RESERVED_DEVICE_NAME_RE.test(segment);
+}
+
+export function hasWindowsReservedDeviceName(path: string): boolean {
+  return path
+    .split("/")
+    .some((segment) => isWindowsReservedDeviceName(segment));
+}
+
+export class CaseCollisionTracker {
+  private readonly files = new Map<string, string>();
+  private readonly directories = new Map<string, string>();
+
+  constructor(private readonly label = "path") {}
+
+  add(path: string, kind: "file" | "directory"): void {
+    const parts = path.split("/");
+    for (let i = 1; i < parts.length; i++) {
+      const ancestor = parts.slice(0, i).join("/");
+      const ancestorKey = ancestor.toLowerCase();
+      if (this.files.has(ancestorKey)) {
+        throw new HostError(
+          `Duplicate or overlapping ${this.label}: ${path} conflicts with ${this.files.get(ancestorKey)!}.`,
+        );
+      }
+      const existingDir = this.directories.get(ancestorKey);
+      if (existingDir !== undefined && existingDir !== ancestor) {
+        throw new HostError(
+          `Case-colliding ${this.label}: ${path} conflicts with ${existingDir}.`,
+        );
+      }
+      this.directories.set(ancestorKey, ancestor);
+    }
+    const key = path.toLowerCase();
+    if (kind === "file") {
+      const existingFile = this.files.get(key);
+      if (existingFile !== undefined) {
+        throw new HostError(
+          `Case-colliding or duplicate ${this.label}: ${path} conflicts with ${existingFile}.`,
+        );
+      }
+      const existingDir = this.directories.get(key);
+      if (existingDir !== undefined) {
+        throw new HostError(
+          `Duplicate or overlapping ${this.label}: ${path} conflicts with ${existingDir}.`,
+        );
+      }
+      this.files.set(key, path);
+    } else {
+      const existingFile = this.files.get(key);
+      if (existingFile !== undefined) {
+        throw new HostError(
+          `Duplicate or overlapping ${this.label}: ${path} conflicts with ${existingFile}.`,
+        );
+      }
+      const existingDir = this.directories.get(key);
+      if (existingDir !== undefined) {
+        throw new HostError(
+          `Case-colliding or duplicate ${this.label}: ${path} conflicts with ${existingDir}.`,
+        );
+      }
+      this.directories.set(key, path);
+    }
+  }
+}
+
+export function relativePath(path: string): string {
+  try {
+    const validated = safePath(path);
+    if (hasWindowsReservedDeviceName(validated)) {
+      throw new HostError(
+        `Unsafe path "${validated}"; Windows reserved device names (CON, PRN, AUX, NUL, COM0-COM9, LPT0-LPT9) are not allowed.`,
+        2,
+        "PATH_INVALID",
+        "execution",
+      );
+    }
+    return validated;
+  } catch (cause) {
+    if (cause instanceof HostError) throw cause;
+    throw new HostError(
+      "Unsafe path; use an unambiguous directory-relative / path.",
+      2,
+      "PATH_INVALID",
+      "execution",
+    );
+  }
+}
+
+export function exactCid(value: string, syntaxError = false): string {
+  const trimmed = value.trim();
+  if (!trimmed || trimmed !== value) {
+    if (syntaxError) syntax(`Invalid CID "${value}".`);
+    throw new HostError(`Invalid CID "${value}".`);
+  }
+  try {
+    return CID.parse(trimmed).toV1().toString();
+  } catch {
+    if (syntaxError) syntax(`Invalid CID "${value}".`);
+    throw new HostError(`Invalid CID "${value}".`);
+  }
+}
 
 const IGNORABLE_LOOKUP_CODES = new Set([
   "ENOENT",

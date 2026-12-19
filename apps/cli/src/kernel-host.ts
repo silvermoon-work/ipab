@@ -134,7 +134,11 @@ export async function stopKernelProcess(
   child: ChildProcess,
   options: StopKernelOptions = {},
 ): Promise<void> {
-  if (child.exitCode !== null || child.signalCode !== null) {
+  if (
+    child.pid === undefined ||
+    child.exitCode !== null ||
+    child.signalCode !== null
+  ) {
     return;
   }
   const timeoutMs = options.timeoutMs ?? DEFAULT_SHUTDOWN_TIMEOUT_MS;
@@ -142,9 +146,13 @@ export async function stopKernelProcess(
   const platform = options.platform ?? process.platform;
 
   const exited = new Promise<void>((resolve) => {
-    child.once("exit", () => {
+    const onDone = (): void => {
+      child.off("exit", onDone);
+      child.off("error", onDone);
       resolve();
-    });
+    };
+    child.once("exit", onDone);
+    child.once("error", onDone);
   });
 
   if (platform === "win32") {

@@ -464,10 +464,10 @@ describe("deterministic bounded UnixFS CAR construction", () => {
           .Links.every((link) => link.Hash.code !== 0x71),
       ).toBe(true);
       expect(root.toString()).toBe(
-        "bafybeigphskije6rdk5qcswzblb4xpi4csw7h3upcqo5hzq326eyhjwv3m",
+        "bafybeifmkum3iqidyuuywqjxbajd4kqatqe632puhjvn4tbiv6lux46bri",
       );
       expect(createHash("sha256").update(bytes).digest("hex")).toBe(
-        "d2c34a9de00d04b9ca5c7a9722ce43f5194ed70727343298d8d14668d3355368",
+        "2705ab715d92dedd1558ff435e1ff40b5f117c28383ac1f9a4ca39f3839b1abc",
       );
     },
   );
@@ -488,10 +488,10 @@ describe("deterministic bounded UnixFS CAR construction", () => {
       const encoded = await encodeBundleCar(input, options);
       const archive = await consume(encoded.stream);
       expect(encoded.cid.toString()).toBe(
-        "bafybeifzaw5cpoz7bte3lk5d6mwdhsp7zpcdmkdxe4uyqpg4ida7cajxq4",
+        "bafybeihqmktl3d34ck2ujmssgwzeaoyjiwete3k64roiyzkbkz66rugvna",
       );
       expect(createHash("sha256").update(archive).digest("hex")).toBe(
-        "3e74cf925e68d8d319c0f05abde6282e5967d13ba7b7e1d9e2a0857415508ea4",
+        "3c69df91826fe7e59c682f588427b0eca24177bf625bb7c3cbc4539df89bc961",
       );
       const decoded = await decode(archive);
       const bundle = await openBundle(encoded.cid, decoded);
@@ -538,11 +538,10 @@ describe("deterministic bounded UnixFS CAR construction", () => {
         const link = dagPb
           .decode(decoded.blocks.get(decoded.root.toString())!)
           .Links.find((link) => link.Name === "large.bin")!;
-        expect(link.Hash.code).toBe(size === 262_144 ? 0x55 : 0x70);
-        if (size > 262_144)
-          expect(
-            dagPb.decode(decoded.blocks.get(link.Hash.toString())!).Links,
-          ).toHaveLength(2);
+        expect(link.Hash.code).toBe(0x70);
+        expect(
+          dagPb.decode(decoded.blocks.get(link.Hash.toString())!).Links,
+        ).toHaveLength(size === 262_144 ? 1 : 2);
       }
     },
   );
@@ -558,10 +557,10 @@ describe("deterministic bounded UnixFS CAR construction", () => {
       );
       const archive = await consume(output.stream);
       expect(output.cid.toString()).toBe(
-        "bafybeigingmu424nal7xuxfekxp5vdmpez6gnxoxvwuwciyu6nme6q26y4",
+        "bafybeic4idyhzinbbpzurvct6qgudpp4dtdc24fukhdo4okdwjwplcigyy",
       );
       expect(createHash("sha256").update(archive).digest("hex")).toBe(
-        "a7126403a539be31c7569e2d428bab79839b36c64f0fb4e84a02d88dc0c32574",
+        "1c99533cfd201dd10c72e86b91cf0f64157e1c37fc97b725d92c52b12c1ab411",
       );
     },
   );

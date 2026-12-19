@@ -383,12 +383,6 @@ importers:
       '@ipab/bundle-builder':
         specifier: workspace:*
         version: link:../../packages/bundle-builder
-      '@ipab/hub-protocol':
-        specifier: workspace:*
-        version: link:../../packages/hub-protocol
-      '@ipab/ipfs-store':
-        specifier: workspace:*
-        version: link:../../packages/ipfs-store
       '@ipab/kernel':
         specifier: 'catalog:'
         version: 0.1.0
@@ -432,9 +426,6 @@ importers:
       '@ipab/app-sdk':
         specifier: 'catalog:'
         version: 0.1.0-rc.1
-      '@ipab/hub':
-        specifier: workspace:*
-        version: link:../hub
       '@ipab/mcp-apps-sdk':
         specifier: 'catalog:'
         version: 0.1.0-rc.3(supports-color@10.2.2)

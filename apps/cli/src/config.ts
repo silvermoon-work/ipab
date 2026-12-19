@@ -1,8 +1,7 @@
+import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { CID } from "multiformats/cid";
-import { readContentConfiguration } from "@ipab/ipfs-store/node";
-import type { StoreConfiguration } from "@ipab/ipfs-store";
 import { HostError, object, syntax } from "./host-error.js";
 
 export type ConfigKey =
@@ -683,39 +682,33 @@ export function effectiveConfig(
   return result;
 }
 
-export function storeDataDirOverride(
-  flags?: Pick<GlobalOptions, "storeDataDir">,
-  env: NodeJS.ProcessEnv = process.env,
-): string | undefined {
-  const fromFlag = flags?.storeDataDir?.trim();
-  if (fromFlag) return resolve(fromFlag);
-  const fromEnv = env.IPAB_STORE_DIR?.trim();
-  if (fromEnv) return resolve(fromEnv);
-  return undefined;
+export async function readUserConfig(
+  stateDir: string,
+): Promise<Partial<Record<ConfigKey, ConfigValue>>> {
+  try {
+    const raw = await readFile(join(stateDir, "config.json"), "utf8");
+    return validateUserConfig(JSON.parse(raw) as unknown);
+  } catch (cause) {
+    if (
+      typeof cause === "object" &&
+      cause !== null &&
+      "code" in cause &&
+      (cause as { code?: unknown }).code === "ENOENT"
+    ) {
+      return {};
+    }
+    throw cause;
+  }
 }
 
-export async function storeConfiguration(
-  gateway: ConfigValue,
-  env: NodeJS.ProcessEnv = process.env,
-  storeDataDir?: string,
-): Promise<StoreConfiguration> {
-  const dataDir = storeDataDirOverride(
-    storeDataDir !== undefined ? { storeDataDir } : undefined,
-    env,
+export async function writeUserConfig(
+  stateDir: string,
+  config: Partial<Record<ConfigKey, ConfigValue>>,
+): Promise<void> {
+  await mkdir(stateDir, { recursive: true });
+  await writeFile(
+    join(stateDir, "config.json"),
+    `${JSON.stringify(config, null, 2)}\n`,
+    "utf8",
   );
-  const config = await readContentConfiguration(
-    {
-      ...(gateway === null ? {} : { gateway: publicUrl(String(gateway)) }),
-      ...(dataDir !== undefined ? { dataDir } : {}),
-    },
-    undefined,
-    env,
-  );
-  const urls = config.gateway
-    ? typeof config.gateway === "string"
-      ? [config.gateway]
-      : config.gateway
-    : [];
-  for (const url of urls) publicUrl(url);
-  return config;
 }

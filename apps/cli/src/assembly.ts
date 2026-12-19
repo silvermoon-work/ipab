@@ -10,7 +10,7 @@ import {
 } from "@ipab/bundle-builder";
 import { filesystemTree } from "@ipab/bundle-builder/node";
 import { HostError, object } from "./errors.js";
-import { relativePath } from "./space.js";
+import { relativePath } from "./path-tools.js";
 import {
   nodeError,
   outputAvailable,
